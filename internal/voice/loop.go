@@ -204,10 +204,13 @@ type talk struct {
 	sessionID string // its recorder session, "" until one binds
 	ops       *loopQueue
 	exchanges []*loopExchange
-	// lostRows counts its record writes that could not be stored; only the
-	// effects queue changes it, under the loop's lock. record_settled says
-	// the record is complete only with none.
-	lostRows       int
+	// lostDeliveries counts its delivery writes that could not be stored:
+	// the inserts of its said and heard rows, their delivery decisions (the
+	// final owner's move and the fallback to unknown included), abandoned
+	// rows' decisions and said rows' transcript updates. Only the effects
+	// queue changes it, under the loop's lock. delivery_settled says
+	// complete only with none.
+	lostDeliveries int
 	functions      []tools.Function     // declarations given to this conversation
 	calls          map[string]*loopCall // its calls not yet settled
 	keptBack       []*loopCall          // answers kept back while a newer exchange is open
@@ -1172,12 +1175,16 @@ func (l *Loop) read(tk *talk, conv Conversation) {
 		l.logf("voice: the voice's session ended")
 		l.closeTalkLocked(tk, closeHow{reason: "its session ended", keep: true, pending: rowDropped})
 	}
-	// Every row write of this conversation is queued; record_settled says
-	// the queue has done them, the barrier a reader of the record waits for
-	// before it judges a closed conversation's words. It names the
-	// exchanges whose rows it covers, so that a reader cannot take another
-	// conversation's line for its own, and says whether every row was
-	// stored.
+	// Every delivery write of this conversation is queued: its said and
+	// heard rows and their decisions, which finishDeliveryLocked and the
+	// close have just flushed or abandoned. delivery_settled says the queue
+	// has done them, the barrier a reader of the record waits for before it
+	// judges a closed conversation's words. It names the exchanges whose
+	// rows it covers, so that a reader cannot take another conversation's
+	// line for its own, and says whether every delivery write was stored.
+	// It does not cover tool rows (messages, writes, acts), call rows and
+	// their statuses, or agent replies: their storage failures are logged,
+	// and a call's status can still be queued after it.
 	sessionID := tk.sessionID
 	var numbers []string
 	for _, ex := range tk.exchanges {
@@ -1189,7 +1196,7 @@ func (l *Loop) read(tk *talk, conv Conversation) {
 	l.effects.push(func() {
 		l.mu.Lock()
 		defer l.unlock()
-		l.timingLocked("record_settled", sessionID, monoclock.Now(), "exchanges", exchanges, "complete", tk.lostRows == 0)
+		l.timingLocked("delivery_settled", sessionID, monoclock.Now(), "exchanges", exchanges, "complete", tk.lostDeliveries == 0)
 	})
 }
 
@@ -1534,7 +1541,7 @@ func (l *Loop) flushSaidLocked(ex *loopExchange) {
 						// not lost.
 						if fallbackErr != nil && !errors.Is(fallbackErr, storage.ErrVoiceItemErased) {
 							l.logf("voice: mark undecided delivery unknown: %v", fallbackErr)
-							l.lostRow(tk)
+							l.lostDelivery(tk)
 						}
 						l.mu.Lock()
 						for _, fragment := range fragments {
@@ -1548,7 +1555,7 @@ func (l *Loop) flushSaidLocked(ex *loopExchange) {
 					}
 				} else if err := rec.SetVoiceItemText(row.id, text); err != nil {
 					l.logf("voice: record a said row's transcript: %v", err)
-					l.lostRow(tk)
+					l.lostDelivery(tk)
 				}
 				if notify := l.cfg.Notify; notify != nil {
 					notify(EventRecordUpdated, sessionID)
@@ -1583,7 +1590,7 @@ func (l *Loop) abandonSaidLocked(ex *loopExchange) {
 			}
 			// Tried once more, as a decision is; a row an erasure removed is
 			// gone, not lost. A row still pending leaves the record
-			// incomplete (record_settled).
+			// incomplete (delivery_settled).
 			var err error
 			for range 2 {
 				if _, err = rec.SetVoiceDelivery(row.id, text, storage.VoiceDeliveryUnknown, false,
@@ -1593,7 +1600,7 @@ func (l *Loop) abandonSaidLocked(ex *loopExchange) {
 				l.logf("voice: mark an abandoned delivery unknown: %v", err)
 			}
 			if err != nil && !errors.Is(err, storage.ErrVoiceItemErased) {
-				l.lostRow(tk)
+				l.lostDelivery(tk)
 			}
 			if notify := l.cfg.Notify; notify != nil {
 				notify(EventRecordUpdated, sessionID)
@@ -2506,10 +2513,14 @@ func (l *Loop) rowLocked(ex *loopExchange, item *storage.VoiceItem, row *loopRow
 	}
 	add := *item
 	add.SessionID, add.Exchange = ex.sessionID, ex.n
-	tk := ex.talk
+	// A said or heard row is a delivery row, which delivery_settled covers;
+	// a call row is not.
+	tk, delivery := ex.talk, add.Kind == "said" || add.Kind == "heard"
 	l.effects.push(func() {
 		if !l.addRow(rec, &add, row) {
-			l.lostRow(tk)
+			if delivery {
+				l.lostDelivery(tk)
+			}
 			return
 		}
 		if notify := l.cfg.Notify; notify != nil {
@@ -2554,16 +2565,16 @@ func (l *Loop) addRow(rec Recorder, add *storage.VoiceItem, row *loopRow) bool {
 	return true
 }
 
-// lostRow counts a record write of tk that could not be stored: its
-// record_settled says the record is incomplete. Only the effects queue calls
-// it, holding no other lock.
-func (l *Loop) lostRow(tk *talk) {
+// lostDelivery counts a delivery write of tk that could not be stored: its
+// delivery_settled says complete false. Only the effects queue calls it,
+// holding no other lock.
+func (l *Loop) lostDelivery(tk *talk) {
 	if tk == nil {
 		return
 	}
 	l.mu.Lock()
 	defer l.unlock()
-	tk.lostRows++
+	tk.lostDeliveries++
 }
 
 // setRowLocked sets the status of c's row.
@@ -2572,14 +2583,15 @@ func (l *Loop) setRowLocked(c *loopCall, status string) {
 	if rec == nil || row == nil || c.ex.deleted {
 		return
 	}
-	sessionID, tk := c.ex.sessionID, c.ex.talk
+	sessionID := c.ex.sessionID
 	l.effects.push(func() {
 		if row.id == 0 {
 			return
 		}
+		// A call's status is no delivery write: delivery_settled does not
+		// cover it, and it can be queued after that line.
 		if err := rec.SetVoiceItem(row.id, &storage.VoiceItemUpdate{Status: status}); err != nil {
 			l.logf("voice: record a call's status: %v", err)
-			l.lostRow(tk)
 			return
 		}
 		if notify := l.cfg.Notify; notify != nil {

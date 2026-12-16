@@ -249,12 +249,12 @@ func TestAFailedDeliveryWriteIsRetriedBeforeTheConversationEnds(t *testing.T) {
 	}
 }
 
-// TestAFinishedConversationLogsRecordSettledAfterItsRows fails unless the
-// timing line record_settled, which the acceptance driver waits for before it
-// judges a closed conversation's record, comes only once every row decision of
-// that conversation is written: a decision held in the recorder holds the line
-// back.
-func TestAFinishedConversationLogsRecordSettledAfterItsRows(t *testing.T) {
+// TestAFinishedConversationLogsDeliverySettledAfterItsRows fails unless the
+// timing line delivery_settled, which the acceptance driver waits for before
+// it judges a closed conversation's delivery rows, comes only once every row
+// decision of that conversation is written: a decision held in the recorder
+// holds the line back.
+func TestAFinishedConversationLogsDeliverySettledAfterItsRows(t *testing.T) {
 	var rec *failingDeliveryRecorder
 	r := newLoopRig(t, true, func(cfg *LoopConfig, rig *loopRig) {
 		rec = &failingDeliveryRecorder{fakeLoopRecorder: rig.rec}
@@ -276,11 +276,11 @@ func TestAFinishedConversationLogsRecordSettledAfterItsRows(t *testing.T) {
 	t.Cleanup(release)
 	settled := func() bool {
 		return slices.ContainsFunc(r.timingLines(), func(line timingLine) bool {
-			return line.event == "record_settled" && line.sessionID == sessionID
+			return line.event == "delivery_settled" && line.sessionID == sessionID
 		})
 	}
 	if settled() {
-		t.Fatal("control: record_settled came while the conversation was open")
+		t.Fatal("control: delivery_settled came while the conversation was open")
 	}
 	if !c.send(TalkEvent{Kind: Delivered, Speech: 11, Fragments: []string{"answer"}, Outcome: OutcomeHeld}) {
 		t.Fatal("the loop did not take the held delivery")
@@ -291,11 +291,11 @@ func TestAFinishedConversationLogsRecordSettledAfterItsRows(t *testing.T) {
 	waitClosed(t, "the held decision write", entered)
 	time.Sleep(50 * time.Millisecond)
 	if settled() {
-		t.Fatal("record_settled came while the conversation's decision was still being written")
+		t.Fatal("delivery_settled came while the conversation's decision was still being written")
 	}
 	release()
-	eventually(t, "record_settled after the decision", settled)
+	eventually(t, "delivery_settled after the decision", settled)
 	if got := onlySaidRow(t, r.rec); got.Status != storage.VoiceDeliveryHeld {
-		t.Fatalf("row = %+v when record_settled came, want held", got)
+		t.Fatalf("row = %+v when delivery_settled came, want held", got)
 	}
 }

@@ -1617,8 +1617,8 @@ journal_records() {
 # "audible" line also gives, in microseconds on now_ms's clock, when its sound's first sample left
 # the speaker's buffer (audible_mono_ns, -1 without), how much earlier the sound can be
 # (audible_lead_ns) and how far off the time can be (audible_err_ns), each rounded outwards, and the
-# disruptions the speaker had had by then. A record_settled line gives the exchanges whose rows it
-# covers, comma-separated, and whether every row was stored (complete, null without).
+# disruptions the speaker had had by then. A delivery_settled line gives the exchanges whose delivery
+# rows it covers, comma-separated, and whether every delivery write was stored (complete, null without).
 timing_events() {
   journal_records 'voice timing' | jq -c '{event: (.event // ""), session_id: (.session_id // ""),
     reason: (.reason // ""), input: (.input // ""),
@@ -1634,14 +1634,15 @@ timing_events() {
     complete: (if (.complete | type) == "boolean" then .complete else null end)}' 2>/dev/null
 }
 
-# record_settled_of SESSION EXCHANGE FROM_MS: "complete", "incomplete" or nothing: the first
-# record_settled line at or after FROM whose recording session is SESSION and whose exchanges hold
-# EXCHANGE, and whether every row of that conversation was stored. Another conversation's line, of
-# an earlier exchange whose reader ended late, covers none of this exchange's rows (Sol's sixth
-# review of #274).
-record_settled_of() {
+# delivery_settled_of SESSION EXCHANGE FROM_MS: "complete", "incomplete" or nothing: the first
+# delivery_settled line at or after FROM whose recording session is SESSION and whose exchanges hold
+# EXCHANGE, and whether every delivery write of that conversation was stored. The line covers the
+# conversation's said and heard rows and their delivery decisions, not its tool rows, call statuses
+# or agent replies. Another conversation's line, of an earlier exchange whose reader ended late,
+# covers none of this exchange's rows (Sol's sixth review of #274).
+delivery_settled_of() {
   timing_events | jq -r -n --arg s "$1" --arg n "$2" --argjson from "$3" \
-    '[inputs | select(.event == "record_settled" and .session_id == $s and .at >= $from
+    '[inputs | select(.event == "delivery_settled" and .session_id == $s and .at >= $from
        and (.exchanges | split(",") | index($n)) != null)] | min_by(.at) // empty
      | if .complete == true then "complete" else "incomplete" end'
 }
@@ -3316,17 +3317,19 @@ exchange_record() {
 # check_exchange_record SESSION NUMBER MODE [FROM]: exchange NUMBER's voice rows. normal: the first
 # read with words of the voice and none pending decides, and one under said passes. control, for
 # the pause control: a row under said fails at any read; the record is judged once complete, on a
-# read begun after the unit's record_settled line after FROM, which it logs once its record queue
-# has written every row of the conversation the pause closed: its own line, naming this session and
-# this exchange (record_settled_of), not an earlier conversation's. A read with no pending row is no
-# such barrier: a later run of the cut answer can still be on its way (Sol's fifth review of #274).
-# A line that says a row could not be stored leaves the record incomplete: UNKNOWN.
+# read begun after the unit's delivery_settled line after FROM, which it logs once its record queue
+# has written and decided every said and heard row of the conversation the pause closed: its own
+# line, naming this session and this exchange (delivery_settled_of), not an earlier conversation's.
+# A read with no pending row is no such barrier: a later run of the cut answer can still be on its
+# way (Sol's fifth review of #274). The check reads only said rows (the record's said, uncertain and
+# held lists), which the line covers. A line that says a delivery write was lost leaves the record
+# incomplete: UNKNOWN.
 check_exchange_record() {
   local session=$1 number=$2 mode=$3 from=${4:-} deadline record said uncertain pending settled=
   deadline=$(($(now_ms) + 30000))
   while :; do
     if [[ $mode == control ]]; then
-      settled=$(record_settled_of "$session" "$number" "$from") \
+      settled=$(delivery_settled_of "$session" "$number" "$from") \
         || unknown "voice timing log: cannot read the journal of $unit (process $unit_pid)$(journal_error)"
     fi
     record=$(exchange_record "$session" "$number") || unknown 'exchange: cannot read the voice record'
@@ -3337,13 +3340,13 @@ check_exchange_record() {
       ((said == 0)) || fail 'exchange: words the pause cut are recorded as heard'
       if [[ -n $settled ]]; then
         [[ $settled == complete ]] \
-          || unknown "exchange: the unit could not store every row of exchange $number; its record is incomplete"
+          || unknown "exchange: the unit could not store every delivery row of exchange $number; its record is incomplete"
         ((pending == 0)) || fail "exchange: exchange $number still has pending words once the unit wrote its record"
         ((uncertain > 0)) || unknown 'exchange: the record holds no words of the voice'
         return
       fi
       (($(now_ms) < deadline)) \
-        || unknown "exchange: no record_settled line for exchange $number within 30 s; the record of the paused conversation may be incomplete"
+        || unknown "exchange: no delivery_settled line for exchange $number within 30 s; the record of the paused conversation may be incomplete"
     elif ((said + uncertain > 0 && pending == 0)); then
       ((said > 0)) || fail 'exchange: the answer was not confirmed heard'
       pass 'exchange: the record confirms voice audio played'

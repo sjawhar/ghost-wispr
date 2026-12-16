@@ -16,9 +16,10 @@ import (
 var errRowInsert = errors.New("injected row insert failure")
 
 // insertFailingRecorder fails the first failures inserts of a said row with
-// text, and holds that row's inserts while block is set; and fails the first
-// unknownFailures decisions to delivery_unknown. Every other call reaches the
-// fake recorder unchanged.
+// text, and holds that row's inserts while block is set; fails the first
+// unknownFailures decisions to delivery_unknown; holds heard rows' inserts
+// after holdHeard; and fails call status updates after failCallStatus. Every
+// other call reaches the fake recorder unchanged.
 type insertFailingRecorder struct {
 	*fakeLoopRecorder
 
@@ -32,6 +33,42 @@ type insertFailingRecorder struct {
 
 	unknownFailures int
 	unknownCalls    int
+
+	heardRelease chan struct{}
+	heardEntered chan struct{}
+	failStatus   bool
+	statusCalls  int
+}
+
+// holdHeard holds each heard row's insert until the returned release runs;
+// entered closes once the first one waits.
+func (r *insertFailingRecorder) holdHeard() (entered <-chan struct{}, release func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.heardEntered, r.heardRelease = make(chan struct{}), make(chan struct{})
+	gate := r.heardRelease
+	return r.heardEntered, sync.OnceFunc(func() { close(gate) })
+}
+
+// failCallStatus fails every later status update of a call row while fail.
+func (r *insertFailingRecorder) failCallStatus(fail bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.failStatus, r.statusCalls = fail, 0
+}
+
+func (r *insertFailingRecorder) SetVoiceItem(id int64, u *storage.VoiceItemUpdate) error {
+	r.mu.Lock()
+	fail := false
+	if u.Status != "" && slices.ContainsFunc(r.rows("call"), func(row storage.VoiceItem) bool { return row.ID == id }) {
+		r.statusCalls++
+		fail = r.failStatus
+	}
+	r.mu.Unlock()
+	if fail {
+		return errRowInsert
+	}
+	return r.fakeLoopRecorder.SetVoiceItem(id, u)
 }
 
 // failUnknown fails the next failures decisions to delivery_unknown.
@@ -98,6 +135,14 @@ func (r *insertFailingRecorder) AddVoiceItem(item storage.VoiceItem) (int64, boo
 			}
 		}
 	}
+	if item.Kind == "heard" && r.heardRelease != nil {
+		gate = r.heardRelease
+		select {
+		case <-r.heardEntered:
+		default:
+			close(r.heardEntered)
+		}
+	}
 	r.mu.Unlock()
 	if gate != nil {
 		<-gate
@@ -114,7 +159,7 @@ func (r *insertFailingRecorder) tries() (attempts, failed int) {
 	return r.attempts, r.failed
 }
 
-// settledLine is one record_settled line: its session, its kv, and the
+// settledLine is one delivery_settled line: its session, its kv, and the
 // record as it stood when the line was logged.
 type settledLine struct {
 	sessionID string
@@ -125,7 +170,7 @@ type settledLine struct {
 }
 
 // newSettledRig is a loop rig whose recorder fails inserts on request, and
-// whose timing hook sends each record_settled line with the record read
+// whose timing hook sends each delivery_settled line with the record read
 // inside the hook: a write that lands after the line cannot hide a partial
 // record.
 func newSettledRig(t *testing.T) (*loopRig, *insertFailingRecorder, <-chan settledLine) {
@@ -138,7 +183,7 @@ func newSettledRig(t *testing.T) (*loopRig, *insertFailingRecorder, <-chan settl
 		timing := cfg.Timing
 		cfg.Timing = func(event, sessionID string, at monoclock.Stamp, kv ...any) {
 			timing(event, sessionID, at, kv...)
-			if event != "record_settled" {
+			if event != "delivery_settled" {
 				return
 			}
 			line := settledLine{sessionID: sessionID, at: at.Mono}
@@ -163,7 +208,7 @@ func nextSettled(t *testing.T, lines <-chan settledLine) settledLine {
 	case line := <-lines:
 		return line
 	case <-time.After(testWait):
-		t.Fatal("no record_settled line")
+		t.Fatal("no delivery_settled line")
 		return settledLine{}
 	}
 }
@@ -215,14 +260,14 @@ func saidTexts(rows []storage.VoiceItem) []string {
 	return out
 }
 
-// TestRecordSettledMeansEveryRowIsStored fails unless record_settled, which
-// says a closed conversation's record is complete, comes only once every row
-// of it is stored, and says when one could not be (Sol's sixth review of
-// #274): an insert that fails once is tried again and the line says complete
-// with both runs stored; one that fails twice is not stored, and the line
-// says incomplete. Control: with no failure the line says complete with both
-// runs stored.
-func TestRecordSettledMeansEveryRowIsStored(t *testing.T) {
+// TestDeliverySettledMeansEveryDeliveryRowIsStored fails unless
+// delivery_settled, which says a closed conversation's delivery rows are
+// decided and stored, comes only once they are, and says when one could not
+// be (Sol's sixth review of #274): an insert that fails once is tried again
+// and the line says complete with both runs stored; one that fails twice is
+// not stored, and the line says incomplete. Control: with no failure the line
+// says complete with both runs stored.
+func TestDeliverySettledMeansEveryDeliveryRowIsStored(t *testing.T) {
 	both := []string{unknownRun + "/" + storage.VoiceDeliveryUnknown, confirmedRun + "/"}
 	for _, tc := range []struct {
 		name     string
@@ -244,10 +289,10 @@ func TestRecordSettledMeansEveryRowIsStored(t *testing.T) {
 			line := nextSettled(t, lines)
 			waitClosed(t, "the talk", tk.gone)
 			if got := saidTexts(line.rows); !slices.Equal(got, tc.said) {
-				t.Fatalf("said rows at record_settled = %q, want %q", got, tc.said)
+				t.Fatalf("said rows at delivery_settled = %q, want %q", got, tc.said)
 			}
 			if line.complete != tc.complete {
-				t.Fatalf("record_settled complete = %v, want %v", line.complete, tc.complete)
+				t.Fatalf("delivery_settled complete = %v, want %v", line.complete, tc.complete)
 			}
 			if attempts, failed := rec.tries(); failed != tc.failures || attempts != min(tc.failures+1, 2) {
 				t.Fatalf("inserts of the confirmed run: %d attempts, %d failed; want %d attempts", attempts, failed, min(tc.failures+1, 2))
@@ -259,9 +304,9 @@ func TestRecordSettledMeansEveryRowIsStored(t *testing.T) {
 	}
 }
 
-// TestRecordSettledWaitsForTheLastInsert fails if record_settled comes while
-// the conversation's last row insert is still held in the recorder.
-func TestRecordSettledWaitsForTheLastInsert(t *testing.T) {
+// TestDeliverySettledWaitsForTheLastInsert fails if delivery_settled comes
+// while the conversation's last delivery row insert is still held.
+func TestDeliverySettledWaitsForTheLastInsert(t *testing.T) {
 	r, rec, lines := newSettledRig(t)
 	c, tk := twoDecidedRuns(t, r)
 	entered, release := rec.configure(confirmedRun, 0, true)
@@ -271,24 +316,24 @@ func TestRecordSettledWaitsForTheLastInsert(t *testing.T) {
 	waitClosed(t, "the confirmed run's insert", entered)
 	select {
 	case line := <-lines:
-		t.Fatalf("record_settled came while the last insert was held: %+v", line)
+		t.Fatalf("delivery_settled came while the last insert was held: %+v", line)
 	case <-time.After(50 * time.Millisecond):
 	}
 	release()
 	line := nextSettled(t, lines)
 	if got := saidTexts(line.rows); len(got) != 2 || line.complete != true {
-		t.Fatalf("record_settled after the insert: rows %q, complete %v", got, line.complete)
+		t.Fatalf("delivery_settled after the insert: rows %q, complete %v", got, line.complete)
 	}
 }
 
-// TestRecordSettledNamesTheExchangesItCovers fails unless each conversation's
-// record_settled names the exchanges whose rows it covers, so that a reader
+// TestDeliverySettledNamesTheExchangesItCovers fails unless each
+// conversation's delivery_settled names the exchanges whose rows it covers, so that a reader
 // waiting for exchange 2's record cannot take an earlier conversation's line
 // for it (Sol's sixth review of #274). The first conversation, closed by its
 // voice, ends its reader only after the second conversation's stop: its line
 // comes after that stop in the same recording session, and names exchange 1;
 // the second's names exchange 2.
-func TestRecordSettledNamesTheExchangesItCovers(t *testing.T) {
+func TestDeliverySettledNamesTheExchangesItCovers(t *testing.T) {
 	r, _, lines := newSettledRig(t)
 	r.voice.lingers = true
 	first := r.wake("first question")
@@ -328,7 +373,7 @@ func TestRecordSettledNamesTheExchangesItCovers(t *testing.T) {
 
 // TestAnAbandonedDeliveryThatCannotBeStoredMakesTheRecordIncomplete fails
 // unless the write that decides an abandoned pending row unknown counts
-// toward record_settled's complete (Sol's seventh review of #274). A segment
+// toward delivery_settled's complete (Sol's seventh review of #274). A segment
 // deletion in another recording session drops every exchange's heard words,
 // which abandons the pending answer of a conversation in sess-1. One failed
 // write is tried again and the row is unknown, the record complete; two leave
@@ -377,10 +422,10 @@ func TestAnAbandonedDeliveryThatCannotBeStoredMakesTheRecordIncomplete(t *testin
 				}
 			}
 			if got.ID == 0 || got.Status != tc.status || got.Exchange != original.Exchange {
-				t.Fatalf("row at record_settled = %+v, want row %d %q in exchange %d", got, original.ID, tc.status, original.Exchange)
+				t.Fatalf("row at delivery_settled = %+v, want row %d %q in exchange %d", got, original.ID, tc.status, original.Exchange)
 			}
 			if line.complete != tc.complete || line.exchanges != "1" {
-				t.Fatalf("record_settled complete %v exchanges %q, want %v and \"1\"", line.complete, line.exchanges, tc.complete)
+				t.Fatalf("delivery_settled complete %v exchanges %q, want %v and \"1\"", line.complete, line.exchanges, tc.complete)
 			}
 			if want := min(tc.failures+1, 2); rec.unknownTries() != want {
 				t.Fatalf("decisions to unknown: %d, want %d", rec.unknownTries(), want)
