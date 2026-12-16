@@ -127,10 +127,12 @@ const (
 // recorder's Deepgram host and key, for its word times (deepgram-regions.json). A word is
 // measured only when its text occurs once in its session's transcript, rebuilt across its
 // deltas, and once in Deepgram's words for the session (timelineUniquePairs); no other word
-// decides anything. Each measured word gets its window and its outcome from the rule's own
-// functions (internal/voice/gptlive/window.go), the ones the session runs, on its session's own
-// stream, and windows.jsonl holds them. -score scores a kept directory again, with no session, no
-// status read and no paused recorder: it asks Deepgram only for what the directory does not hold.
+// decides anything. A measured word's audio is Deepgram's span trimmed to the loud frames inside
+// it (timelineTrimmed), and a word with none is not measured. Each measured word gets its window
+// and its outcome from the rule's own functions (internal/voice/gptlive/window.go), the ones the
+// session runs, on its session's own stream, and windows.jsonl holds them. -score scores a kept
+// directory again, with no session, no status read and no paused recorder: it asks Deepgram only
+// for what the directory does not hold.
 //
 // The verdict, per kind of question asked over every session (D22): PASS when every kind has at
 // least 100 measured words, every measured word's audio lies inside its window, and, but in
@@ -1854,10 +1856,11 @@ func loadTimelineTrace(dir string, later bool) (*timelineTrace, error) {
 	return tr, nil
 }
 
-// reportTimelineEvents reports what GPT-Live's other server events say (events.jsonl): how many
-// of each type came, when the session expires, its searches (delegations), its context window,
-// each info and error, and its close.
-func reportTimelineEvents(rep *timelineReport, ev *timelineEvents) {
+// reportTimelineEvents reports what the session's GPT-Live server events say (events.jsonl): how
+// many of each type came, when the session expires, its searches (delegations), its context
+// window, each info and error, and its close; loud is the stream's loud frames.
+func reportTimelineEvents(rep *timelineReport, tr *timelineTrace, loud []timelineSpan) {
+	ev := &tr.events
 	if !ev.kept {
 		rep.printf("GPT-Live events: none kept (no %s)", timelineEventsFile)
 		return
@@ -1883,8 +1886,24 @@ func reportTimelineEvents(rep *timelineReport, ev *timelineEvents) {
 	if len(ev.ratios) == 0 {
 		rep.printf("GPT-Live context window: no usage_ratio came; audio usage %.1f s", ev.usage)
 	} else {
-		last, top := ev.ratios[len(ev.ratios)-1], slices.MaxFunc(ev.ratios, func(a, b timelineRatio) int { return cmp.Compare(a.ratio, b.ratio) })
-		rep.printf("GPT-Live context window: usage_ratio last %.2f at %.1f s, highest %.2f at %.1f s; audio usage %.1f s", last.ratio, float64(last.at)/timelineRate, top.ratio, float64(top.at)/timelineRate, ev.usage)
+		top := 0
+		for i, r := range ev.ratios {
+			if r.ratio > ev.ratios[top].ratio {
+				top = i
+			}
+		}
+		last := ev.ratios[len(ev.ratios)-1]
+		line := fmt.Sprintf("GPT-Live context window: usage_ratio last %.2f at %.1f s, highest %.2f at %.1f s; audio usage %.1f s",
+			last.ratio, float64(last.at)/timelineRate, ev.ratios[top].ratio, float64(ev.ratios[top].at)/timelineRate, ev.usage)
+		if after := ev.ratios[top+1:]; len(after) > 0 {
+			low := slices.MinFunc(after, func(a, b timelineRatio) int { return cmp.Compare(a.ratio, b.ratio) })
+			if low.ratio < ev.ratios[top].ratio {
+				asked, answered := tr.answeredFrom(ev.ratios[top].at, loud)
+				line += fmt.Sprintf("; after its highest it fell to %.2f at %.1f s (GPT-Live starts a replacement voice engine within the session past 0.90 of the window), and the session answered %d of the %d questions asked after its highest",
+					low.ratio, float64(low.at)/timelineRate, answered, asked)
+			}
+		}
+		rep.printf("%s", line)
 	}
 	for _, note := range ev.notes {
 		rep.printf("GPT-Live %s", note)
@@ -1894,6 +1913,25 @@ func reportTimelineEvents(rep *timelineReport, ev *timelineEvents) {
 	} else {
 		rep.printf("GPT-Live session.closed: reason %s at %.1f s", ev.closed, float64(ev.closedAt)/timelineRate)
 	}
+}
+
+// answeredFrom is how many questions began at or after from, and how many of them were answered
+// (a loud frame in their answer, as reportTimelineQuestions counts it).
+func (tr *timelineTrace) answeredFrom(from int64, loud []timelineSpan) (asked, answered int) {
+	for i, q := range tr.questions {
+		if q.start < from {
+			continue
+		}
+		asked++
+		end := int64(math.MaxInt64)
+		if i+1 < len(tr.questions) {
+			end = tr.questions[i+1].start
+		}
+		if k := sort.Search(len(loud), func(k int) bool { return loud[k].start >= q.start }); k < len(loud) && loud[k].start < end {
+			answered++
+		}
+	}
+	return asked, answered
 }
 
 // reportTimelineWeb reports the web questions: how many, in how many answers GPT-Live began a
@@ -2022,6 +2060,65 @@ func timelineLoudFrames(deltas []timelineDelta, speeches []timelineSpeech) []gpt
 	return out
 }
 
+// timelineTrimmed is Deepgram's span for a word, [startMS, endMS) in ms, trimmed to the loud
+// frames (loud, in samples, in order) inside it and inside [from, to), the audio Deepgram was
+// given: from the first such frame's start to the last one's end, never past the span; ok is
+// false when no loud frame lies there. Deepgram may pad a word over the silence beside it, even
+// past the end of the audio it was given (the D23b rerun of 2026-12-15: "cup" ran 2.44 s past its
+// last loud frame and 1.94 s past its region's end, "bandsaw" 1.94 s and 1.44 s), and nothing is
+// said in exact-zero silence.
+func timelineTrimmed(startMS, endMS float64, loud []timelineSpan, from, to int64) (start, end float64, ok bool) {
+	first, last := timelineLoudInside(startMS, endMS, loud, from, to)
+	if last < first {
+		return 0, 0, false
+	}
+	return max(startMS, samplesMS(loud[first].start)), min(endMS, samplesMS(loud[last].end)), true
+}
+
+// timelineLoudInside is the first and last index of the loud frames (loud, in samples, in order)
+// inside [startMS, endMS) in ms and inside [from, to): those that end after its start and begin
+// before its end; last < first when there is none.
+func timelineLoudInside(startMS, endMS float64, loud []timelineSpan, from, to int64) (first, last int) {
+	s, e := startMS*timelinePerMS, endMS*timelinePerMS
+	first = sort.Search(len(loud), func(i int) bool { return float64(loud[i].end) > s && loud[i].start >= from })
+	last = first - 1
+	for i := first; i < len(loud) && float64(loud[i].start) < e && loud[i].start < to; i++ {
+		last = i
+	}
+	return first, last
+}
+
+// timelineLoudCentre is where the loud frames inside Deepgram's span for a word lie, the mean of
+// their centres in ms (timelineLoudInside, over all of loud); ok is false when there is none. It
+// moves only with the word's own loud audio: not with Deepgram padding the word over silence,
+// and by a few ms when its boundary falls a frame into the next word.
+func timelineLoudCentre(startMS, endMS float64, loud []timelineSpan) (centre float64, ok bool) {
+	first, last := timelineLoudInside(startMS, endMS, loud, 0, math.MaxInt64)
+	if last < first {
+		return 0, false
+	}
+	var sum float64
+	for _, f := range loud[first : last+1] {
+		sum += float64(f.start+f.end) / 2
+	}
+	return samplesMS(int64(math.Round(sum / float64(last-first+1)))), true
+}
+
+// timelineLoudSpans is pcm's loud 20 ms frames, counted from its first sample, in samples.
+func timelineLoudSpans(pcm []byte) []timelineSpan {
+	var out []timelineSpan
+	n := int64(len(pcm) / 2)
+	for f := int64(0); f < n; f += timelineFrame {
+		for i := f; i < min(f+timelineFrame, n); i++ {
+			if v := int16(binary.LittleEndian.Uint16(pcm[2*i:])); v >= timelineLoudPeak || v <= -timelineLoudPeak {
+				out = append(out, timelineSpan{f, min(f+timelineFrame, n)})
+				break
+			}
+		}
+	}
+	return out
+}
+
 // timelineWord is one Deepgram word matched to the transcript word it is: that word's index
 // among the transcript's words, its audio on the primary stream, in ms, and its offsets from
 // its transcript times, in ms.
@@ -2139,7 +2236,7 @@ func analyseRun(ctx context.Context, trs []*timelineTrace, dg *timelineDeepgram,
 	}
 	rep.printf("gptlive-timeline: %d GPT-Live sessions, %.1f s of primary stream in all", len(trs), samplesMS(stream)/1000)
 	for k, why := range trs[0].reopened {
-		rep.printf("session %d ended short: %s; the run went on in session %d (%s)", k+1, why, k+2, filepath.Base(trs[k+1].dir))
+		rep.printf("session %d ended short at %.1f s of its stream: %s; the run went on in session %d (%s)", k+1, samplesMS(trs[k].n)/1000, why, k+2, filepath.Base(trs[k+1].dir))
 	}
 	var sessions []*timelineSessionResult
 	for k, tr := range trs {
@@ -2236,7 +2333,7 @@ func analyseSession(ctx context.Context, tr *timelineTrace, dg *timelineDeepgram
 	var words []timelineWord
 	var coverage []coverageWord
 	matched := make([]int, len(regions))
-	untimed, next := 0, 0
+	untimed, silent, next := 0, 0, 0
 	for k, rg := range regions {
 		baseMS := samplesMS(rg.Region[0])
 		for i, hw := range rg.Words {
@@ -2254,7 +2351,13 @@ func analyseSession(ctx context.Context, tr *timelineTrace, dg *timelineDeepgram
 				untimed++
 				continue
 			}
-			start, end := baseMS+hw.Start*1000, baseMS+hw.End*1000
+			// The word's audio is the loud frames inside Deepgram's span, in the audio Deepgram
+			// was given (timelineTrimmed); a span with none holds no word of GPT-Live's.
+			start, end, loud := timelineTrimmed(baseMS+hw.Start*1000, baseMS+hw.End*1000, spans, rg.Region[0], rg.Region[1])
+			if !loud {
+				silent++
+				continue
+			}
 			words = append(words, timelineWord{
 				said: m, text: said[m].Norm, audioStartMS: start, audioEndMS: end,
 				endOff:   int64(math.Round(end - float64(said[m].EndMS))),
@@ -2282,7 +2385,7 @@ func analyseSession(ctx context.Context, tr *timelineTrace, dg *timelineDeepgram
 		reportTimelineQuestions(rep, tr, spans)
 		reportTimelineWeb(rep, tr)
 	}
-	reportTimelineEvents(rep, &tr.events)
+	reportTimelineEvents(rep, tr, spans)
 	anchored := 0
 	for _, a := range ruled.anchors {
 		if a.Reason == "" {
@@ -2310,7 +2413,7 @@ func analyseSession(ctx context.Context, tr *timelineTrace, dg *timelineDeepgram
 	} else {
 		uncovered = reportTimelineCoverage(rep, tr.questions, coverage, spans, speeches)
 	}
-	rep.printf("matching: %d transcript words and %d Deepgram words; %d occur once in each, %d of them dropped as out of order; no other word is measured", len(said), len(heardNorms), len(pairs)+crossed, crossed)
+	rep.printf("matching: %d transcript words and %d Deepgram words; %d occur once in each, %d of them dropped as out of order; %d with no loud frame inside Deepgram's span in its region, not measured; no other word is measured", len(said), len(heardNorms), len(pairs)+crossed, crossed, silent)
 	if untimed > 0 {
 		rep.printf("NOTE: %d words that occur once in each have a delta with no start_ms or end_ms, and are not measured", untimed)
 	}
@@ -3108,12 +3211,18 @@ func offsetStats(offsets []int64, high bool) string {
 // insertControl is control (b): a copy of a region's audio with 1,000 ms of zeros inserted
 // between its third and fourth words, transcribed again. Each word that occurs once in each
 // transcription (timelineUniquePairs) must move as the audio did: by at most 120 ms before the
-// insert, by 1,000 +- 120 ms after it. The two edges that touch the zeros, the third word's
-// end and the fourth's start, are not checked: a transcriber may give silence to the word
-// beside it.
+// insert, by 1,000 +- 120 ms after it. A word is where the loud frames inside its span lie, the
+// audio the scoring trims it to (timelineLoudCentre), in the audio each transcription was given;
+// a word with none, or one whose loud frames the zeros split, is not compared. Its trimmed edges
+// are not compared: Deepgram's boundary that falls in the silence before the next word in one
+// transcription and a frame into it in the other moves an edge by the whole silence between them
+// (control (b) of the D23b rerun, 2026-12-15: "arabic", 1,320 ms), and a word padded over
+// silence pads its span only.
 func insertControl(ctx context.Context, dg *timelineDeepgram, audio []byte, before []deepgramWord) (string, bool) {
-	cut := int64(math.Round((before[2].End + before[3].Start) / 2 * timelineRate))
-	cut = max(0, min(cut, int64(len(audio)/2)))
+	// The zeros go in on a 20 ms frame's boundary, so that every loud frame of the copy is one of
+	// the region's, moved or not: a word is where its loud frames lie.
+	cut := int64(math.Round((before[2].End+before[3].Start)/2*timelineRate/timelineFrame)) * timelineFrame
+	cut = max(0, min(cut, int64(len(audio)/2)/timelineFrame*timelineFrame))
 	inserted := make([]byte, 0, len(audio)+2*timelineInsert)
 	inserted = append(inserted, audio[:2*cut]...)
 	inserted = append(inserted, make([]byte, 2*timelineInsert)...)
@@ -3136,28 +3245,24 @@ func insertControl(ctx context.Context, dg *timelineDeepgram, audio []byte, befo
 	}
 	// A word is compared only with the one word of its text in the other transcription.
 	pairs, _ := timelineUniquePairs(beforeNorms, afterNorms)
+	beforeLoud, afterLoud := timelineLoudSpans(audio), timelineLoudSpans(inserted)
+	cutMS := samplesMS(cut)
 	for _, p := range pairs {
 		i, j := p.said, p.heard
-		// Before the zeros, the third word's end touches them; after, the fourth's start.
-		moves := []float64{(after[j].Start - before[i].Start) * 1000, (after[j].End - before[i].End) * 1000}
+		b, okBefore := timelineLoudCentre(before[i].Start*1000, before[i].End*1000, beforeLoud)
+		a, okAfter := timelineLoudCentre(after[j].Start*1000, after[j].End*1000, afterLoud)
+		if first, last := timelineLoudInside(before[i].Start*1000, before[i].End*1000, beforeLoud, 0, math.MaxInt64); !okBefore || !okAfter ||
+			samplesMS(beforeLoud[first].start) < cutMS && cutMS < samplesMS(beforeLoud[last].end) {
+			continue
+		}
 		if i <= 2 {
 			nBefore++
-			if i == 2 {
-				moves = moves[:1]
-			}
-			for _, d := range moves {
-				worstBefore = max(worstBefore, math.Abs(d))
-				ok = ok && math.Abs(d) <= timelineInsertTolerance
-			}
+			worstBefore = max(worstBefore, math.Abs(a-b))
+			ok = ok && math.Abs(a-b) <= timelineInsertTolerance
 		} else {
 			nAfter++
-			if i == 3 {
-				moves = moves[1:]
-			}
-			for _, d := range moves {
-				lowAfter, highAfter = min(lowAfter, d), max(highAfter, d)
-				ok = ok && math.Abs(d-moved) <= timelineInsertTolerance
-			}
+			lowAfter, highAfter = min(lowAfter, a-b), max(highAfter, a-b)
+			ok = ok && math.Abs(a-b-moved) <= timelineInsertTolerance
 		}
 	}
 	if nBefore == 0 || nAfter == 0 {
