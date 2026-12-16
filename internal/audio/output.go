@@ -60,7 +60,8 @@ const outputAhead = 100 * time.Millisecond
 // history a Drop can give back (mixFrame).
 const speechEndHold = 100 * time.Millisecond
 
-// outputCloseWait is how long Close waits for the mixer to close its stream.
+// outputCloseWait is how long Close waits for the mixer to close its stream
+// (OutputConfig.CloseWait).
 const outputCloseWait = 5 * time.Second
 
 var (
@@ -125,6 +126,9 @@ type OutputConfig struct {
 	// IdleClose is how long the stream stays open with nothing queued; 0 is
 	// OutputIdleClose.
 	IdleClose time.Duration
+	// CloseWait is how long Close waits for the mixer to finish with its
+	// stream; 0 is outputCloseWait. Tests set it.
+	CloseWait time.Duration
 	// Open opens a stream on the device and reports its rate; nil opens the
 	// speaker device (OpenSpeakerStream). Tests set it.
 	Open func(device string) (stream PlaybackStream, rate int, err error)
@@ -683,6 +687,9 @@ func NewOutput(cfg OutputConfig) *Output {
 	if cfg.IdleClose <= 0 {
 		cfg.IdleClose = OutputIdleClose
 	}
+	if cfg.CloseWait <= 0 {
+		cfg.CloseWait = outputCloseWait
+	}
 	if cfg.Open == nil {
 		cfg.Open = OpenSpeakerStream
 	}
@@ -1035,8 +1042,9 @@ func (o *Output) CancelPlaybacks(ps ...*Playback) (ended []*Playback) {
 // audio: queued, in its input's resampler's filter, or at a stream position
 // that the device may hold or a take-back play again (the input's history).
 // It goes false once the stream has moved past all of it by the history a
-// take-back can give back, or a cut took it off. It takes only the Output's
-// mu.
+// take-back can give back, a cut took it off, or the stream has ended: its
+// Close returned, or the Output's Close gave it up (endStream). It takes only
+// the Output's mu.
 func (p *Playback) Holds() bool {
 	o, in := p.out, p.in
 	o.mu.Lock()
@@ -1208,7 +1216,12 @@ func (o *Output) OnSpeech(fn func(SpeechEvent)) (remove func()) {
 }
 
 // Close ends every playback with ErrOutputClosed and closes the stream. It
-// waits up to outputCloseWait for a stream write under way to return.
+// waits up to CloseWait for the mixer to finish with the stream: for a write
+// under way, and the stream's own Close, to return. Past that it gives the
+// stream up, and with it whose audio the stream's positions held
+// (endStream): nothing can cut what the device still has once the Output no
+// longer waits for it, so no playback is held by it, and those owners go now
+// rather than when, if ever, the stalled call returns.
 func (o *Output) Close() error {
 	o.mu.Lock()
 	if !o.closed {
@@ -1221,8 +1234,9 @@ func (o *Output) Close() error {
 	select {
 	case <-o.done:
 		return nil
-	case <-time.After(outputCloseWait):
-		return errors.New("speaker output: a stream write did not return")
+	case <-time.After(o.cfg.CloseWait):
+		o.endStream()
+		return fmt.Errorf("speaker output: the stream did not finish within %v", o.cfg.CloseWait)
 	}
 }
 
@@ -2041,15 +2055,15 @@ func (o *Output) closeIdle() {
 	o.endSpeeches(now, false)
 }
 
-// endStream lets go, once a stream has closed or did not open, of whose
-// audio its positions held: each input's history owners (histOwn) and the
-// last frame's (frameOwn); and, of an input with nothing left to play, its
-// last playback, the ones the resampler held, and the record of whose queued
-// samples each recent position held (held, heldBy, landed, landedBy). A
-// closed stream gives no audio back, so no take-back reads them, and Holds
-// says nothing of it can play again; and a playback's owner (Begin), such as
-// a voice's exchange, would otherwise stay reachable through them for as
-// long as the Output lives. The next stream counts its positions afresh
+// endStream lets go, once a stream has closed or did not open, or Close has
+// given up waiting for it, of whose audio its positions held: each input's
+// history owners (histOwn) and the last frame's (frameOwn); and, of an input
+// with nothing left to play, its last playback, the ones the resampler held,
+// and the record of whose queued samples each recent position held (held,
+// heldBy, landed, landedBy). No take-back reads them then, so Holds says
+// nothing of it can play again; and a playback's owner (Begin), such as a
+// voice's exchange, would otherwise stay reachable through them for as long
+// as the Output lives. The next stream counts its positions afresh
 // (startStream).
 func (o *Output) endStream() {
 	o.mu.Lock()

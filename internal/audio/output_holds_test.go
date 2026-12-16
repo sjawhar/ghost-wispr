@@ -295,6 +295,61 @@ func TestHoldsUntilTheStreamsCloseDropsItsBuffer(t *testing.T) {
 	}
 }
 
+// TestHoldsEndsWhenCloseGivesUpAStalledStream fails if a playback whose
+// audio the device buffers is not held while its stream's Close is slow, or
+// is still held once the Output's Close has given that stream up (Sol's
+// review of #285, round 9: a Close that never returns kept 480 history
+// positions and 240 of the last frame naming the playback, and Holds true,
+// for good). The stream takes the first 10 ms of p's 20 ms and fails the
+// second write; its Close waits for the test, past the Output's Close's
+// 100 ms wait (CloseWait).
+func TestHoldsEndsWhenCloseGivesUpAStalledStream(t *testing.T) {
+	st := &closeGateStream{failAt: 2, closeEntered: make(chan struct{}), closeRelease: make(chan struct{}), closed: make(chan struct{})}
+	gate := make(chan struct{})
+	open := sync.OnceFunc(func() { close(gate) })
+	release := sync.OnceFunc(func() { close(st.closeRelease) })
+	out := NewOutput(OutputConfig{CloseWait: 100 * time.Millisecond, Open: func(string) (PlaybackStream, int, error) { <-gate; return st, 24000, nil }})
+	t.Cleanup(func() { open(); release(); _ = out.Close() })
+	p := out.Begin(InputVoice, "p")
+	if err := p.WriteAll(context.Background(), holdsTone(480, 1700), AudioFormat{SampleRate: 24000, Channels: 1, Encoding: EncodingPCM16}); err != nil {
+		t.Fatal(err)
+	}
+	open()
+	st.reach(t, st.closeEntered, "its Close")
+	if !p.Holds() {
+		t.Error("the playback is not held while the stream's Close is slow and the device buffers its audio")
+	}
+	if err := out.Close(); err == nil {
+		t.Fatal("control: the Output's Close did not report the stream it gave up")
+	}
+	select {
+	case <-out.done:
+		t.Fatal("control: the mixer finished: the stream's Close did not stall")
+	default:
+	}
+	out.mu.Lock()
+	history, frame := 0, 0
+	for i := range p.in.histOwn {
+		if p.in.histOwn[i].has(p) {
+			history++
+		}
+	}
+	for i := range p.in.frameOwn {
+		if p.in.frameOwn[i].has(p) {
+			frame++
+		}
+	}
+	out.mu.Unlock()
+	if p.Holds() || history != 0 || frame != 0 {
+		t.Errorf("once the Output gave the stalled stream up, Holds is %v, and %d history and %d last-frame positions name the playback", p.Holds(), history, frame)
+	}
+	release()
+	st.reach(t, out.done, "the end of the mixer, once the stream's Close returned")
+	if p.Holds() {
+		t.Error("the playback is held after the stream's Close returned")
+	}
+}
+
 // TestAFailedStreamLetsGoOfItsPlaybacks fails if the Output keeps a playback
 // reachable once its stream failed and closed: four playbacks of one 192 kHz
 // sample each meet in one 48 kHz position, and the stream fails its first
