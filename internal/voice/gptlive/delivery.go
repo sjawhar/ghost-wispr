@@ -5,6 +5,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -43,7 +44,63 @@ func (s *session) decideDeliveryLocked() {
 	for f := range s.pendingDelivery {
 		s.decideFragmentWordsLocked(f)
 	}
+	// The resumed audio of a watched gap went quiet for H2's 2 s with no
+	// new text: it was the answer's own, its text all come before the gap.
+	if g := s.gapWatch; g != nil && n-s.lastLoudEnd >= DeliveryRule.QuietMS*perMS {
+		s.reportGapLocked(g)
+	}
 	s.trimDeliveryLocked(keep)
+}
+
+// midAnswerGap is a quiet of the stream, from the end of one loud frame to
+// the start of the next, and the answer's last text fragment before it.
+type midAnswerGap struct {
+	from, to int64
+	fragment string
+}
+
+// watchGapLocked watches the quiet that ends at start, where loud audio
+// resumes, when it may have recorded words as heard before they played
+// (Sami's answer to the D18 residuals, dispatch://INFRA-7459/ask/4b03cb5c-8786-425e-ae1c-ae95def6b396):
+// it lasted H2's 2 s or more, so H2 released the words whose windows had
+// ended; all text so far came before it, so the audio after it can be
+// text already decided; and a word was confirmed during it. Whether the
+// resumed audio is that answer's own is known only once it has played:
+// text that comes with it ends the watch (a new answer, or an answer
+// after a search, whose text comes with its audio), and a quiet of 2 s
+// after it with none reports it (decideDeliveryLocked), as does the
+// session's end. The caller holds mu.
+func (s *session) watchGapLocked(start int64) {
+	from := s.lastLoudEnd
+	if from == 0 || s.gapWatch != nil || start-from < DeliveryRule.QuietMS*perMS ||
+		len(s.arrivals) == 0 || s.arrivals[len(s.arrivals)-1] > from {
+		return
+	}
+	if !slices.ContainsFunc(s.wordStates, func(st wordState) bool {
+		return st.outcome == voice.OutcomeConfirmed && st.at > from && st.at <= start
+	}) {
+		return
+	}
+	g := &midAnswerGap{from: from, to: start}
+	for j := len(s.frags) - 1; j >= 0; j-- {
+		if s.frags[j].Lettered() {
+			g.fragment = s.frags[j].EventID
+			break
+		}
+	}
+	s.gapWatch = g
+}
+
+// reportGapLocked emits g as a MidAnswerGap, with the speech its resumed
+// audio played in, and ends the watch. The caller holds mu.
+func (s *session) reportGapLocked(g *midAnswerGap) {
+	s.gapWatch = nil
+	var speech uint64
+	if k := sort.Search(len(s.loud), func(k int) bool { return s.loud[k].Start >= g.to }); k < len(s.loud) {
+		speech = s.loud[k].Speech
+	}
+	s.emit(&voice.TalkEvent{Kind: voice.MidAnswerGap, Speech: speech, Fragment: g.fragment,
+		Gap: time.Duration((g.to - g.from) * int64(time.Second) / SampleRate), At: time.Now()})
 }
 
 // arrivalOf is when word i's text arrived: its first lettered fragment's

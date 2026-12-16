@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -69,7 +70,48 @@ func (s *session) decideDeliveryLocked() {
 	for f := range s.pendingDelivery {
 		s.decideFragmentWordsLocked(f)
 	}
+	if g := s.gapWatch; g != nil && n-s.lastLoudEnd >= DeliveryRule.QuietMS*perMS {
+		s.reportGapLocked(g)
+	}
 	s.trimDeliveryLocked(keep)
+}
+
+// midAnswerGap, watchGapLocked and reportGapLocked are delivery.go's,
+// unchanged: no fault touches them.
+type midAnswerGap struct {
+	from, to int64
+	fragment string
+}
+
+func (s *session) watchGapLocked(start int64) {
+	from := s.lastLoudEnd
+	if from == 0 || s.gapWatch != nil || start-from < DeliveryRule.QuietMS*perMS ||
+		len(s.arrivals) == 0 || s.arrivals[len(s.arrivals)-1] > from {
+		return
+	}
+	if !slices.ContainsFunc(s.wordStates, func(st wordState) bool {
+		return st.outcome == voice.OutcomeConfirmed && st.at > from && st.at <= start
+	}) {
+		return
+	}
+	g := &midAnswerGap{from: from, to: start}
+	for j := len(s.frags) - 1; j >= 0; j-- {
+		if s.frags[j].Lettered() {
+			g.fragment = s.frags[j].EventID
+			break
+		}
+	}
+	s.gapWatch = g
+}
+
+func (s *session) reportGapLocked(g *midAnswerGap) {
+	s.gapWatch = nil
+	var speech uint64
+	if k := sort.Search(len(s.loud), func(k int) bool { return s.loud[k].Start >= g.to }); k < len(s.loud) {
+		speech = s.loud[k].Speech
+	}
+	s.emit(&voice.TalkEvent{Kind: voice.MidAnswerGap, Speech: speech, Fragment: g.fragment,
+		Gap: time.Duration((g.to - g.from) * int64(time.Second) / SampleRate), At: time.Now()})
 }
 
 // arrivalOf is when word i's text arrived: its first lettered fragment's

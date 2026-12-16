@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
@@ -193,6 +194,10 @@ type Loop struct {
 	sounds         map[*loopSound]struct{}  // sounds playing on the chime input
 
 	pendingAnnouncements map[int64]pendingReplyAnnouncement // protected by mu
+
+	// midAnswerGaps counts the voice's MidAnswerGap events since the loop
+	// started (MidAnswerGaps).
+	midAnswerGaps atomic.Int64
 }
 
 // talk is one conversation of the voice.
@@ -431,6 +436,14 @@ func (l *Loop) SessionStarted(sessionID string, seq uint64) {
 			l.settleLocked(ex, sessionID)
 		}
 	}
+}
+
+// MidAnswerGaps is how many times the voice reported, since the loop
+// started, that its audio resumed after a quiet of 2 s or more in the
+// middle of an answer whose text had all come (MidAnswerGap): each one
+// can record words as heard before they played.
+func (l *Loop) MidAnswerGaps() int64 {
+	return l.midAnswerGaps.Load()
 }
 
 // SessionEnded drops what the loop holds of the meeting that ended: its
@@ -1214,6 +1227,14 @@ func (tk *talk) speechStartedLocked(e *TalkEvent) {
 
 func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
 	if l.closed {
+		return
+	}
+	if e.Kind == MidAnswerGap {
+		// Counted and logged whether the talk is open or closing: the
+		// words it concerns were already recorded.
+		l.midAnswerGaps.Add(1)
+		l.timingLocked("mid_answer_gap", tk.sessionID, monoclock.Now(),
+			"gap_ms", e.Gap.Milliseconds(), "speech", e.Speech, "fragment", e.Fragment)
 		return
 	}
 	if tk.closing {

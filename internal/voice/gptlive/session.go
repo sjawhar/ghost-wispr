@@ -306,9 +306,14 @@ type session struct {
 	// loud is the stream's loud 20 ms frames with their speech, kept with
 	// dispositions back to keptFrom; guardAfter is the end of the last loud
 	// frame G-b has checked.
-	loud             []LoudFrame
-	keptFrom         int64
-	guardAfter       int64
+	loud       []LoudFrame
+	keptFrom   int64
+	guardAfter int64
+	// lastLoudEnd is the end of the stream's last loud frame (0 before
+	// any); gapWatch is a mid-answer gap whose resumed audio is under
+	// watch (watchGapLocked), nil for none.
+	lastLoudEnd      int64
+	gapWatch         *midAnswerGap
 	delivery         []*deliveryFragment
 	deliveryKeys     map[string]struct{}
 	pendingDelivery  map[*deliveryFragment]struct{}
@@ -452,7 +457,10 @@ func (s *session) addDispositionLocked(start int64, pcm []byte, kind deliveryDis
 		end := min(off+loudFrame, samples)
 		for i := off; i < end; i++ {
 			if v := int16(binary.LittleEndian.Uint16(pcm[2*i:])); v >= loudPeak || v <= -loudPeak {
-				s.loud = append(s.loud, LoudFrame{Span: Span{Start: start + int64(off), End: start + int64(end)}, Speech: speech})
+				frame := LoudFrame{Span: Span{Start: start + int64(off), End: start + int64(end)}, Speech: speech}
+				s.watchGapLocked(frame.Start)
+				s.loud = append(s.loud, frame)
+				s.lastLoudEnd = frame.End
 				break
 			}
 		}
@@ -1126,6 +1134,9 @@ func (s *session) addTranscriptLocked(fragment Fragment, f *deliveryFragment) {
 	s.frags = append(s.frags, fragment)
 	if fragment.Lettered() {
 		s.arrivals = append(s.arrivals, fragment.N)
+		// Text came with the resumed audio: it is a new answer's, or the
+		// answer's text had not all come before the quiet.
+		s.gapWatch = nil
 	}
 	s.reset = Reset(s.frags)
 	s.words = TranscriptWords(s.frags)
@@ -2148,6 +2159,9 @@ func (s *session) finishLocked(err error) {
 	s.closed = true
 	for f := range s.pendingDelivery {
 		s.decideFragmentLocked(f, voice.OutcomeUnknown)
+	}
+	if g := s.gapWatch; g != nil {
+		s.reportGapLocked(g)
 	}
 	clear(s.delegations)
 	clear(s.responses)

@@ -242,6 +242,11 @@ type ControlHooks struct {
 	CallSilent func() bool
 	// CallStatus is GET /api/status's call object; nil leaves it out.
 	CallStatus func() call.Status
+	// MidAnswerGaps is GET /api/status's voice.mid_answer_gaps: how many
+	// times since the service started GPT-Live's audio resumed after a
+	// quiet of 2 s or more in the middle of an answer whose text had all
+	// come (voice.MidAnswerGap). nil leaves the voice object out.
+	MidAnswerGaps func() int64
 	// RouteHandler, when set, is given each route as it registers, with its
 	// handler, and its result serves the route: a test lists the routes the
 	// server registers, and which of them it reached. nil serves each route

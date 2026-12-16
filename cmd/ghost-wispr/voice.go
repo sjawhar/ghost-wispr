@@ -102,6 +102,15 @@ func (l *voiceLink) Deliver(ctx context.Context, message *envoy.Message) error {
 	return errors.New("voice: the exchange loop is not ready")
 }
 
+// MidAnswerGaps is the voice's count of GPT-Live's mid-answer gaps since it
+// started, GET /api/status's voice.mid_answer_gaps; 0 before it starts.
+func (l *voiceLink) MidAnswerGaps() int64 {
+	if v, ok := l.get().(interface{ MidAnswerGaps() int64 }); ok {
+		return v.MidAnswerGaps()
+	}
+	return 0
+}
+
 // The Concierge may first wait for an in-flight send, then send cancellation
 // notices, each with its 10 s send deadline. Reserve 5 s of the unit's 30 s
 // shutdown budget for Envoy's close.
@@ -397,6 +406,15 @@ func (s *engineSwitch) Deliver(ctx context.Context, message *envoy.Message) erro
 		return loop.Deliver(ctx, message)
 	}
 	return errors.New("voice: the exchange loop cannot yet receive Envoy messages")
+}
+
+// MidAnswerGaps is the exchange loop's count of GPT-Live's mid-answer gaps
+// (voice.Loop.MidAnswerGaps); the Supervisor's engines report none.
+func (s *engineSwitch) MidAnswerGaps() int64 {
+	if loop, ok := s.loop.(interface{ MidAnswerGaps() int64 }); ok {
+		return loop.MidAnswerGaps()
+	}
+	return 0
 }
 
 // named is the side voice.engine names now.

@@ -71,6 +71,13 @@ const (
 	Err
 	Closed
 	Delivered
+	// MidAnswerGap says that a voice's audio resumed after a quiet of 2 s or
+	// more in the middle of an answer, after all of the answer's text had
+	// come, while words of it were confirmed during the quiet: those words
+	// can be recorded as heard before they played. Gap is the quiet,
+	// Speech the speech that resumed, Fragment the answer's last text
+	// fragment. A count of these, not a fault: GPT-Live reports it.
+	MidAnswerGap
 )
 
 // Outcome describes the final disposition of a speech fragment.
@@ -96,6 +103,7 @@ type TalkEvent struct {
 	HandedAt  time.Time
 	CallID    string
 	Err       error
+	Gap       time.Duration // a MidAnswerGap's quiet, on the voice's stream
 	At        time.Time
 }
 

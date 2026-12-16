@@ -1307,8 +1307,20 @@ func OpenAPISpec() map[string]any {
 							"content": map[string]any{
 								"application/json": map[string]any{
 									"schema": map[string]any{
-										"type":       "object",
-										"properties": map[string]any{"call": callStatusSchema},
+										"type": "object",
+										"properties": map[string]any{
+											"call": callStatusSchema,
+											"voice": map[string]any{
+												"type":        "object",
+												"description": "The meeting voice's counts since the service started",
+												"properties": map[string]any{
+													"mid_answer_gaps": map[string]any{
+														"type":        "integer",
+														"description": "Times GPT-Live's audio resumed after a quiet of 2 s or more in the middle of an answer whose text had all come; each can record words as heard before they played (README, Meeting voice)",
+													},
+												},
+											},
+										},
 									},
 								},
 							},
