@@ -1945,14 +1945,17 @@ provider with its key.
    "engine hum. Together", and gave "together" the audio of "hum" and the pause after it, 105 ms
    before its window. So each word whose audio lies outside its window is given to Deepgram again,
    that audio alone (a re-listen, kept with the SHA-256 of that audio in `deepgram-relisten.json`,
-   in the word's `windows.jsonl` line, and named in the report). When Deepgram hears at least one
-   word there and none of them could be the word, the word is unknown ("Deepgram's span holds
-   another word: cum"), keeps its window but has no coverage, and does not count toward its kind's
-   100 words. A heard word could be the word when the heard words, joined, hold it ("to get her"
-   for "together"), or when it is three letters or more that begin or end it ("her"), apostrophes
-   aside; a word that is only punctuation is no word. When Deepgram hears the word, hears nothing
-   or gives no answer, the word stays outside and FAILs. A kept re-listen is used again only for the
-   same audio. Each measured word belongs to the
+   in the word's `windows.jsonl` line, and named in the report). A re-listen alone never takes a
+   word out. The word is unknown ("Deepgram's span holds another word: cum"), keeps its window but
+   has no coverage, and does not count toward its kind's 100 words, only when both hold:
+   Deepgram's transcript left out the transcript word right before or after it (named in
+   `omitted_beside` and in the report), so its span may hold that word; and Deepgram heard at least
+   one word in the clip, none of which could be the word. Heard words could be the word when, alone
+   or joined, they are the same, hold it, are any part of its start or end ("to" for "together"),
+   sound the same ("too" for "two", "write" for "right"), say the same number ("21" for
+   "twenty-one"), or say a contraction in full ("will not" for "won't"); a word that is only
+   punctuation is no word. Otherwise the word stays outside and FAILs. A kept re-listen is used
+   again only for the same audio. Each measured word belongs to the
    question whose answer holds its audio, but for a word whose audio comes after a search timed
    out in its session: it belongs to the question whose search timed out and is unknown ("after
    a search timed out"), since nothing tells a late search's answer from a later question's own.

@@ -94,6 +94,9 @@ func TestASpanThatHoldsAnotherWordIsUnknown(t *testing.T) {
 		{"Deepgram hears the word split", fakeClip{words: []deepgramWord{{Word: "to", End: 0.2}, {Word: "get", Start: 0.2, End: 0.4}, {Word: "her", Start: 0.4, End: 0.6}}}, fail, "to get her", ""},
 		{"Deepgram hears the word's end", fakeClip{words: []deepgramWord{{Word: "her", Start: 0.4, End: 0.6}}}, fail, "her", ""},
 		{"Deepgram hears the word's start", fakeClip{words: []deepgramWord{{Word: "toget", End: 0.4}}}, fail, "toget", ""},
+		// Sol's probe on PR #294, round 2: a clip cut to the word's first letters, at 0ccbb835
+		// UNKNOWN with "hum" left out beside it.
+		{"Deepgram hears the word's first letters", fakeClip{words: []deepgramWord{{Word: "to", End: 0.2}}}, fail, "to", ""},
 		{"Deepgram hears an empty word", fakeClip{words: []deepgramWord{{Word: "", End: 0.3}}}, fail, "", ""},
 		{"Deepgram hears only punctuation", fakeClip{words: []deepgramWord{{Word: "...", End: 0.3}}}, fail, "...", ""},
 	} {
@@ -186,9 +189,12 @@ func TestAKeptRelistenIsOnlyForItsOwnAudio(t *testing.T) {
 }
 
 // TestARelistenIsAnotherWordOnlyWhenNoHeardWordsCouldBeTheTarget fails if otherWord takes a clip
-// for another word's when its heard words, normalised, could be the target: joined, they hold it,
-// or one of three letters or more begins or ends it, apostrophes aside; or when it heard no word
-// that normalises to anything; and if it does not when it heard only other words.
+// for another word's when a run of its heard words, normalised, could be the target: the same,
+// joined into it or holding it, any part of its start or end, the same sound, the same number,
+// or a contraction said in full; or when it heard no word that normalises to anything; and if it
+// does not when it heard only other words. Sol's ten rows on PR #294, round 2 (homophones,
+// contractions said in full, a number past twenty, a clip cut to the word's first letters) each
+// read as another word at 0ccbb835.
 func TestARelistenIsAnotherWordOnlyWhenNoHeardWordsCouldBeTheTarget(t *testing.T) {
 	for _, tc := range []struct {
 		target string
@@ -201,13 +207,28 @@ func TestARelistenIsAnotherWordOnlyWhenNoHeardWordsCouldBeTheTarget(t *testing.T
 		{"together", []string{"Together!"}, false},
 		{"together", []string{"her"}, false},
 		{"together", []string{"toget"}, false},
-		{"together", []string{"to"}, true}, // two letters: no evidence it is the target's start
 		{"lowfrequency", []string{"low", "frequency"}, false},
 		{"can't", []string{"cant"}, false},
 		{"weekend", []string{"week"}, false},
 		{"together", []string{""}, false},
 		{"together", []string{"...", "—"}, false},
 		{"together", []string{}, false},
+		// Sol's rows on PR #294, round 2.
+		{"two", []string{"too"}, false},
+		{"four", []string{"for"}, false},
+		{"right", []string{"write"}, false},
+		{"won't", []string{"will", "not"}, false},
+		{"i'm", []string{"I", "am"}, false},
+		{"we've", []string{"we", "have"}, false},
+		{"twentyone", []string{"21"}, false},
+		{"together", []string{"to"}, false},
+		{"inside", []string{"in"}, false},
+		{"xray", []string{"x"}, false},
+		// More of the same kinds.
+		{"one", []string{"won"}, false},
+		{"twohundredandfive", []string{"205"}, false},
+		{"they're", []string{"they", "are"}, false},
+		{"together", []string{"cum", "hum"}, true},
 	} {
 		rl := timelineRelisten{Heard: tc.heard}
 		if got := rl.otherWord(tc.target); got != tc.other {

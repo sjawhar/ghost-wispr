@@ -2381,14 +2381,33 @@ func timelineLoudSpans(pcm []byte) []timelineSpan {
 
 // timelineWord is one Deepgram word matched to the transcript word it is: that word's index
 // among the transcript's words, its audio on the primary stream, in ms, its offsets from its
-// transcript times, in ms, and whether that audio is only the edge of a neighbouring word's
-// (timelineOnlyNeighbours).
+// transcript times, in ms, whether that audio is only the edge of a neighbouring word's
+// (timelineOnlyNeighbours), and the transcript words right beside it that Deepgram left out
+// (timelineOmittedBeside).
 type timelineWord struct {
 	said                     int
 	text                     string
 	audioStartMS, audioEndMS float64
 	endOff, startOff         int64
 	neighbour                bool
+	omitted                  []string
+}
+
+// timelineOmittedBeside is the transcript words right before and right after said word m, which
+// Deepgram's word i of heard is, that Deepgram's transcript left out: the word before is left out
+// when Deepgram's word before i is the transcript's word two before m, and the one between differs
+// from it; the word after likewise. In the D23d run of 2026-12-16 the transcript said "engine hum.
+// Together" and Deepgram "engine together": "hum" was left out before "together". Where Deepgram's
+// neighbour is neither, the alignment shows nothing, and no word is named.
+func timelineOmittedBeside(said []gptlive.Word, m int, heard []deepgramWord, i int) []string {
+	var omitted []string
+	if i >= 1 && m >= 2 && gptlive.NormWord(heard[i-1].Word) == said[m-2].Norm && said[m-1].Norm != said[m-2].Norm {
+		omitted = append(omitted, said[m-1].Norm)
+	}
+	if i+1 < len(heard) && m+2 < len(said) && gptlive.NormWord(heard[i+1].Word) == said[m+2].Norm && said[m+1].Norm != said[m+2].Norm {
+		omitted = append(omitted, said[m+1].Norm)
+	}
+	return omitted
 }
 
 // coverageWord is a word returned by Deepgram, including those excluded from the
@@ -2473,59 +2492,17 @@ func timelineRegions(ctx context.Context, tr *timelineTrace, dg *timelineDeepgra
 	return regions, nil
 }
 
-// timelineRelisten is one re-listen (relistenOutside): the audio the instrument took for a word
-// outside its window, [Clip[0], Clip[1]) in samples, with SHA256, the hex SHA-256 of its PCM
-// bytes, given to Deepgram alone, and the words it heard there as it wrote them, or Error, why it
-// gave none. deepgram-relisten.json keeps each re-listen Deepgram answered, as
-// deepgram-regions.json keeps the regions.
-type timelineRelisten struct {
-	Clip   [2]int64 `json:"clip"`
-	SHA256 string   `json:"sha256"`
-	Heard  []string `json:"heard"`
-	Error  string   `json:"error,omitempty"`
-}
-
-// relistenAffixMin is the shortest heard word that, as the start or end of the target, is taken
-// for the target cut short: a clip whose edge cuts the word can be heard as its first or last part.
-const relistenAffixMin = 3
-
-// otherWord says whether the re-listen is positive evidence that its clip holds a word other
-// than target, a normalised transcript word. Only Deepgram's words that normalise to something
-// count: with none, or with no answer, the re-listen is no evidence. Nor is it when the heard
-// words could be the target, compared without apostrophes ("cant" for "can't"): when, joined with
-// no space between them, they hold it (a run of heard words that holds the target is part of the
-// whole: "to get her" holds "together", "low frequency" holds "lowfrequency"), or when one of them
-// of at least relistenAffixMin letters begins or ends it ("her" for "together", "week" for
-// "weekend"). These comparisons only ever keep a word outside, never take it out.
-func (rl *timelineRelisten) otherWord(target string) bool {
-	if rl.Error != "" {
-		return false
-	}
-	bare := func(w string) string { return strings.ReplaceAll(w, "'", "") }
-	target = bare(target)
-	var heard []string
-	for _, h := range rl.Heard {
-		if w := bare(gptlive.NormWord(h)); w != "" {
-			heard = append(heard, w)
-		}
-	}
-	if len(heard) == 0 || strings.Contains(strings.Join(heard, ""), target) {
-		return false
-	}
-	return !slices.ContainsFunc(heard, func(w string) bool {
-		return len(w) >= relistenAffixMin && (strings.HasPrefix(target, w) || strings.HasSuffix(target, w))
-	})
-}
-
 // relistenOutside asks Deepgram again, for each measured word whose audio lies outside its
 // window, for the words in that audio alone: Deepgram's span for the word, less its silent ends,
 // which is what lies outside. Deepgram can leave a word out of a region and stretch the next
 // one's span over it: in the D23d run of 2026-12-16 it heard "engine together" for "engine hum.
 // Together", and gave "together" hum's audio and the pause after it, 105 ms before the window
-// of "together", whose own audio lay inside. When the clip holds words and none of them could be
-// the word (otherWord), its span holds another word: the word is unknown (unknownOtherWord) and
-// unattributed. When Deepgram hears the word there, hears nothing, or gives no answer, the word
-// stays outside: that is no evidence its span is another word's. A re-listen
+// of "together", whose own audio lay inside. The word is unknown (unknownOtherWord) and
+// unattributed only when both hold: Deepgram's transcript left out the transcript word right
+// before or after it (timelineWord.omitted), so its span may hold that word; and the clip holds
+// words none of which could be the word (otherWord). A re-listen alone never takes a word out:
+// when Deepgram hears the word there, hears nothing, hears only what could be the word, or gives
+// no answer, or when no word beside it was left out, the word stays outside. A re-listen
 // deepgram-relisten.json holds for the same clip, its bounds and the SHA-256 of its PCM, is read
 // from there, not asked again; one for other audio at the same bounds is not used.
 func relistenOutside(ctx context.Context, tr *timelineTrace, dg *timelineDeepgram, scored []timelineScored, pcm io.ReaderAt) error {
@@ -2574,7 +2551,7 @@ func relistenOutside(ctx context.Context, tr *timelineTrace, dg *timelineDeepgra
 			}
 		}
 		s.relisten = &rl
-		if rl.otherWord(s.word.text) {
+		if len(s.word.omitted) > 0 && rl.otherWord(s.word.text) {
 			s.unknown, s.unattributed = unknownOtherWord, true
 		}
 	}
@@ -2591,8 +2568,9 @@ func relistenOutside(ctx context.Context, tr *timelineTrace, dg *timelineDeepgra
 	return nil
 }
 
-// reportTimelineRelistens reports each re-listen: the word, its clip and window, what Deepgram
-// heard in the clip alone, and what that decided.
+// reportTimelineRelistens reports each re-listen: the word, its clip and window, the words right
+// beside it that Deepgram's transcript left out, what Deepgram heard in the clip alone, and what
+// that decided.
 func reportTimelineRelistens(rep *timelineReport, scored []timelineScored) {
 	for i := range scored {
 		s := &scored[i]
@@ -2600,18 +2578,24 @@ func reportTimelineRelistens(rep *timelineReport, scored []timelineScored) {
 		if rl == nil {
 			continue
 		}
+		omitted := "left out no word beside it"
+		if len(s.word.omitted) > 0 {
+			omitted = fmt.Sprintf("left out %q beside it", strings.Join(s.word.omitted, " "))
+		}
 		heard := fmt.Sprintf("heard %q", strings.Join(rl.Heard, " "))
-		outcome := "it is the word: it stays outside"
+		outcome := "that could be the word: it stays outside"
 		switch {
 		case rl.Error != "":
 			heard, outcome = "gave no answer ("+rl.Error+")", "no evidence: it stays outside"
 		case len(rl.Heard) == 0:
 			heard, outcome = "heard nothing", "no evidence: it stays outside"
 		case s.unknown == unknownOtherWord:
-			outcome = "another word: unknown (" + unknownOtherWord + ")"
+			outcome = "another word, where a word was left out: unknown (" + unknownOtherWord + ")"
+		case rl.otherWord(s.word.text):
+			outcome = "another word, but no word beside it was left out: it stays outside"
 		}
-		rep.printf("re-listen: %q (word %d) at %.3f to %.3f s, its window %.3f to %.3f s: Deepgram %s in that audio alone; %s",
-			s.word.text, s.word.said, samplesMS(rl.Clip[0])/1000, samplesMS(rl.Clip[1])/1000, samplesMS(s.window.Start)/1000, samplesMS(s.window.End)/1000, heard, outcome)
+		rep.printf("re-listen: %q (word %d) at %.3f to %.3f s, its window %.3f to %.3f s: Deepgram's transcript %s, and Deepgram %s in that audio alone; %s",
+			s.word.text, s.word.said, samplesMS(rl.Clip[0])/1000, samplesMS(rl.Clip[1])/1000, samplesMS(s.window.Start)/1000, samplesMS(s.window.End)/1000, omitted, heard, outcome)
 	}
 }
 
@@ -2769,6 +2753,7 @@ func analyseSession(ctx context.Context, tr *timelineTrace, dg *timelineDeepgram
 				endOff:    int64(math.Round(end - float64(said[m].EndMS))),
 				startOff:  int64(math.Round(start - float64(said[m].StartMS))),
 				neighbour: timelineOnlyNeighbours(start, end, rg.Words, i, baseMS),
+				omitted:   timelineOmittedBeside(said, m, rg.Words, i),
 			})
 			matched[k]++
 			coverage[len(coverage)-1].measured = true
@@ -3458,8 +3443,11 @@ type timelineWindowLine struct {
 	H2DelayMS     *float64 `json:"h2_delay_ms"`
 	Outcome       string   `json:"outcome"`
 	UnknownReason string   `json:"unknown_reason"`
-	// Relisten is the word's re-listen (relistenOutside), when its audio lay outside its window.
-	Relisten *timelineRelisten `json:"relisten,omitempty"`
+	// Relisten is the word's re-listen (relistenOutside), when its audio lay outside its window,
+	// and OmittedBeside the transcript words right beside it that Deepgram's transcript left out
+	// (empty when none was), which a re-listen needs to take the word out.
+	Relisten      *timelineRelisten `json:"relisten,omitempty"`
+	OmittedBeside []string          `json:"omitted_beside,omitempty"`
 }
 
 // writeTimelineWindows writes windows.jsonl to the run's directory: one line per measured word.
@@ -3485,6 +3473,9 @@ func writeTimelineWindows(tr *timelineTrace, said []gptlive.Word, scored []timel
 			line.Outcome = "unknown"
 		}
 		line.Relisten = s.relisten
+		if s.relisten != nil {
+			line.OmittedBeside = s.word.omitted
+		}
 		if s.unknown == unknownOtherWord {
 			line.UnknownReason = unknownOtherWord + ": " + strings.Join(s.relisten.Heard, " ")
 		}
