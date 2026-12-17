@@ -3633,7 +3633,8 @@ driver_env() {
 # holder-cases, reach and tts-first-audio time nothing against the fake's clock. In measure-echo, a
 # session that ends 1.5 s after the pause (slow-session-end, echo-listening) must be read while it
 # still ends, 375 real ms at 0.25, which a slow read outlasts: Sol's run at f4357229 failed it, so it
-# runs at 1 too.
+# runs at 1 too. So does a case whose --event-timeout is under 4 s, since each of the driver's waits
+# for the fake has that long: listener-cpu-slow's 3 s is 750 real ms at 0.25.
 pi_pace() {
   local name=$1 scenario=",$2,"
   shift 2
@@ -3643,6 +3644,7 @@ pi_pace() {
     *) case_scale[$name]=1 ;;
   esac
   [[ $scenario != *,slow-session-end,* ]] || case_scale[$name]=1
+  [[ " $* " != *" --event-timeout "[0-3]" "* ]] || case_scale[$name]=1
 }
 
 # launch NAME SCENARIO STDIN [ENV] -- ARGS...: make the case and run the driver in the background, or
