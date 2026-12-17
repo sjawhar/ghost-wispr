@@ -252,6 +252,33 @@ func TestGeminiKeepsNumbersByteForByte(t *testing.T) {
 	})
 }
 
+// TestGeminiRefusesTrailingData fails if Settings with a google entry are
+// built from parameters with anything but whitespace after the one object: a
+// trailing ] or }, which Decoder.More took for the end of an enclosing value
+// (Sol's review of PR #300 at 63741386), a second object, or a stray byte; or
+// if trailing whitespace is refused, or changes what the entry declares.
+func TestGeminiRefusesTrailingData(t *testing.T) {
+	a, err := New(&Config{APIKey: "k", ThinkModel: fallbackThinkModel})
+	if err != nil {
+		t.Fatal(err)
+	}
+	build := func(schema string) (settings, error) {
+		return a.settings(&voice.Start{Functions: []tools.Function{{Name: "trailing", Parameters: json.RawMessage(schema)}}})
+	}
+	for _, schema := range []string{`{"type":"object"}]`, `{"type":"object"}}`, `{"type":"object"}{}`, `{"type":"object"}x`} {
+		if _, err := build(schema); err == nil || !strings.Contains(err.Error(), "trailing's parameters") || !strings.Contains(err.Error(), "more follows it") {
+			t.Errorf("settings with parameters %q: %v; want them refused, as more follows the object", schema, err)
+		}
+	}
+	st, err := build("{\"type\":\"object\"} \n\t\r")
+	if err != nil {
+		t.Fatalf("settings refused parameters with trailing whitespace: %v", err)
+	}
+	if got := st.Agent.Think[0].Functions[0].Parameters; !bytes.Equal(got, []byte(`{"type":"object"}`)) {
+		t.Fatalf("the google entry declares %s for parameters with trailing whitespace, want {\"type\":\"object\"}", got)
+	}
+}
+
 // TestGeminiRefusesAKeywordOutsideItsSet fails if Settings with a google
 // entry are built, or a session dials Deepgram, though a function's
 // parameters use a keyword outside the closed set the google entry carries

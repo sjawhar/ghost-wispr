@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 	"strconv"
@@ -202,7 +203,10 @@ func geminiSchema(schema json.RawMessage) (json.RawMessage, error) {
 	if err := d.Decode(&v); err != nil {
 		return nil, fmt.Errorf("not a JSON object: %w", err)
 	}
-	if d.More() {
+	// Only whitespace may follow the object. More is no end-of-input check:
+	// it reads a trailing ] or } as the end of an enclosing value and says
+	// nothing follows (Sol's review of PR #300 at 63741386).
+	if _, err := d.Token(); !errors.Is(err, io.EOF) {
 		return nil, errors.New("not one JSON object: more follows it")
 	}
 	if err := stripSchema(v, "the schema"); err != nil {
