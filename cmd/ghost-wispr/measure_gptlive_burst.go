@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -192,7 +193,10 @@ func writeTimelineGuards(dir string, guards []gptlive.GuardFiring) error {
 }
 
 // loadTimelineGuards reads guard.jsonl in dir, for a stream of n samples: the session's own
-// firings, and whether the run kept them (a run kept before guard.jsonl did not).
+// firings, and whether the run kept them (a run kept before guard.jsonl did not). Each firing's
+// frame must end on the stream and after the one above it: G-b looks for its next firing past its
+// last (gptlive's decideDeliveryLocked, WindowRule.Guard), so a repeated line is no firing of a
+// session, and counting it would add its words to the report's (Sol's review of PR #299, round 1).
 func loadTimelineGuards(dir string, n int64) (guards []gptlive.GuardFiring, kept bool, err error) {
 	data, err := os.ReadFile(filepath.Join(dir, timelineGuardFile))
 	switch {
@@ -209,10 +213,31 @@ func loadTimelineGuards(dir string, n int64) (guards []gptlive.GuardFiring, kept
 		if err := json.Unmarshal(line, &g); err != nil {
 			return nil, true, keptErrorf("%s line %d: %v", timelineGuardFile, k+1, err)
 		}
-		if g.FrameEnd <= 0 || g.FrameEnd > n || g.Words < 0 || len(guards) > 0 && g.FrameEnd < guards[len(guards)-1].FrameEnd {
+		if g.FrameEnd <= 0 || g.FrameEnd > n || g.Words < 0 || len(guards) > 0 && g.FrameEnd <= guards[len(guards)-1].FrameEnd {
 			return nil, true, keptErrorf("%s line %d: a firing at sample %d, %d words, is no firing on primary.pcm's %d samples after the line above it", timelineGuardFile, k+1, g.FrameEnd, g.Words, n)
 		}
 		guards = append(guards, gptlive.GuardFiring{FrameEnd: g.FrameEnd, GapMS: g.GapMS, Words: g.Words})
 	}
 	return guards, true, nil
+}
+
+// checkTimelineWays checks the ways a kept run's questions.jsonl files give, as the live run
+// writes them: in a -burst run, each session's questions all take the way of its exchange, the
+// ways in turn from the first session (timelineWays); in any other run, none. A question whose way
+// is lost or changed would leave the per-way pacing, or move to the other way's, with nothing else
+// to show it (Sol's review of PR #299, round 1).
+func checkTimelineWays(trs []*timelineTrace) error {
+	for k, tr := range trs {
+		want, why := "", "a run kept without -burst gives no way"
+		if trs[0].burst {
+			want = timelineWays[k%len(timelineWays)]
+			why = fmt.Sprintf("a -burst run sends session %d's questions the %s way", k+1, want)
+		}
+		for j, q := range tr.questions {
+			if q.way != want {
+				return keptErrorf("%s line %d of session %d: way %q; %s", timelineQuestionsFile, j+1, k+1, q.way, why)
+			}
+		}
+	}
+	return nil
 }

@@ -103,8 +103,12 @@ func TestASearchsLateAnswerIsNotTheNextQuestions(t *testing.T) {
 	runParallel(t)
 	out := filepath.Join(t.TempDir(), "run")
 	o := liveOptions(t, writeQuestions(t, []string{"1-web.wav", "2-web.wav", "3-list.wav"}, 400))
-	// 3-list.wav gets no answer: 2 s of the wall clock (20 s of stream) shows it.
-	o.out, o.keep, o.answerTimeout = out, true, 2*time.Second
+	// 3-list.wav gets no answer: 5 s of the wall clock (50 s of stream) shows it. 2-web.wav's
+	// answer must begin within the same wait, or 2-web.wav counts as unanswered and 3-list.wav
+	// plays in the first session: at 2 s, a held-up fake's answer that began more than 2 s after
+	// its question did that on CI (#299 at a85b3932), and a fake whose answer begins 2.1 s late
+	// does it every time.
+	o.out, o.keep, o.answerTimeout = out, true, 5*time.Second
 	deepgram := newFakeListen(t)
 	code, report, _ := liveRun(t, o, deepgram, func(q int) *liveAnswer {
 		switch q {

@@ -594,7 +594,8 @@ func scoreTimeline(ctx context.Context, o *timelineOptions, dg *timelineDeepgram
 // final record naming every session: a question whose line is lost would take its kind out of
 // the verdict and give its words to another (Sol's reproduction on PR #277). A run of more than
 // one session whose run-end.json keeps no asked, the format of d11c3210, is a timelineKeptError
-// too: no such kept run exists, and nothing could check its questions.
+// too: no such kept run exists, and nothing could check its questions. So is a question whose way
+// is not its session's (checkTimelineWays).
 func loadTimelineRun(dir string) ([]*timelineTrace, error) {
 	first, err := loadTimelineTrace(dir, false)
 	if err != nil {
@@ -642,6 +643,9 @@ func loadTimelineRun(dir string) ([]*timelineTrace, error) {
 				return nil, keptErrorf("session %d's %s holds %d questions, and %s says it asked %d", k+1, timelineQuestionsFile, held, timelineEndFile, first.asked[k])
 			}
 		}
+	}
+	if err := checkTimelineWays(trs); err != nil {
+		return nil, err
 	}
 	return trs, nil
 }
@@ -2060,9 +2064,6 @@ func loadTimelineTrace(dir string, later bool) (*timelineTrace, error) {
 			}
 			if q.Interrupt != nil {
 				question.interrupt = *q.Interrupt
-			}
-			if !slices.Contains([]string{"", wayBurst, wayRealTime}, q.Way) {
-				return nil, keptErrorf("%s line %d: way %q is neither %q nor %q", timelineQuestionsFile, k+1, q.Way, wayBurst, wayRealTime)
 			}
 			question.way = q.Way
 			tr.questions = append(tr.questions, question)

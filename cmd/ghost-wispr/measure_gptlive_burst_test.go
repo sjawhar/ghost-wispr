@@ -1,8 +1,9 @@
 package main
 
 import (
-	"bytes"
 	"encoding/base64"
+	"errors"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -121,8 +122,10 @@ func soundsAtOnce(appends []burstAppend, within time.Duration) []float64 {
 // question, in its own, must come in real time: no more than 500 ms, two 250 ms microphone
 // buffers, which real time gives in 125 ms at burstSpeed. The report must give each answer's way,
 // the back question's its exchange's, and each way's pacing, live and under -score, with each
-// session ended by its exchange's end and none short. The control, -product without -burst, sends
-// every question in real time in one session, and its report gives no way.
+// session ended by its exchange's end and none short; the kept run with the back question's way
+// removed, or the second session's question given the burst way, must read UNKNOWN. The control,
+// -product without -burst, sends every question in real time in one session, and its report gives
+// no way.
 func TestTheBurstWaySendsTheQuestionAsTheTapDoes(t *testing.T) {
 	runParallel(t)
 	const within, burstMS, realMS = 50 * time.Millisecond, 1000.0, 500.0
@@ -174,6 +177,40 @@ func TestTheBurstWaySendsTheQuestionAsTheTapDoes(t *testing.T) {
 			}
 			if strings.Contains(run.report, "ended short") {
 				t.Errorf("%s: a session of -burst ended short:\n%s", run.name, run.report)
+			}
+		}
+		// Sol's review of PR #299, round 1: with the back question's way removed, the kept run read
+		// as before, its burst pacing one answer short; so would session 2's question with the
+		// other way's. Each must read UNKNOWN, naming the line.
+		for _, tc := range []struct {
+			file, from, to string
+			line           int
+			want           string
+		}{
+			{timelineQuestionsFile, `,"way":"burst"`, "", 1, `UNKNOWN: questions.jsonl line 2 of session 1: way ""; a -burst run sends session 1's questions the burst way`},
+			{filepath.Join("session-2", timelineQuestionsFile), `"way":"real time"`, `"way":"burst"`, 0, `UNKNOWN: questions.jsonl line 1 of session 2: way "burst"; a -burst run sends session 2's questions the real time way`},
+		} {
+			path := filepath.Join(out, tc.file)
+			kept, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines := strings.Split(string(kept), "\n")
+			if edited := strings.Replace(lines[tc.line], tc.from, tc.to, 1); edited != lines[tc.line] {
+				lines[tc.line] = edited
+			} else {
+				t.Fatalf("%s line %d holds no %s: %s", tc.file, tc.line+1, tc.from, lines[tc.line])
+			}
+			if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			stdout.Reset()
+			scoreTimeline(t.Context(), &timelineOptions{score: out}, newFakeListen(t).client(), &stdout, &stderr)
+			if last := lastLine(stdout.String()); last != tc.want {
+				t.Errorf("%s with line %d's %s made %s: %q, want %q", tc.file, tc.line+1, tc.from, tc.to, last, tc.want)
+			}
+			if err := os.WriteFile(path, kept, 0o600); err != nil {
+				t.Fatal(err)
 			}
 		}
 	})
@@ -264,48 +301,98 @@ func TestTheReportGivesTheSessionsOwnGuard(t *testing.T) {
 	}
 }
 
-// TestKeptWaysAndGuardsAreChecked fails if -score takes a questions.jsonl way that is neither of
-// -burst's, or a guard.jsonl firing that is not on the stream, after the line before it, without
-// reading UNKNOWN and naming the file. The control, the run as kept, scores.
+// withWays is questions.jsonl's data with each line k's way set to way(k), none for "".
+func withWays(data []byte, way func(k int) string) []byte {
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	for k, line := range lines {
+		if w := way(k); w != "" {
+			lines[k] = strings.TrimSuffix(line, "}") + `,"way":"` + w + `"}`
+		}
+	}
+	return []byte(strings.Join(lines, "\n") + "\n")
+}
+
+// TestKeptWaysAndGuardsAreChecked fails if -score takes, without reading UNKNOWN and naming the
+// file, a questions.jsonl way that is not its session's: any way in a run kept without -burst, and
+// in a -burst run a missing way or the other way's; or a guard.jsonl firing that is not on the
+// stream, or not after the line above it, the same firing twice included, or has words below 0.
+// Sol's review of PR #299, round 1: a question whose way was removed left the per-way pacing, and
+// a repeated firing added its words, with the run read as before. The controls score: the run as
+// kept, the same run kept as -burst with every question's way burst, and one firing alone.
 func TestKeptWaysAndGuardsAreChecked(t *testing.T) {
 	runParallel(t)
-	score := func(dir string) string {
-		var stdout, stderr strings.Builder
-		scoreTimeline(t.Context(), &timelineOptions{score: dir}, newFakeListen(t).client(), &stdout, &stderr)
-		return lastLine(stdout.String())
+	keptBurst := func([]byte) []byte { return []byte(`{"functions":[],"burst":true}` + "\n") }
+	ways := func(way func(k int) string) func([]byte) []byte {
+		return func(data []byte) []byte { return withWays(data, way) }
 	}
-	if last := score(recordSynth(t, synthAnswers()).dir); strings.HasPrefix(last, "UNKNOWN: "+timelineQuestionsFile) || strings.HasPrefix(last, "UNKNOWN: "+timelineGuardFile) {
-		t.Fatalf("control: the run as kept: %q", last)
+	firings := func(lines ...string) func([]byte) []byte {
+		return func([]byte) []byte { return []byte(strings.Join(lines, "\n") + "\n") }
 	}
 	for _, tc := range []struct {
-		name, file string
-		edit       func(data []byte) []byte
+		name string
+		edit map[string]func(data []byte) []byte
+		want string // the file the verdict must name; "" for a control
 	}{
-		{"a way of neither", timelineQuestionsFile, func(data []byte) []byte {
-			return bytes.Replace(data, []byte("}"), []byte(`,"way":"sideways"}`), 1)
-		}},
-		{"a firing past the stream", timelineGuardFile, func([]byte) []byte {
-			return []byte(`{"frame_end":999999999,"gap_ms":1880,"words":1}` + "\n")
-		}},
-		{"a firing before the one above it", timelineGuardFile, func([]byte) []byte {
-			return []byte(`{"frame_end":48000,"gap_ms":1880,"words":1}` + "\n" + `{"frame_end":24000,"gap_ms":1880,"words":0}` + "\n")
-		}},
-		{"a firing with words below 0", timelineGuardFile, func([]byte) []byte {
-			return []byte(`{"frame_end":48000,"gap_ms":1880,"words":-1}` + "\n")
-		}},
+		{"control: the run as kept", nil, ""},
+		{"control: kept as -burst, every way burst", map[string]func([]byte) []byte{
+			timelineProductFile:   keptBurst,
+			timelineQuestionsFile: ways(func(int) string { return wayBurst }),
+		}, ""},
+		{"control: one firing", map[string]func([]byte) []byte{
+			timelineGuardFile: firings(`{"frame_end":48000,"gap_ms":1880,"words":6}`),
+		}, ""},
+		{"a way of neither", map[string]func([]byte) []byte{
+			timelineQuestionsFile: ways(func(k int) string { return map[bool]string{true: "sideways"}[k == 0] }),
+		}, timelineQuestionsFile},
+		{"a way in a run kept without -burst", map[string]func([]byte) []byte{
+			timelineQuestionsFile: ways(func(int) string { return wayBurst }),
+		}, timelineQuestionsFile},
+		{"-burst, one question's way missing", map[string]func([]byte) []byte{
+			timelineProductFile:   keptBurst,
+			timelineQuestionsFile: ways(func(k int) string { return map[bool]string{true: wayBurst}[k != 1] }),
+		}, timelineQuestionsFile},
+		{"-burst, the first session's questions the real-time way", map[string]func([]byte) []byte{
+			timelineProductFile:   keptBurst,
+			timelineQuestionsFile: ways(func(int) string { return wayRealTime }),
+		}, timelineQuestionsFile},
+		{"a firing past the stream", map[string]func([]byte) []byte{
+			timelineGuardFile: firings(`{"frame_end":999999999,"gap_ms":1880,"words":1}`),
+		}, timelineGuardFile},
+		{"a firing before the one above it", map[string]func([]byte) []byte{
+			timelineGuardFile: firings(`{"frame_end":48000,"gap_ms":1880,"words":1}`, `{"frame_end":24000,"gap_ms":1880,"words":0}`),
+		}, timelineGuardFile},
+		{"the same firing twice", map[string]func([]byte) []byte{
+			timelineGuardFile: firings(`{"frame_end":48000,"gap_ms":1880,"words":6}`, `{"frame_end":48000,"gap_ms":1880,"words":6}`),
+		}, timelineGuardFile},
+		{"a firing with words below 0", map[string]func([]byte) []byte{
+			timelineGuardFile: firings(`{"frame_end":48000,"gap_ms":1880,"words":-1}`),
+		}, timelineGuardFile},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := recordSynth(t, synthAnswers()).dir
-			path := filepath.Join(dir, tc.file)
-			data, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
+			for file, edit := range tc.edit {
+				path := filepath.Join(dir, file)
+				data, err := os.ReadFile(path)
+				if err != nil && !errors.Is(err, fs.ErrNotExist) {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, edit(data), 0o600); err != nil {
+					t.Fatal(err)
+				}
 			}
-			if err := os.WriteFile(path, tc.edit(data), 0o600); err != nil {
-				t.Fatal(err)
+			var stdout, stderr strings.Builder
+			scoreTimeline(t.Context(), &timelineOptions{score: dir}, newFakeListen(t).client(), &stdout, &stderr)
+			last := lastLine(stdout.String())
+			if tc.want == "" {
+				for _, file := range []string{timelineQuestionsFile, timelineGuardFile, timelineProductFile} {
+					if strings.HasPrefix(last, "UNKNOWN: "+file) {
+						t.Errorf("control: %q", last)
+					}
+				}
+				return
 			}
-			if last := score(dir); !strings.HasPrefix(last, "UNKNOWN: "+tc.file+" line ") {
-				t.Errorf("%q, want UNKNOWN naming %s", last, tc.file)
+			if !strings.HasPrefix(last, "UNKNOWN: "+tc.want+" line ") {
+				t.Errorf("%q, want UNKNOWN naming %s", last, tc.want)
 			}
 		})
 	}
