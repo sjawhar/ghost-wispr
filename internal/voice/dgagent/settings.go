@@ -1,7 +1,9 @@
 package dgagent
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -187,13 +189,21 @@ func GeminiKeywords() []string { return slices.Clone(geminiKeywords) }
 // geminiSchema is schema as a google entry declares it: additionalProperties
 // taken out of it and out of each property's schema, at any depth of
 // properties; a property named additionalProperties is a parameter like any
-// other, and the data keywords' values stay as they are. It fails on a schema
-// that is not a JSON object, a property that is not, or a keyword outside
-// geminiKeywords: the walk knows no other, so nothing it cannot read is sent.
+// other, and the data keywords' values stay as they are. Numbers are decoded
+// as json.Number, so each re-encodes byte for byte: through float64 a minimum
+// of 9007199254740993 came back 9007199254740992 (Sol's review of PR #300 at
+// 3d088c26). It fails on a schema that is not one JSON object, a property
+// that is not, or a keyword outside geminiKeywords: the walk knows no other,
+// so nothing it cannot read is sent.
 func geminiSchema(schema json.RawMessage) (json.RawMessage, error) {
+	d := json.NewDecoder(bytes.NewReader(schema))
+	d.UseNumber()
 	var v map[string]any
-	if err := json.Unmarshal(schema, &v); err != nil {
+	if err := d.Decode(&v); err != nil {
 		return nil, fmt.Errorf("not a JSON object: %w", err)
+	}
+	if d.More() {
+		return nil, errors.New("not one JSON object: more follows it")
 	}
 	if err := stripSchema(v, "the schema"); err != nil {
 		return nil, err

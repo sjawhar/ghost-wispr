@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"maps"
 	"os"
-	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -213,17 +212,42 @@ func TestGeminiKeepsAParameterNamedAdditionalProperties(t *testing.T) {
 		`"filter":{"type":"object","description":"additionalProperties: false","properties":{"additionalProperties":{"type":"string"}},"required":["additionalProperties"],"additionalProperties":false},` +
 		`"page":{"type":"integer","minimum":1}},` +
 		`"required":["additionalProperties","filter"],"additionalProperties":false}`)
-	want := `{"type":"object",` +
-		`"properties":{` +
-		`"additionalProperties":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]},` +
-		`"filter":{"type":"object","description":"additionalProperties: false","properties":{"additionalProperties":{"type":"string"}},"required":["additionalProperties"]},` +
-		`"page":{"type":"integer","minimum":1}},` +
-		`"required":["additionalProperties","filter"]}`
+	// As the google entry declares it, byte for byte: json.Marshal sorts each
+	// object's keys.
+	want := `{"properties":{` +
+		`"additionalProperties":{"properties":{"key":{"type":"string"}},"required":["key"],"type":"object"},` +
+		`"filter":{"description":"additionalProperties: false","properties":{"additionalProperties":{"type":"string"}},"required":["additionalProperties"],"type":"object"},` +
+		`"page":{"minimum":1,"type":"integer"}},` +
+		`"required":["additionalProperties","filter"],"type":"object"}`
 	checkGeminiSchema(t, in, want)
 	t.Run("control: a parameter dropped with its name still required", func(t *testing.T) {
-		dropped := strings.Replace(want, `"additionalProperties":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]},`, "", 1)
-		if dropped == want || sameJSON(json.RawMessage(dropped), want) {
+		dropped := strings.Replace(want, `"additionalProperties":{"properties":{"key":{"type":"string"}},"required":["key"],"type":"object"},`, "", 1)
+		if dropped == want || bytes.Equal([]byte(dropped), []byte(want)) {
 			t.Fatal("the comparison cannot tell a dropped parameter")
+		}
+	})
+}
+
+// TestGeminiKeepsNumbersByteForByte fails if a number in a schema changes on
+// its way into the google entry: a minimum float64 cannot hold, such as
+// 9007199254740993, which came back 9007199254740992 when the schema was
+// decoded into float64 (Sol's review of PR #300 at 3d088c26), or one written
+// as 1e2 or 1.50, which float64 rewrites as 100 and 1.5. The comparison is
+// byte for byte, so it sees a number that changed.
+func TestGeminiKeepsNumbersByteForByte(t *testing.T) {
+	in := json.RawMessage(`{"type":"object","properties":{` +
+		`"id":{"type":"integer","minimum":9007199254740993},` +
+		`"count":{"type":"integer","minimum":1e2},` +
+		`"ratio":{"type":"number","minimum":1.50}},"additionalProperties":false}`)
+	want := `{"properties":{` +
+		`"count":{"minimum":1e2,"type":"integer"},` +
+		`"id":{"minimum":9007199254740993,"type":"integer"},` +
+		`"ratio":{"minimum":1.50,"type":"number"}},"type":"object"}`
+	checkGeminiSchema(t, in, want)
+	t.Run("control: a bound float64 rounds", func(t *testing.T) {
+		rounded := strings.Replace(want, "9007199254740993", "9007199254740992", 1)
+		if rounded == want || bytes.Equal([]byte(rounded), []byte(want)) {
+			t.Fatal("the comparison cannot tell a bound that float64 rounded")
 		}
 	})
 }
@@ -278,16 +302,15 @@ func TestGeminiRefusesAKeywordOutsideItsSet(t *testing.T) {
 	})
 }
 
-// sameJSON reports whether got and want are the same JSON value.
-func sameJSON(got json.RawMessage, want string) bool {
-	var g, w any
-	return json.Unmarshal(got, &g) == nil && json.Unmarshal([]byte(want), &w) == nil && reflect.DeepEqual(g, w)
-}
-
 // checkGeminiSchema fails unless the google entry declares a function with
-// parameters in as want, and every other entry declares in as it is.
+// parameters in as want, byte for byte, and every other entry declares in as
+// it is, compacted as the Settings carry it.
 func checkGeminiSchema(t *testing.T, in json.RawMessage, want string) {
 	t.Helper()
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, in); err != nil {
+		t.Fatal(err)
+	}
 	o := open(t, tools.Function{Name: "schema", Description: "A schema to strip", Parameters: in})
 	seen := 0
 	for _, think := range o.settings.Agent.Think {
@@ -297,11 +320,11 @@ func checkGeminiSchema(t *testing.T, in json.RawMessage, want string) {
 		got := think.Functions[0].Parameters
 		if think.Provider.Type == "google" {
 			seen++
-			if !sameJSON(got, want) {
-				t.Errorf("google declares %s\nwant %s", got, want)
+			if !bytes.Equal(got, []byte(want)) {
+				t.Errorf("google declares %s\nwant       %s", got, want)
 			}
-		} else if !sameJSON(got, string(in)) {
-			t.Errorf("%s declares %s, want tools' schema as it is", think.Provider.Type, got)
+		} else if !bytes.Equal(got, compact.Bytes()) {
+			t.Errorf("%s declares %s, want tools' schema as it is: %s", think.Provider.Type, got, compact.Bytes())
 		}
 	}
 	if seen != 1 {
