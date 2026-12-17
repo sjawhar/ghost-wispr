@@ -14,9 +14,8 @@ type serverMessage struct {
 	Type string `json:"type"`
 
 	// ConversationText
-	Role     string `json:"role"`
-	Content  string `json:"content"`
-	Behavior string `json:"conversational_behavior"` // "filler" for Think Live's
+	Role    string `json:"role"`
+	Content string `json:"content"`
 
 	// FunctionCallRequest and FunctionCallCancelled
 	Functions []functionCall `json:"functions"`
@@ -65,22 +64,6 @@ func plainID(id string) string {
 	return id
 }
 
-// injectAgentMessage speaks message word for word. The API reads the words
-// from "message"; one without it closes the session
-// (/docs/voice-agent-inject-agent-message).
-type injectAgentMessage struct {
-	Type     string `json:"type"`
-	Message  string `json:"message"`
-	Behavior string `json:"behavior"`
-}
-
-// injectUserMessage hands Deepgram text as if the room had said it
-// (/docs/voice-agent-inject-user-message).
-type injectUserMessage struct {
-	Type    string `json:"type"`
-	Content string `json:"content"`
-}
-
 // functionCallResponse answers a client-side call
 // (/docs/voice-agent-function-call-response), with the request's
 // thought_signature when it had one (/docs/voice-agent-function-call-request).
@@ -90,4 +73,19 @@ type functionCallResponse struct {
 	Name             string `json:"name"`
 	Content          string `json:"content"`
 	ThoughtSignature string `json:"thought_signature,omitempty"`
+}
+
+// updatePrompt adds its text to the session's prompt and speaks nothing
+// (/docs/voice-agent-update-prompt).
+type updatePrompt struct {
+	Type   string `json:"type"`
+	Prompt string `json:"prompt"`
+}
+
+// history is one message of the conversation a session starts from, in the
+// Settings' agent.context.messages (/docs/voice-agent-history).
+type history struct {
+	Type    string `json:"type"`
+	Role    string `json:"role"`
+	Content string `json:"content"`
 }

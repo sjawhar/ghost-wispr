@@ -127,12 +127,8 @@ func TestThePiConfigCanPickVoiceB(t *testing.T) {
 	}
 }
 
-// TestEachSettingBuildsItsVoice fails if the voice for a call does not follow
-// the settings saved last, rebuilds for settings that did not change, builds
-// a voice this build does not have, gives the Supervisor a voice for gptlive
-// or the loop one for another engine, or does not build GPT-Live's session
-// again for a new voice.backend_model, or voice C again for a new think
-// model.
+// TestEachSettingBuildsItsVoice checks that settings select the right loop or
+// Supervisor voice and rebuild it when its model or credentials change.
 func TestEachSettingBuildsItsVoice(t *testing.T) {
 	key := strings.Repeat("k", 8) // any non-empty key; no request leaves the test
 	cfg := deepgramKeyConfig(key)
@@ -188,18 +184,21 @@ func TestEachSettingBuildsItsVoice(t *testing.T) {
 	}
 	cfg.Voice.Engine = config.VoiceEngineDGAgent
 	source.apply(t.Context(), &cfg)
-	voiceC, err := source.Voice()
+	voiceC, err := source.Live()
 	if _, isC := voiceC.(*dgagent.Agent); err != nil || !isC {
 		t.Fatalf("voice C on dgagent: %T, %v", voiceC, err)
 	}
+	if v, err := source.Voice(); v != nil || err == nil {
+		t.Fatalf("with voice.engine dgagent the Supervisor got a voice: %v, %v", v, err)
+	}
 	cfg.Voice.DGAgent.ThinkModel = "open_ai/gpt-4o-mini"
 	source.apply(t.Context(), &cfg)
-	if changed, _ := source.Voice(); changed == voiceC || changed == nil {
+	if changed, _ := source.Live(); changed == voiceC || changed == nil {
 		t.Fatal("a new voice.dgagent.think_model kept the old voice C")
 	}
 	cfg.ProviderKeys = nil
 	source.apply(t.Context(), &cfg)
-	if v, err := source.Voice(); v != nil || err == nil {
+	if v, err := source.Live(); v != nil || err == nil {
 		t.Fatalf("voice C with no key: %v, %v", v, err)
 	}
 	cfg.Voice.Engine = config.VoiceEngineTTS
