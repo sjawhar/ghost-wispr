@@ -159,34 +159,64 @@ func thinkEntry(m thinkModel, prompt string, functions []functionEntry) thinkSet
 	return t
 }
 
-// withoutAdditionalProperties is schema with every additionalProperties key
-// taken out, at any depth. A schema that is not JSON is kept as it is: the
-// provider refuses it either way.
+// withoutAdditionalProperties is schema with the keyword additionalProperties
+// taken out of every schema object in it, at any depth (stripKeyword). A
+// schema that is not JSON is kept as it is: the provider refuses it either
+// way.
 func withoutAdditionalProperties(schema json.RawMessage) json.RawMessage {
 	var v any
 	if json.Unmarshal(schema, &v) != nil {
 		return schema
 	}
-	var strip func(any)
-	strip = func(v any) {
-		switch x := v.(type) {
-		case map[string]any:
-			delete(x, "additionalProperties")
-			for _, e := range x {
-				strip(e)
-			}
-		case []any:
-			for _, e := range x {
-				strip(e)
-			}
-		}
-	}
-	strip(v)
+	stripKeyword(v)
 	out, err := json.Marshal(v)
 	if err != nil {
 		return schema
 	}
 	return out
+}
+
+// subschemas are the JSON Schema keywords whose value is a schema or an array
+// of schemas, and schemaMaps those whose value maps names to schemas: a key of
+// properties is a parameter's name, never a keyword, though the name be
+// additionalProperties (Sol's review of PR #300 at 5a0c00d0). Any other
+// keyword's value, such as enum's, const's or default's, is data, and nothing
+// in it is a keyword.
+var (
+	subschemas = map[string]bool{
+		"items": true, "prefixItems": true, "additionalItems": true, "contains": true, "anyOf": true, "allOf": true, "oneOf": true,
+		"not": true, "if": true, "then": true, "else": true, "propertyNames": true, "unevaluatedItems": true, "unevaluatedProperties": true,
+	}
+	schemaMaps = map[string]bool{"properties": true, "patternProperties": true, "$defs": true, "definitions": true, "dependentSchemas": true}
+)
+
+// stripKeyword takes additionalProperties out of the schema object v and out
+// of each schema in it, reached through subschemas and schemaMaps only. A
+// boolean schema has no keywords.
+func stripKeyword(v any) {
+	schema, ok := v.(map[string]any)
+	if !ok {
+		return
+	}
+	delete(schema, "additionalProperties")
+	for keyword, value := range schema {
+		switch {
+		case subschemas[keyword]:
+			if list, ok := value.([]any); ok {
+				for _, s := range list {
+					stripKeyword(s)
+				}
+			} else {
+				stripKeyword(value)
+			}
+		case schemaMaps[keyword]:
+			if named, ok := value.(map[string]any); ok {
+				for _, s := range named {
+					stripKeyword(s)
+				}
+			}
+		}
+	}
 }
 
 // gpt5OrLater reports whether model is an OpenAI GPT model of gpt-5 or later

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"maps"
 	"os"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -191,6 +192,63 @@ func TestEachThinkEntryFitsItsProvider(t *testing.T) {
 	t.Run("control: the walk counts every depth", func(t *testing.T) {
 		if n := additionalProperties(nestedSchema); n != 3 {
 			t.Fatalf("the walk counts %d additionalProperties in the nested schema, want 3", n)
+		}
+	})
+}
+
+// TestGeminiKeepsAParameterNamedAdditionalProperties fails if the google
+// entry loses a parameter named additionalProperties, or keeps it in required
+// while dropping it from properties (Sol's review of PR #300 at 5a0c00d0); if
+// it keeps the keyword additionalProperties in any schema object, at the top,
+// in a property, in items, in anyOf, in patternProperties or in $defs; or if
+// it changes data that holds the name, an enum value or a default. Every
+// other entry declares the schema as tools gives it.
+func TestGeminiKeepsAParameterNamedAdditionalProperties(t *testing.T) {
+	in := json.RawMessage(`{"type":"object",` +
+		`"properties":{` +
+		`"additionalProperties":{"type":"object","properties":{"key":{"type":"string"}},"additionalProperties":false},` +
+		`"tags":{"type":"array","items":{"type":"object","properties":{"additionalProperties":{"type":"string"}},"additionalProperties":false}},` +
+		`"choice":{"anyOf":[{"type":"object","additionalProperties":false},{"type":"string","enum":["additionalProperties"]}]},` +
+		`"options":{"type":"object","default":{"additionalProperties":1}}},` +
+		`"patternProperties":{"^x-":{"type":"object","additionalProperties":true}},` +
+		`"$defs":{"additionalProperties":{"type":"object","additionalProperties":false}},` +
+		`"required":["additionalProperties","tags"],"additionalProperties":false}`)
+	want := `{"type":"object",` +
+		`"properties":{` +
+		`"additionalProperties":{"type":"object","properties":{"key":{"type":"string"}}},` +
+		`"tags":{"type":"array","items":{"type":"object","properties":{"additionalProperties":{"type":"string"}}}},` +
+		`"choice":{"anyOf":[{"type":"object"},{"type":"string","enum":["additionalProperties"]}]},` +
+		`"options":{"type":"object","default":{"additionalProperties":1}}},` +
+		`"patternProperties":{"^x-":{"type":"object"}},` +
+		`"$defs":{"additionalProperties":{"type":"object"}},` +
+		`"required":["additionalProperties","tags"]}`
+	o := open(t, tools.Function{Name: "named", Description: "A parameter named additionalProperties", Parameters: in})
+	same := func(got json.RawMessage, want string) bool {
+		var g, w any
+		return json.Unmarshal(got, &g) == nil && json.Unmarshal([]byte(want), &w) == nil && reflect.DeepEqual(g, w)
+	}
+	seen := 0
+	for _, think := range o.settings.Agent.Think {
+		if len(think.Functions) != 1 {
+			t.Fatalf("%s declares %d functions, want 1", think.Provider.Type, len(think.Functions))
+		}
+		got := think.Functions[0].Parameters
+		if think.Provider.Type == "google" {
+			seen++
+			if !same(got, want) {
+				t.Errorf("google declares %s\nwant %s", got, want)
+			}
+		} else if !same(got, string(in)) {
+			t.Errorf("%s declares %s, want tools' schema as it is", think.Provider.Type, got)
+		}
+	}
+	if seen != 1 {
+		t.Fatalf("Settings carry %d google entries, want 1", seen)
+	}
+	t.Run("control: a parameter dropped with its name still required", func(t *testing.T) {
+		dropped := strings.Replace(want, `"additionalProperties":{"type":"object","properties":{"key":{"type":"string"}}},`, "", 1)
+		if dropped == want || same(json.RawMessage(dropped), want) {
+			t.Fatal("the comparison cannot tell a dropped parameter")
 		}
 	})
 }
