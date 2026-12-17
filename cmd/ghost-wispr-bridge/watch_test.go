@@ -248,6 +248,25 @@ func TestAFailedReadChangesNoCountAndLogsNoPass(t *testing.T) {
 		}
 		r.wantMessages("WATCHER-PASS", "WATCHER-PASS count=0 owed=0 next_start=none events=")
 	})
+	// The broker gave no answer about an organizer: the pass takes no event, so an outage of the
+	// broker neither brings the pool up for an organizer nobody checked nor stops a call.
+	t.Run("the tester check", func(t *testing.T) {
+		unanswered := fmt.Errorf("list the bot user's events: %w", &calendar.TesterCheckError{Event: "b", Err: &brokerStatusError{Status: 503}})
+		cal := &watchCalendar{err: unanswered}
+		r := startWatch(t, watchStart, cal, 1)
+		if got := r.pool.patchList(); len(got) != 0 {
+			t.Errorf("a failed tester check sent %d count changes: %v", len(got), got)
+		}
+		r.wantMessages("WATCHER-READ-FAILED", "WATCHER-READ-FAILED source=testers status=503")
+		r.wantMessages("WATCHER-PASS")
+
+		// The control: the same rig with a good read of no event sets 0.
+		r.cal.set(nil, nil)
+		r.pass()
+		if got := r.pool.patchList(); len(got) != 1 {
+			t.Fatalf("after a good read of no event: %d count changes, want 1", len(got))
+		}
+	})
 	t.Run("the pool", func(t *testing.T) {
 		cal := &watchCalendar{events: []calendar.Event{watchEvent("b", "2026-12-01T17:00:00Z", "2026-12-01T17:30:00Z", false, 0)}}
 		pool := func(f *fakePoolServer) { f.getFails = true }
@@ -604,10 +623,13 @@ func TestTheWatcherSendsZeroAsACount(t *testing.T) {
 // watchTestEnv is the watch mode's settings with neutral values.
 func watchTestEnv() map[string]string {
 	return map[string]string{
-		"BRIDGE_ORG_DOMAINS":   "example.com, example.org",
-		"BRIDGE_TESTERS":       "alice@example.com",
-		"BRIDGE_CALENDAR_USER": "ghost-wispr@meet.example.org",
-		"BRIDGE_POOL":          fakePoolName,
+		"BRIDGE_ORG_DOMAINS":     "example.com, example.org",
+		"BRIDGE_TESTER_GROUP":    "access-testers@example.com",
+		"BRIDGE_BROKER_URL":      "https://broker.example.com",
+		"BRIDGE_BROKER_ADDRESS":  "192.0.2.10",
+		"BRIDGE_BROKER_AUDIENCE": "broker-audience",
+		"BRIDGE_CALENDAR_USER":   "ghost-wispr@meet.example.org",
+		"BRIDGE_POOL":            fakePoolName,
 	}
 }
 
@@ -618,26 +640,29 @@ func TestTheWatchSettingsAreReadFromTheEnvironment(t *testing.T) {
 		t.Fatalf("watchSettingsFromEnv: %v", err)
 	}
 	want := watchSettings{
-		OrgDomains:   []string{"example.com", "example.org"},
-		Testers:      []string{"alice@example.com"},
+		OrgDomains: []string{"example.com", "example.org"},
+		Testers: testerSettings{
+			Group:          "access-testers@example.com",
+			BrokerURL:      "https://broker.example.com",
+			BrokerAddress:  "192.0.2.10",
+			BrokerAudience: "broker-audience",
+		},
 		CalendarUser: "ghost-wispr@meet.example.org",
 		Pool:         fakePoolName,
 	}
-	if !slices.Equal(got.OrgDomains, want.OrgDomains) || !slices.Equal(got.Testers, want.Testers) ||
+	if !slices.Equal(got.OrgDomains, want.OrgDomains) || got.Testers != want.Testers ||
 		got.CalendarUser != want.CalendarUser || got.Pool != want.Pool {
 		t.Errorf("settings %+v, want %+v", got, want)
-	}
-
-	env := watchTestEnv()
-	delete(env, "BRIDGE_TESTERS")
-	if got, err := watchSettingsFromEnv(getenv(env)); err != nil || len(got.Testers) != 0 {
-		t.Errorf("no tester list: testers %q, err %v; want none and no error", got.Testers, err)
 	}
 
 	for _, tc := range []struct{ key, value string }{
 		{"BRIDGE_ORG_DOMAINS", ""},
 		{"BRIDGE_ORG_DOMAINS", " , "},
 		{"BRIDGE_CALENDAR_USER", ""},
+		{"BRIDGE_TESTER_GROUP", ""},
+		{"BRIDGE_BROKER_URL", "http://broker.example.com"},
+		{"BRIDGE_BROKER_ADDRESS", ""},
+		{"BRIDGE_BROKER_AUDIENCE", ""},
 		{"BRIDGE_POOL", ""},
 		{"BRIDGE_POOL", "call-pool"},
 		{"BRIDGE_POOL", "projects/example-project/locations/us-central1/services/call-pool"},
@@ -711,7 +736,8 @@ func watchModeEvent(id, organizer string, start time.Time) map[string]any {
 }
 
 // The watch mode, from its settings to its first pass, against a fake
-// metadata server, signJwt, token endpoint, Calendar API and Cloud Run API.
+// metadata server, signJwt, token endpoint, Calendar API, Cloud Run API and
+// the broker's membership route.
 func TestTheWatchModeReadsTheCalendarReadOnlyAsTheBotUser(t *testing.T) {
 	t.Setenv("GCE_METADATA_HOST", "")
 	google := &dwdGoogle{}
@@ -734,8 +760,12 @@ func TestTheWatchModeReadsTheCalendarReadOnlyAsTheBotUser(t *testing.T) {
 	}))
 	t.Cleanup(cal.Close)
 	pool, poolOpts := startFakePoolServer(t, 0)
+	ca := newLinkCA(t)
+	broker := startTesterBroker(t, ca, map[string]bool{"alice@example.com": true})
 
 	env := watchTestEnv()
+	env["BRIDGE_BROKER_URL"] = "https://" + testerBrokerName
+	env["BRIDGE_BROKER_ADDRESS"] = broker.addr()
 	stdout := &watchLogBuffer{}
 	var stderr bytes.Buffer
 	ctx, cancel := context.WithCancel(context.Background())
@@ -747,6 +777,7 @@ func TestTheWatchModeReadsTheCalendarReadOnlyAsTheBotUser(t *testing.T) {
 			signIn:   []option.ClientOption{option.WithHTTPClient(&http.Client{Transport: google})},
 			calendar: []option.ClientOption{option.WithEndpoint(cal.URL + "/calendar/v3/")},
 			run:      poolOpts,
+			broker:   ca.roots,
 		})
 	}()
 	clockWaitFor(t, func() bool {
@@ -771,8 +802,23 @@ func TestTheWatchModeReadsTheCalendarReadOnlyAsTheBotUser(t *testing.T) {
 	if got, want := stdout.messages(t, "WATCHER-PASS"), fmt.Sprintf("WATCHER-PASS count=1 owed=0 next_start=%s events=tester-call:false:0", start.Format(time.RFC3339)); len(got) != 1 || got[0] != want {
 		t.Errorf("WATCHER-PASS lines %q, want [%q]: only the tester's event counts", got, want)
 	}
-	if got := stdout.messages(t, "WATCHER-START"); len(got) != 1 || got[0] != "WATCHER-START pool="+fakePoolName+" org_domains=2 testers=1" {
+	if got := stdout.messages(t, "WATCHER-START"); len(got) != 1 || got[0] != "WATCHER-START pool="+fakePoolName+" org_domains=2 tester_group=access-testers@example.com" {
 		t.Errorf("WATCHER-START lines %q", got)
+	}
+	asked := broker.requestList()
+	if len(asked) != 2 || asked[0].member != "alice@example.com" || asked[1].member != "carol@example.com" {
+		t.Fatalf("the broker was asked %+v, want about alice, then carol", asked)
+	}
+	for _, a := range asked {
+		if a.group != "access-testers@example.com" || a.authorization != "Bearer "+dwdIDToken {
+			t.Errorf("the broker was asked about group %q with Authorization %q, want BRIDGE_TESTER_GROUP with the instance's ID token", a.group, a.authorization)
+		}
+	}
+	google.mu.Lock()
+	identity := google.identity
+	google.mu.Unlock()
+	if len(identity) == 0 || identity[0].Get("audience") != "broker-audience" || identity[0].Get("format") != "full" {
+		t.Errorf("ID token requests %v, want one for BRIDGE_BROKER_AUDIENCE with format=full", identity)
 	}
 	google.mu.Lock()
 	claims := google.claims

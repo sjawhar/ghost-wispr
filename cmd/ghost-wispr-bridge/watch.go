@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -30,29 +32,29 @@ const (
 	watchPassTimeout = 25 * time.Second // a pass's reads, its count change and its read-back end before the next pass is due
 )
 
-// watchSettings are the watcher's settings: BRIDGE_ORG_DOMAINS,
-// BRIDGE_TESTERS, BRIDGE_CALENDAR_USER and BRIDGE_POOL (the call pool's
-// resource name).
+// watchSettings are the watcher's settings: BRIDGE_ORG_DOMAINS, the tester
+// check's (testerSettings), BRIDGE_CALENDAR_USER and BRIDGE_POOL (the call
+// pool's resource name).
 type watchSettings struct {
-	OrgDomains, Testers []string
-	CalendarUser, Pool  string
+	OrgDomains         []string
+	Testers            testerSettings
+	CalendarUser, Pool string
 }
 
 // poolName is the form of a Cloud Run worker pool's resource name.
 var poolName = regexp.MustCompile(`^projects/[^/]+/locations/[^/]+/workerPools/[^/]+$`)
 
-// watchSettingsFromEnv reads the watch mode's settings. BRIDGE_TESTERS may be
-// empty (after the tester period); the others are required. Its error names
-// each refused setting as <KEY>=unset or <KEY>=malformed, and never a
-// setting's value, so the watch mode logs it whole.
+// watchSettingsFromEnv reads the watch mode's settings, each required. Its
+// error names each refused setting as <KEY>=unset or <KEY>=malformed, and
+// never a setting's value, so the watch mode logs it whole.
 func watchSettingsFromEnv(getenv func(string) string) (watchSettings, error) {
+	testers, refused := testerSettingsFromEnv(getenv)
 	s := watchSettings{
 		OrgDomains:   list(getenv("BRIDGE_ORG_DOMAINS")),
-		Testers:      list(getenv("BRIDGE_TESTERS")),
+		Testers:      testers,
 		CalendarUser: strings.TrimSpace(getenv("BRIDGE_CALENDAR_USER")),
 		Pool:         strings.TrimSpace(getenv("BRIDGE_POOL")),
 	}
-	var refused []string
 	if len(s.OrgDomains) == 0 {
 		refused = append(refused, "BRIDGE_ORG_DOMAINS=unset")
 	}
@@ -71,13 +73,15 @@ func watchSettingsFromEnv(getenv func(string) string) (watchSettings, error) {
 	return s, nil
 }
 
-// googleClients is what reaches Google: the metadata server's client and the
-// client options of the delegated sign-in, the Calendar API and Cloud Run's
-// Admin API. The zero value is production's: Google's own endpoints, with the
-// instance's credentials.
+// googleClients is what reaches Google, and the broker: the metadata
+// server's client, the client options of the delegated sign-in, the Calendar
+// API and Cloud Run's Admin API, and the roots that check the broker's
+// certificate. The zero value is production's: Google's own endpoints, with
+// the instance's credentials, and the system's roots.
 type googleClients struct {
 	metadata              *metadata.Client
 	signIn, calendar, run []option.ClientOption
+	broker                *x509.CertPool
 }
 
 // watchMode runs the watcher until ctx ends: exit 2 for a settings error, 1
@@ -108,9 +112,9 @@ func watchModeWith(ctx context.Context, getenv func(string) string, stdout, _ io
 
 // watcherDeps gives the watcher's real deps: the bot user's calendar, read
 // only (calendar.readonly) by domain-wide delegation and kept to a call's
-// events by the settings, and the call pool through Cloud Run's Admin API
-// with the instance's own credentials. On a failure it names the step that
-// failed: calendar or cloud_run.
+// events by the settings and the broker's answers, and the call pool through
+// Cloud Run's Admin API with the instance's own credentials. On a failure it
+// names the step that failed: calendar or cloud_run.
 func (g *googleClients) watcherDeps(ctx context.Context, s *watchSettings, log *slog.Logger) (watchDeps, string, error) {
 	md := g.metadata
 	if md == nil {
@@ -124,8 +128,12 @@ func (g *googleClients) watcherDeps(ctx context.Context, s *watchSettings, log *
 	if err != nil {
 		return watchDeps{}, "cloud_run", err
 	}
+	testers := newBrokerTesters(s.Testers, g.broker, func(ctx context.Context, audience string) (string, error) {
+		token, err := md.GetWithContext(ctx, "instance/service-accounts/default/identity?"+url.Values{"audience": {audience}, "format": {"full"}}.Encode())
+		return strings.TrimSpace(token), err
+	}, realClock{}.Now)
 	return watchDeps{
-		Calendar: calendar.NewReader(cal, calendar.Filter{OrgDomains: s.OrgDomains, Testers: s.Testers, BotUser: s.CalendarUser}),
+		Calendar: calendar.NewReader(cal, calendar.Filter{OrgDomains: s.OrgDomains, Testers: testers, BotUser: s.CalendarUser}),
 		Pool:     newRunPool(run, s.Pool),
 		Clock:    realClock{},
 		Log:      log,
@@ -148,7 +156,7 @@ type watchDeps struct {
 //
 //nolint:gocritic // hugeParam: the contract passes watchSettings by value
 func runWatch(ctx context.Context, s watchSettings, deps watchDeps) error {
-	deps.Log.Info(fmt.Sprintf("WATCHER-START pool=%s org_domains=%d testers=%d", s.Pool, len(s.OrgDomains), len(s.Testers)))
+	deps.Log.Info(fmt.Sprintf("WATCHER-START pool=%s org_domains=%d tester_group=%s", s.Pool, len(s.OrgDomains), s.Testers.Group))
 	w := &watcher{deps: &deps, unserved: map[string]bool{}}
 	next := deps.Clock.Now()
 	for {
@@ -177,17 +185,22 @@ type watcher struct {
 // want, names each event that ended unserved, and logs WATCHER-PASS with the
 // count Cloud Run reports, read back after a change, whether the change was
 // made or not, and the number of done events that keep the pool up. A read
-// that fails, of the calendar or of the pool's count, before or after a
-// change, logs WATCHER-READ-FAILED and no pass; one before a change changes
-// no count, so an outage never stops a call, and "Watcher silent" opens while
-// it lasts.
+// that fails, of the calendar, of the broker's answer for an organizer
+// (source=testers) or of the pool's count, before or after a change, logs
+// WATCHER-READ-FAILED and no pass; one before a change changes no count, so
+// an outage never stops a call, and "Watcher silent" opens while it lasts.
 func (w *watcher) pass(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, watchPassTimeout)
 	defer cancel()
 	now := w.deps.Clock.Now()
 	evs, err := w.deps.Calendar.Events(ctx, now.Add(-calendar.PoolHold), now.Add(watchAhead))
 	if err != nil {
-		w.deps.Log.Warn("WATCHER-READ-FAILED source=calendar status=" + answerStatus(err))
+		source := "calendar"
+		var unanswered *calendar.TesterCheckError
+		if errors.As(err, &unanswered) {
+			source = "testers"
+		}
+		w.deps.Log.Warn("WATCHER-READ-FAILED source=" + source + " status=" + answerStatus(err))
 		return
 	}
 	count, err := w.deps.Pool.Count(ctx)
@@ -273,13 +286,17 @@ func eventList(evs []calendar.Event) string {
 	return strings.Join(parts, ",")
 }
 
-// answerStatus gives the HTTP status Google answered a failed call with, or
-// "none" when no answer came (a timeout, a failed sign-in). It is the only
-// part of the error a log line carries.
+// answerStatus gives the HTTP status Google or the broker answered a failed
+// call with, or "none" when no answer came (a timeout, a failed sign-in). It
+// is the only part of the error a log line carries.
 func answerStatus(err error) string {
 	var perr *poolError
 	if errors.As(err, &perr) {
 		return strconv.Itoa(perr.Status)
+	}
+	var berr *brokerStatusError
+	if errors.As(err, &berr) {
+		return strconv.Itoa(berr.Status)
 	}
 	var gerr *googleapi.Error
 	if errors.As(err, &gerr) {
