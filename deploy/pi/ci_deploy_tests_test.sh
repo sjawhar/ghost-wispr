@@ -6,7 +6,9 @@
 #   - a TESTS that names no script, empty or only spaces, fails the job with a line that names it
 #     ("Deploy script tests (PART)"): a job that runs nothing must not pass;
 #   - the scripts TESTS names run in their order, after the runtime directory is made;
-#   - a script that fails fails the job, and the scripts after it do not run.
+#   - a script that fails fails the job, and the scripts after it do not run;
+#   - the job's voice parts (voice_part, accept_voice_test.sh's GW_TEST_PART) run every case of the
+#     voice acceptance test once between them: each part some, none twice, none left out.
 set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -81,4 +83,38 @@ fi
 mapfile -t ran <"$work/log"
 [[ ${ran[*]: -2} == 'first fails' ]] || fail "want first, then fails, and nothing after; got: ${ran[*]}"
 
-printf 'ci deploy-tests test passed: empty and blank TESTS fail naming the job, scripts run in order, a failure stops the job\n'
+name='voice parts'
+# Each matrix entry that runs accept_voice_test.sh, or has a voice_part: "test N", or "no-test N"
+# for a part that runs another script, or "test none" for the test run without a part.
+mapfile -t entries < <(awk '
+  function flush() { if (voice_test || voice != "") print (voice_test ? "test" : "no-test"), (voice == "" ? "none" : voice) }
+  /^      matrix:/ { in_matrix = 1; next }
+  in_matrix && /^    steps:/ { flush(); exit }
+  in_matrix && /^          - part: / { if (seen++) flush(); voice = ""; voice_test = 0 }
+  in_matrix && /accept_voice_test\.sh/ { voice_test = 1 }
+  in_matrix && /^            voice_part: / { voice = $2 }' "$workflow")
+parts=()
+for entry in "${entries[@]}"; do
+  [[ $entry =~ ^test\ [1-9][0-9]*$ ]] || fail "a matrix entry runs accept_voice_test.sh without a voice part, or names a voice part for another script: $entry"
+  parts+=("${entry#test }")
+done
+((${#parts[@]} > 0)) || fail "the matrix runs accept_voice_test.sh in no voice part"
+GW_TEST_LIST=1 bash "$repo_root/deploy/pi/accept_voice_test.sh" >"$work/all-cases" 2>"$work/list.err" \
+  || fail "accept_voice_test.sh cannot list its cases: $(paste -sd ' ' "$work/list.err")"
+[[ -s $work/all-cases ]] || fail "accept_voice_test.sh lists no case"
+: >"$work/part-cases"
+for part in "${parts[@]}"; do
+  GW_TEST_LIST=1 GW_TEST_PART=$part bash "$repo_root/deploy/pi/accept_voice_test.sh" >"$work/part" 2>"$work/list.err" \
+    || fail "accept_voice_test.sh cannot list part $part: $(paste -sd ' ' "$work/list.err")"
+  [[ -s $work/part ]] || fail "voice part $part runs no case"
+  cat "$work/part" >>"$work/part-cases"
+done
+twice=$(sort "$work/part-cases" | uniq -d | paste -sd ' ' -)
+[[ -z $twice ]] || fail "cases that run in two voice parts, or twice in one: $twice"
+missing=$(comm -23 <(sort "$work/all-cases") <(sort "$work/part-cases") | paste -sd ' ' -)
+[[ -z $missing ]] || fail "cases that no voice part runs: $missing"
+extra=$(comm -13 <(sort "$work/all-cases") <(sort "$work/part-cases") | paste -sd ' ' -)
+[[ -z $extra ]] || fail "cases a voice part runs that the whole test does not: $extra"
+
+printf 'ci deploy-tests test passed: empty and blank TESTS fail naming the job, scripts run in order, a failure stops the job, the %d voice parts run each of the %d voice cases once\n' \
+  "${#parts[@]}" "$(wc -l <"$work/all-cases")"
