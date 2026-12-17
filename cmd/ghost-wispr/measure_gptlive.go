@@ -97,6 +97,7 @@ var timelineKinds = []string{kindList, kindExplain, kindWeb, kindBack, kindBarge
 const (
 	timelineQuestionsFile = "questions.jsonl"
 	timelineRegionsFile   = "deepgram-regions.json"
+	timelineRelistenFile  = "deepgram-relisten.json"
 	timelineWindowsFile   = "windows.jsonl"
 	timelineClockFile     = "adapter-clock.json"
 	timelineEndFile       = "run-end.json"
@@ -227,6 +228,10 @@ type timelineOptions struct {
 	// as much: quietAfter, backAfter and interruptAfter count the primary stream's samples, not
 	// the wall clock.
 	playRate int
+	// controlAPastMS is how far past a window's bound control (a) moves a word's audio; nil is
+	// timelineShiftPast. A test gives 0 to break control (a) on purpose: its moves then stay on
+	// the bounds, which the check does not count as outside, and the verdict must not PASS.
+	controlAPastMS *int64
 }
 
 // timelineBackends are what a run talks to: GPT-Live as voice B, with its Trace; Deepgram at the
@@ -2374,14 +2379,18 @@ func timelineLoudSpans(pcm []byte) []timelineSpan {
 
 // timelineWord is one Deepgram word matched to the transcript word it is: that word's index
 // among the transcript's words, its audio on the primary stream, in ms, its offsets from its
-// transcript times, in ms, and whether that audio is only the edge of a neighbouring word's
-// (timelineOnlyNeighbours).
+// transcript times, in ms, whether that audio is only the edge of a neighbouring word's
+// (timelineOnlyNeighbours), the transcript words beside it that Deepgram left out
+// (timelineAlignment.omittedBeside), and the wide clip a re-listen of it takes, in samples
+// (timelineAlignment.wideClip).
 type timelineWord struct {
 	said                     int
 	text                     string
 	audioStartMS, audioEndMS float64
 	endOff, startOff         int64
 	neighbour                bool
+	omitted                  []string
+	wide                     [2]int64
 }
 
 // coverageWord is a word returned by Deepgram, including those excluded from the
@@ -2586,6 +2595,7 @@ func analyseSession(ctx context.Context, tr *timelineTrace, dg *timelineDeepgram
 	for _, p := range pairs {
 		match[p.heard] = p.said
 	}
+	align := newTimelineAlignment(said, pairs, regions)
 	var words []timelineWord
 	var coverage []coverageWord
 	matched := make([]int, len(regions))
@@ -2593,7 +2603,8 @@ func analyseSession(ctx context.Context, tr *timelineTrace, dg *timelineDeepgram
 	for k, rg := range regions {
 		baseMS := samplesMS(rg.Region[0])
 		for i, hw := range rg.Words {
-			m, ok := match[next]
+			h := next
+			m, ok := match[h]
 			next++
 			coverage = append(coverage, coverageWord{
 				end: int64(math.Round((baseMS + hw.End*1000) * timelinePerMS)), speech: k,
@@ -2620,6 +2631,8 @@ func analyseSession(ctx context.Context, tr *timelineTrace, dg *timelineDeepgram
 				endOff:    int64(math.Round(end - float64(said[m].EndMS))),
 				startOff:  int64(math.Round(start - float64(said[m].StartMS))),
 				neighbour: timelineOnlyNeighbours(start, end, rg.Words, i, baseMS),
+				omitted:   align.omittedBeside(m),
+				wide:      align.wideClip(h, tr.n),
 			})
 			matched[k]++
 			coverage[len(coverage)-1].measured = true
@@ -2631,6 +2644,10 @@ func analyseSession(ctx context.Context, tr *timelineTrace, dg *timelineDeepgram
 	}
 	ruled := timelineRule(tr, said, loud)
 	scored := ruled.score(tr, said, words, window)
+	if err := relistenOutside(ctx, tr, dg, scored, pcm, sound); err != nil {
+		rep.verdict = "UNKNOWN: " + err.Error()
+		return rep, nil
+	}
 	rep.scored, rep.words, rep.regions = scored, len(words), len(regions)
 
 	if tr.noQuestions {
@@ -2666,6 +2683,7 @@ func analyseSession(ctx context.Context, tr *timelineTrace, dg *timelineDeepgram
 	for _, kind := range append([]string{"overall"}, kinds...) {
 		reportTimelineTally(rep, kind, tallies[kind])
 	}
+	reportTimelineRelistens(rep, scored)
 	if before := tallies[""]; before != nil && before.measured > 0 {
 		rep.printf("NOTE: %d measured words came before the first question and are in no kind", before.measured)
 	}
@@ -2732,7 +2750,11 @@ func analyseSession(ctx context.Context, tr *timelineTrace, dg *timelineDeepgram
 	}
 	// Control (a) and the verdict take the one decision, timelineOutside: a control that the
 	// decision lets through means the decision that passes the run cannot fail.
-	s := &timelineSessionResult{tr: tr, scored: scored, tallies: tallies, controlA: controlTimelineCoverage(rep, scored, tr), sample: uncovered}
+	pastMS := int64(timelineShiftPast)
+	if o.controlAPastMS != nil {
+		pastMS = *o.controlAPastMS
+	}
+	s := &timelineSessionResult{tr: tr, scored: scored, tallies: tallies, controlA: controlTimelineCoverage(rep, scored, tr, pastMS), sample: uncovered}
 	for k, rg := range regions {
 		if matched[k] < timelineInsertWords || len(rg.Words) < 4 {
 			continue
@@ -2792,8 +2814,9 @@ func timelineVerdict(run *timelineTrace, sessions []*timelineSessionResult) stri
 	for _, kind := range kinds {
 		t := tallies[kind]
 		counts = append(counts, fmt.Sprintf("%s %d measured, %d unknown", kind, t.measured, t.unknown))
-		// A word whose audio is only a neighbour's edge counts as unknown, not toward the minimum.
-		if counted := t.measured - t.reasons[unknownNeighbour]; counted < timelineKindWords {
+		// A word whose audio is only a neighbour's edge, or that was re-heard inside its window
+		// beside a word Deepgram left out, counts as unknown, not toward the minimum.
+		if counted := t.measured - t.reasons[unknownNeighbour] - t.reasons[unknownReheard]; counted < timelineKindWords {
 			short = append(short, fmt.Sprintf("%s %d", kind, counted))
 		}
 		if kind != kindBarge && t.unknown*100 > timelineUnknownPercent*t.measured {
@@ -2935,7 +2958,11 @@ func timelineD18Window(fragments []gptlive.Fragment, words []gptlive.Word, i int
 // after the run stopped waiting for a web question's search in its session, when its question is
 // not known. Nor is unknownNeighbour: the word would be covered, but its trimmed audio may be
 // only the edge of a neighbouring word's (timelineOnlyNeighbours); such a word keeps its window
-// but has no coverage, and does not count toward a kind's minimum of measured words.
+// but has no coverage, and does not count toward a kind's minimum of measured words. Nor is
+// unknownReheard: the word's audio lay outside its window, but beside a word Deepgram left out,
+// and Deepgram, given a wide clip around it alone, heard the word there once, inside its window
+// (relistenOutside); it too keeps its window, has no coverage and does not count toward the
+// minimum.
 const (
 	unknownGuard         = "G-b"
 	unknownTwoSpeeches   = "two speeches"
@@ -2943,6 +2970,7 @@ const (
 	unknownUndecided     = "undecided at the stream's end"
 	unknownSearchTimeout = "after a search timed out"
 	unknownNeighbour     = "only a neighbouring word's audio"
+	unknownReheard       = "re-heard inside its window"
 )
 
 // timelineReasons are the reasons the report counts, in its order.
@@ -2992,9 +3020,10 @@ func timelineRule(tr *timelineTrace, said []gptlive.Word, loud []gptlive.LoudFra
 
 // timelineScored is one measured word as D18 decides it: its question, run and anchor, its
 // window (windowed false when it has none), its owner, its decision (H2's release, -1 when the
-// stream ended first), why it is unknown ("" when confirmed), its audio, in samples, and whether
-// the neighbour rule took it (unattributed): then it keeps its window but has no coverage or
-// delays.
+// stream ended first), why it is unknown ("" when confirmed), its audio, in samples, whether the
+// neighbour rule or a re-listen took it (unattributed): then it keeps its window but has no
+// coverage or delays; and its re-listen, when its audio lay outside its window beside a word
+// Deepgram left out, with its audio there, in samples, when the re-listen holds it once.
 type timelineScored struct {
 	word                 timelineWord
 	question, run        int
@@ -3007,11 +3036,14 @@ type timelineScored struct {
 	decided              int64
 	unknown              string
 	audioStart, audioEnd float64
+	relisten             *timelineRelisten
+	retimed              *[2]int64
 }
 
-// outside says whether the word's audio lies outside its window.
+// outside says whether the word's audio lies outside its window. An unattributed word's audio
+// is not known to be its own, so it lies in no window and outside none.
 func (s *timelineScored) outside() bool {
-	return s.windowed && (float64(s.window.Start) > s.audioStart || float64(s.window.End) < s.audioEnd)
+	return s.windowed && !s.unattributed && (float64(s.window.Start) > s.audioStart || float64(s.window.End) < s.audioEnd)
 }
 
 // score decides each measured word as the session would: unknown when it holds a fragment at or
@@ -3154,6 +3186,9 @@ func reportTimelineTally(rep *timelineReport, kind string, t *timelineTally) {
 	if n := t.reasons[unknownNeighbour]; n > 0 {
 		reasons = append(reasons, fmt.Sprintf("%s %d, not counted toward the minimum", unknownNeighbour, n))
 	}
+	if n := t.reasons[unknownReheard]; n > 0 {
+		reasons = append(reasons, fmt.Sprintf("%s %d, not counted toward the minimum", unknownReheard, n))
+	}
 	rep.printf("words %s: %d measured, %d outside their windows, %d unknown (%s; holds and drops are not seen here)", kind, t.measured, t.outside, t.unknown, strings.Join(reasons, ", "))
 	rep.printf("delay %s, from the word's audio end: window alone %s; with H2 %s", kind, delayStats(t.delays), delayStats(t.h2))
 	if t.gap < 0 {
@@ -3223,11 +3258,11 @@ func timelineOutsideText(byKind map[string]int, total int) string {
 }
 
 // controlTimelineCoverage is control (a): the measured word with the least margin at its
-// window's start has its audio start moved timelineShiftPast ms before that start, and, apart,
-// the word with the least margin at its window's end has its audio end moved timelineShiftPast
-// ms past that end. Each move must make the coverage check fail; it returns why the check
+// window's start has its audio start moved pastMS ms (timelineShiftPast in a run) before that
+// start, and, apart, the word with the least margin at its window's end has its audio end moved
+// pastMS ms past that end. Each move must make the coverage check fail; it returns why the check
 // cannot fail, "" when both did, or when no measured word has a window.
-func controlTimelineCoverage(rep *timelineReport, scored []timelineScored, tr *timelineTrace) string {
+func controlTimelineCoverage(rep *timelineReport, scored []timelineScored, tr *timelineTrace, pastMS int64) string {
 	byStart, byEnd := -1, -1
 	for i := range scored {
 		s := &scored[i]
@@ -3251,9 +3286,9 @@ func controlTimelineCoverage(rep *timelineReport, scored []timelineScored, tr *t
 		set  func(s *timelineScored)
 	}{
 		{"start before its window's start", byStart, func(s *timelineScored) {
-			s.audioStart = float64(s.window.Start - timelineShiftPast*timelinePerMS)
+			s.audioStart = float64(s.window.Start - pastMS*timelinePerMS)
 		}},
-		{"end past its window's end", byEnd, func(s *timelineScored) { s.audioEnd = float64(s.window.End + timelineShiftPast*timelinePerMS) }},
+		{"end past its window's end", byEnd, func(s *timelineScored) { s.audioEnd = float64(s.window.End + pastMS*timelinePerMS) }},
 	} {
 		moved := slices.Clone(scored)
 		move.set(&moved[move.i])
@@ -3263,7 +3298,7 @@ func controlTimelineCoverage(rep *timelineReport, scored []timelineScored, tr *t
 			result = "PASS"
 			failed = append(failed, "a word's audio "+move.name)
 		}
-		rep.printf("control (a): %q with its audio %s by %d ms: %s", scored[move.i].word.text, move.name, timelineShiftPast, result)
+		rep.printf("control (a): %q with its audio %s by %d ms: %s", scored[move.i].word.text, move.name, pastMS, result)
 	}
 	return strings.Join(failed, ", ")
 }
@@ -3290,6 +3325,12 @@ type timelineWindowLine struct {
 	H2DelayMS     *float64 `json:"h2_delay_ms"`
 	Outcome       string   `json:"outcome"`
 	UnknownReason string   `json:"unknown_reason"`
+	// Relisten is the word's re-listen (relistenOutside), OmittedBeside the transcript words beside
+	// it that Deepgram left out, which a re-listen needs, and Retimed, in samples, the word's audio
+	// in the re-listen when it holds the word exactly once.
+	Relisten      *timelineRelisten `json:"relisten,omitempty"`
+	OmittedBeside []string          `json:"omitted_beside,omitempty"`
+	Retimed       *[2]int64         `json:"retimed,omitempty"`
 }
 
 // writeTimelineWindows writes windows.jsonl to the run's directory: one line per measured word.
@@ -3313,6 +3354,10 @@ func writeTimelineWindows(tr *timelineTrace, said []gptlive.Word, scored []timel
 		}
 		if s.unknown != "" {
 			line.Outcome = "unknown"
+		}
+		line.Relisten, line.Retimed = s.relisten, s.retimed
+		if s.relisten != nil {
+			line.OmittedBeside = s.word.omitted
 		}
 		line.Owner = s.owner
 		if s.ambiguous {

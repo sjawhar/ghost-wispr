@@ -1896,8 +1896,9 @@ provider with its key.
    `primary.pcm` into the deltas `deltas.json` gives (100 ms each in a run kept before it), and a
    fragment that did not arrive at a delta's start makes the run UNKNOWN. It reads the kept
    files, of the run's directory and of each `session-2` and on under it, as many as
-   `run-end.json` names; asks Deepgram only for what each `deepgram-regions.json` does not hold
-   (it writes the file then) and for control (b); prints the same report and verdict; and writes
+   `run-end.json` names; asks Deepgram only for what each `deepgram-regions.json` and
+   `deepgram-relisten.json` do not hold (it writes them then) and for control (b); prints the
+   same report and verdict; and writes
    each `windows.jsonl` again. It keeps what the live run saw that the kept files cannot show: a
    fault in `adapter-clock.json` FAILs the run again, a reason in `run-end.json` makes it UNKNOWN
    again, and a kept directory with no `adapter-clock.json`, no `run-end.json`, or a
@@ -1939,7 +1940,25 @@ provider with its key.
    neighbour's audio, where Deepgram's span missed the word's own: it is unknown ("only a
    neighbouring word's audio"), keeps its window but has no coverage, and does not count toward
    its kind's 100 words. The rule never takes a word whose own audio lies outside its window:
-   that word FAILs, its neighbour's span over it or not. Each measured word belongs to the
+   that word FAILs, its neighbour's span over it or not. But Deepgram can leave a word out and
+   stretch the next one's span over it: in the run of 2026-12-16 it heard "engine together" for
+   "engine hum. Together", and gave "together" the audio of "hum" and the pause after it, 105 ms
+   before its window. Such a word is unknown ("re-heard inside its window"), keeps its window but
+   has no coverage, and does not count toward its kind's 100 words, only when both hold. First,
+   the matching left a transcript word right before or after it unmatched, no retained pair
+   holds it, and Deepgram heard it nowhere in the session (named in `omitted_beside` and in the
+   report): a word dropped from the matching as crossing another, or as repeated, does not count.
+   Second, Deepgram, given a wide clip alone (its span for the word widened by 1.5 s on each side,
+   short of the retained matches beside it), hears the word itself there, its normalised text the
+   same, exactly once, and that audio, moved back to the stream and less its silent ends, lies
+   inside the word's window and more than one 20 ms frame from the clip's start and end. A frame
+   the clip cuts keeps its part inside the clip, when that part holds sound: the clip's edges need
+   not fall on frames. Nearer the edge, the clip cannot show whether the word's audio goes on
+   past it. Any other hearing (not at all, twice, a homophone, a clipped, numeral or contracted
+   form) leaves the word outside, and it FAILs. The re-listen, its clip,
+   Deepgram's words there with their times, and the word re-timed are in the word's
+   `windows.jsonl` line and the report; Deepgram's answer is kept with the SHA-256 of the clip in
+   `deepgram-relisten.json`, and used again only for the same audio. Each measured word belongs to the
    question whose answer holds its audio, but for a word whose audio comes after a search timed
    out in its session: it belongs to the question whose search timed out and is unknown ("after
    a search timed out"), since nothing tells a late search's answer from a later question's own.
@@ -1988,6 +2007,13 @@ provider with its key.
    unknown, a control that does not fail, or a run that stopped early reads UNKNOWN. A PASS is a
    result on the measured sample: it says `PASS (sample; ...)` and lists the answers, speeches
    and positions with no measured word.
+
+   Control (a), the two words moved 100 ms past their windows' bounds, is what makes the check
+   able to fail, so the report always gives its two lines (`control (a): ... by 100 ms: FAIL: ...`),
+   live and in `-score`. When either move does not fail the check, the run reads `UNKNOWN: the
+   coverage check cannot fail`, never PASS. A test keeps both: it breaks control (a) on purpose,
+   its moves left on the bounds, and requires UNKNOWN live and in `-score`, and it requires the two
+   lines in every report (`TestControlARunsAndABrokenOneNeverPasses`).
 
 Post the report on dispatch://INFRA-7459.
 
