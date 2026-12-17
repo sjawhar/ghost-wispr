@@ -529,7 +529,7 @@ func TestSpeechEndEstimateIncludesDelay(t *testing.T) {
 	out := &Output{order: []*outputInput{in}, pos: 4800}
 	stream := &delayOnlyStream{fakeStream: newFakeStream(48000), delay: 10 * time.Millisecond}
 	before := monoclock.Now()
-	out.timeSpeechEnds(nil, stream, 48000)
+	out.timeSpeechEnds(readAccount(nil, stream, 48000), 48000)
 	after := monoclock.Now()
 	if in.endClock.at.Before(before.Wall.Add(10*time.Millisecond)) ||
 		in.endClock.at.After(after.Wall.Add(10*time.Millisecond)) {

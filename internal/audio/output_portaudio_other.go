@@ -16,7 +16,8 @@ var playbackUsesPortAudio = true
 // OpenSpeakerStream opens a PortAudio output stream, on systems without ALSA,
 // on the device speaker_device names (portAudioOutputDevice), at its default
 // rate, with frames of outputFrame. PortAudio must be initialized. Its stream
-// cannot tell its delay.
+// cannot tell its delay, so the Output settles none of its playbacks' samples
+// until the stream closes idle (Playback.Settled).
 func OpenSpeakerStream(deviceName string) (PlaybackStream, int, error) {
 	devices, err := portaudio.Devices()
 	if err != nil {

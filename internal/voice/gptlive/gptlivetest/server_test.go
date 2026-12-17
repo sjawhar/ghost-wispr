@@ -82,6 +82,38 @@ func TestStreamSendsADeltaEvery100msWithZerosBetweenQueuedAudio(t *testing.T) {
 	conn.StopStream()
 }
 
+func TestPrimarySamplesCountsOnlySentAudio(t *testing.T) {
+	server := NewServer(t)
+	client, response, err := websocket.DefaultDialer.Dial(server.URL(), http.Header{"Authorization": {"Bearer access-token"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response != nil && response.Body != nil {
+		_ = response.Body.Close()
+	}
+	defer func() { _ = client.Close() }()
+	conn := server.Connection(t)
+	clock, ok := any(conn).(interface{ PrimarySamples() int64 })
+	if !ok {
+		t.Fatal("fake connection does not expose its primary sample clock")
+	}
+	if n := clock.PrimarySamples(); n != 0 {
+		t.Fatalf("empty stream = %d samples", n)
+	}
+	conn.OutputAudio([]int16{1, 2, 3})
+	conn.OutputTranscriptAt("words", 0, 100, "one")
+	if n := clock.PrimarySamples(); n != 3 {
+		t.Fatalf("audio and transcript = %d samples, want 3", n)
+	}
+	conn.Stream(t)
+	conn.QueueAudio([]int16{4})
+	conn.WaitSent(t)
+	conn.StopStream()
+	if n := clock.PrimarySamples(); n < 2403 || (n-3)%2400 != 0 {
+		t.Fatalf("stream clock = %d samples, want 3 plus full 2400-sample deltas", n)
+	}
+}
+
 // TestAReplyAfterTheTestClosedItsConnectionIsNoError fails if a send on a
 // connection the test's own cleanup already closed reports an error: a fake
 // answering the client's session.close (as a rig's reader does) races the

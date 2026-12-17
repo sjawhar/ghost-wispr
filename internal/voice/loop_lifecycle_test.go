@@ -1,6 +1,7 @@
 package voice
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -438,9 +439,13 @@ func TestSaidFragmentsMakeOneRowPerSpeech(t *testing.T) {
 			r := newLoopRig(t, lc.keeps, nil)
 			c := r.wake("what is happening?")
 			c.send(TalkEvent{Kind: SpeechStarted, Speech: 11})
-			for _, text := range []string{"  It is in re", "view", ".", " ", "It ships Fri", "day.  "} {
-				c.send(TalkEvent{Kind: Said, Speech: 11, Text: text})
+			var fragments []string
+			for i, text := range []string{"  It is in re", "view", ".", " ", "It ships Fri", "day.  "} {
+				key := fmt.Sprintf("fragment-%d", i)
+				fragments = append(fragments, key)
+				c.send(TalkEvent{Kind: Said, Speech: 11, Fragment: key, Text: text})
 			}
+			c.send(TalkEvent{Kind: Delivered, Speech: 11, Fragments: fragments, Outcome: OutcomeConfirmed})
 			c.send(TalkEvent{Kind: SpeechEnded, Speech: 11})
 			c.say(t, "Anything else?")
 			r.quiet()
@@ -473,17 +478,25 @@ func TestPendingSaidFlushesAtCloseBoundaries(t *testing.T) {
 		t.Run(boundary.name, func(t *testing.T) {
 			r := newLoopRig(t, true, nil)
 			c := r.wake("what is happening?")
-			c.send(TalkEvent{Kind: Said, Speech: 11, Text: "It is"})
-			c.send(TalkEvent{Kind: Said, Speech: 11, Text: " in review."})
+			c.setPending(1)
+			c.send(TalkEvent{Kind: Said, Speech: 11, Fragment: "one", Text: "It is"})
+			c.send(TalkEvent{Kind: Said, Speech: 11, Fragment: "two", Text: " in review."})
 			drainRecord(t, r)
 			if rows := r.rec.rows("said"); len(rows) != 0 {
 				t.Fatalf("unfinished speech wrote %d rows before its boundary", len(rows))
 			}
 			boundary.end(r, c)
-			eventually(t, "the joined said row at the boundary", func() bool { return len(r.rec.rows("said")) > 0 })
+			want := storage.VoiceDeliveryUnknown
+			if boundary.name == "exchange ended" {
+				want = storage.VoiceDeliveryPending
+			}
+			eventually(t, "the joined said row at the boundary", func() bool {
+				rows := r.rec.rows("said")
+				return len(rows) == 1 && rows[0].Status == want
+			})
 			drainRecord(t, r)
-			if rows := r.rec.rows("said"); len(rows) != 1 || rows[0].Text != "It is in review." {
-				t.Fatalf("boundary rows = %+v, want one joined row", rows)
+			if rows := r.rec.rows("said"); len(rows) != 1 || rows[0].Text != "It is in review." || rows[0].Status != want {
+				t.Fatalf("boundary rows = %+v, want one joined %s row", rows, want)
 			}
 		})
 	}
@@ -533,11 +546,11 @@ func TestPendingSaidKeepsSpeechOwnersAndExchangesSeparate(t *testing.T) {
 	runParallel(t)
 	r := newLoopRig(t, true, nil)
 	c := r.wake("what is happening?")
-	c.send(TalkEvent{Kind: Said, Speech: 0, Text: "First "})
-	c.send(TalkEvent{Kind: Said, Speech: 12, Text: "Second "})
-	c.send(TalkEvent{Kind: Said, Speech: 0, Text: "owner."})
-	c.send(TalkEvent{Kind: Said, Speech: 12, Text: "owner."})
-	c.send(TalkEvent{Kind: SpeechEnded, Speech: 0})
+	c.send(TalkEvent{Kind: Said, Speech: 11, Fragment: "a", Text: "First "})
+	c.send(TalkEvent{Kind: Said, Speech: 12, Fragment: "b", Text: "Second "})
+	c.send(TalkEvent{Kind: Said, Speech: 11, Fragment: "c", Text: "owner."})
+	c.send(TalkEvent{Kind: Said, Speech: 12, Fragment: "d", Text: "owner."})
+	c.send(TalkEvent{Kind: SpeechEnded, Speech: 11})
 	c.send(TalkEvent{Kind: SpeechEnded, Speech: 12})
 	drainRecord(t, r)
 	if rows := r.rec.rows("said"); len(rows) != 0 {
@@ -551,8 +564,8 @@ func TestPendingSaidKeepsSpeechOwnersAndExchangesSeparate(t *testing.T) {
 	eventually(t, "the kept session muted", c.muted)
 	r.hear("Wispr, when does it ship?", true)
 	eventually(t, "the kept session unmuted", func() bool { return !c.muted() })
-	c.send(TalkEvent{Kind: Said, Speech: 0, Text: "Next exchange."})
-	c.send(TalkEvent{Kind: SpeechEnded, Speech: 0})
+	c.send(TalkEvent{Kind: Said, Speech: 13, Fragment: "next", Text: "Next exchange."})
+	c.send(TalkEvent{Kind: SpeechEnded, Speech: 13})
 	r.quiet()
 	drainRecord(t, r)
 	if rows := r.rec.rows("said"); len(rows) != 3 || rows[2].Exchange != 2 || rows[2].Text != "Next exchange." {
@@ -570,13 +583,13 @@ func TestHeldAndLateSaidKeepsOneRowPerOwner(t *testing.T) {
 			c := r.wake("what is happening?")
 			c.setPending(1)
 			c.send(TalkEvent{Kind: SpeechStarted, Speech: 11})
-			c.send(TalkEvent{Kind: Said, Speech: 11, Text: "  It ships Fri"})
+			c.send(TalkEvent{Kind: Said, Speech: 11, Fragment: "a", Text: "  It ships Fri"})
 			r.tools.mu.Lock()
 			hooks := r.tools.hooks[len(r.tools.hooks)-1]
 			r.tools.mu.Unlock()
 			hooks.HoldVoiceAudio(true)
 			c.send(TalkEvent{Kind: SpeechEnded, Speech: 11})
-			c.send(TalkEvent{Kind: Said, Speech: 11, Text: "day"})
+			c.send(TalkEvent{Kind: Said, Speech: 11, Fragment: "b", Text: "day"})
 			drainRecord(t, r)
 			if rows := r.rec.rows("said"); len(rows) != 0 {
 				t.Fatalf("the cut's SpeechEnded finalized its transcript: %+v", rows)
@@ -589,10 +602,10 @@ func TestHeldAndLateSaidKeepsOneRowPerOwner(t *testing.T) {
 				t.Fatalf("cut transcript at exchange end = %+v", rows)
 			}
 			id := rows[0].ID
-			c.send(TalkEvent{Kind: Said, Speech: 11, Text: ".  "})
+			c.send(TalkEvent{Kind: Said, Speech: 11, Fragment: "c", Text: ".  "})
 			// A held-from-first-frame owner has no SpeechEnded callback.
-			c.send(TalkEvent{Kind: Said, Speech: 12, Text: "Late "})
-			c.send(TalkEvent{Kind: Said, Speech: 12, Text: "answer."})
+			c.send(TalkEvent{Kind: Said, Speech: 12, Fragment: "d", Text: "Late "})
+			c.send(TalkEvent{Kind: Said, Speech: 12, Fragment: "e", Text: "answer."})
 			// Late words are written once they settle, with no other wake or close.
 			r.clock.Advance(loopSaidSettle)
 			drainRecord(t, r)
@@ -600,6 +613,10 @@ func TestHeldAndLateSaidKeepsOneRowPerOwner(t *testing.T) {
 			if len(rows) != 2 || rows[0].ID != id || rows[0].Text != "It ships Friday." || rows[1].Text != "Late answer." {
 				t.Fatalf("late transcript duplicated an owner or stayed pending: %+v", rows)
 			}
+			c.send(TalkEvent{Kind: Delivered, Speech: 11, Fragments: []string{"a", "b", "c"}, Outcome: OutcomeConfirmed})
+			c.send(TalkEvent{Kind: Delivered, Speech: 12, Fragments: []string{"d", "e"}, Outcome: OutcomeHeld})
+			r.clock.Advance(loopSaidSettle)
+			drainRecord(t, r)
 			if lc.keeps {
 				r.hear("Wispr, anything else?", true)
 				eventually(t, "the kept session unmuted", func() bool { return !c.muted() })
@@ -608,15 +625,15 @@ func TestHeldAndLateSaidKeepsOneRowPerOwner(t *testing.T) {
 				r.quiet()
 				drainRecord(t, r)
 				rows = r.rec.rows("said")
-				if len(rows) != 3 || rows[0].ID != id || rows[0].Exchange != 1 || rows[0].Text != "It ships Friday.   Still on time." || rows[2].Exchange != 2 {
-					t.Fatalf("a new exchange split an earlier owner: %+v", rows)
+				if len(rows) != 4 || rows[0].ID != id || rows[0].Exchange != 1 || rows[0].Text != "It ships Friday." || rows[2].Exchange != 1 || rows[3].Exchange != 2 {
+					t.Fatalf("a new fragment changed a decided row: %+v", rows)
 				}
 			}
 			r.l.Stop("button")
 			drainRecord(t, r)
 			wantRows := 2
 			if lc.keeps {
-				wantRows = 3
+				wantRows = 4
 			}
 			if rows = r.rec.rows("said"); len(rows) != wantRows {
 				t.Fatalf("closing wrote an owner twice: %+v", rows)
@@ -648,12 +665,12 @@ func TestLateSaidStillSettlingIsWrittenOrDropped(t *testing.T) {
 				r := newLoopRig(t, lc.keeps, nil)
 				c := r.wake("when does it ship?")
 				c.setPending(1)
-				c.send(TalkEvent{Kind: Said, Speech: 11, Text: "It ships Friday"})
+				c.send(TalkEvent{Kind: Said, Speech: 11, Fragment: "a", Text: "It ships Friday"})
 				c.send(TalkEvent{Kind: SpeechEnded, Speech: 11})
 				r.quiet()
 				drainRecord(t, r)
-				c.send(TalkEvent{Kind: Said, Speech: 11, Text: "."})
-				c.send(TalkEvent{Kind: Said, Speech: 12, Text: "Late answer."})
+				c.send(TalkEvent{Kind: Said, Speech: 11, Fragment: "b", Text: "."})
+				c.send(TalkEvent{Kind: Said, Speech: 12, Fragment: "c", Text: "Late answer."})
 				tc.end(t, r)
 				var got []string
 				for _, row := range r.rec.rows("said") {

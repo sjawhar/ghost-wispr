@@ -287,6 +287,7 @@ export interface VoiceWords {
   at: string
   text: string
   held: boolean
+  pending?: boolean
 }
 
 // A function the voice called. A write refused after pause includes its arguments.
@@ -348,6 +349,7 @@ export interface VoiceExchange {
   at: string
   heard: VoiceWords[]
   said: VoiceWords[]
+  held: VoiceWords[]
   uncertain?: VoiceWords[]
   calls: VoiceCall[]
   writes: VoiceWrite[]

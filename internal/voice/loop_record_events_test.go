@@ -56,7 +56,7 @@ func TestRecordUpdatesExposeExchangeEndAndLateWords(t *testing.T) {
 			r, updates := recordEventRig(t, lc.keeps)
 			c := r.wake("when does it ship?")
 			c.setPending(1)
-			c.send(TalkEvent{Kind: Said, Speech: 11, Text: "It ships Friday"})
+			c.send(TalkEvent{Kind: Said, Speech: 11, Fragment: "first", Text: "It ships Friday"})
 			c.send(TalkEvent{Kind: SpeechEnded, Speech: 11})
 			r.quiet()
 			waitRecordUpdate(t, updates, "the exchange-end room and Wispr rows", func(rows []storage.VoiceItem) bool {
@@ -68,7 +68,7 @@ func TestRecordUpdatesExposeExchangeEndAndLateWords(t *testing.T) {
 				}
 				return heard && said
 			})
-			c.send(TalkEvent{Kind: Said, Speech: 11, Text: "."})
+			c.send(TalkEvent{Kind: Said, Speech: 11, Fragment: "suffix", Text: "."})
 			r.clock.Advance(loopSaidSettle)
 			waitRecordUpdate(t, updates, "the late Wispr transcript fragment", func(rows []storage.VoiceItem) bool {
 				for i := range rows {
@@ -104,7 +104,7 @@ func TestRecordUpdatesCoalesceAHeldAnswersFragments(t *testing.T) {
 				r, updates := recordEventRig(t, lc.keeps)
 				c := r.wake("when does it ship?")
 				c.setPending(1)
-				c.send(TalkEvent{Kind: Said, Speech: 11, Text: "It ships Friday"})
+				c.send(TalkEvent{Kind: Said, Speech: 11, Fragment: "initial", Text: "It ships Friday"})
 				c.send(TalkEvent{Kind: SpeechEnded, Speech: 11})
 				r.quiet()
 				drainRecord(t, r)
@@ -112,10 +112,16 @@ func TestRecordUpdatesCoalesceAHeldAnswersFragments(t *testing.T) {
 					<-updates
 				}
 				want := speech.text
+				var keys []string
+				if speech.id == 11 {
+					keys = append(keys, "initial")
+				}
 				for burst := range 2 {
 					for i := range 30 {
 						fragment := fmt.Sprintf(" %d.%d", burst, i)
-						c.send(TalkEvent{Kind: Said, Speech: speech.id, Text: fragment})
+						key := fmt.Sprintf("burst-%d-%d", burst, i)
+						c.send(TalkEvent{Kind: Said, Speech: speech.id, Fragment: key, Text: fragment})
+						keys = append(keys, key)
 						want += fragment
 						r.clock.Advance(40 * time.Millisecond)
 					}
@@ -133,6 +139,22 @@ func TestRecordUpdatesCoalesceAHeldAnswersFragments(t *testing.T) {
 					if !slices.Contains(said, strings.TrimSpace(want)) {
 						t.Fatalf("burst %d's notice shows said rows %q, want one to read %q", burst, said, strings.TrimSpace(want))
 					}
+				}
+				c.send(TalkEvent{Kind: Delivered, Speech: speech.id, Fragments: keys, Outcome: OutcomeHeld})
+				r.clock.Advance(loopSaidSettle)
+				drainRecord(t, r)
+				if len(updates) != 1 {
+					t.Fatalf("delivery decision sent %d notices, want one", len(updates))
+				}
+				var found bool
+				for _, row := range <-updates {
+					if row.Kind == "said" && row.Text == strings.TrimSpace(want) &&
+						row.Status == storage.VoiceDeliveryHeld && row.Held {
+						found = true
+					}
+				}
+				if !found {
+					t.Fatal("the final notice did not show the held run")
 				}
 			})
 		}

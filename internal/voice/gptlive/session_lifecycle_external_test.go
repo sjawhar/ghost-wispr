@@ -91,9 +91,12 @@ func TestHeldQuestionsRemainBeforeTheirAnswers(t *testing.T) {
 			conn.Stream(t)
 			conversation.HoldAudio(true)
 			conn.InputTranscript("first question?")
-			waitEvent(t, conversation, voice.Heard)
-			conn.OutputTranscript("first answer.")
-			waitEvent(t, conversation, voice.Said)
+			firstQuestion := waitEvent(t, conversation, voice.Heard)
+			conn.OutputTranscriptAt("first answer.", 0, 100, "first")
+			firstAnswer := waitEvent(t, conversation, voice.Said)
+			if firstAnswer.At.Before(firstQuestion.At) {
+				t.Fatalf("answer arrived before its question: %+v / %+v", firstAnswer, firstQuestion)
+			}
 			switch boundary {
 			case "audio gap":
 				conn.QueueAudio([]int16{1000, 1000})
@@ -104,20 +107,23 @@ func TestHeldQuestionsRemainBeforeTheirAnswers(t *testing.T) {
 				waitEvent(t, conversation, voice.Call)
 			case "close":
 				closeConversation(t, conversation)
-				assertSavedTexts(t, conversation, []string{"user:first question?", "assistant:first answer."})
+				assertSavedTexts(t, conversation, []string{"user:first question?"})
 				return
 			case "release":
 				conversation.HoldAudio(false)
 				conversation.HoldAudio(true)
 			}
 			conn.InputTranscript("second question?")
-			waitEvent(t, conversation, voice.Heard)
-			conn.OutputTranscript("second answer.")
-			waitEvent(t, conversation, voice.Said)
+			secondQuestion := waitEvent(t, conversation, voice.Heard)
+			conn.OutputTranscriptAt("second answer.", 2200, 2300, "second")
+			secondAnswer := waitEvent(t, conversation, voice.Said)
+			if secondAnswer.At.Before(secondQuestion.At) {
+				t.Fatalf("second answer arrived before its question: %+v / %+v", secondAnswer, secondQuestion)
+			}
 			conversation.HoldAudio(false)
-			assertSavedTexts(t, conversation, []string{"user:first question?", "assistant:first answer.", "user:second question?", "assistant:second answer."})
+			assertSavedTexts(t, conversation, []string{"user:first question?", "user:second question?"})
 			closeConversation(t, conversation)
-			assertSavedTexts(t, conversation, []string{"user:first question?", "assistant:first answer.", "user:second question?", "assistant:second answer."})
+			assertSavedTexts(t, conversation, []string{"user:first question?", "user:second question?"})
 		})
 	}
 }
@@ -137,43 +143,73 @@ func TestTranscriptAfterAudioEndStaysWithItsSpeech(t *testing.T) {
 			conn.Stream(t)
 			conn.InputTranscript("question?")
 			waitEvent(t, conversation, voice.Heard)
-			conn.OutputTranscript(tc.prefix)
-			conn.QueueAudio([]int16{1000, 1000})
-			started := waitEvent(t, conversation, voice.SpeechStarted)
 			if tc.prefix != "" {
+				conn.OutputTranscriptAt(tc.prefix, 0, 100, "prefix")
 				waitEvent(t, conversation, voice.Said)
 			}
+			conn.QueueAudio([]int16{1000, 1000})
+			started := waitEvent(t, conversation, voice.SpeechStarted)
 			ended := waitEvent(t, conversation, voice.SpeechEnded)
-			conn.OutputTranscript(tc.late)
+			conn.OutputTranscriptAt(tc.late, 100, 200, "late")
 			said := waitEvent(t, conversation, voice.Said)
 			if said.Text != tc.late || said.Speech != started.Speech || ended.Speech != started.Speech {
 				t.Fatalf("late Said = %+v, start/end = %d/%d", said, started.Speech, ended.Speech)
 			}
-			assertSavedTexts(t, conversation, []string{"user:question?", "assistant:The answer finishes late."})
+			// Its window ends 1,860 ms or more after it came, and H2 waits 2 s
+			// past that: it cannot be confirmed yet.
+			assertNotSaved(t, conversation, tc.late)
 			conn.InputTranscript("next question?")
 			waitEvent(t, conversation, voice.Heard)
-			conn.OutputTranscript("Next answer.")
+			conn.OutputTranscriptAt("Next answer.", 2200, 2300, "next")
+			nextSaid := waitEvent(t, conversation, voice.Said)
 			conn.QueueAudio([]int16{2000, 2000})
 			next := waitEvent(t, conversation, voice.SpeechStarted)
-			nextSaid := waitEvent(t, conversation, voice.Said)
 			if next.Speech == started.Speech || nextSaid.Speech != next.Speech || nextSaid.Text != "Next answer." {
 				t.Fatalf("next speech inherited the late transcript: %+v, %+v", next, nextSaid)
 			}
 			waitEvent(t, conversation, voice.SpeechEnded)
 			closeConversation(t, conversation)
-			assertSavedTexts(t, conversation, []string{"user:question?", "assistant:The answer finishes late.", "user:next question?", "assistant:Next answer."})
+			assertSavedRoles(t, conversation, "user", []string{"user:question?", "user:next question?"})
+			if tc.prefix == "" {
+				// A run whose audio ended before its first text has no anchor.
+				assertNotSaved(t, conversation, tc.late)
+			}
 		})
 	}
 }
 
 func assertSavedTexts(t *testing.T, conversation voice.Conversation, want []string) {
 	t.Helper()
-	var got []string
+	got := make([]string, 0)
 	for _, turn := range conversation.Saved() {
 		got = append(got, turn.Role+":"+turn.Text)
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("Saved = %q, want %q", got, want)
+	}
+}
+
+// assertSavedRoles checks Saved's turns of role.
+func assertSavedRoles(t *testing.T, conversation voice.Conversation, role string, want []string) {
+	t.Helper()
+	got := make([]string, 0)
+	for _, turn := range conversation.Saved() {
+		if turn.Role == role {
+			got = append(got, turn.Role+":"+turn.Text)
+		}
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Saved's %s turns = %q, want %q", role, got, want)
+	}
+}
+
+// assertNotSaved fails if any assistant turn of Saved holds text.
+func assertNotSaved(t *testing.T, conversation voice.Conversation, text string) {
+	t.Helper()
+	for _, turn := range conversation.Saved() {
+		if turn.Role == "assistant" && strings.Contains(turn.Text, text) {
+			t.Fatalf("Saved holds %q, not yet confirmed: %+v", text, conversation.Saved())
+		}
 	}
 }
 

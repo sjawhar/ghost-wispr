@@ -585,6 +585,7 @@ describe('voice record', () => {
     at: '2026-12-02T09:00:05Z',
     heard: [{ id: 1, at: '2026-12-02T09:00:05Z', text, held: false }],
     said: [],
+    held: [],
     calls: [],
     writes: [],
     messages: [],

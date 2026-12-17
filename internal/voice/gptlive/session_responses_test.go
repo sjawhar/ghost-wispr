@@ -22,8 +22,9 @@ import (
 )
 
 // testWait bounds each wait for an event. A speech ends 2 s after its last
-// loud frame (D1), so an event after a speech's end can take that long.
-const testWait = 5 * time.Second
+// loud frame (D1), and a word is decided 2 s after its answer's audio and
+// text go quiet past its window (D18's H2), so a delivery can take 5 s.
+const testWait = 10 * time.Second
 
 func TestMain(m *testing.M) { audiotest.Main(m) }
 
@@ -484,10 +485,24 @@ func TestTheOutputAndSaidEventsNameTheSameSpeech(t *testing.T) {
 
 	conn.QueueAudio([]int16{1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000})
 	conn.WaitSent(t)
-	conn.OutputTranscript("The delegated answer is ready.")
-	started := waitEvent(t, conversation, voice.SpeechStarted)
-	said := waitEvent(t, conversation, voice.Said)
-	ended := waitEvent(t, conversation, voice.SpeechEnded)
+	conn.OutputTranscriptAt("The delegated answer is ready.", 0, 100, "answer")
+	var started, said, ended voice.TalkEvent
+	deadline := time.After(testWait)
+	for started.Speech == 0 || said.Speech == 0 || ended.Speech == 0 {
+		select {
+		case event := <-conversation.Events():
+			switch event.Kind {
+			case voice.SpeechStarted:
+				started = event
+			case voice.Said:
+				said = event
+			case voice.SpeechEnded:
+				ended = event
+			}
+		case <-deadline:
+			t.Fatalf("events start=%+v said=%+v end=%+v", started, said, ended)
+		}
+	}
 	if started.Speech == 0 || said.Speech != started.Speech || ended.Speech != started.Speech {
 		t.Fatalf("speech ids start=%d said=%d end=%d, want one nonzero id", started.Speech, said.Speech, ended.Speech)
 	}

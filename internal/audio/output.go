@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync"
 	"time"
+	"weak"
 
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 )
@@ -70,6 +71,11 @@ var (
 	// ErrCancelled ends a playback that Cancel, or a PortAudio teardown,
 	// silenced.
 	ErrCancelled = errors.New("speaker playback cancelled")
+	// ErrDeviceLost ends a playback some of whose samples the device
+	// discarded where no replay could give them back, or held unsettled
+	// before such a loss (Output.lose): what it settled before stays, and
+	// no more of it settles.
+	ErrDeviceLost = errors.New("speaker device lost audio it was given")
 	// ErrFrameTooLong is what Write returns for a frame longer than
 	// MaxWriteFrame.
 	ErrFrameTooLong = errors.New("frame longer than 20 ms")
@@ -102,6 +108,8 @@ type BufferedPlaybackStream interface {
 
 // PlaybackDelayStream reports audio accepted by the stream but not yet played.
 // Delay must fail when its playback position cannot be measured reliably.
+// With playPosition, it is the device's account of what it played, which
+// alone settles a playback's samples (Settled).
 type PlaybackDelayStream interface {
 	Delay() (time.Duration, error)
 }
@@ -255,6 +263,22 @@ type Output struct {
 	// mixed counts the frames mixed, and written the last of them the
 	// stream has taken: a Drain waits for its playback's last frame.
 	mixed, written uint64
+	// safeFrame is the last frame the device has played, by its own account
+	// read after a write (deviceAccount), and that is beyond the history a
+	// Drop can return; a stream that closed idle played every frame. A
+	// playback's samples up to it have settled (Settled). historyFrames is
+	// the stream's history in whole frames, rounded up, and frameSamples a
+	// frame's samples.
+	safeFrame, historyFrames uint64
+	frameSamples             int
+	// playbacks is each playback Begin made, held weakly, so that a device
+	// loss can end those it reaches (lose) without keeping any alive.
+	// lossSafe is safeFrame when the device last lost audio no replay could
+	// give back, and lostThrough the last frame it lost: no playback's
+	// settled prefix crosses a frame in (lossSafe, lostThrough], whatever a
+	// later account says (settledLocked).
+	playbacks             []weak.Pointer[Playback]
+	lossSafe, lostThrough uint64
 	// pos is how many samples the open stream has been given, the position
 	// of the next frame.
 	pos int64
@@ -568,7 +592,7 @@ type Playback struct {
 	out   *Output
 	in    *outputInput
 	owner any           // whose speech it is (Begin); its events carry it (SpeechEvent.Owner)
-	wake  chan struct{} // signalled when a Write or Drain of it may go on
+	wake  chan struct{} // signalled when its one writer's Write may go on; Drain and WaitSettled wait on their own
 	// Guarded by out.mu:
 	gen     *playGen
 	pending int    // samples queued and not yet taken by the stream
@@ -579,13 +603,17 @@ type Playback struct {
 	// counted at the stream position it lands at (land). marks is a ring of
 	// the last frames that hold any of them, markN of them from markHead:
 	// each frame's number and how many of its samples land in it or before
-	// it; samples before markFloor are older than the ring. dropped is how
-	// many landed before the first one the resampler held when a Cancel,
-	// a failure or Close dropped them, which no stream takes; -1 when none
-	// were dropped (SampleTaken).
+	// it. ringFloor is how many samples are older than the ring, which
+	// SampleTaken no longer times; markFloor is how many of those had
+	// settled when their mark left it, the settled prefix with no mark left
+	// (settledAt), which a mark that leaves unsettled does not raise.
+	// dropped is how many landed before the first one the resampler held
+	// when a Cancel, a failure or Close dropped them, which no stream takes;
+	// -1 when none were dropped (SampleTaken).
 	taken           int64
 	marks           []sampleMark
 	markHead, markN int
+	ringFloor       int64
 	markFloor       int64
 	dropped         int64
 	unlanding       int64 // scratch of dropLanded
@@ -625,9 +653,14 @@ type sampleMark struct {
 	end   int64
 }
 
-// sampleMarks is how many frames a playback's ring of marks holds: at least
+// sampleMarks is how many frames a playback's ring of marks holds at least:
 // 10 s of its audio, a frame of 10 ms (outputFrame) apiece.
 const sampleMarks = 1024
+
+// markHeadroom is how many frames past a stream's history a playback can
+// hold unsettled marks for: the frame being mixed, the one before it that the
+// stream has not yet taken, and the frames a resampler's lag reaches into.
+const markHeadroom = 4
 
 // frameStamp is a frame the mixer mixed: its number, the stream position of
 // its first sample, its length, and, once the stream took it, when, on both
@@ -653,8 +686,9 @@ const frameStamps = 2048
 // it during a speech waits for the mixer to take it in, which takes off what
 // the device gives back unheard (endSpeech): their Drain waits until then.
 type playGen struct {
-	err      error
-	settling bool
+	err       error
+	settling  bool
+	safeFrame uint64
 }
 
 // playedTime adds up audio from its sample count at each rate, exactly.
@@ -740,10 +774,18 @@ func (o *Output) Begin(input string, owner any) *Playback {
 		o.inputs[input] = in
 		o.order = append(o.order, in)
 	}
-	p := &Playback{out: o, in: in, owner: owner, wake: make(chan struct{}, 1), gen: in.gen, dropped: -1}
+	p := &Playback{out: o, in: in, owner: owner, wake: make(chan struct{}, 1), gen: in.gen, dropped: -1,
+		marks: make([]sampleMark, marksFor(o.historyFrames))}
 	if o.closed {
 		p.gen = &playGen{err: ErrOutputClosed}
+		return p
 	}
+	// A device loss can reach only a playback whose generation runs.
+	o.playbacks = slices.DeleteFunc(o.playbacks, func(w weak.Pointer[Playback]) bool {
+		q := w.Value()
+		return q == nil || q.gen.err != nil
+	})
+	o.playbacks = append(o.playbacks, weak.Make(p))
 	return p
 }
 
@@ -839,6 +881,7 @@ func (p *Playback) Drain(ctx context.Context) error {
 	o, in := p.out, p.in
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	var wake chan struct{}
 	for {
 		if err := p.gen.err; err != nil {
 			if !p.gen.settling || p.seq == 0 || p.seq < in.startFrame {
@@ -847,7 +890,10 @@ func (p *Playback) Drain(ctx context.Context) error {
 		} else if p.pending == 0 && (in.last != p || in.idle()) && o.written >= p.seq {
 			return nil
 		}
-		if err := o.waitRoom(ctx, p.wake); err != nil {
+		if wake == nil {
+			wake = make(chan struct{}, 1)
+		}
+		if err := o.waitRoom(ctx, wake); err != nil {
 			return err
 		}
 	}
@@ -888,7 +934,7 @@ func (p *Playback) SampleTaken(k int64) (at time.Time, mono int64, ok bool) {
 	o := p.out
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if k < p.markFloor || k >= p.taken || p.dropped >= 0 && k >= p.dropped || p.markN == 0 {
+	if k < p.ringFloor || k >= p.taken || p.dropped >= 0 && k >= p.dropped || p.markN == 0 {
 		return time.Time{}, 0, false
 	}
 	// The first frame whose count of samples landed passes k holds it.
@@ -909,13 +955,49 @@ func (p *Playback) SampleTaken(k int64) (at time.Time, mono int64, ok bool) {
 	return s.at, s.mono, true
 }
 
+// Settled reports the prefix of input samples that the device has played, by
+// its own account read after each write (settlePlayed), and that has passed
+// beyond the history a Drop can return; a stream with no account settles
+// nothing until it closes idle. Once gone is true, the playback's generation
+// ended and its prefix will not grow.
+func (p *Playback) Settled() (k int64, gone bool) {
+	p.out.mu.Lock()
+	defer p.out.mu.Unlock()
+	return p.settledLocked(), p.gen.err != nil
+}
+
+// WaitSettled waits for the requested prefix, the end of the generation, or
+// the context. A cut or a device loss ends the wait with ErrCancelled or
+// ErrDeviceLost; a stream failure closes the receipt as ErrOutputClosed.
+func (p *Playback) WaitSettled(ctx context.Context, k int64) error {
+	o := p.out
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	var wake chan struct{}
+	for {
+		if p.settledLocked() >= k {
+			return nil
+		}
+		if err := p.gen.err; err != nil {
+			if errors.Is(err, ErrCancelled) || errors.Is(err, ErrDeviceLost) {
+				return err
+			}
+			return ErrOutputClosed
+		}
+		if wake == nil {
+			wake = make(chan struct{}, 1)
+		}
+		if err := o.waitRoom(ctx, wake); err != nil {
+			return err
+		}
+	}
+}
+
 // mark counts the playback's next sample as landing in frame. The caller
-// holds the Output's mu.
+// holds the Output's mu; it runs in the mixer, so it never allocates: Begin
+// and the stream's start reserve the ring (reserveMarks).
 func (p *Playback) mark(frame uint64) {
 	p.taken++
-	if p.marks == nil {
-		p.marks = make([]sampleMark, sampleMarks)
-	}
 	if p.markN > 0 {
 		if last := &p.marks[(p.markHead+p.markN-1)%len(p.marks)]; last.frame == frame {
 			last.end = p.taken
@@ -923,7 +1005,20 @@ func (p *Playback) mark(frame uint64) {
 		}
 	}
 	if p.markN == len(p.marks) {
-		p.markFloor = p.marks[p.markHead].end
+		oldest := p.marks[p.markHead]
+		safe := p.out.safeFrame
+		if p.gen.err != nil {
+			safe = p.gen.safeFrame
+		}
+		if oldest.frame <= safe {
+			p.markFloor = oldest.end
+		}
+		// An unsettled oldest mark is dropped without raising markFloor:
+		// its samples then settle with the next mark's frame, later and never
+		// sooner. Only a playback whose ring was reserved for a shorter
+		// history than the stream's, or whose stream gives no account, comes
+		// here. SampleTaken times none of its samples either way (ringFloor).
+		p.ringFloor = oldest.end
 		p.markHead = (p.markHead + 1) % len(p.marks)
 		p.markN--
 	}
@@ -931,24 +1026,85 @@ func (p *Playback) mark(frame uint64) {
 	p.markN++
 }
 
-// waitRoom waits, with mu released, until the stream takes audio or a
-// playback ends, signalled on wake, the waiting playback's. The caller holds
-// mu.
-func (o *Output) waitRoom(ctx context.Context, wake chan struct{}) error {
-	o.waiting = append(o.waiting, wake)
-	o.mu.Unlock()
-	defer o.mu.Lock()
-	select {
-	case <-wake:
-		return nil
-	case <-ctx.Done():
-		o.mu.Lock()
-		if i := slices.Index(o.waiting, wake); i >= 0 {
-			o.waiting = slices.Delete(o.waiting, i, i+1)
+// settledAt is how many of the playback's samples landed in frame safe or
+// before, by its marks: the settled prefix with safe the last frame played
+// (settledLocked). With no mark that old left, it is markFloor. The caller
+// holds the Output's mu.
+func (p *Playback) settledAt(safe uint64) int64 {
+	lo, hi := 0, p.markN
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if p.marks[(p.markHead+mid)%len(p.marks)].frame <= safe {
+			lo = mid + 1
+		} else {
+			hi = mid
 		}
-		o.mu.Unlock()
-		return ctx.Err()
 	}
+	if lo == 0 {
+		return p.markFloor
+	}
+	return p.marks[(p.markHead+lo-1)%len(p.marks)].end
+}
+
+// landedLocked is how many of the playback's samples landed in frame or
+// before, at most: with no mark that old left, every sample older than the
+// ring (ringFloor). The caller holds the Output's mu.
+func (p *Playback) landedLocked(frame uint64) int64 {
+	if p.markN > 0 && p.marks[p.markHead].frame <= frame {
+		return p.settledAt(frame)
+	}
+	return p.ringFloor
+}
+
+// lose records that the device lost the stream's audio before position
+// kept back from the last written, which no replay gives back: a suspend
+// it could not resume from discarded more than the history holds (replay).
+// Every playback whose generation runs and that has samples in the frames
+// through the last one lost that have not settled ends with ErrDeviceLost,
+// its settled prefix kept as it is: some of them never played, and those
+// played before the loss no account proves, as the account after it counts
+// only what the device holds since. The frames from safeFrame through that
+// last frame are a barrier no settled prefix crosses (settledLocked).
+// Playbacks with nothing there play and settle on.
+func (o *Output) lose(kept int) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	lostTo := o.pos - int64(kept)
+	if lostTo <= 0 || o.frameSamples <= 0 {
+		return
+	}
+	last := o.streamFrom + uint64((lostTo-1)/int64(o.frameSamples))
+	if last <= o.safeFrame {
+		return
+	}
+	o.lossSafe, o.lostThrough = o.safeFrame, last
+	for _, w := range o.playbacks {
+		p := w.Value()
+		if p == nil || p.gen.err != nil || p.landedLocked(last) <= p.settledAt(o.safeFrame) {
+			continue
+		}
+		p.gen = &playGen{err: ErrDeviceLost, safeFrame: o.safeFrame}
+	}
+	o.changed()
+}
+
+// marksFor is how many marks a playback needs for a stream history of
+// history frames.
+func marksFor(history uint64) int {
+	return max(sampleMarks, int(history)+markHeadroom)
+}
+
+// reserveMarks grows the playback's ring to n marks, keeping its marks in
+// order. The caller holds the Output's mu, outside the mixer.
+func (p *Playback) reserveMarks(n int) {
+	if len(p.marks) >= n {
+		return
+	}
+	marks := make([]sampleMark, n)
+	for i := range p.markN {
+		marks[i] = p.marks[(p.markHead+i)%len(p.marks)]
+	}
+	p.marks, p.markHead = marks, 0
 }
 
 // changed wakes every Write and Drain that waits. The caller holds mu.
@@ -973,6 +1129,7 @@ func (o *Output) Cancel(input string) {
 	}
 	cut := !in.idle()
 	gen := in.gen
+	gen.safeFrame = o.safeFrame
 	in.end(ErrCancelled)
 	if in.speaking {
 		// A second Cancel before the mixer takes the first in finds nothing
@@ -1001,8 +1158,10 @@ func (o *Output) Cancel(input string) {
 // when it comes can still hold their audio. Other playbacks, on the same
 // input or not, play on. A speech whose audio it took any of ends, cancelled
 // if the room will not hear all of it; a later playback's audio on the input
-// starts a speech of its own. A Write or Drain of a playback it ended returns
-// ErrCancelled. It takes only the Output's mu.
+// starts a speech of its own. A Write, Drain or WaitSettled of a playback it
+// ended returns ErrCancelled, and its Settled prefix stays what had settled
+// when the cut came: what the cut drops never settles. It takes only the
+// Output's mu.
 //
 // It reports which of ps this call ended, read under the Output's mu as it
 // ends them: those still running. One an earlier cut, a Cancel of its input,
@@ -1014,7 +1173,7 @@ func (o *Output) CancelPlaybacks(ps ...*Playback) (ended []*Playback) {
 	for _, p := range ps {
 		p.cut = true
 		if p.gen.err == nil {
-			p.gen = &playGen{err: ErrCancelled}
+			p.gen = &playGen{err: ErrCancelled, safeFrame: o.safeFrame}
 			ended = append(ended, p)
 		}
 	}
@@ -1298,6 +1457,7 @@ func (o *Output) endAll(err error) {
 	now := stamp.Wall
 	o.nowMono = stamp.Mono
 	for _, in := range o.order {
+		in.gen.safeFrame = o.safeFrame
 		in.end(err)
 		o.endSpeech(in, now, true)
 	}
@@ -1858,9 +2018,9 @@ func (o *Output) mix(stream PlaybackStream, rate int) error {
 	if position == nil {
 		delay, _ = stream.(PlaybackDelayStream)
 	}
-	o.startStream()
+	o.startStream(hist, n)
 	var idleSince time.Time
-	p := pacer{anchor: time.Now()}
+	var p pacer
 	// quiet is how many frames of silence the stream has been given since
 	// the last audio: once it holds no more than that, it plays only silence.
 	quiet := 0
@@ -1880,6 +2040,13 @@ func (o *Output) mix(stream PlaybackStream, rate int) error {
 		case stepClose:
 			return nil
 		case stepIdle:
+			// The stream closes once its quiet has passed the history a Drop
+			// could take back, and then what the device still holds: a close
+			// settles every sample (closeIdle). The device is asked only once
+			// the history has passed.
+			if quiet < hist {
+				break
+			}
 			if q, ok := stream.(interface{ queuedFrames() int }); !ok || quiet >= q.queuedFrames() {
 				o.settleAudibles(position, true)
 				o.closeIdle()
@@ -1905,6 +2072,7 @@ func (o *Output) mix(stream PlaybackStream, rate int) error {
 			return nil
 		}
 		began := time.Now()
+		p.begin(began)
 		err := writeFrame(stream, frame)
 		if err != nil {
 			return fmt.Errorf("write speaker stream: %w", err)
@@ -1948,7 +2116,12 @@ func (o *Output) mix(stream PlaybackStream, rate int) error {
 		if o.wrote(seq, took, tookMono) {
 			o.timeAudible(position, rate)
 		}
-		o.timeSpeechEnds(position, delay, rate)
+		// One account of what the device has yet to play, read once the
+		// write returned: what it says played settles, and it times the
+		// speeches' ends.
+		account := readAccount(position, delay, rate)
+		o.settlePlayed(seq, account)
+		o.timeSpeechEnds(account, rate)
 		o.settleAudibles(position, false)
 		p.wrote(took.Sub(began), took)
 		if active {
@@ -1974,6 +2147,9 @@ func (o *Output) replay(stream PlaybackStream, redo []int16, sum []float32, n, b
 	for {
 		if back > len(redo) {
 			slog.Warn("speaker stream took back more than the Output keeps; the rest of the other inputs is lost", "frames", back, "kept", len(redo))
+			// What is not replayed never plays: its playbacks end, and no
+			// account settles across it (lose).
+			o.lose(len(redo))
 			back = len(redo)
 		}
 		if back > 0 {
@@ -2045,7 +2221,9 @@ func (o *Output) replayed(back, off, end int, now time.Time, nowMono int64) {
 
 // pacer keeps the mixer to real time on a stream that never makes a write
 // wait, as ALSA's null PCM: it holds a write back once the stream time
-// written since anchor runs more than outputAhead ahead of the time passed.
+// written since anchor, the start of the stream's first write (begin), runs
+// more than outputAhead ahead of the time passed: the stream's time starts
+// with its first write, not with its open and the first frame's mixing.
 // A stream that makes writes wait keeps time itself: after a run of such
 // writes the pacer takes its clock as the anchor, so that a device whose
 // clock runs a little fast is never held back. One slow write, as when the
@@ -2054,6 +2232,13 @@ type pacer struct {
 	anchor  time.Time
 	written time.Duration
 	waited  int // writes in a row the stream made wait
+}
+
+// begin anchors the pacer at the start of the stream's first write, at.
+func (p *pacer) begin(at time.Time) {
+	if p.anchor.IsZero() {
+		p.anchor = at
+	}
 }
 
 // pacerWaits is how many writes in a row a stream must make wait, by half a
@@ -2077,10 +2262,26 @@ func (p *pacer) wrote(took time.Duration, now time.Time) {
 }
 
 // startStream starts the stream positions of a new stream.
-func (o *Output) startStream() {
+func (o *Output) startStream(hist, frame int) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.pos, o.streamFrom = 0, o.mixed+1
+	o.historyFrames, o.frameSamples = uint64((hist+frame-1)/frame), frame
+	// The mixer must not allocate: the playbacks this stream can mix now hold
+	// the marks its history needs. One begun before it opened that writes
+	// only later has its oldest marks coalesced if they overflow (mark).
+	need := marksFor(o.historyFrames)
+	for _, in := range o.order {
+		for _, s := range in.segments {
+			s.pb.reserveMarks(need)
+		}
+		for _, t := range in.tails {
+			t.pb.reserveMarks(need)
+		}
+		if in.last != nil {
+			in.last.reserveMarks(need)
+		}
+	}
 	// A speech waiting to be timed counts positions on the stream that closed.
 	for _, in := range o.order {
 		in.audiblePending = false
@@ -2127,6 +2328,8 @@ func (o *Output) closeIdle() {
 	now := stamp.Wall
 	o.nowMono = stamp.Mono
 	o.endSpeeches(now, false)
+	o.safeFrame = o.written
+	o.changed()
 }
 
 // endStream lets go, once a stream has closed or did not open, or Close has
@@ -2169,7 +2372,9 @@ func (o *Output) takeDrop() bool {
 
 // wrote records that the stream has taken frame seq, at at (atMono on
 // CLOCK_MONOTONIC), and wakes every Write and Drain that waits. It reports
-// whether a speech that has started waits to be timed (timeAudible).
+// whether a speech that has started waits to be timed (timeAudible). What of
+// it the device has played settles only by the device's account, read after
+// (settlePlayed).
 func (o *Output) wrote(seq uint64, at time.Time, atMono int64) (timing bool) {
 	o.lockForMix()
 	defer o.mu.Unlock()
@@ -2204,6 +2409,79 @@ func (o *Output) wrote(seq uint64, at time.Time, atMono int64) (timing bool) {
 	}
 	o.changed()
 	return timing
+}
+
+// settlePlayed settles the frames through seq, the frame the stream took
+// last, that a, the device's account read after that write, says it has
+// played, and that lie beyond the history a Drop can return: a frame settles
+// once its last sample is past the device's delay, rounded to whole frames
+// toward fewer, and the stream has moved past it by the history. A frame
+// within the delay may still be on the device, where a Drop takes it back
+// unheard; the history alone proves nothing, since what is in flight past
+// the device's buffer has no bound (Sol's review of #274 at ab91167f: with
+// 100 ms in flight past an 80 ms buffer, 480 samples settled while the device
+// had played none, and a Drop gave back all 8,640). An account the stream
+// does not give, or one that does not hold, settles nothing: unknown never
+// counts as played. A stream that closes idle has played all it was given
+// (closeIdle).
+func (o *Output) settlePlayed(seq uint64, a deviceAccount) {
+	if !a.ok {
+		return
+	}
+	o.lockForMix()
+	defer o.mu.Unlock()
+	frame := int64(max(o.frameSamples, 1))
+	back := max(o.historyFrames, uint64((a.delay+frame-1)/frame))
+	if seq < back || seq-back <= o.safeFrame {
+		return
+	}
+	o.safeFrame = seq - back
+	o.changed()
+}
+
+// deviceAccount is a stream's account of its playback, read once after a
+// write (readAccount). read says the stream gives one; ok says the one read
+// holds: the stream runs, and its delay was measured. delay is how many of
+// the positions written the device has yet to play, rounded up; at and
+// atMono are the upper end of the read on the wall clock and on
+// CLOCK_MONOTONIC (0 when that could not be read); trigger is the stream's
+// trigger timestamp (playPosition), 0 from Delay.
+type deviceAccount struct {
+	read, ok bool
+	delay    int64
+	at       time.Time
+	atMono   int64
+	trigger  int64
+}
+
+// readAccount reads the stream's account of its playback on the mixer
+// goroutine, where Delay is safe to call: its playPosition, else its Delay at
+// rate, else none. A stream that does not run, as before its start
+// threshold, gives none that holds: its delay says nothing of what played.
+func readAccount(position playPositionStream, delayStream PlaybackDelayStream, rate int) deviceAccount {
+	switch {
+	case position != nil:
+		pos, valid := position.playPosition()
+		if !valid || !pos.running {
+			return deviceAccount{read: true}
+		}
+		return deviceAccount{read: true, ok: true, delay: int64(pos.delay),
+			at: pos.wall.Add(time.Duration(pos.after - pos.before)), atMono: pos.after, trigger: pos.trigger}
+	case delayStream != nil:
+		before := monoclock.Read()
+		d, err := delayStream.Delay()
+		stamp := monoclock.Now()
+		if err != nil || d < 0 {
+			return deviceAccount{read: true}
+		}
+		a := deviceAccount{read: true, ok: true, at: stamp.Wall,
+			delay: (int64(d)*int64(rate) + int64(time.Second) - 1) / int64(time.Second)}
+		if before != 0 {
+			a.atMono = stamp.Mono
+		}
+		return a
+	}
+	return deviceAccount{}
 }
 
 // emitEndLocked reports in's pending speech end as at (atMono on
@@ -2708,9 +2986,11 @@ func (o *Output) loseSpeechEndAccounts() {
 	}
 }
 
-// timeSpeechEnds reads the stream on its mixer goroutine, where Delay is safe
-// to call. The stored time is the upper end of the account's read interval.
-func (o *Output) timeSpeechEnds(position playPositionStream, delayStream PlaybackDelayStream, rate int) {
+// timeSpeechEnds times the end of each speech under way from a, the
+// stream's account read on its mixer goroutine after a write (readAccount).
+// The stored time is the upper end of the account's read interval. An
+// account that does not hold loses the ends it would have confirmed.
+func (o *Output) timeSpeechEnds(a deviceAccount, rate int) {
 	o.mu.Lock()
 	needed := false
 	for _, in := range o.order {
@@ -2722,45 +3002,18 @@ func (o *Output) timeSpeechEnds(position playPositionStream, delayStream Playbac
 		}
 	}
 	o.mu.Unlock()
-	if !needed {
+	if !needed || !a.read {
 		return
 	}
-
-	var at time.Time
-	var atMono int64
-	var delay int64
-	var trigger int64
-	switch {
-	case position != nil:
-		pos, valid := position.playPosition()
-		if !valid || !pos.running {
-			o.loseSpeechEndAccounts()
-			return
-		}
-		at = pos.wall.Add(time.Duration(pos.after - pos.before))
-		atMono = pos.after
-		delay = int64(pos.delay)
-		trigger = pos.trigger
-	case delayStream != nil:
-		before := monoclock.Read()
-		d, err := delayStream.Delay()
-		stamp := monoclock.Now()
-		at = stamp.Wall
-		if before != 0 {
-			atMono = stamp.Mono
-		}
-		if err != nil || d < 0 {
-			o.loseSpeechEndAccounts()
-			return
-		}
-		delay = (int64(d)*int64(rate) + int64(time.Second) - 1) / int64(time.Second)
-	default:
+	if !a.ok {
+		o.loseSpeechEndAccounts()
 		return
 	}
+	at, atMono, trigger := a.at, a.atMono, a.trigger
 
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	played := o.pos - delay
+	played := o.pos - a.delay
 	for _, in := range o.order {
 		if !in.speaking || in.startPending || in.cancelled || in.audioTo <= 0 {
 			continue

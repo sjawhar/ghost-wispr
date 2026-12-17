@@ -64,7 +64,7 @@ func TestNaturalEndDoesNotRetireRenewedPlayback(t *testing.T) {
 			conn.DelegationCreated("first", "first-response")
 			conn.ResponseCreated("first", "first-response")
 			conn.ResponseCompleted("first")
-			conn.OutputTranscript("First answer.")
+			conn.OutputTranscriptAt("First answer.", 100000, 100100, "first")
 			conn.OutputAudio([]int16{1000, 1000})
 			firstStart := nextPhysical(true)
 			s.onSpeech(firstStart)
@@ -92,7 +92,7 @@ func TestNaturalEndDoesNotRetireRenewedPlayback(t *testing.T) {
 			conn.DelegationCreated("second", "second-response")
 			conn.ResponseCreated("second", "second-response")
 			conn.ResponseCompleted("second")
-			conn.OutputTranscript("Second answer.")
+			conn.OutputTranscriptAt("Second answer.", 100100, 100200, "second")
 			conn.OutputAudio([]int16{2000, 2000})
 			secondStart := nextPhysical(true)
 			if secondStart.Speech == firstStart.Speech {
@@ -145,15 +145,10 @@ func TestNaturalEndDoesNotRetireRenewedPlayback(t *testing.T) {
 			if got := s.Pending(); got != 0 {
 				t.Fatalf("Pending after the last speech ended = %d, want 0", got)
 			}
-			// The barriers are the room's words: the voice's turns are its own.
-			var answers []string
 			for _, turn := range s.Saved() {
 				if turn.Role == "assistant" {
-					answers = append(answers, turn.Text)
+					t.Fatalf("pending answer entered Saved: %+v", turn)
 				}
-			}
-			if !slices.Equal(answers, []string{"First answer.", "Second answer."}) {
-				t.Fatalf("saved answers = %q, want two separate assistant turns", answers)
 			}
 		})
 	}

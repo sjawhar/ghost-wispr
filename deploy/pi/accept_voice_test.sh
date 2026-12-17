@@ -180,8 +180,9 @@ CLOCK = 1.0002 if "clock-fast" in SCENARIO else 0.9998 if "clock-slow" in SCENAR
 CAPTURE_BUFFER_FRAMES = 240000 if "capture-buffer-5000" in SCENARIO else 12000 if "capture-buffer-250" in SCENARIO else 1920
 FAKE_RESIDENCY_MS = (CAPTURE_BUFFER_FRAMES + 2 * 480) // 48 + 1
 # How far behind the capture the fake arecord keeps its file: 50 ms with arecord-behind, 100 ms with
-# arecord-behind-100, as a loaded machine holds an arecord back.
-BEHIND_MS = 100 if "arecord-behind-100" in SCENARIO else 50 if "arecord-behind" in SCENARIO else 0
+# arecord-behind-100, as a loaded machine holds an arecord back; 2 s with arecord-behind-2000, which
+# needs capture-buffer-5000 not to overrun.
+BEHIND_MS = 2000 if "arecord-behind-2000" in SCENARIO else 100 if "arecord-behind-100" in SCENARIO else 50 if "arecord-behind" in SCENARIO else 0
 # The scenarios whose rig capture loses audio (capture-gap items in the timeline), as an overrun does.
 CAPTURE_GAPS = {"agent-gap-hidden-speech", "capture-gap", "capture-gap-after-stop-100", "capture-gap-after-stop-300"}
 
@@ -1104,12 +1105,19 @@ def write_act(kind, start, end):
         "write-undo": ("undo", "undo", "comment", "dispatch://ABC" "-2/comment/comment-1", ""),
     }
     if kind == "write-cancel":
+        act = read("current-cancel", "cancelled").strip()
         if "write-cancel-leak" in SCENARIO:
             emit(kind="log", due=end + 200, level="INFO", msg="voice act timing",
-                 fields={"event": "write_start", "session_id": "session-1", "act": "cancelled", "at_mono_ns": (end + 200) * 1_000_000})
-        emit(kind="write-row", due=end, act="cancelled", row={"status": "cancelled"})
+                 fields={"event": "write_start", "session_id": "session-1", "act": act, "at_mono_ns": (end + 200) * 1_000_000})
+        emit(kind="write-row", due=end, act=act, row={"status": "cancelled"})
+        emit(kind="timing", due=end, event="act_hold", session_id="session-1", on=False)
         return
     name, act, target, link, text = cases[kind]
+    if kind == "write-cancelled":
+        count = int(read("cancel-tries", "0")) + 1
+        write("cancel-tries", str(count))
+        act = "cancelled" if count == 1 else "cancelled-%d" % count
+        write("current-cancel", act)
     if kind == "write-file":
         seeded()
         # Model the recorder's own session and WAV, not only its voice rows.
@@ -1154,6 +1162,27 @@ def write_act(kind, start, end):
     readback = end + 400
     row = {"id": len(cases) + list(cases).index(kind), "at": iso(end + 100), "act": act, "name": name,
            "status": "held", "target": target, "link": "", "text": text}
+    if kind == "write-cancelled":
+        row["id"] += count
+        emit(kind="timing", due=end + 200, event="act_hold", session_id="session-1", on=True)
+        if "write-hold-empty" not in SCENARIO:
+            emit(kind="voice-row", due=end + 700, at=end + 700,
+                 row={"id": 100 + count, "at": iso(end + 700), "text": "A short joke.", "held": False},
+                 category="said" if "write-hold-said" in SCENARIO else "uncertain")
+    if kind == "write-undo" and ("write-final-said" in SCENARIO or "write-final-late" in SCENARIO):
+        # The undo act holds the voice too, and words during that hold are recorded as heard. The
+        # earlier cancelled act's row already reads unknown. write-final-late publishes the row
+        # 3.5 s after the exchange's end (react), within the driver's settle window.
+        # write-drop-final-on and write-drop-final-off: the voice's journal (internal/voice,
+        # journal.go), full, dropped that act_hold line and logged its notice before its next write.
+        if "write-drop-final-on" not in SCENARIO:
+            emit(kind="timing", due=end + 200, event="act_hold", session_id="session-1", on=True)
+        if "write-drop-final-off" not in SCENARIO:
+            emit(kind="timing", due=end + 10400, event="act_hold", session_id="session-1", on=False)
+        if SCENARIO & {"write-drop-final-on", "write-drop-final-off"}:
+            emit(kind="log", due=end + 10450, level="INFO", msg="voice: journal dropped 1 lines", fields={})
+        emit(kind="voice-row", due=end + (13500 if "write-final-late" in SCENARIO else 700), at=end + 700,
+             row={"id": 999, "at": iso(end + 700), "text": "Final unheard joke.", "held": False}, category="said")
     emit(kind="write-row", due=end + 100, act=act, row=row)
     if "write-no-event" not in SCENARIO:
         emit(kind="log", due=readback, level="INFO", msg="voice act timing",
@@ -1222,11 +1251,61 @@ def react(kind, key, start, end):
             log_to("stops.log", "%d: a %s clip began at %d, and the service reads %s, so nothing reacts" % (now_ms(), kind, start, json.dumps(service)))
         return
     if "write-acts" in SCENARIO and kind.startswith("write-"):
+        # Each room clip keeps the exchange open: its end comes 10 s after the last clip, and an
+        # end still to come is cut by the next clip.
+        previous = read("write-exchange-end").strip()
+        if previous:
+            emit(kind="cut", tag=previous, at=start, sound_end=start)
+        tag = "write-exchange-end-%s" % os.urandom(3).hex()
+        write("write-exchange-end", tag)
+        emit(kind="timing", due=end + 10000, tag=tag, event="exchange_end", session_id="session-1")
         write_act(kind, start, end)
         return
     n = voice_state(lambda s: s.__setitem__("n", s.get("n", 0) + 1) or s["n"])
     if "follow-up" in SCENARIO:
         follow_up_react(kind, n, start, end)
+        return
+    if "late-answer" in SCENARIO:
+        if kind == "question":
+            emit(kind="ws", due=start + 150, event={"type": "voice_wake", "session_id": ""})
+            emit(kind="ws", due=start + 250, event={"type": "voice_exchange_started", "session_id": "session-1"})
+            finish = end + 3000
+            emit(kind="timing", due=finish, event="exchange_end", session_id="session-1")
+            if "late-inside" in SCENARIO:
+                spoken("late-inside-%d" % n, end + 1000, "session-1")
+            elif "late-no-ready" not in SCENARIO:
+                # late-ack: an acknowledgement inside the exchange, before the late answer is held.
+                if "late-ack" in SCENARIO:
+                    spoken("late-ack-%d" % n, end + 1000, "session-1")
+                # late-overdue: the answer comes 22 s after the question, after the driver's 20 s
+                # answer timeout. late-row-early: its held row comes 19 s after the question, before
+                # that timeout, and its ready 3 s later. late-stale-record: the row 19 s after the
+                # question and its ready 0.5 s later, both before the timeout, while a record read
+                # begun before the row returns empty after the timeout (Sol's fourth review of
+                # #274). late-ready-inside: the answer is announced while its exchange is open.
+                # late-reply: an agent's held reply is announced inside the exchange, before the
+                # late answer.
+                ready = row_due = finish + 500
+                if "late-overdue" in SCENARIO:
+                    ready = row_due = end + 22000
+                elif "late-row-early" in SCENARIO:
+                    row_due, ready = end + 19000, end + 22000
+                elif "late-stale-record" in SCENARIO:
+                    row_due, ready = end + 19000, end + 19500
+                elif "late-ready-inside" in SCENARIO:
+                    ready = row_due = end + 1500
+                if "late-reply" in SCENARIO:
+                    emit(kind="voice-row", due=end + 900, exchange=n, category="reply",
+                         row={"id": 70, "at": iso(end + 900), "text": "The fictional bridge is ready.", "held": True})
+                    emit(kind="ws", due=end + 1000, event={"type": "voice_answer_ready", "session_id": "session-1"})
+                emit(kind="ws", due=ready, event={"type": "voice_answer_ready", "session_id": "session-1"})
+                emit(kind="voice-row", due=row_due, exchange=n,
+                     row={"id": 50 + n, "at": iso(row_due), "text": "The weather is fine.", "held": True},
+                     category="held")
+        elif kind == "go-ahead":
+            emit(kind="ws", due=start + 150, event={"type": "voice_wake", "session_id": ""})
+            emit(kind="sound", start=start + 270, end=start + 470, tag="late-wake")
+            speech("speech-late", end + 800, 1000)
         return
     if kind in ("question", "ask", "second"):
         if read("stop-count"):
@@ -1338,7 +1417,7 @@ def react(kind, key, start, end):
             # b52a6e6d: its independent 5030 ms case failed).
             speech(tag, end + 700, 6000, fact=end + 5030)
         else:
-            length = ANSWER_CEILING_MS if "answer-until-clip" in SCENARIO else 7000 if "long" in SCENARIO else 1500 if "short" in SCENARIO else 600
+            length = 7000 if "delivery" in SCENARIO and kind == "second" else ANSWER_CEILING_MS if "answer-until-clip" in SCENARIO else 7000 if "long" in SCENARIO else 1500 if "short" in SCENARIO else 600
             # stop-rounds-N: the step asks N questions to stop each answer (playback-cancel's
             # --stops N), and only then the questions whose answers it plays to their end. Each of
             # the first N answers plays until its stop (POST /api/pause) ends it, ANSWER_CEILING_MS at
@@ -1348,7 +1427,9 @@ def react(kind, key, start, end):
             asked = voice_state(lambda s: s.__setitem__("questions", s.get("questions", 0) + 1) or s["questions"])
             if asked <= rounds:
                 length = ANSWER_CEILING_MS
-            if "early-ack" in SCENARIO or "slow-first-answer" in SCENARIO:
+            # The acknowledgement cases shape the first answer only: the delivery control's second
+            # answer is ordinary speech, so that its pause can cut it.
+            if kind == "question" and ("early-ack" in SCENARIO or "slow-first-answer" in SCENARIO):
                 ack = wake + (200 if "overlay-ack" in SCENARIO else 470 if "real-wake-pcm" in SCENARIO else 500)
                 answer = end + (3500 if "slow-first-answer" in SCENARIO else 700)
                 if "early-ack" in SCENARIO:
@@ -1358,6 +1439,8 @@ def react(kind, key, start, end):
                 spoken(tag, answer + length, "session-1")
             else:
                 speech(tag, end + 700, length)
+        if "delivery" in SCENARIO and kind == "question":
+            emit(kind="timing", due=end + 2200, event="exchange_end", session_id="session-1")
         if "go-ahead" in SCENARIO:
             emit(kind="ws", due=end + 1500, event={"type": "voice_answer_ready", "session_id": "session-1"})
             voice_state(lambda s: s.__setitem__("ready", True))
@@ -1548,6 +1631,12 @@ def follow_up_answer(n, end, opens, ack=None):
         ack_ms = 80 if "overlay-ack" in SCENARIO else FOLLOW_ACK_MS
         emit(kind="sound", start=ack, end=ack + ack_ms, tag="ack-%d" % n)
         log_to("follow-ups.log", "ack %s %d %d" % (tag, ack, ack + ack_ms))
+    if "follow-up-pause" in SCENARIO:
+        # A word, then a 4 s pause inside the answer, as run 1's answer q18 had: its last word is
+        # the answer's end, not the first word's (D21).
+        emit(kind="sound", start=onset, end=onset + 300, tag=tag + "-word")
+        onset += 300 + 4000
+        last = onset + FOLLOW_ANSWER_MS
     emit(kind="sound", start=onset, end=last, tag=tag)
     emit(kind="sound", start=last + FOLLOW_TAIL_MS[0], end=last + FOLLOW_TAIL_MS[1], tag="quiet-%d" % n, level=FOLLOW_TAIL_LEVEL)
     log_to("follow-ups.log", "answer %s %d %d" % (tag, onset, last))
@@ -2391,7 +2480,7 @@ def journalctl(args):
         elif item["kind"] == "timing":
             # As cmd/ghost-wispr/voice.go's voiceTiming logs it.
             fields = {"event": item["event"], "session_id": item["session_id"], "at_unix_ns": wall_ms(due) * 1_000_000, "at_mono_ns": due * 1_000_000}
-            for extra in ("reason", "input", "speech", "audible_mono_ns", "audible_lead_ns", "audible_err_ns", "disruptions"):
+            for extra in ("reason", "input", "speech", "on", "audible_mono_ns", "audible_lead_ns", "audible_err_ns", "disruptions", "exchanges", "complete"):
                 if extra in item and item[extra] != "":
                     fields[extra] = item[extra]
             records.append(journal_record(due, "INFO", "voice timing", fields))
@@ -2807,8 +2896,27 @@ def curl(args):
                 log_to("write-pauses.log", str(t))
                 emit(kind="cut", tag="write-failure", at=t, sound_end=t)
             if any(i["kind"] == "sound" and i["tag"].startswith("speech-") and i["start"] <= t + 5 < i["end"] for i in timeline()):
-                stop_speech(t + 5, "capture gate closed", "POST /api/pause at %d" % t)
+                if "pause-late" in SCENARIO:
+                    first = max(i["due"] for i in timeline() if i["kind"] == "timing" and i.get("event") == "first_audio")
+                    emit(kind="timing", due=first + 900, event="stop", session_id="session-1", reason="capture gate closed")
+                else:
+                    stop_speech(t + 5, "capture gate closed", "POST /api/pause at %d" % t)
                 write("pause-stops", "%d\n" % (int(read("pause-stops", "0").strip() or 0) + 1))
+            # The unit logs delivery_settled once its record queue has written and decided every said
+            # and heard row of the conversation the pause closed, naming its exchanges and whether
+            # every delivery write was stored: 300 ms on, or 1,500 ms with pause-split-later, whose
+            # said row comes at 1,000 ms; never with no-settled; incomplete with settled-incomplete.
+            # pause-foreign-settled logs
+            # an earlier conversation's line for exchange 1 300 ms on, and exchange 2's own once the
+            # driver read the record after it (Sol's sixth review of #274).
+            if not read("delivery-paused-at"):
+                write("delivery-paused-at", "%d\n" % t)
+                if "pause-foreign-settled" in SCENARIO:
+                    emit(kind="timing", due=t + 300, event="delivery_settled", session_id="session-1", exchanges="1", complete=True)
+                elif "no-settled" not in SCENARIO:
+                    settle = 1500 if "pause-split-later" in SCENARIO else 300
+                    emit(kind="timing", due=t + settle, event="delivery_settled", session_id="session-1", exchanges="2",
+                         complete="settled-incomplete" not in SCENARIO)
             # pauses.log: each pause from recording, with the status reads since the start and whether
             # the listener was ready, which decides listening or closed.
             log_to("pauses.log", "reads=%s ready=%s" % (read("status-reads", "0").strip(), "yes" if listener_ready() else "no"))
@@ -2829,7 +2937,82 @@ def curl(args):
         if "write-acts" in SCENARIO:
             if "audit-keep-record-fail" in SCENARIO and level() != "recording":
                 return answer(503, {"error": "record temporarily unavailable"})
-            return answer(200, [{"session_id": "session-1", "exchange": 1, "writes": write_rows()}])
+            # The loop writes an exchange's voice rows only once it ends (react cuts an end still
+            # to come at each room clip): a row shows once an exchange_end after its time has come.
+            t = now_ms()
+            items = timeline()
+            ends = [i["due"] for i in items if i["kind"] == "timing" and i.get("event") == "exchange_end" and i["due"] <= t]
+            rows = [i for i in items if i["kind"] == "voice-row" and i["due"] <= t and any(e >= i["at"] for e in ends)]
+            snapshot = [{"session_id": "session-1", "exchange": 1, "writes": write_rows(),
+                         "said": [i["row"] for i in rows if i["category"] == "said"],
+                         "uncertain": [i["row"] for i in rows if i["category"] == "uncertain"], "held": []}]
+            # write-slow-read: the first read begun 1.4 to 3 s after the final act's exchange_end
+            # returns its snapshot 5.5 s after that end, past the driver's 5 s settle window, before
+            # the final row published at 3.5 s (Sol's fifth review of #274).
+            final = [i for i in items if i["kind"] == "voice-row" and i["row"]["id"] == 999]
+            final_ends = [e for e in ends if final and e >= final[0]["at"]]
+            if "write-slow-read" in SCENARIO and final_ends and not read("slow-read") \
+                    and final_ends[0] + 1400 <= t < final_ends[0] + 3000:
+                write("slow-read", "%d %d\n" % (t, final_ends[0]))
+                time.sleep(max(0, final_ends[0] + 5500 - now_ms()) / 1000)
+            return answer(200, snapshot)
+        if "delivery" in SCENARIO:
+            first = {"id": 1, "at": iso(now_ms()), "text": "The answer.", "held": False}
+            said, uncertain = [first], []
+            if "record-empty" in SCENARIO:
+                said = []
+            elif "record-uncertain" in SCENARIO or "record-pending" in SCENARIO:
+                said, uncertain = [], [dict(first, pending="record-pending" in SCENARIO)]
+            first_audio = sorted(i["due"] for i in timeline()
+                                 if i.get("kind") == "timing" and i.get("event") == "first_audio")
+            cut_at = first_audio[1] - 200 if len(first_audio) >= 2 else now_ms()
+            if "pause-said" in SCENARIO and len(first_audio) >= 2:
+                write("pause-said-row-at", str(cut_at))
+            cut = {"id": 2, "at": iso(cut_at), "text": "One two three.", "held": False}
+            # pause-split-later: the cut answer's second run, recorded as heard, is written 1,000 ms
+            # after the pause, after a read that saw only the first run (Sol's fifth review of #274).
+            # pause-pending: a run still pending once the unit logged delivery_settled.
+            paused = read("delivery-paused-at").strip()
+            late = {"id": 3, "at": iso(cut_at + 300), "text": "Four five six.", "held": False}
+            ex2_said = [cut] if "pause-said" in SCENARIO else []
+            ex2_uncertain = [] if "pause-said" in SCENARIO else [cut]
+            if "pause-split-later" in SCENARIO and paused and now_ms() >= int(paused) + 1000:
+                ex2_said = ex2_said + [late]
+            # pause-foreign-settled: the said run is written 300 ms after the first read that began
+            # once the earlier conversation's line was logged, and exchange 2's own line 500 ms after.
+            if "pause-foreign-settled" in SCENARIO and paused:
+                foreign = read("foreign-read").strip()
+                if not foreign and now_ms() >= int(paused) + 300:
+                    foreign = str(now_ms())
+                    write("foreign-read", foreign + "\n")
+                    emit(kind="timing", due=int(foreign) + 500, event="delivery_settled", session_id="session-1", exchanges="2", complete=True)
+                if foreign and now_ms() >= int(foreign) + 300:
+                    ex2_said = ex2_said + [late]
+            if "pause-pending" in SCENARIO:
+                ex2_uncertain = ex2_uncertain + [dict(late, pending=True)]
+            return answer(200, [
+                {"session_id": "session-1", "exchange": 1, "said": said, "held": [], "uncertain": uncertain},
+                {"session_id": "session-1", "exchange": 2, "said": ex2_said, "held": [], "uncertain": ex2_uncertain},
+            ])
+        if "late-answer" in SCENARIO:
+            items = [i for i in timeline() if i["kind"] == "voice-row" and i["due"] <= now_ms()]
+            ended = level() != "recording"
+            exchanges = []
+            for n in sorted({i.get("exchange", 1) for i in items} | {1}):
+                rows = [dict(i["row"], held=not ended) for i in items if i.get("exchange", 1) == n and i.get("category") == "held"]
+                replies = [dict(i["row"], held=not ended) for i in items if i.get("exchange", 1) == n and i.get("category") == "reply"]
+                exchanges.append({"session_id": "session-1", "exchange": n,
+                                  "said": rows if ended and "late-held-said" in SCENARIO else [],
+                                  "held": [] if ended and "late-held-said" in SCENARIO else rows, "uncertain": [],
+                                  "replies": replies})
+            # late-stale-record: a read begun in the 2 s before the row, which finds nothing,
+            # returns 1.8 s after the row, after the driver's deadline.
+            if "late-stale-record" in SCENARIO and not items and not read("stale-read"):
+                row_due = max(i["due"] for i in timeline() if i["kind"] == "voice-row")
+                if row_due - 2000 <= now_ms() < row_due:
+                    write("stale-read", "%d\n" % now_ms())
+                    time.sleep(max(0, row_due + 1800 - now_ms()) / 1000)
+            return answer(200, exchanges)
         messages = [] if "agent-no-row" in SCENARIO else [{"name": "ask_agent", "target": "probe-session"}]
         replies = [{"text": "The fictional bridge is ready.", "held": True}, {"text": "The fictional bridge has new information.", "held": True}]
         return answer(200, [{"messages": messages, "replies": replies}])
@@ -3664,6 +3847,10 @@ launch() {
     printf '%s\n' "$name"
     return
   fi
+  if [[ " $* " != *" --step "* && " $* " == *" --question "* && " $* " != *" --go-ahead "* && " $* " != *" --second-question "* ]]; then
+    set -- "$@" --second-question @second.wav
+    scenario="$scenario,delivery,live-render"
+  fi
   while (($(jobs -rp | wc -l) >= max_jobs)); do wait -n; done
   (
     started=$(date +%s%3N)
@@ -4309,6 +4496,13 @@ launch write-deadline-late 'write-acts,write-deadline-late' '' -- "${write_args[
 launch write-deadline-on-time 'write-acts,write-deadline-on-time' '' -- "${write_args[@]}"
 launch write-deadline-late-chime 'write-acts,write-deadline-late-chime' '' -- "${write_args[@]}"
 launch write-deadline-late-sentence 'write-acts,write-deadline-late-sentence' '' -- "${write_args[@]}"
+launch write-hold-said 'write-acts,write-hold-said' '' -- "${write_args[@]}"
+launch write-hold-empty 'write-acts,write-hold-empty' '' -- "${write_args[@]}"
+launch write-final-said 'write-acts,write-final-said' '' -- "${write_args[@]}"
+launch write-final-late 'write-acts,write-final-late' '' -- "${write_args[@]}"
+launch write-slow-read 'write-acts,write-final-late,write-slow-read' '' -- "${write_args[@]}"
+launch write-drop-final-on 'write-acts,write-final-said,write-drop-final-on' '' -- "${write_args[@]}"
+launch write-drop-final-off 'write-acts,write-final-said,write-drop-final-off' '' -- "${write_args[@]}"
 }
 
 check_write_acts_cases() {
@@ -4325,6 +4519,44 @@ for line in 'PASS: write-acts: scratch issue created and closed' \
   expect_line write-pass "$line"
 done
 expect_restored write-pass
+expect_rc write-hold-said 1
+expect_line write-hold-said 'FAIL: write-acts: words the act'
+# The undo act's words recorded as heard fail the final check, published with the exchange's end or
+# 3.5 s after it; the earlier act's unknown row does not end the final wait. write-slow-read's read
+# begun before the row returns after the 5 s cutoff without it: the next read finds the row.
+for name in write-final-said write-final-late write-slow-read; do
+  expect_rc "$name" 1
+  expect_line "$name" "FAIL: write-acts: words the act's hold kept from the room are recorded as heard"
+  expect_line "$name" 'PASS: write-acts: words during act holds were not recorded as heard'
+done
+[[ -s $root/write-slow-read/state/slow-read ]] \
+  || check_failed 'write-slow-read: no record read returned its stale snapshot across the cutoff'
+# The same records as write-final-said (an earlier hold's unknown row, a said row in the final hold),
+# with the final hold's on or off line dropped by the voice's journal and its notice logged: the
+# final hold forms no interval, so the earlier row alone would pass the final count. Any drop notice
+# makes a check of timing lines UNKNOWN, naming the count; write-final-said, both lines and no
+# notice, FAILs. The earlier act's check passes before the drop, as in write-final-said.
+for name in write-drop-final-on write-drop-final-off; do
+  expect_rc "$name" 2
+  expect_line "$name" "UNKNOWN: write-acts: cannot read the timing journal: the service's voice journal dropped 1 lines since the restart"
+  expect_no_line "$name" "FAIL: write-acts:"
+  expect_restored "$name"
+done
+expect_rc write-hold-empty 2
+expect_line write-hold-empty "UNKNOWN: write-acts: no words of the voice arrived during an act's hold"
+[[ $(cat "$root/write-hold-empty/state/cancel-tries" 2>/dev/null) == 3 ]] \
+  || check_failed 'write-hold-empty: the cancelled speech clip was not tried three times'
+python3 - "$root/write-hold-said/state/timeline.jsonl" <<'PY' \
+  || check_failed 'write-hold-said: the injected said row was not inside the qualifying hold span'
+import json, sys
+items = [json.loads(line) for line in open(sys.argv[1])]
+ons = [i["due"] for i in items if i.get("event") == "act_hold" and i.get("on") is True]
+offs = [i["due"] for i in items if i.get("event") == "act_hold" and i.get("on") is False]
+# The row is published once the exchange ends; its own time (at) is what lies in the hold.
+rows = [i["at"] for i in items if i.get("kind") == "voice-row" and i.get("category") == "said"]
+if not any(on <= row <= off - 3000 for on in ons for off in offs for row in rows):
+    raise SystemExit(1)
+PY
 for name in write-pass write-case-record write-case-dispatch write-case-unicode; do
   expect_rc "$name" 0
   expect_line "$name" 'PASS: write-acts: file_issue'
@@ -4610,7 +4842,7 @@ done
 # main's build (follow-up-main). The driver reads the speaker's recording while it records, so the
 # fake arecord writes each sound as it plays (live-render). The ack case plays the 2.5 s question, so
 # that the voice's word can come before it ends. Run and checked alone too (GW_TEST_ONLY=follow-up).
-readonly follow_up_cases='pass main late-answer no-answer end-12000 end-9000 early-first-audio wake wake-late-answer silent dgagent ack late-chime late-chime-early early-ack merged-ack overlay-ack'
+readonly follow_up_cases='pass main late-answer no-answer end-12000 end-9000 early-first-audio wake wake-late-answer silent dgagent ack late-chime late-chime-early early-ack merged-ack overlay-ack pause lag'
 run_follow_up_cases() {
   local name scenario follow_args="--step follow-up --question @question.wav --follow-up @follow-up.wav --event-timeout 10"
   for name in $follow_up_cases; do
@@ -4622,6 +4854,7 @@ run_follow_up_cases() {
       ack) scenario=follow-up,live-render,follow-up-ack,follow-up-late-first-wake ;;
       merged-ack) scenario=follow-up,live-render,follow-up-early-ack,real-wake-pcm ;;
       overlay-ack) scenario=follow-up,live-render,follow-up-early-ack,real-wake-pcm,overlay-ack ;;
+      lag) scenario=follow-up,live-render,arecord-behind-2000,capture-buffer-5000 ;;
       *) scenario=follow-up,live-render,follow-up-$name ;;
     esac
     if [[ $name == dgagent ]]; then
@@ -4847,6 +5080,28 @@ check_follow_up_cases() {
   expect_rc follow-up-overlay-ack 2
   expect_no_line follow-up-overlay-ack 'FAIL'
   follow_json follow-up-overlay-ack 'all(.engines[0].rounds[]; .outcome == "unknown" and .first_audio_lead_ms == null)'
+
+  # A 4 s pause after each answer's first word, shorter than the 5 s of quiet that ends the last word
+  # (D21): every round passes, each follow-up its gap after the answer's true end, not its first word.
+  expect_rc follow-up-pause 0
+  expect_no_line follow-up-pause 'FAIL'
+  expect_no_line follow-up-pause 'UNKNOWN'
+  mapfile -t deltas < <(follow_up_starts follow-up-pause)
+  if ((${#deltas[@]} != 4)); then
+    check_failed "follow-up-pause: the fake logged ${#deltas[@]} follow-ups, want 4"
+  else
+    for i in 0 1 2 3; do
+      gap=$((i % 2 == 0 ? 7000 : 11000))
+      ((deltas[i] >= gap && deltas[i] < gap + 2000)) \
+        || check_failed "follow-up-pause: follow-up $((i + 1)) began ${deltas[i]} ms after the answer's true end, want $gap to $((gap + 2000)) ms"
+    done
+  fi
+  # The recording 2 s behind the clock: the step finds each last word 2 s late, so it cannot play a
+  # 7 s round's follow-up 7 s after it: those rounds are UNKNOWN (D21).
+  expect_rc follow-up-lag 2
+  expect_line follow-up-lag "UNKNOWN: follow-up gptlive round 1 (7 s): the step found the voice's last word too late to play the follow-up 7 s after it"
+  expect_line follow-up-lag "UNKNOWN: follow-up gptlive round 3 (7 s): the step found the voice's last word too late to play the follow-up 7 s after it"
+  expect_no_line follow-up-lag 'FAIL'
   for name in $follow_up_cases; do
     expect_restored "follow-up-$name"
   done
@@ -4883,6 +5138,102 @@ check_early_ack_cases() {
   expect_rc early-chime-unsure 2
   expect_line early-chime-unsure 'UNKNOWN: chime: its delay after wake_heard: '
   expect_restored early-chime-unsure
+}
+
+run_delivery_cases() {
+for scenario in record-uncertain record-pending record-empty pause-said pause-late pause-split-later pause-pending no-settled settled-incomplete; do
+  launch "delivery-$scenario" "delivery,live-render,$scenario" '' -- --question @question.wav --second-question @second.wav --event-timeout 10
+done
+launch delivery-pass 'delivery,live-render' '' -- --question @question.wav --second-question @second.wav --event-timeout 10
+launch delivery-pause-foreign-settled 'delivery,live-render,pause-foreign-settled' '' -- --question @question.wav --second-question @second.wav --event-timeout 10
+for scenario in pass no-ready held-said inside ack row-early stale-record ready-inside reply; do
+  launch "late-$scenario" "late-answer,live-render,late-$scenario" '' -- --step late-answer --question @question.wav --go-ahead @go-ahead.wav --event-timeout 10 --answer-timeout 20
+done
+launch late-overdue 'late-answer,live-render,late-ack,late-overdue' '' -- --step late-answer --question @question.wav --go-ahead @go-ahead.wav --event-timeout 10 --answer-timeout 20
+}
+
+check_delivery_cases() {
+expect_rc delivery-pass 0
+expect_line delivery-pass 'PASS: exchange: the record confirms voice audio played'
+expect_line delivery-pass 'PASS: exchange: the pause control recorded no cut words as heard'
+expect_rc delivery-record-uncertain 1
+expect_line delivery-record-uncertain 'FAIL: exchange: the answer was not confirmed heard'
+expect_rc delivery-record-pending 1
+expect_line delivery-record-pending 'still has pending words after 30 s'
+expect_rc delivery-record-empty 2
+expect_line delivery-record-empty 'UNKNOWN: exchange: the record holds no words of the voice'
+expect_rc delivery-pause-said 1
+expect_line delivery-pause-said 'FAIL: exchange: words the pause cut are recorded as heard'
+python3 - "$root/delivery-pause-said/state/timeline.jsonl" "$root/delivery-pause-said/state/pause-said-row-at" <<'PY' \
+  || check_failed 'delivery-pause-said: the earlier-release row did not start before the second first_audio'
+import json, pathlib, sys
+items = [json.loads(line) for line in open(sys.argv[1])]
+first = sorted(i["due"] for i in items if i.get("kind") == "timing" and i.get("event") == "first_audio")
+if len(first) < 2 or int(pathlib.Path(sys.argv[2]).read_text()) >= first[1]:
+    raise SystemExit(1)
+PY
+expect_rc delivery-pause-late 2
+expect_line delivery-pause-late 'UNKNOWN: exchange: the pause came too late'
+# The cut answer's second run is recorded as heard 1,000 ms after the pause, after a read that saw
+# only its first run under uncertain: judged on the read after delivery_settled, it fails.
+expect_rc delivery-pause-split-later 1
+expect_line delivery-pause-split-later 'FAIL: exchange: words the pause cut are recorded as heard'
+expect_rc delivery-pause-pending 1
+expect_line delivery-pause-pending 'FAIL: exchange: exchange 2 still has pending words once the unit wrote its record'
+# No delivery_settled: the record of the paused conversation cannot be shown complete.
+expect_rc delivery-no-settled 2
+expect_line delivery-no-settled 'UNKNOWN: exchange: no delivery_settled line for exchange 2 within 30 s'
+# An earlier conversation's line, for exchange 1, comes 300 ms after the pause; the cut answer's said
+# run comes 300 ms after the first read begun after that line. The line covers none of exchange 2's
+# rows, so the step reads on and fails on the run (Sol's sixth review of #274).
+expect_rc delivery-pause-foreign-settled 1
+expect_line delivery-pause-foreign-settled 'FAIL: exchange: words the pause cut are recorded as heard'
+# exchange 2's own line says a delivery write was lost: its record is incomplete.
+expect_rc delivery-settled-incomplete 2
+expect_line delivery-settled-incomplete 'UNKNOWN: exchange: the unit could not store every delivery row of exchange 2; its record is incomplete'
+expect_rc late-pass 0
+expect_line late-pass 'PASS: late-answer: the answer was held'
+expect_rc late-no-ready 1
+expect_line late-no-ready 'FAIL: late-answer: no voice_answer_ready'
+expect_rc late-held-said 1
+expect_line late-held-said 'FAIL: late-answer: held words were recorded as said after the session ended'
+expect_rc late-inside 2
+expect_line late-inside 'UNKNOWN: late-answer: the backend answered inside the exchange and held no answer within 20 s; run the step again'
+# An acknowledgement inside the exchange is not the answer: the late answer is held and passes.
+expect_rc late-ack 0
+expect_line late-ack 'PASS: late-answer: the answer was held'
+expect_no_line late-ack 'answered inside the exchange'
+# The answer comes after the 20 s deadline, after an acknowledgement inside the exchange: one
+# question per run, so no later question can take its ready.
+expect_rc late-overdue 2
+expect_line late-overdue 'UNKNOWN: late-answer: the backend answered inside the exchange and held no answer within 20 s'
+# The held row comes before the deadline and its ready 3 s later, after it: the ready is the answer's.
+expect_rc late-row-early 0
+expect_line late-row-early 'PASS: late-answer: the answer was held'
+# A record read begun before the row returns empty after the deadline; the row and its ready came
+# before it: the step reads again and passes.
+expect_rc late-stale-record 0
+expect_line late-stale-record 'PASS: late-answer: the answer was held'
+[[ -s $root/late-stale-record/state/stale-read ]] || check_failed 'late-stale-record: no record read returned empty across the deadline'
+# An answer announced inside its own exchange fails.
+expect_rc late-ready-inside 1
+expect_line late-ready-inside 'FAIL: late-answer: voice_answer_ready did not follow exchange_end'
+# An agent's reply in the session is announced inside the exchange: no ready of the session can be
+# told to be the answer's.
+expect_rc late-reply 2
+expect_line late-reply "UNKNOWN: late-answer: the session holds held results besides the answer (agent replies or another exchange's words: 1)"
+for name in delivery-pass delivery-record-uncertain delivery-record-pending delivery-record-empty delivery-pause-said delivery-pause-late delivery-pause-split-later delivery-pause-pending delivery-no-settled delivery-pause-foreign-settled delivery-settled-incomplete late-pass late-no-ready late-held-said late-inside late-ack late-overdue late-row-early late-stale-record late-ready-inside late-reply; do
+  expect_restored "$name"
+done
+python3 - "$root/delivery-pause-late/state/timeline.jsonl" <<'PY' \
+  || check_failed 'delivery-pause-late: the injected stop was not 900 ms after the second first_audio'
+import json, sys
+items = [json.loads(line) for line in open(sys.argv[1])]
+first = sorted(i["due"] for i in items if i.get("kind") == "timing" and i.get("event") == "first_audio")
+stops = [i["due"] for i in items if i.get("kind") == "timing" and i.get("event") == "stop"]
+if len(first) < 2 or first[1] + 900 not in stops:
+    raise SystemExit(1)
+PY
 }
 
 # ---- the runs ----
@@ -5769,7 +6120,7 @@ mapfile -t vars < <(driver_env "$dir" sigint)
 vars=("PATH=$root/sigint-bin:${vars[0]#PATH=}" "${vars[@]:1}")
 set -m
 python3 -c 'import os, signal, sys; [signal.signal(s, signal.SIG_DFL) for s in (signal.SIGINT, signal.SIGPIPE, signal.SIGXFSZ)]; os.execvp(sys.argv[1], sys.argv[1:])' \
-  env "${vars[@]}" bash "$driver" --question "$dir/question.wav" --event-timeout 300 </dev/null >"$dir/out" 2>&1 &
+  env "${vars[@]}" bash "$driver" --question "$dir/question.wav" --second-question "$dir/second.wav" --event-timeout 300 </dev/null >"$dir/out" 2>&1 &
 driver_pid=$!
 set +m
 # sigint_wait SECONDS COMMAND...: wait until COMMAND succeeds, at most SECONDS; it fails at once if
@@ -5803,7 +6154,7 @@ printf '%s\n' "$?" >"$dir/rc"
 dir=$(new_case not-paused)
 printf 0 >"$dir/state/paused"
 mapfile -t vars < <(driver_env "$dir" pass)
-env "${vars[@]}" bash "$driver" --question "$dir/question.wav" </dev/null >"$dir/out" 2>&1
+env "${vars[@]}" bash "$driver" --question "$dir/question.wav" --second-question "$dir/second.wav" </dev/null >"$dir/out" 2>&1
 printf '%s\n' "$?" >"$dir/rc"
 
 dir=$(new_case unsaved-pause)
@@ -5812,7 +6163,7 @@ connection = sqlite3.connect(sys.argv[1])
 connection.execute("UPDATE app_state SET value = ? WHERE key = ?", ("0", "capture_paused"))
 connection.commit()' "$dir/ghost-wispr.db"
 mapfile -t vars < <(driver_env "$dir" pass)
-env "${vars[@]}" bash "$driver" --question "$dir/question.wav" </dev/null >"$dir/out" 2>&1
+env "${vars[@]}" bash "$driver" --question "$dir/question.wav" --second-question "$dir/second.wav" </dev/null >"$dir/out" 2>&1
 printf '%s\n' "$?" >"$dir/rc"
 }
 
@@ -5864,8 +6215,12 @@ expect_between 'late-first-wake: wake to chime' "$(measured late-first-wake chim
 expect_holds late-first-wake speech "$(true_fact_median late-first-wake)"
 expect_between 'late-first-wake: voice_wake after wake_heard' "$(wake_lag late-first-wake)" 1100 60000
 expect_restored late-first-wake
-# A build that logs no wake_heard: the chime is timed from voice_wake.
-expect_rc exchange-no-timing 0
+# A build that logs no wake_heard: the chime is timed from voice_wake. With no timing log the
+# delivery pause control cannot find the exchange's end, so the step ends UNKNOWN after the chime
+# and speech pass.
+expect_rc exchange-no-timing 2
+expect_line exchange-no-timing 'UNKNOWN: exchange: no exchange_end before the control'
+expect_line exchange-no-timing 'PASS: exchange: the record confirms voice audio played'
 expect_line exchange-no-timing 'NOTE: the timing log holds no wake_heard for the question, so the chime is timed from voice_wake'
 expect_line exchange-no-timing 'NOTE: the timing log holds no first_audio for the question; speech wholly inside the chime cannot be seen'
 expect_line exchange-no-timing ' ms after voice_wake (no earlier than '
@@ -5899,8 +6254,8 @@ grep -Fqx 'GHOST_WISPR_VOICE_ENABLED=false' "$root/pass/state/started-env.2" 2>/
   && check_failed "pass: the run's .env still turns the voice off"
 grep -Fq -- '-D plughw:CARD=Loopback,DEV=1,SUBDEV=1 ' "$root/pass/state/arecord.log" 2>/dev/null \
   || check_failed "pass: arecord did not record the speaker's side of the loopback: $(cat "$root/pass/state/arecord.log" 2>/dev/null)"
-[[ $(cat "$root/pass/state/aplay.log" 2>/dev/null) == "plughw:CARD=Loopback,DEV=1 $root/pass/question.wav" ]] \
-  || check_failed "pass: aplay did not play the question into the microphone's side: $(cat "$root/pass/state/aplay.log" 2>/dev/null)"
+[[ $(cat "$root/pass/state/aplay.log" 2>/dev/null) == "plughw:CARD=Loopback,DEV=1 $root/pass/question.wav"$'\n'"plughw:CARD=Loopback,DEV=1 $root/pass/second.wav" ]] \
+  || check_failed "pass: aplay did not play both questions into the microphone's side: $(cat "$root/pass/state/aplay.log" 2>/dev/null)"
 expect_rc exchange-no-gptlive 2
 expect_line exchange-no-gptlive 'UNKNOWN: exchange: this build refuses the voice: voice.engine "gptlive" is not in this build'
 expect_restored exchange-no-gptlive
@@ -7614,10 +7969,12 @@ expect_restored joined-words-slow-read
 # this part at 9 took 274 s and 271 s, all green; the latest a follow-up began after the voice's last
 # word, against the 11 s rounds' 13 s bound, was 11127 ms at 4 and 11157 ms at 9.
 # Part 3, write-acts at the Pi's pace, runs voice_part_jobs[2] at once: 4 at a time took 497 s under
-# the quota (2.7 CPUs) and 7 min 49 s on CI, and 5 at a time 386 s (2.8 CPUs), green.
+# the quota (2.7 CPUs) and 7 min 49 s on CI, and 5 at a time 386 s (2.8 CPUs), green. It also holds
+# the delivery section, #274's exchange and late-answer record cases, at the Pi's pace too (pi_pace:
+# neither step is one left at 0.25), as the write-acts cases read the same voice record.
 # GW_TEST_JOBS overrides either.
-readonly sections=(follow-up early-ack steps barge cancel first-audio joined write-acts ask-agent)
-readonly voice_parts=('cancel' 'follow-up barge' 'write-acts' 'steps ask-agent joined early-ack first-audio')
+readonly sections=(follow-up early-ack steps barge cancel first-audio joined write-acts delivery ask-agent)
+readonly voice_parts=('cancel' 'follow-up barge' 'write-acts delivery' 'steps ask-agent joined early-ack first-audio')
 readonly voice_part_jobs=('' 9 5 '')
 if [[ -n ${GW_TEST_ONLY:-} ]]; then
   [[ " ${sections[*]} " == *" $GW_TEST_ONLY "* ]] \

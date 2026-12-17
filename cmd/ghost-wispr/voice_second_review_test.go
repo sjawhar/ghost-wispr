@@ -228,7 +228,8 @@ func TestEngineChangeDoesNotSeedClosingLoopsEchoAsRoomSpeech(t *testing.T) {
 				if speaking {
 					session.send(t, &voice.TalkEvent{Kind: voice.SpeechStarted, Speech: 1})
 				}
-				session.send(t, &voice.TalkEvent{Kind: voice.Said, Speech: 1, Text: answer})
+				session.send(t, &voice.TalkEvent{Kind: voice.Said, Speech: 1, Fragment: "answer", Text: answer})
+				session.send(t, &voice.TalkEvent{Kind: voice.Delivered, Speech: 1, Fragments: []string{"answer"}, Outcome: voice.OutcomeConfirmed})
 				session.send(t, &voice.TalkEvent{}) // wait until the answer's text was read
 				engine.set(engineName)
 				link.Stop("Jabra button")

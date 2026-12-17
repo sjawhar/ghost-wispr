@@ -172,9 +172,10 @@ type liveConn struct {
 	start gptlivetest.ClientEvent
 	obs   *observed
 
-	mu     sync.Mutex
-	events []gptlivetest.ClientEvent
-	at     []time.Time
+	mu       sync.Mutex
+	events   []gptlivetest.ClientEvent
+	at       []time.Time
+	fragment uint64
 }
 
 func (c *liveConn) collect() {
@@ -271,7 +272,7 @@ func tone(d time.Duration) []int16 {
 func (c *liveConn) answer(t *testing.T, text string) {
 	t.Helper()
 	n := c.obs.count(voice.SpeechEnded)
-	c.OutputTranscript(text)
+	c.timedText(text, 0)
 	c.QueueAudio(tone(100 * time.Millisecond))
 	waitWithin(t, speechEndWait, "the loop to handle the end of GPT-Live's "+text, func() bool { return c.obs.count(voice.SpeechEnded) > n })
 }
@@ -281,9 +282,77 @@ func (c *liveConn) answer(t *testing.T, text string) {
 func (c *liveConn) speak(t *testing.T, text string, d time.Duration) {
 	t.Helper()
 	n := c.obs.count(voice.SpeechStarted)
-	c.OutputTranscript(text)
+	c.timedText(text, 0)
 	c.QueueAudio(tone(d))
 	waitUntil(t, "the loop to handle the start of GPT-Live's "+text, func() bool { return c.obs.count(voice.SpeechStarted) > n })
+}
+
+// timedText anchors a transcript on the fake connection's primary clock.
+func (c *liveConn) timedText(text string, leadMS int64) string {
+	start := max(int64(0), c.PrimarySamples()/24-leadMS)
+	c.mu.Lock()
+	c.fragment++
+	key := fmt.Sprintf("live-fragment-%d", c.fragment)
+	c.mu.Unlock()
+	c.OutputTranscriptAt(text, start, start+100, key)
+	return key
+}
+
+func (c *liveConn) waitDelivery(t *testing.T, key string, want voice.Outcome) {
+	t.Helper()
+	waitWithin(t, speechEndWait, "delivery of "+key, func() bool {
+		events := c.obs.eventsNow()
+		for i := range events {
+			event := &events[i]
+			if event.Kind == voice.Delivered && slices.Contains(event.Fragments, key) {
+				if event.Outcome != want {
+					t.Fatalf("delivery of %s = %v, want %v", key, event.Outcome, want)
+				}
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func (c *liveConn) timedAnswer(t *testing.T, text string, want voice.Outcome) {
+	t.Helper()
+	ended := c.obs.count(voice.SpeechEnded)
+	waitUntil(t, "the primary clock to reach 600 ms", func() bool { return c.PrimarySamples() >= 600*24 })
+	key := c.timedText(text, 600)
+	c.QueueAudio(tone(100 * time.Millisecond))
+	c.WaitSent(t)
+	c.waitDelivery(t, key, want)
+	if want == voice.OutcomeConfirmed {
+		waitWithin(t, speechEndWait, "the played answer to end", func() bool { return c.obs.count(voice.SpeechEnded) > ended })
+	}
+}
+
+func TestTimedAnswerFixtureDistinguishesPlayedAndHeld(t *testing.T) {
+	t.Run("played", func(t *testing.T) {
+		r := newLiveRig(t, nil)
+		c := r.wake("what happened?")
+		c.timedAnswer(t, "Played control.", voice.OutcomeConfirmed)
+		for _, turn := range c.obs.Saved() {
+			if turn.Role == "assistant" && turn.Text == "Played control." {
+				return
+			}
+		}
+		t.Fatalf("confirmed control absent from Saved: %+v", c.obs.Saved())
+	})
+	t.Run("held", func(t *testing.T) {
+		r := newLiveRig(t, nil)
+		c := r.wake("what happened?")
+		c.DelegationCreated("work", "response")
+		r.quiet()
+		waitUntil(t, "held output", c.obs.held)
+		c.timedAnswer(t, "Held control.", voice.OutcomeHeld)
+		for _, turn := range c.obs.Saved() {
+			if strings.Contains(turn.Text, "Held control.") {
+				t.Fatalf("held control entered Saved: %+v", turn)
+			}
+		}
+	})
 }
 
 // noneOf fails if a client event of type kind comes within d.
@@ -732,7 +801,10 @@ func droppedOutsideTheExchange(t *testing.T, r *liveRig) string {
 	waitUntil(t, "the speaker to end GPT-Live's first speech", r.voiceQuiet)
 	started := r.voiceStarts()
 	n := c.obs.count(voice.Said)
-	c.OutputTranscript("It ships on Friday.")
+	waitUntil(t, "the primary clock to reach 600 ms", func() bool { return c.PrimarySamples() >= 600*24 })
+	// A later response's text starts with a space, as on the wire, so that
+	// its first word does not join the acknowledgement's last (D19).
+	key := c.timedText(" It ships on Friday.", 600)
 	c.QueueAudio(tone(100 * time.Millisecond))
 	c.WaitSent(t)
 	waitUntil(t, "the loop to handle GPT-Live's late words", func() bool { return c.obs.count(voice.Said) > n })
@@ -740,6 +812,7 @@ func droppedOutsideTheExchange(t *testing.T, r *liveRig) string {
 	if r.voiceStarts() > started {
 		return `the speaker played GPT-Live's "It ships on Friday." after the exchange ended`
 	}
+	c.waitDelivery(t, key, voice.OutcomeHeld)
 	waitUntil(t, "GPT-Live told the room has not heard its answer", func() bool {
 		return slices.Contains(c.contexts(), voice.HeldAnswerContext)
 	})
@@ -773,7 +846,7 @@ func TestAnIdleSessionClosesAndItsConversationIsSaved(t *testing.T) {
 	r := newLiveRig(t, nil)
 	c := r.wake("what is happening?")
 	c.InputTranscript("SAVED-1 what is happening?")
-	c.answer(t, "It is in review.")
+	c.timedAnswer(t, "It is in review.", voice.OutcomeConfirmed)
 	r.quiet()
 	c.waitFor(t, "the input muted", gptlivetest.SessionMute, 1)
 	r.clock.Advance(voice.LoopIdleClose - 2*time.Second)
@@ -844,7 +917,7 @@ func TestAnExpiredSessionIsReopenedFromTheSave(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				r := newLiveRig(t, nil)
 				c := r.wake("what is happening?")
-				c.answer(t, "SAVED-EXPIRED It is in review.")
+				c.timedAnswer(t, "SAVED-EXPIRED It is in review.", voice.OutcomeConfirmed)
 				if !during {
 					r.quiet()
 					c.waitFor(t, "the input muted", gptlivetest.SessionMute, 1)

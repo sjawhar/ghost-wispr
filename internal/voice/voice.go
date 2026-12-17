@@ -70,19 +70,40 @@ const (
 	Cancelled
 	Err
 	Closed
-	SpeechUncertain
+	Delivered
+	// MidAnswerGap says that a voice's audio resumed after a quiet of 2 s or
+	// more in the middle of an answer, after all of the answer's text had
+	// come, while words of it were confirmed during the quiet: those words
+	// can be recorded as heard before they played. Gap is the quiet,
+	// Speech the speech that resumed, Fragment the answer's last text
+	// fragment. A count of these, not a fault: GPT-Live reports it.
+	MidAnswerGap
 )
 
-// TalkEvent is one event emitted by a Conversation.
+// Outcome describes the final disposition of a speech fragment.
+type Outcome int
+
+const (
+	OutcomeConfirmed Outcome = iota + 1
+	OutcomeHeld
+	OutcomeUnknown
+)
+
+// TalkEvent is one event emitted by a Conversation. Said's speech is the
+// provisional owner at text arrival; Delivered's speech is its final owner.
+// Fragment is the stable key across that change.
 type TalkEvent struct {
 	Kind      TalkEventKind
 	Text      string
 	Speech    uint64
-	Uncertain bool // playback of this text cannot be confirmed
+	Fragment  string
+	Fragments []string
+	Outcome   Outcome
 	Call      tools.Call
 	HandedAt  time.Time
 	CallID    string
 	Err       error
+	Gap       time.Duration // a MidAnswerGap's quiet, on the voice's stream
 	At        time.Time
 }
 
@@ -92,6 +113,7 @@ type Recorder interface {
 	SetVoiceItem(int64, *storage.VoiceItemUpdate) error
 	SetVoiceItemText(int64, string) error
 	VoiceItems(string) ([]storage.VoiceItem, error)
+	SetVoiceDelivery(int64, string, string, bool, int, time.Time, time.Time) (bool, error)
 	ClearHeld(string) error
 	VoiceItemByEvent(string) (storage.VoiceItem, bool, error)
 	MarkVoiceReplyAnnounced(int64, time.Time) (bool, error)

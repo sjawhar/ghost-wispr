@@ -186,7 +186,8 @@ type Conn struct {
 	// closed says the test closed the server's side (its cleanup, or Drop):
 	// a send after it, as a reply to the client's session.close racing the
 	// test's end, goes nowhere and is no error. Guarded by writeMu.
-	closed bool
+	closed         bool
+	primarySamples int64 // guarded by writeMu
 
 	streamMu  sync.Mutex
 	streaming bool
@@ -345,7 +346,23 @@ func (c *Conn) InputTranscript(text string) {
 
 // OutputAudio gives a model audio delta to the client.
 func (c *Conn) OutputAudio(samples []int16) {
-	c.send(audioDelta(samples))
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.closed {
+		return
+	}
+	if err := c.ws.WriteJSON(audioDelta(samples)); err != nil {
+		c.t.Errorf("GPT-Live test server write: %v", err)
+		return
+	}
+	c.primarySamples += int64(len(samples))
+}
+
+// PrimarySamples counts the output samples sent on this connection.
+func (c *Conn) PrimarySamples() int64 {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.primarySamples
 }
 
 func audioDelta(samples []int16) map[string]any {
@@ -400,6 +417,9 @@ func (c *Conn) StreamEvery(t testing.TB, every time.Duration) {
 			// with it, with no error.
 			c.writeMu.Lock()
 			err := c.ws.WriteJSON(audioDelta(delta))
+			if err == nil {
+				c.primarySamples += int64(len(delta))
+			}
 			c.writeMu.Unlock()
 			if err != nil {
 				return

@@ -1115,6 +1115,12 @@ func (s *SQLiteStore) init(dbPath string) error {
 	if _, err := s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_voice_record_reply_event ON voice_record(event_id) WHERE kind = 'reply'`); err != nil {
 		return fmt.Errorf("create reply event uniqueness index: %w", err)
 	}
+	if err := s.runOnce("held-said-delivery", `
+		UPDATE voice_record SET status = 'delivery_held'
+		WHERE kind = 'said' AND held != 0 AND COALESCE(status, '') = '';
+	`); err != nil {
+		return fmt.Errorf("migrate held voice delivery: %w", err)
+	}
 	if err := s.runOnce("clear-ended-session-held-results", `
 		UPDATE voice_record SET held = 0 WHERE held != 0
 		  AND session_id IN (SELECT id FROM sessions WHERE status != 'active');
@@ -2679,9 +2685,16 @@ func (s *SQLiteStore) FinishRefinementResume(id string) error {
 // app saves its raw recording as its recording. queueEvent, unless "", is a
 // lifecycle event each session's end queues in the same transaction (as
 // EndSession does): a recovered end is never saved without its event, so a
-// stop before the event is sent leaves it for the next start's sweep.
+// stop before the event is sent leaves it for the next start's sweep. It also
+// decides every pending voice delivery unknown: no conversation survives a
+// restart to decide it, so only the app's own start may call it, before its
+// voice starts.
 func (s *SQLiteStore) RecoverStaleSessions(audioDir, queueEvent string) ([]string, error) {
 	now := time.Now().UTC()
+	if _, err := s.db.Exec(`UPDATE voice_record SET status = ? WHERE kind = 'said' AND status = ?`,
+		VoiceDeliveryUnknown, VoiceDeliveryPending); err != nil {
+		return nil, fmt.Errorf("finalize orphaned voice deliveries: %w", err)
+	}
 
 	rows, err := s.db.Query(`SELECT id, started_at, closed_at FROM sessions WHERE status = 'active'`)
 	if err != nil {

@@ -201,6 +201,7 @@ type fakeTalk struct {
 	played       []string
 	dropped      []string
 	speech       uint64
+	fragment     uint64
 	speaking     chan struct{} // closed to end play's tone
 	answerGate   chan struct{} // while set, each Answer waits for it to close
 	answering    chan struct{} // gets a value as each gated Answer begins to wait
@@ -385,10 +386,24 @@ func (c *fakeTalk) endEvents() {
 //
 //nolint:gocritic // hugeParam: the events channel carries TalkEvent by value.
 func (c *fakeTalk) send(e TalkEvent) bool {
+	auto := e.Kind == Said && e.Fragment == ""
+	outcome := OutcomeConfirmed
+	if auto {
+		c.mu.Lock()
+		c.fragment++
+		e.Fragment = fmt.Sprintf("fake-%d", c.fragment)
+		if c.held {
+			outcome = OutcomeHeld
+		}
+		c.mu.Unlock()
+	}
 	if !c.deliver(e) {
 		return false
 	}
-	c.deliver(TalkEvent{}) // taken once the loop handled e; false if e closed it
+	if auto && !c.deliver(TalkEvent{Kind: Delivered, Speech: e.Speech, Fragments: []string{e.Fragment}, Outcome: outcome}) {
+		return false
+	}
+	c.deliver(TalkEvent{}) // taken once the loop handled preceding events
 	return true
 }
 
@@ -410,6 +425,29 @@ func (c *fakeTalk) deliver(e TalkEvent) bool {
 	case <-c.stop:
 		return false
 	case <-time.After(testWait):
+		return false
+	}
+}
+
+// offer hands e to the loop's reader if it takes it within wait, and reports
+// whether it did. Unlike deliver, a reader that is still handling the event
+// before, perhaps waiting for a lock its caller holds, is not waited for.
+//
+//nolint:gocritic // hugeParam: the events channel carries TalkEvent by value.
+func (c *fakeTalk) offer(e TalkEvent, wait time.Duration) bool {
+	c.sendMu.RLock()
+	defer c.sendMu.RUnlock()
+	select {
+	case <-c.stop:
+		return false
+	default:
+	}
+	select {
+	case c.events <- e:
+		return true
+	case <-c.stop:
+		return false
+	case <-time.After(wait):
 		return false
 	}
 }
@@ -789,6 +827,20 @@ func (r *fakeLoopRecorder) VoiceItems(sessionID string) ([]storage.VoiceItem, er
 		}
 	}
 	return out, nil
+}
+
+func (r *fakeLoopRecorder) SetVoiceDelivery(id int64, text, status string, held bool, exchange int, from, to time.Time) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range r.items {
+		item := &r.items[i]
+		if item.ID == id && item.Kind == "said" && item.Status == storage.VoiceDeliveryPending {
+			item.Text, item.Status, item.Held = text, status, held
+			item.Exchange, item.HeardFrom, item.HeardTo = exchange, &from, &to
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (*fakeLoopRecorder) ClearHeld(string) error { return nil }

@@ -53,7 +53,7 @@ func TestHoldsEndsWhenACancelOfItsInputDropsItsQueue(t *testing.T) {
 				t.Fatal("control: the playback did not end")
 			}
 			// A later playback moves the stream past the 100 ms history.
-			o.startStream()
+			o.startStream(2400, 240)
 			q := o.Begin(InputVoice, nil)
 			frame, sum := make([]int16, 240), make([]float32, 240)
 			for range 40 {

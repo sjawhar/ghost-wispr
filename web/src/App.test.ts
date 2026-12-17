@@ -260,6 +260,7 @@ describe('App', () => {
       at: '2026-12-03T09:01:00Z',
       heard: [],
       said: [],
+      held: [],
       calls: [{ id: 1, at: '2026-12-03T09:01:00Z', name: 'dispatch_read', status: 'running' }],
       writes: [],
       messages: [],

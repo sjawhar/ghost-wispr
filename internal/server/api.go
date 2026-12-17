@@ -1430,6 +1430,11 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 		if controls.CallStatus != nil {
 			status["call"] = controls.CallStatus()
 		}
+		// The meeting voice's counts: a mid-answer gap can record words as
+		// heard before they played (README, Meeting voice).
+		if controls.MidAnswerGaps != nil {
+			status["voice"] = map[string]any{"mid_answer_gaps": controls.MidAnswerGaps()}
+		}
 		writeJSON(w, http.StatusOK, status)
 	})
 

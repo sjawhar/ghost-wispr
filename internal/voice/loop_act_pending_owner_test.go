@@ -30,8 +30,7 @@ func TestEarlierHeldAnswerSurvivesLateActText(t *testing.T) {
 	c.DelegationCreated("d1", "r1")
 	r.quiet()
 	waitUntil(t, "normal late-answer hold", c.obs.held)
-	c.OutputTranscript("Earlier pending answer.")
-	waitUntil(t, "earlier answer delivered to loop", func() bool { return c.obs.count(voice.Said) == 1 })
+	c.timedAnswer(t, "Earlier pending answer.", voice.OutcomeHeld)
 	r.clock.Advance(time.Second)
 	waitUntil(t, "earlier genuine answer persisted", func() bool {
 		rows, e := store.VoiceItems("sess-1")
@@ -39,7 +38,7 @@ func TestEarlierHeldAnswerSurvivesLateActText(t *testing.T) {
 			t.Fatal(e)
 		}
 		for _, row := range rows {
-			if row.Text == "Earlier pending answer." && row.Held && row.Status == "" {
+			if row.Text == "Earlier pending answer." && row.Held && row.Status == storage.VoiceDeliveryHeld {
 				return true
 			}
 		}
@@ -59,10 +58,7 @@ func TestEarlierHeldAnswerSurvivesLateActText(t *testing.T) {
 		}
 		return false
 	})
-	heard := c.obs.count(voice.Heard)
-	c.OutputTranscript("Suppressed in the act.")
-	c.InputTranscript("act suppression barrier")
-	waitUntil(t, "act suppression barrier", func() bool { return c.obs.count(voice.Heard) > heard })
+	c.timedAnswer(t, "Suppressed in the act.", voice.OutcomeUnknown)
 	set.Cancel("late-act")
 	waitUntil(t, "cancelled late act finishes", func() bool { return !set.Busy() })
 	if !c.obs.held() {
@@ -73,24 +69,27 @@ func TestEarlierHeldAnswerSurvivesLateActText(t *testing.T) {
 	waitUntil(t, "post-act delayed text", func() bool { return c.obs.count(voice.Said) > said })
 	r.clock.Advance(time.Second)
 	var rows []storage.VoiceItem
-	waitUntil(t, "late text persisted", func() bool {
+	// The row is written pending and decided in a later write when its
+	// Delivered comes after the record's settle: wait for the decision.
+	waitUntil(t, "late text decided", func() bool {
 		rows, err = store.VoiceItems("sess-1")
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, row := range rows {
-			if strings.Contains(row.Text, "Late unattributable text.") {
+			if strings.Contains(row.Text, "Late unattributable text.") && row.Status != storage.VoiceDeliveryPending {
 				return true
 			}
 		}
 		return false
 	})
-	genuine, unknown := false, false
+	genuine, suppressed, unknown := false, false, false
 	for _, row := range rows {
-		genuine = genuine || (row.Text == "Earlier pending answer." && row.Held && row.Status == "")
+		genuine = genuine || (row.Text == "Earlier pending answer." && row.Held && row.Status == storage.VoiceDeliveryHeld)
+		suppressed = suppressed || (row.Text == "Suppressed in the act." && !row.Held && row.Status == storage.VoiceDeliveryUnknown)
 		unknown = unknown || (row.Text == "Late unattributable text." && !row.Held && row.Status == storage.VoiceDeliveryUnknown)
 	}
-	if !genuine || !unknown {
-		t.Fatalf("earlier genuine held=%t, separate unknown=%t; rows=%+v; events=%+v", genuine, unknown, rows, c.obs.eventsNow())
+	if !genuine || !suppressed || !unknown {
+		t.Fatalf("earlier held=%t, act unknown=%t, late unknown=%t; rows=%+v; events=%+v", genuine, suppressed, unknown, rows, c.obs.eventsNow())
 	}
 }

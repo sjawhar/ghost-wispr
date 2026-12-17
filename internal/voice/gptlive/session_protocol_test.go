@@ -3,6 +3,7 @@ package gptlive_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -165,12 +166,25 @@ func TestHeldOutputDoesNotDropMicrophoneFramesOrTranscript(t *testing.T) {
 	start := &voice.Start{SessionID: "recording-1", Audio: audioIn, Out: fixture.output}
 	conversation, conn, _ := openWithStart(t, fixture, start)
 	defer closeConversation(t, conversation)
-
 	conversation.HoldAudio(true)
-	conn.OutputTranscript("Held answer text.")
+	conn.OutputTranscriptAt("Held answer text.", 0, 100, "held")
+	said := waitEvent(t, conversation, voice.Said)
 	audioIn <- audio.Frame{PCM: []int16{1, 2, 3, 4}, Rate: 24000, Channels: 1}
 	conn.Expect(t, gptlivetest.SessionAudioAppend)
-	conn.OutputAudio([]int16{1000, 1000, 1000, 1000})
+	loud := make([]int16, 2400)
+	for i := range loud {
+		loud[i] = 2000
+	}
+	// 1.5 s of audio, within G-b's 1,860 ms of the text, then quiet for H2.
+	for range 15 {
+		conn.OutputAudio(loud)
+	}
+	for range 35 {
+		conn.OutputAudio(make([]int16, 2400))
+	}
+	if event := waitFragmentDelivery(t, conversation, "held"); event.Outcome != voice.OutcomeHeld || event.Speech != said.Speech {
+		t.Fatalf("held delivery = %+v", event)
+	}
 	select {
 	case frame := <-fixture.stream.frames:
 		t.Fatalf("held audio reached output: %v", frame)
@@ -178,60 +192,53 @@ func TestHeldOutputDoesNotDropMicrophoneFramesOrTranscript(t *testing.T) {
 	}
 	for _, turn := range conversation.Saved() {
 		if turn.Text == "Held answer text." {
-			return
+			t.Fatal("held text entered Saved")
 		}
 	}
-	t.Fatal("Saved omitted transcript text received while output was held")
 }
 
 func TestHoldingBeforeAudioKeepsAndReportsThePendingTranscript(t *testing.T) {
 	for _, withAudio := range []bool{false, true} {
-		name := "closed before audio"
-		if withAudio {
-			name = "held audio"
-		}
-		t.Run(name, func(t *testing.T) {
+		t.Run(fmt.Sprintf("held-audio=%t", withAudio), func(t *testing.T) {
 			conversation, conn, _, _ := open(t)
 			defer closeConversation(t, conversation)
-			conn.OutputTranscript("The pending ")
+			conn.OutputTranscriptAt("The pending ", 0, 100, "prefix")
+			first := waitEvent(t, conversation, voice.Said)
 			conn.InputTranscript("before hold")
 			waitEvent(t, conversation, voice.Heard)
 			conversation.HoldAudio(true)
-			conn.OutputTranscript("answer.")
-			if withAudio {
-				conn.OutputAudio([]int16{1000, 1000})
+			conn.OutputTranscriptAt("answer.", 100, 200, "suffix")
+			second := waitEvent(t, conversation, voice.Said)
+			if first.Text != "The pending " || second.Text != "answer." || first.Speech == 0 || second.Speech != first.Speech {
+				t.Fatalf("provisional fragments = %+v / %+v", first, second)
 			}
-			conn.InputTranscript("after held output")
-			var said []voice.TalkEvent
-			deadline := time.After(testWait)
-		handled:
-			for {
-				select {
-				case event := <-conversation.Events():
-					switch event.Kind {
-					case voice.Said:
-						said = append(said, event)
-					case voice.Heard:
-						if event.Text == "after held output" {
-							break handled
-						}
+			if withAudio {
+				loud := make([]int16, 2400)
+				for i := range loud {
+					loud[i] = 2000
+				}
+				for range 15 {
+					conn.OutputAudio(loud)
+				}
+				for range 35 {
+					conn.OutputAudio(make([]int16, 2400))
+				}
+				for range 2 {
+					event := waitEvent(t, conversation, voice.Delivered)
+					if event.Outcome != voice.OutcomeHeld {
+						t.Fatalf("held fragment outcome = %+v", event)
 					}
-				case <-deadline:
-					t.Fatal("the held transcript events were not handled")
+				}
+			} else {
+				outcomes := closeAndCollectDeliveries(t, conversation)
+				if outcomes["prefix"] != voice.OutcomeUnknown || outcomes["suffix"] != voice.OutcomeUnknown {
+					t.Fatalf("unplayed fragment outcomes = %v", outcomes)
 				}
 			}
-			closeConversation(t, conversation)
-			if len(said) != 2 || said[0].Text != "The pending " || said[1].Text != "answer." || said[0].Speech == 0 || said[1].Speech != said[0].Speech {
-				t.Errorf("Said events = %+v, want both fragments in order on the same nonzero held speech", said)
-			}
-			var answers []string
 			for _, turn := range conversation.Saved() {
 				if turn.Role == "assistant" {
-					answers = append(answers, turn.Text)
+					t.Fatalf("held or unplayed text entered Saved: %+v", turn)
 				}
-			}
-			if len(answers) != 1 || answers[0] != "The pending answer." {
-				t.Errorf("Saved after Close = %q, want the whole held answer once", answers)
 			}
 		})
 	}
@@ -244,7 +251,7 @@ func TestHeldSpeechEndsWithoutErrorAndKeepsItsText(t *testing.T) {
 	conn.OutputAudio([]int16{1000, 1000, 1000, 1000})
 	started := waitEvent(t, conversation, voice.SpeechStarted)
 	conversation.HoldAudio(true)
-	conn.OutputTranscript("Speech cut by hold.")
+	conn.OutputTranscriptAt("Speech cut by hold.", 0, 100, "held")
 
 	var ended, said bool
 	deadline := time.After(testWait)
@@ -265,25 +272,52 @@ func TestHeldSpeechEndsWithoutErrorAndKeepsItsText(t *testing.T) {
 	}
 }
 
-// TestConversationSavesWholeHeardAndSaidTurns runs on GPT-Live's stream: the
-// transcript's suffix comes after the audio, while the speech is open, and
-// the speech ends 2 s after its last loud frame (D1).
+// Confirmed fragments join the complete room turn in Saved.
 func TestConversationSavesWholeHeardAndSaidTurns(t *testing.T) {
 	conversation, conn, _, _ := open(t)
 	defer closeConversation(t, conversation)
-	conn.Stream(t)
-
 	conn.InputTranscript("Wispr, ")
 	conn.InputTranscript("what changed?")
-	conn.OutputTranscript("The answer ")
-	conn.QueueAudio([]int16{1000, 1000, 1000, 1000})
-	conn.WaitSent(t)
-	conn.OutputTranscript("is ready.")
 	waitEvent(t, conversation, voice.Heard)
-	waitEvent(t, conversation, voice.SpeechStarted)
+	waitEvent(t, conversation, voice.Heard)
+	conn.OutputTranscriptAt("The answer ", 0, 100, "prefix")
 	waitEvent(t, conversation, voice.Said)
-	waitEvent(t, conversation, voice.SpeechEnded)
-
+	conn.OutputTranscriptAt("is ready.", 100, 200, "suffix")
+	waitEvent(t, conversation, voice.Said)
+	loud := make([]int16, 2400)
+	for i := range loud {
+		loud[i] = 2000
+	}
+	// 1.5 s of audio, within G-b's 1,860 ms of the text, then quiet for H2.
+	for range 15 {
+		conn.OutputAudio(loud)
+	}
+	for range 40 {
+		conn.OutputAudio(make([]int16, 2400))
+	}
+	outcomes := map[string]voice.Outcome{}
+	var started, ended bool
+	deadline := time.After(10 * time.Second)
+	for len(outcomes) < 2 || !started || !ended {
+		select {
+		case event := <-conversation.Events():
+			switch event.Kind {
+			case voice.Delivered:
+				for _, key := range event.Fragments {
+					outcomes[key] = event.Outcome
+				}
+			case voice.SpeechStarted:
+				started = true
+			case voice.SpeechEnded:
+				ended = true
+			}
+		case <-deadline:
+			t.Fatalf("speech events started=%t ended=%t outcomes=%v", started, ended, outcomes)
+		}
+	}
+	if outcomes["prefix"] != voice.OutcomeConfirmed || outcomes["suffix"] != voice.OutcomeConfirmed {
+		t.Fatalf("played outcomes = %v", outcomes)
+	}
 	var heard, said int
 	for _, turn := range conversation.Saved() {
 		heard += map[bool]int{true: 1}[turn.Text == "Wispr, what changed?"]

@@ -44,6 +44,19 @@ func (r *liveHeldRecord) SetVoiceItemText(id int64, text string) error {
 	}
 	return nil
 }
+func (r *liveHeldRecord) SetVoiceDelivery(id int64, text, status string, held bool, exchange int, from, to time.Time) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range r.rows {
+		item := &r.rows[i]
+		if item.ID == id && item.Kind == "said" && item.Status == storage.VoiceDeliveryPending {
+			item.Text, item.Status, item.Held = text, status, held
+			item.Exchange, item.HeardFrom, item.HeardTo = exchange, &from, &to
+			return true, nil
+		}
+	}
+	return false, nil
+}
 func (r *liveHeldRecord) VoiceItems(session string) ([]storage.VoiceItem, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -148,11 +161,9 @@ func TestALateAnswerIsHeldAndPlaysOnGoAhead(t *testing.T) {
 	// answer, which would otherwise join its speech on the speaker unseen.
 	waitUntil(t, "the speaker to end the first speech", r.voiceQuiet)
 	started := r.voiceStarts()
-	n := c.obs.count(voice.Said)
-	c.OutputTranscript("The bridge is ready.")
-	c.QueueAudio(tone(100 * time.Millisecond))
-	c.WaitSent(t)
-	waitUntil(t, "late transcript", func() bool { return c.obs.count(voice.Said) > n })
+	// A later response's text starts with a space, as on the wire, so that
+	// its first word does not join the acknowledgement's last (D19).
+	c.timedAnswer(t, " The bridge is ready.", voice.OutcomeHeld)
 	r.clock.Advance(time.Second)
 	waitUntil(t, "held late answer", func() bool { return rec.has("The bridge is ready.") })
 	if r.voiceStarts() != started {

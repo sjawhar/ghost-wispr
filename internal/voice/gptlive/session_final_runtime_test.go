@@ -118,10 +118,10 @@ func TestStartupAudioWaitsForLoopInstallation(t *testing.T) {
 // HoldAudio, the loop installing an ended exchange's hold, makes playback
 // ready before it has stopped the speeches the startup gate kept back: the
 // play loop that readiness wakes then writes a startup speech to the Output,
-// and the room hears it under the hold. The startup speech here is closed (D1)
-// and holds words for its start, which the hold reports before it stops the
-// speech; the test holds that report up, so the hold waits inside its locked
-// section, and only then looks at readiness.
+// and the room hears it under the hold. The startup speech here is closed
+// (D1), so the hold stops it as one of the speeches still to play; the test
+// holds the speech's lock, which its stop takes, so the hold waits inside its
+// locked section before the stop, and only then looks at readiness.
 func TestStartupHoldStopsItsSpeechesBeforePlaybackIsReady(t *testing.T) {
 	server := gptlivetest.NewServer(t)
 	v, err := New(Config{URL: server.URL(), BackendModel: "backend", Token: func(context.Context) (string, error) { return "access-token", nil }})
@@ -164,12 +164,12 @@ func TestStartupHoldStopsItsSpeechesBeforePlaybackIsReady(t *testing.T) {
 	if speeches != 1 || current != nil {
 		t.Fatalf("control: %d speeches, current %v; want only the closed startup speech", speeches, current)
 	}
-	s.eventMu.Lock()
-	reported := sync.OnceFunc(s.eventMu.Unlock)
-	t.Cleanup(reported)
+	startup.mu.Lock()
+	stopping := sync.OnceFunc(startup.mu.Unlock)
+	t.Cleanup(stopping)
 	held := make(chan struct{})
 	go holdStartup(s, held)
-	waitHoldReporting(t)
+	waitHoldStopping(t)
 	select {
 	case <-s.ready:
 		select {
@@ -180,7 +180,7 @@ func TestStartupHoldStopsItsSpeechesBeforePlaybackIsReady(t *testing.T) {
 		}
 	default:
 	}
-	reported()
+	stopping()
 	for _, done := range []chan struct{}{held, startup.played} {
 		select {
 		case <-done:
@@ -202,10 +202,9 @@ func holdStartup(s *session, done chan<- struct{}) {
 	s.HoldAudio(true)
 }
 
-// waitHoldReporting waits until holdStartup's HoldAudio waits to report the
-// startup speech's words: inside its locked section, before it stops the
-// speech.
-func waitHoldReporting(t *testing.T) {
+// waitHoldStopping waits until holdStartup's HoldAudio waits to stop the
+// startup speech: inside its locked section, before the stop.
+func waitHoldStopping(t *testing.T) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	stacks := make([]byte, 64*1024)
@@ -216,14 +215,14 @@ func waitHoldReporting(t *testing.T) {
 			continue
 		}
 		for _, stack := range bytes.Split(stacks[:n], []byte("\n\n")) {
-			if bytes.Contains(stack, []byte("gptlive.holdStartup(")) && bytes.Contains(stack, []byte("gptlive.(*session).emit(")) {
+			if bytes.Contains(stack, []byte("gptlive.holdStartup(")) && bytes.Contains(stack, []byte("gptlive.(*speech).stop(")) {
 				return
 			}
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("the hold never waited to report the startup speech's words\n%s", stacks[:n])
+			t.Fatalf("the hold never waited to stop the startup speech\n%s", stacks[:n])
 		}
-		time.Sleep(time.Millisecond)
+		runtime.Gosched()
 	}
 }
 
@@ -269,7 +268,7 @@ func TestPreStartSpeakerFailureRetiresPlayback(t *testing.T) {
 			conn.DelegationCreated("first", "first-response")
 			conn.ResponseCreated("first", "first-response")
 			conn.ResponseCompleted("first")
-			conn.OutputTranscript("The dropped answer.")
+			conn.OutputTranscriptAt("The dropped answer.", 0, 100, "dropped")
 			pcm := make([]int16, samples)
 			pcm[0] = 1000
 			conn.OutputAudio(pcm)
@@ -306,7 +305,7 @@ func TestPlaybackFailurePreservesTheStartedSpeechEnd(t *testing.T) {
 	out := discardOutput(t)
 	s, _ := openLifecycleSession(t, out, nil)
 	id := speechOwners.Add(1)
-	active := &speech{id: id, playback: out.Begin(audio.InputVoice, id), savedIndex: -1, done: make(chan struct{})}
+	active := &speech{id: id, playback: out.Begin(audio.InputVoice, id), done: make(chan struct{})}
 	s.mu.Lock()
 	s.current = active
 	s.speeches[id] = active

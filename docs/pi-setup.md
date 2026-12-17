@@ -2141,24 +2141,82 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
 (`ssh ghost-wispr@ghost-wispr "rm -r -- '$d'"`).
 
 1. `sudo modprobe snd-aloop`, as in "Inject speech for acceptance".
-2. Make a WAV of the question, such as "Wispr, what is happening with the issue about the meeting
-   voice?", with any text-to-speech engine.
-3. `bash accept-voice.sh --question question.wav`. It switches `.env` to the
-   loopback (microphone `Loopback`, speaker `plughw:CARD=Loopback,DEV=0,SUBDEV=1`, voice on) and to
-   GPT-Live on the exchange loop (`GHOST_WISPR_VOICE_ENGINE=gptlive`), restarts the service, resumes,
-   plays the question in, and records the speaker's side. It prints one `PASS` or `FAIL` line for
-   each of `voice_wake`, `voice_exchange_started` (once GPT-Live's session opened or unmuted and
-   the exchange had its recording session, timed from `voice_wake`) and `voice_spoken` on `/ws`
-   (session id only, no words), the chime after the wake (at most 400 ms) and the speech after the
-   question (at most 3000 ms). The wake is the timing log's `wake_heard`, and a `NOTE` line says how
-   long after it `voice_wake` came: a build up to 6e44ac48 sent the `voice_wake` of an exchange
-   that starts its recording session only once that session started, a second or more after the
-   chime. On a build that logs no `wake_heard`, the chime is timed from `voice_wake`. The speech is
-   the first separate sound after the chime, which can come before `voice_exchange_started`. A sound
-   longer than the 240 ms wake PCM, or a `first_audio` line no later than the chime's possible end,
-   makes speech timing `UNKNOWN`: the chime may contain speech. If there is no `first_audio` line,
-   a `NOTE` says the recording cannot reveal speech wholly inside the chime.
-   The exchange step does not take `--go-ahead`; use the `ask-agent` step to check held results.
+2. Make WAV clips of a short question, "Wispr, count slowly from one to twenty", a web question
+   such as "Wispr, search the web for today's weather in Reykjavik", and "Wispr, go ahead", using
+   any text-to-speech engine. The counting answer must last more than 5 seconds.
+3. `bash accept-voice.sh --question question.wav --second-question count.wav`. It switches `.env`
+   to the loopback (microphone `Loopback`, speaker `plughw:CARD=Loopback,DEV=0,SUBDEV=1`, voice on)
+   and to GPT-Live on the exchange loop (`GHOST_WISPR_VOICE_ENGINE=gptlive`), restarts the service,
+   resumes, plays the question in, and records the speaker's side. It prints one `PASS` or `FAIL`
+   line for each of `voice_wake`, `voice_exchange_started` (once GPT-Live's session opened or
+   unmuted and the exchange had its recording session, timed from `voice_wake`) and `voice_spoken`
+   on `/ws` (session id only, no words), the chime after the wake (at most 400 ms) and the speech
+   after the question (at most 3000 ms). The wake is the timing log's `wake_heard`, and a `NOTE`
+   line says how long after it `voice_wake` came: a build up to 6e44ac48 sent the `voice_wake` of an
+   exchange that starts its recording session only once that session started, a second or more
+   after the chime. On a build that logs no `wake_heard`, the chime is timed from `voice_wake`. The
+   speech is the first separate sound after the chime, which can come before
+   `voice_exchange_started`. A sound longer than the 240 ms wake PCM, or a `first_audio` line no
+   later than the chime's possible end, makes speech timing `UNKNOWN`: the chime may contain
+   speech. If there is no `first_audio` line, a `NOTE` says the recording cannot reveal speech
+   wholly inside the chime.
+
+   It then polls the first exchange's record for confirmed words, waits for that exchange to end,
+   and pauses at the next answer's onset. The pause must reach the voice within 700 ms of
+   `first_audio`; the cut words must be uncertain, not said. A row under said fails at any read.
+   The record is judged on a read begun after the service's `delivery_settled` timing line for
+   that recording session and exchange: the service logs one once each conversation's said and
+   heard rows are written and decided, naming the conversation's exchanges and whether every
+   delivery write was stored. The line does not cover tool rows, call statuses or agent replies.
+   With no such line within 30 s, or one that says a delivery write was lost, the step reports
+   `UNKNOWN`; a row still pending then fails. A late pause or no words gives `UNKNOWN`. Before
+   updating to a release with delivery confirmation, run the same command against the installed
+   release: its pause control must fail. If it passes, the control has not demonstrated the fault.
+   The exchange step does not take `--go-ahead`; the `late-answer` and `ask-agent` steps check held
+   results.
+
+   The other record checks each run one step:
+
+   ```bash
+   bash accept-voice.sh --step late-answer --question weather.wav --go-ahead go-ahead.wav
+   bash accept-voice.sh --step write-acts --project SCRATCH --script writes.json
+   ```
+
+   `late-answer` asks the web question once. It checks that the answer is held after the exchange
+   ends, plays after the go-ahead, and remains under held with its held flag cleared after pause
+   ends the recording session. The answer is the held row of the question's exchange in the voice
+   record. Its `voice_answer_ready` names only the recording session, so the step takes every ready
+   of the session as the answer's when the record holds no agent reply and no held words of another
+   exchange; otherwise it reports `UNKNOWN`. An acknowledgement inside the exchange is not the
+   answer. If the backend answered inside the exchange and held no answer within
+   `--answer-timeout`, the step reports `UNKNOWN`: run it again. A second question in the same
+   recording session could meet the first one's answer, arriving after its deadline.
+
+   `write-acts` needs a scratch Dispatch project and this JSON fixture, with paths relative to the
+   fixture. The clips after `file` refer to the issue that clip creates. The `cancelled` clip must
+   request both a comment containing its marker and speech, for example "Wispr, comment on the
+   scratch issue that the bridge is ready, and tell me a short joke". The `cancel` clip says
+   "cancel"; the driver plays it 6 seconds after the read-back. Use the same scratch issue and
+   distinctive text in the other clips:
+
+   ```json
+   {
+     "file": {"clip": "file.wav", "title": "Voice acceptance bridge", "text": "paper bridge marker"},
+     "notes": {"clip": "notes.wav", "text": "meeting summary marker"},
+     "ask": {"clip": "ask.wav", "text": "ask marker", "asked_of": "reader@example.invalid"},
+     "comment": {"clip": "comment.wav", "text": "comment marker"},
+     "cancelled": {"clip": "cancelled.wav", "text": "bridge is ready"},
+     "cancel": "cancel.wav",
+     "undo": {"clip": "undo.wav"}
+   }
+   ```
+
+   Replace the recipient and project with a real person and a scratch project. The driver checks
+   every act-hold span against voice rows and tries the cancelled clip up to three times. After each
+   act's exchange ends, it reads the record for 5 s, the time the voice takes to write and decide
+   that exchange's rows; only a said row in an act-hold span ends the wait sooner, and the last read
+   begins at or after the 5 s. With no qualifying voice row it reports `UNKNOWN`; a qualifying said
+   row fails.
 4. Whatever the result, and on Ctrl-C, it pauses capture, stops the service, writes `.env` back
    byte for byte and the saved capture state it read, starts the service and checks it reads paused.
    With `--unit` ("Run a pull request's build") it does none of that: it puts capture back through
@@ -2214,7 +2272,11 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    underrun lines, the Concierge's cancel line) read the system journal with
    `sudo -n journalctl _SYSTEMD_USER_UNIT=ghost-wispr.service _PID=<MainPID> --boot=0`, the
    running process's lines in the current boot: the Pi keeps no user journal, and a process ID can
-   recur after a reboot. The underrun check reports UNKNOWN if its journal read fails. The windows
+   recur after a reboot. The underrun check reports UNKNOWN if its journal read fails. The voice
+   writes its timing lines through a queue that drops lines when it holds 1,024 and then logs
+   `voice: journal dropped N lines`; with that line in the run's journal, every check of the voice
+   timing lines (`act_hold`, `delivery_settled`, the exchange and talk timings) reports UNKNOWN,
+   naming the count, rather than judge a partial set. The windows
    and thresholds of the rig steps are not yet calibrated: the first run on the Pi calibrates them.
    The driver reads each recording itself, with Python's `wave` module, in exact sample indices at
    any length; it needs no ffmpeg, whose printed times are good only to 10 ms past 1000 s.
@@ -2691,9 +2753,10 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     anchor found. It reads at the voice's loud level: a 20 ms frame is loud when it peaks at 1000 of
     32767 or more (−30.3 dBFS), the level at which a GPT-Live speech opens and from which its 10 s
     window counts. The voice's last word, L, is the end of the first loud sound after the question
-    (and after the chime, when the question brought a `voice_wake`) that 3000 ms with no loud frame
-    follows; a pause inside one answer lasts at most 1.9 s. The other steps' −50 dBFS level would
-    read L late: GPT-Live's quiet frames come up to 1.9 s after its last loud one. The chime is
+    (and after the chime, when the question brought a `voice_wake`) that 5000 ms with no loud frame
+    follows: a pause inside one GPT-Live answer can outlast 2 s, as a 4,060 ms pause inside one
+    answer did on the Pi. The other steps' −50 dBFS level would read L late: GPT-Live's quiet
+    frames come up to 1.9 s after its last loud one. The chime is
     looked for at the timing log's `wake_heard`, not at the `voice_wake` on `/ws`: a build up to
     6e44ac48 sent the `voice_wake` of an exchange that starts a meeting session only once the
     session started, at the question's first final transcript, about a second after the question
@@ -2709,10 +2772,12 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     - a 7 s round passes when a loud sound starts after the follow-up ends, within
       `--event-timeout`: the exchange was still open. With no such sound, or one that may have
       started before the follow-up ended, the round is `UNKNOWN`: without an open window at 7 s, a
-      quiet 11 s round shows no closed one, so the step is `UNKNOWN` unless a check fails;
+      quiet 11 s round shows no closed one, so the step is `UNKNOWN` unless a check fails. A 7 s
+      round whose follow-up began more than 8500 ms after L's early bound is `UNKNOWN` too: the
+      step found the voice's last word too late to play the follow-up 7 s after it;
     - an 11 s round passes when no loud sound starts within 15 s after the follow-up ends, and fails
       when one does: the follow-up was "heard as a follow-up 11 s after the voice's last word";
-    - a round with no loud sound within `--event-timeout` of the question's end, or no 3000 ms of
+    - a round with no loud sound within `--event-timeout` of the question's end, or no 5000 ms of
       quiet after the voice's words within `--answer-timeout`, is `UNKNOWN`, and plays no follow-up.
       A question that brings no `voice_wake` goes on: an exchange still open hears it as the room's
       words, with no wake and no chime, as on a build whose exchange never ends, and its `NOTE` says

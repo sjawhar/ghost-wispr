@@ -45,7 +45,7 @@ func TestSimulatedMissingProjectQuestionReachesRoomWithoutCall(t *testing.T) {
 
 	conn.QueueAudio([]int16{1000, 1000, 1000, 1000})
 	conn.WaitSent(t)
-	conn.OutputTranscript("Which project should I file it in?")
+	conn.OutputTranscriptAt("Which project should I file it in?", 0, 100, "clarification")
 	// The barrier is ordered after the model's output on the socket. Playback
 	// callbacks are asynchronous, so wait for both the barrier and speech end.
 	conn.InputTranscript("end of simulated response")

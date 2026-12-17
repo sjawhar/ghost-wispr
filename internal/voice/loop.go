@@ -7,8 +7,10 @@ import (
 	"log"
 	"log/slog"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
@@ -184,6 +186,7 @@ type Loop struct {
 	recent         []TurnText
 	saved          []SeedTurn // the saved conversation of savedFor
 	savedFor       string
+	nextOwn        uint64
 	own            []ownWords
 	actSpeech      []*loopActSpeech
 	ended          time.Time                // when the voice last stopped speaking
@@ -191,24 +194,37 @@ type Loop struct {
 	sounds         map[*loopSound]struct{}  // sounds playing on the chime input
 
 	pendingAnnouncements map[int64]pendingReplyAnnouncement // protected by mu
+
+	// midAnswerGaps counts the voice's MidAnswerGap events since the loop
+	// started (MidAnswerGaps).
+	midAnswerGaps atomic.Int64
 }
 
 // talk is one conversation of the voice.
 type talk struct {
-	conv            Conversation // nil while it opens
-	source          Voice        // the exact configuration that opened conv
-	keeps           bool
-	openSeq         uint64 // SessionMark's count at its open
-	sessionID       string // its recorder session, "" until one binds
-	ops             *loopQueue
-	exchanges       []*loopExchange
-	functions       []tools.Function     // declarations given to this conversation
-	calls           map[string]*loopCall // its calls not yet settled
-	keptBack        []*loopCall          // answers kept back while a newer exchange is open
-	toldHeld        map[uint64]bool      // speeches it was told the room has not heard
-	uncertainSpeech map[uint64]bool      // owners whose playback was interrupted
-	timer           loopTimer
-	idleSince       time.Time // when its last exchange ended
+	conv      Conversation // nil while it opens
+	source    Voice        // the exact configuration that opened conv
+	keeps     bool
+	openSeq   uint64 // SessionMark's count at its open
+	sessionID string // its recorder session, "" until one binds
+	ops       *loopQueue
+	exchanges []*loopExchange
+	// lostDeliveries counts its delivery writes that could not be stored:
+	// the inserts of its said and heard rows, their delivery decisions (the
+	// final owner's move and the fallback to unknown included), abandoned
+	// rows' decisions and said rows' transcript updates. Only the effects
+	// queue changes it, under the loop's lock. delivery_settled says
+	// complete only with none.
+	lostDeliveries int
+	functions      []tools.Function     // declarations given to this conversation
+	calls          map[string]*loopCall // its calls not yet settled
+	keptBack       []*loopCall          // answers kept back while a newer exchange is open
+	toldHeld       map[uint64]bool      // speeches it was told the room has not heard
+	fragments      map[string]*loopFragment
+	speechExchange map[uint64]*loopExchange
+	announced      map[uint64]bool // used only by the effects queue
+	timer          loopTimer
+	idleSince      time.Time // when its last exchange ended
 
 	audio     chan audio.Frame // Start.Audio
 	audioMu   sync.Mutex
@@ -230,6 +246,7 @@ type talk struct {
 	paused       bool          // a consent event closed it: a later call reads refused (paused)
 	refusal      string        // a later call is refused with this, with no row
 	gone         chan struct{} // closed once it closed and its turns are saved
+	eventsDone   chan struct{} // closed once delivery events have been handled
 	isGone       bool
 	finish       func()             // closes its conversation, once (closeTalkLocked)
 	refuseCancel context.CancelFunc // interrupts deletion refusals independently of finish
@@ -309,7 +326,14 @@ type loopCall struct {
 
 // loopRow is a record row's id, which the effects queue sets once it added
 // the row: only that queue reads or writes it.
-type loopRow struct{ id int64 }
+type loopRow struct {
+	id             int64
+	announceTalk   *talk
+	announceSpeech uint64
+	originExchange int
+	originFrom     time.Time
+	originTo       time.Time
+}
 
 // loopRowItem is a record row an exchange holds until it has its session.
 type loopRowItem struct {
@@ -317,16 +341,27 @@ type loopRowItem struct {
 	row  *loopRow
 }
 
-// loopSaid keeps a speech's raw transcript and its one record row. Audio can
-// end before its transcript, so later fragments revise the same row.
+// loopSaid is one run of a speech's fragments with the same delivery status.
 type loopSaid struct {
-	speech    uint64
-	at        time.Time
-	text      strings.Builder
-	row       *loopRow
-	held      bool
-	uncertain bool
-	dirty     bool
+	speech          uint64
+	at              time.Time
+	fragments       []*loopFragment
+	row             *loopRow
+	status          string
+	publishedStatus string
+	publishedText   string // the text its row last carried
+	dirty           bool
+}
+
+type loopFragment struct {
+	key     string
+	text    string
+	at      time.Time
+	ownID   uint64
+	speech  uint64
+	outcome Outcome
+	ex      *loopExchange
+	row     *loopSaid
 }
 
 // loopSound is a sound the loop plays.
@@ -403,6 +438,14 @@ func (l *Loop) SessionStarted(sessionID string, seq uint64) {
 	}
 }
 
+// MidAnswerGaps is how many times the voice reported, since the loop
+// started, that its audio resumed after a quiet of 2 s or more in the
+// middle of an answer whose text had all come (MidAnswerGap): each one
+// can record words as heard before they played.
+func (l *Loop) MidAnswerGaps() int64 {
+	return l.midAnswerGaps.Load()
+}
+
 // SessionEnded drops what the loop holds of the meeting that ended: its
 // saved conversation and the recent text, so the next meeting gets none of
 // this one's words. Its kept session closes with its conversation
@@ -455,6 +498,7 @@ func (l *Loop) SegmentsDeleted(sessionID string) {
 	}
 	for _, tk := range l.talks {
 		for _, ex := range tk.exchanges {
+			l.abandonSaidLocked(ex)
 			ex.dropHeard()
 		}
 	}
@@ -476,6 +520,7 @@ func (l *Loop) SessionsDeleted(sessionIDs []string) {
 		for _, ex := range tk.exchanges {
 			if ex.bound && slices.Contains(sessionIDs, ex.sessionID) {
 				ex.deleted = true
+				l.abandonSaidLocked(ex)
 				ex.dropHeard()
 			}
 		}
@@ -544,6 +589,9 @@ func (l *Loop) Close() {
 		return
 	}
 	l.consentLocked("shutdown", false)
+	for _, tk := range l.talks {
+		l.finishDeliveryLocked(tk)
+	}
 	l.clearHeldLightLocked()
 	l.closed = true
 	l.unlock()
@@ -981,7 +1029,8 @@ func (l *Loop) talkForLocked(v Voice, ex *loopExchange) (tk *talk, unmuted <-cha
 		source: v, keeps: v.KeepsSession(), openSeq: ex.openSeq, sessionID: ex.sessionID,
 		ops: newLoopQueue(), calls: map[string]*loopCall{}, toldHeld: map[uint64]bool{}, audible: map[uint64]bool{}, startedAt: map[uint64]time.Time{},
 		audio: make(chan audio.Frame, loopAudioQueue), gone: make(chan struct{}), stopped: make(chan struct{}),
-		openCtx: openCtx, openCancel: openCancel,
+		eventsDone: make(chan struct{}),
+		openCtx:    openCtx, openCancel: openCancel,
 		actCtx: actCtx, actCancel: actCancel,
 	}
 	l.talks = append(l.talks, tk)
@@ -1059,7 +1108,7 @@ wait:
 			items, seedErr = l.cfg.Recorder.VoiceItems(start.SessionID)
 			if seedErr == nil {
 				for i := range items {
-					if items[i].Held && items[i].Status != storage.VoiceDeliveryUnknown {
+					if storage.HeldResult(&items[i]) {
 						start.Seed.Held = append(start.Seed.Held, items[i])
 					}
 				}
@@ -1126,6 +1175,7 @@ wait:
 
 // read follows tk's events until they end, as the vendor's socket does.
 func (l *Loop) read(tk *talk, conv Conversation) {
+	defer close(tk.eventsDone)
 	for e := range conv.Events() {
 		l.mu.Lock()
 		l.onTalkLocked(tk, &e)
@@ -1133,14 +1183,58 @@ func (l *Loop) read(tk *talk, conv Conversation) {
 	}
 	l.mu.Lock()
 	defer l.unlock()
+	l.finishDeliveryLocked(tk)
 	if !tk.closing {
 		l.logf("voice: the voice's session ended")
 		l.closeTalkLocked(tk, closeHow{reason: "its session ended", keep: true, pending: rowDropped})
+	}
+	// Every delivery write of this conversation is queued: its said and
+	// heard rows and their decisions, which finishDeliveryLocked and the
+	// close have just flushed or abandoned. delivery_settled says the queue
+	// has done them, the barrier a reader of the record waits for before it
+	// judges a closed conversation's words. It names the exchanges whose
+	// rows it covers, so that a reader cannot take another conversation's
+	// line for its own, and says whether every delivery write was stored.
+	// It does not cover tool rows (messages, writes, acts), call rows and
+	// their statuses, or agent replies: their storage failures are logged,
+	// and a call's status can still be queued after it.
+	sessionID := tk.sessionID
+	var numbers []string
+	for _, ex := range tk.exchanges {
+		if ex.bound && ex.sessionID == sessionID && ex.n > 0 {
+			numbers = append(numbers, strconv.Itoa(ex.n))
+		}
+	}
+	exchanges := strings.Join(numbers, ",")
+	l.effects.push(func() {
+		l.mu.Lock()
+		defer l.unlock()
+		l.timingLocked("delivery_settled", sessionID, monoclock.Now(), "exchanges", exchanges, "complete", tk.lostDeliveries == 0)
+	})
+}
+
+// speechStartedLocked maps a speech that started to the exchange its start
+// lies in: a later Delivered naming it as final owner moves its fragments
+// there.
+func (tk *talk) speechStartedLocked(e *TalkEvent) {
+	if owner := tk.exchangeFor(e.At); owner != nil && e.Speech != 0 {
+		if tk.speechExchange == nil {
+			tk.speechExchange = make(map[uint64]*loopExchange)
+		}
+		tk.speechExchange[e.Speech] = owner
 	}
 }
 
 func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
 	if l.closed {
+		return
+	}
+	if e.Kind == MidAnswerGap {
+		// Counted and logged whether the talk is open or closing: the
+		// words it concerns were already recorded.
+		l.midAnswerGaps.Add(1)
+		l.timingLocked("mid_answer_gap", tk.sessionID, monoclock.Now(),
+			"gap_ms", e.Gap.Milliseconds(), "speech", e.Speech, "fragment", e.Fragment)
 		return
 	}
 	if tk.closing {
@@ -1149,8 +1243,12 @@ func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
 			l.lateCallLocked(tk, e)
 		case Cancelled:
 			l.cancelledLocked(tk, e.CallID)
-		case SpeechUncertain:
-			l.speechUncertainLocked(tk, e.Speech)
+		case SpeechStarted:
+			// Only its exchange: a closing talk starts no speech or timer,
+			// but a delivery still to come may name it as final owner.
+			tk.speechStartedLocked(e)
+		case Delivered:
+			l.deliveredLocked(tk, e.Fragments, e.Outcome, e.Speech, l.now())
 		}
 		return
 	}
@@ -1162,40 +1260,19 @@ func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
 	inExchange := ex != nil && l.ex == ex
 	switch e.Kind {
 	case Said:
-		uncertain := e.Uncertain || tk.uncertainSpeech[e.Speech]
-		if uncertain {
-			l.speechUncertainLocked(tk, e.Speech)
-		} else {
-			l.addOwnLocked(e.Text, now, e.Speech)
-			l.heldSpeechLocked(tk, e.Speech)
-		}
-		saidEx, said := tk.saidFor(e.Speech)
-		if saidEx != nil && !tk.noRows && !saidEx.heardFrom.IsZero() && !saidEx.heardTo.IsZero() && e.Text != "" {
-			if said == nil {
-				said = &loopSaid{speech: e.Speech, at: now, held: !inExchange && !uncertain, uncertain: uncertain}
-				saidEx.said = append(saidEx.said, said)
-			}
-			said.text.WriteString(e.Text)
-			said.dirty = true
-			if saidEx.ended {
-				// Held speech has no audio-end callback. Late words must not
-				// wait for another wake or for the kept conversation to close,
-				// nor make an open page read the record once per fragment.
-				l.settleSaidLocked(saidEx, now)
-			}
-		}
-	case SpeechUncertain:
-		l.speechUncertainLocked(tk, e.Speech)
+		l.saidLocked(tk, e, now)
+	case Delivered:
+		l.deliveredLocked(tk, e.Fragments, e.Outcome, e.Speech, now)
 	case SpeechStarted:
+		tk.speechStartedLocked(e)
 		if owner, said := tk.saidFor(e.Speech); owner != nil && said == nil {
-			owner.said = append(owner.said, &loopSaid{speech: e.Speech, at: now, held: !inExchange})
+			owner.said = append(owner.said, &loopSaid{speech: e.Speech, at: now, status: storage.VoiceDeliveryPending})
 		}
 		tk.speaking, tk.speechID = true, e.Speech
 		tk.startedAt[e.Speech] = now
 		if !tk.held {
 			tk.audible[e.Speech] = true
 		}
-		l.heldSpeechLocked(tk, e.Speech)
 		if inExchange {
 			l.armQuietLocked(ex)
 		}
@@ -1250,11 +1327,21 @@ func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
 // saidFor finds the speech's original exchange, even after a new wake. Zero
 // has no owner identity and is scoped to the current exchange.
 func (tk *talk) saidFor(speech uint64) (*loopExchange, *loopSaid) {
+	if speech != 0 {
+		if ex := tk.speechExchange[speech]; ex != nil {
+			for j := len(ex.said) - 1; j >= 0; j-- {
+				if ex.said[j].speech == speech {
+					return ex, ex.said[j]
+				}
+			}
+			return ex, nil
+		}
+	}
 	for i := len(tk.exchanges) - 1; i >= 0; i-- {
 		ex := tk.exchanges[i]
-		for _, said := range ex.said {
-			if said.speech == speech {
-				return ex, said
+		for j := len(ex.said) - 1; j >= 0; j-- {
+			if ex.said[j].speech == speech {
+				return ex, ex.said[j]
 			}
 		}
 		if speech == 0 {
@@ -1264,51 +1351,159 @@ func (tk *talk) saidFor(speech uint64) (*loopExchange, *loopSaid) {
 	return tk.current(), nil
 }
 
-// speechUncertainLocked prevents a cut speech and its late fragments from
-// being reported as heard or used by the own-speech filter.
-func (l *Loop) speechUncertainLocked(tk *talk, speech uint64) {
-	if speech == 0 || tk.noRows {
+func (l *Loop) saidLocked(tk *talk, e *TalkEvent, now time.Time) {
+	if e.Text == "" {
 		return
 	}
-	if tk.uncertainSpeech == nil {
-		tk.uncertainSpeech = make(map[uint64]bool)
+	key := e.Fragment
+	if key == "" {
+		l.logf("voice: speech fragment has no key")
+		return
 	}
-	tk.uncertainSpeech[speech] = true
-	l.own = slices.DeleteFunc(l.own, func(words ownWords) bool { return words.speech == speech })
-	for _, ex := range tk.exchanges {
-		for _, said := range ex.said {
-			if said.speech != speech || said.uncertain {
-				continue
-			}
-			said.uncertain, said.held = true, false
-			if said.row == nil || l.cfg.Recorder == nil {
-				continue
-			}
-			rec, row, sessionID := l.cfg.Recorder, said.row, ex.sessionID
-			l.effects.push(func() {
-				if row.id == 0 {
-					return
-				}
-				if err := rec.SetVoiceItem(row.id, &storage.VoiceItemUpdate{Status: storage.VoiceDeliveryUnknown}); err != nil {
-					l.logf("voice: mark speech delivery uncertain: %v", err)
-					return
-				}
-				if l.cfg.Notify != nil {
-					l.cfg.Notify(EventRecordUpdated, sessionID)
-				}
-			})
+	if tk.fragments == nil {
+		tk.fragments = make(map[string]*loopFragment)
+	}
+	if _, exists := tk.fragments[key]; exists {
+		l.logf("voice: duplicate speech fragment %q", key)
+		return
+	}
+	l.nextOwn++
+	l.addOwnLocked(e.Text, now, l.nextOwn)
+	f := &loopFragment{key: key, text: e.Text, at: now, ownID: l.nextOwn, speech: e.Speech}
+	tk.fragments[key] = f
+	ex, said := tk.saidFor(e.Speech)
+	if ex != nil && e.Speech != 0 {
+		if tk.speechExchange == nil {
+			tk.speechExchange = make(map[uint64]*loopExchange)
+		}
+		if tk.speechExchange[e.Speech] == nil {
+			tk.speechExchange[e.Speech] = ex
+		}
+	}
+	if ex != nil && !tk.noRows && !ex.heardFrom.IsZero() && !ex.heardTo.IsZero() {
+		if said == nil || said.status != storage.VoiceDeliveryPending {
+			said = &loopSaid{speech: e.Speech, at: now, status: storage.VoiceDeliveryPending}
+			ex.said = append(ex.said, said)
+		}
+		f.ex, f.row = ex, said
+		said.fragments = append(said.fragments, f)
+		said.dirty = true
+		if ex.ended {
+			l.settleSaidLocked(ex, now)
 		}
 	}
 }
 
-// flushSaidLocked records joined words at an exchange or conversation boundary,
-// and an ended exchange's late words once they settle (settleSaidLocked).
-// SpeechEnded is only an audio boundary: held/cut speech can still send Said.
-// After the first write, late fragments update that row without changing its
-// original exchange, timestamp or request span. Deletes drop the aggregates.
+func (l *Loop) deliveredLocked(tk *talk, keys []string, outcome Outcome, speech uint64, now time.Time) {
+	if outcome < OutcomeConfirmed || outcome > OutcomeUnknown {
+		l.logf("voice: invalid delivery outcome %d", outcome)
+		return
+	}
+	affected := make(map[*loopSaid]*loopExchange)
+	for _, key := range keys {
+		f := tk.fragments[key]
+		if f == nil || f.outcome != 0 {
+			l.logf("voice: duplicate or unknown delivery fragment %q", key)
+			continue
+		}
+		f.outcome = outcome
+		if outcome == OutcomeUnknown {
+			l.own = slices.DeleteFunc(l.own, func(words ownWords) bool { return words.speech == f.ownID })
+		}
+		// A run splits in the exchange that holds it now, before the final
+		// owner can move the fragment to another.
+		if f.row != nil {
+			affected[f.row] = f.ex
+		}
+		// The final owner and the held-answer correction do not depend on a
+		// record run: a deletion can leave this conversation's fragments with
+		// none, and the voice must still learn its answer was not heard.
+		if speech != 0 {
+			f.speech = speech
+			if f.ex != nil {
+				if target := tk.speechExchange[speech]; target != nil {
+					f.ex = target
+				} else {
+					if tk.speechExchange == nil {
+						tk.speechExchange = make(map[uint64]*loopExchange)
+					}
+					tk.speechExchange[speech] = f.ex
+				}
+			}
+		}
+		if outcome == OutcomeHeld && !tk.toldHeld[f.speech] {
+			tk.toldHeld[f.speech] = true
+			l.contextLocked(tk, heldAnswerContext)
+		}
+	}
+	for said, ex := range affected {
+		for _, changed := range l.splitDeliveryLocked(ex, said) {
+			if ex.ended || changed.ended {
+				l.settleSaidLocked(changed, now)
+			}
+		}
+	}
+}
+
+func (l *Loop) splitDeliveryLocked(ex *loopExchange, said *loopSaid) []*loopExchange {
+	index := slices.Index(ex.said, said)
+	if index < 0 || len(said.fragments) == 0 {
+		return nil
+	}
+	fragments := said.fragments
+	var local []*loopSaid
+	changed := []*loopExchange{ex}
+	for from := 0; from < len(fragments); {
+		first := fragments[from]
+		status, speech, target := deliveryStatus(first.outcome), first.speech, first.ex
+		to := from + 1
+		for to < len(fragments) && deliveryStatus(fragments[to].outcome) == status &&
+			fragments[to].speech == speech && fragments[to].ex == target {
+			to++
+		}
+		run := said
+		if from != 0 {
+			run = &loopSaid{at: first.at}
+		}
+		run.speech, run.status, run.dirty = speech, status, true
+		run.fragments = append([]*loopFragment(nil), fragments[from:to]...)
+		for _, f := range run.fragments {
+			f.row = run
+		}
+		if target == ex {
+			local = append(local, run)
+		} else {
+			target.said = append(target.said, run)
+			if !slices.Contains(changed, target) {
+				changed = append(changed, target)
+			}
+		}
+		from = to
+	}
+	ex.said = slices.Replace(ex.said, index, index+1, local...)
+	return changed
+}
+
+func (l *Loop) finishDeliveryLocked(tk *talk) {
+	var pending []string
+	for key, f := range tk.fragments {
+		if f.outcome == 0 {
+			pending = append(pending, key)
+		}
+	}
+	l.deliveredLocked(tk, pending, OutcomeUnknown, 0, l.now())
+	for _, ex := range tk.exchanges {
+		l.flushSaidLocked(ex)
+	}
+}
+
+// flushSaidLocked writes each run, preserving the row of its first fragment.
 func (l *Loop) flushSaidLocked(ex *loopExchange) {
 	if ex.deleted || ex.talk.noRows || ex.heardFrom.IsZero() || ex.heardTo.IsZero() {
-		ex.said = nil
+		l.abandonSaidLocked(ex)
+		return
+	}
+	if !ex.bound {
 		return
 	}
 	for _, said := range ex.said {
@@ -1316,33 +1511,143 @@ func (l *Loop) flushSaidLocked(ex *loopExchange) {
 			continue
 		}
 		said.dirty = false
-		text := strings.TrimSpace(said.text.String())
+		var joined strings.Builder
+		for _, f := range said.fragments {
+			joined.WriteString(f.text)
+		}
+		text := strings.TrimSpace(joined.String())
 		if text == "" {
 			continue
 		}
+		status := said.status
+		held := status == storage.VoiceDeliveryHeld
 		if said.row == nil {
-			said.row = &loopRow{}
+			said.row = &loopRow{announceTalk: ex.talk, announceSpeech: said.speech,
+				originExchange: ex.n, originFrom: ex.heardFrom, originTo: ex.heardTo}
 			from, to := ex.heardFrom, ex.heardTo
-			status := ""
-			if said.uncertain {
-				status = storage.VoiceDeliveryUnknown
-			}
-			l.rowLocked(ex, &storage.VoiceItem{Kind: "said", At: said.at, Text: text, HeardFrom: &from, HeardTo: &to, Held: said.held, Status: status}, said.row)
+			l.rowLocked(ex, &storage.VoiceItem{Kind: "said", At: said.at, Text: text, HeardFrom: &from, HeardTo: &to, Held: held, Status: status}, said.row)
 		} else if rec := l.cfg.Recorder; rec != nil {
-			row := said.row
-			sessionID := ex.sessionID
+			row, sessionID, old, tk := said.row, ex.sessionID, said.publishedStatus, ex.talk
+			exchange, from, to, speech := ex.n, ex.heardFrom, ex.heardTo, said.speech
+			fragments := said.fragments
 			l.effects.push(func() {
-				if row.id != 0 {
-					if err := rec.SetVoiceItemText(row.id, text); err != nil {
+				if row.id == 0 {
+					return
+				}
+				if old == storage.VoiceDeliveryPending && status != storage.VoiceDeliveryPending {
+					// A write that fails is tried once more: a row left pending
+					// reads "not confirmed heard yet" forever, and no later
+					// decision reaches it once the conversation is gone.
+					var err error
+					for range 2 {
+						l.heldMu.Lock()
+						active := held && l.sessionNow() == sessionID
+						var changed bool
+						changed, err = rec.SetVoiceDelivery(row.id, text, status, active, exchange, from, to)
+						if err == nil && changed && active {
+							l.announceSaid(tk, sessionID, speech)
+						}
+						l.heldMu.Unlock()
+						if err == nil || errors.Is(err, storage.ErrVoiceItemErased) {
+							break
+						}
+						l.logf("voice: decide speech delivery: %v", err)
+					}
+					if err != nil {
+						// Erased, or still failing: unknown at the row's own
+						// exchange and span.
+						_, fallbackErr := rec.SetVoiceDelivery(row.id, text, storage.VoiceDeliveryUnknown, false,
+							row.originExchange, row.originFrom, row.originTo)
+						// A row an erasure removed at its own span is gone,
+						// not lost.
+						if fallbackErr != nil && !errors.Is(fallbackErr, storage.ErrVoiceItemErased) {
+							l.logf("voice: mark undecided delivery unknown: %v", fallbackErr)
+							l.lostDelivery(tk)
+						}
+						l.mu.Lock()
+						for _, fragment := range fragments {
+							fragment.outcome = OutcomeUnknown
+							l.own = slices.DeleteFunc(l.own, func(words ownWords) bool { return words.speech == fragment.ownID })
+						}
+						l.unlock()
+						if errors.Is(err, storage.ErrVoiceItemErased) {
+							l.SegmentsDeleted(sessionID)
+						}
+					}
+				} else {
+					// Tried once more, as an insert and a decision are. A row an
+					// erasure removed takes no update, with no error.
+					var err error
+					for range 2 {
+						if err = rec.SetVoiceItemText(row.id, text); err == nil {
+							break
+						}
 						l.logf("voice: record a said row's transcript: %v", err)
-						return
 					}
-					if notify := l.cfg.Notify; notify != nil {
-						notify(EventRecordUpdated, sessionID)
+					if err != nil {
+						l.lostDelivery(tk)
 					}
+				}
+				if notify := l.cfg.Notify; notify != nil {
+					notify(EventRecordUpdated, sessionID)
 				}
 			})
 		}
+		said.publishedStatus, said.publishedText = status, text
+	}
+}
+
+// abandonSaidLocked drops ex's runs. A run whose pending row is written, or
+// queued to be, is decided unknown at that row's own exchange and span: no
+// later decision can reach it, and a row left pending reads "not confirmed
+// heard yet" forever. The row keeps the text it was written with: words that
+// came after a deletion are not recorded. A run never written stays
+// unwritten, a deleted session's rows are gone, and an update finds no row
+// that an erasure removed.
+func (l *Loop) abandonSaidLocked(ex *loopExchange) {
+	rec := l.cfg.Recorder
+	for _, said := range ex.said {
+		for _, f := range said.fragments {
+			f.row = nil
+		}
+		if rec == nil || ex.deleted || said.row == nil || said.publishedStatus != storage.VoiceDeliveryPending {
+			continue
+		}
+		text := said.publishedText
+		row, sessionID, tk := said.row, ex.sessionID, ex.talk
+		l.effects.push(func() {
+			if row.id == 0 {
+				return
+			}
+			// Tried once more, as a decision is; a row an erasure removed is
+			// gone, not lost. A row still pending leaves the record
+			// incomplete (delivery_settled).
+			var err error
+			for range 2 {
+				if _, err = rec.SetVoiceDelivery(row.id, text, storage.VoiceDeliveryUnknown, false,
+					row.originExchange, row.originFrom, row.originTo); err == nil || errors.Is(err, storage.ErrVoiceItemErased) {
+					break
+				}
+				l.logf("voice: mark an abandoned delivery unknown: %v", err)
+			}
+			if err != nil && !errors.Is(err, storage.ErrVoiceItemErased) {
+				l.lostDelivery(tk)
+			}
+			if notify := l.cfg.Notify; notify != nil {
+				notify(EventRecordUpdated, sessionID)
+			}
+		})
+	}
+	ex.said = nil
+}
+
+func (l *Loop) announceSaid(tk *talk, sessionID string, speech uint64) {
+	if tk.announced == nil {
+		tk.announced = make(map[uint64]bool)
+	}
+	if !tk.announced[speech] {
+		tk.announced[speech] = true
+		l.announceHeld(sessionID)
 	}
 }
 
@@ -1407,16 +1712,6 @@ func (tk *talk) exchangeFor(at time.Time) *loopExchange {
 	return latest
 }
 
-// heldSpeechLocked tells tk's voice, once a speech, that the room has not
-// heard what it says outside an exchange: its audio is dropped.
-func (l *Loop) heldSpeechLocked(tk *talk, speech uint64) {
-	if tk.inExchange || tk.toldHeld[speech] {
-		return
-	}
-	tk.toldHeld[speech] = true
-	l.contextLocked(tk, heldAnswerContext)
-}
-
 // contextLocked tells tk's voice text, in turn with what else it is told.
 func (l *Loop) contextLocked(tk *talk, text string) {
 	tk.ops.push(func() {
@@ -1454,6 +1749,18 @@ func (l *Loop) holdLocked(tk *talk) {
 	}
 }
 
+func (l *Loop) actHoldTimingLocked(tk *talk, before int) {
+	if (before == 0) == (tk.actHolds == 0) {
+		return
+	}
+	at := monoclock.Now()
+	if ex := tk.current(); ex != nil {
+		l.exTimingLocked(ex, "act_hold", at, "on", tk.actHolds > 0)
+	} else {
+		l.timingLocked("act_hold", tk.sessionID, at, "on", tk.actHolds > 0)
+	}
+}
+
 // hooksOf is the act runner's hooks for an exchange on tk.
 func (l *Loop) hooksOf(tk *talk) tools.ActHooks {
 	return tools.ActHooks{
@@ -1482,6 +1789,7 @@ func (l *Loop) hooksOf(tk *talk) tools.ActHooks {
 		HoldVoiceAudio: func(hold bool) {
 			l.mu.Lock()
 			defer l.unlock()
+			before := tk.actHolds
 			if hold {
 				tk.actHolds++
 				now := l.now()
@@ -1495,6 +1803,7 @@ func (l *Loop) hooksOf(tk *talk) tools.ActHooks {
 					l.actSpeech[n-1].end = l.now()
 				}
 			}
+			l.actHoldTimingLocked(tk, before)
 			if !tk.closing {
 				l.holdLocked(tk)
 			}
@@ -1502,11 +1811,13 @@ func (l *Loop) hooksOf(tk *talk) tools.ActHooks {
 		HoldCancelWindow: func(hold bool) {
 			l.mu.Lock()
 			defer l.unlock()
+			before := tk.actHolds
 			if hold {
 				tk.actHolds++
 			} else if tk.actHolds > 0 {
 				tk.actHolds--
 			}
+			l.actHoldTimingLocked(tk, before)
 			if !tk.closing {
 				l.holdLocked(tk)
 			}
@@ -1798,7 +2109,7 @@ func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
 	for _, ex := range tk.exchanges {
 		l.flushSaidLocked(ex)
 		ex.waiting = nil
-		ex.dropHeard() // no call of its exchanges can come now
+		ex.finals, ex.interim = nil, ""
 	}
 	tk.shutAudio()
 	conv := tk.conv
@@ -1823,6 +2134,14 @@ func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
 			l.logf("voice: close the voice: %v", err)
 		}
 		tk.openCancel() // after Close: a voice may tie its session to it
+		select {
+		case <-tk.eventsDone:
+		case <-time.After(loopSaveWait):
+			l.mu.Lock()
+			l.finishDeliveryLocked(tk)
+			l.unlock()
+		case <-l.ctx.Done():
+		}
 		l.mu.Lock()
 		defer l.unlock()
 		if keep {
@@ -2163,6 +2482,9 @@ func (l *Loop) settleLocked(ex *loopExchange, sessionID string) {
 	for i := range rows {
 		l.rowLocked(ex, &rows[i].item, rows[i].row)
 	}
+	if ex.ended || ex.talk != nil && ex.talk.closing {
+		l.flushSaidLocked(ex)
+	}
 	waiting := ex.waiting
 	ex.waiting = nil
 	for _, c := range waiting {
@@ -2222,27 +2544,70 @@ func (l *Loop) rowLocked(ex *loopExchange, item *storage.VoiceItem, row *loopRow
 	}
 	add := *item
 	add.SessionID, add.Exchange = ex.sessionID, ex.n
+	// A said or heard row is a delivery row, which delivery_settled covers;
+	// a call row is not.
+	tk, delivery := ex.talk, add.Kind == "said" || add.Kind == "heard"
 	l.effects.push(func() {
-		if add.Held {
-			l.heldMu.Lock()
-			defer l.heldMu.Unlock()
-			add.Held = l.sessionNow() == add.SessionID
-		}
-		id, inserted, err := rec.AddVoiceItem(add)
-		if err != nil {
-			l.logf("voice: record a %s row: %v", add.Kind, err)
+		if err := l.addRow(rec, &add, row); err != nil {
+			// A row an erasure refused is gone, not lost.
+			if delivery && !errors.Is(err, storage.ErrVoiceItemErased) {
+				l.lostDelivery(tk)
+			}
 			return
-		}
-		if row != nil {
-			row.id = id
-		}
-		if inserted && add.Held {
-			l.announceHeld(add.SessionID)
 		}
 		if notify := l.cfg.Notify; notify != nil {
 			notify(EventRecordUpdated, add.SessionID)
 		}
 	})
+}
+
+// addRow stores add, tried once more if the first insert fails for any
+// reason but an erasure of its span, sets row's id and announces a held row
+// once stored. It returns the last insert's error. Only the effects queue
+// calls it.
+func (l *Loop) addRow(rec Recorder, add *storage.VoiceItem, row *loopRow) error {
+	if add.Held {
+		l.heldMu.Lock()
+		defer l.heldMu.Unlock()
+		add.Held = l.sessionNow() == add.SessionID
+	}
+	var (
+		id       int64
+		inserted bool
+		err      error
+	)
+	for range 2 {
+		if id, inserted, err = rec.AddVoiceItem(*add); err == nil || errors.Is(err, storage.ErrVoiceItemErased) {
+			break
+		}
+		l.logf("voice: record a %s row: %v", add.Kind, err)
+	}
+	if err != nil {
+		return err
+	}
+	if row != nil {
+		row.id = id
+	}
+	if inserted && add.Held {
+		if add.Kind == "said" && row != nil && row.announceTalk != nil {
+			l.announceSaid(row.announceTalk, add.SessionID, row.announceSpeech)
+		} else if add.Kind != "said" {
+			l.announceHeld(add.SessionID)
+		}
+	}
+	return nil
+}
+
+// lostDelivery counts a delivery write of tk that could not be stored: its
+// delivery_settled says complete false. Only the effects queue calls it,
+// holding no other lock.
+func (l *Loop) lostDelivery(tk *talk) {
+	if tk == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.unlock()
+	tk.lostDeliveries++
 }
 
 // setRowLocked sets the status of c's row.
@@ -2256,6 +2621,8 @@ func (l *Loop) setRowLocked(c *loopCall, status string) {
 		if row.id == 0 {
 			return
 		}
+		// A call's status is no delivery write: delivery_settled does not
+		// cover it, and it can be queued after that line.
 		if err := rec.SetVoiceItem(row.id, &storage.VoiceItemUpdate{Status: status}); err != nil {
 			l.logf("voice: record a call's status: %v", err)
 			return
@@ -2585,7 +2952,11 @@ func (q *loopQueue) run() {
 			<-q.wake
 			q.mu.Lock()
 		}
+		// Clear the slot: the backing array outlives the slice's start, and
+		// an effect it kept would keep what it captured (a talk, an exchange)
+		// reachable after it ran.
 		f := q.fs[0]
+		q.fs[0] = nil
 		q.fs = q.fs[1:]
 		q.mu.Unlock()
 		f()
