@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -60,9 +61,18 @@ type thinkSettings struct {
 	Functions []functionEntry `json:"functions"`
 }
 
+// thinkProvider is one think entry's model. ReasoningMode is "none" for an
+// OpenAI model of gpt-5 or later (thinkEntry): OpenAI refuses function tools
+// with such a model's default reasoning effort ("Function tools with
+// reasoning_effort are not supported … set reasoning_effort to 'none'"), and
+// Deepgram forwards reasoning_mode as that effort. Deepgram documents low,
+// medium and high only; it takes none today, which the live check of each
+// think model alone keeps watch on (TestLiveEveryRoleReachesItsProvider).
+// OpenAI refuses the field for gpt-4.x, and Deepgram refuses it on google.
 type thinkProvider struct {
-	Type  string `json:"type"`
-	Model string `json:"model"`
+	Type          string `json:"type"`
+	Model         string `json:"model"`
+	ReasoningMode string `json:"reasoning_mode,omitempty"`
 }
 
 // functionEntry is one client-side function: it has no endpoint, so
@@ -107,7 +117,7 @@ func (a *Agent) settings(s *voice.Start) settings {
 	}
 	think := make([]thinkSettings, len(a.think))
 	for i, m := range a.think {
-		think[i] = thinkSettings{Provider: thinkProvider{Type: m.provider, Model: m.model}, Prompt: prompt, Functions: functions}
+		think[i] = thinkEntry(m, prompt, functions)
 	}
 	return settings{
 		Type:      "Settings",
@@ -125,6 +135,74 @@ func (a *Agent) settings(s *voice.Start) settings {
 			Context: contextSettings{Messages: messages},
 		},
 	}
+}
+
+// thinkEntry is model m's think entry, as its provider takes it. An OpenAI
+// model of gpt-5 or later runs with reasoning_mode none (thinkProvider).
+// Gemini refuses additionalProperties in a function's parameters ("Unknown
+// name \"additionalProperties\" … Cannot find field"), so a google entry
+// declares the functions with it taken out, from a copy: tools' schemas, which
+// GPT-Live declares as they are, do not change. Every other entry declares
+// tools' parameters byte for byte.
+func thinkEntry(m thinkModel, prompt string, functions []functionEntry) thinkSettings {
+	t := thinkSettings{Provider: thinkProvider{Type: m.provider, Model: m.model}, Prompt: prompt, Functions: functions}
+	switch {
+	case m.provider == "google":
+		t.Functions = make([]functionEntry, len(functions))
+		for i, f := range functions {
+			f.Parameters = withoutAdditionalProperties(f.Parameters)
+			t.Functions[i] = f
+		}
+	case m.provider == "open_ai" && gpt5OrLater(m.model):
+		t.Provider.ReasoningMode = "none"
+	}
+	return t
+}
+
+// withoutAdditionalProperties is schema with every additionalProperties key
+// taken out, at any depth. A schema that is not JSON is kept as it is: the
+// provider refuses it either way.
+func withoutAdditionalProperties(schema json.RawMessage) json.RawMessage {
+	var v any
+	if json.Unmarshal(schema, &v) != nil {
+		return schema
+	}
+	var strip func(any)
+	strip = func(v any) {
+		switch x := v.(type) {
+		case map[string]any:
+			delete(x, "additionalProperties")
+			for _, e := range x {
+				strip(e)
+			}
+		case []any:
+			for _, e := range x {
+				strip(e)
+			}
+		}
+	}
+	strip(v)
+	out, err := json.Marshal(v)
+	if err != nil {
+		return schema
+	}
+	return out
+}
+
+// gpt5OrLater reports whether model is an OpenAI GPT model of gpt-5 or later
+// (gpt-5.6-luna, gpt-6-luna, gpt-5.4-mini), the ones that take reasoning_mode
+// none; gpt-4.1-mini and gpt-4o are not.
+func gpt5OrLater(model string) bool {
+	rest, ok := strings.CutPrefix(model, "gpt-")
+	if !ok {
+		return false
+	}
+	major := rest
+	if i := strings.IndexFunc(rest, func(r rune) bool { return r < '0' || r > '9' }); i >= 0 {
+		major = rest[:i]
+	}
+	n, err := strconv.Atoi(major)
+	return err == nil && n >= 5
 }
 
 // context is how many characters of prompt and History the Settings give

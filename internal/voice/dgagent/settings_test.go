@@ -2,6 +2,7 @@ package dgagent
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -55,7 +56,10 @@ func declares(think *dgagenttest.Think, f *tools.Function) error {
 
 // TestSettingsDeclareTheFunctionsOfR6 fails if a think provider does not
 // declare each function of the set as a client-side function, with its
-// description and parameters, or declares one the set has not.
+// description and parameters, or declares one the set has not. The google
+// entry declares the parameters without additionalProperties, which Gemini
+// refuses (TestEachThinkEntryFitsItsProvider); every other entry declares
+// them as tools gives them.
 func TestSettingsDeclareTheFunctionsOfR6(t *testing.T) {
 	o := open(t, s7Set...)
 	if len(o.settings.Agent.Think) == 0 {
@@ -67,8 +71,12 @@ func TestSettingsDeclareTheFunctionsOfR6(t *testing.T) {
 			t.Errorf("think %d declares %d functions, want the set's %d", i, len(think.Functions), len(s7Set))
 		}
 		for j := range s7Set {
-			if err := declares(think, &s7Set[j]); err != nil {
-				t.Errorf("think %d: %v", i, err)
+			want := s7Set[j]
+			if think.Provider.Type == "google" {
+				want.Parameters = json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}`)
+			}
+			if err := declares(think, &want); err != nil {
+				t.Errorf("think %d (%s): %v", i, think.Provider.Type, err)
 			}
 		}
 	}
@@ -78,6 +86,136 @@ func TestSettingsDeclareTheFunctionsOfR6(t *testing.T) {
 			t.Fatalf("the check passed a function the Settings lack: %v", err)
 		}
 	})
+	t.Run("control: parameters that differ", func(t *testing.T) {
+		changed := s7Set[0]
+		changed.Parameters = json.RawMessage(`{"type":"object","properties":{}}`)
+		if err := declares(&o.settings.Agent.Think[0], &changed); err == nil {
+			t.Fatal("the check passed parameters the Settings do not declare")
+		}
+	})
+}
+
+// nestedSchema is a function's parameters with additionalProperties at three
+// depths: the top, a property's object, and an array's items.
+var nestedSchema = json.RawMessage(`{"type":"object","properties":{"filter":{"type":"object","properties":{"key":{"type":"string"}},"additionalProperties":false},"tags":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"}},"additionalProperties":false}}},"additionalProperties":false}`)
+
+// additionalProperties counts the additionalProperties keys in schema, at any
+// depth; -1 when schema is not JSON.
+func additionalProperties(schema json.RawMessage) int {
+	var v any
+	if json.Unmarshal(schema, &v) != nil {
+		return -1
+	}
+	n := 0
+	var walk func(any)
+	walk = func(v any) {
+		switch x := v.(type) {
+		case map[string]any:
+			if _, ok := x["additionalProperties"]; ok {
+				n++
+			}
+			for _, e := range x {
+				walk(e)
+			}
+		case []any:
+			for _, e := range x {
+				walk(e)
+			}
+		}
+	}
+	walk(v)
+	return n
+}
+
+// TestEachThinkEntryFitsItsProvider fails if a think entry carries what its
+// provider refuses, as Deepgram's Warnings gave it from the Pi on 2026-12-17
+// (infra1027-reports voice-debug/s2-3-live RESULTS-think.md): an OpenAI model
+// of gpt-5 or later without reasoning_mode none ("Function tools with
+// reasoning_effort are not supported … set reasoning_effort to 'none'"); a
+// reasoning_mode on gpt-4.x ("Unrecognized request argument supplied:
+// reasoning_effort") or on google (Deepgram's UNPARSABLE_CLIENT_MESSAGE); or
+// an additionalProperties at any depth of a google entry's functions ("Unknown
+// name \"additionalProperties\""). It fails too if the open_ai entry loses an
+// additionalProperties tools gave it, or tools' own schemas change: GPT-Live
+// declares them as they are.
+func TestEachThinkEntryFitsItsProvider(t *testing.T) {
+	for _, c := range []struct {
+		model string
+		want  []string // provider/model of each entry, then its reasoning_mode after "@"
+	}{
+		{"", []string{"open_ai/gpt-5.6-luna@none", "google/gemini-3.5-flash@"}},
+		{"open_ai/gpt-6-luna", []string{"open_ai/gpt-6-luna@none", "google/gemini-3.5-flash@"}},
+		{"open_ai/gpt-5.4-mini", []string{"open_ai/gpt-5.4-mini@none", "google/gemini-3.5-flash@"}},
+		{"open_ai/gpt-4.1-mini", []string{"open_ai/gpt-4.1-mini@", "google/gemini-3.5-flash@"}},
+		{"google/gemini-3.5-flash", []string{"google/gemini-3.5-flash@"}},
+		{"anthropic/claude-sonnet-4-5", []string{"anthropic/claude-sonnet-4-5@", "google/gemini-3.5-flash@"}},
+	} {
+		t.Run(cmp.Or(c.model, "default"), func(t *testing.T) {
+			nested := tools.Function{Name: "nested", Description: "A nested schema", Parameters: slices.Clone(nestedSchema)}
+			functions := slices.Concat(s7Set, []tools.Function{nested})
+			before := make([]string, len(functions))
+			for i := range functions {
+				before[i] = string(functions[i].Parameters)
+			}
+			o := openWith(t, Config{ThinkModel: c.model}, voice.Start{SessionID: "sess-1", Functions: functions})
+			var got []string
+			for _, think := range o.settings.Agent.Think {
+				mode := ""
+				if think.Provider.ReasoningMode != nil {
+					mode = *think.Provider.ReasoningMode
+					if mode == "" {
+						t.Errorf("%s/%s carries an empty reasoning_mode", think.Provider.Type, think.Provider.Model)
+					}
+				}
+				got = append(got, think.Provider.Type+"/"+think.Provider.Model+"@"+mode)
+				for _, f := range think.Functions {
+					n, src := additionalProperties(f.Parameters), additionalProperties(functionParameters(functions, f.Name))
+					switch {
+					case think.Provider.Type == "google" && n != 0:
+						t.Errorf("google's %s carries additionalProperties %d times: %s", f.Name, n, f.Parameters)
+					case think.Provider.Type != "google" && n != src:
+						t.Errorf("%s's %s carries additionalProperties %d times, tools %d: %s", think.Provider.Type, f.Name, n, src, f.Parameters)
+					}
+				}
+			}
+			if !slices.Equal(got, c.want) {
+				t.Errorf("think entries %q, want %q", got, c.want)
+			}
+			for i := range functions {
+				if string(functions[i].Parameters) != before[i] {
+					t.Errorf("tools' %s changed: %s, was %s", functions[i].Name, functions[i].Parameters, before[i])
+				}
+			}
+		})
+	}
+	t.Run("control: the walk counts every depth", func(t *testing.T) {
+		if n := additionalProperties(nestedSchema); n != 3 {
+			t.Fatalf("the walk counts %d additionalProperties in the nested schema, want 3", n)
+		}
+	})
+}
+
+// functionParameters is the parameters of the function named name.
+func functionParameters(functions []tools.Function, name string) json.RawMessage {
+	for i := range functions {
+		if functions[i].Name == name {
+			return functions[i].Parameters
+		}
+	}
+	return nil
+}
+
+// TestGPT5OrLater fails if a model is taken for one of gpt-5 or later that is
+// not, or the reverse.
+func TestGPT5OrLater(t *testing.T) {
+	for model, want := range map[string]bool{
+		"gpt-5.6-luna": true, "gpt-6-luna": true, "gpt-5.4-mini": true, "gpt-5": true, "gpt-10-x": true, "gpt-5.6-terra": true,
+		"gpt-4.1-mini": false, "gpt-4o": false, "gpt-4": false, "gpt-": false, "gpt-x5": false, "o3-mini": false, "gemini-3.5-flash": false,
+	} {
+		if got := gpt5OrLater(model); got != want {
+			t.Errorf("gpt5OrLater(%q) = %v, want %v", model, got, want)
+		}
+	}
 }
 
 // r16Deferred is R16's list of the functions that write or send, written

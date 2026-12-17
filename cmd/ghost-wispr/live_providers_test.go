@@ -34,10 +34,12 @@ const liveSentence = "The meeting chose the blue design."
 // and the speak API's clip for tts.model and for each model
 // GHOST_WISPR_LIVE_TTS_MODELS adds (provider/model, comma-separated), a batch
 // transcription and a live transcription of the first clip, which must each
-// hear its words, and sessions of voices B and C, which must open. Live
-// transcription and voice C are skipped only when their provider is not
-// configured; voice B is skipped when voice.gptlive.model's provider does
-// not sign in.
+// hear its words, and sessions of voices B and C, which must open. Each think
+// model voice C's Settings carry must, alone and with the unit's function
+// set, answer a typed question and call wispr_state for another
+// (liveThinkModels). Live transcription and voice C are skipped only when
+// their provider is not configured; voice B is skipped when
+// voice.gptlive.model's provider does not sign in.
 // It runs only when GHOST_WISPR_LIVE_PROVIDERS=1:
 //
 //	GHOST_WISPR_LIVE_PROVIDERS=1 GHOST_WISPR_LIVE_CONFIG=ghost-wispr.yaml go test -run TestLiveEveryRole -v ./cmd/ghost-wispr
@@ -264,6 +266,7 @@ func TestLiveEveryRoleReachesItsProvider(t *testing.T) {
 			t.Fatal(err)
 		}
 		openLiveSession(ctx, t, "voice C on "+cfg.Voice.DGAgent.Provider, v)
+		liveThinkModels(ctx, t, &cfg)
 	})
 
 	t.Run("voice B", func(t *testing.T) {
