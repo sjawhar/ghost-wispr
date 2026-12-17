@@ -1885,6 +1885,24 @@ provider with its key.
    ended: websocket: close 1006 (abnormal closure))") and how many questions each asked
    (`asked`). A session that answered no question stops the run early, UNKNOWN, as the recorder
    leaving pause does, during a session or the transcription; Ctrl-C stops it too.
+
+   With `-product` each session opens as the unit's voice opens GPT-Live, from the unit's own
+   code, so that the run measures the stream a product session gets (the meeting voice's answers
+   of 2026-12-17 sent their text seconds ahead of their audio, where the D23 runs' did not):
+   it declares the functions the unit's config gives (Dispatch, Envoy), with the backend's
+   instructions for them; its seed holds the conversation the run's earlier sessions saved and
+   the room's words of the last two minutes of questions, as Deepgram hears each question, the
+   one about to play included; and it is told at its open and at each wake that earlier results
+   are held. An answer that no back question follows ends its exchange once it has had 10 s with
+   no loud frame: the session's audio is held, its input muted and the room's audio stops, as the
+   unit's exchange ends. The next question unmutes it and tells it again. Every function call is
+   refused, and nothing is read from or written to Dispatch, Envoy or the record. `product.json`
+   keeps the functions declared, and the report's `sessions:` line says how the run opened its
+   sessions. Either way, the report gives each answer's pacing (`pacing NN-<kind>.wav`): when its
+   text and its loud audio came, how long its text took to arrive over how long its audio is, how
+   much loud audio came after its last text, the largest gap from the latest text to a loud
+   frame's end, which G-b's guard tests, and how many of its measured words G-b made unknown;
+   and each kind's (`pacing <kind>`).
 3. Score a kept run again, with the same `systemd-run` line and this command in place of the
    last line:
 

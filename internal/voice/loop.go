@@ -84,9 +84,10 @@ type Tools interface {
 const (
 	// loopNoWordWait ends an exchange whose wake no word followed.
 	loopNoWordWait = 4 * time.Second
-	// loopQuietWait ends an exchange once it passed with no room speech
-	// after the voice's last word.
-	loopQuietWait = 10 * time.Second
+	// ExchangeQuietWait ends an exchange once it passed with no room speech
+	// after the voice's last word: its input then mutes, its voice's audio is
+	// held. ghost-wispr measure gptlive-timeline -product ends its exchanges so.
+	ExchangeQuietWait = 10 * time.Second
 	// loopIdleClose closes a kept session muted this long with nothing
 	// pending or playing.
 	loopIdleClose = 2 * time.Minute
@@ -115,14 +116,17 @@ const (
 	loopSaidSettle = 250 * time.Millisecond
 )
 
+// HeldResultsContext is what the loop tells a voice that keeps its session at each wake, and
+// at its open: ghost-wispr measure gptlive-timeline -product tells its sessions the same.
+const HeldResultsContext = "Results of earlier requests are held; say one only when someone asks for it."
+
 // What the loop tells a voice, and why it refuses a call.
 const (
-	heldAnswerContext  = "The room has not heard this answer; say it only when someone asks for it."
-	heldResultsContext = "Results of earlier requests are held; say one only when someone asks for it."
-	refusedPaused      = "paused"
-	refusedUnbound     = "the recording session never started"
-	refusedDeleted     = "its meeting was deleted"
-	refusedErased      = "words of its meeting were deleted"
+	heldAnswerContext = "The room has not heard this answer; say it only when someone asks for it."
+	refusedPaused     = "paused"
+	refusedUnbound    = "the recording session never started"
+	refusedDeleted    = "its meeting was deleted"
+	refusedErased     = "words of its meeting were deleted"
 )
 
 // A call row's status beyond the function's own (tools.Status).
@@ -1009,7 +1013,7 @@ func (l *Loop) talkForLocked(v Voice, ex *loopExchange) (tk *talk, unmuted <-cha
 				_ = tk.conv.Mute(false)
 				close(done)
 			})
-			l.contextLocked(tk, heldResultsContext)
+			l.contextLocked(tk, HeldResultsContext)
 			l.noteLocked(ex, EventExchangeStarted)
 			return tk, done
 		}
@@ -1036,7 +1040,7 @@ func (l *Loop) talkForLocked(v Voice, ex *loopExchange) (tk *talk, unmuted <-cha
 	l.talks = append(l.talks, tk)
 	start := &Start{SessionID: ex.sessionID, Audio: tk.audio, Out: l.cfg.Output}
 	if tk.keeps {
-		l.contextLocked(tk, heldResultsContext)
+		l.contextLocked(tk, HeldResultsContext)
 	}
 	l.gs.spawn(func() { l.open(v, tk, ex, start, saving) })
 	return tk, nil
@@ -1061,14 +1065,21 @@ func sameSession(tk *talk, ex *loopExchange) bool {
 }
 
 // seedLocked is a new conversation's seed in sessionID: its saved
-// conversation and the last two minutes of the room.
+// conversation and the last two minutes of the room (NewSeed).
 func (l *Loop) seedLocked(sessionID string) Seed {
-	var s Seed
+	var saved []SeedTurn
 	if sessionID != "" && sessionID == l.savedFor {
-		s.Turns = slices.Clone(l.saved)
+		saved = l.saved
 	}
-	s.Recent = l.recentLocked(l.now())
-	return s
+	return NewSeed(saved, l.recent, l.now())
+}
+
+// NewSeed is a new conversation's seed as the loop builds it: saved, the conversation its
+// recorder session saved, and the room's finals of recent that came within recentKept before
+// now. The loop adds its recorder session's held results; ghost-wispr measure gptlive-timeline
+// -product, which has none, seeds its sessions with it too.
+func NewSeed(saved []SeedTurn, recent []TurnText, now time.Time) Seed {
+	return Seed{Turns: slices.Clone(saved), Recent: recentWithin(recent, now)}
 }
 
 // open opens tk's conversation, for ex, and starts reading it. Its seed is
@@ -1906,7 +1917,7 @@ func (ex *loopExchange) deadline() time.Time {
 	if ex.voiceLast.After(last) {
 		last = ex.voiceLast
 	}
-	return last.Add(loopQuietWait)
+	return last.Add(ExchangeQuietWait)
 }
 
 // quietWaited ends ex once its quiet ran out, unless an act of the function
@@ -2172,7 +2183,7 @@ func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
 				break
 			}
 			ctx, cancel := context.WithTimeout(refuseCtx, loopRefuseWait)
-			_ = conv.Answer(ctx, id, refusal(how.refusal))
+			_ = conv.Answer(ctx, id, Refusal(how.refusal))
 			cancel()
 		}
 		finish()
@@ -2232,12 +2243,20 @@ func (l *Loop) saveLocked(tk *talk, saved []SeedTurn) {
 	if l.savedFor != tk.sessionID {
 		l.saved, l.savedFor = nil, tk.sessionID
 	}
-	for _, t := range saved {
-		if !slices.ContainsFunc(l.saved, func(s SeedTurn) bool { return s.Role == t.Role && s.Text == t.Text && s.At.Equal(t.At) }) {
-			l.saved = append(l.saved, t)
+	l.saved = JoinSaved(l.saved, saved)
+}
+
+// JoinSaved is saved with the turns of more that it lacks, in the order they were said: a
+// recorder session's saved conversation, with a closing conversation's turns joined
+// (saveLocked), as ghost-wispr measure gptlive-timeline -product joins them too.
+func JoinSaved(saved, more []SeedTurn) []SeedTurn {
+	for _, t := range more {
+		if !slices.ContainsFunc(saved, func(s SeedTurn) bool { return s.Role == t.Role && s.Text == t.Text && s.At.Equal(t.At) }) {
+			saved = append(saved, t)
 		}
 	}
-	slices.SortStableFunc(l.saved, func(a, b SeedTurn) int { return a.At.Compare(b.At) })
+	slices.SortStableFunc(saved, func(a, b SeedTurn) int { return a.At.Compare(b.At) })
+	return saved
 }
 
 // --- function calls ---
@@ -2428,7 +2447,7 @@ func (l *Loop) answerRefusedLocked(c *loopCall, why string) {
 	if tk.closing {
 		return
 	}
-	id, r := c.call.ID, refusal(why)
+	id, r := c.call.ID, Refusal(why)
 	tk.ops.push(func() {
 		ctx, cancel := context.WithTimeout(l.ctx, loopVoiceWait)
 		defer cancel()
@@ -2436,8 +2455,9 @@ func (l *Loop) answerRefusedLocked(c *loopCall, why string) {
 	})
 }
 
-// refusal is a refused result, why, as the model reads it.
-func refusal(why string) tools.Result {
+// Refusal is a refused result, why, as the model reads it: what the loop answers a call it will
+// not run, and ghost-wispr measure gptlive-timeline -product every call.
+func Refusal(why string) tools.Result {
 	out, _ := json.Marshal(map[string]string{"error": why})
 	return tools.Result{Output: string(out), Status: tools.StatusRefused}
 }
@@ -2748,8 +2768,13 @@ func (l *Loop) keepRecentLocked(t *Transcript, now time.Time) {
 
 // recentLocked is the room's finals of the last recentKept.
 func (l *Loop) recentLocked(now time.Time) []TurnText {
+	return recentWithin(l.recent, now)
+}
+
+// recentWithin is the finals of recent that came within recentKept before now.
+func recentWithin(recent []TurnText, now time.Time) []TurnText {
 	var kept []TurnText
-	for _, r := range l.recent {
+	for _, r := range recent {
 		if now.Sub(r.At) < recentKept {
 			kept = append(kept, r)
 		}

@@ -433,7 +433,7 @@ func TestACallCarriesItsExchangesHeardText(t *testing.T) {
 			handed := r.clock.Now()
 			first.setPending(1)
 			first.say(t, "Let me check.")
-			r.clock.Advance(loopQuietWait + 500*time.Millisecond) // the exchange ended 0.5 s ago
+			r.clock.Advance(ExchangeQuietWait + 500*time.Millisecond) // the exchange ended 0.5 s ago
 			tr := r.result("Wispr, NEXT what is the budget?", true)
 			shift := -tr.Words[0].At.Sub(r.clock.Now().Add(-800 * time.Millisecond))
 			for i := range tr.Words {

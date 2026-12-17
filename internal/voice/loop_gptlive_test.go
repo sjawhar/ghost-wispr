@@ -557,7 +557,7 @@ func (r *liveRig) connect() *liveConn {
 }
 
 // quiet runs the clock past the quiet that ends an exchange.
-func (r *liveRig) quiet() { r.clock.Advance(voice.LoopQuietWait + 100*time.Millisecond) }
+func (r *liveRig) quiet() { r.clock.Advance(voice.ExchangeQuietWait + 100*time.Millisecond) }
 
 func (r *liveRig) closeGate() {
 	r.mu.Lock()
@@ -702,7 +702,7 @@ func TestQuietMutesInput(t *testing.T) {
 	r := newLiveRig(t, nil)
 	c := r.wake("what is happening?")
 	c.answer(t, "It is in review.")
-	r.clock.Advance(voice.LoopQuietWait - 100*time.Millisecond)
+	r.clock.Advance(voice.ExchangeQuietWait - 100*time.Millisecond)
 	c.noneOf(t, "9.9 s after GPT-Live's last word", gptlivetest.SessionMute, 100*time.Millisecond)
 	r.clock.Advance(200 * time.Millisecond)
 	c.waitFor(t, "session.input_audio.mute 10 s after GPT-Live's last word", gptlivetest.SessionMute, 1)

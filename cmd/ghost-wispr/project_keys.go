@@ -6,6 +6,9 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/config"
+	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 )
 
 // projectKeysEvery is how often the unit reads Dispatch's project keys again.
@@ -30,6 +33,22 @@ func (p *projectKeys) set(keys []string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.keys = slices.Clone(keys)
+}
+
+// unitProjectKeys starts the unit's reads of Dispatch's project keys into keys, as the unit does
+// at start-up: when the speaker is on and the unit has its Dispatch token and URL, until ctx
+// ends. ghost-wispr measure gptlive-timeline -product reads them so too, for file_issue's
+// description.
+func unitProjectKeys(ctx context.Context, cfg *config.Config, logger *slog.Logger, keys *projectKeys) {
+	if !cfg.SpeakerEnabled || cfg.DispatchToken == "" || cfg.Concierge.DispatchURL == "" {
+		return
+	}
+	client, err := dispatch.NewClient(cfg.Concierge.DispatchURL, cfg.DispatchToken, newDispatchHTTP(logger))
+	if err != nil {
+		slog.Warn("Dispatch's project keys", "error", err)
+		return
+	}
+	watchProjectKeys(ctx, client.Projects, projectKeysEvery, keys)
 }
 
 // watchProjectKeys reads the keys at once, then every every, in the
