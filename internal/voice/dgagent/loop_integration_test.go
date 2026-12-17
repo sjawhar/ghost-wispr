@@ -29,7 +29,9 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
 )
 
-const integrationWait = 5 * time.Second
+// integrationWait bounds a wait for a state the integration rig is owed; the
+// wait returns as soon as the state holds (testWait).
+const integrationWait = 60 * time.Second
 
 type integrationClock struct {
 	mu     sync.Mutex
@@ -84,14 +86,20 @@ func (c *integrationClock) advance(d time.Duration) {
 	c.mu.Unlock()
 }
 
+// integrationDevice takes each frame as fast as a 48 kHz device plays it and
+// holds none: its account (Delay) is 0, which settles a frame once the stream
+// has written the take-back history past it (#274's settlePlayed), as #274's
+// own test devices do. Without an account nothing settles until the stream
+// closes idle.
 type integrationDevice struct{}
 
 func (integrationDevice) Write(frame []int16) error {
 	time.Sleep(time.Duration(len(frame)) * time.Second / 48000)
 	return nil
 }
-func (integrationDevice) Drop() (int, error) { return 0, nil }
-func (integrationDevice) Close() error       { return nil }
+func (integrationDevice) Drop() (int, error)            { return 0, nil }
+func (integrationDevice) Close() error                  { return nil }
+func (integrationDevice) Delay() (time.Duration, error) { return 0, nil }
 
 type integrationTools struct {
 	mu       sync.Mutex
@@ -276,13 +284,18 @@ func (c *integrationConn) contextHeld(t *testing.T) int {
 func (c *integrationConn) call(id string) {
 	c.FunctionCallRequest(dgagenttest.Call{ID: id, Name: "dispatch_read", Arguments: `{}`, ClientSide: true})
 }
+
+// answer has Deepgram send a reply the room hears whole, and waits until it
+// is decided: its speech ended, and its words' Delivered came, once its
+// samples settled.
 func (c *integrationConn) answer(t *testing.T, text string) {
 	t.Helper()
-	n := c.observed.count(voice.SpeechEnded)
+	n, d := c.observed.count(voice.SpeechEnded), c.observed.count(voice.Delivered)
 	c.ConversationText("assistant", text)
 	c.Audio(integrationTone())
 	c.AgentAudioDone()
 	integrationEventually(t, "speech ended", func() bool { return c.observed.count(voice.SpeechEnded) > n })
+	integrationEventually(t, "the reply decided", func() bool { return c.observed.count(voice.Delivered) > d })
 }
 func integrationTone() []byte {
 	b := make([]byte, 4800)
@@ -622,13 +635,17 @@ func TestUnheardAnswerWordsAreHeld(t *testing.T) {
 			conn := r.wake("check the bridge")
 			conn.call("first")
 			r.call()
-			ended := conn.observed.count(voice.SpeechEnded)
+			ended, delivered := conn.observed.count(voice.SpeechEnded), conn.observed.count(voice.Delivered)
 			conn.ConversationText("assistant", "Let me check.")
 			conn.Audio(integrationTone())
 			if c.done {
 				conn.AgentAudioDone()
 			}
 			integrationEventually(t, "the first reply to end at the speaker", func() bool { return conn.observed.count(voice.SpeechEnded) > ended })
+			if c.done {
+				// The room heard it: it is decided once its samples settle.
+				integrationEventually(t, "the first reply decided", func() bool { return conn.observed.count(voice.Delivered) > delivered })
+			}
 			r.tools.result("first") <- tools.Result{Output: `{"status":"ready"}`, Status: tools.StatusOK}
 			integrationEventually(t, "the function response", func() bool { return conn.has(dgagenttest.FunctionCallResponse, "first") })
 			if c.sentence {

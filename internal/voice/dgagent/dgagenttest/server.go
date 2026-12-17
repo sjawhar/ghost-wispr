@@ -26,7 +26,10 @@ const (
 	UpdatePrompt         = "UpdatePrompt"
 	FunctionCallResponse = "FunctionCallResponse"
 
-	defaultWait = 3 * time.Second
+	// defaultWait bounds a wait for a frame or a connection a test is owed;
+	// it returns as soon as that comes, so the bound is long enough for a
+	// race build on loaded CPUs.
+	defaultWait = 60 * time.Second
 	endpoint    = "/v1/agent/converse"
 	// frameBuffer is how many client frames wait for a test to read them:
 	// a session sends 4 frames of room audio a second, and a KeepAlive.

@@ -17,9 +17,10 @@ import (
 // Sol's fifth review of PR #270 (round 5 at 62633786; probes in
 // sol-pr270r5's review_r5_*_test.go), ported as permanent tests. His overlay
 // paused the plain hold after it judged its speeches and before its own
-// Cancel; pauseCutting is that place. At 62633786 an outside Cancel in that
+// cut; pauseCutting is that place. At 62633786 an outside Cancel in that
 // window became the hold's loss: the reply was held, and its words reached
-// the next session through Seed.Held.
+// the next session through Seed.Held. The hold now holds only what the
+// Output reports its own cut (CancelPlaybacks) ended.
 
 // pausePair holds the session at pauseCutting and at pauseSettled, each the
 // first time it gets there.

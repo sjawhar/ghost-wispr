@@ -69,9 +69,13 @@ type session struct {
 	speeches []*speech    // every reply of the session, in order
 	queue    []speechItem // audio for the player, in order
 	queued   int          // bytes in queue
-	wake     chan struct{}
-	calls    map[string]*call
-	saved    []savedTurn // the seed's turns, then the session's (Saved)
+	// half is the byte of the agent's audio a message left over, half a
+	// sample, while halfSample says one waits for the next (alignLocked).
+	half       byte
+	halfSample bool
+	wake       chan struct{}
+	calls      map[string]*call
+	saved      []savedTurn // the seed's turns, then the session's (Saved)
 	// seedTurns is how many of saved are the seed's.
 	seedTurns int
 	// undecided is the fragments with no outcome yet, in order.

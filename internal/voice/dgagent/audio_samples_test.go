@@ -47,7 +47,11 @@ func (d *sampleDevice) Write(frame []int16) error {
 }
 
 func (d *sampleDevice) Drop() (int, error) { return 0, nil }
-func (d *sampleDevice) Close() error       { return nil }
+
+// Delay is the device's account: it holds nothing it took, so 0 (#274's
+// settlePlayed settles a frame once the stream wrote the history past it).
+func (d *sampleDevice) Delay() (time.Duration, error) { return 0, nil }
+func (d *sampleDevice) Close() error                  { return nil }
 
 func (d *sampleDevice) openGate() { d.unblock.Do(func() { close(d.release) }) }
 
@@ -568,6 +572,52 @@ func TestAHeldReplyStaysDroppedAfterTheHold(t *testing.T) {
 			}
 			if n != 0 {
 				t.Fatalf("%d samples of the held reply's rest played after the hold", n)
+			}
+		})
+	}
+}
+
+// TestAReplyBeginningInsideASampleKeepsItsSamplesWhole fails if audio that
+// Deepgram's stream splits inside a sample, with a call's answer between the
+// two messages so that the second begins a reply of its own, reaches the
+// device other than sample for sample: the second reply's samples shifted by
+// a byte are noise, whose values can even fall among an earlier reply's
+// (Sol's rebase review of PR #270 at a8433a44 counted 721 of a reply's 720
+// samples at the device). The control has no answer between the messages.
+func TestAReplyBeginningInsideASampleKeepsItsSamplesWhole(t *testing.T) {
+	for _, answered := range []bool{false, true} {
+		name := "control: one reply"
+		if answered {
+			name = "an answer between the halves"
+		}
+		t.Run(name, func(t *testing.T) {
+			o, d := openSampleOutput(t, false, function("dispatch_read"))
+			first := samplePattern(0x1101, OutputRate*3/100)
+			o.conn.ConversationText("assistant", "The first reply.")
+			o.conn.Audio(pcm16(first...))
+			o.conn.AgentAudioDone()
+			eventually(t, "the first reply at the device", func() bool { return countPatternSamples(d.played(), 0x1101) == len(first) })
+			o.conn.ConversationText("user", "And then?")
+			waitEvent(t, o.conv, voice.Heard)
+			split := samplePattern(0x2201, OutputRate*3/100)
+			pcm := pcm16(split...)
+			half := len(pcm)/2 | 1 // inside a sample
+			o.conn.Audio(pcm[:half])
+			if answered {
+				answerCall(t, o, "fc_split")
+			}
+			o.conn.Audio(pcm[half:])
+			o.conn.AgentAudioDone()
+			// The next reply plays after whatever was queued before it: once
+			// it is all at the device, so is the split audio.
+			o.conn.ConversationText("user", "Barrier.")
+			waitEvent(t, o.conv, voice.Heard)
+			next := samplePattern(0x3301, OutputRate*3/100)
+			sendSampleReply(o, []string{"text", "audio", "done"}, "The next reply.", next)
+			eventually(t, "the next reply at the device", func() bool { return countPatternSamples(d.played(), 0x3301) >= len(next) })
+			want := slices.Concat(first, split, next)
+			if got := d.played(); !slices.Equal(got, want) {
+				t.Fatalf("device samples differ: got %d, want %d; first mismatch at %d", len(got), len(want), firstMismatch(got, want))
 			}
 		})
 	}

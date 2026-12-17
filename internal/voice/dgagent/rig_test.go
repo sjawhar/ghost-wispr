@@ -20,17 +20,25 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
-const testWait = 3 * time.Second
+// testWait bounds a wait for something a test is owed: an event, a frame, a
+// connection. Each such wait returns the moment the thing comes; the bound
+// only says when to give up and fail, so it is long: a race build on two
+// loaded CPUs runs many times slower than a plain one (Sol's rebase review of
+// PR #270 saw 3 s waits time out there). A check that something does not
+// happen names its own, short, duration.
+const testWait = 60 * time.Second
 
-// pacedDevice takes each frame as fast as a 48 kHz device plays it.
+// pacedDevice takes each frame as fast as a 48 kHz device plays it and holds
+// none: its account (Delay) is 0, as #274's test devices give.
 type pacedDevice struct{}
 
 func (pacedDevice) Write(frame []int16) error {
 	time.Sleep(time.Duration(len(frame)) * time.Second / 48000)
 	return nil
 }
-func (pacedDevice) Drop() (int, error) { return 0, nil }
-func (pacedDevice) Close() error       { return nil }
+func (pacedDevice) Drop() (int, error)            { return 0, nil }
+func (pacedDevice) Close() error                  { return nil }
+func (pacedDevice) Delay() (time.Duration, error) { return 0, nil }
 
 // speaker is the Output the session speaks through, and every speech event
 // of its voice input.

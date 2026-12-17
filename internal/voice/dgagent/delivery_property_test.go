@@ -540,7 +540,7 @@ func runDeliveryTrace(t *testing.T, replies int, trace []step, block bool, p pat
 	if p == patternNone || m.onlyPlain && !m.act {
 		// Every reply is sealed and nothing stops its audio but a plain
 		// hold: each is decided before Close.
-		l.untilFor("every fragment decided", 10*time.Second, decided)
+		l.until("every fragment decided", decided)
 	} else {
 		// What the session can decide by itself, it decides before Close
 		// would make it unknown: the speaker plays out, and the rule

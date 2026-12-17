@@ -234,6 +234,10 @@ func (d *failingDevice) Write(frame []int16) error {
 func (*failingDevice) Drop() (int, error) { return 0, nil }
 func (*failingDevice) Close() error       { return nil }
 
+// Delay is the device's account: it holds nothing it took (#274's
+// settlePlayed).
+func (*failingDevice) Delay() (time.Duration, error) { return 0, nil }
+
 // TestReviewR4PlainHoldAfterSpeakerFailure fails if a reply whose speaker
 // write failed with none of its audio taken is anything but unknown, with or
 // without a plain hold that comes before the failure's settle watch decides;
