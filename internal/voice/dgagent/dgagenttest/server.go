@@ -55,10 +55,12 @@ type Function struct {
 }
 
 // Think is one think provider of Settings, in Deepgram's fallback order.
+// Provider.ReasoningMode is nil when the entry carries no reasoning_mode.
 type Think struct {
 	Provider struct {
-		Type  string `json:"type"`
-		Model string `json:"model"`
+		Type          string  `json:"type"`
+		Model         string  `json:"model"`
+		ReasoningMode *string `json:"reasoning_mode"`
 	} `json:"provider"`
 	Prompt    string          `json:"prompt"`
 	Functions []Function      `json:"functions"`

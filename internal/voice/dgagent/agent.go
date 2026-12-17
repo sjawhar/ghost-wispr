@@ -171,6 +171,11 @@ func (a *Agent) Open(ctx context.Context, s *voice.Start) (voice.Conversation, e
 	if s.Out == nil {
 		return nil, errors.New("dgagent: the start has no Output to speak through")
 	}
+	// Settings a think entry cannot carry are refused before any connection.
+	st, err := a.settings(s)
+	if err != nil {
+		return nil, err
+	}
 	opening, cancel := context.WithTimeout(ctx, handshakeTimeout)
 	defer cancel()
 	header := http.Header{}
@@ -195,7 +200,7 @@ func (a *Agent) Open(ctx context.Context, s *voice.Start) (voice.Conversation, e
 	}
 	// A read blocked on the handshake returns when opening ends.
 	stop := context.AfterFunc(opening, func() { _ = conn.Close() })
-	used, err := a.handshake(conn, s)
+	used, err := a.handshake(conn, &st)
 	if fired := !stop(); fired || err != nil {
 		_ = conn.Close()
 		if fired {
@@ -207,16 +212,15 @@ func (a *Agent) Open(ctx context.Context, s *voice.Start) (voice.Conversation, e
 	return start(ctx, &a.cfg, conn, s, used), nil
 }
 
-// handshake waits for Welcome, sends Settings and waits for SettingsApplied,
-// the order the docs require (/docs/voice-agent-message-flow), and returns
-// how many characters of prompt and History the Settings gave Deepgram. The
+// handshake waits for Welcome, sends st and waits for SettingsApplied, the
+// order the docs require (/docs/voice-agent-message-flow), and returns how
+// many characters of prompt and History the Settings gave Deepgram. The
 // Settings hold the room's words and are never logged.
-func (a *Agent) handshake(conn *websocket.Conn, s *voice.Start) (int, error) {
+func (a *Agent) handshake(conn *websocket.Conn, st *settings) (int, error) {
 	if err := await(conn, "Welcome"); err != nil {
 		return 0, err
 	}
-	st := a.settings(s)
-	data, err := json.Marshal(&st)
+	data, err := json.Marshal(st)
 	if err != nil {
 		return 0, err
 	}

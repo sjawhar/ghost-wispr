@@ -1,9 +1,14 @@
 package dgagent
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -60,9 +65,18 @@ type thinkSettings struct {
 	Functions []functionEntry `json:"functions"`
 }
 
+// thinkProvider is one think entry's model. ReasoningMode is "none" for an
+// OpenAI model of gpt-5 or later (thinkEntry): OpenAI refuses function tools
+// with such a model's default reasoning effort ("Function tools with
+// reasoning_effort are not supported … set reasoning_effort to 'none'"), and
+// Deepgram forwards reasoning_mode as that effort. Deepgram documents low,
+// medium and high only; it takes none today, which the live check of each
+// think model alone keeps watch on (TestLiveEveryRoleReachesItsProvider).
+// OpenAI refuses the field for gpt-4.x, and Deepgram refuses it on google.
 type thinkProvider struct {
-	Type  string `json:"type"`
-	Model string `json:"model"`
+	Type          string `json:"type"`
+	Model         string `json:"model"`
+	ReasoningMode string `json:"reasoning_mode,omitempty"`
 }
 
 // functionEntry is one client-side function: it has no endpoint, so
@@ -94,7 +108,9 @@ type contextSettings struct {
 // noParameters is the schema of a function that takes none.
 var noParameters = json.RawMessage(`{"type":"object","properties":{}}`)
 
-func (a *Agent) settings(s *voice.Start) settings {
+// settings is s's Settings, or an error when a function's parameters hold
+// what a think entry cannot carry (thinkEntry).
+func (a *Agent) settings(s *voice.Start) (settings, error) {
 	prompt, messages := seeded(s)
 	functions := make([]functionEntry, len(s.Functions))
 	for i := range s.Functions {
@@ -107,7 +123,10 @@ func (a *Agent) settings(s *voice.Start) settings {
 	}
 	think := make([]thinkSettings, len(a.think))
 	for i, m := range a.think {
-		think[i] = thinkSettings{Provider: thinkProvider{Type: m.provider, Model: m.model}, Prompt: prompt, Functions: functions}
+		var err error
+		if think[i], err = thinkEntry(m, prompt, functions); err != nil {
+			return settings{}, err
+		}
 	}
 	return settings{
 		Type:      "Settings",
@@ -124,7 +143,120 @@ func (a *Agent) settings(s *voice.Start) settings {
 			Speak:   speakSettings{Provider: speakProvider{Type: "deepgram", Version: "v1", Model: a.cfg.SpeakModel}},
 			Context: contextSettings{Messages: messages},
 		},
+	}, nil
+}
+
+// thinkEntry is model m's think entry, as its provider takes it. An OpenAI
+// model of gpt-5 or later runs with reasoning_mode none (thinkProvider).
+// Gemini refuses additionalProperties in a function's parameters ("Unknown
+// name \"additionalProperties\" … Cannot find field"), so a google entry
+// declares the functions with it taken out (geminiSchema), from a copy: tools'
+// schemas, which GPT-Live declares as they are, do not change. A schema the
+// google entry cannot carry is an error, and no Settings are sent. Every
+// other entry declares tools' parameters byte for byte.
+func thinkEntry(m thinkModel, prompt string, functions []functionEntry) (thinkSettings, error) {
+	t := thinkSettings{Provider: thinkProvider{Type: m.provider, Model: m.model}, Prompt: prompt, Functions: functions}
+	switch {
+	case m.provider == "google":
+		t.Functions = make([]functionEntry, len(functions))
+		for i, f := range functions {
+			params, err := geminiSchema(f.Parameters)
+			if err != nil {
+				return thinkSettings{}, fmt.Errorf("dgagent: %s's parameters for %s/%s: %w", f.Name, m.provider, m.model, err)
+			}
+			f.Parameters = params
+			t.Functions[i] = f
+		}
+	case m.provider == "open_ai" && gpt5OrLater(m.model):
+		t.Provider.ReasoningMode = "none"
 	}
+	return t, nil
+}
+
+// geminiKeywords is the closed set of JSON Schema keywords the unit's
+// functions use (internal/voice/tools), the only ones a google entry carries.
+// properties maps parameter names to schemas; additionalProperties, which
+// Gemini refuses, is taken out; type, description, required and minimum hold
+// data. A function whose parameters use any other keyword makes the Settings
+// an error (geminiSchema). The set is closed, not a general JSON Schema walk:
+// each round of review of a general walk found a keyword it misread (PR #300).
+var geminiKeywords = []string{"type", "description", "properties", "required", "additionalProperties", "minimum"}
+
+// GeminiKeywords is the closed set of JSON Schema keywords a google think
+// entry carries: a check that the unit's functions stay inside it
+// (cmd/ghost-wispr, TestTheUnitsFunctionsUseGeminisKeywords) reads it.
+func GeminiKeywords() []string { return slices.Clone(geminiKeywords) }
+
+// geminiSchema is schema as a google entry declares it: additionalProperties
+// taken out of it and out of each property's schema, at any depth of
+// properties; a property named additionalProperties is a parameter like any
+// other, and the data keywords' values stay as they are. Numbers are decoded
+// as json.Number, so each re-encodes byte for byte: through float64 a minimum
+// of 9007199254740993 came back 9007199254740992 (Sol's review of PR #300 at
+// 3d088c26). It fails on a schema that is not one JSON object, a property
+// that is not, or a keyword outside geminiKeywords: the walk knows no other,
+// so nothing it cannot read is sent.
+func geminiSchema(schema json.RawMessage) (json.RawMessage, error) {
+	d := json.NewDecoder(bytes.NewReader(schema))
+	d.UseNumber()
+	var v map[string]any
+	if err := d.Decode(&v); err != nil {
+		return nil, fmt.Errorf("not a JSON object: %w", err)
+	}
+	// Only whitespace may follow the object. More is no end-of-input check:
+	// it reads a trailing ] or } as the end of an enclosing value and says
+	// nothing follows (Sol's review of PR #300 at 63741386).
+	if _, err := d.Token(); !errors.Is(err, io.EOF) {
+		return nil, errors.New("not one JSON object: more follows it")
+	}
+	if err := stripSchema(v, "the schema"); err != nil {
+		return nil, err
+	}
+	return json.Marshal(v)
+}
+
+// stripSchema takes additionalProperties out of schema and out of each of its
+// properties' schemas. at names schema in an error.
+func stripSchema(schema map[string]any, at string) error {
+	delete(schema, "additionalProperties")
+	for _, keyword := range slices.Sorted(maps.Keys(schema)) {
+		if !slices.Contains(geminiKeywords, keyword) {
+			return fmt.Errorf("%s uses keyword %q, outside the set a google think entry carries (%s)", at, keyword, strings.Join(geminiKeywords, ", "))
+		}
+		if keyword != "properties" {
+			continue
+		}
+		properties, ok := schema[keyword].(map[string]any)
+		if !ok {
+			return fmt.Errorf("%s's properties is not an object", at)
+		}
+		for _, name := range slices.Sorted(maps.Keys(properties)) {
+			property, ok := properties[name].(map[string]any)
+			if !ok {
+				return fmt.Errorf("%s's property %q is not a schema object", at, name)
+			}
+			if err := stripSchema(property, fmt.Sprintf("property %q", name)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// gpt5OrLater reports whether model is an OpenAI GPT model of gpt-5 or later
+// (gpt-5.6-luna, gpt-6-luna, gpt-5.4-mini), the ones that take reasoning_mode
+// none; gpt-4.1-mini and gpt-4o are not.
+func gpt5OrLater(model string) bool {
+	rest, ok := strings.CutPrefix(model, "gpt-")
+	if !ok {
+		return false
+	}
+	major := rest
+	if i := strings.IndexFunc(rest, func(r rune) bool { return r < '0' || r > '9' }); i >= 0 {
+		major = rest[:i]
+	}
+	n, err := strconv.Atoi(major)
+	return err == nil && n >= 5
 }
 
 // context is how many characters of prompt and History the Settings give
