@@ -78,9 +78,12 @@ func TestTheWideClipReachesToTheRetainedMatchesBeside(t *testing.T) {
 // window. Sol's rows on PR #294, round 3 (homophones, a clipped word in another spelling, an
 // ordinal, a year) each hear the word in another form: they stay outside.
 func TestARelistenTakesAWordOutOnlyWhenItHearsTheWordOnceInsideItsWindow(t *testing.T) {
-	// The window is 0.2 to 0.4 s; the word's audio 0.1 to 0.3 s, outside; the wide clip 0 to 1 s.
+	// The window is 0.2 to 0.4 s; the word's audio 0.1 to 0.3 s, outside; the wide clip 0 to 1 s,
+	// of a 2 s stream with no zero sample.
 	window := gptlive.Span{Start: timelineRate / 5, End: 2 * timelineRate / 5}
 	inside := []deepgramWord{{Word: "hum", Start: 0.1, End: 0.15}, {Word: "together", Start: 0.22, End: 0.38}}
+	pcm := bytes.Repeat([]byte{1}, 4*timelineRate)
+	sound := timelineSoundFrames([]timelineDelta{timelineDeltaOf(0, pcm)})
 	for _, tc := range []struct {
 		name    string
 		target  string
@@ -113,8 +116,7 @@ func TestARelistenTakesAWordOutOnlyWhenItHearsTheWordOnceInsideItsWindow(t *test
 			windowed: true, window: window,
 			audioStart: timelineRate / 10, audioEnd: 3 * timelineRate / 10,
 		}}
-		sound := []timelineSpan{{0, 2 * timelineRate}}
-		if err := relistenOutside(t.Context(), tr, insertAnswer(t, tc.heard), scored, bytes.NewReader(make([]byte, 4*timelineRate)), sound); err != nil {
+		if err := relistenOutside(t.Context(), tr, insertAnswer(t, tc.heard), scored, bytes.NewReader(pcm), sound); err != nil {
 			t.Fatal(err)
 		}
 		s := &scored[0]
@@ -127,7 +129,7 @@ func TestARelistenTakesAWordOutOnlyWhenItHearsTheWordOnceInsideItsWindow(t *test
 	scored := []timelineScored{{word: timelineWord{text: "together", omitted: []string{"hum"}, wide: [2]int64{0, timelineRate}}, windowed: true, window: window, audioStart: timelineRate / 10, audioEnd: 3 * timelineRate / 10}}
 	refusing := newFakeListen(t)
 	refusing.refuse = 500
-	if err := relistenOutside(t.Context(), tr, refusing.client(), scored, bytes.NewReader(make([]byte, 4*timelineRate)), []timelineSpan{{0, 2 * timelineRate}}); err != nil {
+	if err := relistenOutside(t.Context(), tr, refusing.client(), scored, bytes.NewReader(pcm), sound); err != nil {
 		t.Fatal(err)
 	}
 	if s := &scored[0]; !s.outside() || s.relisten == nil || s.relisten.Error == "" {

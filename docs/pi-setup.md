@@ -1951,8 +1951,11 @@ provider with its key.
    Second, Deepgram, given a wide clip alone (its span for the word widened by 1.5 s on each side,
    short of the retained matches beside it), hears the word itself there, its normalised text the
    same, exactly once, and that audio, moved back to the stream and less its silent ends, lies
-   inside the word's window. Any other hearing (not at all, twice, a homophone, a clipped,
-   numeral or contracted form) leaves the word outside, and it FAILs. The re-listen, its clip,
+   inside the word's window and more than one 20 ms frame from the clip's start and end. A frame
+   the clip cuts keeps its part inside the clip, when that part holds sound: the clip's edges need
+   not fall on frames. Nearer the edge, the clip cannot show whether the word's audio goes on
+   past it. Any other hearing (not at all, twice, a homophone, a clipped, numeral or contracted
+   form) leaves the word outside, and it FAILs. The re-listen, its clip,
    Deepgram's words there with their times, and the word re-timed are in the word's
    `windows.jsonl` line and the report; Deepgram's answer is kept with the SHA-256 of the clip in
    `deepgram-relisten.json`, and used again only for the same audio. Each measured word belongs to the

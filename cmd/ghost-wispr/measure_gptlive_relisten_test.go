@@ -109,14 +109,14 @@ func at(w string, clip [2]int64, from, to int64) deepgramWord {
 // clip, its words, the word left out and the word re-timed in windows.jsonl and the report; or if
 // it is not unknown ("re-heard inside its window"), with no coverage, when the clip holds
 // "together" once inside its window, where the run's own audio has it (from 1,265.50 s, short of
-// "with" at 1,265.855 s); or
-// if it does not stay outside, and the excerpt FAIL, when the clip holds it re-timed outside its
-// window, twice, not at all (as "cum", or only "to"), nothing, or Deepgram refuses it.
+// "with" at 1,265.855 s, where the clip ends); or if it does not stay outside, and the excerpt
+// FAIL, when the clip holds it re-timed outside its window, inside it but within a frame of the
+// clip's end, twice, not at all (as "cum", or only "to"), nothing, or Deepgram refuses it.
 func TestAWordReheardOnceInsideItsWindowIsUnknown(t *testing.T) {
 	var want relistenExpect
 	readFixture(t, filepath.Join(relistenFixture(), "expect.json"), &want)
-	// "together" at 1,265.50 to 1,265.85 s of the run, on the excerpt's stream (from 29,886,720).
-	own := [2]int64{30372000 - 29886720, 30380400 - 29886720}
+	// "together" at 1,265.50 to 1,265.80 s of the run, on the excerpt's stream (from 29,886,720).
+	own := [2]int64{30372000 - 29886720, 30379200 - 29886720}
 	const fail = "FAIL: 1 of the measured words lie outside their windows (explain 1)"
 	for _, tc := range []struct {
 		name    string
@@ -127,6 +127,9 @@ func TestAWordReheardOnceInsideItsWindowIsUnknown(t *testing.T) {
 		{"Deepgram hears the word once, inside its window", func(c [2]int64) fakeClip {
 			return fakeClip{words: []deepgramWord{at("cum", c, c[0], c[0]+7200), at("together", c, own[0], own[1]), at("with", c, own[1], own[1]+4800)}}
 		}, "UNKNOWN", true},
+		{"control: the word re-timed inside its window, within a frame of the clip's end", func(c [2]int64) fakeClip {
+			return fakeClip{words: []deepgramWord{at("together", c, own[0], c[1]-120)}}
+		}, fail, false},
 		{"control: the word re-timed outside its window", func(c [2]int64) fakeClip {
 			return fakeClip{words: []deepgramWord{at("together", c, c[0], c[0]+7200)}}
 		}, fail, false},
@@ -178,7 +181,7 @@ func TestAWordReheardOnceInsideItsWindowIsUnknown(t *testing.T) {
 // #294, round 1: with one sample of the clip changed and its bounds the same, the kept answer was
 // used, and Deepgram not asked again.
 func TestAKeptRelistenIsOnlyForItsOwnAudio(t *testing.T) {
-	own := [2]int64{30372000 - 29886720, 30380400 - 29886720}
+	own := [2]int64{30372000 - 29886720, 30379200 - 29886720}
 	r := relistenScore(t, func(c [2]int64) fakeClip {
 		return fakeClip{words: []deepgramWord{at("together", c, own[0], own[1])}}
 	})
