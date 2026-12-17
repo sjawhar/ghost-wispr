@@ -1555,7 +1555,11 @@ def react(kind, key, start, end):
 # FOLLOW_ACK_AFTER_WAKE_MS after the wake, while the question goes on. first_audio is then the word's,
 # 100 ms before it, and the answer comes FOLLOW_ACK_ANSWER_MS after the question ends. follow-ups.log
 # keeps each follow-up's times and whether it came inside the exchange, and each answer's and word's
-# true sound, which the checks compare with what the driver read.
+# true sound, which the checks compare with what the driver read. follow-up-no-think is a voice whose
+# think step fails, as Deepgram's did on the Pi on 2026-12-17 (FAILED_TO_THINK): it never speaks, so
+# no first_audio and no voice_spoken; the unit plays its error sound FOLLOW_ERROR_AFTER_MS after each
+# question ends, FOLLOW_ERROR_MS long, and the exchange ends 10 s after that sound, by quiet. It
+# answers no follow-up.
 FOLLOW_ONSET_MS = 800
 FOLLOW_ANSWER_MS = 1500
 FOLLOW_HEARD_MS = 500
@@ -1569,6 +1573,8 @@ FOLLOW_ACK_ANSWER_MS = 2300
 # that much late.
 FOLLOW_TAIL_MS = (1700, 1900)
 FOLLOW_TAIL_LEVEL = 120
+FOLLOW_ERROR_AFTER_MS = 2500
+FOLLOW_ERROR_MS = 600
 
 
 def follow_up_window():
@@ -1597,6 +1603,9 @@ def follow_up_react(kind, n, start, end):
             ack = sent + FOLLOW_ACK_AFTER_SESSION_MS if sent > wake else wake + FOLLOW_ACK_AFTER_WAKE_MS
         if "follow-up-early-ack" in SCENARIO:
             ack = wake + (200 if "overlay-ack" in SCENARIO else 470 if "real-wake-pcm" in SCENARIO else 500)
+        if "follow-up-no-think" in SCENARIO:
+            follow_up_no_think(n, end)
+            return
         follow_up_answer(n, end, True, ack)
     elif kind == "follow-up":
         if "follow-up-wake" in SCENARIO:
@@ -1604,7 +1613,7 @@ def follow_up_react(kind, n, start, end):
         exchange = voice_state(lambda s: dict(s.get("exchange", {})))
         inside = "follow-up-main" in SCENARIO or start < exchange.get("closes", 0)
         log_to("follow-ups.log", "follow-up %d %d %s" % (start, end, "inside" if inside else "after"))
-        if not (inside or "follow-up-late-answer" in SCENARIO):
+        if not (inside or "follow-up-late-answer" in SCENARIO) or "follow-up-no-think" in SCENARIO:
             return
         if exchange.get("end_tag"):
             # The follow-up continues the exchange: the end it had coming is gone.
@@ -1617,6 +1626,19 @@ def follow_up_react(kind, n, start, end):
                 voice_state(lambda s: s.__setitem__("exchange", {"closes": closes, "end_tag": tag}))
             return
         follow_up_answer(n, end, False)
+
+
+def follow_up_no_think(n, end):
+    """The unit's error sound for a question that ended at END, which the voice that cannot think
+    (follow-up-no-think) never answers, and the exchange's end 10 s after that sound."""
+    start = end + FOLLOW_ERROR_AFTER_MS
+    stop = start + FOLLOW_ERROR_MS
+    emit(kind="sound", start=start, end=stop, tag="error-%d" % n)
+    log_to("follow-ups.log", "error error-%d %d %d" % (n, start, stop))
+    end_tag = "exchange-end-%d" % n
+    closes = stop + follow_up_window()
+    emit(kind="timing", due=closes, tag=end_tag, event="exchange_end", session_id="session-1", reason="quiet")
+    voice_state(lambda s: s.__setitem__("exchange", {"closes": closes, "end_tag": end_tag}))
 
 
 def follow_up_answer(n, end, opens, ack=None):
@@ -4952,7 +4974,7 @@ done
 # main's build (follow-up-main). The driver reads the speaker's recording while it records, so the
 # fake arecord writes each sound as it plays (live-render). The ack case plays the 2.5 s question, so
 # that the voice's word can come before it ends. Run and checked alone too (GW_TEST_ONLY=follow-up).
-readonly follow_up_cases='pass main late-answer no-answer end-12000 end-9000 early-first-audio wake wake-late-answer silent dgagent dgagent-refused ack late-chime late-chime-early early-ack merged-ack overlay-ack pause lag'
+readonly follow_up_cases='pass main late-answer no-answer end-12000 end-9000 early-first-audio wake wake-late-answer silent dgagent dgagent-refused no-think ack late-chime late-chime-early early-ack merged-ack overlay-ack pause lag'
 run_follow_up_cases() {
   local name scenario follow_args="--step follow-up --question @question.wav --follow-up @follow-up.wav --event-timeout 10"
   for name in $follow_up_cases; do
@@ -4968,7 +4990,7 @@ run_follow_up_cases() {
       lag) scenario=follow-up,live-render,arecord-behind-2000,capture-buffer-5000 ;;
       *) scenario=follow-up,live-render,follow-up-$name ;;
     esac
-    if [[ $name == dgagent || $name == dgagent-refused ]]; then
+    if [[ $name == dgagent || $name == dgagent-refused || $name == no-think ]]; then
       # shellcheck disable=SC2086
       launch "follow-up-$name" "$scenario" '' -- $follow_args --engine dgagent
     elif [[ $name == ack || $name == late-chime || $name == late-chime-early || $name == early-ack || $name == merged-ack || $name == overlay-ack ]]; then
@@ -5073,6 +5095,22 @@ check_follow_up_cases() {
   expect_line follow-up-dgagent-refused 'UNKNOWN: follow-up dgagent: this build refuses voice.engine dgagent: voice.engine "dgagent" is not in this build'
   expect_no_line follow-up-dgagent-refused 'NOTE: follow-up dgagent round'
   expect_restored follow-up-dgagent-refused
+
+  # A voice whose think step fails (no-think, on --engine dgagent, as on the Pi on 2026-12-17): no
+  # first_audio, no voice_spoken, only the unit's error sound after each question. Each round fails
+  # as a voice that never spoke; the error sound is never the voice's last word, so no window and no
+  # first-audio lead is timed from it, and nothing passes.
+  expect_rc follow-up-no-think 1
+  for line in 'round 1 (7 s)' 'round 2 (11 s)' 'round 3 (7 s)' 'round 4 (11 s)'; do
+    expect_line follow-up-no-think "FAIL: follow-up dgagent $line: the voice never spoke: no first_audio in the voice timing log and no voice_spoken came between the question and the follow-up, so the sound that ended "
+  done
+  ! grep -Eq '^FAIL: .*(heard as a follow-up|exchange_end|first_audio came|outlasted)' "$root/follow-up-no-think/out" \
+    || check_failed "follow-up-no-think: a FAIL times a window or a lead from the error sound: $(grep -E '^FAIL: ' "$root/follow-up-no-think/out" | tr '\n' '|')"
+  expect_no_line follow-up-no-think 'PASS: follow-up dgagent'
+  follow_json follow-up-no-think '[.engines[0].rounds[] | .outcome] == ["fail", "fail", "fail", "fail"] and all(.engines[0].rounds[]; .last_word_after_question_ms == null and .exchange_end_after_last_word_ms == null and .first_audio_lead_ms == null)'
+  [[ $(awk '$1 == "error" { n++ } END { print n + 0 }' "$root/follow-up-no-think/state/follow-ups.log" 2>/dev/null) == 4 ]] \
+    || check_failed "follow-up-no-think: the fake did not play its error sound after each of the 4 questions: $(tr '\n' '|' <"$root/follow-up-no-think/state/follow-ups.log" 2>/dev/null)"
+  expect_restored follow-up-no-think
 
   # Main's build: no exchange_end line, so the clips decide; its 11 s follow-ups are answered, and its
   # first audio, seconds before the answer's sound, is a NOTE only.

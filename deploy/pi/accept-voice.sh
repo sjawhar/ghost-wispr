@@ -3903,11 +3903,23 @@ follow_ee_high=
 follow_lead_low=
 follow_lead_high=
 
+# never_spoke R TIMING: round R's question had no answer of the voice's: no first_audio in the voice
+# timing log (TIMING) and no voice_spoken on /ws from the question's start until the follow-up began.
+never_spoke() {
+  local from=${round_q_started[$1]} to=$((round_f_started[$1] - 1))
+  [[ -z $(ws_after voice_spoken "$from" "$to") ]] || return 1
+  [[ -z $(jq -r -n --argjson from "$from" --argjson to "$to" \
+    '[inputs | select(.event == "first_audio" and .at >= $from and .at <= $to) | .at] | min // empty' <<<"$2") ]]
+}
+
 # follow_up_round ENGINE R LOGGED TIMING: round R's verdicts and numbers, from the whole recording (the
 # sounds analyse_sounds read), the voice timing log since the restart (TIMING, timing_events) and /ws,
 # into follow_fails and follow_unknowns, one NOTE line and round_json. LOGGED is true when the build
 # logs exchange_end. L is the end of the voice's last word, between its two bounds; each number is an
 # interval that holds the true one.
+# - On a build that logs exchange_end, a round whose question brought no first_audio and no
+#   voice_spoken fails: the voice never spoke, and nothing is timed from the sound the step heard,
+#   which is not the voice's (never_spoke).
 # - The answer: the first sound after the question, and after its chime when the question brought a
 #   wake (answer_from), and its last word. An exchange still open hears a question with none. The
 #   chime is looked for from the timing log's wake_heard, the wake on the unit's clock: a build up to
@@ -3962,6 +3974,14 @@ follow_up_round() {
     rc=$?
     if ((rc == 1)) || ! last_word "$maybe_sound"; then
       follow_unknowns+=("$label: the whole recording does not show the answer and its last word that the step read while it recorded")
+    elif [[ $logged == true ]] && never_spoke "$r" "$timing"; then
+      # A build that logs exchange_end logs first_audio for each answer and sends voice_spoken:
+      # with neither, the sound the step heard is not the voice's (the unit's error sound, when its
+      # voice failed to answer, is one), and no window or lead is timed from it.
+      word=($((${sound_off_early[word_sound]} - round_q_ended[r])) $((${sound_off[word_sound]} - round_q_end_early[r])))
+      follow_fails+=("$label: the voice never spoke: no first_audio in the voice timing log and no voice_spoken came between the question and the follow-up, so the sound that ended $(span_text "${word[@]}") after the question is not the voice's last word, and no window is timed from it")
+      notes+=("first_audio none" "voice_spoken none" "a sound that is not the voice's ended $(span_text "${word[@]}") after the question")
+      word=()
     else
       onset_lo=$onset_low onset_hi=$never_ms
       ((rc == 0)) && onset_hi=$onset_high
