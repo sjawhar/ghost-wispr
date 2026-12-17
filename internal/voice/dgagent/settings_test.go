@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent/dgagenttest"
@@ -96,9 +97,11 @@ func TestSettingsDeclareTheFunctionsOfR6(t *testing.T) {
 	})
 }
 
-// nestedSchema is a function's parameters with additionalProperties at three
-// depths: the top, a property's object, and an array's items.
-var nestedSchema = json.RawMessage(`{"type":"object","properties":{"filter":{"type":"object","properties":{"key":{"type":"string"}},"additionalProperties":false},"tags":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"}},"additionalProperties":false}}},"additionalProperties":false}`)
+// nestedSchema is a function's parameters, in the keywords a google entry
+// carries, with additionalProperties at three depths: the top, a property's
+// object, and a property of that object.
+var nestedSchema = json.RawMessage(`{"type":"object","properties":{"filter":{"type":"object","properties":{"key":{"type":"string"},` +
+	`"range":{"type":"object","properties":{"from":{"type":"integer","minimum":1}},"additionalProperties":false}},"additionalProperties":false}},"additionalProperties":false}`)
 
 // additionalProperties counts the additionalProperties keys in schema, at any
 // depth; -1 when schema is not JSON.
@@ -198,63 +201,81 @@ func TestEachThinkEntryFitsItsProvider(t *testing.T) {
 
 // TestGeminiKeepsAParameterNamedAdditionalProperties fails if the google
 // entry loses a parameter named additionalProperties, or keeps it in required
-// while dropping it from properties (Sol's review of PR #300 at 5a0c00d0); if
-// it keeps the keyword additionalProperties in any schema object, at the top,
-// in a property, in items, in anyOf, in patternProperties or in $defs; or if
-// it changes data that holds the name, an enum value or a default. Every
-// other entry declares the schema as tools gives it.
+// while dropping it from properties (Sol's review of PR #300 at 5a0c00d0),
+// at the top or in a property's own properties; if it keeps the keyword
+// additionalProperties in the schema or any property's; or if it changes the
+// data that holds the name, in required and in a description. Every other
+// entry declares the schema as tools gives it.
 func TestGeminiKeepsAParameterNamedAdditionalProperties(t *testing.T) {
 	in := json.RawMessage(`{"type":"object",` +
 		`"properties":{` +
-		`"additionalProperties":{"type":"object","properties":{"key":{"type":"string"}},"additionalProperties":false},` +
-		`"tags":{"type":"array","items":{"type":"object","properties":{"additionalProperties":{"type":"string"}},"additionalProperties":false}},` +
-		`"choice":{"anyOf":[{"type":"object","additionalProperties":false},{"type":"string","enum":["additionalProperties"]}]},` +
-		`"options":{"type":"object","default":{"additionalProperties":1}}},` +
-		`"patternProperties":{"^x-":{"type":"object","additionalProperties":true}},` +
-		`"$defs":{"additionalProperties":{"type":"object","additionalProperties":false}},` +
-		`"required":["additionalProperties","tags"],"additionalProperties":false}`)
+		`"additionalProperties":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false},` +
+		`"filter":{"type":"object","description":"additionalProperties: false","properties":{"additionalProperties":{"type":"string"}},"required":["additionalProperties"],"additionalProperties":false},` +
+		`"page":{"type":"integer","minimum":1}},` +
+		`"required":["additionalProperties","filter"],"additionalProperties":false}`)
 	want := `{"type":"object",` +
 		`"properties":{` +
-		`"additionalProperties":{"type":"object","properties":{"key":{"type":"string"}}},` +
-		`"tags":{"type":"array","items":{"type":"object","properties":{"additionalProperties":{"type":"string"}}}},` +
-		`"choice":{"anyOf":[{"type":"object"},{"type":"string","enum":["additionalProperties"]}]},` +
-		`"options":{"type":"object","default":{"additionalProperties":1}}},` +
-		`"patternProperties":{"^x-":{"type":"object"}},` +
-		`"$defs":{"additionalProperties":{"type":"object"}},` +
-		`"required":["additionalProperties","tags"]}`
+		`"additionalProperties":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]},` +
+		`"filter":{"type":"object","description":"additionalProperties: false","properties":{"additionalProperties":{"type":"string"}},"required":["additionalProperties"]},` +
+		`"page":{"type":"integer","minimum":1}},` +
+		`"required":["additionalProperties","filter"]}`
 	checkGeminiSchema(t, in, want)
 	t.Run("control: a parameter dropped with its name still required", func(t *testing.T) {
-		dropped := strings.Replace(want, `"additionalProperties":{"type":"object","properties":{"key":{"type":"string"}}},`, "", 1)
+		dropped := strings.Replace(want, `"additionalProperties":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]},`, "", 1)
 		if dropped == want || sameJSON(json.RawMessage(dropped), want) {
 			t.Fatal("the comparison cannot tell a dropped parameter")
 		}
 	})
 }
 
-// TestGeminiStripsTheKeywordAtEverySchemaPosition fails if the google entry
-// keeps the keyword additionalProperties in a schema the walk reached through
-// a keyword it does not name (Sol's review of PR #300 at bd080b5b): under
-// contentSchema, in a schema-valued dependency, even one named
-// additionalProperties, or under an extension keyword nobody wrote down; or
-// if it changes a dependency's list of names, or data that holds the name
-// (enum, const, default, examples).
-func TestGeminiStripsTheKeywordAtEverySchemaPosition(t *testing.T) {
-	in := json.RawMessage(`{"type":"object",` +
-		`"properties":{` +
-		`"blob":{"type":"string","contentMediaType":"application/json","contentSchema":{"type":"object","additionalProperties":false}},` +
-		`"kind":{"enum":[{"additionalProperties":false}],"const":{"additionalProperties":false},` +
-		`"default":{"additionalProperties":false},"examples":[{"additionalProperties":false}]}},` +
-		`"dependencies":{"additionalProperties":{"type":"object","additionalProperties":false},"blob":["kind"]},` +
-		`"x-made-up":{"type":"object","properties":{"deep":{"x-also-made-up":[{"type":"object","additionalProperties":false}]}},"additionalProperties":false},` +
-		`"additionalProperties":false}`)
-	want := `{"type":"object",` +
-		`"properties":{` +
-		`"blob":{"type":"string","contentMediaType":"application/json","contentSchema":{"type":"object"}},` +
-		`"kind":{"enum":[{"additionalProperties":false}],"const":{"additionalProperties":false},` +
-		`"default":{"additionalProperties":false},"examples":[{"additionalProperties":false}]}},` +
-		`"dependencies":{"additionalProperties":{"type":"object"},"blob":["kind"]},` +
-		`"x-made-up":{"type":"object","properties":{"deep":{"x-also-made-up":[{"type":"object"}]}}}}`
-	checkGeminiSchema(t, in, want)
+// TestGeminiRefusesAKeywordOutsideItsSet fails if Settings with a google
+// entry are built, or a session dials Deepgram, though a function's
+// parameters use a keyword outside the closed set the google entry carries
+// (geminiKeywords), at the top or in a property, or hold a property that is
+// not a schema; or if the error does not name the function and what it used.
+// The default config and google alone each carry a google entry.
+func TestGeminiRefusesAKeywordOutsideItsSet(t *testing.T) {
+	for _, c := range []struct{ name, schema, want string }{
+		{"items in a property", `{"type":"object","properties":{"tags":{"type":"array","items":{"type":"string"}}},"additionalProperties":false}`, `keyword "items", outside`},
+		{"enum in a property", `{"type":"object","properties":{"kind":{"type":"string","enum":["a","b"]}}}`, `keyword "enum", outside`},
+		{"anyOf at the top", `{"anyOf":[{"type":"object"}]}`, `keyword "anyOf", outside`},
+		{"a property that is not a schema", `{"type":"object","properties":{"bad":true}}`, `property "bad" is not a schema object`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := tools.Function{Name: "outside", Description: "A schema outside the set", Parameters: json.RawMessage(c.schema)}
+			for _, model := range []string{"", fallbackThinkModel} {
+				a, err := New(&Config{APIKey: "k", ThinkModel: model})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := a.settings(&voice.Start{Functions: []tools.Function{f}}); err == nil ||
+					!strings.Contains(err.Error(), "outside's parameters") || !strings.Contains(err.Error(), c.want) {
+					t.Fatalf("think model %q: settings: %v; want an error naming the function and %s", model, err, c.want)
+				}
+			}
+			srv := dgagenttest.NewServer(t)
+			a, err := New(&Config{APIKey: "k", URL: srv.URL()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return nil, 0, context.Canceled }})
+			t.Cleanup(func() { _ = out.Close() })
+			if conv, err := a.Open(t.Context(), &voice.Start{Out: out, Functions: []tools.Function{f}}); err == nil {
+				_ = conv.Close()
+				t.Fatal("a session opened with Settings the google entry cannot carry")
+			}
+			srv.RequireNoConnection(t, 200*time.Millisecond)
+		})
+	}
+	t.Run("control: a schema inside the set", func(t *testing.T) {
+		a, err := New(&Config{APIKey: "k"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.settings(&voice.Start{Functions: []tools.Function{{Name: "inside", Parameters: slices.Clone(nestedSchema)}}}); err != nil {
+			t.Fatalf("settings refused a schema inside the set: %v", err)
+		}
+	})
 }
 
 // sameJSON reports whether got and want are the same JSON value.
@@ -826,8 +847,12 @@ func TestTheThinkModelComesFromTheSetting(t *testing.T) {
 		if err != nil {
 			t.Fatalf("New(%q): %v", c.model, err)
 		}
+		st, err := a.settings(&voice.Start{})
+		if err != nil {
+			t.Fatalf("settings for %q: %v", c.model, err)
+		}
 		var got []string
-		for _, th := range a.settings(&voice.Start{}).Agent.Think {
+		for _, th := range st.Agent.Think {
 			got = append(got, th.Provider.Type+"/"+th.Provider.Model)
 		}
 		if !slices.Equal(got, c.want) {
@@ -873,7 +898,11 @@ func TestNewKeepsItsOwnConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	keyterms[0] = "CHANGED-AFTER-NEW"
-	if got := a.settings(&voice.Start{}).Agent.Listen.Provider.Keyterms; !slices.Equal(got, []string{"Wispr"}) {
+	st, err := a.settings(&voice.Start{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := st.Agent.Listen.Provider.Keyterms; !slices.Equal(got, []string{"Wispr"}) {
 		t.Fatalf("keyterms = %v, want the ones New was given", got)
 	}
 }

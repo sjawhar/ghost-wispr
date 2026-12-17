@@ -3,6 +3,7 @@ package dgagent
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -104,7 +105,9 @@ type contextSettings struct {
 // noParameters is the schema of a function that takes none.
 var noParameters = json.RawMessage(`{"type":"object","properties":{}}`)
 
-func (a *Agent) settings(s *voice.Start) settings {
+// settings is s's Settings, or an error when a function's parameters hold
+// what a think entry cannot carry (thinkEntry).
+func (a *Agent) settings(s *voice.Start) (settings, error) {
 	prompt, messages := seeded(s)
 	functions := make([]functionEntry, len(s.Functions))
 	for i := range s.Functions {
@@ -117,7 +120,10 @@ func (a *Agent) settings(s *voice.Start) settings {
 	}
 	think := make([]thinkSettings, len(a.think))
 	for i, m := range a.think {
-		think[i] = thinkEntry(m, prompt, functions)
+		var err error
+		if think[i], err = thinkEntry(m, prompt, functions); err != nil {
+			return settings{}, err
+		}
 	}
 	return settings{
 		Type:      "Settings",
@@ -134,85 +140,93 @@ func (a *Agent) settings(s *voice.Start) settings {
 			Speak:   speakSettings{Provider: speakProvider{Type: "deepgram", Version: "v1", Model: a.cfg.SpeakModel}},
 			Context: contextSettings{Messages: messages},
 		},
-	}
+	}, nil
 }
 
 // thinkEntry is model m's think entry, as its provider takes it. An OpenAI
 // model of gpt-5 or later runs with reasoning_mode none (thinkProvider).
 // Gemini refuses additionalProperties in a function's parameters ("Unknown
 // name \"additionalProperties\" … Cannot find field"), so a google entry
-// declares the functions with it taken out, from a copy: tools' schemas, which
-// GPT-Live declares as they are, do not change. Every other entry declares
-// tools' parameters byte for byte.
-func thinkEntry(m thinkModel, prompt string, functions []functionEntry) thinkSettings {
+// declares the functions with it taken out (geminiSchema), from a copy: tools'
+// schemas, which GPT-Live declares as they are, do not change. A schema the
+// google entry cannot carry is an error, and no Settings are sent. Every
+// other entry declares tools' parameters byte for byte.
+func thinkEntry(m thinkModel, prompt string, functions []functionEntry) (thinkSettings, error) {
 	t := thinkSettings{Provider: thinkProvider{Type: m.provider, Model: m.model}, Prompt: prompt, Functions: functions}
 	switch {
 	case m.provider == "google":
 		t.Functions = make([]functionEntry, len(functions))
 		for i, f := range functions {
-			f.Parameters = withoutAdditionalProperties(f.Parameters)
+			params, err := geminiSchema(f.Parameters)
+			if err != nil {
+				return thinkSettings{}, fmt.Errorf("dgagent: %s's parameters for %s/%s: %w", f.Name, m.provider, m.model, err)
+			}
+			f.Parameters = params
 			t.Functions[i] = f
 		}
 	case m.provider == "open_ai" && gpt5OrLater(m.model):
 		t.Provider.ReasoningMode = "none"
 	}
-	return t
+	return t, nil
 }
 
-// withoutAdditionalProperties is schema with the keyword additionalProperties
-// taken out of every schema object in it, at any depth (stripKeyword). A
-// schema that is not JSON is kept as it is: the provider refuses it either
-// way.
-func withoutAdditionalProperties(schema json.RawMessage) json.RawMessage {
-	var v any
-	if json.Unmarshal(schema, &v) != nil {
-		return schema
+// geminiKeywords is the closed set of JSON Schema keywords the unit's
+// functions use (internal/voice/tools), the only ones a google entry carries.
+// properties maps parameter names to schemas; additionalProperties, which
+// Gemini refuses, is taken out; type, description, required and minimum hold
+// data. A function whose parameters use any other keyword makes the Settings
+// an error (geminiSchema). The set is closed, not a general JSON Schema walk:
+// each round of review of a general walk found a keyword it misread (PR #300).
+var geminiKeywords = []string{"type", "description", "properties", "required", "additionalProperties", "minimum"}
+
+// GeminiKeywords is the closed set of JSON Schema keywords a google think
+// entry carries: a check that the unit's functions stay inside it
+// (cmd/ghost-wispr, TestTheUnitsFunctionsUseGeminisKeywords) reads it.
+func GeminiKeywords() []string { return slices.Clone(geminiKeywords) }
+
+// geminiSchema is schema as a google entry declares it: additionalProperties
+// taken out of it and out of each property's schema, at any depth of
+// properties; a property named additionalProperties is a parameter like any
+// other, and the data keywords' values stay as they are. It fails on a schema
+// that is not a JSON object, a property that is not, or a keyword outside
+// geminiKeywords: the walk knows no other, so nothing it cannot read is sent.
+func geminiSchema(schema json.RawMessage) (json.RawMessage, error) {
+	var v map[string]any
+	if err := json.Unmarshal(schema, &v); err != nil {
+		return nil, fmt.Errorf("not a JSON object: %w", err)
 	}
-	stripKeyword(v)
-	out, err := json.Marshal(v)
-	if err != nil {
-		return schema
+	if err := stripSchema(v, "the schema"); err != nil {
+		return nil, err
 	}
-	return out
+	return json.Marshal(v)
 }
 
-// dataKeywords hold data, not schemas: nothing in their values is a keyword.
-// nameMaps map names to schemas: a key there is a name, never a keyword,
-// though the name be additionalProperties (Sol's review of PR #300 at
-// 5a0c00d0), and each value is a schema (dependencies' may also be a list of
-// names). Every other keyword's value is walked as schemas, known or not
-// (contentSchema, items, anyOf, an extension's): an allow-list of schema
-// keywords misses one (Sol's review at bd080b5b), and Gemini refuses
-// additionalProperties wherever it stands.
-var (
-	dataKeywords = map[string]bool{"enum": true, "const": true, "default": true, "examples": true}
-	nameMaps     = map[string]bool{"properties": true, "patternProperties": true, "$defs": true, "definitions": true, "dependentSchemas": true, "dependencies": true}
-)
-
-// stripKeyword takes additionalProperties out of each schema object in v, the
-// schema v is or each in a list of them: every object it walks is a schema
-// object, all but the values of dataKeywords and the name maps themselves.
-func stripKeyword(v any) {
-	switch x := v.(type) {
-	case []any:
-		for _, e := range x {
-			stripKeyword(e)
+// stripSchema takes additionalProperties out of schema and out of each of its
+// properties' schemas. at names schema in an error.
+func stripSchema(schema map[string]any, at string) error {
+	delete(schema, "additionalProperties")
+	for _, keyword := range slices.Sorted(maps.Keys(schema)) {
+		if !slices.Contains(geminiKeywords, keyword) {
+			return fmt.Errorf("%s uses keyword %q, outside the set a google think entry carries (%s)", at, keyword, strings.Join(geminiKeywords, ", "))
 		}
-	case map[string]any:
-		delete(x, "additionalProperties")
-		for keyword, value := range x {
-			named, isMap := value.(map[string]any)
-			switch {
-			case dataKeywords[keyword]:
-			case nameMaps[keyword] && isMap:
-				for _, s := range named {
-					stripKeyword(s)
-				}
-			default:
-				stripKeyword(value)
+		if keyword != "properties" {
+			continue
+		}
+		properties, ok := schema[keyword].(map[string]any)
+		if !ok {
+			return fmt.Errorf("%s's properties is not an object", at)
+		}
+		for _, name := range slices.Sorted(maps.Keys(properties)) {
+			property, ok := properties[name].(map[string]any)
+			if !ok {
+				return fmt.Errorf("%s's property %q is not a schema object", at, name)
+			}
+			if err := stripSchema(property, fmt.Sprintf("property %q", name)); err != nil {
+				return err
 			}
 		}
 	}
+	return nil
 }
 
 // gpt5OrLater reports whether model is an OpenAI GPT model of gpt-5 or later

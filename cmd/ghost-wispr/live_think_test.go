@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -42,7 +41,7 @@ const (
 // Warnings and Errors, which the session does not report.
 func liveThinkModels(ctx context.Context, t *testing.T, cfg *config.Config) {
 	t.Helper()
-	functions := liveUnitFunctions(t, cfg)
+	functions := unitFunctions(t, cfg)
 	c, err := voiceCConfig(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -75,32 +74,6 @@ func liveThinkModels(ctx context.Context, t *testing.T, cfg *config.Config) {
 			}
 		})
 	}
-}
-
-// liveUnitFunctions is the unit's function set, as main.go builds it
-// (voiceFunctions over its Dispatch client and Envoy agents; see
-// timelineProductFor), with stand-ins where a config gives no Dispatch token
-// or Envoy URL: which dependencies are present decides what the set
-// declares, and no function runs here.
-func liveUnitFunctions(t *testing.T, cfg *config.Config) []tools.Function {
-	t.Helper()
-	c := *cfg
-	c.DispatchToken = cmp.Or(c.DispatchToken, "live-think-check")
-	c.Concierge.DispatchURL = cmp.Or(c.Concierge.DispatchURL, "https://dispatch.invalid")
-	c.Concierge.EnvoyURL = cmp.Or(c.Concierge.EnvoyURL, "http://127.0.0.1:9")
-	logger := slog.New(slog.DiscardHandler)
-	set := voiceFunctions(unitDispatch(&c, logger), timelineNoRecord{}, nil, timelineNoRecord{}, newUnitAgents(&c, &envoyLifetime{}, logger), nil,
-		voiceFunctionOptions{projectKeys: func() []string { return []string{"INFRA", "LINUX"} }})
-	functions := set.Functions()
-	names := make([]string, len(functions))
-	for i := range functions {
-		names[i] = functions[i].Name
-	}
-	t.Logf("the unit's %d functions: %s", len(functions), strings.Join(names, " "))
-	if len(functions) != 14 || !slices.Contains(names, "wispr_state") {
-		t.Fatalf("the unit's function set declares %d functions (%s), want the 14 the Pi's declares, wispr_state among them", len(functions), strings.Join(names, " "))
-	}
-	return functions
 }
 
 // thinkRelay is a WebSocket relay between voice C's session and Deepgram's
