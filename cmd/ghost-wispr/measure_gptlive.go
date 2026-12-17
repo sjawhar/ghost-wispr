@@ -3037,7 +3037,7 @@ type timelineScored struct {
 	unknown              string
 	audioStart, audioEnd float64
 	relisten             *timelineRelisten
-	retimed              *[2]float64
+	retimed              *[2]int64
 }
 
 // outside says whether the word's audio lies outside its window. An unattributed word's audio
@@ -3330,7 +3330,7 @@ type timelineWindowLine struct {
 	// in the re-listen when it holds the word exactly once.
 	Relisten      *timelineRelisten `json:"relisten,omitempty"`
 	OmittedBeside []string          `json:"omitted_beside,omitempty"`
-	Retimed       *[2]float64       `json:"retimed,omitempty"`
+	Retimed       *[2]int64         `json:"retimed,omitempty"`
 }
 
 // writeTimelineWindows writes windows.jsonl to the run's directory: one line per measured word.

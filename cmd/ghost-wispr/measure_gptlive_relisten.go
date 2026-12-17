@@ -160,7 +160,7 @@ func relistenOutside(ctx context.Context, tr *timelineTrace, dg *timelineDeepgra
 		s.relisten = &rl
 		if span, ok := rl.retimed(s.word.text, sound, audio); ok {
 			s.retimed = &span
-			if !rl.nearEdge(span) && float64(s.window.Start) <= span[0] && span[1] <= float64(s.window.End) {
+			if !rl.nearEdge(span) && s.window.Start <= span[0] && span[1] <= s.window.End {
 				s.unknown, s.unattributed = unknownReheard, true
 			}
 		}
@@ -197,16 +197,30 @@ func (rl *timelineRelisten) heard(target string) int {
 const relistenEdge = timelineFrame
 
 // nearEdge says whether span, a re-timed word in samples, lies within relistenEdge of the clip's
-// start or end.
-func (rl *timelineRelisten) nearEdge(span [2]float64) bool {
-	return span[0]-float64(rl.Clip[0]) <= relistenEdge || float64(rl.Clip[1])-span[1] <= relistenEdge
+// start or end, the edge included.
+func (rl *timelineRelisten) nearEdge(span [2]int64) bool {
+	return span[0]-rl.Clip[0] <= relistenEdge || rl.Clip[1]-span[1] <= relistenEdge
 }
 
-// retimed is target's audio in the re-listen, on the primary stream, in samples: its one word in
-// the clip, offset by the clip's start, less the silent frames at its ends within the clip
-// (timelineTrimmed over clipSound, audio being the clip's PCM16 LE); ok is false when the
-// re-listen gave no answer, holds target other than exactly once, or holds only silence there.
-func (rl *timelineRelisten) retimed(target string, sound []timelineSpan, audio []byte) (span [2]float64, ok bool) {
+// relistenSample is Deepgram's time t, in s from the clip's start, as a whole sample from it,
+// rounded toward the clip's edge: down for a word's start, up for its end, so a word lands no
+// farther from the edge than Deepgram put it, on the FAIL side. Sol's probe on PR #294, round 5:
+// re-timed through ms, 0.02 s from a clip's start came to 480.00000000000011 samples, past the
+// inclusive one-frame guard, and the word read as re-heard inside its window.
+func relistenSample(t float64, up bool) int64 {
+	if up {
+		return int64(math.Ceil(t * timelineRate))
+	}
+	return int64(math.Floor(t * timelineRate))
+}
+
+// retimed is target's audio in the re-listen, on the primary stream, in whole samples: its one
+// word in the clip, offset by the clip's start (relistenSample), less the silent frames at its
+// ends within the clip (clipSound, audio being the clip's PCM16 LE): from the first frame that
+// holds sound and ends after the word's start to the last one that begins before its end, never
+// past the word. ok is false when the re-listen gave no answer, holds target other than exactly
+// once, or holds only silence there.
+func (rl *timelineRelisten) retimed(target string, sound []timelineSpan, audio []byte) (span [2]int64, ok bool) {
 	if rl.Error != "" || rl.heard(target) != 1 {
 		return span, false
 	}
@@ -214,9 +228,17 @@ func (rl *timelineRelisten) retimed(target string, sound []timelineSpan, audio [
 		if gptlive.NormWord(w.Word) != target {
 			continue
 		}
-		base := samplesMS(rl.Clip[0])
-		start, end, sounded := timelineTrimmed(base+w.Start*1000, base+w.End*1000, clipSound(sound, rl.Clip, audio), rl.Clip[0], rl.Clip[1])
-		return [2]float64{start * timelinePerMS, end * timelinePerMS}, sounded
+		start, end := rl.Clip[0]+relistenSample(w.Start, false), rl.Clip[0]+relistenSample(w.End, true)
+		frames := clipSound(sound, rl.Clip, audio)
+		first := sort.Search(len(frames), func(i int) bool { return frames[i].end > start })
+		last := first - 1
+		for i := first; i < len(frames) && frames[i].start < end; i++ {
+			last = i
+		}
+		if last < first {
+			return span, false
+		}
+		return [2]int64{max(start, frames[first].start), min(end, frames[last].end)}, true
 	}
 	return span, false
 }
@@ -265,11 +287,11 @@ func reportTimelineRelistens(rep *timelineReport, scored []timelineScored) {
 		case s.retimed == nil:
 			outcome = "the word is there only over silence: it stays outside"
 		case s.unknown == unknownReheard:
-			outcome = fmt.Sprintf("the word is there once, at %.3f to %.3f s, inside its window: unknown (%s)", samplesMS(int64(s.retimed[0]))/1000, samplesMS(int64(s.retimed[1]))/1000, unknownReheard)
-		case float64(s.window.Start) <= s.retimed[0] && s.retimed[1] <= float64(s.window.End):
-			outcome = fmt.Sprintf("the word is there once, at %.3f to %.3f s, inside its window but within %d ms of the clip's edge, which cannot show its audio past it: it stays outside", samplesMS(int64(s.retimed[0]))/1000, samplesMS(int64(s.retimed[1]))/1000, relistenEdge/timelinePerMS)
+			outcome = fmt.Sprintf("the word is there once, at %.3f to %.3f s, inside its window: unknown (%s)", samplesMS(s.retimed[0])/1000, samplesMS(s.retimed[1])/1000, unknownReheard)
+		case s.window.Start <= s.retimed[0] && s.retimed[1] <= s.window.End:
+			outcome = fmt.Sprintf("the word is there once, at %.3f to %.3f s, inside its window but within %d ms of the clip's edge, which cannot show its audio past it: it stays outside", samplesMS(s.retimed[0])/1000, samplesMS(s.retimed[1])/1000, relistenEdge/timelinePerMS)
 		default:
-			outcome = fmt.Sprintf("the word is there once, at %.3f to %.3f s, outside its window: it stays outside", samplesMS(int64(s.retimed[0]))/1000, samplesMS(int64(s.retimed[1]))/1000)
+			outcome = fmt.Sprintf("the word is there once, at %.3f to %.3f s, outside its window: it stays outside", samplesMS(s.retimed[0])/1000, samplesMS(s.retimed[1])/1000)
 		}
 		rep.printf("re-listen: %q (word %d) at %.3f to %.3f s, its window %.3f to %.3f s; Deepgram left out %q beside it; in %.3f to %.3f s alone Deepgram %s; %s",
 			s.word.text, s.word.said, s.audioStart/timelineRate, s.audioEnd/timelineRate, samplesMS(s.window.Start)/1000, samplesMS(s.window.End)/1000,

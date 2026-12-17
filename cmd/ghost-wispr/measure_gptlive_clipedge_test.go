@@ -76,23 +76,24 @@ func TestAClipEdgeNeverTakesAWordOut(t *testing.T) {
 		name    string
 		c       clipEdgeCase
 		clip    [2]int64
-		retimed [2]float64
+		retimed [2]int64
 		unknown bool
 	}{
 		{"Sol: the clip starts 5 ms into a sounding frame", clipEdgeCase{words: soldEngine(2.105), window: [2]float64{12120, 12400}, heard: [2]float64{12105, 12300}},
-			[2]int64{290520, 312000}, [2]float64{290520, 295200}, false},
+			[2]int64{290520, 312000}, [2]int64{290520, 295200}, false},
 		{"Sol's control: the clip starts on a frame", clipEdgeCase{words: soldEngine(2.1), window: [2]float64{12120, 12400}, heard: [2]float64{12105, 12300}},
-			[2]int64{290400, 312000}, [2]float64{290520, 295200}, false},
+			[2]int64{290400, 312000}, [2]int64{290520, 295200}, false},
 		{"a silent frame after the cut one", clipEdgeCase{words: soldEngine(2.105), window: [2]float64{12120, 12400}, silent: [2]float64{12120, 12140}, heard: [2]float64{12105, 12300}},
-			[2]int64{290520, 312000}, [2]float64{290520, 295200}, false},
+			[2]int64{290520, 312000}, [2]int64{290520, 295200}, false},
 		{"re-heard inside its window, 15 ms after the clip's start", clipEdgeCase{words: soldEngine(2.105), window: [2]float64{12120, 12400}, heard: [2]float64{12120, 12300}},
-			[2]int64{290520, 312000}, [2]float64{290880, 295200}, false},
+			[2]int64{290520, 312000}, [2]int64{290880, 295200}, false},
 		{"re-heard inside its window, 15 ms before the clip's end", clipEdgeCase{
 			words:  []deepgramWord{{Word: "lead", End: 0.5}, {Word: "engine", Start: 1, End: 1.5}, {Word: "together", Start: 2.05, End: 2.43}, {Word: "padding", Start: 2.43, End: 3}},
 			window: [2]float64{12000, 12420}, heard: [2]float64{12100, 12415},
-		}, [2]int64{276000, 298320}, [2]float64{290400, 297960}, false},
+		}, [2]int64{276000, 298320}, [2]int64{290400, 297960}, false},
+		// 0.275 s from the clip's start is 6600.000000000001 samples as a float, rounded up to 6601.
 		{"control: re-heard well inside its window and the clip", clipEdgeCase{words: soldEngine(2.105), window: [2]float64{12120, 12400}, heard: [2]float64{12200, 12380}},
-			[2]int64{290520, 312000}, [2]float64{292800, 297120}, true},
+			[2]int64{290520, 312000}, [2]int64{292800, 297121}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, clip := tc.c.relisten(t)
@@ -103,5 +104,60 @@ func TestAClipEdgeNeverTakesAWordOut(t *testing.T) {
 				t.Errorf("unknown %v (%q), outside %v; want unknown %v", got, s.unknown, s.outside(), tc.unknown)
 			}
 		})
+	}
+}
+
+// TestAWordOneFrameFromTheClipsEdgeStaysOutside fails if a word re-heard exactly one frame (480
+// samples) from its clip's start or end, inside its window, is anything but outside, or one
+// sample farther is anything but unknown: the edge is part of nearEdge's guard. Deepgram's times
+// between two samples round toward the clip's edge (480.6 samples from it is 480). Sol's probe on
+// PR #294, round 5: the clip [385, 3265), not on a frame; Deepgram's 0.02 s from its start,
+// re-timed through ms, came to 480.00000000000011 samples, past the guard, and the word read as
+// re-heard inside its window (5d39c4b7). Re-timing is in whole samples now (relistenSample).
+func TestAWordOneFrameFromTheClipsEdgeStaysOutside(t *testing.T) {
+	clip := [2]int64{385, 3265}
+	pcm := bytes.Repeat([]byte{1}, 2*4000)
+	sound := timelineSoundFrames([]timelineDelta{timelineDeltaOf(0, pcm)})
+	for _, tc := range []struct {
+		name       string
+		start, end float64 // Deepgram's, in s from the clip's start
+		unknown    bool
+	}{
+		{"control: 479 samples from the clip's start", 479.0 / timelineRate, 0.08, false},
+		{"Sol: 480 samples from the clip's start (0.02 s)", 0.02, 0.08, false},
+		{"480.6 samples from the clip's start, rounded toward it", 480.6 / timelineRate, 0.08, false},
+		{"control: 481 samples from the clip's start", 481.0 / timelineRate, 0.08, true},
+		{"480 samples from the clip's end", 0.03, float64(clip[1]-clip[0]-480) / timelineRate, false},
+		{"480.6 samples from the clip's end, rounded toward it", 0.03, (float64(clip[1]-clip[0]) - 480.6) / timelineRate, false},
+		{"control: 481 samples from the clip's end", 0.03, float64(clip[1]-clip[0]-481) / timelineRate, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := []timelineScored{{
+				word:     timelineWord{text: "together", omitted: []string{"hum"}, wide: clip},
+				windowed: true, window: gptlive.Span{Start: 785, End: 2865},
+				audioStart: 585, audioEnd: 2305,
+			}}
+			if !s[0].outside() {
+				t.Fatal("control: the word is not outside its window")
+			}
+			answer := []deepgramWord{{Word: "together", Start: tc.start, End: tc.end}}
+			if err := relistenOutside(t.Context(), &timelineTrace{dir: t.TempDir(), n: 4000}, insertAnswer(t, answer), s, bytes.NewReader(pcm), sound); err != nil {
+				t.Fatal(err)
+			}
+			if s[0].retimed == nil || s[0].window.Start > s[0].retimed[0] || s[0].retimed[1] > s[0].window.End {
+				t.Fatalf("control: re-timed %v, not inside its window [785, 2865]", s[0].retimed)
+			}
+			if got := s[0].unknown == unknownReheard; got != tc.unknown || got == s[0].outside() {
+				t.Errorf("re-timed %v in clip %v: unknown %v, outside %v; want unknown %v", *s[0].retimed, clip, got, s[0].outside(), tc.unknown)
+			}
+		})
+	}
+	// Sol's sweep: 0.02 s from the start of a clip starting at each of samples 1 to 479 is one
+	// frame from its edge at every start (round 5 took 32 of them out in Python).
+	for from := int64(1); from < timelineFrame; from++ {
+		rl := timelineRelisten{Clip: [2]int64{from, from + 2880}, Words: []deepgramWord{{Word: "together", Start: 0.02, End: 0.08}}}
+		if span, ok := rl.retimed("together", sound, pcm[2*rl.Clip[0]:2*rl.Clip[1]]); !ok || span[0]-from != relistenEdge || !rl.nearEdge(span) {
+			t.Errorf("clip from %d: re-timed %v (%v), %d samples from its start; want %d, near its edge", from, span, ok, span[0]-from, relistenEdge)
+		}
 	}
 }
