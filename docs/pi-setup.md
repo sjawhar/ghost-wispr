@@ -1907,7 +1907,27 @@ provider with its key.
    over how long its audio is, how much loud audio came after its last text, the largest gap from
    the latest text of the session, the answer before's included, to its loud frames' ends, and
    the loud frames G-b fired on, as G-b reads the session's stream across answers, with how many
-   of its measured words G-b made unknown; and each kind's (`pacing <kind>`).
+   of its measured words G-b made unknown; beside them, the loud frames the session's own G-b
+   fired on and the words it made unknown, as its `voice delivery guard` lines count them, every
+   word then undecided, measured or not: the measured count is only a lower bound (the D23p run's
+   session logged `words=6` where the analysis counted 0 of 4). `guard.jsonl` keeps each firing
+   of the session's own G-b; a run kept before it says "not recorded". The report gives each
+   kind's pacing too (`pacing <kind>`).
+
+   With `-product -burst` each exchange (a question and the back questions after it) has a
+   session of its own, and its question reaches GPT-Live in one of two ways, in turn from the
+   first exchange. The burst way sends it as the unit's tap does: the question plays into the
+   unit's own `voice.Tap` in 250 ms microphone buffers; 1.29 s after its first word starts (the
+   median delay from that word to the wake on the Pi's acceptance runs) the tap opens with the
+   replay from that word, at most 2 s, and the session opens. GPT-Live gets the replay and what
+   queued while it connected at once, then the room live. The real-time way opens the session
+   first and plays the question into it in real time, through the tap as well. A back question
+   plays live in its exchange's session, and its answer counts under that exchange's way. Each
+   session's seed holds the room's words before its question. Add `-product -burst` to step 2's
+   command, with `-once` or `-minutes`. A session that ends with its exchange is not a short end.
+   The report gives each answer's way (`pacing NN-<kind>.wav (<kind>, burst)`), and each way's
+   pacing over all sessions, in all and by kind (`all sessions: pacing burst`, `all sessions:
+   pacing real time list`).
 3. Score a kept run again, with the same `systemd-run` line and this command in place of the
    last line:
 

@@ -1335,13 +1335,15 @@ func TestTheQuestionsKindsComeFromTheirNames(t *testing.T) {
 	}
 }
 
-// TestTheTimelineFlagsAreChecked fails if -score with a live run's flag, -once with -minutes, or
-// no -questions is not a usage error.
+// TestTheTimelineFlagsAreChecked fails if -score with a live run's flag, -once with -minutes,
+// -burst without -product, or no -questions is not a usage error.
 func TestTheTimelineFlagsAreChecked(t *testing.T) {
 	for _, args := range [][]string{
 		{"-score", "DIR", "-questions", "Q"},
 		{"-score", "DIR", "-keep"},
+		{"-score", "DIR", "-burst"},
 		{"-questions", "Q", "-once", "-minutes", "5"},
+		{"-questions", "Q", "-once", "-burst"},
 		{"-out", "O"},
 		{"-score", "DIR", "extra"},
 	} {
@@ -2474,7 +2476,7 @@ func TestTheTimelineDialsTheVoicesProvider(t *testing.T) {
 }
 
 func TestMeasureUsageNamesTheTimeline(t *testing.T) {
-	if !strings.Contains(measureUsage, "ghost-wispr measure gptlive-timeline -questions DIR [-minutes 10 | -once] [-product] [-out DIR] [-keep] | -score DIR") {
+	if !strings.Contains(measureUsage, "ghost-wispr measure gptlive-timeline -questions DIR [-minutes 10 | -once] [-product [-burst]] [-out DIR] [-keep] | -score DIR") {
 		t.Fatalf("measureUsage does not name measure gptlive-timeline:\n%s", measureUsage)
 	}
 }
@@ -2507,6 +2509,12 @@ func TestRunbookSaysHowToMeasureGPTLiveWordTiming(t *testing.T) {
 		"The questions' words are asked for once the run reads the recorder's status, under the same guard as the session",
 		"the report gives each answer's pacing (`pacing NN-<kind>.wav`)",
 		"as G-b reads the session's stream across answers",
+		"the loud frames the session's own G-b fired on and the words it made unknown, as its `voice delivery guard` lines count them",
+		"`guard.jsonl` keeps each firing of the session's own G-b; a run kept before it says \"not recorded\"",
+		"With `-product -burst` each exchange (a question and the back questions after it) has a session of its own",
+		"The burst way sends it as the unit's tap does",
+		"GPT-Live gets the replay and what queued while it connected at once, then the room live",
+		"each way's pacing over all sessions",
 		`"the session ended (gptlive: Live connection ended: websocket: close 1006 (abnormal closure))"`,
 		`Ask for a list GPT-Live speaks itself: "Wispr, name fifteen different kinds of tea, one after another."`,
 		"ends the session there, since the late answer could still come in it and would be taken for the next question's",

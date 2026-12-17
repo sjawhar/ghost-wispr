@@ -195,8 +195,9 @@ func (s *session) arrivalOf(i int) int64 {
 }
 
 // guardLocked makes every undecided word whose text arrived by frame's end
-// unknown: G-b fired at frame. One log line gives the gap from the latest
-// text and the count of words, and no words.
+// unknown: G-b fired at frame. Trace gets every firing; one log line gives the
+// gap from the latest text and the count of words, and none when no word was
+// made unknown.
 func (s *session) guardLocked(frame LoudFrame) {
 	count := 0
 	for i := range s.words {
@@ -206,12 +207,15 @@ func (s *session) guardLocked(frame LoudFrame) {
 		s.setWordLocked(i, voice.OutcomeUnknown, 0, false)
 		count++
 	}
-	if count == 0 {
-		return
-	}
 	gap := int64(0)
 	if j := sort.Search(len(s.arrivals), func(k int) bool { return s.arrivals[k] > frame.End }); j > 0 {
 		gap = (frame.End - s.arrivals[j-1]) / perMS
+	}
+	if s.trace != nil {
+		s.trace(TraceEvent{Kind: TraceGuard, N: s.seg.n, Guard: GuardFiring{FrameEnd: frame.End, GapMS: gap, Words: count}})
+	}
+	if count == 0 {
+		return
 	}
 	slog.Info("voice delivery guard", "gap_ms", gap, "words", count)
 }
