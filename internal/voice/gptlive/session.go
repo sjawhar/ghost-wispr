@@ -95,10 +95,11 @@ type Config struct {
 	Token        func(context.Context) (string, error)
 	// Trace, when set, is given each output audio delta and each output
 	// transcript delta that holds text, and every other server event, as
-	// the reader takes them, in the order they came, for ghost-wispr measure
-	// gptlive-timeline. It runs on the reader's goroutine while the
-	// session's state is locked, so it must not block or call the
-	// conversation. The unit sets none.
+	// the reader takes them, in the order they came, and each firing of G-b,
+	// as the reader decides it after the audio delta whose loud frame it fired
+	// at, for ghost-wispr measure gptlive-timeline. It runs on the reader's
+	// goroutine while the session's state is locked, so it must not block or
+	// call the conversation. The unit sets none.
 	Trace func(TraceEvent)
 }
 
@@ -109,13 +110,14 @@ const (
 	TraceAudio      TraceKind = iota + 1 // an output audio delta
 	TraceTranscript                      // an output transcript delta
 	TraceServer                          // any other server event
+	TraceGuard                           // G-b fired (guardLocked): Guard is the firing
 )
 
 // TraceEvent is one event of the primary connection as the reader took it.
 // N is the primary stream's count of samples: before the delta, for audio,
 // and when it came, for a transcript delta or another event; it counts every
 // audio delta from the first, zeros included, whether or not the Output got
-// it (D1).
+// it (D1). A TraceGuard's N is the count when G-b fired.
 type TraceEvent struct {
 	Kind TraceKind
 	N    int64
@@ -129,6 +131,18 @@ type TraceEvent struct {
 	// Event is a TraceServer event's JSON as it came, those the session
 	// does not read included; it is valid only during the call.
 	Event []byte
+	// Guard is a TraceGuard's firing.
+	Guard GuardFiring
+}
+
+// GuardFiring is one firing of G-b in a session (guardLocked): the end of the
+// loud frame it fired at, on the primary stream; the gap from the latest text
+// to it, in ms; and how many undecided words it made unknown, 0 included,
+// which the "voice delivery guard" log line leaves out.
+type GuardFiring struct {
+	FrameEnd int64
+	GapMS    int64
+	Words    int
 }
 
 // Voice opens one K1 GPT-Live conversation for a meeting.

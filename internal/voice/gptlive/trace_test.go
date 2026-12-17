@@ -30,15 +30,25 @@ func (l *traceLog) add(event gptlive.TraceEvent) {
 
 // wait returns the first n events once Trace has been given them; with
 // deltas, the first n audio and transcript deltas, leaving out every other
-// server event.
+// event.
 func (l *traceLog) wait(t *testing.T, n int, deltas bool) []gptlive.TraceEvent {
+	t.Helper()
+	if !deltas {
+		return l.waitKinds(t, n)
+	}
+	return l.waitKinds(t, n, gptlive.TraceAudio, gptlive.TraceTranscript)
+}
+
+// waitKinds returns the first n events of kinds (every kind when none is
+// given) once Trace has been given them.
+func (l *traceLog) waitKinds(t *testing.T, n int, kinds ...gptlive.TraceKind) []gptlive.TraceEvent {
 	t.Helper()
 	deadline := time.Now().Add(testWait)
 	for {
 		l.mu.Lock()
 		events := l.events
-		if deltas {
-			events = slices.DeleteFunc(slices.Clone(events), func(e gptlive.TraceEvent) bool { return e.Kind == gptlive.TraceServer })
+		if len(kinds) > 0 {
+			events = slices.DeleteFunc(slices.Clone(events), func(e gptlive.TraceEvent) bool { return !slices.Contains(kinds, e.Kind) })
 		}
 		if len(events) >= n {
 			got := slices.Clone(events[:n])
@@ -233,5 +243,63 @@ func TestTraceGivesEveryOtherServerEventAsItCame(t *testing.T) {
 	}
 	if err := json.Unmarshal(got[7].Event, &usage); err != nil || usage.ContextWindow.UsageRatio != 0.42 {
 		t.Fatalf("session.usage.updated came as %s, want its context_window.usage_ratio 0.42 as sent", got[7].Event)
+	}
+}
+
+// TestTraceGivesEveryGuardFiring fails if Config.Trace is not given each
+// firing of G-b as the session counts it: the end of the loud frame it fired
+// at, the gap from the latest text to that end, and the words it made unknown,
+// a firing that made none included, which the "voice delivery guard" line
+// leaves out; with the primary stream's count when it fired. The text " Paris"
+// comes at n = 0 and loud audio follows without a break, so its word, its
+// window still open, is undecided when the frame ending at 1,880 ms passes
+// G-b's 1,860 ms: that firing makes it unknown, and the next frame's, at
+// 1,900 ms, makes none.
+func TestTraceGivesEveryGuardFiring(t *testing.T) {
+	fixture := newFixture(t)
+	log := &traceLog{}
+	v, err := gptlive.New(gptlive.Config{
+		URL: fixture.server.URL(), Model: "gpt-live-1.1", BackendModel: "gpt-5.2",
+		Token: func(context.Context) (string, error) { return "access-token", nil },
+		Trace: log.add,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened := make(chan voice.Conversation, 1)
+	go func() {
+		c, err := v.Open(context.Background(), &voice.Start{SessionID: "trace", Audio: make(chan audio.Frame), Out: fixture.output})
+		if err != nil {
+			t.Error(err)
+		}
+		opened <- c
+	}()
+	conn := fixture.server.Connection(t)
+	conn.Start(t)
+	c := <-opened
+	if c == nil {
+		return
+	}
+	defer closeConversation(t, c)
+	c.HoldAudio(false)
+
+	loud := make([]int16, 2400)
+	for i := range loud {
+		loud[i] = int16(8000 - 16000*(i%2))
+	}
+	conn.OutputTranscriptAt(" Paris", 0, 200, "event_1")
+	for range 19 { // 1,900 ms of loud audio: frames end every 20 ms to 45,600
+		conn.OutputAudio(loud)
+	}
+
+	got := log.waitKinds(t, 2, gptlive.TraceGuard)
+	want := []gptlive.TraceEvent{
+		{Kind: gptlive.TraceGuard, N: 45600, Guard: gptlive.GuardFiring{FrameEnd: 45120, GapMS: 1880, Words: 1}},
+		{Kind: gptlive.TraceGuard, N: 45600, Guard: gptlive.GuardFiring{FrameEnd: 45600, GapMS: 1900, Words: 0}},
+	}
+	for i, w := range want {
+		if e := got[i]; e.Kind != w.Kind || e.N != w.N || e.Guard != w.Guard {
+			t.Errorf("G-b firing %d traced as %+v at n = %d, want %+v at n = %d", i, e.Guard, e.N, w.Guard, w.N)
+		}
 	}
 }

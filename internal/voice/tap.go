@@ -121,7 +121,8 @@ func (t *Tap) sendLocked(f audio.Frame) {
 
 // Open starts delivering room audio to a new exchange: first the last replay
 // of the ring (at most tapRing), then each buffer as it is written. A frame
-// stream already open is closed first.
+// stream already open is closed first. ghost-wispr measure gptlive-timeline
+// -burst sends its questions through a Tap opened so.
 func (t *Tap) Open(replay time.Duration) <-chan audio.Frame {
 	t.mu.Lock()
 	defer t.mu.Unlock()
