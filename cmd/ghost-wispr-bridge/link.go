@@ -125,10 +125,16 @@ func (e *metadataStatusError) Error() string {
 }
 
 // idToken mints a Google ID token of the instance's account for audience
-// from the metadata server (spec, "The bridge's identity"), with
-// format=full: the Pi's authorization reads the token's email.
+// (spec, "The bridge's identity").
 func (p *piTarget) idToken(ctx context.Context, audience string) (string, error) {
-	u := p.metadataURL + "/computeMetadata/v1/instance/service-accounts/default/identity?" +
+	return metadataIDToken(ctx, p.metadataURL, audience)
+}
+
+// metadataIDToken mints a Google ID token of the instance's account for
+// audience from the metadata server at metadataURL, with format=full: the
+// Pi's authorization and the broker read the token's email.
+func metadataIDToken(ctx context.Context, metadataURL, audience string) (string, error) {
+	u := metadataURL + "/computeMetadata/v1/instance/service-accounts/default/identity?" +
 		url.Values{"audience": {audience}, "format": {"full"}}.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, http.NoBody)
 	if err != nil {

@@ -162,10 +162,13 @@ func serveBridge(ctx context.Context, s *settings, log *slog.Logger) error {
 	clk := realClock{}
 	audio := make(chan audioIn, audioQueue)
 	sock := newAudioSocket(s.BridgeKey, audio, clk.Now)
+	testers := newBrokerTesters(s.Testers, nil, func(ctx context.Context, audience string) (string, error) {
+		return metadataIDToken(ctx, s.MetadataURL, audience)
+	}, clk.Now) // the system's roots check the broker's certificate
 	deps := &bridgeDeps{
 		API:      newAttendeeClient(s.AttendeeURL, s.AttendeeAPIKey),
 		Link:     newLinkClient(s, nil, clk, log), // the system's roots check the Pi's certificate
-		Calendar: calendar.NewReader(svc, calendar.Filter{OrgDomains: s.OrgDomains, Testers: s.Testers, BotUser: s.CalendarUser}),
+		Calendar: calendar.NewReader(svc, calendar.Filter{OrgDomains: s.OrgDomains, Testers: testers, BotUser: s.CalendarUser}),
 		Clock:    clk,
 		Log:      log,
 		Webhooks: webhooks,
@@ -271,9 +274,9 @@ type settings struct {
 	PiName     string // BRIDGE_PI_NAME: the name the Pi's certificate carries
 	PiAudience string // BRIDGE_PI_AUDIENCE: the audience of the bridge's ID token
 
-	OrgDomains   []string // BRIDGE_ORG_DOMAINS: the domains whose users may organize a call's event
-	Testers      []string // BRIDGE_TESTERS: when set, the only organizers taken
-	CalendarUser string   // BRIDGE_CALENDAR_USER: the bot's Workspace user
+	OrgDomains   []string       // BRIDGE_ORG_DOMAINS: the domains whose users may organize a call's event
+	Testers      testerSettings // BRIDGE_TESTER_GROUP, the only organizers taken, and the broker that answers for it
+	CalendarUser string         // BRIDGE_CALENDAR_USER: the bot's Workspace user
 
 	AttendeeURL    string // BRIDGE_ATTENDEE_URL
 	AttendeeAPIKey string // BRIDGE_ATTENDEE_API_KEY
@@ -329,12 +332,11 @@ func refusedSettings(err error) string {
 }
 
 // settingsFromEnv reads C6's bridge settings. Every one is required except
-// BRIDGE_TESTERS (empty after the tester period), BRIDGE_RUN_SPEC_FILE (the
-// test pool's alone), BRIDGE_PROBE_DNS_ADDRESS (probe_network's) and
-// GHOST_WISPR_SIGNIN_FRONT, which turns the sign-in page's front on at the
-// exact value 1 alone. BRIDGE_DELEGATION_SCOPE is required in the callfault
-// build, which alone reads it (delegationScope). Its error is a
-// settingsRefusal.
+// BRIDGE_RUN_SPEC_FILE (the test pool's alone), BRIDGE_PROBE_DNS_ADDRESS
+// (probe_network's) and GHOST_WISPR_SIGNIN_FRONT, which turns the sign-in
+// page's front on at the exact value 1 alone. BRIDGE_DELEGATION_SCOPE is
+// required in the callfault build, which alone reads it (delegationScope).
+// Its error is a settingsRefusal.
 func settingsFromEnv(getenv func(string) string) (settings, error) {
 	var refused settingsRefusal
 	str := func(key string) string {
@@ -356,12 +358,13 @@ func settingsFromEnv(getenv func(string) string) (settings, error) {
 		}
 		return n
 	}
+	testers, refusedTesters := testerSettingsFromEnv(getenv)
 	s := settings{
 		PiAddress:       str("BRIDGE_PI_ADDRESS"),
 		PiName:          str("BRIDGE_PI_NAME"),
 		PiAudience:      str("BRIDGE_PI_AUDIENCE"),
 		OrgDomains:      list(getenv("BRIDGE_ORG_DOMAINS")),
-		Testers:         list(getenv("BRIDGE_TESTERS")),
+		Testers:         testers,
 		CalendarUser:    str("BRIDGE_CALENDAR_USER"),
 		AttendeeURL:     str("BRIDGE_ATTENDEE_URL"),
 		AttendeeAPIKey:  str("BRIDGE_ATTENDEE_API_KEY"),
@@ -382,6 +385,7 @@ func settingsFromEnv(getenv func(string) string) (settings, error) {
 	if len(s.OrgDomains) == 0 {
 		refused = append(refused, "BRIDGE_ORG_DOMAINS=unset")
 	}
+	refused = append(refused, refusedTesters...)
 	if strings.TrimSpace(s.TLSCert) == "" {
 		refused = append(refused, "BRIDGE_TLS_CERT=unset")
 	}
