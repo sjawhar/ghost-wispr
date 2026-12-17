@@ -629,10 +629,11 @@ def start(unit=RELEASE_UNIT):
         variables.update(env_variables(read("branch.env")))
     write("unit", unit + "\n")
     write("started-s", "%d\n" % (wall_ms(now_ms()) // 1000))
-    # This build runs tts on the Supervisor and gptlive on the exchange loop; no-gptlive is a build
-    # from before the loop, which refuses it.
+    # This build runs tts on the Supervisor and gptlive and dgagent on the exchange loop; no-gptlive
+    # is a build from before the loop, which refuses both, and no-dgagent main's before the Deepgram
+    # voice (#270), which refuses dgagent.
     engine = variables.get("GHOST_WISPR_VOICE_ENGINE", "tts")
-    engines = ("tts",) if "no-gptlive" in SCENARIO else ("tts", "gptlive", "dgagent")
+    engines = ("tts",) if "no-gptlive" in SCENARIO else ("tts", "gptlive") if "no-dgagent" in SCENARIO else ("tts", "gptlive", "dgagent")
     voice_off = "" if engine in engines else 'voice.engine "%s" is not in this build; use "tts"' % engine
     voice = variables.get("GHOST_WISPR_VOICE_ENABLED") == "true"
     wants_listener = voice and variables.get("GHOST_WISPR_VOICE_PAUSED_LISTENER") == "true"
@@ -4951,12 +4952,13 @@ done
 # main's build (follow-up-main). The driver reads the speaker's recording while it records, so the
 # fake arecord writes each sound as it plays (live-render). The ack case plays the 2.5 s question, so
 # that the voice's word can come before it ends. Run and checked alone too (GW_TEST_ONLY=follow-up).
-readonly follow_up_cases='pass main late-answer no-answer end-12000 end-9000 early-first-audio wake wake-late-answer silent dgagent ack late-chime late-chime-early early-ack merged-ack overlay-ack pause lag'
+readonly follow_up_cases='pass main late-answer no-answer end-12000 end-9000 early-first-audio wake wake-late-answer silent dgagent dgagent-refused ack late-chime late-chime-early early-ack merged-ack overlay-ack pause lag'
 run_follow_up_cases() {
   local name scenario follow_args="--step follow-up --question @question.wav --follow-up @follow-up.wav --event-timeout 10"
   for name in $follow_up_cases; do
     case $name in
       pass | dgagent) scenario=follow-up,live-render ;;
+      dgagent-refused) scenario=follow-up,live-render,no-dgagent ;;
       silent) scenario=follow-up,live-render,silent ;;
       wake-late-answer) scenario=follow-up,live-render,follow-up-wake,follow-up-late-answer ;;
       late-chime-early) scenario=follow-up,live-render,follow-up-late-chime,follow-up-late-chime-early ;;
@@ -4966,7 +4968,7 @@ run_follow_up_cases() {
       lag) scenario=follow-up,live-render,arecord-behind-2000,capture-buffer-5000 ;;
       *) scenario=follow-up,live-render,follow-up-$name ;;
     esac
-    if [[ $name == dgagent ]]; then
+    if [[ $name == dgagent || $name == dgagent-refused ]]; then
       # shellcheck disable=SC2086
       launch "follow-up-$name" "$scenario" '' -- $follow_args --engine dgagent
     elif [[ $name == ack || $name == late-chime || $name == late-chime-early || $name == early-ack || $name == merged-ack || $name == overlay-ack ]]; then
@@ -5002,58 +5004,75 @@ late_answers() {
     "$root/$1/state/follow-ups.log" 2>/dev/null
 }
 
-check_follow_up_cases() {
-  local name line i gap starts
+# check_follow_up_pass NAME ENGINE: the pass of the follow-up step on ENGINE: each round's verdict and
+# numbers, the restore as the exchange step's, and every number an interval that holds the fake's true
+# one: exchange_end 10 s after the last word, the first audio 100 ms before the voice's first sound,
+# voice_spoken 2 s after the last word.
+check_follow_up_pass() {
+  local name=$1 engine=$2 line i gap
   local -a deltas
   local -r last_word="the voice's last word"
-  # The pass: each round's verdict and numbers, the restore as the exchange step's, and every number an
-  # interval that holds the fake's true one: exchange_end 10 s after the last word, the first audio
-  # 100 ms before the voice's first sound, voice_spoken 2 s after the last word.
-  expect_rc follow-up-pass 0
+  expect_rc "$name" 0
   for line in 'PASS: precondition: the unit is paused with no active session' \
-    'PASS: loopback: ghost-wispr.service runs with GHOST_WISPR_MIC_DEVICE=Loopback GHOST_WISPR_SPEAKER_DEVICE=plughw:CARD=Loopback,DEV=0,SUBDEV=1 GHOST_WISPR_VOICE_ENABLED=true GHOST_WISPR_VOICE_ENGINE=gptlive' \
+    "PASS: loopback: ghost-wispr.service runs with GHOST_WISPR_MIC_DEVICE=Loopback GHOST_WISPR_SPEAKER_DEVICE=plughw:CARD=Loopback,DEV=0,SUBDEV=1 GHOST_WISPR_VOICE_ENABLED=true GHOST_WISPR_VOICE_ENGINE=$engine" \
     'PASS: voice timing log: the journal of ghost-wispr.service reads from its restart' \
-    'NOTE: follow-up gptlive round 1 (7 s): ' 'NOTE: follow-up gptlive round 2 (11 s): ' \
-    'NOTE: follow-up gptlive round 3 (7 s): ' 'NOTE: follow-up gptlive round 4 (11 s): ' \
-    "PASS: follow-up gptlive: the voice answered both follow-ups 7 s after its last word, and neither 11 s after it" \
-    "PASS: follow-up gptlive: exchange_end " "after $last_word in every round, within 9500 to 10500 ms" \
-    "PASS: follow-up gptlive: first_audio " "after the voice's first sound in every round, within -500 to 100 ms" \
+    "NOTE: follow-up $engine round 1 (7 s): " "NOTE: follow-up $engine round 2 (11 s): " \
+    "NOTE: follow-up $engine round 3 (7 s): " "NOTE: follow-up $engine round 4 (11 s): " \
+    "PASS: follow-up $engine: the voice answered both follow-ups 7 s after its last word, and neither 11 s after it" \
+    "PASS: follow-up $engine: exchange_end " "after $last_word in every round, within 9500 to 10500 ms" \
+    "PASS: follow-up $engine: first_audio " "after the voice's first sound in every round, within -500 to 100 ms" \
     'PASS: restore: capture paused' 'PASS: restore: ghost-wispr.service stopped' \
     'PASS: restore: .env is byte for byte as before (cmp)' 'PASS: restore: the saved capture state is 1 again' \
     'PASS: restore: /api/status reads paused'; do
-    expect_line follow-up-pass "$line"
+    expect_line "$name" "$line"
   done
-  expect_no_line follow-up-pass 'FAIL'
-  expect_no_line follow-up-pass 'UNKNOWN'
-  expect_no_line follow-up-pass 'logs no exchange_end'
-  follow_json follow-up-pass '.step == "follow-up" and (.engines | length) == 1 and .engines[0].engine == "gptlive" and .engines[0].exchange_end_logged == true'
-  follow_json follow-up-pass '[.engines[0].rounds[] | .gap_ms] == [7000, 11000, 7000, 11000] and all(.engines[0].rounds[]; .outcome == "pass")'
-  follow_json follow-up-pass 'all(.engines[0].rounds[]; .exchange_end_after_last_word_ms[0] <= 10000 and 10000 <= .exchange_end_after_last_word_ms[1] and .exchange_end_reason == "quiet")'
-  follow_json follow-up-pass 'all(.engines[0].rounds[]; .first_audio_lead_ms[0] <= -100 and -100 <= .first_audio_lead_ms[1])'
-  follow_json follow-up-pass 'all(.engines[0].rounds[]; .voice_spoken_after_last_word_ms[0] <= 2000 and 2000 <= .voice_spoken_after_last_word_ms[1])'
-  follow_json follow-up-pass 'all(.engines[0].rounds[]; .follow_up_after_last_word_ms[0] >= .gap_ms and .follow_up_wake == false and .question_wake == true)'
-  follow_json follow-up-pass '[.engines[0].rounds[] | .follow_up_answer_after_clip_ms != null] == [true, false, true, false]'
+  expect_no_line "$name" 'FAIL'
+  expect_no_line "$name" 'UNKNOWN'
+  expect_no_line "$name" 'logs no exchange_end'
+  follow_json "$name" ".step == \"follow-up\" and (.engines | length) == 1 and .engines[0].engine == \"$engine\" and .engines[0].exchange_end_logged == true"
+  follow_json "$name" '[.engines[0].rounds[] | .gap_ms] == [7000, 11000, 7000, 11000] and all(.engines[0].rounds[]; .outcome == "pass")'
+  follow_json "$name" 'all(.engines[0].rounds[]; .exchange_end_after_last_word_ms[0] <= 10000 and 10000 <= .exchange_end_after_last_word_ms[1] and .exchange_end_reason == "quiet")'
+  follow_json "$name" 'all(.engines[0].rounds[]; .first_audio_lead_ms[0] <= -100 and -100 <= .first_audio_lead_ms[1])'
+  follow_json "$name" 'all(.engines[0].rounds[]; .voice_spoken_after_last_word_ms[0] <= 2000 and 2000 <= .voice_spoken_after_last_word_ms[1])'
+  follow_json "$name" 'all(.engines[0].rounds[]; .follow_up_after_last_word_ms[0] >= .gap_ms and .follow_up_wake == false and .question_wake == true)'
+  follow_json "$name" '[.engines[0].rounds[] | .follow_up_answer_after_clip_ms != null] == [true, false, true, false]'
   # By the fake's own clock: the 7 s follow-ups came inside the exchange and the 11 s ones after it,
   # each played at least its gap after the true last word, and soon enough after it that the 7 s one
   # still lands inside the 10 s window.
-  [[ $(awk '$1 == "follow-up" { printf "%s ", $4 }' "$root/follow-up-pass/state/follow-ups.log" 2>/dev/null) == 'inside after inside after ' ]] \
-    || check_failed "follow-up-pass: the fake heard the follow-ups as $(awk '$1 == "follow-up" { printf "%s ", $4 }' "$root/follow-up-pass/state/follow-ups.log" 2>/dev/null), want inside after inside after"
-  mapfile -t deltas < <(follow_up_starts follow-up-pass)
+  [[ $(awk '$1 == "follow-up" { printf "%s ", $4 }' "$root/$name/state/follow-ups.log" 2>/dev/null) == 'inside after inside after ' ]] \
+    || check_failed "$name: the fake heard the follow-ups as $(awk '$1 == "follow-up" { printf "%s ", $4 }' "$root/$name/state/follow-ups.log" 2>/dev/null), want inside after inside after"
+  mapfile -t deltas < <(follow_up_starts "$name")
   if ((${#deltas[@]} != 4)); then
-    check_failed "follow-up-pass: the fake logged ${#deltas[@]} follow-ups, want 4"
+    check_failed "$name: the fake logged ${#deltas[@]} follow-ups, want 4"
   else
     for i in 0 1 2 3; do
       gap=$((i % 2 == 0 ? 7000 : 11000))
       ((deltas[i] >= gap && deltas[i] < gap + 2000)) \
-        || check_failed "follow-up-pass: follow-up $((i + 1)) began ${deltas[i]} ms after the voice's true last word, want $gap to $((gap + 2000)) ms"
+        || check_failed "$name: follow-up $((i + 1)) began ${deltas[i]} ms after the voice's true last word, want $gap to $((gap + 2000)) ms"
     done
   fi
-  [[ $(grep -c "$root/follow-up-pass/follow-up.wav" "$root/follow-up-pass/state/aplay.log" 2>/dev/null) == 4 &&
-    $(grep -c "$root/follow-up-pass/question.wav" "$root/follow-up-pass/state/aplay.log" 2>/dev/null) == 4 ]] \
-    || check_failed "follow-up-pass: aplay did not play four questions and four follow-ups: $(tr '\n' '|' <"$root/follow-up-pass/state/aplay.log" 2>/dev/null)"
-  grep -Fq -- '-D plughw:CARD=Loopback,DEV=1,SUBDEV=1 ' "$root/follow-up-pass/state/arecord.log" 2>/dev/null \
-    || check_failed "follow-up-pass: arecord did not record the speaker's side of the loopback: $(cat "$root/follow-up-pass/state/arecord.log" 2>/dev/null)"
-  expect_no_leftovers follow-up-pass
+  [[ $(grep -c "$root/$name/follow-up.wav" "$root/$name/state/aplay.log" 2>/dev/null) == 4 &&
+    $(grep -c "$root/$name/question.wav" "$root/$name/state/aplay.log" 2>/dev/null) == 4 ]] \
+    || check_failed "$name: aplay did not play four questions and four follow-ups: $(tr '\n' '|' <"$root/$name/state/aplay.log" 2>/dev/null)"
+  grep -Fq -- '-D plughw:CARD=Loopback,DEV=1,SUBDEV=1 ' "$root/$name/state/arecord.log" 2>/dev/null \
+    || check_failed "$name: arecord did not record the speaker's side of the loopback: $(cat "$root/$name/state/arecord.log" 2>/dev/null)"
+  expect_no_leftovers "$name"
+}
+
+check_follow_up_cases() {
+  local name line i gap starts
+  local -a deltas
+  local -r last_word="the voice's last word"
+  # The pass, on GPT-Live, and on the Deepgram voice (--engine dgagent), which this build ships: the
+  # same rounds, the same verdicts.
+  check_follow_up_pass follow-up-pass gptlive
+  check_follow_up_pass follow-up-dgagent dgagent
+  # The negative control: a build without the Deepgram voice (no-dgagent, main's before #270) refuses
+  # --engine dgagent, as scripted reads a refusal: UNKNOWN, and no round runs.
+  expect_rc follow-up-dgagent-refused 2
+  expect_line follow-up-dgagent-refused 'UNKNOWN: follow-up dgagent: this build refuses voice.engine dgagent: voice.engine "dgagent" is not in this build'
+  expect_no_line follow-up-dgagent-refused 'NOTE: follow-up dgagent round'
+  expect_restored follow-up-dgagent-refused
 
   # Main's build: no exchange_end line, so the clips decide; its 11 s follow-ups are answered, and its
   # first audio, seconds before the answer's sound, is a NOTE only.
@@ -5171,12 +5190,6 @@ check_follow_up_cases() {
   # wake the round is UNKNOWN either way.
   [[ $(late_answers follow-up-wake-late-answer) == '800 800 ' ]] \
     || check_failed "follow-up-wake-late-answer: the fake's answers to the follow-ups after the exchange began '$(late_answers follow-up-wake-late-answer)' ms after them, want '800 800 '"
-
-  # --engine dgagent runs as scripted runs it: this build refuses it, UNKNOWN.
-  expect_rc follow-up-dgagent 2
-  expect_line follow-up-dgagent 'UNKNOWN: follow-up dgagent: this build refuses voice.engine dgagent: voice.engine "dgagent" is not in this build'
-  expect_no_line follow-up-dgagent 'NOTE: follow-up dgagent round'
-
 
   # A separate early acknowledgement is the first speech, not the later answer. Acknowledgement
   # merged with the real 240 ms wake PCM cannot be separated confidently: UNKNOWN, never a false
