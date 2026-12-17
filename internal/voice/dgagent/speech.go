@@ -71,11 +71,15 @@ type speech struct {
 	frags    int           // its fragments so far, which number their keys (session.mu)
 	outcome  voice.Outcome // 0 until decided, then final (session.mu)
 	watching int64         // the settled count a watch waits for (session.mu)
-	pb       *audio.Playback
-	ctx      context.Context // its writes; ends when it is dropped
-	stop     context.CancelFunc
-	writeMu  sync.Mutex   // one write at a time
-	written  atomic.Int64 // samples its Playback took, from writes that returned
+	// writing says a write of its Playback is under way: its samples may be
+	// queued though written does not count them yet, so nothing decides it
+	// (outcomeLocked). session.mu.
+	writing bool
+	pb      *audio.Playback
+	ctx     context.Context // its writes; ends when it is dropped
+	stop    context.CancelFunc
+	writeMu sync.Mutex   // one write at a time
+	written atomic.Int64 // samples its Playback took, from writes that returned (session.mu to add)
 }
 
 // speechItem is a message of the agent's audio for the player.
@@ -89,11 +93,12 @@ type speechItem struct {
 type pausePoint int
 
 const (
-	pauseTaken   pausePoint = iota + 1 // next() took an item from the queue, before its Playback begins
-	pauseBegun                         // its Playback is begun, before the item's first write
-	pauseWrote                         // a write of the item returned, before the next one
-	pauseSettled                       // a settle watch woke, before it decides
-	pauseCutting                       // a stop judged its speeches, before it takes s.mu to Cancel
+	pauseTaken    pausePoint = iota + 1 // next() took an item from the queue, before its Playback begins
+	pauseBegun                          // its Playback is begun, before the item's first write
+	pauseWrote                          // a write of the item returned, before the next one
+	pauseSettled                        // a settle watch woke, before it decides
+	pauseCutting                        // a stop judged its speeches, before it takes s.mu to Cancel
+	pauseReturned                       // a write returned queued, before its samples are counted
 )
 
 // pauseFunc is a test's hold of the player at a pausePoint.
@@ -137,10 +142,12 @@ func (s *session) newReplyLocked() *speech {
 // Deepgram's messages are one PCM16 stream, which a message may end inside
 // a sample of: the session takes whole samples (alignLocked), so the samples
 // of a reply that begins at a message with half a sample before it, such as
-// a call's answer, are whole, not shifted by a byte.
+// a call's answer, are whole, not shifted by a byte. A message begins its
+// reply, with the hold it begins under, though it holds no whole sample yet:
+// its byte is that reply's first (Sol's review of PR #270 at 814f939c).
 func (s *session) agentAudio(pcm []byte) {
 	s.mu.Lock()
-	if s.ended {
+	if s.ended || len(pcm) == 0 || !s.waitAnswerLocked() {
 		s.mu.Unlock()
 		return
 	}
@@ -154,15 +161,15 @@ func (s *session) agentAudio(pcm []byte) {
 		s.mu.Unlock()
 		return
 	}
-	if len(pcm) == 0 {
-		s.mu.Unlock()
-		return
-	}
 	var sp *speech
 	if s.newAudio {
 		sp = s.newReplyLocked() // a call's answer
 	} else {
 		sp = s.replyLocked()
+	}
+	if len(pcm) == 0 {
+		s.mu.Unlock()
+		return
 	}
 	sp.received += len(pcm)
 	var stopped []*speech
@@ -361,13 +368,7 @@ func (s *session) play() {
 		sp.writeMu.Unlock()
 		if err != nil {
 			s.playFailed(sp, err)
-			continue
 		}
-		s.mu.Lock()
-		if sp.sealed && !s.ended {
-			s.decideAllLocked()
-		}
-		s.mu.Unlock()
 	}
 }
 
@@ -452,10 +453,29 @@ func (s *session) onSpeech(e audio.SpeechEvent) {
 func (s *session) writeSpeech(sp *speech, pb *audio.Playback, pcm []byte) error {
 	for len(pcm) > 0 {
 		n := min(speechFrame, len(pcm))
-		if err := pb.Write(sp.ctx, pcm[:n], speechFormat); err != nil {
+		// The write and its count are one step to a decision: from before
+		// the write until its samples are counted, the reply is writing,
+		// and no decision reads a count that leaves out samples the
+		// Output holds (Sol's review of PR #270 at 814f939c).
+		s.mu.Lock()
+		sp.writing = true
+		s.mu.Unlock()
+		err := pb.Write(sp.ctx, pcm[:n], speechFormat)
+		if err == nil {
+			s.pauseAt(pauseReturned, sp)
+		}
+		s.mu.Lock()
+		if err == nil {
+			sp.written.Add(int64(n / 2))
+		}
+		sp.writing = false
+		if sp.sealed && sp.outcome == 0 && !s.ended {
+			s.decideAllLocked() // a decision may have waited on this write
+		}
+		s.mu.Unlock()
+		if err != nil {
 			return err
 		}
-		sp.written.Add(int64(n / 2))
 		pcm = pcm[n:]
 		s.pauseAt(pauseWrote, sp)
 	}

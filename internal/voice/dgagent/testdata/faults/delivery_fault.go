@@ -33,6 +33,7 @@ import (
 //	saved_unknown          Saved gives unknown words once every possible owner's last sample reached a returned device write (Sol's round 4)
 //	any_cancel_held        a plain hold holds written samples whatever Cancel ended their Playback, an outside one too (Sol's round 5 at 62633786)
 //	defer_delivered        each Delivered is sent at the next decision, one step late
+//	stale_write_count      a decision reads the written count while a write is under way (Sol's review at 814f939c)
 var deliveryFault = os.Getenv("DGAGENT_DELIVERY_FAULT")
 
 // Delivery (K1): what the room heard of the agent's words. Every word of a
@@ -118,12 +119,14 @@ func (s *session) decideAllLocked() {
 // written ones to its own Cancel, heldCut; the unwritten ones to its drop,
 // heldOnly); unknown when any was lost otherwise (a failure, another
 // Cancel, the backlog, Close); else confirmed. A written sample neither
-// settled nor cut is watched (watchLocked). s.mu is held.
+// settled nor cut is watched (watchLocked). Nothing decides from a count a
+// write under way may leave behind (writing): the write's own end decides
+// again. s.mu is held.
 func (s *session) outcomeLocked(sp *speech) voice.Outcome {
 	if sp.unknown {
 		return voice.OutcomeUnknown
 	}
-	if !sp.sealed && deliveryFault != "confirm_unsealed" {
+	if !sp.sealed && deliveryFault != "confirm_unsealed" || sp.writing && deliveryFault != "stale_write_count" {
 		return 0
 	}
 	total := int64(sp.received / 2)

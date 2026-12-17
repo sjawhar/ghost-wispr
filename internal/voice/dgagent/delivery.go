@@ -72,12 +72,14 @@ func (s *session) decideAllLocked() {
 // written ones to its own Cancel, heldCut; the unwritten ones to its drop,
 // heldOnly); unknown when any was lost otherwise (a failure, another
 // Cancel, the backlog, Close); else confirmed. A written sample neither
-// settled nor cut is watched (watchLocked). s.mu is held.
+// settled nor cut is watched (watchLocked). Nothing decides from a count a
+// write under way may leave behind (writing): the write's own end decides
+// again. s.mu is held.
 func (s *session) outcomeLocked(sp *speech) voice.Outcome {
 	if sp.unknown {
 		return voice.OutcomeUnknown
 	}
-	if !sp.sealed {
+	if !sp.sealed || sp.writing {
 		return 0
 	}
 	total := int64(sp.received / 2)

@@ -89,6 +89,15 @@ type session struct {
 	// one once it has the result. Neither applies while the room's cut
 	// stands: what comes then is the cut reply's.
 	newWords, newAudio bool
+	// answerSent is closed when the answers being sent (answersInFlight)
+	// have all returned; nil while none is. The agent's words and audio wait
+	// for it (waitAnswerLocked). answersSent counts the answers that went
+	// out, and turns the room's turns and UserStartedSpeaking, so that an
+	// answer not sent puts back only the boundary nothing moved since.
+	answerSent      chan struct{}
+	answersInFlight int
+	answersSent     int
+	turns           int
 	// context is how many characters of prompt and History Deepgram holds:
 	// the Settings', and every update's since (Context).
 	context int
@@ -230,6 +239,14 @@ func (s *session) noteLocked(text string, at time.Time) {
 // Answer sends call callID's result in one FunctionCallResponse, with the
 // request's thought_signature when it had one.
 //
+// The answer is a reply of its own: what Deepgram sends next, words or
+// audio, begins it (newWords, newAudio). Answer moves that boundary before
+// it sends, so that no answer audio can come before it, but no message is
+// taken while the send is under way (waitAnswerLocked), and an answer that
+// was not sent puts the boundary back: a context that ended changes
+// nothing, and a failed write restores it (Sol's review of PR #270 at
+// 814f939c).
+//
 //nolint:gocritic // voice.Conversation fixes Result as a value argument.
 func (s *session) Answer(ctx context.Context, callID string, r tools.Result) error {
 	s.mu.Lock()
@@ -246,30 +263,81 @@ func (s *session) Answer(ctx context.Context, callID string, r tools.Result) err
 		s.mu.Unlock()
 		return fmt.Errorf("dgagent: call %s is already answered", plainID(callID))
 	}
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return err
+	}
 	c.answering = true
-	// The answer is a reply of its own: what Deepgram sends next, words or
-	// audio, begins it. The reply under way stays current until then, so a
-	// cut of the room's still finds it and drops its audio in flight
-	// (newWords, newAudio); the answer does not seal it. A reply whose
-	// AgentAudioDone came before the answer has had its words: the agent's
-	// next words belong to it no longer (textFloor), while those of a reply
-	// still under way may still come.
+	// The reply under way stays current until the answer's first message, so
+	// a cut of the room's still finds it and drops its audio in flight; the
+	// answer does not seal it. A reply whose AgentAudioDone came before the
+	// answer has had its words: the agent's next words belong to it no
+	// longer (textFloor), while those of a reply still under way may still
+	// come.
+	prior := answerBoundary{newWords: s.newWords, newAudio: s.newAudio, last: s.last, textFloor: s.textFloor}
+	turns, sent := s.turns, s.answersSent
 	s.newWords, s.newAudio = true, true
 	s.last = nil
 	for s.textFloor < len(s.speeches) && s.speeches[s.textFloor].sealed {
 		s.textFloor++
 	}
-	s.mu.Unlock()
-	err := ctx.Err()
-	if err == nil {
-		err = s.writeJSON(functionCallResponse{
-			Type: "FunctionCallResponse", ID: c.fn.ID, Name: c.fn.Name, Content: r.Output, ThoughtSignature: c.fn.ThoughtSignature,
-		})
+	s.answersInFlight++
+	if s.answerSent == nil {
+		s.answerSent = make(chan struct{})
 	}
+	s.mu.Unlock()
+	err := s.writeJSON(functionCallResponse{
+		Type: "FunctionCallResponse", ID: c.fn.ID, Name: c.fn.Name, Content: r.Output, ThoughtSignature: c.fn.ThoughtSignature,
+	})
 	s.mu.Lock()
 	c.answering, c.answered = false, err == nil
+	switch {
+	case err == nil:
+		s.answersSent++
+	case s.answersSent == sent:
+		// No answer went out since this one moved the boundary, and no
+		// message was taken meanwhile: Deepgram's next words and audio are
+		// what they were. A room's turn since keeps its own boundary.
+		s.newWords, s.newAudio = prior.newWords, prior.newAudio
+		if s.turns == turns {
+			if s.last == nil {
+				s.last = prior.last
+			}
+			s.textFloor = prior.textFloor
+		}
+	}
+	s.answersInFlight--
+	if s.answersInFlight == 0 {
+		close(s.answerSent)
+		s.answerSent = nil
+	}
 	s.mu.Unlock()
 	return err
+}
+
+// answerBoundary is the reply boundary an Answer moves (Answer).
+type answerBoundary struct {
+	newWords, newAudio bool
+	last               *speech
+	textFloor          int
+}
+
+// waitAnswerLocked waits, s.mu released meanwhile, while an answer's send is
+// under way: until it returns, the reply boundary it moves is not known.
+// False once the session ends. s.mu is held.
+func (s *session) waitAnswerLocked() bool {
+	for s.answerSent != nil && !s.ended {
+		sent := s.answerSent
+		s.mu.Unlock()
+		select {
+		case <-sent:
+			s.mu.Lock()
+		case <-s.ctx.Done():
+			s.mu.Lock()
+			return false
+		}
+	}
+	return !s.ended
 }
 
 // Pending counts the calls whose answer has not ended.
@@ -511,6 +579,7 @@ func (s *session) heard(text string) {
 	}
 	s.last = nil
 	s.textFloor = len(s.speeches)
+	s.turns++
 	s.saved = append(s.saved, savedTurn{SeedTurn: voice.SeedTurn{Role: "user", Text: text, At: now}})
 	s.mu.Unlock()
 	s.emit(&voice.TalkEvent{Kind: voice.Heard, Text: text, At: now})
@@ -531,7 +600,7 @@ func (s *session) said(text string) {
 	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.ended {
+	if s.ended || !s.waitAnswerLocked() {
 		return
 	}
 	// A late sentence can still belong to the interrupted reply. Only its
@@ -600,6 +669,7 @@ func (s *session) userSpoke() {
 		return
 	}
 	s.last = nil
+	s.turns++
 	if sp := s.current; sp != nil && !sp.sealed {
 		s.cut = true
 	}
