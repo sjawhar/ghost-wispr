@@ -176,44 +176,40 @@ func withoutAdditionalProperties(schema json.RawMessage) json.RawMessage {
 	return out
 }
 
-// subschemas are the JSON Schema keywords whose value is a schema or an array
-// of schemas, and schemaMaps those whose value maps names to schemas: a key of
-// properties is a parameter's name, never a keyword, though the name be
-// additionalProperties (Sol's review of PR #300 at 5a0c00d0). Any other
-// keyword's value, such as enum's, const's or default's, is data, and nothing
-// in it is a keyword.
+// dataKeywords hold data, not schemas: nothing in their values is a keyword.
+// nameMaps map names to schemas: a key there is a name, never a keyword,
+// though the name be additionalProperties (Sol's review of PR #300 at
+// 5a0c00d0), and each value is a schema (dependencies' may also be a list of
+// names). Every other keyword's value is walked as schemas, known or not
+// (contentSchema, items, anyOf, an extension's): an allow-list of schema
+// keywords misses one (Sol's review at bd080b5b), and Gemini refuses
+// additionalProperties wherever it stands.
 var (
-	subschemas = map[string]bool{
-		"items": true, "prefixItems": true, "additionalItems": true, "contains": true, "anyOf": true, "allOf": true, "oneOf": true,
-		"not": true, "if": true, "then": true, "else": true, "propertyNames": true, "unevaluatedItems": true, "unevaluatedProperties": true,
-	}
-	schemaMaps = map[string]bool{"properties": true, "patternProperties": true, "$defs": true, "definitions": true, "dependentSchemas": true}
+	dataKeywords = map[string]bool{"enum": true, "const": true, "default": true, "examples": true}
+	nameMaps     = map[string]bool{"properties": true, "patternProperties": true, "$defs": true, "definitions": true, "dependentSchemas": true, "dependencies": true}
 )
 
-// stripKeyword takes additionalProperties out of the schema object v and out
-// of each schema in it, reached through subschemas and schemaMaps only. A
-// boolean schema has no keywords.
+// stripKeyword takes additionalProperties out of each schema object in v, the
+// schema v is or each in a list of them: every object it walks is a schema
+// object, all but the values of dataKeywords and the name maps themselves.
 func stripKeyword(v any) {
-	schema, ok := v.(map[string]any)
-	if !ok {
-		return
-	}
-	delete(schema, "additionalProperties")
-	for keyword, value := range schema {
-		switch {
-		case subschemas[keyword]:
-			if list, ok := value.([]any); ok {
-				for _, s := range list {
-					stripKeyword(s)
-				}
-			} else {
-				stripKeyword(value)
-			}
-		case schemaMaps[keyword]:
-			if named, ok := value.(map[string]any); ok {
+	switch x := v.(type) {
+	case []any:
+		for _, e := range x {
+			stripKeyword(e)
+		}
+	case map[string]any:
+		delete(x, "additionalProperties")
+		for keyword, value := range x {
+			named, isMap := value.(map[string]any)
+			switch {
+			case dataKeywords[keyword]:
+			case nameMaps[keyword] && isMap:
 				for _, s := range named {
 					stripKeyword(s)
 				}
+			default:
+				stripKeyword(value)
 			}
 		}
 	}

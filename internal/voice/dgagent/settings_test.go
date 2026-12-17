@@ -222,11 +222,52 @@ func TestGeminiKeepsAParameterNamedAdditionalProperties(t *testing.T) {
 		`"patternProperties":{"^x-":{"type":"object"}},` +
 		`"$defs":{"additionalProperties":{"type":"object"}},` +
 		`"required":["additionalProperties","tags"]}`
-	o := open(t, tools.Function{Name: "named", Description: "A parameter named additionalProperties", Parameters: in})
-	same := func(got json.RawMessage, want string) bool {
-		var g, w any
-		return json.Unmarshal(got, &g) == nil && json.Unmarshal([]byte(want), &w) == nil && reflect.DeepEqual(g, w)
-	}
+	checkGeminiSchema(t, in, want)
+	t.Run("control: a parameter dropped with its name still required", func(t *testing.T) {
+		dropped := strings.Replace(want, `"additionalProperties":{"type":"object","properties":{"key":{"type":"string"}}},`, "", 1)
+		if dropped == want || sameJSON(json.RawMessage(dropped), want) {
+			t.Fatal("the comparison cannot tell a dropped parameter")
+		}
+	})
+}
+
+// TestGeminiStripsTheKeywordAtEverySchemaPosition fails if the google entry
+// keeps the keyword additionalProperties in a schema the walk reached through
+// a keyword it does not name (Sol's review of PR #300 at bd080b5b): under
+// contentSchema, in a schema-valued dependency, even one named
+// additionalProperties, or under an extension keyword nobody wrote down; or
+// if it changes a dependency's list of names, or data that holds the name
+// (enum, const, default, examples).
+func TestGeminiStripsTheKeywordAtEverySchemaPosition(t *testing.T) {
+	in := json.RawMessage(`{"type":"object",` +
+		`"properties":{` +
+		`"blob":{"type":"string","contentMediaType":"application/json","contentSchema":{"type":"object","additionalProperties":false}},` +
+		`"kind":{"enum":[{"additionalProperties":false}],"const":{"additionalProperties":false},` +
+		`"default":{"additionalProperties":false},"examples":[{"additionalProperties":false}]}},` +
+		`"dependencies":{"additionalProperties":{"type":"object","additionalProperties":false},"blob":["kind"]},` +
+		`"x-made-up":{"type":"object","properties":{"deep":{"x-also-made-up":[{"type":"object","additionalProperties":false}]}},"additionalProperties":false},` +
+		`"additionalProperties":false}`)
+	want := `{"type":"object",` +
+		`"properties":{` +
+		`"blob":{"type":"string","contentMediaType":"application/json","contentSchema":{"type":"object"}},` +
+		`"kind":{"enum":[{"additionalProperties":false}],"const":{"additionalProperties":false},` +
+		`"default":{"additionalProperties":false},"examples":[{"additionalProperties":false}]}},` +
+		`"dependencies":{"additionalProperties":{"type":"object"},"blob":["kind"]},` +
+		`"x-made-up":{"type":"object","properties":{"deep":{"x-also-made-up":[{"type":"object"}]}}}}`
+	checkGeminiSchema(t, in, want)
+}
+
+// sameJSON reports whether got and want are the same JSON value.
+func sameJSON(got json.RawMessage, want string) bool {
+	var g, w any
+	return json.Unmarshal(got, &g) == nil && json.Unmarshal([]byte(want), &w) == nil && reflect.DeepEqual(g, w)
+}
+
+// checkGeminiSchema fails unless the google entry declares a function with
+// parameters in as want, and every other entry declares in as it is.
+func checkGeminiSchema(t *testing.T, in json.RawMessage, want string) {
+	t.Helper()
+	o := open(t, tools.Function{Name: "schema", Description: "A schema to strip", Parameters: in})
 	seen := 0
 	for _, think := range o.settings.Agent.Think {
 		if len(think.Functions) != 1 {
@@ -235,22 +276,16 @@ func TestGeminiKeepsAParameterNamedAdditionalProperties(t *testing.T) {
 		got := think.Functions[0].Parameters
 		if think.Provider.Type == "google" {
 			seen++
-			if !same(got, want) {
+			if !sameJSON(got, want) {
 				t.Errorf("google declares %s\nwant %s", got, want)
 			}
-		} else if !same(got, string(in)) {
+		} else if !sameJSON(got, string(in)) {
 			t.Errorf("%s declares %s, want tools' schema as it is", think.Provider.Type, got)
 		}
 	}
 	if seen != 1 {
 		t.Fatalf("Settings carry %d google entries, want 1", seen)
 	}
-	t.Run("control: a parameter dropped with its name still required", func(t *testing.T) {
-		dropped := strings.Replace(want, `"additionalProperties":{"type":"object","properties":{"key":{"type":"string"}}},`, "", 1)
-		if dropped == want || same(json.RawMessage(dropped), want) {
-			t.Fatal("the comparison cannot tell a dropped parameter")
-		}
-	})
 }
 
 // functionParameters is the parameters of the function named name.
