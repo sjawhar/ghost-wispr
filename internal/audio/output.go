@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync"
 	"time"
+	"weak"
 
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 )
@@ -70,6 +71,11 @@ var (
 	// ErrCancelled ends a playback that Cancel, or a PortAudio teardown,
 	// silenced.
 	ErrCancelled = errors.New("speaker playback cancelled")
+	// ErrDeviceLost ends a playback some of whose samples the device
+	// discarded where no replay could give them back, or held unsettled
+	// before such a loss (Output.lose): what it settled before stays, and
+	// no more of it settles.
+	ErrDeviceLost = errors.New("speaker device lost audio it was given")
 	// ErrFrameTooLong is what Write returns for a frame longer than
 	// MaxWriteFrame.
 	ErrFrameTooLong = errors.New("frame longer than 20 ms")
@@ -265,6 +271,14 @@ type Output struct {
 	// frame's samples.
 	safeFrame, historyFrames uint64
 	frameSamples             int
+	// playbacks is each playback Begin made, held weakly, so that a device
+	// loss can end those it reaches (lose) without keeping any alive.
+	// lossSafe is safeFrame when the device last lost audio no replay could
+	// give back, and lostThrough the last frame it lost: no playback's
+	// settled prefix crosses a frame in (lossSafe, lostThrough], whatever a
+	// later account says (settledLocked).
+	playbacks             []weak.Pointer[Playback]
+	lossSafe, lostThrough uint64
 	// pos is how many samples the open stream has been given, the position
 	// of the next frame.
 	pos int64
@@ -589,13 +603,17 @@ type Playback struct {
 	// counted at the stream position it lands at (land). marks is a ring of
 	// the last frames that hold any of them, markN of them from markHead:
 	// each frame's number and how many of its samples land in it or before
-	// it; samples before markFloor are older than the ring. dropped is how
-	// many landed before the first one the resampler held when a Cancel,
-	// a failure or Close dropped them, which no stream takes; -1 when none
-	// were dropped (SampleTaken).
+	// it. ringFloor is how many samples are older than the ring, which
+	// SampleTaken no longer times; markFloor is how many of those had
+	// settled when their mark left it, the settled prefix with no mark left
+	// (settledAt), which a mark that leaves unsettled does not raise.
+	// dropped is how many landed before the first one the resampler held
+	// when a Cancel, a failure or Close dropped them, which no stream takes;
+	// -1 when none were dropped (SampleTaken).
 	taken           int64
 	marks           []sampleMark
 	markHead, markN int
+	ringFloor       int64
 	markFloor       int64
 	dropped         int64
 	unlanding       int64 // scratch of dropLanded
@@ -760,7 +778,14 @@ func (o *Output) Begin(input string, owner any) *Playback {
 		marks: make([]sampleMark, marksFor(o.historyFrames))}
 	if o.closed {
 		p.gen = &playGen{err: ErrOutputClosed}
+		return p
 	}
+	// A device loss can reach only a playback whose generation runs.
+	o.playbacks = slices.DeleteFunc(o.playbacks, func(w weak.Pointer[Playback]) bool {
+		q := w.Value()
+		return q == nil || q.gen.err != nil
+	})
+	o.playbacks = append(o.playbacks, weak.Make(p))
 	return p
 }
 
@@ -909,7 +934,7 @@ func (p *Playback) SampleTaken(k int64) (at time.Time, mono int64, ok bool) {
 	o := p.out
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if k < p.markFloor || k >= p.taken || p.dropped >= 0 && k >= p.dropped || p.markN == 0 {
+	if k < p.ringFloor || k >= p.taken || p.dropped >= 0 && k >= p.dropped || p.markN == 0 {
 		return time.Time{}, 0, false
 	}
 	// The first frame whose count of samples landed passes k holds it.
@@ -942,7 +967,8 @@ func (p *Playback) Settled() (k int64, gone bool) {
 }
 
 // WaitSettled waits for the requested prefix, the end of the generation, or
-// the context. A stream failure closes the receipt as ErrOutputClosed.
+// the context. A cut or a device loss ends the wait with ErrCancelled or
+// ErrDeviceLost; a stream failure closes the receipt as ErrOutputClosed.
 func (p *Playback) WaitSettled(ctx context.Context, k int64) error {
 	o := p.out
 	o.mu.Lock()
@@ -952,9 +978,9 @@ func (p *Playback) WaitSettled(ctx context.Context, k int64) error {
 		if p.settledLocked() >= k {
 			return nil
 		}
-		if p.gen.err != nil {
-			if errors.Is(p.gen.err, ErrCancelled) {
-				return ErrCancelled
+		if err := p.gen.err; err != nil {
+			if errors.Is(err, ErrCancelled) || errors.Is(err, ErrDeviceLost) {
+				return err
 			}
 			return ErrOutputClosed
 		}
@@ -979,18 +1005,87 @@ func (p *Playback) mark(frame uint64) {
 		}
 	}
 	if p.markN == len(p.marks) {
-		if p.marks[p.markHead].frame <= p.out.safeFrame {
-			p.markFloor = p.marks[p.markHead].end
+		oldest := p.marks[p.markHead]
+		safe := p.out.safeFrame
+		if p.gen.err != nil {
+			safe = p.gen.safeFrame
+		}
+		if oldest.frame <= safe {
+			p.markFloor = oldest.end
 		}
 		// An unsettled oldest mark is dropped without raising markFloor:
 		// its samples then settle with the next mark's frame, later and never
 		// sooner. Only a playback whose ring was reserved for a shorter
-		// history than the stream's comes here.
+		// history than the stream's, or whose stream gives no account, comes
+		// here. SampleTaken times none of its samples either way (ringFloor).
+		p.ringFloor = oldest.end
 		p.markHead = (p.markHead + 1) % len(p.marks)
 		p.markN--
 	}
 	p.marks[(p.markHead+p.markN)%len(p.marks)] = sampleMark{frame: frame, end: p.taken}
 	p.markN++
+}
+
+// settledAt is how many of the playback's samples landed in frame safe or
+// before, by its marks: the settled prefix with safe the last frame played
+// (settledLocked). With no mark that old left, it is markFloor. The caller
+// holds the Output's mu.
+func (p *Playback) settledAt(safe uint64) int64 {
+	lo, hi := 0, p.markN
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if p.marks[(p.markHead+mid)%len(p.marks)].frame <= safe {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo == 0 {
+		return p.markFloor
+	}
+	return p.marks[(p.markHead+lo-1)%len(p.marks)].end
+}
+
+// landedLocked is how many of the playback's samples landed in frame or
+// before, at most: with no mark that old left, every sample older than the
+// ring (ringFloor). The caller holds the Output's mu.
+func (p *Playback) landedLocked(frame uint64) int64 {
+	if p.markN > 0 && p.marks[p.markHead].frame <= frame {
+		return p.settledAt(frame)
+	}
+	return p.ringFloor
+}
+
+// lose records that the device lost the stream's audio before position
+// kept back from the last written, which no replay gives back: a suspend
+// it could not resume from discarded more than the history holds (replay).
+// Every playback whose generation runs and that has samples in the frames
+// through the last one lost that have not settled ends with ErrDeviceLost,
+// its settled prefix kept as it is: some of them never played, and those
+// played before the loss no account proves, as the account after it counts
+// only what the device holds since. The frames from safeFrame through that
+// last frame are a barrier no settled prefix crosses (settledLocked).
+// Playbacks with nothing there play and settle on.
+func (o *Output) lose(kept int) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	lostTo := o.pos - int64(kept)
+	if lostTo <= 0 || o.frameSamples <= 0 {
+		return
+	}
+	last := o.streamFrom + uint64((lostTo-1)/int64(o.frameSamples))
+	if last <= o.safeFrame {
+		return
+	}
+	o.lossSafe, o.lostThrough = o.safeFrame, last
+	for _, w := range o.playbacks {
+		p := w.Value()
+		if p == nil || p.gen.err != nil || p.landedLocked(last) <= p.settledAt(o.safeFrame) {
+			continue
+		}
+		p.gen = &playGen{err: ErrDeviceLost, safeFrame: o.safeFrame}
+	}
+	o.changed()
 }
 
 // marksFor is how many marks a playback needs for a stream history of
@@ -2052,6 +2147,9 @@ func (o *Output) replay(stream PlaybackStream, redo []int16, sum []float32, n, b
 	for {
 		if back > len(redo) {
 			slog.Warn("speaker stream took back more than the Output keeps; the rest of the other inputs is lost", "frames", back, "kept", len(redo))
+			// What is not replayed never plays: its playbacks end, and no
+			// account settles across it (lose).
+			o.lose(len(redo))
 			back = len(redo)
 		}
 		if back > 0 {

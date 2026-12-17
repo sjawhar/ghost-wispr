@@ -1,21 +1,16 @@
 package audio
 
 func (p *Playback) settledLocked() int64 {
-	safe := p.out.safeFrame
+	o := p.out
+	safe := o.safeFrame
 	if p.gen.err != nil {
 		safe = p.gen.safeFrame
 	}
-	lo, hi := 0, p.markN
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if p.marks[(p.markHead+mid)%len(p.marks)].frame <= safe {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
+	// No later account, and no cut or failure that keeps a later safe frame,
+	// settles what the playback holds before a device loss's last lost frame
+	// (Output.lose).
+	if safe > o.lossSafe && o.lostThrough > o.lossSafe && p.landedLocked(o.lostThrough) > p.settledAt(o.lossSafe) {
+		safe = o.lossSafe
 	}
-	if lo == 0 {
-		return p.markFloor
-	}
-	return p.marks[(p.markHead+lo-1)%len(p.marks)].end
+	return p.settledAt(safe)
 }

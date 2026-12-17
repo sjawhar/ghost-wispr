@@ -3,6 +3,7 @@ package audio
 import (
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
 	"testing"
 	"time"
@@ -456,6 +457,58 @@ func TestMarkHistoryOverflowDoesNotAllocate(t *testing.T) {
 			})
 			if allocs != 0 || len(p.marks) != sampleMarks {
 				t.Fatalf("mark allocated %v times; ring %d marks", allocs, len(p.marks))
+			}
+		})
+	}
+}
+
+// TestSampleTakenTimesNoSampleOlderThanItsMarks fails if SampleTaken gives a
+// time for a sample whose frame has left the playback's ring of marks (Sol's
+// review of #274 at 5334ea3c, ported). One playback is written and mixed for
+// 2,048 frames of 480 samples, each write followed by its account: one that
+// says all played, the control, or none, as from PortAudio's stream. Its ring
+// holds the last 1,024 frames, so sample 0, in frame 1, is untimed either
+// way. With no account, nothing settles and the settled floor stays at 0, as
+// it must (markFloor); before ringFloor, SampleTaken read that floor and gave
+// sample 0 frame 1,025's time.
+func TestSampleTakenTimesNoSampleOlderThanItsMarks(t *testing.T) {
+	for _, accounted := range []bool{true, false} {
+		t.Run(fmt.Sprintf("accounted %v", accounted), func(t *testing.T) {
+			o := &Output{inputs: map[string]*outputInput{}, wake: make(chan struct{}, 1), eventWake: make(chan struct{}, 1)}
+			p := o.Begin(InputVoice, "answer")
+			o.startStream(4800, 480)
+			frame, sum := make([]int16, 480), make([]float32, 480)
+			pcm := holdsTone(480, 1700)
+			for range 2048 {
+				if err := p.Write(context.Background(), pcm, mono48k); err != nil {
+					t.Fatal(err)
+				}
+				o.mu.Lock()
+				o.mixFrame(frame, sum, 48000, 4800, time.Now())
+				seq := o.mixed
+				o.mu.Unlock()
+				o.wrote(seq, time.Now(), 0)
+				var a deviceAccount
+				if accounted {
+					a = deviceAccount{read: true, ok: true}
+				}
+				o.settlePlayed(seq, a)
+			}
+			_, _, ok := p.SampleTaken(0)
+			last, _, lastOK := p.SampleTaken(p.taken - 1)
+			settled, _ := p.Settled()
+			o.mu.Lock()
+			oldest := p.marks[p.markHead].frame
+			o.mu.Unlock()
+			t.Logf("oldest mark frame %d, settled %d, SampleTaken(0) ok %v", oldest, settled, ok)
+			if ok {
+				t.Error("SampleTaken(0) gave a time, though frame 1 left the ring")
+			}
+			if !lastOK || last.IsZero() {
+				t.Error("control: SampleTaken gave no time for the last sample")
+			}
+			if want := map[bool]int64{true: (2048 - 10) * 480, false: 0}[accounted]; settled != want {
+				t.Errorf("settled %d, want %d", settled, want)
 			}
 		})
 	}
