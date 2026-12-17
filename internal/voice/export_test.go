@@ -34,10 +34,8 @@ type PacedDevice = reviewPacedDevice
 
 // The loop's waits, and what it tells a voice.
 const (
-	LoopNoWordWait     = loopNoWordWait
-	LoopQuietWait      = loopQuietWait
-	LoopIdleClose      = loopIdleClose
-	LoopCheckEvery     = loopCheckEvery
-	HeldAnswerContext  = heldAnswerContext
-	HeldResultsContext = heldResultsContext
+	LoopNoWordWait    = loopNoWordWait
+	LoopIdleClose     = loopIdleClose
+	LoopCheckEvery    = loopCheckEvery
+	HeldAnswerContext = heldAnswerContext
 )

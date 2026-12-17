@@ -28,7 +28,6 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/concierge"
 	"github.com/sjawhar/ghost-wispr/internal/config"
-	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/gc"
 	"github.com/sjawhar/ghost-wispr/internal/gdrive"
@@ -1277,13 +1276,7 @@ func main() {
 	// Dispatch's project keys: keyterms of the live transcript, and the
 	// projects whose spoken keys the voice writes as keys (R4).
 	var dispatchProjects projectKeys
-	if cfg.SpeakerEnabled && cfg.DispatchToken != "" && cfg.Concierge.DispatchURL != "" {
-		if client, err := dispatch.NewClient(cfg.Concierge.DispatchURL, cfg.DispatchToken, newDispatchHTTP(appLogger)); err != nil {
-			slog.Warn("Dispatch's project keys", "error", err)
-		} else {
-			watchProjectKeys(ctx, client.Projects, projectKeysEvery, &dispatchProjects)
-		}
-	}
+	unitProjectKeys(ctx, &cfg, appLogger, &dispatchProjects)
 	// The live transcript's keyterms, which a join or a leave changes on the
 	// open Deepgram stream (R4, R17); nil when the voice cannot run.
 	liveKeyterms := newLiveKeyterms(&cfg, dispatchProjects.Get)

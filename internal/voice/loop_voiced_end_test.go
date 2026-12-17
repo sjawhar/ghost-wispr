@@ -43,12 +43,12 @@ func TestTheQuietWindowCountsFromTheLastVoicedSample(t *testing.T) {
 			r := newLoopRig(t, lc.keeps, nil)
 			c := r.wake("what is happening?")
 			t0 := voicedEnd(t, r, c, "It is in review.", 2*time.Second)
-			advanceTo(r, t0.Add(loopQuietWait-100*time.Millisecond))
+			advanceTo(r, t0.Add(ExchangeQuietWait-100*time.Millisecond))
 			c.barrier(t)
 			if !r.exchangeOpen() {
 				t.Fatal("control: the exchange ended before 10 s after the voice's last voiced sample")
 			}
-			advanceTo(r, t0.Add(loopQuietWait+100*time.Millisecond))
+			advanceTo(r, t0.Add(ExchangeQuietWait+100*time.Millisecond))
 			eventually(t, "the exchange to end 10 s after the voice's last voiced sample", func() bool { return !r.exchangeOpen() })
 			ended := slices.IndexFunc(r.timingLines(), func(l timingLine) bool {
 				return l.event == "exchange_end" && slices.Equal(l.kv, []any{"reason", "quiet"})
@@ -78,7 +78,7 @@ func TestTheQuietWindowCountsFromTheLastVoicedSample(t *testing.T) {
 			t0 := voicedEnd(t, r, c, "It is in review.", 2*time.Second)
 			advanceTo(r, t0.Add(9*time.Second))
 			r.hear("And when does it ship?", true)
-			advanceTo(r, t0.Add(loopQuietWait+100*time.Millisecond))
+			advanceTo(r, t0.Add(ExchangeQuietWait+100*time.Millisecond))
 			c.barrier(t)
 			if !r.exchangeOpen() {
 				t.Error("a room utterance 9 s after the voice's last voiced sample did not continue the exchange")
@@ -112,12 +112,12 @@ func TestASpeechEndIsKeptWithinItsSpeech(t *testing.T) {
 			r.clock.Advance(3 * time.Second)
 			c.send(TalkEvent{Kind: SpeechEnded, Speech: id, At: tc.at(started, r.clock.Now())})
 			c.barrier(t)
-			advanceTo(r, started.Add(tc.from+loopQuietWait-100*time.Millisecond))
+			advanceTo(r, started.Add(tc.from+ExchangeQuietWait-100*time.Millisecond))
 			c.barrier(t)
 			if !r.exchangeOpen() {
 				t.Fatalf("the exchange ended before 10 s after %v into the speech", tc.from)
 			}
-			advanceTo(r, started.Add(tc.from+loopQuietWait+100*time.Millisecond))
+			advanceTo(r, started.Add(tc.from+ExchangeQuietWait+100*time.Millisecond))
 			eventually(t, "the exchange to end", func() bool { return !r.exchangeOpen() })
 		})
 	}

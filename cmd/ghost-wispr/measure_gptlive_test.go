@@ -278,7 +278,7 @@ func (f *fakeListen) serve(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	data, _ := io.ReadAll(r.Body)
-	pcm, err := decode24kWAV(data)
+	pcm, rate, err := decodeListenWAV(data)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -311,7 +311,7 @@ func (f *fakeListen) serve(w http.ResponseWriter, r *http.Request) {
 				}
 				name = renamed
 			}
-			words = append(words, deepgramWord{Word: name, Start: float64(burst.first) / gptlive.SampleRate, End: float64(burst.last+1) / gptlive.SampleRate})
+			words = append(words, deepgramWord{Word: name, Start: float64(burst.first) / float64(rate), End: float64(burst.last+1) / float64(rate)})
 		}
 	}
 	if f.noWords {
@@ -370,24 +370,25 @@ func (f *fakeListen) storedWords(pcm []int16) (words []deepgramWord, ok bool) {
 	return nil, false
 }
 
-// decode24kWAV reads the canonical 44-byte header of a 24 kHz mono 16-bit
-// WAV and its samples.
-func decode24kWAV(data []byte) ([]int16, error) {
+// decodeListenWAV reads the canonical 44-byte header of a mono 16-bit WAV at 24 kHz (GPT-Live's
+// stream) or 16 kHz (a question, -product's words of it), its samples and its rate.
+func decodeListenWAV(data []byte) ([]int16, int, error) {
 	le := binary.LittleEndian
 	if len(data) < 44 || string(data[:4]) != "RIFF" || string(data[8:16]) != "WAVEfmt " || string(data[36:40]) != "data" {
-		return nil, fmt.Errorf("not a canonical WAV")
+		return nil, 0, fmt.Errorf("not a canonical WAV")
 	}
-	if le.Uint16(data[20:]) != 1 || le.Uint16(data[22:]) != 1 || le.Uint32(data[24:]) != gptlive.SampleRate || le.Uint16(data[34:]) != 16 {
-		return nil, fmt.Errorf("want PCM, 1 channel, 24000 Hz, 16 bits")
+	rate := int(le.Uint32(data[24:]))
+	if le.Uint16(data[20:]) != 1 || le.Uint16(data[22:]) != 1 || rate != gptlive.SampleRate && rate != timelineQuestionRate || le.Uint16(data[34:]) != 16 {
+		return nil, 0, fmt.Errorf("want PCM, 1 channel, %d or %d Hz, 16 bits", gptlive.SampleRate, timelineQuestionRate)
 	}
 	if int(le.Uint32(data[40:])) != len(data)-44 {
-		return nil, fmt.Errorf("data chunk size %d, file holds %d", le.Uint32(data[40:]), len(data)-44)
+		return nil, 0, fmt.Errorf("data chunk size %d, file holds %d", le.Uint32(data[40:]), len(data)-44)
 	}
 	pcm := make([]int16, (len(data)-44)/2)
 	for i := range pcm {
 		pcm[i] = int16(le.Uint16(data[44+2*i:]))
 	}
-	return pcm, nil
+	return pcm, rate, nil
 }
 
 type loudBurst struct {
@@ -1506,6 +1507,12 @@ func plainAnswer(n int) *liveAnswer { return &liveAnswer{words: n, late: -1, res
 // outlast their 500 ms (closeWait) on a loaded machine; either stops any
 // answer it is speaking.
 func speakAnswers(t *testing.T, conn *gptlivetest.Conn, answerFor func(question int) *liveAnswer, heard chan<- int, closed chan<- struct{}) {
+	speakAnswersSeeing(t, conn, answerFor, heard, closed, nil)
+}
+
+// speakAnswersSeeing is speakAnswers that gives seen, when set, each client event it takes, in
+// order.
+func speakAnswersSeeing(t *testing.T, conn *gptlivetest.Conn, answerFor func(question int) *liveAnswer, heard chan<- int, closed chan<- struct{}, seen func(gptlivetest.ClientEvent)) {
 	inQuestion, questions, id := false, 0, 0
 	slot := int64(1000)
 	stop := make(chan struct{})
@@ -1517,6 +1524,9 @@ func speakAnswers(t *testing.T, conn *gptlivetest.Conn, answerFor func(question 
 			close(stop)
 			close(closed)
 			return
+		}
+		if seen != nil {
+			seen(event)
 		}
 		switch event.Type {
 		case gptlivetest.SessionClose:
@@ -2464,7 +2474,7 @@ func TestTheTimelineDialsTheVoicesProvider(t *testing.T) {
 }
 
 func TestMeasureUsageNamesTheTimeline(t *testing.T) {
-	if !strings.Contains(measureUsage, "ghost-wispr measure gptlive-timeline -questions DIR [-minutes 10 | -once] [-out DIR] [-keep] | -score DIR") {
+	if !strings.Contains(measureUsage, "ghost-wispr measure gptlive-timeline -questions DIR [-minutes 10 | -once] [-product] [-out DIR] [-keep] | -score DIR") {
 		t.Fatalf("measureUsage does not name measure gptlive-timeline:\n%s", measureUsage)
 	}
 }
@@ -2491,6 +2501,12 @@ func TestRunbookSaysHowToMeasureGPTLiveWordTiming(t *testing.T) {
 		"`search_timeout`", "`session-2`", "`asked`",
 		"It cuts each `primary.pcm` into the deltas `deltas.json` gives (100 ms each in a run kept before it), and a fragment that did not arrive at a delta's start makes the run UNKNOWN",
 		"The report's `primary stream` line names the deltas that were not 100 ms",
+		"With `-product` each session opens as the unit's voice opens GPT-Live, from the unit's own code",
+		"An answer that no back question follows ends its exchange once it has had 10 s with no loud frame",
+		"Every function call is refused, and nothing is written to Dispatch, Envoy or the record; the one read is Dispatch's project keys",
+		"The questions' words are asked for once the run reads the recorder's status, under the same guard as the session",
+		"the report gives each answer's pacing (`pacing NN-<kind>.wav`)",
+		"as G-b reads the session's stream across answers",
 		`"the session ended (gptlive: Live connection ended: websocket: close 1006 (abnormal closure))"`,
 		`Ask for a list GPT-Live speaks itself: "Wispr, name fifteen different kinds of tea, one after another."`,
 		"ends the session there, since the late answer could still come in it and would be taken for the next question's",

@@ -466,7 +466,7 @@ func TestOwnSpeechWakesNothing(t *testing.T) {
 			if !slices.ContainsFunc(r.tools.heardNow(), func(h fakeHeard) bool { return h.text == "here:" }) {
 				t.Error("the function set did not hear Wispr's own words; it hears every word")
 			}
-			r.clock.Advance(loopQuietWait - time.Second + 100*time.Millisecond)
+			r.clock.Advance(ExchangeQuietWait - time.Second + 100*time.Millisecond)
 			eventually(t, "the input to close 10 s after the voice's last word, the echo not counted", c.muted)
 		})
 	}

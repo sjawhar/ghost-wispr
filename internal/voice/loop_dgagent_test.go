@@ -348,7 +348,7 @@ func (r *dgRig) wake(question string) *dgConn {
 }
 
 // quiet runs the clock past the quiet that ends an exchange.
-func (r *dgRig) quiet() { r.clock.Advance(voice.LoopQuietWait + 100*time.Millisecond) }
+func (r *dgRig) quiet() { r.clock.Advance(voice.ExchangeQuietWait + 100*time.Millisecond) }
 
 func (r *dgRig) closeGate() {
 	r.mu.Lock()
@@ -417,7 +417,7 @@ func lateResultReachesTheAgent(t *testing.T, r *dgRig) string {
 	c.answer(t, "Let me check.")
 	r.quiet()
 	waitUntil(t, "the exchange to end", c.obs.held)
-	r.clock.Advance(15*time.Second - voice.LoopQuietWait - 100*time.Millisecond)
+	r.clock.Advance(15*time.Second - voice.ExchangeQuietWait - 100*time.Millisecond)
 	if c.closed() {
 		return "the session closed before the result came, 15 s after the agent's last word"
 	}

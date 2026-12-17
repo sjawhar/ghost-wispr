@@ -26,7 +26,7 @@ var lifecycles = []struct {
 // quiet runs the clock past the quiet that ends an exchange after the voice's
 // last word.
 func (r *loopRig) quiet() {
-	r.clock.Advance(loopQuietWait + 100*time.Millisecond)
+	r.clock.Advance(ExchangeQuietWait + 100*time.Millisecond)
 }
 
 // TestAWakeOpensOrUnmutesTheSession fails if a wake does not open the voice's
@@ -65,7 +65,7 @@ func TestAWakeOpensOrUnmutesTheSession(t *testing.T) {
 			t.Errorf("%d wake_heard lines, want one a wake", n)
 		}
 		eventually(t, "the held-results context at each wake", func() bool {
-			return slices.Contains(c.contextsNow(), heldResultsContext)
+			return slices.Contains(c.contextsNow(), HeldResultsContext)
 		})
 	})
 	t.Run("a session an exchange", func(t *testing.T) {
@@ -117,7 +117,7 @@ func TestQuietMutesInput(t *testing.T) {
 			r := newLoopRig(t, lc.keeps, nil)
 			c := r.wake("what is happening?")
 			c.say(t, "It is in review.")
-			r.clock.Advance(loopQuietWait - 100*time.Millisecond)
+			r.clock.Advance(ExchangeQuietWait - 100*time.Millisecond)
 			c.barrier(t)
 			if c.muted() || !r.exchangeOpen() {
 				t.Fatal("the input closed before 10 s of quiet after the voice's last word")
