@@ -130,7 +130,6 @@ func TestTheProductModeOpensSessionsAsTheUnitDoes(t *testing.T) {
 	pacing := []string{"\npacing 1-list.wav (list): text ", "\npacing 2-back.wav (back): text ", "\npacing 3-list.wav (list): text ", "\npacing list: 2 answers; audio after the last text median "}
 
 	t.Run("-product", func(t *testing.T) {
-		runParallel(t)
 		start, events, report := productRun(t, timelineProductFor(t.Context(), &cfg, logger), true)
 		if functions, web := declared(start); !slices.Equal(functions, want) || !web {
 			t.Errorf("session.start declares %v (web_search %v), want the unit's %v and web_search", functions, web, want)
@@ -159,7 +158,6 @@ func TestTheProductModeOpensSessionsAsTheUnitDoes(t *testing.T) {
 		}
 	})
 	t.Run("control: without -product", func(t *testing.T) {
-		runParallel(t)
 		start, events, report := productRun(t, nil, false)
 		if functions, web := declared(start); len(functions) != 0 || !web {
 			t.Errorf("session.start declares %v (web_search %v), want web_search alone", functions, web)
@@ -192,11 +190,10 @@ func TestPacingSeesAnAnswersAudioPastItsText(t *testing.T) {
 		answer *liveAnswer
 		want   string
 	}{
-		{"a late word", &liveAnswer{words: 10, late: 5, reset: -1}, "; 1 answers with a loud frame more than 1860 ms after the latest text;"},
-		{"control: no late word", plainAnswer(10), "; 0 answers with a loud frame more than 1860 ms after the latest text;"},
+		{"a late word", &liveAnswer{words: 10, late: 5, reset: -1}, "; 1 answers with a loud frame more than 1860 ms after the latest text, which G-b fired on;"},
+		{"control: no late word", plainAnswer(10), "; 0 answers with a loud frame more than 1860 ms after the latest text, which G-b fired on;"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			runParallel(t)
 			dir := writeQuestions(t, []string{"1-list.wav"}, 400)
 			writeTone(t, filepath.Join(dir, timelineInterruptName), 400)
 			_, report, _ := liveRun(t, liveOptions(t, dir), newFakeListen(t), func(q int) *liveAnswer {

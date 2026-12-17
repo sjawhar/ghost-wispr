@@ -110,10 +110,15 @@ func (r *timelineRoom) start(start *voice.Start, p *timelineProduct, next timeli
 	start.Seed = voice.NewSeed(r.saved, finals, now)
 }
 
-// timelineQuestionTexts gives each question, and interrupt.wav, its text in the room: Deepgram's
-// words for its clip, which -product's seeds hold as the unit's hold the room's finals.
+// timelineQuestionTexts gives each question its text in the room, Deepgram's words for its clip,
+// which -product's seeds hold as the unit's hold the room's finals, and gives interrupt.wav's
+// when a barge question will play it. Only a clip that will play, and holds audio, is sent: a
+// run with no barge question needs no interrupt.wav (readTimelineQuestions).
 func timelineQuestionTexts(ctx context.Context, dg *timelineDeepgram, questions []timelineQuestionClip, interrupt []int16) (interruptText string, err error) {
 	text := func(pcm []int16) (string, error) {
+		if len(pcm) == 0 {
+			return "", nil
+		}
 		raw := make([]byte, 2*len(pcm))
 		for j, v := range pcm {
 			binary.LittleEndian.PutUint16(raw[2*j:], uint16(v))
@@ -133,10 +138,29 @@ func timelineQuestionTexts(ctx context.Context, dg *timelineDeepgram, questions 
 			return "", fmt.Errorf("%s: %w", questions[i].name, err)
 		}
 	}
+	if !slices.ContainsFunc(questions, func(q timelineQuestionClip) bool { return q.kind == kindBarge }) {
+		return "", nil
+	}
 	if interruptText, err = text(interrupt); err != nil {
 		return "", fmt.Errorf("%s: %w", timelineInterruptName, err)
 	}
 	return interruptText, nil
+}
+
+// hearTimelineRoom gives a -product run its room (timelineQuestionTexts) under the guard, which
+// reads the recorder's status as the run goes on and whose context the requests take, so that a
+// meeting that starts stops them; and reads the status once more after them, before any session
+// opens. A refusal ends it with no stop of its own: the guard's decides the run.
+func hearTimelineRoom(guard *timelineGuard, dg *timelineDeepgram, run *timelineRun, questions []timelineQuestionClip, interrupt []int16) timelineStop {
+	said, err := timelineQuestionTexts(guard.ctx, dg, questions, interrupt)
+	if guard.read() != nil || guard.ctx.Err() != nil {
+		return timelineStop{}
+	}
+	if err != nil {
+		return timelineStop{abort: fmt.Sprintf("-product: the questions' words: %v", err)}
+	}
+	run.room = &timelineRoom{interrupt: said}
+	return timelineStop{}
 }
 
 // wake opens an exchange on the session as the loop's wake does on a kept one: its audio is
@@ -236,27 +260,34 @@ func reportTimelineProduct(rep *timelineReport, tr *timelineTrace) {
 		len(tr.functions), strings.Join(tr.functions, ", "), int(voice.ExchangeQuietWait/time.Second))
 }
 
-// timelinePacing is one answer's pacing: its text's first and last arrival on the primary
-// stream, its first loud frame's start and last one's end, the largest gap from the latest text
-// to a loud frame's end (G-b's), and its measured words and those G-b made unknown.
+// timelinePacing is one answer's pacing: whether text of its own arrived, and its first and
+// last arrival on the primary stream; its first loud frame's start and last one's end; the
+// largest gap from the latest text of the session to one of its loud frames' end, the gap G-b
+// tests (-1 when no text came before any of them); how many of its loud frames G-b fired on,
+// over the session's continuous stream; and its measured words and those G-b made unknown.
 type timelinePacing struct {
 	question                 int
+	text                     bool
 	firstText, lastText      int64
 	firstLoud, lastLoud, gap int64
+	fired                    int
 	measured, guarded        int
 }
 
-// after is how much loud audio the answer had after its last text.
+// after is how much loud audio the answer had after its own last text.
 func (a *timelinePacing) after() float64 { return samplesMS(a.lastLoud-a.lastText) / 1000 }
 
-// ratio is how long the answer's text took to arrive over how long its audio is.
+// ratio is how long the answer's own text took to arrive over how long its audio is.
 func (a *timelinePacing) ratio() float64 {
 	return float64(a.lastText-a.firstText) / float64(a.lastLoud-a.firstLoud)
 }
 
 // timelineAnswerPacing is each answer's pacing (timelinePacing), from its question's start to
-// the next one's: those with no text or no loud frame are left out.
-func timelineAnswerPacing(tr *timelineTrace, scored []timelineScored, loud []gptlive.LoudFrame, arrivals []int64) []timelinePacing {
+// the next one's; an answer with no loud frame is left out. Its own text is the arrivals in it;
+// G-b's gap and firings are the session's: the latest text before a loud frame is the latest of
+// the session, as G-b reads it across the answers (DeliveryRule.Guard), and firings are the ends
+// of the loud frames G-b fired on over the session's stream (timelineRule).
+func timelineAnswerPacing(tr *timelineTrace, scored []timelineScored, loud []gptlive.LoudFrame, arrivals, firings []int64) []timelinePacing {
 	var out []timelinePacing
 	for i, q := range tr.questions {
 		end := tr.n
@@ -265,13 +296,19 @@ func timelineAnswerPacing(tr *timelineTrace, scored []timelineScored, loud []gpt
 		}
 		texts := arrivals[sortSearch(arrivals, q.start):sortSearch(arrivals, end)]
 		frames := slices.DeleteFunc(slices.Clone(loud), func(f gptlive.LoudFrame) bool { return f.Start < q.start || f.Start >= end })
-		if len(texts) == 0 || len(frames) == 0 {
+		if len(frames) == 0 {
 			continue
 		}
-		a := timelinePacing{question: i, firstText: texts[0], lastText: texts[len(texts)-1], firstLoud: frames[0].Start, lastLoud: frames[len(frames)-1].End, gap: -1}
+		a := timelinePacing{question: i, firstLoud: frames[0].Start, lastLoud: frames[len(frames)-1].End, gap: -1}
+		if len(texts) > 0 {
+			a.text, a.firstText, a.lastText = true, texts[0], texts[len(texts)-1]
+		}
 		for _, f := range frames {
-			if j := sortSearch(texts, f.End+1); j > 0 {
-				a.gap = max(a.gap, f.End-texts[j-1])
+			if j := sortSearch(arrivals, f.End+1); j > 0 {
+				a.gap = max(a.gap, f.End-arrivals[j-1])
+			}
+			if _, ok := slices.BinarySearch(firings, f.End); ok {
+				a.fired++
 			}
 		}
 		for k := range scored {
@@ -294,39 +331,60 @@ func sortSearch(sorted []int64, at int64) int {
 }
 
 // reportTimelinePacing reports each answer's pacing, and each kind's: how much loud audio came
-// after the answer's last text, how long its text took to arrive over how long its audio is,
-// how many answers had a loud frame past G-b's guard after the latest text, and how many of
-// their measured words G-b made unknown.
+// after the answer's own last text, how long its text took to arrive over how long its audio is,
+// how many answers had a loud frame G-b fired on, and how many of their measured words G-b made
+// unknown.
 func reportTimelinePacing(rep *timelineReport, tr *timelineTrace, answers []timelinePacing, kinds []string) {
-	guard := int64(gptlive.DeliveryRule.GuardMS) * timelinePerMS
 	for k := range answers {
 		a := &answers[k]
 		q := tr.questions[a.question]
-		rep.printf("pacing %s (%s): text %.2f to %.2f s, loud audio %.2f to %.2f s (text over audio %.2f); audio after the last text %.2f s; largest gap from the latest text to a loud frame's end %d ms; G-b %d of %d measured words",
-			q.name, q.kind, samplesMS(a.firstText)/1000, samplesMS(a.lastText)/1000, samplesMS(a.firstLoud)/1000, samplesMS(a.lastLoud)/1000,
-			a.ratio(), a.after(), int64(math.Round(samplesMS(a.gap))), a.guarded, a.measured)
+		text := "no text of its own"
+		if a.text {
+			text = fmt.Sprintf("text %.2f to %.2f s", samplesMS(a.firstText)/1000, samplesMS(a.lastText)/1000)
+		}
+		pace := ""
+		if a.text {
+			pace = fmt.Sprintf(" (text over audio %.2f); audio after the last text %.2f s", a.ratio(), a.after())
+		}
+		gap := "no text before its loud audio"
+		if a.gap >= 0 {
+			gap = fmt.Sprintf("largest gap from the latest text to a loud frame's end %d ms", int64(math.Round(samplesMS(a.gap))))
+		}
+		rep.printf("pacing %s (%s): %s, loud audio %.2f to %.2f s%s; %s; G-b fired on %d loud frames, %d of %d measured words unknown",
+			q.name, q.kind, text, samplesMS(a.firstLoud)/1000, samplesMS(a.lastLoud)/1000, pace, gap, a.fired, a.guarded, a.measured)
 	}
 	for _, kind := range kinds {
 		var after, ratios []float64
-		past, measured, guarded := 0, 0, 0
+		answered, fired, measured, guarded := 0, 0, 0, 0
 		for k := range answers {
 			a := &answers[k]
 			if tr.questions[a.question].kind != kind {
 				continue
 			}
-			after, ratios = append(after, a.after()), append(ratios, a.ratio())
-			if a.gap > guard {
-				past++
+			answered++
+			if a.text {
+				after, ratios = append(after, a.after()), append(ratios, a.ratio())
+			}
+			if a.fired > 0 {
+				fired++
 			}
 			measured, guarded = measured+a.measured, guarded+a.guarded
 		}
-		if len(after) == 0 {
-			rep.printf("pacing %s: no answer with text and loud audio", kind)
+		if answered == 0 {
+			rep.printf("pacing %s: no answer with loud audio", kind)
 			continue
 		}
-		slices.Sort(after)
-		slices.Sort(ratios)
-		rep.printf("pacing %s: %d answers; audio after the last text median %.2f s, max %.2f s; %d answers with a loud frame more than %d ms after the latest text; text over audio median %.2f, min %.2f; G-b %d of %d measured words",
-			kind, len(after), timelinePercentile(after, 50), after[len(after)-1], past, gptlive.DeliveryRule.GuardMS, timelinePercentile(ratios, 50), ratios[0], guarded, measured)
+		pace := "no answer with text of its own"
+		if len(after) > 0 {
+			slices.Sort(after)
+			slices.Sort(ratios)
+			pace = fmt.Sprintf("audio after the last text median %.2f s, max %.2f s", timelinePercentile(after, 50), after[len(after)-1])
+		}
+		ratio := ""
+		if len(ratios) > 0 {
+			ratio = fmt.Sprintf("; text over audio median %.2f, min %.2f", timelinePercentile(ratios, 50), ratios[0])
+		}
+		rep.printf("pacing %s: %d answers; %s; %d answers with a loud frame more than %d ms after the latest text, which G-b fired on%s; G-b %d of %d measured words",
+			kind, answered, pace, fired, gptlive.DeliveryRule.GuardMS, ratio, guarded, measured)
 	}
 }

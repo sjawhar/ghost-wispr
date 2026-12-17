@@ -141,14 +141,18 @@ const (
 // and Dispatch's project keys as the unit's config gives them), and with them the backend's
 // instructions; its seed is the conversation the run's earlier sessions saved and the room's
 // words of the questions of the last two minutes, the one about to play included (voice.NewSeed;
-// each question's words are Deepgram's for its clip); and it is told that earlier results are
-// held. An answer ends its exchange, unless a back question follows it, once it has had 10 s with
-// no loud frame (voice.ExchangeQuietWait): the room's audio stops, the session's audio is held and
-// its input muted. The next question wakes it again: its audio is released, its input unmuted, it
-// is told that earlier results are held, and the room's audio goes to it. Each function GPT-Live
-// calls is refused, and nothing is read or written. product.json keeps the functions declared.
-// The report gives each answer's pacing either way: how much loud audio came after its last text,
-// how long its text took to arrive over how long its audio is, and its words G-b made unknown.
+// each question's words are Deepgram's for its clip, asked for under the status guard, which reads
+// the status again before the first session opens: hearTimelineRoom); and it is told that earlier
+// results are held. An answer ends its exchange, unless a back question follows it, once it has
+// had 10 s with no loud frame (voice.ExchangeQuietWait): the room's audio stops, the session's
+// audio is held and its input muted. The next question wakes it again: its audio is released, its
+// input unmuted, it is told that earlier results are held, and the room's audio goes to it. Each
+// function GPT-Live calls is refused, and nothing is written; Dispatch's project keys are read as
+// the unit reads them. product.json keeps the functions declared. The report gives each answer's
+// pacing either way: how much loud audio came after its own last text, how long its text took to
+// arrive over how long its audio is, and, as G-b reads the session's stream across answers, the
+// largest gap from the latest text to its loud frames, the frames G-b fired on and its words G-b
+// made unknown.
 //
 // Then each D1 speech of GPT-Live's own primary audio goes to Deepgram's nova-3, with the
 // recorder's Deepgram host and key, for its word times (deepgram-regions.json). A word is
@@ -450,15 +454,6 @@ func runTimeline(ctx context.Context, o *timelineOptions, b timelineBackends, st
 		_, _ = fmt.Fprintf(stderr, "measure gptlive-timeline: -questions: %v\n", err)
 		return 2
 	}
-	var room *timelineRoom
-	if o.product != nil {
-		said, err := timelineQuestionTexts(ctx, b.deepgram, questions, interrupt)
-		if err != nil {
-			_, _ = fmt.Fprintf(stderr, "measure gptlive-timeline: -product: the questions' words: %v\n", err)
-			return 1
-		}
-		room = &timelineRoom{interrupt: said}
-	}
 	dir := o.out
 	if dir == "" {
 		dir, err = os.MkdirTemp("", "gptlive-timeline-")
@@ -484,7 +479,6 @@ func runTimeline(ctx context.Context, o *timelineOptions, b timelineBackends, st
 		_, _ = fmt.Fprintf(stderr, "measure gptlive-timeline: %v\n", err)
 		return 1
 	}
-	run.room = room
 	rec := run.first()
 	// The status reads go on past the recorder's close, through the analysis: its run-end.json
 	// stays provisional until they and the interrupt checks are over, and each end below writes
@@ -497,11 +491,18 @@ func runTimeline(ctx context.Context, o *timelineOptions, b timelineBackends, st
 		kept()
 		return unknown("%s", why)
 	}
-	// The guard reads the status from here to the report. The open, the session and
-	// Deepgram's requests run under its context, which a refusal cancels.
+	// The guard reads the status from here to the report. -product's requests for the
+	// questions' words, the open, the session and Deepgram's requests run under its context,
+	// which a refusal cancels.
 	guard := startTimelineGuard(ctx, o.statusURL, o.statusEvery)
 	defer func() { _ = guard.stop() }()
-	stopped := playTimeline(guard.ctx, o, b, run, questions, interrupt, stderr)
+	var stopped timelineStop
+	if o.product != nil {
+		stopped = hearTimelineRoom(guard, b.deepgram, run, questions, interrupt)
+	}
+	if stopped.abort == "" && guard.ctx.Err() == nil {
+		stopped = playTimeline(guard.ctx, o, b, run, questions, interrupt, stderr)
+	}
 	// A refusal wins over every other end of the session, its normal end included: settle
 	// waits for a read still in flight, and reads once more, before Deepgram hears anything.
 	// The recorder keeps why the session stopped early (run-end.json), so that -score of the
@@ -2793,7 +2794,7 @@ func analyseSession(ctx context.Context, tr *timelineTrace, dg *timelineDeepgram
 		reportTimelineTally(rep, kind, tallies[kind])
 	}
 	reportTimelineRelistens(rep, scored)
-	reportTimelinePacing(rep, tr, timelineAnswerPacing(tr, scored, loud, ruled.arrivals), kinds)
+	reportTimelinePacing(rep, tr, timelineAnswerPacing(tr, scored, loud, ruled.arrivals, ruled.firings), kinds)
 	if before := tallies[""]; before != nil && before.measured > 0 {
 		rep.printf("NOTE: %d measured words came before the first question and are in no kind", before.measured)
 	}
