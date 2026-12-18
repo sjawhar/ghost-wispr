@@ -37,16 +37,26 @@ type burstAppend struct {
 // the server took them, and the report.
 func burstRun(t *testing.T, burst bool, out string) (sessions [][]burstAppend, report string) {
 	t.Helper()
+	return appendsRun(t, []string{"1-list.wav", "2-back.wav", "3-list.wav"}, 1800, burstSpeed, out, func(o *timelineOptions) { o.burst = burst })
+}
+
+// appendsRun runs the instrument with -product, as set changes its options, over GPT-Live's test
+// server at speed times real time, on questions under names, ms-long tones each answered with
+// plainAnswer(4), kept in out; it serves each session the run opens, and returns each one's input
+// audio appends as the server took them, and the report.
+func appendsRun(t *testing.T, names []string, ms, speed int, out string, set func(o *timelineOptions)) (sessions [][]burstAppend, report string) {
+	t.Helper()
 	cfg := productConfig()
-	o := liveOptions(t, writeQuestions(t, []string{"1-list.wav", "2-back.wav", "3-list.wav"}, 1800))
-	o.product, o.burst = timelineProductFor(t.Context(), &cfg, slog.New(slog.DiscardHandler)), burst
-	o.playRate, o.out, o.keep = timelineQuestionRate*burstSpeed, out, true
+	o := liveOptions(t, writeQuestions(t, names, ms))
+	o.product = timelineProductFor(t.Context(), &cfg, slog.New(slog.DiscardHandler))
+	o.playRate, o.out, o.keep = timelineQuestionRate*speed, out, true
+	set(o)
 	server := gptlivetest.NewServer(t)
 	var stdout, stderr strings.Builder
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
-		runTimeline(t.Context(), o, fakeLiveBackends(server, newFakeListen(t), burstSpeed), &stdout, &stderr)
+		runTimeline(t.Context(), o, fakeLiveBackends(server, newFakeListen(t), speed), &stdout, &stderr)
 	}()
 	var mu sync.Mutex
 	heard := make(chan int, 16)
@@ -59,7 +69,7 @@ func burstRun(t *testing.T, burst bool, out string) (sessions [][]burstAppend, r
 			break
 		}
 		conn.Start(t)
-		conn.StreamEvery(t, gptlivetest.StreamDelta/burstSpeed)
+		conn.StreamEvery(t, gptlivetest.StreamDelta/time.Duration(speed))
 		mu.Lock()
 		k := len(sessions)
 		sessions = append(sessions, nil)

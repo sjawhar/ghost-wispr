@@ -1928,6 +1928,21 @@ provider with its key.
    The report gives each answer's way (`pacing NN-<kind>.wav (<kind>, burst)`), and each way's
    pacing over all sessions, in all and by kind (`all sessions: pacing burst`, `all sessions:
    pacing real time list`).
+
+   With `-product -input-buffer 250ms` the run keeps one session, as `-product` does, with
+   `-product`'s seed, and each exchange's room audio reaches GPT-Live in one of two ways, by
+   exchange in pairs from the first (250 ms, 250 ms, 20 ms, 20 ms, and on). The 250 ms way sends
+   it as the unit does: through the unit's own `voice.Tap`, written 250 ms at a time once that
+   much has played, as the unit's microphone writes it, the tap opened with no replay at the
+   exchange's wake and its frames going to the session's input until the exchange ends. The
+   20 ms way sends `-product`'s 20 ms frames. A back question takes its exchange's way.
+   `-input-buffer` takes more than 20 ms and at most 1 s, in whole ms, and never with `-burst`.
+   `product.json` keeps the buffer (`input_buffer_ms`) and `questions.jsonl` each question's way
+   and exchange (`exchange`, from 0); `-score` reads UNKNOWN for a question whose way is not
+   its exchange's. The report gives each answer's way (`pacing NN-<kind>.wav (<kind>, 250 ms)`),
+   each way's pacing with the session's own G-b, by kind, and after an exchange of each way
+   (`pacing 250 ms after a 20 ms exchange`): if those differ from the way's own, one exchange's
+   way changes the next one's pacing, and the two ways need sessions of their own.
 3. Score a kept run again, with the same `systemd-run` line and this command in place of the
    last line:
 
