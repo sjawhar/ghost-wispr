@@ -173,11 +173,12 @@ func hearTimelineRoom(guard *timelineGuard, dg *timelineDeepgram, run *timelineR
 
 // wake opens an exchange on the session as the loop's wake does on a kept one: its audio is
 // released, its input unmuted, it is told that earlier results are held, and the room's audio
-// goes to it again.
+// goes to it again, with -input-buffer in the exchange's way (beginExchange).
 func (p *timelinePlay) wake() {
 	p.conv.HoldAudio(false)
 	_ = p.conv.Mute(false)
 	p.tell(voice.HeldResultsContext)
+	p.beginExchange()
 	p.feeding.Store(true)
 	p.exchange = true
 }
@@ -214,16 +215,19 @@ func refuse(ctx context.Context, conv voice.Conversation, c *tools.Call, stderr 
 	}
 }
 
-// timelineProductLine is product.json: the functions -product's first session declared, and
-// whether the run alternated the ways its exchanges' questions reached GPT-Live (-burst).
+// timelineProductLine is product.json: the functions -product's first session declared, whether
+// the run alternated the ways its exchanges' questions reached GPT-Live (-burst), and the buffer
+// -input-buffer sent the room's audio in, in ms (0 for none).
 type timelineProductLine struct {
-	Functions []string `json:"functions"`
-	Burst     bool     `json:"burst,omitempty"`
+	Functions     []string `json:"functions"`
+	Burst         bool     `json:"burst,omitempty"`
+	InputBufferMS int      `json:"input_buffer_ms,omitempty"`
 }
 
-// writeTimelineProduct writes product.json in dir with the names of functions, and burst.
-func writeTimelineProduct(dir string, functions []tools.Function, burst bool) ([]string, error) {
-	line := timelineProductLine{Functions: []string{}, Burst: burst}
+// writeTimelineProduct writes product.json in dir with the names of functions, burst and
+// inputBufferMS.
+func writeTimelineProduct(dir string, functions []tools.Function, burst bool, inputBufferMS int) ([]string, error) {
+	line := timelineProductLine{Functions: []string{}, Burst: burst, InputBufferMS: inputBufferMS}
 	for _, f := range functions {
 		line.Functions = append(line.Functions, f.Name)
 	}
@@ -234,34 +238,37 @@ func writeTimelineProduct(dir string, functions []tools.Function, burst bool) ([
 	return line.Functions, os.WriteFile(filepath.Join(dir, timelineProductFile), append(data, '\n'), 0o600)
 }
 
-// setProduct keeps the functions the run's first session declared, and burst: in product.json,
-// and in its trace, which the live report reads as -score reads product.json.
-func (r *timelineRecorder) setProduct(functions []tools.Function, burst bool) error {
-	names, err := writeTimelineProduct(r.dir, functions, burst)
+// setProduct keeps the functions the run's first session declared, burst and inputBufferMS: in
+// product.json, and in its trace, which the live report reads as -score reads product.json.
+func (r *timelineRecorder) setProduct(functions []tools.Function, burst bool, inputBufferMS int) error {
+	names, err := writeTimelineProduct(r.dir, functions, burst, inputBufferMS)
 	if err != nil {
 		return err
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.product, r.functions, r.burst = true, names, burst
+	r.product, r.functions, r.burst, r.inputBufferMS = true, names, burst, inputBufferMS
 	return nil
 }
 
-// loadTimelineProduct reads product.json in dir: the functions a -product run declared, whether
-// it was one (a run kept with none was not), and whether it was a -burst run.
-func loadTimelineProduct(dir string) (functions []string, product, burst bool, err error) {
+// loadTimelineProduct reads product.json in dir: the line a -product run kept, and whether it was
+// one (a run kept with none was not). A buffer -input-buffer could not have sent, or one beside
+// -burst, is a timelineKeptError.
+func loadTimelineProduct(dir string) (line timelineProductLine, product bool, err error) {
 	data, err := os.ReadFile(filepath.Join(dir, timelineProductFile))
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		return nil, false, false, nil
+		return timelineProductLine{}, false, nil
 	case err != nil:
-		return nil, false, false, err
+		return timelineProductLine{}, false, err
 	}
-	var line timelineProductLine
 	if err := json.Unmarshal(data, &line); err != nil || line.Functions == nil {
-		return nil, false, false, keptErrorf("%s holds no list of functions: %s", timelineProductFile, strings.TrimSpace(string(data)))
+		return timelineProductLine{}, false, keptErrorf("%s holds no list of functions: %s", timelineProductFile, strings.TrimSpace(string(data)))
 	}
-	return line.Functions, true, line.Burst, nil
+	if buffer := time.Duration(line.InputBufferMS) * time.Millisecond; line.InputBufferMS != 0 && (line.Burst || buffer <= timelineFeedDuration || buffer > time.Second) {
+		return timelineProductLine{}, false, keptErrorf("%s: input_buffer_ms %d is no buffer -input-buffer sends (more than 20, at most 1000, and never with -burst)", timelineProductFile, line.InputBufferMS)
+	}
+	return line, true, nil
 }
 
 // reportTimelineProduct says how the run opened its sessions.
@@ -272,23 +279,30 @@ func reportTimelineProduct(rep *timelineReport, tr *timelineTrace) {
 	}
 	rep.printf("sessions: opened as the unit opens them (-product): %d functions declared (%s), the room's words of the questions as their seed, told at each wake that earlier results are held, muted %d s after each answer that ends its exchange, each call refused",
 		len(tr.functions), strings.Join(tr.functions, ", "), int(voice.ExchangeQuietWait/time.Second))
-	if tr.burst {
+	switch {
+	case tr.burst:
 		rep.printf("sessions: -burst: a session for each exchange, its question sent in turn as the unit's tap sends it (%s: the session opens %.2f s after the question's first word starts, as the unit hears the wake, and gets the replay from that word and what queued while it connected at once, then live) or in real time into a session opened first (%s); the seed holds the room's words before the question",
 			wayBurst, timelineWakeHeard.Seconds(), wayRealTime)
+	case tr.inputBufferMS > 0:
+		buffered := timelineBufferWay(tr.inputBufferMS, 0)
+		rep.printf("sessions: -input-buffer: -product's one session, a new one only after a short end; each exchange's room audio goes to it in %s buffers through the unit's tap, each written once it has played, the tap opened with no replay at the exchange's wake, or in %s frames; by exchange in pairs from the first: %s, %s, %s, %s, and on",
+			buffered, wayFrames, buffered, buffered, wayFrames, wayFrames)
 	}
 }
 
-// timelinePacing is one answer's pacing: the way its exchange's question reached GPT-Live (""
-// without -burst); whether text of its own arrived, and its first and last arrival on the primary
-// stream; its first loud frame's start and last one's end; the largest gap from the latest text
-// of the session to one of its loud frames' end, the gap G-b tests (-1 when no text came before
-// any of them); how many of its loud frames G-b fired on, over the session's continuous stream;
-// its measured words and those G-b made unknown; and the session's own G-b (guard.jsonl): the
-// loud frames it fired on in the answer, and the words they made unknown, every word then
-// undecided, measured or not, which the analysis's count of measured words bounds from below.
+// timelinePacing is one answer's pacing: the way its exchange's question or room audio reached
+// GPT-Live ("" without -burst or -input-buffer), and with -input-buffer its exchange's number;
+// whether text of its own arrived, and its first and last arrival on the primary stream; its
+// first loud frame's start and last one's end; the largest gap from the latest text of the
+// session to one of its loud frames' end, the gap G-b tests (-1 when no text came before any of
+// them); how many of its loud frames G-b fired on, over the session's continuous stream; its
+// measured words and those G-b made unknown; and the session's own G-b (guard.jsonl): the loud
+// frames it fired on in the answer, and the words they made unknown, every word then undecided,
+// measured or not, which the analysis's count of measured words bounds from below.
 type timelinePacing struct {
 	question                 int
 	way                      string
+	exchange                 int
 	text                     bool
 	firstText, lastText      int64
 	firstLoud, lastLoud, gap int64
@@ -323,7 +337,7 @@ func timelineAnswerPacing(tr *timelineTrace, scored []timelineScored, loud []gpt
 		if len(frames) == 0 {
 			continue
 		}
-		a := timelinePacing{question: i, way: q.way, firstLoud: frames[0].Start, lastLoud: frames[len(frames)-1].End, gap: -1}
+		a := timelinePacing{question: i, way: q.way, exchange: q.exchange, firstLoud: frames[0].Start, lastLoud: frames[len(frames)-1].End, gap: -1}
 		if len(texts) > 0 {
 			a.text, a.firstText, a.lastText = true, texts[0], texts[len(texts)-1]
 		}
@@ -369,9 +383,11 @@ func timelineOwnGuard(kept bool, fired, words int) string {
 	return fmt.Sprintf("the session's own G-b fired on %d loud frames and made %d words unknown", fired, words)
 }
 
-// reportTimelinePacing reports each answer's pacing, with its question's way when -burst gave
-// one, and each kind's (timelinePacingSummary).
-func reportTimelinePacing(rep *timelineReport, tr *timelineTrace, answers []timelinePacing, kinds []string) {
+// reportTimelinePacing reports each answer's pacing in the run's session-th session, with its
+// question's way when -burst or -input-buffer gave one, and with -input-buffer its exchange, its
+// session and the session's age when the answer's audio began, as a session a short end reopened
+// is new; and each kind's (timelinePacingSummary).
+func reportTimelinePacing(rep *timelineReport, tr *timelineTrace, answers []timelinePacing, kinds []string, session int) {
 	for k := range answers {
 		a := &answers[k]
 		q := tr.questions[a.question]
@@ -390,6 +406,9 @@ func reportTimelinePacing(rep *timelineReport, tr *timelineTrace, answers []time
 		kind := q.kind
 		if a.way != "" {
 			kind += ", " + a.way
+		}
+		if a.exchange >= 0 {
+			kind += fmt.Sprintf("; exchange %d, session %d %.2f s old", a.exchange, session, samplesMS(a.firstLoud)/1000)
 		}
 		rep.printf("pacing %s (%s): %s, loud audio %.2f to %.2f s%s; %s; G-b fired on %d loud frames, %d of %d measured words unknown; %s",
 			q.name, kind, text, samplesMS(a.firstLoud)/1000, samplesMS(a.lastLoud)/1000, pace, gap, a.fired, a.guarded, a.measured, timelineOwnGuard(tr.guardsKept, a.ownFired, a.ownWords))
@@ -440,41 +459,62 @@ func timelinePacingSummary(answers []*timelinePacing, guardsKept bool) string {
 		len(answers), pace, fired, gptlive.DeliveryRule.GuardMS, ratio, guarded, measured, timelineOwnGuard(guardsKept, ownFired, ownWords))
 }
 
-// reportTimelineWays reports, for a -burst run, the pacing of all its sessions' answers by the
-// way their question reached GPT-Live, and by way and kind; a run with no way reports nothing.
-func reportTimelineWays(rep *timelineReport, sessions []*timelineSessionResult) {
+// reportTimelineWays reports, for a run with ways (timelineTrace.ways: -burst, -input-buffer), the
+// pacing of all its sessions' answers by way, and by way and kind. With -input-buffer it also
+// reports it by way and the way of the exchange before in the same session (timelineExchanges),
+// which shows whether an exchange of one way changes the next one's pacing; and, when a short end
+// reopened the session, says the ways' answers mix sessions of different ages and seeds, and gives
+// each way's pacing in the first session alone (Sol's review of PR #301, round 1). A run with no
+// way reports nothing.
+func reportTimelineWays(rep *timelineReport, ways []string, sessions []*timelineSessionResult) {
 	type paced struct {
-		a    *timelinePacing
-		kind string
+		a       *timelinePacing
+		kind    string
+		session int
 	}
 	byWay := map[string][]paced{}
 	guardsKept := true
 	var kinds []string
-	for _, s := range sessions {
+	for k, s := range sessions {
 		guardsKept = guardsKept && s.tr.guardsKept
-		for k := range s.pacing {
-			a := &s.pacing[k]
+		for j := range s.pacing {
+			a := &s.pacing[j]
 			if a.way == "" {
 				continue
 			}
 			kind := s.tr.questions[a.question].kind
-			byWay[a.way] = append(byWay[a.way], paced{a, kind})
+			byWay[a.way] = append(byWay[a.way], paced{a, kind, k})
 			if !slices.Contains(kinds, kind) {
 				kinds = append(kinds, kind)
 			}
 		}
 	}
+	if len(byWay) == 0 {
+		return
+	}
 	slices.SortFunc(kinds, func(a, b string) int { return slices.Index(timelineKinds, a) - slices.Index(timelineKinds, b) })
-	for _, way := range timelineWays {
+	buffered := sessions[0].tr.inputBufferMS > 0
+	reopened := buffered && len(sessions) > 1
+	if reopened {
+		rep.printf("pacing by way: the answers of %d sessions: a short end reopened the session, and a new session has a new seed and starts its age again; the lines \"in session 1\" give the first session's answers alone", len(sessions))
+	}
+	exchanges := timelineExchanges(sessions)
+	for _, way := range ways {
 		all := byWay[way]
-		if len(all) == 0 {
-			continue
-		}
 		answers := make([]*timelinePacing, len(all))
+		var first []*timelinePacing
 		for k, p := range all {
 			answers[k] = p.a
+			if p.session == 0 {
+				first = append(first, p.a)
+			}
 		}
-		rep.printf("pacing %s: %s", way, timelinePacingSummary(answers, guardsKept))
+		if len(answers) > 0 {
+			rep.printf("pacing %s: %s", way, timelinePacingSummary(answers, guardsKept))
+		}
+		if reopened {
+			rep.printf("pacing %s in session 1: %s", way, timelinePacingSummary(first, sessions[0].tr.guardsKept))
+		}
 		for _, kind := range kinds {
 			var of []*timelinePacing
 			for _, p := range all {
@@ -484,6 +524,20 @@ func reportTimelineWays(rep *timelineReport, sessions []*timelineSessionResult) 
 			}
 			if len(of) > 0 {
 				rep.printf("pacing %s %s: %s", way, kind, timelinePacingSummary(of, guardsKept))
+			}
+		}
+		if !buffered {
+			continue
+		}
+		for _, before := range ways {
+			var of []*timelinePacing
+			for _, p := range all {
+				if b, ok := exchanges[p.a.exchange-1]; ok && b.way == before && b.session == p.session {
+					of = append(of, p.a)
+				}
+			}
+			if len(of) > 0 {
+				rep.printf("pacing %s after a %s exchange: %s", way, before, timelinePacingSummary(of, guardsKept))
 			}
 		}
 	}

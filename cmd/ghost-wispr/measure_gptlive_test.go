@@ -1336,14 +1336,22 @@ func TestTheQuestionsKindsComeFromTheirNames(t *testing.T) {
 }
 
 // TestTheTimelineFlagsAreChecked fails if -score with a live run's flag, -once with -minutes,
-// -burst without -product, or no -questions is not a usage error.
+// -burst without -product, -input-buffer without -product, beside -burst, or of no more than
+// 20 ms, more than 1 s or not whole ms, or no -questions is not a usage error; or if a valid
+// -product -input-buffer 250ms is one.
 func TestTheTimelineFlagsAreChecked(t *testing.T) {
 	for _, args := range [][]string{
 		{"-score", "DIR", "-questions", "Q"},
 		{"-score", "DIR", "-keep"},
 		{"-score", "DIR", "-burst"},
+		{"-score", "DIR", "-input-buffer", "250ms"},
 		{"-questions", "Q", "-once", "-minutes", "5"},
 		{"-questions", "Q", "-once", "-burst"},
+		{"-questions", "Q", "-once", "-input-buffer", "250ms"},
+		{"-questions", "Q", "-once", "-product", "-burst", "-input-buffer", "250ms"},
+		{"-questions", "Q", "-once", "-product", "-input-buffer", "20ms"},
+		{"-questions", "Q", "-once", "-product", "-input-buffer", "1500ms"},
+		{"-questions", "Q", "-once", "-product", "-input-buffer", "250500us"},
 		{"-out", "O"},
 		{"-score", "DIR", "extra"},
 	} {
@@ -1351,6 +1359,11 @@ func TestTheTimelineFlagsAreChecked(t *testing.T) {
 		if code := runMeasureGPTLiveTimeline(args, &stdout, &stderr); code != 2 || !strings.Contains(stderr.String(), "usage: "+timelineUsageLine) {
 			t.Errorf("%v: exit %d with %q, want 2 and the usage", args, code, stderr.String())
 		}
+	}
+	args := []string{"-questions", t.TempDir(), "-once", "-product", "-input-buffer", "250ms", "-status-url", "http://127.0.0.1:1/api/status"}
+	var stdout, stderr strings.Builder
+	if code := runMeasureGPTLiveTimeline(args, &stdout, &stderr); code == 2 || strings.Contains(stderr.String(), "usage:") {
+		t.Errorf("control: %v: exit %d with %q; a valid -input-buffer is no usage error", args, code, stderr.String())
 	}
 }
 
@@ -2476,7 +2489,7 @@ func TestTheTimelineDialsTheVoicesProvider(t *testing.T) {
 }
 
 func TestMeasureUsageNamesTheTimeline(t *testing.T) {
-	if !strings.Contains(measureUsage, "ghost-wispr measure gptlive-timeline -questions DIR [-minutes 10 | -once] [-product [-burst]] [-out DIR] [-keep] | -score DIR") {
+	if !strings.Contains(measureUsage, "ghost-wispr measure gptlive-timeline -questions DIR [-minutes 10 | -once] [-product [-burst | -input-buffer 250ms]] [-out DIR] [-keep] | -score DIR") {
 		t.Fatalf("measureUsage does not name measure gptlive-timeline:\n%s", measureUsage)
 	}
 }
@@ -2515,6 +2528,13 @@ func TestRunbookSaysHowToMeasureGPTLiveWordTiming(t *testing.T) {
 		"The burst way sends it as the unit's tap does",
 		"GPT-Live gets the replay and what queued while it connected at once, then the room live",
 		"each way's pacing over all sessions",
+		"With `-product -input-buffer 250ms` the run keeps one session, as `-product` does, with `-product`'s seed",
+		"by exchange in pairs from the first (250 ms, 250 ms, 20 ms, 20 ms, and on)",
+		"through the unit's own `voice.Tap`, written 250 ms at a time once that much has played",
+		"`-score` reads UNKNOWN for a question whose way is not its exchange's",
+		"each way's pacing with the session's own G-b, by kind, and after an exchange of each way",
+		"for exchanges that do not run 0, 1, 2 and on, a back question staying in the exchange of the question before it",
+		"the report then says its ways' answers are of more than one session and gives each way's pacing in the first session alone",
 		`"the session ended (gptlive: Live connection ended: websocket: close 1006 (abnormal closure))"`,
 		`Ask for a list GPT-Live speaks itself: "Wispr, name fifteen different kinds of tea, one after another."`,
 		"ends the session there, since the late answer could still come in it and would be taken for the next question's",

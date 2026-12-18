@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"cmp"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -67,13 +66,15 @@ func (p *timelinePlay) openExchange(run *timelineRun, q *timelineQuestionClip, s
 	run.exchanges++
 	p.tap = voice.NewTap()
 	p.tap.SetRate(timelineQuestionRate)
+	p.tapSamples = timelineTapBuffer
+	p.tapped.Store(true)
 	if p.way == wayRealTime {
 		start.Audio = p.tap.Open(0)
 		return true
 	}
 	wg.Go(p.feed)
 	i, qstart := p.rec.questionStarted(q.name, q.kind)
-	p.rec.recordWay(i, p.way)
+	p.rec.recordWay(i, p.way, -1)
 	p.asked = &timelineAsked{i: i, start: qstart}
 	if !p.startClip(q.pcm) {
 		return false
@@ -89,54 +90,6 @@ func (p *timelinePlay) openExchange(run *timelineRun, q *timelineQuestionClip, s
 	}
 	start.Audio = p.tap.Open(timelineWakeHeard)
 	return true
-}
-
-// feedTap is feed for -burst: it writes the room's audio to the tap as the unit's microphone does,
-// a 250 ms buffer once its time has passed (playRate's pace in a test): a clip's audio while one
-// plays, its last buffer filled out with silence, else silence. A clip begins with the buffer
-// after the one under way when it is given (startClip).
-func (p *timelinePlay) feedTap() {
-	rate := time.Duration(cmp.Or(p.o.playRate, timelineQuestionRate))
-	buf := make([]byte, 2*timelineTapBuffer)
-	var clip []int16
-	playing := false
-	timer := time.NewTimer(0)
-	defer timer.Stop()
-	next := time.Now()
-	for {
-		if !playing {
-			select {
-			case clip = <-p.clips:
-				playing = true
-			default:
-			}
-		}
-		n := 0
-		if playing {
-			n = min(timelineTapBuffer, len(clip))
-		}
-		clear(buf)
-		for j := range n {
-			binary.LittleEndian.PutUint16(buf[2*j:], uint16(clip[j]))
-		}
-		clip = clip[n:]
-		next = next.Add(time.Second * timelineTapBuffer / rate)
-		timer.Reset(time.Until(next))
-		select {
-		case <-timer.C:
-		case <-p.stop:
-			return
-		}
-		_, _ = p.tap.Write(buf)
-		if playing && len(clip) == 0 {
-			playing = false
-			select {
-			case p.clipDone <- struct{}{}:
-			case <-p.stop:
-				return
-			}
-		}
-	}
 }
 
 // startClip gives the feeder pcm to play, and returns once it has begun, or false at a stop.
@@ -159,11 +112,12 @@ func (p *timelinePlay) waitClip() bool {
 	}
 }
 
-// recordWay records the way question i reached GPT-Live (-burst).
-func (r *timelineRecorder) recordWay(i int, way string) {
+// recordWay records the way question i reached GPT-Live (-burst, -input-buffer), and with
+// -input-buffer its exchange's number in the run (-1 for none).
+func (r *timelineRecorder) recordWay(i int, way string, exchange int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.questions[i].way = way
+	r.questions[i].way, r.questions[i].exchange = way, exchange
 }
 
 // timelineGuardFile is where a session keeps its own G-b's firings (gptlive.TraceGuard): the
@@ -223,12 +177,16 @@ func loadTimelineGuards(dir string, n int64) (guards []gptlive.GuardFiring, kept
 
 // checkTimelineWays checks the ways a kept run's questions.jsonl files give, as the live run
 // writes them: in a -burst run, each session's questions all take the way of its exchange, the
-// ways in turn from the first session (timelineWays); in any other run, none. A question whose way
-// is lost or changed would leave the per-way pacing, or move to the other way's, with nothing else
-// to show it (Sol's review of PR #299, round 1).
+// ways in turn from the first session (timelineWays); in an -input-buffer run, each question its
+// exchange's (checkBufferWays); in any other run, none, and no exchange number. A question whose
+// way is lost or changed would leave the per-way pacing, or move to the other way's, with nothing
+// else to show it (Sol's review of PR #299, round 1).
 func checkTimelineWays(trs []*timelineTrace) error {
+	if trs[0].inputBufferMS > 0 {
+		return checkBufferWays(trs)
+	}
 	for k, tr := range trs {
-		want, why := "", "a run kept without -burst gives no way"
+		want, why := "", "a run kept without -burst or -input-buffer gives no way"
 		if trs[0].burst {
 			want = timelineWays[k%len(timelineWays)]
 			why = fmt.Sprintf("a -burst run sends session %d's questions the %s way", k+1, want)
@@ -236,6 +194,9 @@ func checkTimelineWays(trs []*timelineTrace) error {
 		for j, q := range tr.questions {
 			if q.way != want {
 				return keptErrorf("%s line %d of session %d: way %q; %s", timelineQuestionsFile, j+1, k+1, q.way, why)
+			}
+			if q.exchange >= 0 {
+				return keptErrorf("%s line %d of session %d: exchange %d; only an -input-buffer run numbers its exchanges", timelineQuestionsFile, j+1, k+1, q.exchange)
 			}
 		}
 	}
