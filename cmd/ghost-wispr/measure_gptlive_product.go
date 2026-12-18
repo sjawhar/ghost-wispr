@@ -285,7 +285,7 @@ func reportTimelineProduct(rep *timelineReport, tr *timelineTrace) {
 			wayBurst, timelineWakeHeard.Seconds(), wayRealTime)
 	case tr.inputBufferMS > 0:
 		buffered := timelineBufferWay(tr.inputBufferMS, 0)
-		rep.printf("sessions: -input-buffer: one session; each exchange's room audio goes to it in %s buffers through the unit's tap, each written once it has played, the tap opened with no replay at the exchange's wake, or in %s frames; by exchange in pairs from the first: %s, %s, %s, %s, and on",
+		rep.printf("sessions: -input-buffer: -product's one session, a new one only after a short end; each exchange's room audio goes to it in %s buffers through the unit's tap, each written once it has played, the tap opened with no replay at the exchange's wake, or in %s frames; by exchange in pairs from the first: %s, %s, %s, %s, and on",
 			buffered, wayFrames, buffered, buffered, wayFrames, wayFrames)
 	}
 }
@@ -383,9 +383,11 @@ func timelineOwnGuard(kept bool, fired, words int) string {
 	return fmt.Sprintf("the session's own G-b fired on %d loud frames and made %d words unknown", fired, words)
 }
 
-// reportTimelinePacing reports each answer's pacing, with its question's way when -burst gave
-// one, and each kind's (timelinePacingSummary).
-func reportTimelinePacing(rep *timelineReport, tr *timelineTrace, answers []timelinePacing, kinds []string) {
+// reportTimelinePacing reports each answer's pacing in the run's session-th session, with its
+// question's way when -burst or -input-buffer gave one, and with -input-buffer its exchange, its
+// session and the session's age when the answer's audio began, as a session a short end reopened
+// is new; and each kind's (timelinePacingSummary).
+func reportTimelinePacing(rep *timelineReport, tr *timelineTrace, answers []timelinePacing, kinds []string, session int) {
 	for k := range answers {
 		a := &answers[k]
 		q := tr.questions[a.question]
@@ -404,6 +406,9 @@ func reportTimelinePacing(rep *timelineReport, tr *timelineTrace, answers []time
 		kind := q.kind
 		if a.way != "" {
 			kind += ", " + a.way
+		}
+		if a.exchange >= 0 {
+			kind += fmt.Sprintf("; exchange %d, session %d %.2f s old", a.exchange, session, samplesMS(a.firstLoud)/1000)
 		}
 		rep.printf("pacing %s (%s): %s, loud audio %.2f to %.2f s%s; %s; G-b fired on %d loud frames, %d of %d measured words unknown; %s",
 			q.name, kind, text, samplesMS(a.firstLoud)/1000, samplesMS(a.lastLoud)/1000, pace, gap, a.fired, a.guarded, a.measured, timelineOwnGuard(tr.guardsKept, a.ownFired, a.ownWords))
@@ -455,43 +460,61 @@ func timelinePacingSummary(answers []*timelinePacing, guardsKept bool) string {
 }
 
 // reportTimelineWays reports, for a run with ways (timelineTrace.ways: -burst, -input-buffer), the
-// pacing of all its sessions' answers by way, and by way and kind; with -input-buffer also by way
-// and the way of the exchange before (timelineExchangeWays), which shows whether an exchange of
-// one way changes the next one's pacing. A run with no way reports nothing.
+// pacing of all its sessions' answers by way, and by way and kind. With -input-buffer it also
+// reports it by way and the way of the exchange before in the same session (timelineExchanges),
+// which shows whether an exchange of one way changes the next one's pacing; and, when a short end
+// reopened the session, says the ways' answers mix sessions of different ages and seeds, and gives
+// each way's pacing in the first session alone (Sol's review of PR #301, round 1). A run with no
+// way reports nothing.
 func reportTimelineWays(rep *timelineReport, ways []string, sessions []*timelineSessionResult) {
 	type paced struct {
-		a    *timelinePacing
-		kind string
+		a       *timelinePacing
+		kind    string
+		session int
 	}
 	byWay := map[string][]paced{}
 	guardsKept := true
 	var kinds []string
-	for _, s := range sessions {
+	for k, s := range sessions {
 		guardsKept = guardsKept && s.tr.guardsKept
-		for k := range s.pacing {
-			a := &s.pacing[k]
+		for j := range s.pacing {
+			a := &s.pacing[j]
 			if a.way == "" {
 				continue
 			}
 			kind := s.tr.questions[a.question].kind
-			byWay[a.way] = append(byWay[a.way], paced{a, kind})
+			byWay[a.way] = append(byWay[a.way], paced{a, kind, k})
 			if !slices.Contains(kinds, kind) {
 				kinds = append(kinds, kind)
 			}
 		}
 	}
+	if len(byWay) == 0 {
+		return
+	}
 	slices.SortFunc(kinds, func(a, b string) int { return slices.Index(timelineKinds, a) - slices.Index(timelineKinds, b) })
-	exchangeWays := timelineExchangeWays(sessions)
+	buffered := sessions[0].tr.inputBufferMS > 0
+	reopened := buffered && len(sessions) > 1
+	if reopened {
+		rep.printf("pacing by way: the answers of %d sessions: a short end reopened the session, and a new session has a new seed and starts its age again; the lines \"in session 1\" give the first session's answers alone", len(sessions))
+	}
+	exchanges := timelineExchanges(sessions)
 	for _, way := range ways {
 		all := byWay[way]
-		if len(all) == 0 {
-			continue
-		}
 		answers := make([]*timelinePacing, len(all))
+		var first []*timelinePacing
 		for k, p := range all {
 			answers[k] = p.a
+			if p.session == 0 {
+				first = append(first, p.a)
+			}
 		}
-		rep.printf("pacing %s: %s", way, timelinePacingSummary(answers, guardsKept))
+		if len(answers) > 0 {
+			rep.printf("pacing %s: %s", way, timelinePacingSummary(answers, guardsKept))
+		}
+		if reopened {
+			rep.printf("pacing %s in session 1: %s", way, timelinePacingSummary(first, sessions[0].tr.guardsKept))
+		}
 		for _, kind := range kinds {
 			var of []*timelinePacing
 			for _, p := range all {
@@ -503,11 +526,14 @@ func reportTimelineWays(rep *timelineReport, ways []string, sessions []*timeline
 				rep.printf("pacing %s %s: %s", way, kind, timelinePacingSummary(of, guardsKept))
 			}
 		}
+		if !buffered {
+			continue
+		}
 		for _, before := range ways {
 			var of []*timelinePacing
-			for _, a := range answers {
-				if a.exchange > 0 && exchangeWays[a.exchange-1] == before {
-					of = append(of, a)
+			for _, p := range all {
+				if b, ok := exchanges[p.a.exchange-1]; ok && b.way == before && b.session == p.session {
+					of = append(of, p.a)
 				}
 			}
 			if len(of) > 0 {

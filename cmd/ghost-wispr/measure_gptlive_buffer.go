@@ -67,32 +67,55 @@ func (tr *timelineTrace) ways() []string {
 	return nil
 }
 
-// timelineExchangeWays is each -input-buffer exchange's way, by its number in the run, over every
-// question the sessions asked, answered or not.
-func timelineExchangeWays(sessions []*timelineSessionResult) map[int]string {
-	ways := map[int]string{}
-	for _, s := range sessions {
+// timelineExchange is an -input-buffer exchange: its way, and the session it was in, by its index
+// in the run's sessions.
+type timelineExchange struct {
+	way     string
+	session int
+}
+
+// timelineExchanges is each -input-buffer exchange, by its number in the run, over every question
+// the sessions asked, answered or not.
+func timelineExchanges(sessions []*timelineSessionResult) map[int]timelineExchange {
+	exchanges := map[int]timelineExchange{}
+	for k, s := range sessions {
 		for _, q := range s.tr.questions {
 			if q.exchange >= 0 {
-				ways[q.exchange] = q.way
+				exchanges[q.exchange] = timelineExchange{way: q.way, session: k}
 			}
 		}
 	}
-	return ways
+	return exchanges
 }
 
-// checkBufferWays checks an -input-buffer run's questions.jsonl files (checkTimelineWays): the
-// questions, in order over the sessions, are in exchanges numbered from 0, each the one before's
-// or the next, and each question's way is its exchange's (timelineBufferWay).
+// checkBufferWays checks an -input-buffer run's questions.jsonl files (checkTimelineWays) against
+// the exchanges the live run makes: the questions, in order over the sessions, are in exchanges
+// numbered from 0, one after another; a question opens the next exchange, but a back question
+// (by its clip's name, as the live run reads it: a back question recorded as barge stays one)
+// stays in the exchange of the question before it, unless it is its session's first, as each
+// session's open begins an exchange; and each question's way is its exchange's
+// (timelineBufferWay). A back question moved to another exchange would count its answer after a
+// way it did not follow (Sol's review of PR #301, round 1).
 func checkBufferWays(trs []*timelineTrace) error {
 	last := -1
 	for k, tr := range trs {
 		for j, q := range tr.questions {
-			if q.exchange < max(last, 0) || q.exchange > last+1 {
-				return keptErrorf("%s line %d of session %d: exchange %d after exchange %d; an -input-buffer run numbers its exchanges from 0, each question in the exchange before's or the next", timelineQuestionsFile, j+1, k+1, q.exchange, last)
+			kind, err := timelineKindOf(q.name)
+			if err != nil {
+				return keptErrorf("%s line %d of session %d: %v", timelineQuestionsFile, j+1, k+1, err)
 			}
-			if want := timelineBufferWay(trs[0].inputBufferMS, q.exchange); q.way != want {
-				return keptErrorf("%s line %d of session %d: way %q; an -input-buffer run sends exchange %d's room audio in %s", timelineQuestionsFile, j+1, k+1, q.way, q.exchange, want)
+			if q.exchange < 0 {
+				return keptErrorf("%s line %d of session %d: %s has no exchange; an -input-buffer run numbers each question's", timelineQuestionsFile, j+1, k+1, q.name)
+			}
+			want, why := last+1, "opens the next exchange"
+			if kind == kindBack && j > 0 {
+				want, why = last, "stays in the exchange of the question before it"
+			}
+			if q.exchange != want {
+				return keptErrorf("%s line %d of session %d: %s in exchange %d after exchange %d; in an -input-buffer run it %s (%d)", timelineQuestionsFile, j+1, k+1, q.name, q.exchange, last, why, want)
+			}
+			if way := timelineBufferWay(trs[0].inputBufferMS, q.exchange); q.way != way {
+				return keptErrorf("%s line %d of session %d: way %q; an -input-buffer run sends exchange %d's room audio in %s", timelineQuestionsFile, j+1, k+1, q.way, q.exchange, way)
 			}
 			last = q.exchange
 		}

@@ -37,15 +37,19 @@ type burstAppend struct {
 // the server took them, and the report.
 func burstRun(t *testing.T, burst bool, out string) (sessions [][]burstAppend, report string) {
 	t.Helper()
-	return appendsRun(t, []string{"1-list.wav", "2-back.wav", "3-list.wav"}, 1800, burstSpeed, out, func(o *timelineOptions) { o.burst = burst })
+	return appendsRun(t, []string{"1-list.wav", "2-back.wav", "3-list.wav"}, 1800, burstSpeed, out, func(o *timelineOptions) { o.burst = burst }, nil)
 }
 
 // appendsRun runs the instrument with -product, as set changes its options, over GPT-Live's test
-// server at speed times real time, on questions under names, ms-long tones each answered with
-// plainAnswer(4), kept in out; it serves each session the run opens, and returns each one's input
-// audio appends as the server took them, and the report.
-func appendsRun(t *testing.T, names []string, ms, speed int, out string, set func(o *timelineOptions)) (sessions [][]burstAppend, report string) {
+// server at speed times real time, on questions under names, ms-long tones each answered as
+// answerFor says, numbered across sessions from 1 (plainAnswer(4) each when nil), kept in out; it
+// serves each session the run opens, and returns each one's input audio appends as the server
+// took them, and the report.
+func appendsRun(t *testing.T, names []string, ms, speed int, out string, set func(o *timelineOptions), answerFor func(q int) *liveAnswer) (sessions [][]burstAppend, report string) {
 	t.Helper()
+	if answerFor == nil {
+		answerFor = func(int) *liveAnswer { return plainAnswer(4) }
+	}
 	cfg := productConfig()
 	o := liveOptions(t, writeQuestions(t, names, ms))
 	o.product = timelineProductFor(t.Context(), &cfg, slog.New(slog.DiscardHandler))
@@ -59,7 +63,7 @@ func appendsRun(t *testing.T, names []string, ms, speed int, out string, set fun
 		runTimeline(t.Context(), o, fakeLiveBackends(server, newFakeListen(t), speed), &stdout, &stderr)
 	}()
 	var mu sync.Mutex
-	heard := make(chan int, 16)
+	heard := make(chan int, 256)
 	deadlineAt := time.Now().Add(90 * time.Second)
 	for first := true; ; first = false {
 		var conn *gptlivetest.Conn
@@ -74,8 +78,8 @@ func appendsRun(t *testing.T, names []string, ms, speed int, out string, set fun
 		k := len(sessions)
 		sessions = append(sessions, nil)
 		mu.Unlock()
-		closed := make(chan struct{})
-		go speakAnswersSeeing(t, conn, func(int) *liveAnswer { return plainAnswer(4) }, heard, closed, func(e gptlivetest.ClientEvent) {
+		closed, before := make(chan struct{}), len(heard)
+		go speakAnswersSeeing(t, conn, func(q int) *liveAnswer { return answerFor(before + q) }, heard, closed, func(e gptlivetest.ClientEvent) {
 			if e.Type != gptlivetest.SessionAudioAppend {
 				return
 			}

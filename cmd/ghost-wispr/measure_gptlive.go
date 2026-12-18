@@ -2139,6 +2139,9 @@ func loadTimelineTrace(dir string, later bool) (*timelineTrace, error) {
 			}
 			question.way = q.Way
 			if q.Exchange != nil {
+				if *q.Exchange < 0 {
+					return nil, keptErrorf("%s line %d: exchange %d is no exchange number: they run from 0", timelineQuestionsFile, k+1, *q.Exchange)
+				}
 				question.exchange = *q.Exchange
 			}
 			tr.questions = append(tr.questions, question)
@@ -2765,7 +2768,7 @@ func analyseTimeline(ctx context.Context, tr *timelineTrace, dg *timelineDeepgra
 // ended, and the words of all of them per kind.
 func analyseRun(ctx context.Context, trs []*timelineTrace, dg *timelineDeepgram, o *timelineOptions) *timelineReport {
 	if len(trs) == 1 {
-		rep, s := analyseSession(ctx, trs[0], dg, o)
+		rep, s := analyseSession(ctx, trs[0], dg, o, 1)
 		reportTimelineProduct(rep, trs[0])
 		if s != nil {
 			reportTimelineWays(rep, trs[0].ways(), []*timelineSessionResult{s})
@@ -2789,7 +2792,7 @@ func analyseRun(ctx context.Context, trs []*timelineTrace, dg *timelineDeepgram,
 	}
 	var sessions []*timelineSessionResult
 	for k, tr := range trs {
-		srep, s := analyseSession(ctx, tr, dg, o)
+		srep, s := analyseSession(ctx, tr, dg, o, k+1)
 		for _, line := range srep.lines {
 			rep.printf("session %d: %s", k+1, line)
 		}
@@ -2831,12 +2834,12 @@ type timelineSessionResult struct {
 	pacing              []timelinePacing
 }
 
-// analyseSession reads one session: the answers and their quiet runs; each speech's word times
-// from Deepgram, matched to the transcript's words; each measured word's window and outcome by
-// D18's rule; the report per kind of question, windows.jsonl and the controls. A session that
-// cannot be read, or whose adapter's clock was not the stream's, gives the report's verdict and
-// no result.
-func analyseSession(ctx context.Context, tr *timelineTrace, dg *timelineDeepgram, o *timelineOptions) (*timelineReport, *timelineSessionResult) {
+// analyseSession reads one session, the run's session-th: the answers and their quiet runs; each
+// speech's word times from Deepgram, matched to the transcript's words; each measured word's
+// window and outcome by D18's rule; the report per kind of question, windows.jsonl and the
+// controls. A session that cannot be read, or whose adapter's clock was not the stream's, gives
+// the report's verdict and no result.
+func analyseSession(ctx context.Context, tr *timelineTrace, dg *timelineDeepgram, o *timelineOptions, session int) (*timelineReport, *timelineSessionResult) {
 	rep := &timelineReport{}
 	// Deepgram hears every run, the scoring of a kept one included: control (b) asks it again.
 	if dg.unready != nil {
@@ -2976,7 +2979,7 @@ func analyseSession(ctx context.Context, tr *timelineTrace, dg *timelineDeepgram
 	}
 	reportTimelineRelistens(rep, scored)
 	pacing := timelineAnswerPacing(tr, scored, loud, ruled.arrivals, ruled.firings)
-	reportTimelinePacing(rep, tr, pacing, kinds)
+	reportTimelinePacing(rep, tr, pacing, kinds, session)
 	if before := tallies[""]; before != nil && before.measured > 0 {
 		rep.printf("NOTE: %d measured words came before the first question and are in no kind", before.measured)
 	}

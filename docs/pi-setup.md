@@ -1939,10 +1939,17 @@ provider with its key.
    `-input-buffer` takes more than 20 ms and at most 1 s, in whole ms, and never with `-burst`.
    `product.json` keeps the buffer (`input_buffer_ms`) and `questions.jsonl` each question's way
    and exchange (`exchange`, from 0); `-score` reads UNKNOWN for a question whose way is not
-   its exchange's. The report gives each answer's way (`pacing NN-<kind>.wav (<kind>, 250 ms)`),
-   each way's pacing with the session's own G-b, by kind, and after an exchange of each way
-   (`pacing 250 ms after a 20 ms exchange`): if those differ from the way's own, one exchange's
-   way changes the next one's pacing, and the two ways need sessions of their own.
+   its exchange's, and for exchanges that do not run 0, 1, 2 and on, a back question staying in
+   the exchange of the question before it. The report gives each answer's way, exchange,
+   session and the session's age when its audio began (`pacing NN-<kind>.wav (<kind>, 250 ms;
+   exchange 3, session 1 41.20 s old)`), each way's pacing with the session's own G-b, by kind,
+   and after an exchange of each way in the same session (`pacing 250 ms after a 20 ms
+   exchange`): if those differ from the way's own, one exchange's way changes the next one's
+   pacing, and the two ways need sessions of their own. A session that ends short (a search that
+   never answers, a lost connection) is followed by a new one, so the run goes on; its seed is
+   new and its age starts again, so the report then says its ways' answers are of more than one
+   session and gives each way's pacing in the first session alone (`pacing 250 ms in session
+   1`).
 3. Score a kept run again, with the same `systemd-run` line and this command in place of the
    last line:
 

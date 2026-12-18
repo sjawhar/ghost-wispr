@@ -2533,6 +2533,8 @@ func TestRunbookSaysHowToMeasureGPTLiveWordTiming(t *testing.T) {
 		"through the unit's own `voice.Tap`, written 250 ms at a time once that much has played",
 		"`-score` reads UNKNOWN for a question whose way is not its exchange's",
 		"each way's pacing with the session's own G-b, by kind, and after an exchange of each way",
+		"for exchanges that do not run 0, 1, 2 and on, a back question staying in the exchange of the question before it",
+		"the report then says its ways' answers are of more than one session and gives each way's pacing in the first session alone",
 		`"the session ended (gptlive: Live connection ended: websocket: close 1006 (abnormal closure))"`,
 		`Ask for a list GPT-Live speaks itself: "Wispr, name fifteen different kinds of tea, one after another."`,
 		"ends the session there, since the late answer could still come in it and would be taken for the next question's",
