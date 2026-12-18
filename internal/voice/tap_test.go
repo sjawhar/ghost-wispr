@@ -136,6 +136,72 @@ func samplesOf(p []byte) []int16 {
 	return out
 }
 
+// TestTapPacesAWriteAfterAGap fails if a write that comes after a gap between
+// writes, while the tap holds part of a frame from before it, does not go one
+// frame each 20 ms from the write, the part first with the write's start: no
+// frame at the write, then frames exactly 20 ms apart, all of them in order.
+// The control is a gap with no part of a frame held. Sol's review of PR #303,
+// round 1: a write of 4,000 samples, two seconds, then another 4,000 went as
+// 13 frames at once, the held part keeping its old, long past, schedule.
+func TestTapPacesAWriteAfterAGap(t *testing.T) {
+	runParallel(t)
+	for _, tc := range []struct {
+		name   string
+		before int // samples written before the gap
+		first  time.Duration
+		frames int
+	}{
+		// 160 samples held: the frame of them and the write's first 160 is
+		// due once those have played, 10 ms after the write.
+		{"part of a frame held", 4000, 10 * time.Millisecond, 13},
+		{"control: no part of a frame held", 8000, TapFrameEvery, 12},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := newFakeLoopClock()
+			tap := NewTapOn(clock)
+			frames := tap.Open(0)
+			var got []int16
+			take := func() int {
+				n := 0
+				for len(frames) > 0 {
+					f := <-frames
+					got = append(got, f.PCM...)
+					n++
+				}
+				return n
+			}
+			if _, err := tap.Write(pcmBytes(tc.before, 0)); err != nil {
+				t.Fatal(err)
+			}
+			clock.Advance(2 * time.Second)
+			take()
+			if _, err := tap.Write(pcmBytes(4000, 5000)); err != nil {
+				t.Fatal(err)
+			}
+			var at []time.Duration
+			for d := time.Duration(0); d <= 300*time.Millisecond; d += time.Millisecond {
+				if d > 0 {
+					clock.Advance(time.Millisecond)
+				}
+				for n := take(); n > 0; n-- {
+					at = append(at, d)
+				}
+			}
+			ok := len(at) == tc.frames && at[0] == tc.first
+			for k := 1; ok && k < len(at); k++ {
+				ok = at[k]-at[k-1] == TapFrameEvery
+			}
+			if !ok {
+				t.Errorf("the write after the gap went as frames at %v after it, want %d, the first at %v, then each %v", at, tc.frames, tc.first, TapFrameEvery)
+			}
+			want := append(samplesOf(pcmBytes(tc.before, 0)), samplesOf(pcmBytes(4000, 5000))...)
+			if want = want[:len(got)]; !slices.Equal(got, want) {
+				t.Error("the frames do not hold the two writes' audio in order")
+			}
+		})
+	}
+}
+
 // TestTapNeverBlocksTheGate fails if a full tap blocks the capture gate's
 // writer, or drops without counting.
 func TestTapNeverBlocksTheGate(t *testing.T) {

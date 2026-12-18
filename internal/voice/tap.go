@@ -131,15 +131,21 @@ func (t *Tap) Write(p []byte) (int, error) {
 }
 
 // paceLocked times the frames of the audio a write just added to pending,
-// which held queued samples before it: from now, if nothing was waiting, else
-// after what was, but never so far behind that the buffer's last frame goes
-// more than a frame after the buffer's own length from now (a microphone
-// clock a little fast, a pacer held up); and arms the pacer for the next
-// frame.
+// which held queued samples before it: from now, if nothing was waiting, or
+// if only part of a frame was and its time has passed (a gap between writes:
+// that part goes first, with the start of this write, and this write's frames
+// one each 20 ms from now, as Sol's review of PR #303 asked: kept on the old
+// schedule, all of them were overdue and went at once); else after what was,
+// but never so far behind that the buffer's last frame goes more than a frame
+// after the buffer's own length from now (a backlog: a microphone clock a
+// little fast, a pacer held up). It arms the pacer for the next frame.
 func (t *Tap) paceLocked(queued int) {
 	now := t.clock.Now()
-	if queued == 0 {
+	switch {
+	case queued == 0:
 		t.start = now
+	case queued < TapFrame && t.start.Add(samplesDuration(queued)).Before(now):
+		t.start = now.Add(-samplesDuration(queued))
 	}
 	added := samplesDuration(len(t.pending) - queued)
 	if latest := now.Add(added + TapFrameEvery - samplesDuration(len(t.pending))); t.start.After(latest) {
