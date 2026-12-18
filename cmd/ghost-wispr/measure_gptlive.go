@@ -170,7 +170,9 @@ const (
 // pairs from the first (D, D, 20 ms, 20 ms, and on: timelineBufferWay): through the unit's own
 // voice.Tap, written D at a time once that much has played, as the unit's microphone writes it,
 // the tap opened with no replay at the exchange's wake and its frames going to the session's input
-// until the exchange ends; or in the 20 ms frames -product sends. The seed is -product's. The
+// until the exchange ends; or in the 20 ms frames -product sends. The tap gives the session its
+// live audio in 20 ms frames, one each 20 ms from each write (voice.Tap), so on the wire both ways
+// are 20 ms appends, and the D way is the unit's path, D later. The seed is -product's. The
 // report gives each answer's way, each way's pacing, and each way's pacing after an exchange of
 // either way, which shows whether one way's exchange changes the pacing of the next.
 //
@@ -292,12 +294,14 @@ type timelineOptions struct {
 	inputBuffer time.Duration
 }
 
-// timelineClock is the clock the feeder plays the room's audio on, and -burst's wake waits on
-// (feed, openExchange): the wall clock, or a test's virtual one.
+// timelineClock is the clock the feeder plays the room's audio on, -burst's wake waits on, and
+// the tap paces its frames on (feed, openExchange, voice.NewTapOn: a timelineClock is a
+// voice.LoopTime): the wall clock, or a test's virtual one.
 type timelineClock interface {
 	Now() time.Time
 	NewTimer(d time.Duration) timelineTimer
 	After(d time.Duration) <-chan time.Time
+	AfterFunc(d time.Duration, f func()) interface{ Stop() bool }
 }
 
 // timelineTimer is a timelineClock's timer, as a time.Timer is the wall clock's.
@@ -310,6 +314,9 @@ type timelineTimer interface {
 // The timeline's wall clock is the replay's (wallClock, voice_replay_play.go), with its timers.
 func (wallClock) NewTimer(d time.Duration) timelineTimer { return wallTimer{time.NewTimer(d)} }
 func (wallClock) After(d time.Duration) <-chan time.Time { return time.After(d) }
+func (wallClock) AfterFunc(d time.Duration, f func()) interface{ Stop() bool } {
+	return time.AfterFunc(d, f)
+}
 
 // wallTimer is a time.Timer as a timelineTimer.
 type wallTimer struct{ *time.Timer }
@@ -852,7 +859,7 @@ func playTimelineSession(ctx context.Context, o *timelineOptions, b timelineBack
 	// waits for no clip: the burst way's open, after its question began (openExchange).
 	p := &timelinePlay{o: o, run: run, rec: rec, stderr: stderr, room: run.room, in: in, clips: make(chan []int16), clipDone: make(chan struct{}, 1), stop: make(chan struct{}), answered: answered, next: from, exchangeNo: -1}
 	if o.inputBuffer > 0 {
-		p.tap = voice.NewTap()
+		p.tap = voice.NewTapOn(o.clockOf())
 		p.tap.SetRate(timelineQuestionRate)
 		p.tapSamples = int(o.inputBuffer * timelineQuestionRate / time.Second)
 	}

@@ -3,6 +3,7 @@ package voice
 import (
 	"encoding/binary"
 	"runtime"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,10 +21,11 @@ func pcmBytes(n int, base int16) []byte {
 }
 
 // TestTapPassesNothingWithoutAnExchange fails if the tap delivers audio
-// while no exchange has it open.
+// while no exchange has it open, or after CloseOut.
 func TestTapPassesNothingWithoutAnExchange(t *testing.T) {
 	runParallel(t)
-	tap := NewTap()
+	clock := newFakeLoopClock()
+	tap := NewTapOn(clock)
 	tap.SetRate(16000)
 	if _, err := tap.Write(pcmBytes(4000, 0)); err != nil {
 		t.Fatalf("Write: %v", err)
@@ -32,14 +34,9 @@ func TestTapPassesNothingWithoutAnExchange(t *testing.T) {
 	if _, err := tap.Write(pcmBytes(4000, 0)); err != nil {
 		t.Fatalf("Write: %v", err)
 	}
-	f := <-frames
-	if f.Rate != 16000 || f.Channels != 1 || len(f.PCM) != 4000 {
-		t.Fatalf("frame %d Hz, %d ch, %d samples; want 16000 Hz mono, 4000 samples", f.Rate, f.Channels, len(f.PCM))
-	}
-	select {
-	case extra := <-frames:
-		t.Fatalf("an extra frame of %d samples: audio from before Open passed", len(extra.PCM))
-	default:
+	clock.Advance(time.Second)
+	if n := len(frames); n != 4000/TapFrame {
+		t.Fatalf("%d frames a second after one buffer written into the open exchange, want its %d whole 20 ms frames: audio from before Open passed, or not all of the buffer", n, 4000/TapFrame)
 	}
 	tap.CloseOut()
 	if _, ok := <-frames; ok {
@@ -48,19 +45,110 @@ func TestTapPassesNothingWithoutAnExchange(t *testing.T) {
 	if _, err := tap.Write(pcmBytes(4000, 0)); err != nil {
 		t.Fatalf("Write after CloseOut: %v", err)
 	}
+	clock.Advance(time.Second)
+}
+
+// TestTapPacesEachBufferIn20msFrames fails if the tap gives an open exchange
+// the microphone's 250 ms buffers other than in 20 ms frames, one each 20 ms
+// from the buffer's write: nothing at the write, one frame at each 20 ms, a
+// frame across two buffers once its end is written and due, in order, at 16
+// kHz mono; or if it holds a write's frames back more than the write's length
+// and a frame from now (a backlog written at once).
+func TestTapPacesEachBufferIn20msFrames(t *testing.T) {
+	runParallel(t)
+	clock := newFakeLoopClock()
+	tap := NewTapOn(clock)
+	frames := tap.Open(0)
+	var got []int16
+	take := func() int {
+		n := 0
+		for len(frames) > 0 {
+			f := <-frames
+			if f.Rate != TapRate || f.Channels != 1 || len(f.PCM) != TapFrame {
+				t.Fatalf("frame %d Hz, %d channels, %d samples; want %d Hz mono, %d (20 ms)", f.Rate, f.Channels, len(f.PCM), TapRate, TapFrame)
+			}
+			got = append(got, f.PCM...)
+			n++
+		}
+		return n
+	}
+	if _, err := tap.Write(pcmBytes(4000, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if n := take(); n != 0 {
+		t.Fatalf("%d frames at the write, want none before 20 ms", n)
+	}
+	for k := 1; k <= 12; k++ {
+		clock.Advance(TapFrameEvery - time.Millisecond)
+		if n := take(); n != 0 {
+			t.Fatalf("frame %d came %v after the one before, want %v", k, (TapFrameEvery - time.Millisecond), TapFrameEvery)
+		}
+		clock.Advance(time.Millisecond)
+		if n := take(); n != 1 {
+			t.Fatalf("%d frames at %v, want frame %d alone", n, time.Duration(k)*TapFrameEvery, k)
+		}
+	}
+	clock.Advance(10 * time.Millisecond) // 250 ms: the buffer's last 10 ms wait for the next
+	if n := take(); n != 0 {
+		t.Fatalf("%d frames of the buffer's last 10 ms alone, want none", n)
+	}
+	if _, err := tap.Write(pcmBytes(4000, 4000)); err != nil {
+		t.Fatal(err)
+	}
+	if n := take(); n != 0 {
+		t.Fatalf("%d frames at the second write, want none before the frame across the two buffers is due, 260 ms", n)
+	}
+	clock.Advance(10 * time.Millisecond)
+	if n := take(); n != 1 {
+		t.Fatalf("%d frames at 260 ms, want the one across the two buffers", n)
+	}
+	clock.Advance(240 * time.Millisecond)
+	if n := take(); n != 12 {
+		t.Fatalf("%d more frames by 500 ms, want the second buffer's 12", n)
+	}
+	if want := append(samplesOf(pcmBytes(4000, 0)), samplesOf(pcmBytes(4000, 4000))...); !slices.Equal(got, want) {
+		t.Fatal("the frames do not hold the two buffers' audio in order")
+	}
+
+	// A backlog written at once goes within its last write's 250 ms and a
+	// frame, its last frame not sooner.
+	for range 8 { // 2 s
+		if _, err := tap.Write(pcmBytes(4000, 0)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clock.Advance(250*time.Millisecond + TapFrameEvery - time.Millisecond)
+	if n := take(); n != 8*4000/TapFrame-1 {
+		t.Fatalf("%d frames 269 ms after 2 s written at once, want all but the last, %d", n, 8*4000/TapFrame-1)
+	}
+	clock.Advance(time.Millisecond)
+	if n := take(); n != 1 {
+		t.Fatalf("%d frames 270 ms after 2 s written at once, want the last", n)
+	}
+}
+
+// samplesOf is p's PCM16 LE samples.
+func samplesOf(p []byte) []int16 {
+	out := make([]int16, len(p)/2)
+	for i := range out {
+		out[i] = int16(binary.LittleEndian.Uint16(p[2*i:]))
+	}
+	return out
 }
 
 // TestTapNeverBlocksTheGate fails if a full tap blocks the capture gate's
 // writer, or drops without counting.
 func TestTapNeverBlocksTheGate(t *testing.T) {
 	runParallel(t)
-	tap := NewTap()
+	clock := newFakeLoopClock()
+	tap := NewTapOn(clock)
 	tap.SetRate(16000)
-	tap.Open(0) // nobody reads
+	tap.Open(0)        // nobody reads
+	const buffers = 80 // 20 s: 1,000 frames
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for range 4 * tapQueue {
+		for range buffers {
 			if _, err := tap.Write(pcmBytes(4000, 0)); err != nil {
 				t.Errorf("Write: %v", err)
 				return
@@ -72,25 +160,30 @@ func TestTapNeverBlocksTheGate(t *testing.T) {
 	case <-time.After(testWait):
 		t.Fatal("a full tap blocked its writer")
 	}
-	if got := tap.Dropped(); got != uint64(3*tapQueue) {
-		t.Fatalf("dropped %d frames, want %d", got, 3*tapQueue)
+	clock.Advance(time.Second)
+	if got, want := tap.Dropped(), uint64(buffers*4000/TapFrame-tapQueue); got != want {
+		t.Fatalf("dropped %d frames, want %d", got, want)
 	}
 }
 
 // TestTapFormat fails if room audio reaches a voice as anything but 16 kHz
-// mono PCM16 in the microphone's 250 ms buffers, from a microphone at a
-// fallback rate too.
+// mono PCM16 in 20 ms frames, from a microphone at a fallback rate too.
 func TestTapFormat(t *testing.T) {
 	runParallel(t)
-	tap := NewTap()
+	clock := newFakeLoopClock()
+	tap := NewTapOn(clock)
 	tap.SetRate(48000)
 	frames := tap.Open(0)
 	if _, err := tap.Write(pcmBytes(12000, 0)); err != nil { // 250 ms
 		t.Fatal(err)
 	}
+	clock.Advance(250 * time.Millisecond)
+	if n := len(frames); n != 4000/TapFrame {
+		t.Fatalf("%d frames of a 250 ms buffer at 48 kHz, want %d", n, 4000/TapFrame)
+	}
 	f := <-frames
-	if f.Rate != 16000 || f.Channels != 1 || len(f.PCM) != 4000 {
-		t.Fatalf("frame %d Hz, %d channels, %d samples; want 16000 Hz mono with 4000 (250 ms)", f.Rate, f.Channels, len(f.PCM))
+	if f.Rate != 16000 || f.Channels != 1 || len(f.PCM) != TapFrame {
+		t.Fatalf("frame %d Hz, %d channels, %d samples; want 16000 Hz mono with %d (20 ms)", f.Rate, f.Channels, len(f.PCM), TapFrame)
 	}
 }
 

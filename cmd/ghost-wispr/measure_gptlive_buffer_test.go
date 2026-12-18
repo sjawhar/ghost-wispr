@@ -39,13 +39,13 @@ func questionChunks(appends []burstAppend) [][]int {
 
 // TestTheInputBufferSendsEachExchangesRoomAudioInItsWay fails if -product -input-buffer 250ms does
 // not keep one session and send each exchange's room audio, by exchange in pairs from the first,
-// through the unit's tap in 250 ms buffers or in 20 ms frames: on the wire, every append of
-// 1-list.wav, its back question and 3-list.wav must be 250 ms, every one of 4-list.wav and
-// 5-list.wav 20 ms, and 6-list.wav's 250 ms again. The report must give each answer's way,
-// exchange, session and the session's age, each way's pacing with the session's own G-b, and each
-// way's pacing after an exchange of each way, live and under -score; with one session, no line
-// "in session 1". The control, -product alone, sends every question in 20 ms frames and reports
-// no way.
+// through the unit's tap in 250 ms buffers or in 20 ms frames: on the wire every append of every
+// question must be 20 ms, the unit's tap giving the session its live audio in 20 ms frames since
+// INFRA-4592's input-frames fix (it gave 250 ms appends before). The report must give each
+// answer's way, exchange, session and the session's age, each way's pacing with the session's own
+// G-b, and each way's pacing after an exchange of each way, live and under -score; with one
+// session, no line "in session 1". The control, -product alone, sends every question in 20 ms
+// frames and reports no way.
 func TestTheInputBufferSendsEachExchangesRoomAudioInItsWay(t *testing.T) {
 	runParallel(t)
 	allOf := func(run []int, ms int) bool {
@@ -63,9 +63,9 @@ func TestTheInputBufferSendsEachExchangesRoomAudioInItsWay(t *testing.T) {
 		if len(chunks) != len(bufferQuestions) {
 			t.Fatalf("the server heard %d questions, want %d: %v", len(chunks), len(bufferQuestions), chunks)
 		}
-		for k, ms := range []int{250, 250, 250, 20, 20, 250} {
-			if !allOf(chunks[k], ms) {
-				t.Errorf("%s reached GPT-Live in appends of %v ms, want each %d ms", bufferQuestions[k], chunks[k], ms)
+		for k := range bufferQuestions {
+			if !allOf(chunks[k], 20) {
+				t.Errorf("%s reached GPT-Live in appends of %v ms, want each 20 ms: the tap paces 20 ms frames", bufferQuestions[k], chunks[k])
 			}
 		}
 		var stdout, stderr strings.Builder

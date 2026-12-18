@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive/gptlivetest"
 )
 
@@ -138,9 +139,13 @@ const burstWake = timelineWakeHeard
 // all 20,000, in its 250 ms frames (tap.go, Open's want and chunk).
 const burstReplay = int(timelineWakeHeard*timelineQuestionRate/time.Second) / timelineTapBuffer * timelineTapBuffer
 
-// burstBufferEvery is how far apart on the virtual clock the feeder writes the tap's buffers: the
-// 250 ms each holds.
-const burstBufferEvery = time.Second * timelineTapBuffer / timelineQuestionRate
+// burstQuestion is a question's 1,800 ms of sound, as the tap gives it in 20 ms frames: 28,800
+// samples at 16 kHz, or one frame more when the frames begin halfway into a 250 ms write (each
+// write of 4,000 samples leaves 160 for the next frame).
+const (
+	burstQuestion      = 1800 * timelineQuestionRate / 1000
+	burstQuestionSplit = burstQuestion + voice.TapFrame
+)
 
 // checkRealTime fails t if instants, what's sound by instant of the virtual clock, give more than
 // one buffer of size samples at an instant, or two less than every apart.
@@ -169,10 +174,11 @@ func soundOf(instants []virtualInstant) int {
 // session's room audio is counted by instant of it, so what the machine's load does to the wall
 // clock cannot change a count. The first exchange's session must be given its question first at
 // one instant, the wake (burstWake, 1.29 s), as the tap's replay of the question's first 5
-// buffers (burstReplay, 20,000 samples). After it, the rest of that question and
-// the back question, in the same session, and the second exchange's question, in its own, must
-// come in real time: at most one 250 ms buffer (4,000 samples) at an instant, each 250 ms after
-// the one before; the second session must be given all 8 buffers of its question. The report must
+// buffers (burstReplay, 20,000 samples). After it, the rest of that question and the back
+// question, in the same session, and the second exchange's question, in its own, must come as the
+// tap paces the room on the same clock: at most one 20 ms frame (320 samples) at an instant, each
+// 20 ms after the one before; the second session must be given all of its question
+// (burstQuestion, or a frame more). The report must
 // give each answer's way, the back question's its exchange's, and each way's pacing, live and
 // under -score, with each session ended by its exchange's end and none short; the kept run with
 // the back question's way removed, or the second session's question given the burst way, must
@@ -196,11 +202,11 @@ func TestTheBurstWaySendsTheQuestionAsTheTapDoes(t *testing.T) {
 		if len(burst) == 0 || burst[0].at != burstWake || burst[0].sound != burstReplay {
 			t.Errorf("session 1 (the burst way) was first given %v of sound by instant; want its first instant the wake, %v, and the tap's replay at it, %d samples", burst[:min(len(burst), 1)], burstWake, burstReplay)
 		} else {
-			checkRealTime(t, "session 1 after its burst (the rest of 1-list.wav, and 2-back.wav)", burst[1:], timelineTapBuffer, burstBufferEvery)
+			checkRealTime(t, "session 1 after its burst (the rest of 1-list.wav, and 2-back.wav)", burst[1:], voice.TapFrame, voice.TapFrameEvery)
 		}
-		checkRealTime(t, "session 2 (3-list.wav, the real-time way)", real, timelineTapBuffer, burstBufferEvery)
-		if n := soundOf(real); n != 8*timelineTapBuffer {
-			t.Errorf("session 2 was given %d samples of 3-list.wav's sound, want its 8 buffers, %d", n, 8*timelineTapBuffer)
+		checkRealTime(t, "session 2 (3-list.wav, the real-time way)", real, voice.TapFrame, voice.TapFrameEvery)
+		if n := soundOf(real); n != burstQuestion && n != burstQuestionSplit {
+			t.Errorf("session 2 was given %d samples of 3-list.wav's sound, want its %d, or %d with the frames split across a write", n, burstQuestion, burstQuestionSplit)
 		}
 		var stdout, stderr strings.Builder
 		scoreTimeline(t.Context(), &timelineOptions{score: out}, newFakeListen(t).client(), &stdout, &stderr)

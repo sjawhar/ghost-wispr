@@ -1717,7 +1717,9 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			var candidate *audio.Mic
 			openErr := micDevice.openStream(func() (bool, error) {
 				var err error
-				candidate, err = audio.NewMic(cfg.MicDevice, rate, rate/4) // 250ms buffer
+				// 250 ms buffers: the recorder and Deepgram take them as they are, and the
+				// voice's tap gives an exchange their audio in 20 ms frames (voice.Tap).
+				candidate, err = audio.NewMic(cfg.MicDevice, rate, rate/4)
 				return err == nil, err
 			})
 			if openErr != nil {
