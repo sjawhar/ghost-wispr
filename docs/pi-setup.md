@@ -1935,7 +1935,11 @@ provider with its key.
    it as the unit does: through the unit's own `voice.Tap`, written 250 ms at a time once that
    much has played, as the unit's microphone writes it, the tap opened with no replay at the
    exchange's wake and its frames going to the session's input until the exchange ends. The
-   20 ms way sends `-product`'s 20 ms frames. A back question takes its exchange's way.
+   20 ms way sends `-product`'s 20 ms frames. The tap gives the session its live audio in 20 ms
+   frames, one each 20 ms from each write, as the unit sends it since the run of 2026-12-18
+   showed 250 ms appends make GPT-Live's text run ahead of its audio; so on the wire both ways
+   are 20 ms appends, and the 250 ms way checks the unit's own path, 250 ms later. A back
+   question takes its exchange's way.
    `-input-buffer` takes more than 20 ms and at most 1 s, in whole ms, and never with `-burst`.
    `product.json` keeps the buffer (`input_buffer_ms`) and `questions.jsonl` each question's way
    and exchange (`exchange`, from 0); `-score` reads UNKNOWN for a question whose way is not

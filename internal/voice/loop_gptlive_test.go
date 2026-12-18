@@ -727,6 +727,71 @@ func TestTheFirstWordsAfterTheWakeReachTheSession(t *testing.T) {
 	}
 }
 
+// appendSizes is how many samples each session.input_audio.append the server
+// received holds.
+func (c *liveConn) appendSizes(t *testing.T) []int {
+	t.Helper()
+	var out []int
+	events := c.got(gptlivetest.SessionAudioAppend)
+	for i := range events {
+		pcm, err := base64.StdEncoding.DecodeString(events[i].Audio)
+		if err != nil {
+			t.Fatalf("room audio %q: %v", events[i].Audio, err)
+		}
+		out = append(out, len(pcm)/2)
+	}
+	return out
+}
+
+// TestTheRoomReachesGPTLiveIn20msAppendsEach20ms fails if the room's audio,
+// which the microphone writes in 250 ms buffers, does not reach GPT-Live's
+// server through the unit's voice path (the tap, the exchange loop, GPT-Live's
+// session) as 20 ms appends, one each 20 ms of the tap's clock, as ghost-wispr
+// measure gptlive-timeline's 20 ms way sends them. Two buffers, written 250 ms
+// apart, must give no append at a write and exactly one more of 20 ms (480
+// samples at 24 kHz, the stream's first one short in gptlive's resampler) at
+// each 20 ms of the clock from the first: 12 for the first buffer, one across
+// the two at 260 ms, and 12 for the second, 25 in all by 500 ms. On 250 ms
+// buffers GPT-Live sent its text ahead of its audio in 118 of 125 answers, on
+// 20 ms frames in 1 of 95 (INFRA-4592, run-d23buf-20261218-0035).
+func TestTheRoomReachesGPTLiveIn20msAppendsEach20ms(t *testing.T) {
+	voice.RunParallel(t)
+	r := newLiveRig(t, func(r *liveRig) { r.tap = voice.NewTapOn(r.clock) })
+	c := r.wake("what is happening?") // nothing written before: no replay
+	const step = 10 * time.Millisecond
+	// due is when each frame is due from the first write: the first buffer's
+	// 12 at 20 ms each, then each 20 ms from the one across the two buffers.
+	var due []time.Duration
+	for k := 1; k <= 25; k++ {
+		due = append(due, time.Duration(k)*voice.TapFrameEvery)
+	}
+	for at := time.Duration(0); at <= 520*time.Millisecond; at += step {
+		if at%(250*time.Millisecond) == 0 && at < 500*time.Millisecond {
+			r.writeTap(voice.TapRate/4, 10000)
+		}
+		want := 0
+		for _, d := range due {
+			if d <= at {
+				want++
+			}
+		}
+		waitUntil(t, fmt.Sprintf("%d appends at the server %v on", want, at), func() bool { return len(c.appendSizes(t)) >= want })
+		got := c.appendSizes(t)
+		if len(got) != want {
+			t.Fatalf("%v after the first of two 250 ms buffers written 250 ms apart, GPT-Live's server got %d appends (%v samples), want %d: one each %v", at, len(got), got, want, voice.TapFrameEvery)
+		}
+		for j, n := range got {
+			if n != 480 && (j > 0 || n != 479) {
+				t.Fatalf("append %d holds %d samples, want 480 (20 ms at 24 kHz; the stream's first 479): %v", j+1, n, got)
+			}
+		}
+		r.clock.Advance(step)
+	}
+	if s := c.samples(t); !hasMarker(s, 10000) {
+		t.Error("the appends hold none of the room's marked audio")
+	}
+}
+
 // TestAFollowUp7sAfterWisprIsHeard fails if a follow-up with no wake phrase,
 // 7.4 s after GPT-Live's last word, does not reach its server, or a call's
 // heard text, or if the input mutes 9 s after it.

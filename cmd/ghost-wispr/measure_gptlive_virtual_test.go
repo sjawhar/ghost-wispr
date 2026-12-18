@@ -16,12 +16,13 @@ import (
 // virtualClock is a timelineClock whose time moves only when drive moves it: from one timer's
 // deadline to the next, and only once every goroutine the last deadline woke is done with it.
 // A timer it fired must be re-armed or stopped (the feeder's, after it has written its buffer); a
-// wake it fired (After: -burst's) must be followed by the session the wake opens; and a session
-// opening must have started (gptlive's Open returns at session.started from GPT-Live's test
-// server). So all that the feeder, the wake and a session's start make at an instant is made
-// before the clock moves on, whatever the machine's load. Each session opened through voice gets
-// its room audio from the clock, drained from the instrument's channel at each instant and
-// stamped with it (virtualInput).
+// wake it fired (After: -burst's) must be followed by the session the wake opens; a function
+// (AfterFunc: the tap's pacer) runs on drive's goroutine, so it is done when it returns; and a
+// session opening must have started (gptlive's Open returns at session.started from GPT-Live's
+// test server). So all that the feeder, the wake, the tap and a session's start make at an
+// instant is made before the clock moves on, whatever the machine's load. Each session opened
+// through voice gets its room audio from the clock, drained from the instrument's channel at each
+// instant and stamped with it (virtualInput).
 type virtualClock struct {
 	mu       sync.Mutex
 	start    time.Time
@@ -36,10 +37,11 @@ type virtualClock struct {
 }
 
 // virtualTimer is a timer of a virtualClock: armed at at, or fired and not yet re-armed or
-// stopped; wake marks an After.
+// stopped; wake marks an After, and fn an AfterFunc's function.
 type virtualTimer struct {
 	c                  *virtualClock
 	ch                 chan time.Time
+	fn                 func()
 	at                 time.Time
 	seq                int
 	armed, fired, wake bool
@@ -90,6 +92,14 @@ func (c *virtualClock) After(d time.Duration) <-chan time.Time {
 	return t.ch
 }
 
+func (c *virtualClock) AfterFunc(d time.Duration, f func()) interface{ Stop() bool } {
+	t := &virtualTimer{c: c, fn: f}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.armLocked(t, d)
+	return t
+}
+
 func (c *virtualClock) armLocked(t *virtualTimer, d time.Duration) {
 	t.at, t.seq, t.armed = c.now.Add(max(d, 0)), c.seq, true
 	c.seq++
@@ -122,9 +132,11 @@ func (t *virtualTimer) Stop() bool {
 // clearLocked takes back a firing the timer's owner has not read, as a time.Timer's Reset and Stop
 // do, and counts its owner done with the last one.
 func (t *virtualTimer) clearLocked() {
-	select {
-	case <-t.ch:
-	default:
+	if t.ch != nil {
+		select {
+		case <-t.ch:
+		default:
+		}
 	}
 	if t.fired {
 		t.fired = false
@@ -133,12 +145,14 @@ func (t *virtualTimer) clearLocked() {
 }
 
 // fireNext moves the clock to the earliest armed deadline and fires the one timer at it: a
-// feeder's before a wake at the same instant, as the microphone's buffer due then is in the ring
-// when the wake replays it; else the one armed first. It returns false when no timer is armed.
+// feeder's or the tap's before a wake at the same instant, as the microphone's buffer due then is
+// in the ring when the wake replays it; else the one armed first. An AfterFunc's function runs
+// here, with the clock's lock released, as the tap's pacer takes the tap's lock and the tap's
+// writes take the clock's. It returns false when no timer is armed.
 func (c *virtualClock) fireNext() bool {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if len(c.timers) == 0 {
+		c.mu.Unlock()
 		return false
 	}
 	t := slices.MinFunc(c.timers, func(a, b *virtualTimer) int {
@@ -155,9 +169,14 @@ func (c *virtualClock) fireNext() bool {
 	c.timers = slices.DeleteFunc(c.timers, func(o *virtualTimer) bool { return o == t })
 	c.now = maxTime(c.now, t.at)
 	t.armed = false
-	if t.wake {
+	switch {
+	case t.fn != nil:
+		c.mu.Unlock()
+		t.fn()
+		return true
+	case t.wake:
 		c.held++
-	} else {
+	default:
 		t.fired = true
 		c.fired++
 	}
@@ -165,6 +184,7 @@ func (c *virtualClock) fireNext() bool {
 	case t.ch <- c.now: // empty: Reset and Stop drain it, and only Reset arms a fired timer again
 	default:
 	}
+	c.mu.Unlock()
 	return true
 }
 

@@ -104,8 +104,8 @@ const (
 	loopRefuseWait = 300 * time.Millisecond
 	// loopCloseWait bounds Close's wait for the loop's goroutines.
 	loopCloseWait = 2 * time.Second
-	// loopAudioQueue is how many frames of room audio wait for the voice: 10
-	// s of 250 ms buffers, as the tap queues.
+	// loopAudioQueue is how many frames of room audio wait for the voice, as
+	// the tap queues them: 10 s of 20 ms frames, and the replay's.
 	loopAudioQueue = tapQueue
 	// loopSaveWait bounds how long a new conversation waits for the
 	// conversations closing as it opens to save their turns for its seed.
