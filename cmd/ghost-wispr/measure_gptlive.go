@@ -270,11 +270,15 @@ type timelineOptions struct {
 	// window is the window rule the words are scored with; nil is D18's (timelineD18Window). A
 	// test gives the rule D18 replaced to show the verdict can fail on it.
 	window timelineWindowFunc
-	// playRate is how many question samples the feeder plays a wall-clock second; 0 is
+	// playRate is how many question samples the feeder plays a second of its clock; 0 is
 	// timelineQuestionRate, real time. A test plays faster, with GPT-Live's test stream sped up
 	// as much: quietAfter, backAfter and interruptAfter count the primary stream's samples, not
 	// the wall clock.
 	playRate int
+	// clock is the clock the feeder plays on and -burst's wake waits on; nil is the wall clock
+	// (wallClock). A test gives a virtual one, to count what a session is given at each instant
+	// whatever the machine's load.
+	clock timelineClock
 	// controlAPastMS is how far past a window's bound control (a) moves a word's audio; nil is
 	// timelineShiftPast. A test gives 0 to break control (a) on purpose: its moves then stay on
 	// the bounds, which the check does not count as outside, and the verdict must not PASS.
@@ -286,6 +290,38 @@ type timelineOptions struct {
 	product     *timelineProduct
 	burst       bool
 	inputBuffer time.Duration
+}
+
+// timelineClock is the clock the feeder plays the room's audio on, and -burst's wake waits on
+// (feed, openExchange): the wall clock, or a test's virtual one.
+type timelineClock interface {
+	Now() time.Time
+	NewTimer(d time.Duration) timelineTimer
+	After(d time.Duration) <-chan time.Time
+}
+
+// timelineTimer is a timelineClock's timer, as a time.Timer is the wall clock's.
+type timelineTimer interface {
+	Chan() <-chan time.Time
+	Reset(d time.Duration) bool
+	Stop() bool
+}
+
+// The timeline's wall clock is the replay's (wallClock, voice_replay_play.go), with its timers.
+func (wallClock) NewTimer(d time.Duration) timelineTimer { return wallTimer{time.NewTimer(d)} }
+func (wallClock) After(d time.Duration) <-chan time.Time { return time.After(d) }
+
+// wallTimer is a time.Timer as a timelineTimer.
+type wallTimer struct{ *time.Timer }
+
+func (t wallTimer) Chan() <-chan time.Time { return t.C }
+
+// clockOf is o's clock: the wall clock unless a test gave another.
+func (o *timelineOptions) clockOf() timelineClock {
+	if o.clock == nil {
+		return wallClock{}
+	}
+	return o.clock
 }
 
 // timelineBackends are what a run talks to: GPT-Live as voice B, with its Trace; Deepgram at the
@@ -876,7 +912,7 @@ func playTimelineSession(ctx context.Context, o *timelineOptions, b timelineBack
 		conv.HoldAudio(false)
 	}
 	if p.way != wayBurst { // the burst way's feeder plays the question from before the open
-		wg.Go(p.feed)
+		wg.Go(p.feeder(nil))
 	}
 	p.next = p.ask(questions, interrupt, from)
 	p.end("")
@@ -1143,27 +1179,28 @@ func (p *timelinePlay) answer(i int, start, end, quiet int64, cut []int16, web b
 // play has the feeder play pcm, and returns once it has, or false at a stop.
 func (p *timelinePlay) play(pcm []int16) bool { return p.startClip(pcm) && p.waitClip() }
 
-// feed sends the session the room's audio on the wall clock (playRate's pace in a test): a clip's
+// feeder returns the feed: it sends the session the room's audio on the clock (clockOf: the wall
+// clock, at playRate's pace in a test): first, from its first step, when not nil, else a clip's
 // audio while one plays, else silence. Each step it takes the room's way now: while tapped
 // (-burst, and -input-buffer's buffered exchanges) it writes the tap tapSamples once that much has
 // played, as the unit's microphone writes its buffers, a clip's last buffer filled out with
 // silence, and the tap delivers each as one frame; else it sends 20 ms into in every 20 ms, with
 // -product while feeding only. A clip begins with the step after the one under way when it is
-// given (startClip).
-func (p *timelinePlay) feed() {
+// given (startClip). The feed's steps count from the instant feeder is called, and its timer is
+// armed then, so a goroutine that runs the feed late still plays from that instant.
+func (p *timelinePlay) feeder(first []int16) func() {
 	rate := time.Duration(cmp.Or(p.o.playRate, timelineQuestionRate))
+	clock := p.o.clockOf()
 	silence := make([]int16, timelineFeedFrame)
 	buf := make([]byte, 2*p.tapSamples)
-	var clip []int16
-	playing := false
-	timer := time.NewTimer(0)
-	defer timer.Stop()
-	next := time.Now()
+	clip, playing := first, first != nil
+	timer := clock.NewTimer(0)
+	next := clock.Now()
 	wait := func(samples int) bool {
 		next = next.Add(time.Second * time.Duration(samples) / rate)
-		timer.Reset(time.Until(next))
+		timer.Reset(next.Sub(clock.Now()))
 		select {
-		case <-timer.C:
+		case <-timer.Chan():
 			return true
 		case <-p.stop:
 			return false
@@ -1182,47 +1219,50 @@ func (p *timelinePlay) feed() {
 			return false
 		}
 	}
-	for {
-		if !playing {
-			select {
-			case clip = <-p.clips:
-				playing = true
-			default:
+	return func() {
+		defer timer.Stop()
+		for {
+			if !playing {
+				select {
+				case clip = <-p.clips:
+					playing = true
+				default:
+				}
 			}
-		}
-		if p.tapped.Load() {
-			n := 0
+			if p.tapped.Load() {
+				n := 0
+				if playing {
+					n = min(p.tapSamples, len(clip))
+				}
+				clear(buf)
+				for j := range n {
+					binary.LittleEndian.PutUint16(buf[2*j:], uint16(clip[j]))
+				}
+				clip = clip[n:]
+				if !wait(p.tapSamples) {
+					return
+				}
+				_, _ = p.tap.Write(buf)
+				if !played() {
+					return
+				}
+				continue
+			}
+			frame := silence
 			if playing {
-				n = min(p.tapSamples, len(clip))
+				frame = clip[:min(timelineFeedFrame, len(clip))]
+				clip = clip[len(frame):]
 			}
-			clear(buf)
-			for j := range n {
-				binary.LittleEndian.PutUint16(buf[2*j:], uint16(clip[j]))
+			if playing || p.feeding.Load() {
+				select {
+				case p.in <- audio.Frame{PCM: frame, Rate: timelineQuestionRate, Channels: 1}:
+				case <-p.stop:
+					return
+				}
 			}
-			clip = clip[n:]
-			if !wait(p.tapSamples) {
+			if !played() || !wait(len(frame)) {
 				return
 			}
-			_, _ = p.tap.Write(buf)
-			if !played() {
-				return
-			}
-			continue
-		}
-		frame := silence
-		if playing {
-			frame = clip[:min(timelineFeedFrame, len(clip))]
-			clip = clip[len(frame):]
-		}
-		if playing || p.feeding.Load() {
-			select {
-			case p.in <- audio.Frame{PCM: frame, Rate: timelineQuestionRate, Channels: 1}:
-			case <-p.stop:
-				return
-			}
-		}
-		if !played() || !wait(len(frame)) {
-			return
 		}
 	}
 }
