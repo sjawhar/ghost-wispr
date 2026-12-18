@@ -55,12 +55,12 @@ type timelineAsked struct {
 // openExchange begins a -burst exchange on question q in a session of its own, in the next of the
 // ways (timelineWays), and gives start the tap's stream as the session's room audio, as the unit's
 // loop gives a new session at a wake (loop.go wakeLocked, Tap.Open). The burst way plays q into the
-// tap before the session opens: timelineWakeHeard after q's first word, the wake word, began, the
-// tap opens with the replay from that word's start (Tap.Open caps it at 2 s), and the session
-// opens with its stream, which queues what is said while the session connects, as the loop's
-// does; GPT-Live gets the replay and the queue at once when the session starts (gptlive's
-// pumpAudio), then the room live. The real-time way opens the tap with no replay, and the
-// session, open first, gets q in real time (ask). It returns false at a stop.
+// tap before the session opens: timelineWakeHeard after q's first word, the wake word, began on
+// the feeder's clock, the tap opens with the replay from that word's start (Tap.Open caps it at
+// 2 s), and the session opens with its stream, which queues what is said while the session
+// connects, as the loop's does; GPT-Live gets the replay and the queue at once when the session
+// starts (gptlive's pumpAudio), then the room live. The real-time way opens the tap with no
+// replay, and the session, open first, gets q in real time (ask). It returns false at a stop.
 func (p *timelinePlay) openExchange(run *timelineRun, q *timelineQuestionClip, start *voice.Start, wg *sync.WaitGroup) bool {
 	p.way = timelineWays[run.exchanges%len(timelineWays)]
 	run.exchanges++
@@ -72,19 +72,17 @@ func (p *timelinePlay) openExchange(run *timelineRun, q *timelineQuestionClip, s
 		start.Audio = p.tap.Open(0)
 		return true
 	}
-	wg.Go(p.feed)
 	i, qstart := p.rec.questionStarted(q.name, q.kind)
 	p.rec.recordWay(i, p.way, -1)
 	p.asked = &timelineAsked{i: i, start: qstart}
-	if !p.startClip(q.pcm) {
-		return false
-	}
+	// The feeder plays q from its first step, counted from now, and the wake counts from now too:
+	// a feeder handed q as startClip hands a clip could begin it a step late, and the wake with it
+	// (Sol's review of PR #302, round 2).
+	wg.Go(p.feeder(q.pcm))
 	rate := time.Duration(cmp.Or(p.o.playRate, timelineQuestionRate))
 	heard := time.Second*time.Duration(q.wakeStart)/rate + timelineWakeHeard*timelineQuestionRate/rate
-	wake := time.NewTimer(heard)
-	defer wake.Stop()
 	select {
-	case <-wake.C:
+	case <-p.o.clockOf().After(heard):
 	case <-p.stop:
 		return false
 	}

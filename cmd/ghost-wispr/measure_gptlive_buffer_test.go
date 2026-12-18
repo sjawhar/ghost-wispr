@@ -54,7 +54,7 @@ func TestTheInputBufferSendsEachExchangesRoomAudioInItsWay(t *testing.T) {
 
 	t.Run("-input-buffer 250ms", func(t *testing.T) {
 		out := filepath.Join(t.TempDir(), "run")
-		sessions, report := appendsRun(t, bufferQuestions, 1000, liveSpeed, out, func(o *timelineOptions) { o.inputBuffer = 250 * time.Millisecond }, nil)
+		sessions, report := appendsRun(t, bufferQuestions, 1000, liveSpeed, out, func(o *timelineOptions) { o.inputBuffer = 250 * time.Millisecond }, nil, nil)
 		if len(sessions) != 1 {
 			t.Fatalf("%d sessions, want the one: -input-buffer keeps -product's session\n%s", len(sessions), report)
 		}
@@ -104,7 +104,7 @@ func TestTheInputBufferSendsEachExchangesRoomAudioInItsWay(t *testing.T) {
 	})
 
 	t.Run("control: -product alone", func(t *testing.T) {
-		sessions, report := appendsRun(t, bufferQuestions, 1000, liveSpeed, filepath.Join(t.TempDir(), "run"), func(*timelineOptions) {}, nil)
+		sessions, report := appendsRun(t, bufferQuestions, 1000, liveSpeed, filepath.Join(t.TempDir(), "run"), func(*timelineOptions) {}, nil, nil)
 		if len(sessions) != 1 {
 			t.Fatalf("%d sessions, want 1:\n%s", len(sessions), report)
 		}
@@ -154,7 +154,7 @@ func TestAnInputBufferRunSaysWhenASessionReopened(t *testing.T) {
 			return &liveAnswer{words: 8, late: -1, reset: -1, ack: 3, search: -1}
 		}
 		return plainAnswer(4)
-	})
+	}, nil)
 	if len(sessions) != 2 {
 		t.Fatalf("%d sessions, want 2: session 1 ends at 2-web.wav's search timeout\n%s", len(sessions), report)
 	}

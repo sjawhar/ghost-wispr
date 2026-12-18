@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,8 +18,7 @@ import (
 )
 
 // burstSpeed is how many times as fast as real time burstRun runs: slower than liveSpeed, so that
-// a 250 ms microphone buffer takes 62.5 ms, and real-time input stays apart from a burst on a
-// loaded machine.
+// GPT-Live's test stream and the asker's waits keep up with the feeder's virtual clock.
 const burstSpeed = 4
 
 // burstAppend is an input audio append GPT-Live's test server took: when, how many 24 kHz samples
@@ -32,20 +30,28 @@ type burstAppend struct {
 }
 
 // burstRun runs the instrument with -product, and -burst as burst says, over GPT-Live's test
-// server at burstSpeed times real time, on 1-list.wav, 2-back.wav and 3-list.wav, 1,800 ms tones
-// each answered with plainAnswer(4), kept in out; it returns each session's input audio appends as
-// the server took them, and the report.
-func burstRun(t *testing.T, burst bool, out string) (sessions [][]burstAppend, report string) {
+// server, its feeder and wake on a virtual clock driven at burstSpeed times the wall clock's pace,
+// on 1-list.wav, 2-back.wav and 3-list.wav, 1,800 ms tones each answered with plainAnswer(4), kept
+// in out; it returns the room audio each session was given, by instant of the virtual clock, and
+// the report.
+func burstRun(t *testing.T, burst bool, out string) (sessions [][]virtualFrame, report string) {
 	t.Helper()
-	return appendsRun(t, []string{"1-list.wav", "2-back.wav", "3-list.wav"}, 1800, burstSpeed, out, func(o *timelineOptions) { o.burst = burst }, nil)
+	vc := newVirtualClock()
+	_, report = appendsRun(t, []string{"1-list.wav", "2-back.wav", "3-list.wav"}, 1800, burstSpeed, out, func(o *timelineOptions) { o.burst = burst }, nil, vc)
+	sessions, drops := vc.sessions()
+	if drops > 0 {
+		t.Errorf("the virtual clock dropped %d frames a session had no room for", drops)
+	}
+	return sessions, report
 }
 
 // appendsRun runs the instrument with -product, as set changes its options, over GPT-Live's test
 // server at speed times real time, on questions under names, ms-long tones each answered as
 // answerFor says, numbered across sessions from 1 (plainAnswer(4) each when nil), kept in out; it
 // serves each session the run opens, and returns each one's input audio appends as the server
-// took them, and the report.
-func appendsRun(t *testing.T, names []string, ms, speed int, out string, set func(o *timelineOptions), answerFor func(q int) *liveAnswer) (sessions [][]burstAppend, report string) {
+// took them, and the report. With vc the feeder and -burst's wake run on vc, driven at speed times
+// the wall clock's pace, and the sessions get their room audio through it (virtualClock).
+func appendsRun(t *testing.T, names []string, ms, speed int, out string, set func(o *timelineOptions), answerFor func(q int) *liveAnswer, vc *virtualClock) (sessions [][]burstAppend, report string) {
 	t.Helper()
 	if answerFor == nil {
 		answerFor = func(int) *liveAnswer { return plainAnswer(4) }
@@ -54,13 +60,24 @@ func appendsRun(t *testing.T, names []string, ms, speed int, out string, set fun
 	o := liveOptions(t, writeQuestions(t, names, ms))
 	o.product = timelineProductFor(t.Context(), &cfg, slog.New(slog.DiscardHandler))
 	o.playRate, o.out, o.keep = timelineQuestionRate*speed, out, true
-	set(o)
 	server := gptlivetest.NewServer(t)
+	backends := fakeLiveBackends(server, newFakeListen(t), speed)
+	if vc != nil {
+		// The virtual clock's time is the questions' own: drive paces it at speed.
+		o.playRate, o.clock, backends = 0, vc, vc.backends(backends)
+	}
+	set(o)
 	var stdout, stderr strings.Builder
-	finished := make(chan struct{})
+	finished, driven := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(finished)
-		runTimeline(t.Context(), o, fakeLiveBackends(server, newFakeListen(t), speed), &stdout, &stderr)
+		runTimeline(t.Context(), o, backends, &stdout, &stderr)
+	}()
+	go func() {
+		defer close(driven)
+		if vc != nil {
+			vc.drive(t, finished, speed)
+		}
 	}()
 	var mu sync.Mutex
 	heard := make(chan int, 256)
@@ -103,72 +120,87 @@ func appendsRun(t *testing.T, names []string, ms, speed int, out string, set fun
 		break
 	}
 	<-finished
+	<-driven
 	mu.Lock()
 	defer mu.Unlock()
 	return sessions, stdout.String() + stderr.String()
 }
 
-// soundsAtOnce is, for each run of appends with sound in appends (a question), how many ms of its
-// sound the server took within within of the run's first append.
-func soundsAtOnce(appends []burstAppend, within time.Duration) []float64 {
-	var out []float64
-	for k := 0; k < len(appends); k++ {
-		if !appends[k].sound {
-			continue
+// burstWake is the burst way's wake on the virtual clock: the first exchange begins at its 0, its
+// question, a tone loud from its first sample, is where the fake Deepgram hears the wake word
+// (loudBursts), and the wake comes timelineWakeHeard on.
+const burstWake = timelineWakeHeard
+
+// burstReplay is the replay the burst way's session is given at the wake: the feeder plays the
+// question from its first step and writes one 250 ms buffer as each has played, so by the wake
+// the tap's ring holds ⌊1,290/250⌋ = 5 of the question's buffers and nothing before them, 20,000
+// samples at 16 kHz; Tap.Open replays the newest 1,290 ms of the ring, at most 20,640 samples, so
+// all 20,000, in its 250 ms frames (tap.go, Open's want and chunk).
+const burstReplay = int(timelineWakeHeard*timelineQuestionRate/time.Second) / timelineTapBuffer * timelineTapBuffer
+
+// burstBufferEvery is how far apart on the virtual clock the feeder writes the tap's buffers: the
+// 250 ms each holds.
+const burstBufferEvery = time.Second * timelineTapBuffer / timelineQuestionRate
+
+// checkRealTime fails t if instants, what's sound by instant of the virtual clock, give more than
+// one buffer of size samples at an instant, or two less than every apart.
+func checkRealTime(t *testing.T, what string, instants []virtualInstant, size int, every time.Duration) {
+	t.Helper()
+	for k, in := range instants {
+		if in.sound > size || k > 0 && in.at-instants[k-1].at < every {
+			t.Errorf("%s: %d samples of sound at %v of the virtual clock, %v after the instant before; want at most one buffer of %d, %v apart: %v", what, in.sound, in.at, in.at-instants[max(k-1, 0)].at, size, every, instants)
+			return
 		}
-		first, samples := appends[k].at, 0
-		for ; k < len(appends) && appends[k].sound; k++ {
-			if appends[k].at.Sub(first) <= within {
-				samples += appends[k].samples
-			}
-		}
-		out = append(out, float64(samples)/24)
 	}
-	return out
+}
+
+// soundOf is how many samples of sound instants hold in all.
+func soundOf(instants []virtualInstant) int {
+	n := 0
+	for _, in := range instants {
+		n += in.sound
+	}
+	return n
 }
 
 // TestTheBurstWaySendsTheQuestionAsTheTapDoes fails if -burst does not send each exchange's
 // question to GPT-Live, in turn, as the unit's tap sends it and in real time, each exchange in a
-// session of its own. In the first exchange's session the server must take more than 1,000 ms of
-// its first question's sound within 50 ms of its first: the tap's replay of the 1,290 ms from the
-// wake word (timelineWakeHeard), and what queued while the session connected, at once when the
-// session starts. The back question after it, in the same session, and the second exchange's
-// question, in its own, must come in real time: no more than 500 ms, two 250 ms microphone
-// buffers, which real time gives in 125 ms at burstSpeed. The report must give each answer's way,
-// the back question's its exchange's, and each way's pacing, live and under -score, with each
-// session ended by its exchange's end and none short; the kept run with the back question's way
-// removed, or the second session's question given the burst way, must read UNKNOWN. The control,
-// -product without -burst, sends every question in real time in one session, and its report gives
-// no way.
+// session of its own. The feeder and the wake run on a virtual clock (burstRun), and each
+// session's room audio is counted by instant of it, so what the machine's load does to the wall
+// clock cannot change a count. The first exchange's session must be given its question first at
+// one instant, the wake (burstWake, 1.29 s), as the tap's replay of the question's first 5
+// buffers (burstReplay, 20,000 samples). After it, the rest of that question and
+// the back question, in the same session, and the second exchange's question, in its own, must
+// come in real time: at most one 250 ms buffer (4,000 samples) at an instant, each 250 ms after
+// the one before; the second session must be given all 8 buffers of its question. The report must
+// give each answer's way, the back question's its exchange's, and each way's pacing, live and
+// under -score, with each session ended by its exchange's end and none short; the kept run with
+// the back question's way removed, or the second session's question given the burst way, must
+// read UNKNOWN. The control, -product without -burst, sends every question in real time in one
+// session, a 20 ms frame (320 samples) at an instant, 20 ms apart, and its report gives no way.
+// Main's CI on 2026-12-18 (run 50237422994) and Sol's load on PR #302 counted the burst on the
+// wall clock, within 50 ms of its first sound, and got 4 and 2 buffers of it; on the virtual
+// clock Sol's load gave 2 runs in 30 the replay at 1.54 s, a step late, and a wake 200 ms late
+// passed (Sol's review of PR #302, round 2).
 func TestTheBurstWaySendsTheQuestionAsTheTapDoes(t *testing.T) {
 	runParallel(t)
-	const within, burstMS, realMS = 50 * time.Millisecond, 1000.0, 500.0
-
 	t.Run("-burst", func(t *testing.T) {
 		out := filepath.Join(t.TempDir(), "run")
 		sessions, report := burstRun(t, true, out)
 		if len(sessions) != 2 {
 			t.Fatalf("%d sessions, want one for each of the 2 exchanges:\n%s", len(sessions), report)
 		}
-		for k, want := range []struct {
-			way       string
-			questions string
-			atLeast   []float64
-			atMost    []float64
-		}{
-			{wayBurst, "1-list.wav and 2-back.wav", []float64{burstMS, 0}, []float64{1e9, realMS}},
-			{wayRealTime, "3-list.wav", []float64{0}, []float64{realMS}},
-		} {
-			sounds := soundsAtOnce(sessions[k], within)
-			t.Logf("session %d (%s, the %s way): %v ms of its questions' sound within %v of each one's first", k+1, want.questions, want.way, sounds, within)
-			ok := len(sounds) == len(want.atLeast)
-			for j := 0; ok && j < len(sounds); j++ {
-				ok = sounds[j] > want.atLeast[j] && sounds[j] <= want.atMost[j]
-			}
-			if !ok {
-				t.Errorf("session %d (%s, the %s way) took %v ms of its questions' sound within %v of each one's first; want more than %v ms and no more than %v",
-					k+1, want.questions, want.way, sounds, within, want.atLeast, want.atMost)
-			}
+		burst, real := soundInstants(sessions[0]), soundInstants(sessions[1])
+		t.Logf("session 1 (1-list.wav and 2-back.wav, the burst way), sound by instant: %v", burst)
+		t.Logf("session 2 (3-list.wav, the real-time way), sound by instant: %v", real)
+		if len(burst) == 0 || burst[0].at != burstWake || burst[0].sound != burstReplay {
+			t.Errorf("session 1 (the burst way) was first given %v of sound by instant; want its first instant the wake, %v, and the tap's replay at it, %d samples", burst[:min(len(burst), 1)], burstWake, burstReplay)
+		} else {
+			checkRealTime(t, "session 1 after its burst (the rest of 1-list.wav, and 2-back.wav)", burst[1:], timelineTapBuffer, burstBufferEvery)
+		}
+		checkRealTime(t, "session 2 (3-list.wav, the real-time way)", real, timelineTapBuffer, burstBufferEvery)
+		if n := soundOf(real); n != 8*timelineTapBuffer {
+			t.Errorf("session 2 was given %d samples of 3-list.wav's sound, want its 8 buffers, %d", n, 8*timelineTapBuffer)
 		}
 		var stdout, stderr strings.Builder
 		scoreTimeline(t.Context(), &timelineOptions{score: out}, newFakeListen(t).client(), &stdout, &stderr)
@@ -234,10 +266,10 @@ func TestTheBurstWaySendsTheQuestionAsTheTapDoes(t *testing.T) {
 		if len(sessions) != 1 {
 			t.Fatalf("%d sessions, want 1:\n%s", len(sessions), report)
 		}
-		sounds := soundsAtOnce(sessions[0], within)
-		t.Logf("the session: %v ms of its questions' sound within %v of each one's first", sounds, within)
-		if len(sounds) != 3 || slices.Max(sounds) > realMS {
-			t.Errorf("the session took %v ms of its questions' sound within %v of each one's first; want 3 questions, each no more than %.0f ms", sounds, within, realMS)
+		sound := soundInstants(sessions[0])
+		checkRealTime(t, "the session", sound, timelineFeedFrame, time.Second*timelineFeedFrame/timelineQuestionRate)
+		if n := soundOf(sound); n != 3*1800*timelineQuestionRate/1000 {
+			t.Errorf("the session was given %d samples of its questions' sound, want their 3 × 1,800 ms, %d", n, 3*1800*timelineQuestionRate/1000)
 		}
 		for _, line := range []string{"-burst", "pacing burst", "pacing real time", ", burst)", ", real time)"} {
 			if strings.Contains(report, line) {
