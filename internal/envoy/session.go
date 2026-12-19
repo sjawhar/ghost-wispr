@@ -267,6 +267,9 @@ type SessionConfig struct {
 	// credential-free user. A session given one dials nothing until it holds
 	// a token, and connects with no credential never.
 	Credential NATSCredential
+	// credentialRetry is the window after a failed token read in which each
+	// redial fails at once (zero: defaultCredentialRetry). Tests shorten it.
+	credentialRetry time.Duration
 }
 
 // Session is the unit's registered Envoy session.
@@ -293,9 +296,10 @@ type Session struct {
 	conn    *nats.Conn
 	sub     *nats.Subscription
 	stop    chan struct{}
-	// stopped counts the heartbeat, each registration a reconnect starts and
-	// each relay frame being handled: Close waits for them, since each may
-	// save the resume point where the unit keeps its state (SaveResume).
+	// stopped counts the heartbeat, the credential's keeper, each registration
+	// a reconnect starts and each relay frame being handled: Close waits for
+	// them, since each may save the resume point where the unit keeps its
+	// state (SaveResume), or reconnect the connection.
 	stopped sync.WaitGroup
 	// credential is the NATS connection's use of cfg.Credential; nil with
 	// none.
@@ -372,7 +376,7 @@ func OpenSession(ctx context.Context, listener *Listener, cfg *SessionConfig) (*
 		nats.ReconnectHandler(func(*nats.Conn) { session.reconnected() }),
 		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
 			if err != nil {
-				session.logger.Warn("envoy session lost its NATS connection", "error", session.withheld(err))
+				session.logger.Warn("envoy session lost its NATS connection", "error", session.natsError(err))
 			}
 		}),
 	}
@@ -387,16 +391,17 @@ func OpenSession(ctx context.Context, listener *Listener, cfg *SessionConfig) (*
 			session.abandon(nil)
 			return nil, fmt.Errorf("envoy: no broker token for the NATS connection: %w", err)
 		}
-		session.credential = newNATSCredential(cfg.Credential, session.logger)
+		session.credential = newNATSCredential(cfg.Credential, session.logger, cfg.credentialRetry)
 		options = append(options, session.credential.options()...)
 	}
 	conn, err := nats.Connect(natsURL, options...)
 	if err != nil {
-		if session.credential != nil && errors.Is(err, nats.ErrAuthorization) {
+		err = session.natsError(err)
+		if session.credential != nil && refusedCredential(err) {
 			session.credential.refusedAtOpen()
 		}
 		session.abandon(nil)
-		return nil, fmt.Errorf("envoy: connect to NATS at %s: %w", natsURL, session.withheld(err))
+		return nil, fmt.Errorf("envoy: connect to NATS at %s: %w", natsURL, err)
 	}
 	sub, err := conn.Subscribe(DeliverSubjectPrefix+cfg.SessionID, func(msg *nats.Msg) {
 		session.relay(msg.Header, msg.Data, func(body string) {
@@ -497,13 +502,14 @@ func (s *Session) reconnected() {
 	}()
 }
 
-// withheld is err with the session's NATS token withheld (natsCredential's
-// withheld); err as it is with no credential.
-func (s *Session) withheld(err error) error {
+// natsError is err as the session prints it: described (describeNATSError)
+// when the connection presents a credential, which a server's words could
+// repeat; as it is with none.
+func (s *Session) natsError(err error) error {
 	if s.credential == nil {
 		return err
 	}
-	return s.credential.withheld(err)
+	return describeNATSError(err)
 }
 
 // relay handles one relay frame (handle) as work Close waits for. After Close

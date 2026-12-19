@@ -135,6 +135,7 @@ type Source struct {
 	expireAt time.Time
 	margin   time.Duration // the token stops being presented this long before expireAt
 	retryAt  time.Time     // no renewal starts before it, after one failed
+	renewErr error         // the failure that set retryAt, the answer of a Fresh inside it with no live token
 	flight   *flight       // the trade in flight, or nil
 	issued   string        // the last token a trade answered, held or dropped: no text prints it
 }
@@ -259,12 +260,14 @@ func (s *Source) Token(ctx context.Context) (string, error) {
 // Fresh returns a token that is not yet due for renewal, with its expiry, for
 // a NATS connection to present: the hub's auth service admits the connection
 // only until the token it presented lapses. The token held is returned at once
-// before its renewal moment, and also after it while a failed renewal's
-// backoff runs. Otherwise the call waits, until ctx ends, for the one trade in
-// flight, which it starts when none is; when that trade fails, or ctx ends
-// first, and the token held is still outside its margin, it returns the token
-// held, so a renewal the broker did not answer refuses no connection. A final
-// refusal drops the token held, and then the refusal is the answer.
+// before its renewal moment. While a failed renewal's backoff runs no trade
+// starts: the token held is returned while it is outside its margin, and the
+// failure that started the backoff once it is not. Otherwise the call waits,
+// until ctx ends, for the one trade in flight, which it starts when none is;
+// when that trade fails, or ctx ends first, and the token held is still
+// outside its margin, it returns the token held, so a renewal the broker did
+// not answer refuses no connection. A final refusal drops the token held, and
+// then the refusal is the answer.
 func (s *Source) Fresh(ctx context.Context) (string, time.Time, error) {
 	if s.refused != nil {
 		return "", time.Time{}, s.refused
@@ -272,7 +275,15 @@ func (s *Source) Fresh(ctx context.Context) (string, time.Time, error) {
 	s.mu.Lock()
 	now := s.cfg.Now()
 	live := s.token != "" && now.Before(s.expireAt.Add(-s.margin))
-	if live && (now.Before(s.renewAt) || now.Before(s.retryAt)) {
+	if now.Before(s.retryAt) {
+		token, expireAt, failure := s.token, s.expireAt, s.renewErr
+		s.mu.Unlock()
+		if live {
+			return token, expireAt, nil
+		}
+		return "", time.Time{}, failure
+	}
+	if live && now.Before(s.renewAt) {
 		token, expireAt := s.token, s.expireAt
 		s.mu.Unlock()
 		return token, expireAt, nil
@@ -324,6 +335,41 @@ func (s *Source) RenewalAt() time.Time {
 	return s.renewAt
 }
 
+// RenewDue renews the token held when its renewal is due, and answers the
+// token then held, empty when it lapsed or was dropped, and true. It trades
+// nothing, and answers false, when no token is held, when the renewal is not
+// due (before its renewal moment, or inside a failed renewal's backoff), or
+// when ctx ends before the renewal lands. It is the renewal a NATS connection's
+// keeper makes, which must not trade for a token nobody holds.
+func (s *Source) RenewDue(ctx context.Context) (string, bool) {
+	if s.refused != nil {
+		return "", false
+	}
+	s.mu.Lock()
+	now := s.cfg.Now()
+	if s.token == "" || now.Before(s.renewAt) || now.Before(s.retryAt) {
+		s.mu.Unlock()
+		return "", false
+	}
+	f := s.flight
+	if f == nil {
+		f = s.start()
+	}
+	f.waiters++
+	s.mu.Unlock()
+	select {
+	case <-f.done:
+	case <-ctx.Done():
+		return "", false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.token != "" && s.cfg.Now().Before(s.expireAt.Add(-s.margin)) {
+		return s.token, true
+	}
+	return "", true
+}
+
 // ConnectionProof is the proof of the source's key a NATS connection presents
 // beside token, a token this source traded, to the hub's auth service: a DPoP
 // proof whose htm is CONNECT and htu nats:connect, naming the token's hash and
@@ -366,11 +412,11 @@ func (s *Source) run(f *flight, issued string) {
 		f.expireAt = s.expireAt
 		s.renewAt = s.expireAt.Add(-min(tokenRenewBefore, lifetime/2))
 		s.margin = min(tokenExpiryMargin, lifetime/2)
-		s.retryAt = time.Time{}
+		s.retryAt, s.renewErr = time.Time{}, nil
 	case errors.As(err, &refused):
 		s.token = ""
 	default:
-		s.retryAt = now.Add(renewalBackoff)
+		s.retryAt, s.renewErr = now.Add(renewalBackoff), err
 	}
 	expireAt := s.expireAt
 	s.flight = nil
@@ -386,16 +432,18 @@ func (s *Source) run(f *flight, issued string) {
 
 // Drop forgets token, when it is the one held, so the next call trades again:
 // a token the hub said the broker ended, or one its NATS auth service refused
-// twice.
-func (s *Source) Drop(token string) {
+// twice. It reports whether it forgot it.
+func (s *Source) Drop(token string) bool {
 	if s.refused != nil {
-		return
+		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.token == token {
-		s.token = ""
+	if token == "" || s.token != token {
+		return false
 	}
+	s.token = ""
+	return true
 }
 
 // refusal is the broker's final refusal of a trade, which no retry of the same
@@ -476,7 +524,7 @@ func (s *Source) trade(ctx context.Context, issued string) (token string, lifeti
 	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, answerLimit))
 	if err != nil {
-		return "", 0, session, fmt.Errorf("broker token: read the answer of %s: %w", s.shown(), urlError(err))
+		return "", 0, session, fmt.Errorf("broker token: read the answer of %s: %s", s.shown(), withheld(urlError(err).Error(), subject, issued))
 	}
 	var answer tokenAnswer
 	decodeErr := json.Unmarshal(data, &answer)

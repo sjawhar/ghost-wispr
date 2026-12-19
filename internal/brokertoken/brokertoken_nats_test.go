@@ -137,13 +137,86 @@ func TestDropForgetsOnlyTheTokenNamed(t *testing.T) {
 	if token, _, err := source.Fresh(context.Background()); err != nil || token != "tok-1" {
 		t.Fatalf("Fresh = %q, %v; want tok-1", token, err)
 	}
-	source.Drop("tok-0")
+	if source.Drop("tok-0") {
+		t.Fatal("Drop of a token not held reported it dropped")
+	}
 	if token, _, _ := source.Fresh(context.Background()); token != "tok-1" || len(broker.traded()) != 1 {
 		t.Fatalf("control: Fresh after dropping another token = %q after %d trades, want tok-1 from one trade", token, len(broker.traded()))
 	}
-	source.Drop("tok-1")
+	if !source.Drop("tok-1") {
+		t.Fatal("Drop of the token held reported it dropped nothing")
+	}
 	if token, _, err := source.Fresh(context.Background()); err != nil || token != "tok-2" || len(broker.traded()) != 2 {
 		t.Fatalf("Fresh after dropping tok-1 = %q, %v after %d trades; want a trade's tok-2", token, err, len(broker.traded()))
+	}
+}
+
+// TestFreshKeepsTheBackoffInsideTheMargin fails if Fresh starts a trade while
+// a failed renewal's backoff runs, once the token held has entered its margin
+// and may not be presented: it answers the renewal's failure instead, and
+// trades again once the backoff ends.
+func TestFreshKeepsTheBackoffInsideTheMargin(t *testing.T) {
+	broker := newStubBroker(t, "tok-1", "tok-2")
+	broker.with(func(b *stubBroker) { b.expires = 100 }) // renewal at 50 s, margin from 70 s
+	clk := &clock{now: time.Now()}
+	source := newTestSource(t, broker.URL, clk.Now, &subjects{})
+	if token, _, err := source.Fresh(context.Background()); err != nil || token != "tok-1" {
+		t.Fatalf("first Fresh = %q, %v; want tok-1", token, err)
+	}
+	broker.with(func(b *stubBroker) {
+		b.refusal, b.status = `{"error":"temporarily_unavailable"}`, http.StatusServiceUnavailable
+	})
+	clk.advance(50 * time.Second)
+	if token, _, err := source.Fresh(context.Background()); err != nil || token != "tok-1" || len(broker.traded()) != 2 {
+		t.Fatalf("Fresh due, the broker down = %q, %v after %d trades; want the live tok-1 after one more trade", token, err, len(broker.traded()))
+	}
+	clk.advance(21 * time.Second) // 71 s: inside the margin, inside the 30 s backoff
+	if token, _, err := source.Fresh(context.Background()); err == nil || token != "" || !strings.Contains(err.Error(), "HTTP 503") || len(broker.traded()) != 2 {
+		t.Fatalf("Fresh inside the margin and the backoff = %q, %v after %d trades; want the renewal's 503 and no trade", token, err, len(broker.traded()))
+	}
+	broker.with(func(b *stubBroker) { b.refusal = "" })
+	clk.advance(10 * time.Second) // 81 s: past the backoff
+	if token, _, err := source.Fresh(context.Background()); err != nil || token != "tok-2" || len(broker.traded()) != 3 {
+		t.Fatalf("Fresh past the backoff = %q, %v after %d trades; want a trade's tok-2", token, err, len(broker.traded()))
+	}
+}
+
+// TestRenewDueTradesOnlyForAHeldDueToken fails if RenewDue, a NATS keeper's
+// renewal, trades with no token held, before the token's renewal moment, or
+// inside a failed renewal's backoff; or if, when the renewal is due, it does
+// not wait for the renewed token and answer it.
+func TestRenewDueTradesOnlyForAHeldDueToken(t *testing.T) {
+	broker := newStubBroker(t, "tok-1", "tok-2", "tok-3")
+	broker.with(func(b *stubBroker) { b.expires = 600 })
+	clk := &clock{now: time.Now()}
+	source := newTestSource(t, broker.URL, clk.Now, &subjects{})
+	if token, renewed := source.RenewDue(context.Background()); renewed || token != "" || len(broker.traded()) != 0 {
+		t.Fatalf("RenewDue with no token held = %q, %t after %d trades; want nothing", token, renewed, len(broker.traded()))
+	}
+	if token, _, err := source.Fresh(context.Background()); err != nil || token != "tok-1" {
+		t.Fatalf("Fresh = %q, %v; want tok-1", token, err)
+	}
+	if token, renewed := source.RenewDue(context.Background()); renewed || token != "" || len(broker.traded()) != 1 {
+		t.Fatalf("RenewDue before the renewal moment = %q, %t after %d trades; want nothing", token, renewed, len(broker.traded()))
+	}
+	clk.advance(301 * time.Second)
+	if token, renewed := source.RenewDue(context.Background()); !renewed || token != "tok-2" || len(broker.traded()) != 2 {
+		t.Fatalf("RenewDue when due = %q, %t after %d trades; want the renewed tok-2", token, renewed, len(broker.traded()))
+	}
+	broker.with(func(b *stubBroker) {
+		b.refusal, b.status = `{"error":"temporarily_unavailable"}`, http.StatusServiceUnavailable
+	})
+	clk.advance(301 * time.Second)
+	if token, renewed := source.RenewDue(context.Background()); !renewed || token != "tok-2" || len(broker.traded()) != 3 {
+		t.Fatalf("RenewDue due, the broker down = %q, %t after %d trades; want the live tok-2 after one more trade", token, renewed, len(broker.traded()))
+	}
+	if token, renewed := source.RenewDue(context.Background()); renewed || token != "" || len(broker.traded()) != 3 {
+		t.Fatalf("RenewDue inside the backoff = %q, %t after %d trades; want nothing", token, renewed, len(broker.traded()))
+	}
+	source.Drop("tok-2")
+	clk.advance(31 * time.Second)
+	if token, renewed := source.RenewDue(context.Background()); renewed || token != "" || len(broker.traded()) != 3 {
+		t.Fatalf("RenewDue after the token was dropped = %q, %t after %d trades; want nothing", token, renewed, len(broker.traded()))
 	}
 }
 
@@ -162,5 +235,10 @@ func TestARefusingSourceGivesTheNATSConnectionNothing(t *testing.T) {
 	if at := source.RenewalAt(); !at.IsZero() {
 		t.Errorf("RenewalAt = %v, want the zero time", at)
 	}
-	source.Drop("tok-1") // no panic on a source with no state
+	if source.Drop("tok-1") {
+		t.Error("Drop on a refusing source reported it dropped")
+	}
+	if token, renewed := source.RenewDue(context.Background()); renewed || token != "" {
+		t.Errorf("RenewDue = %q, %t; want nothing", token, renewed)
+	}
 }
