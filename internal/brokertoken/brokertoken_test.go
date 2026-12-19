@@ -1017,6 +1017,15 @@ func TestAHubThatRepeatsTheTokenReachesNoListenerError(t *testing.T) {
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = io.WriteString(w, `{"error":"`+token+` is refused","error":null}`)
 			return
+		case "/v1/registry/ses-huge":
+			// A number past float64's range, which a generic decode into float64 refuses.
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"n":1e999,"error":"tok\u002dopaque\u002d1 is refused"}`)
+			return
+		case "/v1/registry/ses-text":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `refused: "tok\u002dopaque\u002d1"`)
+			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusForbidden)
@@ -1037,7 +1046,8 @@ func TestAHubThatRepeatsTheTokenReachesNoListenerError(t *testing.T) {
 			go func() {
 				defer func() { _ = conn.Close() }()
 				if _, err := http.ReadRequest(bufio.NewReader(conn)); err == nil {
-					_, _ = io.WriteString(conn, token+" is no status line\r\n\r\n")
+					// Go reads the status code first, then quotes a version it cannot parse.
+					_, _ = io.WriteString(conn, token+" 200 OK\r\n\r\n")
 				}
 			}()
 		}
@@ -1054,9 +1064,11 @@ func TestAHubThatRepeatsTheTokenReachesNoListenerError(t *testing.T) {
 	}
 	_, lookupErr := listener.Lookup(t.Context(), "ses-other")
 	_, repeatedErr := listener.Lookup(t.Context(), "ses-repeated")
+	_, hugeErr := listener.Lookup(t.Context(), "ses-huge")
+	_, textErr := listener.Lookup(t.Context(), "ses-text")
 	_, listErr := listener.Sessions(t.Context(), "", "")
 	_, garbledErr := garbledListener.Lookup(t.Context(), "ses-other")
-	for name, err := range map[string]error{"the refusal": lookupErr, "the repeated key": repeatedErr, "the redirect": listErr} {
+	for name, err := range map[string]error{"the refusal": lookupErr, "the repeated key": repeatedErr, "the huge number": hugeErr, "the text": textErr, "the redirect": listErr} {
 		var refused *envoy.ListenerError
 		if !errors.As(err, &refused) {
 			t.Errorf("%s: %v, want the listener's answer", name, err)
@@ -1068,7 +1080,7 @@ func TestAHubThatRepeatsTheTokenReachesNoListenerError(t *testing.T) {
 			}
 		}
 	}
-	if garbledErr == nil || strings.Contains(garbledErr.Error(), token) || !strings.Contains(garbledErr.Error(), "(withheld) is no status line") {
+	if garbledErr == nil || strings.Contains(garbledErr.Error(), token) || !strings.Contains(garbledErr.Error(), `malformed HTTP version "(withheld)"`) {
 		t.Errorf("the garbled response's error = %v, want the transport's words with the token withheld", garbledErr)
 	}
 	var refused *envoy.ListenerError

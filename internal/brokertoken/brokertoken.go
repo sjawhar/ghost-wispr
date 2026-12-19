@@ -576,27 +576,27 @@ func (t *transport) present(r *http.Request) (*http.Request, string, error) {
 	return presented, token, nil
 }
 
+// withheldAnswer is the body a refusal that is not one JSON value is handed
+// on as: its own bytes could hold the token in a form no scrub here reads.
+const withheldAnswer = `{"error":"(the hub's answer is withheld: it is not JSON)"}`
+
 // scrubbed replaces resp's body with at most answerLimit of it, with no copy
 // of token, and answers the JSON code the body names, if any. A JSON body is
-// read as its decoded value, its strings and keys scrubbed, and handed on as
-// that value written again, so the caller reads exactly what was scrubbed (an
-// escaped copy or a repeated key cannot bring the token back); any other body
-// is scrubbed as its bytes. The rest of a longer body is dropped unread: the
-// hub's refusals are small, and its client reads no more than that limit.
+// read as its decoded value (numbers kept as written), its strings and keys
+// scrubbed, and handed on as that value written again, so the caller reads
+// exactly what was scrubbed: an escaped copy or a repeated key cannot bring the
+// token back. Any other body is handed on as withheldAnswer. The rest of a
+// longer body is dropped unread: the hub's refusals are small JSON, and its
+// client reads no more than that limit.
 func scrubbed(resp *http.Response, token string) string {
-	read, err := io.ReadAll(io.LimitReader(resp.Body, answerLimit))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, answerLimit))
 	_ = resp.Body.Close()
-	var doc any
-	switch {
-	case json.Unmarshal(read, &doc) == nil:
+	read := []byte(withheldAnswer)
+	if doc, ok := oneJSONValue(raw); err == nil && ok {
 		clean, _ := scrubValue(doc, token)
 		if out, marshalErr := json.Marshal(clean); marshalErr == nil {
 			read = out
-		} else {
-			read = []byte(`{"error":"(withheld)"}`)
 		}
-	case bytes.Contains(read, []byte(token)):
-		read = bytes.ReplaceAll(read, []byte(token), []byte("(withheld)"))
 	}
 	resp.Body = io.NopCloser(bytes.NewReader(read))
 	resp.ContentLength = int64(len(read))
@@ -604,10 +604,25 @@ func scrubbed(resp *http.Response, token string) string {
 	var answer struct {
 		Code string `json:"code"`
 	}
-	if err != nil || json.Unmarshal(read, &answer) != nil {
+	if json.Unmarshal(read, &answer) != nil {
 		return ""
 	}
 	return answer.Code
+}
+
+// oneJSONValue decodes data as exactly one JSON value, its numbers kept as
+// written (json.Number), or reports that it is not one.
+func oneJSONValue(data []byte) (any, bool) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var doc any
+	if decoder.Decode(&doc) != nil {
+		return nil, false
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return nil, false
+	}
+	return doc, true
 }
 
 // scrubValue is v, a decoded JSON value, with each copy of token in its
