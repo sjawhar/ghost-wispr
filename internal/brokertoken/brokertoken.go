@@ -1,8 +1,10 @@
 // Package brokertoken gives the unit's calls to the Envoy hub a credential:
 // it trades the unit's Google ID token at Theorem's secrets broker for an
 // access token the hub's listener takes, and presents that token on each call
-// beside a DPoP proof (RFC 9449) of the key the token is bound to. A call with
-// no credential can act as any session at the hub; one with this token acts as
+// beside a DPoP proof (RFC 9449) of the key the token is bound to. The same
+// token goes on the unit's NATS connection to the hub (Fresh), beside a proof
+// of that key over the server's nonce (ConnectionProof). A call with no
+// credential can act as any session at the hub; one with this token acts as
 // the session the trade names, and as no other.
 //
 // The trade is the one a machine's own client makes in legion
@@ -62,6 +64,11 @@ const (
 	// broker ended the token before it lapsed (legion
 	// oauthwire.TokenNotActiveCode).
 	tokenNotActiveCode = "BROKER_TOKEN_NOT_ACTIVE"
+	// connectionProofMethod and connectionProofTarget are the htm and htu a
+	// NATS connection's proof names, in place of an HTTP request's (legion
+	// oauthwire.ConnectionProofMethod and ConnectionProofTarget).
+	connectionProofMethod = "CONNECT"
+	connectionProofTarget = "nats:connect"
 )
 
 // tokenRenewBefore is how long before its expiry a token is traded again. A
@@ -139,10 +146,11 @@ func Refusing(err error) *Source { return &Source{refused: err} }
 
 // flight is one trade, which every caller with no live token waits for.
 type flight struct {
-	done    chan struct{}
-	token   string
-	err     error
-	waiters int // the callers that waited for it, counted under Source.mu
+	done     chan struct{}
+	token    string
+	expireAt time.Time // the token's expiry, when the trade landed one
+	err      error
+	waiters  int // the callers that waited for it, counted under Source.mu
 }
 
 // CheckBrokerURL parses raw as a broker's base URL: https, or http to a
@@ -248,6 +256,93 @@ func (s *Source) Token(ctx context.Context) (string, error) {
 	}
 }
 
+// Fresh returns a token that is not yet due for renewal, with its expiry, for
+// a NATS connection to present: the hub's auth service admits the connection
+// only until the token it presented lapses. The token held is returned at once
+// before its renewal moment, and also after it while a failed renewal's
+// backoff runs. Otherwise the call waits, until ctx ends, for the one trade in
+// flight, which it starts when none is; when that trade fails, or ctx ends
+// first, and the token held is still outside its margin, it returns the token
+// held, so a renewal the broker did not answer refuses no connection. A final
+// refusal drops the token held, and then the refusal is the answer.
+func (s *Source) Fresh(ctx context.Context) (string, time.Time, error) {
+	if s.refused != nil {
+		return "", time.Time{}, s.refused
+	}
+	s.mu.Lock()
+	now := s.cfg.Now()
+	live := s.token != "" && now.Before(s.expireAt.Add(-s.margin))
+	if live && (now.Before(s.renewAt) || now.Before(s.retryAt)) {
+		token, expireAt := s.token, s.expireAt
+		s.mu.Unlock()
+		return token, expireAt, nil
+	}
+	f := s.flight
+	if f == nil {
+		f = s.start()
+	}
+	f.waiters++
+	s.mu.Unlock()
+	select {
+	case <-f.done:
+		if f.err == nil {
+			return f.token, f.expireAt, nil
+		}
+	case <-ctx.Done():
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.token != "" && s.cfg.Now().Before(s.expireAt.Add(-s.margin)) {
+		return s.token, s.expireAt, nil
+	}
+	select {
+	case <-f.done:
+		if f.err == nil {
+			return f.token, f.expireAt, nil
+		}
+		return "", time.Time{}, f.err
+	default:
+		return "", time.Time{}, ctx.Err()
+	}
+}
+
+// RenewalAt is when a renewal of the token held may start: its renewal moment,
+// or the end of a failed renewal's backoff when that comes later. It is the
+// zero time when no token is held.
+func (s *Source) RenewalAt() time.Time {
+	if s.refused != nil {
+		return time.Time{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.token == "" {
+		return time.Time{}
+	}
+	if s.retryAt.After(s.renewAt) {
+		return s.retryAt
+	}
+	return s.renewAt
+}
+
+// ConnectionProof is the proof of the source's key a NATS connection presents
+// beside token, a token this source traded, to the hub's auth service: a DPoP
+// proof whose htm is CONNECT and htu nats:connect, naming the token's hash and
+// nonce, the nonce the server sent that one connection (legion's
+// cipherclient.ConnectionProof, which ciphertoken.VerifyConnectionProof
+// checks). A server sends a nonce whenever it runs an auth service, so a
+// connection sent none has nothing that checks a token, and gets no proof.
+func (s *Source) ConnectionProof(token, nonce string) (string, error) {
+	switch {
+	case s.refused != nil:
+		return "", s.refused
+	case token == "":
+		return "", errors.New("broker token: no token to prove a NATS connection for")
+	case nonce == "":
+		return "", errors.New("broker token: the NATS server sent no nonce, so it runs no auth service and takes no broker token")
+	}
+	return s.proof(connectionProofMethod, connectionProofTarget, nonce, tokenHash(token))
+}
+
 // start begins a trade in flight. The caller holds s.mu.
 func (s *Source) start() *flight {
 	f := &flight{done: make(chan struct{})}
@@ -268,6 +363,7 @@ func (s *Source) run(f *flight, issued string) {
 	switch {
 	case err == nil:
 		s.token, s.issued, s.expireAt = token, token, now.Add(lifetime)
+		f.expireAt = s.expireAt
 		s.renewAt = s.expireAt.Add(-min(tokenRenewBefore, lifetime/2))
 		s.margin = min(tokenExpiryMargin, lifetime/2)
 		s.retryAt = time.Time{}
@@ -288,8 +384,13 @@ func (s *Source) run(f *flight, issued string) {
 	s.cfg.Logger.Info("envoy: traded the unit's Google identity for a broker token", "session", session, "expires", expireAt.UTC().Format(time.RFC3339))
 }
 
-// drop forgets token, when it is the one held, so the next call trades again.
-func (s *Source) drop(token string) {
+// Drop forgets token, when it is the one held, so the next call trades again:
+// a token the hub said the broker ended, or one its NATS auth service refused
+// twice.
+func (s *Source) Drop(token string) {
+	if s.refused != nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.token == token {
@@ -363,7 +464,7 @@ func (s *Source) trade(ctx context.Context, issued string) (token string, lifeti
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
-	proof, err := s.proof(http.MethodPost, proofTarget(endpoint), "")
+	proof, err := s.proof(http.MethodPost, proofTarget(endpoint), "", "")
 	if err != nil {
 		return "", 0, session, err
 	}
@@ -554,7 +655,7 @@ func (t *transport) RoundTrip(r *http.Request) (*http.Response, error) {
 	// cannot parse in its error before it asks the caller's policy.
 	resp.Header.Del("Location")
 	if code := scrubbed(resp, token); resp.StatusCode == http.StatusUnauthorized && code == tokenNotActiveCode {
-		t.source.drop(token)
+		t.source.Drop(token)
 	}
 	return resp, nil
 }
@@ -590,7 +691,7 @@ func (t *transport) present(r *http.Request) (*http.Request, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	proof, err := t.source.proof(r.Method, proofTarget(r.URL), tokenHash(token))
+	proof, err := t.source.proof(r.Method, proofTarget(r.URL), "", tokenHash(token))
 	if err != nil {
 		return nil, "", err
 	}
@@ -695,14 +796,17 @@ func tokenHash(token string) string {
 }
 
 // proof is one DPoP proof of the source's key (typ dpop+jwt, ES256, the
-// public key embedded) naming a fresh jti, htm, htu and the time, and ath
-// when it is not empty.
-func (s *Source) proof(method, htu, ath string) (string, error) {
+// public key embedded) naming a fresh jti, htm, htu and the time, and nonce
+// and ath when each is not empty.
+func (s *Source) proof(method, htu, nonce, ath string) (string, error) {
 	header, err := json.Marshal(map[string]any{"typ": "dpop+jwt", "alg": "ES256", "jwk": s.jwk})
 	if err != nil {
 		return "", fmt.Errorf("broker token: encode the proof header: %w", err)
 	}
 	claims := map[string]any{"jti": uuid.NewString(), "htm": strings.ToUpper(method), "htu": htu, "iat": s.cfg.Now().Unix()}
+	if nonce != "" {
+		claims["nonce"] = nonce
+	}
 	if ath != "" {
 		claims["ath"] = ath
 	}

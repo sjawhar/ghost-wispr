@@ -175,9 +175,10 @@ reached the Pi (above).
 ## Give the recorder its broker
 
 Each call the recorder makes to the Envoy hub presents a broker token once its `.env` names the
-secrets broker: an event's publish, the meeting voice's session and the agent functions' registry
-reads (README, "Envoy events"). With no broker named, each of those calls reaches the hub with no
-credential, which lets a caller act as any session there.
+secrets broker: an event's publish, the meeting voice's session, on HTTP and on its NATS connection,
+and the agent functions' registry reads (README, "Envoy events"). With no broker named, each of
+those calls reaches the hub with no credential, which lets a caller act as any session there; on
+NATS the hub then makes the voice session its shared credential-free user.
 
 The recorder trades its own Google identity, the service account
 `ghost-wispr@theorem-agent-infra.iam.gserviceaccount.com` of its credential file, at the broker's

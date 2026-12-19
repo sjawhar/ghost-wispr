@@ -1215,6 +1215,22 @@ its open. Each trade that lands logs `envoy: traded the unit's Google identity f
 with its session and expiry. The broker takes the trade only while its `BROKER_VM_SERVICES` lists
 the unit's service account.
 
+The voice session's NATS connection presents the same token. Its CONNECT carries the token as its
+token and, as its signature, a proof of the same key over the nonce the server sent that connection
+(a DPoP proof with `htm` `CONNECT` and `htu` `nats:connect`, naming the token's hash and the
+nonce), beside the placeholder user JWT `-` that has nats.go sign the nonce, as legion's
+`natscred.Session` does. The hub's auth service then admits the connection as the session the token
+names, with that session's own grant, instead of the shared credential-free user. The session takes
+its token before it dials, since the hub allows a CONNECT two seconds. At the token's renewal moment
+it trades again and reconnects on the new token, before the hub ends the user it admitted for the
+old one; the hub's own ending of that user, at the token's expiry or ten minutes after it admitted
+it, makes nats.go redial with the token held. A session with no token dials nothing, and a redial
+with none sends no CONNECT: after a failed read, each redial for the next 30 s fails at once, and
+then the broker is asked again. A hub that sends no nonce, which runs no auth service, is refused a
+token. A token the hub refuses on two connections in a row, or at an open, is dropped, and the
+next CONNECT trades for another. A server's `-ERR` that repeats the token reaches no error or log
+of the session: the token is withheld from it.
+
 The variable must be `https` (or `http` to a loopback host, for a local broker), with no user info,
 query or fragment: the broker's settings choose whom the unit's ID token is good for. A value that
 is not one stays set, a start warning names why, and no call goes to the hub until it is fixed:
@@ -1227,7 +1243,7 @@ credential, which the hub still takes from a tailnet device, and the start logs 
 Pi, `update.sh` writes the variable's `.env` line when `.env` has no such entry, at each nightly
 update and each start of the recorder, from `pi.env`'s `PI_HOST` and `PI_ENVOY_BROKER_SERVICE`
 (docs/pi-setup.md, "Give the recorder its broker"). The CLI's probes (`agent-probe`,
-`joined-probe`) and its other Envoy reads present no token.
+`joined-probe`) and its other Envoy reads present no token, on HTTP or on NATS.
 
 ## Development
 
