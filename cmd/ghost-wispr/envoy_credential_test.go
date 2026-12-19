@@ -334,8 +334,8 @@ func TestAnUnusableBrokerSendsNoHubCall(t *testing.T) {
 
 // TestTheCredentialedHubClientsFollowNoRedirect fails if the publisher's or
 // the listener's client, presenting the broker token, follows a hub's
-// redirect to another origin. The control is Go's default policy over the
-// same transport, which does follow it.
+// redirect to another origin. The control is Go's default policy over the hub
+// transport with no credential, which does follow the same redirect.
 func TestTheCredentialedHubClientsFollowNoRedirect(t *testing.T) {
 	runParallel(t)
 	google := newUnitGoogleIdentity(t)
@@ -359,7 +359,7 @@ func TestTheCredentialedHubClientsFollowNoRedirect(t *testing.T) {
 	if calls := elsewhere.received(); len(calls) != 0 {
 		t.Fatalf("the redirect's target received %v, want nothing", calls)
 	}
-	if _, err := hubGet(t, &http.Client{Transport: envoyHubTransport(credential)}, hub.URL, "/v1/sessions"); err != nil || len(elsewhere.received()) != 1 {
-		t.Fatalf("control: Go's default policy reached the target %d times (%v), want once", len(elsewhere.received()), err)
+	if _, err := hubGet(t, &http.Client{Transport: envoyHubTransport(nil)}, hub.URL, "/v1/sessions"); err != nil || len(elsewhere.received()) != 1 {
+		t.Fatalf("control: Go's default policy with no credential reached the target %d times (%v), want once", len(elsewhere.received()), err)
 	}
 }
