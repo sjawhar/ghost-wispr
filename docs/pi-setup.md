@@ -192,29 +192,39 @@ agent-infra come first, in this order:
 2. The tailnet policy (`root/tailnetpolicy.go`) gives `tag:ghost-wispr` the broker's 443, as it
    gives it the hub's 9020.
 
-Then, on the Pi as `ghost-wispr`, outside meetings:
+Then the nightly update names the broker; no step on the Pi is needed. When `.env` has no
+`GHOST_WISPR_ENVOY_BROKER_URL` line, the update adds
+`GHOST_WISPR_ENVOY_BROKER_URL=https://<PI_ENVOY_BROKER_SERVICE>.<the tailnet of PI_HOST>`, from the
+release's `pi.env`: the broker's Tailscale Service, `secrets`, at the name the Pi's tailnet gives
+it. That is the broker's own public `https` URL, the one the hub's listener checks tokens with,
+and the broker checks each proof against it. The line's address is put together on the Pi, so no
+file of this repository holds it. The update restarts the recorder on the new `.env` only while the
+recorder is free, as for every install: no session recorded and no call held, read from
+`/api/status` when the run starts and again just before the restart. A busy recorder keeps the
+`.env` it has, and the timer's next run, 15 minutes later, tries again. The release that brings
+this rule installs first, by the update of the release before it; the timer's next run adds the
+line.
 
-1. Add `GHOST_WISPR_ENVOY_BROKER_URL=<broker URL>` to `/opt/ghost-wispr/.env`. It is the broker's
-   own public `https` URL, the one the hub's listener checks tokens with: the broker checks each
-   proof against it, so another name or an address of the same server fails every trade. No file
-   of this repository holds it. The template's `envoy_hub_url` and `concierge.envoy_url` are the
-   hub listener's public URL already, which the listener checks each proof against.
-2. Restart `ghost-wispr.service`. The recorder reads the variable at its start.
-3. Within a minute the voice session registers. The journal of the process this restart started
-   must hold both `envoy: traded the unit's Google identity for a broker token`, with the session
-   id and the token's expiry, and `envoy: session is open`, which says the hub took the
-   registration under that token; they can come in either order. A trade that fails is logged as
-   `envoy: the broker token trade failed`, with
-   the broker's error and its reason, and no call goes to the hub without the token: an event
-   stays pending for the next sweep, and the voice session tries its open again. A
-   `GHOST_WISPR_ENVOY_BROKER_URL` that is not an `https` URL gives a start warning, and no call
-   goes to the hub until it is fixed.
+To check it, on the Pi as `ghost-wispr`:
 
-It is the one Envoy setting a line of `.env` gives. The nightly update keeps the line, as it keeps
-every line it does not own, and neither it, `provision.sh` nor the models step refuses it, as
-they refuse `GHOST_WISPR_ENVOY_ENABLED`, `GHOST_WISPR_ENVOY_HUB_URL` and
-`GHOST_WISPR_CONCIERGE_ENVOY_URL` ("Turn on the meeting voice", step 1). To stop presenting the
-token, remove the line and restart `ghost-wispr.service`.
+1. `/opt/ghost-wispr/.env` holds the `GHOST_WISPR_ENVOY_BROKER_URL` line, and the update's journal
+   (`sudo -n journalctl _SYSTEMD_USER_UNIT=ghost-wispr-update.service --since yesterday -o cat`)
+   says `ghost-wispr update: .env names the secrets broker https://...`.
+2. Within a minute of the recorder's restart the voice session registers. The journal of the
+   process that restart started must hold both `envoy: traded the unit's Google identity for a
+   broker token`, with the session id and the token's expiry, and `envoy: session is open`, which
+   says the hub took the registration under that token; they can come in either order. A trade
+   that fails is logged as `envoy: the broker token trade failed`, with the broker's error and its
+   reason, and no call goes to the hub without the token: an event stays pending for the next
+   sweep, and the voice session tries its open again. A `GHOST_WISPR_ENVOY_BROKER_URL` that is not
+   an `https` URL gives a start warning, and no call goes to the hub until it is fixed.
+
+It is the one Envoy setting a line of `.env` gives. An operator's own line stays the one line: the
+update adds none beside it, keeps it as it keeps every line it does not own, and neither it,
+`provision.sh` nor the models step refuses it, as they refuse `GHOST_WISPR_ENVOY_ENABLED`,
+`GHOST_WISPR_ENVOY_HUB_URL` and `GHOST_WISPR_CONCIERGE_ENVOY_URL` ("Turn on the meeting voice",
+step 1). To stop presenting the token, set the line empty, `GHOST_WISPR_ENVOY_BROKER_URL=`, and
+restart `ghost-wispr.service` outside a meeting: a removed line comes back at the next update.
 
 ## Flash the card
 

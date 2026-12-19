@@ -25,10 +25,13 @@ PI_LIB_OWNED_ENV_VARIABLES='GHOST_WISPR_ADDR|GOOGLE_API_USE_CLIENT_CERTIFICATE|G
 PI_LIB_CONFIG_FILE_VARIABLE='GHOST_WISPR_CONFIG'
 # The variables that would override the config's Envoy settings, envoy_enabled, envoy_hub_url and
 # concierge.envoy_url: each variable internal/config's applyEnvOverrides reads for an Envoy setting
-# of the config. GHOST_WISPR_ENVOY_BROKER_URL is not one: no config sets the broker, and the Pi's
-# .env line is the one place it is given (docs/pi-setup.md, "Give the recorder its broker"), so no
-# check refuses it and env_kept_lines keeps it.
+# of the config. GHOST_WISPR_ENVOY_BROKER_URL is not one: no config sets the broker. The nightly
+# update writes its .env line when .env has none (envoy_broker_line), and an operator's own line
+# stays, so no check refuses it and env_kept_lines keeps it.
 PI_LIB_ENVOY_OVERRIDE_VARIABLES='GHOST_WISPR_ENVOY_ENABLED|GHOST_WISPR_ENVOY_HUB_URL|GHOST_WISPR_CONCIERGE_ENVOY_URL'
+# The .env variable that names the secrets broker, where the recorder trades its Google identity for
+# the token each of its calls to the Envoy hub presents (README, "Envoy events").
+PI_LIB_ENVOY_BROKER_VARIABLE='GHOST_WISPR_ENVOY_BROKER_URL'
 # The jq filter that is true for an answer of the recorder's /api/status: an object with
 # active_session_id, paused and capture_state.
 # shellcheck disable=SC2034 # update.sh and provision.sh, which source this file, read it.
@@ -305,6 +308,27 @@ config_override_names() {
   pl_found=$(tr '\r' '\n' <"$1" | grep -oE "^[[:space:]]*(export[[:space:]]+)?($PI_LIB_CONFIG_FILE_VARIABLE|$PI_LIB_ENVOY_OVERRIDE_VARIABLES)[[:space:]]*=") || pl_status=$?
   ((pl_status <= 1)) || return 1
   [[ -z $pl_found ]] || grep -oE "$PI_LIB_CONFIG_FILE_VARIABLE|$PI_LIB_ENVOY_OVERRIDE_VARIABLES" <<<"$pl_found" | sort -u
+}
+
+# envoy_broker_line HOST SERVICE ENV_FILE prints the .env line that names the secrets broker,
+# GHOST_WISPR_ENVOY_BROKER_URL=https://SERVICE.TAILNET, where TAILNET is HOST past its first label.
+# update.sh passes pi.env's PI_HOST, the Pi's tailnet name, and PI_ENVOY_BROKER_SERVICE, the name of
+# the broker's Tailscale Service, which answers at SERVICE.TAILNET on the Pi's tailnet: the line's
+# address is put together on the Pi, and no file of this repository holds it. It prints nothing when
+# a line of ENV_FILE sets the variable already, read as config_override_names reads a line, so an
+# operator's own line stays the one systemd reads, an empty one that turns the broker off too; and
+# nothing when SERVICE is not one DNS label or HOST not a DNS name of two labels or more. ENV_FILE
+# may be absent: a new Pi has no .env before its first update. It fails when it cannot read ENV_FILE.
+envoy_broker_line() {
+  local pl_label='[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?' pl_status=0
+  [[ $2 =~ ^$pl_label$ && $1 =~ ^$pl_label(\.$pl_label)+$ ]] || return 0
+  if [[ -e $3 ]]; then
+    [[ -r $3 ]] || return 1
+    tr '\r' '\n' <"$3" | grep -E "^[[:space:]]*(export[[:space:]]+)?${PI_LIB_ENVOY_BROKER_VARIABLE}[[:space:]]*=" >/dev/null || pl_status=$?
+    ((pl_status <= 1)) || return 1
+    ((pl_status == 1)) || return 0
+  fi
+  printf '%s=https://%s.%s\n' "$PI_LIB_ENVOY_BROKER_VARIABLE" "$2" "${1#*.}"
 }
 
 # manager_override_names prints, one a line, each variable of PI_LIB_CONFIG_FILE_VARIABLE and

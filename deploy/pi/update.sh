@@ -41,7 +41,7 @@ source "$lib"
 readonly LIB_FUNCTIONS=(durable_rename durable_remove render_config env_kept_lines env_secret_lines
   config_override_names manager_override_names unit_drop_ins serve_conf_lines device_tailnet_name
   serve_lines_from_status bootstrap_drift journald_conf_values journald_value journald_expected
-  journald_running journald_differences)
+  journald_running journald_differences envoy_broker_line)
 lib_missing=()
 for lib_function in "${LIB_FUNCTIONS[@]}"; do
   declare -F "$lib_function" >/dev/null || lib_missing+=("$lib_function")
@@ -97,7 +97,7 @@ stage=''
 trap 'if [[ -n $stage ]]; then rm -rf -- "$stage"; fi' EXIT
 status_json='' release_json='' release_commit='' set_dir='' manifest_json='' binary_sha256=''
 tarball_url='' tarball_checksum_url='' binary_url='' binary_checksum_url=''
-secrets_file='' secrets_failure='' certificate_staged='' certificate_version='' certificate_end=''
+secrets_file='' secrets_failure='' certificate_staged='' certificate_version='' certificate_end='' broker_named=''
 swapped=() changed_system=() restore_problems='' restore_note=''
 # A release install whose installed set is not the one deploy.verified lists (a run cut short)
 # keeps no .prev copies, and a rollback of it restores every file that has one (restore_previous).
@@ -322,9 +322,11 @@ read_secrets() {
 # render_env OUT writes the .env to install (R9), mode 0600: GHOST_WISPR_ADDR and
 # GOOGLE_API_USE_CLIENT_CERTIFICATE, then the two secret lines pi-secrets wrote, or the ones systemd
 # reads from the current .env when it failed, then every other line of the current .env but the
-# variables Ghost Wispr no longer reads.
+# variables Ghost Wispr no longer reads, then, when the current .env names no secrets broker, the
+# line that names it (envoy_broker_line, from pi.env's PI_HOST and PI_ENVOY_BROKER_SERVICE), on a
+# line of its own; broker_named is then that line's address.
 render_env() {
-  local out=$1 env=$DEPLOY_DIR/.env
+  local out=$1 env=$DEPLOY_DIR/.env broker
   printf '%s\n' GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false >"$out" || return 1
   chmod 0600 "$out" || return 1
   if [[ -n $secrets_file ]]; then
@@ -334,6 +336,24 @@ render_env() {
   fi
   if [[ -f $env ]]; then
     env_kept_lines "$env" >>"$out" || return 1
+  fi
+  broker=$(envoy_broker_line "${PI_HOST:-}" "${PI_ENVOY_BROKER_SERVICE:-}" "$env") || return 1
+  broker_named=''
+  if [[ -n $broker ]]; then
+    # An .env whose last line has no line feed would join the two lines.
+    if [[ -n $(tail -c 1 -- "$out") ]]; then
+      printf '\n' >>"$out" || return 1
+    fi
+    printf '%s\n' "$broker" >>"$out" || return 1
+    broker_named=${broker#*=}
+  fi
+}
+
+# print_broker_named says that the .env this run installed names the secrets broker, when its
+# render added that line (render_env).
+print_broker_named() {
+  if [[ -n $broker_named ]]; then
+    printf 'ghost-wispr update: .env names the secrets broker %s\n' "$broker_named"
   fi
 }
 
@@ -1015,6 +1035,7 @@ refresh_current() {
     || rollback "the recorder did not answer /api/version with commit $release_commit and /api/status with a status it could read within 120 s of its restart on the new ${changes[*]}"
   if [[ " ${changes[*]} " == *' .env '* ]]; then
     printf 'ghost-wispr update: installed secrets\n'
+    print_broker_named
   fi
   print_installed_certificate
   [[ -z $secrets_failure ]] || fail "$secrets_failure; .env keeps its secret lines"
@@ -1115,6 +1136,7 @@ install_release() {
   print_installed_certificate
   if $env_changed; then
     printf 'ghost-wispr update: installed secrets\n'
+    print_broker_named
   fi
 }
 
@@ -1204,6 +1226,7 @@ secrets_mode() {
   fi
   durable_rename "$stage/new/.env" "$DEPLOY_DIR/.env" || fail "could not install the new .env"
   printf 'ghost-wispr update: installed secrets\n'
+  print_broker_named
 }
 
 main() {
