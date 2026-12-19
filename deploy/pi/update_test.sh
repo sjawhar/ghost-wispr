@@ -20,13 +20,14 @@ readonly pi="$work_dir/pi"
 readonly opt="$pi/opt" units="$pi/units" root="$pi/root" state="$pi/state" device_key="$pi/key.pem"
 readonly releases="$work_dir/releases" bin="$work_dir/bin" timeout_bin="$work_dir/timeout-bin" fakes="$work_dir/fakes"
 
-# The cases of the spec's check c-update (dispatch://INFRA-5935/spec v5), and those of GPT-6.1 Sol's
-# reviews of #212, durable-writes, power-cut and half-replaced-updater, each of which begin names.
+# The cases of the spec's check c-update (dispatch://INFRA-5935/spec v5), those of GPT-6.1 Sol's
+# reviews of #212, durable-writes, power-cut and half-replaced-updater, and envoy-broker, the .env
+# line that names the secrets broker (dispatch://INFRA-7414), each of which begin names.
 readonly case_names=(whole-set system-files-unchanged env-lines local-settings-untouched override-refused
   drop-in-refused rollback-whole-set journald-activation partial-install same-commit-different-set transition
   no-binary-yet prev-copy-by-rename busy-session busy-call busy-during-download held-link-versions bad-manifest
   secrets-only-change secrets-read-fails pi-secrets-hangs certificate release-and-certificate secrets-mode
-  drift launcher half-replaced-updater unit-limits durable-writes power-cut)
+  drift launcher half-replaced-updater unit-limits durable-writes power-cut envoy-broker)
 current_case=setup
 ran_cases=' '
 
@@ -2918,6 +2919,113 @@ in_one_second 100500 099500
 expect_run 'secrets-only-change, .env 1 ms before the start, across a tenth of a second' 0 "ghost-wispr update: already current at commit $commit_b"
 expect_no_output 'secrets-only-change, .env 1 ms before the start' 'restarting it'
 [[ $(restarts) == 0 ]] || fail "secrets-only-change, .env 1 ms before the start: restarted a recorder that started on it"
+
+begin envoy-broker
+# envoy-broker (dispatch://INFRA-7414): when .env names no secrets broker, the nightly update names
+# it, as GHOST_WISPR_ENVOY_BROKER_URL=https://PI_ENVOY_BROKER_SERVICE.<PI_HOST's tailnet>, from the
+# release's pi.env, on a line of its own, so the recorder's calls to the Envoy hub present a broker
+# token with no step on the Pi; the recorder restarts on that .env once, while it is free, and a
+# second run changes nothing. An operator's own line, an empty one that turns the broker off too,
+# stays the one line. Busy when the run starts, or a session or a call that starts during the swap:
+# .env stays as it was, nothing restarts, and the run exits 0, so the line goes in at a later run.
+# Every other case's pi.env sets neither setting, and its .env gets no broker line: their exact .env
+# is the control. Breaks they catch: a render that never adds the line; one that adds a second line
+# beside an operator's, which systemd would read; one that joins it to a last line with no line
+# feed; one that restarts a busy recorder for it.
+commit_broker=$(printf 'b0%.0s' {1..20})
+readonly commit_broker broker_line=GHOST_WISPR_ENVOY_BROKER_URL=https://secrets.example-tailnet.ts.net
+make_release broker "$commit_broker"
+printf '%s\n' PI_HOST=ghost-wispr.example-tailnet.ts.net PI_ENVOY_BROKER_SERVICE=secrets \
+  >>"$releases/broker/ghost-wispr-pi-deploy/pi.env"
+pack_release broker
+new_pi
+install_set broker
+save_installed "$work_dir/before-broker"
+release=broker run_update
+expect_run envoy-broker 0 "ghost-wispr update: already current at commit $commit_broker" \
+  "ghost-wispr update: .env names the secrets broker https://secrets.example-tailnet.ts.net"
+expect_env envoy-broker GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 GHOST_WISPR_JABRA_MUTE_BUTTON=false \
+  "$broker_line"
+cmp -s -- "$work_dir/before-broker/.env" "$opt/.env.prev" || fail 'envoy-broker: .env.prev is not the .env before'
+expect_set_of envoy-broker broker
+[[ $(restarts) == 1 ]] && grep -Fq "env=$(sha "$opt/.env")" "$state/systemctl.log" \
+  || fail "envoy-broker: did not restart the recorder once on the new .env: $(<"$state/systemctl.log")"
+before=$(snapshot)
+release=broker run_update
+expect_run 'envoy-broker, a second run' 0 "ghost-wispr update: already current at commit $commit_broker"
+expect_unchanged 'envoy-broker, a second run' "$before"
+[[ $(restarts) == 1 ]] || fail "envoy-broker, a second run: restarted the recorder again: $(<"$state/systemctl.log")"
+expect_no_output 'envoy-broker, a second run' 'names the secrets broker'
+# An .env whose last line has no line feed: the broker's line is a line of its own.
+new_pi
+install_set broker
+printf 'GHOST_WISPR_NOTE=no-line-feed' >>"$opt/.env"
+mark_recorder_started
+release=broker run_update
+expect_run 'envoy-broker, no final line feed' 0 "ghost-wispr update: already current at commit $commit_broker"
+expect_env 'envoy-broker, no final line feed' GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 GHOST_WISPR_JABRA_MUTE_BUTTON=false \
+  GHOST_WISPR_NOTE=no-line-feed "$broker_line"
+# The operator's own line, an empty one too, is the one line: nothing changes, nothing restarts.
+for own in GHOST_WISPR_ENVOY_BROKER_URL=https://broker.example.test GHOST_WISPR_ENVOY_BROKER_URL= \
+  '  export GHOST_WISPR_ENVOY_BROKER_URL=https://broker.example.test'; do
+  what="envoy-broker, the operator's line [$own]"
+  new_pi
+  install_set broker
+  printf '%s\n' "$own" >>"$opt/.env"
+  mark_recorder_started
+  before=$(snapshot)
+  release=broker run_update
+  expect_run "$what" 0 "ghost-wispr update: already current at commit $commit_broker"
+  expect_unchanged "$what" "$before"
+  [[ $(restarts) == 0 ]] || fail "$what: restarted the recorder: $(<"$state/systemctl.log")"
+done
+# Busy when the run starts: nothing changes. A session or a call that starts during the swap: .env
+# goes back, and nothing restarts.
+for busy in "${busy_cases[@]:0:2}"; do
+  what="envoy-broker, ${busy#*|} when the run starts"
+  new_pi
+  install_set broker
+  printf '%s\n' "${busy%%|*}" >"$state/status"
+  before=$(snapshot)
+  release=broker run_update
+  expect_run "$what" 0 "ghost-wispr update: ${busy#*|}; leaving the current release in place"
+  expect_unchanged "$what" "$before"
+  [[ $(restarts) == 0 ]] || fail "$what: restarted the recorder: $(<"$state/systemctl.log")"
+  what="envoy-broker, ${busy#*|} during the swap"
+  new_pi
+  install_set broker
+  save_installed "$work_dir/before-broker"
+  printf '%s\n' IDLE IDLE "${busy%%|*}" >"$state/status"
+  release=broker run_update
+  expect_run "$what" 0 "ghost-wispr update: ${busy#*|}; leaving the current release in place"
+  [[ $(restarts) == 0 ]] || fail "$what: restarted the recorder: $(<"$state/systemctl.log")"
+  expect_installed_is "$what" "$work_dir/before-broker" .env
+  expect_no_output "$what" 'names the secrets broker'
+done
+# envoy_broker_line, which puts the line together: the address from a tailnet name and a Service
+# name, and nothing beside a line that sets the variable, as config_override_names reads one (past
+# leading space and an export, and after a carriage return), or for a name that is not a DNS name.
+# A comment, a longer variable and a line that holds the name past its start name no broker.
+broker_host=ghost-wispr.example-tailnet.ts.net
+[[ $(lib envoy_broker_line "$broker_host" secrets "$work_dir/no-such.env") == "$broker_line" ]] \
+  || fail 'envoy-broker: envoy_broker_line named no broker for a Pi with no .env yet'
+printf '%s\n' '# GHOST_WISPR_ENVOY_BROKER_URL=x' GHOST_WISPR_ENVOY_BROKER_URL_OLD=x 'X=GHOST_WISPR_ENVOY_BROKER_URL=x' \
+  >"$work_dir/unnamed.env"
+[[ $(lib envoy_broker_line "$broker_host" secrets "$work_dir/unnamed.env") == "$broker_line" ]] \
+  || fail 'envoy-broker: envoy_broker_line named no broker for an .env that names none'
+for named in GHOST_WISPR_ENVOY_BROKER_URL=x GHOST_WISPR_ENVOY_BROKER_URL= $'\tGHOST_WISPR_ENVOY_BROKER_URL = x' \
+  'export GHOST_WISPR_ENVOY_BROKER_URL=x' $'A=1\rGHOST_WISPR_ENVOY_BROKER_URL=x'; do
+  printf '%s\n' "$named" >"$work_dir/named.env"
+  line=$(lib envoy_broker_line "$broker_host" secrets "$work_dir/named.env") || fail "envoy-broker: envoy_broker_line failed on [$named]"
+  [[ -z $line ]] || fail "envoy-broker: envoy_broker_line named a second broker beside [$named]: $line"
+done
+for names in 'ghost-wispr|secrets' "$broker_host|" "$broker_host|sec.rets" "$broker_host|-secrets" "$broker_host.|secrets" \
+  "$broker_host|secrets/x" 'ghost-wispr..ts.net|secrets'; do
+  line=$(lib envoy_broker_line "${names%%|*}" "${names#*|}" "$work_dir/no-such.env") || fail "envoy-broker: envoy_broker_line failed on [$names]"
+  [[ -z $line ]] || fail "envoy-broker: envoy_broker_line named a broker from [$names]: $line"
+done
 
 begin secrets-read-fails
 # secrets-read-fails: pi-secrets fails (Secret Manager down, or a grant gone): .env keeps the secret
