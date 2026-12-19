@@ -2952,8 +2952,8 @@ save_installed "$work_dir/before-broker"
 release=broker run_update
 expect_run envoy-broker 0 "ghost-wispr update: already current at commit $commit_broker" \
   'ghost-wispr update: .env names the secrets broker https://secrets.example.test'
-expect_env envoy-broker GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false "$broker_line" \
-  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 GHOST_WISPR_JABRA_MUTE_BUTTON=false
+expect_env envoy-broker GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 "$broker_line" GHOST_WISPR_JABRA_MUTE_BUTTON=false
 cmp -s -- "$work_dir/before-broker/.env" "$opt/.env.prev" || fail 'envoy-broker: .env.prev is not the .env before'
 expect_set_of envoy-broker broker
 restarted_on envoy-broker
@@ -2965,17 +2965,23 @@ expect_unchanged 'envoy-broker, a second run' "$before"
 expect_no_output 'envoy-broker, a second run' 'names the secrets broker'
 # The first install of a release that brings the settings: this run renders .env from the pi.env
 # installed before it, which has neither, and the recorder's own start, update.sh secrets in its
-# ExecStartPre, names the broker from the new pi.env before the recorder reads .env. One restart.
+# ExecStartPre, names the broker from the new pi.env before the recorder reads .env. One restart,
+# and the next run, which renders the same bytes, changes nothing and restarts nothing.
 new_pi
 install_set a
 release=broker run_update
 what='envoy-broker, the install of the release that brings the settings'
 expect_run "$what" 0 "ghost-wispr update: installed commit $commit_broker (invocation test-invocation-7)"
-expect_env "$what" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false "$broker_line" \
-  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 GHOST_WISPR_JABRA_MUTE_BUTTON=false
+expect_env "$what" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 "$broker_line" GHOST_WISPR_JABRA_MUTE_BUTTON=false
 restarted_on "$what"
 grep -Fqx 'ghost-wispr update: .env names the secrets broker https://secrets.example.test' "$state/journal.log" \
   || fail "$what: the recorder's start did not name the broker: $(<"$state/journal.log")"
+before=$(snapshot)
+release=broker run_update
+expect_run "$what, then a run" 0 "ghost-wispr update: already current at commit $commit_broker"
+expect_unchanged "$what, then a run" "$before"
+[[ $(restarts) == 1 ]] || fail "$what, then a run: restarted the recorder again: $(<"$state/systemctl.log")"
 # An operator's last line that ends in a backslash with no line feed would swallow a line written
 # after it, as systemd reads .env: the broker's line comes before it, and systemd reads its entry.
 readonly note_line=GHOST_WISPR_NOTE=ends-in-a-backslash$'\\' token_line=GHOST_WISPR_DISPATCH_TOKEN=tok-test-1$'\\'
@@ -2986,14 +2992,16 @@ mark_recorder_started
 release=broker run_update
 what='envoy-broker, a last line that ends in a backslash'
 expect_run "$what" 0 "ghost-wispr update: already current at commit $commit_broker"
-cmp -s -- <(printf '%s\n' GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false "$broker_line" \
-  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 GHOST_WISPR_JABRA_MUTE_BUTTON=false &&
+cmp -s -- <(printf '%s\n' GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 "$broker_line" GHOST_WISPR_JABRA_MUTE_BUTTON=false &&
   printf '%s' "$note_line") "$opt/.env" || fail "$what: .env is not as written: $(<"$opt/.env")"
 [[ $'\n'$(lib env_entries keys "$opt/.env")$'\n' == *$'\n'GHOST_WISPR_ENVOY_BROKER_URL$'\n'* ]] \
   || fail "$what: systemd reads no GHOST_WISPR_ENVOY_BROKER_URL entry from the .env it wrote"
-# A failed secret read keeps the secret entries .env has, and a token that ends in a backslash with
-# no line feed swallows the line after it, as systemd reads .env: the broker's line comes before the
-# secret lines. The run fails, as each run whose secret read fails does.
+# A failed secret read keeps the secret entries .env has. One that the file ends inside, after a
+# backslash, would join the line after it to its value as systemd reads .env, so it is closed as
+# systemd read it (env_secret_lines): the backslash that escapes nothing goes. The broker's line
+# after it is its own entry; the run fails, as each run whose secret read fails does; and a second
+# such run writes the same bytes and restarts nothing.
 new_pi
 install_set broker
 write_env "$opt/.env" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1
@@ -3003,11 +3011,32 @@ echo fail >"$state/pi-secrets-mode"
 release=broker run_update
 what='envoy-broker, a failed secret read and a token that ends in a backslash'
 expect_run "$what" 10
-cmp -s -- <(printf '%s\n' GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false "$broker_line" \
-  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 "$token_line") "$opt/.env" \
-  || fail "$what: .env is not as written: $(<"$opt/.env")"
+expect_env "$what" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 "$broker_line"
 [[ $'\n'$(lib env_entries keys "$opt/.env")$'\n' == *$'\n'GHOST_WISPR_ENVOY_BROKER_URL$'\n'* ]] \
   || fail "$what: systemd reads no GHOST_WISPR_ENVOY_BROKER_URL entry from the .env it wrote"
+restarted_on "$what"
+before=$(snapshot)
+release=broker run_update
+expect_run "$what, then a second run" 10
+expect_unchanged "$what, then a second run" "$before"
+[[ $(restarts) == 1 ]] || fail "$what, then a second run: restarted the recorder again: $(<"$state/systemctl.log")"
+# env_secret_lines closes each secret entry that the file ends inside as systemd read it there: a
+# backslash that escapes nothing goes, and an open quote is closed, so the line feed after it ends
+# the entry. An entry that ends at a line break stays byte for byte.
+for closed in 'GHOST_WISPR_DISPATCH_TOKEN=tok|GHOST_WISPR_DISPATCH_TOKEN=tok' \
+  "$token_line|GHOST_WISPR_DISPATCH_TOKEN=tok-test-1" \
+  'GHOST_WISPR_DISPATCH_TOKEN="tok|GHOST_WISPR_DISPATCH_TOKEN="tok"' \
+  "GHOST_WISPR_DISPATCH_TOKEN='tok|GHOST_WISPR_DISPATCH_TOKEN='tok'" \
+  "GHOST_WISPR_DISPATCH_TOKEN=\"tok\\|GHOST_WISPR_DISPATCH_TOKEN=\"tok\"" \
+  "GHOST_WISPR_DISPATCH_TOKEN=tok\\\\|GHOST_WISPR_DISPATCH_TOKEN=tok\\\\"; do
+  printf '%s' "${closed%%|*}" >"$work_dir/secret.env"
+  [[ $(lib env_secret_lines "$work_dir/secret.env") == "${closed#*|}" ]] \
+    || fail "envoy-broker: env_secret_lines printed [$(lib env_secret_lines "$work_dir/secret.env")] for [${closed%%|*}], want [${closed#*|}]"
+done
+printf '%s\n' "$token_line" GHOST_WISPR_NOTE=x >"$work_dir/secret.env"
+[[ $(lib env_secret_lines "$work_dir/secret.env") == "$token_line"$'\n'GHOST_WISPR_NOTE=x ]] \
+  || fail "envoy-broker: control: env_secret_lines changed an entry that a line break ends: [$(lib env_secret_lines "$work_dir/secret.env")]"
 # The operator's own entry, an empty one too, is the one entry: nothing changes, nothing restarts.
 for own in GHOST_WISPR_ENVOY_BROKER_URL=https://broker.example.test GHOST_WISPR_ENVOY_BROKER_URL= \
   $'\tGHOST_WISPR_ENVOY_BROKER_URL = https://broker.example.test'; do
@@ -3032,8 +3061,8 @@ mark_recorder_started
 release=broker run_update
 what='envoy-broker, lines that set no entry'
 expect_run "$what" 0 "ghost-wispr update: already current at commit $commit_broker"
-expect_env "$what" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false "$broker_line" \
-  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 GHOST_WISPR_JABRA_MUTE_BUTTON=false \
+expect_env "$what" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 "$broker_line" GHOST_WISPR_JABRA_MUTE_BUTTON=false \
   'export GHOST_WISPR_ENVOY_BROKER_URL=https://broker.example.test' 'GHOST_WISPR_NOTE="first line' \
   'GHOST_WISPR_ENVOY_BROKER_URL=inside a value"'
 restarted_on "$what"
