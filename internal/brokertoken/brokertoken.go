@@ -540,8 +540,15 @@ func (t *transport) RoundTrip(r *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	resp, err := t.base.RoundTrip(presented)
-	if err != nil || resp.StatusCode/100 == 2 {
-		return resp, err
+	if err != nil {
+		// Go's errors quote a peer's malformed status or header line.
+		if text := err.Error(); strings.Contains(text, token) {
+			return nil, errors.New(strings.ReplaceAll(text, token, "(withheld)"))
+		}
+		return nil, err
+	}
+	if resp.StatusCode/100 == 2 {
+		return resp, nil
 	}
 	// The caller follows no redirect, and Go's client quotes a Location it
 	// cannot parse in its error before it asks the caller's policy.
@@ -571,22 +578,22 @@ func (t *transport) present(r *http.Request) (*http.Request, string, error) {
 
 // scrubbed replaces resp's body with at most answerLimit of it, with no copy
 // of token, and answers the JSON code the body names, if any. A JSON body is
-// scrubbed as its decoded strings, keys included, so an escaped copy of the
-// token is found too; any other body as its bytes. The rest of a longer body
-// is dropped unread: the hub's refusals are small, and its client reads no
-// more than that limit.
+// read as its decoded value, its strings and keys scrubbed, and handed on as
+// that value written again, so the caller reads exactly what was scrubbed (an
+// escaped copy or a repeated key cannot bring the token back); any other body
+// is scrubbed as its bytes. The rest of a longer body is dropped unread: the
+// hub's refusals are small, and its client reads no more than that limit.
 func scrubbed(resp *http.Response, token string) string {
 	read, err := io.ReadAll(io.LimitReader(resp.Body, answerLimit))
 	_ = resp.Body.Close()
 	var doc any
 	switch {
 	case json.Unmarshal(read, &doc) == nil:
-		if clean, changed := scrubValue(doc, token); changed {
-			if out, marshalErr := json.Marshal(clean); marshalErr == nil {
-				read = out
-			} else {
-				read = []byte(`{"error":"(withheld)"}`)
-			}
+		clean, _ := scrubValue(doc, token)
+		if out, marshalErr := json.Marshal(clean); marshalErr == nil {
+			read = out
+		} else {
+			read = []byte(`{"error":"(withheld)"}`)
 		}
 	case bytes.Contains(read, []byte(token)):
 		read = bytes.ReplaceAll(read, []byte(token), []byte("(withheld)"))

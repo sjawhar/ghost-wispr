@@ -1,6 +1,7 @@
 package brokertoken
 
 import (
+	"bufio"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -12,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -496,7 +498,8 @@ func TestARefusedTradeSendsNothingAndSaysWhy(t *testing.T) {
 func TestATokenTheHubSaysIsNotActiveIsTradedAgain(t *testing.T) {
 	broker := newStubBroker(t, "tok-1", "tok-2")
 	hub := newStubHub(t)
-	const ended = `{"error":"the broker ended this token","code":"BROKER_TOKEN_NOT_ACTIVE"}`
+	// A refusal is handed on as its JSON written again (scrubbed), keys in order.
+	const ended = `{"code":"BROKER_TOKEN_NOT_ACTIVE","error":"the broker ended this token"}`
 	hub.answerWith(func(r *http.Request) (int, string) {
 		if r.Header.Get("Authorization") == "DPoP tok-1" {
 			return http.StatusUnauthorized, ended
@@ -993,9 +996,11 @@ func TestNoIssuedTokenReachesAnAnswerAnErrorOrALog(t *testing.T) {
 
 // TestAHubThatRepeatsTheTokenReachesNoListenerError fails if the presented
 // token reaches an envoy.Listener's error, its fields or its body from a hub
-// refusal that repeats it with JSON escapes, or from a redirect whose Location
-// Go cannot parse, which Go's client quotes in its error before it asks the
-// caller's redirect policy.
+// refusal that repeats it with JSON escapes, or under a key it repeats with a
+// null, which a typed decode would read another way than a generic one; from a
+// redirect whose Location Go cannot parse, which Go's client quotes in its
+// error before it asks the caller's redirect policy; or from a response line
+// Go cannot parse, which its transport quotes in its error.
 func TestAHubThatRepeatsTheTokenReachesNoListenerError(t *testing.T) {
 	const token = "tok-opaque-1"
 	broker := newStubBroker(t, token)
@@ -1003,9 +1008,14 @@ func TestAHubThatRepeatsTheTokenReachesNoListenerError(t *testing.T) {
 		if r.Header.Get("Authorization") != "DPoP "+token {
 			t.Errorf("control: %s presented %q, want the token", r.URL.Path, r.Header.Get("Authorization"))
 		}
-		if r.URL.Path == "/v1/sessions" {
+		switch r.URL.Path {
+		case "/v1/sessions":
 			w.Header().Set("Location", "http://%zz/"+token)
 			w.WriteHeader(http.StatusTemporaryRedirect)
+			return
+		case "/v1/registry/ses-repeated":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"error":"`+token+` is refused","error":null}`)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -1013,15 +1023,40 @@ func TestAHubThatRepeatsTheTokenReachesNoListenerError(t *testing.T) {
 		_, _ = io.WriteString(w, `{"error":"tok\u002dopaque\u002d1 is refused","reason":"`+token+`"}`)
 	}))
 	t.Cleanup(hub.Close)
+	garbled, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = garbled.Close() })
+	go func() {
+		for {
+			conn, err := garbled.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer func() { _ = conn.Close() }()
+				if _, err := http.ReadRequest(bufio.NewReader(conn)); err == nil {
+					_, _ = io.WriteString(conn, token+" is no status line\r\n\r\n")
+				}
+			}()
+		}
+	}()
 	source := newTestSource(t, broker.URL, nil, &subjects{})
 	client := &http.Client{Transport: source.Transport(nil), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	listener, err := envoy.NewListener(hub.URL, client)
 	if err != nil {
 		t.Fatal(err)
 	}
+	garbledListener, err := envoy.NewListener("http://"+garbled.Addr().String(), client)
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, lookupErr := listener.Lookup(t.Context(), "ses-other")
+	_, repeatedErr := listener.Lookup(t.Context(), "ses-repeated")
 	_, listErr := listener.Sessions(t.Context(), "", "")
-	for name, err := range map[string]error{"the refusal": lookupErr, "the redirect": listErr} {
+	_, garbledErr := garbledListener.Lookup(t.Context(), "ses-other")
+	for name, err := range map[string]error{"the refusal": lookupErr, "the repeated key": repeatedErr, "the redirect": listErr} {
 		var refused *envoy.ListenerError
 		if !errors.As(err, &refused) {
 			t.Errorf("%s: %v, want the listener's answer", name, err)
@@ -1032,6 +1067,9 @@ func TestAHubThatRepeatsTheTokenReachesNoListenerError(t *testing.T) {
 				t.Errorf("%s: %q holds the token", name, text)
 			}
 		}
+	}
+	if garbledErr == nil || strings.Contains(garbledErr.Error(), token) || !strings.Contains(garbledErr.Error(), "(withheld) is no status line") {
+		t.Errorf("the garbled response's error = %v, want the transport's words with the token withheld", garbledErr)
 	}
 	var refused *envoy.ListenerError
 	if errors.As(lookupErr, &refused) && refused.Message != "(withheld) is refused" {
