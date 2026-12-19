@@ -82,11 +82,14 @@ func (g *unitGoogleIdentity) asked() []string {
 }
 
 // unitBroker stands in for the secrets broker: its settings name the machine
-// audience, and each trade it is sent is answered with unitBrokerToken.
+// audience, and each trade it is sent is answered with unitBrokerToken. It
+// keeps each trade's form and its DPoP proof, which names the key the token is
+// bound to.
 type unitBroker struct {
 	*httptest.Server
 	mu     sync.Mutex
 	trades []url.Values
+	proofs []string
 }
 
 func newUnitBroker(t *testing.T) *unitBroker {
@@ -101,6 +104,7 @@ func newUnitBroker(t *testing.T) *unitBroker {
 			_ = r.ParseForm()
 			b.mu.Lock()
 			b.trades = append(b.trades, r.PostForm)
+			b.proofs = append(b.proofs, r.Header.Get("DPoP"))
 			b.mu.Unlock()
 			if r.Header.Get("DPoP") == "" {
 				w.WriteHeader(http.StatusBadRequest)
@@ -147,6 +151,8 @@ func newHeaderHub(t *testing.T) *headerHub {
 			_, _ = io.WriteString(w, `[]`)
 		case strings.HasPrefix(r.URL.Path, "/v1/registry/"):
 			_, _ = io.WriteString(w, `{"session_id":"ses-other","state":"live"}`)
+		case r.URL.Path == "/v1/interests/subscribe":
+			_, _ = io.WriteString(w, `{}`)
 		default:
 			http.NotFound(w, r)
 		}
