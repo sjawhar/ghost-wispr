@@ -202,9 +202,12 @@ Then, on the Pi as `ghost-wispr`, outside meetings:
 2. Restart `ghost-wispr.service`. The recorder reads the variable at its start.
 3. Within a minute the voice session registers, and the process's journal must hold
    `envoy: traded the unit's Google identity for a broker token`, with the session id and the
-   token's expiry. A trade that fails is logged as `envoy: the broker token trade failed`, with the
-   broker's error and its reason, and no call goes to the hub without the token: an event stays
-   pending for the next sweep, and the voice session tries its open again.
+   token's expiry, and then `envoy: session is open`, which says the hub took the registration
+   under that token. A trade that fails is logged as `envoy: the broker token trade failed`, with
+   the broker's error and its reason, and no call goes to the hub without the token: an event
+   stays pending for the next sweep, and the voice session tries its open again. A
+   `GHOST_WISPR_ENVOY_BROKER_URL` that is not an `https` URL gives a start warning, and no call
+   goes to the hub until it is fixed.
 
 It is the one Envoy setting a line of `.env` gives. The nightly update keeps the line, as it keeps
 every line it does not own, and neither it, `provision.sh` nor the models step refuses it, as

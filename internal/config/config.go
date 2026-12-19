@@ -942,9 +942,11 @@ func validate(cfg *Config) []string {
 		}
 	}
 	if cfg.EnvoyBrokerURL != "" {
+		// The URL stays set: a broker named and unusable fails every call to
+		// the hub (cmd/ghost-wispr newEnvoyCredential) rather than sending it
+		// with no credential.
 		if _, err := brokertoken.CheckBrokerURL(cfg.EnvoyBrokerURL); err != nil {
-			warnings = append(warnings, fmt.Sprintf("Invalid %sENVOY_BROKER_URL: %v. It must be the secrets broker's https URL; ignoring it, so calls to the Envoy hub carry no credential.", EnvPrefix, err))
-			cfg.EnvoyBrokerURL = ""
+			warnings = append(warnings, fmt.Sprintf("Invalid %sENVOY_BROKER_URL: %v. It must be the secrets broker's https URL; until it is, no call goes to the Envoy hub.", EnvPrefix, err))
 		}
 	}
 	if publicURL := strings.TrimSpace(cfg.PublicURL); publicURL != "" {

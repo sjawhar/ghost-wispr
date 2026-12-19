@@ -43,6 +43,9 @@ type stubBroker struct {
 	status   int
 	trades   []trade
 	settings int
+	// gate, when set, holds each trade's answer until it is closed; the trade
+	// is recorded before it waits.
+	gate chan struct{}
 }
 
 // trade is one trade the broker was sent: its form and its DPoP proof.
@@ -76,6 +79,11 @@ func (b *stubBroker) serve(w http.ResponseWriter, r *http.Request) {
 			b.t.Errorf("the trade's form does not parse: %v", err)
 		}
 		b.trades = append(b.trades, trade{form: r.PostForm, proof: readProof(b.t, r.Header.Get("DPoP"))})
+		if gate := b.gate; gate != nil {
+			b.mu.Unlock()
+			<-gate
+			b.mu.Lock()
+		}
 		if b.refusal != "" {
 			w.WriteHeader(b.status)
 			_, _ = io.WriteString(w, b.refusal)
@@ -423,7 +431,9 @@ func TestATokenIsTradedAgainBeforeItLapses(t *testing.T) {
 	}
 	clk.advance(2 * time.Second)
 	waitFor(t, "the renewed token", func() bool {
-		token, err := source.Token(context.Background())
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		token, err := source.Token(ctx)
 		return err == nil && token == "tok-2"
 	})
 	if n := len(broker.traded()); n != 2 {
@@ -755,5 +765,162 @@ func TestEachTradeIsLoggedWithoutItsTokens(t *testing.T) {
 	}
 	if strings.Contains(text, "tok-1") || strings.Contains(text, testSubject) {
 		t.Errorf("the log %q holds a token", text)
+	}
+}
+
+// TestARenewalTheBrokerHoldsDoesNotHoldTheCalls fails if a call that finds a
+// live token due for renewal waits for that renewal: it returns before the
+// broker answers, and the new token is presented once it has.
+func TestARenewalTheBrokerHoldsDoesNotHoldTheCalls(t *testing.T) {
+	broker := newStubBroker(t, "tok-1", "tok-2")
+	broker.with(func(b *stubBroker) { b.expires = 600 })
+	clk := &clock{now: time.Now()}
+	source := newTestSource(t, broker.URL, clk.Now, &subjects{})
+	if token, err := source.Token(context.Background()); err != nil || token != "tok-1" {
+		t.Fatalf("first Token = %q, %v; want tok-1", token, err)
+	}
+	gate := make(chan struct{})
+	var release sync.Once
+	t.Cleanup(func() { release.Do(func() { close(gate) }) })
+	broker.with(func(b *stubBroker) { b.gate = gate })
+	clk.advance(301 * time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if token, err := source.Token(ctx); err != nil || token != "tok-1" {
+		t.Fatalf("Token with the renewal held = %q, %v; want tok-1 before the broker answers", token, err)
+	}
+	waitFor(t, "the held renewal to reach the broker", func() bool { return len(broker.traded()) == 2 })
+	if idle(source) {
+		t.Fatal("control: the renewal ended while the broker held it")
+	}
+	release.Do(func() { close(gate) })
+	waitFor(t, "the renewed token", func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		token, err := source.Token(ctx)
+		return err == nil && token == "tok-2"
+	})
+}
+
+// TestCallersWithNoTokenShareOneTradeAndOneMayLeave fails if callers that
+// find no token while a trade is in flight start trades of their own, if one
+// that stops waiting cancels the trade for the others, or if it does not
+// return when its own context ends.
+func TestCallersWithNoTokenShareOneTradeAndOneMayLeave(t *testing.T) {
+	broker := newStubBroker(t, "tok-1", "tok-2")
+	gate := make(chan struct{})
+	var release sync.Once
+	t.Cleanup(func() { release.Do(func() { close(gate) }) })
+	broker.with(func(b *stubBroker) { b.gate = gate })
+	source := newTestSource(t, broker.URL, nil, &subjects{})
+
+	leaving, leave := context.WithCancel(context.Background())
+	left := make(chan error, 1)
+	go func() {
+		_, err := source.Token(leaving)
+		left <- err
+	}()
+	waitFor(t, "the first trade to reach the broker", func() bool { return len(broker.traded()) == 1 })
+	type answer struct {
+		token string
+		err   error
+	}
+	stayed := make(chan answer, 2)
+	for range 2 {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), testWaitFor)
+			defer cancel()
+			token, err := source.Token(ctx)
+			stayed <- answer{token, err}
+		}()
+	}
+	leave()
+	select {
+	case err := <-left:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("the caller that left got %v, want its own cancel", err)
+		}
+	case <-time.After(testWaitFor):
+		t.Fatal("the caller that left was not answered when its context ended")
+	}
+	release.Do(func() { close(gate) })
+	for range 2 {
+		select {
+		case got := <-stayed:
+			if got.err != nil || got.token != "tok-1" {
+				t.Errorf("a caller that stayed got %q, %v; want the shared trade's tok-1", got.token, got.err)
+			}
+		case <-time.After(testWaitFor):
+			t.Fatal("a caller that stayed was never answered")
+		}
+	}
+	if n := len(broker.traded()); n != 1 {
+		t.Fatalf("three callers with no token made %d trades, want 1", n)
+	}
+}
+
+// testWaitFor bounds each wait of a test on the code under test.
+const testWaitFor = 10 * time.Second
+
+// TestARateLimitedRenewalKeepsTheToken fails if the broker's 429, an OAuth
+// error on an outage status, drops the live token as a final refusal would.
+func TestARateLimitedRenewalKeepsTheToken(t *testing.T) {
+	broker := newStubBroker(t, "tok-1")
+	broker.with(func(b *stubBroker) { b.expires = 600 })
+	clk := &clock{now: time.Now()}
+	source := newTestSource(t, broker.URL, clk.Now, &subjects{})
+	if token, err := source.Token(context.Background()); err != nil || token != "tok-1" {
+		t.Fatalf("first Token = %q, %v; want tok-1", token, err)
+	}
+	broker.with(func(b *stubBroker) {
+		b.refusal, b.status = `{"error":"temporarily_unavailable"}`, http.StatusTooManyRequests
+	})
+	clk.advance(301 * time.Second)
+	if token, _ := source.Token(context.Background()); token != "tok-1" {
+		t.Fatalf("control: Token due for renewal = %q, want tok-1", token)
+	}
+	waitFor(t, "the renewal to end", func() bool { return len(broker.traded()) == 2 && idle(source) })
+	if token, err := source.Token(context.Background()); err != nil || token != "tok-1" || len(broker.traded()) != 2 {
+		t.Fatalf("Token after a 429 = %q, %v after %d trades; want tok-1 kept and no trade before the backoff", token, err, len(broker.traded()))
+	}
+}
+
+// TestARefusingSourceSendsNothing fails if a Source for a broker the unit
+// cannot use lets a call through its Transport.
+func TestARefusingSourceSendsNothing(t *testing.T) {
+	hub := newStubHub(t)
+	source := Refusing(errors.New("the broker URL is refused"))
+	client := &http.Client{Transport: source.Transport(nil)}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, hub.URL+"/v1/messages/publish", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := client.Do(req); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("the call succeeded through a refusing source")
+	}
+	if n := len(hub.received()); n != 0 {
+		t.Fatalf("the hub received %d calls, want none", n)
+	}
+}
+
+// TestARefusalPrintsNoTokenAndNoUnknownCode fails if a refusal's error
+// carries a JSON Web Token the broker repeated in its description, or a code
+// the OAuth specifications do not define, which is the broker's own text.
+func TestARefusalPrintsNoTokenAndNoUnknownCode(t *testing.T) {
+	const planted = "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJwbGFudGVkIn0.c2ln"
+	for name, tc := range map[string]struct{ body, want, absent string }{
+		"a token in the description": {`{"error":"invalid_grant","error_description":"bad token ` + planted + `"}`, "HTTP 400: invalid_grant", planted},
+		"an unknown code":            {`{"error":"` + planted + `"}`, "HTTP 400: other_error", planted},
+	} {
+		t.Run(name, func(t *testing.T) {
+			broker := newStubBroker(t, "tok-1")
+			broker.with(func(b *stubBroker) { b.refusal, b.status = tc.body, http.StatusBadRequest })
+			source := newTestSource(t, broker.URL, nil, &subjects{})
+			_, err := source.Token(context.Background())
+			if err == nil || !strings.HasSuffix(err.Error(), tc.want) || strings.Contains(err.Error(), tc.absent) {
+				t.Fatalf("Token = %v, want an error ending %q with no planted token", err, tc.want)
+			}
+		})
 	}
 }

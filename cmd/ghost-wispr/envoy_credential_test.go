@@ -288,3 +288,78 @@ func TestWithNoBrokerTheUnitsHubCallsCarryNoCredential(t *testing.T) {
 		t.Fatalf("the hub received %v, want each of the three calls", calls)
 	}
 }
+
+// hubGet is one GET of path at base through client, its answer's status, or
+// the error.
+func hubGet(t *testing.T, client *http.Client, base, path string) (int, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), testWait)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+path, http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode, nil
+}
+
+// TestAnUnusableBrokerSendsNoHubCall fails if a unit whose
+// GHOST_WISPR_ENVOY_BROKER_URL is set but cannot be used, here plain http to
+// a host that is not loopback, sends any call to the hub: it would go with no
+// credential. TestWithNoBrokerTheUnitsHubCallsCarryNoCredential is its
+// control, with the variable unset.
+func TestAnUnusableBrokerSendsNoHubCall(t *testing.T) {
+	runParallel(t)
+	hub := newHeaderHub(t)
+	store, _ := storeSessions(t)
+	cfg := &config.Config{EnvoyEnabled: true, EnvoyHubURL: hub.URL, EnvoyBrokerURL: "http://broker.example.test"}
+	cfg.Concierge.EnvoyURL = hub.URL
+	credential := newEnvoyCredential(cfg, store, discardLogger)
+	if credential == nil {
+		t.Fatal("a unit with an unusable broker URL got no credential, so its calls would carry none")
+	}
+	for name, client := range map[string]*http.Client{"publisher": envoyPublishHTTP(credential), "listener": newEnvoyHTTP(discardLogger, credential)} {
+		if status, err := hubGet(t, client, hub.URL, "/v1/sessions"); err == nil {
+			t.Errorf("the %s's call was answered %d, want it refused before it was sent", name, status)
+		}
+	}
+	if calls := hub.received(); len(calls) != 0 {
+		t.Fatalf("the hub received %v from a unit whose broker cannot be used, want nothing", calls)
+	}
+}
+
+// TestTheCredentialedHubClientsFollowNoRedirect fails if the publisher's or
+// the listener's client, presenting the broker token, follows a hub's
+// redirect to another origin. The control is Go's default policy over the
+// same transport, which does follow it.
+func TestTheCredentialedHubClientsFollowNoRedirect(t *testing.T) {
+	runParallel(t)
+	google := newUnitGoogleIdentity(t)
+	broker := newUnitBroker(t)
+	elsewhere := newHeaderHub(t)
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, elsewhere.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(hub.Close)
+	store, _ := storeSessions(t)
+	cfg := &config.Config{EnvoyEnabled: true, EnvoyHubURL: hub.URL, EnvoyBrokerURL: broker.URL, GoogleCredentialsFile: google.path}
+	credential := newEnvoyCredential(cfg, store, discardLogger)
+	if credential == nil {
+		t.Fatal("a unit with a broker URL got no broker credential")
+	}
+	for name, client := range map[string]*http.Client{"publisher": envoyPublishHTTP(credential), "listener": newEnvoyHTTP(discardLogger, credential)} {
+		if status, err := hubGet(t, client, hub.URL, "/v1/sessions"); err != nil || status != http.StatusTemporaryRedirect {
+			t.Errorf("the %s's call = %d, %v; want the 307 handed back", name, status, err)
+		}
+	}
+	if calls := elsewhere.received(); len(calls) != 0 {
+		t.Fatalf("the redirect's target received %v, want nothing", calls)
+	}
+	if _, err := hubGet(t, &http.Client{Transport: envoyHubTransport(credential)}, hub.URL, "/v1/sessions"); err != nil || len(elsewhere.received()) != 1 {
+		t.Fatalf("control: Go's default policy reached the target %d times (%v), want once", len(elsewhere.received()), err)
+	}
+}

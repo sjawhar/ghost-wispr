@@ -1204,16 +1204,20 @@ token exchange, subject type `urn:envoy:params:oauth:token-type:google-identity`
 token bound to a P-256 key the process makes and never writes down. The token acts as the unit's
 Envoy session, the one its voice registers. Each call carries `Authorization: DPoP <token>` and a
 DPoP proof of that key (RFC 9449), and follows no redirect. From 5 minutes before the token lapses
-the unit trades again behind its calls, which keep presenting the token until 30 s before it
-lapses; a renewal the broker does not answer is tried again 30 s later. After the hub answers `401`
-`BROKER_TOKEN_NOT_ACTIVE`, or the broker refuses the identity, the next call trades again. A call
+(half its life, for a token shorter than 10 minutes), the next call starts a renewal behind the
+calls, which keep presenting the token until 30 s before it lapses (half its life, for one shorter
+than a minute); after a renewal fails, the first call 30 s later starts another. A 429, a 5xx or a
+refused proof keeps the token; the broker's other refusals end it. After the hub answers `401`
+`BROKER_TOKEN_NOT_ACTIVE`, or the broker ends the token, the next call trades again. A call
 whose trade fails is not sent: an event stays pending for the sweep, and the voice session retries
 its open. Each trade that lands logs `envoy: traded the unit's Google identity for a broker token`
 with its session and expiry. The broker takes the trade only while its `BROKER_VM_SERVICES` lists
 the unit's service account.
 
 The variable must be `https` (or `http` to a loopback host, for a local broker), with no user info,
-query or fragment: the broker's settings choose whom the unit's ID token is good for. It must be
+query or fragment: the broker's settings choose whom the unit's ID token is good for. A value that
+is not one stays set, a start warning names why, and no call goes to the hub until it is fixed:
+the calls are not sent with no credential. It must be
 the broker's own public URL, the address the hub's listener checks tokens with, since the broker
 checks each proof against that URL; and `envoy_hub_url` and `concierge.envoy_url` must be the hub
 listener's public URL, since the listener checks each proof against it. Another name or an address

@@ -24,7 +24,9 @@ import (
 // fails, the session id's read included, sends no call.
 //
 // It is nil when no broker is named: those calls then carry no credential,
-// which it logs whenever the unit calls the hub at all.
+// which it logs whenever the unit calls the hub at all. A broker named that
+// cannot be used gives a credential that fails each call (brokertoken.Refusing):
+// the calls stop rather than go out with no credential, and recording goes on.
 func newEnvoyCredential(cfg *config.Config, state envoy.AppState, logger *slog.Logger) *brokertoken.Source {
 	callsHub := envoyPublishingOn(cfg) || strings.TrimSpace(cfg.Concierge.EnvoyURL) != ""
 	if cfg.EnvoyBrokerURL == "" {
@@ -43,8 +45,8 @@ func newEnvoyCredential(cfg *config.Config, state envoy.AppState, logger *slog.L
 		Logger: logger,
 	})
 	if err != nil {
-		logger.Error("envoy: the unit's calls to the Envoy hub carry no credential", "error", err)
-		return nil
+		logger.Error("envoy: no call goes to the Envoy hub until "+config.EnvPrefix+"ENVOY_BROKER_URL is fixed", "error", err)
+		return brokertoken.Refusing(err)
 	}
 	return source
 }

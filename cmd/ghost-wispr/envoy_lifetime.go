@@ -76,6 +76,24 @@ func (s *lifetimeState) SetAppState(key, value string) error {
 	return s.lifetime.store.SetAppState(key, value)
 }
 
+// InitAppState is the store's InitAppState under the same rule as SetAppState,
+// so the voice and the broker token's trade create one session id
+// (envoy.LoadSessionID). A store with no InitAppState sets the value.
+func (s *lifetimeState) InitAppState(key, value string) (string, error) {
+	s.lifetime.stateMu.Lock()
+	defer s.lifetime.stateMu.Unlock()
+	if err := s.current(); err != nil {
+		return "", err
+	}
+	if creator, ok := s.lifetime.store.(envoy.AppStateInit); ok {
+		return creator.InitAppState(key, value)
+	}
+	if err := s.lifetime.store.SetAppState(key, value); err != nil {
+		return "", err
+	}
+	return value, nil
+}
+
 func (l *envoyLifetime) followEnabled(on bool) {
 	l.mu.Lock()
 	if l.closed || l.enabled == on {

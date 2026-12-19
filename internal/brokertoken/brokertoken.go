@@ -34,14 +34,13 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
 
 	"github.com/google/uuid"
-
-	"github.com/sjawhar/ghost-wispr/internal/providererr"
 )
 
 const (
@@ -117,15 +116,23 @@ type Source struct {
 	broker *url.URL
 	key    *ecdsa.PrivateKey
 	jwk    map[string]string
+	// refused, when set, is every Token's answer (Refusing).
+	refused error
 
 	mu       sync.Mutex
 	audience string // read by the one trade in flight alone
 	token    string
 	renewAt  time.Time
 	expireAt time.Time
-	retryAt  time.Time // no renewal starts before it, after one failed
-	flight   *flight   // the trade in flight, or nil
+	margin   time.Duration // the token stops being presented this long before expireAt
+	retryAt  time.Time     // no renewal starts before it, after one failed
+	flight   *flight       // the trade in flight, or nil
 }
+
+// Refusing is a Source whose every Token answers err, so its Transport sends
+// no call: the unit was told to use a broker it cannot use, and a call with no
+// credential would act as any session at the hub.
+func Refusing(err error) *Source { return &Source{refused: err} }
 
 // flight is one trade, which every caller with no live token waits for.
 type flight struct {
@@ -201,17 +208,21 @@ func NewSource(config *Config) (*Source, error) {
 	return &Source{cfg: cfg, broker: broker, key: key, jwk: jwk}, nil
 }
 
-// Token returns a token that is good now. While the token held has more than
-// tokenExpiryMargin left it is returned at once, also when it is due for
-// renewal: the renewal then runs behind the call, one at a time, and a failed
-// one is tried again after renewalBackoff. With no such token the call waits
-// for the one trade in flight, which it shares with every other such caller,
-// until ctx ends. A refusal from the broker drops the token held, since the
-// broker no longer trades this identity; any other failure keeps it.
+// Token returns a token that is good now. While the token held is outside its
+// margin (tokenExpiryMargin, or half the token's life for one shorter than a
+// minute) it is returned at once, also when it is due for renewal: the
+// renewal then runs behind the call, one at a time, and a failed one is tried
+// again after renewalBackoff. With no such token the call waits for the one
+// trade in flight, which it shares with every other such caller, until ctx
+// ends. A final refusal from the broker drops the token held, since the broker
+// no longer trades this identity; any other failure keeps it.
 func (s *Source) Token(ctx context.Context) (string, error) {
+	if s.refused != nil {
+		return "", s.refused
+	}
 	s.mu.Lock()
 	now := s.cfg.Now()
-	if s.token != "" && now.Before(s.expireAt.Add(-tokenExpiryMargin)) {
+	if s.token != "" && now.Before(s.expireAt.Add(-s.margin)) {
 		token := s.token
 		if !now.Before(s.renewAt) && !now.Before(s.retryAt) && s.flight == nil {
 			s.start()
@@ -252,6 +263,7 @@ func (s *Source) run(f *flight) {
 	case err == nil:
 		s.token, s.expireAt = token, now.Add(lifetime)
 		s.renewAt = s.expireAt.Add(-min(tokenRenewBefore, lifetime/2))
+		s.margin = min(tokenExpiryMargin, lifetime/2)
 		s.retryAt = time.Time{}
 	case errors.As(err, &refused):
 		s.token = ""
@@ -279,11 +291,26 @@ func (s *Source) drop(token string) {
 	}
 }
 
-// refusal is the broker's OAuth refusal of a trade (a 4xx with an error),
-// which no retry of the same identity cures.
+// refusal is the broker's final refusal of a trade, which no retry of the same
+// identity cures: an OAuth error on a 4xx that is no outage (408 or 429), and
+// not a refusal of the proof alone, as legion's client reads one
+// (cipherclient.RefusedError.Permanent).
 type refusal struct{ text string }
 
 func (r *refusal) Error() string { return r.text }
+
+// finalRefusal reports whether a broker's answer of status with the OAuth
+// error code is a refusal.
+func finalRefusal(status int, code string) bool {
+	if status/100 != 4 || status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || code == "" {
+		return false
+	}
+	switch code {
+	case "invalid_dpop_proof", "use_dpop_nonce", "membership_held":
+		return false
+	}
+	return true
+}
 
 // tokenAnswer is the broker's answer to a trade, as far as this client reads
 // it, with the OAuth error of a refusal.
@@ -337,7 +364,7 @@ func (s *Source) trade(ctx context.Context) (token string, lifetime time.Duratio
 	req.Header.Set("DPoP", proof)
 	resp, err := s.cfg.Client.Do(req)
 	if err != nil {
-		return "", 0, session, fmt.Errorf("broker token: trade at %s: %w", s.shown(), urlError(err))
+		return "", 0, session, fmt.Errorf("broker token: trade at %s: %s", s.shown(), withheld(urlError(err).Error(), subject))
 	}
 	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, answerLimit))
@@ -349,7 +376,7 @@ func (s *Source) trade(ctx context.Context) (token string, lifetime time.Duratio
 	if resp.StatusCode != http.StatusOK {
 		text := fmt.Sprintf("broker token: %s refused the trade under session %s: HTTP %d%s",
 			s.shown(), session, resp.StatusCode, refusalText(answer, subject))
-		if resp.StatusCode/100 == 4 && answer.Error != "" {
+		if finalRefusal(resp.StatusCode, answer.Error) {
 			return "", 0, session, &refusal{text: text}
 		}
 		return "", 0, session, errors.New(text)
@@ -407,26 +434,52 @@ func (s *Source) exchangeAudience(ctx context.Context) (string, error) {
 	return s.audience, nil
 }
 
+// oauthCodes are the OAuth error codes a refusal prints: those RFC 6749, RFC
+// 8693 and RFC 9449 define, and the broker's own. Any other code is the
+// broker's text, and prints as other_error.
+var oauthCodes = map[string]bool{
+	"invalid_request": true, "invalid_client": true, "invalid_grant": true, "unauthorized_client": true,
+	"unsupported_grant_type": true, "invalid_scope": true, "invalid_target": true, "access_denied": true,
+	"server_error": true, "temporarily_unavailable": true, "invalid_dpop_proof": true, "use_dpop_nonce": true,
+	"membership_held": true,
+}
+
+// jwtPattern finds a JSON Web Token in a text: two base64url segments after a
+// JOSE header's first bytes, which a token or an ID token begins with.
+var jwtPattern = regexp.MustCompile(`eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+`)
+
 // refusalText is the broker's OAuth error and its description, after a
 // colon, for an error the operator reads. The description is the broker's
 // own sentence about the identity or the session, such as an account it does
-// not list; one that holds the subject token is left out.
+// not list, as one printable line; one that holds the subject token or any
+// other JSON Web Token is left out.
 func refusalText(answer tokenAnswer, subject string) string {
-	code := providererr.Token(answer.Error)
+	code := strings.TrimSpace(answer.Error)
 	if code == "" {
 		return ""
 	}
-	// One line of printable text: the broker's words reach the unit's log.
+	if !oauthCodes[code] {
+		return ": other_error"
+	}
 	description := strings.Join(strings.Fields(strings.Map(func(r rune) rune {
 		if unicode.IsPrint(r) {
 			return r
 		}
 		return ' '
 	}, answer.ErrorDescription)), " ")
-	if description == "" || strings.Contains(description, subject) || len(description) > 512 {
+	if description == "" || len(description) > 512 || withheld(description, subject) != description {
 		return ": " + code
 	}
 	return ": " + code + ": " + description
+}
+
+// withheld is text, or "(withheld)" where it holds the subject token or any
+// other JSON Web Token: a broker, or a redirect's Location, can repeat one.
+func withheld(text, subject string) string {
+	if strings.Contains(text, subject) || jwtPattern.MatchString(text) {
+		return "(withheld)"
+	}
+	return text
 }
 
 // shown is the broker's URL as an error may print it, without user info.

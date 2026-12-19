@@ -108,7 +108,8 @@ func TestEnvoyEnabledWarnings(t *testing.T) {
 // GHOST_WISPR_ENVOY_BROKER_URL does not set the broker the unit's Envoy calls
 // trade at, trimmed; if a config file can set it, which a settings save could
 // then write; or if a URL that is not https (or http to a loopback host), or
-// that carries user info or a query, is kept, or quoted in its warning.
+// that carries user info or a query, gives no warning, is dropped (which would
+// send the hub's calls with no credential), or is quoted in its warning.
 func TestTheBrokerURLComesFromTheEnvironmentAlone(t *testing.T) {
 	clearEnv(t)
 	t.Setenv(EnvPrefix+"ENVOY_BROKER_URL", " https://broker.example.test ")
@@ -141,8 +142,8 @@ func TestTheBrokerURLComesFromTheEnvironmentAlone(t *testing.T) {
 			t.Fatal(err)
 		}
 		text := strings.Join(warnings, "\n")
-		if cfg.EnvoyBrokerURL != "" || !strings.Contains(text, "Invalid "+EnvPrefix+"ENVOY_BROKER_URL") {
-			t.Errorf("%q: broker URL = %q, warnings %q; want it dropped with a warning", bad, cfg.EnvoyBrokerURL, warnings)
+		if cfg.EnvoyBrokerURL != bad || !strings.Contains(text, "Invalid "+EnvPrefix+"ENVOY_BROKER_URL") {
+			t.Errorf("%q: broker URL = %q, warnings %q; want it kept, so no call goes out, with a warning", bad, cfg.EnvoyBrokerURL, warnings)
 		}
 		if strings.Contains(text, "user:pass") || strings.Contains(text, "?a=b") {
 			t.Errorf("%q: warnings %q quote the URL", bad, warnings)
