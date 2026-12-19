@@ -35,6 +35,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -542,6 +543,9 @@ func (t *transport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if err != nil || resp.StatusCode/100 == 2 {
 		return resp, err
 	}
+	// The caller follows no redirect, and Go's client quotes a Location it
+	// cannot parse in its error before it asks the caller's policy.
+	resp.Header.Del("Location")
 	if code := scrubbed(resp, token); resp.StatusCode == http.StatusUnauthorized && code == tokenNotActiveCode {
 		t.source.drop(token)
 	}
@@ -565,22 +569,31 @@ func (t *transport) present(r *http.Request) (*http.Request, string, error) {
 	return presented, token, nil
 }
 
-// scrubbed reads at most answerLimit of resp's body, replaces each copy of
-// token in it with "(withheld)", and puts it back in front of the rest, so
-// the caller reads all of the answer and none of the token; it answers the
-// JSON code the body names, if any.
+// scrubbed replaces resp's body with at most answerLimit of it, with no copy
+// of token, and answers the JSON code the body names, if any. A JSON body is
+// scrubbed as its decoded strings, keys included, so an escaped copy of the
+// token is found too; any other body as its bytes. The rest of a longer body
+// is dropped unread: the hub's refusals are small, and its client reads no
+// more than that limit.
 func scrubbed(resp *http.Response, token string) string {
-	body := resp.Body
-	read, err := io.ReadAll(io.LimitReader(body, answerLimit))
-	if clean := bytes.ReplaceAll(read, []byte(token), []byte("(withheld)")); !bytes.Equal(clean, read) {
-		read = clean
-		resp.ContentLength = -1
-		resp.Header.Del("Content-Length")
+	read, err := io.ReadAll(io.LimitReader(resp.Body, answerLimit))
+	_ = resp.Body.Close()
+	var doc any
+	switch {
+	case json.Unmarshal(read, &doc) == nil:
+		if clean, changed := scrubValue(doc, token); changed {
+			if out, marshalErr := json.Marshal(clean); marshalErr == nil {
+				read = out
+			} else {
+				read = []byte(`{"error":"(withheld)"}`)
+			}
+		}
+	case bytes.Contains(read, []byte(token)):
+		read = bytes.ReplaceAll(read, []byte(token), []byte("(withheld)"))
 	}
-	resp.Body = struct {
-		io.Reader
-		io.Closer
-	}{io.MultiReader(bytes.NewReader(read), body), body}
+	resp.Body = io.NopCloser(bytes.NewReader(read))
+	resp.ContentLength = int64(len(read))
+	resp.Header.Set("Content-Length", strconv.Itoa(len(read)))
 	var answer struct {
 		Code string `json:"code"`
 	}
@@ -588,6 +601,37 @@ func scrubbed(resp *http.Response, token string) string {
 		return ""
 	}
 	return answer.Code
+}
+
+// scrubValue is v, a decoded JSON value, with each copy of token in its
+// strings and object keys replaced by "(withheld)", and whether any was.
+func scrubValue(v any, token string) (any, bool) {
+	switch v := v.(type) {
+	case string:
+		if strings.Contains(v, token) {
+			return strings.ReplaceAll(v, token, "(withheld)"), true
+		}
+		return v, false
+	case []any:
+		changed := false
+		for i, item := range v {
+			var itemChanged bool
+			v[i], itemChanged = scrubValue(item, token)
+			changed = changed || itemChanged
+		}
+		return v, changed
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		changed := false
+		for key, item := range v {
+			cleanKey, keyChanged := scrubValue(key, token)
+			cleanItem, itemChanged := scrubValue(item, token)
+			out[cleanKey.(string)] = cleanItem
+			changed = changed || keyChanged || itemChanged
+		}
+		return out, changed
+	}
+	return v, false
 }
 
 // proofTarget is a DPoP proof's htu for target: no user info, query or

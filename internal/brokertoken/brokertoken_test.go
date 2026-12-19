@@ -20,6 +20,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/envoy"
 )
 
 const (
@@ -986,5 +988,53 @@ func TestNoIssuedTokenReachesAnAnswerAnErrorOrALog(t *testing.T) {
 	waitFor(t, "both refusals' log lines", func() bool { return strings.Count(logs.String(), "the broker token trade failed") == 2 })
 	if text := logs.String(); strings.Contains(text, "tok-opaque-1") {
 		t.Errorf("the log %q holds the token", text)
+	}
+}
+
+// TestAHubThatRepeatsTheTokenReachesNoListenerError fails if the presented
+// token reaches an envoy.Listener's error, its fields or its body from a hub
+// refusal that repeats it with JSON escapes, or from a redirect whose Location
+// Go cannot parse, which Go's client quotes in its error before it asks the
+// caller's redirect policy.
+func TestAHubThatRepeatsTheTokenReachesNoListenerError(t *testing.T) {
+	const token = "tok-opaque-1"
+	broker := newStubBroker(t, token)
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "DPoP "+token {
+			t.Errorf("control: %s presented %q, want the token", r.URL.Path, r.Header.Get("Authorization"))
+		}
+		if r.URL.Path == "/v1/sessions" {
+			w.Header().Set("Location", "http://%zz/"+token)
+			w.WriteHeader(http.StatusTemporaryRedirect)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"error":"tok\u002dopaque\u002d1 is refused","reason":"`+token+`"}`)
+	}))
+	t.Cleanup(hub.Close)
+	source := newTestSource(t, broker.URL, nil, &subjects{})
+	client := &http.Client{Transport: source.Transport(nil), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	listener, err := envoy.NewListener(hub.URL, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, lookupErr := listener.Lookup(t.Context(), "ses-other")
+	_, listErr := listener.Sessions(t.Context(), "", "")
+	for name, err := range map[string]error{"the refusal": lookupErr, "the redirect": listErr} {
+		var refused *envoy.ListenerError
+		if !errors.As(err, &refused) {
+			t.Errorf("%s: %v, want the listener's answer", name, err)
+			continue
+		}
+		for _, text := range []string{err.Error(), refused.Message, refused.Reason, string(refused.Body)} {
+			if strings.Contains(text, token) {
+				t.Errorf("%s: %q holds the token", name, text)
+			}
+		}
+	}
+	var refused *envoy.ListenerError
+	if errors.As(lookupErr, &refused) && refused.Message != "(withheld) is refused" {
+		t.Errorf("control: the refusal's error = %q, want the rest of the hub's words", refused.Message)
 	}
 }
