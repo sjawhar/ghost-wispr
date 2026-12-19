@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sjawhar/ghost-wispr/internal/envoy"
+	"github.com/sjawhar/ghost-wispr/internal/brokertoken"
 )
 
 // newDispatchHTTP is the Concierge's HTTP client for Dispatch: the dispatch
@@ -18,10 +18,11 @@ func newDispatchHTTP(logger *slog.Logger) *http.Client {
 }
 
 // newEnvoyHTTP is the Envoy listener's HTTP client: the envoy package's 10 s
-// bound and its hub transport (envoy.NewHubTransport), with the Concierge's
-// registry reads and sends timed (timedCalls).
-func newEnvoyHTTP(logger *slog.Logger) *http.Client {
-	return &http.Client{Timeout: 10 * time.Second, Transport: timedCalls{msg: "envoy call", route: envoyRoute, next: envoy.NewHubTransport(), logger: logger}}
+// bound and its hub transport, presenting credential's broker token when
+// there is one (envoyHubTransport), with the Concierge's registry reads and
+// sends timed (timedCalls).
+func newEnvoyHTTP(logger *slog.Logger, credential *brokertoken.Source) *http.Client {
+	return &http.Client{Timeout: 10 * time.Second, Transport: timedCalls{msg: "envoy call", route: envoyRoute, next: envoyHubTransport(credential), logger: logger}}
 }
 
 // timedCalls logs each call's route, status and time to the answer's

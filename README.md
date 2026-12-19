@@ -111,6 +111,7 @@ In `ghost-wispr.local.yaml`, `null` deletes an entry of `providers`, of `summari
 | `GHOST_WISPR_PUBLIC_URL` | No | — | The unit's own HTTPS address (`public_url`), such as its tailnet name: pages there may use the API, and Envoy events link to sessions under it |
 | `GHOST_WISPR_RECORDING_RULES` | No | — | The rules the web UI shows under Recording rules (`recording_rules`), as a JSON list of strings. A settings save never writes them into `ghost-wispr.local.yaml`: once the variable is removed, the config's rules apply |
 | `GHOST_WISPR_ENVOY_ENABLED`, `GHOST_WISPR_ENVOY_HUB_URL` | No | `false`, — | Publish session events to the Envoy hub's listener (`envoy_enabled`, `envoy_hub_url`; [Envoy events](#envoy-events)). It turns only the events on or off: the meeting voice's own Envoy session follows `concierge.envoy_url` alone |
+| `GHOST_WISPR_ENVOY_BROKER_URL` | No | — | The secrets broker each call to the Envoy hub trades a token at: the events' publishes, the voice session and the agent functions' registry reads ([Envoy events](#envoy-events)). Only the environment sets it, read at start; a config file and a settings save cannot. Without it those calls carry no credential |
 | `google_credentials_file` | No | — | Authoritative Google credential file, for Google Drive and each provider that signs in with Google; when empty, Application Default Credentials are used |
 
 `ghost-wispr google-id-token --audience URL` mints an ID token from this credential file. Use `--credentials PATH` to override it for one command. `ghost-wispr --help` lists every subcommand.
@@ -1176,8 +1177,7 @@ call bridge, is not affected.
 
 With `envoy_enabled`, Ghost Wispr publishes `session_started`, `session_ended` and `summary_ready`
 to the Envoy hub's listener at `envoy_hub_url` (`GHOST_WISPR_ENVOY_HUB_URL`), such as
-`http://hub.example.ts.net:9020`, through its `POST /v1/messages/publish`. The hub takes a publish
-from a tailnet device with no credential, so Ghost Wispr holds none. Envoy stores the events under
+`http://hub.example.ts.net:9020`, through its `POST /v1/messages/publish`. Envoy stores the events under
 `notifications.ghostwispr.<session>.{session.started,session.ended,summary.ready}`, with the
 summary and payload Envoy's Ghost Wispr normalizer writes. No event carries a session's title,
 summary or transcript, because Envoy keeps every event for 72 hours and a segment deletion cannot
@@ -1194,6 +1194,21 @@ once. An event the hub does not take stays pending, and the five-minute sweep se
 recording does not depend on it. With Envoy enabled and no `envoy_hub_url`, no event is sent and
 the start warns. The webhook settings `envoy_webhook_url` and `envoy_webhook_secret_name` are
 gone, and a start that finds one, or a leftover `GHOST_WISPR_ENVOY_WEBHOOK_SECRET`, warns.
+
+With `GHOST_WISPR_ENVOY_BROKER_URL` set, each call the unit makes to the hub presents a broker
+token: an event's publish, the meeting voice's session (`concierge.envoy_url`) and the agent
+functions' registry reads. At its first call the unit reads the audience the broker's
+`GET /v1/settings` names (`google_exchange_audience`), mints its Google ID token for it from
+`google_credentials_file`, and trades that at the broker's `POST /v1/oauth/token` (an RFC 8693
+token exchange, subject type `urn:envoy:params:oauth:token-type:google-identity`) for an access
+token bound to a P-256 key the process makes and never writes down. The token acts as the unit's
+Envoy session, the one its voice registers. Each call carries `Authorization: DPoP <token>` and a
+DPoP proof of that key (RFC 9449); the unit trades again 5 minutes before the token lapses, and at
+once when the hub answers `401` `BROKER_TOKEN_NOT_ACTIVE`. A call whose trade fails is not sent:
+an event stays pending for the sweep, and the voice session retries its open. The broker takes the
+trade only while its `BROKER_VM_SERVICES` lists the unit's service account. Without the variable,
+each call reaches the hub with no credential, which the hub still takes from a tailnet device, and
+the start logs that.
 
 ## Development
 

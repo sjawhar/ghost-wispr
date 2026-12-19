@@ -24,7 +24,10 @@ PI_LIB_OWNED_ENV_VARIABLES='GHOST_WISPR_ADDR|GOOGLE_API_USE_CLIENT_CERTIFICATE|G
 # than the release's config.
 PI_LIB_CONFIG_FILE_VARIABLE='GHOST_WISPR_CONFIG'
 # The variables that would override the config's Envoy settings, envoy_enabled, envoy_hub_url and
-# concierge.envoy_url: each variable internal/config's applyEnvOverrides reads for an Envoy setting.
+# concierge.envoy_url: each variable internal/config's applyEnvOverrides reads for an Envoy setting
+# of the config. GHOST_WISPR_ENVOY_BROKER_URL is not one: no config sets the broker, and the Pi's
+# .env line is the one place it is given (docs/pi-setup.md, "Give the recorder its broker"), so no
+# check refuses it and env_kept_lines keeps it.
 PI_LIB_ENVOY_OVERRIDE_VARIABLES='GHOST_WISPR_ENVOY_ENABLED|GHOST_WISPR_ENVOY_HUB_URL|GHOST_WISPR_CONCIERGE_ENVOY_URL'
 # The jq filter that is true for an answer of the recorder's /api/status: an object with
 # active_session_id, paused and capture_state.

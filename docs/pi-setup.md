@@ -72,10 +72,13 @@ A new Pi needs these before `provision.sh` runs. Each is in place for the office
    client ID as `ghostWisprTailnetClientId` in its log; a pull request puts it in `pi.env`.
 4. The tailnet policy gives `tag:ghost-wispr` the Envoy hub's 4222 and 9020
    (theorem-labs/agent-infra#4761, `seed`'s `root` job). Ghost Wispr publishes its events to the
-   hub's listener, `envoy_hub_url` in `ghost-wispr.yaml`, over the tailnet with no credential;
-   until the policy applies, the events wait on the Pi, and the publisher's five-minute sweep sends
-   them once the hub takes them (README, "Envoy events").
+   hub's listener, `envoy_hub_url` in `ghost-wispr.yaml`, over the tailnet, with a broker token once
+   the Pi's `.env` names the secrets broker ("Give the recorder its broker") and with no credential
+   until then; until the policy applies, the events wait on the Pi, and the publisher's five-minute
+   sweep sends them once the hub takes them (README, "Envoy events").
 5. The latest Ghost Wispr release has `ghost-wispr-pi-deploy.tar.gz` and its `.sha256`.
+6. For the broker token, the broker lists the Pi's account and the tailnet policy gives
+   `tag:ghost-wispr` the broker's 443 ("Give the recorder its broker").
 
 The Pi's certificate is signed after the Pi makes its key ("Provision", steps 2 to 4).
 
@@ -168,6 +171,43 @@ reached the Pi (above).
   gcloud secrets versions access latest --secret="$PI_DISPATCH_TOKEN_SECRET" --project="$PI_GCP_PROJECT" |
     tr -d '\n' | shasum -a 256)
 ```
+
+## Give the recorder its broker
+
+Each call the recorder makes to the Envoy hub presents a broker token once its `.env` names the
+secrets broker: an event's publish, the meeting voice's session and the agent functions' registry
+reads (README, "Envoy events"). With no broker named, each of those calls reaches the hub with no
+credential, which lets a caller act as any session there.
+
+The recorder trades its own Google identity, the service account
+`ghost-wispr@theorem-agent-infra.iam.gserviceaccount.com` of its credential file, at the broker's
+token endpoint, under its Envoy session id, the session the voice registers. Two changes in
+agent-infra come first, in this order:
+
+1. The broker lists the account. `shared/boxaccounts` holds a `Fleet` entry for it with
+   `BrokerPrincipal: true` and `Service: "ghost-wispr"`, with no `Project` or `InstanceName` pin,
+   since a token minted through the workload identity pool carries no Compute Engine claims, and
+   with no `DispatchPerson` or `DispatchProject`, so its token names its service and no person. The
+   broker renders the entry into `BROKER_VM_SERVICES`. Until then the broker refuses every trade.
+2. The tailnet policy (`root/tailnetpolicy.go`) gives `tag:ghost-wispr` the broker's 443, as it
+   gives it the hub's 9020.
+
+Then, on the Pi as `ghost-wispr`, outside meetings:
+
+1. Add `GHOST_WISPR_ENVOY_BROKER_URL=<broker URL>` to `/opt/ghost-wispr/.env`: the broker's
+   address on the tailnet, the one the tailnet's machines trade at. No file of this repository
+   holds it.
+2. Restart `ghost-wispr.service`. The recorder reads the variable at its start.
+3. The process's journal must hold `envoy: the unit's calls to the Envoy hub present a broker
+   token`, with the session id. A trade the broker refuses is logged with the broker's error and
+   its reason, and no call goes to the hub without the token: an event stays pending for the next
+   sweep, and the voice session tries its open again.
+
+It is the one Envoy setting a line of `.env` gives. The nightly update keeps the line, as it keeps
+every line it does not own, and neither it, `provision.sh` nor the models step refuses it, as
+they refuse `GHOST_WISPR_ENVOY_ENABLED`, `GHOST_WISPR_ENVOY_HUB_URL` and
+`GHOST_WISPR_CONCIERGE_ENVOY_URL` ("Turn on the meeting voice", step 1). To stop presenting the
+token, remove the line and restart `ghost-wispr.service`.
 
 ## Flash the card
 
@@ -2156,6 +2196,8 @@ the unit.
    written `environment.d` line counts. `provision.sh` refuses the same way while the manager's
    environment sets one of them, before it changes anything. The models step and `provision.sh`
    name `GHOST_WISPR_CONFIG` first, with why; the nightly update names each variable it found.
+   `GHOST_WISPR_ENVOY_BROKER_URL` is not one of them: it overrides no setting of the config, and a
+   line of `.env` is where the Pi gets it ("Give the recorder its broker").
    The refresh at each start of the recorder (`update.sh secrets`) still writes the four lines of
    `.env`. While a config names a hub with Envoy off, the web page shows a notice
    under the warnings, and `/api/status` gives it in `notices`, never in `warnings`, which check 4

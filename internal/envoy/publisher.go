@@ -1,11 +1,13 @@
 package envoy
 
 // This file publishes Ghost Wispr's events (session_started, session_ended,
-// summary_ready) to Envoy through the hub's listener, POST /v1/messages/publish,
-// which takes a tailnet client's publish with no credential. NATS itself is no
-// way in: the hub's credential-free user may publish only reply inboxes and
-// agent stream frames (legion packages/envoy/infra/core/permissions.go,
-// SessionPermissions).
+// summary_ready) to Envoy through the hub's listener, POST /v1/messages/publish.
+// Its HTTP client presents the unit's broker token when the unit names a
+// broker (internal/brokertoken; cmd/ghost-wispr newEnvoyCredential), and no
+// credential otherwise, which the listener still takes from a tailnet client.
+// NATS itself is no way in: the hub's credential-free user may publish only
+// reply inboxes and agent stream frames (legion
+// packages/envoy/infra/core/permissions.go, SessionPermissions).
 //
 // Each publish carries the topic, source, summary and payload that this file
 // fixes for each event. It is the shape Envoy's Ghost Wispr webhook normalizer

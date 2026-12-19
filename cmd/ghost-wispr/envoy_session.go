@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/brokertoken"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 )
 
@@ -22,10 +23,12 @@ type envoySession interface {
 // envoy.OpenSession), and a failed open, or a failed read of the session's
 // state, is tried again after retryFirst (zero: envoyRetryFirst), then after
 // each wait doubled up to envoyRetryMax. Tests give a fake open and a shorter
-// first wait.
+// first wait. hub is the broker token the session's listener calls present
+// (newEnvoyCredential), traded under the session's own id; nil presents none.
 type envoyOpener struct {
 	open       func(ctx context.Context, listener *envoy.Listener, cfg *envoy.SessionConfig) (envoySession, error)
 	retryFirst time.Duration
+	hub        *brokertoken.Source
 }
 
 func (o envoyOpener) openSession(ctx context.Context, listener *envoy.Listener, cfg *envoy.SessionConfig) (envoySession, error) {
@@ -56,7 +59,7 @@ func startEnvoySession(ctx context.Context, url string, state envoy.EnvoyState, 
 		logger.Warn("envoy: no concierge.envoy_url; the voice cannot ask an issue's agent")
 		return func(context.Context) {}, nil
 	}
-	listener, err := envoy.NewListener(url, newEnvoyHTTP(logger))
+	listener, err := envoy.NewListener(url, newEnvoyHTTP(logger, opener.hub))
 	if err != nil {
 		return nil, fmt.Errorf("envoy: %w", err)
 	}

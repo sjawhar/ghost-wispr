@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/sjawhar/ghost-wispr/internal/brokertoken"
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
@@ -22,7 +23,11 @@ func newUnitAgents(cfg *config.Config, lifetime *envoyLifetime, logger *slog.Log
 	if cfg.Concierge.EnvoyURL == "" {
 		return nil
 	}
-	listener, err := envoy.NewListener(cfg.Concierge.EnvoyURL, newEnvoyHTTP(logger))
+	var hub *brokertoken.Source
+	if lifetime != nil {
+		hub = lifetime.opener.hub
+	}
+	listener, err := envoy.NewListener(cfg.Concierge.EnvoyURL, newEnvoyHTTP(logger, hub))
 	if err != nil {
 		logger.Warn("envoy: cannot configure agent functions", "error", err)
 	}

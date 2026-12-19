@@ -1,0 +1,442 @@
+// Package brokertoken gives the unit's calls to the Envoy hub a credential:
+// it trades the unit's Google ID token at Theorem's secrets broker for an
+// access token the hub's listener takes, and presents that token on each call
+// beside a DPoP proof (RFC 9449) of the key the token is bound to. A call with
+// no credential can act as any session at the hub; one with this token acts as
+// the session the trade names, and as no other.
+//
+// The trade is the one a machine's own client makes in legion
+// (packages/envoy/internal/cipherclient/brokerclient.go, Client.trade, and
+// packages/cipher-client/src/token-client.ts): an RFC 8693 token exchange at
+// the broker's POST /v1/oauth/token of a Google identity token
+// (urn:envoy:params:oauth:token-type:google-identity) that carries the unit's
+// service account in its email claim, under the session name, declining the
+// launcher credential, which only a caller that enrols a session key reads.
+// The broker accepts the account only while its BROKER_VM_SERVICES lists it.
+// The ID token's audience is the one the broker's public GET /v1/settings
+// answers (google_exchange_audience), as a machine's agent-secrets reads it,
+// so the unit needs the broker's URL and nothing else.
+package brokertoken
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/sjawhar/ghost-wispr/internal/providererr"
+)
+
+const (
+	// settingsPath is the broker's public settings, which name the audience
+	// of the Google ID token its exchange takes.
+	settingsPath = "/v1/settings"
+	// tokenPath is the broker's token endpoint, where every trade is posted.
+	tokenPath = "/v1/oauth/token"
+
+	grantTypeTokenExchange = "urn:ietf:params:oauth:grant-type:token-exchange"
+	// exchangeClientID is the client every trade names
+	// (legion oauthwire.ExchangeClientID).
+	exchangeClientID = "dispatch-token-exchange"
+	// subjectTokenTypeGoogle is the type a machine's Google identity token is
+	// traded under (legion oauthwire.SubjectTokenTypeGoogle).
+	subjectTokenTypeGoogle = "urn:envoy:params:oauth:token-type:google-identity"
+	// tokenNotActiveCode is the code the hub answers a 401 with when the
+	// broker ended the token before it lapsed (legion
+	// oauthwire.TokenNotActiveCode).
+	tokenNotActiveCode = "BROKER_TOKEN_NOT_ACTIVE"
+)
+
+// tokenRenewBefore is how long before its expiry a token is traded again. A
+// token that lives less than twice as long is renewed at half its life.
+const tokenRenewBefore = 5 * time.Minute
+
+// tokenExpiryMargin is how long before its expiry a token stops being
+// presented when its renewal has failed.
+const tokenExpiryMargin = 30 * time.Second
+
+// exchangeTimeout bounds one trade: the ID token's mint (Google's security
+// token service and IAM Credentials), the settings read and the broker's
+// answer, whatever the caller's deadline.
+var exchangeTimeout = 20 * time.Second
+
+// answerLimit bounds what is read of a broker's answer.
+const answerLimit = 1 << 20
+
+// Config configures a Source.
+type Config struct {
+	// BrokerURL is the secrets broker's base URL, such as
+	// https://broker.example.test.
+	BrokerURL string
+	// Session is the session name the token acts as. The broker holds a name
+	// for the first identity that trades under it, and the hub refuses a call
+	// that acts as any other session.
+	Session string
+	// Subject mints the unit's Google ID token for audience, with the
+	// service account's email claim, as googleauth.IDToken does with the
+	// unit's credential file.
+	Subject func(ctx context.Context, audience string) (string, error)
+	// Client asks the broker; nil means one with exchangeTimeout. It follows
+	// no redirect: a trade carries the ID token.
+	Client *http.Client
+	// Now is the clock; nil means time.Now.
+	Now func() time.Time
+}
+
+// Source holds the unit's broker token for one session name and the key it
+// is bound to, trades for it when there is none, and trades again before it
+// lapses. It never logs or reports a token. The key never leaves the process:
+// a restart makes a new one and trades again.
+type Source struct {
+	cfg    Config
+	broker *url.URL
+	key    *ecdsa.PrivateKey
+	jwk    map[string]string
+
+	mu       sync.Mutex
+	audience string
+	token    string
+	renewAt  time.Time
+	expireAt time.Time
+}
+
+// NewSource makes a Source with a fresh P-256 key. It asks the broker nothing
+// until the first Token.
+func NewSource(config *Config) (*Source, error) {
+	cfg := *config
+	broker, err := url.Parse(strings.TrimRight(strings.TrimSpace(cfg.BrokerURL), "/"))
+	if err != nil || (broker.Scheme != "https" && broker.Scheme != "http") || broker.Host == "" {
+		return nil, fmt.Errorf("broker token: the broker URL %q is not an http or https URL", cfg.BrokerURL)
+	}
+	if strings.TrimSpace(cfg.Session) == "" {
+		return nil, errors.New("broker token: no session name")
+	}
+	if cfg.Subject == nil {
+		return nil, errors.New("broker token: no subject token source")
+	}
+	if cfg.Client == nil {
+		cfg.Client = &http.Client{Timeout: exchangeTimeout}
+	}
+	client := *cfg.Client
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	cfg.Client = &client
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, fmt.Errorf("broker token: make the proof key: %w", err)
+	}
+	point, err := key.PublicKey.Bytes()
+	if err != nil {
+		return nil, fmt.Errorf("broker token: read the proof key: %w", err)
+	}
+	// An uncompressed P-256 point: 0x04, then x and y, 32 bytes each.
+	jwk := map[string]string{"kty": "EC", "crv": "P-256", "x": encode(point[1:33]), "y": encode(point[33:65])}
+	return &Source{cfg: cfg, broker: broker, key: key, jwk: jwk}, nil
+}
+
+// Session is the session name the token acts as.
+func (s *Source) Session() string { return s.cfg.Session }
+
+// Token returns a token that is good now, trading for a new one when the one
+// it holds is due for renewal. Concurrent callers share one trade. A renewal
+// that fails while the token it holds has more than tokenExpiryMargin left
+// hands that token out instead.
+func (s *Source) Token(ctx context.Context) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.cfg.Now()
+	if s.token != "" && now.Before(s.renewAt) {
+		return s.token, nil
+	}
+	token, expireAt, err := s.trade(ctx, now)
+	if err != nil {
+		if s.token != "" && now.Before(s.expireAt.Add(-tokenExpiryMargin)) {
+			return s.token, nil
+		}
+		return "", err
+	}
+	s.token, s.expireAt = token, expireAt
+	s.renewAt = expireAt.Add(-min(tokenRenewBefore, expireAt.Sub(now)/2))
+	return token, nil
+}
+
+// drop forgets token, when it is the one held, so the next call trades again.
+func (s *Source) drop(token string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.token == token {
+		s.token = ""
+	}
+}
+
+// tokenAnswer is the broker's answer to a trade, as far as this client reads
+// it, with the OAuth error of a refusal.
+type tokenAnswer struct {
+	AccessToken      string `json:"access_token"`
+	TokenType        string `json:"token_type"`
+	ExpiresIn        int64  `json:"expires_in"`
+	Error            string `json:"error"`
+	ErrorDescription string `json:"error_description"`
+}
+
+// trade is one RFC 8693 exchange: the unit's Google ID token for the broker's
+// audience, the session name and the declined launcher credential, with a
+// DPoP proof of the source's key.
+func (s *Source) trade(ctx context.Context, now time.Time) (string, time.Time, error) {
+	ctx, cancel := context.WithTimeout(ctx, exchangeTimeout)
+	defer cancel()
+	audience, err := s.exchangeAudience(ctx)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	subject, err := s.cfg.Subject(ctx, audience)
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("broker token: mint the Google ID token: %w", err)
+	}
+	form := url.Values{
+		"grant_type":          {grantTypeTokenExchange},
+		"client_id":           {exchangeClientID},
+		"subject_token":       {subject},
+		"subject_token_type":  {subjectTokenTypeGoogle},
+		"session":             {s.cfg.Session},
+		"launcher_credential": {"false"},
+	}
+	endpoint := s.broker.JoinPath(tokenPath)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), strings.NewReader(form.Encode()))
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("broker token: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	proof, err := s.proof(http.MethodPost, proofTarget(endpoint), "")
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	req.Header.Set("DPoP", proof)
+	resp, err := s.cfg.Client.Do(req)
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("broker token: trade at %s: %w", s.shown(), urlError(err))
+	}
+	defer func() { _ = resp.Body.Close() }()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, answerLimit))
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("broker token: read the answer of %s: %w", s.shown(), urlError(err))
+	}
+	var answer tokenAnswer
+	decodeErr := json.Unmarshal(data, &answer)
+	if resp.StatusCode != http.StatusOK {
+		return "", time.Time{}, fmt.Errorf("broker token: %s refused the trade under session %s: HTTP %d%s",
+			s.shown(), s.cfg.Session, resp.StatusCode, refusalText(answer, subject))
+	}
+	if decodeErr != nil {
+		return "", time.Time{}, fmt.Errorf("broker token: the answer of %s is not JSON", s.shown())
+	}
+	if answer.AccessToken == "" {
+		return "", time.Time{}, fmt.Errorf("broker token: the answer of %s has no access_token", s.shown())
+	}
+	// The hub takes the token under the DPoP scheme alone, beside a proof of
+	// the key the broker bound it to.
+	if !strings.EqualFold(answer.TokenType, "DPoP") {
+		return "", time.Time{}, fmt.Errorf("broker token: the answer of %s is not a DPoP token", s.shown())
+	}
+	if answer.ExpiresIn <= 0 {
+		return "", time.Time{}, fmt.Errorf("broker token: the answer of %s names no expiry", s.shown())
+	}
+	return answer.AccessToken, now.Add(time.Duration(answer.ExpiresIn) * time.Second), nil
+}
+
+// exchangeAudience is the audience the broker's exchange takes a machine's
+// Google identity token for, read once from its public settings.
+func (s *Source) exchangeAudience(ctx context.Context) (string, error) {
+	if s.audience != "" {
+		return s.audience, nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.broker.JoinPath(settingsPath).String(), http.NoBody)
+	if err != nil {
+		return "", fmt.Errorf("broker token: %w", err)
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := s.cfg.Client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("broker token: read the settings of %s: %w", s.shown(), urlError(err))
+	}
+	defer func() { _ = resp.Body.Close() }()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, answerLimit))
+	if err != nil {
+		return "", fmt.Errorf("broker token: read the settings of %s: %w", s.shown(), urlError(err))
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("broker token: %s answered its settings HTTP %d", s.shown(), resp.StatusCode)
+	}
+	var settings struct {
+		Audience string `json:"google_exchange_audience"`
+	}
+	if err := json.Unmarshal(data, &settings); err != nil {
+		return "", fmt.Errorf("broker token: the settings of %s are not JSON", s.shown())
+	}
+	if strings.TrimSpace(settings.Audience) == "" {
+		return "", fmt.Errorf("broker token: %s names no google_exchange_audience, so it trades no machine's Google identity", s.shown())
+	}
+	s.audience = settings.Audience
+	return s.audience, nil
+}
+
+// refusalText is the broker's OAuth error and its description, after a
+// colon, for an error the operator reads. The description is the broker's
+// own sentence about the identity or the session, such as an account it does
+// not list; one that holds the subject token is left out.
+func refusalText(answer tokenAnswer, subject string) string {
+	code := providererr.Token(answer.Error)
+	if code == "" {
+		return ""
+	}
+	description := strings.TrimSpace(answer.ErrorDescription)
+	if description == "" || strings.Contains(description, subject) || len(description) > 512 {
+		return ": " + code
+	}
+	return ": " + code + ": " + description
+}
+
+// shown is the broker's URL as an error may print it, without user info.
+func (s *Source) shown() string { return s.broker.Redacted() }
+
+// urlError is err without the URL a *url.Error names, which a caller's error
+// names already, as shown.
+func urlError(err error) error {
+	var failed *url.Error
+	if errors.As(err, &failed) {
+		return failed.Err
+	}
+	return err
+}
+
+// Transport returns a RoundTripper that presents the source's token on every
+// request it sends through base: `Authorization: DPoP <token>` and a DPoP
+// proof of the source's key that names the request's method, its URL without
+// query or fragment, and the token's hash (ath). A request whose trade fails
+// is not sent: it answers the trade's error, so no call goes out without the
+// token once a broker is configured. A 401 whose code is
+// BROKER_TOKEN_NOT_ACTIVE, the hub's answer to a token the broker ended, drops
+// that token, so the next request trades again.
+func (s *Source) Transport(base http.RoundTripper) http.RoundTripper {
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return &transport{source: s, base: base}
+}
+
+type transport struct {
+	source *Source
+	base   http.RoundTripper
+}
+
+func (t *transport) RoundTrip(r *http.Request) (*http.Response, error) {
+	presented, token, err := t.present(r)
+	if err != nil {
+		// A RoundTripper closes the body it is given, whether it sends the
+		// request or not.
+		if r.Body != nil {
+			_ = r.Body.Close()
+		}
+		return nil, err
+	}
+	resp, err := t.base.RoundTrip(presented)
+	if err == nil && resp.StatusCode == http.StatusUnauthorized && refusedAsNotActive(resp) {
+		t.source.drop(token)
+	}
+	return resp, err
+}
+
+// present is a copy of r that carries the source's token and a proof of its
+// key for r, and the token.
+func (t *transport) present(r *http.Request) (*http.Request, string, error) {
+	token, err := t.source.Token(r.Context())
+	if err != nil {
+		return nil, "", err
+	}
+	proof, err := t.source.proof(r.Method, proofTarget(r.URL), tokenHash(token))
+	if err != nil {
+		return nil, "", err
+	}
+	presented := r.Clone(r.Context())
+	presented.Header.Set("Authorization", "DPoP "+token)
+	presented.Header.Set("DPoP", proof)
+	return presented, token, nil
+}
+
+// refusedAsNotActive reports whether resp's body is a refusal whose code is
+// tokenNotActiveCode. It reads at most answerLimit of the body and puts what
+// it read back in front of the rest, so the caller reads all of it.
+func refusedAsNotActive(resp *http.Response) bool {
+	body := resp.Body
+	read, err := io.ReadAll(io.LimitReader(body, answerLimit))
+	resp.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(read), body), body}
+	var answer struct {
+		Code string `json:"code"`
+	}
+	return err == nil && json.Unmarshal(read, &answer) == nil && answer.Code == tokenNotActiveCode
+}
+
+// proofTarget is a DPoP proof's htu for target: no user info, query or
+// fragment (RFC 9449 Section 4.2).
+func proofTarget(target *url.URL) string {
+	htu := *target
+	htu.User, htu.RawQuery, htu.ForceQuery, htu.Fragment, htu.RawFragment = nil, "", false, "", ""
+	return htu.String()
+}
+
+// tokenHash is a proof's ath for token: the base64url SHA-256 of its value.
+func tokenHash(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return encode(sum[:])
+}
+
+// proof is one DPoP proof of the source's key (typ dpop+jwt, ES256, the
+// public key embedded) naming a fresh jti, htm, htu and the time, and ath
+// when it is not empty.
+func (s *Source) proof(method, htu, ath string) (string, error) {
+	header, err := json.Marshal(map[string]any{"typ": "dpop+jwt", "alg": "ES256", "jwk": s.jwk})
+	if err != nil {
+		return "", fmt.Errorf("broker token: encode the proof header: %w", err)
+	}
+	claims := map[string]any{"jti": uuid.NewString(), "htm": strings.ToUpper(method), "htu": htu, "iat": s.cfg.Now().Unix()}
+	if ath != "" {
+		claims["ath"] = ath
+	}
+	payload, err := json.Marshal(claims)
+	if err != nil {
+		return "", fmt.Errorf("broker token: encode the proof: %w", err)
+	}
+	signed := encode(header) + "." + encode(payload)
+	digest := sha256.Sum256([]byte(signed))
+	r, sig, err := ecdsa.Sign(rand.Reader, s.key, digest[:])
+	if err != nil {
+		return "", fmt.Errorf("broker token: sign the proof: %w", err)
+	}
+	// JWS ES256 is r and s, each 32 bytes big-endian (RFC 7518 Section 3.4).
+	raw := make([]byte, 64)
+	r.FillBytes(raw[:32])
+	sig.FillBytes(raw[32:])
+	return signed + "." + encode(raw), nil
+}
+
+func encode(data []byte) string { return base64.RawURLEncoding.EncodeToString(data) }
