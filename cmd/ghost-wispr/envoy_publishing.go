@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -21,13 +22,15 @@ const envoyWarningKey = "envoy"
 
 // envoyPublishing owns the Envoy publisher the settings choose. Each settings
 // change builds a new one, or none, and hands it to the session manager. A
-// publish reaches the hub's listener over the tailnet with no credential, so
-// nothing is read before the first event; an event the hub does not take
-// stays pending, and each sweep sends it again.
+// publish reaches the hub's listener with the unit's broker token when
+// hubClient presents one (newEnvoyCredential, envoyPublishHTTP), and with no
+// credential when hubClient is nil; an event the hub does not take stays
+// pending, and each sweep sends it again.
 type envoyPublishing struct {
-	store    *storage.SQLiteStore
-	manager  *session.Manager
-	warnings *warningsRegistry
+	store     *storage.SQLiteStore
+	manager   *session.Manager
+	warnings  *warningsRegistry
+	hubClient *http.Client
 
 	current atomic.Pointer[envoy.Publisher]
 }
@@ -70,7 +73,7 @@ func (e *envoyPublishing) configure(ctx context.Context, cfg *config.Config, log
 		e.set(nil)
 		return
 	}
-	pub, err := envoy.NewPublisher(cfg.EnvoyHubURL, e.store, envoy.WithLogger(logger), envoy.WithPublicURL(cfg.PublicURL))
+	pub, err := envoy.NewPublisher(cfg.EnvoyHubURL, e.store, envoy.WithLogger(logger), envoy.WithPublicURL(cfg.PublicURL), envoy.WithHTTPClient(e.hubClient))
 	if err != nil {
 		e.warnings.Set(envoyWarningKey, fmt.Sprintf("Envoy events are not sent: %v", err))
 		e.set(nil)

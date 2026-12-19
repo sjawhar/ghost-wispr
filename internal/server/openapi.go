@@ -1690,9 +1690,10 @@ func OpenAPISpec() map[string]any {
 			"envoyEvent": map[string]any{
 				"post": map[string]any{
 					"summary":     "Session event published to the Envoy hub",
-					"description": "With envoy_enabled, Ghost Wispr publishes session_started, session_ended and summary_ready to the Envoy hub's listener at envoy_hub_url, POST /v1/messages/publish, over the tailnet with no credential. Envoy stores each under notifications.ghostwispr.<session>.{session.started,session.ended,summary.ready}. No event carries a session's title, summary or transcript: Envoy keeps every event for 72 hours and no deletion can recall it. An event says which session it is, when it ran, and where to read its current text: session_url on this unit, and the session's Drive folder. Every send of one event carries the same idempotency_key, so Envoy stores and delivers a resend once.",
-					// The publish carries no credential: the hub's listener takes it over the tailnet.
-					"security": []map[string][]string{},
+					"description": "With envoy_enabled, Ghost Wispr publishes session_started, session_ended and summary_ready to the Envoy hub's listener at envoy_hub_url, POST /v1/messages/publish, over the tailnet: with the unit's broker token (brokerToken) when GHOST_WISPR_ENVOY_BROKER_URL names the secrets broker, and with no credential otherwise. Envoy stores each under notifications.ghostwispr.<session>.{session.started,session.ended,summary.ready}. No event carries a session's title, summary or transcript: Envoy keeps every event for 72 hours and no deletion can recall it. An event says which session it is, when it ran, and where to read its current text: session_url on this unit, and the session's Drive folder. Every send of one event carries the same idempotency_key, so Envoy stores and delivers a resend once.",
+					// The publish presents the broker token, or no credential on a unit
+					// that names no broker; never the API's own schemes.
+					"security": []map[string][]string{{"brokerToken": {}}, {}},
 					"requestBody": map[string]any{
 						"required": true,
 						"content": map[string]any{
@@ -1729,6 +1730,11 @@ func OpenAPISpec() map[string]any {
 					"type":        "http",
 					"scheme":      "basic",
 					"description": "HTTP Basic Authentication with username 'ghost-wispr' and token from GHOST_WISPR_AUTH_TOKEN environment variable, only on a unit that sets it; it applies before the authorization table, and the office Pi sets none",
+				},
+				"brokerToken": map[string]any{
+					"type":        "http",
+					"scheme":      "DPoP",
+					"description": "What the unit presents to the Envoy hub, not what this API takes: the secrets broker's access token, traded for the unit's Google identity under its Envoy session id, as Authorization: DPoP <token> beside a DPoP proof (RFC 9449) of the key it is bound to, when GHOST_WISPR_ENVOY_BROKER_URL names the broker",
 				},
 			},
 		},

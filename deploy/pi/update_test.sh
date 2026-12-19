@@ -1473,10 +1473,11 @@ begin env-lines
 # env_kept_lines, pi-lib.sh's .env filter, keeps every line of a deployed .env in order, comments
 # included, but the four lines update.sh owns (C3) and the variables Ghost Wispr no longer reads,
 # each of which would warn at every start. It keeps the role overrides that share words with removed
-# ones, and the operator's Jabra button line (docs/pi-setup.md).
+# ones, the operator's Jabra button line and the broker's line (docs/pi-setup.md).
 kept_lines=('# an operator note' GHOST_WISPR_JABRA_MUTE_BUTTON=true GHOST_WISPR_TTS_VOICE=Kore
   GHOST_WISPR_TTS_MODEL=vertex/tts-1 GHOST_WISPR_EMBEDDING_MODEL=vertex/embed-1
-  GHOST_WISPR_BATCH_TRANSCRIPTION_MODEL=deepgram/nova-3 GHOST_WISPR_VOICE_ENGINE=tts)
+  GHOST_WISPR_BATCH_TRANSCRIPTION_MODEL=deepgram/nova-3 GHOST_WISPR_VOICE_ENGINE=tts
+  GHOST_WISPR_ENVOY_BROKER_URL=https://broker.example.test)
 owned_lines=(GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false
   GHOST_WISPR_DEEPGRAM_API_KEY=test-key GHOST_WISPR_DISPATCH_TOKEN=test-token)
 for ((i = 0; i < ${#removed_variables[@]} || i < ${#kept_lines[@]}; i++)); do
@@ -1490,6 +1491,14 @@ diff <(printf '%s\n' "${kept_lines[@]}") "$work_dir/kept.env" >&2 \
 if lib env_kept_lines "$work_dir/missing.env" >/dev/null 2>&1; then
   fail 'env_kept_lines succeeded without a deployed .env'
 fi
+# The broker's line is the one Envoy setting a line of .env gives ("Give the recorder its broker"):
+# no override check names it. The control: the same check names a hub line.
+printf '%s\n' GHOST_WISPR_ENVOY_BROKER_URL=https://broker.example.test >"$work_dir/broker.env"
+broker_overrides=$(lib config_override_names "$work_dir/broker.env") || fail 'config_override_names refused an .env with the broker line'
+[[ -z $broker_overrides ]] || fail "config_override_names named the broker line as an override: $broker_overrides"
+printf '%s\n' GHOST_WISPR_ENVOY_HUB_URL=http://hub.example.test:9020 >"$work_dir/hub.env"
+[[ $(lib config_override_names "$work_dir/hub.env") == GHOST_WISPR_ENVOY_HUB_URL ]] \
+  || fail 'control: config_override_names did not name a hub line'
 # A line counts as systemd's EnvironmentFile= parser reads it (src/basic/env-file.c), which the
 # recorder's environment comes from: past leading spaces and tabs, with spaces or tabs before the =,
 # and after a carriage return, which ends a line as a line feed does. systemd keeps a variable's

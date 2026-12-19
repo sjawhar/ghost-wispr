@@ -104,6 +104,53 @@ func TestEnvoyEnabledWarnings(t *testing.T) {
 	})
 }
 
+// TestTheBrokerURLComesFromTheEnvironmentAlone fails if
+// GHOST_WISPR_ENVOY_BROKER_URL does not set the broker the unit's Envoy calls
+// trade at, trimmed; if a config file can set it, which a settings save could
+// then write; or if a URL that is not https (or http to a loopback host), or
+// that carries user info or a query, gives no warning, is dropped (which would
+// send the hub's calls with no credential), or is quoted in its warning.
+func TestTheBrokerURLComesFromTheEnvironmentAlone(t *testing.T) {
+	clearEnv(t)
+	t.Setenv(EnvPrefix+"ENVOY_BROKER_URL", " https://broker.example.test ")
+	cfg, warnings, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.EnvoyBrokerURL != "https://broker.example.test" {
+		t.Fatalf("broker URL = %q, want the environment's, trimmed", cfg.EnvoyBrokerURL)
+	}
+	if text := strings.Join(warnings, "\n"); strings.Contains(text, "BROKER") {
+		t.Fatalf("warnings = %q, want none for a good broker URL", warnings)
+	}
+
+	clearEnv(t)
+	cfg, _, err = Load(writeConfig(t, "envoy_broker_url: https://broker.example.test\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.EnvoyBrokerURL != "" {
+		t.Fatalf("broker URL = %q from a config file, want none: only the environment sets it", cfg.EnvoyBrokerURL)
+	}
+
+	for _, bad := range []string{"broker.example.test", "nats://broker.example.test:4222", "https://", "http://broker.example.test",
+		"https://user:pass@broker.example.test", "https://broker.example.test/?a=b"} {
+		clearEnv(t)
+		t.Setenv(EnvPrefix+"ENVOY_BROKER_URL", bad)
+		cfg, warnings, err := Load("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := strings.Join(warnings, "\n")
+		if cfg.EnvoyBrokerURL != bad || !strings.Contains(text, "Invalid "+EnvPrefix+"ENVOY_BROKER_URL") {
+			t.Errorf("%q: broker URL = %q, warnings %q; want it kept, so no call goes out, with a warning", bad, cfg.EnvoyBrokerURL, warnings)
+		}
+		if strings.Contains(text, "user:pass") || strings.Contains(text, "?a=b") {
+			t.Errorf("%q: warnings %q quote the URL", bad, warnings)
+		}
+	}
+}
+
 // TestRemovedEnvoyKeysWarn fails if a setting of an Envoy path Ghost Wispr no
 // longer has is taken silently: a unit configured for NATS or the webhook
 // would send nothing and say nothing.

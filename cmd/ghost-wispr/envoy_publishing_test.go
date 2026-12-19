@@ -118,8 +118,9 @@ func envoyConfig(hubURL string) *config.Config {
 }
 
 // TestEnvoyEventsReachTheHubWithNoCredential fails if a recorder configured
-// with envoy_hub_url does not publish its events there, or sends any
-// credential: the hub takes a tailnet client's publish with none.
+// with envoy_hub_url and no broker (GHOST_WISPR_ENVOY_BROKER_URL) does not
+// publish its events there, or sends any credential, which it holds none of.
+// TestTheUnitsHubCallsPresentItsBrokerToken holds the publish with a broker.
 func TestEnvoyEventsReachTheHubWithNoCredential(t *testing.T) {
 	runParallel(t)
 	hub := newEnvoyHub(t)

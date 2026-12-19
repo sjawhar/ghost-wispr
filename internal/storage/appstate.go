@@ -30,3 +30,18 @@ func (s *SQLiteStore) SetAppState(key, value string) error {
 	}
 	return nil
 }
+
+// SwapAppState stores value under key when the key is unset or holds old, and
+// returns the value the key holds afterwards: one statement, so two callers
+// that read the same unset or old value get the same value back.
+func (s *SQLiteStore) SwapAppState(key, old, value string) (string, error) {
+	var stored string
+	if err := s.db.QueryRow(`
+		INSERT INTO app_state(key, value) VALUES(?1, ?2)
+		ON CONFLICT(key) DO UPDATE SET value = CASE WHEN app_state.value = ?3 THEN excluded.value ELSE app_state.value END
+		RETURNING value
+	`, key, value, old).Scan(&stored); err != nil {
+		return "", fmt.Errorf("swap app state %q: %w", key, err)
+	}
+	return stored, nil
+}

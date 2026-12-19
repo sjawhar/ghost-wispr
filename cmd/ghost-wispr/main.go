@@ -1298,7 +1298,10 @@ func main() {
 
 	server.SetVersionInfo(server.VersionInfo{Version: Version, Commit: Commit, BuildTime: BuildTime})
 	drive := &driveSync{}
-	envoyEvents := &envoyPublishing{store: store, manager: manager, warnings: warningRegistry}
+	// The broker token of every call the unit makes to the Envoy hub: its
+	// events' and its voice session's.
+	envoyCredential := newEnvoyCredential(&cfg, store, appLogger)
+	envoyEvents := &envoyPublishing{store: store, manager: manager, warnings: warningRegistry, hubClient: envoyPublishHTTP(envoyCredential)}
 	publishSummaryReady := envoyEvents.publishSummaryReady
 	submitSummaryBatch := newSummaryBatchSubmitter(store, hub, summaries, cfgStore)
 	pollSummaryBatch := newSummaryBatchPoller(store, hub, summaries, cfgStore, publishSummaryReady)
@@ -1959,6 +1962,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		wireJoinedRoutes(controlHooks, roster)
 		voiceEnvoy = &envoyLifetime{
 			ctx: ctx, url: cfg.Concierge.EnvoyURL, store: store, logger: appLogger, roster: roster,
+			opener: envoyOpener{hub: envoyCredential},
 		}
 		voiceEnvoy.deliver = func(ctx context.Context, message *envoy.Message) error {
 			if handled, err := roster.Deliver(ctx, message); handled {

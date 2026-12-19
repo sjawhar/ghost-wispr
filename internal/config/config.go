@@ -13,6 +13,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/sjawhar/ghost-wispr/internal/brokertoken"
 	"github.com/sjawhar/ghost-wispr/internal/call"
 	"github.com/sjawhar/ghost-wispr/internal/logging"
 
@@ -357,6 +358,14 @@ type Config struct {
 	Concierge                     Concierge           `yaml:"concierge"`
 	Auth                          Auth                `yaml:"auth"`
 	Call                          Call                `yaml:"call"`
+
+	// EnvoyBrokerURL is the secrets broker the unit trades its Google identity
+	// at for the token each of its calls to the Envoy hub presents
+	// (internal/brokertoken). It has no YAML key: only the unit's environment
+	// sets it, GHOST_WISPR_ENVOY_BROKER_URL, which the office Pi's .env holds
+	// (docs/pi-setup.md, "Give the recorder its broker"). Empty, those calls
+	// carry no credential.
+	EnvoyBrokerURL string `yaml:"-"`
 
 	// Secrets — env vars only, never serialized to YAML.
 	// ProviderKeys are the keys of the api_key providers, by the variable
@@ -731,6 +740,7 @@ func applyEnvOverrides(cfg *Config) []string {
 	if v := os.Getenv(EnvPrefix + "ENVOY_HUB_URL"); v != "" {
 		cfg.EnvoyHubURL = strings.TrimSpace(v)
 	}
+	cfg.EnvoyBrokerURL = strings.TrimSpace(os.Getenv(EnvPrefix + "ENVOY_BROKER_URL"))
 	if v := os.Getenv(EnvPrefix + "PUBLIC_URL"); v != "" {
 		cfg.PublicURL = strings.TrimSpace(v)
 	}
@@ -929,6 +939,14 @@ func validate(cfg *Config) []string {
 			warnings = append(warnings, "Envoy enabled but its hub is not configured — set envoy_hub_url ("+EnvPrefix+"ENVOY_HUB_URL) to the hub listener's URL, or disable Envoy publishing.")
 		case err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Host == "":
 			warnings = append(warnings, fmt.Sprintf("Invalid envoy_hub_url %q — it must be the absolute URL of the hub's listener, http or https, such as http://hub.example.ts.net:9020; Envoy events are not sent.", cfg.EnvoyHubURL))
+		}
+	}
+	if cfg.EnvoyBrokerURL != "" {
+		// The URL stays set: a broker named and unusable fails every call to
+		// the hub (cmd/ghost-wispr newEnvoyCredential) rather than sending it
+		// with no credential.
+		if _, err := brokertoken.CheckBrokerURL(cfg.EnvoyBrokerURL); err != nil {
+			warnings = append(warnings, fmt.Sprintf("Invalid %sENVOY_BROKER_URL: %v. It must be the secrets broker's https URL; until it is, no call goes to the Envoy hub.", EnvPrefix, err))
 		}
 	}
 	if publicURL := strings.TrimSpace(cfg.PublicURL); publicURL != "" {

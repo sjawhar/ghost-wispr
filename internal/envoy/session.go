@@ -5,10 +5,12 @@ package envoy
 // one, as every agent session's plugin does: it subscribes on NATS to its
 // relay subject, registers with the listener for consumer delivery, and
 // registers again every minute. Each relay frame is answered on its reply
-// subject (received, then done or nak). The listener's HTTP API and NATS need
-// no credential, only reach. The shapes follow the listener's wire package
-// (sjawhar/legion packages/envoy/listenerwire) and the TypeScript client's
-// consumer delivery (packages/envoy-client/src/consumer-delivery.ts).
+// subject (received, then done or nak). The listener's HTTP API takes
+// the unit's broker token when the unit names a broker (cmd/ghost-wispr
+// newEnvoyCredential), traded under this session's id, and no credential
+// otherwise; NATS needs none, only reach. The shapes follow the listener's wire
+// package (sjawhar/legion packages/envoy/listenerwire) and the TypeScript
+// client's consumer delivery (packages/envoy-client/src/consumer-delivery.ts).
 
 import (
 	"bytes"

@@ -18,7 +18,7 @@ import (
 // whose session registers every 60 s, keeps a pooled connection past the
 // hub's idle limit, as Go's default transport does (dispatch://INFRA-6965).
 func TestTheEnvoyClientUsesTheHubTransport(t *testing.T) {
-	calls, ok := newEnvoyHTTP(slog.Default()).Transport.(timedCalls)
+	calls, ok := newEnvoyHTTP(slog.Default(), nil).Transport.(timedCalls)
 	if !ok {
 		t.Fatal("the Envoy client's calls are not timed")
 	}
