@@ -834,6 +834,7 @@ func TestCallersWithNoTokenShareOneTradeAndOneMayLeave(t *testing.T) {
 			stayed <- answer{token, err}
 		}()
 	}
+	waitFor(t, "all three callers to wait for the one trade", func() bool { return waiters(source) == 3 })
 	leave()
 	select {
 	case err := <-left:
@@ -922,5 +923,68 @@ func TestARefusalPrintsNoTokenAndNoUnknownCode(t *testing.T) {
 				t.Fatalf("Token = %v, want an error ending %q with no planted token", err, tc.want)
 			}
 		})
+	}
+}
+
+// waiters is the number of callers that waited for source's trade in flight,
+// or 0 when none is.
+func waiters(source *Source) int {
+	source.mu.Lock()
+	defer source.mu.Unlock()
+	if source.flight == nil {
+		return 0
+	}
+	return source.flight.waiters
+}
+
+// TestNoIssuedTokenReachesAnAnswerAnErrorOrALog fails if the token the source
+// presents reaches the caller in the body of a hub's refusal that repeats it,
+// or reaches an error or a log line from a broker's refusal that repeats it,
+// also after the refusal dropped it. The hub's answer stays whole otherwise.
+func TestNoIssuedTokenReachesAnAnswerAnErrorOrALog(t *testing.T) {
+	broker := newStubBroker(t, "tok-opaque-1")
+	broker.with(func(b *stubBroker) { b.expires = 600 })
+	hub := newStubHub(t)
+	hub.answerWith(func(r *http.Request) (int, string) {
+		return http.StatusForbidden, `{"error":"token tok-opaque-1 may not","reason":"tok-opaque-1"}`
+	})
+	var logs lockedBuffer
+	clk := &clock{now: time.Now()}
+	source, err := NewSource(&Config{BrokerURL: broker.URL, Session: testSessionName, Subject: (&subjects{}).mint, Now: clk.Now,
+		Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Transport: source.Transport(nil)}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, hub.URL+"/v1/sessions", http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if want := `{"error":"token (withheld) may not","reason":"(withheld)"}`; string(body) != want {
+		t.Fatalf("the hub's refusal reached the caller as %q, want %q", body, want)
+	}
+	if got := len(hub.received()); got != 1 || hub.received()[0].header.Get("Authorization") != "DPoP tok-opaque-1" {
+		t.Fatal("control: the call did not present tok-opaque-1")
+	}
+
+	broker.with(func(b *stubBroker) {
+		b.refusal, b.status = `{"error":"invalid_grant","error_description":"tok-opaque-1 has ended"}`, http.StatusBadRequest
+	})
+	clk.advance(301 * time.Second)
+	_, _ = source.Token(context.Background()) // the held token, and its renewal behind
+	waitFor(t, "the refused renewal", func() bool { return len(broker.traded()) == 2 && idle(source) })
+	_, err = source.Token(context.Background()) // the token is dropped: this trade is refused too
+	if err == nil || !strings.HasSuffix(err.Error(), "HTTP 400: invalid_grant") {
+		t.Fatalf("Token after the refusal = %v, want invalid_grant with its description withheld", err)
+	}
+	waitFor(t, "both refusals' log lines", func() bool { return strings.Count(logs.String(), "the broker token trade failed") == 2 })
+	if text := logs.String(); strings.Contains(text, "tok-opaque-1") {
+		t.Errorf("the log %q holds the token", text)
 	}
 }

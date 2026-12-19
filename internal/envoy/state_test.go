@@ -45,34 +45,54 @@ func TestLoadStateKeepsIDAndResumeAcrossStarts(t *testing.T) {
 	}
 }
 
-// racingState is an AppState that answers every read as the key unset, as two
-// callers that read before either wrote both see it, and whose InitAppState
-// answers the value another caller stored first.
+// racingState is an AppState whose every read answers what read holds, as two
+// callers that read before either wrote both see it, and whose SwapAppState
+// answers the value another caller stored first, after checking it was asked
+// to replace exactly what was read.
 type racingState struct {
+	t      *testing.T
+	read   *string // nil: the key is unset
 	winner string
 	set    []string
 }
 
-func (s *racingState) GetAppState(string) (string, bool, error) { return "", false, nil }
+func (s *racingState) GetAppState(string) (string, bool, error) {
+	if s.read == nil {
+		return "", false, nil
+	}
+	return *s.read, true, nil
+}
 func (s *racingState) SetAppState(_, value string) error {
 	s.set = append(s.set, value)
 	return nil
 }
-func (s *racingState) InitAppState(string, string) (string, error) { return s.winner, nil }
+func (s *racingState) SwapAppState(_, old, _ string) (string, error) {
+	want := ""
+	if s.read != nil {
+		want = *s.read
+	}
+	if old != want {
+		s.t.Errorf("SwapAppState replaces %q, want what was read, %q", old, want)
+	}
+	return s.winner, nil
+}
 
 // TestTwoLoadsThatBothFoundNoSessionIDGetTheStoredOne fails if a load that
-// found no session id keeps an id of its own instead of the one another load
-// stored first: the voice would register under one id while the broker token
-// acts as the other, and the hub refuses that.
+// found no session id, or an invalid one, keeps an id of its own instead of
+// the one another load stored first: the voice would register under one id
+// while the broker token acts as the other, and the hub refuses that.
 func TestTwoLoadsThatBothFoundNoSessionIDGetTheStoredOne(t *testing.T) {
 	const winner = "6f9619ff-8b86-4d01-b42d-00cf4fc964ff"
-	state := &racingState{winner: winner}
-	id, err := LoadSessionID(state)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if id != winner || len(state.set) != 0 {
-		t.Fatalf("LoadSessionID = %q after setting %q, want the stored %q and no overwrite", id, state.set, winner)
+	invalid := "not a session id"
+	for name, read := range map[string]*string{"unset": nil, "invalid": &invalid} {
+		state := &racingState{t: t, read: read, winner: winner}
+		id, err := LoadSessionID(state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if id != winner || len(state.set) != 0 {
+			t.Fatalf("%s: LoadSessionID = %q after setting %q, want the stored %q and no overwrite", name, id, state.set, winner)
+		}
 	}
 
 	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "unit.db"))

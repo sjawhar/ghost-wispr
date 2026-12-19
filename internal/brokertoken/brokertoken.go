@@ -75,10 +75,11 @@ const tokenExpiryMargin = 30 * time.Second
 // while the token held is still presented.
 const renewalBackoff = 30 * time.Second
 
-// exchangeTimeout bounds one trade: the session name's read, the settings
-// read, the ID token's mint (Google's security token service and IAM
-// Credentials) and the broker's answer. A trade runs on its own context, so a
-// caller that stops waiting leaves it to finish for the next caller.
+// exchangeTimeout bounds one trade's calls: the settings read, the ID token's
+// mint (Google's security token service and IAM Credentials) and the
+// broker's answer. The session name's read before them is the store's, which
+// takes no context. A trade runs on its own context, so a caller that stops
+// waiting leaves it to finish for the next caller.
 const exchangeTimeout = 20 * time.Second
 
 // answerLimit bounds what is read of a broker's answer.
@@ -127,6 +128,7 @@ type Source struct {
 	margin   time.Duration // the token stops being presented this long before expireAt
 	retryAt  time.Time     // no renewal starts before it, after one failed
 	flight   *flight       // the trade in flight, or nil
+	issued   string        // the last token a trade answered, held or dropped: no text prints it
 }
 
 // Refusing is a Source whose every Token answers err, so its Transport sends
@@ -136,9 +138,10 @@ func Refusing(err error) *Source { return &Source{refused: err} }
 
 // flight is one trade, which every caller with no live token waits for.
 type flight struct {
-	done  chan struct{}
-	token string
-	err   error
+	done    chan struct{}
+	token   string
+	err     error
+	waiters int // the callers that waited for it, counted under Source.mu
 }
 
 // CheckBrokerURL parses raw as a broker's base URL: https, or http to a
@@ -234,6 +237,7 @@ func (s *Source) Token(ctx context.Context) (string, error) {
 	if f == nil {
 		f = s.start()
 	}
+	f.waiters++
 	s.mu.Unlock()
 	select {
 	case <-f.done:
@@ -247,21 +251,22 @@ func (s *Source) Token(ctx context.Context) (string, error) {
 func (s *Source) start() *flight {
 	f := &flight{done: make(chan struct{})}
 	s.flight = f
-	go s.run(f)
+	go s.run(f, s.issued)
 	return f
 }
 
-// run makes f's trade and keeps what it answers.
-func (s *Source) run(f *flight) {
+// run makes f's trade and keeps what it answers. issued is the last token
+// this source got, which no text of the trade may print.
+func (s *Source) run(f *flight, issued string) {
 	ctx, cancel := context.WithTimeout(context.Background(), exchangeTimeout)
 	defer cancel()
-	token, lifetime, session, err := s.trade(ctx)
+	token, lifetime, session, err := s.trade(ctx, issued)
 	var refused *refusal
 	s.mu.Lock()
 	now := s.cfg.Now()
 	switch {
 	case err == nil:
-		s.token, s.expireAt = token, now.Add(lifetime)
+		s.token, s.issued, s.expireAt = token, token, now.Add(lifetime)
 		s.renewAt = s.expireAt.Add(-min(tokenRenewBefore, lifetime/2))
 		s.margin = min(tokenExpiryMargin, lifetime/2)
 		s.retryAt = time.Time{}
@@ -325,8 +330,8 @@ type tokenAnswer struct {
 // trade is one RFC 8693 exchange: the unit's Google ID token for the broker's
 // audience, under the session name, declining the launcher credential, with a
 // DPoP proof of the source's key. It answers the token, its lifetime and the
-// session it acts as.
-func (s *Source) trade(ctx context.Context) (token string, lifetime time.Duration, session string, err error) {
+// session it acts as. No text it answers holds the ID token or issued.
+func (s *Source) trade(ctx context.Context, issued string) (token string, lifetime time.Duration, session string, err error) {
 	session, err = s.cfg.Session()
 	if err != nil {
 		return "", 0, "", fmt.Errorf("broker token: read the session name: %w", err)
@@ -364,7 +369,7 @@ func (s *Source) trade(ctx context.Context) (token string, lifetime time.Duratio
 	req.Header.Set("DPoP", proof)
 	resp, err := s.cfg.Client.Do(req)
 	if err != nil {
-		return "", 0, session, fmt.Errorf("broker token: trade at %s: %s", s.shown(), withheld(urlError(err).Error(), subject))
+		return "", 0, session, fmt.Errorf("broker token: trade at %s: %s", s.shown(), withheld(urlError(err).Error(), subject, issued))
 	}
 	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, answerLimit))
@@ -375,7 +380,7 @@ func (s *Source) trade(ctx context.Context) (token string, lifetime time.Duratio
 	decodeErr := json.Unmarshal(data, &answer)
 	if resp.StatusCode != http.StatusOK {
 		text := fmt.Sprintf("broker token: %s refused the trade under session %s: HTTP %d%s",
-			s.shown(), session, resp.StatusCode, refusalText(answer, subject))
+			s.shown(), session, resp.StatusCode, refusalText(answer, subject, issued))
 		if finalRefusal(resp.StatusCode, answer.Error) {
 			return "", 0, session, &refusal{text: text}
 		}
@@ -451,9 +456,9 @@ var jwtPattern = regexp.MustCompile(`eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+`)
 // refusalText is the broker's OAuth error and its description, after a
 // colon, for an error the operator reads. The description is the broker's
 // own sentence about the identity or the session, such as an account it does
-// not list, as one printable line; one that holds the subject token or any
-// other JSON Web Token is left out.
-func refusalText(answer tokenAnswer, subject string) string {
+// not list, as one printable line; one that holds one of secrets (the ID
+// token, the last token issued) or any JSON Web Token is left out.
+func refusalText(answer tokenAnswer, secrets ...string) string {
 	code := strings.TrimSpace(answer.Error)
 	if code == "" {
 		return ""
@@ -467,16 +472,22 @@ func refusalText(answer tokenAnswer, subject string) string {
 		}
 		return ' '
 	}, answer.ErrorDescription)), " ")
-	if description == "" || len(description) > 512 || withheld(description, subject) != description {
+	if description == "" || len(description) > 512 || withheld(description, secrets...) != description {
 		return ": " + code
 	}
 	return ": " + code + ": " + description
 }
 
-// withheld is text, or "(withheld)" where it holds the subject token or any
-// other JSON Web Token: a broker, or a redirect's Location, can repeat one.
-func withheld(text, subject string) string {
-	if strings.Contains(text, subject) || jwtPattern.MatchString(text) {
+// withheld is text, or "(withheld)" where it holds one of secrets or any JSON
+// Web Token: a broker, or a redirect's Location, can repeat one. An empty
+// secret is none.
+func withheld(text string, secrets ...string) string {
+	for _, secret := range secrets {
+		if secret != "" && strings.Contains(text, secret) {
+			return "(withheld)"
+		}
+	}
+	if jwtPattern.MatchString(text) {
 		return "(withheld)"
 	}
 	return text
@@ -500,9 +511,11 @@ func urlError(err error) error {
 // proof of the source's key that names the request's method, its URL without
 // query or fragment, and the token's hash (ath). A request whose trade fails
 // is not sent: it answers the trade's error, so no call goes out without the
-// token once a broker is configured. A 401 whose code is
-// BROKER_TOKEN_NOT_ACTIVE, the hub's answer to a token the broker ended, drops
-// that token, so the next request trades again.
+// token once a broker is configured. An answer that is no success has each
+// copy of the token in its body replaced by "(withheld)", since its error
+// text reaches the unit's log. A 401 whose code is BROKER_TOKEN_NOT_ACTIVE,
+// the hub's answer to a token the broker ended, drops that token, so the next
+// request trades again.
 func (s *Source) Transport(base http.RoundTripper) http.RoundTripper {
 	if base == nil {
 		base = http.DefaultTransport
@@ -526,10 +539,13 @@ func (t *transport) RoundTrip(r *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	resp, err := t.base.RoundTrip(presented)
-	if err == nil && resp.StatusCode == http.StatusUnauthorized && refusedAsNotActive(resp) {
+	if err != nil || resp.StatusCode/100 == 2 {
+		return resp, err
+	}
+	if code := scrubbed(resp, token); resp.StatusCode == http.StatusUnauthorized && code == tokenNotActiveCode {
 		t.source.drop(token)
 	}
-	return resp, err
+	return resp, nil
 }
 
 // present is a copy of r that carries the source's token and a proof of its
@@ -549,12 +565,18 @@ func (t *transport) present(r *http.Request) (*http.Request, string, error) {
 	return presented, token, nil
 }
 
-// refusedAsNotActive reports whether resp's body is a refusal whose code is
-// tokenNotActiveCode. It reads at most answerLimit of the body and puts what
-// it read back in front of the rest, so the caller reads all of it.
-func refusedAsNotActive(resp *http.Response) bool {
+// scrubbed reads at most answerLimit of resp's body, replaces each copy of
+// token in it with "(withheld)", and puts it back in front of the rest, so
+// the caller reads all of the answer and none of the token; it answers the
+// JSON code the body names, if any.
+func scrubbed(resp *http.Response, token string) string {
 	body := resp.Body
 	read, err := io.ReadAll(io.LimitReader(body, answerLimit))
+	if clean := bytes.ReplaceAll(read, []byte(token), []byte("(withheld)")); !bytes.Equal(clean, read) {
+		read = clean
+		resp.ContentLength = -1
+		resp.Header.Del("Content-Length")
+	}
 	resp.Body = struct {
 		io.Reader
 		io.Closer
@@ -562,7 +584,10 @@ func refusedAsNotActive(resp *http.Response) bool {
 	var answer struct {
 		Code string `json:"code"`
 	}
-	return err == nil && json.Unmarshal(read, &answer) == nil && answer.Code == tokenNotActiveCode
+	if err != nil || json.Unmarshal(read, &answer) != nil {
+		return ""
+	}
+	return answer.Code
 }
 
 // proofTarget is a DPoP proof's htu for target: no user info, query or

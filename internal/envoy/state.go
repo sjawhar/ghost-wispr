@@ -58,20 +58,20 @@ func LoadEnvoyState(state AppState) (EnvoyState, error) {
 	return loaded, nil
 }
 
-// AppStateInit is an AppState that stores a value under a key unless the key
-// holds one, in one step, and answers the value the key then holds
-// (storage.SQLiteStore.InitAppState).
-type AppStateInit interface {
-	InitAppState(key, value string) (string, error)
+// AppStateSwap is an AppState that stores a value under a key when the key is
+// unset or holds the value the caller read, in one step, and answers the value
+// the key then holds (storage.SQLiteStore.SwapAppState).
+type AppStateSwap interface {
+	SwapAppState(key, old, value string) (string, error)
 }
 
 // LoadSessionID loads the unit's Envoy session id, creating one when the
 // stored value is absent or invalid: the session the voice registers, and the
 // one the unit's broker token acts as. The voice and the token's trade each
-// load it, and two that both found none would each write an id of their own,
-// so the voice could register under one while the token acts as the other:
-// where state is an AppStateInit, the id is created in one step, and each
-// gets the one stored.
+// load it, and two that read the same absent or invalid value would each
+// write an id of their own, so the voice could register under one while the
+// token acts as the other: where state is an AppStateSwap, the id replaces
+// only what was read, in one step, and each gets the one stored.
 func LoadSessionID(state AppState) (string, error) {
 	id, ok, err := state.GetAppState(envoySessionIDKey)
 	if err != nil {
@@ -81,17 +81,23 @@ func LoadSessionID(state AppState) (string, error) {
 		return id, nil
 	}
 	fresh := uuid.NewString()
-	if creator, can := state.(AppStateInit); can && !ok {
-		stored, err := creator.InitAppState(envoySessionIDKey, fresh)
-		if err != nil {
+	swapper, can := state.(AppStateSwap)
+	if !can {
+		if err := state.SetAppState(envoySessionIDKey, fresh); err != nil {
 			return "", err
 		}
-		if ValidSessionID(stored) == nil {
-			return stored, nil
-		}
+		return fresh, nil
 	}
-	if err := state.SetAppState(envoySessionIDKey, fresh); err != nil {
+	read := ""
+	if ok {
+		read = id
+	}
+	stored, err := swapper.SwapAppState(envoySessionIDKey, read, fresh)
+	if err != nil {
 		return "", err
 	}
-	return fresh, nil
+	if err := ValidSessionID(stored); err != nil {
+		return "", fmt.Errorf("the stored Envoy session id is invalid: %w", err)
+	}
+	return stored, nil
 }

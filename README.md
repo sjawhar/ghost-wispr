@@ -1205,8 +1205,9 @@ token bound to a P-256 key the process makes and never writes down. The token ac
 Envoy session, the one its voice registers. Each call carries `Authorization: DPoP <token>` and a
 DPoP proof of that key (RFC 9449), and follows no redirect. From 5 minutes before the token lapses
 (half its life, for a token shorter than 10 minutes), the next call starts a renewal behind the
-calls, which keep presenting the token until 30 s before it lapses (half its life, for one shorter
-than a minute); after a renewal fails, the first call 30 s later starts another. A 429, a 5xx or a
+calls, which keep presenting the token until 30 s before it lapses. For a token of a minute or less
+both points are half its life, so the call there waits for the trade. While the token is still
+presented, the first call 30 s after a failed renewal starts another. A 429, a 5xx or a
 refused proof keeps the token; the broker's other refusals end it. After the hub answers `401`
 `BROKER_TOKEN_NOT_ACTIVE`, or the broker ends the token, the next call trades again. A call
 whose trade fails is not sent: an event stays pending for the sweep, and the voice session retries

@@ -31,17 +31,17 @@ func (s *SQLiteStore) SetAppState(key, value string) error {
 	return nil
 }
 
-// InitAppState stores value under key unless the key holds a value, and
+// SwapAppState stores value under key when the key is unset or holds old, and
 // returns the value the key holds afterwards: one statement, so two callers
-// that both found the key unset get the same value back.
-func (s *SQLiteStore) InitAppState(key, value string) (string, error) {
+// that read the same unset or old value get the same value back.
+func (s *SQLiteStore) SwapAppState(key, old, value string) (string, error) {
 	var stored string
 	if err := s.db.QueryRow(`
-		INSERT INTO app_state(key, value) VALUES(?, ?)
-		ON CONFLICT(key) DO UPDATE SET value = app_state.value
+		INSERT INTO app_state(key, value) VALUES(?1, ?2)
+		ON CONFLICT(key) DO UPDATE SET value = CASE WHEN app_state.value = ?3 THEN excluded.value ELSE app_state.value END
 		RETURNING value
-	`, key, value).Scan(&stored); err != nil {
-		return "", fmt.Errorf("init app state %q: %w", key, err)
+	`, key, value, old).Scan(&stored); err != nil {
+		return "", fmt.Errorf("swap app state %q: %w", key, err)
 	}
 	return stored, nil
 }

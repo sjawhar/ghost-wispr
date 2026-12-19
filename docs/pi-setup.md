@@ -200,10 +200,11 @@ Then, on the Pi as `ghost-wispr`, outside meetings:
    of this repository holds it. The template's `envoy_hub_url` and `concierge.envoy_url` are the
    hub listener's public URL already, which the listener checks each proof against.
 2. Restart `ghost-wispr.service`. The recorder reads the variable at its start.
-3. Within a minute the voice session registers, and the process's journal must hold
-   `envoy: traded the unit's Google identity for a broker token`, with the session id and the
-   token's expiry, and then `envoy: session is open`, which says the hub took the registration
-   under that token. A trade that fails is logged as `envoy: the broker token trade failed`, with
+3. Within a minute the voice session registers. The journal of the process this restart started
+   must hold both `envoy: traded the unit's Google identity for a broker token`, with the session
+   id and the token's expiry, and `envoy: session is open`, which says the hub took the
+   registration under that token; they can come in either order. A trade that fails is logged as
+   `envoy: the broker token trade failed`, with
    the broker's error and its reason, and no call goes to the hub without the token: an event
    stays pending for the next sweep, and the voice session tries its open again. A
    `GHOST_WISPR_ENVOY_BROKER_URL` that is not an `https` URL gives a start warning, and no call
