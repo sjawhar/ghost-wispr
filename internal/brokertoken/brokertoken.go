@@ -269,24 +269,50 @@ func (s *Source) Token(ctx context.Context) (string, error) {
 // not answer refuses no connection. A final refusal drops the token held, and
 // then the refusal is the answer.
 func (s *Source) Fresh(ctx context.Context) (string, time.Time, error) {
+	token, expireAt, _, err := s.fresh(ctx, true)
+	return token, expireAt, err
+}
+
+// Held is the token held, as Fresh answers it, renewing it first when its
+// renewal is due, and true; it answers false, and trades nothing, when no
+// token is held. It is what a NATS connection's keeper reads: the token an
+// HTTP call renewed too, which the connection has yet to present, and never a
+// trade for a token nobody holds. The token is empty when the one held has
+// entered its margin and could not be renewed, or ctx ended first.
+func (s *Source) Held(ctx context.Context) (string, bool) {
+	token, _, held, err := s.fresh(ctx, false)
+	if !held || err != nil {
+		return "", held
+	}
+	return token, true
+}
+
+// fresh is Fresh, and whether a token was held when it was called; with trade
+// false it answers at once, with nothing, when none is.
+func (s *Source) fresh(ctx context.Context, trade bool) (token string, expireAt time.Time, held bool, err error) {
 	if s.refused != nil {
-		return "", time.Time{}, s.refused
+		return "", time.Time{}, false, s.refused
 	}
 	s.mu.Lock()
+	held = s.token != ""
+	if !held && !trade {
+		s.mu.Unlock()
+		return "", time.Time{}, false, nil
+	}
 	now := s.cfg.Now()
-	live := s.token != "" && now.Before(s.expireAt.Add(-s.margin))
+	live := held && now.Before(s.expireAt.Add(-s.margin))
 	if now.Before(s.retryAt) {
-		token, expireAt, failure := s.token, s.expireAt, s.renewErr
+		current, currentExpiry, failure := s.token, s.expireAt, s.renewErr
 		s.mu.Unlock()
 		if live {
-			return token, expireAt, nil
+			return current, currentExpiry, held, nil
 		}
-		return "", time.Time{}, failure
+		return "", time.Time{}, held, failure
 	}
 	if live && now.Before(s.renewAt) {
-		token, expireAt := s.token, s.expireAt
+		current, currentExpiry := s.token, s.expireAt
 		s.mu.Unlock()
-		return token, expireAt, nil
+		return current, currentExpiry, held, nil
 	}
 	f := s.flight
 	if f == nil {
@@ -297,23 +323,23 @@ func (s *Source) Fresh(ctx context.Context) (string, time.Time, error) {
 	select {
 	case <-f.done:
 		if f.err == nil {
-			return f.token, f.expireAt, nil
+			return f.token, f.expireAt, held, nil
 		}
 	case <-ctx.Done():
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.token != "" && s.cfg.Now().Before(s.expireAt.Add(-s.margin)) {
-		return s.token, s.expireAt, nil
+		return s.token, s.expireAt, held, nil
 	}
 	select {
 	case <-f.done:
 		if f.err == nil {
-			return f.token, f.expireAt, nil
+			return f.token, f.expireAt, held, nil
 		}
-		return "", time.Time{}, f.err
+		return "", time.Time{}, held, f.err
 	default:
-		return "", time.Time{}, ctx.Err()
+		return "", time.Time{}, held, ctx.Err()
 	}
 }
 
@@ -333,41 +359,6 @@ func (s *Source) RenewalAt() time.Time {
 		return s.retryAt
 	}
 	return s.renewAt
-}
-
-// RenewDue renews the token held when its renewal is due, and answers the
-// token then held, empty when it lapsed or was dropped, and true. It trades
-// nothing, and answers false, when no token is held, when the renewal is not
-// due (before its renewal moment, or inside a failed renewal's backoff), or
-// when ctx ends before the renewal lands. It is the renewal a NATS connection's
-// keeper makes, which must not trade for a token nobody holds.
-func (s *Source) RenewDue(ctx context.Context) (string, bool) {
-	if s.refused != nil {
-		return "", false
-	}
-	s.mu.Lock()
-	now := s.cfg.Now()
-	if s.token == "" || now.Before(s.renewAt) || now.Before(s.retryAt) {
-		s.mu.Unlock()
-		return "", false
-	}
-	f := s.flight
-	if f == nil {
-		f = s.start()
-	}
-	f.waiters++
-	s.mu.Unlock()
-	select {
-	case <-f.done:
-	case <-ctx.Done():
-		return "", false
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.token != "" && s.cfg.Now().Before(s.expireAt.Add(-s.margin)) {
-		return s.token, true
-	}
-	return "", true
 }
 
 // ConnectionProof is the proof of the source's key a NATS connection presents

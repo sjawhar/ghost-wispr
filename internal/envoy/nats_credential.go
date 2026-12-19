@@ -9,6 +9,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -30,10 +31,9 @@ type NATSCredential interface {
 	// RenewalAt is when the token held may be renewed; the zero time when
 	// none is held.
 	RenewalAt() time.Time
-	// RenewDue renews the token held when its renewal is due, and answers
-	// the token then held and true; with no token held, or none due, it
-	// trades nothing and answers false.
-	RenewDue(ctx context.Context) (token string, renewed bool)
+	// Held is the token held, renewed first when its renewal is due, and
+	// true; with no token held it trades nothing and answers false.
+	Held(ctx context.Context) (token string, held bool)
 	// ConnectionProof is the proof of token's key over nonce.
 	ConnectionProof(token, nonce string) (string, error)
 	// Drop forgets token when it is the one held, so the next Fresh trades
@@ -104,7 +104,7 @@ func newNATSCredential(source NATSCredential, logger *slog.Logger, retry time.Du
 // placeholder user JWT with sign as its signature, token as its token, and
 // every refusal retried, not given up on, so a connection whose token lapsed
 // while the broker was down connects again once a live one is traded.
-// asyncError reads the connection's errors.
+// asyncError logs the connection's errors.
 func (c *natsCredential) options() []nats.Option {
 	return []nats.Option{
 		nats.SetCustomDialer(c),
@@ -121,7 +121,9 @@ func (c *natsCredential) options() []nats.Option {
 // connection it dialled last: nats.go dials only to replace that one, and it
 // leaves the socket of a redial whose CONNECT failed open behind it
 // (doReconnect), which would hold a descriptor at each refused or unsigned
-// CONNECT until the garbage collector found it.
+// CONNECT until the garbage collector found it. The connection it returns
+// reads the server's answer to its CONNECT against the token it took
+// (handshakeConn).
 func (c *natsCredential) Dial(network, address string) (net.Conn, error) {
 	token, err := c.take()
 	c.mu.Lock()
@@ -138,10 +140,66 @@ func (c *natsCredential) Dial(network, address string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	read := &handshakeConn{Conn: conn, credential: c, token: token}
 	c.mu.Lock()
-	c.conn = conn
+	c.conn = read
 	c.mu.Unlock()
-	return conn, nil
+	return read, nil
+}
+
+// handshakeLineLimit is how much of one line a handshakeConn keeps: the lines
+// it reads begin with what it looks for.
+const handshakeLineLimit = 256
+
+// handshakeConn is a connection a dial opened, whose bytes it reads as nats.go
+// reads them until the server has answered the CONNECT: a PONG admits it
+// (natsCredential.admitted), and an -ERR whose text begins "Authorization
+// Violation", nats-server's refusal of a CONNECT's credential, refuses the
+// token this connection's CONNECT presented (refusedAt). The refusal is so
+// counted at the attempt that made it, against its own token: nats.go reports
+// it to an error handler later, on another goroutine, by when a later dial may
+// have taken another token. Any other -ERR, such as an admitted user's expiry,
+// is no refusal. Bytes after the answer pass unread.
+type handshakeConn struct {
+	net.Conn
+	credential *natsCredential
+	token      string
+	answered   atomic.Bool
+	line       []byte // read before answered alone, by nats.go's one reader at a time
+}
+
+func (h *handshakeConn) Read(p []byte) (int, error) {
+	n, err := h.Conn.Read(p)
+	if n > 0 && !h.answered.Load() {
+		h.scan(p[:n])
+	}
+	return n, err
+}
+
+// scan reads data's lines until the CONNECT's answer.
+func (h *handshakeConn) scan(data []byte) {
+	for _, b := range data {
+		if b != '\n' {
+			if len(h.line) < handshakeLineLimit {
+				h.line = append(h.line, b)
+			}
+			continue
+		}
+		line := strings.ToLower(strings.TrimSpace(string(h.line)))
+		h.line = h.line[:0]
+		switch {
+		case line == "pong":
+			h.answered.Store(true)
+			h.credential.admitted()
+			return
+		case strings.HasPrefix(line, "-err"):
+			h.answered.Store(true)
+			if text := strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "-err")), "'"); strings.HasPrefix(text, "authorization violation") {
+				h.credential.refusedAt(h.token)
+			}
+			return
+		}
+	}
 }
 
 // credentialError is this package's own failure of a NATS connection's
@@ -250,28 +308,22 @@ func describeNATSError(err error) error {
 	return fmt.Errorf("%w (%T)", errNATSServerText, err)
 }
 
-// refusedCredential reports whether described, a described NATS error, is the
-// hub's refusal of the credential a CONNECT presented (legion's envoy-client,
-// REFUSED_CODES).
-func refusedCredential(described error) bool {
-	return errors.Is(described, nats.ErrAuthorization) || errors.Is(described, nats.ErrAuthExpired)
+// asyncError logs the connection's errors, described. The hub's refusals of
+// the token are counted where they are read, at the attempt that made each
+// (handshakeConn), not here: nats.go reports one here later, by when another
+// dial may have taken another token.
+func (c *natsCredential) asyncError(_ *nats.Conn, _ *nats.Subscription, err error) {
+	c.logger.Warn("envoy: the session's NATS connection reported an error", "error", describeNATSError(err))
 }
 
-// asyncError logs the connection's errors, described, and counts the hub's
-// refusals of the token presented, as legion's envoy-client does
-// (brokerTokenRefusals): refusals are counted per token, and a token's second
-// drops it, so a revoked token is not presented again until it lapses; and
-// one token is dropped until a connection is admitted again, since an auth
-// service that is away refuses every token, and costs one trade for the
-// outage, never one every second refusal.
-func (c *natsCredential) asyncError(_ *nats.Conn, _ *nats.Subscription, err error) {
-	described := describeNATSError(err)
-	if !refusedCredential(described) {
-		c.logger.Warn("envoy: the session's NATS connection reported an error", "error", described)
-		return
-	}
+// refusedAt counts the hub's refusal of a CONNECT that presented token, as
+// legion's envoy-client counts (brokerTokenRefusals): refusals are counted per
+// token, and a token's second drops it, so a revoked token is not presented
+// again until it lapses; and one token is dropped until a connection is
+// admitted again, since an auth service that is away refuses every token, and
+// costs one trade for the outage, never one every second refusal.
+func (c *natsCredential) refusedAt(token string) {
 	c.mu.Lock()
-	token := c.presented
 	if token != c.refused {
 		c.refused, c.refusals = token, 0
 	}
@@ -283,11 +335,17 @@ func (c *natsCredential) asyncError(_ *nats.Conn, _ *nats.Subscription, err erro
 		c.mu.Lock()
 		c.dropped = true
 		c.mu.Unlock()
-		c.logger.Warn("envoy: the hub refused the session's broker token on NATS twice; trading for another", "error", described)
+		c.logger.Warn("envoy: the hub refused the session's broker token on NATS twice; trading for another")
 		return
 	}
 	c.logger.Warn("envoy: the hub refused the session's broker token on NATS: its auth service is away, or the token was revoked; the connection keeps redialling",
-		"error", described, "dropped_before", droppedBefore)
+		"dropped_before", droppedBefore)
+}
+
+// refusedCredential reports whether described, a described NATS error, is the
+// hub's refusal of the credential a CONNECT presented.
+func refusedCredential(described error) bool {
+	return errors.Is(described, nats.ErrAuthorization)
 }
 
 // refusedAtOpen drops the token an open's CONNECT presented, which the hub
@@ -308,17 +366,18 @@ func (c *natsCredential) admitted() {
 	c.refused, c.refusals, c.dropped = "", 0, false
 }
 
-// keep moves conn to each token the credential renews, before the token conn
-// presented lapses and the hub ends the user it admitted for it: it wakes at
-// the credential's renewal moment, and at least every retry window, renews
-// the token held when its renewal is due (RenewDue, which trades nothing with
-// no token held), and reconnects conn when that lands a token conn has not
-// presented. A renewal that fails leaves conn on the token it has, and the
-// credential's backoff sets the next renewal. This is best effort: a broker
-// that cannot renew leaves conn on its token until the hub ends the user it
-// admitted for it, at the token's expiry or ten minutes after it admitted it,
-// and nats.go then redials with the token held, or none and no CONNECT. It
-// returns when stop closes or life ends.
+// keep holds conn to the token the credential holds, so the hub need not end
+// the user it admitted for a token the session has moved off: it wakes at the
+// credential's renewal moment, and at least every retry window, reads the
+// token held (Held, which renews it first when due and trades nothing with no
+// token held), and reconnects conn when that is a token conn has not
+// presented, whether this renewal landed it or the session's HTTP calls did.
+// A renewal that fails leaves conn on the token it has, and the credential's
+// backoff sets the next renewal. This is best effort: a broker that cannot
+// renew leaves conn on its token until the hub ends the user it admitted for
+// it, at the token's expiry or ten minutes after it admitted it, and nats.go
+// then redials with the token held, or none and no CONNECT. It returns when
+// stop closes or life ends.
 func (c *natsCredential) keep(life context.Context, stop <-chan struct{}, conn *nats.Conn) {
 	for {
 		wait := c.retry
@@ -332,11 +391,11 @@ func (c *natsCredential) keep(life context.Context, stop <-chan struct{}, conn *
 			return
 		case <-timer.C:
 		}
-		token, renewed := c.source.RenewDue(life)
+		token, held := c.source.Held(life)
 		if life.Err() != nil {
 			return
 		}
-		if !renewed || token == "" || token == c.token() {
+		if !held || token == "" || token == c.token() {
 			continue
 		}
 		select {
@@ -345,7 +404,7 @@ func (c *natsCredential) keep(life context.Context, stop <-chan struct{}, conn *
 		default:
 		}
 		if err := conn.ForceReconnect(); err != nil {
-			c.logger.Warn("envoy: could not move the NATS connection to the renewed broker token", "error", describeNATSError(err))
+			c.logger.Warn("envoy: could not move the NATS connection to the broker token held", "error", describeNATSError(err))
 		}
 	}
 }

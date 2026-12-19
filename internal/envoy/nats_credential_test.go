@@ -179,10 +179,10 @@ func (f *fakeAuthNATS) dials() int {
 
 // fakeCredential is a session's broker credential (NATSCredential) whose
 // answers a test sets: Fresh answers token, and next once renewal has passed;
-// RenewDue renews to next the same way, and trades nothing before renewal or
-// with no token; a proof is "proof:<token>:<nonce>", so a test reads which
-// token and which connection it was signed for; Drop of the token held moves
-// to replacement, or to no token.
+// Held answers the token held the same way, and nothing with no token; a
+// proof is "proof:<token>:<nonce>", so a test reads which token and which
+// connection it was signed for; Drop of the token held moves to replacement,
+// or to no token.
 type fakeCredential struct {
 	mu          sync.Mutex
 	token       string
@@ -192,7 +192,6 @@ type fakeCredential struct {
 	replacement string
 	err         error
 	fresh       int
-	renewals    int
 	dropped     []string
 }
 
@@ -220,13 +219,12 @@ func (c *fakeCredential) RenewalAt() time.Time {
 	return c.renewal
 }
 
-func (c *fakeCredential) RenewDue(context.Context) (string, bool) {
+func (c *fakeCredential) Held(context.Context) (string, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.token == "" || c.renewal.IsZero() || time.Now().Before(c.renewal) {
+	if c.token == "" {
 		return "", false
 	}
-	c.renewals++
 	c.renewed()
 	return c.token, true
 }
@@ -542,6 +540,27 @@ func TestTheKeeperRenewsNothingWithNoTokenDue(t *testing.T) {
 	}
 }
 
+// TestTheSessionMovesToATokenRenewedElsewhere fails if the session's keeper,
+// once the credential holds a token the connection has not presented, as one
+// the session's HTTP calls renewed before the keeper's own renewal came due,
+// leaves the connection on the old token until the hub ends its user, instead
+// of reconnecting presenting the token held.
+func TestTheSessionMovesToATokenRenewedElsewhere(t *testing.T) {
+	server := newFakeAuthNATS(t, false)
+	credential := &fakeCredential{token: "tok-1", expiry: time.Now().Add(time.Hour)}
+	if _, _, err := openCredentialSession(t, server, credential, nil); err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	credential.set(func(c *fakeCredential) { c.token = "tok-2" })
+	waitUntil(t, "a connection presenting the token held", func() bool {
+		_, admitted := server.seen()
+		return len(admitted) == 2
+	})
+	if _, admitted := server.seen(); admitted[0].Token != "tok-1" || admitted[1].Token != "tok-2" || admitted[1].Sig != proofSig("tok-2", admitted[1].Nonce) {
+		t.Fatalf("admitted %+v, want tok-1 then tok-2 with its proof", admitted)
+	}
+}
+
 // TestATokenTheHubRefusesTwiceIsDropped fails if a token the hub refused on
 // two connections in a row, as one the broker ended, is presented again until
 // it lapses, or if a token refused once is dropped. Once dropped, the next
@@ -573,64 +592,63 @@ func TestATokenTheHubRefusesTwiceIsDropped(t *testing.T) {
 	}
 }
 
-// presentToken has credential take token for a connection and sign its
-// CONNECT, as a dial and nats.go do.
-func presentToken(t *testing.T, credential *natsCredential, source *fakeCredential, token string) {
-	t.Helper()
-	source.set(func(c *fakeCredential) { c.token = token })
-	taken, err := credential.take()
-	if err != nil || taken != token {
-		t.Fatalf("take = %q, %v; want %s", taken, err, token)
-	}
-	credential.mu.Lock()
-	credential.pending = taken
-	credential.mu.Unlock()
-	if _, err := credential.sign([]byte("nonce")); err != nil {
-		t.Fatal(err)
-	}
+// handshake answers h's CONNECT with the server's lines, as nats.go reads
+// them.
+func handshake(h *handshakeConn, lines ...string) {
+	h.scan([]byte(`INFO {"server_id":"fake","nonce":"n"}` + "\r\n" + strings.Join(lines, "\r\n") + "\r\n"))
 }
 
 // TestRefusalsCountPerTokenAndOneDropPerOutage holds the count the drops above
-// rest on, as legion's envoy-client counts (brokerTokenRefusals): one refusal
-// of a token drops nothing; a second of the same token drops it; a refusal of
+// rest on, as legion's envoy-client counts (brokerTokenRefusals), with each
+// refusal counted against the token of the dial that made it: one refusal of
+// a token drops nothing; a second of the same token drops it; a refusal of
 // another token starts the count over; after a drop no token is dropped again
 // until a connection is admitted, so an auth service that refuses every token
-// costs one trade for its outage; an admission starts the count over; an error
-// that is no refusal of the credential counts nothing.
+// costs one trade for its outage; an admission starts the count over. An -ERR
+// other than a refusal of the credential, such as an admitted user's expiry,
+// counts nothing, and neither does an error nats.go reports to the error
+// handler, which comes after a later dial may have taken another token.
 func TestRefusalsCountPerTokenAndOneDropPerOutage(t *testing.T) {
 	source := &fakeCredential{expiry: time.Now().Add(time.Hour)}
 	credential := newNATSCredential(source, slog.New(slog.DiscardHandler), testCredentialRetry)
+	dial := func(token string) *handshakeConn {
+		source.set(func(c *fakeCredential) { c.token = token })
+		return &handshakeConn{credential: credential, token: token}
+	}
 	dropped := func() []string {
 		_, d := source.state()
 		return d
 	}
-	presentToken(t, credential, source, "tok-1")
-	credential.asyncError(nil, nil, nats.ErrAuthorization)
+	refused := "-ERR 'Authorization Violation'"
+
+	early := dial("tok-1")
+	later := dial("tok-2") // a later dial took tok-2 before the first's refusal was read
+	handshake(early, refused)
+	handshake(later, refused)
 	if d := dropped(); len(d) != 0 {
-		t.Fatalf("one refusal dropped %q", d)
+		t.Fatalf("one refusal each of tok-1 and tok-2 dropped %q", d)
 	}
-	presentToken(t, credential, source, "tok-2")
-	credential.asyncError(nil, nil, nats.ErrAuthorization)
+	credential.asyncError(nil, nil, nats.ErrAuthorization) // reported late: counts nothing
+	handshake(dial("tok-2"), "-ERR 'Authentication Expired'")
 	if d := dropped(); len(d) != 0 {
-		t.Fatalf("one refusal of each of two tokens dropped %q", d)
+		t.Fatalf("an expiry and a late report counted as refusals of tok-2: dropped %q", d)
 	}
-	credential.asyncError(nil, nil, nats.ErrSlowConsumer)
-	credential.asyncError(nil, nil, nats.ErrAuthExpired)
+	handshake(dial("tok-2"), refused)
 	if d := dropped(); len(d) != 1 || d[0] != "tok-2" {
 		t.Fatalf("two refusals of tok-2 dropped %q, want tok-2", d)
 	}
-	presentToken(t, credential, source, "tok-3")
-	credential.asyncError(nil, nil, nats.ErrAuthorization)
-	credential.asyncError(nil, nil, nats.ErrAuthorization)
+	handshake(dial("tok-3"), refused)
+	handshake(dial("tok-3"), refused)
 	if d := dropped(); len(d) != 1 {
 		t.Fatalf("a second drop in one outage: dropped %q, want tok-2 alone", d)
 	}
-	credential.admitted()
-	credential.asyncError(nil, nil, nats.ErrAuthorization)
+	admittedConn := dial("tok-3")
+	handshake(admittedConn, "+OK", "PONG", refused) // bytes after the answer pass unread
+	handshake(dial("tok-3"), refused)
 	if d := dropped(); len(d) != 1 {
 		t.Fatalf("one refusal after an admission dropped %q", d)
 	}
-	credential.asyncError(nil, nil, nats.ErrAuthorization)
+	handshake(dial("tok-3"), refused)
 	if d := dropped(); len(d) != 2 || d[1] != "tok-3" {
 		t.Fatalf("two refusals of tok-3 after an admission dropped %q, want tok-2 then tok-3", d)
 	}

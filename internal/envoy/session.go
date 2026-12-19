@@ -483,12 +483,9 @@ func (s *Session) enter() bool {
 
 // reconnected registers a new NATS connection at once, as a new epoch, so the
 // listener relays to it; Close waits for that registration. After Close it
-// registers nothing. The hub admitted the connection, so the count of its
-// refusals of the session's token starts over.
+// registers nothing. The connection's credential counted its admission where
+// it read the server's answer (handshakeConn), at the attempt itself.
 func (s *Session) reconnected() {
-	if s.credential != nil {
-		s.credential.admitted()
-	}
 	epoch := randomID() // read from the operating system, without s.mu
 	s.mu.Lock()
 	s.epoch = epoch

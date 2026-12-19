@@ -1224,16 +1224,19 @@ names, with that session's own grant, instead of the shared credential-free user
 its token before it dials, since the hub allows a CONNECT two seconds, and each redial takes its
 token before it opens a socket: with none, it opens none and sends no CONNECT. After a failed read,
 each redial for the next 30 s fails at once, and then the broker is asked again. At the token's
-renewal moment the session renews it and reconnects on the new token, so the hub need not end the
-user it admitted for the old one; that is best effort, since a broker that cannot renew leaves the
-connection on its token until the hub ends that user, at the token's expiry or ten minutes after it
-admitted it, and nats.go then redials with the token held. A hub that sends no nonce, which runs no
-auth service, is refused a token. As legion's envoy-client does, a token the hub refuses twice is
-dropped and the next CONNECT trades for another, and one token is dropped per outage until a
-connection is admitted again, so an auth service that is away costs one trade; a token refused at
-an open is dropped too. Errors of a connection that presents a token are logged in nats.go's own
-words for their class, or as withheld: a server's text, which could repeat the token or the proof,
-reaches no error or log of the session.
+renewal moment, and at least every 30 s, the session reads the token held, renewing it when due,
+and reconnects when that is one its connection has not presented, an HTTP call's renewal too, so
+the hub need not end the user it admitted for the old one; that is best effort, since a broker that
+cannot renew leaves the connection on its token until the hub ends that user, at the token's expiry
+or ten minutes after it admitted it, and nats.go then redials with the token held. A hub that sends
+no nonce, which runs no auth service, is refused a token. The hub's answer to each CONNECT is read
+against the token that CONNECT presented: an `Authorization Violation` is a refusal of it, and an
+admitted user's expiry is none. As legion's envoy-client does, a token refused twice is dropped and
+the next CONNECT trades for another, and one token is dropped per outage until a connection is
+admitted again, so an auth service that is away costs one trade; a token refused at an open is
+dropped too. Errors of a connection that presents a token are logged in nats.go's own words for
+their class, or as withheld: a server's text, which could repeat the token or the proof, reaches no
+error or log of the session.
 
 The variable must be `https` (or `http` to a loopback host, for a local broker), with no user info,
 query or fragment: the broker's settings choose whom the unit's ID token is good for. A value that

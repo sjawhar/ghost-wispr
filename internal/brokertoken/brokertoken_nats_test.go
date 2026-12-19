@@ -181,42 +181,68 @@ func TestFreshKeepsTheBackoffInsideTheMargin(t *testing.T) {
 	}
 }
 
-// TestRenewDueTradesOnlyForAHeldDueToken fails if RenewDue, a NATS keeper's
-// renewal, trades with no token held, before the token's renewal moment, or
-// inside a failed renewal's backoff; or if, when the renewal is due, it does
-// not wait for the renewed token and answer it.
-func TestRenewDueTradesOnlyForAHeldDueToken(t *testing.T) {
+// TestHeldTradesOnlyForAHeldToken fails if Held, what a NATS keeper reads,
+// trades with no token held, before the token's renewal moment, or inside a
+// failed renewal's backoff; if it does not answer the token held then; or if,
+// when the renewal is due, it does not wait for the renewed token and answer
+// it.
+func TestHeldTradesOnlyForAHeldToken(t *testing.T) {
 	broker := newStubBroker(t, "tok-1", "tok-2", "tok-3")
 	broker.with(func(b *stubBroker) { b.expires = 600 })
 	clk := &clock{now: time.Now()}
 	source := newTestSource(t, broker.URL, clk.Now, &subjects{})
-	if token, renewed := source.RenewDue(context.Background()); renewed || token != "" || len(broker.traded()) != 0 {
-		t.Fatalf("RenewDue with no token held = %q, %t after %d trades; want nothing", token, renewed, len(broker.traded()))
+	if token, held := source.Held(context.Background()); held || token != "" || len(broker.traded()) != 0 {
+		t.Fatalf("Held with no token held = %q, %t after %d trades; want nothing", token, held, len(broker.traded()))
 	}
 	if token, _, err := source.Fresh(context.Background()); err != nil || token != "tok-1" {
 		t.Fatalf("Fresh = %q, %v; want tok-1", token, err)
 	}
-	if token, renewed := source.RenewDue(context.Background()); renewed || token != "" || len(broker.traded()) != 1 {
-		t.Fatalf("RenewDue before the renewal moment = %q, %t after %d trades; want nothing", token, renewed, len(broker.traded()))
+	if token, held := source.Held(context.Background()); !held || token != "tok-1" || len(broker.traded()) != 1 {
+		t.Fatalf("Held before the renewal moment = %q, %t after %d trades; want tok-1 and no trade", token, held, len(broker.traded()))
 	}
 	clk.advance(301 * time.Second)
-	if token, renewed := source.RenewDue(context.Background()); !renewed || token != "tok-2" || len(broker.traded()) != 2 {
-		t.Fatalf("RenewDue when due = %q, %t after %d trades; want the renewed tok-2", token, renewed, len(broker.traded()))
+	if token, held := source.Held(context.Background()); !held || token != "tok-2" || len(broker.traded()) != 2 {
+		t.Fatalf("Held when due = %q, %t after %d trades; want the renewed tok-2", token, held, len(broker.traded()))
 	}
 	broker.with(func(b *stubBroker) {
 		b.refusal, b.status = `{"error":"temporarily_unavailable"}`, http.StatusServiceUnavailable
 	})
 	clk.advance(301 * time.Second)
-	if token, renewed := source.RenewDue(context.Background()); !renewed || token != "tok-2" || len(broker.traded()) != 3 {
-		t.Fatalf("RenewDue due, the broker down = %q, %t after %d trades; want the live tok-2 after one more trade", token, renewed, len(broker.traded()))
+	if token, held := source.Held(context.Background()); !held || token != "tok-2" || len(broker.traded()) != 3 {
+		t.Fatalf("Held due, the broker down = %q, %t after %d trades; want the live tok-2 after one more trade", token, held, len(broker.traded()))
 	}
-	if token, renewed := source.RenewDue(context.Background()); renewed || token != "" || len(broker.traded()) != 3 {
-		t.Fatalf("RenewDue inside the backoff = %q, %t after %d trades; want nothing", token, renewed, len(broker.traded()))
+	if token, held := source.Held(context.Background()); !held || token != "tok-2" || len(broker.traded()) != 3 {
+		t.Fatalf("Held inside the backoff = %q, %t after %d trades; want tok-2 and no trade", token, held, len(broker.traded()))
 	}
 	source.Drop("tok-2")
 	clk.advance(31 * time.Second)
-	if token, renewed := source.RenewDue(context.Background()); renewed || token != "" || len(broker.traded()) != 3 {
-		t.Fatalf("RenewDue after the token was dropped = %q, %t after %d trades; want nothing", token, renewed, len(broker.traded()))
+	if token, held := source.Held(context.Background()); held || token != "" || len(broker.traded()) != 3 {
+		t.Fatalf("Held after the token was dropped = %q, %t after %d trades; want nothing", token, held, len(broker.traded()))
+	}
+}
+
+// TestHeldSeesATokenAnHTTPCallRenewed fails if Held, once an HTTP call has
+// renewed the token behind the call (Token) before a NATS keeper's renewal
+// came due, does not answer that renewed token without a trade of its own, so
+// the keeper would leave its connection on the old one.
+func TestHeldSeesATokenAnHTTPCallRenewed(t *testing.T) {
+	broker := newStubBroker(t, "tok-1", "tok-2")
+	broker.with(func(b *stubBroker) { b.expires = 600 })
+	clk := &clock{now: time.Now()}
+	source := newTestSource(t, broker.URL, clk.Now, &subjects{})
+	if token, held := source.Held(context.Background()); held || token != "" {
+		t.Fatalf("control: Held with no token held = %q, %t; want nothing", token, held)
+	}
+	if token, err := source.Token(context.Background()); err != nil || token != "tok-1" {
+		t.Fatalf("Token = %q, %v; want tok-1", token, err)
+	}
+	clk.advance(301 * time.Second)
+	if token, err := source.Token(context.Background()); err != nil || token != "tok-1" {
+		t.Fatalf("Token due for renewal = %q, %v; want tok-1 at once, the renewal behind it", token, err)
+	}
+	waitFor(t, "the HTTP call's renewal", func() bool { return len(broker.traded()) == 2 && idle(source) })
+	if token, held := source.Held(context.Background()); !held || token != "tok-2" || len(broker.traded()) != 2 {
+		t.Fatalf("Held after the HTTP call renewed = %q, %t after %d trades; want tok-2 and no trade", token, held, len(broker.traded()))
 	}
 }
 
@@ -238,7 +264,7 @@ func TestARefusingSourceGivesTheNATSConnectionNothing(t *testing.T) {
 	if source.Drop("tok-1") {
 		t.Error("Drop on a refusing source reported it dropped")
 	}
-	if token, renewed := source.RenewDue(context.Background()); renewed || token != "" {
-		t.Errorf("RenewDue = %q, %t; want nothing", token, renewed)
+	if token, held := source.Held(context.Background()); held || token != "" {
+		t.Errorf("Held = %q, %t; want nothing", token, held)
 	}
 }
