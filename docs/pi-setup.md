@@ -208,7 +208,7 @@ has, and the timer's next run tries again (the timer runs every 15 minutes from 
 time). The first rollout needs no run of its own: the update of the release before installs the
 release that brings this rule and restarts the recorder, while it is free, and that start's
 `update.sh secrets`, of the new release, names the broker before the recorder reads `.env`. When
-that step cannot read the secrets, the timer's next run names it.
+that step cannot read the secrets, a later run of the timer names it, once the recorder is free.
 
 To check it, on the Pi as `ghost-wispr`:
 
