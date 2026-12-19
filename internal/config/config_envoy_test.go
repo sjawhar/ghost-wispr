@@ -104,6 +104,46 @@ func TestEnvoyEnabledWarnings(t *testing.T) {
 	})
 }
 
+// TestTheBrokerURLComesFromTheEnvironmentAlone fails if
+// GHOST_WISPR_ENVOY_BROKER_URL does not set the broker the unit's Envoy calls
+// trade at, trimmed; if a config file can set it, which a settings save could
+// then write; or if a URL that names no http or https host is kept.
+func TestTheBrokerURLComesFromTheEnvironmentAlone(t *testing.T) {
+	clearEnv(t)
+	t.Setenv(EnvPrefix+"ENVOY_BROKER_URL", " https://broker.example.test ")
+	cfg, warnings, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.EnvoyBrokerURL != "https://broker.example.test" {
+		t.Fatalf("broker URL = %q, want the environment's, trimmed", cfg.EnvoyBrokerURL)
+	}
+	if text := strings.Join(warnings, "\n"); strings.Contains(text, "BROKER") {
+		t.Fatalf("warnings = %q, want none for a good broker URL", warnings)
+	}
+
+	clearEnv(t)
+	cfg, _, err = Load(writeConfig(t, "envoy_broker_url: https://broker.example.test\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.EnvoyBrokerURL != "" {
+		t.Fatalf("broker URL = %q from a config file, want none: only the environment sets it", cfg.EnvoyBrokerURL)
+	}
+
+	for _, bad := range []string{"broker.example.test", "nats://broker.example.test:4222", "https://"} {
+		clearEnv(t)
+		t.Setenv(EnvPrefix+"ENVOY_BROKER_URL", bad)
+		cfg, warnings, err := Load("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.EnvoyBrokerURL != "" || !strings.Contains(strings.Join(warnings, "\n"), "Invalid "+EnvPrefix+"ENVOY_BROKER_URL") {
+			t.Errorf("%q: broker URL = %q, warnings %q; want it dropped with a warning", bad, cfg.EnvoyBrokerURL, warnings)
+		}
+	}
+}
+
 // TestRemovedEnvoyKeysWarn fails if a setting of an Envoy path Ghost Wispr no
 // longer has is taken silently: a unit configured for NATS or the webhook
 // would send nothing and say nothing.
