@@ -194,14 +194,17 @@ agent-infra come first, in this order:
 
 Then, on the Pi as `ghost-wispr`, outside meetings:
 
-1. Add `GHOST_WISPR_ENVOY_BROKER_URL=<broker URL>` to `/opt/ghost-wispr/.env`: the broker's
-   address on the tailnet, the one the tailnet's machines trade at. No file of this repository
-   holds it.
+1. Add `GHOST_WISPR_ENVOY_BROKER_URL=<broker URL>` to `/opt/ghost-wispr/.env`. It is the broker's
+   own public `https` URL, the one the hub's listener checks tokens with: the broker checks each
+   proof against it, so another name or an address of the same server fails every trade. No file
+   of this repository holds it. The template's `envoy_hub_url` and `concierge.envoy_url` are the
+   hub listener's public URL already, which the listener checks each proof against.
 2. Restart `ghost-wispr.service`. The recorder reads the variable at its start.
-3. The process's journal must hold `envoy: the unit's calls to the Envoy hub present a broker
-   token`, with the session id. A trade the broker refuses is logged with the broker's error and
-   its reason, and no call goes to the hub without the token: an event stays pending for the next
-   sweep, and the voice session tries its open again.
+3. Within a minute the voice session registers, and the process's journal must hold
+   `envoy: traded the unit's Google identity for a broker token`, with the session id and the
+   token's expiry. A trade that fails is logged as `envoy: the broker token trade failed`, with the
+   broker's error and its reason, and no call goes to the hub without the token: an event stays
+   pending for the next sweep, and the voice session tries its open again.
 
 It is the one Envoy setting a line of `.env` gives. The nightly update keeps the line, as it keeps
 every line it does not own, and neither it, `provision.sh` nor the models step refuses it, as

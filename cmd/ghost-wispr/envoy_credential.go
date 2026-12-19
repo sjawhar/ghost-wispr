@@ -17,14 +17,14 @@ import (
 // Envoy hub presents: the event publisher's, the voice session's and the agent
 // functions' registry reads. It is traded for the unit's Google identity, from
 // its credential file, at the broker GHOST_WISPR_ENVOY_BROKER_URL names, under
-// the unit's Envoy session id: the session the voice registers, so the hub
-// takes that session's registration and sends as its own. A publish names no
-// session, and the same token is good for it. The start reads the URL, the
-// credential file and the session id once.
+// the unit's Envoy session id (envoy.LoadSessionID, read at each trade): the
+// session the voice registers, so the hub takes that session's registration
+// and sends as its own. A publish names no session, and the same token is good
+// for it. The start reads the URL and the credential file once. A trade that
+// fails, the session id's read included, sends no call.
 //
-// It is nil when no broker is named, or the session id cannot be read: those
-// calls then carry no credential, which it logs whenever the unit calls the
-// hub at all.
+// It is nil when no broker is named: those calls then carry no credential,
+// which it logs whenever the unit calls the hub at all.
 func newEnvoyCredential(cfg *config.Config, state envoy.AppState, logger *slog.Logger) *brokertoken.Source {
 	callsHub := envoyPublishingOn(cfg) || strings.TrimSpace(cfg.Concierge.EnvoyURL) != ""
 	if cfg.EnvoyBrokerURL == "" {
@@ -33,24 +33,19 @@ func newEnvoyCredential(cfg *config.Config, state envoy.AppState, logger *slog.L
 		}
 		return nil
 	}
-	loaded, err := envoy.LoadEnvoyState(state)
-	if err != nil {
-		logger.Error("envoy: cannot read the unit's Envoy session id, so the unit's calls to the Envoy hub carry no credential", "error", err)
-		return nil
-	}
 	credentials := cfg.GoogleCredentialsFile
 	source, err := brokertoken.NewSource(&brokertoken.Config{
 		BrokerURL: cfg.EnvoyBrokerURL,
-		Session:   loaded.SessionID,
+		Session:   func() (string, error) { return envoy.LoadSessionID(state) },
 		Subject: func(ctx context.Context, audience string) (string, error) {
 			return googleauth.IDToken(ctx, credentials, audience)
 		},
+		Logger: logger,
 	})
 	if err != nil {
 		logger.Error("envoy: the unit's calls to the Envoy hub carry no credential", "error", err)
 		return nil
 	}
-	logger.Info("envoy: the unit's calls to the Envoy hub present a broker token", "session", source.Session())
 	return source
 }
 
@@ -64,12 +59,16 @@ func envoyHubTransport(credential *brokertoken.Source) http.RoundTripper {
 	return credential.Transport(envoy.NewHubTransport())
 }
 
+// noRedirect has a hub client hand a 3xx back as the answer: a call that
+// presents the broker token is never sent on to another origin.
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
 // envoyPublishHTTP is the event publisher's client for the hub: the envoy
 // package's own when there is no credential, else the same 10 s bound with
-// the credential's transport.
+// the credential's transport, following no redirect.
 func envoyPublishHTTP(credential *brokertoken.Source) *http.Client {
 	if credential == nil {
 		return nil
 	}
-	return &http.Client{Timeout: 10 * time.Second, Transport: envoyHubTransport(credential)}
+	return &http.Client{Timeout: 10 * time.Second, Transport: envoyHubTransport(credential), CheckRedirect: noRedirect}
 }

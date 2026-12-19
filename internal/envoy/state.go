@@ -28,15 +28,9 @@ type EnvoyState struct {
 // LoadEnvoyState loads the session identity and resume point, creating an
 // identity when the stored value is absent or invalid.
 func LoadEnvoyState(state AppState) (EnvoyState, error) {
-	id, ok, err := state.GetAppState(envoySessionIDKey)
+	id, err := LoadSessionID(state)
 	if err != nil {
 		return EnvoyState{}, err
-	}
-	if !ok || ValidSessionID(id) != nil {
-		id = uuid.NewString()
-		if err := state.SetAppState(envoySessionIDKey, id); err != nil {
-			return EnvoyState{}, err
-		}
 	}
 	loaded := EnvoyState{
 		SessionID: id,
@@ -62,4 +56,21 @@ func LoadEnvoyState(state AppState) (EnvoyState, error) {
 		}
 	}
 	return loaded, nil
+}
+
+// LoadSessionID loads the unit's Envoy session id, creating one when the
+// stored value is absent or invalid: the session the voice registers, and the
+// one the unit's broker token acts as.
+func LoadSessionID(state AppState) (string, error) {
+	id, ok, err := state.GetAppState(envoySessionIDKey)
+	if err != nil {
+		return "", err
+	}
+	if !ok || ValidSessionID(id) != nil {
+		id = uuid.NewString()
+		if err := state.SetAppState(envoySessionIDKey, id); err != nil {
+			return "", err
+		}
+	}
+	return id, nil
 }

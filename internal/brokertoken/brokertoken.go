@@ -30,11 +30,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 
@@ -66,13 +69,18 @@ const (
 const tokenRenewBefore = 5 * time.Minute
 
 // tokenExpiryMargin is how long before its expiry a token stops being
-// presented when its renewal has failed.
+// presented: a call then waits for a trade instead.
 const tokenExpiryMargin = 30 * time.Second
 
-// exchangeTimeout bounds one trade: the ID token's mint (Google's security
-// token service and IAM Credentials), the settings read and the broker's
-// answer, whatever the caller's deadline.
-var exchangeTimeout = 20 * time.Second
+// renewalBackoff is how long after a failed renewal the next one starts,
+// while the token held is still presented.
+const renewalBackoff = 30 * time.Second
+
+// exchangeTimeout bounds one trade: the session name's read, the settings
+// read, the ID token's mint (Google's security token service and IAM
+// Credentials) and the broker's answer. A trade runs on its own context, so a
+// caller that stops waiting leaves it to finish for the next caller.
+const exchangeTimeout = 20 * time.Second
 
 // answerLimit bounds what is read of a broker's answer.
 const answerLimit = 1 << 20
@@ -80,12 +88,13 @@ const answerLimit = 1 << 20
 // Config configures a Source.
 type Config struct {
 	// BrokerURL is the secrets broker's base URL, such as
-	// https://broker.example.test.
+	// https://broker.example.test (CheckBrokerURL).
 	BrokerURL string
-	// Session is the session name the token acts as. The broker holds a name
-	// for the first identity that trades under it, and the hub refuses a call
-	// that acts as any other session.
-	Session string
+	// Session reads the session name the token acts as, at each trade. The
+	// broker holds a name for the first identity that trades under it, and
+	// the hub refuses a call that acts as any other session. A read that
+	// fails fails the trade, so no call goes out without the token.
+	Session func() (string, error)
 	// Subject mints the unit's Google ID token for audience, with the
 	// service account's email claim, as googleauth.IDToken does with the
 	// unit's credential file.
@@ -95,12 +104,14 @@ type Config struct {
 	Client *http.Client
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
+	// Logger gets one line for each trade, never a token; nil logs nothing.
+	Logger *slog.Logger
 }
 
-// Source holds the unit's broker token for one session name and the key it
-// is bound to, trades for it when there is none, and trades again before it
-// lapses. It never logs or reports a token. The key never leaves the process:
-// a restart makes a new one and trades again.
+// Source holds the unit's broker token and the key it is bound to, trades for
+// it when there is none, and trades again before it lapses. It never logs or
+// reports a token. The key never leaves the process: a restart makes a new one
+// and trades again.
 type Source struct {
 	cfg    Config
 	broker *url.URL
@@ -108,22 +119,59 @@ type Source struct {
 	jwk    map[string]string
 
 	mu       sync.Mutex
-	audience string
+	audience string // read by the one trade in flight alone
 	token    string
 	renewAt  time.Time
 	expireAt time.Time
+	retryAt  time.Time // no renewal starts before it, after one failed
+	flight   *flight   // the trade in flight, or nil
+}
+
+// flight is one trade, which every caller with no live token waits for.
+type flight struct {
+	done  chan struct{}
+	token string
+	err   error
+}
+
+// CheckBrokerURL parses raw as a broker's base URL: https, or http to a
+// loopback host alone, with no user info, query or fragment. The broker's
+// settings choose the audience the unit's Google ID token is minted for, so
+// a broker on plain http that anyone on the path could answer could have the
+// unit mint a token for another service.
+func CheckBrokerURL(raw string) (*url.URL, error) {
+	broker, err := url.Parse(strings.TrimRight(strings.TrimSpace(raw), "/"))
+	switch {
+	case err != nil || broker.Host == "":
+		return nil, errors.New("it is not an absolute URL")
+	case broker.User != nil || broker.RawQuery != "" || broker.ForceQuery || broker.Fragment != "":
+		return nil, errors.New("it carries user info, a query or a fragment")
+	case broker.Scheme == "https":
+		return broker, nil
+	case broker.Scheme == "http" && loopback(broker.Hostname()):
+		return broker, nil
+	}
+	return nil, errors.New("it is not https, or http to a loopback host")
+}
+
+func loopback(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // NewSource makes a Source with a fresh P-256 key. It asks the broker nothing
 // until the first Token.
 func NewSource(config *Config) (*Source, error) {
 	cfg := *config
-	broker, err := url.Parse(strings.TrimRight(strings.TrimSpace(cfg.BrokerURL), "/"))
-	if err != nil || (broker.Scheme != "https" && broker.Scheme != "http") || broker.Host == "" {
-		return nil, fmt.Errorf("broker token: the broker URL %q is not an http or https URL", cfg.BrokerURL)
+	broker, err := CheckBrokerURL(cfg.BrokerURL)
+	if err != nil {
+		return nil, fmt.Errorf("broker token: the broker URL is refused: %w", err)
 	}
-	if strings.TrimSpace(cfg.Session) == "" {
-		return nil, errors.New("broker token: no session name")
+	if cfg.Session == nil {
+		return nil, errors.New("broker token: no session name source")
 	}
 	if cfg.Subject == nil {
 		return nil, errors.New("broker token: no subject token source")
@@ -136,6 +184,9 @@ func NewSource(config *Config) (*Source, error) {
 	cfg.Client = &client
 	if cfg.Now == nil {
 		cfg.Now = time.Now
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -150,30 +201,73 @@ func NewSource(config *Config) (*Source, error) {
 	return &Source{cfg: cfg, broker: broker, key: key, jwk: jwk}, nil
 }
 
-// Session is the session name the token acts as.
-func (s *Source) Session() string { return s.cfg.Session }
-
-// Token returns a token that is good now, trading for a new one when the one
-// it holds is due for renewal. Concurrent callers share one trade. A renewal
-// that fails while the token it holds has more than tokenExpiryMargin left
-// hands that token out instead.
+// Token returns a token that is good now. While the token held has more than
+// tokenExpiryMargin left it is returned at once, also when it is due for
+// renewal: the renewal then runs behind the call, one at a time, and a failed
+// one is tried again after renewalBackoff. With no such token the call waits
+// for the one trade in flight, which it shares with every other such caller,
+// until ctx ends. A refusal from the broker drops the token held, since the
+// broker no longer trades this identity; any other failure keeps it.
 func (s *Source) Token(ctx context.Context) (string, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	now := s.cfg.Now()
-	if s.token != "" && now.Before(s.renewAt) {
-		return s.token, nil
-	}
-	token, expireAt, err := s.trade(ctx, now)
-	if err != nil {
-		if s.token != "" && now.Before(s.expireAt.Add(-tokenExpiryMargin)) {
-			return s.token, nil
+	if s.token != "" && now.Before(s.expireAt.Add(-tokenExpiryMargin)) {
+		token := s.token
+		if !now.Before(s.renewAt) && !now.Before(s.retryAt) && s.flight == nil {
+			s.start()
 		}
-		return "", err
+		s.mu.Unlock()
+		return token, nil
 	}
-	s.token, s.expireAt = token, expireAt
-	s.renewAt = expireAt.Add(-min(tokenRenewBefore, expireAt.Sub(now)/2))
-	return token, nil
+	f := s.flight
+	if f == nil {
+		f = s.start()
+	}
+	s.mu.Unlock()
+	select {
+	case <-f.done:
+		return f.token, f.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+// start begins a trade in flight. The caller holds s.mu.
+func (s *Source) start() *flight {
+	f := &flight{done: make(chan struct{})}
+	s.flight = f
+	go s.run(f)
+	return f
+}
+
+// run makes f's trade and keeps what it answers.
+func (s *Source) run(f *flight) {
+	ctx, cancel := context.WithTimeout(context.Background(), exchangeTimeout)
+	defer cancel()
+	token, lifetime, session, err := s.trade(ctx)
+	var refused *refusal
+	s.mu.Lock()
+	now := s.cfg.Now()
+	switch {
+	case err == nil:
+		s.token, s.expireAt = token, now.Add(lifetime)
+		s.renewAt = s.expireAt.Add(-min(tokenRenewBefore, lifetime/2))
+		s.retryAt = time.Time{}
+	case errors.As(err, &refused):
+		s.token = ""
+	default:
+		s.retryAt = now.Add(renewalBackoff)
+	}
+	expireAt := s.expireAt
+	s.flight = nil
+	f.token, f.err = token, err
+	s.mu.Unlock()
+	close(f.done)
+	if err != nil {
+		s.cfg.Logger.Warn("envoy: the broker token trade failed", "error", err)
+		return
+	}
+	s.cfg.Logger.Info("envoy: traded the unit's Google identity for a broker token", "session", session, "expires", expireAt.UTC().Format(time.RFC3339))
 }
 
 // drop forgets token, when it is the one held, so the next call trades again.
@@ -184,6 +278,12 @@ func (s *Source) drop(token string) {
 		s.token = ""
 	}
 }
+
+// refusal is the broker's OAuth refusal of a trade (a 4xx with an error),
+// which no retry of the same identity cures.
+type refusal struct{ text string }
+
+func (r *refusal) Error() string { return r.text }
 
 // tokenAnswer is the broker's answer to a trade, as far as this client reads
 // it, with the OAuth error of a refusal.
@@ -196,69 +296,79 @@ type tokenAnswer struct {
 }
 
 // trade is one RFC 8693 exchange: the unit's Google ID token for the broker's
-// audience, the session name and the declined launcher credential, with a
-// DPoP proof of the source's key.
-func (s *Source) trade(ctx context.Context, now time.Time) (string, time.Time, error) {
-	ctx, cancel := context.WithTimeout(ctx, exchangeTimeout)
-	defer cancel()
+// audience, under the session name, declining the launcher credential, with a
+// DPoP proof of the source's key. It answers the token, its lifetime and the
+// session it acts as.
+func (s *Source) trade(ctx context.Context) (token string, lifetime time.Duration, session string, err error) {
+	session, err = s.cfg.Session()
+	if err != nil {
+		return "", 0, "", fmt.Errorf("broker token: read the session name: %w", err)
+	}
+	if strings.TrimSpace(session) == "" {
+		return "", 0, "", errors.New("broker token: the session name is empty")
+	}
 	audience, err := s.exchangeAudience(ctx)
 	if err != nil {
-		return "", time.Time{}, err
+		return "", 0, session, err
 	}
 	subject, err := s.cfg.Subject(ctx, audience)
 	if err != nil {
-		return "", time.Time{}, fmt.Errorf("broker token: mint the Google ID token: %w", err)
+		return "", 0, session, fmt.Errorf("broker token: mint the Google ID token: %w", err)
 	}
 	form := url.Values{
 		"grant_type":          {grantTypeTokenExchange},
 		"client_id":           {exchangeClientID},
 		"subject_token":       {subject},
 		"subject_token_type":  {subjectTokenTypeGoogle},
-		"session":             {s.cfg.Session},
+		"session":             {session},
 		"launcher_credential": {"false"},
 	}
 	endpoint := s.broker.JoinPath(tokenPath)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), strings.NewReader(form.Encode()))
 	if err != nil {
-		return "", time.Time{}, fmt.Errorf("broker token: %w", err)
+		return "", 0, session, fmt.Errorf("broker token: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
 	proof, err := s.proof(http.MethodPost, proofTarget(endpoint), "")
 	if err != nil {
-		return "", time.Time{}, err
+		return "", 0, session, err
 	}
 	req.Header.Set("DPoP", proof)
 	resp, err := s.cfg.Client.Do(req)
 	if err != nil {
-		return "", time.Time{}, fmt.Errorf("broker token: trade at %s: %w", s.shown(), urlError(err))
+		return "", 0, session, fmt.Errorf("broker token: trade at %s: %w", s.shown(), urlError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, answerLimit))
 	if err != nil {
-		return "", time.Time{}, fmt.Errorf("broker token: read the answer of %s: %w", s.shown(), urlError(err))
+		return "", 0, session, fmt.Errorf("broker token: read the answer of %s: %w", s.shown(), urlError(err))
 	}
 	var answer tokenAnswer
 	decodeErr := json.Unmarshal(data, &answer)
 	if resp.StatusCode != http.StatusOK {
-		return "", time.Time{}, fmt.Errorf("broker token: %s refused the trade under session %s: HTTP %d%s",
-			s.shown(), s.cfg.Session, resp.StatusCode, refusalText(answer, subject))
+		text := fmt.Sprintf("broker token: %s refused the trade under session %s: HTTP %d%s",
+			s.shown(), session, resp.StatusCode, refusalText(answer, subject))
+		if resp.StatusCode/100 == 4 && answer.Error != "" {
+			return "", 0, session, &refusal{text: text}
+		}
+		return "", 0, session, errors.New(text)
 	}
 	if decodeErr != nil {
-		return "", time.Time{}, fmt.Errorf("broker token: the answer of %s is not JSON", s.shown())
+		return "", 0, session, fmt.Errorf("broker token: the answer of %s is not JSON", s.shown())
 	}
 	if answer.AccessToken == "" {
-		return "", time.Time{}, fmt.Errorf("broker token: the answer of %s has no access_token", s.shown())
+		return "", 0, session, fmt.Errorf("broker token: the answer of %s has no access_token", s.shown())
 	}
 	// The hub takes the token under the DPoP scheme alone, beside a proof of
 	// the key the broker bound it to.
 	if !strings.EqualFold(answer.TokenType, "DPoP") {
-		return "", time.Time{}, fmt.Errorf("broker token: the answer of %s is not a DPoP token", s.shown())
+		return "", 0, session, fmt.Errorf("broker token: the answer of %s is not a DPoP token", s.shown())
 	}
 	if answer.ExpiresIn <= 0 {
-		return "", time.Time{}, fmt.Errorf("broker token: the answer of %s names no expiry", s.shown())
+		return "", 0, session, fmt.Errorf("broker token: the answer of %s names no expiry", s.shown())
 	}
-	return answer.AccessToken, now.Add(time.Duration(answer.ExpiresIn) * time.Second), nil
+	return answer.AccessToken, time.Duration(answer.ExpiresIn) * time.Second, session, nil
 }
 
 // exchangeAudience is the audience the broker's exchange takes a machine's
@@ -306,7 +416,13 @@ func refusalText(answer tokenAnswer, subject string) string {
 	if code == "" {
 		return ""
 	}
-	description := strings.TrimSpace(answer.ErrorDescription)
+	// One line of printable text: the broker's words reach the unit's log.
+	description := strings.Join(strings.Fields(strings.Map(func(r rune) rune {
+		if unicode.IsPrint(r) {
+			return r
+		}
+		return ' '
+	}, answer.ErrorDescription)), " ")
 	if description == "" || strings.Contains(description, subject) || len(description) > 512 {
 		return ": " + code
 	}

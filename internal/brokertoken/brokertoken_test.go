@@ -7,8 +7,10 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -246,13 +248,43 @@ func (s *subjects) mint(_ context.Context, audience string) (string, error) {
 	return testSubject, nil
 }
 
+// asked is each audience an ID token was minted for.
+func (s *subjects) asked() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.audiences...)
+}
+
+// testSessionName is the session name every test source trades under.
+func testSessionName() (string, error) { return testSession, nil }
+
 func newTestSource(t *testing.T, brokerURL string, now func() time.Time, minted *subjects) *Source {
 	t.Helper()
-	source, err := NewSource(&Config{BrokerURL: brokerURL, Session: testSession, Subject: minted.mint, Now: now})
+	source, err := NewSource(&Config{BrokerURL: brokerURL, Session: testSessionName, Subject: minted.mint, Now: now})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return source
+}
+
+// idle reports whether source has no trade in flight.
+func idle(source *Source) bool {
+	source.mu.Lock()
+	defer source.mu.Unlock()
+	return source.flight == nil
+}
+
+// waitFor waits up to 10 s for done, which the code under test makes true
+// on another goroutine.
+func waitFor(t *testing.T, what string, done func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !done() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 // TestATradeShowsTheUnitsGoogleIdentityUnderItsSession fails if the trade does
@@ -374,8 +406,9 @@ func TestEachHubCallPresentsTheTokenBesideAProofOfItsKey(t *testing.T) {
 }
 
 // TestATokenIsTradedAgainBeforeItLapses fails if the source trades again while
-// its token has more than its renewal margin left, or presents the old token
-// once that margin is reached.
+// its token has more than its renewal margin left, or does not trade again,
+// behind the calls, once that margin is reached, and then present the new
+// token.
 func TestATokenIsTradedAgainBeforeItLapses(t *testing.T) {
 	broker := newStubBroker(t, "tok-1", "tok-2")
 	broker.with(func(b *stubBroker) { b.expires = 600 })
@@ -385,12 +418,16 @@ func TestATokenIsTradedAgainBeforeItLapses(t *testing.T) {
 		t.Fatalf("first Token = %q, %v; want tok-1", token, err)
 	}
 	clk.advance(299 * time.Second) // 600 s tokens renew 300 s before they lapse
-	if token, err := source.Token(context.Background()); err != nil || token != "tok-1" || len(broker.traded()) != 1 {
+	if token, err := source.Token(context.Background()); err != nil || token != "tok-1" || !idle(source) || len(broker.traded()) != 1 {
 		t.Fatalf("Token with 301 s left = %q, %v after %d trades; want tok-1 from the one trade", token, err, len(broker.traded()))
 	}
 	clk.advance(2 * time.Second)
-	if token, err := source.Token(context.Background()); err != nil || token != "tok-2" {
-		t.Fatalf("Token with 299 s left = %q, %v; want the next trade's tok-2", token, err)
+	waitFor(t, "the renewed token", func() bool {
+		token, err := source.Token(context.Background())
+		return err == nil && token == "tok-2"
+	})
+	if n := len(broker.traded()); n != 2 {
+		t.Errorf("the renewal made %d trades in all, want 2", n)
 	}
 	if reads := broker.settingsReads(); reads != 1 {
 		t.Errorf("the broker's settings were read %d times, want once", reads)
@@ -519,20 +556,204 @@ func TestATradeFollowsNoRedirect(t *testing.T) {
 }
 
 // TestNewSourceRefusesWhatCannotTrade fails if a source is made with a broker
-// URL that is not http or https, or with no session name.
+// URL that is not https or http to a loopback host, or that carries user
+// info, a query or a fragment, or with no session name or subject source. A
+// broker on plain http that anyone on the path could answer would choose the
+// audience of the unit's Google ID token.
 func TestNewSourceRefusesWhatCannotTrade(t *testing.T) {
 	minted := &subjects{}
 	for name, cfg := range map[string]Config{
-		"a NATS URL":      {BrokerURL: "nats://broker.example.test:4222", Session: testSession, Subject: minted.mint},
-		"no host":         {BrokerURL: "https://", Session: testSession, Subject: minted.mint},
-		"no session name": {BrokerURL: "https://broker.example.test", Session: " ", Subject: minted.mint},
-		"no subject":      {BrokerURL: "https://broker.example.test", Session: testSession},
+		"a NATS URL":           {BrokerURL: "nats://broker.example.test:4222", Session: testSessionName, Subject: minted.mint},
+		"no host":              {BrokerURL: "https://", Session: testSessionName, Subject: minted.mint},
+		"plain http":           {BrokerURL: "http://broker.example.test", Session: testSessionName, Subject: minted.mint},
+		"user info":            {BrokerURL: "https://user:pass@broker.example.test", Session: testSessionName, Subject: minted.mint},
+		"a query":              {BrokerURL: "https://broker.example.test/?a=b", Session: testSessionName, Subject: minted.mint},
+		"a fragment":           {BrokerURL: "https://broker.example.test/#f", Session: testSessionName, Subject: minted.mint},
+		"no session source":    {BrokerURL: "https://broker.example.test", Subject: minted.mint},
+		"no subject":           {BrokerURL: "https://broker.example.test", Session: testSessionName},
+		"http to another host": {BrokerURL: "http://10.0.0.1:8080", Session: testSessionName, Subject: minted.mint},
 	} {
 		if _, err := NewSource(&cfg); err == nil {
 			t.Errorf("%s: NewSource made a source", name)
 		}
 	}
-	if _, err := NewSource(&Config{BrokerURL: "https://broker.example.test/", Session: testSession, Subject: minted.mint}); err != nil {
-		t.Fatalf("control: NewSource refused a good config: %v", err)
+	for _, good := range []string{"https://broker.example.test/", "http://127.0.0.1:8080", "http://localhost:8080", "http://[::1]:8080"} {
+		if _, err := NewSource(&Config{BrokerURL: good, Session: testSessionName, Subject: minted.mint}); err != nil {
+			t.Errorf("control: NewSource refused %s: %v", good, err)
+		}
+	}
+}
+
+// TestARenewalRunsBehindTheCallsWhileTheTokenIsLive fails if a call waits for
+// a renewal while the token held has more than its margin left, if a renewal
+// the broker cannot answer drops that token or is tried again before its
+// backoff, or if the token is still presented inside its margin.
+func TestARenewalRunsBehindTheCallsWhileTheTokenIsLive(t *testing.T) {
+	broker := newStubBroker(t, "tok-1", "tok-2")
+	broker.with(func(b *stubBroker) { b.expires = 600 })
+	clk := &clock{now: time.Now()}
+	source := newTestSource(t, broker.URL, clk.Now, &subjects{})
+	if token, err := source.Token(context.Background()); err != nil || token != "tok-1" {
+		t.Fatalf("first Token = %q, %v; want tok-1", token, err)
+	}
+	broker.with(func(b *stubBroker) {
+		b.refusal, b.status = `{"error":"temporarily_unavailable"}`, http.StatusServiceUnavailable
+	})
+	clk.advance(301 * time.Second) // due for renewal: 299 s left
+	if token, err := source.Token(context.Background()); err != nil || token != "tok-1" {
+		t.Fatalf("Token due for renewal = %q, %v; want tok-1 at once, the renewal behind it", token, err)
+	}
+	waitFor(t, "the renewal to end", func() bool { return len(broker.traded()) == 2 && idle(source) })
+	if token, err := source.Token(context.Background()); err != nil || token != "tok-1" {
+		t.Fatalf("Token after a renewal the broker could not answer = %q, %v; want tok-1 kept", token, err)
+	}
+	if !idle(source) || len(broker.traded()) != 2 {
+		t.Fatalf("a renewal started again before its backoff: %d trades", len(broker.traded()))
+	}
+	clk.advance(31 * time.Second) // past the backoff
+	if token, err := source.Token(context.Background()); err != nil || token != "tok-1" {
+		t.Fatalf("Token after the backoff = %q, %v; want tok-1, a renewal behind it", token, err)
+	}
+	waitFor(t, "the second renewal to end", func() bool { return len(broker.traded()) == 3 && idle(source) })
+	clk.advance(240 * time.Second) // 28 s left: inside the margin
+	if token, err := source.Token(context.Background()); err == nil || token != "" || !strings.Contains(err.Error(), "HTTP 503") {
+		t.Fatalf("Token inside the margin = %q, %v; want the trade's 503, not the old token", token, err)
+	}
+}
+
+// TestABrokerRefusalOfARenewalDropsTheToken fails if the token held is still
+// presented after the broker refused to trade the identity again: the broker
+// no longer trades it, as legion's client reads such a refusal.
+func TestABrokerRefusalOfARenewalDropsTheToken(t *testing.T) {
+	broker := newStubBroker(t, "tok-1")
+	broker.with(func(b *stubBroker) { b.expires = 600 })
+	clk := &clock{now: time.Now()}
+	source := newTestSource(t, broker.URL, clk.Now, &subjects{})
+	if token, err := source.Token(context.Background()); err != nil || token != "tok-1" {
+		t.Fatalf("first Token = %q, %v; want tok-1", token, err)
+	}
+	broker.with(func(b *stubBroker) { b.refusal, b.status = `{"error":"invalid_grant"}`, http.StatusBadRequest })
+	clk.advance(301 * time.Second)
+	if token, _ := source.Token(context.Background()); token != "tok-1" {
+		t.Fatalf("control: Token due for renewal = %q, want tok-1", token)
+	}
+	waitFor(t, "the renewal to end", func() bool { return len(broker.traded()) == 2 && idle(source) })
+	if token, err := source.Token(context.Background()); err == nil || token != "" || !strings.Contains(err.Error(), "invalid_grant") {
+		t.Fatalf("Token after the broker refused the identity = %q, %v; want a trade refused invalid_grant", token, err)
+	}
+}
+
+// TestConcurrentCallsShareOneTrade fails if calls made at once with no token
+// make more than one trade between them, or if any goes out without it.
+func TestConcurrentCallsShareOneTrade(t *testing.T) {
+	broker := newStubBroker(t, "tok-1", "tok-2")
+	hub := newStubHub(t)
+	source := newTestSource(t, broker.URL, nil, &subjects{})
+	client := &http.Client{Transport: source.Transport(nil)}
+	const calls = 8
+	var group sync.WaitGroup
+	failed := make(chan error, calls)
+	for range calls {
+		group.Go(func() {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, hub.URL+"/v1/sessions", http.NoBody)
+			if err == nil {
+				var resp *http.Response
+				if resp, err = client.Do(req); err == nil {
+					_ = resp.Body.Close()
+				}
+			}
+			if err != nil {
+				failed <- err
+			}
+		})
+	}
+	group.Wait()
+	close(failed)
+	for err := range failed {
+		t.Errorf("a call failed: %v", err)
+	}
+	if n := len(broker.traded()); n != 1 {
+		t.Fatalf("%d calls at once made %d trades, want 1", calls, n)
+	}
+	for _, got := range hub.received() {
+		if got.header.Get("Authorization") != "DPoP tok-1" {
+			t.Errorf("a call presented %q, want DPoP tok-1", got.header.Get("Authorization"))
+		}
+	}
+	if n := len(hub.received()); n != calls {
+		t.Fatalf("the hub received %d calls, want %d", n, calls)
+	}
+}
+
+// TestASessionNameThatCannotBeReadTradesNothing fails if a trade goes on, or
+// the unit's ID token is minted, when the session name cannot be read: the
+// call it serves is not sent, and the next call tries again.
+func TestASessionNameThatCannotBeReadTradesNothing(t *testing.T) {
+	broker := newStubBroker(t, "tok-1")
+	minted := &subjects{}
+	var unreadable atomic.Bool
+	unreadable.Store(true)
+	source, err := NewSource(&Config{BrokerURL: broker.URL, Subject: minted.mint, Session: func() (string, error) {
+		if unreadable.Load() {
+			return "", errors.New("app_state is locked")
+		}
+		return testSession, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.Token(context.Background()); err == nil || !strings.Contains(err.Error(), "read the session name") {
+		t.Fatalf("Token = %v, want the session name's read refused", err)
+	}
+	if len(minted.asked()) != 0 || len(broker.traded()) != 0 {
+		t.Fatalf("minted %d ID tokens and posted %d trades with no session name, want none", len(minted.asked()), len(broker.traded()))
+	}
+	unreadable.Store(false)
+	if token, err := source.Token(context.Background()); err != nil || token != "tok-1" {
+		t.Fatalf("control: Token once the name reads = %q, %v; want tok-1", token, err)
+	}
+}
+
+// lockedBuffer is a log destination the test reads while a trade writes it.
+type lockedBuffer struct {
+	mu   sync.Mutex
+	text strings.Builder
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.text.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.text.String()
+}
+
+// TestEachTradeIsLoggedWithoutItsTokens fails if a trade that lands writes no
+// line naming its session and expiry, which the runbook's check reads, or if
+// a line holds the access token or the ID token.
+func TestEachTradeIsLoggedWithoutItsTokens(t *testing.T) {
+	broker := newStubBroker(t, "tok-1")
+	var logs lockedBuffer
+	source, err := NewSource(&Config{BrokerURL: broker.URL, Session: testSessionName, Subject: (&subjects{}).mint,
+		Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.Token(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the trade's log line", func() bool {
+		return strings.Contains(logs.String(), "traded the unit's Google identity for a broker token")
+	})
+	text := logs.String()
+	if !strings.Contains(text, "session="+testSession) || !strings.Contains(text, "expires=") {
+		t.Errorf("the trade's line %q names no session or expiry", text)
+	}
+	if strings.Contains(text, "tok-1") || strings.Contains(text, testSubject) {
+		t.Errorf("the log %q holds a token", text)
 	}
 }

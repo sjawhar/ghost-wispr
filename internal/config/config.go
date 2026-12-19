@@ -13,6 +13,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/sjawhar/ghost-wispr/internal/brokertoken"
 	"github.com/sjawhar/ghost-wispr/internal/call"
 	"github.com/sjawhar/ghost-wispr/internal/logging"
 
@@ -941,9 +942,8 @@ func validate(cfg *Config) []string {
 		}
 	}
 	if cfg.EnvoyBrokerURL != "" {
-		parsed, err := url.Parse(cfg.EnvoyBrokerURL)
-		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-			warnings = append(warnings, fmt.Sprintf("Invalid %sENVOY_BROKER_URL — it must be the secrets broker's absolute URL, http or https; ignoring it, so calls to the Envoy hub carry no credential.", EnvPrefix))
+		if _, err := brokertoken.CheckBrokerURL(cfg.EnvoyBrokerURL); err != nil {
+			warnings = append(warnings, fmt.Sprintf("Invalid %sENVOY_BROKER_URL: %v. It must be the secrets broker's https URL; ignoring it, so calls to the Envoy hub carry no credential.", EnvPrefix, err))
 			cfg.EnvoyBrokerURL = ""
 		}
 	}

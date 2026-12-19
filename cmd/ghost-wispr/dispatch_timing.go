@@ -19,10 +19,14 @@ func newDispatchHTTP(logger *slog.Logger) *http.Client {
 
 // newEnvoyHTTP is the Envoy listener's HTTP client: the envoy package's 10 s
 // bound and its hub transport, presenting credential's broker token when
-// there is one (envoyHubTransport), with the Concierge's registry reads and
-// sends timed (timedCalls).
+// there is one (envoyHubTransport) and then following no redirect, with the
+// Concierge's registry reads and sends timed (timedCalls).
 func newEnvoyHTTP(logger *slog.Logger, credential *brokertoken.Source) *http.Client {
-	return &http.Client{Timeout: 10 * time.Second, Transport: timedCalls{msg: "envoy call", route: envoyRoute, next: envoyHubTransport(credential), logger: logger}}
+	client := &http.Client{Timeout: 10 * time.Second, Transport: timedCalls{msg: "envoy call", route: envoyRoute, next: envoyHubTransport(credential), logger: logger}}
+	if credential != nil {
+		client.CheckRedirect = noRedirect
+	}
+	return client
 }
 
 // timedCalls logs each call's route, status and time to the answer's
