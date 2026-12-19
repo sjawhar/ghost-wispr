@@ -214,8 +214,10 @@ render_config() {
 # that included. With MODE secrets it prints the last entry of GHOST_WISPR_DEEPGRAM_API_KEY and
 # of GHOST_WISPR_DISPATCH_TOKEN, in that order, each from its key to its value's end and then a
 # line feed. An entry that the file ends inside, after a backslash or in an open quote, is closed
-# so that it reads as systemd read it there: a backslash that escapes nothing goes, and the quote is
-# closed; else the line feed after it would join the next line to its value. With MODE keys it
+# so that it reads as systemd read it there, and the line feed after it ends it rather than join
+# the next line to its value: after an unquoted backslash a line feed follows it, which systemd
+# drops as an escaped line break, keeping the value's trailing spaces as the end of the file did;
+# in quotes the backslash that escapes nothing goes and the quote is closed. With MODE keys it
 # prints the key of each entry, one a line. It fails when it cannot read ENV_FILE.
 env_entries() {
   local pl_content
@@ -283,8 +285,9 @@ env_entries() {
           for (k = 1; k <= count; k++) if (entry_key[k] == secret[s]) last = k
           if (!last) continue
           record = substr(text, entry_key_start[last], entry_end[last] - entry_key_start[last])
-          if (entry_state[last] ~ /_escape$/) record = substr(record, 1, length(record) - 1)
-          if (entry_state[last] ~ /^double_quote/) record = record "\""
+          if (entry_state[last] == "value_escape") record = record "\n"
+          else if (entry_state[last] == "double_quote_escape") record = substr(record, 1, length(record) - 1) "\""
+          else if (entry_state[last] == "double_quote") record = record "\""
           else if (entry_state[last] == "single_quote") record = record "\047"
           printf "%s\n", record
         }

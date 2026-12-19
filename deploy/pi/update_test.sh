@@ -2999,9 +2999,10 @@ cmp -s -- <(printf '%s\n' GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_
   || fail "$what: systemd reads no GHOST_WISPR_ENVOY_BROKER_URL entry from the .env it wrote"
 # A failed secret read keeps the secret entries .env has. One that the file ends inside, after a
 # backslash, would join the line after it to its value as systemd reads .env, so it is closed as
-# systemd read it (env_secret_lines): the backslash that escapes nothing goes. The broker's line
-# after it is its own entry; the run fails, as each run whose secret read fails does; and a second
-# such run writes the same bytes and restarts nothing.
+# systemd read it (env_secret_lines): a line feed follows the backslash, which systemd drops as an
+# escaped line break, and the line feed after that ends the entry. The broker's line after it is
+# its own entry; the run fails, as each run whose secret read fails does; and a second such run
+# writes the same bytes and restarts nothing.
 new_pi
 install_set broker
 write_env "$opt/.env" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1
@@ -3012,7 +3013,7 @@ release=broker run_update
 what='envoy-broker, a failed secret read and a token that ends in a backslash'
 expect_run "$what" 10
 expect_env "$what" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
-  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 "$broker_line"
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 "$token_line" '' "$broker_line"
 [[ $'\n'$(lib env_entries keys "$opt/.env")$'\n' == *$'\n'GHOST_WISPR_ENVOY_BROKER_URL$'\n'* ]] \
   || fail "$what: systemd reads no GHOST_WISPR_ENVOY_BROKER_URL entry from the .env it wrote"
 restarted_on "$what"
@@ -3021,22 +3022,30 @@ release=broker run_update
 expect_run "$what, then a second run" 10
 expect_unchanged "$what, then a second run" "$before"
 [[ $(restarts) == 1 ]] || fail "$what, then a second run: restarted the recorder again: $(<"$state/systemctl.log")"
-# env_secret_lines closes each secret entry that the file ends inside as systemd read it there: a
-# backslash that escapes nothing goes, and an open quote is closed, so the line feed after it ends
-# the entry. An entry that ends at a line break stays byte for byte.
-for closed in 'GHOST_WISPR_DISPATCH_TOKEN=tok|GHOST_WISPR_DISPATCH_TOKEN=tok' \
-  "$token_line|GHOST_WISPR_DISPATCH_TOKEN=tok-test-1" \
-  'GHOST_WISPR_DISPATCH_TOKEN="tok|GHOST_WISPR_DISPATCH_TOKEN="tok"' \
-  "GHOST_WISPR_DISPATCH_TOKEN='tok|GHOST_WISPR_DISPATCH_TOKEN='tok'" \
-  "GHOST_WISPR_DISPATCH_TOKEN=\"tok\\|GHOST_WISPR_DISPATCH_TOKEN=\"tok\"" \
-  "GHOST_WISPR_DISPATCH_TOKEN=tok\\\\|GHOST_WISPR_DISPATCH_TOKEN=tok\\\\"; do
-  printf '%s' "${closed%%|*}" >"$work_dir/secret.env"
-  [[ $(lib env_secret_lines "$work_dir/secret.env") == "${closed#*|}" ]] \
-    || fail "envoy-broker: env_secret_lines printed [$(lib env_secret_lines "$work_dir/secret.env")] for [${closed%%|*}], want [${closed#*|}]"
-done
-printf '%s\n' "$token_line" GHOST_WISPR_NOTE=x >"$work_dir/secret.env"
-[[ $(lib env_secret_lines "$work_dir/secret.env") == "$token_line"$'\n'GHOST_WISPR_NOTE=x ]] \
-  || fail "envoy-broker: control: env_secret_lines changed an entry that a line break ends: [$(lib env_secret_lines "$work_dir/secret.env")]"
+# env_secret_lines closes each secret entry that the file ends inside as systemd read it there, so
+# the line feed after it ends the entry: after an unquoted backslash a line feed follows it, which
+# keeps the spaces before the backslash in the value, as the end of the file did; in quotes the
+# backslash that escapes nothing goes and the quote is closed. An entry that a line break ends,
+# and an escaped backslash, stay byte for byte. What it prints, read again, prints the same bytes.
+# secret_closed WRITTEN WANT: env_secret_lines prints WANT for a .env of WRITTEN alone, and the
+# same WANT for a .env of WANT.
+secret_closed() {
+  printf '%s' "$1" >"$work_dir/secret.env"
+  cmp -s -- <(lib env_secret_lines "$work_dir/secret.env") <(printf '%s' "$2") \
+    || fail "envoy-broker: env_secret_lines printed [$(lib env_secret_lines "$work_dir/secret.env" | od -c)] for [$1], want [$2]"
+  printf '%s' "$2" >"$work_dir/secret.env"
+  cmp -s -- <(lib env_secret_lines "$work_dir/secret.env") <(printf '%s' "$2") \
+    || fail "envoy-broker: env_secret_lines did not print [$2] again for itself"
+}
+readonly token=GHOST_WISPR_DISPATCH_TOKEN
+secret_closed "$token=tok" "$token=tok"$'\n'
+secret_closed "$token_line" "$token_line"$'\n\n'
+secret_closed "$token=tok "$'\\' "$token=tok "$'\\\n\n'
+secret_closed "$token=\"tok" "$token=\"tok\""$'\n'
+secret_closed "$token='tok" "$token='tok'"$'\n'
+secret_closed "$token=\"tok"$'\\' "$token=\"tok\""$'\n'
+secret_closed "$token=tok"$'\\\\' "$token=tok"$'\\\\\n'
+secret_closed "$token_line"$'\n'GHOST_WISPR_NOTE=x$'\n' "$token_line"$'\n'GHOST_WISPR_NOTE=x$'\n'
 # The operator's own entry, an empty one too, is the one entry: nothing changes, nothing restarts.
 for own in GHOST_WISPR_ENVOY_BROKER_URL=https://broker.example.test GHOST_WISPR_ENVOY_BROKER_URL= \
   $'\tGHOST_WISPR_ENVOY_BROKER_URL = https://broker.example.test'; do
