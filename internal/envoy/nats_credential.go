@@ -1,6 +1,7 @@
 package envoy
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -151,33 +152,56 @@ func (c *natsCredential) Dial(network, address string) (net.Conn, error) {
 // it reads begin with what it looks for.
 const handshakeLineLimit = 256
 
-// handshakeConn is a connection a dial opened, whose bytes it reads as nats.go
-// reads them until the server has answered the CONNECT: a PONG admits it
-// (natsCredential.admitted), and an -ERR whose text begins "Authorization
-// Violation", nats-server's refusal of a CONNECT's credential, refuses the
-// token this connection's CONNECT presented (refusedAt). The refusal is so
-// counted at the attempt that made it, against its own token: nats.go reports
-// it to an error handler later, on another goroutine, by when a later dial may
-// have taken another token. Any other -ERR, such as an admitted user's expiry,
-// is no refusal. Bytes after the answer pass unread.
+// handshakeConn is a connection a dial opened, which reads the server's answer
+// to its CONNECT as nats.go reads it: once the connection has written its
+// CONNECT, a PONG admits it (natsCredential.admitted), and an -ERR whose text
+// begins "Authorization Violation", nats-server's refusal of a CONNECT's
+// credential, refuses the token this connection's CONNECT presented
+// (refusedAt). The refusal is so counted at the attempt that made it, against
+// its own token: nats.go reports it to an error handler later, on another
+// goroutine, by when a later dial may have taken another token. Bytes before
+// the CONNECT, which nats.go rejects or reads as the server's INFO, any other
+// -ERR, such as an admitted user's expiry, and bytes after the answer count
+// for nothing.
 type handshakeConn struct {
 	net.Conn
 	credential *natsCredential
 	token      string
+	connected  atomic.Bool // the CONNECT was written
 	answered   atomic.Bool
-	line       []byte // read before answered alone, by nats.go's one reader at a time
+	line       []byte // read between the two alone, by nats.go's one reader at a time
+}
+
+func (h *handshakeConn) Write(p []byte) (int, error) {
+	n, err := h.Conn.Write(p)
+	h.wrote(p[:n])
+	return n, err
 }
 
 func (h *handshakeConn) Read(p []byte) (int, error) {
 	n, err := h.Conn.Read(p)
-	if n > 0 && !h.answered.Load() {
-		h.scan(p[:n])
-	}
+	h.observe(p[:n])
 	return n, err
 }
 
-// scan reads data's lines until the CONNECT's answer.
-func (h *handshakeConn) scan(data []byte) {
+// connectProto begins the first protocol line a client writes once it has
+// read the server's INFO.
+var connectProto = []byte("CONNECT ")
+
+// wrote arms the reader once the connection has written its CONNECT, which
+// nats.go writes first on it.
+func (h *handshakeConn) wrote(data []byte) {
+	if !h.connected.Load() && bytes.HasPrefix(data, connectProto) {
+		h.connected.Store(true)
+	}
+}
+
+// observe reads data, bytes the server sent, between the CONNECT and its
+// answer.
+func (h *handshakeConn) observe(data []byte) {
+	if len(data) == 0 || !h.connected.Load() || h.answered.Load() {
+		return
+	}
 	for _, b := range data {
 		if b != '\n' {
 			if len(h.line) < handshakeLineLimit {

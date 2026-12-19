@@ -592,10 +592,35 @@ func TestATokenTheHubRefusesTwiceIsDropped(t *testing.T) {
 	}
 }
 
-// handshake answers h's CONNECT with the server's lines, as nats.go reads
-// them.
+// handshake has h read the server's INFO, write its CONNECT, and read the
+// server's lines in answer, as nats.go does.
 func handshake(h *handshakeConn, lines ...string) {
-	h.scan([]byte(`INFO {"server_id":"fake","nonce":"n"}` + "\r\n" + strings.Join(lines, "\r\n") + "\r\n"))
+	h.observe([]byte(`INFO {"server_id":"fake","nonce":"n"}` + "\r\n"))
+	h.wrote([]byte(`CONNECT {"auth_token":"` + h.token + `"}` + "\r\nPING\r\n"))
+	h.observe([]byte(strings.Join(lines, "\r\n") + "\r\n"))
+}
+
+// TestBytesBeforeTheCONNECTCountForNothing fails if a server's lines that come
+// before the connection wrote its CONNECT, which nats.go rejects or reads as
+// the server's INFO, and which no token was presented for, count a refusal of
+// the dial's token or reset the count. A refusal read after the CONNECT is the
+// control: it counts.
+func TestBytesBeforeTheCONNECTCountForNothing(t *testing.T) {
+	source := &fakeCredential{token: "tok-1", expiry: time.Now().Add(time.Hour)}
+	credential := newNATSCredential(source, slog.New(slog.DiscardHandler), testCredentialRetry)
+	refused := []byte("-ERR 'Authorization Violation'\r\n")
+	for range 2 {
+		(&handshakeConn{credential: credential, token: "tok-1"}).observe(refused)
+	}
+	if _, dropped := source.state(); len(dropped) != 0 {
+		t.Fatalf("two refusals read before any CONNECT dropped %q", dropped)
+	}
+	handshake(&handshakeConn{credential: credential, token: "tok-1"}, string(refused[:len(refused)-2]))
+	(&handshakeConn{credential: credential, token: "tok-1"}).observe([]byte("PONG\r\n")) // before a CONNECT: no admission
+	handshake(&handshakeConn{credential: credential, token: "tok-1"}, string(refused[:len(refused)-2]))
+	if _, dropped := source.state(); len(dropped) != 1 || dropped[0] != "tok-1" {
+		t.Fatalf("two refusals after CONNECTs, a PONG before any between them, dropped %q, want tok-1", dropped)
+	}
 }
 
 // TestRefusalsCountPerTokenAndOneDropPerOutage holds the count the drops above
