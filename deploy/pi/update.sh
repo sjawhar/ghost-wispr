@@ -321,12 +321,14 @@ read_secrets() {
 
 # render_env OUT writes the .env to install (R9), mode 0600: GHOST_WISPR_ADDR and
 # GOOGLE_API_USE_CLIENT_CERTIFICATE, then the two secret lines pi-secrets wrote, or the ones systemd
-# reads from the current .env when it failed, then every other line of the current .env but the
-# variables Ghost Wispr no longer reads, then, when the current .env names no secrets broker, the
-# line that names it (envoy_broker_line, from pi.env's PI_HOST and PI_ENVOY_BROKER_SERVICE), on a
-# line of its own; broker_named is then that line's address.
+# reads from the current .env when it failed, then, when the current .env has no entry that names
+# the secrets broker, the line that names it (envoy_broker_line, from pi.env's PI_HOST and
+# PI_ENVOY_BROKER_SERVICE), and broker_named is its address; then every other line of the current
+# .env but the variables Ghost Wispr no longer reads. The broker's line comes before the operator's
+# bytes, which can end in a backslash or with no line feed, so nothing of theirs joins it.
 render_env() {
-  local out=$1 env=$DEPLOY_DIR/.env broker
+  local out=$1 env=$DEPLOY_DIR/.env broker last
+  broker=$(envoy_broker_line "${PI_HOST:-}" "${PI_ENVOY_BROKER_SERVICE:-}" "$env") || return 1
   printf '%s\n' GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false >"$out" || return 1
   chmod 0600 "$out" || return 1
   if [[ -n $secrets_file ]]; then
@@ -334,18 +336,17 @@ render_env() {
   elif [[ -f $env ]]; then
     env_secret_lines "$env" >>"$out" || return 1
   fi
-  if [[ -f $env ]]; then
-    env_kept_lines "$env" >>"$out" || return 1
-  fi
-  broker=$(envoy_broker_line "${PI_HOST:-}" "${PI_ENVOY_BROKER_SERVICE:-}" "$env") || return 1
   broker_named=''
   if [[ -n $broker ]]; then
-    # An .env whose last line has no line feed would join the two lines.
-    if [[ -n $(tail -c 1 -- "$out") ]]; then
+    last=$(tail -c 1 -- "$out") || return 1
+    if [[ -n $last ]]; then
       printf '\n' >>"$out" || return 1
     fi
     printf '%s\n' "$broker" >>"$out" || return 1
     broker_named=${broker#*=}
+  fi
+  if [[ -f $env ]]; then
+    env_kept_lines "$env" >>"$out" || return 1
   fi
 }
 

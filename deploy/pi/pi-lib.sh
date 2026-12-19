@@ -25,9 +25,9 @@ PI_LIB_OWNED_ENV_VARIABLES='GHOST_WISPR_ADDR|GOOGLE_API_USE_CLIENT_CERTIFICATE|G
 PI_LIB_CONFIG_FILE_VARIABLE='GHOST_WISPR_CONFIG'
 # The variables that would override the config's Envoy settings, envoy_enabled, envoy_hub_url and
 # concierge.envoy_url: each variable internal/config's applyEnvOverrides reads for an Envoy setting
-# of the config. GHOST_WISPR_ENVOY_BROKER_URL is not one: no config sets the broker. The nightly
-# update writes its .env line when .env has none (envoy_broker_line), and an operator's own line
-# stays, so no check refuses it and env_kept_lines keeps it.
+# of the config. GHOST_WISPR_ENVOY_BROKER_URL is not one: no config sets the broker. update.sh writes
+# its .env line when .env has no such entry (envoy_broker_line), and an operator's own entry stays,
+# so no check refuses it and env_kept_lines keeps it.
 PI_LIB_ENVOY_OVERRIDE_VARIABLES='GHOST_WISPR_ENVOY_ENABLED|GHOST_WISPR_ENVOY_HUB_URL|GHOST_WISPR_CONCIERGE_ENVOY_URL'
 # The .env variable that names the secrets broker, where the recorder trades its Google identity for
 # the token each of its calls to the Envoy hub presents (README, "Envoy events").
@@ -213,7 +213,8 @@ render_config() {
 # the variables Ghost Wispr no longer reads, each from the start of its line to its line break,
 # that included. With MODE secrets it prints the last entry of GHOST_WISPR_DEEPGRAM_API_KEY and
 # of GHOST_WISPR_DISPATCH_TOKEN, in that order, each from its key to its value's end and then a
-# line feed. It fails when it cannot read ENV_FILE.
+# line feed. With MODE keys it prints the key of each entry, one a line. It fails when it cannot
+# read ENV_FILE.
 env_entries() {
   local pl_content
   [[ -r $2 ]] || return 1
@@ -270,6 +271,8 @@ env_entries() {
           }
         }
         printf "%s", out substr(text, at)
+      } else if (mode == "keys") {
+        for (k = 1; k <= count; k++) printf "%s\n", entry_key[k]
       } else {
         split("GHOST_WISPR_DEEPGRAM_API_KEY GHOST_WISPR_DISPATCH_TOKEN", secret, " ")
         for (s = 1; s <= 2; s++) {
@@ -315,18 +318,17 @@ config_override_names() {
 # update.sh passes pi.env's PI_HOST, the Pi's tailnet name, and PI_ENVOY_BROKER_SERVICE, the name of
 # the broker's Tailscale Service, which answers at SERVICE.TAILNET on the Pi's tailnet: the line's
 # address is put together on the Pi, and no file of this repository holds it. It prints nothing when
-# a line of ENV_FILE sets the variable already, read as config_override_names reads a line, so an
-# operator's own line stays the one systemd reads, an empty one that turns the broker off too; and
+# an entry of ENV_FILE, read as systemd reads it (env_entries), sets the variable already, so an
+# operator's own entry stays the one systemd reads, an empty one that turns the broker off too; and
 # nothing when SERVICE is not one DNS label or HOST not a DNS name of two labels or more. ENV_FILE
-# may be absent: a new Pi has no .env before its first update. It fails when it cannot read ENV_FILE.
+# may be absent: a new Pi has no .env before its first update. It fails when ENV_FILE is there and
+# it cannot read it.
 envoy_broker_line() {
-  local pl_label='[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?' pl_status=0
+  local pl_label='[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?' pl_keys
   [[ $2 =~ ^$pl_label$ && $1 =~ ^$pl_label(\.$pl_label)+$ ]] || return 0
-  if [[ -e $3 ]]; then
-    [[ -r $3 ]] || return 1
-    tr '\r' '\n' <"$3" | grep -E "^[[:space:]]*(export[[:space:]]+)?${PI_LIB_ENVOY_BROKER_VARIABLE}[[:space:]]*=" >/dev/null || pl_status=$?
-    ((pl_status <= 1)) || return 1
-    ((pl_status == 1)) || return 0
+  if [[ -e $3 || -L $3 ]]; then
+    pl_keys=$(env_entries keys "$3") || return 1
+    [[ $'\n'$pl_keys$'\n' != *$'\n'"$PI_LIB_ENVOY_BROKER_VARIABLE"$'\n'* ]] || return 0
   fi
   printf '%s=https://%s.%s\n' "$PI_LIB_ENVOY_BROKER_VARIABLE" "$2" "${1#*.}"
 }

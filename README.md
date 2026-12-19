@@ -1224,9 +1224,10 @@ checks each proof against that URL; and `envoy_hub_url` and `concierge.envoy_url
 listener's public URL, since the listener checks each proof against it. Another name or an address
 of the same server fails every proof. Without the variable, each call reaches the hub with no
 credential, which the hub still takes from a tailnet device, and the start logs that. On the office
-Pi, the nightly update writes the variable's `.env` line when `.env` has none, from `pi.env`'s
-`PI_HOST` and `PI_ENVOY_BROKER_SERVICE` (docs/pi-setup.md, "Give the recorder its broker"). The
-CLI's probes (`agent-probe`, `joined-probe`) and its other Envoy reads present no token.
+Pi, `update.sh` writes the variable's `.env` line when `.env` has no such entry, at each nightly
+update and each start of the recorder, from `pi.env`'s `PI_HOST` and `PI_ENVOY_BROKER_SERVICE`
+(docs/pi-setup.md, "Give the recorder its broker"). The CLI's probes (`agent-probe`,
+`joined-probe`) and its other Envoy reads present no token.
 
 ## Development
 
