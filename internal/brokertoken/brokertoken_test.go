@@ -1045,10 +1045,19 @@ func TestAHubThatRepeatsTheTokenReachesNoListenerError(t *testing.T) {
 			}
 			go func() {
 				defer func() { _ = conn.Close() }()
-				if _, err := http.ReadRequest(bufio.NewReader(conn)); err == nil {
-					// Go reads the status code first, then quotes a version it cannot parse.
-					_, _ = io.WriteString(conn, token+" 200 OK\r\n\r\n")
+				req, err := http.ReadRequest(bufio.NewReader(conn))
+				if err != nil {
+					return
 				}
+				if strings.HasSuffix(req.URL.Path, "/ses-trailer") {
+					// A 200 whose chunked body ends in a trailer line Go cannot
+					// parse, which its body read quotes.
+					_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"+
+						"2\r\n{}\r\n0\r\n"+token+" is no trailer\r\n\r\n")
+					return
+				}
+				// Go reads the status code first, then quotes a version it cannot parse.
+				_, _ = io.WriteString(conn, token+" 200 OK\r\n\r\n")
 			}()
 		}
 	}()
@@ -1068,6 +1077,7 @@ func TestAHubThatRepeatsTheTokenReachesNoListenerError(t *testing.T) {
 	_, textErr := listener.Lookup(t.Context(), "ses-text")
 	_, listErr := listener.Sessions(t.Context(), "", "")
 	_, garbledErr := garbledListener.Lookup(t.Context(), "ses-other")
+	_, trailerErr := garbledListener.Lookup(t.Context(), "ses-trailer")
 	for name, err := range map[string]error{"the refusal": lookupErr, "the repeated key": repeatedErr, "the huge number": hugeErr, "the text": textErr, "the redirect": listErr} {
 		var refused *envoy.ListenerError
 		if !errors.As(err, &refused) {
@@ -1083,8 +1093,14 @@ func TestAHubThatRepeatsTheTokenReachesNoListenerError(t *testing.T) {
 	if garbledErr == nil || strings.Contains(garbledErr.Error(), token) || !strings.Contains(garbledErr.Error(), `malformed HTTP version "(withheld)"`) {
 		t.Errorf("the garbled response's error = %v, want the transport's words with the token withheld", garbledErr)
 	}
+	if trailerErr == nil || strings.Contains(trailerErr.Error(), token) || !strings.Contains(trailerErr.Error(), "(withheld) is no trailer") {
+		t.Errorf("the malformed trailer's error = %v, want the body read's words with the token withheld", trailerErr)
+	}
 	var refused *envoy.ListenerError
 	if errors.As(lookupErr, &refused) && refused.Message != "(withheld) is refused" {
 		t.Errorf("control: the refusal's error = %q, want the rest of the hub's words", refused.Message)
+	}
+	if !errors.As(textErr, &refused) || refused.Message != "(the hub's answer is withheld: it is not JSON)" {
+		t.Errorf("the plain-text refusal reached the listener as %v, want the fixed withheld answer", textErr)
 	}
 }

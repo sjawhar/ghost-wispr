@@ -542,12 +542,12 @@ func (t *transport) RoundTrip(r *http.Request) (*http.Response, error) {
 	resp, err := t.base.RoundTrip(presented)
 	if err != nil {
 		// Go's errors quote a peer's malformed status or header line.
-		if text := err.Error(); strings.Contains(text, token) {
-			return nil, errors.New(strings.ReplaceAll(text, token, "(withheld)"))
-		}
-		return nil, err
+		return nil, withoutToken(err, token)
 	}
 	if resp.StatusCode/100 == 2 {
+		// The body is handed on as it is; an error reading it, such as one
+		// quoting a malformed chunk trailer, is not.
+		resp.Body = &scrubbedReads{ReadCloser: resp.Body, token: token}
 		return resp, nil
 	}
 	// The caller follows no redirect, and Go's client quotes a Location it
@@ -557,6 +557,30 @@ func (t *transport) RoundTrip(r *http.Request) (*http.Response, error) {
 		t.source.drop(token)
 	}
 	return resp, nil
+}
+
+// withoutToken is err, or an error of its text with each copy of token
+// replaced by "(withheld)" where it holds one.
+func withoutToken(err error, token string) error {
+	if text := err.Error(); strings.Contains(text, token) {
+		return errors.New(strings.ReplaceAll(text, token, "(withheld)"))
+	}
+	return err
+}
+
+// scrubbedReads is a successful answer's body whose read errors carry no copy
+// of token; its bytes are the answer's own.
+type scrubbedReads struct {
+	io.ReadCloser
+	token string
+}
+
+func (b *scrubbedReads) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		err = withoutToken(err, b.token)
+	}
+	return n, err
 }
 
 // present is a copy of r that carries the source's token and a proof of its
