@@ -20,13 +20,14 @@ readonly pi="$work_dir/pi"
 readonly opt="$pi/opt" units="$pi/units" root="$pi/root" state="$pi/state" device_key="$pi/key.pem"
 readonly releases="$work_dir/releases" bin="$work_dir/bin" timeout_bin="$work_dir/timeout-bin" fakes="$work_dir/fakes"
 
-# The cases of the spec's check c-update (dispatch://INFRA-5935/spec v5), and those of GPT-6.1 Sol's
-# reviews of #212, durable-writes, power-cut and half-replaced-updater, each of which begin names.
+# The cases of the spec's check c-update (dispatch://INFRA-5935/spec v5), those of GPT-6.1 Sol's
+# reviews of #212, durable-writes, power-cut and half-replaced-updater, and envoy-broker, the .env
+# line that names the secrets broker (dispatch://INFRA-7414), each of which begin names.
 readonly case_names=(whole-set system-files-unchanged env-lines local-settings-untouched override-refused
   drop-in-refused rollback-whole-set journald-activation partial-install same-commit-different-set transition
   no-binary-yet prev-copy-by-rename busy-session busy-call busy-during-download held-link-versions bad-manifest
   secrets-only-change secrets-read-fails pi-secrets-hangs certificate release-and-certificate secrets-mode
-  drift launcher half-replaced-updater unit-limits durable-writes power-cut)
+  drift launcher half-replaced-updater unit-limits durable-writes power-cut envoy-broker)
 current_case=setup
 ran_cases=' '
 
@@ -2918,6 +2919,213 @@ in_one_second 100500 099500
 expect_run 'secrets-only-change, .env 1 ms before the start, across a tenth of a second' 0 "ghost-wispr update: already current at commit $commit_b"
 expect_no_output 'secrets-only-change, .env 1 ms before the start' 'restarting it'
 [[ $(restarts) == 0 ]] || fail "secrets-only-change, .env 1 ms before the start: restarted a recorder that started on it"
+
+begin envoy-broker
+# envoy-broker (dispatch://INFRA-7414): when .env has no entry that names the secrets broker, read
+# as systemd reads it, the nightly update names it, as
+# GHOST_WISPR_ENVOY_BROKER_URL=https://PI_ENVOY_BROKER_SERVICE.<PI_HOST past its first label>, from
+# the installed pi.env, on a line of its own before the operator's lines, so the recorder's calls to
+# the Envoy hub present a broker token with no step on the Pi. The recorder restarts on that .env
+# once, while it is free, and a second run changes nothing. An operator's own entry, an empty one
+# that turns the broker off too, stays the one entry. Busy when the run starts, or a session or a
+# call that starts during the swap: .env stays as it was, nothing restarts, and the run exits 0, so
+# the line goes in at a later run. Every other case's pi.env sets neither setting, and its .env gets
+# no broker line: their exact .env is the control. Breaks they catch: a render that never adds the
+# line; one that adds a second entry beside an operator's, which systemd would read; one whose line
+# an operator's last line, with a backslash and no line feed, swallows; one that restarts a busy
+# recorder for it.
+commit_broker=$(printf 'b0%.0s' {1..20})
+readonly commit_broker broker_line=GHOST_WISPR_ENVOY_BROKER_URL=https://secrets.example.test
+make_release broker "$commit_broker"
+printf '%s\n' PI_HOST=ghost-wispr.example.test PI_ENVOY_BROKER_SERVICE=secrets \
+  >>"$releases/broker/ghost-wispr-pi-deploy/pi.env"
+pack_release broker
+# restarted_on WHAT: update.sh restarted the recorder once, on the files installed now.
+restarted_on() {
+  [[ $(restarts) == 1 ]] || fail "$1: restarted the recorder $(restarts) times, want once: $(<"$state/systemctl.log")"
+  grep -Fqx "restart binary=$(sha "$opt/ghost-wispr") env=$(sha "$opt/.env") config=$(sha "$opt/ghost-wispr.yaml") crt=$(sha "$opt/device.crt")" \
+    "$state/systemctl.log" || fail "$1: did not restart the recorder on the installed files: $(<"$state/systemctl.log")"
+}
+new_pi
+install_set broker
+save_installed "$work_dir/before-broker"
+release=broker run_update
+expect_run envoy-broker 0 "ghost-wispr update: already current at commit $commit_broker" \
+  'ghost-wispr update: .env names the secrets broker https://secrets.example.test'
+expect_env envoy-broker GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 "$broker_line" GHOST_WISPR_JABRA_MUTE_BUTTON=false
+cmp -s -- "$work_dir/before-broker/.env" "$opt/.env.prev" || fail 'envoy-broker: .env.prev is not the .env before'
+expect_set_of envoy-broker broker
+restarted_on envoy-broker
+before=$(snapshot)
+release=broker run_update
+expect_run 'envoy-broker, a second run' 0 "ghost-wispr update: already current at commit $commit_broker"
+expect_unchanged 'envoy-broker, a second run' "$before"
+[[ $(restarts) == 1 ]] || fail "envoy-broker, a second run: restarted the recorder again: $(<"$state/systemctl.log")"
+expect_no_output 'envoy-broker, a second run' 'names the secrets broker'
+# The first install of a release that brings the settings: this run renders .env from the pi.env
+# installed before it, which has neither, and the recorder's own start, update.sh secrets in its
+# ExecStartPre, names the broker from the new pi.env before the recorder reads .env. One restart,
+# and the next run, which renders the same bytes, changes nothing and restarts nothing.
+new_pi
+install_set a
+release=broker run_update
+what='envoy-broker, the install of the release that brings the settings'
+expect_run "$what" 0 "ghost-wispr update: installed commit $commit_broker (invocation test-invocation-7)"
+expect_env "$what" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 "$broker_line" GHOST_WISPR_JABRA_MUTE_BUTTON=false
+restarted_on "$what"
+grep -Fqx 'ghost-wispr update: .env names the secrets broker https://secrets.example.test' "$state/journal.log" \
+  || fail "$what: the recorder's start did not name the broker: $(<"$state/journal.log")"
+before=$(snapshot)
+release=broker run_update
+expect_run "$what, then a run" 0 "ghost-wispr update: already current at commit $commit_broker"
+expect_unchanged "$what, then a run" "$before"
+[[ $(restarts) == 1 ]] || fail "$what, then a run: restarted the recorder again: $(<"$state/systemctl.log")"
+# An operator's last line that ends in a backslash with no line feed would swallow a line written
+# after it, as systemd reads .env: the broker's line comes before it, and systemd reads its entry.
+readonly note_line=GHOST_WISPR_NOTE=ends-in-a-backslash$'\\' token_line=GHOST_WISPR_DISPATCH_TOKEN=tok-test-1$'\\'
+new_pi
+install_set broker
+printf '%s' "$note_line" >>"$opt/.env"
+mark_recorder_started
+release=broker run_update
+what='envoy-broker, a last line that ends in a backslash'
+expect_run "$what" 0 "ghost-wispr update: already current at commit $commit_broker"
+cmp -s -- <(printf '%s\n' GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 "$broker_line" GHOST_WISPR_JABRA_MUTE_BUTTON=false &&
+  printf '%s' "$note_line") "$opt/.env" || fail "$what: .env is not as written: $(<"$opt/.env")"
+[[ $'\n'$(lib env_entries keys "$opt/.env")$'\n' == *$'\n'GHOST_WISPR_ENVOY_BROKER_URL$'\n'* ]] \
+  || fail "$what: systemd reads no GHOST_WISPR_ENVOY_BROKER_URL entry from the .env it wrote"
+# A failed secret read keeps the secret entries .env has. One that the file ends inside, after a
+# backslash, would join the line after it to its value as systemd reads .env, so it is closed as
+# systemd read it (env_secret_lines): a line feed follows the backslash, which systemd drops as an
+# escaped line break, and the line feed after that ends the entry. The broker's line after it is
+# its own entry; the run fails, as each run whose secret read fails does; and a second such run
+# writes the same bytes and restarts nothing.
+new_pi
+install_set broker
+write_env "$opt/.env" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1
+printf '%s' "$token_line" >>"$opt/.env"
+mark_recorder_started
+echo fail >"$state/pi-secrets-mode"
+release=broker run_update
+what='envoy-broker, a failed secret read and a token that ends in a backslash'
+expect_run "$what" 10
+expect_env "$what" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 "$token_line" '' "$broker_line"
+[[ $'\n'$(lib env_entries keys "$opt/.env")$'\n' == *$'\n'GHOST_WISPR_ENVOY_BROKER_URL$'\n'* ]] \
+  || fail "$what: systemd reads no GHOST_WISPR_ENVOY_BROKER_URL entry from the .env it wrote"
+restarted_on "$what"
+before=$(snapshot)
+release=broker run_update
+expect_run "$what, then a second run" 10
+expect_unchanged "$what, then a second run" "$before"
+[[ $(restarts) == 1 ]] || fail "$what, then a second run: restarted the recorder again: $(<"$state/systemctl.log")"
+# env_secret_lines closes each secret entry that the file ends inside as systemd read it there, so
+# the line feed after it ends the entry: after an unquoted backslash a line feed follows it, which
+# keeps the spaces before the backslash in the value, as the end of the file did; in quotes the
+# backslash that escapes nothing goes and the quote is closed. An entry that a line break ends,
+# and an escaped backslash, stay byte for byte. What it prints, read again, prints the same bytes.
+# secret_closed WRITTEN WANT: env_secret_lines prints WANT for a .env of WRITTEN alone, and the
+# same WANT for a .env of WANT.
+secret_closed() {
+  printf '%s' "$1" >"$work_dir/secret.env"
+  cmp -s -- <(lib env_secret_lines "$work_dir/secret.env") <(printf '%s' "$2") \
+    || fail "envoy-broker: env_secret_lines printed [$(lib env_secret_lines "$work_dir/secret.env" | od -c)] for [$1], want [$2]"
+  printf '%s' "$2" >"$work_dir/secret.env"
+  cmp -s -- <(lib env_secret_lines "$work_dir/secret.env") <(printf '%s' "$2") \
+    || fail "envoy-broker: env_secret_lines did not print [$2] again for itself"
+}
+readonly token=GHOST_WISPR_DISPATCH_TOKEN
+secret_closed "$token=tok" "$token=tok"$'\n'
+secret_closed "$token_line" "$token_line"$'\n\n'
+secret_closed "$token=tok "$'\\' "$token=tok "$'\\\n\n'
+secret_closed "$token=\"tok" "$token=\"tok\""$'\n'
+secret_closed "$token='tok" "$token='tok'"$'\n'
+secret_closed "$token=\"tok"$'\\' "$token=\"tok\""$'\n'
+secret_closed "$token=tok"$'\\\\' "$token=tok"$'\\\\\n'
+secret_closed "$token_line"$'\n'GHOST_WISPR_NOTE=x$'\n' "$token_line"$'\n'GHOST_WISPR_NOTE=x$'\n'
+# The operator's own entry, an empty one too, is the one entry: nothing changes, nothing restarts.
+for own in GHOST_WISPR_ENVOY_BROKER_URL=https://broker.example.test GHOST_WISPR_ENVOY_BROKER_URL= \
+  $'\tGHOST_WISPR_ENVOY_BROKER_URL = https://broker.example.test'; do
+  what="envoy-broker, the operator's entry [$own]"
+  new_pi
+  install_set broker
+  printf '%s\n' "$own" >>"$opt/.env"
+  mark_recorder_started
+  before=$(snapshot)
+  release=broker run_update
+  expect_run "$what" 0 "ghost-wispr update: already current at commit $commit_broker"
+  expect_unchanged "$what" "$before"
+  [[ $(restarts) == 0 ]] || fail "$what: restarted the recorder: $(<"$state/systemctl.log")"
+done
+# Lines that systemd reads as no such entry, an export line and one inside another variable's quoted
+# value: the broker's line goes in beside them, and they stay as written.
+new_pi
+install_set broker
+printf '%s\n' 'export GHOST_WISPR_ENVOY_BROKER_URL=https://broker.example.test' 'GHOST_WISPR_NOTE="first line' \
+  'GHOST_WISPR_ENVOY_BROKER_URL=inside a value"' >>"$opt/.env"
+mark_recorder_started
+release=broker run_update
+what='envoy-broker, lines that set no entry'
+expect_run "$what" 0 "ghost-wispr update: already current at commit $commit_broker"
+expect_env "$what" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 "$broker_line" GHOST_WISPR_JABRA_MUTE_BUTTON=false \
+  'export GHOST_WISPR_ENVOY_BROKER_URL=https://broker.example.test' 'GHOST_WISPR_NOTE="first line' \
+  'GHOST_WISPR_ENVOY_BROKER_URL=inside a value"'
+restarted_on "$what"
+# Busy when the run starts: nothing changes. A session or a call that starts during the swap: .env
+# goes back, and nothing restarts.
+for busy in "${busy_cases[@]:0:2}"; do
+  what="envoy-broker, ${busy#*|} when the run starts"
+  new_pi
+  install_set broker
+  printf '%s\n' "${busy%%|*}" >"$state/status"
+  before=$(snapshot)
+  release=broker run_update
+  expect_run "$what" 0 "ghost-wispr update: ${busy#*|}; leaving the current release in place"
+  expect_unchanged "$what" "$before"
+  [[ $(restarts) == 0 ]] || fail "$what: restarted the recorder: $(<"$state/systemctl.log")"
+  what="envoy-broker, ${busy#*|} during the swap"
+  new_pi
+  install_set broker
+  save_installed "$work_dir/before-broker"
+  printf '%s\n' IDLE IDLE "${busy%%|*}" >"$state/status"
+  release=broker run_update
+  expect_run "$what" 0 "ghost-wispr update: ${busy#*|}; leaving the current release in place"
+  [[ $(restarts) == 0 ]] || fail "$what: restarted the recorder: $(<"$state/systemctl.log")"
+  expect_installed_is "$what" "$work_dir/before-broker" .env
+  expect_no_output "$what" 'names the secrets broker'
+done
+# envoy_broker_line, which puts the line together: the address from a tailnet name and a Service
+# name, and nothing beside an entry that sets the variable, read as systemd reads one (past spaces
+# and tabs, with spaces before the =, an empty value, after a carriage return), or for a name that
+# is not a DNS name. A comment, a longer variable, a line that holds the name past its start, an
+# export line and a line inside another variable's quoted value name no broker. It fails on an .env
+# it cannot read, here a directory, rather than name a broker beside entries it could not see.
+broker_host=ghost-wispr.example.test
+[[ $(lib envoy_broker_line "$broker_host" secrets "$work_dir/no-such.env") == "$broker_line" ]] \
+  || fail 'envoy-broker: envoy_broker_line named no broker for a Pi with no .env yet'
+printf '%s\n' '# GHOST_WISPR_ENVOY_BROKER_URL=x' GHOST_WISPR_ENVOY_BROKER_URL_OLD=x 'X=GHOST_WISPR_ENVOY_BROKER_URL=x' \
+  'export GHOST_WISPR_ENVOY_BROKER_URL=x' 'GHOST_WISPR_NOTE="a value' 'GHOST_WISPR_ENVOY_BROKER_URL=in it"' >"$work_dir/unnamed.env"
+[[ $(lib envoy_broker_line "$broker_host" secrets "$work_dir/unnamed.env") == "$broker_line" ]] \
+  || fail 'envoy-broker: envoy_broker_line named no broker for an .env that names none'
+for named in GHOST_WISPR_ENVOY_BROKER_URL=x GHOST_WISPR_ENVOY_BROKER_URL= $'\tGHOST_WISPR_ENVOY_BROKER_URL = x' \
+  $'A=1\rGHOST_WISPR_ENVOY_BROKER_URL=x'; do
+  printf '%s\n' "$named" >"$work_dir/named.env"
+  line=$(lib envoy_broker_line "$broker_host" secrets "$work_dir/named.env") || fail "envoy-broker: envoy_broker_line failed on [$named]"
+  [[ -z $line ]] || fail "envoy-broker: envoy_broker_line named a second broker beside [$named]: $line"
+done
+for names in 'ghost-wispr|secrets' "$broker_host|" "$broker_host|sec.rets" "$broker_host|-secrets" "$broker_host.|secrets" \
+  "$broker_host|secrets/x" 'ghost-wispr..test|secrets'; do
+  line=$(lib envoy_broker_line "${names%%|*}" "${names#*|}" "$work_dir/no-such.env") || fail "envoy-broker: envoy_broker_line failed on [$names]"
+  [[ -z $line ]] || fail "envoy-broker: envoy_broker_line named a broker from [$names]: $line"
+done
+mkdir -p -- "$work_dir/env-dir"
+if line=$(lib envoy_broker_line "$broker_host" secrets "$work_dir/env-dir" 2>/dev/null); then
+  fail "envoy-broker: envoy_broker_line succeeded on an .env it cannot read, and printed [$line]"
+fi
 
 begin secrets-read-fails
 # secrets-read-fails: pi-secrets fails (Secret Manager down, or a grant gone): .env keeps the secret

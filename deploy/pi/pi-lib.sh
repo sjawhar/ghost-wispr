@@ -25,10 +25,13 @@ PI_LIB_OWNED_ENV_VARIABLES='GHOST_WISPR_ADDR|GOOGLE_API_USE_CLIENT_CERTIFICATE|G
 PI_LIB_CONFIG_FILE_VARIABLE='GHOST_WISPR_CONFIG'
 # The variables that would override the config's Envoy settings, envoy_enabled, envoy_hub_url and
 # concierge.envoy_url: each variable internal/config's applyEnvOverrides reads for an Envoy setting
-# of the config. GHOST_WISPR_ENVOY_BROKER_URL is not one: no config sets the broker, and the Pi's
-# .env line is the one place it is given (docs/pi-setup.md, "Give the recorder its broker"), so no
-# check refuses it and env_kept_lines keeps it.
+# of the config. GHOST_WISPR_ENVOY_BROKER_URL is not one: no config sets the broker. update.sh writes
+# its .env line when .env has no such entry (envoy_broker_line), and an operator's own entry stays,
+# so no check refuses it and env_kept_lines keeps it.
 PI_LIB_ENVOY_OVERRIDE_VARIABLES='GHOST_WISPR_ENVOY_ENABLED|GHOST_WISPR_ENVOY_HUB_URL|GHOST_WISPR_CONCIERGE_ENVOY_URL'
+# The .env variable that names the secrets broker, where the recorder trades its Google identity for
+# the token each of its calls to the Envoy hub presents (README, "Envoy events").
+PI_LIB_ENVOY_BROKER_VARIABLE='GHOST_WISPR_ENVOY_BROKER_URL'
 # The jq filter that is true for an answer of the recorder's /api/status: an object with
 # active_session_id, paused and capture_state.
 # shellcheck disable=SC2034 # update.sh and provision.sh, which source this file, read it.
@@ -210,7 +213,12 @@ render_config() {
 # the variables Ghost Wispr no longer reads, each from the start of its line to its line break,
 # that included. With MODE secrets it prints the last entry of GHOST_WISPR_DEEPGRAM_API_KEY and
 # of GHOST_WISPR_DISPATCH_TOKEN, in that order, each from its key to its value's end and then a
-# line feed. It fails when it cannot read ENV_FILE.
+# line feed. An entry that the file ends inside, after a backslash or in an open quote, is closed
+# so that it reads as systemd read it there, and the line feed after it ends it rather than join
+# the next line to its value: after an unquoted backslash a line feed follows it, which systemd
+# drops as an escaped line break, keeping the value's trailing spaces as the end of the file did;
+# in quotes the backslash that escapes nothing goes and the quote is closed. With MODE keys it
+# prints the key of each entry, one a line. It fails when it cannot read ENV_FILE.
 env_entries() {
   local pl_content
   [[ -r $2 ]] || return 1
@@ -221,6 +229,7 @@ env_entries() {
       sub(/[ \t]+$/, "", key)
       count++
       entry_start[count] = start; entry_key_start[count] = key_start; entry_end[count] = end; entry_key[count] = key
+      entry_state[count] = state
     }
     { text = (NR > 1 ? text "\n" : "") $0 }
     END {
@@ -267,12 +276,20 @@ env_entries() {
           }
         }
         printf "%s", out substr(text, at)
+      } else if (mode == "keys") {
+        for (k = 1; k <= count; k++) printf "%s\n", entry_key[k]
       } else {
         split("GHOST_WISPR_DEEPGRAM_API_KEY GHOST_WISPR_DISPATCH_TOKEN", secret, " ")
         for (s = 1; s <= 2; s++) {
           last = 0
           for (k = 1; k <= count; k++) if (entry_key[k] == secret[s]) last = k
-          if (last) printf "%s\n", substr(text, entry_key_start[last], entry_end[last] - entry_key_start[last])
+          if (!last) continue
+          record = substr(text, entry_key_start[last], entry_end[last] - entry_key_start[last])
+          if (entry_state[last] == "value_escape") record = record "\n"
+          else if (entry_state[last] == "double_quote_escape") record = substr(record, 1, length(record) - 1) "\""
+          else if (entry_state[last] == "double_quote") record = record "\""
+          else if (entry_state[last] == "single_quote") record = record "\047"
+          printf "%s\n", record
         }
       }
     }' <<<"$pl_content"
@@ -305,6 +322,26 @@ config_override_names() {
   pl_found=$(tr '\r' '\n' <"$1" | grep -oE "^[[:space:]]*(export[[:space:]]+)?($PI_LIB_CONFIG_FILE_VARIABLE|$PI_LIB_ENVOY_OVERRIDE_VARIABLES)[[:space:]]*=") || pl_status=$?
   ((pl_status <= 1)) || return 1
   [[ -z $pl_found ]] || grep -oE "$PI_LIB_CONFIG_FILE_VARIABLE|$PI_LIB_ENVOY_OVERRIDE_VARIABLES" <<<"$pl_found" | sort -u
+}
+
+# envoy_broker_line HOST SERVICE ENV_FILE prints the .env line that names the secrets broker,
+# GHOST_WISPR_ENVOY_BROKER_URL=https://SERVICE.TAILNET, where TAILNET is HOST past its first label.
+# update.sh passes pi.env's PI_HOST, the Pi's tailnet name, and PI_ENVOY_BROKER_SERVICE, the name of
+# the broker's Tailscale Service, which answers at SERVICE.TAILNET on the Pi's tailnet: the line's
+# address is put together on the Pi, and no file of this repository holds it. It prints nothing when
+# an entry of ENV_FILE, read as systemd reads it (env_entries), sets the variable already, so an
+# operator's own entry stays the one systemd reads, an empty one that turns the broker off too; and
+# nothing when SERVICE is not one DNS label or HOST not a DNS name of two labels or more. ENV_FILE
+# may be absent: a new Pi has no .env before its first update. It fails when ENV_FILE is there and
+# it cannot read it.
+envoy_broker_line() {
+  local pl_label='[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?' pl_keys
+  [[ $2 =~ ^$pl_label$ && $1 =~ ^$pl_label(\.$pl_label)+$ ]] || return 0
+  if [[ -e $3 || -L $3 ]]; then
+    pl_keys=$(env_entries keys "$3") || return 1
+    [[ $'\n'$pl_keys$'\n' != *$'\n'"$PI_LIB_ENVOY_BROKER_VARIABLE"$'\n'* ]] || return 0
+  fi
+  printf '%s=https://%s.%s\n' "$PI_LIB_ENVOY_BROKER_VARIABLE" "$2" "${1#*.}"
 }
 
 # manager_override_names prints, one a line, each variable of PI_LIB_CONFIG_FILE_VARIABLE and

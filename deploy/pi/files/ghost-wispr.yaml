@@ -131,9 +131,10 @@ power_button: true
 # and provisioning does not rewrite .env.
 jabra_mute_button: true
 # Envoy events go to the Envoy hub's listener over the tailnet, with the broker token the Pi's .env
-# names the broker for (GHOST_WISPR_ENVOY_BROKER_URL; docs/pi-setup.md, "Give the recorder its
-# broker"), and with no credential while it names none (README "Envoy events"). The hub is the
-# NATS server pi.env's PI_NATS_SERVER names; its listener answers on 9020.
+# names the broker for (GHOST_WISPR_ENVOY_BROKER_URL, which update.sh writes from pi.env's
+# PI_ENVOY_BROKER_SERVICE; docs/pi-setup.md, "Give the recorder its broker"), and with no credential
+# while it names none (README "Envoy events"). The hub is the NATS server pi.env's PI_NATS_SERVER
+# names; its listener answers on 9020.
 envoy_enabled: true
 envoy_hub_url: http://envoy-hub.tail12ec1c.ts.net:9020
 # The meeting voice (README "Meeting voice"): "Wispr, …" at the start of a sentence asks about the

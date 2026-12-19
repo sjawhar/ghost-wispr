@@ -362,9 +362,9 @@ type Config struct {
 	// EnvoyBrokerURL is the secrets broker the unit trades its Google identity
 	// at for the token each of its calls to the Envoy hub presents
 	// (internal/brokertoken). It has no YAML key: only the unit's environment
-	// sets it, GHOST_WISPR_ENVOY_BROKER_URL, which the office Pi's .env holds
-	// (docs/pi-setup.md, "Give the recorder its broker"). Empty, those calls
-	// carry no credential.
+	// sets it, GHOST_WISPR_ENVOY_BROKER_URL, which the office Pi's update.sh
+	// writes into its .env (docs/pi-setup.md, "Give the recorder its broker").
+	// Empty, those calls carry no credential.
 	EnvoyBrokerURL string `yaml:"-"`
 
 	// Secrets — env vars only, never serialized to YAML.
