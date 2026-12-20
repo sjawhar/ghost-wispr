@@ -1,6 +1,8 @@
 package dgagent
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -889,5 +891,91 @@ barrier:
 	}
 	if len(got) > OutputRate/100 || !slices.Equal(got, first[:len(got)]) {
 		t.Fatalf("the draining reply leaked past its in-flight device frame: %d samples", len(got))
+	}
+}
+
+// TestCloseCutsAReplyItsEndingWriterDropped fails if Close returns with the
+// Output still holding audio of a reply whose write was waiting for room.
+// Cancelling the session's context wakes that write: it fails, and the
+// player drops the reply (playFailed), which cuts nothing at the Output. If
+// that drop comes before the session's end has dropped its speeches, the end
+// does not stop the reply and its audio plays after Close returned, the
+// interleaving INFRA-7852 recorded for TestCloseBeginsNoQueuedReply and for
+// TestReviewR3CloseDuringActHold/control_close_without_hold. The test holds
+// the end just after its cancel (pauseEnding) until the woken write has
+// returned and the reply is dropped. A run that never reached that state
+// proves nothing and fails as such.
+func TestCloseCutsAReplyItsEndingWriterDropped(t *testing.T) {
+	o, d := openSampleOutput(t, true)
+	s := o.conv.(*session)
+	// Longer than the Output holds, so a write waits for room at the end.
+	reply := samplePattern(0x1101, OutputRate/2)
+	o.conn.ConversationText("assistant", "The reply the Output still holds.")
+	o.conn.Audio(pcm16(reply...))
+	waitDevice(t, d)
+	first := func() *speech {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if len(s.speeches) == 0 {
+			return nil
+		}
+		return s.speeches[0]
+	}
+	// failedAndDropped: the reply's write returned and the reply is dropped.
+	failedAndDropped := func() bool {
+		sp := first()
+		if sp == nil {
+			return false
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return sp.dropped && !sp.writing
+	}
+	eventually(t, "the reply's audio queued at the Output", func() bool {
+		sp := first()
+		return sp != nil && sp.written.Load() >= OutputRate/10
+	})
+	reached := false
+	fn := pauseFunc(func(at pausePoint, _ *speech) {
+		if at != pauseEnding {
+			return
+		}
+		deadline := time.Now().Add(testWait / 4)
+		for !failedAndDropped() {
+			if time.Now().After(deadline) {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		reached = true
+	})
+	s.pause.Store(&fn)
+	closed := make(chan error, 1)
+	go func() { closed <- o.conv.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(testWait):
+		t.Fatal("Close waited for the blocked device")
+	}
+	if !reached {
+		t.Fatal("the forcing did not reach its state: after the end's cancel, the reply's write did not return with the reply dropped")
+	}
+	d.openGate()
+	// Close cut the reply's Playback if its Drain ends in ErrCancelled;
+	// else it drains once the device has taken what the Output kept of it.
+	sp := first()
+	s.mu.Lock()
+	pb := sp.pb
+	s.mu.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), testWait)
+	defer cancel()
+	if err := pb.Drain(ctx); !errors.Is(err, audio.ErrCancelled) {
+		t.Fatalf("Close did not cut the reply the woken write dropped: its Playback drained with %v, %d samples at the device", err, len(d.played()))
+	}
+	if got := d.played(); len(got) > OutputRate/100 || !slices.Equal(got, reply[:len(got)]) {
+		t.Fatalf("the reply the woken write dropped played past its in-flight device frame: %d samples", len(got))
 	}
 }

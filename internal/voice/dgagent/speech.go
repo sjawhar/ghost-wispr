@@ -88,8 +88,9 @@ type speechItem struct {
 	pcm []byte
 }
 
-// pausePoint names a place in the player's handoff of a reply's audio to the
-// Output, where a test may hold the player (session.pause).
+// pausePoint names a place in the session's handoff of a reply's audio to
+// the Output, or in its end, where a test may hold the session
+// (session.pause).
 type pausePoint int
 
 const (
@@ -99,9 +100,10 @@ const (
 	pauseSettled                        // a settle watch woke, before it decides
 	pauseCutting                        // a stop judged its speeches, before it takes s.mu to Cancel
 	pauseReturned                       // a write returned queued, before its samples are counted
+	pauseEnding                         // the session's end cancelled its context, before it cuts its speeches at the Output (no speech: nil)
 )
 
-// pauseFunc is a test's hold of the player at a pausePoint.
+// pauseFunc is a test's hold of the session at a pausePoint.
 type pauseFunc func(pausePoint, *speech)
 
 // pauseAt runs the test's hold at point, if one is set.
