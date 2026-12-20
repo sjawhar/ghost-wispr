@@ -186,6 +186,7 @@ type Loop struct {
 	ex             *loopExchange // the open exchange; at most one is
 	floor          chan struct{} // closed once no exchange is open
 	talks          []*talk       // the voice's conversations, open or closing
+	hooksTalk      *talk         // whose act hooks the function set holds (actHooksLocked)
 	numbers        map[string]int
 	recent         []TurnText
 	saved          []SeedTurn // the saved conversation of savedFor
@@ -992,12 +993,7 @@ func (l *Loop) wakeLocked(t *Transcript, m transcript.Match, now time.Time) {
 			tk.push(f)
 		}
 	})
-	hooks := l.hooksOf(tk)
-	l.later = append(l.later, func() {
-		if l.cfg.Tools != nil {
-			l.cfg.Tools.SetActHooks(hooks)
-		}
-	})
+	l.actHooksLocked(tk)
 	l.armQuietLocked(ex)
 }
 
@@ -1772,6 +1768,40 @@ func (l *Loop) actHoldTimingLocked(tk *talk, before int) {
 	}
 }
 
+// actHooksLocked gives the function set tk's act hooks: a write it admits
+// from now on runs its act with them (tools.Set.Run).
+func (l *Loop) actHooksLocked(tk *talk) {
+	l.hooksTalk = tk
+	hooks := l.hooksOf(tk)
+	l.later = append(l.later, func() {
+		if l.cfg.Tools != nil {
+			l.cfg.Tools.SetActHooks(hooks)
+		}
+	})
+}
+
+// rehookLocked moves the function set's act hooks, those of a talk that
+// closes, to the talk the room is in, or else the newest one still open. A
+// session an exchange stays open past its exchange while it owes an answer,
+// and can hand over a write once the talk of a later wake closed: that
+// write's act must not run with the closed talk's hooks, whose context its
+// close ended. With no talk open the function set keeps the closed talk's
+// hooks, as no conversation is left to hand over a write, and the loop
+// forgets that talk, which it must not keep reachable once gone.
+func (l *Loop) rehookLocked() {
+	if ex := l.ex; ex != nil && ex.talk != nil && !ex.talk.closing {
+		l.actHooksLocked(ex.talk)
+		return
+	}
+	for i := len(l.talks) - 1; i >= 0; i-- {
+		if tk := l.talks[i]; !tk.closing {
+			l.actHooksLocked(tk)
+			return
+		}
+	}
+	l.hooksTalk = nil
+}
+
 // hooksOf is the act runner's hooks for an exchange on tk.
 func (l *Loop) hooksOf(tk *talk) tools.ActHooks {
 	return tools.ActHooks{
@@ -2024,7 +2054,9 @@ func (l *Loop) checkSoonLocked(tk *talk) {
 
 // checkTalk closes tk, out of its exchange, once its work is done: a kept
 // session muted loopIdleClose with nothing pending or playing, a session an
-// exchange with nothing pending, or at its cap whatever is.
+// exchange with nothing pending, or at its cap whatever is. An act of the
+// function set's is work too: it may run with tk's hooks, and tk's close
+// would end it (its context is tk's).
 func (l *Loop) checkTalk(tk *talk) {
 	l.mu.Lock()
 	conv := tk.conv
@@ -2034,13 +2066,14 @@ func (l *Loop) checkTalk(tk *talk) {
 	}
 	l.mu.Unlock()
 	pending := conv.Pending()
+	busy := l.cfg.Tools != nil && l.cfg.Tools.Busy()
 	l.mu.Lock()
 	defer l.unlock()
 	if l.closed || tk.closing || tk.inExchange {
 		return
 	}
 	since := l.now().Sub(tk.idleSince)
-	idle := pending == 0 && !tk.speaking && len(tk.calls) == 0
+	idle := pending == 0 && !busy && !tk.speaking && len(tk.calls) == 0
 	switch {
 	case !tk.keeps && since >= loopExchangeCap:
 		l.closeTalkLocked(tk, closeHow{reason: "it reached its cap", keep: true, pending: rowDropped, now: true})
@@ -2087,6 +2120,9 @@ func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
 	tk.closing = true
 	if tk.actCancel != nil {
 		tk.actCancel()
+	}
+	if l.hooksTalk == tk {
+		l.rehookLocked()
 	}
 	close(tk.stopped)
 	if tk.timer != nil {
