@@ -202,6 +202,34 @@ func TestOpenGivesUpWhenItsContextEnds(t *testing.T) {
 	}
 }
 
+// TestOpenGivesUpAtItsHandshakeBound fails if Open does not give up once its
+// clock reaches handshakeTimeout while Deepgram never applies the Settings,
+// or hides that the bound ended it. The bound runs on a clock the test moves
+// (openClock), as the rig's does: Open's error must carry that clock's cause
+// (errOpenClockBound), so a bound on the wall clock in place of openBound,
+// which ends Open as well 10 s later, does not pass. A wall-clock bound kept
+// beside openBound ends Open only after 10 s of wall time, which this test
+// does not wait for: a forced handshake longer than 10 s shows it (INFRA-7852).
+func TestOpenGivesUpAtItsHandshakeBound(t *testing.T) {
+	server := dgagenttest.NewServer(t)
+	clock := new(openClock)
+	agent, err := New(&Config{APIKey: "k", URL: server.URL(), openBound: clock.bound})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := openAsync(t, agent, context.Background())
+	server.Connection(t).Expect(t, dgagenttest.Settings)
+	clock.advance(handshakeTimeout)
+	select {
+	case err := <-done:
+		if !errors.Is(err, errOpenClockBound) {
+			t.Fatalf("Open = %v, want an error that is its handshake bound's, on the test's clock", err)
+		}
+	case <-time.After(testWait):
+		t.Fatalf("Open outlived its %v handshake bound while Deepgram never applied the Settings", handshakeTimeout)
+	}
+}
+
 // TestOpenNamesTheRefusal fails if Open hides the HTTP status Deepgram
 // refused the connection with, so a bad key reads like any failure.
 func TestOpenNamesTheRefusal(t *testing.T) {

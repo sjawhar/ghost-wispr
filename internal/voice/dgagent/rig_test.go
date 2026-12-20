@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"sync"
 	"testing"
@@ -123,6 +124,12 @@ func dial(t *testing.T, cfg Config, start voice.Start) *opened {
 	if cfg.APIKey == "" {
 		cfg.APIKey = testKey
 	}
+	if cfg.openBound == nil {
+		// Open's handshake bound runs on a clock the rig never moves: the
+		// rig waits for the handshake however long a loaded host takes to
+		// carry it (INFRA-7852). TestOpenGivesUpAtItsHandshakeBound moves it.
+		cfg.openBound = new(openClock).bound
+	}
 	agent, err := New(&cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -158,6 +165,53 @@ func dial(t *testing.T, cfg Config, start voice.Start) *opened {
 	}
 	t.Cleanup(func() { _ = o.conv.Close() })
 	return o
+}
+
+// openClock is the clock Open's handshake bound runs on in a test
+// (Config.openBound): a bound ends only once the test moves the clock past
+// it (advance), never on the wall clock, which a loaded host can take past
+// handshakeTimeout before it has carried the handshake.
+type openClock struct {
+	mu     sync.Mutex
+	now    time.Duration
+	bounds []openClockBound
+}
+
+type openClockBound struct {
+	at  time.Duration
+	end context.CancelCauseFunc
+}
+
+// errOpenClockBound is the cause an openClock bound ends with: a deadline,
+// and one only the test's clock gives, not the wall clock's.
+var errOpenClockBound = fmt.Errorf("the handshake bound on the test's clock: %w", context.DeadlineExceeded)
+
+// bound is Config.openBound on c: a context that ends, its cause
+// errOpenClockBound, once c has moved d past where it stands now.
+func (c *openClock) bound(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	opening, end := context.WithCancelCause(ctx)
+	c.mu.Lock()
+	c.bounds = append(c.bounds, openClockBound{at: c.now + d, end: end})
+	c.mu.Unlock()
+	return opening, func() { end(nil) }
+}
+
+// advance moves c by d and ends each bound it reaches.
+func (c *openClock) advance(d time.Duration) {
+	c.mu.Lock()
+	c.now += d
+	var due []openClockBound
+	c.bounds = slices.DeleteFunc(c.bounds, func(b openClockBound) bool {
+		if b.at > c.now {
+			return false
+		}
+		due = append(due, b)
+		return true
+	})
+	c.mu.Unlock()
+	for _, b := range due {
+		b.end(errOpenClockBound)
+	}
 }
 
 // open is openWith for a start with functions.
