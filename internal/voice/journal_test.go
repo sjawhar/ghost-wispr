@@ -11,6 +11,7 @@ import (
 	"time"
 	"weak"
 
+	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 )
 
@@ -52,11 +53,13 @@ func (h *heldWrites) letGo() { h.releaseOnce.Do(func() { close(h.release) }) }
 
 // TestAStalledJournalWriteHoldsUpNoStop fails if a log or timing write that
 // does not return, as journald's behind a busy SD card, holds up a stop (the
-// Jabra button's): the stop must return, and the conversation close, while
-// the write of the exchange's end ("voice: exchange ended") or of the stop's
-// timing line hangs. The Supervisor wrote both under its lock: a test's log
-// write to a busy disk took 1.8 to 2.3 s, and the voice's session closed only
-// after it (INFRA-1027); the loop writes both under its own. The control is
+// Jabra button's): the stop must return, and the conversation close and the
+// voice's speech on the Output be cut, while the write of the exchange's end
+// ("voice: exchange ended") or of the stop's timing line hangs. The
+// Supervisor wrote both under its lock: a test's log write to a busy disk
+// took 1.8 to 2.3 s, and the voice's session closed only after it
+// (INFRA-1027); the loop writes both under its own. The fake conversation's
+// close leaves its tone playing: only the loop's cut ends it. The control is
 // that the held write began.
 func TestAStalledJournalWriteHoldsUpNoStop(t *testing.T) {
 	// Not runParallel: its held write holds the process's one journal
@@ -79,6 +82,11 @@ func TestAStalledJournalWriteHoldsUpNoStop(t *testing.T) {
 			r := newLoopRig(t, false, func(cfg *LoopConfig, r *loopRig) { held(cfg, r, h) })
 			t.Cleanup(h.letGo)
 			c := r.wake("what is happening?")
+			speech := c.startSpeaking(t)
+			t.Cleanup(c.stopTone)
+			eventually(t, "control: the voice's speech to play on the Output", func() bool {
+				return slices.ContainsFunc(r.voiceSpeeches(), func(e audio.SpeechEvent) bool { return e.Started && e.Owner == speech })
+			})
 			stopped := make(chan struct{})
 			go func() {
 				r.l.Stop("the button")
@@ -87,6 +95,9 @@ func TestAStalledJournalWriteHoldsUpNoStop(t *testing.T) {
 			waitFor(t, h.began, "control: the held write to begin")
 			waitFor(t, stopped, "the stop to return while the write hangs")
 			eventually(t, "the conversation to close while the write hangs", c.isClosed)
+			eventually(t, "the stop to cut the voice's playing audio while the write hangs", func() bool {
+				return slices.ContainsFunc(r.voiceSpeeches(), func(e audio.SpeechEvent) bool { return !e.Started && e.Cancelled && e.Owner == speech })
+			})
 		})
 	}
 }
