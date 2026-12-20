@@ -375,16 +375,21 @@ func (s *session) Close() error {
 // finish ends the session once, for Close (cause nil) or because the
 // connection was lost (cause). Each reply not decided yet is unknown, after
 // those whose audio has all settled are confirmed, and its Delivered comes
-// before Closed.
+// before Closed. It drops the speeches before it cancels the session's
+// context: the cancel wakes a write that waits for room, and the player
+// drops that write's speech (playFailed) without cutting its Playback, so a
+// speech the woken writer dropped first would not be among those finish
+// stops, and what the Output holds of it would play after Close returned.
 func (s *session) finish(cause error) {
 	s.closeOnce.Do(func() {
-		s.cancel()
 		s.mu.Lock()
 		s.closeLocked()
 		s.ended = true
 		stopped := s.dropAllLocked(false)
 		clear(s.calls)
 		s.mu.Unlock()
+		s.cancel()
+		s.pauseAt(pauseEnding, nil)
 		if cause == nil {
 			// WriteControl may run beside a write that waits on the
 			// network: it does not wait for it.
