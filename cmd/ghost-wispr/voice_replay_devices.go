@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -46,6 +48,12 @@ func (pacedSilence) Delay() (time.Duration, error) { return 0, nil }
 // own and the recipient's state as the registry gave it. When tools.Agents
 // grows, each new method goes here: a read to the real Envoy, kept; an act,
 // kept and never sent.
+//
+// It reads the registry with no credential, as the hub's credential-free
+// user, where the unit reads with its broker token (newEnvoyCredential): a
+// replay is a process of its own and does not act as the unit's Envoy
+// session. A read the hub refuses for that (hubRefused) makes the run
+// UNKNOWN (hubRefusal), so the difference cannot pass unseen.
 type dryAgents struct {
 	id       string
 	registry *envoy.Listener
@@ -58,6 +66,25 @@ func newDryAgents(envoyURL string, log *replayLog) (*dryAgents, error) {
 		return nil, err
 	}
 	return &dryAgents{id: "ghost-wispr-replay-" + uuid.NewString()[:8], registry: registry, log: log}, nil
+}
+
+// hubRefused reports whether err is the hub refusing a read for its
+// credential: 401 or 403.
+func hubRefused(err error) bool {
+	var refused *envoy.ListenerError
+	return errors.As(err, &refused) && (refused.Status == http.StatusUnauthorized || refused.Status == http.StatusForbidden)
+}
+
+// hubRefusal is why a run is UNKNOWN when the hub refused one of its
+// credential-free registry reads (envoyLookup.Refused): its agent functions
+// then read nothing the unit's would. "" when the hub refused none.
+func hubRefusal(lookups []envoyLookup) string {
+	for i := range lookups {
+		if l := &lookups[i]; l.Refused {
+			return fmt.Sprintf("Envoy's hub refused the replay's registry read (%s %s: %s): the replay reads Envoy's registry without a credential, as the hub's credential-free user, and the unit reads it with its broker token, so this run's agent functions could not read what the unit's read", l.Call, l.Session, l.Err)
+		}
+	}
+	return ""
 }
 
 // ID is a session id of the replay's own, so no session's event is taken for
@@ -73,7 +100,7 @@ func (a *dryAgents) Lookup(ctx context.Context, id string) (envoy.SessionInfo, e
 func (a *dryAgents) lookup(ctx context.Context, id, recording string) (envoy.SessionInfo, error) {
 	at := time.Now()
 	info, err := a.registry.Lookup(ctx, id)
-	a.log.lookedUp(&envoyLookup{At: at, Recording: recording, Call: "lookup", Session: id, State: info.State, Title: info.Title, Err: errText(err)})
+	a.log.lookedUp(&envoyLookup{At: at, Recording: recording, Call: "lookup", Session: id, State: info.State, Title: info.Title, Err: errText(err), Refused: hubRefused(err)})
 	return info, err
 }
 
@@ -82,7 +109,7 @@ func (a *dryAgents) lookup(ctx context.Context, id, recording string) (envoy.Ses
 func (a *dryAgents) Sessions(ctx context.Context, title, dir string) ([]envoy.ListedSession, error) {
 	op := a.log.begin()
 	sessions, err := a.registry.Sessions(ctx, title, dir)
-	a.log.lookedUp(&envoyLookup{At: op.at, Recording: op.recording, Call: "sessions", Session: fmt.Sprintf("title %q, directory %q: %d sessions", title, dir, len(sessions)), Err: errText(err)})
+	a.log.lookedUp(&envoyLookup{At: op.at, Recording: op.recording, Call: "sessions", Session: fmt.Sprintf("title %q, directory %q: %d sessions", title, dir, len(sessions)), Err: errText(err), Refused: hubRefused(err)})
 	return sessions, err
 }
 
@@ -90,7 +117,7 @@ func (a *dryAgents) Sessions(ctx context.Context, title, dir string) ([]envoy.Li
 func (a *dryAgents) Role(ctx context.Context, role string) (envoy.RoleHolder, error) {
 	op := a.log.begin()
 	holder, err := a.registry.Role(ctx, role)
-	a.log.lookedUp(&envoyLookup{At: op.at, Recording: op.recording, Call: "role", Session: "role:" + role, Holder: holder.Holder, State: holder.HolderState, Title: holder.Title, Err: errText(err)})
+	a.log.lookedUp(&envoyLookup{At: op.at, Recording: op.recording, Call: "role", Session: "role:" + role, Holder: holder.Holder, State: holder.HolderState, Title: holder.Title, Err: errText(err), Refused: hubRefused(err)})
 	return holder, err
 }
 

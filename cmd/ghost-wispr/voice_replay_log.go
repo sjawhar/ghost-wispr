@@ -81,6 +81,8 @@ type dispatchCall struct {
 // envoyLookup is one read of Envoy's registry: a session's state and title
 // (Call lookup), a title's sessions (sessions), or a role's holder (role,
 // Session "role:<name>", Holder its holder, State and Title the holder's).
+// Refused says the hub refused the read for its credential (401 or 403):
+// the replay reads with none (dryAgents).
 type envoyLookup struct {
 	At        time.Time
 	Recording string
@@ -90,6 +92,7 @@ type envoyLookup struct {
 	Title     string
 	Holder    string
 	Err       string
+	Refused   bool
 }
 
 // envoySend is one dry send, or one dry publish to a role (Role set, Target

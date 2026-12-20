@@ -949,13 +949,16 @@ What the voice hears, and where the room's words go:
   `--replies FILE` (`{"replies": [...]}`, each with its session, arrival, sender and text)
   delivers the agents' recorded replies to the voice at the times they came, as Envoy delivered
   them, with no `in_reply_to`. The voice's functions read the live Dispatch, Envoy's registry and
-  the unit's past meetings, from the unit's database opened read-only. Their Dispatch writes,
-  Envoy sends and publishes, and the loop's notices go in the report and never leave the replay,
-  and the command refuses to run without `--dry-run-acts`. Its scratch folder, with the
-  recordings it read from Drive and each run's scratch ledger (its write-ahead log included), is
-  erased at the end, whatever way the command ends: each file is overwritten with zeros and
-  flushed before it is removed, as the unit erases a recording it removes. The unit's own
-  recordings are never touched. Each segment's audio times go on the recording's clock by the
+  the unit's past meetings, from the unit's database opened read-only. The replay reads Envoy's
+  registry without a credential, as the hub's credential-free user, where the unit reads it with
+  its broker token: a replay does not act as the unit's Envoy session. A read the hub refuses for
+  its credential (401 or 403) makes the run `UNKNOWN`, and the command exits 1. The functions'
+  Dispatch writes, Envoy sends and publishes, and the loop's notices go in the report and never
+  leave the replay, and the command refuses to run without `--dry-run-acts`. Its scratch folder,
+  with the recordings it read from Drive and each run's scratch ledger (its write-ahead log
+  included), is erased at the end, whatever way the command ends: each file is overwritten with
+  zeros and flushed before it is removed, as the unit erases a recording it removes. The unit's
+  own recordings are never touched. Each segment's audio times go on the recording's clock by the
   lowest stored lag of it and of every segment stored after it; where that base rises by more
   than 2 s (a pause, a reconnect or a storing delay), the report lists a clock jump and marks the
   requests across it clock uncertain.

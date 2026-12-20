@@ -297,7 +297,7 @@ func newReplayDocument(opts *replayOptions, cfg *config.Config, sessions []*repl
 		doc.Header.JudgeControlRule = fmt.Sprintf("the judge, on what Wispr said on the replayed day (%s), may mark at most %d of the requests useful, else the replay prints UNKNOWN", opts.judgeControl, opts.controlMax)
 	}
 	if cfg.Concierge.EnvoyURL != "" {
-		doc.Header.Envoy = "the live registry; every send and publish dry"
+		doc.Header.Envoy = "the live registry, read without a credential, as the hub's credential-free user (the unit reads it with its broker token); every send and publish dry"
 	}
 	if opts.judge != "" {
 		doc.Header.Judge = opts.judge + ": a request is useful when the code check and the judge both say so"
@@ -448,6 +448,9 @@ func (r *replayRun) fill(ctx context.Context, requests []*corpusRequest, owned m
 	}
 	r.countLateAnswers(ctx, log, record, judge)
 	r.Bars = barsOf(r)
+	if why := hubRefusal(log.lookups); why != "" && r.Unknown == "" {
+		r.Unknown = why
+	}
 }
 
 // writesOf is every dry Dispatch write of log, each named by the function
