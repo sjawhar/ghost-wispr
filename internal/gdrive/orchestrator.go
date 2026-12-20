@@ -64,7 +64,7 @@ type replacementStore interface {
 	EnsureDriveReplacementFolders(sessionID string, generation int) ([]storage.DriveReplacementFolder, error)
 	ClearDriveReplacementPending(sessionID string, generation int) error
 	PendingDriveReplacementRecordings(sessionID string) ([]string, error)
-	LatestRecordingSHA256(sessionID, recording string) (string, bool, error)
+	LatestRecordingSHA256(recording string) (string, bool, error)
 	DriveReplacements(sessionID string, generation int) ([]storage.DriveReplacement, error)
 	StartDriveReplacement(sessionID, name string, generation int, oldIDs []string) error
 	MarkDriveReplacementUploaded(sessionID, name string, generation int, newID string) error
