@@ -9,15 +9,26 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent/dgagenttest"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
+// dgReadbackSpeaker reads the act's sentence on the rig's Output and returns
+// its audible end, as the unit's speaker does (cmd/ghost-wispr/readback.go):
+// an end the Output could not time is tools.ErrNoAudibleEnd, never a zero
+// stamp, which would start the act's cancel window long ago.
 type dgReadbackSpeaker struct {
 	output  **audio.Output
 	played  chan string
 	release chan struct{}
 }
+
+// timedPacedDevice is the rig's paced device with a position account
+// (Delay): the Output times each speech's audible end on it.
+type timedPacedDevice struct{ voice.PacedDevice }
+
+func (*timedPacedDevice) Delay() (time.Duration, error) { return 0, nil }
 
 func (s *dgReadbackSpeaker) Say(ctx context.Context, text string) (monoclock.Stamp, error) {
 	out := *s.output
@@ -45,6 +56,9 @@ func (s *dgReadbackSpeaker) Say(ctx context.Context, text string) (monoclock.Sta
 		s.played <- text
 		select {
 		case <-s.release:
+			if e.AudibleEnd.IsZero() {
+				return monoclock.Stamp{}, tools.ErrNoAudibleEnd
+			}
 			return monoclock.Stamp{Wall: e.AudibleEnd, Mono: e.AudibleEndMono}, nil
 		case <-ctx.Done():
 			return monoclock.Stamp{}, ctx.Err()
@@ -60,7 +74,10 @@ func TestTheReadBackIsOurAudioAndTheAgentsIsDropped(t *testing.T) {
 	var out *audio.Output
 	speaker := &dgReadbackSpeaker{output: &out, played: make(chan string, 1), release: make(chan struct{})}
 	set := tools.New(&tools.Config{Store: store, Writer: writer, Speak: speaker})
-	r := newDGRig(t, func(r *dgRig) { r.functions = set })
+	// The read-back starts the act's 10 s cancel window at its audible end,
+	// which the Output times only on a device with an account: the pause
+	// below must come in that window.
+	r := newDGRig(t, func(r *dgRig) { r.functions, r.device = set, &timedPacedDevice{} })
 	out = r.out
 	c := r.wake("write a comment on LINUX-1622")
 	c.FunctionCallRequest(dgagenttest.Call{ID: "c1", Name: "comment", Arguments: `{"issue":"LINUX-1622","body":"details"}`, ClientSide: true})
