@@ -1176,7 +1176,7 @@ the start warns. The NATS and webhook settings, such as `envoy_webhook_url` and
 leftover `GHOST_WISPR_ENVOY_WEBHOOK_SECRET`, warns.
 
 With `GHOST_WISPR_ENVOY_BROKER_URL` set, each call the running unit makes to the hub presents a
-broker token: an event's publish, the meeting voice's session (`concierge.envoy_url`) and the agent
+broker token: an event's publish, the meeting voice's session (`voice.envoy_url`) and the agent
 functions' registry reads. At its first call the unit reads the audience the broker's
 `GET /v1/settings` names (`google_exchange_audience`), mints its Google ID token for it from
 `google_credentials_file`, and trades that at the broker's `POST /v1/oauth/token` (an RFC 8693
@@ -1223,7 +1223,7 @@ query or fragment: the broker's settings choose whom the unit's ID token is good
 is not one stays set, a start warning names why, and no call goes to the hub until it is fixed:
 the calls are not sent with no credential. It must be
 the broker's own public URL, the address the hub's listener checks tokens with, since the broker
-checks each proof against that URL; and `envoy_hub_url` and `concierge.envoy_url` must be the hub
+checks each proof against that URL; and `envoy_hub_url` and `voice.envoy_url` must be the hub
 listener's public URL, since the listener checks each proof against it. Another name or an address
 of the same server fails every proof. Without the variable, each call reaches the hub with no
 credential, which the hub still takes from a tailnet device, and the start logs that. On the office

@@ -231,7 +231,7 @@ To check it, on the Pi as `ghost-wispr`:
 It is the one Envoy setting a line of `.env` gives. An operator's own entry stays the one entry:
 the Pi adds none beside it, keeps it as it keeps every line it does not own, and neither the
 update, `provision.sh` nor the models step refuses it, as they refuse `GHOST_WISPR_ENVOY_ENABLED`,
-`GHOST_WISPR_ENVOY_HUB_URL` and `GHOST_WISPR_CONCIERGE_ENVOY_URL` ("Turn on the meeting voice",
+`GHOST_WISPR_ENVOY_HUB_URL` and `GHOST_WISPR_VOICE_ENVOY_URL` ("Turn on the meeting voice",
 step 1). To stop presenting the token, set the entry empty, `GHOST_WISPR_ENVOY_BROKER_URL=`, and
 restart `ghost-wispr.service` outside a meeting: a removed line comes back at the next write of
 `.env`.
