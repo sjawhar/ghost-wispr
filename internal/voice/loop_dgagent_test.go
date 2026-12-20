@@ -251,6 +251,7 @@ type dgRig struct {
 	rec       voice.Recorder
 	waiting   voice.WaitingLight
 	functions voice.Tools
+	device    audio.PlaybackStream // the Output's stream; nil is a paced device with no position account, so no audible end
 	l         *voice.Loop
 	opened    chan *observed
 	wrap      func(*observed) voice.Conversation
@@ -279,7 +280,10 @@ func newDGRig(t *testing.T, change func(*dgRig)) *dgRig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.out = audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return &voice.PacedDevice{}, 48000, nil }})
+	if r.device == nil {
+		r.device = &voice.PacedDevice{}
+	}
+	r.out = audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return r.device, 48000, nil }})
 	t.Cleanup(func() { _ = r.out.Close() })
 	t.Cleanup(r.out.OnSpeech(func(e audio.SpeechEvent) {
 		if e.Input != audio.InputVoice {
