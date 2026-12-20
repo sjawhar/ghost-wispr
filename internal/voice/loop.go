@@ -1802,6 +1802,10 @@ func (l *Loop) rehookLocked() {
 	l.hooksTalk = nil
 }
 
+// errConversationClosed is the act runner's Tell to a talk that closed
+// before it was told.
+var errConversationClosed = errors.New("voice: the conversation is closed")
+
 // hooksOf is the act runner's hooks for an exchange on tk.
 func (l *Loop) hooksOf(tk *talk) tools.ActHooks {
 	return tools.ActHooks{
@@ -1877,14 +1881,39 @@ func (l *Loop) hooksOf(tk *talk) tools.ActHooks {
 				l.actSpeech[n-1].words = words
 			}
 		},
+		// Tell tells tk's voice text in turn with what else it is told, on
+		// its operation queue, which runs once its conversation is installed:
+		// the function set gives a write the hooks current when it admits it,
+		// tk's from its wake on, and a write of the conversation before can
+		// come before tk's opened. A closing talk is told nothing.
 		Tell: func(ctx context.Context, text string) error {
+			result := make(chan error, 1)
+			callCtx, cancel := context.WithTimeout(ctx, loopVoiceWait)
+			defer cancel()
 			l.mu.Lock()
-			conv, closing := tk.conv, tk.closing
-			l.mu.Unlock()
-			if conv == nil || closing {
-				return errors.New("voice: the conversation is closed")
+			if tk.closing {
+				l.mu.Unlock()
+				return errConversationClosed
 			}
-			return conv.Context(ctx, text)
+			tk.ops.push(func() {
+				l.mu.Lock()
+				closing := tk.closing
+				l.mu.Unlock()
+				if closing {
+					result <- errConversationClosed
+					return
+				}
+				result <- tk.conv.Context(callCtx, text)
+			})
+			l.mu.Unlock()
+			select {
+			case err := <-result:
+				return err
+			case <-callCtx.Done():
+				return callCtx.Err()
+			case <-tk.stopped:
+				return errConversationClosed
+			}
 		},
 	}
 }

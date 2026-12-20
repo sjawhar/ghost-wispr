@@ -1491,9 +1491,12 @@ const liveSpeed = 10
 // the measurement skips: at 1,900 ms with no such frame, 60 ms past the
 // window and 20 ms short of Z, a delta's delay hid it, 6 runs in 30 on main
 // 7bd85fc2 under load. After a word of pause, the answer has that many ms of
-// quiet. From the word reset on, the timeline starts again below the slot
-// before it: a new run, whose first fragment comes while the answer is loud,
-// so its words are unknown. With ack, the first ack words are an
+// quiet. After a word of resume, it is quiet until GPT-Live has heard that
+// many ms of the next question's audio, and then goes on: timed by that
+// question's own audio, not by the stream's ticks or the wall clock. From the
+// word reset on, the timeline starts again below the slot before it: a new
+// run, whose first fragment comes while the answer is loud, so its words are
+// unknown. With ack, the first ack words are an
 // acknowledgement, after which GPT-Live begins a search (a Responses
 // delegation) that ends search ms
 // of stream later, its timeline going on as the stream does, and then says
@@ -1501,10 +1504,14 @@ const liveSpeed = 10
 // Before its first word it sends events, server events as they are. With
 // wake, GPT-Live answers the question's wake word as it hears it begin, with
 // one word on a timeline of its own ("Yep."), as it did through the D23 run of
-// 2026-12-15; and its answer begins delay ms after the question's audio ends.
+// 2026-12-15; and its answer begins delay ms after the question's audio ends
+// as the stream counts it: once the stream has gone the question's length and
+// then delay ms past where it stood when GPT-Live heard the question begin,
+// whenever the question's audio ended on the wall clock; or once the answer
+// before it has been said, when that is later.
 type liveAnswer struct {
 	words, late, reset int
-	pause              map[int]int
+	pause, resume      map[int]int
 	ack, search        int
 	events             []map[string]any
 	wake               bool
@@ -1516,11 +1523,13 @@ func plainAnswer(n int) *liveAnswer { return &liveAnswer{words: n, late: -1, res
 
 // speakAnswers plays GPT-Live on conn: it streams, and once a question's
 // audio has come and stopped, it answers with answerFor's answer to it (none
-// when nil), as liveAnswer says. It reports each question heard on heard,
-// and closes closed when the client sends session.close, or ends the
-// connection, as the adapter does when its close's write and acknowledgement
-// outlast their 500 ms (closeWait) on a loaded machine; either stops any
-// answer it is speaking.
+// when nil), as liveAnswer says. It says one answer at a time, as GPT-Live
+// does: an answer begins once the one before it has been said, so two
+// answers' words never interleave on the wire. It reports each question heard
+// on heard, and closes closed when the client sends session.close, or ends
+// the connection, as the adapter does when its close's write and
+// acknowledgement outlast their 500 ms (closeWait) on a loaded machine;
+// either stops any answer it is speaking.
 func speakAnswers(t *testing.T, conn *gptlivetest.Conn, answerFor func(question int) *liveAnswer, heard chan<- int, closed chan<- struct{}) {
 	speakAnswersSeeing(t, conn, answerFor, heard, closed, nil)
 }
@@ -1531,6 +1540,9 @@ func speakAnswersSeeing(t *testing.T, conn *gptlivetest.Conn, answerFor func(que
 	inQuestion, questions, id := false, 0, 0
 	slot := int64(1000)
 	stop := make(chan struct{})
+	ears := &questionEars{began: map[int]int64{}, heard: map[int]int{}}
+	said := make(chan struct{}) // closed once the last answer begun has been said
+	close(said)
 	for {
 		var event gptlivetest.ClientEvent
 		select {
@@ -1555,6 +1567,7 @@ func speakAnswersSeeing(t *testing.T, conn *gptlivetest.Conn, answerFor func(que
 			switch {
 			case sound && !inQuestion:
 				inQuestion = true
+				ears.begin(questions+1, conn.PrimarySamples())
 				if a := answerFor(questions + 1); a != nil && a.wake {
 					slot += 5000
 					conn.OutputTranscriptAt(fmt.Sprintf(" w%d", id), slot, slot+200, fmt.Sprintf("event_%d", id))
@@ -1579,10 +1592,82 @@ func speakAnswersSeeing(t *testing.T, conn *gptlivetest.Conn, answerFor func(que
 				slot += 10000
 				from := slot
 				slot += int64(answer.words)*100 + int64(max(answer.search, 0)) + int64(answer.delay)
-				go speakAnswer(speakerTB{t}, conn, answer, first, from, stop)
+				question, before, done := questions, said, make(chan struct{})
+				said = done
+				go func() {
+					defer close(done)
+					select {
+					case <-before:
+					case <-stop:
+						return
+					}
+					speakAnswer(speakerTB{t}, conn, answer, first, from, stop, ears, question)
+				}()
+			}
+			if inQuestion {
+				ears.hear(questions+1, len(raw)/2)
 			}
 		}
 	}
+}
+
+// questionEars keeps, by each question's number, the stream's count when GPT-Live's test server
+// heard the question's first sound, and how many samples of its audio it has heard from then to
+// its end; and wakes each answer waiting on an amount of it (liveAnswer's resume).
+type questionEars struct {
+	mu    sync.Mutex
+	began map[int]int64
+	heard map[int]int
+	waits []questionEarWait
+}
+
+type questionEarWait struct {
+	question, samples int
+	ch                chan struct{}
+}
+
+// begin notes that question's first sound was heard when the stream's count was at.
+func (e *questionEars) begin(question int, at int64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.began[question] = at
+}
+
+// ended is where question's audio ends as the stream counts it: where the stream stood when its
+// first sound was heard, and its length on from there.
+func (e *questionEars) ended(question int) int64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.began[question] + int64(e.heard[question])
+}
+
+// hear notes samples more of question's audio, and wakes the waits it fulfils.
+func (e *questionEars) hear(question, samples int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.heard[question] += samples
+	kept := e.waits[:0]
+	for _, w := range e.waits {
+		if e.heard[w.question] >= w.samples {
+			close(w.ch)
+			continue
+		}
+		kept = append(kept, w)
+	}
+	e.waits = kept
+}
+
+// after is a channel closed once the server has heard samples of question's audio.
+func (e *questionEars) after(question, samples int) <-chan struct{} {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	ch := make(chan struct{})
+	if e.heard[question] >= samples {
+		close(ch)
+		return ch
+	}
+	e.waits = append(e.waits, questionEarWait{question: question, samples: samples, ch: ch})
+	return ch
 }
 
 // speakerTB is a fake speaker's t: a wait that fails, as one does once the
@@ -1591,12 +1676,16 @@ type speakerTB struct{ testing.TB }
 
 func (speakerTB) Fatalf(string, ...any) { runtime.Goexit() }
 
-func speakAnswer(t testing.TB, conn *gptlivetest.Conn, a *liveAnswer, first int, slot int64, stop <-chan struct{}) {
+// speakAnswer says a, the answer to question, its first word's id first, from the timeline's slot
+// on, until stop; ears is what GPT-Live has heard of the questions.
+func speakAnswer(t testing.TB, conn *gptlivetest.Conn, a *liveAnswer, first int, slot int64, stop <-chan struct{}, ears *questionEars, question int) {
 	for _, e := range a.events {
 		conn.Send(e)
 	}
 	if a.delay > 0 { // the stream's zeros meanwhile, with nothing queued that would hold back audio sent sooner
-		time.Sleep(time.Duration(a.delay) * time.Millisecond / liveSpeed)
+		if !waitStream(conn, ears.ended(question)+int64(a.delay)*24, stop) {
+			return
+		}
 		slot += int64(a.delay)
 	}
 	for i := range a.words {
@@ -1640,7 +1729,26 @@ func speakAnswer(t testing.TB, conn *gptlivetest.Conn, a *liveAnswer, first int,
 		if !conn.WaitSentBefore(t, stop) {
 			return
 		}
+		if ms, ok := a.resume[i]; ok {
+			select {
+			case <-ears.after(question+1, ms*24):
+			case <-stop:
+				return
+			}
+		}
 	}
+}
+
+// waitStream waits until the stream has sent at samples, and returns false once stop closes first.
+func waitStream(conn *gptlivetest.Conn, at int64, stop <-chan struct{}) bool {
+	for conn.PrimarySamples() < at {
+		select {
+		case <-stop:
+			return false
+		case <-time.After(time.Millisecond):
+		}
+	}
+	return true
 }
 
 // liveRun runs the instrument against GPT-Live's test server, which answers as answerFor says,
@@ -1841,16 +1949,23 @@ func TestTheQuestionsArePacedByKind(t *testing.T) {
 	answers := map[int]*liveAnswer{
 		1: plainAnswer(5),
 		2: plainAnswer(5),
-		// A 2.7 s pause inside the answer: the back question after it starts 2 s into it, and the
-		// answer goes on 700 ms into the back question's 1 s clip. The audio the clip spans is
-		// counted on the wall clock while the stream is counted by its ticks: a resumption well
-		// inside the clip keeps the case there however the two drift apart. At 2.2 s, 200 ms in,
-		// a clip that began 200 ms of stream late (20 ms of the wall clock) missed it: 4-back.wav
-		// was recorded back in 4 of 30 runs on main 7bd85fc2 under load.
-		3: {words: 10, late: -1, reset: -1, pause: map[int]int{4: 2700}},
+		// A pause inside the answer that ends 700 ms into the back question's 1 s clip: the back
+		// question starts once the answer has had 2 s of quiet, the answer goes on once GPT-Live
+		// has heard 700 ms of the clip, and the back question's own answer waits for it. So the
+		// resumed words come after the back question began and before any word of the next
+		// answer, however far the clip's wall-clock audio and the stream's ticks drift apart. A
+		// 2.7 s pause, counted on the stream's ticks, let the clip end first on a loaded machine
+		// (CI run 50555623548, #306's merge tree b0c35848): the back question's answer began
+		// then, its first fragment, a new run, reached the wire before the resumed word, D18
+		// put that word in a run of its own (a timeline reset), and 4-back.wav was recorded back.
+		3: {words: 10, late: -1, reset: -1, resume: map[int]int{4: 700}},
 		4: plainAnswer(3),
-		// The barge answer begins 1,000 ms after its clip, so that its first loud frame is plain
-		// however far the clip's wall-clock audio and the stream's ticks drift apart.
+		// The barge answer begins 1,000 ms after its clip on the stream: once the stream has gone
+		// 2,000 ms past where it stood when GPT-Live heard the clip begin, so that its first loud
+		// frame lies past the check's 1,500 ms below however far the clip's wall-clock audio and
+		// the stream's ticks drift apart. A 1,000 ms delay slept on the wall clock let a stream
+		// slower than the wall clock put that frame inside the 1,500 ms, and the check then
+		// measured from a later word.
 		5: {words: 60, late: -1, reset: -1, delay: 1000},
 	}
 	_, report, heard := liveRun(t, o, newFakeListen(t), func(q int) *liveAnswer { return answers[q] })
