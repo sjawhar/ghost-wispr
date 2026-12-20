@@ -1784,14 +1784,15 @@ func (l *Loop) actHoldTimingLocked(tk *talk, before int) {
 // before it was told.
 var errConversationClosed = errors.New("voice: the conversation is closed")
 
-// actTiming logs an act's timing line: through LoopConfig.Logf when it is
-// set (a replay's redacted output), else on slog's default logger.
+// actTiming logs an act's timing line: when LoopConfig.Logf is set (a
+// replay's redacted output), as the loop's other lines go there, through
+// its journal, from the journal's goroutine; else on slog's default logger.
 func (l *Loop) actTiming(event, sessionID, actID string, at monoclock.Stamp) {
 	switch {
 	case l.cfg.Logf != nil && at.Mono == 0:
-		l.cfg.Logf("voice act timing event=%s session_id=%s act=%s", event, sessionID, actID)
+		l.logf("voice act timing event=%s session_id=%s act=%s", event, sessionID, actID)
 	case l.cfg.Logf != nil:
-		l.cfg.Logf("voice act timing event=%s session_id=%s act=%s at_mono_ns=%d", event, sessionID, actID, at.Mono)
+		l.logf("voice act timing event=%s session_id=%s act=%s at_mono_ns=%d", event, sessionID, actID, at.Mono)
 	case at.Mono == 0:
 		slog.Info("voice act timing", "event", event, "session_id", sessionID, "act", actID)
 	default:
