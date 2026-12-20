@@ -235,8 +235,12 @@ func (r *requestReport) print(b *strings.Builder) {
 		}
 	}
 	b.WriteString("  spoken:\n")
-	for _, s := range r.Spoken {
-		fmt.Fprintf(b, "    %+.2f s %q [%s]\n", s.AfterTo, s.Text, s.State)
+	for i := range r.Spoken {
+		s := &r.Spoken[i]
+		fmt.Fprintf(b, "    %+.2f s %q [%s; words %s]\n", s.AfterTo, s.Text, s.State, s.Delivery)
+		if s.Delivery == deliveryPartly {
+			fmt.Fprintf(b, "      heard: %q\n", s.Heard)
+		}
 	}
 	b.WriteString("  replies that arrived:\n")
 	for i := range r.Replies {

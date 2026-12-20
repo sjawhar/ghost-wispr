@@ -24,6 +24,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/llm"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
+	"github.com/sjawhar/ghost-wispr/internal/voice"
 )
 
 // testClock is a replay clock a test moves: each Sleep moves it at once.
@@ -589,6 +590,19 @@ func askOf(id string, from, to time.Time) *corpusRequest {
 	return &corpusRequest{ID: id, Session: "S1", From: from, To: to, Outcomes: []corpusOutcome{{Act: "ask_agent", Target: &corpusTarget{Session: "agent-7"}}}}
 }
 
+// delivered is a copy of s with its Text as one part the voice delivered
+// with outcome (K1's Delivered), as the replay's log keeps a speech's words.
+func delivered(s *spokenText, outcome voice.Outcome) spokenText {
+	out := *s
+	out.fragments = []saidFragment{{conversation: s.Conversation, key: "part-1", text: s.Text, at: s.At, outcome: outcome}}
+	out.refresh()
+	return out
+}
+
+// heardSpeech is a copy of s with its words delivered confirmed: the room
+// heard them.
+func heardSpeech(s *spokenText) spokenText { return delivered(s, voice.OutcomeConfirmed) }
+
 // spansOf plays nothing: it lays the segments' plan, from the first
 // segment's base, on a replay that starts an hour after base, and returns
 // it and each request's span.
@@ -1066,7 +1080,7 @@ func TestAnActInAnotherSessionIsNotThisRequests(t *testing.T) {
 		return &replayLog{sends: []envoySend{{At: at, Target: "agent-7", EventID: "dry-1", Recording: recording}}}
 	}
 	spoke := func(recording string, at time.Time) *replayLog {
-		return &replayLog{spoken: []spokenText{{At: at, Played: at, Ended: true, Text: "The tap is merged.", Recording: recording}}}
+		return &replayLog{spoken: []spokenText{heardSpeech(&spokenText{At: at, Played: at, Ended: true, Text: "The tap is merged.", Recording: recording})}}
 	}
 	for _, c := range []struct {
 		name     string
@@ -1643,14 +1657,16 @@ func heldRun(t *testing.T, base time.Time, outcomes ...corpusOutcome) (map[strin
 // for it, with a judge that agrees the speech says it. It fails too if such
 // a request is useful without that evidence: no reply of its session, one
 // the loop did not hold, one delivered to another meeting, a speech that
-// played before the reply arrived, or none at all.
+// played before the reply arrived, one whose words the voice never
+// confirmed heard (K1's Delivered), or none at all.
 func TestAHeldAnswerPlayedWhenAskedIsUseful(t *testing.T) {
 	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
 	_, _, _, asked := heldRun(t, base)
 	reply := func(session, from, issue string, at time.Time, held bool) replyEntry {
 		return replyEntry{Reply: corpusReply{Session: session, At: base, Issue: issue, From: from, Text: "PR 80 merged the tap."}, At: at, Delivered: true, Held: held, EventID: "replay-reply-1"}
 	}
-	spoke := spokenText{At: asked.Add(time.Second), Recording: "S1", Speech: 7, Text: "The tap agent says PR 80 merged the tap.", Played: asked.Add(1500 * time.Millisecond), Ended: true}
+	spoke := heardSpeech(&spokenText{At: asked.Add(time.Second), Recording: "S1", Speech: 7, Text: "The tap agent says PR 80 merged the tap.", Played: asked.Add(1500 * time.Millisecond), Ended: true})
+	unheard := delivered(&spoke, voice.OutcomeUnknown)
 	ofAgent := corpusOutcome{SpeakHeld: &corpusTarget{Session: "agent-7"}}
 	ofIssue := corpusOutcome{SpeakHeld: &corpusTarget{Issue: "abc-12"}}
 	for _, c := range []struct {
@@ -1667,6 +1683,7 @@ func TestAHeldAnswerPlayedWhenAskedIsUseful(t *testing.T) {
 		{"a reply to another meeting", ofAgent, []replyEntry{reply("S2", "agent-7", "ABC-12", asked.Add(-10*time.Second), true)}, []spokenText{spoke}, false},
 		{"a speech that played before the reply arrived", ofAgent, []replyEntry{reply("S1", "agent-7", "ABC-12", asked.Add(5*time.Second), true)}, []spokenText{spoke}, false},
 		{"no speech played", ofAgent, []replyEntry{reply("S1", "agent-7", "ABC-12", asked.Add(-10*time.Second), true)}, nil, false},
+		{"a speech played when asked, its words not confirmed heard", ofAgent, []replyEntry{reply("S1", "agent-7", "ABC-12", asked.Add(-10*time.Second), true)}, []spokenText{unheard}, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			plans, req, owned, _ := heldRun(t, base, c.outcome)

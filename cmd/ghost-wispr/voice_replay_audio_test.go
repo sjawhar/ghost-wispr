@@ -447,7 +447,7 @@ func TestAJoinedSpeechIsLoggedAsJoined(t *testing.T) {
 // speech it joined), neither may be marked. Its control, silence, is useful
 // for the request that accepts it, and an answer is not.
 func TestAJoinedSpeechIsNotSilence(t *testing.T) {
-	joined := spokenText{At: lateBase.Add(time.Second), Recording: "S1", Speech: 99, Text: "The tap merged.", Joined: true}
+	joined := heardSpeech(&spokenText{At: lateBase.Add(time.Second), Recording: "S1", Speech: 99, Text: "The tap merged.", Joined: true})
 	silence := &corpusRequest{ID: "silence", Outcomes: []corpusOutcome{{SayNothing: true}}}
 	answer := &corpusRequest{ID: "answer", Outcomes: []corpusOutcome{{Answer: true}}}
 	run := &requestRun{from: lateBase, to: lateBase.Add(time.Minute), spoken: []spokenText{joined}}
@@ -510,7 +510,8 @@ func voicePCM(length time.Duration) ([]byte, audio.AudioFormat) {
 // the speaker never took, its first frame held by the device until a Cancel
 // came, counts as said: it must be kept as never played, and a request that
 // accepts an answer is not useful for it, while one that accepts silence
-// is. Its control, the next speech, which plays, counts as an answer.
+// is. Its control, the next speech, which plays and whose words the voice
+// delivers confirmed, counts as an answer.
 func TestOnlyAPlayedSpeechCounts(t *testing.T) {
 	stream := &heldFirstWrite{rate: replaySpeakerRate, holding: make(chan struct{}), release: make(chan struct{})}
 	log := &replayLog{}
@@ -519,7 +520,7 @@ func TestOnlyAPlayedSpeechCounts(t *testing.T) {
 	t.Cleanup(watchSpeech(out, log))
 	pcm, format := voicePCM(400 * time.Millisecond)
 	from := time.Now()
-	log.said(1, "The tap merged.", time.Now(), 1)
+	log.said(1, "part-1", "The tap merged.", time.Now(), 1)
 	held := out.Begin(audio.InputVoice, uint64(1))
 	done := make(chan error, 1)
 	go func() { done <- held.WriteAll(t.Context(), pcm, format) }()
@@ -542,6 +543,9 @@ func TestOnlyAPlayedSpeechCounts(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	out.FlushSpeech()
+	// Words delivered confirmed still are not said when the speaker never
+	// played them: the check reads the speaker, not the voice alone.
+	log.delivered([]string{"part-1"}, voice.OutcomeConfirmed, 0, 1)
 	unplayed := log.snapshot().spoken
 	run := &requestRun{from: from, to: from.Add(time.Minute), spoken: unplayed}
 	answer := &corpusRequest{Outcomes: []corpusOutcome{{Answer: true}}}
@@ -555,12 +559,13 @@ func TestOnlyAPlayedSpeechCounts(t *testing.T) {
 		t.Errorf("silence is not useful with a speech the speaker never played: %s", codeCheck(silence, run).Why)
 	}
 
-	log.said(2, "The build is green.", time.Now(), 1)
+	log.said(2, "part-2", "The build is green.", time.Now(), 1)
 	next := out.Begin(audio.InputVoice, uint64(2))
 	if err := next.WriteAll(t.Context(), pcm, format); err != nil {
 		t.Fatal(err)
 	}
 	waitEnded(t, out, log, 1)
+	log.delivered([]string{"part-2"}, voice.OutcomeConfirmed, 0, 1)
 	run.spoken = log.snapshot().spoken
 	if got := codeCheck(answer, run); !got.Useful {
 		t.Errorf("the control, a speech the speaker played, is no answer: %s", got.Why)
@@ -571,7 +576,7 @@ func TestOnlyAPlayedSpeechCounts(t *testing.T) {
 // stalls part way, long enough for the speaker to end its audio and start
 // it again when the rest comes, is not kept as one speech played whole: its
 // first audio at its first start, its end at the end of its last audio, and
-// not cut. Its words then answer a request.
+// not cut. Its words, delivered confirmed, then answer a request.
 func TestASpeechWhoseWriterStallsIsPlayedWhole(t *testing.T) {
 	log := &replayLog{}
 	out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
@@ -581,7 +586,7 @@ func TestASpeechWhoseWriterStallsIsPlayedWhole(t *testing.T) {
 	t.Cleanup(watchSpeech(out, log))
 	part, format := voicePCM(200 * time.Millisecond)
 	from := time.Now()
-	log.said(1, "The build is green, and the tap is merged.", time.Now(), 1)
+	log.said(1, "part-1", "The build is green, and the tap is merged.", time.Now(), 1)
 	pb := out.Begin(audio.InputVoice, uint64(1))
 	if err := pb.WriteAll(t.Context(), part, format); err != nil {
 		t.Fatal(err)
@@ -605,6 +610,7 @@ func TestASpeechWhoseWriterStallsIsPlayedWhole(t *testing.T) {
 		out.FlushSpeech()
 		time.Sleep(10 * time.Millisecond)
 	}
+	log.delivered([]string{"part-1"}, voice.OutcomeConfirmed, 0, 1)
 	s := log.snapshot().spoken[0]
 	switch {
 	case s.Played.IsZero() || !s.Played.Before(stalled):

@@ -970,17 +970,21 @@ What the voice hears, and where the room's words go:
   config's think model when none is given). The report lists, for each run, every dry act and
   every reply (whether the voice held it, and the dry send that went to its sender), and for each
   request what the live transcription heard, each function call with its exchange and result,
-  what the voice read, did and said, its first audio after the request, the answers held past
-  their exchange with how long each waited, and the spoken facts: each issue key, number and name
-  the voice said that no function result, transcript or delivered reply of its own meeting held
-  (a name is a capitalized word, and at a sentence's start any but the words a sentence opens
-  with, as "The", "Sure" or "It's"). It marks a request useful when an accepted outcome of its
-  own session holds: an act of the accepted function to its target; an answer or silence that
-  the speaker played; or a held answer (`speak_held`): a reply of the named session, or about the
-  named issue, delivered to the meeting and held, then a speech the speaker played in the span,
-  whose words the judge reads. A speech the speaker played inside another speech counts where
-  that speech played; when that speech lay across the span's edge, the request is `UNKNOWN`, and
-  the run exits 1. A message that asks no reply is an undo, never an ask or a tell. With
+  what the voice read, did and said, which of its words the room heard, its first audio after the
+  request, the answers held past their exchange with how long each waited, and the spoken facts:
+  each issue key, number and name the room heard the voice say that no function result,
+  transcript or delivered reply of its own meeting held (a name is a capitalized word, and at a
+  sentence's start any but the words a sentence opens with, as "The", "Sure" or "It's"). The
+  room heard a word when the voice confirmed it delivered, the rule by which the voice record
+  calls it said: a word held back from the room, or not confirmed heard, is no word the room
+  heard. It marks a request useful when an accepted outcome of its own session holds: an act of
+  the accepted function to its target; an answer the room heard from a speech the speaker played;
+  silence, no speech the speaker played, heard or not; or a held answer (`speak_held`): a reply of
+  the named session, or about the named issue, delivered to the meeting and held, then a speech
+  the speaker played in the span whose words the room heard and the judge reads. A speech the
+  speaker played inside another speech counts where that speech played; when that speech lay
+  across the span's edge, the request is `UNKNOWN`, and the run exits 1. A message that asks no
+  reply is an undo, never an ask or a tell. With
   `--judge PROVIDER/MODEL` (resolved as `summarization.model` is, at temperature 0 where its
   provider takes one), a judge of another maker than each voice's default model must agree; a
   request it gives no verdict on, or an answer that holds more than its one verdict object, is

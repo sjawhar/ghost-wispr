@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/voice"
 )
 
 // TestEachRequestReportsItsCallsHeldAnswersAndSpokenFacts fails if a
@@ -27,9 +29,9 @@ func TestEachRequestReportsItsCallsHeldAnswersAndSpokenFacts(t *testing.T) {
 		},
 		segments: []heardSegment{{At: base.Add(time.Second), Session: "S1", Speaker: 1, Text: "Wispr, when does ABC-12 ship? Maria asked."}},
 		spoken: []spokenText{
-			{At: base.Add(3 * time.Second), Recording: "S1", Speech: 1, Text: "ABC-12 is in review in PR 80; Maria will ship it on Friday.", Played: base.Add(3100 * time.Millisecond), Ended: true},
-			{At: base.Add(12 * time.Second), Recording: "S1", Speech: 2, Text: "The build is green.", Played: base.Add(31 * time.Second), Ended: true},
-			{At: base.Add(13 * time.Second), Recording: "S1", Speech: 3, Text: "The tap is merged."},
+			heardSpeech(&spokenText{At: base.Add(3 * time.Second), Recording: "S1", Speech: 1, Text: "ABC-12 is in review in PR 80; Maria will ship it on Friday.", Played: base.Add(3100 * time.Millisecond), Ended: true}),
+			heardSpeech(&spokenText{At: base.Add(12 * time.Second), Recording: "S1", Speech: 2, Text: "The build is green.", Played: base.Add(31 * time.Second), Ended: true}),
+			delivered(&spokenText{At: base.Add(13 * time.Second), Recording: "S1", Speech: 3, Text: "The tap is merged."}, voice.OutcomeHeld),
 		},
 	}
 	run := &requestRun{from: base, to: base.Add(40 * time.Second), spoken: ofRecording(log.spoken, "S1", func(s *spokenText) string { return s.Recording })}
@@ -107,7 +109,7 @@ func TestASentenceInitialNameIsMeasured(t *testing.T) {
 // reads the earlier one (past_meetings), hold the facts.
 func TestTheSpokenFactsReadOnlyTheirMeetingsEvidence(t *testing.T) {
 	base := lateBase
-	speech := spokenText{At: base.Add(10 * time.Second), Played: base.Add(11 * time.Second), Recording: "S2", Speech: 1, Text: "The owner is Maria; ABC-12 ships Friday in PR 80.", Ended: true}
+	speech := heardSpeech(&spokenText{At: base.Add(10 * time.Second), Played: base.Add(11 * time.Second), Recording: "S2", Speech: 1, Text: "The owner is Maria; ABC-12 ships Friday in PR 80.", Ended: true})
 	facts := "Maria owns ABC-12; PR 80 ships Friday."
 	for _, c := range []struct {
 		name string

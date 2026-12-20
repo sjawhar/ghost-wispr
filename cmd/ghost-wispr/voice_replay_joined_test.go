@@ -72,7 +72,7 @@ func TestAJoinedSpeechKeepsTheSpeechItPlayedIn(t *testing.T) {
 func TestAJoinedSpeechIsPlacedByTheSpeechItJoined(t *testing.T) {
 	from, to := lateBase.Add(10*time.Second), lateBase.Add(70*time.Second)
 	joinedAt := func(start, end time.Duration) spokenText {
-		s := spokenText{At: lateBase, Recording: "S1", Speech: 99, Text: "The tap merged.", Joined: true}
+		s := heardSpeech(&spokenText{At: lateBase, Recording: "S1", Speech: 99, Text: "The tap merged.", Joined: true})
 		if start >= 0 {
 			s.JoinedFrom, s.JoinedTo = lateBase.Add(start), lateBase.Add(end)
 		}
@@ -129,7 +129,7 @@ func TestAJoinedSpeechIsPlacedByTheSpeechItJoined(t *testing.T) {
 		if err != nil || unknown != "" {
 			t.Fatalf("ownership: %v, %q", err, unknown)
 		}
-		across := spokenText{At: spanFrom, Recording: "S1", Speech: 99, Text: "The tap merged.", Joined: true, JoinedFrom: spanFrom.Add(-time.Second), JoinedTo: spanFrom.Add(time.Second)}
+		across := heardSpeech(&spokenText{At: spanFrom, Recording: "S1", Speech: 99, Text: "The tap merged.", Joined: true, JoinedFrom: spanFrom.Add(-time.Second), JoinedTo: spanFrom.Add(time.Second)})
 		run := &replayRun{}
 		run.fill(t.Context(), []*corpusRequest{req}, owned, map[string]*replayPlan{"S1": plan}, &replayLog{spoken: []spokenText{across}}, &replayRecord{}, nil)
 		var text strings.Builder
@@ -168,7 +168,7 @@ func TestAJoinedSpeechIsReportedWhereItPlayed(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			plans, req, owned, from := heldRun(t, lateBase, corpusOutcome{Answer: true})
-			speech := spokenText{At: from.Add(c.said), Recording: "S1", Speech: 99, Text: text, Joined: true, JoinedFrom: from.Add(c.joinFrom), JoinedTo: from.Add(c.joinTo)}
+			speech := heardSpeech(&spokenText{At: from.Add(c.said), Recording: "S1", Speech: 99, Text: text, Joined: true, JoinedFrom: from.Add(c.joinFrom), JoinedTo: from.Add(c.joinTo)})
 			model := &judgeClient{answer: `{"useful": true, "why": "It said the tap merged."}`}
 			run := &replayRun{}
 			run.fill(t.Context(), []*corpusRequest{req}, owned, plans, &replayLog{spoken: []spokenText{speech}}, &replayRecord{}, &replayJudge{client: model})

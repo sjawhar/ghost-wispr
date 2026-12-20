@@ -2,10 +2,12 @@ package main
 
 import (
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
+	"github.com/sjawhar/ghost-wispr/internal/voice"
 )
 
 // replayLog is everything a replay saw happen, each with its time on the
@@ -173,12 +175,20 @@ type envoyNotice struct {
 // started (audio.JoinEvent): it has no start of its own, and it played
 // somewhere from JoinedFrom to JoinedTo, that speech's start and end (zero
 // when the log never saw them), which JoinedCut says was cut.
+//
+// Its words are provisional until the voice delivers them, as the loop
+// records them (K1's Delivered; voice.Loop's said rows): Text is every word
+// the voice said in it, Heard only those it delivered confirmed, which the
+// room heard. Held words a plain hold kept from the room, and unknown or
+// undecided words, are not heard. fragments holds them part by part, each
+// under the speech that owns it last (Delivered's speech).
 type spokenText struct {
 	At           time.Time
 	Recording    string
 	Conversation int
 	Speech       uint64
 	Text         string
+	Heard        string
 	Played       time.Time
 	Ended        bool
 	EndedAt      time.Time
@@ -187,7 +197,75 @@ type spokenText struct {
 	JoinedFrom   time.Time
 	JoinedTo     time.Time
 	JoinedCut    bool
+
+	fragments []saidFragment
 }
+
+// saidFragment is one part of a speech's words as the voice said it (K1's
+// Said): its conversation and key (Fragment, unique in the conversation),
+// its text, when it came, and how the voice delivered it (K1's Delivered:
+// confirmed, held or unknown; 0 while undecided).
+type saidFragment struct {
+	conversation int
+	key          string
+	text         string
+	at           time.Time
+	outcome      voice.Outcome
+}
+
+// refresh sets the speech's words from its fragments: At from the first
+// that came, Text from all of them, Heard from those delivered confirmed.
+func (s *spokenText) refresh() {
+	var text, heard strings.Builder
+	for i := range s.fragments {
+		f := &s.fragments[i]
+		if i == 0 || f.at.Before(s.At) {
+			s.At = f.at
+		}
+		text.WriteString(f.text)
+		if f.outcome == voice.OutcomeConfirmed {
+			heard.WriteString(f.text)
+		}
+	}
+	s.Text, s.Heard = text.String(), heard.String()
+}
+
+// delivery is how the voice delivered the speech's words: all heard, all
+// held, none heard, or part of them heard. Undecided words count as not
+// heard, as the loop records them when its conversation closes.
+func (s *spokenText) delivery() string {
+	var heard, held, other int
+	for i := range s.fragments {
+		switch s.fragments[i].outcome {
+		case voice.OutcomeConfirmed:
+			heard++
+		case voice.OutcomeHeld:
+			held++
+		default:
+			other++
+		}
+	}
+	switch {
+	case heard > 0 && held+other == 0:
+		return deliveryHeard
+	case heard > 0:
+		return deliveryPartly
+	case held > 0 && other == 0:
+		return deliveryHeld
+	case held+other > 0:
+		return deliveryNotHeard
+	}
+	return deliveryNoWords
+}
+
+// How the voice delivered a speech's words (spokenText.delivery).
+const (
+	deliveryHeard    = "heard"
+	deliveryPartly   = "partly heard"
+	deliveryHeld     = "held"
+	deliveryNotHeard = "not confirmed heard"
+	deliveryNoWords  = "no words"
+)
 
 // state is what became of the speech: played whole, cut, played inside
 // another speech (cut, when that one was), or never played. A speech the
@@ -307,24 +385,72 @@ func (l *replayLog) holderOf(role string) (holder string, state envoy.SessionSta
 	return "", ""
 }
 
-// said keeps the words the voice said in speech, at at, in conversation
-// (conversationEntry.N): a speech's words can come in parts, which the loop
-// joins as they come (loopSaid).
-func (l *replayLog) said(speech uint64, text string, at time.Time, conversation int) {
+// said keeps the words the voice said in speech, part key of conversation
+// (conversationEntry.N), at at: a speech's words come in parts, which the
+// loop joins as they come (loopSaid). They are provisional until delivered.
+func (l *replayLog) said(speech uint64, key, text string, at time.Time, conversation int) {
 	recording := l.recordingNow()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if s := l.speechLocked(speech); s != nil {
-		if s.Text == "" {
-			s.At = at
-		}
-		s.Text += text
-		if s.Conversation == 0 {
-			s.Conversation = conversation
-		}
-		return
+	s := l.speechLocked(speech)
+	if s == nil {
+		l.spoken = append(l.spoken, spokenText{At: at, Recording: recording, Speech: speech})
+		s = &l.spoken[len(l.spoken)-1]
 	}
-	l.spoken = append(l.spoken, spokenText{At: at, Recording: recording, Conversation: conversation, Speech: speech, Text: text})
+	if s.Conversation == 0 {
+		s.Conversation = conversation
+	}
+	s.fragments = append(s.fragments, saidFragment{conversation: conversation, key: key, text: text, at: at})
+	s.refresh()
+}
+
+// delivered keeps how the voice delivered the parts keys of conversation
+// (K1's Delivered), and moves each to speech, the speech that owns it last,
+// when that is another, as the loop moves them (deliveredLocked). A part it
+// never saw said, or one already delivered, is left as it is, as the loop
+// leaves it.
+func (l *replayLog) delivered(keys []string, outcome voice.Outcome, speech uint64, conversation int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, key := range keys {
+		from, i := l.fragmentLocked(conversation, key)
+		if from == nil || from.fragments[i].outcome != 0 {
+			continue
+		}
+		from.fragments[i].outcome = outcome
+		if speech == 0 || speech == from.Speech {
+			from.refresh()
+			continue
+		}
+		f, recording := from.fragments[i], from.Recording
+		from.fragments = slices.Delete(from.fragments, i, i+1)
+		from.refresh()
+		to := l.speechLocked(speech)
+		if to == nil {
+			l.spoken = append(l.spoken, spokenText{At: f.at, Recording: recording, Speech: speech})
+			to = &l.spoken[len(l.spoken)-1]
+		}
+		if to.Conversation == 0 {
+			to.Conversation = conversation
+		}
+		to.fragments = append(to.fragments, f)
+		slices.SortStableFunc(to.fragments, func(a, b saidFragment) int { return a.at.Compare(b.at) })
+		to.refresh()
+	}
+}
+
+// fragmentLocked is the speech that holds part key of conversation, and
+// the part's index in it; nil when none does. The caller holds mu.
+func (l *replayLog) fragmentLocked(conversation int, key string) (*spokenText, int) {
+	for i := len(l.spoken) - 1; i >= 0; i-- {
+		s := &l.spoken[i]
+		for j := range s.fragments {
+			if f := &s.fragments[j]; f.conversation == conversation && f.key == key {
+				return s, j
+			}
+		}
+	}
+	return nil, 0
 }
 
 // played notes that the speaker took speech's first audio at at.
@@ -422,13 +548,18 @@ func (l *replayLog) replied(r *replyEntry) {
 	l.replies = append(l.replies, *r)
 }
 
-// snapshot is a copy of what the log holds, for the report.
+// snapshot is a copy of what the log holds, for the report. A speech's
+// parts are its own copy: a later delivery moves them in the log's.
 func (l *replayLog) snapshot() *replayLog {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	spoken := slices.Clone(l.spoken)
+	for i := range spoken {
+		spoken[i].fragments = slices.Clone(spoken[i].fragments)
+	}
 	return &replayLog{
 		dispatch: slices.Clone(l.dispatch), lookups: slices.Clone(l.lookups), sends: slices.Clone(l.sends),
-		writes: slices.Clone(l.writes), notices: slices.Clone(l.notices), spoken: slices.Clone(l.spoken),
+		writes: slices.Clone(l.writes), notices: slices.Clone(l.notices), spoken: spoken,
 		segments: slices.Clone(l.segments), replies: slices.Clone(l.replies), calls: slices.Clone(l.calls),
 		conversations: slices.Clone(l.conversations), exchanges: slices.Clone(l.exchanges),
 	}

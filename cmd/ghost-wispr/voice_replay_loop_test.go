@@ -377,11 +377,12 @@ type replayTestConversation struct {
 	start  *voice.Start
 	events chan voice.TalkEvent
 
-	mu       sync.Mutex
-	closed   bool
-	heard    map[int]int
-	contexts []string
-	answers  map[string]tools.Result
+	mu        sync.Mutex
+	closed    bool
+	heard     map[int]int
+	contexts  []string
+	answers   map[string]tools.Result
+	fragments int
 }
 
 // listen reads the conversation's room audio until the loop ends it.
@@ -405,9 +406,15 @@ func (c *replayTestConversation) emit(e voice.TalkEvent) {
 	}
 }
 
-// say says text as speech id, with 400 ms of audio on the voice input.
+// say says text as speech id, with 400 ms of audio on the voice input, and
+// delivers its words as a voice does (K1): one part, confirmed once its
+// audio has played whole, unknown when its playback failed.
 func (c *replayTestConversation) say(id uint64, text string) {
-	c.emit(voice.TalkEvent{Kind: voice.Said, Text: text, Speech: id, At: time.Now()})
+	c.mu.Lock()
+	c.fragments++
+	key := fmt.Sprintf("part-%d", c.fragments)
+	c.mu.Unlock()
+	c.emit(voice.TalkEvent{Kind: voice.Said, Text: text, Speech: id, Fragment: key, At: time.Now()})
 	pb := c.start.Out.Begin(audio.InputVoice, id)
 	c.emit(voice.TalkEvent{Kind: voice.SpeechStarted, Speech: id, At: time.Now()})
 	frame := make([]byte, 2*480) // 20 ms at 24 kHz
@@ -417,12 +424,17 @@ func (c *replayTestConversation) say(id uint64, text string) {
 	format := audio.AudioFormat{SampleRate: 24000, Channels: 1, Encoding: audio.EncodingPCM16}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	outcome := voice.OutcomeConfirmed
 	for range 20 {
 		if pb.Write(ctx, frame, format) != nil {
+			outcome = voice.OutcomeUnknown
 			break
 		}
 	}
-	_ = pb.Drain(ctx)
+	if pb.Drain(ctx) != nil {
+		outcome = voice.OutcomeUnknown
+	}
+	c.emit(voice.TalkEvent{Kind: voice.Delivered, Fragments: []string{key}, Outcome: outcome, Speech: id, At: time.Now()})
 	c.emit(voice.TalkEvent{Kind: voice.SpeechEnded, Speech: id, At: time.Now()})
 }
 

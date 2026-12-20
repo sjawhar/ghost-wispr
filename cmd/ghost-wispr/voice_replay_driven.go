@@ -43,7 +43,9 @@ func (v *loggedVoice) Open(ctx context.Context, s *voice.Start) (voice.Conversat
 // loggedConversation is a conversation whose events pass the speech log on
 // their way to the loop, each in order and none dropped: the loop reads a
 // conversation's events until they end (Loop.read), its late calls after a
-// close included. n is its number in the run's log.
+// close included. n is its number in the run's log. It keeps the words the
+// voice said (Said) and how it delivered them (Delivered), so the report
+// counts as heard only what the loop records as heard.
 type loggedConversation struct {
 	voice.Conversation
 	log    *replayLog
@@ -53,11 +55,26 @@ type loggedConversation struct {
 
 func (c *loggedConversation) Events() <-chan voice.TalkEvent { return c.events }
 
+// HoldAudioMode passes the loop's hold to the voice as the loop gives it,
+// with whether it discards an act's audio (voice.AudioHoldMode), for a
+// voice that tells the two apart; to one that does not, as the loop does,
+// a plain hold.
+func (c *loggedConversation) HoldAudioMode(held, discard bool) {
+	if mode, ok := c.Conversation.(voice.AudioHoldMode); ok {
+		mode.HoldAudioMode(held, discard)
+		return
+	}
+	c.HoldAudio(held)
+}
+
 func (c *loggedConversation) forward() {
 	defer close(c.events)
 	for e := range c.Conversation.Events() {
-		if e.Kind == voice.Said {
-			c.log.said(e.Speech, e.Text, e.At, c.n)
+		switch e.Kind {
+		case voice.Said:
+			c.log.said(e.Speech, e.Fragment, e.Text, e.At, c.n)
+		case voice.Delivered:
+			c.log.delivered(e.Fragments, e.Outcome, e.Speech, c.n)
 		}
 		c.events <- e
 	}

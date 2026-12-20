@@ -218,11 +218,27 @@ type actReport struct {
 }
 
 // spokenReport is a speech of the voice in the span, at when its first
-// audio played, or, never played, when the voice said it.
+// audio played, or, never played, when the voice said it: all its words
+// (Text), those the room heard (Heard: the voice delivered them confirmed),
+// what the speaker did with it (State) and how the voice delivered its words
+// (Delivery: heard, partly heard, held, not confirmed heard).
 type spokenReport struct {
-	AfterTo float64 `json:"after_to"`
-	Text    string  `json:"text"`
-	State   string  `json:"state"` // played, cut or never played
+	AfterTo  float64 `json:"after_to"`
+	Text     string  `json:"text"`
+	Heard    string  `json:"heard"`
+	State    string  `json:"state"` // played, cut or never played
+	Delivery string  `json:"delivery"`
+}
+
+// line is the speech as the judge reads it: when, what the speaker did with
+// it, how its words were delivered, the words, and, when only some were
+// heard, those.
+func (s *spokenReport) line() string {
+	line := fmt.Sprintf("%+.2f s (%s; words %s): %s", s.AfterTo, s.State, s.Delivery, s.Text)
+	if s.Delivery == deliveryPartly {
+		line += fmt.Sprintf("; the room heard only: %s", s.Heard)
+	}
+	return line
 }
 
 // replyReport is a recorded reply and what became of it: its recorded
@@ -581,9 +597,9 @@ func (r *requestReport) describe(run *requestRun, to time.Time, log *replayLog, 
 		s := &run.spoken[i]
 		at, state, in := spokenPlace(run, s)
 		if in != holdsNot {
-			r.Spoken = append(r.Spoken, spokenReport{AfterTo: after(at), Text: s.Text, State: state})
+			r.Spoken = append(r.Spoken, spokenReport{AfterTo: after(at), Text: s.Text, Heard: s.Heard, State: state, Delivery: s.delivery()})
 			if !s.Played.IsZero() || s.Joined {
-				for _, f := range spokenFacts(s.Text, evidenceBefore(log, session, s.At)) {
+				for _, f := range spokenFacts(s.Heard, evidenceBefore(log, session, s.At)) {
 					f.AfterTo = after(at)
 					r.SpokenFacts = append(r.SpokenFacts, f)
 				}
@@ -667,8 +683,8 @@ func (r *requestReport) judgeInput(req *corpusRequest, log *replayLog, from time
 			in.Before = append(in.Before, fmt.Sprintf("%+.1f s, speaker %d: %s", s.At.Sub(from).Seconds(), s.Speaker, s.Text))
 		}
 	}
-	for _, s := range r.Spoken {
-		in.Spoken = append(in.Spoken, fmt.Sprintf("%+.2f s (%s): %s", s.AfterTo, s.State, s.Text))
+	for i := range r.Spoken {
+		in.Spoken = append(in.Spoken, r.Spoken[i].line())
 	}
 	for _, c := range r.Dispatch {
 		in.Did = append(in.Did, fmt.Sprintf("%+.2f s Dispatch %s %s", c.AfterTo, c.Method, c.Argument))

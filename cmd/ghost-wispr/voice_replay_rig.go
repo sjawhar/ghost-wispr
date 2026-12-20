@@ -141,6 +141,9 @@ func newReplayRig(ctx context.Context, rc *replayRigConfig) (_ *replayRig, err e
 	}
 	r.voice = name
 	logged := newLoggedVoice(live, rc.log)
+	// The tap paces the room's audio in 20 ms frames on the wall clock, as
+	// the loop times its exchanges: the replay plays the room in real time
+	// (wallClock), and captures it as the unit does, so both run at its pace.
 	tap := voice.NewTap()
 	r.loop = voice.NewLoop(&voice.LoopConfig{
 		Voice:          func() (voice.Voice, error) { return logged, nil },
@@ -383,7 +386,9 @@ func (r *replayRig) deliverReply(ctx context.Context, reply *corpusReply, arrive
 	if err != nil {
 		entry.Why = "the loop refused it: " + err.Error()
 	} else if item, found, err := r.store.VoiceReplyByEvent(entry.EventID); err == nil && found {
-		entry.Held = item.Held
+		// Held as the voice record calls a result held, for the seed,
+		// wispr_state and the page alike.
+		entry.Held = storage.HeldResult(&item)
 	}
 	r.log.replied(&entry)
 }

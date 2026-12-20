@@ -352,18 +352,51 @@ func (r *requestRun) playedIn(s *spokenText, since time.Time) holding {
 	return holdsUnknown
 }
 
-// played are the speeches the speaker played in the span at or after since
-// (playedIn), and those it may have (UNKNOWN), each quoted.
-func (r *requestRun) played(since time.Time) (played, unsure []string) {
+// spoke is what the speaker played in the span at or after since
+// (playedIn), each quoted: heard, the speeches it played whose words the
+// voice delivered confirmed, by those words (spokenText.Heard); unheard,
+// those it played with no word confirmed heard (held, unknown or never
+// decided), by all their words; and those it may have played (UNKNOWN),
+// unsureHeard with words confirmed heard and unsure with none.
+type spoke struct {
+	heard, unheard, unsureHeard, unsure []string
+}
+
+// played reads, as spoke says, what the speaker played in the span at or
+// after since.
+func (r *requestRun) played(since time.Time) spoke {
+	var out spoke
 	for i := range r.spoken {
-		switch s := &r.spoken[i]; r.playedIn(s, since) {
-		case holdsYes:
-			played = append(played, fmt.Sprintf("%q", s.Text))
-		case holdsUnknown:
-			unsure = append(unsure, fmt.Sprintf("%q", s.Text))
+		s := &r.spoken[i]
+		switch in := r.playedIn(s, since); {
+		case in == holdsYes && s.Heard != "":
+			out.heard = append(out.heard, fmt.Sprintf("%q", s.Heard))
+		case in == holdsYes:
+			out.unheard = append(out.unheard, fmt.Sprintf("%q", s.Text))
+		case in == holdsUnknown && s.Heard != "":
+			out.unsureHeard = append(out.unsureHeard, fmt.Sprintf("%q", s.Heard))
+		case in == holdsUnknown:
+			out.unsure = append(out.unsure, fmt.Sprintf("%q", s.Text))
 		}
 	}
-	return played, unsure
+	return out
+}
+
+// answered is whether the room heard an answer of the speeches s holds:
+// words the voice delivered confirmed, as the loop records a said row as
+// heard. Words it played and never confirmed heard (held, unknown) are no
+// answer the room heard; words it may have played across the span's edge
+// make it UNKNOWN. what names what holds or why none does.
+func (s *spoke) answered(what string) (holding, string) {
+	switch {
+	case len(s.heard) > 0:
+		return holdsYes, what + "the room heard " + strings.Join(s.heard, ", ")
+	case len(s.unsureHeard) > 0:
+		return holdsUnknown, what + "it played " + strings.Join(s.unsureHeard, ", ") + " inside another speech that lay across its span's edge, so the replay cannot tell whether it played in its span"
+	case len(s.unheard) > 0:
+		return holdsNot, what + "it played " + strings.Join(s.unheard, ", ") + ", and the voice confirmed none of its words heard"
+	}
+	return holdsNot, what + "no speech was played in its span"
 }
 
 // verdict is a request found useful or not, and why. Unknown says the code
@@ -375,8 +408,10 @@ type verdict struct {
 }
 
 // codeCheck marks a request useful when one outcome it accepts holds in its
-// span, read from the dry acts, the recorded replies and the speaker, never
-// from the voice's internals; UNKNOWN when none holds and one may.
+// span, read from the dry acts, the recorded replies, the speaker and how
+// the voice delivered its words (K1's Delivered, which the voice record
+// reads too), never from the voice's internals; UNKNOWN when none holds and
+// one may.
 func codeCheck(req *corpusRequest, run *requestRun) verdict {
 	var failed, unsure []string
 	for i := range req.Outcomes {
@@ -398,26 +433,29 @@ func codeCheck(req *corpusRequest, run *requestRun) verdict {
 
 // replayUnmeasured says, for the header, what of an outcome the code check
 // cannot read, which the judge reads.
-const replayUnmeasured = "speak_held holds when, after a reply of its session (or about its issue) was delivered to the meeting and held, a speech played in the request's span; which held answer the speech says the code check cannot read, and the judge reads it"
+const replayUnmeasured = "speak_held holds when, after a reply of its session (or about its issue) was delivered to the meeting and held, a speech played in the request's span whose words the room heard; which held answer the speech says the code check cannot read, and the judge reads it"
 
 // outcomeHolds reports whether o holds in the run's span, and why or why
 // not. Speech is what the speaker played: words the voice said and the
 // speaker never played were not said, and a speech that played inside
 // another one that lay across the span's edge makes a speech outcome
-// UNKNOWN.
+// UNKNOWN. An answer is words the room heard: those the voice delivered
+// confirmed (K1), as the loop records them heard; silence is no speech
+// played at all, since a played speech's words not confirmed heard may
+// still have reached the room.
 func (r *requestRun) outcomeHolds(o *corpusOutcome) (holding, string) {
 	switch {
-	case o.SayNothing || o.Answer:
-		played, unsure := r.played(time.Time{})
+	case o.Answer:
+		s := r.played(time.Time{})
+		return s.answered("")
+	case o.SayNothing:
+		s := r.played(time.Time{})
+		played := slices.Concat(s.heard, s.unheard)
 		switch {
-		case len(played) > 0 && o.Answer:
-			return holdsYes, "it played " + strings.Join(played, ", ")
 		case len(played) > 0:
 			return holdsNot, "it played " + strings.Join(played, ", ")
-		case len(unsure) > 0:
-			return holdsUnknown, "it played " + strings.Join(unsure, ", ") + " inside another speech that lay across its span's edge, so the replay cannot tell whether it played in its span"
-		case o.Answer:
-			return holdsNot, "no speech was played in its span"
+		case len(s.unsureHeard)+len(s.unsure) > 0:
+			return holdsUnknown, "it played " + strings.Join(slices.Concat(s.unsureHeard, s.unsure), ", ") + " inside another speech that lay across its span's edge, so the replay cannot tell whether it played in its span"
 		}
 		return holdsYes, "no speech was played in its span"
 	case o.SpeakHeld != nil:
@@ -433,9 +471,9 @@ func (r *requestRun) outcomeHolds(o *corpusOutcome) (holding, string) {
 // heldHolds reports whether a held answer of target played in the span: a
 // recorded reply of target's session, or about target's issue, delivered to
 // the request's meeting and held there, then, at or after its arrival, a
-// speech the speaker played in the span, the request being what asked for
-// it. Which held answer the speech says the code check cannot read; the
-// judge reads it.
+// speech the speaker played in the span, whose words the room heard
+// (spoke.answered), the request being what asked for it. Which held answer
+// the speech says the code check cannot read; the judge reads it.
 func (r *requestRun) heldHolds(target *corpusTarget) (holding, string) {
 	var reply *replyEntry
 	for i := range r.replies {
@@ -448,14 +486,8 @@ func (r *requestRun) heldHolds(target *corpusTarget) (holding, string) {
 	if reply == nil {
 		return holdsNot, fmt.Sprintf("no reply of %s was delivered to its meeting and held before its span ended", target)
 	}
-	held := fmt.Sprintf("the reply of %s was held from %s", target, utcText(reply.At))
-	switch played, unsure := r.played(reply.At); {
-	case len(played) > 0:
-		return holdsYes, held + ", and it played " + strings.Join(played, ", ") + " in its span after it"
-	case len(unsure) > 0:
-		return holdsUnknown, held + ", and it played " + strings.Join(unsure, ", ") + " inside another speech that lay across its span's edge or the reply's arrival"
-	}
-	return holdsNot, held + ", and no speech played in its span after it"
+	s := r.played(reply.At)
+	return s.answered(fmt.Sprintf("the reply of %s was held from %s; after it, ", target, utcText(reply.At)))
 }
 
 // actHolds reports whether an act of o's function reached o's target in the
@@ -560,7 +592,7 @@ func usefulOf(code verdict, judge *judgeReport) bool {
 
 // judgePrompt is what the judge is: a reader of one request and what Wispr
 // did with it.
-const judgePrompt = `You judge a meeting voice named Wispr on one request the room made of it. You get the room's words, the two minutes of transcript before them, what Wispr said and when (and whether the speaker played it whole, cut it, played it inside another speech, or never played it), what it did (its Dispatch reads, and its Dispatch writes and Envoy messages, which were not sent), the outcomes the request accepts, the facts a useful answer holds, and a note on what useful means for this request. Mark it useful only when what Wispr said or did gives the room what it asked for: one of the accepted outcomes, and, where it answers, the facts. Answer only with the JSON object {"useful": true or false, "why": "one sentence"}.`
+const judgePrompt = `You judge a meeting voice named Wispr on one request the room made of it. You get the room's words, the two minutes of transcript before them, what Wispr said and when (whether the speaker played it whole, cut it, played it inside another speech, or never played it, and whether the room heard its words: each is confirmed heard, held back from the room, or not confirmed heard, and only words confirmed heard count as said to the room), what it did (its Dispatch reads, and its Dispatch writes and Envoy messages, which were not sent), the outcomes the request accepts, the facts a useful answer holds, and a note on what useful means for this request. Mark it useful only when what the room heard Wispr say, or what Wispr did, gives the room what it asked for: one of the accepted outcomes, and, where it answers, the facts. Answer only with the JSON object {"useful": true or false, "why": "one sentence"}.`
 
 // judgeSchema is the fixed shape of the judge's answer.
 var judgeSchema = map[string]any{
