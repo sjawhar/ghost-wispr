@@ -3,6 +3,7 @@ package voice_test
 import (
 	"encoding/json"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -67,10 +68,25 @@ func TestEarlierHeldAnswerSurvivesLateActText(t *testing.T) {
 	said := c.obs.count(voice.Said)
 	c.OutputTranscript("Late unattributable text.")
 	waitUntil(t, "post-act delayed text", func() bool { return c.obs.count(voice.Said) > said })
+	// The loop writes the text's row when the record settles, on the test
+	// clock, and with its decision only if it took the text's Delivered
+	// before then. A Delivered it takes after the settle is written in a
+	// second settle that a clock moved once never reaches: wait for the loop
+	// to take the Delivered before the clock moves.
+	waitUntil(t, "late text's Delivered taken", func() bool {
+		key := ""
+		for _, e := range c.obs.eventsNow() {
+			switch {
+			case e.Kind == voice.Said && strings.Contains(e.Text, "Late unattributable text."):
+				key = e.Fragment
+			case e.Kind == voice.Delivered && key != "" && slices.Contains(e.Fragments, key):
+				return true
+			}
+		}
+		return false
+	})
 	r.clock.Advance(time.Second)
 	var rows []storage.VoiceItem
-	// The row is written pending and decided in a later write when its
-	// Delivered comes after the record's settle: wait for the decision.
 	waitUntil(t, "late text decided", func() bool {
 		rows, err = store.VoiceItems("sess-1")
 		if err != nil {
