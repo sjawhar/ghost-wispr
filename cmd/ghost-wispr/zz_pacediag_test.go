@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -15,6 +17,17 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive/gptlivetest"
 )
+
+// forcedStreamEvery is how often the test stream sends its 100 ms delta: StreamDelta/liveSpeed,
+// or with GW_FORCE_STREAM_PACE_PCT=<p> (INFRA-7852 control, not for merge) at p % of that pace, as
+// a stream whose ticker loses time under load does.
+func forcedStreamEvery() time.Duration {
+	every := gptlivetest.StreamDelta / liveSpeed
+	if p, err := strconv.Atoi(os.Getenv("GW_FORCE_STREAM_PACE_PCT")); err == nil && p > 0 {
+		every = every * 100 / time.Duration(p)
+	}
+	return every
+}
 
 // TestDiagPacedFragmentPositions is the INFRA-7852 row 1595 diagnostic, not a product test: it
 // runs TestTheQuestionsArePacedByKind's scenario and prints, for 4-back.wav, where the clip
@@ -90,6 +103,21 @@ func TestDiagPacedFragmentPositions(t *testing.T) {
 		}
 		line += fmt.Sprintf("\n  frag %-4s arrived stream=%.0fms start_ms=%d run=%d", strings.TrimSpace(f.Text), ms(f.N), *f.StartMS, runOf(i))
 	}
+	// 5-barge.wav: its answer's first loud frame, the frame the check takes (the first one 1,500 ms
+	// or more after the question began), the word each says, and the interrupt.
+	if len(kept) >= 5 && kept[4].Interrupt != nil {
+		n5 := kept[4].N
+		after := func(at int64) int64 {
+			if k := sort.Search(len(loud), func(i int) bool { return loud[i] >= at }); k < len(loud) {
+				return loud[k]
+			}
+			return -1
+		}
+		first, taken := after(n5), after(n5+1500*timelinePerMS)
+		word := func(at int64) int { return (keptAmp(t, out, at) - 3000) / 10 }
+		line += fmt.Sprintf("\n  5-barge.wav began %.0f; its answer's first loud frame +%.0f (w%d); the check's frame +%.0f (w%d); interrupt.wav +%.0f, %.0f ms after the check's frame",
+			ms(n5), ms(first-n5), word(first), ms(taken-n5), word(taken), ms(*kept[4].Interrupt-n5), ms(*kept[4].Interrupt-taken))
+	}
 	t.Log(line)
 	if f, err := os.OpenFile(os.Getenv("GW_DIAG_FILE"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
 		_, _ = fmt.Fprintln(f, line)
@@ -155,7 +183,7 @@ func diagLiveRun(t *testing.T, o *timelineOptions, deepgram *fakeListen, answerF
 	conn := server.Connection(t)
 	conn.Start(t)
 	conn.Expect(t, gptlivetest.SessionUnmute)
-	conn.StreamEvery(t, gptlivetest.StreamDelta/liveSpeed)
+	conn.StreamEvery(t, forcedStreamEvery())
 	closed := make(chan struct{})
 	inQuestion, q := false, 0
 	seen := func(e gptlivetest.ClientEvent) {

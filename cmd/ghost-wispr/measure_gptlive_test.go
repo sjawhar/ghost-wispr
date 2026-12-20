@@ -1751,7 +1751,7 @@ func liveRun(t *testing.T, o *timelineOptions, deepgram *fakeListen, answerFor f
 		}
 		conn.Start(t)
 		conn.Expect(t, gptlivetest.SessionUnmute)
-		conn.StreamEvery(t, gptlivetest.StreamDelta/liveSpeed)
+		conn.StreamEvery(t, forcedStreamEvery()) // FORCING (INFRA-7852 control, not for merge)
 		closed, before := make(chan struct{}), len(questions)
 		go speakAnswers(t, conn, func(q int) *liveAnswer { return answerFor(before + q) }, questions, closed)
 		select {
