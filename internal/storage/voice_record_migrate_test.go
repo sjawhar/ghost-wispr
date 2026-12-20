@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"database/sql"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -51,13 +52,14 @@ func oldExec(t *testing.T, old *sql.DB, query string, args ...any) {
 
 // oldQuestion writes a question-log row of session sessionID, asked asked
 // after migratedStarted and heard from from to to, as 78fc89d4 wrote one.
-// firstAudio is its first_audio_ms, nil when no audio played.
-func oldQuestion(t *testing.T, old *sql.DB, sessionID string, asked, from, to time.Duration, heard, answer string, firstAudio any) {
+// outcome is how its turn ended; firstAudio is its first_audio_ms, nil when
+// no audio played.
+func oldQuestion(t *testing.T, old *sql.DB, sessionID string, asked, from, to time.Duration, heard, outcome, answer string, firstAudio any) {
 	t.Helper()
 	at := func(d time.Duration) string { return migratedStarted.Add(d).UTC().Format(oldVoiceTime) }
 	oldExec(t, old, `INSERT INTO voice_questions(session_id, asked_at, heard_from, heard_to, heard, vendor_wording, engine, issue_key, outcome, answer, first_audio_ms, took_ms)
-		VALUES(?, ?, ?, ?, ?, 'the vendor wording', 'gptlive', 'ABC-12', 'asked_agent', ?, ?, 4200)`,
-		sessionID, at(asked), at(from), at(to), heard, answer, firstAudio)
+		VALUES(?, ?, ?, ?, ?, 'the vendor wording', 'gptlive', 'ABC-12', ?, ?, ?, 4200)`,
+		sessionID, at(asked), at(from), at(to), heard, outcome, answer, firstAudio)
 }
 
 // oldTask writes a ledger row (voice_tasks) of session sessionID, asked
@@ -99,7 +101,8 @@ const (
 // send and never sent, or sent with no word back (localPre working, localEnded
 // cancelled); and sent but left with its local id (localReply answered, Envoy
 // having held it as a duplicate; localSwap replaced by a newer question,
-// which only a sent question can be).
+// which only a sent question can be). Each question ended asked_agent, an
+// outcome that proves its answer played.
 func oldVoiceRows(t *testing.T, old *sql.DB) {
 	t.Helper()
 	for _, id := range []string{"s1", "s2"} {
@@ -107,16 +110,16 @@ func oldVoiceRows(t *testing.T, old *sql.DB) {
 			id, migratedStarted.Format(time.RFC3339Nano), migratedStarted.Add(time.Hour).Format(time.RFC3339Nano))
 	}
 	never := time.Duration(-1)
-	oldQuestion(t, old, "s1", 12*time.Second, 8*time.Second, 11*time.Second, "Wispr, what is happening with ABC-12?", "ABC-12 is in review. I asked its agent.", 1250)
+	oldQuestion(t, old, "s1", 12*time.Second, 8*time.Second, 11*time.Second, "Wispr, what is happening with ABC-12?", "asked_agent", "ABC-12 is in review. I asked its agent.", 1250)
 	oldTask(t, old, sentEventA, "s1", 13*time.Second, "session:agent-7", "done", "It merged.\n<b>x</b>", 90*time.Second)
-	oldQuestion(t, old, "s1", 60*time.Second, 58*time.Second, 59*time.Second, "okay, let's move on", "", nil)
+	oldQuestion(t, old, "s1", 60*time.Second, 58*time.Second, 59*time.Second, "okay, let's move on", "asked_agent", "", nil)
 	oldTask(t, old, sentEventB, "s1", 70*time.Second, "session:agent-8", "cancelled", "", never)
-	oldQuestion(t, old, "s2", 5*time.Second, 2*time.Second, 4*time.Second, "Wispr, never mind", "Okay.", nil)
+	oldQuestion(t, old, "s2", 5*time.Second, 2*time.Second, 4*time.Second, "Wispr, never mind", "asked_agent", "Okay.", nil)
 	oldTask(t, old, localPre, "s2", 30*time.Second, "session:agent-9", "working", "", never)
 	oldTask(t, old, localEnded, "s2", 40*time.Second, "session:agent-9", "cancelled", "", never)
 	oldTask(t, old, localReply, "s2", 50*time.Second, "session:agent-6", "done", "Shipped.", 80*time.Second)
 	oldTask(t, old, localSwap, "s2", 60*time.Second, "session:agent-5", "replaced", "", never)
-	oldQuestion(t, old, "gone", 5*time.Second, 2*time.Second, 4*time.Second, "words of a deleted session", "its answer", nil)
+	oldQuestion(t, old, "gone", 5*time.Second, 2*time.Second, 4*time.Second, "words of a deleted session", "asked_agent", "its answer", nil)
 	oldTask(t, old, sentEventC, "gone", 6*time.Second, "session:agent-1", "done", "an answer of a deleted session", never)
 	oldExec(t, old, `INSERT INTO voice_question_erasures(session_id, heard_from, heard_to) VALUES('s1', '', ?)`,
 		migratedStarted.Add(time.Second).UTC().Format(oldVoiceTime))
@@ -285,6 +288,61 @@ func TestOldVoiceTablesMigrateIntoTheRecord(t *testing.T) {
 	}
 }
 
+// TestAnOldAnswerItsOutcomeDoesNotProvePlayedIsNotConfirmedHeard fails if, at
+// the first start on a database made by commit 78fc89d4, a question-log answer
+// whose outcome does not prove the whole answer played (unconfirmed, stopped,
+// failed, outage, side_talk, or an outcome the log never wrote) becomes a
+// said row with no status, which the session's page shows as words the room
+// heard; or if an answer whose outcome proves it played (answered, asked_back,
+// picked, asked_agent, and never_mind, which keeps an answer only when no cut
+// cleared it) does not. Each row has a first_audio_ms: audio that began is no
+// proof that the whole answer played. The answered row is the control.
+func TestAnOldAnswerItsOutcomeDoesNotProvePlayedIsNotConfirmedHeard(t *testing.T) {
+	path, old := oldDatabase(t)
+	oldExec(t, old, `INSERT INTO sessions(id, started_at, ended_at, status) VALUES('s', ?, ?, 'ended')`,
+		migratedStarted.Format(time.RFC3339Nano), migratedStarted.Add(time.Hour).Format(time.RFC3339Nano))
+	want := map[string]string{
+		"answered": "", "asked_back": "", "picked": "", "asked_agent": "", "never_mind": "",
+		"unconfirmed": VoiceDeliveryUnknown, "stopped": VoiceDeliveryUnknown, "failed": VoiceDeliveryUnknown,
+		"outage": VoiceDeliveryUnknown, "side_talk": VoiceDeliveryUnknown, "no_such_outcome": VoiceDeliveryUnknown,
+	}
+	outcomes := slices.Sorted(maps.Keys(want))
+	for i, outcome := range outcomes {
+		from := time.Duration(i) * time.Minute
+		oldQuestion(t, old, "s", from+2*time.Second, from, from+time.Second, "question "+outcome, outcome, "answer "+outcome, 300)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := NewSQLiteStore(path)
+	if err != nil {
+		t.Fatalf("the first start on the database of 78fc89d4: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	items, err := store.VoiceItems("s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for i := range items {
+		if items[i].Kind == "said" {
+			got[strings.TrimPrefix(items[i].Text, "answer ")] = items[i].Status
+		}
+	}
+	if len(got) != len(want) {
+		t.Fatalf("UNKNOWN: the record holds the said rows %q, want one of each of the %d answers", got, len(want))
+	}
+	if status, ok := got["answered"]; !ok || status != "" {
+		t.Fatalf("control: the answered answer's said row has status %q, want none", status)
+	}
+	for _, outcome := range outcomes {
+		if got[outcome] != want[outcome] {
+			t.Errorf("the said row of an answer that ended %s has status %q, want %q", outcome, got[outcome], want[outcome])
+		}
+	}
+}
+
 // TestAMigrationThatFailsPartWayLeavesTheOldTables fails if a migration of
 // the question log and the ledger that fails at its last step, the drop of
 // voice_tasks, leaves the record holding copied rows or the old tables
@@ -351,7 +409,7 @@ func TestTheUpgradeBackupHoldsNoOldRowOfADeletedSession(t *testing.T) {
 	oldVoiceRows(t, old)
 	oldExec(t, old, `INSERT INTO sessions(id, started_at, ended_at, status) VALUES('deleted', ?, ?, 'ended')`,
 		migratedStarted.Format(time.RFC3339Nano), migratedStarted.Add(time.Hour).Format(time.RFC3339Nano))
-	oldQuestion(t, old, "deleted", 5*time.Second, 2*time.Second, 4*time.Second, "deleted-session question words", "deleted-session answer words", nil)
+	oldQuestion(t, old, "deleted", 5*time.Second, 2*time.Second, 4*time.Second, "deleted-session question words", "asked_agent", "deleted-session answer words", nil)
 	oldTask(t, old, "evt-deleted", "deleted", 6*time.Second, "session:agent-1", "done", "deleted-session reply words", -1)
 	oldExec(t, old, `DELETE FROM sessions WHERE id = 'deleted'`)
 	if err := old.Close(); err != nil {

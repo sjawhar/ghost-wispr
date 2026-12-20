@@ -2,6 +2,9 @@ package server
 
 import (
 	"database/sql"
+	"encoding/json"
+	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
@@ -74,5 +77,84 @@ func TestAQuestionToAnAgentNotKnownToBeSentDoesNotSayItLeftTheUnit(t *testing.T)
 	}
 	if note, said := unsent["left_the_unit"]; said {
 		t.Errorf("the question committed before its send says %q", note)
+	}
+}
+
+// TestAnOldAnswerNotConfirmedHeardIsNotShownAsSaid fails if, on a database
+// made by commit 78fc89d4 and migrated at this start, the session's page lists
+// as said (words the room heard), not as uncertain, an answer whose question
+// ended unconfirmed, stopped or failed: the log's answer is the text the voice
+// was given, and those outcomes do not prove it played to its end. Each has a
+// first_audio_ms, which proves only that some audio began. The control is an
+// answer whose question ended answered: the page lists it as said.
+func TestAnOldAnswerNotConfirmedHeardIsNotShownAsSaid(t *testing.T) {
+	const session = "20261130100000"
+	schema, err := os.ReadFile(filepath.Join("..", "storage", "testdata", "schema-78fc89d4.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
+	old, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statements := []string{
+		string(schema),
+		`INSERT INTO sessions(id, title, started_at, ended_at, status) VALUES('` + session + `', 'Standup', '2026-11-30T10:00:00Z', '2026-11-30T11:00:00Z', 'ended')`,
+	}
+	outcomes := []string{"answered", "unconfirmed", "stopped", "failed"}
+	for i, outcome := range outcomes {
+		at := func(second int) string { return fmt.Sprintf("2026-11-30T10:%02d:%02d.000000000Z", i, second) }
+		statements = append(statements, `INSERT INTO voice_questions(session_id, asked_at, heard_from, heard_to, heard, engine, outcome, answer, first_audio_ms, took_ms)
+			VALUES('`+session+`', '`+at(3)+`', '`+at(1)+`', '`+at(2)+`', 'question `+outcome+`', 'gptlive', '`+outcome+`', 'answer `+outcome+`', 400, 2000)`)
+	}
+	for _, stmt := range statements {
+		if _, err := old.Exec(stmt); err != nil {
+			t.Fatalf("make the database of 78fc89d4: %v", err)
+		}
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err := storage.NewSQLiteStore(path)
+	if err != nil {
+		t.Fatalf("the first start on the database of 78fc89d4: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	rr := getVoiceRecord(t, store, session)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body %s", rr.Code, rr.Body.String())
+	}
+	var page []struct {
+		Said []struct {
+			Text string `json:"text"`
+		} `json:"said"`
+		Uncertain []struct {
+			Text string `json:"text"`
+		} `json:"uncertain"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	shown := map[string]string{}
+	for _, exchange := range page {
+		for _, said := range exchange.Said {
+			shown[said.Text] = "said"
+		}
+		for _, uncertain := range exchange.Uncertain {
+			shown[uncertain.Text] = "uncertain"
+		}
+	}
+	if len(shown) != len(outcomes) {
+		t.Fatalf("UNKNOWN: the page shows the answers %v, want each of the %d", shown, len(outcomes))
+	}
+	if shown["answer answered"] != "said" {
+		t.Fatalf("control: the answered answer is shown %q, want said", shown["answer answered"])
+	}
+	for _, outcome := range outcomes[1:] {
+		if where := shown["answer "+outcome]; where != "uncertain" {
+			t.Errorf("the answer of a question that ended %s is shown %q, want uncertain", outcome, where)
+		}
 	}
 }

@@ -36,16 +36,21 @@ type oldVoiceEntry struct {
 // the next start runs it again. A question becomes a heard row of the turn as
 // heard and, when Wispr was given an answer, a said row of it, at when its
 // first audio played (when the answer was given, if none played), both with
-// the question's heard span, which a segment deletion matches. A ledger row
-// becomes a message (name ask_agent, the holder as its target) and, when the
-// agent wrote an answer, a reply to it at when the answer was spoken (when
-// the question was asked, if never). The message says the question was sent
-// only on what proves it (oldTaskMessage). Each question and each message
-// takes an exchange of its own, numbered on from its session's last, in the
-// order they happened. A row of a session the database no longer has is not
-// copied: a delete outside the app left it, and the start's sweep erases its
-// words from the write-ahead log. voice_question_erasures stays: it covers the
-// record. A database without the old tables is left as it is.
+// the question's heard span, which a segment deletion matches. The said row
+// is words the room heard only when the question's outcome proves the whole
+// answer played; else it is not confirmed heard (oldAnswerStatus). A ledger
+// row becomes a message (name ask_agent, the holder as its target) and, when
+// the agent wrote an answer, a reply to it at when the answer was spoken
+// (when the question was asked, if never). The message says the question was
+// sent only on what proves it (oldTaskMessage). It has no act, as no act of
+// the voice made it, and a reply Envoy delivers to it after the move goes in
+// only while it has none: the Concierge kept a question's first answer only
+// (voice.Loop.Deliver). Each question and each message takes an exchange of
+// its own, numbered on from its session's last, in the order they happened.
+// A row of a session the database no longer has is not copied: a delete
+// outside the app left it, and the start's sweep erases its words from the
+// write-ahead log. voice_question_erasures stays: it covers the record. A
+// database without the old tables is left as it is.
 func migrateOldVoiceTables(db *sql.DB) error {
 	tx, err := db.Begin()
 	if err != nil {
@@ -116,7 +121,7 @@ func migrateOldVoiceTables(db *sql.DB) error {
 // readOldQuestions reads the question log's rows of the sessions the
 // database has, as the heard and said rows they become.
 func readOldQuestions(tx *sql.Tx) ([]oldVoiceEntry, error) {
-	rows, err := tx.Query(`SELECT session_id, asked_at, heard_from, heard_to, heard, answer, first_audio_ms FROM voice_questions
+	rows, err := tx.Query(`SELECT session_id, asked_at, heard_from, heard_to, heard, outcome, answer, first_audio_ms FROM voice_questions
 		WHERE session_id IN (SELECT id FROM sessions) ORDER BY asked_at, id`)
 	if err != nil {
 		return nil, fmt.Errorf("read the question log: %w", err)
@@ -124,9 +129,9 @@ func readOldQuestions(tx *sql.Tx) ([]oldVoiceEntry, error) {
 	defer func() { _ = rows.Close() }()
 	var entries []oldVoiceEntry
 	for rows.Next() {
-		var sessionID, asked, from, to, heard, answer string
+		var sessionID, asked, from, to, heard, outcome, answer string
 		var firstAudio sql.NullInt64
-		if err := rows.Scan(&sessionID, &asked, &from, &to, &heard, &answer, &firstAudio); err != nil {
+		if err := rows.Scan(&sessionID, &asked, &from, &to, &heard, &outcome, &answer, &firstAudio); err != nil {
 			return nil, fmt.Errorf("read the question log: %w", err)
 		}
 		times, err := parseOldVoiceTimes(asked, from, to)
@@ -143,7 +148,7 @@ func readOldQuestions(tx *sql.Tx) ([]oldVoiceEntry, error) {
 			if firstAudio.Valid {
 				saidAt = askedAt.Add(time.Duration(firstAudio.Int64) * time.Millisecond)
 			}
-			entry.items = append(entry.items, VoiceItem{At: saidAt, HeardFrom: &heardFrom, HeardTo: &heardTo, Kind: "said", Text: answer})
+			entry.items = append(entry.items, VoiceItem{At: saidAt, HeardFrom: &heardFrom, HeardTo: &heardTo, Kind: "said", Status: oldAnswerStatus(outcome), Text: answer})
 		}
 		if len(entry.items) > 0 {
 			entries = append(entries, entry)
@@ -153,6 +158,39 @@ func readOldQuestions(tx *sql.Tx) ([]oldVoiceEntry, error) {
 		return nil, fmt.Errorf("read the question log: %w", err)
 	}
 	return entries, nil
+}
+
+// oldAnswerStatus is the status of the said row an old answer becomes: none,
+// words the room heard, when the question's outcome proves the whole answer
+// played; else VoiceDeliveryUnknown, which the session's page shows as not
+// confirmed heard. The log's answer is the text the voice was given, not what
+// played, and first_audio_ms shows only that some audio began. Main, at
+// 09a3c9ae, wrote a row once its answer played to its end or was cut
+// (internal/voice/questions.go:131-139), and the first cut stood over the
+// Concierge's own outcome (:153-155):
+//   - answered, asked_back, picked, asked_agent: the Concierge's own outcome
+//     (outcomeOf, :117-129), kept only when nothing cut the answer. It
+//     played to its end (questions.go:78-111, supervisor.go:2841-2845), or
+//     the exchange ended with no cut and its audio played out
+//     (supervisor.go:3265-3280);
+//   - never_mind with an answer: the Concierge's own, its "Okay." to issues
+//     it offered that the room turned down
+//     (internal/concierge/answer.go:302-310), kept on the same rule. A
+//     "Wispr, never mind" that cut the answer cleared it
+//     (questions.go:159-161): its row has no answer and gives no said row;
+//   - stopped, unconfirmed: a stop, a barge-in or the meeting's end cut the
+//     answer (supervisor.go:1779,3270-3273), or no speech of the voice's own
+//     shows it played (:3276-3278);
+//   - failed, outage, side_talk: they stood over any cut (questions.go:153),
+//     so a cut answer kept them too.
+//
+// An outcome the log never wrote proves nothing either.
+func oldAnswerStatus(outcome string) string {
+	switch outcome {
+	case "answered", "asked_back", "picked", "asked_agent", "never_mind":
+		return ""
+	}
+	return VoiceDeliveryUnknown
 }
 
 // readOldTasks reads the ledger's rows of the sessions the database has, as
@@ -250,7 +288,8 @@ func parseOldVoiceTimes(texts ...string) ([]time.Time, error) {
 // insertOldVoiceItem stores a row an old table became and returns its id. It
 // writes the row directly, with the record's text form of times
 // (recordTime): AddVoiceItem's checks are for rows the voice writes as it
-// runs, and a migrated reply has no event id to deduplicate.
+// runs, and a migrated reply has no event id to deduplicate. A redelivery of
+// it finds its message, which keeps its first answer (voice.Loop.Deliver).
 func insertOldVoiceItem(tx *sql.Tx, item *VoiceItem) (int64, error) {
 	result, err := tx.Exec(`INSERT INTO voice_record(session_id, exchange, at, heard_from, heard_to, kind, name, status, target, text, event_id, reply_to)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
