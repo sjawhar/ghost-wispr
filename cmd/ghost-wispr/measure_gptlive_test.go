@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1639,6 +1640,11 @@ func speakAnswer(t testing.TB, conn *gptlivetest.Conn, a *liveAnswer, first int,
 		conn.QueueAudio(pcm)
 		if !conn.WaitSentBefore(t, stop) {
 			return
+		}
+		if a.pause[i] > 0 { // FORCING (INFRA-7852 control, not committed): the word ending the quiet goes out late
+			if ms, err := strconv.Atoi(os.Getenv("GW_FORCE_RESUME_STALL_MS")); err == nil {
+				time.Sleep(time.Duration(ms) * time.Millisecond)
+			}
 		}
 	}
 }
