@@ -128,10 +128,13 @@ func TestAnAdmittedWriteIsNotCancelledByARoutineClose(t *testing.T) {
 				}
 				return storage.VoiceItem{}
 			}
+			// The act has ended once the function set is no longer busy: the
+			// runner records the write's status before it says the outcome,
+			// so the row alone does not say the room heard it yet.
 			deadline := time.Now().Add(actSettleWait)
-			for row := write(); row.Status == "" || row.Status == string(tools.StatusHeld); row = write() {
+			for row := write(); row.Status == "" || row.Status == string(tools.StatusHeld) || set.Busy(); row = write() {
 				if time.Now().After(deadline) {
-					t.Fatalf("the act did not end within %v: write row %+v", actSettleWait, row)
+					t.Fatalf("the act did not end within %v: write row %+v, busy %v", actSettleWait, row, set.Busy())
 				}
 				time.Sleep(20 * time.Millisecond)
 			}
