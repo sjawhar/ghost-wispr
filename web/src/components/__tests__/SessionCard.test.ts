@@ -188,6 +188,7 @@ describe('SessionCard', () => {
               at: '2026-11-11T10:00:00Z',
               heard: [],
               said: [],
+              held: [],
               calls: [],
               writes: [],
               messages: [],

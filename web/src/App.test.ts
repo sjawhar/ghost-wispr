@@ -194,6 +194,7 @@ describe('App', () => {
       at: '2026-11-19T09:10:00Z',
       heard: [],
       said: [],
+      held: [],
       calls: [],
       writes: [],
       messages: [message],
