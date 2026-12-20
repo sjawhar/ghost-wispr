@@ -5,10 +5,12 @@ package envoy
 // one, as every agent session's plugin does: it subscribes on NATS to its
 // relay subject, registers with the listener for consumer delivery, and
 // registers again every minute. Each relay frame is answered on its reply
-// subject (received, then done or nak). The listener's HTTP API takes
-// the unit's broker token when the unit names a broker (cmd/ghost-wispr
-// newEnvoyCredential), traded under this session's id, and no credential
-// otherwise; NATS needs none, only reach. The shapes follow the listener's wire
+// subject (received, then done or nak). The listener's HTTP API and the hub's
+// NATS auth service take the unit's broker token when the unit names a broker
+// (cmd/ghost-wispr newEnvoyCredential), traded under this session's id: on
+// HTTP beside a DPoP proof of its key, on NATS beside a proof of that key over
+// the server's nonce (SessionConfig.Credential, nats_credential.go). With no
+// broker named neither carries a credential. The shapes follow the listener's wire
 // package (sjawhar/legion packages/envoy/listenerwire) and the TypeScript
 // client's consumer delivery (packages/envoy-client/src/consumer-delivery.ts).
 
@@ -257,6 +259,17 @@ type SessionConfig struct {
 	// error answers the frame nak, so the listener delivers it again.
 	Deliver func(ctx context.Context, message *Message) error
 	Logger  *slog.Logger
+	// Credential is what the session's NATS connection presents to the hub's
+	// auth service: a broker token and a proof of its key over each
+	// connection's nonce (NATSCredential). It should be the credential the
+	// listener's HTTP client presents, so both name one session and one key.
+	// Nil presents none, and the hub makes the connection its shared
+	// credential-free user. A session given one dials nothing until it holds
+	// a token, and connects with no credential never.
+	Credential NATSCredential
+	// credentialRetry is the window after a failed token read in which each
+	// redial fails at once (zero: defaultCredentialRetry). Tests shorten it.
+	credentialRetry time.Duration
 }
 
 // Session is the unit's registered Envoy session.
@@ -283,11 +296,15 @@ type Session struct {
 	conn    *nats.Conn
 	sub     *nats.Subscription
 	stop    chan struct{}
-	// stopped counts the heartbeat, each registration a reconnect starts and
-	// each relay frame being handled: Close waits for them, since each may
-	// save the resume point where the unit keeps its state (SaveResume).
+	// stopped counts the heartbeat, the credential's keeper, each registration
+	// a reconnect starts and each relay frame being handled: Close waits for
+	// them, since each may save the resume point where the unit keeps its
+	// state (SaveResume), or reconnect the connection.
 	stopped sync.WaitGroup
-	closed  bool
+	// credential is the NATS connection's use of cfg.Credential; nil with
+	// none.
+	credential *natsCredential
+	closed     bool
 	// saveMu orders the writes of the resume point, which run without mu
 	// (flushResume); saved is the point last written, guarded by saveMu.
 	// Close takes neither.
@@ -348,10 +365,10 @@ func OpenSession(ctx context.Context, listener *Listener, cfg *SessionConfig) (*
 			return nil, err
 		}
 	}
-	conn, err := nats.Connect(natsURL,
-		nats.Name("ghost-wispr "+cfg.SessionID),
+	options := []nats.Option{
+		nats.Name("ghost-wispr " + cfg.SessionID),
 		nats.MaxReconnects(-1),
-		nats.ReconnectWait(2*time.Second),
+		nats.ReconnectWait(2 * time.Second),
 		// Every write and flush to NATS gives up after natsWriteTimeout, so a
 		// peer that stops reading holds no publish, flush or close for the
 		// client's default minute.
@@ -359,11 +376,30 @@ func OpenSession(ctx context.Context, listener *Listener, cfg *SessionConfig) (*
 		nats.ReconnectHandler(func(*nats.Conn) { session.reconnected() }),
 		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
 			if err != nil {
-				session.logger.Warn("envoy session lost its NATS connection", "error", err)
+				session.logger.Warn("envoy session lost its NATS connection", "error", session.natsError(err))
 			}
 		}),
-	)
+	}
+	if cfg.Credential != nil {
+		// The CONNECT is signed as nats.go dials, inside the hub's
+		// authorization timeout of two seconds, so the token is taken first:
+		// a trade there would outlast it.
+		warm, cancel := context.WithTimeout(ctx, openTimeout)
+		_, _, err := cfg.Credential.Fresh(warm)
+		cancel()
+		if err != nil {
+			session.abandon(nil)
+			return nil, fmt.Errorf("envoy: no broker token for the NATS connection: %w", err)
+		}
+		session.credential = newNATSCredential(cfg.Credential, session.logger, cfg.credentialRetry)
+		options = append(options, session.credential.options()...)
+	}
+	conn, err := nats.Connect(natsURL, options...)
 	if err != nil {
+		err = session.natsError(err)
+		if session.credential != nil && refusedCredential(err) {
+			session.credential.refusedAtOpen()
+		}
 		session.abandon(nil)
 		return nil, fmt.Errorf("envoy: connect to NATS at %s: %w", natsURL, err)
 	}
@@ -395,6 +431,13 @@ func OpenSession(ctx context.Context, listener *Listener, cfg *SessionConfig) (*
 	}
 	session.stopped.Add(1)
 	go session.heartbeat()
+	if session.credential != nil {
+		session.stopped.Add(1)
+		go func() {
+			defer session.stopped.Done()
+			session.credential.keep(session.life, session.stop, conn)
+		}()
+	}
 	return session, nil
 }
 
@@ -440,7 +483,8 @@ func (s *Session) enter() bool {
 
 // reconnected registers a new NATS connection at once, as a new epoch, so the
 // listener relays to it; Close waits for that registration. After Close it
-// registers nothing.
+// registers nothing. The connection's credential counted its admission where
+// it read the server's answer (handshakeConn), at the attempt itself.
 func (s *Session) reconnected() {
 	epoch := randomID() // read from the operating system, without s.mu
 	s.mu.Lock()
@@ -453,6 +497,16 @@ func (s *Session) reconnected() {
 		defer s.stopped.Done()
 		s.registerLogged()
 	}()
+}
+
+// natsError is err as the session prints it: described (describeNATSError)
+// when the connection presents a credential, which a server's words could
+// repeat; as it is with none.
+func (s *Session) natsError(err error) error {
+	if s.credential == nil {
+		return err
+	}
+	return describeNATSError(err)
 }
 
 // relay handles one relay frame (handle) as work Close waits for. After Close
