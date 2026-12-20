@@ -101,7 +101,7 @@ type replayRun struct {
 	LateAnswers *lateAnswerReport `json:"late_answers"`
 	Summary     replaySummary     `json:"summary"`
 	// Bars is whether the run meets the replay's bars (barsOf), nil when
-	// it did not play.
+	// it did not play or its verdict is UNKNOWN (Unknown says why).
 	Bars *barsReport `json:"bars"`
 }
 
@@ -447,10 +447,13 @@ func (r *replayRun) fill(ctx context.Context, requests []*corpusRequest, owned m
 		r.Requests = append(r.Requests, report)
 	}
 	r.countLateAnswers(ctx, log, record, judge)
-	r.Bars = barsOf(r)
+	// A run the hub refused a registry read is UNKNOWN before its bars are
+	// read: an UNKNOWN run has no bars (barsOf), so its report never says
+	// them met.
 	if why := hubRefusal(log.lookups); why != "" && r.Unknown == "" {
 		r.Unknown = why
 	}
+	r.Bars = barsOf(r)
 }
 
 // writesOf is every dry Dispatch write of log, each named by the function

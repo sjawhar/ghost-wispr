@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,8 +15,10 @@ import (
 // replay reads Envoy's registry as the hub's credential-free user, where the
 // unit reads with its broker token, and once the hub refuses that, the run's
 // agent functions read nothing the unit's would, so the run must be UNKNOWN
-// and the replay exit 1, saying why. Its controls: a hub that answers, and
-// one that fails for another reason (503), leave the run as it was.
+// and the replay exit 1, saying why, and its JSON report must give no bars
+// (null), never bars met beside the UNKNOWN. Its controls: a hub that
+// answers, and one that fails for another reason (503), leave the run as it
+// was, its bars read.
 func TestAHubThatRefusesACredentialFreeReadMakesTheRunUnknown(t *testing.T) {
 	runParallel(t)
 	for _, c := range []struct {
@@ -63,6 +66,19 @@ func TestAHubThatRefusesACredentialFreeReadMakesTheRunUnknown(t *testing.T) {
 			run.fill(t.Context(), nil, nil, nil, log.snapshot(), &replayRecord{}, nil)
 			var text strings.Builder
 			run.print(&text)
+			raw, err := json.Marshal(run)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var document struct {
+				Unknown string `json:"unknown"`
+				Bars    *struct {
+					Met bool `json:"met"`
+				} `json:"bars"`
+			}
+			if err := json.Unmarshal(raw, &document); err != nil {
+				t.Fatal(err)
+			}
 			switch {
 			case c.unknown && (!strings.Contains(run.Unknown, "credential-free") || !strings.Contains(run.Unknown, "broker token")):
 				t.Errorf("the run's UNKNOWN is %q; want it to say the hub refused the replay's credential-free read", run.Unknown)
@@ -70,8 +86,12 @@ func TestAHubThatRefusesACredentialFreeReadMakesTheRunUnknown(t *testing.T) {
 				t.Error("a run whose credential-free read the hub refused does not make the replay exit 1")
 			case c.unknown && !strings.Contains(text.String(), "UNKNOWN: Envoy's hub refused"):
 				t.Errorf("the text report does not say why the run is UNKNOWN:\n%s", text.String())
+			case c.unknown && (document.Bars != nil || document.Unknown == ""):
+				t.Errorf("the JSON report of an UNKNOWN run gives bars %s and unknown %q; want bars null, with the reason in unknown", raw, document.Unknown)
 			case !c.unknown && run.Unknown != "":
 				t.Errorf("the run is UNKNOWN (%q) for a hub that answered %d", run.Unknown, c.status)
+			case !c.unknown && (document.Bars == nil || !document.Bars.Met):
+				t.Errorf("the control's JSON report gives bars %s; want them read, and met with no request", raw)
 			}
 		})
 	}
