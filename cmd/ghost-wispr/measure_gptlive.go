@@ -355,7 +355,7 @@ func timelineBackendsFor(cfg *config.Config) (timelineBackends, error) {
 		voice: func(trace func(gptlive.TraceEvent)) (voice.Voice, error) {
 			traced := live
 			traced.Trace = trace
-			return gptlive.New(traced)
+			return gptlive.New(&traced)
 		},
 		deepgram: deepgram,
 		output:   func() *audio.Output { return audio.NewOutput(audio.OutputConfig{Device: "null"}) },

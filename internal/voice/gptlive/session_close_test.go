@@ -27,7 +27,7 @@ func TestCloseSharesOneBudgetAcrossWriteAcknowledgementAndTeardown(t *testing.T)
 	for _, delay := range []time.Duration{90 * time.Millisecond, 150 * time.Millisecond} {
 		t.Run(delay.String(), func(t *testing.T) {
 			server := gptlivetest.NewServer(t)
-			v, err := New(Config{URL: server.URL(), BackendModel: "backend", Token: func(context.Context) (string, error) { return "access-token", nil }})
+			v, err := New(&Config{URL: server.URL(), BackendModel: "backend", Token: func(context.Context) (string, error) { return "access-token", nil }})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -102,7 +102,7 @@ func (c *delayedCloseWrite) Write(data []byte) (int, error) {
 // writer releases its slot. Close must serialize session.close after it.
 func TestCloseWaitsForInFlightResponseWrite(t *testing.T) {
 	server := gptlivetest.NewServer(t)
-	v, err := New(Config{URL: server.URL(), BackendModel: "backend", Token: func(context.Context) (string, error) { return "access-token", nil }})
+	v, err := New(&Config{URL: server.URL(), BackendModel: "backend", Token: func(context.Context) (string, error) { return "access-token", nil }})
 	if err != nil {
 		t.Fatal(err)
 	}

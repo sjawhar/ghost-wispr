@@ -85,7 +85,7 @@ func openSecondReviewSocket(t *testing.T) (*session, *gptlivetest.Conn, *secondR
 	}})
 	t.Cleanup(func() { _ = out.Close() })
 	server := gptlivetest.NewServer(t)
-	v, err := New(Config{URL: server.URL(), BackendModel: "backend", Token: func(context.Context) (string, error) { return "access-token", nil }})
+	v, err := New(&Config{URL: server.URL(), BackendModel: "backend", Token: func(context.Context) (string, error) { return "access-token", nil }})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -228,7 +228,7 @@ func TestSessionClosedBeforeStartedFailsOpenPromptly(t *testing.T) {
 func assertRejectedStart(t *testing.T, reject func(*gptlivetest.Conn), wantError string) {
 	t.Helper()
 	fixture := newFixture(t)
-	v, err := gptlive.New(gptlive.Config{URL: fixture.server.URL(), BackendModel: "backend", Token: func(context.Context) (string, error) { return "access-token", nil }})
+	v, err := gptlive.New(&gptlive.Config{URL: fixture.server.URL(), BackendModel: "backend", Token: func(context.Context) (string, error) { return "access-token", nil }})
 	if err != nil {
 		t.Fatal(err)
 	}

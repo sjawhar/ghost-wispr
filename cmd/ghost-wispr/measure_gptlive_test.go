@@ -1461,7 +1461,7 @@ func listQuestions(n int) []string {
 func fakeLiveBackends(server *gptlivetest.Server, f *fakeListen, speed int) timelineBackends {
 	return timelineBackends{
 		voice: func(trace func(gptlive.TraceEvent)) (voice.Voice, error) {
-			return gptlive.New(gptlive.Config{URL: server.URL(), Model: "gpt-live-1.1", BackendModel: "gpt-5.2",
+			return gptlive.New(&gptlive.Config{URL: server.URL(), Model: "gpt-live-1.1", BackendModel: "gpt-5.2",
 				Token: func(context.Context) (string, error) { return "access-token", nil }, Trace: trace})
 		},
 		deepgram: f.client(),
@@ -2600,6 +2600,66 @@ func TestTheTimelineDialsTheVoicesProvider(t *testing.T) {
 	}
 	if call := takeSocketCall(t, calls); call.path != "/v1/listen" || call.auth != "Token dg-1" {
 		t.Fatalf("Deepgram went to %q with Authorization %q; want the transcription provider's /v1/listen with its key as a token", call.path, call.auth)
+	}
+}
+
+// TestTheTimelineSendsTheBackendSettingsTheEnvironmentNames fails if
+// GHOST_WISPR_VOICE_GPTLIVE_REASONING_EFFORT and
+// GHOST_WISPR_VOICE_GPTLIVE_SERVICE_TIER, read by the config loader
+// measure gptlive-timeline and voice replay run (loadRuntimeConfig), do not
+// reach the session.start the instrument sends as delegation.responses'
+// reasoning.effort and service_tier. The control: with neither variable
+// set, the start carries the defaults, low and auto.
+func TestTheTimelineSendsTheBackendSettingsTheEnvironmentNames(t *testing.T) {
+	for _, tc := range []struct {
+		name, effort, tier, wantEffort, wantTier string
+	}{
+		{"set", "none", "priority", "none", "priority"},
+		{"unset", "", "", "low", "auto"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(config.EnvPrefix+"VOICE_GPTLIVE_REASONING_EFFORT", tc.effort)
+			t.Setenv(config.EnvPrefix+"VOICE_GPTLIVE_SERVICE_TIER", tc.tier)
+			store, _, err := loadRuntimeConfig(filepath.Join(t.TempDir(), "ghost-wispr.yaml"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			const keyEnv = "EXAMPLE_LIVE_KEY"
+			calls, url := startProviderSocket(t, "")
+			cfg := deepgramProvider(url, "dg-1")
+			cfg.Providers["office-live"] = config.Provider{API: config.APIOpenAI, URL: url + "/v1", Auth: config.ProviderAuth{Kind: config.AuthAPIKey, Env: keyEnv}}
+			cfg.ProviderKeys[keyEnv] = "sk-1"
+			cfg.Voice = store.Get().Voice
+			cfg.Voice.GPTLive.Model, cfg.Voice.BackendModel = "office-live/gpt-live-example", "gpt-backend-example"
+			b, err := timelineBackendsFor(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			v, err := b.voice(func(gptlive.TraceEvent) {})
+			if err != nil {
+				t.Fatal(err)
+			}
+			openSession(t, v)
+			call := takeSocketCall(t, calls)
+			var start struct {
+				Session struct {
+					Delegation struct {
+						Responses struct {
+							Reasoning struct {
+								Effort string `json:"effort"`
+							} `json:"reasoning"`
+							ServiceTier string `json:"service_tier"`
+						} `json:"responses"`
+					} `json:"delegation"`
+				} `json:"session"`
+			}
+			if err := json.Unmarshal(call.first, &start); err != nil {
+				t.Fatalf("session.start %s: %v", call.first, err)
+			}
+			if r := start.Session.Delegation.Responses; r.Reasoning.Effort != tc.wantEffort || r.ServiceTier != tc.wantTier {
+				t.Fatalf("the instrument started reasoning.effort %q, service_tier %q; want %q and %q: %s", r.Reasoning.Effort, r.ServiceTier, tc.wantEffort, tc.wantTier, call.first)
+			}
+		})
 	}
 }
 

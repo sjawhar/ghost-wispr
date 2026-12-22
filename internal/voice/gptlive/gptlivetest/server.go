@@ -40,11 +40,18 @@ type Tool struct {
 
 // Responses is the backend delegation configuration.
 type Responses struct {
-	Model             string `json:"model"`
-	Instructions      string `json:"instructions"`
-	Tools             []Tool `json:"tools"`
-	ToolChoice        string `json:"tool_choice"`
-	ParallelToolCalls bool   `json:"parallel_tool_calls"`
+	Model             string    `json:"model"`
+	Instructions      string    `json:"instructions"`
+	Tools             []Tool    `json:"tools"`
+	ToolChoice        string    `json:"tool_choice"`
+	ParallelToolCalls bool      `json:"parallel_tool_calls"`
+	Reasoning         Reasoning `json:"reasoning"`
+	ServiceTier       string    `json:"service_tier"`
+}
+
+// Reasoning is the backend model's reasoning configuration.
+type Reasoning struct {
+	Effort string `json:"effort"`
 }
 
 // Delegation is the Live session delegation configuration.

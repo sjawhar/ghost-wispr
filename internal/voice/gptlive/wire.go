@@ -46,11 +46,17 @@ type delegation struct {
 }
 
 type responses struct {
-	Model             string `json:"model"`
-	Instructions      string `json:"instructions"`
-	Tools             []tool `json:"tools"`
-	ToolChoice        string `json:"tool_choice"`
-	ParallelToolCalls bool   `json:"parallel_tool_calls"`
+	Model             string    `json:"model"`
+	Instructions      string    `json:"instructions"`
+	Tools             []tool    `json:"tools"`
+	ToolChoice        string    `json:"tool_choice"`
+	ParallelToolCalls bool      `json:"parallel_tool_calls"`
+	Reasoning         reasoning `json:"reasoning"`
+	ServiceTier       string    `json:"service_tier"`
+}
+
+type reasoning struct {
+	Effort string `json:"effort"`
 }
 
 type tool struct {

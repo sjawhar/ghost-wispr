@@ -117,7 +117,27 @@ type GPTLive struct {
 	// Model is the provider/model of the Live session, on an OpenAI API
 	// provider, such as openai/gpt-live-1.1.
 	Model string `yaml:"model"`
+	// ReasoningEffort is the reasoning effort of the backend model
+	// (voice.backend_model) in GPT-Live's Responses delegation: one of
+	// ReasoningEfforts.
+	ReasoningEffort string `yaml:"reasoning_effort"`
+	// ServiceTier is the OpenAI service tier of the backend model's
+	// requests: one of ServiceTiers. priority is Fast mode, at twice the
+	// price; auto follows the OpenAI project's setting.
+	ServiceTier string `yaml:"service_tier"`
 }
+
+// The values voice.gptlive.reasoning_effort and voice.gptlive.service_tier
+// take, and the value each has when the config names none, or one not here.
+var (
+	ReasoningEfforts = []string{"none", "low", "medium", "high"}
+	ServiceTiers     = []string{"auto", "default", "flex", "priority"}
+)
+
+const (
+	DefaultReasoningEffort = "low"
+	DefaultServiceTier     = "auto"
+)
 
 // DGAgent configures voice C (voice.engine dgagent).
 type DGAgent struct {
@@ -415,7 +435,7 @@ func defaults() Config {
 		Voice: Voice{
 			Engine:                VoiceEngineGPTLive,
 			WakePhrases:           []string{"Wispr", "Ghost Wispr"},
-			GPTLive:               GPTLive{Model: "openai/gpt-live-1.1"},
+			GPTLive:               GPTLive{Model: "openai/gpt-live-1.1", ReasoningEffort: DefaultReasoningEffort, ServiceTier: DefaultServiceTier},
 			BackendModel:          "gpt-6-luna",
 			DGAgent:               DGAgent{Provider: "deepgram"},
 			PausedListenerThreads: 1,
@@ -809,11 +829,13 @@ func applyEnvOverrides(cfg *Config) []string {
 		cfg.Voice.PausedListenerThreads = n
 	}
 	for key, field := range map[string]*string{
-		"VOICE_ENGINE":           &cfg.Voice.Engine,
-		"VOICE_BACKEND_MODEL":    &cfg.Voice.BackendModel,
-		"CONCIERGE_MODEL":        &cfg.Concierge.Model,
-		"CONCIERGE_DISPATCH_URL": &cfg.Concierge.DispatchURL,
-		"CONCIERGE_ENVOY_URL":    &cfg.Concierge.EnvoyURL,
+		"VOICE_ENGINE":                   &cfg.Voice.Engine,
+		"VOICE_BACKEND_MODEL":            &cfg.Voice.BackendModel,
+		"VOICE_GPTLIVE_REASONING_EFFORT": &cfg.Voice.GPTLive.ReasoningEffort,
+		"VOICE_GPTLIVE_SERVICE_TIER":     &cfg.Voice.GPTLive.ServiceTier,
+		"CONCIERGE_MODEL":                &cfg.Concierge.Model,
+		"CONCIERGE_DISPATCH_URL":         &cfg.Concierge.DispatchURL,
+		"CONCIERGE_ENVOY_URL":            &cfg.Concierge.EnvoyURL,
 	} {
 		if v := strings.TrimSpace(os.Getenv(EnvPrefix + key)); v != "" {
 			*field = v
@@ -973,6 +995,7 @@ func validate(cfg *Config) []string {
 	}
 
 	warnings = append(warnings, validateVoice(cfg)...)
+	warnings = append(warnings, validateGPTLive(&cfg.Voice.GPTLive)...)
 	warnings = append(warnings, validateAuth(&cfg.Auth)...)
 	warnings = append(warnings, validateCall(&cfg.Call)...)
 	warnings = append(warnings, validateJitterTarget(&cfg.Call)...)
@@ -1125,6 +1148,38 @@ func validateVoice(cfg *Config) []string {
 		if u, err := url.Parse(raw); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
 			warnings = append(warnings, name+" must be an absolute http or https URL — the Concierge cannot reach it.")
 		}
+	}
+	return warnings
+}
+
+// validateGPTLive gives voice B's backend reasoning effort and service tier
+// their defaults, with a warning, when the config or the environment names
+// a value GPT-Live's delegation does not take here. It checks them with the
+// voice off too: ghost-wispr measure gptlive-timeline and voice replay open
+// voice B with them all the same.
+func validateGPTLive(g *GPTLive) []string {
+	var warnings []string
+	for _, s := range []struct {
+		key, env string
+		value    *string
+		allowed  []string
+		fallback string
+	}{
+		{"voice.gptlive.reasoning_effort", "VOICE_GPTLIVE_REASONING_EFFORT", &g.ReasoningEffort, ReasoningEfforts, DefaultReasoningEffort},
+		{"voice.gptlive.service_tier", "VOICE_GPTLIVE_SERVICE_TIER", &g.ServiceTier, ServiceTiers, DefaultServiceTier},
+	} {
+		raw := *s.value
+		if *s.value = strings.ToLower(strings.TrimSpace(raw)); slices.Contains(s.allowed, *s.value) {
+			continue
+		}
+		where := s.key
+		if strings.TrimSpace(os.Getenv(EnvPrefix+s.env)) != "" { // the override applyEnvOverrides took
+			where = EnvPrefix + s.env
+		}
+		last := len(s.allowed) - 1
+		warnings = append(warnings, fmt.Sprintf("Invalid %s %q — it must be %s or %s; using %s.",
+			where, raw, strings.Join(s.allowed[:last], ", "), s.allowed[last], s.fallback))
+		*s.value = s.fallback
 	}
 	return warnings
 }

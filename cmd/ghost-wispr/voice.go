@@ -662,7 +662,7 @@ func (v *voiceSource) apply(_ context.Context, cfg *config.Config) {
 			return built, nil, err
 		}
 	case config.VoiceEngineGPTLive:
-		key = strings.Join([]string{engine, cfg.Voice.GPTLive.Model, cfg.Voice.BackendModel, providersKey(cfg)}, "\x00")
+		key = strings.Join([]string{engine, cfg.Voice.GPTLive.Model, cfg.Voice.BackendModel, cfg.Voice.GPTLive.ReasoningEffort, cfg.Voice.GPTLive.ServiceTier, providersKey(cfg)}, "\x00")
 		build = func() (voice.SupervisedVoice, voice.Voice, error) {
 			live, err := newVoiceB(cfg)
 			return nil, live, err
@@ -761,7 +761,7 @@ func newVoiceB(cfg *config.Config) (voice.Voice, error) {
 	if err != nil {
 		return nil, err
 	}
-	live, err := gptlive.New(conf)
+	live, err := gptlive.New(&conf)
 	if err != nil {
 		return nil, fmt.Errorf("voice B: %w", err)
 	}
@@ -781,7 +781,8 @@ func voiceBConfig(cfg *config.Config) (gptlive.Config, *providers.Provider, erro
 	if err := p.Ready(); err != nil {
 		return gptlive.Config{}, nil, fmt.Errorf("voice B: %w", err)
 	}
-	return gptlive.Config{URL: socketURL(p, "/live/sessions"), Model: model, BackendModel: strings.TrimSpace(cfg.Voice.BackendModel), Token: p.Credential}, p, nil
+	return gptlive.Config{URL: socketURL(p, "/live/sessions"), Model: model, BackendModel: strings.TrimSpace(cfg.Voice.BackendModel),
+		ReasoningEffort: cfg.Voice.GPTLive.ReasoningEffort, ServiceTier: cfg.Voice.GPTLive.ServiceTier, Token: p.Credential}, p, nil
 }
 
 // socketURL is the WebSocket URL of path on a provider that names a url
