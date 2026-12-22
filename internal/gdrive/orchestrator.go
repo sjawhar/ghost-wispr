@@ -19,12 +19,14 @@ import (
 
 // OrchestratorStore is what the orchestrator reads and writes in the store:
 // the sync of a session (syncStore), the replacement of its Drive files that
-// a segment deletion owes (replacementStore), and the documents of merged
-// sources that "Delete text" changed (documentsStore).
+// a segment deletion owes (replacementStore), the documents of merged
+// sources that "Delete text" changed (documentsStore), and the sync of
+// meetings' notes (meetingStore).
 type OrchestratorStore interface {
 	syncStore
 	replacementStore
 	documentsStore
+	meetingStore
 }
 
 // syncStore is what a sync reads and writes. A sync holds its session from

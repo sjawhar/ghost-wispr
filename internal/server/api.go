@@ -78,6 +78,17 @@ type SessionStore interface {
 	VoiceTasks(sessionID string) ([]storage.VoiceTask, error)
 	// VoiceItems lists the meeting voice's record of a session, by exchange.
 	VoiceItems(sessionID string) ([]storage.VoiceItem, error)
+	// MeetingsByDate lists the meetings that started on date (YYYY-MM-DD,
+	// UTC); Meeting reads one, sql.ErrNoRows when there is none.
+	MeetingsByDate(ctx context.Context, date string) ([]storage.Meeting, error)
+	Meeting(ctx context.Context, id string) (storage.Meeting, error)
+	MeetingItems(ctx context.Context, meetingID string) ([]storage.Item, error)
+	NoteTargets(ctx context.Context, meetingID string) ([]storage.NoteTarget, error)
+	// CreateMeetingOver makes an ended meeting over the sessions that
+	// started from start to end and are in no meeting; it refuses bounds
+	// that overlap a meeting (storage.ErrMeetingOverlap) or hold no session
+	// (storage.ErrNoSessionsInBounds).
+	CreateMeetingOver(ctx context.Context, start, end time.Time) (storage.Meeting, error)
 }
 
 // VersionInfo holds build metadata exposed via /api/version.
@@ -95,6 +106,10 @@ func SetVersionInfo(v VersionInfo) { versionInfo = v }
 // hasSegmentForSpeaker checks if any segment in the list matches the speaker filter.
 // speaker can be a numeric index (e.g., "0", "1") or a speaker name (e.g., "Ben").
 // speakerNames is a JSON string like {"0": {"name": "Ben", ...}, ...}
+// A name matches, case-insensitively, the name a segment keeps (SpeakerName)
+// as well as the session's name for the segment's speaker number: once a
+// meeting's per-voice data is erased, its sessions have no speaker numbers
+// or names, and only the segments keep each name.
 func hasSegmentForSpeaker(segments []transcribe.Segment, speaker string, speakerNames string) bool {
 	if speaker == "" {
 		return true
@@ -113,12 +128,8 @@ func hasSegmentForSpeaker(segments []transcribe.Segment, speaker string, speaker
 
 	// Parse as speaker name (case-insensitive)
 	speakerIndex := getSpeakerIndexByName(speakerNames, speaker)
-	if speakerIndex == -1 {
-		return false
-	}
-
 	for i := range segments {
-		if segments[i].Speaker == speakerIndex {
+		if strings.EqualFold(segments[i].SpeakerName, speaker) || (speakerIndex != -1 && segments[i].Speaker == speakerIndex) {
 			return true
 		}
 	}

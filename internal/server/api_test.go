@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -264,6 +265,26 @@ func (s *apiStoreStub) VoiceItems(sessionID string) ([]storage.VoiceItem, error)
 		return nil, s.voiceItemsErr
 	}
 	return append([]storage.VoiceItem{}, s.voiceItems[sessionID]...), nil
+}
+
+func (*apiStoreStub) MeetingsByDate(context.Context, string) ([]storage.Meeting, error) {
+	return []storage.Meeting{}, nil
+}
+
+func (*apiStoreStub) Meeting(context.Context, string) (storage.Meeting, error) {
+	return storage.Meeting{}, sql.ErrNoRows
+}
+
+func (*apiStoreStub) MeetingItems(context.Context, string) ([]storage.Item, error) {
+	return []storage.Item{}, nil
+}
+
+func (*apiStoreStub) NoteTargets(context.Context, string) ([]storage.NoteTarget, error) {
+	return []storage.NoteTarget{}, nil
+}
+
+func (*apiStoreStub) CreateMeetingOver(context.Context, time.Time, time.Time) (storage.Meeting, error) {
+	return storage.Meeting{}, storage.ErrNoSessionsInBounds
 }
 
 type healthCheckerStub struct{}

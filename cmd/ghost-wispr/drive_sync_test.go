@@ -81,6 +81,8 @@ func (*countingSyncer) RecordingsMatch(context.Context, string, map[string]strin
 	return true, nil
 }
 
+func (*countingSyncer) SyncMeetings(context.Context) error { return nil }
+
 // Review of #37, round 2, note 6 (on main since #13): turning Drive sync off
 // in the settings while the app runs cleared the syncer while the sync sweep
 // still called it: a data race, and a nil call that killed the process. The

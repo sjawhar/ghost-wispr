@@ -6,6 +6,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/call"
 	"github.com/sjawhar/ghost-wispr/internal/config"
+	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
 // providerSchema is one model provider of GET /api/config's providers: an
@@ -147,14 +148,14 @@ var configSchema = map[string]any{
 
 // envoyPayloadSchema is the payload of every event sent to Envoy, the JSON
 // object of strings Envoy's Ghost Wispr normalizer writes: no text of the
-// session, only which session it is, when it ran, and where to read it.
+// session or meeting, only which it is, when it ran, and where to read it.
 var envoyPayloadSchema = map[string]any{
 	"type":                 "object",
 	"additionalProperties": false,
 	"required":             []string{"event_type", "session_id", "started_at", "duration", "created_at"},
 	"properties": map[string]any{
 		"event_type":       map[string]any{"type": "string", "enum": []string{"session_started", "session_ended", "summary_ready"}},
-		"session_id":       map[string]any{"type": "string"},
+		"session_id":       map[string]any{"type": "string", "description": "For a meeting's notes, the meeting's first session, or the meeting's id when it has no session left"},
 		"started_at":       map[string]any{"type": "string", "format": "date-time"},
 		"ended_at":         map[string]any{"type": "string", "format": "date-time", "description": "Absent until the session ends"},
 		"duration":         map[string]any{"type": "string", "description": "Whole seconds from start to end; 0 until the session ends"},
@@ -163,8 +164,12 @@ var envoyPayloadSchema = map[string]any{
 		"session_url":      map[string]any{"type": "string", "format": "uri", "description": "GET it for the session's current title, summary and transcript (public_url + /api/sessions/{id}); absent when public_url is not set"},
 		"summary_preset":   map[string]any{"type": "string", "description": "summary_ready only"},
 		"summary_model":    map[string]any{"type": "string", "description": "summary_ready only"},
-		"version":          map[string]any{"type": "string", "description": "summary_ready only: the summary version this event announces"},
+		"version":          map[string]any{"type": "string", "description": "summary_ready only: the summary version this event announces, or for a meeting's notes the notes version"},
 		"payload_type":     map[string]any{"type": "string", "description": "summary_ready only: summary_ready"},
+		"meeting_id":       map[string]any{"type": "string", "description": "summary_ready of a meeting's notes only: the meeting. A session in a meeting announces no summary_ready of its own; one in no meeting sends none of the meeting fields"},
+		"meeting_url":      map[string]any{"type": "string", "format": "uri", "description": "summary_ready of a meeting's notes only: GET it for the meeting's current notes (public_url + /api/meetings/{id}); absent when public_url is not set"},
+		"event_id":         map[string]any{"type": "string", "description": "summary_ready of a meeting's notes only: the meeting's calendar event; absent for an office meeting"},
+		"issues":           map[string]any{"type": "string", "description": "summary_ready of a meeting's notes only: the keys of the issues the meeting is about, joined by commas"},
 	},
 }
 
@@ -326,6 +331,146 @@ var callStatusSchema = map[string]any{
 				},
 				"link_down_count":   map[string]any{"type": "integer", "description": "The link's downs in the call, the one a restart in it makes included"},
 				"link_down_gaps_ms": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Each ended link-down's length, in order"},
+			},
+		},
+	},
+}
+
+// meetingSchema is one meeting as GET /api/meetings lists it
+// (storage.Meeting).
+var meetingSchema = map[string]any{
+	"type": "object",
+	"required": []string{"id", "event_id", "title", "description", "start_at", "end_reason", "generation", "notes_version", "notes_status",
+		"envoy_publish_status", "gdrive_folder_id", "sync_state", "created_at", "updated_at", "session_ids", "issues"},
+	"properties": map[string]any{
+		"id":          map[string]any{"type": "string", "description": "meeting- and its start, YYYYMMDDTHHMMSSZ in UTC, with -2, -3 … after it when another meeting has that id"},
+		"event_id":    map[string]any{"type": "string", "description": "The calendar event the meeting is for; empty for an office meeting"},
+		"title":       map[string]any{"type": "string", "description": "The event's title, or for an office meeting the title its notes gave it; empty until then"},
+		"description": map[string]any{"type": "string", "description": "The event's description; empty for an office meeting"},
+		"start_at":    map[string]any{"type": "string", "format": "date-time"},
+		"end_at":      map[string]any{"type": "string", "format": "date-time", "description": "Absent while the meeting is open"},
+		"end_reason": map[string]any{
+			"type":        "string",
+			"enum":        []string{"", storage.MeetingEndWrapup, storage.MeetingEndSilence, storage.MeetingEndCallLeft},
+			"description": "Why it ended: its wrap-up, 10 minutes with no new segment, or Ghost Wispr leaving its call; empty while it is open and for a meeting made with POST /api/meetings",
+		},
+		"generation":    map[string]any{"type": "integer", "description": "Moves with each deletion in, merge of or delete of a member session; notes made at an older generation are stale"},
+		"notes_version": map[string]any{"type": "integer", "description": "The current notes version, 0 before the first. A deletion that empties the notes makes a version too, whose notes are null"},
+		"notes_status": map[string]any{
+			"type": "string",
+			"enum": []string{storage.NotesPending, storage.NotesRunning, storage.NotesCompleted, storage.NotesFailed},
+		},
+		"envoy_publish_status": map[string]any{"type": "string", "description": "Where the summary_ready of the current notes version stands; empty before the first version"},
+		"gdrive_folder_id":     map[string]any{"type": "string", "description": "The meeting's own Google Drive folder, beside its sessions' folders, which holds its notes as notes.md; empty until its notes first reach Drive"},
+		"sync_state": map[string]any{
+			"type":        "string",
+			"enum":        []string{"", storage.SyncStatePending, storage.SyncStateSynced, storage.SyncStateFailed},
+			"description": "Whether the current notes version is in notes.md on Drive; empty before the first version. A failed sync is tried again at the next Drive sync sweep",
+		},
+		"created_at":  map[string]any{"type": "string", "format": "date-time"},
+		"updated_at":  map[string]any{"type": "string", "format": "date-time"},
+		"session_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Its recording sessions, by start"},
+		"issues": map[string]any{
+			"type":        "array",
+			"description": "The issues the meeting is about, in the order named",
+			"items": map[string]any{
+				"type":     "object",
+				"required": []string{"key", "source"},
+				"properties": map[string]any{
+					"key":    map[string]any{"type": "string"},
+					"source": map[string]any{"type": "string", "enum": []string{storage.MeetingIssueEvent, storage.MeetingIssueSpoken, storage.MeetingIssueWritten}, "description": "Named by the calendar event, said in the meeting, or written by the meeting voice"},
+				},
+			},
+		},
+	},
+}
+
+// meetingNotesSchema is a meeting's notes (storage.Notes), or null.
+var meetingNotesSchema = map[string]any{
+	"type":        []string{"object", "null"},
+	"description": "The current notes; null before the first version and for a version a deletion emptied. They quote nobody, and each time is an offset into the meeting, H:MM:SS",
+	"properties": map[string]any{
+		"attendees": map[string]any{"type": "array", "items": map[string]any{"type": "object", "properties": map[string]any{
+			"name":      map[string]any{"type": "string"},
+			"how_named": map[string]any{"type": "string", "enum": []string{storage.NamedMentioned, storage.NamedInferred}, "description": "Said in the meeting, or taken from its context"},
+		}}},
+		"bottom_line": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "3 to 5 statements"},
+		"decisions": map[string]any{"type": "array", "items": map[string]any{"type": "object", "properties": map[string]any{
+			"text":   map[string]any{"type": "string"},
+			"status": map[string]any{"type": "string", "enum": storage.DecisionStatuses},
+			"time":   map[string]any{"type": "string"},
+		}}},
+		"action_items": map[string]any{"type": "array", "items": map[string]any{"type": "object", "properties": map[string]any{
+			"item_id":   map[string]any{"type": "integer", "description": "Its row in items"},
+			"text":      map[string]any{"type": "string"},
+			"owner":     map[string]any{"type": "string", "description": "The row's"},
+			"due":       map[string]any{"type": "string", "description": "The row's"},
+			"time":      map[string]any{"type": "string"},
+			"settled":   map[string]any{"type": "boolean", "description": "Whether its owner said yes and it has a date"},
+			"filed_key": map[string]any{"type": "string", "description": "The issue filed for it; empty until one is"},
+		}}},
+		"open_questions": map[string]any{"type": "array", "items": map[string]any{"type": "object", "properties": map[string]any{
+			"text":  map[string]any{"type": "string"},
+			"owner": map[string]any{"type": "string", "description": "Who finds out; empty when nobody was named"},
+			"time":  map[string]any{"type": "string"},
+		}}},
+		"topics": map[string]any{"type": "array", "items": map[string]any{"type": "object", "properties": map[string]any{
+			"title": map[string]any{"type": "string"},
+			"body":  map[string]any{"type": "string"},
+		}}},
+		"issues": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "The meeting's issues, then the other keys the notes name"},
+	},
+}
+
+// meetingDetailSchema is GET /api/meetings/{id}'s body, and POST
+// /api/meetings' (meetingView): the meeting's fields, and beside them its
+// notes, their markdown, its items and its note targets.
+var meetingDetailSchema = map[string]any{
+	"allOf": []map[string]any{
+		meetingSchema,
+		{
+			"type":     "object",
+			"required": []string{"notes", "notes_markdown", "items", "note_targets"},
+			"properties": map[string]any{
+				"notes":          meetingNotesSchema,
+				"notes_markdown": map[string]any{"type": "string", "description": "The notes as a person reads them, as the Drive file holds them; for no notes, a line that says they are not made yet or were emptied"},
+				"items": map[string]any{
+					"type":        "array",
+					"description": "Each decision, action item and open question recorded for the meeting, in the order recorded",
+					"items": map[string]any{
+						"type":     "object",
+						"required": []string{"id", "meeting_id", "generation", "kind", "text", "status", "owner", "due", "filed_key"},
+						"properties": map[string]any{
+							"id":         map[string]any{"type": "integer"},
+							"meeting_id": map[string]any{"type": "string"},
+							"generation": map[string]any{"type": "integer", "description": "The meeting's generation when it was last recorded"},
+							"kind":       map[string]any{"type": "string", "enum": []string{storage.ItemDecision, storage.ItemAction, storage.ItemQuestion}},
+							"text":       map[string]any{"type": "string"},
+							"status":     map[string]any{"type": "string", "description": "A decision's status, one of the notes' decision statuses; empty for the other kinds"},
+							"owner":      map[string]any{"type": "string"},
+							"due":        map[string]any{"type": "string"},
+							"said_at":    map[string]any{"type": "string", "format": "date-time", "description": "Absent when not known"},
+							"settled_at": map[string]any{"type": "string", "format": "date-time", "description": "When its owner said yes and it had a date; absent until then"},
+							"filed_key":  map[string]any{"type": "string", "description": "The issue filed for it; empty until one is"},
+						},
+					},
+				},
+				"note_targets": map[string]any{
+					"type":        "array",
+					"description": "The issues someone asked to hold the notes, in the order asked",
+					"items": map[string]any{
+						"type":     "object",
+						"required": []string{"meeting_id", "key", "artifact_slug", "requester", "requested_at", "written_version"},
+						"properties": map[string]any{
+							"meeting_id":      map[string]any{"type": "string"},
+							"key":             map[string]any{"type": "string"},
+							"artifact_slug":   map[string]any{"type": "string", "description": "The document on the issue: meeting-YYYY-MM-DD, with -2, -3 … when an earlier meeting of that day has it"},
+							"requester":       map[string]any{"type": "string", "description": "Who asked; empty when no name was heard"},
+							"requested_at":    map[string]any{"type": "string", "format": "date-time"},
+							"written_version": map[string]any{"type": "integer", "description": "The highest notes version written there, 0 before the first"},
+						},
+					},
+				},
 			},
 		},
 	},
@@ -786,6 +931,91 @@ func OpenAPISpec() map[string]any {
 						"409": map[string]any{
 							"description": "A session to merge is still recording, was already merged or discarded, is a test session (which never merges), or still has a deleted segment on Google Drive, the merged session's id is already taken, or a deleted session with that id still has audio being erased (try again in a few minutes); the message names the session and the reason",
 						},
+					},
+				},
+			},
+
+			// Meetings
+			"/api/meetings": map[string]any{
+				"get": map[string]any{
+					"summary":     "List meetings",
+					"description": "The meetings that started on a date, by start: each the recording sessions from its start to its end, and the notes made of them. GET /api/meetings/{id} gives a meeting's notes.",
+					"tags":        []string{"meetings"},
+					"security":    apiSecurity,
+					"parameters": []map[string]any{
+						{
+							"name":        "date",
+							"in":          "query",
+							"description": "Date in YYYY-MM-DD format, of the meeting's start in UTC (defaults to today)",
+							"required":    false,
+							"schema":      map[string]any{"type": "string"},
+						},
+					},
+					"responses": map[string]any{
+						"200": map[string]any{
+							"description": "The meetings of the date",
+							"content": map[string]any{
+								"application/json": map[string]any{"schema": map[string]any{"type": "array", "items": meetingSchema}},
+							},
+						},
+					},
+				},
+				"post": map[string]any{
+					"summary":     "Make a meeting over existing sessions",
+					"description": "Makes an ended meeting from start_at to end_at over the ended sessions that started in that time and are in no meeting, with an empty end_reason: for a recording replayed for a quality check, or a meeting held without \"Wispr\". Its notes are made as any ended meeting's are.",
+					"tags":        []string{"meetings"},
+					"security":    apiSecurity,
+					"requestBody": map[string]any{
+						"required": true,
+						"content": map[string]any{
+							"application/json": map[string]any{
+								"schema": map[string]any{
+									"type":     "object",
+									"required": []string{"start_at", "end_at"},
+									"properties": map[string]any{
+										"start_at": map[string]any{"type": "string", "format": "date-time", "description": "RFC 3339"},
+										"end_at":   map[string]any{"type": "string", "format": "date-time", "description": "RFC 3339, after start_at"},
+									},
+								},
+							},
+						},
+					},
+					"responses": map[string]any{
+						"201": map[string]any{
+							"description": "The meeting made, as GET /api/meetings/{id} gives it",
+							"content": map[string]any{
+								"application/json": map[string]any{"schema": meetingDetailSchema},
+							},
+						},
+						"400": map[string]any{"description": "The body is not JSON, a time is not RFC 3339, or end_at is not after start_at"},
+						"409": map[string]any{"description": "The bounds overlap another meeting's"},
+						"422": map[string]any{"description": "No ended session that is in no meeting started in the bounds"},
+					},
+				},
+			},
+			"/api/meetings/{id}": map[string]any{
+				"get": map[string]any{
+					"summary":     "Get a meeting and its notes",
+					"description": "The meeting's fields, and its current notes as JSON and as markdown, its decisions, action items and open questions as recorded, and the issues someone asked to hold its notes. Each new notes version replaces the last; a deletion in a member session empties them at once, as a version of its own.",
+					"tags":        []string{"meetings"},
+					"security":    apiSecurity,
+					"parameters": []map[string]any{
+						{
+							"name":        "id",
+							"in":          "path",
+							"description": "Meeting ID",
+							"required":    true,
+							"schema":      map[string]any{"type": "string"},
+						},
+					},
+					"responses": map[string]any{
+						"200": map[string]any{
+							"description": "The meeting",
+							"content": map[string]any{
+								"application/json": map[string]any{"schema": meetingDetailSchema},
+							},
+						},
+						"404": map[string]any{"description": "No meeting has this id"},
 					},
 				},
 			},
@@ -1706,7 +1936,7 @@ func OpenAPISpec() map[string]any {
 										"topic":           map[string]any{"type": "string", "description": "notifications.ghostwispr.<session>.<event>, the session id's . * > / and whitespace written as _"},
 										"message":         map[string]any{"type": "string", "description": "ghostwispr <event> for session <session>; Envoy's payload_summary"},
 										"payload":         map[string]any{"type": "string", "contentMediaType": "application/json", "contentSchema": envoyPayloadSchema},
-										"idempotency_key": map[string]any{"type": "string", "format": "uuid", "description": "The name-based UUID of the event's delivery id: <session>.<event>, and .<version> for summary_ready"},
+										"idempotency_key": map[string]any{"type": "string", "format": "uuid", "description": "The name-based UUID of the event's delivery id: <session>.<event>, and .<version> for summary_ready; meeting:<meeting_id>.summary_ready.<version> for a meeting's notes"},
 									},
 								},
 							},

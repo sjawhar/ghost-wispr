@@ -46,6 +46,9 @@ type sessionSyncer interface {
 	// RecordingsMatch reports whether Drive has every supplied recording with
 	// the matching MD5 checksum before GC removes local audio.
 	RecordingsMatch(ctx context.Context, folderID string, checksums map[string]string) (bool, error)
+	// SyncMeetings puts each meeting's current notes version on Drive, in
+	// the meeting's own folder, the emptied version of a deletion included.
+	SyncMeetings(ctx context.Context) error
 }
 
 // driveSync is the Drive syncer the app uses, nil while sync is off. Turning
@@ -200,6 +203,11 @@ func syncSweep(ctx context.Context, store syncSweepStore, drive *driveSync) {
 		}
 		if err := syncer.SyncSession(ctx, id); err != nil {
 			log.Printf("gdrive sweep: session %s: %v", id, err)
+		}
+	}
+	if syncer := drive.Get(); syncer != nil {
+		if err := syncer.SyncMeetings(ctx); err != nil {
+			log.Printf("gdrive sweep: meetings: %v", err)
 		}
 	}
 }
