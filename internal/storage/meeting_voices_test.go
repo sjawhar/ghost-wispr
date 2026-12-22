@@ -99,7 +99,8 @@ func voiceRows(t *testing.T, store *SQLiteStore, id string) []voiceRow {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, w := range words {
+	for i := range words {
+		w := &words[i]
 		rows = append(rows, voiceRow{
 			kept:    fmt.Sprintf("word %d %q, %g-%g s", w.Ordinal, w.Text, w.Start, w.End),
 			speaker: w.Speaker, name: w.SpeakerName, proposed: w.SpeakerNameProposed,
