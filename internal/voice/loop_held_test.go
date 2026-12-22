@@ -440,7 +440,7 @@ func TestGoAheadIsToldOnlyTheUnheardResult(t *testing.T) {
 	c := r.wake("what is happening?")
 	c.say(t, "It is in review.")
 	c.setPending(1)
-	r.quiet()
+	r.quietPastWork()
 	c.say(t, "The bridge is ready.")
 	c.barrier(t)
 	r.clock.Advance(loopSaidSettle)
