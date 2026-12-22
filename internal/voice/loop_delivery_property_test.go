@@ -147,7 +147,7 @@ func TestDeliveryContractProperty(t *testing.T) {
 			for _, index := range order[:len(order)/2] {
 				decide(index)
 			}
-			r.quiet()
+			r.quietPastWork()
 			drainRecord(t, r)
 			check := func(active, erased bool) {
 				t.Helper()
@@ -202,7 +202,7 @@ func TestDeliveryContractProperty(t *testing.T) {
 				c.send(propertySaid(key, owner))
 				model = append(model, modelFragment{key: key, speech: owner, status: "delivery_pending", exchange: 2, from: nextFrom, to: nextTo})
 				c.send(TalkEvent{Kind: SpeechEnded, Speech: owner})
-				r.quiet()
+				r.quietPastWork()
 				drainRecord(t, r)
 				check(true, false)
 				decideAs(remaining[0], owner, 2, nextFrom, nextTo)

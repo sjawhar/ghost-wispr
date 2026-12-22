@@ -419,7 +419,7 @@ func TestAnAbandonedDeliveryThatCannotBeStoredMakesTheRecordIncomplete(t *testin
 				!c.send(TalkEvent{Kind: SpeechEnded, Speech: 11}) {
 				t.Fatal("control: the loop did not take the provisional answer")
 			}
-			r.quiet()
+			r.quietPastWork()
 			drainRecord(t, r)
 			original := onlySaidRow(t, r.rec)
 			if original.Status != storage.VoiceDeliveryPending || original.SessionID != "sess-1" {

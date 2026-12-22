@@ -19,7 +19,7 @@ func TestSaidIsPendingBeforeDelivery(t *testing.T) {
 	}
 	c.send(e)
 	c.send(TalkEvent{Kind: SpeechEnded, Speech: 11})
-	r.quiet()
+	r.quietPastWork()
 	drainRecord(t, r)
 	for _, row := range r.rec.all() {
 		if row.Kind == "said" {
@@ -44,7 +44,7 @@ func TestDeliverySplitsWrittenPendingRowIntoRuns(t *testing.T) {
 		c.send(e)
 	}
 	c.send(TalkEvent{Kind: SpeechEnded, Speech: 11})
-	r.quiet()
+	r.quietPastWork()
 	drainRecord(t, r)
 	// The reflected event also runs against the base contract in the overlay.
 	deliver := func(fragment string, outcome int64) {
@@ -158,7 +158,7 @@ func TestFinalSpeechOwnerControlsHeldAnnouncement(t *testing.T) {
 		c.send(e)
 	}
 	c.send(TalkEvent{Kind: SpeechEnded, Speech: 12})
-	r.quiet()
+	r.quietPastWork()
 	drainRecord(t, r)
 	if got := r.count("answer_ready"); got != 1 {
 		t.Fatalf("held fragments of final speech 12 announced %d times, want once", got)
@@ -175,7 +175,7 @@ func TestDeliveryMovesProvisionalRowToFinalSpeechExchange(t *testing.T) {
 	}
 	c.send(e)
 	c.send(TalkEvent{Kind: SpeechEnded, Speech: 11})
-	r.quiet()
+	r.quietPastWork()
 	drainRecord(t, r)
 	var originalID int64
 	for _, row := range r.rec.all() {
@@ -197,7 +197,7 @@ func TestDeliveryMovesProvisionalRowToFinalSpeechExchange(t *testing.T) {
 	}
 	c.send(decision)
 	c.send(TalkEvent{Kind: SpeechEnded, Speech: 12})
-	r.quiet()
+	r.quietPastWork()
 	drainRecord(t, r)
 	for _, row := range r.rec.all() {
 		if row.Kind == "said" && row.Text == "The answer." {
@@ -229,7 +229,7 @@ func TestErasedFinalOwnerDiscardsConversationAndKeepsOriginalUnknown(t *testing.
 	}
 	c.send(e)
 	c.send(TalkEvent{Kind: SpeechEnded, Speech: 11})
-	r.quiet()
+	r.quietPastWork()
 	drainRecord(t, r)
 	items, err := store.VoiceItems("sess-1")
 	if err != nil {
@@ -282,7 +282,7 @@ func TestErasedFinalOwnerDiscardsConversationAndKeepsOriginalUnknown(t *testing.
 		t.Fatal("the conversation closed before its exchange ended")
 	}
 	c.send(TalkEvent{Kind: SpeechEnded, Speech: 12})
-	r.quiet()
+	r.quietPastWork()
 	eventually(t, "the deleted conversation to close", c.isClosed)
 	r.l.mu.Lock()
 	saved := append([]SeedTurn(nil), r.l.saved...)

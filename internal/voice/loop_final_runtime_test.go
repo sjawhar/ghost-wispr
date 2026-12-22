@@ -70,7 +70,7 @@ func TestConsentInterruptsDeletionRefusalDrain(t *testing.T) {
 			}
 			r.l.SegmentsDeleted("sess-1")
 			if !immediate {
-				r.quiet()
+				r.quietPastWork()
 			}
 			c.waitAnswering(t)
 			if got := len(c.answersNow()); got != 1 || c.isClosed() {

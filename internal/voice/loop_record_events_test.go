@@ -58,7 +58,7 @@ func TestRecordUpdatesExposeExchangeEndAndLateWords(t *testing.T) {
 			c.setPending(1)
 			c.send(TalkEvent{Kind: Said, Speech: 11, Fragment: "first", Text: "It ships Friday"})
 			c.send(TalkEvent{Kind: SpeechEnded, Speech: 11})
-			r.quiet()
+			r.quietPastWork()
 			waitRecordUpdate(t, updates, "the exchange-end room and Wispr rows", func(rows []storage.VoiceItem) bool {
 				var heard, said bool
 				for i := range rows {
@@ -106,7 +106,7 @@ func TestRecordUpdatesCoalesceAHeldAnswersFragments(t *testing.T) {
 				c.setPending(1)
 				c.send(TalkEvent{Kind: Said, Speech: 11, Fragment: "initial", Text: "It ships Friday"})
 				c.send(TalkEvent{Kind: SpeechEnded, Speech: 11})
-				r.quiet()
+				r.quietPastWork()
 				drainRecord(t, r)
 				for len(updates) > 0 {
 					<-updates
@@ -175,7 +175,7 @@ func TestRecordUpdatesExposeEveryCallStatus(t *testing.T) {
 			waitCallRecordUpdate(t, updates, "running")
 			c.send(TalkEvent{Kind: Said, Speech: 11, Text: "Let me check."})
 			c.send(TalkEvent{Kind: SpeechEnded, Speech: 11})
-			r.quiet()
+			r.quietPastWork()
 			if status == tools.StatusCancelled {
 				c.send(TalkEvent{Kind: Cancelled, CallID: "c1"})
 			} else {
@@ -201,7 +201,7 @@ func TestRecordUpdatesExposeEveryCallStatus(t *testing.T) {
 			c.setPending(1)
 			c.send(TalkEvent{Kind: Said, Speech: 11, Text: "Let me check."})
 			c.send(TalkEvent{Kind: SpeechEnded, Speech: 11})
-			r.quiet()
+			r.quietPastWork()
 			tc.finish(r)
 			waitCallRecordUpdate(t, updates, tc.status)
 		})

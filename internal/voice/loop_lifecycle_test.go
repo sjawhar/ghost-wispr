@@ -32,7 +32,7 @@ func TestAPerExchangeSessionClosesWhenNothingIsPending(t *testing.T) {
 		c := r.wake("what is happening?")
 		c.setPending(1)
 		c.say(t, "Let me check.")
-		r.quiet()
+		r.quietPastWork()
 		never(t, "the session closed with a call pending", 50*time.Millisecond, c.isClosed)
 		c.setPending(0)
 		c.barrier(t)
@@ -52,7 +52,7 @@ func TestAnAnswerAfterACallPastTheExchangeIsHeld(t *testing.T) {
 	r.tools.waitRun(t)
 	c.setPending(1)
 	c.say(t, "Let me check.")
-	r.quiet()
+	r.quietPastWork()
 	eventually(t, "the voice's audio held once the exchange ended", c.isHeld)
 	r.tools.release("c1", okResult)
 	eventually(t, "the call answered past the exchange", func() bool { return len(c.answersNow()) == 1 })
@@ -99,7 +99,7 @@ func TestAnEndedExchangesLateAnswerNeverPlaysOverANewerOne(t *testing.T) {
 	first := r.wake("what is happening?")
 	first.setPending(1)
 	first.say(t, "Let me check.")
-	r.quiet()
+	r.quietPastWork()
 	eventually(t, "the first session's audio held", first.isHeld)
 	second := r.wake("and what is the budget?")
 	if first.isClosed() {
@@ -129,7 +129,7 @@ func TestAKeptSessionHoldsBackAnEndedExchangesAnswerWhileANewerOneIsOpen(t *test
 	c.call(t, "c1", r.clock.Now())
 	r.tools.waitRun(t)
 	c.say(t, "Let me check.")
-	r.quiet()
+	r.quietPastWork()
 	eventually(t, "the first exchange to end", func() bool { return !r.exchangeOpen() && c.muted() })
 	r.clock.Advance(5 * time.Second)
 	r.hear("Wispr, what is the budget?", true)
@@ -171,7 +171,7 @@ func TestAPendingCallAtTheCapReadsDropped(t *testing.T) {
 	c.send(TalkEvent{Kind: Cancelled, CallID: "c2"})
 	c.setPending(1)
 	c.say(t, "Let me check.")
-	r.quiet()
+	r.quietPastWork()
 	r.clock.Advance(loopExchangeCap - time.Second)
 	never(t, "the session closed before its cap", 50*time.Millisecond, c.isClosed)
 	r.clock.Advance(2 * time.Second)
@@ -318,7 +318,7 @@ func TestASegmentDeleteDropsTheSavedConversation(t *testing.T) {
 			c.setPending(1)
 			c.say(t, "Let me check.")
 			r.l.SegmentsDeleted("sess-1")
-			r.quiet() // a kept session closes at its exchange's end
+			r.quietPastWork() // a kept session closes at its exchange's end
 			eventually(t, "the session to close", c.isClosed)
 			eventually(t, "the pending call's row to read refused", func() bool {
 				rows := r.rec.rows("call")
@@ -470,7 +470,7 @@ func TestPendingSaidFlushesAtCloseBoundaries(t *testing.T) {
 		name string
 		end  func(*loopRig, *fakeTalk)
 	}{
-		{"exchange ended", func(r *loopRig, _ *fakeTalk) { r.quiet() }},
+		{"exchange ended", func(r *loopRig, _ *fakeTalk) { r.quietPastWork() }},
 		{"session closed", func(_ *loopRig, c *fakeTalk) { c.send(TalkEvent{Kind: Closed}) }},
 		{"events closed", func(_ *loopRig, c *fakeTalk) { c.endEvents() }},
 		{"consent stop", func(r *loopRig, _ *fakeTalk) { r.l.Stop("button") }},
@@ -591,7 +591,7 @@ func TestHeldAndLateSaidKeepsOneRowPerOwner(t *testing.T) {
 			if rows := r.rec.rows("said"); len(rows) != 0 {
 				t.Fatalf("the speech's SpeechEnded finalized its transcript: %+v", rows)
 			}
-			r.quiet()
+			r.quietPastWork()
 			drainRecord(t, r)
 			rows := r.rec.rows("said")
 			if len(rows) != 1 || rows[0].Text != "It ships Friday" {
@@ -618,7 +618,7 @@ func TestHeldAndLateSaidKeepsOneRowPerOwner(t *testing.T) {
 				eventually(t, "the kept session unmuted", func() bool { return !c.muted() })
 				c.send(TalkEvent{Kind: Said, Speech: 11, Text: " Still on time."})
 				c.send(TalkEvent{Kind: Said, Speech: 13, Text: "Next exchange."})
-				r.quiet()
+				r.quietPastWork()
 				drainRecord(t, r)
 				rows = r.rec.rows("said")
 				if len(rows) != 4 || rows[0].ID != id || rows[0].Exchange != 1 || rows[0].Text != "It ships Friday." || rows[2].Exchange != 1 || rows[3].Exchange != 2 {
@@ -663,7 +663,7 @@ func TestLateSaidStillSettlingIsWrittenOrDropped(t *testing.T) {
 				c.setPending(1)
 				c.send(TalkEvent{Kind: Said, Speech: 11, Fragment: "a", Text: "It ships Friday"})
 				c.send(TalkEvent{Kind: SpeechEnded, Speech: 11})
-				r.quiet()
+				r.quietPastWork()
 				drainRecord(t, r)
 				c.send(TalkEvent{Kind: Said, Speech: 11, Fragment: "b", Text: "."})
 				c.send(TalkEvent{Kind: Said, Speech: 12, Fragment: "c", Text: "Late answer."})

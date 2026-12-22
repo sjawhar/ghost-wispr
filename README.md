@@ -718,7 +718,12 @@ unmutes the session already open. GPT-Live sends silence between its answers; th
 answer from just before its first voiced audio to 2 s after its last, and plays none of the
 silence between. Its input flows from the wake until 10 s pass with no room speech after
 GPT-Live's last voiced audio, or 4 s with no word after the wake; then the unit mutes it, and the
-exchange ends. A follow-up in those 10 s needs no wake phrase. Input stays open while GPT-Live speaks, so the room
+exchange ends. Those 10 s start only once GPT-Live's work for the room is done: no function call
+runs, and no turn it handed to the backend is still waiting for its answer or for that answer's
+audio to end. Work with no speech holds the exchange open for at most 1 minute after the last
+speech in it, the room's or GPT-Live's. With Deepgram (voice C), a function call the agent made
+holds the exchange open the same way until its answer's audio has ended. A follow-up in those
+10 s needs no wake phrase. Input stays open while GPT-Live speaks, so the room
 can cut in: GPT-Live takes the turns, yields when someone speaks over it and stops on "Wispr, stop"
 by itself. GPT-Live's audio waits until the exchange loop installs the session's playback state.
 It plays only during an exchange: an answer that comes after its exchange ended is not played,

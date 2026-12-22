@@ -70,7 +70,7 @@ func TestAnAdmittedWriteIsNotCancelledByARoutineClose(t *testing.T) {
 			first := r.wake("what is happening?")
 			first.setPending(1) // it owes an answer, so it stays open past its exchange
 			first.say(t, "Let me check.")
-			r.quiet()
+			r.quietPastWork()
 			eventually(t, "the first exchange to end", func() bool { return !r.exchangeOpen() })
 			var second *fakeTalk
 			if tc.close == "later" {

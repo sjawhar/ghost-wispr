@@ -112,7 +112,7 @@ func TestFirstLateSpeechWordsKeepTheStartingExchange(t *testing.T) {
 			r.l.mu.Lock()
 			from, to := r.l.ex.heardFrom, r.l.ex.heardTo
 			r.l.mu.Unlock()
-			r.quiet()
+			r.quietPastWork()
 			if nextWake {
 				r.hear("Wispr, second question?", true)
 			}
@@ -120,7 +120,7 @@ func TestFirstLateSpeechWordsKeepTheStartingExchange(t *testing.T) {
 			c.barrier(t)
 			r.clock.Advance(loopSaidSettle)
 			if nextWake {
-				r.quiet()
+				r.quietPastWork()
 			}
 			eventually(t, "late words written", func() bool {
 				for _, row := range r.rec.all() {

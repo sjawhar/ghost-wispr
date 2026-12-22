@@ -248,7 +248,7 @@ func TestACallBeforeTheBindWaitsForIt(t *testing.T) {
 			c.setPending(1)
 			c.call(t, "c1", r.clock.Now())
 			c.barrier(t)
-			r.quiet()
+			r.quietPastWork()
 			eventually(t, "the waiting call refused", func() bool {
 				a := c.answersNow()
 				return len(a) == 1 && a[0].callID == "c1" && a[0].result.Status == tools.StatusRefused && strings.Contains(a[0].result.Output, refusedUnbound)
@@ -413,7 +413,7 @@ func TestACallCarriesItsExchangesHeardText(t *testing.T) {
 			handed := r.clock.Now()
 			first.setPending(1)
 			first.say(t, "Let me check.")
-			r.clock.Advance(ExchangeQuietWait + 500*time.Millisecond) // the exchange ended 0.5 s ago
+			r.clock.Advance(loopWorkWait + 500*time.Millisecond) // the exchange ended 0.5 s ago, its voice still working
 			tr := r.result("Wispr, NEXT what is the budget?", true)
 			shift := -tr.Words[0].At.Sub(r.clock.Now().Add(-800 * time.Millisecond))
 			for i := range tr.Words {
@@ -476,7 +476,7 @@ func TestALateCallTakesTheExchangeOfItsHandover(t *testing.T) {
 		first := r.wake("what is happening?")
 		first.setPending(1)
 		first.say(t, "Let me check.")
-		r.quiet()
+		r.quietPastWork()
 		second := r.wake("what is the budget?")
 		first.call(t, "late", time.Time{})
 		if call := r.tools.waitRun(t); call.Exchange != 1 {

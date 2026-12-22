@@ -33,6 +33,11 @@ import (
 // wait returns as soon as the state holds (testWait).
 const integrationWait = 60 * time.Second
 
+// workEnds runs the loop's clock past the minute an exchange stays open after
+// its last speech while its voice still works (a call not yet answered and
+// spoken): the exchange then ends, and a later answer is held.
+const workEnds = 61 * time.Second
+
 type integrationClock struct {
 	mu     sync.Mutex
 	now    time.Time
@@ -564,7 +569,7 @@ func TestUnheardAnswerWordsAreHeld(t *testing.T) {
 				conn.ConversationText("assistant", "One more check.")
 				integrationEventually(t, "the sentence after the response", func() bool { return conn.observed.count(voice.Said) > n })
 			}
-			r.clock.advance(11 * time.Second)
+			r.clock.advance(workEnds)
 			integrationEventually(t, "the exchange to hold the session's audio", conn.observed.isHeld)
 			n := conn.observed.count(voice.Said)
 			conn.ConversationText("assistant", "The bridge is ready.")
@@ -609,7 +614,7 @@ func TestALateAnswerIsHeldAndPlaysOnGoAhead(t *testing.T) {
 	r.call()
 	c.answer(t, "Let me check.")
 	integrationEventually(t, "the loop to record the first answer", func() bool { return r.spokenCount() > 0 })
-	r.clock.advance(11 * time.Second)
+	r.clock.advance(workEnds)
 	integrationEventually(t, "exchange hold", c.observed.isHeld)
 	r.tools.result("first") <- tools.Result{Output: `{"status":"ready"}`, Status: tools.StatusOK}
 	integrationEventually(t, "function response", func() bool { return c.has(dgagenttest.FunctionCallResponse, "first") })
@@ -641,7 +646,7 @@ func TestAChainedLateCallKeepsItsExchange(t *testing.T) {
 	first := r.wake("what is happening with INFRA-1027?")
 	first.call("first")
 	one := r.call()
-	r.clock.advance(11 * time.Second)
+	r.clock.advance(workEnds)
 	integrationEventually(t, "first exchange hold", first.observed.isHeld)
 	second := r.wake("and what is the budget?")
 	r.tools.result("first") <- tools.Result{Output: `{}`, Status: tools.StatusOK}

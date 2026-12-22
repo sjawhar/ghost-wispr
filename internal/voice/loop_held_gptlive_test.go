@@ -155,7 +155,7 @@ func TestALateAnswerIsHeldAndPlaysOnGoAhead(t *testing.T) {
 	c := r.wake("check the bridge")
 	c.DelegationCreated("d1", "r1")
 	c.answer(t, "Let me check.")
-	r.quiet()
+	r.quietPastWork()
 	waitUntil(t, "audio held after exchange", c.obs.held)
 	// The first speech's 2 s quiet tail plays out (D1, D2) before the late
 	// answer, which would otherwise join its speech on the speaker unseen.

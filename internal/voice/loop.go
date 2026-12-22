@@ -85,8 +85,13 @@ const (
 	loopNoWordWait = 4 * time.Second
 	// ExchangeQuietWait ends an exchange once it passed with no room speech
 	// after the voice's last word: its input then mutes, its voice's audio is
-	// held. ghost-wispr measure gptlive-timeline -product ends its exchanges so.
+	// held. ghost-wispr measure gptlive-timeline -product ends its exchanges
+	// so. The loop starts it only once its voice's work is done (quietWaited).
 	ExchangeQuietWait = 10 * time.Second
+	// loopWorkWait ends an exchange whose voice still works this long after
+	// the last speech in it, the room's or the voice's: a stuck backend does
+	// not hold the room's input open for good.
+	loopWorkWait = time.Minute
 	// loopIdleClose closes a kept session muted this long with nothing
 	// pending or playing.
 	loopIdleClose = 2 * time.Minute
@@ -291,7 +296,9 @@ type loopExchange struct {
 	lastRoom   time.Time
 	voiceLast  time.Time
 	voiceSpoke bool
-	timer      loopTimer
+	// workedAt is when its quiet last found its voice's work in flight.
+	workedAt time.Time
+	timer    loopTimer
 
 	firstAudio bool
 	erred      bool
@@ -1728,31 +1735,83 @@ func (l *Loop) armQuietLocked(ex *loopExchange) {
 }
 
 // deadline is when ex ends unless someone speaks: 4 s after the wake with no
-// word, else 10 s after the room's and the voice's last speech.
+// word and no work of its voice, else 10 s after the room's and the voice's
+// last speech and the end of its voice's work.
 func (ex *loopExchange) deadline() time.Time {
-	if !ex.wordAfterWake && !ex.voiceSpoke {
+	if ex.noWord() {
 		return ex.openedAt.Add(loopNoWordWait)
 	}
-	last := ex.lastRoom
-	if ex.voiceLast.After(last) {
-		last = ex.voiceLast
+	last := ex.lastSpeech()
+	if ex.workedAt.After(last) {
+		last = ex.workedAt
 	}
 	return last.Add(ExchangeQuietWait)
 }
 
-// quietWaited ends ex once its quiet ran out.
+// noWord reports whether nothing followed ex's wake: no word of the room, no
+// speech of the voice and no work of it.
+func (ex *loopExchange) noWord() bool {
+	return !ex.wordAfterWake && !ex.voiceSpoke && ex.workedAt.IsZero()
+}
+
+// lastSpeech is the last speech in ex, the room's or the voice's.
+func (ex *loopExchange) lastSpeech() time.Time {
+	if ex.voiceLast.After(ex.lastRoom) {
+		return ex.voiceLast
+	}
+	return ex.lastRoom
+}
+
+// calling reports whether a call of ex has not settled: it runs (a write the
+// room asked for among them, which runs inside its call), waits for ex's
+// session, or its answer has not reached the voice.
+func (ex *loopExchange) calling() bool {
+	if ex.talk == nil {
+		return false
+	}
+	for _, c := range ex.talk.calls {
+		if c.ex == ex {
+			return true
+		}
+	}
+	return false
+}
+
+// quietWaited ends ex once its quiet ran out, unless its voice still works on
+// it, up to loopWorkWait after the last speech in it: a call of ex has not
+// settled, or its conversation has work pending (a delegated turn, a
+// response, a call's answer). An answer kept back for ex's end is pending
+// work that waits for that end, so with one the conversation's count does not
+// keep ex open.
 func (l *Loop) quietWaited(ex *loopExchange) {
+	l.mu.Lock()
+	var conv Conversation
+	if tk := ex.talk; tk != nil && !tk.closing {
+		conv = tk.conv
+	}
+	l.mu.Unlock()
+	pending := conv != nil && conv.Pending() > 0
 	l.mu.Lock()
 	defer l.unlock()
 	if l.closed || ex.ended || l.ex != ex || ex.talk != nil && ex.talk.speaking {
 		return
 	}
-	if d := ex.deadline().Sub(l.now()); d > 0 {
+	now := l.now()
+	if d := ex.deadline().Sub(now); d > 0 {
 		ex.timer = l.after(d, weakly(ex, l.quietWaited))
 		return
 	}
+	if ex.calling() || pending && (ex.talk == nil || len(ex.talk.keptBack) == 0) {
+		if now.Before(ex.lastSpeech().Add(loopWorkWait)) {
+			ex.workedAt = now
+			ex.timer = l.after(loopCheckEvery, weakly(ex, l.quietWaited))
+			return
+		}
+		l.endExchangeLocked(ex, "its voice worked a minute with no speech")
+		return
+	}
 	reason := "quiet"
-	if !ex.wordAfterWake && !ex.voiceSpoke {
+	if ex.noWord() {
 		reason = "no word after the wake"
 	}
 	l.endExchangeLocked(ex, reason)

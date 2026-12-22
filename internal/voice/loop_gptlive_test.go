@@ -146,6 +146,9 @@ func (v liveVoice) Open(ctx context.Context, s *voice.Start) (voice.Conversation
 	}
 	o := observe(c, v.r.ignoreHold, v.r.muteOnSpeech, v.r.beforeError)
 	v.r.opened <- o
+	if v.r.wrap != nil {
+		return v.r.wrap(o), nil
+	}
 	return o, nil
 }
 
@@ -330,7 +333,7 @@ func TestTimedAnswerFixtureDistinguishesPlayedAndHeld(t *testing.T) {
 		r := newLiveRig(t, nil)
 		c := r.wake("what happened?")
 		c.DelegationCreated("work", "response")
-		r.quiet()
+		r.quietPastWork()
 		waitUntil(t, "held output", c.obs.held)
 		c.timedAnswer(t, "Held control.", voice.OutcomeHeld)
 		for _, turn := range c.obs.Saved() {
@@ -424,6 +427,8 @@ type liveRig struct {
 	beforeError  func()
 	installing   chan voice.Conversation
 	installGate  chan struct{}
+	// wrap, if set, wraps each conversation, for a check's control.
+	wrap func(*observed) voice.Conversation
 
 	mu       sync.Mutex
 	session  string
@@ -541,6 +546,10 @@ func (r *liveRig) connect() *liveConn {
 
 // quiet runs the clock past the quiet that ends an exchange.
 func (r *liveRig) quiet() { r.clock.Advance(voice.ExchangeQuietWait + 100*time.Millisecond) }
+
+// quietPastWork runs the clock past the wait that ends an exchange whose
+// voice still works after the last speech in it.
+func (r *liveRig) quietPastWork() { r.clock.Advance(voice.LoopWorkWait + 100*time.Millisecond) }
 
 func (r *liveRig) closeGate() {
 	r.mu.Lock()
@@ -843,7 +852,7 @@ func droppedOutsideTheExchange(t *testing.T, r *liveRig) string {
 	c := r.wake("what is happening?")
 	c.DelegationCreated("d1", "r1")
 	c.answer(t, "Let me check.")
-	r.quiet()
+	r.quietPastWork()
 	c.waitFor(t, "the input muted once the exchange ended", gptlivetest.SessionMute, 1)
 	waitUntil(t, "the audio held once the exchange ended", c.obs.held)
 	waitUntil(t, "the speaker to end GPT-Live's first speech", r.voiceQuiet)
@@ -1000,7 +1009,7 @@ func TestNoSessionClosesWhileWorkIsPending(t *testing.T) {
 	c.ResponseCompleted("d1")
 	c.waitFor(t, "the response continued once the call had its output", gptlivetest.ResponseCreate, 1)
 	waitWithin(t, speechEndWait, "the end of the acknowledgement", func() bool { return c.obs.count(voice.SpeechEnded) > 0 })
-	r.quiet()
+	r.quietPastWork()
 	c.waitFor(t, "the input muted", gptlivetest.SessionMute, 1)
 	r.clock.Advance(voice.LoopIdleClose + 30*time.Second)
 	c.noneOf(t, "the muted session with a delegation pending", gptlivetest.SessionClose, 100*time.Millisecond)

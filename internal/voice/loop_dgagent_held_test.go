@@ -37,7 +37,7 @@ func TestALateAnswerIsHeldAndPlaysOnGoAheadDeepgram(t *testing.T) {
 	c.call("fc_1")
 	r.tools.waitRun(t)
 	c.answer(t, "Let me check.")
-	r.quiet()
+	r.quietPastWork()
 	waitUntil(t, "audio held after exchange", c.obs.held)
 	r.tools.answer("fc_1")
 	waitUntil(t, "function result", func() bool { return slices.Contains(c.responses(), "fc_1") })
