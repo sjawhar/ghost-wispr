@@ -48,7 +48,7 @@ func (p *pauser) wait(t *testing.T, what string) uint64 {
 func (p *pauser) release() { p.released.Do(func() { close(p.resume) }) }
 
 // holdCase is what a pause test lets in while the session is held: nothing,
-// a plain hold, an act's hold, or the room's cut; and the outcome it wants.
+// a plain hold, or the room's cut; and the outcome it wants.
 type holdCase struct {
 	name string
 	do   func(t *testing.T, o *opened)
@@ -58,16 +58,14 @@ type holdCase struct {
 var holdCases = []holdCase{
 	{"control", nil, voice.OutcomeConfirmed},
 	{"plain hold", func(_ *testing.T, o *opened) { o.conv.HoldAudio(true) }, voice.OutcomeHeld},
-	{"act hold", func(_ *testing.T, o *opened) { o.conv.(voice.AudioHoldMode).HoldAudioMode(true, true) }, voice.OutcomeUnknown},
 }
 
 // TestAHoldAtEachHandoffOfTheAudioIsDecidedOnce fails if, with the player
 // held after next() took the reply's audio from the queue and before its
 // Playback begins, after the Playback begins and before the first write, or
 // between two writes of one message, a plain hold does not make the sealed
-// reply held, an act's hold does not make it unknown before the player
-// writes again, or with neither the reply is not confirmed once it played;
-// or if a decision is made twice (talkLog), or the held reply's audio plays
+// reply held, or with no hold the reply is not confirmed once it played; or
+// if a decision is made twice (talkLog), or the held reply's audio plays
 // past the hold.
 func TestAHoldAtEachHandoffOfTheAudioIsDecidedOnce(t *testing.T) {
 	const words = "The paused reply."
@@ -96,13 +94,9 @@ func TestAHoldAtEachHandoffOfTheAudioIsDecidedOnce(t *testing.T) {
 				if c.do == nil {
 					pause.release()
 				} else {
-					// A hold waits for the write the player is in; its
-					// decision does not.
+					// A hold waits for the write the player is in.
 					held := make(chan struct{})
 					go func() { c.do(t, o); close(held) }()
-					if c.want == voice.OutcomeUnknown {
-						eventually(t, "the act's hold to decide before the player writes again", func() bool { return replyOutcome(o, id) == voice.OutcomeUnknown })
-					}
 					pause.release()
 					<-held
 				}
@@ -129,8 +123,8 @@ func TestAHoldAtEachHandoffOfTheAudioIsDecidedOnce(t *testing.T) {
 // TestNothingConfirmsWhileTheDeviceWriteIsUnderWay fails if a sealed reply,
 // all of whose audio the Output holds, is decided while the device's write
 // of its first frame has not returned, though the mixer has taken it; or if
-// a hold then decides it other than a plain hold's held and an act's
-// unknown, or the control does not confirm once the write returns.
+// a plain hold then decides it other than held, or the control does not
+// confirm once the write returns.
 func TestNothingConfirmsWhileTheDeviceWriteIsUnderWay(t *testing.T) {
 	const words = "A reply the device has not taken yet."
 	for _, c := range holdCases {
@@ -192,15 +186,13 @@ func (g *silenceGate) release() { g.opened.Do(func() { close(g.open) }) }
 // every frame the device took, but within the history a Cancel's Drop can
 // give back, is confirmed before the stream writes past it; or if a Cancel
 // of the voice input then, its take-back still to come, lets it confirm: it
-// is unknown. An act's hold makes it unknown too. A plain hold cuts nothing
-// of a reply the mixer has all taken, so the control and the plain hold
-// confirm once the stream goes on.
+// is unknown. A plain hold cuts nothing of a reply the mixer has all taken,
+// so the control and the plain hold confirm once the stream goes on.
 func TestNothingConfirmsBeforeATakeBackSettles(t *testing.T) {
 	const words = "A reply the device may still give back."
 	cases := []holdCase{
 		holdCases[0],
 		{"plain hold", holdCases[1].do, voice.OutcomeConfirmed},
-		holdCases[2],
 		{"the voice input's Cancel", func(_ *testing.T, o *opened) { o.conv.(*session).out.Cancel(audio.InputVoice) }, voice.OutcomeUnknown},
 	}
 	for _, c := range cases {
@@ -245,10 +237,10 @@ func TestNothingConfirmsBeforeATakeBackSettles(t *testing.T) {
 
 // TestADelayedSettleWatchAfterNewerActivityKeepsTheConfirmation fails if a
 // reply whose audio has all settled, but whose settle watch is held after it
-// woke and before it decides, is made unknown by an act's hold, the room's
-// cut or a plain hold that comes meanwhile: each reads the Output's own
-// account first and confirms it, and the watch, when it goes on, decides
-// nothing twice. While the watch is held, the reply is undecided.
+// woke and before it decides, is made unknown by the room's cut or a plain
+// hold that comes meanwhile: each reads the Output's own account first and
+// confirms it, and the watch, when it goes on, decides nothing twice. While
+// the watch is held, the reply is undecided.
 func TestADelayedSettleWatchAfterNewerActivityKeepsTheConfirmation(t *testing.T) {
 	const words = "A reply that played whole."
 	for _, c := range []struct {
@@ -256,7 +248,6 @@ func TestADelayedSettleWatchAfterNewerActivityKeepsTheConfirmation(t *testing.T)
 		do   func(t *testing.T, o *opened)
 	}{
 		{"control", nil},
-		{"act hold", func(_ *testing.T, o *opened) { o.conv.(voice.AudioHoldMode).HoldAudioMode(true, true) }},
 		{"room cut", func(t *testing.T, o *opened) { o.conn.UserStartedSpeaking(); wireBarrier(t, o) }},
 		{"plain hold", func(_ *testing.T, o *opened) { o.conv.HoldAudio(true) }},
 	} {

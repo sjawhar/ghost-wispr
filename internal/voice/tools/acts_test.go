@@ -110,63 +110,21 @@ func (actRecords) People(_ context.Context, query string) ([]dispatch.Person, er
 	return []dispatch.Person{}, nil
 }
 
-func heldAct(t *testing.T, s *Set, kind, args string, exchange int) Act {
+// runAct runs the write or undo kind asks for and wants it made.
+func runAct(t *testing.T, s *Set, kind, args string, exchange int) Result {
 	t.Helper()
 	result := s.Run(context.Background(), Call{ID: fmt.Sprintf("call-%d", exchange), Name: kind, Args: json.RawMessage(args), SessionID: "meeting-1", Exchange: exchange, At: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), Heard: "Ben asks Wispr"})
-	if result.Status != StatusHeld {
+	if result.Status != StatusOK {
 		t.Fatalf("%s: %+v", kind, result)
 	}
-	a, ok := s.dequeueAct()
-	if !ok {
-		t.Fatal("missing queued act")
-	}
-	return a
-}
-
-//nolint:gocritic // The test helper accepts acts returned by value.
-func performAct(t *testing.T, s *Set, store *actStore, a Act) dispatch.Created {
-	t.Helper()
-	created, err := s.executeAct(context.Background(), &a)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Status: "ok", Link: created.Link}); err != nil {
-		t.Fatal(err)
-	}
-	return created
-}
-
-func TestTheReadBackNeverHoldsTheContent(t *testing.T) {
-	containsBody := func(sentence string) bool { return strings.Contains(sentence, "secret-marker") }
-	if !containsBody("I will write secret-marker. Say cancel to stop.") || containsBody("I will write on TEST-1. Say cancel to stop.") {
-		t.Fatal("body-leak control is blind")
-	}
-	for _, a := range []Act{{Kind: "file_issue", Target: "TEST", Body: "secret-marker"}, {Kind: "comment", Target: "TEST-1", Body: "secret-marker"}, {Kind: "ask_person", Target: "TEST-1", For: "Ben", Body: "secret-marker"}, {Kind: "put_notes", Target: "TEST-1", Body: "secret-marker"}, {Kind: "undo", Target: "a1", Body: "secret-marker"}} {
-		sentence := ReadBack(&a)
-		if containsBody(sentence) || !strings.HasSuffix(sentence, "Say cancel to stop.") {
-			t.Fatalf("read-back: %q", sentence)
-		}
-		if !strings.Contains(sentence, a.Target) {
-			t.Fatalf("missing target: %q", sentence)
-		}
-	}
-	if got := ReadBack(&Act{Kind: "put_notes", Target: "LINUX-1622"}); got != "I will put the notes of this meeting on LINUX-1622. Say cancel to stop." {
-		t.Fatal(got)
-	}
-	if got := ReadBack(&Act{Kind: "ask_person", Target: "LINUX-1622", For: "ben@example.test"}); got != "I will open an ask for ben@example.test on LINUX-1622. Say cancel to stop." {
-		t.Fatal(got)
-	}
+	return result
 }
 
 func TestAWriteUnderARefusingParentHasNoParentAndNamesIt(t *testing.T) {
 	w := &actWriter{refuseParent: true}
 	store := &actStore{}
 	s := New(&Config{Writer: w, Store: store})
-	a := heldAct(t, s, "file_issue", `{"project":"TEST","title":"work","body":"details","parent":"TEST-2","requester":"Ben"}`, 1)
-	if len(w.issues) != 0 {
-		t.Fatal("wrote before hold")
-	}
-	performAct(t, s, store, a)
+	runAct(t, s, "file_issue", `{"project":"TEST","title":"work","body":"details","parent":"TEST-2","requester":"Ben"}`, 1)
 	if len(w.issues) != 2 || w.issues[0].Parent != "TEST-2" || w.issues[1].Parent != "" || !strings.Contains(w.issues[1].Body, "TEST-2") {
 		t.Fatalf("issues: %+v", w.issues)
 	}
@@ -182,7 +140,7 @@ func TestEachWrittenTextEndsWithTheRequestLine(t *testing.T) {
 		return "notes summary", nil
 	}})
 	for i, tc := range []struct{ name, args string }{{"file_issue", `{"project":"TEST","title":"title","body":"issue","requester":"Ben"}`}, {"comment", `{"issue":"TEST-1","body":"comment","requester":"Ben"}`}, {"ask_person", `{"issue":"TEST-1","person":"ada@example.test","question":"question","requester":"Ben"}`}, {"put_notes", `{"issue":"TEST-1","requester":"Ben"}`}} {
-		performAct(t, s, store, heldAct(t, s, tc.name, tc.args, i+1))
+		runAct(t, s, tc.name, tc.args, i+1)
 	}
 	if len(w.issues) != 1 || len(w.comments) != 2 || len(w.asks) != 1 {
 		t.Fatalf("writes: %d issues, %d comments, %d asks; want 1, 2, 1", len(w.issues), len(w.comments), len(w.asks))
@@ -253,14 +211,14 @@ func TestUndoTakesBackEachKind(t *testing.T) {
 		{"put_notes", `{"issue":"TEST-1"}`},
 		{"ask_person", `{"issue":"TEST-1","person":"ben@example.test","question":"question"}`},
 	} {
-		performAct(t, set, store, heldAct(t, set, tc.name, tc.args, i))
+		runAct(t, set, tc.name, tc.args, i)
 	}
 	if sent := set.Run(context.Background(), agentCall("tell_agent", "worker", "hello", 10)); sent.Status != StatusOK {
 		t.Fatal(sent)
 	}
 	currentActor = "second-pi-session"
 	for i := 1; i <= 5; i++ {
-		performAct(t, set, store, heldAct(t, set, "undo", fmt.Sprintf(`{"act":"a%d"}`, i), 20+i))
+		runAct(t, set, "undo", fmt.Sprintf(`{"act":"a%d"}`, i), 20+i)
 	}
 	want := "[POST /api/v1/issues POST /api/v1/issues/TEST-1/comments POST /api/v1/issues/TEST-1/comments POST /api/v1/issues/TEST-1/asks POST /api/v1/issues/TEST-9/messages POST /api/v1/issues/TEST-9/status-change DELETE /api/v1/comments/comment-1 DELETE /api/v1/comments/comment-1 POST /api/v1/asks/ask-1/resolve]"
 	if fmt.Sprint(requests) != want || reason != "filed in error by Wispr, undone in the room" || actor != "second-pi-session" {
@@ -347,8 +305,7 @@ func TestAskPersonUsesTheRequestedEmailWithoutHandOn(t *testing.T) {
 	client.SetActorSource(func() string { return "pi-session" })
 	store := &actStore{}
 	set := New(&Config{Records: actRecords{}, Writer: client, Store: store})
-	a := heldAct(t, set, "ask_person", `{"issue":"TEST-1","person":"ben@example.test","question":"Can you check?"}`, 1)
-	performAct(t, set, store, a)
+	runAct(t, set, "ask_person", `{"issue":"TEST-1","person":"ben@example.test","question":"Can you check?"}`, 1)
 	if fmt.Sprint(paths) != "[POST /api/v1/issues/TEST-1/asks]" || !strings.HasPrefix(question, "ben@example.test: Can you check?") {
 		t.Fatalf("paths %v question %q", paths, question)
 	}
@@ -387,7 +344,7 @@ func TestNoFunctionWritesStatusLabelAssigneeClaimDocumentApprovalOrAnswer(t *tes
 		{"ask_person", `{"issue":"TEST-1","person":"ben@example.test","question":"question"}`},
 		{"put_notes", `{"issue":"TEST-1"}`},
 	} {
-		performAct(t, set, store, heldAct(t, set, tc.name, tc.args, i+1))
+		runAct(t, set, tc.name, tc.args, i+1)
 	}
 	if len(paths) != 4 {
 		t.Fatalf("requests %v", paths)
@@ -401,30 +358,26 @@ func TestUndoWithoutWriterWithdrawsMessage(t *testing.T) {
 	if result := set.Run(context.Background(), agentCall("tell_agent", "worker", "hello", 1)); result.Status != StatusOK {
 		t.Fatal(result)
 	}
-	performAct(t, set, store, heldAct(t, set, "undo", `{"act":"a1"}`, 2))
+	runAct(t, set, "undo", `{"act":"a1"}`, 2)
 	if len(agents.sends) != 2 || agents.sends[1].Message != "Withdrawn: ignore my message event-1" {
 		t.Fatalf("sends %+v", agents.sends)
 	}
 }
 
-func TestWriteIsRecordedAndQueuedBeforeItReturns(t *testing.T) {
+func TestAWriteIsMadeAndRecordedBeforeItReturns(t *testing.T) {
 	store := &actStore{}
 	writer := &actWriter{}
 	set := New(&Config{Writer: writer, Store: store})
 	result := set.Run(context.Background(), Call{ID: "call-1", Name: "comment", Args: json.RawMessage(`{"issue":"TEST-1","body":"secret"}`), SessionID: "meeting-1", Exchange: 4})
-	var output struct{ Status, Act, Note string }
+	var output struct{ Act, Key, Link string }
 	if err := json.Unmarshal([]byte(result.Output), &output); err != nil {
 		t.Fatal(err)
 	}
-	if result.Status != StatusHeld || output.Status != "held for 10 s" || output.Act != "a1" || output.Note != "Wispr reads this write back to the room and says its key itself. Do not read it back or say a key." {
+	if result.Status != StatusOK || output.Act != "a1" || output.Key != "TEST-1" || output.Link != "dispatch://TEST-1/comment/comment-1" {
 		t.Fatalf("result %+v output %+v", result, output)
 	}
-	if len(store.rows) != 1 || store.rows[0].Act != "a1" || store.rows[0].Status != "held" || !strings.HasPrefix(store.rows[0].Text, "secret\n\nwritten by Ghost Wispr") || len(writer.comments) != 0 {
+	if len(store.rows) != 1 || store.rows[0].Act != "a1" || store.rows[0].Exchange != 4 || store.rows[0].Status != "ok" || store.rows[0].Link != output.Link || !strings.HasPrefix(store.rows[0].Text, "secret\n\nwritten by Ghost Wispr") || len(writer.comments) != 1 {
 		t.Fatalf("rows %+v writes %+v", store.rows, writer.comments)
-	}
-	act, ok := set.dequeueAct()
-	if !ok || act.ID != "a1" || act.CallID != "call-1" || act.SessionID != "meeting-1" || act.Exchange != 4 || act.Body != "secret" {
-		t.Fatalf("act %+v present %t", act, ok)
 	}
 }
 
@@ -435,7 +388,7 @@ func TestUndoRoleMessagePublishesNoticeToSameRole(t *testing.T) {
 	if got := set.Run(context.Background(), agentCall("tell_agent", "role:builder", "hello", 1)); got.Status != StatusOK {
 		t.Fatal(got)
 	}
-	performAct(t, set, store, heldAct(t, set, "undo", `{"act":"a1"}`, 2))
+	runAct(t, set, "undo", `{"act":"a1"}`, 2)
 	if len(agents.publishes) != 2 || agents.publishes[1].Role != "builder" || agents.publishes[1].Message != "Withdrawn: ignore my message role-event-1" || agents.publishes[1].Reply != envoy.ReplyNone {
 		t.Fatalf("publishes %+v", agents.publishes)
 	}
@@ -450,7 +403,7 @@ func TestAskPersonResultNamesWhoReceivesTheAsk(t *testing.T) {
 	if err := json.Unmarshal([]byte(got.Output), &result); err != nil {
 		t.Fatal(err)
 	}
-	if got.Status != StatusHeld || result.WaitsOn != "ben@example.test" {
+	if got.Status != StatusOK || result.WaitsOn != "ben@example.test" {
 		t.Fatal(got)
 	}
 }
@@ -483,16 +436,11 @@ func TestTheRecordKeepsTheTextActuallySent(t *testing.T) {
 	w := &actWriter{refuseParent: true}
 	store := &actStore{}
 	s := New(&Config{Writer: w, Store: store, Summarize: func(context.Context, string, string) (string, error) { return "actual meeting notes", nil }})
-	issue := heldAct(t, s, "file_issue", `{"project":"TEST","title":"release","body":"issue body","parent":"TEST-2"}`, 1)
-	if !strings.Contains(store.rows[0].Text, "issue body") {
-		t.Fatalf("held row %+v", store.rows[0])
-	}
-	performAct(t, s, store, issue)
+	runAct(t, s, "file_issue", `{"project":"TEST","title":"release","body":"issue body","parent":"TEST-2"}`, 1)
 	if store.rows[0].Text != w.issues[1].Body || !strings.Contains(store.rows[0].Text, "Requested parent: TEST-2") {
 		t.Fatalf("fallback row %+v, sent %+v", store.rows[0], w.issues[1])
 	}
-	notes := heldAct(t, s, "put_notes", `{"issue":"TEST-1"}`, 2)
-	performAct(t, s, store, notes)
+	runAct(t, s, "put_notes", `{"issue":"TEST-1"}`, 2)
 	if store.rows[1].Text != w.comments[0] || !strings.Contains(store.rows[1].Text, "actual meeting notes") {
 		t.Fatalf("notes row %+v, sent %q", store.rows[1], w.comments[0])
 	}
@@ -504,7 +452,7 @@ func (*failingActStore) AddVoiceItem(storage.VoiceItem) (int64, bool, error) {
 	return 0, false, errors.New("storage unavailable")
 }
 
-func TestUnrecordableWriteNeverEntersTheQueue(t *testing.T) {
+func TestAnUnrecordableWriteIsNeverSent(t *testing.T) {
 	store := &failingActStore{}
 	writer := &actWriter{}
 	set := New(&Config{Store: store, Writer: writer})
@@ -513,8 +461,8 @@ func TestUnrecordableWriteNeverEntersTheQueue(t *testing.T) {
 	if result.Status != StatusError {
 		t.Fatalf("write without a record: %+v", result)
 	}
-	if _, ok := set.dequeueAct(); ok || len(writer.comments) != 0 {
-		t.Fatal("an unrecorded write was queued or sent")
+	if len(writer.comments) != 0 {
+		t.Fatal("an unrecorded write was sent")
 	}
 }
 
@@ -524,7 +472,7 @@ func TestWriteArgumentsKeepWhitespaceAndDuplicateKeys(t *testing.T) {
 	const args = ` { "issue": "TEST-1", "body": "value", "extra": 1, "extra": 2 } `
 	result := set.Run(context.Background(), Call{ID: "one", Name: "comment",
 		Args: json.RawMessage(args), SessionID: "meeting-1"})
-	if result.Status != StatusHeld || len(store.rows) != 1 || store.rows[0].Arguments == nil || *store.rows[0].Arguments != args {
+	if result.Status != StatusOK || len(store.rows) != 1 || store.rows[0].Arguments == nil || *store.rows[0].Arguments != args {
 		t.Fatalf("result %+v, rows %+v", result, store.rows)
 	}
 }

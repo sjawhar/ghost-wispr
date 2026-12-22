@@ -7,7 +7,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
@@ -73,8 +72,8 @@ func TestARejectedAskKeepsNoBackendTextInItsReason(t *testing.T) {
 	}
 }
 
-// TestARefusedWriteKeepsNoBackendTextInItsReason: Dispatch refuses a held
-// comment after its window with 403 and a code. The row keeps a fixed
+// TestARefusedWriteKeepsNoBackendTextInItsReason: Dispatch refuses a
+// comment with 403 and a code. The row keeps a fixed
 // description with the HTTP status, and the code only when it is a machine
 // code. The voice is still told the code.
 func TestARefusedWriteKeepsNoBackendTextInItsReason(t *testing.T) {
@@ -85,13 +84,9 @@ func TestARefusedWriteKeepsNoBackendTextInItsReason(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRunnerRig(t)
 			r.set.actConfig.Writer = echoingDispatch(t, http.StatusForbidden, tc.code)
-			r.enqueue(t, "one")
-			end, window := r.readback(t)
-			window <- end.Add(10 * time.Second)
-			r.finishSentence(t, "I could not write that")
-			receive(t, r.sounds)
-			if got := receive(t, r.told); !strings.HasPrefix(got, "Dispatch refused the write: ") || (tc.code != "" && !strings.Contains(got, tc.code)) {
-				t.Fatalf("told %q", got)
+			got := r.comment(context.Background(), "one")
+			if got.Status != StatusError || !strings.Contains(got.Output, "Dispatch refused the write: ") || (tc.code != "" && !strings.Contains(got.Output, tc.code)) {
+				t.Fatalf("told %+v", got)
 			}
 			rows, _ := r.store.VoiceItems("meeting")
 			if len(rows) != 1 || rows[0].Status != string(StatusError) {
@@ -125,7 +120,7 @@ func redirectingEnvoy(t *testing.T, location string) *envoy.Session {
 }
 
 // TestAFailedWithdrawalKeepsNoTransportTextInItsReason is Sol's second-round
-// probe on the runner's path: undo a2 of message a1 sends its withdrawal, and
+// probe on an undo's path: undo a2 of message a1 sends its withdrawal, and
 // Envoy answers a redirect whose Location header does not parse, so the HTTP
 // client's error quotes that header. The row keeps only that the Envoy send
 // failed; the control, a 403 with code NOT_ALLOWED, keeps its status and
@@ -140,15 +135,8 @@ func TestAFailedWithdrawalKeepsNoTransportTextInItsReason(t *testing.T) {
 			r.set.actConfig.Agents = redirectingEnvoy(t, tc.location)
 			r.store.rows = append(r.store.rows, storage.VoiceItem{ID: 1, SessionID: "meeting", Exchange: 1, Kind: "message", Name: "tell_agent", Act: "a1", Status: "ok", Target: "worker", EventID: "event-1", Text: "check the build"})
 			r.set.actNumbers["meeting"] = 1
-			if got := r.undo("undo"); got.Status != StatusHeld {
-				t.Fatalf("undo a1: %+v", got)
-			}
-			end, window := r.readback(t)
-			window <- end.Add(10 * time.Second)
-			r.finishSentence(t, "I could not write that")
-			receive(t, r.sounds)
-			if got := receive(t, r.told); !strings.Contains(got, "private-backend-detail") {
-				t.Fatalf("control: the voice was not told the error as it came: %q", got)
+			if got := r.undo(context.Background(), "undo"); got.Status != StatusError || !strings.Contains(got.Output, "private-backend-detail") {
+				t.Fatalf("control: the voice was not told the error as it came: %+v", got)
 			}
 			row := r.row(t, "a2")
 			if row.Status != string(StatusError) || strings.Contains(row.Reason, "private-backend-detail") || row.Reason != tc.want {

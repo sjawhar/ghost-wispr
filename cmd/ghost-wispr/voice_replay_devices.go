@@ -28,8 +28,7 @@ func samplesDuration(n, rate int) time.Duration {
 // each frame in the time a device takes to play it, so the speaker output
 // reports real speech starts and ends. A frame has played once its write
 // returns: the device holds nothing (Delay), so the output times each
-// speech's audible end, which the read-back sentence waits for, as on the
-// unit's device.
+// speech's audible end as on the unit's device.
 type pacedSilence struct{ rate int }
 
 func (p pacedSilence) Write(frame []int16) error {

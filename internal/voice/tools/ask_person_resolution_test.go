@@ -69,20 +69,13 @@ func TestAskPersonResolvesTheRecipientBeforeTheReadBack(t *testing.T) {
 						t.Errorf("refusal %q omits candidate %q", result.Output, candidate)
 					}
 				}
-				if len(posted) != 0 || len(set.acts) != 0 {
-					t.Fatalf("refused recipient queued or wrote: acts=%+v posts=%+v", set.acts, posted)
+				if len(posted) != 0 {
+					t.Fatalf("refused recipient wrote: posts=%+v", posted)
 				}
 				return
 			}
-			if result.Status != StatusHeld || len(posted) != 0 {
-				t.Fatalf("before read-back: result=%+v posts=%+v", result, posted)
-			}
-			act, ok := set.dequeueAct()
-			if !ok || act.For != tc.want || !strings.Contains(ReadBack(&act), tc.want) {
-				t.Fatalf("read-back recipient: %+v, queued=%t", act, ok)
-			}
-			if _, err := set.executeAct(context.Background(), &act); err != nil {
-				t.Fatal(err)
+			if result.Status != StatusOK || !strings.Contains(result.Output, tc.want) {
+				t.Fatalf("result %+v: want ok, waiting on %q", result, tc.want)
 			}
 			if len(posted) != 1 || posted[0]["asked_of"] != tc.want {
 				t.Fatalf("wire recipient: %+v, want %q", posted, tc.want)
@@ -139,7 +132,7 @@ func TestAskPersonLookupCanBeCancelledWithoutBlockingOtherActs(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("the cancelled lookup did not return")
 	}
-	if len(writer.asks) != 0 || len(set.acts) != 0 {
-		t.Fatalf("cancelled lookup queued or wrote an ask: %+v", writer.asks)
+	if len(writer.asks) != 0 {
+		t.Fatalf("cancelled lookup wrote an ask: %+v", writer.asks)
 	}
 }

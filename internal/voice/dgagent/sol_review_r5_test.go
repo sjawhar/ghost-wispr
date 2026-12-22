@@ -48,10 +48,10 @@ func pausePair(t *testing.T, s *session) (cutting, settled *pauser) {
 // TestReviewR5CancelAttribution fails if a plain hold, held after it judged
 // its speeches and before its own Cancel, is credited with a loss another
 // end caused there: an outside Cancel of the voice input, the Output's
-// Close, the session's Close, or an act's hold must leave the reply unknown.
-// The plain-only control and a release in that window leave it held.
+// Close or the session's Close must leave the reply unknown. The plain-only
+// control and a release in that window leave it held.
 func TestReviewR5CancelAttribution(t *testing.T) {
-	for _, action := range []string{"plain_control", "external_cancel", "output_close", "session_close", "escalate", "release"} {
+	for _, action := range []string{"plain_control", "external_cancel", "output_close", "session_close", "release"} {
 		t.Run(action, func(t *testing.T) {
 			o, d := openSampleOutput(t, true)
 			l := newTalkLog(t, o)
@@ -81,11 +81,8 @@ func TestReviewR5CancelAttribution(t *testing.T) {
 			case "session_close":
 				_ = o.conv.Close()
 				want = voice.OutcomeUnknown
-			case "escalate":
-				s.HoldAudioMode(true, true)
-				want = voice.OutcomeUnknown
 			case "release":
-				s.HoldAudioMode(false, false)
+				s.HoldAudio(false)
 			}
 			cutting.release()
 			select {

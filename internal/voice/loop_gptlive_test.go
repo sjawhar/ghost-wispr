@@ -104,20 +104,6 @@ func (o *observed) HoldAudio(hold bool) {
 	o.Conversation.HoldAudio(hold)
 }
 
-func (o *observed) HoldAudioMode(hold, discard bool) {
-	o.mu.Lock()
-	o.holds = append(o.holds, hold)
-	o.mu.Unlock()
-	if hold && o.ignoreHold {
-		return
-	}
-	if mode, ok := o.Conversation.(voice.AudioHoldMode); ok {
-		mode.HoldAudioMode(hold, discard)
-	} else {
-		o.Conversation.HoldAudio(hold)
-	}
-}
-
 // count is how many events of kind the loop has handled.
 func (o *observed) count(kind voice.TalkEventKind) int {
 	o.mu.Lock()
@@ -399,11 +385,8 @@ func (f *liveTools) Run(ctx context.Context, c tools.Call) tools.Result {
 	return tools.Result{Output: `{"status":"in review"}`, Status: tools.StatusOK}
 }
 
-func (*liveTools) Heard(string, time.Time)    {}
-func (*liveTools) Busy() bool                 { return false }
-func (*liveTools) Sending() bool              { return false }
-func (*liveTools) SetActHooks(tools.ActHooks) {}
-func (*liveTools) Cancel(string)              {}
+func (*liveTools) Sending() bool { return false }
+func (*liveTools) Cancel(string) {}
 
 func (f *liveTools) waitRun(t *testing.T) tools.Call {
 	t.Helper()

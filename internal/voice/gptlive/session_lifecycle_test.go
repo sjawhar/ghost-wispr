@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -406,104 +404,10 @@ func TestBoundedUnstartedSpeechReportsProvisionalFragments(t *testing.T) {
 	}
 }
 
-func TestActHoldRecordsUnstartedBoundedSpeechAsUnknown(t *testing.T) {
-	output, entered, release := gatedLifecycleOutput(t)
-	s, conn := openLifecycleSession(t, output, nil)
-	log := logEvents(s)
-	conn.DelegationCreated("work", "response")
-	conn.OutputTranscriptAt("Unplayed acknowledgement.", 0, 100, "ack")
-	conn.OutputAudio([]int16{1000, 1000})
-	select {
-	case <-entered:
-	case <-time.After(time.Second):
-		t.Fatal("output did not reach its gate")
-	}
-	conn.ResponseCompleted("work")
-	conn.OutputTranscriptAt("Unplayed answer.", 100, 200, "answer")
-	log.barrier(t, conn, "before act hold")
-	s.HoldAudioMode(true, true)
-	if err := s.Close(); err != nil {
-		t.Fatal(err)
-	}
-	release()
-	events := log.wait(t, "closed event", 3*time.Second, func(events []timedEvent) bool {
-		return len(ofKind(events, voice.Closed)) != 0
-	})
-	if got := recordedOutcomes(events); got["ack"] != 3 || got["answer"] != 3 || len(ofKind(events, voice.Said)) != 2 {
-		t.Fatalf("act-held provisional text: outcomes=%v events=%+v", got, events)
-	}
-	for _, turn := range s.Saved() {
-		if strings.Contains(turn.Text, "Unplayed") {
-			t.Fatalf("unplayed text entered saved history: %+v", turn)
-		}
-	}
-}
-
-type secondVoiceFrameGate struct {
-	mu      sync.Mutex
-	writes  int
-	entered chan struct{}
-	release chan struct{}
-}
-
-func (g *secondVoiceFrameGate) Write(samples []int16) error {
-	if !slices.ContainsFunc(samples, func(sample int16) bool { return sample != 0 }) {
-		return nil
-	}
-	g.mu.Lock()
-	g.writes++
-	block := g.writes == 2
-	if block {
-		close(g.entered)
-	}
-	g.mu.Unlock()
-	if block {
-		<-g.release
-	}
-	return nil
-}
-
-func (*secondVoiceFrameGate) Close() error       { return nil }
-func (*secondVoiceFrameGate) Drop() (int, error) { return 0, nil }
-
-func TestActHoldMarksInterruptedSpeechUnknownAndForgetsItsHistory(t *testing.T) {
-	gate := &secondVoiceFrameGate{entered: make(chan struct{}), release: make(chan struct{})}
-	release := sync.OnceFunc(func() { close(gate.release) })
-	output := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
-		return gate, 24000, nil
-	}})
-	t.Cleanup(func() { release(); _ = output.Close() })
-	s, conn := openLifecycleSession(t, output, nil)
-	log := logEvents(s)
-	conn.OutputTranscriptAt("A sentence that will be interrupted.", 0, 100, "cut")
-	conn.OutputAudio(toneDelta(SampleRate, 3000))
-	select {
-	case <-gate.entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the second played frame did not reach the gate")
-	}
-	log.barrier(t, conn, "before act hold")
-	s.HoldAudioMode(true, true)
-	release()
-	conn.OutputAudio(toneDelta(1200*SampleRate/1000, 3000))
-	log.barrier(t, conn, "after act hold")
-	events := log.wait(t, "interrupted fragment outcome", 5*time.Second, func(events []timedEvent) bool {
-		return recordedOutcomes(events)["cut"] != 0
-	})
-	if got := recordedOutcomes(events)["cut"]; got != 3 || len(ofKind(events, voice.Said)) != 1 {
-		t.Fatalf("interrupted fragment outcome=%d events=%+v", got, events)
-	}
-	for _, turn := range s.Saved() {
-		if strings.Contains(turn.Text, "interrupted") {
-			t.Fatalf("interrupted text entered saved history: %+v", turn)
-		}
-	}
-}
-
 func TestUnstartedSpeechRetainsAttributionOnPlaybackFailure(t *testing.T) {
 	for _, samples := range []int{2, SampleRate * 3} {
-		for _, previousAct := range []bool{false, true} {
-			t.Run(fmt.Sprintf("samples=%d/previous-act=%t", samples, previousAct), func(t *testing.T) {
+		for _, previousHold := range []bool{false, true} {
+			t.Run(fmt.Sprintf("samples=%d/previous-hold=%t", samples, previousHold), func(t *testing.T) {
 				entered, gate := make(chan struct{}), make(chan struct{})
 				release := sync.OnceFunc(func() { close(gate) })
 				output := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
@@ -514,9 +418,9 @@ func TestUnstartedSpeechRetainsAttributionOnPlaybackFailure(t *testing.T) {
 				t.Cleanup(func() { release(); _ = output.Close() })
 				s, conn := openLifecycleSession(t, output, nil)
 				log := logEvents(s)
-				if previousAct {
-					s.HoldAudioMode(true, true)
-					s.HoldAudioMode(false, false)
+				if previousHold {
+					s.HoldAudio(true)
+					s.HoldAudio(false)
 				}
 				conn.OutputTranscriptAt("Queued text.", 0, 100, "queued")
 				pcm := make([]int16, samples)
@@ -555,14 +459,14 @@ func TestUnstartedSpeechRetainsAttributionOnPlaybackFailure(t *testing.T) {
 }
 
 func TestUnstartedSpeechRetainsAttributionOnClose(t *testing.T) {
-	for _, previousAct := range []bool{false, true} {
-		t.Run(fmt.Sprintf("previous-act=%t", previousAct), func(t *testing.T) {
+	for _, previousHold := range []bool{false, true} {
+		t.Run(fmt.Sprintf("previous-hold=%t", previousHold), func(t *testing.T) {
 			output, entered, release := gatedLifecycleOutput(t)
 			s, conn := openLifecycleSession(t, output, nil)
 			log := logEvents(s)
-			if previousAct {
-				s.HoldAudioMode(true, true)
-				s.HoldAudioMode(false, false)
+			if previousHold {
+				s.HoldAudio(true)
+				s.HoldAudio(false)
 			}
 			conn.OutputTranscriptAt("Queued text.", 0, 100, "queued")
 			conn.OutputAudio([]int16{1000, 1000})

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/mail"
 	"strings"
@@ -17,7 +18,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
-// Act is a write waiting for the room's cancellation window.
+// Act is a Dispatch write or undo the room asked for.
 type Act struct {
 	ID, CallID, Kind, Target, For, Body, SessionID string
 	Exchange                                       int
@@ -38,9 +39,9 @@ type actArgs struct {
 	Requester string `json:"requester"`
 }
 
-// WriteControlGuidance describes the room's control over a requested write,
-// and what the voice says when it is refused.
-const WriteControlGuidance = "Ghost Wispr gives a one-sentence read-back and 10 seconds to cancel before writing. Ask only for missing or ambiguous required information. Do not say that a write or undo is under way: the read-back says so. If a write or undo is refused or fails, tell the room in one sentence that it was not done, and why."
+// WriteControlGuidance says what the voice asks before a requested write, and
+// what it says when the write is refused.
+const WriteControlGuidance = "Ask only for missing or ambiguous required information. If a write or undo is refused or fails, tell the room in one sentence that it was not done, and why."
 
 // WriteGuidance tells the backend how to start a requested write.
 const WriteGuidance = "When a requested Dispatch write or undo has all required information, call the write function without asking for confirmation; do not repeat the content. " + WriteControlGuidance
@@ -55,15 +56,15 @@ func registerActHandlers(s *Set, cfg *Config) {
 		}
 		for _, d := range definitions {
 			d := d
-			s.handlers[d.name] = handler{function: Function{Name: d.name, Description: d.description + " " + WriteGuidance, Parameters: json.RawMessage(`{"type":"object","properties":{` + d.properties + `},"required":[` + d.required + `],"additionalProperties":false}`), Writes: true}, run: func(ctx context.Context, c *Call) Result { return s.holdAct(ctx, c) }}
+			s.handlers[d.name] = handler{function: Function{Name: d.name, Description: d.description + " " + WriteGuidance, Parameters: json.RawMessage(`{"type":"object","properties":{` + d.properties + `},"required":[` + d.required + `],"additionalProperties":false}`), Writes: true}, run: s.runAct}
 		}
 	}
 	if cfg.Writer != nil || cfg.Agents != nil {
-		s.handlers["undo"] = handler{function: Function{Name: "undo", Description: "Take back an act from this recorder session. " + WriteGuidance, Parameters: json.RawMessage(`{"type":"object","properties":{"act":{"type":"string"}},"required":["act"],"additionalProperties":false}`), Writes: true}, run: func(ctx context.Context, c *Call) Result { return s.holdAct(ctx, c) }}
+		s.handlers["undo"] = handler{function: Function{Name: "undo", Description: "Take back an act from this recorder session. " + WriteGuidance, Parameters: json.RawMessage(`{"type":"object","properties":{"act":{"type":"string"}},"required":["act"],"additionalProperties":false}`), Writes: true}, run: s.runAct}
 	}
 }
 
-// resolveAskPerson reads the directory before a write is admitted or read back.
+// resolveAskPerson reads the directory before a write is admitted.
 func (s *Set) resolveAskPerson(ctx context.Context, c *Call) (string, Result) {
 	var args actArgs
 	if decodeArgs(c, &args) != nil || c.SessionID == "" {
@@ -118,19 +119,22 @@ func (s *Set) resolveAskPerson(ctx context.Context, c *Call) (string, Result) {
 	return matches[0].Email, Result{Status: StatusOK}
 }
 
-func (s *Set) holdAct(ctx context.Context, c *Call) Result {
+// admitAct checks the write or undo c asks for and records it, held while
+// it runs. ok is false, with the refusal, when it is not admitted. s.mu is
+// held.
+func (s *Set) admitAct(ctx context.Context, c *Call) (a Act, refusal Result, ok bool) {
 	var args actArgs
 	if decodeArgs(c, &args) != nil || c.SessionID == "" {
-		return refusedResult("A recorder session and valid arguments are required.")
+		return Act{}, refusedResult("A recorder session and valid arguments are required."), false
 	}
-	a := Act{ID: c.act, CallID: c.ID, Kind: c.Name, SessionID: c.SessionID, Exchange: c.Exchange, Body: strings.TrimSpace(args.Body), For: strings.TrimSpace(args.Person), Project: strings.TrimSpace(args.Project), Title: strings.TrimSpace(args.Title), Parent: strings.TrimSpace(args.Parent), Requester: strings.TrimSpace(args.Requester), At: c.At}
+	a = Act{ID: c.act, CallID: c.ID, Kind: c.Name, SessionID: c.SessionID, Exchange: c.Exchange, Body: strings.TrimSpace(args.Body), For: strings.TrimSpace(args.Person), Project: strings.TrimSpace(args.Project), Title: strings.TrimSpace(args.Title), Parent: strings.TrimSpace(args.Parent), Requester: strings.TrimSpace(args.Requester), At: c.At}
 	if a.At.IsZero() {
 		a.At = s.clock()
 	}
 	switch a.Kind {
 	case "file_issue":
 		if a.Project == "" || a.Title == "" || a.Body == "" {
-			return refusedResult("A project key, title and body are required.")
+			return Act{}, refusedResult("A project key, title and body are required."), false
 		}
 		var keys []string
 		if s.actConfig.ProjectKeys != nil {
@@ -140,15 +144,15 @@ func (s *Set) holdAct(ctx context.Context, c *Call) Result {
 		if len(keys) == 0 {
 			project = args.Project
 		}
-		key, ok := projectKey(project, keys)
-		if !ok {
-			return refusedResult("The project does not match exactly one current project key. Ask the room which project key they mean.")
+		key, found := projectKey(project, keys)
+		if !found {
+			return Act{}, refusedResult("The project does not match exactly one current project key. Ask the room which project key they mean."), false
 		}
 		a.Project, a.Target = key, key
 	case "comment":
 		a.Target = strings.TrimSpace(args.Issue)
 		if a.Target == "" || a.Body == "" {
-			return refusedResult("An issue and body are required.")
+			return Act{}, refusedResult("An issue and body are required."), false
 		}
 	case "ask_person":
 		a.Target = strings.TrimSpace(args.Issue)
@@ -157,26 +161,26 @@ func (s *Set) holdAct(ctx context.Context, c *Call) Result {
 	case "put_notes":
 		a.Target = strings.TrimSpace(args.Issue)
 		if a.Target == "" {
-			return refusedResult("An issue is required.")
+			return Act{}, refusedResult("An issue is required."), false
 		}
 		if s.actConfig.Summarize == nil {
-			return errorResult(errors.New("the meeting summarizer is unavailable"))
+			return Act{}, errorResult(errors.New("the meeting summarizer is unavailable")), false
 		}
 	case "undo":
 		a.Target = strings.TrimSpace(args.Act)
 		if _, err := s.undoTarget(a.SessionID, a.Target, s.liveActsLocked(a.SessionID, a.ID)); err != nil {
-			var refusal *undoRefusal
-			if errors.As(err, &refusal) {
-				return refusal.result()
+			var refused *undoRefusal
+			if errors.As(err, &refused) {
+				return Act{}, refused.result(), false
 			}
-			return refusedResult(err.Error())
+			return Act{}, refusedResult(err.Error()), false
 		}
 	}
 	if s.actConfig.Store == nil {
-		return errorResult(errors.New("the voice record is unavailable; nothing was written"))
+		return Act{}, errorResult(errors.New("the voice record is unavailable; nothing was written")), false
 	}
 	if err := ctx.Err(); err != nil {
-		return Result{Status: StatusCancelled}
+		return Act{}, Result{Status: StatusCancelled}, false
 	}
 	text := ""
 	if a.Kind != "put_notes" && a.Kind != "undo" {
@@ -185,73 +189,111 @@ func (s *Set) holdAct(ctx context.Context, c *Call) Result {
 	arguments := string(c.Args)
 	id, inserted, err := s.actConfig.Store.AddVoiceItem(storage.VoiceItem{SessionID: a.SessionID, Exchange: a.Exchange, At: a.At, Kind: "write", Name: a.Kind, Act: a.ID, Status: string(StatusHeld), Target: a.Target, Text: text, Arguments: &arguments})
 	if err != nil {
-		return errorResult(err)
+		return Act{}, errorResult(err), false
 	}
 	if !inserted {
-		return errorResult(errors.New("the held write was not recorded"))
+		return Act{}, errorResult(errors.New("the held write was not recorded")), false
 	}
 	a.RowID = id
-	s.acts = append(s.acts, a)
+	return a, Result{}, true
+}
+
+// runAct makes the write or undo c's call admitted, at once, and tells the
+// voice its outcome. A call cancelled before the write is sent makes
+// nothing: a pause, a light hold, a press of the Jabra's Mute button or the
+// voice turned off closes the conversation, which cancels it.
+func (s *Set) runAct(ctx context.Context, c *Call) Result {
+	a := c.admitted
+	if a == nil {
+		return errorResult(errors.New("the write was not admitted"))
+	}
+	created, err := dispatch.Created{}, ctx.Err()
+	if err == nil {
+		created, err = s.executeAct(ctx, a)
+	}
+	if err != nil && ctx.Err() != nil && created.Link == "" {
+		reason := "paused"
+		s.mu.Lock()
+		if running := s.calls[c.ID]; running != nil && running.cancelled {
+			reason = ""
+		}
+		s.mu.Unlock()
+		s.setActRow(a, string(StatusCancelled), "", reason)
+		return Result{Status: StatusCancelled}
+	}
+	if err != nil {
+		// The voice is told the error and Dispatch's code as they came; the
+		// record keeps only actReason, as another service's text can echo
+		// what it was sent.
+		code := err.Error()
+		var refusal *dispatch.Refusal
+		if errors.As(err, &refusal) && refusal.Code != "" {
+			code = refusal.Code
+		}
+		message := "Dispatch refused the write: " + code
+		if created.Link != "" {
+			message = "Dispatch created " + created.Link + " but the write was not confirmed: " + code
+		}
+		result := Result{Status: StatusError, Output: errorOutput(errors.New(message)), reason: actReason(err)}
+		s.setActRow(a, string(StatusError), created.Link, result.reason)
+		return result
+	}
+	s.setActRow(a, string(StatusOK), created.Link, "")
+	key := created.Key
+	if key == "" {
+		key = a.Target
+	}
 	waitsOn := ""
 	if a.Kind == "ask_person" {
 		waitsOn = a.For
 	}
-	result := jsonResult(struct {
-		Status  string `json:"status"`
+	return jsonResult(struct {
 		Act     string `json:"act"`
-		Note    string `json:"note"`
+		Key     string `json:"key"`
+		Link    string `json:"link,omitempty"`
 		WaitsOn string `json:"waits_on,omitempty"`
-	}{"held for 10 s", a.ID, "Wispr reads this write back to the room and says its key itself. Do not read it back or say a key.", waitsOn})
-	result.Status = StatusHeld
-	return result
+	}{a.ID, key, created.Link, waitsOn})
 }
 
-// dequeueAct takes the next admitted write. The runner owns it until completion.
-func (s *Set) dequeueAct() (Act, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.dequeueActLocked()
-}
-
-func (s *Set) dequeueActLocked() (Act, bool) {
-	if len(s.acts) == 0 {
-		return Act{}, false
+func (s *Set) setActRow(a *Act, status, link, note string) {
+	if err := s.actConfig.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Status: status, Link: link, Reason: note}); err != nil {
+		s.logError("voice: recording act status", a.ID, err)
 	}
-	a := s.acts[0]
-	s.acts[0] = Act{}
-	s.acts = s.acts[1:]
-	return a, true
+}
+
+// logError logs msg, of act when it names one, with err: through
+// Config.Logf when it is set, else at error on slog's default logger.
+func (s *Set) logError(msg, act string, err error) {
+	switch {
+	case s.actConfig.Logf != nil && act != "":
+		s.actConfig.Logf("%s (act %s): %v", msg, act, err)
+	case s.actConfig.Logf != nil:
+		s.actConfig.Logf("%s: %v", msg, err)
+	case act != "":
+		slog.Error(msg, "act", act, "error", err)
+	default:
+		slog.Error(msg, "error", err)
+	}
 }
 
 // liveActs is what the function set knows now of a session's acts, which a
 // record update that failed cannot leave stale.
 type liveActs struct {
-	running map[string]bool   // each act queued, running or sending
-	undoing map[string]string // by act, the undo queued or running that takes it back
+	running map[string]bool   // each act running or sending
+	undoing map[string]string // by act, the undo running that takes it back
 	undone  map[string]string // by act, the undo whose destructive call took it back
 }
 
 // liveActsLocked reads session's live acts other than self, with s.mu held.
 func (s *Set) liveActsLocked(session, self string) liveActs {
 	live := liveActs{running: make(map[string]bool), undoing: make(map[string]string), undone: maps.Clone(s.undone[session])}
-	add := func(a *Act) {
-		if a.SessionID != session || a.ID == self {
-			return
-		}
-		live.running[a.ID] = true
-		if _, found := live.undoing[a.Target]; a.Kind == "undo" && !found {
-			live.undoing[a.Target] = a.ID
-		}
-	}
-	if s.activeAct != nil {
-		add(&s.activeAct.act)
-	}
-	for i := range s.acts {
-		add(&s.acts[i])
-	}
 	for _, call := range s.calls {
-		if call.session == session && call.act != "" {
-			live.running[call.act] = true
+		if call.session != session || call.act == "" || call.act == self {
+			continue
+		}
+		live.running[call.act] = true
+		if _, found := live.undoing[call.undoes]; call.undoes != "" && !found {
+			live.undoing[call.undoes] = call.act
 		}
 	}
 	return live
@@ -431,9 +473,9 @@ func actText(a *Act, body string) string {
 	return body + "\n\n" + attribution(a)
 }
 
-// executeAct performs a queued operation after the runner's cancellation
-// window. Each error a call to another service returns is marked with remote,
-// so the record keeps only its remoteReason (actReason).
+// executeAct makes admitted write a. Each error a call to another service
+// returns is marked with remote, so the record keeps only its remoteReason
+// (actReason).
 func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) {
 	cfg := s.actConfig
 	if a.Kind == "undo" {

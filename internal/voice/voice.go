@@ -53,11 +53,6 @@ type Conversation interface {
 	Close() error
 }
 
-// AudioHoldMode distinguishes discarded act audio from a pending late answer.
-type AudioHoldMode interface {
-	HoldAudioMode(held, discard bool)
-}
-
 // TalkEventKind identifies one event emitted by a Conversation.
 type TalkEventKind int
 

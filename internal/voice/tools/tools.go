@@ -13,7 +13,6 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
-	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
@@ -37,6 +36,7 @@ type Call struct {
 	HeardTo        time.Time
 	act            string
 	resolvedPerson string
+	admitted       *Act // the Dispatch write or undo admitAct admitted, for runAct
 }
 
 // Status is a function call's outcome.
@@ -63,9 +63,9 @@ type Result struct {
 }
 
 // Config supplies the dependencies individual functions need. Logf, when
-// set, is where the act runner logs its failures (a replay's redacted
-// output); nil logs them at error on slog's default logger, as the unit
-// does.
+// set, is where a write's failures to update its record are logged (a
+// replay's redacted output); nil logs them at error on slog's default
+// logger, as the unit does.
 type Config struct {
 	Records   Records
 	Writer    Writer
@@ -75,7 +75,6 @@ type Config struct {
 	Summarize func(ctx context.Context, sessionID, transcript string) (string, error)
 	// ProjectKeys returns the latest snapshot of Dispatch project keys.
 	ProjectKeys func() []string
-	Speak       Speaker
 	GitHub      GitHub
 	Clock       func() time.Time
 	Logf        func(format string, args ...any)
@@ -132,25 +131,9 @@ type StateReader interface {
 	State() WisprState
 }
 
-// Speaker reads one sentence to the room.
-type Speaker interface {
-	Say(context.Context, string) (monoclock.Stamp, error)
-}
-
 // GitHub reads one GitHub path through the airlock.
 type GitHub interface {
 	Get(context.Context, string, string) ([]byte, error)
-}
-
-// ActHooks lets the loop control a read-back act.
-type ActHooks struct {
-	Context          context.Context
-	ErrorSound       func(sessionID, actID string)
-	HoldVoiceAudio   func(bool)
-	HoldCancelWindow func(bool) // holds model audio without marking room words as app speech
-	OwnSpeech        func(text string)
-	Tell             func(context.Context, string) error
-	Timing           func(event, sessionID, actID string, at monoclock.Stamp)
 }
 
 type handler struct {
@@ -161,28 +144,21 @@ type handler struct {
 type runningCall struct {
 	cancel    context.CancelFunc
 	cancelled bool
-	// session and act name the message a running send makes; act is empty
-	// for a read.
-	session, act string
+	// session and act name the act a running write or send makes; act is
+	// empty for a read. undoes is the act a running undo takes back.
+	session, act, undoes string
 }
 
 // Set owns the voice functions and their active calls.
 type Set struct {
 	handlers map[string]handler
 
-	mu           sync.Mutex
-	hooks        ActHooks
-	calls        map[string]*runningCall
-	clock        func() time.Time
-	actNumbers   map[string]int
-	sending      int
-	acts         []Act
-	actHooks     map[string]ActHooks
-	actCancelled map[string]bool
-	activeAct    *runningAct
-	actRunning   bool
-	actAfter     func(time.Duration) <-chan time.Time
-	actConfig    *Config
+	mu         sync.Mutex
+	calls      map[string]*runningCall
+	clock      func() time.Time
+	actNumbers map[string]int
+	sending    int
+	actConfig  *Config
 	// undone holds, by session and then act, the undo whose destructive call
 	// took the act back, whatever its record says.
 	undone map[string]map[string]string
@@ -196,8 +172,6 @@ func New(cfg *Config) *Set {
 	set := &Set{
 		handlers: make(map[string]handler), calls: make(map[string]*runningCall),
 		actNumbers: make(map[string]int), undone: make(map[string]map[string]string),
-		actHooks: make(map[string]ActHooks), actCancelled: make(map[string]bool),
-		actAfter:  time.After,
 		clock:     cfg.Clock,
 		actConfig: cfg,
 	}
@@ -313,25 +287,23 @@ func (s *Set) Run(ctx context.Context, call Call) Result {
 		s.mu.Unlock()
 		return result
 	}
-	// Admit held writes and record them under the same lock that allocates
-	// their IDs, so concurrent calls enter the runner in allocation order.
+	// A Dispatch write or undo is checked, recorded and counted as running
+	// under the lock that allocates its act id, so an undo always finds it.
+	undoes := ""
 	if handler.function.Writes && call.Name != "ask_agent" && call.Name != "tell_agent" {
-		result := handler.run(ctx, &call)
-		if result.Status != StatusHeld {
-			result = s.recordRejected(&call, result)
+		a, refused, ok := s.admitAct(ctx, &call)
+		if !ok {
+			result := s.recordRejected(&call, refused)
+			s.mu.Unlock()
+			return result
 		}
-		if result.Status == StatusHeld && s.actConfig.Speak != nil {
-			s.actHooks[call.ID] = s.hooks
-			if !s.actRunning {
-				s.actRunning = true
-				go s.runActs()
-			}
+		call.admitted = &a
+		if a.Kind == "undo" {
+			undoes = a.Target
 		}
-		s.mu.Unlock()
-		return result
 	}
 	callCtx, cancel := context.WithCancel(ctx)
-	running := &runningCall{cancel: cancel, session: call.SessionID, act: call.act}
+	running := &runningCall{cancel: cancel, session: call.SessionID, act: call.act, undoes: undoes}
 	s.calls[call.ID] = running
 	s.mu.Unlock()
 
@@ -350,23 +322,11 @@ func (s *Set) Run(ctx context.Context, call Call) Result {
 	return result
 }
 
-// callInFlightLocked includes a write while it waits for or speaks its read-back.
+// callInFlightLocked reports whether a call with id runs, a write or undo
+// among them.
 func (s *Set) callInFlightLocked(id string) bool {
-	if _, ok := s.calls[id]; ok {
-		return true
-	}
-	if _, ok := s.actHooks[id]; ok {
-		return true
-	}
-	if s.activeAct != nil && s.activeAct.id == id {
-		return true
-	}
-	for i := range s.acts {
-		if s.acts[i].CallID == id {
-			return true
-		}
-	}
-	return false
+	_, ok := s.calls[id]
+	return ok
 }
 
 // refuseDuplicateLocked leaves the original call's cancellation handle intact.
@@ -379,8 +339,8 @@ func (s *Set) refuseDuplicateLocked(call *Call, writes bool) Result {
 	return result
 }
 
-// recordRejected retains attempts that did not reach the held-write queue,
-// with the result's reason.
+// recordRejected retains write and message attempts that were not made, with
+// the result's reason.
 func (s *Set) recordRejected(call *Call, result Result) Result {
 	if call.SessionID == "" || s.actConfig.Store == nil {
 		return result
@@ -459,7 +419,7 @@ func remoteReason(call string, err error) string {
 	return call + " failed"
 }
 
-// actReason is what the record keeps of a held act's failure: remoteReason
+// actReason is what the record keeps of an admitted act's failure: remoteReason
 // of an error a call to another service returned (each such call in
 // executeAct and executeUndo is marked with remote), and the text of any
 // other, which the function set wrote: a check of the act, or the voice
@@ -479,37 +439,6 @@ func httpDetail(status int, code string) string {
 	return fmt.Sprintf(" (HTTP %d)", status)
 }
 
-// Heard reports a room word with its capture time to the active act.
-func (s *Set) Heard(text string, spokenAt time.Time) {
-	if !containsCancel(text) {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	a := s.activeAct
-	if a == nil || a.executing {
-		return
-	}
-	if a.ended.IsZero() {
-		a.pending = append(a.pending, spokenAt)
-		return
-	}
-	if !spokenAt.Before(a.ended) && !spokenAt.After(a.ended.Add(10*time.Second)) {
-		a.cancelled = true
-		select {
-		case a.wake <- struct{}{}:
-		default:
-		}
-	}
-}
-
-// Busy reports whether an act is queued or active.
-func (s *Set) Busy() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.actRunning
-}
-
 // Sending reports whether an Envoy send is awaiting its message record.
 func (s *Set) Sending() bool {
 	s.mu.Lock()
@@ -517,28 +446,13 @@ func (s *Set) Sending() bool {
 	return s.sending > 0
 }
 
-// SetActHooks installs the loop hooks for the current exchange.
-func (s *Set) SetActHooks(hooks ActHooks) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.hooks = hooks
-}
-
-// Cancel withdraws a function call or a write that has not run.
+// Cancel withdraws a running function call: a write or undo not yet sent is
+// not made.
 func (s *Set) Cancel(callID string) {
 	s.mu.Lock()
 	running := s.calls[callID]
 	if running != nil {
 		running.cancelled = true
-	}
-	if a := s.activeAct; a != nil && a.id == callID && !a.executing {
-		a.cancelled = true
-		select {
-		case a.wake <- struct{}{}:
-		default:
-		}
-	} else if _, ok := s.actHooks[callID]; ok {
-		s.actCancelled[callID] = true
 	}
 	s.mu.Unlock()
 	if running != nil {

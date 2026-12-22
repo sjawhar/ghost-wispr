@@ -26,7 +26,6 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/config"
-	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	recordingname "github.com/sjawhar/ghost-wispr/internal/recording"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
@@ -494,20 +493,6 @@ func (c *replayTestConversation) Close() error {
 	return nil
 }
 
-// replayTestSpeaker is the read-back speaker in a replay test: it keeps
-// each sentence, and says it has played at once.
-type replayTestSpeaker struct {
-	mu        sync.Mutex
-	sentences []string
-}
-
-func (s *replayTestSpeaker) Say(_ context.Context, text string) (monoclock.Stamp, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.sentences = append(s.sentences, text)
-	return monoclock.Now(), nil
-}
-
 // loopUnit is a unit for the loop replay tests: Deepgram at the fake
 // recognizer, Dispatch at dispatchURL, Envoy at hubURL ("" for none), the
 // judge's provider at no server (loopJudgeNowhere, which pointJudge moves),
@@ -720,9 +705,8 @@ func runLoopReplay(t *testing.T, configPath string, deps *replayDeps, args ...st
 	return report, run
 }
 
-// loopTestTail is the tail after the test session's last segment: long
-// enough for an act's 10 s read-back window, far shorter than a real
-// replay's.
+// loopTestTail is the tail after the test session's last segment, far
+// shorter than a real replay's.
 const loopTestTail = 14 * time.Second
 
 // replaySlots bounds how many replays of one test play at once (replaySlot).
@@ -757,7 +741,6 @@ func TestTheLoopReplays(t *testing.T) {
 	}{
 		{"TheReplayReachesTheLoopThroughTheLoopback", theReplayReachesTheLoopThroughTheLoopback},
 		{"ActsGoInTheReportNotOut", actsGoInTheReportNotOut},
-		{"AReplayWithNoSpeechModelMakesNoWrite", aReplayWithNoSpeechModelMakesNoWrite},
 		{"RepliesArriveAtTheirTimes", repliesArriveAtTheirTimes},
 		{"NoEnvoyURLSendsNothingAndTheAskFails", noEnvoyURLSendsNothingAndTheAskFails},
 		{"AWakeAloneThenItsQuestionReachesTheVoice", aWakeAloneThenItsQuestionReachesTheVoice},
@@ -803,7 +786,7 @@ func loopbackReplay(t *testing.T, fromDrive bool) {
 	}}
 	// The voice speaks 0.5 s after it opens, at the question's final, 0.2 s
 	// past its end; a 4 s tail plays its 0.4 s whole.
-	deps := &replayDeps{tail: 4 * time.Second, loopback: loopback, voice: v.of, speak: &replayTestSpeaker{}}
+	deps := &replayDeps{tail: 4 * time.Second, loopback: loopback, voice: v.of}
 	if fromDrive {
 		// Drive holds the recording; the unit's GC removed it.
 		wav, err := os.ReadFile(saved)
@@ -985,9 +968,8 @@ func writesCounted(t *testing.T, next string) (*atomic.Int64, string) {
 // actsGoInTheReportNotOut (S5-1) fails if a replayed exchange whose
 // voice files an issue, asks an agent and tells a role writes anything to
 // Dispatch or sends anything through Envoy, or if the report does not list
-// each act, dry, with what it would have written or sent. Its read-back
-// sentence plays and its write waits the 10 s window, as on the unit. It
-// also fails if a notice the loop sends (LoopConfig.Notice) leaves the
+// each act, dry, with what it would have written or sent. Its write is made
+// at once, dry, as on the unit. It also fails if a notice the loop sends (LoopConfig.Notice) leaves the
 // replay, or if the project keys the unit reads at its start, before any
 // meeting, are missing from the Dispatch calls in no request's span.
 func actsGoInTheReportNotOut(t *testing.T) {
@@ -996,13 +978,12 @@ func actsGoInTheReportNotOut(t *testing.T) {
 	hub, hubURL := startActsHub(t)
 	dispatchWrites, dispatchURL := writesCounted(t, startReplayDispatch(t))
 	configPath, _, _, _ := loopUnit(t, recognizerURL, dispatchURL, hubURL)
-	speaker := &replayTestSpeaker{}
 	v := &replayTestVoice{script: func(c *replayTestConversation) {
 		c.call("ask", "ask_agent", `{"target":"agent-7","text":"Is the tap merged?"}`)
 		c.call("tell", "tell_agent", `{"target":"role:builder","text":"The tap needs a build."}`)
 		c.call("file", "file_issue", `{"project":"ABC","title":"Check the tap","body":"The room asked for the tap to be checked."}`)
 	}}
-	deps := &replayDeps{tail: loopTestTail, loopback: newFakeLoopback(), voice: v.of, speak: speaker}
+	deps := &replayDeps{tail: loopTestTail, loopback: newFakeLoopback(), voice: v.of}
 	// The question accepts the ask: the run meets its bars, and exits 0.
 	asked := map[string]any{"act": "ask_agent", "target": map[string]any{"session": "agent-7"}}
 	report, run := runLoopReplay(t, configPath, deps, "--session", loopSession, "--corpus", loopCorpusAccepting(t, asked))
@@ -1046,17 +1027,11 @@ func actsGoInTheReportNotOut(t *testing.T) {
 		for _, c := range report.Requests[0].Calls {
 			calls = append(calls, fmt.Sprintf("%d %s %s", c.Exchange, c.Name, c.Status))
 		}
-		for _, want := range []string{"1 ask_agent ok", "1 tell_agent ok", "1 file_issue held"} {
+		for _, want := range []string{"1 ask_agent ok", "1 tell_agent ok", "1 file_issue ok"} {
 			if !slices.Contains(calls, want) {
 				t.Errorf("the request's calls are %q; want %q among them", calls, want)
 			}
 		}
-	}
-	speaker.mu.Lock()
-	sentences := slices.Clone(speaker.sentences)
-	speaker.mu.Unlock()
-	if !slices.Contains(sentences, "I will file an issue in ABC. Say cancel to stop.") {
-		t.Errorf("the read-back speaker said %q; want the file_issue's one sentence", sentences)
 	}
 	if conversations := v.conversations(); len(conversations) == 1 {
 		if r, ok := conversations[0].answer("ask"); !ok || r.Status != tools.StatusOK || !strings.Contains(r.Output, "dry-") {
@@ -1081,61 +1056,6 @@ func actsGoInTheReportNotOut(t *testing.T) {
 			t.Errorf("the log kept notices %+v, want the one to agent-7 in reply to event-1", notices)
 		}
 	})
-}
-
-// aReplayWithNoSpeechModelMakesNoWrite fails if a replay whose unit
-// names no text-to-speech model makes a write the voice asks for. The
-// write's read-back sentence cannot be said, so, as on the unit, the write
-// is never made: no dry write reaches the report, nothing reaches
-// Dispatch, and the voice is told the write failed. It fails too if the
-// replay does not say, on its output, that no read-back speech plays.
-func aReplayWithNoSpeechModelMakesNoWrite(t *testing.T) {
-	replaySlot(t)
-	_, recognizerURL := startFakeRecognizer(t)
-	dispatchWrites, dispatchURL := writesCounted(t, startReplayDispatch(t))
-	configPath, _, _, _ := loopUnit(t, recognizerURL, dispatchURL, "")
-	raw, err := os.ReadFile(configPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	speech := []byte("tts:\n  model: vertex-us/gemini-3.8-flash-tts\n  voice: Kore\n")
-	if !bytes.Contains(raw, speech) {
-		t.Fatalf("fixture: the unit's config names no speech model to take out:\n%s", raw)
-	}
-	if err := os.WriteFile(configPath, bytes.Replace(raw, speech, nil, 1), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	v := &replayTestVoice{script: func(c *replayTestConversation) {
-		c.call("file", "file_issue", `{"project":"ABC","title":"Check the tap","body":"The room asked for the tap to be checked."}`)
-	}}
-	// No speaker of the test's: the rig's own read-back speaker, over the
-	// config's speech, plays each write's sentence.
-	deps := &replayDeps{tail: loopTestTail, loopback: newFakeLoopback(), voice: v.of}
-	report, run := runLoopReplay(t, configPath, deps, "--session", loopSession, "--corpus", loopCorpus(t))
-	if report.Unknown != "" {
-		t.Fatalf("exit %d, unknown %q; stderr %q", run.code, report.Unknown, run.stderr)
-	}
-	if n := dispatchWrites.Load(); n != 0 {
-		t.Errorf("the replay made %d requests to Dispatch that are not reads", n)
-	}
-	for _, a := range report.Acts {
-		if a.Kind == "write" {
-			t.Errorf("the report holds a dry write, %+v, though no read-back sentence could play\nstderr %s", a, run.stderr)
-		}
-	}
-	if !strings.Contains(run.stderr, "no read-back speech") {
-		t.Errorf("the replay's output does not say no read-back speech plays: %s", run.stderr)
-	}
-	conversations := v.conversations()
-	if len(conversations) != 1 {
-		t.Fatalf("the voice opened %d conversations, want 1\nstderr %s", len(conversations), run.stderr)
-	}
-	if r, ok := conversations[0].answer("file"); !ok || r.Status != tools.StatusHeld {
-		t.Errorf("the voice's file_issue was answered %+v (%v); want it held for its read-back", r, ok)
-	}
-	if contexts := strings.Join(conversations[0].contextsSoFar(), "\n"); !strings.Contains(contexts, "Could not write: readback_failed") {
-		t.Errorf("the voice was told %q; want that the write failed for its read-back", contexts)
-	}
 }
 
 // repliesArriveAtTheirTimes (S5-1) fails if a recorded reply of
@@ -1167,7 +1087,7 @@ func repliesArriveAtTheirTimes(t *testing.T) {
 		map[string]any{"session": loopSession, "at": late, "from": "agent-8", "text": "The release is out."},
 	}})
 	loopback := newFakeLoopback()
-	deps := &replayDeps{tail: loopTestTail, loopback: loopback, voice: v.of, speak: &replayTestSpeaker{}}
+	deps := &replayDeps{tail: loopTestTail, loopback: loopback, voice: v.of}
 	asked := map[string]any{"act": "ask_agent", "target": map[string]any{"session": "agent-7"}}
 	report, run := runLoopReplay(t, configPath, deps, "--session", loopSession, "--corpus", loopCorpusAccepting(t, asked), "--replies", replies)
 	if run.code != 0 || report.Unknown != "" {
@@ -1268,7 +1188,7 @@ func TestTheReplayNeedsTheRoomsAudio(t *testing.T) {
 	run := func(t *testing.T, corpus string, args ...string) cliRun {
 		t.Helper()
 		var stdout, stderr cliOutput
-		deps := &replayDeps{loopback: newFakeLoopback(), voice: (&replayTestVoice{}).of, speak: &replayTestSpeaker{}}
+		deps := &replayDeps{loopback: newFakeLoopback(), voice: (&replayTestVoice{}).of}
 		code := runVoiceReplay(t.Context(), append(args, "--corpus", corpus, "--engine", "gptlive", "--backend-model", "gpt-6-luna", "--dry-run-acts"), configPath, deps, &stdout, &stderr)
 		return cliRun{stdout: stdout.String(), stderr: stderr.String(), code: code}
 	}
@@ -1306,7 +1226,7 @@ func noEnvoyURLSendsNothingAndTheAskFails(t *testing.T) {
 	v := &replayTestVoice{script: func(c *replayTestConversation) {
 		c.call("ask", "ask_agent", `{"target":"agent-7","text":"Is the tap merged?"}`)
 	}}
-	deps := &replayDeps{tail: 3 * time.Second, loopback: newFakeLoopback(), voice: v.of, speak: &replayTestSpeaker{}}
+	deps := &replayDeps{tail: 3 * time.Second, loopback: newFakeLoopback(), voice: v.of}
 	asked := map[string]any{"act": "ask_agent", "target": map[string]any{"session": "agent-7"}}
 	report, run := runLoopReplay(t, configPath, deps, "--session", loopSession, "--corpus", loopCorpusAccepting(t, asked))
 	if report.Unknown != "" || len(report.Requests) != 1 {
@@ -1385,7 +1305,7 @@ func aWakeAloneThenItsQuestionReachesTheVoice(t *testing.T) {
 			corpus := writeJSON(t, "corpus.json", map[string]any{"requests": []any{withOutcomes(
 				map[string]any{"id": "9", "session": loopSession, "from": segments[0].Timestamp.Add(-time.Second), "to": segments[1].Timestamp, "said": "Whisper. " + question},
 				map[string]any{"answer": true})}})
-			deps := &replayDeps{tail: 3 * time.Second, loopback: newFakeLoopback(), voice: v.of, speak: &replayTestSpeaker{}}
+			deps := &replayDeps{tail: 3 * time.Second, loopback: newFakeLoopback(), voice: v.of}
 			report, run := runLoopReplay(t, configPath, deps, "--session", loopSession, "--corpus", corpus)
 			if report.Unknown != "" || len(report.Requests) != 1 {
 				t.Fatalf("exit %d, unknown %q, %d requests; stderr %q", run.code, report.Unknown, len(report.Requests), run.stderr)
@@ -1446,7 +1366,7 @@ func aRequestOfAnEmptySessionIsUnknownBesideAnother(t *testing.T) {
 			corpus := writeJSON(t, "corpus.json", map[string]any{"requests": []any{withOutcomes(
 				map[string]any{"id": "1", "session": c.session, "from": at, "to": at, "said": loopQuestion},
 				map[string]any{"say_nothing": true})}})
-			deps := &replayDeps{tail: time.Millisecond, loopback: newFakeLoopback(), voice: (&replayTestVoice{}).of, speak: &replayTestSpeaker{}}
+			deps := &replayDeps{tail: time.Millisecond, loopback: newFakeLoopback(), voice: (&replayTestVoice{}).of}
 			report, run := runLoopReplay(t, configPath, deps, "--session", loopSession, "--session", empty, "--corpus", corpus)
 			switch {
 			case c.unknown && (run.code != 1 || !strings.Contains(report.Unknown, "request 1 owns no segment that plays")):
@@ -1458,23 +1378,13 @@ func aRequestOfAnEmptySessionIsUnknownBesideAnother(t *testing.T) {
 	}
 }
 
-// failingSpeaker is the read-back speaker in the loop log test: it fails
-// every sentence with err.
-type failingSpeaker struct{ err error }
-
-func (s failingSpeaker) Say(context.Context, string) (monoclock.Stamp, error) {
-	return monoclock.Stamp{}, s.err
-}
-
-// TestTheLoopAndItsActsLogThroughTheReplaysRedactor fails if a line the
-// exchange loop or its act runner logs during a replay goes to the process's
-// loggers, past the replay's redactor, or reaches the replay's output with a
-// secret of the config's in it. The voice fails with an error that quotes
-// the Dispatch token (the loop logs "voice: the voice failed"), and its
-// write's read-back sentence fails the same way (the act runner logs
-// "voice: act read-back"). In the same run the control: the replay's output
-// holds both lines, the token taken out.
-func TestTheLoopAndItsActsLogThroughTheReplaysRedactor(t *testing.T) {
+// TestTheLoopLogsThroughTheReplaysRedactor fails if a line the exchange loop
+// logs during a replay goes to the process's loggers, past the replay's
+// redactor, or reaches the replay's output with a secret of the config's in
+// it. The voice fails with an error that quotes the Dispatch token (the loop
+// logs "voice: the voice failed"). In the same run the control: the replay's
+// output holds the line, the token taken out.
+func TestTheLoopLogsThroughTheReplaysRedactor(t *testing.T) {
 	replayEnv(t)
 	_, recognizerURL := startFakeRecognizer(t)
 	configPath, _, _, _ := loopUnit(t, recognizerURL, startReplayDispatch(t), "")
@@ -1485,9 +1395,8 @@ func TestTheLoopAndItsActsLogThroughTheReplaysRedactor(t *testing.T) {
 	leak := fmt.Errorf("synthetic failure, signed in with %s", replayToken)
 	v := &replayTestVoice{script: func(c *replayTestConversation) {
 		c.emit(voice.TalkEvent{Kind: voice.Err, Err: leak, At: time.Now()})
-		c.call("file", "file_issue", `{"project":"ABC","title":"Check the tap","body":"The room asked for the tap to be checked."}`)
 	}}
-	deps := &replayDeps{tail: 3 * time.Second, loopback: newFakeLoopback(), voice: v.of, speak: failingSpeaker{err: leak}}
+	deps := &replayDeps{tail: 3 * time.Second, loopback: newFakeLoopback(), voice: v.of}
 	report, run := runLoopReplay(t, configPath, deps, "--session", loopSession, "--corpus", loopCorpus(t))
 	log.SetOutput(&cliOutput{})
 	slog.SetDefault(slog.New(slog.NewTextHandler(&cliOutput{}, nil)))
@@ -1502,9 +1411,7 @@ func TestTheLoopAndItsActsLogThroughTheReplaysRedactor(t *testing.T) {
 	if strings.Contains(run.stderr+run.stdout, replayToken) {
 		t.Errorf("the replay's output holds the Dispatch token; stderr %s", run.stderr)
 	}
-	for _, want := range []string{"voice: the voice failed: synthetic failure, signed in with <redacted>", "voice: act read-back (act a1): synthetic failure, signed in with <redacted>"} {
-		if !strings.Contains(run.stderr, want) {
-			t.Errorf("the replay's output holds no %q; stderr %s", want, run.stderr)
-		}
+	if want := "voice: the voice failed: synthetic failure, signed in with <redacted>"; !strings.Contains(run.stderr, want) {
+		t.Errorf("the replay's output holds no %q; stderr %s", want, run.stderr)
 	}
 }

@@ -11,22 +11,8 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
-	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
-
-// An already-audible sentence lets the runner complete without waiting ten seconds.
-type pastReadback struct{ sentences chan string }
-
-func (s pastReadback) Say(_ context.Context, text string) (monoclock.Stamp, error) {
-	s.sentences <- text
-	at := monoclock.Now()
-	at.Wall = at.Wall.Add(-11 * time.Second)
-	if at.Mono != 0 {
-		at.Mono -= int64(11 * time.Second)
-	}
-	return at, nil
-}
 
 func TestAMessageIsUndoneOnAUnitWithNoToken(t *testing.T) {
 	runParallel(t)
@@ -36,9 +22,7 @@ func TestAMessageIsUndoneOnAUnitWithNoToken(t *testing.T) {
 	}
 	session := &adapterSession{id: "pi-1"}
 	agents := &unitAgents{lifetime: &envoyLifetime{run: &envoyRun{session: session}}}
-	speaker := pastReadback{sentences: make(chan string, 2)}
-	set := voiceFunctions(nil, store, nil, nil, agents, speaker)
-	set.SetActHooks(tools.ActHooks{Context: context.Background()})
+	set := voiceFunctions(nil, store, nil, nil, agents)
 	message := set.Run(context.Background(), tools.Call{ID: "send", Name: "tell_agent", Args: json.RawMessage(`{"target":"worker1","text":"The meeting starts now"}`), SessionID: "meeting", Exchange: 1})
 	if message.Status != tools.StatusOK {
 		t.Fatalf("send: %+v", message)
@@ -61,15 +45,8 @@ func TestAMessageIsUndoneOnAUnitWithNoToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	undo := set.Run(context.Background(), tools.Call{ID: "undo", Name: "undo", Args: args, SessionID: "meeting", Exchange: 1})
-	if undo.Status != tools.StatusHeld {
+	if undo.Status != tools.StatusOK {
 		t.Fatalf("undo: %+v", undo)
-	}
-	for range 2 {
-		select {
-		case <-speaker.sentences:
-		case <-time.After(3 * time.Second):
-			t.Fatal("undo did not finish its read-back and outcome")
-		}
 	}
 	sends := session.sends()
 	if len(sends) != 2 || sends[1].Target != "worker1" || sends[1].Message != "Withdrawn: ignore my message event-pi-1" || sends[1].Reply != envoy.ReplyNone {
@@ -115,7 +92,7 @@ func TestVoiceDispatchWritesFollowCurrentEnvoySession(t *testing.T) {
 		t.Fatal(err)
 	}
 	lifetime := &envoyLifetime{}
-	voiceFunctions(client, conciergeStore(t), nil, nil, &unitAgents{lifetime: lifetime}, nil)
+	voiceFunctions(client, conciergeStore(t), nil, nil, &unitAgents{lifetime: lifetime})
 	if _, err := client.Comment(context.Background(), "ABC-1", "before session"); !errors.Is(err, dispatch.ErrNoActor) {
 		t.Fatalf("write without a session: %v", err)
 	}
@@ -142,12 +119,14 @@ func TestVoiceWriteKeepsSuppliedProjectWhenTargetIsCanonicalized(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	set := voiceFunctions(client, store, nil, nil, &unitAgents{lifetime: &envoyLifetime{}}, nil,
+	set := voiceFunctions(client, store, nil, nil, &unitAgents{lifetime: &envoyLifetime{}},
 		voiceFunctionOptions{projectKeys: func() []string { return []string{"SMOKE"} }})
 	result := set.Run(context.Background(), tools.Call{ID: "file", Name: "file_issue",
 		Args:      json.RawMessage(`{"project":"Smoke","title":"check","body":"details"}`),
 		SessionID: "meeting", Exchange: 1})
-	if result.Status != tools.StatusHeld {
+	// The unit has no Envoy session, so Dispatch is not written
+	// (dispatch.ErrNoActor); the record keeps the attempt.
+	if result.Status != tools.StatusError {
 		t.Fatalf("file issue: %+v", result)
 	}
 	rows, err := store.VoiceItems("meeting")

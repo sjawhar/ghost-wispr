@@ -2331,11 +2331,8 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    recording session could meet the first one's answer, arriving after its deadline.
 
    `write-acts` needs a scratch Dispatch project and this JSON fixture, with paths relative to the
-   fixture. The clips after `file` refer to the issue that clip creates. The `cancelled` clip must
-   request both a comment containing its marker and speech, for example "Wispr, comment on the
-   scratch issue that the bridge is ready, and tell me a short joke". The `cancel` clip says
-   "cancel"; the driver plays it 6 seconds after the read-back. Use the same scratch issue and
-   distinctive text in the other clips:
+   fixture. The clips after `file` refer to the issue that clip creates. Use the same scratch issue
+   and distinctive text in each clip:
 
    ```json
    {
@@ -2343,18 +2340,13 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
      "notes": {"clip": "notes.wav", "text": "meeting summary marker"},
      "ask": {"clip": "ask.wav", "text": "ask marker", "asked_of": "reader@example.invalid"},
      "comment": {"clip": "comment.wav", "text": "comment marker"},
-     "cancelled": {"clip": "cancelled.wav", "text": "bridge is ready"},
-     "cancel": "cancel.wav",
      "undo": {"clip": "undo.wav"}
    }
    ```
 
-   Replace the recipient and project with a real person and a scratch project. The driver checks
-   every act-hold span against voice rows and tries the cancelled clip up to three times. After each
-   act's exchange ends, it reads the record for 5 s, the time the voice takes to write and decide
-   that exchange's rows; only a said row in an act-hold span ends the wait sooner, and the last read
-   begins at or after the 5 s. With no qualifying voice row it reports `UNKNOWN`; a qualifying said
-   row fails.
+   Replace the recipient and project with a real person and a scratch project. Each write runs at
+   once: for each clip the driver waits for the write's record row to leave `held`, fails on any
+   status but `ok`, and reads the result back from Dispatch.
 4. Whatever the result, and on Ctrl-C, it pauses capture, stops the service, writes `.env` back
    byte for byte and the saved capture state it read, starts the service and checks it reads paused.
    With `--unit` ("Run a pull request's build") it does none of that: it puts capture back through
@@ -2413,7 +2405,7 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    recur after a reboot. The underrun check reports UNKNOWN if its journal read fails. The voice
    writes its timing lines through a queue that drops lines when it holds 1,024 and then logs
    `voice: journal dropped N lines`; with that line in the run's journal, every check of the voice
-   timing lines (`act_hold`, `delivery_settled`, the exchange and talk timings) reports UNKNOWN,
+   timing lines (`delivery_settled`, the exchange and talk timings) reports UNKNOWN,
    naming the count, rather than judge a partial set. The windows
    and thresholds of the rig steps are not yet calibrated: the first run on the Pi calibrates them.
    The driver reads each recording itself, with Python's `wave` module, in exact sample indices at

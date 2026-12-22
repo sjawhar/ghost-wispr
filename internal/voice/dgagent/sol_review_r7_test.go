@@ -34,39 +34,32 @@ func playbackBarrier(t *testing.T, o *opened, l *talkLog, d *sampleDevice) {
 }
 
 // TestReviewR7FirstHalfSampleKeepsHold fails if a reply whose first audio
-// message holds a single byte, half a sample, escapes the hold it began
-// under: a plain hold's reply must be held and an act's unknown, and none of
-// its audio may play, though the hold ends before its words and the rest of
-// its audio come. The control's first message holds two bytes, one sample.
+// message holds a single byte, half a sample, escapes the plain hold it
+// began under: the reply must be held, and none of its audio may play,
+// though the hold ends before its words and the rest of its audio come. The
+// control's first message holds two bytes, one sample.
 func TestReviewR7FirstHalfSampleKeepsHold(t *testing.T) {
 	const words = "A reply whose first message is one byte."
 	reply := samplePattern(0x3301, OutputRate*3/100)
 	for _, prefix := range []int{2, 1} {
-		for _, act := range []bool{false, true} {
-			t.Run(fmt.Sprintf("prefix_%d/act_%v", prefix, act), func(t *testing.T) {
-				o, d := openSampleOutput(t, false)
-				l := newTalkLog(t, o)
-				mode := o.conv.(voice.AudioHoldMode)
-				mode.HoldAudioMode(true, act)
-				pcm := pcm16(reply...)
-				o.conn.Audio(pcm[:prefix])
-				l.barrier()
-				mode.HoldAudioMode(false, false)
-				o.conn.ConversationText("assistant", words)
-				o.conn.Audio(pcm[prefix:])
-				o.conn.AgentAudioDone()
-				want := held
-				if act {
-					want = unknown
-				}
-				got := l.decided(words)
-				playbackBarrier(t, o, l, d)
-				if n := countPatternSamples(d.played(), 0x3301); got != want || savedHolds(o.conv, words) || n != 0 {
-					t.Fatalf("the reply is %s, saved %v, %d of %d samples played; want %s, not saved, none played",
-						outcomeName(got), savedHolds(o.conv, words), n, len(reply), outcomeName(want))
-				}
-			})
-		}
+		t.Run(fmt.Sprintf("prefix_%d", prefix), func(t *testing.T) {
+			o, d := openSampleOutput(t, false)
+			l := newTalkLog(t, o)
+			o.conv.HoldAudio(true)
+			pcm := pcm16(reply...)
+			o.conn.Audio(pcm[:prefix])
+			l.barrier()
+			o.conv.HoldAudio(false)
+			o.conn.ConversationText("assistant", words)
+			o.conn.Audio(pcm[prefix:])
+			o.conn.AgentAudioDone()
+			got := l.decided(words)
+			playbackBarrier(t, o, l, d)
+			if n := countPatternSamples(d.played(), 0x3301); got != held || savedHolds(o.conv, words) || n != 0 {
+				t.Fatalf("the reply is %s, saved %v, %d of %d samples played; want held, not saved, none played",
+					outcomeName(got), savedHolds(o.conv, words), n, len(reply))
+			}
+		})
 	}
 }
 

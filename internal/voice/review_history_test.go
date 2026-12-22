@@ -237,9 +237,6 @@ func TestEndedLoopExchangesAreNotKeptByTheirStoppedTimers(t *testing.T) {
 	r.voice.mu.Lock()
 	r.voice.talks = nil
 	r.voice.mu.Unlock()
-	r.tools.mu.Lock()
-	r.tools.hooks = nil
-	r.tools.mu.Unlock()
 	alive := func() (n int) {
 		runtime.GC()
 		for i := range exs {

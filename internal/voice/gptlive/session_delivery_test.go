@@ -50,46 +50,6 @@ func TestAFragmentWithNoTimesIsUnknown(t *testing.T) {
 	}
 }
 
-// TestTextDuringAnActHoldIsDecidedByItsWindow fails unless text that arrives
-// during an act hold is decided by its window, not by the hold in force as
-// it arrived: its window starts at least 320 ms before its arrival, so it
-// holds act-held samples, and it is unknown. Control: the same answer whose
-// text arrives after the release, with its window wholly after it, confirms.
-func TestTextDuringAnActHoldIsDecidedByItsWindow(t *testing.T) {
-	for _, during := range []bool{true, false} {
-		name := "after the release"
-		if during {
-			name = "during the hold"
-		}
-		t.Run(name, func(t *testing.T) {
-			r := newRuleRig(t)
-			r.s.HoldAudioMode(true, true)
-			r.audio(300, 0, 0)
-			if during {
-				r.text(" After release.", 100, 400, "fragment-1")
-				r.audio(200, 0, 0)
-				r.s.HoldAudioMode(false, false)
-				r.audio(100, 0, 0)
-				r.audio(400, 600, 1000)
-			} else {
-				r.s.HoldAudioMode(false, false)
-				r.audio(400, 0, 0)
-				r.text(" After release.", 100, 400, "fragment-1")
-				r.audio(200, 0, 0)
-				r.audio(400, 900, 1300)
-			}
-			r.audio(3500, 0, 0)
-			want := voice.OutcomeConfirmed
-			if during {
-				want = voice.OutcomeUnknown
-			}
-			if got := r.outcome("fragment-1"); got != want {
-				t.Fatalf("outcome %d, want %d", got, want)
-			}
-		})
-	}
-}
-
 func TestAWindowWaitsUntilPossiblePreRollIsResolved(t *testing.T) {
 	output, _ := newWireOutput(t)
 	s, conn := openLifecycleSession(t, output, nil)
@@ -338,12 +298,12 @@ func TestCloseDecidesEveryPendingFragmentWithin500ms(t *testing.T) {
 	release()
 }
 
-func TestATextInActHoldWithoutTimestampIsUnknown(t *testing.T) {
+func TestATextInAHoldWithoutTimestampIsUnknown(t *testing.T) {
 	output, _ := newWireOutput(t)
 	s, conn := openLifecycleSession(t, output, nil)
 	log := logEvents(s)
 	conn.Stream(t)
-	s.HoldAudioMode(true, true)
+	s.HoldAudio(true)
 	conn.OutputTranscript("Unanchored held text.")
 	log.barrier(t, conn, "unanchored held text")
 	events := log.wait(t, "unanchored decision", time.Second, func(events []timedEvent) bool {
@@ -352,7 +312,7 @@ func TestATextInActHoldWithoutTimestampIsUnknown(t *testing.T) {
 	said, delivered, failures := ofKind(events, voice.Said), ofKind(events, voice.Delivered), ofKind(events, voice.Err)
 	if len(said) != 1 || said[0].Speech == 0 || !strings.HasPrefix(said[0].Fragment, "noid-") ||
 		len(delivered) != 1 || delivered[0].Outcome != voice.OutcomeUnknown || len(failures) != 1 {
-		t.Fatalf("unanchored act-held text: said=%+v delivered=%+v errors=%+v", said, delivered, failures)
+		t.Fatalf("unanchored held text: said=%+v delivered=%+v errors=%+v", said, delivered, failures)
 	}
 	for _, turn := range s.Saved() {
 		if turn.Role == "assistant" {

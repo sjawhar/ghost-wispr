@@ -72,19 +72,18 @@ func TestCloseKeepsItsBoundWhileTheTeardownHoldsTheSession(t *testing.T) {
 	q.nothingPlaysAfterClose(t)
 }
 
-// TestCloseKeepsItsBoundDuringADiscardNotification fails if Close waits on a
-// lock that a hold discarding the speech keeps while it reports on the event
+// TestCloseKeepsItsBoundDuringAHoldNotification fails if Close waits on a
+// lock that a hold cutting the speech keeps while it reports on the event
 // queue (Sol's review of #285, round 3, where the report said the speech's
 // words were uncertain; with delivery confirmation it is the Delivered of the
-// fragment whose word the discard decides). A 100 ms speech has started on
-// an open stream whose second write the test holds, and 3 s of silence
-// follow it, so its word waits only on its audio to settle. The test holds
-// the event queue, and HoldAudioMode(true, true), which ends the speech's
-// playback, decides that word unknown and waits to report it, holding the
-// session's lock. Close must return within 500 ms with the speech's playback
-// ended, and the stream may then take no more of it than the frame it was
-// writing.
-func TestCloseKeepsItsBoundDuringADiscardNotification(t *testing.T) {
+// fragment whose word the hold decides). A 100 ms speech has started on an
+// open stream whose second write the test holds, and 3 s of silence follow
+// it, so its word waits only on its audio to settle. The test holds the
+// event queue, and HoldAudio(true), which ends the speech's playback,
+// decides that word held and waits to report it, holding the session's
+// lock. Close must return within 500 ms with the speech's playback ended,
+// and the stream may then take no more of it than the frame it was writing.
+func TestCloseKeepsItsBoundDuringAHoldNotification(t *testing.T) {
 	st := startPausedSpeech(t)
 	st.conn.OutputAudio(make([]int16, 3*SampleRate))
 	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
@@ -102,9 +101,9 @@ func TestCloseKeepsItsBoundDuringADiscardNotification(t *testing.T) {
 	letEventsGo := sync.OnceFunc(st.s.eventMu.Unlock)
 	t.Cleanup(letEventsGo)
 	held := make(chan struct{})
-	go discardHeldSpeech(st.s, held)
-	waitReporting(t, st.s, "gptlive.discardHeldSpeech(")
-	closeWithinBound(t, st.s, "a discard waited to report, holding the session's lock")
+	go holdPlayingSpeech(st.s, held)
+	waitReporting(t, st.s, "gptlive.holdPlayingSpeech(")
+	closeWithinBound(t, st.s, "a hold waited to report, holding the session's lock")
 	st.nothingMorePlays(t)
 	letEventsGo()
 	select {
@@ -114,11 +113,11 @@ func TestCloseKeepsItsBoundDuringADiscardNotification(t *testing.T) {
 	}
 }
 
-// discardHeldSpeech holds the session's audio and discards it. Its named
-// frame identifies this test's hold among the goroutines.
-func discardHeldSpeech(s *session, done chan<- struct{}) {
+// holdPlayingSpeech holds the session's audio. Its named frame identifies
+// this test's hold among the goroutines.
+func holdPlayingSpeech(s *session, done chan<- struct{}) {
 	defer close(done)
-	s.HoldAudioMode(true, true)
+	s.HoldAudio(true)
 }
 
 // TestCloseCutsTheResampledTail fails if Close leaves to play the part of a
@@ -622,7 +621,7 @@ func (q *queuedSpeech) nothingPlaysAfterClose(t *testing.T) {
 
 // waitReporting waits until a goroutine whose stack holds frame waits to
 // report on the event queue (emit) while the session's lock is held: the
-// teardown (finishLocked) or a discarding hold (discardHeldSpeech).
+// teardown (finishLocked) or a hold (holdPlayingSpeech).
 func waitReporting(t *testing.T, s *session, frame string) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)

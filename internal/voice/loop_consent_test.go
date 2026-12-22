@@ -441,7 +441,7 @@ func TestWakeDroppedAfterAClosing(t *testing.T) {
 
 // TestOwnSpeechWakesNothing fails if Wispr's own words, heard back, count as
 // the room's: as a wake, in the exchange's heard text, or as room speech that
-// keeps the input open. They still reach the function set (no filter there).
+// keeps the input open.
 func TestOwnSpeechWakesNothing(t *testing.T) {
 	runParallel(t)
 	const line = "Wispr here: the voice issue is in review."
@@ -462,9 +462,6 @@ func TestOwnSpeechWakesNothing(t *testing.T) {
 			}
 			if n := r.count("wake_heard"); n != 1 {
 				t.Errorf("%d wake_heard lines, want the asker's one", n)
-			}
-			if !slices.ContainsFunc(r.tools.heardNow(), func(h fakeHeard) bool { return h.text == "here:" }) {
-				t.Error("the function set did not hear Wispr's own words; it hears every word")
 			}
 			r.clock.Advance(ExchangeQuietWait - time.Second + 100*time.Millisecond)
 			eventually(t, "the input to close 10 s after the voice's last word, the echo not counted", c.muted)

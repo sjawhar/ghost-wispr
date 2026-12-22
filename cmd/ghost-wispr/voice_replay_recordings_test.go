@@ -359,7 +359,7 @@ func aReplayWhoseDownloadFailsErasesItsPartialCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	tmp := t.TempDir()
-	deps := &replayDeps{tail: time.Millisecond, loopback: newFakeLoopback(), voice: (&replayTestVoice{}).of, speak: &replayTestSpeaker{}, tempDir: tmp,
+	deps := &replayDeps{tail: time.Millisecond, loopback: newFakeLoopback(), voice: (&replayTestVoice{}).of, tempDir: tmp,
 		openDrive: func(context.Context) (deletionRecordingSource, error) { return source, nil }}
 	var stdout, stderr cliOutput
 	code := runVoiceReplay(t.Context(), []string{"--session", loopSession, "--corpus", loopCorpus(t), "--engine", "gptlive", "--backend-model", "gpt-6-luna", "--dry-run-acts"}, configPath, deps, &stdout, &stderr)
@@ -465,7 +465,7 @@ func theReplayErasesEveryFileOfItsScratchFolder(t *testing.T) {
 					interrupt()
 				}
 			}}
-			deps := &replayDeps{tail: 3 * time.Second, loopback: newFakeLoopback(), voice: v.of, speak: &replayTestSpeaker{}, tempDir: tmp}
+			deps := &replayDeps{tail: 3 * time.Second, loopback: newFakeLoopback(), voice: v.of, tempDir: tmp}
 			download := &keptDownload{deletionDriveFake: &deletionDriveFake{}}
 			var own *os.File
 			if c.fromDrive {

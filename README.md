@@ -732,17 +732,16 @@ ends it; the next wake opens a new one from what the unit saved. Other speech
 said to Wispr and what Wispr said, each function call with its status, and messages with their replies.
 GPT-Live words appear under what Wispr said once the unit has confirmed their audio played: once
 their answer has gone 2 s with no audio and no text, a median of about 9 s after a word plays and
-longer in a long answer. Until then they read "not confirmed heard yet". Words whose audio an act's
-hold, a pause, a failure or the session's close kept from the room read "not confirmed heard" and
+longer in a long answer. Until then they read "not confirmed heard yet". Words whose audio a
+pause, a failure or the session's close kept from the room read "not confirmed heard" and
 do not enter the next session. A late answer's words appear under held; after the recording
 session ends they read "held, not played".
 After a reconnect, the page clears its cached voice record before reading it again.
 With Deepgram (voice C), a reply's words appear under what Wispr said once Deepgram has sent all
 of the reply's audio (its AgentAudioDone) and all of that audio has played; until then they read
-"not confirmed heard yet". Words whose audio an act's hold, a pause, a failure or the session's
-close kept from the room read "not confirmed heard" and do not enter the next session; so do the
-words of a reply that an act's hold meets before its audio has all played, and of a reply that
-begins during that hold. A reply that the room speaks over before Deepgram has sent all of its
+"not confirmed heard yet". Words whose audio a pause, a failure or the session's close kept from
+the room read "not confirmed heard" and do not enter the next session. A reply that the room
+speaks over before Deepgram has sent all of its
 audio reads "not confirmed heard" as a whole, and the part the room heard does not enter the next
 session either: Deepgram's text is not aligned to its audio. A reply that never gets its
 AgentAudioDone is never confirmed. A late answer's words, which a hold kept from the room in full or
@@ -767,8 +766,7 @@ answer's first audio and the moment its text arrived, with margins measured on t
 - Case 2: when GPT-Live's audio ends mid-word, the whole word is recorded as heard.
 
 Audio that comes more than 1.86 s after GPT-Live's last text makes every word not yet decided
-unknown. A word whose window reaches an act hold is not confirmed even if its
-audio played before the hold. If a window contains loud audio from more than one speech, its words
+unknown. If a window contains loud audio from more than one speech, its words
 are unknown rather than assigned to either speech. A fragment of text takes the worst outcome of
 the words it holds. Audio with no transcript has no recorded words. GPT-Live's own stop on a
 barge-in drops no audio, so words up to the stop confirm. A timeline reset makes the rest of that
@@ -803,15 +801,12 @@ validate, without guessing a project name.
 
 When a requested write has the required information, Wispr proceeds without asking for a
 confirmation. It asks for information that is missing or ambiguous, such as the destination
-project. Before each Dispatch write or undo, Wispr speaks one sentence saying what it will do
-and where, without reading the content, then waits 10 seconds from the end of the sentence.
-Say "cancel" in that window to stop it. Model audio is held during the window; the room can
-still speak. The record labels the held audio's words "not confirmed heard". A pause or light hold
-cancels a waiting write without speaking.
-After a write Wispr says its key. If Dispatch refuses the write, Wispr says it could not write
-and plays the error sound; if Wispr cannot say the read-back, it writes nothing, plays the error
-sound and tells the voice the write failed. If a write or undo is refused, the voice is told to
-say that it was not done, and why. The session page shows each Dispatch write or agent message and
+project. A Dispatch write or undo, like an agent message, runs as soon as the voice asks for it:
+nothing is read back first and there is no window to cancel it in. A pause, a light hold, a press
+of the Jabra's Mute button or the voice turned off stops a write not yet sent. The voice is
+given the write's key and says the outcome in its own answer. If a write or undo is refused or
+fails, the voice is told to say that it was not done, and why. The session page shows each
+Dispatch write or agent message and
 its outcome, and the reason of one that was refused or failed. Of an answer from Dispatch or Envoy,
 the reason keeps a fixed description, the HTTP status and the error code when it is a machine code
 (upper case, digits and underscores, such as `NOT_FOUND`); of any other failure of a call to
@@ -827,8 +822,8 @@ message. A withdrawal cannot erase a message the recipient already received. Wit
 token, Dispatch writes are unavailable; with Envoy configured, undo can still withdraw messages.
 Undo takes back each act once: an act stays taken back once an undo's delete, retraction, close
 or withdrawal succeeded, even if the record of that failed, until the service restarts. An undo
-reserves its act only while it waits for or runs its read-back and write; a cancelled undo leaves
-the act undoable. When undo cannot take back the act named, it is refused with the reason
+reserves its act only while it runs; an undo stopped before it was sent leaves the act undoable.
+When undo cannot take back the act named, it is refused with the reason
 (cancelled, refused, failed, not finished, no recorded outcome, already undone, or a kind undo
 does not take back) and the acts of the session it can take back, newest first, each with its
 kind, target and the start of its text, so the voice can name one or ask the room.
@@ -865,8 +860,7 @@ What the voice hears, and where the room's words go:
   its Dispatch search words and reads go to Dispatch, and what Dispatch returns goes to OpenAI.
   A requested write sends its text to Dispatch; deleting the local recording or transcript does
   not recall it. For meeting notes, the transcript so far goes to the configured summarization
-  provider, and the resulting summary goes to Dispatch. The read-back and outcome sentences go to
-  the text-to-speech provider `tts.model` names.
+  provider, and the resulting summary goes to Dispatch.
   Between exchanges the session stays open with its input muted: no room audio goes, only the
   result of a function call that was still running and the unit's word that the room has not heard
   an answer. A pause, a light hold, a press of the Jabra's Mute button and shutdown close GPT-Live's session within 500 ms,

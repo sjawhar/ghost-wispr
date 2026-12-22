@@ -50,7 +50,7 @@ type timelineProduct struct {
 func timelineProductFor(ctx context.Context, cfg *config.Config, logger *slog.Logger) *timelineProduct {
 	keys := &projectKeys{}
 	unitProjectKeys(ctx, cfg, logger, keys)
-	set := voiceFunctions(unitDispatch(cfg, logger), timelineNoRecord{}, nil, timelineNoRecord{}, newUnitAgents(cfg, &envoyLifetime{}, logger), nil,
+	set := voiceFunctions(unitDispatch(cfg, logger), timelineNoRecord{}, nil, timelineNoRecord{}, newUnitAgents(cfg, &envoyLifetime{}, logger),
 		voiceFunctionOptions{projectKeys: keys.Get})
 	return &timelineProduct{functions: set.Functions}
 }

@@ -269,7 +269,6 @@ type session struct {
 	mu            sync.Mutex
 	closed        bool
 	holdAudio     bool
-	actHeld       bool
 	playbackReady bool          // first HoldAudio installs the loop's playback state
 	ready         chan struct{} // closed once the first HoldAudio's state is in force: a speech's play loop waits for it
 	resampler     resampler
@@ -406,13 +405,11 @@ const (
 	deliverySkipped deliveryDisposition = iota
 	deliverySubmitted
 	deliveryPlainHeld
-	deliveryActHeld
 	deliveryDropped
 )
 
 // deliverySpan is what became of one 20 ms frame of a delta: skipped,
-// submitted to playback at its first index there, held plainly or for an act,
-// or dropped.
+// submitted to playback at its first index there, held, or dropped.
 type deliverySpan struct {
 	start, end int64
 	kind       deliveryDisposition
@@ -1211,18 +1208,11 @@ func (s *session) outputAudio(delta string) {
 		s.trace(TraceEvent{Kind: TraceAudio, N: start, Audio: slices.Clone(pcm)})
 	}
 	inside, opened, closed := s.seg.add(pcm)
-	kind := deliverySkipped
-	if s.holdAudio {
-		kind = deliveryPlainHeld
-		if s.actHeld {
-			kind = deliveryActHeld
-		}
-	}
 	if s.holdAudio {
 		if opened {
 			s.segID = s.heldSpeechLocked()
 		}
-		s.addDispositionLocked(start, pcm, kind, s.segID)
+		s.addDispositionLocked(start, pcm, deliveryPlainHeld, s.segID)
 		// Only voiced audio is an answer's: the quiet of a speech's last 2 s
 		// carries no delegation's answer.
 		if inside && s.seg.voiced {
@@ -1235,7 +1225,7 @@ func (s *session) outputAudio(delta string) {
 		s.mu.Unlock()
 		return
 	}
-	s.addDispositionLocked(start, pcm, kind, 0)
+	s.addDispositionLocked(start, pcm, deliverySkipped, 0)
 	if !inside {
 		if len(s.recent) == cap(s.recent) {
 			s.recent = append(s.recent[:0], s.recent[1:]...)
@@ -1849,19 +1839,14 @@ func (s *session) Answer(ctx context.Context, callID string, result tools.Result
 	return nil
 }
 
-func (s *session) HoldAudio(hold bool) {
-	s.HoldAudioMode(hold, false)
-}
-
-// HoldAudioMode holds or releases the voice's audio. A hold that starts in a
+// HoldAudio holds or releases the voice's audio. A hold that starts in a
 // speech cuts what of it plays (the Output's Cancel) and keeps its id for the
 // held part (D5); a release closes the held speech, and the next loud delta
 // opens a new one, which plays.
-func (s *session) HoldAudioMode(hold, discard bool) {
+func (s *session) HoldAudio(hold bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	wasReady, wasHeld := s.playbackReady, s.holdAudio
-	s.actHeld = hold && discard
 	if !wasReady {
 		s.playbackReady = true
 		// Playback is ready once the hold or release is in force, still under
@@ -1902,10 +1887,6 @@ func (s *session) HoldAudioMode(hold, discard bool) {
 		s.endSpeechLocked(sp.id, true)
 		s.cutLocked(sp)
 	}
-	cause := deliveryPlainHeld
-	if discard {
-		cause = deliveryActHeld
-	}
 	if s.cutCause == nil {
 		s.cutCause = make(map[*audio.Playback]deliveryDisposition)
 	}
@@ -1917,7 +1898,7 @@ func (s *session) HoldAudioMode(hold, discard bool) {
 		}
 		settled, gone := span.playback.Settled()
 		if !gone {
-			s.cutCause[span.playback] = cause
+			s.cutCause[span.playback] = deliveryPlainHeld
 			cut = cut || settled < span.first+span.end-span.start
 		}
 	}

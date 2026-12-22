@@ -532,66 +532,6 @@ func TestHoldingCutsTheSpeechPlaying(t *testing.T) {
 	}
 }
 
-// TestAnActsHoldMakesEveryReplyItMeetsUnknown fails if, once an act's hold
-// begins (HoldAudioMode with discard), the reply it cut, the words that reply
-// sends during the hold and after it, or a reply that begins while the hold
-// lasts are anything but unknown, or are in Saved; or if a reply after the
-// call's answer, which the room hears whole, is not confirmed. A plain hold
-// holds the words instead (TestHeldAudioIsDroppedAndItsWordsReported).
-func TestAnActsHoldMakesEveryReplyItMeetsUnknown(t *testing.T) {
-	o := open(t, s1Set...)
-	l := newTalkLog(t, o)
-	mode, ok := o.conv.(voice.AudioHoldMode)
-	if !ok {
-		t.Fatal("the session has no hold mode for an act's hold")
-	}
-	o.conn.ConversationText("assistant", "Here is a long answer.")
-	o.conn.Audio(tone(2*time.Second, 3000))
-	l.until("the reply to start", func() bool { return l.count(voice.SpeechStarted) > 0 })
-	mode.HoldAudioMode(true, true)
-	started, _ := l.fragment("Here is a long answer.")
-	if got := replyOutcome(o, started.Speech); got != voice.OutcomeUnknown {
-		t.Fatalf("the cut reply is %s once HoldAudioMode returned, want unknown", outcomeName(got))
-	}
-	if got := l.decided("Here is a long answer."); got != voice.OutcomeUnknown {
-		t.Fatalf("the cut reply's words are %s, want unknown", outcomeName(got))
-	}
-	o.conn.ConversationText("assistant", "I will write that.")
-	o.conn.Audio(tone(200*time.Millisecond, 3000))
-	o.conn.AgentAudioDone()
-	l.barrier()
-	if got := l.outcomeOf("I will write that."); got != voice.OutcomeUnknown {
-		t.Fatalf("the cut reply's words during the hold are %s, want unknown", outcomeName(got))
-	}
-	l.through("Another question?")
-	n := len(o.speaker.starts())
-	speak(o.conn, "A reply begun in the hold.", 100*time.Millisecond, 2500)
-	if got := l.decided("A reply begun in the hold."); got != voice.OutcomeUnknown {
-		t.Fatalf("a reply begun in the hold is %s, want unknown", outcomeName(got))
-	}
-	mode.HoldAudioMode(false, false)
-	o.conn.ConversationText("assistant", "It is done.")
-	if got := l.decided("It is done."); got != voice.OutcomeUnknown {
-		t.Fatalf("the words of the reply begun in the hold, after it, are %s, want unknown", outcomeName(got))
-	}
-	if got := len(o.speaker.starts()); got != n {
-		t.Fatalf("the reply begun in the hold began %d speeches", got-n)
-	}
-	answerCall(t, o, "fc_1")
-	speak(o.conn, "It ships on Friday.", 60*time.Millisecond, 2000)
-	if got := l.decided("It ships on Friday."); got != voice.OutcomeConfirmed {
-		t.Fatalf("the answer after the hold is %s, want confirmed", outcomeName(got))
-	}
-	for _, words := range []string{"Here is a long answer.", "I will write that.", "A reply begun in the hold.", "It is done."} {
-		if savedHolds(o.conv, words) {
-			t.Fatalf("Saved() keeps %q, which the room did not hear: %+v", words, o.conv.Saved())
-		}
-	}
-	if !savedHolds(o.conv, "It ships on Friday.") {
-		t.Fatalf("Saved() lost the answer the room heard: %+v", o.conv.Saved())
-	}
-}
-
 // answerCall has Deepgram call dispatch_read as id, and answers it.
 func answerCall(t *testing.T, o *opened, id string) {
 	t.Helper()

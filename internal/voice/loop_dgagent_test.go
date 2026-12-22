@@ -75,11 +75,8 @@ func (f *heldTools) Run(ctx context.Context, c tools.Call) tools.Result {
 	}
 }
 
-func (*heldTools) Heard(string, time.Time)    {}
-func (*heldTools) Busy() bool                 { return false }
-func (*heldTools) Sending() bool              { return false }
-func (*heldTools) SetActHooks(tools.ActHooks) {}
-func (*heldTools) Cancel(string)              {}
+func (*heldTools) Sending() bool { return false }
+func (*heldTools) Cancel(string) {}
 
 // answer releases call id with an ok result.
 func (f *heldTools) answer(id string) {

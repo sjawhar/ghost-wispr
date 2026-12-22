@@ -573,8 +573,9 @@ func TestPendingSaidKeepsSpeechOwnersAndExchangesSeparate(t *testing.T) {
 	}
 }
 
-// An audio end is not a transcript end: holds cut playback before the vendor
-// finishes Said, and the same owner can receive text even after the exchange.
+// An audio end is not a transcript end: a speech's audio can end before the
+// vendor finishes Said, and the same owner can receive text even after the
+// exchange.
 func TestHeldAndLateSaidKeepsOneRowPerOwner(t *testing.T) {
 	runParallel(t)
 	for _, lc := range lifecycles {
@@ -584,17 +585,12 @@ func TestHeldAndLateSaidKeepsOneRowPerOwner(t *testing.T) {
 			c.setPending(1)
 			c.send(TalkEvent{Kind: SpeechStarted, Speech: 11})
 			c.send(TalkEvent{Kind: Said, Speech: 11, Fragment: "a", Text: "  It ships Fri"})
-			r.tools.mu.Lock()
-			hooks := r.tools.hooks[len(r.tools.hooks)-1]
-			r.tools.mu.Unlock()
-			hooks.HoldVoiceAudio(true)
 			c.send(TalkEvent{Kind: SpeechEnded, Speech: 11})
 			c.send(TalkEvent{Kind: Said, Speech: 11, Fragment: "b", Text: "day"})
 			drainRecord(t, r)
 			if rows := r.rec.rows("said"); len(rows) != 0 {
-				t.Fatalf("the cut's SpeechEnded finalized its transcript: %+v", rows)
+				t.Fatalf("the speech's SpeechEnded finalized its transcript: %+v", rows)
 			}
-			hooks.HoldVoiceAudio(false)
 			r.quiet()
 			drainRecord(t, r)
 			rows := r.rec.rows("said")

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
@@ -18,8 +19,8 @@ import (
 
 var errToolRowWrite = errors.New("injected tool row write failure")
 
-// noHolderAgents finds no live holder for any role, and noAudibleEnd's
-// read-back has no audible end: neither reaches a backend write or send.
+// noHolderAgents finds no live holder for any role, and noBackendWriter
+// fails each comment: no write or send leaves the test.
 type noHolderAgents struct{ tools.Agents }
 
 func (*noHolderAgents) Role(context.Context, string) (envoy.RoleHolder, error) {
@@ -28,10 +29,8 @@ func (*noHolderAgents) Role(context.Context, string) (envoy.RoleHolder, error) {
 
 type noBackendWriter struct{ tools.Writer }
 
-type noAudibleEnd struct{}
-
-func (noAudibleEnd) Say(context.Context, string) (monoclock.Stamp, error) {
-	return monoclock.Stamp{}, tools.ErrNoAudibleEnd
+func (*noBackendWriter) Comment(context.Context, string, string) (dispatch.Created, error) {
+	return dispatch.Created{}, errors.New("no backend")
 }
 
 // toolRowFailingStore fails the tool rows' writes on request: a write row's
@@ -95,7 +94,7 @@ func TestDeliverySettledDoesNotCoverToolRows(t *testing.T) {
 				lines := make(chan settledLine, 2)
 				r := newLoopRig(t, true, func(cfg *LoopConfig, rig *loopRig) {
 					cfg.Recorder = store
-					cfg.Tools = tools.New(&tools.Config{Store: store, Agents: &noHolderAgents{}, Writer: &noBackendWriter{}, Speak: noAudibleEnd{}})
+					cfg.Tools = tools.New(&tools.Config{Store: store, Agents: &noHolderAgents{}, Writer: &noBackendWriter{}})
 					timing := cfg.Timing
 					cfg.Timing = func(event, session string, at monoclock.Stamp, kv ...any) {
 						timing(event, session, at, kv...)
@@ -136,9 +135,6 @@ func TestDeliverySettledDoesNotCoverToolRows(t *testing.T) {
 					t.Fatal("control: the loop did not take the call")
 				}
 				eventually(t, "the call's answer", func() bool { return len(c.answersNow()) == 1 })
-				if history == "act_status" {
-					eventually(t, "the act runner to finish", func() bool { return !r.l.cfg.Tools.Busy() })
-				}
 				for _, e := range []TalkEvent{
 					{Kind: SpeechStarted, Speech: 41, At: r.clock.Now()},
 					{Kind: Said, Speech: 41, Fragment: "answer", Text: "It is done."},

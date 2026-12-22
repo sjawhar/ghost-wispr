@@ -30,8 +30,7 @@ const (
 	stepTurn                        // the room's turn (ConversationText user)
 	stepAnswer                      // a call of a declared function, and its answer
 	stepPlain                       // a plain hold (HoldAudio true)
-	stepAct                         // an act's hold (HoldAudioMode true, true)
-	stepRelease                     // the hold ends (HoldAudioMode false, false)
+	stepRelease                     // the hold ends (HoldAudio false)
 	stepCut                         // the room speaks over the agent (UserStartedSpeaking)
 	stepDrain                       // the blocked speaker takes audio from now on
 	stepPlayed                      // the speaker takes audio, and the step waits until it has every whole sample sent so far
@@ -53,7 +52,7 @@ func (s step) String() string {
 		return fmt.Sprintf("t%d", s.reply+1)
 	default:
 		return map[stepKind]string{
-			stepTurn: "turn", stepAnswer: "answer", stepPlain: "plain", stepAct: "act",
+			stepTurn: "turn", stepAnswer: "answer", stepPlain: "plain",
 			stepRelease: "release", stepCut: "cut", stepDrain: "drain", stepPlayed: "played",
 		}[s.kind]
 	}
@@ -135,10 +134,7 @@ type pattern int
 const (
 	patternNone       pattern = iota // the control: no hold, cut or answer within a reply
 	patternPlain                     // a plain hold over a stretch
-	patternAct                       // an act's hold over a stretch
-	patternEscalation                // a plain hold that an act's hold then takes over
 	patternCut                       // the room's cut
-	patternActCut                    // the room's cut during an act's hold
 	patternAnswerHeld                // a call's answer, then a plain hold
 	patternPlayedCut                 // the room's cut once the speaker has played all it was sent
 	patterns
@@ -154,20 +150,10 @@ func variant(order []step, p pattern, rng *rand.Rand) []step {
 	}
 	gap := func(from int) int { return from + rng.IntN(len(trace)-from+1) }
 	switch p {
-	case patternPlain, patternAct:
-		kind := stepPlain
-		if p == patternAct {
-			kind = stepAct
-		}
-		i := gap(0)
-		insert(i, step{kind: kind})
-		insert(gap(i+1), step{kind: stepRelease})
-	case patternEscalation:
+	case patternPlain:
 		i := gap(0)
 		insert(i, step{kind: stepPlain})
-		j := gap(i + 1)
-		insert(j, step{kind: stepAct})
-		insert(gap(j+1), step{kind: stepRelease})
+		insert(gap(i+1), step{kind: stepRelease})
 	case patternCut:
 		insert(gap(0), step{kind: stepCut})
 	case patternPlayedCut:
@@ -182,12 +168,6 @@ func variant(order []step, p pattern, rng *rand.Rand) []step {
 		i := dones[rng.IntN(len(dones))]
 		insert(i, step{kind: stepPlayed})
 		insert(i+1, step{kind: stepCut})
-	case patternActCut:
-		i := gap(0)
-		insert(i, step{kind: stepAct})
-		j := gap(i + 1)
-		insert(j, step{kind: stepCut})
-		insert(gap(j+1), step{kind: stepRelease})
 	case patternAnswerHeld:
 		var legal []int
 		for i := range len(trace) + 1 {
@@ -226,13 +206,12 @@ func answerLegal(prefix []step) bool {
 
 // TestEveryInterleavingKeepsTheDeliveryContract fails if, in any generated
 // order of one to three replies' words, split audio and AgentAudioDone, with
-// plain holds and act holds and their release, plain-to-act escalation,
-// call answers, the room's cuts (one once the speaker played all it was
-// sent), replies first seen during a hold, and the speaker draining before
-// or after AgentAudioDone, the session breaks K1's delivery contract as an
-// independent model reads it after every step. Every order runs (4, 26 and
-// 182 of one, two and three replies): one reply with every pattern, more
-// with the control and two patterns its seed picks.
+// plain holds and their release, call answers, the room's cuts (one once the
+// speaker played all it was sent), replies first seen during a hold, and the
+// speaker draining before or after AgentAudioDone, the session breaks K1's
+// delivery contract as an independent model reads it after every step.
+// Every order runs (4, 26 and 182 of one, two and three replies): one reply
+// with every pattern, more with the control and two patterns its seed picks.
 //
 // It is checked before and after every step, each check after an event
 // fence through the session's own queue (talkLog.fence), so a decision a
@@ -243,12 +222,10 @@ func answerLegal(prefix []step) bool {
 //     it (positive delivery);
 //   - each fragment decided once, after its Said, and every fragment decided
 //     by Closed: unknown never changes;
-//   - words of a reply an act's hold met before its AgentAudioDone, or that
-//     began during an act's hold, or that the room cut before its
-//     AgentAudioDone, unknown already at the step that rules it, and never
-//     in Saved, whatever later played; so too, while the blocked device has
-//     taken no voiced frame, every begun reply an act's hold or a cut meets
-//     that no plain hold met first;
+//   - words of a reply the room cut before its AgentAudioDone, unknown
+//     already at the step that rules it, and never in Saved, whatever later
+//     played; so too, while the blocked device has taken no voiced frame,
+//     every begun reply a cut meets that no plain hold met first;
 //   - with plain holds alone, no words unknown: what a plain hold kept from
 //     the room is held, which the loop gives the next session as Seed.Held
 //     (TestALateAnswerIsHeldAndPlaysOnGoAhead), never Saved;
@@ -306,10 +283,9 @@ type deliveryModel struct {
 	sealed    []int // the step of each reply's AgentAudioDone, -1 before it
 	unknown   []string
 	plainMet  []bool // a plain hold met the reply: it may be decided held first
-	act, held bool   // an act's hold, or any hold, lasts
 	plain     bool   // a plain hold lasts
 	gateOpen  bool   // the device takes voiced frames: before it, no sample of any reply can settle
-	onlyPlain bool   // no act's hold, cut or answer within a reply so far
+	onlyPlain bool   // no cut or answer within a reply so far
 }
 
 func newDeliveryModel(replies int, block bool) *deliveryModel {
@@ -352,22 +328,16 @@ func (m *deliveryModel) apply(i int, s step) {
 		if m.first[s.reply] < 0 {
 			m.first[s.reply] = i
 			m.plainMet[s.reply] = m.plain
-			if m.act {
-				m.unknown[s.reply] = "it began during an act's hold"
-			}
 		}
 	case stepDone:
 		m.sealed[s.reply] = i
-	case stepAct:
-		m.act, m.held, m.onlyPlain = true, true, false
-		m.meet("an act's hold met it before its AgentAudioDone", "an act's hold met it before the device took any audio")
 	case stepPlain:
-		m.held, m.plain = true, true
+		m.plain = true
 		for r := range m.first {
 			m.plainMet[r] = m.plainMet[r] || m.first[r] >= 0
 		}
 	case stepRelease:
-		m.act, m.held, m.plain = false, false, false
+		m.plain = false
 	case stepCut:
 		m.onlyPlain = false
 		m.meet("the room cut it before its AgentAudioDone", "the room cut it before the device took any audio")
@@ -382,11 +352,11 @@ func (m *deliveryModel) apply(i int, s step) {
 	}
 }
 
-// meet rules unknown each reply an act's hold or the room's cut meets
-// before its AgentAudioDone (unsealed), and, while the device has taken no
-// voiced frame, each reply that has begun at all: none of its samples can
-// have settled, so it cannot have been confirmed first. A reply a plain
-// hold met may have been decided held first, and is left out of the latter.
+// meet rules unknown each reply the room's cut meets before its
+// AgentAudioDone (unsealed), and, while the device has taken no voiced
+// frame, each reply that has begun at all: none of its samples can have
+// settled, so it cannot have been confirmed first. A reply a plain hold met
+// may have been decided held first, and is left out of the latter.
 func (m *deliveryModel) meet(unsealed, untaken string) {
 	for r := range m.first {
 		switch {
@@ -466,7 +436,6 @@ func runDeliveryTrace(t *testing.T, replies int, trace []step, block bool, p pat
 	o, d := openSampleOutput(t, block, function("dispatch_read"))
 	l := newTalkLog(t, o)
 	m := newDeliveryModel(replies, block)
-	mode := o.conv.(voice.AudioHoldMode)
 	calls := 0
 	for i, s := range trace {
 		l.fence()
@@ -502,10 +471,8 @@ func runDeliveryTrace(t *testing.T, replies int, trace []step, block bool, p pat
 			o.conn.ExpectResponse(t)
 		case stepPlain:
 			o.conv.HoldAudio(true)
-		case stepAct:
-			mode.HoldAudioMode(true, true)
 		case stepRelease:
-			mode.HoldAudioMode(false, false)
+			o.conv.HoldAudio(false)
 		case stepCut:
 			o.conn.UserStartedSpeaking()
 			l.barrier()
@@ -537,7 +504,7 @@ func runDeliveryTrace(t *testing.T, replies int, trace []step, block bool, p pat
 		}
 	}
 	decided := func() bool { return len(l.said) == texts && len(l.outcome) == texts }
-	if p == patternNone || m.onlyPlain && !m.act {
+	if p == patternNone || m.onlyPlain {
 		// Every reply is sealed and nothing stops its audio but a plain
 		// hold: each is decided before Close.
 		l.until("every fragment decided", decided)

@@ -26,7 +26,6 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
-	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
 )
 
@@ -74,7 +73,6 @@ type replayDeps struct {
 	// voice is the voice of a run of engine, whose config is cfg (the model
 	// it compares set); nil: the voice engine names, built from cfg.
 	voice     func(engine string, cfg *config.Config) voice.Voice
-	speak     tools.Speaker // nil: the read-back speaker over the config's speech
 	openDrive func(context.Context) (deletionRecordingSource, error)
 	// tempDir is where the replay makes its scratch folder; "": the
 	// system's temporary folder (os.TempDir).

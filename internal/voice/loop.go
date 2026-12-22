@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
-	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
@@ -54,10 +53,8 @@ type LoopConfig struct {
 	Notice func(context.Context, string, string, string) error
 	// Clock supplies the time and timers; nil uses the real clock.
 	Clock LoopTime
-	// Logf is where the loop logs its lines and its acts' timing lines (a
-	// replay's redacted output); nil logs them as the unit does: its lines
-	// through the log package, the act timing lines on slog's default
-	// logger.
+	// Logf is where the loop logs its lines (a replay's redacted output);
+	// nil logs them through the log package, as the unit does.
 	Logf func(format string, args ...any)
 }
 
@@ -78,10 +75,7 @@ func (realLoopClock) AfterFunc(d time.Duration, f func()) interface{ Stop() bool
 type Tools interface {
 	Functions() []tools.Function
 	Run(context.Context, tools.Call) tools.Result
-	Heard(string, time.Time)
-	Busy() bool
 	Sending() bool
-	SetActHooks(tools.ActHooks)
 	Cancel(string)
 }
 
@@ -191,14 +185,12 @@ type Loop struct {
 	ex             *loopExchange // the open exchange; at most one is
 	floor          chan struct{} // closed once no exchange is open
 	talks          []*talk       // the voice's conversations, open or closing
-	hooksTalk      *talk         // whose act hooks the function set holds (actHooksLocked)
 	numbers        map[string]int
 	recent         []TurnText
 	saved          []SeedTurn // the saved conversation of savedFor
 	savedFor       string
 	nextOwn        uint64
 	own            []ownWords
-	actSpeech      []*loopActSpeech
 	ended          time.Time                // when the voice last stopped speaking
 	speeches       map[uint64]*loopExchange // the Output's voice speeches, by number
 	sounds         map[*loopSound]struct{}  // sounds playing on the chime input
@@ -241,9 +233,7 @@ type talk struct {
 	audioShut bool
 
 	inExchange   bool
-	actHolds     int
 	held         bool
-	discardAudio bool
 	muted        bool
 	speaking     bool
 	speechID     uint64               // the speech it speaks now
@@ -265,15 +255,7 @@ type talk struct {
 	// a close during the open stops it, and no session opens after.
 	openCtx    context.Context
 	openCancel context.CancelFunc
-	actCtx     context.Context
-	actCancel  context.CancelFunc
 	stopped    chan struct{} // closed as it begins to close
-}
-
-// loopActSpeech keeps the capture span even when its transcript arrives late.
-type loopActSpeech struct {
-	start, end time.Time
-	words      map[string]bool
 }
 
 // loopExchange is one exchange: from a wake to the quiet that ends it.
@@ -631,9 +613,6 @@ func (l *Loop) consentLocked(reason string, keep bool) {
 	}
 	l.timingLocked("stop", sessionID, monoclock.Now(), "reason", reason)
 	for _, tk := range slices.Clone(l.talks) {
-		if tk.actCancel != nil {
-			tk.actCancel()
-		}
 		tk.paused = true
 		if tk.closing {
 			l.closeNowLocked(tk, !keep, string(tools.StatusRefused))
@@ -736,10 +715,10 @@ func (l *Loop) exErrorLocked(ex *loopExchange) {
 // playLocked plays pcm on the chime input, in 20 ms frames, calling first
 // with the time of its first frame; a consent event cuts it.
 func (l *Loop) playLocked(pcm []byte, first func(at monoclock.Stamp)) {
-	l.playWhenLocked(pcm, first, nil, "", nil)
+	l.playWhenLocked(pcm, first, nil, "")
 }
 
-func (l *Loop) playWhenLocked(pcm []byte, first func(at monoclock.Stamp), allowed func() bool, sessionID string, ended func(monoclock.Stamp)) {
+func (l *Loop) playWhenLocked(pcm []byte, first func(at monoclock.Stamp), allowed func() bool, sessionID string) {
 	out := l.cfg.Output
 	if out == nil || l.closed {
 		return
@@ -749,50 +728,20 @@ func (l *Loop) playWhenLocked(pcm []byte, first func(at monoclock.Stamp), allowe
 	l.sounds[s] = struct{}{}
 	l.gs.spawn(func() {
 		defer cancel()
-		owner := new(byte)
-		var ends chan audio.SpeechEvent
-		if ended != nil {
-			ends = make(chan audio.SpeechEvent, 1)
-			remove := out.OnSpeech(func(e audio.SpeechEvent) {
-				if e.Input == audio.InputChime && e.Owner == owner && !e.Started {
-					select {
-					case ends <- e:
-					default:
-					}
-				}
-			})
-			defer remove()
-		}
-		pb := out.Begin(audio.InputChime, owner)
+		pb := out.Begin(audio.InputChime, new(byte))
 		const frame = 960 // 20 ms at 24 kHz mono PCM16
-		complete := true
 		for off := 0; off < len(pcm); off += frame {
 			if allowed != nil && !allowed() {
-				complete = false
 				break
 			}
 			if pb.Write(ctx, pcm[off:min(off+frame, len(pcm))], ChimeFormat) != nil {
-				complete = false
 				break
 			}
 			if off == 0 {
 				first(monoclock.Now())
 			}
 		}
-		if pb.Drain(ctx) == nil && complete && ended != nil {
-			// Output holds the end event until the device has accounted for
-			// the last sample. If this sound shared an earlier speech, its
-			// owner is different and no act-specific end can be claimed.
-			select {
-			case e := <-ends:
-				length := time.Duration(len(pcm)/2) * time.Second / time.Duration(ChimeFormat.SampleRate)
-				if !e.Cancelled && e.Played >= length && !e.AudibleEnd.IsZero() && e.AudibleEndMono > 0 {
-					ended(monoclock.Stamp{Wall: e.AudibleEnd, Mono: e.AudibleEndMono})
-				}
-			case <-ctx.Done():
-			case <-time.After(2 * time.Second):
-			}
-		}
+		_ = pb.Drain(ctx)
 		l.mu.Lock()
 		delete(l.sounds, s)
 		l.mu.Unlock()
@@ -816,8 +765,7 @@ func (l *Loop) RememberTranscript(t *Transcript, own bool) {
 }
 
 // OnTranscript reads one Deepgram result. A wake opens an exchange; any room
-// result while one is open is its heard text and keeps its input open. Every
-// final word reaches the function set, Wispr's own words included.
+// result while one is open is its heard text and keeps its input open.
 func (l *Loop) OnTranscript(t *Transcript) {
 	// A Finalize reply, or a result that arrived while the gate was closed,
 	// is about audio from before a stop.
@@ -863,30 +811,11 @@ func (l *Loop) OnTranscript(t *Transcript) {
 		}
 	}
 	l.unlock()
-	if t.IsFinal && l.cfg.Tools != nil {
-		hearWords(t, l.cfg.Tools.Heard)
-	}
 }
 
 // OnUtteranceEnd is Deepgram's UtteranceEnd. The voice hears the room's turn
 // itself, so the loop reads none.
 func (*Loop) OnUtteranceEnd(int, bool, time.Time, monoclock.Stamp) {}
-
-// hearWords gives heard each word of t with the time it was captured, or the
-// whole of an untimed result with when its audio began.
-func hearWords(t *Transcript, heard func(string, time.Time)) {
-	if len(t.Words) == 0 {
-		at := t.From
-		if at.IsZero() {
-			at = t.At
-		}
-		heard(strings.TrimSpace(t.Text), at)
-		return
-	}
-	for i := range t.Words {
-		heard(t.Words[i].Text, t.heardAt(&t.Words[i]))
-	}
-}
 
 func (l *Loop) wakeOf(t *Transcript) (transcript.Match, bool) {
 	if l.cfg.Detector == nil {
@@ -1001,7 +930,6 @@ func (l *Loop) wakeLocked(t *Transcript, m transcript.Match, now time.Time) {
 			tk.push(f)
 		}
 	})
-	l.actHooksLocked(tk)
 	l.armQuietLocked(ex)
 }
 
@@ -1032,14 +960,12 @@ func (l *Loop) talkForLocked(v Voice, ex *loopExchange) (tk *talk, unmuted <-cha
 		}
 	}
 	openCtx, openCancel := context.WithCancel(l.ctx)
-	actCtx, actCancel := context.WithCancel(l.ctx)
 	tk = &talk{
 		source: v, keeps: v.KeepsSession(), openSeq: ex.openSeq, sessionID: ex.sessionID,
 		ops: newLoopQueue(), calls: map[string]*loopCall{}, toldHeld: map[uint64]bool{}, audible: map[uint64]bool{}, startedAt: map[uint64]time.Time{},
 		audio: make(chan audio.Frame, loopAudioQueue), gone: make(chan struct{}), stopped: make(chan struct{}),
 		eventsDone: make(chan struct{}),
 		openCtx:    openCtx, openCancel: openCancel,
-		actCtx: actCtx, actCancel: actCancel,
 	}
 	l.talks = append(l.talks, tk)
 	start := &Start{SessionID: ex.sessionID, Audio: tk.audio, Out: l.cfg.Output}
@@ -1159,7 +1085,7 @@ wait:
 		return
 	}
 	tk.conv = conv
-	holdConversation(conv, tk.held || tk.closing, tk.actHolds > 0)
+	conv.HoldAudio(tk.held || tk.closing)
 	if tk.closing {
 		// Closed while it opened, and opened all the same: it said nothing to
 		// keep. Its events are still read, so a call it sends late is refused
@@ -1738,201 +1664,18 @@ func (l *Loop) contextLocked(tk *talk, text string) {
 	})
 }
 
-// holdConversation sends an act's discard mode when the backend supports it.
-func holdConversation(conv Conversation, held, discard bool) {
-	if mode, ok := conv.(AudioHoldMode); ok {
-		mode.HoldAudioMode(held, discard)
-	} else {
-		conv.HoldAudio(held)
-	}
-}
-
-// holdLocked holds late answers, and discards audio during an act's read-back
-// and cancellation window.
+// holdLocked holds the voice's audio outside an exchange: a late answer.
 func (l *Loop) holdLocked(tk *talk) {
-	held := !tk.inExchange || tk.actHolds > 0
-	discard := tk.actHolds > 0
-	if held == tk.held && discard == tk.discardAudio {
+	held := !tk.inExchange
+	if held == tk.held {
 		return
 	}
-	tk.held, tk.discardAudio = held, discard
+	tk.held = held
 	if !held && tk.speaking {
 		tk.audible[tk.speechID] = true // the rest of the speech plays
 	}
 	if tk.conv != nil {
-		holdConversation(tk.conv, held, discard)
-	}
-}
-
-func (l *Loop) actHoldTimingLocked(tk *talk, before int) {
-	if (before == 0) == (tk.actHolds == 0) {
-		return
-	}
-	at := monoclock.Now()
-	if ex := tk.current(); ex != nil {
-		l.exTimingLocked(ex, "act_hold", at, "on", tk.actHolds > 0)
-	} else {
-		l.timingLocked("act_hold", tk.sessionID, at, "on", tk.actHolds > 0)
-	}
-}
-
-// actHooksLocked gives the function set tk's act hooks: a write it admits
-// from now on runs its act with them (tools.Set.Run).
-func (l *Loop) actHooksLocked(tk *talk) {
-	l.hooksTalk = tk
-	hooks := l.hooksOf(tk)
-	l.later = append(l.later, func() {
-		if l.cfg.Tools != nil {
-			l.cfg.Tools.SetActHooks(hooks)
-		}
-	})
-}
-
-// rehookLocked moves the function set's act hooks, those of a talk that
-// closes, to the talk the room is in, or else the newest one still open. A
-// session an exchange stays open past its exchange while it owes an answer,
-// and can hand over a write once the talk of a later wake closed: that
-// write's act must not run with the closed talk's hooks, whose context its
-// close ended. With no talk open the function set keeps the closed talk's
-// hooks, as no conversation is left to hand over a write, and the loop
-// forgets that talk, which it must not keep reachable once gone.
-func (l *Loop) rehookLocked() {
-	if ex := l.ex; ex != nil && ex.talk != nil && !ex.talk.closing {
-		l.actHooksLocked(ex.talk)
-		return
-	}
-	for i := len(l.talks) - 1; i >= 0; i-- {
-		if tk := l.talks[i]; !tk.closing {
-			l.actHooksLocked(tk)
-			return
-		}
-	}
-	l.hooksTalk = nil
-}
-
-// errConversationClosed is the act runner's Tell to a talk that closed
-// before it was told.
-var errConversationClosed = errors.New("voice: the conversation is closed")
-
-// actTiming logs an act's timing line: when LoopConfig.Logf is set (a
-// replay's redacted output), as the loop's other lines go there, through
-// its journal, from the journal's goroutine; else on slog's default logger.
-func (l *Loop) actTiming(event, sessionID, actID string, at monoclock.Stamp) {
-	switch {
-	case l.cfg.Logf != nil && at.Mono == 0:
-		l.logf("voice act timing event=%s session_id=%s act=%s", event, sessionID, actID)
-	case l.cfg.Logf != nil:
-		l.logf("voice act timing event=%s session_id=%s act=%s at_mono_ns=%d", event, sessionID, actID, at.Mono)
-	case at.Mono == 0:
-		slog.Info("voice act timing", "event", event, "session_id", sessionID, "act", actID)
-	default:
-		slog.Info("voice act timing", "event", event, "session_id", sessionID, "act", actID, "at_mono_ns", at.Mono)
-	}
-}
-
-// hooksOf is the act runner's hooks for an exchange on tk.
-func (l *Loop) hooksOf(tk *talk) tools.ActHooks {
-	return tools.ActHooks{
-		Timing:  l.actTiming,
-		Context: tk.actCtx,
-		ErrorSound: func(sessionID, actID string) {
-			l.mu.Lock()
-			defer l.unlock()
-			if tk.actCtx.Err() != nil || tk.closing || l.closed || l.cfg.Red == nil || !l.cfg.Red() {
-				return
-			}
-			l.playWhenLocked(ErrorChime(), func(at monoclock.Stamp) {
-				l.mu.Lock()
-				defer l.unlock()
-				l.timingLocked("error_sound", tk.sessionID, at)
-			}, func() bool { return tk.actCtx.Err() == nil && l.cfg.Red() }, sessionID, func(at monoclock.Stamp) {
-				l.actTiming("failure_chime_end", sessionID, actID, at)
-			})
-		},
-		HoldVoiceAudio: func(hold bool) {
-			l.mu.Lock()
-			defer l.unlock()
-			before := tk.actHolds
-			if hold {
-				tk.actHolds++
-				now := l.now()
-				l.actSpeech = slices.DeleteFunc(l.actSpeech, func(s *loopActSpeech) bool {
-					return !s.end.IsZero() && s.end.Before(now.Add(-ownWordsKept))
-				})
-				l.actSpeech = append(l.actSpeech, &loopActSpeech{start: now})
-			} else if tk.actHolds > 0 {
-				tk.actHolds--
-				if n := len(l.actSpeech); n > 0 {
-					l.actSpeech[n-1].end = l.now()
-				}
-			}
-			l.actHoldTimingLocked(tk, before)
-			if !tk.closing {
-				l.holdLocked(tk)
-			}
-		},
-		HoldCancelWindow: func(hold bool) {
-			l.mu.Lock()
-			defer l.unlock()
-			before := tk.actHolds
-			if hold {
-				tk.actHolds++
-			} else if tk.actHolds > 0 {
-				tk.actHolds--
-			}
-			l.actHoldTimingLocked(tk, before)
-			if !tk.closing {
-				l.holdLocked(tk)
-			}
-		},
-		OwnSpeech: func(text string) {
-			l.mu.Lock()
-			defer l.unlock()
-			l.addOwnLocked(text, l.now(), 0)
-			if n := len(l.actSpeech); n > 0 {
-				words := make(map[string]bool)
-				for _, word := range strings.Fields(text) {
-					if w := normWord(word); w != "" {
-						words[w] = true
-					}
-				}
-				l.actSpeech[n-1].words = words
-			}
-		},
-		// Tell tells tk's voice text in turn with what else it is told, on
-		// its operation queue, which runs once its conversation is installed:
-		// the function set gives a write the hooks current when it admits it,
-		// tk's from its wake on, and a write of the conversation before can
-		// come before tk's opened. A closing talk is told nothing.
-		Tell: func(ctx context.Context, text string) error {
-			result := make(chan error, 1)
-			callCtx, cancel := context.WithTimeout(ctx, loopVoiceWait)
-			defer cancel()
-			l.mu.Lock()
-			if tk.closing {
-				l.mu.Unlock()
-				return errConversationClosed
-			}
-			tk.ops.push(func() {
-				l.mu.Lock()
-				closing := tk.closing
-				l.mu.Unlock()
-				if closing {
-					result <- errConversationClosed
-					return
-				}
-				result <- tk.conv.Context(callCtx, text)
-			})
-			l.mu.Unlock()
-			select {
-			case err := <-result:
-				return err
-			case <-callCtx.Done():
-				return callCtx.Err()
-			case <-tk.stopped:
-				return errConversationClosed
-			}
-		},
+		tk.conv.HoldAudio(held)
 	}
 }
 
@@ -1997,17 +1740,11 @@ func (ex *loopExchange) deadline() time.Time {
 	return last.Add(ExchangeQuietWait)
 }
 
-// quietWaited ends ex once its quiet ran out, unless an act of the function
-// set keeps it open.
+// quietWaited ends ex once its quiet ran out.
 func (l *Loop) quietWaited(ex *loopExchange) {
-	busy := l.cfg.Tools != nil && l.cfg.Tools.Busy()
 	l.mu.Lock()
 	defer l.unlock()
 	if l.closed || ex.ended || l.ex != ex || ex.talk != nil && ex.talk.speaking {
-		return
-	}
-	if busy {
-		ex.timer = l.after(loopCheckEvery, weakly(ex, l.quietWaited))
 		return
 	}
 	if d := ex.deadline().Sub(l.now()); d > 0 {
@@ -2101,9 +1838,7 @@ func (l *Loop) checkSoonLocked(tk *talk) {
 
 // checkTalk closes tk, out of its exchange, once its work is done: a kept
 // session muted loopIdleClose with nothing pending or playing, a session an
-// exchange with nothing pending, or at its cap whatever is. An act of the
-// function set's is work too: it may run with tk's hooks, and tk's close
-// would end it (its context is tk's).
+// exchange with nothing pending, or at its cap whatever is.
 func (l *Loop) checkTalk(tk *talk) {
 	l.mu.Lock()
 	conv := tk.conv
@@ -2113,14 +1848,13 @@ func (l *Loop) checkTalk(tk *talk) {
 	}
 	l.mu.Unlock()
 	pending := conv.Pending()
-	busy := l.cfg.Tools != nil && l.cfg.Tools.Busy()
 	l.mu.Lock()
 	defer l.unlock()
 	if l.closed || tk.closing || tk.inExchange {
 		return
 	}
 	since := l.now().Sub(tk.idleSince)
-	idle := pending == 0 && !busy && !tk.speaking && len(tk.calls) == 0
+	idle := pending == 0 && !tk.speaking && len(tk.calls) == 0
 	switch {
 	case !tk.keeps && since >= loopExchangeCap:
 		l.closeTalkLocked(tk, closeHow{reason: "it reached its cap", keep: true, pending: rowDropped, now: true})
@@ -2165,12 +1899,6 @@ func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
 		}
 	}
 	tk.closing = true
-	if tk.actCancel != nil {
-		tk.actCancel()
-	}
-	if l.hooksTalk == tk {
-		l.rehookLocked()
-	}
 	close(tk.stopped)
 	if tk.timer != nil {
 		tk.timer.Stop()
@@ -2885,20 +2613,6 @@ func (l *Loop) addOwnLocked(text string, now time.Time, speech uint64) {
 func (l *Loop) ownLocked(words []Word, said time.Time) bool {
 	if len(words) == 0 {
 		return false
-	}
-	for _, span := range l.actSpeech {
-		if said.Before(span.start) || (!span.end.IsZero() && said.After(span.end.Add(echoHold))) {
-			continue
-		}
-		matched := 0
-		for _, word := range words {
-			if span.words[normWord(word.Text)] {
-				matched++
-			}
-		}
-		if matched*10 >= 6*len(words) {
-			return true
-		}
 	}
 	speaking := slices.ContainsFunc(l.talks, func(tk *talk) bool { return tk.speaking && !tk.held })
 	if !speaking && said.Sub(l.ended) >= echoHold {
