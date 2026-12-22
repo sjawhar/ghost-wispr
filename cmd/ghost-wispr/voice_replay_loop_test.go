@@ -1063,9 +1063,13 @@ func actsGoInTheReportNotOut(t *testing.T) {
 // in_reply_to, held as any other message during the recorder session: one
 // from agent-7, whom the voice asked a question, and one from agent-9, whom
 // no dry send went to, held all the same. Its time is the recording's: a
-// reply 9 s into it arrives 9 s after the recording began to play into the
+// reply 9 s into it comes due 9 s after the recording began to play into the
 // loopback, and one past its session's tail is never delivered, and says
-// so. It fails if the report does not name, for each reply, the dry send
+// so. Envoy delivers agent-7's reply only once the voice has asked agent-7
+// (replyDue), as an agent answers after it is asked: the ask follows the
+// question's final, about 7.6 s in, as late as the machine runs the loop,
+// and a reply delivered before it names no dry send, rightly. It fails if
+// the report does not name, for each reply, the dry send
 // that went to its sender, or say that none did; or if the voice was not
 // given each delivered one as held context, and only those.
 func repliesArriveAtTheirTimes(t *testing.T) {
@@ -1087,7 +1091,27 @@ func repliesArriveAtTheirTimes(t *testing.T) {
 		map[string]any{"session": loopSession, "at": late, "from": "agent-8", "text": "The release is out."},
 	}})
 	loopback := newFakeLoopback()
-	deps := &replayDeps{tail: loopTestTail, loopback: loopback, voice: v.of}
+	var dueMu sync.Mutex
+	due := map[string]time.Time{}
+	replyDue := func(ctx context.Context, reply *corpusReply) error {
+		dueMu.Lock()
+		due[reply.From] = time.Now()
+		dueMu.Unlock()
+		for reply.From == "agent-7" {
+			if cs := v.conversations(); len(cs) > 0 {
+				if _, ok := cs[0].answer("ask"); ok {
+					break
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+		return nil
+	}
+	deps := &replayDeps{tail: loopTestTail, loopback: loopback, voice: v.of, replyDue: replyDue}
 	asked := map[string]any{"act": "ask_agent", "target": map[string]any{"session": "agent-7"}}
 	report, run := runLoopReplay(t, configPath, deps, "--session", loopSession, "--corpus", loopCorpusAccepting(t, asked), "--replies", replies)
 	if run.code != 0 || report.Unknown != "" {
@@ -1108,7 +1132,6 @@ func repliesArriveAtTheirTimes(t *testing.T) {
 	if ask == "" {
 		t.Fatalf("the report holds no dry send to agent-7: %+v", report.Acts)
 	}
-	arrivals := map[string]time.Time{}
 	for _, r := range report.Replies {
 		if r.From == "agent-8" {
 			if r.Delivered || r.ArrivedAt != "" || !strings.Contains(r.Why, "after its session's tail ended") {
@@ -1116,12 +1139,11 @@ func repliesArriveAtTheirTimes(t *testing.T) {
 			}
 			continue
 		}
-		at, err := time.Parse(time.RFC3339Nano, r.ArrivedAt)
+		_, err := time.Parse(time.RFC3339Nano, r.ArrivedAt)
 		if !r.Delivered || !r.Held || err != nil {
 			t.Errorf("reply from %s: delivered %v, held %v, arrived %q (%v); want delivered and held\nstderr %s", r.From, r.Delivered, r.Held, r.ArrivedAt, err, run.stderr)
 			continue
 		}
-		arrivals[r.From] = at
 		switch r.From {
 		case "agent-7":
 			if r.DrySend != ask {
@@ -1133,14 +1155,17 @@ func repliesArriveAtTheirTimes(t *testing.T) {
 			}
 		}
 	}
-	if gap := arrivals["agent-9"].Sub(arrivals["agent-7"]); (gap - 2*time.Second).Abs() > 300*time.Millisecond {
-		t.Errorf("the replies arrived %v apart, want the 2 s between them on the recording's clock", gap)
+	dueMu.Lock()
+	due7, due9 := due["agent-7"], due["agent-9"]
+	dueMu.Unlock()
+	if gap := due9.Sub(due7); (gap - 2*time.Second).Abs() > 300*time.Millisecond {
+		t.Errorf("the replies came due %v apart, want the 2 s between them on the recording's clock", gap)
 	}
 	loopback.mu.Lock()
 	started := loopback.started
 	loopback.mu.Unlock()
-	if after := arrivals["agent-7"].Sub(started); started.IsZero() || (after-9*time.Second).Abs() > 300*time.Millisecond {
-		t.Errorf("the reply 9 s into the recording arrived %v after the recording began to play into the loopback (at %v); want 9 s", after, started)
+	if after := due7.Sub(started); started.IsZero() || (after-9*time.Second).Abs() > 300*time.Millisecond {
+		t.Errorf("the reply 9 s into the recording came due %v after the recording began to play into the loopback (at %v); want 9 s", after, started)
 	}
 	conversations := v.conversations()
 	if len(conversations) != 1 {

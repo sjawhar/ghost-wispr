@@ -77,6 +77,11 @@ type replayDeps struct {
 	// tempDir is where the replay makes its scratch folder; "": the
 	// system's temporary folder (os.TempDir).
 	tempDir string
+	// replyDue, when set, runs as each recorded reply comes due, before the
+	// loop is given it, as Envoy's delivery of it: the reply arrives when
+	// replyDue returns. A test orders a reply after the ask it answers with
+	// it; nil: each reply arrives as it comes due.
+	replyDue func(ctx context.Context, reply *corpusReply) error
 }
 
 // replayOptions are a replay's arguments.
