@@ -144,6 +144,47 @@ func TestAWriteCancelledBeforeItIsSentWritesNothing(t *testing.T) {
 	}
 }
 
+// sentWriter takes each comment, and then answers only once its request's
+// context ends: Dispatch may have committed it, and its reply never came.
+type sentWriter struct {
+	actWriter
+	sent chan struct{}
+}
+
+func (w *sentWriter) Comment(ctx context.Context, _, _ string) (dispatch.Created, error) {
+	w.sent <- struct{}{}
+	<-ctx.Done()
+	return dispatch.Created{}, ctx.Err()
+}
+
+// TestAWriteCancelledAfterItIsSentReadsUnknown: the voice withdraws a comment
+// whose request already went to Dispatch, before Dispatch answered. The
+// comment may be written, so its row reads unknown, not cancelled, and undo
+// says it cannot tell and names the issue, rather than that nothing was
+// written (Sol's review of #316, finding 2).
+func TestAWriteCancelledAfterItIsSentReadsUnknown(t *testing.T) {
+	store, writer := &runnerStore{}, &sentWriter{sent: make(chan struct{}, 1)}
+	set := New(&Config{Writer: writer, Store: store})
+	result := make(chan Result, 1)
+	go func() {
+		result <- set.Run(context.Background(), Call{ID: "one", Name: "comment", Args: json.RawMessage(`{"issue":"LINUX-1622","body":"body"}`), SessionID: "meeting", Exchange: 1})
+	}()
+	receive(t, writer.sent)
+	set.Cancel("one")
+	if got := receive(t, result); got.Status != StatusCancelled {
+		t.Fatalf("result %+v: want the call cancelled", got)
+	}
+	rows, _ := store.VoiceItems("meeting")
+	if len(rows) != 1 || rows[0].Status != string(StatusUnknown) {
+		t.Fatalf("rows %+v: want the comment's row unknown", rows)
+	}
+	undo := set.Run(context.Background(), Call{ID: "two", Name: "undo", Args: json.RawMessage(`{"act":"` + rows[0].Act + `"}`), SessionID: "meeting", Exchange: 1})
+	if undo.Status != StatusRefused || !strings.Contains(undo.Output, "cannot tell whether it was written") ||
+		!strings.Contains(undo.Output, "LINUX-1622") || strings.Contains(undo.Output, "nothing was written") {
+		t.Fatalf("undo %+v: want it refused, saying Wispr cannot tell and naming LINUX-1622", undo)
+	}
+}
+
 // A second call with the ID of a write still running is refused, and the
 // write is made once.
 func TestADuplicateOfARunningWriteIsRefused(t *testing.T) {

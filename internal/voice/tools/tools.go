@@ -49,6 +49,9 @@ const (
 	StatusHeld        Status = "held"
 	StatusUnreachable Status = "unreachable"
 	StatusCancelled   Status = "cancelled"
+	// StatusUnknown is a write or undo stopped after its request was sent:
+	// whether it was made is not known.
+	StatusUnknown Status = "unknown"
 )
 
 // Result is what a function returns to its voice.

@@ -144,6 +144,7 @@ const (
 	refusedUnbound    = "the recording session never started"
 	refusedDeleted    = "its meeting was deleted"
 	refusedErased     = "words of its meeting were deleted"
+	refusedDuplicate  = "a function call with this ID is already running"
 )
 
 // A call row's status beyond the function's own (tools.Status).
@@ -309,7 +310,10 @@ type loopExchange struct {
 	lastRoom   time.Time
 	voiceLast  time.Time
 	voiceSpoke bool
-	// workedAt is when its quiet last found its voice's work in flight.
+	// working says its quiet last found its voice's work in flight;
+	// workedAt is when work was last seen, or when it was first seen ended:
+	// the 10 s quiet counts from there.
+	working  bool
 	workedAt time.Time
 	timer    loopTimer
 
@@ -935,7 +939,8 @@ func (l *Loop) wakeLocked(t *Transcript, m transcript.Match, now time.Time) {
 	l.holdLocked(tk)
 	// The tap's replay starts now, from the wake word; a kept session gets it,
 	// and what follows, only once its unmute is done, as a muted session drops
-	// what it is sent. The tap queues it meanwhile.
+	// what it is sent, and a new session that keeps itself only once it was
+	// told its held results (talkForLocked). The tap queues it meanwhile.
 	stream := l.cfg.Tap.Open(replayOf(t, m, now))
 	stopped := tk.stopped
 	l.gs.spawn(func() {
@@ -955,7 +960,9 @@ func (l *Loop) wakeLocked(t *Transcript, m transcript.Match, now time.Time) {
 
 // talkForLocked is the conversation ex runs on: the kept one, unmuted, when
 // v keeps its session and it is the same voice in the same recorder session,
-// else a new one. unmuted, for the kept one, closes once its unmute is done.
+// else a new one. unmuted, for the kept one, closes once its unmute is done;
+// for a new one that keeps its session, once it was told its held results:
+// the room's words reach the voice only then.
 func (l *Loop) talkForLocked(v Voice, ex *loopExchange) (tk *talk, unmuted <-chan struct{}) {
 	if tk := l.keptLocked(); tk != nil {
 		if v.KeepsSession() && tk.source == v && sameSession(tk, ex) {
@@ -992,10 +999,10 @@ func (l *Loop) talkForLocked(v Voice, ex *loopExchange) (tk *talk, unmuted <-cha
 	l.talks = append(l.talks, tk)
 	start := &Start{SessionID: ex.sessionID, Audio: tk.audio, Out: l.cfg.Output}
 	if tk.keeps {
-		l.tellHeldLocked(tk)
+		unmuted = l.tellHeldLocked(tk)
 	}
 	l.gs.spawn(func() { l.open(v, tk, ex, start, saving) })
-	return tk, nil
+	return tk, unmuted
 }
 
 // keptLocked is the open conversation of a voice that keeps its session.
@@ -1696,10 +1703,12 @@ func (l *Loop) contextLocked(tk *talk, text string) {
 // tellHeldLocked tells tk's voice, in turn with what else it is told, the
 // held results of its recorder session as the record holds them once the
 // writes queued before are done (HeldResultsContext). A record it cannot read
-// tells nothing.
-func (l *Loop) tellHeldLocked(tk *talk) {
+// tells nothing. told closes once it is done, told or not.
+func (l *Loop) tellHeldLocked(tk *talk) (told <-chan struct{}) {
 	rec := l.cfg.Recorder
+	done := make(chan struct{})
 	tk.ops.push(func() {
+		defer close(done)
 		l.mu.Lock()
 		sessionID := l.sessionOfTalkLocked(tk)
 		l.mu.Unlock()
@@ -1729,6 +1738,7 @@ func (l *Loop) tellHeldLocked(tk *talk) {
 			l.logf("voice: tell the voice: %v", err)
 		}
 	})
+	return done
 }
 
 // holdLocked holds the voice's audio outside an exchange: a late answer.
@@ -1782,7 +1792,8 @@ drain:
 // --- the exchange's end ---
 
 // armQuietLocked starts the timer of the quiet that ends ex: none while its
-// voice speaks.
+// voice speaks. While its voice works it checks every loopCheckEvery, so the
+// quiet starts as the work ends.
 func (l *Loop) armQuietLocked(ex *loopExchange) {
 	if ex.timer != nil {
 		ex.timer.Stop()
@@ -1791,7 +1802,11 @@ func (l *Loop) armQuietLocked(ex *loopExchange) {
 	if ex.ended || ex.talk != nil && ex.talk.speaking {
 		return
 	}
-	ex.timer = l.after(max(ex.deadline().Sub(l.now()), 0), weakly(ex, l.quietWaited))
+	d := max(ex.deadline().Sub(l.now()), 0)
+	if ex.working {
+		d = min(d, loopCheckEvery)
+	}
+	ex.timer = l.after(d, weakly(ex, l.quietWaited))
 }
 
 // deadline is when ex ends unless someone speaks: 4 s after the wake with no
@@ -1840,9 +1855,10 @@ func (ex *loopExchange) calling() bool {
 // quietWaited ends ex once its quiet ran out, unless its voice still works on
 // it, up to loopWorkWait after the last speech in it: a call of ex has not
 // settled, or its conversation has work pending (a delegated turn, a
-// response, a call's answer). An answer kept back for ex's end is pending
-// work that waits for that end, so with one the conversation's count does not
-// keep ex open.
+// response, a call's answer). While the voice works it checks again every
+// loopCheckEvery, and the quiet counts from the first check that finds the
+// work done. An answer kept back for ex's end is pending work that waits for
+// that end: the conversation's count less the kept-back answers is ex's work.
 func (l *Loop) quietWaited(ex *loopExchange) {
 	l.mu.Lock()
 	var conv Conversation
@@ -1850,20 +1866,32 @@ func (l *Loop) quietWaited(ex *loopExchange) {
 		conv = tk.conv
 	}
 	l.mu.Unlock()
-	pending := conv != nil && conv.Pending() > 0
+	pending := 0
+	if conv != nil {
+		pending = conv.Pending()
+	}
 	l.mu.Lock()
 	defer l.unlock()
 	if l.closed || ex.ended || l.ex != ex || ex.talk != nil && ex.talk.speaking {
 		return
 	}
-	now := l.now()
-	if d := ex.deadline().Sub(now); d > 0 {
-		ex.timer = l.after(d, weakly(ex, l.quietWaited))
-		return
+	if ex.talk != nil {
+		pending -= len(ex.talk.keptBack)
 	}
-	if ex.calling() || pending && (ex.talk == nil || len(ex.talk.keptBack) == 0) {
+	now := l.now()
+	working := ex.calling() || pending > 0
+	if ex.working && !working {
+		ex.working, ex.workedAt = false, now // the quiet counts from the work's end
+	}
+	if !ex.working {
+		if d := ex.deadline().Sub(now); d > 0 {
+			ex.timer = l.after(d, weakly(ex, l.quietWaited))
+			return
+		}
+	}
+	if working {
 		if now.Before(ex.lastSpeech().Add(loopWorkWait)) {
-			ex.workedAt = now
+			ex.working, ex.workedAt = true, now
 			ex.timer = l.after(loopCheckEvery, weakly(ex, l.quietWaited))
 			return
 		}
@@ -2193,7 +2221,9 @@ func JoinSaved(saved, more []SeedTurn) []SeedTurn {
 
 // callLocked takes a function call of tk's voice: it gets its exchange and
 // that exchange's heard text, its row and timing line, and runs once the
-// exchange has its recorder session.
+// exchange has its recorder session. A call with the ID of one not settled
+// is refused, and the first keeps its entry: a consent event cancels a
+// running call through it.
 func (l *Loop) callLocked(tk *talk, e *TalkEvent, now time.Time) {
 	c := &loopCall{call: e.Call, talk: tk}
 	c.call.At = now
@@ -2205,6 +2235,17 @@ func (l *Loop) callLocked(tk *talk, e *TalkEvent, now time.Time) {
 	if ex.deleted {
 		c.settled = true
 		l.answerRefusedLocked(c, refusedDeleted)
+		return
+	}
+	if first := tk.calls[c.call.ID]; first != nil && !first.settled {
+		l.logf("voice: refused a call with the ID of one still running")
+		l.refusedRowLocked(tk, ex, &e.Call, refusedDuplicate)
+		id, r := c.call.ID, Refusal(refusedDuplicate)
+		tk.ops.push(func() {
+			ctx, cancel := context.WithTimeout(l.ctx, loopVoiceWait)
+			defer cancel()
+			_ = tk.conv.Answer(ctx, id, r)
+		})
 		return
 	}
 	c.call.Heard, c.call.HeardFrom, c.call.HeardTo = ex.heardText()
@@ -2228,19 +2269,23 @@ func (l *Loop) lateCallLocked(tk *talk, e *TalkEvent) {
 		l.logf("voice: a call of a closed conversation was refused")
 		return
 	}
-	ex := tk.current()
-	if ex == nil {
-		return
+	if ex := tk.current(); ex != nil {
+		l.refusedRowLocked(tk, ex, &e.Call, refusedPaused)
 	}
-	item := &storage.VoiceItem{Kind: "call", At: l.now(), Name: e.Call.Name, Status: string(tools.StatusRefused), Text: refusedPaused}
+}
+
+// refusedRowLocked records call of ex, which the loop refused, why: a call
+// row that reads refused, with a write's arguments, and its timing line.
+func (l *Loop) refusedRowLocked(tk *talk, ex *loopExchange, call *tools.Call, why string) {
+	item := &storage.VoiceItem{Kind: "call", At: l.now(), Name: call.Name, Status: string(tools.StatusRefused), Text: why}
 	if slices.ContainsFunc(tk.functions, func(f tools.Function) bool {
-		return f.Name == e.Call.Name && f.Writes
+		return f.Name == call.Name && f.Writes
 	}) {
-		arguments := string(e.Call.Args)
+		arguments := string(call.Args)
 		item.Arguments = &arguments
 	}
 	l.rowLocked(ex, item, nil)
-	l.exTimingLocked(ex, "function_call", monoclock.Now(), "name", e.Call.Name)
+	l.exTimingLocked(ex, "function_call", monoclock.Now(), "name", call.Name)
 }
 
 // startCallLocked records c and runs it on the function set.

@@ -368,22 +368,40 @@ type heardRun struct {
 // hold its content (holdsContent), whether the voice said it on "Wispr, go
 // ahead" or told it in an answer. An ended result waits for nobody: the
 // voice is no longer told of it, and with none left waiting LED 2 stops.
+// Adjacent confirmed runs of one speech are one text: GPT-Live decides each
+// fragment on its own, and a word can span two.
 func (l *Loop) heardHeldLocked(ex *loopExchange) {
 	rec := l.cfg.Recorder
 	if rec == nil || !ex.bound || ex.sessionID == "" || ex.deleted {
 		return
 	}
 	var heard []heardRun
+	var text strings.Builder
+	var at time.Time
+	speech, open := uint64(0), false
+	flush := func() {
+		if open {
+			heard = append(heard, heardRun{at: at, words: contentWords(text.String())})
+		}
+		text.Reset()
+		open = false
+	}
 	for _, said := range ex.said {
 		if said.status != "" || len(said.fragments) == 0 {
+			flush()
 			continue
 		}
-		var text strings.Builder
+		if open && said.speech != speech {
+			flush()
+		}
+		if !open {
+			at, speech, open = said.fragments[0].at, said.speech, true
+		}
 		for _, f := range said.fragments {
 			text.WriteString(f.text)
 		}
-		heard = append(heard, heardRun{at: said.fragments[0].at, words: contentWords(text.String())})
 	}
+	flush()
 	if len(heard) == 0 {
 		return
 	}

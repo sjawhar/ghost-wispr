@@ -214,7 +214,7 @@ func TestFunctionCallsAreLoggedAtArrivalWithoutArguments(t *testing.T) {
 
 // TestDuplicateFunctionCallsReachTheToolBoundary fails if a call whose id
 // repeats a running one does not reach the loop as a call of its own, where
-// the function set's guard refuses it (tools.Set.Run).
+// the loop refuses it and the first keeps its place (Loop.callLocked).
 func TestDuplicateFunctionCallsReachTheToolBoundary(t *testing.T) {
 	o := open(t, writes("ask_person"))
 	for range 2 {

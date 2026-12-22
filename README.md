@@ -716,13 +716,16 @@ the held results, and this section as GPT-Live's help. A wake opens GPT-Live's s
 conversation the unit saved of this recording session and the last 2 minutes of the transcript, or
 unmutes the session already open. As the session opens and at each wake, GPT-Live is told the
 held results the room has not heard, word for word, or that none is held, and that the room heard
-everything else it said: on "Wispr, go ahead" it says only those. GPT-Live sends silence between its answers; the unit plays an
+everything else it said: on "Wispr, go ahead" it says only those. The room's audio reaches it only
+once it was told. GPT-Live sends silence between its answers; the unit plays an
 answer from just before its first voiced audio to 2 s after its last, and plays none of the
 silence between. Its input flows from the wake until 10 s pass with no room speech after
 GPT-Live's last voiced audio, or 4 s with no word after the wake; then the unit mutes it, and the
 exchange ends. Those 10 s start only once GPT-Live's work for the room is done: no function call
 runs, and no turn it handed to the backend is still waiting for its answer or for that answer's
-audio to end. Work with no speech holds the exchange open for at most 1 minute after the last
+audio to end. While it works, the unit checks every second, and the 10 s count from the first
+check that finds the work done. An answer kept back for the end of a newer exchange is not that
+exchange's work. Work with no speech holds the exchange open for at most 1 minute after the last
 speech in it, the room's or GPT-Live's. With Deepgram (voice C), a function call the agent made
 holds the exchange open the same way until its answer's audio has ended. A follow-up in those
 10 s needs no wake phrase. Input stays open while GPT-Live speaks, so the room
@@ -813,7 +816,9 @@ When a requested write has the required information, Wispr proceeds without aski
 confirmation. It asks for information that is missing or ambiguous, such as the destination
 project. A Dispatch write or undo, like an agent message, runs as soon as the voice asks for it:
 nothing is read back first and there is no window to cancel it in. A pause, a light hold, a press
-of the Jabra's Mute button or the voice turned off stops a write not yet sent. The voice is
+of the Jabra's Mute button or the voice turned off stops a write not yet sent. A write or undo
+stopped after its request went to Dispatch or Envoy may have been made: the record reads it
+`unknown`. A second function call with the ID of one still running is refused. The voice is
 given the write's key and says the outcome in its own answer. If a write or undo is refused or
 fails, the voice is told to say that it was not done, and why. The session page shows each
 Dispatch write or agent message and
@@ -834,7 +839,8 @@ Undo takes back each act once: an act stays taken back once an undo's delete, re
 or withdrawal succeeded, even if the record of that failed, until the service restarts. An undo
 reserves its act only while it runs; an undo stopped before it was sent leaves the act undoable.
 When undo cannot take back the act named, it is refused with the reason
-(cancelled, refused, failed, not finished, no recorded outcome, already undone, or a kind undo
+(cancelled, refused, failed, sent with an unknown outcome, which names its issue to check, not
+finished, no recorded outcome, already undone, or a kind undo
 does not take back) and the acts of the session it can take back, newest first, each with its
 kind, target and the start of its text, so the voice can name one or ask the room.
 Wispr cannot change an existing issue's status, label, assignee or claim, edit an existing

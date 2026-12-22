@@ -463,6 +463,13 @@ func TestOwnSpeechWakesNothing(t *testing.T) {
 			if n := r.count("wake_heard"); n != 1 {
 				t.Errorf("%d wake_heard lines, want the asker's one", n)
 			}
+			// The call's answer reaches the voice first: a call not settled
+			// is work, which keeps the input open (quietWaited).
+			eventually(t, "the call answered", func() bool {
+				r.l.mu.Lock()
+				defer r.l.mu.Unlock()
+				return r.l.ex == nil || len(r.l.ex.talk.calls) == 0
+			})
 			r.clock.Advance(ExchangeQuietWait - time.Second + 100*time.Millisecond)
 			eventually(t, "the input to close 10 s after the voice's last word, the echo not counted", c.muted)
 		})

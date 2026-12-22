@@ -560,8 +560,8 @@ func TestWriteArgumentsReachTheRecordPage(t *testing.T) {
 			ID: fmt.Sprintf("args-%d", i), Name: tc.name, Args: json.RawMessage(tc.args),
 			SessionID: recordSession, Exchange: 20 + i, At: recordStart.Add(time.Duration(i) * time.Second),
 		})
-		if result.Status != tools.StatusHeld {
-			t.Fatalf("%s was not admitted: %+v", tc.name, result)
+		if result.Status != tools.StatusOK {
+			t.Fatalf("%s was not made: %+v", tc.name, result)
 		}
 	}
 	page := voiceRecordPage(t, getVoiceRecord(t, store, recordSession))

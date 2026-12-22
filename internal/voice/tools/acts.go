@@ -20,11 +20,14 @@ import (
 
 // Act is a Dispatch write or undo the room asked for.
 type Act struct {
-	ID, CallID, Kind, Target, For, Body, SessionID string
-	Exchange                                       int
-	RowID                                          int64
-	Project, Title, Parent, Requester              string
-	At                                             time.Time
+	ID, Kind, Target, For, Body, SessionID string
+	Exchange                               int
+	RowID                                  int64
+	Project, Title, Parent, Requester      string
+	At                                     time.Time
+	// sent says its request to Dispatch or Envoy went out: stopped after
+	// that, whether it was made is not known.
+	sent bool
 }
 
 type actArgs struct {
@@ -127,7 +130,7 @@ func (s *Set) admitAct(ctx context.Context, c *Call) (a Act, refusal Result, ok 
 	if decodeArgs(c, &args) != nil || c.SessionID == "" {
 		return Act{}, refusedResult("A recorder session and valid arguments are required."), false
 	}
-	a = Act{ID: c.act, CallID: c.ID, Kind: c.Name, SessionID: c.SessionID, Exchange: c.Exchange, Body: strings.TrimSpace(args.Body), For: strings.TrimSpace(args.Person), Project: strings.TrimSpace(args.Project), Title: strings.TrimSpace(args.Title), Parent: strings.TrimSpace(args.Parent), Requester: strings.TrimSpace(args.Requester), At: c.At}
+	a = Act{ID: c.act, Kind: c.Name, SessionID: c.SessionID, Exchange: c.Exchange, Body: strings.TrimSpace(args.Body), For: strings.TrimSpace(args.Person), Project: strings.TrimSpace(args.Project), Title: strings.TrimSpace(args.Title), Parent: strings.TrimSpace(args.Parent), Requester: strings.TrimSpace(args.Requester), At: c.At}
 	if a.At.IsZero() {
 		a.At = s.clock()
 	}
@@ -201,7 +204,9 @@ func (s *Set) admitAct(ctx context.Context, c *Call) (a Act, refusal Result, ok 
 // runAct makes the write or undo c's call admitted, at once, and tells the
 // voice its outcome. A call cancelled before the write is sent makes
 // nothing: a pause, a light hold, a press of the Jabra's Mute button or the
-// voice turned off closes the conversation, which cancels it.
+// voice turned off closes the conversation, which cancels it. A call
+// cancelled after its request went out may have been made: its row reads
+// unknown, and undo says so.
 func (s *Set) runAct(ctx context.Context, c *Call) Result {
 	a := c.admitted
 	if a == nil {
@@ -212,6 +217,10 @@ func (s *Set) runAct(ctx context.Context, c *Call) Result {
 		created, err = s.executeAct(ctx, a)
 	}
 	if err != nil && ctx.Err() != nil && created.Link == "" {
+		if a.sent {
+			s.setActRow(a, string(StatusUnknown), "", "stopped after its request was sent")
+			return Result{Status: StatusCancelled}
+		}
 		reason := "paused"
 		s.mu.Lock()
 		if running := s.calls[c.ID]; running != nil && running.cancelled {
@@ -405,6 +414,12 @@ func (s *Set) undoBlock(row *storage.VoiceItem, undone map[string]string, live l
 			return act + " stopped when Wispr paused, before it finished."
 		}
 		return act + " was cancelled, so nothing was " + done + "."
+	case string(StatusUnknown):
+		check := ""
+		if row.Name != "undo" && row.Target != "" {
+			check = " Check " + row.Target + " in Dispatch."
+		}
+		return act + " stopped after its request was sent, so Wispr cannot tell whether it was " + done + ", and undo cannot take it back." + check
 	case string(StatusRefused):
 		return act + " was refused, so nothing was " + done + "."
 	default:
@@ -496,6 +511,7 @@ func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) 
 	if err := cfg.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: body}); err != nil {
 		return dispatch.Created{}, err
 	}
+	a.sent = true
 	switch a.Kind {
 	case "file_issue":
 		n := dispatch.NewIssue{Project: a.Project, Title: a.Title, Parent: a.Parent, Body: body}
@@ -533,6 +549,7 @@ func (s *Set) executeUndo(ctx context.Context, a *Act) (dispatch.Created, error)
 		if err := s.actConfig.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: text}); err != nil {
 			return dispatch.Created{}, err
 		}
+		a.sent = true
 		if role, ok := strings.CutPrefix(row.Target, "role:"); ok {
 			_, err = s.actConfig.Agents.Publish(ctx, &envoy.PublishRequest{Role: role, Message: text, Reply: envoy.ReplyNone, IdempotencyKey: uuid.NewString()})
 			err = remote("the Envoy publish", err)
@@ -556,16 +573,19 @@ func (s *Set) executeUndo(ctx context.Context, a *Act) (dispatch.Created, error)
 		if err := s.actConfig.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: reason}); err != nil {
 			return dispatch.Created{}, err
 		}
+		a.sent = true
 		err = remote("the Dispatch write", s.actConfig.Writer.CloseIssue(ctx, key, reason))
 	case "comment", "put_notes":
 		if len(parts) != 3 || parts[1] != "comment" || parts[2] == "" {
 			return dispatch.Created{}, errors.New("the comment link has no id")
 		}
+		a.sent = true
 		err = remote("the Dispatch write", s.actConfig.Writer.DeleteComment(ctx, parts[2]))
 	case "ask_person":
 		if len(parts) != 3 || parts[1] != "ask" || parts[2] == "" {
 			return dispatch.Created{}, errors.New("the ask link has no id")
 		}
+		a.sent = true
 		err = remote("the Dispatch write", s.actConfig.Writer.RetractAsk(ctx, parts[2]))
 	default:
 		return dispatch.Created{}, fmt.Errorf("cannot undo %s", row.Name)
