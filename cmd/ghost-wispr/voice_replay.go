@@ -22,6 +22,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/erase"
 	"github.com/sjawhar/ghost-wispr/internal/logging"
+	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
@@ -384,7 +385,10 @@ func (p *playedRun) play(ctx context.Context, rc *replayRigConfig, run *replayRu
 	defer rig.closeLedger()
 	run.Voice = rig.voice
 	p.plans = map[string]*replayPlan{}
-	for _, session := range p.sessions {
+	for i, session := range p.sessions {
+		if i > 0 && startsMeeting(p.sessions[i-1], session) {
+			rig.endMeeting(ctx)
+		}
 		room := p.audios[session.ID]
 		from := playFrom(session, room, p.windowed)
 		plan := newReplayPlan(session.Segments, session.bases, room.startedAt.Add(from), p.tail)
@@ -550,6 +554,29 @@ type replaySession struct {
 	startedAt    time.Time
 	fromDatabase bool
 	row          storage.Session
+	// meeting is the meeting the unit's database holds the session in, ""
+	// for none; meetingKnown is false where nothing says (an export, a
+	// database from before meetings). lastSpeech is when its last segment
+	// was stored, before any window.
+	meeting      string
+	meetingKnown bool
+	lastSpeech   time.Time
+}
+
+// startsMeeting reports whether next, played after prev, was recorded in
+// another meeting, so it plays into a meeting of its own: as the unit's
+// database holds them, or, where it cannot say for one of them, as the
+// meeting runner ends a meeting session.MeetingSilence after its last
+// speech.
+func startsMeeting(prev, next *replaySession) bool {
+	if prev.meetingKnown && next.meetingKnown {
+		return prev.meeting == "" || prev.meeting != next.meeting
+	}
+	last := prev.lastSpeech
+	if last.IsZero() {
+		last = prev.startedAt
+	}
+	return next.startedAt.Sub(last) >= session.MeetingSilence
 }
 
 // loadReplaySession reads arg: a JSON export of GET /api/sessions/<id>, or a
@@ -614,8 +641,16 @@ func loadReplaySession(arg, dbPath string) (*replaySession, error) {
 		if p, err = placeStored(unit, &row, kept); err != nil {
 			return nil, err
 		}
+		if session.meeting, session.meetingKnown, err = unit.MeetingOfSession(arg); err != nil {
+			return nil, err
+		}
 	}
 	session.Segments, session.bases, session.owners = p.segments, p.bases, p.owners
+	for i := range session.Segments {
+		if at := session.Segments[i].Timestamp; at.After(session.lastSpeech) {
+			session.lastSpeech = at
+		}
+	}
 	return session, nil
 }
 

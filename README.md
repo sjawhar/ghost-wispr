@@ -710,6 +710,9 @@ with speaker labels, `past_meetings` searches the summaries and titles of ended 
 `agents`, `ask_agent` and `tell_agent` find and message an agent over Envoy. A message carries the
 request, at most 300 characters from the room and a pointer to the recording's time range. A role
 receives it only while it has a live holder; an unresponsive session can still receive it.
+The meeting practices (below) use `open_items`, `meeting_transcript`, `record_items` (one item a
+call, as Deepgram's Gemini think model takes no list or `enum` in a function's parameters),
+`settle_item` and `end_meeting`, which read and keep the meeting the recording session belongs to.
 `wispr_state` says whether the unit records, what the physical recording light shows (`red`, `off`,
 `other`, `unknown` when its read fails, or `unavailable` without a configured light), which voice runs,
 the held results, and this section as GPT-Live's help. A wake opens GPT-Live's session, seeded with the
@@ -799,8 +802,8 @@ until any newer exchange ends. Socket writes respect each caller's deadline. A f
 more than 120 seconds of buffered model audio closes the conversation and drops pending work.
 A pause interrupts pending deletion refusals as well as normal answers.
 
-With voices B and C, a person can ask Wispr to file an issue, comment on an issue, put a summary of
-the meeting on an issue, or open an ask for a person. For an ask, the Pi resolves the person's
+With voices B and C, a person can ask Wispr to file an issue, comment on an issue, put a meeting's
+notes on an issue, file the meeting's items, or open an ask for a person. For an ask, the Pi resolves the person's
 name or email against Dispatch's people directory. If none or more than one person matches, the
 ask is refused with the candidates so Wispr can ask the room to clarify. It sends the matched
 person's directory email as the ask's recipient. The ask waits on that person,
@@ -810,7 +813,52 @@ failed and keeps the issue's link in the record, and does not close the issue. E
 identifies the requester when the room supplied a name, or says "a person in the meeting".
 For `file_issue`, Wispr matches the supplied project key case-insensitively against the current
 Dispatch keys; without a key snapshot it sends the supplied value unchanged for Dispatch to
-validate, without guessing a project name.
+validate, without guessing a project name. Wispr files an issue only when someone asks it to:
+for work too long for the meeting, or a question it cannot answer, it tells the room that someone
+can say "Wispr, start an issue …".
+
+"Wispr, put the notes on KEY" (`put_notes`) puts the meeting's notes on issue KEY as the document
+`meeting-YYYY-MM-DD`, by the meeting's start (`-2`, `-3` … after it when an earlier meeting of that
+day already put its notes there). It records the request, and the meeting's notes run, the one
+writer of notes documents, writes there the version of the notes it has made or makes next, once
+the meeting has ended, and each new version of them after (a later refinement, a merge, a
+deletion). Asked about an earlier meeting, by its id or by a session `past_meetings` names, it
+records the request for that meeting's notes the same way. A pause or the voice's withdrawal
+before the request is recorded cancels it; once it is recorded, the request is made. Asking again
+for an issue whose notes undo took off is a new request.
+The document ends with "written by Ghost Wispr at the request of NAME, in the meeting of DATE",
+DATE being the meeting's day. "Wispr, file these" (`file_item`) files one issue
+for each item of the meeting whose owner took it: an action item settled in a wrap-up (its owner
+said yes and it has a date), or an open question with who finds out. Each issue is titled by the
+item, names its owner and date, has no assignee, and goes under the meeting's first issue, an
+issue the room names, or, when the meeting names none, in the project the room names. Its text and
+its last line both give the meeting's day. If Dispatch refuses the issue as the parent, the item
+is not filed anywhere else: the voice says it was not done. The item then reads filed under that
+key, so it is not filed twice; if the meeting record does not take that, Wispr keeps the filing
+itself, from the voice record after a restart too, refuses to file the item again, and records it
+at the next request to file it.
+
+Wispr helps a meeting with three practices, each only when someone asks for it, and never starts
+one by itself; "Wispr, stop" ends any of them:
+
+- "Wispr, start the meeting" reads the items still open from earlier meetings on the meeting's
+  issues, those past their date first, in under a minute: action items and open questions whose
+  filed issue Dispatch does not read as `done`, and decisions still open. An item said again in a
+  later meeting is read once. A meeting that names no issue is asked which issue it is about.
+- "Wispr, what have we decided?" reads the meeting's transcript so far, every recording of it, a
+  page at a time from its start until the last, keeps each decision with its status and its time
+  (a new decision is kept only with its time), and says each decision with its status.
+- "Wispr, wrap up" reads every page of the transcript and keeps every decision, action item and
+  open question of it, then,
+  in under 3 minutes, reads each decision with its status and asks the room to correct it; for
+  each action item it says the owner, the deliverable and the date, asks the owner "Yours?" and
+  "By when?" where no date was said, and asks the room for an owner where there is none; for each
+  open question it asks who finds out. An action item is settled once its owner says yes and it
+  has a date. The wrap-up ends the meeting.
+
+A decision's status is one of decided, agreed direction, proposed, disputed, set aside and open.
+The meeting's notes, which its notes run makes after it ends, keep each item's owner, date,
+settlement and filed issue.
 
 When a requested write has the required information, Wispr proceeds without asking for a
 confirmation. It asks for information that is missing or ambiguous, such as the destination
@@ -820,21 +868,27 @@ of the Jabra's Mute button or the voice turned off stops a write not yet sent. A
 stopped after its request went to Dispatch or Envoy may have been made: the record reads it
 `unknown`. A second function call with the ID of one still running is dropped: the voice gets no
 answer for it, and its row reads refused. The voice is
-given the write's key and says the outcome in its own answer. If a write or undo is refused or
-fails, the voice is told to say that it was not done, and why. The session page shows each
+given the write's key, and says nothing after a write or undo that succeeds. If a write or undo
+is refused or fails, the voice is told to say that it was not done, and why. The session page
+shows each
 Dispatch write or agent message and
 its outcome, and the reason of one that was refused or failed. Of an answer from Dispatch or Envoy,
 the reason keeps a fixed description, the HTTP status and the error code when it is a machine code
 (upper case, digits and underscores, such as `NOT_FOUND`); of any other failure of a call to
-Dispatch, Envoy or the summarizer, only which call failed, such as "the Envoy send failed". It never
+Dispatch or Envoy, only which call failed, such as "the Envoy send failed". It never
 keeps the backend's own text or the HTTP client's error, which can echo what was sent or answered.
 The voice-record API also returns the model's exact argument text before target normalization,
 including malformed text and writes refused after pause. The arguments are not redacted. A session
 delete erases them; a segment delete does not.
 
-Ask Wispr to undo an act from this recording session: it deletes a comment or notes, retracts
-an ask, closes an issue it filed in error, or sends a withdrawal notice to the recipient of a
-message. A withdrawal cannot erase a message the recipient already received. Without a Dispatch
+Ask Wispr to undo an act from this recording session: it deletes a comment, retracts an ask,
+closes an issue it filed in error (an item it filed then reads not filed; if the meeting record
+does not take that, the voice says so, and Wispr reads the item as not filed, from the voice record
+after a restart too, and records it at the next request to file the
+item), withdraws a request for a meeting's notes (no further version of them goes on the issue;
+the meeting record keeps who asked for the undo, and when), or sends a withdrawal notice to the
+recipient of a message. A
+withdrawal cannot erase a message the recipient already received. Without a Dispatch
 token, Dispatch writes are unavailable; with Envoy configured, undo can still withdraw messages.
 Undo takes back each act once: an act stays taken back once an undo's delete, retraction, close
 or withdrawal succeeded, even if the record of that failed, until the service restarts. An undo
@@ -844,8 +898,8 @@ When undo cannot take back the act named, it is refused with the reason
 finished, no recorded outcome, already undone, or a kind undo
 does not take back) and the acts of the session it can take back, newest first, each with its
 kind, target and the start of its text, so the voice can name one or ask the room.
-Wispr cannot change an existing issue's status, label, assignee or claim, edit an existing
-document, approve, or answer an ask.
+Wispr cannot change an existing issue's status, label, assignee or claim, edit a document, approve,
+or answer an ask.
 
 The settings page turns the voice on or off and picks the voice and the text-to-speech provider, with no restart; the change
 applies from the next exchange. A change between GPT-Live and Deepgram preserves the preceding two minutes of room
@@ -873,12 +927,15 @@ What the voice hears, and where the room's words go:
   while the light reads red, from the wake phrase on: nothing said before the wake phrase goes.
   When a session opens, the last 2 minutes of the transcript and the conversation the unit saved of this recording session go to OpenAI with it,
   at most 128 messages and 8,192 tokens in all, and the held results of this recording session go
-  to OpenAI then and at each wake. Any part of the transcript the backend reads with `transcript`, the summaries and
+  to OpenAI then and at each wake. Any part of the transcript the backend reads with `transcript`, the whole
+  meeting's transcript and items it reads with `meeting_transcript`, the earlier meetings' items it reads with
+  `open_items`, the summaries and
   titles it reads with `past_meetings`, and what `wispr_state` says go to OpenAI too. The backend's search words go to OpenAI's web search;
   its Dispatch search words and reads go to Dispatch, and what Dispatch returns goes to OpenAI.
   A requested write sends its text to Dispatch; deleting the local recording or transcript does
-  not recall it. For meeting notes, the transcript so far goes to the configured summarization
-  provider, and the resulting summary goes to Dispatch.
+  not recall it. For meeting notes, the meeting's transcript goes to the configured summarization
+  provider for each version of the notes the notes run makes, the first once the meeting ends;
+  the notes go to Dispatch only on an issue someone asked to hold them, as its notes document.
   Between exchanges the session stays open with its input muted: no room audio goes, only the
   result of a function call that was still running and the unit's word that the room has not heard
   an answer. A pause, a light hold, a press of the Jabra's Mute button and shutdown close GPT-Live's session within 500 ms,
@@ -894,7 +951,7 @@ What the voice hears, and where the room's words go:
   `google/gemini-3.5-flash` as fallback. Deepgram sends the transcript, conversation context and
   function results to the model provider it uses. Function calls and their results also go to
   Deepgram, and Dispatch searches and reads go to Dispatch. Deepgram has no web search: it can route a web
-  question to an agent or file an issue when those functions are available. The unit opens a
+  question to an agent when that function is available. The unit opens a
   session for each exchange. Between exchanges no room audio goes to the Voice Agent; a session
   with a pending function can remain open to receive its result. A pause, a light hold, a press of
   the Jabra's Mute button and shutdown close its sessions and cut its speech.
@@ -969,7 +1026,12 @@ What the voice hears, and where the room's words go:
   leave the replay, and the command refuses to run without `--dry-run-acts`. Its scratch folder,
   with the recordings it read from Drive and each run's scratch ledger (its write-ahead log
   included), is erased at the end, whatever way the command ends: each file is overwritten with
-  zeros and flushed before it is removed, as the unit erases a recording it removes. The unit's
+  zeros and flushed before it is removed, as the unit erases a recording it removes. A wake opens
+  a meeting in the scratch ledger, as on the unit, so the meeting practices run on the replayed
+  sessions. A session plays into the meeting of the one before it only when they were one meeting:
+  the unit's database holds both in that meeting, or, where it cannot say for one of them (an
+  export, a database from before meetings), the second began less than 10 minutes after the
+  first's last speech, before the meeting runner would have ended the meeting. The unit's
   own recordings are never touched. Each segment's audio times go on the recording's clock by the
   lowest stored lag of it and of every segment stored after it; where that base rises by more
   than 2 s (a pause, a reconnect or a storing delay), the report lists a clock jump and marks the
@@ -979,10 +1041,13 @@ What the voice hears, and where the room's words go:
   runs from where its first segment's audio played for 60 s of the recording past its `to`, or to
   the next request, and never past its own session's end. The corpus is refused when an outcome
   could never hold: an act of a function that makes none, or a Dispatch write (`file_issue`,
-  `comment`, `put_notes`, `ask_person`) to anything but an issue. `--engine` is repeatable, and
+  `file_item`, `comment`, `put_notes`, `ask_person`) to anything but an issue. `--engine` is repeatable, and
   each engine runs once for each model it compares: GPT-Live for each `--backend-model`
   (`gpt-6-luna` and `gpt-6-sol` when none is given), Deepgram for each `--think-model` (the
-  config's think model when none is given). The report lists, for each run, every dry act and
+  config's think model when none is given). The report lists, for each run, every dry act (a dry
+  issue has a key of its own, `PROJECT-900001` and on, which the meeting record can hold an item
+  filed as; a request for a meeting's notes, and an undo of one, which write nothing to Dispatch,
+  are listed from the voice record) and
   every reply (whether the voice held it, and the dry send that went to its sender), and for each
   request what the live transcription heard, each function call with its exchange and result,
   what the voice read, did and said, which of its words the room heard, its first audio after the

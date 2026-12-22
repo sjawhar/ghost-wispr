@@ -21,10 +21,10 @@ func checkPromptRoutes(prompt string, functions []tools.Function) error {
 			return fmt.Errorf("backend instructions name undeclared function %q", name)
 		}
 	}
-	if !declared["file_issue"] && strings.Contains(prompt, "becomes an issue") {
-		return fmt.Errorf("backend instructions retain stale routing phrase %q without file_issue", "becomes an issue")
+	if strings.Contains(prompt, "becomes an issue") {
+		return fmt.Errorf("backend instructions route a question to an issue nobody asked for: %q", "becomes an issue")
 	}
-	writes := declared["file_issue"] || declared["comment"] || declared["ask_person"] || declared["put_notes"]
+	writes := declared["file_issue"] || declared["comment"] || declared["ask_person"] || declared["put_notes"] || declared["file_item"]
 	for _, capability := range []struct {
 		available bool
 		refusal   string

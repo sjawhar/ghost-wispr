@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
@@ -25,26 +26,21 @@ type undoRefusalOutput struct {
 	Undoable []undoChoice `json:"undoable"`
 }
 
-const liveRunNotes = `Instruction to Whispr to create an issue in the smoke project titled "Voice Acceptance Paper Bridge" requesting a final check, and to attach the meeting notes confirming the bridge review is complete (meeting marker: silver orchard).`
-
 // liveRunUndoable are the acts of liveRunSession that undo can take back, newest first.
 var liveRunUndoable = []undoChoice{
 	{"a4", "comment", "SMOKE-132", "The marker is green harbor and the paper bridge passed its test."},
 	{"a3", "ask_person", "SMOKE-132", "sam@example.test: Is the copper kettle bridge ready to ship?"},
-	{"a2", "put_notes", "SMOKE-132", `Instruction to Whispr to create an issue in the smoke project titled "Voice…`},
+	{"a2", "put_notes", "SMOKE-132", "The notes go on SMOKE-132 as document meeting-2026-01-02: their current version,…"},
 	{"a1", "file_issue", "SMOKE", "The paper bridge needs a final check."},
 }
 
 const undoChoose = " Undo can take back the acts in undoable, newest first. Call undo with the one the room means, or ask the room which one."
 
-// liveRunSession holds the acts of INFRA-7459's live run 5 (product 3e734db7):
-// a1 file_issue, a2 put_notes, a3 ask_person and a4 comment written, and a5,
-// a second comment the room cancelled.
 func liveRunSession(t *testing.T) (*Set, *actStore, *actWriter) {
 	t.Helper()
 	w := &actWriter{}
 	store := &actStore{}
-	s := New(&Config{Records: actRecords{}, Writer: w, Store: store, Summarize: func(context.Context, string, string) (string, error) { return liveRunNotes, nil }})
+	s := New(&Config{Records: actRecords{}, Writer: w, Store: store, Meetings: sessionMeeting(t, "meeting-1", time.Date(2026, 1, 2, 3, 0, 0, 0, time.UTC))})
 	for i, tc := range []struct{ name, args string }{
 		{"file_issue", `{"project":"SMOKE","title":"Voice acceptance paper bridge","body":"The paper bridge needs a final check."}`},
 		{"put_notes", `{"issue":"SMOKE-132"}`},

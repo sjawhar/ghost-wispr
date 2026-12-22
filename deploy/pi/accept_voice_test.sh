@@ -1104,7 +1104,6 @@ def write_act(kind, start, end):
     """The loopback's write calls and their record rows."""
     cases = {
         "write-file": ("file_issue", "file", "ABC", "dispatch://ABC" "-2", "paper bridge marker"),
-        "write-notes": ("put_notes", "notes", "ABC" "-2", "dispatch://ABC" "-2/comment/notes-1", "meeting summary marker"),
         "write-ask": ("ask_person", "ask", "ABC" "-2", "dispatch://ABC" "-2/ask/ask-1", "ask marker"),
         "write-comment": ("comment", "comment", "ABC" "-2", "dispatch://ABC" "-2/comment/comment-1", "comment marker"),
         "write-undo": ("undo", "undo", "comment", "dispatch://ABC" "-2/comment/comment-1", ""),
@@ -1115,7 +1114,7 @@ def write_act(kind, start, end):
         # Model the recorder's own session and WAV, not only its voice rows.
         def open_write(sessions):
             sessions.append({"id": "session-1", "started_at": iso(start), "ends_at": None,
-                             "segments": [{"text": "synthetic file request"}, {"text": "synthetic notes request"}],
+                             "segments": [{"text": "synthetic file request"}, {"text": "synthetic comment request"}],
                              "test": read("span").strip() == "test"})
         sessions_state(open_write)
         write("session-1.wav", "synthetic audio")
@@ -2666,7 +2665,7 @@ def curl(args):
                 if method == "GET" and path.startswith("api/v1/comments/"):
                     ident = path.rsplit("/", 1)[1]
                     undone = any(row.get("act") == "undo" and row.get("status") == "ok" for row in write_rows())
-                    body = "wrong text" if ident == "notes-1" and "write-wrong-result" in SCENARIO else ("meeting summary marker" if ident == "notes-1" else "comment marker")
+                    body = "wrong text" if "write-wrong-result" in SCENARIO else "comment marker"
                     return answer(200, {"comment": {"id": ident, "issue_key": "ABC" "-2",
                                                      "author": {"kind": "session", "id": "pi-session-1"},
                                                      "body": "" if undone and ident == "comment-1" else body,
@@ -3606,7 +3605,7 @@ def write(name, words, ms=300):
 for name, words in (("question", "question"), ("go-ahead", "go-ahead"), ("mention", "mention join-5"),
                     ("ask", "ask live-1"), ("second", "second live-1"), ("never-mind", "never-mind"),
                     ("phrase", "phrase"), ("speech", "speech"), ("talkover", "talkover"), ("backchannel", "backchannel"),
-                    ("write-file", "write-file"), ("write-notes", "write-notes"), ("write-ask", "write-ask"),
+                    ("write-file", "write-file"), ("write-ask", "write-ask"),
                     ("write-comment", "write-comment"), ("write-undo", "write-undo"), ("follow-up", "follow-up")):
     write(name, words)
 write("question-long", "question", 2500)
@@ -3693,12 +3692,11 @@ new_case() {
     cp -- "$root/clips/$name.wav" "$dir/$name.wav"
   done
   cp -- "$root/clips/echo.txt" "$root/clips/read.txt" "$root/clips/read-overlap.txt" "$dir/"
-  for name in write-file write-notes write-ask write-comment write-undo; do
+  for name in write-file write-ask write-comment write-undo; do
     cp -- "$root/clips/$name.wav" "$dir/$name.wav"
   done
   cat >"$dir/writes.json" <<'JSON'
 {"file":{"clip":"write-file.wav","title":"Voice acceptance paper bridge","text":"paper bridge marker"},
- "notes":{"clip":"write-notes.wav","text":"meeting summary marker"},
  "ask":{"clip":"write-ask.wav","text":"ask marker","asked_of":"reader@example.invalid"},
  "comment":{"clip":"write-comment.wav","text":"comment marker"},
  "undo":{"clip":"write-undo.wav"}}
@@ -4495,9 +4493,8 @@ write_issue_key=ABC
 write_issue_key+=-2
 expect_rc write-pass 0
 for line in 'PASS: write-acts: scratch issue created and closed' \
-  'PASS: write-acts: file_issue' 'PASS: write-acts: put_notes' \
-  'PASS: write-acts: ask_person' 'PASS: write-acts: comment' \
-  'PASS: write-acts: undo'; do
+  'PASS: write-acts: file_issue' 'PASS: write-acts: ask_person' \
+  'PASS: write-acts: comment' 'PASS: write-acts: undo'; do
   expect_line write-pass "$line"
 done
 expect_restored write-pass

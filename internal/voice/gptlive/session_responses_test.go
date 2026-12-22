@@ -71,26 +71,31 @@ func TestTheSessionDeclaresResponsesDelegationWithTheTools(t *testing.T) {
 		{
 			name:      "S4 issues",
 			functions: s4,
-			contains:  []string{"For work that is too long for the meeting, use file_issue.", "For work owned by an agent, use agents, ask_agent, tell_agent.", "For any question of code or GitHub, use ask_agent to reach the agent that owns the work, or file_issue so it becomes an issue."},
-			absent:    []string{"Wispr cannot yet write to Dispatch.", "Wispr cannot yet message an agent.", "github_file", "a question that needs a code search"},
+			contains:  []string{tools.IssueOnRequest, "For work owned by an agent, use agents, ask_agent, tell_agent.", "For any question of code or GitHub, use ask_agent to reach the agent that owns the work."},
+			absent:    []string{"Wispr cannot yet write to Dispatch.", "Wispr cannot yet message an agent.", "github_file", "a question that needs a code search", "becomes an issue", "too long for the meeting, use file_issue"},
 		},
 		{
 			name:      "S7 code and GitHub",
 			functions: s7,
-			contains:  []string{"For a question that needs a code search, use ask_agent to reach the agent that owns the work, or file_issue so it becomes an issue."},
-			absent:    []string{"For any question of code or GitHub", "Before GitHub results", "After GitHub results"},
+			contains:  []string{"For a question that needs a code search, use ask_agent to reach the agent that owns the work."},
+			absent:    []string{"For any question of code or GitHub", "Before GitHub results", "After GitHub results", "becomes an issue"},
+		},
+		{
+			name:      "meeting practices",
+			functions: join(s4, "open_items", "meeting_transcript", "record_items", "settle_item", "end_meeting", "file_item"),
+			contains:  []string{`"Start the meeting": call open_items`, `"Wrap up", in under 3 minutes`, `"File these": call file_item`, "never starts one by itself", "call record_items once for each"},
 		},
 		{
 			name:      "ask agent only",
 			functions: set("ask_agent"),
 			contains:  []string{"For any question of code or GitHub, use ask_agent to reach the agent that owns the work.", "Wispr cannot yet write to Dispatch."},
-			absent:    []string{"For work owned by an agent", "file_issue", "tell_agent", "becomes an issue", "Wispr cannot yet message an agent."},
+			absent:    []string{"For work owned by an agent", "file_issue", "tell_agent", "becomes an issue", "Wispr cannot yet message an agent.", "Wrap up"},
 		},
 		{
 			name:      "file issue only",
 			functions: set("file_issue"),
-			contains:  []string{"For any question of code or GitHub, use file_issue so it becomes an issue.", "Wispr cannot yet message an agent."},
-			absent:    []string{"ask_agent", "the agent that owns the work", "Wispr cannot yet write to Dispatch."},
+			contains:  []string{tools.IssueOnRequest, "Wispr cannot yet message an agent."},
+			absent:    []string{"ask_agent", "the agent that owns the work", "Wispr cannot yet write to Dispatch.", "For any question of code or GitHub", "becomes an issue"},
 		},
 		{
 			name:      "comment only",
@@ -185,9 +190,10 @@ func TestBothModelsAreToldToWriteWithoutConfirmation(t *testing.T) {
 	}
 }
 
-// TestBothModelsAreToldToSayARefusedWriteWasNotDone: in INFRA-7459's live write check of session
-// 20261214031148 an undo was refused, and the voice told the room "Okay." and never said the undo
-// was not done.
+// TestBothModelsAreToldToSayARefusedWriteWasNotDone fails if the live model
+// or the backend, given a write or an undo, is not told to say that a
+// refused or failed one was not done, or to say nothing after one that
+// succeeds.
 func TestBothModelsAreToldToSayARefusedWriteWasNotDone(t *testing.T) {
 	for _, functions := range [][]tools.Function{{function("comment")}, {function("undo")}} {
 		conversation, _, start, _ := open(t, functions...)
@@ -197,6 +203,7 @@ func TestBothModelsAreToldToSayARefusedWriteWasNotDone(t *testing.T) {
 		} {
 			for _, want := range []string{
 				"If a write or undo is refused or fails, tell the room in one sentence that it was not done, and why.",
+				"If it succeeds, say nothing about it.",
 			} {
 				if !strings.Contains(tc.prompt, want) {
 					t.Errorf("%s instructions with %s lack %q:\n%s", tc.name, functions[0].Name, want, tc.prompt)

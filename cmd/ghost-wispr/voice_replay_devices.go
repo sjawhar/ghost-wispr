@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -179,8 +178,10 @@ func dryNotice(log *replayLog) func(context.Context, string, string, string) err
 
 // dryWriter is the function set's Dispatch writer in a replay
 // (tools.Writer): every write is kept for the report and none reaches
-// Dispatch. A write answers with a link of its own, its key a dry one, so
-// that an undo of it finds what to take back.
+// Dispatch. A write answers with a link of its own, so that an undo of it
+// finds what to take back; an issue's key is a valid one no other dry issue
+// of the run has (replayLog.dryIssueKey), so the meeting record can hold an
+// item filed as it.
 type dryWriter struct{ log *replayLog }
 
 func (w dryWriter) keep(write *dispatchWrite) {
@@ -191,7 +192,7 @@ func (w dryWriter) keep(write *dispatchWrite) {
 
 //nolint:gocritic // Writer takes NewIssue by value.
 func (w dryWriter) CreateIssue(_ context.Context, n dispatch.NewIssue) (dispatch.Created, error) {
-	key := strings.ToUpper(strings.TrimSpace(n.Project)) + "-DRY"
+	key := w.log.dryIssueKey(n.Project)
 	created := dispatch.Created{ID: "dry-" + uuid.NewString(), Key: key, Link: "dispatch://" + key}
 	w.keep(&dispatchWrite{Method: "create_issue", Name: "file_issue", Target: n.Project, Title: n.Title, For: n.Parent, Text: n.Body, Link: created.Link})
 	return created, nil
@@ -311,7 +312,10 @@ func (s *replayStore) PastMeetings(query string, limit int) ([]storage.PastMeeti
 }
 
 // The build fails if the replay's store stops being the function set's.
-var _ tools.Store = (*replayStore)(nil)
+var (
+	_ tools.Store    = (*replayStore)(nil)
+	_ tools.Meetings = (*replayStore)(nil)
+)
 
 // errText is err's text, "" for none.
 func errText(err error) string {

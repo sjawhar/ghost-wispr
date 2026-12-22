@@ -12,6 +12,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
+	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
 // judgeContext is how much of the transcript before a request the judge reads.
@@ -456,22 +457,44 @@ func (r *replayRun) fill(ctx context.Context, requests []*corpusRequest, owned m
 	r.Bars = barsOf(r)
 }
 
-// writesOf is every dry Dispatch write of log, each named by the function
-// that made it: a comment's is the one whose write row in the voice record
-// holds the link the dry writer returned for it, as comment and put_notes
-// both comment. A link names one write: another write of the same text is
-// never named by it. A comment no row holds the link of keeps its name.
+// writesOf is every act of the function set's Dispatch writes in log and
+// record: each dry Dispatch write, an issue's named by the function that
+// made it, the one whose write row in the voice record holds the link the
+// dry writer returned for it, as file_issue and file_item both create
+// issues (a link names one write: another write of the same text is never
+// named by it; an issue no row holds the link of keeps its name); and, from
+// the voice record, as they write nothing to Dispatch, each request for a
+// meeting's notes made, and each undo made of one, on its issue. Every
+// other undo is its dry write's.
 func writesOf(log *replayLog, record *replayRecord) []dispatchWrite {
 	writes := slices.Clone(log.writes)
 	for i := range writes {
 		w := &writes[i]
-		if w.Method != "comment" || w.Link == "" {
+		if w.Method != "create_issue" || w.Link == "" {
 			continue
 		}
 		for j := range record.writes {
 			if row := &record.writes[j]; row.Link == w.Link {
 				w.Name = row.Name
 				break
+			}
+		}
+	}
+	// notes is, by session and act, the issue of a request for notes: an
+	// undo names the act, the latest of that id before it.
+	notes := map[[2]string]string{}
+	for i := range record.writes {
+		row := &record.writes[i]
+		if row.Status != string(tools.StatusOK) {
+			continue
+		}
+		switch row.Name {
+		case "put_notes":
+			notes[[2]string{row.SessionID, row.Act}] = row.Target
+			writes = append(writes, dispatchWrite{At: row.At, Recording: row.SessionID, Method: "note_target", Name: row.Name, Target: row.Target, Text: row.Text})
+		case "undo":
+			if issue, found := notes[[2]string{row.SessionID, row.Target}]; found {
+				writes = append(writes, dispatchWrite{At: row.At, Recording: row.SessionID, Method: "note_withdrawal", Name: row.Name, Target: issue, Text: row.Text})
 			}
 		}
 	}
