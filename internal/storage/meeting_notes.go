@@ -681,3 +681,11 @@ func (s *SQLiteStore) RecordMeetingFolder(ctx context.Context, id, folderID stri
 	}
 	return nil
 }
+
+// MeetingsOwingNoteTargets lists the meetings whose current notes are not
+// yet written to an issue someone asked to hold them, by start. Notes a
+// deletion emptied are written to no issue: the next version is.
+func (s *SQLiteStore) MeetingsOwingNoteTargets(ctx context.Context) ([]Meeting, error) {
+	return s.meetingsWhere(ctx, "owing their notes to an issue", `notes_json != '' AND EXISTS (
+		SELECT 1 FROM meeting_note_targets WHERE meeting_note_targets.meeting_id = meetings.id AND written_version < meetings.notes_version)`)
+}
