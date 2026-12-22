@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -77,6 +78,12 @@ func (f *fakeStore) VoiceItems(sessionID string) ([]storage.VoiceItem, error) {
 	f.voiceItemsSessionID = sessionID
 	return f.voiceItems, f.voiceItemsErr
 }
+
+// MeetingForSession finds no meeting: a fake record's sessions are in none.
+func (*fakeStore) MeetingForSession(context.Context, string) (storage.Meeting, error) {
+	return storage.Meeting{}, sql.ErrNoRows
+}
+func (*fakeStore) AddMeetingIssue(context.Context, string, string, string) error { return nil }
 
 type fakeState struct{ value WisprState }
 

@@ -77,6 +77,12 @@ func (timelineNoRecord) SetVoiceItemText(int64, string) error { return errTimeli
 func (timelineNoRecord) VoiceItems(string) ([]storage.VoiceItem, error) {
 	return nil, errTimelineNoRecord
 }
+func (timelineNoRecord) MeetingForSession(context.Context, string) (storage.Meeting, error) {
+	return storage.Meeting{}, errTimelineNoRecord
+}
+func (timelineNoRecord) AddMeetingIssue(context.Context, string, string, string) error {
+	return errTimelineNoRecord
+}
 func (timelineNoRecord) State() tools.WisprState { return tools.WisprState{} }
 
 // timelineRoom is what a -product run's room said and kept, as the loop keeps it: the room's

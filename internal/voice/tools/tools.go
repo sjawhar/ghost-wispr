@@ -120,6 +120,8 @@ type Store interface {
 	SetVoiceItem(int64, *storage.VoiceItemUpdate) error
 	SetVoiceItemText(int64, string) error
 	VoiceItems(string) ([]storage.VoiceItem, error)
+	MeetingForSession(context.Context, string) (storage.Meeting, error)
+	AddMeetingIssue(ctx context.Context, meetingID, key, source string) error
 }
 
 // WisprState is the state exposed by wispr_state.
@@ -186,6 +188,7 @@ func New(cfg *Config) *Set {
 	registerStateHandler(set, cfg)
 	registerAgentHandlers(set, cfg)
 	registerActHandlers(set, cfg)
+	registerMeetingIssueHandler(set, cfg)
 	return set
 }
 

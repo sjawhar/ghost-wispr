@@ -54,7 +54,7 @@ func TestNoDispatchOrEnvoyDeclaresLocalFunctionsAndBackendRefusals(t *testing.T)
 			got[fn.Name] = true
 		}
 	}
-	if len(got) != 3 || !got["transcript"] || !got["past_meetings"] || !got["wispr_state"] {
+	if len(got) != 4 || !got["transcript"] || !got["past_meetings"] || !got["wispr_state"] || !got["meeting_issue"] {
 		t.Fatalf("backend functions = %v", got)
 	}
 }

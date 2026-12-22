@@ -252,6 +252,9 @@ func (s *Set) runAct(ctx context.Context, c *Call) Result {
 	if key == "" {
 		key = a.Target
 	}
+	if a.Kind != "undo" {
+		s.nameWrittenIssue(ctx, a.SessionID, key, a.ID)
+	}
 	waitsOn := ""
 	if a.Kind == "ask_person" {
 		waitsOn = a.For

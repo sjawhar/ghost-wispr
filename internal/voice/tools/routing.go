@@ -26,6 +26,9 @@ func Routing(functions []Function) []string {
 	if !declared["ask_agent"] {
 		lines = append(lines, "Wispr cannot yet message an agent.")
 	}
+	if declared["meeting_issue"] {
+		lines = append(lines, "For the issue a meeting is about, use meeting_issue.")
+	}
 	if handOff := HandOff(functions); handOff != "" {
 		question := "any question of code or GitHub"
 		if declared["github_file"] || declared["github_pulls"] || declared["github_pull"] || declared["github_commits"] {

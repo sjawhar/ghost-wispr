@@ -307,10 +307,10 @@ func TestTheEngineSwitchCrossesLoopAndSupervisorAtTheNextWake(t *testing.T) {
 // The declaration follows the two independent Dispatch and Envoy settings.
 func TestTheUnitDeclaresEveryFunctionForEachVoice(t *testing.T) {
 	runParallel(t)
-	all := []string{"agents", "ask_agent", "ask_person", "comment", "dispatch_read", "dispatch_search", "file_issue", "past_meetings", "people", "put_notes", "tell_agent", "transcript", "undo", "wispr_state"}
-	agentReads := []string{"agents", "ask_agent", "past_meetings", "tell_agent", "transcript", "undo", "wispr_state"}
-	dispatchOnly := []string{"ask_person", "comment", "dispatch_read", "dispatch_search", "file_issue", "past_meetings", "people", "put_notes", "transcript", "undo", "wispr_state"}
-	local := []string{"past_meetings", "transcript", "wispr_state"}
+	all := []string{"agents", "ask_agent", "ask_person", "comment", "dispatch_read", "dispatch_search", "file_issue", "meeting_issue", "past_meetings", "people", "put_notes", "tell_agent", "transcript", "undo", "wispr_state"}
+	agentReads := []string{"agents", "ask_agent", "meeting_issue", "past_meetings", "tell_agent", "transcript", "undo", "wispr_state"}
+	dispatchOnly := []string{"ask_person", "comment", "dispatch_read", "dispatch_search", "file_issue", "meeting_issue", "past_meetings", "people", "put_notes", "transcript", "undo", "wispr_state"}
+	local := []string{"meeting_issue", "past_meetings", "transcript", "wispr_state"}
 	for _, tc := range []struct {
 		name, voice, token, url, envoyURL string
 		want                              []string
