@@ -5,14 +5,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 )
 
-func TestCreatedButUnconfirmedWritesKeepTheirLinksAndSoundAnError(t *testing.T) {
+func TestCreatedButUnconfirmedWritesKeepTheirLinks(t *testing.T) {
 	for _, tc := range []struct {
 		name, path, args, response, link, reason string
 	}{
@@ -55,21 +55,8 @@ func TestCreatedButUnconfirmedWritesKeepTheirLinksAndSoundAnError(t *testing.T) 
 			r.set.actConfig.Writer = client
 			r.set.actConfig.Records = actRecords{}
 			result := r.set.Run(context.Background(), Call{ID: "one", Name: tc.name, Args: json.RawMessage(tc.args), SessionID: "meeting", Exchange: 1})
-			if result.Status != StatusHeld {
+			if result.Status != StatusError || !strings.Contains(result.Output, "Dispatch created "+tc.link+" but the write was not confirmed") {
 				t.Fatal(result)
-			}
-			end, window := r.readback(t)
-			window <- end.Add(10 * time.Second)
-			receive(t, r.sounds)
-			r.finishSentence(t, "I could not confirm that write")
-			deadline := time.After(3 * time.Second)
-			for r.set.Busy() {
-				select {
-				case <-deadline:
-					t.Fatal("runner stayed busy")
-				default:
-					time.Sleep(time.Millisecond)
-				}
 			}
 			rows, err := r.store.VoiceItems("meeting")
 			if err != nil || len(rows) != 1 || rows[0].Status != "error" || rows[0].Link != tc.link || rows[0].Reason != tc.reason {

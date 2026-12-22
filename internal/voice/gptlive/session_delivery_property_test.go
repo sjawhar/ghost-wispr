@@ -62,13 +62,14 @@ type genFragment struct {
 type genWord struct{ frags []int }
 
 // genStream is a generated primary stream: its deltas' loudness, sample by
-// sample, the fragments, the holds to set before each delta (-1 none), and
-// the delta before which the session closes (-1: it never does).
+// sample, the fragments, the hold to set before each delta that has one
+// (true holds, false releases), and the delta before which the session
+// closes (-1: it never does).
 type genStream struct {
 	loud    []bool
 	frags   []genFragment
 	words   []genWord
-	holds   map[int]int
+	holds   map[int]bool
 	closeAt int
 }
 
@@ -82,7 +83,7 @@ type genOptions struct {
 // timestamp jumps and moves, holds and releases at random deltas, and a
 // close at a random delta.
 func generateStream(rng *rand.Rand, o genOptions) *genStream {
-	g := &genStream{holds: map[int]int{}, closeAt: -1}
+	g := &genStream{holds: map[int]bool{}, closeAt: -1}
 	var loud []bool
 	quiet := func(ms int) { loud = append(loud, make([]bool, ms*24)...) }
 	sound := func(ms int) {
@@ -168,16 +169,16 @@ func generateStream(rng *rand.Rand, o genOptions) *genStream {
 	}
 	deltas := len(loud) / genDelta
 	if o.holds {
-		mode := 0
+		held := false
 		for k := 5; k < deltas-60; k += 15 + rng.IntN(45) {
-			next := rng.IntN(3)
-			if next != mode {
-				g.holds[k] = next
-				mode = next
+			// Two steps in three hold or release.
+			if rng.IntN(3) != 0 {
+				held = !held
+				g.holds[k] = held
 			}
 		}
-		if mode != 0 {
-			g.holds[deltas-55] = 0
+		if held {
+			g.holds[deltas-55] = false
 		}
 	}
 	if o.closeEarly {
@@ -187,14 +188,14 @@ func generateStream(rng *rand.Rand, o genOptions) *genStream {
 }
 
 // modelFrame is one 20 ms frame of a delta as the model sees it: loud or
-// not, its D1 speech (model numbering), the hold in force when it was sent
-// (0 none, 1 plain, 2 act), and, when it was submitted, its Playback and the
-// index of its first sample there.
+// not, its D1 speech (model numbering), whether a hold was in force when it
+// was sent, and, when it was submitted, its Playback and the index of its
+// first sample there.
 type modelFrame struct {
 	start, end int64
 	loud       bool
 	speech     int
-	hold       int
+	held       bool
 	playback   *audio.Playback
 	first      int64
 }
@@ -215,9 +216,9 @@ type model struct {
 // of each loud frame: a speech opens at a loud frame while none is open and
 // closes at the end of the delta in which 2 s with no loud frame complete; a
 // release closes it (release).
-func (m *model) addDelta(start int64, loud []bool, hold int, pb *audio.Playback, first int64) {
+func (m *model) addDelta(start int64, loud []bool, held bool, pb *audio.Playback, first int64) {
 	for off := 0; off < len(loud); off += loudFrame {
-		f := modelFrame{start: start + int64(off), end: start + int64(off+loudFrame), hold: hold, playback: pb, first: first + int64(off)}
+		f := modelFrame{start: start + int64(off), end: start + int64(off+loudFrame), held: held, playback: pb, first: first + int64(off)}
 		f.loud = slices.Contains(loud[off:off+loudFrame], true)
 		if f.loud {
 			if !m.open {
@@ -347,9 +348,7 @@ func (m *model) checkWindow(w int, outcome voice.Outcome, at, start, end int64) 
 			speeches[f.speech] = true
 		}
 		switch {
-		case f.hold == 2:
-			return "an act hold lies in its window"
-		case f.hold == 1 && outcome == voice.OutcomeConfirmed:
+		case f.held && outcome == voice.OutcomeConfirmed:
 			return "a plain hold lies in its window"
 		case f.playback != nil:
 			needs = append(needs, need{f.playback, f.first + min(f.end, end) - f.start})
@@ -399,11 +398,11 @@ func (m *model) violation(w int, outcome voice.Outcome, at int64) string {
 // TestFragmentOutcomesFollowTheirWindows drives generated streams through a
 // session and checks every word's decision, after every delta, against an
 // independent model of D18: a confirmed word's window is complete, settled,
-// free of holds and drops, quiet per H2 and owned by one speech; a held word
-// has none of an act hold in its window. No fragment is decided twice, each
-// fragment's outcome is one its words allow (D19), and every fragment is
-// decided by the end. Control: a fully played stream confirms every word, and
-// Saved holds them.
+// free of holds and drops, quiet per H2 and owned by one speech; a held
+// word's window is complete, quiet per H2 and owned by one speech. No
+// fragment is decided twice, each fragment's outcome is one its words allow
+// (D19), and every fragment is decided by the end. Control: a fully played
+// stream confirms every word, and Saved holds them.
 func TestFragmentOutcomesFollowTheirWindows(t *testing.T) {
 	rng := rand.New(rand.NewPCG(4592, 2026))
 	cases := []struct {
@@ -411,7 +410,7 @@ func TestFragmentOutcomesFollowTheirWindows(t *testing.T) {
 		o    genOptions
 	}{
 		{name: "fully_played"},
-		{name: "plain_and_act_holds", o: genOptions{holds: true}},
+		{name: "plain_holds", o: genOptions{holds: true}},
 		{name: "text_early_and_late", o: genOptions{skew: true}},
 		{name: "stalls_and_untranscribed_audio", o: genOptions{stalls: true, untranscribed: true}},
 		{name: "speech_splits", o: genOptions{splits: true}},
@@ -437,7 +436,7 @@ func runGeneratedStream(t *testing.T, g *genStream, control bool) {
 	s, _ := openLifecycleSession(t, output, nil)
 	log := logEvents(s)
 	m := &model{frags: g.frags, words: g.words}
-	hold := 0
+	held := false
 	next := 0
 	checked := map[int]bool{}
 	check := func() {
@@ -484,12 +483,12 @@ func runGeneratedStream(t *testing.T, g *genStream, control bool) {
 			}
 			next++
 		}
-		if mode, ok := g.holds[k]; ok {
-			s.HoldAudioMode(mode != 0, mode == 2)
-			if hold != 0 && mode == 0 {
+		if h, ok := g.holds[k]; ok {
+			s.HoldAudio(h)
+			if held && !h {
 				m.release()
 			}
-			hold = mode
+			held = h
 		}
 		if k == g.closeAt {
 			if err := s.Close(); err != nil {
@@ -519,7 +518,7 @@ func runGeneratedStream(t *testing.T, g *genStream, control bool) {
 		s.mu.Unlock()
 		s.outputAudio(encodePCM(pcm))
 		var pb *audio.Playback
-		if hold == 0 {
+		if !held {
 			s.mu.Lock()
 			if cur == nil && voiced && s.current != nil {
 				cur = s.current
@@ -532,7 +531,7 @@ func runGeneratedStream(t *testing.T, g *genStream, control bool) {
 				pb = cur.playback
 			}
 		}
-		m.addDelta(start, loud, hold, pb, first)
+		m.addDelta(start, loud, held, pb, first)
 		// GPT-Live streams in real time, which the speaker keeps up with: let
 		// the Output settle all but the last 200 ms it was given before the
 		// next delta comes.

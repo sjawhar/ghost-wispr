@@ -121,7 +121,7 @@ func TestAClosingDeliveryMovesToItsFinalOwnersExchange(t *testing.T) {
 				!c.send(TalkEvent{Kind: SpeechEnded, Speech: 11}) {
 				t.Fatal("control: the loop did not take the provisional fragment and its speech end")
 			}
-			r.quiet()
+			r.quietPastWork()
 			drainRecord(t, r)
 			original := onlySaidRow(t, r.rec)
 			if original.Status != storage.VoiceDeliveryPending || original.Exchange != 1 || original.HeardFrom == nil || original.HeardTo == nil {
@@ -228,7 +228,7 @@ func TestAFailedDeliveryWriteIsRetriedBeforeTheConversationEnds(t *testing.T) {
 				!c.send(TalkEvent{Kind: SpeechEnded, Speech: 11}) {
 				t.Fatal("control: the loop did not take the provisional fragment and its speech end")
 			}
-			r.quiet()
+			r.quietPastWork()
 			drainRecord(t, r)
 			original := onlySaidRow(t, r.rec)
 			if original.Status != storage.VoiceDeliveryPending || original.Exchange != 1 {
@@ -279,7 +279,7 @@ func TestAFinishedConversationLogsDeliverySettledAfterItsRows(t *testing.T) {
 		!c.send(TalkEvent{Kind: SpeechEnded, Speech: 11}) {
 		t.Fatal("control: the loop did not take the provisional fragment and its speech end")
 	}
-	r.quiet()
+	r.quietPastWork()
 	drainRecord(t, r)
 	entered, release := rec.block()
 	t.Cleanup(release)

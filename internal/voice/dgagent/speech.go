@@ -63,9 +63,8 @@ type speech struct {
 	// sealed says its AgentAudioDone came: received is all of its audio.
 	// session.mu.
 	sealed bool
-	// unknown says an act's hold, the room's cut of a reply still under
-	// way, or Close came before it was decided, or it began while an act's
-	// hold lasted: it is unknown, whatever played. session.mu.
+	// unknown says the room's cut of a reply still under way, or Close, came
+	// before it was decided: it is unknown, whatever played. session.mu.
 	unknown  bool
 	received int           // bytes of its audio that came (session.mu)
 	frags    int           // its fragments so far, which number their keys (session.mu)
@@ -114,15 +113,14 @@ func (s *session) pauseAt(point pausePoint, sp *speech) {
 }
 
 // replyLocked is the reply that takes the agent's audio and words now,
-// begun if none is: its audio is dropped while the loop holds the session's
-// audio, held while the hold is plain, and it is unknown when an act's hold
-// lasts as it begins. s.mu is held.
+// begun if none is: one that begins while the loop holds the session's
+// audio is dropped, and its audio is held (heldOnly). s.mu is held.
 func (s *session) replyLocked() *speech {
 	if s.current == nil {
 		ctx, stop := context.WithCancel(s.ctx)
 		sp := &speech{
 			id:      speechIDBase + speechIDs.Add(1),
-			dropped: s.hold, heldOnly: s.hold && !s.discard, unknown: s.discard,
+			dropped: s.hold, heldOnly: s.hold,
 			ctx: ctx, stop: stop,
 		}
 		s.current, s.last = sp, nil
@@ -299,47 +297,35 @@ func (s *session) stopSpeeches(stopped []*speech, plain bool) {
 	}
 }
 
-// HoldAudio is HoldAudioMode for a hold that keeps the agent's words: the
-// hold outside an exchange, whose words are results the room has not heard.
-func (s *session) HoldAudio(hold bool) { s.HoldAudioMode(hold, false) }
-
-// HoldAudioMode drops the agent's audio before the Output while hold is
-// true: the speech that plays is cut, and a reply's audio still to come
-// stays dropped after the hold. The first call lets the speech that waited
-// for it play, or drops it.
+// HoldAudio drops the agent's audio before the Output while hold is true:
+// the speech that plays is cut, and a reply's audio still to come stays
+// dropped after the hold. The first call lets the speech that waited for it
+// play, or drops it.
 //
-// A plain hold keeps the agent's words: a reply it drops is held, once it is
-// sealed and each of its samples has played or been dropped (D8, D9), if
-// the hold alone kept them from the room: audio a failure, another Cancel or
-// Close had already cut stays unknown (dropLocked, stopSpeeches). With
-// discard, the hold of an act's read-back and cancel window
-// (voice.AudioHoldMode), each reply not yet confirmed is unknown, before the
-// hold stops any write: first each reply whose audio has all settled is
-// confirmed, from the Output's account, not from a callback still to come;
-// then the rest are unknown. A reply that begins while it lasts is unknown.
-// The words that come during it are reported, each with its reply's outcome.
-func (s *session) HoldAudioMode(hold, discard bool) {
+// The hold keeps the agent's words, results the room has not heard: a reply
+// it drops is held, once it is sealed and each of its samples has played or
+// been dropped (D8, D9), if the hold alone kept them from the room: audio a
+// failure, another Cancel or Close had already cut stays unknown
+// (dropLocked, stopSpeeches). The words that come during it are reported,
+// each with its reply's outcome.
+func (s *session) HoldAudio(hold bool) {
 	s.mu.Lock()
 	if s.ended {
 		s.mu.Unlock()
 		return
 	}
 	first := !s.ready
-	entering := hold && discard && !s.discard
-	s.ready, s.hold, s.discard = true, hold, hold && discard
-	if entering {
-		s.actHoldLocked()
-	}
+	s.ready, s.hold = true, hold
 	var stopped []*speech
 	if hold {
-		stopped = s.dropAllLocked(!discard)
+		stopped = s.dropAllLocked(true)
 	}
 	if first {
 		s.workers.Add(1)
 		go s.play()
 	}
 	s.mu.Unlock()
-	s.stopSpeeches(stopped, hold && !discard)
+	s.stopSpeeches(stopped, hold)
 }
 
 // play writes the agent's speech to the Output in order, a playback for

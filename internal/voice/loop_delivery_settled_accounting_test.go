@@ -225,7 +225,7 @@ func TestAFailedTranscriptUpdateIsRetried(t *testing.T) {
 				!c.send(TalkEvent{Kind: SpeechEnded, Speech: 11}) {
 				t.Fatal("control: the reader did not take the answer")
 			}
-			r.quiet()
+			r.quietPastWork()
 			drainRecord(t, r)
 			rows, err := rec.VoiceItems("sess-1")
 			if err != nil {

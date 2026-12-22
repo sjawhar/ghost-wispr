@@ -36,7 +36,7 @@ func TestDeletionFinalizesSurvivingPendingRow(t *testing.T) {
 			r.l.mu.Unlock()
 			c.send(TalkEvent{Kind: Said, Speech: 11, Fragment: "f", Text: "A provisional answer."})
 			c.send(TalkEvent{Kind: SpeechEnded, Speech: 11})
-			r.quiet()
+			r.quietPastWork()
 			drainRecord(t, r)
 			id := pendingSaidRow(t, store, "sess-1")
 			if deleted {

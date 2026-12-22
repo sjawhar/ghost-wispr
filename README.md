@@ -714,35 +714,47 @@ receives it only while it has a live holder; an unresponsive session can still r
 `other`, `unknown` when its read fails, or `unavailable` without a configured light), which voice runs,
 the held results, and this section as GPT-Live's help. A wake opens GPT-Live's session, seeded with the
 conversation the unit saved of this recording session and the last 2 minutes of the transcript, or
-unmutes the session already open. GPT-Live sends silence between its answers; the unit plays an
+unmutes the session already open. As the session opens and at each wake, GPT-Live is told the
+held results the room has not heard, word for word, or that none is held, and that the room heard
+everything else it said: on "Wispr, go ahead" it says only those. The room's audio reaches it only
+once it was told. GPT-Live sends silence between its answers; the unit plays an
 answer from just before its first voiced audio to 2 s after its last, and plays none of the
 silence between. Its input flows from the wake until 10 s pass with no room speech after
 GPT-Live's last voiced audio, or 4 s with no word after the wake; then the unit mutes it, and the
-exchange ends. A follow-up in those 10 s needs no wake phrase. Input stays open while GPT-Live speaks, so the room
+exchange ends. Those 10 s start only once GPT-Live's work for the room is done: no function call
+runs, and no turn it handed to the backend is still waiting for its answer or for that answer's
+audio to end. While it works, the unit checks every second, and the 10 s count from the first
+check that finds the work done. All of GPT-Live's pending work counts, an older exchange's answer
+kept back for this one's end included. Work with no speech holds the exchange open for at most 1 minute after the last
+speech in it, the room's or GPT-Live's. With Deepgram (voice C), a function call the agent made
+holds the exchange open the same way until its answer's audio has ended. A follow-up in those
+10 s needs no wake phrase. Input stays open while GPT-Live speaks, so the room
 can cut in: GPT-Live takes the turns, yields when someone speaks over it and stops on "Wispr, stop"
 by itself. GPT-Live's audio waits until the exchange loop installs the session's playback state.
 It plays only during an exchange: an answer that comes after its exchange ended is not played,
 and GPT-Live is told that the room has not heard it. Agent replies and other messages to the unit
 also become held results. While recording, the answer sound plays and LED 2 flashes for up to
 60 seconds; ask "Wispr, go ahead" to hear a result. Held results stay available until the recording
-session ends. The session closes after
+session ends, or until the room hears one: once the words of Wispr that the room heard after a
+result was held hold most of the result's words, on "Wispr, go ahead" or in another answer, the
+result waits no more. `wispr_state` no longer lists it, GPT-Live is no longer told of it, and LED 2
+stops flashing once no result waits. The session closes after
 2 minutes muted with nothing playing or pending, when the recording session ends, and when OpenAI
 ends it; the next wake opens a new one from what the unit saved. Other speech
 (`POST /api/tts/speak`) waits while an exchange is open. The session's page lists what the room
 said to Wispr and what Wispr said, each function call with its status, and messages with their replies.
 GPT-Live words appear under what Wispr said once the unit has confirmed their audio played: once
 their answer has gone 2 s with no audio and no text, a median of about 9 s after a word plays and
-longer in a long answer. Until then they read "not confirmed heard yet". Words whose audio an act's
-hold, a pause, a failure or the session's close kept from the room read "not confirmed heard" and
+longer in a long answer. Until then they read "not confirmed heard yet". Words whose audio a
+pause, a failure or the session's close kept from the room read "not confirmed heard" and
 do not enter the next session. A late answer's words appear under held; after the recording
 session ends they read "held, not played".
 After a reconnect, the page clears its cached voice record before reading it again.
 With Deepgram (voice C), a reply's words appear under what Wispr said once Deepgram has sent all
 of the reply's audio (its AgentAudioDone) and all of that audio has played; until then they read
-"not confirmed heard yet". Words whose audio an act's hold, a pause, a failure or the session's
-close kept from the room read "not confirmed heard" and do not enter the next session; so do the
-words of a reply that an act's hold meets before its audio has all played, and of a reply that
-begins during that hold. A reply that the room speaks over before Deepgram has sent all of its
+"not confirmed heard yet". Words whose audio a pause, a failure or the session's close kept from
+the room read "not confirmed heard" and do not enter the next session. A reply that the room
+speaks over before Deepgram has sent all of its
 audio reads "not confirmed heard" as a whole, and the part the room heard does not enter the next
 session either: Deepgram's text is not aligned to its audio. A reply that never gets its
 AgentAudioDone is never confirmed. A late answer's words, which a hold kept from the room in full or
@@ -767,8 +779,7 @@ answer's first audio and the moment its text arrived, with margins measured on t
 - Case 2: when GPT-Live's audio ends mid-word, the whole word is recorded as heard.
 
 Audio that comes more than 1.86 s after GPT-Live's last text makes every word not yet decided
-unknown. A word whose window reaches an act hold is not confirmed even if its
-audio played before the hold. If a window contains loud audio from more than one speech, its words
+unknown. If a window contains loud audio from more than one speech, its words
 are unknown rather than assigned to either speech. A fragment of text takes the worst outcome of
 the words it holds. Audio with no transcript has no recorded words. GPT-Live's own stop on a
 barge-in drops no audio, so words up to the stop confirm. A timeline reset makes the rest of that
@@ -803,15 +814,15 @@ validate, without guessing a project name.
 
 When a requested write has the required information, Wispr proceeds without asking for a
 confirmation. It asks for information that is missing or ambiguous, such as the destination
-project. Before each Dispatch write or undo, Wispr speaks one sentence saying what it will do
-and where, without reading the content, then waits 10 seconds from the end of the sentence.
-Say "cancel" in that window to stop it. Model audio is held during the window; the room can
-still speak. The record labels the held audio's words "not confirmed heard". A pause or light hold
-cancels a waiting write without speaking.
-After a write Wispr says its key. If Dispatch refuses the write, Wispr says it could not write
-and plays the error sound; if Wispr cannot say the read-back, it writes nothing, plays the error
-sound and tells the voice the write failed. If a write or undo is refused, the voice is told to
-say that it was not done, and why. The session page shows each Dispatch write or agent message and
+project. A Dispatch write or undo, like an agent message, runs as soon as the voice asks for it:
+nothing is read back first and there is no window to cancel it in. A pause, a light hold, a press
+of the Jabra's Mute button or the voice turned off stops a write not yet sent. A write or undo
+stopped after its request went to Dispatch or Envoy may have been made: the record reads it
+`unknown`. A second function call with the ID of one still running is dropped: the voice gets no
+answer for it, and its row reads refused. The voice is
+given the write's key and says the outcome in its own answer. If a write or undo is refused or
+fails, the voice is told to say that it was not done, and why. The session page shows each
+Dispatch write or agent message and
 its outcome, and the reason of one that was refused or failed. Of an answer from Dispatch or Envoy,
 the reason keeps a fixed description, the HTTP status and the error code when it is a machine code
 (upper case, digits and underscores, such as `NOT_FOUND`); of any other failure of a call to
@@ -827,9 +838,10 @@ message. A withdrawal cannot erase a message the recipient already received. Wit
 token, Dispatch writes are unavailable; with Envoy configured, undo can still withdraw messages.
 Undo takes back each act once: an act stays taken back once an undo's delete, retraction, close
 or withdrawal succeeded, even if the record of that failed, until the service restarts. An undo
-reserves its act only while it waits for or runs its read-back and write; a cancelled undo leaves
-the act undoable. When undo cannot take back the act named, it is refused with the reason
-(cancelled, refused, failed, not finished, no recorded outcome, already undone, or a kind undo
+reserves its act only while it runs; an undo stopped before it was sent leaves the act undoable.
+When undo cannot take back the act named, it is refused with the reason
+(cancelled, refused, failed, sent with an unknown outcome, which names its issue to check, not
+finished, no recorded outcome, already undone, or a kind undo
 does not take back) and the acts of the session it can take back, newest first, each with its
 kind, target and the start of its text, so the voice can name one or ask the room.
 Wispr cannot change an existing issue's status, label, assignee or claim, edit an existing
@@ -860,13 +872,13 @@ What the voice hears, and where the room's words go:
 - Voice B, speech-to-speech (`voice.engine: gptlive`), sends room audio to OpenAI's GPT-Live during an exchange only,
   while the light reads red, from the wake phrase on: nothing said before the wake phrase goes.
   When a session opens, the last 2 minutes of the transcript and the conversation the unit saved of this recording session go to OpenAI with it,
-  at most 128 messages and 8,192 tokens in all. Any part of the transcript the backend reads with `transcript`, the summaries and
+  at most 128 messages and 8,192 tokens in all, and the held results of this recording session go
+  to OpenAI then and at each wake. Any part of the transcript the backend reads with `transcript`, the summaries and
   titles it reads with `past_meetings`, and what `wispr_state` says go to OpenAI too. The backend's search words go to OpenAI's web search;
   its Dispatch search words and reads go to Dispatch, and what Dispatch returns goes to OpenAI.
   A requested write sends its text to Dispatch; deleting the local recording or transcript does
   not recall it. For meeting notes, the transcript so far goes to the configured summarization
-  provider, and the resulting summary goes to Dispatch. The read-back and outcome sentences go to
-  the text-to-speech provider `tts.model` names.
+  provider, and the resulting summary goes to Dispatch.
   Between exchanges the session stays open with its input muted: no room audio goes, only the
   result of a function call that was still running and the unit's word that the room has not heard
   an answer. A pause, a light hold, a press of the Jabra's Mute button and shutdown close GPT-Live's session within 500 ms,

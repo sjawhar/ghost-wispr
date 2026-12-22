@@ -55,18 +55,6 @@ type loggedConversation struct {
 
 func (c *loggedConversation) Events() <-chan voice.TalkEvent { return c.events }
 
-// HoldAudioMode passes the loop's hold to the voice as the loop gives it,
-// with whether it discards an act's audio (voice.AudioHoldMode), for a
-// voice that tells the two apart; to one that does not, as the loop does,
-// a plain hold.
-func (c *loggedConversation) HoldAudioMode(held, discard bool) {
-	if mode, ok := c.Conversation.(voice.AudioHoldMode); ok {
-		mode.HoldAudioMode(held, discard)
-		return
-	}
-	c.HoldAudio(held)
-}
-
 func (c *loggedConversation) forward() {
 	defer close(c.events)
 	for e := range c.Conversation.Events() {
@@ -86,8 +74,8 @@ func (c *loggedConversation) forward() {
 // speech another owner started (audio.JoinEvent), which have no start of
 // their own, with that speech's start and end, between which they played; a
 // second playback of the speech's own owner is no other's. Other speech on
-// the output, such as the read-back sentence, is not the voice's, though a
-// speech of the voice can play inside it. It returns what stops it.
+// the output is not the voice's, though a speech of the voice can play
+// inside it. It returns what stops it.
 func watchSpeech(out *audio.Output, log *replayLog) (remove func()) {
 	type outputSpeech struct {
 		owner      any

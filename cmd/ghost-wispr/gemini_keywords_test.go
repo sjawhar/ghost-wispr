@@ -32,7 +32,7 @@ func unitFunctions(t *testing.T, cfg *config.Config) []tools.Function {
 	c.Concierge.DispatchURL = cmp.Or(c.Concierge.DispatchURL, "https://dispatch.invalid")
 	c.Concierge.EnvoyURL = cmp.Or(c.Concierge.EnvoyURL, "http://127.0.0.1:9")
 	logger := slog.New(slog.DiscardHandler)
-	set := voiceFunctions(unitDispatch(&c, logger), timelineNoRecord{}, nil, timelineNoRecord{}, newUnitAgents(&c, &envoyLifetime{}, logger), nil,
+	set := voiceFunctions(unitDispatch(&c, logger), timelineNoRecord{}, nil, timelineNoRecord{}, newUnitAgents(&c, &envoyLifetime{}, logger),
 		voiceFunctionOptions{projectKeys: func() []string { return []string{"INFRA", "LINUX"} }})
 	functions := set.Functions()
 	names := make([]string, len(functions))

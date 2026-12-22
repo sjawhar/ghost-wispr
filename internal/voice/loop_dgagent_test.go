@@ -75,11 +75,8 @@ func (f *heldTools) Run(ctx context.Context, c tools.Call) tools.Result {
 	}
 }
 
-func (*heldTools) Heard(string, time.Time)    {}
-func (*heldTools) Busy() bool                 { return false }
-func (*heldTools) Sending() bool              { return false }
-func (*heldTools) SetActHooks(tools.ActHooks) {}
-func (*heldTools) Cancel(string)              {}
+func (*heldTools) Sending() bool { return false }
+func (*heldTools) Cancel(string) {}
 
 // answer releases call id with an ok result.
 func (f *heldTools) answer(id string) {
@@ -351,8 +348,9 @@ func (r *dgRig) wake(question string) *dgConn {
 	return c
 }
 
-// quiet runs the clock past the quiet that ends an exchange.
-func (r *dgRig) quiet() { r.clock.Advance(voice.ExchangeQuietWait + 100*time.Millisecond) }
+// quietPastWork runs the clock past the wait that ends an exchange whose
+// voice still works after the last speech in it.
+func (r *dgRig) quietPastWork() { r.clock.Advance(voice.LoopWorkWait + 100*time.Millisecond) }
 
 func (r *dgRig) closeGate() {
 	r.mu.Lock()
@@ -409,27 +407,28 @@ func (r *dgRig) timing() []string {
 // --- c-dgagent ---
 
 // lateResultReachesTheAgent has the agent call a function, say a word and
-// fall quiet until its exchange ends, and the result come 15 s after that
-// word: it says what kept the result from Deepgram, or played the agent's
-// answer to it on the speaker, or "" when the result reached it on the open
-// session, the answer was held, and the session closed once it was said.
+// fall quiet while the call runs, until its exchange ends past the work wait,
+// and the result come 15 s after that end: it says what kept the result from
+// Deepgram, or played the agent's answer to it on the speaker, or "" when the
+// result reached it on the open session, the answer was held, and the
+// session closed once it was said.
 func lateResultReachesTheAgent(t *testing.T, r *dgRig) string {
 	t.Helper()
 	c := r.wake("what is happening with INFRA-1027?")
 	c.call("fc_1")
 	r.tools.waitRun(t)
 	c.answer(t, "Let me check.")
-	r.quiet()
+	r.quietPastWork()
 	waitUntil(t, "the exchange to end", c.obs.held)
-	r.clock.Advance(15*time.Second - voice.ExchangeQuietWait - 100*time.Millisecond)
+	r.clock.Advance(15 * time.Second)
 	if c.closed() {
-		return "the session closed before the result came, 15 s after the agent's last word"
+		return "the session closed before the result came, 15 s after its exchange ended"
 	}
 	r.tools.answer("fc_1")
 	deadline := time.Now().Add(liveWait)
 	for !slices.Contains(c.responses(), "fc_1") {
 		if c.closed() || time.Now().After(deadline) {
-			return "fc_1's result, 15 s after the agent's last word, never reached Deepgram"
+			return "fc_1's result, 15 s after its exchange ended, never reached Deepgram"
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -457,8 +456,8 @@ func lateResultReachesTheAgent(t *testing.T, r *dgRig) string {
 
 // TestASessionStaysOpenWhileACallIsPending fails if the Deepgram session
 // closes at its exchange's end while a call is pending, so a result that
-// comes 15 s after the agent's last word never reaches the model, or if the
-// answer to it plays, or the session stays open once it answered. Its
+// comes 15 s after that end never reaches the model, or if the answer to it
+// plays, or the session stays open once it answered. Its
 // controls are a session that closes as its exchange ends, whose lost result
 // the check must name, and one that ignores HoldAudio, whose played answer it
 // must name.
@@ -510,7 +509,7 @@ func TestAChainedLateCallKeepsItsExchange(t *testing.T) {
 	first := r.wake("what is happening with INFRA-1027?")
 	first.call("fc_1")
 	call1 := r.tools.waitRun(t)
-	r.quiet()
+	r.quietPastWork()
 	waitUntil(t, "the first exchange to end", first.obs.held)
 	second := r.wake("and what is the budget?")
 	if first.closed() {

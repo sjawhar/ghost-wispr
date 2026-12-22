@@ -59,7 +59,6 @@ type session struct {
 	ended   bool    // Close ran, or the connection was lost
 	ready   bool    // the loop said once whether the audio is held: speech may begin
 	hold    bool    // the loop holds the session's audio
-	discard bool    // the hold is an act's: each reply it meets is unknown (HoldAudioMode)
 	current *speech // the reply that takes the agent's audio and words now
 	// last is the reply that ended last. Its words may come after its
 	// AgentAudioDone, and the model begins no reply of its own: words before
@@ -128,10 +127,7 @@ func (c *call) pending(now time.Time) bool {
 	return !c.answered || !c.audioDone || !c.said || now.Before(c.settled)
 }
 
-var (
-	_ voice.Conversation  = (*session)(nil)
-	_ voice.AudioHoldMode = (*session)(nil)
-)
+var _ voice.Conversation = (*session)(nil)
 
 func start(parent context.Context, cfg *Config, conn *websocket.Conn, st *voice.Start, used int) *session {
 	ctx, cancel := context.WithCancel(context.Background())

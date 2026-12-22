@@ -29,6 +29,12 @@ func (r *loopRig) quiet() {
 	r.clock.Advance(ExchangeQuietWait + 100*time.Millisecond)
 }
 
+// quietPastWork runs the clock past the wait that ends an exchange whose
+// voice still works after the last speech in it.
+func (r *loopRig) quietPastWork() {
+	r.clock.Advance(loopWorkWait + 100*time.Millisecond)
+}
+
 // TestAWakeOpensOrUnmutesTheSession fails if a wake does not open the voice's
 // session with the meeting's context, the functions and the speaker, or, on a
 // voice that keeps its session, if a later wake opens another instead of
@@ -65,7 +71,7 @@ func TestAWakeOpensOrUnmutesTheSession(t *testing.T) {
 			t.Errorf("%d wake_heard lines, want one a wake", n)
 		}
 		eventually(t, "the held-results context at each wake", func() bool {
-			return slices.Contains(c.contextsNow(), HeldResultsContext)
+			return slices.Contains(c.contextsNow(), HeldResultsContext(nil))
 		})
 	})
 	t.Run("a session an exchange", func(t *testing.T) {
@@ -242,7 +248,7 @@ func TestSpeechOutsideAnExchangeIsDroppedAndHeld(t *testing.T) {
 			c := r.wake("what is happening?")
 			c.setPending(1)
 			c.say(t, "Let me check.")
-			r.quiet()
+			r.quietPastWork()
 			eventually(t, "the voice's audio held once the exchange ended", c.isHeld)
 			starts := func() int {
 				n := 0
@@ -286,7 +292,7 @@ func TestNoSessionClosesWhileWorkIsPending(t *testing.T) {
 		c := r.wake("what is happening?")
 		c.say(t, "Let me check.")
 		c.setPending(1)
-		r.quiet()
+		r.quietPastWork()
 		eventually(t, "the input muted", c.muted)
 		r.clock.Advance(loopIdleClose + 30*time.Second)
 		never(t, "the muted session closed with a delegation pending", 50*time.Millisecond, c.isClosed)
@@ -303,7 +309,7 @@ func TestNoSessionClosesWhileWorkIsPending(t *testing.T) {
 		c := r.wake("what is happening?")
 		c.setPending(1)
 		c.say(t, "Let me check.")
-		r.quiet()
+		r.quietPastWork()
 		r.clock.Advance(time.Minute)
 		never(t, "the session closed with a call pending", 50*time.Millisecond, c.isClosed)
 		c.setPending(0)

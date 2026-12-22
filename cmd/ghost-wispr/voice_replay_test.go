@@ -574,9 +574,9 @@ func writePlayedExport(t *testing.T, save func(t *testing.T, audioDir, id string
 }
 
 // playDeps are a replay's deps on the test's fakes: the loopback, a voice
-// that never speaks, the read-back speaker, and no tail.
+// that never speaks, and no tail.
 func playDeps() *replayDeps {
-	return &replayDeps{tail: time.Millisecond, loopback: newFakeLoopback(), voice: (&replayTestVoice{}).of, speak: &replayTestSpeaker{}}
+	return &replayDeps{tail: time.Millisecond, loopback: newFakeLoopback(), voice: (&replayTestVoice{}).of}
 }
 
 // playUnit is the extra config of a unit whose replay plays: the live
@@ -846,7 +846,7 @@ func TestNoEnvoyURLDeclaresNoAgents(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			cfg := &config.Config{}
 			cfg.Concierge.EnvoyURL = c.url
-			set, err := replayFunctions(cfg, &replayLog{}, nil, nil, nil, nil, nil)
+			set, err := replayFunctions(cfg, &replayLog{}, nil, nil, nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -221,7 +221,7 @@ func lateThroughTheLoop(t *testing.T, phrases []recognizedPhrase, keeps bool) *l
 		withOutcomes(map[string]any{"id": "2", "session": loopSession, "from": segments[1].Timestamp, "to": segments[1].Timestamp, "said": phrases[1].text}, map[string]any{"answer": true}),
 	}})
 	v := &lateTestVoice{keeps: keeps}
-	deps := &replayDeps{tail: 3 * time.Second, loopback: newFakeLoopback(), voice: func(string, *config.Config) voice.Voice { return v }, speak: &replayTestSpeaker{}}
+	deps := &replayDeps{tail: 3 * time.Second, loopback: newFakeLoopback(), voice: func(string, *config.Config) voice.Voice { return v }}
 	_, run := runLoopReplay(t, configPath, deps, "--session", loopSession, "--corpus", corpus, "--judge", "judge-local/claude-test")
 	var document struct {
 		Runs []struct {

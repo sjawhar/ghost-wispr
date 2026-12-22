@@ -33,6 +33,11 @@ import (
 // wait returns as soon as the state holds (testWait).
 const integrationWait = 60 * time.Second
 
+// workEnds runs the loop's clock past the minute an exchange stays open after
+// its last speech while its voice still works (a call not yet answered and
+// spoken): the exchange then ends, and a later answer is held.
+const workEnds = 61 * time.Second
+
 type integrationClock struct {
 	mu     sync.Mutex
 	now    time.Time
@@ -105,7 +110,6 @@ type integrationTools struct {
 	mu       sync.Mutex
 	run      chan tools.Call
 	releases map[string]chan tools.Result
-	hooks    *tools.ActHooks // the loop's act runner hooks, once it set them
 }
 
 func newIntegrationTools() *integrationTools {
@@ -134,27 +138,7 @@ func (s *integrationTools) Run(ctx context.Context, c tools.Call) tools.Result {
 		return tools.Result{Status: tools.StatusCancelled}
 	}
 }
-func (*integrationTools) Heard(string, time.Time) {}
-func (*integrationTools) Busy() bool              { return false }
-func (*integrationTools) Sending() bool           { return false }
-func (s *integrationTools) SetActHooks(h tools.ActHooks) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.hooks = &h
-}
-
-// actHooks is the hooks the loop gave the act runner for the exchange.
-func (s *integrationTools) actHooks(t *testing.T) tools.ActHooks {
-	t.Helper()
-	var h *tools.ActHooks
-	integrationEventually(t, "the loop to give the act runner its hooks", func() bool {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		h = s.hooks
-		return h != nil
-	})
-	return *h
-}
+func (*integrationTools) Sending() bool { return false }
 func (*integrationTools) Cancel(string) {}
 
 type integrationVoice struct {
@@ -203,18 +187,6 @@ func (c *integrationConversation) HoldAudio(held bool) {
 	c.Conversation.HoldAudio(held)
 }
 
-// HoldAudioMode passes the loop's hold mode on, as the loop gives it to a
-// session that has one (voice.AudioHoldMode).
-func (c *integrationConversation) HoldAudioMode(held, discard bool) {
-	c.mu.Lock()
-	c.held = held
-	c.mu.Unlock()
-	if mode, ok := c.Conversation.(voice.AudioHoldMode); ok {
-		mode.HoldAudioMode(held, discard)
-	} else {
-		c.Conversation.HoldAudio(held)
-	}
-}
 func (c *integrationConversation) isHeld() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.held }
 func (c *integrationConversation) count(kind voice.TalkEventKind) int {
 	c.mu.Lock()
@@ -542,62 +514,6 @@ func TestAHeldReplyThatDoesNotFitReachesTheNextSession(t *testing.T) {
 	}
 }
 
-// TestAnActSentenceThatDoesNotFitReachesTheNextSession fails if a sentence
-// the act runner tells the voice through the loop (its Tell hook) while the
-// session's context is full reaches Deepgram, takes the context past 25,000
-// characters, is taken as delivered (Tell must return the voice's
-// ErrContextFull), or does not reach the next session's prompt once the full
-// session closed. Its control strips the notes from the next session's seed:
-// the check must then find the sentence missing.
-func TestAnActSentenceThatDoesNotFitReachesTheNextSession(t *testing.T) {
-	sentence := "Wispr said to the room: " + tools.ReadBack(&tools.Act{Kind: "comment", Target: "LINUX-1622"})
-	for _, control := range []bool{false, true} {
-		name := "the sentence reaches the next session"
-		if control {
-			name = "control: a next session without the notes"
-		}
-		t.Run(name, func(t *testing.T) {
-			r := newIntegrationRig(t, nil)
-			r.fillSeed()
-			c := r.wake("write a comment on LINUX-1622")
-			tell := r.tools.actHooks(t).Tell
-			// A long sentence that leaves the context 40 characters, fewer
-			// than the act's sentence takes.
-			left := contextLimit - c.contextHeld(t) - 40
-			filler := "FILLER " + strings.Repeat("f", left-2-len("FILLER "))
-			if err := tell(t.Context(), filler); err != nil {
-				t.Fatalf("Tell of a sentence that fits = %v", err)
-			}
-			if err := tell(t.Context(), sentence); !errors.Is(err, dgagent.ErrContextFull) {
-				t.Fatalf("Tell = %v, want the voice's ErrContextFull: the open session could not take the sentence", err)
-			}
-			r.barrier(t, c, "barrier")
-			c.answer(t, "Done.")
-			if !c.has(dgagenttest.UpdatePrompt, "FILLER") || c.has(dgagenttest.UpdatePrompt, "I will comment") {
-				t.Fatalf("the filler went in %v and the sentence %v, want the filler alone", c.has(dgagenttest.UpdatePrompt, "FILLER"), c.has(dgagenttest.UpdatePrompt, "I will comment"))
-			}
-			if n := c.contextHeld(t); n > contextLimit {
-				t.Fatalf("the session's context holds %d characters, want at most %d", n, contextLimit)
-			}
-			r.endExchange(t, c)
-			if control {
-				r.voice.start = func(s *voice.Start) { s.Seed.Turns = withoutNotes(s.Seed.Turns) }
-			}
-			next := r.wake("did it work?")
-			got := strings.Contains(next.settings.Agent.Think[0].Prompt, sentence)
-			if control {
-				if got || strings.Contains(string(next.settings.Raw), "I will comment") {
-					t.Fatal("control: the sentence reached a session seeded without the notes, so the check cannot tell how it came")
-				}
-				return
-			}
-			if !got {
-				t.Fatalf("the next session's prompt lacks the sentence:\n%s", next.settings.Agent.Think[0].Prompt)
-			}
-		})
-	}
-}
-
 // saidRow is the said row of the voice record that holds text, or nil.
 func (r *integrationRig) saidRow(text string) *storage.VoiceItem {
 	rows, err := r.store.VoiceItems("sess-1")
@@ -653,7 +569,7 @@ func TestUnheardAnswerWordsAreHeld(t *testing.T) {
 				conn.ConversationText("assistant", "One more check.")
 				integrationEventually(t, "the sentence after the response", func() bool { return conn.observed.count(voice.Said) > n })
 			}
-			r.clock.advance(11 * time.Second)
+			r.clock.advance(workEnds)
 			integrationEventually(t, "the exchange to hold the session's audio", conn.observed.isHeld)
 			n := conn.observed.count(voice.Said)
 			conn.ConversationText("assistant", "The bridge is ready.")
@@ -698,7 +614,7 @@ func TestALateAnswerIsHeldAndPlaysOnGoAhead(t *testing.T) {
 	r.call()
 	c.answer(t, "Let me check.")
 	integrationEventually(t, "the loop to record the first answer", func() bool { return r.spokenCount() > 0 })
-	r.clock.advance(11 * time.Second)
+	r.clock.advance(workEnds)
 	integrationEventually(t, "exchange hold", c.observed.isHeld)
 	r.tools.result("first") <- tools.Result{Output: `{"status":"ready"}`, Status: tools.StatusOK}
 	integrationEventually(t, "function response", func() bool { return c.has(dgagenttest.FunctionCallResponse, "first") })
@@ -730,7 +646,7 @@ func TestAChainedLateCallKeepsItsExchange(t *testing.T) {
 	first := r.wake("what is happening with INFRA-1027?")
 	first.call("first")
 	one := r.call()
-	r.clock.advance(11 * time.Second)
+	r.clock.advance(workEnds)
 	integrationEventually(t, "first exchange hold", first.observed.isHeld)
 	second := r.wake("and what is the budget?")
 	r.tools.result("first") <- tools.Result{Output: `{}`, Status: tools.StatusOK}
@@ -764,119 +680,6 @@ func (w *integrationWriter) OpenAsk(context.Context, string, dispatch.NewAsk) (d
 func (*integrationWriter) DeleteComment(context.Context, string) error      { return nil }
 func (*integrationWriter) RetractAsk(context.Context, string) error         { return nil }
 func (*integrationWriter) CloseIssue(context.Context, string, string) error { return nil }
-
-type integrationSpeaker struct {
-	out     **audio.Output
-	played  chan string
-	release chan struct{}
-}
-
-func (s *integrationSpeaker) Say(ctx context.Context, text string) (monoclock.Stamp, error) {
-	out := *s.out
-	owner := new(byte)
-	ended := make(chan audio.SpeechEvent, 1)
-	remove := out.OnSpeech(func(e audio.SpeechEvent) {
-		if e.Input == audio.InputVoice && e.Owner == owner && !e.Started {
-			ended <- e
-		}
-	})
-	defer remove()
-	playback := out.Begin(audio.InputVoice, owner)
-	if err := playback.WriteAll(ctx, integrationTone(), audio.AudioFormat{SampleRate: 24000, Channels: 1, Encoding: audio.EncodingPCM16}); err != nil {
-		return monoclock.Stamp{}, err
-	}
-	if err := playback.Drain(ctx); err != nil {
-		return monoclock.Stamp{}, err
-	}
-	select {
-	case e := <-ended:
-		s.played <- text
-		select {
-		case <-s.release:
-			return monoclock.Stamp{Wall: e.AudibleEnd, Mono: e.AudibleEndMono}, nil
-		case <-ctx.Done():
-			return monoclock.Stamp{}, ctx.Err()
-		}
-	case <-ctx.Done():
-		return monoclock.Stamp{}, ctx.Err()
-	}
-}
-
-// TestTheReadBackIsOurAudioAndTheAgentsIsDropped fails if the agent's audio
-// plays during an act's read-back, a pause lets the write through, or the
-// record says the room heard words of the agent's that the read-back's hold
-// dropped.
-func TestTheReadBackIsOurAudioAndTheAgentsIsDropped(t *testing.T) {
-	writer := &integrationWriter{writes: make(chan struct{}, 1)}
-	var output *audio.Output
-	speaker := &integrationSpeaker{out: &output, played: make(chan string, 1), release: make(chan struct{})}
-	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "acts.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	if err := store.CreateSession("sess-1", time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	set := tools.New(&tools.Config{Store: store, Writer: writer, Speak: speaker})
-	r := newIntegrationRig(t, set)
-	output = r.out
-	c := r.wake("write a comment on LINUX-1622")
-	c.answer(t, "Let me write that.")
-	c.FunctionCallRequest(dgagenttest.Call{ID: "write", Name: "comment", Arguments: `{"issue":"LINUX-1622","body":"details"}`, ClientSide: true})
-	select {
-	case <-speaker.played:
-	case <-time.After(integrationWait):
-		t.Fatal("our readback did not play")
-	}
-	before := r.startsCount()
-	if before == 0 {
-		t.Fatal("the readback did not start audio output")
-	}
-	c.ConversationText("assistant", "I will write that comment.")
-	c.Audio(integrationTone())
-	c.AgentAudioDone()
-	// The session answers a function it was not given at once, after what
-	// came before it: the agent's words during the read-back.
-	c.FunctionCallRequest(dgagenttest.Call{ID: "barrier", Name: "not_declared", Arguments: `{}`, ClientSide: true})
-	integrationEventually(t, "the barrier's response", func() bool { return c.has(dgagenttest.FunctionCallResponse, "barrier") })
-	time.Sleep(300 * time.Millisecond)
-	if r.startsCount() != before {
-		t.Fatal("agent audio played during our readback")
-	}
-	r.loop.GateClosed(1)
-	close(speaker.release)
-	// The act's row takes its last status once the act has done all it
-	// will: a write the pause let through has reached the writer by then.
-	var act storage.VoiceItem
-	integrationEventually(t, "the act's last status", func() bool {
-		rows, err := store.VoiceItems("sess-1")
-		i := slices.IndexFunc(rows, func(row storage.VoiceItem) bool { return row.Kind == "write" })
-		if err != nil || i < 0 {
-			return false
-		}
-		act = rows[i]
-		return act.Status != string(tools.StatusHeld)
-	})
-	select {
-	case <-writer.writes:
-		t.Fatal("pause let the write through")
-	default:
-	}
-	if act.Status != string(tools.StatusCancelled) || act.Reason != "paused" {
-		t.Fatalf("the act ended %s (%s), want cancelled for the pause", act.Status, act.Reason)
-	}
-	// The reply the room heard before the act is recorded heard. The words
-	// the agent said while the read-back held its audio never played, so no
-	// row may say the room heard them (HoldAudioMode).
-	integrationEventually(t, "the heard reply recorded", func() bool { return r.saidRow("Let me write that.") != nil })
-	if heard := r.saidRow("Let me write that."); heard.Held || heard.Status != "" {
-		t.Fatalf("the reply the room heard is recorded %+v, want it heard", heard)
-	}
-	if row := r.saidRow("I will write that comment."); row != nil && row.Status != storage.VoiceDeliveryUnknown {
-		t.Fatalf("words the room never heard are recorded heard: %+v", row)
-	}
-}
 
 // TestRefusedWriteArgumentsReachTheRecordAsSent fails if a write's arguments,
 // as the model sent them, do not reach the function set, which refuses the

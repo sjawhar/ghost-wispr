@@ -332,7 +332,7 @@ func TestTheUnitDeclaresEveryFunctionForEachVoice(t *testing.T) {
 				capture: func() string { return captureCapturing },
 				engine:  func() string { return tc.voice },
 			}
-			set := voiceFunctions(unitDispatch(&cfg, slog.New(slog.DiscardHandler)), store, nil, state, newUnitAgents(&cfg, &envoyLifetime{}, slog.New(slog.DiscardHandler)), nil)
+			set := voiceFunctions(unitDispatch(&cfg, slog.New(slog.DiscardHandler)), store, nil, state, newUnitAgents(&cfg, &envoyLifetime{}, slog.New(slog.DiscardHandler)))
 			var got []string
 			for _, f := range set.Functions() {
 				got = append(got, f.Name)

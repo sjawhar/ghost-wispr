@@ -630,25 +630,16 @@ func (c *fakeTalk) audioClosed() bool {
 	return c.audioEnded
 }
 
-// fakeHeard is one Tools.Heard call.
-type fakeHeard struct {
-	text string
-	at   time.Time
-}
-
 // fakeLoopTools is the function set the loop calls. Each Run answers ok at
 // once, unless hold is set: then it waits for release or its context.
 type fakeLoopTools struct {
 	mu       sync.Mutex
 	hold     bool
 	results  map[string]chan tools.Result
-	heard    []fakeHeard
 	runs     []tools.Call
 	ran      chan tools.Call
 	ctxs     map[string]context.Context
 	cancels  []string
-	hooks    []tools.ActHooks
-	busy     bool
 	function []tools.Function
 }
 
@@ -703,25 +694,7 @@ func (f *fakeLoopTools) release(id string, r tools.Result) {
 	ch <- r
 }
 
-func (f *fakeLoopTools) Heard(text string, at time.Time) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.heard = append(f.heard, fakeHeard{text: text, at: at})
-}
-
-func (f *fakeLoopTools) Busy() bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.busy
-}
-
 func (f *fakeLoopTools) Sending() bool { return false }
-
-func (f *fakeLoopTools) SetActHooks(h tools.ActHooks) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.hooks = append(f.hooks, h)
-}
 
 func (f *fakeLoopTools) Cancel(id string) {
 	f.mu.Lock()
@@ -733,12 +706,6 @@ func (f *fakeLoopTools) runsNow() []tools.Call {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Clone(f.runs)
-}
-
-func (f *fakeLoopTools) heardNow() []fakeHeard {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return slices.Clone(f.heard)
 }
 
 func (f *fakeLoopTools) cancelsNow() []string {
@@ -844,6 +811,17 @@ func (r *fakeLoopRecorder) SetVoiceDelivery(id int64, text, status string, held 
 }
 
 func (*fakeLoopRecorder) ClearHeld(string) error { return nil }
+
+func (r *fakeLoopRecorder) ClearHeldResult(id int64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range r.items {
+		if r.items[i].ID == id {
+			r.items[i].Held = false
+		}
+	}
+	return nil
+}
 
 func (*fakeLoopRecorder) VoiceItemByEvent(string) (storage.VoiceItem, bool, error) {
 	return storage.VoiceItem{}, false, nil

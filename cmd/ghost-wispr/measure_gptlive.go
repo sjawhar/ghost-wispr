@@ -142,11 +142,11 @@ const (
 // instructions; its seed is the conversation the run's earlier sessions saved and the room's
 // words of the questions of the last two minutes, the one about to play included (voice.NewSeed;
 // each question's words are Deepgram's for its clip, asked for under the status guard, which reads
-// the status again before the first session opens: hearTimelineRoom); and it is told that earlier
-// results are held. An answer ends its exchange, unless a back question follows it, once it has
+// the status again before the first session opens: hearTimelineRoom); and it is told that no
+// earlier result is held. An answer ends its exchange, unless a back question follows it, once it has
 // had 10 s with no loud frame (voice.ExchangeQuietWait): the room's audio stops, the session's
 // audio is held and its input muted. The next question wakes it again: its audio is released, its
-// input unmuted, it is told that earlier results are held, and the room's audio goes to it. Each
+// input unmuted, it is told that no earlier result is held, and the room's audio goes to it. Each
 // function GPT-Live calls is refused, and nothing is written; Dispatch's project keys are read as
 // the unit reads them. product.json keeps the functions declared. The report gives each answer's
 // pacing either way: how much loud audio came after its own last text, how long its text took to
@@ -842,7 +842,7 @@ func playTimeline(ctx context.Context, o *timelineOptions, b timelineBackends, r
 // playTimelineSession runs one session of run on out: it opens GPT-Live, traced by the run's
 // current recorder, and, as a wake does, unmutes it and releases its audio; with -product it
 // opens it as the unit's loop does instead (timelineRoom.start), releases its audio and tells it
-// that earlier results are held. It plays the questions into it in real time from question from
+// that no earlier result is held. It plays the questions into it in real time from question from
 // on, answered samples of answer audio measured before it, and closes it; with -product the
 // conversation it saved joins the run's. With -burst it runs one exchange, whose question reaches
 // GPT-Live in the session's way (openExchange); with -input-buffer each of its exchanges takes
@@ -906,7 +906,7 @@ func playTimelineSession(ctx context.Context, o *timelineOptions, b timelineBack
 	wg.Go(func() { p.events(ctx, conv, stderr) })
 	if o.product != nil {
 		conv.HoldAudio(false)
-		p.tell(voice.HeldResultsContext)
+		p.tell(voice.HeldResultsContext(nil))
 		p.exchange = true
 		p.beginExchange()
 	} else {

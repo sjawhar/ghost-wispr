@@ -17,7 +17,7 @@ func TestCloseTriggersDrainAcceptedFunctionAnswers(t *testing.T) {
 	}{
 		{"recording ended", true, func(r *loopRig) { r.endSession() }},
 		{"another voice", true, func(r *loopRig) {
-			r.quiet()
+			r.quietPastWork()
 			r.voice = newFakeTalkVoice(true)
 			r.hear("Wispr, and what is the budget?", true)
 		}},
@@ -120,7 +120,7 @@ func TestDeletionCloseRefusesQueuedFunctionAnswers(t *testing.T) {
 			})
 			r.l.SegmentsDeleted("sess-1")
 			if !immediate {
-				r.quiet()
+				r.quietPastWork()
 			}
 			release()
 			eventually(t, "deleted conversation closed", c.isClosed)

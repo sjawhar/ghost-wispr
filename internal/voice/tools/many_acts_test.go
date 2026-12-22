@@ -67,18 +67,9 @@ func TestTheRoomCanAskForFiftyActsInOneExchange(t *testing.T) {
 	}
 	perform := func(c Call) {
 		t.Helper()
-		if result := set.Run(ctx, c); result.Status != StatusHeld {
-			t.Fatalf("%s: %+v, want held", c.ID, result)
+		if result := set.Run(ctx, c); result.Status != StatusOK {
+			t.Fatalf("%s: %+v, want done", c.ID, result)
 		}
-		a, ok := set.dequeueAct()
-		if !ok {
-			t.Fatalf("%s was not queued", c.ID)
-		}
-		created, err := set.executeAct(ctx, &a)
-		if err != nil {
-			t.Fatalf("%s: %v", c.ID, err)
-		}
-		set.setActRow(&a, string(StatusOK), created.Link, "")
 	}
 	for i := 1; i <= 50; i++ {
 		now = now.Add(time.Second)

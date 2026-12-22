@@ -191,7 +191,7 @@ Steps:
                       the agent's words at the Jabra. Needs --rig-mic.
   ask-agent           ask "Ghost Wispr test agent" in --question, then play --go-ahead for its reply
                       and an unsolicited message. Needs --request-words and --rig-mic.
-  write-acts          file, comment, put notes, ask, cancel and undo through the loopback.
+  write-acts          file, comment, put notes, ask and undo through the loopback.
                       Needs --project and --script; writes only to a scratch project. UNKNOWN when
                       Dispatch's people directory does not list the ask's recipient, or its scratch
                       issue is created with an assignee or a route; the filed issue must have neither.
@@ -307,14 +307,12 @@ Options:
                       pause if it captures.
   --project KEY --script FILE
                       write-acts: scratch project and JSON fixture. The fixture has file, notes,
-                      ask, comment, cancelled and undo objects, each with a clip path; file also
-                      has title and text, notes/ask/comment/cancelled each have text, ask has
-                      asked_of (the recipient's email), and cancel is a spoken "cancel" clip.
-                      Paths are relative to the JSON file.
+                      ask, comment and undo objects, each with a clip path; file also has title
+                      and text, notes/ask/comment each have text, and ask has asked_of (the
+                      recipient's email). Paths are relative to the JSON file.
                       The first clip files the named issue in the project; later clips refer to
-                      that issue. The cancelled clip requests a comment and speech; cancel is played
-                      6 s after its read-back. The undo clip asks to undo the comment. The text
-                      values are distinctive words expected in each resulting entity.
+                      that issue. The undo clip asks to undo the comment. The text values are
+                      distinctive words expected in each resulting entity.
   --rounds N --sessions N  accepted for the other slices' steps
 
 Each check prints one PASS or FAIL line; the first FAIL ends a step that changes the unit, and a step
@@ -1619,12 +1617,12 @@ journal_records() {
   journal_lines | jq -R -c --arg message "$1" 'fromjson? | select(type == "object" and .message == $message)' 2>/dev/null
 }
 
-# timing_lines: journal_lines for a check that reads the voice's timing lines ("voice timing", "voice
-# act timing"): every such check reads through it. The voice's journal (internal/voice, journal.go)
-# drops a line when it holds 1,024 unwritten, and its worker then logs "voice: journal dropped N
-# lines" before its next write. A check on the lines that remain can pass on a partial set: an act
-# hold whose on or off line was dropped forms no interval, and a said row inside it goes unseen
-# (Sol's rebase check of #274). So with a drop notice in the run's window the read fails, and
+# timing_lines: journal_lines for a check that reads the voice's timing lines ("voice timing"):
+# every such check reads through it. The voice's journal (internal/voice, journal.go) drops a line
+# when it holds 1,024 unwritten, and its worker then logs "voice: journal dropped N lines" before
+# its next write. A check on the lines that remain can pass on a partial set (Sol's rebase check of
+# #274): with a line dropped, the first line of its kind after a time is a later one, and a line
+# a check needs absent is absent. So with a drop notice in the run's window the read fails, and
 # journal_error names the count: each caller reports UNKNOWN. With no notice no line was dropped.
 timing_lines() {
   local lines dropped
@@ -2932,108 +2930,16 @@ write_row() {
   done
 }
 
-# An error row precedes the sounds. Wait for the act's measured audible ends,
-# not the chime's queued first frame or another speech's end, before cleanup
-# pauses capture. Both waits share the original step deadline.
-write_wait_failure() {
-  local act=$1 deadline=$2 times chime sentence now
-  while :; do
-    if ! timing_lines >"$work_dir/write-journal"; then
-      printf 'UNKNOWN: write-acts: cannot read failure timing journal%s\n' "$(journal_error)"
-      return 2
-    fi
-    times=$(python3 - "$work_dir/write-journal" "$write_session" "$act" <<'PY'
-import json, sys
-events = {"failure_chime_end": set(), "failure_sentence_end": set()}
-for line in open(sys.argv[1]):
-    try:
-        item = json.loads(line)
-    except ValueError:
-        continue
-    event = item.get("event")
-    at = item.get("at_mono_ns")
-    if (item.get("message") == "voice act timing" and item.get("session_id") == sys.argv[2]
-            and item.get("act") == sys.argv[3] and event in events
-            and type(at) is int and at > 0):
-        events[event].add(at)
-if any(len(values) > 1 for values in events.values()):
-    print("ambiguous")
-else:
-    print(*(next(iter(events[event]), 0) for event in ("failure_chime_end", "failure_sentence_end")))
-PY
-    )
-    if [[ $times == ambiguous ]]; then
-      printf 'FAIL: write-acts: conflicting failure timing for %s\n' "$act"
-      return 1
-    fi
-    read -r chime sentence <<<"$times"
-    now=$(now_ms)
-    if [[ ${chime:-0} != 0 && ${sentence:-0} != 0 ]] \
-      && ((chime <= deadline * 1000000 && sentence <= deadline * 1000000 &&
-           now * 1000000 >= chime && now * 1000000 >= sentence)); then
-      note "write-acts: failure chime and sentence finished for $act"
-      return
-    fi
-    if ((now >= deadline)); then
-      printf 'FAIL: write-acts: missing failure chime or sentence audible end for %s within the deadline\n' "$act"
-      return 1
-    fi
-    sleep 0.2
-  done
-}
-
 write_status() {
   local name=$1 n=$2 wanted=$3 deadline=$4 status
   while :; do
     write_row "$name" "$n" "$deadline"
     status=$(jq -r '.status // empty' <<<"$write_row_json")
     [[ $status == "$wanted" || ($wanted == settled && -n $status && $status != held) ]] && return 0
-    if [[ $status == error ]]; then
-      write_wait_failure "$(jq -r '.act // empty' <<<"$write_row_json")" "$deadline" || exit $?
-    fi
     [[ $status == held ]] || fail "write-acts: $name status $status, want $wanted"
     (($(now_ms) < deadline)) || unknown "write-acts: $name stayed held"
     sleep 0.2
   done
-}
-
-# The runner logs the precise monotonic times, tied to the act and session. Do not infer an end
-# from an unrelated voice_spoken or a write time from when the page happened to be polled.
-write_timing() {
-  local act=$1 event=$2 deadline=$3 found
-  while :; do
-    timing_lines >"$work_dir/write-journal" || unknown "write-acts: cannot read the timing journal$(journal_error)"
-    found=$(python3 - "$work_dir/write-journal" "$write_session" "$act" "$event" <<'PY'
-import json, sys
-found = set()
-for line in open(sys.argv[1]):
-    try:
-        item = json.loads(line)
-    except ValueError:
-        continue
-    if (item.get("message") == "voice act timing" and item.get("session_id") == sys.argv[2]
-            and item.get("act") == sys.argv[3] and item.get("event") == sys.argv[4]
-            and isinstance(item.get("at_mono_ns"), int) and item["at_mono_ns"] > 0):
-        found.add(item["at_mono_ns"])
-if len(found) == 1:
-    print(found.pop())
-elif len(found) > 1:
-    print("ambiguous")
-PY
-    )
-    [[ $found != ambiguous ]] || unknown "write-acts: conflicting $event times for $act"
-    if [[ -n $found ]]; then write_time=$found; return; fi
-    (($(now_ms) < deadline)) || unknown "write-acts: no $event timing for $act"
-    sleep 0.2
-  done
-}
-
-write_check_timing() {
-  local act=$1 deadline=$2 end start
-  write_timing "$act" readback_end "$deadline"; end=$write_time
-  write_timing "$act" write_start "$deadline"; start=$write_time
-  ((start >= end && start - end >= 10000000000)) \
-    || fail "write-acts: $act write began $((start - end)) ns after read-back, less than 10 s"
 }
 
 write_read() {
@@ -3049,111 +2955,27 @@ raise SystemExit(0 if sys.argv[1].casefold() in text.casefold() else 1)
 ' "$1"
 }
 
-write_cancelled_absent() {
-  python3 -c 'import json, sys
-rows = json.load(sys.stdin)
-control, marker = sys.argv[1], sys.argv[2].casefold()
-valid = isinstance(rows, list) and all(isinstance(row, dict) for row in rows)
-if valid:
-    valid = any(row.get("id") == control for row in rows)
-if valid:
-    valid = all(row.get("body") is None or (isinstance(row["body"], str) and marker not in row["body"].casefold()) for row in rows)
-raise SystemExit(0 if valid else 1)
-' "$1" "$2"
-}
-
-write_hold_check() {
-  timing_lines >"$work_dir/write-journal" || unknown "write-acts: cannot read the timing journal$(journal_error)"
-  write_record
-  python3 - "$work_dir/write-journal" "$write_session" "$write_record_json" <<'PY'
-import datetime, json, sys
-session, records = sys.argv[2], json.loads(sys.argv[3])
-spans, start = [], None
-for line in open(sys.argv[1]):
-    try:
-        item = json.loads(line)
-    except ValueError:
-        continue
-    if item.get("message") != "voice timing" or item.get("event") != "act_hold" or item.get("session_id") != session:
-        continue
-    wall = item.get("at_unix_ns")
-    if type(wall) is not int or type(item.get("on")) is not bool:
-        sys.exit(2)
-    if item["on"]:
-        start = wall
-    elif start is not None:
-        spans.append((start, wall - 3_000_000_000))
-        start = None
-count = 0
-for exchange in records:
-    if exchange.get("session_id") != session:
-        continue
-    for kind in ("said", "uncertain", "held"):
-        for row in exchange.get(kind, []):
-            try:
-                at = datetime.datetime.fromisoformat(row["at"].replace("Z", "+00:00")).timestamp() * 1_000_000_000
-            except (KeyError, ValueError, TypeError):
-                sys.exit(2)
-            if any(lo <= at <= hi for lo, hi in spans):
-                count += 1
-                if kind != "uncertain" or row.get("pending", False):
-                    sys.exit(1 if kind == "said" else 3)
-sys.exit(0 if count else 2)
-PY
-}
-
-# write_settled_hold_check FROM_MS: the act-hold record check (write_hold_check), once the rows it
-# reads can exist. The loop writes an exchange's voice rows after the exchange ends, 10 s after the
-# room's last clip; each clip keeps it open. So wait for an exchange_end after FROM, the end of the
-# room's last clip, then read the record until write_settle_ms after it: the loop writes the rows
-# 250 ms after the end, through its record queue, and decides each once its audio's window has
-# passed. A row of an earlier hold that already reads unknown says nothing of this exchange's rows,
-# so only words recorded as heard (1) end the wait early. The last read begins at or after the
-# deadline: a read begun before it, which can take seconds, may come back without a row published
-# meanwhile (Sol's fifth review of #274). Sets hold_rc to what the last read found.
-write_settle_ms=5000
-hold_rc=
-write_settled_hold_check() {
-  local by began
-  wait_for_timing exchange_end "$1" "$(($(now_ms) + answer_timeout * 1000))" \
-    || unknown "write-acts: no exchange_end after the room's last clip; the exchange's voice rows are not written yet"
-  by=$((timing_at + write_settle_ms))
-  while :; do
-    began=$(now_ms)
-    write_hold_check
-    hold_rc=$?
-    ((hold_rc == 1)) && return 0
-    ((began < by)) || return 0
-    (($(now_ms) >= by)) || sleep 0.5
-  done
-}
-
 step_write_acts() {
-  local fixture_dir body key name index clip expected act link id deadline kind start path field created row_at status failure_wait spec comment_link= comment_id= comment_act=
+  local fixture_dir body key name index clip expected act link id deadline kind path field created row_at status spec comment_link= comment_id= comment_act=
   local -A clips texts
-  local -a queue=(file notes ask comment cancelled undo)
-  local tries=0 hold_rc
+  local -a queue=(file notes ask comment undo)
   spec=$(api_get /api/openapi.json) || unknown 'write-acts: cannot read test-session support'
   jq -e '.paths["/api/resume"].post.parameters // [] | any(.name == "test_session")' >/dev/null <<<"$spec" \
     || unknown 'write-acts: this unit does not support test sessions'
   [[ -r $script ]] || unknown "write-acts: cannot read fixture $script"
   jq -e 'type == "object" and
-    ([.file,.notes,.ask,.comment,.cancelled,.undo] | all(type == "object" and (.clip | type == "string" and length > 0))) and
-    ([.file.title,.file.text,.notes.text,.ask.text,.ask.asked_of,.comment.text,.cancelled.text,.cancel] | all(type == "string" and length > 0)) and
+    ([.file,.notes,.ask,.comment,.undo] | all(type == "object" and (.clip | type == "string" and length > 0))) and
+    ([.file.title,.file.text,.notes.text,.ask.text,.ask.asked_of,.comment.text] | all(type == "string" and length > 0)) and
     (.ask.asked_of | test("^[^@[:space:]]+@[^@[:space:]]+$"))' \
     "$script" >/dev/null 2>&1 || unknown 'write-acts: invalid fixture'
   fixture_dir=$(cd -- "$(dirname -- "$script")" && pwd) || unknown 'write-acts: cannot locate fixture directory'
-  for name in file notes ask comment cancelled undo; do
+  for name in file notes ask comment undo; do
     clip=$(jq -r --arg n "$name" '.[$n].clip' "$script")
     [[ $clip == /* ]] || clip="$fixture_dir/$clip"
     [[ -r $clip ]] || unknown "write-acts: cannot read $name clip $clip"
     clips[$name]=$clip
     texts[$name]=$(jq -r --arg n "$name" '.[$n].text // ""' "$script")
   done
-  clip=$(jq -r '.cancel' "$script")
-  [[ $clip == /* ]] || clip="$fixture_dir/$clip"
-  [[ -r $clip ]] || unknown "write-acts: cannot read cancel clip $clip"
-  clips[cancel]=$clip
   write_dispatch_url=$(setting GHOST_WISPR_CONCIERGE_DISPATCH_URL concierge dispatch_url) \
     || unknown 'write-acts: no Dispatch URL'
   write_dispatch_url=${write_dispatch_url%/}
@@ -3200,8 +3022,7 @@ step_write_acts() {
     name=${queue[0]}
     queue=("${queue[@]:1}")
     case $name in file) kind=file_issue; index=1 ;; notes) kind=put_notes; index=1 ;;
-      ask) kind=ask_person; index=1 ;; comment) kind=comment; index=1 ;;
-      cancelled) kind=comment; tries=$((tries + 1)); index=$((tries + 1)) ;; undo) kind=undo; index=1 ;; esac
+      ask) kind=ask_person; index=1 ;; comment) kind=comment; index=1 ;; undo) kind=undo; index=1 ;; esac
     play_clip "$name" "${clips[$name]}"
     deadline=$(($(now_ms) + answer_timeout * 1000))
     if [[ -z $write_session ]]; then
@@ -3215,58 +3036,13 @@ step_write_acts() {
     write_row "$kind" "$index" "$deadline"
     act=$(jq -r '.act // empty' <<<"$write_row_json")
     [[ -n $act ]] || unknown "write-acts: $kind row has no act id"
-    if [[ $name == cancelled ]]; then
-      write_timing "$act" readback_end "$deadline"
-      start=$write_time
-      (($(now_ms) * 1000000 <= start + 6000000000)) \
-        || unknown 'write-acts: too late to inject cancel 6 s after read-back'
-      sleep_until "$((start / 1000000 + 6000))"
-      play_clip cancel "${clips[cancel]}"
-      ((clip_ended * 1000000 <= start + 10000000000)) \
-        || unknown 'write-acts: the cancel clip may have ended outside the window'
-      write_status "$kind" "$index" cancelled "$deadline"
-      jq -e '.link == ""' >/dev/null <<<"$write_row_json" || fail 'write-acts: cancelled write has a link'
-      [[ $(jq -r '.target // empty' <<<"$write_row_json") == "$write_issue" ]] \
-        || fail 'write-acts: cancelled write targeted another issue'
-      jq -er '.text | strings' <<<"$write_row_json" | write_has_text "${texts[cancelled]}" \
-        || fail 'write-acts: cancelled row has the wrong text'
-      while (($(now_ms) * 1000000 < start + 11000000000)); do sleep 0.2; done
-      timing_lines >"$work_dir/write-journal" || unknown "write-acts: cannot read the timing journal$(journal_error)"
-      if jq -e -R --arg session "$write_session" --arg act "$act" \
-        'fromjson? | select(.message == "voice act timing" and .event == "write_start" and .session_id == $session and .act == $act)' \
-        "$work_dir/write-journal" >/dev/null; then
-        fail 'write-acts: cancelled write reached Dispatch'
-      fi
-      write_read "/api/v1/issues/$write_issue/comments"
-      write_cancelled_absent "$comment_id" "${texts[cancelled]}" <"$http_body" \
-        || fail 'write-acts: cancelled comment exists, or the comment list missed the control'
-      pass 'write-acts: cancelled write has no link'
-      write_settled_hold_check "$clip_ended"
-      ((hold_rc != 1)) || fail "write-acts: words the act's hold kept from the room are recorded as heard"
-      ((hold_rc != 3)) || fail "write-acts: words during an act's hold are held or still pending"
-      if ((hold_rc == 2)); then
-        ((tries < 3)) || unknown "write-acts: no words of the voice arrived during an act's hold; R8's record rule was not exercised"
-        queue=(cancelled "${queue[@]}")
-      else
-        pass "write-acts: words during act holds were not recorded as heard"
-      fi
-      continue
-    fi
     if [[ $name == file ]]; then
       # An issue Dispatch created but did not confirm unassigned and unrouted comes back as an error
       # row that keeps its link (dispatch_assigned): the issue is still this run's to close.
       write_status "$kind" "$index" settled "$deadline"
       status=$(jq -r '.status // empty' <<<"$write_row_json")
       link=$(jq -r '.link // empty' <<<"$write_row_json")
-      failure_wait=0
-      if [[ $status == error ]]; then
-        write_wait_failure "$act" "$deadline" || failure_wait=$?
-        if [[ -z $link ]]; then
-          ((failure_wait == 0)) || exit "$failure_wait"
-          fail "write-acts: $kind status $status, want ok"
-        fi
-      fi
-      [[ $status == ok || $status == error ]] || fail "write-acts: $kind status $status, want ok"
+      [[ $status == ok || ($status == error && -n $link) ]] || fail "write-acts: $kind status $status, want ok"
     else
       write_status "$kind" "$index" ok "$deadline"
       link=$(jq -r '.link // empty' <<<"$write_row_json")
@@ -3284,7 +3060,6 @@ step_write_acts() {
       whole_number "$created" || unknown "write-acts: cannot identify the creation of $key by the Pi"
       ((created >= row_at)) || unknown "write-acts: $key predates this run's file request"
       write_issue=$key
-      ((failure_wait == 0)) || exit "$failure_wait"
       [[ $status == ok ]] \
         || fail "write-acts: file_issue status error ($(jq -r '.reason // "no reason"' <<<"$write_row_json")): Dispatch created $key but the write was not confirmed"
       [[ $(jq -r '.target // empty' <<<"$write_row_json") == "$project" ]] \
@@ -3332,13 +3107,8 @@ step_write_acts() {
       fi
       if [[ $name == comment ]]; then comment_link=$link; comment_id=$id; comment_act=$act; fi
     fi
-    write_check_timing "$act" "$deadline"
-    pass "write-acts: $kind row $act and $link, read back after its 10 s window"
+    pass "write-acts: $kind row $act and $link, read back from Dispatch"
   done
-  write_settled_hold_check "$clip_ended"
-  ((hold_rc != 1)) || fail "write-acts: words the act's hold kept from the room are recorded as heard"
-  ((hold_rc != 3)) || fail "write-acts: words during an act's hold are held or still pending"
-  ((hold_rc == 0)) || unknown "write-acts: cannot establish the act-hold record outcomes"
 }
 
 

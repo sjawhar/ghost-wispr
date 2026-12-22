@@ -2,9 +2,7 @@ package dgagent
 
 import (
 	"fmt"
-	"sync"
 	"testing"
-	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent/dgagenttest"
@@ -87,10 +85,9 @@ func (r *rvLog) saved(words string) bool { return savedHolds(r.l.o.conv, words) 
 
 // rvState is the session's state of one reply, as a probe's fixture reads it.
 type rvState struct {
-	id                                       uint64
-	queued, playback, words, sealed, current bool
-	last                                     bool
-	written                                  int64
+	id              uint64
+	sealed, current bool
+	written         int64
 }
 
 // rvReply is the state of the session's reply i, in the order they began.
@@ -102,22 +99,7 @@ func rvReply(o *opened, i int) rvState {
 		return rvState{}
 	}
 	sp := s.speeches[i]
-	queued := false
-	for _, it := range s.queue {
-		queued = queued || it.sp == sp
-	}
-	return rvState{
-		id: sp.id, queued: queued, playback: sp.pb != nil, words: sp.frags > 0, sealed: sp.sealed,
-		current: s.current == sp, last: s.last == sp, written: sp.written.Load(),
-	}
-}
-
-// rvReplies is how many replies the session has begun.
-func rvReplies(o *opened) int {
-	s := o.conv.(*session)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.speeches)
+	return rvState{id: sp.id, sealed: sp.sealed, current: s.current == sp, written: sp.written.Load()}
 }
 
 // rvSession is the session's own state a probe's fixture reads: whether the
@@ -128,37 +110,3 @@ func rvSession(o *opened) (cut, answerNext bool) {
 	defer s.mu.Unlock()
 	return s.cut, s.newAudio
 }
-
-// rvPause holds the player the first time it takes an item from the queue,
-// before it begins the item's Playback.
-type rvPause struct {
-	once, released sync.Once
-	reached        chan uint64
-	resume         chan struct{}
-}
-
-func rvPauseTaken(t *testing.T, o *opened) *rvPause {
-	p := &rvPause{reached: make(chan uint64, 1), resume: make(chan struct{})}
-	fn := pauseFunc(func(at pausePoint, sp *speech) {
-		if at == pauseTaken {
-			p.once.Do(func() { p.reached <- sp.id; <-p.resume })
-		}
-	})
-	o.conv.(*session).pause.Store(&fn)
-	t.Cleanup(p.release)
-	return p
-}
-
-// wait returns the id of the reply whose item the player took.
-func (p *rvPause) wait(t *testing.T) uint64 {
-	t.Helper()
-	select {
-	case id := <-p.reached:
-		return id
-	case <-time.After(testWait):
-		t.Fatal("the player did not take an item from the queue")
-		return 0
-	}
-}
-
-func (p *rvPause) release() { p.released.Do(func() { close(p.resume) }) }

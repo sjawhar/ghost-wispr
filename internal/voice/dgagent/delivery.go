@@ -26,10 +26,6 @@ type fragment struct {
 	outcome voice.Outcome
 }
 
-// actHoldLocked is an act's hold beginning: each reply not yet confirmed is
-// unknown, before the hold stops a write. s.mu is held.
-func (s *session) actHoldLocked() { s.unknownLocked(func(*speech) bool { return true }) }
-
 // roomCutLocked is the room speaking over the agent: each reply not yet
 // decided that its AgentAudioDone has not sealed is unknown, since Deepgram
 // stops it; a sealed one is decided by its samples. s.mu is held.

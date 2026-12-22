@@ -23,8 +23,7 @@ import (
 //
 //	confirm_unsealed       a reply all of whose audio so far settled confirms before its AgentAudioDone
 //	cut_not_unknown        the room's cut makes no reply unknown: a cut reply is decided by what played, restored once its AgentAudioDone comes
-//	act_current_only       an act's hold makes only the reply taking audio now unknown
-//	no_reconcile           a hold or cut marks replies unknown before reading the Output's account of what settled
+//	no_reconcile           the room's cut or Close marks replies unknown before reading the Output's account of what settled
 //	settle_at_write        a sample counts as settled once its write returned, within the device's history
 //	provisional_owner      words take the outcome of the reply they were reported under alone
 //	saved_undecided        Saved gives every word not decided unknown, held and undecided included
@@ -52,16 +51,6 @@ type fragment struct {
 	owner   *speech
 	owners  []*speech
 	outcome voice.Outcome
-}
-
-// actHoldLocked is an act's hold beginning: each reply not yet confirmed is
-// unknown, before the hold stops a write. s.mu is held.
-func (s *session) actHoldLocked() {
-	if deliveryFault == "act_current_only" {
-		s.unknownLocked(func(sp *speech) bool { return sp == s.current })
-		return
-	}
-	s.unknownLocked(func(*speech) bool { return true })
 }
 
 // roomCutLocked is the room speaking over the agent: each reply not yet
@@ -152,7 +141,7 @@ func (s *session) outcomeLocked(sp *speech) voice.Outcome {
 	switch {
 	case settled >= k && k >= total:
 		return voice.OutcomeConfirmed
-	case deliveryFault == "held_any_loss" && sp.dropped && s.hold && !s.discard:
+	case deliveryFault == "held_any_loss" && sp.dropped && s.hold:
 		return voice.OutcomeHeld
 	case deliveryFault == "any_cancel_held" && settled < k && sp.heldOnly && cancelledEnd(sp.pb):
 		return voice.OutcomeHeld

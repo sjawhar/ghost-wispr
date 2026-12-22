@@ -7,9 +7,9 @@ import (
 	"testing"
 )
 
-// The project in the spoken read-back must be the same canonical key that
-// reaches Dispatch, not the mixed-case spelling a speech model may supply.
-func TestFileIssueResolvesProjectBeforeReadBack(t *testing.T) {
+// The project recorded and sent to Dispatch must be the canonical key, not
+// the mixed-case spelling a speech model may supply.
+func TestFileIssueResolvesTheProjectKey(t *testing.T) {
 	for _, tc := range []struct {
 		name, project, want string
 		keys                []string
@@ -26,14 +26,10 @@ func TestFileIssueResolvesProjectBeforeReadBack(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			act := heldAct(t, set, "file_issue", string(args), 1)
-			if act.Target != tc.want || act.Project != tc.want || store.rows[0].Target != tc.want {
-				t.Fatalf("act project %q target %q record target %q, want %q", act.Project, act.Target, store.rows[0].Target, tc.want)
+			runAct(t, set, "file_issue", string(args), 1)
+			if store.rows[0].Target != tc.want {
+				t.Fatalf("record target %q, want %q", store.rows[0].Target, tc.want)
 			}
-			if got := ReadBack(&act); got != "I will file an issue in "+tc.want+". Say cancel to stop." {
-				t.Fatalf("read-back %q", got)
-			}
-			performAct(t, set, store, act)
 			if len(writer.issues) != 1 || writer.issues[0].Project != tc.want {
 				t.Fatalf("Dispatch writes %+v, want project %q", writer.issues, tc.want)
 			}
@@ -87,7 +83,7 @@ func TestFileIssueDescriptionUsesCurrentProjectKeys(t *testing.T) {
 	}
 }
 
-func TestWriteDescriptionsExplainTheReadBackAndCancellation(t *testing.T) {
+func TestWriteDescriptionsExplainHowAWriteIsAskedFor(t *testing.T) {
 	set := New(&Config{Writer: &actWriter{}, ProjectKeys: func() []string { return []string{"ABC"} }})
 	remaining := map[string]bool{"file_issue": true, "comment": true, "ask_person": true, "put_notes": true, "undo": true}
 	for _, fn := range set.Functions() {
@@ -98,15 +94,15 @@ func TestWriteDescriptionsExplainTheReadBackAndCancellation(t *testing.T) {
 		for _, want := range []string{
 			"call the write function without asking for confirmation",
 			"do not repeat the content",
-			"one-sentence read-back",
-			"10 seconds to cancel",
 			"missing or ambiguous required information",
-			"Do not say that a write or undo is under way: the read-back says so.",
 			"If a write or undo is refused or fails, tell the room in one sentence that it was not done, and why.",
 		} {
 			if !strings.Contains(fn.Description, want) {
 				t.Errorf("%s description lacks %q: %s", fn.Name, want, fn.Description)
 			}
+		}
+		if strings.Contains(fn.Description, "read-back") || strings.Contains(fn.Description, "cancel") {
+			t.Errorf("%s description still names a read-back or a cancel window: %s", fn.Name, fn.Description)
 		}
 	}
 	if len(remaining) != 0 {

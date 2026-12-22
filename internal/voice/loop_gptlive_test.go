@@ -104,20 +104,6 @@ func (o *observed) HoldAudio(hold bool) {
 	o.Conversation.HoldAudio(hold)
 }
 
-func (o *observed) HoldAudioMode(hold, discard bool) {
-	o.mu.Lock()
-	o.holds = append(o.holds, hold)
-	o.mu.Unlock()
-	if hold && o.ignoreHold {
-		return
-	}
-	if mode, ok := o.Conversation.(voice.AudioHoldMode); ok {
-		mode.HoldAudioMode(hold, discard)
-	} else {
-		o.Conversation.HoldAudio(hold)
-	}
-}
-
 // count is how many events of kind the loop has handled.
 func (o *observed) count(kind voice.TalkEventKind) int {
 	o.mu.Lock()
@@ -160,6 +146,9 @@ func (v liveVoice) Open(ctx context.Context, s *voice.Start) (voice.Conversation
 	}
 	o := observe(c, v.r.ignoreHold, v.r.muteOnSpeech, v.r.beforeError)
 	v.r.opened <- o
+	if v.r.wrap != nil {
+		return v.r.wrap(o), nil
+	}
 	return o, nil
 }
 
@@ -344,7 +333,7 @@ func TestTimedAnswerFixtureDistinguishesPlayedAndHeld(t *testing.T) {
 		r := newLiveRig(t, nil)
 		c := r.wake("what happened?")
 		c.DelegationCreated("work", "response")
-		r.quiet()
+		r.quietPastWork()
 		waitUntil(t, "held output", c.obs.held)
 		c.timedAnswer(t, "Held control.", voice.OutcomeHeld)
 		for _, turn := range c.obs.Saved() {
@@ -399,11 +388,8 @@ func (f *liveTools) Run(ctx context.Context, c tools.Call) tools.Result {
 	return tools.Result{Output: `{"status":"in review"}`, Status: tools.StatusOK}
 }
 
-func (*liveTools) Heard(string, time.Time)    {}
-func (*liveTools) Busy() bool                 { return false }
-func (*liveTools) Sending() bool              { return false }
-func (*liveTools) SetActHooks(tools.ActHooks) {}
-func (*liveTools) Cancel(string)              {}
+func (*liveTools) Sending() bool { return false }
+func (*liveTools) Cancel(string) {}
 
 func (f *liveTools) waitRun(t *testing.T) tools.Call {
 	t.Helper()
@@ -441,6 +427,8 @@ type liveRig struct {
 	beforeError  func()
 	installing   chan voice.Conversation
 	installGate  chan struct{}
+	// wrap, if set, wraps each conversation, for a check's control.
+	wrap func(*observed) voice.Conversation
 
 	mu       sync.Mutex
 	session  string
@@ -559,6 +547,10 @@ func (r *liveRig) connect() *liveConn {
 // quiet runs the clock past the quiet that ends an exchange.
 func (r *liveRig) quiet() { r.clock.Advance(voice.ExchangeQuietWait + 100*time.Millisecond) }
 
+// quietPastWork runs the clock past the wait that ends an exchange whose
+// voice still works after the last speech in it.
+func (r *liveRig) quietPastWork() { r.clock.Advance(voice.LoopWorkWait + 100*time.Millisecond) }
+
 func (r *liveRig) closeGate() {
 	r.mu.Lock()
 	r.closings++
@@ -676,7 +668,7 @@ func TestAWakeOpensOrUnmutesTheSession(t *testing.T) {
 		!slices.ContainsFunc(c.start.Session.Delegation.Responses.Tools, func(tool gptlivetest.Tool) bool { return tool.Name == "dispatch_read" }) {
 		t.Errorf("session.start %s, want %s with Responses delegation and the function set's functions", c.start.Raw, gptlive.DefaultModel)
 	}
-	waitUntil(t, "the held-results context at the open", func() bool { return slices.Contains(c.contexts(), voice.HeldResultsContext) })
+	waitUntil(t, "the held-results context at the open", func() bool { return slices.Contains(c.contexts(), voice.HeldResultsContext(nil)) })
 	c.answer(t, "On Friday.")
 	r.quiet()
 	c.waitFor(t, "the input muted after the exchange", gptlivetest.SessionMute, 1)
@@ -686,7 +678,7 @@ func TestAWakeOpensOrUnmutesTheSession(t *testing.T) {
 	waitUntil(t, "the held-results context at the unmute", func() bool {
 		n := 0
 		for _, text := range c.contexts() {
-			if text == voice.HeldResultsContext {
+			if text == voice.HeldResultsContext(nil) {
 				n++
 			}
 		}
@@ -860,7 +852,7 @@ func droppedOutsideTheExchange(t *testing.T, r *liveRig) string {
 	c := r.wake("what is happening?")
 	c.DelegationCreated("d1", "r1")
 	c.answer(t, "Let me check.")
-	r.quiet()
+	r.quietPastWork()
 	c.waitFor(t, "the input muted once the exchange ended", gptlivetest.SessionMute, 1)
 	waitUntil(t, "the audio held once the exchange ended", c.obs.held)
 	waitUntil(t, "the speaker to end GPT-Live's first speech", r.voiceQuiet)
@@ -1017,7 +1009,7 @@ func TestNoSessionClosesWhileWorkIsPending(t *testing.T) {
 	c.ResponseCompleted("d1")
 	c.waitFor(t, "the response continued once the call had its output", gptlivetest.ResponseCreate, 1)
 	waitWithin(t, speechEndWait, "the end of the acknowledgement", func() bool { return c.obs.count(voice.SpeechEnded) > 0 })
-	r.quiet()
+	r.quietPastWork()
 	c.waitFor(t, "the input muted", gptlivetest.SessionMute, 1)
 	r.clock.Advance(voice.LoopIdleClose + 30*time.Second)
 	c.noneOf(t, "the muted session with a delegation pending", gptlivetest.SessionClose, 100*time.Millisecond)

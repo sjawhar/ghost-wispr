@@ -1101,29 +1101,15 @@ def start_heard_ms():
     plays it alone: 200 ms."""
     return 200
 def write_act(kind, start, end):
-    """The loopback's write calls, their record rows, and independently dated runner events."""
+    """The loopback's write calls and their record rows."""
     cases = {
         "write-file": ("file_issue", "file", "ABC", "dispatch://ABC" "-2", "paper bridge marker"),
         "write-notes": ("put_notes", "notes", "ABC" "-2", "dispatch://ABC" "-2/comment/notes-1", "meeting summary marker"),
         "write-ask": ("ask_person", "ask", "ABC" "-2", "dispatch://ABC" "-2/ask/ask-1", "ask marker"),
         "write-comment": ("comment", "comment", "ABC" "-2", "dispatch://ABC" "-2/comment/comment-1", "comment marker"),
-        "write-cancelled": ("comment", "cancelled", "ABC" "-2", "", "cancelled marker"),
         "write-undo": ("undo", "undo", "comment", "dispatch://ABC" "-2/comment/comment-1", ""),
     }
-    if kind == "write-cancel":
-        act = read("current-cancel", "cancelled").strip()
-        if "write-cancel-leak" in SCENARIO:
-            emit(kind="log", due=end + 200, level="INFO", msg="voice act timing",
-                 fields={"event": "write_start", "session_id": "session-1", "act": act, "at_mono_ns": (end + 200) * 1_000_000})
-        emit(kind="write-row", due=end, act=act, row={"status": "cancelled"})
-        emit(kind="timing", due=end, event="act_hold", session_id="session-1", on=False)
-        return
     name, act, target, link, text = cases[kind]
-    if kind == "write-cancelled":
-        count = int(read("cancel-tries", "0")) + 1
-        write("cancel-tries", str(count))
-        act = "cancelled" if count == 1 else "cancelled-%d" % count
-        write("current-cancel", act)
     if kind == "write-file":
         seeded()
         # Model the recorder's own session and WAV, not only its voice rows.
@@ -1165,70 +1151,18 @@ def write_act(kind, start, end):
         text = "Paper bridge marker"
     if kind == "write-file" and "write-case-unicode" in SCENARIO:
         text = "Straße"
-    readback = end + 400
     row = {"id": len(cases) + list(cases).index(kind), "at": iso(end + 100), "act": act, "name": name,
            "status": "held", "target": target, "link": "", "text": text}
-    if kind == "write-cancelled":
-        row["id"] += count
-        emit(kind="timing", due=end + 200, event="act_hold", session_id="session-1", on=True)
-        if "write-hold-empty" not in SCENARIO:
-            emit(kind="voice-row", due=end + 700, at=end + 700,
-                 row={"id": 100 + count, "at": iso(end + 700), "text": "A short joke.", "held": False},
-                 category="said" if "write-hold-said" in SCENARIO else "uncertain")
-    if kind == "write-undo" and ("write-final-said" in SCENARIO or "write-final-late" in SCENARIO):
-        # The undo act holds the voice too, and words during that hold are recorded as heard. The
-        # earlier cancelled act's row already reads unknown. write-final-late publishes the row
-        # 3.5 s after the exchange's end (react), within the driver's settle window.
-        # write-drop-final-on and write-drop-final-off: the voice's journal (internal/voice,
-        # journal.go), full, dropped that act_hold line and logged its notice before its next write.
-        if "write-drop-final-on" not in SCENARIO:
-            emit(kind="timing", due=end + 200, event="act_hold", session_id="session-1", on=True)
-        if "write-drop-final-off" not in SCENARIO:
-            emit(kind="timing", due=end + 10400, event="act_hold", session_id="session-1", on=False)
-        if SCENARIO & {"write-drop-final-on", "write-drop-final-off"}:
-            emit(kind="log", due=end + 10450, level="INFO", msg="voice: journal dropped 1 lines", fields={})
-        emit(kind="voice-row", due=end + (13500 if "write-final-late" in SCENARIO else 700), at=end + 700,
-             row={"id": 999, "at": iso(end + 700), "text": "Final unheard joke.", "held": False}, category="said")
     emit(kind="write-row", due=end + 100, act=act, row=row)
-    if "write-no-event" not in SCENARIO:
-        emit(kind="log", due=readback, level="INFO", msg="voice act timing",
-             fields={"event": "readback_end", "session_id": "session-1", "act": act, "at_mono_ns": readback * 1_000_000})
-    if kind == "write-cancelled":
-        return
-    delay = 9000 if "write-timing-failure" in SCENARIO else 10000
-    written = readback + delay
-    emit(kind="log", due=written, level="INFO", msg="voice act timing",
-         fields={"event": "write_start", "session_id": "session-1", "act": act, "at_mono_ns": written * 1_000_000})
+    # The write runs at once: its Dispatch call returns 300 ms after its row reads held.
     final = {"status": "ok", "link": link}
     if kind == "write-file" and "write-assigned" in SCENARIO:
         # The real client: Dispatch created the issue but did not confirm it unassigned and
         # unrouted, so the act fails and keeps the created link (internal/dispatch CreateIssue).
         final = {"status": "error", "link": link, "reason": "dispatch_assigned"}
-    if kind == "write-file" and "write-assigned" not in SCENARIO and (
-        SCENARIO & {"write-refused", "write-no-failure-chime", "write-no-failure-sentence", "write-foreign-failure"}
-        or any(s.startswith("write-deadline-") for s in SCENARIO)
-    ):
+    elif kind == "write-file" and "write-refused" in SCENARIO:
         final = {"status": "error", "link": "", "reason": "refused"}
-    if final["status"] == "error":
-        # The row settles before either sound finishes. A pause cuts their future
-        # events, just as closing the capture gate cancels the real Output.
-        # The deadline cases schedule their ends at the driver's actual deadline
-        # in journalctl, after its clock records that deadline.
-        ends = () if any(s.startswith("write-deadline-") for s in SCENARIO) else (
-            ("failure_chime_end", written + 1200, "write-no-failure-chime"),
-            ("failure_sentence_end", written + 2500, "write-no-failure-sentence"),
-        )
-        for event, due, omitted in ends:
-            if omitted not in SCENARIO:
-                emit(kind="log", due=due, tag="write-failure", level="INFO", msg="voice act timing",
-                     fields={"event": event, "session_id": "session-1", "act": act, "at_mono_ns": due * 1_000_000})
-        if SCENARIO & {"write-foreign-failure", "write-no-failure-chime", "write-no-failure-sentence"}:
-            for event in ("failure_chime_end", "failure_sentence_end"):
-                emit(kind="log", due=written + 100, level="INFO", msg="voice act timing",
-                     fields={"event": event, "session_id": "session-1", "act": "other", "at_mono_ns": (written + 100) * 1_000_000})
-        if ends:
-            emit(kind="sound", start=written + 100, end=written + 2500, tag="write-failure")
-    emit(kind="write-row", due=written, act=act, row=final)
+    emit(kind="write-row", due=end + 400, act=act, row=final)
 
 
 def write_rows():
@@ -1257,14 +1191,6 @@ def react(kind, key, start, end):
             log_to("stops.log", "%d: a %s clip began at %d, and the service reads %s, so nothing reacts" % (now_ms(), kind, start, json.dumps(service)))
         return
     if "write-acts" in SCENARIO and kind.startswith("write-"):
-        # Each room clip keeps the exchange open: its end comes 10 s after the last clip, and an
-        # end still to come is cut by the next clip.
-        previous = read("write-exchange-end").strip()
-        if previous:
-            emit(kind="cut", tag=previous, at=start, sound_end=start)
-        tag = "write-exchange-end-%s" % os.urandom(3).hex()
-        write("write-exchange-end", tag)
-        emit(kind="timing", due=end + 10000, tag=tag, event="exchange_end", session_id="session-1")
         write_act(kind, start, end)
         return
     n = voice_state(lambda s: s.__setitem__("n", s.get("n", 0) + 1) or s["n"])
@@ -2458,29 +2384,6 @@ def journalctl(args):
     if "journal-blind" in SCENARIO:
         return 0
     t = now_ms()
-    if any(s.startswith("write-deadline-") for s in SCENARIO) and read("write-deadline"):
-        deadline = int(read("write-deadline"))
-        # Hold the journal read that begins after the error row, and collect
-        # its snapshot only after the deadline. Both events are from this act.
-        if not read("write-deadline-read") and any(
-            i["kind"] == "write-row" and i.get("act") == "file"
-            and i.get("row", {}).get("status") == "error" and i["due"] <= t
-            for i in timeline()
-        ):
-            offsets = {
-                "write-deadline-late": (100, 200),
-                "write-deadline-late-chime": (100, -500),
-                "write-deadline-late-sentence": (-800, 200),
-                "write-deadline-on-time": (-800, -500),
-            }[next(s for s in SCENARIO if s.startswith("write-deadline-"))]
-            for event, offset in zip(("failure_chime_end", "failure_sentence_end"), offsets):
-                due = deadline + offset
-                emit(kind="log", due=due, tag="write-failure", level="INFO", msg="voice act timing",
-                     fields={"event": event, "session_id": "session-1", "act": "file", "at_mono_ns": due * 1_000_000})
-            emit(kind="sound", start=t, end=deadline + max(offsets), tag="write-failure")
-            nap(max(0, deadline + 500 - now_ms()) / 1000)
-            write("write-deadline-read", "%d %d\n" % (t, now_ms()))
-    t = now_ms()
     for event in ("stop", "answer_ready"):
         # journal-error-after-EVENT: the journal cannot be read once EVENT's timing line is logged.
         if "journal-error-after-" + event in SCENARIO and any(i["kind"] == "timing" and i["event"] == event and i["due"] <= t for i in timeline()):
@@ -2760,15 +2663,6 @@ def curl(args):
                 if method == "GET" and path == "api/v1/issues/ABC" "-2/artifacts/spec/text":
                     markdown = "Straße" if "write-case-unicode" in SCENARIO else "Paper bridge marker" if "write-case-dispatch" in SCENARIO else "paper bridge marker"
                     return answer(200, {"markdown": markdown})
-                if method == "GET" and path == "api/v1/issues/ABC" "-2/comments":
-                    rows = [{"id": "comment-1", "body": "comment marker"}, {"id": "notes-1", "body": "meeting summary marker"}]
-                    if "write-empty-comments" in SCENARIO:
-                        rows = []
-                    if "write-no-control-comment" in SCENARIO:
-                        rows = [{"id": "notes-1", "body": "meeting summary marker"}]
-                    if "write-cancel-case-leak" in SCENARIO:
-                        rows.append({"id": "cancel-leak", "body": "CANCELLED MARKER"})
-                    return answer(200, rows)
                 if method == "GET" and path.startswith("api/v1/comments/"):
                     ident = path.rsplit("/", 1)[1]
                     undone = any(row.get("act") == "undo" and row.get("status") == "ok" for row in write_rows())
@@ -2927,7 +2821,6 @@ def curl(args):
             t = now_ms()
             if "write-acts" in SCENARIO:
                 log_to("write-pauses.log", str(t))
-                emit(kind="cut", tag="write-failure", at=t, sound_end=t)
             if any(i["kind"] == "sound" and i["tag"].startswith("speech-") and i["start"] <= t + 5 < i["end"] for i in timeline()):
                 if "pause-late" in SCENARIO:
                     first = max(i["due"] for i in timeline() if i["kind"] == "timing" and i.get("event") == "first_audio")
@@ -2972,25 +2865,8 @@ def curl(args):
         if "write-acts" in SCENARIO:
             if "audit-keep-record-fail" in SCENARIO and level() != "recording":
                 return answer(503, {"error": "record temporarily unavailable"})
-            # The loop writes an exchange's voice rows only once it ends (react cuts an end still
-            # to come at each room clip): a row shows once an exchange_end after its time has come.
-            t = now_ms()
-            items = timeline()
-            ends = [i["due"] for i in items if i["kind"] == "timing" and i.get("event") == "exchange_end" and i["due"] <= t]
-            rows = [i for i in items if i["kind"] == "voice-row" and i["due"] <= t and any(e >= i["at"] for e in ends)]
-            snapshot = [{"session_id": "session-1", "exchange": 1, "writes": write_rows(),
-                         "said": [i["row"] for i in rows if i["category"] == "said"],
-                         "uncertain": [i["row"] for i in rows if i["category"] == "uncertain"], "held": []}]
-            # write-slow-read: the first read begun 1.4 to 3 s after the final act's exchange_end
-            # returns its snapshot 5.5 s after that end, past the driver's 5 s settle window, before
-            # the final row published at 3.5 s (Sol's fifth review of #274).
-            final = [i for i in items if i["kind"] == "voice-row" and i["row"]["id"] == 999]
-            final_ends = [e for e in ends if final and e >= final[0]["at"]]
-            if "write-slow-read" in SCENARIO and final_ends and not read("slow-read") \
-                    and final_ends[0] + 1400 <= t < final_ends[0] + 3000:
-                write("slow-read", "%d %d\n" % (t, final_ends[0]))
-                time.sleep(max(0, final_ends[0] + 5500 - now_ms()) / 1000)
-            return answer(200, snapshot)
+            return answer(200, [{"session_id": "session-1", "exchange": 1, "writes": write_rows(),
+                                 "said": [], "uncertain": [], "held": []}])
         if "delivery" in SCENARIO:
             first = {"id": 1, "at": iso(now_ms()), "text": "The answer.", "held": False}
             said, uncertain = [first], []
@@ -3516,18 +3392,11 @@ def clock_replace(args):
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, signal.SIG_IGN)
     write("clock-fake", "1\n")
-    clip_reads = 0
     for _ in sys.stdin:
         if read("clock-armed", "").strip() and not read("clock-replaced", "").strip():
             write("clock-replaced", "1\n")
             replace_unit(RELEASE_UNIT if "clock-replace-release" in SCENARIO else BRANCH_UNIT)
         stamp = mono_ns() // 1000
-        if any(s.startswith("write-deadline-") for s in SCENARIO) and read("aplay-end.1"):
-            clip_reads += 1
-            if clip_reads == 2:
-                # play_clip reads once on aplay exit; the next read creates the
-                # --answer-timeout 20 deadline. Record the same milliseconds.
-                write("write-deadline", "%d\n" % (stamp // 1000 + 20_000))
         sys.stdout.write("%d\n" % stamp)
         sys.stdout.flush()
 
@@ -3660,7 +3529,7 @@ shim_found=$(python_executable "$root/shim-check:$PATH")
   || check_failed "the real python3 is [$real_python3], not an interpreter"
 cat >"$root/bin/python3" <<EOF
 #!/usr/bin/env bash
-if [[ ( \${GW_FAKE_SCENARIO:-} == *clock-replace* || \${GW_FAKE_SCENARIO:-} == *write-deadline-* ) && \${1:-} == -c && \${3:-} == clock ]]; then
+if [[ \${GW_FAKE_SCENARIO:-} == *clock-replace* && \${1:-} == -c && \${3:-} == clock ]]; then
   exec $(printf '%q' "$real_python3") $(printf '%q' "$fakepi") clock
 fi
 exec $(printf '%q' "$real_python3") "\$@"
@@ -3738,8 +3607,7 @@ for name, words in (("question", "question"), ("go-ahead", "go-ahead"), ("mentio
                     ("ask", "ask live-1"), ("second", "second live-1"), ("never-mind", "never-mind"),
                     ("phrase", "phrase"), ("speech", "speech"), ("talkover", "talkover"), ("backchannel", "backchannel"),
                     ("write-file", "write-file"), ("write-notes", "write-notes"), ("write-ask", "write-ask"),
-                    ("write-comment", "write-comment"), ("write-cancelled", "write-cancelled"),
-                    ("write-cancel", "write-cancel"), ("write-undo", "write-undo"), ("follow-up", "follow-up")):
+                    ("write-comment", "write-comment"), ("write-undo", "write-undo"), ("follow-up", "follow-up")):
     write(name, words)
 write("question-long", "question", 2500)
 EOF
@@ -3825,7 +3693,7 @@ new_case() {
     cp -- "$root/clips/$name.wav" "$dir/$name.wav"
   done
   cp -- "$root/clips/echo.txt" "$root/clips/read.txt" "$root/clips/read-overlap.txt" "$dir/"
-  for name in write-file write-notes write-ask write-comment write-cancelled write-cancel write-undo; do
+  for name in write-file write-notes write-ask write-comment write-undo; do
     cp -- "$root/clips/$name.wav" "$dir/$name.wav"
   done
   cat >"$dir/writes.json" <<'JSON'
@@ -3833,8 +3701,7 @@ new_case() {
  "notes":{"clip":"write-notes.wav","text":"meeting summary marker"},
  "ask":{"clip":"write-ask.wav","text":"ask marker","asked_of":"reader@example.invalid"},
  "comment":{"clip":"write-comment.wav","text":"comment marker"},
- "cancelled":{"clip":"write-cancelled.wav","text":"cancelled marker"},
- "cancel":"write-cancel.wav","undo":{"clip":"write-undo.wav"}}
+ "undo":{"clip":"write-undo.wav"}}
 JSON
   if [[ $1 == write-case-unicode ]]; then
     jq '.file.text = "strasse"' "$dir/writes.json" >"$dir/writes-unicode.json"
@@ -3910,9 +3777,6 @@ driver_env() {
 #   (325 real); and ask-agent's rig recording must not start before the sampler knows arecord's
 #   process, a race of the fake's first write against the driver's pid file: Sol's 4-CPU run of #296
 #   at d13350a5 read agent-speech-tail's "recording continuity was not established".
-# - write-acts: the cancel must play within 9 s of the cancelled act's read-back, after the driver
-#   reads the session page and the journal every 0.2 s (2.25 s real for that work): Sol's run of
-#   d13350a5 read audit-null's "too late to inject cancel inside the window".
 # - follow-up: each answer 800 ms after the clip it answers ends (FOLLOW_ONSET_MS), placed after
 #   aplay's return, 800 ms (200 real): Sol's 4-CPU run of #296 at f4357229 read UNKNOWN in
 #   follow-up-pass, -ack and -early-ack.
@@ -3923,18 +3787,20 @@ driver_env() {
 #   at 1 on CI only the 4 built to fell back and 20 were decided by it (2026-12-16).
 # The steps left at 0.25 check states, CPU shares, transcripts, reads and refusals, with no gap of the
 # fake's against a bound under 4 s virtual: states waits 10 s for each state (2.5 s real) and polls
-# every 0.2 s; listener-cpu compares CPU time with the real time of its window; measure-echo,
-# holder-cases, reach and tts-first-audio time nothing against the fake's clock. In measure-echo, a
-# session that ends 1.5 s after the pause (slow-session-end, echo-listening) must be read while it
-# still ends, 375 real ms at 0.25, which a slow read outlasts: Sol's run at f4357229 failed it, so it
-# runs at 1 too. So does a case whose --event-timeout is under 4 s, since each of the driver's waits
-# for the fake has that long: listener-cpu-slow's 3 s is 750 real ms at 0.25.
+# every 0.2 s; write-acts waits its --answer-timeout, 20 s (5 s real), for each write's row, which the
+# fake settles 400 ms after the clip; listener-cpu compares CPU time with the real time of its window;
+# measure-echo, holder-cases, reach and tts-first-audio time nothing against the fake's clock. In
+# measure-echo, a session that ends 1.5 s after the pause (slow-session-end, echo-listening) must be
+# read while it still ends, 375 real ms at 0.25, which a slow read outlasts: Sol's run at f4357229
+# failed it, so it runs at 1 too, as does write-acts's audit-keep-slow, whose session ends the same
+# way. So does a case whose --event-timeout is under 4 s, since each of the driver's waits for the
+# fake has that long: listener-cpu-slow's 3 s is 750 real ms at 0.25.
 pi_pace() {
   local name=$1 scenario=",$2,"
   shift 2
   case " $* " in
     *" --step states "* | *" --step listener-cpu "* | *" --step measure-echo "* | *" --step holder-cases "* | \
-      *" --step reach "* | *" --step tts-first-audio "*) ;;
+      *" --step reach "* | *" --step tts-first-audio "* | *" --step write-acts "*) ;;
     *) case_scale[$name]=1 ;;
   esac
   [[ $scenario != *,slow-session-end,* ]] || case_scale[$name]=1
@@ -4603,9 +4469,6 @@ launch write-keep-fail 'write-acts,write-wrong-title' '' -- "${write_args[@]}" -
 launch write-case-record 'write-acts,write-case-record' '' -- "${write_args[@]}"
 launch write-case-dispatch 'write-acts,write-case-dispatch' '' -- "${write_args[@]}"
 launch write-case-unicode 'write-acts,write-case-unicode' '' -- "${write_args[@]}"
-launch write-cancel-case-leak 'write-acts,write-cancel-case-leak' '' -- "${write_args[@]}"
-launch write-empty-comments 'write-acts,write-empty-comments' '' -- "${write_args[@]}"
-launch write-no-control-comment 'write-acts,write-no-control-comment' '' -- "${write_args[@]}"
 launch write-no-test-sessions 'write-acts,no-test-sessions' '' -- "${write_args[@]}"
 launch write-no-exchange 'write-acts,write-no-exchange' '' -- "${write_args[@]}"
 launch write-foreign-before-resume 'write-acts,write-foreign-before-resume' '' -- "${write_args[@]}"
@@ -4619,22 +4482,9 @@ launch audit-foreign 'write-acts,write-no-exchange,audit-no-active,audit-foreign
 launch audit-keep-slow 'write-acts,slow-session-end' '' -- "${write_args[@]}" --keep
 launch audit-keep-error 'write-acts,audit-keep-record-fail' '' -- "${write_args[@]}" --keep
 launch audit-no-keep-error 'write-acts,audit-keep-record-fail' '' -- "${write_args[@]}"
-for scenario in confirmation-question refusal bad-key close-refusal wrong-result wrong-title wrong-recipient missing-recipient no-event timing-failure cancel-leak cleanup-refusal cleanup-no-close pause-fails no-people preflight-assigned assigned assigned-ok refused no-failure-chime no-failure-sentence foreign-failure; do
+for scenario in confirmation-question refusal bad-key close-refusal wrong-result wrong-title wrong-recipient missing-recipient cleanup-refusal cleanup-no-close pause-fails no-people preflight-assigned assigned assigned-ok refused; do
   launch "write-$scenario" "write-acts,write-$scenario" '' -- "${write_args[@]}"
 done
-launch write-assigned-no-chime 'write-acts,write-assigned,write-no-failure-chime' '' -- "${write_args[@]}"
-launch write-assigned-no-sentence 'write-acts,write-assigned,write-no-failure-sentence' '' -- "${write_args[@]}"
-launch write-deadline-late 'write-acts,write-deadline-late' '' -- "${write_args[@]}"
-launch write-deadline-on-time 'write-acts,write-deadline-on-time' '' -- "${write_args[@]}"
-launch write-deadline-late-chime 'write-acts,write-deadline-late-chime' '' -- "${write_args[@]}"
-launch write-deadline-late-sentence 'write-acts,write-deadline-late-sentence' '' -- "${write_args[@]}"
-launch write-hold-said 'write-acts,write-hold-said' '' -- "${write_args[@]}"
-launch write-hold-empty 'write-acts,write-hold-empty' '' -- "${write_args[@]}"
-launch write-final-said 'write-acts,write-final-said' '' -- "${write_args[@]}"
-launch write-final-late 'write-acts,write-final-late' '' -- "${write_args[@]}"
-launch write-slow-read 'write-acts,write-final-late,write-slow-read' '' -- "${write_args[@]}"
-launch write-drop-final-on 'write-acts,write-final-said,write-drop-final-on' '' -- "${write_args[@]}"
-launch write-drop-final-off 'write-acts,write-final-said,write-drop-final-off' '' -- "${write_args[@]}"
 }
 
 check_write_acts_cases() {
@@ -4647,48 +4497,10 @@ expect_rc write-pass 0
 for line in 'PASS: write-acts: scratch issue created and closed' \
   'PASS: write-acts: file_issue' 'PASS: write-acts: put_notes' \
   'PASS: write-acts: ask_person' 'PASS: write-acts: comment' \
-  'PASS: write-acts: cancelled' 'PASS: write-acts: undo'; do
+  'PASS: write-acts: undo'; do
   expect_line write-pass "$line"
 done
 expect_restored write-pass
-expect_rc write-hold-said 1
-expect_line write-hold-said 'FAIL: write-acts: words the act'
-# The undo act's words recorded as heard fail the final check, published with the exchange's end or
-# 3.5 s after it; the earlier act's unknown row does not end the final wait. write-slow-read's read
-# begun before the row returns after the 5 s cutoff without it: the next read finds the row.
-for name in write-final-said write-final-late write-slow-read; do
-  expect_rc "$name" 1
-  expect_line "$name" "FAIL: write-acts: words the act's hold kept from the room are recorded as heard"
-  expect_line "$name" 'PASS: write-acts: words during act holds were not recorded as heard'
-done
-[[ -s $root/write-slow-read/state/slow-read ]] \
-  || check_failed 'write-slow-read: no record read returned its stale snapshot across the cutoff'
-# The same records as write-final-said (an earlier hold's unknown row, a said row in the final hold),
-# with the final hold's on or off line dropped by the voice's journal and its notice logged: the
-# final hold forms no interval, so the earlier row alone would pass the final count. Any drop notice
-# makes a check of timing lines UNKNOWN, naming the count; write-final-said, both lines and no
-# notice, FAILs. The earlier act's check passes before the drop, as in write-final-said.
-for name in write-drop-final-on write-drop-final-off; do
-  expect_rc "$name" 2
-  expect_line "$name" "UNKNOWN: write-acts: cannot read the timing journal: the service's voice journal dropped 1 lines since the restart"
-  expect_no_line "$name" "FAIL: write-acts:"
-  expect_restored "$name"
-done
-expect_rc write-hold-empty 2
-expect_line write-hold-empty "UNKNOWN: write-acts: no words of the voice arrived during an act's hold"
-[[ $(cat "$root/write-hold-empty/state/cancel-tries" 2>/dev/null) == 3 ]] \
-  || check_failed 'write-hold-empty: the cancelled speech clip was not tried three times'
-python3 - "$root/write-hold-said/state/timeline.jsonl" <<'PY' \
-  || check_failed 'write-hold-said: the injected said row was not inside the qualifying hold span'
-import json, sys
-items = [json.loads(line) for line in open(sys.argv[1])]
-ons = [i["due"] for i in items if i.get("event") == "act_hold" and i.get("on") is True]
-offs = [i["due"] for i in items if i.get("event") == "act_hold" and i.get("on") is False]
-# The row is published once the exchange ends; its own time (at) is what lies in the hold.
-rows = [i["at"] for i in items if i.get("kind") == "voice-row" and i.get("category") == "said"]
-if not any(on <= row <= off - 3000 for on in ons for off in offs for row in rows):
-    raise SystemExit(1)
-PY
 for name in write-pass write-case-record write-case-dispatch write-case-unicode; do
   expect_rc "$name" 0
   expect_line "$name" 'PASS: write-acts: file_issue'
@@ -4794,15 +4606,6 @@ if compgen -G "$root/write-pass/tmp/*/write-session-*.json" >/dev/null ||
    compgen -G "$root/write-pass/tmp/*/write-voice-record-*.json" >/dev/null; then
   check_failed 'write-pass: session JSON was kept without --keep'
 fi
-expect_rc write-cancel-case-leak 1
-expect_line write-cancel-case-leak 'FAIL: write-acts: cancelled comment exists'
-for name in write-empty-comments write-no-control-comment; do
-  expect_rc "$name" 1
-  expect_line "$name" 'FAIL: write-acts: cancelled comment exists, or the comment list missed the control'
-  expect_restored "$name"
-  [[ -s $root/$name/state/closed-$write_probe_key && -s $root/$name/state/closed-$write_issue_key && -s $root/$name/state/ask-retracted ]] \
-    || check_failed "$name: cleanup did not close both issues and retract the ask"
-done
 expect_rc write-no-test-sessions 2
 expect_line write-no-test-sessions 'UNKNOWN: write-acts: this unit does not support test sessions'
 [[ ! -e $root/write-no-test-sessions/state/resumes.log && ! -e $root/write-no-test-sessions/state/preflight-created ]] \
@@ -4828,9 +4631,7 @@ spoken = [item for item in items if item.get("kind") == "ws"
 pauses = [int(line) for line in open(sys.argv[2])]
 if (len(sounds) != 1 or len(spoken) != 1 or spoken[0]["due"] != sounds[0]["end"]
         or not pauses or pauses[0] < sounds[0]["end"]
-        or any(item.get("kind") == "write-row" for item in items)
-        or any(item.get("kind") == "log" and item.get("fields", {}).get("event") == "write_start"
-               for item in items)):
+        or any(item.get("kind") == "write-row" for item in items)):
     raise SystemExit(1)
 PY
 expect_restored write-confirmation-question
@@ -4853,12 +4654,6 @@ for name in write-wrong-recipient write-missing-recipient; do
   expect_no_line "$name" 'PASS: write-acts: ask_person'
   [[ -s $root/$name/state/ask-retracted ]] || check_failed "$name: the run left its ask open"
 done
-expect_rc write-no-event 2
-expect_line write-no-event 'UNKNOWN: write-acts:'
-expect_rc write-timing-failure 1
-expect_line write-timing-failure 'FAIL: write-acts:'
-expect_rc write-cancel-leak 1
-expect_line write-cancel-leak 'FAIL: write-acts: cancelled write reached Dispatch'
 expect_rc write-cleanup-refusal 1
 expect_line write-cleanup-refusal "FAIL: write-acts: could not close this run's issue $write_issue_key"
 expect_rc write-cleanup-no-close 1
@@ -4876,88 +4671,31 @@ expect_no_line write-preflight-assigned 'PASS: write-acts: scratch issue created
 expect_rc write-assigned 1
 expect_line write-assigned "FAIL: write-acts: file_issue status error (dispatch_assigned): Dispatch created $write_issue_key but the write was not confirmed"
 expect_no_line write-assigned 'PASS: write-acts: file_issue'
-for name in write-assigned write-refused write-foreign-failure; do
-  expect_rc "$name" 1
-  expect_line "$name" 'NOTE: write-acts: failure chime and sentence finished'
-  # The pause must be no earlier than both real end events, not just a status
-  # row or another act's event. A missing pause or event is a failed control.
-  python3 - "$root/$name/state/timeline.jsonl" "$root/$name/state/write-pauses.log" <<'PY' \
-    || check_failed "$name: pause preceded the failure sounds or the control saw no events"
-import json, sys
-items = [json.loads(line) for line in open(sys.argv[1])]
-ends = [item["due"] for item in items if item.get("kind") == "log"
-        and item.get("fields", {}).get("act") == "file"
-        and item["fields"].get("event") in ("failure_chime_end", "failure_sentence_end")]
-pauses = [int(line) for line in open(sys.argv[2])]
-if len(ends) != 2 or not pauses or pauses[0] < max(ends):
-    raise SystemExit(1)
-PY
-done
-for name in write-no-failure-chime write-no-failure-sentence write-assigned-no-chime write-assigned-no-sentence; do
-  expect_rc "$name" 1
-  expect_line "$name" 'FAIL: write-acts: missing failure'
-  expect_no_line "$name" 'NOTE: write-acts: failure chime and sentence finished'
-done
-for name in write-deadline-late write-deadline-late-chime write-deadline-late-sentence; do
-  expect_rc "$name" 1
-  expect_line "$name" 'FAIL: write-acts: missing failure'
-  expect_no_line "$name" 'NOTE: write-acts: failure chime and sentence finished'
-done
-expect_rc write-deadline-on-time 1
-expect_line write-deadline-on-time 'NOTE: write-acts: failure chime and sentence finished'
-expect_line write-deadline-on-time 'FAIL: write-acts: file_issue status error'
-# The controls must prove the held read crossed the actual deadline and saw
-# two ends on the named side of it; an empty or misdated fixture is not a pass.
-for name in write-deadline-late write-deadline-late-chime write-deadline-late-sentence write-deadline-on-time; do
-  python3 - "$root/$name/state/write-deadline" "$root/$name/state/write-deadline-read" \
-    "$root/$name/state/timeline.jsonl" "$name" <<'PY' \
-    || check_failed "$name: deadline fixture did not exercise its claimed timing"
-import json, sys
-deadline = int(open(sys.argv[1]).read())
-before, after = map(int, open(sys.argv[2]).read().split())
-events = [i for i in map(json.loads, open(sys.argv[3])) if i.get("kind") == "log"
-          and i.get("fields", {}).get("act") == "file"
-          and i["fields"].get("event") in ("failure_chime_end", "failure_sentence_end")]
-ends = {i["fields"]["event"]: i["fields"]["at_mono_ns"] for i in events}
-expected = {
-    "write-deadline-late": (True, True),
-    "write-deadline-late-chime": (True, False),
-    "write-deadline-late-sentence": (False, True),
-    "write-deadline-on-time": (False, False),
-}[sys.argv[4]]
-if not (before < deadline < after and len(events) == 2 and
-        set(ends) == {"failure_chime_end", "failure_sentence_end"} and
-        tuple(ends[e] > deadline * 1_000_000 for e in ("failure_chime_end", "failure_sentence_end")) == expected):
-    raise SystemExit(1)
-PY
-  expect_restored "$name"
-  [[ -s $root/$name/state/closed-$write_probe_key && ! -e $root/$name/state/closed-$write_issue_key ]] \
-    || check_failed "$name: cleanup changed an unowned issue or left the preflight issue open"
-done
+expect_rc write-refused 1
+expect_line write-refused 'FAIL: write-acts: file_issue status error, want ok'
+expect_no_line write-refused 'PASS: write-acts: file_issue'
 expect_rc write-assigned-ok 1
 expect_line write-assigned-ok "FAIL: write-acts: filed issue $write_issue_key has an assignee or a route"
 expect_no_line write-assigned-ok 'PASS: write-acts: file_issue'
-for name in write-cancel-case-leak write-no-test-sessions write-refusal write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-no-people write-preflight-assigned write-assigned write-assigned-ok; do
+for name in write-no-test-sessions write-refusal write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused; do
   expect_no_line "$name" 'PASS: write-acts: undo'
 done
-for name in write-pass write-case-record write-case-dispatch write-case-unicode write-cancel-case-leak write-empty-comments write-no-control-comment write-no-test-sessions write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-title write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-cleanup-refusal write-cleanup-no-close write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused write-no-failure-chime write-no-failure-sentence write-foreign-failure write-assigned-no-chime write-assigned-no-sentence; do
+for name in write-pass write-case-record write-case-dispatch write-case-unicode write-no-test-sessions write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-title write-wrong-recipient write-missing-recipient write-cleanup-refusal write-cleanup-no-close write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused; do
   expect_restored "$name"
 done
-for name in write-pass write-case-record write-case-dispatch write-case-unicode write-cancel-case-leak write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-assigned write-assigned-ok write-assigned-no-chime write-assigned-no-sentence; do
+for name in write-pass write-case-record write-case-dispatch write-case-unicode write-wrong-result write-wrong-recipient write-missing-recipient write-assigned write-assigned-ok; do
   [[ -s $root/$name/state/closed-$write_probe_key && -s $root/$name/state/closed-$write_issue_key ]] \
     || check_failed "$name: this run's issues were not both closed"
 done
-for name in write-refused write-no-failure-chime write-no-failure-sentence write-foreign-failure; do
-  [[ -s $root/$name/state/closed-$write_probe_key && ! -e $root/$name/state/closed-$write_issue_key ]] \
-    || check_failed "$name: cleanup closed an unowned issue or left the preflight issue open"
-done
-for name in write-pass write-case-record write-case-dispatch write-case-unicode write-cancel-case-leak; do
+[[ -s $root/write-refused/state/closed-$write_probe_key && ! -e $root/write-refused/state/closed-$write_issue_key ]] \
+  || check_failed 'write-refused: cleanup closed an unowned issue or left the preflight issue open'
+for name in write-pass write-case-record write-case-dispatch write-case-unicode; do
   [[ -s $root/$name/state/ask-retracted ]] || check_failed "$name: the run left its ask open"
 done
 [[ ! -e $root/write-refusal/state/preflight-created ]] || check_failed 'write-refusal: an issue was created despite refusal'
 [[ ! -e $root/write-pause-fails/state/closed-$write_issue_key && ! -e $root/write-pause-fails/state/ask-retracted ]] \
   || check_failed 'write-pause-fails: scratch cleanup ran without a pause'
-for name in write-pass write-case-record write-case-dispatch write-case-unicode write-cancel-case-leak write-empty-comments write-no-control-comment write-no-test-sessions write-confirmation-question write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-cleanup-refusal write-cleanup-no-close write-pause-fails write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused write-no-failure-chime write-no-failure-sentence write-foreign-failure write-assigned-no-chime write-assigned-no-sentence write-deadline-late write-deadline-late-chime write-deadline-late-sentence write-deadline-on-time; do
+for name in write-pass write-case-record write-case-dispatch write-case-unicode write-no-test-sessions write-confirmation-question write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-cleanup-refusal write-cleanup-no-close write-pause-fails write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused; do
   while IFS= read -r request; do
     case $request in
       "POST https://dispatch.example/api/v1/issues/$write_probe_key/messages"|"POST https://dispatch.example/api/v1/issues/$write_probe_key/status-change"|\
@@ -8203,10 +7941,11 @@ expect_restored joined-words-slow-read
 # test's running (2026-12-16), main's own run of these cases, 4 at a time, took 590 s and 588 s, and
 # this part at 9 took 274 s and 271 s, all green; the latest a follow-up began after the voice's last
 # word, against the 11 s rounds' 13 s bound, was 11127 ms at 4 and 11157 ms at 9.
-# Part 3, write-acts at the Pi's pace, runs voice_part_jobs[2] at once: 4 at a time took 497 s under
-# the quota (2.7 CPUs) and 7 min 49 s on CI, and 5 at a time 386 s (2.8 CPUs), green. It also holds
-# the delivery section, #274's exchange and late-answer record cases, at the Pi's pace too (pi_pace:
-# neither step is one left at 0.25), as the write-acts cases read the same voice record.
+# Part 3 holds the write-acts section, at 0.25 but for audit-keep-slow (pi_pace), and the delivery
+# section, #274's exchange and late-answer record cases, at the Pi's pace (pi_pace: neither step is
+# one left at 0.25), as the write-acts cases read the same voice record. It runs voice_part_jobs[2]
+# at once: once writes ran at once, the part took 146 s at 5, green, on a 24-CPU machine under a load
+# of about 42 (2026-12-21).
 # GW_TEST_JOBS overrides either.
 readonly sections=(follow-up early-ack steps barge cancel first-audio joined write-acts delivery ask-agent)
 readonly voice_parts=('cancel' 'follow-up barge' 'write-acts delivery' 'steps ask-agent joined early-ack first-audio')

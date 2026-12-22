@@ -525,10 +525,10 @@ func TestAnAnswerBeginsItsReplyInEveryOrder(t *testing.T) {
 }
 
 // TestAHeldReplyStaysDroppedAfterTheHold fails if the rest of a reply the
-// loop held while it played (the act runner's sentence holds it) plays once
-// the hold ends, its next words or not, before its AgentAudioDone: only the
-// reply after the room's next turn plays. Its control sends the same audio
-// with no hold, which must play, so the check sees it at all.
+// loop held while it played plays once the hold ends, its next words or
+// not, before its AgentAudioDone: only the reply after the room's next turn
+// plays. Its control sends the same audio with no hold, which must play, so
+// the check sees it at all.
 func TestAHeldReplyStaysDroppedAfterTheHold(t *testing.T) {
 	for _, c := range []struct {
 		name        string
@@ -901,8 +901,8 @@ barrier:
 // that drop comes before the session's end has dropped its speeches, the end
 // does not stop the reply and its audio plays after Close returned, the
 // interleaving INFRA-7852 recorded for TestCloseBeginsNoQueuedReply and for
-// TestReviewR3CloseDuringActHold/control_close_without_hold. The test holds
-// the end just after its cancel (pauseEnding) until the woken write has
+// the Close test now named TestReviewR3CloseWithTheDeviceBlocked. The test
+// holds the end just after its cancel (pauseEnding) until the woken write has
 // returned and the reply is dropped. A run that never reached that state
 // proves nothing and fails as such.
 func TestCloseCutsAReplyItsEndingWriterDropped(t *testing.T) {

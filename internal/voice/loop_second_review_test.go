@@ -11,7 +11,7 @@ func TestQueuedOldAnswerWaitsForNewerExchange(t *testing.T) {
 		t.Run(answerPhase(newer), func(t *testing.T) {
 			r := newLoopRig(t, true, nil)
 			c, tk, release := queueCloseAnswers(t, r, false)
-			r.quiet()
+			r.quietPastWork()
 			if newer {
 				r.clock.Advance(time.Second)
 				r.hear("Wispr, what about the budget?", true)
@@ -50,7 +50,7 @@ func TestPerExchangeCapClosesBlockedAnswerQueue(t *testing.T) {
 		t.Run(answerPhase(inFlight), func(t *testing.T) {
 			r := newLoopRig(t, false, nil)
 			c, _, release := queueCloseAnswers(t, r, inFlight)
-			r.quiet()
+			r.quietPastWork()
 			if c.isClosed() {
 				t.Fatal("control: ordinary quiet closed pending work")
 			}
@@ -84,7 +84,7 @@ func TestPerExchangeCapInterruptsGracefulClose(t *testing.T) {
 	runParallel(t)
 	r := newLoopRig(t, false, nil)
 	c, tk, release := queueCloseAnswers(t, r, false)
-	r.quiet()
+	r.quietPastWork()
 	c.send(TalkEvent{Kind: Cancelled, CallID: "accepted"})
 	c.send(TalkEvent{Kind: Cancelled, CallID: "pending"})
 	r.clock.Advance(loopCheckEvery)

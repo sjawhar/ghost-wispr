@@ -208,16 +208,16 @@ func head(texts []string, i int) string {
 
 // TestTheContextStaysWithin25000CharactersAfterAFullSeed fails if a session
 // seeded as full as a long meeting makes it, then told a held reply, a long
-// held reply that fits, one that does not, and the act runner's sentences,
-// has Deepgram hold more than 25,000 characters of prompt and History over
-// its life, takes more than the seed's share in its Settings, loses its
-// standing instructions, sends the update that does not fit or keeps back
-// one that does, answers the one it keeps back with anything but
-// ErrContextFull, does not keep it for the next session's seed, logs an
-// update's words, or logs nothing of the one it kept back. Its control, the
-// unbounded Context of 4b07a138, must take the context past the bound: Sol's
-// wire probe found 25,060 characters with the seed at 25,000 and one held
-// reply.
+// held reply that fits, one that does not, and the loop's sentences that an
+// answer is held, has Deepgram hold more than 25,000 characters of prompt
+// and History over its life, takes more than the seed's share in its
+// Settings, loses its standing instructions, sends the update that does not
+// fit or keeps back one that does, answers the one it keeps back with
+// anything but ErrContextFull, does not keep it for the next session's seed,
+// logs an update's words, or logs nothing of the one it kept back. Its
+// control, the unbounded Context of 4b07a138, must take the context past the
+// bound: Sol's wire probe found 25,060 characters with the seed at 25,000
+// and one held reply.
 func TestTheContextStaysWithin25000CharactersAfterAFullSeed(t *testing.T) {
 	at := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
 	seed := voice.Seed{
@@ -230,7 +230,7 @@ func TestTheContextStaysWithin25000CharactersAfterAFullSeed(t *testing.T) {
 	tooLong := "HELD-REPLY-TOO-LONG " + strings.Repeat("b", 6000)
 	updates := []string{note, fits, tooLong}
 	for i := range 10 {
-		updates = append(updates, fmt.Sprintf("SENTENCE-%02d Wispr said to the room: I will comment on LINUX-1622. Say cancel to stop.", i))
+		updates = append(updates, fmt.Sprintf("SENTENCE-%02d The room has not heard this answer; say it only when someone asks for it.", i))
 	}
 	for _, tc := range tellers {
 		t.Run(tc.name, func(t *testing.T) {
@@ -316,7 +316,7 @@ func TestTheContextStaysWithin25000CharactersWhenNearlyFull(t *testing.T) {
 }
 
 // TestTheContextStaysWithin25000CharactersOverRepeatedUpdates fails if held
-// replies and the act runner's sentences, told one after another or all at
+// replies and the loop's sentences, told one after another or all at
 // once and far more than the context can hold, take it past 25,000
 // characters, if one was kept back while it still fit, or if one kept back
 // was not answered ErrContextFull and kept for the next session's seed. Its
@@ -328,7 +328,7 @@ func TestTheContextStaysWithin25000CharactersOverRepeatedUpdates(t *testing.T) {
 	for i := range 40 {
 		updates = append(updates,
 			fmt.Sprintf("REPLY-%02d %s", i, strings.Repeat("f", 1000)),
-			fmt.Sprintf("SENTENCE-%02d Wispr said to the room: %s", i, strings.Repeat("g", 200)))
+			fmt.Sprintf("SENTENCE-%02d %s", i, strings.Repeat("g", 200)))
 	}
 	for _, concurrently := range []bool{false, true} {
 		for _, tc := range tellers {
@@ -389,17 +389,17 @@ func TestTheContextStaysWithin25000CharactersOverRepeatedUpdates(t *testing.T) {
 	}
 }
 
-// TestEveryUpdateIsSentOrReported fails if an update the act runner tells
-// the voice is not sent while it fits, whatever its length, or, once it
-// does not fit, is answered with nil, or anything but ErrContextFull, or is
-// not kept for the next session's seed: Context must not acknowledge an
-// update it did not deliver. These are Sol's re-review cases at 48bd222a:
+// TestEveryUpdateIsSentOrReported fails if an update the loop tells the
+// voice is not sent while it fits, whatever its length, or, once it does
+// not fit, is answered with nil, or anything but ErrContextFull, or is not
+// kept for the next session's seed: Context must not acknowledge an update
+// it did not deliver. These follow Sol's re-review cases at 48bd222a:
 // eleven held replies of 500 characters then a sentence (it fits), twelve
-// then the same sentence (it does not), and a long sentence tools.ReadBack
-// makes, which fits below 25,000.
+// then the same sentence (it does not), and a long update, which fits below
+// 25,000.
 func TestEveryUpdateIsSentOrReported(t *testing.T) {
-	sentence := "Wispr said to the room: " + tools.ReadBack(&tools.Act{Kind: "comment", Target: "LINUX-1622"})
-	long := "Wispr said to the room: " + tools.ReadBack(&tools.Act{Kind: "ask_person", For: strings.Repeat("p", 3400), Target: "LINUX-1622"})
+	const sentence = "The room has not heard this answer; say it only when someone asks for it."
+	long := "HELD-REPLY-LONG " + strings.Repeat("p", 3466)
 	full := voice.Seed{Recent: []voice.TurnText{{Text: strings.Repeat("r", 30000)}}}
 	for _, c := range []struct {
 		name    string
@@ -409,7 +409,7 @@ func TestEveryUpdateIsSentOrReported(t *testing.T) {
 	}{
 		{"eleven held replies then a sentence", 11, sentence, true},
 		{"twelve held replies then a sentence", 12, sentence, false},
-		{"a long sentence that fits", 0, long, true},
+		{"a long update that fits", 0, long, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := tellAll(t, Config{}, full, bounded, false, func(int) []string {
@@ -425,10 +425,10 @@ func TestEveryUpdateIsSentOrReported(t *testing.T) {
 			}
 			h.kept(t)
 			if sent := slices.Contains(h.sent(), c.last); sent != c.fits {
-				t.Fatalf("the sentence sent %v, want %v", sent, c.fits)
+				t.Fatalf("the last update sent %v, want %v", sent, c.fits)
 			}
 			if refused := slices.Contains(h.refused, c.last); refused == c.fits {
-				t.Fatalf("the sentence refused %v, want %v", refused, !c.fits)
+				t.Fatalf("the last update refused %v, want %v", refused, !c.fits)
 			}
 		})
 	}

@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
@@ -334,7 +336,7 @@ func (l *Loop) signalHeldLocked(sessionID string, sound bool) {
 			l.mu.Lock()
 			defer l.unlock()
 			l.timingLocked("answer_chime", sessionID, at)
-		}, l.cfg.Red, sessionID, nil)
+		}, l.cfg.Red, sessionID)
 	}
 	l.timingLocked("answer_ready", sessionID, monoclock.Now())
 	l.notifyLocked(EventAnswerReady, sessionID)
@@ -351,4 +353,162 @@ func (l *Loop) clearHeldLightLocked() {
 		l.cfg.Waiting.Off()
 		l.heldLit = false
 	}
+}
+
+// heardFragment is a fragment of the voice's words that the room heard, and
+// when it came.
+type heardFragment struct {
+	at   time.Time
+	text string
+}
+
+// heardHeldLocked ends, once the writes queued before are done, each held
+// result of ex's recorder session that the room has now heard from the
+// voice: the words of ex confirmed heard that came after the result was held
+// hold its content (holdsContent), whether the voice said it on "Wispr, go
+// ahead" or told it in an answer. An ended result waits for nobody: the
+// voice is no longer told of it, and with none left waiting LED 2 stops.
+// Adjacent confirmed runs of one speech are one run: GPT-Live decides each
+// fragment on its own, and a word can span two.
+func (l *Loop) heardHeldLocked(ex *loopExchange) {
+	rec := l.cfg.Recorder
+	if rec == nil || !ex.bound || ex.sessionID == "" || ex.deleted {
+		return
+	}
+	var heard [][]heardFragment
+	var run []heardFragment
+	speech := uint64(0)
+	flush := func() {
+		if len(run) > 0 {
+			heard = append(heard, run)
+		}
+		run = nil
+	}
+	for _, said := range ex.said {
+		if said.status != "" || len(said.fragments) == 0 {
+			flush()
+			continue
+		}
+		if len(run) > 0 && said.speech != speech {
+			flush()
+		}
+		speech = said.speech
+		for _, f := range said.fragments {
+			run = append(run, heardFragment{at: f.at, text: f.text})
+		}
+	}
+	flush()
+	if len(heard) == 0 {
+		return
+	}
+	sessionID := ex.sessionID
+	l.effects.push(func() { l.endHeardResults(rec, sessionID, heard) })
+}
+
+// endHeardResults ends each held result of sessionID whose content the
+// fragments of the runs in heard that came after it hold, joined within each
+// run, and stops LED 2 when no result of the session waits any more and none
+// was announced meanwhile.
+func (l *Loop) endHeardResults(rec Recorder, sessionID string, heard [][]heardFragment) {
+	l.mu.Lock()
+	generation := l.heldGeneration
+	l.mu.Unlock()
+	items, err := rec.VoiceItems(sessionID)
+	if err != nil {
+		l.logf("voice: read the held results the room may have heard: %v", err)
+		return
+	}
+	ended, waiting := false, false
+	for i := range items {
+		item := &items[i]
+		if !storage.HeldResult(item) {
+			continue
+		}
+		said := make(map[string]bool)
+		for _, run := range heard {
+			var text strings.Builder
+			for _, f := range run {
+				if f.at.After(item.At) {
+					text.WriteString(f.text)
+				}
+			}
+			for w := range contentWords(text.String()) {
+				said[w] = true
+			}
+		}
+		if !holdsContent(said, contentWords(item.Text)) {
+			waiting = true
+			continue
+		}
+		if err := rec.ClearHeldResult(item.ID); err != nil {
+			l.logf("voice: end a held result the room heard: %v", err)
+			waiting = true
+			continue
+		}
+		ended = true
+	}
+	if !ended {
+		return
+	}
+	if l.cfg.Notify != nil {
+		l.cfg.Notify(EventRecordUpdated, sessionID)
+	}
+	if waiting {
+		return
+	}
+	l.mu.Lock()
+	defer l.unlock()
+	if l.heldGeneration == generation && l.heldFor == sessionID {
+		l.clearHeldLightLocked()
+	}
+}
+
+// holdsContent reports whether said holds more than half of held's words.
+func holdsContent(said, held map[string]bool) bool {
+	matched := 0
+	for w := range held {
+		if said[w] {
+			matched++
+		}
+	}
+	return len(held) > 0 && 2*matched > len(held)
+}
+
+// contentWords are the words of text that carry its content: in lower case,
+// split at whatever is no letter or digit, each digit spelled as a word of
+// its own ("4592" is four, five, nine and two, as the voice writes a key it
+// says), and none of the words any sentence has (fillerWords).
+func contentWords(text string) map[string]bool {
+	words := make(map[string]bool)
+	var word strings.Builder
+	flush := func() {
+		if w := word.String(); w != "" && !fillerWords[w] {
+			words[w] = true
+		}
+		word.Reset()
+	}
+	for _, r := range strings.ToLower(text) {
+		switch {
+		case r >= '0' && r <= '9':
+			flush()
+			words[digitWords[r-'0']] = true
+		case unicode.IsLetter(r):
+			word.WriteRune(r)
+		default:
+			flush()
+		}
+	}
+	flush()
+	return words
+}
+
+var digitWords = [...]string{"zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"}
+
+// fillerWords are words a sentence has whatever it says.
+var fillerWords = map[string]bool{
+	"a": true, "an": true, "the": true, "and": true, "or": true, "but": true, "so": true, "of": true,
+	"to": true, "in": true, "on": true, "at": true, "by": true, "for": true, "with": true, "from": true,
+	"as": true, "is": true, "are": true, "was": true, "were": true, "be": true, "been": true, "it": true,
+	"its": true, "s": true, "this": true, "that": true, "i": true, "you": true, "we": true, "they": true,
+	"he": true, "she": true, "there": true, "has": true, "have": true, "had": true, "will": true, "now": true,
 }

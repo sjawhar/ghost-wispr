@@ -302,7 +302,7 @@ func (s *session) decideWordLocked(i int, n int64) (keep int64) {
 			}
 		case deliveryPlainHeld:
 			held = true
-		case deliveryActHeld, deliveryDropped:
+		case deliveryDropped:
 			unknown = true
 		case deliverySubmitted:
 			count := span.first + min(span.end, window.End) - span.start

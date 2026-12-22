@@ -248,7 +248,7 @@ func TestACallBeforeTheBindWaitsForIt(t *testing.T) {
 			c.setPending(1)
 			c.call(t, "c1", r.clock.Now())
 			c.barrier(t)
-			r.quiet()
+			r.quietPastWork()
 			eventually(t, "the waiting call refused", func() bool {
 				a := c.answersNow()
 				return len(a) == 1 && a[0].callID == "c1" && a[0].result.Status == tools.StatusRefused && strings.Contains(a[0].result.Output, refusedUnbound)
@@ -391,26 +391,6 @@ func TestACallCarriesItsExchangesHeardText(t *testing.T) {
 		}
 		c.endSpeaking(t, id)
 	})
-	t.Run("the readback's echo does not enter a later call", func(t *testing.T) {
-		r := newLoopRig(t, true, nil)
-		c := r.wake("please write a comment")
-		eventually(t, "the act hooks", func() bool { r.tools.mu.Lock(); defer r.tools.mu.Unlock(); return len(r.tools.hooks) > 0 })
-		r.tools.mu.Lock()
-		h := r.tools.hooks[len(r.tools.hooks)-1]
-		r.tools.mu.Unlock()
-		h.HoldVoiceAudio(true)
-		h.OwnSpeech("I will comment on LINUX-1622. Say cancel to stop.")
-		r.clock.Advance(3 * time.Second)
-		echo := r.result("I will comment on LINUX-1622. Say cancel to stop.", true)
-		h.HoldVoiceAudio(false)
-		r.clock.Advance(2 * time.Second)
-		r.l.OnTranscript(echo) // the final arrived after the sentence ended
-		c.call(t, "after-readback", r.clock.Now())
-		call := r.tools.waitRun(t)
-		if strings.Contains(call.Heard, "Say cancel") || !strings.Contains(call.Heard, "please write a comment") {
-			t.Fatalf("call heard %q", call.Heard)
-		}
-	})
 	t.Run("results before the session started", func(t *testing.T) {
 		r := newLoopRig(t, false, nil)
 		r.setSession("")
@@ -433,7 +413,7 @@ func TestACallCarriesItsExchangesHeardText(t *testing.T) {
 			handed := r.clock.Now()
 			first.setPending(1)
 			first.say(t, "Let me check.")
-			r.clock.Advance(ExchangeQuietWait + 500*time.Millisecond) // the exchange ended 0.5 s ago
+			r.clock.Advance(loopWorkWait + 500*time.Millisecond) // the exchange ended 0.5 s ago, its voice still working
 			tr := r.result("Wispr, NEXT what is the budget?", true)
 			shift := -tr.Words[0].At.Sub(r.clock.Now().Add(-800 * time.Millisecond))
 			for i := range tr.Words {
@@ -496,7 +476,7 @@ func TestALateCallTakesTheExchangeOfItsHandover(t *testing.T) {
 		first := r.wake("what is happening?")
 		first.setPending(1)
 		first.say(t, "Let me check.")
-		r.quiet()
+		r.quietPastWork()
 		second := r.wake("what is the budget?")
 		first.call(t, "late", time.Time{})
 		if call := r.tools.waitRun(t); call.Exchange != 1 {

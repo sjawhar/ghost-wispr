@@ -163,6 +163,9 @@ func TestTheSameMessageDeliveredTwiceIsHeldOnce(t *testing.T) {
 	runParallel(t)
 	r, rec, light := heldRig(t)
 	c := r.wake("check the bridge")
+	// The held results told at the open come first, so the failure below is
+	// the reply's own context.
+	eventually(t, "the held results told at the open", func() bool { return len(c.contextsNow()) > 0 })
 	m := message()
 	c.mu.Lock()
 	c.contextError = m.Text
@@ -339,7 +342,7 @@ func TestGenuineLateAnswerSeedsReplacementConversation(t *testing.T) {
 	r, rec, _ := heldRig(t)
 	c := r.wake("what happened")
 	c.setPending(1)
-	r.quiet()
+	r.quietPastWork()
 	c.say(t, "The bridge is ready.")
 	c.barrier(t)
 	r.clock.Advance(loopSaidSettle)
@@ -360,17 +363,27 @@ func TestGenuineLateAnswerSeedsReplacementConversation(t *testing.T) {
 	}
 }
 
+// TestALateAnswerIsHeldAndPlaysOnGoAhead fails if a late answer is not held
+// with LED 2 and its sound, does not play on "Wispr, go ahead", or still
+// waits once the room heard it: LED 2 still flashing, or the record still
+// holding it, so that wispr_state lists it and the next "go ahead" plays it
+// again (INFRA-4592: "Done: INFRA-4592" kept LED 2 flashing after GPT-Live
+// told the room the comment was posted). Its control is an answer of other
+// words in the same exchange, which leaves the result waiting.
 func TestALateAnswerIsHeldAndPlaysOnGoAhead(t *testing.T) {
 	runParallel(t)
 	r, rec, light := heldRig(t)
 	c := r.wake("what happened")
 	c.setPending(1)
-	r.quiet()
+	r.quietPastWork()
 	c.say(t, "The bridge is ready.")
 	c.barrier(t)
 	r.clock.Advance(loopSaidSettle)
 	drainRecord(t, r)
-	if !slices.ContainsFunc(heldRows(rec), func(i storage.VoiceItem) bool { return i.Text == "The bridge is ready." }) {
+	waiting := func() bool {
+		return slices.ContainsFunc(heldRows(rec), func(i storage.VoiceItem) bool { return i.Text == "The bridge is ready." })
+	}
+	if !waiting() {
 		t.Fatalf("late answer not held: %+v", rec.all())
 	}
 	if !light.lit() {
@@ -383,13 +396,74 @@ func TestALateAnswerIsHeldAndPlaysOnGoAhead(t *testing.T) {
 	}
 	r.hear("Wispr, go ahead", true)
 	eventually(t, "audio released for the next exchange", func() bool { return !c.isHeld() })
+	c.say(t, "The budget is fine.")
+	drainRecord(t, r)
+	if !waiting() || !light.lit() {
+		t.Fatalf("control: an answer of other words ended the held result (held %v, LED 2 %v)", waiting(), light.lit())
+	}
 	c.say(t, "The bridge is ready.")
 	played, _ := c.spoken()
 	if !slices.Contains(played, "The bridge is ready.") {
 		t.Fatalf("answer did not play on go ahead: %v", played)
 	}
-	if !slices.ContainsFunc(heldRows(rec), func(i storage.VoiceItem) bool { return i.Text == "The bridge is ready." }) {
-		t.Fatal("spoken words incorrectly cleared the held result")
+	drainRecord(t, r)
+	if waiting() {
+		t.Fatal("the result the room heard still waits in the record")
+	}
+	if light.lit() {
+		t.Fatal("LED 2 still flashes once the room heard the only held result")
+	}
+}
+
+// TestGoAheadIsToldOnlyTheUnheardResult fails if the voice, on "Wispr, go
+// ahead" or as a new conversation opens, is not told which result the room
+// has not heard, apart from the answers it heard, or is still told of one
+// the room heard since (INFRA-4592: told only that "results of earlier
+// requests are held", GPT-Live repeated an answer the room heard before it
+// spoke the held one).
+func TestGoAheadIsToldOnlyTheUnheardResult(t *testing.T) {
+	runParallel(t)
+	r, _, _ := heldRig(t)
+	// toldHeld waits for a context told to c after its first from that names
+	// the held result, and fails if one names the answer the room heard.
+	toldHeld := func(c *fakeTalk, from int) {
+		t.Helper()
+		eventually(t, "the voice told the result the room has not heard", func() bool {
+			return slices.ContainsFunc(c.contextsNow()[from:], func(s string) bool { return strings.Contains(s, "The bridge is ready.") })
+		})
+		for _, s := range c.contextsNow()[from:] {
+			if strings.Contains(s, "It is in review.") {
+				t.Fatalf("the voice was told %q, which names an answer the room heard", s)
+			}
+		}
+	}
+	c := r.wake("what is happening?")
+	c.say(t, "It is in review.")
+	c.setPending(1)
+	r.quietPastWork()
+	c.say(t, "The bridge is ready.")
+	c.barrier(t)
+	r.clock.Advance(loopSaidSettle)
+	drainRecord(t, r)
+	from := len(c.contextsNow())
+	r.hear("Wispr, go ahead", true)
+	toldHeld(c, from)
+	c.setPending(0)
+	c.send(TalkEvent{Kind: Closed})
+	c.endEvents()
+	eventually(t, "the first conversation to close", c.isClosed)
+	next := r.wake("go ahead")
+	toldHeld(next, 0)
+	next.say(t, "The bridge is ready.")
+	drainRecord(t, r)
+	r.quiet()
+	from = len(next.contextsNow())
+	r.hear("Wispr, go ahead", true)
+	eventually(t, "the held results told at the next wake", func() bool { return len(next.contextsNow()) > from })
+	for _, s := range next.contextsNow()[from:] {
+		if strings.Contains(s, "The bridge is ready.") {
+			t.Fatalf("the voice was told %q once the room heard that result", s)
+		}
 	}
 }
 

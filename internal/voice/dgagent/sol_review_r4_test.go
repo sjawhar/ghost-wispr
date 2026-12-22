@@ -134,51 +134,36 @@ func TestReviewR4CloseWithDelayedSettler(t *testing.T) {
 	}
 }
 
-// TestReviewR4EscalationBeforePlainCancellationReturns fails if a plain hold
-// whose write cut is still under way does not make the reply held, or an
-// act's hold that comes before that cut returns does not make it unknown at
-// once; neither may enter Saved.
-func TestReviewR4EscalationBeforePlainCancellationReturns(t *testing.T) {
-	for _, escalate := range []bool{false, true} {
-		t.Run(fmt.Sprintf("act_%v", escalate), func(t *testing.T) {
-			o, _ := openSampleOutput(t, false)
-			l := newTalkLog(t, o)
-			p := pauseOnce(t, o, pauseWrote)
-			const words = "The hold interrupts this reply."
-			samples := samplePattern(0x3301, OutputRate*6/100)
-			o.conn.ConversationText("assistant", words)
-			o.conn.Audio(pcm16(samples...))
-			o.conn.AgentAudioDone()
-			id := p.wait(t, "the first write")
-			l.barrier()
-			plainDone := make(chan struct{})
-			go func() { o.conv.HoldAudio(true); close(plainDone) }()
-			s := o.conv.(*session)
-			eventually(t, "the plain hold before its cut returns", func() bool {
-				s.mu.Lock()
-				defer s.mu.Unlock()
-				return s.hold && s.speeches[0].dropped
-			})
-			if escalate {
-				s.HoldAudioMode(true, true)
-				if got := replyOutcome(o, id); got != voice.OutcomeUnknown {
-					t.Fatalf("an act's hold before the stopped write returned left the reply %s", outcomeName(got))
-				}
-			}
-			p.release()
-			<-plainDone
-			s.HoldAudioMode(false, false)
-			want := voice.OutcomeHeld
-			if escalate {
-				want = voice.OutcomeUnknown
-			}
-			if got := l.decided(words); got != want {
-				t.Fatalf("the reply is %s, want %s", outcomeName(got), outcomeName(want))
-			}
-			if savedHolds(o.conv, words) {
-				t.Fatal("an unheard reply entered Saved")
-			}
-		})
+// TestReviewR4PlainHoldBeforeItsCancellationReturns fails if a plain hold
+// whose write cut is still under way does not make the reply held, or lets
+// it enter Saved.
+func TestReviewR4PlainHoldBeforeItsCancellationReturns(t *testing.T) {
+	o, _ := openSampleOutput(t, false)
+	l := newTalkLog(t, o)
+	p := pauseOnce(t, o, pauseWrote)
+	const words = "The hold interrupts this reply."
+	samples := samplePattern(0x3301, OutputRate*6/100)
+	o.conn.ConversationText("assistant", words)
+	o.conn.Audio(pcm16(samples...))
+	o.conn.AgentAudioDone()
+	p.wait(t, "the first write")
+	l.barrier()
+	plainDone := make(chan struct{})
+	go func() { o.conv.HoldAudio(true); close(plainDone) }()
+	s := o.conv.(*session)
+	eventually(t, "the plain hold before its cut returns", func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.hold && s.speeches[0].dropped
+	})
+	p.release()
+	<-plainDone
+	s.HoldAudio(false)
+	if got := l.decided(words); got != voice.OutcomeHeld {
+		t.Fatalf("the reply is %s, want held", outcomeName(got))
+	}
+	if savedHolds(o.conv, words) {
+		t.Fatal("an unheard reply entered Saved")
 	}
 }
 
@@ -454,13 +439,13 @@ func TestReviewR4FailedWordsReachNextSeed(t *testing.T) {
 }
 
 // TestReviewR4ReleaseBeforeCancellationReturns fails if a release that comes
-// while a hold's cut is still under way, and a reply that begins before that
-// cut returns, change what the hold decided of the earlier reply (held for a
-// plain hold, unknown for an act's), or let the new reply be held, or
-// confirmed without all of its samples at the device; Saved must agree. The
-// control, with no hold, confirms the new reply.
+// while a plain hold's cut is still under way, and a reply that begins
+// before that cut returns, change what the hold decided of the earlier reply
+// (held), or let the new reply be held, or confirmed without all of its
+// samples at the device; Saved must agree. The control, with no hold,
+// confirms the new reply.
 func TestReviewR4ReleaseBeforeCancellationReturns(t *testing.T) {
-	for _, kind := range []string{"control", "plain", "act"} {
+	for _, kind := range []string{"control", "plain"} {
 		t.Run(kind, func(t *testing.T) {
 			o, d := openSampleOutput(t, false)
 			l := newTalkLog(t, o)
@@ -479,13 +464,13 @@ func TestReviewR4ReleaseBeforeCancellationReturns(t *testing.T) {
 			if kind == "control" {
 				close(held)
 			} else {
-				go func() { s.HoldAudioMode(true, kind == "act"); close(held) }()
+				go func() { s.HoldAudio(true); close(held) }()
 				eventually(t, "the hold before its cut returns", func() bool {
 					s.mu.Lock()
 					defer s.mu.Unlock()
 					return s.hold && s.speeches[0].dropped
 				})
-				s.HoldAudioMode(false, false) // the earlier Cancel is still blocked
+				s.HoldAudio(false) // the earlier Cancel is still blocked
 			}
 			l.through("The next room question.")
 			o.conn.ConversationText("assistant", next)
@@ -495,11 +480,8 @@ func TestReviewR4ReleaseBeforeCancellationReturns(t *testing.T) {
 			p.release()
 			<-held
 			wantOld := voice.OutcomeConfirmed
-			switch kind {
-			case "plain":
+			if kind == "plain" {
 				wantOld = voice.OutcomeHeld
-			case "act":
-				wantOld = voice.OutcomeUnknown
 			}
 			if got := l.decided(old); got != wantOld {
 				t.Fatalf("the earlier reply is %s, want %s", outcomeName(got), outcomeName(wantOld))

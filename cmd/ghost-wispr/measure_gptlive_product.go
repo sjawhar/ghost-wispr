@@ -50,7 +50,7 @@ type timelineProduct struct {
 func timelineProductFor(ctx context.Context, cfg *config.Config, logger *slog.Logger) *timelineProduct {
 	keys := &projectKeys{}
 	unitProjectKeys(ctx, cfg, logger, keys)
-	set := voiceFunctions(unitDispatch(cfg, logger), timelineNoRecord{}, nil, timelineNoRecord{}, newUnitAgents(cfg, &envoyLifetime{}, logger), nil,
+	set := voiceFunctions(unitDispatch(cfg, logger), timelineNoRecord{}, nil, timelineNoRecord{}, newUnitAgents(cfg, &envoyLifetime{}, logger),
 		voiceFunctionOptions{projectKeys: keys.Get})
 	return &timelineProduct{functions: set.Functions}
 }
@@ -172,12 +172,12 @@ func hearTimelineRoom(guard *timelineGuard, dg *timelineDeepgram, run *timelineR
 }
 
 // wake opens an exchange on the session as the loop's wake does on a kept one: its audio is
-// released, its input unmuted, it is told that earlier results are held, and the room's audio
+// released, its input unmuted, it is told that no earlier result is held, and the room's audio
 // goes to it again, with -input-buffer in the exchange's way (beginExchange).
 func (p *timelinePlay) wake() {
 	p.conv.HoldAudio(false)
 	_ = p.conv.Mute(false)
-	p.tell(voice.HeldResultsContext)
+	p.tell(voice.HeldResultsContext(nil))
 	p.beginExchange()
 	p.feeding.Store(true)
 	p.exchange = true
@@ -277,7 +277,7 @@ func reportTimelineProduct(rep *timelineReport, tr *timelineTrace) {
 		rep.printf("sessions: opened with no functions and no seed, unmuted once (without -product)")
 		return
 	}
-	rep.printf("sessions: opened as the unit opens them (-product): %d functions declared (%s), the room's words of the questions as their seed, told at each wake that earlier results are held, muted %d s after each answer that ends its exchange, each call refused",
+	rep.printf("sessions: opened as the unit opens them (-product): %d functions declared (%s), the room's words of the questions as their seed, told at each wake that no earlier result is held, muted %d s after each answer that ends its exchange, each call refused",
 		len(tr.functions), strings.Join(tr.functions, ", "), int(voice.ExchangeQuietWait/time.Second))
 	switch {
 	case tr.burst:
