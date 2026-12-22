@@ -1,0 +1,22 @@
+{
+  "decisions": [
+    {"text": "Plant the tomatoes in the raised beds by the south fence", "status": "agreed direction"},
+    {"text": "Test the soil of every bed before planting", "status": "proposed"},
+    {"text": "Keep the compost bins behind the tool shed", "status": "decided"},
+    {"text": "Replace the hand-watering rota with drip hoses", "status": "disputed"},
+    {"text": "Move the herb spiral to the autumn", "status": "set aside"},
+    {"text": "Which plot gets the new pumpkin patch", "status": "open"}
+  ],
+  "action_items": [
+    {"text": "Draw the planting map for the spring beds", "owner": "Ines"},
+    {"text": "Ask the city for a second water tap", "owner": "Tobin"},
+    {"text": "Compare the seed catalogues", "owner": "Tobin"},
+    {"text": "Find out whether the nursery delivers seedlings", "owner": "Ines"},
+    {"text": "Write the sign-up sheet for the watering rota", "owner": "Marisol"},
+    {"text": "Share the spare bean seeds with Wren", "owner": "Ines"},
+    {"text": "Set up the rain barrel by the greenhouse", "owner": "Wren"},
+    {"text": "Send the meeting notes to the garden mailing list", "owner": "Tobin"},
+    {"text": "Check the tomato bed plan", "owner": "Marisol"},
+    {"text": "Sketch the trellis for the pumpkin patch", "owner": "Ines"}
+  ]
+}

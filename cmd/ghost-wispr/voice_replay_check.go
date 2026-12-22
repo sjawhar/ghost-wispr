@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"regexp"
 	"slices"
@@ -606,10 +605,10 @@ var judgeSchema = map[string]any{
 }
 
 // replayJudge is the model judge, built from the config's providers as the
-// unit's summary client is (llm.NewClient, under config.RoleSummarization),
+// unit's summary client is (llm.NewJudge, under config.RoleSummarization),
 // of another maker (maker) than each default model of the voices the replay
-// runs, and asking at temperature 0 where its provider takes one
-// (judgeTemperature); temperature says which, for the header.
+// runs, and asking at temperature 0 where its provider takes one;
+// temperature says how it asks, for the header.
 type replayJudge struct {
 	client      llm.Client
 	maker       string
@@ -674,18 +673,6 @@ func defaultModels(cfg *config.Config, engines []string) []defaultModel {
 	return models
 }
 
-// judgeTemperature is what the judge asks at on a provider of api, and how
-// the header says it: temperature 0, so a request gets the same verdict
-// each run; on an OpenAI API provider none, since the model gateway's
-// reasoning models there refuse any temperature but 1 (HTTP 400, "Only
-// temperature=1 is supported"), as cmd/ear-corpus's judge found.
-func judgeTemperature(api string) ([]llm.Option, string) {
-	if api == config.APIOpenAI {
-		return nil, "at its provider's default temperature: an OpenAI API provider's reasoning models take none but 1"
-	}
-	return []llm.Option{llm.WithTemperature(0)}, "at temperature 0"
-}
-
 // newReplayJudge builds the judge on ref, a provider/model of cfg, resolved
 // as summarization.model is. It refuses a judge whose maker it cannot tell,
 // or one that shares the maker of a default model of a voice of engines
@@ -711,15 +698,7 @@ func newReplayJudge(cfg *config.Config, ref string, engines []string) (*replayJu
 			return nil, fmt.Errorf("the judge %s and %s %s are both of the maker %s; judge with another maker's", ref, d.setting, d.model, judgeMaker)
 		}
 	}
-	p, model, err := unitProviders.of(cfg).Model(cfg, config.RoleSummarization, ref)
-	if err != nil {
-		return nil, err
-	}
-	if err := p.Ready(); err != nil {
-		return nil, err
-	}
-	options, temperature := judgeTemperature(p.API)
-	client, err := llm.NewClient(p, model, options...)
+	client, temperature, err := llm.NewJudge(cfg, unitProviders.of(cfg), ref)
 	if err != nil {
 		return nil, err
 	}
@@ -768,7 +747,7 @@ func (j *replayJudge) judge(ctx context.Context, in *judgeInput) (verdict, error
 	section("What useful means here", []string{in.Note})
 	answer, err := j.client.CompleteJSON(ctx, []llm.Message{{Role: "system", Content: judgePrompt}, {Role: "user", Content: b.String()}}, judgeSchema)
 	if err != nil {
-		return verdict{}, quietModelError(err)
+		return verdict{}, llm.QuietError(err)
 	}
 	var got struct {
 		Useful *bool  `json:"useful"`
@@ -788,15 +767,4 @@ func (j *replayJudge) judge(ctx context.Context, in *judgeInput) (verdict, error
 		return verdict{}, errors.New("the judge gave no reason for its verdict")
 	}
 	return verdict{Useful: *got.Useful, Why: got.Why}, nil
-}
-
-// quietModelError is a model error without a URL, which can hold a key: a
-// transport error loses it. The text clients' own errors keep none of the
-// provider's words (providererr).
-func quietModelError(err error) error {
-	var transport *url.Error
-	if errors.As(err, &transport) {
-		return transport.Err
-	}
-	return err
 }

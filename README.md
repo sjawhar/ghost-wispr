@@ -41,6 +41,7 @@ Microphone → Deepgram WebSocket → Session Manager → SQLite
 - `cmd/ghost-wispr-bridge/` — the call bridge, which runs beside the Attendee meeting bot in a cloud instance (mode `bridge`), and the watcher, which starts and stops that instance from the bot's calendar (mode `watch`); its `callfault` build is the test instance's
 - `internal/call/` — the link between the call bridge and the unit: audio frames, control messages, link versions; `internal/calendar/` — which calendar events bring the bot, and when
 - `tools/callprobe/` — the measuring tool for a test call: delay, echo and the link's ping times
+- `cmd/notes-eval/` — the notes' quality check: meeting notes scored against attendees' lists with a model judge ([The notes' quality check](#the-notes-quality-check))
 
 **Frontend** (Svelte 5):
 - PWA with offline support
@@ -1314,6 +1315,46 @@ Pi, `update.sh` writes the variable's `.env` line when `.env` has no such entry,
 update and each start of the recorder, from `pi.env`'s `PI_HOST` and `PI_ENVOY_BROKER_SERVICE`
 (docs/pi-setup.md, "Give the recorder its broker"). The CLI's probes (`agent-probe`,
 `joined-probe`) and its other Envoy reads present no token, on HTTP or on NATS.
+
+## The notes' quality check
+
+`go run ./cmd/notes-eval --judge PROVIDER/MODEL --case NOTES=LIST [--case NOTES=LIST ...]` scores
+the notes of a set of meetings against the lists their attendees wrote, all meetings together.
+Each `--case` is one meeting, split at its first `=` (after the host, when `NOTES` is a URL).
+`NOTES` is a URL read with GET, as `GET /api/meetings/{id}` answers, or a file that holds such a
+body or bare notes. `LIST` is a file of the list an attendee wrote: `{"decisions": [{"text": ...,
+"status": ...}], "action_items": [{"text": ..., "owner": ...}]}`, each status one of decided,
+agreed direction, proposed, disputed, set aside and open, and an owner `""` for an item nobody
+took; an unresolved choice is a decision with the status open, and a promise to find something out
+is an action item. A list is refused when it has any other field, lacks `decisions` or
+`action_items` (`[]` is none), or has no entry at all. Notes are refused when the meeting has none
+yet (`null`), or when they lack C2's `decisions` or `action_items`. A notes URL with a query or a
+fragment, one that does not parse, or one that answers with a redirect is refused, and no URL's
+password or query is printed. Cases that give the same notes, list or meeting, by any path or
+link, are refused.
+
+The judge is a provider/model of the unit's config, resolved as `summarization.model` is and built
+as `ghost-wispr voice replay --judge` builds its judge, at temperature 0 where its provider takes
+one; a model that refuses temperature 0 (the model gateway's `claude-sonnet-5-5` does) gives no
+verdict. It reads the words of one listed entry and one notes entry of the same meeting, and says
+whether they name the same decision or the same deliverable: each listed decision against each
+notes decision and open question, each listed action item against each notes action item and open
+question. A call that has not answered in 5 minutes gives no verdict. Owners and statuses never
+reach the judge. Two owners are the same name when they have the same words but for letter case
+and punctuation, or when one is the leading words (a first name) of the other, unless those words
+also begin the full name of another listed owner of the meeting. A notes item that holds several
+listed action items must name the owner of each. An open question's status is open.
+
+Over every meeting, the check must reach each bar: the notes hold at least 90 % of the listed
+action items and 85 % of the listed decisions; at most 10 % of the notes' decisions, action items
+and open questions match no listed one; at least 90 % of the matched notes action items and open
+questions name the listed owner; and no matched decision has a status in the notes stronger than
+the list allows (for agreed direction, not decided; for proposed, neither decided nor agreed
+direction; disputed, open and set aside kept). The report lists each listed entry as found or `NOT
+FOUND`, each notes entry that matches nothing, each wrong owner and each raised status, with the
+meeting's `notes_status`. A measure with nothing to count, or a pair the judge gave no verdict on,
+makes the check `UNKNOWN`. The command exits 0 when every bar passes, 1 when one fails or the check
+is `UNKNOWN`, and 2 when it cannot start.
 
 ## Development
 
