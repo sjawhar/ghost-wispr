@@ -163,6 +163,32 @@ func TestTheSessionDeclaresResponsesDelegationWithTheTools(t *testing.T) {
 	}
 }
 
+// TestTheSessionStartCarriesTheBackendReasoningEffortAndServiceTier fails if
+// session.start's Responses delegation does not carry the configured
+// reasoning effort as reasoning.effort and the configured service tier as
+// service_tier, or, with neither configured, low and auto.
+func TestTheSessionStartCarriesTheBackendReasoningEffortAndServiceTier(t *testing.T) {
+	for _, tc := range []struct {
+		name, effort, tier, wantEffort, wantTier string
+	}{
+		{"configured", "none", "priority", "none", "priority"},
+		{"unset", "", "", "low", "auto"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newFixture(t)
+			start := &voice.Start{SessionID: "recording-1", Audio: make(chan audio.Frame), Out: fixture.output}
+			cfg := &gptlive.Config{Model: "gpt-live-1.1", BackendModel: "gpt-5.2", ReasoningEffort: tc.effort, ServiceTier: tc.tier}
+			conversation, _, sent := openWithConfig(t, fixture, context.Background(), cfg, start)
+			defer closeConversation(t, conversation)
+			responses := sent.Session.Delegation.Responses
+			if responses.Reasoning.Effort != tc.wantEffort || responses.ServiceTier != tc.wantTier {
+				t.Fatalf("delegation.responses reasoning.effort %q, service_tier %q; want %q and %q: %s",
+					responses.Reasoning.Effort, responses.ServiceTier, tc.wantEffort, tc.wantTier, sent.Raw)
+			}
+		})
+	}
+}
+
 func TestBothModelsAreToldToWriteWithoutConfirmation(t *testing.T) {
 	conversation, _, start, _ := open(t, function("file_issue"), function("comment"), function("ask_person"), function("put_notes"))
 	defer closeConversation(t, conversation)
@@ -299,7 +325,7 @@ func TestABackendErrorReportsItsCodeToTheLoop(t *testing.T) {
 // reports the failure, and the exchange loop owns the sound.
 func TestABackendErrorPlaysTheErrorSound(t *testing.T) {
 	f := newFixture(t)
-	v, err := gptlive.New(gptlive.Config{
+	v, err := gptlive.New(&gptlive.Config{
 		URL: f.server.URL(), BackendModel: "gpt-backend-example",
 		Token: func(context.Context) (string, error) { return "access-token", nil },
 	})
@@ -592,12 +618,16 @@ func openWithStart(t *testing.T, fixture *fixture, start *voice.Start) (voice.Co
 
 func openWithStartContext(t *testing.T, fixture *fixture, ctx context.Context, start *voice.Start) (voice.Conversation, *gptlivetest.Conn, gptlivetest.ClientEvent) {
 	t.Helper()
-	v, err := gptlive.New(gptlive.Config{
-		URL:          fixture.server.URL(),
-		Model:        "gpt-live-1.1",
-		BackendModel: "gpt-5.2",
-		Token:        func(context.Context) (string, error) { return "access-token", nil },
-	})
+	return openWithConfig(t, fixture, ctx, &gptlive.Config{Model: "gpt-live-1.1", BackendModel: "gpt-5.2"}, start)
+}
+
+// openWithConfig opens start on a voice of cfg, which it points at the
+// fixture's server with the server's token.
+func openWithConfig(t *testing.T, fixture *fixture, ctx context.Context, cfg *gptlive.Config, start *voice.Start) (voice.Conversation, *gptlivetest.Conn, gptlivetest.ClientEvent) {
+	t.Helper()
+	cfg.URL = fixture.server.URL()
+	cfg.Token = func(context.Context) (string, error) { return "access-token", nil }
+	v, err := gptlive.New(cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

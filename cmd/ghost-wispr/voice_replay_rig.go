@@ -21,6 +21,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
+	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
 )
@@ -191,7 +192,8 @@ func replayVoice(cfg *config.Config, engine string, override func(string, *confi
 	var name string
 	switch engine {
 	case config.VoiceEngineGPTLive:
-		name = fmt.Sprintf("gptlive: GPT-Live %s, handing its turns to %s", cfg.Voice.GPTLive.Model, cfg.Voice.BackendModel)
+		name = fmt.Sprintf("gptlive: GPT-Live %s, handing its turns to %s at reasoning effort %s, service tier %s", cfg.Voice.GPTLive.Model, cfg.Voice.BackendModel,
+			cmp.Or(cfg.Voice.GPTLive.ReasoningEffort, gptlive.DefaultReasoningEffort), cmp.Or(cfg.Voice.GPTLive.ServiceTier, gptlive.DefaultServiceTier))
 	case config.VoiceEngineDGAgent:
 		name = fmt.Sprintf("dgagent: Deepgram's Voice Agent, thinking with %s", cmp.Or(cfg.Voice.DGAgent.ThinkModel, dgagent.DefaultThinkModel))
 	default:

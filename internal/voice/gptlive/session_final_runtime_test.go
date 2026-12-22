@@ -22,7 +22,7 @@ func TestStartupReleasePlaysAlreadyQueuedAudio(t *testing.T) {
 	}})
 	t.Cleanup(func() { _ = out.Close() })
 	server := gptlivetest.NewServer(t)
-	v, err := New(Config{URL: server.URL(), BackendModel: "backend", Token: func(context.Context) (string, error) { return "access-token", nil }})
+	v, err := New(&Config{URL: server.URL(), BackendModel: "backend", Token: func(context.Context) (string, error) { return "access-token", nil }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +60,7 @@ func TestStartupReleasePlaysAlreadyQueuedAudio(t *testing.T) {
 
 func TestStartupAudioWaitsForLoopInstallation(t *testing.T) {
 	server := gptlivetest.NewServer(t)
-	v, err := New(Config{URL: server.URL(), BackendModel: "backend", Token: func(context.Context) (string, error) { return "access-token", nil }})
+	v, err := New(&Config{URL: server.URL(), BackendModel: "backend", Token: func(context.Context) (string, error) { return "access-token", nil }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +124,7 @@ func TestStartupAudioWaitsForLoopInstallation(t *testing.T) {
 // locked section before the stop, and only then looks at readiness.
 func TestStartupHoldStopsItsSpeechesBeforePlaybackIsReady(t *testing.T) {
 	server := gptlivetest.NewServer(t)
-	v, err := New(Config{URL: server.URL(), BackendModel: "backend", Token: func(context.Context) (string, error) { return "access-token", nil }})
+	v, err := New(&Config{URL: server.URL(), BackendModel: "backend", Token: func(context.Context) (string, error) { return "access-token", nil }})
 	if err != nil {
 		t.Fatal(err)
 	}

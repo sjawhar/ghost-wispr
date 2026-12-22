@@ -451,7 +451,7 @@ func newLiveRig(t *testing.T, change func(*liveRig)) *liveRig {
 	if change != nil {
 		change(r)
 	}
-	v, err := gptlive.New(gptlive.Config{URL: r.server.URL(), BackendModel: "gpt-backend-example", Token: func(context.Context) (string, error) { return "access-token", nil }})
+	v, err := gptlive.New(&gptlive.Config{URL: r.server.URL(), BackendModel: "gpt-backend-example", Token: func(context.Context) (string, error) { return "access-token", nil }})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -32,6 +32,10 @@ const (
 	DefaultURL   = "wss://api.openai.com/v1/live/sessions"
 	DefaultModel = "gpt-live-1.1"
 	SampleRate   = 24000
+	// DefaultReasoningEffort and DefaultServiceTier are the backend's
+	// reasoning effort and service tier when Config names none.
+	DefaultReasoningEffort = "low"
+	DefaultServiceTier     = "auto"
 
 	startTimeout     = 10 * time.Second
 	handshakeTimeout = 15 * time.Second
@@ -92,7 +96,12 @@ type Config struct {
 	URL          string
 	Model        string
 	BackendModel string
-	Token        func(context.Context) (string, error)
+	// ReasoningEffort is the backend model's reasoning.effort in the
+	// Responses delegation, and ServiceTier its service_tier; "" is
+	// DefaultReasoningEffort and DefaultServiceTier.
+	ReasoningEffort string
+	ServiceTier     string
+	Token           func(context.Context) (string, error)
 	// Trace, when set, is given each output audio delta and each output
 	// transcript delta that holds text, and every other server event, as
 	// the reader takes them, in the order they came, and each firing of G-b,
@@ -153,21 +162,24 @@ type Voice struct {
 
 var _ voice.Voice = (*Voice)(nil)
 
-// New makes the K1 GPT-Live voice.
-func New(cfg Config) (*Voice, error) {
-	if cfg.Token == nil {
+// New makes the K1 GPT-Live voice from a copy of cfg.
+func New(cfg *Config) (*Voice, error) {
+	c := *cfg
+	if c.Token == nil {
 		return nil, errors.New("gptlive: no access token source")
 	}
-	if cfg.URL == "" {
-		cfg.URL = DefaultURL
+	if c.URL == "" {
+		c.URL = DefaultURL
 	}
-	if cfg.Model == "" {
-		cfg.Model = DefaultModel
+	if c.Model == "" {
+		c.Model = DefaultModel
 	}
-	if cfg.BackendModel == "" {
+	if c.BackendModel == "" {
 		return nil, errors.New("gptlive: no Responses backend model")
 	}
-	return &Voice{cfg: cfg, dialer: websocket.Dialer{HandshakeTimeout: handshakeTimeout, Proxy: http.ProxyFromEnvironment}}, nil
+	c.ReasoningEffort = cmp.Or(c.ReasoningEffort, DefaultReasoningEffort)
+	c.ServiceTier = cmp.Or(c.ServiceTier, DefaultServiceTier)
+	return &Voice{cfg: c, dialer: websocket.Dialer{HandshakeTimeout: handshakeTimeout, Proxy: http.ProxyFromEnvironment}}, nil
 }
 
 func (*Voice) Engine() string     { return "gptlive" }
@@ -211,6 +223,8 @@ func (v *Voice) Open(ctx context.Context, start *voice.Start) (voice.Conversatio
 				Tools:             delegationTools(start.Functions),
 				ToolChoice:        "auto",
 				ParallelToolCalls: true,
+				Reasoning:         reasoning{Effort: v.cfg.ReasoningEffort},
+				ServiceTier:       v.cfg.ServiceTier,
 			}},
 			Audio: sessionAudio{Format: audioFormat{Type: "audio/pcm", Rate: SampleRate}},
 			Input: seedInput(start.Seed),

@@ -11,7 +11,8 @@ func clearVoiceEnv(t *testing.T) {
 	t.Helper()
 	clearEnv(t)
 	for _, key := range []string{
-		"VOICE_ENABLED", "VOICE_ENGINE", "VOICE_BACKEND_MODEL", "VOICE_TTS_ENGINE", "VOICE_TTS_MODEL", "VOICE_TTS_VOICE", "VOICE_TTS_LOCATION",
+		"VOICE_ENABLED", "VOICE_ENGINE", "VOICE_BACKEND_MODEL", "VOICE_GPTLIVE_REASONING_EFFORT", "VOICE_GPTLIVE_SERVICE_TIER",
+		"VOICE_TTS_ENGINE", "VOICE_TTS_MODEL", "VOICE_TTS_VOICE", "VOICE_TTS_LOCATION",
 		"VOICE_PAUSED_LISTENER", "VOICE_PAUSED_LISTENER_THREADS",
 		"CONCIERGE_MODEL", "CONCIERGE_DISPATCH_URL", "CONCIERGE_ENVOY_URL", "DISPATCH_TOKEN",
 	} {
@@ -115,6 +116,75 @@ dispatch_token: from-the-file
 	if strings.Contains(string(saved), "from-the-env") {
 		t.Errorf("a settings save wrote the Dispatch token:\n%s", saved)
 	}
+}
+
+// TestVoiceBBackendEffortAndTierComeFromTheConfigAndTheEnvironment fails if
+// voice.gptlive.reasoning_effort and voice.gptlive.service_tier are not low
+// and auto by default, are not read from the file, are not overridden by
+// GHOST_WISPR_VOICE_GPTLIVE_REASONING_EFFORT and
+// GHOST_WISPR_VOICE_GPTLIVE_SERVICE_TIER, or if a value GPT-Live's delegation
+// does not take here is kept, or passes without a warning that names where
+// it came from and the default used. Each good value is the control: it
+// starts with no warning about either setting. The voice is off throughout:
+// measure gptlive-timeline and voice replay open voice B all the same.
+func TestVoiceBBackendEffortAndTierComeFromTheConfigAndTheEnvironment(t *testing.T) {
+	clearVoiceEnv(t)
+	load := func(path string) (GPTLive, []string) {
+		t.Helper()
+		cfg, warnings, err := Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ours []string
+		for _, w := range warnings {
+			if strings.Contains(w, "reasoning_effort") || strings.Contains(w, "service_tier") || strings.Contains(w, "GPTLIVE") {
+				ours = append(ours, w)
+			}
+		}
+		return cfg.Voice.GPTLive, ours
+	}
+	check := func(label string, got GPTLive, warnings []string, effort, tier string, wantWarnings ...[]string) {
+		t.Helper()
+		if got.ReasoningEffort != effort || got.ServiceTier != tier {
+			t.Errorf("%s: reasoning effort %q, service tier %q; want %q and %q", label, got.ReasoningEffort, got.ServiceTier, effort, tier)
+		}
+		if len(warnings) != len(wantWarnings) {
+			t.Fatalf("%s: warnings %q; want %d naming the setting", label, warnings, len(wantWarnings))
+		}
+		for i, parts := range wantWarnings {
+			for _, part := range parts {
+				if !strings.Contains(warnings[i], part) {
+					t.Errorf("%s: warning %q does not hold %q", label, warnings[i], part)
+				}
+			}
+		}
+	}
+
+	got, warnings := load("")
+	check("default", got, warnings, "low", "auto")
+
+	path := writeConfig(t, "voice:\n  gptlive:\n    reasoning_effort: High\n    service_tier: flex\n")
+	got, warnings = load(path)
+	check("the file's", got, warnings, "high", "flex")
+
+	t.Setenv(EnvPrefix+"VOICE_GPTLIVE_REASONING_EFFORT", "none")
+	t.Setenv(EnvPrefix+"VOICE_GPTLIVE_SERVICE_TIER", "priority")
+	got, warnings = load(path)
+	check("the environment's", got, warnings, "none", "priority")
+
+	// gpt-6-luna takes max; this setting does not.
+	t.Setenv(EnvPrefix+"VOICE_GPTLIVE_REASONING_EFFORT", "max")
+	t.Setenv(EnvPrefix+"VOICE_GPTLIVE_SERVICE_TIER", "fast")
+	got, warnings = load(path)
+	check("unknown in the environment", got, warnings, "low", "auto",
+		[]string{"Invalid GHOST_WISPR_VOICE_GPTLIVE_REASONING_EFFORT \"max\"", "none, low, medium or high", "using low"},
+		[]string{"Invalid GHOST_WISPR_VOICE_GPTLIVE_SERVICE_TIER \"fast\"", "auto, default, flex or priority", "using auto"})
+
+	clearVoiceEnv(t)
+	got, warnings = load(writeConfig(t, "voice:\n  gptlive:\n    reasoning_effort: minimal\n    service_tier: scale\n"))
+	check("unknown in the file", got, warnings, "low", "auto",
+		[]string{"Invalid voice.gptlive.reasoning_effort \"minimal\"", "using low"},
+		[]string{"Invalid voice.gptlive.service_tier \"scale\"", "using auto"})
 }
 
 // TestThePausedListenerComesFromTheEnvironmentForAnAcceptanceRun fails if

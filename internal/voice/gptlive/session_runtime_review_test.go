@@ -15,7 +15,7 @@ import (
 func openGatedReviewSession(t *testing.T, out *audio.Output) (*session, *gptlivetest.Conn) {
 	t.Helper()
 	server := gptlivetest.NewServer(t)
-	v, err := New(Config{URL: server.URL(), BackendModel: "backend", Token: func(context.Context) (string, error) { return "access-token", nil }})
+	v, err := New(&Config{URL: server.URL(), BackendModel: "backend", Token: func(context.Context) (string, error) { return "access-token", nil }})
 	if err != nil {
 		t.Fatal(err)
 	}

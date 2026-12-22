@@ -81,7 +81,7 @@ func pcmBytes(samples []int16) []byte {
 func TestTraceGivesEveryDeltaOnThePrimaryClock(t *testing.T) {
 	fixture := newFixture(t)
 	log := &traceLog{}
-	v, err := gptlive.New(gptlive.Config{
+	v, err := gptlive.New(&gptlive.Config{
 		URL: fixture.server.URL(), Model: "gpt-live-1.1", BackendModel: "gpt-5.2",
 		Token: func(context.Context) (string, error) { return "access-token", nil },
 		Trace: log.add,
@@ -165,7 +165,7 @@ func TestTraceGivesEveryDeltaOnThePrimaryClock(t *testing.T) {
 func TestTraceGivesEveryOtherServerEventAsItCame(t *testing.T) {
 	fixture := newFixture(t)
 	log := &traceLog{}
-	v, err := gptlive.New(gptlive.Config{
+	v, err := gptlive.New(&gptlive.Config{
 		URL: fixture.server.URL(), Model: "gpt-live-1.1", BackendModel: "gpt-5.2",
 		Token: func(context.Context) (string, error) { return "access-token", nil },
 		Trace: log.add,
@@ -258,7 +258,7 @@ func TestTraceGivesEveryOtherServerEventAsItCame(t *testing.T) {
 func TestTraceGivesEveryGuardFiring(t *testing.T) {
 	fixture := newFixture(t)
 	log := &traceLog{}
-	v, err := gptlive.New(gptlive.Config{
+	v, err := gptlive.New(&gptlive.Config{
 		URL: fixture.server.URL(), Model: "gpt-live-1.1", BackendModel: "gpt-5.2",
 		Token: func(context.Context) (string, error) { return "access-token", nil },
 		Trace: log.add,

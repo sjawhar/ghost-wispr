@@ -128,7 +128,8 @@ func TestThePiConfigCanPickVoiceB(t *testing.T) {
 }
 
 // TestEachSettingBuildsItsVoice checks that settings select the right loop or
-// Supervisor voice and rebuild it when its model or credentials change.
+// Supervisor voice and rebuild it when its model, its backend's reasoning
+// effort or service tier, or its credentials change.
 func TestEachSettingBuildsItsVoice(t *testing.T) {
 	key := strings.Repeat("k", 8) // any non-empty key; no request leaves the test
 	cfg := deepgramKeyConfig(key)
@@ -176,6 +177,20 @@ func TestEachSettingBuildsItsVoice(t *testing.T) {
 	source.apply(t.Context(), &cfg)
 	if changed, _ := source.Live(); changed == voiceB || changed == nil {
 		t.Fatal("a new voice.backend_model kept the old GPT-Live voice")
+	}
+	for _, change := range []struct {
+		setting string
+		set     func()
+	}{
+		{"voice.gptlive.reasoning_effort", func() { cfg.Voice.GPTLive.ReasoningEffort = "none" }},
+		{"voice.gptlive.service_tier", func() { cfg.Voice.GPTLive.ServiceTier = "priority" }},
+	} {
+		before, _ := source.Live()
+		change.set()
+		source.apply(t.Context(), &cfg)
+		if changed, _ := source.Live(); changed == before || changed == nil {
+			t.Fatalf("a new %s kept the old GPT-Live voice", change.setting)
+		}
 	}
 	cfg.Voice.BackendModel = ""
 	source.apply(t.Context(), &cfg)
