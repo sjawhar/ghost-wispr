@@ -18,8 +18,8 @@ import (
 // three reads stay near 4,500 tokens for the voice's model, where the whole
 // issues the Dispatch CLI prints run 62 to 145 KB each. 6 KiB holds every part
 // at its own bound below, a spec's opening of 1,500 bytes (the summary
-// sections of the specs measured run 0.8 to 1.2 KB), three comments, three
-// asks and a dozen sub-issues, before any part is cut to fit.
+// sections of the three specs measured run 0.5 to 0.9 KB), three comments,
+// three asks and a dozen sub-issues, before any part is cut to fit.
 const MaxIssueReadBytes = 6 << 10
 
 const (
