@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -57,10 +58,10 @@ type issueView struct {
 			Items []viewAsk `json:"items"`
 			More  int       `json:"more"`
 		} `json:"open_asks"`
-		Comments *struct {
+		RecentComments *struct {
 			Items []viewComment `json:"items"`
 			More  int           `json:"more"`
-		} `json:"comments"`
+		} `json:"recent_comments"`
 		Unread []string `json:"unread"`
 	} `json:"issue"`
 }
@@ -142,7 +143,7 @@ func together(t *testing.T, fake *fakeDispatch, bodies map[string]string) {
 // TestAnIssueReadCarriesWhatAPersonNeedsWithinTheCap: a read of an issue
 // gives its holder, the opening of its spec (Dispatch keeps an issue's
 // description as its spec), its sub-issues, its pull requests with the state
-// Dispatch tracks, its open asks and its newest comments, within 6 KiB, from
+// Dispatch tracks, its open asks and its recent comments, within 6 KiB, from
 // requests sent at once. At 09a3c9ae it gave the title and the status alone.
 func TestAnIssueReadCarriesWhatAPersonNeedsWithinTheCap(t *testing.T) {
 	fake, client := newFakeDispatch(t)
@@ -187,8 +188,8 @@ func TestAnIssueReadCarriesWhatAPersonNeedsWithinTheCap(t *testing.T) {
 		{Ref: "dispatch://ABC-1/comment/c-2", Author: "person@example.com", At: "2026-12-05 12:00Z", Excerpt: "Second thoughts."},
 		{Ref: "dispatch://ABC-1/comment/c-1", Author: "Legion architect · ABC-1", At: "2026-12-01 09:00Z", Excerpt: "First note over two lines."},
 	}
-	if c := digest.Comments; c == nil || !slices.Equal(c.Items, wantComments) || c.More != 2 {
-		t.Errorf("comments = %+v, want the newest three of five, newest first, no deleted one", c)
+	if c := digest.RecentComments; c == nil || !slices.Equal(c.Items, wantComments) || c.More != 2 {
+		t.Errorf("recent comments = %+v, want the newest three of five, newest first, no deleted one", c)
 	}
 	if len(digest.Unread) != 0 {
 		t.Errorf("unread = %v, want none", digest.Unread)
@@ -200,8 +201,8 @@ func TestAnIssueReadCarriesWhatAPersonNeedsWithinTheCap(t *testing.T) {
 	if len(requests) != 1 {
 		t.Fatalf("%d reads of the comments, want 1", len(requests))
 	}
-	if query := requests[0].URL.Query(); query.Get("order") != "activity" || query.Get("limit") != "3" {
-		t.Errorf("comments query = %v, want the three threads with the newest activity", query)
+	if query := requests[0].URL.Query(); query.Get("order") != "activity" || query.Get("limit") != "10" {
+		t.Errorf("comments query = %v, want the ten threads with the latest activity", query)
 	}
 }
 
@@ -264,8 +265,8 @@ func TestAnIssueReadCutsEachPartWithAMark(t *testing.T) {
 	if a := digest.OpenAsks; a == nil || len(a.Items) == 0 || len(a.Items)+a.More != 10 {
 		t.Errorf("open asks = %+v, want every one listed or counted", a)
 	}
-	if c := digest.Comments; c == nil || len(c.Items) == 0 || len(c.Items)+c.More != 300 {
-		t.Errorf("comments = %+v, want every one listed or counted", c)
+	if c := digest.RecentComments; c == nil || len(c.Items) == 0 || len(c.Items)+c.More != 300 {
+		t.Errorf("recent comments = %+v, want every one listed or counted", c)
 	}
 	if t.Failed() {
 		return
@@ -277,7 +278,7 @@ func TestAnIssueReadCutsEachPartWithAMark(t *testing.T) {
 	for _, ask := range digest.OpenAsks.Items {
 		texts = append(texts, ask.Question)
 	}
-	for _, comment := range digest.Comments.Items {
+	for _, comment := range digest.RecentComments.Items {
 		texts = append(texts, comment.Excerpt)
 	}
 	for _, text := range texts {
@@ -300,8 +301,8 @@ func TestAnIssueReadFindsAPrimaryDocumentWithAnotherSlug(t *testing.T) {
 	if s := view.Issue.Spec; s == nil || s.Opening != "the design" || s.Version != 3 {
 		t.Errorf("read = %s, want the opening of the primary document design-v2", encoded)
 	}
-	if view.Issue.Comments != nil || len(view.Issue.Unread) != 0 {
-		t.Errorf("read = %s, want no comments part for an issue with none, and nothing unread", encoded)
+	if view.Issue.RecentComments != nil || len(view.Issue.Unread) != 0 {
+		t.Errorf("read = %s, want no recent comments for an issue with none, and nothing unread", encoded)
 	}
 }
 
@@ -316,8 +317,8 @@ func TestAnIssueReadNamesThePartsDispatchDidNotAnswer(t *testing.T) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}
 	view, encoded := readIssueView(t, client, "dispatch://ABC-1")
-	if !slices.Equal(view.Issue.Unread, []string{"spec", "comments"}) || view.Issue.Spec != nil || view.Issue.Comments != nil {
-		t.Errorf("read = %s, want spec and comments unread", encoded)
+	if !slices.Equal(view.Issue.Unread, []string{"spec", "recent_comments"}) || view.Issue.Spec != nil || view.Issue.RecentComments != nil {
+		t.Errorf("read = %s, want spec and recent comments unread", encoded)
 	}
 
 	fake.answer("/api/v1/issues/ABC-2", `{"key":"ABC-2","title":"No spec","status":"todo","primary_artifact_id":null,"artifacts":[]}`)
@@ -329,6 +330,107 @@ func TestAnIssueReadNamesThePartsDispatchDidNotAnswer(t *testing.T) {
 
 	if _, err := client.Read(context.Background(), "dispatch://ABC-9"); !IsNotFound(err) {
 		t.Errorf("a missing issue = %v, want Dispatch's 404", err)
+	}
+}
+
+// TestEveryTextOfAnIssueReadIsCutToTheCap: a holder, an assignee, a comment's
+// author and whom an ask waits on are texts too, each cut with the marker,
+// and the read never comes back over 6 KiB: an issue whose identifiers alone
+// take more is an error. At ef20848e a 7,000-byte session title gave a read of
+// 7,248 bytes (Sol's review of #315).
+func TestEveryTextOfAnIssueReadIsCutToTheCap(t *testing.T) {
+	fake, client := newFakeDispatch(t)
+	huge := strings.Repeat("x", 7000)
+	type object = map[string]any
+	issue := object{
+		"key": "ABC-1", "title": strings.Repeat("A long title ", 250), "status": "in_progress", "assignee": huge,
+		"claim":         object{"actor": object{"kind": "session", "id": "01a1", "origin": object{"session_title": huge}}, "at": "2026-12-01T10:00:00Z"},
+		"holder_state":  "live",
+		"open_asks":     []object{{"id": "ask-1", "question": "Which runner?", "waiting_on_person": huge, "created_at": "2026-12-02T08:00:00Z"}},
+		"comment_count": 1,
+	}
+	threads := object{"threads": []object{{
+		"comment": object{"id": "c-1", "author": object{"kind": "session", "id": "01a2", "origin": object{"session_title": huge}}, "created_at": "2026-12-01T09:00:00Z", "body": "A note."},
+		"replies": []object{},
+	}}}
+	for path, body := range map[string]object{"/api/v1/issues/ABC-1": issue, "/api/v1/issues/ABC-1/comments": threads} {
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fake.answer(path, string(encoded))
+	}
+
+	view, encoded := readIssueView(t, client, "dispatch://ABC-1")
+	if len(encoded) > issueReadCap {
+		t.Errorf("the read is %d bytes, want at most %d", len(encoded), issueReadCap)
+	}
+	digest := view.Issue
+	if !strings.HasSuffix(view.Title, cutMark) || !strings.HasSuffix(digest.Assignee, cutMark) ||
+		!strings.Contains(digest.Holder, cutMark) || !strings.HasSuffix(digest.Holder, " (live)") {
+		t.Errorf("title %q, assignee %q, holder %q; want each cut with the marker, and the holder's state kept", view.Title, digest.Assignee, digest.Holder)
+	}
+	if a := digest.OpenAsks; a == nil || len(a.Items) != 1 || !strings.HasSuffix(a.Items[0].WaitingOn, cutMark) {
+		t.Errorf("open asks = %+v, want whom the ask waits on cut with the marker", a)
+	}
+	if c := digest.RecentComments; c == nil || len(c.Items) != 1 || !strings.HasSuffix(c.Items[0].Author, cutMark) {
+		t.Errorf("recent comments = %+v, want the author cut with the marker", c)
+	}
+
+	// A key is never cut: an issue whose key alone overflows is an error,
+	// which does not name the key, and no read over the cap.
+	key := "ABC-" + strings.Repeat("7", 7000)
+	fake.answer("/api/v1/issues/"+key, `{"key":"`+key+`","title":"Big key","status":"todo"}`)
+	item, err := client.Read(context.Background(), "dispatch://"+key)
+	if err == nil || strings.Contains(err.Error(), key[:40]) || item.Issue != nil || item.Ref != "" {
+		encoded, _ := json.Marshal(item)
+		t.Errorf("Read of an issue whose key overflows = %d bytes, %v; want an error that names no key, and no item", len(encoded), err)
+	}
+}
+
+// TestRecentCommentsAreNotHiddenByDeletedReplies: Dispatch orders comment
+// threads by their latest entry, a deleted one included, so the threads
+// whose newest replies were deleted come first. The read takes ten threads,
+// and the newest comment that is not deleted is among its recent comments. At
+// ef20848e it took three threads, which here are the three with deleted
+// replies, and gave their older roots (Sol's review of #315).
+func TestRecentCommentsAreNotHiddenByDeletedReplies(t *testing.T) {
+	fake, client := newFakeDispatch(t)
+	fake.answer("/api/v1/issues/ABC-1", `{"key":"ABC-1","title":"Voice work","status":"todo","comment_count":7}`)
+	entry := func(id string, day int, deleted bool) map[string]any {
+		at := fmt.Sprintf("2026-12-%02dT09:00:00Z", day)
+		e := map[string]any{"id": id, "author": map[string]any{"kind": "user", "id": "person@example.com"}, "created_at": at, "body": "comment " + id}
+		if deleted {
+			e["deleted_at"], e["body"] = at, ""
+		}
+		return e
+	}
+	// In Dispatch's order: the latest activity first.
+	threads := []map[string]any{
+		{"comment": entry("c-1", 1, false), "replies": []any{entry("r-1", 13, true)}},
+		{"comment": entry("c-2", 2, false), "replies": []any{entry("r-2", 12, true)}},
+		{"comment": entry("c-3", 3, false), "replies": []any{entry("r-3", 11, true)}},
+		{"comment": entry("c-10", 10, false), "replies": []any{}},
+	}
+	fake.routes["/api/v1/issues/ABC-1/comments"] = func(w http.ResponseWriter, r *http.Request) {
+		limit, err := strconv.Atoi(r.URL.Query().Get("limit"))
+		if err != nil {
+			limit = 20
+		}
+		encoded, _ := json.Marshal(map[string]any{"threads": threads[:min(limit, len(threads))]})
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(encoded)
+	}
+
+	view, encoded := readIssueView(t, client, "dispatch://ABC-1")
+	var refs []string
+	if view.Issue.RecentComments != nil {
+		for _, comment := range view.Issue.RecentComments.Items {
+			refs = append(refs, comment.Ref)
+		}
+	}
+	if want := []string{"dispatch://ABC-1/comment/c-10", "dispatch://ABC-1/comment/c-3", "dispatch://ABC-1/comment/c-2"}; !slices.Equal(refs, want) {
+		t.Errorf("recent comments = %v, want %v (read %s)", refs, want, encoded)
 	}
 }
 

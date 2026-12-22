@@ -35,7 +35,7 @@ func registerReadHandlers(set *Set, cfg *Config) {
 	set.handlers["dispatch_read"] = handler{
 		function: Function{
 			Name:        "dispatch_read",
-			Description: "Read an issue, document, comment, ask, or message named by a dispatch:// reference. A read of an issue already includes its holder, sub-issues, pull requests, open asks, latest comments and the opening of its spec.",
+			Description: "Read an issue, document, comment, ask, or message named by a dispatch:// reference. A read of an issue already includes its holder, sub-issues, pull requests, open asks, recent comments (not those on asks) and the opening of its spec.",
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"ref":{"type":"string"}},"required":["ref"],"additionalProperties":false}`),
 		},
 		run: func(ctx context.Context, call *Call) Result { return dispatchRead(ctx, cfg, call) },

@@ -3,6 +3,7 @@ package dispatch
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/url"
 	"regexp"
 	"slices"
@@ -30,10 +31,16 @@ const (
 	specOpeningBytes = 1500
 	excerptBytes     = 300
 	titleBytes       = 100
-	latestComments   = 3
-	maxSubIssues     = 12
-	maxPullRequests  = 6
-	maxOpenAsks      = 3
+	// nameBytes bounds a name or a status: an assignee, a holder, an author.
+	nameBytes = 100
+	// recentComments are taken from the comment threads read: the threads
+	// with the latest activity, deleted entries counting, so threads whose
+	// newest entries are deleted take places on the page.
+	recentComments  = 3
+	commentThreads  = 10
+	maxSubIssues    = 12
+	maxPullRequests = 6
+	maxOpenAsks     = 3
 	// Fitting the cap cuts comments, asks and titles to textFloor first, then
 	// the spec's opening to specFloor, then drops list entries, and only then
 	// cuts any text to minTextBytes.
@@ -83,9 +90,10 @@ type commentEntry struct {
 	Body      string     `json:"body"`
 }
 
-// commentThreads is one page of GET /api/v1/issues/{key}/comments?order=activity:
-// the threads with the newest last activity first.
-type commentThreads struct {
+// commentPage is one page of GET /api/v1/issues/{key}/comments?order=activity:
+// the threads with the newest last activity first. A comment on an ask is in
+// no thread.
+type commentPage struct {
 	Threads []struct {
 		Comment commentEntry   `json:"comment"`
 		Replies []commentEntry `json:"replies"`
@@ -97,9 +105,10 @@ type specText struct {
 	Version  int    `json:"version"`
 }
 
-// readIssue reads the issue, its newest comment threads and its spec's text
-// at once, so that the read takes one Dispatch round trip, and digests them
-// within MaxIssueReadBytes. Only the issue's own read failing fails it.
+// readIssue reads the issue, its comment threads with the latest activity and
+// its spec's text at once, so that the read takes one Dispatch round trip, and
+// digests them within MaxIssueReadBytes. Only the issue's own read failing
+// fails it, or a digest that cannot be made to fit.
 func (c *Client) readIssue(ctx context.Context, ref *reference) (Item, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -108,7 +117,7 @@ func (c *Client) readIssue(ctx context.Context, ref *reference) (Item, error) {
 	var (
 		reads                         sync.WaitGroup
 		issue                         issueAnswer
-		threads                       commentThreads
+		threads                       commentPage
 		spec                          specText
 		issueErr, threadsErr, specErr error
 	)
@@ -120,7 +129,7 @@ func (c *Client) readIssue(ctx context.Context, ref *reference) (Item, error) {
 		}
 	})
 	reads.Go(func() {
-		params := url.Values{"order": {"activity"}, "limit": {strconv.Itoa(latestComments)}}
+		params := url.Values{"order": {"activity"}, "limit": {strconv.Itoa(commentThreads)}}
 		threadsErr = c.get(ctx, "comments", base+"/comments", params, &threads)
 	})
 	reads.Go(func() {
@@ -140,7 +149,7 @@ func (c *Client) readIssue(ctx context.Context, ref *reference) (Item, error) {
 	}
 
 	digest := &IssueDigest{
-		Assignee:     issue.Assignee,
+		Assignee:     bound(issue.Assignee, nameBytes),
 		Holder:       holder(&issue.Issue),
 		SubIssues:    subIssues(&issue),
 		PullRequests: pullRequests(&issue),
@@ -152,14 +161,23 @@ func (c *Client) readIssue(ctx context.Context, ref *reference) (Item, error) {
 		digest.Spec = &SpecOpening{Ref: "dispatch://" + key + "/spec", Version: spec.Version, Opening: excerpt(spec.Markdown, specOpeningBytes)}
 	}
 	if threadsErr != nil {
-		digest.Unread = append(digest.Unread, "comments")
+		digest.Unread = append(digest.Unread, "recent_comments")
 	} else {
-		digest.Comments = newestComments(key, &threads, issue.CommentCount)
+		digest.RecentComments = recent(key, &threads, issue.CommentCount)
 	}
-	item := Item{Kind: string(referenceIssue), Ref: ref.ref, Title: issue.Title, Status: issue.Status, Issue: digest}
-	fit(&item, MaxIssueReadBytes)
+	item := Item{
+		Kind: string(referenceIssue), Ref: ref.ref, Title: bound(issue.Title, excerptBytes),
+		Status: bound(issue.Status, nameBytes), Issue: digest,
+	}
+	if !fit(&item, MaxIssueReadBytes) {
+		return Item{}, errIssueTooLarge
+	}
 	return item, nil
 }
+
+// errIssueTooLarge is a read of an issue whose identifiers alone, which are
+// never cut, take more than MaxIssueReadBytes.
+var errIssueTooLarge = errors.New("dispatch: the read of the issue does not fit in 6 KiB")
 
 // holder is the issue's claim holder: a session's title with Dispatch's
 // judgment of it, or a person's email.
@@ -167,9 +185,9 @@ func holder(issue *Issue) string {
 	if issue.Claim == nil {
 		return ""
 	}
-	name := issue.Claim.Actor.Title()
+	name := bound(issue.Claim.Actor.Title(), nameBytes)
 	if issue.HolderState != "" {
-		name += " (" + issue.HolderState + ")"
+		name += " (" + bound(issue.HolderState, nameBytes) + ")"
 	}
 	return name
 }
@@ -187,7 +205,7 @@ func subIssues(issue *issueAnswer) *SubIssues {
 			if done {
 				list.Done++
 			}
-			list.Items = append(list.Items, SubIssue{Key: child.Key, Title: excerpt(child.Title, titleBytes), Status: child.Status})
+			list.Items = append(list.Items, SubIssue{Key: child.Key, Title: excerpt(child.Title, titleBytes), Status: bound(child.Status, nameBytes)})
 		}
 	}
 	if len(list.Items) > maxSubIssues {
@@ -202,7 +220,7 @@ func subIssues(issue *issueAnswer) *SubIssues {
 func pullRequests(issue *issueAnswer) *PullRequests {
 	var items []PullRequest
 	if pr := issue.PullRequest; pr != nil && pr.Repo != "" && pr.Number > 0 {
-		items = append(items, PullRequest{Ref: pr.Repo + "#" + strconv.Itoa(pr.Number), State: pr.State})
+		items = append(items, PullRequest{Ref: pr.Repo + "#" + strconv.Itoa(pr.Number), State: bound(pr.State, nameBytes)})
 	}
 	for _, link := range issue.ExternalLinks {
 		match := githubPull.FindStringSubmatch(link.URL)
@@ -233,20 +251,20 @@ func openAsks(key string, issue *issueAnswer) *OpenAsks {
 	list := &OpenAsks{Items: make([]OpenAsk, 0, shown), More: len(issue.OpenAsks) - shown}
 	for _, ask := range issue.OpenAsks[:shown] {
 		list.Items = append(list.Items, OpenAsk{
-			Ref: "dispatch://" + key + "/ask/" + ask.ID, WaitingOn: ask.WaitingOnPerson,
+			Ref: "dispatch://" + key + "/ask/" + ask.ID, WaitingOn: bound(ask.WaitingOnPerson, nameBytes),
 			Asked: date(ask.CreatedAt), Question: excerpt(ask.Question, excerptBytes),
 		})
 	}
 	return list
 }
 
-// newestComments is the newest comments of the threads read, newest first;
-// a deleted comment is none. total is the issue's comment count.
-func newestComments(key string, threads *commentThreads, total int) *LatestComments {
+// recent is the newest comments of the threads read that are not deleted,
+// newest first. total is the issue's comment count.
+func recent(key string, page *commentPage, total int) *RecentComments {
 	var entries []commentEntry
-	for i := range threads.Threads {
-		entries = append(entries, threads.Threads[i].Comment)
-		entries = append(entries, threads.Threads[i].Replies...)
+	for i := range page.Threads {
+		entries = append(entries, page.Threads[i].Comment)
+		entries = append(entries, page.Threads[i].Replies...)
 	}
 	entries = slices.DeleteFunc(entries, func(entry commentEntry) bool {
 		return entry.DeletedAt != nil || strings.TrimSpace(entry.Body) == ""
@@ -255,12 +273,12 @@ func newestComments(key string, threads *commentThreads, total int) *LatestComme
 		return nil
 	}
 	slices.SortStableFunc(entries, func(a, b commentEntry) int { return b.CreatedAt.Compare(a.CreatedAt) })
-	entries = entries[:min(len(entries), latestComments)]
-	list := &LatestComments{Items: make([]Comment, 0, len(entries)), More: max(total-len(entries), 0)}
+	entries = entries[:min(len(entries), recentComments)]
+	list := &RecentComments{Items: make([]Comment, 0, len(entries)), More: max(total-len(entries), 0)}
 	for i := range entries {
 		entry := &entries[i]
 		list.Items = append(list.Items, Comment{
-			Ref: "dispatch://" + key + "/comment/" + entry.ID, Author: entry.Author.Title(),
+			Ref: "dispatch://" + key + "/comment/" + entry.ID, Author: bound(entry.Author.Title(), nameBytes),
 			At: date(entry.CreatedAt), Excerpt: excerpt(entry.Body, excerptBytes),
 		})
 	}
@@ -277,7 +295,11 @@ func date(at time.Time) string {
 // excerpt is markdown as plain words, each link as its words, no bold marks,
 // and each run of white space as one space, cut to limit bytes.
 func excerpt(markdown string, limit int) string {
-	text := strings.Join(strings.Fields(boldMarks.Replace(markdownLink.ReplaceAllString(markdown, "$1"))), " ")
+	return bound(strings.Join(strings.Fields(boldMarks.Replace(markdownLink.ReplaceAllString(markdown, "$1"))), " "), limit)
+}
+
+// bound is text, cut to limit bytes when it is longer.
+func bound(text string, limit int) string {
 	if len(text) <= limit {
 		return text
 	}
@@ -301,15 +323,20 @@ func cut(text string, limit int) string {
 
 // fit shortens the item until its JSON is at most limit bytes: comments, asks
 // and sub-issue titles to textFloor, longest first; then the spec's opening to
-// specFloor; then lists, dropping their last entries; then any text, the
-// title included, to minTextBytes. A cut text ends with the cut marker and a
-// dropped entry counts in its list's More, so no part shrinks without a mark.
-func fit(item *Item, limit int) {
+// specFloor; then lists, dropping their last entries; then every other text
+// (title, status, assignee, holder and spec opening) to minTextBytes. A cut
+// text ends with the cut marker and a dropped entry counts in its list's More,
+// so no part shrinks without a mark. It reports whether the item fits: only
+// identifiers, which are never cut, can keep it over.
+func fit(item *Item, limit int) bool {
 	digest := item.Issue
 	for {
 		encoded, err := json.Marshal(item)
-		if err != nil || len(encoded) <= limit {
-			return
+		if err != nil {
+			return false
+		}
+		if len(encoded) <= limit {
+			return true
 		}
 		over := len(encoded) - limit
 		switch {
@@ -318,7 +345,7 @@ func fit(item *Item, limit int) {
 		case dropLast(digest):
 		case shorten(longestText(item, true), minTextBytes, over):
 		default:
-			return
+			return false
 		}
 	}
 }
@@ -334,48 +361,57 @@ func shorten(text *string, floor, over int) bool {
 	return true
 }
 
-// longestText is the longest comment, ask question or sub-issue title, or,
-// with all, of those, the spec's opening and the title.
+// longestText is the longest text of a list entry: a comment's excerpt or
+// author, an ask's question or whom it waits on, a sub-issue's title or
+// status, a pull request's state. With all, it is also the item's title,
+// status, assignee, holder and spec opening.
 func longestText(item *Item, all bool) *string {
 	none := ""
 	longest := &none
-	consider := func(text *string) {
-		if len(*text) > len(*longest) {
-			longest = text
+	consider := func(texts ...*string) {
+		for _, text := range texts {
+			if len(*text) > len(*longest) {
+				longest = text
+			}
 		}
 	}
 	digest := item.Issue
 	if all {
-		consider(&item.Title)
+		consider(&item.Title, &item.Status, &digest.Assignee, &digest.Holder)
 		if digest.Spec != nil {
 			consider(&digest.Spec.Opening)
 		}
 	}
 	if digest.SubIssues != nil {
 		for i := range digest.SubIssues.Items {
-			consider(&digest.SubIssues.Items[i].Title)
+			consider(&digest.SubIssues.Items[i].Title, &digest.SubIssues.Items[i].Status)
+		}
+	}
+	if digest.PullRequests != nil {
+		for i := range digest.PullRequests.Items {
+			consider(&digest.PullRequests.Items[i].State)
 		}
 	}
 	if digest.OpenAsks != nil {
 		for i := range digest.OpenAsks.Items {
-			consider(&digest.OpenAsks.Items[i].Question)
+			consider(&digest.OpenAsks.Items[i].Question, &digest.OpenAsks.Items[i].WaitingOn)
 		}
 	}
-	if digest.Comments != nil {
-		for i := range digest.Comments.Items {
-			consider(&digest.Comments.Items[i].Excerpt)
+	if digest.RecentComments != nil {
+		for i := range digest.RecentComments.Items {
+			consider(&digest.RecentComments.Items[i].Excerpt, &digest.RecentComments.Items[i].Author)
 		}
 	}
 	return longest
 }
 
 // dropLast drops the last entry of the first list that has one, in the order
-// sub-issues, pull requests, open asks, comments, and counts it in More.
+// sub-issues, pull requests, open asks, recent comments, and counts it in More.
 func dropLast(digest *IssueDigest) bool {
 	return (digest.SubIssues != nil && dropOne(&digest.SubIssues.Items, &digest.SubIssues.More)) ||
 		(digest.PullRequests != nil && dropOne(&digest.PullRequests.Items, &digest.PullRequests.More)) ||
 		(digest.OpenAsks != nil && dropOne(&digest.OpenAsks.Items, &digest.OpenAsks.More)) ||
-		(digest.Comments != nil && dropOne(&digest.Comments.Items, &digest.Comments.More))
+		(digest.RecentComments != nil && dropOne(&digest.RecentComments.Items, &digest.RecentComments.More))
 }
 
 func dropOne[T any](items *[]T, more *int) bool {

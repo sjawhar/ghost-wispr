@@ -17,14 +17,14 @@ type Item struct {
 // the cut marker or counts what it leaves out in More, and Unread names each
 // part Dispatch did not answer, so that a missing part never reads as none.
 type IssueDigest struct {
-	Assignee     string          `json:"assignee,omitempty"`
-	Holder       string          `json:"holder,omitempty"`
-	Spec         *SpecOpening    `json:"spec,omitempty"`
-	SubIssues    *SubIssues      `json:"sub_issues,omitempty"`
-	PullRequests *PullRequests   `json:"pull_requests,omitempty"`
-	OpenAsks     *OpenAsks       `json:"open_asks,omitempty"`
-	Comments     *LatestComments `json:"comments,omitempty"`
-	Unread       []string        `json:"unread,omitempty"`
+	Assignee       string          `json:"assignee,omitempty"`
+	Holder         string          `json:"holder,omitempty"`
+	Spec           *SpecOpening    `json:"spec,omitempty"`
+	SubIssues      *SubIssues      `json:"sub_issues,omitempty"`
+	PullRequests   *PullRequests   `json:"pull_requests,omitempty"`
+	OpenAsks       *OpenAsks       `json:"open_asks,omitempty"`
+	RecentComments *RecentComments `json:"recent_comments,omitempty"`
+	Unread         []string        `json:"unread,omitempty"`
 }
 
 // SpecOpening is the start of an issue's spec, at Version.
@@ -77,9 +77,12 @@ type OpenAsk struct {
 	Question  string `json:"question"`
 }
 
-// LatestComments lists an issue's newest comments, newest first; More counts
-// the older ones.
-type LatestComments struct {
+// RecentComments lists recent comments of an issue, newest first: the
+// newest that are not deleted among the comment threads with the latest
+// activity. A comment on an ask is not one of them; the open asks are listed
+// beside them. More counts the issue's other comments, as Dispatch's comment
+// count gives them.
+type RecentComments struct {
 	Items []Comment `json:"items"`
 	More  int       `json:"more,omitempty"`
 }
