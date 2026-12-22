@@ -179,10 +179,11 @@ func (f *fakeAuthNATS) dials() int {
 
 // fakeCredential is a session's broker credential (NATSCredential) whose
 // answers a test sets: Fresh answers token, and next once renewal has passed;
-// Held answers the token held the same way, and nothing with no token; a
-// proof is "proof:<token>:<nonce>", so a test reads which token and which
-// connection it was signed for; Drop of the token held moves to replacement,
-// or to no token.
+// Held answers the token held the same way, and nothing with no token, and
+// counts its reads, one at each of a keeper's wakes; a proof is
+// "proof:<token>:<nonce>", so a test reads which token and which connection
+// it was signed for; Drop of the token held moves to replacement, or to no
+// token.
 type fakeCredential struct {
 	mu          sync.Mutex
 	token       string
@@ -192,6 +193,7 @@ type fakeCredential struct {
 	replacement string
 	err         error
 	fresh       int
+	held        int
 	dropped     []string
 }
 
@@ -222,6 +224,7 @@ func (c *fakeCredential) RenewalAt() time.Time {
 func (c *fakeCredential) Held(context.Context) (string, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.held++
 	if c.token == "" {
 		return "", false
 	}
@@ -251,6 +254,13 @@ func (c *fakeCredential) state() (fresh int, dropped []string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.fresh, append([]string(nil), c.dropped...)
+}
+
+// heldReads is how many times Held was read.
+func (c *fakeCredential) heldReads() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.held
 }
 
 // set changes the credential under its lock.
@@ -558,6 +568,100 @@ func TestTheSessionMovesToATokenRenewedElsewhere(t *testing.T) {
 	})
 	if _, admitted := server.seen(); admitted[0].Token != "tok-1" || admitted[1].Token != "tok-2" || admitted[1].Sig != proofSig("tok-2", admitted[1].Nonce) {
 		t.Fatalf("admitted %+v, want tok-1 then tok-2 with its proof", admitted)
+	}
+}
+
+// fakeKeptConn is a session's NATS connection as its keeper holds it
+// (keptConn): it reads connected as a test sets it, runs reading, when set,
+// as the keeper reads its state, and counts the reconnects forced.
+type fakeKeptConn struct {
+	mu        sync.Mutex
+	connected bool
+	reading   func()
+	forced    int
+}
+
+func (f *fakeKeptConn) IsConnected() bool {
+	f.mu.Lock()
+	connected, reading := f.connected, f.reading
+	f.mu.Unlock()
+	if reading != nil {
+		reading()
+	}
+	return connected
+}
+
+func (f *fakeKeptConn) ForceReconnect() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.forced++
+	return nil
+}
+
+func (f *fakeKeptConn) reconnectsForced() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.forced
+}
+
+// TestTheKeeperLeavesARedialToItsDial fails if the session's keeper, once the
+// credential holds a token the connection has not presented, forces a
+// reconnect of a connection that is not connected: nats.go is redialling it
+// with a dial that takes the token held, and a reconnect forced there ends the
+// connection that redial opens as soon as the hub admits it, and dials again.
+// It fails too if the keeper reads the token presented before the
+// connection's state: nats.go holds the connection through a redial's dial
+// and CONNECT, so a redial admitted while the keeper waits to read that state
+// would be reconnected again. A connection the hub admitted on the old token
+// is the control: the keeper moves it.
+func TestTheKeeperLeavesARedialToItsDial(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		conn       func(credential *natsCredential) *fakeKeptConn
+		wantForced bool
+	}{
+		{"a connection being redialled", func(*natsCredential) *fakeKeptConn {
+			return &fakeKeptConn{}
+		}, false},
+		{"a redial admitted as the keeper reads the connection", func(credential *natsCredential) *fakeKeptConn {
+			return &fakeKeptConn{connected: true, reading: func() {
+				// The redial's CONNECT signs for the token its dial took. A
+				// sign that failed would leave tok-1 presented, and the
+				// keeper would move the connection: the test fails.
+				credential.mu.Lock()
+				credential.pending = "tok-2"
+				credential.mu.Unlock()
+				_, _ = credential.sign([]byte("nonce-2"))
+			}}
+		}, false},
+		{"control: a connection admitted on the old token", func(*natsCredential) *fakeKeptConn {
+			return &fakeKeptConn{connected: true}
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := &fakeCredential{token: "tok-2", expiry: time.Now().Add(time.Hour)}
+			credential := newNATSCredential(source, nil, testCredentialRetry)
+			credential.presented = "tok-1"
+			conn := tc.conn(credential)
+			stop, kept := make(chan struct{}), make(chan struct{})
+			go func() {
+				defer close(kept)
+				credential.keep(context.Background(), stop, conn)
+			}()
+			t.Cleanup(func() {
+				close(stop)
+				<-kept
+			})
+			if tc.wantForced {
+				waitUntil(t, "a reconnect forced", func() bool { return conn.reconnectsForced() > 0 })
+				return
+			}
+			// Each wake reads the token held after the wake before it decided.
+			waitUntil(t, "three of the keeper's wakes", func() bool { return source.heldReads() >= 3 })
+			if n := conn.reconnectsForced(); n != 0 {
+				t.Fatalf("the keeper forced %d reconnects, want none", n)
+			}
+		})
 	}
 }
 
