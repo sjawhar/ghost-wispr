@@ -7,13 +7,16 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
-// fakeDispatch serves one handler per path and records the requests.
+// fakeDispatch serves one handler per path and records the requests. An
+// issue read sends its requests at once, so the record is locked.
 type fakeDispatch struct {
 	t        *testing.T
+	mu       sync.Mutex
 	routes   map[string]func(w http.ResponseWriter, r *http.Request)
 	requests []*http.Request
 }
@@ -22,8 +25,10 @@ func newFakeDispatch(t *testing.T) (*fakeDispatch, *Client) {
 	t.Helper()
 	fake := &fakeDispatch{t: t, routes: map[string]func(http.ResponseWriter, *http.Request){}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fake.mu.Lock()
 		fake.requests = append(fake.requests, r)
 		handler, ok := fake.routes[r.URL.EscapedPath()]
+		fake.mu.Unlock()
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = w.Write([]byte(`{"code":"NOT_FOUND","error":"not found"}`))
@@ -48,10 +53,25 @@ func (f *fakeDispatch) answer(path, body string) {
 
 func (f *fakeDispatch) last() *http.Request {
 	f.t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if len(f.requests) == 0 {
 		f.t.Fatal("no request reached the fake Dispatch")
 	}
 	return f.requests[len(f.requests)-1]
+}
+
+// requestsTo is each request to path, in arrival order.
+func (f *fakeDispatch) requestsTo(path string) []*http.Request {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var requests []*http.Request
+	for _, request := range f.requests {
+		if request.URL.EscapedPath() == path {
+			requests = append(requests, request)
+		}
+	}
+	return requests
 }
 
 func TestNewClientRefusesNoURLOrNoToken(t *testing.T) {

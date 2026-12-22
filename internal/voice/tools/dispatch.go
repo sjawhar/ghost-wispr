@@ -11,6 +11,15 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 )
 
+// searchHits is how many hits dispatch_search gives. searchPage is the most
+// Dispatch gives a search: an issue's documents, comments and asks are hits of
+// their own, so ten issues take more than ten hits, and a page of 50 takes no
+// longer than one of 10 (1.4 s either way, measured on 2026-12-21).
+const (
+	searchHits = 10
+	searchPage = 50
+)
+
 func registerReadHandlers(set *Set, cfg *Config) {
 	if cfg.Records == nil {
 		return
@@ -18,7 +27,7 @@ func registerReadHandlers(set *Set, cfg *Config) {
 	set.handlers["dispatch_search"] = handler{
 		function: Function{
 			Name:        "dispatch_search",
-			Description: "Search Dispatch work and return up to ten matching items.",
+			Description: "Search Dispatch work and return up to ten matching items. Each issue comes once, with the snippet that matched it best.",
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}`),
 		},
 		run: func(ctx context.Context, call *Call) Result { return dispatchSearch(ctx, cfg, call) },
@@ -26,7 +35,7 @@ func registerReadHandlers(set *Set, cfg *Config) {
 	set.handlers["dispatch_read"] = handler{
 		function: Function{
 			Name:        "dispatch_read",
-			Description: "Read an issue, document, comment, ask, or message named by a dispatch:// reference.",
+			Description: "Read an issue, document, comment, ask, or message named by a dispatch:// reference. A read of an issue already includes its holder, sub-issues, pull requests, open asks, recent comments (not those on asks) and the opening of its spec.",
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"ref":{"type":"string"}},"required":["ref"],"additionalProperties":false}`),
 		},
 		run: func(ctx context.Context, call *Call) Result { return dispatchRead(ctx, cfg, call) },
@@ -63,31 +72,69 @@ func dispatchSearch(ctx context.Context, cfg *Config, call *Call) Result {
 	if cfg.Records == nil {
 		return errorResult(errors.New("dispatch reader is unavailable"))
 	}
-	hits, err := cfg.Records.Search(ctx, args.Query, 10)
+	hits, err := cfg.Records.Search(ctx, args.Query, searchPage)
 	if err != nil {
 		return resultFromError("the Dispatch search", err)
 	}
-	if len(hits) > 10 {
-		hits = hits[:10]
+	return jsonResult(struct {
+		Hits []searchResult `json:"hits"`
+	}{Hits: oneHitPerIssue(hits, searchHits)})
+}
+
+// searchResult is one hit dispatch_search gives. SnippetRef names the item of
+// an issue that Snippet comes from, when that is not the issue itself.
+type searchResult struct {
+	Kind       string `json:"kind"`
+	IssueKey   string `json:"issue_key"`
+	Title      string `json:"title"`
+	Status     string `json:"status"`
+	Snippet    string `json:"snippet"`
+	Ref        string `json:"ref"`
+	SnippetRef string `json:"snippet_ref,omitempty"`
+}
+
+// oneHitPerIssue gives up to limit results, best first: one for each issue,
+// which keeps the snippet of the issue's best hit (its issue, a document, a
+// comment, an ask or a message), and each hit that belongs to no issue, such
+// as a project document, as it is.
+func oneHitPerIssue(hits []dispatch.SearchHit, limit int) []searchResult {
+	results := make([]searchResult, 0, min(len(hits), limit))
+	type best struct {
+		result int
+		score  float64
 	}
-	type resultHit struct {
-		Kind     string `json:"kind"`
-		IssueKey string `json:"issue_key"`
-		Title    string `json:"title"`
-		Status   string `json:"status"`
-		Snippet  string `json:"snippet"`
-		Ref      string `json:"ref"`
-	}
-	out := struct {
-		Hits []resultHit `json:"hits"`
-	}{Hits: make([]resultHit, 0, len(hits))}
-	for _, hit := range hits {
-		out.Hits = append(out.Hits, resultHit{
-			Kind: hit.Kind, IssueKey: hit.IssueKey, Title: hit.Title, Status: hit.Status,
-			Snippet: hit.Snippet, Ref: canonicalSearchReference(hit.Href, hit.Kind),
+	issues := map[string]best{}
+	for i := range hits {
+		hit := &hits[i]
+		ref := canonicalSearchReference(hit.Href, hit.Kind)
+		if hit.IssueKey == "" {
+			if len(results) < limit {
+				results = append(results, searchResult{Kind: hit.Kind, Title: hit.Title, Status: hit.Status, Snippet: hit.Snippet, Ref: ref})
+			}
+			continue
+		}
+		issueRef := "dispatch://" + strings.ToUpper(hit.IssueKey)
+		snippetRef := ""
+		if ref != issueRef {
+			snippetRef = ref
+		}
+		if seen, ok := issues[issueRef]; ok {
+			if hit.Snippet != "" && (hit.Score > seen.score || results[seen.result].Snippet == "") {
+				results[seen.result].Snippet, results[seen.result].SnippetRef = hit.Snippet, snippetRef
+				issues[issueRef] = best{seen.result, hit.Score}
+			}
+			continue
+		}
+		if len(results) == limit {
+			continue
+		}
+		issues[issueRef] = best{len(results), hit.Score}
+		results = append(results, searchResult{
+			Kind: "issue", IssueKey: hit.IssueKey, Title: hit.Title, Status: hit.Status,
+			Snippet: hit.Snippet, Ref: issueRef, SnippetRef: snippetRef,
 		})
 	}
-	return jsonResult(out)
+	return results
 }
 
 func dispatchRead(ctx context.Context, cfg *Config, call *Call) Result {
