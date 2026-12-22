@@ -100,9 +100,10 @@ func (e *envoyPublishing) set(pub *envoy.Publisher) {
 	e.manager.SetEventPublisher(pub)
 }
 
-// sweep sends what Envoy has not received: lifecycle events and completed
-// summaries, from before an outage. It runs as work the stop cuts off and
-// waits for (session.Manager.Run), since it writes each delivery's status.
+// sweep sends what Envoy has not received: lifecycle events, completed
+// summaries and meetings' notes versions, from before an outage. It runs as
+// work the stop cuts off and waits for (session.Manager.Run), since it writes
+// each delivery's status.
 func (e *envoyPublishing) sweep(ctx context.Context) {
 	if pub := e.current.Load(); pub != nil {
 		_ = e.manager.Run(ctx, func(ctx context.Context) error {
@@ -115,6 +116,9 @@ func (e *envoyPublishing) sweep(ctx context.Context) {
 func (e *envoyPublishing) sweepWith(ctx context.Context, pub *envoy.Publisher) {
 	if err := pub.PublishPendingLifecycleEvents(ctx); err != nil {
 		log.Printf("envoy lifecycle sweep error: %v", err)
+	}
+	if err := pub.PublishPendingMeetingNotes(ctx); err != nil {
+		log.Printf("envoy meeting sweep error: %v", err)
 	}
 	ids, err := e.store.GetSessionsNeedingEnvoyPublish()
 	if err != nil {

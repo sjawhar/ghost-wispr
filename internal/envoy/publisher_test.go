@@ -3,6 +3,7 @@ package envoy
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -60,6 +61,24 @@ func (*storeStub) PendingEnvoyLifecycleEvents() ([]storage.EnvoyLifecycleEvent, 
 
 func (*storeStub) MarkEnvoyLifecycleEventDelivered(string, string) error { return nil }
 
+// The stub holds no meeting: each of its sessions is in none, as the store
+// answers for such a session.
+func (*storeStub) Meeting(context.Context, string) (storage.Meeting, error) {
+	return storage.Meeting{}, sql.ErrNoRows
+}
+
+func (*storeStub) MeetingForSession(context.Context, string) (storage.Meeting, error) {
+	return storage.Meeting{}, sql.ErrNoRows
+}
+
+func (*storeStub) MeetingsOwingAnnouncement(context.Context) ([]storage.Meeting, error) {
+	return nil, nil
+}
+
+func (*storeStub) SetMeetingEnvoyStatus(context.Context, string, int, string) (bool, error) {
+	return false, nil
+}
+
 func completedSession(version int) *storeStub {
 	endedAt := time.Date(2026, 11, 10, 12, 30, 45, 0, time.UTC)
 	return &storeStub{sessions: map[string]storage.Session{
@@ -86,12 +105,14 @@ var mintedPublishKey = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-
 // topic or one outside notifications., has no message, names a source the
 // listener does not take, or names both a dedupe_key and an idempotency_key,
 // and 415 one that is not sent as JSON. It answers each accepted publish with
-// the next of statuses (200 once they run out) and records it.
+// the next of statuses (200 once they run out) and records it; a hook set by
+// onPublish runs before the answer.
 type hubListener struct {
 	*httptest.Server
 	mu        sync.Mutex
 	statuses  []int
 	published []map[string]any
+	hook      func(n int)
 }
 
 var listenerSources = map[string]bool{"agent": true, "human": true, "envoy": true, "github": true, "slack": true, "whatsapp": true, "ghostwispr": true, "dispatch": true}
@@ -139,7 +160,11 @@ func newHubListener(t *testing.T, statuses ...int) *hubListener {
 			status = l.statuses[n]
 		}
 		count := len(l.published)
+		hook := l.hook
 		l.mu.Unlock()
+		if hook != nil {
+			hook(count)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
 		if status == http.StatusOK {
@@ -157,6 +182,15 @@ func (l *hubListener) requests() []map[string]any {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return append([]map[string]any(nil), l.published...)
+}
+
+// onPublish runs hook with the number of each publish the listener accepts,
+// from 1, before it answers, so a test can change the store while a publish
+// is on its way.
+func (l *hubListener) onPublish(hook func(n int)) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.hook = hook
 }
 
 // payloadOf decodes a publish's payload, the JSON object of strings that

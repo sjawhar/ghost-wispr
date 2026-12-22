@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/config"
+	"github.com/sjawhar/ghost-wispr/internal/envoy"
+	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
 var discardLogger = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -178,6 +180,51 @@ func TestASweepDuringAPublishSendsTheEventOnce(t *testing.T) {
 	}
 	if got := hub.stored(); got != 1 {
 		t.Fatalf("hub stored %d events, want 1", got)
+	}
+}
+
+// TestTheEnvoySweepAnnouncesMeetingNotes fails if the sweep, which sends
+// what Envoy has not had every 5 minutes and at each settings change, leaves
+// a meeting's notes version unannounced: a version whose own publish a stop
+// or an outage cut off would then never reach Envoy.
+func TestTheEnvoySweepAnnouncesMeetingNotes(t *testing.T) {
+	runParallel(t)
+	hub := newEnvoyHub(t)
+	publishing, _ := testEnvoyPublishing(t)
+	store := publishing.store
+	ctx := t.Context()
+	start := time.Date(2026, 11, 10, 11, 45, 0, 0, time.UTC)
+	m, err := store.OpenMeeting(ctx, start, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateSession("session-1", start); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EndSession("session-1", start.Add(10*time.Minute), "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CloseMeeting(ctx, m.ID, start.Add(20*time.Minute), storage.MeetingEndSilence); err != nil {
+		t.Fatal(err)
+	}
+	generation, err := store.StartMeetingNotes(ctx, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StoreMeetingNotes(ctx, m.ID, generation, "", &storage.Notes{}); err != nil {
+		t.Fatal(err)
+	}
+	pub, err := envoy.NewPublisher(hub.URL, store, envoy.WithLogger(discardLogger))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	publishing.sweepWith(ctx, pub)
+	if got := hub.stored(); got != 1 {
+		t.Fatalf("hub stored %d events after the sweep, want the meeting's notes version", got)
+	}
+	if m, err = store.Meeting(ctx, m.ID); err != nil || m.EnvoyPublishStatus != storage.EnvoyPublishPublished {
+		t.Fatalf("the meeting's announcement after the sweep = %q, %v; want %q", m.EnvoyPublishStatus, err, storage.EnvoyPublishPublished)
 	}
 }
 
