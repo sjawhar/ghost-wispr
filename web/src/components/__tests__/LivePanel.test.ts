@@ -38,6 +38,44 @@ describe('LivePanel', () => {
     expect(screen.getByText('Ship it')).toBeTruthy()
   })
 
+  // A segment that carries its speaker's name shows the name, marked when it is
+  // only a proposal; one with neither a name nor a number shows Unknown
+  // speaker. It fails if the panel shows the number instead of the name, a
+  // proposed name as if confirmed, or "Speaker -1".
+  it('names each segment by its speaker name first', () => {
+    const segment = {
+      type: 'live_transcript' as const,
+      version: 1,
+      timestamp: new Date().toISOString(),
+      session_id: 's1',
+      start_time: 0,
+      end_time: 1,
+    }
+    render(LivePanel, {
+      segments: [
+        { ...segment, speaker: 3, speaker_name: 'Sami', text: 'Confirmed words' },
+        {
+          ...segment,
+          speaker: -1,
+          speaker_name: 'Aditya',
+          speaker_name_proposed: true,
+          text: 'Proposed words',
+        },
+        { ...segment, speaker: -1, text: 'Unnamed words' },
+      ],
+      connected: true,
+      activeSessionStartedAt: Date.now(),
+      interimText: '',
+      interimSpeaker: -1,
+    })
+
+    expect(screen.getByText('Sami')).toBeTruthy()
+    expect(screen.getByText('Aditya (proposed)')).toBeTruthy()
+    expect(screen.getByText('Unknown speaker')).toBeTruthy()
+    expect(screen.queryByText('Speaker 3')).toBeNull()
+    expect(screen.queryByText('Speaker -1')).toBeNull()
+  })
+
   it('shows interim text when provided', () => {
     render(LivePanel, {
       segments: [],

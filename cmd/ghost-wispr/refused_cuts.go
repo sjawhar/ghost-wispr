@@ -69,7 +69,8 @@ func (r *refusedCuts) present(cut storage.RefusedCut) bool {
 	if err != nil {
 		return true
 	}
-	for _, word := range words {
+	for i := range words {
+		word := &words[i]
 		if filepath.Base(word.RecordingPath) == cut.Recording && word.End > cut.Start && word.Start < cut.End {
 			return true
 		}

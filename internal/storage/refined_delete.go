@@ -80,6 +80,7 @@ func (s *SQLiteStore) deleteUntimedSegmentText(sessionID string, segmentID int64
 		return err
 	}
 	transcript := canonicalTranscript(remaining)
+	canonical := segmentTranscript(remaining)
 	source := TranscriptSourceStreaming
 	if session.RefinementStatus == RefinementCompleted {
 		source = TranscriptSourceRefined
@@ -96,7 +97,7 @@ func (s *SQLiteStore) deleteUntimedSegmentText(sessionID string, segmentID int64
 			sync_status = CASE WHEN sync_state IN (?, ?) THEN sync_status ELSE ? END,
 			sync_state = CASE WHEN sync_state IN (?, ?) THEN sync_state ELSE ? END
 		WHERE id = ? AND refined_revision = ? AND status != ?`,
-		transcript, transcript, source, RefinementRunning, RefinementFailed,
+		transcript, canonical, source, RefinementRunning, RefinementFailed,
 		SummaryPending, nextRevision, EnvoyPublishPending,
 		SyncStateSyncing, SyncStateRemoteDeleted, SyncPending,
 		SyncStateSyncing, SyncStateRemoteDeleted, SyncStatePending,
@@ -216,6 +217,10 @@ func (s *SQLiteStore) deleteRefinedSegment(sessionID string, segmentID int64, re
 	if err != nil {
 		return err
 	}
+	canonical := transcript
+	if namedLines(remaining) {
+		canonical = speakerTranscript(remaining)
+	}
 	if _, err := tx.Exec(`UPDATE sessions
 		SET title = '', summary = '', summary_model = '', speaker_names = '{}',
 			refined_transcript = ?, refinement_status = ?, canonical_transcript = ?, transcript_source = ?,
@@ -227,7 +232,7 @@ func (s *SQLiteStore) deleteRefinedSegment(sessionID string, segmentID int64, re
 			sync_status = CASE WHEN sync_state IN (?, ?) THEN sync_status ELSE ? END,
 			sync_state = CASE WHEN sync_state IN (?, ?) THEN sync_state ELSE ? END
 		WHERE id = ? AND refined_revision = ?`,
-		transcript, RefinementCompleted, transcript, TranscriptSourceRefined,
+		transcript, RefinementCompleted, canonical, TranscriptSourceRefined,
 		SummaryPending, nextRevision, EnvoyPublishPending,
 		SyncStateSyncing, SyncStateRemoteDeleted, SyncPending,
 		SyncStateSyncing, SyncStateRemoteDeleted, SyncStatePending,
@@ -329,15 +334,14 @@ func replaceRefinedSegments(tx *sql.Tx, sessionID string, revision int, startedA
 	if _, err := tx.Exec(`DELETE FROM segments WHERE session_id = ? AND untimed = 0`, sessionID); err != nil {
 		return fmt.Errorf("clear refined segments: %w", err)
 	}
-	for _, segment := range BuildRefinedSegments(words) {
+	segments := BuildRefinedSegments(words)
+	for i := range segments {
+		segment := &segments[i]
 		timestamp := segment.Timestamp
 		if timestamp.IsZero() {
 			timestamp = startedAt.Add(time.Duration(segment.Start * float64(time.Second)))
 		}
-		if _, err := tx.Exec(`INSERT INTO segments(session_id, speaker, text, start_time, end_time, timestamp, transcript_revision, recording_path, recording_sha256, recording_ordinal, first_word_ordinal, last_word_ordinal)
-			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			sessionID, segment.Speaker, segment.Text, segment.Start, segment.End, timestamp.UTC().Format(time.RFC3339Nano), revision,
-			segment.RecordingPath, segment.RecordingSHA256, segment.RecordingOrdinal, segment.FirstWordOrdinal, segment.LastWordOrdinal); err != nil {
+		if err := insertRefinedSegment(tx, sessionID, revision, timestamp, segment); err != nil {
 			return fmt.Errorf("store rebuilt refined segment: %w", err)
 		}
 	}

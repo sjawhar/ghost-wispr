@@ -35,7 +35,8 @@ const deletionAudioPad = 0.45
 func refinedSpliceBoundsWithPad(words []storage.RefinedWord, selected *transcribe.Segment, pad float64) (float64, float64) {
 	const margin = 0.25
 	start, end := selected.StartTime-margin, selected.EndTime+margin
-	for _, word := range words {
+	for i := range words {
+		word := &words[i]
 		if word.RecordingPath != selected.RecordingPath || word.RecordingSHA256 != selected.RecordingSHA256 {
 			continue
 		}
@@ -154,7 +155,8 @@ func (d *segmentDeleteRunner) transcribeCutHearingTheCut(ctx context.Context, mo
 // not count.
 func cutWords(words []storage.RefinedWord, selected *transcribe.Segment, start, end, window float64) (segment, near map[string]int) {
 	segment, near = map[string]int{}, map[string]int{}
-	for _, word := range words {
+	for i := range words {
+		word := &words[i]
 		if word.RecordingPath != selected.RecordingPath || word.RecordingSHA256 != selected.RecordingSHA256 {
 			continue
 		}
@@ -199,7 +201,8 @@ func hearsTheCut(words []storage.RefinedWord, selected *transcribe.Segment, star
 		return false
 	}
 	audible := false
-	for _, word := range words {
+	for i := range words {
+		word := &words[i]
 		if word.RecordingPath != selected.RecordingPath || word.RecordingSHA256 != selected.RecordingSHA256 || spokenWord(word.Text) == "" ||
 			(word.Start >= selected.StartTime && word.End <= selected.EndTime) {
 			continue

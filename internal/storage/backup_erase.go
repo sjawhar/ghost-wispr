@@ -396,8 +396,10 @@ func scrubBackupSessions(backup *sql.DB, sessionIDs []string) error {
 // sessionIDs from the backup's remaining segments of that session, in the
 // order getSegments reads them (by id), when its segments table has the
 // session and text columns that needs (segmentColumns), and clears it when
-// it does not.
+// it does not. Segments that carry their speakers' names keep them, as
+// segmentTranscript writes them, when the table has the name columns.
 func rebuildBackupCanonical(tx *sql.Tx, segmentColumns map[string]bool, sessionIDs []string) error {
+	named := segmentColumns["speaker"] && segmentColumns["speaker_name"] && segmentColumns["speaker_name_proposed"]
 	for _, id := range sessionIDs {
 		canonical := ""
 		if segmentColumns["session_id"] && segmentColumns["text"] {
@@ -405,14 +407,18 @@ func rebuildBackupCanonical(tx *sql.Tx, segmentColumns map[string]bool, sessionI
 			if segmentColumns["id"] {
 				order = "id"
 			}
-			rows, err := tx.Query(`SELECT text FROM segments WHERE session_id = ? ORDER BY `+order, id)
+			columns := "text, -1, '', 0"
+			if named {
+				columns = "text, speaker, speaker_name, speaker_name_proposed"
+			}
+			rows, err := tx.Query(`SELECT `+columns+` FROM segments WHERE session_id = ? ORDER BY `+order, id)
 			if err != nil {
 				return fmt.Errorf("read backup segments of session %s: %w", id, err)
 			}
 			var remaining []StoredSegment
 			for rows.Next() {
 				var segment StoredSegment
-				if err := rows.Scan(&segment.Text); err != nil {
+				if err := rows.Scan(&segment.Text, &segment.Speaker, &segment.SpeakerName, &segment.SpeakerNameProposed); err != nil {
 					_ = rows.Close()
 					return fmt.Errorf("scan backup segment of session %s: %w", id, err)
 				}
@@ -423,7 +429,7 @@ func rebuildBackupCanonical(tx *sql.Tx, segmentColumns map[string]bool, sessionI
 				return fmt.Errorf("iterate backup segments of session %s: %w", id, err)
 			}
 			_ = rows.Close()
-			canonical = canonicalTranscript(remaining)
+			canonical = segmentTranscript(remaining)
 		}
 		if _, err := tx.Exec(`UPDATE sessions SET canonical_transcript = ? WHERE id = ?`, canonical, id); err != nil {
 			return fmt.Errorf("rebuild backup canonical transcript of session %s: %w", id, err)

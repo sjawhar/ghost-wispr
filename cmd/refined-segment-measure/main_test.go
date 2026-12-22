@@ -385,9 +385,9 @@ func republishWithout(drop func(ordinal, first, last int) bool) func(*storage.SQ
 			return err
 		}
 		var kept []storage.RefinedWord
-		for _, word := range words {
-			if !drop(word.Ordinal, first, last) {
-				kept = append(kept, word)
+		for i := range words {
+			if !drop(words[i].Ordinal, first, last) {
+				kept = append(kept, words[i])
 			}
 		}
 		session, err := store.GetSession(sessionID)

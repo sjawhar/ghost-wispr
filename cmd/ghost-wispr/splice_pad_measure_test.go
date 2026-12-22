@@ -263,7 +263,8 @@ func encodeDeletionCutFixtures(fixtures []deletionCutFixture) ([]byte, error) {
 	for i := range fixtures {
 		f := &fixtures[i]
 		written := fixture{Recording: f.Recording, Segment: f.Segment, Words: []word{}, Cuts: []cut{}}
-		for _, w := range f.Words {
+		for j := range f.Words {
+			w := &f.Words[j]
 			written.Words = append(written.Words, word{RecordingPath: w.RecordingPath, RecordingSHA256: w.RecordingSHA256, Text: w.Text, Start: w.Start, End: w.End})
 		}
 		for _, c := range f.Cuts {

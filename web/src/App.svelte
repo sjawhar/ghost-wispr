@@ -228,6 +228,8 @@
                   timestamp: seg.timestamp,
                   session_id: status.active_session_id,
                   speaker: seg.speaker,
+                  speaker_name: seg.speaker_name,
+                  speaker_name_proposed: seg.speaker_name_proposed,
                   text: seg.text,
                   start_time: seg.start_time,
                   end_time: seg.end_time,

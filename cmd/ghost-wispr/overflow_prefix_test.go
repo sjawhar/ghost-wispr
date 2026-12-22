@@ -234,8 +234,8 @@ collect:
 		t.Fatal(err)
 	}
 	var texts []string
-	for _, s := range segments {
-		texts = append(texts, s.Text)
+	for i := range segments {
+		texts = append(texts, segments[i].Text)
 	}
 	if stored := strings.Join(texts, " "); !strings.Contains(stored, "Before.") || !strings.Contains(stored, "After.") {
 		t.Errorf("the session stored %q, want Before. and After.", stored)

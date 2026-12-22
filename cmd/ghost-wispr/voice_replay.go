@@ -577,9 +577,9 @@ func loadReplaySession(arg, dbPath string) (*replaySession, error) {
 		}
 		session = &replaySession{ID: export.Session.ID, Source: arg, startedAt: export.Session.StartedAt}
 		var kept []transcribe.Segment
-		for _, seg := range export.Segments {
-			if strings.TrimSpace(seg.Text) != "" {
-				kept = append(kept, seg)
+		for i := range export.Segments {
+			if strings.TrimSpace(export.Segments[i].Text) != "" {
+				kept = append(kept, export.Segments[i])
 			}
 		}
 		p = placeExport(session.ID, session.startedAt, kept)
@@ -625,9 +625,10 @@ func (s *replaySession) window(from, to time.Time) {
 	var segments []transcribe.Segment
 	var bases []time.Time
 	var owners []string
-	for i, seg := range s.Segments {
+	for i := range s.Segments {
+		seg := &s.Segments[i]
 		if (from.IsZero() || !seg.Timestamp.Before(from)) && (to.IsZero() || !seg.Timestamp.After(to)) {
-			segments, bases, owners = append(segments, seg), append(bases, s.bases[i]), append(owners, s.owners[i])
+			segments, bases, owners = append(segments, *seg), append(bases, s.bases[i]), append(owners, s.owners[i])
 		}
 	}
 	s.Segments, s.bases, s.owners = segments, bases, owners

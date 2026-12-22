@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy } from 'svelte'
   import type { LiveTranscriptEvent } from '../lib/types'
+  import { speakerLabel } from '../lib/speaker'
 
   let {
     segments,
@@ -94,7 +95,7 @@
       <article class="segment-row">
         <span class="segment-time">{prettyTime(segment.timestamp)}</span>
         <strong class={`segment-speaker ${speakerClass(segment.speaker)}`}>
-          Speaker {segment.speaker}
+          {speakerLabel(segment)}
         </strong>
         <span class="segment-text">{segment.text}</span>
       </article>

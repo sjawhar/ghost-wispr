@@ -209,7 +209,8 @@ func (d *segmentDeleteRunner) DeleteRefinedAudio(ctx context.Context, sessionID 
 	// The check hears the cut with the model that timed the segment's words:
 	// a merged session's recordings can come from two models.
 	checkModel := session.RefinementModel
-	for _, word := range words {
+	for i := range words {
+		word := &words[i]
 		if word.RecordingPath == selected.RecordingPath && word.RecordingSHA256 == selected.RecordingSHA256 &&
 			word.Start >= selected.StartTime && word.End <= selected.EndTime && word.Model != "" {
 			checkModel = word.Model

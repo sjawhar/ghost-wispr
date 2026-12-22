@@ -271,7 +271,7 @@ func scrubMergedSourcesByRecording(tx *sql.Tx, sessionID, deletedRecording, unti
 		if mappedRecording && len(own[source]) == 0 && !slices.Contains(holders, source) {
 			continue
 		}
-		canonical := canonicalTranscript(own[source])
+		canonical := segmentTranscript(own[source])
 		// summary_error goes with the summary it was about.
 		if _, err := tx.Exec(`UPDATE sessions
 			SET title = '', summary = '', summary_model = '', speaker_names = '{}', summary_error = '',
@@ -309,6 +309,38 @@ func speakerTranscript(segments []StoredSegment) string {
 		builder.WriteByte('\n')
 	}
 	return builder.String()
+}
+
+// segmentTranscript is the canonical transcript of segments that hold a
+// session's text: speakerTranscript once one of them carries its speaker's
+// name (namedLines), else canonicalTranscript. Once the speaker numbers are
+// erased (EraseMeetingVoices), the labels are the only record in the text of
+// who said each line.
+func segmentTranscript(segments []StoredSegment) string {
+	if namedLines(segments) {
+		return speakerTranscript(segments)
+	}
+	return canonicalTranscript(segments)
+}
+
+// namedLines reports whether a segment of segments carries its speaker's
+// name.
+func namedLines(segments []StoredSegment) bool {
+	for i := range segments {
+		if segments[i].SpeakerName != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// hasNamedSegments is namedLines of session sessionID's segments, read in q.
+func hasNamedSegments(q querier, sessionID string) (bool, error) {
+	var named bool
+	if err := q.QueryRow(`SELECT EXISTS (SELECT 1 FROM segments WHERE session_id = ? AND speaker_name != '')`, sessionID).Scan(&named); err != nil {
+		return false, fmt.Errorf("read whether session %s's segments name their speakers: %w", sessionID, err)
+	}
+	return named, nil
 }
 
 func tableExists(tx *sql.Tx, name string) (bool, error) {
@@ -838,7 +870,7 @@ func transcriptSegments(stored []StoredSegment) []transcribe.Segment {
 }
 
 // segmentColumns are the segments columns scanSegments reads, in its order.
-const segmentColumns = `id, speaker, text, start_time, end_time, timestamp,
+const segmentColumns = `id, speaker, speaker_name, speaker_name_proposed, text, start_time, end_time, timestamp,
 		        transcript_revision, recording_path, recording_sha256, recording_ordinal,
 		        first_word_ordinal, last_word_ordinal, untimed, untimed_source_id, source_session_id`
 
@@ -858,7 +890,7 @@ func scanSegments(rows *sql.Rows, what string) ([]StoredSegment, error) {
 	for rows.Next() {
 		var seg StoredSegment
 		var ts string
-		if err := rows.Scan(&seg.ID, &seg.Speaker, &seg.Text, &seg.StartTime, &seg.EndTime, &ts,
+		if err := rows.Scan(&seg.ID, &seg.Speaker, &seg.SpeakerName, &seg.SpeakerNameProposed, &seg.Text, &seg.StartTime, &seg.EndTime, &ts,
 			&seg.TranscriptRevision, &seg.RecordingPath, &seg.RecordingSHA256, &seg.RecordingOrdinal,
 			&seg.FirstWordOrdinal, &seg.LastWordOrdinal, &seg.Untimed, &seg.UntimedSourceID, &seg.SourceSessionID); err != nil {
 			return nil, fmt.Errorf("scan segment %s: %w", what, err)

@@ -271,7 +271,8 @@ func (s *storeMock) PublishRefinementAtGeneration(sessionID, transcript, model s
 	s.canonicalTranscript[sessionID] = transcript
 	s.transcriptSource[sessionID] = storage.TranscriptSourceRefined
 	s.segments[sessionID] = make([]transcribe.Segment, len(segments))
-	for i, segment := range segments {
+	for i := range segments {
+		segment := &segments[i]
 		s.segments[sessionID][i] = transcribe.Segment{
 			Speaker: segment.Speaker, Text: segment.Text, StartTime: segment.Start, EndTime: segment.End,
 			TranscriptRevision: 1, RecordingPath: segment.RecordingPath, RecordingSHA256: segment.RecordingSHA256,

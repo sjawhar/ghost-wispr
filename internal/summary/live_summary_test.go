@@ -40,7 +40,8 @@ func liveTranscript(t *testing.T) string {
 	if err := store.CreateSession("live", started); err != nil {
 		t.Fatal(err)
 	}
-	for i, seg := range liveSegments {
+	for i := range liveSegments {
+		seg := liveSegments[i]
 		seg.StartTime, seg.EndTime, seg.Timestamp = float64(5*i), float64(5*i+4), started.Add(time.Duration(5*i)*time.Second)
 		if err := store.AppendSegment("live", seg); err != nil {
 			t.Fatal(err)
