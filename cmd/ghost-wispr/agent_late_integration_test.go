@@ -215,9 +215,11 @@ func TestALateCallNamesItsOwnExchangesSpan(t *testing.T) {
 			waitUntil(t, "10s quiet timer rearmed after speech", func() bool {
 				return clock.requestsFor(10*time.Second) >= 2
 			})
-			// Let the real quiet callback end the exchange. Pending work keeps
-			// the per-exchange conversation alive for its late call.
-			clock.Advance(11 * time.Second)
+			// Let the real quiet callback end the exchange: its conversation
+			// reports pending work, which holds the exchange open up to a
+			// minute after its last speech, and keeps the per-exchange
+			// conversation alive for its late call after that.
+			clock.Advance(61 * time.Second)
 			select {
 			case <-c.muted:
 			case <-time.After(3 * time.Second):
