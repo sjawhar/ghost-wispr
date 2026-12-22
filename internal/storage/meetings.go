@@ -139,11 +139,23 @@ func issueKey(key string) (string, error) {
 	return key, nil
 }
 
-// migrateMeetings makes the meeting tables (C1), and the triggers that move
-// a meeting's generation with its sessions: a deletion in or merge of a
-// member session (each moves the session's deletion_generation), and a
-// member session leaving it (a delete of the session, or a merge, which
-// puts the merged session in its sources' place).
+// newMeetingGeneration is the change a new generation makes to a meeting:
+// its notes are owed again, and the notes it has are emptied at once, as a
+// deletion empties a session's summary, which makes a new notes version
+// that is announced and synced like any other.
+const newMeetingGeneration = `generation = generation + 1,
+	notes_status = '` + NotesPending + `',
+	notes_version = CASE WHEN notes_json != '' THEN notes_version + 1 ELSE notes_version END,
+	envoy_publish_status = CASE WHEN notes_json != '' THEN '` + EnvoyPublishPending + `' ELSE envoy_publish_status END,
+	sync_state = CASE WHEN notes_json != '' THEN '` + SyncStatePending + `' ELSE sync_state END,
+	notes_json = '',
+	updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`
+
+// migrateMeetings makes the meeting tables (C1), and the triggers that make
+// a new generation of a meeting (newMeetingGeneration) with its sessions: a
+// deletion in or merge of a member session (each moves the session's
+// deletion_generation), and a member session leaving it (a delete of the
+// session, or a merge, which puts the merged session in its sources' place).
 func migrateMeetings(db *sql.DB) error {
 	if _, err := db.Exec(`
 		CREATE TABLE IF NOT EXISTS meetings (
@@ -213,13 +225,13 @@ func migrateMeetings(db *sql.DB) error {
 		`CREATE TRIGGER meetings_member_deletion AFTER UPDATE OF deletion_generation ON sessions
 		WHEN new.deletion_generation IS NOT old.deletion_generation
 		BEGIN
-			UPDATE meetings SET generation = generation + 1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+			UPDATE meetings SET ` + newMeetingGeneration + `
 			WHERE id IN (SELECT meeting_id FROM meeting_sessions WHERE session_id = new.id);
 		END;`,
 		`DROP TRIGGER IF EXISTS meetings_member_left`,
 		`CREATE TRIGGER meetings_member_left AFTER DELETE ON meeting_sessions
 		BEGIN
-			UPDATE meetings SET generation = generation + 1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+			UPDATE meetings SET ` + newMeetingGeneration + `
 			WHERE id = old.meeting_id;
 		END;`,
 	} {
@@ -591,7 +603,17 @@ func normalizedItemText(text string) string {
 
 // MeetingItems lists the items of meeting meetingID, as they were recorded.
 func (s *SQLiteStore) MeetingItems(ctx context.Context, meetingID string) ([]Item, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, meeting_id, generation, kind, text, status, owner, due, said_at, settled_at, filed_key
+	return meetingItems(ctx, s.db, meetingID)
+}
+
+// contextQuerier is what listing rows within a context needs: the database,
+// or a transaction.
+type contextQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func meetingItems(ctx context.Context, q contextQuerier, meetingID string) ([]Item, error) {
+	rows, err := q.QueryContext(ctx, `SELECT id, meeting_id, generation, kind, text, status, owner, due, said_at, settled_at, filed_key
 		FROM meeting_items WHERE meeting_id = ? ORDER BY id`, meetingID)
 	if err != nil {
 		return nil, fmt.Errorf("list the items of meeting %s: %w", meetingID, err)

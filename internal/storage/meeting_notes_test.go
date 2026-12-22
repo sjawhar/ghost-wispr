@@ -1,0 +1,375 @@
+package storage
+
+import (
+	"errors"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/transcribe"
+)
+
+// endedMeetingWith opens a meeting at meetingClock, records session id in it
+// with texts, one segment a minute from the meeting's start, ends both, and
+// returns the meeting.
+func endedMeetingWith(t *testing.T, store *SQLiteStore, id string, texts ...string) Meeting {
+	t.Helper()
+	ctx := t.Context()
+	m := openTestMeeting(t, store, meetingClock)
+	if err := store.CreateSession(id, meetingClock); err != nil {
+		t.Fatal(err)
+	}
+	for i, text := range texts {
+		if err := store.AppendSegment(id, transcribe.Segment{Speaker: i % 2, Text: text, StartTime: float64(60 * i), EndTime: float64(60*i + 5), Timestamp: meetingClock.Add(time.Duration(i) * time.Minute)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.EndSession(id, meetingClock.Add(time.Duration(len(texts))*time.Minute), "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CloseMeeting(ctx, m.ID, meetingClock.Add(time.Duration(len(texts)+10)*time.Minute), MeetingEndSilence); err != nil {
+		t.Fatal(err)
+	}
+	return readMeeting(t, store, m.ID)
+}
+
+func notesOf(t *testing.T, store *SQLiteStore, id string) *Notes {
+	t.Helper()
+	n, err := ParseNotes(readMeeting(t, store, id).NotesJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// TestStoreMeetingNotes fails if storing notes does not record each of their
+// items, take an action item's owner, date, settlement and filed key from
+// its row, name the meeting's issues before the ones the notes found, make
+// a new version owed to Envoy and Drive; or if a deletion in a member
+// session does not empty the notes as a version of its own; or if notes
+// made before it are stored; or if the next notes keep an item of the old
+// generation they left out that is neither settled nor filed.
+func TestStoreMeetingNotes(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	m := endedMeetingWith(t, store, "s1", "We try the canary rollout on billing.", "Aditya writes the test plan by tomorrow.")
+	if err := store.AddMeetingIssue(ctx, m.ID, "LINUX-2718", MeetingIssueSpoken); err != nil {
+		t.Fatal(err)
+	}
+	settled, err := store.RecordItem(ctx, m.ID, Item{Kind: ItemAction, Text: "Write the eval plan", Owner: "Aditya"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SettleItem(ctx, settled, "Aditya", "2026-11-20", meetingClock.Add(5*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkFiled(ctx, settled, "LINUX-2719"); err != nil {
+		t.Fatal(err)
+	}
+	dropped, err := store.RecordItem(ctx, m.ID, Item{Kind: ItemQuestion, Text: "Is there a weekend deploy freeze?"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	generation, err := store.StartMeetingNotes(ctx, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	notes := &Notes{
+		BottomLine:  []string{"a", "b", "c"},
+		Decisions:   []NotesDecision{{Text: "Try the canary rollout on billing", Status: DecisionAgreedDirection, Time: "0:00:00"}},
+		ActionItems: []NotesActionItem{{ItemID: settled, Text: "Plan for the load-test report", Owner: "Jason", Due: "Friday", Time: "0:01:00", Settled: false}, {ItemID: 9999, Text: "Ask for a second pager name", Owner: "Jason", Time: "0:02:00"}},
+		Issues:      []string{"linux-2717", "LINUX-2718", "not a key"},
+	}
+	version, err := store.StoreMeetingNotes(ctx, m.ID, generation, "billing planning", notes)
+	if err != nil || version != 1 {
+		t.Fatalf("StoreMeetingNotes = %d, %v; want version 1", version, err)
+	}
+	stored := readMeeting(t, store, m.ID)
+	if stored.NotesStatus != NotesCompleted || stored.EnvoyPublishStatus != EnvoyPublishPending || stored.SyncState != SyncStatePending || stored.Title != "billing planning" {
+		t.Fatalf("meeting after its notes = %+v", stored)
+	}
+	got := notesOf(t, store, m.ID)
+	if want := []string{"LINUX-2718", "LINUX-2717"}; !slices.Equal(got.Issues, want) {
+		t.Fatalf("issues = %v, want %v", got.Issues, want)
+	}
+	if len(got.ActionItems) != 2 {
+		t.Fatalf("action items = %+v", got.ActionItems)
+	}
+	first, second := got.ActionItems[0], got.ActionItems[1]
+	if first.ItemID != settled || first.Owner != "Aditya" || first.Due != "2026-11-20" || !first.Settled || first.FiledKey != "LINUX-2719" || first.Text != "Plan for the load-test report" {
+		t.Fatalf("settled action item in the notes = %+v, want its row's owner, date, settlement and key", first)
+	}
+	if second.ItemID == 0 || second.ItemID == 9999 || second.Settled || second.Owner != "Jason" {
+		t.Fatalf("new action item in the notes = %+v, want a row of its own", second)
+	}
+	items, err := store.MeetingItems(ctx, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 4 {
+		t.Fatalf("items = %+v, want the settled one, the question, the decision and the new action item", items)
+	}
+	if said := itemByID(t, store, m.ID, second.ItemID).SaidAt; said == nil || !said.Equal(meetingClock.Add(2*time.Minute)) {
+		t.Fatalf("the new item's time = %v, want 0:02:00 into the meeting", said)
+	}
+
+	if _, err := store.DB().Exec(`UPDATE sessions SET deletion_generation = deletion_generation + 1 WHERE id = 's1'`); err != nil {
+		t.Fatal(err)
+	}
+	emptied := readMeeting(t, store, m.ID)
+	if emptied.NotesJSON != "" || emptied.NotesVersion != 2 || emptied.NotesStatus != NotesPending || emptied.EnvoyPublishStatus != EnvoyPublishPending || emptied.SyncState != SyncStatePending {
+		t.Fatalf("meeting after a deletion = %+v, want its notes emptied as version 2, owed again", emptied)
+	}
+	if _, err := store.StoreMeetingNotes(ctx, m.ID, generation, "", &Notes{}); !errors.Is(err, ErrMeetingNotesStale) {
+		t.Fatalf("storing notes of the older text = %v, want ErrMeetingNotesStale", err)
+	}
+
+	generation, err = store.StartMeetingNotes(ctx, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if version, err := store.StoreMeetingNotes(ctx, m.ID, generation, "", &Notes{ActionItems: []NotesActionItem{{Text: "ask for a second pager name."}}}); err != nil || version != 3 {
+		t.Fatalf("StoreMeetingNotes = %d, %v; want version 3", version, err)
+	}
+	items, err = store.MeetingItems(ctx, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []int64
+	for i := range items {
+		ids = append(ids, items[i].ID)
+	}
+	if want := []int64{settled, second.ItemID}; !slices.Equal(ids, want) {
+		t.Fatalf("items after the new version = %v, want the settled one and the matched one (%v); question %d left out", ids, want, dropped)
+	}
+	if got := readMeeting(t, store, m.ID); got.Title != "billing planning" {
+		t.Fatalf("an untitled version took the meeting's title: %q", got.Title)
+	}
+}
+
+// TestMeetingsOwingNotes fails if a meeting's notes are owed while it is
+// open or a session's refinement is under way before the 2 hours are up,
+// or not owed once its transcripts are final, 2 hours after its end, or a
+// deletion made them stale.
+func TestMeetingsOwingNotes(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	open := openTestMeeting(t, store, meetingClock.Add(-time.Hour))
+	if err := store.CloseMeeting(ctx, open.ID, meetingClock.Add(-50*time.Minute), MeetingEndWrapup); err != nil {
+		t.Fatal(err)
+	}
+	m := endedMeetingWith(t, store, "s1", "We met.")
+	if _, err := store.DB().Exec(`UPDATE sessions SET refinement_status = ? WHERE id = 's1'`, RefinementRunning); err != nil {
+		t.Fatal(err)
+	}
+	owing := func(at time.Time) []string {
+		t.Helper()
+		ids, err := store.MeetingsOwingNotes(ctx, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ids
+	}
+	end := *m.EndAt
+	if got := owing(end.Add(time.Minute)); !slices.Equal(got, []string{open.ID}) {
+		t.Fatalf("owing with a refinement running = %v, want only the meeting with no session %s", got, open.ID)
+	}
+	if got := owing(end.Add(2 * time.Hour)); !slices.Contains(got, m.ID) {
+		t.Fatalf("owing 2 hours after the end = %v, want %s", got, m.ID)
+	}
+	if _, err := store.DB().Exec(`UPDATE sessions SET refinement_status = ? WHERE id = 's1'`, RefinementCompleted); err != nil {
+		t.Fatal(err)
+	}
+	if got := owing(end.Add(time.Minute)); !slices.Contains(got, m.ID) {
+		t.Fatalf("owing once the refinement completed = %v, want %s", got, m.ID)
+	}
+	generation, err := store.StartMeetingNotes(ctx, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := owing(end.Add(time.Minute)); slices.Contains(got, m.ID) {
+		t.Fatalf("owing while its notes run = %v", got)
+	}
+	if _, err := store.StoreMeetingNotes(ctx, m.ID, generation, "", &Notes{BottomLine: []string{"x"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := owing(end.Add(time.Minute)); slices.Contains(got, m.ID) {
+		t.Fatalf("owing once its notes are made = %v", got)
+	}
+	if _, err := store.DB().Exec(`UPDATE sessions SET deletion_generation = deletion_generation + 1 WHERE id = 's1'`); err != nil {
+		t.Fatal(err)
+	}
+	if got := owing(end.Add(time.Minute)); !slices.Contains(got, m.ID) {
+		t.Fatalf("owing after a deletion = %v, want %s", got, m.ID)
+	}
+	generation, err = store.StartMeetingNotes(ctx, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FailMeetingNotes(ctx, m.ID, generation); err != nil {
+		t.Fatal(err)
+	}
+	if got := owing(time.Now().Add(time.Minute)); slices.Contains(got, m.ID) {
+		t.Fatalf("owing a minute after a failure = %v", got)
+	}
+	if got := owing(time.Now().Add(31 * time.Minute)); !slices.Contains(got, m.ID) {
+		t.Fatalf("owing 31 minutes after a failure = %v, want %s", got, m.ID)
+	}
+}
+
+// TestMeetingTranscript fails if the meeting's transcript does not time
+// each line from the earliest of its start and its sessions' starts, or
+// does not tell its sessions' speakers apart.
+func TestMeetingTranscript(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	if err := store.CreateSession("early", meetingClock.Add(-30*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	m := openTestMeeting(t, store, meetingClock)
+	for i, seg := range []struct {
+		session string
+		at      time.Duration
+		text    string
+	}{{"early", 0, "Hello."}, {"early", 90 * time.Second, "Wispr, start."}} {
+		if err := store.AppendSegment(seg.session, transcribe.Segment{Speaker: i, Text: seg.text, Timestamp: meetingClock.Add(-30*time.Second + seg.at)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.EndSession("early", meetingClock.Add(2*time.Minute), "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateSession("late", meetingClock.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AppendSegment("late", transcribe.Segment{Speaker: 0, Text: "Back again.", Timestamp: meetingClock.Add(time.Hour + 5*time.Second)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().Exec(`UPDATE sessions SET speaker_names = '{"1":{"name":"Sami","confidence":"mentioned"}}' WHERE id = 'early'`); err != nil {
+		t.Fatal(err)
+	}
+	text, err := store.MeetingTranscript(ctx, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"[0:00:00] Part 1, Speaker 0: Hello.", "[0:01:30] Part 1, Speaker 1: Wispr, start.", "[1:00:35] Part 2, Speaker 0: Back again."}
+	if !slices.Equal(text.Lines, want) || !text.Origin.Equal(meetingClock.Add(-30*time.Second)) {
+		t.Fatalf("lines = %q from %s, want %q from the first session's start", text.Lines, text.Origin, want)
+	}
+	if want := []string{"Part 1: Speaker 1 may be Sami (mentioned)"}; !slices.Equal(text.Speakers, want) {
+		t.Fatalf("speakers = %q, want %q", text.Speakers, want)
+	}
+	last, err := store.MeetingLastSpeech(ctx, m.ID)
+	if err != nil || !last.Equal(meetingClock.Add(time.Hour+5*time.Second)) {
+		t.Fatalf("MeetingLastSpeech = %s, %v; want the late session's segment", last, err)
+	}
+	current, err := store.CurrentMeeting(ctx)
+	if err != nil || current.ID != m.ID {
+		t.Fatalf("CurrentMeeting = %s, %v; want %s", current.ID, err, m.ID)
+	}
+}
+
+// TestCreateMeetingOver fails if the operator's meeting does not hold the
+// ended sessions that started in its bounds, or is made over bounds that
+// overlap another meeting or hold no session.
+func TestCreateMeetingOver(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	for id, start := range map[string]time.Duration{"before": -time.Hour, "in-1": 0, "in-2": 20 * time.Minute, "after": time.Hour} {
+		if err := store.CreateSession(id, meetingClock.Add(start)); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.EndSession(id, meetingClock.Add(start+10*time.Minute), "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.CreateTestSession("test", meetingClock.Add(5*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	m, err := store.CreateMeetingOver(ctx, meetingClock, meetingClock.Add(30*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(m.SessionIDs, []string{"in-1", "in-2"}) || m.EndAt == nil || m.EndReason != "" {
+		t.Fatalf("operator meeting = %+v, want ended over in-1 and in-2 with no end reason", m)
+	}
+	if _, err := store.CreateMeetingOver(ctx, meetingClock.Add(29*time.Minute), meetingClock.Add(2*time.Hour)); !errors.Is(err, ErrMeetingOverlap) {
+		t.Fatalf("overlapping bounds = %v, want ErrMeetingOverlap", err)
+	}
+	if _, err := store.CreateMeetingOver(ctx, meetingClock.Add(3*time.Hour), meetingClock.Add(4*time.Hour)); !errors.Is(err, ErrNoSessionsInBounds) {
+		t.Fatalf("empty bounds = %v, want ErrNoSessionsInBounds", err)
+	}
+	day, err := store.MeetingsByDate(ctx, "2026-11-19")
+	if err != nil || len(day) != 1 || day[0].ID != m.ID {
+		t.Fatalf("MeetingsByDate = %+v, %v; want the one meeting", day, err)
+	}
+}
+
+// TestMeetingAnnouncementAndSyncFollowTheVersion fails if a record of an
+// announcement or a Drive sync of an older version is kept over the
+// current one's.
+func TestMeetingAnnouncementAndSyncFollowTheVersion(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	m := endedMeetingWith(t, store, "s1", "We met.")
+	generation, err := store.StartMeetingNotes(ctx, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, err := store.StoreMeetingNotes(ctx, m.ID, generation, "", &Notes{BottomLine: []string{"x"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	owing, err := store.MeetingsOwingAnnouncement(ctx)
+	if err != nil || len(owing) != 1 || owing[0].ID != m.ID {
+		t.Fatalf("MeetingsOwingAnnouncement = %+v, %v", owing, err)
+	}
+	if _, err := store.DB().Exec(`UPDATE sessions SET deletion_generation = deletion_generation + 1 WHERE id = 's1'`); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := store.SetMeetingEnvoyStatus(ctx, m.ID, version, EnvoyPublishPublished); err != nil || ok {
+		t.Fatalf("recording an older version's announcement = %v, %v; want false", ok, err)
+	}
+	if ok, err := store.MarkMeetingSynced(ctx, m.ID, version, "folder"); err != nil || ok {
+		t.Fatalf("recording an older version's sync = %v, %v; want false", ok, err)
+	}
+	current := readMeeting(t, store, m.ID)
+	if ok, err := store.SetMeetingEnvoyStatus(ctx, m.ID, current.NotesVersion, EnvoyPublishPublished); err != nil || !ok {
+		t.Fatalf("recording the current version's announcement = %v, %v", ok, err)
+	}
+	if ok, err := store.MarkMeetingSynced(ctx, m.ID, current.NotesVersion, "folder"); err != nil || !ok {
+		t.Fatalf("recording the current version's sync = %v, %v", ok, err)
+	}
+	if got := readMeeting(t, store, m.ID); got.EnvoyPublishStatus != EnvoyPublishPublished || got.SyncState != SyncStateSynced || got.GDriveFolderID != "folder" {
+		t.Fatalf("meeting = %+v", got)
+	}
+	for _, list := range []func() ([]Meeting, error){func() ([]Meeting, error) { return store.MeetingsOwingAnnouncement(ctx) }, func() ([]Meeting, error) { return store.MeetingsOwingSync(ctx) }} {
+		if owing, err := list(); err != nil || len(owing) != 0 {
+			t.Fatalf("still owing = %+v, %v", owing, err)
+		}
+	}
+}
+
+// TestNotesTime fails if a notes time does not read back as written, or a
+// time in another form is read.
+func TestNotesTime(t *testing.T) {
+	for _, d := range []time.Duration{0, 59 * time.Second, time.Hour + 2*time.Minute + 3*time.Second, 11 * time.Hour} {
+		if got, ok := ParseNotesTime(FormatNotesTime(d)); !ok || got != d {
+			t.Errorf("ParseNotesTime(FormatNotesTime(%s)) = %s, %v", d, got, ok)
+		}
+	}
+	if got := FormatNotesTime(-time.Second); got != "0:00:00" {
+		t.Errorf("FormatNotesTime(-1s) = %q", got)
+	}
+	for _, bad := range []string{"", "12:30", "0:60:00", "1:2:03", "a:00:00", "0:00:00 "} {
+		if _, ok := ParseNotesTime(bad); ok {
+			t.Errorf("ParseNotesTime(%q) read a time", bad)
+		}
+	}
+}
