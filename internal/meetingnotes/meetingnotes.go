@@ -1,6 +1,7 @@
 // Package meetingnotes holds what a meeting's notes must be (Check) and how
 // a person reads them (Markdown): on the unit's page and API, in its Drive
-// folder, and as the document on an issue someone asked to hold them.
+// folder, and as the document on an issue someone asked to hold them
+// (Document).
 package meetingnotes
 
 import (
@@ -10,8 +11,19 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
+
+// Document is the text of the document a meeting's notes are on an issue
+// as: the notes as Markdown writes them, then the attribution every text
+// Ghost Wispr writes to Dispatch ends with, naming requester ("" when no
+// name was heard) and the meeting's date. It is the one renderer of that
+// document: the whole-meeting run writes each version with it, and so does
+// a request for an earlier meeting's notes.
+func Document(m *storage.Meeting, n *storage.Notes, requester string) string {
+	return strings.TrimRight(Markdown(m, n), "\n") + "\n\n" + dispatch.Attribution(requester, m.StartAt) + "\n"
+}
 
 // quoteRun is how many words in a row a notes text may share with the
 // transcript before it counts as a quote: a run that long is someone's

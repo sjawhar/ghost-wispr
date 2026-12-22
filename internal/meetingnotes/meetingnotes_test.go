@@ -106,3 +106,19 @@ func TestMarkdown(t *testing.T) {
 		t.Fatalf("Markdown with no notes:\n%s", empty)
 	}
 }
+
+// TestDocument fails if the document on an issue is not the notes as
+// Markdown writes them followed by the attribution naming its requester
+// and the meeting's date, or names nobody when no name was heard.
+func TestDocument(t *testing.T) {
+	m := &storage.Meeting{Title: "billing planning", StartAt: time.Date(2026, 11, 19, 23, 10, 0, 0, time.UTC)}
+	n := goodNotes()
+	got := Document(m, n, "Jason")
+	notes := strings.TrimRight(Markdown(m, n), "\n")
+	if !strings.HasPrefix(got, notes+"\n\n") || !strings.HasSuffix(strings.TrimSpace(got), "at the request of Jason, in the meeting of 2026-11-19") {
+		t.Fatalf("Document:\n%s", got)
+	}
+	if anonymous := Document(m, n, ""); !strings.Contains(anonymous, "at the request of a person in the meeting,") {
+		t.Fatalf("Document with no requester:\n%s", anonymous)
+	}
+}
