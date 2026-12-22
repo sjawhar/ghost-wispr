@@ -1698,12 +1698,13 @@ func (l *Loop) contextLocked(tk *talk, text string) {
 // writes queued before are done (HeldResultsContext). A record it cannot read
 // tells nothing.
 func (l *Loop) tellHeldLocked(tk *talk) {
+	rec := l.cfg.Recorder
 	tk.ops.push(func() {
 		l.mu.Lock()
 		sessionID := l.sessionOfTalkLocked(tk)
 		l.mu.Unlock()
 		var held []string
-		if rec := l.cfg.Recorder; rec != nil && sessionID != "" {
+		if rec != nil && sessionID != "" {
 			written := make(chan struct{})
 			l.effects.push(func() { close(written) })
 			select {
