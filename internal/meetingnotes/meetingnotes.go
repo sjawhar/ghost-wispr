@@ -27,66 +27,78 @@ const quotationMarks = "\"“”„‟«»‹›「」『』"
 // every item and decision with text and a time (storage.ParseNotesTime);
 // each attendee named, with how; each topic with a title and a body; and no
 // quote anywhere, neither a quotation mark nor a run of quoteRun words of
-// the transcript lines (MeetingText.Lines).
+// the transcript lines (MeetingText.Lines). Its errors name the field that
+// is wrong and never hold the notes' text: a log or a stored failure keeps
+// them, and the text can hold the meeting's words.
 func Check(n *storage.Notes, lines []string) error {
 	var problems []error
+	type field struct{ name, text string }
+	var texts []field
 	if len(n.BottomLine) < 3 || len(n.BottomLine) > 5 {
 		problems = append(problems, fmt.Errorf("the bottom line has %d statements, not 3 to 5", len(n.BottomLine)))
 	}
-	texts := slices.Clone(n.BottomLine)
 	for i, line := range n.BottomLine {
+		name := fmt.Sprintf("bottom line statement %d", i+1)
 		if strings.TrimSpace(line) == "" {
-			problems = append(problems, fmt.Errorf("bottom line statement %d is empty", i+1))
+			problems = append(problems, errors.New(name+" is empty"))
 		}
+		texts = append(texts, field{name, line})
 	}
 	for i := range n.Attendees {
 		a := &n.Attendees[i]
+		name := fmt.Sprintf("attendee %d", i+1)
 		if strings.TrimSpace(a.Name) == "" || (a.HowNamed != storage.NamedMentioned && a.HowNamed != storage.NamedInferred) {
-			problems = append(problems, fmt.Errorf("attendee %d has no name, or no way it was named", i+1))
+			problems = append(problems, errors.New(name+" has no name, or no way it was named"))
 		}
-		texts = append(texts, a.Name)
+		texts = append(texts, field{name, a.Name})
 	}
-	timed := func(what string, i int, text, at string) {
+	timed := func(name, text, at string) {
 		if strings.TrimSpace(text) == "" {
-			problems = append(problems, fmt.Errorf("%s %d has no text", what, i+1))
+			problems = append(problems, errors.New(name+" has no text"))
 		}
 		if _, ok := storage.ParseNotesTime(at); !ok {
-			problems = append(problems, fmt.Errorf("%s %d has no time in the meeting (H:MM:SS), but %q", what, i+1, at))
+			problems = append(problems, errors.New(name+" has no time in the meeting as H:MM:SS"))
 		}
-		texts = append(texts, text)
+		texts = append(texts, field{name, text}, field{name + "'s time", at})
 	}
 	for i := range n.Decisions {
 		d := &n.Decisions[i]
-		timed("decision", i, d.Text, d.Time)
+		name := fmt.Sprintf("decision %d", i+1)
+		timed(name, d.Text, d.Time)
 		if !slices.Contains(storage.DecisionStatuses, d.Status) {
-			problems = append(problems, fmt.Errorf("decision %d has the status %q, not one of %s", i+1, d.Status, strings.Join(storage.DecisionStatuses, ", ")))
+			problems = append(problems, errors.New(name+" has no status of the six: "+strings.Join(storage.DecisionStatuses, ", ")))
 		}
 	}
 	for i := range n.ActionItems {
 		a := &n.ActionItems[i]
-		timed("action item", i, a.Text, a.Time)
-		texts = append(texts, a.Owner, a.Due)
+		name := fmt.Sprintf("action item %d", i+1)
+		timed(name, a.Text, a.Time)
+		texts = append(texts, field{name + "'s owner", a.Owner}, field{name + "'s date", a.Due})
 	}
 	for i := range n.OpenQuestions {
 		q := &n.OpenQuestions[i]
-		timed("open question", i, q.Text, q.Time)
-		texts = append(texts, q.Owner)
+		name := fmt.Sprintf("open question %d", i+1)
+		timed(name, q.Text, q.Time)
+		texts = append(texts, field{name + "'s owner", q.Owner})
 	}
 	for i := range n.Topics {
 		t := &n.Topics[i]
+		name := fmt.Sprintf("topic %d", i+1)
 		if strings.TrimSpace(t.Title) == "" || strings.TrimSpace(t.Body) == "" {
-			problems = append(problems, fmt.Errorf("topic %d has no title or no body", i+1))
+			problems = append(problems, errors.New(name+" has no title or no body"))
 		}
-		texts = append(texts, t.Title, t.Body)
+		texts = append(texts, field{name + "'s title", t.Title}, field{name, t.Body})
+	}
+	for i, key := range n.Issues {
+		texts = append(texts, field{fmt.Sprintf("issue %d", i+1), key})
 	}
 	spoken := runsOf(lines)
-	for _, text := range texts {
-		if strings.ContainsAny(text, quotationMarks) {
-			problems = append(problems, fmt.Errorf("the notes quote: a quotation mark in %q", text))
-			continue
-		}
-		if run := sharedRun(text, spoken); run != "" {
-			problems = append(problems, fmt.Errorf("the notes quote the transcript: %q", run))
+	for _, f := range texts {
+		switch {
+		case strings.ContainsAny(f.text, quotationMarks):
+			problems = append(problems, errors.New("the notes quote: a quotation mark in "+f.name))
+		case sharedRun(f.text, spoken):
+			problems = append(problems, fmt.Errorf("the notes quote: %s repeats %d or more words in a row of the transcript", f.name, quoteRun))
 		}
 	}
 	return errors.Join(problems...)
@@ -118,16 +130,16 @@ func runsOf(lines []string) map[string]bool {
 	return runs
 }
 
-// sharedRun is the first run of quoteRun words of text that the transcript
-// also has, "" when it has none.
-func sharedRun(text string, spoken map[string]bool) string {
+// sharedRun reports whether text has a run of quoteRun words that the
+// transcript also has.
+func sharedRun(text string, spoken map[string]bool) bool {
 	w := words(text)
 	for i := 0; i+quoteRun <= len(w); i++ {
-		if run := strings.Join(w[i:i+quoteRun], " "); spoken[run] {
-			return run
+		if spoken[strings.Join(w[i:i+quoteRun], " ")] {
+			return true
 		}
 	}
-	return ""
+	return false
 }
 
 // howNamed is how the notes write an attendee's HowNamed.

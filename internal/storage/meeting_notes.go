@@ -663,3 +663,21 @@ func (s *SQLiteStore) setMeetingSync(ctx context.Context, id string, version int
 	}
 	return n == 1, nil
 }
+
+// RecordMeetingFolder records Drive folder folderID as meeting id's, before
+// the first upload into it, so a sync that fails after making the folder
+// uses it the next time rather than making another; a meeting that has a
+// folder keeps it. sql.ErrNoRows for an unknown meeting.
+func (s *SQLiteStore) RecordMeetingFolder(ctx context.Context, id, folderID string) error {
+	if _, err := s.db.ExecContext(ctx, `UPDATE meetings SET gdrive_folder_id = ? WHERE id = ? AND gdrive_folder_id = ''`, folderID, id); err != nil {
+		return fmt.Errorf("record the Drive folder of meeting %s: %w", id, err)
+	}
+	var known int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM meetings WHERE id = ?`, id).Scan(&known); err != nil {
+		return fmt.Errorf("record the Drive folder of meeting %s: %w", id, err)
+	}
+	if known == 0 {
+		return fmt.Errorf("record the Drive folder of meeting %s: %w", id, sql.ErrNoRows)
+	}
+	return nil
+}

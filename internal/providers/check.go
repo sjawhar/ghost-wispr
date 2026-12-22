@@ -569,10 +569,9 @@ func (p *Provider) modelCall(use config.ModelUse) (checkRead, bool) {
 			if use.Role.Key == config.RoleSummarization.Key {
 				// The summarizer asks for structured output, so the call
 				// does too, as its client sends it (llm's CompleteJSON): a
-				// provider that refuses the summary's schema refuses every
-				// summary.
+				// provider that refuses the schema refuses every summary.
 				request["response_format"] = map[string]any{"type": "json_schema", "json_schema": map[string]any{
-					"name": "response", "schema": summaryShapedSchema, "strict": jsonschema.Strict(summaryShapedSchema),
+					"name": "response", "schema": notesShapedSchema, "strict": jsonschema.Strict(notesShapedSchema),
 				}}
 			}
 			return post("/chat/completions", request)
@@ -591,34 +590,44 @@ func (p *Provider) modelCall(use config.ModelUse) (checkRead, bool) {
 	return checkRead{}, false
 }
 
-// summaryShapedSchema is the summary's schema (summary.StructuredSchema)
-// without its descriptions: an object of a title, a summary, and speakers as
-// a list of {id, name, confidence}, each property required, which strict
-// structured output takes. The check asks for it where the summarizer asks
-// for the summary's; providers cannot import summary, so internal/summary's
-// TestTheProviderCheckAsksForTheSummarysSchema holds this copy to it.
-var summaryShapedSchema = map[string]any{
-	"type": "object",
-	"properties": map[string]any{
-		"title":   map[string]any{"type": "string"},
-		"summary": map[string]any{"type": "string"},
-		"speakers": map[string]any{
-			"type": "array",
-			"items": map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"id":         map[string]any{"type": "string"},
-					"name":       map[string]any{"type": "string"},
-					"confidence": map[string]any{"type": "string", "enum": []string{"mentioned", "inferred"}},
-				},
-				"required":             []string{"confidence", "id", "name"},
-				"additionalProperties": false,
-			},
-		},
-	},
-	"required":             []string{"speakers", "summary", "title"},
-	"additionalProperties": false,
-}
+// notesShapedSchema is the schema of a meeting's notes (summary.NotesSchema)
+// without its descriptions. The summarization model is asked in two schemas,
+// a session's summary's and a meeting's notes', and the check makes one
+// call; it asks in the notes', which uses every construct the summary's uses
+// (strict objects, lists of objects, string enums) and an integer besides,
+// so a provider that takes it takes both. Providers cannot import summary,
+// so internal/summary's TestTheProviderCheckAsksForTheNotesSchema holds this
+// copy to it.
+var notesShapedSchema = func() map[string]any {
+	object := func(properties map[string]any, required ...string) map[string]any {
+		return map[string]any{"type": "object", "properties": properties, "required": required, "additionalProperties": false}
+	}
+	str := map[string]any{"type": "string"}
+	list := func(items map[string]any) map[string]any { return map[string]any{"type": "array", "items": items} }
+	return object(map[string]any{
+		"title": str,
+		"attendees": list(object(map[string]any{
+			"name":      str,
+			"how_named": map[string]any{"type": "string", "enum": []string{"mentioned", "inferred"}},
+		}, "how_named", "name")),
+		"bottom_line": list(str),
+		"decisions": list(object(map[string]any{
+			"text":   str,
+			"status": map[string]any{"type": "string", "enum": []string{"decided", "agreed direction", "proposed", "disputed", "set aside", "open"}},
+			"time":   str,
+		}, "status", "text", "time")),
+		"action_items": list(object(map[string]any{
+			"item_id": map[string]any{"type": "integer"},
+			"text":    str,
+			"owner":   str,
+			"due":     str,
+			"time":    str,
+		}, "due", "item_id", "owner", "text", "time")),
+		"open_questions": list(object(map[string]any{"text": str, "owner": str, "time": str}, "owner", "text", "time")),
+		"topics":         list(object(map[string]any{"title": str, "body": str}, "body", "title")),
+		"issues":         list(str),
+	}, "action_items", "attendees", "bottom_line", "decisions", "issues", "open_questions", "title", "topics")
+}()
 
 // refusalCode is the code of a provider's refusal: its error's code, type
 // or status (OpenAI and LiteLLM, Anthropic, Google), the first that is a

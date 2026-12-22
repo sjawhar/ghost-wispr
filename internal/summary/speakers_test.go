@@ -74,13 +74,14 @@ func TestASpeakersListIsStoredAsTheSpeakerMap(t *testing.T) {
 	}
 }
 
-// TestTheProviderCheckAsksForTheSummarysSchema fails if the settings page's
+// TestTheProviderCheckAsksForTheNotesSchema fails if the settings page's
 // check of a summarization model on an OpenAI API provider asks for
-// structured output in any schema but the summary's (descriptions aside), or
-// with another strict: the check copies the schema (providers cannot import
-// this package), and a provider that refuses the summary's schema refuses
-// every summary, so a copy that drifts proves nothing.
-func TestTheProviderCheckAsksForTheSummarysSchema(t *testing.T) {
+// structured output in any schema but a meeting's notes' (descriptions
+// aside), or with another strict: the check copies the schema (providers
+// cannot import this package), and asks in the notes' schema because it
+// uses every construct the summary's schema does; a copy that drifts proves
+// nothing.
+func TestTheProviderCheckAsksForTheNotesSchema(t *testing.T) {
 	var (
 		mu     sync.Mutex
 		format map[string]any
@@ -116,12 +117,12 @@ func TestTheProviderCheckAsksForTheSummarysSchema(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	want := withoutDescriptions(roundTrip(t, StructuredSchema()))
+	want := withoutDescriptions(roundTrip(t, NotesSchema()))
 	if got := roundTrip(t, format["schema"]); !reflect.DeepEqual(got, want) {
-		t.Errorf("the check asks in the schema\n%v\nwant the summary's, descriptions aside:\n%v", got, want)
+		t.Errorf("the check asks in the schema\n%v\nwant the notes', descriptions aside:\n%v", got, want)
 	}
-	if format["strict"] != jsonschema.Strict(StructuredSchema()) {
-		t.Errorf("the check asks with strict %v; the summarizer's client sends %v", format["strict"], jsonschema.Strict(StructuredSchema()))
+	if format["strict"] != jsonschema.Strict(NotesSchema()) {
+		t.Errorf("the check asks with strict %v; the summarizer's client sends %v", format["strict"], jsonschema.Strict(NotesSchema()))
 	}
 }
 

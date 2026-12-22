@@ -437,7 +437,7 @@ func (s *Summarizer) BuildPromptMessages(preset config.Preset, transcript string
 // refuses and which Anthropic models through a model gateway answered as {}
 // every time; summaryAnswer reads the list into that map, which the session
 // stores. internal/providers' check asks a summarization model in a copy of
-// it (summaryShapedSchema).
+// the notes' schema (NotesSchema), whose constructs include each of this one's.
 func StructuredSchema() map[string]any {
 	return map[string]any{
 		"type": "object",

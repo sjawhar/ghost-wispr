@@ -79,12 +79,12 @@ func strictMap(format map[string]any) bool {
 
 // TestAGatewayCheckAsksForASummarysStructuredOutput fails if the check's
 // call of a summarization model leaves out the structured output the
-// summarizer asks for (a strict JSON schema of the summary's shape, whose
-// speakers is a list of {id, name, confidence}), so a gateway that refuses
-// every summary reads as working; or if the Concierge's call, whose client
-// asks for none, carries one. internal/summary's
-// TestTheProviderCheckAsksForTheSummarysSchema holds the copy to the
-// summary's schema.
+// summarizer asks for (a strict JSON schema of a meeting's notes, whose
+// action items are a list of strict objects with an integer item_id), so a
+// gateway that refuses every summary reads as working; or if the
+// Concierge's call, whose client asks for none, carries one.
+// internal/summary's TestTheProviderCheckAsksForTheNotesSchema holds the
+// copy to the notes' schema.
 func TestAGatewayCheckAsksForASummarysStructuredOutput(t *testing.T) {
 	t.Run("a gateway that takes it as the summarizer sends it", func(t *testing.T) {
 		f := &structuredFake{refuse: strictMap}
@@ -98,10 +98,10 @@ func TestAGatewayCheckAsksForASummarysStructuredOutput(t *testing.T) {
 		schema, _ := format["json_schema"].(map[string]any)
 		inner, _ := schema["schema"].(map[string]any)
 		properties, _ := inner["properties"].(map[string]any)
-		speakers, _ := properties["speakers"].(map[string]any)
-		items, _ := speakers["items"].(map[string]any)
-		if format["type"] != "json_schema" || schema["strict"] != true || speakers["type"] != "array" || fmt.Sprint(items["required"]) != "[confidence id name]" {
-			t.Errorf("the summarization call's response_format = %v; want a strict json_schema whose speakers is a list of {id, name, confidence}", format)
+		actions, _ := properties["action_items"].(map[string]any)
+		items, _ := actions["items"].(map[string]any)
+		if format["type"] != "json_schema" || schema["strict"] != true || actions["type"] != "array" || fmt.Sprint(items["required"]) != "[due item_id owner text time]" {
+			t.Errorf("the summarization call's response_format = %v; want a strict json_schema whose action_items is a list of {item_id, text, owner, due, time}", format)
 		}
 		if f.bodies["chat-example"]["response_format"] != nil {
 			t.Errorf("the Concierge's call carries a response_format %v; its client sends none", f.bodies["chat-example"]["response_format"])

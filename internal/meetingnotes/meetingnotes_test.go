@@ -35,7 +35,8 @@ func TestCheckTakesNotesInTheirShape(t *testing.T) {
 
 // TestCheckRefusesNotesOutOfShape fails if Check takes notes that quote
 // someone (a quoted sentence, the c-notes check's planted control, or a
-// sentence of the transcript), or that break R8's shape.
+// sentence of the transcript), or that break R8's shape, or if its error
+// repeats the notes' words, which a log or a stored failure would keep.
 func TestCheckRefusesNotesOutOfShape(t *testing.T) {
 	for name, change := range map[string]func(n *storage.Notes){
 		"a planted quoted sentence": func(n *storage.Notes) {
@@ -49,9 +50,9 @@ func TestCheckRefusesNotesOutOfShape(t *testing.T) {
 		"six bottom line statements": func(n *storage.Notes) {
 			n.BottomLine = append(n.BottomLine, "d", "e", "f")
 		},
-		"an unknown status":         func(n *storage.Notes) { n.Decisions[0].Status = "agreed" },
+		"an unknown status":         func(n *storage.Notes) { n.Decisions[0].Status = "agreed on Friday" },
 		"no time":                   func(n *storage.Notes) { n.ActionItems[0].Time = "" },
-		"a time in another form":    func(n *storage.Notes) { n.OpenQuestions[0].Time = "23:15" },
+		"a time in another form":    func(n *storage.Notes) { n.OpenQuestions[0].Time = "Friday at 23:15" },
 		"an attendee with no how":   func(n *storage.Notes) { n.Attendees[0].HowNamed = "" },
 		"a topic with no body":      func(n *storage.Notes) { n.Topics[0].Body = " " },
 		"an item with no text":      func(n *storage.Notes) { n.ActionItems[0].Text = "" },
@@ -60,8 +61,14 @@ func TestCheckRefusesNotesOutOfShape(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			n := goodNotes()
 			change(n)
-			if err := Check(n, transcript); err == nil {
+			err := Check(n, transcript)
+			if err == nil {
 				t.Fatalf("Check took notes with %s", name)
+			}
+			for _, word := range []string{"Friday", "loop", "holds", "Aditya"} {
+				if strings.Contains(err.Error(), word) {
+					t.Fatalf("Check's error repeats the notes' word %q: %v", word, err)
+				}
 			}
 		})
 	}

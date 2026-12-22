@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"database/sql"
 	"errors"
 	"slices"
 	"testing"
@@ -353,6 +354,28 @@ func TestMeetingAnnouncementAndSyncFollowTheVersion(t *testing.T) {
 		if owing, err := list(); err != nil || len(owing) != 0 {
 			t.Fatalf("still owing = %+v, %v", owing, err)
 		}
+	}
+}
+
+// TestRecordMeetingFolder fails if a meeting's Drive folder is not kept
+// before its first upload, is replaced by a second folder, or an unknown
+// meeting takes one.
+func TestRecordMeetingFolder(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	m := endedMeetingWith(t, store, "s1", "We met.")
+	if err := store.RecordMeetingFolder(ctx, m.ID, "first"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordMeetingFolder(ctx, m.ID, "second"); err != nil {
+		t.Fatal(err)
+	}
+	if got := readMeeting(t, store, m.ID).GDriveFolderID; got != "first" {
+		t.Fatalf("folder = %q, want the first one kept", got)
+	}
+	if err := store.RecordMeetingFolder(ctx, "no-such-meeting", "x"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("an unknown meeting = %v, want sql.ErrNoRows", err)
 	}
 }
 
