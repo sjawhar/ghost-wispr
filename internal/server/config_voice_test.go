@@ -29,6 +29,8 @@ voice:
   backend_model: gpt-backend-example
   gptlive:
     model: openai/gpt-live-example
+    reasoning_effort: high
+    service_tier: flex
   dgagent:
     provider: deepgram
     think_model: google/gemini-example
@@ -135,7 +137,7 @@ func TestPatchConfigChangesTheVoiceAndKeepsItsOtherFields(t *testing.T) {
 		// The listener's threads are never in the file: the default, 1.
 		PausedListenerThreads: 1,
 		BackendModel:          "gpt-backend-example",
-		GPTLive:               config.GPTLive{Model: "openai/gpt-live-example"},
+		GPTLive:               config.GPTLive{Model: "openai/gpt-live-example", ReasoningEffort: "high", ServiceTier: "flex"},
 		DGAgent:               config.DGAgent{Provider: "deepgram", ThinkModel: "google/gemini-example"},
 	}
 	if got := cfgStore.Get().Voice; !reflect.DeepEqual(got, want) {
