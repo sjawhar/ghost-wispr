@@ -78,6 +78,16 @@ func (r *liveHeldRecord) ClearHeld(session string) error {
 	}
 	return nil
 }
+func (r *liveHeldRecord) ClearHeldResult(id int64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range r.rows {
+		if r.rows[i].ID == id {
+			r.rows[i].Held = false
+		}
+	}
+	return nil
+}
 func (r *liveHeldRecord) VoiceItemByEvent(id string) (storage.VoiceItem, bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

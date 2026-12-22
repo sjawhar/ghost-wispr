@@ -120,9 +120,22 @@ const (
 	loopSaidSettle = 250 * time.Millisecond
 )
 
-// HeldResultsContext is what the loop tells a voice that keeps its session at each wake, and
-// at its open: ghost-wispr measure gptlive-timeline -product tells its sessions the same.
-const HeldResultsContext = "Results of earlier requests are held; say one only when someone asks for it."
+// HeldResultsContext is what the loop tells a voice that keeps its session at each wake, and at
+// its open: the held results of its recorder session, which the room has not heard, or that none
+// is held, so that the voice says on "Wispr, go ahead" only what the room has not heard.
+// ghost-wispr measure gptlive-timeline -product tells its sessions the same, with none held.
+func HeldResultsContext(held []string) string {
+	if len(held) == 0 {
+		return "No result of an earlier request is held: the room has heard everything you said. Do not say any of it again unless someone asks for it."
+	}
+	var b strings.Builder
+	b.WriteString("The room has not heard these results of earlier requests. Say them only when someone asks for them, as with \"Wispr, go ahead\", and then say only them: the room has heard everything else you said.")
+	for _, text := range held {
+		b.WriteString("\n- ")
+		b.WriteString(text)
+	}
+	return b.String()
+}
 
 // What the loop tells a voice, and why it refuses a call.
 const (
@@ -947,12 +960,14 @@ func (l *Loop) talkForLocked(v Voice, ex *loopExchange) (tk *talk, unmuted <-cha
 	if tk := l.keptLocked(); tk != nil {
 		if v.KeepsSession() && tk.source == v && sameSession(tk, ex) {
 			tk.muted = false
+			// The held results first: the room's words reach the voice once
+			// its unmute is done, and "Wispr, go ahead" asks for them.
+			l.tellHeldLocked(tk)
 			done := make(chan struct{})
 			tk.ops.push(func() {
 				_ = tk.conv.Mute(false)
 				close(done)
 			})
-			l.contextLocked(tk, HeldResultsContext)
 			l.noteLocked(ex, EventExchangeStarted)
 			return tk, done
 		}
@@ -977,7 +992,7 @@ func (l *Loop) talkForLocked(v Voice, ex *loopExchange) (tk *talk, unmuted <-cha
 	l.talks = append(l.talks, tk)
 	start := &Start{SessionID: ex.sessionID, Audio: tk.audio, Out: l.cfg.Output}
 	if tk.keeps {
-		l.contextLocked(tk, HeldResultsContext)
+		l.tellHeldLocked(tk)
 	}
 	l.gs.spawn(func() { l.open(v, tk, ex, start, saving) })
 	return tk, nil
@@ -1384,12 +1399,19 @@ func (l *Loop) deliveredLocked(tk *talk, keys []string, outcome Outcome, speech 
 			l.contextLocked(tk, heldAnswerContext)
 		}
 	}
+	var heard []*loopExchange // exchanges where words the room heard were decided
 	for said, ex := range affected {
 		for _, changed := range l.splitDeliveryLocked(ex, said) {
 			if ex.ended || changed.ended {
 				l.settleSaidLocked(changed, now)
 			}
+			if outcome == OutcomeConfirmed && !slices.Contains(heard, changed) {
+				heard = append(heard, changed)
+			}
 		}
+	}
+	for _, ex := range heard {
+		l.heardHeldLocked(ex)
 	}
 }
 
@@ -1666,6 +1688,43 @@ func (l *Loop) contextLocked(tk *talk, text string) {
 		ctx, cancel := context.WithTimeout(l.ctx, loopVoiceWait)
 		defer cancel()
 		if err := tk.conv.Context(ctx, text); err != nil {
+			l.logf("voice: tell the voice: %v", err)
+		}
+	})
+}
+
+// tellHeldLocked tells tk's voice, in turn with what else it is told, the
+// held results of its recorder session as the record holds them once the
+// writes queued before are done (HeldResultsContext). A record it cannot read
+// tells nothing.
+func (l *Loop) tellHeldLocked(tk *talk) {
+	tk.ops.push(func() {
+		l.mu.Lock()
+		sessionID := l.sessionOfTalkLocked(tk)
+		l.mu.Unlock()
+		var held []string
+		if rec := l.cfg.Recorder; rec != nil && sessionID != "" {
+			written := make(chan struct{})
+			l.effects.push(func() { close(written) })
+			select {
+			case <-written:
+			case <-tk.stopped:
+				return
+			}
+			items, err := rec.VoiceItems(sessionID)
+			if err != nil {
+				l.logf("voice: read the held results to tell the voice: %v", err)
+				return
+			}
+			for i := range items {
+				if text := strings.TrimSpace(items[i].Text); text != "" && storage.HeldResult(&items[i]) {
+					held = append(held, text)
+				}
+			}
+		}
+		ctx, cancel := context.WithTimeout(l.ctx, loopVoiceWait)
+		defer cancel()
+		if err := tk.conv.Context(ctx, HeldResultsContext(held)); err != nil {
 			l.logf("voice: tell the voice: %v", err)
 		}
 	})

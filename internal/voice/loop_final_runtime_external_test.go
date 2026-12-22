@@ -45,7 +45,9 @@ func TestQuietDuringOpenCannotPlayBeforeInstallation(t *testing.T) {
 	conn.Expect(t, gptlivetest.SessionThinking)
 	conn.Expect(t, gptlivetest.SessionMute)
 	// The next wake releases the same session; real playback is the control.
+	// Its held results are told before the unmute.
 	r.hear("Wispr, anything more?")
+	conn.Expect(t, gptlivetest.SessionThinking)
 	conn.Expect(t, gptlivetest.SessionUnmute)
 	conn.OutputAudio([]int16{2000, 2000})
 	waitUntil(t, "installed session to play after the next wake", func() bool { return r.voiceStarts() == 1 })

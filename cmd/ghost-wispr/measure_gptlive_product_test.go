@@ -99,7 +99,7 @@ func sessionSteps(events []gptlivetest.ClientEvent) []string {
 // declares for the same config (voiceFunctions over the unit's own record and state), as
 // delegation tools beside web_search, and seed the session with the room's words of the question
 // about to play (Deepgram's for its clip: "w200" for the test's tone); the session must be told at
-// its open and at each wake that earlier results are held, muted once an answer no back question
+// its open and at each wake that no earlier result is held, muted once an answer no back question
 // follows has had 10 s with no loud frame, and unmuted at the next question, with no mute between
 // a question and the back question after it; and a call GPT-Live makes must be answered refused,
 // with nothing run. The control, without -product, declares no function and sends no seed, and
@@ -138,7 +138,7 @@ func TestTheProductModeOpensSessionsAsTheUnitDoes(t *testing.T) {
 		if !seeded {
 			t.Errorf("session.start's input %+v holds no seed with the question's words, w200", start.Session.Input)
 		}
-		held := "context: " + voice.HeldResultsContext
+		held := "context: " + voice.HeldResultsContext(nil)
 		if got, wantSteps := sessionSteps(events), []string{held, "mute", "unmute", held, "mute", "close"}; !reflect.DeepEqual(got, wantSteps) {
 			t.Errorf("the session's steps are %q, want %q", got, wantSteps)
 		}

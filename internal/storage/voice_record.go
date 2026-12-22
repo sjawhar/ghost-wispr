@@ -277,6 +277,15 @@ func (s *SQLiteStore) ClearHeld(sessionID string) error {
 	return nil
 }
 
+// ClearHeldResult ends held result id: the room has heard what it holds, so
+// it waits for nobody any more.
+func (s *SQLiteStore) ClearHeldResult(id int64) error {
+	if _, err := s.db.Exec(`UPDATE voice_record SET held = 0 WHERE id = ? AND held != 0`, id); err != nil {
+		return fmt.Errorf("clear held result %d: %w", id, err)
+	}
+	return nil
+}
+
 // MarkVoiceReplyAnnounced claims an unannounced held reply only while its
 // session is active and its event has not been erased.
 func (s *SQLiteStore) MarkVoiceReplyAnnounced(id int64, at time.Time) (bool, error) {

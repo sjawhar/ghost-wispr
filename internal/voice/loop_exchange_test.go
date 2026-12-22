@@ -71,7 +71,7 @@ func TestAWakeOpensOrUnmutesTheSession(t *testing.T) {
 			t.Errorf("%d wake_heard lines, want one a wake", n)
 		}
 		eventually(t, "the held-results context at each wake", func() bool {
-			return slices.Contains(c.contextsNow(), HeldResultsContext)
+			return slices.Contains(c.contextsNow(), HeldResultsContext(nil))
 		})
 	})
 	t.Run("a session an exchange", func(t *testing.T) {

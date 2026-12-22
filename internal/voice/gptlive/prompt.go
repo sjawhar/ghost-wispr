@@ -2,6 +2,7 @@ package gptlive
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -31,13 +32,12 @@ func backendInstructions(functions []tools.Function) string {
 	return strings.Join(append(lines, tools.Routing(functions)...), "\n")
 }
 
+// seedInput is a session's input: its saved conversation and the room's last
+// words. Its held results are not in it: as assistant messages they read as
+// words the room heard, and "Wispr, go ahead" then repeated those. The loop
+// tells the session which results the room has not heard as it opens
+// (voice.HeldResultsContext).
 func seedInput(seed voice.Seed) []initialItem {
-	held := make([]initialItem, 0, len(seed.Held))
-	for i := range seed.Held {
-		if text := strings.TrimSpace(seed.Held[i].Text); text != "" {
-			held = append(held, seedMessage("assistant", text))
-		}
-	}
 	turns := make([]initialItem, 0, len(seed.Turns)+len(seed.Recent))
 	for i := range seed.Turns {
 		turn := &seed.Turns[i]
@@ -54,7 +54,7 @@ func seedInput(seed voice.Seed) []initialItem {
 			turns = append(turns, seedMessage("user", text))
 		}
 	}
-	return boundedSeed(held, turns)
+	return boundedSeed(turns)
 }
 
 func seedRole(role string) string {
@@ -72,18 +72,11 @@ func seedMessage(role, text string) initialItem {
 	return initialItem{Type: "message", Role: role, Content: []itemContent{{Type: contentType, Text: text}}}
 }
 
-func boundedSeed(held, turns []initialItem) []initialItem {
+func boundedSeed(turns []initialItem) []initialItem {
 	used := 0
-	held = keepNewest(held, &used, maxSeedMessages)
-	turns = keepNewest(turns, &used, maxSeedMessages-len(held))
-	out := make([]initialItem, 0, len(held)+len(turns))
-	for i := len(turns) - 1; i >= 0; i-- {
-		out = append(out, turns[i])
-	}
-	for i := len(held) - 1; i >= 0; i-- {
-		out = append(out, held[i])
-	}
-	return out
+	turns = keepNewest(turns, &used, maxSeedMessages)
+	slices.Reverse(turns)
+	return turns
 }
 
 func keepNewest(items []initialItem, used *int, room int) []initialItem {

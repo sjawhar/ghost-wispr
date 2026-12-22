@@ -7,7 +7,6 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive/gptlivetest"
@@ -466,16 +465,15 @@ func TestContextUsesAByteSafeBoundWithoutSplittingRunes(t *testing.T) {
 	}
 }
 
-func TestSeedUsesAByteSafeBoundAndKeepsNewestHeldResults(t *testing.T) {
+func TestSeedUsesAByteSafeBoundAndKeepsTheNewestTurn(t *testing.T) {
 	fixture := newFixture(t)
 	start := &voice.Start{SessionID: "recording-1", Out: fixture.output, Seed: voice.Seed{
-		Held:  []storage.VoiceItem{{Text: "Older held result."}, {Text: strings.Repeat("🙂", 2100) + "newest held result"}},
-		Turns: []voice.SeedTurn{{Role: "user", Text: "Older room turn."}},
+		Turns: []voice.SeedTurn{{Role: "user", Text: "Older room turn."}, {Role: "user", Text: strings.Repeat("🙂", 2100) + "newest room turn"}},
 	}}
 	conversation, _, sent := openWithStart(t, fixture, start)
 	defer closeConversation(t, conversation)
 	if len(sent.Session.Input) == 0 {
-		t.Fatal("Seed discarded the newest held result instead of bounding it")
+		t.Fatal("Seed discarded the newest turn instead of bounding it")
 	}
 	total := 0
 	for _, item := range sent.Session.Input {
@@ -488,8 +486,8 @@ func TestSeedUsesAByteSafeBoundAndKeepsNewestHeldResults(t *testing.T) {
 		t.Fatalf("Seed has %d UTF-8 bytes, want at most 8192 conservative tokens", total)
 	}
 	last := sent.Session.Input[len(sent.Session.Input)-1]
-	if !strings.HasSuffix(last.Text, "newest held result") || last.Role != "assistant" || last.ContentType != "output_text" {
-		t.Fatalf("newest bounded held result = %+v", last)
+	if !strings.HasSuffix(last.Text, "newest room turn") || last.Role != "user" || last.ContentType != "input_text" {
+		t.Fatalf("newest bounded turn = %+v", last)
 	}
 }
 

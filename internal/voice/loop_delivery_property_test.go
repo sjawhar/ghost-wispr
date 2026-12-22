@@ -111,7 +111,10 @@ func TestDeliveryContractProperty(t *testing.T) {
 				id := uint64(100 + speech)
 				count := 1 + rng.IntN(4)
 				for i := range count {
-					key := fmt.Sprintf("s%df%d", speech, i)
+					// Letters alone: each key is one word of its own, which no
+					// other fragment's words hold, so the room hearing one
+					// fragment ends no held row of another (heardHeldLocked).
+					key := fmt.Sprintf("s%cf%c", 'a'+speech, 'a'+i)
 					if i == 1 {
 						c.send(TalkEvent{Kind: SpeechStarted, Speech: id})
 					}
@@ -198,7 +201,7 @@ func TestDeliveryContractProperty(t *testing.T) {
 				eventually(t, "second exchange", r.exchangeOpen)
 				owner := uint64(900 + trial)
 				c.send(TalkEvent{Kind: SpeechStarted, Speech: owner})
-				key := fmt.Sprintf("new%d", trial)
+				key := fmt.Sprintf("new%c", 'a'+trial)
 				c.send(propertySaid(key, owner))
 				model = append(model, modelFragment{key: key, speech: owner, status: "delivery_pending", exchange: 2, from: nextFrom, to: nextTo})
 				c.send(TalkEvent{Kind: SpeechEnded, Speech: owner})

@@ -668,7 +668,7 @@ func TestAWakeOpensOrUnmutesTheSession(t *testing.T) {
 		!slices.ContainsFunc(c.start.Session.Delegation.Responses.Tools, func(tool gptlivetest.Tool) bool { return tool.Name == "dispatch_read" }) {
 		t.Errorf("session.start %s, want %s with Responses delegation and the function set's functions", c.start.Raw, gptlive.DefaultModel)
 	}
-	waitUntil(t, "the held-results context at the open", func() bool { return slices.Contains(c.contexts(), voice.HeldResultsContext) })
+	waitUntil(t, "the held-results context at the open", func() bool { return slices.Contains(c.contexts(), voice.HeldResultsContext(nil)) })
 	c.answer(t, "On Friday.")
 	r.quiet()
 	c.waitFor(t, "the input muted after the exchange", gptlivetest.SessionMute, 1)
@@ -678,7 +678,7 @@ func TestAWakeOpensOrUnmutesTheSession(t *testing.T) {
 	waitUntil(t, "the held-results context at the unmute", func() bool {
 		n := 0
 		for _, text := range c.contexts() {
-			if text == voice.HeldResultsContext {
+			if text == voice.HeldResultsContext(nil) {
 				n++
 			}
 		}

@@ -812,6 +812,17 @@ func (r *fakeLoopRecorder) SetVoiceDelivery(id int64, text, status string, held 
 
 func (*fakeLoopRecorder) ClearHeld(string) error { return nil }
 
+func (r *fakeLoopRecorder) ClearHeldResult(id int64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range r.items {
+		if r.items[i].ID == id {
+			r.items[i].Held = false
+		}
+	}
+	return nil
+}
+
 func (*fakeLoopRecorder) VoiceItemByEvent(string) (storage.VoiceItem, bool, error) {
 	return storage.VoiceItem{}, false, nil
 }

@@ -110,6 +110,7 @@ type Recorder interface {
 	VoiceItems(string) ([]storage.VoiceItem, error)
 	SetVoiceDelivery(int64, string, string, bool, int, time.Time, time.Time) (bool, error)
 	ClearHeld(string) error
+	ClearHeldResult(int64) error
 	VoiceItemByEvent(string) (storage.VoiceItem, bool, error)
 	MarkVoiceReplyAnnounced(int64, time.Time) (bool, error)
 	VoiceReplyByEvent(string) (storage.VoiceItem, bool, error)

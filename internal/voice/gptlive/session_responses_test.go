@@ -418,13 +418,17 @@ func TestACallReportsItsDelegationsTime(t *testing.T) {
 	}
 }
 
-func TestTheSeedKeepsHeldResultsWithinTheBound(t *testing.T) {
+// TestTheSeedKeepsTheRoomWithinTheBound fails if the seed passes its bound,
+// drops the recent room before older turns, sends a system role, or carries a
+// held result: as an assistant message it reads as words the room heard, and
+// the loop tells the session its held results instead.
+func TestTheSeedKeepsTheRoomWithinTheBound(t *testing.T) {
 	fixture := newFixture(t)
 	start := &voice.Start{
 		SessionID: "recording-1",
 		Out:       fixture.output,
 		Seed: voice.Seed{
-			Held:   []storage.VoiceItem{{Held: true, Text: "The held result must remain."}},
+			Held:   []storage.VoiceItem{{Held: true, Text: "The held result is not seeded."}},
 			Recent: []voice.TurnText{{Speaker: 7, Text: "The recent room turn must remain."}},
 		},
 	}
@@ -442,14 +446,14 @@ func TestTheSeedKeepsHeldResultsWithinTheBound(t *testing.T) {
 		t.Fatalf("seed has %d messages, want at most 128", len(sent.Session.Input))
 	}
 	var text strings.Builder
-	heldOutput, normalizedSystem := false, false
+	normalizedSystem := false
 	for _, item := range sent.Session.Input {
 		text.WriteString(item.Text)
 		if item.Role == "system" {
 			t.Fatal("seed sent a system role to the delegated response")
 		}
-		if item.Text == "The held result must remain." {
-			heldOutput = item.Role == "assistant" && item.ContentType == "output_text"
+		if item.Text == "The held result is not seeded." {
+			t.Fatalf("the seed carries the held result as %s %s", item.Role, item.ContentType)
 		}
 		if item.Text == "System turns become room context." {
 			normalizedSystem = item.Role == "user" && item.ContentType == "input_text"
@@ -458,11 +462,11 @@ func TestTheSeedKeepsHeldResultsWithinTheBound(t *testing.T) {
 	if len([]rune(text.String())) > 8192 {
 		t.Fatalf("seed has %d conservative tokens, want at most 8192", len([]rune(text.String())))
 	}
-	if !strings.Contains(text.String(), "The held result must remain.") || !strings.Contains(text.String(), "The recent room turn must remain.") {
-		t.Fatal("seed dropped a held result or recent room turn before older turns")
+	if !strings.Contains(text.String(), "The recent room turn must remain.") {
+		t.Fatal("seed dropped the recent room turn before older turns")
 	}
-	if !heldOutput || !normalizedSystem {
-		t.Fatalf("seed formats held output=%t and normalized system=%t", heldOutput, normalizedSystem)
+	if !normalizedSystem {
+		t.Fatal("seed did not normalize a system turn to room context")
 	}
 	if !strings.Contains(text.String(), "turn-299") || strings.Contains(text.String(), "turn-000") {
 		t.Fatal("seed did not retain the newest turns and discard the oldest")

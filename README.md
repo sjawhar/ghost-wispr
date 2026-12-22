@@ -714,7 +714,9 @@ receives it only while it has a live holder; an unresponsive session can still r
 `other`, `unknown` when its read fails, or `unavailable` without a configured light), which voice runs,
 the held results, and this section as GPT-Live's help. A wake opens GPT-Live's session, seeded with the
 conversation the unit saved of this recording session and the last 2 minutes of the transcript, or
-unmutes the session already open. GPT-Live sends silence between its answers; the unit plays an
+unmutes the session already open. As the session opens and at each wake, GPT-Live is told the
+held results the room has not heard, word for word, or that none is held, and that the room heard
+everything else it said: on "Wispr, go ahead" it says only those. GPT-Live sends silence between its answers; the unit plays an
 answer from just before its first voiced audio to 2 s after its last, and plays none of the
 silence between. Its input flows from the wake until 10 s pass with no room speech after
 GPT-Live's last voiced audio, or 4 s with no word after the wake; then the unit mutes it, and the
@@ -730,7 +732,10 @@ It plays only during an exchange: an answer that comes after its exchange ended 
 and GPT-Live is told that the room has not heard it. Agent replies and other messages to the unit
 also become held results. While recording, the answer sound plays and LED 2 flashes for up to
 60 seconds; ask "Wispr, go ahead" to hear a result. Held results stay available until the recording
-session ends. The session closes after
+session ends, or until the room hears one: once the words of Wispr that the room heard after a
+result was held hold most of the result's words, on "Wispr, go ahead" or in another answer, the
+result waits no more. `wispr_state` no longer lists it, GPT-Live is no longer told of it, and LED 2
+stops flashing once no result waits. The session closes after
 2 minutes muted with nothing playing or pending, when the recording session ends, and when OpenAI
 ends it; the next wake opens a new one from what the unit saved. Other speech
 (`POST /api/tts/speak`) waits while an exchange is open. The session's page lists what the room
@@ -860,7 +865,8 @@ What the voice hears, and where the room's words go:
 - Voice B, speech-to-speech (`voice.engine: gptlive`), sends room audio to OpenAI's GPT-Live during an exchange only,
   while the light reads red, from the wake phrase on: nothing said before the wake phrase goes.
   When a session opens, the last 2 minutes of the transcript and the conversation the unit saved of this recording session go to OpenAI with it,
-  at most 128 messages and 8,192 tokens in all. Any part of the transcript the backend reads with `transcript`, the summaries and
+  at most 128 messages and 8,192 tokens in all, and the held results of this recording session go
+  to OpenAI then and at each wake. Any part of the transcript the backend reads with `transcript`, the summaries and
   titles it reads with `past_meetings`, and what `wispr_state` says go to OpenAI too. The backend's search words go to OpenAI's web search;
   its Dispatch search words and reads go to Dispatch, and what Dispatch returns goes to OpenAI.
   A requested write sends its text to Dispatch; deleting the local recording or transcript does
