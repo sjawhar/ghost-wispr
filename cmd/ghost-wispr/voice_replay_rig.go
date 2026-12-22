@@ -117,7 +117,7 @@ func newReplayRig(ctx context.Context, rc *replayRigConfig) (_ *replayRig, err e
 		projects = keys
 	}
 	r.output = audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
-		return pacedSilence{rate: replaySpeakerRate}, replaySpeakerRate, nil
+		return &pacedSilence{rate: replaySpeakerRate}, replaySpeakerRate, nil
 	}})
 	r.unwatch = watchSpeech(r.output, rc.log)
 	gate := newCaptureGate(nil, nil, nil)

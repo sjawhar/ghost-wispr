@@ -16,7 +16,7 @@ import (
 // one timing line, whether the loop or an external TTS request owns it.
 func TestSharedVoiceOutputTimesEachSpeechEndOnce(t *testing.T) {
 	output := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
-		return pacedSilence{rate: 48000}, 48000, nil
+		return &pacedSilence{rate: 48000}, 48000, nil
 	}})
 	t.Cleanup(func() { _ = output.Close() })
 	var mu sync.Mutex

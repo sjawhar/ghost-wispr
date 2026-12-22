@@ -129,7 +129,7 @@ func (r *productRig) run(t *testing.T, questions []string, interrupt bool, statu
 		deepgram: &timelineDeepgram{url: srv.URL + "/v1/listen?" + timelineDeepgramQuery, client: srv.Client()},
 		output: func() *audio.Output {
 			return audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
-				return pacedSilence{rate: gptlive.SampleRate}, gptlive.SampleRate, nil
+				return &pacedSilence{rate: gptlive.SampleRate}, gptlive.SampleRate, nil
 			}})
 		},
 	}
