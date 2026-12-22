@@ -477,3 +477,32 @@ func TestNoteTargetsOfTwoMeetingsOnOneDay(t *testing.T) {
 		t.Fatalf("the day's second meeting's targets = %+v, want meeting-2026-11-19-2", targets)
 	}
 }
+
+// TestRemoveNoteTarget fails if a withdrawal of a meeting's notes from an
+// issue does not keep when and at whose request, keeps a second
+// withdrawal over the first, or takes an issue never asked for.
+func TestRemoveNoteTarget(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	m := openTestMeeting(t, store, meetingClock)
+	if err := store.AddNoteTarget(ctx, m.ID, "LINUX-2718", "Jason", meetingClock); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RemoveNoteTarget(ctx, m.ID, "linux-2718", "Sami", meetingClock.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RemoveNoteTarget(ctx, m.ID, "LINUX-2718", "Aditya", meetingClock.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := store.NoteTargets(ctx, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 1 || targets[0].WithdrawnAt == nil || !targets[0].WithdrawnAt.Equal(meetingClock.Add(time.Minute)) || targets[0].WithdrawnBy != "Sami" {
+		t.Fatalf("targets = %+v, want LINUX-2718 withdrawn at +1m by Sami", targets)
+	}
+	if err := store.RemoveNoteTarget(ctx, m.ID, "INFRA-3416", "Sami", meetingClock); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("withdrawing an issue never asked for = %v, want sql.ErrNoRows", err)
+	}
+}

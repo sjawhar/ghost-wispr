@@ -120,6 +120,11 @@ type NoteTarget struct {
 	Requester      string    `json:"requester"`
 	RequestedAt    time.Time `json:"requested_at"`
 	WrittenVersion int       `json:"written_version"`
+	// WithdrawnAt is when WithdrawnBy asked to take the notes off the issue
+	// (RemoveNoteTarget); nil while they stay. A withdrawn issue gets no
+	// further version of the notes.
+	WithdrawnAt *time.Time `json:"withdrawn_at,omitempty"`
+	WithdrawnBy string     `json:"withdrawn_by,omitempty"`
 }
 
 // meetingTime is the text form of a meeting's times: fixed width, so text
@@ -210,6 +215,8 @@ func migrateMeetings(db *sql.DB) error {
 			requester TEXT NOT NULL,
 			requested_at TEXT NOT NULL,
 			written_version INTEGER NOT NULL DEFAULT 0,
+			withdrawn_at TEXT NOT NULL DEFAULT '',
+			withdrawn_by TEXT NOT NULL DEFAULT '',
 			PRIMARY KEY (meeting_id, key)
 		);
 	`); err != nil {
@@ -725,7 +732,7 @@ func (s *SQLiteStore) AddNoteTarget(ctx context.Context, meetingID, key, request
 // NoteTargets lists the issues asked to hold meeting meetingID's notes, as
 // they were asked for.
 func (s *SQLiteStore) NoteTargets(ctx context.Context, meetingID string) ([]NoteTarget, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT meeting_id, key, artifact_slug, requester, requested_at, written_version
+	rows, err := s.db.QueryContext(ctx, `SELECT meeting_id, key, artifact_slug, requester, requested_at, written_version, withdrawn_at, withdrawn_by
 		FROM meeting_note_targets WHERE meeting_id = ? ORDER BY rowid`, meetingID)
 	if err != nil {
 		return nil, fmt.Errorf("list the note targets of meeting %s: %w", meetingID, err)
@@ -734,9 +741,12 @@ func (s *SQLiteStore) NoteTargets(ctx context.Context, meetingID string) ([]Note
 	targets := []NoteTarget{}
 	for rows.Next() {
 		var target NoteTarget
-		var requestedAt string
-		if err := rows.Scan(&target.MeetingID, &target.Key, &target.ArtifactSlug, &target.Requester, &requestedAt, &target.WrittenVersion); err != nil {
+		var requestedAt, withdrawnAt string
+		if err := rows.Scan(&target.MeetingID, &target.Key, &target.ArtifactSlug, &target.Requester, &requestedAt, &target.WrittenVersion, &withdrawnAt, &target.WithdrawnBy); err != nil {
 			return nil, fmt.Errorf("list the note targets of meeting %s: %w", meetingID, err)
+		}
+		if target.WithdrawnAt, err = optionalMeetingTime(withdrawnAt); err != nil {
+			return nil, fmt.Errorf("read the note target %s of meeting %s: %w", target.Key, meetingID, err)
 		}
 		if target.RequestedAt, err = time.Parse(time.RFC3339Nano, requestedAt); err != nil {
 			return nil, fmt.Errorf("read the note target %s of meeting %s: %w", target.Key, meetingID, err)
@@ -747,6 +757,29 @@ func (s *SQLiteStore) NoteTargets(ctx context.Context, meetingID string) ([]Note
 		return nil, fmt.Errorf("list the note targets of meeting %s: %w", meetingID, err)
 	}
 	return targets, nil
+}
+
+// RemoveNoteTarget records that requester ("" when no name was heard)
+// asked at at to take meeting meetingID's notes off issue key: the issue
+// gets no further version of them. A target withdrawn already keeps its
+// first withdrawal; an issue never asked for is sql.ErrNoRows.
+func (s *SQLiteStore) RemoveNoteTarget(ctx context.Context, meetingID, key, requester string, at time.Time) error {
+	key, err := issueKey(key)
+	if err != nil {
+		return fmt.Errorf("take the notes of meeting %s off an issue: %w", meetingID, err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE meeting_note_targets SET withdrawn_at = ?, withdrawn_by = ? WHERE meeting_id = ? AND key = ? AND withdrawn_at = ''`,
+		formatMeetingTime(at), strings.TrimSpace(requester), meetingID, key); err != nil {
+		return fmt.Errorf("take the notes of meeting %s off %s: %w", meetingID, key, err)
+	}
+	var known int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM meeting_note_targets WHERE meeting_id = ? AND key = ?`, meetingID, key).Scan(&known); err != nil {
+		return fmt.Errorf("take the notes of meeting %s off %s: %w", meetingID, key, err)
+	}
+	if known == 0 {
+		return fmt.Errorf("take the notes of meeting %s off %s: %w", meetingID, key, sql.ErrNoRows)
+	}
+	return nil
 }
 
 // MarkNoteWritten records that version of meeting meetingID's notes is the
