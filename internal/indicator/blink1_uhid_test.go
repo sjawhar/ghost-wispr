@@ -11,7 +11,7 @@ package indicator
 // and build only with -tags uhid:
 //
 //	docker run --rm --init --privileged -e GODEBUG=asyncpreemptoff=1 \
-//	  -v "$PWD":/src -w /src golang:1.25 \
+//	  -v "$PWD":/src -w /src golang:1.26 \
 //	  go test -tags uhid -run Uhid -count=1 -v ./internal/indicator/
 
 import (
