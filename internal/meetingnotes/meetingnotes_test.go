@@ -1,0 +1,101 @@
+package meetingnotes
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/storage"
+)
+
+var transcript = []string{
+	"[0:00:05] Speaker 0: We should try the canary rollout plan on billing and see whether it holds this week.",
+	"[0:10:00] Speaker 1: Aditya, you take the load test report, plan by tomorrow?",
+}
+
+func goodNotes() *storage.Notes {
+	return &storage.Notes{
+		Attendees:     []storage.NotesAttendee{{Name: "Aditya", HowNamed: storage.NamedMentioned}},
+		BottomLine:    []string{"The team will try the canary-rollout plan on billing.", "Aditya plans the load-test report.", "Pager rotas need names."},
+		Decisions:     []storage.NotesDecision{{Text: "Try the canary-rollout plan on billing and watch whether it holds", Status: storage.DecisionAgreedDirection, Time: "0:00:05"}},
+		ActionItems:   []storage.NotesActionItem{{ItemID: 3, Text: "Plan for the load-test report", Owner: "Aditya", Due: "2026-11-20", Time: "0:10:00", Settled: true}},
+		OpenQuestions: []storage.NotesQuestion{{Text: "Does a vendor contract allow weekend deploys?", Owner: "Aditya", Time: "0:20:00"}},
+		Topics:        []storage.NotesTopic{{Title: "Canary rollout", Body: "The plan sends traffic slowly toward the new build."}},
+		Issues:        []string{"LINUX-2718"},
+	}
+}
+
+// TestCheckTakesNotesInTheirShape fails if Check refuses notes in R8's
+// shape that quote nobody.
+func TestCheckTakesNotesInTheirShape(t *testing.T) {
+	if err := Check(goodNotes(), transcript); err != nil {
+		t.Fatalf("Check of good notes: %v", err)
+	}
+}
+
+// TestCheckRefusesNotesOutOfShape fails if Check takes notes that quote
+// someone (a quoted sentence, the c-notes check's planted control, or a
+// sentence of the transcript), or that break R8's shape.
+func TestCheckRefusesNotesOutOfShape(t *testing.T) {
+	for name, change := range map[string]func(n *storage.Notes){
+		"a planted quoted sentence": func(n *storage.Notes) {
+			n.BottomLine[1] = `Sami said "we ship it on Friday".`
+		},
+		"curly quotes in a topic": func(n *storage.Notes) { n.Topics[0].Body = "He called it “the loop”." },
+		"a transcript sentence without marks": func(n *storage.Notes) {
+			n.Decisions[0].Text = "We should try the canary rollout plan on billing and see whether it holds"
+		},
+		"two bottom line statements": func(n *storage.Notes) { n.BottomLine = n.BottomLine[:2] },
+		"six bottom line statements": func(n *storage.Notes) {
+			n.BottomLine = append(n.BottomLine, "d", "e", "f")
+		},
+		"an unknown status":         func(n *storage.Notes) { n.Decisions[0].Status = "agreed" },
+		"no time":                   func(n *storage.Notes) { n.ActionItems[0].Time = "" },
+		"a time in another form":    func(n *storage.Notes) { n.OpenQuestions[0].Time = "23:15" },
+		"an attendee with no how":   func(n *storage.Notes) { n.Attendees[0].HowNamed = "" },
+		"a topic with no body":      func(n *storage.Notes) { n.Topics[0].Body = " " },
+		"an item with no text":      func(n *storage.Notes) { n.ActionItems[0].Text = "" },
+		"a quote in an owner field": func(n *storage.Notes) { n.ActionItems[0].Owner = `"Aditya"` },
+	} {
+		t.Run(name, func(t *testing.T) {
+			n := goodNotes()
+			change(n)
+			if err := Check(n, transcript); err == nil {
+				t.Fatalf("Check took notes with %s", name)
+			}
+		})
+	}
+}
+
+// TestMarkdown fails if the notes a person reads lose a section, put them
+// out of R8's order, or do not show a status, an owner, a date, a time or
+// a filed key; or if notes not made yet read as notes.
+func TestMarkdown(t *testing.T) {
+	end := time.Date(2026, 11, 20, 0, 20, 0, 0, time.UTC)
+	m := &storage.Meeting{Title: "billing planning", StartAt: time.Date(2026, 11, 19, 23, 10, 0, 0, time.UTC), EndAt: &end}
+	n := goodNotes()
+	n.ActionItems = append(n.ActionItems, storage.NotesActionItem{Text: "Ask for a second pager name", Time: "0:30:00", FiledKey: "LINUX-2720"})
+	got := Markdown(m, n)
+	order := []string{
+		"# billing planning", "2026-11-19 23:10 to 00:20 UTC. Issues: LINUX-2718.",
+		"## Attendees", "- Aditya (named in the meeting)",
+		"## Bottom line", "- The team will try the canary-rollout plan on billing.",
+		"## Decisions", "- **Agreed direction** (0:00:05): Try the canary-rollout plan",
+		"## Action items", "- Aditya: Plan for the load-test report, by 2026-11-20 (0:10:00). Owner said yes.",
+		"- No owner yet: Ask for a second pager name (0:30:00). Filed as LINUX-2720.",
+		"## Open questions", "- Does a vendor contract allow weekend deploys? (0:20:00). Aditya finds out.",
+		"## Canary rollout", "The plan sends traffic slowly",
+	}
+	at := 0
+	for _, want := range order {
+		i := strings.Index(got[at:], want)
+		if i < 0 {
+			t.Fatalf("Markdown lacks %q after byte %d:\n%s", want, at, got)
+		}
+		at += i + len(want)
+	}
+	empty := Markdown(&storage.Meeting{StartAt: m.StartAt}, nil)
+	if !strings.HasPrefix(empty, "# Meeting of 2026-11-19\n") || strings.Contains(empty, "## ") || !strings.Contains(empty, "not made yet") {
+		t.Fatalf("Markdown with no notes:\n%s", empty)
+	}
+}
