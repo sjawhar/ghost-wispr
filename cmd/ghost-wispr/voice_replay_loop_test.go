@@ -95,8 +95,8 @@ func heardBlocks(heard map[int]int, least int) []int {
 // fakeLoopback is the ALSA loopback in a replay test: what is played into
 // its device 1 comes out of its device 0, a buffer of the capture's every
 // buffer's time, silence where nothing was played. The playback takes each
-// frame in the time it plays, as a device does; started is when it took its
-// first frame holding a marker block.
+// frame in the time it plays, on its device's clock (loopbackPlayback);
+// started is when it played its first frame holding a marker block.
 type fakeLoopback struct {
 	rate int
 
@@ -114,7 +114,7 @@ func (l *fakeLoopback) Playback(card string) (audio.PlaybackStream, int, error) 
 	l.mu.Lock()
 	l.opened = append(l.opened, "playback "+card)
 	l.mu.Unlock()
-	return loopbackPlayback{l: l}, l.rate, nil
+	return &loopbackPlayback{l: l}, l.rate, nil
 }
 
 func (l *fakeLoopback) Capture(card string, rate, frames int) (micStreamer, error) {
@@ -135,22 +135,42 @@ func (l *fakeLoopback) playedBlocks() []int {
 	return heardBlocks(l.played, int(markerBlock.Seconds()*loopRate))
 }
 
-type loopbackPlayback struct{ l *fakeLoopback }
+// loopbackHeld is how much audio the loopback's playback device holds: the
+// buffer of the replay's ALSA PCM (audio.OpenSpeakerStream), eight periods
+// of 10 ms.
+const loopbackHeld = 80 * time.Millisecond
 
-func (p loopbackPlayback) Write(frame []int16) error {
+// loopbackPlayback is one stream of the loopback's device 1. Its clock runs
+// at its rate from its first frame, whatever the writer's pace: a write
+// returns once the device has played the frame, and one that comes late, by
+// no more than the device holds, finds its frame due and returns at once, as
+// the device played on from what it held. A write later than that finds the
+// device run dry, and the device plays on from it. A sleep after each frame
+// instead lost each write's lateness: under load the room played at about
+// 80% of its speed, and its last words reached the loop over 2 s late.
+type loopbackPlayback struct {
+	l    *fakeLoopback
+	next time.Time // when the device plays the next frame written
+}
+
+func (p *loopbackPlayback) Write(frame []int16) error {
+	if now := time.Now(); now.Sub(p.next) > loopbackHeld {
+		p.next = now
+	}
 	p.l.mu.Lock()
 	p.l.pending = append(p.l.pending, frame...)
 	blocksOf(frame, p.l.played)
 	if p.l.started.IsZero() && slices.ContainsFunc(frame, func(v int16) bool { return markerOf(v) >= 0 }) {
-		p.l.started = time.Now()
+		p.l.started = p.next
 	}
 	p.l.mu.Unlock()
-	time.Sleep(samplesDuration(len(frame), p.l.rate))
+	p.next = p.next.Add(samplesDuration(len(frame), p.l.rate))
+	time.Sleep(time.Until(p.next))
 	return nil
 }
 
-func (loopbackPlayback) Drop() (int, error) { return 0, nil }
-func (loopbackPlayback) Close() error       { return nil }
+func (*loopbackPlayback) Drop() (int, error) { return 0, nil }
+func (*loopbackPlayback) Close() error       { return nil }
 
 // loopbackCapture is the loopback's device 0 as the unit's microphone code
 // drives it (micStreamer).
