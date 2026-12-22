@@ -1,6 +1,7 @@
 package voice
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"testing"
@@ -10,12 +11,13 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
-// The rows of Sol's review of #316 that run on the loop and its fakes.
+// The rows of Sol's reviews of #316 that run on the loop and its fakes.
 
 // TestADuplicateCallIDLeavesTheFirstCancellable fails if a second call with
 // the ID of one still running takes its place in the loop: a pause then
 // cancels the second, and the first, perhaps a write still summarizing,
-// runs on and posts after the stop (finding 1). The duplicate is refused.
+// runs on and posts after the stop (finding 1). The duplicate is dropped,
+// its row refused.
 func TestADuplicateCallIDLeavesTheFirstCancellable(t *testing.T) {
 	runParallel(t)
 	r := newLoopRig(t, true, nil)
@@ -25,18 +27,18 @@ func TestADuplicateCallIDLeavesTheFirstCancellable(t *testing.T) {
 	r.tools.waitRun(t)
 	first := r.tools.ctxOf("same")
 	c.call(t, "same", r.clock.Now())
-	refused := func() bool {
-		return slices.ContainsFunc(c.answersNow(), func(a fakeAnswer) bool {
-			return a.callID == "same" && a.result.Status == tools.StatusRefused
+	eventually(t, "the duplicate refused or run", func() bool {
+		refused := slices.ContainsFunc(r.rec.rows("call"), func(row storage.VoiceItem) bool {
+			return row.Status == string(tools.StatusRefused) && row.Text == refusedDuplicate
 		})
-	}
-	eventually(t, "the duplicate refused or run", func() bool { return refused() || len(r.tools.runsNow()) == 2 })
+		return refused || len(r.tools.runsNow()) == 2
+	})
 	r.l.Stop("button")
 	if first.Err() == nil {
 		t.Fatal("the first call still runs after the stop: its duplicate took its cancel handle")
 	}
-	if n := len(r.tools.runsNow()); n != 1 || !refused() {
-		t.Errorf("the function set ran %d calls with the ID, the duplicate refused %v: want the first alone, the duplicate refused", n, refused())
+	if n := len(r.tools.runsNow()); n != 1 {
+		t.Errorf("the function set ran %d calls with the ID, want the first alone", n)
 	}
 }
 
@@ -100,11 +102,13 @@ func TestAResultSaidInFragmentsEndsItsHold(t *testing.T) {
 	}
 }
 
-// TestAnOldKeptBackAnswerLeavesNewWorkCounted fails if an older exchange's
-// answer, kept back for the newer exchange's end, makes the loop ignore all
-// of the conversation's pending work, the newer question's delegation among
-// it: the newer exchange then ends after its quiet, and its answer is held
-// (finding 4). The control has only the old answer's work pending.
+// TestAnOldKeptBackAnswerLeavesNewWorkCounted fails if older answers, kept
+// back for the newer exchange's end, make the loop ignore the newer
+// question's work: two answers of one older delegation, kept back, once
+// hid the newer question's delegation, as calls were taken from a count of
+// delegations; the newer exchange then ended after its quiet, and its answer
+// was held (findings 4, and 1 of the fix check). The control has no work
+// pending.
 func TestAnOldKeptBackAnswerLeavesNewWorkCounted(t *testing.T) {
 	runParallel(t)
 	for _, tc := range []struct {
@@ -113,26 +117,29 @@ func TestAnOldKeptBackAnswerLeavesNewWorkCounted(t *testing.T) {
 		open    bool
 	}{
 		{"the newer question's delegation still runs", 2, true},
-		{"control: only the old answer's work is pending", 1, false},
+		{"control: no work pending", 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newLoopRig(t, true, nil)
 			r.tools.hold = true
 			c := r.wake("what is happening with INFRA-1027?")
-			c.call(t, "old", r.clock.Now())
+			c.call(t, "old-1", r.clock.Now())
 			r.tools.waitRun(t)
-			c.setPending(1)
+			c.call(t, "old-2", r.clock.Now())
+			r.tools.waitRun(t)
+			c.setPending(1) // one delegation made both calls
 			c.say(t, "Let me check.")
 			r.quietPastWork()
 			eventually(t, "the first exchange to end", func() bool { return !r.exchangeOpen() })
 			r.hear("Wispr, what is the budget?", true)
 			eventually(t, "the second exchange", r.exchangeOpen)
 			c.setPending(tc.pending)
-			r.tools.release("old", okResult)
-			eventually(t, "the old answer kept back", func() bool {
+			r.tools.release("old-1", okResult)
+			r.tools.release("old-2", okResult)
+			eventually(t, "the old answers kept back", func() bool {
 				r.l.mu.Lock()
 				defer r.l.mu.Unlock()
-				return r.l.ex != nil && len(r.l.ex.talk.keptBack) == 1
+				return r.l.ex != nil && len(r.l.ex.talk.keptBack) == 2
 			})
 			c.say(t, "Let me look.")
 			r.quiet()
@@ -140,6 +147,44 @@ func TestAnOldKeptBackAnswerLeavesNewWorkCounted(t *testing.T) {
 				t.Fatalf("the newer exchange is open %v 10 s after the voice's last word, want %v", got, tc.open)
 			}
 		})
+	}
+}
+
+// TestAResultHeldMidSpeechEndsOnceTheRoomHearsIt fails if a held result
+// that arrives in the middle of a speech, after "One moment." was heard, is
+// still waiting once the room hears the speech say it: the joined run took
+// its first fragment's time, before the result was held (fix check,
+// finding 2).
+func TestAResultHeldMidSpeechEndsOnceTheRoomHearsIt(t *testing.T) {
+	runParallel(t)
+	r, rec, light := heldRig(t)
+	c := r.wake("check the bridge")
+	const speech = 901
+	c.send(TalkEvent{Kind: SpeechStarted, Speech: speech})
+	c.send(TalkEvent{Kind: Said, Speech: speech, Fragment: "moment", Text: "One moment. "})
+	c.send(TalkEvent{Kind: Delivered, Speech: speech, Fragments: []string{"moment"}, Outcome: OutcomeConfirmed})
+	r.clock.Advance(time.Second)
+	m := message()
+	m.IssuedAt = r.clock.Now()
+	if err := r.l.Deliver(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	waiting := func() bool {
+		return slices.ContainsFunc(heldRows(rec), func(i storage.VoiceItem) bool { return i.Text == "The bridge is ready." })
+	}
+	if !waiting() || !light.lit() {
+		t.Fatalf("control: the reply is held %v, LED 2 %v; want both", waiting(), light.lit())
+	}
+	r.clock.Advance(time.Second)
+	c.send(TalkEvent{Kind: Said, Speech: speech, Fragment: "answer", Text: "The bridge is ready."})
+	c.send(TalkEvent{Kind: Delivered, Speech: speech, Fragments: []string{"answer"}, Outcome: OutcomeConfirmed})
+	c.send(TalkEvent{Kind: SpeechEnded, Speech: speech})
+	drainRecord(t, r)
+	if waiting() {
+		t.Fatal("the result the room heard after it was held still waits in the record")
+	}
+	if light.lit() {
+		t.Fatal("LED 2 still flashes once the room heard the only held result")
 	}
 }
 

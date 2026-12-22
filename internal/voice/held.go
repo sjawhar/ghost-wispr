@@ -355,11 +355,11 @@ func (l *Loop) clearHeldLightLocked() {
 	}
 }
 
-// heardRun is a run of the voice's words that the room heard: when its first
-// fragment came, and its content words (contentWords).
-type heardRun struct {
-	at    time.Time
-	words map[string]bool
+// heardFragment is a fragment of the voice's words that the room heard, and
+// when it came.
+type heardFragment struct {
+	at   time.Time
+	text string
 }
 
 // heardHeldLocked ends, once the writes queued before are done, each held
@@ -368,37 +368,33 @@ type heardRun struct {
 // hold its content (holdsContent), whether the voice said it on "Wispr, go
 // ahead" or told it in an answer. An ended result waits for nobody: the
 // voice is no longer told of it, and with none left waiting LED 2 stops.
-// Adjacent confirmed runs of one speech are one text: GPT-Live decides each
+// Adjacent confirmed runs of one speech are one run: GPT-Live decides each
 // fragment on its own, and a word can span two.
 func (l *Loop) heardHeldLocked(ex *loopExchange) {
 	rec := l.cfg.Recorder
 	if rec == nil || !ex.bound || ex.sessionID == "" || ex.deleted {
 		return
 	}
-	var heard []heardRun
-	var text strings.Builder
-	var at time.Time
-	speech, open := uint64(0), false
+	var heard [][]heardFragment
+	var run []heardFragment
+	speech := uint64(0)
 	flush := func() {
-		if open {
-			heard = append(heard, heardRun{at: at, words: contentWords(text.String())})
+		if len(run) > 0 {
+			heard = append(heard, run)
 		}
-		text.Reset()
-		open = false
+		run = nil
 	}
 	for _, said := range ex.said {
 		if said.status != "" || len(said.fragments) == 0 {
 			flush()
 			continue
 		}
-		if open && said.speech != speech {
+		if len(run) > 0 && said.speech != speech {
 			flush()
 		}
-		if !open {
-			at, speech, open = said.fragments[0].at, said.speech, true
-		}
+		speech = said.speech
 		for _, f := range said.fragments {
-			text.WriteString(f.text)
+			run = append(run, heardFragment{at: f.at, text: f.text})
 		}
 	}
 	flush()
@@ -409,10 +405,11 @@ func (l *Loop) heardHeldLocked(ex *loopExchange) {
 	l.effects.push(func() { l.endHeardResults(rec, sessionID, heard) })
 }
 
-// endHeardResults ends each held result of sessionID whose content the runs
-// in heard that came after it hold, and stops LED 2 when no result of the
-// session waits any more and none was announced meanwhile.
-func (l *Loop) endHeardResults(rec Recorder, sessionID string, heard []heardRun) {
+// endHeardResults ends each held result of sessionID whose content the
+// fragments of the runs in heard that came after it hold, joined within each
+// run, and stops LED 2 when no result of the session waits any more and none
+// was announced meanwhile.
+func (l *Loop) endHeardResults(rec Recorder, sessionID string, heard [][]heardFragment) {
 	l.mu.Lock()
 	generation := l.heldGeneration
 	l.mu.Unlock()
@@ -429,10 +426,14 @@ func (l *Loop) endHeardResults(rec Recorder, sessionID string, heard []heardRun)
 		}
 		said := make(map[string]bool)
 		for _, run := range heard {
-			if run.at.After(item.At) {
-				for w := range run.words {
-					said[w] = true
+			var text strings.Builder
+			for _, f := range run {
+				if f.at.After(item.At) {
+					text.WriteString(f.text)
 				}
+			}
+			for w := range contentWords(text.String()) {
+				said[w] = true
 			}
 		}
 		if !holdsContent(said, contentWords(item.Text)) {

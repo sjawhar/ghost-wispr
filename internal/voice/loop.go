@@ -1857,8 +1857,9 @@ func (ex *loopExchange) calling() bool {
 // settled, or its conversation has work pending (a delegated turn, a
 // response, a call's answer). While the voice works it checks again every
 // loopCheckEvery, and the quiet counts from the first check that finds the
-// work done. An answer kept back for ex's end is pending work that waits for
-// that end: the conversation's count less the kept-back answers is ex's work.
+// work done. The conversation's pending work counts whole: an older
+// exchange's answer kept back for ex's end holds ex open up to loopWorkWait,
+// as no count says which pending work is whose.
 func (l *Loop) quietWaited(ex *loopExchange) {
 	l.mu.Lock()
 	var conv Conversation
@@ -1866,20 +1867,14 @@ func (l *Loop) quietWaited(ex *loopExchange) {
 		conv = tk.conv
 	}
 	l.mu.Unlock()
-	pending := 0
-	if conv != nil {
-		pending = conv.Pending()
-	}
+	pending := conv != nil && conv.Pending() > 0
 	l.mu.Lock()
 	defer l.unlock()
 	if l.closed || ex.ended || l.ex != ex || ex.talk != nil && ex.talk.speaking {
 		return
 	}
-	if ex.talk != nil {
-		pending -= len(ex.talk.keptBack)
-	}
 	now := l.now()
-	working := ex.calling() || pending > 0
+	working := ex.calling() || pending
 	if ex.working && !working {
 		ex.working, ex.workedAt = false, now // the quiet counts from the work's end
 	}
@@ -2222,8 +2217,8 @@ func JoinSaved(saved, more []SeedTurn) []SeedTurn {
 // callLocked takes a function call of tk's voice: it gets its exchange and
 // that exchange's heard text, its row and timing line, and runs once the
 // exchange has its recorder session. A call with the ID of one not settled
-// is refused, and the first keeps its entry: a consent event cancels a
-// running call through it.
+// is dropped, its row refused: the first keeps its entry, through which a
+// consent event cancels it, and the voice's one answer to that ID, its own.
 func (l *Loop) callLocked(tk *talk, e *TalkEvent, now time.Time) {
 	c := &loopCall{call: e.Call, talk: tk}
 	c.call.At = now
@@ -2238,14 +2233,8 @@ func (l *Loop) callLocked(tk *talk, e *TalkEvent, now time.Time) {
 		return
 	}
 	if first := tk.calls[c.call.ID]; first != nil && !first.settled {
-		l.logf("voice: refused a call with the ID of one still running")
+		l.logf("voice: dropped a call with the ID of one still running")
 		l.refusedRowLocked(tk, ex, &e.Call, refusedDuplicate)
-		id, r := c.call.ID, Refusal(refusedDuplicate)
-		tk.ops.push(func() {
-			ctx, cancel := context.WithTimeout(l.ctx, loopVoiceWait)
-			defer cancel()
-			_ = tk.conv.Answer(ctx, id, r)
-		})
 		return
 	}
 	c.call.Heard, c.call.HeardFrom, c.call.HeardTo = ex.heardText()

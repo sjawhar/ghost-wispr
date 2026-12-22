@@ -724,8 +724,8 @@ GPT-Live's last voiced audio, or 4 s with no word after the wake; then the unit 
 exchange ends. Those 10 s start only once GPT-Live's work for the room is done: no function call
 runs, and no turn it handed to the backend is still waiting for its answer or for that answer's
 audio to end. While it works, the unit checks every second, and the 10 s count from the first
-check that finds the work done. An answer kept back for the end of a newer exchange is not that
-exchange's work. Work with no speech holds the exchange open for at most 1 minute after the last
+check that finds the work done. All of GPT-Live's pending work counts, an older exchange's answer
+kept back for this one's end included. Work with no speech holds the exchange open for at most 1 minute after the last
 speech in it, the room's or GPT-Live's. With Deepgram (voice C), a function call the agent made
 holds the exchange open the same way until its answer's audio has ended. A follow-up in those
 10 s needs no wake phrase. Input stays open while GPT-Live speaks, so the room
@@ -818,7 +818,8 @@ project. A Dispatch write or undo, like an agent message, runs as soon as the vo
 nothing is read back first and there is no window to cancel it in. A pause, a light hold, a press
 of the Jabra's Mute button or the voice turned off stops a write not yet sent. A write or undo
 stopped after its request went to Dispatch or Envoy may have been made: the record reads it
-`unknown`. A second function call with the ID of one still running is refused. The voice is
+`unknown`. A second function call with the ID of one still running is dropped: the voice gets no
+answer for it, and its row reads refused. The voice is
 given the write's key and says the outcome in its own answer. If a write or undo is refused or
 fails, the voice is told to say that it was not done, and why. The session page shows each
 Dispatch write or agent message and
