@@ -1,0 +1,341 @@
+package dispatch
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// The bound and the cut marker a read of an issue keeps, as the voice reads
+// them (MaxIssueReadBytes, cutMarker). The tests read the JSON the voice gets
+// and name no type of the digest, so that they build where the digest does
+// not exist and fail there.
+const (
+	issueReadCap = 6 << 10
+	cutMark      = " …[cut]"
+)
+
+type (
+	viewSub     struct{ Key, Title, Status string }
+	viewPR      struct{ Ref, State string }
+	viewComment struct{ Ref, Author, At, Excerpt string }
+	viewAsk     struct {
+		Ref       string `json:"ref"`
+		WaitingOn string `json:"waiting_on"`
+		Asked     string `json:"asked"`
+		Question  string `json:"question"`
+	}
+)
+
+// issueView is a read of an issue as its JSON gives it.
+type issueView struct {
+	Kind, Ref, Title, Status, Text string
+	Issue                          *struct {
+		Assignee string `json:"assignee"`
+		Holder   string `json:"holder"`
+		Spec     *struct {
+			Ref     string `json:"ref"`
+			Version int    `json:"version"`
+			Opening string `json:"opening"`
+		} `json:"spec"`
+		SubIssues *struct {
+			Done  int       `json:"done"`
+			Items []viewSub `json:"items"`
+			More  int       `json:"more"`
+		} `json:"sub_issues"`
+		PullRequests *struct {
+			Items []viewPR `json:"items"`
+			More  int      `json:"more"`
+		} `json:"pull_requests"`
+		OpenAsks *struct {
+			Items []viewAsk `json:"items"`
+			More  int       `json:"more"`
+		} `json:"open_asks"`
+		Comments *struct {
+			Items []viewComment `json:"items"`
+			More  int           `json:"more"`
+		} `json:"comments"`
+		Unread []string `json:"unread"`
+	} `json:"issue"`
+}
+
+// readIssueView reads ref and gives its JSON and the view of it; a read with
+// no issue part fails the test.
+func readIssueView(t *testing.T, client *Client, ref string) (issueView, []byte) {
+	t.Helper()
+	item, err := client.Read(context.Background(), ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var view issueView
+	if err := json.Unmarshal(encoded, &view); err != nil {
+		t.Fatal(err)
+	}
+	if view.Issue == nil {
+		t.Fatalf("a read of %s gave no more than %s", ref, encoded)
+	}
+	return view, encoded
+}
+
+const abcIssue = `{
+	"key":"ABC-1","title":"One search tool","status":"in_progress","assignee":"person@example.com",
+	"claim":{"actor":{"kind":"session","id":"01a1","origin":{"session_title":"Legion architect · ABC-1"}},"at":"2026-12-01T10:00:00Z"},
+	"holder_state":"live",
+	"primary_artifact_id":"doc-1","artifacts":[{"id":"doc-1","slug":"spec"},{"id":"doc-2","slug":"notes"}],
+	"children":[
+		{"key":"ABC-3","title":"Old tool removed","status":"done"},
+		{"key":"ABC-2","title":"Rows for Rocq","status":"in_progress"}
+	],
+	"pull_request":{"repo":"acme/tools","number":42,"state":"merged","url":"https://github.com/acme/tools/pull/42"},
+	"external_links":[
+		{"url":"https://github.com/acme/tools/pull/42","kind":"url"},
+		{"url":"https://github.com/acme/infra/pull/7","kind":"url"},
+		{"url":"https://example.com/notes","kind":"url"}
+	],
+	"open_asks":[{"id":"ask-1","question":"Which runner runs the nightly build?","waiting_on_person":"person@example.com","created_at":"2026-12-02T08:00:00Z"}],
+	"comment_count":5
+}`
+
+const abcThreads = `{"threads":[
+	{"comment":{"id":"c-2","author":{"kind":"user","id":"person@example.com"},"created_at":"2026-12-05T12:00:00Z","deleted_at":null,"body":"Second thoughts."},
+	 "replies":[{"id":"c-4","author":{"kind":"user","id":"person@example.com"},"created_at":"2026-12-11T12:00:00Z","deleted_at":"2026-12-11T12:05:00Z","body":""}]},
+	{"comment":{"id":"c-1","author":{"kind":"session","id":"01a1","origin":{"session_title":"Legion architect · ABC-1"}},"created_at":"2026-12-01T09:00:00Z","deleted_at":null,"body":"First   note\n\nover two lines."},
+	 "replies":[{"id":"c-3","author":{"kind":"session","id":"01a2","origin":{"session_title":"Legion tester · ABC-1"}},"created_at":"2026-12-10T09:30:00Z","deleted_at":null,"body":"Tests **pass**; see [the plan](dispatch://ABC-1/spec)."}]}
+],"before":null,"remaining":0}`
+
+// together answers each path's body only once every path has been asked, and
+// fails the test when a request waits 3 s for the others: a read that sends
+// its requests one after another takes a round trip for each.
+func together(t *testing.T, fake *fakeDispatch, bodies map[string]string) {
+	t.Helper()
+	var arrived sync.WaitGroup
+	arrived.Add(len(bodies))
+	all := make(chan struct{})
+	go func() {
+		arrived.Wait()
+		close(all)
+	}()
+	for path, body := range bodies {
+		fake.routes[path] = func(w http.ResponseWriter, r *http.Request) {
+			arrived.Done()
+			select {
+			case <-all:
+			case <-time.After(3 * time.Second):
+				t.Errorf("%s waited 3 s for the read's other requests: the read does not send them at once", r.URL.Path)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(body))
+		}
+	}
+}
+
+// TestAnIssueReadCarriesWhatAPersonNeedsWithinTheCap: a read of an issue
+// gives its holder, the opening of its spec (Dispatch keeps an issue's
+// description as its spec), its sub-issues, its pull requests with the state
+// Dispatch tracks, its open asks and its newest comments, within 6 KiB, from
+// requests sent at once. At 09a3c9ae it gave the title and the status alone.
+func TestAnIssueReadCarriesWhatAPersonNeedsWithinTheCap(t *testing.T) {
+	fake, client := newFakeDispatch(t)
+	spec := "## Summary\n\nThe one search tool replaces four tools. " + strings.Repeat("It reads compiled proofs. ", 200)
+	encodedSpec, err := json.Marshal(map[string]any{"markdown": spec, "version": 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	together(t, fake, map[string]string{
+		"/api/v1/issues/ABC-1":                     abcIssue,
+		"/api/v1/issues/ABC-1/comments":            abcThreads,
+		"/api/v1/issues/ABC-1/artifacts/spec/text": string(encodedSpec),
+	})
+
+	view, encoded := readIssueView(t, client, "dispatch://ABC-1")
+	if view.Kind != "issue" || view.Ref != "dispatch://ABC-1" || view.Title != "One search tool" || view.Status != "in_progress" {
+		t.Errorf("read = %s", encoded)
+	}
+	digest := view.Issue
+	if digest.Assignee != "person@example.com" || digest.Holder != "Legion architect · ABC-1 (live)" {
+		t.Errorf("assignee %q, holder %q", digest.Assignee, digest.Holder)
+	}
+	if s := digest.Spec; s == nil || s.Ref != "dispatch://ABC-1/spec" || s.Version != 4 ||
+		!strings.HasPrefix(s.Opening, "## Summary The one search tool replaces four tools. It reads") ||
+		!strings.HasSuffix(s.Opening, cutMark) || len(s.Opening) > 1500 {
+		t.Errorf("spec = %+v, want its opening as plain words, at most 1,500 bytes, with the cut marker", s)
+	}
+	wantSubs := []viewSub{{"ABC-2", "Rows for Rocq", "in_progress"}, {"ABC-3", "Old tool removed", "done"}}
+	if s := digest.SubIssues; s == nil || s.Done != 1 || !slices.Equal(s.Items, wantSubs) || s.More != 0 {
+		t.Errorf("sub-issues = %+v, want %+v, the open one first, one done", s, wantSubs)
+	}
+	wantPRs := []viewPR{{Ref: "acme/tools#42", State: "merged"}, {Ref: "acme/infra#7"}}
+	if p := digest.PullRequests; p == nil || !slices.Equal(p.Items, wantPRs) || p.More != 0 {
+		t.Errorf("pull requests = %+v, want %+v", p, wantPRs)
+	}
+	wantAsk := viewAsk{Ref: "dispatch://ABC-1/ask/ask-1", WaitingOn: "person@example.com", Asked: "2026-12-02 08:00Z", Question: "Which runner runs the nightly build?"}
+	if a := digest.OpenAsks; a == nil || len(a.Items) != 1 || a.Items[0] != wantAsk || a.More != 0 {
+		t.Errorf("open asks = %+v, want %+v", a, wantAsk)
+	}
+	wantComments := []viewComment{
+		{Ref: "dispatch://ABC-1/comment/c-3", Author: "Legion tester · ABC-1", At: "2026-12-10 09:30Z", Excerpt: "Tests pass; see the plan."},
+		{Ref: "dispatch://ABC-1/comment/c-2", Author: "person@example.com", At: "2026-12-05 12:00Z", Excerpt: "Second thoughts."},
+		{Ref: "dispatch://ABC-1/comment/c-1", Author: "Legion architect · ABC-1", At: "2026-12-01 09:00Z", Excerpt: "First note over two lines."},
+	}
+	if c := digest.Comments; c == nil || !slices.Equal(c.Items, wantComments) || c.More != 2 {
+		t.Errorf("comments = %+v, want the newest three of five, newest first, no deleted one", c)
+	}
+	if len(digest.Unread) != 0 {
+		t.Errorf("unread = %v, want none", digest.Unread)
+	}
+	if len(encoded) > issueReadCap {
+		t.Errorf("the read is %d bytes, want at most %d", len(encoded), issueReadCap)
+	}
+	requests := fake.requestsTo("/api/v1/issues/ABC-1/comments")
+	if len(requests) != 1 {
+		t.Fatalf("%d reads of the comments, want 1", len(requests))
+	}
+	if query := requests[0].URL.Query(); query.Get("order") != "activity" || query.Get("limit") != "3" {
+		t.Errorf("comments query = %v, want the three threads with the newest activity", query)
+	}
+}
+
+// TestAnIssueReadCutsEachPartWithAMark: an issue whose every part overflows
+// is read within 6 KiB, and each part shows that it was cut: a text ends with
+// the cut marker and a list counts what it leaves out. The comments and asks
+// are cut before the spec's opening goes under 600 bytes.
+func TestAnIssueReadCutsEachPartWithAMark(t *testing.T) {
+	fake, client := newFakeDispatch(t)
+	long := func(words string, bytes int) string { return strings.Repeat(words+" ", bytes/(len(words)+1)) }
+	type object = map[string]any
+	issue := object{
+		"key": "ABC-1", "title": "Big issue", "status": "in_progress",
+		"primary_artifact_id": "doc-1", "artifacts": []object{{"id": "doc-1", "slug": "spec"}},
+		"comment_count": 300,
+	}
+	var children, links, asks, threads []object
+	for i := range 40 {
+		children = append(children, object{"key": fmt.Sprintf("ABC-%d", 100+i), "title": long("a child with a long title", 300), "status": []string{"todo", "done"}[i%2]})
+		links = append(links, object{"url": fmt.Sprintf("https://github.com/acme/tools/pull/%d", 1000+i), "kind": "url"})
+	}
+	for i := range 10 {
+		// Quotes, < and & take more bytes in JSON than in the text.
+		asks = append(asks, object{"id": fmt.Sprintf("ask-%d", i), "question": long(`is "x" < y & z?`, 2000), "created_at": "2026-12-02T08:00:00Z"})
+	}
+	for i := range 3 {
+		threads = append(threads, object{
+			"comment": object{"id": fmt.Sprintf("c-%d", i), "author": object{"kind": "user", "id": "person@example.com"}, "created_at": fmt.Sprintf("2026-12-0%dT09:00:00Z", i+1), "body": long("a <long> comment", 5000)},
+			"replies": []object{},
+		})
+	}
+	issue["children"], issue["external_links"], issue["open_asks"] = children, links, asks
+	for path, body := range map[string]object{
+		"/api/v1/issues/ABC-1":                     issue,
+		"/api/v1/issues/ABC-1/comments":            {"threads": threads},
+		"/api/v1/issues/ABC-1/artifacts/spec/text": {"markdown": long("the spec says much", 50000), "version": 9},
+	} {
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fake.answer(path, string(encoded))
+	}
+
+	view, encoded := readIssueView(t, client, "dispatch://ABC-1")
+	t.Logf("the read is %d bytes: %s", len(encoded), encoded)
+	if len(encoded) > issueReadCap {
+		t.Fatalf("the read is %d bytes, want at most %d", len(encoded), issueReadCap)
+	}
+	digest := view.Issue
+	if digest.Spec == nil || !strings.HasSuffix(digest.Spec.Opening, cutMark) || len(digest.Spec.Opening) < 600-len(cutMark) {
+		t.Errorf("spec = %+v, want a cut opening of at least 600 bytes", digest.Spec)
+	}
+	if s := digest.SubIssues; s == nil || s.Done != 20 || len(s.Items) == 0 || len(s.Items)+s.More != 40 || s.Items[0].Status == "done" {
+		t.Errorf("sub-issues = %+v, want open ones first and every one listed or counted", s)
+	}
+	if p := digest.PullRequests; p == nil || len(p.Items) == 0 || len(p.Items)+p.More != 40 {
+		t.Errorf("pull requests = %+v, want every one listed or counted", p)
+	}
+	if a := digest.OpenAsks; a == nil || len(a.Items) == 0 || len(a.Items)+a.More != 10 {
+		t.Errorf("open asks = %+v, want every one listed or counted", a)
+	}
+	if c := digest.Comments; c == nil || len(c.Items) == 0 || len(c.Items)+c.More != 300 {
+		t.Errorf("comments = %+v, want every one listed or counted", c)
+	}
+	if t.Failed() {
+		return
+	}
+	var texts []string
+	for _, sub := range digest.SubIssues.Items {
+		texts = append(texts, sub.Title)
+	}
+	for _, ask := range digest.OpenAsks.Items {
+		texts = append(texts, ask.Question)
+	}
+	for _, comment := range digest.Comments.Items {
+		texts = append(texts, comment.Excerpt)
+	}
+	for _, text := range texts {
+		if !strings.HasSuffix(text, cutMark) {
+			t.Errorf("a text cut short has no cut marker: %q", text)
+		}
+	}
+}
+
+// TestAnIssueReadFindsAPrimaryDocumentWithAnotherSlug: the spec is read at
+// the slug spec beside the issue; an issue whose primary document has
+// another slug has that document read after.
+func TestAnIssueReadFindsAPrimaryDocumentWithAnotherSlug(t *testing.T) {
+	fake, client := newFakeDispatch(t)
+	fake.answer("/api/v1/issues/ABC-1", `{"key":"ABC-1","title":"Voice work","status":"todo","primary_artifact_id":"doc-2","artifacts":[{"id":"doc-1","slug":"spec"},{"id":"doc-2","slug":"design-v2"}]}`)
+	fake.answer("/api/v1/issues/ABC-1/artifacts/spec/text", `{"markdown":"not the primary document","version":1}`)
+	fake.answer("/api/v1/issues/ABC-1/artifacts/design-v2/text", `{"markdown":"the design","version":3}`)
+	fake.answer("/api/v1/issues/ABC-1/comments", `{"threads":[]}`)
+	view, encoded := readIssueView(t, client, "dispatch://ABC-1")
+	if s := view.Issue.Spec; s == nil || s.Opening != "the design" || s.Version != 3 {
+		t.Errorf("read = %s, want the opening of the primary document design-v2", encoded)
+	}
+	if view.Issue.Comments != nil || len(view.Issue.Unread) != 0 {
+		t.Errorf("read = %s, want no comments part for an issue with none, and nothing unread", encoded)
+	}
+}
+
+// TestAnIssueReadNamesThePartsDispatchDidNotAnswer: a comment list or a spec
+// that Dispatch does not answer is named in unread, not read as none; an
+// issue with no primary document has no spec and nothing unread for it. A
+// missing issue is Dispatch's 404, as before.
+func TestAnIssueReadNamesThePartsDispatchDidNotAnswer(t *testing.T) {
+	fake, client := newFakeDispatch(t)
+	fake.answer("/api/v1/issues/ABC-1", `{"key":"ABC-1","title":"Voice work","status":"todo","primary_artifact_id":"doc-1","artifacts":[{"id":"doc-1","slug":"spec"}]}`)
+	fake.routes["/api/v1/issues/ABC-1/comments"] = func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}
+	view, encoded := readIssueView(t, client, "dispatch://ABC-1")
+	if !slices.Equal(view.Issue.Unread, []string{"spec", "comments"}) || view.Issue.Spec != nil || view.Issue.Comments != nil {
+		t.Errorf("read = %s, want spec and comments unread", encoded)
+	}
+
+	fake.answer("/api/v1/issues/ABC-2", `{"key":"ABC-2","title":"No spec","status":"todo","primary_artifact_id":null,"artifacts":[]}`)
+	fake.answer("/api/v1/issues/ABC-2/comments", `{"threads":[]}`)
+	view, encoded = readIssueView(t, client, "dispatch://ABC-2")
+	if view.Issue.Spec != nil || len(view.Issue.Unread) != 0 {
+		t.Errorf("read = %s, want no spec and nothing unread for an issue with no primary document", encoded)
+	}
+
+	if _, err := client.Read(context.Background(), "dispatch://ABC-9"); !IsNotFound(err) {
+		t.Errorf("a missing issue = %v, want Dispatch's 404", err)
+	}
+}
+
+// TestTheIssueReadBoundsAreTheTestsOwn: the bound and the marker the tests
+// read are the read's own.
+func TestTheIssueReadBoundsAreTheTestsOwn(t *testing.T) {
+	if MaxIssueReadBytes != issueReadCap || cutMarker != cutMark {
+		t.Errorf("MaxIssueReadBytes %d, cutMarker %q; the tests read %d and %q", MaxIssueReadBytes, cutMarker, issueReadCap, cutMark)
+	}
+}

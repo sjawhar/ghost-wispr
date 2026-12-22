@@ -51,7 +51,8 @@ func IsRefused(err error) bool {
 	return errors.As(err, &refusal)
 }
 
-// Read reads one item that a dispatch:// reference names. Pinned references
+// Read reads one item that a dispatch:// reference names. A read of an issue
+// gives what a person needs to talk about it (readIssue). Pinned references
 // read the declared document version; comments, asks, and messages are never
 // silently substituted with their current text.
 func (c *Client) Read(ctx context.Context, ref string) (Item, error) {
@@ -61,11 +62,7 @@ func (c *Client) Read(ctx context.Context, ref string) (Item, error) {
 	}
 	switch parsed.kind {
 	case referenceIssue:
-		issue, err := c.Issue(ctx, parsed.issue)
-		if err != nil {
-			return Item{}, err
-		}
-		return Item{Kind: string(referenceIssue), Ref: parsed.ref, Title: issue.Title, Status: issue.Status}, nil
+		return c.readIssue(ctx, &parsed)
 	case referenceDocument:
 		return c.readDocument(ctx, &parsed)
 	case referenceComment, referenceAsk, referenceMessage:

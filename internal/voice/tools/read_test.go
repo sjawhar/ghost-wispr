@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -106,22 +109,37 @@ func searchHit(t *testing.T, encoded string) dispatch.SearchHit {
 	return hit
 }
 
+type searchOutput struct {
+	Hits []struct {
+		Kind       string `json:"kind"`
+		IssueKey   string `json:"issue_key"`
+		Title      string `json:"title"`
+		Status     string `json:"status"`
+		Snippet    string `json:"snippet"`
+		Ref        string `json:"ref"`
+		SnippetRef string `json:"snippet_ref"`
+	} `json:"hits"`
+}
+
+// TestDispatchSearchReturnsHits: a hit of an issue's own item (its document,
+// comment, ask or message) is the issue's result, which names that item as
+// its snippet_ref; a hit of a project document's item is its own result.
 func TestDispatchSearchReturnsHits(t *testing.T) {
 	hits := []dispatch.SearchHit{
 		searchHit(t, `{"kind":"issue","issue_key":"ABC-1","title":"Issue","status":"in_progress","snippet":"issue snippet","href":"/issues/ABC-1"}`),
-		searchHit(t, `{"kind":"document","issue_key":"ABC-1","title":"Issue","status":"in_progress","snippet":"spec snippet","href":"/issues/ABC-1/spec?q=voice#b-spec"}`),
-		searchHit(t, `{"kind":"document","issue_key":"ABC-1","title":"Issue","status":"in_progress","snippet":"artifact snippet","href":"/issues/ABC-1/artifacts/design#b-design"}`),
+		searchHit(t, `{"kind":"document","issue_key":"ABC-2","title":"Issue","status":"in_progress","snippet":"spec snippet","href":"/issues/ABC-2/spec?q=voice#b-spec"}`),
+		searchHit(t, `{"kind":"document","issue_key":"ABC-3","title":"Issue","status":"in_progress","snippet":"artifact snippet","href":"/issues/ABC-3/artifacts/design#b-design"}`),
 		searchHit(t, `{"kind":"document","snippet":"project snippet","href":"/projects/OPS/documents/guide#b-guide"}`),
-		searchHit(t, `{"kind":"comment","issue_key":"ABC-1","snippet":"issue document comment","href":"/issues/ABC-1/spec?comment=issue-comment"}`),
+		searchHit(t, `{"kind":"comment","issue_key":"ABC-4","snippet":"issue document comment","href":"/issues/ABC-4/spec?comment=issue-comment"}`),
 		searchHit(t, `{"kind":"comment","snippet":"project comment one","href":"/projects/OPS/documents/guide?comment=comment-2"}`),
 		searchHit(t, `{"kind":"comment","snippet":"project comment two","href":"/projects/OPS/documents/guide?comment=comment-3"}`),
-		searchHit(t, `{"kind":"ask","issue_key":"ABC-1","snippet":"ask on spec","href":"/issues/ABC-1/spec?ask=ask-1#b-spec"}`),
+		searchHit(t, `{"kind":"ask","issue_key":"ABC-5","snippet":"ask on spec","href":"/issues/ABC-5/spec?ask=ask-1#b-spec"}`),
 		searchHit(t, `{"kind":"ask","snippet":"project ask","href":"/projects/OPS/documents/guide?ask=ask-2"}`),
-		searchHit(t, `{"kind":"message","issue_key":"ABC-1","snippet":"message snippet","href":"/issues/ABC-1/messages/message-1"}`),
+		searchHit(t, `{"kind":"message","issue_key":"ABC-6","snippet":"message snippet","href":"/issues/ABC-6/messages/message-1"}`),
 	}
 	set := New(&Config{Records: fakeRecords{search: func(_ context.Context, query string, limit int) ([]dispatch.SearchHit, error) {
-		if query != "meeting voice" || limit != 10 {
-			t.Errorf("Search(%q, %d), want meeting voice and 10", query, limit)
+		if query != "meeting voice" || limit != 50 {
+			t.Errorf("Search(%q, %d), want meeting voice and 50, the largest page Dispatch gives", query, limit)
 		}
 		return hits, nil
 	}}})
@@ -129,35 +147,29 @@ func TestDispatchSearchReturnsHits(t *testing.T) {
 	if result.Status != StatusOK {
 		t.Fatalf("dispatch_search status = %q, output = %q", result.Status, result.Output)
 	}
-	output := decodeToolOutput[struct {
-		Hits []struct {
-			Kind     string `json:"kind"`
-			IssueKey string `json:"issue_key"`
-			Title    string `json:"title"`
-			Status   string `json:"status"`
-			Snippet  string `json:"snippet"`
-			Ref      string `json:"ref"`
-		} `json:"hits"`
-	}](t, result)
-	if len(output.Hits) != 10 {
-		t.Fatalf("dispatch_search returned %d hits, want 10", len(output.Hits))
+	output := decodeToolOutput[searchOutput](t, result)
+	want := []struct{ ref, snippetRef string }{
+		{"dispatch://ABC-1", ""},
+		{"dispatch://ABC-2", "dispatch://ABC-2/spec#b-spec"},
+		{"dispatch://ABC-3", "dispatch://ABC-3/artifact/design#b-design"},
+		{"dispatch://OPS/artifact/guide#b-guide", ""},
+		{"dispatch://ABC-4", "dispatch://ABC-4/comment/issue-comment"},
+		{"dispatch://OPS/artifact/guide/comment/comment-2", ""},
+		{"dispatch://OPS/artifact/guide/comment/comment-3", ""},
+		{"dispatch://ABC-5", "dispatch://ABC-5/spec#b-spec"},
+		{"dispatch://OPS/artifact/guide/ask/ask-2", ""},
+		{"dispatch://ABC-6", "dispatch://ABC-6/message/message-1"},
 	}
-	wantRefs := []string{
-		"dispatch://ABC-1",
-		"dispatch://ABC-1/spec#b-spec",
-		"dispatch://ABC-1/artifact/design#b-design",
-		"dispatch://OPS/artifact/guide#b-guide",
-		"dispatch://ABC-1/comment/issue-comment",
-		"dispatch://OPS/artifact/guide/comment/comment-2",
-		"dispatch://OPS/artifact/guide/comment/comment-3",
-		"dispatch://ABC-1/spec#b-spec",
-		"dispatch://OPS/artifact/guide/ask/ask-2",
-		"dispatch://ABC-1/message/message-1",
+	if len(output.Hits) != len(want) {
+		t.Fatalf("dispatch_search returned %d hits, want %d", len(output.Hits), len(want))
 	}
-	for i, want := range wantRefs {
+	for i, want := range want {
 		got := output.Hits[i]
-		if got.Ref != want || got.Kind == "" || got.Snippet == "" {
-			t.Errorf("hit %d = %+v, want reference %q, kind, and snippet", i, got, want)
+		if got.Ref != want.ref || got.SnippetRef != want.snippetRef || got.Kind == "" || got.Snippet == "" {
+			t.Errorf("hit %d = %+v, want reference %q, snippet reference %q, kind, and snippet", i, got, want.ref, want.snippetRef)
+		}
+		if strings.HasPrefix(want.ref, "dispatch://ABC-") && (got.Kind != "issue" || got.IssueKey == "") {
+			t.Errorf("hit %d = %+v, want the issue's result", i, got)
 		}
 	}
 	if output.Hits[0].IssueKey != "ABC-1" || output.Hits[0].Title != "Issue" || output.Hits[0].Status != "in_progress" {
@@ -165,28 +177,93 @@ func TestDispatchSearchReturnsHits(t *testing.T) {
 	}
 }
 
+// TestDispatchSearchGivesOneHitPerIssue: Dispatch answers an issue, its
+// documents, its comments and its asks as hits of their own. dispatch_search
+// gives the issue once, at its best hit's place and with that hit's snippet,
+// keeps a project document's hit as it is, and gives ten issues where
+// Dispatch's hits hold more. At 09a3c9ae it gave every hit, and ABC-1 three
+// times.
+func TestDispatchSearchGivesOneHitPerIssue(t *testing.T) {
+	hits := []dispatch.SearchHit{
+		searchHit(t, `{"kind":"issue","issue_key":"ABC-1","title":"Search tool","status":"backlog","snippet":"one search tool","href":"/issues/ABC-1","score":0.05}`),
+		searchHit(t, `{"kind":"document","issue_key":"ABC-1","title":"Search tool","status":"backlog","snippet":"spec words","href":"/issues/ABC-1/spec#b-plan","score":0.04}`),
+		searchHit(t, `{"kind":"comment","issue_key":"ABC-2","title":"Rocq rows","status":"done","snippet":"rows for Rocq","href":"/issues/ABC-2/spec?comment=c-9","score":0.035}`),
+		searchHit(t, `{"kind":"document","snippet":"project guide","href":"/projects/OPS/documents/guide","score":0.034}`),
+		searchHit(t, `{"kind":"comment","issue_key":"ABC-1","title":"Search tool","status":"backlog","snippet":"a comment","href":"/issues/ABC-1/comments/c-1","score":0.03}`),
+		searchHit(t, `{"kind":"issue","issue_key":"ABC-2","title":"Rocq rows","status":"done","snippet":"issue two","href":"/issues/ABC-2","score":0.02}`),
+		searchHit(t, `{"kind":"ask","issue_key":"ABC-1","title":"Search tool","status":"backlog","snippet":"an ask","href":"/issues/ABC-1/asks/a-1","score":0.01}`),
+	}
+	search := func(hits []dispatch.SearchHit) searchOutput {
+		t.Helper()
+		set := New(&Config{Records: fakeRecords{search: func(context.Context, string, int) ([]dispatch.SearchHit, error) { return hits, nil }}})
+		result := runReadTool(t, set, "dispatch_search", "meeting", map[string]string{"query": "search tool"})
+		if result.Status != StatusOK {
+			t.Fatalf("dispatch_search status = %q, output = %q", result.Status, result.Output)
+		}
+		return decodeToolOutput[searchOutput](t, result)
+	}
+
+	output := search(hits)
+	if len(output.Hits) != 3 {
+		t.Fatalf("dispatch_search = %+v, want ABC-1, ABC-2 and the project guide once each", output.Hits)
+	}
+	first, second, guide := output.Hits[0], output.Hits[1], output.Hits[2]
+	if first.Kind != "issue" || first.IssueKey != "ABC-1" || first.Ref != "dispatch://ABC-1" || first.Snippet != "one search tool" || first.SnippetRef != "" || first.Title != "Search tool" || first.Status != "backlog" {
+		t.Errorf("first hit = %+v, want ABC-1 with its own snippet", first)
+	}
+	if second.Kind != "issue" || second.IssueKey != "ABC-2" || second.Ref != "dispatch://ABC-2" || second.Snippet != "rows for Rocq" || second.SnippetRef != "dispatch://ABC-2/comment/c-9" || second.Status != "done" {
+		t.Errorf("second hit = %+v, want ABC-2 with its comment's snippet, the better hit", second)
+	}
+	if guide.Kind != "document" || guide.IssueKey != "" || guide.Ref != "dispatch://OPS/artifact/guide" || guide.Snippet != "project guide" {
+		t.Errorf("third hit = %+v, want the project guide as Dispatch gave it", guide)
+	}
+
+	// Three hits for each of twelve issues, interleaved: ten results, the
+	// first ten issues.
+	var many []dispatch.SearchHit
+	for i := range 36 {
+		key := fmt.Sprintf("ABC-%d", 100+i/3)
+		many = append(many, dispatch.SearchHit{Kind: "comment", IssueKey: key, Snippet: "words", Href: "/issues/" + key + "/comments/c-" + strconv.Itoa(i), Score: float64(100 - i)})
+	}
+	output = search(many)
+	keys := make([]string, 0, len(output.Hits))
+	for _, hit := range output.Hits {
+		keys = append(keys, hit.IssueKey)
+	}
+	if want := []string{"ABC-100", "ABC-101", "ABC-102", "ABC-103", "ABC-104", "ABC-105", "ABC-106", "ABC-107", "ABC-108", "ABC-109"}; !slices.Equal(keys, want) {
+		t.Errorf("issues = %v, want ten distinct issues %v", keys, want)
+	}
+}
+
+// TestEachSearchHitsReferenceReadsItsItem: each reference dispatch_search
+// gives, a result's ref and its snippet_ref, reads its item.
 func TestEachSearchHitsReferenceReadsItsItem(t *testing.T) {
+	issuePath := regexp.MustCompile(`^/api/v1/issues/(ABC-[0-9]+)$`)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if match := issuePath.FindStringSubmatch(r.URL.Path); match != nil {
+			_, _ = w.Write([]byte(`{"key":"` + match[1] + `","title":"Voice work","status":"in_progress","primary_artifact_id":"spec","artifacts":[{"id":"spec","slug":"spec"}]}`))
+			return
+		}
 		switch r.URL.Path {
 		case "/api/v1/search":
 			_, _ = w.Write([]byte(`{"results":[
 				{"kind":"issue","issue":{"key":"ABC-1","title":"Voice work","status":"in_progress"},"snippet":"issue","href":"/issues/ABC-1"},
-				{"kind":"document","issue":{"key":"ABC-1","title":"Voice work","status":"in_progress"},"snippet":"spec","href":"/issues/ABC-1/spec"},
-				{"kind":"document","issue":{"key":"ABC-1","title":"Voice work","status":"in_progress"},"snippet":"artifact","href":"/issues/ABC-1/artifacts/design"},
-				{"kind":"comment","issue":{"key":"ABC-1","title":"Voice work","status":"in_progress"},"snippet":"document comment","href":"/issues/ABC-1/spec?comment=issue-comment-1"},
-				{"kind":"comment","issue":{"key":"ABC-1","title":"Voice work","status":"in_progress"},"snippet":"direct comment","href":"/issues/ABC-1/comments/issue-comment-2"},
-				{"kind":"ask","issue":{"key":"ABC-1","title":"Voice work","status":"in_progress"},"snippet":"block ask","href":"/issues/ABC-1/spec?ask=ask-on-block#b-plan"},
+				{"kind":"document","issue":{"key":"ABC-2","title":"Voice work","status":"in_progress"},"snippet":"spec","href":"/issues/ABC-2/spec"},
+				{"kind":"document","issue":{"key":"ABC-3","title":"Voice work","status":"in_progress"},"snippet":"artifact","href":"/issues/ABC-3/artifacts/design"},
+				{"kind":"comment","issue":{"key":"ABC-4","title":"Voice work","status":"in_progress"},"snippet":"document comment","href":"/issues/ABC-4/spec?comment=issue-comment-1"},
+				{"kind":"comment","issue":{"key":"ABC-5","title":"Voice work","status":"in_progress"},"snippet":"direct comment","href":"/issues/ABC-5/comments/issue-comment-2"},
+				{"kind":"ask","issue":{"key":"ABC-6","title":"Voice work","status":"in_progress"},"snippet":"block ask","href":"/issues/ABC-6/spec?ask=ask-on-block#b-plan"},
 				{"kind":"comment","snippet":"project comment one","href":"/projects/OPS/documents/guide?comment=project-comment-1"},
 				{"kind":"comment","snippet":"project comment two","href":"/projects/OPS/documents/guide?comment=project-comment-2"},
 				{"kind":"ask","snippet":"project ask","href":"/projects/OPS/documents/guide?ask=project-ask"},
-				{"kind":"message","issue":{"key":"ABC-1","title":"Voice work","status":"in_progress"},"snippet":"reply","href":"/issues/ABC-1/messages/reply-1"}
+				{"kind":"message","issue":{"key":"ABC-7","title":"Voice work","status":"in_progress"},"snippet":"reply","href":"/issues/ABC-7/messages/reply-1"}
 			]}`))
-		case "/api/v1/issues/ABC-1":
-			_, _ = w.Write([]byte(`{"key":"ABC-1","title":"Voice work","status":"in_progress","primary_artifact_id":"spec","artifacts":[{"id":"spec","slug":"spec"}]}`))
-		case "/api/v1/issues/ABC-1/artifacts/spec/text":
+		case "/api/v1/issues/ABC-2/artifacts/spec/text":
+			_, _ = w.Write([]byte(`{"markdown":"the spec"}`))
+		case "/api/v1/issues/ABC-6/artifacts/spec/text":
 			_, _ = w.Write([]byte(`{"markdown":"prefix block text suffix","blocks":[{"id":"plan","from":7,"to":17}]}`))
-		case "/api/v1/issues/ABC-1/artifacts/design/text":
+		case "/api/v1/issues/ABC-3/artifacts/design/text":
 			_, _ = w.Write([]byte(`{"markdown":"design text"}`))
 		case "/api/v1/projects/OPS/artifacts/guide/text":
 			_, _ = w.Write([]byte(`{"markdown":"guide text"}`))
@@ -216,38 +293,49 @@ func TestEachSearchHitsReferenceReadsItsItem(t *testing.T) {
 	if search.Status != StatusOK {
 		t.Fatalf("dispatch_search status = %q, output = %q", search.Status, search.Output)
 	}
-	output := decodeToolOutput[struct {
-		Hits []struct{ Ref string } `json:"hits"`
-	}](t, search)
+	output := decodeToolOutput[searchOutput](t, search)
 	want := map[string]string{
 		"dispatch://ABC-1":                                        "",
-		"dispatch://ABC-1/spec":                                   "prefix block text suffix",
-		"dispatch://ABC-1/artifact/design":                        "design text",
-		"dispatch://ABC-1/comment/issue-comment-1":                "issue document comment",
-		"dispatch://ABC-1/comment/issue-comment-2":                "issue direct comment",
-		"dispatch://ABC-1/spec#b-plan":                            "block text",
+		"dispatch://ABC-2":                                        "",
+		"dispatch://ABC-2/spec":                                   "the spec",
+		"dispatch://ABC-3":                                        "",
+		"dispatch://ABC-3/artifact/design":                        "design text",
+		"dispatch://ABC-4":                                        "",
+		"dispatch://ABC-4/comment/issue-comment-1":                "issue document comment",
+		"dispatch://ABC-5":                                        "",
+		"dispatch://ABC-5/comment/issue-comment-2":                "issue direct comment",
+		"dispatch://ABC-6":                                        "",
+		"dispatch://ABC-6/spec#b-plan":                            "block text",
 		"dispatch://OPS/artifact/guide/comment/project-comment-1": "project comment one",
 		"dispatch://OPS/artifact/guide/comment/project-comment-2": "project comment two",
 		"dispatch://OPS/artifact/guide/ask/project-ask":           "project ask",
-		"dispatch://ABC-1/message/reply-1":                        "message reply",
+		"dispatch://ABC-7":                                        "",
+		"dispatch://ABC-7/message/reply-1":                        "message reply",
 	}
-	if len(output.Hits) != len(want) {
-		t.Fatalf("dispatch_search returned %d hits, want %d", len(output.Hits), len(want))
-	}
+	var refs []string
 	for _, hit := range output.Hits {
-		wantText, ok := want[hit.Ref]
+		refs = append(refs, hit.Ref)
+		if hit.SnippetRef != "" {
+			refs = append(refs, hit.SnippetRef)
+		}
+	}
+	if len(refs) != len(want) {
+		t.Fatalf("dispatch_search gave references %v, want %d", refs, len(want))
+	}
+	for _, ref := range refs {
+		wantText, ok := want[ref]
 		if !ok {
-			t.Errorf("unexpected search reference %q", hit.Ref)
+			t.Errorf("unexpected search reference %q", ref)
 			continue
 		}
-		read := runReadTool(t, set, "dispatch_read", "meeting", map[string]string{"ref": hit.Ref})
+		read := runReadTool(t, set, "dispatch_read", "meeting", map[string]string{"ref": ref})
 		if read.Status != StatusOK {
-			t.Errorf("dispatch_read(%q) status = %q, output = %q", hit.Ref, read.Status, read.Output)
+			t.Errorf("dispatch_read(%q) status = %q, output = %q", ref, read.Status, read.Output)
 			continue
 		}
 		item := decodeToolOutput[dispatch.Item](t, read)
-		if item.Ref != hit.Ref || item.Text != wantText {
-			t.Errorf("dispatch_read(%q) = %+v, want text %q", hit.Ref, item, wantText)
+		if item.Ref != ref || item.Text != wantText {
+			t.Errorf("dispatch_read(%q) = %+v, want text %q", ref, item, wantText)
 		}
 	}
 }
