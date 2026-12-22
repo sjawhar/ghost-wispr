@@ -577,8 +577,8 @@ type voiceFunctionOptions struct {
 
 // voiceFunctions builds the loop's functions over the unit's dependencies.
 // Without a Dispatch client it declares no Dispatch reads or writes.
-func voiceFunctions(records *dispatch.Client, store tools.Store, summarize func(ctx context.Context, sessionID, transcript string) (string, error), state tools.StateReader, agents *unitAgents, options ...voiceFunctionOptions) *tools.Set {
-	c := &tools.Config{Store: store, State: state, Summarize: summarize}
+func voiceFunctions(records *dispatch.Client, store tools.Store, meetings tools.Meetings, state tools.StateReader, agents *unitAgents, options ...voiceFunctionOptions) *tools.Set {
+	c := &tools.Config{Store: store, Meetings: meetings, State: state}
 	if len(options) != 0 {
 		c.ProjectKeys = options[0].projectKeys
 	}
@@ -591,19 +591,6 @@ func voiceFunctions(records *dispatch.Client, store tools.Store, summarize func(
 		c.Writer = records
 	}
 	return tools.New(c)
-}
-
-// summarizeWith is the function set's notes writer over the summarizer of
-// the settings saved last; it fails while summaries are off.
-func summarizeWith(s *summarizers) func(ctx context.Context, sessionID, transcript string) (string, error) {
-	return func(ctx context.Context, sessionID, transcript string) (string, error) {
-		current := s.get()
-		if current == nil {
-			return "", errSummariesOff
-		}
-		_, notes, _, _, err := current.Summarize(ctx, sessionID, transcript)
-		return notes, err
-	}
 }
 
 // unitState reads capture and voice settings, and the physical recording

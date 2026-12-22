@@ -14,7 +14,6 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
-	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
 type actStore struct {
@@ -101,6 +100,10 @@ func (w *actWriter) CloseIssue(_ context.Context, key, reason string) error {
 	return nil
 }
 
+func (w *actWriter) writes() int {
+	return len(w.issues) + len(w.comments) + len(w.asks)
+}
+
 type actRecords struct{ fakeRecords }
 
 func (actRecords) People(_ context.Context, query string) ([]dispatch.Person, error) {
@@ -132,26 +135,21 @@ func TestAWriteUnderARefusingParentHasNoParentAndNamesIt(t *testing.T) {
 
 func TestEachWrittenTextEndsWithTheRequestLine(t *testing.T) {
 	w := &actWriter{}
-	store := &actStore{fakeStore: fakeStore{segments: []transcribe.Segment{{Text: "a transcript"}}}}
-	s := New(&Config{Records: actRecords{}, Writer: w, Store: store, Summarize: func(_ context.Context, session, transcript string) (string, error) {
-		if session != "meeting-1" || !strings.Contains(transcript, "a transcript") {
-			t.Fatalf("summary input %q %q", session, transcript)
-		}
-		return "notes summary", nil
-	}})
-	for i, tc := range []struct{ name, args string }{{"file_issue", `{"project":"TEST","title":"title","body":"issue","requester":"Ben"}`}, {"comment", `{"issue":"TEST-1","body":"comment","requester":"Ben"}`}, {"ask_person", `{"issue":"TEST-1","person":"ada@example.test","question":"question","requester":"Ben"}`}, {"put_notes", `{"issue":"TEST-1","requester":"Ben"}`}} {
+	store := &actStore{}
+	s := New(&Config{Records: actRecords{}, Writer: w, Store: store})
+	for i, tc := range []struct{ name, args string }{{"file_issue", `{"project":"TEST","title":"title","body":"issue","requester":"Ben"}`}, {"comment", `{"issue":"TEST-1","body":"comment","requester":"Ben"}`}, {"ask_person", `{"issue":"TEST-1","person":"ada@example.test","question":"question","requester":"Ben"}`}} {
 		runAct(t, s, tc.name, tc.args, i+1)
 	}
-	if len(w.issues) != 1 || len(w.comments) != 2 || len(w.asks) != 1 {
-		t.Fatalf("writes: %d issues, %d comments, %d asks; want 1, 2, 1", len(w.issues), len(w.comments), len(w.asks))
+	if len(w.issues) != 1 || len(w.comments) != 1 || len(w.asks) != 1 {
+		t.Fatalf("writes: %d issues, %d comments, %d asks; want 1 of each", len(w.issues), len(w.comments), len(w.asks))
 	}
-	for _, text := range []string{w.issues[0].Body, w.comments[0], w.asks[0].Text, w.comments[1]} {
+	for _, text := range []string{w.issues[0].Body, w.comments[0], w.asks[0].Text} {
 		if !strings.HasSuffix(text, "written by Ghost Wispr at the request of Ben, in the meeting of 2026-01-02") {
 			t.Errorf("attribution: %q", text)
 		}
 	}
-	if !strings.HasPrefix(w.asks[0].Text, "ada@example.test") || w.asks[0].AskedOf != "ada@example.test" || !strings.Contains(w.comments[1], "notes summary") {
-		t.Fatalf("ask %+v comments %+v", w.asks, w.comments)
+	if !strings.HasPrefix(w.asks[0].Text, "ada@example.test") || w.asks[0].AskedOf != "ada@example.test" {
+		t.Fatalf("ask %+v", w.asks)
 	}
 }
 
@@ -173,7 +171,7 @@ func TestUndoTakesBackEachKind(t *testing.T) {
 			reason = body.Body
 			actor = body.Actor.ID
 		}
-		// Status codes as Dispatch's routes answer them (legion 3ffa7833).
+		// Status codes as Dispatch's routes answer them.
 		switch r.Method + " " + r.URL.Path {
 		case "POST /api/v1/issues":
 			w.WriteHeader(http.StatusCreated)
@@ -204,7 +202,8 @@ func TestUndoTakesBackEachKind(t *testing.T) {
 	client.SetActorSource(func() string { return currentActor })
 	agents := &agentFixture{sendState: envoy.StateLive}
 	store := &actStore{}
-	set := New(&Config{Records: actRecords{}, Writer: client, Agents: agents, Store: store, Summarize: func(context.Context, string, string) (string, error) { return "summary", nil }})
+	meetings := sessionMeeting(t, "meeting-1", time.Date(2026, 1, 2, 3, 0, 0, 0, time.UTC))
+	set := New(&Config{Records: actRecords{}, Writer: client, Agents: agents, Store: store, Meetings: meetings})
 	for i, tc := range []struct{ name, args string }{
 		{"file_issue", `{"project":"TEST","title":"title","body":"body"}`},
 		{"comment", `{"issue":"TEST-1","body":"body"}`},
@@ -220,12 +219,19 @@ func TestUndoTakesBackEachKind(t *testing.T) {
 	for i := 1; i <= 5; i++ {
 		runAct(t, set, "undo", fmt.Sprintf(`{"act":"a%d"}`, i), 20+i)
 	}
-	want := "[POST /api/v1/issues POST /api/v1/issues/TEST-1/comments POST /api/v1/issues/TEST-1/comments POST /api/v1/issues/TEST-1/asks POST /api/v1/issues/TEST-9/messages POST /api/v1/issues/TEST-9/status-change DELETE /api/v1/comments/comment-1 DELETE /api/v1/comments/comment-1 POST /api/v1/asks/ask-1/resolve]"
+	want := "[POST /api/v1/issues POST /api/v1/issues/TEST-1/comments POST /api/v1/issues/TEST-1/asks POST /api/v1/issues/TEST-9/messages POST /api/v1/issues/TEST-9/status-change DELETE /api/v1/comments/comment-1 POST /api/v1/asks/ask-1/resolve]"
 	if fmt.Sprint(requests) != want || reason != "filed in error by Wispr, undone in the room" || actor != "second-pi-session" {
 		t.Fatalf("requests %v reason %q actor %q", requests, reason, actor)
 	}
 	if len(agents.sends) != 2 || agents.sends[1].Target != "worker" || agents.sends[1].Message != "Withdrawn: ignore my message event-1" || agents.sends[1].Reply != envoy.ReplyNone {
 		t.Fatalf("notice: %+v", agents.sends)
+	}
+	m, err := meetings.MeetingForSession(t.Context(), "meeting-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if targets, err := meetings.NoteTargets(t.Context(), m.ID); err != nil || len(targets) != 1 || targets[0].WithdrawnAt == nil {
+		t.Fatalf("after undo the notes still go to %+v (%v), want the request withdrawn", targets, err)
 	}
 }
 
@@ -337,7 +343,8 @@ func TestNoFunctionWritesStatusLabelAssigneeClaimDocumentApprovalOrAnswer(t *tes
 	}
 	client.SetActorSource(func() string { return "pi" })
 	store := &actStore{}
-	set := New(&Config{Records: actRecords{}, Writer: client, Store: store, Summarize: func(context.Context, string, string) (string, error) { return "notes", nil }})
+	meetings := sessionMeeting(t, "meeting-1", time.Date(2026, 1, 2, 3, 0, 0, 0, time.UTC))
+	set := New(&Config{Records: actRecords{}, Writer: client, Store: store, Meetings: meetings})
 	for i, tc := range []struct{ name, args string }{
 		{"file_issue", `{"project":"TEST","title":"work","body":"text"}`},
 		{"comment", `{"issue":"TEST-1","body":"text"}`},
@@ -346,7 +353,8 @@ func TestNoFunctionWritesStatusLabelAssigneeClaimDocumentApprovalOrAnswer(t *tes
 	} {
 		runAct(t, set, tc.name, tc.args, i+1)
 	}
-	if len(paths) != 4 {
+	// The notes of a meeting not yet ended wait for the meeting's notes run.
+	if len(paths) != 3 {
 		t.Fatalf("requests %v", paths)
 	}
 }
@@ -435,14 +443,10 @@ func TestAskPersonRefusesUnknownOrMalformedRecipientsBeforeQueuingAWrite(t *test
 func TestTheRecordKeepsTheTextActuallySent(t *testing.T) {
 	w := &actWriter{refuseParent: true}
 	store := &actStore{}
-	s := New(&Config{Writer: w, Store: store, Summarize: func(context.Context, string, string) (string, error) { return "actual meeting notes", nil }})
+	s := New(&Config{Writer: w, Store: store})
 	runAct(t, s, "file_issue", `{"project":"TEST","title":"release","body":"issue body","parent":"TEST-2"}`, 1)
 	if store.rows[0].Text != w.issues[1].Body || !strings.Contains(store.rows[0].Text, "Requested parent: TEST-2") {
 		t.Fatalf("fallback row %+v, sent %+v", store.rows[0], w.issues[1])
-	}
-	runAct(t, s, "put_notes", `{"issue":"TEST-1"}`, 2)
-	if store.rows[1].Text != w.comments[0] || !strings.Contains(store.rows[1].Text, "actual meeting notes") {
-		t.Fatalf("notes row %+v, sent %q", store.rows[1], w.comments[0])
 	}
 }
 

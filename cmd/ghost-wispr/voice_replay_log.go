@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -29,6 +30,7 @@ type replayLog struct {
 	calls         []functionCall
 	conversations []conversationEntry
 	exchanges     []exchangeEntry
+	dryIssues     int
 }
 
 // exchangeEntry is one exchange the loop opened in a recorder session: its
@@ -110,8 +112,7 @@ type envoySend struct {
 	// own lookup read it; TitleRead says a lookup answered at all. A
 	// successful lookup with no title clears an older title; a failed one is
 	// no evidence. A title target is judged on these alone, so a lookup after
-	// the send never changes its score (Sol's fourth and fifth reviews of
-	// #224).
+	// the send never changes its score.
 	Title     string
 	TitleRead bool
 	Text      string
@@ -142,9 +143,12 @@ func (s *envoySend) kind() string {
 	return "send"
 }
 
-// dispatchWrite is one dry Dispatch write: its Writer method, the function
-// that makes it (Name; a comment's is resolved from the voice record, as
-// comment and put_notes both comment), whom it writes to (an issue, a
+// dispatchWrite is one act of the function set's Dispatch writes: a dry
+// Dispatch write, by its Writer method, or, from the voice record, a
+// request for a meeting's notes (method note_target) or an undo of one
+// (note_withdrawal), which write nothing to Dispatch. Name is the function
+// that made it (an issue's is resolved from the voice record, as file_issue
+// and file_item both create issues); then whom it writes to (an issue, a
 // project, a comment or an ask), what it would have written, and the link
 // the dry write answered with.
 type dispatchWrite struct {
@@ -360,6 +364,17 @@ func (l *replayLog) noticed(n *envoyNotice) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.notices = append(l.notices, *n)
+}
+
+// dryIssueBase is far above any issue number a project holds, so a read of
+// a dry issue's key (open_items reads Dispatch) finds no real issue.
+const dryIssueBase = 900000
+
+func (l *replayLog) dryIssueKey(project string) string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.dryIssues++
+	return fmt.Sprintf("%s-%d", strings.ToUpper(strings.TrimSpace(project)), dryIssueBase+l.dryIssues)
 }
 
 // readOf is session's state and title as the newest lookup that answered

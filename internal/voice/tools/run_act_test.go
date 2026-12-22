@@ -108,42 +108,6 @@ func TestARefusedWriteTellsTheVoiceAndRecordsTheCode(t *testing.T) {
 	}
 }
 
-// TestAWriteCancelledBeforeItIsSentWritesNothing: a consent event (its
-// call's context ends) or the voice's withdrawal of the call (Cancel) while
-// put_notes still summarizes the meeting stops the write before it reaches
-// Dispatch. The control lets the summary finish: the notes are written.
-func TestAWriteCancelledBeforeItIsSentWritesNothing(t *testing.T) {
-	for _, tc := range []struct{ name, stop, status, reason string }{
-		{"a pause", "pause", "cancelled", "paused"},
-		{"the voice withdraws the call", "withdraw", "cancelled", ""},
-		{"control: nothing stops it", "", "ok", ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r := newRunnerRig(t)
-			ctx, pause := context.WithCancel(context.Background())
-			t.Cleanup(pause)
-			r.set.actConfig.Summarize = func(summaryCtx context.Context, _, _ string) (string, error) {
-				switch tc.stop {
-				case "pause":
-					pause()
-				case "withdraw":
-					r.set.Cancel("notes")
-				}
-				return "notes", summaryCtx.Err()
-			}
-			got := r.set.Run(ctx, Call{ID: "notes", Name: "put_notes", Args: json.RawMessage(`{"issue":"LINUX-1622"}`), SessionID: "meeting", Exchange: 1})
-			rows, _ := r.store.VoiceItems("meeting")
-			if len(rows) != 1 || rows[0].Status != tc.status || rows[0].Reason != tc.reason {
-				t.Fatalf("result %+v, rows %+v: want the row %s (%s)", got, rows, tc.status, tc.reason)
-			}
-			wrote := len(r.writer.writes)
-			if (tc.stop == "") != (wrote == 1) {
-				t.Fatalf("Dispatch took %d comments", wrote)
-			}
-		})
-	}
-}
-
 // sentWriter takes each comment, and then answers only once its request's
 // context ends: Dispatch may have committed it, and its reply never came.
 type sentWriter struct {

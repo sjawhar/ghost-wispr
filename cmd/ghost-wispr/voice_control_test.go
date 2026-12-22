@@ -307,10 +307,10 @@ func TestTheEngineSwitchCrossesLoopAndSupervisorAtTheNextWake(t *testing.T) {
 // The declaration follows the two independent Dispatch and Envoy settings.
 func TestTheUnitDeclaresEveryFunctionForEachVoice(t *testing.T) {
 	runParallel(t)
-	all := []string{"agents", "ask_agent", "ask_person", "comment", "dispatch_read", "dispatch_search", "file_issue", "meeting_issue", "past_meetings", "people", "put_notes", "tell_agent", "transcript", "undo", "wispr_state"}
-	agentReads := []string{"agents", "ask_agent", "meeting_issue", "past_meetings", "tell_agent", "transcript", "undo", "wispr_state"}
-	dispatchOnly := []string{"ask_person", "comment", "dispatch_read", "dispatch_search", "file_issue", "meeting_issue", "past_meetings", "people", "put_notes", "transcript", "undo", "wispr_state"}
-	local := []string{"meeting_issue", "past_meetings", "transcript", "wispr_state"}
+	all := []string{"agents", "ask_agent", "ask_person", "comment", "dispatch_read", "dispatch_search", "end_meeting", "file_issue", "file_item", "meeting_issue", "meeting_transcript", "open_items", "past_meetings", "people", "put_notes", "record_items", "settle_item", "tell_agent", "transcript", "undo", "wispr_state"}
+	agentReads := []string{"agents", "ask_agent", "end_meeting", "meeting_issue", "meeting_transcript", "open_items", "past_meetings", "record_items", "settle_item", "tell_agent", "transcript", "undo", "wispr_state"}
+	dispatchOnly := []string{"ask_person", "comment", "dispatch_read", "dispatch_search", "end_meeting", "file_issue", "file_item", "meeting_issue", "meeting_transcript", "open_items", "past_meetings", "people", "put_notes", "record_items", "settle_item", "transcript", "undo", "wispr_state"}
+	local := []string{"end_meeting", "meeting_issue", "meeting_transcript", "open_items", "past_meetings", "record_items", "settle_item", "transcript", "wispr_state"}
 	for _, tc := range []struct {
 		name, voice, token, url, envoyURL string
 		want                              []string
@@ -332,7 +332,7 @@ func TestTheUnitDeclaresEveryFunctionForEachVoice(t *testing.T) {
 				capture: func() string { return captureCapturing },
 				engine:  func() string { return tc.voice },
 			}
-			set := voiceFunctions(unitDispatch(&cfg, slog.New(slog.DiscardHandler)), store, nil, state, newUnitAgents(&cfg, &envoyLifetime{}, slog.New(slog.DiscardHandler)))
+			set := voiceFunctions(unitDispatch(&cfg, slog.New(slog.DiscardHandler)), store, store, state, newUnitAgents(&cfg, &envoyLifetime{}, slog.New(slog.DiscardHandler)))
 			var got []string
 			for _, f := range set.Functions() {
 				got = append(got, f.Name)

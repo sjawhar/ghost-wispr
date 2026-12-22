@@ -199,12 +199,12 @@ func TestEachThinkEntryFitsItsProvider(t *testing.T) {
 }
 
 // TestGeminiKeepsAParameterNamedAdditionalProperties fails if the google
-// entry loses a parameter named additionalProperties, or keeps it in required
-// while dropping it from properties (Sol's review of PR #300 at 5a0c00d0),
-// at the top or in a property's own properties; if it keeps the keyword
-// additionalProperties in the schema or any property's; or if it changes the
-// data that holds the name, in required and in a description. Every other
-// entry declares the schema as tools gives it.
+// entry loses a parameter named additionalProperties, or keeps it in
+// required while dropping it from properties, at the top or in a property's
+// own properties; if it keeps the keyword additionalProperties in the schema
+// or any property's; or if it changes the data that holds the name, in
+// required and in a description. Every other entry declares the schema as
+// tools gives it.
 func TestGeminiKeepsAParameterNamedAdditionalProperties(t *testing.T) {
 	in := json.RawMessage(`{"type":"object",` +
 		`"properties":{` +
@@ -230,8 +230,7 @@ func TestGeminiKeepsAParameterNamedAdditionalProperties(t *testing.T) {
 
 // TestGeminiKeepsNumbersByteForByte fails if a number in a schema changes on
 // its way into the google entry: a minimum float64 cannot hold, such as
-// 9007199254740993, which came back 9007199254740992 when the schema was
-// decoded into float64 (Sol's review of PR #300 at 3d088c26), or one written
+// 9007199254740993, which float64 rounds to 9007199254740992, or one written
 // as 1e2 or 1.50, which float64 rewrites as 100 and 1.5. The comparison is
 // byte for byte, so it sees a number that changed.
 func TestGeminiKeepsNumbersByteForByte(t *testing.T) {
@@ -254,9 +253,9 @@ func TestGeminiKeepsNumbersByteForByte(t *testing.T) {
 
 // TestGeminiRefusesTrailingData fails if Settings with a google entry are
 // built from parameters with anything but whitespace after the one object: a
-// trailing ] or }, which Decoder.More took for the end of an enclosing value
-// (Sol's review of PR #300 at 63741386), a second object, or a stray byte; or
-// if trailing whitespace is refused, or changes what the entry declares.
+// trailing ] or }, which Decoder.More takes for the end of an enclosing
+// value, a second object, or a stray byte; or if trailing whitespace is
+// refused, or changes what the entry declares.
 func TestGeminiRefusesTrailingData(t *testing.T) {
 	a, err := New(&Config{APIKey: "k", ThinkModel: fallbackThinkModel})
 	if err != nil {
@@ -442,11 +441,11 @@ func TestWritesAndSendsWaitForTheEndOfTurn(t *testing.T) {
 // promptFunctionName matches what reads as a function's name in a prompt.
 var promptFunctionName = regexp.MustCompile(`\b[a-z]+(?:_[a-z]+)+\b|\bagents\b`)
 
-// routes fails if prompt names a function that is not declared, keeps a
-// route to file_issue without it, or says what Wispr cannot yet do other
-// than once for each missing capability: a write (file_issue, comment,
-// ask_person or put_notes, as GPT-Live's prompt counts them) and a message
-// to an agent.
+// routes fails if prompt names a function that is not declared, routes a
+// question to an issue nobody asked for, or says what Wispr cannot yet do
+// other than once for each missing capability: a write (file_issue,
+// file_item, comment, ask_person or put_notes, as GPT-Live's prompt counts
+// them) and a message to an agent.
 func routes(prompt string, functions []tools.Function) error {
 	declared := map[string]bool{}
 	for i := range functions {
@@ -457,10 +456,10 @@ func routes(prompt string, functions []tools.Function) error {
 			return fmt.Errorf("the prompt names undeclared function %q", name)
 		}
 	}
-	if !declared["file_issue"] && strings.Contains(prompt, "becomes an issue") {
-		return fmt.Errorf("the prompt says %q without file_issue", "becomes an issue")
+	if strings.Contains(prompt, "becomes an issue") {
+		return fmt.Errorf("the prompt routes a question to an issue nobody asked for: %q", "becomes an issue")
 	}
-	canWrite := declared["file_issue"] || declared["comment"] || declared["ask_person"] || declared["put_notes"]
+	canWrite := declared["file_issue"] || declared["comment"] || declared["ask_person"] || declared["put_notes"] || declared["file_item"]
 	for _, c := range []struct {
 		available bool
 		refusal   string
@@ -482,9 +481,9 @@ func routes(prompt string, functions []tools.Function) error {
 // TestDeepgramsRoutingFollowsItsDeclaredFunctions fails if the prompt's
 // routes, write guidance and "cannot yet" sentences do not follow the
 // functions the session was given, for each slice's set and the partial ones
-// GPT-Live's prompt is checked with, or if a question that needs the web is
-// not sent to the agent that owns the work or to an issue when those
-// functions are declared.
+// GPT-Live's prompt is checked with, if a question that needs the web is not
+// sent to the agent that owns the work when ask_agent is declared, or if
+// work goes to an issue nobody asked for.
 func TestDeepgramsRoutingFollowsItsDeclaredFunctions(t *testing.T) {
 	const web = "For a question that needs the web, use "
 	sets := []struct {
@@ -519,44 +518,49 @@ func TestDeepgramsRoutingFollowsItsDeclaredFunctions(t *testing.T) {
 			name:      "S4 issues",
 			functions: s4Set,
 			contains: []string{
-				"For work that is too long for the meeting, use file_issue.",
+				tools.IssueOnRequest,
 				tools.WriteGuidance,
-				"For any question of code or GitHub, use ask_agent to reach the agent that owns the work, or file_issue so it becomes an issue.",
-				web + "ask_agent to reach the agent that owns the work, or file_issue so it becomes an issue.",
+				"For any question of code or GitHub, use ask_agent to reach the agent that owns the work.",
+				web + "ask_agent to reach the agent that owns the work.",
 			},
-			absent: []string{"Wispr cannot yet write to Dispatch.", "Wispr cannot yet message an agent."},
+			absent: []string{"Wispr cannot yet write to Dispatch.", "Wispr cannot yet message an agent.", "becomes an issue", "too long for the meeting, use file_issue"},
 		},
 		{
 			name:      "S7 code and GitHub",
 			functions: s7Set,
 			contains: []string{
-				"For a question that needs a code search, use ask_agent to reach the agent that owns the work, or file_issue so it becomes an issue.",
-				web + "ask_agent to reach the agent that owns the work, or file_issue so it becomes an issue.",
+				"For a question that needs a code search, use ask_agent to reach the agent that owns the work.",
+				web + "ask_agent to reach the agent that owns the work.",
 			},
-			absent: []string{"For any question of code or GitHub"},
+			absent: []string{"For any question of code or GitHub", "becomes an issue"},
+		},
+		{
+			name:      "meeting practices",
+			functions: slices.Concat(s4Set, []tools.Function{function("open_items"), function("meeting_transcript"), function("record_items"), function("settle_item"), function("end_meeting"), writes("file_item")}),
+			contains:  []string{`"Start the meeting": call open_items`, `"Wrap up", in under 3 minutes`, `"File these": call file_item`, "never starts one by itself", "call record_items once for each"},
 		},
 		{
 			name:      "ask agent only",
 			functions: []tools.Function{writes("ask_agent")},
 			contains:  []string{web + "ask_agent to reach the agent that owns the work.", "Wispr cannot yet write to Dispatch."},
-			absent:    []string{"file_issue", "becomes an issue", "Wispr cannot yet message an agent.", tools.WriteGuidance},
+			absent:    []string{"file_issue", "becomes an issue", "Wispr cannot yet message an agent.", tools.WriteGuidance, "Wrap up"},
 		},
 		{
 			name:      "file issue only",
 			functions: []tools.Function{writes("file_issue")},
-			contains:  []string{web + "file_issue so it becomes an issue.", "Wispr cannot yet message an agent.", tools.WriteGuidance},
-			absent:    []string{"ask_agent", "the agent that owns the work", "Wispr cannot yet write to Dispatch."},
+			contains:  []string{tools.IssueOnRequest, "Wispr cannot yet message an agent.", tools.WriteGuidance},
+			absent:    []string{"ask_agent", "the agent that owns the work", "Wispr cannot yet write to Dispatch.", web},
 		},
 		{
 			name:      "comment only",
 			functions: []tools.Function{writes("comment")},
-			contains:  []string{tools.WriteGuidance},
+			contains:  []string{tools.WriteGuidance, "If it succeeds, say nothing about it."},
 			absent:    []string{"Wispr cannot yet write to Dispatch.", web},
 		},
 		{
 			name:      "undo only",
 			functions: []tools.Function{writes("undo")},
-			contains:  []string{tools.WriteGuidance, "Wispr cannot yet write to Dispatch."},
+			contains:  []string{tools.WriteGuidance, "Wispr cannot yet write to Dispatch.", "If it succeeds, say nothing about it."},
 		},
 		{
 			name:      "GitHub without a send route",

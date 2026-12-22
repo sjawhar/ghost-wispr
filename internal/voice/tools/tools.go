@@ -36,7 +36,11 @@ type Call struct {
 	HeardTo        time.Time
 	act            string
 	resolvedPerson string
-	admitted       *Act // the Dispatch write or undo admitAct admitted, for runAct
+	// meeting and item are what the call's prepare read: the meeting a
+	// file_item or put_notes call is of, and the item file_item files.
+	meeting  *storage.Meeting
+	item     *storage.Item
+	admitted *Act // the Dispatch write or undo admitAct admitted, for runAct
 }
 
 // Status is a function call's outcome.
@@ -70,12 +74,12 @@ type Result struct {
 // replay's redacted output); nil logs them at error on slog's default
 // logger, as the unit does.
 type Config struct {
-	Records   Records
-	Writer    Writer
-	Agents    Agents
-	Store     Store
-	State     StateReader
-	Summarize func(ctx context.Context, sessionID, transcript string) (string, error)
+	Records  Records
+	Writer   Writer
+	Agents   Agents
+	Store    Store
+	Meetings Meetings
+	State    StateReader
 	// ProjectKeys returns the latest snapshot of Dispatch project keys.
 	ProjectKeys func() []string
 	GitHub      GitHub
@@ -141,8 +145,12 @@ type GitHub interface {
 	Get(context.Context, string, string) ([]byte, error)
 }
 
+// handler runs a function. A write's prepare, when it has one, reads what
+// the write needs before it is admitted, outside the function set's lock:
+// it returns StatusOK, or why the call is not admitted.
 type handler struct {
 	function Function
+	prepare  func(context.Context, *Call) Result
 	run      func(context.Context, *Call) Result
 }
 
@@ -167,6 +175,12 @@ type Set struct {
 	// undone holds, by session and then act, the undo whose destructive call
 	// took the act back, whatever its record says.
 	undone map[string]map[string]string
+	// filing holds, by meeting item, the act filing its issue now.
+	filing map[int64]string
+	// filed holds, by meeting item, the issue file_item filed it as, ""
+	// once undo closed that issue: what the meeting record holds, or did not
+	// keep, whatever a read begun before shows.
+	filed map[int64]string
 }
 
 // New returns the S1 read functions configured with their dependencies.
@@ -177,6 +191,8 @@ func New(cfg *Config) *Set {
 	set := &Set{
 		handlers: make(map[string]handler), calls: make(map[string]*runningCall),
 		actNumbers: make(map[string]int), undone: make(map[string]map[string]string),
+		filing:    make(map[int64]string),
+		filed:     make(map[int64]string),
 		clock:     cfg.Clock,
 		actConfig: cfg,
 	}
@@ -187,6 +203,7 @@ func New(cfg *Config) *Set {
 	registerTranscriptHandlers(set, cfg)
 	registerStateHandler(set, cfg)
 	registerAgentHandlers(set, cfg)
+	registerMeetingHandlers(set, cfg)
 	registerActHandlers(set, cfg)
 	registerMeetingIssueHandler(set, cfg)
 	return set
@@ -232,15 +249,14 @@ func (s *Set) Run(ctx context.Context, call Call) Result {
 		s.mu.Unlock()
 		return Result{Status: StatusCancelled}
 	}
-
+	s.mu.Lock()
+	handler, ok := s.handlers[call.Name]
+	if !ok || handler.run == nil {
+		s.mu.Unlock()
+		return Result{Status: StatusError}
+	}
 	var preparation *Result
-	if call.Name == "ask_person" {
-		s.mu.Lock()
-		handler, ok := s.handlers[call.Name]
-		if !ok || handler.run == nil {
-			s.mu.Unlock()
-			return Result{Status: StatusError}
-		}
+	if handler.prepare != nil {
 		if s.callInFlightLocked(call.ID) {
 			result := s.refuseDuplicateLocked(&call, handler.function.Writes)
 			s.mu.Unlock()
@@ -252,7 +268,7 @@ func (s *Set) Run(ctx context.Context, call Call) Result {
 		s.calls[call.ID] = running
 		s.mu.Unlock()
 
-		person, result := s.resolveAskPerson(callCtx, &call)
+		result := handler.prepare(callCtx, &call)
 		s.mu.Lock()
 		owned := s.calls[call.ID] == running
 		if owned {
@@ -263,16 +279,7 @@ func (s *Set) Run(ctx context.Context, call Call) Result {
 		}
 		if result.Status != StatusOK {
 			preparation = &result
-		} else {
-			call.resolvedPerson = person
 		}
-	} else {
-		s.mu.Lock()
-	}
-	handler, ok := s.handlers[call.Name]
-	if !ok || handler.run == nil {
-		s.mu.Unlock()
-		return Result{Status: StatusError}
 	}
 	if preparation != nil && preparation.Status == StatusCancelled {
 		call.act = s.nextAct(call.SessionID)
@@ -417,7 +424,7 @@ func remoteReason(call string, err error) string {
 	case errors.Is(err, dispatch.ErrUnreachable):
 		return "Dispatch did not answer"
 	}
-	for _, defined := range []error{dispatch.ErrAssigned, dispatch.ErrRecipientUnconfirmed, dispatch.ErrNoActor, dispatch.ErrBadIssueKey} {
+	for _, defined := range []error{dispatch.ErrAssigned, dispatch.ErrRecipientUnconfirmed, dispatch.ErrNoActor, dispatch.ErrBadIssueKey, dispatch.ErrParentRefused} {
 		if errors.Is(err, defined) {
 			return defined.Error()
 		}

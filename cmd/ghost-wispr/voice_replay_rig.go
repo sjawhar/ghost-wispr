@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -39,17 +40,18 @@ const replayRoomInput = "room"
 // sessions it plays are rows of a scratch ledger, which also holds what the
 // live transcription gave of them and their voice record.
 type replayRig struct {
-	store    *storage.SQLiteStore
-	ledger   string // the store's file
-	unitDB   *sql.DB
-	log      *replayLog
-	sessions replaySessions
-	loop     *voice.Loop
-	output   *audio.Output // the voice's speaker
-	room     *audio.Output // the loopback's playback
-	capture  *replayCapture
-	loopback replayLoopback
-	unwatch  func()
+	store      *storage.SQLiteStore
+	ledger     string // the store's file
+	unitDB     *sql.DB
+	log        *replayLog
+	sessions   replaySessions
+	loop       *voice.Loop
+	output     *audio.Output // the voice's speaker
+	room       *audio.Output // the loopback's playback
+	capture    *replayCapture
+	loopback   replayLoopback
+	unwatch    func()
+	background *replayBackground
 	// voice is the voice as the report's header names it.
 	voice string
 	// logf writes the rig's log lines to the replay's redacted output.
@@ -83,7 +85,7 @@ func newReplayRig(ctx context.Context, rc *replayRigConfig) (_ *replayRig, err e
 	if err != nil {
 		return nil, fmt.Errorf("open a scratch ledger: %w", err)
 	}
-	r := &replayRig{store: store, ledger: ledger, log: rc.log, loopback: rc.deps.loopback, logf: rc.logf}
+	r := &replayRig{store: store, ledger: ledger, log: rc.log, loopback: rc.deps.loopback, logf: rc.logf, background: &replayBackground{ctx: ctx}}
 	defer func() {
 		if err != nil {
 			r.close()
@@ -148,6 +150,9 @@ func newReplayRig(ctx context.Context, rc *replayRigConfig) (_ *replayRig, err e
 		Red:            r.sessions.recording,
 		Timing:         replayTiming(voiceTiming(rc.logger), rc.log),
 		Notice:         dryNotice(rc.log),
+		// A wake opens a meeting in the ledger, as the unit's wake hook
+		// does, so the practices find the meeting the session plays in.
+		Notify: openMeetingOnWake(nil, r.background, store, func() bool { return false }, time.Now, rc.logger),
 		// The loop's lines go to the replay's redacted output.
 		Logf: rc.logf,
 	})
@@ -211,12 +216,16 @@ func replayVoice(cfg *config.Config, engine string, override func(string, *confi
 // replayFunctions is the voice's function set in a replay, built as the
 // unit builds it (voiceFunctions), its reads live and its acts dry: Dispatch
 // writes through dryWriter, and Envoy through dryAgents, which reads the
-// registry and sends nothing. With no Dispatch client it declares no
-// Dispatch reads or writes, and with no concierge.envoy_url no agents, as
-// the unit does. A write's failure to update its record is logged through
-// logf, the replay's redacted output (nil: as the unit logs).
-func replayFunctions(cfg *config.Config, log *replayLog, records tools.Records, store tools.Store, state tools.StateReader, logf func(string, ...any)) (*tools.Set, error) {
-	c := &tools.Config{Store: store, State: state, Logf: logf}
+// registry and sends nothing. The meeting practices read and record the
+// replay's meetings in its scratch ledger. With no Dispatch client it
+// declares no Dispatch reads or writes, and with no concierge.envoy_url no
+// agents, as the unit does. A write's failure to update its record is logged
+// through logf, the replay's redacted output (nil: as the unit logs).
+func replayFunctions(cfg *config.Config, log *replayLog, records tools.Records, store *replayStore, state tools.StateReader, logf func(string, ...any)) (*tools.Set, error) {
+	c := &tools.Config{State: state, Logf: logf}
+	if store != nil {
+		c.Store, c.Meetings = store, store
+	}
 	if records != nil {
 		c.Records, c.Writer = records, dryWriter{log: log}
 	}
@@ -227,10 +236,6 @@ func replayFunctions(cfg *config.Config, log *replayLog, records tools.Records, 
 		}
 		c.Agents = agents
 	}
-	held := fixedConfig(*cfg)
-	summaries := newSummarizers(summaryClients(&held), nil)
-	summaries.apply(cfg)
-	c.Summarize = summarizeWith(summaries)
 	return tools.New(c), nil
 }
 
@@ -264,6 +269,8 @@ func (r *replayRig) close() {
 	if r.loop != nil {
 		r.loop.Close()
 	}
+	// The wake hook's meeting opens write the ledger the report reads.
+	r.background.wg.Wait()
 	for _, out := range []*audio.Output{r.room, r.output} {
 		if out != nil {
 			_ = out.Close()
@@ -280,6 +287,33 @@ func (r *replayRig) close() {
 	}
 	if r.unitDB != nil {
 		_ = r.unitDB.Close()
+	}
+}
+
+type replayBackground struct {
+	ctx context.Context
+	wg  sync.WaitGroup
+}
+
+func (b *replayBackground) Go(f func(ctx context.Context)) { b.wg.Go(func() { f(b.ctx) }) }
+
+func (b *replayBackground) Run(ctx context.Context, f func(ctx context.Context) error) error {
+	return f(ctx)
+}
+
+// endMeeting ends the ledger's open meeting before a recording of another
+// meeting plays (startsMeeting), as the unit's meeting runner ends one for
+// silence: the next wake opens a meeting of its own.
+func (r *replayRig) endMeeting(ctx context.Context) {
+	m, err := r.store.CurrentMeeting(ctx)
+	if errors.Is(err, sql.ErrNoRows) {
+		return
+	}
+	if err == nil {
+		err = r.store.CloseMeeting(ctx, m.ID, time.Now(), storage.MeetingEndSilence)
+	}
+	if err != nil {
+		r.logf("the scratch ledger did not end its meeting before the next recording: %v", err)
 	}
 }
 
