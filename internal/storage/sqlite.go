@@ -1210,6 +1210,10 @@ func (s *SQLiteStore) init(dbPath string) error {
 		return fmt.Errorf("create mcp_events index: %w", err)
 	}
 
+	if err := migrateMeetings(s.db); err != nil {
+		return err
+	}
+
 	// A session that owed Drive a replacement before the folder ledger
 	// existed owes it for its own folder and each merged source's that has
 	// one, as refined audio deletion records it now.
@@ -1381,7 +1385,12 @@ func (s *SQLiteStore) createSession(id string, startedAt time.Time, test bool) e
 		return errors.New("session id is required")
 	}
 
-	res, err := s.db.Exec(
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("create session %s: %w", id, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.Exec(
 		`INSERT INTO sessions(id, started_at, status, summary_status, envoy_publish_status, test_session)
 		 SELECT ?, ?, 'active', ?, ?, ?
 		 WHERE NOT EXISTS (SELECT 1 FROM deleted_session_files WHERE session_id = ?)
@@ -1402,6 +1411,16 @@ func (s *SQLiteStore) createSession(id string, startedAt time.Time, test bool) e
 	}
 	if rows == 0 {
 		return fmt.Errorf("create session %s: %w", id, ErrSessionExists)
+	}
+	// A test session's words never leave the unit, so no meeting's notes
+	// read them.
+	if !test {
+		if err := joinOpenMeeting(tx, id); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("create session %s: %w", id, err)
 	}
 	return nil
 }
@@ -1755,6 +1774,9 @@ func (s *SQLiteStore) MergeSessions(newID string, sourceIDs []string, startedAt,
 		if err != nil {
 			return fmt.Errorf("set merged audio paths: %w", err)
 		}
+	}
+	if err := moveMeetingSessions(tx, newID, sourceIDs); err != nil {
+		return err
 	}
 
 	// The merged session now has the sources' recordings: one session names

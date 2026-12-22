@@ -1,0 +1,479 @@
+package storage
+
+import (
+	"database/sql"
+	"errors"
+	"slices"
+	"testing"
+	"time"
+)
+
+var meetingClock = time.Date(2026, 11, 19, 23, 4, 0, 0, time.UTC)
+
+func openTestMeeting(t *testing.T, store *SQLiteStore, at time.Time) Meeting {
+	t.Helper()
+	m, err := store.OpenMeeting(t.Context(), at, "")
+	if err != nil {
+		t.Fatalf("OpenMeeting: %v", err)
+	}
+	return m
+}
+
+func readMeeting(t *testing.T, store *SQLiteStore, id string) Meeting {
+	t.Helper()
+	m, err := store.Meeting(t.Context(), id)
+	if err != nil {
+		t.Fatalf("Meeting(%s): %v", id, err)
+	}
+	return m
+}
+
+// TestMeetingHoldsTheSessionsRecordedWhileItIsOpen fails if a meeting does
+// not take the session recording at its first "Wispr" and each session that
+// starts before it ends, or takes a test session, an earlier session, or one
+// that starts after it ended.
+func TestMeetingHoldsTheSessionsRecordedWhileItIsOpen(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	if err := store.CreateSession("before", meetingClock.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EndSession("before", meetingClock.Add(-50*time.Minute), "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateSession("recording", meetingClock.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateTestSession("test", meetingClock.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+
+	m := openTestMeeting(t, store, meetingClock)
+	if !m.StartAt.Equal(meetingClock) || m.EndAt != nil || m.EventID != "" {
+		t.Fatalf("opened meeting = %+v, want open since %s with no event", m, meetingClock)
+	}
+	if want := []string{"recording"}; !slices.Equal(m.SessionIDs, want) {
+		t.Fatalf("sessions at the wake = %v, want %v", m.SessionIDs, want)
+	}
+	if again := openTestMeeting(t, store, meetingClock.Add(time.Minute)); again.ID != m.ID {
+		t.Fatalf("a second wake opened meeting %s, want the open meeting %s", again.ID, m.ID)
+	}
+	if err := store.EndSession("recording", meetingClock.Add(2*time.Minute), "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateSession("later", meetingClock.Add(5*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CloseMeeting(ctx, m.ID, meetingClock.Add(20*time.Minute), MeetingEndSilence); err != nil {
+		t.Fatalf("CloseMeeting: %v", err)
+	}
+	if err := store.CreateSession("after", meetingClock.Add(30*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+
+	closed := readMeeting(t, store, m.ID)
+	if want := []string{"recording", "later"}; !slices.Equal(closed.SessionIDs, want) {
+		t.Fatalf("meeting sessions = %v, want %v", closed.SessionIDs, want)
+	}
+	if closed.EndAt == nil || !closed.EndAt.Equal(meetingClock.Add(20*time.Minute)) || closed.EndReason != MeetingEndSilence {
+		t.Fatalf("closed meeting = %+v, want ended at +20m by silence", closed)
+	}
+	for id, want := range map[string]string{"recording": m.ID, "later": m.ID} {
+		got, err := store.MeetingForSession(ctx, id)
+		if err != nil || got.ID != want {
+			t.Fatalf("MeetingForSession(%s) = %s, %v; want %s", id, got.ID, err, want)
+		}
+	}
+	for _, id := range []string{"before", "test", "after"} {
+		if got, err := store.MeetingForSession(ctx, id); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("MeetingForSession(%s) = %s, %v; want sql.ErrNoRows", id, got.ID, err)
+		}
+	}
+
+	next := openTestMeeting(t, store, meetingClock.Add(31*time.Minute))
+	if next.ID == m.ID || !slices.Equal(next.SessionIDs, []string{"after"}) {
+		t.Fatalf("the wake after the end opened %+v, want a new meeting holding [after]", next)
+	}
+}
+
+// TestCloseMeeting fails if a meeting closes for a reason C1 does not list,
+// closes twice, or an unknown meeting closes.
+func TestCloseMeeting(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	m := openTestMeeting(t, store, meetingClock)
+	if err := store.CloseMeeting(ctx, m.ID, meetingClock.Add(time.Minute), "bored"); err == nil {
+		t.Fatal("CloseMeeting took the reason bored")
+	}
+	if readMeeting(t, store, m.ID).EndAt != nil {
+		t.Fatal("a refused close ended the meeting")
+	}
+	if err := store.CloseMeeting(ctx, m.ID, meetingClock.Add(time.Minute), MeetingEndWrapup); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CloseMeeting(ctx, m.ID, meetingClock.Add(time.Hour), MeetingEndSilence); !errors.Is(err, ErrMeetingClosed) {
+		t.Fatalf("second close = %v, want ErrMeetingClosed", err)
+	}
+	if got := readMeeting(t, store, m.ID); got.EndReason != MeetingEndWrapup || !got.EndAt.Equal(meetingClock.Add(time.Minute)) {
+		t.Fatalf("meeting after a second close = %+v, want the wrap-up's end kept", got)
+	}
+	if err := store.CloseMeeting(ctx, "no-such-meeting", meetingClock, MeetingEndCallLeft); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("closing an unknown meeting = %v, want sql.ErrNoRows", err)
+	}
+	if _, err := store.Meeting(ctx, "no-such-meeting"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("reading an unknown meeting = %v, want sql.ErrNoRows", err)
+	}
+}
+
+// TestOpenMeetingKeepsTheEvent fails if a meeting opened for a calendar
+// event does not keep its id.
+func TestOpenMeetingKeepsTheEvent(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	m, err := store.OpenMeeting(t.Context(), meetingClock, "event-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := readMeeting(t, store, m.ID); got.EventID != "event-1" {
+		t.Fatalf("event id = %q, want event-1", got.EventID)
+	}
+}
+
+// TestMeetingGenerationFollowsItsSessions fails if a deletion in a member
+// session, a merge of one, or a member session's delete leaves the
+// meeting's generation as it was, if a merge's new session does not take
+// its sources' place, or if a change to a session outside the meeting moves
+// its generation.
+func TestMeetingGenerationFollowsItsSessions(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	if err := store.CreateSession("outside", meetingClock.Add(-2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EndSession("outside", meetingClock.Add(-time.Hour), "", ""); err != nil {
+		t.Fatal(err)
+	}
+	m := openTestMeeting(t, store, meetingClock)
+	_, _ = segmentTestSession(t, store, "deleted-in")
+	for _, id := range []string{"a", "b"} {
+		if err := store.CreateSession(id, meetingClock.Add(2*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.EndSession(id, meetingClock.Add(3*time.Minute), "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	generation := readMeeting(t, store, m.ID).Generation
+
+	if _, err := store.DB().Exec(`UPDATE sessions SET deletion_generation = deletion_generation + 1 WHERE id = 'outside'`); err != nil {
+		t.Fatal(err)
+	}
+	if got := readMeeting(t, store, m.ID).Generation; got != generation {
+		t.Fatalf("a deletion outside the meeting moved its generation from %d to %d", generation, got)
+	}
+
+	revision, segments := publishRefinedSegmentTestSession(t, store, "deleted-in", "recording.mp3", "recording-sha")
+	generation = readMeeting(t, store, m.ID).Generation
+	if err := store.DeleteRefinedSegmentText("deleted-in", segments[1].ID, revision); err != nil {
+		t.Fatalf("DeleteRefinedSegmentText: %v", err)
+	}
+	if got := readMeeting(t, store, m.ID).Generation; got <= generation {
+		t.Fatalf("Delete text in a member session left the generation at %d, want above %d", got, generation)
+	}
+
+	generation = readMeeting(t, store, m.ID).Generation
+	if err := store.MergeSessions("merged", []string{"a", "outside"}, meetingClock.Add(-2*time.Hour), meetingClock.Add(3*time.Minute)); err != nil {
+		t.Fatalf("MergeSessions: %v", err)
+	}
+	merged := readMeeting(t, store, m.ID)
+	if merged.Generation <= generation {
+		t.Fatalf("a merge of a member session left the generation at %d, want above %d", merged.Generation, generation)
+	}
+	if want := []string{"deleted-in", "merged", "b"}; !slices.Equal(merged.SessionIDs, want) {
+		t.Fatalf("sessions after the merge = %v, want %v", merged.SessionIDs, want)
+	}
+	if _, err := store.MeetingForSession(ctx, "a"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("the merged source still names a meeting: %v", err)
+	}
+
+	generation = merged.Generation
+	if _, err := store.DeleteSession("b", t.TempDir()); err != nil {
+		t.Fatalf("DeleteSession: %v", err)
+	}
+	deleted := readMeeting(t, store, m.ID)
+	if deleted.Generation <= generation || slices.Contains(deleted.SessionIDs, "b") {
+		t.Fatalf("after deleting member b: generation %d (was %d), sessions %v; want it moved and b gone", deleted.Generation, generation, deleted.SessionIDs)
+	}
+}
+
+// TestRecordItem fails if RecordItem does not find its row by id, then by
+// kind and text alike up to case, spacing and end punctuation, before it
+// adds one; stamps a row with a generation other than the meeting's; lets
+// a new version change a settled or filed row's owner or date; or takes an
+// item C1 does not allow.
+func TestRecordItem(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	m := openTestMeeting(t, store, meetingClock)
+	other := openTestMeetingAfterClose(t, store, m.ID)
+	said := meetingClock.Add(10 * time.Minute)
+
+	id, err := store.RecordItem(ctx, m.ID, Item{Kind: ItemAction, Text: "Write the plan for the load-test report", Owner: "Aditya", SaidAt: &said})
+	if err != nil {
+		t.Fatalf("RecordItem: %v", err)
+	}
+	same, err := store.RecordItem(ctx, m.ID, Item{Kind: ItemAction, Text: "  write the plan for the  load-test report. ", Due: "2026-11-20"})
+	if err != nil || same != id {
+		t.Fatalf("the same item again = %d, %v; want row %d", same, err, id)
+	}
+	decision, err := store.RecordItem(ctx, m.ID, Item{Kind: ItemDecision, Text: "Write the plan for the load-test report", Status: DecisionProposed})
+	if err != nil || decision == id {
+		t.Fatalf("a decision with the action item's text = %d, %v; want a row of its own", decision, err)
+	}
+	if _, err := store.RecordItem(ctx, other.ID, Item{Kind: ItemAction, Text: "Write the plan for the load-test report"}); err != nil {
+		t.Fatal(err)
+	}
+	byID, err := store.RecordItem(ctx, m.ID, Item{ID: decision, Kind: ItemDecision, Text: "Try the canary-rollout plan on billing", Status: DecisionAgreedDirection})
+	if err != nil || byID != decision {
+		t.Fatalf("RecordItem by id = %d, %v; want %d", byID, err, decision)
+	}
+
+	items, err := store.MeetingItems(ctx, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("items = %+v, want the action item and the decision", items)
+	}
+	action, dec := items[0], items[1]
+	if action.ID != id || action.Kind != ItemAction || action.Text != "write the plan for the  load-test report." || action.Owner != "Aditya" || action.Due != "2026-11-20" || action.SaidAt == nil || !action.SaidAt.Equal(said) {
+		t.Fatalf("action item = %+v, want its owner and time kept and the later text and date taken", action)
+	}
+	if dec.Text != "Try the canary-rollout plan on billing" || dec.Status != DecisionAgreedDirection {
+		t.Fatalf("decision = %+v, want the text and status given with its id", dec)
+	}
+
+	if err := store.SettleItem(ctx, id, "Aditya", "2026-11-20", said.Add(time.Minute)); err != nil {
+		t.Fatalf("SettleItem: %v", err)
+	}
+	if _, err := store.DB().Exec(`UPDATE meetings SET generation = generation + 1 WHERE id = ?`, m.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordItem(ctx, m.ID, Item{ID: id, Kind: ItemAction, Text: "Plan for the load-test report", Owner: "Jason", Due: "Friday"}); err != nil {
+		t.Fatal(err)
+	}
+	settled := itemByID(t, store, m.ID, id)
+	if settled.Text != "Plan for the load-test report" || settled.Owner != "Aditya" || settled.Due != "2026-11-20" || settled.SettledAt == nil {
+		t.Fatalf("settled item after a new version = %+v, want only its text changed", settled)
+	}
+	if want := readMeeting(t, store, m.ID).Generation; settled.Generation != want {
+		t.Fatalf("item generation = %d, want the meeting's %d", settled.Generation, want)
+	}
+
+	if _, err := store.RecordItem(ctx, other.ID, Item{ID: id, Kind: ItemAction, Text: "x"}); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("an id of another meeting's item = %v, want sql.ErrNoRows", err)
+	}
+	if _, err := store.RecordItem(ctx, m.ID, Item{ID: id, Kind: ItemDecision, Text: "x", Status: DecisionDecided}); err == nil {
+		t.Fatal("RecordItem changed an action item into a decision")
+	}
+	for name, it := range map[string]Item{
+		"unknown kind":            {Kind: "risk", Text: "x"},
+		"no text":                 {Kind: ItemAction, Text: "  "},
+		"decision with no status": {Kind: ItemDecision, Text: "x"},
+		"unknown status":          {Kind: ItemDecision, Text: "x", Status: "agreed"},
+		"action with a status":    {Kind: ItemAction, Text: "x", Status: DecisionDecided},
+	} {
+		if _, err := store.RecordItem(ctx, m.ID, it); err == nil {
+			t.Errorf("%s: RecordItem took %+v", name, it)
+		}
+	}
+	if _, err := store.RecordItem(ctx, "no-such-meeting", Item{Kind: ItemAction, Text: "x"}); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("RecordItem in an unknown meeting = %v, want sql.ErrNoRows", err)
+	}
+}
+
+func openTestMeetingAfterClose(t *testing.T, store *SQLiteStore, id string) Meeting {
+	t.Helper()
+	if err := store.CloseMeeting(t.Context(), id, meetingClock.Add(time.Hour), MeetingEndWrapup); err != nil {
+		t.Fatal(err)
+	}
+	return openTestMeeting(t, store, meetingClock.Add(2*time.Hour))
+}
+
+func itemByID(t *testing.T, store *SQLiteStore, meetingID string, id int64) Item {
+	t.Helper()
+	items, err := store.MeetingItems(t.Context(), meetingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range items {
+		if items[i].ID == id {
+			return items[i]
+		}
+	}
+	t.Fatalf("meeting %s has no item %d", meetingID, id)
+	return Item{}
+}
+
+// TestSettleAndFileItems fails if an item settles without an owner or a
+// date, or a filed item does not keep its key.
+func TestSettleAndFileItems(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	m := openTestMeeting(t, store, meetingClock)
+	id, err := store.RecordItem(ctx, m.ID, Item{Kind: ItemAction, Text: "Ask for a second pager name", Owner: "Jason"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SettleItem(ctx, id, "Jason", "", meetingClock); err == nil {
+		t.Fatal("SettleItem settled an item with no date")
+	}
+	if err := store.SettleItem(ctx, id, "", "Friday", meetingClock); err == nil {
+		t.Fatal("SettleItem settled an item with no owner")
+	}
+	if got := itemByID(t, store, m.ID, id); got.SettledAt != nil {
+		t.Fatalf("a refused settlement settled %+v", got)
+	}
+	if err := store.SettleItem(ctx, id, "Jason", "Friday", meetingClock.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkFiled(ctx, id, "sandbox-12"); err != nil {
+		t.Fatal(err)
+	}
+	got := itemByID(t, store, m.ID, id)
+	if got.Owner != "Jason" || got.Due != "Friday" || got.SettledAt == nil || !got.SettledAt.Equal(meetingClock.Add(time.Minute)) || got.FiledKey != "SANDBOX-12" {
+		t.Fatalf("settled and filed item = %+v", got)
+	}
+	if err := store.MarkFiled(ctx, id, "not a key"); err == nil {
+		t.Fatal("MarkFiled took a key that is no issue key")
+	}
+	if err := store.SettleItem(ctx, 9999, "Jason", "Friday", meetingClock); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("settling an unknown item = %v, want sql.ErrNoRows", err)
+	}
+	if err := store.MarkFiled(ctx, 9999, "SANDBOX-1"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("filing an unknown item = %v, want sql.ErrNoRows", err)
+	}
+}
+
+// TestMeetingIssues fails if a meeting's issues are not kept once each, in
+// the order named, with the source that named them first, or if a key or
+// source C1 does not allow is kept.
+func TestMeetingIssues(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	m := openTestMeeting(t, store, meetingClock)
+	for _, add := range []struct{ key, source string }{
+		{"LINUX-2718", MeetingIssueEvent}, {"infra-3416", MeetingIssueSpoken}, {"LINUX-2718", MeetingIssueWritten},
+	} {
+		if err := store.AddMeetingIssue(ctx, m.ID, add.key, add.source); err != nil {
+			t.Fatalf("AddMeetingIssue(%s, %s): %v", add.key, add.source, err)
+		}
+	}
+	for _, bad := range []struct{ key, source string }{{"LINUX 2718", MeetingIssueSpoken}, {"LINUX-1", "heard"}} {
+		if err := store.AddMeetingIssue(ctx, m.ID, bad.key, bad.source); err == nil {
+			t.Errorf("AddMeetingIssue took %q from %q", bad.key, bad.source)
+		}
+	}
+	if err := store.AddMeetingIssue(ctx, "no-such-meeting", "LINUX-1", MeetingIssueSpoken); err == nil {
+		t.Error("AddMeetingIssue named an issue for an unknown meeting")
+	}
+	want := []MeetingIssue{{Key: "LINUX-2718", Source: MeetingIssueEvent}, {Key: "INFRA-3416", Source: MeetingIssueSpoken}}
+	if got := readMeeting(t, store, m.ID).Issues; !slices.Equal(got, want) {
+		t.Fatalf("issues = %+v, want %+v", got, want)
+	}
+}
+
+// TestNoteTargets fails if a note target is not named meeting-YYYY-MM-DD
+// from its meeting's start, does not keep its requester, takes the name
+// another meeting's notes already have on that issue, or forgets the
+// highest version written to it.
+func TestNoteTargets(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	m := openTestMeeting(t, store, meetingClock)
+	asked := meetingClock.Add(70 * time.Minute)
+	if err := store.AddNoteTarget(ctx, m.ID, "linux-2718", "Jason", asked); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddNoteTarget(ctx, m.ID, "LINUX-2718", "Sami", asked.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddNoteTarget(ctx, m.ID, "INFRA-3416", "", asked); err != nil {
+		t.Fatal(err)
+	}
+	second := openTestMeetingAfterClose(t, store, m.ID)
+	if err := store.AddNoteTarget(ctx, second.ID, "LINUX-2718", "Aditya", asked); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddNoteTarget(ctx, m.ID, "LINUX 2718", "Jason", asked); err == nil {
+		t.Fatal("AddNoteTarget took a key that is no issue key")
+	}
+
+	if err := store.MarkNoteWritten(ctx, m.ID, "LINUX-2718", "meeting-2026-11-19", 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkNoteWritten(ctx, m.ID, "LINUX-2718", "meeting-2026-11-19", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkNoteWritten(ctx, m.ID, "LINUX-2718", "meeting-2026-11-20", 3); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("MarkNoteWritten of another document = %v, want sql.ErrNoRows", err)
+	}
+
+	targets, err := store.NoteTargets(ctx, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []NoteTarget{
+		{MeetingID: m.ID, Key: "LINUX-2718", ArtifactSlug: "meeting-2026-11-19", Requester: "Jason", RequestedAt: asked, WrittenVersion: 2},
+		{MeetingID: m.ID, Key: "INFRA-3416", ArtifactSlug: "meeting-2026-11-19", Requester: "", RequestedAt: asked},
+	}
+	if len(targets) != len(want) {
+		t.Fatalf("targets = %+v, want %+v", targets, want)
+	}
+	for i := range want {
+		if targets[i].MeetingID != want[i].MeetingID || targets[i].Key != want[i].Key || targets[i].ArtifactSlug != want[i].ArtifactSlug ||
+			targets[i].Requester != want[i].Requester || !targets[i].RequestedAt.Equal(want[i].RequestedAt) || targets[i].WrittenVersion != want[i].WrittenVersion {
+			t.Fatalf("target %d = %+v, want %+v", i, targets[i], want[i])
+		}
+	}
+	others, err := store.NoteTargets(ctx, second.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(others) != 1 || others[0].ArtifactSlug != "meeting-2026-11-20" {
+		t.Fatalf("the second meeting's targets = %+v, want its own date", others)
+	}
+}
+
+// TestNoteTargetsOfTwoMeetingsOnOneDay fails if two meetings of one day
+// that put their notes on one issue share a document.
+func TestNoteTargetsOfTwoMeetingsOnOneDay(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	first := openTestMeeting(t, store, meetingClock.Add(-12*time.Hour))
+	if err := store.AddNoteTarget(ctx, first.ID, "LINUX-2718", "Jason", meetingClock); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CloseMeeting(ctx, first.ID, meetingClock.Add(-11*time.Hour), MeetingEndWrapup); err != nil {
+		t.Fatal(err)
+	}
+	second := openTestMeeting(t, store, meetingClock)
+	if err := store.AddNoteTarget(ctx, second.ID, "LINUX-2718", "Jason", meetingClock); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := store.NoteTargets(ctx, second.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 1 || targets[0].ArtifactSlug != "meeting-2026-11-19-2" {
+		t.Fatalf("the day's second meeting's targets = %+v, want meeting-2026-11-19-2", targets)
+	}
+}
