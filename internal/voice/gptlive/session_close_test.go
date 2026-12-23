@@ -9,8 +9,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive/gptlivetest"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
@@ -378,4 +380,48 @@ func (c *closeAfterWrite) Write(data []byte) (int, error) {
 		<-c.release
 	}
 	return n, err
+}
+
+// TestTwoClosesAtOnceBothReturnWithinTheBudget fails if a Close made while another is under way
+// does not return within Close's budget, as a run's interrupt (the session's context.AfterFunc)
+// and the run's own Close do at one instant. It runs in a testing/synctest bubble on an in-memory
+// server that never acknowledges the close, so the first Close waits until its budget ends; the
+// second waits for the first's teardown. A wait on a mutex (sync.Once's) is not durably blocked:
+// the bubble's clock stood still, the first Close's budget never ended, and neither returned.
+func TestTwoClosesAtOnceBothReturnWithinTheBudget(t *testing.T) {
+	runParallel(t)
+	synctest.Test(t, func(t *testing.T) {
+		server := gptlivetest.NewMemServer(t)
+		v, err := New(&Config{URL: server.URL(), BackendModel: "backend", Dial: server.Dial(),
+			Token: func(context.Context) (string, error) { return "access-token", nil }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		output := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
+			return lifecycleDiscardStream{}, SampleRate, nil
+		}})
+		t.Cleanup(func() { _ = output.Close() })
+		opened := make(chan voice.Conversation, 1)
+		go func() {
+			c, err := v.Open(context.Background(), &voice.Start{Out: output})
+			if err != nil {
+				t.Error(err)
+			}
+			opened <- c
+		}()
+		server.Connection(t).Start(t)
+		c := <-opened
+		if c == nil {
+			return
+		}
+		began := time.Now()
+		var wg sync.WaitGroup
+		for range 2 {
+			wg.Go(func() { _ = c.Close() })
+		}
+		wg.Wait()
+		if took := time.Since(began); took > closeBudget {
+			t.Fatalf("two Closes at once took %v, want each within %v", took, closeBudget)
+		}
+	})
 }
