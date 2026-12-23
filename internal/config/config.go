@@ -511,6 +511,8 @@ func loadConfig(path string, envFile map[string]string) (l loaded, err error) {
 			return loaded{cfg: defaults()}, fmt.Errorf("read config file: %w", err)
 		}
 	}
+	var moved []string
+	releaseData, moved = moveFileSettings(releaseData, path)
 	release, err := releaseConfig(releaseData, releaseFound)
 	if err != nil {
 		return loaded{cfg: release}, err
@@ -534,6 +536,7 @@ func loadConfig(path string, envFile map[string]string) (l loaded, err error) {
 		return loaded{cfg: release}, fmt.Errorf("read the release config: %w", err)
 	}
 
+	l.warnings = moved
 	if os.Getenv(EnvPrefix+"ENVOY_WEBHOOK_SECRET") != "" {
 		l.warnings = append(l.warnings, leftoverEnvoyWebhookSecretWarning)
 	}
@@ -542,9 +545,10 @@ func loadConfig(path string, envFile map[string]string) (l loaded, err error) {
 	data, fileData := baseData, releaseData
 	if path != "" {
 		localPath := LocalSettingsPath(path)
-		if data, fileData, l.localSettings, l.localSettingsErr = applyLocalSettings(localPath, baseData, releaseData); l.localSettingsErr != nil {
+		if data, fileData, l.localSettings, moved, l.localSettingsErr = applyLocalSettings(localPath, baseData, releaseData); l.localSettingsErr != nil {
 			l.warnings = append(l.warnings, localSettingsWarning(localPath, l.localSettingsErr))
 		}
+		l.warnings = append(l.warnings, moved...)
 	}
 	cfg, err := decodeEffectiveConfig(data)
 	if err != nil {

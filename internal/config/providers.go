@@ -474,6 +474,94 @@ var removedSettings = []struct{ path, instead string }{
 	{"envoy_webhook_secret_name", "use envoy_hub_url instead"},
 }
 
+// movedSettings are the settings this build reads under a new name. The
+// Concierge's Dispatch and Envoy URLs are the voice's now, and a config file,
+// or a ghost-wispr.local.yaml that a settings save wrote before the move, can
+// still name them: the unit must keep reaching Dispatch and Envoy with it. A
+// PATCH /api/config that sends an old name is refused as a removed setting.
+var movedSettings = []struct{ from, to string }{
+	{"concierge.dispatch_url", "voice.dispatch_url"},
+	{"concierge.envoy_url", "voice.envoy_url"},
+}
+
+// moveSettings takes each moved setting out of values, the config file file
+// decoded, and sets it under its new name unless values names that already.
+// It returns a warning for each one it took, which names the file to change.
+func moveSettings(values map[string]any, file string) []string {
+	var warnings []string
+	for _, m := range movedSettings {
+		value, found := takePath(values, strings.Split(m.from, "."))
+		if !found {
+			continue
+		}
+		to := strings.Split(m.to, ".")
+		if hasPath(values, to) {
+			warnings = append(warnings, fmt.Sprintf(`%s is not read: %s is set in %s — remove %s there (README, "Removed settings").`, m.from, m.to, file, m.from))
+			continue
+		}
+		setPath(values, to, value)
+		warnings = append(warnings, fmt.Sprintf(`%s has moved to %s — the start reads it there; rename it in %s (README, "Removed settings").`, m.from, m.to, file))
+	}
+	return warnings
+}
+
+// moveFileSettings is moveSettings over data, the config file file as it is
+// written. It returns data as it is when it moves nothing, or does not decode:
+// the decode of the config then says why.
+func moveFileSettings(data []byte, file string) ([]byte, []string) {
+	var values map[string]any
+	if yaml.Unmarshal(data, &values) != nil {
+		return data, nil
+	}
+	warnings := moveSettings(values, file)
+	if len(warnings) == 0 {
+		return data, nil
+	}
+	moved, err := yaml.Marshal(values)
+	if err != nil {
+		return data, nil
+	}
+	return moved, warnings
+}
+
+// takePath removes the value at path from values, with each map above it that
+// it leaves empty, and returns it.
+func takePath(values map[string]any, path []string) (any, bool) {
+	value, found := values[path[0]]
+	if !found || len(path) == 1 {
+		delete(values, path[0])
+		return value, found
+	}
+	next, ok := value.(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	value, found = takePath(next, path[1:])
+	if len(next) == 0 {
+		delete(values, path[0])
+	}
+	return value, found
+}
+
+// setPath sets the value at path in values, making each map above it that is
+// missing or null. A value above it that is no map stays, and the config's
+// decode refuses it.
+func setPath(values map[string]any, path []string, value any) {
+	if len(path) == 1 {
+		values[path[0]] = value
+		return
+	}
+	next, ok := values[path[0]].(map[string]any)
+	if !ok {
+		if values[path[0]] != nil {
+			return
+		}
+		next = make(map[string]any)
+		values[path[0]] = next
+	}
+	setPath(next, path[1:], value)
+}
+
 // removedEnvironment are the variables of removed settings and keys.
 var removedEnvironment = []struct{ name, instead string }{
 	{"GCP_PROJECT", "set it as a Vertex AI provider's project"},

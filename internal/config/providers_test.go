@@ -310,7 +310,7 @@ concierge:
 	for _, key := range []string{
 		"gcp_project", "genai_backend", "embedding_model", "deepgram_model", "tts_provider", "summarization.base_url",
 		"batch_transcription.provider", "voice.tts_engine", "voice.tts_location", "voice.gptlive.openai_identity_provider_id",
-		"concierge.model", "concierge.dispatch_url", "concierge.envoy_url",
+		"concierge.model",
 		EnvPrefix + "GCP_PROJECT", EnvPrefix + "EMBEDDING_LOCATION",
 		EnvPrefix + "CONCIERGE_MODEL", EnvPrefix + "CONCIERGE_DISPATCH_URL", EnvPrefix + "CONCIERGE_ENVOY_URL",
 	} {
@@ -324,16 +324,17 @@ concierge:
 			t.Errorf("the warning for %s does not say %q; warnings: %q", key, off, warnings)
 		}
 	}
-	// A moved setting names where it went.
-	for key, instead := range map[string]string{
-		"concierge.dispatch_url": "set voice.dispatch_url", "concierge.envoy_url": "set voice.envoy_url",
-		EnvPrefix + "CONCIERGE_ENVOY_URL": "set " + EnvPrefix + "VOICE_ENVOY_URL",
-	} {
-		if !slices.ContainsFunc(warnings, func(w string) bool {
-			return strings.HasPrefix(w, key+" has been removed") && strings.Contains(w, instead)
-		}) {
-			t.Errorf("the warning for %s does not say %q; warnings: %q", key, instead, warnings)
+	// A moved setting of a file is read under its new name, and its warning
+	// says so; a moved variable names where it went.
+	for _, moved := range []string{"concierge.dispatch_url has moved to voice.dispatch_url", "concierge.envoy_url has moved to voice.envoy_url"} {
+		if !slices.ContainsFunc(warnings, func(w string) bool { return strings.HasPrefix(w, moved) }) {
+			t.Errorf("no warning says %q; warnings: %q", moved, warnings)
 		}
+	}
+	if !slices.ContainsFunc(warnings, func(w string) bool {
+		return strings.HasPrefix(w, EnvPrefix+"CONCIERGE_ENVOY_URL has been removed") && strings.Contains(w, "set "+EnvPrefix+"VOICE_ENVOY_URL")
+	}) {
+		t.Errorf("the warning for %sCONCIERGE_ENVOY_URL does not say to set %sVOICE_ENVOY_URL; warnings: %q", EnvPrefix, EnvPrefix, warnings)
 	}
 }
 

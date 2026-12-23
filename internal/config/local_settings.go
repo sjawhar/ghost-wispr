@@ -45,22 +45,23 @@ func readSettingsFile(path string) (data []byte, found bool, err error) {
 // applyLocalSettings merges the local settings file at localPath over the
 // effective release config, baseData, and over the release file as written,
 // releaseData, and returns both merged configs and the settings it took from
-// the file, local. With no file, local is nil. When the file cannot be read
-// or parsed, or a value of it does not fit its setting, it returns baseData
-// and releaseData, no settings, and why it did not apply the file, as a
-// localSettingsError.
-func applyLocalSettings(localPath string, baseData, releaseData []byte) (data, fileData []byte, local map[string]any, err error) {
+// the file, local, with each moved setting of the file under its new name and
+// the warnings that say so (moveSettings). With no file, local is nil. When
+// the file cannot be read or parsed, or a value of it does not fit its
+// setting, it returns baseData and releaseData, no settings, and why it did
+// not apply the file, as a localSettingsError.
+func applyLocalSettings(localPath string, baseData, releaseData []byte) (data, fileData []byte, local map[string]any, moved []string, err error) {
 	localData, found, err := readSettingsFile(localPath)
 	if err != nil {
-		return baseData, releaseData, nil, describeReadError(err)
+		return baseData, releaseData, nil, nil, describeReadError(err)
 	}
 	if !found {
-		return baseData, releaseData, nil, nil
+		return baseData, releaseData, nil, nil, nil
 	}
-	if data, fileData, local, err = mergeLocalSettings(localData, baseData, releaseData); err != nil {
-		return baseData, releaseData, nil, describeLocalSettingsError(err, localData)
+	if data, fileData, local, moved, err = mergeLocalSettings(localPath, localData, baseData, releaseData); err != nil {
+		return baseData, releaseData, nil, nil, describeLocalSettingsError(err, localData)
 	}
-	return data, fileData, local, nil
+	return data, fileData, local, moved, nil
 }
 
 // localSettingsError is why the local settings file was not applied, or could
@@ -198,40 +199,52 @@ func settingLine(data []byte, path []string) int {
 	return line
 }
 
-// mergeLocalSettings merges the local settings file's YAML over baseData, for
-// the running config, and over releaseData, for the warnings about a removed
-// setting, and returns the file's settings too. It first decodes the local
-// settings file alone: a value that does not fit its setting fails there,
-// with the local file's own line. It then refuses a null anywhere but on an
-// entry of a map setting. Each value of the merged config is then a value of
-// baseData or of the local file at the same key, so the merged config decodes.
-func mergeLocalSettings(localData, baseData, releaseData []byte) (data, fileData []byte, local map[string]any, err error) {
+// mergeLocalSettings merges the local settings file at localPath, localData,
+// over baseData, for the running config, and over releaseData, for the
+// warnings about a removed setting, and returns the file's settings too, with
+// each moved setting under its new name and the warnings that say so
+// (moveSettings). It first decodes the local settings file alone: a value
+// that does not fit its setting fails there, with the local file's own line.
+// It then refuses a null anywhere but on an entry of a map setting. Each value
+// of the merged config is then a value of baseData or of the local file at the
+// same key, so the merged config decodes.
+func mergeLocalSettings(localPath string, localData, baseData, releaseData []byte) (data, fileData []byte, local map[string]any, moved []string, err error) {
 	var typed Config
 	if err := yaml.Unmarshal(localData, &typed); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	local, err = yamlSettings(localData)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	if err := checkNulls(nil, local); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
+	}
+	if moved = moveSettings(local, localPath); len(moved) > 0 {
+		// A moved value must fit its new setting too.
+		movedData, err := yaml.Marshal(local)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		if err := yaml.Unmarshal(movedData, &typed); err != nil {
+			return nil, nil, nil, nil, err
+		}
 	}
 	base, err := yamlSettings(baseData)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	release, err := yamlSettings(releaseData)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	if data, err = yaml.Marshal(mergeSettings(base, local)); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	if fileData, err = yaml.Marshal(mergeSettings(release, local)); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
-	return data, fileData, local, nil
+	return data, fileData, local, moved, nil
 }
 
 // AppliedLocalSettings is the local settings file as the running config holds
