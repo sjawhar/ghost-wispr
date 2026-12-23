@@ -166,6 +166,7 @@ func constantDelta(v int16) []int16 {
 // Each delta holds one value, so the speaker's samples tell which played. On
 // main every delta played.
 func TestNoDeltaOutsideASpeechReachesTheOutput(t *testing.T) {
+	runParallel(t)
 	out, stream := newWireOutput(t)
 	s, conn := openLifecycleSession(t, out, nil)
 	events := logEvents(s)
@@ -206,6 +207,7 @@ func TestNoDeltaOutsideASpeechReachesTheOutput(t *testing.T) {
 // main, the first delta after the release opened a speech, and held audio
 // 150 ms after the last was another speech.
 func TestAReleaseMidSpeechOpensANewSpeech(t *testing.T) {
+	runParallel(t)
 	out, _ := newWireOutput(t)
 	s, conn := openLifecycleSession(t, out, nil)
 	events := logEvents(s)
@@ -268,6 +270,7 @@ func TestAReleaseMidSpeechOpensANewSpeech(t *testing.T) {
 // runs read the transcript from its start, as the timeline instrument does
 // (D18).
 func TestTranscriptDeltasKeepTheirTimeline(t *testing.T) {
+	runParallel(t)
 	out, _ := newWireOutput(t)
 	s, conn := openLifecycleSession(t, out, nil)
 	for range 3 {

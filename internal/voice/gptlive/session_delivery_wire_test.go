@@ -82,6 +82,7 @@ func sentenceWindows(t *testing.T, s *session) ([]Word, []Span) {
 }
 
 func TestALateAnswerOnTheRecordedWireIsHeld(t *testing.T) {
+	runParallel(t)
 	fragments, log, s := replaySentence(t)
 	if len(fragments) < 2 {
 		t.Fatalf("fixture has only %d fragments", len(fragments))

@@ -10,6 +10,7 @@ import (
 // to read issues and say what they are about got a high-level summary. The
 // instructions still keep answers fit for speech.
 func TestTheVoiceIsNotToldToKeepAnswersShort(t *testing.T) {
+	runParallel(t)
 	if strings.Contains(liveInstructions, "short") {
 		t.Errorf("the instructions ask for short answers:\n%s", liveInstructions)
 	}

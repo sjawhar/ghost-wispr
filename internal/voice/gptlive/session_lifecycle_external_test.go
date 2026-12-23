@@ -18,6 +18,7 @@ import (
 )
 
 func TestCloseStopsOrdinaryWritesBeforeAcknowledgement(t *testing.T) {
+	gptlive.RunParallel(t)
 	fixture := newFixture(t)
 	audioIn := make(chan audio.Frame, 32)
 	conversation, conn, _ := openWithStart(t, fixture, &voice.Start{Out: fixture.output, Audio: audioIn, Functions: []tools.Function{function("dispatch_read")}})
@@ -56,6 +57,7 @@ func TestCloseStopsOrdinaryWritesBeforeAcknowledgement(t *testing.T) {
 }
 
 func TestUnsolicitedSessionClosedIsTerminal(t *testing.T) {
+	gptlive.RunParallel(t)
 	conversation, conn, _, _ := open(t)
 	conn.SessionClosed()
 	waitEvent(t, conversation, voice.Closed)
@@ -84,6 +86,7 @@ func TestUnsolicitedSessionClosedIsTerminal(t *testing.T) {
 // a 150 ms pause under the removed 100 ms arrival-gap rule, and D1 never
 // counts quiet audio as speech.
 func TestHeldQuestionsRemainBeforeTheirAnswers(t *testing.T) {
+	gptlive.RunParallel(t)
 	for _, boundary := range []string{"release", "audio gap", "close"} {
 		t.Run(boundary, func(t *testing.T) {
 			conversation, conn, _, _ := open(t, function("dispatch_search"))
@@ -131,6 +134,7 @@ func TestHeldQuestionsRemainBeforeTheirAnswers(t *testing.T) {
 // TestTranscriptAfterAudioEndStaysWithItsSpeech runs on GPT-Live's stream:
 // each speech ends 2 s after its last loud frame (D1).
 func TestTranscriptAfterAudioEndStaysWithItsSpeech(t *testing.T) {
+	gptlive.RunParallel(t)
 	for _, tc := range []struct {
 		name, prefix, late string
 	}{
@@ -268,6 +272,7 @@ func assertRejectedStart(t *testing.T, reject func(*gptlivetest.Conn), wantError
 }
 
 func TestMicrophoneResamplesSixteenKilohertzAcrossFrames(t *testing.T) {
+	gptlive.RunParallel(t)
 	fixture := newFixture(t)
 	audioIn := make(chan audio.Frame, 2)
 	conversation, conn, _ := openWithStart(t, fixture, &voice.Start{Out: fixture.output, Audio: audioIn})
@@ -297,6 +302,7 @@ func TestMicrophoneResamplesSixteenKilohertzAcrossFrames(t *testing.T) {
 // conversation on GPT-Live's stream: its speech ends 2 s after its last loud
 // frame (D1).
 func TestReopenedConversationsUseDistinctSpeechOwners(t *testing.T) {
+	gptlive.RunParallel(t)
 	fixture := newFixture(t)
 	first, firstConn, _ := openWithStart(t, fixture, &voice.Start{Out: fixture.output})
 	firstConn.Stream(t)

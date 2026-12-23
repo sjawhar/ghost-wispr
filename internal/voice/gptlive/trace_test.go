@@ -79,6 +79,7 @@ func pcmBytes(samples []int16) []byte {
 // skips deltas the Output never got: the quiet before a speech and after D1
 // closed it.
 func TestTraceGivesEveryDeltaOnThePrimaryClock(t *testing.T) {
+	gptlive.RunParallel(t)
 	fixture := newFixture(t)
 	log := &traceLog{}
 	v, err := gptlive.New(&gptlive.Config{
@@ -163,6 +164,7 @@ func TestTraceGivesEveryDeltaOnThePrimaryClock(t *testing.T) {
 // and its response's end, an input transcript) and those it drops
 // (session.usage.updated, info); or if a delta is given as one.
 func TestTraceGivesEveryOtherServerEventAsItCame(t *testing.T) {
+	gptlive.RunParallel(t)
 	fixture := newFixture(t)
 	log := &traceLog{}
 	v, err := gptlive.New(&gptlive.Config{
@@ -256,6 +258,7 @@ func TestTraceGivesEveryOtherServerEventAsItCame(t *testing.T) {
 // G-b's 1,860 ms: that firing makes it unknown, and the next frame's, at
 // 1,900 ms, makes none.
 func TestTraceGivesEveryGuardFiring(t *testing.T) {
+	gptlive.RunParallel(t)
 	fixture := newFixture(t)
 	log := &traceLog{}
 	v, err := gptlive.New(&gptlive.Config{
