@@ -21,11 +21,6 @@ func loudIn(loud []int64, from, to int64) int {
 	return sort.Search(len(loud), func(i int) bool { return loud[i] >= to }) - sort.Search(len(loud), func(i int) bool { return loud[i] >= from })
 }
 
-// lastLoudEnd is the end of the kept stream's last loud frame before at.
-func lastLoudEnd(loud []int64, at int64) int64 {
-	return loud[sort.Search(len(loud), func(i int) bool { return loud[i] >= at })-1] + timelineFrame
-}
-
 // TestAWebQuestionWaitsForItsSearchsAnswer fails if, over GPT-Live's test server, the question
 // after a web question plays before that question's search (a Responses delegation) has been
 // answered and the answer has had 5 s with no loud frame (D23: "one sec", then the answer); if a
@@ -60,7 +55,7 @@ func TestAWebQuestionWaitsForItsSearchsAnswer(t *testing.T) {
 		t.Errorf("1-web.wav's answer holds %d loud frames before 2-list.wav, want 23: the acknowledgement's 3 and, after the 12 s search, the answer's 20\n%s", n, report)
 	}
 	for _, k := range []int{1, 3} {
-		if gap := kept[k].N - lastLoudEnd(loud, kept[k].N); gap < 5000*timelinePerMS || gap > (5000+paceSlack)*timelinePerMS {
+		if gap := kept[k].N - lastLoudEnd(t, loud, kept[k].N); gap < 5000*timelinePerMS || gap > (5000+paceSlack)*timelinePerMS {
 			t.Errorf("%s started %.0f ms after the answer before it, want 5000 to %d", kept[k].Name, ms(gap), 5000+paceSlack)
 		}
 	}
@@ -869,7 +864,7 @@ func TestTheWakeWordsAcknowledgementIsNotTheAnswer(t *testing.T) {
 	if n := loudIn(loud, kept[0].N, kept[1].N); n != 6 {
 		t.Errorf("1-list.wav's answer holds %d loud frames before 2-back.wav, want 6: the reply to its wake word and its 5-word answer", n)
 	}
-	if gap := kept[1].N - lastLoudEnd(loud, kept[1].N); gap < 2000*timelinePerMS || gap > (2000+paceSlack)*timelinePerMS {
+	if gap := kept[1].N - lastLoudEnd(t, loud, kept[1].N); gap < 2000*timelinePerMS || gap > (2000+paceSlack)*timelinePerMS {
 		t.Errorf("2-back.wav started %.0f ms after the answer before it, want 2000 to %d", ms(gap), 2000+paceSlack)
 	}
 	if kept[2].Interrupt == nil {
@@ -878,9 +873,8 @@ func TestTheWakeWordsAcknowledgementIsNotTheAnswer(t *testing.T) {
 	// The fake names each word by its tone's amplitude (3000 + 10*id), the reply to the wake
 	// word's id one below the answer's first word's: the frames are found by what they say, not
 	// by where a starved test clock would put them (Sol's review of PR #277).
-	first := func(at int64) int64 { return loud[sort.Search(len(loud), func(i int) bool { return loud[i] >= at })] }
-	reply := first(kept[2].N)
-	answerStart := first(reply + timelineFrame)
+	reply := firstLoudFrom(t, loud, kept[2].N)
+	answerStart := firstLoudFrom(t, loud, reply+timelineFrame)
 	if keptAmp(t, out, answerStart) != keptAmp(t, out, reply)+10 {
 		t.Fatalf("3-barge.wav's first loud frames at %.0f and %.0f ms say words of amplitude %d and %d, want the reply to the wake word and then the answer's first word",
 			ms(reply-kept[2].N), ms(answerStart-kept[2].N), keptAmp(t, out, reply), keptAmp(t, out, answerStart))
