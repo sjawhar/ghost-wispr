@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Tests deploy/pi/build-deploy-tarball.sh, the one script that builds the Pi's deploy tarball, and
 # the steps of .github/workflows/release.yml that build and publish it (dispatch://INFRA-5935/spec
-# R5; the plan's contracts C2 and C6), and the Pi's callfault build beside the binary
-# (dispatch://INFRA-5904, T4.5). Each expectation is written out here, not read from the script: the
-# 15 files, the source and the mode of each, the fields of the manifest, and the two go builds.
+# R5; the plan's contracts C2 and C6), the Pi's callfault build beside the binary
+# (dispatch://INFRA-5904, T4.5), and the citemscontrol build that the run's artifact holds and no
+# release publishes (dispatch://INFRA-3416, c-items). Each expectation is written out here, not read
+# from the script: the 15 files, the source and the mode of each, the fields of the manifest, and the
+# three go builds.
 #
 # The tarball has one top directory, ghost-wispr-pi-deploy/, and each file is directly in it: the
 # ten files that the nightly update installs, the five provisioning files, and manifest.json. Each
@@ -57,6 +59,11 @@ readonly expected_files=(
 readonly expected_assets=(ghost-wispr-linux-arm64 ghost-wispr-linux-arm64.sha256 ghost-wispr-pi-deploy.tar.gz
   ghost-wispr-pi-deploy.tar.gz.sha256 ghost-wispr-callfault-linux-arm64 ghost-wispr-callfault-linux-arm64.sha256
   THIRD_PARTY_NOTICES.md)
+# The run's artifact holds the seven assets and the citemscontrol build with its SHA-256 sum: the
+# test build that deploy/pi/branch-run.sh --build citemscontrol starts on the Pi from a pull
+# request's run. No release publishes it.
+readonly expected_uploads=("${expected_assets[@]}" ghost-wispr-citemscontrol-linux-arm64
+  ghost-wispr-citemscontrol-linux-arm64.sha256)
 
 declare -A source_of=() mode_of=()
 names=()
@@ -437,9 +444,9 @@ tarball_commit=$(grep -x ' *BUILD_SHA: .*' <<<"$tarball_step") || fail 'the buil
 [[ $tarball_commit == "$binary_commit" ]] \
   || fail "the build step sets [${tarball_commit#"${tarball_commit%%[! ]*}"}], not the binary's [${binary_commit#"${binary_commit%%[! ]*}"}]"
 
-name="the release job builds the binary and the callfault binary of the release's commit"
+name="the release job builds the binary, the callfault binary and the citemscontrol binary of the release's commit"
 # A checkout before the binaries' build: the repository. The fake go writes a fake binary that
-# answers link-versions with [1,2], with a last line that names the build's tags, so the two
+# answers link-versions with [1,2], with a last line that names the build's tags, so the three
 # binaries differ.
 checkout=$work/checkout
 mkdir -- "$checkout" "$work/go-bin"
@@ -469,7 +476,7 @@ workflow_block arm64-build-command >"$work/binaries-step.sh" \
 (cd -- "$checkout" && BUILD_SHA=$commit FAKE_GO_LOG=$work/go.log FAKE_GO_BINARY=$work/built-binary PATH="$work/go-bin:$PATH" \
   bash --noprofile --norc -eo pipefail "$work/binaries-step.sh") || fail "the step exited $?"
 mapfile -t go_runs <"$work/go.log"
-((${#go_runs[@]} == 2)) || fail "the step ran go ${#go_runs[@]} times, not twice: $(paste -sd '|' "$work/go.log")"
+((${#go_runs[@]} == 3)) || fail "the step ran go ${#go_runs[@]} times, not three times: $(paste -sd '|' "$work/go.log")"
 # build_of OUTPUT TAGS: the step ran one go build of ./cmd/ghost-wispr with TAGS, of the release's
 # commit, into OUTPUT, and OUTPUT.sha256 is the line sha256sum prints for OUTPUT.
 build_of() {
@@ -488,6 +495,7 @@ build_of() {
 }
 build_of ghost-wispr-linux-arm64 kws
 build_of ghost-wispr-callfault-linux-arm64 kws,callfault
+build_of ghost-wispr-citemscontrol-linux-arm64 kws,citemscontrol
 
 name="the release job runs the callfault binary once on arm64 before it uploads it"
 workflow_block callfault-self-test-command >"$work/callfault-check.sh" \
@@ -560,12 +568,12 @@ if grep -q 'working-directory:' <<<"$publish_job"; then
   fail "the publish job sets a working-directory, but the download step puts the assets in the job's working directory"
 fi
 
-name='the release job uploads the seven assets to the publish job'
+name='the release job uploads the seven assets and the citemscontrol build to the publish job'
 upload_paths=$(awk '
   /^ *path: [|]$/ { paths = 1; match($0, /^ */); indent = RLENGTH; next }
   paths { match($0, /^ */); if (RLENGTH <= indent) exit; sub(/^ +/, ""); print }' <<<"$upload_step")
-[[ $(sorted_lines "$upload_paths") == "$(sorted_lines "${expected_assets[@]}")" ]] \
-  || fail "the upload step $(differences "$(sorted_lines "${expected_assets[@]}")" "$(sorted_lines "$upload_paths")")"
+[[ $(sorted_lines "$upload_paths") == "$(sorted_lines "${expected_uploads[@]}")" ]] \
+  || fail "the upload step $(differences "$(sorted_lines "${expected_uploads[@]}")" "$(sorted_lines "$upload_paths")")"
 # This copy stands in for the handoff between the two jobs, which the test cannot run: the release
 # job's upload-artifact step and the publish job's download-artifact step. The checks above are what
 # makes the copy faithful: the publish job needs the release job, downloads the artifact of the
@@ -589,25 +597,46 @@ workflow_block release-publish-command >"$work/publish.sh" \
 # The publish command creates the release with the tag that the release job names, which
 # deploy/bridge/release_images_test.sh tests.
 readonly release_tag=v2026.11.26-0123456
-(
-  cd -- "$publish"
-  GH_REPO=sjawhar/ghost-wispr GH_TOKEN=test BUILD_SHA=$commit TAG=$release_tag FAKE_GH_ARGS=$work/gh.args \
-    PATH="$work/bin:$PATH" bash --noprofile --norc -eo pipefail "$work/publish.sh"
-) || fail "the publish command exited $?"
-mapfile -t gh_args <"$work/gh.args"
+# publish_with SCRIPT runs the publish command SCRIPT in the directory the download fills, against
+# the fake gh, and sets gh_args, its arguments, and published, the assets it releases.
+publish_with() {
+  (
+    cd -- "$publish"
+    GH_REPO=sjawhar/ghost-wispr GH_TOKEN=test BUILD_SHA=$commit TAG=$release_tag FAKE_GH_ARGS=$work/gh.args \
+      PATH="$work/bin:$PATH" bash --noprofile --norc -eo pipefail "$1"
+  ) || fail "the publish command exited $?"
+  mapfile -t gh_args <"$work/gh.args"
+  published=()
+  for ((i = 3; i < ${#gh_args[@]}; i++)); do
+    [[ ${gh_args[i]} != -* ]] || break
+    published+=("${gh_args[i]}")
+  done
+}
+# released_otherwise prints how the assets the publish command releases differ from the seven, and
+# nothing when they are the seven.
+released_otherwise() {
+  [[ $(sorted_lines "${published[@]}") == "$(sorted_lines "${expected_assets[@]}")" ]] \
+    || differences "$(sorted_lines "${expected_assets[@]}")" "$(sorted_lines "${published[@]}")"
+}
+publish_with "$work/publish.sh"
 [[ ${gh_args[0]:-} == release && ${gh_args[1]:-} == create ]] || fail "the publish command ran gh ${gh_args[*]}, not gh release create"
 [[ ${gh_args[2]:-} == "$release_tag" ]] || fail "the publish command names the release [${gh_args[2]:-}], not its TAG $release_tag"
-published=()
-for ((i = 3; i < ${#gh_args[@]}; i++)); do
-  [[ ${gh_args[i]} != -* ]] || break
-  published+=("${gh_args[i]}")
-done
-[[ $(sorted_lines "${published[@]}") == "$(sorted_lines "${expected_assets[@]}")" ]] \
-  || fail "the release's assets $(differences "$(sorted_lines "${expected_assets[@]}")" "$(sorted_lines "${published[@]}")")"
+otherwise=$(released_otherwise)
+[[ -z $otherwise ]] || fail "the release's assets $otherwise"
 for asset in "${published[@]}"; do
   [[ -f $publish/$asset ]] || fail "the release names $asset, which the publish job does not have"
 done
 [[ " ${gh_args[*]} " == *" --target $commit "* ]] || fail "the release does not target $commit: gh ${gh_args[*]}"
+
+name='control: a publish command that also releases the citemscontrol build fails the assets check'
+awk '{ print } /^ *THIRD_PARTY_NOTICES\.md \\$/ { match($0, /^ */); printf "%*sghost-wispr-citemscontrol-linux-arm64 \\\n", RLENGTH, "" }' \
+  "$work/publish.sh" >"$work/publish-control.sh"
+grep -q ghost-wispr-citemscontrol-linux-arm64 "$work/publish-control.sh" \
+  || fail 'the control could not add the citemscontrol build to the publish command'
+publish_with "$work/publish-control.sh"
+otherwise=$(released_otherwise)
+[[ $otherwise == *ghost-wispr-citemscontrol-linux-arm64* ]] \
+  || fail "the assets check did not name the citemscontrol build the release would publish: [$otherwise]"
 
 name="the published tarball's manifest names the published binary"
 check_sum_asset "$publish" || fail "the published .sha256 does not name the published tarball"
@@ -619,6 +648,12 @@ name="the published callfault binary is the callfault build, and its .sha256 nam
   || fail "the published .sha256 does not name the published callfault binary: $(<"$work/why")"
 [[ $(tail -n 1 "$publish/ghost-wispr-callfault-linux-arm64") == '# tags: kws,callfault' ]] \
   || fail 'the published ghost-wispr-callfault-linux-arm64 is not the build with -tags kws,callfault'
+
+name="the artifact's citemscontrol binary is the build with -tags kws,citemscontrol, and its .sha256 names it"
+(cd -- "$publish" && sha256sum --check --quiet ghost-wispr-citemscontrol-linux-arm64.sha256) >"$work/why" 2>&1 \
+  || fail "the artifact's .sha256 does not name its citemscontrol binary: $(<"$work/why")"
+[[ $(tail -n 1 "$publish/ghost-wispr-citemscontrol-linux-arm64") == '# tags: kws,citemscontrol' ]] \
+  || fail "the artifact's ghost-wispr-citemscontrol-linux-arm64 is not the build with -tags kws,citemscontrol"
 
 printf 'release publish test passed: the deploy set, %d failing link-versions answers, the stage, and the workflow\n' \
   "${#failed_cases[@]}"

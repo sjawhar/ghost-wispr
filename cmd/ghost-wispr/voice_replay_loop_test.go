@@ -575,8 +575,8 @@ func loopUnitOf(t *testing.T, recognizerURL, dispatchURL, hubURL string, segment
 	if err := unit.CreateSession(loopSession, loopStart); err != nil {
 		t.Fatal(err)
 	}
-	for _, seg := range segments {
-		if err := unit.AppendSegment(loopSession, seg); err != nil {
+	for i := range segments {
+		if err := unit.AppendSegment(loopSession, segments[i]); err != nil {
 			t.Fatal(err)
 		}
 	}

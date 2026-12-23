@@ -1962,6 +1962,10 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 	// while the voice is on.
 	var conc *lazyConcierge
 	var voiceEnvoy *envoyLifetime
+	// The meeting runner writes the notes on issues with the voice's
+	// Dispatch client, whose writes name the unit's Envoy session; nil
+	// without one.
+	var meetingDocuments session.DocumentWriter
 	if output != nil {
 		var voices voiceSource
 		voices.apply(ctx, &cfg)
@@ -2043,6 +2047,9 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			hardware: hardware,
 			engine:   voices.Engine,
 		}, agents, voiceFunctionOptions{projectKeys: dispatchProjects.Get})
+		if issues != nil {
+			meetingDocuments = issues
+		}
 		if err := startVoice(withConciergeHooks(&voiceDeps{
 			output:      output,
 			tap:         voiceTap,
@@ -2060,7 +2067,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			ofStart:     manager.SessionOfStart,
 			meeting:     manager.MeetingContext,
 			red:         func() bool { return hardware.voiceRed(capture, micStatus) },
-			notify:      hub.BroadcastVoiceEvent,
+			notify:      openMeetingOnWake(hub.BroadcastVoiceEvent, manager, store, manager.TestSpan, time.Now, appLogger),
 			notice:      agents.notice,
 			segment:     joinedLink.OnSegment,
 			handDone:    joinedLink.HandDone,
@@ -2123,6 +2130,8 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 	if cfg.GCEnabled {
 		go collectGarbage(ctx, manager, cfgStore, deletionNoticeGCStore{SQLiteStore: store, hub: hub, onDeleted: sessionsForgotten}, drive, gcHealthState, warningRegistry, appLogger, gcEvery)
 	}
+	go eraseMeetingVoices(ctx, manager, store, appLogger, meetingVoiceEraseEvery, time.Now)
+	go runMeetings(ctx, manager, store, newMeetingRunner(store, summaries, meetingDocuments, envoyEvents, drive, appLogger), meetingPassEvery, appLogger)
 
 	// Create health checker with actual component references. With no Deepgram
 	// API key it gets no Deepgram client source, so readiness never excuses

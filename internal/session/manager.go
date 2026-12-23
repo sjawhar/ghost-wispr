@@ -1643,6 +1643,14 @@ func (m *Manager) EndTestSessions() {
 	m.testCapture = false
 }
 
+// TestSpan reports whether the capture is a test span (ArmTestSessions):
+// each session it starts is a test session.
+func (m *Manager) TestSpan() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.testCapture
+}
+
 // WaitForSessionStarts waits until no session start is under way, so a session
 // end that follows a pause never runs on a half-created session. A start
 // writes to the database, so this waits as long as the database does.

@@ -158,8 +158,8 @@ func (c *capture) textOf(id string) []string {
 		c.t.Fatal(err)
 	}
 	var text []string
-	for _, segment := range segments {
-		text = append(text, segment.Text)
+	for i := range segments {
+		text = append(text, segments[i].Text)
 	}
 	return text
 }

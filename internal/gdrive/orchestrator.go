@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -19,12 +20,14 @@ import (
 
 // OrchestratorStore is what the orchestrator reads and writes in the store:
 // the sync of a session (syncStore), the replacement of its Drive files that
-// a segment deletion owes (replacementStore), and the documents of merged
-// sources that "Delete text" changed (documentsStore).
+// a segment deletion owes (replacementStore), the documents of merged
+// sources that "Delete text" changed (documentsStore), and the sync of
+// meetings' notes (meetingStore).
 type OrchestratorStore interface {
 	syncStore
 	replacementStore
 	documentsStore
+	meetingStore
 }
 
 // syncStore is what a sync reads and writes. A sync holds its session from
@@ -122,6 +125,10 @@ type Orchestrator struct {
 	// audioDir is the audio directory a recording is uploaded from when it
 	// is not where its entry points (recording.Resolve).
 	audioDir string
+	// meetings serializes SyncMeetings: the Drive sweep and the meeting
+	// runner both call it, and two syncs of a meeting's first version would
+	// each make it a folder.
+	meetings sync.Mutex
 }
 
 // SetAudioDir sets the audio directory a sync reads a recording from when it

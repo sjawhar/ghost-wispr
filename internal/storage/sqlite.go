@@ -617,6 +617,10 @@ func (s *SQLiteStore) init(dbPath string) error {
 		// announces it, and every pass that takes sessions for that work
 		// leaves it out (ErrTestSession). 0 for every other session.
 		`ALTER TABLE sessions ADD COLUMN test_session INTEGER NOT NULL DEFAULT 0`,
+		// 1 once the erase 7 days after its meeting took the session's
+		// per-voice data (EraseMeetingVoices): a refinement or summary that
+		// lands after it stores no speaker number and no speaker map.
+		`ALTER TABLE sessions ADD COLUMN voices_erased INTEGER NOT NULL DEFAULT 0`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return fmt.Errorf("migration failed: %w", err)
@@ -799,6 +803,8 @@ func (s *SQLiteStore) init(dbPath string) error {
 			untimed INTEGER NOT NULL DEFAULT 0,
 			untimed_source_id TEXT NOT NULL DEFAULT '',
 			source_session_id TEXT NOT NULL DEFAULT '',
+			speaker_name TEXT NOT NULL DEFAULT '',
+			speaker_name_proposed INTEGER NOT NULL DEFAULT 0,
 			FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
 		);
 	`); err != nil {
@@ -815,6 +821,11 @@ func (s *SQLiteStore) init(dbPath string) error {
 		`ALTER TABLE segments ADD COLUMN untimed INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE segments ADD COLUMN untimed_source_id TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE segments ADD COLUMN source_session_id TEXT NOT NULL DEFAULT ''`,
+		// The name of the segment's speaker, '' while it has none, and 1 when
+		// the name is a proposal: once its speaker number is erased
+		// (EraseMeetingVoices), the name is all that says who spoke.
+		`ALTER TABLE segments ADD COLUMN speaker_name TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE segments ADD COLUMN speaker_name_proposed INTEGER NOT NULL DEFAULT 0`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return fmt.Errorf("migrate segment provenance: %w", err)
@@ -834,6 +845,8 @@ func (s *SQLiteStore) init(dbPath string) error {
 			start_time REAL NOT NULL,
 			end_time REAL NOT NULL,
 			model TEXT NOT NULL DEFAULT '',
+			speaker_name TEXT NOT NULL DEFAULT '',
+			speaker_name_proposed INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (session_id, transcript_revision, recording_path, recording_sha256, ordinal),
 			FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
 		);
@@ -848,6 +861,16 @@ func (s *SQLiteStore) init(dbPath string) error {
 	}
 	if _, err := s.db.Exec(`UPDATE refined_words SET model = COALESCE((SELECT refinement_model FROM sessions WHERE sessions.id = refined_words.session_id), '') WHERE model = ''`); err != nil {
 		return fmt.Errorf("backfill refined words model: %w", err)
+	}
+	// The name of the word's speaker and whether it is a proposal, as a
+	// segment's (above): a refined segment rebuilt from its words keeps it.
+	for _, stmt := range []string{
+		`ALTER TABLE refined_words ADD COLUMN speaker_name TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE refined_words ADD COLUMN speaker_name_proposed INTEGER NOT NULL DEFAULT 0`,
+	} {
+		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			return fmt.Errorf("migrate refined words speaker name: %w", err)
+		}
 	}
 
 	if _, err := s.db.Exec(`
@@ -1210,6 +1233,10 @@ func (s *SQLiteStore) init(dbPath string) error {
 		return fmt.Errorf("create mcp_events index: %w", err)
 	}
 
+	if err := migrateMeetings(s.db); err != nil {
+		return err
+	}
+
 	// A session that owed Drive a replacement before the folder ledger
 	// existed owes it for its own folder and each merged source's that has
 	// one, as refined audio deletion records it now.
@@ -1381,7 +1408,12 @@ func (s *SQLiteStore) createSession(id string, startedAt time.Time, test bool) e
 		return errors.New("session id is required")
 	}
 
-	res, err := s.db.Exec(
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("create session %s: %w", id, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.Exec(
 		`INSERT INTO sessions(id, started_at, status, summary_status, envoy_publish_status, test_session)
 		 SELECT ?, ?, 'active', ?, ?, ?
 		 WHERE NOT EXISTS (SELECT 1 FROM deleted_session_files WHERE session_id = ?)
@@ -1402,6 +1434,16 @@ func (s *SQLiteStore) createSession(id string, startedAt time.Time, test bool) e
 	}
 	if rows == 0 {
 		return fmt.Errorf("create session %s: %w", id, ErrSessionExists)
+	}
+	// A test session's words never leave the unit, so no meeting's notes
+	// read them.
+	if !test {
+		if err := joinOpenMeeting(tx, id); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("create session %s: %w", id, err)
 	}
 	return nil
 }
@@ -1505,9 +1547,11 @@ func (s *SQLiteStore) CountSegments(sessionID string) (int, error) {
 //nolint:gocritic // Store's established append API passes one immutable segment by value.
 func (s *SQLiteStore) AppendSegment(sessionID string, seg transcribe.Segment) error {
 	_, err := s.db.Exec(
-		`INSERT INTO segments(session_id, speaker, text, start_time, end_time, timestamp) VALUES(?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO segments(session_id, speaker, speaker_name, speaker_name_proposed, text, start_time, end_time, timestamp) VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
 		sessionID,
 		seg.Speaker,
+		seg.SpeakerName,
+		seg.SpeakerNameProposed,
 		strings.TrimSpace(seg.Text),
 		seg.StartTime,
 		seg.EndTime,
@@ -1643,6 +1687,11 @@ func (s *SQLiteStore) MergeSessions(newID string, sourceIDs []string, startedAt,
 	if err != nil {
 		return fmt.Errorf("create merged session: %w", err)
 	}
+	// A merge of sessions whose voices were erased holds no voice either, so
+	// its refinement stores none (withErasedVoices).
+	if _, err := tx.Exec(fmt.Sprintf(`UPDATE sessions SET voices_erased = 1 WHERE id = ? AND EXISTS (SELECT 1 FROM sessions WHERE id IN (%s) AND voices_erased = 1)`, placeholders), args...); err != nil {
+		return fmt.Errorf("carry the erased voices of the merged sources: %w", err)
+	}
 	noAudioRows, err := tx.Query(
 		fmt.Sprintf(`SELECT id FROM sessions WHERE id IN (%s) AND audio_path = '' AND audio_removed_at = ''`, placeholders),
 		args[1:]...,
@@ -1755,6 +1804,9 @@ func (s *SQLiteStore) MergeSessions(newID string, sourceIDs []string, startedAt,
 		if err != nil {
 			return fmt.Errorf("set merged audio paths: %w", err)
 		}
+	}
+	if err := moveMeetingSessions(tx, newID, sourceIDs); err != nil {
+		return err
 	}
 
 	// The merged session now has the sources' recordings: one session names
@@ -2005,6 +2057,15 @@ func (s *SQLiteStore) updateSummary(sessionID, title, summary, status, preset, s
 	}
 	if current.Status == SessionMerged {
 		return sql.ErrNoRows
+	}
+	var voicesErased bool
+	if err := tx.QueryRow(`SELECT voices_erased FROM sessions WHERE id = ?`, sessionID).Scan(&voicesErased); err != nil {
+		return fmt.Errorf("read whether session %s's voices are erased: %w", sessionID, err)
+	}
+	if voicesErased {
+		// The erase 7 days after the meeting took the session's per-voice
+		// data, and a summary that started before it can land after.
+		speakerNames = "{}"
 	}
 	bumpVersion := summaryVersionChanges(&current, title, summary, status, preset, speakerNames, model)
 	args := append([]any{
@@ -2324,12 +2385,13 @@ func (s *SQLiteStore) Canonicalize(sessionID string) (string, int, error) {
 // own after its speaker's label (transcribe.Segment.SpeakerLine), so the
 // model names a speaker by the id the session stores the name under. The
 // canonical transcript, the one stored and the one search indexes, has no
-// labels. A refinement published before refinements kept their words
-// (refined_revision 0) left the live segments, which are not its text: such
-// a session is summarized from its refined text, unlabelled. A test
-// session's transcript is refused with ErrTestSession (CreateTestSession):
-// every summary, and the settings page's test of a preset, reads its text
-// here, so no summarizer receives it.
+// labels while no segment carries a speaker's name (segmentTranscript). A
+// refinement published before refinements kept their words (refined_revision
+// 0) left the live segments, which are not its text: such a session is
+// summarized from its refined text, unlabelled. A test session's transcript
+// is refused with ErrTestSession (CreateTestSession): every summary, and the
+// settings page's test of a preset, reads its text here, so no summarizer
+// receives it.
 func (s *SQLiteStore) CanonicalizeForSummary(sessionID string) (canonical, labeled string, generation int, err error) {
 	return s.canonicalize(sessionID, true, nil)
 }
@@ -2358,9 +2420,16 @@ func (s *SQLiteStore) canonicalize(sessionID string, labels bool, beforeWrite fu
 	refined := refinementStatus == RefinementCompleted && strings.TrimSpace(refinedTranscript) != ""
 	// The segments hold the canonical text's words: the live ones, or the
 	// refinement's once it kept its words (refined_revision).
-	labelSegments := labels && (!refined || refinedRevision > 0)
+	segmentsHoldText := !refined || refinedRevision > 0
+	named := false
+	if refined && segmentsHoldText {
+		if named, err = hasNamedSegments(tx, sessionID); err != nil {
+			_ = tx.Rollback()
+			return "", "", 0, err
+		}
+	}
 	var segs []StoredSegment
-	if !refined || labelSegments {
+	if !refined || named || (labels && segmentsHoldText) {
 		segs, err = getSegments(tx, sessionID)
 		if err != nil {
 			_ = tx.Rollback()
@@ -2368,15 +2437,19 @@ func (s *SQLiteStore) canonicalize(sessionID string, labels bool, beforeWrite fu
 		}
 	}
 	var source string
-	if refined {
+	switch {
+	case !refined:
+		canonical = segmentTranscript(segs)
+		source = TranscriptSourceStreaming
+	case named:
+		canonical = speakerTranscript(segs)
+		source = TranscriptSourceRefined
+	default:
 		canonical = strings.TrimSpace(refinedTranscript)
 		source = TranscriptSourceRefined
-	} else {
-		canonical = canonicalTranscript(segs)
-		source = TranscriptSourceStreaming
 	}
 	switch {
-	case labelSegments:
+	case labels && segmentsHoldText:
 		labeled = speakerTranscript(segs)
 	case labels:
 		labeled = canonical
@@ -3319,9 +3392,11 @@ func (s *SQLiteStore) ImportSession(sess *Session, segments []transcribe.Segment
 
 	for i := range segments {
 		_, err = tx.Exec(
-			`INSERT INTO segments(session_id, speaker, text, start_time, end_time, timestamp) VALUES(?, ?, ?, ?, ?, ?)`,
+			`INSERT INTO segments(session_id, speaker, speaker_name, speaker_name_proposed, text, start_time, end_time, timestamp) VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
 			sess.ID,
 			segments[i].Speaker,
+			segments[i].SpeakerName,
+			segments[i].SpeakerNameProposed,
 			strings.TrimSpace(segments[i].Text),
 			segments[i].StartTime,
 			segments[i].EndTime,

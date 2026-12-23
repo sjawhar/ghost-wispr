@@ -157,6 +157,48 @@ describe('AudioPlayer', () => {
     expect(writeText).toHaveBeenCalledWith('[00:05] Speaker 0: timed transcript')
   })
 
+  // The copied transcript labels each line as the page does: the speaker's
+  // name first, marked when it is a proposal, else the number, else Unknown
+  // speaker. It fails if a named line is copied under its number, or an
+  // erased one as "Speaker -1".
+  it('copies each line under its speaker name first', async () => {
+    const timestamp = new Date().toISOString()
+    render({
+      sessionId: 's1',
+      segments: [
+        {
+          speaker: -1,
+          speaker_name: 'Sami',
+          text: 'Confirmed',
+          start_time: 0,
+          end_time: 1,
+          timestamp,
+        },
+        {
+          speaker: -1,
+          speaker_name: 'Aditya',
+          speaker_name_proposed: true,
+          text: 'Proposed',
+          start_time: 1,
+          end_time: 2,
+          timestamp,
+        },
+        { speaker: 2, text: 'Numbered', start_time: 2, end_time: 3, timestamp },
+        { speaker: -1, text: 'Erased', start_time: 3, end_time: 4, timestamp },
+      ],
+    })
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Copy transcript' }))
+    expect(writeText).toHaveBeenCalledWith(
+      [
+        '[00:00] Sami: Confirmed',
+        '[00:01] Aditya (proposed): Proposed',
+        '[00:02] Speaker 2: Numbered',
+        '[00:03] Unknown speaker: Erased',
+      ].join('\n'),
+    )
+  })
+
   it('says no recording was saved instead of loading audio or showing refinement', () => {
     render({
       sessionId: 's1',

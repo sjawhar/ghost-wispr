@@ -930,6 +930,19 @@ A setting of the build alone, such as one an acceptance step needs, goes on the 
 deploy/pi/branch-run.sh RUN_ID --env GHOST_WISPR_MIC_DEVICE=Loopback --env GHOST_WISPR_VOICE_ENABLED=true
 ```
 
+The same run also holds `ghost-wispr-citemscontrol-linux-arm64`, built with `-tags kws,citemscontrol`,
+which no release publishes. In that build the Envoy publisher sends no announcement of an emptied
+notes version (the version a deletion, a merge or a later refinement makes) of the one meeting whose
+id the file named by the build's setting `GHOST_WISPR_CITEMS_CONTROL_MEETING_FILE` holds, and records
+it as sent; with no such file, or an empty one, it announces every version as the ordinary build
+does. So check `c-items` of `deploy/pi/accept-meeting.sh` can show that its count falls short.
+`--build citemscontrol` starts it in place of the ordinary build.
+`accept-meeting.sh --run RUN_ID RECORDING` does that itself, with that setting naming a file it
+makes in `$XDG_RUNTIME_DIR` on the Pi; it writes the control meeting's id there just before its
+deletion, removes the file when the control ends, and then goes back to the ordinary build for the
+checks. It stops the citemscontrol build under the lock of the temporary units; the Pi refuses that
+stop, and the driver starts no other build, while the recorder is busy by the nightly update's rule.
+
 On the Pi, under the lock, the script writes the `--env` settings to a file of their own beside the
 binary, `$XDG_RUNTIME_DIR/ghost-wispr-branch/env` (mode 0600), and the unit reads that file after
 `/opt/ghost-wispr/.env` (a second `EnvironmentFile=`), so a setting there wins over the same key in
@@ -940,9 +953,10 @@ Before it reads the run, the script refuses, with exit status 2, a key that is n
 and a value that is not UTF-8 text systemd's environment file holds (an invalid byte sequence or a
 Unicode noncharacter). It prints the keys, never a value.
 
-With `gh`, the script reads the run. It downloads the run's artifact and checks
-`ghost-wispr-linux-arm64` against the artifact's `ghost-wispr-linux-arm64.sha256`. Over SSH as
-`ghost-wispr`, it copies the binary to a file of its own in `$XDG_RUNTIME_DIR/ghost-wispr-branch/`
+With `gh`, the script reads the run. It downloads the run's artifact and checks the binary it
+starts, `ghost-wispr-linux-arm64`, or `ghost-wispr-citemscontrol-linux-arm64` with
+`--build citemscontrol`, against that binary's own `.sha256` in the artifact. Over SSH as
+`ghost-wispr`, it copies that binary to a file of its own in `$XDG_RUNTIME_DIR/ghost-wispr-branch/`
 on the Pi, which a reboot clears; a copy that a run left there over an hour ago is removed first.
 On the Pi it then takes the lock of the temporary units,
 `$XDG_RUNTIME_DIR/ghost-wispr-temporary-unit.lock`, which `deploy/pi/callfault-run.sh` takes too,

@@ -1,0 +1,25 @@
+{
+  "attendees": [
+    {"name": "Dana", "how_named": "mentioned"},
+    {"name": "Lee", "how_named": "mentioned"}
+  ],
+  "bottom_line": [
+    "The team named the warehouse robot project Purple Elephant 17.",
+    "Dana owns the safety plan for the north building and Lee owns the charger and fence order.",
+    "Whether the dock floor can take the robot's weight is open for Lee."
+  ],
+  "decisions": [
+    {"text": "Name the robot project Purple Elephant 17.", "status": "decided", "time": "0:02:41"}
+  ],
+  "action_items": [
+    {"item_id": 1, "text": "Write the safety plan for the north building", "owner": "Dana", "due": "Friday", "time": "0:02:50", "settled": false, "filed_key": ""},
+    {"item_id": 2, "text": "Order the charger and the safety fence", "owner": "Lee", "due": "this week", "time": "0:02:58", "settled": false, "filed_key": ""}
+  ],
+  "open_questions": [
+    {"text": "Can the loading dock floor take the robot's weight?", "owner": "Lee", "time": "0:03:06"}
+  ],
+  "topics": [
+    {"title": "Robot project", "body": "The team named the warehouse robot project and planned its first trial, in March with Dana and Lee."}
+  ],
+  "issues": ["SANDBOX-1"]
+}

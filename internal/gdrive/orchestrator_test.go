@@ -83,10 +83,12 @@ type syncStateUpdate struct {
 
 // fakeOrchestratorStore is a store of one session that owes Drive no
 // replacement and no documents; a test that reaches the rest of the
-// replacement and documents ledger (the embedded nil interfaces) fails.
+// replacement and documents ledger, or the meetings (the embedded nil
+// interfaces), fails.
 type fakeOrchestratorStore struct {
 	replacementStore
 	documentsStore
+	meetingStore
 	session storage.Session
 
 	segments []transcribe.Segment

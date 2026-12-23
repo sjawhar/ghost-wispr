@@ -83,6 +83,8 @@ func (h *heldUntilStop) RecordingsMatch(context.Context, string, map[string]stri
 	return true, nil
 }
 
+func (*heldUntilStop) SyncMeetings(context.Context) error { return nil }
+
 // routeRecorder lists each route the server registers, as it registers it
 // (ControlHooks.RouteHandler), and which of them a request reached.
 type routeRecorder struct {

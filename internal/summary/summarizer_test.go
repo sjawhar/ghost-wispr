@@ -22,6 +22,9 @@ type mockLLMClient struct {
 	lastMessages  []llm.Message
 	lastSchema    map[string]any
 	reportedModel string
+	// jsonFor, when set, answers each JSON call from the messages it got,
+	// as a model that reads its prompt.
+	jsonFor func(messages []llm.Message) string
 }
 
 type mockJSONResult struct {
@@ -55,6 +58,9 @@ func (m *mockLLMClient) CompleteJSON(_ context.Context, messages []llm.Message, 
 	m.calls++
 	m.lastMessages = append([]llm.Message(nil), messages...)
 	m.lastSchema = schema
+	if m.jsonFor != nil {
+		return json.RawMessage(m.jsonFor(messages)), nil
+	}
 	if len(m.jsonQueue) > 0 {
 		item := m.jsonQueue[0]
 		m.jsonQueue = m.jsonQueue[1:]

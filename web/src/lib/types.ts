@@ -69,6 +69,10 @@ export interface LiveTranscriptEvent extends BaseEvent {
   type: 'live_transcript'
   session_id: string
   speaker: number
+  // The speaker's name, absent while it has none, and whether the name is
+  // only a proposal (transcribe.Segment).
+  speaker_name?: string
+  speaker_name_proposed?: boolean
   text: string
   start_time: number
   end_time: number
@@ -168,6 +172,11 @@ export interface Segment {
   // Set only after the recorder persists the segment. Live segments cannot be deleted.
   id?: number
   speaker: number
+  // The speaker's name, absent while it has none, and whether the name is
+  // only a proposal. Once a meeting's per-voice data is erased, speaker is -1
+  // and the name is all that says who spoke.
+  speaker_name?: string
+  speaker_name_proposed?: boolean
   text: string
   start_time: number
   end_time: number

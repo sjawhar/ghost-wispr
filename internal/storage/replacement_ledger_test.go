@@ -77,7 +77,8 @@ func nestedMerge(t *testing.T, store *SQLiteStore) refinedSegmentSelection {
 		{RecordingPath: "recording-s3.mp3", RecordingSHA256: "s3", RecordingOrdinal: 2, Ordinal: 0, Text: "s3 keeps", Start: 1, End: 3},
 	}
 	segments := make([]RefinedSegment, 0, len(words))
-	for _, word := range words {
+	for i := range words {
+		word := &words[i]
 		segments = append(segments, RefinedSegment{
 			RecordingPath: word.RecordingPath, RecordingSHA256: word.RecordingSHA256, RecordingOrdinal: word.RecordingOrdinal,
 			FirstWordOrdinal: word.Ordinal, LastWordOrdinal: word.Ordinal, Text: word.Text, Start: word.Start, End: word.End,

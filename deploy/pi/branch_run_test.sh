@@ -8,10 +8,12 @@
 # starts and stops no unit on the Pi. Each copy to the Pi is a file of its own, and on the Pi the
 # run holds the lock of the temporary units (pi-lib.sh) from its last check of ghost-wispr-branch
 # and ghost-wispr-callfault through its unit's start: another run, of either script, can neither
-# replace the binary this run checked nor start its own unit beside this one. Each --env setting
-# reaches the build's unit alone, in a file of its own that the unit reads after the release's .env,
-# written as systemd reads it back byte for byte; an --env whose key is no plain name, or whose value
-# holds a line break, is refused before GitHub and the Pi.
+# replace the binary this run checked nor start its own unit beside this one. With --build
+# citemscontrol it starts the artifact's ghost-wispr-citemscontrol-linux-arm64 in the same way,
+# checked against its own .sha256. Each --env setting reaches the build's unit alone, in a file of
+# its own that the unit reads after the release's .env, written as systemd reads it back byte for
+# byte; an --env whose key is no plain name, or whose value holds a line break, is refused before
+# GitHub and the Pi.
 #
 # The fakes: ssh runs the remote command here; gh serves fixture workflow runs and their artifact;
 # curl serves the Pi's /api/status; systemctl and systemd-run keep each user unit's state in a
@@ -262,10 +264,11 @@ readonly good_run
 serve_run() { jq "$1" <<<"$good_run" >"$TEST_RUNS/$run_id.json"; }
 
 # The run's artifact, as release.yml uploads it: the pull request's build and its .sha256, beside
-# the callfault build, the deploy tarball, each with its own .sha256, and the notices. The build:
-# `help` exits 0 and runs no recorder, as ghost-wispr's does; TEST_BINARY_BROKEN makes each run
-# fail, as a binary that cannot run on the Pi does, and with TEST_RIVAL the rival tries its start
-# while `help` runs. Its runs are events, so their order against the units' starts and stops shows.
+# the callfault build, the citemscontrol build, the deploy tarball, each with its own .sha256, and
+# the notices. The build: `help` exits 0 and runs no recorder, as ghost-wispr's does;
+# TEST_BINARY_BROKEN makes each run fail, as a binary that cannot run on the Pi does, and with
+# TEST_RIVAL the rival tries its start while `help` runs. Its runs are events, so their order against
+# the units' starts and stops shows.
 readonly build=$work/build
 mkdir -p -- "$build"
 cat >"$build/ghost-wispr-linux-arm64" <<'EOF'
@@ -283,13 +286,20 @@ cat >"$build/ghost-wispr-callfault-linux-arm64" <<'EOF'
 #!/usr/bin/env bash
 printf 'callfault binary %s\n' "$*" >>"$TEST_LOG/events"
 EOF
+cat >"$build/ghost-wispr-citemscontrol-linux-arm64" <<'EOF'
+#!/usr/bin/env bash
+printf 'citemscontrol binary %s\n' "$*" >>"$TEST_LOG/events"
+EOF
 printf 'not a tarball\n' >"$build/ghost-wispr-pi-deploy.tar.gz"
 printf 'notices\n' >"$build/THIRD_PARTY_NOTICES.md"
-(cd -- "$build" && for file in ghost-wispr-linux-arm64 ghost-wispr-callfault-linux-arm64 ghost-wispr-pi-deploy.tar.gz; do
+(cd -- "$build" && for file in ghost-wispr-linux-arm64 ghost-wispr-callfault-linux-arm64 ghost-wispr-citemscontrol-linux-arm64 \
+  ghost-wispr-pi-deploy.tar.gz; do
   sha256sum "$file" >"$file.sha256"
 done)
 binary_sum=$(cut -d' ' -f1 <"$build/ghost-wispr-linux-arm64.sha256")
 readonly binary_sum
+citemscontrol_sum=$(cut -d' ' -f1 <"$build/ghost-wispr-citemscontrol-linux-arm64.sha256")
+readonly citemscontrol_sum
 readonly artifact=$TEST_RUNS/$run_id.artifact
 serve_artifact() {
   rm -rf -- "$artifact"
@@ -435,12 +445,12 @@ unit_has_run() {
   (($2 < $(seconds "$limit"))) || unit_ends "$1" RuntimeMaxSec
 }
 
-# refused WORDS: the run of run 1234567890 exits 1, its output holds WORDS, no unit on the Pi
-# started or stopped, and each unit's state is as it was.
+# refused WORDS [ARG...]: the run of run 1234567890, with the ARGs after it, exits 1, its output
+# holds WORDS, no unit on the Pi started or stopped, and each unit's state is as it was.
 refused() {
   local rc=0 before
   before=$(unit_states)
-  run_script "$run_id" || rc=$?
+  run_script "$run_id" "${@:2}" || rc=$?
   ((rc == 1)) || fail "exit $rc, want 1: $(<"$work/out")"
   grep -Fq -- "$1" "$work/out" || fail "the output does not say '$1': $(<"$work/out")"
   ! grep -Eq '^(stop|start|failed stop|run) ' "$TEST_LOG/events" || fail "the Pi saw [$(events)]"
@@ -518,7 +528,7 @@ done <<<"$settings"
 grep -Fqx -- '--property=ExecStopPost=-/opt/ghost-wispr/ghost-wispr light-off' "$options" \
   || fail "the unit does not turn the light off at its stop: $(paste -sd ' ' "$options")"
 # The member reads what runs, and how to end it.
-for said in "pull request #$pr" "branch $branch" "head commit $head_sha" "run $run_id" \
+for said in "runs ghost-wispr-linux-arm64 of run $run_id" "pull request #$pr" "branch $branch" "head commit $head_sha" \
   "ssh $TEST_PI 'XDG_RUNTIME_DIR=/run/user/\$(id -u) systemctl --user stop ghost-wispr-branch.service'"; do
   grep -Fq -- "$said" "$work/out" || fail "the output does not say '$said': $(<"$work/out")"
 done
@@ -796,6 +806,34 @@ grep -Fqx -- "--property=EnvironmentFile=$settings_file" "$TEST_UNITS/ghost-wisp
   || fail "the unit does not read $settings_file: $(paste -sd ' ' "$TEST_UNITS/ghost-wispr-branch.options")"
 ! grep -Fq 'own settings' "$work/out" || fail "the output names settings the run was not given: $(<"$work/out")"
 
+# --build citemscontrol: the artifact's citemscontrol build, checked against its own .sha256, takes
+# the release's place as the pull request's build does, with the run's own settings. The first case
+# is its control: without --build the unit runs ghost-wispr-linux-arm64.
+start_case "--build citemscontrol starts the run's citemscontrol build in the release's place"
+run_script "$run_id" --build citemscontrol --env GHOST_WISPR_MIC_DEVICE=Loopback || fail "exit $?: $(<"$work/out")"
+[[ $(events) == 'citemscontrol binary help|stop ghost-wispr.service|run ghost-wispr-branch.service' ]] \
+  || fail "the Pi saw [$(events)], not the citemscontrol build's help, the release's stop, and then the branch unit's start"
+[[ -x $runtime_bin && $(sha256sum <"$runtime_bin" | cut -d' ' -f1) == "$citemscontrol_sum" ]] \
+  || fail "the Pi's $runtime_bin is not the run's ghost-wispr-citemscontrol-linux-arm64, executable"
+[[ $(paste -sd ' ' "$TEST_UNITS/ghost-wispr-branch.program") == "$runtime_bin" ]] \
+  || fail "the unit runs [$(paste -sd ' ' "$TEST_UNITS/ghost-wispr-branch.program")], not $runtime_bin"
+[[ $(systemd_reads "$settings_file") == GHOST_WISPR_MIC_DEVICE=Loopback ]] \
+  || fail "the citemscontrol build's settings are [$(cat -- "$settings_file")], not the run's --env"
+grep -Fq "runs ghost-wispr-citemscontrol-linux-arm64 of run $run_id" "$work/out" \
+  || fail "the output does not name the citemscontrol build: $(<"$work/out")"
+
+start_case 'an artifact with no citemscontrol build is refused for --build citemscontrol'
+rm -f -- "$artifact/ghost-wispr-citemscontrol-linux-arm64" "$artifact/ghost-wispr-citemscontrol-linux-arm64.sha256"
+refused 'the artifact ghost-wispr-linux-arm64 of run 1234567890 has no ghost-wispr-citemscontrol-linux-arm64 and ghost-wispr-citemscontrol-linux-arm64.sha256' \
+  --build citemscontrol
+! grep -Fq 'cat >' "$TEST_LOG/ssh" || fail 'the run copied a file to the Pi'
+
+start_case "a citemscontrol .sha256 that names the pull request's build is refused"
+printf '%s  ghost-wispr-linux-arm64\n' "$citemscontrol_sum" >"$artifact/ghost-wispr-citemscontrol-linux-arm64.sha256"
+refused 'ghost-wispr-citemscontrol-linux-arm64 of run 1234567890 has sha256' --build citemscontrol
+grep -Fq 'does not match its .sha256' "$work/out" || fail "the output does not say the binary does not match: $(<"$work/out")"
+! grep -Fq 'cat >' "$TEST_LOG/ssh" || fail 'the run copied a file to the Pi'
+
 # A setting given without --env, as a second argument (Sol's review of #245 at 05ea9cb3): refused, and
 # its value, which may be a secret, never printed.
 start_case 'a setting given without --env is refused, and its value not printed'
@@ -869,7 +907,9 @@ read_back=$(systemd_reads "$settings_file") || fail "systemd cannot read $settin
 [[ $read_back == "GHOST_WISPR_NOTE=$unicode_value" ]] || fail "systemd reads [$read_back] from $settings_file, not the value byte for byte"
 
 start_case 'a usage error changes nothing'
-for args in '' '--run' '--bogus' 'abc' '12 34' '12;id' '-1' '1234567890 --env' '--env=GHOST_WISPR_X=1 1234567890'; do
+for args in '' '--run' '--bogus' 'abc' '12 34' '12;id' '-1' '1234567890 --env' '--env=GHOST_WISPR_X=1 1234567890' \
+  '1234567890 --build' '1234567890 --build callfault' '1234567890 --build=citemscontrol' \
+  '1234567890 --build citemscontrol --build citemscontrol'; do
   rc=0
   # shellcheck disable=SC2086 # each case is its words
   run_script $args || rc=$?

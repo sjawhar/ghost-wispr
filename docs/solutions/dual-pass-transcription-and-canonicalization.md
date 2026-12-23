@@ -73,13 +73,25 @@ reading the canonical transcript again.
 returns, from the same transaction, the transcript every summary path reads
 (the session's end, Resummarize, a merged session, the backlog online, a
 summary batch job, a preset's test): each segment on a line of its own after
-its speaker's label (`transcribe.Segment.SpeakerLine`). The segments hold the
-canonical words: the live ones, or the refinement's, which replace them when
-it is published. A session refined before refinements kept their words
+its speaker's label (`transcribe.Segment.SpeakerLine`): the speaker's name
+(`segments.speaker_name`) first, as `Sami:`, or `Sami (proposed):` for a
+proposed name; else `Speaker N:`; else `Unknown speaker:`. The segments hold
+the canonical words: the live ones, or the refinement's, which replace them
+when it is published. A session refined before refinements kept their words
 (`refined_revision` 0) still has its live segments, which are not the refined
 text, so it is summarized from the refined text without labels. The
 summarizer counts words and makes a title from the transcript without the
 labels (`transcribe.WithoutSpeakerLabels`).
+
+The canonical transcript has no labels while no segment carries a speaker's
+name. Once one does, as a meeting's session whose speaker map named someone
+does after the meeting's per-voice data is erased 7 days after it ended
+(`storage.EraseMeetingVoices`, which copies the map's names onto the lines as
+proposed names, then sets every speaker number to -1 and the speaker map to
+`{}`), the canonical transcript is the labelled lines, and every step that
+writes it again (canonicalization, a refinement, "Delete text", a merged
+source's scrub, the backup's scrub) keeps them: they are then the only record
+of who said each line.
 
 ### FTS5 Index
 

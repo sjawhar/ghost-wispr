@@ -10,6 +10,7 @@
   import { RefinementStatus, SyncState, type Segment, type SessionSummary } from '../lib/types'
   import { copyText } from '../lib/clipboard'
   import { audioLeftNote, canRestoreRefinement, recordingsNamed } from '../lib/audio'
+  import { speakerLabel } from '../lib/speaker'
 
   let {
     sessionId,
@@ -128,7 +129,7 @@
 
   function segmentsAsText(): string {
     return visibleSegments
-      .map((s) => `[${prettyTime(s.start_time)}] Speaker ${s.speaker}: ${s.text}`)
+      .map((s) => `[${prettyTime(s.start_time)}] ${speakerLabel(s)}: ${s.text}`)
       .join('\n')
   }
 

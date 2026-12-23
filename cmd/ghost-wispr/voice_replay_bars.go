@@ -197,7 +197,8 @@ func controlRows(requests []*corpusRequest, rows []questionRow) map[*corpusReque
 func controlInput(req *corpusRequest, session *replaySession, rows []questionRow) *judgeInput {
 	in := &judgeInput{Said: req.Said, Outcomes: req.Outcomes, Facts: req.Facts, Note: req.Note}
 	if session != nil {
-		for _, seg := range session.Segments {
+		for i := range session.Segments {
+			seg := &session.Segments[i]
 			if !seg.Timestamp.Before(req.From.Add(-judgeContext)) && seg.Timestamp.Before(req.From) {
 				in.Before = append(in.Before, fmt.Sprintf("%+.1f s, speaker %d: %s", seg.Timestamp.Sub(req.From).Seconds(), seg.Speaker, seg.Text))
 			}

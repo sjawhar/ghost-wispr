@@ -330,7 +330,8 @@ func TestRefinementOfAMergedSessionDropsDeletedTextInItsRecordings(t *testing.T)
 		t.Fatal(err)
 	}
 	var orange int64
-	for _, segment := range segments {
+	for i := range segments {
+		segment := &segments[i]
 		if strings.Contains(segment.Text, "tractor") {
 			orange = segment.ID
 		}
@@ -361,7 +362,8 @@ func TestRefinementOfAMergedSessionDropsDeletedTextInItsRecordings(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, segment := range refinedSegments {
+	for i := range refinedSegments {
+		segment := &refinedSegments[i]
 		if strings.Contains(segment.Text, "Alpha") && segment.RecordingPath != recordings["a"] {
 			t.Fatalf("alpha provenance = %q, want recording %q", segment.RecordingPath, recordings["a"])
 		}

@@ -40,8 +40,8 @@ func unitFunctions(t *testing.T, cfg *config.Config) []tools.Function {
 		names[i] = functions[i].Name
 	}
 	t.Logf("the unit's %d functions: %s", len(functions), strings.Join(names, " "))
-	if len(functions) != 14 || !slices.Contains(names, "wispr_state") {
-		t.Fatalf("the unit's function set declares %d functions (%s), want the 14 the Pi's declares, wispr_state among them", len(functions), strings.Join(names, " "))
+	if len(functions) != 15 || !slices.Contains(names, "wispr_state") {
+		t.Fatalf("the unit's function set declares %d functions (%s), want the 15 the Pi's declares, wispr_state among them", len(functions), strings.Join(names, " "))
 	}
 	return functions
 }
@@ -100,7 +100,7 @@ func keywordsOutside(functions []tools.Function, set []string) []string {
 // (dgagent.GeminiKeywords). The Deepgram voice refuses such Settings, so a new
 // function with another keyword fails here, in CI, rather than in the room.
 // It fails too if the Deepgram voice does not open with the set, or its
-// google entry does not declare all 14 functions without
+// google entry does not declare all 15 functions without
 // additionalProperties.
 func TestTheUnitsFunctionsUseGeminisKeywords(t *testing.T) {
 	cfg, _, err := config.Load(filepath.Join("..", "..", "deploy", "pi", "files", "ghost-wispr.yaml"))

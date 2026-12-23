@@ -226,10 +226,11 @@ func (m *measurement) measureOne(store scratchStore, index int) string {
 		return "read post-delete words"
 	}
 	kept := make(map[int]bool, len(after))
-	for _, word := range after {
-		kept[word.Ordinal] = true
+	for i := range after {
+		kept[after[i].Ordinal] = true
 	}
-	for _, word := range before {
+	for i := range before {
+		word := &before[i]
 		selectedWord := word.RecordingPath == selected.RecordingPath && word.RecordingSHA256 == selected.RecordingSHA256 && word.Ordinal >= selected.FirstWordOrdinal && word.Ordinal <= selected.LastWordOrdinal
 		if selectedWord && kept[word.Ordinal] {
 			return "selected occurrence remained"

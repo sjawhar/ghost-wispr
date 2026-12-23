@@ -38,9 +38,9 @@ func TestReadFunctionsNeedTheirDependencies(t *testing.T) {
 	}{
 		{"no dependencies", &Config{}, []string{}},
 		{"Dispatch records", &Config{Records: records}, []string{"dispatch_read", "dispatch_search", "people"}},
-		{"meeting store", &Config{Store: store}, []string{"past_meetings", "transcript"}},
-		{"meeting store and state", &Config{Store: store, State: state}, []string{"past_meetings", "transcript", "wispr_state"}},
-		{"all read dependencies", &Config{Records: records, Store: store, State: state}, []string{"dispatch_read", "dispatch_search", "past_meetings", "people", "transcript", "wispr_state"}},
+		{"meeting store", &Config{Store: store}, []string{"meeting_issue", "past_meetings", "transcript"}},
+		{"meeting store and state", &Config{Store: store, State: state}, []string{"meeting_issue", "past_meetings", "transcript", "wispr_state"}},
+		{"all read dependencies", &Config{Records: records, Store: store, State: state}, []string{"dispatch_read", "dispatch_search", "meeting_issue", "past_meetings", "people", "transcript", "wispr_state"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			functions := New(tc.cfg).Functions()

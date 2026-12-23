@@ -619,6 +619,22 @@ session_detail() {
   curl --fail --silent --show-error "$unit_url/api/sessions/$1"
 }
 
+# The meetings that started on a UTC date (GET /api/meetings). A session recorded while a meeting is
+# open joins it, and then announces no summary.ready of its own: the meeting announces its notes.
+meetings_on() {
+  curl --fail --silent --show-error --get --data-urlencode "date=$1" "$unit_url/api/meetings"
+}
+
+# The open meeting's id among a meetings list, or nothing.
+open_meeting_id() {
+  jq -r 'map(select(.end_at == null)) | .[0].id // ""' <<<"$1"
+}
+
+# The id of the meeting in a meetings list that holds a session, or nothing.
+session_meeting_id() {
+  jq -r --arg session "$2" 'map(select(.session_ids | index($session))) | .[0].id // ""' <<<"$1"
+}
+
 post_json() {
   local path=$1 body=$2
   curl --fail --silent --show-error --request POST \
@@ -793,7 +809,7 @@ run_a9() {
 }
 
 run_a6() {
-  local current_config start_response stop_response detail search_word search_response
+  local current_config start_response stop_response detail search_word search_response meetings meeting_id today
   printf 'A6 PRECHECK: read the running Drive and GC configuration.\n'
   current_config=$(running_config) || {
     printf 'A6 FAILED: could not read /api/config\n' >&2
@@ -807,6 +823,16 @@ run_a6() {
     printf 'A6 FAILED: could not start the NATS subscriber\n' >&2
     return 1
   }
+  today=$(date -u +%F)
+  meetings=$(meetings_on "$today") || {
+    printf 'A6 FAILED: could not read GET /api/meetings\n' >&2
+    return 1
+  }
+  meeting_id=$(open_meeting_id "$meetings")
+  [[ -z "$meeting_id" ]] || {
+    printf 'A6 NEEDS-PERSON: meeting %s is open on the unit. A session started now joins it and announces no summary.ready of its own. Run A6 again once the meeting has ended.\n' "$meeting_id"
+    return 2
+  }
   start_response=$(post_json '/api/sessions/start' '{"title_hint":"Slice 2 acceptance"}') || {
     printf 'A6 FAILED: could not start a real acceptance session\n' >&2
     return 1
@@ -815,7 +841,7 @@ run_a6() {
     printf 'A6 FAILED: /api/sessions/start did not return a real session ID\n' >&2
     return 1
   }
-  printf 'A6 NEEDS-PERSON: speak or play a two-minute conversation, including a distinctive topic, then press Enter to end real session %s. The NATS subscriber is running.\n' "$acceptance_session_id"
+  printf 'A6 NEEDS-PERSON: speak or play a two-minute conversation, including a distinctive topic and no "Wispr", then press Enter to end real session %s. The NATS subscriber is running.\n' "$acceptance_session_id"
   read -r _
   stop_response=$(post_json "/api/sessions/${acceptance_session_id}/stop" '{}') || {
     printf 'A6 FAILED: could not stop real session %s\n' "$acceptance_session_id" >&2
@@ -824,6 +850,15 @@ run_a6() {
   jq -e '.status == "stopped"' >/dev/null <<<"$stop_response" || {
     printf 'A6 FAILED: /api/sessions/%s/stop did not confirm the stop\n' "$acceptance_session_id" >&2
     return 1
+  }
+  meetings=$(meetings_on "$today") || {
+    printf 'A6 FAILED: could not read GET /api/meetings\n' >&2
+    return 1
+  }
+  meeting_id=$(session_meeting_id "$meetings" "$acceptance_session_id")
+  [[ -z "$meeting_id" ]] || {
+    printf 'A6 NEEDS-PERSON: real session %s joined meeting %s, which a "Wispr" during it opened, so it announces no summary.ready of its own. Run A6 again with a conversation that does not call Wispr.\n' "$acceptance_session_id" "$meeting_id"
+    return 2
   }
   wait_for_summary_ready "$acceptance_session_id" || return 1
   wait_for_drive_sync "$acceptance_session_id" || return 1
@@ -1101,6 +1136,52 @@ run_self_test() (
   assert_drive_config '{"gdrive":{"folder_id":"0AExample","has_credentials":true,"sync_enabled":true},"gc":{"enabled":true,"max_age_days":0,"max_audio_size_mb":20000}}' \
     || fail 'A6 self-test rejected the provisioned Drive configuration'
   printf 'A6 self-test RAN: planted failure rejected\n'
+  local planted_meetings='[{"id":"meeting-ended","end_at":"2026-11-19T10:00:00Z","session_ids":["a"]},{"id":"meeting-open","session_ids":["b"]}]'
+  [[ "$(open_meeting_id "$planted_meetings")" == meeting-open ]] || fail 'A6 self-test did not find the open meeting'
+  [[ -z "$(open_meeting_id '[{"id":"meeting-ended","end_at":"2026-11-19T10:00:00Z","session_ids":["a"]}]')" ]] \
+    || fail 'A6 self-test took an ended meeting for an open one'
+  [[ "$(session_meeting_id "$planted_meetings" a)" == meeting-ended ]] || fail "A6 self-test did not find the session's meeting"
+  [[ -z "$(session_meeting_id "$planted_meetings" c)" ]] || fail 'A6 self-test put a session in a meeting that does not hold it'
+  local a6_status=0 a6_calls
+  a6_calls=$(mktemp)
+  (
+    running_config() { printf '%s\n' '{"gdrive":{"folder_id":"0AExample","has_credentials":true,"sync_enabled":true},"gc":{"enabled":true,"max_age_days":0,"max_audio_size_mb":20000}}'; }
+    start_nats_subscriber() { :; }
+    meetings_on() { printf '%s\n' "$planted_meetings"; }
+    post_json() {
+      printf 'A6 self-test: a session was started while a meeting was open\n' >&2
+      exit 9
+    }
+    run_a6 >/dev/null
+  ) || a6_status=$?
+  [[ $a6_status == 2 ]] || fail "A6 self-test: with a meeting open run_a6 returned $a6_status, want 2 (NEEDS-PERSON) before it starts a session"
+  a6_status=0
+  (
+    running_config() { printf '%s\n' '{"gdrive":{"folder_id":"0AExample","has_credentials":true,"sync_enabled":true},"gc":{"enabled":true,"max_age_days":0,"max_audio_size_mb":20000}}'; }
+    start_nats_subscriber() { :; }
+    meetings_on() {
+      printf 'x' >>"$a6_calls"
+      if [[ $(<"$a6_calls") == x ]]; then
+        printf '[]\n'
+      else
+        printf '%s\n' '[{"id":"meeting-joined","session_ids":["accept-1"]}]'
+      fi
+    }
+    post_json() {
+      case $1 in
+        /api/sessions/start) printf '%s\n' '{"session_id":"accept-1"}' ;;
+        *) printf '%s\n' '{"status":"stopped"}' ;;
+      esac
+    }
+    wait_for_summary_ready() {
+      printf 'A6 self-test: run_a6 waited for the summary.ready of a session in a meeting\n' >&2
+      exit 9
+    }
+    run_a6 >/dev/null </dev/null
+  ) || a6_status=$?
+  rm -f -- "$a6_calls"
+  [[ $a6_status == 2 ]] || fail "A6 self-test: for a session that joined a meeting run_a6 returned $a6_status, want 2 (NEEDS-PERSON) before it waits for its summary.ready"
+  printf 'A6 self-test RAN: an open meeting, and the meeting a session joined, are found\n'
 
   if assert_no_warnings '{"warnings":["Vertex unavailable"]}'; then
     fail 'A8 self-test accepted an application warning'

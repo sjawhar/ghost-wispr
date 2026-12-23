@@ -25,6 +25,7 @@ package envoy
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -90,12 +91,20 @@ type Store interface {
 	EnqueueEnvoyLifecycleEvent(eventType, sessionID string) error
 	PendingEnvoyLifecycleEvents() ([]storage.EnvoyLifecycleEvent, error)
 	MarkEnvoyLifecycleEventDelivered(eventType, sessionID string) error
+	Meeting(ctx context.Context, id string) (storage.Meeting, error)
+	MeetingForSession(ctx context.Context, sessionID string) (storage.Meeting, error)
+	PendingMeetingAnnouncements(ctx context.Context) ([]storage.MeetingAnnouncement, error)
+	PendingAnnouncementsOfMeeting(ctx context.Context, meetingID string) ([]storage.MeetingAnnouncement, error)
+	SetMeetingAnnouncementStatus(ctx context.Context, meetingID string, version int, status string) error
 }
 
-// Event is one Ghost Wispr event sent to Envoy.
+// Event is one Ghost Wispr event sent to Envoy. A summary_ready with a
+// MeetingID announces that meeting's notes, version SummaryVersion; one
+// without announces the session's own summary.
 type Event struct {
 	Type           EventType
 	SessionID      string
+	MeetingID      string
 	SummaryVersion int
 	Payload        map[string]any
 }
@@ -249,7 +258,7 @@ func retryable(err error) bool {
 // publishBody builds the publish of ev: the topic, summary and payload of the
 // shape this file fixes, from the event's body (eventBody).
 func publishBody(eventType EventType, delivery string, ev Event, now time.Time) (publishRequest, error) {
-	raw, err := eventBody(eventType, ev.SessionID, ev.SummaryVersion, ev.Payload, now)
+	raw, err := eventBody(eventType, &ev, now)
 	if err != nil {
 		return publishRequest{}, err
 	}
@@ -269,14 +278,18 @@ func publishBody(eventType EventType, delivery string, ev Event, now time.Time) 
 
 // eventBody is the body Ghost Wispr's webhook posted for the event, which the
 // normalizer read; the payload is built from it so that every value (a
-// duration's number, a version's) is written as the normalizer wrote it.
-func eventBody(eventType EventType, sessionID string, summaryVersion int, payload map[string]any, createdAt time.Time) ([]byte, error) {
-	bodyPayload := make(map[string]any, len(payload)+3)
-	maps.Copy(bodyPayload, payload)
-	bodyPayload["session_id"] = strings.TrimSpace(sessionID)
+// duration's number, a version's) is written as the normalizer wrote it. A
+// meeting's summary_ready also names the meeting (meeting_id).
+func eventBody(eventType EventType, ev *Event, createdAt time.Time) ([]byte, error) {
+	bodyPayload := make(map[string]any, len(ev.Payload)+4)
+	maps.Copy(bodyPayload, ev.Payload)
+	bodyPayload["session_id"] = strings.TrimSpace(ev.SessionID)
 	bodyPayload["type"] = eventType
 	if eventType == eventSummaryReady {
-		bodyPayload["version"] = summaryVersion
+		bodyPayload["version"] = ev.SummaryVersion
+		if meetingID := strings.TrimSpace(ev.MeetingID); meetingID != "" {
+			bodyPayload["meeting_id"] = meetingID
+		}
 	}
 	return json.Marshal(struct {
 		EventType EventType      `json:"event_type"`
@@ -308,7 +321,9 @@ func eventSummary(eventType string, body map[string]any) string {
 }
 
 // eventPayload is the normalizer's ghostWisprPayload: a JSON object of
-// strings, without the fields the event did not carry.
+// strings, without the fields the event did not carry. A meeting's
+// summary_ready adds four the normalizer did not know: meeting_id,
+// meeting_url, event_id and issues (sendMeeting).
 func eventPayload(eventType string, body map[string]any) string {
 	data := map[string]string{
 		"event_type":       eventType,
@@ -336,6 +351,10 @@ func eventPayload(eventType string, body map[string]any) string {
 		data["timestamp"] = nestedString(body, "payload", "timestamp")
 		data["version"] = nestedNumberString(body, "payload", "version")
 		data["payload_type"] = nestedString(body, "payload", "type")
+		data["meeting_id"] = nestedString(body, "payload", "meeting_id")
+		data["meeting_url"] = nestedString(body, "payload", "meeting_url")
+		data["event_id"] = nestedString(body, "payload", "event_id")
+		data["issues"] = nestedString(body, "payload", "issues")
 	}
 	for key, value := range data {
 		if value == "" {
@@ -441,7 +460,10 @@ func (p *Publisher) PublishSessionEnded(ctx context.Context, sessionID string) e
 }
 
 // PublishSummaryReady sends a summary_ready event and tracks its delivery
-// state so the sweep sends a completed summary again after an outage.
+// state so the sweep sends a completed summary again after an outage. A
+// session in a meeting sends none: its meeting announces the notes made of
+// all its sessions (PublishMeetingNotes), so its own publish is recorded as
+// skipped, which keeps the sweep from selecting it again.
 func (p *Publisher) PublishSummaryReady(ctx context.Context, sessionID string) error {
 	if p == nil || p.client == nil || p.store == nil {
 		return nil
@@ -455,12 +477,13 @@ func (p *Publisher) PublishSummaryReady(ctx context.Context, sessionID string) e
 	}
 	if strings.TrimSpace(sess.Summary) == "" {
 		// No summarizer made a summary, so there is nothing to announce.
-		// Recorded as skipped, the publish sweep does not select the session
-		// again; a summary made later moves it back to pending.
-		if _, err := p.store.UpdateEnvoyPublishStatusAtVersion(sessionID, sess.SummaryVersion, storage.EnvoyPublishSkipped); err != nil {
-			return fmt.Errorf("mark envoy publish skipped for session %s: %w", sessionID, err)
-		}
-		return nil
+		return p.skipSummaryReady(sessionID, sess.SummaryVersion)
+	}
+	switch _, err := p.store.MeetingForSession(ctx, sessionID); {
+	case err == nil:
+		return p.skipSummaryReady(sessionID, sess.SummaryVersion)
+	case !errors.Is(err, sql.ErrNoRows):
+		return fmt.Errorf("find the meeting of session %s: %w", sessionID, err)
 	}
 	if updated, err := p.store.UpdateEnvoyPublishStatusAtVersion(sessionID, sess.SummaryVersion, storage.EnvoyPublishPending); err != nil {
 		return fmt.Errorf("mark envoy publish pending for session %s: %w", sessionID, err)
@@ -480,6 +503,16 @@ func (p *Publisher) PublishSummaryReady(ctx context.Context, sessionID string) e
 	}
 	if _, err := p.store.UpdateEnvoyPublishStatusAtVersion(sessionID, sess.SummaryVersion, storage.EnvoyPublishPublished); err != nil {
 		return fmt.Errorf("mark envoy publish published for session %s: %w", sessionID, err)
+	}
+	return nil
+}
+
+// skipSummaryReady records that version of session sessionID's summary is
+// not announced. Recorded as skipped, the publish sweep does not select the
+// session again; a summary made later moves it back to pending.
+func (p *Publisher) skipSummaryReady(sessionID string, version int) error {
+	if _, err := p.store.UpdateEnvoyPublishStatusAtVersion(sessionID, version, storage.EnvoyPublishSkipped); err != nil {
+		return fmt.Errorf("mark envoy publish skipped for session %s: %w", sessionID, err)
 	}
 	return nil
 }
@@ -504,6 +537,94 @@ func (p *Publisher) publishSession(ctx context.Context, eventType EventType, ses
 		return fmt.Errorf("publish %s event for session %s: %w", eventType, sessionID, err)
 	}
 	return p.store.MarkEnvoyLifecycleEventDelivered(string(eventType), sessionID)
+}
+
+// PublishMeetingNotes announces, as summary_ready, each version of meeting
+// meetingID's notes that Envoy has not had (storage.MeetingAnnouncement:
+// pending, or failed before), in version order, and records each published
+// or failed. A version a deletion emptied is announced like any other.
+// Each send of one version carries one idempotency key, so the hub stores
+// it once.
+func (p *Publisher) PublishMeetingNotes(ctx context.Context, meetingID string) error {
+	if p == nil || p.client == nil || p.store == nil {
+		return nil
+	}
+	pending, err := p.store.PendingAnnouncementsOfMeeting(ctx, meetingID)
+	if err != nil {
+		return err
+	}
+	return p.announce(ctx, pending)
+}
+
+// PublishPendingMeetingNotes announces each meeting's notes versions Envoy
+// has not had (PublishMeetingNotes), an earlier process's included.
+func (p *Publisher) PublishPendingMeetingNotes(ctx context.Context) error {
+	if p == nil || p.client == nil || p.store == nil {
+		return nil
+	}
+	pending, err := p.store.PendingMeetingAnnouncements(ctx)
+	if err != nil {
+		return err
+	}
+	return p.announce(ctx, pending)
+}
+
+// announce sends each of pending, which lists each meeting's versions in
+// order. Once one version of a meeting fails, its later versions wait for
+// the next sweep, so that a subscriber has a meeting's versions in order.
+func (p *Publisher) announce(ctx context.Context, pending []storage.MeetingAnnouncement) error {
+	meetings := map[string]*storage.Meeting{}
+	waiting := map[string]bool{}
+	var firstErr error
+	for i := range pending {
+		a := &pending[i]
+		if waiting[a.MeetingID] {
+			continue
+		}
+		err := p.publishMeeting(ctx, meetings, a)
+		if err == nil {
+			continue
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		waiting[a.MeetingID] = true
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// publishMeeting announces version a of its meeting's notes and records it
+// published, or failed; meetings holds the meetings read so far.
+func (p *Publisher) publishMeeting(ctx context.Context, meetings map[string]*storage.Meeting, a *storage.MeetingAnnouncement) error {
+	m, ok := meetings[a.MeetingID]
+	if !ok {
+		read, err := p.store.Meeting(ctx, a.MeetingID)
+		if err != nil {
+			return fmt.Errorf("get meeting %s: %w", a.MeetingID, err)
+		}
+		m = &read
+		meetings[a.MeetingID] = m
+	}
+	if controlDropsAnnouncement(a) {
+		p.client.logger.Warn("citemscontrol: meeting notes announcement not sent", "meeting_id", a.MeetingID, "version", a.NotesVersion)
+		return p.store.SetMeetingAnnouncementStatus(ctx, a.MeetingID, a.NotesVersion, storage.EnvoyPublishPublished)
+	}
+	if err := p.sendMeeting(ctx, m, a); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if statusErr := p.store.SetMeetingAnnouncementStatus(ctx, a.MeetingID, a.NotesVersion, storage.EnvoyPublishFailed); statusErr != nil {
+			return fmt.Errorf("announce version %d of meeting %s's notes: %w (also failed to mark status: %v)", a.NotesVersion, a.MeetingID, err, statusErr)
+		}
+		return fmt.Errorf("announce version %d of meeting %s's notes: %w", a.NotesVersion, a.MeetingID, err)
+	}
+	if err := p.store.SetMeetingAnnouncementStatus(ctx, a.MeetingID, a.NotesVersion, storage.EnvoyPublishPublished); err != nil {
+		return fmt.Errorf("mark version %d of meeting %s's notes announced: %w", a.NotesVersion, a.MeetingID, err)
+	}
+	return nil
 }
 
 // PublishPendingLifecycleEvents sends again the lifecycle events no publish
@@ -540,7 +661,7 @@ func (p *Publisher) PublishPendingLifecycleEvents(ctx context.Context) error {
 func (p *Publisher) sendSession(ctx context.Context, eventType EventType, sess *storage.Session) error {
 	payload := map[string]any{
 		"started_at": sess.StartedAt.UTC().Format(time.RFC3339),
-		"duration":   sessionDuration(sess),
+		"duration":   durationSeconds(sess.StartedAt, sess.EndedAt),
 	}
 	if sess.EndedAt != nil {
 		payload["ended_at"] = sess.EndedAt.UTC().Format(time.RFC3339)
@@ -560,6 +681,48 @@ func (p *Publisher) sendSession(ctx context.Context, eventType EventType, sess *
 	return p.client.Send(ctx, event)
 }
 
+// meetingNotesPreset is a meeting summary_ready's summary_preset: a
+// meeting's notes are made in their one shape, by no session preset, and
+// this value names that shape.
+const meetingNotesPreset = "meeting_notes"
+
+// sendMeeting announces version a.NotesVersion of meeting m's notes with no
+// word of the meeting, for the reason sendSession sends no text of a
+// session: no title and nothing of the notes. It says which meeting it is,
+// when it ran, its calendar event, the issues that version names, that it
+// is meeting notes (meetingNotesPreset), the model that made it, and where
+// an agent reads the current notes: the meeting's API resource on the unit
+// (meeting_url), which honours every deletion since. session_id holds the
+// meeting's first session, and session_url its API resource, so that the
+// fields stay set for readers of a session's summary_ready; once none of
+// its sessions is left session_id holds the meeting's own id, since an
+// event must name a session and the topic is named by it, and there is no
+// session_url.
+func (p *Publisher) sendMeeting(ctx context.Context, m *storage.Meeting, a *storage.MeetingAnnouncement) error {
+	payload := map[string]any{
+		"started_at":     m.StartAt.UTC().Format(time.RFC3339),
+		"duration":       durationSeconds(m.StartAt, m.EndAt),
+		"event_id":       m.EventID,
+		"issues":         strings.Join(a.Issues, ","),
+		"summary_preset": meetingNotesPreset,
+		"summary_model":  a.SummaryModel,
+	}
+	if m.EndAt != nil {
+		payload["ended_at"] = m.EndAt.UTC().Format(time.RFC3339)
+	}
+	sessionID := m.ID
+	if len(m.SessionIDs) > 0 {
+		sessionID = m.SessionIDs[0]
+	}
+	if p.publicURL != "" {
+		payload["meeting_url"] = p.publicURL + "/api/meetings/" + url.PathEscape(m.ID)
+		if len(m.SessionIDs) > 0 {
+			payload["session_url"] = p.publicURL + "/api/sessions/" + url.PathEscape(sessionID)
+		}
+	}
+	return p.client.Send(ctx, Event{Type: eventSummaryReady, SessionID: sessionID, MeetingID: m.ID, SummaryVersion: a.NotesVersion, Payload: payload})
+}
+
 // driveFolderURL is where Google Drive shows a folder, by its id.
 const driveFolderURL = "https://drive.google.com/drive/folders/"
 
@@ -569,16 +732,18 @@ func summaryCompleted(sess *storage.Session) bool {
 	return sess.Status == storage.SessionEnded && sess.SummaryStatus == storage.SummaryCompleted && sess.EndedAt != nil
 }
 
-func sessionDuration(sess *storage.Session) int64 {
-	if sess.EndedAt == nil {
+// durationSeconds is the whole seconds from start to end; 0 with no end.
+func durationSeconds(start time.Time, end *time.Time) int64 {
+	if end == nil {
 		return 0
 	}
-	return int64(sess.EndedAt.Sub(sess.StartedAt).Seconds())
+	return int64(end.Sub(start).Seconds())
 }
 
 // eventDelivery normalizes ev's type and names the event: the session and the
-// event, and the summary's version for summary_ready. Every send of one event
-// has the same delivery id, and so the same idempotency key.
+// event, and the summary's version for summary_ready, or for a meeting's
+// summary_ready the meeting, the event and its notes version. Every send of
+// one event has the same delivery id, and so the same idempotency key.
 func eventDelivery(ev Event) (eventType EventType, delivery string, err error) {
 	eventType = EventType(strings.ReplaceAll(strings.TrimSpace(strings.ToLower(string(ev.Type))), ".", "_"))
 	sessionID := strings.TrimSpace(ev.SessionID)
@@ -591,6 +756,9 @@ func eventDelivery(ev Event) (eventType EventType, delivery string, err error) {
 	case eventSummaryReady:
 		if ev.SummaryVersion <= 0 {
 			return "", "", errors.New("envoy event summary version must be a positive integer")
+		}
+		if meetingID := strings.TrimSpace(ev.MeetingID); meetingID != "" {
+			return eventType, "meeting:" + meetingID + "." + string(eventType) + "." + strconv.Itoa(ev.SummaryVersion), nil
 		}
 		return eventType, sessionID + "." + string(eventType) + "." + strconv.Itoa(ev.SummaryVersion), nil
 	default:

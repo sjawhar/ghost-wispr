@@ -1174,6 +1174,9 @@ provisioning steps, the update's lines and the acceptance checks.
 | `GET` | `/api/sessions?date=YYYY-MM-DD` | List sessions for a date (defaults to today). Each has `test_session`: `true` for a test session (see `POST /api/resume`), `false` for every other session |
 | `GET` | `/api/sessions/{id}` | Get session details with transcript segments; `session.test_session` as in the list |
 | `GET` | `/api/sessions/{id}/audio` | Stream session audio (supports range requests): `audio/mpeg` for an MP3, `audio/wav` for a WAV, such as a test session's recording |
+| `GET` | `/api/meetings?date=YYYY-MM-DD` | List the meetings that started on a date (defaults to today, UTC), each with its sessions, issues, notes version and where its notes stand. An office meeting opens at the first "Wispr" after the previous meeting ended and ends at its wrap-up, or 10 minutes after its last speech |
+| `GET` | `/api/meetings/{id}` | Get a meeting with its notes as JSON (`notes`, `null` before the first version or after a deletion, a merge or a later refinement emptied them; an office meeting's title goes with them) and as markdown (`notes_markdown`), its decisions, action items and open questions (`items`; once none of its words is left, only the ones settled or filed), and the issues someone asked to hold the notes (`note_targets`, each with the version written there and any withdrawal) |
+| `POST` | `/api/meetings` | Make an ended meeting from `start_at` to `end_at` (RFC 3339) over the ended sessions that started then and are in no meeting, such as a recording replayed for a quality check; `409` for bounds that overlap a meeting, `422` for bounds that hold no session. It takes the authentication of the API's other writes |
 | `POST` | `/api/pause` | Pause capture: to listening while the paused listener can run, else to closed (see [The three states of the microphone](#the-three-states-of-the-microphone)); a paused unit stays as it is. The state persists through restarts; the active session ends, the recording microphone closes at once, even while its read waits for a device that delivers nothing, and then the recording light goes off; nothing is recorded or sent to Deepgram until resume. If the microphone cannot be closed, the light stays red and `/api/status` warns until it closes. A unit that starts paused opens the recording microphone, and connects to Deepgram, only when it resumes. When enabled, the Pi power button toggles the same control; the Jabra's Mute button closes the microphone instead, and its ring shows Muted in the closed state only. |
 | `POST` | `/api/close` | Close the microphone from every state, as the Jabra's mute button does: the active session ends, the paused listener stops, the microphone closes and the Jabra's ring shows Muted. The state persists through restarts; only a resume opens the microphone again. It takes the caller rule of `POST /api/pause`. |
 | `POST` | `/api/resume` | Resume a persisted pause. With a configured light, it confirms red before returning, and a missing light refuses the resume; while no capture device is present, it is accepted without a light check, and the light stays off until a microphone can open. A `204` accepts the request, but a second gate-open check can still keep capture paused if the light fails while the session settles; the page receives `status_changed`. Returns `500` if red cannot be confirmed at request time or persistent state cannot be saved. Audio flows only after the paused session has ended and the microphone reopens; while the unit speaks through the Jabra, the microphone reopens once the speech ends, and a pause meanwhile cancels the resume. With `test_session=true`, the capture it opens is a test span, for an acceptance step such as `deploy/pi/accept-voice.sh --step measure-echo`: every session that starts in it is a test session, whose words never leave the unit. A test session gets no summary, refinement, Drive upload, embedding or Envoy event, and no merge takes it; it is deleted like any other. A test session's recording is kept as WAV: 16-bit mono PCM at the rate the microphone opened at, the samples the unit captured, with no MP3 encode, for the measurements that read the room (`ghost-wispr measure wake -phrases`, `measure labels`, `measure cut-phrases`). The span lasts through holds for the light or a call's link, and ends at the next resume without the flag. Only a process on the unit may ask for it (a loopback connection with no `X-Forwarded-For`): any other caller gets `403`. It returns `409` while capture is not paused, `400` for any value but `true`, and `503` from a unit that cannot start test sessions. |
@@ -1256,12 +1259,31 @@ recall it. Each payload is a JSON object of strings: `event_type`, `session_id`,
 `payload_type`. To read the text, fetch `session_url`, which returns what is left after any
 deletion. `GET /api/openapi.json` describes the publish under `webhooks`.
 
+A meeting's notes are announced as `summary_ready` too, once for each notes version: a version that a
+deletion, a merge, a later refinement or a member session's delete makes by emptying the notes is
+announced like any other. Each version is recorded for its announcement when it is made, so a
+version made while the hub refuses is not lost to the next one. Ghost Wispr sends a meeting's
+version only once the hub has taken each earlier version, so the hub takes a meeting's versions in
+order; the meeting runner and the sweep can send one version at the same time, and its one
+`idempotency_key` keeps Envoy from storing it twice. The payload holds `meeting_id`, `meeting_url`
+(`public_url` + `/api/meetings/{id}`, when `public_url` is set), `issues` (the Dispatch keys that
+version names, joined by commas; the meeting's issues for an emptied version), `event_id` (the
+calendar event; absent for an office meeting), `version` (the notes version), `summary_preset`
+(`meeting_notes`, for each version), `summary_model` (the model that made that version; absent for
+an emptied one), `started_at`, `ended_at` and `duration` of the meeting, and in `session_id` the
+meeting's first session and in `session_url` its link (when `public_url` is set), so those fields
+stay set. Once no session of the meeting is left, `session_id` holds the meeting's id and the
+payload has no `session_url`. It holds no title and no words of the notes. A session that belongs
+to a meeting no longer announces its own `summary_ready`, so a subscriber tells a meeting's notes
+by a `meeting_id`. To read the notes, fetch `meeting_url`.
+
 Every send of one event carries the same `idempotency_key`, the name-based UUID of
-`<session>.<event>` (and `.<version>` for `summary_ready`), so Envoy stores and delivers a resend
-once. An event the hub does not take stays pending, and the five-minute sweep sends it again;
-recording does not depend on it. With Envoy enabled and no `envoy_hub_url`, no event is sent and
-the start warns. The webhook settings `envoy_webhook_url` and `envoy_webhook_secret_name` are
-gone, and a start that finds one, or a leftover `GHOST_WISPR_ENVOY_WEBHOOK_SECRET`, warns.
+`<session>.<event>` (and `.<version>` for `summary_ready`; `meeting:<meeting>.summary_ready.<version>`
+for a meeting's notes), so Envoy stores and delivers a resend once. An event the hub does not take
+stays pending, and the five-minute sweep sends it again; recording does not depend on it, and a
+meeting's next notes do not wait for it. With Envoy enabled and no `envoy_hub_url`, no event is
+sent and the start warns. The webhook settings `envoy_webhook_url` and `envoy_webhook_secret_name`
+are gone, and a start that finds one, or a leftover `GHOST_WISPR_ENVOY_WEBHOOK_SECRET`, warns.
 
 With `GHOST_WISPR_ENVOY_BROKER_URL` set, each call the running unit makes to the hub presents a
 broker token: an event's publish, the meeting voice's session (`concierge.envoy_url`) and the agent
