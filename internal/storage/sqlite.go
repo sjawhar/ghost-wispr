@@ -1847,13 +1847,15 @@ const driveReplacementsSchema = `(
 	FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
 )`
 
-// migrateDriveReplacementsKey rebuilds, keeping its rows, a
-// drive_replacements table made before generation was a column, whose key
-// addColumns cannot extend to it. StartDriveReplacement records a file's old
-// ids again at a later generation while the rows of an earlier one stay (a
-// deletion of text alone moves the generation and clears no row), and that
-// key refuses the second row as a duplicate, so the replacement could never
-// finish.
+// migrateDriveReplacementsKey rebuilds a drive_replacements table made
+// before generation was a column, whose key addColumns cannot extend to it.
+// StartDriveReplacement records a file's old ids again at a later generation
+// while the rows of an earlier one stay (a deletion of text alone moves the
+// generation and clears no row), and that key refuses the second row as a
+// duplicate, so the replacement could never finish. It keeps the rows of
+// each session there is: a build that turned foreign keys on for its first
+// connection only deleted sessions without their rows, which the new table's
+// foreign key refuses.
 func migrateDriveReplacementsKey(db *sql.DB) error {
 	var keyed int
 	if err := db.QueryRow(`SELECT pk FROM pragma_table_info('drive_replacements') WHERE name = 'generation'`).Scan(&keyed); err != nil {
@@ -1870,7 +1872,8 @@ func migrateDriveReplacementsKey(db *sql.DB) error {
 	for _, stmt := range []string{
 		`CREATE TABLE drive_replacements_next ` + driveReplacementsSchema,
 		`INSERT INTO drive_replacements_next(session_id, generation, name, old_id, new_id, state)
-			SELECT session_id, generation, name, old_id, new_id, state FROM drive_replacements`,
+			SELECT session_id, generation, name, old_id, new_id, state FROM drive_replacements
+			WHERE session_id IN (SELECT id FROM sessions)`,
 		`DROP TABLE drive_replacements`,
 		`ALTER TABLE drive_replacements_next RENAME TO drive_replacements`,
 	} {

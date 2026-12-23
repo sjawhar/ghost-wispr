@@ -1,8 +1,9 @@
 -- The tables as the oldest builds made them, for TestAnOldDatabaseGetsTheColumnsANewOneHas:
 -- each table of a new database at the commit that added addColumns, without the columns an
--- addColumns call adds (sessions with only the columns the first builds made). Frozen: a
--- column added later to a CREATE TABLE and not to its addColumns call is missing here, as it
--- is from a database an older build made, and the test fails.
+-- addColumns call adds (sessions with only the columns the first builds made). Change no table
+-- already here: a column added later to a CREATE TABLE and not to its addColumns call is then
+-- missing here, as it is from a database an older build made, and the test fails. Add each new
+-- table as the build that first makes it makes it; the test fails naming a table missing here.
 CREATE TABLE app_state (
 	key TEXT,
 	value TEXT NOT NULL,

@@ -254,10 +254,12 @@ func TestAnOldDatabaseGetsTheColumnsANewOneHas(t *testing.T) {
 // TestADriveReplacementsTableWithoutGenerationInItsKeyIsRebuilt fails unless
 // opening a database whose drive_replacements an earlier build made without
 // generation (testdata/oldest-schema.sql) keys it on session_id, generation,
-// name and old_id, keeps its rows, and lets a replacement at a later
-// generation record an old id that a row of an earlier one holds, as a
-// deletion of text alone between the two leaves it: the old key refuses that
-// row as a duplicate.
+// name and old_id, keeps the rows of each session the database has, drops a
+// row of a session gone (a build that turned foreign keys on for its first
+// connection only left such rows) instead of failing the open, and lets a
+// replacement at a later generation record an old id that a row of an earlier
+// one holds, as a deletion of text alone between the two leaves it: the old
+// key refuses that row as a duplicate.
 func TestADriveReplacementsTableWithoutGenerationInItsKeyIsRebuilt(t *testing.T) {
 	runParallel(t)
 	path := oldestDatabase(t)
@@ -267,7 +269,8 @@ func TestADriveReplacementsTableWithoutGenerationInItsKeyIsRebuilt(t *testing.T)
 	}
 	_, err = db.Exec(`
 		INSERT INTO sessions(id, started_at, status) VALUES('s', '2026-11-01T09:00:00Z', 'ended');
-		INSERT INTO drive_replacements(session_id, name, old_id, new_id, state) VALUES('s', 'transcript.md', 'old-file', '', 'uploading')`)
+		INSERT INTO drive_replacements(session_id, name, old_id, new_id, state) VALUES('s', 'transcript.md', 'old-file', '', 'uploading');
+		INSERT INTO drive_replacements(session_id, name, old_id, new_id, state) VALUES('gone', 'transcript.md', 'old-file', '', 'uploading')`)
 	if closeErr := db.Close(); err == nil {
 		err = closeErr
 	}
@@ -303,6 +306,13 @@ func TestADriveReplacementsTableWithoutGenerationInItsKeyIsRebuilt(t *testing.T)
 	}
 	if len(kept) != 1 || kept[0].Name != "transcript.md" || kept[0].OldID != "old-file" || kept[0].State != DriveReplacementUploading {
 		t.Errorf("drive_replacements rows after the open = %+v, want the earlier build's one row at generation 0", kept)
+	}
+	var orphans int
+	if err := store.DB().QueryRow(`SELECT count(*) FROM drive_replacements WHERE session_id = 'gone'`).Scan(&orphans); err != nil {
+		t.Fatal(err)
+	}
+	if orphans != 0 {
+		t.Errorf("%d drive_replacements rows of a session gone after the open, want none", orphans)
 	}
 	if err := store.StartDriveReplacement("s", "transcript.md", 1, []string{"old-file"}); err != nil {
 		t.Errorf("a replacement at generation 1 of the file generation 0's row holds: %v", err)
