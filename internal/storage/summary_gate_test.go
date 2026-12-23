@@ -43,7 +43,7 @@ func TestAClosedStoreRefusesEverySummaryWriteOfTheProviders(t *testing.T) {
 		"StartBackfillSummary":        func() error { _, err := store.StartBackfillSummary("s"); return err },
 		"ReleaseSummary":              func() error { _, err := store.ReleaseSummary("s", attempt); return err },
 		"RecoverInterruptedSummaries": func() error { _, err := store.RecoverInterruptedSummaries(); return err },
-		"CanonicalizeForSummary":      func() error { _, _, _, err := store.CanonicalizeForSummary("s"); return err },
+		"CanonicalizeForSummaryAt":    func() error { _, _, _, err := store.CanonicalizeForSummaryAt("s"); return err },
 	} {
 		if err := write(); !errors.Is(err, stopping.ErrStopped) {
 			t.Errorf("%s after Close = %v, want stopping.ErrStopped", name, err)

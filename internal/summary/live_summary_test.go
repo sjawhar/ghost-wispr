@@ -28,7 +28,7 @@ var liveSegments = []transcribe.Segment{
 
 // liveTranscript is liveSegments as every summary path gives them to the
 // summarizer: stored as a session's live segments, then read back by
-// storage's CanonicalizeForSummary, each after its speaker's label.
+// storage's CanonicalizeForSummaryAt, each after its speaker's label.
 func liveTranscript(t *testing.T) string {
 	t.Helper()
 	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "live.db"))
@@ -49,7 +49,7 @@ func liveTranscript(t *testing.T) string {
 	if err := store.EndSession("live", started.Add(time.Minute), "", ""); err != nil {
 		t.Fatal(err)
 	}
-	_, labeled, _, err := store.CanonicalizeForSummary("live")
+	_, labeled, _, err := store.CanonicalizeForSummaryAt("live")
 	if err != nil {
 		t.Fatal(err)
 	}

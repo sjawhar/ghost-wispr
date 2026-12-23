@@ -617,6 +617,16 @@ func (s *SQLiteStore) init(dbPath string) error {
 		// announces it, and every pass that takes sessions for that work
 		// leaves it out (ErrTestSession). 0 for every other session.
 		`ALTER TABLE sessions ADD COLUMN test_session INTEGER NOT NULL DEFAULT 0`,
+		// The transcript revision (refined_revision) read in the same
+		// transaction as the text a summarizer last summarized, or -1 while
+		// none has: a summary completed while summaries were off, or before
+		// this was kept, which no stored field tells apart from a
+		// summarizer's, or one whose writer read no revision with its text.
+		// A completed summary with no text is owed (owedEmptySummary) unless
+		// it is a summarizer's of the current revision: a transcript too
+		// short to summarize gets its title alone. A refinement published
+		// while the summary was made moves refined_revision past it.
+		`ALTER TABLE sessions ADD COLUMN summarized_revision INTEGER NOT NULL DEFAULT -1`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return fmt.Errorf("migration failed: %w", err)
@@ -1350,7 +1360,7 @@ func (s *SQLiteStore) CreateSession(id string, startedAt time.Time) error {
 // CreateTestSession is CreateSession for a test session: one an acceptance
 // step records the room in, reads and deletes (POST /api/resume with
 // test_session). Its words never leave the unit: no summary reads them
-// (CanonicalizeForSummary), no refinement or Drive sync claims it
+// (CanonicalizeForSummaryAt), no refinement or Drive sync claims it
 // (ClaimRefinement, ClaimSync), no Envoy event is queued for it
 // (EnqueueEnvoyLifecycleEvent), no merge takes it, and every pass that lists
 // sessions for that work leaves it out.
@@ -1972,11 +1982,37 @@ func getSession(q querier, id string) (Session, error) {
 // summary and recording one that failed are StartSummary and
 // FailSummaryAtGeneration, which keep the last good summary.
 //
+// It records no summarized transcript revision (noSummarizedRevision): its
+// writer read none with the text, so an empty summary stays owed
+// (owedEmptySummary). A summarizer's summary is UpdateSummaryAtRead.
+//
 // A changed completed summary not started by StartSummary (a batch result)
 // gets a new summary version when the session's current version may already
 // have been sent to Envoy, so Envoy does not drop it as a duplicate delivery.
 func (s *SQLiteStore) UpdateSummaryAtGeneration(sessionID, title, summary, status, preset, speakerNames, model string, generation int) error {
-	return s.updateSummary(sessionID, title, summary, status, preset, speakerNames, model, generation, "")
+	return s.updateSummary(sessionID, title, summary, status, preset, speakerNames, model, SummaryRead{Generation: generation, Revision: noSummarizedRevision}, "")
+}
+
+// UpdateSummaryAtRead is UpdateSummaryAtGeneration at read.Generation for a
+// summary a summarizer made of the text read with read
+// (CanonicalizeForSummaryAt). It records read.Revision as the transcript
+// revision summarized (summarized_revision): an empty summary, the title
+// alone a summarizer gives a transcript too short to summarize, is that
+// revision's summary, which no backlog makes again until a refinement
+// replaces the text (owedEmptySummary). The revision is the one read with
+// the text, not the session's at the write: a refinement published while the
+// summarizer ran has text it never read.
+func (s *SQLiteStore) UpdateSummaryAtRead(sessionID, title, summary, status, preset, speakerNames, model string, read SummaryRead) error {
+	return s.updateSummary(sessionID, title, summary, status, preset, speakerNames, model, read, "")
+}
+
+// CompleteWithoutSummarizerAtGeneration completes session id's summary with
+// no text, as an app with no summarizer does (StartEmptySummary), at
+// generation as UpdateSummaryAtGeneration stores one: the session keeps its
+// summary, and still owes one (owedEmptySummary), which the first backlog
+// with a summarizer makes.
+func (s *SQLiteStore) CompleteWithoutSummarizerAtGeneration(id string, generation int) error {
+	return s.updateSummary(id, "", "", SummaryCompleted, "", "{}", "", SummaryRead{Generation: generation, Revision: noSummarizedRevision}, "")
 }
 
 // UpdateSummaryAtClaim is UpdateSummaryAtGeneration for a summary batch
@@ -1984,15 +2020,17 @@ func (s *SQLiteStore) UpdateSummaryAtGeneration(sessionID, title, summary, statu
 // session's summary (StartBatchSummary), is still the session's summary
 // attempt, at the generation the job read. A summary started since (the
 // start's backlog after a restart, a Resummarize) is the session's: the
-// result stores nothing and returns sql.ErrNoRows.
+// result stores nothing and returns sql.ErrNoRows. A batch job submits no
+// empty transcript, so it records no summarized transcript revision.
 func (s *SQLiteStore) UpdateSummaryAtClaim(sessionID, title, summary, status, preset, speakerNames, model string, claim SummaryClaim) error {
-	return s.updateSummary(sessionID, title, summary, status, preset, speakerNames, model, claim.Generation, ` AND summary_attempt = ?`, claim.Attempt)
+	return s.updateSummary(sessionID, title, summary, status, preset, speakerNames, model, SummaryRead{Generation: claim.Generation, Revision: noSummarizedRevision}, ` AND summary_attempt = ?`, claim.Attempt)
 }
 
-// updateSummary is UpdateSummaryAtGeneration of a session that also meets
-// the SQL condition extra ("" for none, else " AND <condition>"), with its
-// arguments.
-func (s *SQLiteStore) updateSummary(sessionID, title, summary, status, preset, speakerNames, model string, generation int, extra string, extraArgs ...any) error {
+// updateSummary is UpdateSummaryAtGeneration at read.Generation of a session
+// that also meets the SQL condition extra ("" for none, else
+// " AND <condition>"), with its arguments, recording read.Revision as the
+// summarized transcript revision (summarized_revision).
+func (s *SQLiteStore) updateSummary(sessionID, title, summary, status, preset, speakerNames, model string, read SummaryRead, extra string, extraArgs ...any) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("begin summary update for session %s: %w", sessionID, err)
@@ -2017,8 +2055,9 @@ func (s *SQLiteStore) updateSummary(sessionID, title, summary, status, preset, s
 		bumpVersion, EnvoyPublishPending,
 		status,
 		status, SummaryCompleted,
+		read.Revision,
 		sessionID,
-		generation,
+		read.Generation,
 		SessionMerged,
 	}, extraArgs...)
 	res, err := tx.Exec(
@@ -2031,7 +2070,8 @@ func (s *SQLiteStore) updateSummary(sessionID, title, summary, status, preset, s
 		     summary_version = CASE WHEN ? THEN summary_version + 1 ELSE summary_version END,
 		     envoy_publish_status = CASE WHEN ? THEN ? ELSE envoy_publish_status END,
 		     summary_status = ?,
-		     summary_error = CASE WHEN ? = ? THEN '' ELSE summary_error END
+		     summary_error = CASE WHEN ? = ? THEN '' ELSE summary_error END,
+		     summarized_revision = ?
 		 WHERE id = ? AND summary_generation = deletion_generation AND deletion_generation = ? AND status != ?`+extra,
 		args...,
 	)
@@ -2132,10 +2172,11 @@ func (s *SQLiteStore) startSummary(id, extra string) (int, error) {
 
 // StartEmptySummary marks session id's summary running for the current
 // transcript generation, as StartSummary does, for an app with no summarizer:
-// the summary it then completes is empty, which keeps the session's summary
-// as it is. So it neither moves the summary version nor queues the session
-// for Envoy again, and a summary Envoy already has is not sent at a new
-// version. It is a new summary attempt, as StartSummary's, which it returns.
+// the summary it then completes (CompleteWithoutSummarizerAtGeneration) is
+// empty, which keeps the session's summary as it is. So it neither moves the
+// summary version nor queues the session for Envoy again, and a summary Envoy
+// already has is not sent at a new version. It is a new summary attempt, as
+// StartSummary's, which it returns.
 func (s *SQLiteStore) StartEmptySummary(id string) (attempt int, err error) {
 	err = s.db.QueryRow(`UPDATE sessions SET summary_status = ?, summary_generation = deletion_generation, summary_attempt = summary_attempt + 1 WHERE id = ? AND status != ? RETURNING summary_attempt`,
 		SummaryRunning, id, SessionMerged).Scan(&attempt)
@@ -2149,13 +2190,14 @@ func (s *SQLiteStore) StartEmptySummary(id string) (attempt int, err error) {
 }
 
 // StartEmptySummaryAtGeneration marks session id's empty summary running only
-// while generation is still current and no completed summary owns it. A stale
-// empty writer must leave a newer completion alone. It is a new summary
-// attempt, as StartSummary's, which it returns.
+// while generation is still current and no completed summary owns it: one
+// completed while summaries were off still owes one (owedEmptySummary), and
+// is taken. A stale empty writer must leave a newer completion alone. It is a
+// new summary attempt, as StartSummary's, which it returns.
 func (s *SQLiteStore) StartEmptySummaryAtGeneration(id string, generation int) (attempt int, err error) {
 	err = s.db.QueryRow(`UPDATE sessions
 		SET summary_status = ?, summary_generation = deletion_generation, summary_attempt = summary_attempt + 1
-		WHERE id = ? AND deletion_generation = ? AND summary_status IN (?, ?, ?) AND status != ?
+		WHERE id = ? AND deletion_generation = ? AND (summary_status IN (?, ?, ?) OR (`+owedEmptySummary+`)) AND status != ?
 		RETURNING summary_attempt`,
 		SummaryRunning, id, generation, SummaryPending, SummaryFailed, SummaryRunning, SessionMerged).Scan(&attempt)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -2315,56 +2357,70 @@ func (s *SQLiteStore) GetRefinement(sessionID string) (string, string, error) {
 // that writes it. With the store's single connection, refined deletion cannot
 // interleave, so this does not retry a deletion.
 func (s *SQLiteStore) Canonicalize(sessionID string) (string, int, error) {
-	transcript, _, generation, err := s.canonicalize(sessionID, false, nil)
-	return transcript, generation, err
+	transcript, _, read, err := s.canonicalize(sessionID, false, nil)
+	return transcript, read.Generation, err
 }
 
-// CanonicalizeForSummary is Canonicalize, and also returns, read in the same
-// transaction, the transcript a summary reads: each segment on a line of its
-// own after its speaker's label (transcribe.Segment.SpeakerLine), so the
-// model names a speaker by the id the session stores the name under. The
-// canonical transcript, the one stored and the one search indexes, has no
-// labels. A refinement published before refinements kept their words
-// (refined_revision 0) left the live segments, which are not its text: such
-// a session is summarized from its refined text, unlabelled. A test
-// session's transcript is refused with ErrTestSession (CreateTestSession):
-// every summary, and the settings page's test of a preset, reads its text
-// here, so no summarizer receives it.
-func (s *SQLiteStore) CanonicalizeForSummary(sessionID string) (canonical, labeled string, generation int, err error) {
+// SummaryRead is what a summary's writer read in the same transaction as the
+// text it summarizes: the transcript generation (deletion_generation), which
+// fences its write against a deletion, and revision (refined_revision), the
+// one its summary is of (UpdateSummaryAtRead).
+type SummaryRead struct {
+	Generation, Revision int
+}
+
+// noSummarizedRevision is the summarized_revision of a summary whose writer
+// read no transcript revision with its text: no summarizer's, or one made
+// before the revision was kept. An empty such summary stays owed
+// (owedEmptySummary).
+const noSummarizedRevision = -1
+
+// CanonicalizeForSummaryAt is Canonicalize, and also returns, read in the
+// same transaction, the transcript a summary reads: each segment on a line of
+// its own after its speaker's label (transcribe.Segment.SpeakerLine), so the
+// model names a speaker by the id the session stores the name under, with
+// the transcript generation and revision read with it, for a summarizer's
+// write (UpdateSummaryAtRead). The canonical transcript, the one stored and
+// the one search indexes, has no labels. A refinement published before
+// refinements kept their words (refined_revision 0) left the live segments,
+// which are not its text: such a session is summarized from its refined
+// text, unlabelled. A test session's transcript is refused with
+// ErrTestSession (CreateTestSession): every summary reads its text here, and
+// so does the settings page's test of a preset, so no summarizer receives it.
+func (s *SQLiteStore) CanonicalizeForSummaryAt(sessionID string) (canonical, labeled string, read SummaryRead, err error) {
 	return s.canonicalize(sessionID, true, nil)
 }
 
-// canonicalize is Canonicalize, and with labels CanonicalizeForSummary. It
+// canonicalize is Canonicalize, and with labels CanonicalizeForSummaryAt. It
 // accepts beforeWrite for deterministic storage tests. It runs with the sole
 // database connection held, so the hook must not use the store.
-func (s *SQLiteStore) canonicalize(sessionID string, labels bool, beforeWrite func()) (canonical, labeled string, generation int, err error) {
+func (s *SQLiteStore) canonicalize(sessionID string, labels bool, beforeWrite func()) (canonical, labeled string, read SummaryRead, err error) {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return "", "", 0, fmt.Errorf("begin canonicalize %s: %w", sessionID, err)
+		return "", "", SummaryRead{}, fmt.Errorf("begin canonicalize %s: %w", sessionID, err)
 	}
 
 	var refinedTranscript, refinementStatus string
-	var refinedRevision int
 	var test bool
-	if err := tx.QueryRow(`SELECT refined_transcript, refinement_status, deletion_generation, refined_revision, test_session FROM sessions WHERE id = ?`, sessionID).Scan(&refinedTranscript, &refinementStatus, &generation, &refinedRevision, &test); err != nil {
+	if err := tx.QueryRow(`SELECT refined_transcript, refinement_status, deletion_generation, refined_revision, test_session FROM sessions WHERE id = ?`, sessionID).Scan(&refinedTranscript, &refinementStatus, &read.Generation, &read.Revision, &test); err != nil {
 		_ = tx.Rollback()
-		return "", "", 0, fmt.Errorf("query refinement for canonicalize %s: %w", sessionID, err)
+		return "", "", SummaryRead{}, fmt.Errorf("query refinement for canonicalize %s: %w", sessionID, err)
 	}
 	if labels && test {
 		_ = tx.Rollback()
-		return "", "", 0, fmt.Errorf("read the transcript of session %s for a summary: %w", sessionID, ErrTestSession)
+		return "", "", SummaryRead{}, fmt.Errorf("read the transcript of session %s for a summary: %w", sessionID, ErrTestSession)
 	}
 
 	refined := refinementStatus == RefinementCompleted && strings.TrimSpace(refinedTranscript) != ""
 	// The segments hold the canonical text's words: the live ones, or the
 	// refinement's once it kept its words (refined_revision).
-	labelSegments := labels && (!refined || refinedRevision > 0)
+	labelSegments := labels && (!refined || read.Revision > 0)
 	var segs []StoredSegment
 	if !refined || labelSegments {
 		segs, err = getSegments(tx, sessionID)
 		if err != nil {
 			_ = tx.Rollback()
-			return "", "", 0, fmt.Errorf("get segments for canonicalize %s: %w", sessionID, err)
+			return "", "", SummaryRead{}, fmt.Errorf("get segments for canonicalize %s: %w", sessionID, err)
 		}
 	}
 	var source string
@@ -2387,12 +2443,12 @@ func (s *SQLiteStore) canonicalize(sessionID string, labels bool, beforeWrite fu
 
 	if _, err := tx.Exec(`UPDATE sessions SET canonical_transcript = ?, transcript_source = ? WHERE id = ?`, canonical, source, sessionID); err != nil {
 		_ = tx.Rollback()
-		return "", "", 0, fmt.Errorf("update canonical transcript for session %s: %w", sessionID, err)
+		return "", "", SummaryRead{}, fmt.Errorf("update canonical transcript for session %s: %w", sessionID, err)
 	}
 	if err := tx.Commit(); err != nil {
-		return "", "", 0, fmt.Errorf("commit canonical transcript for session %s: %w", sessionID, err)
+		return "", "", SummaryRead{}, fmt.Errorf("commit canonical transcript for session %s: %w", sessionID, err)
 	}
-	return canonical, labeled, generation, nil
+	return canonical, labeled, read, nil
 }
 
 // GetCanonicalTranscriptWithGeneration reads the canonical transcript and the
@@ -2797,15 +2853,23 @@ func lastRawWrite(audioDir, sessionID string) (time.Time, bool) {
 	return info.ModTime().UTC(), true
 }
 
+// owedEmptySummary is the SQL condition of a completed summary with no text
+// that no summarizer made of the session's current transcript: one completed
+// while summaries were off, or one made of text a refinement has replaced
+// since the summarizer read it (summarized_revision, the revision read with
+// the text). A summarizer's empty summary of the current text, too short to
+// summarize, is that text's summary.
+const owedEmptySummary = `summary_status = 'completed' AND (summary IS NULL OR summary = '') AND summarized_revision != refined_revision`
+
 // backfillable is the SQL condition of a session whose summary a backfill
 // makes: an ended session whose summary is pending, failed, or completed
-// with no text. A running summary is being made now, by this run of the
-// app (one the last run left running is pending again from the start,
-// RecoverInterruptedSummaries), so a backfill leaves it to that run. A test
-// session is never summarized (CreateTestSession).
+// with no text that is still owed (owedEmptySummary). A running summary is
+// being made now, by this run of the app (one the last run left running is
+// pending again from the start, RecoverInterruptedSummaries), so a backfill
+// leaves it to that run. A test session is never summarized
+// (CreateTestSession).
 const backfillable = `status = 'ended' AND test_session = 0
-	AND (summary_status IN ('failed', 'pending')
-	     OR (summary_status = 'completed' AND (summary IS NULL OR summary = '')))`
+	AND (summary_status IN ('failed', 'pending') OR (` + owedEmptySummary + `))`
 
 // GetSessionsForBackfill returns the sessions whose summary a backfill
 // makes (backfillable), oldest first: the start's backlog, and POST

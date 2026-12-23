@@ -26,11 +26,11 @@ func TestR7CanonicalizeKeepsTheDeleteOutUntilItWrites(t *testing.T) {
 	}
 	canonicalizedResult := make(chan canonicalized, 1)
 	go func() {
-		transcript, _, generation, err := store.canonicalize("s", false, func() {
+		transcript, _, at, err := store.canonicalize("s", false, func() {
 			close(read)
 			<-allowWrite
 		})
-		canonicalizedResult <- canonicalized{transcript: transcript, generation: generation, err: err}
+		canonicalizedResult <- canonicalized{transcript: transcript, generation: at.Generation, err: err}
 	}()
 	<-read
 

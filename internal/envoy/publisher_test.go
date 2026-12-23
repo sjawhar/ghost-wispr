@@ -664,6 +664,51 @@ func TestAFailedSummaryIsSentAgainLater(t *testing.T) {
 	}
 }
 
+// TestASummaryVersionEnvoyHasIsNotSentAgain fails if a publish of a summary
+// whose version Envoy already took sends its summary_ready again, or if a new
+// summary of the session, at its new version, is not sent.
+func TestASummaryVersionEnvoyHasIsNotSentAgain(t *testing.T) {
+	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "ghost-wispr.db"))
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+	startedAt := time.Date(2026, 11, 11, 7, 20, 0, 0, time.UTC)
+	if err := store.CreateSession("session-1", startedAt); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if err := store.EndSession("session-1", startedAt.Add(time.Minute), "", ""); err != nil {
+		t.Fatalf("EndSession: %v", err)
+	}
+	if err := store.UpdateSummaryAtGeneration("session-1", "Title", "Summary", storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
+		t.Fatalf("UpdateSummaryAtGeneration: %v", err)
+	}
+	listener := newHubListener(t)
+	publisher := testPublisher(t, listener, store)
+	for range 2 {
+		if err := publisher.PublishSummaryReady(context.Background(), "session-1"); err != nil {
+			t.Fatalf("PublishSummaryReady: %v", err)
+		}
+	}
+	if got := listener.requests(); len(got) != 1 {
+		t.Fatalf("summary_ready publishes of one unchanged summary = %d, want 1", len(got))
+	}
+
+	if _, err := store.StartSummary("session-1"); err != nil {
+		t.Fatalf("StartSummary: %v", err)
+	}
+	if err := store.UpdateSummaryAtGeneration("session-1", "Title", "A newer summary.", storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
+		t.Fatalf("store a newer summary: %v", err)
+	}
+	if err := publisher.PublishSummaryReady(context.Background(), "session-1"); err != nil {
+		t.Fatalf("PublishSummaryReady of the newer summary: %v", err)
+	}
+	got := listener.requests()
+	if len(got) != 2 || payloadOf(t, got[0])["version"] == payloadOf(t, got[1])["version"] {
+		t.Fatalf("summary_ready publishes after a newer summary = %d; want 2, each at its own version", len(got))
+	}
+}
+
 // TestEmptySummaryIsNotPublished fails if the summary-ready path, which the
 // startup sweep also uses, sends Envoy a completed summary with no text (the
 // one a session gets when no summarizer is configured), or if the sweep then
