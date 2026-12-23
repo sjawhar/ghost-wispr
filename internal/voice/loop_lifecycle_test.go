@@ -454,7 +454,7 @@ func TestSaidFragmentsMakeOneRowPerSpeech(t *testing.T) {
 			if len(rows) != 2 {
 				t.Fatalf("two speeches made %d said rows, want 2", len(rows))
 			}
-			if rows[0].Text != "It is in review. It ships Friday." || rows[0].Exchange != 1 || rows[0].SessionID != "sess-1" {
+			if rows[0].Text != "  It is in review. It ships Friday.  " || rows[0].Exchange != 1 || rows[0].SessionID != "sess-1" {
 				t.Fatalf("joined row = %+v", rows[0])
 			}
 			if rows[1].Text != "Anything else?" {

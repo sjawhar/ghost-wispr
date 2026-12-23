@@ -1483,9 +1483,10 @@ func (l *Loop) flushSaidLocked(ex *loopExchange) {
 	// GPT-Live splits words across fragments, a run can end or begin inside a
 	// word, and only the spaces tell storage.HeldResults whether the next row
 	// continues one. A run of spaces alone writes no row: its spaces begin the
-	// next run of the same speech, whose row is written again when they come.
+	// next run of the same speech, whose row is written again when its text
+	// with them is not the text it last carried.
 	var space strings.Builder
-	spaceSpeech, spaceDirty := uint64(0), false
+	spaceSpeech := uint64(0)
 	for _, said := range ex.said {
 		var joined strings.Builder
 		for _, f := range said.fragments {
@@ -1493,22 +1494,18 @@ func (l *Loop) flushSaidLocked(ex *loopExchange) {
 		}
 		text := joined.String()
 		if strings.TrimSpace(text) == "" {
-			if space.Len() > 0 && spaceSpeech != said.speech {
+			if spaceSpeech != said.speech {
 				space.Reset()
-				spaceDirty = false
 			}
 			space.WriteString(text)
-			spaceSpeech, spaceDirty = said.speech, spaceDirty || said.dirty
-			said.dirty = false
+			spaceSpeech = said.speech
 			continue
 		}
-		if space.Len() > 0 && spaceSpeech == said.speech {
+		if spaceSpeech == said.speech {
 			text = space.String() + text
-			said.dirty = said.dirty || spaceDirty
 		}
 		space.Reset()
-		spaceDirty = false
-		if !said.dirty {
+		if !said.dirty && text == said.publishedText {
 			continue
 		}
 		said.dirty = false

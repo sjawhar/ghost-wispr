@@ -67,8 +67,8 @@ func TestDeliverySplitsWrittenPendingRowIntoRuns(t *testing.T) {
 			said = append(said, item)
 		}
 	}
-	if len(said) != 3 || said[0].Text != "First" || said[0].Status != "" ||
-		said[1].Text != "second" || said[1].Status != "delivery_held" || !said[1].Held ||
+	if len(said) != 3 || said[0].Text != "First " || said[0].Status != "" ||
+		said[1].Text != "second " || said[1].Status != "delivery_held" || !said[1].Held ||
 		said[2].Text != "third." || said[2].Status != "delivery_unknown" {
 		t.Fatalf("delivery runs = %+v", said)
 	}

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/storage"
@@ -199,7 +200,10 @@ func voiceExchanges(items []storage.VoiceItem) []*voiceExchangeView {
 			exchange.Heard = append(exchange.Heard, voiceWordsView{ID: item.ID, At: item.At, Text: item.Text, Held: item.Held})
 		case "said":
 			exchange := of(item)
-			words := voiceWordsView{ID: item.ID, At: item.At, Text: item.Text, Held: item.Held}
+			// A said row keeps the spaces GPT-Live sent around its words, for
+			// storage.HeldResults to join rows; the page, which shows text as
+			// said (white-space: pre-wrap), shows the words.
+			words := voiceWordsView{ID: item.ID, At: item.At, Text: strings.TrimSpace(item.Text), Held: item.Held}
 			switch item.Status {
 			case "":
 				exchange.Said = append(exchange.Said, words)
