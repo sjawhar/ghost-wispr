@@ -261,6 +261,15 @@ func oldTaskMessage(id, state, answer, holder string, asked time.Time) VoiceItem
 	return message
 }
 
+// MovedQuestion reports whether v is a question the Concierge asked, moved
+// into the record from its ledger (voice_tasks): a message with no act, since
+// tools.Set gives an act to each message the voice sends. A moved question
+// keeps the Concierge's first answer only (AnswerVoiceTask at 09a3c9ae): the
+// Concierge could store an answer and stop before Envoy had its done, and
+// Envoy then delivers that answer again, under an event ID the moved reply
+// does not hold.
+func (v *VoiceItem) MovedQuestion() bool { return v.Kind == "message" && v.Act == "" }
+
 // localTaskID reports whether id is of the form of the local id the Concierge
 // gave a ledger row before it sent its question: uuid.NewString()'s, 36
 // characters with hyphens. Envoy's event ids are 32 hex digits.

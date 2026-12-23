@@ -35,9 +35,6 @@ func newOpenAI(p *providers.Provider, model, voice string, o *options) *OpenAI {
 	return &OpenAI{httpEngine: e, endpoint: e.host + "/audio/speech", model: model, voice: cmp.Or(voice, openAIDefaultVoice)}
 }
 
-// Name names the engine.
-func (*OpenAI) Name() string { return "openai" }
-
 // Voice is the voice the engine speaks in.
 func (e *OpenAI) Voice() string { return e.voice }
 

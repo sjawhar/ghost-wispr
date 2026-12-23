@@ -3405,7 +3405,7 @@ round_until=()
 # last word. A 7 s round reads the answer to the follow-up and its last word, within the event
 # timeout; an 11 s round listens follow_up_listen_ms after the follow-up ends. Each then waits for the
 # exchange to end, at most follow_up_listen_ms after the later of the voice's last word and the
-# follow-up's end: a follow-up the exchange hears moves its end, answered or not (internal/voice/loop.go,
+# follow-up's end: a follow-up the exchange hears moves its end, answered or not (internal/voice/supervisor.go,
 # OnTranscript: room speech re-arms the quiet).
 follow_up_rounds() {
   local engine=$1 r gap listen_until last_low last_high rc
@@ -3493,7 +3493,7 @@ never_spoke() {
 #   [window_min_ms, window_max_ms], and the first-audio lead, the exchange's first_audio less the
 #   voice's first sound, within [lead_min_ms, lead_max_ms]; elsewhere both are numbers alone. In a 7 s round
 #   whose follow-up was not certainly answered, or brought a voice_wake, the end is a number alone: the
-#   follow-up's words, heard, move it (internal/voice/loop.go, OnTranscript), from a time the step
+#   follow-up's words, heard, move it (internal/voice/supervisor.go, OnTranscript), from a time the step
 #   cannot read, and a missing or late end there is no window fault.
 round_json=
 follow_up_round() {

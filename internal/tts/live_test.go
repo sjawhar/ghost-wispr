@@ -73,7 +73,7 @@ func (c *streamConns) describe() string {
 // of its own, so its first request pays the token and the dial as the first
 // speech after a long quiet does, and the pool is traced (nil for Aura).
 // It skips the test when no engine is named.
-func liveEngine(t *testing.T, logCredentials bool) (Engine, *streamConns) {
+func liveEngine(t *testing.T, logCredentials bool) (Voiced, *streamConns) {
 	t.Helper()
 	model, voice := os.Getenv("GHOST_WISPR_LIVE_TTS_MODEL"), os.Getenv("GHOST_WISPR_LIVE_TTS_VOICE")
 	switch name := os.Getenv("GHOST_WISPR_LIVE_TTS"); name {
@@ -187,9 +187,9 @@ func TestLiveTimeToFirstAudio(t *testing.T) {
 	for i, text := range liveSentences {
 		wait := streamFirstAudio(t, engine, text)
 		waits = append(waits, wait)
-		t.Logf("%s: Stream %2d: first audio after %v (%q)", engine.Name(), i+1, wait.Round(time.Millisecond), text)
+		t.Logf("%s: Stream %2d: first audio after %v (%q)", engine.Model(), i+1, wait.Round(time.Millisecond), text)
 	}
-	logMedian(t, engine.Name(), "time to first audio", waits)
+	logMedian(t, engine.Model(), "time to first audio", waits)
 }
 
 // TestLiveFirstStreamTimeToFirstAudio measures, against the real service,
@@ -203,7 +203,7 @@ func TestLiveFirstStreamTimeToFirstAudio(t *testing.T) {
 		wait := streamFirstAudio(t, engine, text)
 		waits = append(waits, wait)
 		t.Logf("%s: engine %2d: first audio %v after its first Stream, which went out on %s (%q)",
-			engine.Name(), i+1, wait.Round(time.Millisecond), conns.describe(), text)
+			engine.Model(), i+1, wait.Round(time.Millisecond), conns.describe(), text)
 	}
 	logMedian(t, "first Stream", "time to first audio", waits)
 }

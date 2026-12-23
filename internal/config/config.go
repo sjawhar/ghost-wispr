@@ -511,11 +511,17 @@ func loadConfig(path string, envFile map[string]string) (l loaded, err error) {
 			return loaded{cfg: defaults()}, fmt.Errorf("read config file: %w", err)
 		}
 	}
-	var moved []string
-	releaseData, moved = moveFileSettings(releaseData, path)
+	// The file is decoded as written first, so that an error names its own
+	// line, and again only when a moved setting changed it.
 	release, err := releaseConfig(releaseData, releaseFound)
 	if err != nil {
 		return loaded{cfg: release}, err
+	}
+	var moved []string
+	if releaseData, moved = moveFileSettings(releaseData, path); len(moved) > 0 {
+		if release, err = releaseConfig(releaseData, releaseFound); err != nil {
+			return loaded{cfg: release}, err
+		}
 	}
 	// The effective release config: the release file over the defaults, as a
 	// config file. The local settings file merges over it key by key. It

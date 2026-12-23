@@ -86,9 +86,6 @@ func (a *Aura) Voice() string { return a.voice }
 // voice is a model.
 func (a *Aura) Model() string { return a.voice }
 
-// Name names the engine.
-func (*Aura) Name() string { return "aura" }
-
 // Format is PCM16 mono at 24 kHz, as every socket asks for.
 func (*Aura) Format() audio.AudioFormat {
 	return audio.AudioFormat{SampleRate: auraRate, Channels: 1, Encoding: audio.EncodingPCM16}

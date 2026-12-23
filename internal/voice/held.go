@@ -76,14 +76,9 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 			}
 			return l.notice(ctx, message, "Nobody in the room heard this message. Its meeting was deleted or the original message is unknown; do not quote a deleted meeting.")
 		}
-		// Each message the voice sends has an act (tools.Set). A message
-		// with none is a question the Concierge asked, moved into the record
-		// from its ledger (voice_tasks), and it keeps the Concierge's first
-		// answer only (AnswerVoiceTask at 09a3c9ae): the Concierge could
-		// store an answer and stop before Envoy had its done, and Envoy then
-		// delivers that answer again, under an event ID the moved reply does
-		// not hold. A message the voice sent takes each reply by event ID.
-		if original.Act == "" {
+		// A moved question keeps its first answer; a message the voice sent
+		// takes each reply by event ID.
+		if original.MovedQuestion() {
 			answered, err := hasReply(rec, &original)
 			if err != nil {
 				return fmt.Errorf("voice: find the replies to a moved question: %w", err)

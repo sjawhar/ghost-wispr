@@ -13,8 +13,6 @@ import (
 
 // Engine synthesises speech as a stream.
 type Engine interface {
-	// Name names the engine in errors.
-	Name() string
 	// Format is the audio Stream emits: PCM16 mono at the engine's rate.
 	Format() audio.AudioFormat
 	// Stream synthesises text and calls emit with each PCM chunk as it

@@ -34,9 +34,6 @@ func newGoogleTTS(p *providers.Provider, model, voice string, o *options) *Googl
 	return &GoogleTTS{httpEngine: e, endpoint: e.host + "/v1/text:synthesize", voice: cmp.Or(voice, model)}
 }
 
-// Name names the engine.
-func (*GoogleTTS) Name() string { return "google-tts" }
-
 // Voice is the voice the engine speaks in.
 func (e *GoogleTTS) Voice() string { return e.voice }
 

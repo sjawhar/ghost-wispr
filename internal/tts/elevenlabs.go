@@ -35,9 +35,6 @@ func newElevenLabs(p *providers.Provider, model, voice string, o *options) *Elev
 	return e
 }
 
-// Name names the engine.
-func (*ElevenLabs) Name() string { return "elevenlabs" }
-
 // Voice is the voice id the engine speaks in.
 func (e *ElevenLabs) Voice() string { return e.voice }
 

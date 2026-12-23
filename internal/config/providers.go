@@ -442,11 +442,12 @@ func validateProviders(providers map[string]Provider) []string {
 
 // removedSettings are the settings this build removed, by their path in
 // ghost-wispr.yaml, each with what replaced it: the per-vendor settings that
-// providers replaced, the Concierge's, and those of the Envoy paths Ghost
-// Wispr no longer has (NATS, then the webhook). A start that finds one says
-// so: the role it set would otherwise be quietly off, and a unit set up for
-// NATS or the webhook would send nothing and say nothing. A PATCH /api/config
-// that sends one is refused with the same warning.
+// providers replaced, the Concierge's model, and those of the Envoy paths
+// Ghost Wispr no longer has (NATS, then the webhook). A start that finds one
+// says so: the role it set would otherwise be quietly off, and a unit set up
+// for NATS or the webhook would send nothing and say nothing. A PATCH
+// /api/config that sends one, or a moved setting (movedSettings), is refused
+// with the same warning.
 var removedSettings = []struct{ path, instead string }{
 	{"genai_backend", "name a provider with api: vertex (and its project and location) or api: gemini"},
 	{"gcp_project", "set it as a Vertex AI provider's project"},
@@ -466,8 +467,6 @@ var removedSettings = []struct{ path, instead string }{
 	{"voice.gptlive.openai_identity_provider_id", "set it in the auth of the provider voice.gptlive.model names, with kind openai_wif"},
 	{"voice.gptlive.openai_service_account_id", "set it in the auth of the provider voice.gptlive.model names, with kind openai_wif"},
 	{"concierge.model", "the voices word their own answers, so nothing replaces it"},
-	{"concierge.dispatch_url", "set voice.dispatch_url"},
-	{"concierge.envoy_url", "set voice.envoy_url"},
 	{"nats_url", "use envoy_hub_url instead"},
 	{"envoy_topic", "use envoy_hub_url instead"},
 	{"envoy_webhook_url", "use envoy_hub_url instead"},
@@ -597,10 +596,16 @@ func removedSettingWarnings(data []byte) []string {
 
 // RemovedSettingWarnings is the start's warning for each removed setting
 // values sets, values being a config file, or the body of PATCH /api/config,
-// decoded: each names the setting and what replaced it.
+// decoded: each names the setting and what replaced it. A moved setting is
+// one too here: a start reads it from a file under its new name before this
+// runs (moveSettings), and a PATCH must send the new name.
 func RemovedSettingWarnings(values map[string]any) []string {
 	var warnings []string
-	for _, s := range removedSettings {
+	removed := slices.Clone(removedSettings)
+	for _, m := range movedSettings {
+		removed = append(removed, struct{ path, instead string }{m.from, "set " + m.to})
+	}
+	for _, s := range removed {
 		if hasPath(values, strings.Split(s.path, ".")) {
 			warnings = append(warnings, s.path+" has been removed — "+s.instead+` (README, "Model providers").`)
 		}

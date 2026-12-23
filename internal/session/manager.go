@@ -1295,7 +1295,7 @@ func (m *Manager) SetRefinementWarningHook(hook func(sessionID, warning string))
 
 // SetSessionEndedHook sets what runs, in its own goroutine and as work
 // StopBackground waits for (Go), each time a session ends, kept or discarded:
-// the meeting voice cancels the questions the ended meeting still waits on.
+// the meeting voice drops the ended meeting's held results.
 func (m *Manager) SetSessionEndedHook(hook func(sessionID string)) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

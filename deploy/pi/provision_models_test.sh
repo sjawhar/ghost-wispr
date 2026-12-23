@@ -116,8 +116,9 @@ config_paths() {
 }
 
 # The removed settings (internal/config, removedSettings): the per-vendor settings that providers
-# replaced, whose role a start that finds one turns off, the Concierge's, which moved to voice, and
-# those of the Envoy paths Ghost Wispr no longer has (NATS, then the webhook). Each one warns.
+# replaced, whose role a start that finds one turns off, the Concierge's (its two URLs moved to
+# voice, its model is gone), and those of the Envoy paths Ghost Wispr no longer has (NATS, then the
+# webhook). Each one warns.
 readonly removed_settings=(genai_backend gcp_project gcp_location embedding_model deepgram_model
   tts_provider tts_model tts_voice tts_max_length summarization.base_url batch_transcription.provider
   voice.tts_engine voice.tts_model voice.tts_voice voice.tts_location

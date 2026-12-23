@@ -53,7 +53,8 @@ func sortedWith(prefix string, names []string) []string {
 }
 
 // TestTheDeployScriptsListTheRemovedSettings fails if a deploy script's copy
-// of the removed settings (removedSettings) or of their variables
+// of the removed settings (removedSettings, and the old names of
+// movedSettings, which a template must not set either) or of their variables
 // (removedEnvironment) lacks one, or holds one the config no longer warns
 // about. The scripts refuse a template that still sets a removed setting
 // (accept-slice2.sh, provision_models_test.sh), and the nightly update drops
@@ -66,6 +67,9 @@ func TestTheDeployScriptsListTheRemovedSettings(t *testing.T) {
 	var paths, names []string
 	for _, s := range removedSettings {
 		paths = append(paths, s.path)
+	}
+	for _, m := range movedSettings {
+		paths = append(paths, m.from)
 	}
 	for _, e := range removedEnvironment {
 		names = append(names, e.name)

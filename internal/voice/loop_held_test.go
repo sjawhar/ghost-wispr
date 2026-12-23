@@ -137,7 +137,7 @@ func TestAReplyGoesInAsThinkingWithTheSoundAndLED2(t *testing.T) {
 	runParallel(t)
 	r, rec, light := heldRig(t)
 	c := r.wake("check the bridge")
-	id, _, _ := rec.AddVoiceItem(storage.VoiceItem{SessionID: "sess-1", Kind: "message", EventID: "ask-1", Exchange: 1, At: loopBase})
+	id, _, _ := rec.AddVoiceItem(storage.VoiceItem{SessionID: "sess-1", Kind: "message", Act: "a1", EventID: "ask-1", Exchange: 1, At: loopBase})
 	m := message()
 	m.InReplyTo = "ask-1"
 	if err := r.l.Deliver(context.Background(), m); err != nil {
@@ -247,7 +247,7 @@ func TestOldSessionEndDoesNotExtinguishNewSessionResult(t *testing.T) {
 func TestAReplyAfterTheSessionEndedIsNotHeld(t *testing.T) {
 	runParallel(t)
 	r, rec, _ := heldRig(t)
-	id, _, _ := rec.AddVoiceItem(storage.VoiceItem{SessionID: "sess-1", Kind: "message", EventID: "ask-1", Exchange: 2, At: loopBase})
+	id, _, _ := rec.AddVoiceItem(storage.VoiceItem{SessionID: "sess-1", Kind: "message", Act: "a1", EventID: "ask-1", Exchange: 2, At: loopBase})
 	r.endSession()
 	m := message()
 	m.InReplyTo = "ask-1"
@@ -326,7 +326,7 @@ func TestARowCommittedBetweenTheTwoReadsIsNotLost(t *testing.T) {
 	r.l.cfg.Tools = &sendingTools{fakeLoopTools: r.tools, sending: true}
 	rec.beforeLookup = func() {
 		rec.beforeLookup = nil
-		_, _, _ = rec.AddVoiceItem(storage.VoiceItem{SessionID: "sess-1", Kind: "message", EventID: "ask-1", At: loopBase})
+		_, _, _ = rec.AddVoiceItem(storage.VoiceItem{SessionID: "sess-1", Kind: "message", Act: "a1", EventID: "ask-1", At: loopBase})
 	}
 	m := message()
 	m.InReplyTo = "ask-1"

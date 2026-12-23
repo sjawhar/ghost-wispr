@@ -62,9 +62,6 @@ func newGeminiAPI(p *providers.Provider, model, voice string, o *options) *Gemin
 	return g
 }
 
-// Name names the engine.
-func (*Gemini) Name() string { return "gemini" }
-
 // Voice is the voice the engine speaks in.
 func (g *Gemini) Voice() string { return g.voice }
 

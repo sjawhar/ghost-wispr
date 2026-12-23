@@ -144,6 +144,12 @@ func TestTheConciergesURLsAreReadAsTheVoices(t *testing.T) {
 			dispatch: "https://dispatch.local.test", envoy: "http://envoy.local.test:9020",
 			warnings: []string{moved, movedEnvoy, "ghost-wispr.local.yaml"},
 		},
+		"local settings with no voice section": {
+			file:     template,
+			local:    "concierge:\n  dispatch_url: https://dispatch.local.test\n",
+			dispatch: "https://dispatch.local.test", envoy: "http://envoy.template.test:9020",
+			warnings: []string{moved, "ghost-wispr.local.yaml"},
+		},
 		"a config file from before the move": {
 			file:     "speaker_enabled: true\nvoice:\n  enabled: true\nconcierge:\n  model: vertex/gemini-example\n  dispatch_url: https://dispatch.old.test\n  envoy_url: http://envoy.old.test:9020\n",
 			dispatch: "https://dispatch.old.test", envoy: "http://envoy.old.test:9020",
@@ -207,6 +213,18 @@ func TestTheConciergesURLsAreReadAsTheVoices(t *testing.T) {
 			}
 			check("after a settings save and a restart", restarted, warnings)
 		})
+	}
+}
+
+// TestAReleaseFileWithAMovedSettingReportsItsOwnLines fails if a config file
+// that names a moved setting and holds a value that does not fit its setting
+// is refused with a line of anything but the file as written: reading a moved
+// setting under its new name must not move the error's line.
+func TestAReleaseFileWithAMovedSettingReportsItsOwnLines(t *testing.T) {
+	clearVoiceEnv(t)
+	_, _, err := Load(writeConfig(t, "# the unit's settings\nmin_session_segments: abc\nconcierge:\n  dispatch_url: https://dispatch.example.test\n"))
+	if err == nil || !strings.Contains(err.Error(), "line 2") {
+		t.Fatalf("Load = %v, want the error at line 2, where the file holds the bad value", err)
 	}
 }
 
@@ -374,19 +392,22 @@ func TestVoiceConfigWarnings(t *testing.T) {
 // the config file, the local settings a settings save wrote, or the
 // environment names it, also after a settings save and a restart: a unit
 // whose config still names tts keeps its voice on or off, and speaks with
-// GPT-Live. gptlive and dgagent, the controls, warn nothing.
+// GPT-Live. A settings save writes gptlive over the local settings' tts, so
+// that warning ends there; the config file and the environment are no save's
+// to change. gptlive and dgagent, the controls, warn nothing.
 func TestTheRemovedVoiceAWarnsAndSpeaksWithGPTLive(t *testing.T) {
 	const removed = "voice.engine tts has been removed — the voice speaks with gptlive; set voice.engine to gptlive or dgagent"
 	for name, tc := range map[string]struct {
 		file, local, env string
 		off              bool // the file turns the voice off
 		want             string
-		warns            bool
+		warns, warnsOn   bool // at the start; after a save and a restart
 	}{
-		"the file":                {file: "tts", want: VoiceEngineGPTLive, warns: true},
-		"the file, the voice off": {file: "tts", off: true, want: VoiceEngineGPTLive, warns: true},
+		"the file":                {file: "tts", want: VoiceEngineGPTLive, warns: true, warnsOn: true},
+		"the file, the voice off": {file: "tts", off: true, want: VoiceEngineGPTLive, warns: true, warnsOn: true},
 		"the local file":          {file: "dgagent", local: "tts", want: VoiceEngineGPTLive, warns: true},
-		"the environment":         {file: "dgagent", env: "tts", want: VoiceEngineGPTLive, warns: true},
+		"the local file, TTS":     {file: "dgagent", local: " TTS ", want: VoiceEngineGPTLive, warns: true},
+		"the environment":         {file: "dgagent", env: "tts", want: VoiceEngineGPTLive, warns: true, warnsOn: true},
 		"control: gptlive":        {file: "gptlive", want: VoiceEngineGPTLive},
 		"control: dgagent":        {file: "dgagent", want: VoiceEngineDGAgent},
 	} {
@@ -394,27 +415,27 @@ func TestTheRemovedVoiceAWarnsAndSpeaksWithGPTLive(t *testing.T) {
 			clearVoiceEnv(t)
 			path := writeConfig(t, fmt.Sprintf("speaker_enabled: true\nvoice:\n  enabled: %v\n  engine: %s\n", !tc.off, tc.file))
 			if tc.local != "" {
-				if err := os.WriteFile(LocalSettingsPath(path), []byte("voice:\n  engine: "+tc.local+"\n"), 0o600); err != nil {
+				if err := os.WriteFile(LocalSettingsPath(path), []byte("voice:\n  engine: \""+tc.local+"\"\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}
 			if tc.env != "" {
 				t.Setenv(EnvPrefix+"VOICE_ENGINE", tc.env)
 			}
-			check := func(when string, store *Store, warnings []string) {
+			check := func(when string, store *Store, warnings []string, warns bool) {
 				t.Helper()
 				if v := store.Get().Voice; v.Engine != tc.want || v.Enabled != !tc.off {
 					t.Errorf("%s: voice.engine %q, voice.enabled %v; want %q, %v", when, v.Engine, v.Enabled, tc.want, !tc.off)
 				}
-				if got := slices.ContainsFunc(warnings, func(w string) bool { return strings.HasPrefix(w, removed) }); got != tc.warns {
-					t.Errorf("%s: the removed-engine warning = %v, want %v: %q", when, got, tc.warns, warnings)
+				if got := slices.ContainsFunc(warnings, func(w string) bool { return strings.HasPrefix(w, removed) }); got != warns {
+					t.Errorf("%s: the removed-engine warning = %v, want %v: %q", when, got, warns, warnings)
 				}
 			}
 			store, warnings, err := NewStore(path)
 			if err != nil {
 				t.Fatal(err)
 			}
-			check("at the start", store, warnings)
+			check("at the start", store, warnings, tc.warns)
 			if err := store.Update(func(c *Config) { c.LogLevel = "debug" }); err != nil {
 				t.Fatal(err)
 			}
@@ -422,7 +443,7 @@ func TestTheRemovedVoiceAWarnsAndSpeaksWithGPTLive(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			check("after a settings save and a restart", restarted, warnings)
+			check("after a settings save and a restart", restarted, warnings, tc.warnsOn)
 		})
 	}
 }

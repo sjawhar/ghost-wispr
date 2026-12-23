@@ -1358,7 +1358,7 @@ def react(kind, start, end):
 # the last loud frame; follow-up-early-first-audio logs first_audio as main's build does, 2 s before
 # the answer's sound; follow-up-late-answer answers a follow-up after its exchange ended, though it
 # logged that end; follow-up-no-answer answers no follow-up, though it hears one inside its exchange:
-# the follow-up's words still continue it (internal/voice/loop.go, OnTranscript: room speech moves
+# the follow-up's words still continue it (internal/voice/supervisor.go, OnTranscript: room speech moves
 # lastRoom and re-arms the quiet), so its end moves to 10 s after their transcript, which comes
 # FOLLOW_HEARD_MS after the clip ends; follow-up-wake hears a wake in each follow-up (voice_wake).
 # follow-up-late-first-wake sends the first question's voice_wake and voice_exchange_started as a

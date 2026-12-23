@@ -10,7 +10,7 @@ The name a person says to call the voice, "Wispr" or "Ghost Wispr", read from th
 A few other spellings the speech-to-text service writes for the name count as the name when a call follows them; a person's address such as "Mister" never counts. The voice reads the wake phrase only while the recording light reads red. The name heard in a sentence that does not call the voice ("Whisper networks are a problem.") is no wake phrase.
 
 ### Exchange
-One conversation with the voice: it opens at a wake phrase, and the voice, GPT-Live or Deepgram's Voice Agent, hears the room's audio from the wake word on and takes the turns itself. It ends 10 s after the room's and the voice's last speech, or 4 s after a wake that no word followed; an act the voice is still reading back keeps it open. A pause, a light hold, the Jabra's mute button, shutdown, the voice turned off or the end of the recording session ends it at once.
+One conversation with the voice: it opens at a wake phrase, and the voice, GPT-Live or Deepgram's Voice Agent, hears the room's audio from the wake word on and takes the turns itself. It ends 10 s after the room's and the voice's last speech, or 4 s after a wake that no word followed. A pause, a light hold, the Jabra's mute button, shutdown, the voice turned off or the end of the recording session ends it at once.
 
 A follow-up within those 10 s needs no wake phrase. The voice's speech plays only during an exchange.
 
