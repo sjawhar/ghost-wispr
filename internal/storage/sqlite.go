@@ -2062,10 +2062,15 @@ func (s *SQLiteStore) updateSummary(sessionID, title, summary, status, preset, s
 	if err := tx.QueryRow(`SELECT voices_erased FROM sessions WHERE id = ?`, sessionID).Scan(&voicesErased); err != nil {
 		return fmt.Errorf("read whether session %s's voices are erased: %w", sessionID, err)
 	}
-	if voicesErased {
+	switch {
+	case voicesErased:
 		// The erase 7 days after the meeting took the session's per-voice
 		// data, and a summary that started before it can land after.
 		speakerNames = "{}"
+	case runNamed(current.SpeakerNames):
+		// The speaker map a meeting's notes run wrote holds the names it
+		// proposed from more than this session's words, each with its evidence.
+		speakerNames = current.SpeakerNames
 	}
 	bumpVersion := summaryVersionChanges(&current, title, summary, status, preset, speakerNames, model)
 	args := append([]any{
