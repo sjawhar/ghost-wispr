@@ -143,8 +143,12 @@ voice:
   enabled: true
   engine: tts
   wake_phrases: [Wispr, Ghost Wispr]
-  # The paused listener ("Wispr, start recording" while paused) stays off until its false starts
-  # are measured below 0.5 an hour on 10 h of speech, with both of the measurement's controls fired.
+  # The paused listener ("Wispr, start recording" while paused) stays off until three checks pass on
+  # the office Pi (README "The three states of the microphone"): fewer than 0.5 false starts an hour
+  # on at least 10 h of speech, with both of the measurement's controls fired; a hit rate of at least
+  # 90 % on the start phrase through the Jabra, 5 people each saying it at least 10 times at each of
+  # 1 m, 2 m and 2.3 m; and accept-voice.sh --step states with a person at the Pi, with its control
+  # fired (c-states-pi).
   paused_listener: false
   # Voice B, picked on the settings page: OpenAI's GPT-Live, signed in by OpenAI workload identity,
   # which hands each turn to voice.backend_model (gpt-6-luna by default) through Responses delegation.
