@@ -24,7 +24,7 @@ func (m *Manager) publishSessionStarted(sessionID string) {
 const sessionEndedEvent = "session_ended"
 
 // publishSessionEnded runs the session-ended hook, as work StopBackground
-// waits for (Go): the Concierge's part of it writes the store. A session that
+// waits for (Go): the voice's part of it writes the store. A session that
 // ends after the stop runs no hook. A test session's end (ArmTestSessions)
 // runs the hook, which is the unit's own, and sends Envoy nothing.
 func (m *Manager) publishSessionEnded(sessionID string, test bool) {

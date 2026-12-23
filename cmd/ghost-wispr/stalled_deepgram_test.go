@@ -324,7 +324,9 @@ func TestStalledDeepgramSocketsDoNotPileUp(t *testing.T) {
 // establishedTo counts this host's established TCP connections to the
 // loopback peer at 127.0.0.1:port, from the client side, read from
 // /proc/net/tcp. Only that address counts: a connection of another process
-// on the host to the same port of another address is not the rig's.
+// on the host to the same port of another address is not the rig's. Each
+// socket counts once, by its local address: a read of /proc/net/tcp while
+// other sockets open and close can list one socket's line two or more times.
 func establishedTo(t *testing.T, port int) int {
 	t.Helper()
 	data, err := os.ReadFile("/proc/net/tcp")
@@ -332,15 +334,15 @@ func establishedTo(t *testing.T, port int) int {
 		t.Skipf("no /proc/net/tcp to count sockets: %v", err)
 	}
 	want := fmt.Sprintf("0100007F:%04X", port) // 127.0.0.1, as /proc/net/tcp writes it
-	count := 0
+	sockets := map[string]bool{}
 	for _, line := range strings.Split(string(data), "\n")[1:] {
 		fields := strings.Fields(line)
 		// fields: sl local_address rem_address st ...; 01 is ESTABLISHED.
 		if len(fields) > 3 && fields[2] == want && fields[3] == "01" {
-			count++
+			sockets[fields[1]] = true
 		}
 	}
-	return count
+	return len(sockets)
 }
 
 // TestEstablishedToCountsOnlyTheLoopbackPeer fails if establishedTo counts a

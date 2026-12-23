@@ -618,7 +618,7 @@ refuse_overrides() {
   [[ -n $names ]] || return 0
   ! grep -qx "$PI_LIB_CONFIG_FILE_VARIABLE" <<<"$names" \
     || fail "$where $PI_LIB_CONFIG_FILE_VARIABLE, which would replace the installed config with another file: nothing was changed; $how"
-  fail "$where $(paste -sd ' ' - <<<"$names"), which would override the template's envoy_enabled, envoy_hub_url or concierge.envoy_url: nothing was changed; $how"
+  fail "$where $(paste -sd ' ' - <<<"$names"), which would override the template's envoy_enabled, envoy_hub_url or voice.envoy_url: nothing was changed; $how"
 }
 
 # require_no_manager_override AGAIN fails, before anything changes, while ghost-wispr's user manager

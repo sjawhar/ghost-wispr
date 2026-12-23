@@ -150,7 +150,7 @@ func openVoiceSession(t *testing.T, hub string, nats *nonceNATS, state envoy.Env
 	}
 	opened := make(chan envoySession, 1)
 	stop, err := startEnvoySession(ctx, hub, state, discardLogger, credential,
-		func(context.Context, *envoy.Message) error { return nil }, func(s envoySession) { opened <- s }, func(context.Context) {})
+		func(context.Context, *envoy.Message) error { return nil }, func(s envoySession) { opened <- s })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +182,7 @@ func TestTheVoiceSessionsNATSConnectionPresentsTheUnitsBrokerToken(t *testing.T)
 	nats := newNonceNATS(t)
 	store, _ := storeSessions(t)
 	cfg := &config.Config{EnvoyBrokerURL: broker.URL, GoogleCredentialsFile: google.path}
-	cfg.Concierge.EnvoyURL = hub.URL
+	cfg.Voice.EnvoyURL = hub.URL
 	credential := newEnvoyCredential(cfg, store, discardLogger)
 	if credential == nil {
 		t.Fatal("a unit with a broker URL got no broker credential")
@@ -249,7 +249,7 @@ func TestWithNoBrokerTheVoiceSessionsNATSConnectionPresentsNone(t *testing.T) {
 	nats := newNonceNATS(t)
 	store, _ := storeSessions(t)
 	cfg := &config.Config{}
-	cfg.Concierge.EnvoyURL = hub.URL
+	cfg.Voice.EnvoyURL = hub.URL
 	state, err := envoy.LoadEnvoyState(store)
 	if err != nil {
 		t.Fatal(err)

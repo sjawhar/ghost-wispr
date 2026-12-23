@@ -1,12 +1,10 @@
 import type {
-  JoinedAgent,
   PresetMap,
   SearchResult,
   SessionDetailResponse,
   SessionSummary,
   StatusResponse,
   VoiceExchange,
-  VoiceTask,
 } from './types'
 
 export class RequestError extends Error {
@@ -60,22 +58,10 @@ export function fetchSession(id: string): Promise<SessionDetailResponse> {
   return request<SessionDetailResponse>(`/api/sessions/${encodeURIComponent(id)}`)
 }
 
-// The questions the voice sent agents in the session and in those merged
-// into it, oldest first, with each agent's written answer.
-export function fetchVoiceTasks(id: string): Promise<VoiceTask[]> {
-  return request<VoiceTask[]>(`/api/sessions/${encodeURIComponent(id)}/voice-tasks`)
-}
-
 // The meeting voice's record of the session and of those merged into it,
 // one entry for each exchange, as they happened.
 export function fetchVoiceRecord(id: string): Promise<VoiceExchange[]> {
   return request<VoiceExchange[]>(`/api/sessions/${encodeURIComponent(id)}/voice-record`)
-}
-
-// The agents that joined the meeting of a recording session, in the order
-// they joined; none once the session ended.
-export function fetchJoinedAgents(id: string): Promise<JoinedAgent[]> {
-  return request<JoinedAgent[]>(`/api/sessions/${encodeURIComponent(id)}/joined-agents`)
 }
 
 export function fetchStatus(): Promise<StatusResponse> {

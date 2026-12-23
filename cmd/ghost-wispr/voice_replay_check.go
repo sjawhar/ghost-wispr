@@ -678,7 +678,7 @@ func defaultModels(cfg *config.Config, engines []string) []defaultModel {
 // the header says it: temperature 0, so a request gets the same verdict
 // each run; on an OpenAI API provider none, since the model gateway's
 // reasoning models there refuse any temperature but 1 (HTTP 400, "Only
-// temperature=1 is supported"), as cmd/ear-corpus's judge found.
+// temperature=1 is supported").
 func judgeTemperature(api string) ([]llm.Option, string) {
 	if api == config.APIOpenAI {
 		return nil, "at its provider's default temperature: an OpenAI API provider's reasoning models take none but 1"

@@ -44,7 +44,7 @@ func (s *onceFailingEnvoyState) GetAppState(key string) (string, bool, error) {
 
 func TestEnabledEnvoyRecoversFromStateReadFailure(t *testing.T) {
 	runParallel(t)
-	state := &onceFailingEnvoyState{AppState: conciergeStore(t), failed: make(chan struct{})}
+	state := &onceFailingEnvoyState{AppState: voiceStore(t), failed: make(chan struct{})}
 	opened := make(chan struct{}, 1)
 	open := func(context.Context, *envoy.Listener, *envoy.SessionConfig) (envoySession, error) {
 		opened <- struct{}{}
@@ -69,7 +69,7 @@ func TestEnvoyStateWritesStayOrderedAcrossRestarts(t *testing.T) {
 	runParallel(t)
 	for _, key := range []string{"voice_envoy_session_id", "voice_envoy_resume"} {
 		t.Run(key, func(t *testing.T) {
-			store := conciergeStore(t)
+			store := voiceStore(t)
 			if key == "voice_envoy_resume" {
 				if _, err := envoy.LoadEnvoyState(store); err != nil {
 					t.Fatal(err)

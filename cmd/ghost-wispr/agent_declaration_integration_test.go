@@ -14,7 +14,7 @@ import (
 
 func TestNoDispatchOrEnvoyDeclaresLocalFunctionsAndBackendRefusals(t *testing.T) {
 	runParallel(t)
-	set := voiceFunctions(nil, conciergeStore(t), nil, unitState{}, nil)
+	set := voiceFunctions(nil, voiceStore(t), nil, unitState{}, nil)
 	server := gptlivetest.NewServer(t)
 	v, err := gptlive.New(&gptlive.Config{URL: server.URL(), Model: "gpt-live-1.1", BackendModel: "gpt-5.2", Token: func(context.Context) (string, error) { return "access-token", nil }})
 	if err != nil {

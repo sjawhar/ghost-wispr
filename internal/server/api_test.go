@@ -51,8 +51,6 @@ type apiStoreStub struct {
 	cleared []string
 	// sourceSessionIDs is, by merged session, the sessions merged into it.
 	sourceSessionIDs map[string][]string
-	// voiceTasks is, by session, the questions the voice sent agents.
-	voiceTasks map[string][]storage.VoiceTask
 	// voiceItems is, by session, the voice record; voiceItemsErr, when set,
 	// is every read's error.
 	voiceItems    map[string][]storage.VoiceItem
@@ -86,7 +84,7 @@ func newTestConfigStore(t *testing.T) *config.Store {
 		"DB_PATH", "AUDIO_DIR", "SILENCE_TIMEOUT",
 		"MIC_SAMPLE_RATE", "MIC_SAMPLE_RATES",
 		"SUMMARIZATION_MODEL", "GDRIVE_FOLDER_ID", "GOOGLE_CREDENTIALS_FILE",
-		"TRANSCRIPTION_MODEL", "BATCH_TRANSCRIPTION_MODEL", "EMBEDDING_MODEL", "CONCIERGE_MODEL",
+		"TRANSCRIPTION_MODEL", "BATCH_TRANSCRIPTION_MODEL", "EMBEDDING_MODEL",
 		"TTS_MODEL", "TTS_VOICE", "TTS_MAX_LENGTH", "VOICE_ENABLED", "VOICE_ENGINE", "VOICE_BACKEND_MODEL",
 		"VOICE_GPTLIVE_REASONING_EFFORT", "VOICE_GPTLIVE_SERVICE_TIER",
 		"DEEPGRAM_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "CONFIG",
@@ -254,10 +252,6 @@ func (s *apiStoreStub) MergeSessions(newID string, sourceIDs []string, startedAt
 
 func (s *apiStoreStub) GetSessionsForBackfill() ([]string, error) {
 	return nil, nil
-}
-
-func (s *apiStoreStub) VoiceTasks(sessionID string) ([]storage.VoiceTask, error) {
-	return append([]storage.VoiceTask{}, s.voiceTasks[sessionID]...), nil
 }
 
 func (s *apiStoreStub) VoiceItems(sessionID string) ([]storage.VoiceItem, error) {

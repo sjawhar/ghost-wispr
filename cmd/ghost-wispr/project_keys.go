@@ -15,8 +15,7 @@ import (
 const projectKeysEvery = 24 * time.Hour
 
 // projectKeys holds Dispatch's project keys, read at start-up and each day:
-// keyterms of the live transcript, and the projects whose spoken keys the
-// voice writes as keys (R4).
+// keyterms of the live transcript (R4), which each dial reads.
 type projectKeys struct {
 	mu   sync.RWMutex
 	keys []string
@@ -40,10 +39,10 @@ func (p *projectKeys) set(keys []string) {
 // ends. ghost-wispr measure gptlive-timeline -product reads them so too, for file_issue's
 // description.
 func unitProjectKeys(ctx context.Context, cfg *config.Config, logger *slog.Logger, keys *projectKeys) {
-	if !cfg.SpeakerEnabled || cfg.DispatchToken == "" || cfg.Concierge.DispatchURL == "" {
+	if !cfg.SpeakerEnabled || cfg.DispatchToken == "" || cfg.Voice.DispatchURL == "" {
 		return
 	}
-	client, err := dispatch.NewClient(cfg.Concierge.DispatchURL, cfg.DispatchToken, newDispatchHTTP(logger))
+	client, err := dispatch.NewClient(cfg.Voice.DispatchURL, cfg.DispatchToken, newDispatchHTTP(logger))
 	if err != nil {
 		slog.Warn("Dispatch's project keys", "error", err)
 		return

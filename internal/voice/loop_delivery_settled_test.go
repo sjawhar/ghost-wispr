@@ -94,7 +94,7 @@ func (r *insertFailingRecorder) failUnknown(failures int) {
 	r.unknownFailures, r.unknownCalls = failures, 0
 }
 
-func (r *insertFailingRecorder) SetVoiceDelivery(id int64, text, status string, held bool, exchange int, from, to time.Time) (bool, error) {
+func (r *insertFailingRecorder) SetVoiceDelivery(id int64, text, status string, held bool, exchange int, speech uint64, from, to time.Time) (bool, error) {
 	r.mu.Lock()
 	fail := false
 	if status == storage.VoiceDeliveryUnknown {
@@ -105,7 +105,7 @@ func (r *insertFailingRecorder) SetVoiceDelivery(id int64, text, status string, 
 	if fail {
 		return false, errRowInsert
 	}
-	return r.fakeLoopRecorder.SetVoiceDelivery(id, text, status, held, exchange, from, to)
+	return r.fakeLoopRecorder.SetVoiceDelivery(id, text, status, held, exchange, speech, from, to)
 }
 
 func (r *insertFailingRecorder) unknownTries() int {

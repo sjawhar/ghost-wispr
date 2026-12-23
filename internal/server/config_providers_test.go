@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -380,6 +382,141 @@ func TestPatchConfigRefusesTheRemovedFields(t *testing.T) {
 	}
 }
 
+// TestPatchConfigWarnsOfEachRemovedSetting fails if PATCH /api/config with a
+// setting this build removed (config.RemovedSettingWarnings) is not refused
+// with a 400 that gives the start's warning for it, which names it and what
+// replaced it, if the journal does not get that warning, or if any of the
+// patch is saved. concierge.dispatch_url and concierge.envoy_url moved to
+// voice.dispatch_url and voice.envoy_url: a start reads them from a config
+// file under the new names and warns which file to change, while a PATCH that
+// sends one is refused with a warning that names the new setting. Its
+// control: the warning of voice.engine tts, which a PATCH takes, reaches the
+// same journal.
+func TestPatchConfigWarnsOfEachRemovedSetting(t *testing.T) {
+	var journal bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&journal, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	t.Run("control: voice.engine tts", func(t *testing.T) {
+		cfgStore, _ := newVoiceConfigStore(t)
+		h := newVoiceConfigHandler(t, cfgStore)
+		journal.Reset()
+		if rr := patchConfig(h, `{"voice":{"engine":"tts"}}`); rr.Code != http.StatusOK || !strings.Contains(journal.String(), "voice.engine tts has been removed") {
+			t.Fatalf("PATCH engine tts = %d %s with the journal %q, want 200 and its warning", rr.Code, rr.Body.String(), journal.String())
+		}
+	})
+	for _, tc := range []struct {
+		body string
+		// removed is each removed setting the body sets, with what its
+		// warning says replaced it.
+		removed map[string]string
+		// moved is each moved setting the body sets, with its new name.
+		moved map[string]string
+	}{
+		{body: `{"concierge":{"model":"vertex/gemini-example"}}`, removed: map[string]string{"concierge.model": "nothing replaces it"}},
+		{body: `{"concierge":{"dispatch_url":"https://dispatch.example.test"}}`, moved: map[string]string{"concierge.dispatch_url": "voice.dispatch_url"}},
+		{body: `{"concierge":{"envoy_url":"http://envoy.example.test:9020"}}`, moved: map[string]string{"concierge.envoy_url": "voice.envoy_url"}},
+		{
+			body:    `{"voice":{"enabled":false,"gptlive":{"openai_service_account_id":"sa-example"}},"concierge":{"model":"vertex/gemini-example","envoy_url":"http://envoy.example.test:9020"}}`,
+			removed: map[string]string{"voice.gptlive.openai_service_account_id": "with kind openai_wif", "concierge.model": "nothing replaces it"},
+			moved:   map[string]string{"concierge.envoy_url": "voice.envoy_url"},
+		},
+		{body: `{"nats_url":"nats://broker.example.test:4222"}`, removed: map[string]string{"nats_url": "use envoy_hub_url instead"}},
+		{body: `{"envoy_topic":"notifications.legacy"}`, removed: map[string]string{"envoy_topic": "use envoy_hub_url instead"}},
+		{body: `{"envoy_webhook_url":"https://relay.example.test/webhook/ghostwispr"}`, removed: map[string]string{"envoy_webhook_url": "use envoy_hub_url instead"}},
+		{body: `{"envoy_webhook_secret_name":"projects/p/secrets/s/versions/2"}`, removed: map[string]string{"envoy_webhook_secret_name": "use envoy_hub_url instead"}},
+		{
+			body:    `{"voice":{"enabled":false},"nats_url":"nats://broker.example.test:4222","envoy_webhook_url":"https://relay.example.test/webhook/ghostwispr"}`,
+			removed: map[string]string{"nats_url": "use envoy_hub_url instead", "envoy_webhook_url": "use envoy_hub_url instead"},
+		},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			cfgStore, path := newVoiceConfigStore(t)
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// warnings is the refusal's warning for each setting the body sets.
+			warnings := map[string]string{}
+			for setting, instead := range tc.removed {
+				warnings[setting] = startWarning(t, tc.body, setting, setting+" has been removed")
+				if !strings.Contains(warnings[setting], instead) {
+					t.Fatalf("the start's warning for %s does not say %q: %q", setting, instead, warnings[setting])
+				}
+			}
+			var body map[string]any
+			if err := json.Unmarshal([]byte(tc.body), &body); err != nil {
+				t.Fatal(err)
+			}
+			for setting, to := range tc.moved {
+				startWarning(t, tc.body, setting, setting+" has moved to "+to)
+				for _, w := range config.RemovedSettingWarnings(body) {
+					if strings.HasPrefix(w, setting+" has been removed") {
+						warnings[setting] = w
+					}
+				}
+				if !strings.Contains(warnings[setting], "set "+to) {
+					t.Fatalf("a PATCH's warning for %s does not say to set %s: %q", setting, to, warnings[setting])
+				}
+			}
+			var announced atomic.Int32
+			cfgStore.OnChange(func(config.Config) { announced.Add(1) })
+			h := newVoiceConfigHandler(t, cfgStore)
+
+			journal.Reset()
+			rr := patchConfig(h, tc.body)
+			var refusal map[string]string
+			if err := json.Unmarshal(rr.Body.Bytes(), &refusal); rr.Code != http.StatusBadRequest || err != nil || len(refusal) != 1 {
+				t.Fatalf("PATCH %s = %d %s, want 400 {\"error\": ...}", tc.body, rr.Code, rr.Body.String())
+			}
+			for setting, warning := range warnings {
+				if !strings.Contains(refusal["error"], warning) {
+					t.Errorf("the refusal %q does not give the warning for %s, %q", refusal["error"], setting, warning)
+				}
+				if !strings.Contains(journal.String(), strconv.Quote(warning)) {
+					t.Errorf("the journal %q does not give the warning for %s, %q", journal.String(), setting, warning)
+				}
+			}
+			if v := cfgStore.Get().Voice; !v.Enabled || v.Engine != "dgagent" {
+				t.Errorf("a refused PATCH changed the voice: enabled %v, engine %q; want true, dgagent", v.Enabled, v.Engine)
+			}
+			if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, before) {
+				t.Errorf("a refused PATCH rewrote the config file (%v):\n%s", err, after)
+			}
+			assertNoLocalSettings(t, path)
+			if n := announced.Load(); n != 0 {
+				t.Errorf("a refused PATCH announced %d config changes", n)
+			}
+		})
+	}
+}
+
+// startWarning is the warning, beginning with prefix, that a start gives for
+// setting when its config file holds body. A warning for a moved setting
+// names that file.
+func startWarning(t *testing.T, body, setting, prefix string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "ghost-wispr.yaml")
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, warnings, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range warnings {
+		if strings.HasPrefix(w, prefix) {
+			if strings.Contains(prefix, " has moved to ") && !strings.Contains(w, path) {
+				t.Fatalf("the start's warning for the moved %s does not name the file %s: %q", setting, path, w)
+			}
+			return w
+		}
+	}
+	t.Fatalf("a start whose config file holds %s gives no warning for %s that begins %q: %q", body, setting, prefix, warnings)
+	return ""
+}
+
 // testClock is a clock a test moves.
 type testClock struct {
 	mu  sync.Mutex
@@ -638,12 +775,12 @@ func TestOpenAPISpecDocumentsTheProviders(t *testing.T) {
 			t.Errorf("%v summarization properties %v, want model and presets", schema[:3], got)
 		}
 		description, _ := at("models", "description").(string)
-		for _, key := range []string{"live_transcription", "batch_transcription", "summarization", "embedding", "concierge", "tts", "tts_voice", "gptlive", "dgagent_provider"} {
+		for _, key := range []string{"live_transcription", "batch_transcription", "summarization", "embedding", "tts", "tts_voice", "gptlive", "dgagent_provider"} {
 			if !strings.Contains(description, key) {
 				t.Errorf("%v models description does not name %s: %q", schema[:3], key, description)
 			}
 		}
-		for _, gone := range []string{"genai_backend", "gcp_project", "tts_provider", "batch_transcription_provider"} {
+		for _, gone := range []string{"genai_backend", "gcp_project", "tts_provider", "batch_transcription_provider", "concierge"} {
 			if strings.Contains(description, gone) {
 				t.Errorf("%v models description still names %s", schema[:3], gone)
 			}

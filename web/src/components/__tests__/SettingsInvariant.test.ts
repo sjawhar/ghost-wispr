@@ -206,7 +206,7 @@ class FakeUnit {
       ...unitConfig,
       silence_timeout: this.values.silence,
       tts: { model: 'vertex/gemini-3.8-flash-tts', voice: this.values.voice },
-      voice: { enabled: true, engine: 'tts' },
+      voice: { enabled: true, engine: 'gptlive' },
       summarization: {
         ...unitConfig.summarization,
         presets: {
