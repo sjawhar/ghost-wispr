@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	api "github.com/deepgram/deepgram-go-sdk/v3/pkg/api/listen/v1/websocket/interfaces"
@@ -34,32 +37,145 @@ type replayLoopback interface {
 }
 
 // alsaLoopback is the real loopback: the speaker's ALSA playback on the
-// card's device 1, and the unit's microphone, PortAudio through ALSA's plug
-// layer, on its device 0. release ends PortAudio, once the capture closed.
-type alsaLoopback struct{ portAudio bool }
+// card's device 1, and its capture PCM on device 0, through ALSA alone
+// (loopbackMic).
+type alsaLoopback struct{}
 
-func (*alsaLoopback) Playback(card string) (audio.PlaybackStream, int, error) {
+func (alsaLoopback) Playback(card string) (audio.PlaybackStream, int, error) {
 	return audio.OpenSpeakerStream(fmt.Sprintf("plughw:CARD=%s,DEV=1", card))
 }
 
-func (l *alsaLoopback) Capture(card string, rate, frames int) (micStreamer, error) {
-	if !l.portAudio {
-		if err := audio.UsePlugCapture(card); err != nil {
-			return nil, err
-		}
-		if err := audio.InitializePortAudio(); err != nil {
-			return nil, fmt.Errorf("initialize portaudio: %w", err)
-		}
-		l.portAudio = true
+// Capture opens the capture PCM of card as the unit opens the card mic_device
+// names (audio.CaptureDevice): the loopback's device 0, through ALSA's plug
+// layer, which converts to rate.
+func (alsaLoopback) Capture(card string, rate, frames int) (micStreamer, error) {
+	mic := &loopbackMic{device: audio.CaptureDevice(card), rate: rate, frames: frames, lock: make(chan struct{}, 1)}
+	if err := mic.Open(); err != nil {
+		return nil, err
 	}
-	return audio.NewMic(card, rate, frames)
+	return mic, nil
 }
 
-func (l *alsaLoopback) release() {
-	if l.portAudio {
-		_ = audio.TerminatePortAudio()
-		l.portAudio = false
+// loopbackCloseWait is how long a Close waits for the read under way to
+// return before it leaves the PCM open (audio.ErrMicStillReading), as the
+// unit's microphone waits for its PortAudio call (audio.Mic.Close). A read
+// waits for one ALSA period (audio.ALSACapturePeriod) while the loopback
+// runs.
+const loopbackCloseWait = 2 * time.Second
+
+// errLoopbackClosed is what Stream returns once a Close has ended it, and
+// Start once a Close has closed the PCM.
+var errLoopbackClosed = errors.New("the loopback's capture is closed")
+
+// loopbackMic is the replay's microphone, which the mic loop drives
+// (micStreamer): the loopback's capture PCM, opened through ALSA alone
+// (audio.OpenALSACapture), as the paused listener opens the Jabra's, and
+// streamed in the unit's microphone's buffers of frames samples. It is not
+// the unit's microphone (audio.Mic): PortAudio's initialization, which that
+// needs, opens and closes every sound card's capture PCM, the Jabra's among
+// them, and the Jabra then sends Phone Mute by itself, which the unit running
+// beside the replay reads as a tap of its mute button: a closed unit resumes
+// (INFRA-4592; docs/pi-setup.md, "The test instance must not open the Jabra
+// at all").
+type loopbackMic struct {
+	device       string
+	rate, frames int
+
+	// lock is held through each read of pcm, and while pcm opens or
+	// closes, so a read and a close never run at the same time
+	// (audio.ALSACapture). It is a one-slot channel, so a Close can stop
+	// waiting for it.
+	lock chan struct{}
+	pcm  *audio.ALSACapture
+	// closes counts the Close calls; a Stream ends once it moves.
+	closes atomic.Uint64
+}
+
+// Open closes the PCM, if it is open, and opens it again. ALSA starts the
+// capture at the PCM's first read.
+func (m *loopbackMic) Open() error {
+	if err := m.Close(); err != nil {
+		return err
 	}
+	m.lock <- struct{}{}
+	defer func() { <-m.lock }()
+	pcm, err := audio.OpenALSACapture(m.device, m.rate)
+	if err != nil {
+		return err
+	}
+	m.pcm = pcm
+	return nil
+}
+
+// Reopen is Open: ALSA opens the PCM by its name, so a card plugged in again
+// opens with no device list to read again.
+func (m *loopbackMic) Reopen() error { return m.Open() }
+
+// Start fails once a Close has closed the PCM, as the unit's microphone's
+// does, and starts nothing: ALSA starts the capture at Stream's first read.
+func (m *loopbackMic) Start() error {
+	m.lock <- struct{}{}
+	defer func() { <-m.lock }()
+	if m.pcm == nil {
+		return errLoopbackClosed
+	}
+	return nil
+}
+
+// Close ends a Stream under way, and closes the PCM once the read under way
+// has returned. If that read has not returned within loopbackCloseWait, it
+// closes nothing and returns audio.ErrMicStillReading; a Close once it has
+// returned closes the PCM.
+func (m *loopbackMic) Close() error {
+	m.closes.Add(1)
+	select {
+	case m.lock <- struct{}{}:
+	case <-time.After(loopbackCloseWait):
+		return audio.ErrMicStillReading
+	}
+	defer func() { <-m.lock }()
+	if m.pcm == nil {
+		return nil
+	}
+	err := m.pcm.Close()
+	m.pcm = nil
+	return err
+}
+
+// Stream reads the PCM one ALSA period at a time, and writes each buffer of
+// frames samples, as PCM16-LE, to w, until a read or a write fails, or a
+// Close ends it (errLoopbackClosed).
+func (m *loopbackMic) Stream(w io.Writer) error {
+	closes := m.closes.Load()
+	period := max(1, m.rate*int(audio.ALSACapturePeriod/time.Millisecond)/1000)
+	samples := make([]int16, m.frames)
+	out := make([]byte, 2*m.frames)
+	for {
+		for filled := 0; filled < len(samples); {
+			n, err := m.read(closes, samples[filled:min(filled+period, len(samples))])
+			if err != nil {
+				return err
+			}
+			filled += n
+		}
+		for i, sample := range samples {
+			binary.LittleEndian.PutUint16(out[2*i:], uint16(sample))
+		}
+		if _, err := w.Write(out); err != nil {
+			return err
+		}
+	}
+}
+
+// read reads into pcm under the lock, unless a Close has come since the
+// Stream that reads began (closes).
+func (m *loopbackMic) read(closes uint64, pcm []int16) (int, error) {
+	m.lock <- struct{}{}
+	defer func() { <-m.lock }()
+	if m.closes.Load() != closes || m.pcm == nil {
+		return 0, errLoopbackClosed
+	}
+	return m.pcm.Read(pcm)
 }
 
 // replayCapture is the unit's capture, as a replay runs it on the

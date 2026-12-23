@@ -954,10 +954,13 @@ What the voice hears, and where the room's words go:
   recording in real time into the ALSA loopback's device 1 (`snd-aloop`; `--loopback CARD` names
   its card, `Loopback` by default), and in its own process captures the loopback's device 0
   through the unit's own capture code, live transcription, wake detector, tap and exchange loop,
-  with the voice `--engine` names. A session of the unit's database plays its own recordings: a
-  span a segment delete cut out is silence where it was, a merged session plays each source's
-  recording from that source's start, and a recording the unit no longer keeps is read from Drive
-  into the replay's scratch folder. An export needs its recording, given with `--audio FILE`.
+  with the voice `--engine` names. It opens the loopback's device 0 through ALSA alone, never
+  through PortAudio, whose device scan opens every card's microphone: a scan that opens the Jabra
+  makes the Jabra send Phone Mute, which the unit running beside the replay reads as a tap of its
+  mute button, and a closed unit would resume. A session of the unit's database plays its own
+  recordings: a span a segment delete cut out is silence where it was, a merged session plays each
+  source's recording from that source's start, and a recording the unit no longer keeps is read from
+  Drive into the replay's scratch folder. An export needs its recording, given with `--audio FILE`.
   `--replies FILE` (`{"replies": [...]}`, each with its session, arrival, sender and text)
   delivers the agents' recorded replies to the voice at the times they came, as Envoy delivered
   them, with no `in_reply_to`. The voice's functions read the live Dispatch, Envoy's registry and

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"log"
 	"log/slog"
 	"net"
@@ -8,12 +9,119 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/sjawhar/ghost-wispr/internal/audio"
 )
+
+// TestTheReplaysCaptureOpensNoDeviceButTheLoopbacks fails if the replay's
+// capture of the loopback opens any sound device but the PCM it names.
+// PortAudio's initialization, which the unit's microphone (audio.Mic) needs,
+// opens and closes every sound card's capture PCM, the Jabra's among them;
+// the Jabra then sends Phone Mute by itself, and the unit running beside the
+// replay reads that as a tap of the Jabra's mute button, which resumes a
+// closed unit (INFRA-4592: four replays on 2026-12-22 each left the paused
+// unit capturing). ALSA's null PCM, which is no device, stands for the
+// loopback's card, so a test binary opens it, and every other open, the
+// PortAudio initialization among them, is refused and counted
+// (audio.RealDevicesReached). In the same run the control that the capture
+// is the loopback's microphone: it streams the PCM's silence in the mic
+// loop's buffers, a Close from another goroutine ends a Stream under way with
+// an error (a nil would end the mic loop, as at shutdown), and it opens again.
+func TestTheReplaysCaptureOpensNoDeviceButTheLoopbacks(t *testing.T) {
+	reached := len(audio.RealDevicesReached())
+	const rate, frames = 16000, 4000
+	mic, err := alsaLoopback{}.Capture("null", rate, frames)
+	if err != nil {
+		t.Fatalf("the replay's capture of ALSA's null PCM: %v; want it open, through ALSA alone", err)
+	}
+	t.Cleanup(func() { _ = mic.Close() })
+	if refused := audio.RealDevicesReached()[reached:]; len(refused) > 0 {
+		t.Fatalf("the replay's capture opened %d sound devices beside the PCM it names; the first: %s", len(refused), refused[0])
+	}
+	if err := mic.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	first := &buffersWriter{limit: 3}
+	if err := mic.Stream(first); !errors.Is(err, errEnoughBuffers) {
+		t.Fatalf("Stream = %v, want the writer's refusal of its fourth buffer", err)
+	}
+	for i, size := range first.sizes() {
+		if size != 2*frames {
+			t.Fatalf("buffer %d is %d bytes, want %d: the mic loop's buffers of %d samples", i, size, 2*frames, frames)
+		}
+	}
+
+	running := &buffersWriter{first: make(chan struct{})}
+	streamed := make(chan error, 1)
+	go func() { streamed <- mic.Stream(running) }()
+	select {
+	case <-running.first:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stream wrote no buffer within 5 s")
+	}
+	if err := mic.Close(); err != nil {
+		t.Fatalf("Close during a Stream: %v", err)
+	}
+	select {
+	case err := <-streamed:
+		if err == nil {
+			t.Fatal("a Close ended the Stream under way with nil, which ends the mic loop; want an error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a Close did not end the Stream under way within 5 s")
+	}
+
+	if err := mic.Open(); err != nil {
+		t.Fatalf("Open after a Close: %v", err)
+	}
+	if err := mic.Stream(&buffersWriter{limit: 1}); !errors.Is(err, errEnoughBuffers) {
+		t.Fatalf("Stream after Open = %v, want the writer's refusal of its second buffer", err)
+	}
+	if err := mic.Reopen(); err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	if refused := audio.RealDevicesReached()[reached:]; len(refused) > 0 {
+		t.Fatalf("the replay's capture opened %d sound devices beside the PCM it names; the first: %s", len(refused), refused[0])
+	}
+}
+
+var errEnoughBuffers = errors.New("enough buffers")
+
+// buffersWriter keeps the size of each buffer written to it, closes first
+// (when set) at the first, and refuses each after the first limit (0: none)
+// with errEnoughBuffers.
+type buffersWriter struct {
+	limit int
+	first chan struct{}
+
+	mu      sync.Mutex
+	written []int
+}
+
+func (w *buffersWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.limit > 0 && len(w.written) == w.limit {
+		return 0, errEnoughBuffers
+	}
+	w.written = append(w.written, len(p))
+	if w.first != nil && len(w.written) == 1 {
+		close(w.first)
+	}
+	return len(p), nil
+}
+
+func (w *buffersWriter) sizes() []int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]int(nil), w.written...)
+}
 
 // TestTheLiveTranscriptionLogsThroughTheRedactor fails if a line the
 // replay's live transcription logs goes to the process's logger, past the

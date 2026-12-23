@@ -166,7 +166,7 @@ func runVoiceReplay(ctx context.Context, args []string, configPath string, deps 
 		tail = replayTail
 	}
 	if deps.loopback == nil {
-		deps.loopback = &alsaLoopback{}
+		deps.loopback = alsaLoopback{}
 	}
 	// Nothing printed holds a URL's user information, from the first line: a
 	// config that does not load can quote a URL whole. Once the config has
