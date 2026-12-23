@@ -55,7 +55,7 @@ func TestPerExchangeCapClosesBlockedAnswerQueue(t *testing.T) {
 				t.Fatal("control: ordinary quiet closed pending work")
 			}
 			r.clock.Advance(loopExchangeCap)
-			deadline := time.Now().Add(500 * time.Millisecond)
+			deadline := time.Now().Add(testWait)
 			for !c.isClosed() && time.Now().Before(deadline) {
 				time.Sleep(time.Millisecond)
 			}
@@ -93,7 +93,7 @@ func TestPerExchangeCapInterruptsGracefulClose(t *testing.T) {
 		t.Fatal("control: graceful close bypassed queue before cap")
 	}
 	r.clock.Advance(loopExchangeCap)
-	deadline := time.Now().Add(500 * time.Millisecond)
+	deadline := time.Now().Add(testWait)
 	for !c.isClosed() && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}

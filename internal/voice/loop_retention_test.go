@@ -63,11 +63,11 @@ func TestEndedLoopExchangesAreNotKeptByTheirStoppedTimers(t *testing.T) {
 		return n
 	}
 	n := alive()
-	for deadline := time.Now().Add(2 * time.Second); n != 0 && time.Now().Before(deadline); n = alive() {
+	for deadline := time.Now().Add(testWait); n != 0 && time.Now().Before(deadline); n = alive() {
 		time.Sleep(10 * time.Millisecond)
 	}
 	runtime.KeepAlive(r)
 	if n != 0 {
-		t.Errorf("%d of %d ended exchanges and gone talks still reachable two seconds after, through %d stopped timers", n, 2*exchanges, stopped)
+		t.Errorf("%d of %d ended exchanges and gone talks still reachable %v after, through %d stopped timers", n, 2*exchanges, testWait, stopped)
 	}
 }

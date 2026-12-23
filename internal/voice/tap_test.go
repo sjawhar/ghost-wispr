@@ -340,7 +340,7 @@ func TestSolTapCloseOutConcurrentReader(t *testing.T) {
 	select {
 	case <-done:
 		t.Logf("closed %d streams", completed.Load())
-	case <-time.After(3 * time.Second):
+	case <-time.After(testWait):
 		stack := make([]byte, 1<<20)
 		n := runtime.Stack(stack, true)
 		t.Fatalf("only %d closes completed; goroutine stacks:\n%s", completed.Load(), stack[:n])

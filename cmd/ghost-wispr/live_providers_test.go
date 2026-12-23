@@ -21,6 +21,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/llm"
 	"github.com/sjawhar/ghost-wispr/internal/tts"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
+	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent/dgagenttest"
 )
 
 // liveSentence is what each text-to-speech model speaks, and what batch and
@@ -252,11 +253,14 @@ func TestLiveEveryRoleReachesItsProvider(t *testing.T) {
 	})
 }
 
-// openLiveSession opens v's session on its real provider, which must take
-// it, with a speaker output that plays nothing, and closes it.
+// openLiveSession opens v's session, which its provider must take, with a
+// speaker output that plays nothing, and closes it. Its context's bound only
+// guards a hang: a real provider's Open, Deepgram's or GPT-Live's, keeps its
+// own production bound, and a test server's Deepgram Open has none
+// (dgagenttest.NoOpenBound).
 func openLiveSession(ctx context.Context, t *testing.T, name string, v voice.Voice) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, dgagenttest.Wait)
 	defer cancel()
 	out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return nil, 0, context.Canceled }})
 	defer func() { _ = out.Close() }()

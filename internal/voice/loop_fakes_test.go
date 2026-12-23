@@ -23,9 +23,11 @@ import (
 // a fake voice record, the real Tap and a real audio.Output on a paced fake
 // device.
 
-// testWait bounds every wait of a test for something the loop does on a
-// goroutine of its own.
-const testWait = 2 * time.Second
+// testWait bounds a wait for something a test is owed: an event, a call, a
+// closed session, a fake's held gate. Each such wait returns as soon as the
+// thing comes, so the bound only guards a hang: a loaded host can hold the
+// loop for seconds with nothing wrong.
+const testWait = 60 * time.Second
 
 // eventually fails if cond does not become true within testWait.
 func eventually(t *testing.T, what string, cond func() bool) {

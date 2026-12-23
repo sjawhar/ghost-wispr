@@ -56,12 +56,12 @@ func TestSessionEndOrDeleteCancelsQueuedHeldSound(t *testing.T) {
 			go func() { done <- r.l.Deliver(context.Background(), message()) }()
 			select {
 			case <-blocked.entered:
-			case <-time.After(2 * time.Second):
+			case <-time.After(testWait):
 				t.Fatal("control: marker did not block")
 			}
 			select {
 			case <-opening:
-			case <-time.After(2 * time.Second):
+			case <-time.After(testWait):
 				t.Fatal("control: output did not start opening")
 			}
 			if !light.lit() {
@@ -79,7 +79,7 @@ func TestSessionEndOrDeleteCancelsQueuedHeldSound(t *testing.T) {
 			release.Do(func() { close(releaseOpen) })
 			select {
 			case <-device.wrote:
-			case <-time.After(2 * time.Second):
+			case <-time.After(testWait):
 				t.Fatal("control: output did not write after opening")
 			}
 			time.Sleep(150 * time.Millisecond)

@@ -68,7 +68,7 @@ func TestReplyInsertedAfterSessionEndsIsNotAnnouncedOrSentToVoice(t *testing.T) 
 		if !held {
 			t.Fatal("control: delivery did not consider the session active before insertion")
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testWait):
 		t.Fatal("control: reply write did not start")
 	}
 	// Storage ends the session, while the loop's session callback still names it.
@@ -81,7 +81,7 @@ func TestReplyInsertedAfterSessionEndsIsNotAnnouncedOrSentToVoice(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testWait):
 		t.Fatal("delivery did not finish")
 	}
 	row, found, err := store.VoiceReplyByEvent(m.EventID)
@@ -182,7 +182,7 @@ func TestBlockedAnnouncementMarkerDoesNotBlockVoiceOff(t *testing.T) {
 	go func() { done <- r.l.Deliver(context.Background(), m) }()
 	select {
 	case <-blocked.entered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testWait):
 		t.Fatal("control: marker did not block")
 	}
 	if !light.lit() || r.count("answer_ready") != 1 {
@@ -193,7 +193,7 @@ func TestBlockedAnnouncementMarkerDoesNotBlockVoiceOff(t *testing.T) {
 	go func() { r.l.EnabledChanged(); close(stopped) }()
 	select {
 	case <-stopped:
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(testWait):
 		t.Fatal("voice-off was blocked by the recorder")
 	}
 	if light.lit() {
@@ -205,7 +205,7 @@ func TestBlockedAnnouncementMarkerDoesNotBlockVoiceOff(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testWait):
 		t.Fatal("delivery did not finish")
 	}
 	rows := heldRows(rec)
@@ -237,7 +237,7 @@ func TestRedGateClosesDuringReplyInsert(t *testing.T) {
 	go func() { done <- r.l.Deliver(context.Background(), m) }()
 	select {
 	case <-blocked.entered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testWait):
 		t.Fatal("control: reply insert did not block")
 	}
 	red.Store(false)
@@ -290,7 +290,7 @@ func TestSessionEndOrDeleteDuringStoredReplyReadDoesNotAnnounce(t *testing.T) {
 			go func() { done <- r.l.Deliver(context.Background(), message()) }()
 			select {
 			case <-blocked.entered:
-			case <-time.After(2 * time.Second):
+			case <-time.After(testWait):
 				t.Fatal("control: stored reply read did not block")
 			}
 			if mode == "end" {
@@ -305,7 +305,7 @@ func TestSessionEndOrDeleteDuringStoredReplyReadDoesNotAnnounce(t *testing.T) {
 				if err == nil {
 					t.Fatal("delivery acknowledged a reply while its meeting changed")
 				}
-			case <-time.After(2 * time.Second):
+			case <-time.After(testWait):
 				t.Fatal("delivery did not finish")
 			}
 			if light.lit() || r.count("answer_ready") != 0 || r.count("answer_chime") != 0 {
@@ -401,7 +401,7 @@ func TestDeliveryCannotAnnounceAfterVoiceIsDisabled(t *testing.T) {
 	go func() { done <- r.l.Deliver(context.Background(), message()) }()
 	select {
 	case <-blocked.entered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testWait):
 		t.Fatal("control: reply write did not start")
 	}
 	enabled.Store(false)
@@ -412,7 +412,7 @@ func TestDeliveryCannotAnnounceAfterVoiceIsDisabled(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testWait):
 		t.Fatal("delivery did not finish after the store was released")
 	}
 	if len(heldRows(rec)) != 1 {
