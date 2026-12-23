@@ -592,11 +592,20 @@ func (s *Store) writeLocalSettings(prev *Config, local localSettingsFile) (map[s
 	}
 	// A voice.engine tts the file kept from before voice A went runs as
 	// gptlive, and the page sends no engine it did not change: the save
-	// writes gptlive in its place, so the next start does not warn again.
-	for _, settings := range []map[string]any{saved, s.localSettings} {
-		voice, _ := settings["voice"].(map[string]any)
-		if engine, _ := voice["engine"].(string); strings.ToLower(strings.TrimSpace(engine)) == removedVoiceEngineTTS {
-			voice["engine"] = VoiceEngineGPTLive
+	// carries gptlive in its place, so the next start does not warn again.
+	// It goes in changes, which reach the running settings only once the
+	// whole save has succeeded (applyLocalChanges).
+	savedVoice, _ := saved["voice"].(map[string]any)
+	if engine, _ := savedVoice["engine"].(string); engine != "" {
+		if normalized, removed := NormalizeVoiceEngine(strings.ToLower(strings.TrimSpace(engine))); removed != "" {
+			voice, _ := changes["voice"].(map[string]any)
+			if voice == nil {
+				voice = make(map[string]any)
+				changes["voice"] = voice
+			}
+			if _, set := voice["engine"]; !set {
+				voice["engine"] = normalized
+			}
 		}
 	}
 	applyChanges(nil, saved, changes, s.releaseSettings)
