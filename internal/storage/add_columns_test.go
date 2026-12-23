@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"fmt"
-	"maps"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -130,10 +130,17 @@ func TestAnOpenRunsNoAlterOfAColumnTheTableHas(t *testing.T) {
 	}
 }
 
-// TestAnOldDatabaseGetsTheColumnsANewOneHas fails if opening a database whose
-// sessions table has only the columns the first builds made leaves it with
-// other columns than a new database's, each with its type, constraint and
-// default, or adds them with any ALTER but one for each column it lacks.
+// addColumnStatement matches an ALTER that adds a column, naming the table
+// and the column.
+var addColumnStatement = regexp.MustCompile(`^ALTER TABLE (\w+) ADD COLUMN (\w+)`)
+
+// TestAnOldDatabaseGetsTheColumnsANewOneHas fails if opening a database with
+// the tables the oldest builds made (testdata/oldest-schema.sql) leaves any
+// table with other columns than a new database's, each with its type, NOT
+// NULL and default, or adds them with any ALTER but one for each column a
+// table lacks: a column a CREATE TABLE has and its addColumns call lacks is
+// missing from an old database. Primary keys are not compared: ALTER cannot
+// put a column in a key, and drive_replacements' key gained generation.
 func TestAnOldDatabaseGetsTheColumnsANewOneHas(t *testing.T) {
 	columns := func(t *testing.T, path string) map[string]string {
 		t.Helper()
@@ -142,19 +149,21 @@ func TestAnOldDatabaseGetsTheColumnsANewOneHas(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = db.Close() }()
-		rows, err := db.Query(`SELECT name, type, "notnull", coalesce(dflt_value, 'NULL'), pk FROM pragma_table_info('sessions')`)
+		rows, err := db.Query(`SELECT m.name, c.name, c.type, c."notnull", coalesce(c.dflt_value, 'NULL')
+			FROM sqlite_master AS m JOIN pragma_table_info(m.name) AS c
+			WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' AND m.name NOT LIKE 'sessions_fts%'`)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer func() { _ = rows.Close() }()
 		found := map[string]string{}
 		for rows.Next() {
-			var name, typ, value string
-			var notNull, pk int
-			if err := rows.Scan(&name, &typ, &notNull, &value, &pk); err != nil {
+			var table, name, typ, value string
+			var notNull int
+			if err := rows.Scan(&table, &name, &typ, &notNull, &value); err != nil {
 				t.Fatal(err)
 			}
-			found[name] = fmt.Sprintf("%s notnull=%d default=%s pk=%d", typ, notNull, value, pk)
+			found[table+"."+name] = fmt.Sprintf("%s notnull=%d default=%s", typ, notNull, value)
 		}
 		if err := rows.Err(); err != nil {
 			t.Fatal(err)
@@ -165,20 +174,16 @@ func TestAnOldDatabaseGetsTheColumnsANewOneHas(t *testing.T) {
 	openAndClose(t, fresh)
 	want := columns(t, fresh)
 
+	oldest, err := os.ReadFile(filepath.Join("testdata", "oldest-schema.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	old := filepath.Join(t.TempDir(), "ghost-wispr.db")
 	db, err := sql.Open("sqlite", old)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = db.Exec(`CREATE TABLE sessions (
-		id TEXT PRIMARY KEY,
-		started_at TEXT NOT NULL,
-		ended_at TEXT,
-		status TEXT NOT NULL,
-		summary TEXT NOT NULL DEFAULT '',
-		summary_status TEXT NOT NULL DEFAULT 'pending',
-		audio_path TEXT NOT NULL DEFAULT ''
-	)`)
+	_, err = db.Exec(string(oldest))
 	if closeErr := db.Close(); err == nil {
 		err = closeErr
 	}
@@ -186,29 +191,37 @@ func TestAnOldDatabaseGetsTheColumnsANewOneHas(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := columns(t, old)
+	var lacked []string
+	for column := range want {
+		if _, ok := before[column]; !ok {
+			lacked = append(lacked, column)
+		}
+	}
+	if !slices.Contains(lacked, "segments.recording_path") {
+		t.Fatalf("control: the oldest schema has segments.recording_path, so it is not the oldest builds': lacked %v", lacked)
+	}
 	log := recordStatements(t)
 	openAndClose(t, old)
-	if got := columns(t, old); !maps.Equal(got, want) {
-		t.Errorf("the old database's sessions columns after the open differ from a new one's:\n got %v\nwant %v", got, want)
+	got := columns(t, old)
+	for column, definition := range want {
+		if got[column] != definition {
+			t.Errorf("after the open the old database's %s is %q, want a new database's %q", column, got[column], definition)
+		}
+	}
+	for column := range got {
+		if _, ok := want[column]; !ok {
+			t.Errorf("after the open the old database has %s, which a new database lacks", column)
+		}
 	}
 	var added []string
 	for _, statement := range log.all() {
-		if name, ok := strings.CutPrefix(statement, "ALTER TABLE sessions ADD COLUMN "); ok {
-			name, _, _ = strings.Cut(name, " ")
-			added = append(added, name)
-		} else if alterStatement.MatchString(statement) {
-			t.Errorf("the open ran %s", statement)
-		}
-	}
-	var lacked []string
-	for name := range want {
-		if _, ok := before[name]; !ok {
-			lacked = append(lacked, name)
+		if m := addColumnStatement.FindStringSubmatch(statement); m != nil {
+			added = append(added, m[1]+"."+m[2])
 		}
 	}
 	slices.Sort(added)
 	slices.Sort(lacked)
 	if !slices.Equal(added, lacked) {
-		t.Errorf("the open added the sessions columns %v, want each it lacked once: %v", added, lacked)
+		t.Errorf("the open added the columns %v, want each the old database lacked once: %v", added, lacked)
 	}
 }

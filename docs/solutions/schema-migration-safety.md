@@ -62,7 +62,7 @@ This is the most important safety net. If migrations corrupt data, you can resto
 
 ### 1a. Adding a Column
 
-Each start runs the whole migration in `init()`. A new sessions column goes in `sessionColumns` (`internal/storage/sqlite.go`), which both a new database's `CREATE TABLE` and `addColumns` read. A new column of any other table goes in both its `CREATE TABLE` and its `addColumns` call. `addColumns` reads the table's columns once and adds only those it lacks: an ALTER that adds a column makes SQLite read the whole schema again, and one that fails on a column the table has still costs its parse. `TestAnOpenRunsNoAlterOfAColumnTheTableHas` fails while a new or migrated database still needs one.
+Each start runs the whole migration in `init()`. A new sessions column goes in `sessionColumns` (`internal/storage/sqlite.go`), which both a new database's `CREATE TABLE` and `addColumns` read. A new column of any other table goes in both its `CREATE TABLE` and its `addColumns` call. `addColumns` reads the table's columns once and adds only those it lacks: an ALTER that adds a column makes SQLite read the whole schema again, and one that fails on a column the table has still costs its parse. `TestAnOpenRunsNoAlterOfAColumnTheTableHas` fails while a new or migrated database still needs one, and `TestAnOldDatabaseGetsTheColumnsANewOneHas`, which opens a database made from the oldest builds' tables (`internal/storage/testdata/oldest-schema.sql`), fails while a column of a `CREATE TABLE` is missing from its `addColumns` call.
 
 ### 2. Default Values for Restored Data
 
