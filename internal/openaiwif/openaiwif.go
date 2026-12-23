@@ -35,8 +35,7 @@ const Audience = "https://api.openai.com/v1"
 const tokenRenewBefore = 5 * time.Minute
 
 // tokenExchangeTimeout bounds one exchange, whatever the caller's deadline:
-// the Supervisor's is the exchange's 2 minutes, and a wake must not wait
-// that long on a token endpoint that does not answer.
+// a wake must not wait long on a token endpoint that does not answer.
 var tokenExchangeTimeout = 15 * time.Second
 
 // tokenExpiryMargin is how long before its expiry a cached token stops

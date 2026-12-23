@@ -27,19 +27,20 @@ const (
 	UpdatePrompt         = "UpdatePrompt"
 	FunctionCallResponse = "FunctionCallResponse"
 
-	// defaultWait bounds a wait for a frame or a connection a test is owed;
-	// it returns as soon as that comes, so the bound is long enough for a
-	// race build on loaded CPUs.
-	defaultWait = 60 * time.Second
-	endpoint    = "/v1/agent/converse"
+	endpoint = "/v1/agent/converse"
 	// frameBuffer is how many client frames wait for a test to read them:
 	// a session sends 4 frames of room audio a second, and a KeepAlive.
 	frameBuffer = 4096
 )
 
+// Wait bounds a wait for something a test of a session on this server is
+// owed: a connection, a frame, Open's return. The wait returns as soon as
+// that comes, so the bound is long enough for a race build on loaded CPUs.
+const Wait = 60 * time.Second
+
 // NoOpenBound is dgagent.Config.OpenBound for a test: no bound on the
 // handshake, as a loaded host can carry it past dgagent's 10 s; the test's
-// own waits (defaultWait and the like) bound it instead.
+// own waits (Wait and the like) bound it instead.
 func NoOpenBound(ctx context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
 	return context.WithCancel(ctx)
 }
@@ -166,6 +167,16 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 // one never sent.
 func (s *Server) Connection(t testing.TB) *Conn {
 	t.Helper()
+	c, _ := s.ConnectionOrError(t, nil)
+	return c
+}
+
+// ConnectionOrError is Connection, but returns the first error failed
+// delivers when it comes before a connection: a test passes the errors of
+// the Opens it waits on, so an Open that fails before it connects ends the
+// wait with its error rather than at Wait.
+func (s *Server) ConnectionOrError(t testing.TB, failed <-chan error) (*Conn, error) {
+	t.Helper()
 	select {
 	case c := <-s.conns:
 		t.Cleanup(func() {
@@ -174,10 +185,12 @@ func (s *Server) Connection(t testing.TB) *Conn {
 				t.Errorf("the session sent more than %d frames the test did not read", frameBuffer)
 			}
 		})
-		return c
-	case <-time.After(defaultWait):
+		return c, nil
+	case err := <-failed:
+		return nil, err
+	case <-time.After(Wait):
 		t.Fatal("no session connected to the Deepgram test server")
-		return nil
+		return nil, nil
 	}
 }
 
@@ -271,7 +284,7 @@ func (c *Conn) Next(wait time.Duration) (Frame, bool) {
 // unless it is of type want.
 func (c *Conn) Expect(t testing.TB, want string) Frame {
 	t.Helper()
-	f, ok := c.Next(defaultWait)
+	f, ok := c.Next(Wait)
 	if !ok {
 		t.Fatalf("the session sent no %s", want)
 	}

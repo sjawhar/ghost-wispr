@@ -21,7 +21,7 @@ import (
 // reads Dispatch's project keys.
 func productConfig() config.Config {
 	cfg := geminiKeyConfig("test")
-	cfg.Voice.Engine, cfg.DispatchToken, cfg.Concierge.DispatchURL, cfg.Concierge.EnvoyURL = config.VoiceEngineGPTLive, "dispatch-token", "https://dispatch.example.test", "https://envoy.example.test"
+	cfg.Voice.Engine, cfg.DispatchToken, cfg.Voice.DispatchURL, cfg.Voice.EnvoyURL = config.VoiceEngineGPTLive, "dispatch-token", "https://dispatch.example.test", "https://envoy.example.test"
 	cfg.SpeakerEnabled = false
 	return cfg
 }
@@ -110,7 +110,7 @@ func TestTheProductModeOpensSessionsAsTheUnitDoes(t *testing.T) {
 	cfg := productConfig()
 	logger := slog.New(slog.DiscardHandler)
 	var want []string
-	for _, f := range voiceFunctions(unitDispatch(&cfg, logger), conciergeStore(t), nil, unitState{}, newUnitAgents(&cfg, &envoyLifetime{}, logger)).Functions() {
+	for _, f := range voiceFunctions(unitDispatch(&cfg, logger), voiceStore(t), nil, unitState{}, newUnitAgents(&cfg, &envoyLifetime{}, logger)).Functions() {
 		want = append(want, f.Name)
 	}
 	if len(want) != 14 {

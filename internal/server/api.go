@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -73,9 +74,6 @@ type SessionStore interface {
 	AggregateSessions(opts storage.AggregateOptions) (storage.AggregateResult, error)
 	GetEventsSince(cursor int64, limit int) ([]storage.StoredEvent, error)
 	GetSessionsForBackfill() ([]string, error)
-	// VoiceTasks lists the questions the voice sent agents in a session,
-	// oldest first, with each agent's written answer.
-	VoiceTasks(sessionID string) ([]storage.VoiceTask, error)
 	// VoiceItems lists the meeting voice's record of a session, by exchange.
 	VoiceItems(sessionID string) ([]storage.VoiceItem, error)
 }
@@ -1799,8 +1797,8 @@ type configGCResponse struct {
 	MaxAudioSizeMB int  `json:"max_audio_size_mb"`
 }
 
-// configTTSResponse is the text-to-speech role: the provider/model that voice
-// A and POST /api/tts/speak speak with, and its voice.
+// configTTSResponse is the text-to-speech role: the provider/model that POST
+// /api/tts/speak speaks with, and its voice.
 type configTTSResponse struct {
 	Model string `json:"model"`
 	Voice string `json:"voice"`
@@ -1843,7 +1841,6 @@ func handleGetConfig(cfgStore *config.Store) http.HandlerFunc {
 				"batch_transcription": cfg.BatchTranscription.Model,
 				"summarization":       cfg.Summarization.Model,
 				"embedding":           cfg.Embedding.Model,
-				"concierge":           cfg.Concierge.Model,
 				"tts":                 cfg.TTS.Model,
 				"tts_voice":           cfg.TTS.Voice,
 				"gptlive":             cfg.Voice.GPTLive.Model,
@@ -1943,12 +1940,27 @@ type voicePatch struct {
 func handlePatchConfig(cfgStore *config.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid request body: %v", err))
+			return
+		}
 		var patch configPatch
 		// A field the settings do not have is refused rather than ignored,
 		// so a page or script that sends one is told nothing was saved.
-		dec := json.NewDecoder(r.Body)
+		dec := json.NewDecoder(bytes.NewReader(body))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&patch); err != nil {
+			// A removed setting is refused as any unknown field is, but
+			// named, with what replaced it: the start's warning for it,
+			// which the journal gets too.
+			if removed := removedSettingWarnings(body); len(removed) > 0 {
+				for _, warning := range removed {
+					slog.Warn(warning)
+				}
+				writeJSONError(w, http.StatusBadRequest, "invalid request body: "+strings.Join(removed, " "))
+				return
+			}
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid request body: %v", err))
 			return
 		}
@@ -1978,6 +1990,17 @@ func handlePatchConfig(cfgStore *config.Store) http.HandlerFunc {
 		// Return updated config.
 		handleGetConfig(cfgStore)(w, r)
 	}
+}
+
+// removedSettingWarnings is the start's warning for each removed setting the
+// first JSON value of a PATCH /api/config body sets
+// (config.RemovedSettingWarnings).
+func removedSettingWarnings(body []byte) []string {
+	var values map[string]any
+	if err := json.NewDecoder(bytes.NewReader(body)).Decode(&values); err != nil {
+		return nil
+	}
+	return config.RemovedSettingWarnings(values)
 }
 
 func applyConfigPatch(c *config.Config, p *configPatch) error {
@@ -2085,11 +2108,17 @@ func applyConfigPatch(c *config.Config, p *configPatch) error {
 			c.Voice.Enabled = *p.Voice.Enabled
 		}
 		if p.Voice.Engine != nil {
-			switch *p.Voice.Engine {
-			case config.VoiceEngineTTS, config.VoiceEngineGPTLive, config.VoiceEngineDGAgent:
-				c.Voice.Engine = *p.Voice.Engine
+			// Voice A (tts) is gone: a page or script that still saves it
+			// gets GPT-Live, with the load's warning in the journal.
+			engine, removed := config.NormalizeVoiceEngine(*p.Voice.Engine)
+			switch engine {
+			case config.VoiceEngineGPTLive, config.VoiceEngineDGAgent:
+				if removed != "" {
+					slog.Warn(removed)
+				}
+				c.Voice.Engine = engine
 			default:
-				return fmt.Errorf("invalid voice.engine %q: supported engines are tts, gptlive, dgagent", *p.Voice.Engine)
+				return fmt.Errorf("invalid voice.engine %q: supported engines are gptlive, dgagent", *p.Voice.Engine)
 			}
 		}
 	}

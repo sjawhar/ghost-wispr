@@ -10,7 +10,7 @@ import (
 
 // TestTheSessionEndedHookHearsEveryEnd fails if a session that ends, kept or
 // discarded as too short, does not reach the session-ended hook with its id:
-// the meeting voice cancels the questions an ended meeting still waits on.
+// the meeting voice drops an ended meeting's held results.
 func TestTheSessionEndedHookHearsEveryEnd(t *testing.T) {
 	for name, minSegments := range map[string]int{"kept": 0, "discarded as too short": 2} {
 		t.Run(name, func(t *testing.T) {

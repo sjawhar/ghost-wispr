@@ -157,8 +157,8 @@ func envoyOffNotice(cfg *config.Config) string {
 		return ""
 	}
 	notice := "Envoy is off (envoy_enabled: false): no session event goes to the Envoy hub, and each completed summary waits until Envoy is on again."
-	if strings.TrimSpace(cfg.Concierge.EnvoyURL) == "" {
-		notice += " The voice cannot ask an issue's agent: no concierge.envoy_url."
+	if strings.TrimSpace(cfg.Voice.EnvoyURL) == "" {
+		notice += " The voice cannot ask an agent: no voice.envoy_url."
 	}
 	return notice
 }
@@ -291,14 +291,6 @@ type ControlHooks struct {
 	TTSWaitForSynthesis func(ctx context.Context, id string) (map[string]any, error)
 	TTSHasProvider      func() bool
 	TTSHasSpeaker       func() bool
-	// JoinedAgents lists the agents that joined the meeting of a recording
-	// session (R17); nil while the meeting voice does not run.
-	JoinedAgents func(sessionID string) []JoinedAgent
-	// JoinMessage is the message a person sends an agent through Dispatch to
-	// have it join the meeting on an issue ("" for none): the unit's Envoy
-	// session and the floor protocol. It returns ErrBadIssueKey for a key
-	// that is not one, and another error when no agent can join now.
-	JoinMessage func(issueKey string) (string, error)
 	// ProviderStatuses is GET /api/providers: each configured provider's
 	// sign-in and its last check, checked again when older than maxAge
 	// (maxAge 0 checks every one now). Unset, the route answers 501.
@@ -341,9 +333,7 @@ func HandlerWithLogger(staticFS fs.FS, hub *Hub, store SessionStore, controls *C
 	registerCallRoute(routes, controls, authz, moduleLogger)
 	registerAPIRoutes(routes, store, controls, healthChecker, cs, embeddingClient)
 	registerSessionDeleteRoute(routes, store, controls, hub, configuredAudioDir(cs))
-	registerVoiceTasksRoute(routes, store)
 	registerVoiceRecordRoute(routes, store)
-	registerJoinedAgentsRoutes(routes, controls)
 
 	fileServer := http.FileServer(http.FS(staticFS))
 	routes.HandleFunc("/", serveSPA(staticFS, fileServer, moduleLogger))
@@ -436,17 +426,6 @@ func noStoreAPI(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
-}
-
-func Serve(addr string, staticFS fs.FS, hub *Hub, store SessionStore, controls *ControlHooks, authToken string, healthChecker HealthChecker, cfgStore ...*config.Store) error {
-	logger := logging.WithModule(slog.Default(), "server")
-	h, err := HandlerWithLogger(staticFS, hub, store, controls, authToken, healthChecker, logger, nil, cfgStore...)
-	if err != nil {
-		return err
-	}
-
-	logger.Info("web UI available", "operation", "serve_http", "address", addr)
-	return http.ListenAndServe(addr, h)
 }
 
 // serveSPA serves the web app; logger names the module already.

@@ -10,7 +10,7 @@ import (
 const shutdownWait = 30 * time.Second
 
 // shutdownSteps are main's shutdown. run runs them in this order:
-//  1. The voice stops: its session, its speech and the Concierge's calls.
+//  1. The voice stops: its session, its speech and its function calls.
 //  2. No opening opens the capture gate, whatever its red check finds
 //     (captureGate.Stop).
 //  3. The app's context ends, which ends the mic loops and the paused
@@ -19,7 +19,7 @@ const shutdownWait = 30 * time.Second
 //  5. The mic loops are joined. Only then does the light go off: its stop
 //     refuses any later red confirmation.
 //  6. Within the shutdown's deadline: HTTP stops serving, the store's work
-//     is stopped and joined, the devices and the Concierge stop, and last the
+//     is stopped and joined, the devices and the voice's Envoy session stop, and last the
 //     store closes, never under a statement still running (storage).
 type shutdownSteps struct {
 	closeVoice         func()

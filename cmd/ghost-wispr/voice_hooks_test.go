@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/sjawhar/ghost-wispr/internal/server"
-	"github.com/sjawhar/ghost-wispr/internal/voice"
 )
 
 // forgetting is a voice that records what it is told to forget, and the
@@ -47,6 +46,8 @@ func (f *forgetting) SegmentsDeleted(id string) {
 
 var _ voiceControl = (*forgetting)(nil)
 
+// sessionHookHolder is a session manager as wireVoiceSessionHooks wires it:
+// it keeps the hooks.
 type sessionHookHolder struct {
 	started func(string, uint64)
 	ended   func(string)
@@ -56,20 +57,16 @@ func (h *sessionHookHolder) SetSessionStartedHook(hook func(string, uint64)) { h
 
 func (h *sessionHookHolder) SetSessionEndedHook(hook func(string)) { h.ended = hook }
 
-// TestSessionAndSegmentChangesReachTheVoiceAndTheConcierge fails if a session
-// start does not reach the voice, or a session end, a session delete (the
-// API's and the GC's) or a segment delete, wired as main wires them, does not
-// reach both the voice and the Concierge.
-func TestSessionAndSegmentChangesReachTheVoiceAndTheConcierge(t *testing.T) {
+// TestSessionAndSegmentChangesReachTheVoice fails if a session start, a
+// session end, a session delete (the API's and the GC's) or a segment
+// delete, wired as main wires them, does not reach the voice.
+func TestSessionAndSegmentChangesReachTheVoice(t *testing.T) {
 	var link voiceLink
 	v := &forgetting{}
 	link.set(v)
-	var hooks conciergeHooks
-	c := &recordedSessions{}
-	hooks.set(c)
 	manager := &sessionHookHolder{}
 
-	forgotten := wireVoiceSessionHooks(manager, &hooks, &link)
+	forgotten := wireVoiceSessionHooks(manager, &link)
 	if manager.started == nil || manager.ended == nil {
 		t.Fatal("no session-started or session-ended hook on the manager")
 	}
@@ -91,20 +88,14 @@ func TestSessionAndSegmentChangesReachTheVoiceAndTheConcierge(t *testing.T) {
 
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	want := map[string][]string{
+		"voice started": {"s0"}, "voice ended": {"s1"}, "voice deleted": {"s2"}, "voice segments": {"s3", "s4"},
+	}
 	for name, got := range map[string][]string{
 		"voice started": v.started, "voice ended": v.ended, "voice deleted": v.deleted, "voice segments": v.segments,
-		"concierge ended": c.ended, "concierge deleted": c.deleted,
 	} {
-		want := map[string][]string{
-			"voice started": {"s0"}, "voice ended": {"s1"}, "voice deleted": {"s2"}, "voice segments": {"s3", "s4"},
-			"concierge ended": {"s1"}, "concierge deleted": {"s2"},
-		}[name]
-		if !slices.Equal(got, want) {
-			t.Errorf("%s: %v, want %v", name, got, want)
+		if !slices.Equal(got, want[name]) {
+			t.Errorf("%s: %v, want %v", name, got, want[name])
 		}
 	}
 }
-
-var _ = voice.Transcript{}

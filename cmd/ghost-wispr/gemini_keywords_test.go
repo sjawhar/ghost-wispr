@@ -30,8 +30,8 @@ func unitFunctions(t *testing.T, cfg *config.Config) []tools.Function {
 	t.Helper()
 	c := *cfg
 	c.DispatchToken = cmp.Or(c.DispatchToken, "unit-function-set")
-	c.Concierge.DispatchURL = cmp.Or(c.Concierge.DispatchURL, "https://dispatch.invalid")
-	c.Concierge.EnvoyURL = cmp.Or(c.Concierge.EnvoyURL, "http://127.0.0.1:9")
+	c.Voice.DispatchURL = cmp.Or(c.Voice.DispatchURL, "https://dispatch.invalid")
+	c.Voice.EnvoyURL = cmp.Or(c.Voice.EnvoyURL, "http://127.0.0.1:9")
 	logger := slog.New(slog.DiscardHandler)
 	set := voiceFunctions(unitDispatch(&c, logger), timelineNoRecord{}, nil, timelineNoRecord{}, newUnitAgents(&c, &envoyLifetime{}, logger),
 		voiceFunctionOptions{projectKeys: func() []string { return []string{"INFRA", "LINUX"} }})
@@ -114,30 +114,10 @@ func TestTheUnitsFunctionsUseGeminisKeywords(t *testing.T) {
 		t.Fatalf("the unit's functions use keywords outside the set a google think entry carries (%s):\n%s", strings.Join(set, ", "), strings.Join(out, "\n"))
 	}
 	t.Run("the Deepgram voice opens with them", func(t *testing.T) {
-		srv := dgagenttest.NewServer(t)
-		v, err := dgagent.New(&dgagent.Config{APIKey: "k", URL: srv.URL(), OpenBound: dgagenttest.NoOpenBound})
+		settings, err := openDeepgramWith(t, functions)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("the Deepgram voice did not open with the unit's functions: %v", err)
 		}
-		out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return nil, 0, context.Canceled }})
-		t.Cleanup(func() { _ = out.Close() })
-		opened := make(chan error, 1)
-		var conv voice.Conversation
-		go func() {
-			var err error
-			conv, err = v.Open(t.Context(), &voice.Start{SessionID: "unit-functions", Out: out, Functions: functions})
-			opened <- err
-		}()
-		settings := srv.Connection(t).Start(t)
-		select {
-		case err := <-opened:
-			if err != nil {
-				t.Fatalf("the Deepgram voice did not open with the unit's functions: %v", err)
-			}
-		case <-time.After(testWait):
-			t.Fatal("the Deepgram voice did not return from Open after SettingsApplied")
-		}
-		t.Cleanup(func() { _ = conv.Close() })
 		google := 0
 		for _, think := range settings.Agent.Think {
 			if think.Provider.Type != "google" {
@@ -166,4 +146,55 @@ func TestTheUnitsFunctionsUseGeminisKeywords(t *testing.T) {
 			t.Fatalf("the check reports %q for the planted function, want %q", out, want)
 		}
 	})
+}
+
+// openDeepgramWith opens the Deepgram voice over a test server with
+// functions, and returns the Settings it sent, or Open's error. The wait ends
+// when Open returns or fails, before or after it connects; dgagenttest.Wait
+// only guards a hang.
+func openDeepgramWith(t *testing.T, functions []tools.Function) (dgagenttest.SettingsMessage, error) {
+	t.Helper()
+	srv := dgagenttest.NewServer(t)
+	v, err := dgagent.New(&dgagent.Config{APIKey: "k", URL: srv.URL(), OpenBound: dgagenttest.NoOpenBound})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return nil, 0, context.Canceled }})
+	t.Cleanup(func() { _ = out.Close() })
+	opened := make(chan error, 1)
+	var conv voice.Conversation
+	go func() {
+		var err error
+		conv, err = v.Open(t.Context(), &voice.Start{SessionID: "unit-functions", Out: out, Functions: functions})
+		opened <- err
+	}()
+	conn, err := srv.ConnectionOrError(t, opened)
+	if err != nil {
+		return dgagenttest.SettingsMessage{}, err
+	}
+	if conn == nil {
+		t.Fatal("the Deepgram voice's Open returned before a session connected")
+	}
+	settings := conn.Start(t)
+	select {
+	case err := <-opened:
+		if err != nil {
+			return settings, err
+		}
+	case <-time.After(dgagenttest.Wait):
+		t.Fatal("the Deepgram voice did not return from Open after SettingsApplied")
+	}
+	t.Cleanup(func() { _ = conv.Close() })
+	return settings, nil
+}
+
+// TestTheDeepgramOpenCheckEndsWithARefusal fails if the open that
+// TestTheUnitsFunctionsUseGeminisKeywords checks waits out its guard when the
+// Deepgram voice refuses the functions before it connects: the wait must end
+// with the refusal.
+func TestTheDeepgramOpenCheckEndsWithARefusal(t *testing.T) {
+	refused := []tools.Function{{Name: "refused", Description: "A function a google think entry cannot declare.", Parameters: json.RawMessage(`{"type":"object","properties":{"kind":{"type":"string","enum":["a"]}}}`)}}
+	if _, err := openDeepgramWith(t, refused); err == nil || !strings.Contains(err.Error(), `"enum"`) {
+		t.Fatalf("the open ended with %v, want the refusal of the enum keyword", err)
+	}
 }

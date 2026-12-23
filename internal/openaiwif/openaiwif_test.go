@@ -311,8 +311,8 @@ func TestTokenSourceKeepsAValidTokenWhenARenewalFails(t *testing.T) {
 	}
 }
 
-// The Supervisor's context has a 2-minute deadline: a token endpoint that
-// never answers must not hold a wake that long.
+// A caller's context can have a long deadline: a token endpoint that never
+// answers must not hold a wake that long.
 func TestTokenSourceBoundsAnExchangeThatHangs(t *testing.T) {
 	defer func(d time.Duration) { tokenExchangeTimeout = d }(tokenExchangeTimeout)
 	tokenExchangeTimeout = 200 * time.Millisecond

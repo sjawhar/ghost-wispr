@@ -288,7 +288,7 @@ func TestTheJudgeReadsTheRequestAndMustAgree(t *testing.T) {
 // fail closed); or if it refuses a judge that shares the maker of a model a
 // run only compares, or of a voice it does not run; or if it resolves the
 // judge as anything but summarization.model, so that a judge on Anthropic's
-// Messages API, which the summary takes and the Concierge did not, is
+// Messages API, which the summary takes, is
 // refused. A chat model and a reasoning model of one maker are one maker's.
 // It runs in a process of its own (runInOwnProcess): its units set the
 // environment (unitEnv) and the providers every replay reads (unitProviders).
@@ -333,7 +333,7 @@ func TestTheJudgeIsOfAnotherMaker(t *testing.T) {
 		{name: "control: a judge on Anthropic's Messages API, as summarization.model takes it", args: []string{"--engine", "gptlive", "--judge", "judge-anthropic/claude-judge"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			configPath := firstAudioUnit(t, c.extra)
+			configPath := replayUnit(t, c.extra)
 			addProvider(t, configPath, `judge-anthropic: {api: anthropic, url: "http://127.0.0.1:1", auth: {kind: api_key, env: REPLAY_TEST_JUDGE_KEY}}`)
 			if c.backend != "" {
 				t.Setenv("GHOST_WISPR_VOICE_BACKEND_MODEL", c.backend)
@@ -376,7 +376,7 @@ func addProvider(t *testing.T, configPath, entry string) {
 // prints anything but UNKNOWN, or exits 0: such a run cannot mark a request
 // useful or not. Each session carries its recording, which the voice needs.
 func TestTheReportPrintsUnknownWhenItReadNothing(t *testing.T) {
-	configPath := firstAudioUnit(t, "")
+	configPath := replayUnit(t, "")
 	session, recording, at := playedExport(t)
 	request := map[string]any{"id": "1", "session": "S1", "from": at.Add(-2 * time.Second), "to": at, "said": "The room talks about a tap."}
 	for name, c := range map[string]struct {
@@ -406,7 +406,7 @@ func TestTheReportPrintsUnknownWhenItReadNothing(t *testing.T) {
 // --dry-run-acts, or exits without saying why: it would send a past meeting's
 // stale questions to real agents from the unit's own identity.
 func TestReplayWithoutDryRunActsExitsTwo(t *testing.T) {
-	configPath := firstAudioUnit(t, "")
+	configPath := replayUnit(t, "")
 	var stdout, stderr bytes.Buffer
 	code := runVoiceCommand([]string{"voice", "replay", "--session", "20261130100000", "--corpus", "corpus.json"}, configPath, &stdout, &stderr)
 	if code != 2 || !strings.Contains(stderr.String(), "never messages an agent or writes to Dispatch") || stdout.Len() != 0 {
@@ -420,7 +420,7 @@ func TestReplayWithoutDryRunActsExitsTwo(t *testing.T) {
 // directory: opening the database as the unit does backs it up and finishes
 // the unit's erases.
 func TestReplayReadsASessionFromTheUnitsDatabaseAndChangesNothing(t *testing.T) {
-	configPath := firstAudioUnit(t, "")
+	configPath := replayUnit(t, "")
 	dir := filepath.Dir(configPath)
 	dbPath := filepath.Join(dir, "ghost-wispr.db")
 	unit, err := storage.NewSQLiteStore(dbPath)
@@ -682,7 +682,7 @@ func TestTwoRequestsOpeningOnOneSegmentAreRefused(t *testing.T) {
 	if _, _, err := ownSegments([]*corpusRequest{first, apart}, []*replaySession{session}); err != nil {
 		t.Errorf("the control, requests opening on segments of their own, was refused: %v", err)
 	}
-	configPath := firstAudioUnit(t, "")
+	configPath := replayUnit(t, "")
 	export := writeSessionExport(t, "S1", session.Segments)
 	corpus := writeJSON(t, "corpus.json", map[string]any{"requests": []any{
 		withOutcomes(map[string]any{"id": "first-request", "session": "S1", "from": base, "to": base, "said": "ask"}, map[string]any{"answer": true}),
@@ -839,7 +839,7 @@ func TestAnUnreadRequestIsUnknown(t *testing.T) {
 }
 
 // TestNoEnvoyURLDeclaresNoAgents fails if a replay with no
-// concierge.envoy_url gives the voice any function of the agents, as the
+// voice.envoy_url gives the voice any function of the agents, as the
 // unit with none gives it none: each is checked on its own, so one that
 // leaks alone is seen. Its control, an Envoy URL, declares each of them,
 // dry. (With no Dispatch either, undo takes back only an agent's act.)
@@ -847,10 +847,10 @@ func TestNoEnvoyURLDeclaresNoAgents(t *testing.T) {
 	for _, c := range []struct {
 		name, url string
 		agents    bool
-	}{{"no concierge.envoy_url", "", false}, {"control: an Envoy URL", "http://127.0.0.1:1", true}} {
+	}{{"no voice.envoy_url", "", false}, {"control: an Envoy URL", "http://127.0.0.1:1", true}} {
 		t.Run(c.name, func(t *testing.T) {
 			cfg := &config.Config{}
-			cfg.Concierge.EnvoyURL = c.url
+			cfg.Voice.EnvoyURL = c.url
 			set, err := replayFunctions(cfg, &replayLog{}, nil, nil, nil, nil)
 			if err != nil {
 				t.Fatal(err)
@@ -957,7 +957,7 @@ func TestTheRedactorTakesEveryFormOfAPassword(t *testing.T) {
 		for _, encoded := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%d chars, encoded %v", len(password), encoded), func(t *testing.T) {
 				cfg := &config.Config{}
-				cfg.Concierge.EnvoyURL = credentialedURL(password, encoded)
+				cfg.Voice.EnvoyURL = credentialedURL(password, encoded)
 				r := newRedactor(cfg)
 				forms := passwordForms(t, password)
 				for _, form := range forms {
@@ -992,19 +992,19 @@ func TestACredentialInAURLIsPrintedNowhere(t *testing.T) {
 	corpus := writeJSON(t, "corpus.json", map[string]any{"requests": []any{withOutcomes(
 		map[string]any{"id": "1", "session": "S1", "from": now.Add(-time.Second), "to": now, "said": "Check the tap."},
 		map[string]any{"answer": true})}})
-	for _, field := range []string{"concierge.envoy_url", "concierge.dispatch_url", "providers.judge-local.url"} {
+	for _, field := range []string{"voice.envoy_url", "voice.dispatch_url", "providers.judge-local.url"} {
 		for _, password := range replayPasswords {
 			for _, encoded := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s, %d chars, encoded %v", field, len(password), encoded), func(t *testing.T) {
-					configPath := firstAudioUnit(t, "")
+					configPath := replayUnit(t, "")
 					t.Setenv("GHOST_WISPR_DISPATCH_TOKEN", replayToken)
 					endpoint := credentialedURL(password, encoded)
 					args := []string{"--session", session, "--corpus", corpus, "--engine", "gptlive", "--dry-run-acts"}
 					switch field {
-					case "concierge.envoy_url":
-						t.Setenv("GHOST_WISPR_CONCIERGE_ENVOY_URL", endpoint)
-					case "concierge.dispatch_url":
-						t.Setenv("GHOST_WISPR_CONCIERGE_DISPATCH_URL", endpoint)
+					case "voice.envoy_url":
+						t.Setenv("GHOST_WISPR_VOICE_ENVOY_URL", endpoint)
+					case "voice.dispatch_url":
+						t.Setenv("GHOST_WISPR_VOICE_DISPATCH_URL", endpoint)
 					default:
 						addJudgeProvider(t, configPath, endpoint)
 						args = append(args, "--judge", "judge-local/claude-test")
@@ -1519,7 +1519,7 @@ func TestTheJSONReportKeepsItsSyntaxWhateverThePassword(t *testing.T) {
 			replaySlot(t)
 			extra := playUnit
 			if password != "" {
-				extra += "concierge:\n  envoy_url: " + strconv.Quote((&url.URL{Scheme: "http", User: url.UserPassword("probe-user", password), Host: "127.0.0.1:1"}).String()) + "\n"
+				extra += "voice:\n  envoy_url: " + strconv.Quote((&url.URL{Scheme: "http", User: url.UserPassword("probe-user", password), Host: "127.0.0.1:1"}).String()) + "\n"
 			}
 			configPath := unitConfig(t, fakeURLs{}, extra)
 			session, recording, now := sharedPlayedExport(t)
@@ -1612,7 +1612,7 @@ func TestAConfigErrorPrintsNoURLUserInformation(t *testing.T) {
 		return cliRun{stdout: stdout.String(), stderr: stderr.String(), code: code}
 	}
 	t.Run("control: an ordinary config error", func(t *testing.T) {
-		got := run(t, firstAudioUnit(t, "mic_sample_rate: !!int not-an-integer\n"))
+		got := run(t, replayUnit(t, "mic_sample_rate: !!int not-an-integer\n"))
 		if got.code != 1 || got.stdout != "" || !strings.Contains(got.stderr, "voice replay: config:") || !strings.Contains(got.stderr, "not-an-integer") {
 			t.Errorf("exit %d, stdout %q, stderr %q; want exit 1 and the config error as it is", got.code, got.stdout, got.stderr)
 		}
@@ -1620,7 +1620,7 @@ func TestAConfigErrorPrintsNoURLUserInformation(t *testing.T) {
 	for _, password := range replayPasswords {
 		t.Run(fmt.Sprintf("%d chars", len(password)), func(t *testing.T) {
 			endpoint := (&url.URL{Scheme: "http", User: url.UserPassword("probe-user", password), Host: "127.0.0.1:1"}).String()
-			configPath := firstAudioUnit(t, fmt.Sprintf("concierge:\n  envoy_url: !!int %s\n", strconv.Quote(endpoint)))
+			configPath := replayUnit(t, fmt.Sprintf("voice:\n  envoy_url: !!int %s\n", strconv.Quote(endpoint)))
 			if _, _, err := loadRuntimeConfig(configPath); err == nil || !strings.Contains(err.Error(), endpoint) {
 				t.Fatalf("the loader's own error is %v; the control needs it to quote %s whole", err, endpoint)
 			}

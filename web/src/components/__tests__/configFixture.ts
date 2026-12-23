@@ -17,7 +17,6 @@ export const unitConfig: ConfigResponse = {
     batch_transcription: 'deepgram/nova-3',
     summarization: 'vertex/gemini-4-carbon',
     embedding: 'gateway/gemini-embedding-2',
-    concierge: 'vertex/gemini-3.5-flash-lite',
     tts: 'vertex/gemini-3.8-flash-tts',
     tts_voice: 'Kore',
     gptlive: 'openai/gpt-live-1',
@@ -46,7 +45,7 @@ export const unitConfig: ConfigResponse = {
     },
   },
   recording_rules: [],
-  voice: { enabled: true, engine: 'tts' },
+  voice: { enabled: true, engine: 'gptlive' },
 }
 
 export const checkedAt = '2026-11-20T19:04:00Z'
@@ -98,7 +97,7 @@ export const providerStatuses: ProviderStatus[] = [
     asked: false,
     message: 'Signed in: OpenAI exchanged the Google ID token for an access token.',
     checked_at: checkedAt,
-    roles: [],
+    roles: ['voice.gptlive.model'],
   },
   {
     name: 'vertex',
@@ -112,7 +111,7 @@ export const providerStatuses: ProviderStatus[] = [
     asked: false,
     message: 'Signed in: Google issued an access token.',
     checked_at: checkedAt,
-    roles: ['summarization.model', 'concierge.model', 'tts.model'],
+    roles: ['summarization.model', 'tts.model'],
   },
 ]
 

@@ -75,7 +75,7 @@ type probeClip struct {
 // synthetic speech, with the office unit's exact Nova-3 options (a speaker,
 // the default configuration, and the given Dispatch project keys), with and
 // without "Whisper" as a keyterm: on each call, and on each sentence that is
-// no call. Wake detection is the Supervisor's, on every interim and final
+// no call. Wake detection is the exchange loop's, on every interim and final
 // result. It runs only with GHOST_WISPR_DEEPGRAM_API_KEY and
 // GHOST_WISPR_WAKE_PROBE_DIR set: Deepgram's Aura-2 voices speak the
 // sentences, and Deepgram's live endpoint transcribes them. It writes the

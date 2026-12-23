@@ -30,10 +30,12 @@ var notLeftStatuses = []string{"held", "cancelled", "refused", "unreachable", "e
 
 // leftTheUnit is sentence when a write or a message of status left the unit,
 // and "" when it did not. It left only when the record holds what shows it
-// was made outside the unit (proof: a write's link, a message's Envoy event
-// id) and its status is none of notLeftStatuses.
-func leftTheUnit(status, proof, sentence string) string {
-	if proof == "" || slices.Contains(notLeftStatuses, status) {
+// was made outside the unit (made: a write's link, a message's Envoy event id,
+// or the proof of the send that moved a question from the Concierge's ledger,
+// storage.VoiceItem.MovedQuestionSent) and its status is none of
+// notLeftStatuses.
+func leftTheUnit(status string, made bool, sentence string) string {
+	if !made || slices.Contains(notLeftStatuses, status) {
 		return ""
 	}
 	return sentence
@@ -226,14 +228,14 @@ func voiceExchanges(items []storage.VoiceItem) []*voiceExchangeView {
 			exchange := of(item)
 			exchange.Writes = append(exchange.Writes, voiceWriteView{
 				ID: item.ID, At: item.At, Act: item.Act, Name: item.Name, Status: item.Status,
-				Target: item.Target, Link: item.Link, Text: item.Text, Reason: item.Reason, Arguments: argumentText(item.Arguments), LeftTheUnit: leftTheUnit(item.Status, item.Link, writeLeftTheUnit),
+				Target: item.Target, Link: item.Link, Text: item.Text, Reason: item.Reason, Arguments: argumentText(item.Arguments), LeftTheUnit: leftTheUnit(item.Status, item.Link != "", writeLeftTheUnit),
 			})
 		case "message":
 			exchange := of(item)
 			messages[item.ID] = place{exchange, len(exchange.Messages)}
 			exchange.Messages = append(exchange.Messages, voiceMessageView{
 				ID: item.ID, At: item.At, Act: item.Act, Name: item.Name, Status: item.Status, Reason: item.Reason,
-				Target: item.Target, Text: item.Text, Arguments: argumentText(item.Arguments), LeftTheUnit: leftTheUnit(item.Status, item.EventID, messageLeftTheUnit), Replies: []voiceReplyView{},
+				Target: item.Target, Text: item.Text, Arguments: argumentText(item.Arguments), LeftTheUnit: leftTheUnit(item.Status, item.EventID != "" || item.MovedQuestionSent(), messageLeftTheUnit), Replies: []voiceReplyView{},
 			})
 		}
 	}

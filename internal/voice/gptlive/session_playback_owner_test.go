@@ -550,10 +550,11 @@ func waitOwnerPlayback(t *testing.T, active *speech, ready func() bool) {
 }
 
 // gatedIdleClose is the Output's idle close in the tests that hold the
-// stream's next write (ownerGatedStream): after the first answer drains, the
-// Output writes silence until it has been idle this long, and the test sets
-// the hold between. With the default 300 ms, a test descheduled that long on
-// a loaded runner found the stream closed and its hold never entered.
+// stream's next write (ownerGatedStream, ownerOverlapStream): after the first
+// answer drains, the Output writes silence until it has been idle this long,
+// and the test sets the hold between. With the default 300 ms, a test
+// descheduled that long on a loaded runner found the stream closed and its
+// hold never entered.
 const gatedIdleClose = time.Minute
 
 type ownerGatedStream struct {

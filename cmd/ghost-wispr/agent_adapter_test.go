@@ -49,9 +49,9 @@ func TestAskAgentSendsOnTheNewSessionAfterATurnOffAndOn(t *testing.T) {
 		opened <- s
 		return s, nil
 	}
-	lifetime := &envoyLifetime{ctx: t.Context(), url: "http://127.0.0.1:1", store: conciergeStore(t), logger: discardLogger, opener: envoyOpener{open: open}}
+	lifetime := &envoyLifetime{ctx: t.Context(), url: "http://127.0.0.1:1", store: voiceStore(t), logger: discardLogger, opener: envoyOpener{open: open}}
 	t.Cleanup(func() { lifetime.Stop(context.Background()) })
-	store := conciergeStore(t)
+	store := voiceStore(t)
 	if err := store.CreateSession("meeting", time.Now()); err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +87,7 @@ func TestAskAgentSendsOnTheNewSessionAfterATurnOffAndOn(t *testing.T) {
 
 func TestAskAgentIsUnreachableWhileNoSessionIsOpen(t *testing.T) {
 	runParallel(t)
-	store := conciergeStore(t)
+	store := voiceStore(t)
 	if err := store.CreateSession("meeting", time.Now()); err != nil {
 		t.Fatal(err)
 	}

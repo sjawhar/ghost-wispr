@@ -25,9 +25,15 @@ func TestPlaybackWatcherKeepsWriteBeforeItReturns(t *testing.T) {
 				startupStream: startupStream{frames: make(chan struct{}, 32)},
 				gates:         make(chan *ownerWriteGate, 1),
 			}
-			out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
-				return stream, SampleRate, nil
-			}})
+			out := audio.NewOutput(audio.OutputConfig{
+				// The stream stays open on silence while the test holds its
+				// continuation write after the first audio drained
+				// (gatedIdleClose).
+				IdleClose: gatedIdleClose,
+				Open: func(string) (audio.PlaybackStream, int, error) {
+					return stream, SampleRate, nil
+				},
+			})
 			t.Cleanup(func() { _ = out.Close() })
 			s, conn := openGatedReviewSession(t, out)
 			s.removeSpeech()

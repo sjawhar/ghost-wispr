@@ -64,7 +64,7 @@ type amiUtterance struct {
 // speaker in an Aura-2 voice, with one of the probe's own sentences with
 // "whisper" or "mister" in it every probeInsertEvery. A false wake is a
 // stretch of results, up to and including a final, of which any wakes the
-// Supervisor's detector. It runs only with GHOST_WISPR_DEEPGRAM_API_KEY,
+// wake detector. It runs only with GHOST_WISPR_DEEPGRAM_API_KEY,
 // GHOST_WISPR_WAKE_PROBE_DIR and GHOST_WISPR_AMI_WORDS (the words folder of
 // AMI's manual annotations) set, and writes the corpus, every waking result
 // and a summary with each rate's 95% upper bound to the probe folder.

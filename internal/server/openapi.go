@@ -73,7 +73,7 @@ var configSchema = map[string]any{
 		"models": map[string]any{
 			"type":                 "object",
 			"readOnly":             true,
-			"description":          "GET only: what each role calls as the running process resolved its configuration, environment overrides included: the provider/model of live_transcription, batch_transcription, summarization, embedding, concierge and tts; tts_voice, the tts role's voice; gptlive, voice B's provider/model; and dgagent_provider, voice C's provider. An empty value is a role the configuration does not set. A PATCH cannot set it.",
+			"description":          "GET only: what each role calls as the running process resolved its configuration, environment overrides included: the provider/model of live_transcription, batch_transcription, summarization, embedding and tts; tts_voice, the tts role's voice; gptlive, voice B's provider/model; and dgagent_provider, voice C's provider. An empty value is a role the configuration does not set. A PATCH cannot set it.",
 			"additionalProperties": map[string]any{"type": "string"},
 		},
 		"providers": map[string]any{
@@ -115,7 +115,7 @@ var configSchema = map[string]any{
 		},
 		"tts": map[string]any{
 			"type":        "object",
-			"description": "Text-to-speech: what voice A and POST /api/tts/speak speak with. A change applies from the next speech, with no restart.",
+			"description": "Text-to-speech: what POST /api/tts/speak speaks with. A change applies from the next speech, with no restart.",
 			"properties": map[string]any{
 				"model": map[string]any{"type": "string", "description": "The provider/model, such as vertex-us/gemini-3.8-flash-tts; empty turns text-to-speech off. A model no provider serves is refused with 400. A new model speaks in its own default voice (voice becomes empty) unless the same patch names a voice."},
 				"voice": map[string]any{"type": "string", "description": "The model's voice, such as Kore; empty is the model's default"},
@@ -137,8 +137,8 @@ var configSchema = map[string]any{
 				},
 				"engine": map[string]any{
 					"type":        "string",
-					"enum":        []string{"tts", "gptlive", "dgagent"},
-					"description": "The voice that answers: tts (voice A, text-to-speech, with the tts role), gptlive (voice B, speech-to-speech: OpenAI GPT-Live) or dgagent (voice C, voice agent: Deepgram)",
+					"enum":        []string{"gptlive", "dgagent"},
+					"description": "The voice that answers: gptlive (voice B, speech-to-speech: OpenAI GPT-Live) or dgagent (voice C, voice agent: Deepgram). The removed tts (voice A) is taken as gptlive, with a warning in the journal",
 				},
 			},
 		},
@@ -254,7 +254,7 @@ var voiceExchangeSchema = map[string]any{
 			"target":        map[string]any{"type": "string", "description": "The agent it went to, as its Envoy address"},
 			"text":          map[string]any{"type": "string"},
 			"arguments":     map[string]any{"type": "string", "description": "Exact argument text supplied by the model before target normalization, including malformed JSON; empty for older records or an empty call"},
-			"left_the_unit": map[string]any{"type": "string", "description": "The sentence the page shows beside a message that left the unit: no delete on the Pi reaches it. Absent when it did not leave: no Envoy event id, or status held, cancelled, refused, unreachable or error"},
+			"left_the_unit": map[string]any{"type": "string", "description": "The sentence the page shows beside a message that left the unit: no delete on the Pi reaches it. Absent when it did not leave: no Envoy event id (a question moved from the Concierge's ledger counts as sent when its row proved the send), or status held, cancelled, refused, unreachable or error"},
 			"replies":       map[string]any{"type": "array", "description": "The agents' replies to it, as they came", "items": voiceReplySchema},
 		}, "left_the_unit", "reason")},
 		"replies": map[string]any{"type": "array", "description": "Replies that came in this exchange and answer no message of the page", "items": voiceReplySchema},
@@ -928,50 +928,6 @@ func OpenAPISpec() map[string]any {
 					},
 				},
 			},
-			"/api/sessions/{id}/voice-tasks": map[string]any{
-				"get": map[string]any{
-					"summary":     "List the questions to agents",
-					"description": "The questions the meeting voice sent the agents that hold issues, in this session and in the sessions merged into it, oldest first: the issue, the agent it went to, where each question stands, when it was asked and when its answer was spoken, and the agent's answer as written. The written answer is the agent's own text and can quote the asker. The unit keeps it with the session, and only deleting the session erases it.",
-					"tags":        []string{"sessions"},
-					"security":    apiSecurity,
-					"parameters": []map[string]any{
-						{
-							"name":        "id",
-							"in":          "path",
-							"description": "Session ID",
-							"required":    true,
-							"schema":      map[string]any{"type": "string"},
-						},
-					},
-					"responses": map[string]any{
-						"200": map[string]any{
-							"description": "The session's questions to agents, oldest first; an empty list when the voice asked none",
-							"content": map[string]any{
-								"application/json": map[string]any{
-									"schema": map[string]any{
-										"type": "array",
-										"items": map[string]any{
-											"type":     "object",
-											"required": []string{"id", "issue_key", "holder", "state", "asked_at", "answer_written"},
-											"properties": map[string]any{
-												"id":             map[string]any{"type": "string", "description": "The Envoy event id of the message that carried the question"},
-												"issue_key":      map[string]any{"type": "string", "description": "The issue the question is about"},
-												"holder":         map[string]any{"type": "string", "description": "The agent the question went to, as its Envoy address (session:<id>)"},
-												"state":          map[string]any{"type": "string", "enum": []string{"working", "done", "cancelled", "replaced"}, "description": "working: no answer yet; done: the agent answered; cancelled: the exchange that asked ended before an answer; replaced: a later question to the same agent took its place"},
-												"asked_at":       map[string]any{"type": "string", "format": "date-time"},
-												"spoken_at":      map[string]any{"type": "string", "format": "date-time", "description": "When the voice spoke the answer; absent until it does"},
-												"answer_written": map[string]any{"type": "string", "description": "The agent's answer as written, in plain text; empty until it answers. A cancelled or replaced question keeps an answer that came after"},
-											},
-										},
-									},
-								},
-							},
-						},
-						"403": map[string]any{"description": "Invalid session id"},
-						"404": map[string]any{"description": "No such session"},
-					},
-				},
-			},
 			"/api/sessions/{id}/voice-record": map[string]any{
 				"get": map[string]any{
 					"summary":     "List the meeting voice's record",
@@ -1002,78 +958,6 @@ func OpenAPISpec() map[string]any {
 						"403": map[string]any{"description": "Invalid session id"},
 						"404": map[string]any{"description": "No such session"},
 						"500": map[string]any{"description": "The record could not be read"},
-					},
-				},
-			},
-			"/api/sessions/{id}/joined-agents": map[string]any{
-				"get": map[string]any{
-					"summary":     "List the agents that joined the meeting",
-					"description": "The agents that joined this recording session's meeting and have not left, in the order they joined. An agent joins, asks for the floor and leaves with Envoy messages to the unit's own Envoy session; it leaves when it says so, when the session ends, or when Envoy lists it as not live for 10 minutes. The list lives only while the session records: an ended session lists none.",
-					"tags":        []string{"sessions"},
-					"security":    apiSecurity,
-					"parameters": []map[string]any{
-						{
-							"name":        "id",
-							"in":          "path",
-							"description": "Session ID",
-							"required":    true,
-							"schema":      map[string]any{"type": "string"},
-						},
-					},
-					"responses": map[string]any{
-						"200": map[string]any{
-							"description": "The joined agents; an empty list when none joined, or the meeting voice is off",
-							"content": map[string]any{
-								"application/json": map[string]any{
-									"schema": map[string]any{
-										"type": "array",
-										"items": map[string]any{
-											"type":     "object",
-											"required": []string{"agent", "issue_key", "title", "joined_at"},
-											"properties": map[string]any{
-												"agent":     map[string]any{"type": "string", "description": "The agent's Envoy session id"},
-												"issue_key": map[string]any{"type": "string", "description": "The issue it joined on; empty when it named none"},
-												"title":     map[string]any{"type": "string", "description": "The issue's title, else the agent's Envoy title"},
-												"joined_at": map[string]any{"type": "string", "format": "date-time"},
-											},
-										},
-									},
-								},
-							},
-						},
-						"403": map[string]any{"description": "Invalid session id"},
-					},
-				},
-			},
-			"/api/voice/join-message": map[string]any{
-				"get": map[string]any{
-					"summary":     "The message that tells an agent to join the meeting",
-					"description": "The message a person sends an agent through Dispatch (the Agents page, or dispatch send-to-agent) to have it join the meeting the unit records: the unit's Envoy session id and the whole floor protocol, so an agent with an older copy of the Ghost Wispr skill can follow it. It changes nothing.",
-					"tags":        []string{"voice"},
-					"security":    apiSecurity,
-					"parameters": []map[string]any{
-						{
-							"name":        "issue",
-							"in":          "query",
-							"description": "The issue the agent joins on, such as ABC-12; its key becomes a keyterm of the live transcript and names the agent in the room",
-							"schema":      map[string]any{"type": "string"},
-						},
-					},
-					"responses": map[string]any{
-						"200": map[string]any{
-							"description": "The join message",
-							"content": map[string]any{
-								"application/json": map[string]any{
-									"schema": map[string]any{
-										"type":       "object",
-										"required":   []string{"message"},
-										"properties": map[string]any{"message": map[string]any{"type": "string"}},
-									},
-								},
-							},
-						},
-						"400": map[string]any{"description": "issue is not an issue key"},
-						"503": map[string]any{"description": "No agent can join now: the meeting voice is off, or the unit has no Envoy session"},
 					},
 				},
 			},
@@ -1298,7 +1182,7 @@ func OpenAPISpec() map[string]any {
 			"/api/status": map[string]any{
 				"get": map[string]any{
 					"summary":     "Get system status",
-					"description": "Get current system status: paused (the pause switch, on in both listening and closed), capturing (the microphone is capturing and audio is flowing), listener_ready (whether a pause would go to listening now: the paused listener is on, its spotter has loaded and the Jabra's button is attached; a pause before then closes the microphone, and it stays closed once the listener is ready), capture_state (paused while the microphone is closed, listening while the switch is off and only the paused listener holds the microphone, for the start phrase alone, with the light off, light_unavailable while the switch is on but the recording light is missing or does not read back red, so nothing is captured until it does, link_lost while the switch is on but a call's link to the call bridge is lost, also from a start in the middle of a call, so nothing is captured until the bridge links again or the call ends 2 minutes 15 seconds after the loss, resuming from a resume until the microphone has started, or the start failed, for at most 30 seconds, or for as long as the microphone waits for speech on the Jabra to end before it opens, stalled, mic_unavailable, no_audio once no audio has reached the recording for 2 seconds: the microphone is closed, and the recording light off, until it opens again, or capturing), kept_raw_recordings and kept_raw_bytes (every raw recording the app keeps in the audio directory: those of sessions that ended without a recording, which it tries again to save after every Drive sync sweep, those beside a saved recording, which it erases once Drive has it, and those it neither saves nor erases; a warning that tells these apart once they take more than a tenth of the audio budget, or as soon as there is one when the budget is 0, no limit), kept_raw_by_hand (the sessions of the raw recordings the app neither saves nor erases, which wait for a person to recover or delete them), gc_hold (null, or the last GC pass held back because it could not check that Drive still has the sessions: reason, since, disk_used_bytes and disk_total_bytes of the audio directory's filesystem; with a warning), unverified_sessions (sessions synced by an earlier version that GC keeps until a sync re-checks their documents on Drive; with a warning while there are any), unit_only_sessions (sessions marked REMOTE_DELETED whose audio is still on this unit: their Drive folder is gone or unreadable, so the unit holds the only copy; with a warning while there are any, until a retry syncs them), notices (what the web UI shows apart from warnings, about a state the configuration chose: while it names an Envoy hub (envoy_hub_url) with envoy_enabled false, one notice says no session event goes to the hub and each completed summary waits until Envoy is on again, and, with no concierge.envoy_url, that the voice cannot ask an issue's agent; empty otherwise), the active session, and call: the call and the call bridge's link, as the 200 answer's schema gives them",
+					"description": "Get current system status: paused (the pause switch, on in both listening and closed), capturing (the microphone is capturing and audio is flowing), listener_ready (whether a pause would go to listening now: the paused listener is on, its spotter has loaded and the Jabra's button is attached; a pause before then closes the microphone, and it stays closed once the listener is ready), capture_state (paused while the microphone is closed, listening while the switch is off and only the paused listener holds the microphone, for the start phrase alone, with the light off, light_unavailable while the switch is on but the recording light is missing or does not read back red, so nothing is captured until it does, link_lost while the switch is on but a call's link to the call bridge is lost, also from a start in the middle of a call, so nothing is captured until the bridge links again or the call ends 2 minutes 15 seconds after the loss, resuming from a resume until the microphone has started, or the start failed, for at most 30 seconds, or for as long as the microphone waits for speech on the Jabra to end before it opens, stalled, mic_unavailable, no_audio once no audio has reached the recording for 2 seconds: the microphone is closed, and the recording light off, until it opens again, or capturing), kept_raw_recordings and kept_raw_bytes (every raw recording the app keeps in the audio directory: those of sessions that ended without a recording, which it tries again to save after every Drive sync sweep, those beside a saved recording, which it erases once Drive has it, and those it neither saves nor erases; a warning that tells these apart once they take more than a tenth of the audio budget, or as soon as there is one when the budget is 0, no limit), kept_raw_by_hand (the sessions of the raw recordings the app neither saves nor erases, which wait for a person to recover or delete them), gc_hold (null, or the last GC pass held back because it could not check that Drive still has the sessions: reason, since, disk_used_bytes and disk_total_bytes of the audio directory's filesystem; with a warning), unverified_sessions (sessions synced by an earlier version that GC keeps until a sync re-checks their documents on Drive; with a warning while there are any), unit_only_sessions (sessions marked REMOTE_DELETED whose audio is still on this unit: their Drive folder is gone or unreadable, so the unit holds the only copy; with a warning while there are any, until a retry syncs them), notices (what the web UI shows apart from warnings, about a state the configuration chose: while it names an Envoy hub (envoy_hub_url) with envoy_enabled false, one notice says no session event goes to the hub and each completed summary waits until Envoy is on again, and, with no voice.envoy_url, that the voice cannot ask an agent; empty otherwise), the active session, and call: the call and the call bridge's link, as the 200 answer's schema gives them",
 					"tags":        []string{"system"},
 					"security":    apiSecurity,
 					"responses": map[string]any{

@@ -141,7 +141,7 @@ func TestAReplyGoesInAsThinkingWithTheSoundAndLED2(t *testing.T) {
 	rec, light := &liveHeldRecord{}, &liveHeldLight{}
 	r := newLiveRig(t, func(r *liveRig) { r.rec = rec; r.waiting = light })
 	c := r.wake("check the bridge")
-	_, _, _ = rec.AddVoiceItem(storage.VoiceItem{SessionID: "sess-1", Kind: "message", EventID: "ask-1", At: time.Now()})
+	_, _, _ = rec.AddVoiceItem(storage.VoiceItem{SessionID: "sess-1", Kind: "message", Act: "a1", EventID: "ask-1", At: time.Now()})
 	m := &envoy.Message{EventID: "reply-1", SourceSession: "agent-1", InReplyTo: "ask-1", Text: "The bridge is ready."}
 	if err := r.l.Deliver(context.Background(), m); err != nil {
 		t.Fatal(err)

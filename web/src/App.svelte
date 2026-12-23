@@ -14,9 +14,7 @@
     appState,
     applySegmentDeletion,
     beginSessionDetailRequest,
-    loadJoinedAgents,
     loadVoiceRecord,
-    loadVoiceTasks,
     removeSession,
     setCall,
     setCapturing,
@@ -66,14 +64,11 @@
     setSessionsForDate(date, sessions)
   }
 
-  // The session's page: its detail and, beside it, its voice record, its
-  // questions to agents and its joined agents, whose reads never hold the
-  // detail back.
+  // The session's page: its detail and, beside it, its voice record, whose
+  // read never holds the detail back.
   async function fetchAndStoreSession(id: string): Promise<void> {
     const requestVersion = beginSessionDetailRequest(id)
     void loadVoiceRecord(id)
-    void loadVoiceTasks(id)
-    void loadJoinedAgents(id)
     const detail = await fetchSession(id)
     setSessionDetailIfCurrent(detail, requestVersion)
   }
@@ -216,8 +211,6 @@
           try {
             const requestVersion = beginSessionDetailRequest(status.active_session_id)
             void loadVoiceRecord(status.active_session_id)
-            void loadVoiceTasks(status.active_session_id)
-            void loadJoinedAgents(status.active_session_id)
             const detail = await fetchSession(status.active_session_id)
             if (setSessionDetailIfCurrent(detail, requestVersion)) {
               setLiveSegmentsForSession(
@@ -359,7 +352,6 @@
         dates={appState.dates}
         sessionsByDate={appState.sessionsByDate}
         sessionDetails={appState.sessionDetails}
-        voiceTasks={appState.voiceTasks}
         presets={appState.presets}
         {expandedSessionId}
         {onToggleSession}

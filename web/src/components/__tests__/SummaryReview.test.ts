@@ -38,7 +38,6 @@ function summaries(source: string, status: SummaryStatus, expanded: boolean) {
     detail: { session, segments: [] },
     expanded,
     presets: {},
-    voiceTasks: undefined,
     onToggle: vi.fn(),
     onLoadDetail: vi.fn(),
     onResummarize: vi.fn(),

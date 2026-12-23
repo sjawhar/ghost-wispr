@@ -76,6 +76,18 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 			}
 			return l.notice(ctx, message, "Nobody in the room heard this message. Its meeting was deleted or the original message is unknown; do not quote a deleted meeting.")
 		}
+		// A moved question keeps its first answer; a message the voice sent
+		// takes each reply by event ID.
+		if original.MovedQuestion() {
+			answered, err := hasReply(rec, &original)
+			if err != nil {
+				return fmt.Errorf("voice: find the replies to a moved question: %w", err)
+			}
+			if answered {
+				l.logf("voice: message %s from %s answers a question the Concierge asked, which keeps its first answer", message.EventID, message.SourceSession)
+				return nil
+			}
+		}
 	}
 
 	sessionID := l.sessionNow()
@@ -171,6 +183,20 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 		return l.deliverContext(ctx, item.SessionID, item.Text)
 	}
 	return nil
+}
+
+// hasReply reports whether the record holds a reply to message.
+func hasReply(rec Recorder, message *storage.VoiceItem) (bool, error) {
+	items, err := rec.VoiceItems(message.SessionID)
+	if err != nil {
+		return false, err
+	}
+	for i := range items {
+		if items[i].Kind == "reply" && items[i].ReplyTo != nil && *items[i].ReplyTo == message.ID {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (l *Loop) retryHeldContext(ctx context.Context, item *storage.VoiceItem) error {
@@ -333,11 +359,13 @@ func (l *Loop) signalHeldLocked(sessionID string, sound bool) {
 		}
 	})
 	if sound {
-		l.playWhenLocked(AnswerChime(), func(at monoclock.Stamp) {
+		if s := l.playWhenLocked(AnswerChime(), func(at monoclock.Stamp) {
 			l.mu.Lock()
 			defer l.unlock()
 			l.timingLocked("answer_chime", sessionID, at)
-		}, l.cfg.Red, sessionID)
+		}, l.cfg.Red, sessionID); s != nil {
+			s.answer = true
+		}
 	}
 	l.timingLocked("answer_ready", sessionID, monoclock.Now())
 	l.notifyLocked(EventAnswerReady, sessionID)
