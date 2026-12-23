@@ -97,10 +97,10 @@ func (c *Client) Ask(ctx context.Context, id string) (AskReply, error) {
 			State           string `json:"state"`
 			WaitingOnPerson string `json:"waiting_on_person"`
 			Answer          *struct {
-				User     string    `json:"user"`
-				Selected []string  `json:"selected"`
-				Text     *string   `json:"text"`
-				At       time.Time `json:"at"`
+				User     string     `json:"user"`
+				Selected []string   `json:"selected"`
+				Text     *string    `json:"text"`
+				At       answerTime `json:"at"`
 			} `json:"answer"`
 			Resolution *struct {
 				Kind string `json:"kind"`
@@ -112,7 +112,7 @@ func (c *Client) Ask(ctx context.Context, id string) (AskReply, error) {
 	}
 	reply := AskReply{State: answer.Ask.State, WaitingOn: answer.Ask.WaitingOnPerson}
 	if a := answer.Ask.Answer; a != nil {
-		reply.Answer = &AskAnswer{User: a.User, Selected: a.Selected, At: a.At}
+		reply.Answer = &AskAnswer{User: a.User, Selected: a.Selected, At: time.Time(a.At)}
 		if a.Text != nil {
 			reply.Answer.Text = *a.Text
 		}
@@ -121,4 +121,17 @@ func (c *Client) Ask(ctx context.Context, id string) (AskReply, error) {
 		reply.ResolvedKind = r.Kind
 	}
 	return reply, nil
+}
+
+// answerTime is an answer's "at". time.Time's own decode error quotes the
+// text it could not read, and a malformed "at" can hold the person's words.
+type answerTime time.Time
+
+func (t *answerTime) UnmarshalJSON(data []byte) error {
+	var at time.Time
+	if err := at.UnmarshalJSON(data); err != nil {
+		return errors.New(`the answer's "at" is not a time`)
+	}
+	*t = answerTime(at)
+	return nil
 }

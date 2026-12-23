@@ -186,7 +186,8 @@ func TestADateGivenInAnswerHoldsAgainstLaterNotes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SettleItemByAnswer(ctx, id, m.Generation, "2027-01-20", meetingClock.Add(time.Hour)); err != nil {
+	storeActionItems(t, store, m.ID, NotesActionItem{ItemID: id, Text: "Send the venue shortlist", Owner: "Ines", Due: "2027-01-08", Time: "0:00:00"})
+	if err := store.SettleItemByAnswer(ctx, id, &ItemAcceptance{Generation: m.Generation, Owner: "Ines", Due: "2027-01-20", At: meetingClock.Add(time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
 	n := storeActionItems(t, store, m.ID, NotesActionItem{ItemID: id, Text: "Send the venue shortlist", Owner: "Ines", Due: "2027-01-15", Time: "0:00:00"})
@@ -265,7 +266,7 @@ func TestStoreMeetingNotesKeepsAnItemsContact(t *testing.T) {
 	if got := contacts(); got[order] != "Priya" || got[numbers] != "" {
 		t.Fatalf("rows' contacts = %v, want Priya for item %d only", got, order)
 	}
-	if err := store.AssignItem(ctx, numbers, readMeeting(t, store, m.ID).Generation, "", "Omar"); err != nil {
+	if err := store.AssignItem(ctx, numbers, readMeeting(t, store, m.ID).Generation, "", "Omar", false); err != nil {
 		t.Fatal(err)
 	}
 	n = storeActionItems(t, store, m.ID,

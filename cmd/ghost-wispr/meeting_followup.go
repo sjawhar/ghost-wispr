@@ -8,11 +8,8 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/session"
 )
 
-// newMeetingFollowUp is the follow-up of meetings' action items (R10) over
-// the unit's parts: writes by writer, nil while the unit cannot write to
-// Dispatch, when the follow-up waits; organizers' replies read by the
-// summarizer of the settings saved last, none while summaries are off; and
-// the follow-up issue and the office's time zone of the settings saved last.
+// newMeetingFollowUp reads the summarizer and the settings saved last at each
+// pass, so a change to either reaches the next pass with no restart.
 func newMeetingFollowUp(store session.FollowUpStore, writer session.FollowUpDispatch, summaries *summarizers, cfgStore *config.Store, publicURL string, logger *slog.Logger) *session.FollowUp {
 	return &session.FollowUp{
 		Store:    store,

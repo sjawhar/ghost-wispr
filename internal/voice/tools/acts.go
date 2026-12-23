@@ -11,6 +11,7 @@ import (
 	"maps"
 	"net/mail"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -239,9 +240,10 @@ func (s *Set) projectOf(project, raw string) (key, refused string) {
 }
 
 // prepareItem reads the meeting and the item a file_item call files, before
-// the call is admitted. A filing the meeting record did not keep it records
-// again: a key Dispatch filed the item as, or that undo closed it, as
-// Set.filed holds it, or, after a restart, the voice record
+// the call is admitted. It first sends again the item's filings whose answer
+// was lost (recoverFilings). A filing the meeting record did not keep it
+// records again: a key Dispatch filed the item as, or that undo closed it,
+// as Set.filed holds it, or, after a restart, the voice record
 // (recordedFilings).
 func (s *Set) prepareItem(ctx context.Context, c *Call) Result {
 	var args actArgs
@@ -255,6 +257,9 @@ func (s *Set) prepareItem(ctx context.Context, c *Call) Result {
 	it, refusal, ok := s.meetingItemOf(ctx, &m, args.Item)
 	if !ok {
 		return refusal
+	}
+	if err := s.recoverFilings(ctx, it.ID); err != nil {
+		return resultFromError("the voice record read", err)
 	}
 	s.mu.Lock()
 	key, known := s.filed[it.ID]
@@ -472,9 +477,7 @@ func (s *Set) runAct(ctx context.Context, c *Call) Result {
 }
 
 func (s *Set) setActRow(a *Act, status, link, note string) {
-	if err := s.actConfig.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Status: status, Link: link, Reason: note}); err != nil {
-		s.logError("voice: recording act status", a.ID, err)
-	}
+	s.setRow(a.RowID, a.ID, &storage.VoiceItemUpdate{Status: status, Link: link, Reason: note})
 }
 
 // logError logs msg, of act when it names one, with err: through
@@ -701,17 +704,37 @@ func actText(a *Act, body string) string {
 	return body + "\n\n" + attribution(a)
 }
 
-// filingClaimer is the meeting store's claim on an item for filing
-// (storage.SQLiteStore.ClaimFiling), which the follow-up of a meeting's
-// items takes too, so the two never both file an item.
-type filingClaimer interface {
+// filingStore is the meeting store's claim on an item for filing, which the
+// follow-up of a meeting's items takes too, so the two never both file an
+// item, and its record of each filing the voice sent until Dispatch's answer
+// to it is recorded (storage.SQLiteStore.ClaimFiling, BeginVoiceFiling):
+// while a filing has no recorded answer, no other claim is taken.
+type filingStore interface {
 	ClaimFiling(ctx context.Context, itemID int64, token string, at time.Time) (bool, error)
 	ReleaseFiling(ctx context.Context, itemID int64, token string) error
+	BeginVoiceFiling(ctx context.Context, f *storage.VoiceFiling) error
+	VoiceFilings(ctx context.Context) ([]storage.VoiceFiling, error)
+	EndVoiceFiling(ctx context.Context, voiceItem int64) error
+}
+
+// filingToken is the claim of the file_item act of voice record row row. Act
+// ids start again in each session and at each start of the unit; the
+// record's row ids are never reused.
+func filingToken(row int64) string { return "voice:" + strconv.FormatInt(row, 10) }
+
+// writeKey is the Idempotency-Key of request n of act a, from its voice
+// record row, its session and its time, so no other request gets it: a
+// request changed after Dispatch refused the one before goes as the next n,
+// since Dispatch refuses a changed request under a key it holds.
+func writeKey(a *Act, n int) string {
+	return uuid.NewSHA1(uuid.NameSpaceOID, fmt.Appendf(nil, "ghost-wispr voice write %s %d %d %d", a.SessionID, a.RowID, a.At.UnixNano(), n)).String()
 }
 
 // executeAct makes admitted write a. Each error a call to another service
 // returns is marked with remote, so the record keeps only its remoteReason
-// (actReason).
+// (actReason). A file_item's request is kept, as it goes, before it is sent
+// (BeginVoiceFiling), so one whose answer is lost is sent again exactly
+// (RecoverFilings).
 func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) {
 	cfg := s.actConfig
 	switch a.Kind {
@@ -724,27 +747,35 @@ func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) 
 	if err := cfg.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: body}); err != nil {
 		return dispatch.Created{}, err
 	}
-	claimer, claims := cfg.Meetings.(filingClaimer)
-	claims = claims && a.Kind == "file_item"
-	if claims {
-		claimed, err := claimer.ClaimFiling(ctx, a.Item, "voice:"+a.ID, s.clock())
+	var n dispatch.NewIssue
+	var filing storage.VoiceFiling
+	if a.Kind == "file_issue" || a.Kind == "file_item" {
+		n = dispatch.NewIssue{Project: a.Project, Title: a.Title, Parent: a.Parent, Body: body}
+		filing = storage.VoiceFiling{VoiceItem: a.RowID, ItemID: a.Item, IdempotencyKey: writeKey(a, 1), Project: n.Project, Title: n.Title, Parent: n.Parent, Body: n.Body}
+	}
+	filings, files := cfg.Meetings.(filingStore)
+	files = files && a.Kind == "file_item"
+	if files {
+		claimed, err := filings.ClaimFiling(ctx, a.Item, filingToken(a.RowID), s.clock())
 		if err != nil {
 			return dispatch.Created{}, err
 		}
 		if !claimed {
-			return dispatch.Created{}, fmt.Errorf("item %d is being filed now by Ghost Wispr's follow-up of the meeting", a.Item)
+			return dispatch.Created{}, fmt.Errorf("item %d is being filed now, by Ghost Wispr's follow-up of the meeting or by an earlier filing Dispatch has not answered", a.Item)
+		}
+		if err := filings.BeginVoiceFiling(ctx, &filing); err != nil {
+			if err := filings.ReleaseFiling(context.WithoutCancel(ctx), a.Item, filingToken(a.RowID)); err != nil {
+				s.logError("voice: releasing an item's filing claim", a.ID, err)
+			}
+			return dispatch.Created{}, err
 		}
 	}
 	a.sent = true
 	switch a.Kind {
 	case "file_issue", "file_item":
-		n := dispatch.NewIssue{Project: a.Project, Title: a.Title, Parent: a.Parent, Body: body}
-		created, err := cfg.Writer.CreateIssue(ctx, n)
-		var refusal *dispatch.Refusal
-		if claims && created.Key == "" && (errors.As(err, &refusal) || errors.Is(err, dispatch.ErrParentRefused)) {
-			if err := claimer.ReleaseFiling(context.WithoutCancel(ctx), a.Item, "voice:"+a.ID); err != nil {
-				s.logError("voice: releasing an item's filing claim", a.ID, err)
-			}
+		created, err := cfg.Writer.CreateIssue(dispatch.WithIdempotencyKey(ctx, filing.IdempotencyKey), n)
+		if files && created.Key == "" && nothingMade(err, false) {
+			s.forgetFiling(ctx, filings, &filing, a.ID)
 		}
 		// An item goes under its meeting's issue or nowhere, so only an
 		// issue the room asked for goes without the parent Dispatch refused.
@@ -754,10 +785,10 @@ func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) 
 			if err := cfg.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: n.Body}); err != nil {
 				return dispatch.Created{}, err
 			}
-			created, err = cfg.Writer.CreateIssue(ctx, n)
+			created, err = cfg.Writer.CreateIssue(dispatch.WithIdempotencyKey(ctx, writeKey(a, 2)), n)
 		}
-		if a.Kind == "file_item" && created.Key != "" {
-			s.markFiled(ctx, a, created.Key)
+		if a.Kind == "file_item" && created.Key != "" && s.markFiled(ctx, a, created.Key) && files {
+			s.endFiling(ctx, filings, a.RowID, a.ID)
 		}
 		return created, remote("the Dispatch write", err)
 	case "comment":
@@ -771,18 +802,196 @@ func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) 
 	}
 }
 
+// nothingMade reports whether err, Dispatch's answer to a filing's request
+// with no issue, says it made nothing: a refusal (4xx), the parent refused,
+// or, for a request sent the first time, no session to send it as. A
+// request sent again (resent) gets its first answer replayed, a refusal
+// included; its KEY_REUSED refuses only a changed request and says nothing
+// of the first. Any other failure, a 5xx among them, leaves what was made
+// unknown.
+func nothingMade(err error, resent bool) bool {
+	var refusal *dispatch.Refusal
+	switch {
+	case errors.Is(err, dispatch.ErrParentRefused):
+		return true
+	case errors.As(err, &refusal):
+		return refusal.Status >= 400 && refusal.Status < 500 && (!resent || refusal.Code != "KEY_REUSED")
+	default:
+		return !resent && errors.Is(err, dispatch.ErrNoActor)
+	}
+}
+
+// forgetFiling ends filing f and then its claim, so the item can be filed
+// again under a new key: its request made nothing, or an undo closed the
+// issue it made. A filing that stays keeps the claim: the next recovery
+// sends it again and frees it.
+func (s *Set) forgetFiling(ctx context.Context, filings filingStore, f *storage.VoiceFiling, act string) {
+	ctx = context.WithoutCancel(ctx)
+	if err := filings.EndVoiceFiling(ctx, f.VoiceItem); err != nil {
+		s.logError("voice: forgetting a filing", act, err)
+		return
+	}
+	if err := filings.ReleaseFiling(ctx, f.ItemID, filingToken(f.VoiceItem)); err != nil {
+		s.logError("voice: releasing an item's filing claim", act, err)
+	}
+}
+
 // markFiled records that Dispatch filed a's item as key, confirmed or not,
 // so a second "file these" does not file it twice: in Set.filed, and in the
 // meeting record. When the record does not take it, the voice is told, and
-// the next file_item of the item records it again (prepareItem).
-func (s *Set) markFiled(ctx context.Context, a *Act, key string) {
+// the next file_item of the item records it again (prepareItem). It reports
+// whether the meeting record took it.
+func (s *Set) markFiled(ctx context.Context, a *Act, key string) bool {
 	s.mu.Lock()
 	s.filed[a.Item] = key
 	s.mu.Unlock()
 	if err := s.actConfig.Meetings.MarkFiled(context.WithoutCancel(ctx), a.Item, key); err != nil {
 		s.logError("voice: recording a filed item", a.ID, err)
 		a.note = fmt.Sprintf("The meeting record did not keep item %d as filed as %s, so Wispr keeps it until the record does: the item is not filed again.", a.Item, key)
+		return false
 	}
+	return true
+}
+
+// recoveredReason is what the row of an act recovered by RecoverFilings
+// keeps: its row read unknown or failed before.
+const recoveredReason = "Dispatch's answer was lost; the same request, sent again under its idempotency key, got it"
+
+// RecoverFilings sends again each file_item request whose answer from
+// Dispatch was never recorded: the unit stopped, or the answer was lost,
+// after it went out. It goes exactly as kept, under its key, so Dispatch
+// replays its first answer and makes nothing twice: the issue Dispatch made
+// is recorded as the item's filing and the act's link; a refusal frees the
+// item to be filed under a new key; any other answer leaves the filing for
+// the next pass. A filing whose item an act or another recovery is filing
+// now is left to it, and no act files the item while its filing goes again
+// (Set.filing). Dispatch keeps a key for a time it does not document, so the
+// unit runs this at its start and with each follow-up pass, and a file_item
+// runs it for its item first (prepareItem). With nothing to recover it is
+// one read of the record.
+func (s *Set) RecoverFilings(ctx context.Context) {
+	if err := s.recoverFilings(ctx, 0); err != nil {
+		s.logError("voice: sending again the filings Dispatch did not answer", "", err)
+	}
+}
+
+// recoverFilings is RecoverFilings, of item's filings only when item is not
+// 0.
+func (s *Set) recoverFilings(ctx context.Context, item int64) error {
+	filings, ok := s.actConfig.Meetings.(filingStore)
+	if !ok || s.actConfig.Writer == nil || s.actConfig.Store == nil {
+		return nil
+	}
+	pending, err := filings.VoiceFilings(ctx)
+	if err != nil {
+		return err
+	}
+	for i := range pending {
+		if item != 0 && pending[i].ItemID != item {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		s.resendFiling(ctx, filings, &pending[i])
+	}
+	return nil
+}
+
+// resendFiling records filing f's answer, unless its item is being filed
+// now: the one its act's row holds, or, when the row holds none, the one
+// Dispatch gives its request sent again (RecoverFilings).
+func (s *Set) resendFiling(ctx context.Context, filings filingStore, f *storage.VoiceFiling) {
+	s.mu.Lock()
+	if s.filing[f.ItemID] != "" {
+		s.mu.Unlock()
+		return
+	}
+	s.filing[f.ItemID] = f.Act
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.filing, f.ItemID)
+		s.mu.Unlock()
+	}()
+	if key, _, _ := strings.Cut(strings.TrimPrefix(f.Link, "dispatch://"), "/"); key != "" {
+		s.recordRowsAnswer(ctx, filings, f, key)
+		return
+	}
+	created, err := s.actConfig.Writer.CreateIssue(dispatch.WithIdempotencyKey(ctx, f.IdempotencyKey), dispatch.NewIssue{Project: f.Project, Title: f.Title, Parent: f.Parent, Body: f.Body})
+	switch {
+	case created.Key != "":
+		s.recordRecovered(ctx, filings, f, created, err)
+	case nothingMade(err, true):
+		s.setRow(f.VoiceItem, f.Act, &storage.VoiceItemUpdate{Status: string(StatusError), Reason: remoteReason("the Dispatch write", err)})
+		s.forgetFiling(ctx, filings, f, f.Act)
+	default:
+		s.logError("voice: sending again a filing Dispatch did not answer", f.Act, errors.New(remoteReason("the Dispatch write", err)))
+	}
+}
+
+// recordRowsAnswer records key, the issue the act's row holds as Dispatch's
+// answer to filing f, which the meeting record did not take (markFiled), as
+// the item's filing. When this function set holds the item otherwise since,
+// undone or filed as another issue (Set.filed), the filing is over.
+func (s *Set) recordRowsAnswer(ctx context.Context, filings filingStore, f *storage.VoiceFiling, key string) {
+	s.mu.Lock()
+	filed, known := s.filed[f.ItemID]
+	if !known {
+		s.filed[f.ItemID], filed = key, key
+	}
+	s.mu.Unlock()
+	if filed != key {
+		s.endFiling(ctx, filings, f.VoiceItem, f.Act)
+		return
+	}
+	s.markRecovered(ctx, filings, f, key, true)
+}
+
+// recordRecovered records created, the issue Dispatch made for filing f, as
+// runAct records an answer that came: on the act's row, then as the item's
+// filing and in the meeting's issues.
+func (s *Set) recordRecovered(ctx context.Context, filings filingStore, f *storage.VoiceFiling, created dispatch.Created, err error) {
+	s.mu.Lock()
+	s.filed[f.ItemID] = created.Key
+	s.mu.Unlock()
+	update := &storage.VoiceItemUpdate{Status: string(StatusOK), Link: created.Link, Reason: recoveredReason}
+	if err != nil {
+		update.Status, update.Reason = string(StatusError), remoteReason("the Dispatch write", err)
+	}
+	s.markRecovered(ctx, filings, f, created.Key, s.setRow(f.VoiceItem, f.Act, update))
+	s.nameWrittenIssue(ctx, f.SessionID, created.Key, f.Act)
+}
+
+// markRecovered records key in the meeting record as the issue filed for
+// filing f's item, and ends the filing once the act's row holds it too
+// (rowTook): until both hold it, the next pass records it again.
+func (s *Set) markRecovered(ctx context.Context, filings filingStore, f *storage.VoiceFiling, key string, rowTook bool) {
+	if err := s.actConfig.Meetings.MarkFiled(context.WithoutCancel(ctx), f.ItemID, key); err != nil {
+		s.logError("voice: recording a filed item", f.Act, err)
+		return
+	}
+	if rowTook {
+		s.endFiling(ctx, filings, f.VoiceItem, f.Act)
+	}
+}
+
+// endFiling ends the filing of voice record row row, of act: the meeting
+// record holds its answer, or this function set holds the item otherwise.
+func (s *Set) endFiling(ctx context.Context, filings filingStore, row int64, act string) {
+	if err := filings.EndVoiceFiling(context.WithoutCancel(ctx), row); err != nil {
+		s.logError("voice: forgetting an answered filing", act, err)
+	}
+}
+
+// setRow applies u to voice record row id, of act, and reports whether the
+// record took it.
+func (s *Set) setRow(id int64, act string, u *storage.VoiceItemUpdate) bool {
+	if err := s.actConfig.Store.SetVoiceItem(id, u); err != nil {
+		s.logError("voice: recording act status", act, err)
+		return false
+	}
+	return true
 }
 
 // putNotes records the request for meeting a.Meeting's notes on issue
@@ -864,6 +1073,9 @@ func (s *Set) executeUndo(ctx context.Context, a *Act) (dispatch.Created, error)
 		err = remote("the Dispatch write", s.actConfig.Writer.CloseIssue(ctx, key, reason))
 		if err == nil && row.Name == "file_item" {
 			s.markUndone(a.SessionID, row.Act, a.ID)
+			if filings, ok := s.actConfig.Meetings.(filingStore); ok {
+				s.forgetFiling(ctx, filings, &storage.VoiceFiling{VoiceItem: row.ID, ItemID: rowArgs(&row).Item}, row.Act)
+			}
 			if err := s.unfile(ctx, &row, key); err != nil {
 				return dispatch.Created{Key: key, Link: row.Link}, &madeError{err}
 			}

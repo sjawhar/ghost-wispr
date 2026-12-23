@@ -3,6 +3,7 @@ package storage
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -99,11 +100,14 @@ func TestFollowUpSkipsNotesMadeBeforeIt(t *testing.T) {
 }
 
 // TestBeginFollowUpWriteRecordsAWriteOnceBeforeItIsSent fails if a write
-// begun again for the same item, kind, issue and person makes a second row
-// or a second idempotency key, so a write sent again after a lost answer
-// would be made twice; if a write for another person is folded into it; or
-// if an ask is listed to read before Dispatch made it, or no longer listed
-// once answered while its item stays open to a replaced answer.
+// begun again for the same item, kind, issue, person and role makes a second
+// row or a second idempotency key, or takes the request it is begun with in
+// place of the one stored first, so a write sent again after a lost answer
+// would be made twice or refused as a changed request; if a write for another
+// person or role is folded into it; if its request stays once Dispatch's
+// answer is recorded; or if an ask is listed to read before Dispatch made
+// it, or no longer listed once answered while its item stays open to a
+// replaced answer.
 func TestBeginFollowUpWriteRecordsAWriteOnceBeforeItIsSent(t *testing.T) {
 	runParallel(t)
 	store := newTestSQLiteStore(t)
@@ -115,28 +119,35 @@ func TestBeginFollowUpWriteRecordsAWriteOnceBeforeItIsSent(t *testing.T) {
 		t.Fatalf("items = %+v, %v", items, err)
 	}
 	item := items[0].ID
-	ask := FollowUpWrite{MeetingID: m.ID, ItemID: item, Kind: FollowUpOwnerAsk, Target: "SANDBOX-1", AskedOf: "Mara@Example.test", Role: RoleOwner, NotesVersion: 1}
+	ask := FollowUpWrite{MeetingID: m.ID, ItemID: item, Kind: FollowUpOwnerAsk, Target: "SANDBOX-1", AskedOf: "Mara@Example.test", Role: RoleOwner, NotesVersion: 1, Request: `{"first":1}`}
 	first, err := store.BeginFollowUpWrite(ctx, ask, meetingClock)
-	if err != nil || first.DispatchID != "" || first.IdempotencyKey == "" || first.AskedOf != "mara@example.test" {
-		t.Fatalf("the begun write = %+v, %v; want no Dispatch id yet, a key, the recipient in lower case", first, err)
+	if err != nil || first.DispatchID != "" || first.IdempotencyKey == "" || first.AskedOf != "mara@example.test" || first.Request != ask.Request {
+		t.Fatalf("the begun write = %+v, %v; want no Dispatch id yet, a key, the recipient in lower case, its request", first, err)
 	}
 	if asks, err := store.FollowUpAsksToRead(ctx); err != nil || len(asks) != 0 {
 		t.Fatalf("asks to read before Dispatch made one = %+v, %v; want none", asks, err)
 	}
-	again, err := store.BeginFollowUpWrite(ctx, ask, meetingClock.Add(time.Minute))
-	if err != nil || again.ID != first.ID || again.IdempotencyKey != first.IdempotencyKey {
-		t.Fatalf("the same write begun again = %+v, %v; want row %d with key %s", again, err, first.ID, first.IdempotencyKey)
+	changed := ask
+	changed.Request = `{"second":2}`
+	again, err := store.BeginFollowUpWrite(ctx, changed, meetingClock.Add(time.Minute))
+	if err != nil || again.ID != first.ID || again.IdempotencyKey != first.IdempotencyKey || again.Request != ask.Request {
+		t.Fatalf("the same write begun again with another request = %+v, %v; want row %d with key %s and its first request", again, err, first.ID, first.IdempotencyKey)
 	}
 	other := ask
 	other.AskedOf = "lee@example.test"
 	if second, err := store.BeginFollowUpWrite(ctx, other, meetingClock); err != nil || second.ID == first.ID || second.IdempotencyKey == first.IdempotencyKey {
 		t.Fatalf("an ask of another person = %+v, %v; want a row and a key of its own", second, err)
 	}
+	asContact := ask
+	asContact.Role = RoleContact
+	if second, err := store.BeginFollowUpWrite(ctx, asContact, meetingClock); err != nil || second.ID == first.ID || second.IdempotencyKey == first.IdempotencyKey {
+		t.Fatalf("an ask of the same person in another role = %+v, %v; want a row and a key of its own", second, err)
+	}
 	if err := store.FinishFollowUpWrite(ctx, first.ID, "ask-1", 2, "abc", "", meetingClock); err != nil {
 		t.Fatal(err)
 	}
-	if made, err := store.BeginFollowUpWrite(ctx, ask, meetingClock); err != nil || made.DispatchID != "ask-1" || made.NotesVersion != 2 || made.ContentSHA256 != "abc" {
-		t.Fatalf("the write Dispatch made, begun again = %+v, %v; want ask-1 at version 2", made, err)
+	if made, err := store.BeginFollowUpWrite(ctx, ask, meetingClock); err != nil || made.DispatchID != "ask-1" || made.NotesVersion != 2 || made.ContentSHA256 != "abc" || made.Request != "" {
+		t.Fatalf("the write Dispatch made, begun again = %+v, %v; want ask-1 at version 2, its request gone", made, err)
 	}
 	asks, err := store.FollowUpAsksToRead(ctx)
 	if err != nil || len(asks) != 1 || asks[0].ID != first.ID {
@@ -161,6 +172,70 @@ func TestBeginFollowUpWriteRecordsAWriteOnceBeforeItIsSent(t *testing.T) {
 	}
 	if err := store.FinishFollowUpWrite(ctx, first.ID, "", 2, "", "", meetingClock); err == nil {
 		t.Fatal("a write was finished with no Dispatch id")
+	}
+}
+
+// TestAFollowUpWritesRequestGoesWithTheMeetingsWords fails if a write's
+// stored request, which holds the meeting's words, outlives its row when the
+// write is abandoned, or survives a deletion that moves the meeting to a new
+// generation; or if that deletion takes the row, whose key is what tells a
+// later answer from Dispatch where it belongs.
+func TestAFollowUpWritesRequestGoesWithTheMeetingsWords(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	m := endedMeetingWith(t, store, "s1", "We plan the rollout.")
+	storeTestNotes(t, store, &m)
+	comment := func(target string) FollowUpWrite {
+		t.Helper()
+		w, err := store.BeginFollowUpWrite(ctx, FollowUpWrite{MeetingID: m.ID, Kind: FollowUpDecisions, Target: target, NotesVersion: 1, Request: `{"body":"We try the canary rollout"}`}, meetingClock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return w
+	}
+	refused := comment("SANDBOX-1")
+	if err := store.AbandonFollowUpWrite(ctx, refused.ID); err != nil {
+		t.Fatal(err)
+	}
+	if writes, err := store.FollowUpWrites(ctx, m.ID); err != nil || len(writes) != 0 {
+		t.Fatalf("writes after the refused one was abandoned = %+v, %v; want none", writes, err)
+	}
+	pending := comment("SANDBOX-2")
+	if _, err := store.DB().Exec(`UPDATE sessions SET deletion_generation = deletion_generation + 1 WHERE id = 's1'`); err != nil {
+		t.Fatal(err)
+	}
+	writes, err := store.FollowUpWrites(ctx, m.ID)
+	if err != nil || len(writes) != 1 || writes[0].Request != "" || writes[0].IdempotencyKey != pending.IdempotencyKey {
+		t.Fatalf("writes after a deletion = %+v, %v; want the pending one with its key and no request", writes, err)
+	}
+}
+
+// TestBeginOrganizerAskRecordsEveryRowOrNone fails if an organizer's ask
+// whose second row cannot be recorded keeps its first: the ask would be sent
+// for part of its items, under a key a later begin of the rest cannot share.
+func TestBeginOrganizerAskRecordsEveryRowOrNone(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	m := endedMeetingWith(t, store, "s1", "We plan the rollout.")
+	storeTestNotes(t, store, &m)
+	items, err := store.FollowUpItems(ctx, m.ID)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("items = %+v, %v", items, err)
+	}
+	row := func(item int64, target string, ordinal int) FollowUpWrite {
+		return FollowUpWrite{MeetingID: m.ID, ItemID: item, Target: target, AskedOf: "omar@example.test", Ordinal: ordinal, IdempotencyKey: "organizer-key", NotesVersion: 1}
+	}
+	if _, err := store.BeginOrganizerAsk(ctx, []FollowUpWrite{row(items[0].ID, "SANDBOX-1", 1), row(items[0].ID+1, "", 2)}, meetingClock); err == nil {
+		t.Fatal("an organizer's ask with a row of no issue was begun")
+	}
+	if writes, err := store.FollowUpWrites(ctx, m.ID); err != nil || len(writes) != 0 {
+		t.Fatalf("writes after the failed begin = %+v, %v; want none", writes, err)
+	}
+	begun, err := store.BeginOrganizerAsk(ctx, []FollowUpWrite{row(items[0].ID, "SANDBOX-1", 1), row(items[0].ID+1, "SANDBOX-1", 2)}, meetingClock)
+	if err != nil || len(begun) != 2 || begun[0].IdempotencyKey != "organizer-key" || begun[1].IdempotencyKey != "organizer-key" || begun[1].Kind != FollowUpOrganizerAsk || begun[1].Role != RoleOrganizer {
+		t.Fatalf("the organizer's ask begun = %+v, %v; want both rows, one key, the organizer's", begun, err)
 	}
 }
 
@@ -191,8 +266,9 @@ func TestMeetingsOwingFollowUpListsAMeetingAnAnswerChanged(t *testing.T) {
 
 // TestSettleItemByAnswerSettlesOnlyAnItemOfTheCurrentNotes fails if an
 // answer's yes changes the item's owner, settles without a date, settles an
-// item of notes a deletion replaced or a filed one, or leaves its date open
-// to a later notes version.
+// item of notes a deletion replaced or a filed one, leaves its date open to a
+// later notes version, or stores an owner or a date holding a quotation mark,
+// which the notes would then quote.
 func TestSettleItemByAnswerSettlesOnlyAnItemOfTheCurrentNotes(t *testing.T) {
 	runParallel(t)
 	store := newTestSQLiteStore(t)
@@ -215,11 +291,17 @@ func TestSettleItemByAnswerSettlesOnlyAnItemOfTheCurrentNotes(t *testing.T) {
 	if err := store.MarkFiled(ctx, filed, "SANDBOX-3"); err != nil {
 		t.Fatal(err)
 	}
-	yes := func(owner, contact, newOwner, due string, generation int) ItemAcceptance {
-		return ItemAcceptance{Generation: generation, Owner: owner, Contact: contact, NewOwner: newOwner, Due: due, At: meetingClock}
+	yes := func(owner, contact, newOwner, due string, generation int) *ItemAcceptance {
+		return &ItemAcceptance{Generation: generation, Owner: owner, Contact: contact, NewOwner: newOwner, Due: due, At: meetingClock}
 	}
 	if err := store.SettleItemByAnswer(ctx, owned, yes("Mara", "", "", "", m.Generation)); err == nil {
 		t.Fatal("an item was settled with no date")
+	}
+	if err := store.SettleItemByAnswer(ctx, owned, yes("Mara", "", "", `by "Friday"`, m.Generation)); err == nil || errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("settling with a date holding a quotation mark = %v, want it refused", err)
+	}
+	if err := store.SettleItemByAnswer(ctx, declined, yes("Lee", "Priya", "Priya “P” Shah", "2026-12-02", m.Generation)); err == nil || errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("settling with an owner holding quotation marks = %v, want it refused", err)
 	}
 	if err := store.SettleItemByAnswer(ctx, owned, yes("Mara", "", "", "2026-12-01", m.Generation+1)); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("settling an item of another generation = %v, want sql.ErrNoRows", err)
@@ -269,8 +351,9 @@ func TestSettleItemByAnswerSettlesOnlyAnItemOfTheCurrentNotes(t *testing.T) {
 // TestAssignItemGivesTheOrganizersNameOnlyBeforeTheItemIsSettled fails if
 // an organizer's naming does not replace an owner who did not take the item,
 // give an outside owner's item its contact, or give an outside promise its
-// promiser said yes to a Theorem taker; or if it changes another settled
-// item or one of notes a deletion replaced.
+// promiser said yes to a Theorem taker; if it changes another settled item or
+// one of notes a deletion replaced; or if it stores an owner or a contact
+// holding a quotation mark, which the notes would then quote.
 func TestAssignItemGivesTheOrganizersNameOnlyBeforeTheItemIsSettled(t *testing.T) {
 	runParallel(t)
 	store := newTestSQLiteStore(t)
@@ -292,6 +375,12 @@ func TestAssignItemGivesTheOrganizersNameOnlyBeforeTheItemIsSettled(t *testing.T
 	}
 	if err := store.SettleItem(ctx, promised, "Ravi", "2026-12-03", meetingClock); err != nil {
 		t.Fatal(err)
+	}
+	if err := store.AssignItem(ctx, outside, m.Generation, "", "«Priya»", false); err == nil || errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("assigning a contact holding quotation marks = %v, want it refused", err)
+	}
+	if err := store.AssignItem(ctx, declined, m.Generation, `"Omar"`, "", false); err == nil || errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("assigning an owner holding quotation marks = %v, want it refused", err)
 	}
 	if err := store.AssignItem(ctx, outside, m.Generation, "", "Priya", false); err != nil {
 		t.Fatal(err)
@@ -422,6 +511,51 @@ func TestClaimFilingLetsOneFilerFileAnItem(t *testing.T) {
 	}
 	if !claimOf(pending, "voice:act-3", late) {
 		t.Fatal("the voice's claim once the refused follow-up filing was forgotten was refused")
+	}
+}
+
+// TestClaimFilingWaitsForTheVoicesUnansweredFiling fails if the follow-up, or
+// another act of the voice, can claim an item whose issue the voice sent and
+// Dispatch has not answered, once the voice's claim is past its hold: the
+// item would be filed twice. The voice's own claim, to send its filing
+// again, and every claim once the answer is recorded, must go through.
+func TestClaimFilingWaitsForTheVoicesUnansweredFiling(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	m := endedMeetingWith(t, store, "s1", "We plan the rollout.")
+	storeTestNotes(t, store, &m)
+	items, err := store.FollowUpItems(ctx, m.ID)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("items = %+v, %v", items, err)
+	}
+	item := items[0].ID
+	act, _, err := store.AddVoiceItem(VoiceItem{SessionID: "s1", Exchange: 1, At: meetingClock, Kind: "write", Name: "file_item", Act: "a1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	voice := fmt.Sprintf("voice:%d", act)
+	if ok, err := store.ClaimFiling(ctx, item, voice, meetingClock); err != nil || !ok {
+		t.Fatalf("the voice's claim = %v, %v; want it", ok, err)
+	}
+	if err := store.BeginVoiceFiling(ctx, &VoiceFiling{VoiceItem: act, ItemID: item, IdempotencyKey: "voice-key", Project: "SANDBOX", Title: "Draft the rollout checklist", Body: "body"}); err != nil {
+		t.Fatal(err)
+	}
+	late := meetingClock.Add(filingClaimHold + time.Hour)
+	if ok, err := store.ClaimFollowUpFiling(ctx, item, m.Generation, "follow-up:"+m.ID, late); err != nil || ok {
+		t.Fatalf("the follow-up's claim of an item whose voice filing Dispatch has not answered = %v, %v; want none", ok, err)
+	}
+	if ok, err := store.ClaimFiling(ctx, item, "voice:999", late); err != nil || ok {
+		t.Fatalf("another voice act's claim of it = %v, %v; want none", ok, err)
+	}
+	if ok, err := store.ClaimFiling(ctx, item, voice, late); err != nil || !ok {
+		t.Fatalf("the voice's own claim, to send its filing again = %v, %v; want it", ok, err)
+	}
+	if err := store.EndVoiceFiling(ctx, act); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := store.ClaimFollowUpFiling(ctx, item, m.Generation, "follow-up:"+m.ID, late.Add(filingClaimHold+time.Second)); err != nil || !ok {
+		t.Fatalf("the follow-up's claim once the voice's answer was recorded and its claim went stale = %v, %v; want it", ok, err)
 	}
 }
 

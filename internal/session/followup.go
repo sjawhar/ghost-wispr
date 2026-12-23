@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -23,9 +24,9 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/summary"
 )
 
-// FollowUpEvery is how often the follow-up passes. R10 bounds the follow-up
-// of a new notes version by 15 minutes; a pass takes at most a minute's wait,
-// replyReadBudget and two follow-ups of the meetings owed.
+// FollowUpEvery is how often the follow-up passes. A new notes version is
+// owed its follow-up within 15 minutes; a pass takes at most a minute's
+// wait, replyReadBudget and two follow-ups of the meetings owed.
 const FollowUpEvery = time.Minute
 
 // replyReadBudget bounds a pass's reading of answers, Dispatch's reads and
@@ -70,7 +71,7 @@ type FollowUpStore interface {
 	FinishFollowUpWrite(ctx context.Context, id int64, dispatchID string, version int, sha256, due string, at time.Time) error
 	SetFollowUpAnswer(ctx context.Context, id int64, answer string, answeredAt, at time.Time) error
 	SetItemAsk(ctx context.Context, itemID int64, askID string) error
-	SettleItemByAnswer(ctx context.Context, itemID int64, a storage.ItemAcceptance) error
+	SettleItemByAnswer(ctx context.Context, itemID int64, a *storage.ItemAcceptance) error
 	AssignItem(ctx context.Context, itemID int64, generation int, owner, contact string, promise bool) error
 	ClaimFollowUpFiling(ctx context.Context, itemID int64, generation int, token string, at time.Time) (bool, error)
 	ReleaseFiling(ctx context.Context, itemID int64, token string) error
@@ -100,15 +101,16 @@ type OrganizerReplyReader interface {
 }
 
 // FollowUp follows up the action items of each meeting's notes that nobody
-// filed in the meeting (R10), one Pass at a time: it files each item whose
-// Theorem taker said yes, asks each named taker (the owner, or the Theorem
-// contact of an owner outside Theorem) whether the item is theirs and by
-// when, asks the meeting's organizer about the items nobody at Theorem
-// took, comments on each issue the meeting decided something about, and on
-// an item's due date asks whether it is done. A filed issue records a
-// commitment: it is assigned to nobody and routed to no agent. Each write is
-// recorded before it is sent, under an idempotency key it is sent again
-// with, so neither a lost answer nor a new notes version makes a write twice.
+// filed in the meeting, one Pass at a time: it files each item whose Theorem
+// taker said yes, asks each named taker (the owner, or the Theorem contact
+// of an owner outside Theorem) whether the item is theirs and by when, asks
+// the meeting's organizer about the items nobody at Theorem took, comments
+// on each issue the meeting decided something about, and on an item's due
+// date asks whether it is done. A filed issue records a commitment: it is
+// assigned to nobody and routed to no agent. Each write is stored with its
+// request before it is sent and sent again only as that request, under its
+// idempotency key, so neither a lost answer nor a new notes version makes a
+// write twice.
 type FollowUp struct {
 	Store FollowUpStore
 	// Dispatch writes with the unit's token; nil while the unit cannot
@@ -240,7 +242,6 @@ func contentSHA256(parts ...string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// validDue is due when it is a day, YYYY-MM-DD, else "".
 func validDue(due string) string {
 	due = strings.TrimSpace(due)
 	if _, err := time.Parse(time.DateOnly, due); err != nil {
@@ -284,7 +285,6 @@ type taker struct {
 	role   string
 }
 
-// meetingFollowUp is the follow-up of one meeting in one pass.
 type meetingFollowUp struct {
 	r      *followUpRun
 	m      *storage.Meeting
@@ -328,64 +328,137 @@ func (mf *meetingFollowUp) logWrite(kind string, item int64, link string) {
 	mf.r.f.logger().Info("wrote a follow-up", "operation", "meeting_follow_up", "meeting_id", mf.m.ID, "item", item, "kind", kind, "link", link)
 }
 
-// send makes write w in Dispatch once: it records w before it sends it, or
-// takes the one begun already, sends it under its idempotency key unless
-// Dispatch made it already, and records the id Dispatch gives it. ok says
-// Dispatch holds the write and its record. A write whose answer or record is
-// lost is sent again, with the same key, at the next pass, and Dispatch
-// answers with the first; a write Dispatch refused the first time it was
-// sent is forgotten, to be begun again when it is owed again.
-//
-//nolint:gocritic // a FollowUpWrite is begun by value, as the store takes it.
-func (mf *meetingFollowUp) send(w storage.FollowUpWrite, do func(ctx context.Context) (id, link string, err error)) (storage.FollowUpWrite, bool) {
+// followUpRequest is a follow-up write as it is sent to Dispatch: an issue
+// to create (Create), or a comment (Body) or an ask (Ask) on issue Issue.
+type followUpRequest struct {
+	Create *dispatch.NewIssue `json:"create,omitempty"`
+	Issue  string             `json:"issue,omitempty"`
+	Body   string             `json:"body,omitempty"`
+	Ask    *dispatch.NewAsk   `json:"ask,omitempty"`
+}
+
+// storedRequest is the request write w stored; ok is false when it holds
+// none, as when a new generation of the meeting erased it.
+func storedRequest(w *storage.FollowUpWrite) (req followUpRequest, ok bool) {
+	if w.Request == "" || json.Unmarshal([]byte(w.Request), &req) != nil {
+		return followUpRequest{}, false
+	}
+	return req, true
+}
+
+// sendRequest sends req under idempotency key key, for the write kind of
+// item, and returns the id of what Dispatch made, an issue's key or a
+// comment's or an ask's id, and its link; err says why no id came.
+func (mf *meetingFollowUp) sendRequest(key string, req *followUpRequest, kind string, item int64) (id, link string, err error) {
+	ctx := dispatch.WithIdempotencyKey(mf.r.ctx, key)
+	var created dispatch.Created
+	switch {
+	case req.Create != nil:
+		created, err = mf.r.d.CreateIssue(ctx, *req.Create)
+		id = created.Key
+	case req.Ask != nil:
+		created, err = mf.r.d.OpenAsk(ctx, req.Issue, *req.Ask)
+		id = created.ID
+	default:
+		created, err = mf.r.d.Comment(ctx, req.Issue, req.Body)
+		id = created.ID
+	}
+	switch {
+	case id == "" && err == nil:
+		return "", "", errors.New("dispatch: the write's answer names nothing it made")
+	case id == "":
+		return "", "", err
+	case err != nil:
+		mf.r.f.logger().Warn("Dispatch made the write but did not confirm all of it", "operation", "meeting_follow_up", "meeting_id", mf.m.ID, "item", item, "kind", kind, "link", created.Link, "error", err)
+	}
+	return id, created.Link, nil
+}
+
+// send makes write w, sent as req, in Dispatch once. It stores w with req
+// before sending, or takes the row begun already, and sends the request that
+// row stored under the row's idempotency key, unless Dispatch made it
+// already. It returns the row, and nil once Dispatch holds the write and the
+// row records it; else why not, Dispatch's error included. A row recorded
+// from a resend keeps the text and date its stored request held, for the
+// caller to write the newest over.
+func (mf *meetingFollowUp) send(w *storage.FollowUpWrite, req *followUpRequest) (*storage.FollowUpWrite, error) {
 	f := mf.r.f
-	now := f.Now()
-	w.MeetingID, w.NotesVersion = mf.m.ID, mf.m.NotesVersion
-	begun, err := f.Store.BeginFollowUpWrite(mf.r.ctx, w, now)
+	encoded, err := json.Marshal(req)
 	if err != nil {
-		f.logger().Warn("recording a follow-up write before it is sent failed", "operation", "meeting_follow_up", "meeting_id", mf.m.ID, "item", w.ItemID, "kind", w.Kind, "error", err)
-		mf.retry = true
-		return w, false
+		return nil, err
 	}
-	mf.writes[keyOf(&begun)] = &begun
-	if begun.DispatchID != "" {
-		return begun, true
+	w.MeetingID, w.NotesVersion, w.Request = mf.m.ID, mf.m.NotesVersion, string(encoded)
+	begun, err := mf.begin(w)
+	if err != nil || begun.DispatchID != "" {
+		return begun, err
 	}
-	id, link, err := do(dispatch.WithIdempotencyKey(mf.r.ctx, begun.IdempotencyKey))
-	if id == "" {
-		mf.failed(w.Kind, w.ItemID, err)
-		if err != nil && !transient(err) && begun.WrittenAt.Equal(now) {
-			mf.abandon(&begun)
-		}
-		return begun, false
-	}
+	stored, _ := storedRequest(begun)
+	id, link, err := mf.sendRequest(begun.IdempotencyKey, &stored, w.Kind, w.ItemID)
 	if err != nil {
-		f.logger().Warn("Dispatch made the write but did not confirm all of it", "operation", "meeting_follow_up", "meeting_id", mf.m.ID, "item", w.ItemID, "kind", w.Kind, "link", link, "error", err)
+		mf.notMade(w.Kind, w.ItemID, err, begun)
+		return begun, err
 	}
-	// Dispatch answers a write sent again under its key with the write it
-	// made first, so the record keeps the begun text's hash and date, and a
-	// later pass writes the newest over it.
 	if err := f.Store.FinishFollowUpWrite(mf.r.ctx, begun.ID, id, begun.NotesVersion, begun.ContentSHA256, begun.Due, f.Now()); err != nil {
 		f.logger().Error("recording a follow-up write Dispatch made failed; the next pass sends it again under its key", "operation", "meeting_follow_up", "meeting_id", mf.m.ID, "item", w.ItemID, "kind", w.Kind, "link", link, "error", err)
 		mf.retry = true
-		return begun, false
+		return begun, err
 	}
-	begun.DispatchID = id
+	begun.DispatchID, begun.Request = id, ""
 	mf.logWrite(w.Kind, w.ItemID, link)
-	return begun, true
+	return begun, nil
 }
 
-// abandon forgets write w, which Dispatch refused (AbandonFollowUpWrite).
+// begin records w before it is sent (BeginFollowUpWrite), or takes the row
+// begun already. A row begun before whose request a new generation erased
+// cannot be sent again as it was: it is forgotten, and w begun in its place
+// under a new key.
+func (mf *meetingFollowUp) begin(w *storage.FollowUpWrite) (*storage.FollowUpWrite, error) {
+	f := mf.r.f
+	begun, err := f.Store.BeginFollowUpWrite(mf.r.ctx, *w, f.Now())
+	if _, stored := storedRequest(&begun); err == nil && begun.DispatchID == "" && !stored {
+		if err = f.Store.AbandonFollowUpWrite(mf.r.ctx, begun.ID); err == nil {
+			begun, err = f.Store.BeginFollowUpWrite(mf.r.ctx, *w, f.Now())
+		}
+	}
+	if err != nil {
+		f.logger().Warn("recording a follow-up write before it is sent failed", "operation", "meeting_follow_up", "meeting_id", mf.m.ID, "item", w.ItemID, "kind", w.Kind, "error", err)
+		mf.retry = true
+		return nil, err
+	}
+	mf.writes[keyOf(&begun)] = &begun
+	return &begun, nil
+}
+
+// notMade handles rows, the rows of one write Dispatch did not make, for
+// err. A refusal, whether Dispatch answered the first send with it or
+// replayed it to a resend, means nothing was written: the rows are
+// forgotten, so the write is begun again under a new key when it is owed
+// again. The follow-up resends only the request it stored, which KEY_REUSED
+// never answers, so KEY_REUSED is the follow-up's own defect: the rows are
+// kept, and sent again at the next pass.
+func (mf *meetingFollowUp) notMade(kind string, item int64, err error, rows ...*storage.FollowUpWrite) {
+	var refusal *dispatch.Refusal
+	switch {
+	case errors.As(err, &refusal) && refusal.Code == "KEY_REUSED":
+		mf.r.f.logger().Error("Dispatch refused a follow-up write sent again under its key as a changed request", "operation", "meeting_follow_up", "meeting_id", mf.m.ID, "item", item, "write", kind, "error", err)
+		mf.retry = true
+		return
+	case errors.Is(err, dispatch.ErrParentRefused) || (errors.As(err, &refusal) && !transient(err)):
+		for _, w := range rows {
+			mf.abandon(w)
+		}
+	}
+	mf.failed(kind, item, err)
+}
+
 func (mf *meetingFollowUp) abandon(w *storage.FollowUpWrite) {
 	if err := mf.r.f.Store.AbandonFollowUpWrite(mf.r.ctx, w.ID); err != nil {
-		mf.r.f.logger().Warn("forgetting a refused follow-up write failed", "operation", "meeting_follow_up", "meeting_id", mf.m.ID, "item", w.ItemID, "kind", w.Kind, "error", err)
+		mf.r.f.logger().Warn("forgetting a follow-up write Dispatch did not make failed", "operation", "meeting_follow_up", "meeting_id", mf.m.ID, "item", w.ItemID, "kind", w.Kind, "error", err)
 		return
 	}
 	delete(mf.writes, keyOf(w))
 }
 
-// rewrite records w, a write Dispatch holds, as written over with text hash
-// sha256 and due date due.
 func (mf *meetingFollowUp) rewrite(w *storage.FollowUpWrite, sha256, due, link string) {
 	f := mf.r.f
 	if err := f.Store.FinishFollowUpWrite(mf.r.ctx, w.ID, w.DispatchID, mf.m.NotesVersion, sha256, due, f.Now()); err != nil {
@@ -397,8 +470,6 @@ func (mf *meetingFollowUp) rewrite(w *storage.FollowUpWrite, sha256, due, link s
 	mf.logWrite(w.Kind, w.ItemID, link)
 }
 
-// load reads what the follow-up of meeting m needs: its items, its writes
-// so far, and its home issue.
 func (r *followUpRun) load(m *storage.Meeting) (*meetingFollowUp, error) {
 	mf := &meetingFollowUp{r: r, m: m, writes: map[writeKey]*storage.FollowUpWrite{}}
 	if len(m.Issues) > 0 {
@@ -442,8 +513,6 @@ func (mf *meetingFollowUp) item(id int64) *storage.FollowUpItem {
 	return nil
 }
 
-// followMeeting follows up meeting m's current notes, and records the
-// follow-up done unless a write must be tried again.
 func (r *followUpRun) followMeeting(m *storage.Meeting) {
 	f := r.f
 	notes, err := storage.ParseNotes(m.NotesJSON)
@@ -507,7 +576,6 @@ func (mf *meetingFollowUp) done() {
 	f.logger().Info("followed up a meeting's notes", "operation", "meeting_follow_up", "meeting_id", mf.m.ID, "notes_version", mf.m.NotesVersion, "note", note)
 }
 
-// isTakeAsk reports whether kind asks a taker whether an item is theirs.
 func isTakeAsk(kind string) bool {
 	return kind == storage.FollowUpOwnerAsk || kind == storage.FollowUpDateAsk
 }
@@ -597,7 +665,6 @@ func (mf *meetingFollowUp) ownerLines(it *storage.FollowUpItem) (string, error) 
 	return fmt.Sprintf("Owner: %s, who said yes to it %s.", it.Owner, how), nil
 }
 
-// claimToken is the follow-up's claim on an item it files (ClaimFollowUpFiling).
 func (mf *meetingFollowUp) claimToken() string { return "follow-up:" + mf.m.ID }
 
 // file files item it: a comment on the issue its text names, which already
@@ -632,21 +699,14 @@ func (mf *meetingFollowUp) file(it *storage.FollowUpItem) {
 	project, _, _ := strings.Cut(mf.home, "-")
 	body := mf.finish(fmt.Sprintf("Action item from the meeting of %s: %s\n\n%s\nIts date is this issue's due date.\n\nThis issue records a commitment its owner made. It is assigned to nobody and asks no agent to start the work.", mf.date(), it.Text, owner))
 	due := validDue(it.Due)
-	var duplicate []string
-	w, ok := mf.send(storage.FollowUpWrite{ItemID: it.ID, Kind: storage.FollowUpIssue, Target: mf.home, ContentSHA256: contentSHA256(it.Text), Due: due},
-		func(ctx context.Context) (string, string, error) {
-			created, err := mf.r.d.CreateIssue(ctx, dispatch.NewIssue{Project: project, Parent: mf.home, Title: it.Text, Body: body, DueDate: due})
-			var refusal *dispatch.Refusal
-			if errors.As(err, &refusal) && refusal.Code == "POSSIBLE_DUPLICATE" {
-				duplicate = refusal.Candidates
-			}
-			return created.Key, created.Link, err
-		})
+	w, err := mf.send(&storage.FollowUpWrite{ItemID: it.ID, Kind: storage.FollowUpIssue, Target: mf.home, ContentSHA256: contentSHA256(it.Text), Due: due},
+		&followUpRequest{Create: &dispatch.NewIssue{Project: project, Parent: mf.home, Title: it.Text, Body: body, DueDate: due}})
+	var refusal *dispatch.Refusal
 	switch {
-	case ok:
+	case err == nil:
 		mf.markFiled(it, w.DispatchID)
-	case len(duplicate) > 0:
-		mf.commentTracked(it, duplicate[0])
+	case errors.As(err, &refusal) && refusal.Code == "POSSIBLE_DUPLICATE" && len(refusal.Candidates) > 0:
+		mf.commentTracked(it, refusal.Candidates[0])
 	case !mf.retry:
 		if err := f.Store.ReleaseFiling(mf.r.ctx, it.ID, mf.claimToken()); err != nil {
 			f.logger().Warn("releasing an item's filing claim failed", "operation", "meeting_follow_up", "meeting_id", mf.m.ID, "item", it.ID, "error", err)
@@ -654,6 +714,8 @@ func (mf *meetingFollowUp) file(it *storage.FollowUpItem) {
 	}
 }
 
+// markFiled records item it filed as key, then writes the item's newest text
+// and date over a write recorded from a resend, which holds the first.
 func (mf *meetingFollowUp) markFiled(it *storage.FollowUpItem, key string) {
 	if err := mf.r.f.Store.MarkFiled(mf.r.ctx, it.ID, key); err != nil {
 		mf.r.f.logger().Error("recording a filed item failed", "operation", "meeting_follow_up", "meeting_id", mf.m.ID, "item", it.ID, "key", key, "error", err)
@@ -661,6 +723,7 @@ func (mf *meetingFollowUp) markFiled(it *storage.FollowUpItem, key string) {
 		return
 	}
 	it.FiledKey = key
+	mf.updateFiled(it)
 }
 
 func (mf *meetingFollowUp) trackedBody(it *storage.FollowUpItem) (string, error) {
@@ -671,24 +734,18 @@ func (mf *meetingFollowUp) trackedBody(it *storage.FollowUpItem) (string, error)
 	return mf.finish(fmt.Sprintf("From the meeting of %s, an action item this issue tracks: %s\n\n%s\nDue: %s.", mf.date(), it.Text, owner, it.Due)), nil
 }
 
-// commentTracked comments on issue key, which already tracks item it, and
-// records the item filed as key.
 func (mf *meetingFollowUp) commentTracked(it *storage.FollowUpItem, key string) {
 	body, err := mf.trackedBody(it)
 	if err != nil {
 		mf.failed("people lookup", it.ID, err)
 		return
 	}
-	if _, ok := mf.send(storage.FollowUpWrite{ItemID: it.ID, Kind: storage.FollowUpItemComment, Target: key, ContentSHA256: contentSHA256(body), Due: validDue(it.Due)},
-		func(ctx context.Context) (string, string, error) {
-			created, err := mf.r.d.Comment(ctx, key, body)
-			return created.ID, created.Link, err
-		}); ok {
+	if _, err := mf.send(&storage.FollowUpWrite{ItemID: it.ID, Kind: storage.FollowUpItemComment, Target: key, ContentSHA256: contentSHA256(body), Due: validDue(it.Due)},
+		&followUpRequest{Issue: key, Body: body}); err == nil {
 		mf.markFiled(it, key)
 	}
 }
 
-// writeFor is the follow-up's write of kind for item id, ok false for none.
 func (mf *meetingFollowUp) writeFor(id int64, kind string) (*storage.FollowUpWrite, bool) {
 	for key, w := range mf.writes {
 		if key.item == id && key.kind == kind {
@@ -789,16 +846,11 @@ func (mf *meetingFollowUp) askTaker(it *storage.FollowUpItem) bool {
 	return true
 }
 
-// openTakeAsk asks t, on the meeting's home issue, question, then how to
-// answer it, with the options that settle the item.
 func (mf *meetingFollowUp) openTakeAsk(it *storage.FollowUpItem, t taker, kind, question string) {
 	text := mf.finish(question + " Choose \"" + optionYes + "\" and write the date in your answer as YYYY-MM-DD, or choose \"" + optionNotMine + "\". Ghost Wispr files an issue naming you only on your yes, and assigns it to nobody.")
-	w, ok := mf.send(storage.FollowUpWrite{ItemID: it.ID, Kind: kind, Target: mf.home, AskedOf: t.person.Email, Role: t.role, ContentSHA256: contentSHA256(text)},
-		func(ctx context.Context) (string, string, error) {
-			created, err := mf.r.d.OpenAsk(ctx, mf.home, dispatch.NewAsk{Text: text, AskedOf: t.person.Email, Options: takeOptions})
-			return created.ID, created.Link, err
-		})
-	if ok {
+	w, err := mf.send(&storage.FollowUpWrite{ItemID: it.ID, Kind: kind, Target: mf.home, AskedOf: t.person.Email, Role: t.role, ContentSHA256: contentSHA256(text)},
+		&followUpRequest{Issue: mf.home, Ask: &dispatch.NewAsk{Text: text, AskedOf: t.person.Email, Options: takeOptions}})
+	if err == nil {
 		mf.setItemAsk(it.ID, w.DispatchID)
 	}
 }
@@ -861,17 +913,13 @@ func (mf *meetingFollowUp) organizerAsks() map[string][]storage.FollowUpWrite {
 // ask to the organizer listing unowned, the items nobody at Theorem took
 // that no ask has listed yet.
 func (mf *meetingFollowUp) askOrganizer(unowned []*storage.FollowUpItem) {
-	for key, rows := range mf.organizerAsks() {
+	for _, rows := range mf.organizerAsks() {
 		made, unfinished := "", false
-		var entries []organizerEntry
 		for i := range rows {
 			if rows[i].DispatchID != "" {
 				made = rows[i].DispatchID
 			} else {
 				unfinished = true
-			}
-			if it := mf.item(rows[i].ItemID); it != nil {
-				entries = append(entries, organizerEntry{rows[i].Ordinal, it})
 			}
 		}
 		switch {
@@ -879,17 +927,15 @@ func (mf *meetingFollowUp) askOrganizer(unowned []*storage.FollowUpItem) {
 		case made != "":
 			mf.finishOrganizerAsk(rows, made, "dispatch://"+mf.home)
 		default:
-			mf.openOrganizerAsk(entries, dispatch.Person{Email: rows[0].AskedOf}, key)
+			mf.sendOrganizerAsk(rows)
 		}
 	}
 	if len(unowned) == 0 {
 		return
 	}
 	ids := make([]string, len(unowned))
-	entries := make([]organizerEntry, len(unowned))
 	for i, it := range unowned {
 		ids[i] = fmt.Sprint(it.ID)
-		entries[i] = organizerEntry{i + 1, it}
 	}
 	org, why, err := mf.organizer()
 	if err != nil {
@@ -900,48 +946,45 @@ func (mf *meetingFollowUp) askOrganizer(unowned []*storage.FollowUpItem) {
 		mf.note("items %s, which nobody at Theorem took, have no ask: %s", strings.Join(ids, ", "), why)
 		return
 	}
-	mf.openOrganizerAsk(entries, org, uuid.NewString())
+	mf.openOrganizerAsk(unowned, org)
 }
 
-// organizerEntry is an item of an ask to the organizer, by its number in it.
-type organizerEntry struct {
-	ordinal int
-	it      *storage.FollowUpItem
-}
-
-// openOrganizerAsk sends the organizer's ask listing entries, under key,
-// once its rows are recorded, each with its item's number in the ask.
-func (mf *meetingFollowUp) openOrganizerAsk(entries []organizerEntry, org dispatch.Person, key string) {
+// openOrganizerAsk asks the organizer org about items, numbered in their
+// order: its rows, one per item, are recorded with its request before it is
+// sent.
+func (mf *meetingFollowUp) openOrganizerAsk(items []*storage.FollowUpItem, org dispatch.Person) {
 	f := mf.r.f
-	if len(entries) == 0 {
-		return
-	}
 	var list strings.Builder
-	for _, e := range entries {
-		fmt.Fprintf(&list, "\n%d. %s", e.ordinal, e.it.Text)
-		if e.it.Owner == "" {
+	for i, it := range items {
+		fmt.Fprintf(&list, "\n%d. %s", i+1, it.Text)
+		if it.Owner == "" {
 			continue
 		}
-		outside, err := mf.outside(e.it)
+		outside, err := mf.outside(it)
 		if err != nil {
-			mf.failed("people lookup", e.it.ID, err)
+			mf.failed("people lookup", it.ID, err)
 			return
 		}
 		if outside {
-			fmt.Fprintf(&list, " (promised by %s, outside Theorem)", e.it.Owner)
+			fmt.Fprintf(&list, " (promised by %s, outside Theorem)", it.Owner)
 		} else {
-			fmt.Fprintf(&list, " (named owner: %s, who did not take it)", e.it.Owner)
+			fmt.Fprintf(&list, " (named owner: %s, who did not take it)", it.Owner)
 		}
 	}
 	text := mf.finish(fmt.Sprintf("Ghost Wispr's notes of the meeting of %s list action items nobody at Theorem has taken:\n%s\n\nWho at Theorem takes each, and by when? Answer with each item's number, the person, and the date as YYYY-MM-DD. Ghost Wispr then asks that person, and files an issue only on their yes; an item you take yourself, with a date, is filed for you.", mf.date(), list.String()))
-	sum := contentSHA256(text)
-	rows := make([]storage.FollowUpWrite, len(entries))
-	for i, e := range entries {
-		rows[i] = storage.FollowUpWrite{MeetingID: mf.m.ID, ItemID: e.it.ID, Target: mf.home, AskedOf: org.Email, Ordinal: e.ordinal,
-			IdempotencyKey: key, NotesVersion: mf.m.NotesVersion, ContentSHA256: sum}
+	request, err := json.Marshal(&followUpRequest{Issue: mf.home, Ask: &dispatch.NewAsk{Text: text, AskedOf: org.Email}})
+	if err != nil {
+		f.logger().Warn("encoding the organizer's ask failed", "operation", "meeting_follow_up", "meeting_id", mf.m.ID, "error", err)
+		mf.retry = true
+		return
 	}
-	now := f.Now()
-	begun, err := f.Store.BeginOrganizerAsk(mf.r.ctx, rows, now)
+	key, sum := uuid.NewString(), contentSHA256(text)
+	rows := make([]storage.FollowUpWrite, len(items))
+	for i, it := range items {
+		rows[i] = storage.FollowUpWrite{MeetingID: mf.m.ID, ItemID: it.ID, Target: mf.home, AskedOf: org.Email, Ordinal: i + 1,
+			IdempotencyKey: key, Request: string(request), NotesVersion: mf.m.NotesVersion, ContentSHA256: sum}
+	}
+	begun, err := f.Store.BeginOrganizerAsk(mf.r.ctx, rows, f.Now())
 	if err != nil {
 		f.logger().Warn("recording the organizer's ask before it is sent failed", "operation", "meeting_follow_up", "meeting_id", mf.m.ID, "error", err)
 		mf.retry = true
@@ -950,17 +993,32 @@ func (mf *meetingFollowUp) openOrganizerAsk(entries []organizerEntry, org dispat
 	for i := range begun {
 		mf.writes[keyOf(&begun[i])] = &begun[i]
 	}
-	created, err := mf.r.d.OpenAsk(dispatch.WithIdempotencyKey(mf.r.ctx, key), mf.home, dispatch.NewAsk{Text: text, AskedOf: org.Email})
-	if created.ID == "" {
-		mf.failed(storage.FollowUpOrganizerAsk, 0, err)
-		if err != nil && !transient(err) && begun[0].WrittenAt.Equal(now) {
-			for i := range begun {
-				mf.abandon(&begun[i])
-			}
+	mf.sendOrganizerAsk(begun)
+}
+
+// sendOrganizerAsk sends the organizer's ask whose rows, none recorded as
+// made, are rows: the request they stored, under their key. Rows whose
+// request a new generation erased are forgotten, and their items listed on a
+// new ask at the next pass.
+func (mf *meetingFollowUp) sendOrganizerAsk(rows []storage.FollowUpWrite) {
+	each := make([]*storage.FollowUpWrite, len(rows))
+	for i := range rows {
+		each[i] = &rows[i]
+	}
+	req, ok := storedRequest(&rows[0])
+	if !ok {
+		for _, w := range each {
+			mf.abandon(w)
 		}
+		mf.retry = true
 		return
 	}
-	mf.finishOrganizerAsk(begun, created.ID, created.Link)
+	id, link, err := mf.sendRequest(rows[0].IdempotencyKey, &req, storage.FollowUpOrganizerAsk, 0)
+	if err != nil {
+		mf.notMade(storage.FollowUpOrganizerAsk, 0, err, each...)
+		return
+	}
+	mf.finishOrganizerAsk(rows, id, link)
 }
 
 // finishOrganizerAsk records ask id, which Dispatch made, as the ask of each
@@ -985,7 +1043,8 @@ func (mf *meetingFollowUp) finishOrganizerAsk(rows []storage.FollowUpWrite, id, 
 
 // commentDecisions comments on each issue a decision of notes names, with
 // the decisions about it as the notes write them: one comment per issue,
-// edited when a new version changes them.
+// edited when a new version changes them, or when the comment Dispatch made
+// is the first text, recorded from a resend.
 func (mf *meetingFollowUp) commentDecisions(notes *storage.Notes) {
 	var keys []string
 	byKey := map[string][]string{}
@@ -1004,21 +1063,21 @@ func (mf *meetingFollowUp) commentDecisions(notes *storage.Notes) {
 		body := mf.finish(fmt.Sprintf("Decisions about %s in the meeting of %s, as Ghost Wispr's notes write them:\n\n%s", key, mf.date(), strings.Join(byKey[key], "\n")))
 		sum := contentSHA256(body)
 		w, ok := mf.writes[writeKey{0, storage.FollowUpDecisions, key, "", ""}]
-		if ok && w.DispatchID != "" {
-			if w.ContentSHA256 == sum {
+		if !ok || w.DispatchID == "" {
+			made, err := mf.send(&storage.FollowUpWrite{Kind: storage.FollowUpDecisions, Target: key, ContentSHA256: sum}, &followUpRequest{Issue: key, Body: body})
+			if err != nil {
 				continue
 			}
-			if err := mf.r.d.EditComment(mf.r.ctx, w.DispatchID, body); err != nil {
-				mf.failed("edit of the decisions comment on "+key, 0, err)
-				continue
-			}
-			mf.rewrite(w, sum, "", "dispatch://"+key+"/comment/"+w.DispatchID)
+			w = made
+		}
+		if w.ContentSHA256 == sum {
 			continue
 		}
-		mf.send(storage.FollowUpWrite{Kind: storage.FollowUpDecisions, Target: key, ContentSHA256: sum}, func(ctx context.Context) (string, string, error) {
-			created, err := mf.r.d.Comment(ctx, key, body)
-			return created.ID, created.Link, err
-		})
+		if err := mf.r.d.EditComment(mf.r.ctx, w.DispatchID, body); err != nil {
+			mf.failed("edit of the decisions comment on "+key, 0, err)
+			continue
+		}
+		mf.rewrite(w, sum, "", "dispatch://"+key+"/comment/"+w.DispatchID)
 	}
 }
 
@@ -1178,7 +1237,7 @@ func (r *followUpRun) readTakeReply(w *storage.FollowUpWrite, a *dispatch.AskAns
 			return
 		}
 		if it.FiledKey == "" {
-			switch err := r.f.Store.SettleItemByAnswer(r.ctx, it.ID, acceptance); {
+			switch err := r.f.Store.SettleItemByAnswer(r.ctx, it.ID, &acceptance); {
 			case errors.Is(err, sql.ErrNoRows):
 				answer = storage.AnswerClosed
 			case err != nil:
@@ -1282,8 +1341,6 @@ func (r *followUpRun) readOrganizerReply(models context.Context, row storage.Fol
 	}
 }
 
-// assignFromReply acts on what the organizer's reply a gives the item of
-// row w.
 func (r *followUpRun) assignFromReply(mf *meetingFollowUp, w *storage.FollowUpWrite, byNumber map[int]summary.Assignment, a *dispatch.AskAnswer) {
 	f := r.f
 	it := mf.item(w.ItemID)
@@ -1335,7 +1392,7 @@ func (r *followUpRun) assignFromReply(mf *meetingFollowUp, w *storage.FollowUpWr
 	}
 	if due := validDue(asg.Due); due != "" && strings.EqualFold(p.Email, w.AskedOf) {
 		acceptance := storage.ItemAcceptance{Generation: mf.m.Generation, Owner: owner, Contact: contact, Due: due, At: f.Now()}
-		if err := f.Store.SettleItemByAnswer(r.ctx, it.ID, acceptance); err != nil {
+		if err := f.Store.SettleItemByAnswer(r.ctx, it.ID, &acceptance); err != nil {
 			f.logger().Warn("settling an item the organizer took failed", "operation", "meeting_follow_up", "meeting_id", w.MeetingID, "item", it.ID, "error", err)
 			return
 		}
@@ -1405,11 +1462,8 @@ func (r *followUpRun) askDoneOf(item *storage.FollowUpItem) {
 		email = t.person.Email
 	}
 	text := mf.finish(fmt.Sprintf("This action item from the meeting of %s was due %s, and this issue is not done: %s\n\nIs it done?", mf.date(), item.Due, item.Text))
-	if _, ok := mf.send(storage.FollowUpWrite{ItemID: item.ID, Kind: storage.FollowUpDoneAsk, Target: item.FiledKey, AskedOf: email, ContentSHA256: contentSHA256(text), Due: item.Due},
-		func(ctx context.Context) (string, string, error) {
-			created, err := r.d.OpenAsk(ctx, item.FiledKey, dispatch.NewAsk{Text: text, AskedOf: email})
-			return created.ID, created.Link, err
-		}); ok {
+	if _, err := mf.send(&storage.FollowUpWrite{ItemID: item.ID, Kind: storage.FollowUpDoneAsk, Target: item.FiledKey, AskedOf: email, ContentSHA256: contentSHA256(text), Due: item.Due},
+		&followUpRequest{Issue: item.FiledKey, Ask: &dispatch.NewAsk{Text: text, AskedOf: email}}); err == nil {
 		checked("")
 		return
 	}

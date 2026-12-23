@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -162,5 +163,27 @@ func TestAskReadsTheAnswerAndTheResolution(t *testing.T) {
 	}
 	if _, err := client.Ask(context.Background(), "../issues"); err == nil {
 		t.Fatal("an ask id that is no id reached a path")
+	}
+}
+
+// TestAnAnswersMalformedTimeIsReportedWithoutItsText fails if an ask whose
+// answer's "at" is no time is read as an answer, or if the error names the
+// value instead of the field: the value can be the person's own words, and
+// the error reaches the unit's log. The control is the same answer with a
+// time, which reads.
+func TestAnAnswersMalformedTimeIsReportedWithoutItsText(t *testing.T) {
+	fake, client := newFakeDispatch(t)
+	const words = "move the harbour picnic to the boathouse"
+	fake.answer("/api/v1/asks/ask-1", `{"ask":{"state":"answered","answer":{"user":"lee@example.test","text":"Fine.","at":"`+words+`"}}}`)
+	fake.answer("/api/v1/asks/ask-2", `{"ask":{"state":"answered","answer":{"user":"lee@example.test","text":"Fine.","at":"2026-12-21T10:00:00Z"}}}`)
+	reply, err := client.Ask(context.Background(), "ask-1")
+	if err == nil {
+		t.Fatalf("Ask with a malformed answer time = %+v, want an error", reply)
+	}
+	if strings.Contains(err.Error(), "harbour") || !strings.Contains(err.Error(), `"at"`) {
+		t.Fatalf("the error = %q; want it to name the field \"at\" and none of the value", err)
+	}
+	if control, err := client.Ask(context.Background(), "ask-2"); err != nil || control.Answer == nil || !control.Answer.At.Equal(time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)) {
+		t.Fatalf("control: Ask with a time = %+v, %v; want the answer at 2026-12-21T10:00:00Z", control, err)
 	}
 }

@@ -2049,6 +2049,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			hardware: hardware,
 			engine:   voices.Engine,
 		}, agents, voiceFunctionOptions{projectKeys: dispatchProjects.Get, zone: officeZone(cfgStore)})
+		go runPasses(ctx, manager, session.FollowUpEvery, functions.RecoverFilings)
 		if issues != nil {
 			meetingDocuments = issues
 			followUpWriter = issues

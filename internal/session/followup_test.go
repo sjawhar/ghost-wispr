@@ -3,9 +3,11 @@ package session
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -38,28 +40,50 @@ type fakeAsk struct {
 }
 
 // fakeFollowUpDispatch is Dispatch as the follow-up meets it: its people,
-// and the issues, comments and asks the follow-up writes. A write sent again
-// under an idempotency key it has seen answers with the first write, as
-// Dispatch's does.
+// and the issues, comments and asks the follow-up writes. As Dispatch does,
+// it keeps each idempotency key's request and answer: the same request sent
+// again under the key gets the first answer, a refusal included, and a
+// changed one gets 422 KEY_REUSED and makes nothing.
 type fakeFollowUpDispatch struct {
 	mu       sync.Mutex
 	people   []dispatch.Person
 	issues   map[string]*fakeIssue
 	comments map[string]*fakeComment
 	asks     map[string]*fakeAsk
-	keyed    map[string]dispatch.Created
+	keyed    map[string]keyedAnswer
 	next     int
 	answers  int
-	// refuseCreate is the error the next CreateIssue answers.
+	// reused counts the changed requests sent under a key already used.
+	reused int
+	// refuseCreate is the error the next CreateIssue answers, before the
+	// request reaches the keyed writes; refusedKey is the key it came under.
 	refuseCreate error
-	// down makes every call fail as when Dispatch does not answer.
-	down bool
-	// loseNext makes the next write, then loses its answer.
+	refusedKey   string
+	// refuse is the refusal the next keyed write whose request holds
+	// refuseOn ("" for any) answers, kept as its key's answer.
+	refuse   error
+	refuseOn string
+	// down makes every call fail as when Dispatch does not answer;
+	// editsDown does so for that many comment edits.
+	down      bool
+	editsDown int
+	// loseNext makes the next write, then loses its answer; loseOn does so
+	// for the next write whose request holds its text, or, with unmade, has
+	// that write never reach Dispatch. lost then runs, with d.mu held.
 	loseNext bool
+	loseOn   string
+	unmade   bool
+	lost     func()
+}
+
+type keyedAnswer struct {
+	request string
+	created dispatch.Created
+	err     error
 }
 
 func newFakeFollowUpDispatch(people ...dispatch.Person) *fakeFollowUpDispatch {
-	return &fakeFollowUpDispatch{people: people, issues: map[string]*fakeIssue{}, comments: map[string]*fakeComment{}, asks: map[string]*fakeAsk{}, keyed: map[string]dispatch.Created{}}
+	return &fakeFollowUpDispatch{people: people, issues: map[string]*fakeIssue{}, comments: map[string]*fakeComment{}, asks: map[string]*fakeAsk{}, keyed: map[string]keyedAnswer{}}
 }
 
 func (d *fakeFollowUpDispatch) unreachable() error {
@@ -69,25 +93,58 @@ func (d *fakeFollowUpDispatch) unreachable() error {
 	return nil
 }
 
-// write makes a write once per idempotency key, and loses its answer when
-// loseNext says so. d.mu is held.
-func (d *fakeFollowUpDispatch) write(ctx context.Context, create func() dispatch.Created) (dispatch.Created, error) {
+// write answers the write whose request is parts, made by create, under
+// ctx's idempotency key. d.mu is held.
+func (d *fakeFollowUpDispatch) write(ctx context.Context, create func() dispatch.Created, parts ...any) (dispatch.Created, error) {
 	if err := d.unreachable(); err != nil {
 		return dispatch.Created{}, err
 	}
+	encoded, err := json.Marshal(parts)
+	if err != nil {
+		return dispatch.Created{}, err
+	}
+	request := string(encoded)
+	if d.unmade && d.loseOn != "" && strings.Contains(request, d.loseOn) {
+		d.loseOn, d.unmade = "", false
+		d.afterLoss()
+		return dispatch.Created{}, fmt.Errorf("%w: write: no answer", dispatch.ErrUnreachable)
+	}
 	key := dispatch.IdempotencyKey(ctx)
-	created, seen := d.keyed[key]
-	if !seen || key == "" {
-		created = create()
+	answer, seen := d.keyed[key]
+	switch {
+	case key != "" && seen && answer.request != request:
+		d.reused++
+		return dispatch.Created{}, &dispatch.Refusal{Status: http.StatusUnprocessableEntity, Code: "KEY_REUSED"}
+	case key == "" || !seen:
+		answer = keyedAnswer{request: request}
+		if d.refuse != nil && strings.Contains(request, d.refuseOn) {
+			answer.err, d.refuse, d.refuseOn = d.refuse, nil, ""
+		} else {
+			answer.created = create()
+		}
 		if key != "" {
-			d.keyed[key] = created
+			d.keyed[key] = answer
 		}
 	}
-	if d.loseNext {
-		d.loseNext = false
+	if d.loseNext || (d.loseOn != "" && strings.Contains(request, d.loseOn)) {
+		d.loseNext, d.loseOn = false, ""
+		d.afterLoss()
 		return dispatch.Created{}, fmt.Errorf("%w: write: the answer was lost", dispatch.ErrUnreachable)
 	}
-	return created, nil
+	return answer.created, answer.err
+}
+
+func (d *fakeFollowUpDispatch) afterLoss() {
+	if f := d.lost; f != nil {
+		d.lost = nil
+		f()
+	}
+}
+
+func (d *fakeFollowUpDispatch) keyReused() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.reused
 }
 
 func (d *fakeFollowUpDispatch) People(_ context.Context, query string) ([]dispatch.Person, error) {
@@ -127,7 +184,7 @@ func (d *fakeFollowUpDispatch) CreateIssue(ctx context.Context, n dispatch.NewIs
 		return dispatch.Created{}, err
 	}
 	if err := d.refuseCreate; err != nil {
-		d.refuseCreate = nil
+		d.refuseCreate, d.refusedKey = nil, dispatch.IdempotencyKey(ctx)
 		return dispatch.Created{}, err
 	}
 	return d.write(ctx, func() dispatch.Created {
@@ -135,7 +192,7 @@ func (d *fakeFollowUpDispatch) CreateIssue(ctx context.Context, n dispatch.NewIs
 		key := fmt.Sprintf("%s-%d", n.Project, 100+d.next)
 		d.issues[key] = &fakeIssue{key: key, project: n.Project, parent: n.Parent, title: n.Title, body: n.Body, due: n.DueDate, status: "todo"}
 		return dispatch.Created{ID: "issue-" + key, Key: key, Link: "dispatch://" + key}
-	})
+	}, "issue", n)
 }
 
 func (d *fakeFollowUpDispatch) UpdateIssue(_ context.Context, key string, u dispatch.IssueUpdate) error {
@@ -165,7 +222,7 @@ func (d *fakeFollowUpDispatch) Comment(ctx context.Context, key, body string) (d
 		id := fmt.Sprintf("comment-%d", d.next)
 		d.comments[id] = &fakeComment{issue: key, body: body}
 		return dispatch.Created{ID: id, Key: key, Link: "dispatch://" + key + "/comment/" + id}
-	})
+	}, "comment", key, body)
 }
 
 func (d *fakeFollowUpDispatch) EditComment(_ context.Context, id, body string) error {
@@ -173,6 +230,10 @@ func (d *fakeFollowUpDispatch) EditComment(_ context.Context, id, body string) e
 	defer d.mu.Unlock()
 	if err := d.unreachable(); err != nil {
 		return err
+	}
+	if d.editsDown > 0 {
+		d.editsDown--
+		return fmt.Errorf("%w: edit: connection refused", dispatch.ErrUnreachable)
 	}
 	c, ok := d.comments[id]
 	if !ok {
@@ -194,7 +255,7 @@ func (d *fakeFollowUpDispatch) OpenAsk(ctx context.Context, key string, ask disp
 		}
 		d.asks[id] = &fakeAsk{issue: key, text: ask.Text, askedOf: ask.AskedOf, options: options, reply: dispatch.AskReply{State: "open", WaitingOn: ask.AskedOf}}
 		return dispatch.Created{ID: id, Key: key, Link: "dispatch://" + key + "/ask/" + id}
-	})
+	}, "ask", key, ask)
 }
 
 func (d *fakeFollowUpDispatch) Ask(_ context.Context, id string) (dispatch.AskReply, error) {
@@ -240,7 +301,6 @@ func (d *fakeFollowUpDispatch) asksOf(email string) []*fakeAsk {
 	return asks
 }
 
-// issuesTitled lists the issues whose title is title.
 func (d *fakeFollowUpDispatch) issuesTitled(title string) []*fakeIssue {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -399,6 +459,11 @@ func newFollowUpFixtureAt(t *testing.T, start time.Time) *followUpFixture {
 	fx.meeting = m
 	fx.storeNotes(t, map[string]string{})
 	fx.dispatch = newFakeFollowUpDispatch(mara, lee, priya, omar, rosa)
+	t.Cleanup(func() {
+		if n := fx.dispatch.keyReused(); n != 0 {
+			t.Errorf("the follow-up sent %d changed requests under an idempotency key already used: Dispatch answers each with 422 KEY_REUSED and makes nothing", n)
+		}
+	})
 	fx.dispatch.issues["SANDBOX-1"] = &fakeIssue{key: "SANDBOX-1", status: "in_progress"}
 	fx.dispatch.issues["SANDBOX-7"] = &fakeIssue{key: "SANDBOX-7", status: "in_progress"}
 	fx.dispatch.issues["SANDBOX-10"] = &fakeIssue{key: "SANDBOX-10", title: textFiledOnRequest, status: "todo"}
@@ -483,16 +548,11 @@ func assertEndsWithAttribution(t *testing.T, what, text, meetingID string) {
 	}
 }
 
-// TestFollowUpOfANewNotesVersion fails if the item filed on request is filed
-// again; if the accepted item is not filed once under the meeting's issue,
-// naming its owner, with its date and no assignee; if the absent owner is
-// not asked, or is filed for before a yes; if the tracked item is filed
-// rather than commented on its issue; if the outside promise does not go to
-// its Theorem contact; if the item nobody took is not on one ask to the
-// organizer, the voice that opened the meeting; if the decision is not
-// commented on SANDBOX-1; if the item due today is not asked about; if a
-// text lacks the notes' link and the attribution; or if a second pass
-// writes anything.
+// TestFollowUpOfANewNotesVersion fails if one item kind of the fixture is
+// handled as another (filed again, filed before a yes, filed rather than
+// commented on the issue that tracks it, asked of the wrong person), if a
+// text lacks the notes' link and the attribution, or if a second pass with
+// no new version writes anything.
 func TestFollowUpOfANewNotesVersion(t *testing.T) {
 	fx := newFollowUpFixture(t)
 	d := fx.dispatch
@@ -820,9 +880,9 @@ func TestFollowUpTakesADuplicateAsTheIssueThatTracksIt(t *testing.T) {
 	}
 }
 
-// TestFollowUpWritesWithinFifteenMinutesOfANewVersion is R10's bound, on a
-// fake clock: passes run every FollowUpEvery, as the unit runs them, and a
-// version stored between two passes must be followed up within 15 minutes.
+// TestFollowUpWritesWithinFifteenMinutesOfANewVersion fails if a version
+// stored between two passes, run every FollowUpEvery on a fake clock, is
+// followed up more than 15 minutes after it was stored.
 func TestFollowUpWritesWithinFifteenMinutesOfANewVersion(t *testing.T) {
 	fx := newFollowUpFixture(t)
 	if err := fx.store.MarkFollowedUp(t.Context(), fx.meeting.ID, fx.meeting.NotesVersion, "", followUpDay); err != nil {
@@ -1011,9 +1071,11 @@ func TestFollowUpLeavesAnItemTheVoiceIsFiling(t *testing.T) {
 }
 
 // TestFollowUpSettlesOnlyForTheItemsTakerNow fails if a yes from a person
-// who is no longer the item's taker files it, or if an owner who answered
-// "Not mine" is kept, as an outside owner, beside the person the organizer
-// named in their place.
+// who is no longer the item's taker files it, the owner changing before the
+// answer is read or between its check and its settling; if an owner who
+// answered "Not mine" is kept beside the person the organizer named in their
+// place; or if the Theorem contact who takes an item its owner refused is
+// filed as the refusing owner's yes.
 func TestFollowUpSettlesOnlyForTheItemsTakerNow(t *testing.T) {
 	t.Run("owner changed", func(t *testing.T) {
 		fx := newFollowUpFixture(t)
@@ -1048,6 +1110,37 @@ func TestFollowUpSettlesOnlyForTheItemsTakerNow(t *testing.T) {
 		fx.pass(t)
 		if it := fx.item(t, textAbsent); it.Owner != "Rosa Lind" || it.Contact != "" {
 			t.Fatalf("the item after Lee's \"Not mine\" and the organizer naming Rosa = owner %q contact %q, want Rosa as its owner", it.Owner, it.Contact)
+		}
+	})
+	t.Run("owner changes between the check and the settling", func(t *testing.T) {
+		fx := newFollowUpFixture(t)
+		fx.pass(t)
+		fx.dispatch.answer(t, lee.Email, textAbsent, "2027-01-08", optionYes)
+		fx.follow.Store = &hookedStore{SQLiteStore: fx.store, beforeSettle: func() {
+			if _, err := fx.store.RecordItem(t.Context(), fx.meeting.ID, storage.Item{ID: fx.items[textAbsent], Kind: storage.ItemAction, Text: textAbsent, Owner: "Mara"}); err != nil {
+				t.Fatal(err)
+			}
+		}}
+		fx.now = fx.now.Add(FollowUpEvery)
+		fx.pass(t)
+		if issues := fx.dispatch.issuesTitled(textAbsent); len(issues) != 0 {
+			t.Fatalf("Lee's yes, read while Lee owned the item, filed it once Mara owned it: %s", issues[0].body)
+		}
+	})
+	t.Run("contact takes what the owner refused", func(t *testing.T) {
+		fx := newFollowUpFixture(t)
+		fx.owners = map[string]string{textOutside: "Lee"}
+		fx.storeNotes(t, map[string]string{})
+		fx.pass(t)
+		fx.dispatch.answer(t, lee.Email, textOutside, "", optionNotMine)
+		fx.now = fx.now.Add(FollowUpEvery)
+		fx.pass(t)
+		fx.dispatch.answer(t, priya.Email, textOutside, "2027-01-08", optionYes)
+		fx.now = fx.now.Add(FollowUpEvery)
+		fx.pass(t)
+		issues := fx.dispatch.issuesTitled(textOutside)
+		if len(issues) != 1 || !strings.Contains(issues[0].body, "Owner: Priya Nand, who said yes to it in answer to Ghost Wispr's ask.") {
+			t.Fatalf("issues after Lee refused and Priya, the contact, said yes = %+v, want one naming Priya as its owner", issues)
 		}
 	})
 }
@@ -1098,25 +1191,54 @@ func TestFollowUpFilesAnOutsidePromiseOnlyOnTheTheoremPersonsYes(t *testing.T) {
 	}
 }
 
-// TestFollowUpReadsNoAnswerAgainstNotesBeingMadeAgain fails if an answer
-// read while a deletion's new notes are being made settles an item those
-// notes leave out, which would file the deleted item.
-func TestFollowUpReadsNoAnswerAgainstNotesBeingMadeAgain(t *testing.T) {
-	fx := newFollowUpFixture(t)
-	fx.pass(t)
+// deleteFromTheRecording is a deletion in the meeting's recording: it moves
+// the meeting to a new generation and empties its notes.
+func (fx *followUpFixture) deleteFromTheRecording(t *testing.T) {
+	t.Helper()
 	if _, err := fx.store.DB().Exec(`UPDATE sessions SET deletion_generation = deletion_generation + 1 WHERE id = 'rec'`); err != nil {
 		t.Fatal(err)
 	}
-	fx.dispatch.answer(t, lee.Email, textAbsent, "2027-01-08", optionYes)
-	fx.now = fx.now.Add(FollowUpEvery)
-	fx.pass(t)
-	fx.omit = map[string]bool{textAbsent: true}
-	fx.storeNotes(t, map[string]string{})
-	fx.now = fx.now.Add(FollowUpEvery)
-	fx.pass(t)
-	if issues := fx.dispatch.issuesTitled(textAbsent); len(issues) != 0 {
-		t.Fatalf("an item a deletion left out of the notes was filed: %+v", issues[0])
-	}
+}
+
+// TestFollowUpChangesNothingOfNotesADeletionReplaced fails if a deletion
+// that empties the notes, before the follow-up reads them or between its read
+// and its write, still lets an answer settle a deleted item or the
+// follow-up file one: the item would be filed from words the deletion took.
+func TestFollowUpChangesNothingOfNotesADeletionReplaced(t *testing.T) {
+	t.Run("answer read while new notes are made", func(t *testing.T) {
+		fx := newFollowUpFixture(t)
+		fx.pass(t)
+		fx.deleteFromTheRecording(t)
+		fx.dispatch.answer(t, lee.Email, textAbsent, "2027-01-08", optionYes)
+		fx.now = fx.now.Add(FollowUpEvery)
+		fx.pass(t)
+		fx.omit = map[string]bool{textAbsent: true}
+		fx.storeNotes(t, map[string]string{})
+		fx.now = fx.now.Add(FollowUpEvery)
+		fx.pass(t)
+		if issues := fx.dispatch.issuesTitled(textAbsent); len(issues) != 0 {
+			t.Fatalf("an item a deletion left out of the notes was filed: %+v", issues[0])
+		}
+	})
+	t.Run("deletion just before the claim to file", func(t *testing.T) {
+		fx := newFollowUpFixture(t)
+		fx.follow.Store = &hookedStore{SQLiteStore: fx.store, beforeClaim: func() { fx.deleteFromTheRecording(t) }}
+		fx.pass(t)
+		if issues := fx.dispatch.issuesTitled(textAccepted); len(issues) != 0 {
+			t.Fatalf("an item of notes a deletion emptied after the follow-up read them was filed as %s", issues[0].key)
+		}
+	})
+	t.Run("deletion just before the settling", func(t *testing.T) {
+		fx := newFollowUpFixture(t)
+		fx.pass(t)
+		fx.dispatch.answer(t, lee.Email, textAbsent, "2027-01-08", optionYes)
+		fx.follow.Store = &hookedStore{SQLiteStore: fx.store, beforeSettle: func() { fx.deleteFromTheRecording(t) }}
+		fx.now = fx.now.Add(FollowUpEvery)
+		fx.pass(t)
+		if it := fx.item(t, textAbsent); it.SettledAt != nil {
+			t.Fatalf("an answer settled item %d of generation %d after a deletion emptied its notes", it.ID, it.Generation)
+		}
+	})
 }
 
 // TestFollowUpFilesAfterAFailureFollowingAnAnswer fails if a write that
@@ -1178,29 +1300,629 @@ func TestFollowUpReadsAReplacedAnswer(t *testing.T) {
 	})
 }
 
-// TestFollowUpFollowsANewVersionBeforeASlowReply fails if a slow model
-// reading an organizer's reply holds back the follow-up of a new notes
-// version past R10's 15 minutes: the version changes the decision, and the
-// edit of its comment is timed.
-func TestFollowUpFollowsANewVersionBeforeASlowReply(t *testing.T) {
-	fx := newFollowUpFixture(t)
-	fx.pass(t)
-	fx.dispatch.answer(t, omar.Email, textNobody, "No idea yet.")
-	fx.replies.onRead = func() { fx.now = fx.now.Add(16 * time.Minute) }
-	stored := fx.now.Add(FollowUpEvery)
-	fx.storeNotes(t, map[string]string{}, storage.NotesDecision{Text: textDecision, Status: storage.DecisionDecided, Time: "0:05:00"})
-	fx.now = stored
-	fx.pass(t)
+// slowAskReads is Dispatch whose every read of an ask's answer takes each on
+// the follow-up's clock; first, when set, runs at the first read.
+type slowAskReads struct {
+	*fakeFollowUpDispatch
+	fx    *followUpFixture
+	each  time.Duration
+	first func()
+}
+
+func (d *slowAskReads) Ask(ctx context.Context, id string) (dispatch.AskReply, error) {
+	if f := d.first; f != nil {
+		d.first = nil
+		f()
+	}
+	d.fx.now = d.fx.now.Add(d.each)
+	return d.fakeFollowUpDispatch.Ask(ctx, id)
+}
+
+// TestFollowUpFollowsANewVersionWithinFifteenMinutesOfSlowReads fails if a
+// slow reading of the answers, the model's or Dispatch's reads of the asks
+// themselves, holds back a new notes version's follow-up past 15 minutes:
+// the version changes the decision, and the edit of its comment is timed.
+func TestFollowUpFollowsANewVersionWithinFifteenMinutesOfSlowReads(t *testing.T) {
+	decisionWrittenWithin := func(t *testing.T, fx *followUpFixture, stored time.Time) {
+		t.Helper()
+		writes, err := fx.store.FollowUpWrites(t.Context(), fx.meeting.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, w := range writes {
+			if w.Kind == storage.FollowUpDecisions && w.UpdatedAt.Sub(stored) > 15*time.Minute {
+				t.Fatalf("the decision a version stored at %v changed was written at %v, want within 15 minutes", stored, w.UpdatedAt)
+			}
+		}
+		if comments := fx.dispatch.commentsOn("SANDBOX-1"); len(comments) != 1 || comments[0].edits != 1 || !strings.Contains(comments[0].body, "- Decided: "+textDecision) {
+			t.Fatalf("decisions comments = %+v, want the one comment edited to the new decision", comments)
+		}
+	}
+	t.Run("slow model", func(t *testing.T) {
+		fx := newFollowUpFixture(t)
+		fx.pass(t)
+		fx.dispatch.answer(t, omar.Email, textNobody, "No idea yet.")
+		fx.replies.onRead = func() { fx.now = fx.now.Add(16 * time.Minute) }
+		stored := fx.now.Add(FollowUpEvery)
+		fx.storeNotes(t, map[string]string{}, storage.NotesDecision{Text: textDecision, Status: storage.DecisionDecided, Time: "0:05:00"})
+		fx.now = stored
+		fx.pass(t)
+		decisionWrittenWithin(t, fx, stored)
+		if len(fx.replies.read) != 1 {
+			t.Fatalf("replies read = %d, want the organizer's", len(fx.replies.read))
+		}
+	})
+	t.Run("slow reads of the asks", func(t *testing.T) {
+		fx := newFollowUpFixture(t)
+		for i := range 64 {
+			text := fmt.Sprintf("Check invented room %d", i)
+			id, err := fx.store.RecordItem(t.Context(), fx.meeting.ID, storage.Item{Kind: storage.ItemAction, Text: text, Owner: "Lee"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fx.items[text] = id
+		}
+		fx.storeNotes(t, map[string]string{})
+		fx.pass(t)
+		var stored time.Time
+		slow := &slowAskReads{fakeFollowUpDispatch: fx.dispatch, fx: fx, each: 15 * time.Second, first: func() {
+			stored = fx.now
+			fx.storeNotes(t, map[string]string{}, storage.NotesDecision{Text: textDecision, Status: storage.DecisionDecided, Time: "0:05:00"})
+		}}
+		fx.follow.Dispatch = func() FollowUpDispatch { return slow }
+		fx.now = fx.now.Add(FollowUpEvery)
+		fx.pass(t)
+		decisionWrittenWithin(t, fx, stored)
+	})
+}
+
+// hookedStore is the store with a change or a fault at one of its writes, as
+// another part of the unit or a full disk would make it there: beforeSettle
+// and beforeClaim run once, just before the next settling or claim to file;
+// failOrganizerBegin fails the next begin of an organizer's ask; failFinish
+// fails each record of a write Dispatch made that it is true of.
+type hookedStore struct {
+	*storage.SQLiteStore
+	beforeSettle, beforeClaim func()
+	failOrganizerBegin        bool
+	failFinish                func(kind string, ordinal int) bool
+}
+
+func (s *hookedStore) SettleItemByAnswer(ctx context.Context, itemID int64, a *storage.ItemAcceptance) error {
+	if f := s.beforeSettle; f != nil {
+		s.beforeSettle = nil
+		f()
+	}
+	return s.SQLiteStore.SettleItemByAnswer(ctx, itemID, a)
+}
+
+func (s *hookedStore) ClaimFollowUpFiling(ctx context.Context, itemID int64, generation int, token string, at time.Time) (bool, error) {
+	if f := s.beforeClaim; f != nil {
+		s.beforeClaim = nil
+		f()
+	}
+	return s.SQLiteStore.ClaimFollowUpFiling(ctx, itemID, generation, token, at)
+}
+
+func (s *hookedStore) BeginOrganizerAsk(ctx context.Context, rows []storage.FollowUpWrite, at time.Time) ([]storage.FollowUpWrite, error) {
+	if s.failOrganizerBegin {
+		s.failOrganizerBegin = false
+		return nil, errors.New("disk full")
+	}
+	return s.SQLiteStore.BeginOrganizerAsk(ctx, rows, at)
+}
+
+func (s *hookedStore) FinishFollowUpWrite(ctx context.Context, id int64, dispatchID string, version int, sum, due string, at time.Time) error {
+	if s.failFinish != nil {
+		var kind string
+		var ordinal int
+		if err := s.DB().QueryRowContext(ctx, `SELECT kind, ordinal FROM meeting_follow_ups WHERE id = ?`, id).Scan(&kind, &ordinal); err != nil {
+			return err
+		}
+		if s.failFinish(kind, ordinal) {
+			return errors.New("disk full")
+		}
+	}
+	return s.SQLiteStore.FinishFollowUpWrite(ctx, id, dispatchID, version, sum, due, at)
+}
+
+// write is the follow-up's row of kind for item, failing the test when there
+// is none.
+func (fx *followUpFixture) write(t *testing.T, kind string, item int64) storage.FollowUpWrite {
+	t.Helper()
 	writes, err := fx.store.FollowUpWrites(t.Context(), fx.meeting.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, w := range writes {
-		if w.Kind == storage.FollowUpDecisions && w.UpdatedAt.Sub(stored) > 15*time.Minute {
-			t.Fatalf("the decision a version stored at %v changed was written at %v, want within 15 minutes", stored, w.UpdatedAt)
+		if w.Kind == kind && w.ItemID == item {
+			return w
 		}
 	}
-	if comments := fx.dispatch.commentsOn("SANDBOX-1"); len(comments) != 1 || comments[0].edits != 1 || len(fx.replies.read) != 1 {
-		t.Fatalf("decisions comments = %+v, replies read %d; want the one comment edited and the reply read", comments, len(fx.replies.read))
+	t.Fatalf("no follow-up %s of item %d in %+v", kind, item, writes)
+	return storage.FollowUpWrite{}
+}
+
+// TestFollowUpKeepsAnItemWhoseFilingDispatchHasNotAnswered fails if the
+// voice can claim an item whose issue the follow-up sent, and Dispatch made
+// without its answer reaching the unit, once the claim's ten minutes are
+// up: the voice would file the item a second time.
+func TestFollowUpKeepsAnItemWhoseFilingDispatchHasNotAnswered(t *testing.T) {
+	fx := newFollowUpFixture(t)
+	fx.dispatch.loseOn = textAccepted
+	fx.dispatch.lost = func() { fx.dispatch.down = true }
+	fx.pass(t)
+	if w := fx.write(t, storage.FollowUpIssue, fx.items[textAccepted]); w.DispatchID != "" {
+		t.Fatalf("the filing's row after its answer was lost = %+v, want it not answered", w)
 	}
+	fx.now = fx.now.Add(11 * time.Minute)
+	if ok, err := fx.store.ClaimFiling(t.Context(), fx.items[textAccepted], "voice:act-1", fx.now); err != nil || ok {
+		t.Fatalf("the voice's claim, 11 minutes after the follow-up's filing whose answer was lost = %v, %v; want it refused", ok, err)
+	}
+	fx.dispatch.down = false
+	fx.pass(t)
+	issues := fx.dispatch.issuesTitled(textAccepted)
+	if len(issues) != 1 || fx.item(t, textAccepted).FiledKey != issues[0].key {
+		t.Fatalf("issues of the item once the follow-up sent its filing again = %+v, want the one Dispatch made, recorded", issues)
+	}
+}
+
+// TestFollowUpRecoversAWriteWhoseRecordFailed fails if a write Dispatch made
+// whose record the store failed to keep is taken as recorded: its row never
+// gets its Dispatch id, so a later version's new date never reaches the
+// issue, or the comment on the issue that tracks an item.
+func TestFollowUpRecoversAWriteWhoseRecordFailed(t *testing.T) {
+	fx := newFollowUpFixture(t)
+	fx.follow.Store = &failingFinish{SQLiteStore: fx.store, fail: 100}
+	fx.pass(t)
+	fx.follow.Store = fx.store
+	fx.storeNotes(t, map[string]string{textAccepted: "2027-02-01", textTracked: "2027-02-01"})
+	for range 2 {
+		fx.now = fx.now.Add(FollowUpEvery)
+		fx.pass(t)
+	}
+	writes, err := fx.store.FollowUpWrites(t.Context(), fx.meeting.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range writes {
+		if w.DispatchID == "" {
+			t.Errorf("the follow-up's %s of item %d still lacks its Dispatch id", w.Kind, w.ItemID)
+		}
+	}
+	if issues := fx.dispatch.issuesTitled(textAccepted); len(issues) != 1 || issues[0].due != "2027-02-01" {
+		t.Fatalf("issues of the accepted item after a lost record and a new date = %+v, want one, due 2027-02-01", issues)
+	}
+	if comments := fx.dispatch.commentsOn("SANDBOX-7"); len(comments) != 1 || !strings.Contains(comments[0].body, "Due: 2027-02-01.") {
+		t.Fatalf("comments on SANDBOX-7 after a lost record and a new date = %+v, want the one, due 2027-02-01", comments)
+	}
+}
+
+// TestFollowUpWritesTheNewestTextOverAReplayedWrite fails if a write sent
+// again after its record was lost, which Dispatch answers with the write it
+// made first, is recorded as holding the newest notes' text: the newest
+// decision is then never written over the first, at once or, after that edit
+// failed, at a later pass.
+func TestFollowUpWritesTheNewestTextOverAReplayedWrite(t *testing.T) {
+	for _, editsDown := range []int{0, 1} {
+		t.Run(fmt.Sprintf("%d edits fail", editsDown), func(t *testing.T) {
+			fx := newFollowUpFixture(t)
+			fx.follow.Store = &failingFinish{SQLiteStore: fx.store, fail: 100}
+			fx.pass(t)
+			fx.follow.Store = fx.store
+			fx.storeNotes(t, map[string]string{}, storage.NotesDecision{Text: textDecision, Status: storage.DecisionDecided, Time: "0:05:00"})
+			fx.dispatch.editsDown = editsDown
+			for range 2 {
+				fx.now = fx.now.Add(FollowUpEvery)
+				fx.pass(t)
+			}
+			if comments := fx.dispatch.commentsOn("SANDBOX-1"); len(comments) != 1 || !strings.Contains(comments[0].body, "- Decided: "+textDecision) {
+				t.Fatalf("decisions comments after a replay and a changed decision = %+v, want the one comment, edited to the decision", comments)
+			}
+		})
+	}
+}
+
+// TestFollowUpBeginsAndFinishesAnOrganizersAskWhole fails if a failed record
+// of the organizer's ask before it is sent counts as Dispatch refusing it, so
+// the ask is never sent; or if a row of the ask whose record failed is never
+// finished once a sibling's is, so the organizer's later answer about its item
+// is never read.
+func TestFollowUpBeginsAndFinishesAnOrganizersAskWhole(t *testing.T) {
+	t.Run("a failed begin is tried again", func(t *testing.T) {
+		fx := newFollowUpFixture(t)
+		fx.dispatch.people = []dispatch.Person{mara, lee, omar, rosa}
+		fx.follow.Store = &hookedStore{SQLiteStore: fx.store, failOrganizerBegin: true}
+		fx.pass(t)
+		fx.now = fx.now.Add(FollowUpEvery)
+		fx.pass(t)
+		asks := fx.dispatch.asksOf(omar.Email)
+		if len(asks) != 1 || !strings.Contains(asks[0].text, "1. "+textOutside) || !strings.Contains(asks[0].text, "2. "+textNobody) {
+			t.Fatalf("asks of the organizer after its ask's record failed once = %+v, want one listing both items nobody at Theorem took", asks)
+		}
+	})
+	t.Run("a sibling whose record failed", func(t *testing.T) {
+		fx := newFollowUpFixture(t)
+		fx.dispatch.people = []dispatch.Person{mara, lee, omar, rosa}
+		store := &hookedStore{SQLiteStore: fx.store, failFinish: func(kind string, ordinal int) bool { return kind == storage.FollowUpOrganizerAsk && ordinal == 2 }}
+		fx.follow.Store = store
+		fx.pass(t)
+		store.failFinish = nil
+		fx.now = fx.now.Add(FollowUpEvery)
+		fx.pass(t)
+		if w := fx.write(t, storage.FollowUpOrganizerAsk, fx.items[textNobody]); w.DispatchID == "" {
+			t.Fatalf("the organizer's ask's row for item 2 = %+v, want the ask's Dispatch id, as its sibling's", w)
+		}
+		fx.replies.assignments = []summary.Assignment{{Number: 1, Person: "Omar", Due: "2027-01-08"}}
+		fx.dispatch.answer(t, omar.Email, textNobody, "1: I track it, by 2027-01-08. 2: not sure.")
+		fx.now = fx.now.Add(FollowUpEvery)
+		fx.pass(t)
+		fx.replies.assignments = []summary.Assignment{{Number: 2, Person: "Rosa"}}
+		fx.dispatch.answer(t, omar.Email, textNobody, "2: Rosa takes it.")
+		fx.now = fx.now.Add(FollowUpEvery)
+		fx.pass(t)
+		if it := fx.item(t, textNobody); len(fx.replies.read) != 2 || it.Owner != "Rosa Lind" {
+			t.Fatalf("after the organizer's replaced answer about item 2: replies read %d, item 2's owner %q; want both answers read and Rosa its owner", len(fx.replies.read), it.Owner)
+		}
+	})
+}
+
+// TestFollowUpLetsTheOrganizerGiveAnOutsidePromiseItsTheoremTaker fails if a
+// promise its outside promiser settled in the wrap-up, which no Theorem
+// person has taken, cannot be taken through the organizer, with no contact
+// named or after the contact refused it.
+func TestFollowUpLetsTheOrganizerGiveAnOutsidePromiseItsTheoremTaker(t *testing.T) {
+	const want = "Promised by Dana, outside Theorem; Omar Vale, who deals with them, said yes to tracking it in answer to Ghost Wispr's ask."
+	t.Run("no contact", func(t *testing.T) {
+		fx := newFollowUpFixture(t)
+		if _, err := fx.store.DB().Exec(`UPDATE meeting_items SET contact = '' WHERE id = ?`, fx.items[textOutside]); err != nil {
+			t.Fatal(err)
+		}
+		if err := fx.store.SettleItem(t.Context(), fx.items[textOutside], "Dana", "2027-01-04", fx.now); err != nil {
+			t.Fatal(err)
+		}
+		fx.pass(t)
+		fx.replies.assignments = []summary.Assignment{{Number: 1, Person: "Omar", Due: "2027-01-06"}}
+		fx.dispatch.answer(t, omar.Email, textOutside, "1: I track it, by 2027-01-06.")
+		fx.now = fx.now.Add(FollowUpEvery)
+		fx.pass(t)
+		if issues := fx.dispatch.issuesTitled(textOutside); len(issues) != 1 || !strings.Contains(issues[0].body, want) {
+			it := fx.item(t, textOutside)
+			t.Fatalf("issues of Dana's promise once the organizer took it = %+v (contact %q, settled %v), want one naming Omar", issues, it.Contact, it.SettledAt != nil)
+		}
+	})
+	t.Run("contact refused", func(t *testing.T) {
+		fx := newFollowUpFixture(t)
+		if err := fx.store.SettleItem(t.Context(), fx.items[textOutside], "Dana", "2027-01-04", fx.now); err != nil {
+			t.Fatal(err)
+		}
+		fx.pass(t)
+		fx.dispatch.answer(t, priya.Email, textOutside, "", optionNotMine)
+		fx.now = fx.now.Add(FollowUpEvery)
+		fx.pass(t)
+		fx.replies.assignments = []summary.Assignment{{Number: 1, Person: "Omar", Due: "2027-01-06"}}
+		fx.dispatch.answer(t, omar.Email, textOutside, "1: I track it, by 2027-01-06.")
+		fx.now = fx.now.Add(FollowUpEvery)
+		fx.pass(t)
+		if issues := fx.dispatch.issuesTitled(textOutside); len(issues) != 1 || !strings.Contains(issues[0].body, want) {
+			t.Fatalf("issues of Dana's promise once Priya refused and the organizer took it = %+v, want one naming Omar", issues)
+		}
+	})
+}
+
+// TestFollowUpAsksAgainWhenAPersonsRoleChanges fails if a person asked as an
+// item's contact who becomes its owner, or the reverse, gets no new ask in
+// the new role: their answer to the old ask no longer settles the item, and
+// it would never be filed.
+func TestFollowUpAsksAgainWhenAPersonsRoleChanges(t *testing.T) {
+	t.Run("contact becomes owner", func(t *testing.T) {
+		fx := newFollowUpFixture(t)
+		fx.pass(t)
+		fx.dispatch.answer(t, priya.Email, textOutside, "2027-01-08", optionYes)
+		fx.owners = map[string]string{textOutside: "Priya"}
+		fx.storeNotes(t, map[string]string{})
+		fx.now = fx.now.Add(FollowUpEvery)
+		fx.pass(t)
+		if issues := fx.dispatch.issuesTitled(textOutside); len(issues) != 0 {
+			t.Fatalf("Priya's yes as Dana's contact filed the item she now owns: %s", issues[0].body)
+		}
+		if asks := fx.dispatch.asksOf(priya.Email); len(asks) != 2 {
+			t.Fatalf("asks of Priya once she owns the item = %d, want her ask as Dana's contact and one as its owner", len(asks))
+		}
+		fx.dispatch.answer(t, priya.Email, "an action item for you: "+textOutside, "2027-01-09", optionYes)
+		fx.now = fx.now.Add(FollowUpEvery)
+		fx.pass(t)
+		if issues := fx.dispatch.issuesTitled(textOutside); len(issues) != 1 || issues[0].due != "2027-01-09" || !strings.Contains(issues[0].body, "Owner: Priya, who said yes to it in answer to Ghost Wispr's ask.") {
+			t.Fatalf("issues after Priya's yes as the owner = %+v, want one naming her, due 2027-01-09", issues)
+		}
+	})
+	t.Run("owner becomes contact", func(t *testing.T) {
+		fx := newFollowUpFixture(t)
+		fx.pass(t)
+		fx.dispatch.answer(t, lee.Email, textAbsent, "2027-01-08", optionYes)
+		if _, err := fx.store.DB().Exec(`UPDATE meeting_items SET contact = 'Lee' WHERE id = ?`, fx.items[textAbsent]); err != nil {
+			t.Fatal(err)
+		}
+		fx.owners = map[string]string{textAbsent: "Dana"}
+		fx.storeNotes(t, map[string]string{})
+		fx.now = fx.now.Add(FollowUpEvery)
+		fx.pass(t)
+		if issues := fx.dispatch.issuesTitled(textAbsent); len(issues) != 0 {
+			t.Fatalf("Lee's yes as the owner filed the item Lee now tracks as Dana's contact: %s", issues[0].body)
+		}
+		if asks := fx.dispatch.asksOf(lee.Email); len(asks) != 2 {
+			t.Fatalf("asks of Lee once Lee is Dana's contact = %d, want the ask as owner and one as contact", len(asks))
+		}
+		fx.dispatch.answer(t, lee.Email, "deals with them: "+textAbsent, "2027-01-09", optionYes)
+		fx.now = fx.now.Add(FollowUpEvery)
+		fx.pass(t)
+		if issues := fx.dispatch.issuesTitled(textAbsent); len(issues) != 1 || issues[0].due != "2027-01-09" ||
+			!strings.Contains(issues[0].body, "Promised by Dana, outside Theorem; Lee, who deals with them, said yes to tracking it in answer to Ghost Wispr's ask.") {
+			t.Fatalf("issues after Lee's yes as the contact = %+v, want one naming Dana's promise and Lee, due 2027-01-09", issues)
+		}
+	})
+}
+
+// budgetEatingReader reads the organizer's reply "slow first" as a model
+// that takes longer than replyReadBudget, on the follow-up's clock, and
+// fails; any other it reads as Omar taking item 1.
+type budgetEatingReader struct {
+	fx          *followUpFixture
+	slow, ready int
+}
+
+func (r *budgetEatingReader) ReadOrganizerReply(_ context.Context, a *summary.OrganizerReply) ([]summary.Assignment, error) {
+	if a.Text == "slow first" {
+		r.slow++
+		r.fx.now = r.fx.now.Add(replyReadBudget + time.Second)
+		return nil, context.DeadlineExceeded
+	}
+	r.ready++
+	return []summary.Assignment{{Number: 1, Person: "Omar", Due: "2027-01-08"}}, nil
+}
+
+// TestFollowUpReadsEveryAnswerWhenOneIsSlow fails if an answer whose reading
+// takes a pass's whole budget is read first at every pass, so the answers
+// after it are never read.
+func TestFollowUpReadsEveryAnswerWhenOneIsSlow(t *testing.T) {
+	fx := newFollowUpFixture(t)
+	ctx := t.Context()
+	fx.pass(t)
+	fx.dispatch.answer(t, omar.Email, textNobody, "slow first")
+	m, err := fx.store.OpenMeeting(ctx, fx.now.Add(time.Hour), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.store.CloseMeeting(ctx, m.ID, fx.now.Add(2*time.Hour), storage.MeetingEndWrapup); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.store.AddMeetingIssue(ctx, m.ID, "SANDBOX-1", storage.MeetingIssueSpoken); err != nil {
+		t.Fatal(err)
+	}
+	generation, err := fx.store.StartMeetingNotes(ctx, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := &storage.Notes{BottomLine: []string{"a", "b", "c"}, ActionItems: []storage.NotesActionItem{{Text: "Reserve the garden table", Time: "0:01:00"}}}
+	if _, err := fx.store.StoreMeetingNotes(ctx, m.ID, generation, "", n); err != nil {
+		t.Fatal(err)
+	}
+	ask, err := fx.dispatch.OpenAsk(ctx, "SANDBOX-1", dispatch.NewAsk{Text: "second organizer", AskedOf: omar.Email})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := fx.store.BeginFollowUpWrite(ctx, storage.FollowUpWrite{MeetingID: m.ID, ItemID: n.ActionItems[0].ItemID, Kind: storage.FollowUpOrganizerAsk, Target: "SANDBOX-1", AskedOf: omar.Email, Role: storage.RoleOrganizer, Ordinal: 1}, fx.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.store.FinishFollowUpWrite(ctx, w.ID, ask.ID, 1, "", "", fx.now); err != nil {
+		t.Fatal(err)
+	}
+	fx.dispatch.answer(t, omar.Email, "second organizer", "second ready")
+	reader := &budgetEatingReader{fx: fx}
+	fx.follow.Replies = func() OrganizerReplyReader { return reader }
+	for range 3 {
+		fx.now = fx.now.Add(FollowUpEvery)
+		fx.pass(t)
+	}
+	rows, err := fx.store.FollowUpWrites(ctx, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows[0].Answer != storage.AnswerYes {
+		t.Fatalf("the organizer's answer behind one whose reading takes the whole budget = %q after 3 passes, want it read and taken; slow reads %d, reads of it %d", rows[0].Answer, reader.slow, reader.ready)
+	}
+}
+
+// TestFollowUpKeepsNoMeetingWordsInItsRecordsDue fails if the follow-up's
+// record of a comment on the issue that tracks an item keeps a date that is
+// not a day, as the meeting said it ("after the garden room opens"), when
+// first written or when written over.
+func TestFollowUpKeepsNoMeetingWordsInItsRecordsDue(t *testing.T) {
+	noPhrase := func(t *testing.T, fx *followUpFixture, phrase string) {
+		t.Helper()
+		writes, err := fx.store.FollowUpWrites(t.Context(), fx.meeting.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, w := range writes {
+			if strings.Contains(w.Due, phrase) {
+				t.Fatalf("the follow-up's record of its %s keeps the meeting's words as its date: %q", w.Kind, w.Due)
+			}
+		}
+	}
+	fx := newFollowUpFixture(t)
+	first := "after the garden room opens"
+	if err := fx.store.SettleItem(t.Context(), fx.items[textTracked], "Mara", first, fx.now); err != nil {
+		t.Fatal(err)
+	}
+	fx.storeNotes(t, map[string]string{})
+	fx.pass(t)
+	noPhrase(t, fx, first)
+	later := "once the garden room is booked"
+	fx.storeNotes(t, map[string]string{textTracked: later})
+	if it := fx.item(t, textTracked); it.Due != later || it.FiledKey == "" {
+		t.Fatalf("the tracked item after a version with a new date = %+v, want it filed and due %q", it, later)
+	}
+	fx.now = fx.now.Add(FollowUpEvery)
+	fx.pass(t)
+	if comments := fx.dispatch.commentsOn("SANDBOX-7"); len(comments) != 1 || comments[0].edits != 1 {
+		t.Fatalf("comments on SANDBOX-7 = %+v, want the one, written over with the new date", comments)
+	}
+	noPhrase(t, fx, later)
+}
+
+// TestFollowUpResendsTheRequestItStored fails if a write sent again after
+// Dispatch's answer was lost is not the request stored before its first
+// send: a version that changed the write's text in between would have it
+// rebuilt, and Dispatch refuses a changed request under a key it has seen
+// (KEY_REUSED, which the fixture fails any test on); or if the stored
+// request, which holds the meeting's words, stays once the answer is
+// recorded. The newest text is then written over the write Dispatch made.
+func TestFollowUpResendsTheRequestItStored(t *testing.T) {
+	lostThenChanged := func(t *testing.T, fx *followUpFixture, kind string, item int64, text, sent string, change func()) {
+		t.Helper()
+		fx.dispatch.loseOn = text
+		fx.dispatch.lost = func() { fx.dispatch.down = true }
+		fx.pass(t)
+		if w := fx.write(t, kind, item); w.DispatchID != "" || !strings.Contains(w.Request, sent) {
+			t.Fatalf("the %s's row after its answer was lost = %+v, want no Dispatch id and the request it was sent as", kind, w)
+		}
+		change()
+		fx.dispatch.down = false
+		fx.now = fx.now.Add(FollowUpEvery)
+		fx.pass(t)
+		writes, err := fx.store.FollowUpWrites(t.Context(), fx.meeting.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, w := range writes {
+			if w.DispatchID != "" && w.Request != "" {
+				t.Errorf("the follow-up's %s of item %d, recorded as %s, still holds its request", w.Kind, w.ItemID, w.DispatchID)
+			}
+		}
+	}
+	t.Run("decisions comment", func(t *testing.T) {
+		fx := newFollowUpFixture(t)
+		lostThenChanged(t, fx, storage.FollowUpDecisions, 0, "Decisions about SANDBOX-1", "Agreed direction", func() {
+			fx.storeNotes(t, map[string]string{}, storage.NotesDecision{Text: textDecision, Status: storage.DecisionDecided, Time: "0:05:00"})
+		})
+		if comments := fx.dispatch.commentsOn("SANDBOX-1"); len(comments) != 1 || !strings.Contains(comments[0].body, "- Decided: "+textDecision) {
+			t.Fatalf("decisions comments = %+v, want the one Dispatch made, written over with the new decision", comments)
+		}
+	})
+	t.Run("issue", func(t *testing.T) {
+		fx := newFollowUpFixture(t)
+		lostThenChanged(t, fx, storage.FollowUpIssue, fx.items[textAccepted], textAccepted, "2026-12-30", func() {
+			fx.storeNotes(t, map[string]string{textAccepted: "2027-01-15"})
+		})
+		if issues := fx.dispatch.issuesTitled(textAccepted); len(issues) != 1 || issues[0].due != "2027-01-15" {
+			t.Fatalf("issues of the accepted item = %+v, want the one Dispatch made, moved to 2027-01-15", issues)
+		}
+	})
+	t.Run("organizer's ask", func(t *testing.T) {
+		fx := newFollowUpFixture(t)
+		fx.dispatch.people = []dispatch.Person{mara, lee, omar, rosa}
+		lostThenChanged(t, fx, storage.FollowUpOrganizerAsk, fx.items[textNobody], "list action items nobody", textNobody, func() {
+			if _, err := fx.store.RecordItem(t.Context(), fx.meeting.ID, storage.Item{ID: fx.items[textNobody], Kind: storage.ItemAction, Text: "Book the larger review room"}); err != nil {
+				t.Fatal(err)
+			}
+			fx.storeNotes(t, map[string]string{})
+		})
+		if asks := fx.dispatch.asksOf(omar.Email); len(asks) != 1 {
+			t.Fatalf("asks of the organizer = %d, want the one Dispatch made", len(asks))
+		}
+		if w := fx.write(t, storage.FollowUpOrganizerAsk, fx.items[textNobody]); w.DispatchID == "" {
+			t.Fatalf("the organizer's ask's row = %+v, want the ask's Dispatch id", w)
+		}
+	})
+}
+
+// TestFollowUpBeginsAgainAWriteADeletionErased fails if a deletion leaves a
+// write's stored request, which holds the meeting's words, or if the write
+// whose request it erased is then never made, or made under its old key with
+// another request.
+func TestFollowUpBeginsAgainAWriteADeletionErased(t *testing.T) {
+	fx := newFollowUpFixture(t)
+	fx.dispatch.loseOn, fx.dispatch.unmade = textAccepted, true
+	fx.dispatch.lost = func() { fx.dispatch.down = true }
+	fx.pass(t)
+	first := fx.write(t, storage.FollowUpIssue, fx.items[textAccepted])
+	if first.Request == "" {
+		t.Fatalf("the accepted item's row before Dispatch answered = %+v, want the request it is sent as", first)
+	}
+	fx.deleteFromTheRecording(t)
+	writes, err := fx.store.FollowUpWrites(t.Context(), fx.meeting.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range writes {
+		if w.Request != "" {
+			t.Fatalf("the follow-up's %s of item %d still holds its request after a deletion", w.Kind, w.ItemID)
+		}
+	}
+	fx.storeNotes(t, map[string]string{})
+	fx.dispatch.down = false
+	fx.now = fx.now.Add(FollowUpEvery)
+	fx.pass(t)
+	if issues := fx.dispatch.issuesTitled(textAccepted); len(issues) != 1 {
+		t.Fatalf("issues of the accepted item after the deletion = %+v, want one", issues)
+	}
+	if again := fx.write(t, storage.FollowUpIssue, fx.items[textAccepted]); again.DispatchID == "" || again.IdempotencyKey == first.IdempotencyKey {
+		t.Fatalf("the accepted item's row = %+v, want it made under a new key, not %s", again, first.IdempotencyKey)
+	}
+}
+
+// TestFollowUpKeepsAWriteRefusedAsKeyReused fails if KEY_REUSED, which an
+// exact resend never gets, is taken as Dispatch refusing the write: the row
+// would be forgotten and begun again under a new key, a second write if the
+// first was made. It is the follow-up's defect: logged as an error, the row
+// kept and sent again.
+func TestFollowUpKeepsAWriteRefusedAsKeyReused(t *testing.T) {
+	fx := newFollowUpFixture(t)
+	fx.dispatch.refuseCreate = &dispatch.Refusal{Status: http.StatusUnprocessableEntity, Code: "KEY_REUSED"}
+	fx.pass(t)
+	if !strings.Contains(fx.logs.String(), "level=ERROR") {
+		t.Fatalf("logs after KEY_REUSED = %q, want an error", fx.logs.String())
+	}
+	if issues := fx.dispatch.issuesTitled(textAccepted); len(issues) != 1 {
+		t.Fatalf("issues of the accepted item once its request was sent again = %+v, want one", issues)
+	}
+	if w := fx.write(t, storage.FollowUpIssue, fx.items[textAccepted]); w.IdempotencyKey != fx.dispatch.refusedKey {
+		t.Fatalf("the accepted item's row = %+v, want it made under the key KEY_REUSED came under, %q", w, fx.dispatch.refusedKey)
+	}
+}
+
+// TestFollowUpBeginsARefusedWriteAgainUnderANewKey fails if a write Dispatch
+// refused is kept because the refusal reached the unit only on a resend:
+// Dispatch replays the refusal to every resend under that key, so once the
+// refusal's cause is fixed the write would still never be made.
+func TestFollowUpBeginsARefusedWriteAgainUnderANewKey(t *testing.T) {
+	refusedThenFixed := func(t *testing.T, fx *followUpFixture, request string) {
+		t.Helper()
+		fx.dispatch.refuse, fx.dispatch.refuseOn = &dispatch.Refusal{Status: http.StatusBadRequest, Code: "ACTOR_KIND"}, request
+		fx.dispatch.loseOn = request
+		fx.dispatch.lost = func() { fx.dispatch.down = true }
+		fx.pass(t)
+		fx.dispatch.down = false
+		fx.now = fx.now.Add(FollowUpEvery)
+		fx.pass(t)
+		fx.storeNotes(t, map[string]string{})
+		fx.now = fx.now.Add(FollowUpEvery)
+		fx.pass(t)
+	}
+	t.Run("issue", func(t *testing.T) {
+		fx := newFollowUpFixture(t)
+		refusedThenFixed(t, fx, textAccepted)
+		if issues := fx.dispatch.issuesTitled(textAccepted); len(issues) != 1 {
+			t.Fatalf("issues of the accepted item once the refusal's cause was fixed = %+v, want one", issues)
+		}
+	})
+	t.Run("organizer's ask", func(t *testing.T) {
+		fx := newFollowUpFixture(t)
+		refusedThenFixed(t, fx, "list action items nobody")
+		if asks := fx.dispatch.asksOf(omar.Email); len(asks) != 1 || !strings.Contains(asks[0].text, textNobody) {
+			t.Fatalf("asks of the organizer once the refusal's cause was fixed = %+v, want one listing the item nobody took", asks)
+		}
+	})
 }
