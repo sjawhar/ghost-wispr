@@ -279,9 +279,6 @@ func (r *replayRig) close() {
 	if r.unwatch != nil {
 		r.unwatch()
 	}
-	if l, ok := r.loopback.(interface{ release() }); ok {
-		l.release()
-	}
 	if r.unitDB != nil {
 		_ = r.unitDB.Close()
 	}
