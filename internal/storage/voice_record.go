@@ -90,6 +90,19 @@ func HeldResults(items []VoiceItem) []HeldResultRows {
 	return results
 }
 
+// HeldResultTexts are the texts of the results still held among items
+// (HeldResults), in their order, without a result of no text.
+func HeldResultTexts(items []VoiceItem) []string {
+	results := HeldResults(items)
+	texts := make([]string, 0, len(results))
+	for _, result := range results {
+		if result.Text != "" {
+			texts = append(texts, result.Text)
+		}
+	}
+	return texts
+}
+
 // VoiceItemUpdate changes only nonempty fields of a record row.
 type VoiceItemUpdate struct {
 	Status  string
