@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
@@ -44,6 +45,7 @@ func checkPromptRoutes(prompt string, functions []tools.Function) error {
 }
 
 func TestPromptRouteControlsRejectUndeclaredAndStaleInstructions(t *testing.T) {
+	gptlive.RunParallel(t)
 	functions := []tools.Function{function("agents"), function("ask_agent"), function("tell_agent")}
 	const valid = "Wispr cannot yet write to Dispatch. For any question of code or GitHub, use ask_agent to reach the agent that owns the work."
 	for _, tc := range []struct{ name, prompt, want string }{

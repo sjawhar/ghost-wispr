@@ -50,6 +50,7 @@ func (*teardownStream) Close() error       { return nil }
 // open at Close (no zero deltas), which main already cut. Sol's review of
 // #271 (finding 1).
 func TestCloseCancelsTheAudioOfASpeechD1Closed(t *testing.T) {
+	runParallel(t)
 	for _, segmented := range []bool{false, true} {
 		name := "control: the speech open at Close"
 		if segmented {
@@ -120,6 +121,7 @@ func TestCloseCancelsTheAudioOfASpeechD1Closed(t *testing.T) {
 // TestCloseCancelsTheAudioOfASpeechD1Closed from becoming a cut of whatever
 // the voice input plays.
 func TestCloseLeavesTheVoiceInputOnceItsAudioPlayed(t *testing.T) {
+	runParallel(t)
 	out, _ := newWireOutput(t)
 	s, conn := openLifecycleSession(t, out, nil)
 	events := logEvents(s)

@@ -10,6 +10,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
+	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive/gptlivetest"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
@@ -21,6 +22,7 @@ import (
 // audio, while the speech is open, and the speech ends 2 s after its last
 // loud frame (D1).
 func TestSimulatedMissingProjectQuestionReachesRoomWithoutCall(t *testing.T) {
+	gptlive.RunParallel(t)
 	fixture := newFixture(t)
 	input := make(chan audio.Frame, 1)
 	conversation, conn, _ := openWithStart(t, fixture, &voice.Start{
@@ -89,6 +91,7 @@ func TestSimulatedMissingProjectQuestionReachesRoomWithoutCall(t *testing.T) {
 }
 
 func TestSimulatedCompleteIssueCallReachesConversation(t *testing.T) {
+	gptlive.RunParallel(t)
 	conversation, conn, _, _ := open(t, function("file_issue"))
 	defer closeConversation(t, conversation)
 

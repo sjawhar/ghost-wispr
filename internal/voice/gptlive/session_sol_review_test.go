@@ -9,6 +9,7 @@ import (
 )
 
 func TestCancelledSpeechEndSurvivesHoldRelease(t *testing.T) {
+	runParallel(t)
 	for _, bounded := range []bool{false, true} {
 		for _, releaseFirst := range []bool{false, true} {
 			name := "ordinary"

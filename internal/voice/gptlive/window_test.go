@@ -331,6 +331,7 @@ func reproduce(t *testing.T, r *run2, v variant) []string {
 // with H2. Its controls show it can fail: the earlier fixed window, computed here, starts after
 // the word's audio for exactly 434 words, and the rule with H2 removed misses the pinned delays.
 func TestTheWindowRuleReproducesTheAnalysis(t *testing.T) {
+	gptlive.RunParallel(t)
 	r := loadRun2(t)
 	words := gptlive.TranscriptWords(r.fragments)
 	if len(words) != 940 {
@@ -544,6 +545,7 @@ func faults(t *testing.T, r *run2, v variant) []string {
 // D18 accepts, a stall that outlasts its own 2 s wait after the answer's last text). Each fault
 // control fails it: the onset window alone, the arrival window alone, H2 removed, G-b removed.
 func TestTheWindowRuleFaultsAsAnalysed(t *testing.T) {
+	gptlive.RunParallel(t)
 	r := loadRun2(t)
 	if fails := faults(t, r, d18); len(fails) > 0 {
 		t.Fatalf("D18 departs from the analysis's fault table:\n%s", strings.Join(fails, "\n"))
@@ -576,6 +578,7 @@ func timed(text string, startMS, n int64) gptlive.Fragment {
 // lettered fragments and every fragment that holds any of its text, or if a fragment of space or
 // punctuation alone is given to a word it does not continue.
 func TestTranscriptWordsHoldTheirFragments(t *testing.T) {
+	gptlive.RunParallel(t)
 	fragments := []gptlive.Fragment{
 		timed(" What is", 0, 0),    // 0: two words
 		timed(" raind", 200, 2400), // 1
@@ -604,6 +607,7 @@ func TestTranscriptWordsHoldTheirFragments(t *testing.T) {
 // "raindrops" over both deltas' times, keep a "." delta from moving " Paris"'s end, or start a
 // new word at "10" after a delta that is a space alone.
 func TestTheWireRunsWordsAreRebuiltAcrossDeltas(t *testing.T) {
+	gptlive.RunParallel(t)
 	rebuilt := map[string][]gptlive.Word{}
 	for _, run := range []string{"wire-run1.jsonl", "wire-run2.jsonl"} {
 		f, err := os.Open(filepath.Join("testdata", run))
@@ -658,6 +662,7 @@ func TestTheWireRunsWordsAreRebuiltAcrossDeltas(t *testing.T) {
 // lettered fragment's end_ms, or below its start_ms, does not start a run, if a shorter gap or
 // a fragment of punctuation does, or if a word is not in the run of its first lettered fragment.
 func TestARunStartsAtAGapOrAReset(t *testing.T) {
+	gptlive.RunParallel(t)
 	fragments := []gptlive.Fragment{
 		timed(" a", 0, 0),
 		timed(" b", 200+1999, 2400),  // 1,999 ms after a's end: the same run
@@ -677,6 +682,7 @@ func TestARunStartsAtAGapOrAReset(t *testing.T) {
 // session's timeline reset (D15); if a fragment with no start_ms takes part in the comparison; or
 // if a word that holds a fragment at or after the reset is not unknown, or one before it is.
 func TestATimelineResetMakesItsFragmentAndEveryLaterOneUnknown(t *testing.T) {
+	gptlive.RunParallel(t)
 	fragments := []gptlive.Fragment{
 		timed(" a", 1000, 0),
 		timed(".", 1200, 2400),                    // continues a; its start_ms counts
@@ -710,6 +716,7 @@ func TestATimelineResetMakesItsFragmentAndEveryLaterOneUnknown(t *testing.T) {
 // with no start_ms, no end_ms or no event_id, its punctuation included, is not unknown (D19), or
 // if a word that holds none is.
 func TestAWordHoldingAFragmentWithNoTimesOrEventIDIsUnknown(t *testing.T) {
+	gptlive.RunParallel(t)
 	noID := timed("drops", 200, 2400)
 	noID.EventID = ""
 	noEnd := timed(",", 600, 7200)
@@ -742,6 +749,7 @@ func frameAt(startMS int64, speech uint64) gptlive.LoudFrame {
 // frame's start less the text's start_ms; or if the anchor is decided before the stream shows
 // either.
 func TestAnAnchorNeedsQuietBeforeAndAudioWithinItsLead(t *testing.T) {
+	gptlive.RunParallel(t)
 	first := timed(" a", 1000, ms(5000))
 	for _, tc := range []struct {
 		name    string
@@ -767,6 +775,7 @@ func TestAnAnchorNeedsQuietBeforeAndAudioWithinItsLead(t *testing.T) {
 // TestAWordsWindowUnitesItsTwoAnchors fails if a word's window is not the union of its onset
 // window and its arrival window, with the arrival end bounded by the next word's arrival.
 func TestAWordsWindowUnitesItsTwoAnchors(t *testing.T) {
+	gptlive.RunParallel(t)
 	fragments := []gptlive.Fragment{timed(" a", 1000, ms(3000)), timed(" b", 1200, ms(3100))}
 	words := gptlive.TranscriptWords(fragments)
 	got, ok := gptlive.DeliveryRule.WordWindow(fragments, words, 0, ms(500))
@@ -787,6 +796,7 @@ func TestAWordsWindowUnitesItsTwoAnchors(t *testing.T) {
 // ms with no loud frame and no lettered text, off the 20 ms grid, or at all when the stream
 // read so far does not reach it.
 func TestQuietWaitsForBothAudioAndText(t *testing.T) {
+	gptlive.RunParallel(t)
 	loud := []gptlive.LoudFrame{frameAt(1000, 1)}
 	arrivals := []int64{ms(1500)}
 	if got, ok := gptlive.DeliveryRule.Quiet(ms(1010), loud, arrivals, ms(10000)); !ok || got != ms(3500) {
@@ -804,6 +814,7 @@ func TestQuietWaitsForBothAudioAndText(t *testing.T) {
 // ending more than 1,860 ms after the latest text before it, fires at one ending 1,860 ms after,
 // or fires on audio before any text.
 func TestGuardFiresOnAudioOutrunningItsText(t *testing.T) {
+	gptlive.RunParallel(t)
 	arrivals := []int64{ms(1000)}
 	loud := []gptlive.LoudFrame{frameAt(0, 1), frameAt(2840, 1), frameAt(2860, 1)}
 	f, ok := gptlive.DeliveryRule.Guard(loud, arrivals, -1)
@@ -818,6 +829,7 @@ func TestGuardFiresOnAudioOutrunningItsText(t *testing.T) {
 // TestOwnerIsTheOneSpeechInTheWindow fails if a window holding loud frames of one speech is not
 // owned by it, one holding two speeches is not ambiguous, or one holding none names a speech.
 func TestOwnerIsTheOneSpeechInTheWindow(t *testing.T) {
+	gptlive.RunParallel(t)
 	loud := []gptlive.LoudFrame{frameAt(0, 1), frameAt(100, 1), frameAt(3000, 2)}
 	for _, tc := range []struct {
 		window    gptlive.Span

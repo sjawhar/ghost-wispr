@@ -20,6 +20,7 @@ import (
 // answer delta in the same speech after the completion, whose close then
 // rightly releases it. Sol's review of #271 (finding 2).
 func TestAPlayingToolTailCarriesNoContinuation(t *testing.T) {
+	runParallel(t)
 	for _, answerAudio := range []bool{true, false} {
 		name := "control: the answer's voiced audio"
 		if !answerAudio {

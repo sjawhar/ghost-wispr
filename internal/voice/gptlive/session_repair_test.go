@@ -34,6 +34,7 @@ func streamQuiet(t *testing.T, conn *gptlivetest.Conn) {
 // of the acknowledgement's, so one speech holds both, and it ends by D1, 2 s
 // after the answer's last loud frame, not at the Output's natural end.
 func TestAContinuationCanFinishDuringItsDelegationsPlayingAcknowledgement(t *testing.T) {
+	gptlive.RunParallel(t)
 	conversation, conn, _, _ := open(t, function("dispatch_search"))
 	defer closeConversation(t, conversation)
 	conn.Stream(t)
@@ -75,6 +76,7 @@ func TestAContinuationCanFinishDuringItsDelegationsPlayingAcknowledgement(t *tes
 // answer is a new held speech after 2 s with no loud frame, where the removed
 // rule cut at a 150 ms arrival gap.
 func TestHeldTailDeltasCannotReleaseTheNextDelegation(t *testing.T) {
+	gptlive.RunParallel(t)
 	for _, playing := range []bool{false, true} {
 		name := "held from the first frame"
 		if playing {
@@ -158,6 +160,7 @@ func TestHeldTailDeltasCannotReleaseTheNextDelegation(t *testing.T) {
 // after 2 s with no loud frame, where the removed rule cut at a 150 ms
 // arrival gap.
 func TestHeldTailDeltasCannotBecomeAContinuationAnswer(t *testing.T) {
+	gptlive.RunParallel(t)
 	conversation, conn, _, _ := open(t, function("dispatch_search"))
 	defer closeConversation(t, conversation)
 	conn.Stream(t)
@@ -200,6 +203,7 @@ func TestHeldTailDeltasCannotBecomeAContinuationAnswer(t *testing.T) {
 // audio comes on GPT-Live's stream: each speech ends by D1, 2 s after its
 // last loud frame, not at the Output's natural end.
 func TestAnAcknowledgementBeforeCompletionCannotFinishTheAnswer(t *testing.T) {
+	gptlive.RunParallel(t)
 	conversation, conn, _, _ := open(t)
 	defer closeConversation(t, conversation)
 	conn.Stream(t)
@@ -222,6 +226,7 @@ func TestAnAcknowledgementBeforeCompletionCannotFinishTheAnswer(t *testing.T) {
 }
 
 func TestAPlayingAnswerDroppedBeforeCompletionStillFinishesTheDelegation(t *testing.T) {
+	gptlive.RunParallel(t)
 	conversation, conn, _, _ := open(t)
 	defer closeConversation(t, conversation)
 	conn.DelegationCreated("delegation-1", "response-1")
@@ -244,6 +249,7 @@ func TestAPlayingAnswerDroppedBeforeCompletionStillFinishesTheDelegation(t *test
 // D1's 2 s, so one speech holds both, and its natural end is D1's close, not
 // the Output's.
 func TestCompletedDelegationsShareContiguousPlayback(t *testing.T) {
+	gptlive.RunParallel(t)
 	for _, hold := range []bool{false, true} {
 		name := "natural end"
 		if hold {
@@ -284,6 +290,7 @@ func TestCompletedDelegationsShareContiguousPlayback(t *testing.T) {
 }
 
 func TestHoldBeforeCompletionReleasesDroppedAnswer(t *testing.T) {
+	gptlive.RunParallel(t)
 	conversation, conn, _, fixture := open(t)
 	defer closeConversation(t, conversation)
 	conversation.HoldAudio(true)
@@ -313,6 +320,7 @@ func TestHoldBeforeCompletionReleasesDroppedAnswer(t *testing.T) {
 // answer's speech ends by D1, 2 s after its last loud frame, not at the
 // Output's natural end.
 func TestDroppedIntermediateSpeechCannotReleaseAContinuation(t *testing.T) {
+	gptlive.RunParallel(t)
 	conversation, conn, _, _ := open(t, function("dispatch_search"))
 	defer closeConversation(t, conversation)
 	conn.Stream(t)
@@ -343,6 +351,7 @@ func TestDroppedIntermediateSpeechCannotReleaseAContinuation(t *testing.T) {
 }
 
 func TestNoCallDelegationWaitsForItsOwnSpeech(t *testing.T) {
+	gptlive.RunParallel(t)
 	for _, web := range []bool{false, true} {
 		name := "no call"
 		if web {
@@ -377,6 +386,7 @@ func TestNoCallDelegationWaitsForItsOwnSpeech(t *testing.T) {
 // GPT-Live's stream: the speech ends by D1, 2 s after its last loud frame,
 // not at the Output's natural end.
 func TestCompletionDuringCurrentSpeechReleasesAtItsEnd(t *testing.T) {
+	gptlive.RunParallel(t)
 	conversation, conn, _, _ := open(t)
 	defer closeConversation(t, conversation)
 	conn.Stream(t)
@@ -399,6 +409,7 @@ func TestCompletionDuringCurrentSpeechReleasesAtItsEnd(t *testing.T) {
 // into speeches only by D1: the answer is a new held speech after 2 s with no
 // loud frame, where the removed rule cut at a 150 ms arrival gap.
 func TestOneDelegationsSpeechDoesNotReleaseAnother(t *testing.T) {
+	gptlive.RunParallel(t)
 	for _, beforeAudio := range []bool{true, false} {
 		name := "created during speech"
 		if beforeAudio {
@@ -446,6 +457,7 @@ func TestOneDelegationsSpeechDoesNotReleaseAnother(t *testing.T) {
 }
 
 func TestContextUsesAByteSafeBoundWithoutSplittingRunes(t *testing.T) {
+	gptlive.RunParallel(t)
 	conversation, conn, _, _ := open(t)
 	defer closeConversation(t, conversation)
 	text := strings.Repeat("x", 499) + "界" + strings.Repeat("🙂", 250) + "\n  end"
@@ -466,6 +478,7 @@ func TestContextUsesAByteSafeBoundWithoutSplittingRunes(t *testing.T) {
 }
 
 func TestSeedUsesAByteSafeBoundAndKeepsTheNewestTurn(t *testing.T) {
+	gptlive.RunParallel(t)
 	fixture := newFixture(t)
 	start := &voice.Start{SessionID: "recording-1", Out: fixture.output, Seed: voice.Seed{
 		Turns: []voice.SeedTurn{{Role: "user", Text: "Older room turn."}, {Role: "user", Text: strings.Repeat("🙂", 2100) + "newest room turn"}},
@@ -502,6 +515,7 @@ func TestSeedUsesAByteSafeBoundAndKeepsTheNewestTurn(t *testing.T) {
 // it, share that speech's release when a hold cuts it. In each, the response's
 // own loud audio then releases it.
 func TestQuietDeltasInASpeechCarryNoAnswer(t *testing.T) {
+	gptlive.RunParallel(t)
 	// quietDeltas lets the stream send three deltas with no loud frame,
 	// inside the speech the last loud frame keeps open.
 	quietDeltas := func(t *testing.T, conn *gptlivetest.Conn) {

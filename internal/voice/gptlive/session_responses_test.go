@@ -29,6 +29,7 @@ const testWait = 10 * time.Second
 func TestMain(m *testing.M) { audiotest.Main(m) }
 
 func TestTheSessionDeclaresResponsesDelegationWithTheTools(t *testing.T) {
+	gptlive.RunParallel(t)
 	set := func(names ...string) []tools.Function {
 		out := make([]tools.Function, 0, len(names))
 		for _, name := range names {
@@ -168,6 +169,7 @@ func TestTheSessionDeclaresResponsesDelegationWithTheTools(t *testing.T) {
 // reasoning effort as reasoning.effort and the configured service tier as
 // service_tier, or, with neither configured, low and auto.
 func TestTheSessionStartCarriesTheBackendReasoningEffortAndServiceTier(t *testing.T) {
+	gptlive.RunParallel(t)
 	for _, tc := range []struct {
 		name, effort, tier, wantEffort, wantTier string
 	}{
@@ -190,6 +192,7 @@ func TestTheSessionStartCarriesTheBackendReasoningEffortAndServiceTier(t *testin
 }
 
 func TestBothModelsAreToldToWriteWithoutConfirmation(t *testing.T) {
+	gptlive.RunParallel(t)
 	conversation, _, start, _ := open(t, function("file_issue"), function("comment"), function("ask_person"), function("put_notes"))
 	defer closeConversation(t, conversation)
 
@@ -215,6 +218,7 @@ func TestBothModelsAreToldToWriteWithoutConfirmation(t *testing.T) {
 // 20261214031148 an undo was refused, and the voice told the room "Okay." and never said the undo
 // was not done.
 func TestBothModelsAreToldToSayARefusedWriteWasNotDone(t *testing.T) {
+	gptlive.RunParallel(t)
 	for _, functions := range [][]tools.Function{{function("comment")}, {function("undo")}} {
 		conversation, _, start, _ := open(t, functions...)
 		for _, tc := range []struct{ name, prompt string }{
@@ -234,6 +238,7 @@ func TestBothModelsAreToldToSayARefusedWriteWasNotDone(t *testing.T) {
 }
 
 func TestACommentOnlyBackendGetsWriteGuidance(t *testing.T) {
+	gptlive.RunParallel(t)
 	conversation, _, start, _ := open(t, function("comment"))
 	defer closeConversation(t, conversation)
 	prompt := start.Session.Delegation.Responses.Instructions
@@ -246,6 +251,7 @@ func TestACommentOnlyBackendGetsWriteGuidance(t *testing.T) {
 }
 
 func TestAnUndoOnlyBackendGetsWriteGuidance(t *testing.T) {
+	gptlive.RunParallel(t)
 	conversation, _, start, _ := open(t, function("undo"))
 	defer closeConversation(t, conversation)
 	prompt := start.Session.Delegation.Responses.Instructions
@@ -255,6 +261,7 @@ func TestAnUndoOnlyBackendGetsWriteGuidance(t *testing.T) {
 }
 
 func TestAFunctionCallRunsAndItsResultContinuesTheResponse(t *testing.T) {
+	gptlive.RunParallel(t)
 	conversation, conn, _, _ := open(t, function("dispatch_search"))
 	defer closeConversation(t, conversation)
 
@@ -283,6 +290,7 @@ func TestAFunctionCallRunsAndItsResultContinuesTheResponse(t *testing.T) {
 }
 
 func TestEveryPendingCallGetsAResultBeforeContinuing(t *testing.T) {
+	gptlive.RunParallel(t)
 	conversation, conn, _, _ := open(t, function("dispatch_search"), function("dispatch_read"))
 	defer closeConversation(t, conversation)
 
@@ -309,6 +317,7 @@ func TestEveryPendingCallGetsAResultBeforeContinuing(t *testing.T) {
 }
 
 func TestABackendErrorReportsItsCodeToTheLoop(t *testing.T) {
+	gptlive.RunParallel(t)
 	conversation, conn, _, _ := open(t, function("dispatch_search"))
 	defer closeConversation(t, conversation)
 
@@ -324,6 +333,7 @@ func TestABackendErrorReportsItsCodeToTheLoop(t *testing.T) {
 // Keep c-delegation's approved test name tied to real playback: the session
 // reports the failure, and the exchange loop owns the sound.
 func TestABackendErrorPlaysTheErrorSound(t *testing.T) {
+	gptlive.RunParallel(t)
 	f := newFixture(t)
 	v, err := gptlive.New(&gptlive.Config{
 		URL: f.server.URL(), BackendModel: "gpt-backend-example",
@@ -411,6 +421,7 @@ drainWake:
 // answer's speech ends 2 s after its last loud frame (D1), and Pending falls
 // there.
 func TestAWebSearchOnlyDelegationCountsAsPending(t *testing.T) {
+	gptlive.RunParallel(t)
 	conversation, conn, _, _ := open(t)
 	defer closeConversation(t, conversation)
 	conn.Stream(t)
@@ -430,6 +441,7 @@ func TestAWebSearchOnlyDelegationCountsAsPending(t *testing.T) {
 }
 
 func TestACallReportsItsDelegationsTime(t *testing.T) {
+	gptlive.RunParallel(t)
 	conversation, conn, _, _ := open(t, function("dispatch_search"))
 	defer closeConversation(t, conversation)
 
@@ -449,6 +461,7 @@ func TestACallReportsItsDelegationsTime(t *testing.T) {
 // held result: as an assistant message it reads as words the room heard, and
 // the loop tells the session its held results instead.
 func TestTheSeedKeepsTheRoomWithinTheBound(t *testing.T) {
+	gptlive.RunParallel(t)
 	fixture := newFixture(t)
 	start := &voice.Start{
 		SessionID: "recording-1",
@@ -503,6 +516,7 @@ func TestTheSeedKeepsTheRoomWithinTheBound(t *testing.T) {
 // transcript comes after the audio, while the speech is open, and the speech
 // ends 2 s after its last loud frame (D1).
 func TestTheOutputAndSaidEventsNameTheSameSpeech(t *testing.T) {
+	gptlive.RunParallel(t)
 	conversation, conn, _, _ := open(t)
 	defer closeConversation(t, conversation)
 	conn.Stream(t)
@@ -558,6 +572,7 @@ func hasTool(wireTools []gptlivetest.Tool, want tools.Function) bool {
 }
 
 func TestFunctionDeclarationChecksRejectIncompleteContracts(t *testing.T) {
+	gptlive.RunParallel(t)
 	want := function("dispatch_search")
 	valid := gptlivetest.Tool{Type: "function", Name: want.Name, Description: want.Description, Parameters: want.Parameters}
 	if !hasTool([]gptlivetest.Tool{valid}, want) {

@@ -239,6 +239,7 @@ func pcmBytes(samples []int16) []byte {
 // 2 s with no loud frame complete. The spans were computed with D1's rule
 // from the probe's events.jsonl and are pinned here, never recomputed.
 func TestSpeechSpansOfTheRecordedWire(t *testing.T) {
+	runParallel(t)
 	want := map[string]string{
 		"run1": "[[1000 3700] [5600 9700] [11800 41300] [47600 59000]]",
 		"run2": "[[1100 7500] [7800 37900] [41900 47400]]",
