@@ -3717,7 +3717,7 @@ follow_up_verdicts() {
 }
 
 # step_follow_up: the voice's first audio and the 10 s window of its exchange (R5), on the loopback with
-# the speaker recorded, as the exchange step runs, for each --engine as scripted runs them: an engine
+# the speaker recorded, as the exchange step runs, for each --engine in turn: an engine
 # this build refuses is UNKNOWN, and the step goes on to the next. Each voice runs four rounds
 # (follow_up_rounds), judged once its recording ends (follow_up_verdicts). The step prints every
 # number in one JSON line, then its FAIL lines, which come before any UNKNOWN, else its PASS and

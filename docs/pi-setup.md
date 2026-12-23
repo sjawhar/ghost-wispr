@@ -2194,11 +2194,15 @@ The template turns the meeting voice on (`voice.enabled: true`; README, "Meeting
 GPT-Live (`voice.engine: gptlive`): "Wispr, what is happening with …?" gets a chime, then GPT-Live
 answers from Dispatch's record. GPT-Live signs in with the Pi's own Google identity, by OpenAI
 workload identity (the `openai` provider). The settings page can pick Deepgram's Voice Agent
-instead (`dgagent`), which signs in with the Pi's Deepgram key. Either voice reads each write back
-with the template's text-to-speech, `tts.model: vertex-us/gemini-3.8-flash-tts` and `tts.voice:
-Kore`: Gemini TTS's Kore voice, streamed from Vertex AI's `us` multi-region with the Pi's own
-Google identity. The fifth recording rule tells the room that a question sent to an agent leaves
-the unit.
+instead (`dgagent`), which signs in with the Pi's Deepgram key. The fifth recording rule tells the
+room that a question sent to an agent leaves the unit.
+
+The nightly update installs the template over the Pi's `ghost-wispr.yaml`, keeping only its shared
+drive. It leaves `ghost-wispr.local.yaml`, where the settings page saves, as it is, and keeps the
+other lines of `.env`. Voice A's `voice.engine: tts`, which this release removed, in either of
+those runs as GPT-Live with a warning, and `concierge.dispatch_url` and `concierge.envoy_url`
+there are read as `voice.dispatch_url` and `voice.envoy_url`, with a warning (README, "Removed
+settings"). After the update, `/api/config` must show `"voice":{"enabled":true,"engine":"gptlive"}`.
 
 1. Reach. The voice reads `voice.dispatch_url`, and registers the Pi's own Envoy session with the
    Envoy listener at `voice.envoy_url` while `voice.enabled` is on; the session closes when the
@@ -2240,8 +2244,8 @@ the unit.
    how to replace it, and how to check that the Pi runs with the secret's latest version. Without
    it the voice gets no Dispatch function, so it can neither read nor write Dispatch.
 3. After the deploy, `/api/status` must hold no `voice` warning, and the running process must
-   have logged `voice: ready (wake phrases ["Wispr" "Ghost Wispr"]; ...)` and
-   `envoy: session is open`. The service writes JSON records, so the journal holds
+   have logged `voice: ready (wake phrases ["Wispr" "Ghost Wispr"]; ...)`; once the voice is on,
+   it logs `envoy: session is open` too. The service writes JSON records, so the journal holds
    the first with its quotes escaped, `voice: ready (wake phrases [\"Wispr\" \"Ghost Wispr\"]; ...)`,
    and it keeps the lines of the processes before the deploy. This prints the `message` of each
    record the running process wrote, its quotes decoded:
@@ -2860,8 +2864,9 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     on the loopback with the speaker recorded, as the exchange step does, and restores the unit as
     in point 4. Make both clips with any text-to-speech engine: the question starts with the name
     and lasts at least 2 s, so that the chime ends before it does ("Wispr, what is the capital of
-    France?"); the follow-up holds no name ("And what is the capital of Italy?"). `--engine` names
-    the voice, `gptlive` (the default) or `dgagent`, and repeats as for `scripted`: a voice the
+    France?"); the follow-up holds no name ("And what is the capital of Italy?"). `--engine NAME`
+    names the voice, `gptlive` (the default) or `dgagent`; give it once for each voice to run, as in
+    `--engine gptlive --engine dgagent`, and the step runs them in that order: a voice the
     build refuses reads `UNKNOWN`, and the step goes on to the next. Each voice runs four rounds,
     with the follow-up 7 s, 11 s, 7 s and 11 s after the voice's last word, in about two minutes;
     longer on a build whose exchange does not end. Each round plays the question and, without

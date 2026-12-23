@@ -392,8 +392,9 @@ began with a key a save has since replaced is not kept as the provider's last ch
 These settings are gone, and setting one does nothing: a start that finds one in the config file,
 the environment or the `.env` file beside the config warns and names what replaced it. A
 `PATCH /api/config` that sends one of them answers 400 and saves nothing; its body and the journal
-give the same warning. The last three rows are fields of the HTTP API; a `PATCH /api/config` that
-sends one answers 400.
+give the same warning. The one exception is the value `voice.engine: tts`, which a start and a
+`PATCH /api/config` both take, with a warning, as the row for it says. The last three rows are
+fields of the HTTP API; a `PATCH /api/config` that sends one answers 400.
 
 | Removed | What replaced it |
 |---------|------------------|
@@ -413,7 +414,7 @@ sends one answers 400.
 | `concierge.model`, `GHOST_WISPR_CONCIERGE_MODEL` | Nothing: the voices word their own answers |
 | `concierge.dispatch_url`, `concierge.envoy_url`, `GHOST_WISPR_CONCIERGE_DISPATCH_URL`, `GHOST_WISPR_CONCIERGE_ENVOY_URL` | `voice.dispatch_url`, `voice.envoy_url`, `GHOST_WISPR_VOICE_DISPATCH_URL`, `GHOST_WISPR_VOICE_ENVOY_URL` |
 | `nats_url`, `envoy_topic`, `envoy_webhook_url`, `envoy_webhook_secret_name`, `GHOST_WISPR_NATS_URL`, `GHOST_WISPR_ENVOY_TOPIC`, `GHOST_WISPR_ENVOY_WEBHOOK_URL`, `GHOST_WISPR_ENVOY_WEBHOOK_SECRET_NAME` | `envoy_hub_url` (`GHOST_WISPR_ENVOY_HUB_URL`), the Envoy hub's listener ("Envoy events") |
-| `voice.engine: tts` (voice A), in the config file, the local settings, the environment or a `PATCH /api/config` | `gptlive`, which the unit uses instead, with a warning |
+| `voice.engine: tts` (voice A), in the config file, the local settings, the environment or a `PATCH /api/config` | `gptlive`, which the unit runs instead, with `voice.enabled` as it is and a warning that says to set `voice.engine` to `gptlive` or `dgagent`. A `PATCH /api/config` that names `tts` answers 200 with `gptlive` |
 | `api_keys` in `GET` and `PATCH /api/config` | `providers` and `provider_keys` |
 | `summarization.base_url` and `voice.tts_engine` in `/api/config`, `provider` in `POST /api/tts/speak` | `tts` in `/api/config`; the speech uses `tts.model` |
 | `models.concierge` in `GET /api/config` | Nothing: the voices word their own answers |
@@ -1229,8 +1230,8 @@ of the same server fails every proof. Without the variable, each call reaches th
 credential, which the hub still takes from a tailnet device, and the start logs that. On the office
 Pi, `update.sh` writes the variable's `.env` line when `.env` has no such entry, at each nightly
 update and each start of the recorder, from `pi.env`'s `PI_HOST` and `PI_ENVOY_BROKER_SERVICE`
-(docs/pi-setup.md, "Give the recorder its broker"). The CLI's probes (`agent-probe`,
-`joined-probe`) and its other Envoy reads present no token, on HTTP or on NATS.
+(docs/pi-setup.md, "Give the recorder its broker"). The CLI's probe (`agent-probe`) and its other
+Envoy reads present no token, on HTTP or on NATS.
 
 ## Development
 
