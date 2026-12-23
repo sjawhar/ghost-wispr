@@ -68,11 +68,12 @@ func eventually(t *testing.T, done func() bool, state func() string) {
 
 // TestALateRefinementOwesTheSessionANewSummary fails if, for a session in no
 // meeting whose refinement lands after its summary read the live words, the
-// session ends with no summary of the refined words, or with a speaker map
-// keyed by the live words' speaker numbers: whether the summary of the live
-// words is still being made when the refinement lands, fails after it, or
-// was stored before it. The refinement numbers the voice of "Morning, all."
-// 1, where the live words numbered it 0.
+// owed-summary pass (SummarizeOwed) does not make a summary of the refined
+// words, or the session keeps a speaker map keyed by the live words' speaker
+// numbers: whether the summary of the live words is still being made when
+// the refinement lands, fails after it, or was stored before it. The
+// refinement numbers the voice of "Morning, all." 1, where the live words
+// numbered it 0.
 func TestALateRefinementOwesTheSessionANewSummary(t *testing.T) {
 	const (
 		liveMap    = `{"0":{"name":"Wen","confidence":"mentioned"}}`
@@ -160,15 +161,123 @@ func TestALateRefinementOwesTheSessionANewSummary(t *testing.T) {
 				eventually(t, func() bool { return session().SpeakerNames == liveMap }, describe)
 				close(release)
 			}
-
 			eventually(t, func() bool {
-				sess := session()
-				return sess.SpeakerNames == refinedMap && sess.SummaryStatus == storage.SummaryCompleted
+				return refined() && session().SummaryStatus != storage.SummaryRunning
 			}, describe)
+			if got := session().SpeakerNames; got == liveMap {
+				t.Errorf("after the refinement the session keeps the live words' map %s", got)
+			}
+
+			manager.SummarizeOwed(context.Background())
+			if sess := session(); sess.SpeakerNames != refinedMap || sess.SummaryStatus != storage.SummaryCompleted {
+				t.Errorf("after the owed-summary pass: %s; want map %s, completed", describe(), refinedMap)
+			}
 			reads := summarizer.transcripts()
 			if len(reads) != 2 || !strings.Contains(reads[0], "Speaker 0: Morning, all.") || !strings.Contains(reads[1], "Speaker 1: Morning, all.") {
 				t.Errorf("summaries read %q; want the live words, then the refined words", reads)
 			}
 		})
+	}
+}
+
+// TestTheOwedSummaryPassMakesASummaryAnotherRunLeftOwed fails if the
+// owed-summary pass (SummarizeOwed) starts a summary while another run's
+// summary of the session runs, or does not make the owed summary of the
+// refined words once that run, which read the live words, was refused and
+// put back to pending; or if, with no summarizer, it changes the session's
+// summary at all.
+func TestTheOwedSummaryPassMakesASummaryAnotherRunLeftOwed(t *testing.T) {
+	const (
+		liveMap    = `{"0":{"name":"Wen","confidence":"mentioned"}}`
+		refinedMap = `{"1":{"name":"Wen","confidence":"mentioned"}}`
+	)
+	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "ghost-wispr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	started := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	if err := store.CreateSession("s", started); err != nil {
+		t.Fatal(err)
+	}
+	for _, segment := range []transcribe.Segment{
+		{Speaker: 0, Text: "Morning, all.", StartTime: 0, EndTime: 1, Timestamp: started},
+		{Speaker: 1, Text: "Ship it.", StartTime: 1, EndTime: 2, Timestamp: started.Add(time.Second)},
+	} {
+		if err := store.AppendSegment("s", segment); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.EndSession("s", started.Add(5*time.Minute), "s.mp3", ""); err != nil {
+		t.Fatal(err)
+	}
+	read := func() storage.SummaryRead {
+		t.Helper()
+		_, _, read, err := store.CanonicalizeForSummary("s")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return read
+	}
+	if err := store.UpdateSummaryAtRead("s", "Standup", "We agreed to ship.", storage.SummaryCompleted, "default", liveMap, "", read()); err != nil {
+		t.Fatal(err)
+	}
+	other, err := store.StartSummary("s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherRead := read()
+	words := []storage.RefinedWord{
+		{RecordingPath: "s.mp3", RecordingSHA256: "hs", Ordinal: 0, Text: "Morning,", Speaker: 1, Start: 0, End: 0.5},
+		{RecordingPath: "s.mp3", RecordingSHA256: "hs", Ordinal: 1, Text: "all.", Speaker: 1, Start: 0.5, End: 1},
+		{RecordingPath: "s.mp3", RecordingSHA256: "hs", Ordinal: 2, Text: "Ship", Speaker: 0, Start: 1, End: 1.5},
+		{RecordingPath: "s.mp3", RecordingSHA256: "hs", Ordinal: 3, Text: "it.", Speaker: 0, Start: 1.5, End: 2},
+	}
+	if _, err := store.PublishRefinementAtGeneration("s", storage.RefinedTranscript(words), "nova-3", words, storage.BuildRefinedSegments(words), 0); err != nil {
+		t.Fatal(err)
+	}
+	summarizer := &mapSummarizer{answer: func(int, string) (string, error) { return refinedMap, nil }}
+	manager := NewManager(store, nil, summarizer, nil, nil, 0)
+	idle := NewManager(store, nil, nil, nil, nil, 0)
+	t.Cleanup(func() {
+		_ = manager.StopBackground(context.Background())
+		_ = idle.StopBackground(context.Background())
+	})
+	session := func() storage.Session {
+		t.Helper()
+		sess, err := store.GetSession("s")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sess
+	}
+
+	manager.SummarizeOwed(context.Background())
+	if reads := summarizer.transcripts(); len(reads) != 0 {
+		t.Errorf("the pass summarized %q while another run's summary runs", reads)
+	}
+	if err := store.UpdateSummaryAtClaim("s", "Standup", "We agreed to ship.", storage.SummaryCompleted, "default", liveMap, "",
+		storage.SummaryClaim{Generation: otherRead.Generation, Revision: otherRead.Revision, Attempt: other}); !errors.Is(err, storage.ErrSummaryRevisionMoved) {
+		t.Fatalf("control: the other run's summary of the live words: %v, want ErrSummaryRevisionMoved", err)
+	}
+	if _, err := store.ReleaseSummary("s", other); err != nil {
+		t.Fatal(err)
+	}
+
+	idle.SummarizeOwed(context.Background())
+	if sess := session(); sess.SummaryStatus != storage.SummaryPending || sess.Summary != "We agreed to ship." {
+		t.Errorf("after the pass with no summarizer, summary %s %q; want it pending, unchanged", sess.SummaryStatus, sess.Summary)
+	}
+
+	manager.SummarizeOwed(context.Background())
+	reads := summarizer.transcripts()
+	if len(reads) != 1 || !strings.Contains(reads[0], "Speaker 1: Morning, all.") {
+		t.Errorf("the pass summarized %q; want the refined words once", reads)
+	}
+	if sess := session(); sess.SpeakerNames != refinedMap || sess.SummaryStatus != storage.SummaryCompleted {
+		t.Errorf("after the pass, map %s, summary %s; want %s, completed", sess.SpeakerNames, sess.SummaryStatus, refinedMap)
+	}
+	if owed, err := store.OwedSummaries(); err != nil || len(owed) != 0 {
+		t.Errorf("owed summaries after the pass = %v, %v; want none", owed, err)
 	}
 }

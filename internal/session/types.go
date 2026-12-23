@@ -28,21 +28,21 @@ type Store interface {
 	AppendSegment(sessionID string, seg transcribe.Segment) error
 	GetSegments(sessionID string) ([]transcribe.Segment, error)
 	CountSegments(sessionID string) (int, error)
-	// UpdateSummaryAtGeneration stores the summary and the model its provider
-	// reported only while generation is still the session's transcript
-	// generation; the session keeps its speaker map.
-	UpdateSummaryAtGeneration(sessionID, title, summary, status, preset, speakerNames, model string, generation int) error
 	// UpdateSummaryAtRead stores a summary of the text read at read
-	// (CanonicalizeForSummary), with its speaker map; one read before a
-	// refinement numbered the voices anew is refused with
-	// storage.ErrSummaryRevisionMoved.
+	// (CanonicalizeForSummary), with its speaker map; a completed one
+	// answers for read.Revision, so the session owes no summary until its
+	// text changes. One read before a refinement numbered the voices anew is
+	// refused with storage.ErrSummaryRevisionMoved.
 	UpdateSummaryAtRead(sessionID, title, summary, status, preset, speakerNames, model string, read storage.SummaryRead) error
 	// UpdateSummaryAtClaim is UpdateSummaryAtRead while claim's attempt is
 	// still the session's summary attempt.
 	UpdateSummaryAtClaim(sessionID, title, summary, status, preset, speakerNames, model string, claim storage.SummaryClaim) error
+	// OwedSummaries returns the sessions that owe a summary: ended ones no
+	// stored summary answers for the current text of, as after a
+	// refinement that numbered the voices anew, with none running.
+	OwedSummaries() ([]storage.OwedSummary, error)
 	// StartOwedSummary starts the summary, as StartSummary does, only while
-	// it is owed (pending), as after a refinement that numbered the voices
-	// anew; sql.ErrNoRows when it started none.
+	// it is owed; sql.ErrNoRows when it started none.
 	StartOwedSummary(sessionID string) (attempt int, err error)
 	// StartSummary marks the summary running; the session keeps its title
 	// and its last good summary until a new one is stored. It returns the
@@ -56,19 +56,18 @@ type Store interface {
 	// its own and running, for a run that ended with nothing stored, and
 	// reports whether it did.
 	ReleaseSummary(sessionID string, attempt int) (bool, error)
-	// FailSummaryAtGeneration records that the summary failed, and why,
-	// keeping the session's title and last good summary, and returns the
-	// session, only while generation is still the session's transcript
-	// generation.
-	FailSummaryAtGeneration(sessionID, errMsg string, generation int) (storage.Session, error)
-	// FailSummaryAtRead is FailSummaryAtGeneration at read.Generation, and
-	// refuses a failure read before a refinement numbered the voices anew.
+	// FailSummaryAtRead records that the summary of the text read at read
+	// failed, and why, keeping the session's title and last good summary,
+	// and returns the session, only while read.Generation is still the
+	// session's transcript generation; a failure read before a refinement
+	// numbered the voices anew is refused.
 	FailSummaryAtRead(sessionID, errMsg string, read storage.SummaryRead) (storage.Session, error)
 	// FailSummaryAtClaim is FailSummaryAtRead while claim's attempt is still
 	// the session's summary attempt.
 	FailSummaryAtClaim(sessionID, errMsg string, claim storage.SummaryClaim) (storage.Session, error)
-	// DeletionGeneration returns the session's transcript generation.
-	DeletionGeneration(sessionID string) (int, error)
+	// CurrentSummaryRead returns the session's transcript generation and
+	// refined revision as they are now, read together.
+	CurrentSummaryRead(sessionID string) (storage.SummaryRead, error)
 	// UpdateRefinementAtGeneration records a failed refinement while its
 	// claimed transcript generation is still current.
 	UpdateRefinementAtGeneration(sessionID, transcript, status, model string, generation int) error
@@ -84,10 +83,11 @@ type Store interface {
 	// recording, whose words a refinement of it leaves out.
 	TextDeletionSpans(recording string) ([]storage.TextDeletionSpan, error)
 	UpdateTitle(sessionID, title string) error
-	Canonicalize(sessionID string) (transcript string, generation int, err error)
-	// CanonicalizeForSummary is Canonicalize, and also returns, from the same
-	// transaction, the transcript a summary reads: each segment after its
-	// speaker's label; and the generation and refined revision it read.
+	// CanonicalizeForSummary writes and returns the canonical transcript
+	// (the refined one if available, else the live segments'), and, from
+	// the same transaction, the transcript a summary reads: each segment
+	// after its speaker's label; and the generation and refined revision it
+	// read. A test session is refused.
 	CanonicalizeForSummary(sessionID string) (canonical, labeled string, read storage.SummaryRead, err error)
 }
 

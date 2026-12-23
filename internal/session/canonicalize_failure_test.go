@@ -62,6 +62,50 @@ func TestACanonicalizeFailureAfterADeletionLeavesTheNewerRunRunning(t *testing.T
 	}
 }
 
+// TestACanonicalizeFailureLeavesTheSummaryANewerRunStored fails if a summary
+// run whose transcript read fails after a newer run (a Resummarize, say)
+// started and stored its summary, with no deletion between, records its
+// failure over that summary: the failure is fenced by the run's summary
+// attempt, not only by the transcript generation.
+func TestACanonicalizeFailureLeavesTheSummaryANewerRunStored(t *testing.T) {
+	for _, run := range []struct {
+		name       string
+		summarizer Summarizer
+	}{
+		{"with a summarizer", &r3GateSummarizer{}},
+		{"with no summarizer", nil},
+	} {
+		t.Run(run.name, func(t *testing.T) {
+			real, _ := r3SessionStore(t)
+			store := &canonicalizeFailingStore{SQLiteStore: real, before: func() {
+				attempt, err := real.StartSummary("r3")
+				if err != nil {
+					t.Fatalf("start the newer summary run: %v", err)
+				}
+				_, _, read, err := real.CanonicalizeForSummary("r3")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := real.UpdateSummaryAtClaim("r3", "Newer", "The newer summary.", storage.SummaryCompleted, "default", "{}", "a-model",
+					storage.SummaryClaim{Generation: read.Generation, Revision: read.Revision, Attempt: attempt}); err != nil {
+					t.Fatalf("store the newer summary: %v", err)
+				}
+			}}
+			manager := NewManager(store, nil, run.summarizer, nil, nil, 0)
+
+			manager.generateSummary(context.Background(), "r3", time.Now())
+
+			sess, err := real.GetSession("r3")
+			if err != nil {
+				t.Fatalf("get session: %v", err)
+			}
+			if sess.SummaryStatus != storage.SummaryCompleted || sess.SummaryError != "" || sess.Summary != "The newer summary." {
+				t.Errorf("summary %q %q, error %q; want the newer run's: completed, no error", sess.SummaryStatus, sess.Summary, sess.SummaryError)
+			}
+		})
+	}
+}
+
 // A summary run that cannot read the session's transcript generation does not
 // start: it could record a failure only over whatever run owns the summary.
 func TestASummaryRunThatCannotReadTheGenerationDoesNotStart(t *testing.T) {

@@ -186,7 +186,7 @@ func (s *storeMock) refused(sessionID string, read storage.SummaryRead, attempt 
 	switch {
 	case read.Generation != s.canonicalizeGeneration[sessionID] || (attempt != 0 && attempt != s.summaryAttempts[sessionID]):
 		return sql.ErrNoRows
-	case read.Revision != -1 && read.Revision != s.revision[sessionID]:
+	case read.Revision != storage.NoRevision && read.Revision != s.revision[sessionID]:
 		return storage.ErrSummaryRevisionMoved
 	}
 	return nil
@@ -218,16 +218,15 @@ func (s *storeMock) updateSummaryOfRun(sessionID, title, summary, status, preset
 	return s.UpdateSummaryAtGeneration(sessionID, title, summary, status, preset, speakerNames, model, read.Generation)
 }
 
-// StartOwedSummary starts the summary of an ended session while it is
-// pending, as the store does.
-func (s *storeMock) StartOwedSummary(sessionID string) (int, error) {
-	s.mu.Lock()
-	owed := s.summaryStatus[sessionID] == storage.SummaryPending && s.status[sessionID] == storage.SessionEnded && !s.test[sessionID]
-	s.mu.Unlock()
-	if !owed {
-		return 0, sql.ErrNoRows
-	}
-	return s.StartSummary(sessionID)
+// OwedSummaries lists no session: the tests of owed summaries use the
+// real store.
+func (s *storeMock) OwedSummaries() ([]storage.OwedSummary, error) {
+	return nil, nil
+}
+
+// StartOwedSummary starts none, as no session owes a summary here.
+func (s *storeMock) StartOwedSummary(string) (int, error) {
+	return 0, sql.ErrNoRows
 }
 
 // StartSummary keeps the title and summary, as the store does, and returns
@@ -293,13 +292,15 @@ func (s *storeMock) FailSummaryAtClaim(sessionID, errMsg string, claim storage.S
 	return s.FailSummaryAtGeneration(sessionID, errMsg, claim.Generation)
 }
 
-func (s *storeMock) DeletionGeneration(sessionID string) (int, error) {
+// CurrentSummaryRead returns the session's transcript generation and
+// refined revision.
+func (s *storeMock) CurrentSummaryRead(sessionID string) (storage.SummaryRead, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.deletionGenerationErr != nil {
-		return 0, s.deletionGenerationErr
+		return storage.SummaryRead{}, s.deletionGenerationErr
 	}
-	return s.canonicalizeGeneration[sessionID], nil
+	return storage.SummaryRead{Generation: s.canonicalizeGeneration[sessionID], Revision: s.revision[sessionID]}, nil
 }
 
 func (s *storeMock) UpdateTitle(sessionID, title string) error {
