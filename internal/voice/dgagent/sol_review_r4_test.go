@@ -344,7 +344,7 @@ func TestReviewR4FailedWordsReachNextSeed(t *testing.T) {
 		t.Fatal(err)
 	}
 	vendor := dgagenttest.NewServer(t)
-	agent, err := New(&Config{APIKey: "fake", URL: vendor.URL()})
+	agent, err := New(&Config{APIKey: "fake", URL: vendor.URL(), openBound: noOpenBound})
 	if err != nil {
 		t.Fatal(err)
 	}

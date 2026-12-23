@@ -84,14 +84,14 @@ func TestSettingsWaitForWelcome(t *testing.T) {
 		_ = ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"Welcome","request_id":"x"}`))
 		select {
 		case <-settingsIn:
-		case <-time.After(3 * time.Second):
+		case <-time.After(testWait):
 			return
 		}
 		_ = ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"SettingsApplied"}`))
 		<-readerDone
 	}))
 	t.Cleanup(srv.Close)
-	agent, err := New(&Config{APIKey: "k", URL: "ws" + strings.TrimPrefix(srv.URL, "http")})
+	agent, err := New(&Config{APIKey: "k", URL: "ws" + strings.TrimPrefix(srv.URL, "http"), openBound: noOpenBound})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +110,7 @@ func TestSettingsWaitForWelcome(t *testing.T) {
 // after SettingsApplied.
 func TestOpenWaitsForSettingsApplied(t *testing.T) {
 	server := dgagenttest.NewServer(t)
-	agent, err := New(&Config{APIKey: "k", URL: server.URL()})
+	agent, err := New(&Config{APIKey: "k", URL: server.URL(), openBound: noOpenBound})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +167,7 @@ func TestOpenWaitsForSettingsApplied(t *testing.T) {
 // the Settings, or hides the code it gave.
 func TestOpenFailsOnASettingsError(t *testing.T) {
 	server := dgagenttest.NewServer(t)
-	agent, err := New(&Config{APIKey: "k", URL: server.URL()})
+	agent, err := New(&Config{APIKey: "k", URL: server.URL(), openBound: noOpenBound})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,49 +184,62 @@ func TestOpenFailsOnASettingsError(t *testing.T) {
 // Deepgram never applies the Settings, or hides that the context ended.
 func TestOpenGivesUpWhenItsContextEnds(t *testing.T) {
 	server := dgagenttest.NewServer(t)
-	agent, err := New(&Config{APIKey: "k", URL: server.URL()})
+	agent, err := New(&Config{APIKey: "k", URL: server.URL(), openBound: noOpenBound})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := openAsync(t, agent, ctx)
 	server.Connection(t).Expect(t, dgagenttest.Settings)
+	cancel()
 	select {
 	case err := <-done:
-		if !errors.Is(err, context.DeadlineExceeded) {
+		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("Open = %v, want an error that is its context's", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testWait):
 		t.Fatal("Open outlived its context while Deepgram never applied the Settings")
 	}
 }
 
-// TestOpenGivesUpAtItsHandshakeBound fails if Open does not give up once its
-// clock reaches handshakeTimeout while Deepgram never applies the Settings,
-// or hides that the bound ended it. The bound runs on a clock the test moves
-// (openClock), as the rig's does: Open's error must carry that clock's cause
-// (errOpenClockBound), so a bound on the wall clock in place of openBound,
-// which ends Open as well 10 s later, does not pass. A wall-clock bound kept
-// beside openBound ends Open only after 10 s of wall time, which this test
-// does not wait for: a forced handshake longer than 10 s shows it (INFRA-7852).
+// TestOpenGivesUpAtItsHandshakeBound fails if Open does not take its
+// handshake's context from openBound for handshakeTimeout, does not give up
+// when that bound ends while Deepgram never applies the Settings, or hides
+// that the bound ended it. The test ends the bound with a cause of its own
+// (errBound), so a wall-clock bound in place of openBound, which ends Open
+// as well 10 s later, does not pass.
 func TestOpenGivesUpAtItsHandshakeBound(t *testing.T) {
 	server := dgagenttest.NewServer(t)
-	clock := new(openClock)
-	agent, err := New(&Config{APIKey: "k", URL: server.URL(), openBound: clock.bound})
+	errBound := fmt.Errorf("the test's handshake bound: %w", context.DeadlineExceeded)
+	ends := make(chan context.CancelCauseFunc, 1)
+	bound := func(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+		if d != handshakeTimeout {
+			t.Errorf("Open bounds its handshake by %v, want %v", d, handshakeTimeout)
+		}
+		opening, end := context.WithCancelCause(ctx)
+		ends <- end
+		return opening, func() { end(nil) }
+	}
+	agent, err := New(&Config{APIKey: "k", URL: server.URL(), openBound: bound})
 	if err != nil {
 		t.Fatal(err)
 	}
 	done := openAsync(t, agent, context.Background())
 	server.Connection(t).Expect(t, dgagenttest.Settings)
-	clock.advance(handshakeTimeout)
+	select {
+	case end := <-ends:
+		end(errBound)
+	default:
+		t.Fatal("Open did not take its handshake's context from openBound")
+	}
 	select {
 	case err := <-done:
-		if !errors.Is(err, errOpenClockBound) {
-			t.Fatalf("Open = %v, want an error that is its handshake bound's, on the test's clock", err)
+		if !errors.Is(err, errBound) {
+			t.Fatalf("Open = %v, want an error that is its handshake bound's", err)
 		}
 	case <-time.After(testWait):
-		t.Fatalf("Open outlived its %v handshake bound while Deepgram never applied the Settings", handshakeTimeout)
+		t.Fatal("Open outlived its handshake bound while Deepgram never applied the Settings")
 	}
 }
 
@@ -237,7 +250,7 @@ func TestOpenNamesTheRefusal(t *testing.T) {
 		http.Error(w, "INVALID_AUTH", http.StatusUnauthorized)
 	}))
 	t.Cleanup(srv.Close)
-	agent, err := New(&Config{APIKey: "k", URL: "ws" + strings.TrimPrefix(srv.URL, "http")})
+	agent, err := New(&Config{APIKey: "k", URL: "ws" + strings.TrimPrefix(srv.URL, "http"), openBound: noOpenBound})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -383,7 +396,7 @@ func TestADisconnectKeepsNoCloseText(t *testing.T) {
 func TestAHandshakeRefusalKeepsNoCloseText(t *testing.T) {
 	const words = "ROOM-WORDS-IN-SETTINGS"
 	server := dgagenttest.NewServer(t)
-	agent, err := New(&Config{APIKey: "k", URL: server.URL()})
+	agent, err := New(&Config{APIKey: "k", URL: server.URL(), openBound: noOpenBound})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -411,7 +424,7 @@ func TestARefusalKeepsNoDeepgramText(t *testing.T) {
 		"malformed answer": "HTTP/1.1 " + planted + "400 Bad\r\n\r\n",
 	} {
 		t.Run(name, func(t *testing.T) {
-			agent, err := New(&Config{APIKey: "k", URL: "ws://" + rawAnswerServer(t, answer)})
+			agent, err := New(&Config{APIKey: "k", URL: "ws://" + rawAnswerServer(t, answer), openBound: noOpenBound})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -426,7 +439,7 @@ func TestARefusalKeepsNoDeepgramText(t *testing.T) {
 	}
 	t.Run("error code", func(t *testing.T) {
 		server := dgagenttest.NewServer(t)
-		agent, err := New(&Config{APIKey: "k", URL: server.URL()})
+		agent, err := New(&Config{APIKey: "k", URL: server.URL(), openBound: noOpenBound})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -457,7 +470,7 @@ func rawAnswerServer(t *testing.T, answer string) string {
 			}
 			go func() {
 				defer func() { _ = conn.Close() }()
-				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+				_ = conn.SetDeadline(time.Now().Add(testWait))
 				reader := bufio.NewReader(conn)
 				for {
 					line, err := reader.ReadString('\n')

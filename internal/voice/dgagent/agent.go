@@ -105,7 +105,7 @@ type Config struct {
 
 	// openBound gives Open its handshake's context, which ends handshakeTimeout
 	// after Open began: context.WithTimeout, on the wall clock, unless a test
-	// runs the bound on its own clock.
+	// replaces it.
 	openBound func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 }
 

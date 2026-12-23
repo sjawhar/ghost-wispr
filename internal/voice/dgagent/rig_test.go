@@ -9,7 +9,6 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
-	"fmt"
 	"slices"
 	"sync"
 	"testing"
@@ -124,7 +123,7 @@ func dial(t *testing.T, cfg Config, start voice.Start) *opened {
 	if cfg.APIKey == "" {
 		cfg.APIKey = testKey
 	}
-	cfg.openBound = new(openClock).bound
+	cfg.openBound = noOpenBound
 	agent, err := New(&cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -162,51 +161,11 @@ func dial(t *testing.T, cfg Config, start voice.Start) *opened {
 	return o
 }
 
-// openClock is the clock Open's handshake bound runs on in a test
-// (Config.openBound): a bound ends only once the test moves the clock past
-// it (advance), never on the wall clock, which a loaded host can take past
-// handshakeTimeout before it has carried the handshake.
-type openClock struct {
-	mu     sync.Mutex
-	now    time.Duration
-	bounds []openClockBound
-}
-
-type openClockBound struct {
-	at  time.Duration
-	end context.CancelCauseFunc
-}
-
-// errOpenClockBound is the cause an openClock bound ends with: a deadline,
-// and one only the test's clock gives, not the wall clock's.
-var errOpenClockBound = fmt.Errorf("the handshake bound on the test's clock: %w", context.DeadlineExceeded)
-
-// bound is Config.openBound on c: a context that ends, its cause
-// errOpenClockBound, once c has moved d past where it stands now.
-func (c *openClock) bound(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
-	opening, end := context.WithCancelCause(ctx)
-	c.mu.Lock()
-	c.bounds = append(c.bounds, openClockBound{at: c.now + d, end: end})
-	c.mu.Unlock()
-	return opening, func() { end(nil) }
-}
-
-// advance moves c by d and ends each bound it reaches.
-func (c *openClock) advance(d time.Duration) {
-	c.mu.Lock()
-	c.now += d
-	var due []openClockBound
-	c.bounds = slices.DeleteFunc(c.bounds, func(b openClockBound) bool {
-		if b.at > c.now {
-			return false
-		}
-		due = append(due, b)
-		return true
-	})
-	c.mu.Unlock()
-	for _, b := range due {
-		b.end(errOpenClockBound)
-	}
+// noOpenBound is Config.openBound for a test's Open: no handshake bound, as
+// a loaded host can carry the handshake past handshakeTimeout; the test's own
+// waits (testWait) bound it instead.
+func noOpenBound(ctx context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithCancel(ctx)
 }
 
 // open is openWith for a start with functions.
