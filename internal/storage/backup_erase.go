@@ -71,57 +71,59 @@ func (s *SQLiteStore) eraseFromBackup(scrub func(backup *sql.DB) error) error {
 // look at the files beside the backup while the scrub is open.
 var commitBackupScrub = func(tx *sql.Tx) error { return tx.Commit() }
 
-// sameSchema reports whether databases a and b have the same schema: the same
-// tables, indexes and triggers, defined alike, and the same data migrations
-// recorded (runOnce), so that one written in the other's place loses nothing
+// sameSchema reports whether databases a and b have the same schema
+// (describeSchema), so that one written in the other's place loses nothing
 // the previous build needs.
 func sameSchema(a, b *sql.DB) (bool, error) {
-	describe := func(db *sql.DB) (string, error) {
-		rows, err := db.Query(`SELECT type || ' ' || name || ' ' || coalesce(sql, '') FROM sqlite_master
-			WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name`)
-		if err != nil {
-			return "", fmt.Errorf("read schema: %w", err)
-		}
-		defer func() { _ = rows.Close() }()
-		var entries []string
-		for rows.Next() {
-			var entry string
-			if err := rows.Scan(&entry); err != nil {
-				return "", fmt.Errorf("scan schema: %w", err)
-			}
-			entries = append(entries, entry)
-		}
-		if err := rows.Err(); err != nil {
-			return "", fmt.Errorf("iterate schema: %w", err)
-		}
-		if slices.ContainsFunc(entries, func(entry string) bool { return strings.HasPrefix(entry, "table migrations ") }) {
-			migrations, err := db.Query(`SELECT name FROM migrations ORDER BY name`)
-			if err != nil {
-				return "", fmt.Errorf("read migrations: %w", err)
-			}
-			defer func() { _ = migrations.Close() }()
-			for migrations.Next() {
-				var name string
-				if err := migrations.Scan(&name); err != nil {
-					return "", fmt.Errorf("scan migration: %w", err)
-				}
-				entries = append(entries, "migration "+name)
-			}
-			if err := migrations.Err(); err != nil {
-				return "", fmt.Errorf("iterate migrations: %w", err)
-			}
-		}
-		return strings.Join(entries, "\n"), nil
-	}
-	current, err := describe(a)
+	current, err := describeSchema(a)
 	if err != nil {
 		return false, err
 	}
-	backup, err := describe(b)
+	backup, err := describeSchema(b)
 	if err != nil {
 		return false, fmt.Errorf("backup: %w", err)
 	}
 	return current == backup, nil
+}
+
+// describeSchema describes db's schema: its tables, indexes and triggers,
+// each with its definition, and the data migrations it recorded (runOnce).
+func describeSchema(db *sql.DB) (string, error) {
+	rows, err := db.Query(`SELECT type || ' ' || name || ' ' || coalesce(sql, '') FROM sqlite_master
+		WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name`)
+	if err != nil {
+		return "", fmt.Errorf("read schema: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var entries []string
+	for rows.Next() {
+		var entry string
+		if err := rows.Scan(&entry); err != nil {
+			return "", fmt.Errorf("scan schema: %w", err)
+		}
+		entries = append(entries, entry)
+	}
+	if err := rows.Err(); err != nil {
+		return "", fmt.Errorf("iterate schema: %w", err)
+	}
+	if slices.ContainsFunc(entries, func(entry string) bool { return strings.HasPrefix(entry, "table migrations ") }) {
+		migrations, err := db.Query(`SELECT name FROM migrations ORDER BY name`)
+		if err != nil {
+			return "", fmt.Errorf("read migrations: %w", err)
+		}
+		defer func() { _ = migrations.Close() }()
+		for migrations.Next() {
+			var name string
+			if err := migrations.Scan(&name); err != nil {
+				return "", fmt.Errorf("scan migration: %w", err)
+			}
+			entries = append(entries, "migration "+name)
+		}
+		if err := migrations.Err(); err != nil {
+			return "", fmt.Errorf("iterate migrations: %w", err)
+		}
+	}
+	return strings.Join(entries, "\n"), nil
 }
 
 // scrubBackupInPlace runs scrub on the backup in one transaction, in the
