@@ -357,71 +357,10 @@ func (s *SQLiteStore) syncFile(path string) error {
 	return f.Close()
 }
 
-func (s *SQLiteStore) init(dbPath string) error {
-	pragmas := []string{
-		"PRAGMA journal_mode = WAL",
-	}
-	for _, p := range pragmas {
-		if _, err := s.db.Exec(p); err != nil {
-			return fmt.Errorf("apply pragma %q: %w", p, err)
-		}
-	}
-	// A session delete records a raw erase before it moves the raw file to its
-	// hidden name. Restore those live files before any Leftovers pass can
-	// overwrite them. A failed restore remains reserved and is reported to the
-	// caller at startup rather than preventing the app from starting.
-	if err := s.restoreRawEraseReservations(); err != nil {
-		return err
-	}
-	reserved, err := s.ReservedRawErasePaths()
-	if err != nil {
-		return err
-	}
-	// Finish erasing a backup the app stopped part way through replacing,
-	// except any raw file that a live session's reservation still protects.
-	if err := erase.LeftoversExcept(filepath.Dir(dbPath), func(path string) bool { return reserved[path] }); err != nil {
-		slog.Warn("failed to erase leftover backups", "path", dbPath, "error", err)
-	}
-	// A scratch table overwriteWriteAheadLog left when the app stopped goes
-	// before the backup is taken, or the backup would carry it and never again
-	// have the database's schema (sameSchema).
-	if _, err := s.db.Exec(`DROP TABLE IF EXISTS ` + walScratchTable); err != nil {
-		return fmt.Errorf("drop the write-ahead log scratch table: %w", err)
-	}
-	// What a delete outside this build left (a deleted session's events and
-	// index entries) goes before the backup is taken, at the first start after
-	// such a delete, so the backup holds none of it; its erase from the
-	// write-ahead log is finished with the owed erases below
-	// (retryOwedErasure).
-	if err := s.dropWhatDeletedSessionsLeft(); err != nil {
-		return err
-	}
-
-	// Create pre-migration backup after pragmas are set (which creates the DB file)
-	backupTaken := true
-	if err := s.createPreMigrationBackup(); err != nil {
-		backupTaken = false
-		slog.Warn("failed to create pre-migration backup", "path", dbPath, "error", err)
-	}
-
-	if err := s.ensureSchema(); err != nil {
-		return err
-	}
-	if err := s.repairRows(); err != nil {
-		return err
-	}
-	// Finish the erase of deletions it was owed for when the app stopped. The
-	// backup taken at this start holds none of their words.
-	if err := s.retryOwedErasure(backupTaken); err != nil {
-		slog.Warn("failed to finish an owed erase of deleted segments", "path", dbPath, "error", err)
-	}
-	return nil
-}
-
 // sessionColumns are the sessions table's columns, each as CREATE TABLE and
 // ALTER TABLE ADD COLUMN take it, in the order a new database has them.
-// migrateSchema adds each one that a table an earlier build made lacks. The
-// first builds made id, started_at and status, which ALTER cannot add.
+// init adds each one that a table an earlier build made lacks. The first
+// builds made id, started_at and status, which ALTER cannot add.
 var sessionColumns = []string{
 	`id TEXT PRIMARY KEY`,
 	`title TEXT NOT NULL DEFAULT ''`,
@@ -460,9 +399,9 @@ var sessionColumns = []string{
 	`restored_at TEXT NOT NULL DEFAULT ''`,
 	`sync_claim TEXT NOT NULL DEFAULT ''`,
 	// 1 while Drive may lack the session's current summary and transcript
-	// though it is synced (mark-synced-documents-unverified, in
-	// migrateSchema); a sync of it that completes sets 0 (MarkSynced). The
-	// age policy never deletes a session marked 1.
+	// though it is synced (mark-synced-documents-unverified, in init); a sync
+	// of it that completes sets 0 (MarkSynced). The age policy never deletes
+	// a session marked 1.
 	`documents_unverified INTEGER NOT NULL DEFAULT 0`,
 	// Why the last summary attempt failed, apart from error_message, which
 	// says why the last sync did.
@@ -514,13 +453,53 @@ var sessionColumns = []string{
 	`summarized_revision INTEGER NOT NULL DEFAULT -1`,
 }
 
-// migrateSchema brings the database's tables, indexes and triggers to this
-// build's, and runs each data migration it has not run (runOnce). Run again
-// on the schema it left, it changes nothing: each of its writes of rows is a
-// recorded data migration or follows a table's shape, and describeSchema
-// reads both, so ensureSchema can skip it. A fix of rows that an earlier
-// build may still write goes in repairRows, which every start runs.
-func (s *SQLiteStore) migrateSchema() error {
+func (s *SQLiteStore) init(dbPath string) error {
+	pragmas := []string{
+		"PRAGMA journal_mode = WAL",
+	}
+	for _, p := range pragmas {
+		if _, err := s.db.Exec(p); err != nil {
+			return fmt.Errorf("apply pragma %q: %w", p, err)
+		}
+	}
+	// A session delete records a raw erase before it moves the raw file to its
+	// hidden name. Restore those live files before any Leftovers pass can
+	// overwrite them. A failed restore remains reserved and is reported to the
+	// caller at startup rather than preventing the app from starting.
+	if err := s.restoreRawEraseReservations(); err != nil {
+		return err
+	}
+	reserved, err := s.ReservedRawErasePaths()
+	if err != nil {
+		return err
+	}
+	// Finish erasing a backup the app stopped part way through replacing,
+	// except any raw file that a live session's reservation still protects.
+	if err := erase.LeftoversExcept(filepath.Dir(dbPath), func(path string) bool { return reserved[path] }); err != nil {
+		slog.Warn("failed to erase leftover backups", "path", dbPath, "error", err)
+	}
+	// A scratch table overwriteWriteAheadLog left when the app stopped goes
+	// before the backup is taken, or the backup would carry it and never again
+	// have the database's schema (sameSchema).
+	if _, err := s.db.Exec(`DROP TABLE IF EXISTS ` + walScratchTable); err != nil {
+		return fmt.Errorf("drop the write-ahead log scratch table: %w", err)
+	}
+	// What a delete outside this build left (a deleted session's events and
+	// index entries) goes before the backup is taken, at the first start after
+	// such a delete, so the backup holds none of it; its erase from the
+	// write-ahead log is finished with the owed erases below
+	// (retryOwedErasure).
+	if err := s.dropWhatDeletedSessionsLeft(); err != nil {
+		return err
+	}
+
+	// Create pre-migration backup after pragmas are set (which creates the DB file)
+	backupTaken := true
+	if err := s.createPreMigrationBackup(); err != nil {
+		backupTaken = false
+		slog.Warn("failed to create pre-migration backup", "path", dbPath, "error", err)
+	}
+
 	if _, err := s.db.Exec("CREATE TABLE IF NOT EXISTS sessions (\n\t" + strings.Join(sessionColumns, ",\n\t") + "\n)"); err != nil {
 		return fmt.Errorf("create sessions table: %w", err)
 	}
@@ -630,6 +609,29 @@ func (s *SQLiteStore) migrateSchema() error {
 
 	if err := addColumns(s.db, "drive_replacements", `generation INTEGER NOT NULL DEFAULT 0`); err != nil {
 		return err
+	}
+
+	if _, err := s.db.Exec(
+		`UPDATE sessions SET envoy_publish_status = ? WHERE envoy_publish_status = ?`,
+		EnvoyPublishPending,
+		"rejected",
+	); err != nil {
+		return fmt.Errorf("recover rejected envoy publishes: %w", err)
+	}
+
+	// Sessions that ended without a saved recording before no_audio existed
+	// can never be refined either: move them off pending.
+	if _, err := s.db.Exec(
+		`UPDATE sessions SET refinement_status = ? WHERE status = 'ended' AND audio_path = '' AND refinement_status = ?`,
+		RefinementNoAudio, RefinementPending,
+	); err != nil {
+		return fmt.Errorf("mark sessions without a recording no_audio: %w", err)
+	}
+
+	// A merge used to leave its sources naming the recordings it gave the
+	// merged session; the merged session alone names them now.
+	if _, err := s.db.Exec(`UPDATE sessions SET audio_path = '' WHERE status = 'merged' AND audio_path != ''`); err != nil {
+		return fmt.Errorf("move recordings off merged sources: %w", err)
 	}
 
 	if err := s.runOnce("resync-merged-session-audio",
@@ -759,6 +761,10 @@ func (s *SQLiteStore) migrateSchema() error {
 		return fmt.Errorf("commit sessions triggers: %w", err)
 	}
 
+	if _, err := s.db.Exec(`INSERT INTO sessions_fts(sessions_fts) VALUES('rebuild')`); err != nil {
+		return fmt.Errorf("rebuild sessions_fts index: %w", err)
+	}
+
 	if _, err := s.db.Exec(`
 		CREATE TABLE IF NOT EXISTS segments (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -816,10 +822,14 @@ func (s *SQLiteStore) migrateSchema() error {
 	`); err != nil {
 		return fmt.Errorf("create refined words table: %w", err)
 	}
-	// model: the batch model that timed the word (repairRows fills it in
-	// for the words published before the column existed).
+	// model: the batch model that timed the word. Every word published before
+	// the column existed came from a refinement of its whole session with one
+	// model, its session's refinement model.
 	if err := addColumns(s.db, "refined_words", `model TEXT NOT NULL DEFAULT ''`); err != nil {
 		return err
+	}
+	if _, err := s.db.Exec(`UPDATE refined_words SET model = COALESCE((SELECT refinement_model FROM sessions WHERE sessions.id = refined_words.session_id), '') WHERE model = ''`); err != nil {
+		return fmt.Errorf("backfill refined words model: %w", err)
 	}
 
 	if _, err := s.db.Exec(`
@@ -884,10 +894,13 @@ func (s *SQLiteStore) migrateSchema() error {
 	`); err != nil {
 		return fmt.Errorf("create deleted_text_spans table: %w", err)
 	}
-	// model: the batch model the span's word times came from (repairRows
-	// fills it in for the spans recorded before the column existed).
+	// model: the batch model the span's word times came from. A span recorded
+	// before the column existed takes its session's refinement model.
 	if err := addColumns(s.db, "deleted_text_spans", `model TEXT NOT NULL DEFAULT ''`); err != nil {
 		return err
+	}
+	if _, err := s.db.Exec(`UPDATE deleted_text_spans SET model = COALESCE((SELECT refinement_model FROM sessions WHERE sessions.id = deleted_text_spans.session_id), '') WHERE model = ''`); err != nil {
+		return fmt.Errorf("backfill deleted_text_spans model: %w", err)
 	}
 	// refused_cuts: a "Delete text and audio" the check after the cut refused
 	// (RecordRefusedCut), so the segment's words are still in its recording:
@@ -1183,51 +1196,12 @@ func (s *SQLiteStore) migrateSchema() error {
 	`); err != nil {
 		return fmt.Errorf("record owed drive replacement folders: %w", err)
 	}
-	return nil
-}
-
-// repairRows fixes, at each start, the rows an earlier build wrote in a form
-// this build no longer writes, and rebuilds the search index. An earlier
-// build can write them after this one migrated the database, if an update
-// rolls back to it.
-func (s *SQLiteStore) repairRows() error {
-	if _, err := s.db.Exec(
-		`UPDATE sessions SET envoy_publish_status = ? WHERE envoy_publish_status = ?`,
-		EnvoyPublishPending,
-		"rejected",
-	); err != nil {
-		return fmt.Errorf("recover rejected envoy publishes: %w", err)
+	// Finish the erase of deletions it was owed for when the app stopped. The
+	// backup taken at this start holds none of their words.
+	if err := s.retryOwedErasure(backupTaken); err != nil {
+		slog.Warn("failed to finish an owed erase of deleted segments", "path", dbPath, "error", err)
 	}
 
-	// Sessions that ended without a saved recording before no_audio existed
-	// can never be refined either: move them off pending.
-	if _, err := s.db.Exec(
-		`UPDATE sessions SET refinement_status = ? WHERE status = 'ended' AND audio_path = '' AND refinement_status = ?`,
-		RefinementNoAudio, RefinementPending,
-	); err != nil {
-		return fmt.Errorf("mark sessions without a recording no_audio: %w", err)
-	}
-
-	// A merge used to leave its sources naming the recordings it gave the
-	// merged session; the merged session alone names them now.
-	if _, err := s.db.Exec(`UPDATE sessions SET audio_path = '' WHERE status = 'merged' AND audio_path != ''`); err != nil {
-		return fmt.Errorf("move recordings off merged sources: %w", err)
-	}
-
-	// Every word published before refined_words had its model came from a
-	// refinement of its whole session with one model, its session's
-	// refinement model; a span of deleted text recorded before
-	// deleted_text_spans had its model takes the same.
-	if _, err := s.db.Exec(`UPDATE refined_words SET model = COALESCE((SELECT refinement_model FROM sessions WHERE sessions.id = refined_words.session_id), '') WHERE model = ''`); err != nil {
-		return fmt.Errorf("backfill refined words model: %w", err)
-	}
-	if _, err := s.db.Exec(`UPDATE deleted_text_spans SET model = COALESCE((SELECT refinement_model FROM sessions WHERE sessions.id = deleted_text_spans.session_id), '') WHERE model = ''`); err != nil {
-		return fmt.Errorf("backfill deleted_text_spans model: %w", err)
-	}
-
-	if _, err := s.db.Exec(`INSERT INTO sessions_fts(sessions_fts) VALUES('rebuild')`); err != nil {
-		return fmt.Errorf("rebuild sessions_fts index: %w", err)
-	}
 	return nil
 }
 
