@@ -375,3 +375,94 @@ export interface JoinedAgent {
   title: string
   joined_at: string
 }
+
+// An issue a meeting is about, and how the meeting named it: from its
+// calendar event, said in it, or written.
+export interface MeetingIssue {
+  key: string
+  source: 'event' | 'spoken' | 'written'
+}
+
+// A meeting, from GET /api/meetings?date=: the recording sessions from its
+// start to its end (session_ids, by start), and where its notes stand.
+// notes_status takes a summary's four statuses. end_at is absent while the
+// meeting is open. Each deletion in, merge of or delete of a member session
+// moves generation and empties the notes, as a version of its own.
+export interface Meeting {
+  id: string
+  event_id: string
+  title: string
+  description: string
+  start_at: string
+  end_at?: string
+  end_reason: string
+  generation: number
+  notes_version: number
+  notes_status: SummaryStatus
+  envoy_publish_status: string
+  gdrive_folder_id: string
+  sync_state: string
+  created_at: string
+  updated_at: string
+  session_ids: string[]
+  issues: MeetingIssue[]
+}
+
+// A meeting's notes as an object. Each time is an offset into the meeting,
+// H:MM:SS.
+export interface MeetingNotes {
+  attendees: { name: string; how_named: 'mentioned' | 'inferred' | 'attendee_notes' }[]
+  bottom_line: string[]
+  decisions: { text: string; status: string; time: string }[]
+  action_items: {
+    item_id: number
+    text: string
+    owner: string
+    due: string
+    time: string
+    settled: boolean
+    filed_key: string
+  }[]
+  open_questions: { text: string; owner: string; time: string }[]
+  topics: { title: string; body: string }[]
+  issues: string[]
+}
+
+// A decision, action item or open question of a meeting, as recorded.
+// status is a decision's, '' for the other kinds.
+export interface MeetingItem {
+  id: number
+  meeting_id: string
+  generation: number
+  kind: 'decision' | 'action' | 'question'
+  text: string
+  status: string
+  owner: string
+  due: string
+  said_at?: string
+  settled_at?: string
+  filed_key: string
+}
+
+// An issue someone asked to hold a meeting's notes, as document
+// artifact_slug; written_version is the last version written there.
+export interface NoteTarget {
+  meeting_id: string
+  key: string
+  artifact_slug: string
+  requester: string
+  requested_at: string
+  written_version: number
+  withdrawn_at?: string
+  withdrawn_by?: string
+}
+
+// GET /api/meetings/{id}: the meeting with its notes, null before the first
+// version and in a version a deletion emptied, and the same notes as the
+// Markdown text the unit also writes to Drive and Dispatch.
+export interface MeetingDetail extends Meeting {
+  notes: MeetingNotes | null
+  notes_markdown: string
+  items: MeetingItem[]
+  note_targets: NoteTarget[]
+}

@@ -1,12 +1,18 @@
 <script lang="ts">
+  import MeetingCard from './MeetingCard.svelte'
   import SessionCard from './SessionCard.svelte'
   import { fetchSearch, requestErrorMessage } from '../lib/api'
-  import { invalidateVoiceRecord, type SessionVoiceTasks } from '../lib/state.svelte'
+  import {
+    invalidateVoiceRecord,
+    type DateMeetings,
+    type SessionVoiceTasks,
+  } from '../lib/state.svelte'
   import {
     SessionStatus,
     SummaryStatus,
     RefinementStatus,
     SyncStatus,
+    type Meeting,
     type PresetMap,
     type SearchResult,
     type SessionDetailResponse,
@@ -16,6 +22,7 @@
   let {
     dates,
     sessionsByDate,
+    meetingsByDate,
     sessionDetails,
     voiceTasks,
     presets,
@@ -31,6 +38,8 @@
   }: {
     dates: string[]
     sessionsByDate: Map<string, SessionSummary[]>
+    // By date, its meetings, once read.
+    meetingsByDate: Map<string, DateMeetings>
     sessionDetails: Map<string, SessionDetailResponse>
     // By session, its questions to agents, once read.
     voiceTasks: Map<string, SessionVoiceTasks>
@@ -129,6 +138,47 @@
     return content.length < 50
   }
 
+  // By session, the meeting that holds it, from each date whose meetings were
+  // read: a meeting that runs past midnight (UTC) holds sessions of two dates.
+  const meetingOfSession = $derived.by(() => {
+    const held = new Map<string, Meeting>()
+    for (const { meetings } of meetingsByDate.values()) {
+      for (const meeting of meetings) {
+        for (const id of meeting.session_ids) {
+          held.set(id, meeting)
+        }
+      }
+    }
+    return held
+  })
+
+  type DateEntry = { meeting: Meeting; sessions: SessionSummary[] } | { session: SessionSummary }
+
+  // What date shows, newest first as the sessions are: each meeting of date,
+  // and each meeting of another date that holds one of sessions, with its
+  // sessions, by the meeting's start; and each session in no meeting.
+  function dateEntries(date: string, sessions: SessionSummary[]): DateEntry[] {
+    const groups = new Map<string, { meeting: Meeting; sessions: SessionSummary[] }>()
+    for (const meeting of meetingsByDate.get(date)?.meetings ?? []) {
+      groups.set(meeting.id, { meeting, sessions: [] })
+    }
+    const entries: { at: number; entry: DateEntry }[] = []
+    for (const session of sessions) {
+      const meeting = meetingOfSession.get(session.id)
+      if (!meeting) {
+        entries.push({ at: Date.parse(session.started_at), entry: { session } })
+        continue
+      }
+      const group = groups.get(meeting.id) ?? { meeting, sessions: [] }
+      group.sessions.push(session)
+      groups.set(meeting.id, group)
+    }
+    for (const group of groups.values()) {
+      entries.push({ at: Date.parse(group.meeting.start_at), entry: group })
+    }
+    return entries.sort((a, b) => b.at - a.at).map(({ entry }) => entry)
+  }
+
   const visibleDates = $derived.by(() => {
     let filtered = dates
     if (dateFilter === 'today') {
@@ -220,6 +270,25 @@
     onToggleSession(sessionID)
   }
 </script>
+
+{#snippet sessionCard(session: SessionSummary)}
+  <SessionCard
+    {session}
+    detail={sessionDetails.get(session.id)}
+    voiceTasks={voiceTasks.get(session.id)}
+    expanded={expandedSessionId === session.id}
+    {presets}
+    selected={selectedIds.has(session.id)}
+    onToggle={() => onToggleSession(session.id)}
+    onToggleSelect={() => toggleSelect(session.id)}
+    {onLoadDetail}
+    {onResummarize}
+    {onDelete}
+    {onRefreshSession}
+    onSegmentDeleted={handleSegmentDeleted}
+    onSegmentNotFound={handleSegmentNotFound}
+  />
+{/snippet}
 
 <section class="history-panel" data-testid="history-panel">
   <header class="panel-head">
@@ -315,29 +384,26 @@
     {@const visibleSessions = showHidden[date]
       ? statusFilteredSessions
       : statusFilteredSessions.filter((s) => !isShortSession(s))}
+    {@const dateMeetings = meetingsByDate.get(date)}
+    {@const entries = dateEntries(date, visibleSessions)}
     <section class="date-group">
       <h3>{headingForDate(date)}</h3>
 
+      {#if dateMeetings?.error}
+        <p class="meetings-error" role="alert">
+          The meetings of this date could not be read: {dateMeetings.error}
+        </p>
+      {/if}
+
       {#if allSessions.length > 0}
-        {#if visibleSessions.length > 0}
+        {#if entries.length > 0}
           <div class="card-stack">
-            {#each visibleSessions as session (session.id)}
-              <SessionCard
-                {session}
-                detail={sessionDetails.get(session.id)}
-                voiceTasks={voiceTasks.get(session.id)}
-                expanded={expandedSessionId === session.id}
-                {presets}
-                selected={selectedIds.has(session.id)}
-                onToggle={() => onToggleSession(session.id)}
-                onToggleSelect={() => toggleSelect(session.id)}
-                {onLoadDetail}
-                {onResummarize}
-                {onDelete}
-                {onRefreshSession}
-                onSegmentDeleted={handleSegmentDeleted}
-                onSegmentNotFound={handleSegmentNotFound}
-              />
+            {#each entries as entry ('meeting' in entry ? `meeting:${entry.meeting.id}` : `session:${entry.session.id}`)}
+              {#if 'meeting' in entry}
+                <MeetingCard meeting={entry.meeting} sessions={entry.sessions} {sessionCard} />
+              {:else}
+                {@render sessionCard(entry.session)}
+              {/if}
             {/each}
           </div>
         {/if}
@@ -454,7 +520,13 @@
   }
 
   .search-error,
-  .merge-error {
+  .merge-error,
+  .meetings-error {
     color: var(--danger, #dc2626);
+  }
+
+  .meetings-error {
+    margin: 0 0 0.4rem;
+    font-size: 0.82rem;
   }
 </style>

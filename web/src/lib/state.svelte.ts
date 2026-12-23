@@ -1,10 +1,19 @@
-import { fetchJoinedAgents, fetchVoiceRecord, fetchVoiceTasks, requestErrorMessage } from './api'
+import {
+  fetchJoinedAgents,
+  fetchMeeting,
+  fetchMeetings,
+  fetchVoiceRecord,
+  fetchVoiceTasks,
+  requestErrorMessage,
+} from './api'
 import { ComponentStatus as ComponentStatusValue, SummaryStatus } from './types'
 import type {
   CallStatus,
   ComponentStatusEvent,
   JoinedAgent,
   LiveTranscriptEvent,
+  Meeting,
+  MeetingDetail,
   PresetMap,
   SessionDetailResponse,
   SessionSummary,
@@ -45,6 +54,20 @@ export type SessionJoinedAgents = {
   error: string
 }
 
+// A date's meetings as last read, and why the last read failed ('' when it
+// did not), so a failed read never shows as a date with no meeting.
+export type DateMeetings = {
+  meetings: Meeting[]
+  error: string
+}
+
+// A meeting with its notes as last read (undefined until a read answers),
+// and why the last read failed.
+export type MeetingNotesRead = {
+  detail: MeetingDetail | undefined
+  error: string
+}
+
 type AppState = {
   connected: boolean
   paused: boolean
@@ -65,6 +88,10 @@ type AppState = {
   voiceRecord: Map<string, SessionVoiceRecord>
   // By session, the agents that joined its meeting, once the tab read them.
   joinedAgents: Map<string, SessionJoinedAgents>
+  // By date, its meetings, once the tab read them.
+  meetingsByDate: Map<string, DateMeetings>
+  // By meeting, its notes, once the tab read them.
+  meetingNotes: Map<string, MeetingNotesRead>
   dates: string[]
   warnings: string[]
   notices: string[]
@@ -91,6 +118,8 @@ export const appState = $state<AppState>({
   voiceTasks: new Map(),
   voiceRecord: new Map(),
   joinedAgents: new Map(),
+  meetingsByDate: new Map(),
+  meetingNotes: new Map(),
   dates: [],
   warnings: [],
   notices: [],
@@ -113,6 +142,10 @@ const voiceTaskReads = new Map<string, number>()
 const voiceRecordReads = new Map<string, number>()
 // By session, the number of the latest read of its joined agents.
 const joinedAgentReads = new Map<string, number>()
+// By date, the number of the latest read of its meetings.
+const meetingReads = new Map<string, number>()
+// By meeting, the number of the latest read of its notes.
+const meetingNotesReads = new Map<string, number>()
 
 export function getTodaysSessions(): SessionSummary[] {
   const today = new Date().toISOString().slice(0, 10)
@@ -305,6 +338,84 @@ export async function loadJoinedAgents(sessionID: string): Promise<void> {
   appState.joinedAgents = joinedAgents
 }
 
+// loadMeetings reads the meetings that started on date. Only the latest read
+// is shown. A failed read keeps the meetings shown and says why. A meeting
+// whose notes this tab read and that changed since, by a merge, a deletion
+// or a new version, has its notes read again.
+export async function loadMeetings(date: string): Promise<void> {
+  const read = (meetingReads.get(date) ?? 0) + 1
+  meetingReads.set(date, read)
+  let next: DateMeetings
+  try {
+    next = { meetings: await fetchMeetings(date), error: '' }
+  } catch (error) {
+    next = {
+      meetings: appState.meetingsByDate.get(date)?.meetings ?? [],
+      error: requestErrorMessage(error),
+    }
+  }
+  if (meetingReads.get(date) !== read) {
+    return
+  }
+  const meetingsByDate = new Map(appState.meetingsByDate)
+  meetingsByDate.set(date, next)
+  appState.meetingsByDate = meetingsByDate
+  for (const meeting of next.meetings) {
+    const held = appState.meetingNotes.get(meeting.id)?.detail
+    if (held && held.updated_at !== meeting.updated_at) {
+      void loadMeetingNotes(meeting.id)
+    }
+  }
+}
+
+// loadMeetingNotes reads the meeting with its notes. Only the latest read is
+// shown. A failed read keeps the notes shown and says why.
+export async function loadMeetingNotes(meetingID: string): Promise<void> {
+  const read = (meetingNotesReads.get(meetingID) ?? 0) + 1
+  meetingNotesReads.set(meetingID, read)
+  let next: MeetingNotesRead
+  try {
+    next = { detail: await fetchMeeting(meetingID), error: '' }
+  } catch (error) {
+    next = {
+      detail: appState.meetingNotes.get(meetingID)?.detail,
+      error: requestErrorMessage(error),
+    }
+  }
+  if (meetingNotesReads.get(meetingID) !== read) {
+    return
+  }
+  const meetingNotes = new Map(appState.meetingNotes)
+  meetingNotes.set(meetingID, next)
+  appState.meetingNotes = meetingNotes
+}
+
+// forgetMeetingNotesOf drops, now, the notes this tab holds of each meeting
+// that holds session sessionID: a deletion in the session, or its delete,
+// empties them on the unit, and a read that fails must not keep them. Their
+// notes, if this tab read them, and the meetings of their date are read
+// again, which also keeps a read started before from being shown.
+function forgetMeetingNotesOf(sessionID: string): void {
+  for (const [date, { meetings }] of appState.meetingsByDate) {
+    const holding = meetings.filter((meeting) => meeting.session_ids.includes(sessionID))
+    if (holding.length === 0) {
+      continue
+    }
+    for (const meeting of holding) {
+      if (!meetingNotesReads.has(meeting.id)) {
+        continue
+      }
+      if (appState.meetingNotes.has(meeting.id)) {
+        const meetingNotes = new Map(appState.meetingNotes)
+        meetingNotes.delete(meeting.id)
+        appState.meetingNotes = meetingNotes
+      }
+      void loadMeetingNotes(meeting.id)
+    }
+    void loadMeetings(date)
+  }
+}
+
 // The server has removed the selected timed occurrence and queued a fresh
 // summary. Keep the completed-refinement state so the remaining timed
 // segments remain the default view until the detail refresh arrives.
@@ -346,6 +457,7 @@ export function applySegmentDeletion(sessionID: string, segmentID: number): void
 
   clearLiveSegmentsOf(sessionID)
   invalidateVoiceRecord(sessionID)
+  forgetMeetingNotesOf(sessionID)
 
   const nextByDate = new Map(appState.sessionsByDate)
   for (const [date, sessions] of nextByDate) {
@@ -570,12 +682,16 @@ export function resetState(): void {
   voiceTaskReads.clear()
   voiceRecordReads.clear()
   joinedAgentReads.clear()
+  meetingReads.clear()
+  meetingNotesReads.clear()
   removedSessions.clear()
   appState.sessionsByDate = new Map()
   appState.sessionDetails = new Map()
   appState.voiceTasks = new Map()
   appState.voiceRecord = new Map()
   appState.joinedAgents = new Map()
+  appState.meetingsByDate = new Map()
+  appState.meetingNotes = new Map()
   appState.dates = []
   appState.activeSessionId = ''
   appState.activeSessionStartedAt = 0
@@ -591,12 +707,13 @@ export function resetState(): void {
 
 // removeSession drops a deleted session from this tab: its list entry, its
 // detail (title, summary, segments), its questions to agents, its voice
-// record, its live segments and its statuses, and keeps any later status
-// about it out.
+// record, its live segments, its statuses and the notes of its meeting, and
+// keeps any later status about it out.
 export function removeSession(sessionId: string): void {
   removedSessions.add(sessionId)
   invalidateSessionDetailRequest(sessionId)
   clearLiveSegmentsOf(sessionId)
+  forgetMeetingNotesOf(sessionId)
   if (appState.activeAudioSessionId === sessionId) {
     appState.activeAudioSessionId = ''
   }

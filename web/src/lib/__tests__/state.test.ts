@@ -6,6 +6,8 @@ import {
   applySummaryUpdate,
   beginSessionDetailRequest,
   loadJoinedAgents,
+  loadMeetingNotes,
+  loadMeetings,
   loadVoiceRecord,
   loadVoiceTasks,
   removeSession,
@@ -27,6 +29,7 @@ import {
   type VoiceExchange,
   type VoiceTask,
 } from '../types'
+import { detailOf, meeting, noNotesMarkdown } from '../../components/__tests__/meetingFixture'
 
 function makeSession(id: string): SessionSummary {
   return {
@@ -990,5 +993,171 @@ describe('a capture pause', () => {
     paused(false)
     interim('Seven quiet violins')
     expect(appState.interimText).toBe('Seven quiet violins')
+  })
+})
+
+describe('meetings', () => {
+  const day = '2026-12-21'
+  const listURL = `/api/meetings?date=${day}`
+  const notesURL = `/api/meetings/${meeting.id}`
+  const other = {
+    ...meeting,
+    id: 'meeting-20261221-0900',
+    title: 'Morning sync',
+    start_at: '2026-12-21T09:00:00Z',
+    end_at: '2026-12-21T09:20:00Z',
+    session_ids: ['s0'],
+  }
+  const otherNotesURL = `/api/meetings/${other.id}`
+  // meeting once a deletion in one of its sessions, or a merge of one, made
+  // a new generation: its notes are emptied and owed again.
+  const emptied = {
+    ...meeting,
+    generation: 2,
+    notes_version: 2,
+    notes_status: SummaryStatus.Pending,
+    updated_at: '2026-12-21T16:05:00Z',
+  }
+  const emptiedDetail = detailOf(emptied, { notes: null, notes_markdown: noNotesMarkdown })
+
+  // The unit's answers by URL, each request taking the next: a Response as it
+  // is, a promise once it settles, anything else as JSON. Returns the URLs
+  // requested, in order.
+  function stubUnit(answers: Record<string, unknown[]>): string[] {
+    const requests: string[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL) => {
+        requests.push(String(input))
+        const answer = answers[String(input)]?.shift()
+        if (answer === undefined) {
+          return Promise.reject(new Error(`unexpected request ${String(input)}`))
+        }
+        if (answer instanceof Promise || answer instanceof Response) {
+          return Promise.resolve(answer)
+        }
+        return Promise.resolve(Response.json(answer))
+      }),
+    )
+    return requests
+  }
+
+  function held(): { answer: Promise<Response>; release: (body: unknown) => void } {
+    let release: (body: unknown) => void = () => {}
+    const answer = new Promise<Response>((resolve) => {
+      release = (body) => resolve(Response.json(body))
+    })
+    return { answer, release }
+  }
+
+  const refusal = (error: string) => Response.json({ error }, { status: 500 })
+
+  it("reads a date's meetings, and keeps them shown when a read fails, saying why", async () => {
+    stubUnit({ [listURL]: [[meeting], refusal('list meetings: database is locked')] })
+
+    await loadMeetings(day)
+    expect(appState.meetingsByDate.get(day)).toEqual({ meetings: [meeting], error: '' })
+
+    await loadMeetings(day)
+    expect(appState.meetingsByDate.get(day)).toEqual({
+      meetings: [meeting],
+      error: 'list meetings: database is locked',
+    })
+  })
+
+  it("reads a meeting's notes, and keeps them shown when a read fails, saying why", async () => {
+    stubUnit({ [notesURL]: [detailOf(meeting), refusal('get meeting: database is locked')] })
+
+    await loadMeetingNotes(meeting.id)
+    expect(appState.meetingNotes.get(meeting.id)).toEqual({ detail: detailOf(meeting), error: '' })
+
+    await loadMeetingNotes(meeting.id)
+    expect(appState.meetingNotes.get(meeting.id)).toEqual({
+      detail: detailOf(meeting),
+      error: 'get meeting: database is locked',
+    })
+  })
+
+  // A deletion in a member session, or its delete, empties the meeting's
+  // notes on the unit at once: the tab must not go on showing them, nor show
+  // a read of them started before.
+  it.each([
+    ['a segment of one of its sessions is deleted', () => applySegmentDeletion('s1', 42)],
+    ['one of its sessions is deleted', () => removeSession('s1')],
+  ])('drops the notes of a meeting at once when %s, and reads them again', async (_, deletion) => {
+    const before = held()
+    const after = held()
+    const requests = stubUnit({
+      [listURL]: [
+        [meeting, other],
+        [emptied, other],
+      ],
+      [notesURL]: [detailOf(meeting), before.answer, after.answer],
+      [otherNotesURL]: [detailOf(other)],
+    })
+    await loadMeetings(day)
+    await loadMeetingNotes(meeting.id)
+    await loadMeetingNotes(other.id)
+    const readBefore = loadMeetingNotes(meeting.id)
+    requests.length = 0
+
+    deletion()
+
+    expect(appState.meetingNotes.has(meeting.id)).toBe(false)
+    expect(appState.meetingNotes.get(other.id)).toEqual({ detail: detailOf(other), error: '' })
+    expect(requests.sort()).toEqual([notesURL, listURL].sort())
+
+    before.release(detailOf(meeting))
+    await readBefore
+    expect(appState.meetingNotes.has(meeting.id)).toBe(false)
+
+    after.release(emptiedDetail)
+    await vi.waitFor(() =>
+      expect(appState.meetingNotes.get(meeting.id)).toEqual({ detail: emptiedDetail, error: '' }),
+    )
+    expect(appState.meetingsByDate.get(day)).toEqual({ meetings: [emptied, other], error: '' })
+  })
+
+  it('does not bring back the notes a deletion dropped when their re-read fails', async () => {
+    stubUnit({
+      [listURL]: [[meeting], [emptied]],
+      [notesURL]: [detailOf(meeting), refusal('get meeting: database is locked')],
+    })
+    await loadMeetings(day)
+    await loadMeetingNotes(meeting.id)
+
+    removeSession('s1')
+
+    await vi.waitFor(() =>
+      expect(appState.meetingNotes.get(meeting.id)).toEqual({
+        detail: undefined,
+        error: 'get meeting: database is locked',
+      }),
+    )
+  })
+
+  // A merge moves a meeting's sessions and empties its notes; the date's
+  // meetings are read again with its sessions, and show the change.
+  it("reads a meeting's notes again when a read of its date shows the meeting changed", async () => {
+    const requests = stubUnit({
+      [listURL]: [
+        [meeting, other],
+        [emptied, other],
+      ],
+      [notesURL]: [detailOf(meeting), emptiedDetail],
+      [otherNotesURL]: [detailOf(other)],
+    })
+    await loadMeetings(day)
+    await loadMeetingNotes(meeting.id)
+    await loadMeetingNotes(other.id)
+    requests.length = 0
+
+    await loadMeetings(day)
+
+    expect(requests).toEqual([listURL, notesURL])
+    await vi.waitFor(() =>
+      expect(appState.meetingNotes.get(meeting.id)).toEqual({ detail: emptiedDetail, error: '' }),
+    )
+    expect(appState.meetingNotes.get(other.id)).toEqual({ detail: detailOf(other), error: '' })
   })
 })

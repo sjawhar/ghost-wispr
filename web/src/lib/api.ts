@@ -1,5 +1,7 @@
 import type {
   JoinedAgent,
+  Meeting,
+  MeetingDetail,
   PresetMap,
   SearchResult,
   SessionDetailResponse,
@@ -58,6 +60,15 @@ export function fetchSessions(date: string): Promise<SessionSummary[]> {
 
 export function fetchSession(id: string): Promise<SessionDetailResponse> {
   return request<SessionDetailResponse>(`/api/sessions/${encodeURIComponent(id)}`)
+}
+
+// The meetings that started on date (UTC, as GET /api/sessions reads a date).
+export function fetchMeetings(date: string): Promise<Meeting[]> {
+  return request<Meeting[]>(`/api/meetings?date=${encodeURIComponent(date)}`)
+}
+
+export function fetchMeeting(id: string): Promise<MeetingDetail> {
+  return request<MeetingDetail>(`/api/meetings/${encodeURIComponent(id)}`)
 }
 
 // The questions the voice sent agents in the session and in those merged
