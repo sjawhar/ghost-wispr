@@ -12,8 +12,9 @@ import (
 // TestTheMeetingRunnerWaitsWhileSummariesAndEnvoyAreOff fails if, with
 // summaries off, the runner gets a notes maker (a nil summarizer in an
 // interface, which would panic at the first owed notes) or, with no
-// Dispatch writer, a document writer; or if with Envoy or Drive sync off an
-// announcement or a sync fails, which would hold every new notes version.
+// Dispatch client, a document writer or a reader of the attendees' notes;
+// or if with Envoy or Drive sync off an announcement or a sync fails, which
+// would hold every new notes version.
 func TestTheMeetingRunnerWaitsWhileSummariesAndEnvoyAreOff(t *testing.T) {
 	runParallel(t)
 	r := newMeetingRunner(nil, newSummarizers(nil, nil), nil, &envoyPublishing{}, &driveSync{}, slog.Default())
@@ -21,7 +22,10 @@ func TestTheMeetingRunnerWaitsWhileSummariesAndEnvoyAreOff(t *testing.T) {
 		t.Fatalf("with summaries off the notes maker is %#v, want none", maker)
 	}
 	if docs := r.Documents(); docs != nil {
-		t.Fatalf("with no Dispatch writer the document writer is %#v, want none", docs)
+		t.Fatalf("with no Dispatch client the document writer is %#v, want none", docs)
+	}
+	if reader := r.AttendeeNotes(); reader != nil {
+		t.Fatalf("with no Dispatch client the attendees' notes reader is %#v, want none", reader)
 	}
 	if err := r.Announce(t.Context(), "meeting-1"); err != nil {
 		t.Fatalf("an announcement with Envoy off: %v", err)
