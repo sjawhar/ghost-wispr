@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -134,52 +135,16 @@ func TestAnOpenRunsNoAlterOfAColumnTheTableHas(t *testing.T) {
 // and the column.
 var addColumnStatement = regexp.MustCompile(`^ALTER TABLE (\w+) ADD COLUMN (\w+)`)
 
-// TestAnOldDatabaseGetsTheColumnsANewOneHas fails if opening a database with
-// the tables the oldest builds made (testdata/oldest-schema.sql) leaves any
-// table with other columns than a new database's, each with its type, NOT
-// NULL and default, or adds them with any ALTER but one for each column a
-// table lacks: a column a CREATE TABLE has and its addColumns call lacks is
-// missing from an old database. Primary keys are not compared: ALTER cannot
-// put a column in a key, and drive_replacements' key gained generation.
-func TestAnOldDatabaseGetsTheColumnsANewOneHas(t *testing.T) {
-	columns := func(t *testing.T, path string) map[string]string {
-		t.Helper()
-		db, err := sql.Open("sqlite", path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = db.Close() }()
-		rows, err := db.Query(`SELECT m.name, c.name, c.type, c."notnull", coalesce(c.dflt_value, 'NULL')
-			FROM sqlite_master AS m JOIN pragma_table_info(m.name) AS c
-			WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' AND m.name NOT LIKE 'sessions_fts%'`)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = rows.Close() }()
-		found := map[string]string{}
-		for rows.Next() {
-			var table, name, typ, value string
-			var notNull int
-			if err := rows.Scan(&table, &name, &typ, &notNull, &value); err != nil {
-				t.Fatal(err)
-			}
-			found[table+"."+name] = fmt.Sprintf("%s notnull=%d default=%s", typ, notNull, value)
-		}
-		if err := rows.Err(); err != nil {
-			t.Fatal(err)
-		}
-		return found
-	}
-	fresh := filepath.Join(t.TempDir(), "ghost-wispr.db")
-	openAndClose(t, fresh)
-	want := columns(t, fresh)
-
+// oldestDatabase makes a database at a new path from testdata/oldest-schema.sql,
+// the tables as the oldest builds made them, and returns the path.
+func oldestDatabase(t *testing.T) string {
+	t.Helper()
 	oldest, err := os.ReadFile(filepath.Join("testdata", "oldest-schema.sql"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := filepath.Join(t.TempDir(), "ghost-wispr.db")
-	db, err := sql.Open("sqlite", old)
+	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
+	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,10 +155,70 @@ func TestAnOldDatabaseGetsTheColumnsANewOneHas(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return path
+}
+
+// TestAnOldDatabaseGetsTheColumnsANewOneHas fails if opening a database with
+// the tables the oldest builds made (testdata/oldest-schema.sql) leaves any
+// table with other columns than a new database's, each with its type, NOT
+// NULL, default and place in the primary key, or adds them with any ALTER but
+// one for each column a table lacks: a column a CREATE TABLE has and its
+// addColumns call lacks is missing from an old database. It fails too if a
+// table of a new database is not in that file, which then tests nothing of it.
+func TestAnOldDatabaseGetsTheColumnsANewOneHas(t *testing.T) {
+	columns := func(t *testing.T, path string) map[string]string {
+		t.Helper()
+		db, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = db.Close() }()
+		rows, err := db.Query(`SELECT m.name, c.name, c.type, c."notnull", coalesce(c.dflt_value, 'NULL'), c.pk
+			FROM sqlite_master AS m JOIN pragma_table_info(m.name) AS c
+			WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' AND m.name NOT LIKE 'sessions_fts%'`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = rows.Close() }()
+		found := map[string]string{}
+		for rows.Next() {
+			var table, name, typ, value string
+			var notNull, pk int
+			if err := rows.Scan(&table, &name, &typ, &notNull, &value, &pk); err != nil {
+				t.Fatal(err)
+			}
+			found[table+"."+name] = fmt.Sprintf("%s notnull=%d default=%s pk=%d", typ, notNull, value, pk)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return found
+	}
+	tables := func(columns map[string]string) map[string]bool {
+		found := map[string]bool{}
+		for column := range columns {
+			table, _, _ := strings.Cut(column, ".")
+			found[table] = true
+		}
+		return found
+	}
+	fresh := filepath.Join(t.TempDir(), "ghost-wispr.db")
+	openAndClose(t, fresh)
+	want := columns(t, fresh)
+
+	old := oldestDatabase(t)
 	before := columns(t, old)
+	oldTables := tables(before)
+	for table := range tables(want) {
+		if !oldTables[table] {
+			t.Errorf("a new database has table %s, which testdata/oldest-schema.sql lacks: add it there as the builds that first made it made it", table)
+		}
+	}
+	// A table the old database lacks is created whole, with no ALTER.
 	var lacked []string
 	for column := range want {
-		if _, ok := before[column]; !ok {
+		table, _, _ := strings.Cut(column, ".")
+		if _, ok := before[column]; !ok && oldTables[table] {
 			lacked = append(lacked, column)
 		}
 	}
@@ -223,5 +248,63 @@ func TestAnOldDatabaseGetsTheColumnsANewOneHas(t *testing.T) {
 	slices.Sort(lacked)
 	if !slices.Equal(added, lacked) {
 		t.Errorf("the open added the columns %v, want each the old database lacked once: %v", added, lacked)
+	}
+}
+
+// TestADriveReplacementsTableWithoutGenerationInItsKeyIsRebuilt fails unless
+// opening a database whose drive_replacements an earlier build made without
+// generation (testdata/oldest-schema.sql) keys it on session_id, generation,
+// name and old_id, keeps its rows, and lets a replacement at a later
+// generation record an old id that a row of an earlier one holds, as a
+// deletion of text alone between the two leaves it: the old key refuses that
+// row as a duplicate.
+func TestADriveReplacementsTableWithoutGenerationInItsKeyIsRebuilt(t *testing.T) {
+	runParallel(t)
+	path := oldestDatabase(t)
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`
+		INSERT INTO sessions(id, started_at, status) VALUES('s', '2026-11-01T09:00:00Z', 'ended');
+		INSERT INTO drive_replacements(session_id, name, old_id, new_id, state) VALUES('s', 'transcript.md', 'old-file', '', 'uploading')`)
+	if closeErr := db.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := openTestStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	rows, err := store.DB().Query(`SELECT name FROM pragma_table_info('drive_replacements') WHERE pk > 0 ORDER BY pk`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var key []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		key = append(key, name)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"session_id", "generation", "name", "old_id"}; !slices.Equal(key, want) {
+		t.Errorf("drive_replacements is keyed on %v, want %v", key, want)
+	}
+	kept, err := store.DriveReplacements("s", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(kept) != 1 || kept[0].Name != "transcript.md" || kept[0].OldID != "old-file" || kept[0].State != DriveReplacementUploading {
+		t.Errorf("drive_replacements rows after the open = %+v, want the earlier build's one row at generation 0", kept)
+	}
+	if err := store.StartDriveReplacement("s", "transcript.md", 1, []string{"old-file"}); err != nil {
+		t.Errorf("a replacement at generation 1 of the file generation 0's row holds: %v", err)
 	}
 }
