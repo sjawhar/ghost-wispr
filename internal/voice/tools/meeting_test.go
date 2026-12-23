@@ -853,6 +853,47 @@ func TestAMeetingActIsDatedByItsMeeting(t *testing.T) {
 	}
 }
 
+// TestAMeetingActIsDatedByItsDayInTheOffice fails if file_item's text, the
+// request put_notes records, or its notes' document is dated by the UTC day
+// of a meeting that started at 21:00 in the office, the next day in UTC.
+func TestAMeetingActIsDatedByItsDayInTheOffice(t *testing.T) {
+	office, err := time.LoadLocation("America/Los_Angeles")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const session = "20261221050000"
+	start := time.Date(2026, 12, 20, 21, 0, 0, 0, office).UTC()
+	store := sessionMeeting(t, session, start)
+	m, err := store.MeetingForSession(t.Context(), session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddMeetingIssue(t.Context(), m.ID, "LINUX-2718", storage.MeetingIssueEvent); err != nil {
+		t.Fatal(err)
+	}
+	r := &meetingRig{store: store, writer: &actWriter{}, meeting: m}
+	r.set = New(&Config{Store: store, Meetings: store, Writer: r.writer, Clock: func() time.Time { return start.Add(time.Hour) }, Zone: func() *time.Location { return office }})
+	id := r.settledItem(t, "Order the new chairs")
+	call := func(name, args string) {
+		t.Helper()
+		if got := r.set.Run(context.Background(), Call{ID: name, Name: name, Args: json.RawMessage(args), SessionID: session, Exchange: 1, At: start.Add(time.Hour)}); got.Status != StatusOK {
+			t.Fatalf("%s = %+v", name, got)
+		}
+	}
+	call("file_item", fmt.Sprintf(`{"item":%d,"requester":"Jason"}`, id))
+	body := r.writer.issues[0].Body
+	if !strings.Contains(body, "Action item from the meeting of 2026-12-20") || !strings.HasSuffix(body, "written by Ghost Wispr at the request of Jason, in the meeting of 2026-12-20") {
+		t.Fatalf("issue body %q, want it dated 2026-12-20, the office's day, throughout", body)
+	}
+	call("put_notes", `{"issue":"SANDBOX-1","requester":"Jason"}`)
+	rows, err := store.VoiceItems(session)
+	if err != nil || len(rows) != 2 || !strings.HasSuffix(rows[1].Text, "written by Ghost Wispr at the request of Jason, in the meeting of 2026-12-20") {
+		t.Fatalf("record rows = %+v (%v), want the notes request dated 2026-12-20", rows, err)
+	}
+	if targets := r.noteTargets(t, m.ID); len(targets) != 1 || targets[0].ArtifactSlug != "meeting-2026-12-20" {
+		t.Fatalf("note targets = %+v, want the document meeting-2026-12-20", targets)
+	}
+}
 type failingFilings struct {
 	*storage.SQLiteStore
 	markFails, unmarkFails bool
@@ -1375,11 +1416,11 @@ type stoppingMeetings struct {
 	before, after func()
 }
 
-func (m *stoppingMeetings) AddNoteTarget(ctx context.Context, meetingID, key, requester string, at time.Time) error {
+func (m *stoppingMeetings) AddNoteTarget(ctx context.Context, meetingID, key, requester string, at time.Time, zone *time.Location) error {
 	if m.before != nil {
 		m.before()
 	}
-	err := m.SQLiteStore.AddNoteTarget(ctx, meetingID, key, requester, at)
+	err := m.SQLiteStore.AddNoteTarget(ctx, meetingID, key, requester, at, zone)
 	if m.after != nil {
 		m.after()
 	}

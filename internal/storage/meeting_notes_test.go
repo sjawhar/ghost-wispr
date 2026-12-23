@@ -46,11 +46,12 @@ func notesOf(t *testing.T, store *SQLiteStore, id string) *Notes {
 
 // TestStoreMeetingNotes fails if storing notes does not record each of their
 // items, take an action item's owner, date, settlement and filed key from
-// its row, name the meeting's issues before the ones the notes found, make
-// a new version owed to Envoy and Drive; or if a deletion in a member
-// session does not empty the notes as a version of its own; or if notes
-// made before it are stored; or if the next notes keep an item of the old
-// generation they left out that is neither settled nor filed.
+// its row (which takes a settled item's new date), name the meeting's
+// issues before the ones the notes found, make a new version owed to Envoy
+// and Drive; or if a deletion in a member session does not empty the notes
+// as a version of its own; or if notes made before it are stored; or if the
+// next notes keep an item of the old generation they left out that is
+// neither settled nor filed.
 func TestStoreMeetingNotes(t *testing.T) {
 	runParallel(t)
 	store := newTestSQLiteStore(t)
@@ -81,7 +82,7 @@ func TestStoreMeetingNotes(t *testing.T) {
 	notes := &Notes{
 		BottomLine:  []string{"a", "b", "c"},
 		Decisions:   []NotesDecision{{Text: "Try the canary rollout on billing", Status: DecisionAgreedDirection, Time: "0:00:00"}},
-		ActionItems: []NotesActionItem{{ItemID: settled, Text: "Plan for the load-test report", Owner: "Jason", Due: "Friday", Time: "0:01:00", Settled: false}, {ItemID: 9999, Text: "Ask for a second pager name", Owner: "Jason", Time: "0:02:00"}},
+		ActionItems: []NotesActionItem{{ItemID: settled, Text: "Plan for the load-test report", Owner: "Jason", Due: "2026-11-27", Time: "0:01:00", Settled: false}, {ItemID: 9999, Text: "Ask for a second pager name", Owner: "Jason", Time: "0:02:00"}},
 		Issues:      []string{"linux-2717", "LINUX-2718", "not a key"},
 	}
 	version, err := store.StoreMeetingNotes(ctx, m.ID, generation, "billing planning", notes)
@@ -100,8 +101,8 @@ func TestStoreMeetingNotes(t *testing.T) {
 		t.Fatalf("action items = %+v", got.ActionItems)
 	}
 	first, second := got.ActionItems[0], got.ActionItems[1]
-	if first.ItemID != settled || first.Owner != "Aditya" || first.Due != "2026-11-20" || !first.Settled || first.FiledKey != "LINUX-2719" || first.Text != "Plan for the load-test report" {
-		t.Fatalf("settled action item in the notes = %+v, want its row's owner, date, settlement and key", first)
+	if first.ItemID != settled || first.Owner != "Aditya" || first.Due != "2026-11-27" || !first.Settled || first.FiledKey != "LINUX-2719" || first.Text != "Plan for the load-test report" {
+		t.Fatalf("settled action item in the notes = %+v, want its row's owner, settlement and key, and the new version's date", first)
 	}
 	if second.ItemID == 0 || second.ItemID == 9999 || second.Settled || second.Owner != "Jason" {
 		t.Fatalf("new action item in the notes = %+v, want a row of its own", second)
@@ -156,6 +157,125 @@ func TestStoreMeetingNotes(t *testing.T) {
 	}
 	if got := readMeeting(t, store, m.ID); got.Title != "pager rota" {
 		t.Fatalf("an untitled version took the meeting's title: %q", got.Title)
+	}
+}
+
+// storeActionItems stores notes holding items as meeting id's next version,
+// and returns the notes as stored.
+func storeActionItems(t *testing.T, store *SQLiteStore, id string, items ...NotesActionItem) *Notes {
+	t.Helper()
+	generation, err := store.StartMeetingNotes(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StoreMeetingNotes(t.Context(), id, generation, "", &Notes{BottomLine: []string{"a", "b", "c"}, ActionItems: items}); err != nil {
+		t.Fatal(err)
+	}
+	return notesOf(t, store, id)
+}
+
+// TestADateGivenInAnswerHoldsAgainstLaterNotes fails if a notes version
+// replaces, in the item's row or in the notes, the date its owner gave in
+// answer to Ghost Wispr's ask after the meeting.
+func TestADateGivenInAnswerHoldsAgainstLaterNotes(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	m := endedMeetingWith(t, store, "s1", "We plan the offsite.")
+	id, err := store.RecordItem(ctx, m.ID, Item{Kind: ItemAction, Text: "Send the venue shortlist", Owner: "Ines", Due: "2027-01-08"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SettleItemByAnswer(ctx, id, m.Generation, "2027-01-20", meetingClock.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	n := storeActionItems(t, store, m.ID, NotesActionItem{ItemID: id, Text: "Send the venue shortlist", Owner: "Ines", Due: "2027-01-15", Time: "0:00:00"})
+	if row := itemByID(t, store, m.ID, id); row.Due != "2027-01-20" {
+		t.Fatalf("row after a later version = %+v, want the answer's date 2027-01-20", row)
+	}
+	if len(n.ActionItems) != 1 || n.ActionItems[0].Due != "2027-01-20" {
+		t.Fatalf("notes' action items = %+v, want the answer's date 2027-01-20", n.ActionItems)
+	}
+}
+
+// TestANotesVersionWithNoDateKeepsAnItemsDate fails if a notes version that
+// gives an item no date changes the date of its row, settled or not, or
+// the notes show another.
+func TestANotesVersionWithNoDateKeepsAnItemsDate(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	m := endedMeetingWith(t, store, "s1", "We plan the offsite.")
+	settled, err := store.RecordItem(ctx, m.ID, Item{Kind: ItemAction, Text: "Send the venue shortlist", Owner: "Ines"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SettleItem(ctx, settled, "Ines", "2027-01-08", meetingClock.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	open, err := store.RecordItem(ctx, m.ID, Item{Kind: ItemAction, Text: "Book the train tickets", Owner: "Tomas", Due: "2027-01-09"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := storeActionItems(t, store, m.ID,
+		NotesActionItem{ItemID: settled, Text: "Send the venue shortlist", Owner: "Ines", Time: "0:00:00"},
+		NotesActionItem{ItemID: open, Text: "Book the train tickets", Owner: "Tomas", Time: "0:00:00"})
+	want := map[int64]string{settled: "2027-01-08", open: "2027-01-09"}
+	for id, due := range want {
+		if row := itemByID(t, store, m.ID, id); row.Due != due {
+			t.Errorf("row %d after a version with no date = %+v, want its date %s kept", id, row, due)
+		}
+	}
+	for _, a := range n.ActionItems {
+		if a.Due != want[a.ItemID] {
+			t.Errorf("notes' action item %+v, want its date %s", a, want[a.ItemID])
+		}
+	}
+}
+
+// TestStoreMeetingNotesKeepsAnItemsContact fails if notes that name the
+// Theorem contact of an owner outside Theorem do not store it in the item's
+// row, if a later version that names none clears it, or if the notes do
+// not read back the row's contact, such as one the organizer named
+// (AssignItem).
+func TestStoreMeetingNotesKeepsAnItemsContact(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	m := endedMeetingWith(t, store, "s1", "We close the vendor order.")
+	contacts := func() map[int64]string {
+		t.Helper()
+		items, err := store.FollowUpItems(ctx, m.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[int64]string{}
+		for i := range items {
+			got[items[i].ID] = items[i].Contact
+		}
+		return got
+	}
+	n := storeActionItems(t, store, m.ID,
+		NotesActionItem{Text: "Send the signed order form", Owner: "Dana", Contact: "Priya", Time: "0:00:00"},
+		NotesActionItem{Text: "Share the load-test numbers", Owner: "Kofi", Time: "0:00:00"})
+	if len(n.ActionItems) != 2 || n.ActionItems[0].Contact != "Priya" || n.ActionItems[1].Contact != "" {
+		t.Fatalf("notes' action items = %+v, want Priya as the order form's contact and none for the numbers", n.ActionItems)
+	}
+	order, numbers := n.ActionItems[0].ItemID, n.ActionItems[1].ItemID
+	if got := contacts(); got[order] != "Priya" || got[numbers] != "" {
+		t.Fatalf("rows' contacts = %v, want Priya for item %d only", got, order)
+	}
+	if err := store.AssignItem(ctx, numbers, readMeeting(t, store, m.ID).Generation, "", "Omar"); err != nil {
+		t.Fatal(err)
+	}
+	n = storeActionItems(t, store, m.ID,
+		NotesActionItem{ItemID: order, Text: "Send the signed order form", Owner: "Dana", Time: "0:00:00"},
+		NotesActionItem{ItemID: numbers, Text: "Share the load-test numbers", Owner: "Kofi", Time: "0:00:00"})
+	if got := contacts(); got[order] != "Priya" || got[numbers] != "Omar" {
+		t.Fatalf("rows' contacts after a version naming none = %v, want Priya and Omar kept", got)
+	}
+	if len(n.ActionItems) != 2 || n.ActionItems[0].Contact != "Priya" || n.ActionItems[1].Contact != "Omar" {
+		t.Fatalf("notes' action items = %+v, want the rows' contacts Priya and Omar", n.ActionItems)
 	}
 }
 
@@ -550,7 +670,7 @@ func TestMeetingsOwingNoteTargets(t *testing.T) {
 	}
 	m := endedMeetingWith(t, store, "s1", "We met.")
 	slug := "meeting-" + meetingClock.Format("2006-01-02")
-	if err := store.AddNoteTarget(ctx, m.ID, "OPS-12", "Ada", meetingClock); err != nil {
+	if err := store.AddNoteTarget(ctx, m.ID, "OPS-12", "Ada", meetingClock, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := owing(); len(got) != 0 {
@@ -601,7 +721,7 @@ func TestMeetingsOwingNoteTargets(t *testing.T) {
 		t.Fatalf("owing a version after the withdrawal = %v, want none", got)
 	}
 
-	if err := store.AddNoteTarget(ctx, m.ID, "OPS-13", "Ada", meetingClock); err != nil {
+	if err := store.AddNoteTarget(ctx, m.ID, "OPS-13", "Ada", meetingClock, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.RemoveNoteTarget(ctx, m.ID, "OPS-13", "Ada", meetingClock); err != nil {

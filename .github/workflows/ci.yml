@@ -240,7 +240,7 @@ jobs:
 
   # The deploy scripts' tests, in jobs side by side. One after the other they took 29 to 34 of their
   # step's 40 minutes on a GitHub runner (2026-12-05): update_test.sh 10, accept_voice_test.sh 13.5,
-  # and the other seventeen 5.5 together. Each part keeps its scripts in their order.
+  # and the other scripts 5.5 together. Each part keeps its scripts in their order.
   # accept_voice_test.sh runs in four parts (voice_part, its GW_TEST_PART), each a set of its
   # sections, as its voice_parts sets them: most of its cases run at the Pi's pace, about 25 minutes
   # on one 4-CPU runner. ci_deploy_tests_test.sh checks that the parts here run each of its cases
@@ -274,7 +274,7 @@ jobs:
               deploy/pi/claim_tailnet_name_test.sh deploy/pi/accept_slice1_test.sh deploy/pi/wait_for_time_sync_test.sh
               deploy/pi/recording_times_test.sh deploy/bridge/release_images_test.sh deploy/pi/auth_report_test.sh
               deploy/pi/callfault_run_test.sh deploy/pi/branch_run_test.sh deploy/pi/ci_deploy_tests_test.sh
-              deploy/pi/accept_meeting_test.sh
+              deploy/pi/accept_meeting_test.sh deploy/pi/accept_followup_test.sh
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 

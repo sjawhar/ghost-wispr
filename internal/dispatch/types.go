@@ -101,20 +101,31 @@ type Person struct {
 	Email string `json:"email"`
 }
 
-// NewIssue is an issue the Pi creates in Dispatch.
+// NewIssue is an issue the Pi creates in Dispatch. DueDate is its calendar
+// day, YYYY-MM-DD, "" for none.
 type NewIssue struct {
 	Project string `json:"project"`
 	Title   string `json:"title"`
 	Body    string `json:"body"`
 	Parent  string `json:"parent"`
+	DueDate string `json:"due_date"`
 	Actor   string `json:"actor"`
 }
 
-// NewAsk is an ask the Pi opens in Dispatch.
+// NewAsk is an ask the Pi opens in Dispatch. Options are the choices its
+// answer selects from, none for a free-text answer.
 type NewAsk struct {
-	Text    string `json:"text"`
-	AskedOf string `json:"asked_of"`
-	Actor   string `json:"actor"`
+	Text    string      `json:"text"`
+	AskedOf string      `json:"asked_of"`
+	Options []AskOption `json:"options"`
+	Actor   string      `json:"actor"`
+}
+
+// AskOption is one choice of an ask: its label, which an answer selects,
+// and what choosing it does.
+type AskOption struct {
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
 }
 
 // Created is Dispatch's identity for a newly created item. A write may return
@@ -126,7 +137,10 @@ type Created struct {
 }
 
 // Refusal is a non-success Dispatch answer without its body text.
+// Candidates are the open issues a 409 POSSIBLE_DUPLICATE names as likely
+// copies of the issue refused, best first.
 type Refusal struct {
-	Status int
-	Code   string
+	Status     int
+	Code       string
+	Candidates []string
 }

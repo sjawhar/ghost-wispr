@@ -129,6 +129,9 @@ type Orchestrator struct {
 	// runner both call it, and two syncs of a meeting's first version would
 	// each make it a folder.
 	meetings sync.Mutex
+	// meetingZone is the office's time zone, which dates a meeting's folder
+	// and its untitled notes (SetMeetingZone); nil dates them in UTC.
+	meetingZone func() *time.Location
 }
 
 // SetAudioDir sets the audio directory a sync reads a recording from when it
@@ -136,6 +139,20 @@ type Orchestrator struct {
 // the orchestrator syncs.
 func (o *Orchestrator) SetAudioDir(dir string) {
 	o.audioDir = dir
+}
+
+// SetMeetingZone sets the office's time zone (meetings.time_zone) of the
+// settings saved last, in which a meeting's folder and notes are dated.
+// Call it before the orchestrator syncs.
+func (o *Orchestrator) SetMeetingZone(zone func() *time.Location) {
+	o.meetingZone = zone
+}
+
+func (o *Orchestrator) zone() *time.Location {
+	if o.meetingZone == nil {
+		return nil
+	}
+	return o.meetingZone()
 }
 
 // replacementFailed records a failed replacement attempt of sessionID's

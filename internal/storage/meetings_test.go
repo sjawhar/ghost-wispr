@@ -365,8 +365,9 @@ func TestMergeSessionsRefusesSessionsOfTwoMeetings(t *testing.T) {
 // TestRecordItem fails if RecordItem does not find its row by id, then by
 // kind and text alike up to case, spacing and end punctuation, before it
 // adds one; stamps a row with a generation other than the meeting's; lets
-// a new version change a settled or filed row's owner or date; or takes an
-// item C1 does not allow.
+// a new version change a settled or filed row's owner or time, or keeps
+// the row's date from a new version that gives another; or takes an item
+// C1 does not allow.
 func TestRecordItem(t *testing.T) {
 	runParallel(t)
 	store := newTestSQLiteStore(t)
@@ -416,12 +417,13 @@ func TestRecordItem(t *testing.T) {
 	if _, err := store.DB().Exec(`UPDATE meetings SET generation = generation + 1 WHERE id = ?`, m.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.RecordItem(ctx, m.ID, Item{ID: id, Kind: ItemAction, Text: "Plan for the load-test report", Owner: "Jason", Due: "Friday"}); err != nil {
+	later := said.Add(30 * time.Minute)
+	if _, err := store.RecordItem(ctx, m.ID, Item{ID: id, Kind: ItemAction, Text: "Plan for the load-test report", Owner: "Jason", Due: "2026-11-27", SaidAt: &later}); err != nil {
 		t.Fatal(err)
 	}
 	settled := itemByID(t, store, m.ID, id)
-	if settled.Text != "Plan for the load-test report" || settled.Owner != "Aditya" || settled.Due != "2026-11-20" || settled.SettledAt == nil {
-		t.Fatalf("settled item after a new version = %+v, want only its text changed", settled)
+	if settled.Text != "Plan for the load-test report" || settled.Owner != "Aditya" || settled.Due != "2026-11-27" || settled.SettledAt == nil || settled.SaidAt == nil || !settled.SaidAt.Equal(said) {
+		t.Fatalf("settled item after a new version = %+v, want its text and date changed, its owner, time and settlement kept", settled)
 	}
 	if want := readMeeting(t, store, m.ID).Generation; settled.Generation != want {
 		t.Fatalf("item generation = %d, want the meeting's %d", settled.Generation, want)
@@ -552,20 +554,20 @@ func TestNoteTargets(t *testing.T) {
 	ctx := t.Context()
 	m := openTestMeeting(t, store, meetingClock)
 	asked := meetingClock.Add(70 * time.Minute)
-	if err := store.AddNoteTarget(ctx, m.ID, "linux-2718", "Jason", asked); err != nil {
+	if err := store.AddNoteTarget(ctx, m.ID, "linux-2718", "Jason", asked, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.AddNoteTarget(ctx, m.ID, "LINUX-2718", "Sami", asked.Add(time.Minute)); err != nil {
+	if err := store.AddNoteTarget(ctx, m.ID, "LINUX-2718", "Sami", asked.Add(time.Minute), nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.AddNoteTarget(ctx, m.ID, "INFRA-3416", "", asked); err != nil {
+	if err := store.AddNoteTarget(ctx, m.ID, "INFRA-3416", "", asked, nil); err != nil {
 		t.Fatal(err)
 	}
 	second := openTestMeetingAfterClose(t, store, m.ID)
-	if err := store.AddNoteTarget(ctx, second.ID, "LINUX-2718", "Aditya", asked); err != nil {
+	if err := store.AddNoteTarget(ctx, second.ID, "LINUX-2718", "Aditya", asked, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.AddNoteTarget(ctx, m.ID, "LINUX 2718", "Jason", asked); err == nil {
+	if err := store.AddNoteTarget(ctx, m.ID, "LINUX 2718", "Jason", asked, nil); err == nil {
 		t.Fatal("AddNoteTarget took a key that is no issue key")
 	}
 
@@ -612,14 +614,14 @@ func TestNoteTargetsOfTwoMeetingsOnOneDay(t *testing.T) {
 	store := newTestSQLiteStore(t)
 	ctx := t.Context()
 	first := openTestMeeting(t, store, meetingClock.Add(-12*time.Hour))
-	if err := store.AddNoteTarget(ctx, first.ID, "LINUX-2718", "Jason", meetingClock); err != nil {
+	if err := store.AddNoteTarget(ctx, first.ID, "LINUX-2718", "Jason", meetingClock, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.CloseMeeting(ctx, first.ID, meetingClock.Add(-11*time.Hour), MeetingEndWrapup); err != nil {
 		t.Fatal(err)
 	}
 	second := openTestMeeting(t, store, meetingClock)
-	if err := store.AddNoteTarget(ctx, second.ID, "LINUX-2718", "Jason", meetingClock); err != nil {
+	if err := store.AddNoteTarget(ctx, second.ID, "LINUX-2718", "Jason", meetingClock, nil); err != nil {
 		t.Fatal(err)
 	}
 	targets, err := store.NoteTargets(ctx, second.ID)
@@ -639,7 +641,7 @@ func TestRemoveNoteTarget(t *testing.T) {
 	store := newTestSQLiteStore(t)
 	ctx := t.Context()
 	m := openTestMeeting(t, store, meetingClock)
-	if err := store.AddNoteTarget(ctx, m.ID, "LINUX-2718", "Jason", meetingClock); err != nil {
+	if err := store.AddNoteTarget(ctx, m.ID, "LINUX-2718", "Jason", meetingClock, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.RemoveNoteTarget(ctx, m.ID, "linux-2718", "Sami", meetingClock.Add(time.Minute)); err != nil {
@@ -681,7 +683,7 @@ func TestNoteTargetAskedAgainAfterItsWithdrawal(t *testing.T) {
 	}
 	slug := "meeting-" + meetingClock.Format("2006-01-02")
 	for _, key := range []string{"OPS-12", "OPS-13"} {
-		if err := store.AddNoteTarget(ctx, m.ID, key, "Ada", meetingClock); err != nil {
+		if err := store.AddNoteTarget(ctx, m.ID, key, "Ada", meetingClock, nil); err != nil {
 			t.Fatal(err)
 		}
 		if err := store.MarkNoteWritten(ctx, m.ID, key, slug, version); err != nil {
@@ -696,7 +698,7 @@ func TestNoteTargetAskedAgainAfterItsWithdrawal(t *testing.T) {
 	}
 	again := meetingClock.Add(time.Hour)
 	for _, key := range []string{"OPS-12", "OPS-13"} {
-		if err := store.AddNoteTarget(ctx, m.ID, key, "Cleo", again); err != nil {
+		if err := store.AddNoteTarget(ctx, m.ID, key, "Cleo", again, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -718,7 +720,7 @@ func TestNoteTargetAskedAgainAfterItsWithdrawal(t *testing.T) {
 	if err != nil || len(owing) != 1 || owing[0].ID != m.ID {
 		t.Fatalf("MeetingsOwingNoteTargets = %+v, %v; want %s, for OPS-12's notes", owing, err, m.ID)
 	}
-	if err := store.AddNoteTarget(ctx, m.ID, "OPS-13", "Dev", again.Add(time.Hour)); err != nil {
+	if err := store.AddNoteTarget(ctx, m.ID, "OPS-13", "Dev", again.Add(time.Hour), nil); err != nil {
 		t.Fatal(err)
 	}
 	if targets, err := store.NoteTargets(ctx, m.ID); err != nil || targets[1].Requester != "Cleo" {

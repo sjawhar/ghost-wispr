@@ -99,11 +99,12 @@ type notesAnswer struct {
 	BottomLine  []string                `json:"bottom_line"`
 	Decisions   []storage.NotesDecision `json:"decisions"`
 	ActionItems []struct {
-		ItemID int64  `json:"item_id"`
-		Text   string `json:"text"`
-		Owner  string `json:"owner"`
-		Due    string `json:"due"`
-		Time   string `json:"time"`
+		ItemID  int64  `json:"item_id"`
+		Text    string `json:"text"`
+		Owner   string `json:"owner"`
+		Contact string `json:"contact"`
+		Due     string `json:"due"`
+		Time    string `json:"time"`
 	} `json:"action_items"`
 	OpenQuestions []storage.NotesQuestion `json:"open_questions"`
 	Topics        []storage.NotesTopic    `json:"topics"`
@@ -118,7 +119,7 @@ func (a *notesAnswer) notes() storage.Notes {
 		OpenQuestions: a.OpenQuestions, Topics: a.Topics, Issues: a.Issues,
 	}
 	for _, item := range a.ActionItems {
-		n.ActionItems = append(n.ActionItems, storage.NotesActionItem{ItemID: item.ItemID, Text: item.Text, Owner: item.Owner, Due: item.Due, Time: item.Time})
+		n.ActionItems = append(n.ActionItems, storage.NotesActionItem{ItemID: item.ItemID, Text: item.Text, Owner: item.Owner, Contact: item.Contact, Due: item.Due, Time: item.Time})
 	}
 	return n
 }
@@ -143,7 +144,7 @@ func BuildNotesMessages(text *storage.MeetingText) []llm.Message {
 		"  \"set aside\": the room dropped it or put it off;",
 		"  \"open\": raised, with no decision yet.",
 		"  Never give a decision a stronger status than the transcript shows.",
-		"- action_items: each piece of work someone is to do. text names the deliverable. owner is the one person who is to do it, \"\" when nobody took it. due is the date or time said for it, \"\" when none was said; write a date the meeting makes clear (\"tomorrow\", \"Friday\") as YYYY-MM-DD from the meeting's date. item_id is the id of the known item it is, from the list of the meeting's items, else 0.",
+		"- action_items: each piece of work someone is to do. text names the deliverable. owner is the one person who is to do it, \"\" when nobody took it. contact: when the owner is outside Theorem (a customer, vendor or partner), the person at Theorem the meeting names as dealing with them, \"\" when the owner is at Theorem or the meeting names nobody. due is the date or time said for it, \"\" when none was said; write a date the meeting makes clear (\"tomorrow\", \"Friday\") as YYYY-MM-DD from the meeting's date. item_id is the id of the known item it is, from the list of the meeting's items, else 0.",
 		"- open_questions: each question the meeting left open, with owner the person who is to find out, \"\" when nobody is.",
 		"- topics: one section for each topic the meeting covered, a title and a short body in plain sentences.",
 		"- issues: each Dispatch issue key the meeting named, such as LINUX-2718, in capitals.",
@@ -238,6 +239,7 @@ func NotesSchema() map[string]any {
 			"item_id": map[string]any{"type": "integer", "description": "The id of the known item it is, else 0."},
 			"text":    str("The deliverable."),
 			"owner":   str("The one person who is to do it; empty when nobody took it."),
+			"contact": str("When the owner is outside Theorem, the person at Theorem the meeting names as dealing with them; else empty."),
 			"due":     str("The date said for it; empty when none was."),
 			"time":    timeField,
 		})),

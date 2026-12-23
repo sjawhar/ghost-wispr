@@ -1615,6 +1615,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			}
 			orchestrator := gdrive.NewOrchestrator(syncer, store, appLogger)
 			orchestrator.SetAudioDir(cfg.AudioDir)
+			orchestrator.SetMeetingZone(officeZone(cfgStore))
 			return orchestrator, nil
 		},
 		func(syncer sessionSyncer) {
@@ -1657,6 +1658,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			deletionDrive = syncer
 			orchestrator := gdrive.NewOrchestrator(syncer, store, appLogger)
 			orchestrator.SetAudioDir(cfg.AudioDir)
+			orchestrator.SetMeetingZone(officeZone(cfgStore))
 			drive.Set(orchestrator)
 			manager.SetSyncer(orchestrator)
 		}
@@ -1962,10 +1964,12 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 	// while the voice is on.
 	var conc *lazyConcierge
 	var voiceEnvoy *envoyLifetime
-	// The meeting runner writes the notes on issues with the voice's
-	// Dispatch client, whose writes name the unit's Envoy session; nil
-	// without one.
+	// The meeting runner writes the notes on issues, and the follow-up of
+	// meetings' action items writes its issues, comments and asks, with the
+	// voice's Dispatch client, whose writes name the unit's Envoy session;
+	// nil without one.
 	var meetingDocuments session.DocumentWriter
+	var followUpWriter session.FollowUpDispatch
 	if output != nil {
 		var voices voiceSource
 		voices.apply(ctx, &cfg)
@@ -2044,9 +2048,10 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			capture:  func() string { return capture.captureState(micStatus) },
 			hardware: hardware,
 			engine:   voices.Engine,
-		}, agents, voiceFunctionOptions{projectKeys: dispatchProjects.Get})
+		}, agents, voiceFunctionOptions{projectKeys: dispatchProjects.Get, zone: officeZone(cfgStore)})
 		if issues != nil {
 			meetingDocuments = issues
+			followUpWriter = issues
 		}
 		if err := startVoice(withConciergeHooks(&voiceDeps{
 			output:      output,
@@ -2129,7 +2134,10 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		go collectGarbage(ctx, manager, cfgStore, deletionNoticeGCStore{SQLiteStore: store, hub: hub, onDeleted: sessionsForgotten}, drive, gcHealthState, warningRegistry, appLogger, gcEvery)
 	}
 	go eraseMeetingVoices(ctx, manager, store, appLogger, meetingVoiceEraseEvery, time.Now)
-	go runMeetings(ctx, manager, store, newMeetingRunner(store, summaries, meetingDocuments, envoyEvents, drive, appLogger), meetingPassEvery, appLogger)
+	meetingRunner := newMeetingRunner(store, summaries, meetingDocuments, envoyEvents, drive, appLogger)
+	meetingRunner.Zone = officeZone(cfgStore)
+	go runMeetings(ctx, manager, store, meetingRunner, meetingPassEvery, appLogger)
+	go runPasses(ctx, manager, session.FollowUpEvery, newMeetingFollowUp(store, followUpWriter, summaries, cfgStore, cfg.PublicURL, appLogger).Pass)
 
 	// Create health checker with actual component references. With no Deepgram
 	// API key it gets no Deepgram client source, so readiness never excuses

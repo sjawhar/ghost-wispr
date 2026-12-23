@@ -52,13 +52,17 @@ func TestCheckRefusesNotesOutOfShape(t *testing.T) {
 		"six bottom line statements": func(n *storage.Notes) {
 			n.BottomLine = append(n.BottomLine, "d", "e", "f")
 		},
-		"an unknown status":         func(n *storage.Notes) { n.Decisions[0].Status = "agreed on Friday" },
-		"no time":                   func(n *storage.Notes) { n.ActionItems[0].Time = "" },
-		"a time in another form":    func(n *storage.Notes) { n.OpenQuestions[0].Time = "Friday at 23:15" },
-		"an attendee with no how":   func(n *storage.Notes) { n.Attendees[0].HowNamed = "" },
-		"a topic with no body":      func(n *storage.Notes) { n.Topics[0].Body = " " },
-		"an item with no text":      func(n *storage.Notes) { n.ActionItems[0].Text = "" },
-		"a quote in an owner field": func(n *storage.Notes) { n.ActionItems[0].Owner = `"Aditya"` },
+		"an unknown status":          func(n *storage.Notes) { n.Decisions[0].Status = "agreed on Friday" },
+		"no time":                    func(n *storage.Notes) { n.ActionItems[0].Time = "" },
+		"a time in another form":     func(n *storage.Notes) { n.OpenQuestions[0].Time = "Friday at 23:15" },
+		"an attendee with no how":    func(n *storage.Notes) { n.Attendees[0].HowNamed = "" },
+		"a topic with no body":       func(n *storage.Notes) { n.Topics[0].Body = " " },
+		"an item with no text":       func(n *storage.Notes) { n.ActionItems[0].Text = "" },
+		"a quote in an owner field":  func(n *storage.Notes) { n.ActionItems[0].Owner = `"Aditya"` },
+		"a quote in a contact field": func(n *storage.Notes) { n.ActionItems[0].Contact = `"Aditya"` },
+		"a transcript run in a contact field": func(n *storage.Notes) {
+			n.ActionItems[0].Contact = "We should try the canary rollout plan on billing and see whether it holds"
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			n := goodNotes()
@@ -101,15 +105,28 @@ func TestCheckRefusesATitleThatQuotes(t *testing.T) {
 	}
 }
 
+// officeEvening is the office's time zone and a meeting's start at 21:00
+// there on 2026-12-20, which is 2026-12-21 in UTC.
+func officeEvening(t *testing.T) (*time.Location, time.Time) {
+	t.Helper()
+	office, err := time.LoadLocation("America/Los_Angeles")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return office, time.Date(2026, 12, 20, 21, 0, 0, 0, office).UTC()
+}
+
 // TestMarkdown fails if the notes a person reads lose a section, put them
 // out of R8's order, or do not show a status, an owner, a date, a time or
-// a filed key; or if notes not made yet read as notes.
+// a filed key; if notes not made yet read as notes; or if an untitled
+// meeting at 21:00 in the office is titled with the next UTC day.
 func TestMarkdown(t *testing.T) {
+	office, evening := officeEvening(t)
 	end := time.Date(2026, 11, 20, 0, 20, 0, 0, time.UTC)
 	m := &storage.Meeting{Title: "billing planning", StartAt: time.Date(2026, 11, 19, 23, 10, 0, 0, time.UTC), EndAt: &end}
 	n := goodNotes()
 	n.ActionItems = append(n.ActionItems, storage.NotesActionItem{Text: "Ask for a second pager name", Time: "0:30:00", FiledKey: "LINUX-2720"})
-	got := Markdown(m, n)
+	got := Markdown(m, n, office)
 	order := []string{
 		"# billing planning", "2026-11-19 23:10 to 00:20 UTC. Issues: LINUX-2718.",
 		"## Attendees", "- Aditya (named in the meeting)",
@@ -128,41 +145,85 @@ func TestMarkdown(t *testing.T) {
 		}
 		at += i + len(want)
 	}
-	empty := Markdown(&storage.Meeting{StartAt: m.StartAt}, nil)
+	empty := Markdown(&storage.Meeting{StartAt: m.StartAt}, nil, office)
 	if !strings.HasPrefix(empty, "# Meeting of 2026-11-19\n") || strings.Contains(empty, "## ") || !strings.Contains(empty, "not made yet") {
 		t.Fatalf("Markdown with no notes:\n%s", empty)
+	}
+	if late := Markdown(&storage.Meeting{StartAt: evening}, nil, office); !strings.HasPrefix(late, "# Meeting of 2026-12-20\n") {
+		t.Fatalf("Markdown of an untitled meeting at 21:00 in the office:\n%s", late)
+	}
+}
+
+// TestMarkdownShowsAnOutsideOwnersContact fails if an action item's line
+// does not name, with its owner outside Theorem, the Theorem person who
+// deals with them; if it calls an item nobody took an outside owner's; or
+// if an item with no contact names one.
+func TestMarkdownShowsAnOutsideOwnersContact(t *testing.T) {
+	m := &storage.Meeting{Title: "vendor order", StartAt: time.Date(2027, 1, 4, 15, 0, 0, 0, time.UTC)}
+	n := goodNotes()
+	n.ActionItems = append(n.ActionItems,
+		storage.NotesActionItem{Text: "Send the signed order form", Owner: "Dana", Contact: "Priya", Due: "2027-01-08", Time: "0:12:00"},
+		storage.NotesActionItem{Text: "Confirm the delivery window", Contact: "Omar", Time: "0:14:00"})
+	got := Markdown(m, n, time.UTC)
+	ownerOf := func(text string) string {
+		t.Helper()
+		for line := range strings.SplitSeq(got, "\n") {
+			if owner, _, ok := strings.Cut(line, ": "+text); ok {
+				return owner
+			}
+		}
+		t.Fatalf("Markdown has no line for %q:\n%s", text, got)
+		return ""
+	}
+	if owner := ownerOf("Send the signed order form"); !strings.Contains(owner, "Dana") || !strings.Contains(owner, "Priya") || !strings.Contains(owner, "outside Theorem") {
+		t.Errorf("the outside promise's owner reads %q, want Dana, outside Theorem, with contact Priya", owner)
+	}
+	if owner := ownerOf("Confirm the delivery window"); !strings.Contains(owner, "No owner yet") || !strings.Contains(owner, "Omar") || strings.Contains(owner, "outside Theorem") {
+		t.Errorf("the item nobody took reads %q, want no owner yet, with contact Omar and no outside owner", owner)
+	}
+	if owner := ownerOf("Plan for the load-test report"); owner != "- Aditya" {
+		t.Errorf("the item with no contact reads %q, want its owner alone", owner)
 	}
 }
 
 // TestDocument fails if the document on an issue is not the notes as
 // Markdown writes them followed by the attribution naming its requester
-// and the meeting's date, or names nobody when no name was heard.
+// and the meeting's day in the office, or names nobody when no name was
+// heard.
 func TestDocument(t *testing.T) {
+	office, evening := officeEvening(t)
 	m := &storage.Meeting{Title: "billing planning", StartAt: time.Date(2026, 11, 19, 23, 10, 0, 0, time.UTC)}
 	n := goodNotes()
-	got := Document(m, n, "Jason")
-	notes := strings.TrimRight(Markdown(m, n), "\n")
+	got := Document(m, n, "Jason", office)
+	notes := strings.TrimRight(Markdown(m, n, office), "\n")
 	if !strings.HasPrefix(got, notes+"\n\n") || !strings.HasSuffix(strings.TrimSpace(got), "at the request of Jason, in the meeting of 2026-11-19") {
 		t.Fatalf("Document:\n%s", got)
 	}
-	if anonymous := Document(m, n, ""); !strings.Contains(anonymous, "at the request of a person in the meeting,") {
+	if anonymous := Document(m, n, "", office); !strings.Contains(anonymous, "at the request of a person in the meeting,") {
 		t.Fatalf("Document with no requester:\n%s", anonymous)
+	}
+	if late := Document(&storage.Meeting{StartAt: evening}, n, "Jason", office); !strings.HasSuffix(strings.TrimSpace(late), "in the meeting of 2026-12-20") {
+		t.Fatalf("Document of a meeting at 21:00 in the office:\n%s", late)
 	}
 }
 
 // TestWithdrawal fails if the last version of a withdrawn notes document
 // holds anything of the notes, or does not name who withdrew them and the
-// meeting's date, or names nobody when no name was heard.
+// meeting's day in the office, or names nobody when no name was heard.
 func TestWithdrawal(t *testing.T) {
+	office, evening := officeEvening(t)
 	m := &storage.Meeting{Title: "billing planning", StartAt: time.Date(2026, 11, 19, 23, 10, 0, 0, time.UTC)}
-	got := Withdrawal(m, "Ben")
+	got := Withdrawal(m, "Ben", office)
 	if got != "These notes were withdrawn at the request of Ben, in the meeting of 2026-11-19.\n" {
 		t.Fatalf("Withdrawal = %q", got)
 	}
 	if strings.Contains(got, m.Title) {
 		t.Fatalf("Withdrawal names the meeting's title: %q", got)
 	}
-	if anonymous := Withdrawal(m, ""); !strings.Contains(anonymous, "at the request of a person in the meeting,") {
+	if anonymous := Withdrawal(m, "", office); !strings.Contains(anonymous, "at the request of a person in the meeting,") {
 		t.Fatalf("Withdrawal with no name = %q", anonymous)
+	}
+	if late := Withdrawal(&storage.Meeting{StartAt: evening}, "Ben", office); late != "These notes were withdrawn at the request of Ben, in the meeting of 2026-12-20.\n" {
+		t.Fatalf("Withdrawal of a meeting at 21:00 in the office = %q", late)
 	}
 }

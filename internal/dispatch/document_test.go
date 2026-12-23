@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net/http"
 	"testing"
-	"time"
 )
 
 // TestPutDocumentUploadsUnderTheSlug fails if PutDocument does not post the
@@ -64,14 +63,14 @@ func TestPutDocumentRefusals(t *testing.T) {
 	}
 }
 
-// TestAttribution fails if the attribution line changes its words or does
-// not name a requester when no name was heard.
+// TestAttribution fails if the attribution line changes its words, does not
+// name a requester when no name was heard, or does not end with the
+// meeting's day.
 func TestAttribution(t *testing.T) {
-	at := time.Date(2026, 11, 19, 23, 10, 0, 0, time.UTC)
-	if got := Attribution("Jason", at); got != "written by Ghost Wispr at the request of Jason, in the meeting of 2026-11-19" {
+	if got := Attribution("Jason", "2026-11-19"); got != "written by Ghost Wispr at the request of Jason, in the meeting of 2026-11-19" {
 		t.Errorf("Attribution(Jason) = %q", got)
 	}
-	if got := Attribution("", at); got != "written by Ghost Wispr at the request of a person in the meeting, in the meeting of 2026-11-19" {
+	if got := Attribution("", "2026-11-19"); got != "written by Ghost Wispr at the request of a person in the meeting, in the meeting of 2026-11-19" {
 		t.Errorf("Attribution(\"\") = %q", got)
 	}
 }

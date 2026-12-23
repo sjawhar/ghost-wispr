@@ -629,3 +629,45 @@ func TestADeletionsMeetingVersionLeavesNoRevisionOfTheEarlierNotes(t *testing.T)
 		t.Errorf("notes.md after the emptied version has %d revisions and holds:\n%s\nwant one revision, saying the notes were emptied, with none of their words", notes[0].RevisionCount, content)
 	}
 }
+
+// TestTheFolderOfAMeetingLateInTheOfficesEveningIsNamedByItsDayThere fails
+// if the folder of a meeting that started at 21:00 in the office, the next
+// day in UTC, is named by its UTC day, or if a later version with a new
+// title moves its day.
+func TestTheFolderOfAMeetingLateInTheOfficesEveningIsNamedByItsDayThere(t *testing.T) {
+	office, err := time.LoadLocation("America/Los_Angeles")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := openStore(t)
+	start := time.Date(2026, 12, 20, 21, 0, 0, 0, office).UTC()
+	if err := store.CreateSession("20261221050100", start.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AppendSegment("20261221050100", transcribe.Segment{Text: "We met.", EndTime: 2, Timestamp: start.Add(time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EndSession("20261221050100", start.Add(2*time.Minute), "", ""); err != nil {
+		t.Fatal(err)
+	}
+	m, err := store.CreateMeetingOver(t.Context(), start, start.Add(30*time.Minute))
+	if err != nil {
+		t.Fatalf("CreateMeetingOver: %v", err)
+	}
+	newNotesVersion(t, store, m.ID, "Late review", "The review moves to Monday.")
+	wire, syncer := newWireDrive(t)
+	o := NewOrchestrator(syncer, store)
+	o.SetMeetingZone(func() *time.Location { return office })
+
+	syncMeetings(t, o)
+	folder := readMeeting(t, store, m.ID).GDriveFolderID
+	if made := wire.find(folder); made == nil || made.Name != "2026-12-20-meeting-late-review" {
+		t.Fatalf("the folder of a meeting at 21:00 in the office = %+v, want 2026-12-20-meeting-late-review", made)
+	}
+
+	newNotesVersion(t, store, m.ID, "Late review, moved", "The review moves to Tuesday.")
+	syncMeetings(t, o)
+	if got := wire.find(folder).Name; got != "2026-12-20-meeting-late-review-moved" {
+		t.Errorf("after a new title the folder is named %q, want 2026-12-20-meeting-late-review-moved", got)
+	}
+}

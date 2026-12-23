@@ -29,7 +29,7 @@ type Meetings interface {
 	MarkFiled(ctx context.Context, itemID int64, key string) error
 	UnmarkFiled(ctx context.Context, itemID int64, key string) error
 	CloseMeeting(ctx context.Context, meetingID string, at time.Time, reason string) error
-	AddNoteTarget(ctx context.Context, meetingID, key, requester string, at time.Time) error
+	AddNoteTarget(ctx context.Context, meetingID, key, requester string, at time.Time, zone *time.Location) error
 	NoteTargets(ctx context.Context, meetingID string) ([]storage.NoteTarget, error)
 	RemoveNoteTarget(ctx context.Context, meetingID, key, requester string, at time.Time) error
 	SourceSessionIDs(mergedID string) ([]string, error)

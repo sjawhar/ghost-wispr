@@ -60,13 +60,14 @@ func (o *Orchestrator) syncMeeting(ctx context.Context, m *storage.Meeting) erro
 		// words, and a folder made now would only say so.
 		return o.markMeetingSynced(ctx, m, "")
 	}
+	zone := o.zone()
 	file := SyncFile{
 		Name:        meetingNotesFile,
 		MimeType:    "application/vnd.google-apps.document",
-		Content:     []byte(meetingnotes.Markdown(m, notes)),
+		Content:     []byte(meetingnotes.Markdown(m, notes, zone)),
 		ContentType: "text/plain",
 	}
-	folderName := m.StartAt.UTC().Format("2006-01-02") + "-meeting-" + slugify(m.Title)
+	folderName := storage.MeetingDay(m.StartAt, zone) + "-meeting-" + slugify(m.Title)
 	folderID, err := o.uploadMeeting(ctx, m, &file, folderName)
 	if err != nil {
 		return o.meetingSyncFailed(ctx, m, err)

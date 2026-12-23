@@ -3211,3 +3211,21 @@ row and for the run.
   the index is clean. What shows it is the delete's rebuild of the index and its Go tests
   (`internal/storage/search_index_erase_test.go`), which read the database, its log and the
   backup for a one-word secret.
+
+## Accept the follow-up of a meeting's action items
+
+`deploy/pi/accept-followup.sh` runs check c-decisions: what Ghost Wispr files, asks and comments
+in Dispatch after a meeting whose items nobody filed (README "Meeting voice"). It needs a branch
+build with the voice on, the loopback microphone and the follow-up's issue for meetings that name
+none (`--env GHOST_WISPR_MEETINGS_FOLLOW_UP_ISSUE=INFRA-9530`), a recorded invented meeting on the
+Pi, four Dispatch people, and people to answer two asks in Dispatch during the run: the absent
+owner's and the outside promise's Theorem contact's. `--help` gives the steps, the script the
+recording must hold, and each round. The positive run (both answer "Yes, it's mine" with a date)
+and the `--control` run (both answer "Not mine") each need their own meeting. The driver dates
+the meeting by its day in the unit's `meetings.time_zone`, as the unit's texts do.
+
+```bash
+deploy/pi/accept-followup.sh --self-test
+deploy/pi/accept-followup.sh --issue SANDBOX-1 --tracked KEY --owner EMAIL --absent EMAIL \
+  --contact EMAIL --organizer EMAIL --outside NAME --second SECOND.wav --new-date YYYY-MM-DD MEETING.wav
+```

@@ -404,6 +404,7 @@ var meetingNotesSchema = map[string]any{
 			"item_id":   map[string]any{"type": "integer", "description": "Its row in items"},
 			"text":      map[string]any{"type": "string"},
 			"owner":     map[string]any{"type": "string", "description": "The row's"},
+			"contact":   map[string]any{"type": "string", "description": "The row's: the Theorem person who deals with an owner outside Theorem; empty when none was named"},
 			"due":       map[string]any{"type": "string", "description": "The row's"},
 			"time":      map[string]any{"type": "string"},
 			"settled":   map[string]any{"type": "boolean", "description": "Whether its owner said yes and it has a date"},

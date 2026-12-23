@@ -568,7 +568,9 @@ func (s *SQLiteStore) AddMeetingIssue(ctx context.Context, meetingID, key, sourc
 // the row of the same kind whose text is it.Text up to case, spacing and
 // the punctuation at its ends, else a new one. A row it changes takes
 // it.Text, and the status, owner, date and time it gives; a settled or filed
-// row takes only the text, since its owner settled the rest.
+// row takes only the text and the date, since its owner settled the rest.
+// A row keeps a date its owner gave, or an owner the organizer gave, in
+// answer to an ask after the meeting (due_from_answer, assigned_from_answer).
 //
 //nolint:gocritic // Item is the C1 contract's value parameter.
 func (s *SQLiteStore) RecordItem(ctx context.Context, meetingID string, it Item) (int64, error) {
@@ -641,8 +643,8 @@ func recordItem(ctx context.Context, tx *sql.Tx, meetingID string, it *Item, who
 	if _, err := tx.ExecContext(ctx, `UPDATE meeting_items
 		SET text = ?, generation = ?,
 		    status = CASE WHEN settled_at = '' AND filed_key = '' AND ? != '' THEN ? ELSE status END,
-		    owner = CASE WHEN settled_at = '' AND filed_key = '' AND (? OR ? != '') THEN ? ELSE owner END,
-		    due = CASE WHEN settled_at = '' AND filed_key = '' AND (? OR ? != '') THEN ? ELSE due END,
+		    owner = CASE WHEN settled_at = '' AND filed_key = '' AND assigned_from_answer = 0 AND (? OR ? != '') THEN ? ELSE owner END,
+		    due = CASE WHEN due_from_answer = 0 AND ((settled_at = '' AND filed_key = '' AND ?) OR ? != '') THEN ? ELSE due END,
 		    said_at = CASE WHEN settled_at = '' AND filed_key = '' AND ? != '' THEN ? ELSE said_at END
 		WHERE id = ?`,
 		it.Text, generation, it.Status, it.Status,
@@ -763,13 +765,14 @@ func (s *SQLiteStore) SettleItem(ctx context.Context, itemID int64, owner, due s
 	return oneRow(res, fmt.Sprintf("settle item %d", itemID))
 }
 
-// MarkFiled records issue key as the one filed for item itemID.
+// MarkFiled records issue key as the one filed for item itemID, which ends
+// any claim to file it (ClaimFiling).
 func (s *SQLiteStore) MarkFiled(ctx context.Context, itemID int64, key string) error {
 	key, err := issueKey(key)
 	if err != nil {
 		return fmt.Errorf("mark item %d filed: %w", itemID, err)
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE meeting_items SET filed_key = ? WHERE id = ?`, key, itemID)
+	res, err := s.db.ExecContext(ctx, `UPDATE meeting_items SET filed_key = ?, filing_claim = '', filing_claimed_at = '' WHERE id = ?`, key, itemID)
 	if err != nil {
 		return fmt.Errorf("mark item %d filed: %w", itemID, err)
 	}
@@ -778,13 +781,14 @@ func (s *SQLiteStore) MarkFiled(ctx context.Context, itemID int64, key string) e
 
 // AddNoteTarget records that requester ("" when no name was heard) asked at
 // at for meeting meetingID's notes on issue key. Its document is
-// meeting-YYYY-MM-DD, by the meeting's start, with -2, -3 … after it when an
-// earlier meeting of that day already has that document on the issue. An
-// issue already asked for keeps its first request. One whose notes were
+// meeting-YYYY-MM-DD, by the meeting's day in zone, the office's time zone
+// (MeetingDay), with -2, -3 … after it when an earlier meeting of that day
+// already has that document on the issue. An issue already asked for keeps
+// its first request, and its document's name. One whose notes were
 // withdrawn (RemoveNoteTarget) takes this request and holds the notes
 // again; when its last version said they were withdrawn, it is owed the
 // current notes at once.
-func (s *SQLiteStore) AddNoteTarget(ctx context.Context, meetingID, key, requester string, at time.Time) error {
+func (s *SQLiteStore) AddNoteTarget(ctx context.Context, meetingID, key, requester string, at time.Time, zone *time.Location) error {
 	key, err := issueKey(key)
 	if err != nil {
 		return fmt.Errorf("put the notes of meeting %s on an issue: %w", meetingID, err)
@@ -801,7 +805,11 @@ func (s *SQLiteStore) AddNoteTarget(ctx context.Context, meetingID, key, request
 		}
 		return fmt.Errorf("read the start of meeting %s: %w", meetingID, err)
 	}
-	base := "meeting-" + startAt[:len("2006-01-02")]
+	start, err := time.Parse(meetingTime, startAt)
+	if err != nil {
+		return fmt.Errorf("read the start of meeting %s: %w", meetingID, err)
+	}
+	base := "meeting-" + MeetingDay(start, zone)
 	slug := base
 	for n := 2; ; n++ {
 		var taken int

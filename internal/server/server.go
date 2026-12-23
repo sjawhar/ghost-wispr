@@ -343,7 +343,7 @@ func HandlerWithLogger(staticFS fs.FS, hub *Hub, store SessionStore, controls *C
 	registerSessionDeleteRoute(routes, store, controls, hub, configuredAudioDir(cs))
 	registerVoiceTasksRoute(routes, store)
 	registerVoiceRecordRoute(routes, store)
-	registerMeetingRoutes(routes, store)
+	registerMeetingRoutes(routes, store, cs)
 	registerJoinedAgentsRoutes(routes, controls)
 
 	fileServer := http.FileServer(http.FS(staticFS))

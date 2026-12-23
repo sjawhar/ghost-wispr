@@ -571,8 +571,11 @@ func unitDispatch(cfg *config.Config, logger *slog.Logger) *dispatch.Client {
 	return client
 }
 
+// voiceFunctionOptions are the unit's settings the functions read: the
+// Dispatch project keys, and the office's time zone (officeZone).
 type voiceFunctionOptions struct {
 	projectKeys func() []string
+	zone        func() *time.Location
 }
 
 // voiceFunctions builds the loop's functions over the unit's dependencies.
@@ -580,7 +583,7 @@ type voiceFunctionOptions struct {
 func voiceFunctions(records *dispatch.Client, store tools.Store, meetings tools.Meetings, state tools.StateReader, agents *unitAgents, options ...voiceFunctionOptions) *tools.Set {
 	c := &tools.Config{Store: store, Meetings: meetings, State: state}
 	if len(options) != 0 {
-		c.ProjectKeys = options[0].projectKeys
+		c.ProjectKeys, c.Zone = options[0].projectKeys, options[0].zone
 	}
 	if agents != nil {
 		c.Agents = agents

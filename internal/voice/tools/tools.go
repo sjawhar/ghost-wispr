@@ -85,6 +85,17 @@ type Config struct {
 	GitHub      GitHub
 	Clock       func() time.Time
 	Logf        func(format string, args ...any)
+	// Zone is the office's time zone (meetings.time_zone), which dates the
+	// meeting a write's text names and its notes' document; nil dates it in
+	// UTC.
+	Zone func() *time.Location
+}
+
+func (s *Set) zone() *time.Location {
+	if s.actConfig == nil || s.actConfig.Zone == nil {
+		return nil
+	}
+	return s.actConfig.Zone()
 }
 
 // Records reads the Dispatch record.

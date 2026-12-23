@@ -15,8 +15,8 @@ import (
 // Notes is a meeting's notes, the object meetings.notes_json holds and the
 // API serves. It quotes nobody. Each Time is an offset into the meeting
 // (FormatNotesTime) from its MeetingText's Origin. An action item's ItemID is
-// its row in meeting_items; its Owner, Due, Settled and FiledKey are that
-// row's, never the model's.
+// its row in meeting_items; its Owner, Contact, Due, Settled and FiledKey are
+// that row's, never the model's.
 type Notes struct {
 	Attendees     []NotesAttendee   `json:"attendees"`
 	BottomLine    []string          `json:"bottom_line"`
@@ -48,11 +48,14 @@ type NotesDecision struct {
 	Time   string `json:"time"`
 }
 
-// NotesActionItem is one action item.
+// NotesActionItem is one action item. Contact is the Theorem person the
+// meeting names as dealing with an owner outside Theorem, "" when it names
+// none.
 type NotesActionItem struct {
 	ItemID   int64  `json:"item_id"`
 	Text     string `json:"text"`
 	Owner    string `json:"owner"`
+	Contact  string `json:"contact"`
 	Due      string `json:"due"`
 	Time     string `json:"time"`
 	Settled  bool   `json:"settled"`
@@ -508,9 +511,13 @@ func (s *SQLiteStore) StoreMeetingNotes(ctx context.Context, id string, generati
 // names its row when it is one of the meeting's action items), deletes each
 // item of an older generation that is neither settled nor filed (one the new
 // version did not match), and fills n from the rows: each action item's
-// ItemID, Owner, Due, Settled and FiledKey. n's Issues become the meeting's
-// issues, then the issue keys n named. Notes made at a generation the
-// meeting has left are refused with ErrMeetingNotesStale.
+// ItemID, Owner, Contact, Due, Settled and FiledKey. An action item's
+// contact is stored in its row when n names one, unless the row is settled
+// or filed (its contact took it, as its owner keeps it) or the organizer
+// gave the row's in an answer (AssignItem); one n does not name leaves the
+// row's as it is. n's Issues become the meeting's issues, then the issue
+// keys n named. Notes made at a generation the meeting has left are refused
+// with ErrMeetingNotesStale.
 func (s *SQLiteStore) StoreMeetingNotesMadeBy(ctx context.Context, id string, generation int, title, model string, n *Notes) (int, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -559,12 +566,17 @@ func (s *SQLiteStore) StoreMeetingNotesMadeBy(ctx context.Context, id string, ge
 		if err != nil {
 			return 0, err
 		}
+		if contact := strings.TrimSpace(a.Contact); contact != "" {
+			if _, err := tx.ExecContext(ctx, `UPDATE meeting_items SET contact = ? WHERE id = ? AND assigned_from_answer = 0 AND settled_at = '' AND filed_key = ''`, contact, rowID); err != nil {
+				return 0, fmt.Errorf("record the contact of item %d of meeting %s: %w", rowID, id, err)
+			}
+		}
 		if seen[rowID] {
 			continue
 		}
 		seen[rowID] = true
 		var settledAt string
-		if err := tx.QueryRowContext(ctx, `SELECT owner, due, settled_at, filed_key FROM meeting_items WHERE id = ?`, rowID).Scan(&a.Owner, &a.Due, &settledAt, &a.FiledKey); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT owner, contact, due, settled_at, filed_key FROM meeting_items WHERE id = ?`, rowID).Scan(&a.Owner, &a.Contact, &a.Due, &settledAt, &a.FiledKey); err != nil {
 			return 0, fmt.Errorf("read item %d of meeting %s: %w", rowID, id, err)
 		}
 		a.ItemID, a.Settled = rowID, settledAt != ""

@@ -30,10 +30,12 @@ type Act struct {
 	At                                     time.Time
 	// Meeting is the meeting whose notes put_notes puts on Target, or whose
 	// item file_item files; Item is that item. meetingStart is that
-	// meeting's start, which dates the act's text.
+	// meeting's start, which dates the act's text, in zone, the office's
+	// time zone when the act was admitted.
 	Meeting      string
 	Item         int64
 	meetingStart time.Time
+	zone         *time.Location
 	// sent says its request to Dispatch or Envoy went out: stopped after
 	// that, whether it was made is not known.
 	sent bool
@@ -150,7 +152,7 @@ func (s *Set) admitAct(ctx context.Context, c *Call) (a Act, refusal Result, ok 
 	if decodeArgs(c, &args) != nil || c.SessionID == "" {
 		return Act{}, refusedResult("A recorder session and valid arguments are required."), false
 	}
-	a = Act{ID: c.act, Kind: c.Name, SessionID: c.SessionID, Exchange: c.Exchange, Body: strings.TrimSpace(args.Body), For: strings.TrimSpace(args.Person), Project: strings.TrimSpace(args.Project), Title: strings.TrimSpace(args.Title), Parent: strings.TrimSpace(args.Parent), Requester: strings.TrimSpace(args.Requester), At: c.At}
+	a = Act{ID: c.act, Kind: c.Name, SessionID: c.SessionID, Exchange: c.Exchange, Body: strings.TrimSpace(args.Body), For: strings.TrimSpace(args.Person), Project: strings.TrimSpace(args.Project), Title: strings.TrimSpace(args.Title), Parent: strings.TrimSpace(args.Parent), Requester: strings.TrimSpace(args.Requester), At: c.At, zone: s.zone()}
 	if a.At.IsZero() {
 		a.At = s.clock()
 	}
@@ -345,7 +347,7 @@ func (s *Set) admitItem(c *Call, a *Act, args *actArgs) (Result, bool) {
 		}
 		a.Project = key
 	}
-	a.Target, a.Title, a.Body = a.Project, it.Text, itemBody(it, m.StartAt.UTC().Format(dueLayout))
+	a.Target, a.Title, a.Body = a.Project, it.Text, itemBody(it, storage.MeetingDay(m.StartAt, a.zone))
 	a.Meeting, a.Item, a.meetingStart = m.ID, it.ID, m.StartAt
 	return Result{}, true
 }
@@ -680,7 +682,7 @@ func undoExcerpt(text string) string {
 
 // attribution is the line a's text ends with, dated by its meeting's start
 // for an act of a meeting's items or notes, else by its recording session's
-// start.
+// start, each on its day in the office.
 func attribution(a *Act) string {
 	date := a.meetingStart
 	if date.IsZero() {
@@ -689,7 +691,7 @@ func attribution(a *Act) string {
 			date = started
 		}
 	}
-	return dispatch.Attribution(a.Requester, date)
+	return dispatch.Attribution(a.Requester, storage.MeetingDay(date, a.zone))
 }
 
 func actText(a *Act, body string) string {
@@ -697,6 +699,14 @@ func actText(a *Act, body string) string {
 		body = a.For + ": " + body
 	}
 	return body + "\n\n" + attribution(a)
+}
+
+// filingClaimer is the meeting store's claim on an item for filing
+// (storage.SQLiteStore.ClaimFiling), which the follow-up of a meeting's
+// items takes too, so the two never both file an item.
+type filingClaimer interface {
+	ClaimFiling(ctx context.Context, itemID int64, token string, at time.Time) (bool, error)
+	ReleaseFiling(ctx context.Context, itemID int64, token string) error
 }
 
 // executeAct makes admitted write a. Each error a call to another service
@@ -714,11 +724,28 @@ func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) 
 	if err := cfg.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: body}); err != nil {
 		return dispatch.Created{}, err
 	}
+	claimer, claims := cfg.Meetings.(filingClaimer)
+	claims = claims && a.Kind == "file_item"
+	if claims {
+		claimed, err := claimer.ClaimFiling(ctx, a.Item, "voice:"+a.ID, s.clock())
+		if err != nil {
+			return dispatch.Created{}, err
+		}
+		if !claimed {
+			return dispatch.Created{}, fmt.Errorf("item %d is being filed now by Ghost Wispr's follow-up of the meeting", a.Item)
+		}
+	}
 	a.sent = true
 	switch a.Kind {
 	case "file_issue", "file_item":
 		n := dispatch.NewIssue{Project: a.Project, Title: a.Title, Parent: a.Parent, Body: body}
 		created, err := cfg.Writer.CreateIssue(ctx, n)
+		var refusal *dispatch.Refusal
+		if claims && created.Key == "" && (errors.As(err, &refusal) || errors.Is(err, dispatch.ErrParentRefused)) {
+			if err := claimer.ReleaseFiling(context.WithoutCancel(ctx), a.Item, "voice:"+a.ID); err != nil {
+				s.logError("voice: releasing an item's filing claim", a.ID, err)
+			}
+		}
 		// An item goes under its meeting's issue or nowhere, so only an
 		// issue the room asked for goes without the parent Dispatch refused.
 		if errors.Is(err, dispatch.ErrParentRefused) && a.Kind == "file_issue" && n.Parent != "" {
@@ -767,7 +794,7 @@ func (s *Set) markFiled(ctx context.Context, a *Act, key string) {
 // is an error, not a write.
 func (s *Set) putNotes(ctx context.Context, a *Act) (dispatch.Created, error) {
 	meetings := s.actConfig.Meetings
-	if err := meetings.AddNoteTarget(ctx, a.Meeting, a.Target, a.Requester, a.At); err != nil {
+	if err := meetings.AddNoteTarget(ctx, a.Meeting, a.Target, a.Requester, a.At, a.zone); err != nil {
 		return dispatch.Created{}, err
 	}
 	where, requester := a.Target, a.Requester
@@ -787,7 +814,7 @@ func (s *Set) putNotes(ctx context.Context, a *Act) (dispatch.Created, error) {
 		where, requester = a.Target+" as document "+target.ArtifactSlug, target.Requester
 	}
 	a.note = "The notes go on " + where + ": their current version, or their first once it is made, and each new version after."
-	if err := s.actConfig.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: a.note + "\n\n" + dispatch.Attribution(requester, a.meetingStart)}); err != nil {
+	if err := s.actConfig.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: a.note + "\n\n" + dispatch.Attribution(requester, storage.MeetingDay(a.meetingStart, a.zone))}); err != nil {
 		s.logError("voice: recording act text", a.ID, err)
 	}
 	return dispatch.Created{Key: a.Target}, nil

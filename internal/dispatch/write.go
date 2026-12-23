@@ -114,8 +114,9 @@ func (c *Client) CreateIssue(ctx context.Context, n NewIssue) (Created, error) {
 		Spec       string     `json:"spec"`
 		Parent     string     `json:"parent,omitempty"`
 		Unassigned bool       `json:"unassigned"`
+		DueDate    string     `json:"due_date,omitempty"`
 		Actor      writeActor `json:"actor"`
-	}{n.Project, n.Title, quotePartyAddresses(n.Body), n.Parent, true, actor}
+	}{n.Project, n.Title, quotePartyAddresses(n.Body), n.Parent, true, n.DueDate, actor}
 	var answer struct {
 		ID       string          `json:"id"`
 		Key      string          `json:"key"`
@@ -177,15 +178,21 @@ func (c *Client) OpenAsk(ctx context.Context, key string, ask NewAsk) (Created, 
 	if err != nil || address.Address != recipient || !strings.Contains(recipient, "@") {
 		return Created{}, errors.New("dispatch: ask recipient must be an email address")
 	}
+	for _, option := range ask.Options {
+		if strings.TrimSpace(option.Label) == "" {
+			return Created{}, errors.New("dispatch: an ask option needs its label")
+		}
+	}
 	var answer struct {
 		ID              string `json:"id"`
 		WaitingOnPerson string `json:"waiting_on_person"`
 	}
 	err = c.write(ctx, http.MethodPost, "/api/v1/issues/"+key+"/asks", struct {
-		Question string     `json:"question"`
-		AskedOf  string     `json:"asked_of"`
-		Actor    writeActor `json:"actor"`
-	}{quotePartyAddresses(ask.Text), recipient, actor}, &answer, false)
+		Question string      `json:"question"`
+		AskedOf  string      `json:"asked_of"`
+		Options  []AskOption `json:"options,omitempty"`
+		Actor    writeActor  `json:"actor"`
+	}{quotePartyAddresses(ask.Text), recipient, ask.Options, actor}, &answer, false)
 	if err != nil {
 		return Created{}, err
 	}
@@ -268,6 +275,9 @@ func (c *Client) write(ctx context.Context, method, path string, body, into any,
 	request.Header.Set("Authorization", "Bearer "+c.token)
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/json")
+	if key := IdempotencyKey(ctx); key != "" {
+		request.Header.Set("Idempotency-Key", key)
+	}
 	response, err := c.http.Do(request)
 	if err != nil {
 		return fmt.Errorf("%w: write: %w", ErrUnreachable, withoutURL(err))
@@ -276,11 +286,19 @@ func (c *Client) write(ctx context.Context, method, path string, body, into any,
 	if response.StatusCode < 200 || response.StatusCode > 299 {
 		refusal := &Refusal{Status: response.StatusCode}
 		var payload struct {
-			Code string `json:"code"`
+			Code       string `json:"code"`
+			Candidates []struct {
+				Key string `json:"key"`
+			} `json:"candidates"`
 		}
 		if data, err := io.ReadAll(io.LimitReader(response.Body, maxAnswerBytes)); err == nil {
 			_ = json.Unmarshal(data, &payload)
 			refusal.Code = payload.Code
+			for _, candidate := range payload.Candidates {
+				if candidate.Key != "" {
+					refusal.Candidates = append(refusal.Candidates, candidate.Key)
+				}
+			}
 		}
 		if parent && response.StatusCode == http.StatusForbidden && (refusal.Code == "DOCUMENT_WRITER_NOT_ARCHITECT" || (refusal.Code == "OAUTH_SCOPE_REQUIRED" && strings.Contains(response.Header.Get("WWW-Authenticate"), `scope="p0"`))) {
 			return ErrParentRefused

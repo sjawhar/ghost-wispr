@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"time"
 )
 
 // PutDocument writes body as document slug on issue key: Dispatch makes
@@ -44,12 +43,13 @@ func (c *Client) PutDocument(ctx context.Context, key, slug, body string) (Creat
 	return Created{ID: answer.ID, Key: key, Link: "dispatch://" + key + "/artifact/" + slug}, nil
 }
 
-// Attribution is the line each text Ghost Wispr writes to Dispatch ends
-// with: who asked for it ("a person in the meeting" when no name was heard),
-// and the date of the meeting it was asked in.
-func Attribution(requester string, meetingDate time.Time) string {
+// Attribution is the line each text Ghost Wispr writes to Dispatch at a
+// person's request ends with: who asked for it ("a person in the meeting"
+// when no name was heard), and the day, YYYY-MM-DD, of the meeting it was
+// asked in (storage.MeetingDay).
+func Attribution(requester, meetingDay string) string {
 	if requester == "" {
 		requester = "a person in the meeting"
 	}
-	return "written by Ghost Wispr at the request of " + requester + ", in the meeting of " + meetingDate.UTC().Format("2006-01-02")
+	return "written by Ghost Wispr at the request of " + requester + ", in the meeting of " + meetingDay
 }

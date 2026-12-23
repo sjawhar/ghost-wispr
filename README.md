@@ -860,6 +860,33 @@ A decision's status is one of decided, agreed direction, proposed, disputed, set
 The meeting's notes, which its notes run makes after it ends, keep each item's owner, date,
 settlement and filed issue.
 
+After a meeting, the unit follows up the action items nobody filed in it, within a minute of each
+new version of its notes, with its own Dispatch token, which holds no person scope. These are the
+only Dispatch writes nobody asked for in the moment:
+
+- An item whose owner said yes, in the wrap-up or to the unit's ask, is filed as an issue under the
+  meeting's first issue, naming its owner, with its date as the issue's due date, assigned to
+  nobody and routed to nobody: it records a commitment and asks no agent to start the work. An
+  item whose text names an issue, or that Dispatch finds a likely copy of, gets a comment on that
+  issue instead.
+- An item with a named owner whom one Dispatch person matches gets one ask on the meeting's issue,
+  in that person's inbox: "Yes, it's mine" with the date written in the answer files it; "Not
+  mine" files nothing for them; an answer with no date gets one more ask for the date. An owner
+  outside Theorem goes to the Theorem contact the notes name for them, likewise.
+- The items nobody at Theorem took go on one ask to the meeting's organizer: for an office meeting,
+  the voice whose "Wispr" opened it. The summarization model reads the organizer's reply, and each
+  person it names is asked next; an item the organizer takes with a date is filed for them.
+- Each issue a decision names gets one comment with the decisions about it, as the notes write
+  them, and the notes' link.
+- On a filed item's date, when its issue is not done, its owner gets one ask whether it is done.
+
+A new notes version changes what the unit wrote rather than writing it again: a filed issue's
+title and due date, and the decisions comment. A settled item's owner stays; its date follows the
+newest notes version, except a date its owner gave in answer to the unit's ask. Each text ends
+"written by Ghost Wispr from the meeting of DATE" and holds the notes' link. A meeting that names
+no issue is followed up under `meetings.follow_up_issue`; with none set, nothing is written for
+it, and the unit records why.
+
 When a requested write has the required information, Wispr proceeds without asking for a
 confirmation. It asks for information that is missing or ambiguous, such as the destination
 project. A Dispatch write or undo, like an agent message, runs as soon as the voice asks for it:
@@ -1131,6 +1158,8 @@ What the voice hears, and where the room's words go:
 | `concierge.model` (`GHOST_WISPR_CONCIERGE_MODEL`) | — | Voice A's Concierge model, on a `vertex`, `gemini` or `openai` provider |
 | `concierge.dispatch_url` (`GHOST_WISPR_CONCIERGE_DISPATCH_URL`), `GHOST_WISPR_DISPATCH_TOKEN` | — | Dispatch and the unit's own token, for the Concierge and voices B and C's `dispatch_search` and `dispatch_read`; without both, the loop declares no Dispatch function |
 | `concierge.envoy_url` (`GHOST_WISPR_CONCIERGE_ENVOY_URL`) | — | The Envoy listener the unit registers its voice session with while the voice is enabled. `envoy_enabled` controls session events, not this voice session. Without the URL, the unit opens no voice Envoy session or agent functions |
+| `meetings.follow_up_issue` (`GHOST_WISPR_MEETINGS_FOLLOW_UP_ISSUE`) | — | The Dispatch issue under which the follow-up of action items files, and asks about, the items of a meeting that names no issue; without it, such a meeting is not followed up. The follow-up writes with the voice's Dispatch client (`concierge.dispatch_url` and the token, on a unit with a speaker), whose writes name the voice's Envoy session, so they wait while the voice is off |
+| `meetings.time_zone` (`GHOST_WISPR_MEETINGS_TIME_ZONE`) | `America/Los_Angeles` | The office's time zone, an IANA name: the follow-up reads a relative date in an organizer's reply ("Friday") from the day the reply was written there, and asks whether an item is done on its due day there |
 
 ### Agents in a meeting
 

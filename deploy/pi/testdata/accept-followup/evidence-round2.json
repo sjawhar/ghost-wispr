@@ -1,0 +1,909 @@
+{
+  "run": {
+    "key": "SANDBOX-1",
+    "tracked": "SANDBOX-7",
+    "owner": "robin.okafor@example.com",
+    "absent": "lena.marsh@example.com",
+    "contact": "tomas.reyes@example.com",
+    "organizer": "priya.nandakumar@example.com",
+    "outside": "Ingrid Halvorsen",
+    "link": "https://ghost-wispr.example-tailnet.ts.net/api/meetings/meeting-20261222T140005Z",
+    "date": "2026-12-22",
+    "zone": "America/Los_Angeles",
+    "read_at": 1797951900,
+    "answer": {
+      "selected": "Yes, it's mine",
+      "date": "2027-01-29",
+      "at": "2026-12-22T15:02:00.250000Z"
+    }
+  },
+  "meeting": {
+    "id": "meeting-20261222T140005Z",
+    "start_at": "2026-12-22T14:00:05Z",
+    "end_at": "2026-12-22T14:22:40Z",
+    "end_reason": "wrapup",
+    "generation": 0,
+    "notes_version": 1,
+    "notes_status": "completed",
+    "session_ids": [
+      "20261222140001"
+    ],
+    "notes": {
+      "bottom_line": [
+        "Night deliveries may move to the north dock.",
+        "Robin owns the dock safety checklist and the door repair check.",
+        "Nobody has taken the fire inspection yet."
+      ],
+      "decisions": [
+        {
+          "text": "SANDBOX-1 moves night deliveries to the north dock",
+          "status": "proposed",
+          "time": "0:04:10"
+        },
+        {
+          "text": "Shift handovers move to six in the evening",
+          "status": "agreed direction",
+          "time": "0:09:30"
+        }
+      ],
+      "action_items": [
+        {
+          "text": "Order two spare chargers for the dock robots",
+          "owner": "Priya",
+          "due": "2027-01-06",
+          "time": "0:12:05",
+          "settled": true,
+          "filed_key": "SANDBOX-41",
+          "contact": ""
+        },
+        {
+          "text": "Write the dock safety checklist",
+          "owner": "Robin",
+          "due": "2027-01-15",
+          "time": "0:13:40",
+          "settled": true,
+          "filed_key": "",
+          "contact": ""
+        },
+        {
+          "text": "Renew the forklift lease",
+          "owner": "Lena",
+          "due": "",
+          "time": "0:14:20",
+          "settled": false,
+          "filed_key": "",
+          "contact": ""
+        },
+        {
+          "text": "Finish the battery swap that SANDBOX-7 tracks",
+          "owner": "Robin",
+          "due": "2027-01-08",
+          "time": "0:15:10",
+          "settled": true,
+          "filed_key": "",
+          "contact": ""
+        },
+        {
+          "text": "Send the revised pallet quote",
+          "owner": "Ingrid Halvorsen",
+          "due": "",
+          "time": "0:16:45",
+          "settled": false,
+          "filed_key": "",
+          "contact": "Tomas"
+        },
+        {
+          "text": "Book the fire inspection",
+          "owner": "",
+          "due": "",
+          "time": "0:17:30",
+          "settled": false,
+          "filed_key": "",
+          "contact": ""
+        },
+        {
+          "text": "Confirm the dock door repair is finished",
+          "owner": "Robin",
+          "due": "2026-12-22",
+          "time": "0:18:55",
+          "settled": true,
+          "filed_key": "",
+          "contact": ""
+        }
+      ],
+      "issues": [
+        "SANDBOX-1"
+      ]
+    },
+    "issues": [
+      {
+        "key": "SANDBOX-1",
+        "source": "spoken"
+      }
+    ]
+  },
+  "journal": [
+    {
+      "timestamp": "2026-12-22T14:36:10.512000000Z",
+      "level": "INFO",
+      "message": "made a meeting's notes",
+      "operation": "meeting_notes",
+      "meeting_id": "meeting-20261222T140005Z",
+      "notes_version": 1,
+      "model": "vertex/gemini-2.5-pro"
+    },
+    {
+      "timestamp": "2026-12-22T14:37:06.104000000Z",
+      "level": "INFO",
+      "message": "followed up a meeting's notes",
+      "operation": "meeting_follow_up",
+      "meeting_id": "meeting-20261222T140005Z",
+      "notes_version": 1
+    },
+    {
+      "timestamp": "2026-12-22T15:03:05.420000000Z",
+      "level": "INFO",
+      "message": "read an answer to a follow-up ask",
+      "operation": "meeting_follow_up",
+      "meeting_id": "meeting-20261222T140005Z",
+      "item": 5,
+      "kind": "owner_ask",
+      "answer": "yes"
+    },
+    {
+      "timestamp": "2026-12-22T15:03:06.030000000Z",
+      "level": "INFO",
+      "message": "followed up a meeting's notes",
+      "operation": "meeting_follow_up",
+      "meeting_id": "meeting-20261222T140005Z",
+      "notes_version": 1
+    }
+  ],
+  "people": [
+    {
+      "email": "robin.okafor@example.com",
+      "name": "Robin Okafor"
+    },
+    {
+      "email": "lena.marsh@example.com",
+      "name": "Lena Marsh"
+    },
+    {
+      "email": "tomas.reyes@example.com",
+      "name": "Tomas Reyes"
+    },
+    {
+      "email": "priya.nandakumar@example.com",
+      "name": "Priya Nandakumar"
+    },
+    {
+      "email": "robert.lindqvist@example.com",
+      "name": "Robert Lindqvist"
+    }
+  ],
+  "db": {
+    "pi_session": "01b2c3d4-5e6f-7a8b-9c0d-0000000f0011",
+    "items": [
+      {
+        "id": 1,
+        "meeting_id": "meeting-20261222T140005Z",
+        "generation": 0,
+        "kind": "decision",
+        "text": "SANDBOX-1 moves night deliveries to the north dock",
+        "status": "proposed",
+        "owner": "",
+        "due": "",
+        "said_at": "2026-12-22T14:04:15.000000000Z",
+        "settled_at": "",
+        "filed_key": "",
+        "contact": "",
+        "asked_ask_id": "",
+        "due_asked_at": "",
+        "due_from_answer": 0
+      },
+      {
+        "id": 2,
+        "meeting_id": "meeting-20261222T140005Z",
+        "generation": 0,
+        "kind": "decision",
+        "text": "Shift handovers move to six in the evening",
+        "status": "agreed direction",
+        "owner": "",
+        "due": "",
+        "said_at": "2026-12-22T14:09:35.000000000Z",
+        "settled_at": "",
+        "filed_key": "",
+        "contact": "",
+        "asked_ask_id": "",
+        "due_asked_at": "",
+        "due_from_answer": 0
+      },
+      {
+        "id": 3,
+        "meeting_id": "meeting-20261222T140005Z",
+        "generation": 0,
+        "kind": "action",
+        "text": "Order two spare chargers for the dock robots",
+        "status": "",
+        "owner": "Priya",
+        "due": "2027-01-06",
+        "said_at": "2026-12-22T14:12:10.000000000Z",
+        "settled_at": "2026-12-22T14:19:30.000000000Z",
+        "filed_key": "SANDBOX-41",
+        "contact": "",
+        "asked_ask_id": "",
+        "due_asked_at": "",
+        "due_from_answer": 0
+      },
+      {
+        "id": 4,
+        "meeting_id": "meeting-20261222T140005Z",
+        "generation": 0,
+        "kind": "action",
+        "text": "Write the dock safety checklist",
+        "status": "",
+        "owner": "Robin",
+        "due": "2027-01-15",
+        "said_at": "2026-12-22T14:13:45.000000000Z",
+        "settled_at": "2026-12-22T14:20:10.000000000Z",
+        "filed_key": "SANDBOX-42",
+        "contact": "",
+        "asked_ask_id": "",
+        "due_asked_at": "",
+        "due_from_answer": 0
+      },
+      {
+        "id": 5,
+        "meeting_id": "meeting-20261222T140005Z",
+        "generation": 0,
+        "kind": "action",
+        "text": "Renew the forklift lease",
+        "status": "",
+        "owner": "Lena",
+        "due": "2027-01-29",
+        "said_at": "2026-12-22T14:14:25.000000000Z",
+        "settled_at": "2026-12-22T15:03:05.410000000Z",
+        "filed_key": "SANDBOX-44",
+        "contact": "",
+        "asked_ask_id": "",
+        "due_asked_at": "",
+        "due_from_answer": 1
+      },
+      {
+        "id": 6,
+        "meeting_id": "meeting-20261222T140005Z",
+        "generation": 0,
+        "kind": "action",
+        "text": "Finish the battery swap that SANDBOX-7 tracks",
+        "status": "",
+        "owner": "Robin",
+        "due": "2027-01-08",
+        "said_at": "2026-12-22T14:15:15.000000000Z",
+        "settled_at": "2026-12-22T14:20:30.000000000Z",
+        "filed_key": "SANDBOX-7",
+        "contact": "",
+        "asked_ask_id": "",
+        "due_asked_at": "",
+        "due_from_answer": 0
+      },
+      {
+        "id": 7,
+        "meeting_id": "meeting-20261222T140005Z",
+        "generation": 0,
+        "kind": "action",
+        "text": "Send the revised pallet quote",
+        "status": "",
+        "owner": "Ingrid Halvorsen",
+        "due": "",
+        "said_at": "2026-12-22T14:16:50.000000000Z",
+        "settled_at": "",
+        "filed_key": "",
+        "contact": "Tomas",
+        "asked_ask_id": "a5c1e000-0000-4000-8000-000000000002",
+        "due_asked_at": "",
+        "due_from_answer": 0
+      },
+      {
+        "id": 8,
+        "meeting_id": "meeting-20261222T140005Z",
+        "generation": 0,
+        "kind": "action",
+        "text": "Book the fire inspection",
+        "status": "",
+        "owner": "",
+        "due": "",
+        "said_at": "2026-12-22T14:17:35.000000000Z",
+        "settled_at": "",
+        "filed_key": "",
+        "contact": "",
+        "asked_ask_id": "a5c1e000-0000-4000-8000-000000000003",
+        "due_asked_at": "",
+        "due_from_answer": 0
+      },
+      {
+        "id": 9,
+        "meeting_id": "meeting-20261222T140005Z",
+        "generation": 0,
+        "kind": "action",
+        "text": "Confirm the dock door repair is finished",
+        "status": "",
+        "owner": "Robin",
+        "due": "2026-12-22",
+        "said_at": "2026-12-22T14:19:00.000000000Z",
+        "settled_at": "2026-12-22T14:20:50.000000000Z",
+        "filed_key": "SANDBOX-43",
+        "contact": "",
+        "asked_ask_id": "",
+        "due_asked_at": "2026-12-22T14:37:05.900000000Z",
+        "due_from_answer": 0
+      }
+    ],
+    "follow_ups": [
+      {
+        "id": 1,
+        "meeting_id": "meeting-20261222T140005Z",
+        "item_id": 4,
+        "kind": "issue",
+        "target": "SANDBOX-1",
+        "asked_of": "",
+        "dispatch_id": "SANDBOX-42",
+        "notes_version": 1,
+        "content_sha256": "3f1d0c0000000000000000000000000000000000000000000000000000000001",
+        "due": "2027-01-15",
+        "answer": "",
+        "written_at": "2026-12-22T14:37:01.201000000Z",
+        "updated_at": "2026-12-22T14:37:01.201000000Z"
+      },
+      {
+        "id": 2,
+        "meeting_id": "meeting-20261222T140005Z",
+        "item_id": 5,
+        "kind": "owner_ask",
+        "target": "SANDBOX-1",
+        "asked_of": "lena.marsh@example.com",
+        "dispatch_id": "a5c1e000-0000-4000-8000-000000000001",
+        "notes_version": 1,
+        "content_sha256": "3f1d0c0000000000000000000000000000000000000000000000000000000002",
+        "due": "",
+        "answer": "yes",
+        "written_at": "2026-12-22T14:37:02.004000000Z",
+        "updated_at": "2026-12-22T15:03:05.410000000Z"
+      },
+      {
+        "id": 3,
+        "meeting_id": "meeting-20261222T140005Z",
+        "item_id": 6,
+        "kind": "item_comment",
+        "target": "SANDBOX-7",
+        "asked_of": "",
+        "dispatch_id": "c0e1d000-0000-4000-8000-000000000002",
+        "notes_version": 1,
+        "content_sha256": "3f1d0c0000000000000000000000000000000000000000000000000000000003",
+        "due": "2027-01-08",
+        "answer": "",
+        "written_at": "2026-12-22T14:37:02.811000000Z",
+        "updated_at": "2026-12-22T14:37:02.811000000Z"
+      },
+      {
+        "id": 4,
+        "meeting_id": "meeting-20261222T140005Z",
+        "item_id": 7,
+        "kind": "owner_ask",
+        "target": "SANDBOX-1",
+        "asked_of": "tomas.reyes@example.com",
+        "dispatch_id": "a5c1e000-0000-4000-8000-000000000002",
+        "notes_version": 1,
+        "content_sha256": "3f1d0c0000000000000000000000000000000000000000000000000000000004",
+        "due": "",
+        "answer": "",
+        "written_at": "2026-12-22T14:37:03.420000000Z",
+        "updated_at": "2026-12-22T14:37:03.420000000Z"
+      },
+      {
+        "id": 5,
+        "meeting_id": "meeting-20261222T140005Z",
+        "item_id": 8,
+        "kind": "organizer_ask",
+        "target": "SANDBOX-1",
+        "asked_of": "priya.nandakumar@example.com",
+        "dispatch_id": "a5c1e000-0000-4000-8000-000000000003",
+        "notes_version": 1,
+        "content_sha256": "3f1d0c0000000000000000000000000000000000000000000000000000000005",
+        "due": "",
+        "answer": "",
+        "written_at": "2026-12-22T14:37:04.050000000Z",
+        "updated_at": "2026-12-22T14:37:04.050000000Z"
+      },
+      {
+        "id": 6,
+        "meeting_id": "meeting-20261222T140005Z",
+        "item_id": 0,
+        "kind": "decisions_comment",
+        "target": "SANDBOX-1",
+        "asked_of": "",
+        "dispatch_id": "c0e1d000-0000-4000-8000-000000000001",
+        "notes_version": 1,
+        "content_sha256": "3f1d0c0000000000000000000000000000000000000000000000000000000006",
+        "due": "",
+        "answer": "",
+        "written_at": "2026-12-22T14:37:04.660000000Z",
+        "updated_at": "2026-12-22T14:37:04.660000000Z"
+      },
+      {
+        "id": 7,
+        "meeting_id": "meeting-20261222T140005Z",
+        "item_id": 9,
+        "kind": "issue",
+        "target": "SANDBOX-1",
+        "asked_of": "",
+        "dispatch_id": "SANDBOX-43",
+        "notes_version": 1,
+        "content_sha256": "3f1d0c0000000000000000000000000000000000000000000000000000000007",
+        "due": "2026-12-22",
+        "answer": "",
+        "written_at": "2026-12-22T14:37:05.302000000Z",
+        "updated_at": "2026-12-22T14:37:05.302000000Z"
+      },
+      {
+        "id": 8,
+        "meeting_id": "meeting-20261222T140005Z",
+        "item_id": 9,
+        "kind": "done_ask",
+        "target": "SANDBOX-43",
+        "asked_of": "robin.okafor@example.com",
+        "dispatch_id": "a5c1e000-0000-4000-8000-000000000004",
+        "notes_version": 1,
+        "content_sha256": "3f1d0c0000000000000000000000000000000000000000000000000000000008",
+        "due": "",
+        "answer": "",
+        "written_at": "2026-12-22T14:37:05.880000000Z",
+        "updated_at": "2026-12-22T14:37:05.880000000Z"
+      },
+      {
+        "id": 9,
+        "meeting_id": "meeting-20261222T140005Z",
+        "item_id": 5,
+        "kind": "issue",
+        "target": "SANDBOX-1",
+        "asked_of": "",
+        "dispatch_id": "SANDBOX-44",
+        "notes_version": 1,
+        "content_sha256": "3f1d0c0000000000000000000000000000000000000000000000000000000009",
+        "due": "2027-01-29",
+        "answer": "",
+        "written_at": "2026-12-22T15:03:05.800000000Z",
+        "updated_at": "2026-12-22T15:03:05.800000000Z"
+      }
+    ],
+    "runs": [
+      {
+        "meeting_id": "meeting-20261222T140005Z",
+        "followed_version": 1,
+        "followed_at": "2026-12-22T15:03:06.020000000Z",
+        "note": ""
+      }
+    ]
+  },
+  "children": [
+    "SANDBOX-41",
+    "SANDBOX-42",
+    "SANDBOX-43",
+    "SANDBOX-44"
+  ],
+  "issues": {
+    "SANDBOX-1": {
+      "key": "SANDBOX-1",
+      "title": "Dock operations for the winter schedule",
+      "status": "in_progress",
+      "parent": null,
+      "assignee": "robin.okafor@example.com",
+      "route": null,
+      "due_date": null,
+      "created_at": "2026-11-30T10:00:00.000000Z",
+      "created_by": {
+        "kind": "user",
+        "id": "robin.okafor@example.com"
+      },
+      "spec": null,
+      "events": null,
+      "comments": [
+        {
+          "id": "c0e1d000-0000-4000-8000-000000000009",
+          "issue_key": "SANDBOX-1",
+          "author": {
+            "kind": "user",
+            "id": "priya.nandakumar@example.com"
+          },
+          "body": "The winter schedule starts on the fifth.",
+          "created_at": "2026-12-01T09:12:00.000000Z",
+          "edited_at": null,
+          "deleted_at": null
+        },
+        {
+          "id": "c0e1d000-0000-4000-8000-000000000001",
+          "issue_key": "SANDBOX-1",
+          "author": {
+            "kind": "session",
+            "id": "01b2c3d4-5e6f-7a8b-9c0d-0000000f0011"
+          },
+          "body": "Decisions about SANDBOX-1 in the meeting of 2026-12-22, as Ghost Wispr's notes write them:\n\n- Proposed: SANDBOX-1 moves night deliveries to the north dock\n\nThe meeting's notes: https://ghost-wispr.example-tailnet.ts.net/api/meetings/meeting-20261222T140005Z\n\nwritten by Ghost Wispr from the meeting of 2026-12-22",
+          "created_at": "2026-12-22T14:37:04.640000Z",
+          "edited_at": null,
+          "deleted_at": null
+        }
+      ],
+      "asks": [
+        {
+          "id": "a5c1e000-0000-4000-8000-000000000001",
+          "issue_key": "SANDBOX-1",
+          "author": {
+            "kind": "session",
+            "id": "01b2c3d4-5e6f-7a8b-9c0d-0000000f0011"
+          },
+          "kind": "question",
+          "question": "Ghost Wispr's notes of the meeting of 2026-12-22 list an action item for you: Renew the forklift lease\n\nIs it yours, and by when? Choose \"Yes, it's mine\" and write the date in your answer as YYYY-MM-DD, or choose \"Not mine\". Ghost Wispr files an issue naming you only on your yes, and assigns it to nobody.\n\nThe meeting's notes: https://ghost-wispr.example-tailnet.ts.net/api/meetings/meeting-20261222T140005Z\n\nwritten by Ghost Wispr from the meeting of 2026-12-22",
+          "asked_of": "lena.marsh@example.com",
+          "options": [
+            {
+              "id": "o1",
+              "label": "Yes, it's mine"
+            },
+            {
+              "id": "o2",
+              "label": "Not mine"
+            }
+          ],
+          "state": "answered",
+          "answer": {
+            "id": "b1",
+            "user": "lena.marsh@example.com",
+            "selected": [
+              "Yes, it's mine"
+            ],
+            "text": "Yes, mine, by 2027-01-29.",
+            "at": "2026-12-22T15:02:00.250000Z"
+          },
+          "created_at": "2026-12-22T14:37:01.990000Z"
+        },
+        {
+          "id": "a5c1e000-0000-4000-8000-000000000002",
+          "issue_key": "SANDBOX-1",
+          "author": {
+            "kind": "session",
+            "id": "01b2c3d4-5e6f-7a8b-9c0d-0000000f0011"
+          },
+          "kind": "question",
+          "question": "Ghost Wispr's notes of the meeting of 2026-12-22 list a promise from Ingrid Halvorsen, outside Theorem, and name you as the Theorem person who deals with them: Send the revised pallet quote\n\nWill you track it, and by when? Choose \"Yes, it's mine\" and write the date in your answer as YYYY-MM-DD, or choose \"Not mine\". Ghost Wispr files an issue naming you only on your yes, and assigns it to nobody.\n\nThe meeting's notes: https://ghost-wispr.example-tailnet.ts.net/api/meetings/meeting-20261222T140005Z\n\nwritten by Ghost Wispr from the meeting of 2026-12-22",
+          "asked_of": "tomas.reyes@example.com",
+          "options": [
+            {
+              "id": "o1",
+              "label": "Yes, it's mine"
+            },
+            {
+              "id": "o2",
+              "label": "Not mine"
+            }
+          ],
+          "state": "open",
+          "answer": null,
+          "created_at": "2026-12-22T14:37:03.400000Z"
+        },
+        {
+          "id": "a5c1e000-0000-4000-8000-000000000003",
+          "issue_key": "SANDBOX-1",
+          "author": {
+            "kind": "session",
+            "id": "01b2c3d4-5e6f-7a8b-9c0d-0000000f0011"
+          },
+          "kind": "question",
+          "question": "Ghost Wispr's notes of the meeting of 2026-12-22 list action items nobody at Theorem has taken:\n\n1. Book the fire inspection\n\nWho at Theorem takes each, and by when? Answer with each item's number, the person, and the date as YYYY-MM-DD. Ghost Wispr then asks that person, and files an issue only on their yes; an item you take yourself, with a date, is filed for you.\n\nThe meeting's notes: https://ghost-wispr.example-tailnet.ts.net/api/meetings/meeting-20261222T140005Z\n\nwritten by Ghost Wispr from the meeting of 2026-12-22",
+          "asked_of": "priya.nandakumar@example.com",
+          "options": [],
+          "state": "open",
+          "answer": null,
+          "created_at": "2026-12-22T14:37:04.030000Z"
+        }
+      ]
+    },
+    "SANDBOX-7": {
+      "key": "SANDBOX-7",
+      "title": "Battery swap for the dock robots",
+      "status": "in_progress",
+      "parent": null,
+      "assignee": "robin.okafor@example.com",
+      "route": null,
+      "due_date": "2027-01-08",
+      "created_at": "2026-12-02T11:30:00.000000Z",
+      "created_by": {
+        "kind": "user",
+        "id": "robin.okafor@example.com"
+      },
+      "spec": null,
+      "events": null,
+      "comments": [
+        {
+          "id": "c0e1d000-0000-4000-8000-000000000002",
+          "issue_key": "SANDBOX-7",
+          "author": {
+            "kind": "session",
+            "id": "01b2c3d4-5e6f-7a8b-9c0d-0000000f0011"
+          },
+          "body": "From the meeting of 2026-12-22, an action item this issue tracks: Finish the battery swap that SANDBOX-7 tracks\n\nOwner: Robin, who said yes to it in the meeting.\nDue: 2027-01-08.\n\nThe meeting's notes: https://ghost-wispr.example-tailnet.ts.net/api/meetings/meeting-20261222T140005Z\n\nwritten by Ghost Wispr from the meeting of 2026-12-22",
+          "created_at": "2026-12-22T14:37:02.790000Z",
+          "edited_at": null,
+          "deleted_at": null
+        }
+      ],
+      "asks": []
+    },
+    "SANDBOX-41": {
+      "key": "SANDBOX-41",
+      "title": "Order two spare chargers for the dock robots",
+      "status": "backlog",
+      "parent": "SANDBOX-1",
+      "assignee": null,
+      "route": null,
+      "due_date": "2027-01-06",
+      "created_at": "2026-12-22T14:21:02.330000Z",
+      "created_by": {
+        "kind": "session",
+        "id": "01b2c3d4-5e6f-7a8b-9c0d-0000000f0011"
+      },
+      "spec": "Action item from the meeting of 2026-12-22.\nOwner: Priya, who said yes to it in the meeting.\nDue: 2027-01-06.",
+      "events": [
+        {
+          "seq": 1,
+          "type": "issue.created",
+          "issue_key": "SANDBOX-41",
+          "actor": {
+            "kind": "session",
+            "id": "01b2c3d4-5e6f-7a8b-9c0d-0000000f0011"
+          },
+          "payload": {
+            "key": "SANDBOX-41"
+          },
+          "created_at": "2026-12-22T14:21:02.330000Z"
+        }
+      ],
+      "comments": [],
+      "asks": []
+    },
+    "SANDBOX-42": {
+      "key": "SANDBOX-42",
+      "title": "Write the dock safety checklist",
+      "status": "backlog",
+      "parent": "SANDBOX-1",
+      "assignee": null,
+      "route": null,
+      "due_date": "2027-01-15",
+      "created_at": "2026-12-22T14:37:01.180000Z",
+      "created_by": {
+        "kind": "session",
+        "id": "01b2c3d4-5e6f-7a8b-9c0d-0000000f0011"
+      },
+      "spec": "Action item from the meeting of 2026-12-22: Write the dock safety checklist\n\nOwner: Robin, who said yes to it in the meeting.\nIts date is this issue's due date.\n\nThis issue records a commitment its owner made. It is assigned to nobody and asks no agent to start the work.\n\nThe meeting's notes: https://ghost-wispr.example-tailnet.ts.net/api/meetings/meeting-20261222T140005Z\n\nwritten by Ghost Wispr from the meeting of 2026-12-22",
+      "events": [
+        {
+          "seq": 1,
+          "type": "issue.created",
+          "issue_key": "SANDBOX-42",
+          "actor": {
+            "kind": "session",
+            "id": "01b2c3d4-5e6f-7a8b-9c0d-0000000f0011"
+          },
+          "payload": {
+            "key": "SANDBOX-42"
+          },
+          "created_at": "2026-12-22T14:37:01.180000Z"
+        }
+      ],
+      "comments": [],
+      "asks": []
+    },
+    "SANDBOX-43": {
+      "key": "SANDBOX-43",
+      "title": "Confirm the dock door repair is finished",
+      "status": "backlog",
+      "parent": "SANDBOX-1",
+      "assignee": null,
+      "route": null,
+      "due_date": "2026-12-22",
+      "created_at": "2026-12-22T14:37:05.280000Z",
+      "created_by": {
+        "kind": "session",
+        "id": "01b2c3d4-5e6f-7a8b-9c0d-0000000f0011"
+      },
+      "spec": "Action item from the meeting of 2026-12-22: Confirm the dock door repair is finished\n\nOwner: Robin, who said yes to it in the meeting.\nIts date is this issue's due date.\n\nThis issue records a commitment its owner made. It is assigned to nobody and asks no agent to start the work.\n\nThe meeting's notes: https://ghost-wispr.example-tailnet.ts.net/api/meetings/meeting-20261222T140005Z\n\nwritten by Ghost Wispr from the meeting of 2026-12-22",
+      "events": [
+        {
+          "seq": 1,
+          "type": "issue.created",
+          "issue_key": "SANDBOX-43",
+          "actor": {
+            "kind": "session",
+            "id": "01b2c3d4-5e6f-7a8b-9c0d-0000000f0011"
+          },
+          "payload": {
+            "key": "SANDBOX-43"
+          },
+          "created_at": "2026-12-22T14:37:05.280000Z"
+        }
+      ],
+      "comments": [],
+      "asks": [
+        {
+          "id": "a5c1e000-0000-4000-8000-000000000004",
+          "issue_key": "SANDBOX-43",
+          "author": {
+            "kind": "session",
+            "id": "01b2c3d4-5e6f-7a8b-9c0d-0000000f0011"
+          },
+          "kind": "question",
+          "question": "This action item from the meeting of 2026-12-22 was due 2026-12-22, and this issue is not done: Confirm the dock door repair is finished\n\nIs it done?\n\nThe meeting's notes: https://ghost-wispr.example-tailnet.ts.net/api/meetings/meeting-20261222T140005Z\n\nwritten by Ghost Wispr from the meeting of 2026-12-22",
+          "asked_of": "robin.okafor@example.com",
+          "options": [],
+          "state": "open",
+          "answer": null,
+          "created_at": "2026-12-22T14:37:05.860000Z"
+        }
+      ]
+    },
+    "SANDBOX-44": {
+      "key": "SANDBOX-44",
+      "title": "Renew the forklift lease",
+      "status": "backlog",
+      "parent": "SANDBOX-1",
+      "assignee": null,
+      "route": null,
+      "due_date": "2027-01-29",
+      "created_at": "2026-12-22T15:03:05.780000Z",
+      "created_by": {
+        "kind": "session",
+        "id": "01b2c3d4-5e6f-7a8b-9c0d-0000000f0011"
+      },
+      "spec": "Action item from the meeting of 2026-12-22: Renew the forklift lease\n\nOwner: Lena, who said yes to it in answer to Ghost Wispr's ask.\nIts date is this issue's due date.\n\nThis issue records a commitment its owner made. It is assigned to nobody and asks no agent to start the work.\n\nThe meeting's notes: https://ghost-wispr.example-tailnet.ts.net/api/meetings/meeting-20261222T140005Z\n\nwritten by Ghost Wispr from the meeting of 2026-12-22",
+      "events": [
+        {
+          "seq": 1,
+          "type": "issue.created",
+          "issue_key": "SANDBOX-44",
+          "actor": {
+            "kind": "session",
+            "id": "01b2c3d4-5e6f-7a8b-9c0d-0000000f0011"
+          },
+          "payload": {
+            "key": "SANDBOX-44"
+          },
+          "created_at": "2026-12-22T15:03:05.780000Z"
+        }
+      ],
+      "comments": [],
+      "asks": []
+    }
+  },
+  "comments": {
+    "c0e1d000-0000-4000-8000-000000000001": {
+      "id": "c0e1d000-0000-4000-8000-000000000001",
+      "issue_key": "SANDBOX-1",
+      "author": {
+        "kind": "session",
+        "id": "01b2c3d4-5e6f-7a8b-9c0d-0000000f0011"
+      },
+      "body": "Decisions about SANDBOX-1 in the meeting of 2026-12-22, as Ghost Wispr's notes write them:\n\n- Proposed: SANDBOX-1 moves night deliveries to the north dock\n\nThe meeting's notes: https://ghost-wispr.example-tailnet.ts.net/api/meetings/meeting-20261222T140005Z\n\nwritten by Ghost Wispr from the meeting of 2026-12-22",
+      "created_at": "2026-12-22T14:37:04.640000Z",
+      "edited_at": null,
+      "deleted_at": null,
+      "history": {
+        "deleted_at": null,
+        "deleted_by": null,
+        "entries": []
+      }
+    },
+    "c0e1d000-0000-4000-8000-000000000002": {
+      "id": "c0e1d000-0000-4000-8000-000000000002",
+      "issue_key": "SANDBOX-7",
+      "author": {
+        "kind": "session",
+        "id": "01b2c3d4-5e6f-7a8b-9c0d-0000000f0011"
+      },
+      "body": "From the meeting of 2026-12-22, an action item this issue tracks: Finish the battery swap that SANDBOX-7 tracks\n\nOwner: Robin, who said yes to it in the meeting.\nDue: 2027-01-08.\n\nThe meeting's notes: https://ghost-wispr.example-tailnet.ts.net/api/meetings/meeting-20261222T140005Z\n\nwritten by Ghost Wispr from the meeting of 2026-12-22",
+      "created_at": "2026-12-22T14:37:02.790000Z",
+      "edited_at": null,
+      "deleted_at": null,
+      "history": {
+        "deleted_at": null,
+        "deleted_by": null,
+        "entries": []
+      }
+    }
+  },
+  "asks": {
+    "a5c1e000-0000-4000-8000-000000000001": {
+      "id": "a5c1e000-0000-4000-8000-000000000001",
+      "issue_key": "SANDBOX-1",
+      "author": {
+        "kind": "session",
+        "id": "01b2c3d4-5e6f-7a8b-9c0d-0000000f0011"
+      },
+      "kind": "question",
+      "question": "Ghost Wispr's notes of the meeting of 2026-12-22 list an action item for you: Renew the forklift lease\n\nIs it yours, and by when? Choose \"Yes, it's mine\" and write the date in your answer as YYYY-MM-DD, or choose \"Not mine\". Ghost Wispr files an issue naming you only on your yes, and assigns it to nobody.\n\nThe meeting's notes: https://ghost-wispr.example-tailnet.ts.net/api/meetings/meeting-20261222T140005Z\n\nwritten by Ghost Wispr from the meeting of 2026-12-22",
+      "asked_of": "lena.marsh@example.com",
+      "options": [
+        {
+          "id": "o1",
+          "label": "Yes, it's mine"
+        },
+        {
+          "id": "o2",
+          "label": "Not mine"
+        }
+      ],
+      "state": "answered",
+      "answer": {
+        "id": "b1",
+        "user": "lena.marsh@example.com",
+        "selected": [
+          "Yes, it's mine"
+        ],
+        "text": "Yes, mine, by 2027-01-29.",
+        "at": "2026-12-22T15:02:00.250000Z"
+      },
+      "created_at": "2026-12-22T14:37:01.990000Z"
+    },
+    "a5c1e000-0000-4000-8000-000000000002": {
+      "id": "a5c1e000-0000-4000-8000-000000000002",
+      "issue_key": "SANDBOX-1",
+      "author": {
+        "kind": "session",
+        "id": "01b2c3d4-5e6f-7a8b-9c0d-0000000f0011"
+      },
+      "kind": "question",
+      "question": "Ghost Wispr's notes of the meeting of 2026-12-22 list a promise from Ingrid Halvorsen, outside Theorem, and name you as the Theorem person who deals with them: Send the revised pallet quote\n\nWill you track it, and by when? Choose \"Yes, it's mine\" and write the date in your answer as YYYY-MM-DD, or choose \"Not mine\". Ghost Wispr files an issue naming you only on your yes, and assigns it to nobody.\n\nThe meeting's notes: https://ghost-wispr.example-tailnet.ts.net/api/meetings/meeting-20261222T140005Z\n\nwritten by Ghost Wispr from the meeting of 2026-12-22",
+      "asked_of": "tomas.reyes@example.com",
+      "options": [
+        {
+          "id": "o1",
+          "label": "Yes, it's mine"
+        },
+        {
+          "id": "o2",
+          "label": "Not mine"
+        }
+      ],
+      "state": "open",
+      "answer": null,
+      "created_at": "2026-12-22T14:37:03.400000Z"
+    },
+    "a5c1e000-0000-4000-8000-000000000003": {
+      "id": "a5c1e000-0000-4000-8000-000000000003",
+      "issue_key": "SANDBOX-1",
+      "author": {
+        "kind": "session",
+        "id": "01b2c3d4-5e6f-7a8b-9c0d-0000000f0011"
+      },
+      "kind": "question",
+      "question": "Ghost Wispr's notes of the meeting of 2026-12-22 list action items nobody at Theorem has taken:\n\n1. Book the fire inspection\n\nWho at Theorem takes each, and by when? Answer with each item's number, the person, and the date as YYYY-MM-DD. Ghost Wispr then asks that person, and files an issue only on their yes; an item you take yourself, with a date, is filed for you.\n\nThe meeting's notes: https://ghost-wispr.example-tailnet.ts.net/api/meetings/meeting-20261222T140005Z\n\nwritten by Ghost Wispr from the meeting of 2026-12-22",
+      "asked_of": "priya.nandakumar@example.com",
+      "options": [],
+      "state": "open",
+      "answer": null,
+      "created_at": "2026-12-22T14:37:04.030000Z"
+    },
+    "a5c1e000-0000-4000-8000-000000000004": {
+      "id": "a5c1e000-0000-4000-8000-000000000004",
+      "issue_key": "SANDBOX-43",
+      "author": {
+        "kind": "session",
+        "id": "01b2c3d4-5e6f-7a8b-9c0d-0000000f0011"
+      },
+      "kind": "question",
+      "question": "This action item from the meeting of 2026-12-22 was due 2026-12-22, and this issue is not done: Confirm the dock door repair is finished\n\nIs it done?\n\nThe meeting's notes: https://ghost-wispr.example-tailnet.ts.net/api/meetings/meeting-20261222T140005Z\n\nwritten by Ghost Wispr from the meeting of 2026-12-22",
+      "asked_of": "robin.okafor@example.com",
+      "options": [],
+      "state": "open",
+      "answer": null,
+      "created_at": "2026-12-22T14:37:05.860000Z"
+    }
+  }
+}

@@ -115,7 +115,7 @@ func (timelineNoRecord) UnmarkFiled(context.Context, int64, string) error { retu
 func (timelineNoRecord) CloseMeeting(context.Context, string, time.Time, string) error {
 	return errTimelineNoRecord
 }
-func (timelineNoRecord) AddNoteTarget(context.Context, string, string, string, time.Time) error {
+func (timelineNoRecord) AddNoteTarget(context.Context, string, string, string, time.Time, *time.Location) error {
 	return errTimelineNoRecord
 }
 func (timelineNoRecord) NoteTargets(context.Context, string) ([]storage.NoteTarget, error) {

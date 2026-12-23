@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -155,6 +156,35 @@ type Concierge struct {
 	Model       string `yaml:"model"`
 	DispatchURL string `yaml:"dispatch_url"`
 	EnvoyURL    string `yaml:"envoy_url"`
+}
+
+// Meetings configures what Ghost Wispr does after a meeting.
+type Meetings struct {
+	// FollowUpIssue is the Dispatch issue under which the follow-up files
+	// the items of a meeting that names no issue, and on which it opens
+	// their asks (R10); empty, such a meeting is not followed up.
+	FollowUpIssue string `yaml:"follow_up_issue"`
+	// TimeZone is the office's time zone, an IANA name, in which the
+	// follow-up reads a relative date ("Friday") and tells which day an
+	// item is due.
+	TimeZone string `yaml:"time_zone"`
+}
+
+// DefaultMeetingsTimeZone is the office's time zone when the settings name
+// none.
+const DefaultMeetingsTimeZone = "America/Los_Angeles"
+
+// Location is the office's time zone (TimeZone), the default one when
+// TimeZone names none that loads.
+func (m *Meetings) Location() *time.Location {
+	if loc, err := time.LoadLocation(m.TimeZone); err == nil && m.TimeZone != "" {
+		return loc
+	}
+	loc, err := time.LoadLocation(DefaultMeetingsTimeZone)
+	if err != nil {
+		return time.UTC
+	}
+	return loc
 }
 
 // The principals an authorization row (Auth) names, and the two sets of
@@ -356,6 +386,7 @@ type Config struct {
 	TTS                           TTS                 `yaml:"tts"`
 	Voice                         Voice               `yaml:"voice"`
 	Concierge                     Concierge           `yaml:"concierge"`
+	Meetings                      Meetings            `yaml:"meetings"`
 	Auth                          Auth                `yaml:"auth"`
 	Call                          Call                `yaml:"call"`
 
@@ -809,11 +840,13 @@ func applyEnvOverrides(cfg *Config) []string {
 		cfg.Voice.PausedListenerThreads = n
 	}
 	for key, field := range map[string]*string{
-		"VOICE_ENGINE":           &cfg.Voice.Engine,
-		"VOICE_BACKEND_MODEL":    &cfg.Voice.BackendModel,
-		"CONCIERGE_MODEL":        &cfg.Concierge.Model,
-		"CONCIERGE_DISPATCH_URL": &cfg.Concierge.DispatchURL,
-		"CONCIERGE_ENVOY_URL":    &cfg.Concierge.EnvoyURL,
+		"VOICE_ENGINE":             &cfg.Voice.Engine,
+		"VOICE_BACKEND_MODEL":      &cfg.Voice.BackendModel,
+		"CONCIERGE_MODEL":          &cfg.Concierge.Model,
+		"CONCIERGE_DISPATCH_URL":   &cfg.Concierge.DispatchURL,
+		"CONCIERGE_ENVOY_URL":      &cfg.Concierge.EnvoyURL,
+		"MEETINGS_FOLLOW_UP_ISSUE": &cfg.Meetings.FollowUpIssue,
+		"MEETINGS_TIME_ZONE":       &cfg.Meetings.TimeZone,
 	} {
 		if v := strings.TrimSpace(os.Getenv(EnvPrefix + key)); v != "" {
 			*field = v
@@ -976,6 +1009,29 @@ func validate(cfg *Config) []string {
 	warnings = append(warnings, validateAuth(&cfg.Auth)...)
 	warnings = append(warnings, validateCall(&cfg.Call)...)
 	warnings = append(warnings, validateJitterTarget(&cfg.Call)...)
+	warnings = append(warnings, validateMeetings(&cfg.Meetings)...)
+	return warnings
+}
+
+var followUpIssueKey = regexp.MustCompile(`^[A-Z][A-Z0-9]*-[0-9]+$`)
+
+// validateMeetings drops, with a warning, a follow-up issue that is no
+// issue key, and writes a key in upper case, as Dispatch does; and gives a
+// time zone that does not load the default one, with a warning.
+func validateMeetings(m *Meetings) []string {
+	var warnings []string
+	m.FollowUpIssue = strings.ToUpper(strings.TrimSpace(m.FollowUpIssue))
+	if m.FollowUpIssue != "" && !followUpIssueKey.MatchString(m.FollowUpIssue) {
+		warnings = append(warnings, fmt.Sprintf("Invalid meetings.follow_up_issue %q — it must be an issue key, such as ABC-12; a meeting that names no issue is not followed up.", m.FollowUpIssue))
+		m.FollowUpIssue = ""
+	}
+	m.TimeZone = strings.TrimSpace(m.TimeZone)
+	if _, err := time.LoadLocation(m.TimeZone); err != nil || m.TimeZone == "" {
+		if m.TimeZone != "" {
+			warnings = append(warnings, fmt.Sprintf("Invalid meetings.time_zone %q — it must be a time zone name, such as %s; using %s.", m.TimeZone, DefaultMeetingsTimeZone, DefaultMeetingsTimeZone))
+		}
+		m.TimeZone = DefaultMeetingsTimeZone
+	}
 	return warnings
 }
 

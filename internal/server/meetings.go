@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/meetingnotes"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
@@ -25,8 +26,9 @@ type meetingView struct {
 	NoteTargets   []storage.NoteTarget `json:"note_targets"`
 }
 
-// meetingDetail is m as GET /api/meetings/{id} serves it (meetingView).
-func meetingDetail(ctx context.Context, store SessionStore, m *storage.Meeting) (meetingView, error) {
+// meetingDetail is m as GET /api/meetings/{id} serves it (meetingView), its
+// markdown dated in zone, the office's time zone.
+func meetingDetail(ctx context.Context, store SessionStore, m *storage.Meeting, zone *time.Location) (meetingView, error) {
 	notes, err := storage.ParseNotes(m.NotesJSON)
 	if err != nil {
 		return meetingView{}, fmt.Errorf("meeting %s: %w", m.ID, err)
@@ -39,7 +41,17 @@ func meetingDetail(ctx context.Context, store SessionStore, m *storage.Meeting) 
 	if err != nil {
 		return meetingView{}, err
 	}
-	return meetingView{Meeting: *m, Notes: notes, NotesMarkdown: meetingnotes.Markdown(m, notes), Items: items, NoteTargets: targets}, nil
+	return meetingView{Meeting: *m, Notes: notes, NotesMarkdown: meetingnotes.Markdown(m, notes, zone), Items: items, NoteTargets: targets}, nil
+}
+
+// officeZone is the office's time zone of the settings saved last
+// (meetings.time_zone); nil, UTC, with no settings.
+func officeZone(cs *config.Store) *time.Location {
+	if cs == nil {
+		return nil
+	}
+	cfg := cs.Get()
+	return cfg.Meetings.Location()
 }
 
 // registerMeetingRoutes serves the meetings: GET /api/meetings?date= (the
@@ -47,8 +59,9 @@ func meetingDetail(ctx context.Context, store SessionStore, m *storage.Meeting) 
 // /api/sessions reads a date), GET /api/meetings/{id}, and POST
 // /api/meetings, which makes an ended meeting over the sessions that
 // started in its bounds: a recording replayed for a quality check, or a
-// meeting held without "Wispr".
-func registerMeetingRoutes(mux routeMux, store SessionStore) {
+// meeting held without "Wispr". A meeting's notes are dated in the office's
+// time zone of cs.
+func registerMeetingRoutes(mux routeMux, store SessionStore, cs *config.Store) {
 	mux.HandleFunc("GET /api/meetings", func(w http.ResponseWriter, r *http.Request) {
 		date := r.URL.Query().Get("date")
 		if date == "" {
@@ -72,7 +85,7 @@ func registerMeetingRoutes(mux routeMux, store SessionStore) {
 			writeJSONError(w, status, fmt.Sprintf("get meeting: %v", err))
 			return
 		}
-		view, err := meetingDetail(r.Context(), store, &m)
+		view, err := meetingDetail(r.Context(), store, &m, officeZone(cs))
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("get meeting: %v", err))
 			return
@@ -112,7 +125,7 @@ func registerMeetingRoutes(mux routeMux, store SessionStore) {
 			}
 			return
 		}
-		view, err := meetingDetail(r.Context(), store, &m)
+		view, err := meetingDetail(r.Context(), store, &m, officeZone(cs))
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("read the meeting made: %v", err))
 			return

@@ -67,7 +67,10 @@ type MeetingRunner struct {
 	Announce func(ctx context.Context, meetingID string) error
 	// Sync puts each meeting's current notes version on Drive
 	// (gdrive.Orchestrator.SyncMeetings), and returns nil with Drive off.
-	Sync   func(ctx context.Context) error
+	Sync func(ctx context.Context) error
+	// Zone is the office's time zone (meetings.time_zone), which dates the
+	// meeting in each document; nil dates it in UTC.
+	Zone   func() *time.Location
 	Logger *slog.Logger
 	Now    func() time.Time
 }
@@ -89,6 +92,13 @@ func (r *MeetingRunner) logger() *slog.Logger {
 		return slog.Default()
 	}
 	return r.Logger
+}
+
+func (r *MeetingRunner) zone() *time.Location {
+	if r.Zone == nil {
+		return nil
+	}
+	return r.Zone()
 }
 
 // closeSilentMeeting ends the open meeting at its last speech once
@@ -237,10 +247,10 @@ func (r *MeetingRunner) writeNoteTarget(ctx context.Context, docs DocumentWriter
 		if target.WrittenVersion == 0 || target.WithdrawalWritten {
 			return
 		}
-		body = meetingnotes.Withdrawal(m, target.WithdrawnBy)
+		body = meetingnotes.Withdrawal(m, target.WithdrawnBy, r.zone())
 		mark = func() error { return r.Store.MarkNoteWithdrawalWritten(ctx, m.ID, target.Key, target.ArtifactSlug) }
 	case notes != nil && target.WrittenVersion < m.NotesVersion:
-		body = meetingnotes.Document(m, notes, target.Requester)
+		body = meetingnotes.Document(m, notes, target.Requester, r.zone())
 		mark = func() error {
 			return r.Store.MarkNoteWritten(ctx, m.ID, target.Key, target.ArtifactSlug, m.NotesVersion)
 		}

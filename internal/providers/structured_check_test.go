@@ -100,8 +100,8 @@ func TestAGatewayCheckAsksForASummarysStructuredOutput(t *testing.T) {
 		properties, _ := inner["properties"].(map[string]any)
 		actions, _ := properties["action_items"].(map[string]any)
 		items, _ := actions["items"].(map[string]any)
-		if format["type"] != "json_schema" || schema["strict"] != true || actions["type"] != "array" || fmt.Sprint(items["required"]) != "[due item_id owner text time]" {
-			t.Errorf("the summarization call's response_format = %v; want a strict json_schema whose action_items is a list of {item_id, text, owner, due, time}", format)
+		if format["type"] != "json_schema" || schema["strict"] != true || actions["type"] != "array" || fmt.Sprint(items["required"]) != "[contact due item_id owner text time]" {
+			t.Errorf("the summarization call's response_format = %v; want a strict json_schema whose action_items is a list of {item_id, text, owner, contact, due, time}", format)
 		}
 		if f.bodies["chat-example"]["response_format"] != nil {
 			t.Errorf("the Concierge's call carries a response_format %v; its client sends none", f.bodies["chat-example"]["response_format"])

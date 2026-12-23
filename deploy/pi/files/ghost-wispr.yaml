@@ -160,6 +160,10 @@ concierge:
   model: vertex/gemini-3.5-flash-lite
   dispatch_url: https://dispatch.tail12ec1c.ts.net
   envoy_url: http://envoy-hub.tail12ec1c.ts.net:9020
+# After a meeting, the follow-up of its action items files, and asks about, the items of a meeting
+# that names no issue under this standing issue (README "Meeting voice").
+meetings:
+  follow_up_issue: INFRA-9531
 # What the Pi gives the call bridge in its first message: the bot's name, the notices the bot posts
 # in the meeting's chat (each at most 500 characters, a paused notice with the resume hint or
 # office_only after it too), and the jitter buffer's target, which both sides use: 40 to 260 ms, or

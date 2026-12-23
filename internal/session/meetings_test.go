@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,6 +17,10 @@ import (
 )
 
 var runnerClock = time.Date(2026, 11, 19, 15, 0, 0, 0, time.UTC)
+
+// runnerZone is the rig's office time zone, in which a meeting at
+// runnerClock is on the next day, so a document that dates it by UTC shows.
+var runnerZone = time.FixedZone("UTC+14", 14*60*60)
 
 func meetingRunnerStore(t *testing.T) *storage.SQLiteStore {
 	t.Helper()
@@ -145,7 +150,8 @@ func newRunnerRig(t *testing.T) *runnerRig {
 			r.syncs++
 			return nil
 		},
-		Now: func() time.Time { return r.now },
+		Zone: func() *time.Location { return runnerZone },
+		Now:  func() time.Time { return r.now },
 	}
 	return r
 }
@@ -274,11 +280,11 @@ func TestMeetingRunnerWritesTheNotesToEachIssue(t *testing.T) {
 	r := newRunnerRig(t)
 	ctx := t.Context()
 	m := closedMeeting(t, r.store, "s1", "Shall we start?", "The train leaves Thursday.")
-	slug := "meeting-" + runnerClock.Format("2006-01-02")
-	if err := r.store.AddNoteTarget(ctx, m.ID, "OPS-12", "Ada", runnerClock); err != nil {
+	slug := "meeting-2026-11-20"
+	if err := r.store.AddNoteTarget(ctx, m.ID, "OPS-12", "Ada", runnerClock, runnerZone); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.store.AddNoteTarget(ctx, m.ID, "OPS-13", "Ada", runnerClock); err != nil {
+	if err := r.store.AddNoteTarget(ctx, m.ID, "OPS-13", "Ada", runnerClock, runnerZone); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.store.RemoveNoteTarget(ctx, m.ID, "OPS-13", "Ada", runnerClock); err != nil {
@@ -306,7 +312,10 @@ func TestMeetingRunnerWritesTheNotesToEachIssue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []documentPut{{"OPS-12", slug, meetingnotes.Document(&stored, notes, "Ada")}}
+	want := []documentPut{{"OPS-12", slug, meetingnotes.Document(&stored, notes, "Ada", runnerZone)}}
+	if !strings.HasSuffix(strings.TrimSpace(want[0].body), "in the meeting of 2026-11-20") {
+		t.Fatalf("the document's attribution = %q, want the meeting's day in the office", want[0].body)
+	}
 	if !slices.Equal(r.docs.puts, want) {
 		t.Fatalf("documents written = %+v, want version 1 on OPS-12 alone", r.docs.puts)
 	}
@@ -326,7 +335,7 @@ func TestMeetingRunnerWritesTheNotesToEachIssue(t *testing.T) {
 	}
 	r.runner.Pass(ctx)
 	withdrawn := readRunnerMeeting(t, r.store, m.ID)
-	if len(r.docs.puts) != 3 || r.docs.puts[2] != (documentPut{"OPS-12", slug, meetingnotes.Withdrawal(&withdrawn, "Ben")}) {
+	if len(r.docs.puts) != 3 || r.docs.puts[2] != (documentPut{"OPS-12", slug, meetingnotes.Withdrawal(&withdrawn, "Ben", runnerZone)}) {
 		t.Fatalf("after the withdrawal the documents are %+v; want one last version on OPS-12 saying Ben withdrew the notes", r.docs.puts)
 	}
 	r.deleteIn(t, "s1")

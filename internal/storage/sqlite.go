@@ -1232,6 +1232,9 @@ func (s *SQLiteStore) init(dbPath string) error {
 	if err := migrateMeetings(s.db); err != nil {
 		return err
 	}
+	if err := s.migrateMeetingFollowUp(); err != nil {
+		return err
+	}
 
 	// A session that owed Drive a replacement before the folder ledger
 	// existed owes it for its own folder and each merged source's that has

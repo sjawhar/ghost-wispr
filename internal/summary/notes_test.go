@@ -163,3 +163,70 @@ func TestNotesSchemaIsStrict(t *testing.T) {
 		t.Fatal("NotesSchema is not strict")
 	}
 }
+
+// actionItemSchema is the schema of one action item in NotesSchema.
+func actionItemSchema(t *testing.T) map[string]any {
+	t.Helper()
+	list, _ := NotesSchema()["properties"].(map[string]any)["action_items"].(map[string]any)
+	item, _ := list["items"].(map[string]any)
+	if item == nil {
+		t.Fatal("NotesSchema has no action item")
+	}
+	return item
+}
+
+// TestNotesSchemaAsksForEachActionItemFieldTheModelWrites fails if the
+// notes' schema leaves out a field of storage.NotesActionItem other than
+// the settlement and filed key the store fills, such as the contact of an
+// owner outside Theorem.
+func TestNotesSchemaAsksForEachActionItemFieldTheModelWrites(t *testing.T) {
+	properties, _ := actionItemSchema(t)["properties"].(map[string]any)
+	fields := reflect.TypeFor[storage.NotesActionItem]()
+	for i := range fields.NumField() {
+		name, _, _ := strings.Cut(fields.Field(i).Tag.Get("json"), ",")
+		if name == "settled" || name == "filed_key" {
+			continue
+		}
+		if _, ok := properties[name]; !ok {
+			t.Errorf("NotesSchema's action item does not ask for %q", name)
+		}
+	}
+}
+
+// TestTheNotesPromptExplainsEachActionItemField fails if the prompt's rule
+// for action items does not say what one of the schema's action item
+// fields holds (time has a rule of its own, for every list).
+func TestTheNotesPromptExplainsEachActionItemField(t *testing.T) {
+	rules := BuildNotesMessages(meetingText())[0].Content
+	var line string
+	for l := range strings.SplitSeq(rules, "\n") {
+		if strings.HasPrefix(l, "- action_items:") {
+			line = l
+		}
+	}
+	properties, _ := actionItemSchema(t)["properties"].(map[string]any)
+	for name := range properties {
+		if name == "time" {
+			if !strings.Contains(rules, "\n- time:") {
+				t.Error("the prompt has no rule for time")
+			}
+			continue
+		}
+		if !strings.Contains(line, name) {
+			t.Errorf("the prompt's rule for action items does not explain %q:\n%s", name, line)
+		}
+	}
+}
+
+// TestMeetingNotesTakeAnOutsideOwnersContact fails if the Theorem contact
+// the model names for an owner outside Theorem does not reach the notes.
+func TestMeetingNotesTakeAnOutsideOwnersContact(t *testing.T) {
+	answer := strings.Replace(goodNotesAnswer, `"owner":"Aditya",`, `"owner":"Aditya","contact":"Priya",`, 1)
+	got, err := notesSummarizer(t, &mockLLMClient{response: answer}).MeetingNotes(context.Background(), meetingText())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Notes.ActionItems) != 1 || got.Notes.ActionItems[0].Contact != "Priya" || got.Notes.ActionItems[0].Owner != "Aditya" {
+		t.Fatalf("action items = %+v, want Aditya's with contact Priya", got.Notes.ActionItems)
+	}
+}

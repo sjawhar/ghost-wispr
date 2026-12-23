@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
@@ -18,22 +19,23 @@ import (
 // Document is the text of the document a meeting's notes are on an issue
 // as: the notes as Markdown writes them, then the attribution every text
 // Ghost Wispr writes to Dispatch ends with, naming requester ("" when no
-// name was heard) and the meeting's date. It is the one renderer of that
-// document, and the meeting runner (session.MeetingRunner) its one writer.
-func Document(m *storage.Meeting, n *storage.Notes, requester string) string {
-	return strings.TrimRight(Markdown(m, n), "\n") + "\n\n" + dispatch.Attribution(requester, m.StartAt) + "\n"
+// name was heard) and the meeting's day in zone, the office's time zone
+// (storage.MeetingDay). It is the one renderer of that document, and the
+// meeting runner (session.MeetingRunner) its one writer.
+func Document(m *storage.Meeting, n *storage.Notes, requester string, zone *time.Location) string {
+	return strings.TrimRight(Markdown(m, n, zone), "\n") + "\n\n" + dispatch.Attribution(requester, storage.MeetingDay(m.StartAt, zone)) + "\n"
 }
 
 // Withdrawal is the last version of the notes document on an issue whose
 // notes someone withdrew (storage.RemoveNoteTarget), naming by ("" when no
-// name was heard) and the meeting's date. Dispatch keeps every version of a
-// document and lets the unit delete none, so this version is how the issue
-// stops showing the notes.
-func Withdrawal(m *storage.Meeting, by string) string {
+// name was heard) and the meeting's day in zone. Dispatch keeps every
+// version of a document and lets the unit delete none, so this version is
+// how the issue stops showing the notes.
+func Withdrawal(m *storage.Meeting, by string, zone *time.Location) string {
 	if by == "" {
 		by = "a person in the meeting"
 	}
-	return "These notes were withdrawn at the request of " + by + ", in the meeting of " + m.StartAt.UTC().Format("2006-01-02") + ".\n"
+	return "These notes were withdrawn at the request of " + by + ", in the meeting of " + storage.MeetingDay(m.StartAt, zone) + ".\n"
 }
 
 // quoteRun is how many words in a row a notes text may share with the
@@ -98,7 +100,7 @@ func Check(title string, n *storage.Notes, lines []string) error {
 		a := &n.ActionItems[i]
 		name := fmt.Sprintf("action item %d", i+1)
 		timed(name, a.Text, a.Time)
-		texts = append(texts, field{name + "'s owner", a.Owner}, field{name + "'s date", a.Due})
+		texts = append(texts, field{name + "'s owner", a.Owner}, field{name + "'s contact", a.Contact}, field{name + "'s date", a.Due})
 	}
 	for i := range n.OpenQuestions {
 		q := &n.OpenQuestions[i]
@@ -173,16 +175,17 @@ var howNamed = map[string]string{
 	storage.NamedInferred:  "name inferred",
 }
 
-// Markdown is meeting m's notes n as a person reads them: its title, when
-// it was and the issues it is about, then its attendees, bottom line,
-// decisions, action items, open questions and a section for each topic.
-// With no notes (n nil: not made yet, or emptied by a deletion, a merge or
-// a later refinement) it says so.
-func Markdown(m *storage.Meeting, n *storage.Notes) string {
+// Markdown is meeting m's notes n as a person reads them: its title (for a
+// meeting with none, its day in zone, the office's time zone), when it was
+// and the issues it is about, then its attendees, bottom line, decisions,
+// action items, open questions and a section for each topic. With no notes
+// (n nil: not made yet, or emptied by a deletion, a merge or a later
+// refinement) it says so.
+func Markdown(m *storage.Meeting, n *storage.Notes, zone *time.Location) string {
 	var b strings.Builder
 	title := m.Title
 	if title == "" {
-		title = "Meeting of " + m.StartAt.UTC().Format("2006-01-02")
+		title = "Meeting of " + storage.MeetingDay(m.StartAt, zone)
 	}
 	b.WriteString("# " + title + "\n\n")
 	when := m.StartAt.UTC().Format("2006-01-02 15:04")
@@ -221,7 +224,12 @@ func Markdown(m *storage.Meeting, n *storage.Notes) string {
 	lines = nil
 	for _, a := range n.ActionItems {
 		owner := a.Owner
-		if owner == "" {
+		switch {
+		case owner != "" && a.Contact != "":
+			owner += " (outside Theorem; contact: " + a.Contact + ")"
+		case a.Contact != "":
+			owner = "No owner yet (contact: " + a.Contact + ")"
+		case owner == "":
 			owner = "No owner yet"
 		}
 		line := owner + ": " + a.Text

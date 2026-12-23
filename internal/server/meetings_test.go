@@ -96,7 +96,7 @@ func meetingWithNotes(t *testing.T, store *storage.SQLiteStore) storage.Meeting 
 	if version, err := store.StoreMeetingNotes(ctx, m.ID, generation, "Release planning", releaseNotes()); err != nil || version != 1 {
 		t.Fatalf("StoreMeetingNotes = %d, %v; want version 1", version, err)
 	}
-	if err := store.AddNoteTarget(ctx, m.ID, "INFRA-12", "Sami", meetingDay.Add(10*time.Hour+30*time.Second)); err != nil {
+	if err := store.AddNoteTarget(ctx, m.ID, "INFRA-12", "Sami", meetingDay.Add(10*time.Hour+30*time.Second), nil); err != nil {
 		t.Fatalf("AddNoteTarget: %v", err)
 	}
 	return m

@@ -184,6 +184,12 @@ summarization:
 #   model: vertex/gemini-3.5-flash-lite
 #   dispatch_url: https://dispatch.example.test
 #   envoy_url: http://envoy.example.test:9020
+# After a meeting, the follow-up of its action items files, and asks about, the items of a meeting
+# that names no issue under this Dispatch issue; without it, such a meeting is not followed up. It
+# reads relative dates, and tells which day an item is due, in the office's time zone.
+# meetings:
+#   follow_up_issue: ABC-12
+#   time_zone: America/Los_Angeles
 
 # Garbage collection
 # gc_enabled: false
