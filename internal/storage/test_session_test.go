@@ -95,9 +95,8 @@ func TestATestSessionIsLeftOutOfEveryPassThatSendsItsWordsOffTheUnit(t *testing.
 		t.Errorf("EnqueueEnvoyLifecycleEvent of the ordinary session: %v", err)
 	}
 
-	// The summary: the backfill's list and claim, the transcript every
-	// summary reads (CanonicalizeForSummaryAt), and the one a preset's test
-	// reads (CanonicalizeForSummary).
+	// The summary: the backfill's list and claim, and the transcript every
+	// summary, and a preset's test, reads.
 	ids, err := store.GetSessionsForBackfill()
 	if err != nil {
 		t.Fatalf("GetSessionsForBackfill: %v", err)
@@ -106,14 +105,11 @@ func TestATestSessionIsLeftOutOfEveryPassThatSendsItsWordsOffTheUnit(t *testing.
 	if _, err := store.StartBackfillSummary(test); !errors.Is(err, sql.ErrNoRows) {
 		t.Errorf("StartBackfillSummary of the test session = %v, want sql.ErrNoRows", err)
 	}
-	if _, _, _, err := store.CanonicalizeForSummary(test); !errors.Is(err, ErrTestSession) {
-		t.Errorf("CanonicalizeForSummary of the test session = %v, want ErrTestSession", err)
-	}
 	if _, _, _, err := store.CanonicalizeForSummaryAt(test); !errors.Is(err, ErrTestSession) {
 		t.Errorf("CanonicalizeForSummaryAt of the test session = %v, want ErrTestSession", err)
 	}
-	if _, labeled, _, err := store.CanonicalizeForSummary(ordinary); err != nil || !strings.Contains(labeled, "the words of "+ordinary) {
-		t.Errorf("CanonicalizeForSummary of the ordinary session = %q, %v; want its words", labeled, err)
+	if _, labeled, _, err := store.CanonicalizeForSummaryAt(ordinary); err != nil || !strings.Contains(labeled, "the words of "+ordinary) {
+		t.Errorf("CanonicalizeForSummaryAt of the ordinary session = %q, %v; want its words", labeled, err)
 	}
 
 	// A refinement's claim, which every refinement makes before it sends the

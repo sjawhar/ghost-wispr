@@ -320,20 +320,11 @@ func readBatchSummarySessions(store *storage.SQLiteStore, sessionIDs []string) (
 
 // completeEmptySummaries completes, empty, the summary of each session whose
 // transcript was empty (emptyTranscripts, with the transcript generation and
-// revision read with it): an empty summary keeps the session's summary, and
-// is the summary of the revision read, not of a refinement published since
-// (storage's UpdateSummaryAtRead). A session whose text a deletion changed
-// since is left to the summary run of that change. One whose completion was
-// not stored is pending again (endSummaryAttempt).
+// revision read with it), as completeEmptySummary does. A session whose text
+// a deletion changed since is left to the summary run of that change.
 func completeEmptySummaries(store *storage.SQLiteStore, emptyTranscripts map[string]storage.SummaryRead) {
 	for id, read := range emptyTranscripts {
-		attempt, err := store.StartEmptySummaryAtGeneration(id, read.Generation)
-		if err != nil {
-			continue
-		}
-		if store.UpdateSummaryAtRead(id, "", "", storage.SummaryCompleted, "", "{}", "", read) != nil {
-			endSummaryAttempt(context.Background(), store, id, attempt)
-		}
+		_ = completeEmptySummary(context.Background(), store, id, read)
 	}
 }
 

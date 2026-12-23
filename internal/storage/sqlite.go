@@ -2361,22 +2361,6 @@ func (s *SQLiteStore) Canonicalize(sessionID string) (string, int, error) {
 	return transcript, read.Generation, err
 }
 
-// CanonicalizeForSummary is Canonicalize, and also returns, read in the same
-// transaction, the transcript a summary reads: each segment on a line of its
-// own after its speaker's label (transcribe.Segment.SpeakerLine), so the
-// model names a speaker by the id the session stores the name under. The
-// canonical transcript, the one stored and the one search indexes, has no
-// labels. A refinement published before refinements kept their words
-// (refined_revision 0) left the live segments, which are not its text: such
-// a session is summarized from its refined text, unlabelled. A test
-// session's transcript is refused with ErrTestSession (CreateTestSession):
-// every summary reads its text here, through CanonicalizeForSummaryAt, and
-// so does the settings page's test of a preset, so no summarizer receives it.
-func (s *SQLiteStore) CanonicalizeForSummary(sessionID string) (canonical, labeled string, generation int, err error) {
-	canonical, labeled, read, err := s.canonicalize(sessionID, true, nil)
-	return canonical, labeled, read.Generation, err
-}
-
 // SummaryRead is what a summary's writer read in the same transaction as the
 // text it summarizes: the transcript generation (deletion_generation), which
 // fences its write against a deletion, and revision (refined_revision), the
@@ -2385,9 +2369,18 @@ type SummaryRead struct {
 	Generation, Revision int
 }
 
-// CanonicalizeForSummaryAt is CanonicalizeForSummary, and also returns the
-// transcript revision read in the same transaction, for a summarizer's write
-// (UpdateSummaryAtRead).
+// CanonicalizeForSummaryAt is Canonicalize, and also returns, read in the
+// same transaction, the transcript a summary reads: each segment on a line of
+// its own after its speaker's label (transcribe.Segment.SpeakerLine), so the
+// model names a speaker by the id the session stores the name under, with
+// the transcript generation and revision read with it, for a summarizer's
+// write (UpdateSummaryAtRead). The canonical transcript, the one stored and
+// the one search indexes, has no labels. A refinement published before
+// refinements kept their words (refined_revision 0) left the live segments,
+// which are not its text: such a session is summarized from its refined
+// text, unlabelled. A test session's transcript is refused with
+// ErrTestSession (CreateTestSession): every summary reads its text here, and
+// so does the settings page's test of a preset, so no summarizer receives it.
 func (s *SQLiteStore) CanonicalizeForSummaryAt(sessionID string) (canonical, labeled string, read SummaryRead, err error) {
 	return s.canonicalize(sessionID, true, nil)
 }

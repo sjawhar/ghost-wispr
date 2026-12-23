@@ -69,7 +69,7 @@ deletion waits for the transaction; canonicalization does not retry after a
 deletion. Callers use the returned text and generation together rather than
 reading the canonical transcript again.
 
-`storage.CanonicalizeForSummary(sessionID)` (and `CanonicalizeForSummaryAt`, which also returns the transcript revision read with the text) is `Canonicalize` that also
+`storage.CanonicalizeForSummaryAt(sessionID)` is `Canonicalize` that also
 returns, from the same transaction, the transcript every summary path reads
 (the session's end, Resummarize, a merged session, the backlog online, a
 summary batch job, a preset's test): each segment on a line of its own after
@@ -79,7 +79,9 @@ it is published. A session refined before refinements kept their words
 (`refined_revision` 0) still has its live segments, which are not the refined
 text, so it is summarized from the refined text without labels. The
 summarizer counts words and makes a title from the transcript without the
-labels (`transcribe.WithoutSpeakerLabels`).
+labels (`transcribe.WithoutSpeakerLabels`). It also returns the transcript
+generation and revision read with the text (`storage.SummaryRead`), which
+the summary is stored at (`UpdateSummaryAtRead`).
 
 ### FTS5 Index
 

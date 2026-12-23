@@ -124,13 +124,8 @@ func summarizeMergedSession(ctx context.Context, store *storage.SQLiteStore, sum
 	}
 	stored := false // endSummaryAttempt has nothing to release once the summary is stored
 	if strings.TrimSpace(transcript) == "" {
-		attempt, err := store.StartEmptySummaryAtGeneration(sessionID, read.Generation)
-		if err != nil {
+		if err := completeEmptySummary(ctx, store, sessionID, read); err != nil {
 			slog.Warn("failed to start empty summary for merged session", "session_id", sessionID, "error", err)
-			return
-		}
-		if store.UpdateSummaryAtRead(sessionID, "", "", storage.SummaryCompleted, "", "{}", "", read) != nil {
-			endSummaryAttempt(ctx, store, sessionID, attempt)
 		}
 		return
 	}
@@ -183,13 +178,8 @@ func summarizeBackfillSession(ctx context.Context, store *storage.SQLiteStore, s
 		return
 	}
 	if strings.TrimSpace(transcript) == "" {
-		attempt, err := store.StartEmptySummaryAtGeneration(id, read.Generation)
-		if err != nil {
+		if err := completeEmptySummary(ctx, store, id, read); err != nil {
 			slog.Warn("failed to start empty summary for session", "session_id", id, "error", err)
-			return
-		}
-		if store.UpdateSummaryAtRead(id, "", "", storage.SummaryCompleted, "", "{}", "", read) != nil {
-			endSummaryAttempt(ctx, store, id, attempt)
 		}
 		return
 	}
@@ -238,6 +228,25 @@ func cutOffByTheStop(ctx context.Context) bool {
 		return true
 	}
 	return false
+}
+
+// completeEmptySummary completes, empty, the summary of session id, whose
+// transcript read with read was empty: an empty summary keeps the session's
+// summary, and is the summary of the transcript revision read, not of a
+// refinement published since (storage's UpdateSummaryAtRead). It returns the
+// error of a start the store refused (storage's StartEmptySummaryAtGeneration:
+// a deletion changed the text since, and that change's summary run has the
+// session). A completion the store refused leaves the summary pending again
+// (endSummaryAttempt).
+func completeEmptySummary(ctx context.Context, store *storage.SQLiteStore, id string, read storage.SummaryRead) error {
+	attempt, err := store.StartEmptySummaryAtGeneration(id, read.Generation)
+	if err != nil {
+		return err
+	}
+	if store.UpdateSummaryAtRead(id, "", "", storage.SummaryCompleted, "", "{}", "", read) != nil {
+		endSummaryAttempt(ctx, store, id, attempt)
+	}
+	return nil
 }
 
 // endSummaryAttempt ends summary attempt attempt, which a worker started on
@@ -384,7 +393,7 @@ func presetTester(cfgStore interface{ Get() config.Config }, store *storage.SQLi
 			return "", fmt.Errorf("preset %q not found", presetName)
 		}
 
-		_, transcript, _, err := store.CanonicalizeForSummary(sessionID)
+		_, transcript, _, err := store.CanonicalizeForSummaryAt(sessionID)
 		if err != nil {
 			return "", err
 		}

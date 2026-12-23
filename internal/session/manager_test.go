@@ -343,17 +343,19 @@ func (s *storeMock) Canonicalize(sessionID string) (string, int, error) {
 	return s.canonicalTranscript[sessionID], s.canonicalizeGeneration[sessionID], nil
 }
 
-// CanonicalizeForSummary is Canonicalize, with the transcript a summary
+// CanonicalizeForSummaryAt is Canonicalize, with the transcript a summary
 // reads: the refined text, or each live segment after its speaker's label.
-func (s *storeMock) CanonicalizeForSummary(sessionID string) (string, string, int, error) {
+// The double keeps no transcript revisions.
+func (s *storeMock) CanonicalizeForSummaryAt(sessionID string) (string, string, storage.SummaryRead, error) {
 	canonical, generation, err := s.Canonicalize(sessionID)
 	if err != nil {
-		return "", "", 0, err
+		return "", "", storage.SummaryRead{}, err
 	}
+	read := storage.SummaryRead{Generation: generation}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.transcriptSource[sessionID] == "refined" {
-		return canonical, canonical, generation, nil
+		return canonical, canonical, read, nil
 	}
 	var b strings.Builder
 	for i := range s.segments[sessionID] {
@@ -363,14 +365,7 @@ func (s *storeMock) CanonicalizeForSummary(sessionID string) (string, string, in
 		b.WriteString(s.segments[sessionID][i].SpeakerLine())
 		b.WriteByte('\n')
 	}
-	return canonical, b.String(), generation, nil
-}
-
-// CanonicalizeForSummaryAt is CanonicalizeForSummary, with the generation it
-// read; the double keeps no transcript revisions.
-func (s *storeMock) CanonicalizeForSummaryAt(sessionID string) (string, string, storage.SummaryRead, error) {
-	canonical, labeled, generation, err := s.CanonicalizeForSummary(sessionID)
-	return canonical, labeled, storage.SummaryRead{Generation: generation}, err
+	return canonical, b.String(), read, nil
 }
 
 type recorderMock struct {
