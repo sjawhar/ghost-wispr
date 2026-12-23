@@ -24,13 +24,12 @@ import (
 // clock, and the teardown does not end until Close has returned. Close must
 // return once the clock reaches 400 ms after Close began: K1's 500 ms less
 // the 100 ms Close leaves for scheduling and return. How late a loaded host
-// then runs Close is the scheduler's, not Close's budget: on the wall clock,
-// a -race run at load ~1260 saw 614 ms (INFRA-7852). A write that slept
+// then runs Close is the scheduler's, not Close's budget. A write that slept
 // first raced the 100 ms deadline Close gives the write: on a loaded host the
-// bytes left after it, and the client sent no session.close (Sol's reviews of
-// #285, round 3, with a 90 ms sleep, and of #292). Now session.close reaches
-// the server however the host schedules the write, whose slowness still
-// counts against Close's budget: 150 ms is longer than the write's own 100 ms.
+// bytes left after it, and the client sent no session.close. session.close
+// reaches the server however the host schedules the write, whose slowness
+// still counts against Close's budget: 150 ms is longer than the write's own
+// 100 ms.
 func TestCloseSharesOneBudgetAcrossWriteAcknowledgementAndTeardown(t *testing.T) {
 	for _, delay := range []time.Duration{90 * time.Millisecond, 150 * time.Millisecond} {
 		t.Run(delay.String(), func(t *testing.T) {
@@ -161,19 +160,26 @@ func closeOnClock(t *testing.T, s *session, delay time.Duration) (*closeClock, *
 	socket.mu.Unlock()
 	s.clock = clock
 	// A Close still waiting when the test ends, as when it outlived its
-	// bound, gets its budget then: nothing else moves the clock, and the
-	// session's cleanup closes it again.
-	t.Cleanup(func() { clock.advance(time.Hour) })
+	// bound, gets its budget then, and a Close begun after it, as the
+	// session's cleanup's, gets its budget at once: nothing else moves the
+	// clock.
+	t.Cleanup(func() {
+		clock.mu.Lock()
+		clock.released = true
+		clock.mu.Unlock()
+		clock.advance(time.Hour)
+	})
 	return clock, socket
 }
 
 // closeClock is a session's clock in a test: Now moves only on advance, which
 // runs each timer due by then, in order, on the caller's goroutine.
 type closeClock struct {
-	mu     sync.Mutex
-	now    time.Time
-	timers []*closeTimer
-	set    chan struct{} // signalled as a timer is set
+	mu       sync.Mutex
+	now      time.Time
+	timers   []*closeTimer
+	set      chan struct{} // signalled as a timer is set
+	released bool          // the test has ended: a timer set from now on fires at once
 }
 
 type closeTimer struct {
@@ -197,6 +203,11 @@ func (c *closeClock) AfterFunc(d time.Duration, f func()) interface{ Stop() bool
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	t := &closeTimer{c: c, at: c.now.Add(d), f: f}
+	if c.released {
+		t.done = true
+		go f()
+		return t
+	}
 	c.timers = append(c.timers, t)
 	select {
 	case c.set <- struct{}{}:
