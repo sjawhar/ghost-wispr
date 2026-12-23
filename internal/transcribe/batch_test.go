@@ -305,30 +305,103 @@ func TestBatchRefinementReportsDeepgramResponseModel(t *testing.T) {
 	}
 }
 
-// The model a Deepgram answer reports is kept only when its name is a plain
-// token, and an error about the models names none of Deepgram's strings: the
-// error is logged, and kept on GET /api/status when a model pin fails.
-func TestADeepgramModelErrorQuotesNoName(t *testing.T) {
-	const planted = "quokka planted room word"
-	for _, tc := range []struct {
-		models []string
-		info   map[string]deepgramModelInfo
-	}{
-		{[]string{planted}, map[string]deepgramModelInfo{}},
-		{[]string{"id-1"}, map[string]deepgramModelInfo{"id-1": {Name: planted}}},
-		{[]string{"id-1", "id-2"}, map[string]deepgramModelInfo{"id-1": {Arch: "nova-3"}, "id-2": {Arch: "quokkaplantedroomword"}}},
-		{[]string{planted}, map[string]deepgramModelInfo{planted: {}}},
-	} {
-		model, err := deepgramResponseModel(tc.models, tc.info)
-		if err == nil {
-			t.Errorf("deepgramResponseModel(%q) = %q, want an error", tc.models, model)
-			continue
-		}
-		if strings.Contains(err.Error(), "quokka") {
-			t.Errorf("deepgramResponseModel(%q) error quotes Deepgram's strings: %v", tc.models, err)
-		}
+// TestDeepgramResponseModelIsItsOneTranscriptionModel fails if a refinement
+// reports any model but the transcription model of Deepgram's answer, accepts
+// an answer whose transcription model cannot be told apart, or refuses one
+// with an error that quotes Deepgram's strings: the error is logged, and kept
+// on GET /api/status when a model pin fails.
+func TestDeepgramResponseModelIsItsOneTranscriptionModel(t *testing.T) {
+	const (
+		transcriptionID = "058450e4-8111-486c-9a37-2fa6fd7b145a"
+		detectorID      = "4663b642-2a35-4f64-aead-49bd93f91ec0"
+		planted         = "quokka planted room word"
+		notPlain        = "deepgram response metadata.model_info names its transcription model in no plain token"
+	)
+	// The metadata Deepgram answers a refinement's request with: an entity
+	// detector, with no arch, beside the transcription model.
+	transcription := map[string]string{"name": "general-nova-3", "version": "2026-12-10.24791", "arch": "nova-3"}
+	detector := map[string]string{"name": "entity-detector", "version": "2026-10-16.69379"}
+	audioPath := filepath.Join(t.TempDir(), "session.mp3")
+	if err := os.WriteFile(audioPath, []byte("fake-audio"), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	if model, err := deepgramResponseModel([]string{"id-1"}, map[string]deepgramModelInfo{"id-1": {Arch: "nova-3"}}); err != nil || model != "nova-3" {
-		t.Errorf("deepgramResponseModel = %q, %v; want nova-3", model, err)
+	for _, tc := range []struct {
+		name    string
+		models  []string
+		info    map[string]map[string]string
+		want    string
+		refusal string
+	}{
+		{"the transcription model and an entity detector", []string{transcriptionID, detectorID},
+			map[string]map[string]string{transcriptionID: transcription, detectorID: detector}, "nova-3", ""},
+		{"one arch alone", []string{transcriptionID},
+			map[string]map[string]string{transcriptionID: transcription}, "nova-3", ""},
+		{"one arch under two ids", []string{"id-1", "id-2"},
+			map[string]map[string]string{"id-1": {"arch": "nova-3"}, "id-2": transcription}, "nova-3", ""},
+		{"two archs", []string{"id-1", "id-2"},
+			map[string]map[string]string{"id-1": {"arch": "nova-3"}, "id-2": {"arch": "nova-2"}}, "",
+			"deepgram response must report exactly one transcription model, got 2"},
+		{"no arch and one model", []string{"id-1"},
+			map[string]map[string]string{"id-1": {"name": "nova-2-example"}}, "nova-2-example", ""},
+		{"no arch and one name under two ids", []string{"id-1", "id-2"},
+			map[string]map[string]string{"id-1": {"name": "nova-2-example"}, "id-2": {"name": "nova-2-example"}}, "nova-2-example", ""},
+		{"no arch and two models", []string{"id-1", "id-2"},
+			map[string]map[string]string{"id-1": {"name": "general-nova-3"}, "id-2": {"name": "entity-detector"}}, "",
+			"deepgram response names 2 models and none carries an arch in metadata.model_info, so no transcription model can be told apart"},
+		{"an auxiliary entry whose id is missing from model_info", []string{transcriptionID, planted},
+			map[string]map[string]string{transcriptionID: transcription}, "",
+			"deepgram response metadata.models[1] names no model in metadata.model_info"},
+		{"no models", nil,
+			map[string]map[string]string{transcriptionID: transcription}, "", "deepgram response missing metadata.models"},
+		{"an arch in no plain token", []string{"id-1"},
+			map[string]map[string]string{"id-1": {"arch": planted}}, "", notPlain},
+		{"no arch and a name in no plain token", []string{"id-1"},
+			map[string]map[string]string{"id-1": {"name": planted}}, "", notPlain},
+		{"an auxiliary name in no plain token beside one arch", []string{transcriptionID, "id-2"},
+			map[string]map[string]string{transcriptionID: transcription, "id-2": {"name": planted}}, "nova-3", ""},
+		{"an auxiliary entry with no name beside one arch", []string{transcriptionID, "id-2"},
+			map[string]map[string]string{transcriptionID: transcription, "id-2": {}}, "nova-3", ""},
+		{"no arch and no name", []string{planted},
+			map[string]map[string]string{planted: {}}, "",
+			"deepgram response metadata.model_info for metadata.models[0] has no model identity"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			answer, err := json.Marshal(map[string]any{
+				"metadata": map[string]any{"models": tc.models, "model_info": tc.info},
+				"results": map[string]any{"channels": []any{map[string]any{
+					"alternatives": []any{map[string]string{"transcript": "hello"}},
+				}}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write(answer)
+			}))
+			t.Cleanup(server.Close)
+
+			result, err := NewDeepgramBatchTranscriber(DeepgramBatchConfig{Model: "nova-3", BaseURL: server.URL}).Transcribe(context.Background(), audioPath)
+			if tc.refusal == "" {
+				if err != nil || result.Model != tc.want {
+					t.Fatalf("Transcribe = model %q, %v; want model %q", result.Model, err, tc.want)
+				}
+				return
+			}
+			if err == nil || err.Error() != tc.refusal {
+				t.Fatalf("Transcribe = model %q, %v; want the refusal %q", result.Model, err, tc.refusal)
+			}
+			deepgramStrings := slices.Clone(tc.models)
+			for id, info := range tc.info {
+				deepgramStrings = append(deepgramStrings, id)
+				for _, value := range info {
+					deepgramStrings = append(deepgramStrings, value)
+				}
+			}
+			for _, s := range deepgramStrings {
+				if strings.Contains(tc.refusal, s) {
+					t.Errorf("the wanted refusal %q quotes Deepgram's %q", tc.refusal, s)
+				}
+			}
+		})
 	}
 }

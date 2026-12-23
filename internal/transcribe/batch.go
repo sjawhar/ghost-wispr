@@ -183,35 +183,48 @@ func (d *deepgramBatchTranscriber) transcribe(ctx context.Context, audioPath str
 }
 
 // deepgramResponseModel is the one transcription model a Deepgram answer
-// reports. Its errors name none of Deepgram's strings, and a model whose name
-// is no plain token (providererr.Token) is refused: the name goes into
-// errors and status warnings about a refinement's model.
+// reports, told apart by its arch: Deepgram lists auxiliary models, such as an
+// entity detector, beside the transcription model, and they carry none. Its
+// errors name none of Deepgram's strings, and a model whose name is no plain
+// token (providererr.Token) is refused: the name goes into errors and status
+// warnings about a refinement's model.
 func deepgramResponseModel(models []string, modelInfo map[string]deepgramModelInfo) (string, error) {
 	if len(models) == 0 {
 		return "", fmt.Errorf("deepgram response missing metadata.models")
 	}
-	names := make([]string, 0, len(models))
+	var archs, names []string
 	for i, id := range models {
 		info, ok := modelInfo[id]
 		if !ok {
 			return "", fmt.Errorf("deepgram response metadata.models[%d] names no model in metadata.model_info", i)
 		}
-		name := strings.TrimSpace(info.Arch)
-		if name == "" {
-			name = strings.TrimSpace(info.Name)
+		if arch := strings.TrimSpace(info.Arch); arch != "" {
+			archs = append(archs, arch)
+		} else {
+			names = append(names, strings.TrimSpace(info.Name))
 		}
-		if name == "" {
+	}
+	var model string
+	if len(archs) > 0 {
+		slices.Sort(archs)
+		archs = slices.Compact(archs)
+		if len(archs) != 1 {
+			return "", fmt.Errorf("deepgram response must report exactly one transcription model, got %d", len(archs))
+		}
+		model = archs[0]
+	} else {
+		if i := slices.Index(names, ""); i >= 0 {
 			return "", fmt.Errorf("deepgram response metadata.model_info for metadata.models[%d] has no model identity", i)
 		}
-		if providererr.Token(name) == "" {
-			return "", fmt.Errorf("deepgram response metadata.model_info for metadata.models[%d] names its model in no plain token", i)
+		slices.Sort(names)
+		names = slices.Compact(names)
+		if len(names) != 1 {
+			return "", fmt.Errorf("deepgram response names %d models and none carries an arch in metadata.model_info, so no transcription model can be told apart", len(names))
 		}
-		names = append(names, name)
+		model = names[0]
 	}
-	slices.Sort(names)
-	names = slices.Compact(names)
-	if len(names) != 1 {
-		return "", fmt.Errorf("deepgram response must report exactly one transcription model, got %d", len(names))
+	if providererr.Token(model) == "" {
+		return "", fmt.Errorf("deepgram response metadata.model_info names its transcription model in no plain token")
 	}
-	return names[0], nil
+	return model, nil
 }
