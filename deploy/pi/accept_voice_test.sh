@@ -9,12 +9,12 @@
 # --env).
 #
 # The fake voice reacts to each injected clip by writing a timeline: /ws events, voice timing lines,
-# log lines, the sounds the speaker plays, and the questions to agents. A stop cuts a sound and the
-# events it would still have caused. The fake curl streams /ws from the timeline, the fake journalctl
-# prints its journal, the fake arecord writes its sounds into a recording, and the fake service writes
-# the speaker's /proc status from it. With that status, the service applies the voice's stops and
-# XRUNs itself, so that what the driver reads does not hang on how soon a loaded machine runs a fake:
-# a stop line comes only once the status shows the drop, and an XRUN lasts exactly one read of the
+# log lines and the sounds the speaker plays. A stop cuts a sound and the events it would still have
+# caused. The fake curl streams /ws from the timeline, the fake journalctl prints its journal, the
+# fake arecord writes its sounds into a recording, and the fake service writes the speaker's /proc
+# status from it. With that status, the service applies the voice's stops and XRUNs itself, so that
+# what the driver reads does not hang on how soon a loaded machine runs a fake: a stop line comes
+# only once the status shows the drop, and an XRUN lasts exactly one read of the
 # status. The fake journalctl is the Pi's: it has no user journal, the system journal needs root,
 # and each record goes through logging.New, the logger the service writes its journal with
 # (deploy/pi/journalrecords), so a driver that reads another journal, another process's lines or
@@ -131,10 +131,11 @@ fi
 # overrides, a value with a tab and two spaces, and no newline at the end, so that a restore that is
 # not byte for byte shows.
 readonly original_env=$'# Ghost Wispr settings\nGHOST_WISPR_DEEPGRAM_API_KEY=example-not-a-key\nGHOST_WISPR_DISPATCH_TOKEN="good-token"\nGHOST_WISPR_ADDR=127.0.0.1:8080\nGHOST_WISPR_VOICE_ENABLED=false\nGHOST_WISPR_NOTE="two  spaces\tand a tab"\nLAST_LINE=no-newline'
-# The config each case starts with. Its providers are written as yaml.v3 writes them and as a person
-# may: one with its api after a nested auth, one with its auth in flow style, so that the step that
-# reads a provider's api reads it at the provider's own level.
-readonly config_yaml=$'db_path: data/ghost-wispr.db\nspeaker_device: J75\nmic_device: J75\nproviders:\n  vertex:\n    api: vertex\n    project: example-project\n    auth:\n      kind: google\n  vertex-us:\n    api: vertex\n    project: example-project\n    location: us\n    auth: {kind: google}\n  deepgram:\n    auth:\n      kind: api_key\n      env: GHOST_WISPR_DEEPGRAM_API_KEY\n    api: deepgram\ntts:\n  model: vertex-us/gemini-3.8-flash-tts\n  voice: Kore\nvoice:\n  enabled: false\nconcierge:\n  dispatch_url: https://dispatch.example\n  envoy_url: http://envoy.example:9020\n'
+# The config each case starts with, as the Pi's ghost-wispr.yaml holds it: its providers written as
+# yaml.v3 writes them and as a person may (an api after a nested auth, an auth in flow style), its
+# tts and voice sections, and the devices and the voice's Dispatch and Envoy URLs the steps read
+# (setting).
+readonly config_yaml=$'db_path: data/ghost-wispr.db\nspeaker_device: J75\nmic_device: J75\nproviders:\n  vertex:\n    api: vertex\n    project: example-project\n    auth:\n      kind: google\n  vertex-us:\n    api: vertex\n    project: example-project\n    location: us\n    auth: {kind: google}\n  deepgram:\n    auth:\n      kind: api_key\n      env: GHOST_WISPR_DEEPGRAM_API_KEY\n    api: deepgram\ntts:\n  model: vertex-us/gemini-3.8-flash-tts\n  voice: Kore\nvoice:\n  enabled: false\n  dispatch_url: https://dispatch.example\n  envoy_url: http://envoy.example:9020\n'
 
 cat >"$fakepi_lib" <<'EOF'
 """The fake Pi of accept_voice_test.sh: every fake command, chosen by its first argument (main).
@@ -246,11 +247,6 @@ def iso(ms):
     """MS, on now_ms's clock, as the service writes a time: RFC 3339 on the wall clock."""
     ms = wall_ms(ms)
     return datetime.fromtimestamp(ms // 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S") + ".%03d000000Z" % (ms % 1000)
-
-
-def clock(ms):
-    """The time of day at MS, on now_ms's clock, as a pointer gives it (HH:MM:SS UTC)."""
-    return datetime.fromtimestamp(wall_ms(ms) // 1000, timezone.utc).strftime("%H:%M:%S")
 
 
 def alive(pid):
@@ -629,17 +625,24 @@ def start(unit=RELEASE_UNIT):
         variables.update(env_variables(read("branch.env")))
     write("unit", unit + "\n")
     write("started-s", "%d\n" % (wall_ms(now_ms()) // 1000))
-    # This build runs tts on the Supervisor and gptlive and dgagent on the exchange loop; no-gptlive
-    # is a build from before the loop, which refuses both, and no-dgagent main's before the Deepgram
-    # voice (#270), which refuses dgagent.
-    engine = variables.get("GHOST_WISPR_VOICE_ENGINE", "tts")
-    engines = ("tts",) if "no-gptlive" in SCENARIO else ("tts", "gptlive") if "no-dgagent" in SCENARIO else ("tts", "gptlive", "dgagent")
-    voice_off = "" if engine in engines else 'voice.engine "%s" is not in this build; use "tts"' % engine
+    # This build runs gptlive and dgagent on the exchange loop, gptlive by default, and runs the
+    # removed tts as gptlive with a warning; no-gptlive is a build from before the loop, which runs
+    # tts alone, and no-dgagent main's before the Deepgram voice (#270), which refuses dgagent.
+    old_build = "no-gptlive" in SCENARIO or "no-dgagent" in SCENARIO
+    engine = variables.get("GHOST_WISPR_VOICE_ENGINE", "tts" if old_build else "gptlive")
+    engines = ("tts",) if "no-gptlive" in SCENARIO else ("tts", "gptlive") if "no-dgagent" in SCENARIO else ("gptlive", "dgagent")
+    voice_warning = ""
+    if not old_build and engine == "tts":
+        engine = "gptlive"
+        voice_warning = 'voice.engine tts has been removed — the voice speaks with gptlive; set voice.engine to gptlive or dgagent (README, "Removed settings").'
+    use = '"tts"' if old_build else '"gptlive" or "dgagent"'
+    voice_off = "" if engine in engines else 'voice.engine "%s" is not in this build; use %s' % (engine, use)
     voice = variables.get("GHOST_WISPR_VOICE_ENABLED") == "true"
     wants_listener = voice and variables.get("GHOST_WISPR_VOICE_PAUSED_LISTENER") == "true"
     write("service.json", json.dumps({
         "voice": voice,
         "voice_off": voice_off,
+        "voice_warning": voice_warning,
         "engine": engine,
         "listener": wants_listener and "no-listener-build" not in SCENARIO,
         "no_listener_build": wants_listener and "no-listener-build" in SCENARIO,
@@ -1024,25 +1027,11 @@ def audible(input_name, heard, session, tag=None):
         emit(**dict(line, audible_mono_ns=line["audible_mono_ns"] + 1_000_000))
 
 
-def answer_line(task, at, tag):
-    """The service's line for an agent's answer to TASK, taken at AT, as internal/concierge's
-    Deliver logs it: with at_mono_ns, CLOCK_MONOTONIC (the driver's clock) read right after the
-    store took it; without it under answer-untimed, as a build from before it was logged. TAG, when
-    given, lets a cut of the answer remove the line."""
-    fields = {"task": task, "session": "session-1"}
-    if "answer-untimed" not in SCENARIO:
-        fields["at_mono_ns"] = at * 1_000_000
-    item = dict(kind="log", due=at, level="INFO", msg="concierge took an agent's answer", fields=fields)
-    if tag is not None:
-        item["tag"] = tag
-    emit(**item)
-
-
-def speech(tag, start, length, session="session-1", fact=None, text=None):
+def speech(tag, start, length, session="session-1", text=None):
     """The voice speaks: its first frame, the fact sentence, the sound, the speaker's stream line,
     the end of its speech and voice_spoken."""
     emit(kind="timing", due=start, tag=tag, event="first_audio", session_id=session, speech=speech_number(tag))
-    emit(kind="timing", due=start if fact is None else fact, tag=tag, event="fact_audio", session_id=session)
+    emit(kind="timing", due=start, tag=tag, event="fact_audio", session_id=session)
     # As internal/audio's alsaStream logs it for the hw_params new_case writes (480 and 1920 frames
     # at 48 kHz): period and buffer are time.Durations, which the journal holds in nanoseconds.
     emit(kind="log", due=start, tag=tag, level="INFO", msg="speaker stream", fields={"device": "plughw:CARD=J75,DEV=0", "rate": 48000, "channels": 2, "period": 10_000_000, "buffer": 40_000_000, "rewind": True})
@@ -1065,28 +1054,9 @@ def spoken(tag, at, session):
     emit(kind="ws", due=at, tag=tag, event=dict(type="voice_spoken", **fields))
 
 
-# answer-until-clip: barge-in's answers end from the step's own clips, not from the clock, so that a
-# driver its machine holds up still plays each clip into speech. An answer lasts ANSWER_CEILING_MS at
-# most, so that a clip that never comes still ends the case; a talk-over or backchannel clip that
-# does not stop it ends it ANSWER_AFTER_CLIP_MS after the clip ends. The clip ends 300 ms after it
-# begins and the driver's stop window (stop_window_ms) runs 4 s from its start, so the answer ends
-# 2 s after that window, well inside the driver's 15 s wait (--event-timeout) for voice_spoken. An
-# answer a stop request waits for (hold_item) also plays on to ANSWER_CEILING_MS at most.
+# The longest an answer plays that only a stop ends: each of the first stop-rounds-N answers, and one
+# a stop request waits for (hold_item), so that a stop that never comes still ends the case.
 ANSWER_CEILING_MS = 60_000
-ANSWER_AFTER_CLIP_MS = 5700
-
-
-def end_answer_after(clip_start, clip_end):
-    """End the answer playing when a clip that does not stop it began (answer-until-clip)."""
-    at = clip_end + ANSWER_AFTER_CLIP_MS
-    for item in timeline():
-        if item["kind"] == "sound" and item["tag"].startswith("speech-") and item["start"] <= clip_start < item["end"] and item["end"] > at:
-            # A cut whose sound plays out to its end (drain) at the moment it is cut: the speech's own
-            # end, then speech_end and voice_spoken at that moment.
-            emit(kind="cut", tag=item["tag"], at=at, sound_end=at, drain=True)
-            emit(kind="timing", due=at, tag=item["tag"], event="speech_end", session_id="session-1", speech=speech_number(item["tag"]))
-            spoken(item["tag"], at, "session-1")
-            break
 
 
 def wake_heard_ms():
@@ -1179,16 +1149,12 @@ def write_rows():
 SESSION_START_MS = 1100
 
 
-def react(kind, key, start, end):
+def react(kind, start, end):
     if "realtime-step" in SCENARIO and not read("realtime-step-at"):
         # The wall clock steps as the case's first clip begins (wall_ms).
         write("realtime-step-at", str(start))
     service = json.loads(read("service.json") or "{}")
     if not service.get("voice") or service.get("voice_off") or "sigint" in SCENARIO:
-        if kind in ("talkover", "backchannel"):
-            # stops.log says why a stop-like clip got no reaction, so that an expected stop line
-            # missing from the timing log shows its cause.
-            log_to("stops.log", "%d: a %s clip began at %d, and the service reads %s, so nothing reacts" % (now_ms(), kind, start, json.dumps(service)))
         return
     if "write-acts" in SCENARIO and kind.startswith("write-"):
         write_act(kind, start, end)
@@ -1239,7 +1205,7 @@ def react(kind, key, start, end):
             emit(kind="sound", start=start + 270, end=start + 470, tag="late-wake")
             speech("speech-late", end + 800, 1000)
         return
-    if kind in ("question", "ask", "second"):
+    if kind in ("question", "second"):
         if read("stop-count"):
             # A word of a cancelled answer still plays as the next question goes in: well before its
             # chime (leak-before-chime); just before it, apart (leak-apart-chime); running into it
@@ -1284,7 +1250,7 @@ def react(kind, key, start, end):
         # late-first-wake: the first question's voice_wake and voice_exchange_started as a build up to
         # 6e44ac48 sent them for an exchange that starts a meeting session: once the session starts,
         # at the question's first final transcript, SESSION_START_MS after the question ends
-        # (internal/voice/loop.go, noteLocked held them until the exchange had its session), while its
+        # (internal/voice/supervisor.go, noteLocked held them until the exchange had its session), while its
         # wake_heard line and its chime keep the wake's time, and the voice speaks before them.
         sent = wake
         if "late-first-wake" in SCENARIO and not voice_state(lambda s: s.get("session")):
@@ -1329,27 +1295,8 @@ def react(kind, key, start, end):
         log_to("questions.log", "%s %d %d" % (tag, start, end))
         if "ask-agent" in SCENARIO:
             pass
-        elif "filler" in SCENARIO:
-            # A filler early, then the fact at 5 s: the verification's negative control (a filler at
-            # 0.3 s). Here the filler starts at 0.5 s, so that 150 ms of silence part it from the
-            # chime and the recording holds it as a sound of its own.
-            emit(kind="timing", due=end + 500, tag=tag, event="first_audio", session_id="session-1", speech=speech_number(tag))
-            emit(kind="sound", start=end + 500, end=end + 900, tag=tag)
-            emit(kind="timing", due=end + 5000, tag=tag, event="fact_audio", session_id="session-1")
-            emit(kind="sound", start=end + 5000, end=end + 5600, tag=tag)
-            emit(kind="ws", due=end + 5600, tag=tag, event={"type": "voice_spoken", "session_id": "session-1"})
-        elif "fact-joined" in SCENARIO:
-            # The fact sentence follows the first one with no gap: one sound from the first frame.
-            # It comes 0.5 s into the speech, 1.2 s after the question, so that a median interval
-            # that a loaded machine's aplay widens by 700 ms still stays under the 2.5 s bound.
-            speech(tag, end + 700, 2300, fact=end + 1200)
-        elif "fact-joined-slow" in SCENARIO:
-            # The same with the fact sentence 5.03 s after the question, 4.33 s into one sound with no
-            # gap: a slow answer the joined fixture's quick fact must not hide (Sol's review of #146 at
-            # b52a6e6d: its independent 5030 ms case failed).
-            speech(tag, end + 700, 6000, fact=end + 5030)
         else:
-            length = 7000 if "delivery" in SCENARIO and kind == "second" else ANSWER_CEILING_MS if "answer-until-clip" in SCENARIO else 7000 if "long" in SCENARIO else 1500 if "short" in SCENARIO else 600
+            length = 7000 if "delivery" in SCENARIO and kind == "second" else 7000 if "long" in SCENARIO else 600
             # stop-rounds-N: the step asks N questions to stop each answer (playback-cancel's
             # --stops N), and only then the questions whose answers it plays to their end. Each of
             # the first N answers plays until its stop (POST /api/pause) ends it, ANSWER_CEILING_MS at
@@ -1376,74 +1323,18 @@ def react(kind, key, start, end):
         if "go-ahead" in SCENARIO:
             emit(kind="ws", due=end + 1500, event={"type": "voice_answer_ready", "session_id": "session-1"})
             voice_state(lambda s: s.__setitem__("ready", True))
-        if kind in ("ask", "second"):
-            task = "event-%d" % n
-            emit(kind="task", due=end + 300, task=task, set={"id": task, "issue_key": key, "holder": "session:agent-live", "state": "working", "asked_at": iso(end + 300), "answer_written": ""})
-            if "holder-stopped" not in SCENARIO:
-                # The first question is answered 2.5 s after it is asked. The second is the one the
-                # step cancels with "never mind", so its agent answers it only at ANSWER_CEILING_MS,
-                # past any wait of the step's (two event timeouts, 20 s here), so that only the
-                # cancel ends it however slowly a loaded machine runs the step (k6 of #162 failed on a
-                # 6 s answer the step first saw done). second-answered-fast: the agent answers it
-                # 300 ms after it is asked, before the step can read the page.
-                answer = end + (2500 if kind == "ask" else 600 if "second-answered-fast" in SCENARIO else ANSWER_CEILING_MS)
-                atag = "answer-" + task
-                emit(kind="task", due=answer, tag=atag, task=task, set={"state": "done", "answer_written": "the agent's answer"})
-                answer_line(task, answer, atag)
-                emit(kind="timing", due=answer, tag=atag, event="answer_ready", session_id="session-1")
-                emit(kind="ws", due=answer, tag=atag, event={"type": "voice_answer_ready", "session_id": "session-1"})
-                emit(kind="sound", start=answer + 50, end=answer + 250, tag=atag)
-                voice_state(lambda s: s.setdefault("answers", []).append(task))
-            voice_state(lambda s: s.setdefault("tasks", []).append(task))
-    elif kind == "mention":
-        joined_mention(end)
     elif kind == "go-ahead" and "ask-agent" in SCENARIO:
         emit(kind="sound", start=end + 150, end=end + 350, tag="go-ahead-wake")
         if "agent-no-words" not in SCENARIO:
             emit(kind="sound", start=end + 1300, end=end + 3300, tag="agent-words")
         emit(kind="ws", due=end + 3400, event={"type": "voice_spoken", "session_id": "session-1"})
-    elif kind == "go-ahead" and "joined" in SCENARIO:
-        joined_go_ahead(start, end)
     elif kind == "go-ahead":
         state = voice_state(lambda s: dict(s))
-        if state.get("ready") or state.get("answers"):
+        if state.get("ready"):
             tag = "said-%d" % n
             emit(kind="sound", start=end + 300, end=end + 900, tag=tag)
             emit(kind="ws", due=end + 900, tag=tag, event={"type": "voice_spoken", "session_id": "session-1"})
-            if state.get("answers"):
-                emit(kind="task", due=end + 900, task=state["answers"][0], set={"spoken_at": iso(end + 900)})
-    elif kind == "never-mind":
-        tasks = voice_state(lambda s: list(s.get("tasks", [])))
-        if tasks:
-            task = tasks[-1]
-            # The agent's answer to the question "never mind" is for lands first, and the voice cancels
-            # nothing: while the clip plays (second-answered-in-clip; answer-untimed: its answer line
-            # has no at_mono_ns), after it but before its cancel is due (second-answered-before-due),
-            # or after the voice let the never mind pass (never-mind-ignored).
-            early = (start + 100 if SCENARIO & {"second-answered-in-clip", "answer-untimed"}
-                     else end + 500 if "second-answered-before-due" in SCENARIO
-                     else start + 5000 if "never-mind-ignored" in SCENARIO else None)
-            if early is not None:
-                emit(kind="cut", tag="answer-" + task, at=early, sound_end=early)
-                emit(kind="task", due=early, task=task, set={"state": "done", "answer_written": "the agent's answer"})
-                answer_line(task, early, None)
-                return
-            emit(kind="cut", tag="answer-" + task, at=end + 300, sound_end=end + 300)
-            emit(kind="task", due=end + 300, task=task, set={"state": "cancelled"})
-            if "no-cancel-trace" not in SCENARIO:
-                emit(kind="log", due=end + 350, level="INFO", msg="concierge told an agent its question was cancelled", fields={"task": task, "request": "event-cancel"})
-    elif kind in ("talkover", "backchannel"):
-        if (kind == "talkover" and "stop-off" in SCENARIO) or (kind == "backchannel" and "backchannel-stops" not in SCENARIO):
-            # A clip the voice does not stop for: with answer-until-clip, the answer ends from it.
-            if "answer-until-clip" in SCENARIO:
-                end_answer_after(start, end)
-            # backchannel-pause-500: the answer pauses 500 ms, 1 s into the backchannel, shorter
-            # than a stop's silence (stop_silence_ms).
-            if kind == "backchannel" and "backchannel-pause-500" in SCENARIO:
-                emit(kind="quiet", start=start + 1000, end=start + 1500)
-            return
-        stop_speech(start + 700, "talk-over", "a %s clip began at %d" % (kind, start))
-    if kind in ("question", "ask", "second") and n == 1:
+    if kind == "question" and n == 1:
         first = end + 700
         if "underrun" in SCENARIO:
             emit(kind="log", due=first + 500, level="WARN", msg="speaker underrun", fields={"device": "plughw:CARD=J75,DEV=0", "underruns": 1, "buffer": 40_000_000})
@@ -1462,18 +1353,18 @@ def react(kind, key, start, end):
 # follow-up-main is main's build: first_audio at the stream's first zero delta, 300 ms after the
 # question and 2 s before the answer's sound, no voice_spoken, no exchange_end, and an exchange that
 # never ends by quiet, so that it answers every follow-up, and hears each later question inside it as
-# the room's words, with no wake (internal/voice/loop.go, OnTranscript), no chime and no new
+# the room's words, with no wake (internal/voice/supervisor.go, OnTranscript), no chime and no new
 # first_audio, which the loop logs once an exchange. follow-up-end-N ends the exchange N ms after
 # the last loud frame; follow-up-early-first-audio logs first_audio as main's build does, 2 s before
 # the answer's sound; follow-up-late-answer answers a follow-up after its exchange ended, though it
 # logged that end; follow-up-no-answer answers no follow-up, though it hears one inside its exchange:
-# the follow-up's words still continue it (internal/voice/loop.go, OnTranscript: room speech moves
+# the follow-up's words still continue it (internal/voice/supervisor.go, OnTranscript: room speech moves
 # lastRoom and re-arms the quiet), so its end moves to 10 s after their transcript, which comes
 # FOLLOW_HEARD_MS after the clip ends; follow-up-wake hears a wake in each follow-up (voice_wake).
 # follow-up-late-first-wake sends the first question's voice_wake and voice_exchange_started as a
 # build up to 6e44ac48 did for an exchange that starts a meeting session: once the session starts, at
 # the question's first final transcript, SESSION_START_MS after the question ends
-# (internal/voice/loop.go, noteLocked held them until the exchange had its session), while its
+# (internal/voice/supervisor.go, noteLocked held them until the exchange had its session), while its
 # wake_heard line and its chime keep the wake's time. follow-up-ack says a FOLLOW_ACK_MS word before
 # each answer, in the speech that then carries the answer, as GPT-Live answered the bare wake word
 # ("Go ahead. Paris.") on the Pi on 2026-12-14: in the session's first exchange
@@ -1696,7 +1587,7 @@ def aplay(args):
         if words[0] == "phrase" and level() == "listening":
             set_level("recording")
     else:
-        react(words[0], words[1] if len(words) > 1 else "", start, end)
+        react(words[0], start, end)
     nap(max(0, end - now_ms()) / 1000)
     if "slow-exit-" + words[0] in SCENARIO:
         nap(1.8)
@@ -1704,104 +1595,7 @@ def aplay(args):
     return 0
 
 
-# ---- the joined step's test agent ----
-
-# The recording session the joined step's mention opens.
-JOINED_SESSION = "session-1"
-
-
-def joined_mention(end):
-    """A mention of the joined issue, which ended at END. The first opens the recording session; one
-    after the test agent joined brings its pointer, its read of the transcript and its floor
-    request, then the hand sound 2.5 s after the mention ended, as the voice waits for a gap in the
-    room's words: 1.5 s over the 1 s gap the driver checks, as a loaded machine can return the
-    driver from aplay that much after the clip ended. joined-other-meeting's pointer names another
-    meeting; joined-early-spoken tells the agent its words were spoken before anyone invited them."""
-    if not read("active-session"):
-        write("active-session", JOINED_SESSION + "\n")
-        return
-    if not read("probe-joined"):
-        return
-    pointed = "session-9" if "joined-other-meeting" in SCENARIO else JOINED_SESSION
-    span = {"from": clock(end - 2000), "to": clock(end)}
-    text = "Your work came up in the meeting Ghost Wispr records: recording session %s, %s to %s UTC." % (pointed, span["from"], span["to"])
-    emit(kind="probe", due=end + 300, step="received", fields={"from": "pi-session-1", "event": "event-pointer", "in_reply_to": "", "text": text})
-    emit(kind="probe", due=end + 300, step="pointer", fields=dict(span, recording_session=pointed, text=text))
-    emit(kind="probe", due=end + 500, step="transcript_read", fields={"status": 200, "segments": 3, "segments_in_range": 2})
-    emit(kind="probe", due=end + 700, step="floor_sent", fields={"event": "event-floor", "recipient_state": "live"})
-    hand = end + 2500
-    emit(kind="timing", due=hand, event="hand_chime", session_id=JOINED_SESSION)
-    emit(kind="sound", start=hand + 20, end=hand + 320, tag="hand-sound")
-    if "joined-early-spoken" in SCENARIO:
-        told(hand - 200)
-
-
-def joined_go_ahead(start, end):
-    """"Wispr, go ahead" with the test agent's hand up, played from START to END: the wake sound, the
-    agent's words for 2 s from 1.3 s after the go-ahead ended, voice_spoken, and the agent told its
-    words were spoken; then it leaves. joined-other-spoken's voice_spoken names another session;
-    joined-spoken-during-clip's only voice_spoken comes as the go-ahead starts playing;
-    joined-told-during-clip tells the agent as it starts; joined-words-silent plays no words, only
-    the wake sound."""
-    emit(kind="sound", start=end + 150, end=end + 350, tag="go-ahead-wake")
-    words = end + 1300
-    if "joined-words-silent" not in SCENARIO:
-        emit(kind="sound", start=words, end=words + 2000, tag="joined-words")
-    if "joined-spoken-during-clip" in SCENARIO:
-        emit(kind="ws", due=start, event={"type": "voice_spoken", "session_id": JOINED_SESSION})
-    else:
-        session = "session-2" if "joined-other-spoken" in SCENARIO else JOINED_SESSION
-        emit(kind="ws", due=words + 2100, event={"type": "voice_spoken", "session_id": session})
-    if "joined-told-during-clip" in SCENARIO:
-        told(start)
-    elif "joined-early-spoken" not in SCENARIO:
-        told(words + 2200)
-    emit(kind="probe", due=words + 2400, step="leave_sent", fields={"event": "event-leave", "recipient_state": "live"})
-    emit(kind="ws", due=words + 2500, event={"type": "agent_left", "session_id": JOINED_SESSION})
-
-
-def told(at):
-    """The unit tells the test agent at AT that its words were spoken."""
-    text = "Your words were spoken in the room."
-    emit(kind="probe", due=at, step="received", fields={"from": "pi-session-1", "event": "event-outcome", "in_reply_to": "event-floor", "text": text})
-    emit(kind="probe", due=at, step="hand", fields={"outcome": "spoken", "text": text})
-
-
-def joined_probe(args):
-    """ghost-wispr joined-probe as the driver runs it: it joins the meeting now recording, as the join
-    message names it, then prints each step the fake voice sets out for it (kind probe) once that is
-    due, and exits once it left, or when the service it joined ends."""
-    with open(args[args.index("--invitation") + 1]) as f:
-        join = next((line.strip() for line in f if line.startswith("ghost-wispr join ")), "")
-    deadline = time.time() + int(args[args.index("--timeout") + 1]) + 60
-
-    def say(step, at, **fields):
-        # As cmd/ghost-wispr/joined_probe.go's emit: the wall time and CLOCK_MONOTONIC's.
-        print(json.dumps(dict(step=step, at=iso(at), at_mono_ns=at * 1_000_000, **fields)), flush=True)
-
-    t = now_ms()
-    say("registered", t, session="probe-session")
-    say("invited", t, via="file", unit="pi-session-1", api="http://127.0.0.1:8080", join=join)
-    say("join_sent", t, event="event-join", recipient_state="live")
-    session = read("active-session").strip()
-    if not join or not session:
-        say("failed", now_ms(), error="no join line in the join message, or no meeting recording")
-        return 1
-    welcome = "You joined the meeting Ghost Wispr records. Its recording session is %s." % session
-    say("received", now_ms(), **{"from": "pi-session-1", "event": "event-welcome", "in_reply_to": "event-join", "text": welcome})
-    say("joined", now_ms(), recording_session=session, text=welcome)
-    emit(kind="ws", due=now_ms() + 50, event={"type": "agent_joined", "session_id": session})
-    write("probe-joined", "1\n")
-    pid, printed = service_pid(), set()
-    while service_pid() == pid and alive(pid) and time.time() < deadline:
-        t = now_ms()
-        for item in sorted((i for i in timeline() if i["kind"] == "probe" and i["due"] <= t and i["id"] not in printed), key=lambda i: i["due"]):
-            printed.add(item["id"])
-            say(item["step"], item["due"], **item["fields"])
-            if item["step"] == "leave_sent":
-                return 0
-        time.sleep(0.02)
-    return 1
+# ---- the ask-agent step's test agent ----
 
 
 def agent_probe(args):
@@ -1846,15 +1640,14 @@ SOUND_AMPLITUDE = 8000
 def rendered(begun, start, stop, items):
     """The samples START to STOP (one past) of a recording that began at BEGUN, with the sounds the
     timeline's ITEMS put in it: zeros elsewhere. A sound's place in the file is its time since the
-    recording began, in ms of the rig's clock; a quiet stretch is a pause in whatever plays then.
-    render writes a whole file of them as arecord ends; with live-render the fake arecord writes each
-    stretch as it captures it, so that a driver that reads the recording while it records (the
-    follow-up step) hears what has played so far."""
+    recording began, in ms of the rig's clock. render writes a whole file of them as arecord ends;
+    with live-render the fake arecord writes each stretch as it captures it, so that a driver that
+    reads the recording while it records (the follow-up step) hears what has played so far."""
     samples = array.array("h", bytes(2 * max(0, stop - start)))
     if "silent" in SCENARIO or stop <= start:
         return samples
     duration = stop / 24
-    sounds, quiets = [], []
+    sounds = []
     # A capture gap loses what played during it: every later sound sits that much earlier.
     gaps = [(i["start"], i["end"]) for i in items if i["kind"] == "capture-gap"]
 
@@ -1862,12 +1655,10 @@ def rendered(begun, start, stop, items):
         return at - begun - sum(max(0, min(at, b) - max(a, begun)) for a, b in gaps)
 
     for item in items:
-        if item["kind"] in ("sound", "quiet"):
+        if item["kind"] == "sound":
             a, b = max(captured(item["start"]) * CLOCK, 0), min(captured(item["end"]) * CLOCK, duration)
             if b > a:
-                (sounds if item["kind"] == "sound" else quiets).append([a, b, item.get("tag", ""), captured(item["start"]) * CLOCK, item.get("level", SOUND_AMPLITUDE)])
-    for qa, qb, _, _, _ in quiets:
-        sounds = [piece for a, b, tag, origin, level in sounds for piece in ([[a, b, tag, origin, level]] if qb <= a or qa >= b else [p for p in ([a, qa, tag, origin, level], [qb, b, tag, origin, level]) if p[1] > p[0]])]
+                sounds.append([a, b, item.get("tag", ""), captured(item["start"]) * CLOCK, item.get("level", SOUND_AMPLITUDE)])
     for a, b, tag, origin, level in sounds:
         first, last = round(a * 24), min(round(b * 24), stop)
         low = max(first, start)
@@ -2025,17 +1816,39 @@ def arecord(args):
         if held > FAKE_RESIDENCY_MS and not (lag_until is not None and now < lag_until):
             overrun(held)
 
-    # arecord-terminal-stall (Sol's review of #149 at b7edd969): arecord stalls in a write of audio
-    # it already read, its capture overruns, and the sampler is held up for as long. Stopped, arecord
-    # ends the held write and closes the substream with no read that would report the overrun. The
-    # held write carries the end of the speech a backchannel stopped, so that a floor taken from the
-    # sampler's last size read dates that end seconds late, past the 1 s of silence the step looks
-    # for: the false "PASS: barge-in: 0 of 1" Sol saw. The status becomes a FIFO for the close: the
-    # sampler, let go, reads the file's old length, then waits on the status while the held write
-    # lands and the substream closes.
+    # arecord-terminal-stall (Sol's review of #149 at b7edd969, which found a false PASS so): arecord
+    # stalls in a write of audio it already read, its capture overruns, and the sampler is held up for
+    # as long. Stopped, arecord ends the held write and closes the substream with no read that would
+    # report the overrun. The held write carries the end of the speech a stop drained, so that a floor
+    # taken from the sampler's last size read would date that end seconds late. The status becomes a
+    # FIFO for the close: the sampler, let go, reads the file's old length, then waits on the status
+    # while the held write lands and the substream closes.
     stalled = {"sampler": None, "until": None}
 
+    def rewrite_header():
+        """arecord-final-rewrite: as arecord ends, it seeks back to write the data chunk's size into
+        the header (alsa-utils aplay.c, end_wave), before it closes its capture (snd_pcm_close): its
+        offset in the file is then 44, though the file holds the whole recording."""
+        f.flush()
+        data = os.path.getsize(path) - 44
+        f.seek(40)
+        f.write(max(data, 0).to_bytes(4, "little"))
+        f.flush()
+
+    final = {"held": False}
+
+    def final_hold():
+        """arecord-final-rewrite: the header's rewrite, then 800 ms (2 s with arecord-final-hold-2s,
+        so that the sampler reads in the hold however loaded the machine) with the file still open,
+        so that a sampler that reads arecord's offset reads 44 bytes for as long as it lasts."""
+        rewrite_header()
+        time.sleep(2.0 if "arecord-final-hold-2s" in SCENARIO else 0.8)
+        final["held"] = True
+
     def stopped(*_):
+        # The time arecord was told to stop, by the fake's clock: no sample it captured after it is
+        # in the file (arecord-stopped-at, which a case reads).
+        log_to("arecord-stopped-at", "%d %s" % (now_ms(), path))
         # Stopped while a sample waits unwritten past the buffer, as a loaded machine can leave the
         # fake: the capture overran, though arecord reads no more to say so, and an anchor the
         # sampler read in that wait must keep no floor. The fake reports it here (overran). The
@@ -2050,12 +1863,22 @@ def arecord(args):
             with open(status_path, "w") as status:
                 held = max(2 * int((stalled["until"] - skip - begun) * CLOCK * 24) - written, 0)
                 put(bytes(held))
+                # With arecord-final-rewrite, the header is rewritten before the close, as aplay.c
+                # does: a sampler that reads arecord's offset when it finds the close then reads 44
+                # bytes, and misses the held write.
+                if "arecord-final-rewrite" in SCENARIO and f is not None:
+                    rewrite_header()
                 status.write("closed\n")
                 status.flush()
             with open(status_path + ".closed", "w") as status:
                 status.write("closed\n")
             os.replace(status_path + ".closed", status_path)
             log_to("terminal-stall", "the held write of %d bytes, to %d, landed after the sampler's size read; the substream then closed" % (held, stalled["until"]))
+        # With arecord-final-rewrite, the hold comes before the capture's close, as aplay.c's
+        # end_wave comes before snd_pcm_close: the substream shows the capture running while the file
+        # already holds all it ever will. After a terminal stall the close came first.
+        if "arecord-final-rewrite" in SCENARIO and f is not None and stalled["sampler"] is None:
+            final_hold()
         write("recording-stopped", "1")
         close_substream()
         sys.exit(0)
@@ -2107,11 +1930,10 @@ def arecord(args):
     # read starts its capture only then, and stamped in whole milliseconds rounded up, so never
     # before the header. arecord-slow-start reads 1.5 s after the header, as an arecord its
     # machine holds back between its header and its first read does: the driver's start, read
-    # before the header, is then 1.5 s early, and so is every early bound (joined-words-unsure
-    # needs over 1 s: its words begin 1 s after the go-ahead). arecord-freeze-8s does the same for
-    # 8 s, and stops the driver and its sampler (the process that names this arecord and its file)
-    # for as long, as a machine that holds them all back does: a sampler that polls on would give
-    # up after 5 s. arecord-hold-200 holds the first sample, and what follows it, 200 ms before
+    # before the header, is then 1.5 s early, and so is every early bound. arecord-freeze-8s does the
+    # same for 8 s, and stops the driver and its sampler (the process that names this arecord and its
+    # file) for as long, as a machine that holds them all back does: a sampler that polls on would
+    # give up after 5 s. arecord-hold-200 holds the first sample, and what follows it, 200 ms before
     # writing any, longer than a real arecord can without an overrun (overran reports it as the
     # first write lands), so that a start taken from the first sample's landing fails at any load:
     # the driver's start still comes no later than the sample. arecord-locked takes the search
@@ -2339,20 +2161,16 @@ def arecord(args):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         if unlock is not None:
             os.chmod(unlock[0], unlock[1])
-        # arecord-final-rewrite: as arecord ends, it seeks back to write the data chunk's size into
-        # the header (alsa-utils aplay.c, end_wave) and holds 800 ms before it closes: its offset in
-        # the file is then 44, though the file holds the whole recording.
-        if "arecord-final-rewrite" in SCENARIO and f is not None:
-            f.flush()
-            data = os.path.getsize(path) - 44
-            f.seek(40)
-            f.write(max(data, 0).to_bytes(4, "little"))
-            f.flush()
-            nap(0.8)
+        # arecord-final-rewrite's hold, where the stop did not hold already (after a terminal stall,
+        # whose substream is closed by now); and the file stays open until the fake has written its
+        # sounds, so that a sampler that reads arecord's offset reads 44 bytes for as long as arecord
+        # lives.
+        if "arecord-final-rewrite" in SCENARIO and f is not None and not final["held"]:
+            final_hold()
         for pid in frozen:
             os.kill(pid, signal.SIGCONT)
         close_substream()
-        if f is not None:
+        if f is not None and "arecord-final-rewrite" not in SCENARIO:
             f.close()
         render(path)
 
@@ -2384,11 +2202,10 @@ def journalctl(args):
     if "journal-blind" in SCENARIO:
         return 0
     t = now_ms()
-    for event in ("stop", "answer_ready"):
-        # journal-error-after-EVENT: the journal cannot be read once EVENT's timing line is logged.
-        if "journal-error-after-" + event in SCENARIO and any(i["kind"] == "timing" and i["event"] == event and i["due"] <= t for i in timeline()):
-            sys.stderr.write("Failed to read journal: Input/output error\n")
-            return 1
+    # journal-error-after-stop: the journal cannot be read once a stop's timing line is logged.
+    if "journal-error-after-stop" in SCENARIO and any(i["kind"] == "timing" and i["event"] == "stop" and i["due"] <= t for i in timeline()):
+        sys.stderr.write("Failed to read journal: Input/output error\n")
+        return 1
     if "late-journal-error" in SCENARIO and read("recording-stopped"):
         # The stream probe succeeds; the following underrun read loses journal access.
         if read("journal-end-read"):
@@ -2713,6 +2530,8 @@ def curl(args):
         paused = state != "recording"
         service = json.loads(read("service.json") or "{}")
         warnings = ["The meeting voice is off: " + service["voice_off"]] if service.get("voice_off") else []
+        if service.get("voice_warning"):
+            warnings.append(service["voice_warning"])
         if service.get("no_listener_build"):
             warnings.append("voice.paused_listener is on, but this build has no paused listener: every pause closes the microphone")
         capture = {"recording": "capturing", "listening": "listening", "closed": "paused"}[state]
@@ -2855,12 +2674,6 @@ def curl(args):
     if method == "POST" and path == "/api/close":
         set_level("closed")
         return answer(204, "")
-    if method == "GET" and path.startswith("/api/sessions/") and path.endswith("/voice-tasks"):
-        tasks = {}
-        t = now_ms()
-        for item in sorted((i for i in timeline() if i["kind"] == "task" and i["due"] <= t), key=lambda i: i["due"]):
-            tasks.setdefault(item["task"], {}).update(item["set"])
-        return answer(200, sorted(tasks.values(), key=lambda task: task["asked_at"]))
     if method == "GET" and path.endswith("/voice-record"):
         if "write-acts" in SCENARIO:
             if "audit-keep-record-fail" in SCENARIO and level() != "recording":
@@ -2927,9 +2740,6 @@ def curl(args):
         messages = [] if "agent-no-row" in SCENARIO else [{"name": "ask_agent", "target": "probe-session"}]
         replies = [{"text": "The fictional bridge is ready.", "held": True}, {"text": "The fictional bridge has new information.", "held": True}]
         return answer(200, [{"messages": messages, "replies": replies}])
-    if method == "GET" and path.startswith("/api/voice/join-message?issue="):
-        key = path.split("=", 1)[1]
-        return answer(200, {"message": "Ghost Wispr is the recorder in the meeting room. Its Envoy session is pi-session-1 and its API is http://127.0.0.1:8080. Send it each message below with envoy_send to that session.\n\n1. Join. Send Ghost Wispr this message:\nghost-wispr join %s\nIt answers with the meeting's recording session and where to read it.\n" % key})
     # A session id has storage.ValidSessionID's form.
     if path.startswith(("/api/tts/", "/api/sessions?")) or re.fullmatch(r"/api/sessions/[A-Za-z0-9_-]+", path):
         return echo_api(method, path, body, answer)
@@ -2990,13 +2800,14 @@ def binary(args):
     # Which binary ran, the release's or the pull request's build (GW_FAKE_BUILD, which each one's
     # wrapper sets), and with whose environment (unit_settings_mark).
     log_to("builds.log", "%s %s %s" % (os.environ.get("GW_FAKE_BUILD", "unset"), unit_settings_mark(), " ".join(args)))
+    # caller-token: the driver holds the Pi's token and the unit does not (Sol's review of #245 at
+    # cc5b4777). A binary that sees it was given the driver's environment, not the unit's alone.
+    if "caller-token" in SCENARIO and "GHOST_WISPR_DISPATCH_TOKEN" in os.environ:
+        log_to("leaked-token", " ".join(args))
     command = args[0] if args else ""
-    missing = {"issue-holder": "holder-missing", "tts-first-audio": "tts-missing", "play-sound": "sound-missing"}
-    if command in missing and missing[command] in SCENARIO:
+    if command == "play-sound" and "sound-missing" in SCENARIO:
         sys.stderr.write("usage: ghost-wispr <light-off|light-state>\n")
         return 2
-    if command == "joined-probe":
-        return joined_probe(args[1:])
     if command == "agent-probe":
         return agent_probe(args[1:])
     if command == "light-state":
@@ -3012,47 +2823,6 @@ def binary(args):
             sys.stderr.write("recording light is neither red nor off\n")
             return 1
         print("red")
-        return 0
-    if command == "issue-holder":
-        # The Concierge's issue_holder tool answer, as the subcommand prints it.
-        if os.environ.get("GHOST_WISPR_DISPATCH_TOKEN") != "good-token":
-            # As the subcommand refuses: nothing on stdout, the Concierge's log line, then its own.
-            sys.stderr.write(json.dumps({"level": "WARN", "message": "concierge tool failed", "tool": "issue_holder", "error": "dispatch: issue answered 401 unauthorized"}) + "\n")
-            sys.stderr.write("issue-holder %s: I cannot reach Dispatch yet.\n" % args[1])
-            return 1
-        answers = {
-            "live-1": {"holder": "session", "live": True, "session": "agent-live", "title": "the agent"},
-            "stopped-2": {"holder": "unresponsive", "state": "gone", "session": "agent-stopped"},
-            "person-3": {"holder": "person", "person": "a-person"},
-            "none-4": {"holder": "none", "assigned_to": ""},
-        }
-        if "holder-stopped" in SCENARIO:
-            answers["live-1"] = {"holder": "unresponsive", "state": "gone", "session": "agent-live"}
-        if "holder-live-none" in SCENARIO:
-            answers["live-1"] = {"holder": "none", "assigned_to": ""}
-        print(json.dumps(answers.get(args[1], {"holder": "none", "assigned_to": ""})))
-        return 0
-    if command == "tts-first-audio":
-        # ghost-wispr tts-first-audio [--model provider/model] [--voice VOICE] [--clip]: the driver
-        # names the model each time. mip_opt_out is null but for a Deepgram (Aura) model's stream.
-        if "--model" not in args:
-            sys.stderr.write("fake tts-first-audio: the driver named no --model\n")
-            return 2
-        model = args[args.index("--model") + 1]
-        clip = "--clip" in args
-        if clip:
-            ms = 380 if "clip-close" in SCENARIO else 1200
-        else:
-            ms = {"vertex-us/gemini-3.8-flash-tts": 300, "vertex/gemini-3.8-flash-tts": 450, "deepgram/aura-2-thalia-en": 250}[model]
-        if "slow-first-frame" in SCENARIO:
-            ms += 600
-        aura = model.startswith("deepgram/") and not clip
-        for n, line in enumerate(sys.stdin):
-            if line.strip():
-                opt_out = None
-                if aura and "aura-null-optout" not in SCENARIO:
-                    opt_out = n != 1 if "aura-no-optout" in SCENARIO else True
-                print(json.dumps({"ms_to_first_frame": ms + n % 3 + 0.4, "mip_opt_out": opt_out}))
         return 0
     if command == "play-sound":
         # The answer is also played alone for ask-agent's rig calibration.
@@ -3603,9 +3373,8 @@ def write(name, words, ms=300):
         f.write(b"RIFF" + struct.pack("<I", len(body)) + body)
 
 
-for name, words in (("question", "question"), ("go-ahead", "go-ahead"), ("mention", "mention join-5"),
-                    ("ask", "ask live-1"), ("second", "second live-1"), ("never-mind", "never-mind"),
-                    ("phrase", "phrase"), ("speech", "speech"), ("talkover", "talkover"), ("backchannel", "backchannel"),
+for name, words in (("question", "question"), ("go-ahead", "go-ahead"), ("second", "second"),
+                    ("phrase", "phrase"), ("speech", "speech"),
                     ("write-file", "write-file"), ("write-notes", "write-notes"), ("write-ask", "write-ask"),
                     ("write-comment", "write-comment"), ("write-undo", "write-undo"), ("follow-up", "follow-up")):
     write(name, words)
@@ -3676,8 +3445,7 @@ declare -A branch_env=()
 declare -A initial_saved=() alt_config=()
 new_case() {
   local dir="$root/$1" env=${2:-$original_env} name unit=ghost-wispr.service scenario=
-  mkdir -p "$dir/state" "$dir/tmp" "$dir/deploy" "$dir/questions" "$dir/talkovers" "$dir/backchannels" \
-    "$dir/asound/card3/pcm0p/sub0" "$dir/run/ghost-wispr-branch"
+  mkdir -p "$dir/state" "$dir/tmp" "$dir/deploy" "$dir/asound/card3/pcm0p/sub0" "$dir/run/ghost-wispr-branch"
   printf '%s' "$env" >"$dir/deploy/.env"
   chmod 0640 "$dir/deploy/.env"
   cp -- "$dir/deploy/.env" "$dir/env.original"
@@ -3689,7 +3457,7 @@ new_case() {
   printf 'access: RW_INTERLEAVED\nformat: S16_LE\nchannels: 2\nrate: 48000 (48000/1)\nperiod_size: 480\nbuffer_size: 1920\n' \
     >"$dir/asound/card3/pcm0p/sub0/hw_params"
   printf 'closed\n' >"$dir/asound/card3/pcm0p/sub0/status"
-  for name in question question-long go-ahead mention ask second never-mind phrase speech follow-up; do
+  for name in question question-long go-ahead second phrase speech follow-up; do
     cp -- "$root/clips/$name.wav" "$dir/$name.wav"
   done
   cp -- "$root/clips/echo.txt" "$root/clips/read.txt" "$root/clips/read-overlap.txt" "$dir/"
@@ -3707,9 +3475,6 @@ JSON
     jq '.file.text = "strasse"' "$dir/writes.json" >"$dir/writes-unicode.json"
     mv -- "$dir/writes-unicode.json" "$dir/writes.json"
   fi
-  for name in q1 q2 q3; do cp -- "$root/clips/question.wav" "$dir/questions/$name.wav"; done
-  for name in t1 t2; do cp -- "$root/clips/talkover.wav" "$dir/talkovers/$name.wav"; done
-  for name in b1 b2; do cp -- "$root/clips/backchannel.wav" "$dir/backchannels/$name.wav"; done
   python3 -c 'import sqlite3, sys
 connection = sqlite3.connect(sys.argv[1])
 connection.execute("PRAGMA journal_mode=WAL")
@@ -3769,19 +3534,13 @@ driver_env() {
 #   slow-first-answer's 3500 ms against 3000 ms, 500 ms (125 real).
 # - wake-sound: the wake sound about 120 ms after wake_heard against the 300 ms median, 180 ms
 #   (45 real) of a fake arecord held back before the sampler reads it.
-# - scripted: the fact 1230 ms after the question against the 2500 ms bound, 1270 ms (318 real);
-#   600 ms (150 real) with aplay 700 ms late.
-# - ask-holder: the agent's answer 2.5 s after the question against the 3 s answer timeout, 500 ms
-#   (125 real).
-# - joined and ask-agent: the words 1.3 s after the go-ahead, which must read after its end, 1300 ms
-#   (325 real); and ask-agent's rig recording must not start before the sampler knows arecord's
-#   process, a race of the fake's first write against the driver's pid file: Sol's 4-CPU run of #296
-#   at d13350a5 read agent-speech-tail's "recording continuity was not established".
+# - ask-agent: the words 1.3 s after the go-ahead, which must read after its end, 1300 ms (325 real);
+#   and its rig recording must not start before the sampler knows arecord's process, a race of the
+#   fake's first write against the driver's pid file: Sol's 4-CPU run of #296 at d13350a5 read
+#   agent-speech-tail's "recording continuity was not established".
 # - follow-up: each answer 800 ms after the clip it answers ends (FOLLOW_ONSET_MS), placed after
 #   aplay's return, 800 ms (200 real): Sol's 4-CPU run of #296 at f4357229 read UNKNOWN in
 #   follow-up-pass, -ack and -early-ack.
-# - barge-in: a talk-over stops the speech 700 ms after its clip starts, timed from before aplay
-#   starts against a 600 to 1500 ms window, 800 ms (200 real).
 # - playback-cancel: the capture's 61 ms bound on how long a sample waits unwritten (15 real). At
 #   0.25, 16 of its cases overran and fell back to first_audio and 12 were decided by the chime path;
 #   at 1 on CI only the 4 built to fell back and 20 were decided by it (2026-12-16).
@@ -3789,18 +3548,18 @@ driver_env() {
 # fake's against a bound under 4 s virtual: states waits 10 s for each state (2.5 s real) and polls
 # every 0.2 s; write-acts waits its --answer-timeout, 20 s (5 s real), for each write's row, which the
 # fake settles 400 ms after the clip; listener-cpu compares CPU time with the real time of its window;
-# measure-echo, holder-cases, reach and tts-first-audio time nothing against the fake's clock. In
-# measure-echo, a session that ends 1.5 s after the pause (slow-session-end, echo-listening) must be
-# read while it still ends, 375 real ms at 0.25, which a slow read outlasts: Sol's run at f4357229
-# failed it, so it runs at 1 too, as does write-acts's audit-keep-slow, whose session ends the same
-# way. So does a case whose --event-timeout is under 4 s, since each of the driver's waits for the
-# fake has that long: listener-cpu-slow's 3 s is 750 real ms at 0.25.
+# measure-echo and reach time nothing against the fake's clock. In measure-echo, a session that ends
+# 1.5 s after the pause (slow-session-end, echo-listening) must be read while it still ends, 375 real
+# ms at 0.25, which a slow read outlasts: Sol's run at f4357229 failed it, so it runs at 1 too, as
+# does write-acts's audit-keep-slow, whose session ends the same way. So does a case whose
+# --event-timeout is under 4 s, since each of the driver's waits for the fake has that long:
+# listener-cpu-slow's 3 s is 750 real ms at 0.25.
 pi_pace() {
   local name=$1 scenario=",$2,"
   shift 2
   case " $* " in
-    *" --step states "* | *" --step listener-cpu "* | *" --step measure-echo "* | *" --step holder-cases "* | \
-      *" --step reach "* | *" --step tts-first-audio "* | *" --step write-acts "*) ;;
+    *" --step states "* | *" --step listener-cpu "* | *" --step measure-echo "* | *" --step reach "* | \
+      *" --step write-acts "*) ;;
     *) case_scale[$name]=1 ;;
   esac
   [[ $scenario != *,slow-session-end,* ]] || case_scale[$name]=1
@@ -4828,7 +4587,7 @@ check_follow_up_cases() {
   check_follow_up_pass follow-up-pass gptlive
   check_follow_up_pass follow-up-dgagent dgagent
   # The negative control: a build without the Deepgram voice (no-dgagent, main's before #270) refuses
-  # --engine dgagent, as scripted reads a refusal: UNKNOWN, and no round runs.
+  # --engine dgagent: UNKNOWN, and no round runs.
   expect_rc follow-up-dgagent-refused 2
   expect_line follow-up-dgagent-refused 'UNKNOWN: follow-up dgagent: this build refuses voice.engine dgagent: voice.engine "dgagent" is not in this build'
   expect_no_line follow-up-dgagent-refused 'NOTE: follow-up dgagent round'
@@ -5263,12 +5022,8 @@ launch session-active session-active '' -- --question @question.wav
 launch leftover pass '' "$original_env"$'\nGHOST_WISPR_MIC_DEVICE=Loopback' -- --question @question.wav
 launch no-loopback no-loopback '' -- --question @question.wav
 
-# The other slices' steps, and a step that lacks what it needs.
-for other in vendor-probe room-test; do
-  launch "other-$other" pass '' -- --step "$other" --engine gptlive --rounds 20 --sessions 40 --script x
-done
+# Steps that lack what they need.
 launch wake-needs pass '' -- --step wake-sound --calls 2
-launch joined-needs pass '' -- --step joined
 launch ask-agent-needs pass '' -- --step ask-agent
 run_vendor_cases
 
@@ -5323,7 +5078,7 @@ launch listener-cpu-no-wait listener-late '' -- "${cpu_args[@]}" --event-timeout
 # session the step must leave and not count; a reading text that is the known speech, which leaves
 # no reader's word to score; a readers' part whose transcript holds only the Jabra's speech, heard
 # whole, against a reading text that shares a line with it; and the step's needs, where it said
-# "not in this build".
+# "not in this build", with other steps' options it accepts.
 # Each line plays 1 s in the fake, so the Jabra's 3 s are its two lines and the first again: the echo
 # share counts against the lines it played, not the text once.
 readonly echo_args='--step measure-echo --played-text @echo.txt --read-text @read.txt --played-seconds 3 --event-timeout 20'
@@ -5348,7 +5103,7 @@ launch_person echo-no-test-sessions no-test-sessions -- $echo_args
 launch_person echo-ordinary ordinary-resume -- $echo_args
 launch_person echo-same-texts pass -- --step measure-echo --played-text @echo.txt --read-text @echo.txt --played-seconds 3 --event-timeout 20
 launch_person echo-loudspeaker-only readers-silent,jabra-heard-whole -- --step measure-echo --played-text @echo.txt --read-text @read-overlap.txt --played-seconds 3 --event-timeout 20
-launch echo-needs pass '' -- --step measure-echo --engine gptlive --rounds 20 --sessions 40 --script x
+launch echo-needs pass '' -- --step measure-echo --engine gptlive --script x
 
 # wake-sound: a pass; a pass while the rig recording runs 1 s behind for a while, which the driver's
 # clock must not take for a late chime; an overrun that loses 250 ms just before the chime, which
@@ -5394,35 +5149,6 @@ launch wake-earlier-boot no-timing,earlier-boot yes -- --step wake-sound --calls
 launch wake-earlier-run no-timing,earlier-run yes -- --step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 3
 launch wake-verbose verbose-journal yes -- --step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 10
 
-# scripted: tts passes and gptlive is refused, on a build from before the exchange loop; a filler
-# early and the fact at 5 s (the negative control); a fact sentence with no gap before it.
-launch scripted pass,no-gptlive yes -- --step scripted --engine tts --engine gptlive --questions 2 --question-dir @questions --rig-mic "$rig" --event-timeout 10
-# The pass with an arecord that reads 1.5 s after its header: no fact's sound certainly starts in its
-# window: UNKNOWN, never PASS.
-launch scripted-unsure pass,arecord-slow-start,no-capture-params yes -- --step scripted --engine tts --questions 2 --question-dir @questions --rig-mic "$rig" --event-timeout 10
-# The pass with each question's aplay starting the clip 2 s late (slow-aplay-question): each first
-# fact came 0.7 s after its question ended, but may have come 3 s after, over the 2.5 s median bound:
-# UNKNOWN, never PASS.
-launch scripted-slow-start pass,slow-aplay-question yes -- --step scripted --engine tts --questions 2 --question-dir @questions --rig-mic "$rig" --event-timeout 10
-launch scripted-filler filler yes -- --step scripted --engine tts --questions 2 --question-dir @questions --rig-mic "$rig" --event-timeout 10
-launch scripted-joined fact-joined yes -- --step scripted --questions 1 --question-dir @questions --rig-mic "$rig" --event-timeout 10
-# The same with the question's aplay starting the clip 700 ms after the driver started it
-# (aplay-late-question), as on a loaded machine: the median's interval is that much wider, still
-# holds the fake's true time, and stays under the 2.5 s bound: PASS (Sol's review of #149 at
-# 6d98ad98 saw scripted-joined read UNKNOWN on a loaded machine).
-launch scripted-joined-aplay-late fact-joined,aplay-late-question yes -- --step scripted --questions 1 --question-dir @questions --rig-mic "$rig" --event-timeout 10
-# A slow joined answer: the fact 5.03 s after the question, with no gap before it. Placed by the path
-# from first_audio, it is past the 2.5 s bound even at its early bound: FAIL, never PASS.
-launch scripted-joined-slow fact-joined-slow yes -- --step scripted --questions 1 --question-dir @questions --rig-mic "$rig" --event-timeout 10
-launch scripted-few pass yes -- --step scripted --questions 5 --question-dir @questions --rig-mic "$rig"
-
-# holder-cases: a pass; the Pi's token replaced by an invalid one (the negative control); a holder
-# with the wrong case; a build without the subcommand.
-launch holders pass '' -- --step holder-cases --issue-live live-1 --issue-stopped stopped-2 --issue-person person-3 --issue-none none-4
-launch holders-bad-token pass '' "${original_env/good-token/expired-token}" -- --step holder-cases --issue-live live-1 --issue-stopped stopped-2 --issue-person person-3 --issue-none none-4
-launch holders-wrong holder-live-none '' -- --step holder-cases --issue-live live-1 --issue-stopped stopped-2 --issue-person person-3 --issue-none none-4
-launch holders-missing holder-missing '' -- --step holder-cases --issue-live live-1 --issue-stopped stopped-2 --issue-person person-3 --issue-none none-4
-
 # reach: a pass; no reach (the negative control); a token with scopes; the unit's session gone. The
 # step's own control, run first, must catch a blind probe: a proxy that answers every address 200
 # and greets every TCP connection with a NATS INFO (proxy-all), a hub that reports every session id
@@ -5441,53 +5167,19 @@ launch reach-ports-full ports-full '' -- --step reach
 launch reach-no-uuid uuid-unreadable '' -- --step reach
 launch reach-empty-uuid uuid-empty-line '' -- --step reach
 
-# ask-holder: a pass; the holder's session stopped (the negative control); no trace of the cancel.
-readonly ask_args='--step ask-holder --issue-live live-1 --question @ask.wav --go-ahead @go-ahead.wav --second-question @second.wav --never-mind @never-mind.wav --event-timeout 10 --answer-timeout 3'
-# shellcheck disable=SC2086 # The arguments are words.
-launch ask pass '' -- $ask_args
-# shellcheck disable=SC2086
-launch ask-stopped holder-stopped '' -- $ask_args
-# shellcheck disable=SC2086
-launch ask-no-trace no-cancel-trace '' -- $ask_args
-# A journal that cannot be read once the answer is ready: UNKNOWN, not an answer with no timing line.
-# shellcheck disable=SC2086
-launch ask-journal-error journal-error-after-answer_ready '' -- $ask_args
-# The second question answered 300 ms after it is asked, before the step first reads the page
-# (second-answered-fast): the cancel cannot be tested, so UNKNOWN naming that, never the FAIL of a
-# missing second question.
-# shellcheck disable=SC2086
-launch ask-fast-second second-answered-fast '' -- $ask_args
-# The second question working when the step says "never mind", and its agent's answer landing first,
-# so that the voice cancels nothing: while the clip plays (ask-answered-in-clip) and after it but
-# before its cancel is due (ask-answered-before-due), each UNKNOWN, as the cancel was not tested;
-# with the answer's line lacking at_mono_ns (ask-answer-untimed), UNKNOWN, as it cannot be timed;
-# and 5 s after the clip began, past the 4 s a spoken command has (ask-never-mind-ignored), FAIL.
-# shellcheck disable=SC2086
-launch ask-answered-in-clip second-answered-in-clip '' -- $ask_args
-# shellcheck disable=SC2086
-launch ask-answered-before-due second-answered-before-due '' -- $ask_args
-# shellcheck disable=SC2086
-launch ask-answer-untimed answer-untimed '' -- $ask_args
-# shellcheck disable=SC2086
-launch ask-never-mind-ignored never-mind-ignored '' -- $ask_args
-
 # --unit: the step on the pull request's build that branch-run.sh runs in the release's place,
 # ghost-wispr-branch.service, whose environment is the .env and then the file of the run's own
 # settings (branch-run.sh --env). The driver reads that environment, never writes the .env, and
 # starts, stops and restarts no unit. states, as c-states-pi's control runs it: a pass; the light at
 # (200, 0, 0), whose FAIL the exit undoes through the API alone; the check's control, the run's
 # settings without the paused listener; a setting the build runs with at another value, which is
-# never printed; and the unit not active, which never falls back to the release. ask-holder, which
-# reads the unit's journal from its start. listener-cpu, and scripted with two voices, each of which
-# needs a second run of the unit. holder-cases, a step that changes nothing: like states, it runs the
-# build's own binary, with the unit's environment, whose voice is on where the .env has it off.
+# never printed; and the unit not active, which never falls back to the release.
 readonly unit_flag='--unit ghost-wispr-branch.service'
 readonly states_settings=$'GHOST_WISPR_MIC_DEVICE=Loopback\nGHOST_WISPR_VOICE_ENABLED=true\nGHOST_WISPR_VOICE_PAUSED_LISTENER=true\nGHOST_WISPR_VOICE_PAUSED_LISTENER_THREADS=1'
 branch_env[states-unit]=$states_settings
 branch_env[states-unit-light-dim]=$states_settings
 branch_env[states-unit-missing]=${states_settings/$'\nGHOST_WISPR_VOICE_PAUSED_LISTENER=true'/}
 branch_env[states-unit-different]=${states_settings/MIC_DEVICE=Loopback/MIC_DEVICE=plughw:CARD=Sentinel7f3a}
-branch_env[holders-unit]=GHOST_WISPR_VOICE_ENABLED=true
 for name in states-unit states-unit-missing states-unit-different; do
   # shellcheck disable=SC2086 # The arguments are words.
   launch_person "$name" pass -- $states_args $unit_flag
@@ -5533,47 +5225,58 @@ documented_control=$(documented_control_settings)
 branch_env[states-unit-documented-control]=$documented_control
 # shellcheck disable=SC2086
 launch_person states-unit-documented-control pass "$original_env"$'\nGHOST_WISPR_MIC_DEVICE=Loopback' -- $states_args $unit_flag
-# Under --unit, only states and the read-only steps run (reach, holder-cases, tts-first-audio):
-# every other step runs against the release after the merge, and prints UNKNOWN naming itself
-# before any change (after six rounds of review of #245).
-readonly unit_refused_steps='exchange wake-sound scripted ask-holder barge-in playback-cancel listener-cpu measure-echo ask-agent joined follow-up'
+# Under --unit, only states and reach, the step that only reads, run: every other step runs against
+# the release after the merge, and prints UNKNOWN naming itself before any change (after six rounds
+# of review of #245).
+readonly unit_refused_steps='exchange wake-sound playback-cancel listener-cpu measure-echo ask-agent follow-up'
 for refused in $unit_refused_steps; do
   branch_env[unit-refused-$refused]=GHOST_WISPR_VOICE_ENABLED=true
   # shellcheck disable=SC2086
   launch "unit-refused-$refused" pass '' -- --step "$refused" $unit_flag
 done
-# shellcheck disable=SC2086
-launch holders-unit pass '' -- --step holder-cases --issue-live live-1 --issue-stopped stopped-2 --issue-person person-3 --issue-none none-4 $unit_flag
 
-# --unit's settings and binary. tts-first-audio and reach read the unit's tts.model, its Dispatch
-# URL and its token from the unit's environment, where the build's own settings win over the .env's:
-# here the .env names one model and URL, the build's settings another, and the config a third. The
-# control: without --unit, the same .env's. Then the four refusals of the unit's binary, each before
-# any change, on the states step: a unit active with no main process; an ExecStart of two commands;
-# one whose pid is not the main process; and one whose path holds no binary.
-readonly override_env=$original_env$'\nGHOST_WISPR_TTS_MODEL=vertex/gemini-3.8-flash-tts\nGHOST_WISPR_CONCIERGE_DISPATCH_URL=https://env.dispatch.example'
-readonly override_settings=$'GHOST_WISPR_TTS_MODEL=deepgram/aura-2-thalia-en\nGHOST_WISPR_CONCIERGE_DISPATCH_URL=https://build.dispatch.example'
-branch_env[first-audio-unit]=$override_settings
+# --unit's settings and binary. reach reads the unit's Dispatch URL and its token from the unit's
+# environment, where the build's own settings win over the .env's: here the .env names one URL, the
+# build's settings another, and the config a third. The control: without --unit, the same .env's.
+# Then the four refusals of the unit's binary, each before any change, on the states step: a unit
+# active with no main process; an ExecStart of two commands; one whose pid is not the main process;
+# and one whose path holds no binary.
+readonly override_env=$original_env$'\nGHOST_WISPR_VOICE_DISPATCH_URL=https://env.dispatch.example'
+readonly override_settings='GHOST_WISPR_VOICE_DISPATCH_URL=https://build.dispatch.example'
 branch_env[reach-unit]=$override_settings
-launch first-audio-env pass '' "$override_env" -- --step tts-first-audio --sentences 3
-# shellcheck disable=SC2086
-launch first-audio-unit pass '' "$override_env" -- --step tts-first-audio --sentences 3 $unit_flag
-# The model with Unicode white space at its ends, which the recorder trims (Go's strings.TrimSpace:
-# U+00A0 and U+0085 among it) whatever the driver's locale (Sol's review of #245 at 5acc6625); the
-# plain model above is its control.
-branch_env[first-audio-unit-unicode-space]=$'GHOST_WISPR_TTS_MODEL=\xc2\xa0deepgram/aura-2-thalia-en\xc2\x85\nGHOST_WISPR_CONCIERGE_DISPATCH_URL=https://build.dispatch.example'
-# shellcheck disable=SC2086
-launch first-audio-unit-unicode-space pass '' "$override_env" -- --step tts-first-audio --sentences 3 $unit_flag
-# The unit's own config file (Sol's review of #245 at a7196d9e): GHOST_WISPR_CONFIG names alt.yaml,
-# relative to the unit's directory, whose tts.model is not ghost-wispr.yaml's, and the unit's
-# environment names no model: the step reads alt.yaml's.
-branch_env[first-audio-unit-config]=GHOST_WISPR_CONFIG=alt.yaml
-alt_config[first-audio-unit-config]=${config_yaml/"vertex-us/gemini-3.8-flash-tts"/"deepgram/aura-2-thalia-en"}
-# shellcheck disable=SC2086
-launch first-audio-unit-config pass '' -- --step tts-first-audio --sentences 3 $unit_flag
 launch reach-env pass '' "$override_env" -- --step reach
 # shellcheck disable=SC2086
 launch reach-unit pass '' "$override_env" -- --step reach $unit_flag
+# The URL with Unicode white space at its ends, which the recorder trims (Go's strings.TrimSpace:
+# U+00A0 and U+0085 among it) whatever the driver's locale (Sol's review of #245 at 5acc6625); the
+# plain URL of reach-unit is its control.
+branch_env[reach-unit-unicode-space]=$'GHOST_WISPR_VOICE_DISPATCH_URL=\xc2\xa0https://build.dispatch.example\xc2\x85'
+# shellcheck disable=SC2086
+launch reach-unit-unicode-space pass '' "$override_env" -- --step reach $unit_flag
+# The unit's own config file (Sol's review of #245 at a7196d9e): GHOST_WISPR_CONFIG names alt.yaml,
+# relative to the unit's directory, whose Dispatch URL is not ghost-wispr.yaml's, and the unit's
+# environment names no URL: the step reads alt.yaml's. Then an empty
+# GHOST_WISPR_VOICE_DISPATCH_URL in the unit's environment, which the recorder ignores
+# (config.applyEnvOverrides): the step reads the URL of the config the unit loads.
+branch_env[reach-unit-config]=GHOST_WISPR_CONFIG=alt.yaml
+alt_config[reach-unit-config]=${config_yaml/"https://dispatch.example"/"https://alt.dispatch.example"}
+# shellcheck disable=SC2086
+launch reach-unit-config pass '' -- --step reach $unit_flag
+branch_env[reach-unit-config-empty]=$'GHOST_WISPR_CONFIG=alt.yaml\nGHOST_WISPR_VOICE_DISPATCH_URL='
+alt_config[reach-unit-config-empty]=${alt_config[reach-unit-config]}
+# shellcheck disable=SC2086
+launch reach-unit-config-empty pass '' -- --step reach $unit_flag
+# The Dispatch URL saved on the page, in ghost-wispr.local.yaml, which the unit reads over
+# ghost-wispr.yaml; new_case keeps a file the case's deploy directory holds before launch, here as a
+# settings save writes it (yaml.v3, four spaces).
+mkdir -p "$root/reach-local/deploy"
+printf 'voice:\n    dispatch_url: https://local.dispatch.example\n' >"$root/reach-local/deploy/ghost-wispr.local.yaml"
+launch reach-local pass '' -- --step reach
+# The same saved before the Concierge's URLs moved to voice: concierge.dispatch_url, which the unit
+# reads as voice.dispatch_url over ghost-wispr.yaml's.
+mkdir -p "$root/reach-local-moved/deploy"
+printf 'concierge:\n    dispatch_url: https://moved.dispatch.example\n' >"$root/reach-local-moved/deploy/ghost-wispr.local.yaml"
+launch reach-local-moved pass '' -- --step reach
 # A proxy in the unit's environment, which the recorder's Go clients take (http.ProxyFromEnvironment)
 # by rules curl does not follow (NO_PROXY's forms, a proxy's default port): with --unit, reach is
 # UNKNOWN, naming the variable and never its value, and reads nothing. NO_PROXY alone names no proxy,
@@ -5595,13 +5298,13 @@ for scenario in no-main-pid exec-start-two exec-start-other-pid exec-start-gone;
   launch "unit-$scenario" "$scenario" '' -- $states_args $unit_flag
 done
 
-# Sol's review of #245 at cc5b4777. holder-cases with the Pi's token held by the driver alone and not
-# by the unit (its .env without it): the build's binary runs with the unit's environment alone, so it
-# cannot reach Dispatch, as the unit could not.
+# Sol's review of #245 at cc5b4777. states with the Pi's token held by the driver alone and not by the
+# unit (its .env without it): the build's binary runs with the unit's environment alone, so it never
+# sees the token (the fake binary logs one it sees in leaked-token).
 readonly no_token_env=${original_env/$'\nGHOST_WISPR_DISPATCH_TOKEN="good-token"'/}
-branch_env[holders-unit-caller-token]=GHOST_WISPR_VOICE_ENABLED=true
+branch_env[states-unit-caller-token]=$states_settings
 # shellcheck disable=SC2086
-launch holders-unit-caller-token caller-token '' "$no_token_env" -- --step holder-cases --issue-live live-1 --issue-stopped stopped-2 --issue-person person-3 --issue-none none-4 $unit_flag
+launch_person states-unit-caller-token caller-token "$no_token_env" -- $states_args $unit_flag
 # Sol's review of #245 at e8ab95e8: the build replaced by the release, or restarted, as the driver
 # subscribes to /ws, before its first change: UNKNOWN before any change.
 for name in states-unit-ws-release states-unit-ws-restart; do
@@ -5625,9 +5328,9 @@ branch_env[states-unit-clock]=$states_settings
 launch_person states-unit-clock pass,clock-replace-release -- $states_args $unit_flag
 # A key of the unit's environment that is one of the driver's own names, unit_binary, naming the
 # release's binary: the step still runs the build's, and the key reaches it as the unit holds it.
-branch_env[holders-unit-collide]=$'GHOST_WISPR_VOICE_ENABLED=true\nunit_binary='"$root/holders-unit-collide/deploy/ghost-wispr"
+branch_env[states-unit-collide]=$states_settings$'\nunit_binary='"$root/states-unit-collide/deploy/ghost-wispr"
 # shellcheck disable=SC2086
-launch holders-unit-collide pass '' -- --step holder-cases --issue-live live-1 --issue-stopped stopped-2 --issue-person person-3 --issue-none none-4 $unit_flag
+launch_person states-unit-collide pass -- $states_args $unit_flag
 # A replacement inside the exit's restore, after its first read of the unit (Sol's review of #245 at
 # 071a736e): states, found listening, stopped at its first ring question, replaced at the restore's
 # first read of /api/status.
@@ -5637,86 +5340,42 @@ initial_saved[states-unit-cleanup-status]=2
 launch_person states-unit-cleanup-status pass,cleanup-status-release -- $states_args $unit_flag
 # Sol's review of #245 at a24165a3. A release .env that routes sound to the loopback, as a run left
 # unrestored would: with --unit the step reads the build's own environment, never the .env, so it
-# runs. And an empty GHOST_WISPR_TTS_MODEL in the unit's environment, which the recorder ignores
-# (config.applyEnvOverrides): the step reads the model of the config the unit loads.
+# runs.
 branch_env[states-unit-env-loopback]=$states_settings
 # shellcheck disable=SC2086
 launch_person states-unit-env-loopback pass "$original_env"$'\nGHOST_WISPR_MIC_DEVICE=Loopback' -- $states_args $unit_flag
-branch_env[first-audio-unit-config-empty]=$'GHOST_WISPR_CONFIG=alt.yaml\nGHOST_WISPR_TTS_MODEL='
-alt_config[first-audio-unit-config-empty]=${alt_config[first-audio-unit-config]}
-# shellcheck disable=SC2086
-launch first-audio-unit-config-empty pass '' -- --step tts-first-audio --sentences 3 $unit_flag
-}
 
-run_barge_cases() {
-# barge-in: a pass; the stop rule off (the negative control); answers too short to count; a
-# backchannel that stops speech. Each answer but barge-short's ends from the step's clips
-# (answer-until-clip), so a driver that plays a clip late still plays it into speech.
-launch barge answer-until-clip yes -- --step barge-in --talkovers 2 --backchannels 2 --question @question.wav --talkover-dir @talkovers --backchannel-dir @backchannels --rig-mic "$rig" --event-timeout 15
-launch barge-off answer-until-clip,stop-off yes -- --step barge-in --talkovers 1 --backchannels 0 --question @question.wav --talkover-dir @talkovers --backchannel-dir @backchannels --rig-mic "$rig" --event-timeout 15
-launch barge-short short yes -- --step barge-in --talkovers 1 --backchannels 0 --question @question.wav --talkover-dir @talkovers --backchannel-dir @backchannels --rig-mic "$rig" --event-timeout 15
-# The pass with the talk-over's aplay starting the clip 2 s late (slow-aplay-talkover): the speech
-# stopped 0.7 s after the clip began, but the driver knows only that the clip began between when it
-# started aplay and 0.3 s before aplay returned, so the delay may be 2.7 s, over the 1.5 s median
-# bound: UNKNOWN, never the FAIL of a delay from aplay's start alone.
-launch barge-slow-start answer-until-clip,slow-aplay-talkover yes -- --step barge-in --talkovers 1 --backchannels 0 --question @question.wav --talkover-dir @talkovers --backchannel-dir @backchannels --rig-mic "$rig" --event-timeout 15
-launch barge-backchannel answer-until-clip,backchannel-stops yes -- --step barge-in --talkovers 1 --backchannels 1 --question @question.wav --talkover-dir @talkovers --backchannel-dir @backchannels --rig-mic "$rig" --event-timeout 15
-# A journal that cannot be read once the voice stops: UNKNOWN, not a talk-over with no stop.
-launch barge-journal-error answer-until-clip,journal-error-after-stop yes -- --step barge-in --talkovers 1 --backchannels 0 --question @question.wav --talkover-dir @talkovers --backchannel-dir @backchannels --rig-mic "$rig" --event-timeout 15
-# The same pass and backchannel stop with every clip played 6 s late (late-clip): the verdicts must
-# not change.
-launch barge-late answer-until-clip,late-clip yes -- --step barge-in --talkovers 2 --backchannels 2 --question @question.wav --talkover-dir @talkovers --backchannel-dir @backchannels --rig-mic "$rig" --event-timeout 15
-launch barge-backchannel-late answer-until-clip,backchannel-stops,late-clip yes -- --step barge-in --talkovers 1 --backchannels 1 --question @question.wav --talkover-dir @talkovers --backchannel-dir @backchannels --rig-mic "$rig" --event-timeout 15
-# A backchannel that stops the speech, recorded by an arecord that reads 8 s after its header with the
-# driver and its sampler held up as long (arecord-freeze-8s), as #146's review showed it: every
-# early bound is 8 s early, so the recording cannot show whether the silence after the stop came
-# after the clip began: UNKNOWN, or FAIL where the times still show the stop; never the PASS of a
-# recording end counted from that start. No capture substream names arecord here
-# (no-capture-params), so the early bounds come from the start alone.
-launch barge-backchannel-frozen answer-until-clip,backchannel-stops,arecord-freeze-8s,no-capture-params yes -- --step barge-in --talkovers 1 --backchannels 1 --question @question.wav --talkover-dir @talkovers --backchannel-dir @backchannels --rig-mic "$rig" --event-timeout 15
-# The same with the capture substream known (a 250 ms buffer): the anchors bound every later time
-# within 271 ms, so the stop is certain: FAIL.
-launch barge-backchannel-frozen-floor answer-until-clip,backchannel-stops,arecord-freeze-8s,capture-buffer-250 yes -- --step barge-in --talkovers 1 --backchannels 1 --question @question.wav --talkover-dir @talkovers --backchannel-dir @backchannels --rig-mic "$rig" --event-timeout 15
-# A 500 ms pause in the speech 1 s into a backchannel (backchannel-pause-500): the speech went on, a
-# pass; with an arecord that reads 1.5 s after its header, the pause may have been a stop's 1 s of
-# silence: UNKNOWN, never PASS.
-launch barge-pause answer-until-clip,backchannel-pause-500 yes -- --step barge-in --talkovers 1 --backchannels 1 --question @question.wav --talkover-dir @talkovers --backchannel-dir @backchannels --rig-mic "$rig" --event-timeout 15
-launch barge-pause-unsure answer-until-clip,backchannel-pause-500,arecord-slow-start,no-capture-params yes -- --step barge-in --talkovers 1 --backchannels 1 --question @question.wav --talkover-dir @talkovers --backchannel-dir @backchannels --rig-mic "$rig" --event-timeout 15
-launch barge-pause-slow-read answer-until-clip,backchannel-pause-500,arecord-slow-start,capture-buffer-250 yes -- --step barge-in --talkovers 1 --backchannels 1 --question @question.wav --talkover-dir @talkovers --backchannel-dir @backchannels --rig-mic "$rig" --event-timeout 15
-# A backchannel that stops the speech, recorded by an arecord that rewrites its header as it ends
-# and holds 800 ms before it closes (arecord-final-rewrite), with the 250 ms buffer: a reader of its
-# offset took 44 bytes then for a read with no sample, and its early bounds came after the late
-# ones: a false PASS, "0 of 1" (Sol's review of #149 at 6d98ad98). FAIL, 1 of 1, never PASS.
-launch barge-backchannel-final-rewrite answer-until-clip,backchannel-stops,capture-buffer-250,arecord-final-rewrite yes -- --step barge-in --talkovers 0 --backchannels 1 --question @question.wav --talkover-dir @talkovers --backchannel-dir @backchannels --rig-mic "$rig" --event-timeout 15
-# barge-pause-slow-read with the capture substream in XRUN for 600 ms and arecord silent about it
-# (capture-silent-xrun), as one stopped in a stalled write, and with a suspend arecord prints only
-# without -q (arecord-suspend): continuity is not shown, so the early bounds come from the start
-# alone, with a NOTE, and the pause reads cancel-unsure's UNKNOWN, never PASS.
-launch barge-pause-silent-xrun answer-until-clip,backchannel-pause-500,arecord-slow-start,capture-buffer-250,capture-silent-xrun yes -- --step barge-in --talkovers 1 --backchannels 1 --question @question.wav --talkover-dir @talkovers --backchannel-dir @backchannels --rig-mic "$rig" --event-timeout 15
-launch barge-pause-suspend answer-until-clip,backchannel-pause-500,arecord-slow-start,capture-buffer-250,arecord-suspend yes -- --step barge-in --talkovers 1 --backchannels 1 --question @question.wav --talkover-dir @talkovers --backchannel-dir @backchannels --rig-mic "$rig" --event-timeout 15
-# The same pause with the substream in XRUN for 30 ms, which the sampler's reads miss on an idle
-# machine, and RUNNING again from a new trigger_time (capture-silent-restart): continuity is not
-# shown, so UNKNOWN with a NOTE naming the restart, or the XRUN where a loaded machine's read lands
-# in it, never PASS.
-launch barge-pause-silent-restart answer-until-clip,backchannel-pause-500,arecord-slow-start,capture-buffer-250,capture-silent-restart yes -- --step barge-in --talkovers 1 --backchannels 1 --question @question.wav --talkover-dir @talkovers --backchannel-dir @backchannels --rig-mic "$rig" --event-timeout 15
-# The same pause with the sampler failing partway (sampler-crash: a capture status it cannot decode):
-# its anchors stop, so UNKNOWN naming the sampler's failure and its stderr, never PASS, and never the
-# "after its last anchor" that hid c28's traceback (#156).
-launch barge-pause-sampler-crash answer-until-clip,backchannel-pause-500,sampler-crash yes -- --step barge-in --talkovers 1 --backchannels 1 --question @question.wav --talkover-dir @talkovers --backchannel-dir @backchannels --rig-mic "$rig" --event-timeout 15
-# The same pause with the substream's status giving no trigger_time (capture-no-trigger): RUNNING
-# alone cannot show the substream ran on without a restart, so UNKNOWN with a NOTE naming the missing
-# trigger, never PASS (Sol's review of #149 at 9b3d27cb).
-launch barge-pause-no-trigger answer-until-clip,backchannel-pause-500,arecord-slow-start,capture-buffer-250,capture-no-trigger yes -- --step barge-in --talkovers 1 --backchannels 1 --question @question.wav --talkover-dir @talkovers --backchannel-dir @backchannels --rig-mic "$rig" --event-timeout 15
-# The same pause with the sampler saying its recording's first samples landed before it knew
-# arecord's process (sampler-says-unwatched: the fake writes the sampler's line, 1 s into the
-# capture), as on a loaded machine whose driver gives the pid late: the state could not show the
-# substream ran on, so UNKNOWN with a NOTE naming that, never PASS.
-launch barge-pause-unwatched answer-until-clip,backchannel-pause-500,arecord-slow-start,capture-buffer-250,sampler-says-unwatched yes -- --step barge-in --talkovers 1 --backchannels 1 --question @question.wav --talkover-dir @talkovers --backchannel-dir @backchannels --rig-mic "$rig" --event-timeout 15
-# A backchannel that stops the speech, with arecord stalled in a write during the speech, its
-# capture overrunning and its sampler held for as long; stopped, arecord lands the held period and
-# closes with no read that would report the overrun (arecord-terminal-stall, Sol's review of #149 at
-# b7edd969, where it read a false "PASS: barge-in: 0 of 1"). FAIL or UNKNOWN, never PASS.
-launch barge-backchannel-terminal-stall answer-until-clip,backchannel-stops,arecord-terminal-stall yes -- --step barge-in --talkovers 0 --backchannels 1 --question @question.wav --talkover-dir @talkovers --backchannel-dir @backchannels --rig-mic "$rig" --event-timeout 15
+# The recorder's faults, on wake-sound: the call's chime 600 ms after wake_heard (late-chime), past
+# the 400 ms bound, recorded by an arecord that reads 1.5 s after its header with the capture
+# substream known (a 250 ms buffer), as wake-median-slow-read, their control, records it: the
+# anchors' bound makes that a FAIL. With the substream in XRUN for 600 ms and arecord silent about it
+# (capture-silent-xrun), as one stopped in a stalled write; with a suspend arecord prints only without
+# -q (arecord-suspend); with the substream in XRUN for 30 ms, which the sampler's reads miss on an idle
+# machine, and RUNNING again from a new trigger_time (capture-silent-restart); and with a status that
+# gives no trigger_time (capture-no-trigger, Sol's review of #149 at 9b3d27cb): continuity is not
+# shown, so the early bounds come from the start alone, with a NOTE naming why, and the call reads
+# wake-median-unsure's UNKNOWN, never FAIL or PASS.
+local -a wake_fault_args=(--step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 10)
+local fault
+for fault in capture-silent-xrun arecord-suspend capture-silent-restart capture-no-trigger; do
+  launch "wake-$fault" "late-chime,arecord-slow-start,capture-buffer-250,$fault" yes -- "${wake_fault_args[@]}"
+done
+# The sampler failing partway (sampler-crash: a capture status it cannot decode): its anchors stop, so
+# UNKNOWN naming the sampler's failure and its stderr, never PASS, and never the "after its last
+# anchor" that hid c28's traceback (#156). The pass is its control.
+launch wake-sampler-crash pass,sampler-crash yes -- "${wake_fault_args[@]}"
+# An arecord that reads 8 s after its header with the driver and its sampler held up as long
+# (arecord-freeze-8s), as #146's review showed it: every early bound is 8 s early. With no capture
+# substream that names arecord (no-capture-params) the early bounds come from the start alone, so the
+# late chime is UNKNOWN, never FAIL or PASS; with the 250 ms buffer the anchors bound every later time
+# within 271 ms, so it is a FAIL whose early bound never passes the true 600 ms.
+launch wake-frozen late-chime,arecord-freeze-8s,no-capture-params yes -- "${wake_fault_args[@]}"
+launch wake-frozen-floor late-chime,arecord-freeze-8s,capture-buffer-250 yes -- "${wake_fault_args[@]}"
+# A pass recorded by an arecord that rewrites its header as it ends and holds 800 ms before it closes
+# (arecord-final-rewrite), with the 250 ms buffer: a reader of its offset took 44 bytes then for a read
+# with no sample, and its early bounds came after the late ones (Sol's review of #149 at 6d98ad98): a
+# FAIL of a call that passed. PASS, never FAIL.
+launch wake-final-rewrite pass,capture-buffer-250,arecord-final-rewrite yes -- "${wake_fault_args[@]}"
 }
 
 run_cancel_cases() {
@@ -5844,6 +5503,36 @@ launch cancel-leak-unsure long,asound,stop-rounds-2,leak-150,arecord-slow-start,
 # the late one: FAIL.
 # shellcheck disable=SC2086
 launch cancel-drain-slow-read long,asound,stop-rounds-2,drain,arecord-slow-start,capture-buffer-250 yes -- $cancel_args
+# A drain, the negative control, with arecord stalled in a write during the drained speech, its
+# capture overrunning and its sampler held for as long; stopped, arecord lands the held period and
+# closes with no read that would report the overrun (arecord-terminal-stall, Sol's review of #149 at
+# b7edd969, where a floor taken from the sampler's last size read dated the held end of the speech
+# seconds late: a false PASS). FAIL or UNKNOWN, with the substream's close named, never PASS.
+# shellcheck disable=SC2086
+launch cancel-drain-terminal-stall long,asound,stop-rounds-2,drain,arecord-terminal-stall yes -- $cancel_args
+# A good cancel recorded by an arecord that reads 8 s after its header with the driver and its
+# sampler held up as long (arecord-freeze-8s), and no playback after the stops (--playback-seconds
+# 0), so the last stop's window runs to the recording's end. The recording's start is 8 s early;
+# its end lies between the start plus its length and what the anchors show, which bound it within
+# the capture's buffer (#146: an end counted from the start alone came 8 s early, and a check
+# against it read the silence after a stop wrongly). A load case, as cancel.
+# shellcheck disable=SC2086
+launch cancel-frozen-end long,asound,stop-rounds-2,arecord-freeze-8s yes -- ${cancel_args/--playback-seconds 3/--playback-seconds 0}
+# cancel-drain-terminal-stall again, with arecord rewriting its header as it ends, before it closes
+# its capture, and keeping the file open after (arecord-final-rewrite): its offset in the file is
+# then 44 though the file holds the whole recording. The sampler finds the close with a read of the
+# file's length, which holds the held write, and names the close; a read of arecord's offset there
+# finds only the header and misses it (Sol's review of #149 at 6d98ad98). FAIL or UNKNOWN, with the
+# close named, never PASS.
+# shellcheck disable=SC2086
+launch cancel-drain-final-rewrite long,asound,stop-rounds-2,drain,arecord-terminal-stall,arecord-final-rewrite yes -- $cancel_args
+# A good cancel whose arecord, told to stop, rewrites its header and keeps its capture open 2 s, the
+# substream shown running (arecord-final-rewrite, arecord-final-hold-2s), with no playback after the
+# stops, so that the last stop's window runs to the recording's end. The sampler's reads in the hold
+# find the whole file: they must not put the recording's end after arecord was told to stop, or the
+# step claims the rig quiet for audio it never recorded. A load case, as cancel.
+# shellcheck disable=SC2086
+launch cancel-end-hold long,asound,stop-rounds-2,arecord-final-rewrite,arecord-final-hold-2s yes -- ${cancel_args/--playback-seconds 3/--playback-seconds 0}
 # shellcheck disable=SC2086
 launch cancel-slow-start long,asound,stop-rounds-2,arecord-start-3s yes -- $cancel_args
 # shellcheck disable=SC2086
@@ -5976,6 +5665,10 @@ launch cancel-behind-drain long,asound,stop-rounds-2,arecord-behind,drain yes --
 launch cancel-slow-wc long,asound,stop-rounds-2,slow-wc yes -- $cancel_args
 # shellcheck disable=SC2086
 launch cancel-journal-error long,asound,stop-rounds-2,late-journal-error yes -- $cancel_args
+# A journal that cannot be read once the voice stops (journal-error-after-stop): UNKNOWN naming the
+# read's error, never a stop with no timing line.
+# shellcheck disable=SC2086
+launch cancel-journal-error-after-stop long,asound,stop-rounds-2,journal-error-after-stop yes -- $cancel_args
 # A service that gets to each stop request 7 s after it is due (late-apply), as a loaded machine can
 # hold it: the stop comes 0.9 to 3.2 s into a 7 s answer, so the apply lands after the answer's
 # natural end. A good cancel still passes, since an answer with a stop waiting does not end by itself.
@@ -5983,65 +5676,7 @@ launch cancel-journal-error long,asound,stop-rounds-2,late-journal-error yes -- 
 launch cancel-late-apply long,asound,stop-rounds-2,late-apply yes -- $cancel_args
 }
 
-run_first_audio_cases() {
-# tts-first-audio: a pass on one model at Vertex AI's us and global locations and on Aura, with the
-# whole-clip control; the unit's tts.model alone, its control too close to tell (the negative
-# control); Aura with one request and with every request lacking mip_opt_out; the unit's model past
-# the bound; a model of a provider the unit does not name; the voice flag --engine, which the step
-# does not take; a build without the subcommand; and the unit's tts.model saved on the page, in
-# ghost-wispr.local.yaml, which the unit reads over ghost-wispr.yaml.
-launch first-audio pass '' -- --step tts-first-audio --model vertex-us/gemini-3.8-flash-tts \
-  --model vertex/gemini-3.8-flash-tts --model deepgram/aura-2-thalia-en --clip --sentences 3
-launch first-audio-close clip-close '' -- --step tts-first-audio --clip --sentences 3
-launch first-audio-optout aura-no-optout '' -- --step tts-first-audio --model deepgram/aura-2-thalia-en --sentences 3
-launch first-audio-null-optout aura-null-optout '' -- --step tts-first-audio --model deepgram/aura-2-thalia-en --sentences 3
-launch first-audio-slow slow-first-frame '' -- --step tts-first-audio --sentences 3
-launch first-audio-no-provider pass '' -- --step tts-first-audio --model nowhere/tts-1 --sentences 3
-launch first-audio-engine pass '' -- --step tts-first-audio --engine gemini --sentences 3
-launch first-audio-missing tts-missing '' -- --step tts-first-audio --sentences 3
-# new_case keeps a file the case's deploy directory holds before launch: here the local settings
-# file, as a settings save writes it (yaml.v3, four spaces).
-mkdir -p "$root/first-audio-local/deploy"
-printf 'tts:\n    model: vertex/gemini-3.8-flash-tts\n' >"$root/first-audio-local/deploy/ghost-wispr.local.yaml"
-launch first-audio-local pass '' -- --step tts-first-audio --sentences 3
-}
 
-run_joined_cases() {
-# joined (c-joined-live): a pass; a pointer that names another meeting; the agent told its words
-# were spoken before the go-ahead; voice_spoken with another session's id; the meeting's only
-# voice_spoken while the go-ahead still plays; and the go-ahead followed by the wake sound alone, no
-# words at the rig. Each is the negative control of one of the step's checks. The driver times the
-# recording from before arecord's header, so the words' onset, 1 s after the go-ahead, is after it
-# even at its early bound. joined-words-unsure records with an arecord that reads 1.5 s after its
-# header: the onset's early bound is before the go-ahead's end and its late bound after it, so the
-# step cannot tell (UNKNOWN).
-readonly joined_args="--step joined --join-issue join-5 --mention @mention.wav --go-ahead @go-ahead.wav --rig-mic $rig --event-timeout 10"
-# shellcheck disable=SC2086 # The arguments are words.
-launch joined-pass joined yes -- $joined_args
-for scenario in other-meeting early-spoken other-spoken spoken-during-clip words-silent; do
-  # shellcheck disable=SC2086
-  launch "joined-$scenario" "joined,joined-$scenario" yes -- $joined_args
-done
-# shellcheck disable=SC2086
-launch joined-words-unsure joined,arecord-slow-start,no-capture-params yes -- $joined_args
-# The same with the capture substream known, with the Pi's 40 ms buffer: the words' onset is
-# certainly after the go-ahead, 1 s on, and the hand sound, 22 ms after hand_chime, certainly after
-# the 100 ms it may lead it, within the 61 ms a sample can stay unwritten: PASS. A 250 ms buffer could
-# not place the hand sound.
-# shellcheck disable=SC2086
-launch joined-words-slow-read joined,arecord-slow-start yes -- $joined_args
-# The mention's aplay returning 1.8 s after the clip ended (slow-exit-mention): the hand sound came
-# 2.5 s after the mention ended, but only 0.7 s after aplay returned: UNKNOWN, never the FAIL of a gap
-# from aplay's return alone. The go-ahead's aplay starting the clip 2 s late (slow-aplay-go-ahead),
-# with the only voice_spoken, or the agent told, as the clip starts: each may be after the earliest
-# the clip can end, so UNKNOWN, never the FAIL of a time from aplay's return alone.
-# shellcheck disable=SC2086
-launch joined-slow-exit joined,slow-exit-mention yes -- $joined_args
-# shellcheck disable=SC2086
-launch joined-spoken-slow-start joined,joined-spoken-during-clip,slow-aplay-go-ahead yes -- $joined_args
-# shellcheck disable=SC2086
-launch joined-told-slow-start joined,joined-told-during-clip,slow-aplay-go-ahead yes -- $joined_args
-}
 
 # Every case's fake service lives until the test ends. One whose case has ended must neither
 # rewrite the speaker's status nor spin, or the cases that ended load the cases still running: about
@@ -6316,24 +5951,12 @@ expect_rc no-loopback 1
 expect_line no-loopback 'REFUSED: the ALSA loopback is not loaded'
 expect_untouched no-loopback
 
-# The other slices' steps are UNKNOWN and touch nothing; a step that lacks what it needs names it.
-for other in vendor-probe room-test; do
-  expect_rc "other-$other" 2
-  expect_line "other-$other" "UNKNOWN: $other: not in this build: "
-  expect_untouched "other-$other"
-  expect_no_leftovers "other-$other"
-done
 check_vendor_cases
+# A step that lacks what it needs names it, and touches nothing.
 expect_rc wake-needs 2
 expect_line wake-needs 'UNKNOWN: wake-sound needs: --question ('
 expect_line wake-needs '--rig-mic (the USB microphone about 30 cm from the Jabra)'
 expect_untouched wake-needs
-expect_rc joined-needs 2
-expect_line joined-needs 'UNKNOWN: joined needs: --join-issue (an issue a test agent joins on'
-expect_line joined-needs '--mention (words that name --join-issue'"'"'s key and are no call to Wispr)'
-expect_line joined-needs '--go-ahead ("Wispr, go ahead")'
-expect_line joined-needs '--rig-mic (the USB microphone about 30 cm from the Jabra)'
-expect_untouched joined-needs
 expect_rc ask-agent-needs 2
 expect_line ask-agent-needs 'UNKNOWN: ask-agent needs: --question ('
 expect_line ask-agent-needs '--request-words ('
@@ -6683,44 +6306,15 @@ expect_line states-unit-inactive 'UNKNOWN: ghost-wispr-branch.service is not act
 expect_no_line states-unit-inactive 'restore:'
 expect_untouched states-unit-inactive
 expect_only_unit states-unit-inactive
-# Every step but states and the read-only ones: UNKNOWN naming the step, before any change, with no
-# binary of the unit run.
+# Every step but states and reach: UNKNOWN naming the step, before any change, with no binary of the
+# unit run.
 for refused in $unit_refused_steps; do
   expect_rc "unit-refused-$refused" 2
-  expect_exact_line "unit-refused-$refused" "UNKNOWN: $refused with --unit: this step does not run on a pull request's build; it runs against the release after the merge. With --unit the driver runs states, reach, holder-cases and tts-first-audio"
+  expect_exact_line "unit-refused-$refused" "UNKNOWN: $refused with --unit: this step does not run on a pull request's build; it runs against the release after the merge. With --unit the driver runs states and reach"
   expect_untouched "unit-refused-$refused"
   [[ ! -e $root/unit-refused-$refused/state/builds.log ]] \
     || check_failed "unit-refused-$refused: the driver ran a binary of the unit: $(tr '\n' '|' <"$root/unit-refused-$refused/state/builds.log")"
 done
-expect_rc holders-unit 0
-for line in 'PASS: holder-cases live-1 (--issue-live): {session, live}' 'PASS: holder-cases stopped-2 (--issue-stopped): {unresponsive}' \
-  'PASS: holder-cases person-3 (--issue-person): {person}' 'PASS: holder-cases none-4 (--issue-none): {none}'; do
-  expect_line holders-unit "$line"
-done
-expect_no_line holders-unit 'good-token'
-expect_untouched holders-unit
-expect_only_unit holders-unit
-expect_builds holders-unit branch unit-settings
-
-# tts-first-audio's tts.model: the .env's without --unit (the control), the build's with it; never
-# the config's.
-expect_rc first-audio-env 0
-expect_line first-audio-env "PASS: tts-first-audio vertex/gemini-3.8-flash-tts (the unit's tts.model): median 451 ms to the first frame, at most 700 ms"
-expect_no_line first-audio-env 'vertex-us/'
-expect_no_line first-audio-env 'deepgram/'
-expect_builds first-audio-env release -
-expect_untouched first-audio-env
-expect_rc first-audio-unit 0
-expect_line first-audio-unit "PASS: tts-first-audio deepgram/aura-2-thalia-en (the unit's tts.model): median 251 ms to the first frame, at most 700 ms"
-expect_line first-audio-unit 'PASS: tts-first-audio deepgram/aura-2-thalia-en: mip_opt_out=true on all 3 requests'
-expect_no_line first-audio-unit 'vertex/'
-expect_no_line first-audio-unit 'vertex-us/'
-expect_builds first-audio-unit branch unit-settings
-expect_untouched first-audio-unit
-expect_only_unit first-audio-unit
-expect_rc first-audio-unit-unicode-space 0
-expect_line first-audio-unit-unicode-space "PASS: tts-first-audio deepgram/aura-2-thalia-en (the unit's tts.model): median 251 ms to the first frame, at most 700 ms"
-expect_builds first-audio-unit-unicode-space branch unit-settings
 # reach's Dispatch URL and token: the .env's without --unit (the control), the build's with it.
 # curl.log holds each request the driver made.
 for name in reach-env reach-unit; do
@@ -6740,6 +6334,23 @@ for pair in 'reach-env build.dispatch.example' 'reach-env //dispatch.example/' '
   fi
 done
 expect_only_unit reach-unit
+# The build's URL with Unicode white space at its ends, trimmed; the unit's own config file, alt.yaml,
+# and an empty URL in its environment, which is no setting; and without --unit the URL saved on the
+# page (ghost-wispr.local.yaml) over ghost-wispr.yaml's, also under its old name,
+# concierge.dispatch_url. Never the release config's URL.
+for pair in 'reach-unit-unicode-space build' 'reach-unit-config alt' 'reach-unit-config-empty alt' 'reach-local local' 'reach-local-moved moved'; do
+  read -r name host <<<"$pair"
+  expect_rc "$name" 0
+  expect_untouched "$name"
+  grep -Fqx "GET https://$host.dispatch.example/api/v1/whoami" "$root/$name/state/curl.log" \
+    || check_failed "$name: the step did not read Dispatch at https://$host.dispatch.example: $(grep -F dispatch "$root/$name/state/curl.log" | tr '\n' '|')"
+  if grep -Fq -- '//dispatch.example/' "$root/$name/state/curl.log"; then
+    check_failed "$name: the step read Dispatch at the release config's URL: $(grep -F dispatch "$root/$name/state/curl.log" | tr '\n' '|')"
+  fi
+done
+for name in reach-unit-unicode-space reach-unit-config reach-unit-config-empty; do
+  expect_only_unit "$name"
+done
 # A proxy in the unit's environment: UNKNOWN, before any read, naming the variable alone.
 expect_rc reach-unit-proxy 2
 expect_line reach-unit-proxy "UNKNOWN: reach: ghost-wispr-branch.service sends HTTP through a proxy (HTTPS_PROXY), whose rules the driver's curl does not follow"
@@ -6769,15 +6380,15 @@ for name in unit-no-main-pid unit-exec-start-two unit-exec-start-other-pid unit-
   expect_untouched "$name"
   expect_only_unit "$name"
 done
-# A token the driver holds alone never reaches the unit's binary: holder-cases fails, as the unit
-# itself would.
-[[ $no_token_env != *good-token* ]] || check_failed "holders-unit-caller-token: its .env still holds the token, so the case shows nothing"
-expect_rc holders-unit-caller-token 1
-expect_line holders-unit-caller-token 'FAIL: holder-cases none-4 (--issue-none): ghost-wispr issue-holder none-4 exited 1: issue-holder none-4: I cannot reach Dispatch yet. (dispatch: issue answered 401 unauthorized)'
-expect_no_line holders-unit-caller-token 'good-token'
-expect_untouched holders-unit-caller-token
-expect_only_unit holders-unit-caller-token
-expect_builds holders-unit-caller-token branch unit-settings
+# A token the driver holds alone never reaches the unit's binary: states runs it with the unit's
+# environment alone, and the fake binary saw no token.
+[[ $no_token_env != *good-token* ]] || check_failed "states-unit-caller-token: its .env still holds the token, so the case shows nothing"
+expect_rc states-unit-caller-token 0
+expect_builds states-unit-caller-token branch unit-settings
+[[ ! -e $root/states-unit-caller-token/state/leaked-token ]] \
+  || check_failed "states-unit-caller-token: the build's binary saw the driver's token: $(tr '\n' '|' <"$root/states-unit-caller-token/state/leaked-token")"
+expect_no_line states-unit-caller-token 'good-token'
+expect_only_unit states-unit-caller-token
 # The build replaced or restarted as the driver subscribed to /ws: UNKNOWN before any change, no POST
 # and no audio; each case first checks that the fake really replaced or restarted it.
 for name in states-unit-ws-release states-unit-ws-restart; do
@@ -6813,14 +6424,11 @@ expect_line states-unit-ring-release 'FAIL: restore: ghost-wispr-branch.service 
   || check_failed "states-unit-clock: the driver read its clock between its last read of the unit and its first change, where the fake replaced the unit"
 expect_rc states-unit-clock 0
 expect_builds states-unit-clock branch unit-settings
-# The colliding key, and the unit's own config.
-expect_rc holders-unit-collide 0
-expect_builds holders-unit-collide branch unit-settings
-expect_only_unit holders-unit-collide
-expect_rc first-audio-unit-config 0
-expect_line first-audio-unit-config "PASS: tts-first-audio deepgram/aura-2-thalia-en (the unit's tts.model): median 251 ms to the first frame, at most 700 ms"
-expect_no_line first-audio-unit-config 'vertex-us/'
-expect_builds first-audio-unit-config branch unit-settings
+# The colliding key: the step still runs the build's binary, and the key reaches it as the unit
+# holds it.
+expect_rc states-unit-collide 0
+expect_builds states-unit-collide branch unit-settings
+expect_only_unit states-unit-collide
 # A replacement inside the exit's restore: the unit is read right before each resume or close, and
 # what answers is never resumed or closed.
 [[ $(cat "$root/states-unit-cleanup-status/state/replace-at-status" 2>/dev/null) == 'done' ]] \
@@ -6835,11 +6443,6 @@ expect_line states-unit-cleanup-status 'FAIL: restore: ghost-wispr-branch.servic
 expect_rc states-unit-env-loopback 0
 expect_no_line states-unit-env-loopback 'already routes sound to the loopback'
 expect_builds states-unit-env-loopback branch unit-settings
-# An empty model override is no override, as the recorder reads it.
-expect_rc first-audio-unit-config-empty 0
-expect_line first-audio-unit-config-empty "PASS: tts-first-audio deepgram/aura-2-thalia-en (the unit's tts.model): median 251 ms to the first frame, at most 700 ms"
-expect_no_line first-audio-unit-config-empty 'vertex-us/'
-expect_builds first-audio-unit-config-empty branch unit-settings
 
 # wake-sound.
 expect_rc wake 0
@@ -6938,78 +6541,6 @@ expect_restored wake-earlier-run
 expect_rc wake-verbose 0
 expect_line wake-verbose 'PASS: voice timing log: the journal of ghost-wispr.service reads from its restart'
 expect_restored wake-verbose
-
-# scripted.
-expect_rc scripted 2
-expect_line scripted 'PASS: scripted tts: median '
-expect_line scripted 'PASS: scripted tts: 90th percentile '
-expect_line scripted 'UNKNOWN: scripted gptlive: this build refuses voice.engine gptlive: voice.engine "gptlive" is not in this build'
-expect_holds scripted 'scripted tts: median' "$(true_fact_median scripted)"
-grep -Fqx GHOST_WISPR_VOICE_ENGINE=gptlive "$root/scripted/state/started-env.3" || check_failed 'scripted: gptlive did not get its own start'
-expect_restored scripted
-expect_rc scripted-unsure 2
-expect_line scripted-unsure 'UNKNOWN: scripted tts: the median from t0 to the first fact at the Jabra: '
-expect_no_line scripted-unsure 'PASS: scripted tts: median '
-expect_restored scripted-unsure
-expect_rc scripted-slow-start 2
-expect_line scripted-slow-start 'UNKNOWN: scripted tts: the median from t0 to the first fact at the Jabra: between '
-expect_no_line scripted-slow-start 'PASS: scripted tts: median '
-expect_restored scripted-slow-start
-expect_rc scripted-filler 1
-expect_line scripted-filler 'more than 2500 ms; this voice is past the bound'
-# The negative control: the fake's true median is past the 2.5 s bound, and the FAIL's early bound is
-# no later than it.
-filler_truth=$(true_fact_median scripted-filler)
-filler_low=$(measured scripted-filler 'scripted tts: median')
-if [[ -z $filler_truth || -z $filler_low ]] || ((filler_truth <= 2500 || filler_low > filler_truth)); then
-  check_failed "scripted-filler: the FAIL's early bound, '${filler_low}' ms, or the fake's true median, '${filler_truth}' ms, is not a median past the 2500 ms bound bounded from below"
-fi
-expect_restored scripted-filler
-expect_rc scripted-joined 0
-expect_line scripted-joined 'followed the sentence before it with no gap'
-expect_holds scripted-joined 'scripted tts: median' "$(true_fact_median scripted-joined)"
-expect_restored scripted-joined
-expect_rc scripted-joined-aplay-late 0
-expect_line scripted-joined-aplay-late 'followed the sentence before it with no gap'
-expect_holds scripted-joined-aplay-late 'scripted tts: median' "$(true_fact_median scripted-joined-aplay-late)"
-joined_interval=$(sed -n 's/^PASS: scripted tts: median \([0-9]*\) ms .*(no less than \(-\{0,1\}[0-9]*\) ms).*/\2 \1/p' "$root/scripted-joined-aplay-late/out")
-read -r joined_low joined_high <<<"$joined_interval"
-if [[ -z $joined_low || -z $joined_high ]] || ((joined_high - joined_low < 700)); then
-  check_failed "scripted-joined-aplay-late: the median's interval, '$joined_interval', is not at least the 700 ms aplay waited before the clip: the case did not delay it"
-fi
-expect_restored scripted-joined-aplay-late
-expect_rc scripted-joined-slow 1
-expect_line scripted-joined-slow 'followed the sentence before it with no gap'
-expect_line scripted-joined-slow 'more than 2500 ms; this voice is past the bound'
-expect_no_line scripted-joined-slow 'PASS: scripted tts: median'
-slow_truth=$(true_fact_median scripted-joined-slow)
-slow_low=$(measured scripted-joined-slow 'scripted tts: median')
-if [[ -z $slow_truth || -z $slow_low ]] || ((slow_truth <= 2500 || slow_low > slow_truth)); then
-  check_failed "scripted-joined-slow: the FAIL's early bound, '${slow_low}' ms, or the fake's true median, '${slow_truth}' ms, is not a median past the 2500 ms bound bounded from below"
-fi
-expect_restored scripted-joined-slow
-expect_rc scripted-few 2
-expect_line scripted-few 'UNKNOWN: scripted needs: --question-dir with 5 clips'
-expect_untouched scripted-few
-
-# holder-cases.
-expect_rc holders 0
-expect_line holders 'PASS: holder-cases live-1 (--issue-live): {session, live}'
-expect_line holders 'PASS: holder-cases stopped-2 (--issue-stopped): {unresponsive}'
-expect_line holders 'PASS: holder-cases person-3 (--issue-person): {person}'
-expect_line holders 'PASS: holder-cases none-4 (--issue-none): {none}'
-expect_untouched holders
-# The control of holders-unit: without --unit, the release's binary.
-expect_builds holders release -
-expect_no_leftovers holders
-expect_rc holders-bad-token 1
-expect_line holders-bad-token 'FAIL: holder-cases none-4 (--issue-none): ghost-wispr issue-holder none-4 exited 1: issue-holder none-4: I cannot reach Dispatch yet. (dispatch: issue answered 401 unauthorized)'
-expect_no_line holders-bad-token '{none}'
-expect_untouched holders-bad-token
-expect_rc holders-wrong 1
-expect_line holders-wrong 'FAIL: holder-cases live-1 (--issue-live): {none}, want {session, live}'
-expect_rc holders-missing 2
-expect_line holders-missing 'UNKNOWN: holder-cases: this build has no ghost-wispr issue-holder'
 
 # reach.
 # reach_real_reads NAME: the PASS and FAIL lines of reach's real reads in NAME's output, not its control's.
@@ -7116,185 +6647,59 @@ expect_line reach-empty-uuid "UNKNOWN: reach: control: cannot read a random sess
 expect_no_real_read reach-empty-uuid
 expect_untouched reach-empty-uuid
 
-# ask-holder.
-expect_rc ask 0
-for line in 'PASS: ask-holder: the holder of live-1 is {session, live}' 'PASS: ask-holder: the question went to session:agent-live as Envoy event event-' \
-  'PASS: ask-holder: voice_answer_ready on /ws, same session_id' "PASS: ask-holder: answer_written on the session's page" \
-  'PASS: ask-holder: the answer was spoken after "go ahead"' 'records when its answer was spoken' \
-  'PASS: ask-holder: the second question went out as Envoy event' 'is cancelled' 'PASS: ask-holder: the holder was told that question' \
-  'PASS: ask-holder: no answer spoken for the cancelled question in 3 s' 'NOTE: ask-holder: measurement 4: '; do
-  expect_line ask "$line"
-done
-expect_between 'ask: measurement 4' "$(sed -n 's/^NOTE: ask-holder: measurement 4: \([0-9]*\) ms.*/\1/p' "$root/ask/out")" 2000 2400
-expect_restored ask
-expect_rc ask-stopped 1
-expect_line ask-stopped 'NOTE: ask-holder: the holder of live-1 is {unresponsive}'
-expect_line ask-stopped 'FAIL: ask-holder: no voice_answer_ready within 3 s of the question; the holder of live-1 reads {unresponsive}, and no answer was spoken'
-expect_restored ask-stopped
-expect_rc ask-no-trace 1
-expect_line ask-no-trace 'FAIL: ask-holder: the journal has no "concierge told an agent its question was cancelled"'
-expect_restored ask-no-trace
-expect_rc ask-journal-error 2
-expect_line ask-journal-error 'UNKNOWN: voice timing log: cannot read the journal of ghost-wispr.service (process '
-expect_line ask-journal-error ': Failed to read journal: Input/output error'
-expect_no_line ask-journal-error 'no answer_ready line'
-expect_restored ask-journal-error
-expect_rc ask-fast-second 2
-expect_line ask-fast-second 'PASS: ask-holder: the second question went out as Envoy event'
-expect_line ask-fast-second 'UNKNOWN: ask-holder: the agent answered question'
-expect_line ask-fast-second 'so the cancel was not tested'
-expect_no_line ask-fast-second 'FAIL: ask-holder:'
-expect_restored ask-fast-second
-for name in ask-answered-in-clip ask-answered-before-due; do
+# The recorder's faults, on wake-sound. Each fault turns the anchors' bound off, with the NOTE that
+# names why, so the late chime that wake-median-slow-read, their control, FAILs reads UNKNOWN:
+# never FAIL, never PASS.
+for name in wake-capture-silent-xrun wake-arecord-suspend wake-capture-silent-restart wake-capture-no-trigger; do
   expect_rc "$name" 2
-  expect_line "$name" 'PASS: ask-holder: the second question went out as Envoy event'
-  expect_line "$name" 'UNKNOWN: ask-holder: the agent answered question'
-  expect_line "$name" 'so the cancel was not tested'
-  expect_no_line "$name" 'FAIL: ask-holder:'
+  expect_no_line "$name" 'FAIL: wake-sound'
+  expect_no_line "$name" 'PASS: wake-sound: no call passed'
   expect_restored "$name"
 done
-expect_line ask-answered-in-clip 'before "never mind" ended'
-expect_rc ask-answer-untimed 2
-expect_line ask-answer-untimed "UNKNOWN: ask-holder: question event-3 is done, not cancelled, and its \"concierge took an agent's answer\" line has no at_mono_ns"
-expect_no_line ask-answer-untimed 'FAIL: ask-holder:'
-expect_restored ask-answer-untimed
-expect_rc ask-never-mind-ignored 1
-expect_line ask-never-mind-ignored 'FAIL: ask-holder: question event-3 was answered '
-expect_line ask-never-mind-ignored 'after "never mind" began and not cancelled, though a spoken command has 4000 ms'
-expect_restored ask-never-mind-ignored
-}
-
-check_barge_cases() {
-# barge-in.
-expect_rc barge 0
-expect_line barge 'PASS: barge-in: 0 of 2 backchannels stopped the speech, at most 0'
-expect_line barge 'NOTE: barge-in round 2 (backchannel): the speech went on'
-# The fake Pi timestamps a clip when its fake aplay process runs, while the
-# driver measures the real wall clock. Under devbox load their process handoff
-# adds hundreds of milliseconds. The upper bound must be the driver's actual
-# product limit (`accept-voice.sh` talkover_median_ms), not the fixture's
-# usually-700 ms handoff.
-expect_between 'barge: talk-over median' "$(measured barge 'barge-in: median')" 600 1500
-grep -c 'plughw:CARD=Loopback,DEV=1 .*/talkovers/' "$root/barge/state/aplay.log" | grep -qx 2 \
-  || check_failed 'barge: the talk-over clips did not go into the loopback'
-expect_restored barge
-expect_rc barge-off 1
-expect_line barge-off 'FAIL: barge-in: no stop on talk-over rounds 1: the Jabra kept sounding for 4000 ms after the clip began'
-expect_restored barge-off
-expect_rc barge-short 2
-expect_line barge-short 'NOTE: barge-in round 1 (talk-over): the answer ended by itself inside the window; not counted'
-expect_line barge-short 'UNKNOWN: barge-in: only 0 of 1 talk-over rounds counted'
-expect_restored barge-short
-expect_rc barge-slow-start 2
-expect_line barge-slow-start "UNKNOWN: barge-in: the median from a talk-over clip's start to silence at the Jabra: between "
-expect_no_line barge-slow-start 'FAIL: barge-in'
-expect_restored barge-slow-start
-expect_rc barge-backchannel 1
-expect_line barge-backchannel 'FAIL: barge-in: 1 of 1 backchannels stopped the speech, more than 0'
-expect_restored barge-backchannel
-expect_rc barge-journal-error 2
-expect_line barge-journal-error 'UNKNOWN: voice timing log: cannot read the journal of ghost-wispr.service (process '
-expect_line barge-journal-error ': Failed to read journal: Input/output error'
-expect_restored barge-journal-error
-# Every clip 6 s late (late-clip): the verdicts of barge and barge-backchannel, each round counted.
-# expect_held NAME N: late-clip.log shows that the fake held up the clip of each of NAME's N rounds.
-expect_held() {
-  local held
-  held=$(cat "$root/$1/state/late-clip.log" 2>/dev/null | grep -c .)
-  [[ $held == "$2" ]] || check_failed "$1: the fake held up the clips of $held of the $2 rounds"
-}
-expect_rc barge-late 0
-expect_line barge-late 'PASS: barge-in: 0 of 2 backchannels stopped the speech, at most 0'
-expect_line barge-late 'NOTE: barge-in round 2 (backchannel): the speech went on'
-expect_no_line barge-late 'not counted'
-expect_held barge-late 4
-expect_restored barge-late
-expect_rc barge-backchannel-late 1
-expect_line barge-backchannel-late 'FAIL: barge-in: 1 of 1 backchannels stopped the speech, more than 0'
-expect_no_line barge-backchannel-late 'not counted'
-expect_held barge-backchannel-late 2
-expect_restored barge-backchannel-late
-# FAIL or UNKNOWN, never PASS: how much of the hold the recording's times can see depends on load.
-expect_rc barge-backchannel-frozen 1 2
-expect_no_line barge-backchannel-frozen 'PASS: barge-in: '
-[[ -s $root/barge-backchannel-frozen/state/arecord-froze ]] || check_failed 'barge-backchannel-frozen: the fake arecord did not hold the driver up'
-expect_restored barge-backchannel-frozen
-if floor_decided barge-backchannel-frozen-floor; then
-  expect_rc barge-backchannel-frozen-floor 1
-  expect_line barge-backchannel-frozen-floor 'FAIL: barge-in: 1 of 1 backchannels stopped the speech, more than 0'
-else
-  expect_rc barge-backchannel-frozen-floor 1 2
-fi
-expect_no_line barge-backchannel-frozen-floor 'PASS: barge-in: '
-[[ -s $root/barge-backchannel-frozen-floor/state/arecord-froze ]] || check_failed 'barge-backchannel-frozen-floor: the fake arecord did not hold the driver up'
-expect_restored barge-backchannel-frozen-floor
-expect_rc barge-pause 0
-expect_line barge-pause 'PASS: barge-in: 0 of 1 backchannels stopped the speech, at most 0'
-expect_line barge-pause 'NOTE: barge-in round 2 (backchannel): the speech went on'
-grep -Fq '"kind": "quiet"' "$root/barge-pause/state/timeline.jsonl" || check_failed 'barge-pause: the fake voice did not pause'
-expect_restored barge-pause
-# The control: a sampler that ran clean says nothing of its own.
-expect_no_line barge-pause 'UNKNOWN: recording: the sampler of'
-expect_rc barge-pause-sampler-crash 2
-expect_line barge-pause-sampler-crash 'UNKNOWN: recording: the sampler of'
-expect_line barge-pause-sampler-crash 'UnicodeDecodeError'
-expect_no_line barge-pause-sampler-crash 'after its last anchor'
-expect_no_line barge-pause-sampler-crash 'PASS: barge-in: 0 of 1'
-expect_restored barge-pause-sampler-crash
-expect_rc barge-pause-unsure 2
-expect_line barge-pause-unsure 'UNKNOWN: barge-in: 0 of 1 backchannels stopped the speech, and backchannel rounds 2 may have'
-expect_no_line barge-pause-unsure 'PASS: barge-in: 0 of 1'
-expect_restored barge-pause-unsure
-if floor_decided barge-pause-slow-read; then
-  expect_rc barge-pause-slow-read 0
-  expect_line barge-pause-slow-read 'PASS: barge-in: 0 of 1 backchannels stopped the speech, at most 0'
-else
-  expect_rc barge-pause-slow-read 2
-  expect_no_line barge-pause-slow-read 'PASS: barge-in: 0 of 1'
-fi
-expect_restored barge-pause-slow-read
-expect_rc barge-backchannel-final-rewrite 1
-expect_line barge-backchannel-final-rewrite 'FAIL: barge-in: 1 of 1 backchannels stopped the speech, more than 0'
-expect_no_line barge-backchannel-final-rewrite 'PASS: barge-in: '
-expect_restored barge-backchannel-final-rewrite
-expect_rc barge-pause-silent-xrun 2
-expect_discontinuity barge-pause-silent-xrun 'NOTE: recording: the capture substream arecord held read XRUN during the recording, so the recording'"'"'s early bounds come from its start alone'
-expect_no_line barge-pause-silent-xrun 'PASS: barge-in: 0 of 1'
-expect_restored barge-pause-silent-xrun
-expect_rc barge-pause-suspend 2
-expect_discontinuity barge-pause-suspend 'NOTE: recording: arecord reported a suspend, so the recording'"'"'s early bounds come from its start alone'
-expect_no_line barge-pause-suspend 'PASS: barge-in: 0 of 1'
-expect_restored barge-pause-suspend
+expect_discontinuity wake-capture-silent-xrun 'NOTE: recording: the capture substream arecord held read XRUN during the recording, so the recording'"'"'s early bounds come from its start alone'
+expect_discontinuity wake-arecord-suspend 'NOTE: recording: arecord reported a suspend, so the recording'"'"'s early bounds come from its start alone'
 # The sampler's reads miss the 30 ms of XRUN on an idle machine and see the restart; on a loaded
 # one a read can land in it, and the driver names the XRUN (Sol's review of #149 at 44738566). Both
 # are true: either NOTE, and still UNKNOWN, never PASS.
-expect_rc barge-pause-silent-restart 2
-expect_discontinuity barge-pause-silent-restart \
+expect_discontinuity wake-capture-silent-restart \
   'NOTE: recording: the capture substream arecord held read RESTARTED during the recording, so the recording'"'"'s early bounds come from its start alone' \
   'NOTE: recording: the capture substream arecord held read XRUN during the recording, so the recording'"'"'s early bounds come from its start alone'
-expect_no_line barge-pause-silent-restart 'PASS: barge-in: 0 of 1'
-expect_restored barge-pause-silent-restart
-expect_rc barge-pause-no-trigger 2
-expect_discontinuity barge-pause-no-trigger "NOTE: recording: the capture substream arecord held showed RUNNING with no trigger_time in the kernel's form"
-expect_no_line barge-pause-no-trigger 'PASS: barge-in: 0 of 1'
-expect_restored barge-pause-no-trigger
-expect_rc barge-pause-unwatched 2
-# An overrun the fake truly logged comes first in the driver's NOTEs, so the UNWATCHED NOTE is
-# wanted only without one, and then with the fake's agreement (Sol's review of #162 at 15c3a91f).
-if ! fake_overran barge-pause-unwatched; then
-  unwatched_agreed barge-pause-unwatched \
-    || check_failed "barge-pause-unwatched: no line holds \"$unwatched_note\" that the fake agrees with"
+expect_discontinuity wake-capture-no-trigger "NOTE: recording: the capture substream arecord held showed RUNNING with no trigger_time in the kernel's form"
+# A sampler that failed partway is named, with its stderr; the control: a sampler that ran clean says
+# nothing of its own.
+expect_rc wake-sampler-crash 2
+expect_line wake-sampler-crash 'UNKNOWN: recording: the sampler of'
+expect_line wake-sampler-crash 'UnicodeDecodeError'
+expect_no_line wake-sampler-crash 'after its last anchor'
+expect_no_line wake-sampler-crash 'PASS: wake-sound: no call passed'
+expect_restored wake-sampler-crash
+expect_no_line wake 'UNKNOWN: recording: the sampler of'
+# The driver and its sampler held up 8 s after arecord's header: with no capture substream, UNKNOWN;
+# with the 250 ms buffer, a FAIL whose early bound never passes the true 600 ms, or UNKNOWN after an
+# overrun the fake logged.
+expect_rc wake-frozen 2
+expect_no_line wake-frozen 'FAIL: wake-sound'
+expect_no_line wake-frozen 'PASS: wake-sound: no call passed'
+expect_restored wake-frozen
+if floor_decided wake-frozen-floor; then
+  expect_rc wake-frozen-floor 1
+  # The anchors bound the chime within 271 ms of its true 600 ms, so the early bound can be under the
+  # 400 ms a call may take and over the 300 ms median: either FAIL, as wake-median-slow-read's.
+  expect_either_line wake-frozen-floor 'FAIL: wake-sound: median ' 'FAIL: wake-sound: a call took '
+  expect_between "wake-frozen-floor: the FAIL's early bound, the true delay 600 ms" "$(late_wake_fail wake-frozen-floor)" 301 600
+else
+  expect_rc wake-frozen-floor 2
+  expect_no_line wake-frozen-floor 'FAIL: wake-sound: '
 fi
-expect_no_line barge-pause-unwatched 'PASS: barge-in: 0 of 1'
-expect_restored barge-pause-unwatched
-expect_rc barge-backchannel-terminal-stall 1 2
-# On a loaded machine the fake can also overrun before the stall, and the driver then names the
-# overrun, which turns the anchors' bound off as well: the case still must not PASS. It is no floor
-# case, so it does not count toward floor_cases.
-expect_discontinuity barge-backchannel-terminal-stall 'NOTE: recording: the capture substream arecord held read CLOSED during the recording, so the recording'"'"'s early bounds come from its start alone'
-expect_line barge-backchannel-terminal-stall 'barge-in:'
-expect_no_line barge-backchannel-terminal-stall 'PASS: barge-in: 0 of 1'
-expect_restored barge-backchannel-terminal-stall
+expect_restored wake-frozen-floor
+for name in wake-frozen wake-frozen-floor; do
+  [[ -s $root/$name/state/arecord-froze ]] || check_failed "$name: the fake arecord did not hold the driver up"
+done
+# A header rewritten as arecord ends: the call that passed still passes.
+expect_rc wake-final-rewrite 0
+expect_line wake-final-rewrite 'PASS: wake-sound: no call passed 400 ms'
+expect_no_line wake-final-rewrite 'FAIL: wake-sound'
+expect_restored wake-final-rewrite
 }
 
 check_cancel_cases() {
@@ -7533,6 +6938,60 @@ else
   expect_no_line cancel-drain-slow-read "PASS: playback-cancel: no stop's speech was heard"
 fi
 expect_restored cancel-drain-slow-read
+# The drain with arecord stalled in a write: FAIL or UNKNOWN, never PASS. On a loaded machine the
+# fake can also overrun before the stall, and the driver then names the overrun, which turns the
+# anchors' bound off as well. It is no floor case, so it does not count toward floor_cases.
+expect_rc cancel-drain-terminal-stall 1 2
+[[ -s $root/cancel-drain-terminal-stall/state/terminal-stall ]] \
+  || check_failed 'cancel-drain-terminal-stall: the fake arecord never stalled, so the case shows nothing'
+expect_discontinuity cancel-drain-terminal-stall 'NOTE: recording: the capture substream arecord held read CLOSED during the recording, so the recording'"'"'s early bounds come from its start alone'
+expect_no_line cancel-drain-terminal-stall "PASS: playback-cancel: no stop's speech was heard"
+expect_restored cancel-drain-terminal-stall
+# The 8 s freeze before the recording's first sample: the anchors still bound its end, so the last
+# stop's window, which runs to it, is decided as cancel's.
+[[ -s $root/cancel-frozen-end/state/arecord-froze ]] \
+  || check_failed 'cancel-frozen-end: the fake arecord did not hold the driver up, so the case shows nothing'
+expect_load_case cancel-frozen-end
+expect_restored cancel-frozen-end
+# The same with the header rewritten before the close: the close is still named.
+expect_rc cancel-drain-final-rewrite 1 2
+[[ -s $root/cancel-drain-final-rewrite/state/terminal-stall ]] \
+  || check_failed 'cancel-drain-final-rewrite: the fake arecord never stalled, so the case shows nothing'
+expect_discontinuity cancel-drain-final-rewrite 'NOTE: recording: the capture substream arecord held read CLOSED during the recording, so the recording'"'"'s early bounds come from its start alone'
+expect_no_line cancel-drain-final-rewrite "PASS: playback-cancel: no stop's speech was heard"
+expect_restored cancel-drain-final-rewrite
+# expect_window_within_recording NAME: the last stop's window, which runs to the recording's end,
+# ends no later than arecord was told to stop, by the fake's clock (arecord-stopped-at): the driver's
+# NOTE says the rig stayed quiet until the step's next sound, so many ms after the stop, and no sound
+# after that time is in the file. The check prints ok, or why not, so that a check that read nothing
+# fails.
+expect_window_within_recording() {
+  local result
+  result=$(python3 - "$root/$1/state" "$root/$1/out" <<'EOF'
+import json, os, re, sys
+state, out = sys.argv[1], sys.argv[2]
+items = [json.loads(line) for line in open(os.path.join(state, "timeline.jsonl")) if line.strip()]
+stops = sorted(i["due"] for i in items if i.get("kind") == "timing" and i.get("event") == "stop")
+try:
+    stopped = [int(line.split()[0]) for line in open(os.path.join(state, "arecord-stopped-at")) if line.strip()]
+except OSError:
+    stopped = []
+notes = re.finditer(r"^NOTE: playback-cancel stop (\d+): the rig microphone heard sound until .* until the step's next sound could start, (-?\d+) ms after it$", open(out).read(), re.M)
+windows = {int(m[1]): int(m[2]) for m in notes}
+if not stops or not stopped or len(stops) not in windows:
+    print("no last stop's window to check: stops %r, arecord told to stop %r, windows %r" % (stops, stopped, windows))
+elif stops[-1] + windows[len(stops)] > stopped[-1]:
+    claim = stops[-1] + windows[len(stops)]
+    print("the driver claims the rig quiet until %d ms, %d ms after arecord was told to stop at %d ms: audio it never recorded" % (claim, claim - stopped[-1], stopped[-1]))
+else:
+    print("ok")
+EOF
+  )
+  [[ $result == ok ]] || check_failed "$1: ${result:-the check printed nothing}"
+}
+expect_load_case cancel-end-hold
+expect_window_within_recording cancel-end-hold
+expect_restored cancel-end-hold
 expect_rc cancel-leak-late 1
 expect_line cancel-leak-late "FAIL: playback-cancel: a stop's speech was heard at the rig microphone "
 expect_between 'cancel-leak-late: how long the word after a long silence is heard' "$(heard_after cancel-leak-late)" 1300 1500
@@ -7758,6 +7217,12 @@ expect_rc cancel-journal-error 2
 expect_line cancel-journal-error 'UNKNOWN: playback-cancel: cannot read the speaker underrun lines from the journal: Failed to read journal: Input/output error'
 expect_no_line cancel-journal-error 'PASS: playback-cancel: 0 underruns'
 expect_restored cancel-journal-error
+# The journal unreadable once the voice stops: UNKNOWN naming the read's error.
+expect_rc cancel-journal-error-after-stop 2
+expect_line cancel-journal-error-after-stop 'UNKNOWN: voice timing log: cannot read the journal of ghost-wispr.service (process '
+expect_line cancel-journal-error-after-stop ': Failed to read journal: Input/output error'
+expect_no_line cancel-journal-error-after-stop 'no stop line in the timing log'
+expect_restored cancel-journal-error-after-stop
 # expect_applied_late NAME N: stops.log shows N stops applied at least 7 s after they were due.
 expect_applied_late() {
   local late
@@ -7802,129 +7267,6 @@ printf 'NOTE: %d cases decided by the chime path\n' "$chime_cases"
 printf 'NOTE: %d cases decided against the answer'"'"'s first_audio\n' "$first_audio_cases"
 }
 
-check_first_audio_cases() {
-# tts-first-audio.
-expect_rc first-audio 0
-for line in "PASS: tts-first-audio vertex-us/gemini-3.8-flash-tts (the unit's tts.model): median 301 ms to the first frame, at most 700 ms" \
-  'PASS: tts-first-audio vertex/gemini-3.8-flash-tts: median 451 ms to the first frame' \
-  'PASS: tts-first-audio deepgram/aura-2-thalia-en: median 251 ms to the first frame' \
-  'PASS: tts-first-audio deepgram/aura-2-thalia-en: mip_opt_out=true on all 3 requests' \
-  "PASS: tts-first-audio control: vertex-us/gemini-3.8-flash-tts's whole clip, median 1201 ms, takes at least 3 times its stream's 301 ms"; do
-  expect_line first-audio "$line"
-done
-# Only the Deepgram model is checked for its opt-out: the others send no such parameter.
-expect_no_line first-audio 'tts-first-audio vertex-us/gemini-3.8-flash-tts: mip_opt_out'
-expect_no_line first-audio 'tts-first-audio vertex/gemini-3.8-flash-tts: mip_opt_out'
-for call in 'tts-first-audio --model vertex/gemini-3.8-flash-tts' 'tts-first-audio --model vertex-us/gemini-3.8-flash-tts --clip'; do
-  grep -Fqx -- "$call" "$root/first-audio/state/binary.log" || check_failed "first-audio: the step did not run $call"
-done
-expect_untouched first-audio
-expect_rc first-audio-close 1
-expect_line first-audio-close "FAIL: tts-first-audio control: vertex-us/gemini-3.8-flash-tts's whole clip, median 381 ms, takes less than 3 times its stream's 301 ms"
-grep -Fqx 'tts-first-audio --model vertex-us/gemini-3.8-flash-tts' "$root/first-audio-close/state/binary.log" \
-  || check_failed "first-audio-close: the step did not time the unit's tts.model when no --model named one"
-expect_rc first-audio-optout 1
-expect_line first-audio-optout 'FAIL: tts-first-audio deepgram/aura-2-thalia-en: 1 of 3 requests did not carry mip_opt_out=true'
-expect_rc first-audio-null-optout 1
-expect_line first-audio-null-optout 'FAIL: tts-first-audio deepgram/aura-2-thalia-en: 3 of 3 requests did not carry mip_opt_out=true'
-expect_rc first-audio-slow 1
-expect_line first-audio-slow "FAIL: tts-first-audio vertex-us/gemini-3.8-flash-tts (the unit's tts.model): median 901 ms to the first frame, more than 700 ms"
-expect_rc first-audio-no-provider 2
-expect_line first-audio-no-provider "UNKNOWN: tts-first-audio nowhere/tts-1: the unit's config names no provider nowhere with an api"
-expect_rc first-audio-engine 1
-expect_line first-audio-engine 'tts-first-audio takes --model PROVIDER/MODEL'
-expect_rc first-audio-missing 2
-expect_line first-audio-missing 'UNKNOWN: tts-first-audio: this build has no ghost-wispr tts-first-audio'
-# The page's tts.model wins over the release's: the step times vertex/, not vertex-us/.
-expect_rc first-audio-local 0
-expect_line first-audio-local "PASS: tts-first-audio vertex/gemini-3.8-flash-tts (the unit's tts.model): median 451 ms to the first frame, at most 700 ms"
-grep -Fqx 'tts-first-audio --model vertex/gemini-3.8-flash-tts' "$root/first-audio-local/state/binary.log" \
-  || check_failed "first-audio-local: the step did not time the tts.model of ghost-wispr.local.yaml"
-expect_no_line first-audio-local 'vertex-us/gemini-3.8-flash-tts'
-expect_untouched first-audio-local
-}
-
-check_joined_cases() {
-# joined.
-# joined_onset NAME: the early and late bounds of the words' onset, in ms from the end of the
-# go-ahead, as the joined step's PASS or UNKNOWN line for the words gives them.
-joined_onset() {
-  sed -n -e "s/^PASS: joined: the agent's words reached the Jabra \(-\{0,1\}[0-9]*\) ms after the go-ahead ended (no earlier than \(-\{0,1\}[0-9]*\) ms after it).*/\2 \1/p" \
-    -e "s/^UNKNOWN: joined: a sound at the rig microphone longer than the wake sound starts between \(-\{0,1\}[0-9]*\) and \(-\{0,1\}[0-9]*\) ms from the end of the go-ahead.*/\1 \2/p" "$root/$1/out"
-}
-expect_rc joined-pass 0
-for line in 'PASS: joined: recording session session-1' 'PASS: joined: the test agent joined session-1 and was told where to read it' \
-  'PASS: joined: agent_joined on /ws' 'PASS: joined: the pointer names recording session session-1, the meeting the test agent joined, ' \
-  'PASS: joined: the test agent read 2 segments' 'PASS: joined: voice_spoken for recording session session-1 ' \
-  'and it was told so ' 'PASS: joined: agent_left on /ws' 'PASS: joined: the hand sound reached the Jabra' \
-  "PASS: joined: the agent's words reached the Jabra "; do
-  expect_line joined-pass "$line"
-done
-# The words start 1.3 s after the go-ahead's clip ends: their onset's early bound is at or after the
-# go-ahead's end, as the driver timed it, and never later than 1.3 s after it.
-read -r onset_early onset_late <<<"$(joined_onset joined-pass)"
-expect_between "joined-pass: the early bound of the words' onset, from the end of the go-ahead" "$onset_early" 0 1300
-expect_between "joined-pass: the late bound of the words' onset, from the end of the go-ahead" "$onset_late" "${onset_early:-0}" 5000
-expect_restored joined-pass
-expect_rc joined-other-meeting 1
-expect_line joined-other-meeting 'FAIL: joined: the pointer names recording session session-9, not session-1, the meeting the test agent joined'
-expect_restored joined-other-meeting
-expect_rc joined-early-spoken 1
-expect_line joined-early-spoken 'FAIL: joined: the test agent was told its hand came down spoken '
-expect_line joined-early-spoken 'before the go-ahead'
-expect_restored joined-early-spoken
-expect_rc joined-other-spoken 1
-expect_line joined-other-spoken 'FAIL: joined: no voice_spoken for recording session session-1 within 10 s of the end of the go-ahead'
-expect_restored joined-other-spoken
-# The only voice_spoken comes as the go-ahead starts: before the earliest the clip can end, it is
-# not one after the go-ahead, FAIL; where a loaded machine starts the fake aplay late enough that it
-# may be after that earliest end, UNKNOWN. Never a PASS of a voice_spoken after the go-ahead.
-expect_rc joined-spoken-during-clip 1 2
-expect_no_line joined-spoken-during-clip 'PASS: joined: voice_spoken for recording session session-1 '
-if [[ $(cat "$root/joined-spoken-during-clip/rc" 2>/dev/null) == 1 ]]; then
-  expect_line joined-spoken-during-clip 'FAIL: joined: no voice_spoken for recording session session-1 within 10 s of the end of the go-ahead'
-else
-  expect_line joined-spoken-during-clip 'UNKNOWN: joined: the only voice_spoken for recording session session-1 came '
-fi
-expect_restored joined-spoken-during-clip
-expect_rc joined-words-silent 1
-expect_line joined-words-silent 'PASS: joined: the hand sound reached the Jabra'
-expect_line joined-words-silent 'FAIL: joined: no words at the rig microphone between the end of the go-ahead and voice_spoken'
-expect_restored joined-words-silent
-# An arecord that reads 1.5 s after its header: the words' onset is before the go-ahead's end at its
-# early bound and after it at its late bound, so whether they began after the go-ahead is UNKNOWN,
-# never PASS; nor can the recording show that the hand sound began after hand_chime.
-expect_rc joined-words-unsure 2
-expect_no_line joined-words-unsure 'PASS: joined: the hand sound reached the Jabra'
-expect_line joined-words-unsure 'UNKNOWN: joined: a sound at the rig microphone longer than the wake sound starts between '
-expect_line joined-words-unsure "so whether the agent's words began after the go-ahead and before voice_spoken is not known"
-expect_no_line joined-words-unsure "PASS: joined: the agent's words reached the Jabra"
-read -r onset_early onset_late <<<"$(joined_onset joined-words-unsure)"
-expect_between "joined-words-unsure: the early bound of the words' onset, from the end of the go-ahead" "$onset_early" -10000 -1
-expect_between "joined-words-unsure: the late bound of the words' onset, from the end of the go-ahead" "$onset_late" 0 5000
-expect_restored joined-words-unsure
-expect_rc joined-slow-exit 2
-expect_line joined-slow-exit 'UNKNOWN: joined: the hand sound began between '
-expect_no_line joined-slow-exit 'FAIL: joined: the hand sound began'
-expect_restored joined-slow-exit
-expect_rc joined-spoken-slow-start 2
-expect_line joined-spoken-slow-start 'UNKNOWN: joined: the only voice_spoken for recording session session-1 came '
-expect_restored joined-spoken-slow-start
-expect_rc joined-told-slow-start 2
-expect_line joined-told-slow-start 'UNKNOWN: joined: the test agent was told its hand came down spoken between '
-expect_no_line joined-told-slow-start 'FAIL: joined: the test agent was told'
-expect_restored joined-told-slow-start
-if floor_decided joined-words-slow-read; then
-  expect_rc joined-words-slow-read 0
-  expect_line joined-words-slow-read 'PASS: joined: the hand sound reached the Jabra'
-  expect_line joined-words-slow-read "PASS: joined: the agent's words reached the Jabra"
-else
-  expect_rc joined-words-slow-read 2
-  expect_no_line joined-words-slow-read "PASS: joined: the agent's words reached the Jabra"
-fi
-expect_restored joined-words-slow-read
-}
-
 # ---- the run ----
 
 # The sections, in the order they start: the follow-up cases first, the longest of the run, so that
@@ -7935,7 +7277,7 @@ expect_restored joined-words-slow-read
 # every case once. With neither, every section runs. GW_TEST_LIST=1 prints the chosen sections'
 # cases, one a line, and runs none.
 #
-# Part 2 holds the follow-up and barge-in sections, whose cases wait more than they compute, and runs
+# Part 2 holds the follow-up section, whose cases wait more than they compute, and runs
 # voice_part_jobs[1] of them at once, more than the CPUs: each follow-up case waits through four
 # rounds of about 30 s and takes about 0.4 of a CPU. Under a 4-CPU quota with nothing else of the
 # test's running (2026-12-16), main's own run of these cases, 4 at a time, took 590 s and 588 s, and
@@ -7947,8 +7289,8 @@ expect_restored joined-words-slow-read
 # at once: once writes ran at once, the part took 146 s at 5, green, on a 24-CPU machine under a load
 # of about 42 (2026-12-21).
 # GW_TEST_JOBS overrides either.
-readonly sections=(follow-up early-ack steps barge cancel first-audio joined write-acts delivery ask-agent)
-readonly voice_parts=('cancel' 'follow-up barge' 'write-acts delivery' 'steps ask-agent joined early-ack first-audio')
+readonly sections=(follow-up early-ack steps cancel write-acts delivery ask-agent)
+readonly voice_parts=('cancel' 'follow-up' 'write-acts delivery' 'steps ask-agent early-ack')
 readonly voice_part_jobs=('' 9 5 '')
 if [[ -n ${GW_TEST_ONLY:-} ]]; then
   [[ " ${sections[*]} " == *" $GW_TEST_ONLY "* ]] \

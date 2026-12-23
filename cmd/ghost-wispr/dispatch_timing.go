@@ -11,7 +11,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/brokertoken"
 )
 
-// newDispatchHTTP is the Concierge's HTTP client for Dispatch: the dispatch
+// newDispatchHTTP is the voice's HTTP client for Dispatch: the dispatch
 // package's 15 s bound, with each call timed (timedCalls).
 func newDispatchHTTP(logger *slog.Logger) *http.Client {
 	return &http.Client{Timeout: 15 * time.Second, Transport: timedCalls{msg: "dispatch call", route: dispatchRoute, next: http.DefaultTransport, logger: logger}}
@@ -20,7 +20,7 @@ func newDispatchHTTP(logger *slog.Logger) *http.Client {
 // newEnvoyHTTP is the Envoy listener's HTTP client: the envoy package's 10 s
 // bound and its hub transport, presenting credential's broker token when
 // there is one (envoyHubTransport) and then following no redirect, with the
-// Concierge's registry reads and sends timed (timedCalls).
+// voice's registry reads and sends timed (timedCalls).
 func newEnvoyHTTP(logger *slog.Logger, credential *brokertoken.Source) *http.Client {
 	client := &http.Client{Timeout: 10 * time.Second, Transport: timedCalls{msg: "envoy call", route: envoyRoute, next: envoyHubTransport(credential), logger: logger}}
 	if credential != nil {
@@ -61,8 +61,8 @@ func (t timedCalls) RoundTrip(request *http.Request) (*http.Response, error) {
 }
 
 // callEnd names why a call whose request context is ctx got no answer at
-// now: "cancelled" when its caller cancelled it (the Concierge took another
-// result, or its exchange ended); "bound" when its deadline passed, its
+// now: "cancelled" when its caller cancelled it (the voice's call was
+// withdrawn, or its exchange ended); "bound" when its deadline passed, its
 // caller's or the client's timeout, whose own cancel can end the call before
 // the context reports its deadline (Sol's review of #216); else "error"
 // (Dispatch or Envoy refused the connection, or it broke). A cancel the
@@ -82,7 +82,7 @@ func callEnd(ctx context.Context, now time.Time) string {
 	return "error"
 }
 
-// envoyRoute names the listener's routes the Concierge waits on: a session's
+// envoyRoute names the listener's routes the voice waits on: a session's
 // liveness (registry) and a message (send). The unit's own registration and
 // close are not logged.
 func envoyRoute(path string) string {

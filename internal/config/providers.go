@@ -174,7 +174,6 @@ type Role struct {
 // The roles. A role's provider must speak one of its APIs.
 var (
 	RoleSummarization      = Role{"summarization.model", []string{APIOpenAI, APIAnthropic, APIVertex, APIGemini}}
-	RoleConcierge          = Role{"concierge.model", []string{APIVertex, APIGemini, APIOpenAI}}
 	RoleEmbedding          = Role{"embedding.model", []string{APIOpenAI, APIVertex, APIGemini}}
 	RoleTTS                = Role{"tts.model", []string{APIVertex, APIGemini, APIOpenAI, APIDeepgram, APIElevenLabs, APIGoogleTTS}}
 	RoleTranscription      = Role{"transcription.model", []string{APIDeepgram}}
@@ -441,9 +440,14 @@ func validateProviders(providers map[string]Provider) []string {
 	return warnings
 }
 
-// removedSettings are the per-vendor settings that providers replaced, by
-// their path in ghost-wispr.yaml, each with what replaced it. A start that
-// finds one says so: the role it set would otherwise be quietly off.
+// removedSettings are the settings this build removed, by their path in
+// ghost-wispr.yaml, each with what replaced it: the per-vendor settings that
+// providers replaced, the Concierge's model, and those of the Envoy paths
+// Ghost Wispr no longer has (NATS, then the webhook). A start that finds one
+// says so: the role it set would otherwise be quietly off, and a unit set up
+// for NATS or the webhook would send nothing and say nothing. A PATCH
+// /api/config that sends one, or a moved setting (movedSettings), is refused
+// with the same warning.
 var removedSettings = []struct{ path, instead string }{
 	{"genai_backend", "name a provider with api: vertex (and its project and location) or api: gemini"},
 	{"gcp_project", "set it as a Vertex AI provider's project"},
@@ -462,6 +466,99 @@ var removedSettings = []struct{ path, instead string }{
 	{"voice.tts_location", "set the location of the Vertex AI provider tts.model names"},
 	{"voice.gptlive.openai_identity_provider_id", "set it in the auth of the provider voice.gptlive.model names, with kind openai_wif"},
 	{"voice.gptlive.openai_service_account_id", "set it in the auth of the provider voice.gptlive.model names, with kind openai_wif"},
+	{"concierge.model", "the voices word their own answers, so nothing replaces it"},
+	{"nats_url", "use envoy_hub_url instead"},
+	{"envoy_topic", "use envoy_hub_url instead"},
+	{"envoy_webhook_url", "use envoy_hub_url instead"},
+	{"envoy_webhook_secret_name", "use envoy_hub_url instead"},
+}
+
+// movedSettings are the settings this build reads under a new name. The
+// Concierge's Dispatch and Envoy URLs are the voice's now, and a config file,
+// or a ghost-wispr.local.yaml that a settings save wrote before the move, can
+// still name them: the unit must keep reaching Dispatch and Envoy with it. A
+// PATCH /api/config that sends an old name is refused as a removed setting.
+var movedSettings = []struct{ from, to string }{
+	{"concierge.dispatch_url", "voice.dispatch_url"},
+	{"concierge.envoy_url", "voice.envoy_url"},
+}
+
+// moveSettings takes each moved setting out of values, the config file file
+// decoded, and sets it under its new name unless values names that already.
+// It returns a warning for each one it took, which names the file to change.
+func moveSettings(values map[string]any, file string) []string {
+	var warnings []string
+	for _, m := range movedSettings {
+		value, found := takePath(values, strings.Split(m.from, "."))
+		if !found {
+			continue
+		}
+		to := strings.Split(m.to, ".")
+		if hasPath(values, to) {
+			warnings = append(warnings, fmt.Sprintf(`%s is not read: %s is set in %s — remove %s there (README, "Removed settings").`, m.from, m.to, file, m.from))
+			continue
+		}
+		setPath(values, to, value)
+		warnings = append(warnings, fmt.Sprintf(`%s has moved to %s — the start reads it there; rename it in %s (README, "Removed settings").`, m.from, m.to, file))
+	}
+	return warnings
+}
+
+// moveFileSettings is moveSettings over data, the config file file as it is
+// written. It returns data as it is when it moves nothing, or does not decode:
+// the decode of the config then says why.
+func moveFileSettings(data []byte, file string) ([]byte, []string) {
+	var values map[string]any
+	if yaml.Unmarshal(data, &values) != nil {
+		return data, nil
+	}
+	warnings := moveSettings(values, file)
+	if len(warnings) == 0 {
+		return data, nil
+	}
+	moved, err := yaml.Marshal(values)
+	if err != nil {
+		return data, nil
+	}
+	return moved, warnings
+}
+
+// takePath removes the value at path from values, with each map above it that
+// it leaves empty, and returns it.
+func takePath(values map[string]any, path []string) (any, bool) {
+	value, found := values[path[0]]
+	if !found || len(path) == 1 {
+		delete(values, path[0])
+		return value, found
+	}
+	next, ok := value.(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	value, found = takePath(next, path[1:])
+	if len(next) == 0 {
+		delete(values, path[0])
+	}
+	return value, found
+}
+
+// setPath sets the value at path in values, making each map above it that is
+// missing or null. A value above it that is no map stays, and the config's
+// decode refuses it.
+func setPath(values map[string]any, path []string, value any) {
+	if len(path) == 1 {
+		values[path[0]] = value
+		return
+	}
+	next, ok := values[path[0]].(map[string]any)
+	if !ok {
+		if values[path[0]] != nil {
+			return
+		}
+		next = make(map[string]any)
+		values[path[0]] = next
+	}
+	setPath(next, path[1:], value)
 }
 
 // removedEnvironment are the variables of removed settings and keys.
@@ -479,6 +576,13 @@ var removedEnvironment = []struct{ name, instead string }{
 	{"VOICE_TTS_MODEL", "set " + EnvPrefix + "TTS_MODEL to provider/model"},
 	{"VOICE_TTS_VOICE", "set " + EnvPrefix + "TTS_VOICE"},
 	{"VOICE_TTS_LOCATION", "set the location of the Vertex AI provider tts.model names"},
+	{"CONCIERGE_MODEL", "the voices word their own answers, so nothing replaces it"},
+	{"CONCIERGE_DISPATCH_URL", "set " + EnvPrefix + "VOICE_DISPATCH_URL"},
+	{"CONCIERGE_ENVOY_URL", "set " + EnvPrefix + "VOICE_ENVOY_URL"},
+	{"NATS_URL", "use envoy_hub_url (" + EnvPrefix + "ENVOY_HUB_URL) instead"},
+	{"ENVOY_TOPIC", "use envoy_hub_url (" + EnvPrefix + "ENVOY_HUB_URL) instead"},
+	{"ENVOY_WEBHOOK_URL", "use envoy_hub_url (" + EnvPrefix + "ENVOY_HUB_URL) instead"},
+	{"ENVOY_WEBHOOK_SECRET_NAME", "use envoy_hub_url (" + EnvPrefix + "ENVOY_HUB_URL) instead"},
 }
 
 // removedSettingWarnings warns about each removed setting the file sets.
@@ -487,8 +591,21 @@ func removedSettingWarnings(data []byte) []string {
 	if err := yaml.Unmarshal(data, &values); err != nil {
 		return nil
 	}
+	return RemovedSettingWarnings(values)
+}
+
+// RemovedSettingWarnings is the start's warning for each removed setting
+// values sets, values being a config file, or the body of PATCH /api/config,
+// decoded: each names the setting and what replaced it. A moved setting is
+// one too here: a start reads it from a file under its new name before this
+// runs (moveSettings), and a PATCH must send the new name.
+func RemovedSettingWarnings(values map[string]any) []string {
 	var warnings []string
-	for _, s := range removedSettings {
+	removed := slices.Clone(removedSettings)
+	for _, m := range movedSettings {
+		removed = append(removed, struct{ path, instead string }{m.from, "set " + m.to})
+	}
+	for _, s := range removed {
 		if hasPath(values, strings.Split(s.path, ".")) {
 			warnings = append(warnings, s.path+" has been removed — "+s.instead+` (README, "Model providers").`)
 		}
@@ -561,7 +678,6 @@ func validateRoles(cfg *Config) []string {
 		check(Role{presetModelKey(name), RoleSummarization.APIs}, cfg.Summarization.Presets[name].Model)
 	}
 	check(RoleEmbedding, cfg.Embedding.Model)
-	check(RoleConcierge, cfg.Concierge.Model)
 	check(RoleTTS, cfg.TTS.Model)
 	check(RoleTranscription, cfg.Transcription.Model)
 	check(RoleBatchTranscription, cfg.BatchTranscription.Model)
@@ -621,7 +737,6 @@ func rolesInUse(cfg *Config) []roleUse {
 	}
 	uses = append(uses,
 		roleUse{role: RoleEmbedding, ref: cfg.Embedding.Model},
-		roleUse{role: RoleConcierge, ref: cfg.Concierge.Model},
 		roleUse{role: RoleTTS, ref: cfg.TTS.Model},
 	)
 	switch cfg.Voice.Engine {

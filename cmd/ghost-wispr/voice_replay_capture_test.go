@@ -144,7 +144,7 @@ func TestTheLiveTranscriptionLogsThroughTheRedactor(t *testing.T) {
 	if err := listener.Close(); err != nil {
 		t.Fatal(err)
 	}
-	configPath := firstAudioUnitAt(t, fakeURLs{deepgram: "http://127.0.0.1:" + port}, playUnit)
+	configPath := replayUnitAt(t, fakeURLs{deepgram: "http://127.0.0.1:" + port}, playUnit)
 	t.Setenv("GHOST_WISPR_DEEPGRAM_API_KEY", port)
 	// What the process's logger writes while the replay runs.
 	process := &cliOutput{}
@@ -224,7 +224,7 @@ func TestTheLiveTranscriptionsCallbacksLogThroughTheRedactor(t *testing.T) {
 		}
 	}))
 	t.Cleanup(srv.Close)
-	configPath := firstAudioUnitAt(t, fakeURLs{deepgram: srv.URL}, playUnit)
+	configPath := replayUnitAt(t, fakeURLs{deepgram: srv.URL}, playUnit)
 	t.Setenv("GHOST_WISPR_DEEPGRAM_API_KEY", key)
 	// What the process's loggers, the log package's and slog's, write while
 	// the replay runs.

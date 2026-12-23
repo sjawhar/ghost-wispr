@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -14,7 +15,7 @@ func clearVoiceEnv(t *testing.T) {
 		"VOICE_ENABLED", "VOICE_ENGINE", "VOICE_BACKEND_MODEL", "VOICE_GPTLIVE_REASONING_EFFORT", "VOICE_GPTLIVE_SERVICE_TIER",
 		"VOICE_TTS_ENGINE", "VOICE_TTS_MODEL", "VOICE_TTS_VOICE", "VOICE_TTS_LOCATION",
 		"VOICE_PAUSED_LISTENER", "VOICE_PAUSED_LISTENER_THREADS",
-		"CONCIERGE_MODEL", "CONCIERGE_DISPATCH_URL", "CONCIERGE_ENVOY_URL", "DISPATCH_TOKEN",
+		"VOICE_DISPATCH_URL", "VOICE_ENVOY_URL", "CONCIERGE_MODEL", "CONCIERGE_DISPATCH_URL", "CONCIERGE_ENVOY_URL", "DISPATCH_TOKEN",
 	} {
 		t.Setenv(EnvPrefix+key, "")
 	}
@@ -41,12 +42,12 @@ func TestVoiceIsOffByDefault(t *testing.T) {
 	}
 }
 
-// TestVoiceAndConciergeComeFromTheConfigAndTheEnvironment fails if the voice
-// and Concierge settings are not read from ghost-wispr.yaml, are not
-// overridden by their GHOST_WISPR_ variables (an acceptance run turns the
-// voice on so), are lost by a settings save, or if the Dispatch token is read
-// from the file or written to it.
-func TestVoiceAndConciergeComeFromTheConfigAndTheEnvironment(t *testing.T) {
+// TestVoiceComesFromTheConfigAndTheEnvironment fails if the voice settings,
+// its Dispatch and Envoy URLs included, are not read from ghost-wispr.yaml,
+// are not overridden by their GHOST_WISPR_ variables (an acceptance run turns
+// the voice on so), are lost by a settings save, or if the Dispatch token is
+// read from the file or written to it.
+func TestVoiceComesFromTheConfigAndTheEnvironment(t *testing.T) {
 	clearVoiceEnv(t)
 	path := writeConfig(t, `
 speaker_enabled: true
@@ -57,11 +58,9 @@ tts:
   model: deepgram/aura-2-thalia-en
 voice:
   enabled: true
-  engine: tts
+  engine: dgagent
   wake_phrases: [Wispr]
   backend_model: gpt-example
-concierge:
-  model: vertex/gemini-example
   dispatch_url: https://dispatch.example.test
   envoy_url: http://envoy.example.test:9020
 dispatch_token: from-the-file
@@ -71,11 +70,11 @@ dispatch_token: from-the-file
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !cfg.Voice.Enabled || cfg.TTS.Model != "deepgram/aura-2-thalia-en" || !slices.Equal(cfg.Voice.WakePhrases, []string{"Wispr"}) || cfg.Voice.BackendModel != "gpt-example" {
+	if !cfg.Voice.Enabled || cfg.Voice.Engine != VoiceEngineDGAgent || cfg.TTS.Model != "deepgram/aura-2-thalia-en" || !slices.Equal(cfg.Voice.WakePhrases, []string{"Wispr"}) || cfg.Voice.BackendModel != "gpt-example" {
 		t.Errorf("voice %+v, tts %+v, want the file's", cfg.Voice, cfg.TTS)
 	}
-	if cfg.Concierge.Model != "vertex/gemini-example" || cfg.Concierge.DispatchURL != "https://dispatch.example.test" || cfg.Concierge.EnvoyURL != "http://envoy.example.test:9020" {
-		t.Errorf("concierge %+v, want the file's", cfg.Concierge)
+	if cfg.Voice.DispatchURL != "https://dispatch.example.test" || cfg.Voice.EnvoyURL != "http://envoy.example.test:9020" {
+		t.Errorf("voice.dispatch_url %q, voice.envoy_url %q, want the file's", cfg.Voice.DispatchURL, cfg.Voice.EnvoyURL)
 	}
 	if cfg.DispatchToken != "from-the-env" {
 		t.Errorf("dispatch token %q, want the environment's", cfg.DispatchToken)
@@ -84,13 +83,14 @@ dispatch_token: from-the-file
 	t.Setenv(EnvPrefix+"VOICE_ENABLED", "false")
 	t.Setenv(EnvPrefix+"VOICE_ENGINE", "gptlive")
 	t.Setenv(EnvPrefix+"VOICE_BACKEND_MODEL", "gpt-other")
-	t.Setenv(EnvPrefix+"CONCIERGE_DISPATCH_URL", "https://other.example.test")
+	t.Setenv(EnvPrefix+"VOICE_DISPATCH_URL", "https://other.example.test")
+	t.Setenv(EnvPrefix+"VOICE_ENVOY_URL", "http://other.example.test:9020")
 	cfg, _, err = Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Voice.Enabled || cfg.Voice.Engine != VoiceEngineGPTLive || cfg.Voice.BackendModel != "gpt-other" || cfg.Concierge.DispatchURL != "https://other.example.test" {
-		t.Errorf("voice %+v, concierge %+v; want the environment's overrides", cfg.Voice, cfg.Concierge)
+	if cfg.Voice.Enabled || cfg.Voice.Engine != VoiceEngineGPTLive || cfg.Voice.BackendModel != "gpt-other" || cfg.Voice.DispatchURL != "https://other.example.test" || cfg.Voice.EnvoyURL != "http://other.example.test:9020" {
+		t.Errorf("voice %+v; want the environment's overrides", cfg.Voice)
 	}
 
 	clearVoiceEnv(t)
@@ -106,8 +106,8 @@ dispatch_token: from-the-file
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := restarted.Get(); got.TTS.Model != "deepgram/aura-2-thalia-en" || got.Concierge.DispatchURL != "https://dispatch.example.test" || got.Voice.BackendModel != "gpt-example" {
-		t.Errorf("after a settings save tts.model %q, concierge.dispatch_url %q, voice.backend_model %q; want the file's", got.TTS.Model, got.Concierge.DispatchURL, got.Voice.BackendModel)
+	if got := restarted.Get(); got.TTS.Model != "deepgram/aura-2-thalia-en" || got.Voice.DispatchURL != "https://dispatch.example.test" || got.Voice.EnvoyURL != "http://envoy.example.test:9020" || got.Voice.BackendModel != "gpt-example" {
+		t.Errorf("after a settings save tts.model %q, voice.dispatch_url %q, voice.envoy_url %q, voice.backend_model %q; want the file's", got.TTS.Model, got.Voice.DispatchURL, got.Voice.EnvoyURL, got.Voice.BackendModel)
 	}
 	saved, err := os.ReadFile(LocalSettingsPath(path))
 	if err != nil {
@@ -115,6 +115,116 @@ dispatch_token: from-the-file
 	}
 	if strings.Contains(string(saved), "from-the-env") {
 		t.Errorf("a settings save wrote the Dispatch token:\n%s", saved)
+	}
+}
+
+// TestTheConciergesURLsAreReadAsTheVoices fails if concierge.dispatch_url and
+// concierge.envoy_url, which the voice's settings were before the Concierge
+// went, are lost from a config file that still names them, or are read with
+// no warning that names the setting to rename. A ghost-wispr.local.yaml a
+// settings save wrote before the move must keep working under the shipped
+// template, which names voice.dispatch_url and voice.envoy_url: its values
+// are the person's and win, as every local setting does, also after a
+// settings save and a restart. A file that names both keeps the voice's. The
+// controls: a file that names only the voice's, and the office Pi's local
+// settings as they are, which hold only voice.engine, warn nothing and run on
+// the template's URLs.
+func TestTheConciergesURLsAreReadAsTheVoices(t *testing.T) {
+	const template = "speaker_enabled: true\nvoice:\n  enabled: true\n  engine: gptlive\n  dispatch_url: https://dispatch.template.test\n  envoy_url: http://envoy.template.test:9020\n"
+	const moved = "concierge.dispatch_url has moved to voice.dispatch_url"
+	const movedEnvoy = "concierge.envoy_url has moved to voice.envoy_url"
+	for name, tc := range map[string]struct {
+		file, local          string
+		dispatch, envoy      string
+		warnings, notWarning []string
+	}{
+		"the local settings of a save before the move": {
+			file:     template,
+			local:    "concierge:\n  dispatch_url: https://dispatch.local.test\n  envoy_url: http://envoy.local.test:9020\nvoice:\n  engine: gptlive\n",
+			dispatch: "https://dispatch.local.test", envoy: "http://envoy.local.test:9020",
+			warnings: []string{moved, movedEnvoy, "ghost-wispr.local.yaml"},
+		},
+		"local settings with no voice section": {
+			file:     template,
+			local:    "concierge:\n  dispatch_url: https://dispatch.local.test\n",
+			dispatch: "https://dispatch.local.test", envoy: "http://envoy.template.test:9020",
+			warnings: []string{moved, "ghost-wispr.local.yaml"},
+		},
+		"a config file from before the move": {
+			file:     "speaker_enabled: true\nvoice:\n  enabled: true\nconcierge:\n  model: vertex/gemini-example\n  dispatch_url: https://dispatch.old.test\n  envoy_url: http://envoy.old.test:9020\n",
+			dispatch: "https://dispatch.old.test", envoy: "http://envoy.old.test:9020",
+			warnings: []string{moved, movedEnvoy, "concierge.model has been removed"},
+		},
+		"a file that names both": {
+			file:     template + "concierge:\n  dispatch_url: https://dispatch.old.test\n",
+			dispatch: "https://dispatch.template.test", envoy: "http://envoy.template.test:9020",
+			warnings:   []string{"concierge.dispatch_url is not read: voice.dispatch_url is set"},
+			notWarning: []string{moved},
+		},
+		"control: the template alone": {
+			file:     template,
+			dispatch: "https://dispatch.template.test", envoy: "http://envoy.template.test:9020",
+		},
+		"control: the office Pi's local settings": {
+			file:     template,
+			local:    "voice:\n  engine: gptlive\n",
+			dispatch: "https://dispatch.template.test", envoy: "http://envoy.template.test:9020",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			clearVoiceEnv(t)
+			path := writeConfig(t, tc.file)
+			if tc.local != "" {
+				if err := os.WriteFile(LocalSettingsPath(path), []byte(tc.local), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check := func(when string, store *Store, warnings []string) {
+				t.Helper()
+				if v := store.Get().Voice; v.DispatchURL != tc.dispatch || v.EnvoyURL != tc.envoy || !v.Enabled || v.Engine != VoiceEngineGPTLive {
+					t.Errorf("%s: voice.dispatch_url %q, voice.envoy_url %q, enabled %v, engine %q; want %q, %q, on, gptlive", when, v.DispatchURL, v.EnvoyURL, v.Enabled, v.Engine, tc.dispatch, tc.envoy)
+				}
+				all := strings.Join(warnings, "\n")
+				for _, want := range tc.warnings {
+					if !strings.Contains(all, want) {
+						t.Errorf("%s: no warning says %q: %q", when, want, warnings)
+					}
+				}
+				for _, unwanted := range tc.notWarning {
+					if strings.Contains(all, unwanted) {
+						t.Errorf("%s: a warning says %q: %q", when, unwanted, warnings)
+					}
+				}
+				if len(tc.warnings) == 0 && strings.Contains(all, "concierge") {
+					t.Errorf("%s: warnings %q, want none about the Concierge's settings", when, warnings)
+				}
+			}
+			store, warnings, err := NewStore(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check("at the start", store, warnings)
+			if err := store.Update(func(c *Config) { c.LogLevel = "debug" }); err != nil {
+				t.Fatal(err)
+			}
+			restarted, warnings, err := NewStore(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check("after a settings save and a restart", restarted, warnings)
+		})
+	}
+}
+
+// TestAReleaseFileWithAMovedSettingReportsItsOwnLines fails if a config file
+// that names a moved setting and holds a value that does not fit its setting
+// is refused with a line of anything but the file as written: reading a moved
+// setting under its new name must not move the error's line.
+func TestAReleaseFileWithAMovedSettingReportsItsOwnLines(t *testing.T) {
+	clearVoiceEnv(t)
+	_, _, err := Load(writeConfig(t, "# the unit's settings\nmin_session_segments: abc\nconcierge:\n  dispatch_url: https://dispatch.example.test\n"))
+	if err == nil || !strings.Contains(err.Error(), "line 2") {
+		t.Fatalf("Load = %v, want the error at line 2, where the file holds the bad value", err)
 	}
 }
 
@@ -241,55 +351,99 @@ func TestThePausedListenerComesFromTheEnvironmentForAnAcceptanceRun(t *testing.T
 	}
 }
 
-// TestVoiceConfigWarnings fails if a voice that cannot speak or a Concierge
-// URL that is not absolute passes without a warning.
+// TestVoiceConfigWarnings fails if a voice that cannot speak or a voice URL
+// that is not absolute passes without its own warning. Each case names the
+// warning it wants, so another voice warning, such as an unset key of the
+// provider voice.gptlive.model names, cannot stand in for it; a whole voice
+// section, the control, warns none of them.
 func TestVoiceConfigWarnings(t *testing.T) {
 	clearVoiceEnv(t)
-	const vertex = "providers:\n  vertex: {api: vertex, project: p, auth: {kind: google}}\nconcierge:\n  model: vertex/gemini\ntts:\n  model: vertex/gemini-tts\n"
-	cases := map[string]string{
-		"no speaker":         "voice:\n  enabled: true\n",
-		"unknown engine":     "speaker_enabled: true\nvoice:\n  enabled: true\n  engine: telepathy\n",
-		"no tts model":       "speaker_enabled: true\nproviders:\n  vertex: {api: vertex, project: p, auth: {kind: google}}\nconcierge:\n  model: vertex/gemini\nvoice:\n  enabled: true\n  engine: tts\n",
-		"no concierge model": "speaker_enabled: true\nproviders:\n  vertex: {api: vertex, project: p, auth: {kind: google}}\ntts:\n  model: vertex/gemini-tts\nvoice:\n  enabled: true\n  engine: tts\n",
-		"relative dispatch":  "speaker_enabled: true\nproviders:\n  vertex: {api: vertex, project: p, auth: {kind: google}}\ntts:\n  model: vertex/gemini-tts\nvoice:\n  enabled: true\nconcierge:\n  model: vertex/gemini\n  dispatch_url: dispatch.example.test\n",
-		"no wake phrase":     "speaker_enabled: true\n" + vertex + "voice:\n  enabled: true\n  wake_phrases: []\n",
+	wants := []string{
+		"voice.enabled needs speaker_enabled",
+		"Invalid voice.engine",
+		"voice.dispatch_url must be an absolute",
+		"voice.envoy_url must be an absolute",
+		"voice.wake_phrases is empty",
 	}
-	for name, yaml := range cases {
-		_, warnings, err := Load(writeConfig(t, yaml))
+	for _, tc := range []struct{ name, yaml, want string }{
+		{"no speaker", "voice:\n  enabled: true\n", wants[0]},
+		{"unknown engine", "speaker_enabled: true\nvoice:\n  enabled: true\n  engine: telepathy\n", wants[1]},
+		{"relative dispatch", "speaker_enabled: true\nvoice:\n  enabled: true\n  dispatch_url: dispatch.example.test\n", wants[2]},
+		{"relative envoy", "speaker_enabled: true\nvoice:\n  enabled: true\n  envoy_url: envoy.example.test:9020\n", wants[3]},
+		{"no wake phrase", "speaker_enabled: true\nvoice:\n  enabled: true\n  wake_phrases: []\n", wants[4]},
+		{"control: a whole voice", "speaker_enabled: true\nvoice:\n  enabled: true\n  dispatch_url: https://dispatch.example.test\n  envoy_url: http://envoy.example.test:9020\n", ""},
+	} {
+		_, warnings, err := Load(writeConfig(t, tc.yaml))
 		if err != nil {
-			t.Fatalf("%s: %v", name, err)
+			t.Fatalf("%s: %v", tc.name, err)
 		}
-		found := false
-		for _, w := range warnings {
-			if l := strings.ToLower(w); strings.Contains(l, "voice") || strings.Contains(l, "concierge") || strings.Contains(l, "tts.model") {
-				found = true
+		for _, want := range wants {
+			got := slices.ContainsFunc(warnings, func(w string) bool { return strings.HasPrefix(w, want) })
+			if got != (want == tc.want) {
+				t.Errorf("%s: warning %q given %v, want %v; warnings %q", tc.name, want, got, want == tc.want, warnings)
 			}
-		}
-		if !found {
-			t.Errorf("%s: no voice or concierge warning in %q", name, warnings)
 		}
 	}
 }
 
-func TestOnlyVoiceANeedsAConciergeModel(t *testing.T) {
-	clearVoiceEnv(t)
-	for _, tc := range []struct {
-		engine string
-		want   bool
+// TestTheRemovedVoiceAWarnsAndSpeaksWithGPTLive fails if voice.engine tts,
+// voice A's, which this build removed, is kept, refused, taken as gptlive
+// with no warning that says what to set, or changes voice.enabled, whether
+// the config file, the local settings a settings save wrote, or the
+// environment names it, also after a settings save and a restart: a unit
+// whose config still names tts keeps its voice on or off, and speaks with
+// GPT-Live. A settings save writes gptlive over the local settings' tts, so
+// that warning ends there; the config file and the environment are no save's
+// to change. gptlive and dgagent, the controls, warn nothing.
+func TestTheRemovedVoiceAWarnsAndSpeaksWithGPTLive(t *testing.T) {
+	const removed = "voice.engine tts has been removed — the voice speaks with gptlive; set voice.engine to gptlive or dgagent"
+	for name, tc := range map[string]struct {
+		file, local, env string
+		off              bool // the file turns the voice off
+		want             string
+		warns, warnsOn   bool // at the start; after a save and a restart
 	}{
-		{VoiceEngineTTS, true},
-		{VoiceEngineGPTLive, false},
-		{VoiceEngineDGAgent, false},
+		"the file":                {file: "tts", want: VoiceEngineGPTLive, warns: true, warnsOn: true},
+		"the file, the voice off": {file: "tts", off: true, want: VoiceEngineGPTLive, warns: true, warnsOn: true},
+		"the local file":          {file: "dgagent", local: "tts", want: VoiceEngineGPTLive, warns: true},
+		"the local file, TTS":     {file: "dgagent", local: " TTS ", want: VoiceEngineGPTLive, warns: true},
+		"the environment":         {file: "dgagent", env: "tts", want: VoiceEngineGPTLive, warns: true, warnsOn: true},
+		"control: gptlive":        {file: "gptlive", want: VoiceEngineGPTLive},
+		"control: dgagent":        {file: "dgagent", want: VoiceEngineDGAgent},
 	} {
-		t.Run(tc.engine, func(t *testing.T) {
-			_, warnings, err := Load(writeConfig(t, "speaker_enabled: true\nvoice:\n  enabled: true\n  engine: "+tc.engine+"\n"))
+		t.Run(name, func(t *testing.T) {
+			clearVoiceEnv(t)
+			path := writeConfig(t, fmt.Sprintf("speaker_enabled: true\nvoice:\n  enabled: %v\n  engine: %s\n", !tc.off, tc.file))
+			if tc.local != "" {
+				if err := os.WriteFile(LocalSettingsPath(path), []byte("voice:\n  engine: \""+tc.local+"\"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.env != "" {
+				t.Setenv(EnvPrefix+"VOICE_ENGINE", tc.env)
+			}
+			check := func(when string, store *Store, warnings []string, warns bool) {
+				t.Helper()
+				if v := store.Get().Voice; v.Engine != tc.want || v.Enabled != !tc.off {
+					t.Errorf("%s: voice.engine %q, voice.enabled %v; want %q, %v", when, v.Engine, v.Enabled, tc.want, !tc.off)
+				}
+				if got := slices.ContainsFunc(warnings, func(w string) bool { return strings.HasPrefix(w, removed) }); got != warns {
+					t.Errorf("%s: the removed-engine warning = %v, want %v: %q", when, got, warns, warnings)
+				}
+			}
+			store, warnings, err := NewStore(path)
 			if err != nil {
 				t.Fatal(err)
 			}
-			got := slices.ContainsFunc(warnings, func(w string) bool { return strings.Contains(w, "needs concierge.model") })
-			if got != tc.want {
-				t.Fatalf("engine %s concierge warning = %v, want %v: %q", tc.engine, got, tc.want, warnings)
+			check("at the start", store, warnings, tc.warns)
+			if err := store.Update(func(c *Config) { c.LogLevel = "debug" }); err != nil {
+				t.Fatal(err)
 			}
+			restarted, warnings, err := NewStore(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check("after a settings save and a restart", restarted, warnings, tc.warnsOn)
 		})
 	}
 }

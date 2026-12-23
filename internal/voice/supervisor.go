@@ -4,10 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log"
-	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,2095 +15,1880 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
+	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
 )
 
-// The /ws events the voice sends. Each carries a session id and never words,
-// and none is stored.
-const (
-	EventWakeHeard       = "voice_wake"
-	EventExchangeStarted = "voice_exchange_started"
-	EventAnswerReady     = "voice_answer_ready"
-	EventSpoken          = "voice_spoken"
-	EventRecordUpdated   = "voice_record_updated"
-)
-
-// Defaults for SupervisorConfig's waits.
-const (
-	// DefaultTurnWait is how long an exchange waits for a word from the asker
-	// before it ends with no question, and for Deepgram's endpoint after the
-	// last word before it takes the turn as final.
-	DefaultTurnWait = 4 * time.Second
-	// DefaultSilenceWait is how long the room must be silent before a holder's
-	// answer speaks by itself.
-	DefaultSilenceWait = 3 * time.Second
-	// DefaultIdleWait is how long an exchange with a voice that drives its
-	// own turn stays open with nobody and nothing speaking.
-	DefaultIdleWait = 10 * time.Second
-	// DefaultSoundGap is the gap with no transcript word the answer sound
-	// waits for (R10).
-	DefaultSoundGap = time.Second
-	// DefaultFollowUpWait is how long an exchange stays open after Wispr's
-	// answer for a follow-up with no wake phrase (R10).
-	DefaultFollowUpWait = 6 * time.Second
-	// DefaultReplayWindow is how early in a held answer a stop keeps it
-	// pending; cut later, it counts as heard (R11).
-	DefaultReplayWindow = 2 * time.Second
-	// DefaultAnswerWait is how long a held answer waits to be spoken before
-	// it drops unspoken, as a raised hand does (R7, R17): a late answer
-	// interrupts a topic that has moved on, and LED 2 must not flash for
-	// the rest of the meeting (dispatch://INFRA-6916).
-	DefaultAnswerWait = 60 * time.Second
-)
-
-const (
-	// bargeInGap is how close two words of someone else's must start to stop
-	// the voice: real words over it, not a cough and a word.
-	bargeInGap = 0.5
-	// finalMoves is how far, in seconds, Deepgram's final may move a word
-	// from where an interim put it, edge included.
-	finalMoves = 0.3
-	// echoHold is how long after the voice's speech ends its own words, heard
-	// back, still count as its own.
-	echoHold = 1500 * time.Millisecond
-	// sorryLine is said for a failed answer when the Concierge said nothing.
-	sorryLine = "Sorry, I could not answer that."
-)
-
-// ownWordsKept is how long Wispr's spoken words are kept for the own-speech
-// match, unless a span they could echo in is kept longer (addOwnLocked); a
-// test shortens it.
-var ownWordsKept = 30 * time.Second
-
-// recentKept is how much of the transcript an exchange gets as Recent; a
-// test shortens it.
-var recentKept = 2 * time.Minute
-
-// exchangeMax bounds one exchange, whatever its voice or Concierge do; a test
-// shortens it.
-var exchangeMax = 5 * time.Minute
-
-// capExchange ends ex when it reaches exchangeMax, and says so: a voice whose
-// session ends with the context would log it as ending by itself.
-func (s *Supervisor) capExchange(ex *exchange) {
-	limit := exchangeMax
-	context.AfterFunc(ex.ctx, func() {
-		if !errors.Is(ex.ctx.Err(), context.DeadlineExceeded) {
-			return
-		}
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if s.ex == ex && !ex.ended {
-			s.endLocked(ex, true, fmt.Sprintf("it reached its limit of %v", limit))
-		}
-	})
-}
-
-// backchannels are R11's words that alone never stop the voice: "mm-hm",
-// "uh-huh", "yeah", "right" and "okay", in the spellings Deepgram writes.
-var backchannels = map[string]bool{
-	"mm-hm": true, "mm-hmm": true, "mhm": true, "mmhmm": true, "mm": true, "mmm": true,
-	"uh-huh": true, "uh-uh": true, "uhhuh": true,
-	"yeah": true, "yea": true,
-	"right": true,
-	"okay":  true, "ok": true,
-}
-
-// Speaker is the speaker output as the Supervisor uses it; SpeakerOf adapts
-// *audio.Output. Begin's owner, which may be nil, comes back on the speech
-// events of a speech the playback's audio starts (audio.SpeechEvent.Owner).
-// FlushSpeech delivers the speech events it has queued, on the caller's
-// goroutine, so a decision that reads the voice's speech sees every start and
-// end the speaker has had (audio.Output.FlushSpeech).
-type Speaker interface {
-	Begin(input string, owner any) Playback
-	Cancel(input string)
-	OnSpeech(fn func(audio.SpeechEvent)) (remove func())
-	FlushSpeech()
-}
-
-// SpeakerOf adapts the speaker output.
-func SpeakerOf(o *audio.Output) Speaker { return outputSpeaker{o} }
-
-type outputSpeaker struct{ o *audio.Output }
-
-func (s outputSpeaker) Begin(input string, owner any) Playback { return s.o.Begin(input, owner) }
-func (s outputSpeaker) Cancel(input string)                    { s.o.Cancel(input) }
-func (s outputSpeaker) OnSpeech(fn func(audio.SpeechEvent)) func() {
-	return s.o.OnSpeech(fn)
-}
-func (s outputSpeaker) FlushSpeech() { s.o.FlushSpeech() }
-func (s outputSpeaker) OnAudible(fn func(audio.AudibleEvent)) func() {
-	return s.o.OnAudible(fn)
-}
-
-// audibleSpeaker is a Speaker that reports when each speech's first sample
-// left its buffer for the device (audio.Output.OnAudible).
-type audibleSpeaker interface {
-	OnAudible(fn func(audio.AudibleEvent)) (remove func())
-}
-
-// TurnDriver is implemented by a Voice whose vendor drives the turn itself
-// (voices B and C): the Supervisor then hands the Concierge no turn, and the
-// voice calls Exchange.Tools.
-type TurnDriver interface {
-	DrivesTurn() bool
-}
-
-// NamedEngine is implemented by a Voice that names its engine as
-// voice.engine does ("tts", "gptlive" or "dgagent"), for the question log
-// (Question.Engine).
-type NamedEngine interface {
-	Engine() string
-}
-
-// Transcript is one Deepgram result, as the Supervisor reads it.
-type Transcript struct {
-	Text         string
-	Words        []Word
-	IsFinal      bool
-	SpeechFinal  bool      // Deepgram's endpoint: the speaker's turn is over
-	FromFinalize bool      // the reply to a Finalize, which a capture pause sends
-	Closings     int       // the capture gate's closings count when it arrived
-	GateOpen     bool      // the capture gate was open when it arrived
-	At           time.Time // when the unit's transcript callback began handling it, before the session manager's work on it
-	Mono         int64     // CLOCK_MONOTONIC read with At (monoclock), for the timing log
-	// From is when the result's audio began, by capture: Deepgram's start of
-	// the result, which an interim and the final that replaces it share
-	// while their first words can move (Sol's twenty-eighth review of #191);
-	// zero when the stream gave no capture time.
-	From time.Time
-	// FromExact: the capture clock timed From exactly. A start older than
-	// the clock's history is timed by the oldest audio it holds, the latest
-	// it can be, and is not exact (Sol's twenty-ninth review of #191).
-	FromExact bool
-}
-
-// Word is one word of a Transcript, with Deepgram's speaker label and its
-// times on the socket, in seconds. At is when its start was captured, on the
-// system clock, as the live stream times it (main.go's voiceTranscript); a
-// word older than the stream's clock history is timed by the oldest audio
-// that history keeps, the latest it can have been said. A word with no At is
-// taken as captured when its result arrived (Transcript.At), as the session
-// manager takes the words of a result with no live stream.
-type Word struct {
-	Text       string
-	Speaker    int
-	Start, End float64
-	At         time.Time
-}
-
-// SupervisorConfig wires a Supervisor.
-type SupervisorConfig struct {
-	// Voice builds the voice for the next exchange: it is read at each
-	// exchange, so a change of voice applies from the next one.
-	Voice       func() (SupervisedVoice, error)
-	Concierge   SupervisedConcierge
-	Speaker     Speaker
-	WakePhrases []string
-	Session     func() string // the recording session now, "" before its start is done: for events of no exchange
-	// SessionMark is the recording session now, once its start is done ("" while
-	// none is, or a start is under way), and the count of settled session
-	// starts, read together. An exchange reads it at its open: with no session,
-	// its session is the start after that count (SessionOfStart), never the one
-	// that happens to be current later. nil reads Session and a count of 0.
-	SessionMark func() (sessionID string, starts uint64)
-	// SessionOfStart is the id of the settled session start with that sequence
-	// number, counted from 1 with no gaps, whether or not it ended since; ""
-	// while it has not settled. nil reads "": an exchange that opened with no
-	// session then names none.
-	SessionOfStart func(seq uint64) string
-	Red            func() bool // the light reads red and room audio passes the gate
-	// Enabled reports voice.enabled, read on each result; nil is always on.
-	Enabled func() bool
-	Notify  func(kind, sessionID string)
-	// ProjectKeys are Dispatch's project keys, whose spoken keys the turn
-	// writes as keys; nil writes none. It must return at once.
-	ProjectKeys func() []string
-	// TakeBack finds the room's last take-back in a turn's finals, one a
-	// line, keys unwritten (the Concierge's rule, concierge.TakeBack): taken
-	// reports one, and rest is what the finals say after it. The turn's
-	// words before it then leave the room's recent words (Exchange.Recent),
-	// so no later answer hears them. nil finds none. It must return at once.
-	TakeBack func(finals string) (rest string, taken bool)
-	// Asks reports whether a final the room said is a question to Wispr (the
-	// Concierge's own gate, concierge.Asks: a question mark, or a clause
-	// that starts with a question word or a verb a question puts first).
-	// After a chime whose final held the name but no call, a final it
-	// accepts within TurnWait is the asker's turn (misheardHold). nil reads
-	// a question mark only (isQuestion). It must return at once.
-	Asks func(turn string) bool
-	// WaitingLight is told On while something waits for a person, and Off
-	// once nothing does (Supervisor.waitingLocked); nil shows nothing.
-	WaitingLight WaitingLight
-	Tap          *Tap
-	TurnWait     time.Duration // 0: DefaultTurnWait
-	SilenceWait  time.Duration // 0: DefaultSilenceWait
-	IdleWait     time.Duration // 0: DefaultIdleWait
-	SoundGap     time.Duration // 0: DefaultSoundGap
-	FollowUpWait time.Duration // 0: DefaultFollowUpWait
-	ReplayWindow time.Duration // 0: DefaultReplayWindow
-	AnswerWait   time.Duration // 0: DefaultAnswerWait
-	// Timing gets the timing events the acceptance driver reads, each with
-	// the recording session it belongs to ("" only while none has started),
-	// both clocks read where its time was taken (monoclock), and no words;
-	// nil drops them. An exchange's events wait for its session to start,
-	// so they keep their own times, not the log's order. turn_signal, just
-	// before turn_end, names what ended the asker's turn (kind speech_final,
-	// utterance_end or turn_wait) at the time the unit's callback began
-	// handling that signal. The SDK runs the callbacks in turn off its one
-	// receive loop, so this is callback-entry time, not Deepgram's transport
-	// time: a slow earlier callback delays it. turn_end minus turn_signal is
-	// the unit's own work after the callback began.
+// LoopConfig wires the exchange loop.
+type LoopConfig struct {
+	// Voice is read at each wake: the engine voice.engine names now.
+	Voice func() (Voice, error)
+	// Enabled is voice.enabled, read at each transcript and on
+	// EnabledChanged; nil is always on. Off closes the session, cancels the
+	// Output and hears no wake.
+	Enabled  func() bool
+	Tools    Tools
+	Recorder Recorder
+	Tap      *Tap
+	Output   *audio.Output
+	Detector *transcript.Detector
+	// Session is the recorder session now ("" while a start is under way).
+	Session func() string
+	// SessionMark and SessionOfStart bind an exchange that opened with no
+	// settled session: the session a start's sequence settles on.
+	SessionMark    func() (string, uint64)
+	SessionOfStart func(uint64) string
+	Waiting        WaitingLight
+	// Red reads the recording light and capture gate for answer sounds.
+	// A nil check fails closed.
+	Red func() bool
+	// Timing writes the voice timing log's lines (K4).
 	Timing func(event, sessionID string, at monoclock.Stamp, kv ...any)
-	// HandDone is told how each raised hand came down (RaiseHand); nil
-	// tells nobody. It runs on a goroutine of its own, never under the
-	// Supervisor's lock.
-	HandDone func(h *Hand, outcome HandOutcome)
-	// Question gets each turn the Concierge handled once its outcome is
-	// known, for the question log; nil drops them. It runs on a goroutine
-	// of its own, never under the Supervisor's lock, after the turn's answer
-	// was spoken or cut, so nothing it does, a failed write included, can
-	// change the answer.
-	Question func(q *Question)
-	// Segment gets each final transcript segment of the room, for the joined
-	// agents' pointers; nil drops them. It runs on the transcript reader,
-	// never under the Supervisor's lock, and must return at once.
-	Segment func(s *Segment)
-	// RememberTranscript receives each accepted transcript and this
-	// Supervisor's own-speech verdict, for another engine's room history.
-	// It runs under the Supervisor's lock and must not call the Supervisor.
-	// nil keeps no history outside this Supervisor.
-	RememberTranscript func(t *Transcript, own bool)
-	// Meeting is the context of a recording session's meeting, which the
-	// recorder cancels in the same step that ends the session; an exchange
-	// ends with it. nil leaves an exchange to the session-ended hook. It runs
-	// under the Supervisor's lock, so it must return at once and never call
-	// the Supervisor.
-	Meeting func(sessionID string) context.Context
-	Logf    func(string, ...any)
-	// followUpAfter starts an exchange's follow-up window timer, a driving
-	// voice's or not: time.AfterFunc, unless a test of this package sets it
-	// to run the window's expiry when the test says.
-	followUpAfter func(d time.Duration, f func()) *time.Timer
+	// Notify sends the /ws voice events (K4).
+	Notify func(kind, sessionID string)
+	Notice func(context.Context, string, string, string) error
+	// Clock supplies the time and timers; nil uses the real clock.
+	Clock LoopTime
+	// Logf is where the loop logs its lines (a replay's redacted output);
+	// nil logs them through the log package, as the unit does.
+	Logf func(format string, args ...any)
 }
 
-// Supervisor owns every exchange's lifetime: it opens one on the wake phrase,
-// hands the asker's turn to the Concierge, and stops it all on a gate closing
-// (a pause or a light hold), the Jabra button, "Wispr, stop", barge-in and
-// shutdown. One exchange holds the floor at a time, and other speech waits
-// for it (WithFloor). Holders' answers wait for a red light and a free floor,
-// or for a person's "Wispr, go ahead" (R7).
-//
-// Its methods never block on a voice, the Concierge, the speaker or the
-// journal: those run in goroutines, so a capture pause and the transcript
-// reader are never held.
-type Supervisor struct {
-	cfg     SupervisorConfig
-	wake    *transcript.Detector
-	ctx     context.Context
-	cancel  context.CancelFunc
-	notes   chan [2]string
-	logf    func(string, ...any) // queues on journal
-	journal *journal             // writes logf's lines and the timing lines
-
-	unlisten func()
-	unhear   func() // stops onAudible
-
-	mu         sync.Mutex
-	closed     bool
-	off        bool      // the voice is turned off, and offLocked has stopped it
-	closings   int       // the gate's closings count after the latest closing
-	ex         *exchange // the exchange holding the floor
-	floor      chan struct{}
-	lastStopAt time.Time // when the latest stop came
-	// The notification sound being made, the answer sound or the hand
-	// sound: chimeCancel ends it, nil while none is; chimeOwners are the
-	// answers or hands it sounds for. It is theirs from its first frame
-	// until the speaker has played its last (chimeDraining once every frame
-	// is written), however late the speaker plays it.
-	chimeCancel   context.CancelFunc
-	chimeCtx      *soundContext
-	chimeHands    bool
-	chimeOwners   []*pendingAnswer
-	chimeDraining bool
-	// errorSounds are the error sounds scheduled and neither played out nor
-	// cut: a cut of the chime input ends each of them, begun or not
-	// (cancelChimeLocked), and one still here when its meeting ends cuts
-	// what is queued of it itself.
-	errorSounds   map[*soundContext]struct{}
-	pending       []*pendingAnswer
-	arrivals      uint64    // answers taken so far; each held answer's arrived
-	lit           bool      // the waiting light was last told On (showWaitingLocked)
-	voiceSpeaking bool      // the voice input plays
-	voiceStarted  time.Time // when it last started
-	voiceMono     int64     // CLOCK_MONOTONIC read with voiceStarted
-	voiceEnded    time.Time // when it last stopped
-	own           []ownWords
-	recent        []TurnText
-	recentSeq     uint64         // the id of the newest recent entry (TurnText.seq)
-	recentOf      *Transcript    // the final that entry was kept from
-	lastHeard     time.Time      // the last word heard
-	lastRoomWord  time.Time      // the last word heard that was not Wispr's own
-	lastTimes     *exchangeTimes // the newest exchange a wake opened: its times, no words
-	chimedAt      time.Time
-	heard         []heardCall // Heard calls OnTranscript makes once it unlocks
-	segments      []Segment   // Segment calls OnTranscript makes once it unlocks
-	// running counts the goroutines spawn started that Close waits for.
-	// Once Close began and found none running, it closes idle, and a
-	// goroutine spawn starts after that runs untracked: a WaitGroup's Add
-	// from zero while its Wait runs is a race, and spawn runs on callers that
-	// are no goroutine of the Supervisor's (LowerHands from the roster). All
-	// three are guarded by spawnMu.
-	spawnMu  sync.Mutex
-	running  int
-	closing  bool
-	idle     chan struct{}
-	idleDone bool // idle is closed
-	// speechEx is the exchange whose voice's speech plays now, as the
-	// speaker's report of its start said (audio.SpeechEvent.Owner); nil for
-	// other speech. speechSession is the session a speech of no exchange's,
-	// such as POST /api/tts/speak, began in, which its speech_end names; nil
-	// while none plays, and for one that began before the Supervisor
-	// listened.
-	speechEx      *exchange
-	speechSession *string
-
-	// commands counts a person's commands on held answers: each "Wispr,
-	// never mind" and each "Wispr, go ahead". neverMinds is how many never
-	// minds still wait for the Concierge, and lastNeverMind closes when the
-	// newest is done, so each decides after the one before it.
-	commands      uint64
-	neverMinds    int
-	lastNeverMind chan struct{}
+// LoopTime supplies the time and cancellable timers used by an exchange loop.
+type LoopTime interface {
+	Now() time.Time
+	AfterFunc(time.Duration, func()) interface{ Stop() bool }
 }
 
-// heardCall is one Concierge.Heard call, made outside the lock.
-type heardCall struct {
-	ctx   context.Context
-	x     Exchange
-	words string
+type realLoopClock struct{}
+
+func (realLoopClock) Now() time.Time { return time.Now() }
+func (realLoopClock) AfterFunc(d time.Duration, f func()) interface{ Stop() bool } {
+	return time.AfterFunc(d, f)
 }
 
-// pendingAnswer is a holder's answer or a joined agent's raised hand (hand)
-// that waits to be spoken, or a line said once in an exchange of its own
-// (line), such as who has a hand up, which is never held.
-type pendingAnswer struct {
-	PendingAnswer
-	hand        *Hand
-	line        bool
-	needsInvite bool // a stop or a room word came after its question, or it is a hand: only "Wispr, go ahead" speaks it
-	chimed      bool
-	// arrived orders held answers by arrival: an answer cut early goes back
-	// to the front of pending, and keeps its place in time.
-	arrived uint64
-	// takenAt is commands when a "Wispr, go ahead" last picked it, 0 before:
-	// a never mind said before that no longer drops it.
-	takenAt uint64
-	// expires is when a held answer drops unspoken: AnswerWait after it
-	// last began to wait. A hand expires at its own Hand.Expires.
-	expires time.Time
+// Tools is the function-set surface the loop uses.
+type Tools interface {
+	Functions() []tools.Function
+	Run(context.Context, tools.Call) tools.Result
+	Sending() bool
+	Cancel(string)
 }
 
-type ownWords struct {
-	words  map[string]bool
-	at     time.Time
-	speech uint64 // zero for application speech or the legacy supervisor
+// The loop's waits (R5, R16).
+const (
+	// loopNoWordWait ends an exchange whose wake no word followed.
+	loopNoWordWait = 4 * time.Second
+	// ExchangeQuietWait ends an exchange once it passed with no room speech
+	// after the voice's last word: its input then mutes, its voice's audio is
+	// held. ghost-wispr measure gptlive-timeline -product ends its exchanges
+	// so. The loop starts it only once its voice's work is done (quietWaited).
+	ExchangeQuietWait = 10 * time.Second
+	// loopWorkWait ends an exchange whose voice still works this long after
+	// the last speech in it, the room's or the voice's: a stuck backend does
+	// not hold the room's input open for good.
+	loopWorkWait = time.Minute
+	// loopIdleClose closes a kept session muted this long with nothing
+	// pending or playing.
+	loopIdleClose = 2 * time.Minute
+	// loopExchangeCap closes a session an exchange this long after its
+	// exchange ended, whatever it still has pending.
+	loopExchangeCap = 2 * time.Minute
+	// loopCheckEvery is how often a session that waits on its voice's
+	// pending work, or the function set's act, is checked again.
+	loopCheckEvery = time.Second
+	// loopVoiceWait bounds a call to the voice: a context, an answer.
+	loopVoiceWait = 10 * time.Second
+	// loopRefuseWait bounds the refusals a deleted session's conversation is
+	// answered with before it closes.
+	loopRefuseWait = 300 * time.Millisecond
+	// loopCloseWait bounds Close's wait for the loop's goroutines.
+	loopCloseWait = 2 * time.Second
+	// loopAudioQueue is how many frames of room audio wait for the voice, as
+	// the tap queues them: 10 s of 20 ms frames, and the replay's.
+	loopAudioQueue = tapQueue
+	// loopSaveWait bounds how long a new conversation waits for the
+	// conversations closing as it opens to save their turns for its seed.
+	loopSaveWait = time.Second
+	// loopSaidSettle is how long an ended exchange's late transcript waits
+	// for its next fragment before it is written: a held answer's burst of
+	// fragments is one write, and one voice_record_updated.
+	loopSaidSettle = 250 * time.Millisecond
+)
+
+// HeldResultsContext is what the loop tells a voice that keeps its session at each wake, and at
+// its open: the held results of its recorder session, which the room has not heard, or that none
+// is held, so that the voice says on "Wispr, go ahead" only what the room has not heard.
+// ghost-wispr measure gptlive-timeline -product tells its sessions the same, with none held.
+func HeldResultsContext(held []string) string {
+	if len(held) == 0 {
+		return "No result of an earlier request is held: the room has heard everything you said. Do not say any of it again unless someone asks for it."
+	}
+	var b strings.Builder
+	b.WriteString("The room has not heard these results of earlier requests. Say them only when someone asks for them, as with \"Wispr, go ahead\", and then say only them: the room has heard everything else you said.")
+	for _, text := range held {
+		b.WriteString("\n- ")
+		b.WriteString(text)
+	}
+	return b.String()
 }
 
-// exchangeTimes are when an exchange's wake and its last turn were; they hold
-// no words, so they may outlive the exchange and a delete.
-type exchangeTimes struct {
-	wakeAt, lastTurnEnd time.Time
+// What the loop tells a voice, and why it refuses a call.
+const (
+	heldAnswerContext = "The room has not heard this answer; say it only when someone asks for it."
+	refusedPaused     = "paused"
+	refusedUnbound    = "the recording session never started"
+	refusedDeleted    = "its meeting was deleted"
+	refusedErased     = "words of its meeting were deleted"
+	refusedDuplicate  = "a function call with this ID is already running"
+)
+
+// A call row's status beyond the function's own (tools.Status).
+const (
+	rowRunning = "running"
+	rowDropped = "dropped"
+)
+
+// loopTimer is a timer the loop started (time.AfterFunc's in production).
+type loopTimer = interface{ Stop() bool }
+
+// loopOptions are what a test changes of the loop: its timers, its log, and
+// where it hears the Output's audible events (Output.OnAudible, which only a
+// device that reports its play position sends).
+type loopOptions struct {
+	after     func(time.Duration, func()) loopTimer
+	logf      func(string, ...any)
+	onAudible func(func(audio.AudibleEvent)) (remove func())
 }
 
-// timingEvent is a timing event an exchange holds until it has its recording
-// session's id (exTimingLocked).
-type timingEvent struct {
+// outputAudible subscribes fn to out's audible events: the loop NewLoop
+// builds hears its Output through it. No device a test binary may open sends
+// audible events (the null PCM never runs), so a test of that wiring
+// (TestNewLoopHearsItsOutputsAudibleEvents) watches this call.
+var outputAudible = (*audio.Output).OnAudible
+
+// loopTiming is a timing line an exchange holds until it has its session.
+type loopTiming struct {
 	event string
 	at    monoclock.Stamp
 	kv    []any
 }
 
-// turnSignal is what ended the asker's turn, as the turn_signal timing event
-// names it, and when it reached the unit: before the session manager's work
-// on it, which starts the recording session on its first words.
-type turnSignal struct {
-	kind string
-	at   monoclock.Stamp
+// Loop is the meeting voice's exchange loop (K3). A wake opens an exchange:
+// the voice's session opens, or a kept one unmutes, and the room's audio
+// reaches it until the room and the voice are quiet. Function calls run on
+// the function set and are answered; their record and timing lines name the
+// exchange's recorder session. Every consent event closes the voice at once.
+//
+// Its methods never wait on a voice, the function set, the record or the
+// journal: those run on goroutines of their own, so the capture gate and the
+// transcript reader are never held.
+type Loop struct {
+	cfg     LoopConfig
+	after   func(time.Duration, func()) loopTimer
+	logf    func(string, ...any) // queues on journal
+	journal *journal             // writes logf's lines and the timing lines
+	ctx     context.Context
+	cancel  context.CancelFunc
+	effects *loopQueue // record rows and /ws events, in order
+	gs      loopGoroutines
+
+	unlisten []func()
+
+	mu             sync.Mutex
+	heldMu         sync.Mutex // serializes delivery with clearing a finished meeting
+	heldTimer      loopTimer
+	heldGeneration uint64
+	heldEpoch      uint64
+	heldLit        bool
+	heldFor        string
+	later          []func() // run once mu is released (unlock)
+	closed         bool
+	off            bool
+	closings       int
+	ex             *loopExchange // the open exchange; at most one is
+	floor          chan struct{} // closed once no exchange is open
+	talks          []*talk       // the voice's conversations, open or closing
+	numbers        map[string]int
+	recent         []TurnText
+	saved          []SeedTurn // the saved conversation of savedFor
+	savedFor       string
+	nextOwn        uint64
+	own            []ownWords
+	ended          time.Time                // when the voice last stopped speaking
+	speeches       map[uint64]*loopExchange // the Output's voice speeches, by number
+	sounds         map[*loopSound]struct{}  // sounds playing on the chime input
+
+	pendingAnnouncements map[int64]pendingReplyAnnouncement // protected by mu
+
+	// midAnswerGaps counts the voice's MidAnswerGap events since the loop
+	// started (MidAnswerGaps).
+	midAnswerGaps atomic.Int64
 }
 
-// The kinds of turnSignal.
-const (
-	signalSpeechFinal  = "speech_final"  // Deepgram's endpoint, on a final result
-	signalUtteranceEnd = "utterance_end" // Deepgram's UtteranceEnd
-	signalTurnWait     = "turn_wait"     // TurnWait ran out with neither
-)
+// talk is one conversation of the voice.
+type talk struct {
+	conv      Conversation // nil while it opens
+	source    Voice        // the exact configuration that opened conv
+	keeps     bool
+	openSeq   uint64 // SessionMark's count at its open
+	sessionID string // its recorder session, "" until one binds
+	ops       *loopQueue
+	exchanges []*loopExchange
+	// lostDeliveries counts its delivery writes that could not be stored:
+	// the inserts of its said and heard rows, their delivery decisions (the
+	// final owner's move and the fallback to unknown included), abandoned
+	// rows' decisions and said rows' transcript updates. Only the effects
+	// queue changes it, under the loop's lock. delivery_settled says
+	// complete only with none.
+	lostDeliveries int
+	functions      []tools.Function     // declarations given to this conversation
+	calls          map[string]*loopCall // its calls not yet settled
+	keptBack       []*loopCall          // answers kept back while a newer exchange is open
+	toldHeld       map[uint64]bool      // speeches it was told the room has not heard
+	fragments      map[string]*loopFragment
+	speechExchange map[uint64]*loopExchange
+	announced      map[uint64]bool // used only by the effects queue
+	timer          loopTimer
+	idleSince      time.Time // when its last exchange ended
 
-// exchange is one exchange: a wake, or a held answer spoken. Its fields are
-// guarded by the Supervisor's mu.
-type exchange struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	// authority is ctx as an exchangeContext, which bindMeetingLocked binds
-	// to the recorder's meeting; nil for an exchange made otherwise.
-	authority    *exchangeContext
-	x            Exchange
-	session      SupervisedSession
-	opened       chan struct{} // closed once Open returned, or failed
-	drives       bool          // the voice drives its own turn
-	answering    bool          // the turn went to the Concierge (or a held answer is spoken)
-	answer       *pendingAnswer
-	wakeStart    float64 // the wake word's start on the socket; later results of its utterance repeat it
-	wakeAt       time.Time
-	turn         []string  // final words of the asker's turn
-	turnSeqs     []uint64  // each final's entry in the room's recent words, 0 for none
-	replySeqs    []uint64  // the same for ex.reply
-	interim      string    // the turn's words not final yet
-	interimFrom  time.Time // when the interim's result began, by capture (Transcript.startOf); zero untimed
-	interimKind  startKind // what interimFrom is
-	roomRevision uint64    // each new final: a fresh RoomView (Exchange.Room)
-	// owned holds the exchange's finals, every turn's, in order, as its
-	// requests own them (Exchange.Room's Request, Exchange.Claim). A new
-	// turn keeps them: a turn's words no request asked stay pending
-	// (requestSpansLocked).
-	owned []ownedFinal
-	// parsedOf and parsedCut keep cutLocked's last parse: parsedCut is its
-	// cut, for ex.owned's first parsedOf finals (0: none parsed yet).
-	parsedOf, parsedCut int
-	// answeredTo is the latest time the voice answered by itself what the
-	// room said before it (Exchange.Answered): a final Deepgram sends later
-	// whose words ended before it is answered already.
-	answeredTo time.Time
-	// claimedWords counts, by their words, the requests a claim committed
-	// whose tool call has not been handed yet (Exchange.Claim): a claimed
-	// call's turn is the words it committed, not whatever turn is current
-	// when it is handed. Two claims of identical words committed identical
-	// words, so the words are the key.
-	claimedWords map[string]int
-	// voiceLine is the transcript of the voice's own speech (EventAgentText),
-	// judged whole when the speaker reports that speech ended by itself
-	// (voiceSpokeLocked), never on a fragment. When it ends in a question,
-	// voiceAsked marks askedBack as the voice's own, not a line of the
-	// Concierge's; voiceAskedAbout is the room's question it followed, the
-	// last request the voice took up then (lastAsked, claimed or answered by
-	// itself), in its own field, so a later claim of the reply does not
-	// change it (Exchange.VoiceAsked); and voiceAskedAt is when it asked: the
-	// ask-back lapses recentKept after (voiceAskExpiredLocked). A later
-	// speech that does not end in a question takes it away (Sol's
-	// twenty-third review of #191). eventsRead counts the session's events
-	// read (readEvents), and spoken holds the speeches that ended before
-	// the events queued at their end were read, judged once they are
-	// (judgeSpokenLocked).
-	voiceLine       string
-	voiceAsked      bool
-	voiceAskedAbout string
-	voiceAskedAt    time.Time
-	lastAsked       string
-	eventsRead      uint64
-	spoken          []spokenSpeech
-	// turnParsed* keep the take-back rule's last parse of the current turn's
-	// finals (turnTakeBackLocked): the request, the history and the asker's
-	// words read it on every Room read, and the parse runs again only when
-	// those finals change.
-	turnParsedFinals, turnParsedRest string
-	turnParsedTaken                  bool
-	// requestKeys and askerKeys keep the request's and the asker's words with
-	// the keys written (keysOfLocked), until those words or the keys change.
-	requestKeys, askerKeys keysMemo
-	// misheardHold is set when, after the chime, a final held the name where
-	// the wake was heard but no call ("Whisper. No. Oh, yeah,"). The
-	// exchange stays open for TurnWait from that final; until then only a
-	// final that asks (Config.Asks) is the asker's turn, and when none comes,
-	// the exchange ends as a misheard wake (holdExpired).
-	misheardHold bool
-	// holdGen numbers the holds begun: an expiry carries the number of the
-	// hold it was set for, and ends no later hold (holdExpired).
-	holdGen int
-	// roomChanged closes at the next change to the room's view (a final, a
-	// claim, the exchange's end) and is then replaced (RoomView.Changed).
-	roomChanged  chan struct{}
-	takeBacks    uint64 // every take-back of this exchange, for RoomView
-	takeBackCut  string // raw words through the last take-back counted
-	timer        *time.Timer
-	said         bool
-	spokeAt      time.Time  // when its speech first started
-	last         Playback   // its latest playback on the voice input
-	ended        bool       // torn down
-	saidMu       sync.Mutex // guards said texts for the answer tool
-	firstOutDone bool       // the turn's first audio was reported
-	factPending  bool       // a fact was queued while nothing played: its audio is the next start
-	factDone     bool       // the turn's first fact audio was reported
-	factText     string     // that fact, for a voice that reports when a text plays
-	followUp     bool       // the exchange waits for a follow-up after Wispr's answer
-	// followUpTurn: the turn now heard began in the follow-up window with no
-	// wake phrase, so it continues the exchange only as a question (R10).
-	// turnInWindow: it began in the follow-up window, as a reply to Wispr's
-	// question or not (judgeSpokenLocked reads it).
-	followUpTurn bool
-	turnInWindow bool
-	// turnByName: the turn now heard began right after the wake phrase, so
-	// its first words are where a name goes (transcript.WriteKeysAfterName).
-	turnByName bool
-	turnFinal  bool // the turn now heard has a final result
-	// askedBack: Wispr's last line asked a question ("Did you mean A or
-	// B?"), so the next utterance answers it and continues the exchange.
-	askedBack bool
-	// handedTurn is ex.x.Turn+1 of the turn last handed to an answer, 0 for
-	// none: while that turn is current, its words are no later answer's, and
-	// AskerTurn and Finals stay clear (Sol's eleventh review of #191).
-	handedTurn uint64
-	// times are when its wake and last turn were: R7's t0 for an answer to a
-	// question it asked. The Supervisor keeps the newest exchange's after it
-	// ends, and they hold no words.
-	times *exchangeTimes
-	// unspokenAnswer: the answer tool returned words, at unspokenSince, and
-	// no audio of the driving voice has played since: no speech began after,
-	// and none went on past that time. Only then is the answer known to be
-	// unspoken, and the idle wait plays the error sound for it (idleWaited).
-	unspokenAnswer bool
-	unspokenSince  time.Time
-	// erred: the error sound played for it (exErrorLocked).
-	erred  bool
-	turnAt time.Time // when the turn was handed to the Concierge, or a held answer chosen to speak
-	// unsent are its timing events reported before it had its recording
-	// session's id: the session starts when Deepgram's first speech_final or
-	// UtteranceEnd flushes its finals, after the wake was heard on an interim
-	// result.
-	unsent []timingEvent
-	// openSeq is the count of settled session starts when the exchange opened
-	// with no session (SessionMark); its session is then the start with
-	// sequence openSeq+1, the one under way or the next to begin, whichever
-	// session is current when it looks (sessionLocked).
-	openSeq  uint64
-	notified map[string]bool
-	idle     *time.Timer // a driving voice's idle wait
-	idleGen  int         // a superseded idle wait's callback finds it changed
-	// A driving voice's follow-up window: armed when its speech ends, unless
-	// a barge-in cut it; a person's word disarms it (R10).
-	followUpTimer *time.Timer
-	followUpGen   int  // a stale window's timer finds it changed
-	cutSpeech     bool // a barge-in cut the driving voice's speech
-	newTurn       bool // the driving voice spoke: the room's next words are a new turn
-	// uttered: Deepgram ended the utterance of the turn now heard, by a final
-	// result's speech_final or by UtteranceEnd: the room's next words are a
-	// new turn, as on the path of a voice that does not drive its turn, which
-	// hands the turn over there; whatever a cut of the voice did.
-	uttered bool
-	// heardTo is when the latest word of the turn now heard began, by
-	// capture (Transcript.heardAt), interim words included: an endpoint ends
-	// the turn only when it ends no earlier (endsTurn).
-	heardTo time.Time
-	// reply is every final the room said since the driving voice last
-	// spoke, in order, across endpoints (Exchange.Reply): a turn the voice
-	// did not answer yet. An endpoint ends a turn, not the reply; the
-	// voice's next speech begins a new one.
-	reply     []string
-	toolCalls int // answer tools still running: the exchange stays open
-	// turnEnd is when the driving voice first spoke after the turn it now
-	// answers began, or its speech ended by itself over a turn begun while
-	// it spoke: a result whose words were all said before it is that turn's,
-	// which Deepgram sent late (stale). A cut of the speech (a barge-in's, a
-	// call's) leaves both alone: the turn begun over the speech goes on to
-	// the end of its utterance (uttered). turnFrom is turnEnd as it was when
-	// that turn began: a stale result none of whose words was said after it
-	// is an earlier turn's (ofTurn). starts are when each of its voice's
-	// speeches began: a stale result a word of which was said after a speech
-	// that began after the turn now heard began is of a turn the voice
-	// answered before any result of it came (answeredUnheard).
-	turnEnd, turnFrom time.Time
-	starts            []time.Time
-	// played are the spans in which its voice played since its latest cut
-	// (cutAt), which the Supervisor records when it cancels the voice
-	// (cutDriverLocked): only words said in one talk over it (talksOver).
-	// playedFrom is when its voice first played.
-	played     []span
-	cutAt      time.Time
-	playedFrom time.Time
-	// answerFrom is when a voice that does not drive its turn first spoke
-	// after the turn it answers was handed over (answerPending until then):
-	// in the follow-up window, a result whose words were all said before it
-	// is that turn's, or an earlier one's, which Deepgram sent late (stale).
-	answerFrom    time.Time
-	answerPending bool
-	// wakeSaid is when the call's wake word was captured, or zero when it
-	// was untimed: it tells the call from a new one on a new socket, whose
-	// stream restarts where wakeStart was (sameCall).
-	wakeSaid time.Time
-	// overLast is the last word of the latest final that talked over its
-	// voice, which pairs with the next result's first (bargesIn).
-	overLast *overWord
-	// turnSaidAt is when the asker said the last word of the turn a driving
-	// voice answers, by its capture time: the routing line's limit counts
-	// from it.
-	turnSaidAt time.Time
-	// dropsAtOpen is the tap's drop count when the exchange opened.
-	dropsAtOpen uint64
-	// unbindMeeting stops the callback that ends the exchange when its
-	// meeting ends (bindMeetingLocked); endLocked calls it. Nil until bound.
-	unbindMeeting func() bool
-	// sayCtx, when set, is the context of a hand's words, derived from its
-	// membership's: its end stops them, and exchangeOutput refuses any frame
-	// written once it ended.
-	sayCtx context.Context
-	// engine names its voice (NamedEngine), for the question log.
-	engine string
-	// wordsFrom and wordsTo are when the turn now heard (wordsTurn, its
-	// Exchange.Turn) was said (questionHeardLocked); questions are the turns
-	// the Concierge handles now, oldest first, until the question log has
-	// each (openQuestionLocked); claimedSpans are, by a claimed request's
-	// words, when the words each claim committed were said, oldest first;
-	// endedAs is how the question log tells the end endLocked makes of it,
-	// when a stop's is not right: a never mind or a failure.
-	wordsTurn          uint64
-	wordsFrom, wordsTo time.Time
-	questions          []*openQuestion
-	claimedSpans       map[string][][2]time.Time
-	endedAs            QuestionOutcome
+	audio     chan audio.Frame // Start.Audio
+	audioMu   sync.Mutex
+	audioShut bool
+
+	inExchange   bool
+	held         bool
+	muted        bool
+	speaking     bool
+	speechID     uint64               // the speech it speaks now
+	audible      map[uint64]bool      // its speeches some audio of which played: only their ends open the echo window
+	startedAt    map[uint64]time.Time // when each speech's SpeechStarted arrived, until its SpeechEnded
+	closing      bool
+	closeAtEnd   string        // a delete's refusal: close it once its exchange ends, as it holds deleted words
+	noRows       bool          // it holds deleted words: nothing it says is recorded or saved
+	ended        bool          // its recorder session ended: it joins no saved conversation
+	paused       bool          // a consent event closed it: a later call reads refused (paused)
+	refusal      string        // a later call is refused with this, with no row
+	gone         chan struct{} // closed once it closed and its turns are saved
+	eventsDone   chan struct{} // closed once delivery events have been handled
+	isGone       bool
+	finish       func()             // closes its conversation, once (closeTalkLocked)
+	refuseCancel context.CancelFunc // interrupts deletion refusals independently of finish
+	discard      bool               // its turns are not saved
+	// openCtx is the context its Open runs under, cancelled when it closes:
+	// a close during the open stops it, and no session opens after.
+	openCtx    context.Context
+	openCancel context.CancelFunc
+	stopped    chan struct{} // closed as it begins to close
 }
 
-// NewSupervisor starts a Supervisor; Close stops it.
-func NewSupervisor(c *SupervisorConfig) *Supervisor {
+// loopExchange is one exchange: from a wake to the quiet that ends it.
+type loopExchange struct {
+	talk      *talk
+	n         int    // its number in its recorder session, once bound
+	sessionID string // its recorder session, "" until bound
+	openSeq   uint64
+	bound     bool // its session is settled: sessionID, or none for good
+	ended     bool
+	deleted   bool // its session was deleted
+	openedAt  time.Time
+	endedAt   time.Time
+
+	// What the room said in it (K2's Call.Heard).
+	finals             []string
+	interim            string
+	heardFrom, heardTo time.Time
+	said               []*loopSaid // transcript fragments, grouped by speech owner
+	// Once it ended: when its late transcript will have had no fragment for
+	// loopSaidSettle, and the timer that writes it then.
+	saidQuiet time.Time
+	saidTimer loopTimer
+
+	// The quiet that ends it.
+	wordAfterWake bool
+	// The wake word that opened it: its capture time (zero untimed) and its
+	// start on the socket, which an interim and its final share; wakeWords
+	// says its result had words at all.
+	wakeSaid   time.Time
+	wakeStart  float64
+	wakeWords  bool
+	lastRoom   time.Time
+	voiceLast  time.Time
+	voiceSpoke bool
+	// working says its quiet last found its voice's work in flight;
+	// workedAt is when work was last seen, or when it was first seen ended:
+	// the 10 s quiet counts from there.
+	working  bool
+	workedAt time.Time
+	timer    loopTimer
+	// tapDrops is the tap's count of dropped frames when its room audio
+	// opened (Tap.Dropped): what the tap drops past it is this exchange's.
+	tapDrops uint64
+
+	firstAudio bool
+	erred      bool
+	notified   map[string]bool
+	unsent     []loopTiming
+	unsentNote []string
+	unsentRows []loopRowItem
+	waiting    []*loopCall // calls that wait for its session
+	refused    int         // calls refused as its session never started
+}
+
+// loopCall is one function call of the voice.
+type loopCall struct {
+	call      tools.Call
+	talk      *talk
+	ex        *loopExchange
+	row       *loopRow
+	cancel    context.CancelFunc
+	settled   bool // delivered, withdrawn, refused or dropped: nothing more
+	queued    bool // accepted by the operation queue, still withdrawable
+	cancelled bool
+	result    tools.Result
+}
+
+// loopRow is a record row's id, which the effects queue sets once it added
+// the row: only that queue reads or writes it.
+type loopRow struct {
+	id             int64
+	announceTalk   *talk
+	originSpeech   uint64
+	originExchange int
+	originFrom     time.Time
+	originTo       time.Time
+}
+
+// loopRowItem is a record row an exchange holds until it has its session.
+type loopRowItem struct {
+	item storage.VoiceItem
+	row  *loopRow
+}
+
+// loopSaid is one run of a speech's fragments with the same delivery status.
+type loopSaid struct {
+	speech          uint64
+	at              time.Time
+	fragments       []*loopFragment
+	row             *loopRow
+	status          string
+	publishedStatus string
+	publishedText   string // the text its row last carried
+	dirty           bool
+}
+
+type loopFragment struct {
+	key     string
+	text    string
+	at      time.Time
+	ownID   uint64
+	speech  uint64
+	outcome Outcome
+	ex      *loopExchange
+	row     *loopSaid
+}
+
+// loopSound is a sound the loop plays.
+type loopSound struct {
+	cancel    context.CancelFunc
+	sessionID string
+	answer    bool // a held result's answer sound, which a wake cuts
+}
+
+// NewLoop starts a loop; Close stops it.
+func NewLoop(c *LoopConfig) *Loop {
+	return newLoop(c, loopOptions{})
+}
+
+func newLoop(c *LoopConfig, o loopOptions) *Loop {
 	cfg := *c
-	if cfg.TurnWait <= 0 {
-		cfg.TurnWait = DefaultTurnWait
-	}
-	if cfg.SilenceWait <= 0 {
-		cfg.SilenceWait = DefaultSilenceWait
-	}
-	if cfg.IdleWait <= 0 {
-		cfg.IdleWait = DefaultIdleWait
-	}
-	if cfg.SoundGap <= 0 {
-		cfg.SoundGap = DefaultSoundGap
-	}
-	if cfg.FollowUpWait <= 0 {
-		cfg.FollowUpWait = DefaultFollowUpWait
-	}
-	if cfg.followUpAfter == nil {
-		cfg.followUpAfter = time.AfterFunc
-	}
-	if cfg.ReplayWindow <= 0 {
-		cfg.ReplayWindow = DefaultReplayWindow
-	}
-	if cfg.AnswerWait <= 0 {
-		cfg.AnswerWait = DefaultAnswerWait
-	}
-	if cfg.Notify == nil {
-		cfg.Notify = func(string, string) {}
+	if cfg.Clock == nil {
+		cfg.Clock = realLoopClock{}
 	}
 	if cfg.Tap == nil {
 		cfg.Tap = NewTap()
 	}
-	logf := cfg.Logf
-	if logf == nil {
-		logf = log.Printf
+	if o.after == nil {
+		o.after = cfg.Clock.AfterFunc
+	}
+	if o.logf == nil {
+		o.logf = cfg.Logf
+	}
+	if o.logf == nil {
+		o.logf = log.Printf
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	floor := make(chan struct{})
 	close(floor)
-	j := newJournal(logf)
-	s := &Supervisor{
-		cfg:     cfg,
-		wake:    transcript.New(cfg.WakePhrases),
-		ctx:     ctx,
-		cancel:  cancel,
-		notes:   make(chan [2]string, 64),
-		logf:    j.printf,
-		journal: j,
-		floor:   floor,
-		idle:    make(chan struct{}),
+	j := newJournal(o.logf)
+	l := &Loop{
+		cfg: cfg, after: o.after, logf: j.printf, journal: j, ctx: ctx, cancel: cancel, effects: newLoopQueue(),
+		floor: floor, numbers: map[string]int{}, speeches: map[uint64]*loopExchange{}, sounds: map[*loopSound]struct{}{},
 	}
-	s.unlisten = cfg.Speaker.OnSpeech(func(e audio.SpeechEvent) { s.onSpeech(&e) })
-	s.unhear = func() {}
-	if a, ok := cfg.Speaker.(audibleSpeaker); ok {
-		s.unhear = a.OnAudible(func(e audio.AudibleEvent) { s.onAudible(&e) })
-	}
-	s.spawn(s.sendNotes)
-	s.spawn(s.offerAnswers)
-	return s
-}
-
-// closeWait bounds how long Close waits for the Supervisor's goroutines and
-// its journal, together.
-const closeWait = 2 * time.Second
-
-// Close stops every exchange, as shutdown does, and the Supervisor with it.
-// It waits, up to closeWait in all, for every goroutine it started to return
-// and then for its journal to write what it holds.
-func (s *Supervisor) Close() {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return
-	}
-	s.stopLocked("shutdown")
-	s.closed = true
-	s.showWaitingLocked()
-	s.mu.Unlock()
-	s.unlisten()
-	s.unhear()
-	s.cancel()
-	s.spawnMu.Lock()
-	s.closing = true
-	s.idleIfDoneLocked()
-	s.spawnMu.Unlock()
-	deadline := time.Now().Add(closeWait)
-	select {
-	case <-s.idle:
-	case <-time.After(closeWait):
-		// Posted, not written: Close calls no log, and waits for nothing more.
-		s.journal.post("voice: a goroutine of the voice did not return within %v of shutdown", closeWait)
-	}
-	s.journal.close(time.Until(deadline))
-}
-
-// spawn runs f on a goroutine that Close waits for, unless Close already
-// found none of them running: then f runs untracked, as the shutdown no
-// longer waits.
-func (s *Supervisor) spawn(f func()) {
-	s.spawnMu.Lock()
-	tracked := !s.idleDone
-	if tracked {
-		s.running++
-	}
-	s.spawnMu.Unlock()
-	go func() {
-		if tracked {
-			defer s.spawned()
+	l.gs.idle = make(chan struct{})
+	l.gs.spawn(l.effects.run)
+	if out := cfg.Output; out != nil {
+		l.unlisten = append(l.unlisten, out.OnSpeech(func(e audio.SpeechEvent) { l.onSpeech(&e) }))
+		if o.onAudible == nil {
+			o.onAudible = func(fn func(audio.AudibleEvent)) func() { return outputAudible(out, fn) }
 		}
+	}
+	if o.onAudible != nil {
+		l.unlisten = append(l.unlisten, o.onAudible(func(e audio.AudibleEvent) { l.onAudible(&e) }))
+	}
+	return l
+}
+
+// unlock releases mu, then runs what the locked code left for after it: the
+// calls of the function set and the voice that must not run under mu.
+func (l *Loop) unlock() {
+	later := l.later
+	l.later = nil
+	l.mu.Unlock()
+	for _, f := range later {
 		f()
-	}()
-}
-
-// spawned counts a tracked goroutine's return.
-func (s *Supervisor) spawned() {
-	s.spawnMu.Lock()
-	defer s.spawnMu.Unlock()
-	s.running--
-	s.idleIfDoneLocked()
-}
-
-// idleIfDoneLocked closes idle once Close began and no tracked goroutine
-// runs. spawnMu is held.
-func (s *Supervisor) idleIfDoneLocked() {
-	if s.closing && s.running == 0 && !s.idleDone {
-		s.idleDone = true
-		close(s.idle)
 	}
 }
 
-// GateClosed stops every exchange because the capture gate closed, for a pause
-// or a light hold; closings is the gate's closings count after it. A wake in a
-// transcript from before it is dropped.
-func (s *Supervisor) GateClosed(closings int) {
-	s.cfg.Tap.Reset()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.closings = max(s.closings, closings)
-	s.recent = nil // a delete may follow, and a pause ends the session
-	s.stopLocked("capture gate closed")
-}
+func (l *Loop) now() time.Time { return l.cfg.Clock.Now() }
 
-// Stop stops every exchange, as the Jabra button does.
-func (s *Supervisor) Stop(reason string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.stopLocked(reason)
-}
+// --- the session hooks ---
 
-// Started plays the start sound: capture moved into recording, from any
-// control. It plays with the voice off too (R13). It is no meeting's sound;
-// its timing line names the session now.
-func (s *Supervisor) Started() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.soundLocked(StartChime(), "start_sound", "", s.cfg.Session())
-}
-
-// RedCheckFailed plays the error sound: the light did not read back red. It
-// plays with the voice off too (R13). It is no meeting's sound; its timing
-// line names the session now.
-func (s *Supervisor) RedCheckFailed() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.soundLocked(ErrorChime(), "error_sound", "", s.cfg.Session())
-}
-
-// errorLocked plays the error sound, for a failed voice, a failed vendor or a
-// Concierge that cannot reach Dispatch or Envoy (R10).
-func (s *Supervisor) errorLocked(sessionID string) {
-	s.soundLocked(ErrorChime(), "error_sound", sessionID, sessionID)
-}
-
-// exErrorLocked plays the error sound for ex, once: a voice that reports its
-// failure and a speech that therefore did not play to its end are one fault.
-func (s *Supervisor) exErrorLocked(ex *exchange, sessionID string) {
-	if ex.erred {
-		return
-	}
-	ex.erred = true
-	s.errorLocked(sessionID)
-}
-
-// soundLocked plays pcm on the chime input at once, unless the Supervisor is
-// closed, and reports event, naming timingSession, at its first frame. A
-// sound for a meeting (sessionID) is that meeting's until the speaker has
-// played its last frame: it is written and drained under the meeting's
-// context (SupervisorConfig.Meeting), read at each frame, so none of it is
-// written once the recorder ended the meeting, and its producer then cuts
-// what is still queued of it. It is in errorSounds from now until it plays
-// out: a cut of the chime input meanwhile ends it whether or not its playback
-// has begun, and then it cuts nothing more, so a sound begun after that cut,
-// a newer one, plays on.
-func (s *Supervisor) soundLocked(pcm []byte, event, sessionID, timingSession string) {
-	if s.closed {
-		return
-	}
-	var meeting context.Context
-	if s.cfg.Meeting != nil && sessionID != "" {
-		meeting = s.cfg.Meeting(sessionID)
-	}
-	ctx := newSoundContext(s.ctx, meeting, nil)
-	if s.errorSounds == nil {
-		s.errorSounds = map[*soundContext]struct{}{}
-	}
-	s.errorSounds[ctx] = struct{}{}
-	s.spawn(func() {
-		defer ctx.cancel()
-		pb, err := s.playChime(ctx, pcm, func(at monoclock.Stamp) { s.timing(event, timingSession, at) })
-		if err == nil {
-			err = pb.Drain(ctx)
+// SessionStarted is the session manager's word that the start with sequence
+// seq settled: the exchange that waits for it takes it at once, by the rule
+// every binding follows (bindLocked), and writes what it held.
+func (l *Loop) SessionStarted(sessionID string, seq uint64) {
+	l.mu.Lock()
+	defer l.unlock()
+	if ex := l.ex; ex != nil && !ex.bound && seq == ex.openSeq+1 {
+		if id := l.sessionOfStart(seq); id != "" {
+			sessionID = id
 		}
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		_, uncut := s.errorSounds[ctx]
-		delete(s.errorSounds, ctx)
-		if err != nil && uncut && ctx.Err() != nil && !s.closed {
-			s.cutChimeLocked(true) // its meeting ended it: what is still queued of it plays no further
+		if sessionID != "" {
+			l.settleLocked(ex, sessionID)
 		}
-	})
-}
-
-// timing reports a timing event, for the acceptance driver. Each names the
-// recording session it belongs to; "" only while none has started. Its line
-// holds its own times, so the journal may write it later.
-func (s *Supervisor) timing(event, sessionID string, at monoclock.Stamp, kv ...any) {
-	if timing := s.cfg.Timing; timing != nil {
-		kv = slices.Clone(kv)
-		s.journal.write(func() { timing(event, sessionID, at, kv...) })
 	}
 }
 
-// exTimingLocked reports a timing event of ex with its recording session's
-// id. Before ex has one, as its wake heard before the session began, it holds
-// the event until it does (sessionLocked). Once ex ended its session is
-// settled, none included, and an event reported later names that.
-func (s *Supervisor) exTimingLocked(ex *exchange, event string, at monoclock.Stamp, kv ...any) {
-	s.sessionLocked(ex)
-	if ex.x.SessionID == "" && !ex.ended {
-		ex.unsent = append(ex.unsent, timingEvent{event: event, at: at, kv: kv})
+// MidAnswerGaps is how many times the voice reported, since the loop
+// started, that its audio resumed after a quiet of 2 s or more in the
+// middle of an answer whose text had all come (MidAnswerGap): each one
+// can record words as heard before they played.
+func (l *Loop) MidAnswerGaps() int64 {
+	return l.midAnswerGaps.Load()
+}
+
+// SessionEnded drops what the loop holds of the meeting that ended: its
+// saved conversation and the recent text, so the next meeting gets none of
+// this one's words. Its kept session closes with its conversation
+// discarded; a session an exchange of it runs on until its work is done and
+// joins nothing.
+func (l *Loop) SessionEnded(sessionID string) {
+	l.mu.Lock()
+	defer l.unlock()
+	l.heldEpoch++
+	l.cancelHeldSessionLocked(sessionID)
+	l.clearPendingAnnouncementsLocked(sessionID)
+	if rec := l.cfg.Recorder; rec != nil && sessionID != "" {
+		l.effects.push(func() {
+			l.heldMu.Lock()
+			defer l.heldMu.Unlock()
+			if err := rec.ClearHeld(sessionID); err != nil {
+				l.logf("voice: clear held results for session %s: %v", sessionID, err)
+				return
+			}
+			if l.cfg.Notify != nil {
+				l.cfg.Notify(EventRecordUpdated, sessionID)
+			}
+		})
+	}
+	l.recent, l.saved, l.savedFor = nil, nil, ""
+	for _, tk := range slices.Clone(l.talks) {
+		if l.sessionOfTalkLocked(tk) != sessionID {
+			continue
+		}
+		tk.ended = true
+		if tk.keeps {
+			l.closeTalkLocked(tk, closeHow{reason: "its recording session ended", pending: rowDropped})
+		}
+	}
+	if ex := l.ex; ex != nil && ex.bound && ex.sessionID == sessionID {
+		l.endExchangeLocked(ex, "its recording session ended")
+	}
+}
+
+// SegmentsDeleted drops every word the loop holds of sessionID's meeting: the
+// saved conversation, the recent text and each exchange's heard text. A
+// conversation that holds them closes with its conversation discarded: a kept
+// one at the end of its exchange, any other at once.
+func (l *Loop) SegmentsDeleted(sessionID string) {
+	l.mu.Lock()
+	defer l.unlock()
+	l.recent = nil
+	if l.savedFor == sessionID {
+		l.saved, l.savedFor = nil, ""
+	}
+	for _, tk := range l.talks {
+		for _, ex := range tk.exchanges {
+			l.abandonSaidLocked(ex)
+			ex.dropHeard()
+		}
+	}
+	l.deleteTalksLocked(sessionID, refusedErased)
+}
+
+// SessionsDeleted forgets deleted sessions: what SegmentsDeleted drops of
+// each, and the exchanges bound to them, whose later calls are refused with
+// no row.
+func (l *Loop) SessionsDeleted(sessionIDs []string) {
+	l.mu.Lock()
+	l.heldEpoch++
+	defer l.unlock()
+	l.recent = nil
+	if slices.Contains(sessionIDs, l.savedFor) {
+		l.saved, l.savedFor = nil, ""
+	}
+	for _, tk := range l.talks {
+		for _, ex := range tk.exchanges {
+			if ex.bound && slices.Contains(sessionIDs, ex.sessionID) {
+				ex.deleted = true
+				l.abandonSaidLocked(ex)
+				ex.dropHeard()
+			}
+		}
+	}
+	for _, id := range sessionIDs {
+		l.cancelHeldSessionLocked(id)
+		l.clearPendingAnnouncementsLocked(id)
+		l.deleteTalksLocked(id, refusedDeleted)
+	}
+}
+
+// deleteTalksLocked closes every conversation that holds words of sessionID:
+// a kept one at the end of its exchange, any other at once, its pending calls
+// answered refused. None of them is saved, and nothing they say is recorded.
+func (l *Loop) deleteTalksLocked(sessionID, refusal string) {
+	for _, tk := range slices.Clone(l.talks) {
+		if l.sessionOfTalkLocked(tk) != sessionID {
+			continue
+		}
+		tk.noRows = true
+		if tk.closing {
+			l.closeNowLocked(tk, true, string(tools.StatusRefused))
+			continue
+		}
+		// Only a kept session already open finishes its exchange: one still
+		// opening has said nothing, and its Open is cancelled now.
+		if tk.keeps && tk.inExchange && tk.conv != nil {
+			tk.closeAtEnd = refusal
+			continue
+		}
+		tk.refusal = refusal
+		l.closeTalkLocked(tk, closeHow{reason: "its meeting's words were deleted", refusal: refusal, now: true})
+	}
+}
+
+// --- the consent events ---
+
+// GateClosed closes the voice because the capture gate closed, for a pause
+// or a light hold; closings is the gate's closings count after it. A result
+// from before it opens nothing.
+func (l *Loop) GateClosed(closings int) {
+	l.cfg.Tap.Reset()
+	l.mu.Lock()
+	defer l.unlock()
+	l.closings = max(l.closings, closings)
+	l.recent = nil // a delete may follow, and a pause ends the session
+	l.consentLocked("capture gate closed", false)
+}
+
+// Stop closes the voice, as the Jabra button does.
+func (l *Loop) Stop(reason string) {
+	l.cfg.Tap.Reset()
+	l.mu.Lock()
+	defer l.unlock()
+	l.consentLocked(reason, true)
+}
+
+// Close closes the voice, as shutdown does, and the loop with it. It waits,
+// up to loopCloseWait in all, for every goroutine it started and then for its
+// journal to write what it holds.
+func (l *Loop) Close() {
+	l.cfg.Tap.Reset()
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
 		return
 	}
-	s.timing(event, ex.x.SessionID, at, kv...)
+	l.consentLocked("shutdown", false)
+	for _, tk := range l.talks {
+		l.finishDeliveryLocked(tk)
+	}
+	l.clearHeldLightLocked()
+	l.closed = true
+	l.unlock()
+	for _, remove := range l.unlisten {
+		remove()
+	}
+	l.cancel()
+	l.effects.close()
+	deadline := time.Now().Add(loopCloseWait)
+	if !l.gs.wait(loopCloseWait) {
+		// Posted, not written: Close calls no log, and waits for nothing more.
+		l.journal.post("voice: a goroutine of the loop did not return within %v of shutdown", loopCloseWait)
+	}
+	l.journal.close(time.Until(deadline))
 }
 
-// sessionLocked gives ex its recording session once that session's start has
-// settled, until ex ends, binds that session's meeting (bindMeetingLocked),
-// and reports the timing events it held for it. Every path that binds an
-// exchange to a session comes here, with one rule: an exchange that opened
-// with no session takes the start after the count it read at its open
-// (openSeq+1), looked up by that sequence, never the session that is current
-// now, which may be a later one: the start may have ended and another begun
-// before anything bound it, and its hook may come late or not at all.
-func (s *Supervisor) sessionLocked(ex *exchange) {
-	if ex.x.SessionID == "" && !ex.ended {
-		ex.x.SessionID = s.sessionOfStart(ex.openSeq + 1)
-		s.bindMeetingLocked(ex, ex.x.SessionID)
+// consentLocked closes every conversation at once (R3), cancels the speaker
+// and the room audio, and leaves every later call refused. keep says a
+// conversation's turns may still be saved: its recorder session goes on.
+func (l *Loop) consentLocked(reason string, keep bool) {
+	sessionID := l.sessionNow()
+	if ex := l.ex; ex != nil && ex.bound && ex.sessionID != "" {
+		sessionID = ex.sessionID
 	}
-	if ex.x.SessionID != "" {
-		s.sendUnsentLocked(ex)
+	l.timingLocked("stop", sessionID, monoclock.Now(), "reason", reason)
+	for _, tk := range slices.Clone(l.talks) {
+		tk.paused = true
+		if tk.closing {
+			l.closeNowLocked(tk, !keep, string(tools.StatusRefused))
+			continue
+		}
+		l.closeTalkLocked(tk, closeHow{reason: reason, keep: keep, pending: string(tools.StatusRefused), now: true})
 	}
+	if ex := l.ex; ex != nil {
+		l.endExchangeLocked(ex, reason)
+	}
+	l.silenceLocked()
 }
 
-// sendUnsentLocked reports the timing events ex held, with its session's id
-// as it stands.
-func (s *Supervisor) sendUnsentLocked(ex *exchange) {
-	for _, e := range ex.unsent {
-		s.timing(e.event, ex.x.SessionID, e.at, e.kv...)
+// silenceLocked cuts what plays and ends the room audio's stream.
+func (l *Loop) silenceLocked() {
+	for s := range l.sounds {
+		s.cancel()
 	}
-	ex.unsent = nil
-}
-
-// enabled reports voice.enabled now.
-func (s *Supervisor) enabled() bool {
-	return s.cfg.Enabled == nil || s.cfg.Enabled()
+	clear(l.sounds)
+	if out := l.cfg.Output; out != nil {
+		out.Cancel(audio.InputVoice)
+		out.Cancel(audio.InputChime)
+	}
+	l.cfg.Tap.CloseOut()
 }
 
 // EnabledChanged follows a settings change of voice.enabled: turned off, the
-// voice stops at once (offLocked).
-func (s *Supervisor) EnabledChanged() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.offLocked()
+// voice closes at once (offLocked).
+func (l *Loop) EnabledChanged() {
+	l.mu.Lock()
+	defer l.unlock()
+	l.offLocked()
 }
 
-// offLocked reports whether the voice is turned off (R13). The first call
-// that sees it off ends every exchange and sound, as a stop does, and drops
-// the held answers, which stay in writing on their session's page; every
-// path that could speak, sound or hand a turn asks it first.
-func (s *Supervisor) offLocked() bool {
-	if s.enabled() {
-		s.off = false
+// offLocked reports whether the voice is turned off. The first call that sees
+// it off closes every conversation and cuts what plays; the room's words from
+// before the off go with it.
+func (l *Loop) offLocked() bool {
+	if l.cfg.Enabled == nil || l.cfg.Enabled() {
+		l.off = false
 		return false
 	}
-	if !s.off {
-		s.off = true
-		s.stopLocked("voice turned off")
-		s.dropPendingLocked(func(string) bool { return true })
-		s.lastTimes = nil
-		s.recent = nil // the room's words from before the off go with it
+	if !l.off {
+		l.off = true
+		l.clearHeldLightLocked()
+		for _, tk := range slices.Clone(l.talks) {
+			if tk.closing {
+				l.closeNowLocked(tk, true, rowDropped)
+				continue
+			}
+			l.closeTalkLocked(tk, closeHow{reason: "voice turned off", pending: rowDropped, now: true})
+		}
+		if ex := l.ex; ex != nil {
+			l.endExchangeLocked(ex, "voice turned off")
+		}
+		l.silenceLocked()
+		l.recent, l.saved, l.savedFor = nil, nil, ""
 	}
 	return true
 }
 
-// sessionMark is the settled session now and the count of settled session
-// starts, read together (SessionMark); without it, Session and 0.
-func (s *Supervisor) sessionMark() (string, uint64) {
-	if s.cfg.SessionMark == nil {
-		return s.cfg.Session(), 0
-	}
-	return s.cfg.SessionMark()
-}
+// --- sounds ---
 
-// sessionOfStart is the id of the settled session start with sequence seq, ""
-// while it has not settled or without SessionOfStart.
-func (s *Supervisor) sessionOfStart(seq uint64) string {
-	if s.cfg.SessionOfStart == nil {
-		return ""
-	}
-	return s.cfg.SessionOfStart(seq)
-}
-
-// sessionNow is the recording session now (Session), "" without it.
-func (s *Supervisor) sessionNow() string {
-	if s.cfg.Session == nil {
-		return ""
-	}
-	return s.cfg.Session()
-}
-
-// SessionStarted is the session manager's word that the session start with
-// sequence seq settled. If it is the start the exchange under way waits for
-// (seq is its openSeq plus one), the exchange takes that session at once, by
-// the rule every binding follows (sessionLocked), and writes the timing lines
-// it held: the acceptance driver acts on first_audio as it comes. Any other
-// start's word, as a later session's arriving first, binds nothing.
-func (s *Supervisor) SessionStarted(_ string, seq uint64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if ex := s.ex; ex != nil && seq == ex.openSeq+1 {
-		s.sessionLocked(ex)
-	}
-}
-
-// SessionEnded drops the held answers of a session that ended, and the recent
-// transcript: the Concierge keeps the answers for its page and never
-// announces them in a later meeting.
-func (s *Supervisor) SessionEnded(sessionID string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.dropPendingLocked(func(id string) bool { return id == sessionID })
-	s.recent = nil // the next meeting gets none of this one's words
-	if ex := s.ex; ex != nil && ex.answer != nil && ex.answer.SessionID == sessionID {
-		ex.answer = nil // not put back: its meeting ended
-		s.endLocked(ex, true, "its session ended")
-	}
-}
-
-// SessionsDeleted forgets deleted sessions: their held answers and the recent
-// transcript, and ends an exchange speaking for one of them.
-func (s *Supervisor) SessionsDeleted(sessionIDs []string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.dropPendingLocked(func(id string) bool { return slices.Contains(sessionIDs, id) })
-	s.recent = nil
-	if ex := s.ex; ex != nil && slices.Contains(sessionIDs, ex.x.SessionID) {
-		s.endLocked(ex, true, "its session was deleted")
-	}
-}
-
-// SegmentsDeleted forgets the recent transcript, which may hold the deleted
-// words, after a segment delete or cut in sessionID.
-func (s *Supervisor) SegmentsDeleted(string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.recent = nil
-}
-
-// dropPendingLocked drops the held answers and raised hands of the meetings
-// that of names; a hand's agent is told it was withdrawn.
-func (s *Supervisor) dropPendingLocked(of func(sessionID string) bool) {
-	s.pending = slices.DeleteFunc(s.pending, func(p *pendingAnswer) bool {
-		if !of(p.SessionID) {
-			return false
-		}
-		s.handDoneLocked(p, HandWithdrawn)
-		return true
+// Started plays the start sound: capture moved into recording. It plays with
+// the voice off too.
+func (l *Loop) Started() {
+	l.mu.Lock()
+	defer l.unlock()
+	l.playLocked(StartChime(), func(at monoclock.Stamp) {
+		l.mu.Lock()
+		defer l.unlock()
+		l.timingLocked("start_sound", l.sessionNow(), at)
 	})
-	s.showWaitingLocked()
 }
 
-// waitingLocked reports whether something waits for a person: a held answer
-// or a raised hand waits for "Wispr, go ahead", or a held answer to speak by
-// itself. Nothing waits once the Supervisor closed.
-func (s *Supervisor) waitingLocked() bool {
-	return !s.closed && len(s.pending) > 0
+// RedCheckFailed plays the error sound: the light did not read back red.
+func (l *Loop) RedCheckFailed() {
+	l.mu.Lock()
+	defer l.unlock()
+	l.playLocked(ErrorChime(), func(at monoclock.Stamp) {
+		l.mu.Lock()
+		defer l.unlock()
+		l.timingLocked("error_sound", l.sessionNow(), at)
+	})
 }
 
-// showWaitingLocked tells the waiting light On or Off when waitingLocked
-// changed, and cuts a notification sound none of whose answers or hands is
-// left (endOrphanSoundsLocked). Every change of what waits calls it.
-func (s *Supervisor) showWaitingLocked() {
-	s.endOrphanSoundsLocked()
-	waiting := s.waitingLocked()
-	if waiting == s.lit {
+// exErrorLocked plays the error sound for ex, once.
+func (l *Loop) exErrorLocked(ex *loopExchange) {
+	if ex.erred {
 		return
 	}
-	s.lit = waiting
-	switch light := s.cfg.WaitingLight; {
-	case light == nil:
-	case waiting:
-		light.On()
-	default:
-		light.Off()
-	}
-}
-
-// endOrphanSoundsLocked cuts the chime input once the notification sound
-// under way, being made or still playing from the speaker, has no owner
-// left: its answers were dropped, its hands came down, or their memberships
-// ended. Its owners alone own it, so it does not begin, or plays no further,
-// after the last of them is gone. Its producer reads its hands' memberships
-// at each frame itself (soundContext); this cuts what it already queued.
-func (s *Supervisor) endOrphanSoundsLocked() {
-	if s.chimeCancel != nil && !s.ownedLocked(s.chimeOwners) {
-		s.cutChimeLocked(true)
-	}
-}
-
-// ownedLocked reports whether any of owners still waits: a held answer, or a
-// raised hand whose membership is live.
-func (s *Supervisor) ownedLocked(owners []*pendingAnswer) bool {
-	return slices.ContainsFunc(owners, func(p *pendingAnswer) bool {
-		return slices.Contains(s.pending, p) && (p.hand == nil || p.hand.Context == nil || p.hand.Context.Err() == nil)
+	ex.erred = true
+	l.playLocked(ErrorChime(), func(at monoclock.Stamp) {
+		l.mu.Lock()
+		defer l.unlock()
+		l.exTimingLocked(ex, "error_sound", at)
 	})
 }
 
-// cutChimeLocked cuts the chime input: the notification sound under way,
-// being made or still playing from the speaker, with whatever else plays
-// there. With rearm, each of its owners still waiting sounds again at the
-// next gap: a notification counts as given only once it played out.
-func (s *Supervisor) cutChimeLocked(rearm bool) {
-	if s.chimeCancel != nil {
-		s.chimeCancel() // even one whose playback has not begun
-		for _, p := range s.chimeOwners {
-			if rearm && slices.Contains(s.pending, p) {
-				p.chimed = false
+// playLocked plays pcm on the chime input, in 20 ms frames, calling first
+// with the time of its first frame; a consent event cuts it.
+func (l *Loop) playLocked(pcm []byte, first func(at monoclock.Stamp)) {
+	l.playWhenLocked(pcm, first, nil, "")
+}
+
+// playWhenLocked plays pcm as playLocked does, while allowed (nil: always)
+// says so before each frame, and returns the sound, which sessionID's end
+// cuts; nil when it does not play.
+func (l *Loop) playWhenLocked(pcm []byte, first func(at monoclock.Stamp), allowed func() bool, sessionID string) *loopSound {
+	out := l.cfg.Output
+	if out == nil || l.closed {
+		return nil
+	}
+	ctx, cancel := context.WithCancel(l.ctx)
+	s := &loopSound{cancel: cancel, sessionID: sessionID}
+	l.sounds[s] = struct{}{}
+	l.gs.spawn(func() {
+		defer cancel()
+		pb := out.Begin(audio.InputChime, new(byte))
+		const frame = 960 // 20 ms at 24 kHz mono PCM16
+		for off := 0; off < len(pcm); off += frame {
+			if allowed != nil && !allowed() {
+				break
+			}
+			if pb.Write(ctx, pcm[off:min(off+frame, len(pcm))], ChimeFormat) != nil {
+				break
+			}
+			if off == 0 {
+				first(monoclock.Now())
 			}
 		}
-		s.chimeCancel, s.chimeCtx, s.chimeOwners, s.chimeDraining = nil, nil, nil, false
-	}
-	s.cancelChimeLocked()
+		_ = pb.Drain(ctx)
+		l.mu.Lock()
+		delete(l.sounds, s)
+		l.mu.Unlock()
+	})
+	return s
 }
 
-// cancelChimeLocked cancels the chime input, every playback begun on it, and
-// every error sound scheduled for it, begun or not (errorSounds).
-func (s *Supervisor) cancelChimeLocked() {
-	for c := range s.errorSounds {
-		c.cancel()
+// cutAnswerSoundsLocked cuts every answer sound playing, with the audio of
+// it still queued for the speaker.
+func (l *Loop) cutAnswerSoundsLocked() {
+	cut := false
+	for s := range l.sounds {
+		if s.answer {
+			s.cancel()
+			delete(l.sounds, s)
+			cut = true
+		}
 	}
-	clear(s.errorSounds)
-	s.cfg.Speaker.Cancel(audio.InputChime)
+	if cut && l.cfg.Output != nil {
+		l.cfg.Output.Cancel(audio.InputChime)
+	}
 }
 
-// dropEndedLocked drops the held answers of every session but the one
-// recording now: their meeting ended, so they are never spoken, and they stay
-// on their session's page. SessionEnded drops them too; this closes the window
-// in which an answer is handed over just as its session ends.
-func (s *Supervisor) dropEndedLocked() {
-	if len(s.pending) == 0 {
+// --- the transcript ---
+
+// OnTranscript reads one Deepgram result. A wake opens an exchange; any room
+// result while one is open is its heard text and keeps its input open.
+func (l *Loop) OnTranscript(t *Transcript) {
+	// A Finalize reply, or a result that arrived while the gate was closed,
+	// is about audio from before a stop.
+	if t.FromFinalize || !t.GateOpen || strings.TrimSpace(t.Text) == "" {
 		return
 	}
-	current := s.cfg.Session()
-	s.dropPendingLocked(func(id string) bool { return id != current })
-}
-
-// WithFloor waits until no exchange holds the floor, then runs start, which
-// begins other speech (POST /api/tts/speak) on the voice input, while no
-// exchange can take the floor: an exchange that takes it afterwards cuts that
-// speech, and none can take it in between. start runs under the Supervisor's
-// lock, so it must only begin the playback.
-func (s *Supervisor) WithFloor(ctx context.Context, start func()) error {
-	for {
-		s.mu.Lock()
-		if s.ex == nil {
-			start()
-			s.mu.Unlock()
-			return nil
-		}
-		free := s.floor
-		s.mu.Unlock()
-		select {
-		case <-free:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-}
-
-// OnUtteranceEnd takes Deepgram's UtteranceEnd as the end of the asker's
-// turn, as SpeechFinal is: for a voice that drives its own turn, the room's
-// next words begin the next turn (uttered). lastWordEnd is when the last
-// word of the utterance it ends was captured to have ended (its
-// last_word_end), zero when that cannot be timed. at is when it reached the
-// unit, on both clocks.
-func (s *Supervisor) OnUtteranceEnd(closings int, gateOpen bool, lastWordEnd time.Time, at monoclock.Stamp) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed || !gateOpen || closings < s.closings || s.offLocked() {
+	l.mu.Lock()
+	if l.closed || t.Closings < l.closings || l.offLocked() {
+		l.unlock()
 		return
 	}
-	if ex := s.ex; ex != nil && !ex.answering && s.turnOf(ex) != "" {
-		// It ends only the utterance whose last word ended at lastWordEnd:
-		// a turn a word of which began later goes on, and one that cannot
-		// be placed may be an earlier utterance's (Main, after Sol's fourth
-		// review of #191). A late one cut "okay, ABC-12 can wait" in two
-		// after Wispr asked the room a question, and "can wait" was read as
-		// a question.
-		if !ex.endsTurn(lastWordEnd) {
-			return
-		}
-		if ex.drives {
-			ex.uttered = true
-			return
-		}
-		s.handTurnLocked(ex, turnSignal{kind: signalUtteranceEnd, at: at})
-	}
-}
-
-// endsTurn reports whether an endpoint of an utterance whose last word ended
-// at end, by capture, ends ex's turn now heard: no word of the turn began
-// after it (heardTo). An endpoint that cannot be placed (zero) ends none.
-func (ex *exchange) endsTurn(end time.Time) bool {
-	return !end.IsZero() && !ex.heardTo.After(end)
-}
-
-// sameResult is how far apart, by capture, two results' first words may
-// start and still be taken for one result of Deepgram's, when a result
-// carries no start of its own (Transcript.From): an interim and the final
-// that replaces it share the result's start, but their first words can move
-// (Sol's twenty-eighth review of #191), so first words stand in for it only
-// where nothing else does.
-const sameResult = time.Millisecond
-
-// startKind says what a result's start (Transcript.startOf) is.
-type startKind uint8
-
-const (
-	startNone    startKind = iota // untimed
-	startExact                    // the result's own start, timed exactly
-	startClamped                  // the result's own start, older than the capture clock's history: the latest it can be
-	startWord                     // no result start: its first word's
-)
-
-// startOf is when t's result began, by capture: its own start (From), or
-// else its first word's capture time, and which it is.
-func (t *Transcript) startOf() (time.Time, startKind) {
-	switch {
-	case !t.From.IsZero() && t.FromExact:
-		return t.From, startExact
-	case !t.From.IsZero():
-		return t.From, startClamped
-	case len(t.Words) > 0 && !t.Words[0].At.IsZero():
-		return t.Words[0].At, startWord
-	}
-	return time.Time{}, startNone
-}
-
-// supersedes reports whether t, a final, replaces the words now pending in
-// ex's turn: the pending interim, when t is the same result, even if it is
-// shorter, as a correction that drops words is ("Wispr, send these notes"
-// finalized as "Whisper. No. Wait,"); else, as endpoints are placed, when no
-// word of the turn began after t ended (endsTurn). Results are the same when
-// their starts are equal and both exact, or, with no result start, when
-// their first words start within sameResult. A start the capture clock had
-// to clamp (FromExact false) names no result: every point older than its
-// history has the same one (Sol's twenty-ninth review of #191), so such a
-// final is placed by endsTurn alone. A final that ended before the pending
-// words began is older, sent late, and replaces nothing. Untimed results,
-// whose words carry no capture time, are placed by arrival, as before (Sol's
-// twenty-seventh and twenty-eighth reviews).
-func (ex *exchange) supersedes(t *Transcript) bool {
-	if ex.interim != "" {
-		switch from, kind := t.startOf(); {
-		case kind == startExact && ex.interimKind == startExact && from.Equal(ex.interimFrom):
-			return true
-		case kind == startWord && ex.interimKind == startWord && from.Sub(ex.interimFrom).Abs() <= sameResult:
-			return true
-		}
-	}
-	return ex.endsTurn(t.endsAt())
-}
-
-// olderThanInterim reports whether t ended at or before the pending interim
-// began, by capture: a call that Deepgram sent after the interim of words said
-// later ("Wispr, check the budget", then "Can you send these notes?"). An
-// untimed interim is placed by nothing, so no call is older than it.
-func (ex *exchange) olderThanInterim(t *Transcript) bool {
-	return ex.interim != "" && !ex.interimFrom.IsZero() && !t.endsAt().After(ex.interimFrom)
-}
-
-// calledBefore reports whether t's call was said before the call ex now
-// answers, by capture: another, older call, not this call's own result.
-func (ex *exchange) calledBefore(t *Transcript, m transcript.Match) bool {
-	said := wakeSaidAt(t, m)
-	return !said.IsZero() && !ex.wakeSaid.IsZero() && said.Before(ex.wakeSaid)
-}
-
-// OwnTranscript recognises this engine's echo without processing the result
-// as room speech or a wake. Another engine calls it before taking its own lock.
-func (s *Supervisor) OwnTranscript(t *Transcript) bool {
-	s.cfg.Speaker.FlushSpeech()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.ownLocked(t.Words, t.saidBy())
-}
-
-// OnTranscript reads one Deepgram result: the wake phrase, the asker's turn,
-// commands, and barge-in. It first takes in the speaker's queued speech
-// events: the result is read against every speech the speaker has had.
-func (s *Supervisor) OnTranscript(t *Transcript) {
-	s.cfg.Speaker.FlushSpeech()
-	s.mu.Lock()
-	s.onTranscriptLocked(t)
-	heard, segments := s.heard, s.segments
-	s.heard, s.segments = nil, nil
-	s.mu.Unlock()
-	// The Concierge's Heard takes its own lock: never under the Supervisor's,
-	// so a stop never waits on it. One reader calls OnTranscript, so the calls
-	// keep their order.
-	for i := range heard {
-		s.cfg.Concierge.Heard(heard[i].ctx, &heard[i].x, heard[i].words)
-	}
-	for i := range segments {
-		s.cfg.Segment(&segments[i])
-	}
-}
-
-func (s *Supervisor) onTranscriptLocked(t *Transcript) {
-	// A Finalize reply, a result that arrived while the gate was closed, or one
-	// from before the latest closing is about audio from before a stop.
-	if s.closed || t.FromFinalize || !t.GateOpen || t.Closings < s.closings || strings.TrimSpace(t.Text) == "" {
-		return
-	}
-	// With the voice off, nothing reads the transcript for it (R13), and the
-	// first result heard with it off stops what still runs.
-	if s.offLocked() {
-		return
-	}
-	now := time.Now()
-	s.lastHeard = now
-	own := s.ownLocked(t.Words, t.saidBy())
-	if s.cfg.RememberTranscript != nil {
-		s.cfg.RememberTranscript(t, own)
+	now := l.now()
+	own := l.ownLocked(t.Words, t.saidBy())
+	if t.IsFinal && !own {
+		l.keepRecentLocked(t, now)
 	}
 	if !own {
-		s.lastRoomWord = now
-	}
-	if t.IsFinal && !own {
-		s.keepRecentLocked(t, now)
-		s.segmentLocked(t)
-	}
-
-	if m, ok := s.wake.Find(t.Text); ok {
-		cmd := transcript.CommandOf(m.Rest)
-		if cmd == transcript.Stop {
-			// Always, even over Wispr's own words.
-			s.stopLocked("Wispr, stop")
-			return
-		}
-		if own {
-			return
-		}
-		ex := s.ex
-		if cmd == transcript.GoAhead && (ex == nil || ex.answer == nil) && !s.invitableLocked() {
-			// Nothing to invite (dispatch://INFRA-6916). Words that ask for
-			// more ("Wispr, go ahead and summarize ABC-12?") are a call like
-			// any other, the Concierge's on voice A, as the same words split
-			// across two results are; in a driving voice's exchange every
-			// go-ahead is the vendor's to hear. An interim that asks nothing
-			// yet does nothing: its final decides, so it reads nothing ahead
-			// and hands no turn (Sol's review of #217). A final bare
-			// go-ahead on voice A stays the command, which ends the call as
-			// before.
-			var projects []string
-			if s.cfg.ProjectKeys != nil {
-				projects = s.cfg.ProjectKeys()
+		m, wake := l.wakeOf(t)
+		switch ex := l.ex; {
+		case ex != nil:
+			l.bindLocked(ex)
+			// The exchange's own wake result (the final of the interim that
+			// opened it) is heard from its wake word on, and with nothing after
+			// the wake it is no word after the wake: the 4 s rule still holds.
+			// Any other result is the room's, words before a wake in it too.
+			ownWake := wake && ex.isOwnWake(t, m)
+			text := t.Text
+			if ownWake && len(ex.finals) == 0 {
+				text = fromWake(t, m)
 			}
-			switch {
-			case ex != nil && ex.drives, transcript.GoAheadAsks(m.Rest, projects):
-				cmd = transcript.Ask
-			case !t.IsFinal:
-				if ex != nil && !ex.answering && ex.sameCall(t, m) && !ex.stale(t) {
-					// It replaces what this call's earlier interim said ("Wispr,
-					// go", or a request it took back) with nothing yet, so no
-					// timer hands those words over (Sol's second review of
-					// #217). A late result of the call already answered owns
-					// no turn now, and leaves the follow-up's alone (its third).
-					s.turnLocked(ex, t, "")
-				}
+			ex.hear(t, text)
+			if !ownWake || strings.TrimSpace(m.Rest) != "" {
+				ex.wordAfterWake = true
+			}
+			ex.lastRoom = now
+			l.armQuietLocked(ex)
+		case wake:
+			l.wakeLocked(t, m, now)
+		}
+	}
+	l.unlock()
+}
+
+// OnUtteranceEnd is Deepgram's UtteranceEnd. The voice hears the room's turn
+// itself, so the loop reads none.
+func (*Loop) OnUtteranceEnd(int, bool, time.Time, monoclock.Stamp) {}
+
+func (l *Loop) wakeOf(t *Transcript) (transcript.Match, bool) {
+	if l.cfg.Detector == nil {
+		return transcript.Match{}, false
+	}
+	return l.cfg.Detector.Find(t.Text)
+}
+
+// isOwnWake reports whether the wake m in t is the one that opened ex, as the
+// final of its interim is: its wake word was captured when ex's was, within
+// finalMoves, or, untimed, starts where ex's did on the socket. A result with
+// no words cannot be placed, and is not.
+func (ex *loopExchange) isOwnWake(t *Transcript, m transcript.Match) bool {
+	if len(t.Words) == 0 || !ex.wakeWords {
+		return false
+	}
+	if said := wakeSaidAt(t, m); !said.IsZero() && !ex.wakeSaid.IsZero() {
+		return said.Sub(ex.wakeSaid).Abs() <= finalMovesDuration
+	}
+	return sameStart(ex.wakeStart, wakeStart(t, m))
+}
+
+// fromWake is t's text from the wake phrase m on.
+func fromWake(t *Transcript, m transcript.Match) string {
+	tokens := strings.Fields(t.Text)
+	i := len(tokens) - len(strings.Fields(m.Rest)) - len(strings.Fields(m.Phrase))
+	if i < 0 || i >= len(tokens) {
+		i = 0
+	}
+	return strings.Join(tokens[i:], " ")
+}
+
+// replayOf is how much of the tap's ring a wake's voice hears: from the wake
+// word's capture to now, as its words were said before their result came.
+func replayOf(t *Transcript, m transcript.Match, now time.Time) time.Duration {
+	lag := wakeLag(t, m) + now.Sub(t.At)
+	if at := wakeSaidAt(t, m); !at.IsZero() {
+		lag = now.Sub(at)
+	}
+	return min(max(lag, 0), tapRing)
+}
+
+// wakeLocked opens an exchange on the wake m in t: the wake sound plays, and
+// the voice's session opens, or its kept one unmutes.
+func (l *Loop) wakeLocked(t *Transcript, m transcript.Match, now time.Time) {
+	// The wake sound plays within 300 ms of the wake (R4): an answer sound
+	// still playing gives way, also when no exchange opens.
+	l.cutAnswerSoundsLocked()
+	v, err := l.cfg.Voice()
+	if err == nil && v == nil {
+		err = errors.New("no voice")
+	}
+	if err != nil {
+		l.logf("voice: no voice for a wake: %v", err)
+		l.playLocked(ErrorChime(), func(at monoclock.Stamp) {
+			l.mu.Lock()
+			defer l.unlock()
+			l.timingLocked("error_sound", l.sessionNow(), at)
+		})
+		return
+	}
+	sessionID, starts := l.sessionMark()
+	ex := &loopExchange{openSeq: starts, openedAt: now, lastRoom: now, notified: map[string]bool{}}
+	l.ex = ex
+	l.floor = make(chan struct{})
+	if out := l.cfg.Output; out != nil {
+		out.Cancel(audio.InputVoice) // other speech on the voice input gives way
+	}
+	if sessionID != "" {
+		l.settleLocked(ex, sessionID)
+	}
+	l.exTimingLocked(ex, "wake_heard", monoclock.Stamp{Wall: t.At, Mono: t.Mono})
+	// The wake goes to /ws now, naming ex's session, or none before it has
+	// one: an exchange that starts its recording session gets it only at the
+	// question's first final transcript, a second or more after the wake.
+	l.notifyLocked(EventWakeHeard, ex.sessionID)
+	l.playLocked(WakeChime(), func(at monoclock.Stamp) {
+		l.mu.Lock()
+		defer l.unlock()
+		l.exTimingLocked(ex, "wake_chime_queued", at)
+	})
+	ex.wakeSaid, ex.wakeStart, ex.wakeWords = wakeSaidAt(t, m), wakeStart(t, m), len(t.Words) > 0
+	ex.heardFrom = ex.wakeSaid
+	if ex.heardFrom.IsZero() {
+		ex.heardFrom = t.From
+	}
+	if ex.heardFrom.IsZero() {
+		ex.heardFrom = t.At
+	}
+	ex.hear(t, fromWake(t, m))
+	ex.wordAfterWake = strings.TrimSpace(m.Rest) != ""
+
+	tk, unmuted := l.talkForLocked(v, ex)
+	ex.talk = tk
+	tk.exchanges = append(tk.exchanges, ex)
+	tk.inExchange = true
+	if tk.timer != nil {
+		tk.timer.Stop()
+	}
+	l.holdLocked(tk)
+	// The tap's replay starts now, from the wake word; a kept session gets it,
+	// and what follows, only once its unmute is done, as a muted session drops
+	// what it is sent, and a new session that keeps itself only once it was
+	// told its held results (talkForLocked). The tap queues it meanwhile.
+	ex.tapDrops = l.cfg.Tap.Dropped()
+	stream := l.cfg.Tap.Open(replayOf(t, m, now))
+	stopped := tk.stopped
+	l.gs.spawn(func() {
+		if unmuted != nil {
+			select {
+			case <-unmuted:
+			case <-stopped:
 				return
 			}
 		}
-		same := ex != nil && ex.answer == nil && ex.sameCall(t, m)
-		switch {
-		case cmd == transcript.GoAhead:
-			s.goAheadCommandLocked(ex, transcript.IssueKeys(m.Rest), t.At)
-		case cmd == transcript.HandsUp:
-			if !t.IsFinal {
-				return // once, on the final: it says the hands up
+		for f := range stream {
+			tk.push(f)
+		}
+	})
+	l.armQuietLocked(ex)
+}
+
+// talkForLocked is the conversation ex runs on: the kept one, unmuted, when
+// v keeps its session and it is the same voice in the same recorder session,
+// else a new one. unmuted, for the kept one, closes once its unmute is done;
+// for a new one that keeps its session, once it was told its held results:
+// the room's words reach the voice only then.
+func (l *Loop) talkForLocked(v Voice, ex *loopExchange) (tk *talk, unmuted <-chan struct{}) {
+	if tk := l.keptLocked(); tk != nil {
+		if v.KeepsSession() && tk.source == v && sameSession(tk, ex) {
+			tk.muted = false
+			// The held results first: the room's words reach the voice once
+			// its unmute is done, and "Wispr, go ahead" asks for them.
+			l.tellHeldLocked(tk)
+			done := make(chan struct{})
+			tk.ops.push(func() {
+				_ = tk.conv.Mute(false)
+				close(done)
+			})
+			l.noteLocked(ex, EventExchangeStarted)
+			return tk, done
+		}
+		l.closeTalkLocked(tk, closeHow{reason: "another voice or meeting", keep: true, pending: rowDropped})
+	}
+	// The conversations closing now save their turns for this one's seed:
+	// its open waits for them (open).
+	var saving []chan struct{}
+	for _, t := range l.talks {
+		if t.closing {
+			saving = append(saving, t.gone)
+		}
+	}
+	openCtx, openCancel := context.WithCancel(l.ctx)
+	tk = &talk{
+		source: v, keeps: v.KeepsSession(), openSeq: ex.openSeq, sessionID: ex.sessionID,
+		ops: newLoopQueue(), calls: map[string]*loopCall{}, toldHeld: map[uint64]bool{}, audible: map[uint64]bool{}, startedAt: map[uint64]time.Time{},
+		audio: make(chan audio.Frame, loopAudioQueue), gone: make(chan struct{}), stopped: make(chan struct{}),
+		eventsDone: make(chan struct{}),
+		openCtx:    openCtx, openCancel: openCancel,
+	}
+	l.talks = append(l.talks, tk)
+	start := &Start{SessionID: ex.sessionID, Audio: tk.audio, Out: l.cfg.Output}
+	if tk.keeps {
+		unmuted = l.tellHeldLocked(tk)
+	}
+	l.gs.spawn(func() { l.open(v, tk, ex, start, saving) })
+	return tk, unmuted
+}
+
+// keptLocked is the open conversation of a voice that keeps its session.
+func (l *Loop) keptLocked() *talk {
+	for _, tk := range l.talks {
+		if tk.keeps && !tk.closing {
+			return tk
+		}
+	}
+	return nil
+}
+
+// sameSession reports whether tk's recorder session is ex's.
+func sameSession(tk *talk, ex *loopExchange) bool {
+	if tk.sessionID != "" || ex.sessionID != "" {
+		return tk.sessionID == ex.sessionID
+	}
+	return tk.openSeq == ex.openSeq
+}
+
+// seedLocked is a new conversation's seed in sessionID: its saved
+// conversation and the last two minutes of the room (NewSeed).
+func (l *Loop) seedLocked(sessionID string) Seed {
+	var saved []SeedTurn
+	if sessionID != "" && sessionID == l.savedFor {
+		saved = l.saved
+	}
+	return NewSeed(saved, l.recent, l.now())
+}
+
+// NewSeed is a new conversation's seed as the loop builds it: saved, the conversation its
+// recorder session saved, and the room's finals of recent that came within recentKept before
+// now. The loop adds its recorder session's held results; ghost-wispr measure gptlive-timeline
+// -product, which has none, seeds its sessions with it too.
+func NewSeed(saved []SeedTurn, recent []TurnText, now time.Time) Seed {
+	return Seed{Turns: slices.Clone(saved), Recent: recentWithin(recent, now)}
+}
+
+// open opens tk's conversation, for ex, and starts reading it. Its seed is
+// read once the conversations in saving closed, up to loopSaveWait. A close of
+// tk meanwhile (a consent event, a delete) cancels its open context: no seed
+// is read and no session opens, or the Open under way ends.
+func (l *Loop) open(v Voice, tk *talk, ex *loopExchange, start *Start, saving []chan struct{}) {
+	deadline := time.After(loopSaveWait)
+wait:
+	for _, gone := range saving {
+		select {
+		case <-gone:
+		case <-tk.openCtx.Done():
+			break wait
+		case <-deadline:
+			l.logf("voice: a closing conversation did not save its turns within %v; the new one opens without them", loopSaveWait)
+			break wait
+		}
+	}
+	l.mu.Lock()
+	if tk.closing {
+		tk.openCancel()
+		l.talkGoneLocked(tk)
+		l.unlock()
+		return
+	}
+	start.Seed = l.seedLocked(start.SessionID)
+	l.mu.Unlock()
+	var seedErr error
+	if l.cfg.Recorder != nil && start.SessionID != "" {
+		// Earlier late-answer writes must reach the record before this seed.
+		ready := make(chan struct{})
+		l.effects.push(func() { close(ready) })
+		select {
+		case <-ready:
+			var items []storage.VoiceItem
+			items, seedErr = l.cfg.Recorder.VoiceItems(start.SessionID)
+			if seedErr == nil {
+				start.Seed.Held = storage.HeldResults(items)
 			}
-			if ex != nil && ex.answer != nil && ex.answer.line {
-				return // already said
+		case <-tk.openCtx.Done():
+			seedErr = tk.openCtx.Err()
+		}
+	}
+	if l.cfg.Tools != nil {
+		start.Functions = l.cfg.Tools.Functions()
+	}
+	var conv Conversation
+	err := seedErr
+	if err == nil {
+		conv, err = v.Open(tk.openCtx, start)
+	}
+	if err == nil && conv == nil {
+		err = errors.New("no conversation")
+	}
+	l.mu.Lock()
+	tk.functions = start.Functions
+	defer l.unlock()
+	if err != nil {
+		if !tk.closing {
+			l.logf("voice: open the voice: %v", err)
+			if !ex.ended && l.ctx.Err() == nil {
+				l.exErrorLocked(ex)
 			}
-			if ex != nil {
-				// The wake its own interim opened, or any other exchange: a
-				// new call ends it.
-				s.endLocked(ex, true, "Wispr, who has a hand up")
+			l.closeTalkLocked(tk, closeHow{reason: "the voice did not open", pending: rowDropped, now: true})
+		}
+		tk.openCancel()
+		l.talkGoneLocked(tk)
+		return
+	}
+	tk.conv = conv
+	conv.HoldAudio(tk.held || tk.closing)
+	if tk.closing {
+		// Closed while it opened, and opened all the same: it said nothing to
+		// keep. Its events are still read, so a call it sends late is refused
+		// as its close says.
+		l.gs.spawn(func() { l.read(tk, conv) })
+		l.gs.spawn(func() {
+			if err := conv.Close(); err != nil {
+				l.logf("voice: close the voice: %v", err)
 			}
-			s.handsUpLocked(s.cfg.Session(), t.At)
-		case cmd == transcript.NeverMind:
-			if !t.IsFinal {
-				return // once, on the final: it cancels a question
+			tk.openCancel()
+			l.mu.Lock()
+			defer l.unlock()
+			l.talkGoneLocked(tk)
+		})
+		return
+	}
+	if !ex.ended {
+		l.noteLocked(ex, EventExchangeStarted)
+	}
+	l.gs.spawn(tk.ops.run)
+	l.gs.spawn(func() { l.read(tk, conv) })
+	if !tk.inExchange {
+		l.checkSoonLocked(tk)
+	}
+}
+
+// --- what the voice says and does ---
+
+// read follows tk's events until they end, as the vendor's socket does.
+func (l *Loop) read(tk *talk, conv Conversation) {
+	defer close(tk.eventsDone)
+	for e := range conv.Events() {
+		l.mu.Lock()
+		l.onTalkLocked(tk, &e)
+		l.unlock()
+	}
+	l.mu.Lock()
+	defer l.unlock()
+	l.finishDeliveryLocked(tk)
+	if !tk.closing {
+		l.logf("voice: the voice's session ended")
+		l.closeTalkLocked(tk, closeHow{reason: "its session ended", keep: true, pending: rowDropped})
+	}
+	// Every delivery write of this conversation is queued: its said and
+	// heard rows and their decisions, which finishDeliveryLocked and the
+	// close have just flushed or abandoned. delivery_settled says the queue
+	// has done them, the barrier a reader of the record waits for before it
+	// judges a closed conversation's words. It names the exchanges whose
+	// rows it covers, so that a reader cannot take another conversation's
+	// line for its own, and says whether every delivery write was stored.
+	// It does not cover tool rows (messages, writes, acts), call rows and
+	// their statuses, or agent replies: their storage failures are logged,
+	// and a call's status can still be queued after it.
+	sessionID := tk.sessionID
+	var numbers []string
+	for _, ex := range tk.exchanges {
+		if ex.bound && ex.sessionID == sessionID && ex.n > 0 {
+			numbers = append(numbers, strconv.Itoa(ex.n))
+		}
+	}
+	exchanges := strings.Join(numbers, ",")
+	l.effects.push(func() {
+		l.mu.Lock()
+		defer l.unlock()
+		l.timingLocked("delivery_settled", sessionID, monoclock.Now(), "exchanges", exchanges, "complete", tk.lostDeliveries == 0)
+	})
+}
+
+// speechStartedLocked maps a speech that started to the exchange its start
+// lies in: a later Delivered naming it as final owner moves its fragments
+// there.
+func (tk *talk) speechStartedLocked(e *TalkEvent) {
+	if owner := tk.exchangeFor(e.At); owner != nil && e.Speech != 0 {
+		if tk.speechExchange == nil {
+			tk.speechExchange = make(map[uint64]*loopExchange)
+		}
+		tk.speechExchange[e.Speech] = owner
+	}
+}
+
+func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
+	if l.closed {
+		return
+	}
+	if e.Kind == MidAnswerGap {
+		// Counted and logged whether the talk is open or closing: the
+		// words it concerns were already recorded.
+		l.midAnswerGaps.Add(1)
+		l.timingLocked("mid_answer_gap", tk.sessionID, monoclock.Now(),
+			"gap_ms", e.Gap.Milliseconds(), "speech", e.Speech, "fragment", e.Fragment)
+		return
+	}
+	if tk.closing {
+		switch e.Kind {
+		case Call:
+			l.lateCallLocked(tk, e)
+		case Cancelled:
+			l.cancelledLocked(tk, e.CallID)
+		case SpeechStarted:
+			// Only its exchange: a closing talk starts no speech or timer,
+			// but a delivery still to come may name it as final owner.
+			tk.speechStartedLocked(e)
+		case Delivered:
+			l.deliveredLocked(tk, e.Fragments, e.Outcome, e.Speech, l.now())
+		}
+		return
+	}
+	now := l.now()
+	ex := tk.current()
+	if ex != nil {
+		l.bindLocked(ex) // any event binds it (bindLocked)
+	}
+	inExchange := ex != nil && l.ex == ex
+	switch e.Kind {
+	case Said:
+		l.saidLocked(tk, e, now)
+	case Delivered:
+		l.deliveredLocked(tk, e.Fragments, e.Outcome, e.Speech, now)
+	case SpeechStarted:
+		tk.speechStartedLocked(e)
+		if owner, said := tk.saidFor(e.Speech); owner != nil && said == nil {
+			owner.said = append(owner.said, &loopSaid{speech: e.Speech, at: now, status: storage.VoiceDeliveryPending})
+		}
+		tk.speaking, tk.speechID = true, e.Speech
+		tk.startedAt[e.Speech] = now
+		if !tk.held {
+			tk.audible[e.Speech] = true
+		}
+		if inExchange {
+			l.armQuietLocked(ex)
+		}
+	case SpeechEnded:
+		tk.speaking = false
+		// The voice's speech ended when the stream took its last voiced
+		// sample (At): R5's quiet and the echo window count from there, kept
+		// within the speech's start and now. A zero At is the arrival.
+		last := now
+		if !e.At.IsZero() && e.At.Before(now) {
+			last = e.At
+			if started, ok := tk.startedAt[e.Speech]; ok && last.Before(started) {
+				last = started
 			}
-			if ex != nil && ex.answer == nil {
-				// The question it cancels leaves the room's recent words,
-				// as a take-back's does (Sol's eleventh review of #191).
-				s.neverMindTurnLocked(ex)
-				ex.endedAs = OutcomeNeverMind
-				s.endLocked(ex, true, "Wispr, never mind")
+		}
+		delete(tk.startedAt, e.Speech)
+		// Only a speech the room heard can echo back: a held one's end
+		// opens no echo window.
+		if tk.audible[e.Speech] && last.After(l.ended) {
+			l.ended = last
+		}
+		delete(tk.audible, e.Speech)
+		if inExchange {
+			if last.After(ex.voiceLast) {
+				ex.voiceLast = last
 			}
-			s.neverMindLocked(s.cfg.Session())
-		case same && !ex.answering:
-			if ex.drives {
-				// The wake is the call this exchange already took: a turn
-				// these words begin after the voice spoke does not follow it.
-				s.driverHeardLocked(ex, t, m.Rest)
-			} else if !ex.stale(t) { // else the answered call, sent late
-				s.turnLocked(ex, t, m.Rest)
-			}
-			s.bargeInLocked(ex, t, now)
-		case same:
-			// More of the utterance the exchange already answers, and maybe
-			// words said over its answer.
-			s.bargeInLocked(ex, t, now)
-		case ex != nil && !ex.answering && ex.answer == nil:
-			// "Wispr." then "Wispr, what …", or a call in the follow-up
-			// window: the same exchange. Said while a driving voice played,
-			// it is a barge-in with new words. Said before the driving voice
-			// spoke, it is the turn the voice answers, which Deepgram sent
-			// late; once a later turn has begun, or if it was said before that
-			// turn began, it is nothing. A call closes the follow-up window
-			// (R10) when it is read at once, or was said over the voice and
-			// read once it went quiet; the call the voice answers, sent late,
-			// leaves the window.
-			stale := ex.stale(t)
-			if stale && (!ex.newTurn || !ex.ofTurn(t)) {
-				s.bargeInLocked(ex, t, now)
-				break
-			}
-			older := ex.olderThanInterim(t)
-			if older && ex.calledBefore(t, m) {
-				// Another call, said before the call the exchange now hears
-				// and sent after that call's interim ("Wispr, what is the
-				// budget?" at 2 s, after "Wispr, can you send these notes?"
-				// at 10 s): it stands apart. The later call is the turn, and
-				// the older call's words are the room's history only (Sol's
-				// twenty-eighth review of #191).
-				s.bargeInLocked(ex, t, now)
-				break
-			}
-			// A call that ended at or before the pending interim began, the
-			// call of words heard first ("Wispr, send these notes to Raj."
-			// sent after its continuation "and to Lee."), resets nothing:
-			// its words join the turn as the final they are, before the
-			// interim (Sol's twenty-seventh review of #191). It is a call all
-			// the same, so the turn is by name and no follow-up's (Sol's
-			// twenty-eighth).
-			if !older {
-				if from, ok := ex.answeredUnheard(t); stale && ok {
-					ex.turnFrom = from // the voice answered this call before its result came
+			ex.voiceSpoke = true
+			l.noteLocked(ex, EventSpoken)
+			l.armQuietLocked(ex)
+		}
+	case Call:
+		l.callLocked(tk, e, now)
+	case Cancelled:
+		l.cancelledLocked(tk, e.CallID)
+	case Err:
+		l.logf("voice: the voice failed: %v", e.Err)
+		if inExchange {
+			l.exErrorLocked(ex)
+		}
+	case Closed:
+		l.logf("voice: the voice's session ended: %v", e.Err)
+		l.closeTalkLocked(tk, closeHow{reason: "its session ended", keep: true, pending: rowDropped})
+		return
+	default:
+		return
+	}
+	if !tk.inExchange {
+		l.checkSoonLocked(tk)
+	}
+}
+
+// saidFor finds the speech's original exchange, even after a new wake. Zero
+// has no owner identity and is scoped to the current exchange.
+func (tk *talk) saidFor(speech uint64) (*loopExchange, *loopSaid) {
+	if speech != 0 {
+		if ex := tk.speechExchange[speech]; ex != nil {
+			for j := len(ex.said) - 1; j >= 0; j-- {
+				if ex.said[j].speech == speech {
+					return ex, ex.said[j]
 				}
-				ex.turn, ex.interim, ex.turnFinal, ex.uttered, ex.heardTo, ex.reply = nil, "", false, false, time.Time{}, nil
 			}
-			ex.wakeStart, ex.wakeSaid = wakeStart(t, m), wakeSaidAt(t, m)
-			ex.followUpTurn, ex.turnByName = false, true // a call, with the wake phrase
-			// A call ends the misheard-name hold: it addresses Wispr by name,
-			// so its continuation ("Wispr, send these notes", "to Raj.") is
-			// its turn without the hold's question gate, and the hold's
-			// expiry, if already queued, ends nothing (Sol's twenty-fourth
-			// review of #191).
-			s.endHoldLocked(ex)
-			if !stale && !older {
-				ex.x.Turn++ // a new call; a late result keeps the turn it completes
-				s.roomChangedLocked(ex)
-			}
-			cut := false
-			if ex.drives {
-				s.touchLocked(ex)
-				if !stale || !ex.playedFrom.IsZero() && t.heardAt(wakeWord(t, m)).After(ex.playedFrom) {
-					s.disarmFollowUpLocked(ex)
-				}
-				if !stale {
-					ex.newTurn, ex.turnFrom = false, ex.turnEnd
-					if cut = s.voiceSpeaking && s.speechEx == ex && ex.talksOver(t.heardAt(wakeWord(t, m))); cut {
-						s.logf("voice: barge-in with a call")
-						s.cutDriverLocked(ex)
-					}
-				}
-			}
-			s.turnLocked(ex, t, m.Rest)
-			if !cut {
-				s.bargeInLocked(ex, t, now)
-			}
-		case ex != nil && !ex.playedFrom.IsZero() && !t.heardAt(wakeWord(t, m)).After(ex.playedFrom):
-			// A call said before the exchange's voice first played, which
-			// Deepgram sent late, is no new call over its answer: it is the
-			// call the voice answers, its final moved, or one said with it.
-			s.bargeInLocked(ex, t, now)
-		default:
-			if ex != nil {
-				s.endLocked(ex, true, "a new call")
-			}
-			s.startLocked(t, m)
+			return ex, nil
 		}
-		return
 	}
-	if own {
-		return
-	}
-	ex := s.ex
-	if ex == nil {
-		return
-	}
-	s.touchLocked(ex)
-	if t.IsFinal && ex.answer == nil && s.wake.Thanks(t.Text) {
-		s.endLocked(ex, true, "thanks")
-		return
-	}
-	if ex.answer == nil && !ex.answering && !ex.misheardHold && ex.turnByName && s.turnOf(ex) == "" &&
-		(ex.wakeSaid.IsZero() || t.saidAfter(ex.wakeSaid)) && !transcript.Quoted(t.Text) &&
-		transcript.CommandOf(t.Text) == transcript.GoAhead && s.invitableLocked() {
-		// "Whisper." and then "Go ahead." in a result of its own, while an
-		// answer or a hand waits: the call has said nothing yet, so these
-		// words are its command, as if one result held both
-		// (dispatch://INFRA-6916). With nothing waiting they are the call's
-		// request ("Go ahead and summarize ABC-12?"); after a name the final
-		// took back (the misheard-name hold), in a quotation ("“Go ahead.”
-		// is what she said."), or said before the name (a late result of
-		// earlier speech) they are no call at all (Sol's second and third
-		// reviews of #216). A wake with no capture time checks none.
-		s.goAheadCommandLocked(ex, transcript.IssueKeys(t.Text), t.At)
-		return
-	}
-	if ex.answer == nil && !ex.answering && !ex.drives && s.nameAt(t.Words, ex.wakeStart) {
-		// The result still hears the name where the interim wake heard it, but
-		// not as a call ("Whisper networks are a problem.", "Whisper. No. Oh,
-		// yeah,"): not the asker's turn, so nothing of it is read for or
-		// handed over. A final that dropped the name keeps the call:
-		// Deepgram's live finals sometimes do. On the final, the chime has
-		// played, and a person who says the name, hesitates and then asks
-		// asks in the next finals, maybe as another of Deepgram's speaker
-		// numbers (the office, 2026-11-27, dispatch://INFRA-4592): the
-		// exchange waits TurnWait for them, the wait it gives any asker after
-		// a wake for a first word, and ends as misheard only if none asks.
-		if !t.IsFinal || !ex.supersedes(t) {
-			// An interim, or a final older than the words now pending: a
-			// late final of an earlier utterance ("Whisper networks are a
-			// problem." after the call "Wispr." and the interim "Can you
-			// send these notes?") replaces none of them, so it withdraws
-			// nothing and holds nothing (Sol's twenty-sixth review of #191).
-			// A final that starts where the pending interim started replaces
-			// it, even when it is shorter (supersedes; Sol's twenty-seventh).
-			return
-		}
-		if ex.interim != "" {
-			// The final replaces the interim it was heard from ("Wispr,
-			// send these notes" became "Whisper networks are a problem."):
-			// those words were never said, so they are no turn's, and no
-			// endpoint or timer may hand them over (Sol's twenty-fifth
-			// review of #191).
-			ex.interim = ""
-			if ex.handedTurn != ex.x.Turn+1 {
-				ex.x.AskerTurn, ex.x.Finals = s.turnOf(ex), finalsOf(ex)
+	for i := len(tk.exchanges) - 1; i >= 0; i-- {
+		ex := tk.exchanges[i]
+		for j := len(ex.said) - 1; j >= 0; j-- {
+			if ex.said[j].speech == speech {
+				return ex, ex.said[j]
 			}
-			s.roomChangedLocked(ex)
 		}
-		if !ex.misheardHold {
-			ex.misheardHold = true
-			ex.holdGen++
-			if ex.timer != nil {
-				ex.timer.Stop()
-			}
-			gen := ex.holdGen
-			ex.timer = time.AfterFunc(s.cfg.TurnWait, weakly(ex, func(ex *exchange) { s.holdExpired(ex, gen) }))
-		}
-		return
-	}
-	if ex.drives && ex.answer == nil {
-		s.driverHeardLocked(ex, t, t.Text)
-	}
-	if !ex.answering && !ex.drives {
-		if ex.misheardHold {
-			// After a misheard wake, only a final that asks addresses Wispr;
-			// talk that asks nothing, and every interim, is not the asker's.
-			if !t.IsFinal || !s.asks(t.Text) {
-				return
-			}
-			s.endHoldLocked(ex)
-		}
-		if !ex.stale(t) { // else a late result of a turn answered already
-			s.turnLocked(ex, t, t.Text)
-		}
-		return
-	}
-	s.bargeInLocked(ex, t, now)
-}
-
-// driverHeardLocked takes words, of t, into the turn of ex, whose voice
-// drives its own turn. A person spoke: the follow-up window holds for the
-// vendor's answer, and after the voice spoke, the words are the asker's next
-// turn, a follow-up when the window was open (R10). A result whose words were
-// all said before the voice spoke after the turn it answers (stale) is that
-// turn's, which Deepgram sent late, if a word of it was said after that turn
-// began (ofTurn): it completes that turn, begins no new one, and the window
-// stays. When the voice answered a turn before any result of it came, in one
-// speech or several, that turn's late result begins it (answeredUnheard), as
-// main begins a new turn, and the turn heard before is dropped. Once a later
-// turn has begun, or if it is an earlier turn's, it is nothing. A turn begun
-// here, after the voice spoke, does not follow the wake phrase (turnByName):
-// a wake in its result is the call the exchange already took, and a new call
-// begins its turn where the wake is read.
-func (s *Supervisor) driverHeardLocked(ex *exchange, t *Transcript, words string) {
-	if !ex.stale(t) {
-		if ex.newTurn || ex.uttered {
-			if ex.newTurn {
-				ex.reply = nil // the voice spoke: a new reply begins
-			}
-			ex.newTurn, ex.turnFrom = false, ex.turnEnd
-			ex.turn, ex.interim, ex.turnFinal, ex.uttered, ex.heardTo = nil, "", false, false, time.Time{}
-			s.voiceAskExpiredLocked(ex)
-			ex.turnInWindow = ex.followUpTimer != nil
-			ex.followUpTurn, ex.turnByName = ex.turnInWindow && !ex.askedBack, false
-			ex.x.Turn++
-			s.roomChangedLocked(ex) // the request's current turn moved (Exchange.Claim)
-		}
-		s.disarmFollowUpLocked(ex)
-		s.turnLocked(ex, t, words)
-		return
-	}
-	if !ex.newTurn {
-		return
-	}
-	if from, ok := ex.answeredUnheard(t); ok {
-		// The voice's speeches since answer it: the room's next words are
-		// still a new turn.
-		ex.turnFrom = from
-		ex.turn, ex.interim, ex.turnFinal, ex.uttered, ex.heardTo, ex.reply = nil, "", false, false, time.Time{}, nil
-		s.voiceAskExpiredLocked(ex)
-		ex.turnInWindow = ex.followUpTimer != nil
-		ex.followUpTurn, ex.turnByName = ex.turnInWindow && !ex.askedBack, false
-		ex.x.Turn++
-		s.roomChangedLocked(ex)
-		s.turnLocked(ex, t, words)
-	} else if ex.ofTurn(t) {
-		s.turnLocked(ex, t, words)
-	}
-}
-
-// bargeInLocked stops ex's voice when t's words talk over its speech
-// (bargesIn), with the last such word of the final before t: a voice that
-// drives its own turn stays open to hear the interruption; any other voice's
-// exchange ends. It keeps that last word also while the voice is silent, as
-// in a pause between two of its speeches: a word said while it played pairs
-// with the next one said over it, whenever its result came. It stops the
-// voice only while its speech plays: a talk-over recognized once the voice
-// has gone quiet stops nothing.
-func (s *Supervisor) bargeInLocked(ex *exchange, t *Transcript, now time.Time) {
-	cut, last := bargesIn(t, s.ownSetLocked(t.saidBy()), ex, ex.overLast)
-	if t.IsFinal && last != nil {
-		ex.overLast = last
-	}
-	if !cut || !s.voiceSpeaking || s.speechEx != ex {
-		return // or other speech plays, or the voice that was talked over is quiet
-	}
-	s.logf("voice: barge-in")
-	if !ex.drives {
-		s.endLocked(ex, true, "barge-in")
-		return
-	}
-	s.cutDriverLocked(ex)
-}
-
-// stale reports whether t is a late result of a turn ex's voice answered,
-// which Deepgram sent late: for a voice that drives its turn, every word of
-// it was said before the voice spoke after that turn began (turnEnd); for
-// another voice, in the follow-up window after its answer, every word was
-// said before the voice first spoke after the turn was handed over
-// (answerFrom).
-func (ex *exchange) stale(t *Transcript) bool {
-	if !ex.drives {
-		return ex.followUp && !ex.answering && !ex.answerFrom.IsZero() && !t.saidAfter(ex.answerFrom)
-	}
-	return !ex.turnEnd.IsZero() && !t.saidAfter(ex.turnEnd)
-}
-
-// ofTurn reports whether t, a stale result, is the turn ex's driving voice
-// answers: a word of it was said after that turn began (turnFrom). The
-// original question's late final, read once a follow-up has begun and the
-// voice answers it, is not.
-func (ex *exchange) ofTurn(t *Transcript) bool {
-	return t.saidAfter(ex.turnFrom)
-}
-
-// answeredUnheard reports whether t, a stale result, is of a turn ex's
-// driving voice answered before any result of it came, and when that turn
-// began: a word of t was said after a speech that began after the turn now
-// heard began (turnFrom), as when the voice answered a follow-up, in one
-// speech or several, from its own audio of the room. The turn began with
-// the latest such speech, the one the room's words came after.
-func (ex *exchange) answeredUnheard(t *Transcript) (time.Time, bool) {
-	for i := len(ex.starts) - 1; i >= 0; i-- {
-		s := ex.starts[i]
-		if !s.After(ex.turnFrom) {
+		if speech == 0 {
 			break
 		}
-		if t.saidAfter(s) {
-			return s, true
-		}
 	}
-	return time.Time{}, false
+	return tk.current(), nil
 }
 
-// neverMindLocked answers "Wispr, never mind" (R7): the Concierge cancels the
-// session's newest working question; with none, the session's newest held
-// answer by arrival is dropped, and nothing of it plays. A raised hand is no
-// answer: never mind leaves it up; only its agent, its expiry or its meeting
-// takes it down. Never minds decide one after another, each once the
-// Concierge answered it, so two in a row cancel and drop as if each waited
-// for the last. The answer a never mind drops is the newest of those held
-// when it was said that no "Wispr, go ahead" picked since: the later word
-// wins. The Concierge cancels only a question asked before it was said.
-// While a never mind waits, no answer sounds or speaks by itself (offer): an
-// answer sound already chosen, being made or still in the speaker's queue,
-// is cut when it is said, and sounds again for its answers still waiting
-// once the never mind is decided. When its Concierge call fails, the answer
-// it would have dropped waits for "Wispr, go ahead". One still queued when
-// the Supervisor closes asks nothing.
-func (s *Supervisor) neverMindLocked(sessionID string) {
-	s.commands++
-	// The questions asked by now, which orders this never mind among them
-	// whatever the wall clock does.
-	said, asked := s.commands, s.cfg.Concierge.QuestionsAsked()
-	var candidates []*pendingAnswer
-	for _, p := range s.pending {
-		if p.SessionID == sessionID && p.hand == nil {
-			candidates = append(candidates, p)
+func (l *Loop) saidLocked(tk *talk, e *TalkEvent, now time.Time) {
+	if e.Text == "" {
+		return
+	}
+	key := e.Fragment
+	if key == "" {
+		l.logf("voice: speech fragment has no key")
+		return
+	}
+	if tk.fragments == nil {
+		tk.fragments = make(map[string]*loopFragment)
+	}
+	if _, exists := tk.fragments[key]; exists {
+		l.logf("voice: duplicate speech fragment %q", key)
+		return
+	}
+	l.nextOwn++
+	l.addOwnLocked(e.Text, now, l.nextOwn)
+	f := &loopFragment{key: key, text: e.Text, at: now, ownID: l.nextOwn, speech: e.Speech}
+	tk.fragments[key] = f
+	ex, said := tk.saidFor(e.Speech)
+	if ex != nil && e.Speech != 0 {
+		if tk.speechExchange == nil {
+			tk.speechExchange = make(map[uint64]*loopExchange)
+		}
+		if tk.speechExchange[e.Speech] == nil {
+			tk.speechExchange[e.Speech] = ex
 		}
 	}
-	s.neverMinds++
-	if s.answerSoundLocked() {
-		s.cutChimeLocked(true)
+	if ex != nil && !tk.noRows && !ex.heardFrom.IsZero() && !ex.heardTo.IsZero() {
+		if said == nil || said.status != storage.VoiceDeliveryPending {
+			said = &loopSaid{speech: e.Speech, at: now, status: storage.VoiceDeliveryPending}
+			ex.said = append(ex.said, said)
+		}
+		f.ex, f.row = ex, said
+		said.fragments = append(said.fragments, f)
+		said.dirty = true
+		if ex.ended {
+			l.settleSaidLocked(ex, now)
+		}
 	}
-	before, done := s.lastNeverMind, make(chan struct{})
-	s.lastNeverMind = done
-	s.spawn(func() {
-		defer close(done)
-		if before != nil {
-			<-before
+}
+
+func (l *Loop) deliveredLocked(tk *talk, keys []string, outcome Outcome, speech uint64, now time.Time) {
+	if outcome < OutcomeConfirmed || outcome > OutcomeUnknown {
+		l.logf("voice: invalid delivery outcome %d", outcome)
+		return
+	}
+	affected := make(map[*loopSaid]*loopExchange)
+	for _, key := range keys {
+		f := tk.fragments[key]
+		if f == nil || f.outcome != 0 {
+			l.logf("voice: duplicate or unknown delivery fragment %q", key)
+			continue
 		}
-		cancelled, err := false, s.ctx.Err()
-		if err == nil {
-			ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
-			cancelled, err = s.cfg.Concierge.NeverMind(ctx, sessionID, asked)
-			cancel()
-			if err != nil {
-				s.logf("voice: cancel the newest question: %v", err)
+		f.outcome = outcome
+		if outcome == OutcomeUnknown {
+			l.own = slices.DeleteFunc(l.own, func(words ownWords) bool { return words.speech == f.ownID })
+		}
+		// A run splits in the exchange that holds it now, before the final
+		// owner can move the fragment to another.
+		if f.row != nil {
+			affected[f.row] = f.ex
+		}
+		// The final owner and the held-answer correction do not depend on a
+		// record run: a deletion can leave this conversation's fragments with
+		// none, and the voice must still learn its answer was not heard.
+		if speech != 0 {
+			f.speech = speech
+			if f.ex != nil {
+				if target := tk.speechExchange[speech]; target != nil {
+					f.ex = target
+				} else {
+					if tk.speechExchange == nil {
+						tk.speechExchange = make(map[uint64]*loopExchange)
+					}
+					tk.speechExchange[speech] = f.ex
+				}
 			}
 		}
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		s.neverMinds--
-		var held *pendingAnswer
-		for _, p := range candidates {
-			if p.takenAt < said && slices.Contains(s.pending, p) && (held == nil || p.arrived > held.arrived) {
-				held = p
+		if outcome == OutcomeHeld && !tk.toldHeld[f.speech] {
+			tk.toldHeld[f.speech] = true
+			l.contextLocked(tk, heldAnswerContext)
+		}
+	}
+	var heard []*loopExchange // exchanges where words the room heard were decided
+	for said, ex := range affected {
+		for _, changed := range l.splitDeliveryLocked(ex, said) {
+			if ex.ended || changed.ended {
+				l.settleSaidLocked(changed, now)
+			}
+			if outcome == OutcomeConfirmed && !slices.Contains(heard, changed) {
+				heard = append(heard, changed)
 			}
 		}
-		switch {
-		case held == nil || cancelled:
-		case err != nil:
-			held.needsInvite = true
-		default:
-			s.pending = slices.DeleteFunc(s.pending, func(p *pendingAnswer) bool { return p == held })
-			s.logf("voice: never mind dropped a held answer (task %s)", held.TaskID)
-			s.showWaitingLocked() // cuts an answer sound left with no answer
+	}
+	for _, ex := range heard {
+		l.heardHeldLocked(ex)
+	}
+}
+
+func (l *Loop) splitDeliveryLocked(ex *loopExchange, said *loopSaid) []*loopExchange {
+	index := slices.Index(ex.said, said)
+	if index < 0 || len(said.fragments) == 0 {
+		return nil
+	}
+	fragments := said.fragments
+	var local []*loopSaid
+	changed := []*loopExchange{ex}
+	for from := 0; from < len(fragments); {
+		first := fragments[from]
+		status, speech, target := deliveryStatus(first.outcome), first.speech, first.ex
+		to := from + 1
+		for to < len(fragments) && deliveryStatus(fragments[to].outcome) == status &&
+			fragments[to].speech == speech && fragments[to].ex == target {
+			to++
+		}
+		run := said
+		if from != 0 {
+			run = &loopSaid{at: first.at}
+		}
+		run.speech, run.status, run.dirty = speech, status, true
+		run.fragments = append([]*loopFragment(nil), fragments[from:to]...)
+		for _, f := range run.fragments {
+			f.row = run
+		}
+		if target == ex {
+			local = append(local, run)
+		} else {
+			target.said = append(target.said, run)
+			if !slices.Contains(changed, target) {
+				changed = append(changed, target)
+			}
+		}
+		from = to
+	}
+	ex.said = slices.Replace(ex.said, index, index+1, local...)
+	return changed
+}
+
+func (l *Loop) finishDeliveryLocked(tk *talk) {
+	var pending []string
+	for key, f := range tk.fragments {
+		if f.outcome == 0 {
+			pending = append(pending, key)
+		}
+	}
+	l.deliveredLocked(tk, pending, OutcomeUnknown, 0, l.now())
+	for _, ex := range tk.exchanges {
+		l.flushSaidLocked(ex)
+	}
+}
+
+// flushSaidLocked writes each run, preserving the row of its first fragment.
+func (l *Loop) flushSaidLocked(ex *loopExchange) {
+	if ex.deleted || ex.talk.noRows || ex.heardFrom.IsZero() || ex.heardTo.IsZero() {
+		l.abandonSaidLocked(ex)
+		return
+	}
+	if !ex.bound {
+		return
+	}
+	// A row keeps its run's text as the voice sent it, spaces included:
+	// GPT-Live splits words across fragments, a run can end or begin inside a
+	// word, and only the spaces tell storage.HeldResults whether the next row
+	// continues one. A run of spaces alone that has no row writes none: its
+	// spaces begin the next run of its speech, whose row is written again when
+	// its text with them is not the text it last carried, as when the spaces
+	// are decided after it. A run that has a row is written whatever its text,
+	// so a split that leaves it spaces alone still decides its row.
+	var spaces map[uint64]string // each speech's spaces not yet in a row
+	for _, said := range ex.said {
+		var joined strings.Builder
+		for _, f := range said.fragments {
+			joined.WriteString(f.text)
+		}
+		text := joined.String()
+		if said.row == nil && strings.TrimSpace(text) == "" {
+			if text != "" {
+				if spaces == nil {
+					spaces = make(map[uint64]string)
+				}
+				spaces[said.speech] += text
+			}
+			continue
+		}
+		text = spaces[said.speech] + text
+		delete(spaces, said.speech)
+		if !said.dirty && text == said.publishedText {
+			continue
+		}
+		said.dirty = false
+		status := said.status
+		held := status == storage.VoiceDeliveryHeld
+		if said.row == nil {
+			said.row = &loopRow{announceTalk: ex.talk, originSpeech: said.speech,
+				originExchange: ex.n, originFrom: ex.heardFrom, originTo: ex.heardTo}
+			from, to := ex.heardFrom, ex.heardTo
+			l.rowLocked(ex, &storage.VoiceItem{Kind: "said", At: said.at, Text: text, HeardFrom: &from, HeardTo: &to, Held: held, Status: status, Speech: said.speech}, said.row)
+		} else if rec := l.cfg.Recorder; rec != nil {
+			row, sessionID, old, tk := said.row, ex.sessionID, said.publishedStatus, ex.talk
+			exchange, from, to, speech := ex.n, ex.heardFrom, ex.heardTo, said.speech
+			fragments := said.fragments
+			l.effects.push(func() {
+				if row.id == 0 {
+					return
+				}
+				if old == storage.VoiceDeliveryPending && status != storage.VoiceDeliveryPending {
+					// A write that fails is tried once more: a row left pending
+					// reads "not confirmed heard yet" forever, and no later
+					// decision reaches it once the conversation is gone.
+					var err error
+					for range 2 {
+						l.heldMu.Lock()
+						active := held && l.sessionNow() == sessionID
+						var changed bool
+						changed, err = rec.SetVoiceDelivery(row.id, text, status, active, exchange, speech, from, to)
+						if err == nil && changed && active {
+							l.announceSaid(tk, sessionID, speech)
+						}
+						l.heldMu.Unlock()
+						if err == nil || errors.Is(err, storage.ErrVoiceItemErased) {
+							break
+						}
+						l.logf("voice: decide speech delivery: %v", err)
+					}
+					if err != nil {
+						// Erased, or still failing: unknown at the row's own
+						// exchange and span.
+						_, fallbackErr := rec.SetVoiceDelivery(row.id, text, storage.VoiceDeliveryUnknown, false,
+							row.originExchange, row.originSpeech, row.originFrom, row.originTo)
+						// A row an erasure removed at its own span is gone,
+						// not lost.
+						if fallbackErr != nil && !errors.Is(fallbackErr, storage.ErrVoiceItemErased) {
+							l.logf("voice: mark undecided delivery unknown: %v", fallbackErr)
+							l.lostDelivery(tk)
+						}
+						l.mu.Lock()
+						for _, fragment := range fragments {
+							fragment.outcome = OutcomeUnknown
+							l.own = slices.DeleteFunc(l.own, func(words ownWords) bool { return words.speech == fragment.ownID })
+						}
+						l.unlock()
+						if errors.Is(err, storage.ErrVoiceItemErased) {
+							l.SegmentsDeleted(sessionID)
+						}
+					}
+				} else {
+					// Tried once more, as an insert and a decision are. A row an
+					// erasure removed takes no update, with no error.
+					var err error
+					for range 2 {
+						if err = rec.SetVoiceItemText(row.id, text); err == nil {
+							break
+						}
+						l.logf("voice: record a said row's transcript: %v", err)
+					}
+					if err != nil {
+						l.lostDelivery(tk)
+					}
+				}
+				if notify := l.cfg.Notify; notify != nil {
+					notify(EventRecordUpdated, sessionID)
+				}
+			})
+		}
+		said.publishedStatus, said.publishedText = status, text
+	}
+}
+
+// abandonSaidLocked drops ex's runs. A run whose pending row is written, or
+// queued to be, is decided unknown at that row's own exchange and span: no
+// later decision can reach it, and a row left pending reads "not confirmed
+// heard yet" forever. The row keeps the text it was written with: words that
+// came after a deletion are not recorded. A run never written stays
+// unwritten, a deleted session's rows are gone, and an update finds no row
+// that an erasure removed.
+func (l *Loop) abandonSaidLocked(ex *loopExchange) {
+	rec := l.cfg.Recorder
+	for _, said := range ex.said {
+		for _, f := range said.fragments {
+			f.row = nil
+		}
+		if rec == nil || ex.deleted || said.row == nil || said.publishedStatus != storage.VoiceDeliveryPending {
+			continue
+		}
+		text := said.publishedText
+		row, sessionID, tk := said.row, ex.sessionID, ex.talk
+		l.effects.push(func() {
+			if row.id == 0 {
+				return
+			}
+			// Tried once more, as a decision is; a row an erasure removed is
+			// gone, not lost. A row still pending leaves the record
+			// incomplete (delivery_settled).
+			var err error
+			for range 2 {
+				if _, err = rec.SetVoiceDelivery(row.id, text, storage.VoiceDeliveryUnknown, false,
+					row.originExchange, row.originSpeech, row.originFrom, row.originTo); err == nil || errors.Is(err, storage.ErrVoiceItemErased) {
+					break
+				}
+				l.logf("voice: mark an abandoned delivery unknown: %v", err)
+			}
+			if err != nil && !errors.Is(err, storage.ErrVoiceItemErased) {
+				l.lostDelivery(tk)
+			}
+			if notify := l.cfg.Notify; notify != nil {
+				notify(EventRecordUpdated, sessionID)
+			}
+		})
+	}
+	ex.said = nil
+}
+
+func (l *Loop) announceSaid(tk *talk, sessionID string, speech uint64) {
+	if tk.announced == nil {
+		tk.announced = make(map[uint64]bool)
+	}
+	if !tk.announced[speech] {
+		tk.announced[speech] = true
+		l.announceHeld(sessionID)
+	}
+}
+
+// settleSaidLocked writes ex's late transcript once loopSaidSettle passed with
+// no fragment, so the record holds the burst's last fragment. Its timer holds
+// ex, unlike the loop's others (weakly): saidSettled writes the transcript of
+// an exchange that may have ended, its talk gone, when nothing else holds it.
+func (l *Loop) settleSaidLocked(ex *loopExchange, now time.Time) {
+	ex.saidQuiet = now.Add(loopSaidSettle)
+	if ex.saidTimer == nil {
+		ex.saidTimer = l.after(loopSaidSettle, func() { l.saidSettled(ex) })
+	}
+}
+
+// saidSettled writes ex's late transcript, or waits again for a fragment that
+// came after its timer started.
+func (l *Loop) saidSettled(ex *loopExchange) {
+	l.mu.Lock()
+	defer l.unlock()
+	ex.saidTimer = nil
+	if l.closed {
+		return // Close wrote it as each conversation closed
+	}
+	if d := ex.saidQuiet.Sub(l.now()); d > 0 {
+		ex.saidTimer = l.after(d, func() { l.saidSettled(ex) })
+		return
+	}
+	l.flushSaidLocked(ex)
+}
+
+// current is tk's latest exchange.
+func (tk *talk) current() *loopExchange {
+	if len(tk.exchanges) == 0 {
+		return nil
+	}
+	return tk.exchanges[len(tk.exchanges)-1]
+}
+
+// exchangeFor is the exchange a call handed over at at belongs to: a session
+// an exchange's one; on a kept session the exchange open at at, else the
+// latest that opened before it.
+func (tk *talk) exchangeFor(at time.Time) *loopExchange {
+	if len(tk.exchanges) == 0 {
+		return nil
+	}
+	if !tk.keeps {
+		return tk.exchanges[0]
+	}
+	if at.IsZero() {
+		return tk.current()
+	}
+	latest := tk.exchanges[0]
+	for _, ex := range tk.exchanges {
+		if ex.openedAt.After(at) {
+			break
+		}
+		if !ex.ended || !ex.endedAt.Before(at) {
+			return ex
+		}
+		latest = ex
+	}
+	return latest
+}
+
+// contextLocked tells tk's voice text, in turn with what else it is told.
+func (l *Loop) contextLocked(tk *talk, text string) {
+	tk.ops.push(func() {
+		ctx, cancel := context.WithTimeout(l.ctx, loopVoiceWait)
+		defer cancel()
+		if err := tk.conv.Context(ctx, text); err != nil {
+			l.logf("voice: tell the voice: %v", err)
 		}
 	})
 }
 
-// answerSoundLocked reports whether the sound under way, being made or still
-// playing from the speaker, is an answer sound.
-func (s *Supervisor) answerSoundLocked() bool {
-	return s.chimeCancel != nil && !s.chimeHands
+// tellHeldLocked tells tk's voice, in turn with what else it is told, the
+// held results of its recorder session (storage.HeldResultTexts) as the
+// record holds them once the writes queued before are done
+// (HeldResultsContext). A record it cannot read tells nothing. told closes
+// once it is done, told or not.
+func (l *Loop) tellHeldLocked(tk *talk) (told <-chan struct{}) {
+	rec := l.cfg.Recorder
+	done := make(chan struct{})
+	tk.ops.push(func() {
+		defer close(done)
+		l.mu.Lock()
+		sessionID := l.sessionOfTalkLocked(tk)
+		l.mu.Unlock()
+		var held []string
+		if rec != nil && sessionID != "" {
+			written := make(chan struct{})
+			l.effects.push(func() { close(written) })
+			select {
+			case <-written:
+			case <-tk.stopped:
+				return
+			}
+			items, err := rec.VoiceItems(sessionID)
+			if err != nil {
+				l.logf("voice: read the held results to tell the voice: %v", err)
+				return
+			}
+			held = storage.HeldResultTexts(items)
+		}
+		ctx, cancel := context.WithTimeout(l.ctx, loopVoiceWait)
+		defer cancel()
+		if err := tk.conv.Context(ctx, HeldResultsContext(held)); err != nil {
+			l.logf("voice: tell the voice: %v", err)
+		}
+	})
+	return done
 }
 
-// cutDriverLocked stops the speech of ex's voice, which drives its own turn,
-// at once, and keeps it open: its vendor hears the interruption and answers
-// it. Nothing said before the cut talks over its speech after it.
-func (s *Supervisor) cutDriverLocked(ex *exchange) {
-	ex.cutSpeech = true
-	ex.cutLocked(time.Now())
-	s.settleQuestionsLocked(ex, OutcomeStopped, answered) // the answers it cuts; an Answer still running goes on
-	s.cfg.Speaker.Cancel(audio.InputVoice)
-	if sess := ex.session; sess != nil {
-		s.spawn(sess.Interrupt)
-	}
-}
-
-// span is a stretch in which an exchange's voice played: from its first
-// audio to its last, which is zero while it plays.
-type span struct{ from, to time.Time }
-
-// playLocked follows e, a speech of ex's voice: a start opens a span, an end
-// closes it. A cancelled end is no new cut: every Cancel of the voice is the
-// Supervisor's own, which records its cut when it makes it (cutDriverLocked),
-// while the speaker reports the end only once its mixer takes the Cancel in,
-// which can be after a later line was called.
-func (ex *exchange) playLocked(e *audio.SpeechEvent) {
-	if e.Started {
-		if ex.playedFrom.IsZero() {
-			ex.playedFrom = e.At
-		}
-		if ex.answerPending {
-			ex.answerFrom, ex.answerPending = e.At, false
-		}
-		ex.played = append(ex.played, span{from: e.At})
+// holdLocked holds the voice's audio outside an exchange: a late answer.
+func (l *Loop) holdLocked(tk *talk) {
+	held := !tk.inExchange
+	if held == tk.held {
 		return
 	}
-	if n := len(ex.played); n > 0 && ex.played[n-1].to.IsZero() {
-		ex.played[n-1].to = e.At
+	tk.held = held
+	if !held && tk.speaking {
+		tk.audible[tk.speechID] = true // the rest of the speech plays
+	}
+	if tk.conv != nil {
+		tk.conv.HoldAudio(held)
 	}
 }
 
-// cutLocked marks at as a cut of ex's voice: its spans up to then are over.
-func (ex *exchange) cutLocked(at time.Time) {
-	if at.After(ex.cutAt) {
-		ex.cutAt = at
+// push queues f for tk's voice, or drops it when the voice reads too slowly
+// or tk is closed.
+func (tk *talk) push(f audio.Frame) {
+	tk.audioMu.Lock()
+	defer tk.audioMu.Unlock()
+	if tk.audioShut {
+		return
 	}
-	ex.played = ex.played[:0]
+	select {
+	case tk.audio <- f:
+	default:
+	}
 }
 
-// talksOver reports whether a word said at at talked over ex's voice: it
-// was said while the voice played, after its latest cut. A word said while
-// the voice was silent, as between two of its answers, talks over nothing.
-func (ex *exchange) talksOver(at time.Time) bool {
-	if !at.After(ex.cutAt) {
+// shutAudio drops the room audio tk's voice has not read and ends it.
+func (tk *talk) shutAudio() {
+	tk.audioMu.Lock()
+	defer tk.audioMu.Unlock()
+	if tk.audioShut {
+		return
+	}
+	tk.audioShut = true
+drain:
+	for {
+		select {
+		case <-tk.audio:
+		default:
+			break drain
+		}
+	}
+	close(tk.audio)
+}
+
+// --- the exchange's end ---
+
+// armQuietLocked starts the timer of the quiet that ends ex: none while its
+// voice speaks. While its voice works it checks every loopCheckEvery, so the
+// quiet starts as the work ends.
+func (l *Loop) armQuietLocked(ex *loopExchange) {
+	if ex.timer != nil {
+		ex.timer.Stop()
+		ex.timer = nil
+	}
+	if ex.ended || ex.talk != nil && ex.talk.speaking {
+		return
+	}
+	d := max(ex.deadline().Sub(l.now()), 0)
+	if ex.working {
+		d = min(d, loopCheckEvery)
+	}
+	ex.timer = l.after(d, weakly(ex, l.quietWaited))
+}
+
+// deadline is when ex ends unless someone speaks: 4 s after the wake with no
+// word and no work of its voice, else 10 s after the room's and the voice's
+// last speech and the end of its voice's work.
+func (ex *loopExchange) deadline() time.Time {
+	if ex.noWord() {
+		return ex.openedAt.Add(loopNoWordWait)
+	}
+	last := ex.lastSpeech()
+	if ex.workedAt.After(last) {
+		last = ex.workedAt
+	}
+	return last.Add(ExchangeQuietWait)
+}
+
+// noWord reports whether nothing followed ex's wake: no word of the room, no
+// speech of the voice and no work of it.
+func (ex *loopExchange) noWord() bool {
+	return !ex.wordAfterWake && !ex.voiceSpoke && ex.workedAt.IsZero()
+}
+
+// lastSpeech is the last speech in ex, the room's or the voice's.
+func (ex *loopExchange) lastSpeech() time.Time {
+	if ex.voiceLast.After(ex.lastRoom) {
+		return ex.voiceLast
+	}
+	return ex.lastRoom
+}
+
+// calling reports whether a call of ex has not settled: it runs (a write the
+// room asked for among them, which runs inside its call), waits for ex's
+// session, or its answer has not reached the voice.
+func (ex *loopExchange) calling() bool {
+	if ex.talk == nil {
 		return false
 	}
-	for _, sp := range ex.played {
-		if at.After(sp.from) && (sp.to.IsZero() || !at.After(sp.to)) {
+	for _, c := range ex.talk.calls {
+		if c.ex == ex {
 			return true
 		}
 	}
 	return false
 }
 
-// spanBefore returns the last span of ex's voice that began before at: the
-// speech a word said at at was heard in, or heard just after.
-func (ex *exchange) spanBefore(at time.Time) (span, bool) {
-	for i := len(ex.played) - 1; i >= 0; i-- {
-		if at.After(ex.played[i].from) {
-			return ex.played[i], true
-		}
-	}
-	return span{}, false
-}
-
-// startLocked opens an exchange on a wake: the wake chime, the voice, and a
-// tap of room audio from the wake word on. A notification sound gives way to
-// the wake first, and sounds again after it, whether or not the exchange then
-// starts: a wake with the light not red starts none, and one whose voice
-// cannot be built plays the error sound, which must not play over it.
-func (s *Supervisor) startLocked(t *Transcript, m transcript.Match) {
-	s.cutChimeLocked(true)
-	if !s.cfg.Red() {
-		return
-	}
-	voice, err := s.cfg.Voice()
-	if err != nil || voice == nil {
-		if err == nil {
-			err = errors.New("no voice")
-		}
-		s.logf("voice: no voice for a call: %v", err)
-		s.errorLocked(s.cfg.Session())
-		return
-	}
-	ctx := newExchangeContext(s.ctx)
-	// The session now and the count of settled starts, read together: with no
-	// session, the exchange's is the start after that count (sessionLocked).
-	sessionID, starts := s.sessionMark()
-	ex := &exchange{ctx: ctx, cancel: ctx.cancel, authority: ctx, opened: make(chan struct{}), wakeStart: wakeStart(t, m), wakeSaid: wakeSaidAt(t, m), wakeAt: t.At, openSeq: starts, notified: map[string]bool{}, times: &exchangeTimes{wakeAt: t.At}, turnByName: true}
-	s.capExchange(ex)
-	if d, ok := voice.(TurnDriver); ok && d.DrivesTurn() {
-		ex.drives = true
-	}
-	if named, ok := voice.(NamedEngine); ok {
-		ex.engine = named.Engine()
-	}
-	ex.dropsAtOpen = s.cfg.Tap.Dropped()
-	s.takeFloorLocked(ex)
-	s.lastTimes = ex.times
-	// Before its session's start settles there is none: the exchange takes
-	// the start after the count it read, and that session's meeting, once it
-	// settles (sessionLocked).
-	s.bindMeetingLocked(ex, sessionID)
-	ex.x = Exchange{
-		SessionID: sessionID,
-		WakeAt:    t.At,
-		AskerTurn: strings.TrimSpace(m.Rest),
-		Recent:    s.recentLocked(),
-		Tap:       s.tapFor(voice, wakeLag(t, m)),
-		Out:       exchangeOutput{s: s, ex: ex},
-	}
-	ex.x.Tools, ex.x.Room, ex.x.Claim, ex.x.Answered = exchangeTools{s: s, ex: ex}, s.roomOf(ex), s.claimOf(ex), s.answeredOf(ex)
-	s.exTimingLocked(ex, "wake_heard", monoclock.Stamp{Wall: t.At, Mono: t.Mono})
-	s.noteLocked(ex, EventWakeHeard, sessionID)
-	s.turnLocked(ex, t, m.Rest)
-	x := s.modelViewLocked(ex, &ex.x)
-	s.spawn(func() { s.open(ex, voice, &x, true) })
-}
-
-// bindMeetingLocked binds ex to the meeting of recording session sessionID
-// (SupervisorConfig.Meeting): ex's context is done the moment the recorder
-// ends that meeting, read at each check (exchangeContext), so Open, Say, a
-// Write waiting for room and Drain stop then, with no lock and no session-
-// ended hook. Once the meeting ended, a callback ends ex's state under s.mu;
-// it authorises nothing. An exchange with no session yet binds none: the
-// meeting of no session is ended from the start, and an exchange that opened
-// with none takes its session's meeting once that start settles
-// (sessionLocked).
-func (s *Supervisor) bindMeetingLocked(ex *exchange, sessionID string) {
-	if s.cfg.Meeting == nil || sessionID == "" || ex.authority == nil {
-		return
-	}
-	meeting := s.cfg.Meeting(sessionID)
-	ex.authority.bind(meeting)
-	// The callback stays until ex ends (endLocked), not until ex's context
-	// is done: the meeting's end makes that context done too, and a stop run
-	// then could come before the callback, so the meeting's end would not
-	// end ex.
-	ex.unbindMeeting = context.AfterFunc(meeting, func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if s.ex == ex && !ex.ended {
-			s.endLocked(ex, true, "its meeting ended")
-		}
-	})
-}
-
-// exchangeContext is an exchange's context: done when the exchange is (its
-// exchangeMax, or an end), and, once bound to its recording session's meeting
-// (bindMeetingLocked), the moment the recorder ends that meeting. Its Err
-// reads the meeting at each check, so the recorder's end stops any check at
-// that very moment, before a callback runs; Done closes once either is done.
-type exchangeContext struct {
-	context.Context // the exchange's own: its Done, Value and Deadline
-	cancel          context.CancelFunc
-	meeting         atomic.Pointer[meetingRef]
-}
-
-// meetingRef holds a bound meeting context.
-type meetingRef struct{ ctx context.Context }
-
-func newExchangeContext(parent context.Context) *exchangeContext {
-	ctx, cancel := context.WithTimeout(parent, exchangeMax)
-	return &exchangeContext{Context: ctx, cancel: cancel}
-}
-
-// bind ties the context to meeting: done once it is.
-func (c *exchangeContext) bind(meeting context.Context) {
-	c.meeting.Store(&meetingRef{ctx: meeting})
-	stop := context.AfterFunc(meeting, c.cancel)
-	context.AfterFunc(c.Context, func() { stop() })
-}
-
-func (c *exchangeContext) Err() error {
-	if err := c.Context.Err(); err != nil {
-		return err
-	}
-	if m := c.meeting.Load(); m != nil && m.ctx.Err() != nil {
-		c.cancel()
-		return context.Canceled
-	}
-	return nil
-}
-
-// open opens ex's voice and, for a wake, plays the wake chime alongside.
-func (s *Supervisor) open(ex *exchange, voice SupervisedVoice, x *Exchange, chime bool) {
-	if chime {
-		s.spawn(func() {
-			_, _ = s.playChime(ex.ctx, WakeChime(), func(at monoclock.Stamp) {
-				s.mu.Lock()
-				defer s.mu.Unlock()
-				s.exTimingLocked(ex, "wake_chime_queued", at)
-			})
-		})
-	}
-	sess, err := voice.Open(ex.ctx, x)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	defer close(ex.opened)
-	if err != nil {
-		s.logf("voice: open the voice: %v", err)
-		if ex.ctx.Err() == nil {
-			s.errorLocked(x.SessionID)
-		}
-		if p := ex.answer; p != nil && !p.line && !ex.ended {
-			// Not heard: it waits for "Wispr, go ahead" again.
-			s.waitAgainLocked(p)
-		}
-		s.endLocked(ex, false, "the voice did not open")
-		return
-	}
-	if ex.ended {
-		s.spawn(func() { _ = sess.Close() })
-		return
-	}
-	ex.session = sess
-	if ex.drives {
-		s.noteLocked(ex, EventExchangeStarted, x.SessionID)
-		s.touchLocked(ex)
-	}
-	s.spawn(func() { s.readEvents(ex, sess) })
-}
-
-// playChime plays pcm on the chime input, in 20 ms frames, and calls queued
-// with the time of its first frame. Each Write reads ctx and queues nothing
-// once it is done (audio.Playback.Write), so a sound whose owner is gone
-// (soundContext) writes no further frame. It returns the playback, and the
-// error of a Write that refused a frame.
-func (s *Supervisor) playChime(ctx context.Context, pcm []byte, queued func(at monoclock.Stamp)) (Playback, error) {
-	pb := s.cfg.Speaker.Begin(audio.InputChime, nil)
-	const frame = 960 // 20 ms at 24 kHz mono PCM16
-	for off := 0; off < len(pcm); off += frame {
-		if err := pb.Write(ctx, pcm[off:min(off+frame, len(pcm))], ChimeFormat); err != nil {
-			return pb, err
-		}
-		if off == 0 {
-			queued(monoclock.Now())
-		}
-	}
-	return pb, nil
-}
-
-// readEvents follows a session's events until they end. A voice that drives
-// its own turn and fails ends its exchange, as does any voice whose events
-// end before the Supervisor closed it.
-func (s *Supervisor) readEvents(ex *exchange, sess SupervisedSession) {
-	for e := range sess.Events() {
-		s.mu.Lock()
-		switch e.Kind {
-		case EventAgentText:
-			s.addOwnLocked(e.Text, time.Now())
-			// A question the voice asks by itself (GPT-Live's own "What is
-			// its key?") makes the room's next words a reply to the voice,
-			// as a question of Wispr's does (Main, after Sol's twenty-second
-			// review of #191): not side talk by the follow-up rule, and read
-			// by the Concierge as a reply to an offer (Exchange.VoiceAsked).
-			// The line is judged whole when the speaker reports the speech
-			// ended, once every event queued by then is read
-			// (voiceSpokeLocked), never on a fragment. A voice that does not
-			// drive its turns speaks the Concierge's lines, whose questions
-			// are its offers already.
-			if ex.drives {
-				ex.voiceLine += e.Text
-			}
-		case EventFactCheck:
-			s.logf("voice: GPT-Live spoken fact errors %d", e.Count)
-		case EventSpeechStarted:
-			if ex.spokeAt.IsZero() {
-				ex.spokeAt = time.Now()
-			}
-			s.touchLocked(ex)
-		case EventTextAudio:
-			if e.Text != "" && e.Text == ex.factText && !ex.factDone {
-				ex.factDone = true
-				s.exTimingLocked(ex, "fact_audio", monoclock.Now())
-			}
-		case EventSpeechEnded:
-			// voice_spoken comes from the speaker (driverSpeechLocked).
-			s.touchLocked(ex)
-		case EventErr:
-			s.logf("voice: %v", e.Err)
-			current := s.ex == ex && !ex.ended
-			if ex.drives && s.ex == ex {
-				// The cut first: it cancels the chime input, and the error
-				// sound begun before it would go with it.
-				ex.endedAs = OutcomeFailed
-				s.endLocked(ex, true, "the voice failed")
-			}
-			if current && ex.answer == nil {
-				s.exErrorLocked(ex, ex.x.SessionID)
-			}
-		}
-		// A speech that ended before this event was read is judged once
-		// the events queued at its end are.
-		ex.eventsRead++
-		s.judgeSpokenLocked(ex)
-		s.mu.Unlock()
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.ex == ex {
-		ex.endedAs = OutcomeFailed
-		s.endLocked(ex, true, "the voice ended by itself")
-	}
-}
-
-// touchLocked restarts the idle wait of an exchange whose voice drives its own
-// turn: something was said, by the room or the voice.
-func (s *Supervisor) touchLocked(ex *exchange) {
-	if !ex.drives || ex.ended {
-		return
-	}
-	if ex.idle != nil {
-		ex.idle.Stop()
-	}
-	ex.idleGen++
-	gen := ex.idleGen
-	ex.idle = time.AfterFunc(s.cfg.IdleWait, weakly(ex, func(ex *exchange) { s.idleWaited(ex, gen) }))
-}
-
 // weakly is a timer's function that runs f on p and holds p only weakly:
 // once nothing else holds p, it does not run. A stopped timer stays in the
 // runtime's timer heap, its function with it, until its own time comes or
 // enough timers beside it were stopped: a function that held p kept an
-// ended exchange reachable for up to IdleWait or FollowUpWait after it ended
-// (TestReviewDeviceUnavailableHistory, INFRA-1027). A timer uses weakly only
-// where f acts on p only while the Supervisor or the loop still holds p, as
-// the current exchange (s.ex, l.ex) or a talk in l.talks: f has nothing to do
+// ended exchange reachable for up to its wait after it ended.
+// A timer uses weakly only where f acts on p only while the loop still holds
+// p, as the current exchange (l.ex) or a talk in l.talks: f has nothing to do
 // once nothing else holds p.
 func weakly[T any](p *T, f func(*T)) func() {
 	w := weak.Make(p)
@@ -2115,1429 +1899,956 @@ func weakly[T any](p *T, f func(*T)) func() {
 	}
 }
 
-// idleWaited ends an exchange nobody and nothing spoke in for IdleWait, if
-// its idle wait gen is still the current one: a Stop cannot recall a
-// callback already under way when touchLocked began a new wait. It first
-// takes in the speaker's queued speech events, so a speech that began just
-// before counts though its delivery waits.
-func (s *Supervisor) idleWaited(ex *exchange, gen int) {
-	s.cfg.Speaker.FlushSpeech()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.ex != ex || ex.ended || ex.idleGen != gen {
+// quietWaited ends ex once its quiet ran out, unless its voice still works on
+// it, up to loopWorkWait after the last speech in it: a call of ex has not
+// settled, or its conversation has work pending (a delegated turn, a
+// response, a call's answer). While the voice works it checks again every
+// loopCheckEvery, and the quiet counts from the first check that finds the
+// work done. The conversation's pending work counts whole: an older
+// exchange's answer kept back for ex's end holds ex open up to loopWorkWait,
+// as no count says which pending work is whose.
+func (l *Loop) quietWaited(ex *loopExchange) {
+	l.mu.Lock()
+	var conv Conversation
+	if tk := ex.talk; tk != nil && !tk.closing {
+		conv = tk.conv
+	}
+	l.mu.Unlock()
+	pending := conv != nil && conv.Pending() > 0
+	l.mu.Lock()
+	defer l.unlock()
+	if l.closed || ex.ended || l.ex != ex || ex.talk != nil && ex.talk.speaking {
 		return
 	}
-	if s.voiceSpeaking || ex.toolCalls > 0 {
-		s.touchLocked(ex)
+	now := l.now()
+	working := ex.calling() || pending
+	if ex.working && !working {
+		ex.working, ex.workedAt = false, now // the quiet counts from the work's end
+	}
+	if !ex.working {
+		if d := ex.deadline().Sub(now); d > 0 {
+			ex.timer = l.after(d, weakly(ex, l.quietWaited))
+			return
+		}
+	}
+	if working {
+		if now.Before(ex.lastSpeech().Add(loopWorkWait)) {
+			ex.working, ex.workedAt = true, now
+			ex.timer = l.after(loopCheckEvery, weakly(ex, l.quietWaited))
+			return
+		}
+		l.endExchangeLocked(ex, "its voice worked a minute with no speech")
 		return
 	}
-	unspoken := ex.unspokenAnswer
-	if unspoken {
-		ex.endedAs = OutcomeFailed
+	reason := "quiet"
+	if ex.noWord() {
+		reason = "no word after the wake"
 	}
-	s.endLocked(ex, false, "idle")
-	if unspoken {
-		// The voice got an answer to speak and played no audio after it:
-		// the room hears that it failed (R10), not silence.
-		s.logf("voice: the voice did not speak the answer it got")
-		s.errorLocked(ex.x.SessionID)
-	}
+	l.endExchangeLocked(ex, reason)
 }
 
-// driverSpeechLocked follows the speech of ex's voice, which drives its own
-// turn, as the speaker reports it: the room's next words are a new turn, and
-// once its speech ends by itself, it was spoken (EventSpoken, once for the
-// exchange) and the follow-up window opens (R10). A speech a cancel cut, a
-// barge-in's included, was not spoken: the speaker reports it cancelled.
-// voice_spoken comes from the speaker's report, not from the voice's own,
-// which can trail it, and it is ex's, the exchange whose playback started the
-// speech (audio.SpeechEvent.Owner): the report is made even when ex has ended
-// since, before the speaker's callback came, and a barge-in after the speech
-// had played to its end does not take it back. at is when the speech's first
-// audio, or on its end its last, went to the speaker.
-func (s *Supervisor) driverSpeechLocked(ex *exchange, started, cancelled bool, at time.Time) {
-	if !started && !cancelled {
-		s.noteLocked(ex, EventSpoken, ex.x.SessionID)
-	}
+// endExchangeLocked ends ex: its input mutes, its voice's audio is held, its
+// record is written, and its conversation is left to close.
+func (l *Loop) endExchangeLocked(ex *loopExchange, reason string) {
 	if ex.ended {
 		return
 	}
-	s.answerSpeechLocked(ex, started, cancelled, at)
-	s.disarmFollowUpLocked(ex)
-	// Each speech the voice starts answers what was said before it; a turn
-	// begun while it spoke ends with the speech when it ends by itself. A cut
-	// ends the speech, not the turn begun over it, a barge-in's or a call's:
-	// the person still speaks, and words said past the speaker's report of
-	// the cut go on with that turn, under its number (Exchange.Turn), to the
-	// end of its utterance (uttered). A new number then would let a
-	// read-ahead search again for a question already handed over (Sol's
-	// second review of #191).
-	if started {
-		ex.starts = append(ex.starts, at)
-	}
-	if !cancelled {
-		if started || !ex.newTurn {
-			ex.turnEnd = at
+	// Its session settles as it ends: the start it waited for, if settled by
+	// now, else none for good.
+	l.bindLocked(ex)
+	if !ex.bound {
+		if len(ex.unsent) > 0 {
+			l.logf("voice: the exchange ended before its recording session (start %d) settled; its %d held timing lines name no session, as its session is unknown", ex.openSeq+1, len(ex.unsent))
 		}
-		ex.newTurn = true
+		l.settleLocked(ex, "")
 	}
-	// Audio of the voice after the answer came, the start of a speech or the
-	// end of one that went on past it, is no evidence the answer went
-	// unspoken: it may have been the answer (INFRA-4592; Sol's review of
-	// #195 at 75c3253). Each is read by the time the speaker gives it, not
-	// when its report comes: a speech that began and ended before the answer
-	// came, reported after it, played nothing after it (Sol's review at
-	// 14fd94eb).
-	if !at.Before(ex.unspokenSince) {
-		ex.unspokenAnswer = false
-	}
-	if started {
-		return
-	}
-	s.voiceSpokeLocked(ex, cancelled)
-	if ex.cutSpeech { // a barge-in: the person speaks now
-		ex.cutSpeech = false
-		return
-	}
-	gen := ex.followUpGen
-	ex.followUpTimer = s.cfg.followUpAfter(s.cfg.FollowUpWait, weakly(ex, func(ex *exchange) { s.driverFollowUpWaited(ex, gen) }))
-}
-
-// disarmFollowUpLocked closes ex's follow-up window without ending ex.
-func (s *Supervisor) disarmFollowUpLocked(ex *exchange) {
-	ex.followUpGen++
-	if ex.followUpTimer != nil {
-		ex.followUpTimer.Stop()
-		ex.followUpTimer = nil
-	}
-}
-
-// driverFollowUpWaited ends ex when nobody spoke in its follow-up window. It
-// first takes in the speaker's queued speech events, so a speech that began
-// just before counts though its delivery waits.
-func (s *Supervisor) driverFollowUpWaited(ex *exchange, gen int) {
-	s.cfg.Speaker.FlushSpeech()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.ex != ex || ex.ended || ex.followUpGen != gen || s.voiceSpeaking || ex.toolCalls > 0 {
-		return
-	}
-	s.endLocked(ex, false, "no follow-up")
-}
-
-// turnLocked adds words of the asker's turn, and hands the turn to the
-// Concierge once Deepgram marks it final.
-func (s *Supervisor) turnLocked(ex *exchange, t *Transcript, words string) {
-	replaces := t.IsFinal && ex.supersedes(t) // before t's words count in heardTo
-	for i := range t.Words {
-		if at := t.heardAt(&t.Words[i]); at.After(ex.heardTo) {
-			ex.heardTo = at
-		}
-	}
-	// A speech_final ends the utterance its own words end: it ends a turn
-	// none of whose words, an earlier interim's included, began after them
-	// (endsTurn), not whichever turn is now heard. A late final from a
-	// replaced socket can come after the next words' interim.
-	endpoint := t.IsFinal && t.SpeechFinal && ex.endsTurn(t.endsAt())
-	words = strings.TrimSpace(words)
-	ex.questionHeardLocked(t)
-	if t.IsFinal {
-		// A final that replaces the pending interim supersedes it: a
-		// take-back counted on the final must not also see the interim's
-		// obsolete copy (finding 5, Sol's eighteenth review of #191). An
-		// older final, sent late, leaves the newer interim pending, and its
-		// words join the turn before it (Sol's twenty-seventh review).
-		if replaces {
-			ex.interim = ""
-		}
-		if words != "" {
-			ex.turn = append(ex.turn, words)
-			ex.roomRevision++
-			defer s.roomChangedLocked(ex) // after the take-back below is counted
-			// ex.turnSeqs keeps ex.turn's last entries, one a final: a
-			// reset of ex.turn drops the rest of them here.
-			seq := uint64(0)
-			if s.recentOf == t {
-				seq = s.recentSeq
-			}
-			arrived := time.Now()
-			end := arrived
-			if len(t.Words) > 0 {
-				end = t.endsAt()
-			}
-			from, _ := spanOf(t)
-			own := ownedFinal{turn: ex.x.Turn, seq: seq, from: from, end: end, arrived: arrived, text: words, sent: len(words)}
-			if !ex.answeredTo.IsZero() && !end.After(ex.answeredTo) {
-				// Its words were said before a speech GPT-Live gave by itself,
-				// though Deepgram's final came after it (Exchange.Answered).
-				own.sent = 0
-			}
-			ex.owned = append(ex.owned, own)
-			keep := min(len(ex.turnSeqs), len(ex.turn)-1)
-			ex.turnSeqs = append(ex.turnSeqs[len(ex.turnSeqs)-keep:], seq)
-			if ex.drives {
-				ex.reply = append(ex.reply, words)
-				keep = min(len(ex.replySeqs), len(ex.reply)-1)
-				ex.replySeqs = append(ex.replySeqs[len(ex.replySeqs)-keep:], seq)
-			}
-			s.noteTakeBackLocked(ex)
-		}
-		ex.turnFinal = true
-		if ex.drives {
-			ex.times.lastTurnEnd = time.Now()
-			ex.turnSaidAt = ex.times.lastTurnEnd
-			if len(t.Words) > 0 {
-				ex.turnSaidAt = t.endsAt()
-			}
-		}
-	} else {
-		ex.interim = words
-		ex.interimFrom, ex.interimKind = t.startOf()
-	}
-	// The recording session starts when Deepgram's first speech_final or
-	// UtteranceEnd flushes its finals, often after the wake: the exchange
-	// takes its id as soon as there is one.
-	s.sessionLocked(ex)
-	turn := s.turnOf(ex)
-	if ex.handedTurn != ex.x.Turn+1 {
-		ex.x.AskerTurn, ex.x.Finals = turn, finalsOf(ex)
-	}
-	// A follow-up with no wake phrase may be side talk, which leaves the
-	// unit for nothing: it is read for only once it is the next turn.
-	if turn != "" && !ex.followUpTurn {
-		s.heard = append(s.heard, heardCall{ctx: ex.ctx, x: s.modelViewLocked(ex, &ex.x), words: turn})
-	}
-	if ex.drives {
-		// The vendor drives the turn. Deepgram's endpoint ends it all the
-		// same, as below: the room's next words begin the next turn.
-		if endpoint && turn != "" {
-			ex.uttered = true
-		}
-		return
-	}
-	if endpoint && s.turnOf(ex) != "" {
-		s.handTurnLocked(ex, turnSignal{kind: signalSpeechFinal, at: monoclock.Stamp{Wall: t.At, Mono: t.Mono}})
-		return
-	}
+	ex.ended, ex.endedAt = true, l.now()
 	if ex.timer != nil {
 		ex.timer.Stop()
 	}
-	ex.timer = time.AfterFunc(s.cfg.TurnWait, weakly(ex, s.turnWaited))
-}
-
-// turnOf is the asker's turn so far. A key of Dispatch's projects said in a
-// spoken form ("in for forty five ninety two"), whose words may come in two
-// results, is written as the key, which the Concierge reads (R4).
-func (s *Supervisor) turnOf(ex *exchange) string {
-	return s.withKeys(ex, strings.Join(append(ex.turn[:len(ex.turn):len(ex.turn)], ex.interim), " "))
-}
-
-// withKeys is turn, trimmed, with the keys of Dispatch's projects said in a
-// spoken form written as keys, as ex's turn writes them (turnOf).
-func (s *Supervisor) withKeys(ex *exchange, turn string) string {
-	if s.cfg.ProjectKeys == nil {
-		return strings.TrimSpace(turn)
+	if l.ex == ex {
+		l.ex = nil
+		close(l.floor)
 	}
-	return writeKeysOf(ex, turn, s.cfg.ProjectKeys())
-}
-
-// writeKeysOf is withKeys with the project keys given: one snapshot of them.
-func writeKeysOf(ex *exchange, turn string, keys []string) string {
-	turn = strings.TrimSpace(turn)
-	if ex.turnByName {
-		return transcript.WriteKeysAfterName(turn, keys)
+	l.cfg.Tap.CloseOut()
+	if dropped := l.cfg.Tap.Dropped() - ex.tapDrops; dropped > 0 {
+		l.logf("voice: the tap dropped %d frames of room audio the voice read too slowly", dropped)
 	}
-	return transcript.WriteKeys(turn, keys)
-}
-
-// keysMemo keeps one withKeys result: out for raw, written with keys and
-// byName.
-type keysMemo struct {
-	raw, keys, out string
-	byName, set    bool
-}
-
-// keysOfLocked is withKeys(ex, raw), kept in m until raw, the project keys or
-// ex.turnByName change. Writing the keys reads the whole text, and every Room
-// read writes the request and the asker's words, under s.mu, which a speech's
-// start waits for (Sol's twenty-third review of #191); comparing the inputs
-// costs less than writing them. The project keys are read once, and that one
-// snapshot is both the memo's key and the keys written, so a refresh between
-// two reads of them cannot file one set's words under the other (Sol's
-// twenty-fourth review of #191).
-func (s *Supervisor) keysOfLocked(ex *exchange, m *keysMemo, raw string) string {
-	if s.cfg.ProjectKeys == nil {
-		if !m.set || m.raw != raw || m.keys != "" || m.byName != ex.turnByName {
-			*m = keysMemo{raw: raw, byName: ex.turnByName, set: true, out: strings.TrimSpace(raw)}
-		}
-		return m.out
+	l.logf("voice: exchange ended (%s)", reason)
+	l.exTimingLocked(ex, "exchange_end", monoclock.Now(), "reason", reason)
+	tk := ex.talk
+	l.flushSaidLocked(ex)
+	if text, from, to := ex.heardText(); text != "" && !from.IsZero() && !to.IsZero() && (tk == nil || !tk.noRows) {
+		l.rowLocked(ex, &storage.VoiceItem{Kind: "heard", At: ex.openedAt, Text: text, HeardFrom: &from, HeardTo: &to}, nil)
 	}
-	snapshot := s.cfg.ProjectKeys()
-	keys := strings.Join(snapshot, "\n")
-	if !m.set || m.raw != raw || m.keys != keys || m.byName != ex.turnByName {
-		*m = keysMemo{raw: raw, keys: keys, byName: ex.turnByName, set: true, out: writeKeysOf(ex, raw, snapshot)}
-	}
-	return m.out
-}
-
-// finalsOf is ex's turn so far as Deepgram wrote it (Exchange.Finals): each
-// final, and the interim after them, one a line, keys unwritten, so a
-// take-back a final's end closed stays a clause of its own.
-func finalsOf(ex *exchange) string {
-	lines := make([]string, 0, len(ex.turn)+1)
-	for _, line := range append(ex.turn[:len(ex.turn):len(ex.turn)], ex.interim) {
-		if line = strings.TrimSpace(line); line != "" {
-			lines = append(lines, line)
-		}
-	}
-	return strings.Join(lines, "\n")
-}
-
-// replyOf is ex's reply as the Concierge reads it (Exchange.Reply): the
-// room's finals since the voice last spoke, as Deepgram wrote them, one a
-// line, so a take-back said as its own utterance ("okay, never mind" then
-// "okay, sure") stays a clause of its own though Deepgram put no stop after
-// it. No key is written here: a key split across finals ("ABC forty" /
-// "two") would be written in halves. The Concierge writes keys over what
-// the reply says after its last take-back, joined as a turn is (Main, after
-// Sol's seventh review of #191).
-func replyOf(ex *exchange) string {
-	finals := make([]string, 0, len(ex.reply))
-	for _, final := range ex.reply {
-		finals = append(finals, strings.TrimSpace(final))
-	}
-	return strings.Join(finals, "\n")
-}
-
-// isQuestion reports whether Deepgram punctuated turn as a question.
-func isQuestion(turn string) bool {
-	return strings.HasSuffix(strings.TrimSpace(turn), "?")
-}
-
-// followUpTurnWait bounds how long the answer tool waits for the final
-// result of a follow-up turn, which tells a question from side talk: the
-// vendor may call it before Deepgram's final comes.
-const followUpTurnWait = 1500 * time.Millisecond
-
-// followUpTurn reports whether the exchange's turn now is side talk in the
-// follow-up window, a turn with no wake phrase that Deepgram did not punctuate
-// as a question, and the turn as heard. It waits up to followUpTurnWait for the
-// turn's final result. Its error is ctx's when ctx ends before the final: the
-// vendor cancelled the call (Deepgram does when the person speaks on), and the
-// words so far decide nothing of a turn that is not over; or a stop or the
-// exchange's end cancelled it, which ends the exchange already.
-func (t exchangeTools) followUpTurn(ctx context.Context) (side bool, turn string, err error) {
-	s := t.s
-	deadline := time.Now().Add(followUpTurnWait)
-	for {
-		s.mu.Lock()
-		follow, final, turn := t.ex.followUpTurn, t.ex.turnFinal, s.turnOf(t.ex)
-		if turn == "" {
-			turn = t.ex.x.AskerTurn
-		}
-		s.mu.Unlock()
-		switch {
-		case !follow:
-			return false, turn, nil
-		case final:
-			return !isQuestion(turn), turn, nil
-		case ctx.Err() != nil:
-			return false, turn, ctx.Err()
-		case time.Now().After(deadline):
-			return !isQuestion(turn), turn, nil
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-}
-
-// awaitSpokenJudged waits until every ended speech of the voice is judged
-// (judgeSpokenLocked): until the session's events queued at each one's end
-// are read. Its error is ctx's, which a stop or the exchange's end cancels
-// (exchangeTools.Run), so an event that never comes holds nothing past them.
-func (t exchangeTools) awaitSpokenJudged(ctx context.Context) error {
-	s := t.s
-	for {
-		s.mu.Lock()
-		pending := len(t.ex.spoken) > 0
-		s.mu.Unlock()
-		if !pending {
-			return nil
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-}
-
-// replyTurn is the room's reply to Wispr's own question, for a voice that
-// drives its turn: askedBack reports that the last line the exchange's
-// answer tool returned asked one, and reply is the turn begun since the
-// voice spoke, once Deepgram marked it final. It waits up to
-// followUpTurnWait for that final; reply is "" when none came, or no turn
-// began. Its error is ctx's.
-func (t exchangeTools) replyTurn(ctx context.Context) (reply string, askedBack bool, err error) {
-	s := t.s
-	deadline := time.Now().Add(followUpTurnWait)
-	for {
-		s.mu.Lock()
-		s.voiceAskExpiredLocked(t.ex)
-		askedBack = t.ex.askedBack
-		final := !t.ex.newTurn && t.ex.turnFinal
-		reply = strings.TrimSpace(s.turnOf(t.ex))
-		s.mu.Unlock()
-		switch {
-		case !askedBack:
-			return "", false, nil
-		case final && reply != "":
-			return reply, true, nil
-		case ctx.Err() != nil:
-			return "", true, ctx.Err()
-		case time.Now().After(deadline):
-			return "", true, nil
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-}
-
-// turnWaited ends an exchange nobody asked anything in, or takes what the
-// asker said as the turn when Deepgram's endpoint never came. The wait ran out
-// as it was called, before it waited for the lock.
-func (s *Supervisor) turnWaited(ex *exchange) {
-	ranOut := monoclock.Now()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.ex != ex || ex.answering || ex.drives || ex.misheardHold || s.offLocked() {
-		return // a hold's own expiry, not the turn's wait, ends a held exchange
-	}
-	if s.turnOf(ex) == "" {
-		reason := "no question after the wake phrase"
-		if ex.followUp {
-			reason = "no follow-up"
-		}
-		s.endLocked(ex, false, reason)
+	if tk == nil || tk.closing {
 		return
 	}
-	s.handTurnLocked(ex, turnSignal{kind: signalTurnWait, at: ranOut})
-}
-
-// holdExpired ends, as a misheard wake, an exchange whose final held the name
-// but no call, once TurnWait passed with no final that asks (misheardHold).
-// gen is the hold the expiry was set for: a final that asked in that time, or
-// a call, ended that hold (endHoldLocked), and its expiry, even one already
-// waiting for s.mu, ends nothing, nor a hold begun after it (Sol's
-// twenty-fourth review of #191).
-func (s *Supervisor) holdExpired(ex *exchange, gen int) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.ex != ex || ex.ended || !ex.misheardHold || ex.holdGen != gen {
+	tk.inExchange = false
+	tk.idleSince = ex.endedAt
+	l.holdLocked(tk)
+	if !tk.muted {
+		tk.muted = true
+		tk.ops.push(func() { _ = tk.conv.Mute(true) })
+	}
+	if why := tk.closeAtEnd; why != "" {
+		tk.refusal = why
+		l.closeTalkLocked(tk, closeHow{reason: "its meeting's words were deleted", refusal: why})
 		return
 	}
-	s.endLocked(ex, true, "the wake was misheard")
-}
-
-// endHoldLocked ends ex's misheard-name hold, if it holds one: a final that
-// asks, or a call, addressed Wispr. Its timer stops, and an expiry already
-// waiting for s.mu finds no hold, or a later one, and ends nothing
-// (holdExpired; Sol's twenty-fourth review of #191).
-func (s *Supervisor) endHoldLocked(ex *exchange) {
-	if !ex.misheardHold {
-		return
+	kept := tk.keptBack
+	tk.keptBack = nil
+	for _, c := range kept {
+		l.answerLocked(c)
 	}
-	ex.misheardHold = false
-	if ex.timer != nil {
-		ex.timer.Stop()
+	l.armTalkLocked(tk)
+	l.checkSoonLocked(tk)
+}
+
+// armTalkLocked starts the timer that checks whether tk, out of its
+// exchange, can close: a kept session once idle for loopIdleClose, a session
+// an exchange every loopCheckEvery up to its cap.
+func (l *Loop) armTalkLocked(tk *talk) {
+	if tk.timer != nil {
+		tk.timer.Stop()
 	}
-}
-
-// spokenSpeech is a speech of the voice's own that ended, awaiting its
-// judgment (judgeSpokenLocked) until the session's events queued at its end
-// (queued, EventCounter) are read: cancelled, a cut ended it; about, the
-// request the voice last took up when it ended.
-type spokenSpeech struct {
-	queued    uint64
-	cancelled bool
-	about     string
-}
-
-// voiceSpokeLocked takes the speaker's report that a speech of the voice's
-// own ended, and has its transcript (voiceLine) judged once, on the whole
-// completed text, never on a fragment of it (judgeSpokenLocked). The
-// Supervisor reads the session's events on a goroutine of its own, so the
-// transcript, which the voice sent before the speech's audio, can still wait
-// in the session's queue: the speech is judged once every event queued at
-// its end is read (EventCounter), at once when they all are, or when the
-// session does not count them (INFRA-4592; Sol's review of #195).
-func (s *Supervisor) voiceSpokeLocked(ex *exchange, cancelled bool) {
-	queued := ex.eventsRead
-	if counter, ok := ex.session.(EventCounter); ok {
-		queued = max(queued, counter.EventsQueued())
-	}
-	ex.spoken = append(ex.spoken, spokenSpeech{queued: queued, cancelled: cancelled, about: ex.lastAsked})
-	s.judgeSpokenLocked(ex)
-}
-
-// judgeSpokenLocked judges each ended speech whose events are read, in
-// order. A speech that ended by itself with a question at its end makes the
-// room's next turn a reply to the voice (askedBack, voiceAsked), and records,
-// in its own field, the room's question it followed (voiceAskedAbout: the
-// last request the voice took up when it ended) and when it was judged
-// (voiceAskedAt). A later speech whose last sentence is not a question takes
-// the voice's ask-back away, as does the lapse of recentKept
-// (voiceAskExpiredLocked). A speech a cut ended asked nothing the room heard
-// whole, and a speech with no transcript changes nothing. An ask-back of the
-// Concierge's own line (voiceAsked false) is never cleared here (Sol's
-// twenty-third review of #191). A turn the room began after the last speech
-// ended, before that speech was judged, is a reply or a follow-up by the
-// judgment (followUpTurn).
-func (s *Supervisor) judgeSpokenLocked(ex *exchange) {
-	for len(ex.spoken) > 0 && ex.spoken[0].queued <= ex.eventsRead {
-		sp := ex.spoken[0]
-		ex.spoken = ex.spoken[1:]
-		line := strings.TrimSpace(ex.voiceLine)
-		ex.voiceLine = ""
-		asked := ex.askedBack
-		switch {
-		case sp.cancelled || line == "":
-		case isQuestion(line):
-			ex.askedBack, ex.voiceAsked = true, true
-			ex.voiceAskedAbout, ex.voiceAskedAt = sp.about, time.Now()
-		case ex.voiceAsked:
-			s.dropVoiceAskLocked(ex)
+	d := loopCheckEvery
+	if tk.keeps {
+		if idle := tk.idleSince.Add(loopIdleClose).Sub(l.now()); idle > 0 {
+			d = idle
 		}
-		if len(ex.spoken) == 0 && !ex.newTurn && ex.askedBack != asked {
-			ex.followUpTurn = ex.turnInWindow && !ex.askedBack
-		}
+	} else if left := tk.idleSince.Add(loopExchangeCap).Sub(l.now()); left < d {
+		d = max(left, 0)
 	}
+	tk.timer = l.after(d, weakly(tk, l.checkTalk))
 }
 
-// voiceAskExpiredLocked takes the voice's own ask-back away recentKept after
-// it asked: a reply that long after is no reply to it, as nothing older than
-// recentKept is any model's history either (Main, after Sol's twenty-third
-// review of #191).
-func (s *Supervisor) voiceAskExpiredLocked(ex *exchange) {
-	if ex.voiceAsked && time.Since(ex.voiceAskedAt) >= recentKept {
-		s.dropVoiceAskLocked(ex)
-	}
+// checkSoonLocked checks tk once mu is released.
+func (l *Loop) checkSoonLocked(tk *talk) {
+	l.later = append(l.later, func() { l.checkTalk(tk) })
 }
 
-// dropVoiceAskLocked ends the voice's own ask-back.
-func (s *Supervisor) dropVoiceAskLocked(ex *exchange) {
-	ex.askedBack, ex.voiceAsked, ex.voiceAskedAbout, ex.voiceAskedAt = false, false, "", time.Time{}
-}
-
-// asks reports whether turn, a final the room said, is a question to Wispr
-// (Config.Asks), or ends in a question mark when no gate was given.
-func (s *Supervisor) asks(turn string) bool {
-	if s.cfg.Asks != nil {
-		return s.cfg.Asks(turn)
-	}
-	return isQuestion(turn)
-}
-
-// handTurnLocked hands the asker's turn to the Concierge, on signal.
-func (s *Supervisor) handTurnLocked(ex *exchange, signal turnSignal) {
-	// A misheard-name hold hands nothing over: only a call or a final that
-	// asks ends it (endHoldLocked), and then that turn is handed as any
-	// other. An endpoint, or a turn timer already queued, during the hold
-	// would hand words the hold was set because nobody addressed Wispr
-	// with (Sol's twenty-fifth review of #191).
-	if ex.answering || ex.drives || ex.misheardHold || s.offLocked() {
+// checkTalk closes tk, out of its exchange, once its work is done: a kept
+// session muted loopIdleClose with nothing pending or playing, a session an
+// exchange with nothing pending, or at its cap whatever is.
+func (l *Loop) checkTalk(tk *talk) {
+	l.mu.Lock()
+	conv := tk.conv
+	if l.closed || tk.closing || tk.inExchange || conv == nil {
+		l.mu.Unlock()
 		return
 	}
-	if ex.timer != nil {
-		ex.timer.Stop()
-	}
-	if ex.followUpTurn && !isQuestion(s.turnOf(ex)) {
-		s.endLocked(ex, false, "side talk in the follow-up window")
+	l.mu.Unlock()
+	pending := conv.Pending()
+	l.mu.Lock()
+	defer l.unlock()
+	if l.closed || tk.closing || tk.inExchange {
 		return
 	}
-	ex.x.FollowUpTurn = ex.followUpTurn
-	ex.followUpTurn = false
-	ex.answering = true
-	ex.answerFrom, ex.answerPending = time.Time{}, true
-	turnEnd := monoclock.Now()
-	ex.turnAt = turnEnd.Wall
-	ex.times.lastTurnEnd = ex.turnAt
-	ex.firstOutDone, ex.factPending, ex.factDone, ex.factText = false, false, false, ""
-	turn := s.turnOf(ex)
-	ex.x.AskerTurn, ex.x.Finals = turn, finalsOf(ex)
-	s.sessionLocked(ex)
-	// The history the voice opens with is a view of the retained segments,
-	// cut by the one parse (cutTextsLocked), never a deletion: a later
-	// segment may restore what that parse cut.
-	ex.x.Recent = withTexts(s.recentLocked(), s.cutTextsLocked(ex))
-	s.exTimingLocked(ex, "turn_signal", signal.at, "kind", signal.kind)
-	s.exTimingLocked(ex, "turn_end", turnEnd)
-	s.noteLocked(ex, EventExchangeStarted, ex.x.SessionID)
-	x := s.modelViewLocked(ex, &ex.x)
-	// A handed turn's words are no later answer's (Sol's tenth review of
-	// #191): a take-back in them cuts that turn alone.
-	ex.x.AskerTurn, ex.x.Finals, ex.handedTurn = "", "", ex.x.Turn+1
-	s.spawn(func() { s.answer(ex, &x, turn) })
+	since := l.now().Sub(tk.idleSince)
+	idle := pending == 0 && !tk.speaking && len(tk.calls) == 0
+	switch {
+	case !tk.keeps && since >= loopExchangeCap:
+		l.closeTalkLocked(tk, closeHow{reason: "it reached its cap", keep: true, pending: rowDropped, now: true})
+	case !tk.keeps && idle:
+		l.closeTalkLocked(tk, closeHow{reason: "its work is done", keep: true, pending: rowDropped})
+	case tk.keeps && idle && since >= loopIdleClose:
+		l.closeTalkLocked(tk, closeHow{reason: "it was idle", keep: true, pending: rowDropped})
+	default:
+		l.armTalkLocked(tk)
+	}
 }
 
-// answer runs the Concierge on the turn and speaks what it says, then ends
-// the exchange once the speech has played.
-func (s *Supervisor) answer(ex *exchange, x *Exchange, turn string) {
-	select {
-	case <-ex.opened:
-	case <-ex.ctx.Done():
+// closeHow says how a conversation closes.
+type closeHow struct {
+	reason string
+	// keep lets its turns join the saved conversation, while its recorder
+	// session goes on and it holds no deleted words.
+	keep bool
+	// pending is the row status of calls stopped without a deletion refusal;
+	// a normal drain preserves accepted answers and their result statuses.
+	pending string
+	// refusal replaces every undelivered function result, including queued
+	// answers, with this deletion refusal before closing.
+	refusal string
+	// now drops the operation queue and cancels answers in flight. Otherwise
+	// accepted answers drain before Close, unless refusal replaces them.
+	now bool
+}
+
+// closeTalkLocked closes tk: its exchange ends, its pending calls settle, its
+// room audio ends, and its conversation closes on a goroutine, its turns
+// saved when how allows.
+func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
+	if tk.closing {
 		return
 	}
-	s.mu.Lock()
-	sess := ex.session
-	// The question log's row of the turn: a turn cut before the Concierge
-	// got it has none. It keeps the room's words past their last take-back
-	// (x is the model's view, modelViewLocked), never the words taken back;
-	// the Concierge tells the words it read (Exchange.Asked).
-	var q *openQuestion
-	if sess != nil && !ex.ended {
-		heard := turn
-		if s.cfg.TakeBack != nil {
-			heard = x.AskerTurn // turn, or what follows its last take-back, "" when it took itself back whole
+	if how.refusal == "" && tk.closeAtEnd != "" {
+		tk.refusal = tk.closeAtEnd
+		// Immediate closes retain deletion state but send no answers.
+		if !how.now {
+			how.refusal = tk.closeAtEnd
 		}
-		x.Asked = heard
-		q = s.openQuestionLocked(ex, heard, "", ex.turnAt, time.Time{}, time.Time{})
 	}
-	s.mu.Unlock()
-	if sess == nil {
-		return
+	tk.closing = true
+	close(tk.stopped)
+	if tk.timer != nil {
+		tk.timer.Stop()
 	}
-	_, reportsText := sess.(TextAudioReporter)
-	say := func(ctx context.Context, text string, mode SayMode) error {
-		s.mu.Lock()
-		s.addOwnLocked(text, time.Now())
-		if reportsText && mode == Fact && !ex.factDone && ex.factText == "" {
-			// The voice reports when this text begins to play.
-			ex.factText = text
+	if ex := l.ex; ex != nil && ex.talk == tk {
+		l.endExchangeLocked(ex, how.reason)
+	}
+	var refusals []string
+	for id, c := range tk.calls {
+		if c.queued && !how.now && how.refusal == "" {
+			continue
 		}
-		s.mu.Unlock()
-		called := monoclock.Now()
-		if err := sess.Say(ctx, text, mode); err != nil {
-			return err
+		delete(tk.calls, id)
+		c.settled = true
+		if c.cancel != nil {
+			c.cancel()
 		}
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		ex.said = true
-		ex.askedBack, ex.voiceAsked = isQuestion(text), false
-		if q != nil {
-			q.said = append(q.said, text)
-			if q.firstAudio.IsZero() && s.voiceSpeaking && s.speechEx == ex && s.voiceStarted.Before(called.Wall) {
-				// The speech of the answer before still plays, as the
-				// speaker holds it a moment past its last audio: this text
-				// plays in it, with no start of its own, as soon as queued.
-				q.firstAudio = called.Wall
+		if how.refusal != "" {
+			refusals = append(refusals, id)
+		}
+		if c.row != nil {
+			status := how.pending
+			if how.refusal != "" {
+				status = string(tools.StatusRefused)
 			}
+			l.setRowLocked(c, status)
 		}
-		if !reportsText && mode == Fact && !ex.factDone && !ex.factPending {
-			// The first fact's audio, for a voice whose Say returns once
-			// the last of its audio is queued: at its speech's start when
-			// it began during Say; when Say was called if earlier speech
-			// still played, since the Output queues 200 ms at most; else
-			// when it starts.
-			switch {
-			case !s.voiceStarted.Before(called.Wall):
-				ex.factDone = true
-				s.exTimingLocked(ex, "fact_audio", monoclock.Stamp{Wall: s.voiceStarted, Mono: s.voiceMono})
-			case s.voiceSpeaking:
-				ex.factDone = true
-				s.exTimingLocked(ex, "fact_audio", called)
-			default:
-				ex.factPending = true
+	}
+	tk.keptBack = nil
+	for _, ex := range tk.exchanges {
+		l.flushSaidLocked(ex)
+		ex.waiting = nil
+		ex.finals, ex.interim = nil, ""
+	}
+	tk.shutAudio()
+	conv := tk.conv
+	if conv == nil {
+		tk.ops.drop()
+		tk.openCancel() // its Open, or its wait for the seed, ends now
+		return          // it closes as its Open returns
+	}
+	keep := how.keep
+	refuseCtx, refuseCancel := context.WithCancel(l.ctx)
+	tk.refuseCancel = refuseCancel
+	finish := sync.OnceFunc(func() {
+		refuseCancel()
+		l.mu.Lock()
+		keep = keep && !tk.noRows && !tk.ended && !tk.discard
+		l.mu.Unlock()
+		var saved []SeedTurn
+		if keep {
+			saved = conv.Saved()
+		}
+		if err := conv.Close(); err != nil {
+			l.logf("voice: close the voice: %v", err)
+		}
+		tk.openCancel() // after Close: a voice may tie its session to it
+		select {
+		case <-tk.eventsDone:
+		case <-time.After(loopSaveWait):
+			l.mu.Lock()
+			l.finishDeliveryLocked(tk)
+			l.unlock()
+		case <-l.ctx.Done():
+		}
+		l.mu.Lock()
+		defer l.unlock()
+		if keep {
+			l.saveLocked(tk, saved)
+		}
+		l.talkGoneLocked(tk)
+	})
+	tk.finish = finish
+	if !tk.keeps && !how.now {
+		endedAt := l.now()
+		if ex := tk.current(); ex != nil && !ex.endedAt.IsZero() {
+			endedAt = ex.endedAt
+		}
+		// The loop holds tk in l.talks until it is gone, and the cap acts
+		// only before that.
+		tk.timer = l.after(max(endedAt.Add(loopExchangeCap).Sub(l.now()), 0), weakly(tk, func(tk *talk) {
+			l.mu.Lock()
+			defer l.unlock()
+			if !tk.isGone {
+				l.closeNowLocked(tk, false, rowDropped)
 			}
+		}))
+	}
+	drain := func() {
+		defer refuseCancel()
+		for _, id := range refusals {
+			if refuseCtx.Err() != nil {
+				break
+			}
+			ctx, cancel := context.WithTimeout(refuseCtx, loopRefuseWait)
+			_ = conv.Answer(ctx, id, Refusal(how.refusal))
+			cancel()
 		}
-		return nil
+		finish()
 	}
-	err := s.cfg.Concierge.Answer(ex.ctx, x, turn, say)
-	if q != nil {
-		s.mu.Lock()
-		s.answeredLocked(ex, q, x, err, false)
-		s.mu.Unlock()
-	}
-	if errors.Is(err, ErrSideTalk) {
-		// A reply to Wispr's own question that the Concierge took for side
-		// talk: it said nothing, and the exchange closes with no sorry and no
-		// error sound, as side talk in the follow-up window does (R10).
-		s.mu.Lock()
-		s.endLocked(ex, false, "side talk after Wispr's question")
-		s.mu.Unlock()
+	if how.now {
+		tk.ops.drop()
+		l.gs.spawn(drain)
 		return
 	}
-	if err != nil && ex.ctx.Err() == nil {
-		// A Concierge that cannot reach Dispatch or Envoy has said so; any
-		// other failure is a vendor's. Both get the error sound (R10).
-		s.logf("voice: the Concierge did not answer: %v", err)
-		s.mu.Lock()
-		said := ex.said
-		s.exErrorLocked(ex, x.SessionID)
-		s.mu.Unlock()
-		if !said {
-			_ = say(ex.ctx, sorryLine, Ack)
+	tk.ops.push(drain)
+	tk.ops.close()
+}
+
+// closeNowLocked makes tk's close, under way, happen at once: what is queued
+// for its voice is dropped (R3: a consent event closes the voice within 500
+// ms and nothing answers its calls after it). discard keeps its turns out of
+// the saved conversation. status records why undelivered answers stopped.
+func (l *Loop) closeNowLocked(tk *talk, discard bool, status string) {
+	if discard {
+		tk.discard = true
+	}
+	if tk.refuseCancel != nil {
+		tk.refuseCancel()
+	}
+	for id, c := range tk.calls {
+		c.settled = true
+		if c.cancel != nil {
+			c.cancel()
 		}
+		l.setRowLocked(c, status)
+		delete(tk.calls, id)
 	}
-	s.finish(ex, x.SessionID)
+	tk.ops.drop()
+	if tk.finish != nil {
+		l.gs.spawn(tk.finish)
+	}
 }
 
-// finish waits until ex's speech has played, then ends ex. It reports
-// whether ex spoke and played to its end, with no stop. A hand's words are
-// waited for under their own context (exchange.sayCtx), and before anything
-// is decided, the hand's membership is read under the lock: one that ended
-// while its words played out is withdrawn, never reported spoken, put back or
-// met with the error sound, whatever the speech did.
-func (s *Supervisor) finish(ex *exchange, sessionID string) bool {
-	s.mu.Lock()
-	last, said, sess := ex.last, ex.said, ex.session
-	authority := ex.ctx
-	if ex.sayCtx != nil {
-		authority = ex.sayCtx
+// talkGoneLocked forgets tk, closed.
+func (l *Loop) talkGoneLocked(tk *talk) {
+	if tk.timer != nil {
+		tk.timer.Stop()
 	}
-	s.mu.Unlock()
-	var unplayed error
-	if said {
-		if waiter, ok := sess.(SpeechWaiter); ok {
-			unplayed = waiter.WaitSpoken(authority)
-		} else if last != nil {
-			unplayed = last.Drain(authority)
-		}
+	l.talks = slices.DeleteFunc(l.talks, func(t *talk) bool { return t == tk })
+	if !tk.isGone {
+		tk.isGone = true
+		close(tk.gone)
 	}
-	played := unplayed == nil
-	// The speaker's queued speech events first, so the question log has the
-	// start of a speech whose report still waits (openQuestion.firstAudio).
-	s.cfg.Speaker.FlushSpeech()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.ex != ex || ex.ended {
-		return false
-	}
-	if p := ex.answer; p != nil && p.hand != nil && !p.hand.live() {
-		s.handEndedLocked(ex, p)
-		return false
-	}
-	spoken := said && played && ex.ctx.Err() == nil
-	if spoken {
-		s.noteLocked(ex, EventSpoken, sessionID)
-	}
-	if spoken && ex.answer == nil && !ex.drives {
-		s.followUpLocked(ex)
-		return spoken
-	}
-	if !spoken && said && ex.ctx.Err() == nil {
-		// The engine or the Output cut the speech after Say queued its
-		// first frame, with no stop: the room hears the error sound, not a
-		// silence (R10). A held answer gets R11's replay rule exactly as a
-		// stop does first; the error sound begins on the new chime input
-		// the cut just opened.
-		s.logf("voice: the answer did not play to its end: %v", unplayed)
-		ex.endedAs = OutcomeFailed
-		s.endLocked(ex, ex.answer != nil, "the voice did not finish")
-		s.exErrorLocked(ex, sessionID)
-		return false
-	}
-	s.endLocked(ex, false, "done")
-	return spoken
 }
 
-// followUpLocked keeps ex open after Wispr's answer for FollowUpWait: an
-// utterance in it is the next turn, with no wake phrase (R10). The answer
-// played to its end: the question log has its turn.
-func (s *Supervisor) followUpLocked(ex *exchange) {
-	s.settleQuestionsLocked(ex, "", nil)
-	ex.followUp = true
-	ex.followUpTurn = !ex.askedBack // an answer to Wispr's own question needs none
-	ex.answering = false
-	ex.turn, ex.interim, ex.turnByName, ex.heardTo = nil, "", false, time.Time{}
-	ex.x.Turn++
-	s.roomChangedLocked(ex)
-	ex.said, ex.last = false, nil
-	delete(ex.notified, EventSpoken) // each spoken answer reports itself
-	if ex.timer != nil {
-		ex.timer.Stop()
-	}
-	ex.timer = s.cfg.followUpAfter(s.cfg.FollowUpWait, weakly(ex, s.turnWaited))
-}
-
-// goAheadCommandLocked runs "Wispr, go ahead", heard at at and naming keys,
-// with ex the exchange open, if any. It ends ex when ex speaks no held
-// answer and has not handed its turn to the Concierge: the wake that this
-// invitation's own interim opened, or the follow-up window of the last call.
-// A voice that drives its turn hears the room itself, and may already have
-// delegated the call's first words ("Whisper," before "go ahead."): its
-// exchange, and the Concierge's call with it, ends only when an answer or a
-// hand waits, so the invitation speaks that (dispatch://INFRA-6916). Then it
-// speaks what waits.
-func (s *Supervisor) goAheadCommandLocked(ex *exchange, keys []string, at time.Time) {
-	if ex != nil && ex.answer == nil && !ex.answering && (!ex.drives || s.invitableLocked()) {
-		s.endLocked(ex, true, "Wispr, go ahead")
-	}
-	s.goAheadLocked(keys, at)
-}
-
-// waitAgainLocked puts p, a held answer or a hand the room did not hear, back
-// at the front of what waits for "Wispr, go ahead": an answer waits a new
-// AnswerWait from now.
-func (s *Supervisor) waitAgainLocked(p *pendingAnswer) {
-	p.needsInvite = true
-	p.expires = time.Now().Add(s.cfg.AnswerWait)
-	s.pending = append([]*pendingAnswer{p}, s.pending...)
-	s.showWaitingLocked()
-}
-
-// goAheadLocked speaks a held answer on "Wispr, go ahead", heard at at,
-// while the light reads red: the one whose key the invitation names, else
-// the oldest (R11).
-func (s *Supervisor) goAheadLocked(keys []string, at time.Time) {
-	if !s.invitableLocked() || s.ex != nil {
+// saveLocked joins saved, tk's turns, to the saved conversation of its
+// recorder session, while that session is the one recording.
+func (l *Loop) saveLocked(tk *talk, saved []SeedTurn) {
+	if tk.noRows || tk.ended || tk.discard || tk.sessionID == "" || tk.sessionID != l.sessionNow() {
 		return
 	}
-	p := s.pending[0]
-	for _, q := range s.pending {
-		if q.IssueKey != "" && slices.Contains(keys, q.IssueKey) {
-			p = q
+	if l.savedFor != tk.sessionID {
+		l.saved, l.savedFor = nil, tk.sessionID
+	}
+	l.saved = JoinSaved(l.saved, saved)
+}
+
+// JoinSaved is saved with the turns of more that it lacks, in the order they were said: a
+// recorder session's saved conversation, with a closing conversation's turns joined
+// (saveLocked), as ghost-wispr measure gptlive-timeline -product joins them too.
+func JoinSaved(saved, more []SeedTurn) []SeedTurn {
+	for _, t := range more {
+		if !slices.ContainsFunc(saved, func(s SeedTurn) bool { return s.Role == t.Role && s.Text == t.Text && s.At.Equal(t.At) }) {
+			saved = append(saved, t)
+		}
+	}
+	slices.SortStableFunc(saved, func(a, b SeedTurn) int { return a.At.Compare(b.At) })
+	return saved
+}
+
+// --- function calls ---
+
+// callLocked takes a function call of tk's voice: it gets its exchange and
+// that exchange's heard text, its row and timing line, and runs once the
+// exchange has its recorder session. A call with the ID of one not settled
+// is dropped, its row refused: the first keeps its entry, through which a
+// consent event cancels it, and the voice's one answer to that ID, its own.
+func (l *Loop) callLocked(tk *talk, e *TalkEvent, now time.Time) {
+	c := &loopCall{call: e.Call, talk: tk}
+	c.call.At = now
+	ex := tk.exchangeFor(e.HandedAt)
+	if ex == nil {
+		return
+	}
+	c.ex = ex
+	if ex.deleted {
+		c.settled = true
+		l.answerRefusedLocked(c, refusedDeleted)
+		return
+	}
+	if first := tk.calls[c.call.ID]; first != nil && !first.settled {
+		l.logf("voice: dropped a call with the ID of one still running")
+		l.refusedRowLocked(tk, ex, &e.Call, refusedDuplicate)
+		return
+	}
+	c.call.Heard, c.call.HeardFrom, c.call.HeardTo = ex.heardText()
+	l.bindLocked(ex)
+	tk.calls[c.call.ID] = c
+	switch {
+	case !ex.bound:
+		ex.waiting = append(ex.waiting, c) // it waits for the exchange's session
+	case ex.sessionID == "":
+		l.refuseUnboundLocked(ex, c)
+	default:
+		l.startCallLocked(c)
+	}
+}
+
+// lateCallLocked refuses a call of a conversation that is closing: after a
+// consent event its row reads refused (paused); after any other close
+// nothing answers or records it.
+func (l *Loop) lateCallLocked(tk *talk, e *TalkEvent) {
+	if !tk.paused || tk.refusal != "" {
+		l.logf("voice: a call of a closed conversation was refused")
+		return
+	}
+	if ex := tk.current(); ex != nil {
+		l.refusedRowLocked(tk, ex, &e.Call, refusedPaused)
+	}
+}
+
+// refusedRowLocked records call of ex, which the loop refused, why: a call
+// row that reads refused, with a write's arguments, and its timing line.
+func (l *Loop) refusedRowLocked(tk *talk, ex *loopExchange, call *tools.Call, why string) {
+	item := &storage.VoiceItem{Kind: "call", At: l.now(), Name: call.Name, Status: string(tools.StatusRefused), Text: why}
+	if slices.ContainsFunc(tk.functions, func(f tools.Function) bool {
+		return f.Name == call.Name && f.Writes
+	}) {
+		arguments := string(call.Args)
+		item.Arguments = &arguments
+	}
+	l.rowLocked(ex, item, nil)
+	l.exTimingLocked(ex, "function_call", monoclock.Now(), "name", call.Name)
+}
+
+// startCallLocked records c and runs it on the function set.
+func (l *Loop) startCallLocked(c *loopCall) {
+	ex := c.ex
+	c.call.SessionID, c.call.Exchange = ex.sessionID, ex.n
+	c.row = &loopRow{}
+	status := rowRunning
+	if c.cancelled {
+		status = string(tools.StatusCancelled)
+	}
+	l.rowLocked(ex, &storage.VoiceItem{Kind: "call", At: c.call.At, Name: c.call.Name, Status: status}, c.row)
+	l.exTimingLocked(ex, "function_call", monoclock.Now(), "name", c.call.Name)
+	if c.cancelled {
+		return
+	}
+	ctx, cancel := context.WithCancel(l.ctx)
+	c.cancel = cancel
+	call := c.call
+	l.gs.spawn(func() {
+		defer cancel()
+		r := tools.Result{Output: `{"error":"no functions"}`, Status: tools.StatusError}
+		if l.cfg.Tools != nil {
+			r = l.cfg.Tools.Run(ctx, call)
+		}
+		l.mu.Lock()
+		defer l.unlock()
+		l.resultLocked(c, r)
+	})
+}
+
+// resultLocked takes c's result: its row reads it, and its voice is
+// answered, unless the call settled meanwhile. A kept session's answer to a
+// call of an ended exchange waits while a newer exchange is open.
+func (l *Loop) resultLocked(c *loopCall, r tools.Result) {
+	if c.settled {
+		return
+	}
+	c.result = r
+	status := string(r.Status)
+	if status == "" {
+		status = string(tools.StatusOK)
+	}
+	l.setRowLocked(c, status)
+	tk := c.talk
+	if tk.keeps && c.ex.ended && l.ex != nil && l.ex != c.ex && l.ex.talk == tk {
+		tk.keptBack = append(tk.keptBack, c)
+		return
+	}
+	l.answerLocked(c)
+}
+
+// answerLocked queues c's result, keeping it cancellable through delivery.
+func (l *Loop) answerLocked(c *loopCall) {
+	tk := c.talk
+	c.queued = true
+	tk.ops.push(func() {
+		l.mu.Lock()
+		if c.settled {
+			l.unlock()
+			return
+		}
+		if tk.keeps && c.ex.ended && l.ex != nil && l.ex != c.ex && l.ex.talk == tk {
+			c.queued = false
+			tk.keptBack = append(tk.keptBack, c)
+			l.unlock()
+			return
+		}
+		ctx, cancel := context.WithTimeout(l.ctx, loopVoiceWait)
+		c.cancel = cancel
+		l.exTimingLocked(c.ex, "function_result", monoclock.Now(), "name", c.call.Name, "status", string(c.result.Status))
+		l.unlock()
+		err := tk.conv.Answer(ctx, c.call.ID, c.result)
+		cancel()
+		l.mu.Lock()
+		defer l.unlock()
+		if !c.settled {
+			c.settled = true
+			delete(tk.calls, c.call.ID)
+		}
+		if err != nil {
+			l.logf("voice: answer a function call: %v", err)
+		}
+		if !tk.inExchange && !tk.closing {
+			l.checkSoonLocked(tk)
+		}
+	})
+	if !tk.inExchange {
+		l.checkSoonLocked(tk)
+	}
+}
+
+// cancelledLocked withdraws a call: the function set cancels it, its row
+// reads cancelled, and nothing answers it.
+func (l *Loop) cancelledLocked(tk *talk, callID string) {
+	l.toolsCancelLocked(callID)
+	c := tk.calls[callID]
+	if c == nil || c.settled {
+		return
+	}
+	c.settled, c.cancelled = true, true
+	delete(tk.calls, callID)
+	if c.cancel != nil {
+		c.cancel()
+	}
+	tk.keptBack = slices.DeleteFunc(tk.keptBack, func(k *loopCall) bool { return k == c })
+	if c.row != nil {
+		l.setRowLocked(c, string(tools.StatusCancelled))
+	}
+	// A call still waiting for its session gets its row, cancelled, as it
+	// binds (settleLocked).
+}
+
+func (l *Loop) toolsCancelLocked(callID string) {
+	if l.cfg.Tools != nil {
+		l.later = append(l.later, func() { l.cfg.Tools.Cancel(callID) })
+	}
+}
+
+// refuseUnboundLocked refuses c, of an exchange that ended before its
+// recorder session settled: no row, and the log counts them.
+func (l *Loop) refuseUnboundLocked(ex *loopExchange, c *loopCall) {
+	c.settled = true
+	delete(c.talk.calls, c.call.ID)
+	ex.refused++
+	l.logf("voice: refused %d calls of an exchange that ended unbound: %s", ex.refused, refusedUnbound)
+	l.answerRefusedLocked(c, refusedUnbound)
+}
+
+// answerRefusedLocked answers c refused, why, if its conversation is open.
+func (l *Loop) answerRefusedLocked(c *loopCall, why string) {
+	tk := c.talk
+	delete(tk.calls, c.call.ID)
+	if tk.closing {
+		return
+	}
+	id, r := c.call.ID, Refusal(why)
+	tk.ops.push(func() {
+		ctx, cancel := context.WithTimeout(l.ctx, loopVoiceWait)
+		defer cancel()
+		_ = tk.conv.Answer(ctx, id, r)
+	})
+}
+
+// Refusal is a refused result, why, as the model reads it: what the loop answers a call it will
+// not run, and ghost-wispr measure gptlive-timeline -product every call.
+func Refusal(why string) tools.Result {
+	out, _ := json.Marshal(map[string]string{"error": why})
+	return tools.Result{Output: string(out), Status: tools.StatusRefused}
+}
+
+// --- the recorder session ---
+
+// bindLocked gives ex its recorder session once that session's start has
+// settled: the start after the count ex read at its open (openSeq+1), looked
+// up by that sequence, never the session current now, which may be a later
+// one.
+func (l *Loop) bindLocked(ex *loopExchange) {
+	if ex.bound {
+		return
+	}
+	if id := l.sessionOfStart(ex.openSeq + 1); id != "" {
+		l.settleLocked(ex, id)
+	}
+}
+
+// settleLocked settles ex's session, sessionID, or none for good when it is
+// "", and writes what ex held for it: its timing lines, /ws events and
+// rows, and the calls that waited for it.
+func (l *Loop) settleLocked(ex *loopExchange, sessionID string) {
+	ex.bound, ex.sessionID = true, sessionID
+	if sessionID != "" {
+		l.numbers[sessionID]++
+		ex.n = l.numbers[sessionID]
+	}
+	if tk := ex.talk; tk != nil && tk.sessionID == "" && tk.openSeq == ex.openSeq {
+		tk.sessionID = sessionID
+	}
+	for _, e := range ex.unsent {
+		l.timingLocked(e.event, sessionID, e.at, e.kv...)
+	}
+	ex.unsent = nil
+	for _, kind := range ex.unsentNote {
+		l.notifyLocked(kind, sessionID)
+	}
+	ex.unsentNote = nil
+	rows := ex.unsentRows
+	ex.unsentRows = nil
+	for i := range rows {
+		l.rowLocked(ex, &rows[i].item, rows[i].row)
+	}
+	if ex.ended || ex.talk != nil && ex.talk.closing {
+		l.flushSaidLocked(ex)
+	}
+	waiting := ex.waiting
+	ex.waiting = nil
+	for _, c := range waiting {
+		if sessionID != "" {
+			l.startCallLocked(c)
+		} else if !c.cancelled {
+			l.refuseUnboundLocked(ex, c)
+		}
+	}
+}
+
+// sessionOfTalkLocked is tk's recorder session, or the one its open waits
+// for.
+func (l *Loop) sessionOfTalkLocked(tk *talk) string {
+	if tk.sessionID != "" {
+		return tk.sessionID
+	}
+	return l.sessionOfStart(tk.openSeq + 1)
+}
+
+func (l *Loop) sessionMark() (string, uint64) {
+	if l.cfg.SessionMark == nil {
+		return l.sessionNow(), 0
+	}
+	return l.cfg.SessionMark()
+}
+
+func (l *Loop) sessionOfStart(seq uint64) string {
+	if l.cfg.SessionOfStart == nil {
+		return ""
+	}
+	return l.cfg.SessionOfStart(seq)
+}
+
+func (l *Loop) sessionNow() string {
+	if l.cfg.Session == nil {
+		return ""
+	}
+	return l.cfg.Session()
+}
+
+// --- the record, timing lines and /ws events ---
+
+// rowLocked adds a record row of ex, a copy of item, once ex has its
+// session; row, if set, gets its id.
+func (l *Loop) rowLocked(ex *loopExchange, item *storage.VoiceItem, row *loopRow) {
+	rec := l.cfg.Recorder
+	if rec == nil || ex.deleted {
+		return
+	}
+	if !ex.bound {
+		ex.unsentRows = append(ex.unsentRows, loopRowItem{item: *item, row: row})
+		return
+	}
+	if ex.sessionID == "" {
+		return
+	}
+	add := *item
+	add.SessionID, add.Exchange = ex.sessionID, ex.n
+	// A said or heard row is a delivery row, which delivery_settled covers;
+	// a call row is not.
+	tk, delivery := ex.talk, add.Kind == "said" || add.Kind == "heard"
+	l.effects.push(func() {
+		if err := l.addRow(rec, &add, row); err != nil {
+			// A row an erasure refused is gone, not lost.
+			if delivery && !errors.Is(err, storage.ErrVoiceItemErased) {
+				l.lostDelivery(tk)
+			}
+			return
+		}
+		if notify := l.cfg.Notify; notify != nil {
+			notify(EventRecordUpdated, add.SessionID)
+		}
+	})
+}
+
+// addRow stores add, tried once more if the first insert fails for any
+// reason but an erasure of its span, sets row's id and announces a held row
+// once stored. It returns the last insert's error. Only the effects queue
+// calls it.
+func (l *Loop) addRow(rec Recorder, add *storage.VoiceItem, row *loopRow) error {
+	if add.Held {
+		l.heldMu.Lock()
+		defer l.heldMu.Unlock()
+		add.Held = l.sessionNow() == add.SessionID
+	}
+	var (
+		id       int64
+		inserted bool
+		err      error
+	)
+	for range 2 {
+		if id, inserted, err = rec.AddVoiceItem(*add); err == nil || errors.Is(err, storage.ErrVoiceItemErased) {
 			break
 		}
+		l.logf("voice: record a %s row: %v", add.Kind, err)
 	}
-	p.needsInvite = false
-	s.commands++
-	p.takenAt = s.commands // the later word: a never mind said before no longer drops it
-	s.speakLocked(p, at)
+	if err != nil {
+		return err
+	}
+	if row != nil {
+		row.id = id
+	}
+	if inserted && add.Held {
+		if add.Kind == "said" && row != nil && row.announceTalk != nil {
+			l.announceSaid(row.announceTalk, add.SessionID, row.originSpeech)
+		} else if add.Kind != "said" {
+			l.announceHeld(add.SessionID)
+		}
+	}
+	return nil
 }
 
-// invitableLocked reports whether "Wispr, go ahead" has something to speak
-// now: the light reads red, and a held answer or a raised hand waits. It first
-// drops what no invitation may speak any more: the answers of a meeting that
-// ended, and the answers and hands that expired or were withdrawn.
-func (s *Supervisor) invitableLocked() bool {
-	s.dropEndedLocked()
-	s.dropExpiredLocked(time.Now())
-	s.dropWithdrawnLocked() // asked now, right before an invitation is accepted
-	return s.cfg.Red() && len(s.pending) > 0
-}
-
-// speakLocked speaks a held answer, a raised hand or a line in an exchange of
-// its own. turnAt is its turn for first_audio: the invitation that asked for
-// it, or when it was chosen to speak by itself. A held answer or a hand is
-// the holder's: its first audio is its fact's. A line has no fact.
-func (s *Supervisor) speakLocked(p *pendingAnswer, turnAt time.Time) {
-	voice, err := s.cfg.Voice()
-	if err != nil || voice == nil {
-		s.logf("voice: no voice for a held answer: %v", err)
-		s.errorLocked(p.SessionID)
-		p.needsInvite = true
+// lostDelivery counts a delivery write of tk that could not be stored: its
+// delivery_settled says complete false. Only the effects queue calls it,
+// holding no other lock.
+func (l *Loop) lostDelivery(tk *talk) {
+	if tk == nil {
 		return
 	}
-	s.pending = slices.DeleteFunc(s.pending, func(q *pendingAnswer) bool { return q == p })
-	s.showWaitingLocked()
-	ctx := newExchangeContext(s.ctx)
-	ex := &exchange{ctx: ctx, cancel: ctx.cancel, authority: ctx, opened: make(chan struct{}), answering: true, answer: p, wakeStart: -1, notified: map[string]bool{}, times: &exchangeTimes{}, turnAt: turnAt, factPending: !p.line}
-	s.capExchange(ex)
-	ex.dropsAtOpen = s.cfg.Tap.Dropped()
-	s.takeFloorLocked(ex)
-	// A held answer names its own session; one that names none takes the
-	// session as a wake would (sessionMark, sessionLocked).
-	sessionID, starts := s.sessionMark()
-	if p.SessionID != "" {
-		sessionID = p.SessionID
+	l.mu.Lock()
+	defer l.unlock()
+	tk.lostDeliveries++
+}
+
+// setRowLocked sets the status of c's row.
+func (l *Loop) setRowLocked(c *loopCall, status string) {
+	rec, row := l.cfg.Recorder, c.row
+	if rec == nil || row == nil || c.ex.deleted {
+		return
 	}
-	ex.openSeq = starts
-	ex.x = Exchange{SessionID: sessionID, WakeAt: time.Now(), IssueKey: p.IssueKey, Recent: s.recentLocked(), Tap: s.tapFor(voice, 0), Out: exchangeOutput{s: s, ex: ex}}
-	ex.x.Tools, ex.x.Room, ex.x.Claim, ex.x.Answered = exchangeTools{s: s, ex: ex}, s.roomOf(ex), s.claimOf(ex), s.answeredOf(ex)
-	s.bindMeetingLocked(ex, sessionID)
-	x := s.modelViewLocked(ex, &ex.x)
-	sayCtx, release := context.Context(ex.ctx), func() {}
-	if p.hand != nil && p.hand.Context != nil {
-		// A hand's words run under a context done once their exchange or the
-		// hand's membership is, the membership read at each check
-		// (joinContexts): its end stops them at once, wherever they have got
-		// to, and ends their exchange.
-		var stopJoin func()
-		sayCtx, stopJoin = joinContexts(ex.ctx, p.hand.Context)
-		stopHand := context.AfterFunc(p.hand.Context, func() {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			s.handEndedLocked(ex, p)
-		})
-		release = func() { stopJoin(); stopHand() }
-		ex.sayCtx = sayCtx
-	}
-	s.spawn(func() {
-		defer release()
-		s.open(ex, voice, &x, false)
-		select {
-		case <-ex.opened:
-		case <-ex.ctx.Done():
+	sessionID := c.ex.sessionID
+	l.effects.push(func() {
+		if row.id == 0 {
 			return
 		}
-		s.mu.Lock()
-		sess := ex.session
-		if p.hand != nil && !p.hand.live() {
-			// Its membership ended after the invitation: withdrawn, not said.
-			s.handEndedLocked(ex, p)
-			s.mu.Unlock()
+		// A call's status is no delivery write: delivery_settled does not
+		// cover it, and it can be queued after that line.
+		if err := rec.SetVoiceItem(row.id, &storage.VoiceItemUpdate{Status: status}); err != nil {
+			l.logf("voice: record a call's status: %v", err)
 			return
 		}
-		s.addOwnLocked(p.Text, time.Now())
-		s.mu.Unlock()
-		if sess == nil {
-			return
-		}
-		if err := sess.Say(sayCtx, p.Text, Answer); err != nil {
-			s.logf("voice: speak a held answer: %v", err)
-			s.mu.Lock()
-			if p.hand != nil && p.hand.Context != nil && p.hand.Context.Err() != nil {
-				// Its membership ended while the words were on their way.
-				s.handEndedLocked(ex, p)
-				s.mu.Unlock()
-				return
-			}
-			if ex.ctx.Err() == nil {
-				s.errorLocked(p.SessionID)
-			}
-			s.mu.Unlock()
-			// Not heard: it waits for "Wispr, go ahead" again, unless a stop
-			// already put it back.
-			s.mu.Lock()
-			if !ex.ended && !p.line && ex.ctx.Err() == nil {
-				s.waitAgainLocked(p)
-			}
-			s.mu.Unlock()
-		} else {
-			s.mu.Lock()
-			ex.said = true
-			s.mu.Unlock()
-		}
-		if s.finish(ex, p.SessionID) {
-			s.heardOut(p)
+		if notify := l.cfg.Notify; notify != nil {
+			notify(EventRecordUpdated, sessionID)
 		}
 	})
 }
 
-// handEndedLocked ends ex, whose words are hand p's, as p's membership ended:
-// p is withdrawn, never spoken and never put back, and the words are cut.
-// It runs once for p, whichever of the membership's end and the failed Say
-// comes first.
-func (s *Supervisor) handEndedLocked(ex *exchange, p *pendingAnswer) {
-	if ex.answer != p {
+// timingLocked writes a timing line, through the journal: the line holds its
+// own times, so its write may come later.
+func (l *Loop) timingLocked(event, sessionID string, at monoclock.Stamp, kv ...any) {
+	if timing := l.cfg.Timing; timing != nil {
+		kv = slices.Clone(kv)
+		l.journal.write(func() { timing(event, sessionID, at, kv...) })
+	}
+}
+
+// exTimingLocked writes a timing line of ex, held until ex has its session.
+func (l *Loop) exTimingLocked(ex *loopExchange, event string, at monoclock.Stamp, kv ...any) {
+	l.bindLocked(ex)
+	if !ex.bound {
+		ex.unsent = append(ex.unsent, loopTiming{event: event, at: at, kv: kv})
 		return
 	}
-	ex.answer = nil
-	s.pending = slices.DeleteFunc(s.pending, func(q *pendingAnswer) bool { return q == p })
-	s.showWaitingLocked()
-	s.handDoneLocked(p, HandWithdrawn)
-	s.endLocked(ex, true, "its membership ended")
+	l.timingLocked(event, ex.sessionID, at, kv...)
 }
 
-// tapFor opens the tap for voice when it drives its own turn and so hears the
-// room (voices B and C), replaying replay of the ring. Voice A never reads room
-// audio, so it gets none: nothing is copied or dropped for it.
-func (s *Supervisor) tapFor(voice SupervisedVoice, replay time.Duration) <-chan audio.Frame {
-	if d, ok := voice.(TurnDriver); !ok || !d.DrivesTurn() {
-		return nil
-	}
-	return s.cfg.Tap.Open(replay)
-}
-
-func (s *Supervisor) spoken(taskID string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := s.cfg.Concierge.Spoken(ctx, taskID); err != nil {
-		s.logf("voice: record a held answer as spoken: %v", err)
-	}
-}
-
-// offerAnswers takes holders' answers as they land, and speaks each once the
-// light is red and the room silent, unless a stop came after its question.
-func (s *Supervisor) offerAnswers() {
-	tick := time.NewTicker(min(s.cfg.SilenceWait/4, 250*time.Millisecond))
-	defer tick.Stop()
-	answers := s.cfg.Concierge.Answers()
-	for {
-		select {
-		case <-s.ctx.Done():
-			return
-		case a, ok := <-answers:
-			if !ok {
-				answers = nil
-				continue
-			}
-			s.mu.Lock()
-			// An answer that lands with the voice off is dropped, as offLocked
-			// drops those held when it turns off: it stays in writing on its
-			// session's page.
-			if !s.closed && !s.offLocked() {
-				// It waits for "Wispr, go ahead" unless the floor stayed free
-				// since its question (R7): no stop and no room word since t0.
-				// t0 is the end of the last turn of the exchange that asked,
-				// so a reply to Wispr's own question ("The first one.") is part
-				// of the exchange, not room speech. One that does not say when
-				// it was asked waits too.
-				t0 := a.AskedAt
-				if lt := s.lastTimes; lt != nil && !lt.wakeAt.After(a.AskedAt) && lt.lastTurnEnd.After(t0) {
-					t0 = lt.lastTurnEnd
-				}
-				stoppedSince := !s.lastStopAt.IsZero() && !s.lastStopAt.Before(a.AskedAt)
-				talkedSince := !s.lastRoomWord.IsZero() && s.lastRoomWord.After(t0)
-				s.arrivals++
-				s.pending = append(s.pending, &pendingAnswer{PendingAnswer: a, arrived: s.arrivals, expires: time.Now().Add(s.cfg.AnswerWait), needsInvite: a.AskedAt.IsZero() || stoppedSince || talkedSince})
-				s.showWaitingLocked()
-				s.timing("answer_ready", a.SessionID, monoclock.Now())
-				select {
-				case s.notes <- [2]string{EventAnswerReady, a.SessionID}:
-				default:
-					s.logf("voice: dropped a %s event", EventAnswerReady)
-				}
-			}
-			s.mu.Unlock()
-		case <-tick.C:
-		}
-		s.offer()
-	}
-}
-
-// offer chimes each held answer and raised hand once while the light reads
-// red, and speaks by itself the oldest answer that needs no invitation, once
-// the room is silent. It takes down the hands that expired or were withdrawn.
-// While a "Wispr, never mind" waits for the Concierge, answers wait: the one
-// it may drop must not sound or speak first. Hands do not wait for it.
-func (s *Supervisor) offer() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.dropEndedLocked()
-	if s.closed || s.offLocked() {
-		return
-	}
-	now := time.Now()
-	s.dropExpiredLocked(now)
-	s.dropWithdrawnLocked()
-	if len(s.pending) == 0 || !s.cfg.Red() {
-		return
-	}
-	holdAnswers := s.neverMinds > 0
-	if ex := s.ex; ex != nil && !s.idleLocked(ex) {
-		return
-	}
-	// The answer sound first, then the hand sound: each sounds for its own.
-	hands := holdAnswers || !slices.ContainsFunc(s.pending, func(p *pendingAnswer) bool { return !p.chimed && p.hand == nil })
-	unchimed := slices.ContainsFunc(s.pending, func(p *pendingAnswer) bool { return !p.chimed && (p.hand != nil) == hands })
-	if unchimed {
-		// The sound waits for a gap with no transcript word (R10). One sound
-		// for every answer, or every hand, that has not had one: those that
-		// land together, or while their sound is being made, share it, so
-		// sounds never overlap on the one input. The other sound plays first,
-		// and a sound whose every frame is written plays out before the next
-		// begins: a hand raised then is not counted as sounded by it.
-		if s.voiceSpeaking || now.Sub(s.lastHeard) < s.cfg.SoundGap {
-			return
-		}
-		if s.chimeCancel != nil && (s.chimeHands != hands || s.chimeDraining) {
-			return
-		}
-		var owners []*pendingAnswer
-		for _, p := range s.pending {
-			if (p.hand != nil) == hands && !p.chimed {
-				p.chimed = true
-				owners = append(owners, p)
-			}
-		}
-		s.chimedAt = now
-		if s.chimeCancel != nil { // the sound under way sounds for these too
-			s.chimeOwners = append(s.chimeOwners, owners...)
-			s.chimeCtx.own(owners)
-			return
-		}
-		pcm, event := AnswerChime(), "answer_chime"
-		if hands {
-			pcm, event = HandChime(), "hand_chime"
-		}
-		sessionID := owners[len(owners)-1].SessionID
-		var meeting context.Context
-		if s.cfg.Meeting != nil && sessionID != "" {
-			meeting = s.cfg.Meeting(sessionID)
-		}
-		ctx := newSoundContext(s.ctx, meeting, owners)
-		s.chimeCancel, s.chimeCtx, s.chimeHands, s.chimeOwners = ctx.cancel, ctx, hands, owners
-		s.spawn(func() {
-			pb, err := s.playChime(ctx, pcm, func(at monoclock.Stamp) { s.timing(event, sessionID, at) })
-			if err == nil {
-				s.mu.Lock()
-				if ctx == s.chimeCtx {
-					s.chimeDraining = true
-				}
-				s.mu.Unlock()
-				// Its owners keep it until the speaker has played its last
-				// frame, however late: only then has it sounded, and until then
-				// their going cuts it (endOrphanSoundsLocked).
-				err = pb.Drain(ctx)
-			}
-			ctx.cancel()
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			if ctx != s.chimeCtx {
-				return // cut meanwhile
-			}
-			s.chimeCancel, s.chimeCtx, s.chimeOwners, s.chimeDraining = nil, nil, nil, false
-			if err != nil {
-				// Its own authority ended it (its meeting, or the membership of
-				// its last hand): what is still queued of it plays no further.
-				s.cancelChimeLocked()
-			}
-		})
-		return
-	}
-	if holdAnswers {
-		return // an answer speaks by itself only once no never mind waits
-	}
-	quietSince := s.lastHeard
-	for _, t := range []time.Time{s.voiceEnded, s.chimedAt} {
-		if t.After(quietSince) {
-			quietSince = t
-		}
-	}
-	if s.voiceSpeaking || now.Sub(quietSince) < s.cfg.SilenceWait {
-		return
-	}
-	for _, p := range s.pending {
-		if !p.needsInvite {
-			if ex := s.ex; ex != nil {
-				s.endLocked(ex, false, "a holder's answer takes the floor")
-			}
-			s.speakLocked(p, now)
-			return
-		}
-	}
-}
-
-// idleLocked reports whether ex holds the floor only by its follow-up window,
-// with no turn begun, no tool call and no speech: a held answer may then
-// sound and speak without waiting for the window to run out.
-func (s *Supervisor) idleLocked(ex *exchange) bool {
-	if ex.ended || ex.answer != nil || s.voiceSpeaking {
-		return false
-	}
-	if ex.drives {
-		return ex.followUpTimer != nil && ex.toolCalls == 0
-	}
-	return ex.followUp && !ex.answering && s.turnOf(ex) == ""
-}
-
-// stopLocked ends the exchange holding the floor for reason, and makes every
-// held answer wait for an invitation.
-func (s *Supervisor) stopLocked(reason string) {
-	stamp := monoclock.Now()
-	now := stamp.Wall
-	s.lastStopAt = now
-	sessionID := s.cfg.Session()
-	if s.ex != nil && s.ex.x.SessionID != "" {
-		sessionID = s.ex.x.SessionID
-	}
-	s.timing("stop", sessionID, stamp, "reason", reason)
-	for _, p := range s.pending {
-		p.needsInvite = true
-	}
-	// The notification sounds stop with the rest, even one whose playback
-	// has not begun; a stop is heard as dismissing them, so they do not sound
-	// again for it.
-	s.cutChimeLocked(false)
-	if ex := s.ex; ex != nil {
-		s.endLocked(ex, true, reason)
-	}
-}
-
-// endLocked ends ex. cut says a stop or a barge-in ended it: its voice and
-// chime are cut at once, and a held answer cut within ReplayWindow stays
-// pending. An exchange whose context already ended, as a meeting's end ends
-// it before its callback runs, has its voice and chime cut too, with no
-// replay: a refused write stops none of the samples the speaker holds.
-func (s *Supervisor) endLocked(ex *exchange, cut bool, reason string) {
-	if ex.ended {
-		return
-	}
-	s.takeBackLocked(ex) // the exchange's last parse is final: no later segment of it can restore what it cut
-	silence := cut || ex.ctx.Err() != nil
-	// Its session settles as it ends: the start it waited for, if that start
-	// has settled by now, is its, whatever session is current. One that never
-	// settled leaves its session unknown: the timing events held for it
-	// report with none, and the log says so.
-	s.sessionLocked(ex)
-	if ex.x.SessionID == "" && len(ex.unsent) > 0 {
-		s.logf("voice: the exchange ended before its recording session (start %d) settled; its %d held timing lines name no session, as its session is unknown", ex.openSeq+1, len(ex.unsent))
-	}
-	// The question log's turn ends with ex: cut by a stop, a barge-in or the
-	// meeting's end, unless a never mind or a failure ended it (endedAs). An
-	// answer of a driving voice that no speech of its own played, at an end
-	// with no cut, as the follow-up window's, is unconfirmed: nothing failed,
-	// and nothing shows it was spoken (answerSpeechLocked).
-	how := ex.endedAs
-	if how == "" && silence {
-		how = OutcomeStopped
-	}
-	for _, q := range slices.Clone(ex.questions) {
-		cut := how
-		if cut == "" && ex.drives && q.answered && !q.playing {
-			cut = OutcomeUnconfirmed
-		}
-		s.settleQuestionLocked(ex, q, cut)
-	}
-	ex.ended = true
-	s.roomChangedLocked(ex) // a delegation waiting for a final ends its wait
-	if ex.unbindMeeting != nil {
-		ex.unbindMeeting()
-	}
-	s.sendUnsentLocked(ex)
-	if ex.timer != nil {
-		ex.timer.Stop()
-	}
-	if ex.idle != nil {
-		ex.idle.Stop()
-	}
-	if s.ex == ex {
-		s.ex = nil
-		close(s.floor)
-	}
-	s.cfg.Tap.CloseOut()
-	if dropped := s.cfg.Tap.Dropped() - ex.dropsAtOpen; dropped > 0 {
-		s.logf("voice: the tap dropped %d frames of room audio the voice read too slowly", dropped)
-	}
-	if p := ex.answer; cut && p != nil && !p.line {
-		switch {
-		case ex.spokeAt.IsZero() || time.Since(ex.spokeAt) < s.cfg.ReplayWindow:
-			s.waitAgainLocked(p)
-		case p.hand != nil:
-			s.handDoneLocked(p, HandSpoken)
-		default:
-			s.spawn(func() { s.spoken(p.TaskID) })
-		}
-	}
-	sess := ex.session
-	s.logf("voice: exchange ended (%s)", reason)
-	// Its context first, then the speaker, both at once under the lock: a
-	// chime or a speech whose playback begins after this cannot play, and a
-	// cut landing late can never end the next exchange's chime. The voice's
-	// own interrupt and close may wait on its vendor, so they run apart.
-	ex.cancel()
-	if silence {
-		s.cfg.Speaker.Cancel(audio.InputVoice)
-		s.cutChimeLocked(true)
-	}
-	s.spawn(func() {
-		if sess == nil {
-			return
-		}
-		if silence {
-			sess.Interrupt()
-		}
-		if err := sess.Close(); err != nil {
-			s.logf("voice: close the voice: %v", err)
-		}
-	})
-}
-
-// takeFloorLocked makes ex the exchange holding the floor, and cuts other
-// speech on the voice input, such as POST /api/tts/speak, whether or not it
-// has sounded yet, and the answer sound. Speech begun after this waits for
-// the floor (WithFloor).
-func (s *Supervisor) takeFloorLocked(ex *exchange) {
-	s.ex = ex
-	s.floor = make(chan struct{})
-	s.cfg.Speaker.Cancel(audio.InputVoice)
-	s.cutChimeLocked(true) // a notification sound gives way to the exchange, and sounds again after it
-}
-
-// noteLocked queues a /ws event for ex, once per kind.
-func (s *Supervisor) noteLocked(ex *exchange, kind, sessionID string) {
+// noteLocked sends a /ws event of ex, once per kind, held until ex has its
+// session.
+func (l *Loop) noteLocked(ex *loopExchange, kind string) {
 	if ex.notified[kind] {
 		return
 	}
 	ex.notified[kind] = true
-	select {
-	case s.notes <- [2]string{kind, sessionID}:
-	default:
-		s.logf("voice: dropped a %s event", kind)
-	}
-}
-
-func (s *Supervisor) sendNotes() {
-	for {
-		select {
-		case n := <-s.notes:
-			s.cfg.Notify(n[0], n[1])
-		case <-s.ctx.Done():
-			return
-		}
-	}
-}
-
-// onAudible reports in the timing log when a sound on any of the speaker's
-// inputs, the chime's or the voice's, left the speaker's buffer for the
-// device, by the stream's own account (audio.AudibleEvent): the acceptance
-// driver times the answer against the chime in one recording of the room,
-// and the device's latency, the same for both, cancels. The line is stamped
-// at that instant on both clocks (AudibleEvent.At), so its at_mono_ns is its
-// audible_mono_ns, CLOCK_MONOTONIC, the driver's clock. It names its speech
-// (speech), as the voice's first_audio and speech_end lines do, so that the
-// driver times an answer by its own speech's line, not another's. A line
-// heard during an exchange names its session, held until it has one, as its
-// other timing lines are (exTimingLocked); any other names the session now.
-func (s *Supervisor) onAudible(e *audio.AudibleEvent) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	kv := []any{"input", e.Input, "speech", e.Speech, "audible_mono_ns", e.At.Mono, "audible_lead_ns", e.Lead, "audible_err_ns", e.Err, "disruptions", e.Disruptions}
-	if s.ex != nil {
-		s.exTimingLocked(s.ex, "audible", e.At, kv...)
+	if !ex.bound {
+		ex.unsentNote = append(ex.unsentNote, kind)
 		return
 	}
-	s.timing("audible", s.sessionNow(), e.At, kv...)
+	l.notifyLocked(kind, ex.sessionID)
 }
 
-// onSpeech follows the voice input's speech, for barge-in and the own-speech
-// filter. A speech is the exchange's whose playback started it, as the
-// speaker's report says (audio.SpeechEvent.Owner), whenever the report
-// comes: the exchange may have ended, and others taken the floor, since. A
-// speech no exchange's playback started, such as POST /api/tts/speak, is no
-// exchange's. speechEx is the exchange whose speech plays now, for barge-in.
-func (s *Supervisor) onSpeech(e *audio.SpeechEvent) {
+func (l *Loop) notifyLocked(kind, sessionID string) {
+	if notify := l.cfg.Notify; notify != nil {
+		l.effects.push(func() { notify(kind, sessionID) })
+	}
+}
+
+// onSpeech times the voice's speech on the speaker: its first audio in an
+// exchange, and each speech's end, naming the exchange it began in.
+func (l *Loop) onSpeech(e *audio.SpeechEvent) {
 	if e.Input != audio.InputVoice {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.voiceSpeaking = e.Started
+	_, voice := e.Owner.(uint64) // a voice's speech names its id (K1)
+	if !voice {
+		return
+	}
+	l.mu.Lock()
+	defer l.unlock()
 	at := monoclock.Stamp{Wall: e.At, Mono: e.AtMono}
-	ex, _ := e.Owner.(*exchange)
-	_, loopSpeech := e.Owner.(uint64)
-	if ex != nil {
-		s.sessionLocked(ex)
-	}
 	if e.Started {
-		s.speechEx = ex
-		s.voiceStarted, s.voiceMono = e.At, e.AtMono
-		s.speechSession = nil
-		if ex == nil {
-			id := s.sessionNow()
-			s.speechSession = &id
+		if ex := l.ex; ex != nil && voice {
+			l.speeches[e.Speech] = ex
+			if !ex.firstAudio {
+				ex.firstAudio = true
+				l.exTimingLocked(ex, "first_audio", at, "speech", e.Speech)
+			}
 		}
+		return
+	}
+	if ex, ok := l.speeches[e.Speech]; ok {
+		delete(l.speeches, e.Speech)
+		l.exTimingLocked(ex, "speech_end", at, "speech", e.Speech)
+		return
+	}
+	l.timingLocked("speech_end", l.sessionNow(), at, "speech", e.Speech)
+}
+
+// onAudible writes an "audible" timing line when a sound on any of the
+// Output's inputs, the chime's or the voice's, left its buffer for the
+// device, by the stream's own account (audio.AudibleEvent): the acceptance
+// driver times the answer against the chime in one recording of the room,
+// and the device's latency, the same for both, cancels. The line is stamped
+// at that instant on both clocks, so its at_mono_ns is its audible_mono_ns,
+// and names its speech, as first_audio and speech_end do. A line heard while
+// an exchange is open names that exchange's session, held until it has one
+// (exTimingLocked); any other names the session now.
+func (l *Loop) onAudible(e *audio.AudibleEvent) {
+	l.mu.Lock()
+	defer l.unlock()
+	kv := []any{"input", e.Input, "speech", e.Speech, "audible_mono_ns", e.At.Mono, "audible_lead_ns", e.Lead, "audible_err_ns", e.Err, "disruptions", e.Disruptions}
+	if ex := l.ex; ex != nil {
+		l.exTimingLocked(ex, "audible", e.At, kv...)
+		return
+	}
+	l.timingLocked("audible", l.sessionNow(), e.At, kv...)
+}
+
+// --- what the room said ---
+
+// hear takes t's text into ex's heard text: a final joins it, an interim
+// stands for what follows the last final.
+func (ex *loopExchange) hear(t *Transcript, text string) {
+	text = strings.TrimSpace(text)
+	if t.IsFinal {
+		if text != "" {
+			ex.finals = append(ex.finals, text)
+		}
+		ex.interim = ""
 	} else {
-		s.speechEx = nil
-		s.voiceEnded = time.Now()
-		switch {
-		case loopSpeech: // the loop records its own speech's end
-		case ex != nil:
-			s.exTimingLocked(ex, "speech_end", at, "speech", e.Speech)
-		case s.speechSession != nil:
-			s.timing("speech_end", *s.speechSession, at, "speech", e.Speech)
-		default: // it began before the Supervisor listened
-			s.timing("speech_end", s.sessionNow(), at, "speech", e.Speech)
-		}
-		s.speechSession = nil
+		ex.interim = text
 	}
-	if ex == nil {
-		return
-	}
-	ex.playLocked(e)
-	s.touchLocked(ex)
-	if ex.drives {
-		s.driverSpeechLocked(ex, e.Started, e.Cancelled, e.At)
-	}
-	// The first audio's and the fact's timings are a running exchange's: a
-	// late report of an ended exchange's speech carries only its spoken.
-	if !e.Started || ex.ended {
-		return
-	}
-	// A start reported late, of a speech begun before the turn was asked, is
-	// no audio of its answer.
-	for _, q := range ex.questions {
-		if q.firstAudio.IsZero() && !e.At.Before(q.q.AskedAt) {
-			q.firstAudio = e.At
-		}
-	}
-	if !ex.turnAt.IsZero() && !ex.firstOutDone {
-		ex.firstOutDone = true
-		s.exTimingLocked(ex, "first_audio", at, "speech", e.Speech)
-		s.logf("voice: first spoken audio %v after the turn ended", e.At.Sub(ex.turnAt).Round(time.Millisecond))
-	}
-	if ex.factPending {
-		ex.factPending, ex.factDone = false, true
-		s.exTimingLocked(ex, "fact_audio", at)
+	ex.heardTo = t.endsAt()
+	if ex.heardFrom.IsZero() {
+		ex.heardFrom = t.At
 	}
 }
 
-// addOwnLocked keeps the words of text, which Wispr speaks, for the own-speech
-// filter. It forgets the words of lines said more than ownWordsKept before
-// now, or before the exchange holding the floor began, or its latest cut, or
-// its oldest span, whichever is earliest: a word said in a span is matched
-// against the lines said up to ownWordsKept before that span began
-// (ownSetLocked), a span can begin with its start event still queued, and an
-// echo of an old speech, however late its result, must still be found its
-// own.
-func (s *Supervisor) addOwnLocked(text string, now time.Time) {
+// heardText is what the room said in ex so far, and when, by capture.
+func (ex *loopExchange) heardText() (string, time.Time, time.Time) {
+	parts := slices.Clone(ex.finals)
+	if ex.interim != "" {
+		parts = append(parts, ex.interim)
+	}
+	return strings.Join(parts, " "), ex.heardFrom, ex.heardTo
+}
+
+// dropHeard forgets what the room said in ex.
+func (ex *loopExchange) dropHeard() {
+	ex.finals, ex.interim, ex.heardFrom, ex.heardTo = nil, "", time.Time{}, time.Time{}
+	ex.said = nil
+}
+
+func (l *Loop) keepRecentLocked(t *Transcript, now time.Time) {
+	speaker := -1
+	if len(t.Words) > 0 {
+		speaker = t.Words[0].Speaker
+	}
+	l.recent = append(l.recentLocked(now), TurnText{Speaker: speaker, Text: strings.TrimSpace(t.Text), At: now})
+}
+
+// recentLocked is the room's finals of the last recentKept.
+func (l *Loop) recentLocked(now time.Time) []TurnText {
+	return recentWithin(l.recent, now)
+}
+
+// recentWithin is the finals of recent that came within recentKept before now.
+func recentWithin(recent []TurnText, now time.Time) []TurnText {
+	var kept []TurnText
+	for _, r := range recent {
+		if now.Sub(r.At) < recentKept {
+			kept = append(kept, r)
+		}
+	}
+	return kept
+}
+
+// addOwnLocked keeps the words of text, which Wispr says, for the own-speech
+// filter.
+func (l *Loop) addOwnLocked(text string, now time.Time, speech uint64) {
 	words := map[string]bool{}
 	for _, w := range strings.Fields(text) {
 		if n := normWord(w); n != "" {
 			words[n] = true
 		}
 	}
-	base := now
-	if ex := s.ex; ex != nil {
-		from := ex.wakeAt
-		if ex.cutAt.After(from) {
-			from = ex.cutAt
-		}
-		if len(ex.played) > 0 && ex.played[0].from.Before(from) {
-			from = ex.played[0].from
-		}
-		if !from.IsZero() && from.Before(base) {
-			base = from
-		}
-	}
-	horizon := base.Add(-ownWordsKept)
-	kept := s.own[:0]
-	for _, o := range s.own {
-		if o.at.After(horizon) {
-			kept = append(kept, o)
-		}
-	}
-	kept = append(kept, ownWords{words: words, at: now})
-	s.own = kept
+	horizon := now.Add(-ownWordsKept)
+	l.own = slices.DeleteFunc(l.own, func(o ownWords) bool { return !o.at.After(horizon) })
+	l.own = append(l.own, ownWords{words: words, at: now, speech: speech})
 }
 
-// ownSetLocked returns the words of Wispr's lines that words said at said,
-// by when they were captured (Transcript.saidBy), could be heard back from:
-// if it was speaking, or had stopped less than echoHold before; else nil. A
-// word said in, or just after, a speech of the exchange holding the floor
-// matches the lines said from ownWordsKept before that speech began,
-// however long it played. A word said where no span is kept, as after a
-// cut, matches the lines said up to ownWordsKept before it. A line the
-// Supervisor read after the speech ended still matches: a voice's text can
-// be read late, after its audio played, so the line is kept by when it was
-// read, which can hide a talk-over by a later line with the same words, as
-// on main.
-func (s *Supervisor) ownSetLocked(said time.Time) map[string]bool {
-	if !s.voiceSpeaking && said.Sub(s.voiceEnded) >= echoHold {
-		return nil
+// ownLocked reports whether words, said at said, are Wispr's own heard back:
+// said while its voice played, or within echoHold of its end, and most of
+// them words it said.
+func (l *Loop) ownLocked(words []Word, said time.Time) bool {
+	if len(words) == 0 {
+		return false
+	}
+	speaking := slices.ContainsFunc(l.talks, func(tk *talk) bool { return tk.speaking && !tk.held })
+	if !speaking && said.Sub(l.ended) >= echoHold {
+		return false
 	}
 	from := said.Add(-ownWordsKept)
-	if s.ex != nil {
-		if sp, ok := s.ex.spanBefore(said); ok {
-			from = sp.from.Add(-ownWordsKept)
-		}
-	}
 	set := map[string]bool{}
-	for _, o := range s.own {
+	for _, o := range l.own {
 		if o.at.After(from) {
 			for w := range o.words {
 				set[w] = true
 			}
 		}
-	}
-	return set
-}
-
-// ownLocked reports whether words, said at said, are Wispr's own, heard
-// back: most of them are words it is speaking, or just spoke.
-func (s *Supervisor) ownLocked(words []Word, said time.Time) bool {
-	set := s.ownSetLocked(said)
-	if len(set) == 0 || len(words) == 0 {
-		return false
 	}
 	matched := 0
 	for _, w := range words {
@@ -3548,1310 +2859,151 @@ func (s *Supervisor) ownLocked(words []Word, said time.Time) bool {
 	return matched*10 >= 6*len(words)
 }
 
-// overWord is a word said over the voice, by its start and end on the
-// capture clock (Word.At).
-type overWord struct {
-	at, endAt time.Time
-}
-
-// bargesIn reports two words, not backchannels and not Wispr's own, that
-// start within bargeInGap of each other, each said while ex's voice played
-// since its latest cut (talksOver): two of t, or carried, the last such word
-// of the final result before t, then one of t said after it ended. Words are
-// spaced by when they were captured, not by their places in Deepgram's
-// stream, which a drop of the send queue or a new socket moves; a word with
-// no capture time pairs only within its result, by its socket start. A word
-// of t that starts before the carried word ended, or with it, is that word's
-// audio again, however short, and no second word. It also returns t's last
-// such timed word, read to the end of t also once a pair is found: a final
-// read while the voice is quiet carries it to the voice's next speech. The
-// words of the question the voice answers were said before it played,
-// whenever their result comes: Deepgram can send it seconds after the voice
-// began, and they talk over nothing.
-func bargesIn(t *Transcript, own map[string]bool, ex *exchange, carried *overWord) (bool, *overWord) {
-	if carried != nil && !ex.talksOver(carried.at) {
-		carried = nil
-	}
-	cut := false
-	var prev *Word
-	var last *overWord
-	for i := range t.Words {
-		w := &t.Words[i]
-		n := normWord(w.Text)
-		at := t.heardAt(w)
-		if n == "" || backchannels[n] || own[n] || !ex.talksOver(at) {
-			continue
-		}
-		if !w.At.IsZero() {
-			cur := &overWord{at: w.At, endAt: w.At.Add(time.Duration(math.Round((w.End - w.Start) * float64(time.Second))))}
-			if carried != nil && cur.at.After(carried.at) && !cur.at.Before(carried.endAt) && cur.at.Sub(carried.at) <= bargeInGapDuration {
-				cut = true
-			}
-			last = cur
-		}
-		if prev != nil && startedNear(prev, w) {
-			cut = true
-		}
-		prev = w
-	}
-	return cut, last
-}
-
-// bargeInGapDuration is bargeInGap as a duration.
-const bargeInGapDuration = time.Duration(bargeInGap * float64(time.Second))
-
-// startedNear reports whether b, a word of the same result after a, started
-// within bargeInGap of it: by when each was captured when both were timed,
-// else by their socket starts, on the one socket a result comes from.
-func startedNear(a, b *Word) bool {
-	if !a.At.IsZero() && !b.At.IsZero() {
-		d := b.At.Sub(a.At)
-		return d >= 0 && d <= bargeInGapDuration
-	}
-	return b.Start-a.Start <= bargeInGap
-}
-
-// heardAt is when w, a word of t or nil, was said: when its start was
-// captured, or, untimed, when its result arrived.
-func (t *Transcript) heardAt(w *Word) time.Time {
-	if w == nil || w.At.IsZero() {
-		return t.At
-	}
-	return w.At
-}
-
-// saidBy is when t's last word was said, by its capture time (heardAt), or
-// when t came with no words: the own-speech filter asks whether the voice
-// could be heard back then, not when the result arrived, which can be
-// seconds later.
-func (t *Transcript) saidBy() time.Time {
-	if len(t.Words) == 0 {
-		return t.At
-	}
-	var by time.Time
-	for i := range t.Words {
-		if at := t.heardAt(&t.Words[i]); at.After(by) {
-			by = at
-		}
-	}
-	return by
-}
-
-// endsAt is when t's last word ended, by capture (heardAt and its length),
-// or when t came with no words: where a speech_final on it ends the
-// utterance.
-func (t *Transcript) endsAt() time.Time {
-	if len(t.Words) == 0 {
-		return t.At
-	}
-	last := &t.Words[len(t.Words)-1]
-	return t.heardAt(last).Add(time.Duration(math.Round((last.End - last.Start) * float64(time.Second))))
-}
-
-// saidAfter reports whether a word of t was said after since.
-func (t *Transcript) saidAfter(since time.Time) bool {
-	if len(t.Words) == 0 {
-		return t.At.After(since)
-	}
-	for i := range t.Words {
-		if t.heardAt(&t.Words[i]).After(since) {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *Supervisor) keepRecentLocked(t *Transcript, now time.Time) {
-	speaker := -1
-	if len(t.Words) > 0 {
-		speaker = t.Words[0].Speaker
-	}
-	kept := s.recent[:0]
-	for _, r := range s.recent {
-		if now.Sub(r.At) < recentKept {
-			kept = append(kept, r)
-		}
-	}
-	s.recentSeq++
-	s.recentOf = t
-	kept = append(kept, TurnText{Speaker: speaker, Text: strings.TrimSpace(t.Text), At: now, seq: s.recentSeq})
-	s.recent = kept
-}
-
-// takeBackLocked makes ex's last cut of the room's recent words final, in the
-// Supervisor's own and the exchange's (withTexts): no later answer, of this
-// exchange or a later one, hears words the room cancelled (Main, after Sol's
-// tenth review of #191). It runs only as ex ends (endLocked), when no later
-// segment of ex can restore what the parse cut. Until then the history is a
-// view of the retained segments (cutTextsLocked), never a deletion: a
-// quotation still open when its "cancel" is heard may close later, and the
-// words it quoted are no take-back (Main, after Sol's thirteenth and
-// twenty-second reviews of #191). Only ex's finals' own entries change, never
-// another speaker's or another exchange's matching words (Sol's eleventh
-// review). Words older than recentKept leave the history as they age
-// (recentLocked), cut or not.
-func (s *Supervisor) takeBackLocked(ex *exchange) {
-	s.dropRecentLocked(ex, s.cutTextsLocked(ex))
-}
-
-// cutTextsLocked is the room's recent words as the model may read them now:
-// each of ex's finals as the one parse over every segment ex holds leaves it
-// (historyTextsLocked). The model's history and the request are cut by that
-// same parse, so words withdrawn from one leave the other (Sol's twenty-first
-// review of #191, finding 4), and words a closing quote restores to one come
-// back to the other (Sol's twenty-second review).
-func (s *Supervisor) cutTextsLocked(ex *exchange) map[uint64]string {
-	return s.historyTextsLocked(ex)
-}
-
-// roomOf is ex's Exchange.Room: the asker's words and the room's recent
-// words as a model may read them when a voice calls it, under s.mu, so a
-// send after Open never repeats words the room took back since (Main, after
-// Sol's fifteenth review of #191). The recent words are the retained store as
-// it is now, aged and cut by the one parse (modelViewLocked), as the answer
-// tool reads them, never the copy ex opened with: a final retained since is
-// in them, and an entry past its two minutes is not (Sol's twenty-third
-// review of #191). The asker's words are ex's current turn after its last
-// take-back (askerNowLocked). The request is the turn's unclaimed finals
-// (requestLocked), read with the Changed that closes at the view's next
-// change, so no change falls between the two.
-func (s *Supervisor) roomOf(ex *exchange) func() RoomView {
-	return func() RoomView {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if ex.ended || ex.ctx.Err() != nil {
-			return RoomView{}
-		}
-		now := ex.x
-		now.Recent = s.recentLocked()
-		x := s.modelViewLocked(ex, &now)
-		if asker := s.askerNowLocked(ex); asker != "" {
-			x.AskerTurn = asker
-		}
-		return RoomView{
-			Live: true, Asker: x.AskerTurn, Recent: x.Recent, Revision: ex.roomRevision, TakeBacks: ex.takeBacks,
-			Turn: ex.x.Turn, Request: s.requestLocked(ex), Changed: s.roomChangesLocked(ex),
-		}
-	}
-}
-
-// claimOf is ex's Exchange.Claim: it commits the request of turn at
-// revision, if that is still ex's current request, and marks the exact spans
-// of the finals it holds as sent. A view read before a later final, a
-// take-back, a new turn or another delegation's claim no longer matches, so
-// it claims nothing and its voice reads the room again.
-func (s *Supervisor) claimOf(ex *exchange) func(turn, revision uint64) bool {
-	return func(turn, revision uint64) bool {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if ex.ended || ex.ctx.Err() != nil || turn != ex.x.Turn || revision != ex.roomRevision {
-			return false
-		}
-		spans := s.requestSpansLocked(ex)
-		words := s.requestLocked(ex)
-		if len(spans) == 0 || words == "" {
-			return false
-		}
-		var span [2]time.Time // when the claimed words were said, for the question log
-		for i, sp := range spans {
-			own := &ex.owned[sp.final]
-			own.sent = sp.from
-			if i == 0 || own.from.Before(span[0]) {
-				span[0] = own.from
-			}
-			if i == 0 || own.end.After(span[1]) {
-				span[1] = own.end
-			}
-		}
-		if ex.claimedWords == nil {
-			ex.claimedWords = map[string]int{}
-		}
-		ex.claimedWords[words]++
-		if ex.claimedSpans == nil {
-			ex.claimedSpans = map[string][][2]time.Time{}
-		}
-		ex.claimedSpans[words] = append(ex.claimedSpans[words], span)
-		ex.lastAsked = words
-		s.roomChangedLocked(ex)
-		return true
-	}
-}
-
-// ownedFinal is one of the exchange's finals as its requests own it: its
-// turn, its words, when they ended, the room's recent entry that holds them
-// (seq, 0 for none), and how much of them a request already sent or the voice
-// already answered.
-type ownedFinal struct {
-	turn    uint64
-	seq     uint64
-	from    time.Time // when its words began, by capture, for the question log
-	end     time.Time // when its words ended, as Deepgram timed them
-	arrived time.Time // when the final reached the Supervisor
-	text    string
-	// sent is where the words a claimed request sent begin: text[sent:] was
-	// sent, text[:sent] was not. len(text) when none of it was sent, 0 when
-	// all of it was, or when the voice answered it by itself. A request sends
-	// a final's surviving words up to sent, which is always a suffix of what
-	// survives, so one number keeps the whole record.
-	sent int
-}
-
-// requestSpan is the part of ex.owned[final] a request asks: text[from:sent].
-type requestSpan struct{ final, from int }
-
-// requestLocked is ex's current request (RoomView.Request): the words of its
-// finals that survive the take-back rule and that no claimed request sent,
-// joined in order and keys written (requestSpansLocked).
-func (s *Supervisor) requestLocked(ex *exchange) string {
-	var words []string
-	for _, sp := range s.requestSpansLocked(ex) {
-		f := ex.owned[sp.final]
-		words = append(words, f.text[sp.from:f.sent])
-	}
-	return s.keysOfLocked(ex, &ex.requestKeys, strings.Join(strings.Fields(strings.Join(words, " ")), " "))
-}
-
-// cutLocked parses every final ex holds for take-backs and quotations, once
-// and in order, and returns where, in those finals joined one a line, the
-// words after the last take-back begin (0 for none). Turn endpoints are final
-// boundaries like any other, so a quotation opened in one turn and closed in a
-// later one keeps its "cancel" quoted text, and a take-back in a later turn
-// withdraws every earlier word no request asked (Sol's twenty-first review of
-// #191, finding 3). Finals a request already sent are parsed too, for the
-// quotations they open (Sol's twenty-second review,
-// TestParseLaneClaimedQuotePrefix). The request and the history are both
-// read from this one parse (requestSpansLocked, historyTextsLocked), each
-// time either is read.
-func (s *Supervisor) cutLocked(ex *exchange) int {
-	if len(ex.owned) == 0 || s.cfg.TakeBack == nil {
-		return 0
-	}
-	// The parse reads only the finals' words, which never change once kept,
-	// and ex.owned only grows: with no final since, the last parse stands.
-	// Every read of the request and the history comes here, under s.mu, which
-	// a speech's start waits for (Sol's twenty-third review of #191).
-	if ex.parsedOf != len(ex.owned) {
-		ex.parsedOf, ex.parsedCut = len(ex.owned), s.parseCutLocked(ex)
-	}
-	return ex.parsedCut
-}
-
-// parseCutLocked is cutLocked's parse of every final ex holds.
-func (s *Supervisor) parseCutLocked(ex *exchange) int {
-	texts := make([]string, 0, len(ex.owned))
-	for _, f := range ex.owned {
-		texts = append(texts, f.text)
-	}
-	finals := strings.Join(texts, "\n")
-	if rest, taken := s.cfg.TakeBack(finals); taken {
-		if !strings.HasSuffix(finals, rest) {
-			return len(finals) // a cut the finals cannot place owns nothing
-		}
-		return len(finals) - len(rest)
-	}
-	return 0
-}
-
-// requestSpansLocked is what ex's next request asks, owned by final and by
-// span, never by text (Sol's nineteenth, twentieth and twenty-first reviews
-// of #191): the words after the last take-back (cutLocked) that no request
-// sent and the voice did not answer by itself (Exchange.Answered). Words the
-// rule restores later, when a closing quote turns a provisional take-back
-// back into quoted text, were never sent, so they are asked; words already
-// sent never are. An earlier turn's unsent words stay pending, in order, each
-// turn whole. The one filter is the Supervisor's own backchannel list, the
-// words that never stop the voice: an earlier turn whose words to ask are
-// only those ("okay") is no request; the current turn is never filtered.
-func (s *Supervisor) requestSpansLocked(ex *exchange) []requestSpan {
-	cut := s.cutLocked(ex)
-	var spans []requestSpan
-	for start, at := 0, 0; start < len(ex.owned); {
-		turn := ex.owned[start].turn
-		var own []requestSpan
-		backchannel := true
-		end := start
-		for ; end < len(ex.owned) && ex.owned[end].turn == turn; end++ {
-			f := ex.owned[end]
-			if from := max(at, cut) - at; from < f.sent {
-				own = append(own, requestSpan{final: end, from: from})
-				for _, w := range strings.Fields(f.text[from:f.sent]) {
-					if n := normWord(w); n != "" && !backchannels[n] {
-						backchannel = false
-					}
-				}
-			}
-			at += len(f.text) + 1 // past the newline
-		}
-		if turn == ex.x.Turn || !backchannel {
-			spans = append(spans, own...)
-		}
-		start = end
-	}
-	return spans
-}
-
-// historyTextsLocked is the room's recent words as the model may read them
-// now (withTexts), derived from the same parse as the request (cutLocked)
-// each time it is read, never by deleting a provisional cut: a quotation
-// still open when its "cancel" is heard may close later and restore the
-// words that "cancel" seemed to take back (Sol's twenty-second review of
-// #191). Each of ex's finals shows its words from where the parse cut them or
-// where the words a request sent begin, whichever comes first: words a request
-// sent, or the voice answered by itself, stay, for they were said and
-// answered (Sol's twenty-first review, finding 4); words no request asked
-// before the last take-back do not. A final cut whole is left out.
-func (s *Supervisor) historyTextsLocked(ex *exchange) map[uint64]string {
-	texts := map[uint64]string{}
-	cut := s.cutLocked(ex)
-	for i, at := 0, 0; i < len(ex.owned) && at < cut; i++ {
-		f := ex.owned[i]
-		if from := min(cut-at, len(f.text), f.sent); f.seq != 0 && from > 0 {
-			texts[f.seq] = strings.TrimSpace(f.text[from:])
-		}
-		at += len(f.text) + 1
-	}
-	return texts
-}
-
-// answeredOf is ex's Exchange.Answered: the voice spoke by itself, with no
-// delegation open and nothing the client sent to explain it, so it answered
-// what the room said before at. Every final that reached the Supervisor
-// before at, or whose words ended before at, leaves the request, as if sent;
-// it stays in the history, for it was said. A final whose words ended before
-// at but that Deepgram sends later is born answered (Sol's twenty-first
-// review of #191, finding 1; Main). Arrival is the client's own clock and
-// always comes after the words it carries, so it is the order the client
-// knows; the words' end is what places a final still in flight.
-func (s *Supervisor) answeredOf(ex *exchange) func(at time.Time) {
-	return func(at time.Time) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if ex.ended || ex.ctx.Err() != nil {
-			return
-		}
-		if words := s.requestLocked(ex); words != "" {
-			ex.lastAsked = words // the question this speech answered
-		}
-		if at.After(ex.answeredTo) {
-			ex.answeredTo = at
-		}
-		changed := false
-		for i := range ex.owned {
-			if f := &ex.owned[i]; f.sent > 0 && (!f.arrived.After(at) || !f.end.After(at)) {
-				f.sent, changed = 0, true
-			}
-		}
-		if changed {
-			s.roomChangedLocked(ex)
-		}
-	}
-}
-
-// roomChangesLocked is the channel that closes at ex's next room change.
-func (s *Supervisor) roomChangesLocked(ex *exchange) <-chan struct{} {
-	if ex.roomChanged == nil {
-		ex.roomChanged = make(chan struct{})
-	}
-	return ex.roomChanged
-}
-
-// roomChangedLocked tells every reader of ex's room that it changed.
-func (s *Supervisor) roomChangedLocked(ex *exchange) {
-	if ex.roomChanged != nil {
-		close(ex.roomChanged)
-		ex.roomChanged = nil
-	}
-}
-
-// askerNowLocked is ex's current turn as a model may read it: its words
-// after the last take-back of its raw finals, keys written (turnOf).
-func (s *Supervisor) askerNowLocked(ex *exchange) string {
-	if finals := finalsOf(ex); s.cfg.TakeBack != nil && finals != "" {
-		if rest, taken := s.turnTakeBackLocked(ex, finals); taken {
-			return s.keysOfLocked(ex, &ex.askerKeys, strings.Join(strings.Fields(rest), " "))
-		}
-	}
-	return s.keysOfLocked(ex, &ex.askerKeys, strings.Join(append(ex.turn[:len(ex.turn):len(ex.turn)], ex.interim), " ")) // turnOf, kept
-}
-
-// turnTakeBackLocked is the take-back rule on finals, ex's current turn's
-// raw finals (finalsOf), parsed again only when those finals changed: every
-// Room read and every final ask for it, under s.mu, which a speech's start
-// waits for (Sol's twenty-third review of #191). The rule is a function of
-// its input alone, so the same finals give the same cut.
-func (s *Supervisor) turnTakeBackLocked(ex *exchange, finals string) (rest string, taken bool) {
-	if finals != ex.turnParsedFinals || ex.turnParsedFinals == "" {
-		rest, taken := s.cfg.TakeBack(finals)
-		ex.turnParsedFinals, ex.turnParsedRest, ex.turnParsedTaken = finals, rest, taken
-	}
-	return ex.turnParsedRest, ex.turnParsedTaken
-}
-
-// noteTakeBackLocked records a new take-back in ex's raw finals for
-// RoomView.TakeBacks. The cut through it is stable as later finals add what
-// follows it: TrimSpace makes a whole-turn take-back's later newline no new
-// take-back. A later distinct take-back changes the cut and counts once.
-func (s *Supervisor) noteTakeBackLocked(ex *exchange) {
-	if s.cfg.TakeBack == nil {
-		return
-	}
-	finals := finalsOf(ex)
-	rest, taken := s.turnTakeBackLocked(ex, finals)
-	if !taken {
-		ex.takeBackCut = ""
-		return
-	}
-	cut := finals
-	if rest != "" {
-		cut = strings.TrimSuffix(finals, rest)
-	}
-	cut = strings.TrimSpace(cut)
-	if cut != "" && cut != ex.takeBackCut {
-		ex.takeBacks++
-		ex.takeBackCut = cut
-	}
-}
-
-// modelViewLocked is a copy of from, an exchange of ex, as every model and
-// vendor reads it: the room's recent words (Recent) cut by the one parse over
-// every final ex holds (cutTextsLocked), and the asker's words (AskerTurn)
-// with what ex's current turn took back left out (Main, after Sol's
-// fourteenth and twenty-second reviews of #191). The retained history and
-// the raw finals (Finals, Reply) stay as they were until the exchange ends
-// (takeBackLocked): a quotation still open may close and make its "cancel"
-// no take-back. Every copy of an exchange the Supervisor hands out is this
-// view: a voice's Open, the Concierge's Heard and Answer, and the answer
-// tool; a voice's later sends read it through Exchange.Room (roomOf).
-func (s *Supervisor) modelViewLocked(ex *exchange, from *Exchange) Exchange {
-	x := *from
-	if s.cfg.TakeBack == nil {
-		return x
-	}
-	x.Recent = withTexts(x.Recent, s.cutTextsLocked(ex))
-	if finals := finalsOf(ex); x.AskerTurn != "" && finals != "" {
-		if rest, taken := s.turnTakeBackLocked(ex, finals); taken {
-			x.AskerTurn = s.keysOfLocked(ex, &ex.askerKeys, strings.Join(strings.Fields(rest), " "))
-		}
-	}
-	return x
-}
-
-// neverMindTurnLocked drops from the room's recent words the question
-// "Wispr, never mind" cancels: ex's turn not yet answered, whose finals the
-// answer would have read (cutWords).
-func (s *Supervisor) neverMindTurnLocked(ex *exchange) {
-	if ex.newTurn {
-		return // the voice spoke since: that turn was answered
-	}
-	_, seqs := ex.cutWords()
-	texts := map[uint64]string{}
-	for _, seq := range seqs {
-		if seq != 0 {
-			texts[seq] = ""
-		}
-	}
-	s.dropRecentLocked(ex, texts)
-}
-
-// dropRecentLocked gives the room's recent words, the Supervisor's and ex's,
-// the texts texts names (withTexts).
-func (s *Supervisor) dropRecentLocked(ex *exchange, texts map[uint64]string) {
-	if len(texts) == 0 {
-		return
-	}
-	s.recent = withTexts(s.recent, texts)
-	ex.x.Recent = withTexts(ex.x.Recent, texts)
-}
-
-// cutWords is the room's finals the answer cuts at a take-back, one an
-// element, and each one's entry in the room's recent words: after Wispr's
-// own question, for a voice that drives its turn, the whole reply since it
-// (Exchange.Reply), else the turn.
-func (ex *exchange) cutWords() ([]string, []uint64) {
-	if ex.drives && ex.askedBack && len(ex.reply) > 0 {
-		return ex.reply, ex.replySeqs
-	}
-	return ex.turn, ex.turnSeqs
-}
-
-// withTexts is recent, a new slice, with each entry texts names given its
-// text there, and left out where that text is "".
-func withTexts(recent []TurnText, texts map[uint64]string) []TurnText {
-	out := make([]TurnText, 0, len(recent))
-	for _, r := range recent {
-		if text, ok := texts[r.seq]; ok {
-			if text == "" {
-				continue
-			}
-			r.Text = text
-		}
-		out = append(out, r)
-	}
-	return out
-}
-
-// recentLocked is the transcript of the last recentKept, pruned by age as it
-// is read: nothing may have been heard since to prune it.
-func (s *Supervisor) recentLocked() []TurnText {
-	var kept []TurnText
-	now := time.Now()
-	for _, r := range s.recent {
-		if now.Sub(r.At) < recentKept {
-			kept = append(kept, r)
-		}
-	}
-	return kept
-}
-
-// wakeStart is the start on the socket of the wake phrase's first word in t.
-func wakeStart(t *Transcript, m transcript.Match) float64 {
-	if w := wakeWord(t, m); w != nil {
-		return w.Start
-	}
-	return 0
-}
-
-// wakeWord is the wake phrase's first word in t, or t's first word when the
-// words do not line up with the text; nil when t has no words.
-func wakeWord(t *Transcript, m transcript.Match) *Word {
-	if len(t.Words) == 0 {
-		return nil
-	}
-	rest := len(strings.Fields(m.Rest))
-	phrase := len(strings.Fields(m.Phrase))
-	i := len(t.Words) - rest - phrase
-	if i < 0 || i >= len(t.Words) {
-		i = 0
-	}
-	return &t.Words[i]
-}
-
-// wakeLag is how far back from the end of t's audio the wake word started:
-// the tap replays that much, so the voice hears no audio from before it.
-func wakeLag(t *Transcript, m transcript.Match) time.Duration {
-	if len(t.Words) == 0 {
-		return 0
-	}
-	lag := t.Words[len(t.Words)-1].End - wakeStart(t, m)
-	return max(0, time.Duration(lag*float64(time.Second)))
-}
-
-// nameAt reports whether words hold the name at stream time at, within
-// finalMoves.
-func (s *Supervisor) nameAt(words []Word, at float64) bool {
-	for _, w := range words {
-		if moved(w.Start, at) && s.wake.IsName(w.Text) {
-			return true
-		}
-	}
-	return false
-}
-
-// sameStart reports whether two results' wake words are one word: Deepgram's
-// final may move it by up to finalMoves, and a later call starts later still.
-func sameStart(a, b float64) bool {
-	return moved(a, b)
-}
-
-// sameCall reports whether the wake word of m in t is the call ex answers:
-// by when each was captured, within finalMoves, when both were timed, else by
-// their starts on the socket (sameStart). A new socket restarts the socket's
-// stream, so a new call there can start where the call did.
-func (ex *exchange) sameCall(t *Transcript, m transcript.Match) bool {
-	if said := wakeSaidAt(t, m); !said.IsZero() && !ex.wakeSaid.IsZero() {
-		return (said.Sub(ex.wakeSaid)).Abs() <= finalMovesDuration
-	}
-	return sameStart(ex.wakeStart, wakeStart(t, m))
-}
-
-// finalMovesDuration is finalMoves as a duration, with the slack moved
-// allows.
-const finalMovesDuration = time.Duration(finalMoves*float64(time.Second)) + time.Microsecond
-
-// wakeSaidAt is when the wake phrase's first word in t was captured, or zero
-// when it was untimed.
-func wakeSaidAt(t *Transcript, m transcript.Match) time.Time {
-	if w := wakeWord(t, m); w != nil {
-		return w.At
-	}
-	return time.Time{}
-}
-
-// moved reports whether two stream times are at most finalMoves apart, edge
-// included: the times are binary fractions, so 10.3 - 10 is a little over
-// 0.3, and a nanosecond's slack keeps the edge.
-func moved(a, b float64) bool {
-	return math.Abs(a-b) <= finalMoves+1e-9
-}
-
-func normWord(w string) string {
-	return strings.ToLower(strings.Trim(w, ".,!?;:\"'()[]"))
-}
-
-// exchangeOutput is ex's voice input: it keeps ex's latest playback, so the
-// Supervisor can wait for its speech to play. A playback begun once ex has
-// ended refuses every write: the speaker's Cancel ends only the playbacks
-// begun before it, and a voice that synthesised ahead (voice A) may begin
-// one for its next sentence before its own Interrupt runs. endLocked marks ex
-// ended under s.mu before it cancels, and Begin reads that under s.mu, so no
-// playback begun after the cut can play. Every playback writes and drains
-// under ex's context (with the recorder's meeting, exchangeContext), or a
-// hand's words under theirs (with its membership, exchange.sayCtx), read at
-// each check, so a frame waiting for room commits nothing once either ended.
-type exchangeOutput struct {
-	s  *Supervisor
-	ex *exchange
-}
-
-func (o exchangeOutput) Begin() Playback {
-	o.s.mu.Lock()
-	defer o.s.mu.Unlock()
-	authority := o.ex.ctx
-	if o.ex.sayCtx != nil {
-		authority = o.ex.sayCtx
-	}
-	if o.ex.ended || authority.Err() != nil {
-		return endedPlayback{}
-	}
-	// The playback is ex's: the speech its audio starts carries ex on its
-	// start and end (audio.SpeechEvent.Owner), which onSpeech reads.
-	pb := sayPlayback{Playback: o.s.cfg.Speaker.Begin(audio.InputVoice, o.ex), ctx: authority, joins: &frameJoin{}}
-	o.ex.last = pb
-	return pb
-}
-
-// errExchangeEnded refuses the writes of a playback begun after its exchange
-// ended.
-var errExchangeEnded = errors.New("voice: the exchange has ended")
-
-// endedPlayback is a playback begun after its exchange ended: it plays
-// nothing.
-type endedPlayback struct{}
-
-func (endedPlayback) Write(context.Context, []byte, audio.AudioFormat) error {
-	return errExchangeEnded
-}
-
-func (endedPlayback) Drain(context.Context) error { return nil }
-
-// sayPlayback is a playback of an exchange's speech: each Write and Drain
-// runs under both the voice's context and the exchange's authority (its
-// context, with the recorder's meeting, or a hand's words' context, with its
-// membership), so the authority's end, read at each check, stops a write even
-// while it waits for room in the speaker's queue, and commits nothing. With
-// joins set, as Begin sets it, the frames written under one context share
-// one join, so a frame allocates nothing: an allocating goroutine on the
-// audio path is drafted into the garbage collector's assist, and the speaker
-// underruns.
-type sayPlayback struct {
-	Playback
-	ctx   context.Context
-	joins *frameJoin
-}
-
-// frameJoin keeps the last context a playback was written under, joined with
-// its authority. Contexts are compared with ==, as every context the voices
-// pass is a pointer or an empty struct.
-type frameJoin struct {
-	mu     sync.Mutex
-	caller context.Context
-	joined context.Context
-	stop   func()
-}
-
-// keepJoin is the release of a join frameJoin keeps: it is released when the
-// next context replaces it, or ends with its contexts.
-var keepJoin = func() {}
-
-// under is ctx joined with the playback's authority, and its release.
-func (p sayPlayback) under(ctx context.Context) (context.Context, func()) {
-	j := p.joins
-	if j == nil {
-		return joinContexts(ctx, p.ctx)
-	}
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	if j.joined == nil || j.caller != ctx {
-		if j.stop != nil {
-			j.stop()
-		}
-		j.joined, j.stop = joinContexts(ctx, p.ctx)
-		j.caller = ctx
-	}
-	return j.joined, keepJoin
-}
-
-func (p sayPlayback) Write(ctx context.Context, frame []byte, format audio.AudioFormat) error {
-	both, release := p.under(ctx)
-	defer release()
-	if err := both.Err(); err != nil {
-		return err
-	}
-	return p.Playback.Write(both, frame, format)
-}
-
-func (p sayPlayback) Drain(ctx context.Context) error {
-	both, release := p.under(ctx)
-	defer release()
-	if err := both.Err(); err != nil {
-		return err
-	}
-	return p.Playback.Drain(both)
-}
-
-// joinedContext is done when either of two contexts is. Its Err reads both
-// at once, so a context whose own Err reads live state (a joined agent's
-// membership, which ends the moment the recorder ends its meeting) stops a
-// check at that very moment; Done closes once either is done, or once Err
-// has seen it.
-type joinedContext struct {
-	context.Context // the first: its values, and its deadline with the other's
-	other           context.Context
-	done            chan struct{}
-	once            sync.Once
-}
-
-// joinContexts joins a and b; stop releases the join once it is no longer
-// used.
-func joinContexts(a, b context.Context) (joined context.Context, stop func()) {
-	c := &joinedContext{Context: a, other: b, done: make(chan struct{})}
-	stopA := context.AfterFunc(a, c.close)
-	stopB := context.AfterFunc(b, c.close)
-	return c, func() { stopA(); stopB() }
-}
-
-func (c *joinedContext) close() { c.once.Do(func() { close(c.done) }) }
-
-func (c *joinedContext) Done() <-chan struct{} { return c.done }
-
-func (c *joinedContext) Err() error {
-	err := c.other.Err()
-	if err == nil {
-		err = c.Context.Err()
-	}
-	if err != nil {
-		c.close()
-	}
-	return err
-}
-
-func (c *joinedContext) Deadline() (time.Time, bool) {
-	deadline, ok := c.Context.Deadline()
-	if other, otherOK := c.other.Deadline(); otherOK && (!ok || other.Before(deadline)) {
-		return other, true
-	}
-	return deadline, ok
-}
-
-// soundContext is a notification sound's context: done when the Supervisor
-// ends the sound, when the recorder ends the meeting it sounds in, or, for
-// the hand sound, once the membership of every hand it sounds for has ended.
-// Its Err reads them at each check, with no lock, so the sound writes no
-// further frame the moment its last owner is gone, before any cleanup runs;
-// Done closes once any of them is done.
-type soundContext struct {
-	context.Context // the sound's own: its Done and Value
-	cancel          context.CancelFunc
-	meeting         context.Context // nil: none
-	mu              sync.Mutex
-	members         []context.Context // its hands' membership contexts
-	unowned         bool              // it sounds for an answer, or a hand with no context: owners never end it
-}
-
-func newSoundContext(parent, meeting context.Context, owners []*pendingAnswer) *soundContext {
-	ctx, cancel := context.WithCancel(parent)
-	c := &soundContext{Context: ctx, cancel: cancel, meeting: meeting}
-	if meeting != nil {
-		stop := context.AfterFunc(meeting, cancel)
-		context.AfterFunc(ctx, func() { stop() })
-	}
-	c.own(owners)
-	return c
-}
-
-// own adds owners the sound now sounds for too.
-func (c *soundContext) own(owners []*pendingAnswer) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, p := range owners {
-		if p.hand == nil || p.hand.Context == nil {
-			c.unowned = true
-			continue
-		}
-		c.members = append(c.members, p.hand.Context)
-		stop := context.AfterFunc(p.hand.Context, func() { _ = c.Err() })
-		context.AfterFunc(c.Context, func() { stop() })
-	}
-}
-
-func (c *soundContext) Err() error {
-	if err := c.Context.Err(); err != nil {
-		return err
-	}
-	if c.meeting != nil && c.meeting.Err() != nil {
-		c.cancel()
-		return context.Canceled
-	}
-	c.mu.Lock()
-	ended := !c.unowned && len(c.members) > 0 && !slices.ContainsFunc(c.members, func(m context.Context) bool { return m.Err() == nil })
-	c.mu.Unlock()
-	if ended {
-		c.cancel()
-		return context.Canceled
-	}
-	return nil
-}
-
-// exchangeTools runs the Concierge's tools for ex, and the answer tool
-// through Concierge.Answer.
-type exchangeTools struct {
-	s  *Supervisor
-	ex *exchange
-}
-
-// Run runs c for the exchange's voice, and keeps the exchange open while it
-// runs. For the answer tool, the Concierge's Ack lines said before any other
-// line (its routing line) are spoken at once through the session; the rest
-// is the result, in order, for the voice to speak word for word. When the
-// answer fails, the Supervisor speaks the Concierge's own lines for it, or one
-// sorry, and plays the error sound: the voice says nothing of its own.
-func (t exchangeTools) Run(ctx context.Context, c ToolCall) (json.RawMessage, error) {
-	s := t.s
-	// The Concierge's calls end with the exchange, whatever context the
-	// vendor's call came with: a stop ends them at once (R10).
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	defer context.AfterFunc(t.ex.ctx, cancel)()
-	s.mu.Lock()
-	s.sessionLocked(t.ex)
-	x := t.ex.x
-	t.ex.toolCalls++
-	s.disarmFollowUpLocked(t.ex)
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		t.ex.toolCalls--
-		// The voice speaks the result next: a follow-up window that a line
-		// said during the call opened closes, or it could end the exchange
-		// before that speech starts. The idle wait covers a voice that then
-		// says nothing.
-		s.disarmFollowUpLocked(t.ex)
-		s.touchLocked(t.ex)
-	}()
-	if c.Name != AnswerTool {
-		out, err := s.cfg.Concierge.Tools(&x).Run(ctx, c)
-		if errors.Is(err, ErrUnreachable) {
-			// The result says so, for the vendor to speak; the room hears
-			// the error sound (R10).
-			s.logf("voice: a tool could not reach Dispatch or Envoy: %v", err)
-			s.mu.Lock()
-			if t.ex.ctx.Err() == nil {
-				s.errorLocked(x.SessionID)
-			}
-			s.mu.Unlock()
-			return out, nil
-		}
-		return out, err
-	}
-	var args AnswerArgs
-	if err := json.Unmarshal(c.Args, &args); err != nil {
-		return nil, errors.New("answer tool: arguments are not an AnswerArgs object")
-	}
-	// Whether the turn is a follow-up or a reply to the voice's own question
-	// rests on the voice's speeches before it: those whose transcript was not
-	// read yet are judged first (judgeSpokenLocked). A stop or the
-	// exchange's end ends the wait.
-	if err := t.awaitSpokenJudged(ctx); err != nil {
-		return nil, err
-	}
-	side, turn, err := t.followUpTurn(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if side {
-		// Side talk in the follow-up window: no voice answers it, and the
-		// window closes (R10). The vendor gets no words to say.
-		s.mu.Lock()
-		s.endLocked(t.ex, false, "side talk in the follow-up window")
-		s.mu.Unlock()
-		return json.Marshal(AnswerResult{})
-	}
-	// A reply to Wispr's own question ("Did you mean …?", "What is its
-	// key?") goes to the Concierge in the room's words, as Deepgram's final
-	// heard them, never the vendor's: a vendor that rewrote side talk as a
-	// question would get it past the rule that side talk after Wispr's
-	// question is not answered (Main, on R5's rewrite), and one that wrapped
-	// a question or dropped its "?" would silence it (Sol's fifth review of
-	// #191). A reply with no final by followUpTurnWait is side talk, as in
-	// the follow-up window. The room's whole reply goes with it
-	// (Exchange.Reply): an endpoint inside a statement leaves the turn only
-	// its end, "can wait" of "okay, ABC-12 can wait", and the Concierge
-	// decides on the whole reply whether it is side talk.
-	vendor := args.Question // the vendor's wording, for the question log
-	reply, askedBack, err := t.replyTurn(ctx)
-	switch {
-	case err != nil:
-		return nil, err
-	case askedBack && reply == "":
-		// Side talk after Wispr's question, which the question log keeps.
-		s.mu.Lock()
-		if t.ex.ended {
-			s.mu.Unlock()
-			return nil, errExchangeEnded
-		}
-		heard, taken := s.pastTakeBack(turn)
-		if taken {
-			vendor = ""
-		}
-		x.Asked = heard
-		s.answeredLocked(t.ex, s.openQuestionLocked(t.ex, heard, vendor, time.Now(), time.Time{}, time.Time{}), &x, ErrSideTalk, true)
-		s.endLocked(t.ex, false, "side talk after Wispr's question")
-		s.mu.Unlock()
-		return json.Marshal(AnswerResult{})
-	case askedBack:
-		args.Question = reply
-	case strings.TrimSpace(args.Question) == "":
-		// A vendor may delegate before its own transcript of the turn.
-		args.Question = turn
-	}
-	// The turn as heard by now: a follow-up's final may have come while
-	// followUpTurn waited for it.
-	s.mu.Lock()
-	// A stop, a never mind or the exchange's end before now answers nothing
-	// more: the call gets no question, its words go nowhere, and the
-	// Concierge is not called. Read with the question's opening, under one
-	// lock, after every wait for the room's words (Sol's review of #195).
-	if t.ex.ended {
-		s.mu.Unlock()
-		return nil, errExchangeEnded
-	}
-	x = t.ex.x
-	// The room's recent words as they are now, aged, and cut by the one
-	// parse over the retained segments (modelViewLocked): the exchange's
-	// copy is as old as the exchange (Sol's eleventh review of #191).
-	x.Recent = s.recentLocked()
-	x = s.modelViewLocked(t.ex, &x)
-	var span [2]time.Time // when the words of a claimed request were said
-	claimed := false
-	if n := t.ex.claimedWords[args.Question]; n > 0 && !askedBack {
-		// A claimed request (Exchange.Claim): the words it committed are the
-		// turn the Concierge answers. The room's current turn can be a later
-		// one that came between the claim and this call, and its take-back
-		// must not replace them (Sol's TestSol191R21CommittedConsumerIsolation).
-		// The committed words are past every take-back already.
-		x.AskerTurn, x.Finals = args.Question, args.Question
-		if n == 1 {
-			delete(t.ex.claimedWords, args.Question)
-		} else {
-			t.ex.claimedWords[args.Question] = n - 1
-		}
-		claimed = true
-		if spans := t.ex.claimedSpans[args.Question]; len(spans) > 0 {
-			span, t.ex.claimedSpans[args.Question] = spans[0], spans[1:]
-			if len(spans) == 1 {
-				delete(t.ex.claimedSpans, args.Question)
-			}
-		}
-	}
-	// The question log's row of the turn: the room's words the Concierge
-	// answers, never those the room took back, and when they were said: a
-	// claimed request's committed words, with the span the claim kept (a
-	// later turn's words may have come since); the reply to Wispr's
-	// question; the turn (AskerTurn, past its last take-back); else the
-	// turn heard. A turn that took words back keeps no vendor's wording,
-	// which may hold them. The Concierge tells the words it read
-	// (Exchange.Asked).
-	heard := turn
-	switch {
-	case claimed:
-		heard = args.Question
-	case askedBack:
-		if cut, taken := s.pastTakeBack(replyOf(t.ex)); taken {
-			heard, vendor = cut, ""
-		} else {
-			heard = reply
-		}
-	default:
-		if _, taken := s.pastTakeBack(finalsOf(t.ex)); taken {
-			heard, vendor = x.AskerTurn, ""
-		} else if strings.TrimSpace(x.AskerTurn) != "" {
-			heard = x.AskerTurn
-		}
-	}
-	x.Asked = heard
-	q := s.openQuestionLocked(t.ex, heard, vendor, time.Now(), span[0], span[1])
-	// A handed turn's words are no later answer's: a vendor that asks again
-	// before the room's next words would get them, and a take-back in them
-	// would cut its new question (Sol's tenth review of #191). They stay
-	// clear while that turn is current (handedTurn).
-	t.ex.x.AskerTurn, t.ex.x.Finals, t.ex.handedTurn = "", "", t.ex.x.Turn+1
-	x.FollowUpTurn = t.ex.followUpTurn
-	if askedBack {
-		x.Reply = replyOf(t.ex)
-		if t.ex.voiceAsked {
-			x.VoiceAsked = t.ex.voiceAskedAbout
-		}
-	}
-	s.mu.Unlock()
-	var (
-		said   []string  // the result's lines, in order
-		spoken bool      // a line was spoken at once
-		lead   *leadLine // that line, while its Say may not have played
-		factAt time.Time // when the result's first fact was said
-	)
-	err = s.cfg.Concierge.Answer(ctx, &x, args.Question, func(sayCtx context.Context, text string, mode SayMode) error {
-		t.ex.saidMu.Lock()
-		first := (mode == Ack || mode == Lead) && len(said) == 0 && lead == nil
-		t.ex.saidMu.Unlock()
-		if first {
-			// Spoken at once, and not waited for: a vendor such as
-			// Deepgram's Voice Agent plays a line said during a call only
-			// after the call's own reply, which this answer is. If it has
-			// not played when the answer is ready, it leads the answer.
-			l := t.speakLead(text, mode)
-			t.ex.saidMu.Lock()
-			spoken, lead = true, l
-			t.ex.saidMu.Unlock()
+// --- the floor ---
+
+// WithFloor waits until no exchange is open, then runs start, which begins
+// other speech (POST /api/tts/speak) on the voice input, while no exchange
+// can open: one that opens afterwards cuts that speech. start runs under the
+// loop's lock, so it must only begin the playback.
+func (l *Loop) WithFloor(ctx context.Context, start func()) error {
+	for {
+		l.mu.Lock()
+		if l.ex == nil {
+			start()
+			l.unlock()
 			return nil
 		}
-		t.ex.saidMu.Lock()
-		defer t.ex.saidMu.Unlock()
-		said = append(said, text)
-		if mode == Fact && factAt.IsZero() {
-			factAt = time.Now()
-		}
-		return nil
-	})
-	t.ex.saidMu.Lock()
-	lines, anySaid, l, firstFact := append([]string(nil), said...), spoken || len(said) > 0, lead, factAt
-	t.ex.saidMu.Unlock()
-	leadPlayed := l != nil && t.played(l)
-	// answered gives the question log the Concierge's answer, and the lines
-	// the voice was given for it: the line spoken at once first, then
-	// spoken; silent says the voice was given nothing more to say.
-	answered := func(err error, spoken []string, silent bool) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if leadPlayed {
-			q.said = append(q.said, l.text)
-		}
-		q.said = append(q.said, spoken...)
-		s.answeredLocked(t.ex, q, &x, err, silent)
-	}
-	if l != nil && !leadPlayed {
-		// Main's rule on gap H: R5's line naming the issue a search chose
-		// (Lead) always leads; a routing line that never played is dropped
-		// when the answer's first fact was ready within leadLineDropWithin of
-		// t0, the end of the asker's turn as the asker said it, not as its
-		// result came, and else leads the answer. The fact's time counts, not
-		// the answer's return, which can wait on more, as an agent's send.
-		s.mu.Lock()
-		t0 := t.ex.turnSaidAt
-		s.mu.Unlock()
-		if t0.IsZero() {
-			t0 = l.called
-		}
-		if !l.named && err == nil && !firstFact.IsZero() && firstFact.Sub(t0) <= leadLineDropWithin {
-			s.logf("voice: the routing line had not played, and the fact came in time: dropped")
-		} else {
-			s.logf("voice: the %s line had not played, so it leads the answer", l.mode)
-			lines = append([]string{l.text}, lines...)
-		}
-	}
-	if errors.Is(err, ErrSideTalk) {
-		answered(err, nil, true)
-		// Side talk after Wispr's own question: as side talk in the
-		// follow-up window, no voice answers it, and the window closes (R10).
-		// The vendor gets no words to say.
-		s.mu.Lock()
-		s.endLocked(t.ex, false, "side talk after Wispr's question")
-		s.mu.Unlock()
-		return json.Marshal(AnswerResult{})
-	}
-	if err != nil {
-		if ctx.Err() == nil && t.ex.ctx.Err() == nil {
-			s.logf("voice: the Concierge did not answer: %v", err)
-			s.mu.Lock()
-			s.errorLocked(x.SessionID)
-			s.mu.Unlock()
-			if !anySaid {
-				lines = []string{sorryLine}
-			}
-			answered(err, lines, false)
-			for _, line := range lines {
-				if sayErr := t.speak(ctx, line, Ack); sayErr != nil {
-					s.logf("voice: speak the Concierge's line for a failed answer: %v", sayErr)
-					break
-				}
-			}
-		} else {
-			answered(err, nil, true)
-		}
-		return nil, err
-	}
-	answered(nil, lines, len(lines) == 0)
-	if len(lines) > 0 {
-		s.mu.Lock()
-		t.ex.askedBack, t.ex.voiceAsked = isQuestion(lines[len(lines)-1]), false
-		t.ex.unspokenAnswer, t.ex.unspokenSince = true, time.Now() // until the voice's audio plays after it
-		s.mu.Unlock()
-	}
-	return json.Marshal(AnswerResult{Say: strings.Join(lines, " "), IssueKey: x.IssueKey})
-}
-
-// leadLine is the first line an answer tool speaks at once, in the
-// background: the routing line, or R5's line naming the issue a search chose
-// (named, mode Lead), which is never dropped.
-type leadLine struct {
-	text   string
-	mode   SayMode
-	named  bool
-	called time.Time // when its Say was called
-	cancel context.CancelFunc
-	done   chan struct{}
-	ok     bool // its Say returned with no error; read once done is closed
-}
-
-// leadLineWait bounds how long after its call a lead line may take to
-// start, and how long played waits for a cancelled Say to return.
-const leadLineWait = 500 * time.Millisecond
-
-// leadLineDropWithin: a routing line that never played is dropped when the
-// answer is a fact ready this soon after t0, and else leads it (Main's rule
-// on gap H); a test shortens it.
-var leadLineDropWithin = 3 * time.Second
-
-// speakLead speaks text at once in the background, through the exchange's
-// session.
-func (t exchangeTools) speakLead(text string, mode SayMode) *leadLine {
-	ctx, cancel := context.WithCancel(t.ex.ctx)
-	l := &leadLine{text: text, mode: mode, named: mode == Lead, called: time.Now(), cancel: cancel, done: make(chan struct{})}
-	t.s.spawn(func() {
-		defer close(l.done)
-		err := t.speak(ctx, text, mode)
-		l.ok = err == nil
-		if err != nil && ctx.Err() == nil {
-			t.s.logf("voice: the %s line was not spoken: %v", mode, err)
-		}
-	})
-	return l
-}
-
-// played reports whether the line was heard. A routing line was heard once
-// its Say returned with no error, or the voice began to speak after it was
-// called, also when a barge-in or a stop then cut it: said again, it would
-// lead the answer with words the room heard. R5's line naming the issue a
-// search chose was heard once its Say returned with no error, and, from the
-// line's call until the voice was quiet once the answer's fact was ready, the
-// Supervisor cut none of the exchange's speech (heard): a cut can end it
-// before the issue's name, which the room must hear. Every Cancel of the
-// voice input is the Supervisor's own (cutDriverLocked, and endLocked and
-// takeFloorLocked, which end the exchange), so it sees every cut without the
-// speaker's help. Three limits are accepted, and the answer still states the
-// facts: a voice that drops the line's end on its own, with no cut, counts as
-// having said it; audio the speaker or its device loses by itself, as a
-// stream that fails, counts as heard; and any cut in that time counts, also
-// one of a later speech of the exchange, which makes the line lead the
-// answer again: the room hears the issue's name twice. A line whose speech
-// did not begin within leadLineWait, with the voice silent, as Deepgram's
-// Voice Agent holds a line behind the model's muted reply, is cancelled, and
-// goes with the answer instead.
-func (t exchangeTools) played(l *leadLine) bool {
-	deadline := l.called.Add(leadLineWait) // a line held for long is cancelled at once
-	for {
+		free := l.floor
+		l.unlock()
 		select {
-		case <-l.done:
-			return t.heard(l)
-		default:
+		case <-free:
+		case <-ctx.Done():
+			return ctx.Err()
 		}
-		began, speaking := t.speech(l)
-		if began && !l.named {
-			return true
-		}
-		if l.named && (began || speaking) {
-			// It plays, maybe as more of a speech already under way.
-			select {
-			case <-l.done:
-				return t.heard(l)
-			case <-time.After(leadLineHold):
-				l.cancel()
-				return false
-			}
-		}
-		if time.Now().After(deadline) {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
 	}
-	l.cancel()
+}
+
+// --- goroutines and queues ---
+
+// loopGoroutines tracks the goroutines Close waits for.
+type loopGoroutines struct {
+	mu      sync.Mutex
+	running int
+	closing bool
+	done    bool
+	idle    chan struct{}
+}
+
+// spawn runs f on a goroutine Close waits for, unless Close already found
+// none running: then f runs untracked.
+func (g *loopGoroutines) spawn(f func()) {
+	g.mu.Lock()
+	tracked := !g.done
+	if tracked {
+		g.running++
+	}
+	g.mu.Unlock()
+	go func() {
+		if tracked {
+			defer g.exit()
+		}
+		f()
+	}()
+}
+
+func (g *loopGoroutines) exit() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.running--
+	g.idleIfDoneLocked()
+}
+
+func (g *loopGoroutines) idleIfDoneLocked() {
+	if g.closing && g.running == 0 && !g.done {
+		g.done = true
+		close(g.idle)
+	}
+}
+
+// wait waits up to d for every tracked goroutine, and reports whether they
+// all returned.
+func (g *loopGoroutines) wait(d time.Duration) bool {
+	g.mu.Lock()
+	g.closing = true
+	g.idleIfDoneLocked()
+	g.mu.Unlock()
 	select {
-	case <-l.done:
-		return t.heard(l)
-	case <-time.After(leadLineWait):
+	case <-g.idle:
+		return true
+	case <-time.After(d):
 		return false
 	}
 }
 
-// heard reports whether l, whose Say returned, was heard (played): a
-// routing line once its Say succeeded or the voice began to speak after it
-// was called; R5's line once its Say succeeded and no cut of the
-// Supervisor's came after its call by the time the voice is quiet, up to
-// leadLineHold. Each look first takes in the speaker's queued speech events
-// (speech), so a start or an end the speaker has had counts though its
-// delivery waits.
-func (t exchangeTools) heard(l *leadLine) bool {
-	if !l.named {
-		began, _ := t.speech(l)
-		return l.ok || began
+// loopQueue runs functions one at a time, in the order they were pushed,
+// once run is called; push never waits.
+type loopQueue struct {
+	mu     sync.Mutex
+	fs     []func()
+	closed bool
+	wake   chan struct{}
+}
+
+func newLoopQueue() *loopQueue { return &loopQueue{wake: make(chan struct{}, 1)} }
+
+func (q *loopQueue) push(f func()) {
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return
 	}
-	if !l.ok {
-		return false
+	q.fs = append(q.fs, f)
+	q.mu.Unlock()
+	q.signal()
+}
+
+func (q *loopQueue) signal() {
+	select {
+	case q.wake <- struct{}{}:
+	default:
 	}
-	for deadline := time.Now().Add(leadLineHold); ; time.Sleep(10 * time.Millisecond) {
-		_, speaking := t.speech(l)
-		t.s.mu.Lock()
-		cut := t.ex.cutAt.After(l.called)
-		t.s.mu.Unlock()
-		switch {
-		case cut:
-			return false
-		case !speaking:
-			return true
-		case time.Now().After(deadline):
-			return false
+}
+
+// close ends the queue once what it holds has run.
+func (q *loopQueue) close() {
+	q.mu.Lock()
+	q.closed = true
+	q.mu.Unlock()
+	q.signal()
+}
+
+// drop ends the queue, dropping what it holds.
+func (q *loopQueue) drop() {
+	q.mu.Lock()
+	q.closed, q.fs = true, nil
+	q.mu.Unlock()
+	q.signal()
+}
+
+func (q *loopQueue) run() {
+	for {
+		q.mu.Lock()
+		for len(q.fs) == 0 {
+			if q.closed {
+				q.mu.Unlock()
+				return
+			}
+			q.mu.Unlock()
+			<-q.wake
+			q.mu.Lock()
 		}
+		// Clear the slot: the backing array outlives the slice's start, and
+		// an effect it kept would keep what it captured (a talk, an exchange)
+		// reachable after it ran.
+		f := q.fs[0]
+		q.fs[0] = nil
+		q.fs = q.fs[1:]
+		q.mu.Unlock()
+		f()
 	}
-}
-
-// leadLineHold bounds how long played waits for R5's line, once it plays,
-// to end: a line takes a few seconds.
-const leadLineHold = 10 * time.Second
-
-// speech reports whether the voice began to speak after l was called, and
-// whether it speaks now, once the speaker's queued speech events are in.
-func (t exchangeTools) speech(l *leadLine) (began, speaking bool) {
-	t.s.cfg.Speaker.FlushSpeech()
-	t.s.mu.Lock()
-	defer t.s.mu.Unlock()
-	return !t.s.voiceStarted.Before(l.called), t.s.voiceSpeaking
-}
-
-// speak says text through the exchange's session at once, in mode.
-func (t exchangeTools) speak(ctx context.Context, text string, mode SayMode) error {
-	s := t.s
-	s.mu.Lock()
-	sess := t.ex.session
-	s.addOwnLocked(text, time.Now())
-	s.mu.Unlock()
-	if sess == nil {
-		return errors.New("the voice is not open")
-	}
-	if err := sess.Say(ctx, text, mode); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	t.ex.askedBack, t.ex.voiceAsked = isQuestion(text), false
-	s.mu.Unlock()
-	return nil
 }

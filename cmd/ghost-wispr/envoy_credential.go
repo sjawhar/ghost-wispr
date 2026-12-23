@@ -28,7 +28,7 @@ import (
 // cannot be used gives a credential that fails each call (brokertoken.Refusing):
 // the calls stop rather than go out with no credential, and recording goes on.
 func newEnvoyCredential(cfg *config.Config, state envoy.AppState, logger *slog.Logger) *brokertoken.Source {
-	callsHub := envoyPublishingOn(cfg) || strings.TrimSpace(cfg.Concierge.EnvoyURL) != ""
+	callsHub := envoyPublishingOn(cfg) || strings.TrimSpace(cfg.Voice.EnvoyURL) != ""
 	if cfg.EnvoyBrokerURL == "" {
 		if callsHub {
 			logger.Warn("envoy: no " + config.EnvPrefix + "ENVOY_BROKER_URL, so the unit's calls to the Envoy hub carry no credential")

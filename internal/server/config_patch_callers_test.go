@@ -12,17 +12,17 @@ import (
 // know, so a body here that names one would make the page report a failure
 // for a save it used to take.
 var settingsPageBodies = map[string]string{
-	"GeneralSettings: every field":     `{"silence_timeout":"45s","summarization":{"model":"vertex/gemini-example"},"transcription":{"endpointing":"300","utterance_end_ms":"1000"}}`,
-	"IntegrationsSettings: folder":     `{"gdrive":{"folder_id":"folder-example"}}`,
-	"IntegrationsSettings: sync":       `{"gdrive":{"sync_enabled":true}}`,
-	"IntegrationsSettings: gc":         `{"gc":{"enabled":true,"max_age_days":0,"max_audio_size_mb":1024}}`,
-	"ModelProviders: a key":            `{"provider_keys":{"deepgram":"dg-2"}}`,
-	"PresetEditor: save":               `{"summarization":{"presets":{"standup":{"description":"Stand-up","system_prompt":"Summarize briefly","user_template":"{{transcript}}","model":""}}}}`,
-	"PresetEditor: clear the model":    `{"summarization":{"presets":{"standup":{"model":""}}}}`,
-	"PresetEditor: delete":             `{"summarization":{"presets":{"standup":null}}}`,
-	"VoiceSettings: voice and its tts": `{"voice":{"enabled":true,"engine":"tts"},"tts":{"model":"vertex-us/gemini-3.8-flash-tts","voice":"Puck"}}`,
-	"IntegrationsSettings: gc limit":   `{"gc":{"max_age_days":0}}`,
-	"PresetEditor: change a field":     `{"summarization":{"presets":{"standup":{"description":"Daily stand-up"}}}}`,
+	"GeneralSettings: every field":                `{"silence_timeout":"45s","summarization":{"model":"vertex/gemini-example"},"transcription":{"endpointing":"300","utterance_end_ms":"1000"}}`,
+	"IntegrationsSettings: folder":                `{"gdrive":{"folder_id":"folder-example"}}`,
+	"IntegrationsSettings: sync":                  `{"gdrive":{"sync_enabled":true}}`,
+	"IntegrationsSettings: gc":                    `{"gc":{"enabled":true,"max_age_days":0,"max_audio_size_mb":1024}}`,
+	"ModelProviders: a key":                       `{"provider_keys":{"deepgram":"dg-2"}}`,
+	"PresetEditor: save":                          `{"summarization":{"presets":{"standup":{"description":"Stand-up","system_prompt":"Summarize briefly","user_template":"{{transcript}}","model":""}}}}`,
+	"PresetEditor: clear the model":               `{"summarization":{"presets":{"standup":{"model":""}}}}`,
+	"PresetEditor: delete":                        `{"summarization":{"presets":{"standup":null}}}`,
+	"VoiceSettings: voice and its text-to-speech": `{"voice":{"enabled":true,"engine":"gptlive"},"tts":{"model":"vertex-us/gemini-3.8-flash-tts","voice":"Puck"}}`,
+	"IntegrationsSettings: gc limit":              `{"gc":{"max_age_days":0}}`,
+	"PresetEditor: change a field":                `{"summarization":{"presets":{"standup":{"description":"Daily stand-up"}}}}`,
 }
 
 // heldPreset creates the standup preset the page's preset bodies change.

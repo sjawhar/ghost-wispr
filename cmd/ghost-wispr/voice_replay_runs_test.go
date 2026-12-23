@@ -232,7 +232,7 @@ func (w *judgeWire) body(api string) (map[string]any, bool) {
 // reasoning models refuse every temperature but 1, or gives no verdict.
 func TestTheJudgeAsksAtTemperatureZero(t *testing.T) {
 	wire, url := startJudgeWire(t)
-	configPath := firstAudioUnitAt(t, fakeURLs{vertex: url}, "")
+	configPath := replayUnitAt(t, fakeURLs{vertex: url}, "")
 	addProvider(t, configPath, fmt.Sprintf("judge-openai: {api: openai, url: %q, auth: {kind: api_key, env: REPLAY_TEST_JUDGE_KEY}}", url+"/v1"))
 	addProvider(t, configPath, fmt.Sprintf("judge-anthropic: {api: anthropic, url: %q, auth: {kind: api_key, env: REPLAY_TEST_JUDGE_KEY}}", url))
 	addProvider(t, configPath, fmt.Sprintf("judge-gemini: {api: gemini, url: %q, auth: {kind: api_key, env: REPLAY_TEST_JUDGE_KEY}}", url))
@@ -293,7 +293,7 @@ func TestASharedMakerIsNamedBesideItsScore(t *testing.T) {
 		return
 	}
 	endpoint, _ := startJudgeEndpoint(t, `{"useful": true, "why": "It stayed silent, as asked."}`)
-	configPath := firstAudioUnit(t, playUnit)
+	configPath := replayUnit(t, playUnit)
 	addJudgeProvider(t, configPath, endpoint)
 	session, recording, now := playedExport(t)
 	corpus := writeJSON(t, "corpus.json", map[string]any{"requests": []any{withOutcomes(
