@@ -30,6 +30,8 @@ for role in summary search speech refinement; do
 done
 [[ "$output" == *'A6 self-test RAN: canonical transcript supplied the search word'* ]] \
   || fail 'self-test did not prove A6 searches canonical_transcript'
+[[ "$output" == *'A6 self-test RAN: an open meeting, and the meeting a session joined, are found'* ]] \
+  || fail 'self-test did not prove A6 finds an open meeting and the meeting its session joined'
 [[ "$output" == *'A8 self-test RAN: every reported model returns PASS'* ]] \
   || fail 'self-test did not prove run_a8 returns PASS when every role reports its model'
 [[ "$output" == *'A8 self-test RAN: every role passes on a model the provider did not report, and later roles still run'* ]] \
@@ -149,6 +151,24 @@ for check in assert_running_models assert_running_providers assert_expected_prov
     fail "self-test accepted a $check that always passes"
   fi
 done
+# A6 runs only when no meeting holds its session: a meeting finder that never finds one, or an A6
+# that goes on past either finding, must fail the self-test.
+for check in open_meeting_id session_meeting_id; do
+  source_text=$(<"$driver")
+  needle=$'\n'"$check() {"$'\n'
+  [[ "$source_text" == *"$needle"* ]] || fail "could not plant the $check mutation"
+  printf '%s' "${source_text/"$needle"/"$needle  return 0"$'\n'}" >"$mutated_driver"
+  if bash "$mutated_driver" --self-test >/dev/null 2>&1; then
+    fail "self-test accepted a $check that never finds a meeting"
+  fi
+done
+source_text=$(<"$driver")
+gate='  [[ -z "$meeting_id" ]] || {'
+[[ "$source_text" == *"$gate"* ]] || fail 'could not plant the A6 meeting-gate mutation'
+printf '%s' "${source_text//"$gate"/'  true || {'}" >"$mutated_driver"
+if bash "$mutated_driver" --self-test >/dev/null 2>&1; then
+  fail 'self-test accepted an A6 that goes on while a meeting holds its session'
+fi
 
 # A8 compares OpenAI's workload identity ids with the template's own
 # (deploy/pi/files/ghost-wispr.yaml). Each comparison loosened to the shape it had before, any

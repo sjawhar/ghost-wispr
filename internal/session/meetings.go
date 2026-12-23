@@ -246,7 +246,9 @@ func (r *MeetingRunner) writeNoteTarget(ctx context.Context, docs DocumentWriter
 		mark = func() error { return r.Store.MarkNoteWithdrawalWritten(ctx, m.ID, target.Key, target.ArtifactSlug) }
 	case notes != nil && target.WrittenVersion < m.NotesVersion:
 		body = meetingnotes.Document(m, notes, target.Requester)
-		mark = func() error { return r.Store.MarkNoteWritten(ctx, m.ID, target.Key, target.ArtifactSlug, m.NotesVersion) }
+		mark = func() error {
+			return r.Store.MarkNoteWritten(ctx, m.ID, target.Key, target.ArtifactSlug, m.NotesVersion)
+		}
 	default:
 		return
 	}
