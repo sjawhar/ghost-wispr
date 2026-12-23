@@ -30,7 +30,8 @@ func meetingTextWithNotes() *storage.MeetingText {
 // attendee's note but names none of the notes read, or that names a note
 // for a name said in the meeting.
 func TestMeetingNotesProposesSpeakersFromAttendeeNotes(t *testing.T) {
-	answer := strings.Replace(goodNotesAnswer, `"issues":["LINUX-2718"]}`, `"issues":["LINUX-2718"],"speakers":[
+	answer := strings.Replace(goodNotesAnswer, `"how_named":"mentioned"}]`, `"how_named":"mentioned"},{"name":"Aditya","how_named":"attendee_notes"}]`, 1)
+	answer = strings.Replace(answer, `"issues":["LINUX-2718"]}`, `"issues":["LINUX-2718"],"speakers":[
 		{"part":1,"speaker":1,"name":"Aditya","how_named":"attendee_notes","source":"`+noteRef+`","evidence":"Takes on the load-test plan, which Tomas's note gives Aditya."},
 		{"part":1,"speaker":0,"name":"Jason","how_named":"mentioned","source":"","evidence":"Addressed as Jason at 0:20:00."},
 		{"part":1,"speaker":2,"name":"Dana","how_named":"attendee_notes","source":"dispatch://LINUX-2718/comment/c-9","evidence":"A note nobody wrote."},
@@ -60,6 +61,9 @@ func TestMeetingNotesProposesSpeakersFromAttendeeNotes(t *testing.T) {
 	}
 	if !slices.Equal(got.Notes.Speakers, want) {
 		t.Errorf("speakers = %+v\nwant %+v", got.Notes.Speakers, want)
+	}
+	if attendees := got.Notes.Attendees; len(attendees) != 2 || attendees[1] != (storage.NotesAttendee{Name: "Aditya", HowNamed: storage.NamedAttendeeNotes}) {
+		t.Errorf("attendees = %+v, want Aditya named from an attendee's notes", attendees)
 	}
 }
 

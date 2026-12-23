@@ -186,19 +186,20 @@ func writeNamedCanonical(ctx context.Context, tx *sql.Tx, id string) error {
 	return nil
 }
 
-// runNamed reports whether speaker map raw is a meeting's notes run's: an
-// entry gives its evidence. A session's own summary then keeps it.
-func runNamed(raw string) bool {
-	var entries map[string]SpeakerMapEntry
-	if json.Unmarshal([]byte(raw), &entries) != nil {
-		return false
+// meetingNamesHeld reports, in q, whether session id's speaker map is its
+// meeting's notes run's: the meeting's current notes are made, and the run
+// that made them wrote the map in the same transaction, even when it named
+// nobody. A session's own summary then keeps the map, whose names the run
+// proposed from more than the session's words. A new generation of the
+// meeting empties its notes, and the session's summary may write its map
+// again until the next run.
+func meetingNamesHeld(q querier, id string) (bool, error) {
+	var held bool
+	if err := q.QueryRow(`SELECT EXISTS (SELECT 1 FROM meeting_sessions JOIN meetings ON meetings.id = meeting_sessions.meeting_id
+		WHERE meeting_sessions.session_id = ? AND meetings.notes_json != '')`, id).Scan(&held); err != nil {
+		return false, fmt.Errorf("read whether session %s's meeting proposed its names: %w", id, err)
 	}
-	for _, entry := range entries {
-		if entry.Evidence != "" {
-			return true
-		}
-	}
-	return false
+	return held, nil
 }
 
 // NotesDocuments lists, sorted, the slugs of the documents on issue key that

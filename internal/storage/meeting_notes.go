@@ -41,6 +41,10 @@ const (
 	NamedAttendeeNotes = "attendee_notes"
 )
 
+// HowNamedValues lists the ways a name is come by, each of which the notes'
+// schema asks for and their check takes.
+var HowNamedValues = []string{NamedMentioned, NamedInferred, NamedAttendeeNotes}
+
 // NotesAttendee is one person at a meeting, and how the notes came by the
 // name (NamedMentioned, NamedInferred or NamedAttendeeNotes).
 type NotesAttendee struct {

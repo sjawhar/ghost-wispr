@@ -223,9 +223,66 @@ func TestMeetingTranscriptAsksForNamesByNumber(t *testing.T) {
 }
 
 // TestASessionSummaryKeepsTheMeetingRunsNames fails if a session's summary,
-// stored after its meeting's notes run proposed its speakers' names, puts
-// its own speaker map in place of the run's, whose evidence it lacks.
+// stored after its meeting's notes run, puts its own speaker map in place of
+// the run's: the map with the run's evidence, or the empty map of a session
+// in which the run named nobody. It also fails if a session outside any
+// meeting, or in a meeting whose current notes are not made, does not take
+// its summary's map.
 func TestASessionSummaryKeepsTheMeetingRunsNames(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	m := proposalMeeting(t, store)
+	voiceSession(t, store, "outside", meetingClock.Add(time.Hour), meetingClock.Add(70*time.Minute), "", []transcribe.Segment{
+		{Speaker: 0, Text: "Later on.", StartTime: 0, EndTime: 1},
+	}, "{}")
+	if _, err := store.StoreMeetingNotes(ctx, m.ID, m.Generation, "", speakerNotes(priya)); err != nil {
+		t.Fatal(err)
+	}
+	zed := `{"1":{"name":"Zed","confidence":"inferred"}}`
+	summarize := func(id string) {
+		t.Helper()
+		generation, err := store.DeletionGeneration(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpdateSummaryAtGeneration(id, "Load test", "We planned the load test.", SummaryCompleted, "default", zed, "a-model", generation); err != nil {
+			t.Fatalf("UpdateSummaryAtGeneration(%s): %v", id, err)
+		}
+	}
+	run := map[string]string{"live": speakerMapOf(t, store, "live"), "refined": speakerMapOf(t, store, "refined")}
+	if run["refined"] != "{}" {
+		t.Fatalf("control: the run named nobody in refined, whose map is %s", run["refined"])
+	}
+	for id, want := range run {
+		summarize(id)
+		session, err := store.GetSession(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if session.SpeakerNames != want || session.Summary != "We planned the load test." {
+			t.Errorf("after %s's summary, its map = %s and summary %q; want the run's map %s beside the new summary", id, session.SpeakerNames, session.Summary, want)
+		}
+	}
+
+	summarize("outside")
+	if got := speakerMapOf(t, store, "outside"); got != zed {
+		t.Errorf("a session outside any meeting has map %s after its summary, want the summary's %s", got, zed)
+	}
+	if _, err := store.DB().Exec(`UPDATE sessions SET deletion_generation = deletion_generation + 1, summary_generation = summary_generation + 1 WHERE id = 'refined'`); err != nil {
+		t.Fatal(err)
+	}
+	summarize("refined")
+	if got := speakerMapOf(t, store, "refined"); got != zed {
+		t.Errorf("after a deletion emptied the meeting's notes, refined has map %s after its summary, want the summary's %s", got, zed)
+	}
+}
+
+// TestARefinementOwesTheMeetingNewNames fails if a refinement of a member
+// session, published after its meeting's notes, leaves the meeting at its
+// generation: the refinement numbers the voices anew, so the names proposed
+// for the old numbers, and notes made before it, must not be stored.
+func TestARefinementOwesTheMeetingNewNames(t *testing.T) {
 	runParallel(t)
 	store := newTestSQLiteStore(t)
 	ctx := t.Context()
@@ -233,29 +290,18 @@ func TestASessionSummaryKeepsTheMeetingRunsNames(t *testing.T) {
 	if _, err := store.StoreMeetingNotes(ctx, m.ID, m.Generation, "", speakerNotes(priya)); err != nil {
 		t.Fatal(err)
 	}
-	run := speakerMapOf(t, store, "live")
-	generation, err := store.DeletionGeneration("live")
-	if err != nil {
-		t.Fatal(err)
+	refineVoiceSession(t, store, "refined", []RefinedWord{
+		{RecordingPath: "r.mp3", RecordingSHA256: "hr", Ordinal: 0, Text: "Ship", Speaker: 1, Start: 0, End: 0.3},
+		{RecordingPath: "r.mp3", RecordingSHA256: "hr", Ordinal: 1, Text: "it.", Speaker: 1, Start: 0.3, End: 0.6},
+		{RecordingPath: "r.mp3", RecordingSHA256: "hr", Ordinal: 2, Text: "Agreed.", Speaker: 0, Start: 2, End: 2.5},
+	})
+	after := readMeeting(t, store, m.ID)
+	if after.Generation != m.Generation+1 || after.NotesStatus != NotesPending || after.NotesJSON != "" {
+		t.Fatalf("after a member session's refinement the meeting is at generation %d, notes %s, %q; want generation %d and its notes owed again",
+			after.Generation, after.NotesStatus, after.NotesJSON, m.Generation+1)
 	}
-	if err := store.UpdateSummaryAtGeneration("live", "Load test", "We planned the load test.", SummaryCompleted, "default",
-		`{"1":{"name":"Zed","confidence":"inferred"}}`, "a-model", generation); err != nil {
-		t.Fatalf("UpdateSummaryAtGeneration: %v", err)
-	}
-	session, err := store.GetSession("live")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if session.SpeakerNames != run || session.Summary != "We planned the load test." {
-		t.Errorf("after the session's summary, its map = %s and summary %q; want the run's map %s beside the new summary", session.SpeakerNames, session.Summary, run)
-	}
-
-	if err := store.UpdateSummaryAtGeneration("refined", "Shipping", "We ship.", SummaryCompleted, "default",
-		`{"1":{"name":"Zed","confidence":"inferred"}}`, "a-model", 0); err != nil {
-		t.Fatalf("UpdateSummaryAtGeneration: %v", err)
-	}
-	if got := speakerMapOf(t, store, "refined"); got != `{"1":{"name":"Zed","confidence":"inferred"}}` {
-		t.Errorf("control: a session whose map the run did not write keeps %s, want the summary's own map", got)
+	if _, err := store.StoreMeetingNotes(ctx, m.ID, m.Generation, "", speakerNotes(priya)); !errors.Is(err, ErrMeetingNotesStale) {
+		t.Fatalf("notes made before the refinement stored with %v, want ErrMeetingNotesStale", err)
 	}
 }
 

@@ -616,6 +616,11 @@ func TestEraseMeetingVoicesErasesTheLogAndTheBackup(t *testing.T) {
 			if _, _, err := store.Canonicalize("m"); err != nil {
 				t.Fatal(err)
 			}
+			// As a meeting's notes run labels the transcript once it names a
+			// voice: an unnamed line keeps its speaker number.
+			if _, err := store.DB().Exec(`UPDATE sessions SET canonical_transcript = ? WHERE id = 'm'`, "Sami (proposed): We ship Friday.\nSpeaker 1: Agreed.\n"); err != nil {
+				t.Fatal(err)
+			}
 			end := meetingClock.Add(time.Hour)
 			if err := store.CloseMeeting(t.Context(), m.ID, end, MeetingEndWrapup); err != nil {
 				t.Fatal(err)
@@ -662,6 +667,16 @@ func TestEraseMeetingVoicesErasesTheLogAndTheBackup(t *testing.T) {
 			}
 			if hasColumn == tc.older {
 				t.Errorf("the backup has drive_replace_error = %v, want %v: an older backup keeps its schema", hasColumn, !tc.older)
+			}
+			backup, err := sql.Open("sqlite", preMigrationBackupPath(path)+"?mode=ro")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var canonical string
+			err = backup.QueryRow(`SELECT canonical_transcript FROM sessions WHERE id = 'm'`).Scan(&canonical)
+			_ = backup.Close()
+			if want := "Sami (proposed): We ship Friday.\nUnknown speaker: Agreed.\n"; err != nil || canonical != want {
+				t.Errorf("the backup's canonical transcript = %q, %v; want %q, with no speaker number", canonical, err, want)
 			}
 			var owed int
 			if err := store.DB().QueryRow(`SELECT count(*) FROM app_state WHERE key = ?`, owedEraseKey).Scan(&owed); err != nil || owed != 0 {

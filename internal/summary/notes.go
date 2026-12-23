@@ -285,7 +285,7 @@ func NotesSchema() map[string]any {
 	}
 	timeField := str("The time of the transcript line it was said in, H:MM:SS.")
 	howNamed := func() map[string]any {
-		return map[string]any{"type": "string", "enum": []string{storage.NamedMentioned, storage.NamedInferred, storage.NamedAttendeeNotes}}
+		return map[string]any{"type": "string", "enum": slices.Clone(storage.HowNamedValues)}
 	}
 	return object(map[string]any{
 		"title": str("What the meeting was about, in 4 to 10 words."),

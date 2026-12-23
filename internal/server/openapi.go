@@ -392,7 +392,7 @@ var meetingNotesSchema = map[string]any{
 	"properties": map[string]any{
 		"attendees": map[string]any{"type": "array", "items": map[string]any{"type": "object", "properties": map[string]any{
 			"name":      map[string]any{"type": "string"},
-			"how_named": map[string]any{"type": "string", "enum": []string{storage.NamedMentioned, storage.NamedInferred, storage.NamedAttendeeNotes}, "description": "Said in the meeting, taken from its context, or taken from a note an attendee wrote on one of its issues"},
+			"how_named": map[string]any{"type": "string", "enum": storage.HowNamedValues, "description": "Said in the meeting, taken from its context, or taken from a note an attendee wrote on one of its issues"},
 		}}},
 		"bottom_line": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "3 to 5 statements"},
 		"decisions": map[string]any{"type": "array", "items": map[string]any{"type": "object", "properties": map[string]any{
