@@ -266,14 +266,13 @@ func TestNewBoundsTheHandshakeOnTheWallClock(t *testing.T) {
 // Dialer's HandshakeTimeout, a read deadline), which a loaded host can carry
 // a test's handshake past.
 func TestOpenIsBoundOnlyByOpenBound(t *testing.T) {
-	server := dgagenttest.NewServer(t)
 	type boundKey struct{}
 	bound := func(ctx context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
 		return context.WithCancel(context.WithValue(ctx, boundKey{}, true))
 	}
 	var dialCtx context.Context
 	var conn *deadlineConn
-	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+	netDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		dialCtx = ctx
 		c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
 		if err != nil {
@@ -282,31 +281,7 @@ func TestOpenIsBoundOnlyByOpenBound(t *testing.T) {
 		conn = &deadlineConn{Conn: c}
 		return conn, nil
 	}
-	agent, err := New(&Config{APIKey: "k", URL: server.URL(), OpenBound: bound, netDial: dial})
-	if err != nil {
-		t.Fatal(err)
-	}
-	out := newSpeaker(t).out
-	type result struct {
-		conv voice.Conversation
-		err  error
-	}
-	done := make(chan result, 1)
-	go func() {
-		conv, err := agent.Open(context.Background(), &voice.Start{SessionID: "sess-1", Out: out})
-		done <- result{conv, err}
-	}()
-	server.Connection(t).Start(t)
-	var r result
-	select {
-	case r = <-done:
-	case <-time.After(testWait):
-		t.Fatal("Open did not return after SettingsApplied")
-	}
-	if r.err != nil {
-		t.Fatalf("Open: %v", r.err)
-	}
-	t.Cleanup(func() { _ = r.conv.Close() })
+	dial(t, Config{OpenBound: bound, netDial: netDial}, voice.Start{SessionID: "sess-1"})
 	if dialCtx.Value(boundKey{}) == nil {
 		t.Error("Open dialed outside OpenBound's context")
 	}

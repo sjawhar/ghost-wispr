@@ -101,9 +101,10 @@ type opened struct {
 	audio    chan audio.Frame
 }
 
-// openWith opens a conversation of an Agent made from cfg (its URL and key
-// filled in) for start (its Out and Audio filled in when nil), plays the
-// handshake, and releases its audio as the loop does in an exchange.
+// openWith opens a conversation of an Agent made from cfg (its URL set, its
+// key and OpenBound filled in when unset) for start (its Out and Audio
+// filled in when nil), plays the handshake, and releases its audio as the
+// loop does in an exchange.
 //
 //nolint:gocritic // Each test passes its own Config literal.
 func openWith(t *testing.T, cfg Config, start voice.Start) *opened {
@@ -124,7 +125,9 @@ func dial(t *testing.T, cfg Config, start voice.Start) *opened {
 	if cfg.APIKey == "" {
 		cfg.APIKey = testKey
 	}
-	cfg.OpenBound = dgagenttest.NoOpenBound
+	if cfg.OpenBound == nil {
+		cfg.OpenBound = dgagenttest.NoOpenBound
+	}
 	agent, err := New(&cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
