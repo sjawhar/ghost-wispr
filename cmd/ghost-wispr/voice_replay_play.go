@@ -36,7 +36,7 @@ type replayClock interface {
 	Sleep(ctx context.Context, d time.Duration) error
 }
 
-// wallClock is the replay's clock outside a test, and measure gptlive-timeline's (timelineClock).
+// wallClock is the replay's clock outside a test.
 type wallClock struct{}
 
 func (wallClock) Now() time.Time { return time.Now() }

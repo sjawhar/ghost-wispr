@@ -4,8 +4,10 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"math"
 	"net/http"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -112,6 +114,56 @@ func TestPrimarySamplesCountsOnlySentAudio(t *testing.T) {
 	if n := clock.PrimarySamples(); n < 2403 || (n-3)%2400 != 0 {
 		t.Fatalf("stream clock = %d samples, want 3 plus full 2400-sample deltas", n)
 	}
+}
+
+// TestAWaitOnTheStreamEndsAtTheDeltaThatSendsIt fails if WaitSentBefore or WaitPrimaryBefore
+// returns at any instant but that of the delta that sends what it waits for, or if
+// WaitPrimaryBefore waits on once the stream has ended. It runs in a testing/synctest bubble,
+// on NewMemServer, so each delta comes at an exact instant of the bubble's clock: a wait that
+// polls returns up to a poll's period after the delta, at an instant another part of a test can
+// act at too. The wait starts half a millisecond off the stream's instants, so a poll every
+// millisecond cannot land on the delta's.
+func TestAWaitOnTheStreamEndsAtTheDeltaThatSendsIt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server := NewMemServer(t)
+		dialer := websocket.Dialer{NetDialContext: server.Dial()}
+		client, response, err := dialer.Dial(server.URL(), http.Header{"Authorization": {"Bearer access-token"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if response != nil && response.Body != nil {
+			_ = response.Body.Close()
+		}
+		read := make(chan struct{})
+		go func() {
+			defer close(read)
+			for {
+				if _, _, err := client.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}()
+		conn := server.Connection(t)
+		began := time.Now()
+		conn.Stream(t)
+		time.Sleep(StreamDelta/2 + 500*time.Microsecond)
+		conn.QueueAudio([]int16{1})
+		conn.WaitSent(t)
+		if at := time.Since(began); at != StreamDelta {
+			t.Errorf("WaitSent returned %v into the stream, want %v: the second delta's instant, which sends the sample", at, StreamDelta)
+		}
+		if !conn.WaitPrimaryBefore(3*streamDeltaSamples, nil) {
+			t.Fatal("WaitPrimaryBefore returned false with the stream on")
+		}
+		if at := time.Since(began); at != 2*StreamDelta {
+			t.Errorf("WaitPrimaryBefore returned %v into the stream, want %v: the third delta's instant", at, 2*StreamDelta)
+		}
+		_ = client.Close()
+		<-read
+		if conn.WaitPrimaryBefore(math.MaxInt64, nil) {
+			t.Error("WaitPrimaryBefore returned true for a count the stream never sent")
+		}
+	})
 }
 
 // TestAReplyAfterTheTestClosedItsConnectionIsNoError fails if a send on a

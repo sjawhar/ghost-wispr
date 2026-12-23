@@ -163,6 +163,11 @@ func measureWakeFlags(o *options, stderr io.Writer) *flag.FlagSet {
 // It runs before the command reads audio or opens a detector, so no measurement
 // can compete with the room or send its audio to a vendor.
 func checkSafeUnit(ctx context.Context, url string) error {
+	return checkSafeUnitWith(ctx, http.DefaultClient, url)
+}
+
+// checkSafeUnitWith is checkSafeUnit through client.
+func checkSafeUnitWith(ctx context.Context, client *http.Client, url string) error {
 	if url == "" {
 		url = defaultStatusURL
 	}
@@ -172,7 +177,7 @@ func checkSafeUnit(ctx context.Context, url string) error {
 	if err != nil {
 		return fmt.Errorf("status request: %w", err)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("read status: %w", err)
 	}

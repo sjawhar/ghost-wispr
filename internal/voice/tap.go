@@ -72,7 +72,7 @@ type Tap struct {
 func NewTap() *Tap { return NewTapOn(realLoopClock{}) }
 
 // NewTapOn is NewTap on clock: it paces its frames on the clock's timers, as
-// measure gptlive-timeline's tap does on its feeder's clock, and a test's.
+// a test's tap does on its fake clock.
 func NewTapOn(clock LoopTime) *Tap {
 	return &Tap{clock: clock, rate: TapRate, ring: make([]int16, int(tapRing/time.Millisecond)*TapRate/1000)}
 }

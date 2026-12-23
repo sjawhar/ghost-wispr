@@ -110,6 +110,10 @@ type Config struct {
 	// goroutine while the session's state is locked, so it must not block or
 	// call the conversation. The unit sets none.
 	Trace func(TraceEvent)
+	// Dial, when set, makes the session's connection in place of the network
+	// and any proxy, as an in-memory test server needs (memnet). The unit
+	// sets none.
+	Dial func(ctx context.Context, network, address string) (net.Conn, error)
 }
 
 // TraceKind says what a TraceEvent is.
@@ -179,7 +183,11 @@ func New(cfg *Config) (*Voice, error) {
 	}
 	c.ReasoningEffort = cmp.Or(c.ReasoningEffort, DefaultReasoningEffort)
 	c.ServiceTier = cmp.Or(c.ServiceTier, DefaultServiceTier)
-	return &Voice{cfg: c, dialer: websocket.Dialer{HandshakeTimeout: handshakeTimeout, Proxy: http.ProxyFromEnvironment}}, nil
+	dialer := websocket.Dialer{HandshakeTimeout: handshakeTimeout, Proxy: http.ProxyFromEnvironment}
+	if c.Dial != nil {
+		dialer.NetDialContext, dialer.Proxy = c.Dial, nil
+	}
+	return &Voice{cfg: c, dialer: dialer}, nil
 }
 
 func (*Voice) Engine() string     { return "gptlive" }

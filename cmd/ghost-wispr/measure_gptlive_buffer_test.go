@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -53,76 +54,80 @@ func TestTheInputBufferSendsEachExchangesRoomAudioInItsWay(t *testing.T) {
 	}
 
 	t.Run("-input-buffer 250ms", func(t *testing.T) {
-		out := filepath.Join(t.TempDir(), "run")
-		sessions, report := appendsRun(t, bufferQuestions, 1000, liveSpeed, out, func(o *timelineOptions) { o.inputBuffer = 250 * time.Millisecond }, nil, nil)
-		if len(sessions) != 1 {
-			t.Fatalf("%d sessions, want the one: -input-buffer keeps -product's session\n%s", len(sessions), report)
-		}
-		chunks := questionChunks(sessions[0])
-		t.Logf("each question's appends, in ms: %v", chunks)
-		if len(chunks) != len(bufferQuestions) {
-			t.Fatalf("the server heard %d questions, want %d: %v", len(chunks), len(bufferQuestions), chunks)
-		}
-		for k := range bufferQuestions {
-			if !allOf(chunks[k], 20) {
-				t.Errorf("%s reached GPT-Live in appends of %v ms, want each 20 ms: the tap paces 20 ms frames", bufferQuestions[k], chunks[k])
+		synctest.Test(t, func(t *testing.T) {
+			out := filepath.Join(t.TempDir(), "run")
+			sessions, report := appendsRun(t, bufferQuestions, 1000, liveSpeed, out, func(o *timelineOptions) { o.inputBuffer = 250 * time.Millisecond }, nil, nil)
+			if len(sessions) != 1 {
+				t.Fatalf("%d sessions, want the one: -input-buffer keeps -product's session\n%s", len(sessions), report)
 			}
-		}
-		var stdout, stderr strings.Builder
-		scoreTimeline(t.Context(), &timelineOptions{score: out}, newFakeListen(t).client(), &stdout, &stderr)
-		for _, run := range []struct{ name, report string }{{"live", report}, {"-score", stdout.String()}} {
-			for _, want := range []string{
-				"\nsessions: -input-buffer: -product's one session, a new one only after a short end; each exchange's room audio goes to it in 250 ms buffers through the unit's tap",
-				"by exchange in pairs from the first: 250 ms, 250 ms, 20 ms, 20 ms, and on\n",
-				"\npacing 1-list.wav (list, 250 ms; exchange 0, session 1 ",
-				"\npacing 2-back.wav (back, 250 ms; exchange 0, session 1 ",
-				"\npacing 3-list.wav (list, 250 ms; exchange 1, session 1 ",
-				"\npacing 4-list.wav (list, 20 ms; exchange 2, session 1 ",
-				"\npacing 5-list.wav (list, 20 ms; exchange 3, session 1 ",
-				"\npacing 6-list.wav (list, 250 ms; exchange 4, session 1 ",
-				"\npacing 250 ms: 4 answers; ",
-				"\npacing 20 ms: 2 answers; ",
-				"\npacing 250 ms back: 1 answers; ",
-				"\npacing 250 ms after a 250 ms exchange: 1 answers; ",
-				"\npacing 250 ms after a 20 ms exchange: 1 answers; ",
-				"\npacing 20 ms after a 250 ms exchange: 1 answers; ",
-				"\npacing 20 ms after a 20 ms exchange: 1 answers; ",
-			} {
-				if !strings.Contains(run.report, want) {
-					t.Errorf("%s: the report lacks %q:\n%s", run.name, want, run.report)
+			chunks := questionChunks(sessions[0])
+			t.Logf("each question's appends, in ms: %v", chunks)
+			if len(chunks) != len(bufferQuestions) {
+				t.Fatalf("the server heard %d questions, want %d: %v", len(chunks), len(bufferQuestions), chunks)
+			}
+			for k := range bufferQuestions {
+				if !allOf(chunks[k], 20) {
+					t.Errorf("%s reached GPT-Live in appends of %v ms, want each 20 ms: the tap paces 20 ms frames", bufferQuestions[k], chunks[k])
 				}
 			}
-			if strings.Contains(run.report, "in session 1") {
-				t.Errorf("%s: a run of one session gives lines \"in session 1\":\n%s", run.name, run.report)
-			}
-			for _, way := range []string{"250 ms", "20 ms"} {
-				if line := reportLine(run.report, "pacing "+way+": "); !strings.Contains(line, "; the session's own G-b fired on ") {
-					t.Errorf("%s: the %s pacing %q gives no session's own G-b", run.name, way, line)
+			var stdout, stderr strings.Builder
+			scoreTimeline(t.Context(), &timelineOptions{score: out}, newFakeListen(t).client(), &stdout, &stderr)
+			for _, run := range []struct{ name, report string }{{"live", report}, {"-score", stdout.String()}} {
+				for _, want := range []string{
+					"\nsessions: -input-buffer: -product's one session, a new one only after a short end; each exchange's room audio goes to it in 250 ms buffers through the unit's tap",
+					"by exchange in pairs from the first: 250 ms, 250 ms, 20 ms, 20 ms, and on\n",
+					"\npacing 1-list.wav (list, 250 ms; exchange 0, session 1 ",
+					"\npacing 2-back.wav (back, 250 ms; exchange 0, session 1 ",
+					"\npacing 3-list.wav (list, 250 ms; exchange 1, session 1 ",
+					"\npacing 4-list.wav (list, 20 ms; exchange 2, session 1 ",
+					"\npacing 5-list.wav (list, 20 ms; exchange 3, session 1 ",
+					"\npacing 6-list.wav (list, 250 ms; exchange 4, session 1 ",
+					"\npacing 250 ms: 4 answers; ",
+					"\npacing 20 ms: 2 answers; ",
+					"\npacing 250 ms back: 1 answers; ",
+					"\npacing 250 ms after a 250 ms exchange: 1 answers; ",
+					"\npacing 250 ms after a 20 ms exchange: 1 answers; ",
+					"\npacing 20 ms after a 250 ms exchange: 1 answers; ",
+					"\npacing 20 ms after a 20 ms exchange: 1 answers; ",
+				} {
+					if !strings.Contains(run.report, want) {
+						t.Errorf("%s: the report lacks %q:\n%s", run.name, want, run.report)
+					}
+				}
+				if strings.Contains(run.report, "in session 1") {
+					t.Errorf("%s: a run of one session gives lines \"in session 1\":\n%s", run.name, run.report)
+				}
+				for _, way := range []string{"250 ms", "20 ms"} {
+					if line := reportLine(run.report, "pacing "+way+": "); !strings.Contains(line, "; the session's own G-b fired on ") {
+						t.Errorf("%s: the %s pacing %q gives no session's own G-b", run.name, way, line)
+					}
 				}
 			}
-		}
+		})
 	})
 
 	t.Run("control: -product alone", func(t *testing.T) {
-		sessions, report := appendsRun(t, bufferQuestions, 1000, liveSpeed, filepath.Join(t.TempDir(), "run"), func(*timelineOptions) {}, nil, nil)
-		if len(sessions) != 1 {
-			t.Fatalf("%d sessions, want 1:\n%s", len(sessions), report)
-		}
-		chunks := questionChunks(sessions[0])
-		t.Logf("each question's appends, in ms: %v", chunks)
-		if len(chunks) != len(bufferQuestions) {
-			t.Fatalf("the server heard %d questions, want %d: %v", len(chunks), len(bufferQuestions), chunks)
-		}
-		for k, run := range chunks {
-			if !allOf(run, 20) {
-				t.Errorf("%s reached GPT-Live in appends of %v ms, want each 20 ms", bufferQuestions[k], run)
+		synctest.Test(t, func(t *testing.T) {
+			sessions, report := appendsRun(t, bufferQuestions, 1000, liveSpeed, filepath.Join(t.TempDir(), "run"), func(*timelineOptions) {}, nil, nil)
+			if len(sessions) != 1 {
+				t.Fatalf("%d sessions, want 1:\n%s", len(sessions), report)
 			}
-		}
-		for _, line := range []string{"-input-buffer", "pacing 250 ms", "pacing 20 ms", ", 250 ms;", ", 20 ms;", "; exchange ", "in session 1"} {
-			if strings.Contains(report, line) {
-				t.Errorf("the report holds %q without -input-buffer:\n%s", line, report)
+			chunks := questionChunks(sessions[0])
+			t.Logf("each question's appends, in ms: %v", chunks)
+			if len(chunks) != len(bufferQuestions) {
+				t.Fatalf("the server heard %d questions, want %d: %v", len(chunks), len(bufferQuestions), chunks)
 			}
-		}
+			for k, run := range chunks {
+				if !allOf(run, 20) {
+					t.Errorf("%s reached GPT-Live in appends of %v ms, want each 20 ms", bufferQuestions[k], run)
+				}
+			}
+			for _, line := range []string{"-input-buffer", "pacing 250 ms", "pacing 20 ms", ", 250 ms;", ", 20 ms;", "; exchange ", "in session 1"} {
+				if strings.Contains(report, line) {
+					t.Errorf("the report holds %q without -input-buffer:\n%s", line, report)
+				}
+			}
+		})
 	})
 }
 
@@ -145,55 +150,57 @@ var reopenedEnd = regexp.MustCompile(`\nsession 1 ended short at ([\d.]+) s of i
 // pooled both sessions, and the report still said "one session".
 func TestAnInputBufferRunSaysWhenASessionReopened(t *testing.T) {
 	runParallel(t)
-	out := filepath.Join(t.TempDir(), "run")
-	names := []string{"1-list.wav", "2-web.wav", "3-list.wav", "4-list.wav", "5-list.wav"}
-	sessions, report := appendsRun(t, names, 1000, liveSpeed, out, func(o *timelineOptions) {
-		o.inputBuffer, o.searchWait = 250*time.Millisecond, 3*time.Second
-	}, func(q int) *liveAnswer {
-		if q == 2 {
-			return &liveAnswer{words: 8, late: -1, reset: -1, ack: 3, search: -1}
+	synctest.Test(t, func(t *testing.T) {
+		out := filepath.Join(t.TempDir(), "run")
+		names := []string{"1-list.wav", "2-web.wav", "3-list.wav", "4-list.wav", "5-list.wav"}
+		sessions, report := appendsRun(t, names, 1000, liveSpeed, out, func(o *timelineOptions) {
+			o.inputBuffer, o.searchWait = 250*time.Millisecond, 3*time.Second
+		}, func(q int) *liveAnswer {
+			if q == 2 {
+				return &liveAnswer{words: 8, late: -1, reset: -1, ack: 3, search: -1}
+			}
+			return plainAnswer(4)
+		}, nil)
+		if len(sessions) != 2 {
+			t.Fatalf("%d sessions, want 2: session 1 ends at 2-web.wav's search timeout\n%s", len(sessions), report)
 		}
-		return plainAnswer(4)
-	}, nil)
-	if len(sessions) != 2 {
-		t.Fatalf("%d sessions, want 2: session 1 ends at 2-web.wav's search timeout\n%s", len(sessions), report)
-	}
-	var stdout, stderr strings.Builder
-	scoreTimeline(t.Context(), &timelineOptions{score: out}, newFakeListen(t).client(), &stdout, &stderr)
-	for _, run := range []struct{ name, report string }{{"live", report}, {"-score", stdout.String()}} {
-		for _, want := range []string{
-			"\nsession 1: pacing 1-list.wav (list, 250 ms; exchange 0, session 1 ",
-			"\nsession 1: pacing 2-web.wav (web, 250 ms; exchange 1, session 1 ",
-			"\nsession 2: pacing 3-list.wav (list, 20 ms; exchange 2, session 2 ",
-			"\nsession 2: pacing 4-list.wav (list, 20 ms; exchange 3, session 2 ",
-			"\nsession 2: pacing 5-list.wav (list, 250 ms; exchange 4, session 2 ",
-			"\nall sessions: pacing by way: the answers of 2 sessions: a short end reopened the session, and a new session has a new seed and starts its age again",
-			"\nall sessions: pacing 250 ms: 3 answers; ",
-			"\nall sessions: pacing 250 ms in session 1: 2 answers; ",
-			"\nall sessions: pacing 20 ms: 2 answers; ",
-			"\nall sessions: pacing 20 ms in session 1: no answer with loud audio\n",
-			"\nall sessions: pacing 250 ms after a 250 ms exchange: 1 answers; ",
-			"\nall sessions: pacing 250 ms after a 20 ms exchange: 1 answers; ",
-			"\nall sessions: pacing 20 ms after a 20 ms exchange: 1 answers; ",
-		} {
-			if !strings.Contains(run.report, want) {
-				t.Errorf("%s: the report lacks %q:\n%s", run.name, want, run.report)
+		var stdout, stderr strings.Builder
+		scoreTimeline(t.Context(), &timelineOptions{score: out}, newFakeListen(t).client(), &stdout, &stderr)
+		for _, run := range []struct{ name, report string }{{"live", report}, {"-score", stdout.String()}} {
+			for _, want := range []string{
+				"\nsession 1: pacing 1-list.wav (list, 250 ms; exchange 0, session 1 ",
+				"\nsession 1: pacing 2-web.wav (web, 250 ms; exchange 1, session 1 ",
+				"\nsession 2: pacing 3-list.wav (list, 20 ms; exchange 2, session 2 ",
+				"\nsession 2: pacing 4-list.wav (list, 20 ms; exchange 3, session 2 ",
+				"\nsession 2: pacing 5-list.wav (list, 250 ms; exchange 4, session 2 ",
+				"\nall sessions: pacing by way: the answers of 2 sessions: a short end reopened the session, and a new session has a new seed and starts its age again",
+				"\nall sessions: pacing 250 ms: 3 answers; ",
+				"\nall sessions: pacing 250 ms in session 1: 2 answers; ",
+				"\nall sessions: pacing 20 ms: 2 answers; ",
+				"\nall sessions: pacing 20 ms in session 1: no answer with loud audio\n",
+				"\nall sessions: pacing 250 ms after a 250 ms exchange: 1 answers; ",
+				"\nall sessions: pacing 250 ms after a 20 ms exchange: 1 answers; ",
+				"\nall sessions: pacing 20 ms after a 20 ms exchange: 1 answers; ",
+			} {
+				if !strings.Contains(run.report, want) {
+					t.Errorf("%s: the report lacks %q:\n%s", run.name, want, run.report)
+				}
+			}
+			if line := "pacing 20 ms after a 250 ms exchange"; strings.Contains(run.report, line) {
+				t.Errorf("%s: the report holds %q: 3-list.wav's exchange before was in session 1\n%s", run.name, line, run.report)
+			}
+			age, end := reopenedAge.FindStringSubmatch(run.report), reopenedEnd.FindStringSubmatch(run.report)
+			if age == nil || end == nil {
+				t.Errorf("%s: no age of 3-list.wav's session (%v) or end of session 1 (%v):\n%s", run.name, age, end, run.report)
+				continue
+			}
+			ageS, _ := strconv.ParseFloat(age[1], 64)
+			endS, _ := strconv.ParseFloat(end[1], 64)
+			if age[1] != age[2] || ageS >= endS {
+				t.Errorf("%s: 3-list.wav's session %s s old, its loud audio from %s s, session 1 ended at %s s; want its audio's start on session 2's stream, under session 1's end", run.name, age[1], age[2], end[1])
 			}
 		}
-		if line := "pacing 20 ms after a 250 ms exchange"; strings.Contains(run.report, line) {
-			t.Errorf("%s: the report holds %q: 3-list.wav's exchange before was in session 1\n%s", run.name, line, run.report)
-		}
-		age, end := reopenedAge.FindStringSubmatch(run.report), reopenedEnd.FindStringSubmatch(run.report)
-		if age == nil || end == nil {
-			t.Errorf("%s: no age of 3-list.wav's session (%v) or end of session 1 (%v):\n%s", run.name, age, end, run.report)
-			continue
-		}
-		ageS, _ := strconv.ParseFloat(age[1], 64)
-		endS, _ := strconv.ParseFloat(end[1], 64)
-		if age[1] != age[2] || ageS >= endS {
-			t.Errorf("%s: 3-list.wav's session %s s old, its loud audio from %s s, session 1 ended at %s s; want its audio's start on session 2's stream, under session 1's end", run.name, age[1], age[2], end[1])
-		}
-	}
+	})
 }
 
 // reportLine is report's first line starting with prefix, or "".
