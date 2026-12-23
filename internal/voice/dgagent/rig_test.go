@@ -123,7 +123,7 @@ func dial(t *testing.T, cfg Config, start voice.Start) *opened {
 	if cfg.APIKey == "" {
 		cfg.APIKey = testKey
 	}
-	cfg.openBound = noOpenBound
+	cfg.OpenBound = dgagenttest.NoOpenBound
 	agent, err := New(&cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -159,13 +159,6 @@ func dial(t *testing.T, cfg Config, start voice.Start) *opened {
 	}
 	t.Cleanup(func() { _ = o.conv.Close() })
 	return o
-}
-
-// noOpenBound is Config.openBound for a test's Open: no handshake bound, as
-// a loaded host can carry the handshake past handshakeTimeout; the test's own
-// waits (testWait) bound it instead.
-func noOpenBound(ctx context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
-	return context.WithCancel(ctx)
 }
 
 // open is openWith for a start with functions.

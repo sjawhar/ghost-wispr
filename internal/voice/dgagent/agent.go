@@ -98,15 +98,14 @@ type Config struct {
 	SpeakModel string // DefaultSpeakModel when empty
 	Keyterms   []string
 	Logger     *slog.Logger
+	// OpenBound gives Open its handshake's context, which ends
+	// handshakeTimeout after Open began; nil is context.WithTimeout, on the
+	// wall clock. Tests set it.
+	OpenBound func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 
 	// Timings a test may shorten; New fills in the defaults.
 	keepAlive  time.Duration // how often the session tells Deepgram it is still there
 	textSettle time.Duration // how long an answer's words may come after its audio is done
-
-	// openBound gives Open its handshake's context, which ends handshakeTimeout
-	// after Open began: context.WithTimeout, on the wall clock, unless a test
-	// replaces it.
-	openBound func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 }
 
 // Timings, as Config's defaults.
@@ -163,8 +162,8 @@ func New(cfg *Config) (*Agent, error) {
 	c.Logger = logging.WithModule(c.Logger, "dgagent")
 	c.keepAlive = cmp.Or(c.keepAlive, keepAlive)
 	c.textSettle = cmp.Or(c.textSettle, textSettle)
-	if c.openBound == nil {
-		c.openBound = context.WithTimeout
+	if c.OpenBound == nil {
+		c.OpenBound = context.WithTimeout
 	}
 	return &Agent{cfg: c, think: think}, nil
 }
@@ -184,7 +183,7 @@ func (a *Agent) Open(ctx context.Context, s *voice.Start) (voice.Conversation, e
 	if err != nil {
 		return nil, err
 	}
-	opening, cancel := a.cfg.openBound(ctx, handshakeTimeout)
+	opening, cancel := a.cfg.OpenBound(ctx, handshakeTimeout)
 	defer cancel()
 	header := http.Header{}
 	header.Set("Authorization", "token "+a.cfg.APIKey)

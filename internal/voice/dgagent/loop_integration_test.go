@@ -326,7 +326,7 @@ func newIntegrationRig(t *testing.T, functions voice.Tools) *integrationRig {
 			r.mu.Unlock()
 		}
 	}))
-	agent, err := dgagent.New(&dgagent.Config{APIKey: "fake", URL: r.server.URL()})
+	agent, err := dgagent.New(&dgagent.Config{APIKey: "fake", URL: r.server.URL(), OpenBound: dgagenttest.NoOpenBound})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -114,7 +114,7 @@ func TestTheUnitsFunctionsUseGeminisKeywords(t *testing.T) {
 	}
 	t.Run("the Deepgram voice opens with them", func(t *testing.T) {
 		srv := dgagenttest.NewServer(t)
-		v, err := dgagent.New(&dgagent.Config{APIKey: "k", URL: srv.URL()})
+		v, err := dgagent.New(&dgagent.Config{APIKey: "k", URL: srv.URL(), OpenBound: dgagenttest.NoOpenBound})
 		if err != nil {
 			t.Fatal(err)
 		}

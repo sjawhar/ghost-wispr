@@ -171,7 +171,7 @@ func TestReviewR5ExternalCancelReachesNextSeed(t *testing.T) {
 		t.Fatal(err)
 	}
 	vendor := dgagenttest.NewServer(t)
-	agent, err := New(&Config{APIKey: "fake", URL: vendor.URL(), openBound: noOpenBound})
+	agent, err := New(&Config{APIKey: "fake", URL: vendor.URL(), OpenBound: dgagenttest.NoOpenBound})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -32,9 +32,9 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
-// openAsync starts agent's Open for a start with an Output, and returns
-// where its result comes.
-func openAsync(t *testing.T, agent *Agent, ctx context.Context) <-chan error {
+// openAsync starts agent's Open for a start with an Output, and returns the
+// wait for its result: the wait fails the test once testWait passes first.
+func openAsync(t *testing.T, agent *Agent, ctx context.Context) func() error {
 	t.Helper()
 	out := newSpeaker(t).out
 	done := make(chan error, 1)
@@ -45,7 +45,16 @@ func openAsync(t *testing.T, agent *Agent, ctx context.Context) <-chan error {
 		}
 		done <- err
 	}()
-	return done
+	return func() error {
+		t.Helper()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(testWait):
+			t.Fatal("Open did not return")
+			return nil
+		}
+	}
 }
 
 // TestSettingsWaitForWelcome fails if the session sends anything before
@@ -91,11 +100,11 @@ func TestSettingsWaitForWelcome(t *testing.T) {
 		<-readerDone
 	}))
 	t.Cleanup(srv.Close)
-	agent, err := New(&Config{APIKey: "k", URL: "ws" + strings.TrimPrefix(srv.URL, "http"), openBound: noOpenBound})
+	agent, err := New(&Config{APIKey: "k", URL: "ws" + strings.TrimPrefix(srv.URL, "http"), OpenBound: dgagenttest.NoOpenBound})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := <-openAsync(t, agent, context.Background()); err != nil {
+	if err := openAsync(t, agent, context.Background())(); err != nil {
 		t.Fatalf("Open: %v", err)
 	}
 	if early.Load() {
@@ -110,7 +119,7 @@ func TestSettingsWaitForWelcome(t *testing.T) {
 // after SettingsApplied.
 func TestOpenWaitsForSettingsApplied(t *testing.T) {
 	server := dgagenttest.NewServer(t)
-	agent, err := New(&Config{APIKey: "k", URL: server.URL(), openBound: noOpenBound})
+	agent, err := New(&Config{APIKey: "k", URL: server.URL(), OpenBound: dgagenttest.NoOpenBound})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +176,7 @@ func TestOpenWaitsForSettingsApplied(t *testing.T) {
 // the Settings, or hides the code it gave.
 func TestOpenFailsOnASettingsError(t *testing.T) {
 	server := dgagenttest.NewServer(t)
-	agent, err := New(&Config{APIKey: "k", URL: server.URL(), openBound: noOpenBound})
+	agent, err := New(&Config{APIKey: "k", URL: server.URL(), OpenBound: dgagenttest.NoOpenBound})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +184,7 @@ func TestOpenFailsOnASettingsError(t *testing.T) {
 	c := server.Connection(t)
 	c.Expect(t, dgagenttest.Settings)
 	c.Error("INVALID_SETTINGS", "the think provider is unknown")
-	if err := <-done; err == nil || !strings.Contains(err.Error(), "INVALID_SETTINGS") {
+	if err := done(); err == nil || !strings.Contains(err.Error(), "INVALID_SETTINGS") {
 		t.Fatalf("Open = %v, want an error naming INVALID_SETTINGS", err)
 	}
 }
@@ -184,7 +193,7 @@ func TestOpenFailsOnASettingsError(t *testing.T) {
 // Deepgram never applies the Settings, or hides that the context ended.
 func TestOpenGivesUpWhenItsContextEnds(t *testing.T) {
 	server := dgagenttest.NewServer(t)
-	agent, err := New(&Config{APIKey: "k", URL: server.URL(), openBound: noOpenBound})
+	agent, err := New(&Config{APIKey: "k", URL: server.URL(), OpenBound: dgagenttest.NoOpenBound})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,21 +202,16 @@ func TestOpenGivesUpWhenItsContextEnds(t *testing.T) {
 	done := openAsync(t, agent, ctx)
 	server.Connection(t).Expect(t, dgagenttest.Settings)
 	cancel()
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("Open = %v, want an error that is its context's", err)
-		}
-	case <-time.After(testWait):
-		t.Fatal("Open outlived its context while Deepgram never applied the Settings")
+	if err := done(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Open = %v, want an error that is its context's", err)
 	}
 }
 
 // TestOpenGivesUpAtItsHandshakeBound fails if Open does not take its
-// handshake's context from openBound for handshakeTimeout, does not give up
+// handshake's context from OpenBound for handshakeTimeout, does not give up
 // when that bound ends while Deepgram never applies the Settings, or hides
 // that the bound ended it. The test ends the bound with a cause of its own
-// (errBound), so a wall-clock bound in place of openBound, which ends Open
+// (errBound), so a wall-clock bound in place of OpenBound, which ends Open
 // as well 10 s later, does not pass.
 func TestOpenGivesUpAtItsHandshakeBound(t *testing.T) {
 	server := dgagenttest.NewServer(t)
@@ -221,7 +225,7 @@ func TestOpenGivesUpAtItsHandshakeBound(t *testing.T) {
 		ends <- end
 		return opening, func() { end(nil) }
 	}
-	agent, err := New(&Config{APIKey: "k", URL: server.URL(), openBound: bound})
+	agent, err := New(&Config{APIKey: "k", URL: server.URL(), OpenBound: bound})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,15 +235,25 @@ func TestOpenGivesUpAtItsHandshakeBound(t *testing.T) {
 	case end := <-ends:
 		end(errBound)
 	default:
-		t.Fatal("Open did not take its handshake's context from openBound")
+		t.Fatal("Open did not take its handshake's context from OpenBound")
 	}
-	select {
-	case err := <-done:
-		if !errors.Is(err, errBound) {
-			t.Fatalf("Open = %v, want an error that is its handshake bound's", err)
-		}
-	case <-time.After(testWait):
-		t.Fatal("Open outlived its handshake bound while Deepgram never applied the Settings")
+	if err := done(); !errors.Is(err, errBound) {
+		t.Fatalf("Open = %v, want an error that is its handshake bound's", err)
+	}
+}
+
+// TestNewBoundsTheHandshakeOnTheWallClock fails if New, given no OpenBound,
+// leaves Open's handshake unbounded or bounds it further off than
+// handshakeTimeout: the other tests of Open each set a bound of their own.
+func TestNewBoundsTheHandshakeOnTheWallClock(t *testing.T) {
+	a, err := New(&Config{APIKey: "k"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := a.cfg.OpenBound(context.Background(), handshakeTimeout)
+	defer cancel()
+	if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > handshakeTimeout {
+		t.Fatalf("New's OpenBound gives a deadline of %v (%v), want one at most %v away", dl, ok, handshakeTimeout)
 	}
 }
 
@@ -250,11 +264,11 @@ func TestOpenNamesTheRefusal(t *testing.T) {
 		http.Error(w, "INVALID_AUTH", http.StatusUnauthorized)
 	}))
 	t.Cleanup(srv.Close)
-	agent, err := New(&Config{APIKey: "k", URL: "ws" + strings.TrimPrefix(srv.URL, "http"), openBound: noOpenBound})
+	agent, err := New(&Config{APIKey: "k", URL: "ws" + strings.TrimPrefix(srv.URL, "http"), OpenBound: dgagenttest.NoOpenBound})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := <-openAsync(t, agent, context.Background()); err == nil || !strings.Contains(err.Error(), "401") {
+	if err := openAsync(t, agent, context.Background())(); err == nil || !strings.Contains(err.Error(), "401") {
 		t.Fatalf("Open = %v, want an error naming the 401", err)
 	}
 }
@@ -396,7 +410,7 @@ func TestADisconnectKeepsNoCloseText(t *testing.T) {
 func TestAHandshakeRefusalKeepsNoCloseText(t *testing.T) {
 	const words = "ROOM-WORDS-IN-SETTINGS"
 	server := dgagenttest.NewServer(t)
-	agent, err := New(&Config{APIKey: "k", URL: server.URL(), openBound: noOpenBound})
+	agent, err := New(&Config{APIKey: "k", URL: server.URL(), OpenBound: dgagenttest.NoOpenBound})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -404,7 +418,7 @@ func TestAHandshakeRefusalKeepsNoCloseText(t *testing.T) {
 	c := server.Connection(t)
 	c.Expect(t, dgagenttest.Settings)
 	c.DropWith(websocket.ClosePolicyViolation, words)
-	err = <-done
+	err = done()
 	if err == nil || strings.Contains(err.Error(), words) {
 		t.Fatalf("Open = %v, want an error without the close frame's text", err)
 	}
@@ -424,11 +438,11 @@ func TestARefusalKeepsNoDeepgramText(t *testing.T) {
 		"malformed answer": "HTTP/1.1 " + planted + "400 Bad\r\n\r\n",
 	} {
 		t.Run(name, func(t *testing.T) {
-			agent, err := New(&Config{APIKey: "k", URL: "ws://" + rawAnswerServer(t, answer), openBound: noOpenBound})
+			agent, err := New(&Config{APIKey: "k", URL: "ws://" + rawAnswerServer(t, answer), OpenBound: dgagenttest.NoOpenBound})
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = <-openAsync(t, agent, context.Background())
+			err = openAsync(t, agent, context.Background())()
 			if err == nil || strings.Contains(err.Error(), planted) {
 				t.Fatalf("Open = %v, want a failure that quotes nothing Deepgram sent", err)
 			}
@@ -439,7 +453,7 @@ func TestARefusalKeepsNoDeepgramText(t *testing.T) {
 	}
 	t.Run("error code", func(t *testing.T) {
 		server := dgagenttest.NewServer(t)
-		agent, err := New(&Config{APIKey: "k", URL: server.URL(), openBound: noOpenBound})
+		agent, err := New(&Config{APIKey: "k", URL: server.URL(), OpenBound: dgagenttest.NoOpenBound})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -447,7 +461,7 @@ func TestARefusalKeepsNoDeepgramText(t *testing.T) {
 		c := server.Connection(t)
 		c.Expect(t, dgagenttest.Settings)
 		c.Error("bad "+planted, "Rejected "+planted)
-		if err := <-done; err == nil || strings.Contains(err.Error(), planted) {
+		if err := done(); err == nil || strings.Contains(err.Error(), planted) {
 			t.Fatalf("Open = %v, want a failure that quotes nothing Deepgram sent", err)
 		}
 	})
