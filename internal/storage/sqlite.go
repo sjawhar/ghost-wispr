@@ -945,16 +945,16 @@ func (s *SQLiteStore) migrateSchema() error {
 	`); err != nil {
 		return fmt.Errorf("create summary_batches table: %w", err)
 	}
-	// The provider that took each batch job, which polls it (RecordSummaryBatch);
-	// '' for a job recorded before it was kept.
-	if err := addColumns(s.db, "summary_batches", `provider TEXT NOT NULL DEFAULT ''`); err != nil {
-		return err
-	}
-	// The summary attempt each claim started (StartBatchSummary): its result
-	// stores only while that is the session's attempt. 0 for a claim recorded
-	// before it was kept, as every session's attempt then is, until its next
-	// start.
-	if err := addColumns(s.db, "summary_batches", `attempt INTEGER NOT NULL DEFAULT 0`); err != nil {
+	if err := addColumns(s.db, "summary_batches",
+		// The provider that took each batch job, which polls it
+		// (RecordSummaryBatch); '' for a job recorded before it was kept.
+		`provider TEXT NOT NULL DEFAULT ''`,
+		// The summary attempt each claim started (StartBatchSummary): its
+		// result stores only while that is the session's attempt. 0 for a
+		// claim recorded before it was kept, as every session's attempt then
+		// is, until its next start.
+		`attempt INTEGER NOT NULL DEFAULT 0`,
+	); err != nil {
 		return err
 	}
 
@@ -1305,16 +1305,16 @@ func addColumns(db *sql.DB, table string, columns ...string) error {
 	if err != nil {
 		return fmt.Errorf("read the columns of %s: %w", table, err)
 	}
+	defer func() { _ = rows.Close() }()
 	have := map[string]bool{}
 	for rows.Next() {
 		var name string
 		if err := rows.Scan(&name); err != nil {
-			_ = rows.Close()
 			return fmt.Errorf("read the columns of %s: %w", table, err)
 		}
 		have[name] = true
 	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+	if err := rows.Err(); err != nil {
 		return fmt.Errorf("read the columns of %s: %w", table, err)
 	}
 	for _, column := range columns {
