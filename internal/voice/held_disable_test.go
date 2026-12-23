@@ -193,7 +193,7 @@ func TestBlockedAnnouncementMarkerDoesNotBlockVoiceOff(t *testing.T) {
 	go func() { r.l.EnabledChanged(); close(stopped) }()
 	select {
 	case <-stopped:
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(testWait):
 		t.Fatal("voice-off was blocked by the recorder")
 	}
 	if light.lit() {

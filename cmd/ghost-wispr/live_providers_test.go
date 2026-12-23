@@ -254,8 +254,9 @@ func TestLiveEveryRoleReachesItsProvider(t *testing.T) {
 }
 
 // openLiveSession opens v's session, which its provider must take, with a
-// speaker output that plays nothing, and closes it. Its bound only guards a
-// hang, as a test server's Open has no handshake bound
+// speaker output that plays nothing, and closes it. Its context's bound only
+// guards a hang: a real provider's Open, Deepgram's or GPT-Live's, keeps its
+// own production bound, and a test server's Deepgram Open has none
 // (dgagenttest.NoOpenBound).
 func openLiveSession(ctx context.Context, t *testing.T, name string, v voice.Voice) {
 	t.Helper()

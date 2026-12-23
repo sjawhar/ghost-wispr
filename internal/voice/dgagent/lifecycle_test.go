@@ -261,26 +261,19 @@ func TestNewBoundsTheHandshakeOnTheWallClock(t *testing.T) {
 	}
 }
 
-// TestOpenIsBoundOnlyByOpenBound fails if Open dials Deepgram outside
+// TestOpenDialsUnderOpenBound fails if Open dials Deepgram outside
 // OpenBound's context, or under one that the bound's end does not end, which
-// in production leaves the dial with no bound, or bounds its handshake by a
-// deadline of its own beside OpenBound's (a Dialer's HandshakeTimeout, a
-// read deadline), which a loaded host can carry a test's handshake past.
-func TestOpenIsBoundOnlyByOpenBound(t *testing.T) {
+// in production leaves the dial with no bound. A bound of Open's own beside
+// OpenBound fails TestOpenWaitsAsLongAsItsBoundLasts.
+func TestOpenDialsUnderOpenBound(t *testing.T) {
 	type boundKey struct{}
 	bound := func(ctx context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
 		return context.WithCancel(context.WithValue(ctx, boundKey{}, true))
 	}
 	var dialCtx context.Context
-	var conn *deadlineConn
 	netDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		dialCtx = ctx
-		c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
-		if err != nil {
-			return nil, err
-		}
-		conn = &deadlineConn{Conn: c}
-		return conn, nil
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
 	}
 	dial(t, Config{OpenBound: bound, netDial: netDial}, voice.Start{SessionID: "sess-1"})
 	if dialCtx.Value(boundKey{}) == nil {
@@ -289,58 +282,19 @@ func TestOpenIsBoundOnlyByOpenBound(t *testing.T) {
 	if dialCtx.Err() == nil {
 		t.Error("Open dialed under a context that its bound's end does not end")
 	}
-	if dl, ok := dialCtx.Deadline(); ok {
-		t.Errorf("Open dialed under a deadline %v away, beside OpenBound's context, which has none", time.Until(dl).Round(time.Second))
-	}
-	if set := conn.readDeadlines(); len(set) > 0 {
-		t.Errorf("Open set read deadlines on its connection beside OpenBound: %v", set)
-	}
-}
-
-// deadlineConn is a connection that keeps each read deadline set on it,
-// SetDeadline's included, other than the zero time that clears one.
-type deadlineConn struct {
-	net.Conn
-	mu  sync.Mutex
-	set []time.Time
-}
-
-func (c *deadlineConn) SetDeadline(t time.Time) error {
-	c.keep(t)
-	return c.Conn.SetDeadline(t)
-}
-
-func (c *deadlineConn) SetReadDeadline(t time.Time) error {
-	c.keep(t)
-	return c.Conn.SetReadDeadline(t)
-}
-
-func (c *deadlineConn) keep(t time.Time) {
-	if t.IsZero() {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.set = append(c.set, t)
-}
-
-func (c *deadlineConn) readDeadlines() []time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return slices.Clone(c.set)
 }
 
 // TestOpenWaitsAsLongAsItsBoundLasts fails if Open bounds its handshake by
 // time of its own beside OpenBound: a timer, a deadline or a context
 // timeout, on the dial or on the Settings exchange. In a synctest bubble,
-// Deepgram answers the upgrade and then SettingsApplied each a second past
-// handshakeTimeout on the bubble's clock, which any such bound sees pass;
-// under a bound that never ends (dgagenttest.NoOpenBound), Open must still
-// open the session.
+// Deepgram answers the upgrade and then SettingsApplied each an hour late on
+// the bubble's clock, far past any such bound, at no cost in run time; under
+// a bound that never ends (dgagenttest.NoOpenBound), Open must still open
+// the session.
 func TestOpenWaitsAsLongAsItsBoundLasts(t *testing.T) {
 	out := newSpeaker(t).out
 	synctest.Test(t, func(t *testing.T) {
-		const late = handshakeTimeout + time.Second
+		const late = time.Hour
 		client, server := net.Pipe()
 		agent, err := New(&Config{APIKey: "k", URL: "ws://deepgram.test/v1/agent/converse", OpenBound: dgagenttest.NoOpenBound,
 			netDial: func(context.Context, string, string) (net.Conn, error) { return client, nil }})

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -130,8 +131,15 @@ type liveVoice struct {
 }
 
 func (v liveVoice) Open(ctx context.Context, s *voice.Start) (voice.Conversation, error) {
+	v.r.mu.Lock()
+	failed := v.r.openFailed
+	v.r.mu.Unlock()
 	c, err := v.Voice.Open(ctx, s)
 	if err != nil {
+		select {
+		case failed <- err:
+		default:
+		}
 		return nil, err
 	}
 	if v.r.installing != nil {
@@ -423,15 +431,21 @@ type liveRig struct {
 	installGate  chan struct{}
 	// wrap, if set, wraps each conversation, for a check's control.
 	wrap func(*observed) voice.Conversation
+	// token is GPT-Live's access token source.
+	token func(context.Context) (string, error)
 
-	mu       sync.Mutex
-	session  string
-	seq      uint64
-	starts   map[uint64]string
-	start    float64
-	closings int
-	lines    []string
-	speeches []audio.SpeechEvent
+	mu sync.Mutex
+	// openFailed has the error of each Open of the loop that began while it
+	// was set; connection sets a new one, so its wait sees no earlier
+	// Open's error.
+	openFailed chan error
+	session    string
+	seq        uint64
+	starts     map[uint64]string
+	start      float64
+	closings   int
+	lines      []string
+	speeches   []audio.SpeechEvent
 }
 
 // newLiveRig is the rig; change, if set, changes it before the loop starts.
@@ -442,10 +456,11 @@ func newLiveRig(t *testing.T, change func(*liveRig)) *liveRig {
 		tools:  &liveTools{ctxs: map[string]context.Context{}, ran: make(chan tools.Call, 8)},
 		opened: make(chan *observed, 4), session: "sess-1", seq: 1, starts: map[uint64]string{1: "sess-1"},
 	}
+	r.token = func(context.Context) (string, error) { return "access-token", nil }
 	if change != nil {
 		change(r)
 	}
-	v, err := gptlive.New(&gptlive.Config{URL: r.server.URL(), BackendModel: "gpt-backend-example", Token: func(context.Context) (string, error) { return "access-token", nil }})
+	v, err := gptlive.New(&gptlive.Config{URL: r.server.URL(), BackendModel: "gpt-backend-example", Token: r.token})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -514,28 +529,53 @@ func (r *liveRig) result(text string, final bool) *voice.Transcript {
 
 func (r *liveRig) hear(text string) { r.l.OnTranscript(r.result(text, true)) }
 
-// wake says "Wispr, question" and returns the session it opens.
+// wake says "Wispr, question" and returns the session it opens: it takes
+// the GPT-Live connection, starts its session, and starts its stream.
+// GPT-Live's primary connection sends a 100 ms output audio delta every
+// 100 ms from session.started until close, silence as zeros (D1).
 func (r *liveRig) wake(question string) *liveConn {
 	r.t.Helper()
-	r.hear("Wispr, " + question)
-	return r.connect()
-}
-
-// connect takes the next GPT-Live connection, starts its session, and starts
-// its stream: GPT-Live's primary connection sends a 100 ms output audio delta
-// every 100 ms from session.started until close, silence as zeros (D1).
-func (r *liveRig) connect() *liveConn {
-	r.t.Helper()
-	conn := r.server.Connection(r.t)
+	conn, failed, err := r.connection(question)
+	if err != nil {
+		r.t.Fatalf("the loop's Open failed: %v", err)
+	}
 	c := &liveConn{Conn: conn, start: conn.Start(r.t)}
 	conn.Stream(r.t)
 	select {
 	case c.obs = <-r.opened:
+	case err := <-failed:
+		r.t.Fatalf("the loop's Open failed: %v", err)
 	case <-time.After(liveWait):
 		r.t.Fatal("the loop did not get the opened session")
 	}
 	go c.collect()
 	return c
+}
+
+// connection says "Wispr, question" and waits for the GPT-Live connection
+// the loop's Open makes, or for that Open's error when it fails before it
+// connects. failed has the errors of the Opens that began since.
+func (r *liveRig) connection(question string) (conn *gptlivetest.Conn, failed <-chan error, err error) {
+	r.t.Helper()
+	ch := make(chan error, 4)
+	r.mu.Lock()
+	r.openFailed = ch
+	r.mu.Unlock()
+	r.hear("Wispr, " + question)
+	conn, err = r.server.ConnectionOrError(r.t, ch)
+	return conn, ch, err
+}
+
+// TestTheGPTLiveRigsWaitEndsWithAnOpenThatFailsBeforeItConnects fails if
+// the GPT-Live rig's wait for a session outlasts an Open that failed before
+// it connected: the wait must end with that Open's error, not at liveWait.
+func TestTheGPTLiveRigsWaitEndsWithAnOpenThatFailsBeforeItConnects(t *testing.T) {
+	r := newLiveRig(t, func(r *liveRig) {
+		r.token = func(context.Context) (string, error) { return "", errors.New("no token in this test") }
+	})
+	if _, _, err := r.connection("what is happening?"); err == nil || !strings.Contains(err.Error(), "no token in this test") {
+		t.Fatalf("the rig's wait for a session ended with %v, want the Open's token error", err)
+	}
 }
 
 // quiet runs the clock past the quiet that ends an exchange.
