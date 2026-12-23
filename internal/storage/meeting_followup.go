@@ -55,7 +55,23 @@ const (
 
 // filingClaimHold is how long a claim to file an item holds when its holder
 // neither files it nor lets it go: a stop between the claim and the write.
+// A follow-up filing whose outcome Dispatch has not told keeps its claim past
+// it (ClaimFiling).
 const filingClaimHold = 10 * time.Minute
+
+// currentItem is true of a meeting_items row of its meeting's current notes:
+// of the meeting's generation, with notes made at it. A deletion or a merge
+// moves the generation and empties the notes, so a row it took out is
+// changed by no answer or filing.
+const currentItem = `generation = (SELECT m.generation FROM meetings m WHERE m.id = meeting_items.meeting_id)
+	AND (SELECT m.notes_json FROM meetings m WHERE m.id = meeting_items.meeting_id) != ''`
+
+// unresolvedFollowUpFiling is true of a meeting_items row the follow-up sent
+// an issue or a comment for that Dispatch has not answered: it may hold the
+// write, so only the follow-up, sending it again under its idempotency key,
+// may file the item.
+const unresolvedFollowUpFiling = `EXISTS (SELECT 1 FROM meeting_follow_ups f WHERE f.item_id = meeting_items.id
+	AND f.kind IN ('issue', 'item_comment') AND f.dispatch_id = '')`
 
 // FollowUpItem is a meeting item with what the follow-up keeps of it:
 // Contact is the Theorem person the meeting names as dealing with an owner
@@ -138,7 +154,7 @@ func (s *SQLiteStore) migrateMeetingFollowUp() error {
 			answered_at TEXT NOT NULL DEFAULT '',
 			written_at TEXT NOT NULL,
 			updated_at TEXT NOT NULL,
-			UNIQUE (meeting_id, item_id, kind, target, asked_of)
+			UNIQUE (meeting_id, item_id, kind, target, asked_of, role)
 		);
 		CREATE INDEX IF NOT EXISTS idx_meeting_follow_ups_asks ON meeting_follow_ups(kind, answer);
 		CREATE TABLE IF NOT EXISTS meeting_follow_up_runs (
@@ -326,10 +342,54 @@ func (s *SQLiteStore) FollowUpAsksToRead(ctx context.Context) ([]FollowUpWrite, 
 // BeginFollowUpWrite records write w, at at, before it is sent: its row,
 // with the Dispatch id empty and the idempotency key it is sent under (the
 // one w gives, else a new one). A write of the same meeting, item, kind,
-// target and recipient already begun, or made, is returned as it is.
+// target, recipient and role already begun, or made, is returned as it is.
 //
 //nolint:gocritic // a FollowUpWrite is recorded by value, as RecordItem takes an Item.
 func (s *SQLiteStore) BeginFollowUpWrite(ctx context.Context, w FollowUpWrite, at time.Time) (FollowUpWrite, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return FollowUpWrite{}, fmt.Errorf("begin a follow-up %s of meeting %s: %w", w.Kind, w.MeetingID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	begun, err := beginFollowUpWrite(ctx, tx, &w, at)
+	if err != nil {
+		return FollowUpWrite{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return FollowUpWrite{}, fmt.Errorf("commit the follow-up %s of meeting %s: %w", w.Kind, w.MeetingID, err)
+	}
+	return begun, nil
+}
+
+// BeginOrganizerAsk records the rows of one ask to a meeting's organizer, at
+// at, before it is sent (BeginFollowUpWrite): every row or none, all under
+// one idempotency key, so the ask is never sent for part of its items.
+func (s *SQLiteStore) BeginOrganizerAsk(ctx context.Context, rows []FollowUpWrite, at time.Time) ([]FollowUpWrite, error) {
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin the organizer's ask of meeting %s: %w", rows[0].MeetingID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	begun := make([]FollowUpWrite, 0, len(rows))
+	for i := range rows {
+		w := rows[i]
+		w.Kind, w.Role, w.IdempotencyKey = FollowUpOrganizerAsk, RoleOrganizer, rows[0].IdempotencyKey
+		b, err := beginFollowUpWrite(ctx, tx, &w, at)
+		if err != nil {
+			return nil, err
+		}
+		begun = append(begun, b)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit the organizer's ask of meeting %s: %w", rows[0].MeetingID, err)
+	}
+	return begun, nil
+}
+
+func beginFollowUpWrite(ctx context.Context, tx *sql.Tx, w *FollowUpWrite, at time.Time) (FollowUpWrite, error) {
 	switch w.Kind {
 	case FollowUpIssue, FollowUpItemComment, FollowUpOwnerAsk, FollowUpDateAsk, FollowUpOrganizerAsk, FollowUpDecisions, FollowUpDoneAsk:
 	default:
@@ -342,17 +402,28 @@ func (s *SQLiteStore) BeginFollowUpWrite(ctx context.Context, w FollowUpWrite, a
 		w.IdempotencyKey = uuid.NewString()
 	}
 	when := formatMeetingTime(at)
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO meeting_follow_ups(meeting_id, item_id, kind, target, asked_of, role, ordinal, idempotency_key, notes_version, content_sha256, due, written_at, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(meeting_id, item_id, kind, target, asked_of) DO NOTHING`,
-		w.MeetingID, w.ItemID, w.Kind, w.Target, strings.ToLower(w.AskedOf), w.Role, w.Ordinal, w.IdempotencyKey, w.NotesVersion, w.ContentSHA256, w.Due, when, when); err != nil {
+	askedOf := strings.ToLower(w.AskedOf)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO meeting_follow_ups(meeting_id, item_id, kind, target, asked_of, role, ordinal, idempotency_key, notes_version, content_sha256, due, written_at, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(meeting_id, item_id, kind, target, asked_of, role) DO NOTHING`,
+		w.MeetingID, w.ItemID, w.Kind, w.Target, askedOf, w.Role, w.Ordinal, w.IdempotencyKey, w.NotesVersion, w.ContentSHA256, w.Due, when, when); err != nil {
 		return FollowUpWrite{}, fmt.Errorf("begin a follow-up %s of meeting %s: %w", w.Kind, w.MeetingID, err)
 	}
-	begun, err := scanFollowUpWrite(s.db.QueryRowContext(ctx, `SELECT `+followUpWriteColumns+` FROM meeting_follow_ups
-		WHERE meeting_id = ? AND item_id = ? AND kind = ? AND target = ? AND asked_of = ?`, w.MeetingID, w.ItemID, w.Kind, w.Target, strings.ToLower(w.AskedOf)))
+	begun, err := scanFollowUpWrite(tx.QueryRowContext(ctx, `SELECT `+followUpWriteColumns+` FROM meeting_follow_ups
+		WHERE meeting_id = ? AND item_id = ? AND kind = ? AND target = ? AND asked_of = ? AND role = ?`, w.MeetingID, w.ItemID, w.Kind, w.Target, askedOf, w.Role))
 	if err != nil {
 		return FollowUpWrite{}, fmt.Errorf("read the follow-up %s of meeting %s: %w", w.Kind, w.MeetingID, err)
 	}
 	return begun, nil
+}
+
+// AbandonFollowUpWrite deletes follow-up write id, begun and refused by
+// Dispatch, so the write it would have been is begun again, under a new
+// idempotency key, when it is owed again. A write Dispatch made stays.
+func (s *SQLiteStore) AbandonFollowUpWrite(ctx context.Context, id int64) error {
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM meeting_follow_ups WHERE id = ? AND dispatch_id = ''`, id); err != nil {
+		return fmt.Errorf("abandon follow-up write %d: %w", id, err)
+	}
+	return nil
 }
 
 // FinishFollowUpWrite records that Dispatch made follow-up write id as
@@ -393,18 +464,35 @@ func (s *SQLiteStore) SetItemAsk(ctx context.Context, itemID int64, askID string
 	return oneRow(res, fmt.Sprintf("record the ask of item %d", itemID))
 }
 
-// SettleItemByAnswer records that item itemID's taker said yes to it at at,
-// with date due, in answer to an ask after the meeting: the item is settled,
-// and its date holds against later notes versions. Its owner and contact
-// stay. Only an item of generation, the meeting's current notes, that is not
-// filed is settled; any other is sql.ErrNoRows.
-func (s *SQLiteStore) SettleItemByAnswer(ctx context.Context, itemID int64, generation int, due string, at time.Time) error {
-	due = strings.TrimSpace(due)
+// ItemAcceptance is a taker's yes to an item in answer to an ask after the
+// meeting: the item's owner and contact as the follow-up read them when it
+// chose the taker, the owner it takes ("" to keep its owner: the taker is
+// its owner, or the Theorem contact of an owner outside Theorem), and the
+// date the answer gave.
+type ItemAcceptance struct {
+	Generation     int
+	Owner, Contact string
+	NewOwner       string
+	Due            string
+	At             time.Time
+}
+
+// SettleItemByAnswer records the yes a of item itemID: the item is settled,
+// with a's date, which holds against later notes versions, and a.NewOwner as
+// its owner when set, its contact then cleared. Only an item of a.Generation,
+// the meeting's current notes, not filed, whose owner and contact are still
+// a's, is settled; any other is sql.ErrNoRows.
+func (s *SQLiteStore) SettleItemByAnswer(ctx context.Context, itemID int64, a ItemAcceptance) error {
+	due, newOwner := strings.TrimSpace(a.Due), strings.TrimSpace(a.NewOwner)
 	if due == "" {
 		return fmt.Errorf("settle item %d: an item is settled only with a date", itemID)
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE meeting_items SET due = ?, settled_at = ?, due_from_answer = 1
-		WHERE id = ? AND generation = ? AND filed_key = '' AND owner != ''`, due, formatMeetingTime(at), itemID, generation)
+	res, err := s.db.ExecContext(ctx, `UPDATE meeting_items
+		SET owner = CASE WHEN ? != '' THEN ? ELSE owner END,
+		    contact = CASE WHEN ? != '' THEN '' ELSE contact END,
+		    due = ?, settled_at = ?, due_from_answer = 1
+		WHERE id = ? AND generation = ? AND filed_key = '' AND owner = ? AND contact = ? AND (owner != '' OR ? != '') AND `+currentItem,
+		newOwner, newOwner, newOwner, due, formatMeetingTime(a.At), itemID, a.Generation, a.Owner, a.Contact, newOwner)
 	if err != nil {
 		return fmt.Errorf("settle item %d: %w", itemID, err)
 	}
@@ -414,15 +502,18 @@ func (s *SQLiteStore) SettleItemByAnswer(ctx context.Context, itemID int64, gene
 // AssignItem gives item itemID the owner (owner) or the Theorem contact for
 // its outside owner (contact) the meeting's organizer named in an answer;
 // an empty argument changes nothing. The answer is newer than the meeting,
-// so later notes versions keep what it gave. Only an item of generation
-// that is neither settled nor filed is assigned; any other is sql.ErrNoRows.
-func (s *SQLiteStore) AssignItem(ctx context.Context, itemID int64, generation int, owner, contact string) error {
+// so later notes versions keep what it gave. Only an item of generation,
+// the meeting's current notes, not filed, and not settled unless it is an
+// outside promise no Theorem person took yet (promise), is assigned; any
+// other is sql.ErrNoRows.
+func (s *SQLiteStore) AssignItem(ctx context.Context, itemID int64, generation int, owner, contact string, promise bool) error {
 	owner, contact = strings.TrimSpace(owner), strings.TrimSpace(contact)
 	res, err := s.db.ExecContext(ctx, `UPDATE meeting_items
 		SET owner = CASE WHEN ? != '' THEN ? ELSE owner END,
 		    contact = CASE WHEN ? != '' THEN ? ELSE contact END,
 		    assigned_from_answer = 1
-		WHERE id = ? AND generation = ? AND settled_at = '' AND filed_key = ''`, owner, owner, contact, contact, itemID, generation)
+		WHERE id = ? AND generation = ? AND (settled_at = '' OR ?) AND filed_key = '' AND `+currentItem,
+		owner, owner, contact, contact, itemID, generation, promise)
 	if err != nil {
 		return fmt.Errorf("assign item %d: %w", itemID, err)
 	}
@@ -432,12 +523,23 @@ func (s *SQLiteStore) AssignItem(ctx context.Context, itemID int64, generation i
 // ClaimFiling claims item itemID for filing by token, at at: the voice's
 // filing on request and the follow-up's each claim an item before they
 // create its issue, so only one of them does. It reports false when the
-// item is filed, or another holds a claim younger than filingClaimHold.
-// MarkFiled and ReleaseFiling end the claim.
+// item is filed, another holds a claim younger than filingClaimHold, or the
+// follow-up sent its filing and Dispatch has not answered. MarkFiled and
+// ReleaseFiling end the claim.
 func (s *SQLiteStore) ClaimFiling(ctx context.Context, itemID int64, token string, at time.Time) (bool, error) {
+	return s.claimFiling(ctx, itemID, token, at, `1`)
+}
+
+// ClaimFollowUpFiling is ClaimFiling for the follow-up, of an item of
+// generation, the meeting's current notes, only.
+func (s *SQLiteStore) ClaimFollowUpFiling(ctx context.Context, itemID int64, generation int, token string, at time.Time) (bool, error) {
+	return s.claimFiling(ctx, itemID, token, at, `generation = ? AND `+currentItem, generation)
+}
+
+func (s *SQLiteStore) claimFiling(ctx context.Context, itemID int64, token string, at time.Time, where string, args ...any) (bool, error) {
 	res, err := s.db.ExecContext(ctx, `UPDATE meeting_items SET filing_claim = ?, filing_claimed_at = ?
-		WHERE id = ? AND filed_key = '' AND (filing_claim = '' OR filing_claim = ? OR filing_claimed_at < ?)`,
-		token, formatMeetingTime(at), itemID, token, formatMeetingTime(at.Add(-filingClaimHold)))
+		WHERE id = ? AND filed_key = '' AND (filing_claim = ? OR ((filing_claim = '' OR filing_claimed_at < ?) AND NOT `+unresolvedFollowUpFiling+`)) AND `+where,
+		append([]any{token, formatMeetingTime(at), itemID, token, formatMeetingTime(at.Add(-filingClaimHold))}, args...)...)
 	if err != nil {
 		return false, fmt.Errorf("claim item %d for filing: %w", itemID, err)
 	}

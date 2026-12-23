@@ -198,47 +198,85 @@ func TestSettleItemByAnswerSettlesOnlyAnItemOfTheCurrentNotes(t *testing.T) {
 	store := newTestSQLiteStore(t)
 	ctx := t.Context()
 	m := endedMeetingWith(t, store, "s1", "We plan the rollout.")
-	owned, err := store.RecordItem(ctx, m.ID, Item{Kind: ItemAction, Text: "Draft the rollout checklist", Owner: "Mara"})
-	if err != nil {
-		t.Fatal(err)
+	storeTestNotes(t, store, &m)
+	record := func(text, owner, contact string) int64 {
+		t.Helper()
+		id, err := store.RecordItem(ctx, m.ID, Item{Kind: ItemAction, Text: text, Owner: owner})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DB().Exec(`UPDATE meeting_items SET contact = ? WHERE id = ?`, contact, id); err != nil {
+			t.Fatal(err)
+		}
+		return id
 	}
-	filed, err := store.RecordItem(ctx, m.ID, Item{Kind: ItemAction, Text: "Book the review room", Owner: "Lee"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	owned, filed := record("Draft the rollout checklist", "Mara", ""), record("Book the review room", "Lee", "")
+	declined, gone := record("Order the badges", "Lee", "Priya"), record("Print the agenda", "Mara", "")
 	if err := store.MarkFiled(ctx, filed, "SANDBOX-3"); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SettleItemByAnswer(ctx, owned, m.Generation, "", meetingClock); err == nil {
+	yes := func(owner, contact, newOwner, due string, generation int) ItemAcceptance {
+		return ItemAcceptance{Generation: generation, Owner: owner, Contact: contact, NewOwner: newOwner, Due: due, At: meetingClock}
+	}
+	if err := store.SettleItemByAnswer(ctx, owned, yes("Mara", "", "", "", m.Generation)); err == nil {
 		t.Fatal("an item was settled with no date")
 	}
-	if err := store.SettleItemByAnswer(ctx, owned, m.Generation+1, "2026-12-01", meetingClock); !errors.Is(err, sql.ErrNoRows) {
+	if err := store.SettleItemByAnswer(ctx, owned, yes("Mara", "", "", "2026-12-01", m.Generation+1)); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("settling an item of another generation = %v, want sql.ErrNoRows", err)
 	}
-	if err := store.SettleItemByAnswer(ctx, filed, m.Generation, "2026-12-01", meetingClock); !errors.Is(err, sql.ErrNoRows) {
+	if err := store.SettleItemByAnswer(ctx, filed, yes("Lee", "", "", "2026-12-01", m.Generation)); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("settling a filed item = %v, want sql.ErrNoRows", err)
 	}
-	if err := store.SettleItemByAnswer(ctx, owned, m.Generation, "2026-12-01", meetingClock); err != nil {
+	if err := store.SettleItemByAnswer(ctx, owned, yes("Lee", "", "", "2026-12-01", m.Generation)); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("settling an item whose owner changed since its taker was chosen = %v, want sql.ErrNoRows", err)
+	}
+	if err := store.SettleItemByAnswer(ctx, owned, yes("Mara", "", "", "2026-12-01", m.Generation)); err != nil {
 		t.Fatal(err)
 	}
-	items, err := store.FollowUpItems(ctx, m.ID)
-	if err != nil || len(items) != 2 {
-		t.Fatalf("FollowUpItems = %+v, %v", items, err)
+	if err := store.SettleItemByAnswer(ctx, declined, yes("Lee", "Priya", "Priya Shah", "2026-12-02", m.Generation)); err != nil {
+		t.Fatal(err)
 	}
-	if it := items[0]; it.Owner != "Mara" || it.Due != "2026-12-01" || it.SettledAt == nil || !it.DueFromAnswer {
+	byID := func() map[int64]FollowUpItem {
+		t.Helper()
+		items, err := store.FollowUpItems(ctx, m.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[int64]FollowUpItem{}
+		for i := range items {
+			got[items[i].ID] = items[i]
+		}
+		return got
+	}
+	items := byID()
+	if it := items[owned]; it.Owner != "Mara" || it.Due != "2026-12-01" || it.SettledAt == nil || !it.DueFromAnswer {
 		t.Fatalf("the owned item = %+v, want Mara's, settled, due 2026-12-01 from the answer", it)
+	}
+	if it := items[declined]; it.Owner != "Priya Shah" || it.Contact != "" || it.SettledAt == nil {
+		t.Fatalf("the item its contact took = owner %q contact %q settled %v, want Priya Shah's with no contact", it.Owner, it.Contact, it.SettledAt != nil)
+	}
+	if _, err := store.DB().Exec(`UPDATE sessions SET deletion_generation = deletion_generation + 1 WHERE id = 's1'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SettleItemByAnswer(ctx, gone, yes("Mara", "", "", "2026-12-01", m.Generation)); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("settling an item a deletion took out of the notes = %v, want sql.ErrNoRows", err)
+	}
+	if it := byID()[gone]; it.SettledAt != nil {
+		t.Fatalf("the item a deletion took out = %+v, want it unsettled", it)
 	}
 }
 
 // TestAssignItemGivesTheOrganizersNameOnlyBeforeTheItemIsSettled fails if
-// an organizer's naming does not replace an owner who did not take the item
-// or give an outside owner's item its contact, or if it changes a settled
+// an organizer's naming does not replace an owner who did not take the item,
+// give an outside owner's item its contact, or give an outside promise its
+// promiser said yes to a Theorem taker; or if it changes another settled
 // item or one of notes a deletion replaced.
 func TestAssignItemGivesTheOrganizersNameOnlyBeforeTheItemIsSettled(t *testing.T) {
 	runParallel(t)
 	store := newTestSQLiteStore(t)
 	ctx := t.Context()
 	m := endedMeetingWith(t, store, "s1", "We plan the rollout.")
+	storeTestNotes(t, store, &m)
 	record := func(text, owner string) int64 {
 		t.Helper()
 		id, err := store.RecordItem(ctx, m.ID, Item{Kind: ItemAction, Text: text, Owner: owner})
@@ -248,55 +286,83 @@ func TestAssignItemGivesTheOrganizersNameOnlyBeforeTheItemIsSettled(t *testing.T
 		return id
 	}
 	outside, declined, settled := record("Send the signed order form", "Dana"), record("Book the review room", "Lee"), record("Write the plan", "Mara")
+	promised := record("Ship the sample kit", "Ravi")
 	if err := store.SettleItem(ctx, settled, "Mara", "2026-12-01", meetingClock); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.AssignItem(ctx, outside, m.Generation, "", "Priya"); err != nil {
+	if err := store.SettleItem(ctx, promised, "Ravi", "2026-12-03", meetingClock); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.AssignItem(ctx, declined, m.Generation, "Omar", ""); err != nil {
+	if err := store.AssignItem(ctx, outside, m.Generation, "", "Priya", false); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.AssignItem(ctx, settled, m.Generation, "Lee", "Priya"); !errors.Is(err, sql.ErrNoRows) {
+	if err := store.AssignItem(ctx, declined, m.Generation, "Omar", "", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AssignItem(ctx, settled, m.Generation, "Lee", "Priya", false); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("assigning a settled item = %v, want sql.ErrNoRows", err)
 	}
-	if err := store.AssignItem(ctx, declined, m.Generation+1, "Rosa", ""); !errors.Is(err, sql.ErrNoRows) {
+	if err := store.AssignItem(ctx, promised, m.Generation, "", "Omar", true); err != nil {
+		t.Fatalf("assigning an outside promise its promiser settled = %v", err)
+	}
+	if err := store.AssignItem(ctx, declined, m.Generation+1, "Rosa", "", false); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("assigning an item of another generation = %v, want sql.ErrNoRows", err)
 	}
 	items, err := store.FollowUpItems(ctx, m.ID)
-	if err != nil || len(items) != 3 {
+	if err != nil || len(items) != 5 {
 		t.Fatalf("FollowUpItems = %+v, %v", items, err)
 	}
-	if it := items[0]; it.Owner != "Dana" || it.Contact != "Priya" || !it.AssignedFromAnswer {
+	if it := items[1]; it.Owner != "Dana" || it.Contact != "Priya" || !it.AssignedFromAnswer {
 		t.Fatalf("the outside promise = owner %q contact %q, want Dana with contact Priya", it.Owner, it.Contact)
 	}
-	if it := items[1]; it.Owner != "Omar" || it.Contact != "" {
+	if it := items[2]; it.Owner != "Omar" || it.Contact != "" {
 		t.Fatalf("the item Lee did not take = owner %q contact %q, want Omar in Lee's place", it.Owner, it.Contact)
 	}
-	if it := items[2]; it.Owner != "Mara" || it.Contact != "" || it.AssignedFromAnswer {
+	if it := items[3]; it.Owner != "Mara" || it.Contact != "" || it.AssignedFromAnswer {
 		t.Fatalf("the settled item = %+v, want it unchanged", it)
+	}
+	if it := items[4]; it.Owner != "Ravi" || it.Contact != "Omar" {
+		t.Fatalf("the settled outside promise = owner %q contact %q, want Ravi with contact Omar", it.Owner, it.Contact)
+	}
+	if _, err := store.DB().Exec(`UPDATE sessions SET deletion_generation = deletion_generation + 1 WHERE id = 's1'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AssignItem(ctx, outside, m.Generation, "", "Rosa", false); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("assigning an item a deletion took out of the notes = %v, want sql.ErrNoRows", err)
 	}
 }
 
 // TestClaimFilingLetsOneFilerFileAnItem fails if two filers can both claim
 // an item, if a filed item can be claimed, if a released or stale claim
-// keeps an item from being filed, or if filing does not end the claim.
+// keeps an item from being filed, if filing does not end the claim, if a
+// follow-up filing Dispatch has not answered lets another filer claim the
+// item however old its claim, or if the follow-up claims an item a deletion
+// took out of the notes.
 func TestClaimFilingLetsOneFilerFileAnItem(t *testing.T) {
 	runParallel(t)
 	store := newTestSQLiteStore(t)
 	ctx := t.Context()
 	m := endedMeetingWith(t, store, "s1", "We plan the rollout.")
+	storeTestNotes(t, store, &m)
 	item, err := store.RecordItem(ctx, m.ID, Item{Kind: ItemAction, Text: "Draft the rollout checklist", Owner: "Mara"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	claim := func(token string, at time.Time) bool {
+	pending, err := store.RecordItem(ctx, m.ID, Item{Kind: ItemAction, Text: "Order the badges", Owner: "Mara"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimOf := func(id int64, token string, at time.Time) bool {
 		t.Helper()
-		ok, err := store.ClaimFiling(ctx, item, token, at)
+		ok, err := store.ClaimFiling(ctx, id, token, at)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return ok
+	}
+	claim := func(token string, at time.Time) bool {
+		t.Helper()
+		return claimOf(item, token, at)
 	}
 	if !claim("voice:act-1", meetingClock) {
 		t.Fatal("the first claim was refused")
@@ -326,6 +392,37 @@ func TestClaimFilingLetsOneFilerFileAnItem(t *testing.T) {
 	if err := store.DB().QueryRow(`SELECT filing_claim FROM meeting_items WHERE id = ?`, item).Scan(&holder); err != nil || holder != "" {
 		t.Fatalf("the claim after filing = %q, %v; want it ended", holder, err)
 	}
+
+	followUp := "follow-up:" + m.ID
+	if ok, err := store.ClaimFollowUpFiling(ctx, pending, m.Generation, followUp, meetingClock); err != nil || !ok {
+		t.Fatalf("the follow-up's claim = %v, %v; want it", ok, err)
+	}
+	w, err := store.BeginFollowUpWrite(ctx, FollowUpWrite{MeetingID: m.ID, ItemID: pending, Kind: FollowUpIssue, Target: "SANDBOX-1", NotesVersion: 1}, meetingClock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	late := meetingClock.Add(filingClaimHold + time.Hour)
+	if claimOf(pending, "voice:act-3", late) {
+		t.Fatal("the voice claimed an item whose follow-up filing Dispatch has not answered")
+	}
+	if ok, err := store.ClaimFollowUpFiling(ctx, pending, m.Generation, followUp, late); err != nil || !ok {
+		t.Fatalf("the follow-up's claim again, to send its filing again = %v, %v; want it", ok, err)
+	}
+	if err := store.AbandonFollowUpWrite(ctx, w.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReleaseFiling(ctx, pending, followUp); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().Exec(`UPDATE sessions SET deletion_generation = deletion_generation + 1 WHERE id = 's1'`); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := store.ClaimFollowUpFiling(ctx, pending, m.Generation, followUp, late); err != nil || ok {
+		t.Fatalf("the follow-up's claim of an item a deletion took out = %v, %v; want none", ok, err)
+	}
+	if !claimOf(pending, "voice:act-3", late) {
+		t.Fatal("the voice's claim once the refused follow-up filing was forgotten was refused")
+	}
 }
 
 // TestAnAssignmentFromAnAnswerHoldsAgainstLaterNotes fails if a later notes
@@ -336,6 +433,7 @@ func TestAnAssignmentFromAnAnswerHoldsAgainstLaterNotes(t *testing.T) {
 	store := newTestSQLiteStore(t)
 	ctx := t.Context()
 	m := endedMeetingWith(t, store, "s1", "We plan the rollout.")
+	storeTestNotes(t, store, &m)
 	record := func(text, owner string) int64 {
 		t.Helper()
 		id, err := store.RecordItem(ctx, m.ID, Item{Kind: ItemAction, Text: text, Owner: owner})
@@ -346,10 +444,10 @@ func TestAnAssignmentFromAnAnswerHoldsAgainstLaterNotes(t *testing.T) {
 	}
 	ownerless, outside := record("Book the review room", ""), record("Send the signed order form", "Dana")
 	untouched, untouchedOutside := record("Print the badges", ""), record("Ship the sample kit", "Ravi")
-	if err := store.AssignItem(ctx, ownerless, m.Generation, "Lee", ""); err != nil {
+	if err := store.AssignItem(ctx, ownerless, m.Generation, "Lee", "", false); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.AssignItem(ctx, outside, m.Generation, "", "Priya"); err != nil {
+	if err := store.AssignItem(ctx, outside, m.Generation, "", "Priya", false); err != nil {
 		t.Fatal(err)
 	}
 	generation, err := store.StartMeetingNotes(ctx, m.ID)
