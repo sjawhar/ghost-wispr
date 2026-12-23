@@ -388,7 +388,8 @@ const replacementDeleteFunction = "DeleteFile"
 // which a segment deletion's replacement calls to remove recorded old files
 // and duplicate app-created replacement uploads only after it stores the
 // replacement to retain, and a meeting's notes sync calls to remove the
-// notes.md files older than the one it uploaded and verified.
+// notes.md files in the meeting's folder that carry the app's content hash
+// property, other than the one it uploaded, recorded and verified.
 func TestNoCodeDeletesOrTrashesDriveFiles(t *testing.T) {
 	root := moduleRoot(t)
 	replacePath := filepath.Join(root, "internal", "gdrive", "replace.go")
@@ -453,10 +454,16 @@ func deleteFileUses(t *testing.T, root string, overlay map[string][]byte) []dele
 //   - deleteReplacedFiles (replace.go): a segment deletion's replacement,
 //     which deletes the old files its rows record and duplicate uploads.
 //   - deleteOldMeetingNotes (meetings.go): it deletes only the notes.md
-//     files of a meeting's folder older than a new notes.md already uploaded
-//     and verified. An update in place would keep the earlier notes in
-//     Drive's revisions, and a deletion's words with them; deleting the
-//     file is the only way to remove them.
+//     files of a meeting's folder that carry the app's content hash
+//     property, which only the app's own uploads and updates have, other
+//     than the new notes.md it uploaded, recorded and verified; a notes.md a
+//     person put there stays. An update in place would keep the earlier
+//     notes in Drive's revisions, and a deletion's words with them; deleting
+//     the file is the only way to remove them.
+//
+// This check holds each use to these functions in these files; which files
+// each one deletes, its own tests hold: for deleteOldMeetingNotes,
+// TestAPersonsNotesFileInTheMeetingsFolderIsKept.
 var deleteFileCallers = map[string]string{
 	"deleteReplacedFiles":   "replace.go",
 	"deleteOldMeetingNotes": "meetings.go",

@@ -138,10 +138,11 @@ jobs:
       # The release binary, and the Pi's callfault build of the same commit: the binary a member runs
       # on the Pi for one live check, in place of the release's (deploy/pi/callfault-run.sh), whose
       # /call admits the test pool's bridge alone (dispatch://INFRA-5904). Then the citemscontrol
-      # build, which sends no announcement of a meeting notes version whose notes are empty: the
-      # control of deploy/pi/accept-meeting.sh's c-items, which deploy/pi/branch-run.sh --build
-      # citemscontrol starts from a pull request's run. Only the run's artifact holds it; the
-      # publish job's list leaves it out, so no release ships it.
+      # build, which sends no announcement of an emptied notes version of the one meeting named in
+      # the file at GHOST_WISPR_CITEMS_CONTROL_MEETING_FILE: the control of
+      # deploy/pi/accept-meeting.sh's c-items, which deploy/pi/branch-run.sh --build citemscontrol
+      # starts from a pull request's run. Only the run's artifact holds it; the publish job's list
+      # leaves it out, so no release ships it.
       - name: Build arm64 binaries
         env:
           BUILD_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}

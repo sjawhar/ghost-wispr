@@ -131,6 +131,8 @@ func (b *blockingOpener) OpenMeeting(context.Context, time.Time, string) (storag
 	return storage.Meeting{ID: "m"}, nil
 }
 
+func (*blockingOpener) AddWakeSession(context.Context, string, string, time.Time) error { return nil }
+
 func (*blockingOpener) TestSession(string) (bool, error) { return false, nil }
 
 // TestTheWakeDoesNotWaitForTheStore fails if notify waits for the store to
@@ -155,5 +157,52 @@ func TestTheWakeDoesNotWaitForTheStore(t *testing.T) {
 	case <-store.entered:
 	case <-time.After(testWait):
 		t.Fatal("control: the wake never asked the store to open a meeting")
+	}
+}
+
+// heldBackground keeps each job until run, as a scheduler that starts the
+// wake's open late does.
+type heldBackground struct{ jobs []func(context.Context) }
+
+func (b *heldBackground) Go(f func(context.Context)) { b.jobs = append(b.jobs, f) }
+
+func (*heldBackground) Run(ctx context.Context, f func(context.Context) error) error {
+	return f(ctx)
+}
+
+func (b *heldBackground) run(ctx context.Context) {
+	for _, f := range b.jobs {
+		f(ctx)
+	}
+	b.jobs = nil
+}
+
+// TestTheWakesSessionJoinsItsMeetingAfterAStop fails if the session the wake
+// was heard in is left out of the meeting the wake opens when a stop ends
+// it before the open runs, or if a session that started after the wake
+// joins it.
+func TestTheWakesSessionJoinsItsMeetingAfterAStop(t *testing.T) {
+	runParallel(t)
+	store := wakeStore(t)
+	if err := store.CreateSession("s1", wakeClock.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	background := &heldBackground{}
+	notify := openMeetingOnWake(nil, background, store, func() bool { return false }, func() time.Time { return wakeClock }, slog.Default())
+	notify(voice.EventWakeHeard, "s1")
+	if err := store.EndSession("s1", wakeClock.Add(time.Second), "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateSession("s2", wakeClock.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EndSession("s2", wakeClock.Add(2*time.Minute), "", ""); err != nil {
+		t.Fatal(err)
+	}
+	notify(voice.EventWakeHeard, "s2")
+	background.run(t.Context())
+	m := waitForMeeting(t, store)
+	if len(m.SessionIDs) != 1 || m.SessionIDs[0] != "s1" {
+		t.Fatalf("the meeting the wake opened holds %v, want [s1], the session stopped before the open ran", m.SessionIDs)
 	}
 }

@@ -70,10 +70,10 @@ func TestMeetingNotesAsksForTheNotesShape(t *testing.T) {
 
 // TestMeetingNotesAsksAgainForNotesThatQuote fails if notes that quote
 // someone (the c-notes check's planted quote) or quote the transcript are
-// taken; if the model asked again is not told which fields failed, so it
-// tends to repeat them; if that correction repeats the meeting's words; or
-// if notes that keep quoting do not fail, or fail with an error that
-// repeats the meeting's words.
+// taken; if the model asked again is not given the answer it last gave,
+// alone, and told which fields failed, so it tends to repeat them; if that
+// correction repeats the meeting's words; or if notes that keep quoting do
+// not fail, or fail with an error that repeats the meeting's words.
 func TestMeetingNotesAsksAgainForNotesThatQuote(t *testing.T) {
 	planted := strings.Replace(goodNotesAnswer, `Pager rotas need names.`, `Jason said \"ship it Friday\".`, 1)
 	copied := strings.Replace(goodNotesAnswer, `Try the canary-rollout plan on billing`, `We will try the canary rollout plan on billing and watch whether it holds`, 1)
@@ -87,8 +87,11 @@ func TestMeetingNotesAsksAgainForNotesThatQuote(t *testing.T) {
 	}
 	retold := client.lastMessages[len(client.lastMessages)-1]
 	base := BuildNotesMessages(meetingText())
-	if len(client.lastMessages) != len(base)+1 || retold.Role != "user" || !strings.Contains(retold.Content, "the notes quote") {
-		t.Fatalf("the third call's messages end with %+v; want the prompt and one correction naming what failed", retold)
+	if len(client.lastMessages) != len(base)+2 || retold.Role != "user" || !strings.Contains(retold.Content, "the notes quote") {
+		t.Fatalf("the third call's messages end with %+v; want the prompt, the second answer and one correction naming what failed", retold)
+	}
+	if rejected := client.lastMessages[len(base)]; rejected.Role != "assistant" || rejected.Content != copied {
+		t.Fatalf("the third call's turn before the correction is %s %q; want the second answer as the model's", rejected.Role, rejected.Content)
 	}
 	if strings.Contains(retold.Content, "watch whether it holds") || strings.Contains(retold.Content, "Friday") {
 		t.Fatalf("the correction repeats the notes' words: %q", retold.Content)
@@ -105,14 +108,22 @@ func TestMeetingNotesAsksAgainForNotesThatQuote(t *testing.T) {
 }
 
 // TestMeetingNotesTellsTheModelWhichSentenceQuoted fails if the model,
-// asked again after notes that quote the transcript, is not told which
-// sentence quoted: a model that restates that sentence only when told so
-// would answer the same quote until the notes fail.
+// asked again after notes that quote the transcript, is not given that
+// answer as its own turn and then told which sentence of it quoted: the
+// client keeps no conversation, so a correction that names "decision 1" of
+// an answer the request does not hold names nothing the model can see, and
+// a model that restates that sentence only when told so would answer the
+// same quote until the notes fail.
 func TestMeetingNotesTellsTheModelWhichSentenceQuoted(t *testing.T) {
 	copied := strings.Replace(goodNotesAnswer, `Try the canary-rollout plan on billing`, `We will try the canary rollout plan on billing and watch whether it holds`, 1)
+	base := BuildNotesMessages(meetingText())
 	client := &mockLLMClient{jsonFor: func(messages []llm.Message) string {
-		last := messages[len(messages)-1].Content
-		if strings.Contains(last, "decision 1") && strings.Contains(last, "own words") {
+		if len(messages) != len(base)+2 {
+			return copied
+		}
+		rejected, correction := messages[len(base)], messages[len(base)+1]
+		if rejected.Role == "assistant" && rejected.Content == copied && correction.Role == "user" &&
+			strings.Contains(correction.Content, "decision 1") && strings.Contains(correction.Content, "own words") {
 			return goodNotesAnswer
 		}
 		return copied

@@ -135,11 +135,12 @@ func assertNoMeetingWords(t *testing.T, body map[string]any) {
 // TestAMeetingVersionIsAnnouncedOnceWithItsFieldsAndNoWords fails if a
 // version of a meeting's notes is not sent as summary_ready under the
 // delivery key meeting:<id>.summary_ready.<version>, with the meeting's first
-// session and its link, its notes version and the model that made it, its
-// times, its id, its link, its calendar event and the issues the notes name;
-// if any byte sent holds a word of the meeting (its notes, its title, or its
-// session's transcript or summary); if it is not recorded published; or if
-// a second publish of the version, direct or by the sweep, sends it again.
+// session and its link, its notes version, the meeting_notes preset and the
+// model that made it, its times, its id, its link, its calendar event and
+// the issues the notes name; if any byte sent holds a word of the meeting
+// (its notes, its title, or its session's transcript or summary); if it is
+// not recorded published; or if a second publish of the version, direct or
+// by the sweep, sends it again.
 func TestAMeetingVersionIsAnnouncedOnceWithItsFieldsAndNoWords(t *testing.T) {
 	for _, tc := range []struct{ name, eventID string }{{"office", ""}, {"calendar event", "evt0001_20261110T114500Z"}} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -169,19 +170,20 @@ func TestAMeetingVersionIsAnnouncedOnceWithItsFieldsAndNoWords(t *testing.T) {
 				t.Errorf("idempotency_key = %v, want %s, named by meeting:%s.summary_ready.1", got, want, testMeetingID)
 			}
 			want := map[string]string{
-				"event_type":    "summary_ready",
-				"payload_type":  "summary_ready",
-				"session_id":    "session-1",
-				"session_url":   "https://ghost-wispr.example.ts.net/api/sessions/session-1",
-				"started_at":    "2026-11-10T11:45:00Z",
-				"ended_at":      "2026-11-10T12:40:00Z",
-				"duration":      "3300",
-				"created_at":    "2026-11-10T12:45:00Z",
-				"version":       "1",
-				"summary_model": notesModel,
-				"meeting_id":    testMeetingID,
-				"meeting_url":   "https://ghost-wispr.example.ts.net/api/meetings/" + testMeetingID,
-				"issues":        "LINUX-2718,LINUX-2717",
+				"event_type":     "summary_ready",
+				"payload_type":   "summary_ready",
+				"session_id":     "session-1",
+				"session_url":    "https://ghost-wispr.example.ts.net/api/sessions/session-1",
+				"started_at":     "2026-11-10T11:45:00Z",
+				"ended_at":       "2026-11-10T12:40:00Z",
+				"duration":       "3300",
+				"created_at":     "2026-11-10T12:45:00Z",
+				"version":        "1",
+				"summary_model":  notesModel,
+				"summary_preset": "meeting_notes",
+				"meeting_id":     testMeetingID,
+				"meeting_url":    "https://ghost-wispr.example.ts.net/api/meetings/" + testMeetingID,
+				"issues":         "LINUX-2718,LINUX-2717",
 			}
 			if tc.eventID != "" {
 				want["event_id"] = tc.eventID
@@ -198,10 +200,11 @@ func TestAMeetingVersionIsAnnouncedOnceWithItsFieldsAndNoWords(t *testing.T) {
 
 // TestAnEmptiedVersionIsAnnounced fails if the version a deletion makes by
 // emptying a meeting's notes is not announced, or is announced twice, or
-// without its own key, its version, the meeting's issues and its first
-// session's link, or with a model, since no model made it; or if a meeting
-// with no session left (each one deleted) cannot announce it: its
-// session_id then holds the meeting's id, and it has no session link.
+// without its own key, its version, the meeting's issues, the meeting_notes
+// preset and its first session's link, or with a model, since no model made
+// it; or if a meeting with no session left (each one deleted) cannot
+// announce it: its session_id then holds the meeting's id, and it has no
+// session link.
 func TestAnEmptiedVersionIsAnnounced(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -250,13 +253,14 @@ func TestAnEmptiedVersionIsAnnounced(t *testing.T) {
 			}
 			payload := payloadOf(t, body)
 			for key, want := range map[string]string{
-				"session_id":    tc.sessionID,
-				"session_url":   tc.sessionURL,
-				"version":       "2",
-				"meeting_id":    testMeetingID,
-				"issues":        "LINUX-2718",
-				"started_at":    "2026-11-10T11:45:00Z",
-				"summary_model": "",
+				"session_id":     tc.sessionID,
+				"session_url":    tc.sessionURL,
+				"version":        "2",
+				"meeting_id":     testMeetingID,
+				"issues":         "LINUX-2718",
+				"started_at":     "2026-11-10T11:45:00Z",
+				"summary_model":  "",
+				"summary_preset": "meeting_notes",
 			} {
 				if got := payload[key]; got != want {
 					t.Errorf("emptied version's payload %s = %q, want %q", key, got, want)

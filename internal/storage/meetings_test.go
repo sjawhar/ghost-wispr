@@ -28,6 +28,79 @@ func readMeeting(t *testing.T, store *SQLiteStore, id string) Meeting {
 	return m
 }
 
+// TestAddWakeSession fails if the session a wake was heard in does not join
+// the meeting the wake opened when it stopped before the open ran, or if a
+// test session, a session that was not recording at the wake, one in
+// another meeting, or an unknown one joins; or if joining a meeting that has
+// ended leaves the notes made without the session current.
+func TestAddWakeSession(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	session := func(id string, from, to time.Duration) {
+		t.Helper()
+		if err := store.CreateSession(id, meetingClock.Add(from)); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.EndSession(id, meetingClock.Add(to), "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	earlier := openTestMeeting(t, store, meetingClock.Add(-2*time.Hour))
+	if err := store.CreateSession("elsewhere", meetingClock.Add(-90*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CloseMeeting(ctx, earlier.ID, meetingClock.Add(-80*time.Minute), MeetingEndWrapup); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EndSession("elsewhere", meetingClock.Add(time.Second), "", ""); err != nil {
+		t.Fatal(err)
+	}
+	session("stopped", -time.Minute, time.Second)
+	session("stopped-too", -time.Minute, time.Second)
+	session("before", -time.Hour, -30*time.Minute)
+	session("after", time.Minute, 2*time.Minute)
+	if err := store.CreateTestSession("test", meetingClock.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EndSession("test", meetingClock.Add(time.Second), "", ""); err != nil {
+		t.Fatal(err)
+	}
+	m := openTestMeeting(t, store, meetingClock)
+	if len(m.SessionIDs) != 0 {
+		t.Fatalf("the open took %v; want none recording when it ran", m.SessionIDs)
+	}
+	for _, id := range []string{"stopped", "test", "before", "after", "elsewhere", "unknown"} {
+		if err := store.AddWakeSession(ctx, m.ID, id, meetingClock); err != nil {
+			t.Fatalf("AddWakeSession %s: %v", id, err)
+		}
+	}
+	if got := readMeeting(t, store, m.ID).SessionIDs; !slices.Equal(got, []string{"stopped"}) {
+		t.Fatalf("sessions after the wake's joins = %v, want [stopped]", got)
+	}
+	if got := readMeeting(t, store, earlier.ID).SessionIDs; !slices.Equal(got, []string{"elsewhere"}) {
+		t.Fatalf("the earlier meeting's sessions = %v, want [elsewhere] kept", got)
+	}
+
+	if err := store.CloseMeeting(ctx, m.ID, meetingClock.Add(time.Hour), MeetingEndSilence); err != nil {
+		t.Fatal(err)
+	}
+	generation, err := store.StartMeetingNotes(ctx, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StoreMeetingNotes(ctx, m.ID, generation, "", &Notes{BottomLine: []string{"x"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddWakeSession(ctx, m.ID, "stopped-too", meetingClock); err != nil {
+		t.Fatal(err)
+	}
+	if got := readMeeting(t, store, m.ID); !slices.Equal(got.SessionIDs, []string{"stopped", "stopped-too"}) || got.Generation != generation+1 || got.NotesJSON != "" {
+		t.Fatalf("the ended meeting after a late join = sessions %v, generation %d, notes %q; want both sessions, generation %d, the notes emptied",
+			got.SessionIDs, got.Generation, got.NotesJSON, generation+1)
+	}
+}
+
 // TestMeetingHoldsTheSessionsRecordedWhileItIsOpen fails if a meeting does
 // not take the session recording at its first "Wispr" and each session that
 // starts before it ends, or takes a test session, an earlier session, or one
@@ -314,6 +387,43 @@ func TestALaterRefinementMakesTheNotesStale(t *testing.T) {
 	}
 }
 
+// TestARefinementClearsAMemberSessionsSpeakerMap fails if a refinement of a
+// member session keeps the speaker map the summary made for the old speaker
+// numbers, which the next notes would read beside the new numbers, or if a
+// refinement of a session in no meeting clears its map.
+func TestARefinementClearsAMemberSessionsSpeakerMap(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	const speakers = `{"0":{"name":"Ada","confidence":"mentioned"}}`
+	_, _ = segmentTestSession(t, store, "outside")
+	m := openTestMeeting(t, store, meetingClock)
+	_, _ = segmentTestSession(t, store, "s1")
+	if err := store.CloseMeeting(ctx, m.ID, meetingClock.Add(time.Hour), MeetingEndWrapup); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"outside", "s1"} {
+		if _, err := store.DB().Exec(`UPDATE sessions SET speaker_names = ? WHERE id = ?`, speakers, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if text, err := store.MeetingTranscript(ctx, m.ID); err != nil || len(text.Speakers) != 1 {
+		t.Fatalf("control: the meeting's speakers before the refinement = %v, %v; want s1's map", text.Speakers, err)
+	}
+	for _, id := range []string{"outside", "s1"} {
+		publishRefinedSegmentTestSession(t, store, id, id+".mp3", id+"-sha")
+	}
+	if got := speakerMapOf(t, store, "s1"); got != "{}" {
+		t.Fatalf("the member session's speaker map after a refinement = %q, want {}", got)
+	}
+	if text, err := store.MeetingTranscript(ctx, m.ID); err != nil || len(text.Speakers) != 0 {
+		t.Fatalf("the meeting's speakers after the refinement = %v, %v; want none for the new numbers", text.Speakers, err)
+	}
+	if got := speakerMapOf(t, store, "outside"); got != speakers {
+		t.Fatalf("the speaker map of a session in no meeting after a refinement = %q, want %q kept", got, speakers)
+	}
+}
+
 // TestMergeSessionsRefusesSessionsOfTwoMeetings fails if a merge of
 // sessions of two meetings is made, which would take one meeting's speech
 // out of it; if its refusal is not ErrMergeAcrossMeetings, which a caller
@@ -473,7 +583,9 @@ func itemByID(t *testing.T, store *SQLiteStore, meetingID string, id int64) Item
 }
 
 // TestSettleAndFileItems fails if an item settles without an owner or a
-// date, or a filed item does not keep its key.
+// date, or with a quotation mark in either (the notes take both from the
+// row after their quote check, and quote nobody), or a filed item does not
+// keep its key.
 func TestSettleAndFileItems(t *testing.T) {
 	runParallel(t)
 	store := newTestSQLiteStore(t)
@@ -488,6 +600,11 @@ func TestSettleAndFileItems(t *testing.T) {
 	}
 	if err := store.SettleItem(ctx, id, "", "Friday", meetingClock); err == nil {
 		t.Fatal("SettleItem settled an item with no owner")
+	}
+	for _, quoted := range [][2]string{{"Jason", `before "launch"`}, {"Jason", "before «launch»"}, {"“Jason”", "Friday"}, {"Jason", "before 「launch」"}} {
+		if err := store.SettleItem(ctx, id, quoted[0], quoted[1], meetingClock); err == nil {
+			t.Fatalf("SettleItem settled an item with owner %q and date %q, which quote", quoted[0], quoted[1])
+		}
 	}
 	if got := itemByID(t, store, m.ID, id); got.SettledAt != nil {
 		t.Fatalf("a refused settlement settled %+v", got)

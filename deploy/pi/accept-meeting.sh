@@ -33,6 +33,10 @@ readonly build_settings=(--env GHOST_WISPR_MIC_DEVICE=Loopback --env GHOST_WISPR
   --env GHOST_WISPR_VOICE_ENGINE=gptlive)
 # The line the citemscontrol build logs for each meeting notes version it does not announce.
 readonly control_drop_message='citemscontrol: meeting notes announcement not sent'
+# The citemscontrol build's setting that names a file on the Pi holding the id of the one meeting
+# whose emptied notes versions the build does not announce; with no file, or an empty one, it
+# announces each version as the ordinary build does.
+readonly control_file_setting=GHOST_WISPR_CITEMS_CONTROL_MEETING_FILE
 readonly control_check='control: on the citemscontrol build, the count falls short by one'
 readonly deploy_dir=/opt/ghost-wispr
 readonly drive_api=https://www.googleapis.com/drive/v3
@@ -64,8 +68,9 @@ readonly notification_attempts=40
 readonly api_attempts=60
 # Live transcription may join words with up to three marks, and a slug joins them with hyphens.
 readonly separator='[^[:alnum:]]{1,3}'
-# The payload fields of a meeting's summary_ready, none of which holds words.
-readonly payload_keys='event_type payload_type session_id started_at ended_at duration created_at version meeting_id meeting_url event_id issues'
+# The payload fields of a meeting's summary_ready, as the Pi sends them (internal/envoy/publisher.go,
+# sendMeeting, through eventPayload), none of which holds words.
+readonly payload_keys='event_type payload_type session_id session_url started_at ended_at duration created_at version summary_preset summary_model meeting_id meeting_url event_id issues'
 
 usage() {
   cat <<EOF
@@ -81,11 +86,14 @@ needs: first its citemscontrol build, for c-items' control, and then its ordinar
 
   deploy/pi/branch-run.sh RUN_ID [--build citemscontrol] ${build_settings[*]}
 
-stopping the first before it starts the second. Without --run, a build with meetings must already
-run on the Pi with the loopback microphone and the voice on as GPT-Live, as that command starts it,
-and c-items' control is UNKNOWN. The voice must be a loop voice (voice.engine gptlive or dgagent):
-voice A (tts), which the release config runs, cannot record "Wispr, this meeting is about KEY", and
-the driver stops at its setup when GET /api/config names it.
+and the citemscontrol build with --env $control_file_setting=FILE as well, a file
+the driver makes in ghost-wispr's runtime directory on the Pi and removes when the control ends. It
+stops the first before it starts the second; the Pi refuses that stop, and the driver starts no
+second build, while a session records or a call holds it. Without --run, a build with meetings must
+already run on the Pi with the loopback microphone and the voice on as GPT-Live, as that command
+starts it, and c-items' control is UNKNOWN. The voice must be a loop voice (voice.engine gptlive or
+dgagent): voice A (tts), which the release config runs, cannot record "Wispr, this meeting is about
+KEY", and the driver stops at its setup when GET /api/config names it.
 
 RECORDING is a WAV file on the Pi: an office meeting that says "Wispr" in its first half, which
 opens the meeting; "Wispr, this meeting is about KEY", which names its issue; and, after that, once
@@ -111,12 +119,14 @@ the Envoy hub's NATS server ($PI_NATS_SERVER) delivered from the start of the ru
 this machine (the Pi publishes them with its own Envoy credential, which stays in its process; the
 Drive reads use the Pi's own Google credential, on the Pi): exactly one for
 each version the API lists (1 to its notes_version), the deletion's included, each with the
-session's id, the meeting's id and route, no calendar event, KEY among its issues, and no words of
-the meeting; each route answers with the meeting, and the newest without the phrase. Its control,
-run first with --run: the recording played into the citemscontrol build, which announces no notes
-version whose notes are empty, and "Delete text" on the phrase's segment, with no merge, so the
-deletion's version is the one empty version; the same count of the same subscriber's notifications
-must fall short by that version alone, and the build's journal must name it as not sent.
+session's id and route, the meeting's id and route, the notes' preset (meeting_notes), no calendar
+event, KEY among its issues, and no words of the meeting; each route answers with the meeting, and
+the newest without the phrase. Its control, run first with --run: the recording played into the
+citemscontrol build, which announces no emptied notes version of the one meeting whose id its
+control file (FILE above) holds, and "Delete text" on the phrase's segment, with no merge, once
+the driver has written the control's meeting into that file, so the deletion's version is the one
+empty version; the same count of the same subscriber's notifications must fall short by that
+version alone, and the build's journal must name it as not sent.
 
 --run RUN_ID   the Release workflow run of the pull request whose builds the driver starts on the
                Pi (PI_HOST of the deployment settings) with branch-run.sh. Needs a RECORDING, which
@@ -713,14 +723,14 @@ dropped_versions() {
 }
 
 # check_control_shortfall NOTIFICATIONS LAST DELETION JOURNAL ID: c-items' control, on the
-# citemscontrol build, which announces no version whose notes are empty. The count check of
-# NOTIFICATIONS (the subscriber's notifications of meeting ID, a JSON array) for versions 1 to LAST
-# must fail by DELETION alone, the version "Delete text" emptied, with no notification of it; and
-# the build's JOURNAL (empty when it could not be read) must name DELETION, and no other version of
-# ID, as not sent. A count that does not fall short shows nothing, so it is UNKNOWN; so is one short
-# of more versions when the journal names each as not sent, as a refinement that empties the notes
-# makes one. A count short of a version the build sent, or with a version twice, is a loss the build
-# did not plant, so it fails.
+# citemscontrol build, which announces no emptied version of meeting ID once its control file names
+# ID. The count check of NOTIFICATIONS (the subscriber's notifications of meeting ID, a JSON array)
+# for versions 1 to LAST must fail by DELETION alone, the version "Delete text" emptied, with no
+# notification of it; and the build's JOURNAL (empty when it could not be read) must name DELETION,
+# and no other version of ID, as not sent. A count that does not fall short shows nothing, so it is
+# UNKNOWN; so is one short of more versions when the journal names each as not sent, as a
+# refinement that empties the notes makes one. A count short of a version the build sent, or with a
+# version twice, is a loss the build did not plant, so it fails.
 check_control_shortfall() {
   local list=$1 last=$2 deletion=$3 journal=$4 id=$5 status count_reason irregular dropped entry missing='' others=''
   if [[ ! "$deletion" =~ ^[1-9][0-9]*$ || ! "$last" =~ ^[1-9][0-9]*$ ]] || (( last < deletion )); then
@@ -772,19 +782,24 @@ check_control_shortfall() {
 }
 
 # check_notification_fields NOTIFICATION ID SESSIONS KEY: one notification of meeting ID names a
-# session SESSIONS (a JSON array) holds, the meeting and its route, its version, no calendar event,
-# and issue KEY.
+# session SESSIONS (a JSON array) holds, and that session's route (session_url), or the meeting's
+# own id and no session route once no session is left; the meeting and its route, its version, the
+# notes' preset, no calendar event, and issue KEY. Its model (summary_model) is not asked for: an
+# emptied version, which no model made, has none.
 check_notification_fields() {
   local problems
   problems=$(jq -r --arg id "$2" --argjson sessions "$3" --arg key "$4" '.payload as $p
-    | ($p.session_id // "") as $s | ($p.meeting_url // "") as $u
+    | ($p.session_id // "") as $s | ($p.session_url // "") as $l | ($p.meeting_url // "") as $u
     | (if $s == "" then "no session_id"
        elif ([$sessions[] | select(. == $s)] | length) == 0 then "session_id \($s) is none of the meeting'"'"'s sessions"
+       elif $s == $id then (if $l != "" then "session_url \($l), but session_id names the meeting, which no session is left in" else empty end)
+       elif ($l | startswith("https://") and endswith("/api/sessions/" + $s)) | not then "session_url \($l) is not the route of session \($s)"
        else empty end),
       (if ($p.meeting_id // "") != $id then "meeting_id \($p.meeting_id // "none") is not \($id)" else empty end),
       (if ($u | startswith("https://") and endswith("/api/meetings/" + $id)) | not then "meeting_url \($u) is not the meeting'"'"'s route" else empty end),
       (if ($p.version // "" | tostring | test("^[1-9][0-9]*$")) | not then "no version" else empty end),
       (if ($p.started_at // "") == "" then "no started_at" else empty end),
+      (if ($p.summary_preset // "") != "meeting_notes" then "summary_preset \($p.summary_preset // "none") is not the notes'"'"' preset, meeting_notes" else empty end),
       (if ($p.event_id // "") != "" then "event_id \($p.event_id), but an office meeting has no calendar event" else empty end),
       (if ([($p.issues // "") | split(",")[] | select(. == $key)] | length) == 0 then "its issues (\($p.issues // "none")) do not name \($key)" else empty end)' \
     <<<"$1" 2>/dev/null) || {
@@ -795,7 +810,7 @@ check_notification_fields() {
     reason=$(one_line "$problems")
     return 1
   fi
-  reason="session $(jq -r '.payload.session_id' <<<"$1"), meeting $2 at $(jq -r '.payload.meeting_url' <<<"$1"), no calendar event, issues $(jq -r '.payload.issues' <<<"$1")"
+  reason="session $(jq -r '.payload.session_id' <<<"$1") at $(jq -r '.payload.session_url // "no route"' <<<"$1"), meeting $2 at $(jq -r '.payload.meeting_url' <<<"$1"), preset meeting_notes, no calendar event, issues $(jq -r '.payload.issues' <<<"$1")"
   return 0
 }
 
@@ -828,7 +843,7 @@ check_no_words() {
     reason='no transcript was read, so words of the meeting cannot be seen'
     return 2
   fi
-  reason='only ids, times, its version, its route and issue keys'
+  reason='only ids, times, its version, routes, preset, model and issue keys'
   return 0
 }
 
@@ -1408,13 +1423,16 @@ wait_api() {
   return 1
 }
 
-# start_build [NAME]: start run_id's build NAME, or the pull request's build, in the release's place
-# with branch-run.sh and build_settings, then wait until it answers. Sets setup_problem when it
-# returns non-zero.
+# start_build [NAME [SETTING...]]: start run_id's build NAME, or the pull request's build, in the
+# release's place with branch-run.sh, build_settings and each SETTING (--env KEY=VALUE), then wait
+# until it answers. Sets setup_problem when it returns non-zero.
 start_build() {
   local args=("$run_id") out status
-  [[ -z "${1:-}" ]] || args+=(--build "$1")
-  out=$(bash "$branch_run" "${args[@]}" "${build_settings[@]}" 2>&1 </dev/null)
+  if [[ -n "${1:-}" ]]; then
+    args+=(--build "$1")
+    shift
+  fi
+  out=$(bash "$branch_run" "${args[@]}" "${build_settings[@]}" "$@" 2>&1 </dev/null)
   status=$?
   if (( status != 0 )); then
     setup_problem="branch-run.sh ${args[*]} did not start the build: $(one_line "$out")"
@@ -1427,24 +1445,42 @@ start_build() {
   fi
 }
 
-# stop_build: end the build branch-run.sh started, unless a session records on it; the unit's stop
-# starts the release again, which must answer before the next build replaces it. Sets setup_problem
-# when it returns non-zero.
+# stop_script: the Pi's side of stop_build. It takes the lock of the temporary units, as
+# branch-run.sh does, or refuses while another run holds it; under the lock it reads the recorder's
+# status and refuses while the recorder is busy, by update.sh's rule (pi-lib.sh), since a stop
+# would end the session's recording or drop the call's link; only then does it stop the unit.
+stop_script() {
+  printf 'busy_filter=%q\nlock=%q\n' "$PI_LIB_BUSY_REASON_FILTER" "$PI_LIB_TEMPORARY_UNIT_LOCK"
+  cat <<'EOF'
+set -u
+# The rest of this script is this shell's input: each command below that could read its input reads
+# /dev/null instead.
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+exec 9>"$XDG_RUNTIME_DIR/$lock" || {
+  echo "cannot open the lock $XDG_RUNTIME_DIR/$lock; ghost-wispr-branch.service was not stopped" >&2
+  exit 1
+}
+if ! flock -n 9; then
+  echo "another run holds the lock $XDG_RUNTIME_DIR/$lock while it starts its build in the release's place; ghost-wispr-branch.service was not stopped" >&2
+  exit 1
+fi
+recorder=$(curl --fail --silent --show-error --max-time 10 http://127.0.0.1:8080/api/status </dev/null 2>/dev/null) || recorder=
+busy=$(jq -r "$busy_filter" <<<"$recorder" 2>/dev/null) || busy='status unreadable'
+[[ -n $recorder ]] || busy='status unreadable'
+if [[ -n $busy ]]; then
+  echo "the recorder is busy ($busy); ghost-wispr-branch.service was not stopped" >&2
+  exit 1
+fi
+systemctl --user stop ghost-wispr-branch.service </dev/null
+EOF
+}
+
+# stop_build: end the build branch-run.sh started (stop_script), unless the recorder is busy on it;
+# the unit's stop starts the release again, which must answer before the next build replaces it.
+# Sets setup_problem when it returns non-zero.
 stop_build() {
-  local current active
-  current=$(api_get /api/status) || {
-    setup_problem="/api/status did not answer at $unit_url, so whether a session records on the citemscontrol build is not known; the driver stopped nothing"
-    return 2
-  }
-  active=$(field "$current" active_session_id)
-  if [[ -n "$active" ]]; then
-    setup_problem="session $active records on the citemscontrol build, so the driver stopped nothing: end the session and the build, then run again"
-    return 2
-  fi
-  # shellcheck disable=SC2016 # The Pi's shell expands it.
-  if ! remote_run 'XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)} systemctl --user stop ghost-wispr-branch.service' \
-    </dev/null >"$scratch_dir/stop-build.out" 2>&1; then
-    setup_problem="the stop of ghost-wispr-branch.service failed: $(one_line "$(<"$scratch_dir/stop-build.out")")"
+  if ! remote_run 'bash -s' <<<"$(stop_script)" >"$scratch_dir/stop-build.out" 2>&1; then
+    setup_problem="the driver did not stop the citemscontrol build: $(one_line "$(<"$scratch_dir/stop-build.out")")"
     return 2
   fi
   if ! wait_api; then
@@ -1453,10 +1489,45 @@ stop_build() {
   fi
 }
 
+# make_control_file: control_file, a new empty file in ghost-wispr's runtime directory on the Pi
+# (memory, gone at a reboot) that this run alone names to its citemscontrol build
+# (control_file_setting). Sets setup_problem when it returns non-zero.
+make_control_file() {
+  local made
+  # shellcheck disable=SC2016 # The Pi's shell expands it.
+  made=$(remote_run 'umask 077 && mktemp "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/ghost-wispr-citems-control.XXXXXXXXXX"' \
+    </dev/null 2>"$scratch_dir/control-file.err") || made=
+  if [[ ! "$made" =~ ^/[^[:space:]]+/ghost-wispr-citems-control\.[A-Za-z0-9]{10}$ ]]; then
+    setup_problem="the Pi made no control file for the citemscontrol build (${made:-none}), so the driver started no citemscontrol build: $(one_line "$(<"$scratch_dir/control-file.err")")"
+    return 2
+  fi
+  control_file=$made
+  printf 'c-items RAN: control: made the control file %s on the Pi, which names to the citemscontrol build (%s) the meeting whose emptied versions it does not announce; it names none yet.\n' \
+    "$control_file" "$control_file_setting"
+}
+
+# name_control_meeting ID: write meeting ID into control_file on the Pi.
+name_control_meeting() {
+  remote_run "printf '%s' $(printf '%q' "$1") >$(printf '%q' "$control_file")" </dev/null >"$scratch_dir/control-name.out" 2>&1
+}
+
+# remove_control_file: remove control_file from the Pi, so that no build that reads it holds back an
+# announcement; a file the Pi did not remove stays named, with what to do.
+remove_control_file() {
+  [[ -n "$control_file" ]] || return 0
+  if remote_run "rm -f -- $(printf '%q' "$control_file")" </dev/null >"$scratch_dir/control-remove.out" 2>&1; then
+    printf 'c-items RAN: control: removed the control file %s on the Pi.\n' "$control_file"
+    control_file=
+  else
+    printf 'c-items RAN: control: the control file %s on the Pi was not removed (%s); remove it there.\n' \
+      "$control_file" "$(one_line "$(<"$scratch_dir/control-remove.out")")"
+  fi
+}
+
 # control_round: c-items' control on the citemscontrol build that runs: the recording played into
-# it, "Delete text" on the phrase's segment with no merge, so the deletion's version is the one
-# version with empty notes, and the count of the subscriber's notifications of that meeting
-# (check_control_shortfall). Returns its result, with reason.
+# it, its meeting named in the control file, "Delete text" on the phrase's segment with no merge,
+# so the deletion's version is the one version with empty notes, and the count of the subscriber's
+# notifications of that meeting (check_control_shortfall). Returns its result, with reason.
 control_round() {
   local ids=() id session segment revision matches='' count=0 code deletion last list dir journal=''
   if ! precheck; then
@@ -1486,6 +1557,12 @@ control_round() {
   fi
   read -r id segment revision <<<"$matches"
   deletion=$(( $(field "$version_detail" notes_version) + 1 ))
+  printf 'c-items RAN: control: name meeting %s in the control file %s on the Pi, so that the citemscontrol build announces no emptied version of it.\n' \
+    "$meeting_id" "$control_file"
+  if ! name_control_meeting "$meeting_id"; then
+    reason="the driver could not name meeting $meeting_id in the control file $control_file on the Pi, so it made no deletion: $(one_line "$(<"$scratch_dir/control-name.out")")"
+    return 2
+  fi
   printf 'c-items RAN: control: choose "Delete text" on segment %s revision %s of session %s: DELETE /api/sessions/%s/segments/%s?mode=text&revision=%s\n' \
     "$segment" "$revision" "$id" "$id" "$segment" "$revision"
   code=$(api_send DELETE "/api/sessions/$id/segments/$segment?mode=text&revision=$revision" "$scratch_dir/control-delete.json")
@@ -1510,21 +1587,24 @@ control_round() {
 }
 
 # run_control: c-items' control first, on run_id's citemscontrol build (control_status and
-# control_reason, which c-items reports), then that build's stop and the pull request's build in
-# its place, for every other check. Returns non-zero, with setup_problem, when the pull request's
-# build did not start.
+# control_reason, which c-items reports), then the control file's removal, whatever the control's
+# result, that build's stop and the pull request's build in its place, for every other check.
+# Returns non-zero, with setup_problem, when the citemscontrol build did not stop or the pull
+# request's build did not start.
 run_control() {
   printf 'c-items RAN: control: start the citemscontrol build of run %s (branch-run.sh %s --build citemscontrol).\n' "$run_id" "$run_id"
-  if start_build citemscontrol; then
+  if make_control_file && start_build citemscontrol --env "$control_file_setting=$control_file"; then
     control_round
     control_status=$?
     control_reason=$reason
     meeting_id=
+    remove_control_file
     printf 'c-items RAN: control: stop the citemscontrol build; start the pull request'"'"'s build of run %s for every other check (branch-run.sh %s).\n' \
       "$run_id" "$run_id"
     stop_build || return
   else
     control_reason=$setup_problem
+    remove_control_file
     printf 'Setup RAN: start the pull request'"'"'s build of run %s for every check but the control (branch-run.sh %s).\n' "$run_id" "$run_id"
   fi
   start_build
@@ -1886,6 +1966,8 @@ run_live() {
       kill "$nats_pid" >/dev/null 2>&1
       wait "$nats_pid" 2>/dev/null
     fi
+    # A run that ends inside the control, as by an interrupt, still removes the control file.
+    remove_control_file
     rm -rf -- "$scratch_dir"
     exit "$status"
   }
@@ -1957,8 +2039,10 @@ envelope() {
 
 payload() {
   jq -cn --arg v "$1" --arg s "${2:-20261222150005}" '{event_type: "summary_ready", payload_type: "summary_ready",
-    session_id: $s, started_at: "2026-12-22T15:00:10Z", ended_at: "2026-12-22T15:16:30Z", duration: "980",
-    created_at: "2026-12-22T15:20:00Z", version: $v, meeting_id: "meeting-20261222T150010Z",
+    session_id: $s, session_url: "https://ghost-wispr.example-tailnet.ts.net/api/sessions/\($s)",
+    started_at: "2026-12-22T15:00:10Z", ended_at: "2026-12-22T15:16:30Z", duration: "980",
+    created_at: "2026-12-22T15:20:00Z", version: $v, summary_preset: "meeting_notes", summary_model: "provider/notes-model",
+    meeting_id: "meeting-20261222T150010Z",
     meeting_url: "https://ghost-wispr.example-tailnet.ts.net/api/meetings/meeting-20261222T150010Z", issues: "SANDBOX-1"}'
 }
 
@@ -2292,7 +2376,25 @@ run_self_test() (
     meeting-20261222T150010Z "$sessions_json" SANDBOX-1
   expect 1 'a notification with no version fails' check_notification_fields \
     "$(jq -c 'del(.payload.version)' <<<"$good")" meeting-20261222T150010Z "$sessions_json" SANDBOX-1
-  expect 0 'a notification with no words passes' check_no_words "$good" "$transcript" "$phrase_trace"
+  expect 1 'a notification with no link to its session fails' check_notification_fields \
+    "$(jq -c 'del(.payload.session_url)' <<<"$good")" meeting-20261222T150010Z "$sessions_json" SANDBOX-1
+  expect 1 'a notification whose link names another session fails' check_notification_fields \
+    "$(jq -c '.payload.session_url = "https://ghost-wispr.example-tailnet.ts.net/api/sessions/20261222150240"' <<<"$good")" \
+    meeting-20261222T150010Z "$sessions_json" SANDBOX-1
+  expect 1 'a notification with no notes preset fails' check_notification_fields \
+    "$(jq -c 'del(.payload.summary_preset)' <<<"$good")" meeting-20261222T150010Z "$sessions_json" SANDBOX-1
+  expect 1 'a notification with a session summary'"'"'s preset fails' check_notification_fields \
+    "$(jq -c '.payload.summary_preset = "default"' <<<"$good")" meeting-20261222T150010Z "$sessions_json" SANDBOX-1
+  expect 0 'a notification with no model, as an emptied version has, passes' check_notification_fields \
+    "$(jq -c 'del(.payload.summary_model)' <<<"$good")" meeting-20261222T150010Z "$sessions_json" SANDBOX-1
+  expect 0 'a notification of a meeting with no session left, named by its id and with no link, passes' check_notification_fields \
+    "$(jq -c '.payload.session_id = "meeting-20261222T150010Z" | del(.payload.session_url)' <<<"$good")" \
+    meeting-20261222T150010Z "$sessions_json" SANDBOX-1
+  expect 1 'a notification named by the meeting'"'"'s id with a link fails' check_notification_fields \
+    "$(jq -c '.payload.session_id = "meeting-20261222T150010Z"' <<<"$good")" meeting-20261222T150010Z "$sessions_json" SANDBOX-1
+  [[ "$(jq -r '.payload | [.session_url, .summary_model, .summary_preset] | map(select(. != null)) | length' <<<"$good")" == 3 ]] \
+    || fail 'self-test: the planted notification lacks a link, a model or a preset'
+  expect 0 'a notification with its link, model and preset and no words passes' check_no_words "$good" "$transcript" "$phrase_trace"
   expect 1 'a notification with a title fails' check_no_words \
     "$(jq -c '.payload.title = "Warehouse"' <<<"$good")" "$transcript" "$phrase_trace"
   expect 1 'a notification with a summary fails' check_no_words \
@@ -2423,6 +2525,11 @@ set_phrase "$phrase" || fail "--phrase needs two words or more, one of them of f
 for command in awk curl cut date grep jq mktemp nats sed sort ssh tar tee tr; do
   command -v "$command" >/dev/null || fail "missing required command: $command"
 done
+# The busy rule and the lock of the temporary units that the stop of the citemscontrol build shares
+# with branch-run.sh: PI_LIB_BUSY_REASON_FILTER and PI_LIB_TEMPORARY_UNIT_LOCK.
+[[ -r "$script_dir/pi-lib.sh" ]] || fail "cannot read $script_dir/pi-lib.sh, the rules this script shares with branch-run.sh"
+# shellcheck source=pi-lib.sh
+source "$script_dir/pi-lib.sh"
 readonly remote="ghost-wispr@$host"
 readonly unit_url="https://$host"
 log_file=${log_file:-accept-meeting-$(date -u +%Y%m%dT%H%M%SZ).log}
@@ -2440,6 +2547,7 @@ journal_since=
 transcript_before=
 control_status=2
 control_reason='not run: give --run RUN_ID, so that the driver starts that run'"'"'s citemscontrol build (branch-run.sh RUN_ID --build citemscontrol) and runs the control on it first'
+control_file=
 delete_segment=
 delete_revision=
 session_before=

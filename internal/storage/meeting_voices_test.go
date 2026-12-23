@@ -35,6 +35,12 @@ func voiceSession(t *testing.T, store *SQLiteStore, id string, at, end time.Time
 	if err := store.EndSession(id, end, audio, ""); err != nil {
 		t.Fatal(err)
 	}
+	setSpeakerMap(t, store, id, names)
+}
+
+// setSpeakerMap gives session id speaker map names, as a summary does.
+func setSpeakerMap(t *testing.T, store *SQLiteStore, id, names string) {
+	t.Helper()
 	if _, err := store.DB().Exec(`UPDATE sessions SET speaker_names = ? WHERE id = ?`, names, id); err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +119,9 @@ func voiceRows(t *testing.T, store *SQLiteStore, id string) []voiceRow {
 // its map naming speakers 0 and 1, not 2), "b" (live segments, its map naming
 // speaker 0), and "c", the merge of "c1" (refined) and "c2" (live, no
 // recording); a session "x" before it, outside any meeting; and a later
-// meeting of session "y". Every one has speaker numbers and a speaker map.
+// meeting of session "y". Every one has speaker numbers and a speaker map; a
+// refined session's is given after its refinement, which clears a member
+// session's map, as its summary gives it after the refinement.
 // It returns the store and the first meeting's end.
 func voiceMeeting(t *testing.T, store *SQLiteStore) time.Time {
 	t.Helper()
@@ -127,8 +135,7 @@ func voiceMeeting(t *testing.T, store *SQLiteStore) time.Time {
 	}
 
 	m := openTestMeeting(t, store, start)
-	voiceSession(t, store, "a", start.Add(time.Minute), start.Add(10*time.Minute), "a.mp3", nil,
-		`{"0":{"name":"Sami","confidence":"mentioned"},"1":{"name":"Aditya","confidence":"inferred"}}`)
+	voiceSession(t, store, "a", start.Add(time.Minute), start.Add(10*time.Minute), "a.mp3", nil, "{}")
 	refineVoiceSession(t, store, "a", []RefinedWord{
 		{RecordingPath: "a.mp3", RecordingSHA256: "ha", Ordinal: 0, Text: "Hello", Speaker: 0, Start: 0, End: 0.3},
 		{RecordingPath: "a.mp3", RecordingSHA256: "ha", Ordinal: 1, Text: "there.", Speaker: 0, Start: 0.3, End: 0.6},
@@ -138,6 +145,7 @@ func voiceMeeting(t *testing.T, store *SQLiteStore) time.Time {
 		{RecordingPath: "a.mp3", RecordingSHA256: "ha", Ordinal: 5, Text: "Who", Speaker: 2, Start: 2.5, End: 2.7},
 		{RecordingPath: "a.mp3", RecordingSHA256: "ha", Ordinal: 6, Text: "knows.", Speaker: 2, Start: 2.7, End: 3},
 	})
+	setSpeakerMap(t, store, "a", `{"0":{"name":"Sami","confidence":"mentioned"},"1":{"name":"Aditya","confidence":"inferred"}}`)
 	voiceSession(t, store, "b", start.Add(2*time.Minute), start.Add(11*time.Minute), "", []transcribe.Segment{
 		{Speaker: 0, Text: "Good morning.", StartTime: 0, EndTime: 1},
 		{Speaker: 1, Text: "Morning.", StartTime: 1, EndTime: 2},
@@ -147,18 +155,16 @@ func voiceMeeting(t *testing.T, store *SQLiteStore) time.Time {
 		t.Fatal(err)
 	}
 	voiceSession(t, store, "c2", start.Add(4*time.Minute), start.Add(12*time.Minute), "", []transcribe.Segment{{Speaker: 1, Text: "Sounds good.", StartTime: 0, EndTime: 1}}, "{}")
-	voiceSession(t, store, "c1", start.Add(3*time.Minute), start.Add(12*time.Minute), "c1.mp3", nil, `{"0":{"name":"Ben","confidence":"mentioned"}}`)
+	voiceSession(t, store, "c1", start.Add(3*time.Minute), start.Add(12*time.Minute), "c1.mp3", nil, "{}")
 	refineVoiceSession(t, store, "c1", []RefinedWord{
 		{RecordingPath: "c1.mp3", RecordingSHA256: "hc", Ordinal: 0, Text: "Let's", Speaker: 0, Start: 0, End: 0.4},
 		{RecordingPath: "c1.mp3", RecordingSHA256: "hc", Ordinal: 1, Text: "merge.", Speaker: 0, Start: 0.4, End: 0.9},
 	})
+	setSpeakerMap(t, store, "c1", `{"0":{"name":"Ben","confidence":"mentioned"}}`)
 	if err := store.MergeSessions("c", []string{"c1", "c2"}, start.Add(3*time.Minute), start.Add(12*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.DB().Exec(`UPDATE sessions SET speaker_names = ? WHERE id = 'c'`,
-		`{"0":{"name":"Ben","confidence":"mentioned"},"1":{"name":"Chloe","confidence":"inferred"}}`); err != nil {
-		t.Fatal(err)
-	}
+	setSpeakerMap(t, store, "c", `{"0":{"name":"Ben","confidence":"mentioned"},"1":{"name":"Chloe","confidence":"inferred"}}`)
 	if _, _, err := store.Canonicalize("c"); err != nil {
 		t.Fatal(err)
 	}
@@ -403,60 +409,125 @@ func TestEraseMeetingVoicesErasesAnUnreadableSpeakerMap(t *testing.T) {
 	}
 }
 
-// TestAVoiceRestoredAfterTheEraseIsErasedAtTheNextPass fails if speaker
-// numbers that a refinement publishes, or a speaker map that a summary
-// writes, into a session of a meeting already past its erase are not erased
-// by the next pass (the hourly job): a refinement or summary that started
-// before the erase can land after it.
-func TestAVoiceRestoredAfterTheEraseIsErasedAtTheNextPass(t *testing.T) {
+// TestALateRefinementOrSummaryRestoresNoVoice fails if a refinement or a
+// summary that lands in a session after its meeting's voices were erased (it
+// started before the erase, or a deletion's refinement ran after it) stores
+// a speaker number or a speaker map, or loses a line's name: a word takes
+// the name of the erased word or line it overlaps in the same recording. It
+// also fails if a session the erase of an earlier head left unmarked is not
+// held erased, or if a session whose voices are not erased (the control)
+// does not store the refinement's numbers and the summary's map.
+func TestALateRefinementOrSummaryRestoresNoVoice(t *testing.T) {
 	runParallel(t)
 	store := newTestSQLiteStore(t)
 	ctx := t.Context()
-	const speakers = `{"0":{"name":"Ada","confidence":"mentioned"}}`
+	const ada = `{"0":{"name":"Ada","confidence":"mentioned"}}`
 	m := openTestMeeting(t, store, meetingClock)
-	voiceSession(t, store, "s", meetingClock.Add(time.Minute), meetingClock.Add(5*time.Minute), "s.mp3", []transcribe.Segment{
+	voiceSession(t, store, "live", meetingClock.Add(time.Minute), meetingClock.Add(5*time.Minute), "live.mp3", []transcribe.Segment{
 		{Speaker: 0, Text: "We ship Friday.", StartTime: 0, EndTime: 1},
-	}, speakers)
+		{Speaker: 1, Text: "Friday works.", StartTime: 1, EndTime: 2},
+	}, ada)
+	voiceSession(t, store, "refined", meetingClock.Add(2*time.Minute), meetingClock.Add(6*time.Minute), "refined.mp3", nil, "{}")
+	refineVoiceSession(t, store, "refined", []RefinedWord{
+		{RecordingPath: "refined.mp3", RecordingSHA256: "hr", Ordinal: 0, Text: "Ben", Speaker: 0, Start: 0, End: 0.4},
+		{RecordingPath: "refined.mp3", RecordingSHA256: "hr", Ordinal: 1, Text: "here.", Speaker: 0, Start: 0.4, End: 0.8},
+		{RecordingPath: "refined.mp3", RecordingSHA256: "hr", Ordinal: 2, Text: "Hi.", Speaker: 1, Start: 1.5, End: 1.9},
+	})
+	setSpeakerMap(t, store, "refined", `{"0":{"name":"Ben","confidence":"mentioned"}}`)
+	voiceSession(t, store, "unmarked", meetingClock.Add(3*time.Minute), meetingClock.Add(7*time.Minute), "unmarked.mp3", []transcribe.Segment{
+		{Speaker: 0, Text: "Ada again.", StartTime: 0, EndTime: 1},
+	}, ada)
 	end := meetingClock.Add(time.Hour)
 	if err := store.CloseMeeting(ctx, m.ID, end, MeetingEndWrapup); err != nil {
 		t.Fatal(err)
 	}
-	if erased, err := store.EraseMeetingVoices(ctx, end); err != nil || !slices.Equal(erased, []string{"s"}) {
-		t.Fatalf("first erase = %v, %v; want [s]", erased, err)
-	}
-	unerased := func() []voiceRow {
-		t.Helper()
-		var kept []voiceRow
-		for _, row := range voiceRows(t, store, "s") {
-			if row.speaker != -1 {
-				kept = append(kept, row)
-			}
-		}
-		return kept
-	}
-
-	refineVoiceSession(t, store, "s", []RefinedWord{{RecordingPath: "s.mp3", RecordingSHA256: "h", Ordinal: 0, Text: "We ship Friday.", Speaker: 0, Start: 0, End: 1}})
-	if len(unerased()) == 0 {
-		t.Fatal("control: the late refinement published no speaker number")
-	}
-	if erased, err := store.EraseMeetingVoices(ctx, end); err != nil || !slices.Equal(erased, []string{"s"}) {
-		t.Fatalf("the pass after a late refinement = %v, %v; want [s] erased again", erased, err)
-	}
-	if kept := unerased(); len(kept) != 0 {
-		t.Errorf("speaker numbers after the next pass = %+v, want each -1", kept)
-	}
-
-	if err := store.UpdateSummaryAtGeneration("s", "Release", "The release.", SummaryCompleted, "default", speakers, "", 0); err != nil {
+	later := openTestMeeting(t, store, end.Add(24*time.Hour))
+	voiceSession(t, store, "control", end.Add(24*time.Hour+time.Minute), end.Add(25*time.Hour), "control.mp3", []transcribe.Segment{
+		{Speaker: 0, Text: "Control words.", StartTime: 0, EndTime: 1},
+	}, "{}")
+	if err := store.CloseMeeting(ctx, later.ID, end.Add(26*time.Hour), MeetingEndWrapup); err != nil {
 		t.Fatal(err)
 	}
-	if got := speakerMapOf(t, store, "s"); got == "{}" {
-		t.Fatal("control: the late summary wrote no speaker map")
+	if erased, err := store.EraseMeetingVoices(ctx, end); err != nil || !slices.Equal(erased, []string{"live", "refined", "unmarked"}) {
+		t.Fatalf("erase = %v, %v; want [live refined unmarked]", erased, err)
 	}
-	if erased, err := store.EraseMeetingVoices(ctx, end); err != nil || !slices.Equal(erased, []string{"s"}) {
-		t.Fatalf("the pass after a late summary = %v, %v; want [s] erased again", erased, err)
+	if _, err := store.DB().Exec(`UPDATE sessions SET voices_erased = 0 WHERE id = 'unmarked'`); err != nil {
+		t.Fatal(err)
 	}
-	if got := speakerMapOf(t, store, "s"); got != "{}" {
-		t.Errorf("speaker map after the next pass = %q, want {}", got)
+	if erased, err := store.EraseMeetingVoices(ctx, end); err != nil || len(erased) != 0 {
+		t.Fatalf("the pass after an earlier head's erase = %v, %v; want nothing left to erase", erased, err)
+	}
+	type line struct {
+		speaker  int
+		name     string
+		proposed bool
+	}
+	lines := func(id string) []line {
+		t.Helper()
+		var got []line
+		for _, row := range voiceRows(t, store, id) {
+			got = append(got, line{row.speaker, row.name, row.proposed})
+		}
+		return got
+	}
+
+	refineVoiceSession(t, store, "live", []RefinedWord{
+		{RecordingPath: "live.mp3", RecordingSHA256: "hl", Ordinal: 0, Text: "We", Speaker: 0, Start: 0, End: 0.3},
+		{RecordingPath: "live.mp3", RecordingSHA256: "hl", Ordinal: 1, Text: "ship", Speaker: 0, Start: 0.3, End: 0.6},
+		{RecordingPath: "live.mp3", RecordingSHA256: "hl", Ordinal: 2, Text: "Friday.", Speaker: 0, Start: 0.6, End: 0.9},
+		{RecordingPath: "live.mp3", RecordingSHA256: "hl", Ordinal: 3, Text: "Friday", Speaker: 1, Start: 1.2, End: 1.5},
+		{RecordingPath: "live.mp3", RecordingSHA256: "hl", Ordinal: 4, Text: "works.", Speaker: 1, Start: 1.5, End: 1.9},
+	})
+	ada3, none2 := line{-1, "Ada", true}, line{-1, "", false}
+	if got, want := lines("live"), []line{ada3, none2, ada3, ada3, ada3, none2, none2}; !slices.Equal(got, want) {
+		t.Errorf("live's segments and words after a late refinement = %+v, want %+v", got, want)
+	}
+	if got, want := canonicalOf(t, store, "live"), "Ada (proposed): We ship Friday.\nUnknown speaker: Friday works.\n"; got != want {
+		t.Errorf("live's canonical transcript after a late refinement = %q, want %q", got, want)
+	}
+	refineVoiceSession(t, store, "refined", []RefinedWord{
+		{RecordingPath: "refined.mp3", RecordingSHA256: "hr", Ordinal: 0, Text: "Ben", Speaker: 1, Start: 0, End: 0.4},
+		{RecordingPath: "refined.mp3", RecordingSHA256: "hr", Ordinal: 1, Text: "here.", Speaker: 1, Start: 0.4, End: 0.8},
+		{RecordingPath: "refined.mp3", RecordingSHA256: "hr", Ordinal: 2, Text: "Hi.", Speaker: 0, Start: 1.5, End: 1.9},
+	})
+	ben := line{-1, "Ben", true}
+	if got, want := lines("refined"), []line{ben, none2, ben, ben, none2}; !slices.Equal(got, want) {
+		t.Errorf("refined's segments and words after a refinement with new numbers = %+v, want %+v", got, want)
+	}
+	refineVoiceSession(t, store, "unmarked", []RefinedWord{
+		{RecordingPath: "unmarked.mp3", RecordingSHA256: "hu", Ordinal: 0, Text: "Ada again.", Speaker: 0, Start: 0, End: 1},
+	})
+	if got, want := lines("unmarked"), []line{ada3, ada3}; !slices.Equal(got, want) {
+		t.Errorf("unmarked's segments and words after a late refinement = %+v, want %+v", got, want)
+	}
+	refineVoiceSession(t, store, "control", []RefinedWord{
+		{RecordingPath: "control.mp3", RecordingSHA256: "hc", Ordinal: 0, Text: "Control words.", Speaker: 0, Start: 0, End: 1},
+	})
+	if got, want := lines("control"), []line{{0, "", false}, {0, "", false}}; !slices.Equal(got, want) {
+		t.Errorf("control: a refinement of a session whose voices stay = %+v, want %+v", got, want)
+	}
+	for _, id := range []string{"live", "refined", "unmarked", "control"} {
+		if err := store.UpdateSummaryAtGeneration(id, "Release", "The release.", SummaryCompleted, "default", ada, "", 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []string{"live", "refined", "unmarked"} {
+		if got := speakerMapOf(t, store, id); got != "{}" {
+			t.Errorf("%s's speaker map after a late summary = %q, want {}", id, got)
+		}
+	}
+	if got := speakerMapOf(t, store, "control"); got != ada {
+		t.Errorf("control: the speaker map of a session whose voices stay = %q, want %q", got, ada)
+	}
+	if erased, err := store.EraseMeetingVoices(ctx, end); err != nil || len(erased) != 0 {
+		t.Errorf("the pass after the late refinements and summaries = %v, %v; want nothing left to erase", erased, err)
+	}
+	if err := store.MergeSessions("merged", []string{"live", "unmarked"}, meetingClock.Add(time.Minute), meetingClock.Add(7*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	var mergedErased bool
+	if err := store.DB().QueryRow(`SELECT voices_erased FROM sessions WHERE id = 'merged'`).Scan(&mergedErased); err != nil || !mergedErased {
+		t.Errorf("the merge of two sessions whose voices are erased is marked erased = %v, %v; want true", mergedErased, err)
 	}
 }
 

@@ -27,9 +27,12 @@ const hasVoices = `(sessions.speaker_names NOT IN ('', '{}')
 // name only from what was said); writes the canonical transcript under the
 // lines' names (segmentTranscript) when its segments hold the session's text
 // and one of them carries a name; sets every speaker number to -1 and the
-// speaker map to {}; and drops the session's stored live transcript events,
-// which hold speaker numbers. A segment that already has a name keeps it.
-// The words and their times stay.
+// speaker map to {}; drops the session's stored live transcript events,
+// which hold speaker numbers; and marks the session's voices erased
+// (sessions.voices_erased), so a refinement or summary that lands later
+// stores none. A segment that already has a name keeps it. The words and
+// their times stay. A session with nothing left to erase that is not marked
+// (an erase before the mark existed) is marked.
 //
 // Then it erases the sessions' old speaker numbers and maps from the
 // write-ahead log and the pre-migration backup, as a deletion erases its
@@ -72,15 +75,15 @@ func (s *SQLiteStore) EraseMeetingVoices(ctx context.Context, before time.Time) 
 
 // sessionsWithMeetingVoices lists the sessions of the meetings that ended at
 // or before before, and the sessions merged, directly or through another
-// merge, into one of them, that have per-voice data (hasVoices), in the
-// order they started.
+// merge, into one of them, that have per-voice data (hasVoices) or are not
+// marked erased, in the order they started.
 func (s *SQLiteStore) sessionsWithMeetingVoices(ctx context.Context, before time.Time) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `WITH RECURSIVE held(id) AS (
 			SELECT ms.session_id FROM meeting_sessions AS ms JOIN meetings AS m ON m.id = ms.meeting_id
 			WHERE m.end_at != '' AND m.end_at <= ?
 			UNION SELECT sessions.id FROM sessions JOIN held ON sessions.merged_into = held.id
 		) SELECT sessions.id FROM sessions JOIN held ON held.id = sessions.id
-		WHERE `+hasVoices+`
+		WHERE (sessions.voices_erased = 0 OR `+hasVoices+`)
 		ORDER BY sessions.started_at, sessions.id`, formatMeetingTime(before))
 	if err != nil {
 		return nil, fmt.Errorf("list the sessions of meetings ended by %s that have voices: %w", formatMeetingTime(before), err)
@@ -104,18 +107,24 @@ func (s *SQLiteStore) sessionsWithMeetingVoices(ctx context.Context, before time
 // (EraseMeetingVoices), which records the erase from the write-ahead log and
 // the backup owed (recordOwedErase): it returns the owed deletion number, and
 // whether an earlier one was owed already. done is false, and nothing
-// changes, when the session has no per-voice data left.
+// changes but the mark, when the session has no per-voice data left.
 func (s *SQLiteStore) eraseSessionVoices(ctx context.Context, id string) (owed string, earlier, done bool, err error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", false, false, fmt.Errorf("begin erasing the voices of session %s: %w", id, err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET voices_erased = 1 WHERE id = ? AND voices_erased = 0`, id); err != nil {
+		return "", false, false, fmt.Errorf("mark the voices of session %s erased: %w", id, err)
+	}
 	var voices bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM sessions WHERE id = ? AND `+hasVoices+`)`, id).Scan(&voices); err != nil {
 		return "", false, false, fmt.Errorf("read whether session %s has voices: %w", id, err)
 	}
 	if !voices {
+		if err := tx.Commit(); err != nil {
+			return "", false, false, fmt.Errorf("commit marking the voices of session %s erased: %w", id, err)
+		}
 		return "", false, false, nil
 	}
 	var refinedTranscript, refinementStatus string
@@ -229,6 +238,80 @@ func speakerMapNames(raw string) map[int]string {
 		names[speaker] = name
 	}
 	return names
+}
+
+// erasedLine is the time span of a refined word or segment of a session
+// whose voices are erased, in its recording, and the name it keeps.
+type erasedLine struct {
+	path, sha  string
+	start, end float64
+	name       string
+	proposed   bool
+}
+
+func erasedLines(tx *sql.Tx, query string, args ...any) ([]erasedLine, error) {
+	rows, err := tx.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var lines []erasedLine
+	for rows.Next() {
+		var l erasedLine
+		if err := rows.Scan(&l.path, &l.sha, &l.start, &l.end, &l.name, &l.proposed); err != nil {
+			return nil, err
+		}
+		lines = append(lines, l)
+	}
+	return lines, rows.Err()
+}
+
+// erasedLineAt returns the line of lines that match takes whose span holds
+// time at.
+func erasedLineAt(lines []erasedLine, match func(*erasedLine) bool, at float64) (*erasedLine, bool) {
+	for i := range lines {
+		if match(&lines[i]) && lines[i].start <= at && at <= lines[i].end {
+			return &lines[i], true
+		}
+	}
+	return nil, false
+}
+
+// withErasedVoices is words, a refinement of session sessionID whose voices
+// are erased, as the erase leaves a session's words: with no speaker number,
+// and each under the name of what the session held at its time before the
+// refinement replaces it (read in tx): the refined word of revision of the
+// same recording, else the line of that recording or the live line. A
+// deletion's refinement reads the recording its splice made, which the
+// remaining words were moved to (moveRefinedWordsAfterSplice). A word at a
+// time nothing held is unnamed.
+func withErasedVoices(tx *sql.Tx, sessionID string, revision int, words []RefinedWord) ([]RefinedWord, error) {
+	held, err := erasedLines(tx, `SELECT recording_path, recording_sha256, start_time, end_time, speaker_name, speaker_name_proposed
+		FROM refined_words WHERE session_id = ? AND transcript_revision = ?`, sessionID, revision)
+	if err != nil {
+		return nil, fmt.Errorf("read the erased words of session %s: %w", sessionID, err)
+	}
+	lines, err := erasedLines(tx, `SELECT recording_path, recording_sha256, start_time, end_time, speaker_name, speaker_name_proposed
+		FROM segments WHERE session_id = ? AND untimed = 0`, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("read the erased lines of session %s: %w", sessionID, err)
+	}
+	erased := make([]RefinedWord, len(words))
+	for i := range words {
+		w := words[i]
+		w.Speaker, w.SpeakerName, w.SpeakerNameProposed = -1, "", false
+		at := (w.Start + w.End) / 2
+		sameRecording := func(l *erasedLine) bool { return l.path == w.RecordingPath && l.sha == w.RecordingSHA256 }
+		l, ok := erasedLineAt(held, sameRecording, at)
+		if !ok {
+			l, ok = erasedLineAt(lines, func(l *erasedLine) bool { return sameRecording(l) || l.path == "" }, at)
+		}
+		if ok {
+			w.SpeakerName, w.SpeakerNameProposed = l.name, l.proposed
+		}
+		erased[i] = w
+	}
+	return erased, nil
 }
 
 // dropLiveTranscriptEvents removes, in tx, the stored live transcript events

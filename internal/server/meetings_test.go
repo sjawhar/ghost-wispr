@@ -286,9 +286,11 @@ func TestAnEmptiedMeetingServesNullNotes(t *testing.T) {
 // TestAMeetingWithNoWordsLeftKeepsOnlySettledOrFiledItems fails if, once a
 // meeting's every word is gone (its one session deleted) and the runner
 // finds no words to make notes of, GET /api/meetings/{id} still lists an
-// item that is neither settled nor filed, or drops one that is; or if the
-// meeting keeps the title the emptied notes gave it rather than a heading
-// named by its date.
+// item that is neither settled nor filed, or drops one that is, or serves
+// the settled one's text, which came from the deleted words, rather than
+// storage.ItemTextRemoved with its owner and date; or if the meeting keeps
+// the title the emptied notes gave it rather than a heading named by its
+// date.
 func TestAMeetingWithNoWordsLeftKeepsOnlySettledOrFiledItems(t *testing.T) {
 	store := meetingsStore(t)
 	ctx := t.Context()
@@ -321,14 +323,103 @@ func TestAMeetingWithNoWordsLeftKeepsOnlySettledOrFiledItems(t *testing.T) {
 	body := decodeMeetingBody(t, rr)
 	var served []storage.Item
 	body.field(t, "items", &served)
-	if len(served) != 1 || served[0].ID != items[1].ID || served[0].SettledAt == nil {
-		t.Errorf("items of a meeting with no words = %+v, want the settled action item alone", served)
+	if len(served) != 1 || served[0].ID != items[1].ID || served[0].SettledAt == nil ||
+		served[0].Text != storage.ItemTextRemoved || served[0].Owner != "Ada" || served[0].Due != "2026-11-12" {
+		t.Errorf("items of a meeting with no words = %+v, want the settled action item alone, its text removed, its owner and date kept", served)
+	}
+	if strings.Contains(rr.Body.String(), "release notes") {
+		t.Errorf("a meeting with no words serves the deleted words of its settled item:\n%s", rr.Body.String())
 	}
 	var title, markdown string
 	body.field(t, "title", &title)
 	body.field(t, "notes_markdown", &markdown)
 	if title != "" || !strings.HasPrefix(markdown, "# Meeting of 2026-11-10\n") {
 		t.Errorf("title %q, notes_markdown:\n%s\nwant no title and a heading named by the meeting's date", title, markdown)
+	}
+}
+
+// TestADeletionReachesTheTextOfSettledAndFiledItems fails if, after a
+// deletion in a meeting, the model's input holds the text of an item from
+// before it that is neither settled nor filed (its words may be the deleted
+// ones), or lacks a settled or filed item it must match; or if GET
+// /api/meetings/{id}, once the new version is stored, serves the old text
+// of a filed item the new version does not give, rather than
+// storage.ItemTextRemoved with its id and key, or does not serve a settled
+// item under the text the new version gives it, with its owner and date.
+func TestADeletionReachesTheTextOfSettledAndFiledItems(t *testing.T) {
+	store := meetingsStore(t)
+	ctx := t.Context()
+	m := meetingWithNotes(t, store)
+	items, err := store.MeetingItems(ctx, m.ID)
+	if err != nil || len(items) != 3 || items[1].Kind != storage.ItemAction {
+		t.Fatalf("control: the meeting's items = %+v, %v; want a decision, an action item and a question", items, err)
+	}
+	settled := items[1].ID
+	if err := store.SettleItem(ctx, settled, "Ada", "2026-11-12", meetingDay.Add(10*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	filed, err := store.RecordItem(ctx, m.ID, storage.Item{Kind: storage.ItemAction, Text: "Book the launch room", Owner: "Ben"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkFiled(ctx, filed, "INFRA-13"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().Exec(`UPDATE sessions SET deletion_generation = deletion_generation + 1 WHERE id = ?`, meetingSessionA); err != nil {
+		t.Fatalf("delete in session A: %v", err)
+	}
+
+	generation, err := store.StartMeetingNotes(ctx, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, err := store.MeetingTranscript(ctx, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var given []string
+	for i := range text.Items {
+		given = append(given, text.Items[i].Text)
+	}
+	if want := []string{"Write the release notes", "Book the launch room"}; !slices.Equal(given, want) {
+		t.Fatalf("the items the model is given after the deletion = %q, want the settled and filed ones alone, %q", given, want)
+	}
+	notes := &storage.Notes{
+		BottomLine:  []string{"The release moves.", "QA signs off.", "The docs ship."},
+		ActionItems: []storage.NotesActionItem{{ItemID: settled, Text: "Draft the release notes", Owner: "Ada", Time: "0:00:20"}},
+	}
+	if _, err := store.StoreMeetingNotes(ctx, m.ID, generation, "", notes); err != nil {
+		t.Fatal(err)
+	}
+
+	rr := serveMeetings(t, store, http.MethodGet, "/api/meetings/"+m.ID, "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/meetings/%s = %d %s, want 200", m.ID, rr.Code, rr.Body.String())
+	}
+	body := decodeMeetingBody(t, rr)
+	var served []storage.Item
+	body.field(t, "items", &served)
+	type item struct {
+		id                     int64
+		text, owner, due, file string
+		settled                bool
+	}
+	var got []item
+	for i := range served {
+		s := &served[i]
+		got = append(got, item{s.ID, s.Text, s.Owner, s.Due, s.FiledKey, s.SettledAt != nil})
+	}
+	want := []item{
+		{settled, "Draft the release notes", "Ada", "2026-11-12", "", true},
+		{filed, storage.ItemTextRemoved, "Ben", "", "INFRA-13", false},
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("items after the new version = %+v, want %+v", got, want)
+	}
+	for _, gone := range []string{"Book the launch room", "Write the release notes", "Ship on Friday", "Who tells support"} {
+		if strings.Contains(rr.Body.String(), gone) {
+			t.Errorf("the meeting serves %q, an item's text from before the deletion, which the new version does not give:\n%s", gone, rr.Body.String())
+		}
 	}
 }
 
@@ -559,7 +650,7 @@ func TestOpenAPISpecDocumentsTheMeetings(t *testing.T) {
 	// sends them for a meeting with a calendar event and a public_url.
 	for _, field := range []string{
 		"event_type", "payload_type", "session_id", "session_url", "started_at", "ended_at", "duration", "created_at", "version",
-		"summary_model", "meeting_id", "meeting_url", "event_id", "issues",
+		"summary_model", "summary_preset", "meeting_id", "meeting_url", "event_id", "issues",
 	} {
 		schema, _ := properties[field].(map[string]any)
 		if schema == nil || schema["type"] != "string" {

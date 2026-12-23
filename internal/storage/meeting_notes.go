@@ -125,7 +125,10 @@ var ErrNoSessionsInBounds = errors.New("no recording session that is in no meeti
 // MeetingText is what a meeting's notes are made from, read at one
 // generation (Meeting.Generation): its transcript, each line
 // "[H:MM:SS] label: text" at its offset from Origin; the speaker names each
-// session proposes; and its items so far.
+// session proposes; and its items, but those recorded before a deletion in
+// or departure of a member session (text_removed_generation) that are
+// neither settled nor filed: their words may be gone. A settled or filed
+// one is there for the notes to match.
 type MeetingText struct {
 	Meeting  Meeting
 	Origin   time.Time
@@ -177,8 +180,19 @@ func (s *SQLiteStore) MeetingTranscript(ctx context.Context, id string) (Meeting
 			text.Lines = append(text.Lines, "["+FormatNotesTime(segments[j].Timestamp.Sub(origin))+"] "+part+segments[j].SpeakerLine())
 		}
 	}
-	if text.Items, err = meetingItems(ctx, tx, id); err != nil {
+	items, err := meetingItems(ctx, tx, id)
+	if err != nil {
 		return MeetingText{}, err
+	}
+	var textRemoved int
+	if err := tx.QueryRowContext(ctx, `SELECT text_removed_generation FROM meetings WHERE id = ?`, id).Scan(&textRemoved); err != nil {
+		return MeetingText{}, fmt.Errorf("read the transcript of meeting %s: %w", id, err)
+	}
+	text.Items = []Item{}
+	for i := range items {
+		if items[i].Generation >= textRemoved || items[i].SettledAt != nil || items[i].FiledKey != "" {
+			text.Items = append(text.Items, items[i])
+		}
 	}
 	return text, nil
 }
@@ -454,9 +468,10 @@ func (s *SQLiteStore) FailMeetingNotes(ctx context.Context, id string, generatio
 
 // CompleteMeetingWithoutNotes records that meeting id, at generation, has
 // no words to make notes of: its notes are done, with no new version. In
-// the same transaction it deletes each item of an older generation that is
-// neither settled nor filed, as StoreMeetingNotes deletes those a version
-// leaves out: a meeting with no words left keeps no item of the words.
+// the same transaction it reconciles the items as a version that gives none
+// (reconcileItems): a meeting with no words left keeps no item's text from
+// before a deletion, and keeps a settled or filed item's id, owner, date
+// and key.
 func (s *SQLiteStore) CompleteMeetingWithoutNotes(ctx context.Context, id string, generation int) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -473,7 +488,7 @@ func (s *SQLiteStore) CompleteMeetingWithoutNotes(ctx context.Context, id string
 	} else if n == 0 {
 		return fmt.Errorf("complete meeting %s with no notes: %w", id, ErrMeetingNotesStale)
 	}
-	if err := dropUnsettledItems(ctx, tx, id, generation); err != nil {
+	if err := reconcileItems(ctx, tx, id, generation); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
@@ -482,11 +497,20 @@ func (s *SQLiteStore) CompleteMeetingWithoutNotes(ctx context.Context, id string
 	return nil
 }
 
-// dropUnsettledItems deletes, in tx, each item of meeting id recorded at a
-// generation older than generation that is neither settled nor filed.
-func dropUnsettledItems(ctx context.Context, tx *sql.Tx, id string, generation int) error {
+// reconcileItems settles, in tx, the items of meeting id that a notes version
+// made at generation did not give (each it gave is at generation now): one
+// that is neither settled nor filed is deleted; a settled or filed one that
+// was recorded before a deletion in or departure of a member session takes
+// ItemTextRemoved, as its words may be the deleted ones, and keeps its id,
+// owner, date and key.
+func reconcileItems(ctx context.Context, tx *sql.Tx, id string, generation int) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM meeting_items WHERE meeting_id = ? AND generation < ? AND settled_at = '' AND filed_key = ''`, id, generation); err != nil {
 		return fmt.Errorf("drop the items of meeting %s that its text no longer holds: %w", id, err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE meeting_items SET text = ?
+		WHERE meeting_id = ? AND generation < (SELECT text_removed_generation FROM meetings WHERE id = ?) AND (settled_at != '' OR filed_key != '')`,
+		ItemTextRemoved, id, id); err != nil {
+		return fmt.Errorf("remove the text of the settled items of meeting %s that its text no longer holds: %w", id, err)
 	}
 	return nil
 }
@@ -505,9 +529,10 @@ func (s *SQLiteStore) StoreMeetingNotes(ctx context.Context, id string, generati
 // each decision, action item and open question as an item (RecordItem's
 // rules, except that an action item neither settled nor filed takes the
 // version's owner and date even when they are empty; an action item's ItemID
-// names its row when it is one of the meeting's action items), deletes each
-// item of an older generation that is neither settled nor filed (one the new
-// version did not match), and fills n from the rows: each action item's
+// names its row when it is one of the meeting's action items), reconciles
+// the items the new version did not match (reconcileItems: one neither
+// settled nor filed is deleted, one from before a deletion that is settled
+// or filed takes ItemTextRemoved), and fills n from the rows: each action item's
 // ItemID, Owner, Due, Settled and FiledKey. n's Issues become the meeting's
 // issues, then the issue keys n named. Notes made at a generation the
 // meeting has left are refused with ErrMeetingNotesStale.
@@ -577,7 +602,7 @@ func (s *SQLiteStore) StoreMeetingNotesMadeBy(ctx context.Context, id string, ge
 			return 0, err
 		}
 	}
-	if err := dropUnsettledItems(ctx, tx, id, generation); err != nil {
+	if err := reconcileItems(ctx, tx, id, generation); err != nil {
 		return 0, err
 	}
 	keys := make([]string, 0, len(m.Issues)+len(n.Issues))
@@ -709,19 +734,29 @@ func (s *SQLiteStore) pendingAnnouncements(ctx context.Context, where string, ar
 // EnvoyPublishFailed) for the announcement of version of meeting
 // meetingID's notes, and, when that version is the current one, as the
 // meeting's envoy_publish_status; sql.ErrNoRows for a version with no
-// record.
+// record. Published is final: two publishers can send one version at once,
+// and a failure the second records after the hub took it from the first
+// changes nothing.
 func (s *SQLiteStore) SetMeetingAnnouncementStatus(ctx context.Context, meetingID string, version int, status string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin recording the announcement of version %d of meeting %s's notes: %w", version, meetingID, err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	res, err := tx.ExecContext(ctx, `UPDATE meeting_announcements SET status = ? WHERE meeting_id = ? AND notes_version = ?`, status, meetingID, version)
+	res, err := tx.ExecContext(ctx, `UPDATE meeting_announcements SET status = ? WHERE meeting_id = ? AND notes_version = ? AND status != ?`,
+		status, meetingID, version, EnvoyPublishPublished)
 	if err != nil {
 		return fmt.Errorf("record the announcement of version %d of meeting %s's notes: %w", version, meetingID, err)
 	}
-	if err := oneRow(res, fmt.Sprintf("record the announcement of version %d of meeting %s's notes", version, meetingID)); err != nil {
-		return err
+	if changed, err := res.RowsAffected(); err != nil {
+		return fmt.Errorf("record the announcement of version %d of meeting %s's notes: %w", version, meetingID, err)
+	} else if changed == 0 {
+		// Unchanged: published already, or no such record (sql.ErrNoRows).
+		var known int
+		if err := tx.QueryRowContext(ctx, `SELECT 1 FROM meeting_announcements WHERE meeting_id = ? AND notes_version = ?`, meetingID, version).Scan(&known); err != nil {
+			return fmt.Errorf("record the announcement of version %d of meeting %s's notes: %w", version, meetingID, err)
+		}
+		return nil
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE meetings SET envoy_publish_status = ? WHERE id = ? AND notes_version = ?`, status, meetingID, version); err != nil {
 		return fmt.Errorf("record the announcement of version %d of meeting %s's notes: %w", version, meetingID, err)
@@ -780,6 +815,19 @@ func (s *SQLiteStore) RecordMeetingFolder(ctx context.Context, id, folderID stri
 		return fmt.Errorf("record the Drive folder of meeting %s: %w", id, sql.ErrNoRows)
 	}
 	return nil
+}
+
+// RecordMeetingNotesFile records Drive file fileID as the notes.md the sync
+// uploaded for version of meeting id's notes, before it verifies that file
+// and deletes the older ones, so a sync cut off between the two resumes
+// from the file it made rather than from one found by its content.
+// sql.ErrNoRows for an unknown meeting.
+func (s *SQLiteStore) RecordMeetingNotesFile(ctx context.Context, id string, version int, fileID string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE meetings SET gdrive_notes_file_id = ?, gdrive_notes_version = ? WHERE id = ?`, fileID, version, id)
+	if err != nil {
+		return fmt.Errorf("record the Drive notes file of meeting %s: %w", id, err)
+	}
+	return oneRow(res, fmt.Sprintf("record the Drive notes file of meeting %s", id))
 }
 
 // MeetingsOwingNoteTargets lists the meetings that owe an issue someone

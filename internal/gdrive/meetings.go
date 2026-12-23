@@ -17,6 +17,10 @@ type meetingStore interface {
 	// RecordMeetingFolder stores a newly made Drive folder as the meeting's,
 	// before the first upload into it.
 	RecordMeetingFolder(ctx context.Context, id, folderID string) error
+	// RecordMeetingNotesFile stores fileID as the notes.md a sync uploaded
+	// for version of the meeting's notes, before the sync verifies it or
+	// deletes anything, so the next attempt resumes from that upload.
+	RecordMeetingNotesFile(ctx context.Context, id string, version int, fileID string) error
 	MarkMeetingSynced(ctx context.Context, id string, version int, folderID string) (bool, error)
 	MarkMeetingSyncFailed(ctx context.Context, id string, version int) (bool, error)
 }
@@ -86,42 +90,40 @@ func (o *Orchestrator) uploadMeeting(ctx context.Context, m *storage.Meeting, fi
 			return o.store.RecordMeetingFolder(ctx, m.ID, folderID)
 		})
 	}
-	if err := o.uploader.Serialize(func() error { return o.replaceMeetingNotes(ctx, m.GDriveFolderID, file) }); err != nil {
+	if err := o.uploader.Serialize(func() error { return o.replaceMeetingNotes(ctx, m, file) }); err != nil {
 		return m.GDriveFolderID, err
 	}
 	return m.GDriveFolderID, o.uploader.RenameFolder(ctx, m.GDriveFolderID, folderName)
 }
 
-// replaceMeetingNotes makes file the one notes.md in Drive folder folderID.
-// It keeps the newest notes.md that already holds file's content (an upload
-// of an earlier attempt) or uploads file, verifies what it keeps, and only
-// then deletes the other copies (deleteOldMeetingNotes). Every version is a
-// new file, never an update in place: Drive keeps an updated file's earlier
-// content in its revisions, which only deleting the file removes, and
-// nothing records which generation the copy on Drive was made at, so a sync
-// cannot tell whether a deletion came since. A failure before the deletes
-// leaves the earlier notes.md, and the next attempt finds the upload and
-// finishes them.
-func (o *Orchestrator) replaceMeetingNotes(ctx context.Context, folderID string, file *SyncFile) error {
+// replaceMeetingNotes makes file, version m.NotesVersion of m's notes, the
+// app's one notes.md in m's Drive folder. It keeps the notes.md an earlier
+// attempt uploaded for this version and recorded (RecordMeetingNotesFile),
+// or uploads a new one and records it; verifies the file kept; and only then
+// deletes the app's other notes.md files there (deleteOldMeetingNotes).
+// Every version is a new file, never an update in place and never a file
+// found there holding the same content: Drive keeps an updated file's
+// earlier content in its revisions, which only deleting the file removes,
+// so a file the earlier code updated in place, or one uploaded for an
+// earlier version, can keep a deletion's words. A failure before the deletes
+// leaves the earlier notes.md, and the next attempt resumes from the record.
+func (o *Orchestrator) replaceMeetingNotes(ctx context.Context, m *storage.Meeting, file *SyncFile) error {
+	folderID := m.GDriveFolderID
 	if err := o.uploader.CheckFolder(ctx, folderID); err != nil {
 		return err
 	}
 	file.SHA256 = contentHash(file)
-	listed, err := o.uploader.ListFolderFiles(ctx, folderID)
+	keep, err := o.recordedMeetingNotes(ctx, m, file)
 	if err != nil {
 		return err
 	}
-	var uploaded []driveFile
-	for _, f := range listed {
-		if f.Name == meetingNotesFile && f.AppProperties[contentHashProperty] == file.SHA256 {
-			uploaded = append(uploaded, toDriveFile(f))
+	if keep == "" {
+		if keep, err = o.uploader.UploadFile(ctx, folderID, file); err != nil {
+			return err
 		}
-	}
-	keep := ""
-	if len(uploaded) != 0 {
-		keep = newestFile(uploaded).ID
-	} else if keep, err = o.uploader.UploadFile(ctx, folderID, file); err != nil {
-		return err
+		if err := o.store.RecordMeetingNotesFile(ctx, m.ID, m.NotesVersion, keep); err != nil {
+			return err
+		}
 	}
 	if err := o.uploader.VerifyFile(ctx, keep, file); err != nil {
 		return fmt.Errorf("verify %s %s: %w", meetingNotesFile, keep, err)
@@ -133,18 +135,41 @@ func (o *Orchestrator) replaceMeetingNotes(ctx context.Context, folderID string,
 	return o.uploader.CheckFolder(ctx, folderID)
 }
 
-// deleteOldMeetingNotes deletes every notes.md in Drive folder folderID but
-// keep, the copy replaceMeetingNotes verified, with DeleteFile: a delete
-// takes a file's revisions with it, where the trash would keep them. The
-// folder is listed after the upload, so a second copy Drive made of it (a
-// retried request whose first answer was lost) goes too.
+// recordedMeetingNotes returns the notes.md recorded as uploaded for m's
+// current notes version while m's folder still holds it with file's content,
+// or "": then the version needs an upload of its own.
+func (o *Orchestrator) recordedMeetingNotes(ctx context.Context, m *storage.Meeting, file *SyncFile) (string, error) {
+	if m.GDriveNotesFileID == "" || m.GDriveNotesVersion != m.NotesVersion {
+		return "", nil
+	}
+	listed, err := o.uploader.ListFolderFiles(ctx, m.GDriveFolderID)
+	if err != nil {
+		return "", err
+	}
+	for _, f := range listed {
+		if f.Id == m.GDriveNotesFileID && f.Name == meetingNotesFile && f.AppProperties[contentHashProperty] == file.SHA256 {
+			return f.Id, nil
+		}
+	}
+	return "", nil
+}
+
+// deleteOldMeetingNotes deletes, with DeleteFile, each notes.md in Drive
+// folder folderID that carries the app's content hash property, but keep,
+// the copy replaceMeetingNotes uploaded, recorded and verified: a delete
+// takes a file's revisions with it, where the trash would keep them. The app
+// sets that property on each file it uploads or updates, and Drive shows a
+// file's app properties only to the app that set them, so a notes.md a
+// person put there has none and stays. The folder is listed after the
+// upload, so a second copy Drive made of it (a retried request whose first
+// answer was lost) goes too.
 func (o *Orchestrator) deleteOldMeetingNotes(ctx context.Context, folderID, keep string) error {
 	listed, err := o.uploader.ListFolderFiles(ctx, folderID)
 	if err != nil {
 		return err
 	}
 	for _, f := range listed {
-		if f.Name != meetingNotesFile || f.Id == keep {
+		if f.Name != meetingNotesFile || f.Id == keep || f.AppProperties[contentHashProperty] == "" {
 			continue
 		}
 		if err := o.uploader.DeleteFile(ctx, f.Id); err != nil {

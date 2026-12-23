@@ -1,18 +1,21 @@
 """The fake Pi of accept_meeting_test.sh, one program chosen by its first argument: curl (Ghost
-Wispr's API with its meetings, the token exchange and Drive), ssh (runs the command it is given
-here, with /opt/ghost-wispr moved to the fake's own directory, and stops the pull request's build),
-aplay (the loopback and the recording that opens a meeting), sudo (journalctl's lines of the
-recorder), nats (a live subscriber of what the fake publishes), and branch-run (deploy/pi/
-branch-run.sh, which starts a pull request's build in the release's place).
+Wispr's API with its meetings, the token exchange and Drive), ssh (runs the command or script it
+is given here, with /opt/ghost-wispr moved to the fake's own directory and the user's runtime
+directory in the fake's state), systemctl (stops the pull request's build), aplay (the loopback and
+the recording that opens a meeting), sudo (journalctl's lines of the recorder), nats (a live
+subscriber of what the fake publishes), and branch-run (deploy/pi/branch-run.sh, which starts a
+pull request's build in the release's place).
 
 The fake keeps meetings as the unit does: the recording opens a meeting that holds the session
 that records, and each session started while it is open; it closes once no session records; once
 each member session is refined, the next read makes the next notes version; a merge or a "Delete
 text" makes a new generation, whose emptied notes are a version of their own; each version is
-published once. The citemscontrol build publishes no version whose notes are empty, and logs each
-one it drops. The recording played into the citemscontrol build makes the control's meeting, of
-14:00; played into any other build, the meeting of 15:00. FAKE_SCENARIO, a comma-separated list,
-names the faults to plant.
+published once, with every field the unit's sendMeeting sends. The citemscontrol build publishes no
+emptied version of the meeting whose id the file named by its setting
+GHOST_WISPR_CITEMS_CONTROL_MEETING_FILE holds, read at each publish, and logs each one it drops.
+The recording played into the citemscontrol build makes the control's meeting, of 14:00; played
+into any other build, the meeting of 15:00. FAKE_SCENARIO, a comma-separated list, names the faults
+to plant.
 """
 
 import fcntl
@@ -48,7 +51,14 @@ DOC = "application/vnd.google-apps.document"
 PUBLISHED = os.path.join(STATE_DIR, "published.jsonl")
 # The line the citemscontrol build logs for each version it does not announce.
 CONTROL_DROP = "citemscontrol: meeting notes announcement not sent"
-BRANCH_STOP = "systemctl --user stop ghost-wispr-branch.service"
+# The setting that names the citemscontrol build's file of the control meeting's id.
+CONTROL_FILE_SETTING = "GHOST_WISPR_CITEMS_CONTROL_MEETING_FILE"
+# The meeting the control-file-other fault names in that file in place of the control's.
+OTHER_MEETING = "meeting-20261222T130010Z"
+# The model and preset the unit names in a meeting's summary_ready.
+NOTES_MODEL = "provider/notes-model"
+NOTES_PRESET = "meeting_notes"
+RUNTIME_DIR = os.path.join(STATE_DIR, "runtime")
 # The fake Google token exchange's fields and made-up values, as the
 # driver's Drive read reads them (accept-slice3.sh's flow).
 STS_FIELD = "access_token"
@@ -131,7 +141,7 @@ def add_meeting(state, ids, session_ids):
 
 def initial_state():
     state = {"active": "", "sessions": {}, "meetings": {}, "host": "", "events": 0, "build": "release",
-             "branch": False, "dropped": [], "detail_reads": 0, "log": []}
+             "branch": False, "control_file": "", "control_files": [], "dropped": [], "detail_reads": 0, "log": []}
     if "open-meeting" in SCENARIO:
         add_meeting(state, MEETING, [])
     if "meeting-form" in SCENARIO:
@@ -173,9 +183,20 @@ def notes_for(kind):
     return notes, markdown
 
 
+def control_meeting_named(state):
+    """The meeting id that the citemscontrol build's control file holds: none without the file."""
+    if state["build"] != "citemscontrol" or not state["control_file"]:
+        return ""
+    try:
+        with open(state["control_file"]) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
 def publish(state, meeting, version, kind):
     ids = meeting["ids"]
-    if kind == "emptied" and state["build"] == "citemscontrol" and "control-publishes" not in SCENARIO:
+    if kind == "emptied" and control_meeting_named(state) == ids["id"]:
         state["dropped"].append({"at": time.time(), "meeting_id": ids["id"], "version": version})
         return
     first = meeting["session_ids"][0] if meeting["session_ids"] else ids["id"]
@@ -188,9 +209,14 @@ def publish(state, meeting, version, kind):
         "duration": "980",
         "created_at": iso(time.time()),
         "version": str(version),
+        "summary_preset": NOTES_PRESET,
         "meeting_id": ids["id"],
         "meeting_url": "https://%s/api/meetings/%s" % (state["host"], ids["id"]),
     }
+    if meeting["session_ids"]:
+        payload["session_url"] = "https://%s/api/sessions/%s" % (state["host"], first)
+    if kind != "emptied":
+        payload["summary_model"] = NOTES_MODEL
     if "no-issue" not in SCENARIO:
         payload["issues"] = "SANDBOX-1"
     if "title-in-payload" in SCENARIO:
@@ -408,12 +434,25 @@ def drive(parsed, config):
     return 404, json.dumps({"error": {"code": 404}})
 
 
+def call_status(state):
+    """The call the unit holds: none, or under call-at-stop a live call that starts on the
+    citemscontrol build once the control's deletion has made its version, before the build stops."""
+    control = state["meetings"].get(CONTROL_MEETING["id"])
+    if "call-at-stop" in SCENARIO and state["build"] == "citemscontrol" and control and control["stage"] == "deleted":
+        return {"state": "live", "event": "evt-call-1"}
+    return {"state": "none", "event": ""}
+
+
 def unit(method, parsed, data):
     path = parsed.path
     with State() as state:
-        state["host"] = parsed.hostname
+        # The Pi's own reads of its API come over the loopback; the routes it publishes name the
+        # tailnet host its other callers use.
+        if parsed.hostname != "127.0.0.1":
+            state["host"] = parsed.hostname
         if method == "GET" and path == "/api/status":
-            return 200, json.dumps({"active_session_id": state["active"], "paused": False, "capture_state": "capturing"})
+            return 200, json.dumps({"active_session_id": state["active"], "paused": False, "capture_state": "capturing",
+                                    "call": call_status(state)})
         if method == "GET" and path == "/api/config":
             engine = "tts" if "voice-a" in SCENARIO else "gptlive"
             return 200, json.dumps({"gdrive": {"sync_enabled": True, "folder_id": "F0"}, "voice": {"enabled": True, "engine": engine}})
@@ -569,35 +608,55 @@ def ssh(args):
     while i < len(args) and args[i].startswith("-"):
         i += 2 if args[i] == "-o" else 1
     command = " ".join(args[i + 1:])
+    os.makedirs(RUNTIME_DIR, mode=0o700, exist_ok=True)
+    env = dict(os.environ, XDG_RUNTIME_DIR=RUNTIME_DIR)
     if command == "bash -s":
         script = sys.stdin.read().replace("/opt/ghost-wispr", os.path.join(ROOT, "opt"))
-        return subprocess.run(["bash", "-s"], input=script.encode(), stdout=sys.stdout.buffer).returncode
-    if BRANCH_STOP in command:
+        return subprocess.run(["bash", "-s"], input=script.encode(), stdout=sys.stdout.buffer, env=env).returncode
+    status = subprocess.run(["bash", "-c", command], stdin=subprocess.DEVNULL, env=env).returncode
+    if "control-file-other" in SCENARIO:
         with State() as state:
-            state["log"].append("stop ghost-wispr-branch.service")
-            if not state["branch"]:
-                unexpected("ssh: a stop of ghost-wispr-branch.service while no build runs")
-            state["branch"] = False
-            state["build"] = "release"
-        return 0
-    return subprocess.run(["bash", "-c", command], stdin=subprocess.DEVNULL).returncode
+            if state["control_file"] and os.path.isfile(state["control_file"]) and os.path.getsize(state["control_file"]):
+                with open(state["control_file"], "w") as f:
+                    f.write(OTHER_MEETING)
+    return status
+
+
+def systemctl(args):
+    """systemctl --user stop ghost-wispr-branch.service: the pull request's build stops and the
+    release starts again."""
+    if args != ["--user", "stop", "ghost-wispr-branch.service"]:
+        unexpected("systemctl %s" % args)
+        return 1
+    with State() as state:
+        state["log"].append("stop ghost-wispr-branch.service")
+        if not state["branch"]:
+            unexpected("systemctl: a stop of ghost-wispr-branch.service while no build runs")
+        state["branch"] = False
+        state["build"] = "release"
+        state["control_file"] = ""
+    return 0
 
 
 def branch_run(args):
     """deploy/pi/branch-run.sh RUN_ID [--build citemscontrol] [--env KEY=VALUE]...: it refuses while a
     pull request's build runs or a session records, as the script does; else the build it names, or
-    the pull request's, takes the release's place."""
-    run, build, i = "", "branch", 0
+    the pull request's, takes the release's place, with only this run's settings."""
+    run, build, control_file, i = "", "branch", "", 0
     while i < len(args):
         if args[i] in ("--build", "--env"):
             if args[i] == "--build":
                 build = args[i + 1]
+            elif args[i + 1].startswith(CONTROL_FILE_SETTING + "="):
+                control_file = args[i + 1].split("=", 1)[1]
             i += 2
         else:
             run = args[i]
             i += 1
     with State() as state:
         state["log"].append("branch-run " + " ".join(args))
+        if control_file:
+            state["control_files"].append(control_file)
         if state["branch"]:
             sys.stderr.write("branch-run: ghost-wispr-branch.service already runs (it is active); nothing was changed\n")
             return 1
@@ -610,6 +669,7 @@ def branch_run(args):
             return 1
         state["branch"] = True
         state["build"] = build
+        state["control_file"] = control_file
     binary = "ghost-wispr-linux-arm64" if build == "branch" else "ghost-wispr-%s-linux-arm64" % build
     print("branch-run: ghost-wispr-branch.service runs %s of run %s: pull request #319, branch example, head commit %s"
           % (binary, run, "0" * 40))
@@ -618,7 +678,7 @@ def branch_run(args):
 
 def main():
     command, args = sys.argv[1], sys.argv[2:]
-    handlers = {"curl": curl, "aplay": aplay, "sudo": sudo, "nats": nats, "ssh": ssh, "branch-run": branch_run}
+    handlers = {"curl": curl, "aplay": aplay, "sudo": sudo, "nats": nats, "ssh": ssh, "systemctl": systemctl, "branch-run": branch_run}
     sys.exit(handlers[command](args))
 
 

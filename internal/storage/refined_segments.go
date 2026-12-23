@@ -71,7 +71,9 @@ func transcriptWithUntimedSegments(q querier, sessionID, refined string) (string
 // PublishRefinementAtGeneration replaces live segments with a completed batch
 // refinement in one transaction. The generation fence rejects a result that
 // started before a deletion changed the session. model is the session's
-// refinement model, and the model of each word that names none.
+// refinement model, and the model of each word that names none. A session
+// whose voices are erased (EraseMeetingVoices) takes the words as the erase
+// leaves them (withErasedVoices), and segments rebuilt from them.
 func (s *SQLiteStore) PublishRefinementAtGeneration(sessionID, transcript, model string, words []RefinedWord, segments []RefinedSegment, generation int) (int, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -81,7 +83,8 @@ func (s *SQLiteStore) PublishRefinementAtGeneration(sessionID, transcript, model
 
 	var deletionGeneration, refinementGeneration, revision int
 	var status, startedAt string
-	if err := tx.QueryRow(`SELECT deletion_generation, refinement_generation, refined_revision, status, started_at FROM sessions WHERE id = ?`, sessionID).Scan(&deletionGeneration, &refinementGeneration, &revision, &status, &startedAt); err != nil {
+	var voicesErased bool
+	if err := tx.QueryRow(`SELECT deletion_generation, refinement_generation, refined_revision, status, started_at, voices_erased FROM sessions WHERE id = ?`, sessionID).Scan(&deletionGeneration, &refinementGeneration, &revision, &status, &startedAt, &voicesErased); err != nil {
 		return 0, fmt.Errorf("read refinement generation for session %s: %w", sessionID, err)
 	}
 	if status == SessionMerged {
@@ -95,6 +98,12 @@ func (s *SQLiteStore) PublishRefinementAtGeneration(sessionID, transcript, model
 		return 0, fmt.Errorf("parse session %s start: %w", sessionID, err)
 	}
 	nextRevision := revision + 1
+	if voicesErased {
+		if words, err = withErasedVoices(tx, sessionID, revision, words); err != nil {
+			return 0, err
+		}
+		segments = BuildRefinedSegments(words)
+	}
 
 	if _, err := tx.Exec(`DELETE FROM refined_words WHERE session_id = ?`, sessionID); err != nil {
 		return 0, fmt.Errorf("clear refined words for session %s: %w", sessionID, err)

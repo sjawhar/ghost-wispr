@@ -69,23 +69,28 @@ var ErrMergeAcrossMeetings = fmt.Errorf("%w: its sessions belong to different me
 // Meeting is one meeting: the recording sessions from its start to its end,
 // and the notes made of them. EndAt is nil while it is open. Generation
 // moves with each deletion in, merge of, refinement of or delete of a member
-// session; notes made at an older generation are stale. NotesJSON is the
+// session, and when a session joins it after it ended (AddWakeSession); notes
+// made at an older generation are stale. NotesJSON is the
 // current notes (the C2 object), "" before the first version.
 type Meeting struct {
-	ID                 string         `json:"id"`
-	EventID            string         `json:"event_id"`
-	Title              string         `json:"title"`
-	Description        string         `json:"description"`
-	StartAt            time.Time      `json:"start_at"`
-	EndAt              *time.Time     `json:"end_at,omitempty"`
-	EndReason          string         `json:"end_reason"`
-	Generation         int            `json:"generation"`
-	NotesVersion       int            `json:"notes_version"`
-	NotesStatus        string         `json:"notes_status"`
-	NotesJSON          string         `json:"-"`
-	EnvoyPublishStatus string         `json:"envoy_publish_status"`
-	GDriveFolderID     string         `json:"gdrive_folder_id"`
-	SyncState          string         `json:"sync_state"`
+	ID                 string     `json:"id"`
+	EventID            string     `json:"event_id"`
+	Title              string     `json:"title"`
+	Description        string     `json:"description"`
+	StartAt            time.Time  `json:"start_at"`
+	EndAt              *time.Time `json:"end_at,omitempty"`
+	EndReason          string     `json:"end_reason"`
+	Generation         int        `json:"generation"`
+	NotesVersion       int        `json:"notes_version"`
+	NotesStatus        string     `json:"notes_status"`
+	NotesJSON          string     `json:"-"`
+	EnvoyPublishStatus string     `json:"envoy_publish_status"`
+	GDriveFolderID     string     `json:"gdrive_folder_id"`
+	SyncState          string     `json:"sync_state"`
+	// GDriveNotesFileID is the Drive file the sync uploaded for notes
+	// version GDriveNotesVersion, recorded before that file is verified.
+	GDriveNotesFileID  string         `json:"-"`
+	GDriveNotesVersion int            `json:"-"`
 	CreatedAt          time.Time      `json:"created_at"`
 	UpdatedAt          time.Time      `json:"updated_at"`
 	SessionIDs         []string       `json:"session_ids"` // its sessions, by start
@@ -169,22 +174,73 @@ const newMeetingGeneration = `generation = generation + 1,
 	notes_model = '',
 	updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`
 
-// recordNotesVersion is the announcement record (meeting_announcements) of
-// the notes version new.notes_version that an UPDATE of meetings made, in
-// the same transaction: the issue keys the version names (its notes'
-// issues, or the meeting's for a version a new generation emptied), its
-// model, and whether a new generation emptied it. It holds no word of the
-// meeting.
-const recordNotesVersion = `INSERT INTO meeting_announcements(meeting_id, notes_version, issues, summary_model, emptied, status, created_at)
-	VALUES(new.id, new.notes_version,
-		CASE WHEN new.notes_json = ''
-			THEN COALESCE((SELECT group_concat(key, ',' ORDER BY rowid) FROM meeting_issues WHERE meeting_id = new.id), '')
-			ELSE COALESCE((SELECT group_concat(value, ',' ORDER BY key) FROM json_each(new.notes_json, '$.issues')), '')
-		END,
-		new.notes_model, new.notes_json = '', '` + EnvoyPublishPending + `', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));`
+// textRemoved is the part of a new generation a deletion in a member
+// session, or a member leaving the meeting, adds: each item recorded before
+// it may hold words that are gone (text_removed_generation). The next notes
+// are made without those items' text but a settled or filed item's, and a
+// settled or filed item that the version does not give takes
+// ItemTextRemoved (reconcileItems).
+const textRemoved = `, text_removed_generation = generation + 1`
 
-// migrateMeetings makes the meeting tables (C1); the triggers that make a
-// new generation of a meeting (newMeetingGeneration) with its sessions: a
+// ItemTextRemoved is the text of a settled or filed item that a notes
+// version made after a deletion does not give, as its words may be the
+// deleted ones. Its id, owner, date and filed key stay: its owner settled
+// it, or an issue holds it.
+const ItemTextRemoved = "The words this item came from were deleted."
+
+// announcementOf is the announcement record (meeting_announcements) of the
+// notes version that meetings row row holds, but its status and time: the
+// issue keys the version names (its notes' issues, or the meeting's for a
+// version a new generation emptied), its model, and whether a new
+// generation emptied it. It holds no word of the meeting.
+func announcementOf(row string) string {
+	return row + `.id, ` + row + `.notes_version,
+		CASE WHEN ` + row + `.notes_json = ''
+			THEN COALESCE((SELECT group_concat(key, ',' ORDER BY rowid) FROM meeting_issues WHERE meeting_id = ` + row + `.id), '')
+			ELSE COALESCE((SELECT group_concat(value, ',' ORDER BY key) FROM json_each(` + row + `.notes_json, '$.issues')), '')
+		END,
+		` + row + `.notes_model, ` + row + `.notes_json = ''`
+}
+
+const announcementColumns = `meeting_announcements(meeting_id, notes_version, issues, summary_model, emptied, status, created_at)`
+
+// recordNotesVersion records the notes version new.notes_version that an
+// UPDATE of meetings made for its announcement, in the same transaction.
+var recordNotesVersion = `INSERT INTO ` + announcementColumns + `
+	SELECT ` + announcementOf("new") + `, '` + EnvoyPublishPending + `', strftime('%Y-%m-%dT%H:%M:%fZ', 'now');`
+
+// meetingColumnsAdded are the columns an earlier head of this branch made
+// the meeting tables without.
+var meetingColumnsAdded = []string{
+	`ALTER TABLE meetings ADD COLUMN notes_model TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE meetings ADD COLUMN gdrive_notes_version INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE meetings ADD COLUMN text_removed_generation INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE meeting_note_targets ADD COLUMN withdrawn_at TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE meeting_note_targets ADD COLUMN withdrawn_by TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE meeting_note_targets ADD COLUMN withdrawal_written INTEGER NOT NULL DEFAULT 0`,
+}
+
+// addColumn runs ALTER TABLE ... ADD COLUMN stmt in tx, and reports whether
+// it added the column: false when the table has it already.
+func addColumn(tx *sql.Tx, stmt string) (bool, error) {
+	if _, err := tx.Exec(stmt); err != nil {
+		if strings.Contains(err.Error(), "duplicate column") {
+			return false, nil
+		}
+		return false, fmt.Errorf("migrate the meeting tables: %s: %w", stmt, err)
+	}
+	return true, nil
+}
+
+// migrateMeetings makes the meeting tables (C1), and adds to tables an
+// earlier head of this branch made the columns they lack
+// (meetingColumnsAdded); when the meetings table lacked the Drive notes file,
+// each meeting's notes in Drive are owed again, since that code updated
+// notes.md in place and its revisions can hold words a deletion took out.
+// It gives each meeting's current notes version that has no announcement
+// record one, with the publish status the meeting holds, since earlier code
+// kept only that status. Then it makes the triggers that make a new
+// generation of a meeting (newMeetingGeneration) with its sessions: a
 // deletion in or merge of a member session (each moves the session's
 // deletion_generation), a refinement of one (its refined_revision), and a
 // member session leaving it (a delete of the session, or a merge, which puts
@@ -201,6 +257,7 @@ func migrateMeetings(db *sql.DB) error {
 			end_at TEXT NOT NULL DEFAULT '',
 			end_reason TEXT NOT NULL DEFAULT '' CHECK (end_reason IN ('', 'wrapup', 'silence', 'call_left')),
 			generation INTEGER NOT NULL DEFAULT 0,
+			text_removed_generation INTEGER NOT NULL DEFAULT 0,
 			notes_version INTEGER NOT NULL DEFAULT 0,
 			notes_status TEXT NOT NULL DEFAULT 'pending',
 			notes_json TEXT NOT NULL DEFAULT '',
@@ -208,6 +265,8 @@ func migrateMeetings(db *sql.DB) error {
 			envoy_publish_status TEXT NOT NULL DEFAULT '',
 			gdrive_folder_id TEXT NOT NULL DEFAULT '',
 			sync_state TEXT NOT NULL DEFAULT '',
+			gdrive_notes_file_id TEXT NOT NULL DEFAULT '',
+			gdrive_notes_version INTEGER NOT NULL DEFAULT 0,
 			created_at TEXT NOT NULL,
 			updated_at TEXT NOT NULL
 		);
@@ -265,15 +324,34 @@ func migrateMeetings(db *sql.DB) error {
 	}
 	tx, err := db.Begin()
 	if err != nil {
-		return fmt.Errorf("begin creating meeting triggers: %w", err)
+		return fmt.Errorf("begin migrating the meeting tables: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	for _, stmt := range meetingColumnsAdded {
+		if _, err := addColumn(tx, stmt); err != nil {
+			return err
+		}
+	}
+	if added, err := addColumn(tx, `ALTER TABLE meetings ADD COLUMN gdrive_notes_file_id TEXT NOT NULL DEFAULT ''`); err != nil {
+		return err
+	} else if added {
+		if _, err := tx.Exec(`UPDATE meetings SET sync_state = ? WHERE gdrive_folder_id != '' AND notes_version > 0`, SyncStatePending); err != nil {
+			return fmt.Errorf("owe Drive the notes earlier code updated in place: %w", err)
+		}
+	}
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO `+announcementColumns+`
+		SELECT `+announcementOf("meetings")+`,
+			CASE WHEN envoy_publish_status IN (?, ?) THEN envoy_publish_status ELSE ? END,
+			strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+		FROM meetings WHERE notes_version > 0`, EnvoyPublishPublished, EnvoyPublishFailed, EnvoyPublishPending); err != nil {
+		return fmt.Errorf("record the current notes versions for their announcement: %w", err)
+	}
 	for _, stmt := range []string{
 		`DROP TRIGGER IF EXISTS meetings_member_deletion`,
 		`CREATE TRIGGER meetings_member_deletion AFTER UPDATE OF deletion_generation ON sessions
 		WHEN new.deletion_generation IS NOT old.deletion_generation
 		BEGIN
-			UPDATE meetings SET ` + newMeetingGeneration + `
+			UPDATE meetings SET ` + newMeetingGeneration + textRemoved + `
 			WHERE id IN (SELECT meeting_id FROM meeting_sessions WHERE session_id = new.id);
 		END;`,
 		// A refinement numbers a session's voices anew, so names proposed for
@@ -282,14 +360,15 @@ func migrateMeetings(db *sql.DB) error {
 		`DROP TRIGGER IF EXISTS meetings_member_refined`,
 		`CREATE TRIGGER meetings_member_refined AFTER UPDATE OF refined_revision ON sessions
 		WHEN new.refined_revision IS NOT old.refined_revision AND new.deletion_generation IS old.deletion_generation
+			AND EXISTS (SELECT 1 FROM meeting_sessions WHERE session_id = new.id)
 		BEGIN
-			UPDATE meetings SET ` + newMeetingGeneration + `
-			WHERE id IN (SELECT meeting_id FROM meeting_sessions WHERE session_id = new.id);
+			UPDATE sessions SET speaker_names = '{}' WHERE id = new.id AND speaker_names != '{}';
+			UPDATE meetings SET ` + newMeetingGeneration + ` WHERE id IN (SELECT meeting_id FROM meeting_sessions WHERE session_id = new.id);
 		END;`,
 		`DROP TRIGGER IF EXISTS meetings_member_left`,
 		`CREATE TRIGGER meetings_member_left AFTER DELETE ON meeting_sessions
 		BEGIN
-			UPDATE meetings SET ` + newMeetingGeneration + `
+			UPDATE meetings SET ` + newMeetingGeneration + textRemoved + `
 			WHERE id = old.meeting_id;
 		END;`,
 		`DROP TRIGGER IF EXISTS meetings_notes_version`,
@@ -304,7 +383,7 @@ func migrateMeetings(db *sql.DB) error {
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit meeting triggers: %w", err)
+		return fmt.Errorf("commit migrating the meeting tables: %w", err)
 	}
 	return nil
 }
@@ -401,6 +480,46 @@ func (s *SQLiteStore) OpenMeeting(ctx context.Context, at time.Time, eventID str
 	return m, nil
 }
 
+// AddWakeSession puts session sessionID, the one a wake heard at at was in,
+// in meeting meetingID, the meeting that wake opened or found open: the open
+// takes only the sessions recording when it runs, and the session can stop
+// before then. A test session, a session that was not recording at at, one
+// in a meeting already, and an unknown one stay as they are. A meeting that
+// has ended takes a new generation, since its notes left the session out.
+func (s *SQLiteStore) AddWakeSession(ctx context.Context, meetingID, sessionID string, at time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin putting session %s in meeting %s: %w", sessionID, meetingID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	sess, err := getSession(tx, sessionID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("put session %s in meeting %s: %w", sessionID, meetingID, err)
+	}
+	if sess.TestSession || sess.Status == SessionMerged || sess.StartedAt.After(at) || (sess.EndedAt != nil && sess.EndedAt.Before(at)) {
+		return nil
+	}
+	res, err := tx.ExecContext(ctx, `INSERT INTO meeting_sessions(meeting_id, session_id)
+		SELECT id, ? FROM meetings WHERE id = ? AND NOT EXISTS (SELECT 1 FROM meeting_sessions WHERE session_id = ?)`, sessionID, meetingID, sessionID)
+	if err != nil {
+		return fmt.Errorf("put session %s in meeting %s: %w", sessionID, meetingID, err)
+	}
+	if added, err := res.RowsAffected(); err != nil {
+		return fmt.Errorf("put session %s in meeting %s: %w", sessionID, meetingID, err)
+	} else if added == 0 {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE meetings SET `+newMeetingGeneration+` WHERE id = ? AND end_at != ''`, meetingID); err != nil {
+		return fmt.Errorf("put session %s in ended meeting %s: %w", sessionID, meetingID, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit putting session %s in meeting %s: %w", sessionID, meetingID, err)
+	}
+	return nil
+}
+
 // newMeetingID names a meeting that starts at at by that time, and takes
 // the next free name when a meeting has it (a clock set back).
 func newMeetingID(ctx context.Context, tx *sql.Tx, at time.Time) (string, error) {
@@ -473,7 +592,7 @@ func (s *SQLiteStore) MeetingForSession(ctx context.Context, sessionID string) (
 	return readMeetingTx(ctx, tx, id)
 }
 
-const meetingColumns = `id, event_id, title, description, start_at, end_at, end_reason, generation, notes_version, notes_status, notes_json, envoy_publish_status, gdrive_folder_id, sync_state, created_at, updated_at`
+const meetingColumns = `id, event_id, title, description, start_at, end_at, end_reason, generation, notes_version, notes_status, notes_json, envoy_publish_status, gdrive_folder_id, sync_state, gdrive_notes_file_id, gdrive_notes_version, created_at, updated_at`
 
 func readMeetingTx(ctx context.Context, tx *sql.Tx, id string) (Meeting, error) {
 	m, err := scanMeeting(tx.QueryRowContext(ctx, `SELECT `+meetingColumns+` FROM meetings WHERE id = ?`, id))
@@ -520,7 +639,7 @@ func scanMeeting(row interface{ Scan(...any) error }) (Meeting, error) {
 	var m Meeting
 	var startAt, endAt, createdAt, updatedAt string
 	if err := row.Scan(&m.ID, &m.EventID, &m.Title, &m.Description, &startAt, &endAt, &m.EndReason, &m.Generation, &m.NotesVersion,
-		&m.NotesStatus, &m.NotesJSON, &m.EnvoyPublishStatus, &m.GDriveFolderID, &m.SyncState, &createdAt, &updatedAt); err != nil {
+		&m.NotesStatus, &m.NotesJSON, &m.EnvoyPublishStatus, &m.GDriveFolderID, &m.SyncState, &m.GDriveNotesFileID, &m.GDriveNotesVersion, &createdAt, &updatedAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Meeting{}, sql.ErrNoRows
 		}
@@ -749,12 +868,21 @@ func optionalMeetingTime(text string) (*time.Time, error) {
 	return &t, nil
 }
 
+// quotationMarks are the marks that set off a quote, as meetingnotes.Check
+// knows them; an apostrophe is not one, since it is in words.
+const quotationMarks = "\"“”„‟«»‹›「」『』"
+
 // SettleItem records that item itemID's owner said yes to it, with its date
-// due, at at (R7). An item is settled only with an owner and a date.
+// due, at at (R7). An item is settled only with an owner and a date, and
+// neither may hold a quotation mark: the notes take both from the row after
+// their quote check, and the notes quote nobody.
 func (s *SQLiteStore) SettleItem(ctx context.Context, itemID int64, owner, due string, at time.Time) error {
 	owner, due = strings.TrimSpace(owner), strings.TrimSpace(due)
 	if owner == "" || due == "" {
 		return fmt.Errorf("settle item %d: an item is settled only with its owner and a date", itemID)
+	}
+	if strings.ContainsAny(owner, quotationMarks) || strings.ContainsAny(due, quotationMarks) {
+		return fmt.Errorf("settle item %d: an owner or a date with a quotation mark would quote in the notes", itemID)
 	}
 	res, err := s.db.ExecContext(ctx, `UPDATE meeting_items SET owner = ?, due = ?, settled_at = ? WHERE id = ?`, owner, due, formatMeetingTime(at), itemID)
 	if err != nil {

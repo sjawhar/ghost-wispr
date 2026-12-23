@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Tests deploy/pi/accept-meeting.sh: its self-test; then whole runs of the driver against a fake Pi
 # (testdata/accept-meeting/fakepi.py: Ghost Wispr's API with meetings, Drive, the Envoy hub's NATS
-# subscription, ssh, aplay, the journal, and branch-run.sh, which starts the pull request's
-# citemscontrol build or its ordinary build), one run that passes and one for each planted fault,
-# each of which must fail or be UNKNOWN on the line that names it; then copies of the driver with
-# a checker or a control made blind, which the self-test must catch.
+# subscription, ssh, systemctl, aplay, the journal, and branch-run.sh, which starts the pull
+# request's citemscontrol build or its ordinary build), one run that passes and one for each planted
+# fault, each of which must fail or be UNKNOWN on the line that names it; then copies of the driver
+# with a checker or a control made blind, which the self-test must catch.
 set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -56,7 +56,7 @@ fi
 readonly fake_bin="$work/bin"
 readonly fake_root="$work/pi"
 mkdir -p "$fake_bin" "$fake_root/opt"
-for command in curl ssh aplay sudo nats branch-run; do
+for command in curl ssh systemctl aplay sudo nats branch-run; do
   printf '#!/usr/bin/env bash\nexec python3 %q %s "$@"\n' "$data/fakepi.py" "$command" >"$fake_bin/$command"
 done
 # Each poll of the driver waits a moment of its own, not its 15 s.
@@ -105,7 +105,7 @@ launch good '' --run 4242 "$recording"
 launch notes-faults quote-in-notes,no-issue,late-notes,stale-drive,appended "$recording"
 launch items-faults phrase-kept,drop-deletion-publish,duplicate-publish,title-in-payload,two-files,control-build-refused \
   --run 4242 "$recording"
-launch control-blind control-publishes --run 4242 "$recording"
+launch control-stop control-file-other,call-at-stop --run 4242 "$recording"
 launch missed-notes no-notes,late-notes "$recording"
 launch unreadable meeting-unreadable "$recording"
 launch blind blind-nats,no-journal "$recording"
@@ -134,12 +134,26 @@ expect_run() {
 # its unit), one a line.
 fake_log() { jq -r '.log[]' "$work/$1/state/state.json"; }
 
+# check_control_file NAME: sets control_file to the file that run NAME named to the citemscontrol
+# build, which the driver must have made in the Pi's runtime directory and removed by the run's end.
+check_control_file() {
+  control_file=$(jq -r '.control_files[0] // ""' "$work/$1/state/state.json")
+  [[ "$control_file" == "$work/$1/state/runtime/ghost-wispr-citems-control."?????????? ]] \
+    || fail "$1: the citemscontrol build's control file is ${control_file:-none}, not one the driver made in the Pi's runtime directory"
+  [[ ! -e "$control_file" ]] || fail "$1: the driver left the control file $control_file on the Pi"
+  [[ "$(jq -r '.control_files | length' "$work/$1/state/state.json")" == 1 ]] \
+    || fail "$1: the driver named a control file to more than one build: $(jq -c '.control_files' "$work/$1/state/state.json")"
+}
+
 readonly build_settings='--env GHOST_WISPR_MIC_DEVICE=Loopback --env GHOST_WISPR_VOICE_ENABLED=true --env GHOST_WISPR_VOICE_ENGINE=gptlive'
 expect_run good 0 \
   'c-items RAN: control: start the citemscontrol build of run 4242 (branch-run.sh 4242 --build citemscontrol).' \
+  'c-items RAN: control: made the control file ' \
   'Setup RAN: branch-run: ghost-wispr-branch.service runs ghost-wispr-citemscontrol-linux-arm64 of run 4242' \
   'Setup RAN: meeting meeting-20261222T140010Z opened and holds session 20261222140005' \
+  'c-items RAN: control: name meeting meeting-20261222T140010Z in the control file ' \
   'c-items RAN: control: choose "Delete text" on segment 211 revision 1 of session 20261222140240: DELETE /api/sessions/20261222140240/segments/211?mode=text&revision=1' \
+  'c-items RAN: control: removed the control file ' \
   'c-items RAN: control: stop the citemscontrol build; start the pull request'"'"'s build of run 4242 for every other check (branch-run.sh 4242).' \
   'Setup RAN: branch-run: ghost-wispr-branch.service runs ghost-wispr-linux-arm64 of run 4242' \
   'Setup RAN: meeting meeting-20261222T150010Z opened and holds session 20261222150005' \
@@ -164,7 +178,7 @@ expect_run good 0 \
   "c-items PASS: Drive's notes file: no word of the phrase" \
   'c-items PASS: one notification for each version: one notification for each of versions 1 to 5' \
   "c-items PASS: control: on the citemscontrol build, the count falls short by one: on the citemscontrol build the count falls short by one, as it must: no notification for version 2; (versions 1 to 3 listed, 2 notifications delivered); the build's journal names version 2 of meeting meeting-20261222T140010Z as not sent" \
-  'c-items PASS: notification evt-3 (version 1): fields: session 20261222150005, meeting meeting-20261222T150010Z' \
+  'c-items PASS: notification evt-3 (version 1): fields: session 20261222150005 at https://ghost-wispr.example-tailnet.ts.net/api/sessions/20261222150005, meeting meeting-20261222T150010Z' \
   'c-items PASS: notification evt-7: no words of the meeting' \
   'c-items PASS: route https://ghost-wispr.example-tailnet.ts.net/api/meetings/meeting-20261222T150010Z: the route answers with meeting meeting-20261222T150010Z' \
   "c-items PASS: the newest notification's route holds no word of the phrase: no word of the phrase" \
@@ -175,8 +189,11 @@ if grep -Eq '^(c-notes|c-items|Setup) (FAILED|UNKNOWN)' "$work/good/out"; then
 fi
 cmp -s <(sed '$d' "$work/good/run.log") <(sed '$d' "$work/good/out") || fail 'good: the log does not hold the run'"'"'s output'
 grep -Fq "The run's output is in $work/good/run.log." "$work/good/run.log" || fail 'good: the log does not name itself'
-[[ "$(fake_log good)" == "branch-run 4242 --build citemscontrol $build_settings"$'\n'"stop ghost-wispr-branch.service"$'\n'"branch-run 4242 $build_settings" ]] \
-  || fail "good: the builds went [$(fake_log good | paste -sd '|')], not the citemscontrol build, its stop, then the pull request's build"
+check_control_file good
+[[ "$(fake_log good)" == "branch-run 4242 --build citemscontrol $build_settings --env GHOST_WISPR_CITEMS_CONTROL_MEETING_FILE=$control_file"$'\n'"stop ghost-wispr-branch.service"$'\n'"branch-run 4242 $build_settings" ]] \
+  || fail "good: the builds went [$(fake_log good | paste -sd '|')], not the citemscontrol build with its control file, its stop, then the pull request's build"
+[[ -e "$work/good/state/runtime/ghost-wispr-temporary-unit.lock" ]] \
+  || fail 'good: the stop of the citemscontrol build took no lock of the temporary units on the Pi'
 
 expect_run notes-faults 1 \
   "c-notes FAILED: notes in the notes' shape, quoting nobody: the notes quote: a quotation mark in bottom line statement 2" \
@@ -197,12 +214,18 @@ expect_run items-faults 1 \
   'c-items FAILED: notification evt-1: no words of the meeting: the payload carries title' \
   'c-items UNKNOWN: control: on the citemscontrol build, the count falls short by one: branch-run.sh 4242 --build citemscontrol did not start the build: branch-run: the artifact ghost-wispr-linux-arm64 of run 4242 has no ghost-wispr-citemscontrol-linux-arm64' \
   'c-items verdict: FAIL'
-[[ "$(fake_log items-faults)" == "branch-run 4242 --build citemscontrol $build_settings"$'\n'"branch-run 4242 $build_settings" ]] \
+check_control_file items-faults
+[[ "$(fake_log items-faults)" == "branch-run 4242 --build citemscontrol $build_settings --env GHOST_WISPR_CITEMS_CONTROL_MEETING_FILE=$control_file"$'\n'"branch-run 4242 $build_settings" ]] \
   || fail "items-faults: the builds went [$(fake_log items-faults | paste -sd '|')], not the refused citemscontrol build and then the pull request's build"
-expect_run control-blind 2 \
+expect_run control-stop 2 \
+  'c-items RAN: control: name meeting meeting-20261222T140010Z in the control file ' \
   'c-items UNKNOWN: control: on the citemscontrol build, the count falls short by one: the count did not fall short on the citemscontrol build (one notification for each of versions 1 to 3)' \
-  'c-items PASS: one notification for each version: one notification for each of versions 1 to 5' \
-  'c-notes verdict: PASS' 'c-items verdict: UNKNOWN' 'Meeting notes driver verdict: UNKNOWN'
+  "c-items RAN: control: stop the citemscontrol build; start the pull request's build of run 4242 for every other check (branch-run.sh 4242)." \
+  'Setup UNKNOWN: the driver did not stop the citemscontrol build: the recorder is busy (call live); ghost-wispr-branch.service was not stopped' \
+  'c-notes UNKNOWN: not run:' 'c-items UNKNOWN: not run:' 'Meeting notes driver verdict: UNKNOWN'
+check_control_file control-stop
+[[ "$(fake_log control-stop)" == "branch-run 4242 --build citemscontrol $build_settings --env GHOST_WISPR_CITEMS_CONTROL_MEETING_FILE=$control_file" ]] \
+  || fail "control-stop: the builds went [$(fake_log control-stop | paste -sd '|')], not the citemscontrol build alone, left running while a call is live"
 expect_run missed-notes 1 \
   'c-notes RAN: the first notes: no notes at a generation past -1 in 45 minutes' \
   'c-notes PASS: meeting ended:' \

@@ -162,7 +162,7 @@ var envoyPayloadSchema = map[string]any{
 		"created_at":       map[string]any{"type": "string", "format": "date-time", "description": "When the event was sent"},
 		"drive_folder_url": map[string]any{"type": "string", "format": "uri", "description": "The session's Google Drive folder; absent until the session has one"},
 		"session_url":      map[string]any{"type": "string", "format": "uri", "description": "GET it for the session's current title, summary and transcript (public_url + /api/sessions/{id}); for a meeting's notes, the meeting's first session's; absent when public_url is not set, or the meeting has no session left"},
-		"summary_preset":   map[string]any{"type": "string", "description": "summary_ready of a session's summary only"},
+		"summary_preset":   map[string]any{"type": "string", "description": "summary_ready only: the preset that made the session's summary; meeting_notes for each version of a meeting's notes, an emptied one included, since notes are made by no session preset"},
 		"summary_model":    map[string]any{"type": "string", "description": "summary_ready only: the model that made the summary, or the notes version; absent for a notes version a new generation emptied"},
 		"version":          map[string]any{"type": "string", "description": "summary_ready only: the summary version this event announces, or for a meeting's notes the notes version"},
 		"payload_type":     map[string]any{"type": "string", "description": "summary_ready only: summary_ready"},

@@ -608,7 +608,7 @@ func (p *Publisher) publishMeeting(ctx context.Context, meetings map[string]*sto
 		m = &read
 		meetings[a.MeetingID] = m
 	}
-	if dropEmptiedMeetingAnnouncements && a.Emptied {
+	if controlDropsAnnouncement(a) {
 		p.client.logger.Warn("citemscontrol: meeting notes announcement not sent", "meeting_id", a.MeetingID, "version", a.NotesVersion)
 		return p.store.SetMeetingAnnouncementStatus(ctx, a.MeetingID, a.NotesVersion, storage.EnvoyPublishPublished)
 	}
@@ -681,24 +681,31 @@ func (p *Publisher) sendSession(ctx context.Context, eventType EventType, sess *
 	return p.client.Send(ctx, event)
 }
 
+// meetingNotesPreset is a meeting summary_ready's summary_preset: a
+// meeting's notes are made in their one shape, by no session preset, and
+// this value names that shape.
+const meetingNotesPreset = "meeting_notes"
+
 // sendMeeting announces version a.NotesVersion of meeting m's notes with no
 // word of the meeting, for the reason sendSession sends no text of a
 // session: no title and nothing of the notes. It says which meeting it is,
-// when it ran, its calendar event, the issues that version names, the model
-// that made it, and where an agent reads the current notes: the meeting's
-// API resource on the unit (meeting_url), which honours every deletion
-// since. session_id holds the meeting's first session, and session_url its
-// API resource, so that the fields stay set for readers of a session's
-// summary_ready; once none of its sessions is left session_id holds the
-// meeting's own id, since an event must name a session and the topic is
-// named by it.
+// when it ran, its calendar event, the issues that version names, that it
+// is meeting notes (meetingNotesPreset), the model that made it, and where
+// an agent reads the current notes: the meeting's API resource on the unit
+// (meeting_url), which honours every deletion since. session_id holds the
+// meeting's first session, and session_url its API resource, so that the
+// fields stay set for readers of a session's summary_ready; once none of
+// its sessions is left session_id holds the meeting's own id, since an
+// event must name a session and the topic is named by it, and there is no
+// session_url.
 func (p *Publisher) sendMeeting(ctx context.Context, m *storage.Meeting, a *storage.MeetingAnnouncement) error {
 	payload := map[string]any{
-		"started_at":    m.StartAt.UTC().Format(time.RFC3339),
-		"duration":      durationSeconds(m.StartAt, m.EndAt),
-		"event_id":      m.EventID,
-		"issues":        strings.Join(a.Issues, ","),
-		"summary_model": a.SummaryModel,
+		"started_at":     m.StartAt.UTC().Format(time.RFC3339),
+		"duration":       durationSeconds(m.StartAt, m.EndAt),
+		"event_id":       m.EventID,
+		"issues":         strings.Join(a.Issues, ","),
+		"summary_preset": meetingNotesPreset,
+		"summary_model":  a.SummaryModel,
 	}
 	if m.EndAt != nil {
 		payload["ended_at"] = m.EndAt.UTC().Format(time.RFC3339)

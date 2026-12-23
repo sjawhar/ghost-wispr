@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	spoken "github.com/sjawhar/ghost-wispr/internal/wake/transcript"
@@ -45,7 +46,7 @@ func meetingIssue(ctx context.Context, cfg *Config, call *Call) Result {
 	if refusal != "" {
 		return refusedResult(refusal)
 	}
-	m, err := cfg.Store.MeetingForSession(ctx, call.SessionID)
+	m, err := meetingOfSession(ctx, cfg.Store, call.SessionID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return refusedResult("This recording is in no meeting, so no meeting's notes can name " + key + ".")
 	}
@@ -59,6 +60,29 @@ func meetingIssue(ctx context.Context, cfg *Config, call *Call) Result {
 		Key   string `json:"key"`
 		Notes string `json:"notes"`
 	}{key, "The meeting's notes will name " + key + "."})
+}
+
+// meetingJoinWait is how long meeting_issue waits for the meeting of a
+// session that has none yet: the wake that opened the exchange opens the
+// meeting on background work (cmd/ghost-wispr's openMeetingOnWake), which
+// can land after the first call of the exchange.
+const meetingJoinWait = 2 * time.Second
+
+// meetingOfSession is session's meeting, read again every 100 ms for up to
+// meetingJoinWait while it has none; sql.ErrNoRows after that.
+func meetingOfSession(ctx context.Context, store Store, session string) (storage.Meeting, error) {
+	deadline := time.Now().Add(meetingJoinWait)
+	for {
+		m, err := store.MeetingForSession(ctx, session)
+		if !errors.Is(err, sql.ErrNoRows) || !time.Now().Before(deadline) {
+			return m, err
+		}
+		select {
+		case <-ctx.Done():
+			return storage.Meeting{}, sql.ErrNoRows
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }
 
 // meetingIssueKey is the one issue key issue names, read in the forms people

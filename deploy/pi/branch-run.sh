@@ -24,9 +24,9 @@
 #
 # With --build citemscontrol it takes the artifact's ghost-wispr-citemscontrol-linux-arm64 in place
 # of ghost-wispr-linux-arm64, checked against its own .sha256, and runs it in the same way: the
-# test build of the same commit (-tags kws,citemscontrol) that sends no announcement of a meeting
-# notes version whose notes are empty, which the control of deploy/pi/accept-meeting.sh's c-items
-# needs.
+# test build of the same commit (-tags kws,citemscontrol) that sends no announcement of an emptied
+# notes version of the one meeting named in the file at GHOST_WISPR_CITEMS_CONTROL_MEETING_FILE,
+# which the control of deploy/pi/accept-meeting.sh's c-items needs.
 #
 # Each --env KEY=VALUE is a setting of the build alone, such as one an acceptance step needs
 # (docs/pi-setup.md, "Accept the meeting voice"). The Pi's side writes them, under the lock, to a

@@ -617,6 +617,10 @@ func (s *SQLiteStore) init(dbPath string) error {
 		// announces it, and every pass that takes sessions for that work
 		// leaves it out (ErrTestSession). 0 for every other session.
 		`ALTER TABLE sessions ADD COLUMN test_session INTEGER NOT NULL DEFAULT 0`,
+		// 1 once the erase 7 days after its meeting took the session's
+		// per-voice data (EraseMeetingVoices): a refinement or summary that
+		// lands after it stores no speaker number and no speaker map.
+		`ALTER TABLE sessions ADD COLUMN voices_erased INTEGER NOT NULL DEFAULT 0`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return fmt.Errorf("migration failed: %w", err)
@@ -1683,6 +1687,11 @@ func (s *SQLiteStore) MergeSessions(newID string, sourceIDs []string, startedAt,
 	if err != nil {
 		return fmt.Errorf("create merged session: %w", err)
 	}
+	// A merge of sessions whose voices were erased holds no voice either, so
+	// its refinement stores none (withErasedVoices).
+	if _, err := tx.Exec(fmt.Sprintf(`UPDATE sessions SET voices_erased = 1 WHERE id = ? AND EXISTS (SELECT 1 FROM sessions WHERE id IN (%s) AND voices_erased = 1)`, placeholders), args...); err != nil {
+		return fmt.Errorf("carry the erased voices of the merged sources: %w", err)
+	}
 	noAudioRows, err := tx.Query(
 		fmt.Sprintf(`SELECT id FROM sessions WHERE id IN (%s) AND audio_path = '' AND audio_removed_at = ''`, placeholders),
 		args[1:]...,
@@ -2048,6 +2057,15 @@ func (s *SQLiteStore) updateSummary(sessionID, title, summary, status, preset, s
 	}
 	if current.Status == SessionMerged {
 		return sql.ErrNoRows
+	}
+	var voicesErased bool
+	if err := tx.QueryRow(`SELECT voices_erased FROM sessions WHERE id = ?`, sessionID).Scan(&voicesErased); err != nil {
+		return fmt.Errorf("read whether session %s's voices are erased: %w", sessionID, err)
+	}
+	if voicesErased {
+		// The erase 7 days after the meeting took the session's per-voice
+		// data, and a summary that started before it can land after.
+		speakerNames = "{}"
 	}
 	bumpVersion := summaryVersionChanges(&current, title, summary, status, preset, speakerNames, model)
 	args := append([]any{

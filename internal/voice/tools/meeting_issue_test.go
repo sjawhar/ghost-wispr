@@ -118,6 +118,27 @@ func TestMeetingIssueOfASessionInNoMeetingIsRefused(t *testing.T) {
 	}
 }
 
+// TestMeetingIssueWaitsForTheWakesMeeting fails if meeting_issue, called
+// before the wake's background open has put its recording in a meeting, is
+// refused rather than naming the issue in the meeting that open makes.
+func TestMeetingIssueWaitsForTheWakesMeeting(t *testing.T) {
+	store := recordWithSessions(t)
+	if err := store.CreateSession(inMeeting, meetingStart.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	set := New(&Config{Store: store, ProjectKeys: currentProjects})
+	got := make(chan Result, 1)
+	go func() { got <- callMeetingIssue(set, inMeeting, "LINUX-2718") }()
+	time.Sleep(300 * time.Millisecond)
+	meeting := openMeeting(t, store)
+	if result := <-got; result.Status != StatusOK {
+		t.Fatalf("meeting_issue called %s before the wake's meeting opened: %+v, want ok", 300*time.Millisecond, result)
+	}
+	if issues := meetingIssues(t, store, meeting); len(issues) != 1 || issues[0].Key != "LINUX-2718" {
+		t.Fatalf("the meeting names %+v, want LINUX-2718", issues)
+	}
+}
+
 // TestMeetingIssueRefusesWhatIsNotOneIssueKey fails if meeting_issue records
 // anything but one issue key of a current Dispatch project.
 func TestMeetingIssueRefusesWhatIsNotOneIssueKey(t *testing.T) {

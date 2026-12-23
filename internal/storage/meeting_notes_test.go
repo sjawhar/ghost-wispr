@@ -450,6 +450,40 @@ func TestEachNotesVersionIsRecordedForItsAnnouncement(t *testing.T) {
 	}
 }
 
+// TestAPublishedAnnouncementStaysPublished fails if a failed answer that
+// reaches the store after the hub took a version (two publishers sending
+// the same version at once) records that version, or the meeting's current
+// status, as failed: the next sweep would send it again and the API would
+// report it undelivered. A version recorded failed can still be published.
+func TestAPublishedAnnouncementStaysPublished(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	m := endedMeetingWith(t, store, "s1", "We met.")
+	generation, err := store.StartMeetingNotes(ctx, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StoreMeetingNotesMadeBy(ctx, m.ID, generation, "", "model-a", &Notes{BottomLine: []string{"x"}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []string{EnvoyPublishFailed, EnvoyPublishPublished, EnvoyPublishFailed} {
+		if err := store.SetMeetingAnnouncementStatus(ctx, m.ID, 1, status); err != nil {
+			t.Fatalf("record %s: %v", status, err)
+		}
+	}
+	var status string
+	if err := store.DB().QueryRow(`SELECT status FROM meeting_announcements WHERE meeting_id = ? AND notes_version = 1`, m.ID).Scan(&status); err != nil || status != EnvoyPublishPublished {
+		t.Fatalf("version 1's record after a late failure = %q, %v; want %q", status, err, EnvoyPublishPublished)
+	}
+	if got := readMeeting(t, store, m.ID).EnvoyPublishStatus; got != EnvoyPublishPublished {
+		t.Fatalf("the meeting's envoy_publish_status after a late failure = %q, want %q", got, EnvoyPublishPublished)
+	}
+	if pending, err := store.PendingAnnouncementsOfMeeting(ctx, m.ID); err != nil || len(pending) != 0 {
+		t.Fatalf("pending announcements after a late failure = %+v, %v; want none", pending, err)
+	}
+}
+
 // TestStoredNotesSetAnUnsettledItemsOwnerAndDate fails if a notes version
 // that gives an action item no owner or no date leaves the owner or date
 // that an earlier version or a live record gave it while the item is

@@ -78,8 +78,12 @@ func (s *Summarizer) MeetingNotes(ctx context.Context, text *storage.MeetingText
 			logger.Warn("the model's notes are not in the notes' shape; asking again", "problems", err.Error())
 			// Check names fields, never the notes' words, so the correction
 			// carries none of the meeting; told nothing, a model tends to
-			// repeat the same too-close paraphrase.
-			messages = append(slices.Clip(prompt), llm.Message{Role: "user", Content: "Your last answer was not in the notes' shape: " + err.Error() + ". Answer again in the shape: restate each sentence named there in your own words, and quote nobody."})
+			// repeat the same too-close paraphrase. The client keeps no
+			// conversation, so the answer the correction names goes back
+			// as the model's own turn, in this request only.
+			messages = append(slices.Clip(prompt),
+				llm.Message{Role: "assistant", Content: string(raw)},
+				llm.Message{Role: "user", Content: "Your last answer was not in the notes' shape: " + err.Error() + ". Answer again in the shape: restate each sentence named there in your own words, and quote nobody."})
 			return fmt.Errorf("%w: %w", errNotesOutOfShape, err)
 		}
 		result = MeetingNotesResult{Title: strings.TrimSpace(answer.Title), Notes: notes}

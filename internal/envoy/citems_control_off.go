@@ -2,6 +2,10 @@
 
 package envoy
 
-// dropEmptiedMeetingAnnouncements is false outside the citemscontrol build
+import "github.com/sjawhar/ghost-wispr/internal/storage"
+
+// controlDropsAnnouncement is false outside the citemscontrol build
 // (citems_control.go): every meeting notes version is announced.
-const dropEmptiedMeetingAnnouncements = false
+func controlDropsAnnouncement(*storage.MeetingAnnouncement) bool {
+	return false
+}

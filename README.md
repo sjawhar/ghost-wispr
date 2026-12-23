@@ -1257,16 +1257,20 @@ deletion. `GET /api/openapi.json` describes the publish under `webhooks`.
 A meeting's notes are announced as `summary_ready` too, once for each notes version: a version that a
 deletion, a merge, a later refinement or a member session's delete makes by emptying the notes is
 announced like any other. Each version is recorded for its announcement when it is made, so a
-version made while the hub refuses is not lost to the next one, and a meeting's versions are sent
-in order. Its payload holds `meeting_id`, `meeting_url` (`public_url` + `/api/meetings/{id}`, when
-`public_url` is set), `issues` (the Dispatch keys that version names, joined by commas; the
-meeting's issues for an emptied version), `event_id` (the calendar event; absent for an office
-meeting), `version` (the notes version), `summary_model` (the model that made that version; absent
-for an emptied one), `started_at`, `ended_at` and `duration` of the meeting, and in `session_id`
-the meeting's first session and in `session_url` its link, so those fields stay set; it holds no
-title and no words of the notes. A session that belongs to a meeting no longer announces its own
-`summary_ready`, so a subscriber tells a meeting's notes by a `meeting_id`. To read the notes,
-fetch `meeting_url`.
+version made while the hub refuses is not lost to the next one. Ghost Wispr sends a meeting's
+version only once the hub has taken each earlier version, so the hub takes a meeting's versions in
+order; the meeting runner and the sweep can send one version at the same time, and its one
+`idempotency_key` keeps Envoy from storing it twice. The payload holds `meeting_id`, `meeting_url`
+(`public_url` + `/api/meetings/{id}`, when `public_url` is set), `issues` (the Dispatch keys that
+version names, joined by commas; the meeting's issues for an emptied version), `event_id` (the
+calendar event; absent for an office meeting), `version` (the notes version), `summary_preset`
+(`meeting_notes`, for each version), `summary_model` (the model that made that version; absent for
+an emptied one), `started_at`, `ended_at` and `duration` of the meeting, and in `session_id` the
+meeting's first session and in `session_url` its link (when `public_url` is set), so those fields
+stay set. Once no session of the meeting is left, `session_id` holds the meeting's id and the
+payload has no `session_url`. It holds no title and no words of the notes. A session that belongs
+to a meeting no longer announces its own `summary_ready`, so a subscriber tells a meeting's notes
+by a `meeting_id`. To read the notes, fetch `meeting_url`.
 
 Every send of one event carries the same `idempotency_key`, the name-based UUID of
 `<session>.<event>` (and `.<version>` for `summary_ready`; `meeting:<meeting>.summary_ready.<version>`

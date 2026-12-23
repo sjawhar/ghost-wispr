@@ -12,6 +12,7 @@ import (
 
 	"google.golang.org/api/drive/v3"
 
+	"github.com/sjawhar/ghost-wispr/internal/meetingnotes"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
@@ -97,16 +98,21 @@ func syncMeetings(t *testing.T, o *Orchestrator) {
 // meeting's notes: an upload makes a file of a new id, and a delete removes
 // the file, as Drive's Files.Delete removes a file with its revisions.
 // failDeletes makes each delete fail, as a sync cut off between its upload
-// and its deletes does.
+// and its deletes does; failVerifies each verify, as a sync cut off between
+// its upload and its verify does.
 type notesDrive struct {
 	*fakeDrive
-	failDeletes bool
-	deleted     []string
+	failDeletes  bool
+	failVerifies bool
+	deleted      []string
 }
 
 func newNotesDrive() *notesDrive { return &notesDrive{fakeDrive: newFakeDrive()} }
 
-var errDeleteCut = errors.New("delete cut off")
+var (
+	errDeleteCut = errors.New("delete cut off")
+	errVerifyCut = errors.New("verify cut off")
+)
 
 // CheckFolder returns nil for a folder the fake holds.
 func (d *notesDrive) CheckFolder(ctx context.Context, folderID string) error {
@@ -146,6 +152,9 @@ func (d *notesDrive) UploadFile(_ context.Context, folderID string, file *SyncFi
 func (d *notesDrive) VerifyFile(_ context.Context, fileID string, expected *SyncFile) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.failVerifies {
+		return fmt.Errorf("verify %s: %w", fileID, errVerifyCut)
+	}
 	for _, files := range d.folders {
 		for i := range files {
 			if files[i].ID != fileID {
@@ -389,6 +398,128 @@ func TestAMeetingNotesSyncCutOffBetweenUploadAndDeleteIsFinishedNext(t *testing.
 	}
 }
 
+// TestAMeetingNotesUploadCutOffBeforeItsVerifyIsResumedFromItsRecord fails if
+// a sync cut off after it uploaded a new version and before it verified the
+// upload has not recorded that upload as the version's notes.md, or if the
+// next sync does not keep that recorded upload, with no upload more, and
+// delete the earlier file.
+func TestAMeetingNotesUploadCutOffBeforeItsVerifyIsResumedFromItsRecord(t *testing.T) {
+	store := openStore(t)
+	id := notedMeeting(t, store, "Release planning", "The release moves to Friday.")
+	drive := newNotesDrive()
+	o := NewOrchestrator(drive, store)
+	syncMeetings(t, o)
+	folder := readMeeting(t, store, id).GDriveFolderID
+	before, _ := document(t, drive.fakeDrive, folder, "notes.md")
+	newNotesVersion(t, store, id, "Release planning", "The release moves to Monday.")
+
+	drive.failVerifies = true
+	if err := o.SyncMeetings(context.Background()); !errors.Is(err, errVerifyCut) {
+		t.Fatalf("SyncMeetings with every verify failing: %v, want the verify's error", err)
+	}
+	copies := drive.notesCopies(folder)
+	if len(copies) != 2 || !slices.Contains(copies, before) {
+		t.Fatalf("control: notes.md files after the cut-off sync %v, want %s and the upload", copies, before)
+	}
+	uploaded := copies[0]
+	if uploaded == before {
+		uploaded = copies[1]
+	}
+	if m := readMeeting(t, store, id); m.SyncState != storage.SyncStateFailed || m.GDriveNotesFileID != uploaded || m.GDriveNotesVersion != 2 {
+		t.Fatalf("after the cut-off sync: %q, the recorded notes.md %q of version %d; want failed, with upload %s recorded for version 2",
+			m.SyncState, m.GDriveNotesFileID, m.GDriveNotesVersion, uploaded)
+	}
+	uploads := drive.uploaded
+
+	drive.failVerifies = false
+	syncMeetings(t, o)
+
+	after, content := document(t, drive.fakeDrive, folder, "notes.md")
+	if after != uploaded || drive.uploaded != uploads || !drive.gone(before) {
+		t.Errorf("after the next sync notes.md is %s, with %d more uploads, and %s gone: %v; want the recorded upload %s kept, none more, and %s deleted",
+			after, drive.uploaded-uploads, before, drive.gone(before), uploaded, before)
+	}
+	if !strings.Contains(content, "Monday") || strings.Contains(content, "Friday") {
+		t.Errorf("notes.md after the next sync:\n%s\nwant version 2 alone", content)
+	}
+}
+
+// TestARecordedMeetingNotesUploadGoneFromTheFolderIsUploadedAgain fails if a
+// version whose recorded upload left the meeting's folder before the sync
+// verified it is not uploaded again, synced and the earlier file deleted:
+// keeping the record would fail the verify at every sync.
+func TestARecordedMeetingNotesUploadGoneFromTheFolderIsUploadedAgain(t *testing.T) {
+	store := openStore(t)
+	id := notedMeeting(t, store, "Release planning", "The release moves to Friday.")
+	drive := newNotesDrive()
+	o := NewOrchestrator(drive, store)
+	syncMeetings(t, o)
+	folder := readMeeting(t, store, id).GDriveFolderID
+	before, _ := document(t, drive.fakeDrive, folder, "notes.md")
+	newNotesVersion(t, store, id, "Release planning", "The release moves to Monday.")
+	drive.failVerifies = true
+	if err := o.SyncMeetings(context.Background()); !errors.Is(err, errVerifyCut) {
+		t.Fatalf("SyncMeetings with every verify failing: %v, want the verify's error", err)
+	}
+	recorded := readMeeting(t, store, id).GDriveNotesFileID
+	if recorded == "" || recorded == before {
+		t.Fatalf("control: the recorded upload is %q, want the cut-off sync's upload", recorded)
+	}
+	drive.failVerifies = false
+	if err := drive.DeleteFile(context.Background(), recorded); err != nil {
+		t.Fatal(err)
+	}
+	uploads := drive.uploaded
+
+	syncMeetings(t, o)
+
+	m := readMeeting(t, store, id)
+	after, content := document(t, drive.fakeDrive, folder, "notes.md")
+	if m.SyncState != storage.SyncStateSynced || drive.uploaded != uploads+1 || after == recorded || after == before || !drive.gone(before) {
+		t.Errorf("after the next sync: %q, %d more uploads, notes.md %s, and %s gone: %v; want synced, one more upload, a new file, and %s deleted",
+			m.SyncState, drive.uploaded-uploads, after, before, drive.gone(before), before)
+	}
+	if m.GDriveNotesFileID != after || !strings.Contains(content, "Monday") {
+		t.Errorf("after the next sync the recorded notes.md is %q and notes.md %s holds:\n%s\nwant %s recorded, holding version 2", m.GDriveNotesFileID, after, content, after)
+	}
+}
+
+// TestEachMeetingNotesVersionIsANewFileEvenWithTheSameContent fails if a
+// version whose notes read as the version before them keeps the file
+// uploaded for that earlier version, rather than a new file of its own, or
+// leaves that earlier file on Drive.
+func TestEachMeetingNotesVersionIsANewFileEvenWithTheSameContent(t *testing.T) {
+	store := openStore(t)
+	id := notedMeeting(t, store, "Release planning", "The release moves to Friday.")
+	drive := newNotesDrive()
+	o := NewOrchestrator(drive, store)
+	syncMeetings(t, o)
+	folder := readMeeting(t, store, id).GDriveFolderID
+	newNotesVersion(t, store, id, "Release planning", "The release moves to Monday.")
+	syncMeetings(t, o)
+	second, secondContent := document(t, drive.fakeDrive, folder, "notes.md")
+
+	if version := newNotesVersion(t, store, id, "Release planning", "The release moves to Monday."); version != 3 {
+		t.Fatalf("control: the third notes version is %d, want 3", version)
+	}
+	m := readMeeting(t, store, id)
+	notes, err := storage.ParseNotes(m.NotesJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if third := meetingnotes.Markdown(&m, notes); third != secondContent {
+		t.Fatalf("control: version 3 reads\n%s\nwant it to read as version 2:\n%s", third, secondContent)
+	}
+	syncMeetings(t, o)
+
+	if m := readMeeting(t, store, id); m.SyncState != storage.SyncStateSynced {
+		t.Errorf("after version 3's sync: %q, want synced", m.SyncState)
+	}
+	if third, _ := document(t, drive.fakeDrive, folder, "notes.md"); third == second || !drive.gone(second) {
+		t.Errorf("notes.md is file %s after version 3, and version 2's file %s gone: %v; want a new file, and %s deleted", third, second, drive.gone(second), second)
+	}
+}
+
 // TestAFailedMeetingNotesUploadLeavesTheEarlierNotes fails if a new version
 // whose upload fails deletes the earlier notes.md, leaving the folder with no
 // notes, or if the next sync does not replace it with the new version.
@@ -628,4 +759,109 @@ func TestADeletionsMeetingVersionLeavesNoRevisionOfTheEarlierNotes(t *testing.T)
 	if content := string(notes[0].Content); notes[0].RevisionCount != 1 || strings.Contains(content, "Friday") || !strings.Contains(content, "a deletion emptied them") {
 		t.Errorf("notes.md after the emptied version has %d revisions and holds:\n%s\nwant one revision, saying the notes were emptied, with none of their words", notes[0].RevisionCount, content)
 	}
+}
+
+// TestAMeetingNotesFileUpdatedInPlaceIsNeverKeptAsTheReplacement fails,
+// through the real Syncer, if a sync keeps as a version's notes.md a file it
+// did not upload for that version: here the one the earlier code updated in
+// place, which holds the version's content while its revisions keep the
+// version before it. The sync must upload a new file of one revision and
+// delete that one with Files.Delete.
+func TestAMeetingNotesFileUpdatedInPlaceIsNeverKeptAsTheReplacement(t *testing.T) {
+	store := openStore(t)
+	id := notedMeeting(t, store, "Release planning", "The release moves to Friday.")
+	wire, syncer := newWireDrive(t)
+	wire.allowDeletes = true
+	o := NewOrchestrator(syncer, store)
+	syncMeetings(t, o)
+	folder := readMeeting(t, store, id).GDriveFolderID
+	newNotesVersion(t, store, id, "Release planning", "The release moves to Monday.")
+	m := readMeeting(t, store, id)
+	notes, err := storage.ParseNotes(m.NotesJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The earlier code's sync of version 2: notes.md updated in place.
+	if err := syncer.UploadInto(context.Background(), folder, []SyncFile{{
+		Name: meetingNotesFile, MimeType: "application/vnd.google-apps.document", Content: []byte(meetingnotes.Markdown(&m, notes)), ContentType: "text/plain",
+	}}); err != nil {
+		t.Fatalf("update notes.md in place: %v", err)
+	}
+	inPlace := wire.in(folder)["notes.md"]
+	if len(inPlace) != 1 || inPlace[0].RevisionCount != 2 || !strings.Contains(string(inPlace[0].Content), "Monday") {
+		t.Fatalf("control: notes.md updated in place = %s, want one file of two revisions holding version 2", describeFiles(inPlace))
+	}
+	inPlaceID := inPlace[0].ID
+
+	syncMeetings(t, o)
+
+	if m := readMeeting(t, store, id); m.SyncState != storage.SyncStateSynced || m.GDriveFolderID != folder {
+		t.Errorf("after version 2's sync: %q in folder %q, want synced in %s", m.SyncState, m.GDriveFolderID, folder)
+	}
+	wire.mu.Lock()
+	stillThere, deleted := wire.find(inPlaceID) != nil, slices.Contains(wire.deletedIDs, inPlaceID)
+	wire.mu.Unlock()
+	if stillThere || !deleted {
+		t.Errorf("file %s, updated in place: on Drive %v, deleted with Files.Delete %v; want deleted", inPlaceID, stillThere, deleted)
+	}
+	after := wire.in(folder)["notes.md"]
+	if len(after) != 1 || after[0].RevisionCount != 1 || !strings.Contains(string(after[0].Content), "Monday") {
+		t.Errorf("notes.md after version 2's sync = %s, want one new file of one revision holding version 2", describeFiles(after))
+	}
+}
+
+// TestAPersonsNotesFileInTheMeetingsFolderIsKept fails, through the real
+// Syncer, if a new version's sync deletes a notes.md a person put in the
+// meeting's folder (it carries none of the app's properties), or does not
+// replace the app's own notes.md beside it.
+func TestAPersonsNotesFileInTheMeetingsFolderIsKept(t *testing.T) {
+	store := openStore(t)
+	id := notedMeeting(t, store, "Release planning", "The release moves to Friday.")
+	wire, syncer := newWireDrive(t)
+	wire.allowDeletes = true
+	o := NewOrchestrator(syncer, store)
+	syncMeetings(t, o)
+	folder := readMeeting(t, store, id).GDriveFolderID
+	appNotes := wire.in(folder)["notes.md"]
+	if len(appNotes) != 1 {
+		t.Fatalf("control: the app's notes.md = %s, want one file", describeFiles(appNotes))
+	}
+	earlierID := appNotes[0].ID
+	personsID := wire.add(folder, "notes.md", "application/vnd.google-apps.document", []byte("What we took away from the release meeting."), nil)
+
+	newNotesVersion(t, store, id, "Release planning", "The release moves to Monday.")
+	syncMeetings(t, o)
+
+	if m := readMeeting(t, store, id); m.SyncState != storage.SyncStateSynced {
+		t.Errorf("after version 2's sync: %q, want synced", m.SyncState)
+	}
+	wire.mu.Lock()
+	persons, personsDeleted := wire.find(personsID), slices.Contains(wire.deletedIDs, personsID)
+	earlierThere := wire.find(earlierID) != nil
+	wire.mu.Unlock()
+	if persons == nil || personsDeleted || string(persons.Content) != "What we took away from the release meeting." {
+		t.Errorf("the person's notes.md %s after version 2's sync: %+v, deleted %v; want it kept as it was", personsID, persons, personsDeleted)
+	}
+	if earlierThere {
+		t.Errorf("the app's notes.md of version 1, %s, is still on Drive", earlierID)
+	}
+	var apps []*wireFile
+	for _, f := range wire.in(folder)["notes.md"] {
+		if f.ID != personsID {
+			apps = append(apps, f)
+		}
+	}
+	if len(apps) != 1 || !strings.Contains(string(apps[0].Content), "Monday") || strings.Contains(string(apps[0].Content), "Friday") {
+		t.Errorf("the app's notes.md after version 2's sync = %s, want one file holding version 2 alone", describeFiles(apps))
+	}
+}
+
+// describeFiles is files as a failure reads them: each id, revision count
+// and content.
+func describeFiles(files []*wireFile) string {
+	described := make([]string, 0, len(files))
+	for _, f := range files {
+		described = append(described, fmt.Sprintf("%s (%d revisions) %q", f.ID, f.RevisionCount, f.Content))
+	}
+	return "[" + strings.Join(described, ", ") + "]"
 }
