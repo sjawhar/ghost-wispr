@@ -218,7 +218,8 @@ func TestATestSessionsRecordingStartsAsATestRecording(t *testing.T) {
 // closes and opens again with no resume) ends the span, so that the room's
 // words after it go to an ordinary session that leaves the unit; or if a
 // span, or an arm no opening took, reaches the capture an ordinary resume
-// opens, so that a person's meeting would be a test session.
+// opens, so that a person's meeting would be a test session; or if TestSpan,
+// which keeps a wake in the span from opening a meeting, says otherwise.
 func TestATestSpanStartsOnlyWhilePausedAndEndsOnlyAtAnOrdinaryResume(t *testing.T) {
 	rig := newTestSessionRig(t)
 	if err := rig.manager.ArmTestSessions(); !errors.Is(err, ErrCaptureNotPaused) {
@@ -229,8 +230,8 @@ func TestATestSpanStartsOnlyWhilePausedAndEndsOnlyAtAnOrdinaryResume(t *testing.
 	}
 
 	testResume(t, rig.manager)
-	if id, test := rig.record(t); !test {
-		t.Fatalf("session %s of the test span is an ordinary session", id)
+	if id, test := rig.record(t); !test || !rig.manager.TestSpan() {
+		t.Fatalf("session %s of the test span is an ordinary session, or TestSpan says no span", id)
 	}
 	// A hold for the light or the call's link: the gate closes and opens
 	// again with the switch on, and no resume.
@@ -241,8 +242,8 @@ func TestATestSpanStartsOnlyWhilePausedAndEndsOnlyAtAnOrdinaryResume(t *testing.
 	}
 
 	ordinaryResume(rig.manager)
-	if id, test := rig.record(t); test {
-		t.Fatalf("session %s after an ordinary resume is a test session", id)
+	if id, test := rig.record(t); test || rig.manager.TestSpan() {
+		t.Fatalf("session %s after an ordinary resume is a test session, or TestSpan still says a span", id)
 	}
 
 	// A test resume whose opening never came (the light refused it), then a

@@ -19,10 +19,21 @@ import (
 // as: the notes as Markdown writes them, then the attribution every text
 // Ghost Wispr writes to Dispatch ends with, naming requester ("" when no
 // name was heard) and the meeting's date. It is the one renderer of that
-// document: the whole-meeting run writes each version with it, and so does
-// a request for an earlier meeting's notes.
+// document, and the meeting runner (session.MeetingRunner) its one writer.
 func Document(m *storage.Meeting, n *storage.Notes, requester string) string {
 	return strings.TrimRight(Markdown(m, n), "\n") + "\n\n" + dispatch.Attribution(requester, m.StartAt) + "\n"
+}
+
+// Withdrawal is the last version of the notes document on an issue whose
+// notes someone withdrew (storage.RemoveNoteTarget), naming by ("" when no
+// name was heard) and the meeting's date. Dispatch keeps every version of a
+// document and lets the unit delete none, so this version is how the issue
+// stops showing the notes.
+func Withdrawal(m *storage.Meeting, by string) string {
+	if by == "" {
+		by = "a person in the meeting"
+	}
+	return "These notes were withdrawn at the request of " + by + ", in the meeting of " + m.StartAt.UTC().Format("2006-01-02") + ".\n"
 }
 
 // quoteRun is how many words in a row a notes text may share with the

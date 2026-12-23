@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -124,6 +125,10 @@ type Orchestrator struct {
 	// audioDir is the audio directory a recording is uploaded from when it
 	// is not where its entry points (recording.Resolve).
 	audioDir string
+	// meetings serializes SyncMeetings: the Drive sweep and the meeting
+	// runner both call it, and two syncs of a meeting's first version would
+	// each make it a folder.
+	meetings sync.Mutex
 }
 
 // SetAudioDir sets the audio directory a sync reads a recording from when it

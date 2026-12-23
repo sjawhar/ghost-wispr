@@ -161,6 +161,16 @@ curl -s "$GHOST_WISPR_HOST/api/events" | jq
 curl -s "$GHOST_WISPR_HOST/api/events?cursor=42&types=session_ended,summary_ready" | jq
 ```
 
+### A meeting's notes
+
+```bash
+# The meetings of a day (UTC), each with its sessions and the issues it named
+curl -s "$GHOST_WISPR_HOST/api/meetings?date=2026-03-01" | jq
+
+# One meeting's notes: decisions with their status, action items, open questions
+curl -s "$GHOST_WISPR_HOST/api/meetings/{id}" | jq '{notes, items}'
+```
+
 ### Manage recordings
 
 ```bash
@@ -262,5 +272,6 @@ curl -s "$GHOST_WISPR_HOST/api/sessions/{id}" | jq '{title: .session.title, refi
 - Speaker filter accepts names (`Ben`, case-insensitive) or indices (`0`, `1`)
 - Semantic search returns HTTP 501 if no embedding provider configured — fall back to keyword search
 - Event polling uses cursor-based pagination: pass `next_cursor` from previous response
-- Ghost Wispr publishes `session_started`, `session_ended` and `summary_ready` events to the Envoy hub when `envoy_hub_url` is configured. Envoy stores them under `notifications.ghostwispr.<session>.{session.started,session.ended,summary.ready}`. No event carries a title, summary or transcript text: read the current text from the session itself (`GET /api/sessions/{id}`, the payload's `session_url`), since a segment deletion can change it after the event was sent.
+- Ghost Wispr publishes `session_started`, `session_ended` and `summary_ready` events to the Envoy hub when `envoy_hub_url` is configured. Envoy stores them under `notifications.ghostwispr.<session>.{session.started,session.ended,summary.ready}`. No event carries a title, summary, notes or transcript text: read the current text from the session itself (`GET /api/sessions/{id}`, the payload's `session_url`), since a segment deletion can change it after the event was sent.
+- A meeting's notes are announced as a `summary_ready` whose payload has a `meeting_id`, once for each notes version, the version a deletion emptied included. Its `meeting_url` is the meeting's route (`GET /api/meetings/{id}`), `issues` the Dispatch keys the notes name, joined by commas, and `event_id` the calendar event, absent for an office meeting; `session_id` is the meeting's first session. A session inside a meeting announces no `summary_ready` of its own.
 - Auth is disabled by default. If `GHOST_WISPR_AUTH_TOKEN` is set on the server, add `-u "ghost-wispr:$GHOST_WISPR_AUTH_TOKEN"` to requests.

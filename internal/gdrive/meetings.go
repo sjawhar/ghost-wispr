@@ -34,6 +34,8 @@ const meetingNotesFile = "notes.md"
 // took out; a version replaced while it uploaded is recorded as nothing,
 // and the next call uploads the newer one.
 func (o *Orchestrator) SyncMeetings(ctx context.Context) error {
+	o.meetings.Lock()
+	defer o.meetings.Unlock()
 	meetings, err := o.store.MeetingsOwingSync(ctx)
 	if err != nil {
 		return err

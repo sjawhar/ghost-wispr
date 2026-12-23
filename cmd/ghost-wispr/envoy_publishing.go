@@ -148,6 +148,14 @@ func (e *envoyPublishing) publishSummaryReady(sessionID string) {
 	})
 }
 
+// announceMeeting announces meeting id's current notes version if Envoy has
+// not had it (envoy.Publisher.PublishMeetingNotes), and returns nil while
+// Envoy is off. The meeting runner calls it inside its pass, which the stop
+// waits for.
+func (e *envoyPublishing) announceMeeting(ctx context.Context, id string) error {
+	return e.current.Load().PublishMeetingNotes(ctx, id)
+}
+
 // publishRecoveredEnds sends session_ended, in the background, for sessions a
 // restart found still active and ended, as work the stop cuts off and waits
 // for. An event the stop cuts off stays pending for the next sweep.

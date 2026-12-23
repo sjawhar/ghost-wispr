@@ -3,6 +3,7 @@ package gdrive
 import (
 	"context"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -261,6 +262,41 @@ func TestAFailedUploadIsRetriedIntoTheSameFolder(t *testing.T) {
 	}
 	if _, content := document(t, drive, m.GDriveFolderID, "notes.md"); !strings.Contains(content, "Friday") {
 		t.Errorf("notes.md after the retry:\n%s\nwant version 1", content)
+	}
+}
+
+// TestTwoSyncsOfANewMeetingMakeOneFolder fails if a sync that starts while
+// another uploads a meeting's first version makes the meeting a second
+// folder, which keeps a copy of the notes no later version replaces: the
+// Drive sweep and the meeting runner both sync meetings.
+func TestTwoSyncsOfANewMeetingMakeOneFolder(t *testing.T) {
+	store := openStore(t)
+	id := notedMeeting(t, store, "Release planning", "The release moves to Friday.")
+	drive := newFakeDrive()
+	o := NewOrchestrator(drive, store)
+	var uploads atomic.Int32
+	secondUploading := make(chan struct{})
+	second := make(chan error, 1)
+	drive.onUpload = func() {
+		switch uploads.Add(1) {
+		case 1:
+			go func() { second <- o.SyncMeetings(context.Background()) }()
+			select {
+			case <-secondUploading:
+			case <-time.After(300 * time.Millisecond):
+			}
+		case 2:
+			close(secondUploading)
+		}
+	}
+
+	syncMeetings(t, o)
+	if err := <-second; err != nil {
+		t.Fatalf("the second SyncMeetings: %v", err)
+	}
+
+	if m := readMeeting(t, store, id); len(drive.folders) != 1 || m.SyncState != storage.SyncStateSynced {
+		t.Fatalf("after two syncs at once Drive holds %d folders and the meeting is %q; want one folder, synced", len(drive.folders), m.SyncState)
 	}
 }
 

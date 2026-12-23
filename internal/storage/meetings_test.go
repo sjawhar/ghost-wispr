@@ -506,3 +506,69 @@ func TestRemoveNoteTarget(t *testing.T) {
 		t.Fatalf("withdrawing an issue never asked for = %v, want sql.ErrNoRows", err)
 	}
 }
+
+// TestNoteTargetAskedAgainAfterItsWithdrawal fails if an issue whose notes
+// were withdrawn and then asked for again stays withdrawn, or does not take
+// the new request; if one whose withdrawal was written is not owed the
+// current notes again at once, which would leave the issue saying they were
+// withdrawn; or if one whose withdrawal was not written yet is owed a
+// version it already holds.
+func TestNoteTargetAskedAgainAfterItsWithdrawal(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	m := endedMeetingWith(t, store, "s1", "We met.")
+	generation, err := store.StartMeetingNotes(ctx, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, err := store.StoreMeetingNotes(ctx, m.ID, generation, "", &Notes{BottomLine: []string{"x"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	slug := "meeting-" + meetingClock.Format("2006-01-02")
+	for _, key := range []string{"OPS-12", "OPS-13"} {
+		if err := store.AddNoteTarget(ctx, m.ID, key, "Ada", meetingClock); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.MarkNoteWritten(ctx, m.ID, key, slug, version); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.RemoveNoteTarget(ctx, m.ID, key, "Ben", meetingClock.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.MarkNoteWithdrawalWritten(ctx, m.ID, "OPS-12", slug); err != nil {
+		t.Fatal(err)
+	}
+	again := meetingClock.Add(time.Hour)
+	for _, key := range []string{"OPS-12", "OPS-13"} {
+		if err := store.AddNoteTarget(ctx, m.ID, key, "Cleo", again); err != nil {
+			t.Fatal(err)
+		}
+	}
+	targets, err := store.NoteTargets(ctx, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []NoteTarget{
+		{MeetingID: m.ID, Key: "OPS-12", ArtifactSlug: slug, Requester: "Cleo", RequestedAt: again},
+		{MeetingID: m.ID, Key: "OPS-13", ArtifactSlug: slug, Requester: "Cleo", RequestedAt: again, WrittenVersion: version},
+	}
+	if !slices.EqualFunc(targets, want, func(a, b NoteTarget) bool {
+		return a.Key == b.Key && a.ArtifactSlug == b.ArtifactSlug && a.Requester == b.Requester && a.RequestedAt.Equal(b.RequestedAt) &&
+			a.WrittenVersion == b.WrittenVersion && a.WithdrawnAt == nil && a.WithdrawnBy == "" && !a.WithdrawalWritten
+	}) {
+		t.Fatalf("targets asked for again = %+v, want %+v, neither withdrawn", targets, want)
+	}
+	owing, err := store.MeetingsOwingNoteTargets(ctx)
+	if err != nil || len(owing) != 1 || owing[0].ID != m.ID {
+		t.Fatalf("MeetingsOwingNoteTargets = %+v, %v; want %s, for OPS-12's notes", owing, err, m.ID)
+	}
+	if err := store.AddNoteTarget(ctx, m.ID, "OPS-13", "Dev", again.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if targets, err := store.NoteTargets(ctx, m.ID); err != nil || targets[1].Requester != "Cleo" {
+		t.Fatalf("an issue asked for while it stays = %+v, %v; want it to keep Cleo's request", targets, err)
+	}
+}

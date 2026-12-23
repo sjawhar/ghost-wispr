@@ -682,10 +682,15 @@ func (s *SQLiteStore) RecordMeetingFolder(ctx context.Context, id, folderID stri
 	return nil
 }
 
-// MeetingsOwingNoteTargets lists the meetings whose current notes are not
-// yet written to an issue someone asked to hold them, by start. Notes a
-// deletion emptied are written to no issue: the next version is.
+// MeetingsOwingNoteTargets lists the meetings that owe an issue someone
+// asked to hold their notes a document version, by start: their current
+// notes, not yet written there, or, for an issue whose notes were withdrawn
+// after a version was written, the last version saying so. Notes a
+// deletion emptied are written to no issue: the next version is. A
+// withdrawn issue gets no further notes.
 func (s *SQLiteStore) MeetingsOwingNoteTargets(ctx context.Context) ([]Meeting, error) {
-	return s.meetingsWhere(ctx, "owing their notes to an issue", `notes_json != '' AND EXISTS (
-		SELECT 1 FROM meeting_note_targets WHERE meeting_note_targets.meeting_id = meetings.id AND written_version < meetings.notes_version)`)
+	return s.meetingsWhere(ctx, "owing their notes to an issue", `EXISTS (
+		SELECT 1 FROM meeting_note_targets AS t WHERE t.meeting_id = meetings.id AND (
+			(t.withdrawn_at = '' AND meetings.notes_json != '' AND t.written_version < meetings.notes_version)
+			OR (t.withdrawn_at != '' AND t.written_version > 0 AND t.withdrawal_written = 0)))`)
 }

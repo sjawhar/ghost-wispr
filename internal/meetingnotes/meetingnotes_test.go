@@ -122,3 +122,20 @@ func TestDocument(t *testing.T) {
 		t.Fatalf("Document with no requester:\n%s", anonymous)
 	}
 }
+
+// TestWithdrawal fails if the last version of a withdrawn notes document
+// holds anything of the notes, or does not name who withdrew them and the
+// meeting's date, or names nobody when no name was heard.
+func TestWithdrawal(t *testing.T) {
+	m := &storage.Meeting{Title: "billing planning", StartAt: time.Date(2026, 11, 19, 23, 10, 0, 0, time.UTC)}
+	got := Withdrawal(m, "Ben")
+	if got != "These notes were withdrawn at the request of Ben, in the meeting of 2026-11-19.\n" {
+		t.Fatalf("Withdrawal = %q", got)
+	}
+	if strings.Contains(got, m.Title) {
+		t.Fatalf("Withdrawal names the meeting's title: %q", got)
+	}
+	if anonymous := Withdrawal(m, ""); !strings.Contains(anonymous, "at the request of a person in the meeting,") {
+		t.Fatalf("Withdrawal with no name = %q", anonymous)
+	}
+}

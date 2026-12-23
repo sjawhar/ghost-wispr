@@ -379,6 +379,106 @@ func TestRecordMeetingFolder(t *testing.T) {
 	}
 }
 
+// TestMeetingsOwingNoteTargets fails if a meeting with a notes version an
+// asked-for issue lacks is not listed, is still listed once that version is
+// written there, or is listed for a version a deletion emptied; or if an
+// issue whose notes were withdrawn is owed further notes, or is not owed the
+// one version saying so after it had notes, until that is written.
+func TestMeetingsOwingNoteTargets(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	owing := func() []string {
+		t.Helper()
+		meetings, err := store.MeetingsOwingNoteTargets(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids := []string{}
+		for i := range meetings {
+			ids = append(ids, meetings[i].ID)
+		}
+		return ids
+	}
+	storeNotes := func(id string) int {
+		t.Helper()
+		generation, err := store.StartMeetingNotes(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		version, err := store.StoreMeetingNotes(ctx, id, generation, "", &Notes{BottomLine: []string{"x"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return version
+	}
+	m := endedMeetingWith(t, store, "s1", "We met.")
+	slug := "meeting-" + meetingClock.Format("2006-01-02")
+	if err := store.AddNoteTarget(ctx, m.ID, "OPS-12", "Ada", meetingClock); err != nil {
+		t.Fatal(err)
+	}
+	if got := owing(); len(got) != 0 {
+		t.Fatalf("owing before any notes = %v, want none", got)
+	}
+	version := storeNotes(m.ID)
+	if got := owing(); !slices.Equal(got, []string{m.ID}) {
+		t.Fatalf("owing after version %d = %v, want %s", version, got, m.ID)
+	}
+	if err := store.MarkNoteWritten(ctx, m.ID, "OPS-12", slug, version); err != nil {
+		t.Fatal(err)
+	}
+	if got := owing(); len(got) != 0 {
+		t.Fatalf("owing once the version is written = %v, want none", got)
+	}
+	if _, err := store.DB().Exec(`UPDATE sessions SET deletion_generation = deletion_generation + 1 WHERE id = 's1'`); err != nil {
+		t.Fatal(err)
+	}
+	if emptied := readMeeting(t, store, m.ID); emptied.NotesVersion != version+1 || emptied.NotesJSON != "" {
+		t.Fatalf("control: the deletion made no emptied version: %+v", emptied)
+	}
+	if got := owing(); len(got) != 0 {
+		t.Fatalf("owing for the emptied version = %v, want none", got)
+	}
+	storeNotes(m.ID)
+	if got := owing(); !slices.Equal(got, []string{m.ID}) {
+		t.Fatalf("owing after the next version = %v, want %s", got, m.ID)
+	}
+
+	if err := store.RemoveNoteTarget(ctx, m.ID, "OPS-12", "Ben", meetingClock.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if got := owing(); !slices.Equal(got, []string{m.ID}) {
+		t.Fatalf("owing after the withdrawal of notes it had = %v, want %s for the withdrawal", got, m.ID)
+	}
+	if err := store.MarkNoteWithdrawalWritten(ctx, m.ID, "OPS-12", slug); err != nil {
+		t.Fatal(err)
+	}
+	if got := owing(); len(got) != 0 {
+		t.Fatalf("owing once the withdrawal is written = %v, want none", got)
+	}
+	targets, err := store.NoteTargets(ctx, m.ID)
+	if err != nil || len(targets) != 1 || !targets[0].WithdrawalWritten || targets[0].WithdrawnBy != "Ben" {
+		t.Fatalf("NoteTargets = %+v, %v; want OPS-12 withdrawn by Ben, its withdrawal written", targets, err)
+	}
+	storeNotes(m.ID)
+	if got := owing(); len(got) != 0 {
+		t.Fatalf("owing a version after the withdrawal = %v, want none", got)
+	}
+
+	if err := store.AddNoteTarget(ctx, m.ID, "OPS-13", "Ada", meetingClock); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RemoveNoteTarget(ctx, m.ID, "OPS-13", "Ada", meetingClock); err != nil {
+		t.Fatal(err)
+	}
+	if got := owing(); len(got) != 0 {
+		t.Fatalf("owing for an issue withdrawn before it had notes = %v, want none", got)
+	}
+	if err := store.MarkNoteWithdrawalWritten(ctx, m.ID, "OPS-12", "meeting-1999-01-01"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("MarkNoteWithdrawalWritten of another document = %v, want sql.ErrNoRows", err)
+	}
+}
+
 // TestNotesTime fails if a notes time does not read back as written, or a
 // time in another form is read.
 func TestNotesTime(t *testing.T) {

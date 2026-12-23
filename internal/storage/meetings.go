@@ -122,9 +122,12 @@ type NoteTarget struct {
 	WrittenVersion int       `json:"written_version"`
 	// WithdrawnAt is when WithdrawnBy asked to take the notes off the issue
 	// (RemoveNoteTarget); nil while they stay. A withdrawn issue gets no
-	// further version of the notes.
-	WithdrawnAt *time.Time `json:"withdrawn_at,omitempty"`
-	WithdrawnBy string     `json:"withdrawn_by,omitempty"`
+	// further version of the notes; one that had a version gets one last
+	// version saying they were withdrawn, and WithdrawalWritten records it
+	// written (MarkNoteWithdrawalWritten).
+	WithdrawnAt       *time.Time `json:"withdrawn_at,omitempty"`
+	WithdrawnBy       string     `json:"withdrawn_by,omitempty"`
+	WithdrawalWritten bool       `json:"withdrawal_written"`
 }
 
 // meetingTime is the text form of a meeting's times: fixed width, so text
@@ -217,6 +220,7 @@ func migrateMeetings(db *sql.DB) error {
 			written_version INTEGER NOT NULL DEFAULT 0,
 			withdrawn_at TEXT NOT NULL DEFAULT '',
 			withdrawn_by TEXT NOT NULL DEFAULT '',
+			withdrawal_written INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (meeting_id, key)
 		);
 	`); err != nil {
@@ -689,7 +693,10 @@ func (s *SQLiteStore) MarkFiled(ctx context.Context, itemID int64, key string) e
 // at for meeting meetingID's notes on issue key. Its document is
 // meeting-YYYY-MM-DD, by the meeting's start, with -2, -3 … after it when an
 // earlier meeting of that day already has that document on the issue. An
-// issue already asked for keeps its first request.
+// issue already asked for keeps its first request. One whose notes were
+// withdrawn (RemoveNoteTarget) takes this request and holds the notes
+// again; when its last version said they were withdrawn, it is owed the
+// current notes at once.
 func (s *SQLiteStore) AddNoteTarget(ctx context.Context, meetingID, key, requester string, at time.Time) error {
 	key, err := issueKey(key)
 	if err != nil {
@@ -719,7 +726,11 @@ func (s *SQLiteStore) AddNoteTarget(ctx context.Context, meetingID, key, request
 		}
 		slug = fmt.Sprintf("%s-%d", base, n)
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO meeting_note_targets(meeting_id, key, artifact_slug, requester, requested_at) VALUES(?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
+	if _, err := tx.ExecContext(ctx, `INSERT INTO meeting_note_targets(meeting_id, key, artifact_slug, requester, requested_at) VALUES(?, ?, ?, ?, ?)
+		ON CONFLICT (meeting_id, key) DO UPDATE SET requester = excluded.requester, requested_at = excluded.requested_at,
+			written_version = CASE WHEN withdrawal_written = 1 THEN 0 ELSE written_version END,
+			withdrawn_at = '', withdrawn_by = '', withdrawal_written = 0
+		WHERE meeting_note_targets.withdrawn_at != ''`,
 		meetingID, key, slug, strings.TrimSpace(requester), formatMeetingTime(at)); err != nil {
 		return fmt.Errorf("put the notes of meeting %s on %s: %w", meetingID, key, err)
 	}
@@ -732,7 +743,7 @@ func (s *SQLiteStore) AddNoteTarget(ctx context.Context, meetingID, key, request
 // NoteTargets lists the issues asked to hold meeting meetingID's notes, as
 // they were asked for.
 func (s *SQLiteStore) NoteTargets(ctx context.Context, meetingID string) ([]NoteTarget, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT meeting_id, key, artifact_slug, requester, requested_at, written_version, withdrawn_at, withdrawn_by
+	rows, err := s.db.QueryContext(ctx, `SELECT meeting_id, key, artifact_slug, requester, requested_at, written_version, withdrawn_at, withdrawn_by, withdrawal_written
 		FROM meeting_note_targets WHERE meeting_id = ? ORDER BY rowid`, meetingID)
 	if err != nil {
 		return nil, fmt.Errorf("list the note targets of meeting %s: %w", meetingID, err)
@@ -742,7 +753,7 @@ func (s *SQLiteStore) NoteTargets(ctx context.Context, meetingID string) ([]Note
 	for rows.Next() {
 		var target NoteTarget
 		var requestedAt, withdrawnAt string
-		if err := rows.Scan(&target.MeetingID, &target.Key, &target.ArtifactSlug, &target.Requester, &requestedAt, &target.WrittenVersion, &withdrawnAt, &target.WithdrawnBy); err != nil {
+		if err := rows.Scan(&target.MeetingID, &target.Key, &target.ArtifactSlug, &target.Requester, &requestedAt, &target.WrittenVersion, &withdrawnAt, &target.WithdrawnBy, &target.WithdrawalWritten); err != nil {
 			return nil, fmt.Errorf("list the note targets of meeting %s: %w", meetingID, err)
 		}
 		if target.WithdrawnAt, err = optionalMeetingTime(withdrawnAt); err != nil {
@@ -792,4 +803,16 @@ func (s *SQLiteStore) MarkNoteWritten(ctx context.Context, meetingID, key, slug 
 		return fmt.Errorf("mark version %d of meeting %s's notes written on %s: %w", version, meetingID, key, err)
 	}
 	return oneRow(res, fmt.Sprintf("mark version %d of meeting %s's notes written on %s as %s", version, meetingID, key, slug))
+}
+
+// MarkNoteWithdrawalWritten records that the last version of meeting
+// meetingID's notes document slug on issue key, which says the notes were
+// withdrawn, is written; sql.ErrNoRows when no withdrawn target matches.
+func (s *SQLiteStore) MarkNoteWithdrawalWritten(ctx context.Context, meetingID, key, slug string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE meeting_note_targets SET withdrawal_written = 1 WHERE meeting_id = ? AND key = ? AND artifact_slug = ? AND withdrawn_at != ''`,
+		meetingID, strings.ToUpper(strings.TrimSpace(key)), slug)
+	if err != nil {
+		return fmt.Errorf("mark the withdrawal of meeting %s's notes written on %s: %w", meetingID, key, err)
+	}
+	return oneRow(res, fmt.Sprintf("mark the withdrawal of meeting %s's notes written on %s as %s", meetingID, key, slug))
 }
