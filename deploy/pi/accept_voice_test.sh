@@ -625,17 +625,24 @@ def start(unit=RELEASE_UNIT):
         variables.update(env_variables(read("branch.env")))
     write("unit", unit + "\n")
     write("started-s", "%d\n" % (wall_ms(now_ms()) // 1000))
-    # This build runs tts on the Supervisor and gptlive and dgagent on the exchange loop; no-gptlive
-    # is a build from before the loop, which refuses both, and no-dgagent main's before the Deepgram
-    # voice (#270), which refuses dgagent.
-    engine = variables.get("GHOST_WISPR_VOICE_ENGINE", "tts")
-    engines = ("tts",) if "no-gptlive" in SCENARIO else ("tts", "gptlive") if "no-dgagent" in SCENARIO else ("tts", "gptlive", "dgagent")
-    voice_off = "" if engine in engines else 'voice.engine "%s" is not in this build; use "tts"' % engine
+    # This build runs gptlive and dgagent on the exchange loop, gptlive by default, and runs the
+    # removed tts as gptlive with a warning; no-gptlive is a build from before the loop, which runs
+    # tts alone, and no-dgagent main's before the Deepgram voice (#270), which refuses dgagent.
+    old_build = "no-gptlive" in SCENARIO or "no-dgagent" in SCENARIO
+    engine = variables.get("GHOST_WISPR_VOICE_ENGINE", "tts" if old_build else "gptlive")
+    engines = ("tts",) if "no-gptlive" in SCENARIO else ("tts", "gptlive") if "no-dgagent" in SCENARIO else ("gptlive", "dgagent")
+    voice_warning = ""
+    if not old_build and engine == "tts":
+        engine = "gptlive"
+        voice_warning = 'voice.engine tts has been removed — the voice speaks with gptlive; set voice.engine to gptlive or dgagent (README, "Removed settings").'
+    use = '"tts"' if old_build else '"gptlive" or "dgagent"'
+    voice_off = "" if engine in engines else 'voice.engine "%s" is not in this build; use %s' % (engine, use)
     voice = variables.get("GHOST_WISPR_VOICE_ENABLED") == "true"
     wants_listener = voice and variables.get("GHOST_WISPR_VOICE_PAUSED_LISTENER") == "true"
     write("service.json", json.dumps({
         "voice": voice,
         "voice_off": voice_off,
+        "voice_warning": voice_warning,
         "engine": engine,
         "listener": wants_listener and "no-listener-build" not in SCENARIO,
         "no_listener_build": wants_listener and "no-listener-build" in SCENARIO,
@@ -2523,6 +2530,8 @@ def curl(args):
         paused = state != "recording"
         service = json.loads(read("service.json") or "{}")
         warnings = ["The meeting voice is off: " + service["voice_off"]] if service.get("voice_off") else []
+        if service.get("voice_warning"):
+            warnings.append(service["voice_warning"])
         if service.get("no_listener_build"):
             warnings.append("voice.paused_listener is on, but this build has no paused listener: every pause closes the microphone")
         capture = {"recording": "capturing", "listening": "listening", "closed": "paused"}[state]

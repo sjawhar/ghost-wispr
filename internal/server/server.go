@@ -428,17 +428,6 @@ func noStoreAPI(next http.Handler) http.Handler {
 	})
 }
 
-func Serve(addr string, staticFS fs.FS, hub *Hub, store SessionStore, controls *ControlHooks, authToken string, healthChecker HealthChecker, cfgStore ...*config.Store) error {
-	logger := logging.WithModule(slog.Default(), "server")
-	h, err := HandlerWithLogger(staticFS, hub, store, controls, authToken, healthChecker, logger, nil, cfgStore...)
-	if err != nil {
-		return err
-	}
-
-	logger.Info("web UI available", "operation", "serve_http", "address", addr)
-	return http.ListenAndServe(addr, h)
-}
-
 // serveSPA serves the web app; logger names the module already.
 func serveSPA(staticFS fs.FS, fileServer http.Handler, logger *slog.Logger) func(http.ResponseWriter, *http.Request) {
 	// Read index.html once at startup for SPA fallback

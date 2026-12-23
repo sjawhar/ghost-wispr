@@ -9,8 +9,7 @@ import (
 )
 
 // CallLevel tells whether the call was audible in the office: whether a
-// 20 ms frame of it louder than -50 dBFS played between two times (C3). The
-// voice supervisor's echo guard and the paused listener read it.
+// 20 ms frame of it louder than -50 dBFS played between two times (C3).
 type CallLevel interface {
 	AudibleBetween(from, to time.Time) bool
 }
