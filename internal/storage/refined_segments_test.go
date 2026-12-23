@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -66,6 +67,84 @@ func TestPublishRefinementReplacesLiveSegmentsWithTimedWords(t *testing.T) {
 	}
 	if len(gotWords) != len(words) || gotWords[0].Text != "Um" || gotWords[0].Speaker != 2 || gotWords[0].RecordingSHA256 != "hash" || gotWords[2].Ordinal != 2 {
 		t.Fatalf("refined words = %#v, want timed word provenance", gotWords)
+	}
+}
+
+// TestARefinementOwesTheSummaryOfTheOldNumbers fails if a refinement of a
+// session outside any meeting leaves the speaker map its summary made from
+// the live words (the speaker filter would answer with names of the old
+// numbers), or leaves that summary as made rather than owed again
+// (StartOwedSummary). It also fails if a summary, or a failure, of a run that
+// read the live words before the refinement is stored after it, or if one
+// that reads the refined words is not stored with its map.
+func TestARefinementOwesTheSummaryOfTheOldNumbers(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	voiceSession(t, store, "s", meetingClock, meetingClock.Add(5*time.Minute), "s.mp3", []transcribe.Segment{
+		{Speaker: 0, Text: "Morning, all.", StartTime: 0, EndTime: 1},
+		{Speaker: 1, Text: "Ship it.", StartTime: 1, EndTime: 2},
+	}, "{}")
+	if _, err := store.MeetingForSession(t.Context(), "s"); err == nil {
+		t.Fatal("control: s is in a meeting")
+	}
+	read := func() SummaryRead {
+		t.Helper()
+		_, _, read, err := store.CanonicalizeForSummary("s")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return read
+	}
+	summarize := func(names string, read SummaryRead) error {
+		return store.UpdateSummaryAtRead("s", "Standup", "We agreed to ship.", SummaryCompleted, "default", names, "a-model", read)
+	}
+	const live = `{"0":{"name":"Wen","confidence":"mentioned"}}`
+	if err := summarize(live, read()); err != nil {
+		t.Fatal(err)
+	}
+	if got := speakerMapOf(t, store, "s"); got != live {
+		t.Fatalf("control: the summary of the live words left map %s, want %s", got, live)
+	}
+	slow := read()
+	refineVoiceSession(t, store, "s", []RefinedWord{
+		{RecordingPath: "s.mp3", RecordingSHA256: "hs", Ordinal: 0, Text: "Morning,", Speaker: 1, Start: 0, End: 0.5},
+		{RecordingPath: "s.mp3", RecordingSHA256: "hs", Ordinal: 1, Text: "all.", Speaker: 1, Start: 0.5, End: 1},
+		{RecordingPath: "s.mp3", RecordingSHA256: "hs", Ordinal: 2, Text: "Ship", Speaker: 0, Start: 1, End: 1.5},
+		{RecordingPath: "s.mp3", RecordingSHA256: "hs", Ordinal: 3, Text: "it.", Speaker: 0, Start: 1.5, End: 2},
+	})
+	refined, err := store.GetSession("s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refined.SpeakerNames != "{}" || refined.SummaryStatus != SummaryPending || refined.Summary != "We agreed to ship." {
+		t.Errorf("after the refinement, map %s, summary %s %q; want {} and the summary owed again, its text kept", refined.SpeakerNames, refined.SummaryStatus, refined.Summary)
+	}
+	if err := summarize(live, slow); !errors.Is(err, ErrSummaryRevisionMoved) {
+		t.Errorf("a summary that read the live words stored after the refinement with %v, want ErrSummaryRevisionMoved", err)
+	}
+	if _, err := store.FailSummaryAtRead("s", "summarization failed: model unavailable", slow); !errors.Is(err, ErrSummaryRevisionMoved) {
+		t.Errorf("a failure of the run that read the live words stored after the refinement with %v, want ErrSummaryRevisionMoved", err)
+	}
+	if got, err := store.GetSession("s"); err != nil || got.SpeakerNames != "{}" || got.SummaryStatus != SummaryPending {
+		t.Errorf("after the run that read the live words, map %s, summary %s (%v); want {} and still owed", got.SpeakerNames, got.SummaryStatus, err)
+	}
+	attempt, err := store.StartBackfillSummary("s")
+	if err != nil {
+		t.Fatalf("a backlog takes the owed summary: %v", err)
+	}
+	if _, err := store.StartOwedSummary("s"); !errors.Is(err, sql.ErrNoRows) {
+		t.Errorf("StartOwedSummary while a backlog makes the summary: %v, want sql.ErrNoRows", err)
+	}
+	const named = `{"1":{"name":"Wen","confidence":"mentioned"}}`
+	fresh := read()
+	if err := store.UpdateSummaryAtClaim("s", "Standup", "We agreed to ship.", SummaryCompleted, "default", named, "a-model", SummaryClaim{Generation: fresh.Generation, Revision: fresh.Revision, Attempt: attempt}); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := store.GetSession("s"); err != nil || again.SpeakerNames != named || again.SummaryStatus != SummaryCompleted {
+		t.Errorf("after a summary of the refined words, map %s, summary %s (%v); want %s, completed", again.SpeakerNames, again.SummaryStatus, err, named)
+	}
+	if _, err := store.StartOwedSummary("s"); !errors.Is(err, sql.ErrNoRows) {
+		t.Errorf("StartOwedSummary after the new summary: %v, want sql.ErrNoRows", err)
 	}
 }
 

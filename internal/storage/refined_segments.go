@@ -74,6 +74,11 @@ func transcriptWithUntimedSegments(q querier, sessionID, refined string) (string
 // refinement model, and the model of each word that names none. A session
 // whose voices are erased (EraseMeetingVoices) takes the words as the erase
 // leaves them (withErasedVoices), and segments rebuilt from them.
+//
+// The refinement numbers the voices anew, so the session's speaker map, keyed
+// by the old numbers, is cleared, and its summary is owed again (pending)
+// unless one runs now: a running summary that read the old text is refused
+// (ErrSummaryRevisionMoved). The summary's text stays until the next one.
 func (s *SQLiteStore) PublishRefinementAtGeneration(sessionID, transcript, model string, words []RefinedWord, segments []RefinedSegment, generation int) (int, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -150,9 +155,10 @@ func (s *SQLiteStore) PublishRefinementAtGeneration(sessionID, transcript, model
 	}
 	res, err := tx.Exec(`UPDATE sessions
 		SET refined_transcript = ?, refinement_status = ?, refinement_model = ?,
-			canonical_transcript = ?, transcript_source = ?, refined_revision = ?
+			canonical_transcript = ?, transcript_source = ?, refined_revision = ?, speaker_names = '{}',
+			summary_status = CASE WHEN summary_status = ? THEN summary_status ELSE ? END
 		WHERE id = ? AND deletion_generation = ? AND refinement_generation = ? AND status != ?`,
-		refined, RefinementCompleted, model, canonical, TranscriptSourceRefined, nextRevision,
+		refined, RefinementCompleted, model, canonical, TranscriptSourceRefined, nextRevision, SummaryRunning, SummaryPending,
 		sessionID, generation, generation, SessionMerged)
 	if err != nil {
 		return 0, fmt.Errorf("publish refinement for session %s: %w", sessionID, err)

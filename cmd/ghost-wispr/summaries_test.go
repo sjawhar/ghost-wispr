@@ -76,8 +76,11 @@ func TestAFailedResummarizeKeepsTheLastGoodSummaryAndTitle(t *testing.T) {
 				t.Fatalf("canonicalize: %v", err)
 			}
 			const speakers = `{"0":{"name":"Sam","confidence":"high"}}`
-			if err := store.UpdateSummaryAtGeneration(id, "Launch planning", "The last good summary.", storage.SummaryCompleted, "default", speakers, "", 0); err != nil {
+			if err := store.UpdateSummaryAtRead(id, "Launch planning", "The last good summary.", storage.SummaryCompleted, "default", speakers, "", storage.SummaryRead{}); err != nil {
 				t.Fatalf("summarize: %v", err)
+			}
+			if planted, err := store.GetSession(id); err != nil || planted.SpeakerNames != speakers {
+				t.Fatalf("control: the summary's map = %q, %v; want %s", planted.SpeakerNames, err, speakers)
 			}
 			if err := store.UpdateTitle(id, "Launch planning, renamed"); err != nil {
 				t.Fatalf("rename: %v", err)

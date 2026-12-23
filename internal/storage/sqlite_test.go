@@ -460,8 +460,8 @@ func TestSummaryVersionIncrements(t *testing.T) {
 			}
 			summary, preset, speakers := current.Summary, current.SummaryPreset, current.SpeakerNames
 			change.apply(&current, &summary, &preset, &speakers)
-			if err := store.UpdateSummaryAtGeneration(sessionID, current.Title, summary, SummaryCompleted, preset, speakers, "", 0); err != nil {
-				t.Fatalf("UpdateSummaryAtGeneration: %v", err)
+			if err := store.UpdateSummaryAtRead(sessionID, current.Title, summary, SummaryCompleted, preset, speakers, "", SummaryRead{Revision: current.RefinedRevision}); err != nil {
+				t.Fatalf("UpdateSummaryAtRead: %v", err)
 			}
 			updated, err := store.GetSession(sessionID)
 			if err != nil {
@@ -573,10 +573,10 @@ func TestSpeakerNames(t *testing.T) {
 		t.Fatalf("CreateSession failed: %v", err)
 	}
 
-	t.Run("UpdateSummaryAtGeneration persists speaker_names", func(t *testing.T) {
+	t.Run("UpdateSummaryAtRead persists speaker_names", func(t *testing.T) {
 		speakerNames := `{"1":{"name":"Ben","confidence":"mentioned"}}`
-		if err := store.UpdateSummaryAtGeneration(sessionID, "Speaker notes", "## Summary\n- discussed", SummaryCompleted, "default", speakerNames, "", 0); err != nil {
-			t.Fatalf("UpdateSummaryAtGeneration failed: %v", err)
+		if err := store.UpdateSummaryAtRead(sessionID, "Speaker notes", "## Summary\n- discussed", SummaryCompleted, "default", speakerNames, "", SummaryRead{}); err != nil {
+			t.Fatalf("UpdateSummaryAtRead failed: %v", err)
 		}
 
 		session, err := store.GetSession(sessionID)

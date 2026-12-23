@@ -227,7 +227,9 @@ func TestMeetingTranscriptAsksForNamesByNumber(t *testing.T) {
 // the run's: the map with the run's evidence, or the empty map of a session
 // in which the run named nobody. It also fails if a session outside any
 // meeting, or in a meeting whose current notes are not made, does not take
-// its summary's map.
+// its summary's map; or if a summary stored with no read of the text it was
+// made from (UpdateSummaryAtGeneration, as the repair of a stored summary
+// stores one) changes any session's map.
 func TestASessionSummaryKeepsTheMeetingRunsNames(t *testing.T) {
 	runParallel(t)
 	store := newTestSQLiteStore(t)
@@ -242,12 +244,12 @@ func TestASessionSummaryKeepsTheMeetingRunsNames(t *testing.T) {
 	zed := `{"1":{"name":"Zed","confidence":"inferred"}}`
 	summarize := func(id string) {
 		t.Helper()
-		generation, err := store.DeletionGeneration(id)
+		_, _, read, err := store.CanonicalizeForSummary(id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := store.UpdateSummaryAtGeneration(id, "Load test", "We planned the load test.", SummaryCompleted, "default", zed, "a-model", generation); err != nil {
-			t.Fatalf("UpdateSummaryAtGeneration(%s): %v", id, err)
+		if err := store.UpdateSummaryAtRead(id, "Load test", "We planned the load test.", SummaryCompleted, "default", zed, "a-model", read); err != nil {
+			t.Fatalf("UpdateSummaryAtRead(%s): %v", id, err)
 		}
 	}
 	run := map[string]string{"live": speakerMapOf(t, store, "live"), "refined": speakerMapOf(t, store, "refined")}
@@ -276,6 +278,19 @@ func TestASessionSummaryKeepsTheMeetingRunsNames(t *testing.T) {
 	if got := speakerMapOf(t, store, "live"); got != zed {
 		t.Errorf("in a meeting whose notes no naming run made, live has map %s after its summary, want the summary's %s", got, zed)
 	}
+	const uma = `{"0":{"name":"Uma","confidence":"mentioned"}}`
+	for _, id := range []string{"live", "outside"} {
+		generation, err := store.DeletionGeneration(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpdateSummaryAtGeneration(id, "Load test", "We planned the load test again.", SummaryCompleted, "default", uma, "a-model", generation); err != nil {
+			t.Fatalf("UpdateSummaryAtGeneration(%s): %v", id, err)
+		}
+		if session, err := store.GetSession(id); err != nil || session.SpeakerNames != zed || session.Summary != "We planned the load test again." {
+			t.Errorf("after a summary stored with no read, %s has map %s and summary %q (%v); want map %s beside the new summary", id, session.SpeakerNames, session.Summary, err, zed)
+		}
+	}
 	if _, err := store.DB().Exec(`UPDATE sessions SET deletion_generation = deletion_generation + 1, summary_generation = summary_generation + 1 WHERE id = 'refined'`); err != nil {
 		t.Fatal(err)
 	}
@@ -289,7 +304,11 @@ func TestASessionSummaryKeepsTheMeetingRunsNames(t *testing.T) {
 // session, published after its meeting's notes, leaves the meeting at its
 // generation, or leaves the session's speaker map: the refinement numbers the
 // voices anew, so the names proposed for the old numbers must not reach the
-// next run, and notes made before it must not be stored.
+// next run, and notes made before it must not be stored. It also fails if a
+// summary made from the session's text before the refinement is stored after
+// it, online or as a batch job's result, also when a read of the new numbers
+// came between; or if one made from the new numbers is not stored with its
+// map.
 func TestARefinementOwesTheMeetingNewNames(t *testing.T) {
 	runParallel(t)
 	store := newTestSQLiteStore(t)
@@ -299,6 +318,19 @@ func TestARefinementOwesTheMeetingNewNames(t *testing.T) {
 	if _, err := store.StoreMeetingNotes(ctx, m.ID, m.Generation, "", speakerNotes(priya, tomas)); err != nil {
 		t.Fatal(err)
 	}
+	claimOf := func() (SummaryRead, SummaryClaim) {
+		t.Helper()
+		_, _, read, err := store.CanonicalizeForSummary("refined")
+		if err != nil {
+			t.Fatal(err)
+		}
+		attempt, err := store.StartSummary("refined")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return read, SummaryClaim{Generation: read.Generation, Revision: read.Revision, Attempt: attempt}
+	}
+	lateRead, lateClaim := claimOf()
 	refineVoiceSession(t, store, "refined", []RefinedWord{
 		{RecordingPath: "r.mp3", RecordingSHA256: "hr", Ordinal: 0, Text: "Ship", Speaker: 1, Start: 0, End: 0.3},
 		{RecordingPath: "r.mp3", RecordingSHA256: "hr", Ordinal: 1, Text: "it.", Speaker: 1, Start: 0.3, End: 0.6},
@@ -312,15 +344,61 @@ func TestARefinementOwesTheMeetingNewNames(t *testing.T) {
 	if got := speakerMapOf(t, store, "refined"); got != "{}" {
 		t.Errorf("after its refinement, refined's speaker map = %s, want {}: its numbers are the old ones", got)
 	}
+	// A preset's test reads the new numbers before the late summaries store.
+	if _, _, _, err := store.CanonicalizeForSummary("refined"); err != nil {
+		t.Fatal(err)
+	}
+	summarize := func(names string, write func(names string) error) Session {
+		t.Helper()
+		if err := write(names); err != nil {
+			t.Fatalf("store the summary: %v", err)
+		}
+		session, err := store.GetSession("refined")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return session
+	}
+	online := func(read SummaryRead) func(string) error {
+		return func(names string) error {
+			return store.UpdateSummaryAtRead("refined", "Ship it", "We agreed to ship.", SummaryCompleted, "default", names, "a-model", read)
+		}
+	}
+	batch := func(claim SummaryClaim) func(string) error {
+		return func(names string) error {
+			return store.UpdateSummaryAtClaim("refined", "Ship it", "We agreed to ship.", SummaryCompleted, "default", names, "a-model", claim)
+		}
+	}
+	const wen = `{"0":{"name":"Wen","confidence":"mentioned"}}`
+	for name, write := range map[string]func(string) error{"online": online(lateRead), "batch": batch(lateClaim)} {
+		if err := write(wen); !errors.Is(err, ErrSummaryRevisionMoved) {
+			t.Errorf("a summary made before refined's refinement (%s) stored with %v, want ErrSummaryRevisionMoved", name, err)
+		}
+		if got := speakerMapOf(t, store, "refined"); got != "{}" {
+			t.Errorf("after a summary made before refined's refinement (%s), its map = %s, want {}", name, got)
+		}
+	}
 	text, err := store.MeetingTranscript(ctx, m.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if slices.ContainsFunc(text.Speakers, func(line string) bool { return strings.Contains(line, "may be Tomas") }) {
+	if slices.ContainsFunc(text.Speakers, func(line string) bool {
+		return strings.Contains(line, "may be Tomas") || strings.Contains(line, "may be Wen")
+	}) {
 		t.Errorf("the next run reads the old numbers' names: %q", text.Speakers)
 	}
 	if _, err := store.StoreMeetingNotes(ctx, m.ID, m.Generation, "", speakerNotes(priya)); !errors.Is(err, ErrMeetingNotesStale) {
 		t.Fatalf("notes made before the refinement stored with %v, want ErrMeetingNotesStale", err)
+	}
+	freshRead, _ := claimOf()
+	const yara = `{"1":{"name":"Yara","confidence":"mentioned"}}`
+	if fresh := summarize(yara, online(freshRead)); fresh.SpeakerNames != yara {
+		t.Errorf("a summary made from refined's new numbers left map %s, want its own %s", fresh.SpeakerNames, yara)
+	}
+	_, freshClaim := claimOf()
+	const xan = `{"0":{"name":"Xan","confidence":"mentioned"}}`
+	if fresh := summarize(xan, batch(freshClaim)); fresh.SpeakerNames != xan {
+		t.Errorf("a batch job's summary of refined's new numbers left map %s, want its own %s", fresh.SpeakerNames, xan)
 	}
 }
 

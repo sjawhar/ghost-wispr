@@ -20,7 +20,8 @@ import (
 // A retried refinement makes the session's summary again. When that summary
 // fails, the session keeps its title and its last good summary, and the
 // failure is recorded as its summary's status and the error; the summary
-// announced last is the one it keeps.
+// announced last is the one it keeps. Its speaker map, keyed by the numbers
+// the refinement replaced, is cleared.
 func TestAFailedSummaryAfterARefinementKeepsTheLastGoodSummary(t *testing.T) {
 	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "ghost-wispr.db"))
 	if err != nil {
@@ -43,8 +44,11 @@ func TestAFailedSummaryAfterARefinementKeepsTheLastGoodSummary(t *testing.T) {
 		t.Fatalf("end session: %v", err)
 	}
 	const speakers = `{"0":{"name":"Sam","confidence":"high"}}`
-	if err := store.UpdateSummaryAtGeneration(id, "Launch planning", "The last good summary.", storage.SummaryCompleted, "default", speakers, "", 0); err != nil {
+	if err := store.UpdateSummaryAtRead(id, "Launch planning", "The last good summary.", storage.SummaryCompleted, "default", speakers, "", storage.SummaryRead{}); err != nil {
 		t.Fatalf("summarize: %v", err)
+	}
+	if planted, err := store.GetSession(id); err != nil || planted.SpeakerNames != speakers {
+		t.Fatalf("control: the summary's map = %q, %v; want %s", planted.SpeakerNames, err, speakers)
 	}
 
 	hub := &hubMock{}
@@ -60,8 +64,8 @@ func TestAFailedSummaryAfterARefinementKeepsTheLastGoodSummary(t *testing.T) {
 		t.Fatalf("get session: %v", err)
 	}
 	if sess.Title != "Launch planning" || sess.Summary != "The last good summary." ||
-		sess.SummaryPreset != "default" || sess.SpeakerNames != speakers {
-		t.Errorf("after the failed summary: title %q, summary %q, preset %q, speakers %s; want the last good ones kept",
+		sess.SummaryPreset != "default" || sess.SpeakerNames != "{}" {
+		t.Errorf("after the failed summary: title %q, summary %q, preset %q, speakers %s; want the last good ones kept, and no map of the old numbers",
 			sess.Title, sess.Summary, sess.SummaryPreset, sess.SpeakerNames)
 	}
 	if sess.SummaryStatus != storage.SummaryFailed || !strings.Contains(sess.SummaryError, cause.Error()) {

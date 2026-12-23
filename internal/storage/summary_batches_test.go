@@ -17,7 +17,7 @@ func TestSummaryBatchGenerationsSurviveRestart(t *testing.T) {
 	if err := store.CreateSession("s", time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RecordSummaryBatch("batches/one", "gemini", map[string]SummaryClaim{"s": {Generation: 7, Attempt: 3}}); err != nil {
+	if err := store.RecordSummaryBatch("batches/one", "gemini", map[string]SummaryClaim{"s": {Generation: 7, Revision: 2, Attempt: 3}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Close(); err != nil {
@@ -32,8 +32,8 @@ func TestSummaryBatchGenerationsSurviveRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sessions["s"].Generation != 7 || sessions["s"].Attempt != 3 || sessions["s"].State != "pending" {
-		t.Fatalf("persisted sessions = %v, want session s at generation 7, attempt 3 and pending", sessions)
+	if got := sessions["s"]; got.Generation != 7 || got.Revision != 2 || got.Attempt != 3 || got.State != "pending" {
+		t.Fatalf("persisted sessions = %v, want session s at generation 7, revision 2, attempt 3 and pending", sessions)
 	}
 	if provider, err := store.SummaryBatchProvider("batches/one"); err != nil || provider != "gemini" {
 		t.Fatalf("the provider that took the job = %q, %v; want gemini", provider, err)

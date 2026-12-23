@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -354,11 +353,11 @@ func (s *SQLiteStore) eraseVoicesAfterCommit(owed string, earlierOwed bool, sess
 // scrubBackupVoices erases the per-voice data of sessions sessionIDs from
 // the backup, in its own schema (scrubBackupInPlace), as eraseVoicesIn does
 // in the database: in the columns of it the backup has, and with their live
-// transcript events. A canonical transcript a meeting's notes run labelled
-// before the erase, which a segment carrying a name then shows, names an
-// unnamed line's speaker by number; that line is labelled as no speaker's
-// (numberedLine), as the database's is once its number is erased. An
-// unlabelled transcript is words alone, and stays as it is.
+// transcript events. A canonical transcript that is the labelled lines of the
+// backup's own segments (speakerTranscript), as a meeting's notes run writes
+// it, names an unnamed line's speaker by number: it is written again from the
+// erased segments, as the database's is. Any other transcript (words alone,
+// or an older refinement's text beside kept live lines) stays as it is.
 func scrubBackupVoices(backup *sql.DB, sessionIDs []string) error {
 	return scrubBackupInPlace(backup, func(tx *sql.Tx, columns func(table string) (map[string]bool, error)) error {
 		segments, err := columns("segments")
@@ -380,14 +379,25 @@ func scrubBackupVoices(backup *sql.DB, sessionIDs []string) error {
 			wordNames:       words["speaker_name"] && words["speaker_name_proposed"],
 			speakerMap:      sessions["id"] && sessions["speaker_names"],
 		}
-		labelled := map[string]bool{}
-		if segments["session_id"] && segments["speaker_name"] && sessions["id"] && sessions["canonical_transcript"] {
+		var labelled []string
+		if segments["session_id"] && segments["speaker"] && segments["speaker_name"] && segments["speaker_name_proposed"] && segments["text"] &&
+			sessions["id"] && sessions["canonical_transcript"] {
 			for _, id := range sessionIDs {
-				var named bool
-				if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM segments WHERE session_id = ? AND speaker_name != '')`, id).Scan(&named); err != nil {
-					return fmt.Errorf("backup: read whether session %s's lines are named: %w", id, err)
+				var canonical string
+				err := tx.QueryRow(`SELECT canonical_transcript FROM sessions WHERE id = ?`, id).Scan(&canonical)
+				if errors.Is(err, sql.ErrNoRows) {
+					continue
 				}
-				labelled[id] = named
+				if err != nil {
+					return fmt.Errorf("backup: read the transcript of session %s: %w", id, err)
+				}
+				lines, err := backupSpeakerTranscript(tx, id)
+				if err != nil {
+					return err
+				}
+				if canonical != "" && canonical == lines {
+					labelled = append(labelled, id)
+				}
 			}
 		}
 		for _, id := range sessionIDs {
@@ -395,22 +405,13 @@ func scrubBackupVoices(backup *sql.DB, sessionIDs []string) error {
 				return fmt.Errorf("backup: %w", err)
 			}
 		}
-		for _, id := range sessionIDs {
-			if !labelled[id] {
-				continue
-			}
-			var canonical string
-			err := tx.QueryRow(`SELECT canonical_transcript FROM sessions WHERE id = ?`, id).Scan(&canonical)
-			if errors.Is(err, sql.ErrNoRows) {
-				continue
-			}
+		for _, id := range labelled {
+			lines, err := backupSpeakerTranscript(tx, id)
 			if err != nil {
-				return fmt.Errorf("backup: read the transcript of session %s: %w", id, err)
+				return err
 			}
-			if unnumbered := numberedLine.ReplaceAllString(canonical, "Unknown speaker: "); unnumbered != canonical {
-				if _, err := tx.Exec(`UPDATE sessions SET canonical_transcript = ? WHERE id = ?`, unnumbered, id); err != nil {
-					return fmt.Errorf("backup: erase the speaker numbers of session %s's transcript: %w", id, err)
-				}
+			if _, err := tx.Exec(`UPDATE sessions SET canonical_transcript = ? WHERE id = ?`, lines, id); err != nil {
+				return fmt.Errorf("backup: erase the speaker numbers of session %s's transcript: %w", id, err)
 			}
 		}
 		if events, err := columns("mcp_events"); err != nil {
@@ -424,6 +425,24 @@ func scrubBackupVoices(backup *sql.DB, sessionIDs []string) error {
 	})
 }
 
-// numberedLine is the label of a transcript line whose speaker has a number
-// and no name (transcribe.Segment.SpeakerLine).
-var numberedLine = regexp.MustCompile(`(?m)^Speaker \d+: `)
+// backupSpeakerTranscript is speakerTranscript of session id's segments in a
+// backup, read in tx from the columns every schema with segment names has.
+func backupSpeakerTranscript(tx *sql.Tx, id string) (string, error) {
+	rows, err := tx.Query(`SELECT speaker, speaker_name, speaker_name_proposed, text FROM segments WHERE session_id = ? ORDER BY id`, id)
+	if err != nil {
+		return "", fmt.Errorf("backup: read the lines of session %s: %w", id, err)
+	}
+	defer func() { _ = rows.Close() }()
+	var segments []StoredSegment
+	for rows.Next() {
+		var segment StoredSegment
+		if err := rows.Scan(&segment.Speaker, &segment.SpeakerName, &segment.SpeakerNameProposed, &segment.Text); err != nil {
+			return "", fmt.Errorf("backup: read the lines of session %s: %w", id, err)
+		}
+		segments = append(segments, segment)
+	}
+	if err := rows.Err(); err != nil {
+		return "", fmt.Errorf("backup: read the lines of session %s: %w", id, err)
+	}
+	return speakerTranscript(segments), nil
+}

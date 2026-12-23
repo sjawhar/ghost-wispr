@@ -46,6 +46,7 @@ type storeMock struct {
 	transcriptSource        map[string]string
 	errorMessage            map[string]string
 	canonicalizeGeneration  map[string]int
+	revision                map[string]int
 	summaryWriteGenerations []int
 
 	endSessionErr         error
@@ -75,6 +76,7 @@ func newStoreMock() *storeMock {
 		transcriptSource:       map[string]string{},
 		errorMessage:           map[string]string{},
 		canonicalizeGeneration: map[string]int{},
+		revision:               map[string]int{},
 	}
 }
 
@@ -174,6 +176,60 @@ func (s *storeMock) UpdateSummaryAtGeneration(sessionID, title, summary, status,
 	return nil
 }
 
+// refused reports, as the store does, why a write of a summary read at read
+// by attempt (0 for none) is refused: sql.ErrNoRows for an older generation
+// or attempt, storage.ErrSummaryRevisionMoved for a refinement since; nil
+// when it is not.
+func (s *storeMock) refused(sessionID string, read storage.SummaryRead, attempt int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case read.Generation != s.canonicalizeGeneration[sessionID] || (attempt != 0 && attempt != s.summaryAttempts[sessionID]):
+		return sql.ErrNoRows
+	case read.Revision != -1 && read.Revision != s.revision[sessionID]:
+		return storage.ErrSummaryRevisionMoved
+	}
+	return nil
+}
+
+// UpdateSummaryAtRead is UpdateSummaryAtGeneration at read.Generation, and
+// refuses a summary read before a refinement moved the revision, as the
+// store does.
+func (s *storeMock) UpdateSummaryAtRead(sessionID, title, summary, status, preset, speakerNames, model string, read storage.SummaryRead) error {
+	return s.updateSummaryOfRun(sessionID, title, summary, status, preset, speakerNames, model, read, 0)
+}
+
+// UpdateSummaryAtClaim is UpdateSummaryAtRead while claim's attempt is the
+// session's, as the store does.
+func (s *storeMock) UpdateSummaryAtClaim(sessionID, title, summary, status, preset, speakerNames, model string, claim storage.SummaryClaim) error {
+	return s.updateSummaryOfRun(sessionID, title, summary, status, preset, speakerNames, model,
+		storage.SummaryRead{Generation: claim.Generation, Revision: claim.Revision}, claim.Attempt)
+}
+
+// updateSummaryOfRun stores a summary read at read by attempt (0 for none)
+// unless refused, keeping the generation of each write, refused or not.
+func (s *storeMock) updateSummaryOfRun(sessionID, title, summary, status, preset, speakerNames, model string, read storage.SummaryRead, attempt int) error {
+	if err := s.refused(sessionID, read, attempt); err != nil {
+		s.mu.Lock()
+		s.summaryWriteGenerations = append(s.summaryWriteGenerations, read.Generation)
+		s.mu.Unlock()
+		return err
+	}
+	return s.UpdateSummaryAtGeneration(sessionID, title, summary, status, preset, speakerNames, model, read.Generation)
+}
+
+// StartOwedSummary starts the summary of an ended session while it is
+// pending, as the store does.
+func (s *storeMock) StartOwedSummary(sessionID string) (int, error) {
+	s.mu.Lock()
+	owed := s.summaryStatus[sessionID] == storage.SummaryPending && s.status[sessionID] == storage.SessionEnded && !s.test[sessionID]
+	s.mu.Unlock()
+	if !owed {
+		return 0, sql.ErrNoRows
+	}
+	return s.StartSummary(sessionID)
+}
+
 // StartSummary keeps the title and summary, as the store does, and returns
 // the summary attempt it started.
 func (s *storeMock) StartSummary(sessionID string) (int, error) {
@@ -217,6 +273,24 @@ func (s *storeMock) FailSummaryAtGeneration(sessionID, errMsg string, generation
 	s.errorMessage[sessionID] = errMsg
 	return storage.Session{ID: sessionID, Title: s.title[sessionID], Summary: s.summary[sessionID],
 		SummaryStatus: storage.SummaryFailed, SummaryPreset: s.preset[sessionID], SummaryError: errMsg}, nil
+}
+
+// FailSummaryAtRead is FailSummaryAtGeneration at read.Generation, refused
+// after a refinement since the read, as the store does.
+func (s *storeMock) FailSummaryAtRead(sessionID, errMsg string, read storage.SummaryRead) (storage.Session, error) {
+	if err := s.refused(sessionID, read, 0); err != nil {
+		return storage.Session{}, err
+	}
+	return s.FailSummaryAtGeneration(sessionID, errMsg, read.Generation)
+}
+
+// FailSummaryAtClaim is FailSummaryAtRead while claim's attempt is the
+// session's, as the store does.
+func (s *storeMock) FailSummaryAtClaim(sessionID, errMsg string, claim storage.SummaryClaim) (storage.Session, error) {
+	if err := s.refused(sessionID, storage.SummaryRead{Generation: claim.Generation, Revision: claim.Revision}, claim.Attempt); err != nil {
+		return storage.Session{}, err
+	}
+	return s.FailSummaryAtGeneration(sessionID, errMsg, claim.Generation)
 }
 
 func (s *storeMock) DeletionGeneration(sessionID string) (int, error) {
@@ -270,6 +344,10 @@ func (s *storeMock) PublishRefinementAtGeneration(sessionID, transcript, model s
 	s.refinedTranscript[sessionID] = transcript
 	s.canonicalTranscript[sessionID] = transcript
 	s.transcriptSource[sessionID] = storage.TranscriptSourceRefined
+	s.revision[sessionID]++
+	if s.summaryStatus[sessionID] != storage.SummaryRunning {
+		s.summaryStatus[sessionID] = storage.SummaryPending
+	}
 	s.segments[sessionID] = make([]transcribe.Segment, len(segments))
 	for i := range segments {
 		segment := &segments[i]
@@ -278,7 +356,7 @@ func (s *storeMock) PublishRefinementAtGeneration(sessionID, transcript, model s
 			TranscriptRevision: 1, RecordingPath: segment.RecordingPath, RecordingSHA256: segment.RecordingSHA256,
 		}
 	}
-	return 1, nil
+	return s.revision[sessionID], nil
 }
 
 // ClaimRefinement claims the refinement only while the session still names
@@ -334,15 +412,16 @@ func (s *storeMock) Canonicalize(sessionID string) (string, int, error) {
 
 // CanonicalizeForSummary is Canonicalize, with the transcript a summary
 // reads: the refined text, or each live segment after its speaker's label.
-func (s *storeMock) CanonicalizeForSummary(sessionID string) (string, string, int, error) {
+func (s *storeMock) CanonicalizeForSummary(sessionID string) (string, string, storage.SummaryRead, error) {
 	canonical, generation, err := s.Canonicalize(sessionID)
 	if err != nil {
-		return "", "", 0, err
+		return "", "", storage.SummaryRead{}, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	read := storage.SummaryRead{Generation: generation, Revision: s.revision[sessionID]}
 	if s.transcriptSource[sessionID] == "refined" {
-		return canonical, canonical, generation, nil
+		return canonical, canonical, read, nil
 	}
 	var b strings.Builder
 	for i := range s.segments[sessionID] {
@@ -352,7 +431,7 @@ func (s *storeMock) CanonicalizeForSummary(sessionID string) (string, string, in
 		b.WriteString(s.segments[sessionID][i].SpeakerLine())
 		b.WriteByte('\n')
 	}
-	return canonical, b.String(), generation, nil
+	return canonical, b.String(), read, nil
 }
 
 type recorderMock struct {

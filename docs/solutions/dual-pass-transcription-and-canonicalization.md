@@ -83,6 +83,24 @@ text, so it is summarized from the refined text without labels. The
 summarizer counts words and makes a title from the transcript without the
 labels (`transcribe.WithoutSpeakerLabels`).
 
+It also returns what it read at, `storage.SummaryRead`: the deletion
+generation and the refined revision. The summary's speaker map is keyed by the
+speaker numbers of that text, and a refinement numbers the voices anew without
+moving the generation. So a summary is stored with `UpdateSummaryAtRead`, or
+with `UpdateSummaryAtClaim` by a run that holds a summary attempt (a batch
+job's claim keeps the revision too), and a failure with `FailSummaryAtRead` or
+`FailSummaryAtClaim`; each refuses a run that read the text before the
+refinement (`ErrSummaryRevisionMoved`), which leaves the summary owed.
+`PublishRefinementAtGeneration` clears the session's speaker map, so the
+speaker filter answers no name of the old numbers, and makes the summary owed
+again (pending) unless one runs. At a session's end, once its summary run has
+ended, the manager makes the owed summary from the refined text
+(`summarizeIfOwed`), starting it only while it is still owed
+(`StartOwedSummary`), so a backlog that took it meanwhile keeps it. A batch
+result refused so puts its claim back to pending. `UpdateSummaryAtGeneration`,
+which reads no revision, keeps the map, as the repair of an old structured
+summary stores one.
+
 The canonical transcript has no labels while no segment carries a speaker's
 name. A meeting's session gets names in two steps. Each notes run of the
 meeting proposes names for its voices, from what was said and from the notes

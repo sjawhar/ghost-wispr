@@ -45,7 +45,7 @@ func newSummaryBatchSubmitter(store *storage.SQLiteStore, hub summaryBroadcaster
 			return "", 0, err
 		}
 
-		sessions, generations, emptyTranscripts, err := readBatchSummarySessions(store, sessionIDs)
+		sessions, reads, emptyTranscripts, err := readBatchSummarySessions(store, sessionIDs)
 		if err != nil {
 			return "", 0, err
 		}
@@ -81,7 +81,7 @@ func newSummaryBatchSubmitter(store *storage.SQLiteStore, hub summaryBroadcaster
 			if err != nil {
 				return fail(fmt.Errorf("start batch summary for %s: %w", session.ID, err))
 			}
-			claims[session.ID] = storage.SummaryClaim{Generation: generations[session.ID], Attempt: attempt}
+			claims[session.ID] = storage.SummaryClaim{Generation: reads[session.ID].Generation, Revision: reads[session.ID].Revision, Attempt: attempt}
 			started = append(started, session.ID)
 			taken = append(taken, session)
 		}
@@ -293,29 +293,30 @@ func pollStartupSummaryBatch(ctx context.Context, poll func(context.Context, str
 	}
 }
 
-// readBatchSummarySessions reads every submitted transcript and deletion
-// generation from the same SQLite row, so a delete cannot pair old text with a
-// newer generation. Each is submitted as a summary reads it, each segment
-// after its speaker's label (CanonicalizeForSummary). Sessions whose
+// readBatchSummarySessions reads every submitted transcript with its deletion
+// generation and refined revision from the same SQLite row, so a delete
+// cannot pair old text with a newer generation, nor a refinement old speaker
+// numbers with new ones. Each is submitted as a summary reads it, each
+// segment after its speaker's label (CanonicalizeForSummary). Sessions whose
 // transcript is empty are not submitted: emptyTranscripts maps each to the
 // generation read with its transcript.
-func readBatchSummarySessions(store *storage.SQLiteStore, sessionIDs []string) (sessions []summary.BatchSession, generations, emptyTranscripts map[string]int, err error) {
+func readBatchSummarySessions(store *storage.SQLiteStore, sessionIDs []string) (sessions []summary.BatchSession, reads map[string]storage.SummaryRead, emptyTranscripts map[string]int, err error) {
 	sessions = make([]summary.BatchSession, 0, len(sessionIDs))
-	generations = make(map[string]int, len(sessionIDs))
+	reads = make(map[string]storage.SummaryRead, len(sessionIDs))
 	emptyTranscripts = make(map[string]int)
 	for _, sessionID := range sessionIDs {
-		transcript, labeled, generation, err := store.CanonicalizeForSummary(sessionID)
+		transcript, labeled, read, err := store.CanonicalizeForSummary(sessionID)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("canonicalize batch summary input for %s: %w", sessionID, err)
 		}
 		if strings.TrimSpace(transcript) == "" {
-			emptyTranscripts[sessionID] = generation
+			emptyTranscripts[sessionID] = read.Generation
 			continue
 		}
 		sessions = append(sessions, summary.BatchSession{ID: sessionID, Transcript: labeled})
-		generations[sessionID] = generation
+		reads[sessionID] = read
 	}
-	return sessions, generations, emptyTranscripts, nil
+	return sessions, reads, emptyTranscripts, nil
 }
 
 // completeEmptySummaries completes, empty, the summary of each session whose
@@ -362,7 +363,7 @@ func applySummaryBatchResults(store *storage.SQLiteStore, hub summaryBroadcaster
 		}
 		if err := store.UpdateSummaryAtClaim(result.SessionID, result.Title, result.Summary, storage.SummaryCompleted, result.PresetName, result.SpeakerNames, result.Model, batchSession.SummaryClaim); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
-				if err := dropStaleBatchResult(store, batchName, result.SessionID); err != nil {
+				if err := dropStaleBatchResult(store, batchName, result.SessionID, batchSession.SummaryClaim); err != nil {
 					return succeeded, failed, err
 				}
 				failed++
@@ -404,7 +405,7 @@ func applySummaryBatchResults(store *storage.SQLiteStore, hub summaryBroadcaster
 func failBatchSummary(store *storage.SQLiteStore, hub summaryBroadcaster, batchName, sessionID string, claim storage.SummaryClaim, cause error) error {
 	kept, err := store.FailSummaryAtClaim(sessionID, fmt.Sprintf("summarization failed: %v", cause), claim)
 	if errors.Is(err, sql.ErrNoRows) {
-		return dropStaleBatchResult(store, batchName, sessionID)
+		return dropStaleBatchResult(store, batchName, sessionID, claim)
 	}
 	if err != nil {
 		return err
@@ -422,9 +423,15 @@ func failBatchSummary(store *storage.SQLiteStore, hub summaryBroadcaster, batchN
 // sessionID discarded, and logs it: the session's summary was started again
 // (the start's backlog after a restart, a Resummarize), or its transcript
 // changed, since the job claimed it, so the job's result or failure is not
-// the session's.
-func dropStaleBatchResult(store *storage.SQLiteStore, batchName, sessionID string) error {
-	slog.Warn("dropped a stale summary batch result: the session's summary was started again, or its transcript changed, since the job claimed it", "batch", batchName, "session_id", sessionID)
+// the session's. A claim that is still the session's summary attempt (a
+// refinement numbered the voices anew since the job read the text) is put
+// back to pending, so the summary stays owed rather than running with no
+// worker.
+func dropStaleBatchResult(store *storage.SQLiteStore, batchName, sessionID string, claim storage.SummaryClaim) error {
+	slog.Warn("dropped a stale summary batch result: the session's summary was started again, or its text changed, since the job claimed it", "batch", batchName, "session_id", sessionID)
+	if _, err := store.ReleaseSummary(sessionID, claim.Attempt); err != nil {
+		return err
+	}
 	return store.MarkSummaryBatchSessionDone(batchName, sessionID, batchResultDiscarded)
 }
 

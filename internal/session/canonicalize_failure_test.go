@@ -22,9 +22,9 @@ func (s *canonicalizeFailingStore) Canonicalize(string) (string, int, error) {
 	return "", 0, errors.New("canonicalize: disk I/O error")
 }
 
-func (s *canonicalizeFailingStore) CanonicalizeForSummary(string) (string, string, int, error) {
+func (s *canonicalizeFailingStore) CanonicalizeForSummary(string) (string, string, storage.SummaryRead, error) {
 	s.before()
-	return "", "", 0, errors.New("canonicalize: disk I/O error")
+	return "", "", storage.SummaryRead{}, errors.New("canonicalize: disk I/O error")
 }
 
 // A summary run whose transcript read fails after a segment deletion has

@@ -30,8 +30,20 @@ type Store interface {
 	CountSegments(sessionID string) (int, error)
 	// UpdateSummaryAtGeneration stores the summary and the model its provider
 	// reported only while generation is still the session's transcript
-	// generation.
+	// generation; the session keeps its speaker map.
 	UpdateSummaryAtGeneration(sessionID, title, summary, status, preset, speakerNames, model string, generation int) error
+	// UpdateSummaryAtRead stores a summary of the text read at read
+	// (CanonicalizeForSummary), with its speaker map; one read before a
+	// refinement numbered the voices anew is refused with
+	// storage.ErrSummaryRevisionMoved.
+	UpdateSummaryAtRead(sessionID, title, summary, status, preset, speakerNames, model string, read storage.SummaryRead) error
+	// UpdateSummaryAtClaim is UpdateSummaryAtRead while claim's attempt is
+	// still the session's summary attempt.
+	UpdateSummaryAtClaim(sessionID, title, summary, status, preset, speakerNames, model string, claim storage.SummaryClaim) error
+	// StartOwedSummary starts the summary, as StartSummary does, only while
+	// it is owed (pending), as after a refinement that numbered the voices
+	// anew; sql.ErrNoRows when it started none.
+	StartOwedSummary(sessionID string) (attempt int, err error)
 	// StartSummary marks the summary running; the session keeps its title
 	// and its last good summary until a new one is stored. It returns the
 	// summary attempt it started.
@@ -49,6 +61,12 @@ type Store interface {
 	// session, only while generation is still the session's transcript
 	// generation.
 	FailSummaryAtGeneration(sessionID, errMsg string, generation int) (storage.Session, error)
+	// FailSummaryAtRead is FailSummaryAtGeneration at read.Generation, and
+	// refuses a failure read before a refinement numbered the voices anew.
+	FailSummaryAtRead(sessionID, errMsg string, read storage.SummaryRead) (storage.Session, error)
+	// FailSummaryAtClaim is FailSummaryAtRead while claim's attempt is still
+	// the session's summary attempt.
+	FailSummaryAtClaim(sessionID, errMsg string, claim storage.SummaryClaim) (storage.Session, error)
 	// DeletionGeneration returns the session's transcript generation.
 	DeletionGeneration(sessionID string) (int, error)
 	// UpdateRefinementAtGeneration records a failed refinement while its
@@ -69,8 +87,8 @@ type Store interface {
 	Canonicalize(sessionID string) (transcript string, generation int, err error)
 	// CanonicalizeForSummary is Canonicalize, and also returns, from the same
 	// transaction, the transcript a summary reads: each segment after its
-	// speaker's label.
-	CanonicalizeForSummary(sessionID string) (canonical, labeled string, generation int, err error)
+	// speaker's label; and the generation and refined revision it read.
+	CanonicalizeForSummary(sessionID string) (canonical, labeled string, read storage.SummaryRead, err error)
 }
 
 type Recorder interface {

@@ -11,12 +11,14 @@ import (
 var ErrUnknownSummaryBatch = errors.New("this unit submitted no summary batch job of that name")
 
 // SummaryClaim is a summary batch job's claim of a session's summary: the
-// transcript generation its request read, and the summary attempt it
-// started (StartBatchSummary). The job's result or failure applies only
-// while both are still the session's (UpdateSummaryAtClaim,
-// FailSummaryAtClaim).
+// transcript generation and refined revision its request read
+// (SummaryRead), and the summary attempt it started (StartBatchSummary). The
+// job's result or failure applies only while the generation and the attempt
+// are still the session's (UpdateSummaryAtClaim, FailSummaryAtClaim).
+// Revision is -1 for a claim recorded before revisions were kept.
 type SummaryClaim struct {
 	Generation int
+	Revision   int
 	Attempt    int
 }
 
@@ -37,7 +39,7 @@ func (s *SQLiteStore) RecordSummaryBatch(batchName, provider string, claims map[
 	}
 	defer func() { _ = tx.Rollback() }()
 	for sessionID, claim := range claims {
-		if _, err := tx.Exec(`INSERT INTO summary_batches(batch_name, session_id, generation, attempt, provider) VALUES(?, ?, ?, ?, ?)`, batchName, sessionID, claim.Generation, claim.Attempt, provider); err != nil {
+		if _, err := tx.Exec(`INSERT INTO summary_batches(batch_name, session_id, generation, revision, attempt, provider) VALUES(?, ?, ?, ?, ?, ?)`, batchName, sessionID, claim.Generation, claim.Revision, claim.Attempt, provider); err != nil {
 			return fmt.Errorf("record summary batch %s session %s: %w", batchName, sessionID, err)
 		}
 	}
@@ -65,7 +67,7 @@ func (s *SQLiteStore) SummaryBatchProvider(batchName string) (string, error) {
 // SummaryBatchSessions returns every claim of batch job batchName and its
 // processing state, including after an application restart.
 func (s *SQLiteStore) SummaryBatchSessions(batchName string) (map[string]SummaryBatchSession, error) {
-	rows, err := s.db.Query(`SELECT session_id, generation, attempt, state FROM summary_batches WHERE batch_name = ?`, batchName)
+	rows, err := s.db.Query(`SELECT session_id, generation, revision, attempt, state FROM summary_batches WHERE batch_name = ?`, batchName)
 	if err != nil {
 		return nil, fmt.Errorf("query summary batch %s sessions: %w", batchName, err)
 	}
@@ -75,7 +77,7 @@ func (s *SQLiteStore) SummaryBatchSessions(batchName string) (map[string]Summary
 	for rows.Next() {
 		var sessionID string
 		var session SummaryBatchSession
-		if err := rows.Scan(&sessionID, &session.Generation, &session.Attempt, &session.State); err != nil {
+		if err := rows.Scan(&sessionID, &session.Generation, &session.Revision, &session.Attempt, &session.State); err != nil {
 			return nil, fmt.Errorf("scan summary batch %s session: %w", batchName, err)
 		}
 		sessions[sessionID] = session

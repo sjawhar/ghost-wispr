@@ -37,7 +37,7 @@ func TestASummaryReadsEachSegmentUnderItsSpeaker(t *testing.T) {
 			_, _ = segmentTestSession(t, store, "s")
 			tc.prepare(t, store)
 
-			canonical, summaryText, generation, err := store.CanonicalizeForSummary("s")
+			canonical, summaryText, read, err := store.CanonicalizeForSummary("s")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -48,8 +48,8 @@ func TestASummaryReadsEachSegmentUnderItsSpeaker(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if stored != canonical || strings.Contains(stored, "Speaker") || storedGeneration != generation {
-				t.Fatalf("stored canonical transcript %q at generation %d; want %q, unlabelled, at %d", stored, storedGeneration, canonical, generation)
+			if stored != canonical || strings.Contains(stored, "Speaker") || storedGeneration != read.Generation {
+				t.Fatalf("stored canonical transcript %q at generation %d; want %q, unlabelled, at %d", stored, storedGeneration, canonical, read.Generation)
 			}
 		})
 	}

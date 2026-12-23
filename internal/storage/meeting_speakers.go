@@ -50,27 +50,11 @@ type AttendeeNote struct {
 	Text   string
 }
 
-// migrateMeetingNames adds what the names of a meeting's voices need to the
-// meeting store: meetings.names_generation (meetingNamesHeld), and a trigger
-// that clears a member session's speaker map when a refinement numbers its
-// voices anew, since the map is keyed by the old numbers. A deletion, which
-// moves refined_revision with its own generation, clears the map itself.
+// migrateMeetingNames adds meetings.names_generation (meetingNamesHeld) to
+// the meeting store.
 func migrateMeetingNames(db *sql.DB) error {
 	if _, err := db.Exec(`ALTER TABLE meetings ADD COLUMN names_generation INTEGER NOT NULL DEFAULT -1`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 		return fmt.Errorf("add meetings.names_generation: %w", err)
-	}
-	for _, stmt := range []string{
-		`DROP TRIGGER IF EXISTS meetings_member_renumbered`,
-		`CREATE TRIGGER meetings_member_renumbered AFTER UPDATE OF refined_revision ON sessions
-		WHEN new.refined_revision IS NOT old.refined_revision AND new.deletion_generation IS old.deletion_generation
-			AND new.speaker_names != '{}' AND EXISTS (SELECT 1 FROM meeting_sessions WHERE session_id = new.id)
-		BEGIN
-			UPDATE sessions SET speaker_names = '{}' WHERE id = new.id;
-		END;`,
-	} {
-		if _, err := db.Exec(stmt); err != nil {
-			return fmt.Errorf("create the meeting names trigger: %w", err)
-		}
 	}
 	return nil
 }

@@ -120,9 +120,9 @@ func TestR4BatchStatesSurviveRestartBeforePoll(t *testing.T) {
 func TestR4BatchSubmitReadRefusesDeleteBetweenReadAndSubmit(t *testing.T) {
 	runParallel(t)
 	store, _, _, _ := r4BatchStore(t, "a")
-	sessions, generations, _, err := readBatchSummarySessions(store, []string{"a"})
+	sessions, reads, _, err := readBatchSummarySessions(store, []string{"a"})
 	if err != nil || len(sessions) != 1 || sessions[0].Transcript == "" {
-		t.Fatalf("batch input = sessions:%+v generations:%v err:%v", sessions, generations, err)
+		t.Fatalf("batch input = sessions:%+v reads:%v err:%v", sessions, reads, err)
 	}
 	segments, err := store.GetSegments("a")
 	if err != nil {
@@ -134,7 +134,7 @@ func TestR4BatchSubmitReadRefusesDeleteBetweenReadAndSubmit(t *testing.T) {
 	if _, err := store.StartSummary("a"); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateSummaryAtGeneration("a", "stale", sessions[0].Transcript, storage.SummaryCompleted, "default", "{}", "", generations["a"]); err == nil {
+	if err := store.UpdateSummaryAtGeneration("a", "stale", sessions[0].Transcript, storage.SummaryCompleted, "default", "{}", "", reads["a"].Generation); err == nil {
 		t.Fatal("batch submit retained a transcript after its generation changed")
 	}
 }
@@ -163,6 +163,39 @@ func TestR4StaleBatchResultIsNotBroadcast(t *testing.T) {
 	}
 	if state := r4BatchState(t, store, batchName, "a"); state != "discarded" {
 		t.Fatalf("stale batch state = %q, want discarded", state)
+	}
+}
+
+// TestABatchResultARefinementRefusedLeavesTheSummaryOwed fails if a batch
+// job's result, or its failure, for a session refined after the job read it
+// leaves the session's summary running with no worker, rather than owed
+// again (pending), or is announced. Session a has a result; b has none.
+func TestABatchResultARefinementRefusedLeavesTheSummaryOwed(t *testing.T) {
+	runParallel(t)
+	store, _, batchName, _ := r4BatchStore(t, "a", "b")
+	for _, id := range []string{"a", "b"} {
+		words := []storage.RefinedWord{{RecordingPath: "recording.mp3", RecordingSHA256: "h", Ordinal: 0, Text: "Refined words.", Speaker: 1, Start: 0, End: 1}}
+		if _, err := store.PublishRefinementAtGeneration(id, storage.RefinedTranscript(words), "nova-3", words, storage.BuildRefinedSegments(words), 0); err != nil {
+			t.Fatalf("refine %s: %v", id, err)
+		}
+		if session, err := store.GetSession(id); err != nil || session.SummaryStatus != storage.SummaryRunning {
+			t.Fatalf("control: after its refinement %s's summary is %q (%v), want the job's run still running", id, session.SummaryStatus, err)
+		}
+	}
+	hub := &r4BatchHub{}
+	published := 0
+	_, failed, err := applySummaryBatchResults(store, hub, func(string) { published++ }, batchName, []summary.BatchResult{{SessionID: "a", Title: "Stale", Summary: "Of the live words.", PresetName: "default", SpeakerNames: `{"0":{"name":"Wen"}}`}})
+	if err != nil || failed != 2 {
+		t.Fatalf("apply = failed:%d err:%v, want 2 nil", failed, err)
+	}
+	if len(hub.ready) != 0 || published != 0 {
+		t.Errorf("refused batch broadcast=%v published=%d, want neither", hub.ready, published)
+	}
+	for _, id := range []string{"a", "b"} {
+		session, err := store.GetSession(id)
+		if err != nil || session.SummaryStatus != storage.SummaryPending || session.SpeakerNames != "{}" || r4BatchState(t, store, batchName, id) != "discarded" {
+			t.Errorf("after the refused batch, %s's summary is %q with map %s (%v), batch state %q; want pending, {}, discarded", id, session.SummaryStatus, session.SpeakerNames, err, r4BatchState(t, store, batchName, id))
+		}
 	}
 }
 
