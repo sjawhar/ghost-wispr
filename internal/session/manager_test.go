@@ -192,6 +192,12 @@ func (s *storeMock) StartEmptySummary(sessionID string) (int, error) {
 	return s.StartSummary(sessionID)
 }
 
+// CompleteWithoutSummarizerAtGeneration completes the summary empty, as the
+// store does.
+func (s *storeMock) CompleteWithoutSummarizerAtGeneration(sessionID string, generation int) error {
+	return s.UpdateSummaryAtGeneration(sessionID, "", "", storage.SummaryCompleted, "", "{}", "", generation)
+}
+
 // ReleaseSummary puts the summary back to pending while attempt is still its
 // own and running, as the store does.
 func (s *storeMock) ReleaseSummary(sessionID string, attempt int) (bool, error) {

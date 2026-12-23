@@ -441,7 +441,9 @@ func (p *Publisher) PublishSessionEnded(ctx context.Context, sessionID string) e
 }
 
 // PublishSummaryReady sends a summary_ready event and tracks its delivery
-// state so the sweep sends a completed summary again after an outage.
+// state so the sweep sends a completed summary again after an outage. A
+// version Envoy already took is not sent again: an unchanged summary keeps
+// its version.
 func (p *Publisher) PublishSummaryReady(ctx context.Context, sessionID string) error {
 	if p == nil || p.client == nil || p.store == nil {
 		return nil
@@ -450,7 +452,7 @@ func (p *Publisher) PublishSummaryReady(ctx context.Context, sessionID string) e
 	if err != nil {
 		return fmt.Errorf("get session %s: %w", sessionID, err)
 	}
-	if !summaryCompleted(&sess) {
+	if !summaryCompleted(&sess) || sess.EnvoyPublishStatus == storage.EnvoyPublishPublished {
 		return nil
 	}
 	if strings.TrimSpace(sess.Summary) == "" {

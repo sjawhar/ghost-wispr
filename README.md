@@ -234,17 +234,20 @@ batch job's result or failure applies to a session only while the job's claim is
 session's summary attempt: a summary started since, as by the start's backlog after a restart
 (which polls only the batch job it submits itself), keeps the session, and the old job's result
 is dropped with a log line. `GET /api/batches/{name}` polls a job this unit submitted, and answers
-404 for any other. A backlog takes each session whose summary is pending, failed, or empty, and
-one the last run left running (the start makes it pending again), but never one whose summary is
-being made now: `POST /api/sessions/batch-backfill` or `POST /api/sessions/backfill` (always
-online) during the start's backlog summarizes each session once. A summary whose run ends with
-neither its summary nor its failure stored (the store refused the write, or the run failed
-otherwise) is pending again at once, so the next backlog of the same run takes it; only one the
-stop cut off waits for the next start. A backlog's summaries reach the
-page as they start, end and fail, as a Resummarize's do. Each model call of a summary has 3 minutes,
-and an OpenAI or Anthropic API answer at most 8192 tokens; an answer that begins as a JSON object
-but does not parse, such as one cut off at that limit, is asked again and never stored as the
-summary.
+404 for any other. A backlog takes each session whose summary is pending, failed, or empty because
+no summarizer made it (summaries were off when the session ended), and one the last run left
+running (the start makes it pending again), but never one whose summary is being made now:
+`POST /api/sessions/batch-backfill` or `POST /api/sessions/backfill` (always online) during the
+start's backlog summarizes each session once. A transcript with fewer words than
+`summarization.min_summary_words` (20 by default) gets its title alone and no summary text; that is
+its summary, and no backlog makes it again until a refinement, a merge or a deletion changes the
+transcript. A summary whose run ends with neither its summary nor its failure stored (the store
+refused the write, or the run failed otherwise) is pending again at once, so the next backlog of
+the same run takes it; only one the stop cut off waits for the next start. A backlog's summaries
+reach the page as they start, end and fail, as a Resummarize's do. Each model call of a summary has
+3 minutes, and an OpenAI or Anthropic API answer at most 8192 tokens; an answer that begins as a
+JSON object but does not parse, such as one cut off at that limit, is asked again and never stored
+as the summary.
 
 ### Text-to-speech
 

@@ -1037,7 +1037,8 @@ func (m *Manager) generateSummary(ctx context.Context, sessionID string, started
 	stored := false
 	if summarizer == nil {
 		// Without a summarizer the summary completes empty, which keeps the
-		// session's summary as it is. StartEmptySummary binds it to the
+		// session's summary as it is and leaves it owed, so the first backlog
+		// with a summarizer makes it. StartEmptySummary binds it to the
 		// current deletion generation, so that completion passes the
 		// generation fence after a segment deletion, and leaves the summary
 		// version and Envoy delivery state alone, so a summary Envoy already
@@ -1061,7 +1062,7 @@ func (m *Manager) generateSummary(ctx context.Context, sessionID string, started
 			m.triggerDriveSync(syncer, sessionID)
 			return
 		}
-		if err := m.store.UpdateSummaryAtGeneration(sessionID, "", "", storage.SummaryCompleted, "", "{}", "", generation); err != nil {
+		if err := m.store.CompleteWithoutSummarizerAtGeneration(sessionID, generation); err != nil {
 			m.logger.Error("failed to mark empty summary complete", "operation", "generate_summary", "session_id", sessionID, "error", err)
 		} else {
 			stored = true

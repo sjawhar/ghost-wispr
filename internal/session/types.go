@@ -40,6 +40,11 @@ type Store interface {
 	// one: the summary version and Envoy delivery state stay as they are. It
 	// returns the summary attempt it started.
 	StartEmptySummary(sessionID string) (attempt int, err error)
+	// CompleteWithoutSummarizerAtGeneration completes that summary with no
+	// text while generation is still the session's transcript generation:
+	// the session keeps its summary, and still owes one, which the first
+	// backlog with a summarizer makes.
+	CompleteWithoutSummarizerAtGeneration(sessionID string, generation int) error
 	// ReleaseSummary puts the summary back to pending while attempt is still
 	// its own and running, for a run that ended with nothing stored, and
 	// reports whether it did.

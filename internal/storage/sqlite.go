@@ -617,6 +617,13 @@ func (s *SQLiteStore) init(dbPath string) error {
 		// announces it, and every pass that takes sessions for that work
 		// leaves it out (ErrTestSession). 0 for every other session.
 		`ALTER TABLE sessions ADD COLUMN test_session INTEGER NOT NULL DEFAULT 0`,
+		// The transcript revision (refined_revision) whose text a summarizer
+		// last summarized, or -1 while none has: a summary completed while
+		// summaries were off, or before this was kept, which no stored field
+		// tells apart from a summarizer's. A completed summary with no text is
+		// owed (owedEmptySummary) unless it is a summarizer's of the current
+		// revision: a transcript too short to summarize gets its title alone.
+		`ALTER TABLE sessions ADD COLUMN summarized_revision INTEGER NOT NULL DEFAULT -1`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return fmt.Errorf("migration failed: %w", err)
@@ -1972,11 +1979,26 @@ func getSession(q querier, id string) (Session, error) {
 // summary and recording one that failed are StartSummary and
 // FailSummaryAtGeneration, which keep the last good summary.
 //
+// It records the session's transcript revision as the one a summarizer
+// summarized (summarized_revision): an empty summary, the title alone a
+// summarizer gives a transcript too short to summarize, is that transcript's
+// summary, which no backlog makes again until a refinement replaces the text
+// (owedEmptySummary).
+//
 // A changed completed summary not started by StartSummary (a batch result)
 // gets a new summary version when the session's current version may already
 // have been sent to Envoy, so Envoy does not drop it as a duplicate delivery.
 func (s *SQLiteStore) UpdateSummaryAtGeneration(sessionID, title, summary, status, preset, speakerNames, model string, generation int) error {
-	return s.updateSummary(sessionID, title, summary, status, preset, speakerNames, model, generation, "")
+	return s.updateSummary(sessionID, title, summary, status, preset, speakerNames, model, generation, true, "")
+}
+
+// CompleteWithoutSummarizerAtGeneration completes session id's summary with
+// no text, as an app with no summarizer does (StartEmptySummary), at
+// generation as UpdateSummaryAtGeneration stores one: the session keeps its
+// summary, and still owes one (owedEmptySummary), which the first backlog
+// with a summarizer makes.
+func (s *SQLiteStore) CompleteWithoutSummarizerAtGeneration(id string, generation int) error {
+	return s.updateSummary(id, "", "", SummaryCompleted, "", "{}", "", generation, false, "")
 }
 
 // UpdateSummaryAtClaim is UpdateSummaryAtGeneration for a summary batch
@@ -1986,13 +2008,13 @@ func (s *SQLiteStore) UpdateSummaryAtGeneration(sessionID, title, summary, statu
 // start's backlog after a restart, a Resummarize) is the session's: the
 // result stores nothing and returns sql.ErrNoRows.
 func (s *SQLiteStore) UpdateSummaryAtClaim(sessionID, title, summary, status, preset, speakerNames, model string, claim SummaryClaim) error {
-	return s.updateSummary(sessionID, title, summary, status, preset, speakerNames, model, claim.Generation, ` AND summary_attempt = ?`, claim.Attempt)
+	return s.updateSummary(sessionID, title, summary, status, preset, speakerNames, model, claim.Generation, true, ` AND summary_attempt = ?`, claim.Attempt)
 }
 
 // updateSummary is UpdateSummaryAtGeneration of a session that also meets
 // the SQL condition extra ("" for none, else " AND <condition>"), with its
-// arguments.
-func (s *SQLiteStore) updateSummary(sessionID, title, summary, status, preset, speakerNames, model string, generation int, extra string, extraArgs ...any) error {
+// arguments; summarized is false for a summary no summarizer made.
+func (s *SQLiteStore) updateSummary(sessionID, title, summary, status, preset, speakerNames, model string, generation int, summarized bool, extra string, extraArgs ...any) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("begin summary update for session %s: %w", sessionID, err)
@@ -2017,6 +2039,7 @@ func (s *SQLiteStore) updateSummary(sessionID, title, summary, status, preset, s
 		bumpVersion, EnvoyPublishPending,
 		status,
 		status, SummaryCompleted,
+		summarized,
 		sessionID,
 		generation,
 		SessionMerged,
@@ -2031,7 +2054,8 @@ func (s *SQLiteStore) updateSummary(sessionID, title, summary, status, preset, s
 		     summary_version = CASE WHEN ? THEN summary_version + 1 ELSE summary_version END,
 		     envoy_publish_status = CASE WHEN ? THEN ? ELSE envoy_publish_status END,
 		     summary_status = ?,
-		     summary_error = CASE WHEN ? = ? THEN '' ELSE summary_error END
+		     summary_error = CASE WHEN ? = ? THEN '' ELSE summary_error END,
+		     summarized_revision = CASE WHEN ? THEN refined_revision ELSE -1 END
 		 WHERE id = ? AND summary_generation = deletion_generation AND deletion_generation = ? AND status != ?`+extra,
 		args...,
 	)
@@ -2132,10 +2156,11 @@ func (s *SQLiteStore) startSummary(id, extra string) (int, error) {
 
 // StartEmptySummary marks session id's summary running for the current
 // transcript generation, as StartSummary does, for an app with no summarizer:
-// the summary it then completes is empty, which keeps the session's summary
-// as it is. So it neither moves the summary version nor queues the session
-// for Envoy again, and a summary Envoy already has is not sent at a new
-// version. It is a new summary attempt, as StartSummary's, which it returns.
+// the summary it then completes (CompleteWithoutSummarizerAtGeneration) is
+// empty, which keeps the session's summary as it is. So it neither moves the
+// summary version nor queues the session for Envoy again, and a summary Envoy
+// already has is not sent at a new version. It is a new summary attempt, as
+// StartSummary's, which it returns.
 func (s *SQLiteStore) StartEmptySummary(id string) (attempt int, err error) {
 	err = s.db.QueryRow(`UPDATE sessions SET summary_status = ?, summary_generation = deletion_generation, summary_attempt = summary_attempt + 1 WHERE id = ? AND status != ? RETURNING summary_attempt`,
 		SummaryRunning, id, SessionMerged).Scan(&attempt)
@@ -2149,13 +2174,14 @@ func (s *SQLiteStore) StartEmptySummary(id string) (attempt int, err error) {
 }
 
 // StartEmptySummaryAtGeneration marks session id's empty summary running only
-// while generation is still current and no completed summary owns it. A stale
-// empty writer must leave a newer completion alone. It is a new summary
-// attempt, as StartSummary's, which it returns.
+// while generation is still current and no completed summary owns it: one
+// completed while summaries were off still owes one (owedEmptySummary), and
+// is taken. A stale empty writer must leave a newer completion alone. It is a
+// new summary attempt, as StartSummary's, which it returns.
 func (s *SQLiteStore) StartEmptySummaryAtGeneration(id string, generation int) (attempt int, err error) {
 	err = s.db.QueryRow(`UPDATE sessions
 		SET summary_status = ?, summary_generation = deletion_generation, summary_attempt = summary_attempt + 1
-		WHERE id = ? AND deletion_generation = ? AND summary_status IN (?, ?, ?) AND status != ?
+		WHERE id = ? AND deletion_generation = ? AND (summary_status IN (?, ?, ?) OR (`+owedEmptySummary+`)) AND status != ?
 		RETURNING summary_attempt`,
 		SummaryRunning, id, generation, SummaryPending, SummaryFailed, SummaryRunning, SessionMerged).Scan(&attempt)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -2797,15 +2823,22 @@ func lastRawWrite(audioDir, sessionID string) (time.Time, bool) {
 	return info.ModTime().UTC(), true
 }
 
+// owedEmptySummary is the SQL condition of a completed summary with no text
+// that no summarizer made of the session's current transcript: one completed
+// while summaries were off, or one made of text a refinement has replaced
+// since (summarized_revision). A summarizer's empty summary of the current
+// text, too short to summarize, is that text's summary.
+const owedEmptySummary = `summary_status = 'completed' AND (summary IS NULL OR summary = '') AND summarized_revision != refined_revision`
+
 // backfillable is the SQL condition of a session whose summary a backfill
 // makes: an ended session whose summary is pending, failed, or completed
-// with no text. A running summary is being made now, by this run of the
-// app (one the last run left running is pending again from the start,
-// RecoverInterruptedSummaries), so a backfill leaves it to that run. A test
-// session is never summarized (CreateTestSession).
+// with no text that is still owed (owedEmptySummary). A running summary is
+// being made now, by this run of the app (one the last run left running is
+// pending again from the start, RecoverInterruptedSummaries), so a backfill
+// leaves it to that run. A test session is never summarized
+// (CreateTestSession).
 const backfillable = `status = 'ended' AND test_session = 0
-	AND (summary_status IN ('failed', 'pending')
-	     OR (summary_status = 'completed' AND (summary IS NULL OR summary = '')))`
+	AND (summary_status IN ('failed', 'pending') OR (` + owedEmptySummary + `))`
 
 // GetSessionsForBackfill returns the sessions whose summary a backfill
 // makes (backfillable), oldest first: the start's backlog, and POST
