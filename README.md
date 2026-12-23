@@ -858,7 +858,9 @@ one by itself; "Wispr, stop" ends any of them:
 
 A decision's status is one of decided, agreed direction, proposed, disputed, set aside and open.
 The meeting's notes, which its notes run makes after it ends, keep each item's owner, date,
-settlement and filed issue.
+settlement and filed issue. `deploy/pi/accept-practices.sh` runs the practices' acceptance on the
+office Pi, a scripted meeting played into the loopback microphone (the runbook's "Accept the meeting
+practices").
 
 When a requested write has the required information, Wispr proceeds without asking for a
 confirmation. It asks for information that is missing or ambiguous, such as the destination

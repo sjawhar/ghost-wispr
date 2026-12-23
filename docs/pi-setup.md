@@ -930,13 +930,20 @@ A setting of the build alone, such as one an acceptance step needs, goes on the 
 deploy/pi/branch-run.sh RUN_ID --env GHOST_WISPR_MIC_DEVICE=Loopback --env GHOST_WISPR_VOICE_ENABLED=true
 ```
 
-The same run also holds `ghost-wispr-citemscontrol-linux-arm64`, built with `-tags kws,citemscontrol`,
-which no release publishes. In that build the Envoy publisher sends no announcement of a meeting
-notes version whose notes are empty (the version a deletion, a merge or a later refinement makes)
-and records it as sent, so check `c-items` of
-`deploy/pi/accept-meeting.sh` can show that its count falls short. `--build citemscontrol` starts it
-in place of the ordinary build; `accept-meeting.sh --run RUN_ID RECORDING` does that itself, then
-goes back to the ordinary build for the checks.
+The same run also holds two control builds of the same commit, which no release publishes, each with
+its `.sha256`. `--build NAME` starts one in place of the ordinary build:
+
+- `ghost-wispr-citemscontrol-linux-arm64` (`-tags kws,citemscontrol`): its Envoy publisher sends no
+  announcement of a meeting notes version whose notes are empty (the version a deletion, a merge or
+  a later refinement makes) and records it as sent, so check `c-items` of
+  `deploy/pi/accept-meeting.sh` can show that its count falls short. `accept-meeting.sh --run
+  RUN_ID RECORDING` starts it itself, then goes back to the ordinary build for the checks.
+- `ghost-wispr-cfollowcontrol-linux-arm64` (`-tags kws,cfollowcontrol`): after each announcement of
+  a meeting's notes it copies them, unasked, to the meeting's first issue as the document
+  `cfollowcontrol-<meeting id>`, and logs "cfollowcontrol: meeting summary copied to Dispatch", so
+  check `c-follow` of `deploy/pi/accept-practices.sh` can show that its list of the Pi token's
+  writes sees an unasked write. `accept-practices.sh --run RUN_ID CLIPS` starts it itself, then
+  goes back to the ordinary build ("Accept the meeting practices").
 
 On the Pi, under the lock, the script writes the `--env` settings to a file of their own beside the
 binary, `$XDG_RUNTIME_DIR/ghost-wispr-branch/env` (mode 0600), and the unit reads that file after
@@ -2955,6 +2962,43 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     replaces. Copy the driver from a checkout of the branch that has the step, in the block at the
     start of this section, in place of a checkout of the commit the Pi runs, and run the same
     command before and after the Pi updates.
+
+## Accept the meeting practices
+
+`deploy/pi/accept-practices.sh` runs the office parts of the meeting practices' checks `c-wrap`,
+`c-start` and `c-follow` on the Pi: it plays a scripted office meeting into the loopback microphone,
+clip by clip, and reads what Ghost Wispr played (the voice timing log in the journal), kept (the
+voice record and the meetings on its API) and wrote to Dispatch with its own token. The Pi reads
+Dispatch itself, with its token, which never leaves it. A member runs it from a tailnet device, in
+a checkout of the pull request, outside meetings; no agent runs it against the office Pi.
+
+1. `sudo modprobe snd-aloop` on the Pi, as in "Inject speech for acceptance".
+2. Put the clips on the Pi, in a directory of their own, with the script they are synthesized
+   from, `deploy/pi/testdata/accept-practices/script.json`, as `script.json` beside them: one WAV a
+   line of the script, named as the script names it. The script is an invented meeting; every write
+   it asks for goes to the sandbox issue it names, and its ask goes to a person Dispatch's people
+   directory cannot match, so the ask is refused and no real person gets it.
+3. With `gh` signed in, as "Run a pull request's build" says, run the driver with the pull
+   request's Release run, where `CLIPS` is the clips' directory on the Pi, an absolute path:
+
+   ```bash
+   deploy/pi/accept-practices.sh --run RUN_ID CLIPS
+   ```
+
+   It starts the run's cfollowcontrol build, plays the script's follow meeting into it for
+   `c-follow`'s control, stops it, then starts the run's ordinary build and plays the follow meeting
+   again and the main meeting. Each meeting ends, and has its notes, before the next starts; the
+   follow meeting closes 10 minutes after its last speech, so each of its two plays takes more than
+   10 minutes. Without `--run`, the ordinary build must already run with the loopback microphone and
+   the voice on as GPT-Live, and `c-follow`'s control is `UNKNOWN`.
+
+Each check prints a `PASS`, `FAILED` or `UNKNOWN` line, and each check row its verdict; the whole
+output goes to the log the last line names. `UNKNOWN` means the driver could not see what a check
+looks for, such as a journal that dropped lines or a list of writes that does not show the writes
+the room asked for; fix what the line names and run again. `deploy/pi/accept-practices.sh --help`
+says what each check reads and its bounds. `c-follow` prints each write of the Pi's token in the
+follow meeting's span, one a line, in the form its list of writes keeps: event id, time, type,
+issue and actor.
 
 ## Accept slice 1
 

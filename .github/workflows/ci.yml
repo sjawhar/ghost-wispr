@@ -274,7 +274,7 @@ jobs:
               deploy/pi/claim_tailnet_name_test.sh deploy/pi/accept_slice1_test.sh deploy/pi/wait_for_time_sync_test.sh
               deploy/pi/recording_times_test.sh deploy/bridge/release_images_test.sh deploy/pi/auth_report_test.sh
               deploy/pi/callfault_run_test.sh deploy/pi/branch_run_test.sh deploy/pi/ci_deploy_tests_test.sh
-              deploy/pi/accept_meeting_test.sh
+              deploy/pi/accept_meeting_test.sh deploy/pi/accept_practices_test.sh
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 

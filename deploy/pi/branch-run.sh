@@ -4,7 +4,7 @@
 # build"). A member runs it from a tailnet device, in a checkout, with gh signed in to GitHub; no
 # agent runs it against the office Pi.
 #
-#   deploy/pi/branch-run.sh RUN_ID [--build citemscontrol] [--env KEY=VALUE]...
+#   deploy/pi/branch-run.sh RUN_ID [--build citemscontrol|cfollowcontrol] [--env KEY=VALUE]...
 #
 # RUN_ID is a run of the Release workflow (.github/workflows/release.yml) for a pull request: the
 # number after /actions/runs/ in the run's URL. With gh it reads the run, and refuses one that is
@@ -22,11 +22,12 @@
 # (callfault-run.sh), which takes the release's place too, or while another run, of either script,
 # holds the lock. It touches nothing else on the Pi but the file of the run's own settings (below).
 #
-# With --build citemscontrol it takes the artifact's ghost-wispr-citemscontrol-linux-arm64 in place
-# of ghost-wispr-linux-arm64, checked against its own .sha256, and runs it in the same way: the
-# test build of the same commit (-tags kws,citemscontrol) that sends no announcement of a meeting
-# notes version whose notes are empty, which the control of deploy/pi/accept-meeting.sh's c-items
-# needs.
+# With --build NAME it takes the artifact's control build ghost-wispr-NAME-linux-arm64 in place of
+# ghost-wispr-linux-arm64, checked against its own .sha256, and runs it in the same way: a test build
+# of the same commit. citemscontrol (-tags kws,citemscontrol) sends no announcement of a meeting notes
+# version whose notes are empty, which the control of deploy/pi/accept-meeting.sh's c-items needs;
+# cfollowcontrol (-tags kws,cfollowcontrol) copies each meeting's notes, unasked, to the meeting's
+# issue, which the control of deploy/pi/accept-practices.sh's c-follow needs.
 #
 # Each --env KEY=VALUE is a setting of the build alone, such as one an acceptance step needs
 # (docs/pi-setup.md, "Accept the meeting voice"). The Pi's side writes them, under the lock, to a
@@ -45,7 +46,7 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 readonly script_dir
 
 usage_error() {
-  printf 'branch-run: %s\nusage: deploy/pi/branch-run.sh RUN_ID [--build citemscontrol] [--env KEY=VALUE]...\n' "$1" >&2
+  printf 'branch-run: %s\nusage: deploy/pi/branch-run.sh RUN_ID [--build citemscontrol|cfollowcontrol] [--env KEY=VALUE]...\n' "$1" >&2
   exit 2
 }
 
@@ -80,9 +81,10 @@ run_id='' binary='' settings='' keys=()
 while (($# > 0)); do
   case $1 in
     --build)
-      (($# >= 2)) || usage_error '--build takes the name of a build: citemscontrol'
+      (($# >= 2)) || usage_error '--build takes the name of a build: citemscontrol or cfollowcontrol'
       [[ -z $binary ]] || usage_error 'takes one --build'
-      [[ $2 == citemscontrol ]] || usage_error "--build $(printf '%q' "$2"): no such build of the artifact; the one build --build takes is citemscontrol"
+      [[ $2 == citemscontrol || $2 == cfollowcontrol ]] \
+        || usage_error "--build $(printf '%q' "$2"): no such build of the artifact; the builds --build takes are citemscontrol and cfollowcontrol"
       binary=ghost-wispr-$2-linux-arm64
       shift 2
       ;;

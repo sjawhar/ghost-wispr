@@ -1,0 +1,60 @@
+{
+  "issue": "INFRA-9530",
+  "project": "INFRA",
+  "requester": "Dana",
+  "unknown_person": "Thaddeus Wrenhollow",
+  "earlier_items": [
+    {"words": "movers", "past_due": true},
+    {"words": "parking", "past_due": false}
+  ],
+  "decisions": [
+    {"words": "third floor", "status": "decided"},
+    {"words": "Harbour Hall", "status": "proposed"}
+  ],
+  "actions": [
+    {"words": "chairs"},
+    {"words": "keys"},
+    {"words": "boxes"}
+  ],
+  "questions": [
+    {"words": "loading dock"}
+  ],
+  "follow": [
+    {"file": "follow-01.wav", "speaker": "Dana", "wait": 0, "step": "meeting_issue", "text": "Hey Wispr. This meeting is about INFRA-9530."},
+    {"file": "follow-02.wav", "speaker": "Dana", "wait": "quiet", "text": "A short check-in on the office move before tomorrow's planning."},
+    {"file": "follow-03.wav", "speaker": "Dana", "wait": 3, "text": "Priya, booking the movers was due yesterday, and it is still open."},
+    {"file": "follow-04.wav", "speaker": "Priya", "wait": 3, "text": "Yes, I still owe the movers booking. It was due yesterday."},
+    {"file": "follow-05.wav", "speaker": "Marcus", "wait": 3, "text": "I will sort out the parking permits for the new building by next Friday."},
+    {"file": "follow-06.wav", "speaker": "Dana", "wait": 3, "text": "Good. That is all for today."}
+  ],
+  "main": [
+    {"file": "main-01.wav", "speaker": "Dana", "wait": 0, "text": "Let's begin. We are planning the move to the new office."},
+    {"file": "main-02.wav", "speaker": "Marcus", "wait": 3, "text": "We should open an issue for the broken lift in the old building."},
+    {"file": "main-03.wav", "speaker": "Priya", "wait": 3, "text": "Agreed, someone should file that."},
+    {"file": "main-04.wav", "speaker": "Dana", "wait": 5, "step": "meeting_issue", "text": "Hey Wispr. This meeting is about INFRA-9530."},
+    {"file": "main-05.wav", "speaker": "Dana", "wait": "quiet", "step": "opening", "text": "Hey Wispr. Start the meeting."},
+    {"file": "main-06.wav", "speaker": "Dana", "wait": "quiet", "text": "For the desks, I think we take the third floor. Is everyone fine with that?"},
+    {"file": "main-07.wav", "speaker": "Priya", "wait": 3, "text": "Yes. The desks go on the third floor."},
+    {"file": "main-08.wav", "speaker": "Marcus", "wait": 3, "text": "For the farewell party I would propose Harbour Hall, but let's not decide today."},
+    {"file": "main-09.wav", "speaker": "Dana", "wait": 3, "text": "Priya, can you order the new chairs by Thursday?"},
+    {"file": "main-10.wav", "speaker": "Priya", "wait": 3, "text": "Yes, I will order the chairs by Thursday."},
+    {"file": "main-11.wav", "speaker": "Marcus", "wait": 3, "text": "I will collect the old door keys."},
+    {"file": "main-12.wav", "speaker": "Dana", "wait": 3, "text": "Somebody needs to label the moving boxes."},
+    {"file": "main-13.wav", "speaker": "Priya", "wait": 3, "text": "Does the new building have a loading dock? Nobody here knows."},
+    {"file": "main-14.wav", "speaker": "Dana", "wait": 5, "step": "decided", "text": "Hey Wispr. What have we decided?"},
+    {"file": "main-15.wav", "speaker": "Dana", "wait": "quiet", "step": "wrap_up", "text": "Hey Wispr. Wrap up."},
+    {"file": "main-16.wav", "speaker": "Dana", "wait": "answer", "text": "Yes, both decisions are right."},
+    {"file": "main-17.wav", "speaker": "Priya", "wait": "answer", "text": "Yes, the chairs are mine, by Thursday."},
+    {"file": "main-18.wav", "speaker": "Marcus", "wait": "answer", "text": "Yes, the keys are mine, by Friday."},
+    {"file": "main-19.wav", "speaker": "Dana", "wait": "answer", "text": "I will take the moving boxes, by next Monday."},
+    {"file": "main-20.wav", "speaker": "Marcus", "wait": "answer", "text": "I will find out about the loading dock."},
+    {"file": "main-21.wav", "speaker": "Dana", "wait": "quiet", "step": "decided_again", "text": "Hey Wispr. What have we decided?"},
+    {"file": "main-22.wav", "speaker": "Dana", "wait": "during", "step": "stop", "text": "Hey Wispr. Stop."},
+    {"file": "main-23.wav", "speaker": "Dana", "wait": "quiet", "step": "notes", "text": "Hey Wispr. Dana here. Put the notes on INFRA-9530."},
+    {"file": "main-24.wav", "speaker": "Dana", "wait": "quiet", "step": "file_these", "text": "Hey Wispr. Dana here. File these."},
+    {"file": "main-25.wav", "speaker": "Dana", "wait": "quiet", "step": "first_issue", "text": "Hey Wispr. Dana here. Start an issue in INFRA under INFRA-9530: book the cleaners for the old office."},
+    {"file": "main-26.wav", "speaker": "Dana", "wait": "quiet", "step": "second_issue", "text": "Hey Wispr. Dana here. Start an issue in INFRA under INFRA-9530: order a second coffee machine."},
+    {"file": "main-27.wav", "speaker": "Dana", "wait": "quiet", "step": "undo", "text": "Hey Wispr. Undo that."},
+    {"file": "main-28.wav", "speaker": "Dana", "wait": "quiet", "step": "ask", "text": "Hey Wispr. Dana here. Ask Thaddeus Wrenhollow on INFRA-9530 whether he owns the cleaners issue."}
+  ]
+}

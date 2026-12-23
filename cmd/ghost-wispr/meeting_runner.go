@@ -21,8 +21,9 @@ type meetingNotesRecoverer interface {
 // newMeetingRunner is the meeting runner over the unit's parts: notes by the
 // summarizer of the settings saved last, none while summaries are off;
 // documents by documents, nil while the unit cannot write to Dispatch;
-// announcements by the Envoy publisher the settings choose; and the sync by
-// the Drive syncer, while sync is on.
+// announcements by the Envoy publisher the settings choose (and, in the
+// cfollowcontrol build alone, a copy of the notes: announceMeetingNotes); and
+// the sync by the Drive syncer, while sync is on.
 func newMeetingRunner(store session.MeetingStore, summaries *summarizers, documents session.DocumentWriter, envoyEvents *envoyPublishing, drive *driveSync, logger *slog.Logger) *session.MeetingRunner {
 	return &session.MeetingRunner{
 		Store: store,
@@ -33,7 +34,7 @@ func newMeetingRunner(store session.MeetingStore, summaries *summarizers, docume
 			return nil
 		},
 		Documents: func() session.DocumentWriter { return documents },
-		Announce:  envoyEvents.announceMeeting,
+		Announce:  announceMeetingNotes(envoyEvents.announceMeeting, store, documents, logger),
 		Sync: func(ctx context.Context) error {
 			if syncer := drive.Get(); syncer != nil {
 				return syncer.SyncMeetings(ctx)

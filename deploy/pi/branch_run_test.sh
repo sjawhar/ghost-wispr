@@ -9,10 +9,10 @@
 # run holds the lock of the temporary units (pi-lib.sh) from its last check of ghost-wispr-branch
 # and ghost-wispr-callfault through its unit's start: another run, of either script, can neither
 # replace the binary this run checked nor start its own unit beside this one. With --build
-# citemscontrol it starts the artifact's ghost-wispr-citemscontrol-linux-arm64 in the same way,
-# checked against its own .sha256. Each --env setting reaches the build's unit alone, in a file of
-# its own that the unit reads after the release's .env, written as systemd reads it back byte for
-# byte; an --env whose key is no plain name, or whose value holds a line break, is refused before
+# citemscontrol or --build cfollowcontrol it starts the artifact's control build of that name in the
+# same way, checked against its own .sha256. Each --env setting reaches the build's unit alone, in a
+# file of its own that the unit reads after the release's .env, written as systemd reads it back byte
+# for byte; an --env whose key is no plain name, or whose value holds a line break, is refused before
 # GitHub and the Pi.
 #
 # The fakes: ssh runs the remote command here; gh serves fixture workflow runs and their artifact;
@@ -264,7 +264,7 @@ readonly good_run
 serve_run() { jq "$1" <<<"$good_run" >"$TEST_RUNS/$run_id.json"; }
 
 # The run's artifact, as release.yml uploads it: the pull request's build and its .sha256, beside
-# the callfault build, the citemscontrol build, the deploy tarball, each with its own .sha256, and
+# the callfault build, the two control builds, the deploy tarball, each with its own .sha256, and
 # the notices. The build: `help` exits 0 and runs no recorder, as ghost-wispr's does;
 # TEST_BINARY_BROKEN makes each run fail, as a binary that cannot run on the Pi does, and with
 # TEST_RIVAL the rival tries its start while `help` runs. Its runs are events, so their order against
@@ -290,16 +290,22 @@ cat >"$build/ghost-wispr-citemscontrol-linux-arm64" <<'EOF'
 #!/usr/bin/env bash
 printf 'citemscontrol binary %s\n' "$*" >>"$TEST_LOG/events"
 EOF
+cat >"$build/ghost-wispr-cfollowcontrol-linux-arm64" <<'EOF'
+#!/usr/bin/env bash
+printf 'cfollowcontrol binary %s\n' "$*" >>"$TEST_LOG/events"
+EOF
 printf 'not a tarball\n' >"$build/ghost-wispr-pi-deploy.tar.gz"
 printf 'notices\n' >"$build/THIRD_PARTY_NOTICES.md"
 (cd -- "$build" && for file in ghost-wispr-linux-arm64 ghost-wispr-callfault-linux-arm64 ghost-wispr-citemscontrol-linux-arm64 \
-  ghost-wispr-pi-deploy.tar.gz; do
+  ghost-wispr-cfollowcontrol-linux-arm64 ghost-wispr-pi-deploy.tar.gz; do
   sha256sum "$file" >"$file.sha256"
 done)
 binary_sum=$(cut -d' ' -f1 <"$build/ghost-wispr-linux-arm64.sha256")
 readonly binary_sum
 citemscontrol_sum=$(cut -d' ' -f1 <"$build/ghost-wispr-citemscontrol-linux-arm64.sha256")
 readonly citemscontrol_sum
+cfollowcontrol_sum=$(cut -d' ' -f1 <"$build/ghost-wispr-cfollowcontrol-linux-arm64.sha256")
+readonly cfollowcontrol_sum
 readonly artifact=$TEST_RUNS/$run_id.artifact
 serve_artifact() {
   rm -rf -- "$artifact"
@@ -834,6 +840,25 @@ refused 'ghost-wispr-citemscontrol-linux-arm64 of run 1234567890 has sha256' --b
 grep -Fq 'does not match its .sha256' "$work/out" || fail "the output does not say the binary does not match: $(<"$work/out")"
 ! grep -Fq 'cat >' "$TEST_LOG/ssh" || fail 'the run copied a file to the Pi'
 
+# --build cfollowcontrol: the artifact's cfollowcontrol build, checked against its own .sha256, takes
+# the release's place in the same way.
+start_case "--build cfollowcontrol starts the run's cfollowcontrol build in the release's place"
+run_script "$run_id" --build cfollowcontrol --env GHOST_WISPR_MIC_DEVICE=Loopback || fail "exit $?: $(<"$work/out")"
+[[ $(events) == 'cfollowcontrol binary help|stop ghost-wispr.service|run ghost-wispr-branch.service' ]] \
+  || fail "the Pi saw [$(events)], not the cfollowcontrol build's help, the release's stop, and then the branch unit's start"
+[[ -x $runtime_bin && $(sha256sum <"$runtime_bin" | cut -d' ' -f1) == "$cfollowcontrol_sum" ]] \
+  || fail "the Pi's $runtime_bin is not the run's ghost-wispr-cfollowcontrol-linux-arm64, executable"
+[[ $(systemd_reads "$settings_file") == GHOST_WISPR_MIC_DEVICE=Loopback ]] \
+  || fail "the cfollowcontrol build's settings are [$(cat -- "$settings_file")], not the run's --env"
+grep -Fq "runs ghost-wispr-cfollowcontrol-linux-arm64 of run $run_id" "$work/out" \
+  || fail "the output does not name the cfollowcontrol build: $(<"$work/out")"
+
+start_case 'an artifact with no cfollowcontrol build is refused for --build cfollowcontrol'
+rm -f -- "$artifact/ghost-wispr-cfollowcontrol-linux-arm64" "$artifact/ghost-wispr-cfollowcontrol-linux-arm64.sha256"
+refused 'the artifact ghost-wispr-linux-arm64 of run 1234567890 has no ghost-wispr-cfollowcontrol-linux-arm64 and ghost-wispr-cfollowcontrol-linux-arm64.sha256' \
+  --build cfollowcontrol
+! grep -Fq 'cat >' "$TEST_LOG/ssh" || fail 'the run copied a file to the Pi'
+
 # A setting given without --env, as a second argument (Sol's review of #245 at 05ea9cb3): refused, and
 # its value, which may be a secret, never printed.
 start_case 'a setting given without --env is refused, and its value not printed'
@@ -909,7 +934,8 @@ read_back=$(systemd_reads "$settings_file") || fail "systemd cannot read $settin
 start_case 'a usage error changes nothing'
 for args in '' '--run' '--bogus' 'abc' '12 34' '12;id' '-1' '1234567890 --env' '--env=GHOST_WISPR_X=1 1234567890' \
   '1234567890 --build' '1234567890 --build callfault' '1234567890 --build=citemscontrol' \
-  '1234567890 --build citemscontrol --build citemscontrol'; do
+  '1234567890 --build citemscontrol --build citemscontrol' '1234567890 --build citemscontrol --build cfollowcontrol' \
+  '1234567890 --build=cfollowcontrol' '1234567890 --build CFOLLOWCONTROL'; do
   rc=0
   # shellcheck disable=SC2086 # each case is its words
   run_script $args || rc=$?
