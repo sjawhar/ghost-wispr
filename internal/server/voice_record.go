@@ -199,11 +199,16 @@ func voiceExchanges(items []storage.VoiceItem) []*voiceExchangeView {
 			exchange := of(item)
 			exchange.Heard = append(exchange.Heard, voiceWordsView{ID: item.ID, At: item.At, Text: item.Text, Held: item.Held})
 		case "said":
-			exchange := of(item)
 			// A said row keeps the spaces GPT-Live sent around its words, for
-			// storage.HeldResults to join rows; the page, which shows text as
-			// said (white-space: pre-wrap), shows the words.
-			words := voiceWordsView{ID: item.ID, At: item.At, Text: strings.TrimSpace(item.Text), Held: item.Held}
+			// storage.HeldResults to join rows, and a row can hold a space
+			// alone; the page, which shows text as said (white-space:
+			// pre-wrap), shows the words, and no line for a row with none.
+			text := strings.TrimSpace(item.Text)
+			if text == "" {
+				continue
+			}
+			exchange := of(item)
+			words := voiceWordsView{ID: item.ID, At: item.At, Text: text, Held: item.Held}
 			switch item.Status {
 			case "":
 				exchange.Said = append(exchange.Said, words)

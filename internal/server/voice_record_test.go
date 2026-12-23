@@ -155,16 +155,24 @@ func TestVoiceRecordSeparatesUncertainSpeechAfterSessionEnd(t *testing.T) {
 // TestThePageShowsSaidWordsWithoutTheirEdgeSpaces fails if a said row the
 // record keeps with the spaces GPT-Live sent around its words reaches the
 // page with them, heard, held or not confirmed: the page keeps spaces as said.
+// It fails too if a row of spaces alone shows, as a line with no words or an
+// exchange of its own.
 func TestThePageShowsSaidWordsWithoutTheirEdgeSpaces(t *testing.T) {
 	store := voiceRecordStore(t, "dispatch://INFRA-9")
 	from, to := recordStart.Add(2*time.Minute), recordStart.Add(2*time.Minute+time.Second)
-	for _, status := range []string{"", storage.VoiceDeliveryHeld, storage.VoiceDeliveryUnknown} {
+	add := func(exchange int, text, status string) {
+		t.Helper()
 		if _, inserted, err := store.AddVoiceItem(storage.VoiceItem{
-			SessionID: recordSession, Exchange: 4, At: to, HeardFrom: &from, HeardTo: &to,
-			Kind: "said", Text: "  It ships Friday. ", Status: status, Held: status == storage.VoiceDeliveryHeld,
+			SessionID: recordSession, Exchange: exchange, At: to, HeardFrom: &from, HeardTo: &to,
+			Kind: "said", Text: text, Status: status, Held: status == storage.VoiceDeliveryHeld,
 		}); err != nil || !inserted {
-			t.Fatalf("add said words of status %q: inserted=%t err=%v", status, inserted, err)
+			t.Fatalf("add said %q of status %q: inserted=%t err=%v", text, status, inserted, err)
 		}
+	}
+	for _, status := range []string{"", storage.VoiceDeliveryHeld, storage.VoiceDeliveryUnknown} {
+		add(4, "  It ships Friday. ", status)
+		add(4, " ", status)
+		add(5, " ", status)
 	}
 	rr := getVoiceRecord(t, store, recordSession)
 	if rr.Code != http.StatusOK {
@@ -184,6 +192,9 @@ func TestThePageShowsSaidWordsWithoutTheirEdgeSpaces(t *testing.T) {
 	}
 	var got []string
 	for _, exchange := range page {
+		if exchange.Exchange == 5 {
+			t.Fatalf("an exchange of spaces alone shows: %+v", exchange)
+		}
 		if exchange.Exchange != 4 {
 			continue
 		}
