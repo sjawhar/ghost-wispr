@@ -61,9 +61,7 @@ describe('VoiceSettings', () => {
       'vertex/gemini-3.8-flash-tts',
     )
     expect((screen.getByLabelText('Text-to-speech voice') as HTMLInputElement).value).toBe('Kore')
-    expect(
-      screen.getByText(/^Other speech \(POST \/api\/tts\/speak\) speaks with it/),
-    ).toBeTruthy()
+    expect(screen.getByText(/^Other speech \(POST \/api\/tts\/speak\) speaks with it/)).toBeTruthy()
     expect(screen.queryByLabelText('Gemini')).toBeNull()
     expect(screen.queryByLabelText('Aura')).toBeNull()
   })
