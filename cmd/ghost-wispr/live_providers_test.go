@@ -254,34 +254,22 @@ func TestLiveEveryRoleReachesItsProvider(t *testing.T) {
 }
 
 // openLiveSession opens v's session, which its provider must take, with a
-// speaker output that plays nothing, and closes it. The wait ends when Open
-// returns; dgagenttest.Wait only guards a hang, as a test server's Open has no
-// handshake bound (dgagenttest.NoOpenBound).
+// speaker output that plays nothing, and closes it. Its bound only guards a
+// hang, as a test server's Open has no handshake bound
+// (dgagenttest.NoOpenBound).
 func openLiveSession(ctx context.Context, t *testing.T, name string, v voice.Voice) {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, dgagenttest.Wait)
+	defer cancel()
 	out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return nil, 0, context.Canceled }})
 	defer func() { _ = out.Close() }()
-	type result struct {
-		c   voice.Conversation
-		err error
-	}
-	opened := make(chan result, 1)
 	start := time.Now()
-	go func() {
-		c, err := v.Open(ctx, &voice.Start{SessionID: "live-providers", Out: out})
-		opened <- result{c, err}
-	}()
-	var r result
-	select {
-	case r = <-opened:
-	case <-time.After(dgagenttest.Wait):
-		t.Fatalf("%s: Open did not return", name)
+	c, err := v.Open(ctx, &voice.Start{SessionID: "live-providers", Out: out})
+	t.Logf("%s: the session opened in %v (err %v)", name, time.Since(start).Round(time.Millisecond), err)
+	if err != nil {
+		t.Fatalf("%s: the provider did not take the session: %v", name, err)
 	}
-	t.Logf("%s: the session opened in %v (err %v)", name, time.Since(start).Round(time.Millisecond), r.err)
-	if r.err != nil {
-		t.Fatalf("%s: the provider did not take the session: %v", name, r.err)
-	}
-	if err := r.c.Close(); err != nil {
+	if err := c.Close(); err != nil {
 		t.Errorf("%s: close: %v", name, err)
 	}
 }

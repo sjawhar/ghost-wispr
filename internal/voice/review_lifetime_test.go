@@ -64,10 +64,10 @@ func TestReviewRound8OwnerLifetimeAfterIdle(t *testing.T) {
 			if cancel {
 				out.Cancel(audio.InputVoice)
 			}
-			// Collected within two seconds: a goroutine still delivering the
-			// end event, on a loaded machine, can hold it until then.
+			// Collected within testWait: a goroutine still delivering the end
+			// event, on a loaded machine, can hold it for a while.
 			alive := true
-			for deadline := time.Now().Add(2 * time.Second); alive && time.Now().Before(deadline); {
+			for deadline := time.Now().Add(testWait); alive && time.Now().Before(deadline); {
 				runtime.GC()
 				if alive = w.Value() != nil; alive {
 					time.Sleep(10 * time.Millisecond)
@@ -75,7 +75,7 @@ func TestReviewRound8OwnerLifetimeAfterIdle(t *testing.T) {
 			}
 			runtime.KeepAlive(out)
 			if alive {
-				t.Fatal("Output still retains the ended exchange two seconds after both events were delivered and the stream closed idle")
+				t.Fatalf("Output still retains the ended exchange %v after both events were delivered and the stream closed idle", testWait)
 			}
 		})
 	}

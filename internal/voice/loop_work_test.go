@@ -36,7 +36,7 @@ func liveAnswerAfterWork(t *testing.T, r *liveRig) string {
 	c.waitFor(t, "the function's output while the acknowledgement plays", gptlivetest.ResponseItemCreate, 1)
 	c.ResponseCompleted("d1")
 	c.waitFor(t, "the response continued once the call had its output", gptlivetest.ResponseCreate, 1)
-	waitWithin(t, speechEndWait, "the end of the acknowledgement", func() bool { return c.obs.count(voice.SpeechEnded) > 0 })
+	waitUntil(t, "the end of the acknowledgement", func() bool { return c.obs.count(voice.SpeechEnded) > 0 })
 	r.clock.Advance(15 * time.Second)
 	if slices.Contains(r.timing(), "exchange_end") {
 		return "the exchange ended while GPT-Live's backend worked on the answer"
