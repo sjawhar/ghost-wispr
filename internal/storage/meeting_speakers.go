@@ -50,6 +50,31 @@ type AttendeeNote struct {
 	Text   string
 }
 
+// migrateMeetingNames adds what the names of a meeting's voices need to the
+// meeting store: meetings.names_generation (meetingNamesHeld), and a trigger
+// that clears a member session's speaker map when a refinement numbers its
+// voices anew, since the map is keyed by the old numbers. A deletion, which
+// moves refined_revision with its own generation, clears the map itself.
+func migrateMeetingNames(db *sql.DB) error {
+	if _, err := db.Exec(`ALTER TABLE meetings ADD COLUMN names_generation INTEGER NOT NULL DEFAULT -1`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		return fmt.Errorf("add meetings.names_generation: %w", err)
+	}
+	for _, stmt := range []string{
+		`DROP TRIGGER IF EXISTS meetings_member_renumbered`,
+		`CREATE TRIGGER meetings_member_renumbered AFTER UPDATE OF refined_revision ON sessions
+		WHEN new.refined_revision IS NOT old.refined_revision AND new.deletion_generation IS old.deletion_generation
+			AND new.speaker_names != '{}' AND EXISTS (SELECT 1 FROM meeting_sessions WHERE session_id = new.id)
+		BEGIN
+			UPDATE sessions SET speaker_names = '{}' WHERE id = new.id;
+		END;`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			return fmt.Errorf("create the meeting names trigger: %w", err)
+		}
+	}
+	return nil
+}
+
 // proposeSpeakers writes, in tx, the names proposals give the voices of
 // meeting m's sessions: each session's speaker map becomes the proposals for
 // it, in place of the map its own summary gave (the run read that map, and
@@ -57,7 +82,8 @@ type AttendeeNote struct {
 // a proposed speaker carries the name as a proposal. A line's earlier
 // proposal for a speaker no longer proposed is cleared while the line has its
 // speaker number; a confirmed name is never changed. A proposal for a part or
-// a speaker number the meeting does not have is dropped.
+// a speaker number the meeting does not have is dropped. The meeting records
+// that its maps are the run's at its generation (meetingNamesHeld).
 func proposeSpeakers(ctx context.Context, tx *sql.Tx, m *Meeting, proposals []SpeakerProposal) error {
 	maps := make([]map[int]SpeakerMapEntry, len(m.SessionIDs))
 	for i := range maps {
@@ -74,6 +100,9 @@ func proposeSpeakers(ctx context.Context, tx *sql.Tx, m *Meeting, proposals []Sp
 		if err := nameSessionSpeakers(ctx, tx, id, maps[i]); err != nil {
 			return err
 		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE meetings SET names_generation = generation WHERE id = ?`, m.ID); err != nil {
+		return fmt.Errorf("record the names of meeting %s's voices: %w", m.ID, err)
 	}
 	return nil
 }
@@ -187,16 +216,15 @@ func writeNamedCanonical(ctx context.Context, tx *sql.Tx, id string) error {
 }
 
 // meetingNamesHeld reports, in q, whether session id's speaker map is its
-// meeting's notes run's: the meeting's current notes are made, and the run
-// that made them wrote the map in the same transaction, even when it named
-// nobody. A session's own summary then keeps the map, whose names the run
-// proposed from more than the session's words. A new generation of the
-// meeting empties its notes, and the session's summary may write its map
-// again until the next run.
+// meeting's notes run's: the run wrote it at the meeting's current
+// generation (meetings.names_generation), even when it named nobody. A
+// session's own summary then keeps the map, whose names the run proposed
+// from more than the session's words. A new generation of the meeting ends
+// that until the next run.
 func meetingNamesHeld(q querier, id string) (bool, error) {
 	var held bool
 	if err := q.QueryRow(`SELECT EXISTS (SELECT 1 FROM meeting_sessions JOIN meetings ON meetings.id = meeting_sessions.meeting_id
-		WHERE meeting_sessions.session_id = ? AND meetings.notes_json != '')`, id).Scan(&held); err != nil {
+		WHERE meeting_sessions.session_id = ? AND meetings.names_generation = meetings.generation)`, id).Scan(&held); err != nil {
 		return false, fmt.Errorf("read whether session %s's meeting proposed its names: %w", id, err)
 	}
 	return held, nil

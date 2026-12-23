@@ -616,9 +616,19 @@ func TestEraseMeetingVoicesErasesTheLogAndTheBackup(t *testing.T) {
 			if _, _, err := store.Canonicalize("m"); err != nil {
 				t.Fatal(err)
 			}
-			// As a meeting's notes run labels the transcript once it names a
-			// voice: an unnamed line keeps its speaker number.
+			// As a meeting's notes run names a voice: on its line, and in
+			// the transcript, where an unnamed line keeps its speaker number.
+			if _, err := store.DB().Exec(`UPDATE segments SET speaker_name = 'Sami', speaker_name_proposed = 1 WHERE session_id = 'm' AND speaker = 0`); err != nil {
+				t.Fatal(err)
+			}
 			if _, err := store.DB().Exec(`UPDATE sessions SET canonical_transcript = ? WHERE id = 'm'`, "Sami (proposed): We ship Friday.\nSpeaker 1: Agreed.\n"); err != nil {
+				t.Fatal(err)
+			}
+			// Words alone that read like a label, in a session no run named.
+			voiceSession(t, store, "w", meetingClock.Add(6*time.Minute), meetingClock.Add(7*time.Minute), "", []transcribe.Segment{
+				{Speaker: 0, Text: "Speaker 3: that is how the slide reads.", StartTime: 0, EndTime: 1},
+			}, "{}")
+			if _, _, err := store.Canonicalize("w"); err != nil {
 				t.Fatal(err)
 			}
 			end := meetingClock.Add(time.Hour)
@@ -652,8 +662,8 @@ func TestEraseMeetingVoicesErasesTheLogAndTheBackup(t *testing.T) {
 				t.Fatalf("control: the backup's speaker numbers before the erase = %v, want [0 1]", speakers)
 			}
 
-			if erased, err := store.EraseMeetingVoices(t.Context(), end); err != nil || !slices.Equal(erased, []string{"m"}) {
-				t.Fatalf("EraseMeetingVoices = %v, %v; want [m]", erased, err)
+			if erased, err := store.EraseMeetingVoices(t.Context(), end); err != nil || !slices.Equal(erased, []string{"m", "w"}) {
+				t.Fatalf("EraseMeetingVoices = %v, %v; want [m w]", erased, err)
 			}
 			if holders := filesHold(t, path, voiceMapMark); len(holders) != 0 {
 				t.Errorf("the speaker map is still in %v", holders)
@@ -672,11 +682,17 @@ func TestEraseMeetingVoicesErasesTheLogAndTheBackup(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var canonical string
+			var canonical, words string
 			err = backup.QueryRow(`SELECT canonical_transcript FROM sessions WHERE id = 'm'`).Scan(&canonical)
+			if err == nil {
+				err = backup.QueryRow(`SELECT canonical_transcript FROM sessions WHERE id = 'w'`).Scan(&words)
+			}
 			_ = backup.Close()
 			if want := "Sami (proposed): We ship Friday.\nUnknown speaker: Agreed.\n"; err != nil || canonical != want {
 				t.Errorf("the backup's canonical transcript = %q, %v; want %q, with no speaker number", canonical, err, want)
+			}
+			if want := "Speaker 3: that is how the slide reads.\n"; words != want {
+				t.Errorf("the backup's unlabelled transcript = %q, want its words unchanged %q", words, want)
 			}
 			var owed int
 			if err := store.DB().QueryRow(`SELECT count(*) FROM app_state WHERE key = ?`, owedEraseKey).Scan(&owed); err != nil || owed != 0 {

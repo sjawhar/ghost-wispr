@@ -385,7 +385,7 @@ func migrateMeetings(db *sql.DB) error {
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit migrating the meeting tables: %w", err)
 	}
-	return nil
+	return migrateMeetingNames(db)
 }
 
 // joinOpenMeeting puts session id in the open meeting, if one is open: a
