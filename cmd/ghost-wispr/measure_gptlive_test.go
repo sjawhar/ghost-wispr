@@ -32,7 +32,8 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive/gptlivetest"
 )
 
-// int64Ptr is v's address: the module's go 1.25 has no new(expr).
+// int64Ptr is v's address as an *int64, for a constant too: new(5000) is an
+// *int.
 func int64Ptr(v int64) *int64 { return &v }
 
 // synthDelta is one delta of the synthetic primary stream: 100 ms, as

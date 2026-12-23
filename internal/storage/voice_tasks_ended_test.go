@@ -49,7 +49,7 @@ func TestCancelWorkingVoiceTasksOfEndedSessions(t *testing.T) {
 		}
 	}
 	if again, err := store.CancelWorkingVoiceTasksOfEndedSessions(); err != nil || len(again) != 0 {
-		t.Fatalf("a second pass = %q, %v; want none", again, err)
+		t.Fatalf("a second pass = %+v, %v; want none", again, err)
 	}
 }
 

@@ -50,7 +50,7 @@ Microphone → Deepgram WebSocket → Session Manager → SQLite
 
 ## Requirements
 
-- Go 1.25+
+- Go 1.26+
 - Node.js 22+
 - A USB or built-in microphone (PortAudio)
 - A key or sign-in for each model provider you use ([Model providers](#model-providers)): with

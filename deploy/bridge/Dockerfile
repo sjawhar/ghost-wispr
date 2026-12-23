@@ -2,7 +2,7 @@
 # bridge-images job of .github/workflows/release.yml: ghost-wispr-bridge with no build tags, and
 # ghost-wispr-bridge-test with BUILD_TAGS=callfault, the test pool's build. Each image it starts from
 # is pinned by digest; deploy/bridge/release_images_test.sh checks the pins and the build.
-FROM golang:1.25.14@sha256:699337d620559a59b4a2bb298ad59611e535d2ee755a34cf2d2a98f37578dc80 AS build
+FROM golang:1.26.12@sha256:32e4116251cf38ec753a68834050bf4c973d3fd6678ffc02a0d932d1bcd4b0f3 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 COPY internal/ internal/
