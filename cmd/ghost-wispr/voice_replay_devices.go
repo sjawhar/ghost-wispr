@@ -24,21 +24,39 @@ func samplesDuration(n, rate int) time.Duration {
 	return time.Duration(n) * time.Second / time.Duration(rate)
 }
 
+// replaySpeakerHeld is how late a write to the replay's speaker device may
+// come and still find the device playing: the unit's speaker holds this much
+// audio (audio.OpenSpeakerStream's ALSA buffer, eight periods of 10 ms).
+const replaySpeakerHeld = 80 * time.Millisecond
+
 // pacedSilence is the replay's speaker device: it plays nothing, and takes
 // each frame in the time a device takes to play it, so the speaker output
 // reports real speech starts and ends. A frame has played once its write
 // returns: the device holds nothing (Delay), so the output times each
-// speech's audible end as on the unit's device.
-type pacedSilence struct{ rate int }
+// speech's audible end as on the unit's device. Its clock runs at its rate
+// from its first frame, whatever the writer's pace: a write that comes late,
+// by no more than replaySpeakerHeld, finds its frame due and returns at once,
+// and a later one finds the device run dry, and the device plays on from it.
+// A sleep of a frame's time after each write instead lost each write's
+// lateness, so on a loaded machine the replay's speech played slower than
+// real time and its starts and ends were reported late.
+type pacedSilence struct {
+	rate int
+	next time.Time // when the device plays the next frame written
+}
 
-func (p pacedSilence) Write(frame []int16) error {
-	time.Sleep(time.Duration(len(frame)) * time.Second / time.Duration(p.rate))
+func (p *pacedSilence) Write(frame []int16) error {
+	if now := time.Now(); now.Sub(p.next) > replaySpeakerHeld {
+		p.next = now
+	}
+	p.next = p.next.Add(time.Duration(len(frame)) * time.Second / time.Duration(p.rate))
+	time.Sleep(time.Until(p.next))
 	return nil
 }
 
-func (pacedSilence) Drop() (int, error)            { return 0, nil }
-func (pacedSilence) Close() error                  { return nil }
-func (pacedSilence) Delay() (time.Duration, error) { return 0, nil }
+func (*pacedSilence) Drop() (int, error)            { return 0, nil }
+func (*pacedSilence) Close() error                  { return nil }
+func (*pacedSilence) Delay() (time.Duration, error) { return 0, nil }
 
 // dryAgents is the function set's Envoy in a replay (tools.Agents): Envoy's
 // real registry, for whether a session is live, a title's sessions and a

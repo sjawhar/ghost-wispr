@@ -1468,7 +1468,7 @@ func fakeLiveBackends(server *gptlivetest.Server, f *fakeListen, speed int) time
 		deepgram: f.client(),
 		output: func() *audio.Output {
 			return audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
-				return pacedSilence{rate: gptlive.SampleRate * speed}, gptlive.SampleRate, nil
+				return &pacedSilence{rate: gptlive.SampleRate * speed}, gptlive.SampleRate, nil
 			}})
 		},
 	}

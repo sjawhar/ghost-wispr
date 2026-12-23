@@ -124,7 +124,7 @@ func TestHeldAnswerSoundUsesConfirmedPhysicalLight(t *testing.T) {
 				t.Fatal(err)
 			}
 			output := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
-				return pacedSilence{rate: 48000}, 48000, nil
+				return &pacedSilence{rate: 48000}, 48000, nil
 			}})
 			t.Cleanup(func() { _ = output.Close() })
 			sounds := make(chan struct{}, 1)

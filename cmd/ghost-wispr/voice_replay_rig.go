@@ -55,6 +55,8 @@ type replayRig struct {
 	voice string
 	// logf writes the rig's log lines to the replay's redacted output.
 	logf func(string, ...any)
+	// replyDue is replayDeps.replyDue.
+	replyDue func(ctx context.Context, reply *corpusReply) error
 }
 
 // replayRigConfig is what a rig is built from. logger, live and logf write
@@ -84,7 +86,7 @@ func newReplayRig(ctx context.Context, rc *replayRigConfig) (_ *replayRig, err e
 	if err != nil {
 		return nil, fmt.Errorf("open a scratch ledger: %w", err)
 	}
-	r := &replayRig{store: store, ledger: ledger, log: rc.log, loopback: rc.deps.loopback, logf: rc.logf}
+	r := &replayRig{store: store, ledger: ledger, log: rc.log, loopback: rc.deps.loopback, logf: rc.logf, replyDue: rc.deps.replyDue}
 	defer func() {
 		if err != nil {
 			r.close()
@@ -116,7 +118,7 @@ func newReplayRig(ctx context.Context, rc *replayRigConfig) (_ *replayRig, err e
 		projects = keys
 	}
 	r.output = audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
-		return pacedSilence{rate: replaySpeakerRate}, replaySpeakerRate, nil
+		return &pacedSilence{rate: replaySpeakerRate}, replaySpeakerRate, nil
 	}})
 	r.unwatch = watchSpeech(r.output, rc.log)
 	gate := newCaptureGate(nil, nil, nil)
@@ -329,6 +331,10 @@ func (r *replayRig) play(ctx context.Context, clock replayClock, session *replay
 		}
 		delivering.Go(func() {
 			if clock.Sleep(ctx, at.Sub(clock.Now())) != nil {
+				r.log.replied(&replyEntry{Reply: *reply, Why: "not delivered: the replay stopped before it arrived"})
+				return
+			}
+			if r.replyDue != nil && r.replyDue(ctx, reply) != nil {
 				r.log.replied(&replyEntry{Reply: *reply, Why: "not delivered: the replay stopped before it arrived"})
 				return
 			}

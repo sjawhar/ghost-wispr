@@ -390,19 +390,30 @@ func (c *natsCredential) admitted() {
 	c.refused, c.refusals, c.dropped = "", 0, false
 }
 
+// keptConn is the connection a keeper holds to the token held: *nats.Conn.
+type keptConn interface {
+	IsConnected() bool
+	ForceReconnect() error
+}
+
 // keep holds conn to the token the credential holds, so the hub need not end
 // the user it admitted for a token the session has moved off: it wakes at the
 // credential's renewal moment, and at least every retry window, reads the
 // token held (Held, which renews it first when due and trades nothing with no
-// token held), and reconnects conn when that is a token conn has not
-// presented, whether this renewal landed it or the session's HTTP calls did.
-// A renewal that fails leaves conn on the token it has, and the credential's
-// backoff sets the next renewal. This is best effort: a broker that cannot
-// renew leaves conn on its token until the hub ends the user it admitted for
-// it, at the token's expiry or ten minutes after it admitted it, and nats.go
-// then redials with the token held, or none and no CONNECT. It returns when
-// stop closes or life ends.
-func (c *natsCredential) keep(life context.Context, stop <-chan struct{}, conn *nats.Conn) {
+// token held), and reconnects conn when conn is connected and that is a token
+// conn has not presented, whether this renewal landed it or the session's
+// HTTP calls did. A conn that is not connected is left to its redial, whose
+// dial takes the token held (take): a reconnect forced there would end the
+// connection that redial is opening, as soon as the hub admits it. So conn's
+// state is read before the token it presented: nats.go holds conn through a
+// redial's dial and CONNECT, so a conn that reads connected has signed for
+// the token it presented. A renewal that fails leaves conn on the token it
+// has, and the credential's backoff sets the next renewal. This is best
+// effort: a broker that cannot renew leaves conn on its token until the hub
+// ends the user it admitted for it, at the token's expiry or ten minutes
+// after it admitted it, and nats.go then redials with the token held, or none
+// and no CONNECT. It returns when stop closes or life ends.
+func (c *natsCredential) keep(life context.Context, stop <-chan struct{}, conn keptConn) {
 	for {
 		wait := c.retry
 		if at := c.source.RenewalAt(); !at.IsZero() {
@@ -419,7 +430,7 @@ func (c *natsCredential) keep(life context.Context, stop <-chan struct{}, conn *
 		if life.Err() != nil {
 			return
 		}
-		if !held || token == "" || token == c.token() {
+		if !held || token == "" || !conn.IsConnected() || token == c.token() {
 			continue
 		}
 		select {

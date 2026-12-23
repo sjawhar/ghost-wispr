@@ -383,7 +383,10 @@ func TestTheWarningChangesWithTheClientsStateAtOnce(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("the status callback never reached the store")
 	}
-	waitForHardwareWithin(t, 3*time.Second, "the client to connect", rc.IsConnected)
+	// The peer keeps a connection only after it answered the handshake, so
+	// a client that reads connected may be ahead of it: dropAll would close
+	// nothing.
+	waitForHardwareWithin(t, 3*time.Second, "the client to connect", func() bool { return rc.IsConnected() && peer.held() == 1 })
 	if notConnectedWarning(warnings) {
 		t.Fatal("the client reads connected, and the warning still says it is not: it waited for the stuck status callback")
 	}

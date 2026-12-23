@@ -308,7 +308,7 @@ func speakFor(ctx context.Context, c *replayTestConversation, out *audio.Output,
 func TestTheVoicesWordsAreLoggedAsItsSpeechPlays(t *testing.T) {
 	log := &replayLog{}
 	out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
-		return pacedSilence{rate: replaySpeakerRate}, replaySpeakerRate, nil
+		return &pacedSilence{rate: replaySpeakerRate}, replaySpeakerRate, nil
 	}})
 	t.Cleanup(func() { _ = out.Close() })
 	t.Cleanup(watchSpeech(out, log))
@@ -398,7 +398,7 @@ func waitEnded(t *testing.T, out *audio.Output, log *replayLog, i int) {
 func TestAJoinedSpeechIsLoggedAsJoined(t *testing.T) {
 	log := &replayLog{}
 	out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
-		return pacedSilence{rate: replaySpeakerRate}, replaySpeakerRate, nil
+		return &pacedSilence{rate: replaySpeakerRate}, replaySpeakerRate, nil
 	}})
 	t.Cleanup(func() { _ = out.Close() })
 	t.Cleanup(watchSpeech(out, log))
@@ -580,7 +580,7 @@ func TestOnlyAPlayedSpeechCounts(t *testing.T) {
 func TestASpeechWhoseWriterStallsIsPlayedWhole(t *testing.T) {
 	log := &replayLog{}
 	out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
-		return pacedSilence{rate: replaySpeakerRate}, replaySpeakerRate, nil
+		return &pacedSilence{rate: replaySpeakerRate}, replaySpeakerRate, nil
 	}})
 	t.Cleanup(func() { _ = out.Close() })
 	t.Cleanup(watchSpeech(out, log))

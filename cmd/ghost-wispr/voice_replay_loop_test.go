@@ -95,8 +95,8 @@ func heardBlocks(heard map[int]int, least int) []int {
 // fakeLoopback is the ALSA loopback in a replay test: what is played into
 // its device 1 comes out of its device 0, a buffer of the capture's every
 // buffer's time, silence where nothing was played. The playback takes each
-// frame in the time it plays, as a device does; started is when it took its
-// first frame holding a marker block.
+// frame in the time it plays, on its device's clock (loopbackPlayback);
+// started is when it played its first frame holding a marker block.
 type fakeLoopback struct {
 	rate int
 
@@ -114,7 +114,7 @@ func (l *fakeLoopback) Playback(card string) (audio.PlaybackStream, int, error) 
 	l.mu.Lock()
 	l.opened = append(l.opened, "playback "+card)
 	l.mu.Unlock()
-	return loopbackPlayback{l: l}, l.rate, nil
+	return &loopbackPlayback{l: l}, l.rate, nil
 }
 
 func (l *fakeLoopback) Capture(card string, rate, frames int) (micStreamer, error) {
@@ -135,22 +135,42 @@ func (l *fakeLoopback) playedBlocks() []int {
 	return heardBlocks(l.played, int(markerBlock.Seconds()*loopRate))
 }
 
-type loopbackPlayback struct{ l *fakeLoopback }
+// loopbackHeld is how much audio the loopback's playback device holds: the
+// buffer of the replay's ALSA PCM (audio.OpenSpeakerStream), eight periods
+// of 10 ms.
+const loopbackHeld = 80 * time.Millisecond
 
-func (p loopbackPlayback) Write(frame []int16) error {
+// loopbackPlayback is one stream of the loopback's device 1. Its clock runs
+// at its rate from its first frame, whatever the writer's pace: a write
+// returns once the device has played the frame, and one that comes late, by
+// no more than the device holds, finds its frame due and returns at once, as
+// the device played on from what it held. A write later than that finds the
+// device run dry, and the device plays on from it. A sleep after each frame
+// instead lost each write's lateness: under load the room played at about
+// 80% of its speed, and its last words reached the loop over 2 s late.
+type loopbackPlayback struct {
+	l    *fakeLoopback
+	next time.Time // when the device plays the next frame written
+}
+
+func (p *loopbackPlayback) Write(frame []int16) error {
+	if now := time.Now(); now.Sub(p.next) > loopbackHeld {
+		p.next = now
+	}
 	p.l.mu.Lock()
 	p.l.pending = append(p.l.pending, frame...)
 	blocksOf(frame, p.l.played)
 	if p.l.started.IsZero() && slices.ContainsFunc(frame, func(v int16) bool { return markerOf(v) >= 0 }) {
-		p.l.started = time.Now()
+		p.l.started = p.next
 	}
 	p.l.mu.Unlock()
-	time.Sleep(samplesDuration(len(frame), p.l.rate))
+	p.next = p.next.Add(samplesDuration(len(frame), p.l.rate))
+	time.Sleep(time.Until(p.next))
 	return nil
 }
 
-func (loopbackPlayback) Drop() (int, error) { return 0, nil }
-func (loopbackPlayback) Close() error       { return nil }
+func (*loopbackPlayback) Drop() (int, error) { return 0, nil }
+func (*loopbackPlayback) Close() error       { return nil }
 
 // loopbackCapture is the loopback's device 0 as the unit's microphone code
 // drives it (micStreamer).
@@ -1063,9 +1083,13 @@ func actsGoInTheReportNotOut(t *testing.T) {
 // in_reply_to, held as any other message during the recorder session: one
 // from agent-7, whom the voice asked a question, and one from agent-9, whom
 // no dry send went to, held all the same. Its time is the recording's: a
-// reply 9 s into it arrives 9 s after the recording began to play into the
+// reply 9 s into it comes due 9 s after the recording began to play into the
 // loopback, and one past its session's tail is never delivered, and says
-// so. It fails if the report does not name, for each reply, the dry send
+// so. Envoy delivers agent-7's reply only once the voice has asked agent-7
+// (replyDue), as an agent answers after it is asked: the ask follows the
+// question's final, about 7.6 s in, as late as the machine runs the loop,
+// and a reply delivered before it names no dry send, rightly. It fails if
+// the report does not name, for each reply, the dry send
 // that went to its sender, or say that none did; or if the voice was not
 // given each delivered one as held context, and only those.
 func repliesArriveAtTheirTimes(t *testing.T) {
@@ -1087,7 +1111,27 @@ func repliesArriveAtTheirTimes(t *testing.T) {
 		map[string]any{"session": loopSession, "at": late, "from": "agent-8", "text": "The release is out."},
 	}})
 	loopback := newFakeLoopback()
-	deps := &replayDeps{tail: loopTestTail, loopback: loopback, voice: v.of}
+	var dueMu sync.Mutex
+	due := map[string]time.Time{}
+	replyDue := func(ctx context.Context, reply *corpusReply) error {
+		dueMu.Lock()
+		due[reply.From] = time.Now()
+		dueMu.Unlock()
+		for reply.From == "agent-7" {
+			if cs := v.conversations(); len(cs) > 0 {
+				if _, ok := cs[0].answer("ask"); ok {
+					break
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+		return nil
+	}
+	deps := &replayDeps{tail: loopTestTail, loopback: loopback, voice: v.of, replyDue: replyDue}
 	asked := map[string]any{"act": "ask_agent", "target": map[string]any{"session": "agent-7"}}
 	report, run := runLoopReplay(t, configPath, deps, "--session", loopSession, "--corpus", loopCorpusAccepting(t, asked), "--replies", replies)
 	if run.code != 0 || report.Unknown != "" {
@@ -1108,7 +1152,6 @@ func repliesArriveAtTheirTimes(t *testing.T) {
 	if ask == "" {
 		t.Fatalf("the report holds no dry send to agent-7: %+v", report.Acts)
 	}
-	arrivals := map[string]time.Time{}
 	for _, r := range report.Replies {
 		if r.From == "agent-8" {
 			if r.Delivered || r.ArrivedAt != "" || !strings.Contains(r.Why, "after its session's tail ended") {
@@ -1116,12 +1159,11 @@ func repliesArriveAtTheirTimes(t *testing.T) {
 			}
 			continue
 		}
-		at, err := time.Parse(time.RFC3339Nano, r.ArrivedAt)
+		_, err := time.Parse(time.RFC3339Nano, r.ArrivedAt)
 		if !r.Delivered || !r.Held || err != nil {
 			t.Errorf("reply from %s: delivered %v, held %v, arrived %q (%v); want delivered and held\nstderr %s", r.From, r.Delivered, r.Held, r.ArrivedAt, err, run.stderr)
 			continue
 		}
-		arrivals[r.From] = at
 		switch r.From {
 		case "agent-7":
 			if r.DrySend != ask {
@@ -1133,14 +1175,17 @@ func repliesArriveAtTheirTimes(t *testing.T) {
 			}
 		}
 	}
-	if gap := arrivals["agent-9"].Sub(arrivals["agent-7"]); (gap - 2*time.Second).Abs() > 300*time.Millisecond {
-		t.Errorf("the replies arrived %v apart, want the 2 s between them on the recording's clock", gap)
+	dueMu.Lock()
+	due7, due9 := due["agent-7"], due["agent-9"]
+	dueMu.Unlock()
+	if gap := due9.Sub(due7); (gap - 2*time.Second).Abs() > 300*time.Millisecond {
+		t.Errorf("the replies came due %v apart, want the 2 s between them on the recording's clock", gap)
 	}
 	loopback.mu.Lock()
 	started := loopback.started
 	loopback.mu.Unlock()
-	if after := arrivals["agent-7"].Sub(started); started.IsZero() || (after-9*time.Second).Abs() > 300*time.Millisecond {
-		t.Errorf("the reply 9 s into the recording arrived %v after the recording began to play into the loopback (at %v); want 9 s", after, started)
+	if after := due7.Sub(started); started.IsZero() || (after-9*time.Second).Abs() > 300*time.Millisecond {
+		t.Errorf("the reply 9 s into the recording came due %v after the recording began to play into the loopback (at %v); want 9 s", after, started)
 	}
 	conversations := v.conversations()
 	if len(conversations) != 1 {
