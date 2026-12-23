@@ -1482,29 +1482,29 @@ func (l *Loop) flushSaidLocked(ex *loopExchange) {
 	// A row keeps its run's text as the voice sent it, spaces included:
 	// GPT-Live splits words across fragments, a run can end or begin inside a
 	// word, and only the spaces tell storage.HeldResults whether the next row
-	// continues one. A run of spaces alone writes no row: its spaces begin the
-	// next run of the same speech, whose row is written again when its text
-	// with them is not the text it last carried.
-	var space strings.Builder
-	spaceSpeech := uint64(0)
+	// continues one. A run of spaces alone that has no row writes none: its
+	// spaces begin the next run of its speech, whose row is written again when
+	// its text with them is not the text it last carried, as when the spaces
+	// are decided after it. A run that has a row is written whatever its text,
+	// so a split that leaves it spaces alone still decides its row.
+	var spaces map[uint64]string // each speech's spaces not yet in a row
 	for _, said := range ex.said {
 		var joined strings.Builder
 		for _, f := range said.fragments {
 			joined.WriteString(f.text)
 		}
 		text := joined.String()
-		if strings.TrimSpace(text) == "" {
-			if spaceSpeech != said.speech {
-				space.Reset()
+		if said.row == nil && strings.TrimSpace(text) == "" {
+			if text != "" {
+				if spaces == nil {
+					spaces = make(map[uint64]string)
+				}
+				spaces[said.speech] += text
 			}
-			space.WriteString(text)
-			spaceSpeech = said.speech
 			continue
 		}
-		if spaceSpeech == said.speech {
-			text = space.String() + text
-		}
-		space.Reset()
+		text = spaces[said.speech] + text
+		delete(spaces, said.speech)
 		if !said.dirty && text == said.publishedText {
 			continue
 		}

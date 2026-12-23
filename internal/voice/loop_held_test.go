@@ -550,6 +550,92 @@ func TestAHeldAnswerSplitMidWordEndsOnceTheRoomHeardIt(t *testing.T) {
 	}
 }
 
+// pendingSaid returns the said rows of rec still waiting for their delivery
+// decision.
+func pendingSaid(rec *heldRecorder) []storage.VoiceItem {
+	var out []storage.VoiceItem
+	items := rec.all()
+	for i := range items {
+		if items[i].Kind == "said" && items[i].Status == storage.VoiceDeliveryPending {
+			out = append(out, items[i])
+		}
+	}
+	return out
+}
+
+// TestASpaceBeforeAnotherSpeechStartsStillJoinsItsAnswer fails if a space
+// GPT-Live sent as a piece of its own is lost when another speech starts
+// before the answer's next piece: the answer then reads "Helloworld.".
+func TestASpaceBeforeAnotherSpeechStartsStillJoinsItsAnswer(t *testing.T) {
+	runParallel(t)
+	r, rec, _ := heldRig(t)
+	c := r.wake("what happened")
+	c.setPending(1)
+	r.quietPastWork()
+	const answer, other = 501, 502
+	held := func(key, text string) {
+		t.Helper()
+		if !c.send(TalkEvent{Kind: Said, Speech: answer, Fragment: key, Text: text}) ||
+			!c.send(TalkEvent{Kind: Delivered, Speech: answer, Fragments: []string{key}, Outcome: OutcomeHeld}) {
+			t.Fatalf("the loop did not take piece %q", text)
+		}
+		r.clock.Advance(loopSaidSettle)
+		drainRecord(t, r)
+	}
+	c.send(TalkEvent{Kind: SpeechStarted, Speech: answer})
+	held("hello", "Hello")
+	held("space", " ")
+	c.send(TalkEvent{Kind: SpeechStarted, Speech: other})
+	held("world", "world.")
+	if got, want := storage.HeldResultTexts(rec.all()), []string{"Hello world."}; !slices.Equal(got, want) {
+		t.Fatalf("held results = %q, want %q", got, want)
+	}
+}
+
+// TestAPendingAnswerIsJoinedWhateverOrderItsPiecesAreDecidedIn fails if a
+// late answer written while undecided, then decided piece by piece in any
+// order, leaves a row undecided (a split that leaves a written row a space
+// alone, which then held words another row holds too), or joins its pieces
+// otherwise than the voice sent them (a space decided after the next piece's
+// row was written, "The bridgeis ready.").
+func TestAPendingAnswerIsJoinedWhateverOrderItsPiecesAreDecidedIn(t *testing.T) {
+	runParallel(t)
+	pieces := []string{"The bridge", " ", "is ready."}
+	for _, order := range [][]int{{0, 1, 2}, {2, 1, 0}, {1, 0, 2}, {0, 2, 1}} {
+		t.Run(fmt.Sprint(order), func(t *testing.T) {
+			r, rec, _ := heldRig(t)
+			c := r.wake("check the bridge")
+			c.setPending(1)
+			r.quietPastWork()
+			const speech = 601
+			c.send(TalkEvent{Kind: SpeechStarted, Speech: speech})
+			for i, text := range pieces {
+				if !c.send(TalkEvent{Kind: Said, Speech: speech, Fragment: fmt.Sprint(i), Text: text}) {
+					t.Fatalf("the loop did not take piece %q", text)
+				}
+			}
+			r.clock.Advance(loopSaidSettle)
+			drainRecord(t, r)
+			if n := len(pendingSaid(rec)); n != 1 {
+				t.Fatalf("control: the undecided answer is in %d pending rows, want 1: %+v", n, rec.all())
+			}
+			for _, i := range order {
+				if !c.send(TalkEvent{Kind: Delivered, Speech: speech, Fragments: []string{fmt.Sprint(i)}, Outcome: OutcomeHeld}) {
+					t.Fatalf("the loop did not take the decision of piece %d", i)
+				}
+				r.clock.Advance(loopSaidSettle)
+				drainRecord(t, r)
+			}
+			if pending := pendingSaid(rec); len(pending) != 0 {
+				t.Fatalf("decided pieces left rows pending: %+v", pending)
+			}
+			if got, want := storage.HeldResultTexts(rec.all()), []string{"The bridge is ready."}; !slices.Equal(got, want) {
+				t.Fatalf("held results = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 // TestAWakeTellsAHeldAnswerInPiecesAsOneResult fails if the voice is told, at
 // a wake, a late answer it said in pieces as a held result for each piece the
 // record keeps, not as one, or with a space inside a word a piece split.
