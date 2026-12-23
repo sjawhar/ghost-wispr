@@ -61,12 +61,15 @@ func resummarize(ctx context.Context, store *storage.SQLiteStore, summarizer pre
 	}
 
 	stored := false // endSummaryAttempt has nothing to release once the summary is stored
-	if attempt, err := store.StartSummary(sessionID); err == nil {
+	attempt, startErr := store.StartSummary(sessionID)
+	if startErr == nil {
 		defer func() {
 			if !stored {
 				endSummaryAttempt(ctx, store, sessionID, attempt)
 			}
 		}()
+	} else {
+		attempt = 0
 	}
 	hub.BroadcastSummaryReady(sessionID, "", "", storage.SummaryRunning, "")
 
@@ -87,11 +90,11 @@ func resummarize(ctx context.Context, store *storage.SQLiteStore, summarizer pre
 		if cutOffByTheStop(ctx) {
 			return err
 		}
-		failSummary(store, hub, sessionID, read, err)
+		failSummary(store, hub, sessionID, read, attempt, err)
 		return err
 	}
 
-	if err := store.UpdateSummaryAtRead(sessionID, title, summaryText, storage.SummaryCompleted, presetUsed, speakerNames, model, read); err != nil {
+	if err := storeRunSummary(store, sessionID, title, summaryText, presetUsed, speakerNames, model, read, attempt); err != nil {
 		err = fmt.Errorf("store summary: %w", err)
 		if errors.Is(err, sql.ErrNoRows) {
 			// The text changed since it was read: this run records no
@@ -100,7 +103,7 @@ func resummarize(ctx context.Context, store *storage.SQLiteStore, summarizer pre
 			slog.Warn("discarded stale summary", "session_id", sessionID, "error", err)
 			return err
 		}
-		failSummary(store, hub, sessionID, read, err)
+		failSummary(store, hub, sessionID, read, attempt, err)
 		return err
 	}
 	stored = true
@@ -133,12 +136,15 @@ func summarizeMergedSession(ctx context.Context, store *storage.SQLiteStore, sum
 		return
 	}
 
-	if attempt, err := store.StartSummary(sessionID); err == nil {
+	attempt, startErr := store.StartSummary(sessionID)
+	if startErr == nil {
 		defer func() {
 			if !stored {
 				endSummaryAttempt(ctx, store, sessionID, attempt)
 			}
 		}()
+	} else {
+		attempt = 0
 	}
 	hub.BroadcastSummaryReady(sessionID, "", "", storage.SummaryRunning, "")
 
@@ -148,11 +154,11 @@ func summarizeMergedSession(ctx context.Context, store *storage.SQLiteStore, sum
 			return
 		}
 		slog.Warn("summarization failed for merged session", "session_id", sessionID, "error", err)
-		failSummary(store, hub, sessionID, read, err)
+		failSummary(store, hub, sessionID, read, attempt, err)
 		return
 	}
 
-	if err := store.UpdateSummaryAtRead(sessionID, title, summaryText, storage.SummaryCompleted, preset, speakerNames, model, read); err != nil {
+	if err := storeRunSummary(store, sessionID, title, summaryText, preset, speakerNames, model, read, attempt); err != nil {
 		slog.Warn("the merged session's summary was not stored", "session_id", sessionID, "error", err)
 		return
 	}
@@ -212,10 +218,10 @@ func summarizeBackfillSession(ctx context.Context, store *storage.SQLiteStore, s
 			return
 		}
 		slog.Warn("summarization failed", "session_id", id, "error", err)
-		failSummary(store, hub, id, read, err)
+		failSummary(store, hub, id, read, attempt, err)
 		return
 	}
-	if err := store.UpdateSummaryAtRead(id, title, summaryText, storage.SummaryCompleted, preset, speakerNames, model, read); err != nil {
+	if err := storeRunSummary(store, id, title, summaryText, preset, speakerNames, model, read, attempt); err != nil {
 		slog.Warn("the summary was not stored", "session_id", id, "error", err)
 		return
 	}
@@ -491,15 +497,34 @@ func repairStructuredSummaries(ctx context.Context, store summaryRepairStore, pu
 	return repaired, nil
 }
 
+// storeRunSummary stores a completed summary of session id, made from the
+// text read at read by summary attempt attempt (0 for none), only while the
+// attempt is still the session's (storage's UpdateSummaryAtClaim), so an
+// older run never overwrites a newer one.
+func storeRunSummary(store *storage.SQLiteStore, id, title, summary, preset, speakerNames, model string, read storage.SummaryRead, attempt int) error {
+	if attempt == 0 {
+		return store.UpdateSummaryAtRead(id, title, summary, storage.SummaryCompleted, preset, speakerNames, model, read)
+	}
+	return store.UpdateSummaryAtClaim(id, title, summary, storage.SummaryCompleted, preset, speakerNames, model,
+		storage.SummaryClaim{Generation: read.Generation, Revision: read.Revision, Attempt: attempt})
+}
+
 // failSummary records that making session sessionID's summary from the text
-// read at read failed, and why (cause), and announces on hub (when not nil)
-// the title and summary the session keeps, its last good ones if it has
-// them, with the reason. A failed summary takes nothing away. Once the text
-// has changed since (a segment deletion, or a refinement that numbered the
-// voices anew), it records nothing: the newer run's status stays, or the
-// summary stays owed.
-func failSummary(store *storage.SQLiteStore, hub summaryBroadcaster, sessionID string, read storage.SummaryRead, cause error) {
-	kept, err := store.FailSummaryAtRead(sessionID, fmt.Sprintf("summarization failed: %v", cause), read)
+// read at read, by summary attempt attempt (0 for none), failed, and why
+// (cause), and announces on hub (when not nil) the title and summary the
+// session keeps, its last good ones if it has them, with the reason. A failed
+// summary takes nothing away. Once the text has changed since (a segment
+// deletion, or a refinement that numbered the voices anew), or a newer
+// attempt owns the summary, it records nothing.
+func failSummary(store *storage.SQLiteStore, hub summaryBroadcaster, sessionID string, read storage.SummaryRead, attempt int, cause error) {
+	reason := fmt.Sprintf("summarization failed: %v", cause)
+	var kept storage.Session
+	var err error
+	if attempt == 0 {
+		kept, err = store.FailSummaryAtRead(sessionID, reason, read)
+	} else {
+		kept, err = store.FailSummaryAtClaim(sessionID, reason, storage.SummaryClaim{Generation: read.Generation, Revision: read.Revision, Attempt: attempt})
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		slog.Warn("discarded a stale failed summary: its transcript changed since it was read", "session_id", sessionID, "cause", cause)
 		return
