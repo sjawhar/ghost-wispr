@@ -112,8 +112,13 @@ func TestEachVoiceMeetsTheBarsOnItsOwn(t *testing.T) {
 // play and score its runs: the replay must print UNKNOWN, saying the judge
 // cannot tell a bad answer, exit 1, and play nothing. The judge must be
 // given what Wispr said that day. Its control, a judge that marks it not
-// useful, lets the run play. Wrong control arguments are refused.
+// useful, lets the run play. Wrong control arguments are refused. It runs in
+// a process of its own (runInOwnProcess): its units set the environment
+// (unitEnv) and the providers every replay reads (unitProviders).
 func TestAJudgeThatPassesWhatWisprSaidMakesTheRunUnknown(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	for _, c := range []struct {
 		name   string
 		passes bool // the judge marks what Wispr said that day useful

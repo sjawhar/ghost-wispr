@@ -71,8 +71,12 @@ type runsReport struct {
 // are taken: an engine the loop does not run or given twice, a backend model
 // with no GPT-Live run, a think model with no Deepgram run, a model given
 // twice, a think model that is not provider/model, or no --engine. Its rows
-// replay beside each other (replaySlot).
+// replay beside each other (replaySlot), in a process of its own
+// (runInOwnProcess): it sets the environment they share.
 func TestEachVoiceAndModelIsARun(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	parallelUnitEnv(t)
 	for _, c := range []struct {
 		name string
@@ -281,8 +285,13 @@ func TestTheJudgeAsksAtTemperatureZero(t *testing.T) {
 // think model of the judge's maker (Google's, as google/gemini-3.5-flash is
 // in v16's run) is refused, or if the report, the --json document and the
 // text alike, does not name that maker beside that run's score; or if it
-// names one beside a run whose model the judge's maker does not make.
+// names one beside a run whose model the judge's maker does not make. It
+// runs in a process of its own (runInOwnProcess): its unit sets the
+// environment (unitEnv) and the providers every replay reads (unitProviders).
 func TestASharedMakerIsNamedBesideItsScore(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	endpoint, _ := startJudgeEndpoint(t, `{"useful": true, "why": "It stayed silent, as asked."}`)
 	configPath := firstAudioUnit(t, playUnit)
 	addJudgeProvider(t, configPath, endpoint)

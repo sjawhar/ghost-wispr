@@ -290,7 +290,12 @@ func TestTheJudgeReadsTheRequestAndMustAgree(t *testing.T) {
 // judge as anything but summarization.model, so that a judge on Anthropic's
 // Messages API, which the summary takes and the Concierge did not, is
 // refused. A chat model and a reasoning model of one maker are one maker's.
+// It runs in a process of its own (runInOwnProcess): its units set the
+// environment (unitEnv) and the providers every replay reads (unitProviders).
 func TestTheJudgeIsOfAnotherMaker(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	for _, c := range []struct{ a, b string }{{"gpt-6.1", "o3"}, {"gemini-3.5-flash", "gemma-3"}, {"openai/o4-mini", "chatgpt-5"}, {"open_ai/gpt-5.6-luna", "gpt-6-sol"}} {
 		ma, okA := makerOf(c.a)
 		mb, okB := makerOf(c.b)
@@ -1596,6 +1601,9 @@ func TestTheJSONReportKeepsItsSyntaxWhateverThePassword(t *testing.T) {
 // controls: the config loader's own error does quote the endpoint whole,
 // and an ordinary config error is printed as it is.
 func TestAConfigErrorPrintsNoURLUserInformation(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	run := func(t *testing.T, configPath string) cliRun {
 		t.Helper()
 		var stdout, stderr cliOutput

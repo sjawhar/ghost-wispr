@@ -120,6 +120,7 @@ func rescoreWith(t *testing.T, dir string, deepgram *fakeListen, edit func(w *de
 // wholly in the zeros between two words (w130, moved 60 ms past its own audio) must not be
 // measured, and the report must count it.
 func TestOnlyLoudAudioInsideDeepgramsSpanIsTheWord(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name    string
 		lateMS  int
@@ -196,6 +197,7 @@ func insertAnswer(t *testing.T, words []deepgramWord) *timelineDeepgram {
 // UNKNOWN. Each case gives words a to f 400 ms of tone at 0 to 5 s and the second transcription's
 // times; the controls: times that ignore the zeros, and times moved 1,500 ms, must fail.
 func TestControlBPlacesEachWordAtItsLoudAudio(t *testing.T) {
+	runParallel(t)
 	names := []string{"a", "b", "c", "d", "e", "f"}
 	var before []deepgramWord
 	var tones [][2]float64
@@ -290,6 +292,7 @@ func windowLine(t *testing.T, dir, text string) *timelineWindowLine {
 // short of its audio and w119's runs from there to 10 ms before its own audio. Sol's probe on
 // PR #288, round 1: the run read PASS with w119 covered.
 func TestANeighboursAudioIsNotTheWords(t *testing.T) {
+	runParallel(t)
 	r := recordSynth(t, paddedRun(1880))
 	var stdout, stderr strings.Builder
 	scoreTimeline(t.Context(), &timelineOptions{score: r.dir}, newFakeListen(t).client(), &stdout, &stderr)
@@ -347,6 +350,7 @@ func TestOnlyANeighboursEdgeIsUnattributed(t *testing.T) {
 // control); only exact zeros are silence. Sol's probe on PR #288, round 1: at 900 the run read
 // PASS, 140 ms of the word's audio past its window gone.
 func TestAQuietTailStaysInTheWord(t *testing.T) {
+	runParallel(t)
 	for _, tail := range []int16{1000, 900} {
 		b := newSynthRun()
 		b.quiet(1000)
@@ -383,6 +387,7 @@ func TestAQuietTailStaysInTheWord(t *testing.T) {
 // first frame. Sol's probe on PR #288, round 1: c's end at 4.02 s read "3 words before moved at
 // most 174 ms", false, though no word's audio moved wrongly.
 func TestControlBSkipsAWordTheZerosSplitInEitherTranscription(t *testing.T) {
+	runParallel(t)
 	names := []string{"a", "b", "c", "d", "e", "f"}
 	var before, after []deepgramWord
 	var tones [][2]float64
@@ -410,6 +415,7 @@ func TestControlBSkipsAWordTheZerosSplitInEitherTranscription(t *testing.T) {
 // words; w119's audio 1,800 ms late; w118 renamed "the", so that it is no measured word. Sol's
 // reproducer on PR #288, round 2: with w118's end padded to w119's, the run read PASS.
 func TestALateWordUnderAPaddedNeighbourStillFails(t *testing.T) {
+	runParallel(t)
 	for _, pad := range []bool{false, true} {
 		t.Run(fmt.Sprintf("the previous span covers its late audio: %v", pad), func(t *testing.T) {
 			b := paddedRun(1800)
@@ -449,6 +455,7 @@ func TestALateWordUnderAPaddedNeighbourStillFails(t *testing.T) {
 // in w119's span, and must leave w119 just as unattributed. Sol's reproducer on PR #288, round 2:
 // w119 read covered.
 func TestANeighbourEdgeAtSamplePrecision(t *testing.T) {
+	runParallel(t)
 	r := recordSynth(t, paddedRun(1880))
 	var prevEnd float64
 	report := rescoreWith(t, r.dir, newFakeListen(t), func(w *deepgramWord) {

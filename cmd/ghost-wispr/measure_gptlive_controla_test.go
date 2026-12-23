@@ -14,6 +14,7 @@ import (
 // residual ask (dispatch://INFRA-7459/ask/4b03cb5c-8786-425e-ae1c-ae95def6b396) is to keep it, as
 // a later change could break it and leave every run PASS.
 func TestControlARunsAndABrokenOneNeverPasses(t *testing.T) {
+	runParallel(t)
 	r := recordSynth(t, synthAnswers())
 	deepgram := newFakeListen(t)
 	zero := int64(0)

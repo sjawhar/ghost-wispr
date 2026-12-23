@@ -73,6 +73,9 @@ func (h *heldSummaries) count(word string) int {
 // session's summary is asked once. The start still takes a summary the last
 // run left running (storage's RecoverInterruptedSummaries makes it pending).
 func TestABackfillDuringTheStartsBacklogSummarizesEachSessionOnce(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	provider := &heldSummaries{release: make(chan struct{}), asked: make(chan string, 16), counts: map[string]int{}}
 	srv := httptest.NewServer(provider)
 	t.Cleanup(srv.Close)

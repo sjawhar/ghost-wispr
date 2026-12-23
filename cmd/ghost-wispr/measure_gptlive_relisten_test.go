@@ -113,6 +113,7 @@ func at(w string, clip [2]int64, from, to int64) deepgramWord {
 // FAIL, when the clip holds it re-timed outside its window, inside it but within a frame of the
 // clip's end, twice, not at all (as "cum", or only "to"), nothing, or Deepgram refuses it.
 func TestAWordReheardOnceInsideItsWindowIsUnknown(t *testing.T) {
+	runParallel(t)
 	var want relistenExpect
 	readFixture(t, filepath.Join(relistenFixture(), "expect.json"), &want)
 	// "together" at 1,265.50 to 1,265.80 s of the run, on the excerpt's stream (from 29,886,720).

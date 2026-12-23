@@ -668,8 +668,12 @@ func runIssueHolder(t *testing.T, configPath string, args ...string) cliRun {
 // on one line, exactly what the Concierge's issue_holder tool answers with
 // the unit's Dispatch token and Envoy registry (here a live session holder),
 // or if it opens an Envoy session of its own, which would take the running
-// unit's (requireNoSession).
+// unit's (requireNoSession). It runs in a process of its own (runInOwnProcess),
+// as the other issue-holder tests do: it sets the environment.
 func TestIssueHolderPrintsTheToolsAnswer(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	token := strings.Repeat("t", 12)
 	dispatchServer := startFakeDispatch(t, token, "")
 	registry, envoyURL := startFakeEnvoyRegistry(t)
@@ -723,8 +727,12 @@ func dirState(t *testing.T, dir string) map[string]string {
 // does backs it up, restores and erases the unit's files, and would make the
 // unit an Envoy session id if it had none), or opens an Envoy session, here
 // with the unit's own id, which would take the running unit's
-// (requireNoSession).
+// (requireNoSession). It runs in a process of its own (runInOwnProcess): it sets
+// the environment, and its unit the providers every config reads (unitProviders).
 func TestIssueHolderReadsTheUnitsSessionAndLeavesItsDatabaseAlone(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	configPath := firstAudioUnit(t, "")
 	unit, err := storage.NewSQLiteStore(filepath.Join(filepath.Dir(configPath), "ghost-wispr.db"))
 	if err != nil {
@@ -767,8 +775,13 @@ func TestIssueHolderReadsTheUnitsSessionAndLeavesItsDatabaseAlone(t *testing.T) 
 // TestIssueHolderGivesAUnitWithoutASessionIdNone fails if issue-holder, on a
 // unit whose voice never opened an Envoy session, fails, makes the unit a
 // session id as the unit's own start does (the unit would then register
-// under an id no one chose), or opens an Envoy session (requireNoSession).
+// under an id no one chose), or opens an Envoy session (requireNoSession). It
+// runs in a process of its own (runInOwnProcess): it sets the environment, and
+// its unit the providers every config reads (unitProviders).
 func TestIssueHolderGivesAUnitWithoutASessionIdNone(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	configPath := firstAudioUnit(t, "")
 	unit, err := storage.NewSQLiteStore(filepath.Join(filepath.Dir(configPath), "ghost-wispr.db"))
 	if err != nil {

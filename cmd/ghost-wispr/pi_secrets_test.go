@@ -318,6 +318,9 @@ func TestPiSecretsRefusesABadChecksum(t *testing.T) {
 // check that skips the certificate step: R10 keeps that step running, so the
 // newer certificate that signs in is still staged while the exit code stays 1.
 func TestPiSecretsWritesNothingWhenOneReadFails(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	for _, tc := range []struct {
 		name   string
 		second secretReply
@@ -902,6 +905,9 @@ func TestPiSecretsStagesANewerCertificateThatSignsIn(t *testing.T) {
 // (FAILED_PRECONDITION) or absent (NOT_FOUND) version as the end of the walk,
 // reads a version list, or stages a candidate that failed its real sign-in.
 func TestPiSecretsFindsTheRealCertificateBehindABadNewerOne(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	fixture := newCertificateFixture(t)
 	badCA, badCAKey := newUntrustedCertificateAuthority(t)
 	badNewer := certificateForKey(t, badCA, badCAKey, fixture.key, time.Now().Add(72*time.Hour))
@@ -988,6 +994,9 @@ func TestPiSecretsStopsTheWalkOnPermissionDenied(t *testing.T) {
 // Above the installed version 2: latest is disabled, and so are versions 3
 // to 12, so an eleventh read, of version 13, fails it.
 func TestPiSecretsReadsAtMostTenCertificateVersions(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	t.Run("below latest", func(t *testing.T) {
 		fixture := newCertificateFixture(t)
 		mismatchedKey := newRSAKey(t)
@@ -1258,6 +1267,9 @@ func TestSecretManagerReaderClassifiesUnavailableVersions(t *testing.T) {
 // access token from the temporary credentials file, or cannot present a P-256
 // client certificate, the kind provision.sh --key makes.
 func TestProductionSignInCheckUsesTheCandidateCertificate(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	for _, tc := range []struct {
 		name string
 		key  crypto.Signer
@@ -1344,6 +1356,9 @@ func TestPiSecretsWithCredentialsNeverLoadsTheConfig(t *testing.T) {
 // unset client-certificate policy instead of disabling it, or overwrites a
 // policy deliberately supplied by its caller.
 func TestPiSecretsTurnsClientCertificatesOff(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	for _, tc := range []struct {
 		name      string
 		presetSet bool
@@ -2005,6 +2020,9 @@ func TestPiSecretsRefusesMalformedArguments(t *testing.T) {
 // certificate source that names both, so a Pi whose credential file uses
 // gcloud's default certificate config would never sign in with a renewal.
 func TestPiSecretsSignInReplacesTheDefaultCertificateConfig(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	fixture := newCertificateFixture(t)
 	data, err := os.ReadFile(fixture.credentials)
 	if err != nil {

@@ -42,6 +42,9 @@ func backlogTakes(t *testing.T, store *storage.SQLiteStore, status string) {
 // run then finds nothing until a restart. Its control: the same refusal with
 // the failure stored.
 func TestAnUnsubmittedBatchClaimWhoseFailureWasNotStoredIsTakenAgainInThisRun(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	for _, fault := range []bool{false, true} {
 		name := "control: the failure is stored"
 		if fault {

@@ -32,6 +32,9 @@ import (
 // logger as main builds it. The log must hold both failures with the
 // provider's status and code as fields, and nothing hold the planted word.
 func TestAProviderErrorPutsNoRoomWordInTheLog(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	const planted = "quokkaplantedroomword"
 	for _, tc := range []struct {
 		provider, code string

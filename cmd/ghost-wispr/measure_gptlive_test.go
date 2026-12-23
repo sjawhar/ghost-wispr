@@ -569,6 +569,7 @@ func TestALateWordIsMatchedByItsTextNotItsTime(t *testing.T) {
 // question that played more than once: its answer's words repeat, and none of
 // them is measured.
 func TestAQuestionPlayedTwiceIsNamed(t *testing.T) {
+	runParallel(t)
 	b := synthAnswers()
 	for i := range b.steps {
 		if b.steps[i].question == "q8.wav" {
@@ -589,6 +590,7 @@ func TestAQuestionPlayedTwiceIsNamed(t *testing.T) {
 // measured, and only a late word that occurs once in each puts a word outside
 // its window.
 func TestARepeatedWordIsNotMeasured(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name         string
 		repeat, drop bool
@@ -644,6 +646,7 @@ func TestARepeatedWordIsNotMeasured(t *testing.T) {
 // transcript "the" passed at the minimum though at most one "the" can be its
 // match.
 func TestOnlyWordsOnceInEachMeetTheMinimum(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct{ mode, verdict string }{
 		{"control: 54 and 55 named apart", "PASS"},
 		{"control: 55 gone from both", "UNKNOWN: measured words by kind: list 99; each kind needs 100"},
@@ -692,6 +695,7 @@ func TestOnlyWordsOnceInEachMeetTheMinimum(t *testing.T) {
 // reproduction on PR #272, round 3: an extra "the" 500 ms after the real one
 // made the control fail though every word it can match moved as the audio did.
 func TestTheInsertControlComparesOnlyWordsOnceInEach(t *testing.T) {
+	runParallel(t)
 	for _, extra := range []bool{false, true} {
 		t.Run(fmt.Sprintf("extra the: %v", extra), func(t *testing.T) {
 			names := []string{"a", "b", "c", "the", "d", "e"}
@@ -806,6 +810,7 @@ func TestATraceThatSkipsUnsubmittedDeltasFails(t *testing.T) {
 // files alone cannot show the adapter counted every delta. Sol's reproduction on PR #275, round 1:
 // an adapter that left the first silent 100 ms out of its count FAILed live and passed -score.
 func TestScoringKeepsTheAdaptersClockFault(t *testing.T) {
+	runParallel(t)
 	b := synthAnswers()
 	for i := range b.steps {
 		if e := b.steps[i].trace; e != nil {
@@ -880,6 +885,7 @@ func TestATimelineResetMakesEveryLaterWordUnknown(t *testing.T) {
 // reproduction on PR #275, round 1: with every event_id removed, all 231 measured words were
 // confirmed and the run passed.
 func TestAWordWithAFragmentMissingItsEventIDIsUnknown(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name    string
 		without func(id int) bool
@@ -920,6 +926,7 @@ func TestAWordWithAFragmentMissingItsEventIDIsUnknown(t *testing.T) {
 // run-end.json can PASS. Sol's reproductions on PR #275: round 1, a run whose earlier answers met
 // the minimum passed; round 2, the live run read UNKNOWN and -score of the same directory passed.
 func TestOnceKeepsThreeUnansweredQuestionsAtTheEnd(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		unanswered int
 		short      string
@@ -1100,6 +1107,7 @@ func readWindows(t *testing.T, dir string) []timelineWindowLine {
 // analysis published 795, 1,040, 1,245, 375 and 9,158, 15,260, 21,260 on untrimmed spans), write
 // one windows.jsonl line per measured word, run control (a) with each move FAILing, and PASS.
 func TestScoringTheKeptRun2ReproducesTheAnalysis(t *testing.T) {
+	runParallel(t)
 	dir, deepgram := keptRun2(t)
 	var stdout, stderr strings.Builder
 	code := scoreTimeline(t.Context(), &timelineOptions{score: dir}, deepgram.client(), &stdout, &stderr)
@@ -1177,6 +1185,7 @@ func TestScoringTheKeptRun2ReproducesTheAnalysis(t *testing.T) {
 // fail. Each of the 426 beside a word Deepgram left out is heard again (relistenOutside); the fake
 // Deepgram hears nothing in those clips, which is no evidence, so each stays outside.
 func TestTheEarlierFixedWindowFailsTheKeptRun2(t *testing.T) {
+	runParallel(t)
 	dir, deepgram := keptRun2(t)
 	deepgram.clip = &fakeClip{words: []deepgramWord{}}
 	fixed := func(_ []gptlive.Fragment, words []gptlive.Word, i int, _ gptlive.Anchored) (gptlive.Span, bool) {
@@ -1227,8 +1236,12 @@ func deepgramProvider(url, key string) *config.Config {
 // analysis's query and its key as a Deepgram token, keep the answers in deepgram-regions.json,
 // and on the next scoring ask only for control (b); if Deepgram's refusal does not make the run
 // UNKNOWN with its HTTP status and no key; or if no key makes it UNKNOWN naming the key's
-// setting.
+// setting. It runs in a process of its own (runInOwnProcess): the recorder's provider is the
+// unit's providers' (unitProviders), which other tests' configs change.
 func TestDeepgramIsAskedWithTheRecordersProviderAndKey(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	deepgram := newFakeListen(t)
 	dir := recordSynth(t, synthAnswers()).dir
 	dg, err := timelineDeepgramFor(deepgramProvider(deepgram.server.URL, "dg-secret-1"))
@@ -1284,6 +1297,7 @@ func TestDeepgramIsAskedWithTheRecordersProviderAndKey(t *testing.T) {
 // transcript arrives inside a delta, or whose deepgram-regions.json is not its speeches', or
 // takes a directory with no primary.pcm as anything but a wrong argument.
 func TestAKeptDirectoryThatDisagreesWithItselfIsUnknown(t *testing.T) {
+	runParallel(t)
 	deepgram := newFakeListen(t)
 	var stdout, stderr strings.Builder
 	if code := scoreTimeline(t.Context(), &timelineOptions{score: t.TempDir()}, deepgram.client(), &stdout, &stderr); code != 2 {
@@ -2088,6 +2102,7 @@ func TestOnlyTimedTextContinuingTheAnswerMakesABackQuestionBarge(t *testing.T) {
 // words 30, 90, 150 and 210 with no times; four promotions, and the 116 unknown words passed as
 // barge. The control: with every time kept, no question is promoted and the run passes.
 func TestAnUntimedNewAnswerKeepsItsBackQuestionsBound(t *testing.T) {
+	runParallel(t)
 	for _, untimed := range []bool{false, true} {
 		b := synthAnswers()
 		question := 0
@@ -2281,6 +2296,7 @@ func TestALateRefusalOrInterruptIsKeptWithTheRun(t *testing.T) {
 // provisional. The controls: each record marked final keeps its verdict, PASS, the clock's FAIL,
 // and the FAIL of a word outside its window (lateWordRun).
 func TestARunEndNotMarkedFinalIsUnknown(t *testing.T) {
+	runParallel(t)
 	clockFault := synthAnswers()
 	for i := range clockFault.steps {
 		if e := clockFault.steps[i].trace; e != nil {

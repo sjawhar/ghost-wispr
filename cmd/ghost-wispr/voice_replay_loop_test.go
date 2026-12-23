@@ -736,7 +736,8 @@ var replaySlots = make(chan struct{}, 6)
 
 // replaySlot runs t beside the other replays of its parent test (as
 // TestTheLoopReplays' are), at most cap(replaySlots) at once. The parent is
-// a serial test that set the environment they share (replayEnv, unitEnv).
+// a test, serial in its process, that set the environment they share
+// (replayEnv, unitEnv).
 // Call it first, in a test that plays one replay: a test that holds a slot
 // while its subtests wait for one would deadlock.
 func replaySlot(t *testing.T) {
@@ -752,8 +753,13 @@ func replaySlot(t *testing.T) {
 // fakes and scratch folder are its own (replayDeps.tempDir), the
 // environment they share is set once, here (replayEnv), and their units'
 // providers hold the same keys, which every replay's providers take from
-// the config read last (unitProviders).
+// the config read last (unitProviders). It runs in a process of its own
+// (runInOwnProcess), beside the package's other tests: the environment it
+// sets and the providers its replays read are that process's alone.
 func TestTheLoopReplays(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	replayEnv(t)
 	for _, c := range []struct {
 		name string
@@ -1208,6 +1214,9 @@ func repliesArriveAtTheirTimes(t *testing.T) {
 // database that names no recording. Its control, the export with --audio,
 // is not refused.
 func TestTheReplayNeedsTheRoomsAudio(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	replayEnv(t)
 	_, recognizerURL := startFakeRecognizer(t)
 	configPath, dir, _, _ := loopUnit(t, recognizerURL, startReplayDispatch(t), "")
@@ -1428,8 +1437,12 @@ func aRequestOfAnEmptySessionIsUnknownBesideAnother(t *testing.T) {
 // redactor, or reaches the replay's output with a secret of the config's in
 // it. The voice fails with an error that quotes the Dispatch token (the loop
 // logs "voice: the voice failed"). In the same run the control: the replay's
-// output holds the line, the token taken out.
+// output holds the line, the token taken out. It runs in a process of its own
+// (runInOwnProcess): it sets the environment and the process's loggers.
 func TestTheLoopLogsThroughTheReplaysRedactor(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	replayEnv(t)
 	_, recognizerURL := startFakeRecognizer(t)
 	configPath, _, _, _ := loopUnit(t, recognizerURL, startReplayDispatch(t), "")
