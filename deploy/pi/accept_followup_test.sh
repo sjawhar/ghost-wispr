@@ -43,7 +43,9 @@ for line in \
   "c-decisions self-test RAN: a meeting at 21:00 Pacific, the next day in UTC, is dated with the office's day in its texts, and its item due that day is asked about" \
   'c-decisions self-test RAN: an unread database, meeting or evidence is UNKNOWN, never PASS' \
   "c-decisions self-test RAN: the Pi-side read of the office's zone takes the unit's environment, then its settings file, else the default, and tells the day of a meeting at 21:00 Pacific, the next day in UTC" \
-  'c-decisions self-test RAN: the Pi-side database and journal reads, run against a planted database and fakes, give the rows and lines the checks read, read-only, and say when no unit holds a database'; do
+  'c-decisions self-test RAN: the Pi-side database and journal reads, run against a planted database and fakes, give the rows and lines the checks read, read-only, and say when no unit holds a database' \
+  'c-decisions self-test RAN: --follow-up-writes prints exactly the sent follow-up writes of the meeting, read-only, and is UNKNOWN when the database, its table or the meeting cannot be read' \
+  "c-decisions self-test RAN: --leave-out keeps a write the follow-up's table does not hold, leaves out the ones it holds (an issue key in any case), and keeps every line when it holds none"; do
   grep -Fxq -- "$line" <<<"$output" || fail "self-test did not print: $line"
 done
 
@@ -266,6 +268,31 @@ expect_run zone 1 \
   "each must end \"The meeting's notes: https://ghost-wispr.example-tailnet.ts.net/api/meetings/meeting-20261222T140005Z\", \"written by Ghost Wispr from the meeting of 2026-12-23\""
 printf 'follow-up acceptance test: whole runs against the fake Pi and Dispatch: a run and a control run pass, and each planted fault fails or is UNKNOWN on its line\n'
 
+# c-follow's use, over the fake ssh: the follow-up's writes of the meeting, then the Pi's writes
+# without them, one of which the table does not hold.
+writes_run() {
+  FAKE_STATE="$work/writes/state" FAKE_DATA="$data" FAKE_ROOT="$fake_root" FAKE_SCENARIO=meeting-form PATH="$fake_bin:$PATH" \
+    timeout "$run_seconds" bash "$driver" "$@"
+}
+mkdir -p "$work/writes/state"
+wanted=$(jq -r '.db.follow_ups[] | "\(.dispatch_id)\t\(.kind)\t\(.target)"' "$data/evidence-round1.json")
+listed=$(writes_run --follow-up-writes meeting-20261222T140005Z 2>"$work/writes/err") \
+  || fail "--follow-up-writes failed: $(<"$work/writes/err")"
+[[ "$listed" == "$wanted" ]] || fail "--follow-up-writes printed \"$listed\", want the fixture's 8 writes"
+grep -Fq 'follow-up writes: meeting meeting-20261222T140005Z was read in ' "$work/writes/err" \
+  || fail "--follow-up-writes did not say what it read: $(<"$work/writes/err")"
+status=0
+listed=$(writes_run --follow-up-writes meeting-19991231T000000Z 2>"$work/writes/err") || status=$?
+if [[ $status != 2 || -n "$listed" ]] || ! grep -Fq 'follow-up writes UNKNOWN: ' "$work/writes/err"; then
+  fail "--follow-up-writes of a meeting the Pi does not hold gave status $status and \"$listed\", not UNKNOWN: $(<"$work/writes/err")"
+fi
+writes_run --follow-up-writes meeting-20261222T140005Z >"$work/writes/ids" 2>/dev/null || fail '--follow-up-writes failed'
+kept=$({ awk -F '\t' '{ print $1 "\tcreated" }' <<<"$wanted"; printf 'SANDBOX-48\tissue.created\n'; } | bash "$driver" --leave-out "$work/writes/ids") \
+  || fail '--leave-out failed'
+[[ "$kept" == $'SANDBOX-48\tissue.created' ]] || fail "--leave-out kept \"$kept\", want the one write the table does not hold"
+[[ ! -s "$work/writes/state/unexpected.log" ]] || fail "the fake saw what it does not answer: $(<"$work/writes/state/unexpected.log")"
+printf 'follow-up acceptance test: --follow-up-writes over ssh prints the meeting'"'"'s follow-up writes, is UNKNOWN for a meeting the Pi does not hold, and --leave-out keeps the one write the table does not hold\n'
+
 # ---- blind copies of the driver ----
 
 source_text=$(<"$driver")
@@ -329,6 +356,17 @@ mutate 'a check that passes beside an issue it could not read' \
 # shellcheck disable=SC2016 # The needle is the driver's source text.
 mutate 'the office'"'"'s day told in UTC' \
   'moment.astimezone(place).date().isoformat()' 'moment.date().isoformat()'
+# c-follow must leave out exactly the follow-up's writes of the meeting, never more, never less.
+# shellcheck disable=SC2016 # The needles are the driver's source text.
+mutate 'a lookup of every meeting'"'"'s writes' \
+  'FROM meeting_follow_ups WHERE meeting_id = ? ORDER BY id", (meeting,)' 'FROM meeting_follow_ups ORDER BY id", ()'
+mutate 'a lookup that lists writes not sent' 'sent = [row for row in rows if row[0] != ""]' 'sent = rows'
+mutate 'a lookup that passes an unread table' \
+  $'printf \'follow-up writes UNKNOWN: %s\\n\' "$(one_line "$(result "$dir" writes.error)")" >&2\n    return 2' \
+  $'printf \'follow-up writes UNKNOWN: %s\\n\' "$(one_line "$(result "$dir" writes.error)")" >&2\n    return 0'
+mutate 'a filter that leaves out everything' $'!(id($1) in recorded)\' "$1" -' $'0\' "$1" -'
+mutate 'a filter that compares issue keys as written' 'toupper(field) : field' 'field : field'
+mutate 'a filter that reads the writes as ids when the ids file is empty' 'FILENAME == ARGV[1] {' 'FNR == NR {'
 wait
 
 [[ "$(<"$mutation_dir/unchanged/status")" == 0 ]] \

@@ -1,8 +1,8 @@
 """Plant a SQLite database in the shape the unit keeps it, for accept-followup.sh's self-test and
-its whole-run test: the tables the driver reads (meeting_items, meeting_follow_ups,
+its whole-run test: the tables the driver reads (meetings, meeting_items, meeting_follow_ups,
 meeting_follow_up_runs and app_state), with the columns it reads, as internal/storage's migrations
 name them, holding the rows of an evidence fixture's db, beside the rows of another meeting the
-driver must not read.
+driver must not read and a meeting the follow-up wrote nothing for.
 
     python3 plant_db.py DATABASE EVIDENCE_JSON
 """
@@ -14,6 +14,7 @@ import sys
 
 SCHEMA = """
 CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE meetings (id TEXT PRIMARY KEY, start_at TEXT NOT NULL DEFAULT '');
 CREATE TABLE meeting_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     meeting_id TEXT NOT NULL,
@@ -38,7 +39,7 @@ CREATE TABLE meeting_follow_ups (
     kind TEXT NOT NULL CHECK (kind IN ('issue', 'item_comment', 'owner_ask', 'date_ask', 'organizer_ask', 'decisions_comment', 'done_ask')),
     target TEXT NOT NULL,
     asked_of TEXT NOT NULL DEFAULT '',
-    dispatch_id TEXT NOT NULL,
+    dispatch_id TEXT NOT NULL DEFAULT '',
     notes_version INTEGER NOT NULL,
     content_sha256 TEXT NOT NULL DEFAULT '',
     due TEXT NOT NULL DEFAULT '',
@@ -56,6 +57,8 @@ CREATE TABLE meeting_follow_up_runs (
 """
 
 OTHER_MEETING = "meeting-20261221T090000Z"
+# A meeting the follow-up wrote nothing for.
+QUIET_MEETING = "meeting-20261220T160000Z"
 
 
 def insert(connection, table, row):
@@ -67,12 +70,15 @@ def insert(connection, table, row):
 def main():
     path, fixture = sys.argv[1], sys.argv[2]
     with open(fixture) as f:
-        db = json.load(f)["db"]
+        evidence = json.load(f)
+    db = evidence["db"]
     if os.path.exists(path + ".new"):
         os.remove(path + ".new")
     connection = sqlite3.connect(path + ".new")
     connection.executescript(SCHEMA)
     insert(connection, "app_state", {"key": "capture_paused", "value": "2"})
+    for meeting in (evidence["meeting"]["id"], OTHER_MEETING, QUIET_MEETING):
+        insert(connection, "meetings", {"id": meeting})
     insert(connection, "app_state", {"key": "voice_envoy_session_id", "value": db["pi_session"]})
     for item in db["items"]:
         insert(connection, "meeting_items", item)

@@ -22,6 +22,8 @@ given_meeting=
 recording=
 second=
 new_date=
+writes_meeting=
+leave_out_file=
 log_file=
 issue_key=SANDBOX-1
 tracked_key=
@@ -56,6 +58,8 @@ Usage: deploy/pi/accept-followup.sh [--host HOST] [--log FILE] [--issue KEY] --t
          --owner EMAIL --absent EMAIL --contact EMAIL --organizer EMAIL --outside NAME
          [--control] [--second RECORDING --new-date YYYY-MM-DD] RECORDING
        deploy/pi/accept-followup.sh [the same flags] --meeting ID
+       deploy/pi/accept-followup.sh [--host HOST] --follow-up-writes MEETING_ID
+       deploy/pi/accept-followup.sh --leave-out IDS_FILE
        deploy/pi/accept-followup.sh --self-test
 
 The acceptance of check c-decisions: Ghost Wispr's follow-up of the action items nobody filed in a
@@ -174,6 +178,14 @@ whose asks are still open.
 --issue KEY    the issue the meeting names (default $issue_key).
 --log FILE     keep the run's output in FILE (default accept-followup-<UTC time>.log here).
 --self-test    run every check against planted fixtures, with no network and no Pi.
+
+For c-follow, which lists the Pi's Dispatch writes after a test meeting and must leave out exactly
+the follow-up's: --follow-up-writes MEETING_ID prints, one DISPATCH_ID<TAB>KIND<TAB>TARGET line
+each, the writes the Pi's meeting_follow_ups table records for that meeting with a Dispatch id
+(read-only on the Pi), and exits 2, printing nothing, when the database, the table or the meeting
+cannot be read. --leave-out IDS_FILE copies standard input without the lines whose first
+tab-separated field is an id in IDS_FILE's first column (an issue key in any case):
+  accept-followup.sh --follow-up-writes ID >ids && accept-followup.sh --leave-out ids <pi-writes
 EOF
 }
 
@@ -1163,6 +1175,40 @@ PY
   fi
 }
 
+# meeting_writes MEETING: the follow-up's writes of MEETING that reached Dispatch (a Dispatch id is
+# set), as DISPATCH_ID<TAB>KIND<TAB>TARGET lines in write order, and "ROWS SENT DATABASE" beside
+# them; an error when the database, its follow-up table or the meeting cannot be read.
+meeting_writes() {
+  local db
+  if ! db=$(database); then
+    record_error writes "$(tail -n 1 "$out/db.error" 2>/dev/null)"
+    return
+  fi
+  if ! python3 - "$db" "$1" "$out/writes.tsv" "$out/writes.counts" 2>"$out/writes.stderr" <<'PY'; then
+import pathlib
+import sqlite3
+import sys
+
+path, meeting, listing, counts = sys.argv[1:5]
+connection = sqlite3.connect(pathlib.Path(path).as_uri() + "?mode=ro", uri=True, timeout=10)
+tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+for table in ("meetings", "meeting_follow_ups"):
+    if table not in tables:
+        sys.exit("%s holds no table %s" % (path, table))
+if connection.execute("SELECT 1 FROM meetings WHERE id = ?", (meeting,)).fetchone() is None:
+    sys.exit("%s holds no meeting %s" % (path, meeting))
+rows = connection.execute("SELECT dispatch_id, kind, target FROM meeting_follow_ups WHERE meeting_id = ? ORDER BY id", (meeting,)).fetchall()
+sent = [row for row in rows if row[0] != ""]
+with open(listing, "w") as f:
+    f.writelines("%s\t%s\t%s\n" % row for row in sent)
+with open(counts, "w") as f:
+    f.write("%d %d %s" % (len(rows), len(sent), path))
+PY
+    record_error writes "python3 could not read the follow-up's writes of $1 in $db: $(tail -n 1 "$out/writes.stderr")"
+    rm -f -- "$out/writes.tsv" "$out/writes.counts"
+  fi
+}
+
 # journal SINCE: the unit's journal lines since SINCE (seconds since the epoch), of the release's
 # unit and of a branch build's: the units of ghost-wispr's user manager log to the one system
 # journal.
@@ -1201,6 +1247,7 @@ main() {
         loopback) loopback ;;
         recording) recording "$key" "$first" ;;
         zone) office_zone "$first" ;;
+        writes) meeting_writes "$first" ;;
         *) record_error "$key" "unknown request $op" ;;
       esac
     done <<<"$requests"
@@ -1222,6 +1269,54 @@ remote_run() {
 # gather DIR REQUESTS: run the requests on the Pi and unpack its evidence into DIR.
 gather() {
   remote_run 'bash -s' <<<"$(remote_script "$2")" | tar -x -C "$1" -f - 2>/dev/null
+}
+
+# follow_up_writes_from DIR MEETING: print the follow-up's writes of MEETING that reached Dispatch,
+# from the Pi's evidence in DIR (meeting_writes); status 2, the reason on standard error and nothing
+# printed, when the Pi could not read them, so that no reader takes an unread table for an empty one.
+follow_up_writes_from() {
+  local dir=$1 meeting=$2 rows sent database listed
+  if [[ "$(result "$dir" remote.ok)" != 'done' ]]; then
+    printf 'follow-up writes UNKNOWN: the Pi returned no evidence (ssh or tar failed)\n' >&2
+    return 2
+  fi
+  if [[ -s "$dir/writes.error" || ! -f "$dir/writes.counts" ]]; then
+    printf 'follow-up writes UNKNOWN: %s\n' "$(one_line "$(result "$dir" writes.error)")" >&2
+    return 2
+  fi
+  read -r rows sent database <"$dir/writes.counts"
+  listed=$(grep -c . "$dir/writes.tsv" 2>/dev/null)
+  if [[ ! "$rows" =~ ^[0-9]+$ || "$sent" != "$listed" ]]; then
+    printf 'follow-up writes UNKNOWN: the Pi listed %s writes of meeting %s and counted %s\n' "${listed:-no}" "$meeting" "${sent:-none}" >&2
+    return 2
+  fi
+  cat -- "$dir/writes.tsv"
+  printf 'follow-up writes: meeting %s was read in %s: %s of its %s follow-up writes reached Dispatch\n' "$meeting" "$database" "$sent" "$rows" >&2
+}
+
+# follow_up_writes MEETING: --follow-up-writes, on the Pi.
+follow_up_writes() {
+  local dir status
+  dir=$(mktemp -d) || return 2
+  gather "$dir" $'writes\twrites\t'"$1"
+  follow_up_writes_from "$dir" "$1"
+  status=$?
+  rm -rf -- "$dir"
+  return "$status"
+}
+
+# leave_out IDS_FILE: copy standard input to standard output without the lines whose first
+# tab-separated field is an id in IDS_FILE's first column. An issue key compares in any case, as
+# one list may carry it as typed; a comment or ask id compares as written.
+leave_out() {
+  if [[ ! -f "$1" || ! -r "$1" ]]; then
+    printf 'leave out UNKNOWN: cannot read %s\n' "$1" >&2
+    return 2
+  fi
+  LC_ALL=C awk -F '\t' '
+    function id(field) { return field ~ /^[A-Za-z][A-Za-z0-9]*-[0-9]+$/ ? toupper(field) : field }
+    FILENAME == ARGV[1] { if ($1 != "") recorded[id($1)] = 1; next }
+    !(id($1) in recorded)' "$1" -
 }
 
 api_get() {
@@ -2238,6 +2333,74 @@ EOF
   [[ "$out" == $'America/Los_Angeles\t2026-12-22\tthe default'* ]] || fail "self-test: no zone set reads as \"$out\", not the default"
   printf 'c-decisions self-test RAN: the Pi-side read of the office'"'"'s zone takes the unit'"'"'s environment, then its settings file, else the default, and tells the day of a meeting at 21:00 Pacific, the next day in UTC\n'
   printf 'c-decisions self-test RAN: the Pi-side database and journal reads, run against a planted database and fakes, give the rows and lines the checks read, read-only, and say when no unit holds a database\n'
+
+  # The follow-up's writes of a meeting, which c-follow leaves out of the Pi's Dispatch writes: a
+  # planted database whose meeting also holds a write not yet sent (no Dispatch id).
+  local writes_db="$controls_dir/writes.db" wanted listed status writes_sum ids="$controls_dir/ids"
+  python3 "$data/plant_db.py" "$writes_db" "$data/evidence-round1.json" || fail 'self-test: cannot plant the database'
+  python3 - "$writes_db" <<'PY' || fail 'self-test: cannot plant a write not yet sent'
+import sqlite3
+import sys
+
+connection = sqlite3.connect(sys.argv[1])
+connection.execute("INSERT INTO meeting_follow_ups (meeting_id, item_id, kind, target, notes_version, written_at, updated_at)"
+                   " VALUES ('meeting-20261222T140005Z', 4, 'item_comment', 'SANDBOX-9', 1, '2026-12-22T14:37:09Z', '2026-12-22T14:37:09Z')")
+connection.commit()
+PY
+  writes_sum=$(sha256sum <"$writes_db")
+  wanted=$(jq -r '.db.follow_ups[] | "\(.dispatch_id)\t\(.kind)\t\(.target)"' "$data/evidence-round1.json")
+  # writes_read DATABASE MEETING: what --follow-up-writes prints for MEETING, read by the Pi-side
+  # request from DATABASE; its standard error in $controls_dir/writes.err.
+  writes_read() {
+    local dir
+    dir=$(mktemp -d "$controls_dir/writes.XXXXXX")
+    PATH="$fake_bin:$PATH" bash -s <<<"$(remote_script "$(printf 'writes\twrites\t%s\n' "$2")" "$root" "$1")" | tar -x -C "$dir" -f - \
+      || fail 'self-test: the Pi-side read of the follow-up'"'"'s writes did not run'
+    follow_up_writes_from "$dir" "$2" 2>"$controls_dir/writes.err"
+  }
+  listed=$(writes_read "$writes_db" meeting-20261222T140005Z)
+  status=$?
+  [[ $status == 0 && "$listed" == "$wanted" ]] \
+    || fail "self-test: the follow-up's writes of the meeting read as (status $status) \"$listed\", want its 8 sent writes and no other meeting's: $(<"$controls_dir/writes.err")"
+  [[ "$(sha256sum <"$writes_db")" == "$writes_sum" ]] || fail 'self-test: the read of the follow-up'"'"'s writes changed the database'
+  listed=$(writes_read "$writes_db" meeting-20261220T160000Z)
+  status=$?
+  [[ $status == 0 && -z "$listed" && "$(<"$controls_dir/writes.err")" == *'meeting-20261220T160000Z was read'* ]] \
+    || fail "self-test: a meeting the follow-up wrote nothing for reads as (status $status) \"$listed\": $(<"$controls_dir/writes.err")"
+  listed=$(writes_read "$writes_db" meeting-19991231T000000Z)
+  status=$?
+  [[ $status == 2 && -z "$listed" && "$(<"$controls_dir/writes.err")" == *UNKNOWN*'meeting-19991231T000000Z'* ]] \
+    || fail "self-test: a meeting the database does not hold reads as (status $status) \"$listed\", not UNKNOWN: $(<"$controls_dir/writes.err")"
+  python3 -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute("DROP TABLE meeting_follow_ups"); c.commit()' "$writes_db"
+  listed=$(writes_read "$writes_db" meeting-20261222T140005Z)
+  status=$?
+  [[ $status == 2 && -z "$listed" && "$(<"$controls_dir/writes.err")" == *UNKNOWN*meeting_follow_ups* ]] \
+    || fail "self-test: a database with no follow-up table reads as (status $status) \"$listed\", not UNKNOWN: $(<"$controls_dir/writes.err")"
+  listed=$(writes_read "$controls_dir/no-such.db" meeting-20261222T140005Z)
+  status=$?
+  [[ $status == 2 && -z "$listed" && "$(<"$controls_dir/writes.err")" == *UNKNOWN* ]] \
+    || fail "self-test: a missing database reads as (status $status) \"$listed\", not UNKNOWN: $(<"$controls_dir/writes.err")"
+  listed=$(follow_up_writes_from "$(mktemp -d "$controls_dir/writes.XXXXXX")" meeting-20261222T140005Z 2>"$controls_dir/writes.err")
+  status=$?
+  [[ $status == 2 && -z "$listed" ]] || fail "self-test: no evidence from the Pi reads as (status $status) \"$listed\", not UNKNOWN"
+  printf 'c-decisions self-test RAN: --follow-up-writes prints exactly the sent follow-up writes of the meeting, read-only, and is UNKNOWN when the database, its table or the meeting cannot be read\n'
+
+  # c-follow's list of the Pi's writes: each recorded follow-up write, an update of a recorded issue
+  # with its key in lower case, a write the table does not hold, and an ask id in upper case.
+  local pi_writes kept
+  printf '%s\n' "$wanted" >"$ids"
+  pi_writes=$(awk -F '\t' '{ print $1 "\tcreated" }' <<<"$wanted"
+    printf '%s\n' $'sandbox-42\tissue.updated' $'SANDBOX-48\tissue.created' $'A5C1E000-0000-4000-8000-000000000001\tanswered')
+  kept=$(leave_out "$ids" <<<"$pi_writes")
+  [[ $? == 0 && "$kept" == $'SANDBOX-48\tissue.created\nA5C1E000-0000-4000-8000-000000000001\tanswered' ]] \
+    || fail "self-test: leaving out the follow-up's writes kept \"$kept\", want the write the table does not hold and the ask id in another case"
+  : >"$ids"
+  kept=$(leave_out "$ids" <<<"$pi_writes")
+  [[ "$kept" == "$pi_writes" ]] || fail "self-test: leaving out no write kept \"$kept\", not every line"
+  kept=$(leave_out "$controls_dir/no-such-ids" <<<"$pi_writes" 2>/dev/null)
+  status=$?
+  [[ $status == 2 && -z "$kept" ]] || fail "self-test: an ids file that cannot be read gave status $status and \"$kept\", not UNKNOWN"
+  printf 'c-decisions self-test RAN: --leave-out keeps a write the follow-up'"'"'s table does not hold, leaves out the ones it holds (an issue key in any case), and keeps every line when it holds none\n'
 )
 
 while [[ $# -gt 0 ]]; do
@@ -2287,6 +2450,17 @@ while [[ $# -gt 0 ]]; do
       new_date=$2
       shift 2
       ;;
+    --follow-up-writes)
+      [[ $# -ge 2 ]] || fail '--follow-up-writes needs a meeting id'
+      [[ "$2" =~ ^[A-Za-z0-9_-]+$ ]] || fail "not a meeting id: $2"
+      writes_meeting=$2
+      shift 2
+      ;;
+    --leave-out)
+      [[ $# -ge 2 ]] || fail '--leave-out needs a file of ids'
+      leave_out_file=$2
+      shift 2
+      ;;
     --control)
       control=true
       shift
@@ -2318,6 +2492,20 @@ if [[ "$self_test" == true ]]; then
     command -v "$command" >/dev/null || fail "self-test requires $command"
   done
   run_self_test
+  exit
+fi
+
+[[ -z "$writes_meeting" || -z "$leave_out_file" ]] || fail '--follow-up-writes and --leave-out are two runs'
+if [[ -n "$writes_meeting" ]]; then
+  for command in mktemp ssh tar; do
+    command -v "$command" >/dev/null || fail "missing required command: $command"
+  done
+  readonly remote="ghost-wispr@$host"
+  follow_up_writes "$writes_meeting"
+  exit
+fi
+if [[ -n "$leave_out_file" ]]; then
+  leave_out "$leave_out_file"
   exit
 fi
 
