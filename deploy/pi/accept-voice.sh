@@ -2970,7 +2970,7 @@ check_exchange_record() {
 # session, voice_spoken once its first speech in the exchange ended. The chime is timed from the
 # wake on the unit's clock, the timing log's wake_heard: a build up to 6e44ac48 sent the voice_wake
 # of an exchange that starts its recording session only once that session started, at the
-# question's first final transcript, a second or more after the chime (internal/voice/loop.go). On
+# question's first final transcript, a second or more after the chime (internal/voice/supervisor.go). On
 # a build that logs no wake_heard, it is timed from voice_wake.
 step_exchange() {
   local wake exchange spoken wake_ms exchange_ms spoken_ms session question_started question_ended question_end_early
@@ -3493,7 +3493,7 @@ never_spoke() {
 #   chime is looked for from the timing log's wake_heard, the wake on the unit's clock: a build up to
 #   6e44ac48 sent the voice_wake of an exchange that opens a meeting session only once that session
 #   started, at the question's first final transcript, about a second after the question ends
-#   (internal/voice/loop.go held it until the exchange had its session), while the chime plays at
+#   (internal/voice/supervisor.go held it until the exchange had its session), while the chime plays at
 #   the wake.
 # - The voice's first sound: the first sound after the chime, from the wake on, which may come before
 #   the question ends: GPT-Live can answer the bare wake word ("Go ahead.") while the question goes on,

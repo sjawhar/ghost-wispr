@@ -254,7 +254,7 @@ var voiceExchangeSchema = map[string]any{
 			"target":        map[string]any{"type": "string", "description": "The agent it went to, as its Envoy address"},
 			"text":          map[string]any{"type": "string"},
 			"arguments":     map[string]any{"type": "string", "description": "Exact argument text supplied by the model before target normalization, including malformed JSON; empty for older records or an empty call"},
-			"left_the_unit": map[string]any{"type": "string", "description": "The sentence the page shows beside a message that left the unit: no delete on the Pi reaches it. Absent when it did not leave: no Envoy event id, or status held, cancelled, refused, unreachable or error"},
+			"left_the_unit": map[string]any{"type": "string", "description": "The sentence the page shows beside a message that left the unit: no delete on the Pi reaches it. Absent when it did not leave: no Envoy event id (a question moved from the Concierge's ledger counts as sent when its row proved the send), or status held, cancelled, refused, unreachable or error"},
 			"replies":       map[string]any{"type": "array", "description": "The agents' replies to it, as they came", "items": voiceReplySchema},
 		}, "left_the_unit", "reason")},
 		"replies": map[string]any{"type": "array", "description": "Replies that came in this exchange and answer no message of the page", "items": voiceReplySchema},

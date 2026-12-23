@@ -15,12 +15,14 @@ import (
 // TestAQuestionToAnAgentNotKnownToBeSentDoesNotSayItLeftTheUnit fails if, on
 // a database made by commit 78fc89d4 and migrated at this start, the session's
 // page says that a question to an agent left the unit when nothing in its
-// ledger row proves it was sent. 78fc89d4 committed the row, under a local id
-// from uuid.NewString(), before it sent the question
-// (internal/concierge/tools.go:1059,1071,1092); a stop between the two left a
-// question that never left the unit. The control is a question Envoy took
-// (the row holds the event id Envoy gave it) and its agent answered: the page
-// says it left, with the answer under it.
+// ledger row proves it was sent, or does not say so when its row proves it.
+// 78fc89d4 committed the row, under a local id from uuid.NewString(), before
+// it sent the question (internal/concierge/tools.go:1059,1071,1092); a stop
+// between the two left a question that never left the unit. A question Envoy
+// took as a duplicate kept its local id, and its agent's answer proves the
+// send: the page says it left though it has no event id. The control is a
+// question Envoy took (the row holds the event id Envoy gave it) and its agent
+// answered: the page says it left, with the answer under it.
 func TestAQuestionToAnAgentNotKnownToBeSentDoesNotSayItLeftTheUnit(t *testing.T) {
 	const session = "20261130100000"
 	schema, err := os.ReadFile(filepath.Join("..", "storage", "testdata", "schema-78fc89d4.sql"))
@@ -41,6 +43,9 @@ func TestAQuestionToAnAgentNotKnownToBeSentDoesNotSayItLeftTheUnit(t *testing.T)
 		// Control: sent, given its Envoy event id, and answered.
 		`INSERT INTO voice_tasks(id, session_id, asked_at, issue_key, holder, state, answer_written, spoken_at, asked_number)
 			VALUES('2bb01c7fea2a9a014f1079c8462c535a', '` + session + `', '2026-11-30T10:00:13.000000000Z', 'ABC-12', 'session:agent-7', 'done', 'It merged.', '2026-11-30T10:01:30.000000000Z', 1)`,
+		// Sent and answered, but it kept its local id: no event id shows the send.
+		`INSERT INTO voice_tasks(id, session_id, asked_at, issue_key, holder, state, answer_written, spoken_at, asked_number)
+			VALUES('8a2d4f6b-1c3e-4a5b-9d7f-2e4c6a8b0d1f', '` + session + `', '2026-11-30T10:00:50.000000000Z', 'ABC-14', 'session:agent-8', 'done', 'It is fixed.', '2026-11-30T10:02:00.000000000Z', 3)`,
 	} {
 		if _, err := old.Exec(stmt); err != nil {
 			t.Fatalf("make the database of 78fc89d4: %v", err)
@@ -64,9 +69,9 @@ func TestAQuestionToAnAgentNotKnownToBeSentDoesNotSayItLeftTheUnit(t *testing.T)
 			messages[target] = fields
 		}
 	}
-	sent, unsent := messages["session:agent-7"], messages["session:agent-9"]
-	if sent == nil || unsent == nil {
-		t.Fatalf("UNKNOWN: the page holds the messages to %v, want both questions'", messages)
+	sent, unsent, kept := messages["session:agent-7"], messages["session:agent-9"], messages["session:agent-8"]
+	if sent == nil || unsent == nil || kept == nil {
+		t.Fatalf("UNKNOWN: the page holds the messages to %v, want all three questions'", messages)
 	}
 	replies, _ := sent["replies"].([]any)
 	if sent["status"] != "ok" || sent["left_the_unit"] == nil || len(replies) != 1 {
@@ -77,6 +82,9 @@ func TestAQuestionToAnAgentNotKnownToBeSentDoesNotSayItLeftTheUnit(t *testing.T)
 	}
 	if note, said := unsent["left_the_unit"]; said {
 		t.Errorf("the question committed before its send says %q", note)
+	}
+	if keptReplies, _ := kept["replies"].([]any); kept["status"] != "ok" || kept["left_the_unit"] == nil || len(keptReplies) != 1 {
+		t.Errorf("the answered question that kept its local id = %v, want ok, left the unit, its one reply", kept)
 	}
 }
 

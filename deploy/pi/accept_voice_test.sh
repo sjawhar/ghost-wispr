@@ -1250,7 +1250,7 @@ def react(kind, start, end):
         # late-first-wake: the first question's voice_wake and voice_exchange_started as a build up to
         # 6e44ac48 sent them for an exchange that starts a meeting session: once the session starts,
         # at the question's first final transcript, SESSION_START_MS after the question ends
-        # (internal/voice/loop.go, noteLocked held them until the exchange had its session), while its
+        # (internal/voice/supervisor.go, noteLocked held them until the exchange had its session), while its
         # wake_heard line and its chime keep the wake's time, and the voice speaks before them.
         sent = wake
         if "late-first-wake" in SCENARIO and not voice_state(lambda s: s.get("session")):
@@ -1353,7 +1353,7 @@ def react(kind, start, end):
 # follow-up-main is main's build: first_audio at the stream's first zero delta, 300 ms after the
 # question and 2 s before the answer's sound, no voice_spoken, no exchange_end, and an exchange that
 # never ends by quiet, so that it answers every follow-up, and hears each later question inside it as
-# the room's words, with no wake (internal/voice/loop.go, OnTranscript), no chime and no new
+# the room's words, with no wake (internal/voice/supervisor.go, OnTranscript), no chime and no new
 # first_audio, which the loop logs once an exchange. follow-up-end-N ends the exchange N ms after
 # the last loud frame; follow-up-early-first-audio logs first_audio as main's build does, 2 s before
 # the answer's sound; follow-up-late-answer answers a follow-up after its exchange ended, though it
@@ -1364,7 +1364,7 @@ def react(kind, start, end):
 # follow-up-late-first-wake sends the first question's voice_wake and voice_exchange_started as a
 # build up to 6e44ac48 did for an exchange that starts a meeting session: once the session starts, at
 # the question's first final transcript, SESSION_START_MS after the question ends
-# (internal/voice/loop.go, noteLocked held them until the exchange had its session), while its
+# (internal/voice/supervisor.go, noteLocked held them until the exchange had its session), while its
 # wake_heard line and its chime keep the wake's time. follow-up-ack says a FOLLOW_ACK_MS word before
 # each answer, in the speech that then carries the answer, as GPT-Live answered the bare wake word
 # ("Go ahead. Paris.") on the Pi on 2026-12-14: in the session's first exchange

@@ -24,10 +24,13 @@ var oldVoiceTables = []struct {
 // message and the reply to it (items[1].ReplyTo is set as it is stored).
 type oldVoiceEntry struct {
 	sessionID string
-	// start places the entry among its session's others: when a question's
-	// words began, when a ledger row's question was asked.
+	// start places the entry among its session's others and the record's
+	// exchanges: when a question's words began, when a ledger row's question
+	// was asked.
 	start time.Time
-	items []VoiceItem
+	// exchange is the number numberExchanges gives the entry.
+	exchange int
+	items    []VoiceItem
 }
 
 // migrateOldVoiceTables moves the question log (voice_questions) and the
@@ -46,7 +49,8 @@ type oldVoiceEntry struct {
 // the voice made it, and a reply Envoy delivers to it after the move goes in
 // only while it has none: the Concierge kept a question's first answer only
 // (voice.Loop.Deliver). Each question and each message takes an exchange of
-// its own, numbered on from its session's last, in the order they happened.
+// its own, and each session's exchanges, the record's and the moved ones, are
+// numbered in the order they began (numberExchanges).
 // A row of a session the database no longer has is not copied: a delete
 // outside the app left it, and the start's sweep erases its words from the
 // write-ahead log. voice_question_erasures stays: it covers the record. A
@@ -80,21 +84,15 @@ func migrateOldVoiceTables(db *sql.DB) error {
 	slices.SortStableFunc(entries, func(a, b oldVoiceEntry) int {
 		return cmp.Or(cmp.Compare(a.sessionID, b.sessionID), a.start.Compare(b.start))
 	})
-	last := map[string]int{}
+	if err := numberExchanges(tx, entries); err != nil {
+		return err
+	}
 	for i := range entries {
 		entry := &entries[i]
-		exchange, known := last[entry.sessionID]
-		if !known {
-			if err := tx.QueryRow(`SELECT COALESCE(MAX(exchange), 0) FROM voice_record WHERE session_id = ?`, entry.sessionID).Scan(&exchange); err != nil {
-				return fmt.Errorf("read the last exchange of session %s: %w", entry.sessionID, err)
-			}
-		}
-		exchange++
-		last[entry.sessionID] = exchange
 		var message int64
 		for j := range entry.items {
 			item := &entry.items[j]
-			item.SessionID, item.Exchange = entry.sessionID, exchange
+			item.SessionID, item.Exchange = entry.sessionID, entry.exchange
 			if item.Kind == "reply" {
 				item.ReplyTo = &message
 			}
@@ -114,6 +112,77 @@ func migrateOldVoiceTables(db *sql.DB) error {
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit moving the old voice tables into the record: %w", err)
+	}
+	return nil
+}
+
+// numberExchanges numbers each session's exchanges, the ones the record
+// already holds and the ones entries (sorted by session, then start) become,
+// in the order they began: it renumbers the record's rows of the session and
+// sets each entry's exchange. A build that ran the Concierge beside the
+// exchange loop wrote both tables in one session, and VoiceItems lists a
+// session by exchange: the seed of a new session and wispr_state read it in
+// that order, so a moved question must not follow a newer exchange. At one
+// time, the record's exchange comes first.
+func numberExchanges(tx *sql.Tx, entries []oldVoiceEntry) error {
+	type exchange struct {
+		start  time.Time
+		record int            // the record's number, when entry is nil
+		entry  *oldVoiceEntry // the moved entry, else nil
+	}
+	for first := 0; first < len(entries); {
+		sessionID := entries[first].sessionID
+		var all []exchange
+		rows, err := tx.Query(`SELECT exchange, MIN(at) FROM voice_record WHERE session_id = ? GROUP BY exchange ORDER BY exchange`, sessionID)
+		if err != nil {
+			return fmt.Errorf("read the exchanges of session %s: %w", sessionID, err)
+		}
+		for rows.Next() {
+			var number int
+			var at string
+			if err := rows.Scan(&number, &at); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("read the exchanges of session %s: %w", sessionID, err)
+			}
+			start, err := time.Parse(time.RFC3339Nano, at)
+			if err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("read exchange %d of session %s: %w", number, sessionID, err)
+			}
+			all = append(all, exchange{start: start, record: number})
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("read the exchanges of session %s: %w", sessionID, err)
+		}
+		_ = rows.Close()
+		recorded := len(all)
+		for ; first < len(entries) && entries[first].sessionID == sessionID; first++ {
+			all = append(all, exchange{start: entries[first].start, entry: &entries[first]})
+		}
+		slices.SortStableFunc(all, func(a, b exchange) int { return a.start.Compare(b.start) })
+		// The record's rows first move past every number the session will
+		// have, so that no renumbered exchange meets one not yet renumbered.
+		offset := 0
+		for _, e := range all {
+			offset = max(offset, e.record)
+		}
+		offset += len(all) + 1
+		if recorded > 0 {
+			if _, err := tx.Exec(`UPDATE voice_record SET exchange = exchange + ? WHERE session_id = ?`, offset, sessionID); err != nil {
+				return fmt.Errorf("renumber the exchanges of session %s: %w", sessionID, err)
+			}
+		}
+		for i := range all {
+			number := i + 1
+			if all[i].entry != nil {
+				all[i].entry.exchange = number
+				continue
+			}
+			if _, err := tx.Exec(`UPDATE voice_record SET exchange = ? WHERE session_id = ? AND exchange = ?`, number, sessionID, all[i].record+offset); err != nil {
+				return fmt.Errorf("renumber exchange %d of session %s: %w", all[i].record, sessionID, err)
+			}
+		}
 	}
 	return nil
 }
@@ -269,6 +338,13 @@ func oldTaskMessage(id, state, answer, holder string, asked time.Time) VoiceItem
 // Envoy then delivers that answer again, under an event ID the moved reply
 // does not hold.
 func (v *VoiceItem) MovedQuestion() bool { return v.Kind == "message" && v.Act == "" }
+
+// MovedQuestionSent reports whether v is a moved question whose ledger row
+// proved its send (oldTaskMessage gave it oldTaskSent). Its event id cannot
+// show the send: a question Envoy took as a duplicate kept its local id.
+func (v *VoiceItem) MovedQuestionSent() bool {
+	return v.MovedQuestion() && v.Status == oldTaskSent
+}
 
 // localTaskID reports whether id is of the form of the local id the Concierge
 // gave a ledger row before it sent its question: uuid.NewString()'s, 36

@@ -343,6 +343,51 @@ func TestAnOldAnswerItsOutcomeDoesNotProvePlayedIsNotConfirmedHeard(t *testing.T
 	}
 }
 
+// TestMovedExchangesAreNumberedInTimeOrderWithTheRecords fails if, on a
+// database whose session has rows in both the old tables and the record (a
+// build that ran the Concierge beside the exchange loop wrote both), the
+// session's exchanges are not numbered in the order they began: VoiceItems
+// lists a session by exchange, and the seed of a new session and wispr_state
+// read it in that order. A row the record held keeps its kind, time and text,
+// and a second start changes nothing.
+func TestMovedExchangesAreNumberedInTimeOrderWithTheRecords(t *testing.T) {
+	path, old := oldDatabase(t)
+	at := func(d time.Duration) string { return migratedStarted.Add(d).UTC().Format(oldVoiceTime) }
+	oldExec(t, old, `INSERT INTO sessions(id, title, started_at, status) VALUES('s3', 'Planning', ?, 'ended')`, at(0))
+	oldExec(t, old, `CREATE TABLE voice_record `+voiceRecordSchema)
+	// The record's exchanges: one at 20 s, one at 2 min.
+	oldExec(t, old, `INSERT INTO voice_record(session_id, exchange, at, kind, text) VALUES('s3', 1, ?, 'heard', 'Wispr, what time is it?')`, at(20*time.Second))
+	oldExec(t, old, `INSERT INTO voice_record(session_id, exchange, at, kind, text) VALUES('s3', 1, ?, 'said', 'Ten past ten.')`, at(22*time.Second))
+	oldExec(t, old, `INSERT INTO voice_record(session_id, exchange, at, kind, text) VALUES('s3', 2, ?, 'heard', 'Wispr, thanks')`, at(2*time.Minute))
+	// The old tables' rows: a question to an agent at 10 s, a question at 1 min.
+	oldTask(t, old, sentEventA, "s3", 10*time.Second, "session:agent-7", "working", "", -1)
+	oldQuestion(t, old, "s3", 61*time.Second, time.Minute, 61*time.Second, "Wispr, what is happening with ABC-12?", "answered", "ABC-12 is in review.", 1500)
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	want := []string{
+		`1 message at 10s heard -..- name "ask_agent" act "" status "ok" target "session:agent-7" event "` + sentEventA + `" reply to - held false announced - text ""`,
+		`2 heard at 20s heard -..- name "" act "" status "" target "" event "" reply to - held false announced - text "Wispr, what time is it?"`,
+		`2 said at 22s heard -..- name "" act "" status "" target "" event "" reply to - held false announced - text "Ten past ten."`,
+		`3 heard at 1m0s heard 1m0s..1m1s name "" act "" status "" target "" event "" reply to - held false announced - text "Wispr, what is happening with ABC-12?"`,
+		`3 said at 1m2.5s heard 1m0s..1m1s name "" act "" status "" target "" event "" reply to - held false announced - text "ABC-12 is in review."`,
+		`4 heard at 2m0s heard -..- name "" act "" status "" target "" event "" reply to - held false announced - text "Wispr, thanks"`,
+	}
+	for _, start := range []string{"the first start", "a second start"} {
+		store, err := NewSQLiteStore(path)
+		if err != nil {
+			t.Fatalf("%s: %v", start, err)
+		}
+		if got := describeRecord(t, store, "s3"); !slices.Equal(got, want) {
+			t.Errorf("the record of s3 after %s =\n%s\nwant\n%s", start, strings.Join(got, "\n"), strings.Join(want, "\n"))
+		}
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // TestAMigrationThatFailsPartWayLeavesTheOldTables fails if a migration of
 // the question log and the ledger that fails at its last step, the drop of
 // voice_tasks, leaves the record holding copied rows or the old tables
