@@ -3,7 +3,6 @@ package voice
 import (
 	"fmt"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -136,8 +135,8 @@ func TestRecordUpdatesCoalesceAHeldAnswersFragments(t *testing.T) {
 							said = append(said, row.Text)
 						}
 					}
-					if !slices.Contains(said, strings.TrimSpace(want)) {
-						t.Fatalf("burst %d's notice shows said rows %q, want one to read %q", burst, said, strings.TrimSpace(want))
+					if !slices.Contains(said, want) {
+						t.Fatalf("burst %d's notice shows said rows %q, want one to read %q", burst, said, want)
 					}
 				}
 				c.send(TalkEvent{Kind: Delivered, Speech: speech.id, Fragments: keys, Outcome: OutcomeHeld})
@@ -148,7 +147,7 @@ func TestRecordUpdatesCoalesceAHeldAnswersFragments(t *testing.T) {
 				}
 				var found bool
 				for _, row := range <-updates {
-					if row.Kind == "said" && row.Text == strings.TrimSpace(want) &&
+					if row.Kind == "said" && row.Text == want &&
 						row.Status == storage.VoiceDeliveryHeld && row.Held {
 						found = true
 					}

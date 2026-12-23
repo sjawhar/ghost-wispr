@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/voice"
+	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive"
 )
 
 func TestFunctionCallsAreLoggedAtArrivalWithoutArguments(t *testing.T) {
@@ -57,6 +58,7 @@ func TestFunctionCallsAreLoggedAtArrivalWithoutArguments(t *testing.T) {
 }
 
 func TestDuplicateFunctionItemsReachTheToolBoundary(t *testing.T) {
+	gptlive.RunParallel(t)
 	conversation, conn, _, _ := open(t, function("ask_person"))
 	defer closeConversation(t, conversation)
 	conn.DelegationCreated("delegation", "response")

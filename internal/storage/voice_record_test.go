@@ -1004,3 +1004,102 @@ func TestSessionDeleteErasesWriteArgumentsFromOlderBackup(t *testing.T) {
 		t.Fatalf("backup argument rows after delete: deleted %d kept %d: %v", deleted, kept, err)
 	}
 }
+
+// TestHeldResultsKeepEachAnswerApart fails if two late answers of one
+// exchange, told apart by their speech, are one held result, if one answer's
+// pieces are not one result joined as the voice sent them, or if a reply, a
+// row of unknown delivery or a row no longer held is part of one.
+func TestHeldResultsKeepEachAnswerApart(t *testing.T) {
+	runParallel(t)
+	piece := func(id int64, exchange int, speech uint64, text string) VoiceItem {
+		return VoiceItem{ID: id, Exchange: exchange, Speech: speech, At: recordStarted.Add(time.Duration(id) * time.Second), Kind: "said", Text: text, Held: true, Status: VoiceDeliveryHeld}
+	}
+	unknown := piece(4, 1, 5, " unsure")
+	unknown.Status = VoiceDeliveryUnknown
+	heard := piece(6, 1, 6, " heard")
+	heard.Held = false
+	items := []VoiceItem{
+		piece(1, 1, 5, "The brid"), piece(2, 1, 6, "Zed"), piece(3, 1, 5, "ge is ready."), unknown,
+		{ID: 5, Exchange: 1, At: recordStarted.Add(5 * time.Second), Kind: "reply", Text: " The build is green. ", Held: true},
+		heard, piece(7, 1, 6, " closed."), piece(8, 2, 5, "It ships."),
+	}
+	type result struct {
+		Text string
+		IDs  []int64
+		At   time.Time
+	}
+	var got []result
+	for _, r := range HeldResults(items) {
+		got = append(got, result{r.Text, r.IDs, r.At})
+	}
+	want := []result{
+		{"The bridge is ready.", []int64{1, 3}, recordStarted.Add(time.Second)},
+		{"Zed closed.", []int64{2, 7}, recordStarted.Add(2 * time.Second)},
+		{"The build is green.", []int64{5}, recordStarted.Add(5 * time.Second)},
+		{"It ships.", []int64{8}, recordStarted.Add(8 * time.Second)},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("held results =\n%+v\nwant\n%+v", got, want)
+	}
+}
+
+// TestClearHeldResultEndsEachRowOfTheResultAndNoOther fails if ending a held
+// result leaves one of its rows held, or ends a row of another result.
+func TestClearHeldResultEndsEachRowOfTheResultAndNoOther(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	recordSessions(t, store, "s")
+	from, to := recordStarted.Add(time.Second), recordStarted.Add(2*time.Second)
+	var ids []int64
+	for _, text := range []string{"Zed", " closed.", "Other answer."} {
+		item := spokenItem("s", "said", text, from, to)
+		item.Held, item.Status = true, VoiceDeliveryHeld
+		ids = append(ids, addVoiceItem(t, store, item))
+	}
+	if err := store.ClearHeldResult(ids[:2]); err != nil {
+		t.Fatal(err)
+	}
+	items, err := store.VoiceItems("s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := map[string]bool{}
+	for i := range items {
+		held[items[i].Text] = items[i].Held
+	}
+	if want := map[string]bool{"Zed": false, " closed.": false, "Other answer.": true}; !reflect.DeepEqual(held, want) {
+		t.Fatalf("held rows = %v, want %v", held, want)
+	}
+}
+
+// A database made before speeches were recorded reads its said rows as of no
+// known speech, and records a speech once migrated.
+func TestVoiceRecordSpeechMigratesAnExistingDatabase(t *testing.T) {
+	runParallel(t)
+	path := filepath.Join(t.TempDir(), "old.db")
+	store, err := openTestStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recordSessions(t, store, "s1")
+	from, to := recordStarted.Add(time.Second), recordStarted.Add(2*time.Second)
+	addVoiceItem(t, store, spokenItem("s1", "said", "kept", from, to))
+	if _, err := store.DB().Exec(`ALTER TABLE voice_record DROP COLUMN speech`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = openTestStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	item := spokenItem("s1", "said", "new", from, to)
+	item.Speech = 7
+	addVoiceItem(t, store, item)
+	rows, err := store.VoiceItems("s1")
+	if err != nil || len(rows) != 2 || rows[0].Text != "kept" || rows[0].Speech != 0 || rows[1].Text != "new" || rows[1].Speech != 7 {
+		t.Fatalf("rows %+v, error %v", rows, err)
+	}
+}

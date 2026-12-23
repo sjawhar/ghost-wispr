@@ -6,6 +6,7 @@
 package dgagenttest
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"net/http"
@@ -35,6 +36,13 @@ const (
 	// a session sends 4 frames of room audio a second, and a KeepAlive.
 	frameBuffer = 4096
 )
+
+// NoOpenBound is dgagent.Config.OpenBound for a test: no bound on the
+// handshake, as a loaded host can carry it past dgagent's 10 s; the test's
+// own waits (defaultWait and the like) bound it instead.
+func NoOpenBound(ctx context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithCancel(ctx)
+}
 
 // Frame is one message the client sent: a text message's type and JSON, or
 // a binary message's PCM.

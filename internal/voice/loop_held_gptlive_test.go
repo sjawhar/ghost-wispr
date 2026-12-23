@@ -44,14 +44,14 @@ func (r *liveHeldRecord) SetVoiceItemText(id int64, text string) error {
 	}
 	return nil
 }
-func (r *liveHeldRecord) SetVoiceDelivery(id int64, text, status string, held bool, exchange int, from, to time.Time) (bool, error) {
+func (r *liveHeldRecord) SetVoiceDelivery(id int64, text, status string, held bool, exchange int, speech uint64, from, to time.Time) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for i := range r.rows {
 		item := &r.rows[i]
 		if item.ID == id && item.Kind == "said" && item.Status == storage.VoiceDeliveryPending {
 			item.Text, item.Status, item.Held = text, status, held
-			item.Exchange, item.HeardFrom, item.HeardTo = exchange, &from, &to
+			item.Exchange, item.Speech, item.HeardFrom, item.HeardTo = exchange, speech, &from, &to
 			return true, nil
 		}
 	}
@@ -78,11 +78,11 @@ func (r *liveHeldRecord) ClearHeld(session string) error {
 	}
 	return nil
 }
-func (r *liveHeldRecord) ClearHeldResult(id int64) error {
+func (r *liveHeldRecord) ClearHeldResult(ids []int64) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for i := range r.rows {
-		if r.rows[i].ID == id {
+		if slices.Contains(ids, r.rows[i].ID) {
 			r.rows[i].Held = false
 		}
 	}
@@ -120,9 +120,11 @@ func (r *liveHeldRecord) MarkVoiceReplyAnnounced(id int64, at time.Time) (bool, 
 	}
 	return false, nil
 }
+
+// has reports whether the record holds a result of text (storage.HeldResults).
 func (r *liveHeldRecord) has(text string) bool {
 	rows, _ := r.VoiceItems("sess-1")
-	return slices.ContainsFunc(rows, func(row storage.VoiceItem) bool { return row.Held && row.Text == text })
+	return slices.Contains(storage.HeldResultTexts(rows), text)
 }
 
 type liveHeldLight struct {

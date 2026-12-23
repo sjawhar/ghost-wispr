@@ -262,7 +262,7 @@ func TestCloseDecidesEveryPendingFragmentWithin500ms(t *testing.T) {
 		return stream, SampleRate, nil
 	}})
 	t.Cleanup(func() { release(); _ = output.Close() })
-	s, conn := openLifecycleSession(t, output, nil)
+	s, conn := openLifecycleSession(t, output, dialClockSocket)
 	log := logEvents(s)
 	conn.OutputTranscriptAt("Pending.", 0, 100, "pending")
 	conn.OutputAudio(toneDelta(2400, 3000))
@@ -271,10 +271,7 @@ func TestCloseDecidesEveryPendingFragmentWithin500ms(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("control: the speaker did not block its write")
 	}
-	start := time.Now()
-	if err := s.Close(); err != nil || time.Since(start) > 500*time.Millisecond {
-		t.Fatalf("Close took %v, err=%v", time.Since(start), err)
-	}
+	closeWithinBound(t, s, "the speaker's write was blocked")
 	events := log.wait(t, "unknown before Closed", time.Second, func(events []timedEvent) bool {
 		return len(ofKind(events, voice.Closed)) != 0
 	})

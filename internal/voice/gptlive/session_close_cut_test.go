@@ -2,6 +2,7 @@ package gptlive
 
 import (
 	"bytes"
+	"fmt"
 	"runtime"
 	"sync"
 	"testing"
@@ -137,7 +138,7 @@ func TestCloseCutsTheResampledTail(t *testing.T) {
 		return stream, streamRate, nil
 	}})
 	t.Cleanup(func() { release(); _ = output.Close() })
-	s, conn := openLifecycleSession(t, output, nil)
+	s, conn := openLifecycleSession(t, output, dialClockSocket)
 	pcm := make([]int16, SampleRate/50)
 	for i := range pcm {
 		pcm[i] = 1000
@@ -197,7 +198,7 @@ func TestCloseCutsAudioWaitingForReplay(t *testing.T) {
 		return stream, streamRate, nil
 	}})
 	t.Cleanup(func() { open(); normalRelease(); replayRelease(); _ = output.Close() })
-	s, conn := openLifecycleSession(t, output, nil)
+	s, conn := openLifecycleSession(t, output, dialClockSocket)
 	chime := output.Begin(audio.InputChime, nil)
 	chimePCM := make([]byte, streamRate/100*2)
 	for i := 0; i < len(chimePCM); i += 2 {
@@ -379,7 +380,7 @@ func startPausedSpeech(t *testing.T) *pausedSpeech {
 		return stream, SampleRate, nil
 	}})
 	t.Cleanup(func() { release(); _ = output.Close() })
-	s, conn := openLifecycleSession(t, output, nil)
+	s, conn := openLifecycleSession(t, output, dialClockSocket)
 	conn.OutputTranscriptAt("The answer under way.", 0, 100, "under-way")
 	pcm := make([]int16, SampleRate/10)
 	for i := range pcm {
@@ -497,7 +498,7 @@ func queueUnstartedSpeech(t *testing.T) *queuedSpeech {
 		return stream, SampleRate, nil
 	}})
 	t.Cleanup(func() { release(); _ = output.Close() })
-	s, conn := openLifecycleSession(t, output, nil)
+	s, conn := openLifecycleSession(t, output, dialClockSocket)
 	conn.OutputTranscriptAt("The queued answer.", 0, 1000, "queued")
 	conn.OutputAudio([]int16{1000, 1000})
 	select {
@@ -534,28 +535,68 @@ func (q *queuedSpeech) hold(lock sync.Locker) {
 	q.letGo = sync.OnceFunc(lock.Unlock)
 }
 
-// closeWithinBound closes the session and fails unless Close returns within
-// K1's 500 ms, while what holding names is held.
+// closeWithinBound is closeWithinBound for q's session.
 func (q *queuedSpeech) closeWithinBound(t *testing.T, holding string) {
 	t.Helper()
 	closeWithinBound(t, q.s, holding)
 }
 
+// closeWithinBound closes s, whose socket dialClockSocket dialed, on a
+// closeClock, and fails unless Close returns once that clock reaches
+// closeBudget after Close began, while what holding names is held. How late
+// a loaded host then runs Close is the scheduler's, not Close's budget.
 func closeWithinBound(t *testing.T, s *session, holding string) {
 	t.Helper()
-	started := time.Now()
+	clock, _ := closeOnClock(t, s, 0)
+	began := clock.Now()
 	closed := make(chan error, 1)
 	go func() { closed <- s.Close() }()
+	clock.waitForTimer(t)
+	waitCloseParked(t, s, holding)
+	clock.advance(began.Add(closeBudget).Sub(clock.Now()))
 	select {
 	case err := <-closed:
 		if err != nil {
 			t.Fatal(err)
 		}
-		if took := time.Since(started); took > 500*time.Millisecond {
-			t.Fatalf("Close took %v while %s; K1 gives it 500ms", took, holding)
+	case <-time.After(10 * time.Second):
+		t.Fatalf("Close did not return once its clock reached %v after it began, while %s; K1 gives it 500ms", closeBudget, holding)
+	}
+}
+
+// waitCloseParked waits until s's Close waits in its select, for its teardown
+// or its budget. A clock moved after that ends Close by its budget, whatever
+// the close write and the teardown then do: moved before it, the close write
+// is refused at its deadline, the teardown can end with that error, and a
+// Close the host runs late then returns it as often as not.
+func waitCloseParked(t *testing.T, s *session, holding string) {
+	t.Helper()
+	frame := []byte(fmt.Sprintf("gptlive.(*session).Close(%p", s))
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		stacks := goroutineStacks()
+		for _, stack := range stacks {
+			header, frames, _ := bytes.Cut(stack, []byte("\n"))
+			if bytes.Contains(header, []byte("[select")) && bytes.Contains(frames, frame) {
+				return
+			}
 		}
-	case <-time.After(time.Second):
-		t.Fatalf("Close exceeded its 500ms bound while %s", holding)
+		if time.Now().After(deadline) {
+			t.Fatalf("Close did not reach its select while %s; K1 gives it 500ms\n%s", holding, bytes.Join(stacks, []byte("\n\n")))
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// goroutineStacks is every goroutine's stack, one to an element.
+func goroutineStacks() [][]byte {
+	buf := make([]byte, 64*1024)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return bytes.Split(buf[:n], []byte("\n\n"))
+		}
+		buf = make([]byte, 2*len(buf))
 	}
 }
 
@@ -625,14 +666,9 @@ func (q *queuedSpeech) nothingPlaysAfterClose(t *testing.T) {
 func waitReporting(t *testing.T, s *session, frame string) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
-	stacks := make([]byte, 64*1024)
 	for {
-		n := runtime.Stack(stacks, true)
-		if n == len(stacks) {
-			stacks = make([]byte, 2*len(stacks))
-			continue
-		}
-		for _, stack := range bytes.Split(stacks[:n], []byte("\n\n")) {
+		stacks := goroutineStacks()
+		for _, stack := range stacks {
 			if !bytes.Contains(stack, []byte(frame)) || !bytes.Contains(stack, []byte("gptlive.(*session).emit(")) {
 				continue
 			}
@@ -643,7 +679,7 @@ func waitReporting(t *testing.T, s *session, frame string) {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("no goroutine in %s waited, holding the session's lock, to report on the event queue\n%s", frame, stacks[:n])
+			t.Fatalf("no goroutine in %s waited, holding the session's lock, to report on the event queue\n%s", frame, bytes.Join(stacks, []byte("\n\n")))
 		}
 		time.Sleep(time.Millisecond)
 	}

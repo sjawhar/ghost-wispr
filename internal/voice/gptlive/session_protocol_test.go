@@ -11,6 +11,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
+	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive/gptlivetest"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
@@ -24,6 +25,7 @@ import (
 // #271, finding 2: TestAPlayingToolTailCarriesNoContinuation), so a
 // continuation with none keeps the delegation pending.
 func TestResponsesLifecycleKeepsDelegationPendingThroughContinuationAndSpeech(t *testing.T) {
+	gptlive.RunParallel(t)
 	conversation, conn, _, _ := open(t, function("dispatch_search"))
 	defer closeConversation(t, conversation)
 	conn.Stream(t)
@@ -68,6 +70,7 @@ func TestResponsesLifecycleKeepsDelegationPendingThroughContinuationAndSpeech(t 
 }
 
 func TestHoldDropsAwaitingDelegationBeforeSpeechStarts(t *testing.T) {
+	gptlive.RunParallel(t)
 	conversation, conn, _, _ := open(t, function("dispatch_search"))
 	defer closeConversation(t, conversation)
 
@@ -96,6 +99,7 @@ func TestHoldDropsAwaitingDelegationBeforeSpeechStarts(t *testing.T) {
 }
 
 func TestResponseFailureAndIncompleteReportErrorsToTheLoop(t *testing.T) {
+	gptlive.RunParallel(t)
 	for _, terminal := range []string{"failed", "incomplete"} {
 		t.Run(terminal, func(t *testing.T) {
 			conversation, conn, _, _ := open(t)
@@ -117,6 +121,7 @@ func TestResponseFailureAndIncompleteReportErrorsToTheLoop(t *testing.T) {
 }
 
 func TestMuteUsesTheDocumentedWireEvents(t *testing.T) {
+	gptlive.RunParallel(t)
 	conversation, conn, _, _ := open(t)
 	defer closeConversation(t, conversation)
 
@@ -131,6 +136,7 @@ func TestMuteUsesTheDocumentedWireEvents(t *testing.T) {
 }
 
 func TestContextKeepsFormattingWithinTheConservativeTokenBound(t *testing.T) {
+	gptlive.RunParallel(t)
 	conversation, conn, _, _ := open(t)
 	defer closeConversation(t, conversation)
 
@@ -149,6 +155,7 @@ func TestContextKeepsFormattingWithinTheConservativeTokenBound(t *testing.T) {
 }
 
 func TestFirstMicrophoneFrameUsesTheLiveSampleRate(t *testing.T) {
+	gptlive.RunParallel(t)
 	fixture := newFixture(t)
 	audioIn := make(chan audio.Frame, 1)
 	conversation, conn, _ := openWithStart(t, fixture, &voice.Start{SessionID: "recording-1", Audio: audioIn, Out: fixture.output})
@@ -161,6 +168,7 @@ func TestFirstMicrophoneFrameUsesTheLiveSampleRate(t *testing.T) {
 }
 
 func TestHeldOutputDoesNotDropMicrophoneFramesOrTranscript(t *testing.T) {
+	gptlive.RunParallel(t)
 	fixture := newFixture(t)
 	audioIn := make(chan audio.Frame, 1)
 	start := &voice.Start{SessionID: "recording-1", Audio: audioIn, Out: fixture.output}
@@ -198,6 +206,7 @@ func TestHeldOutputDoesNotDropMicrophoneFramesOrTranscript(t *testing.T) {
 }
 
 func TestHoldingBeforeAudioKeepsAndReportsThePendingTranscript(t *testing.T) {
+	gptlive.RunParallel(t)
 	for _, withAudio := range []bool{false, true} {
 		t.Run(fmt.Sprintf("held-audio=%t", withAudio), func(t *testing.T) {
 			conversation, conn, _, _ := open(t)
@@ -245,6 +254,7 @@ func TestHoldingBeforeAudioKeepsAndReportsThePendingTranscript(t *testing.T) {
 }
 
 func TestHeldSpeechEndsWithoutErrorAndKeepsItsText(t *testing.T) {
+	gptlive.RunParallel(t)
 	conversation, conn, _, _ := open(t)
 	defer closeConversation(t, conversation)
 
@@ -274,6 +284,7 @@ func TestHeldSpeechEndsWithoutErrorAndKeepsItsText(t *testing.T) {
 
 // Confirmed fragments join the complete room turn in Saved.
 func TestConversationSavesWholeHeardAndSaidTurns(t *testing.T) {
+	gptlive.RunParallel(t)
 	conversation, conn, _, _ := open(t)
 	defer closeConversation(t, conversation)
 	conn.InputTranscript("Wispr, ")
@@ -329,13 +340,14 @@ func TestConversationSavesWholeHeardAndSaidTurns(t *testing.T) {
 }
 
 func TestSavedStartsWithSeedTurnsOnly(t *testing.T) {
+	gptlive.RunParallel(t)
 	fixture := newFixture(t)
 	start := &voice.Start{
 		SessionID: "recording-1",
 		Out:       fixture.output,
 		Seed: voice.Seed{
 			Turns:  []voice.SeedTurn{{Role: "user", Text: "Saved turn."}},
-			Held:   []storage.VoiceItem{{Text: "Held result."}},
+			Held:   []storage.HeldResultRows{{Text: "Held result."}},
 			Recent: []voice.TurnText{{Text: "Recent room text."}},
 		},
 	}
@@ -376,6 +388,7 @@ func TestCloseWaitsForTheServerCloseWithoutBlockingEvents(t *testing.T) {
 }
 
 func TestOpeningContextCancellationClosesEvents(t *testing.T) {
+	gptlive.RunParallel(t)
 	fixture := newFixture(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	conversation, _, _ := openWithStartContext(t, fixture, ctx, &voice.Start{SessionID: "recording-1", Out: fixture.output})

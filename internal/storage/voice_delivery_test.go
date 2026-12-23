@@ -8,7 +8,7 @@ import (
 )
 
 type deliverySetter interface {
-	SetVoiceDelivery(id int64, text, status string, held bool, exchange int, from, to time.Time) (bool, error)
+	SetVoiceDelivery(id int64, text, status string, held bool, exchange int, speech uint64, from, to time.Time) (bool, error)
 }
 
 func TestSetVoiceDeliveryChangesOnlyPendingRows(t *testing.T) {
@@ -27,11 +27,11 @@ func TestSetVoiceDeliveryChangesOnlyPendingRows(t *testing.T) {
 	pending := makeItem("said", "delivery_pending")
 	unknown := makeItem("said", "delivery_unknown")
 	heard := makeItem("heard", "delivery_pending")
-	if changed, err := set.SetVoiceDelivery(pending, "confirmed", "", false, 1, from, to); err != nil || !changed {
+	if changed, err := set.SetVoiceDelivery(pending, "confirmed", "", false, 1, 0, from, to); err != nil || !changed {
 		t.Fatalf("confirm pending: changed=%t err=%v", changed, err)
 	}
 	for _, id := range []int64{pending, unknown, heard, 123456} {
-		if changed, err := set.SetVoiceDelivery(id, "incorrect", "delivery_held", true, 1, from, to); err != nil || changed {
+		if changed, err := set.SetVoiceDelivery(id, "incorrect", "delivery_held", true, 1, 0, from, to); err != nil || changed {
 			t.Errorf("redecide %d: changed=%t err=%v", id, changed, err)
 		}
 	}
@@ -57,7 +57,7 @@ func TestHeldDeliveryAfterSessionEndStaysUnheld(t *testing.T) {
 	if err := store.EndSession("s", recordStarted.Add(time.Minute), "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if changed, err := set.SetVoiceDelivery(id, "late result", "delivery_held", true, 1, *item.HeardFrom, *item.HeardTo); err != nil || !changed {
+	if changed, err := set.SetVoiceDelivery(id, "late result", "delivery_held", true, 1, 0, *item.HeardFrom, *item.HeardTo); err != nil || !changed {
 		t.Fatalf("decide after session end: changed=%t err=%v", changed, err)
 	}
 	items, err := store.VoiceItems("s")
@@ -98,9 +98,13 @@ func TestMigrationKeepsHeldSaidDistinctAfterSessionEnds(t *testing.T) {
 }
 
 type movingDeliverySetter interface {
-	SetVoiceDelivery(int64, string, string, bool, int, time.Time, time.Time) (bool, error)
+	SetVoiceDelivery(int64, string, string, bool, int, uint64, time.Time, time.Time) (bool, error)
 }
 
+// TestDeliveryMovesAConfirmedRowToItsFinalExchange fails if a decision
+// leaves a row written while pending at the exchange, speech or heard span
+// its first words had, and not its final speech's, or if a speech the
+// Deepgram agent numbers from 1<<63 does not round-trip.
 func TestDeliveryMovesAConfirmedRowToItsFinalExchange(t *testing.T) {
 	store := newTestSQLiteStore(t)
 	recordSessions(t, store, "s")
@@ -110,14 +114,17 @@ func TestDeliveryMovesAConfirmedRowToItsFinalExchange(t *testing.T) {
 	}
 	from, to := recordStarted.Add(time.Second), recordStarted.Add(2*time.Second)
 	item := spokenItem("s", "said", "pending", from, to)
-	item.Status = "delivery_pending"
+	item.Status, item.Speech = "delivery_pending", 1<<63+7
 	id := addVoiceItem(t, store, item)
+	if items, err := store.VoiceItems("s"); err != nil || len(items) != 1 || items[0].Speech != 1<<63+7 {
+		t.Fatalf("control: the pending row = %+v, err=%v, want speech 1<<63+7", items, err)
+	}
 	newFrom, newTo := recordStarted.Add(10*time.Second), recordStarted.Add(11*time.Second)
-	if changed, err := set.SetVoiceDelivery(id, "confirmed", "", false, 2, newFrom, newTo); err != nil || !changed {
+	if changed, err := set.SetVoiceDelivery(id, "confirmed", "", false, 2, 9, newFrom, newTo); err != nil || !changed {
 		t.Fatalf("move decision: changed=%t err=%v", changed, err)
 	}
 	items, err := store.VoiceItems("s")
-	if err != nil || len(items) != 1 || items[0].ID != id || items[0].Exchange != 2 ||
+	if err != nil || len(items) != 1 || items[0].ID != id || items[0].Exchange != 2 || items[0].Speech != 9 ||
 		items[0].Text != "confirmed" || items[0].Status != "" ||
 		!items[0].HeardFrom.Equal(newFrom) || !items[0].HeardTo.Equal(newTo) {
 		t.Fatalf("moved row = %+v, err=%v", items, err)
@@ -141,7 +148,7 @@ func TestDeliveryRefusesMoveIntoAnErasedSpan(t *testing.T) {
 		t.Fatal(err)
 	}
 	erasedFrom, erasedTo := started.Add(2500*time.Millisecond), started.Add(3500*time.Millisecond)
-	if changed, err := set.SetVoiceDelivery(id, "must not enter erased span", "", false, 2, erasedFrom, erasedTo); changed || !errors.Is(err, ErrVoiceItemErased) {
+	if changed, err := set.SetVoiceDelivery(id, "must not enter erased span", "", false, 2, 0, erasedFrom, erasedTo); changed || !errors.Is(err, ErrVoiceItemErased) {
 		t.Fatalf("move into erased span: changed=%t err=%v", changed, err)
 	}
 	items, err := store.VoiceItems("s")

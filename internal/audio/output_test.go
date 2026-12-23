@@ -1484,6 +1484,12 @@ func TestOutputHooksRunWhenTheStreamDoesNotOpen(t *testing.T) {
 	if !containsText(err, "no output device") {
 		t.Fatalf("a playback with no output device = %v, want the open's error", err)
 	}
+	// The mixer ends the playbacks with the open's error before it runs the
+	// closing hook, so the writer can have the error first. Close waits for
+	// the mixer to finish, and no stream opens after it.
+	if err := out.Close(); err != nil {
+		t.Fatalf("Close = %v, want nil", err)
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	if opened != 1 || closed != 1 {

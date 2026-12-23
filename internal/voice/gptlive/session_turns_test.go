@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/voice"
+	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive/gptlivetest"
 )
 
@@ -65,6 +66,7 @@ func closeAndCollectDeliveries(t *testing.T, conversation voice.Conversation) ma
 
 // A late held answer has a different owner from the ended acknowledgement.
 func TestAHeldAnswerDoesNotReuseItsEndedAcknowledgement(t *testing.T) {
+	gptlive.RunParallel(t)
 	conversation, conn, _, _ := open(t)
 	defer closeConversation(t, conversation)
 	conn.InputTranscript("question?")
@@ -116,6 +118,7 @@ func TestAHeldAnswerDoesNotReuseItsEndedAcknowledgement(t *testing.T) {
 // TestAnAnswersTranscriptBeforeItsAudioDoesNotExtendTheAcknowledgement runs
 // on GPT-Live's stream: each speech ends 2 s after its last loud frame (D1).
 func TestAnAnswersTranscriptBeforeItsAudioDoesNotExtendTheAcknowledgement(t *testing.T) {
+	gptlive.RunParallel(t)
 	conversation, conn, _, _ := open(t)
 	defer closeConversation(t, conversation)
 	conn.Stream(t)
@@ -145,6 +148,7 @@ func TestAnAnswersTranscriptBeforeItsAudioDoesNotExtendTheAcknowledgement(t *tes
 }
 
 func TestRoomSpeechAfterAHeldAnswerStartsStaysAfterTheAnswer(t *testing.T) {
+	gptlive.RunParallel(t)
 	for _, audioFirst := range []bool{false, true} {
 		t.Run(fmt.Sprintf("audio-first=%t", audioFirst), func(t *testing.T) {
 			conversation, conn, _, _ := open(t)
@@ -235,6 +239,7 @@ func requirePendingSaid(t *testing.T, said []voice.TalkEvent, ack uint64) {
 }
 
 func TestPendingTranscriptIsProvisionalUntilClose(t *testing.T) {
+	gptlive.RunParallel(t)
 	for _, phase := range []string{"snapshot", "teardown"} {
 		t.Run(phase, func(t *testing.T) {
 			conversation, conn, ack := pendingAnswer(t)
@@ -258,6 +263,7 @@ func TestPendingTranscriptIsProvisionalUntilClose(t *testing.T) {
 }
 
 func TestPendingTranscriptStaysBeforeNewerRoomText(t *testing.T) {
+	gptlive.RunParallel(t)
 	for _, mode := range []string{"close", "audio", "hold"} {
 		t.Run(mode, func(t *testing.T) {
 			conversation, conn, ack := pendingAnswer(t)
@@ -300,6 +306,7 @@ func TestPendingTranscriptStaysBeforeNewerRoomText(t *testing.T) {
 // TestCreationEventsDoNotBoundAnEndedSpeech runs on GPT-Live's stream: the
 // speech ends 2 s after its last loud frame (D1).
 func TestCreationEventsDoNotBoundAnEndedSpeech(t *testing.T) {
+	gptlive.RunParallel(t)
 	for _, creation := range []string{"delegation", "response"} {
 		t.Run(creation, func(t *testing.T) {
 			conversation, conn, _, _ := open(t)
@@ -334,6 +341,7 @@ func TestCreationEventsDoNotBoundAnEndedSpeech(t *testing.T) {
 // first frame, plays while its response completes, and it ends 2 s after that
 // frame (D1); the answer ends 2 s after its own last loud frame.
 func TestTerminalDuringAcknowledgementCannotReopenItsTranscriptAtSpeechEnd(t *testing.T) {
+	gptlive.RunParallel(t)
 	conversation, conn, _, _ := open(t, function("dispatch_read"))
 	defer closeConversation(t, conversation)
 	conn.Stream(t)
@@ -466,6 +474,7 @@ func playingBoundedAcknowledgement(t *testing.T) (voice.Conversation, *gptlivete
 }
 
 func TestBoundedPlayingAcknowledgementReportsTextProvisionally(t *testing.T) {
+	gptlive.RunParallel(t)
 	conversation, conn, ack, _ := playingBoundedAcknowledgement(t)
 	conn.OutputTranscriptAt(" The answer ", 100, 200, "prefix")
 	prefix := waitEvent(t, conversation, voice.Said)
@@ -483,6 +492,7 @@ func TestBoundedPlayingAcknowledgementReportsTextProvisionally(t *testing.T) {
 }
 
 func TestHoldAfterBoundedPlayingAcknowledgementUsesFreshAnswerOwner(t *testing.T) {
+	gptlive.RunParallel(t)
 	for _, tc := range []struct {
 		name                           string
 		prefixBeforeHold, delayedAudio bool

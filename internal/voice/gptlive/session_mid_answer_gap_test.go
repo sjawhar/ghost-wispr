@@ -46,6 +46,7 @@ func (r *ruleRig) waitOutcome(key string, want voice.Outcome) {
 // second before it plays. The event names the quiet, the answer's last text
 // fragment and the speech that resumed.
 func TestAMidAnswerGapAfterAllTextIsReported(t *testing.T) {
+	runParallel(t)
 	r := newRuleRig(t)
 	r.audio(300, 0, 0)
 	r.text(" one", 100, 340, "one")
@@ -83,6 +84,7 @@ func TestAMidAnswerGapAfterAllTextIsReported(t *testing.T) {
 // 2.6 s is reported. Control: the same with all text before the loud frames,
 // TestAMidAnswerGapAfterAllTextIsReported.
 func TestAMidAnswerGapAfterTextInTheSilentTailIsReported(t *testing.T) {
+	runParallel(t)
 	r := newRuleRig(t)
 	r.audio(300, 0, 0)
 	r.text(" one", 100, 340, "one")
@@ -119,6 +121,7 @@ func TestAMidAnswerGapAfterTextInTheSilentTailIsReported(t *testing.T) {
 // A fragment of the earlier answer's run is that answer's own late text and
 // cancels the watch: that answer's text had not all come before the quiet.
 func TestALaterAnswersTextReportsAWatchedGap(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name           string
 		arrivalMS      int64 // after the resumption
@@ -191,6 +194,7 @@ func TestALaterAnswersTextReportsAWatchedGap(t *testing.T) {
 // neither run has an anchor: both are reported, once (the permitted
 // over-count).
 func TestAWatchedGapIgnoresTheEarlierAnswersAnchor(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name     string
 		beforeMS int64 // the stream before "one"'s text and audio
@@ -274,6 +278,7 @@ func TestAWatchedGapIgnoresTheEarlierAnswersAnchor(t *testing.T) {
 // text and before any audio, while the run's anchor is undecided, reports
 // the gap too.
 func TestAWatchedGapPlacesANewRunByItsOwnAnchor(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name    string
 		startMS int64
@@ -334,6 +339,7 @@ func TestAWatchedGapPlacesANewRunByItsOwnAnchor(t *testing.T) {
 // answer's transcript times map onto its audio through the first answer's
 // anchor. Each quiet confirms the words before it, as a mid-answer gap does.
 func TestGapsBetweenAnswersAndSearchWaitsAreNotReported(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name   string
 		leadMS int64 // the resumed audio's text comes this long before it (negative: after)
@@ -390,6 +396,7 @@ func msPtr(ms int64) *int64 { return &ms }
 // that has no anchor, and the gap is reported, once; a timed fragment of the
 // gap's own run cancels the watch, and none is.
 func TestAFragmentWithNoTimesLeavesAWatchedGapAsItIs(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name       string
 		start, end *int64
@@ -454,6 +461,7 @@ func TestAFragmentWithNoTimesLeavesAWatchedGapAsItIs(t *testing.T) {
 // once either way. Control: with valid words throughout, the run's words
 // keep its anchor, and "final" is confirmed.
 func TestAWatchedGapKeepsNoAnchorForItsRunsWords(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name          string
 		noID, noWords bool
@@ -893,6 +901,7 @@ func settleWaitsOf(s *session) string {
 // (testdata/faults/delivery_fault.go), which places the run through the
 // words' anchorLocked, fails it.
 func TestTheGapCountChangesNoDeliveryDecision(t *testing.T) {
+	runParallel(t)
 	rng := rand.New(rand.NewPCG(7459, 274))
 	var mu sync.Mutex
 	var watched, held, reported, untimedKept, shapes int

@@ -109,13 +109,13 @@ func TestVoiceRecordShowsAReassignedFragmentInItsFinalExchange(t *testing.T) {
 		t.Fatalf("add pending answer: inserted=%t err=%v", inserted, err)
 	}
 	setter, ok := any(store).(interface {
-		SetVoiceDelivery(int64, string, string, bool, int, time.Time, time.Time) (bool, error)
+		SetVoiceDelivery(int64, string, string, bool, int, uint64, time.Time, time.Time) (bool, error)
 	})
 	if !ok {
 		t.Fatal("store cannot move a delivery decision to its final exchange")
 	}
 	newFrom, newTo := recordStart.Add(4*time.Minute), recordStart.Add(4*time.Minute+time.Second)
-	if changed, err := setter.SetVoiceDelivery(id, "moved answer", "", false, 5, newFrom, newTo); err != nil || !changed {
+	if changed, err := setter.SetVoiceDelivery(id, "moved answer", "", false, 5, 0, newFrom, newTo); err != nil || !changed {
 		t.Fatalf("move answer: changed=%t err=%v", changed, err)
 	}
 	rr := getVoiceRecord(t, store, recordSession)

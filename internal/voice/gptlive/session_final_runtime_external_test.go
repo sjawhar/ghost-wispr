@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/sjawhar/ghost-wispr/internal/voice"
+	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive"
 )
 
 // TestStreamingDelegationsShareCarrierWhenCompletionFollowsAudio fails if a
@@ -13,6 +14,7 @@ import (
 // answer's loud frame comes 1 s after the first's, within D1's 2 s, so one
 // speech holds both, and its natural end is D1's close, not the Output's.
 func TestStreamingDelegationsShareCarrierWhenCompletionFollowsAudio(t *testing.T) {
+	gptlive.RunParallel(t)
 	for _, hold := range []bool{false, true} {
 		name := "natural end"
 		if hold {
