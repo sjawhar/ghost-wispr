@@ -90,9 +90,10 @@ func (s *speaker) cancelled(owner uint64) bool {
 	})
 }
 
-// opened is a conversation open against the test server, with its
-// connection and the Settings it sent.
+// opened is a conversation open against the test server, with its Agent,
+// its connection and the Settings it sent.
 type opened struct {
+	agent    *Agent
 	conv     voice.Conversation
 	conn     *dgagenttest.Conn
 	settings dgagenttest.SettingsMessage
@@ -128,7 +129,7 @@ func dial(t *testing.T, cfg Config, start voice.Start) *opened {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	o := &opened{}
+	o := &opened{agent: agent}
 	if start.Out == nil {
 		o.speaker = newSpeaker(t)
 		start.Out = o.speaker.out

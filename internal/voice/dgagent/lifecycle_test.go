@@ -243,17 +243,123 @@ func TestOpenGivesUpAtItsHandshakeBound(t *testing.T) {
 }
 
 // TestNewBoundsTheHandshakeOnTheWallClock fails if New, given no OpenBound,
-// leaves Open's handshake unbounded or bounds it further off than
-// handshakeTimeout: the other tests of Open each set a bound of their own.
+// leaves Open's handshake unbounded or bounds it by other than
+// handshakeTimeout from Open's start: the other tests of Open each set a
+// bound of their own.
 func TestNewBoundsTheHandshakeOnTheWallClock(t *testing.T) {
 	a, err := New(&Config{APIKey: "k"})
 	if err != nil {
 		t.Fatal(err)
 	}
+	before := time.Now()
 	ctx, cancel := a.cfg.OpenBound(context.Background(), handshakeTimeout)
+	after := time.Now()
 	defer cancel()
-	if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > handshakeTimeout {
-		t.Fatalf("New's OpenBound gives a deadline of %v (%v), want one at most %v away", dl, ok, handshakeTimeout)
+	if dl, ok := ctx.Deadline(); !ok || dl.Before(before.Add(handshakeTimeout)) || dl.After(after.Add(handshakeTimeout)) {
+		t.Fatalf("New's OpenBound gives a deadline %v after it was called (set %v), want %v", dl.Sub(before), ok, handshakeTimeout)
+	}
+}
+
+// TestOpenIsBoundOnlyByOpenBound fails if Open dials Deepgram outside
+// OpenBound's context, which in production leaves the dial with no bound,
+// or bounds its handshake by a deadline of its own beside OpenBound's (a
+// Dialer's HandshakeTimeout, a read deadline), which a loaded host can carry
+// a test's handshake past.
+func TestOpenIsBoundOnlyByOpenBound(t *testing.T) {
+	server := dgagenttest.NewServer(t)
+	type boundKey struct{}
+	bound := func(ctx context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
+		return context.WithCancel(context.WithValue(ctx, boundKey{}, true))
+	}
+	var dialCtx context.Context
+	var conn *deadlineConn
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dialCtx = ctx
+		c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		conn = &deadlineConn{Conn: c}
+		return conn, nil
+	}
+	agent, err := New(&Config{APIKey: "k", URL: server.URL(), OpenBound: bound, netDial: dial})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := newSpeaker(t).out
+	type result struct {
+		conv voice.Conversation
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		conv, err := agent.Open(context.Background(), &voice.Start{SessionID: "sess-1", Out: out})
+		done <- result{conv, err}
+	}()
+	server.Connection(t).Start(t)
+	var r result
+	select {
+	case r = <-done:
+	case <-time.After(testWait):
+		t.Fatal("Open did not return after SettingsApplied")
+	}
+	if r.err != nil {
+		t.Fatalf("Open: %v", r.err)
+	}
+	t.Cleanup(func() { _ = r.conv.Close() })
+	if dialCtx.Value(boundKey{}) == nil {
+		t.Error("Open dialed outside OpenBound's context")
+	}
+	if dl, ok := dialCtx.Deadline(); ok {
+		t.Errorf("Open dialed under a deadline %v away, beside OpenBound's context, which has none", time.Until(dl).Round(time.Second))
+	}
+	if set := conn.readDeadlines(); len(set) > 0 {
+		t.Errorf("Open set read deadlines on its connection beside OpenBound: %v", set)
+	}
+}
+
+// deadlineConn is a connection that keeps each read deadline set on it,
+// SetDeadline's included, other than the zero time that clears one.
+type deadlineConn struct {
+	net.Conn
+	mu  sync.Mutex
+	set []time.Time
+}
+
+func (c *deadlineConn) SetDeadline(t time.Time) error {
+	c.keep(t)
+	return c.Conn.SetDeadline(t)
+}
+
+func (c *deadlineConn) SetReadDeadline(t time.Time) error {
+	c.keep(t)
+	return c.Conn.SetReadDeadline(t)
+}
+
+func (c *deadlineConn) keep(t time.Time) {
+	if t.IsZero() {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.set = append(c.set, t)
+}
+
+func (c *deadlineConn) readDeadlines() []time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.set)
+}
+
+// TestTheRigGivesOpenNoHandshakeDeadline fails if dial, which most tests of
+// this package open through, gives Open a handshake bound with a deadline,
+// as the production one has: a loaded host can carry the handshake past it.
+func TestTheRigGivesOpenNoHandshakeDeadline(t *testing.T) {
+	o := dial(t, Config{}, voice.Start{SessionID: "sess-1"})
+	ctx, cancel := o.agent.cfg.OpenBound(context.Background(), handshakeTimeout)
+	defer cancel()
+	if dl, ok := ctx.Deadline(); ok {
+		t.Fatalf("the rig's Open bound has a deadline %v away", time.Until(dl).Round(time.Second))
 	}
 }
 
