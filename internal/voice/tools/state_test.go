@@ -83,3 +83,24 @@ func TestWisprStateNeverTreatsUncertainSpeechAsPending(t *testing.T) {
 		t.Fatalf("held results = %q", held)
 	}
 }
+
+// TestWisprStateListsEachHeldAnswerOnce fails if held_results lists a late
+// answer that the record keeps in pieces as an entry for each piece, joins the
+// answers of two exchanges or an agent's reply into one entry, or lists a
+// piece whose delivery is unknown.
+func TestWisprStateListsEachHeldAnswerOnce(t *testing.T) {
+	piece := func(exchange int, text string) storage.VoiceItem {
+		return storage.VoiceItem{Kind: "said", Exchange: exchange, Text: text, Held: true, Status: storage.VoiceDeliveryHeld}
+	}
+	items := []storage.VoiceItem{
+		piece(1, "Posted:"), piece(1, " XYZ"),
+		{Kind: "said", Exchange: 1, Text: "unsure", Held: true, Status: storage.VoiceDeliveryUnknown},
+		piece(1, "-"), piece(1, "three seven."),
+		{Kind: "reply", Exchange: 1, Text: "The build is green.", Held: true},
+		piece(2, "It ships"), piece(2, "on Friday."),
+	}
+	held, _ := voiceRecordState(items)
+	if want := []string{"Posted: XYZ - three seven.", "The build is green.", "It ships on Friday."}; !slices.Equal(held, want) {
+		t.Fatalf("held results = %q, want %q", held, want)
+	}
+}
