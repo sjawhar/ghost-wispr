@@ -1982,7 +1982,7 @@ func getSession(q querier, id string) (Session, error) {
 // summary and recording one that failed are StartSummary and
 // FailSummaryAtGeneration, which keep the last good summary.
 //
-// It records no summarized transcript revision (summarized_revision -1): its
+// It records no summarized transcript revision (noSummarizedRevision): its
 // writer read none with the text, so an empty summary stays owed
 // (owedEmptySummary). A summarizer's summary is UpdateSummaryAtRead.
 //
@@ -1990,7 +1990,7 @@ func getSession(q querier, id string) (Session, error) {
 // gets a new summary version when the session's current version may already
 // have been sent to Envoy, so Envoy does not drop it as a duplicate delivery.
 func (s *SQLiteStore) UpdateSummaryAtGeneration(sessionID, title, summary, status, preset, speakerNames, model string, generation int) error {
-	return s.updateSummary(sessionID, title, summary, status, preset, speakerNames, model, generation, -1, "")
+	return s.updateSummary(sessionID, title, summary, status, preset, speakerNames, model, SummaryRead{Generation: generation, Revision: noSummarizedRevision}, "")
 }
 
 // UpdateSummaryAtRead is UpdateSummaryAtGeneration at read.Generation for a
@@ -2003,7 +2003,7 @@ func (s *SQLiteStore) UpdateSummaryAtGeneration(sessionID, title, summary, statu
 // the text, not the session's at the write: a refinement published while the
 // summarizer ran has text it never read.
 func (s *SQLiteStore) UpdateSummaryAtRead(sessionID, title, summary, status, preset, speakerNames, model string, read SummaryRead) error {
-	return s.updateSummary(sessionID, title, summary, status, preset, speakerNames, model, read.Generation, read.Revision, "")
+	return s.updateSummary(sessionID, title, summary, status, preset, speakerNames, model, read, "")
 }
 
 // CompleteWithoutSummarizerAtGeneration completes session id's summary with
@@ -2012,7 +2012,7 @@ func (s *SQLiteStore) UpdateSummaryAtRead(sessionID, title, summary, status, pre
 // summary, and still owes one (owedEmptySummary), which the first backlog
 // with a summarizer makes.
 func (s *SQLiteStore) CompleteWithoutSummarizerAtGeneration(id string, generation int) error {
-	return s.updateSummary(id, "", "", SummaryCompleted, "", "{}", "", generation, -1, "")
+	return s.updateSummary(id, "", "", SummaryCompleted, "", "{}", "", SummaryRead{Generation: generation, Revision: noSummarizedRevision}, "")
 }
 
 // UpdateSummaryAtClaim is UpdateSummaryAtGeneration for a summary batch
@@ -2023,14 +2023,14 @@ func (s *SQLiteStore) CompleteWithoutSummarizerAtGeneration(id string, generatio
 // result stores nothing and returns sql.ErrNoRows. A batch job submits no
 // empty transcript, so it records no summarized transcript revision.
 func (s *SQLiteStore) UpdateSummaryAtClaim(sessionID, title, summary, status, preset, speakerNames, model string, claim SummaryClaim) error {
-	return s.updateSummary(sessionID, title, summary, status, preset, speakerNames, model, claim.Generation, -1, ` AND summary_attempt = ?`, claim.Attempt)
+	return s.updateSummary(sessionID, title, summary, status, preset, speakerNames, model, SummaryRead{Generation: claim.Generation, Revision: noSummarizedRevision}, ` AND summary_attempt = ?`, claim.Attempt)
 }
 
-// updateSummary is UpdateSummaryAtGeneration of a session that also meets
-// the SQL condition extra ("" for none, else " AND <condition>"), with its
-// arguments, recording revision as the summarized transcript revision
-// (summarized_revision), -1 for none.
-func (s *SQLiteStore) updateSummary(sessionID, title, summary, status, preset, speakerNames, model string, generation, revision int, extra string, extraArgs ...any) error {
+// updateSummary is UpdateSummaryAtGeneration at read.Generation of a session
+// that also meets the SQL condition extra ("" for none, else
+// " AND <condition>"), with its arguments, recording read.Revision as the
+// summarized transcript revision (summarized_revision).
+func (s *SQLiteStore) updateSummary(sessionID, title, summary, status, preset, speakerNames, model string, read SummaryRead, extra string, extraArgs ...any) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("begin summary update for session %s: %w", sessionID, err)
@@ -2055,9 +2055,9 @@ func (s *SQLiteStore) updateSummary(sessionID, title, summary, status, preset, s
 		bumpVersion, EnvoyPublishPending,
 		status,
 		status, SummaryCompleted,
-		revision,
+		read.Revision,
 		sessionID,
-		generation,
+		read.Generation,
 		SessionMerged,
 	}, extraArgs...)
 	res, err := tx.Exec(
@@ -2368,6 +2368,12 @@ func (s *SQLiteStore) Canonicalize(sessionID string) (string, int, error) {
 type SummaryRead struct {
 	Generation, Revision int
 }
+
+// noSummarizedRevision is the summarized_revision of a summary whose writer
+// read no transcript revision with its text: no summarizer's, or one made
+// before the revision was kept. An empty such summary stays owed
+// (owedEmptySummary).
+const noSummarizedRevision = -1
 
 // CanonicalizeForSummaryAt is Canonicalize, and also returns, read in the
 // same transaction, the transcript a summary reads: each segment on a line of

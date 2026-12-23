@@ -249,11 +249,9 @@ func madeOnce(t *testing.T, what, id string, announced []summaryEvent, published
 
 // TestATooShortSummaryIsMadeOnceAndNotAgainAtTheNextStart fails if a session
 // whose transcript has too few words to summarize, once a summarizer made its
-// summary (its title alone), is summarized again by a later start, as each
-// start did for 20 sessions on the office unit until 2026-12-23: a new
-// summary version and two summary_ready announcements every start, for a
-// summary that did not change. A session that ended while summaries were off
-// is still summarized by the first start with them on, once.
+// summary (its title alone), is summarized again by a later start. A session
+// that ended while summaries were off is still summarized by the first start
+// with them on, once.
 func TestATooShortSummaryIsMadeOnceAndNotAgainAtTheNextStart(t *testing.T) {
 	runParallel(t)
 	const id = "20261201090000"
@@ -400,10 +398,10 @@ func TestATooShortSummaryIsMadeAgainOnceItsTranscriptChanges(t *testing.T) {
 // and was published after the summary read the text and before it was
 // stored: the session must still be owed (GetSessionsForBackfill), and the
 // next start must make the refined text's summary, once. Each path that
-// reads the text and then stores an empty summary is raced so: a start's
-// backlog, a merged session's summary, Resummarize, and a summary batch job's
-// empty transcripts. A refinement published once the summary was stored is
-// the control: the summary is owed then too.
+// reads the text and then stores an empty summary is raced so: the session's
+// end, a start's backlog, a merged session's summary, Resummarize, and a
+// summary batch job's empty transcripts. A refinement published once the
+// summary was stored is the control: the summary is owed then too.
 func TestASummaryOfTextARefinementReplacedSinceItWasReadIsStillOwed(t *testing.T) {
 	runParallel(t)
 	at := time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC)
@@ -416,6 +414,24 @@ func TestASummaryOfTextARefinementReplacedSinceItWasReadIsStillOwed(t *testing.T
 		// between after it read the text and before it stores the summary.
 		summarize func(t *testing.T, store *storage.SQLiteStore, id string, between func())
 	}{
+		{
+			name: "the session's end",
+			ended: func(t *testing.T, u *summaryUnit) string {
+				u.ended(t, "n", at, shortWords)
+				return "n"
+			},
+			summarize: func(t *testing.T, store *storage.SQLiteStore, id string, between func()) {
+				manager := stopTestManager(t, store)
+				manager.SetSummarizer(&refiningSummarizer{Summarizer: summarizerOf(&countingModel{}), between: between})
+				sess, err := store.GetSession(id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := manager.SummarizeSession(t.Context(), id, sess.StartedAt); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
 		{
 			name: "a start's backlog",
 			ended: func(t *testing.T, u *summaryUnit) string {

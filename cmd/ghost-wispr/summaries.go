@@ -236,7 +236,8 @@ func cutOffByTheStop(ctx context.Context) bool {
 // refinement published since (storage's UpdateSummaryAtRead). It returns the
 // error of a start the store refused (storage's StartEmptySummaryAtGeneration:
 // a deletion changed the text since, and that change's summary run has the
-// session). A completion the store refused leaves the summary pending again
+// session, or a summarizer's completed summary already owns it). A completion
+// the store refused leaves the summary pending again
 // (endSummaryAttempt).
 func completeEmptySummary(ctx context.Context, store *storage.SQLiteStore, id string, read storage.SummaryRead) error {
 	attempt, err := store.StartEmptySummaryAtGeneration(id, read.Generation)

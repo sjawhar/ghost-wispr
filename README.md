@@ -238,7 +238,7 @@ is dropped with a log line. `GET /api/batches/{name}` polls a job this unit subm
 no summarizer made it (summaries were off when the session ended), and one the last run left
 running (the start makes it pending again), but never one whose summary is being made now:
 `POST /api/sessions/batch-backfill` or `POST /api/sessions/backfill` (always online) during the
-start's backlog summarizes each session once. A transcript with fewer words than
+start's backlog summarizes each session once. Summarized online, a transcript with fewer words than
 `summarization.min_summary_words` (20 by default) gets its title alone and no summary text; that is
 its summary, and no backlog makes it again until a refinement, a merge or a deletion changes the
 transcript. A summary whose run ends with neither its summary nor its failure stored (the store
