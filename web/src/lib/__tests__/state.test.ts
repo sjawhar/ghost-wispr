@@ -1191,4 +1191,42 @@ describe('meetings', () => {
       expect(appState.meetingNotes.get(meeting.id)).toEqual({ detail: detailOf(newer), error: '' }),
     )
   })
+
+  // The read answers generation 1 after the date's read shows generation 2.
+  it("drops a read of a meeting's notes in flight when a read of its date shows a new generation", async () => {
+    const first = held()
+    const after = held()
+    const requests = stubUnit({
+      [listURL]: [[meeting], [emptied]],
+      [notesURL]: [first.answer, after.answer],
+    })
+    await loadMeetings(day)
+    const firstRead = loadMeetingNotes(meeting.id)
+    requests.length = 0
+
+    await loadMeetings(day)
+    const requestedWithTheDate = [...requests]
+    first.release(detailOf(meeting))
+    await firstRead
+
+    expect(appState.meetingNotes.get(meeting.id)?.detail).not.toEqual(detailOf(meeting))
+    expect(requestedWithTheDate).toEqual([listURL, notesURL])
+    after.release(emptiedDetail)
+    await vi.waitFor(() =>
+      expect(appState.meetingNotes.get(meeting.id)).toEqual({ detail: emptiedDetail, error: '' }),
+    )
+  })
+
+  it('refuses notes older than the generation listed for the meeting, and reads them again', async () => {
+    appState.meetingsByDate = new Map([[day, { meetings: [emptied], error: '' }]])
+    const requests = stubUnit({ [notesURL]: [detailOf(meeting), emptiedDetail] })
+
+    await loadMeetingNotes(meeting.id)
+
+    expect(appState.meetingNotes.get(meeting.id)?.detail).not.toEqual(detailOf(meeting))
+    expect(requests).toEqual([notesURL, notesURL])
+    await vi.waitFor(() =>
+      expect(appState.meetingNotes.get(meeting.id)).toEqual({ detail: emptiedDetail, error: '' }),
+    )
+  })
 })

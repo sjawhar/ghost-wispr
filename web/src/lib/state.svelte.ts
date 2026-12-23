@@ -335,6 +335,9 @@ export async function loadJoinedAgents(sessionID: string): Promise<void> {
 export async function loadMeetings(date: string): Promise<void> {
   const read = (meetingReads.get(date) ?? 0) + 1
   meetingReads.set(date, read)
+  // A notes read started before this one may answer with an older generation
+  // than the one this read lists.
+  const notesReadsBefore = new Map(meetingNotesReads)
   let next: DateMeetings
   try {
     next = { meetings: await fetchMeetings(date), error: '' }
@@ -352,7 +355,11 @@ export async function loadMeetings(date: string): Promise<void> {
   appState.meetingsByDate = meetingsByDate
   for (const meeting of next.meetings) {
     const held = appState.meetingNotes.get(meeting.id)?.detail
-    if (held && held.generation !== meeting.generation) {
+    const readBefore = notesReadsBefore.get(meeting.id)
+    const outdated = held
+      ? held.generation !== meeting.generation
+      : readBefore !== undefined && readBefore === meetingNotesReads.get(meeting.id)
+    if (outdated) {
       rereadWithoutNotes(meeting.id)
     } else if (held && held.updated_at !== meeting.updated_at) {
       void loadMeetingNotes(meeting.id)
@@ -373,6 +380,15 @@ export async function loadMeetingNotes(meetingID: string): Promise<void> {
     }
   }
   if (meetingNotesReads.get(meetingID) !== read) {
+    return
+  }
+  // An answer older than the generation a date's read lists was served before
+  // the change that emptied its notes.
+  const listed = [...appState.meetingsByDate.values()]
+    .flatMap(({ meetings }) => meetings)
+    .find((meeting) => meeting.id === meetingID)
+  if (!next.error && next.detail && listed && next.detail.generation < listed.generation) {
+    rereadWithoutNotes(meetingID)
     return
   }
   const meetingNotes = new Map(appState.meetingNotes)
@@ -399,12 +415,13 @@ function forgetMeetingNotesOf(sessionID: string): void {
     if (holding.length === 0) {
       continue
     }
+    // First: the date's read then supersedes no notes read started after it.
+    void loadMeetings(date)
     for (const meeting of holding) {
       if (meetingNotesReads.has(meeting.id)) {
         rereadWithoutNotes(meeting.id)
       }
     }
-    void loadMeetings(date)
   }
 }
 
