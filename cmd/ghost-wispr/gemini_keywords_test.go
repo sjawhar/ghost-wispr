@@ -134,7 +134,7 @@ func TestTheUnitsFunctionsUseGeminisKeywords(t *testing.T) {
 			if err != nil {
 				t.Fatalf("the Deepgram voice did not open with the unit's functions: %v", err)
 			}
-		case <-time.After(testWait):
+		case <-time.After(dgagenttest.Wait):
 			t.Fatal("the Deepgram voice did not return from Open after SettingsApplied")
 		}
 		t.Cleanup(func() { _ = conv.Close() })

@@ -214,6 +214,13 @@ type dgVoice struct {
 func (v dgVoice) Open(ctx context.Context, s *voice.Start) (voice.Conversation, error) {
 	c, err := v.Agent.Open(ctx, s)
 	if err != nil {
+		v.r.mu.Lock()
+		v.r.openErr = err
+		v.r.mu.Unlock()
+		select {
+		case v.r.opened <- nil:
+		default:
+		}
 		return nil, err
 	}
 	o := observe(c, v.r.ignoreHold, false, nil)
@@ -257,6 +264,7 @@ type dgRig struct {
 	ignoreHold bool
 
 	mu       sync.Mutex
+	openErr  error // the loop's last failed Open, which a nil on opened announces
 	closings int
 	start    float64
 	lines    []string
@@ -341,8 +349,14 @@ func (r *dgRig) wake(question string) *dgConn {
 	c := &dgConn{Conn: conn, settings: conn.Start(r.t)}
 	select {
 	case c.obs = <-r.opened:
-	case <-time.After(liveWait):
+	case <-time.After(dgagenttest.Wait):
 		r.t.Fatal("the loop did not get the opened session")
+	}
+	if c.obs == nil {
+		r.mu.Lock()
+		err := r.openErr
+		r.mu.Unlock()
+		r.t.Fatalf("the loop's Open failed: %v", err)
 	}
 	go c.collect()
 	return c
