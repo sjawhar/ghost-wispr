@@ -656,18 +656,25 @@ func TestTheFolderOfAMeetingLateInTheOfficesEveningIsNamedByItsDayThere(t *testi
 	}
 	newNotesVersion(t, store, m.ID, "Late review", "The review moves to Monday.")
 	wire, syncer := newWireDrive(t)
+	wire.allowDeletes = true
 	o := NewOrchestrator(syncer, store)
 	o.SetMeetingZone(func() *time.Location { return office })
 
 	syncMeetings(t, o)
 	folder := readMeeting(t, store, m.ID).GDriveFolderID
-	if made := wire.find(folder); made == nil || made.Name != "2026-12-20-meeting-late-review" {
+	wire.mu.Lock()
+	made := wire.find(folder)
+	wire.mu.Unlock()
+	if made == nil || made.Name != "2026-12-20-meeting-late-review" {
 		t.Fatalf("the folder of a meeting at 21:00 in the office = %+v, want 2026-12-20-meeting-late-review", made)
 	}
 
 	newNotesVersion(t, store, m.ID, "Late review, moved", "The review moves to Tuesday.")
 	syncMeetings(t, o)
-	if got := wire.find(folder).Name; got != "2026-12-20-meeting-late-review-moved" {
+	wire.mu.Lock()
+	name := wire.find(folder).Name
+	wire.mu.Unlock()
+	if got := name; got != "2026-12-20-meeting-late-review-moved" {
 		t.Errorf("after a new title the folder is named %q, want 2026-12-20-meeting-late-review-moved", got)
 	}
 }
