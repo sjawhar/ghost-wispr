@@ -614,12 +614,18 @@ licensed for research. When it hears the phrase, it decodes the ring once more a
 only text that holds "STAR", so "Wispr, stop recording" does not resume. A phrase, or a capture
 failure, belongs to the stretch of listening its audio was read in, and moves nothing once that
 stretch has ended: a close, a detach, a setting turned off or a new stretch wins over it. On the
-office Pi, `voice.paused_listener` stays off until a measurement on 10 h of speech counts fewer
-than 0.5 false starts an hour (`ghost-wispr measure wake -mode listener`) while the recorder is
-paused with no active session. `-status-url URL` selects the recorder status endpoint. Both
-controls must fire: the listener heard the start phrases spliced into that speech, and the same
-pipeline, listening for a keyword the speech says often ("and then") in place of the phrase,
-counted at least 10 hits in it. Without them the run prints UNKNOWN.
+office Pi, `voice.paused_listener` stays off until three checks pass. First,
+`ghost-wispr measure wake -mode listener` counts fewer than 0.5 false starts an hour on at least
+10 h of speech while the recorder is paused with no active session. `-status-url URL` selects the
+recorder status endpoint. Both controls must fire: the listener heard the start phrases spliced
+into that speech, and the same pipeline, listening for a keyword the speech says often ("and
+then") in place of the phrase, counted at least 10 hits in it. Without them a count that would
+pass prints UNKNOWN. Second, the same measurement with `-phrases DIR` hears at least 90 % of the
+start phrases recorded through the Jabra: 5 people, each saying it at least 10 times at each of
+1 m, 2 m and 2.3 m (docs/pi-setup.md, "Accept the meeting voice", point 9). Third,
+`deploy/pi/accept-voice.sh --step states` passes with a person at the Pi, and fails on its
+control, a build whose recording light reads (200, 0, 0), not exactly red (point 6 there, check
+c-states-pi).
 `ghost-wispr measure corpus -mode listener` builds the corpus of that 10 h of speech, and
 `-mode transcript` the corpus and the calls of `ghost-wispr measure wake -mode transcript`, from
 recordings that a person supplies, the Pi's own among them (docs/pi-setup.md, "Accept the meeting
