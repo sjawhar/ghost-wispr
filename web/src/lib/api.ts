@@ -62,7 +62,7 @@ export function fetchSession(id: string): Promise<SessionDetailResponse> {
   return request<SessionDetailResponse>(`/api/sessions/${encodeURIComponent(id)}`)
 }
 
-// The meetings that started on date (UTC, as GET /api/sessions reads a date).
+// date is a UTC date, as GET /api/sessions reads it.
 export function fetchMeetings(date: string): Promise<Meeting[]> {
   return request<Meeting[]>(`/api/meetings?date=${encodeURIComponent(date)}`)
 }

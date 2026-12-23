@@ -5,7 +5,6 @@ import { resetState } from '../../lib/state.svelte'
 import { SummaryStatus, type MeetingDetail } from '../../lib/types'
 import { detailOf, meeting, noNotesMarkdown } from './meetingFixture'
 
-// The unit answers GET /api/meetings/{id} with answer.
 function stubMeeting(answer: MeetingDetail | Response) {
   const fetchMock = vi.fn<(input: RequestInfo | URL) => Promise<Response>>(() =>
     Promise.resolve(answer instanceof Response ? answer : Response.json(answer)),
@@ -16,7 +15,6 @@ function stubMeeting(answer: MeetingDetail | Response) {
 
 const openCard = () => fireEvent.click(screen.getByRole('button', { name: meeting.title }))
 
-// The text of each item of the list under the section heading named name.
 function itemsUnder(name: string): string[] {
   const list = screen.getByRole('heading', { level: 2, name }).nextElementSibling
   return [...(list?.querySelectorAll('li') ?? [])].map((li) => li.textContent?.trim() ?? '')
@@ -58,8 +56,6 @@ describe('MeetingCard', () => {
     expect(within(card).getByText(/still going on/)).toBeTruthy()
   })
 
-  // R8: the page shows the notes as the one renderer wrote them for Drive and
-  // Dispatch, each section in its order.
   it('shows the notes the unit answers, in their sections, once the card opens', async () => {
     const fetchMock = stubMeeting(detailOf(meeting))
     render(MeetingCard, { meeting })
@@ -113,8 +109,6 @@ describe('MeetingCard', () => {
     ).toBe('The first testers asked for a shorter sign-up form.')
   })
 
-  // No event tells the page of a new version, so each opening reads the
-  // notes again.
   it('reads the notes again each time the card opens', async () => {
     const fetchMock = stubMeeting(detailOf(meeting))
     render(MeetingCard, { meeting })
@@ -129,7 +123,8 @@ describe('MeetingCard', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2)
   })
 
-  const emptied = 'A deletion emptied these notes; the next version replaces them once it is made.'
+  const emptied =
+    'A deletion or a new refinement emptied these notes; the next version replaces them once it is made.'
   const notMade = 'The notes are not made yet.'
   const failed = 'Making the notes failed; the unit tries again later.'
 
@@ -142,9 +137,13 @@ describe('MeetingCard', () => {
       ['The meeting is still going on; its notes are made once it ends.'],
     ],
     ['failed', { notes_status: SummaryStatus.Failed, notes_version: 0 }, [failed]],
-    ['emptied by a deletion', { notes_status: SummaryStatus.Pending, notes_version: 2 }, [emptied]],
     [
-      'emptied by a deletion, and failed since',
+      'emptied by a new generation',
+      { notes_status: SummaryStatus.Pending, notes_version: 2 },
+      [emptied],
+    ],
+    [
+      'emptied by a new generation, and failed since',
       { notes_status: SummaryStatus.Failed, notes_version: 2 },
       [emptied, failed],
     ],

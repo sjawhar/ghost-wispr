@@ -1,8 +1,6 @@
 <!--
-A meeting in the history: its name, its time span, the issues it is about and
-where its notes stand; once opened, its notes as the unit writes them for its
-page, Drive and Dispatch; and under it its sessions that the history shows,
-each as sessionCard renders it.
+notes_markdown is the text the unit also writes to Drive's notes.md and to the
+Dispatch document, so the card renders it rather than the notes object.
 -->
 <script lang="ts">
   import type { Snippet } from 'svelte'
@@ -27,9 +25,7 @@ each as sessionCard renders it.
 
   let open = $state(false)
   const read = $derived(appState.meetingNotes.get(meeting.id))
-  // The read of the notes is the newer, once there is one.
   const shown: Meeting = $derived(read?.detail ?? meeting)
-  // With no title, a meeting is named as its notes name it: by its UTC date.
   const name = $derived(
     shown.title || `Meeting of ${new Date(shown.start_at).toISOString().slice(0, 10)}`,
   )
@@ -38,16 +34,15 @@ each as sessionCard renders it.
     return new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
   }
 
-  // What the card says of notes it has no text of, or failed to make. A
-  // version with no notes was emptied by a deletion; completed with none,
-  // the meeting had no words to make notes of.
   function notesState(detail: MeetingDetail): string[] {
     if (detail.notes === null && detail.notes_status === SummaryStatus.Completed) {
       return ['The meeting has no words to make notes of.']
     }
     const said: string[] = []
     if (detail.notes === null && detail.notes_version > 0) {
-      said.push('A deletion emptied these notes; the next version replaces them once it is made.')
+      said.push(
+        'A deletion or a new refinement emptied these notes; the next version replaces them once it is made.',
+      )
     } else if (detail.notes === null && detail.notes_status !== SummaryStatus.Failed) {
       said.push(
         detail.end_at
@@ -61,14 +56,12 @@ each as sessionCard renders it.
     return said
   }
 
-  // The notes as the unit writes them, without their first heading: the
-  // card names the meeting already.
+  // The card's header already names the meeting.
   function notesBody(markdown: string): string {
     return markdown.replace(/^# [^\n]*\n+/, '')
   }
 
-  // Each opening reads the notes again: no event tells the page of a new
-  // version.
+  // Read at each opening: no event tells the page of a new notes version.
   function toggle(): void {
     open = !open
     if (open) {
@@ -166,7 +159,6 @@ each as sessionCard renders it.
     cursor: pointer;
   }
 
-  /* The whole header opens the card, as a session card's does. */
   .meeting-toggle::after {
     content: '';
     position: absolute;

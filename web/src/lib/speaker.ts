@@ -13,3 +13,8 @@ export function speakerLabel(segment: {
   }
   return segment.speaker >= 0 ? `Speaker ${segment.speaker}` : 'Unknown speaker'
 }
+
+// app.css colours speakers 0 to 3; any other number shows muted.
+export function speakerClass(speaker: number): string {
+  return speaker >= 0 && speaker <= 3 ? `speaker-${speaker}` : 'speaker--1'
+}

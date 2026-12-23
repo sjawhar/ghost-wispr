@@ -54,15 +54,13 @@ export type SessionJoinedAgents = {
   error: string
 }
 
-// A date's meetings as last read, and why the last read failed ('' when it
-// did not), so a failed read never shows as a date with no meeting.
+// A failed read keeps the meetings last read and says why, so it never shows
+// as a date with no meeting.
 export type DateMeetings = {
   meetings: Meeting[]
   error: string
 }
 
-// A meeting with its notes as last read (undefined until a read answers),
-// and why the last read failed.
 export type MeetingNotesRead = {
   detail: MeetingDetail | undefined
   error: string
@@ -88,9 +86,7 @@ type AppState = {
   voiceRecord: Map<string, SessionVoiceRecord>
   // By session, the agents that joined its meeting, once the tab read them.
   joinedAgents: Map<string, SessionJoinedAgents>
-  // By date, its meetings, once the tab read them.
   meetingsByDate: Map<string, DateMeetings>
-  // By meeting, its notes, once the tab read them.
   meetingNotes: Map<string, MeetingNotesRead>
   dates: string[]
   warnings: string[]
@@ -142,9 +138,7 @@ const voiceTaskReads = new Map<string, number>()
 const voiceRecordReads = new Map<string, number>()
 // By session, the number of the latest read of its joined agents.
 const joinedAgentReads = new Map<string, number>()
-// By date, the number of the latest read of its meetings.
 const meetingReads = new Map<string, number>()
-// By meeting, the number of the latest read of its notes.
 const meetingNotesReads = new Map<string, number>()
 
 export function getTodaysSessions(): SessionSummary[] {
@@ -338,10 +332,6 @@ export async function loadJoinedAgents(sessionID: string): Promise<void> {
   appState.joinedAgents = joinedAgents
 }
 
-// loadMeetings reads the meetings that started on date. Only the latest read
-// is shown. A failed read keeps the meetings shown and says why. A meeting
-// whose notes this tab read and that changed since, by a merge, a deletion
-// or a new version, has its notes read again.
 export async function loadMeetings(date: string): Promise<void> {
   const read = (meetingReads.get(date) ?? 0) + 1
   meetingReads.set(date, read)
@@ -362,14 +352,14 @@ export async function loadMeetings(date: string): Promise<void> {
   appState.meetingsByDate = meetingsByDate
   for (const meeting of next.meetings) {
     const held = appState.meetingNotes.get(meeting.id)?.detail
-    if (held && held.updated_at !== meeting.updated_at) {
+    if (held && held.generation !== meeting.generation) {
+      rereadWithoutNotes(meeting.id)
+    } else if (held && held.updated_at !== meeting.updated_at) {
       void loadMeetingNotes(meeting.id)
     }
   }
 }
 
-// loadMeetingNotes reads the meeting with its notes. Only the latest read is
-// shown. A failed read keeps the notes shown and says why.
 export async function loadMeetingNotes(meetingID: string): Promise<void> {
   const read = (meetingNotesReads.get(meetingID) ?? 0) + 1
   meetingNotesReads.set(meetingID, read)
@@ -390,11 +380,19 @@ export async function loadMeetingNotes(meetingID: string): Promise<void> {
   appState.meetingNotes = meetingNotes
 }
 
-// forgetMeetingNotesOf drops, now, the notes this tab holds of each meeting
-// that holds session sessionID: a deletion in the session, or its delete,
-// empties them on the unit, and a read that fails must not keep them. Their
-// notes, if this tab read them, and the meetings of their date are read
-// again, which also keeps a read started before from being shown.
+// A new generation (a deletion in, a merge of, a delete of or a new
+// refinement of a member session) empties the meeting's notes on the unit at
+// once. The notes held go now, so a failed re-read shows its error, not notes
+// from before; the re-read supersedes any read started before.
+function rereadWithoutNotes(meetingID: string): void {
+  if (appState.meetingNotes.has(meetingID)) {
+    const meetingNotes = new Map(appState.meetingNotes)
+    meetingNotes.delete(meetingID)
+    appState.meetingNotes = meetingNotes
+  }
+  void loadMeetingNotes(meetingID)
+}
+
 function forgetMeetingNotesOf(sessionID: string): void {
   for (const [date, { meetings }] of appState.meetingsByDate) {
     const holding = meetings.filter((meeting) => meeting.session_ids.includes(sessionID))
@@ -402,15 +400,9 @@ function forgetMeetingNotesOf(sessionID: string): void {
       continue
     }
     for (const meeting of holding) {
-      if (!meetingNotesReads.has(meeting.id)) {
-        continue
+      if (meetingNotesReads.has(meeting.id)) {
+        rereadWithoutNotes(meeting.id)
       }
-      if (appState.meetingNotes.has(meeting.id)) {
-        const meetingNotes = new Map(appState.meetingNotes)
-        meetingNotes.delete(meeting.id)
-        appState.meetingNotes = meetingNotes
-      }
-      void loadMeetingNotes(meeting.id)
     }
     void loadMeetings(date)
   }

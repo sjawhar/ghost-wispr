@@ -7,8 +7,6 @@ import {
   type SessionSummary,
 } from '../../lib/types'
 
-// An invented meeting of invented people, as GET /api/meetings?date= gives
-// it: the repository is public, so no fixture holds a real meeting.
 export const meeting: Meeting = {
   id: 'meeting-20261221-1500',
   event_id: '',
@@ -75,8 +73,7 @@ export const notes: MeetingNotes = {
   issues: ['PILOT-7', 'PILOT-9'],
 }
 
-// notes as the unit's one renderer of them (meetingnotes.Markdown) writes
-// them for the page, Drive and Dispatch.
+// As meetingnotes.Markdown writes notes.
 export const notesMarkdown = `# Pilot rollout check-in
 
 2026-12-21 15:00 to 15:40 UTC. Issues: PILOT-7, PILOT-9.
@@ -111,7 +108,7 @@ export const notesMarkdown = `# Pilot rollout check-in
 The first testers asked for a shorter sign-up form.
 `
 
-// What the renderer writes for a meeting with no notes.
+// As meetingnotes.Markdown writes a meeting with no notes.
 export const noNotesMarkdown = `# Pilot rollout check-in
 
 2026-12-21 15:00 to 15:40 UTC.
@@ -119,7 +116,6 @@ export const noNotesMarkdown = `# Pilot rollout check-in
 These notes are not made yet, or a deletion emptied them; the next version replaces this.
 `
 
-// GET /api/meetings/{id} of m, with notes, changed by changes.
 export function detailOf(m: Meeting, changes: Partial<MeetingDetail> = {}): MeetingDetail {
   return {
     ...m,
@@ -131,7 +127,7 @@ export function detailOf(m: Meeting, changes: Partial<MeetingDetail> = {}): Meet
   }
 }
 
-// An ended ten-minute session, which the list never hides as short.
+// Ten minutes long: the list hides a session shorter than two minutes.
 export function sessionAt(id: string, title: string, startedAt: string): SessionSummary {
   return {
     id,

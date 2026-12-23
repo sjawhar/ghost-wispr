@@ -58,8 +58,8 @@
 
   const visibleWarnings = $derived(filterVisibleWarnings(appState.warnings))
 
-  // A date's sessions, and beside them its meetings, whose read never holds
-  // the sessions back.
+  // Not awaited: a failed or slow read of the meetings must not hold the
+  // sessions back.
   async function loadDate(date: string): Promise<void> {
     if (appState.sessionsByDate.has(date)) {
       return
@@ -146,7 +146,7 @@
   }
 
   // A merge moves sessions between meetings, and it or a deletion empties
-  // their meeting's notes: the date's meetings are read again with them.
+  // their notes.
   async function refreshSessionList(sessionIds: readonly string[]): Promise<void> {
     for (const [date, sessions] of appState.sessionsByDate) {
       if (sessions.some((session) => sessionIds.includes(session.id))) {

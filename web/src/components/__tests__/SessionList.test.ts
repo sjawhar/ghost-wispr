@@ -418,8 +418,6 @@ describe('SessionList', () => {
   const second = sessionAt('s2', 'Second part', '2026-12-21T15:20:00Z')
   const late = sessionAt('s3', 'Late notes', '2026-12-21T16:30:00Z')
 
-  // Its sessions stand under the meeting's card, which stands among the
-  // sessions in no meeting by its start, newest first as the list is.
   it("puts a meeting's sessions under its card, and leaves a session in no meeting as it is", async () => {
     renderDates(
       new Map([[day, [late, second, first, morning]]]),

@@ -329,8 +329,6 @@ describe('App', () => {
     expect(within(record).queryByText('running')).toBeNull()
   })
 
-  // The history reads each date's meetings with its sessions, and a
-  // meeting's notes when its card opens.
   it('shows each meeting beside its sessions, and its notes once its card opens', async () => {
     stubUnit(
       rules,
@@ -356,13 +354,10 @@ describe('App', () => {
     expect(await within(group).findByRole('heading', { level: 2, name: 'Decisions' })).toBeTruthy()
   })
 
-  // A failed read of a date's meetings must not hold back its sessions: it
-  // failed while the date's load waited on its meetings.
   it('shows the sessions of a date whose meetings could not be read', async () => {
     const meetingsURL = '/api/meetings?date=2026-12-21'
     stubUnit(
       rules,
-      // Every read of the date's meetings fails.
       { [meetingsURL]: Number.POSITIVE_INFINITY },
       {
         '/api/dates': ['2026-12-21'],
@@ -379,9 +374,7 @@ describe('App', () => {
     expect(screen.queryByRole('region', { name: 'Meeting: Pilot rollout check-in' })).toBeNull()
   })
 
-  // A merge puts the merged session in its sources' meeting: the date's
-  // meetings are read again with its sessions. It failed while only the
-  // sessions were.
+  // A merge puts the merged session in its sources' meeting.
   it('reads the meetings of a date again after a merge in it', async () => {
     const unit: Record<string, unknown> = {
       '/api/dates': ['2026-12-21'],

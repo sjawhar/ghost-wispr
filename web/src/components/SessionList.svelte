@@ -38,7 +38,6 @@
   }: {
     dates: string[]
     sessionsByDate: Map<string, SessionSummary[]>
-    // By date, its meetings, once read.
     meetingsByDate: Map<string, DateMeetings>
     sessionDetails: Map<string, SessionDetailResponse>
     // By session, its questions to agents, once read.
@@ -138,8 +137,8 @@
     return content.length < 50
   }
 
-  // By session, the meeting that holds it, from each date whose meetings were
-  // read: a meeting that runs past midnight (UTC) holds sessions of two dates.
+  // From every date read: a meeting that runs past midnight (UTC) holds
+  // sessions of two dates.
   const meetingOfSession = $derived.by(() => {
     const held = new Map<string, Meeting>()
     for (const { meetings } of meetingsByDate.values()) {
@@ -154,9 +153,7 @@
 
   type DateEntry = { meeting: Meeting; sessions: SessionSummary[] } | { session: SessionSummary }
 
-  // What date shows, newest first as the sessions are: each meeting of date,
-  // and each meeting of another date that holds one of sessions, with its
-  // sessions, by the meeting's start; and each session in no meeting.
+  // Newest first, as GET /api/sessions lists a date's sessions.
   function dateEntries(date: string, sessions: SessionSummary[]): DateEntry[] {
     const groups = new Map<string, { meeting: Meeting; sessions: SessionSummary[] }>()
     for (const meeting of meetingsByDate.get(date)?.meetings ?? []) {

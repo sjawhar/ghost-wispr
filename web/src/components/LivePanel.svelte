@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy } from 'svelte'
   import type { LiveTranscriptEvent } from '../lib/types'
-  import { speakerLabel } from '../lib/speaker'
+  import { speakerClass, speakerLabel } from '../lib/speaker'
 
   let {
     segments,
@@ -28,14 +28,6 @@
   onDestroy(() => {
     clearInterval(timer)
   })
-
-  function speakerClass(speaker: number): string {
-    if (speaker === 0) return 'speaker-0'
-    if (speaker === 1) return 'speaker-1'
-    if (speaker === 2) return 'speaker-2'
-    if (speaker === 3) return 'speaker-3'
-    return 'speaker--1'
-  }
 
   function handleScroll() {
     if (!container) {

@@ -1,4 +1,4 @@
-import { fireEvent, render as renderSvelte, screen, waitFor } from '@testing-library/svelte'
+import { fireEvent, render as renderSvelte, screen, waitFor, within } from '@testing-library/svelte'
 import type { ComponentProps } from 'svelte'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import AudioPlayer from '../AudioPlayer.svelte'
@@ -197,6 +197,44 @@ describe('AudioPlayer', () => {
         '[00:03] Unknown speaker: Erased',
       ].join('\n'),
     )
+  })
+
+  it('labels each shown transcript line with its speaker, a proposed name as proposed', () => {
+    const timestamp = new Date().toISOString()
+    render({
+      sessionId: 's1',
+      segments: [
+        {
+          id: 1,
+          speaker: 0,
+          speaker_name: 'Priya Raman',
+          text: 'Confirmed words',
+          start_time: 0,
+          end_time: 1,
+          timestamp,
+        },
+        {
+          id: 2,
+          speaker: 1,
+          speaker_name: 'Jonas Field',
+          speaker_name_proposed: true,
+          text: 'Proposed words',
+          start_time: 1,
+          end_time: 2,
+          timestamp,
+        },
+        { id: 3, speaker: 2, text: 'Numbered words', start_time: 2, end_time: 3, timestamp },
+        { id: 4, speaker: -1, text: 'Erased words', start_time: 3, end_time: 4, timestamp },
+      ],
+    })
+
+    const lineOf = (text: string) => screen.getByText(text).closest('button') as HTMLElement
+    expect(within(lineOf('Confirmed words')).getByText('Priya Raman')).toBeTruthy()
+    expect(within(lineOf('Proposed words')).getByText('Jonas Field (proposed)')).toBeTruthy()
+    expect(within(lineOf('Numbered words')).getByText('Speaker 2')).toBeTruthy()
+    expect(within(lineOf('Erased words')).getByText('Unknown speaker')).toBeTruthy()
+    expect(screen.queryByText('Jonas Field')).toBeNull()
+    expect(screen.getAllByRole('button', { name: 'Delete segment' })).toHaveLength(4)
   })
 
   it('says no recording was saved instead of loading audio or showing refinement', () => {
