@@ -346,7 +346,9 @@ func TestDeepgramResponseModelIsItsOneTranscriptionModel(t *testing.T) {
 			}))
 			t.Cleanup(server.Close)
 
-			result, err := NewDeepgramBatchTranscriber(DeepgramBatchConfig{Model: "nova-3", BaseURL: server.URL}).Transcribe(context.Background(), audioPath)
+			// Configured nova-2, a model no answer here reports, so a model taken
+			// from the configuration instead of the answer fails each accepted case.
+			result, err := NewDeepgramBatchTranscriber(DeepgramBatchConfig{Model: "nova-2", BaseURL: server.URL}).Transcribe(context.Background(), audioPath)
 			if tc.refusal == "" {
 				if err != nil || result.Model != tc.want {
 					t.Fatalf("Transcribe = model %q, %v; want model %q", result.Model, err, tc.want)
