@@ -1091,12 +1091,13 @@ func (m *Manager) generateSummary(ctx context.Context, sessionID string, started
 	// Canonicalize the transcript (picks refined if available, else assembles
 	// streaming). The summarizer reads it with each segment's speaker label;
 	// the title fallback and search read it without.
-	transcript, labeled, generation, err := m.store.CanonicalizeForSummary(sessionID)
+	transcript, labeled, read, err := m.store.CanonicalizeForSummaryAt(sessionID)
 	if err != nil {
 		m.failSummary(sessionID, fmt.Sprintf("failed to canonicalize transcript: %v", err), startGeneration)
 		m.logger.Error("failed to canonicalize transcript", "operation", "generate_summary", "session_id", sessionID, "error", err)
 		return
 	}
+	generation := read.Generation
 
 	// For title fallback, still need segments.
 	segments, err := m.store.GetSegments(sessionID)
@@ -1131,7 +1132,7 @@ func (m *Manager) generateSummary(ctx context.Context, sessionID string, started
 		return
 	}
 
-	storeErr := m.store.UpdateSummaryAtGeneration(sessionID, title, summaryText, storage.SummaryCompleted, preset, speakerNames, summaryModel, generation)
+	storeErr := m.store.UpdateSummaryAtRead(sessionID, title, summaryText, storage.SummaryCompleted, preset, speakerNames, summaryModel, read)
 	if errors.Is(storeErr, sql.ErrNoRows) {
 		// The text changed since it was read (a segment deletion): this run
 		// records no failure. A newer attempt owns the summary, or, with

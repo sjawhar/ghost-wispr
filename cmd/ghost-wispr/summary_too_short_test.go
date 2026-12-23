@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -149,20 +150,39 @@ func (u *summaryUnit) summarizedAtItsEnd(t *testing.T, id string, summarizer *su
 // batch refinement does.
 func (u *summaryUnit) refined(t *testing.T, id, text string) {
 	t.Helper()
+	u.with(t, func(store *storage.SQLiteStore) { publishRefinement(t, store, id, text) })
+}
+
+// publishRefinement publishes on store a refinement of session id whose words
+// are text's, as a batch refinement does.
+func publishRefinement(t *testing.T, store *storage.SQLiteStore, id, text string) {
+	t.Helper()
 	var words []storage.RefinedWord
 	for i, word := range strings.Fields(text) {
 		start := float64(i) / 2
 		words = append(words, storage.RefinedWord{RecordingPath: id + ".mp3", RecordingSHA256: "sha-" + id, Ordinal: i, Text: word, Start: start, End: start + 0.4})
 	}
-	u.with(t, func(store *storage.SQLiteStore) {
-		generation, err := store.DeletionGeneration(id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := store.PublishRefinementAtGeneration(id, storage.RefinedTranscript(words), "nova-3", words, storage.BuildRefinedSegments(words), generation); err != nil {
-			t.Fatal(err)
-		}
-	})
+	generation, err := store.DeletionGeneration(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.PublishRefinementAtGeneration(id, storage.RefinedTranscript(words), "nova-3", words, storage.BuildRefinedSegments(words), generation); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// refiningSummarizer is a unit's summarizer that runs between once each
+// summary it makes returns: what happens after a summary read the text and
+// before its writer stores the summary.
+type refiningSummarizer struct {
+	*summary.Summarizer
+	between func()
+}
+
+func (r *refiningSummarizer) SummarizeReported(ctx context.Context, sessionID, transcript string) (string, string, string, string, string, error) {
+	title, summaryText, preset, speakerNames, model, err := r.Summarizer.SummarizeReported(ctx, sessionID, transcript)
+	r.between()
+	return title, summaryText, preset, speakerNames, model, err
 }
 
 // started is what a start of the app does with the summaries it finds
@@ -371,6 +391,141 @@ func TestATooShortSummaryIsMadeAgainOnceItsTranscriptChanges(t *testing.T) {
 			}
 			u.startsTakeNothing(t, summarizer, id)
 		})
+	}
+}
+
+// TestASummaryOfTextARefinementReplacedSinceItWasReadIsStillOwed fails if an
+// empty summary, of a transcript too short to summarize or of no words, is
+// taken for the summary of a refinement that gives the session enough words
+// and was published after the summary read the text and before it was
+// stored: the session must still be owed (GetSessionsForBackfill), and the
+// next start must make the refined text's summary, once. Each path that
+// reads the text and then stores an empty summary is raced so: a start's
+// backlog, a merged session's summary, Resummarize, and a summary batch job's
+// empty transcripts. A refinement published once the summary was stored is
+// the control: the summary is owed then too.
+func TestASummaryOfTextARefinementReplacedSinceItWasReadIsStillOwed(t *testing.T) {
+	runParallel(t)
+	at := time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC)
+	for _, path := range []struct {
+		name string
+		// ended adds the ended session whose summary summarize makes, and
+		// returns its id.
+		ended func(t *testing.T, u *summaryUnit) string
+		// summarize makes session id's summary on store, empty, and runs
+		// between after it read the text and before it stores the summary.
+		summarize func(t *testing.T, store *storage.SQLiteStore, id string, between func())
+	}{
+		{
+			name: "a start's backlog",
+			ended: func(t *testing.T, u *summaryUnit) string {
+				u.ended(t, "s", at, shortWords)
+				return "s"
+			},
+			summarize: func(t *testing.T, store *storage.SQLiteStore, id string, between func()) {
+				summarizer := &refiningSummarizer{Summarizer: summarizerOf(&countingModel{}), between: between}
+				summarizeBackfillSession(t.Context(), store, summarizer, &recordingBroadcaster{}, func(string) {}, id)
+			},
+		},
+		{
+			name: "a merged session",
+			ended: func(t *testing.T, u *summaryUnit) string {
+				u.ended(t, "a", at, shortWords)
+				u.ended(t, "b", at.Add(time.Hour), shortWords)
+				u.with(t, func(store *storage.SQLiteStore) {
+					if err := store.MergeSessions("m", []string{"a", "b"}, at, at.Add(2*time.Hour)); err != nil {
+						t.Fatal(err)
+					}
+				})
+				return "m"
+			},
+			summarize: func(t *testing.T, store *storage.SQLiteStore, id string, between func()) {
+				summarizer := &refiningSummarizer{Summarizer: summarizerOf(&countingModel{}), between: between}
+				summarizeMergedSession(t.Context(), store, summarizer, &recordingBroadcaster{}, func(string) {}, id)
+			},
+		},
+		{
+			name: "Resummarize",
+			ended: func(t *testing.T, u *summaryUnit) string {
+				u.ended(t, "r", at, shortWords)
+				return "r"
+			},
+			summarize: func(t *testing.T, store *storage.SQLiteStore, id string, between func()) {
+				summarizer := &refiningSummarizer{Summarizer: summarizerOf(&countingModel{}), between: between}
+				if err := resummarize(t.Context(), store, summarizer, &recordingBroadcaster{}, func(string) {}, id, ""); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "a summary batch job's empty transcript",
+			ended: func(t *testing.T, u *summaryUnit) string {
+				u.with(t, func(store *storage.SQLiteStore) {
+					if err := store.CreateSession("e", at); err != nil {
+						t.Fatal(err)
+					}
+					if err := store.EndSession("e", at.Add(time.Minute), "", ""); err != nil {
+						t.Fatal(err)
+					}
+				})
+				return "e"
+			},
+			summarize: func(t *testing.T, store *storage.SQLiteStore, id string, between func()) {
+				sessions, _, empty, err := readBatchSummarySessions(store, []string{id})
+				if err != nil || len(sessions) != 0 || len(empty) != 1 {
+					t.Fatalf("batch input: sessions %+v, empty %v, %v; want one empty transcript", sessions, empty, err)
+				}
+				between()
+				completeEmptySummaries(store, empty)
+			},
+		},
+	} {
+		for _, refined := range []struct {
+			name   string
+			during bool
+		}{
+			{"refined while the summary was made", true},
+			{"refined once it was stored, the control", false},
+		} {
+			t.Run(path.name+", "+refined.name, func(t *testing.T) {
+				runParallel(t)
+				u := newSummaryUnit(t)
+				id := path.ended(t, u)
+				u.with(t, func(store *storage.SQLiteStore) {
+					refine := func() { publishRefinement(t, store, id, enoughWords) }
+					between := func() {}
+					if refined.during {
+						between = refine
+					}
+					path.summarize(t, store, id, between)
+					if !refined.during {
+						refine()
+					}
+					sess, err := store.GetSession(id)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if sess.SummaryStatus != storage.SummaryCompleted || sess.Summary != "" {
+						t.Fatalf("the summary stored: %q (%s); want no text, completed", sess.Summary, sess.SummaryStatus)
+					}
+					if owed, err := store.GetSessionsForBackfill(); err != nil || !slices.Equal(owed, []string{id}) {
+						t.Fatalf("the backlog after the refinement = %v, %v; want [%s]: the empty summary is of the text before it", owed, err, id)
+					}
+				})
+
+				model := &countingModel{}
+				summarizer := summarizerOf(model)
+				announced, published := u.started(t, summarizer)
+				madeOnce(t, "the next start", id, announced, published)
+				if sess := u.session(t, id); sess.SummaryStatus != storage.SummaryCompleted || sess.Summary != modelSummary {
+					t.Fatalf("session %s's summary after the next start: %q (%s); want %q, completed", id, sess.Summary, sess.SummaryStatus, modelSummary)
+				}
+				if got := model.summariesAsked(); got != 1 {
+					t.Fatalf("the model was asked %d summaries; want 1", got)
+				}
+				u.startsTakeNothing(t, summarizer, id)
+			})
+		}
 	}
 }
 

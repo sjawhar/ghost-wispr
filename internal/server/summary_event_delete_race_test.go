@@ -21,8 +21,8 @@ type deleteAfterSummaryCommit struct {
 	t *testing.T
 }
 
-func (s deleteAfterSummaryCommit) UpdateSummaryAtGeneration(sessionID, title, summary, status, preset, speakerNames, model string, generation int) error {
-	if err := s.SQLiteStore.UpdateSummaryAtGeneration(sessionID, title, summary, status, preset, speakerNames, model, generation); err != nil {
+func (s deleteAfterSummaryCommit) UpdateSummaryAtRead(sessionID, title, summary, status, preset, speakerNames, model string, read storage.SummaryRead) error {
+	if err := s.SQLiteStore.UpdateSummaryAtRead(sessionID, title, summary, status, preset, speakerNames, model, read); err != nil {
 		return err
 	}
 	if _, err := s.DeleteSession(sessionID, s.t.TempDir()); err != nil {

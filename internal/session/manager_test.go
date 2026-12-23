@@ -174,6 +174,12 @@ func (s *storeMock) UpdateSummaryAtGeneration(sessionID, title, summary, status,
 	return nil
 }
 
+// UpdateSummaryAtRead is UpdateSummaryAtGeneration at read's generation, as
+// the store does.
+func (s *storeMock) UpdateSummaryAtRead(sessionID, title, summary, status, preset, speakerNames, model string, read storage.SummaryRead) error {
+	return s.UpdateSummaryAtGeneration(sessionID, title, summary, status, preset, speakerNames, model, read.Generation)
+}
+
 // StartSummary keeps the title and summary, as the store does, and returns
 // the summary attempt it started.
 func (s *storeMock) StartSummary(sessionID string) (int, error) {
@@ -358,6 +364,13 @@ func (s *storeMock) CanonicalizeForSummary(sessionID string) (string, string, in
 		b.WriteByte('\n')
 	}
 	return canonical, b.String(), generation, nil
+}
+
+// CanonicalizeForSummaryAt is CanonicalizeForSummary, with the generation it
+// read; the double keeps no transcript revisions.
+func (s *storeMock) CanonicalizeForSummaryAt(sessionID string) (string, string, storage.SummaryRead, error) {
+	canonical, labeled, generation, err := s.CanonicalizeForSummary(sessionID)
+	return canonical, labeled, storage.SummaryRead{Generation: generation}, err
 }
 
 type recorderMock struct {

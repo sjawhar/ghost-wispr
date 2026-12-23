@@ -296,40 +296,42 @@ func pollStartupSummaryBatch(ctx context.Context, poll func(context.Context, str
 // readBatchSummarySessions reads every submitted transcript and deletion
 // generation from the same SQLite row, so a delete cannot pair old text with a
 // newer generation. Each is submitted as a summary reads it, each segment
-// after its speaker's label (CanonicalizeForSummary). Sessions whose
+// after its speaker's label (CanonicalizeForSummaryAt). Sessions whose
 // transcript is empty are not submitted: emptyTranscripts maps each to the
-// generation read with its transcript.
-func readBatchSummarySessions(store *storage.SQLiteStore, sessionIDs []string) (sessions []summary.BatchSession, generations, emptyTranscripts map[string]int, err error) {
+// transcript generation and revision read with its transcript.
+func readBatchSummarySessions(store *storage.SQLiteStore, sessionIDs []string) (sessions []summary.BatchSession, generations map[string]int, emptyTranscripts map[string]storage.SummaryRead, err error) {
 	sessions = make([]summary.BatchSession, 0, len(sessionIDs))
 	generations = make(map[string]int, len(sessionIDs))
-	emptyTranscripts = make(map[string]int)
+	emptyTranscripts = make(map[string]storage.SummaryRead)
 	for _, sessionID := range sessionIDs {
-		transcript, labeled, generation, err := store.CanonicalizeForSummary(sessionID)
+		transcript, labeled, read, err := store.CanonicalizeForSummaryAt(sessionID)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("canonicalize batch summary input for %s: %w", sessionID, err)
 		}
 		if strings.TrimSpace(transcript) == "" {
-			emptyTranscripts[sessionID] = generation
+			emptyTranscripts[sessionID] = read
 			continue
 		}
 		sessions = append(sessions, summary.BatchSession{ID: sessionID, Transcript: labeled})
-		generations[sessionID] = generation
+		generations[sessionID] = read.Generation
 	}
 	return sessions, generations, emptyTranscripts, nil
 }
 
 // completeEmptySummaries completes, empty, the summary of each session whose
-// transcript was empty (emptyTranscripts, with the generation read with it):
-// an empty summary keeps the session's summary. A session whose text changed
+// transcript was empty (emptyTranscripts, with the transcript generation and
+// revision read with it): an empty summary keeps the session's summary, and
+// is the summary of the revision read, not of a refinement published since
+// (storage's UpdateSummaryAtRead). A session whose text a deletion changed
 // since is left to the summary run of that change. One whose completion was
 // not stored is pending again (endSummaryAttempt).
-func completeEmptySummaries(store *storage.SQLiteStore, emptyTranscripts map[string]int) {
-	for id, generation := range emptyTranscripts {
-		attempt, err := store.StartEmptySummaryAtGeneration(id, generation)
+func completeEmptySummaries(store *storage.SQLiteStore, emptyTranscripts map[string]storage.SummaryRead) {
+	for id, read := range emptyTranscripts {
+		attempt, err := store.StartEmptySummaryAtGeneration(id, read.Generation)
 		if err != nil {
 			continue
 		}
-		if store.UpdateSummaryAtGeneration(id, "", "", storage.SummaryCompleted, "", "{}", "", generation) != nil {
+		if store.UpdateSummaryAtRead(id, "", "", storage.SummaryCompleted, "", "{}", "", read) != nil {
 			endSummaryAttempt(context.Background(), store, id, attempt)
 		}
 	}

@@ -53,7 +53,11 @@ func backfillStates(t *testing.T) *SQLiteStore {
 	if err := store.CompleteWithoutSummarizerAtGeneration("e-empty", 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateSummaryAtGeneration("f-short", "We talked", "", SummaryCompleted, "default", "{}", "", 0); err != nil {
+	_, _, read, err := store.CanonicalizeForSummaryAt("f-short")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateSummaryAtRead("f-short", "We talked", "", SummaryCompleted, "default", "{}", "", read); err != nil {
 		t.Fatal(err)
 	}
 	return store
@@ -157,7 +161,11 @@ func TestAnEmptySummaryFromBeforeSummarizedRevisionsWereKeptIsTakenOnce(t *testi
 		if _, err := store.StartBackfillSummary("short"); err != nil {
 			t.Fatal(err)
 		}
-		if err := store.UpdateSummaryAtGeneration("short", "We talked", "", SummaryCompleted, "default", "{}", "", 0); err != nil {
+		_, _, read, err := store.CanonicalizeForSummaryAt("short")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpdateSummaryAtRead("short", "We talked", "", SummaryCompleted, "default", "{}", "", read); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -208,7 +216,11 @@ func TestAnEmptyTranscriptCompletedWhileSummariesWereOffIsFinishedOnce(t *testin
 	if _, err := store.StartEmptySummaryAtGeneration("silent", 0); err != nil {
 		t.Fatalf("a summarizer's empty run of it: %v; want it started", err)
 	}
-	if err := store.UpdateSummaryAtGeneration("silent", "", "", SummaryCompleted, "", "{}", "", 0); err != nil {
+	_, _, read, err := store.CanonicalizeForSummaryAt("silent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateSummaryAtRead("silent", "", "", SummaryCompleted, "", "{}", "", read); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := store.GetSessionsForBackfill(); err != nil || len(got) != 0 {

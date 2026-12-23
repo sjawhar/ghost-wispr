@@ -28,10 +28,11 @@ type Store interface {
 	AppendSegment(sessionID string, seg transcribe.Segment) error
 	GetSegments(sessionID string) ([]transcribe.Segment, error)
 	CountSegments(sessionID string) (int, error)
-	// UpdateSummaryAtGeneration stores the summary and the model its provider
-	// reported only while generation is still the session's transcript
-	// generation.
-	UpdateSummaryAtGeneration(sessionID, title, summary, status, preset, speakerNames, model string, generation int) error
+	// UpdateSummaryAtRead stores the summary and the model its provider
+	// reported only while read's generation is still the session's
+	// transcript generation, and records read's revision as the one
+	// summarized (storage.SQLiteStore.UpdateSummaryAtRead).
+	UpdateSummaryAtRead(sessionID, title, summary, status, preset, speakerNames, model string, read storage.SummaryRead) error
 	// StartSummary marks the summary running; the session keeps its title
 	// and its last good summary until a new one is stored. It returns the
 	// summary attempt it started.
@@ -72,10 +73,11 @@ type Store interface {
 	TextDeletionSpans(recording string) ([]storage.TextDeletionSpan, error)
 	UpdateTitle(sessionID, title string) error
 	Canonicalize(sessionID string) (transcript string, generation int, err error)
-	// CanonicalizeForSummary is Canonicalize, and also returns, from the same
-	// transaction, the transcript a summary reads: each segment after its
-	// speaker's label.
-	CanonicalizeForSummary(sessionID string) (canonical, labeled string, generation int, err error)
+	// CanonicalizeForSummaryAt is Canonicalize, and also returns, from the
+	// same transaction, the transcript a summary reads: each segment after
+	// its speaker's label, with the transcript generation and revision read
+	// with it.
+	CanonicalizeForSummaryAt(sessionID string) (canonical, labeled string, read storage.SummaryRead, err error)
 }
 
 type Recorder interface {

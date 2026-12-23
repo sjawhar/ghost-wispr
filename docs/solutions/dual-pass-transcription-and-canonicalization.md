@@ -69,7 +69,7 @@ deletion waits for the transaction; canonicalization does not retry after a
 deletion. Callers use the returned text and generation together rather than
 reading the canonical transcript again.
 
-`storage.CanonicalizeForSummary(sessionID)` is `Canonicalize` that also
+`storage.CanonicalizeForSummary(sessionID)` (and `CanonicalizeForSummaryAt`, which also returns the transcript revision read with the text) is `Canonicalize` that also
 returns, from the same transaction, the transcript every summary path reads
 (the session's end, Resummarize, a merged session, the backlog online, a
 summary batch job, a preset's test): each segment on a line of its own after
