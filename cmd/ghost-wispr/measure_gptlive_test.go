@@ -2300,11 +2300,15 @@ func TestALateRefusalOrInterruptIsKeptWithTheRun(t *testing.T) {
 				fed := make(chan struct{})
 				go func() {
 					defer close(fed)
-					injected := false
+					// The trace comes once the question's audio has stopped, as an answer does:
+					// after the run has read where the question ended.
+					heard, injected := false, false
 					for event := range conn.Events() {
 						switch event.Type {
 						case gptlivetest.SessionAudioAppend:
-							if !injected {
+							raw, _ := base64.StdEncoding.DecodeString(event.Audio)
+							sound := strings.Trim(string(raw), "\x00") != ""
+							if !injected && heard && !sound {
 								injected = true
 								for _, step := range synthAnswers().steps {
 									if step.trace != nil {
@@ -2312,6 +2316,7 @@ func TestALateRefusalOrInterruptIsKeptWithTheRun(t *testing.T) {
 									}
 								}
 							}
+							heard = heard || sound
 						case gptlivetest.SessionClose:
 							if stop == "refusal before the analysis" {
 								status.meetingStarts()

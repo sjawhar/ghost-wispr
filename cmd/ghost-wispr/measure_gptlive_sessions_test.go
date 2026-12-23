@@ -898,9 +898,7 @@ func TestTheWakeWordsAcknowledgementIsNotTheAnswer(t *testing.T) {
 }
 
 // paceSlack is how late, in ms of stream, a live test's step may come past its rule: the run
-// places each step where the stream was when it played it, and at liveSpeed 10 ms of the wall
-// clock is 100 ms of stream. With 100, main 7bd85fc2 failed 4 of 30 runs under load (a back
-// question 2,180 ms after the answer before it); with 500, this branch failed 1 run in 30 on two
-// CPUs that two busy loops shared (a list question 5,980 ms after the answer before it). The
-// faults the bounds guard are 3,000 ms away: a back question that waits 5,000 ms, not 2,000.
-const paceSlack = 1000
+// reads the stream as each 100 ms delta arrives, so it takes a step at the first delta at or past
+// its rule, and records where the stream was then. A live test runs in a testing/synctest
+// bubble, so no host's load adds to it.
+const paceSlack = 100

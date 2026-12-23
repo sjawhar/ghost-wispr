@@ -33,10 +33,11 @@ var parallelSlots = make(chan struct{}, 6)
 // (applyingSettings, questionsAsked, logging's sdkOfPC), and process state
 // every caller sets to the same value and none reads back (the paused
 // listener's core-dump limit of zero) are shared safely. A test that bounds
-// wall time tightly, or plays to a fake in real time (the gptlive-timeline's
-// live runs), is best left alone: beside others on a busy machine its timing
-// slips. Call it first, in a top-level test only: a test that holds a slot
-// while its subtests wait for one would deadlock.
+// wall time tightly is best left alone: beside others on a busy machine its
+// timing slips. A test whose clock is a testing/synctest bubble's, as the
+// gptlive-timeline's live runs, may call it. Call it first, in a top-level
+// test only: a test that holds a slot while its subtests wait for one would
+// deadlock.
 func runParallel(t *testing.T) {
 	t.Helper()
 	t.Parallel()
