@@ -4,7 +4,7 @@
 # build"). A member runs it from a tailnet device, in a checkout, with gh signed in to GitHub; no
 # agent runs it against the office Pi.
 #
-#   deploy/pi/branch-run.sh RUN_ID [--env KEY=VALUE]...
+#   deploy/pi/branch-run.sh RUN_ID [--build citemscontrol] [--env KEY=VALUE]...
 #
 # RUN_ID is a run of the Release workflow (.github/workflows/release.yml) for a pull request: the
 # number after /actions/runs/ in the run's URL. With gh it reads the run, and refuses one that is
@@ -21,6 +21,12 @@
 # release, as by the nightly update, ends it. It refuses while the callfault build runs
 # (callfault-run.sh), which takes the release's place too, or while another run, of either script,
 # holds the lock. It touches nothing else on the Pi but the file of the run's own settings (below).
+#
+# With --build citemscontrol it takes the artifact's ghost-wispr-citemscontrol-linux-arm64 in place
+# of ghost-wispr-linux-arm64, checked against its own .sha256, and runs it in the same way: the
+# test build of the same commit (-tags kws,citemscontrol) that sends no announcement of a meeting
+# notes version whose notes are empty, which the control of deploy/pi/accept-meeting.sh's c-items
+# needs.
 #
 # Each --env KEY=VALUE is a setting of the build alone, such as one an acceptance step needs
 # (docs/pi-setup.md, "Accept the meeting voice"). The Pi's side writes them, under the lock, to a
@@ -39,7 +45,7 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 readonly script_dir
 
 usage_error() {
-  printf 'branch-run: %s\nusage: deploy/pi/branch-run.sh RUN_ID [--env KEY=VALUE]...\n' "$1" >&2
+  printf 'branch-run: %s\nusage: deploy/pi/branch-run.sh RUN_ID [--build citemscontrol] [--env KEY=VALUE]...\n' "$1" >&2
   exit 2
 }
 
@@ -65,13 +71,22 @@ key_is_name() {
   [[ $1 =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]
 }
 
-# The arguments: RUN_ID once and each --env KEY=VALUE, in any order. The run's own settings go to
-# the Pi as the lines of a systemd environment file (systemd.exec(5), EnvironmentFile=): each value
-# in double quotes, where a backslash before \ " ` or $ stands for that character, so that systemd
-# reads the value back byte for byte. A key is a plain name, and a line holds one value.
-run_id='' settings='' keys=()
+# The arguments: RUN_ID once, --build once at most, and each --env KEY=VALUE, in any order. The run's
+# own settings go to the Pi as the lines of a systemd environment file (systemd.exec(5),
+# EnvironmentFile=): each value in double quotes, where a backslash before \ " ` or $ stands for that
+# character, so that systemd reads the value back byte for byte. A key is a plain name, and a line
+# holds one value.
+run_id='' binary='' settings='' keys=()
 while (($# > 0)); do
   case $1 in
+    --build)
+      (($# >= 2)) || usage_error '--build takes the name of a build: citemscontrol'
+      [[ -z $binary ]] || usage_error 'takes one --build'
+      [[ $2 == citemscontrol ]] || usage_error "--build $(printf '%q' "$2"): no such build of the artifact; the one build --build takes is citemscontrol"
+      binary=ghost-wispr-$2-linux-arm64
+      shift 2
+      ;;
+    --build=*) usage_error 'give --build and its name as two arguments' ;;
     --env)
       (($# >= 2)) || usage_error '--env takes KEY=VALUE'
       [[ $2 == *=* ]] || usage_error 'an --env setting is not KEY=VALUE'
@@ -104,7 +119,10 @@ while (($# > 0)); do
 done
 [[ -n $run_id ]] || usage_error 'takes the ID of a Release workflow run of a pull request'
 unset key value escaped
-readonly run_id settings keys
+# The binary of the artifact that the run starts: the pull request's build, unless --build names
+# another.
+binary=${binary:-ghost-wispr-linux-arm64}
+readonly run_id binary settings keys
 
 for command in gh jq sha256sum ssh; do
   command -v "$command" >/dev/null || usage_error "missing required command: $command"
@@ -122,8 +140,8 @@ source "$script_dir/pi-lib.sh"
 readonly PI="ghost-wispr@$PI_HOST"
 readonly REPO=sjawhar/ghost-wispr
 readonly WORKFLOW=.github/workflows/release.yml
-# The artifact release.yml uploads, and the binary in it, have one name.
-readonly ASSET=ghost-wispr-linux-arm64
+# The artifact release.yml uploads, which holds the pull request's build under the same name.
+readonly ARTIFACT=ghost-wispr-linux-arm64
 # Each SSH call gives up on a Pi it cannot reach in 10 s, or that stops answering for a minute, and
 # never waits on a password prompt.
 readonly SSH_OPTIONS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
@@ -176,16 +194,16 @@ recorder=$(ssh -n "${SSH_OPTIONS[@]}" "$PI" curl -fsS --max-time 10 http://127.0
 busy=$(jq -r "$PI_LIB_BUSY_REASON_FILTER" <<<"$recorder" 2>/dev/null) || busy='status unreadable'
 [[ -z $busy ]] || fail "the recorder is busy ($busy); nothing was changed. Run it when no session records and no call holds the Pi"
 
-# The binary, from the run's artifact, checked against the artifact's .sha256: the line sha256sum
-# printed for it.
-gh run download "$run_id" -R "$REPO" -n "$ASSET" -D "$tmp/artifact" >/dev/null 2>"$tmp/err" \
-  || fail "cannot download the artifact $ASSET of run $run_id: $(tail -n 1 "$tmp/err"); nothing was changed"
-[[ -f $tmp/artifact/$ASSET && -f $tmp/artifact/$ASSET.sha256 ]] \
-  || fail "the artifact $ASSET of run $run_id has no $ASSET and $ASSET.sha256; nothing was changed"
-read -r want name <"$tmp/artifact/$ASSET.sha256" || want='' name=''
-sum=$(sha256sum <"$tmp/artifact/$ASSET" | cut -d' ' -f1)
-[[ $name == "$ASSET" && $want =~ ^[0-9a-f]{64}$ && $sum == "$want" ]] \
-  || fail "$ASSET of run $run_id has sha256 $sum, and does not match its .sha256 (${want:-none} ${name:-}); nothing was changed"
+# The binary, from the run's artifact, checked against the artifact's .sha256 of it: the line
+# sha256sum printed for it.
+gh run download "$run_id" -R "$REPO" -n "$ARTIFACT" -D "$tmp/artifact" >/dev/null 2>"$tmp/err" \
+  || fail "cannot download the artifact $ARTIFACT of run $run_id: $(tail -n 1 "$tmp/err"); nothing was changed"
+[[ -f $tmp/artifact/$binary && -f $tmp/artifact/$binary.sha256 ]] \
+  || fail "the artifact $ARTIFACT of run $run_id has no $binary and $binary.sha256; nothing was changed"
+read -r want name <"$tmp/artifact/$binary.sha256" || want='' name=''
+sum=$(sha256sum <"$tmp/artifact/$binary" | cut -d' ' -f1)
+[[ $name == "$binary" && $want =~ ^[0-9a-f]{64}$ && $sum == "$want" ]] \
+  || fail "$binary of run $run_id has sha256 $sum, and does not match its .sha256 (${want:-none} ${name:-}); nothing was changed"
 
 # The copy, into the Pi's runtime directory for the user, beside nothing of the release: a file of
 # its own, which the Pi's mktemp names and the copy prints, so no other run's copy lands in it and
@@ -196,8 +214,8 @@ copy='umask 077 && d=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/ghost-wispr-branch &
 ' && { find "$d" -maxdepth 1 -name "upload.*" -mmin +60 -delete || true; }'\
 ' && f=$(mktemp "$d/upload.XXXXXXXXXX") && { cat >"$f" || { rm -f -- "$f"; false; }; } && echo "${f##*/}"'
 # shellcheck disable=SC2029 # $copy is the Pi's command, built above on purpose.
-upload=$(ssh "${SSH_OPTIONS[@]}" "$PI" "$copy" <"$tmp/artifact/$ASSET" 2>"$tmp/err") \
-  || fail "cannot copy $ASSET to $PI_HOST: $(tail -n 1 "$tmp/err"); ghost-wispr.service was not stopped"
+upload=$(ssh "${SSH_OPTIONS[@]}" "$PI" "$copy" <"$tmp/artifact/$binary" 2>"$tmp/err") \
+  || fail "cannot copy $binary to $PI_HOST: $(tail -n 1 "$tmp/err"); ghost-wispr.service was not stopped"
 [[ $upload =~ ^upload\.[A-Za-z0-9]{10}$ ]] \
   || fail "the copy to $PI_HOST answered no name of its file (${upload:-none}); ghost-wispr.service was not stopped"
 
@@ -297,7 +315,7 @@ REMOTE
 } | ssh "${SSH_OPTIONS[@]}" "$PI" bash -s -- "$want" "$upload" || status=$?
 ((status == 0)) || fail "the pull request's build did not start on $PI_HOST (exit $status); the line above says what changed"
 
-printf 'branch-run: ghost-wispr-branch.service runs the build of run %s: %s\n' "$run_id" "$built"
+printf 'branch-run: ghost-wispr-branch.service runs %s of run %s: %s\n' "$binary" "$run_id" "$built"
 if ((${#keys[@]} > 0)); then
   printf "branch-run: the build's own settings (--env), over the release's .env: %s\n" "${keys[*]}"
 fi

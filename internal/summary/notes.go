@@ -35,10 +35,10 @@ var errNotesOutOfShape = errors.New("the model's notes are not in the notes' sha
 
 // MeetingNotes asks the summarization model (summarization.model) for the
 // notes of a meeting, from its MeetingText, in R8's shape and quoting
-// nobody. Notes that fail meetingnotes.Check, or an answer that does not
-// parse, are asked again; when every attempt fails the notes fail. Nothing
-// of the answer is logged or returned in an error: it holds the meeting's
-// words.
+// nobody. An answer whose title or notes fail meetingnotes.Check, or that
+// does not parse, is asked again; when every attempt fails the notes fail.
+// Nothing of the answer is logged or returned in an error: it holds the
+// meeting's words.
 func (s *Summarizer) MeetingNotes(ctx context.Context, text *storage.MeetingText) (result MeetingNotesResult, err error) {
 	defer func() {
 		if s.OnResult != nil {
@@ -54,7 +54,8 @@ func (s *Summarizer) MeetingNotes(ctx context.Context, text *storage.MeetingText
 		return MeetingNotesResult{}, fmt.Errorf("create llm client: %w", err)
 	}
 	logger := logging.WithModule(logging.FromContext(ctx, nil), "summary")
-	messages := BuildNotesMessages(text)
+	prompt := BuildNotesMessages(text)
+	messages := prompt
 	err = retry.Do(ctx, func() error {
 		var raw json.RawMessage
 		callErr := withCallTimeout(ctx, s.callTimeout, func(ctx context.Context) (err error) {
@@ -73,8 +74,12 @@ func (s *Summarizer) MeetingNotes(ctx context.Context, text *storage.MeetingText
 			return errBrokenJSONAnswer
 		}
 		notes := answer.notes()
-		if err := meetingnotes.Check(&notes, text.Lines); err != nil {
+		if err := meetingnotes.Check(answer.Title, &notes, text.Lines); err != nil {
 			logger.Warn("the model's notes are not in the notes' shape; asking again", "problems", err.Error())
+			// Check names fields, never the notes' words, so the correction
+			// carries none of the meeting; told nothing, a model tends to
+			// repeat the same too-close paraphrase.
+			messages = append(slices.Clip(prompt), llm.Message{Role: "user", Content: "Your last answer was not in the notes' shape: " + err.Error() + ". Answer again in the shape: restate each sentence named there in your own words, and quote nobody."})
 			return fmt.Errorf("%w: %w", errNotesOutOfShape, err)
 		}
 		result = MeetingNotesResult{Title: strings.TrimSpace(answer.Title), Notes: notes}

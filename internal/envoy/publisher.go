@@ -93,8 +93,9 @@ type Store interface {
 	MarkEnvoyLifecycleEventDelivered(eventType, sessionID string) error
 	Meeting(ctx context.Context, id string) (storage.Meeting, error)
 	MeetingForSession(ctx context.Context, sessionID string) (storage.Meeting, error)
-	MeetingsOwingAnnouncement(ctx context.Context) ([]storage.Meeting, error)
-	SetMeetingEnvoyStatus(ctx context.Context, id string, version int, status string) (bool, error)
+	PendingMeetingAnnouncements(ctx context.Context) ([]storage.MeetingAnnouncement, error)
+	PendingAnnouncementsOfMeeting(ctx context.Context, meetingID string) ([]storage.MeetingAnnouncement, error)
+	SetMeetingAnnouncementStatus(ctx context.Context, meetingID string, version int, status string) error
 }
 
 // Event is one Ghost Wispr event sent to Envoy. A summary_ready with a
@@ -538,60 +539,90 @@ func (p *Publisher) publishSession(ctx context.Context, eventType EventType, ses
 	return p.store.MarkEnvoyLifecycleEventDelivered(string(eventType), sessionID)
 }
 
-// PublishMeetingNotes announces the current version of meeting meetingID's
-// notes as summary_ready when Envoy has not had it: its announcement is
-// pending, or failed before. It records the announcement published, or
-// failed, at that version only, so a version made while it was sent stays
-// pending for the sweep (PublishPendingMeetingNotes). Each send of one
-// version carries one idempotency key, so the hub stores it once. A version
-// a deletion emptied is announced like any other.
+// PublishMeetingNotes announces, as summary_ready, each version of meeting
+// meetingID's notes that Envoy has not had (storage.MeetingAnnouncement:
+// pending, or failed before), in version order, and records each published
+// or failed. A version a deletion emptied is announced like any other.
+// Each send of one version carries one idempotency key, so the hub stores
+// it once.
 func (p *Publisher) PublishMeetingNotes(ctx context.Context, meetingID string) error {
 	if p == nil || p.client == nil || p.store == nil {
 		return nil
 	}
-	m, err := p.store.Meeting(ctx, meetingID)
+	pending, err := p.store.PendingAnnouncementsOfMeeting(ctx, meetingID)
 	if err != nil {
-		return fmt.Errorf("get meeting %s: %w", meetingID, err)
+		return err
 	}
-	return p.publishMeeting(ctx, &m)
+	return p.announce(ctx, pending)
 }
 
-// PublishPendingMeetingNotes announces each meeting's notes version Envoy
+// PublishPendingMeetingNotes announces each meeting's notes versions Envoy
 // has not had (PublishMeetingNotes), an earlier process's included.
 func (p *Publisher) PublishPendingMeetingNotes(ctx context.Context) error {
 	if p == nil || p.client == nil || p.store == nil {
 		return nil
 	}
-	meetings, err := p.store.MeetingsOwingAnnouncement(ctx)
+	pending, err := p.store.PendingMeetingAnnouncements(ctx)
 	if err != nil {
 		return err
 	}
+	return p.announce(ctx, pending)
+}
+
+// announce sends each of pending, which lists each meeting's versions in
+// order. Once one version of a meeting fails, its later versions wait for
+// the next sweep, so that a subscriber has a meeting's versions in order.
+func (p *Publisher) announce(ctx context.Context, pending []storage.MeetingAnnouncement) error {
+	meetings := map[string]*storage.Meeting{}
+	waiting := map[string]bool{}
 	var firstErr error
-	for i := range meetings {
-		if err := p.publishMeeting(ctx, &meetings[i]); err != nil && firstErr == nil {
+	for i := range pending {
+		a := &pending[i]
+		if waiting[a.MeetingID] {
+			continue
+		}
+		err := p.publishMeeting(ctx, meetings, a)
+		if err == nil {
+			continue
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		waiting[a.MeetingID] = true
+		if firstErr == nil {
 			firstErr = err
 		}
 	}
 	return firstErr
 }
 
-func (p *Publisher) publishMeeting(ctx context.Context, m *storage.Meeting) error {
-	if m.NotesVersion == 0 || (m.EnvoyPublishStatus != storage.EnvoyPublishPending && m.EnvoyPublishStatus != storage.EnvoyPublishFailed) {
-		return nil
+// publishMeeting announces version a of its meeting's notes and records it
+// published, or failed; meetings holds the meetings read so far.
+func (p *Publisher) publishMeeting(ctx context.Context, meetings map[string]*storage.Meeting, a *storage.MeetingAnnouncement) error {
+	m, ok := meetings[a.MeetingID]
+	if !ok {
+		read, err := p.store.Meeting(ctx, a.MeetingID)
+		if err != nil {
+			return fmt.Errorf("get meeting %s: %w", a.MeetingID, err)
+		}
+		m = &read
+		meetings[a.MeetingID] = m
 	}
-	if err := p.sendMeeting(ctx, m); err != nil {
+	if dropEmptiedMeetingAnnouncements && a.Emptied {
+		p.client.logger.Warn("citemscontrol: meeting notes announcement not sent", "meeting_id", a.MeetingID, "version", a.NotesVersion)
+		return p.store.SetMeetingAnnouncementStatus(ctx, a.MeetingID, a.NotesVersion, storage.EnvoyPublishPublished)
+	}
+	if err := p.sendMeeting(ctx, m, a); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if updated, statusErr := p.store.SetMeetingEnvoyStatus(ctx, m.ID, m.NotesVersion, storage.EnvoyPublishFailed); statusErr != nil {
-			return fmt.Errorf("announce version %d of meeting %s's notes: %w (also failed to mark status: %v)", m.NotesVersion, m.ID, err, statusErr)
-		} else if !updated {
-			return nil
+		if statusErr := p.store.SetMeetingAnnouncementStatus(ctx, a.MeetingID, a.NotesVersion, storage.EnvoyPublishFailed); statusErr != nil {
+			return fmt.Errorf("announce version %d of meeting %s's notes: %w (also failed to mark status: %v)", a.NotesVersion, a.MeetingID, err, statusErr)
 		}
-		return fmt.Errorf("announce version %d of meeting %s's notes: %w", m.NotesVersion, m.ID, err)
+		return fmt.Errorf("announce version %d of meeting %s's notes: %w", a.NotesVersion, a.MeetingID, err)
 	}
-	if _, err := p.store.SetMeetingEnvoyStatus(ctx, m.ID, m.NotesVersion, storage.EnvoyPublishPublished); err != nil {
-		return fmt.Errorf("mark version %d of meeting %s's notes announced: %w", m.NotesVersion, m.ID, err)
+	if err := p.store.SetMeetingAnnouncementStatus(ctx, a.MeetingID, a.NotesVersion, storage.EnvoyPublishPublished); err != nil {
+		return fmt.Errorf("mark version %d of meeting %s's notes announced: %w", a.NotesVersion, a.MeetingID, err)
 	}
 	return nil
 }
@@ -650,46 +681,39 @@ func (p *Publisher) sendSession(ctx context.Context, eventType EventType, sess *
 	return p.client.Send(ctx, event)
 }
 
-// sendMeeting announces version m.NotesVersion of meeting m's notes with no
+// sendMeeting announces version a.NotesVersion of meeting m's notes with no
 // word of the meeting, for the reason sendSession sends no text of a
 // session: no title and nothing of the notes. It says which meeting it is,
-// when it ran, its calendar event, the issues its notes name (the issues the
-// meeting named, for a version a deletion emptied), and where an agent reads
-// the current notes: the meeting's API resource on the unit (meeting_url),
-// which honours every deletion since. session_id holds the meeting's first
-// session, so that the field stays set for readers of a session's
-// summary_ready; once none of its sessions is left it holds the meeting's
-// own id, since an event must name a session and the topic is named by it.
-func (p *Publisher) sendMeeting(ctx context.Context, m *storage.Meeting) error {
-	notes, err := storage.ParseNotes(m.NotesJSON)
-	if err != nil {
-		return fmt.Errorf("read the notes of meeting %s: %w", m.ID, err)
-	}
-	var issues []string
-	if notes != nil {
-		issues = notes.Issues
-	} else {
-		for _, issue := range m.Issues {
-			issues = append(issues, issue.Key)
-		}
-	}
+// when it ran, its calendar event, the issues that version names, the model
+// that made it, and where an agent reads the current notes: the meeting's
+// API resource on the unit (meeting_url), which honours every deletion
+// since. session_id holds the meeting's first session, and session_url its
+// API resource, so that the fields stay set for readers of a session's
+// summary_ready; once none of its sessions is left session_id holds the
+// meeting's own id, since an event must name a session and the topic is
+// named by it.
+func (p *Publisher) sendMeeting(ctx context.Context, m *storage.Meeting, a *storage.MeetingAnnouncement) error {
 	payload := map[string]any{
-		"started_at": m.StartAt.UTC().Format(time.RFC3339),
-		"duration":   durationSeconds(m.StartAt, m.EndAt),
-		"event_id":   m.EventID,
-		"issues":     strings.Join(issues, ","),
+		"started_at":    m.StartAt.UTC().Format(time.RFC3339),
+		"duration":      durationSeconds(m.StartAt, m.EndAt),
+		"event_id":      m.EventID,
+		"issues":        strings.Join(a.Issues, ","),
+		"summary_model": a.SummaryModel,
 	}
 	if m.EndAt != nil {
 		payload["ended_at"] = m.EndAt.UTC().Format(time.RFC3339)
-	}
-	if p.publicURL != "" {
-		payload["meeting_url"] = p.publicURL + "/api/meetings/" + url.PathEscape(m.ID)
 	}
 	sessionID := m.ID
 	if len(m.SessionIDs) > 0 {
 		sessionID = m.SessionIDs[0]
 	}
-	return p.client.Send(ctx, Event{Type: eventSummaryReady, SessionID: sessionID, MeetingID: m.ID, SummaryVersion: m.NotesVersion, Payload: payload})
+	if p.publicURL != "" {
+		payload["meeting_url"] = p.publicURL + "/api/meetings/" + url.PathEscape(m.ID)
+		if len(m.SessionIDs) > 0 {
+			payload["session_url"] = p.publicURL + "/api/sessions/" + url.PathEscape(sessionID)
+		}
+	}
+	return p.client.Send(ctx, Event{Type: eventSummaryReady, SessionID: sessionID, MeetingID: m.ID, SummaryVersion: a.NotesVersion, Payload: payload})
 }
 
 // driveFolderURL is where Google Drive shows a folder, by its id.

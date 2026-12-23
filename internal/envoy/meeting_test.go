@@ -22,6 +22,7 @@ const (
 	plantedSentence = "Aditya says the launch slips to March because the vendor failed."
 	plantedTitle    = "Vendor slip planning"
 	testMeetingID   = "meeting-20261110T114500Z"
+	notesModel      = "notes-model-1"
 )
 
 // plantedWords are the words of the test meeting: no byte sent to Envoy may
@@ -43,9 +44,9 @@ func meetingStore(t *testing.T) *storage.SQLiteStore {
 // meetingWithNotes records the meeting testMeetingID for calendar event
 // eventID ("" for an office meeting), from meetingStart to 55 minutes later.
 // It holds session session-1, whose transcript and summary are
-// plantedSentence, and names issue LINUX-2718. Its first notes version holds
-// plantedSentence or plantedTitle in each field of words, and names
-// LINUX-2717 as well.
+// plantedSentence, and names issue LINUX-2718. Its first notes version,
+// made by notesModel, holds plantedSentence or plantedTitle in each field of
+// words, and names LINUX-2717 as well.
 func meetingWithNotes(t *testing.T, store *storage.SQLiteStore, eventID string) {
 	t.Helper()
 	ctx := t.Context()
@@ -87,7 +88,7 @@ func meetingWithNotes(t *testing.T, store *storage.SQLiteStore, eventID string) 
 		Topics:        []storage.NotesTopic{{Title: plantedTitle, Body: plantedSentence}},
 		Issues:        []string{"LINUX-2717"},
 	}
-	if version, err := store.StoreMeetingNotes(ctx, m.ID, generation, plantedTitle, notes); err != nil || version != 1 {
+	if version, err := store.StoreMeetingNotesMadeBy(ctx, m.ID, generation, plantedTitle, notesModel, notes); err != nil || version != 1 {
 		t.Fatalf("StoreMeetingNotes = %d, %v; want version 1", version, err)
 	}
 }
@@ -134,11 +135,11 @@ func assertNoMeetingWords(t *testing.T, body map[string]any) {
 // TestAMeetingVersionIsAnnouncedOnceWithItsFieldsAndNoWords fails if a
 // version of a meeting's notes is not sent as summary_ready under the
 // delivery key meeting:<id>.summary_ready.<version>, with the meeting's first
-// session, its notes version, its times, its id, its link, its calendar event
-// and the issues the notes name; if any byte sent holds a word of the meeting
-// (its notes, its title, or its session's transcript or summary); if it is
-// not recorded published; or if a second publish of the version, direct or
-// by the sweep, sends it again.
+// session and its link, its notes version and the model that made it, its
+// times, its id, its link, its calendar event and the issues the notes name;
+// if any byte sent holds a word of the meeting (its notes, its title, or its
+// session's transcript or summary); if it is not recorded published; or if
+// a second publish of the version, direct or by the sweep, sends it again.
 func TestAMeetingVersionIsAnnouncedOnceWithItsFieldsAndNoWords(t *testing.T) {
 	for _, tc := range []struct{ name, eventID string }{{"office", ""}, {"calendar event", "evt0001_20261110T114500Z"}} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -168,17 +169,19 @@ func TestAMeetingVersionIsAnnouncedOnceWithItsFieldsAndNoWords(t *testing.T) {
 				t.Errorf("idempotency_key = %v, want %s, named by meeting:%s.summary_ready.1", got, want, testMeetingID)
 			}
 			want := map[string]string{
-				"event_type":   "summary_ready",
-				"payload_type": "summary_ready",
-				"session_id":   "session-1",
-				"started_at":   "2026-11-10T11:45:00Z",
-				"ended_at":     "2026-11-10T12:40:00Z",
-				"duration":     "3300",
-				"created_at":   "2026-11-10T12:45:00Z",
-				"version":      "1",
-				"meeting_id":   testMeetingID,
-				"meeting_url":  "https://ghost-wispr.example.ts.net/api/meetings/" + testMeetingID,
-				"issues":       "LINUX-2718,LINUX-2717",
+				"event_type":    "summary_ready",
+				"payload_type":  "summary_ready",
+				"session_id":    "session-1",
+				"session_url":   "https://ghost-wispr.example.ts.net/api/sessions/session-1",
+				"started_at":    "2026-11-10T11:45:00Z",
+				"ended_at":      "2026-11-10T12:40:00Z",
+				"duration":      "3300",
+				"created_at":    "2026-11-10T12:45:00Z",
+				"version":       "1",
+				"summary_model": notesModel,
+				"meeting_id":    testMeetingID,
+				"meeting_url":   "https://ghost-wispr.example.ts.net/api/meetings/" + testMeetingID,
+				"issues":        "LINUX-2718,LINUX-2717",
 			}
 			if tc.eventID != "" {
 				want["event_id"] = tc.eventID
@@ -195,25 +198,27 @@ func TestAMeetingVersionIsAnnouncedOnceWithItsFieldsAndNoWords(t *testing.T) {
 
 // TestAnEmptiedVersionIsAnnounced fails if the version a deletion makes by
 // emptying a meeting's notes is not announced, or is announced twice, or
-// without its own key, its version, and the meeting's issues; or if a
-// meeting with no session left (each one deleted) cannot announce it: its
-// session_id then holds the meeting's id.
+// without its own key, its version, the meeting's issues and its first
+// session's link, or with a model, since no model made it; or if a meeting
+// with no session left (each one deleted) cannot announce it: its
+// session_id then holds the meeting's id, and it has no session link.
 func TestAnEmptiedVersionIsAnnounced(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		delete    func(t *testing.T, store *storage.SQLiteStore)
-		sessionID string
+		name       string
+		delete     func(t *testing.T, store *storage.SQLiteStore)
+		sessionID  string
+		sessionURL string
 	}{
 		{"a deletion in a session", func(t *testing.T, store *storage.SQLiteStore) {
 			if err := deleteInSession(store, "session-1"); err != nil {
 				t.Fatal(err)
 			}
-		}, "session-1"},
+		}, "session-1", "https://ghost-wispr.example.ts.net/api/sessions/session-1"},
 		{"each session deleted", func(t *testing.T, store *storage.SQLiteStore) {
 			if _, err := store.DeleteSession("session-1", t.TempDir()); err != nil {
 				t.Fatalf("DeleteSession: %v", err)
 			}
-		}, testMeetingID},
+		}, testMeetingID, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := meetingStore(t)
@@ -245,11 +250,13 @@ func TestAnEmptiedVersionIsAnnounced(t *testing.T) {
 			}
 			payload := payloadOf(t, body)
 			for key, want := range map[string]string{
-				"session_id": tc.sessionID,
-				"version":    "2",
-				"meeting_id": testMeetingID,
-				"issues":     "LINUX-2718",
-				"started_at": "2026-11-10T11:45:00Z",
+				"session_id":    tc.sessionID,
+				"session_url":   tc.sessionURL,
+				"version":       "2",
+				"meeting_id":    testMeetingID,
+				"issues":        "LINUX-2718",
+				"started_at":    "2026-11-10T11:45:00Z",
+				"summary_model": "",
 			} {
 				if got := payload[key]; got != want {
 					t.Errorf("emptied version's payload %s = %q, want %q", key, got, want)
@@ -391,5 +398,65 @@ func TestAVersionSupersededWhileSentIsNotRecordedPublished(t *testing.T) {
 	}
 	if version, status := meetingStatus(t, store); version != 2 || status != storage.EnvoyPublishPublished {
 		t.Errorf("meeting after the sweep = version %d %q, want version 2 %q", version, status, storage.EnvoyPublishPublished)
+	}
+}
+
+// TestEachVersionMadeWhileEnvoyRefusesIsAnnouncedInOrder fails if a version
+// of a meeting's notes made while the hub refused an earlier one is lost
+// (the next version taking its place) rather than announced; if the sweep
+// sends a meeting's later version before an earlier one it could not send;
+// if a version is sent without its own key, its own issues and its own
+// model; or if a version is sent again once the hub took it.
+func TestEachVersionMadeWhileEnvoyRefusesIsAnnouncedInOrder(t *testing.T) {
+	store := meetingStore(t)
+	meetingWithNotes(t, store, "")
+	listener := newHubListener(t, http.StatusBadRequest, http.StatusBadRequest)
+	publisher := testPublisher(t, listener, store)
+	ctx := context.Background()
+
+	if err := publisher.PublishMeetingNotes(ctx, testMeetingID); err == nil {
+		t.Fatal("control: PublishMeetingNotes of version 1 succeeded, want the hub's 400")
+	}
+	if err := deleteInSession(store, "session-1"); err != nil {
+		t.Fatal(err)
+	}
+	generation, err := store.StartMeetingNotes(ctx, testMeetingID)
+	if err != nil {
+		t.Fatalf("StartMeetingNotes: %v", err)
+	}
+	if version, err := store.StoreMeetingNotesMadeBy(ctx, testMeetingID, generation, "", "notes-model-2", &storage.Notes{BottomLine: []string{"a", "b", "c"}}); err != nil || version != 3 {
+		t.Fatalf("StoreMeetingNotesMadeBy = %d, %v; want version 3", version, err)
+	}
+	if err := publisher.PublishPendingMeetingNotes(ctx); err == nil {
+		t.Fatal("the first sweep succeeded, want the hub's second 400")
+	}
+	if sent := listener.requests(); len(sent) != 2 || payloadOf(t, sent[1])["version"] != "1" {
+		t.Fatalf("publishes after the refused sweep = %d, want version 1 twice and nothing after it", len(sent))
+	}
+
+	for range 2 {
+		if err := publisher.PublishPendingMeetingNotes(ctx); err != nil {
+			t.Fatalf("PublishPendingMeetingNotes: %v", err)
+		}
+	}
+	sent := listener.requests()
+	if len(sent) != 5 {
+		t.Fatalf("publishes = %d, want version 1 refused twice, then versions 1, 2 and 3 once each", len(sent))
+	}
+	for i, want := range []struct{ version, issues, model string }{
+		{"1", "LINUX-2718,LINUX-2717", notesModel},
+		{"2", "LINUX-2718", ""},
+		{"3", "LINUX-2718", "notes-model-2"},
+	} {
+		body := sent[2+i]
+		assertNoMeetingWords(t, body)
+		payload := payloadOf(t, body)
+		if payload["version"] != want.version || payload["issues"] != want.issues || payload["summary_model"] != want.model || body["idempotency_key"] != meetingKey(want.version) {
+			t.Errorf("publish %d = version %q, issues %q, model %q, key %v; want version %s, issues %q, model %q under its own key",
+				3+i, payload["version"], payload["issues"], payload["summary_model"], body["idempotency_key"], want.version, want.issues, want.model)
+		}
+	}
+	if version, status := meetingStatus(t, store); version != 3 || status != storage.EnvoyPublishPublished {
+		t.Errorf("meeting announcement = version %d %q, want version 3 %q", version, status, storage.EnvoyPublishPublished)
 	}
 }

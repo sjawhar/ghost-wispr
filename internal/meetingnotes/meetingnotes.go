@@ -45,18 +45,20 @@ const quoteRun = 10
 // one, since it is in words ("don't", "Sami's").
 const quotationMarks = "\"“”„‟«»‹›「」『』"
 
-// Check reports why n is not notes in R8's shape, or nil: a bottom line of
-// 3 to 5 statements; each decision with one of storage.DecisionStatuses;
-// every item and decision with text and a time (storage.ParseNotesTime);
-// each attendee named, with how; each topic with a title and a body; and no
-// quote anywhere, neither a quotation mark nor a run of quoteRun words of
-// the transcript lines (MeetingText.Lines). Its errors name the field that
-// is wrong and never hold the notes' text: a log or a stored failure keeps
-// them, and the text can hold the meeting's words.
-func Check(n *storage.Notes, lines []string) error {
+// Check reports why title and n are not a meeting's title and notes in R8's
+// shape, or nil: a bottom line of 3 to 5 statements; each decision with one
+// of storage.DecisionStatuses; every item and decision with text and a time
+// (storage.ParseNotesTime); each attendee named, with how; each topic with
+// a title and a body; and no quote anywhere, the title included, neither a
+// quotation mark nor a run of quoteRun words of the transcript lines
+// (MeetingText.Lines). The title is checked here, with the notes, because
+// every document of the notes shows it as their heading. Its errors name
+// the field that is wrong and never hold the notes' text: a log or a stored
+// failure keeps them, and the text can hold the meeting's words.
+func Check(title string, n *storage.Notes, lines []string) error {
 	var problems []error
 	type field struct{ name, text string }
-	var texts []field
+	texts := []field{{"the title", title}}
 	if len(n.BottomLine) < 3 || len(n.BottomLine) > 5 {
 		problems = append(problems, fmt.Errorf("the bottom line has %d statements, not 3 to 5", len(n.BottomLine)))
 	}
@@ -174,7 +176,8 @@ var howNamed = map[string]string{
 // Markdown is meeting m's notes n as a person reads them: its title, when
 // it was and the issues it is about, then its attendees, bottom line,
 // decisions, action items, open questions and a section for each topic.
-// With no notes (n nil: not made yet, or emptied by a deletion) it says so.
+// With no notes (n nil: not made yet, or emptied by a deletion, a merge or
+// a later refinement) it says so.
 func Markdown(m *storage.Meeting, n *storage.Notes) string {
 	var b strings.Builder
 	title := m.Title
@@ -192,7 +195,7 @@ func Markdown(m *storage.Meeting, n *storage.Notes) string {
 	}
 	b.WriteString(".\n")
 	if n == nil {
-		b.WriteString("\nThese notes are not made yet, or a deletion emptied them; the next version replaces this.\n")
+		b.WriteString("\nThese notes are not made yet, or a merge, a later refinement or a deletion emptied them; the next version replaces this.\n")
 		return b.String()
 	}
 	section := func(heading string, lines []string) {

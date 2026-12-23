@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -145,7 +146,15 @@ func TestStoreMeetingNotes(t *testing.T) {
 	if want := []int64{settled, second.ItemID}; !slices.Equal(ids, want) {
 		t.Fatalf("items after the new version = %v, want the settled one and the matched one (%v); question %d left out", ids, want, dropped)
 	}
-	if got := readMeeting(t, store, m.ID); got.Title != "billing planning" {
+	for _, title := range []string{"pager rota", ""} {
+		if generation, err = store.StartMeetingNotes(ctx, m.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.StoreMeetingNotes(ctx, m.ID, generation, title, &Notes{BottomLine: []string{"x"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := readMeeting(t, store, m.ID); got.Title != "pager rota" {
 		t.Fatalf("an untitled version took the meeting's title: %q", got.Title)
 	}
 }
@@ -311,10 +320,9 @@ func TestCreateMeetingOver(t *testing.T) {
 	}
 }
 
-// TestMeetingAnnouncementAndSyncFollowTheVersion fails if a record of an
-// announcement or a Drive sync of an older version is kept over the
-// current one's.
-func TestMeetingAnnouncementAndSyncFollowTheVersion(t *testing.T) {
+// TestMeetingSyncFollowsTheVersion fails if a record of a Drive sync of an
+// older version is kept over the current one's.
+func TestMeetingSyncFollowsTheVersion(t *testing.T) {
 	runParallel(t)
 	store := newTestSQLiteStore(t)
 	ctx := t.Context()
@@ -327,33 +335,161 @@ func TestMeetingAnnouncementAndSyncFollowTheVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	owing, err := store.MeetingsOwingAnnouncement(ctx)
-	if err != nil || len(owing) != 1 || owing[0].ID != m.ID {
-		t.Fatalf("MeetingsOwingAnnouncement = %+v, %v", owing, err)
+	if owing, err := store.MeetingsOwingSync(ctx); err != nil || len(owing) != 1 || owing[0].ID != m.ID {
+		t.Fatalf("MeetingsOwingSync = %+v, %v", owing, err)
 	}
 	if _, err := store.DB().Exec(`UPDATE sessions SET deletion_generation = deletion_generation + 1 WHERE id = 's1'`); err != nil {
 		t.Fatal(err)
-	}
-	if ok, err := store.SetMeetingEnvoyStatus(ctx, m.ID, version, EnvoyPublishPublished); err != nil || ok {
-		t.Fatalf("recording an older version's announcement = %v, %v; want false", ok, err)
 	}
 	if ok, err := store.MarkMeetingSynced(ctx, m.ID, version, "folder"); err != nil || ok {
 		t.Fatalf("recording an older version's sync = %v, %v; want false", ok, err)
 	}
 	current := readMeeting(t, store, m.ID)
-	if ok, err := store.SetMeetingEnvoyStatus(ctx, m.ID, current.NotesVersion, EnvoyPublishPublished); err != nil || !ok {
-		t.Fatalf("recording the current version's announcement = %v, %v", ok, err)
-	}
 	if ok, err := store.MarkMeetingSynced(ctx, m.ID, current.NotesVersion, "folder"); err != nil || !ok {
 		t.Fatalf("recording the current version's sync = %v, %v", ok, err)
 	}
-	if got := readMeeting(t, store, m.ID); got.EnvoyPublishStatus != EnvoyPublishPublished || got.SyncState != SyncStateSynced || got.GDriveFolderID != "folder" {
+	if got := readMeeting(t, store, m.ID); got.SyncState != SyncStateSynced || got.GDriveFolderID != "folder" {
 		t.Fatalf("meeting = %+v", got)
 	}
-	for _, list := range []func() ([]Meeting, error){func() ([]Meeting, error) { return store.MeetingsOwingAnnouncement(ctx) }, func() ([]Meeting, error) { return store.MeetingsOwingSync(ctx) }} {
-		if owing, err := list(); err != nil || len(owing) != 0 {
-			t.Fatalf("still owing = %+v, %v", owing, err)
+	if owing, err := store.MeetingsOwingSync(ctx); err != nil || len(owing) != 0 {
+		t.Fatalf("still owing a sync = %+v, %v", owing, err)
+	}
+}
+
+// TestEachNotesVersionIsRecordedForItsAnnouncement fails if a version of a
+// meeting's notes, the version a deletion empties included, gets no
+// announcement record of its own when it is made; if a record does not keep
+// the issue keys and the model of its version, or does not say whether it
+// is a version a deletion emptied; if a newer version takes the place of an
+// older one's record before Envoy has had it; if the records are not listed
+// meeting by meeting in version order; if marking one version marks
+// another; or if the meeting's envoy_publish_status stops being its current
+// version's.
+func TestEachNotesVersionIsRecordedForItsAnnouncement(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	storeNotes := func(id, model string, issues ...string) {
+		t.Helper()
+		generation, err := store.StartMeetingNotes(ctx, id)
+		if err != nil {
+			t.Fatal(err)
 		}
+		if _, err := store.StoreMeetingNotesMadeBy(ctx, id, generation, "", model, &Notes{BottomLine: []string{"x"}, Issues: issues}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := endedMeetingWith(t, store, "s1", "We met.")
+	if err := store.AddMeetingIssue(ctx, m.ID, "OPS-7", MeetingIssueSpoken); err != nil {
+		t.Fatal(err)
+	}
+	storeNotes(m.ID, "model-a", "OPS-8")
+	if _, err := store.DB().Exec(`UPDATE sessions SET deletion_generation = deletion_generation + 1 WHERE id = 's1'`); err != nil {
+		t.Fatal(err)
+	}
+	storeNotes(m.ID, "model-b")
+	later := endedMeetingWith(t, store, "s2", "We met again.")
+	storeNotes(later.ID, "model-c")
+
+	type record struct {
+		meeting  string
+		version  int
+		issues   string
+		model    string
+		emptied  bool
+		status   string
+		recorded bool
+	}
+	records := func(list []MeetingAnnouncement, err error) []record {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := []record{}
+		for _, a := range list {
+			got = append(got, record{a.MeetingID, a.NotesVersion, strings.Join(a.Issues, ","), a.SummaryModel, a.Emptied, a.Status, !a.CreatedAt.IsZero()})
+		}
+		return got
+	}
+	want := []record{
+		{m.ID, 1, "OPS-7,OPS-8", "model-a", false, EnvoyPublishPending, true},
+		{m.ID, 2, "OPS-7", "", true, EnvoyPublishPending, true},
+		{m.ID, 3, "OPS-7", "model-b", false, EnvoyPublishPending, true},
+		{later.ID, 1, "", "model-c", false, EnvoyPublishPending, true},
+	}
+	if got := records(store.PendingMeetingAnnouncements(ctx)); !slices.Equal(got, want) {
+		t.Fatalf("pending announcements = %+v, want %+v", got, want)
+	}
+
+	if err := store.SetMeetingAnnouncementStatus(ctx, m.ID, 1, EnvoyPublishPublished); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetMeetingAnnouncementStatus(ctx, m.ID, 3, EnvoyPublishFailed); err != nil {
+		t.Fatal(err)
+	}
+	if got := readMeeting(t, store, m.ID).EnvoyPublishStatus; got != EnvoyPublishFailed {
+		t.Fatalf("the meeting's envoy_publish_status = %q, want version 3's %q", got, EnvoyPublishFailed)
+	}
+	want = []record{{m.ID, 2, "OPS-7", "", true, EnvoyPublishPending, true}, {m.ID, 3, "OPS-7", "model-b", false, EnvoyPublishFailed, true}}
+	if got := records(store.PendingAnnouncementsOfMeeting(ctx, m.ID)); !slices.Equal(got, want) {
+		t.Fatalf("pending announcements of %s = %+v, want %+v", m.ID, got, want)
+	}
+	for _, version := range []int{3, 2} {
+		if err := store.SetMeetingAnnouncementStatus(ctx, m.ID, version, EnvoyPublishPublished); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := readMeeting(t, store, m.ID).EnvoyPublishStatus; got != EnvoyPublishPublished {
+		t.Fatalf("the meeting's envoy_publish_status = %q, want %q", got, EnvoyPublishPublished)
+	}
+	if got := records(store.PendingAnnouncementsOfMeeting(ctx, m.ID)); len(got) != 0 {
+		t.Fatalf("pending announcements of %s once each is published = %+v, want none", m.ID, got)
+	}
+	if err := store.SetMeetingAnnouncementStatus(ctx, m.ID, 4, EnvoyPublishPublished); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("marking a version never made = %v, want sql.ErrNoRows", err)
+	}
+}
+
+// TestStoredNotesSetAnUnsettledItemsOwnerAndDate fails if a notes version
+// that gives an action item no owner or no date leaves the owner or date
+// that an earlier version or a live record gave it while the item is
+// neither settled nor filed: a deletion can remove the words that named
+// them. It also fails if the version changes a settled item's owner or
+// date.
+func TestStoredNotesSetAnUnsettledItemsOwnerAndDate(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	m := endedMeetingWith(t, store, "s1", "We met.")
+	open, err := store.RecordItem(ctx, m.ID, Item{Kind: ItemAction, Text: "Book the review room", Owner: "Ben", Due: "Friday"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	settled, err := store.RecordItem(ctx, m.ID, Item{Kind: ItemAction, Text: "Send the agenda", Owner: "Ada", Due: "Monday"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SettleItem(ctx, settled, "Ada", "Monday", meetingClock.Add(5*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	generation, err := store.StartMeetingNotes(ctx, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StoreMeetingNotes(ctx, m.ID, generation, "", &Notes{
+		ActionItems: []NotesActionItem{{ItemID: open, Text: "Book the review room"}, {ItemID: settled, Text: "Send the agenda"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := itemByID(t, store, m.ID, open); got.Owner != "" || got.Due != "" {
+		t.Errorf("unsettled item after a version with no owner or date = %+v, want both empty", got)
+	}
+	if got := itemByID(t, store, m.ID, settled); got.Owner != "Ada" || got.Due != "Monday" {
+		t.Errorf("settled item = %+v, want its owner Ada and date Monday kept", got)
+	}
+	actions := notesOf(t, store, m.ID).ActionItems
+	if len(actions) != 2 || actions[0].Owner != "" || actions[0].Due != "" || actions[1].Owner != "Ada" || actions[1].Due != "Monday" {
+		t.Errorf("the notes' action items = %+v, want the unsettled one with no owner or date and the settled one's kept", actions)
 	}
 }
 

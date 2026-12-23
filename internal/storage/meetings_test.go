@@ -209,6 +209,159 @@ func TestMeetingGenerationFollowsItsSessions(t *testing.T) {
 	}
 }
 
+// TestAnEmptiedVersionClearsAnOfficeMeetingsTitle fails if the version a
+// deletion makes by emptying an office meeting's notes keeps the title those
+// notes gave it, or if it clears the title of a meeting for a calendar
+// event, which the event gave it.
+func TestAnEmptiedVersionClearsAnOfficeMeetingsTitle(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	storeTitled := func(id, title string) {
+		t.Helper()
+		generation, err := store.StartMeetingNotes(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.StoreMeetingNotes(ctx, id, generation, title, &Notes{BottomLine: []string{"x"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	office := endedMeetingWith(t, store, "s1", "We met.")
+	storeTitled(office.ID, "Projector budget")
+	if got := readMeeting(t, store, office.ID).Title; got != "Projector budget" {
+		t.Fatalf("control: the office meeting's title = %q, want its notes' title", got)
+	}
+	if _, err := store.DB().Exec(`UPDATE sessions SET deletion_generation = deletion_generation + 1 WHERE id = 's1'`); err != nil {
+		t.Fatal(err)
+	}
+	if got := readMeeting(t, store, office.ID); got.NotesJSON != "" || got.Title != "" {
+		t.Errorf("office meeting after a deletion emptied its notes = title %q, notes %q; want both empty", got.Title, got.NotesJSON)
+	}
+
+	start := meetingClock.Add(3 * time.Hour)
+	event, err := store.OpenMeeting(ctx, start, "event-9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateSession("s2", start.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EndSession("s2", start.Add(5*time.Minute), "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CloseMeeting(ctx, event.ID, start.Add(10*time.Minute), MeetingEndCallLeft); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().Exec(`UPDATE meetings SET title = 'Quarterly review' WHERE id = ?`, event.ID); err != nil {
+		t.Fatal(err)
+	}
+	storeTitled(event.ID, "Projector budget")
+	if _, err := store.DB().Exec(`UPDATE sessions SET deletion_generation = deletion_generation + 1 WHERE id = 's2'`); err != nil {
+		t.Fatal(err)
+	}
+	if got := readMeeting(t, store, event.ID); got.NotesJSON != "" || got.Title != "Quarterly review" {
+		t.Errorf("event meeting after a deletion emptied its notes = title %q, notes %q; want the event's title kept and no notes", got.Title, got.NotesJSON)
+	}
+}
+
+// TestALaterRefinementMakesTheNotesStale fails if a refinement that
+// completes for a member session after the meeting's notes were made (at
+// the 2-hour fallback, or by a refinement retried later) does not empty
+// them as a new version owing new notes, or if notes made before a
+// refinement completed are stored.
+func TestALaterRefinementMakesTheNotesStale(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	m := openTestMeeting(t, store, meetingClock)
+	_, _ = segmentTestSession(t, store, "s1")
+	end := meetingClock.Add(time.Hour)
+	if err := store.CloseMeeting(ctx, m.ID, end, MeetingEndWrapup); err != nil {
+		t.Fatal(err)
+	}
+	generation, err := store.StartMeetingNotes(ctx, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StoreMeetingNotes(ctx, m.ID, generation, "", &Notes{BottomLine: []string{"x"}}); err != nil {
+		t.Fatal(err)
+	}
+	before := readMeeting(t, store, m.ID)
+	if owing, err := store.MeetingsOwingNotes(ctx, end.Add(3*time.Hour)); err != nil || slices.Contains(owing, m.ID) {
+		t.Fatalf("control: owing before the refinement = %v, %v; want the meeting's notes made", owing, err)
+	}
+
+	publishRefinedSegmentTestSession(t, store, "s1", "recording.mp3", "recording-sha")
+	after := readMeeting(t, store, m.ID)
+	if after.Generation <= before.Generation || after.NotesStatus != NotesPending {
+		t.Fatalf("after a later refinement the meeting is at generation %d (was %d) with notes %s; want a new generation owing notes", after.Generation, before.Generation, after.NotesStatus)
+	}
+	if after.NotesVersion != before.NotesVersion+1 || after.NotesJSON != "" || after.EnvoyPublishStatus != EnvoyPublishPending {
+		t.Fatalf("after a later refinement the notes are version %d (was %d) with %q, announcement %q; want them emptied as a new version owed to Envoy", after.NotesVersion, before.NotesVersion, after.NotesJSON, after.EnvoyPublishStatus)
+	}
+	if owing, err := store.MeetingsOwingNotes(ctx, end.Add(time.Minute)); err != nil || !slices.Contains(owing, m.ID) {
+		t.Fatalf("owing once every transcript is final = %v, %v; want %s", owing, err, m.ID)
+	}
+
+	generation, err = store.StartMeetingNotes(ctx, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publishRefinedSegmentTestSession(t, store, "s1", "recording.mp3", "recording-sha")
+	if _, err := store.StoreMeetingNotes(ctx, m.ID, generation, "", &Notes{BottomLine: []string{"y"}}); !errors.Is(err, ErrMeetingNotesStale) {
+		t.Fatalf("storing notes made while a refinement completed = %v, want ErrMeetingNotesStale", err)
+	}
+}
+
+// TestMergeSessionsRefusesSessionsOfTwoMeetings fails if a merge of
+// sessions of two meetings is made, which would take one meeting's speech
+// out of it; if its refusal is not ErrMergeAcrossMeetings, which a caller
+// can tell from other refusals, and ErrMergeSourceUnavailable, which the
+// merge route answers 409; if it changes either meeting; or if a merge of
+// sessions of one meeting is refused.
+func TestMergeSessionsRefusesSessionsOfTwoMeetings(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	recorded := func(id string, at time.Time) {
+		t.Helper()
+		if err := store.CreateSession(id, at); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.EndSession(id, at.Add(time.Minute), "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := openTestMeeting(t, store, meetingClock)
+	recorded("a", meetingClock.Add(time.Minute))
+	second := openTestMeetingAfterClose(t, store, first.ID)
+	recorded("b", meetingClock.Add(2*time.Hour+time.Minute))
+	recorded("c", meetingClock.Add(2*time.Hour+3*time.Minute))
+	if err := store.CloseMeeting(ctx, second.ID, meetingClock.Add(3*time.Hour), MeetingEndWrapup); err != nil {
+		t.Fatal(err)
+	}
+	before := []Meeting{readMeeting(t, store, first.ID), readMeeting(t, store, second.ID)}
+
+	err := store.MergeSessions("x", []string{"a", "b"}, meetingClock, meetingClock.Add(3*time.Hour))
+	assertMergeRefusedUnchanged(t, store, "x", []string{"a", "b"}, err, ErrMergeAcrossMeetings, first.ID, second.ID)
+	if !errors.Is(err, ErrMergeSourceUnavailable) {
+		t.Errorf("the refusal %v is not ErrMergeSourceUnavailable, which the merge route answers 409", err)
+	}
+	for _, was := range before {
+		if got := readMeeting(t, store, was.ID); !slices.Equal(got.SessionIDs, was.SessionIDs) || got.Generation != was.Generation {
+			t.Errorf("meeting %s after the refused merge = sessions %v at generation %d, want %v at %d", was.ID, got.SessionIDs, got.Generation, was.SessionIDs, was.Generation)
+		}
+	}
+
+	if err := store.MergeSessions("y", []string{"b", "c"}, meetingClock.Add(2*time.Hour), meetingClock.Add(3*time.Hour)); err != nil {
+		t.Fatalf("control: a merge within one meeting = %v", err)
+	}
+	if got := readMeeting(t, store, second.ID).SessionIDs; !slices.Equal(got, []string{"y"}) {
+		t.Errorf("the meeting's sessions after a merge within it = %v, want [y]", got)
+	}
+}
+
 // TestRecordItem fails if RecordItem does not find its row by id, then by
 // kind and text alike up to case, spacing and end punctuation, before it
 // adds one; stamps a row with a generation other than the meeting's; lets

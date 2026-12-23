@@ -380,15 +380,15 @@ func isDriveDeleteCall(name string) bool {
 }
 
 // replacementDeleteFunction is the one function with a Drive delete call:
-// Syncer.DeleteFile (replace.go), which only a segment deletion's
-// replacement calls (Orchestrator.deleteReplacedFiles) for each folder it
-// owes.
+// Syncer.DeleteFile (replace.go), which only the callers in
+// deleteFileCallers use.
 const replacementDeleteFunction = "DeleteFile"
 
 // No app code deletes or trashes a Drive file except Syncer.DeleteFile,
-// which the replacement calls to remove recorded old files and duplicate
-// app-created replacement uploads only after it stores the replacement to
-// retain.
+// which a segment deletion's replacement calls to remove recorded old files
+// and duplicate app-created replacement uploads only after it stores the
+// replacement to retain, and a meeting's notes sync calls to remove the
+// notes.md files older than the one it uploaded and verified.
 func TestNoCodeDeletesOrTrashesDriveFiles(t *testing.T) {
 	root := moduleRoot(t)
 	replacePath := filepath.Join(root, "internal", "gdrive", "replace.go")
@@ -447,24 +447,51 @@ func deleteFileUses(t *testing.T, root string, overlay map[string][]byte) []dele
 	return uses
 }
 
+// deleteFileCallers are the functions that may use DeleteFile, each in its
+// one file of internal/gdrive. Each deletes only after the copy it keeps is
+// on Drive and verified:
+//   - deleteReplacedFiles (replace.go): a segment deletion's replacement,
+//     which deletes the old files its rows record and duplicate uploads.
+//   - deleteOldMeetingNotes (meetings.go): it deletes only the notes.md
+//     files of a meeting's folder older than a new notes.md already uploaded
+//     and verified. An update in place would keep the earlier notes in
+//     Drive's revisions, and a deletion's words with them; deleting the
+//     file is the only way to remove them.
+var deleteFileCallers = map[string]string{
+	"deleteReplacedFiles":   "replace.go",
+	"deleteOldMeetingNotes": "meetings.go",
+}
+
+// refusedDeleteFileUses returns those of uses that are not in a function of
+// deleteFileCallers, in its file.
+func refusedDeleteFileUses(root string, uses []deleteFileUse) []deleteFileUse {
+	var refused []deleteFileUse
+	for _, use := range uses {
+		if file, allowed := deleteFileCallers[use.function]; !allowed || use.path != filepath.Join(root, "internal", "gdrive", file) {
+			refused = append(refused, use)
+		}
+	}
+	return refused
+}
+
 // Syncer.DeleteFile is the app's one Drive delete
-// (TestNoCodeDeletesOrTrashesDriveFiles). Only the replacement, after it has
-// stored the replacement it keeps, calls it: deleteReplacedFiles. Any other
-// caller fails here, through *Syncer, driveClient or any other interface.
+// (TestNoCodeDeletesOrTrashesDriveFiles). Only deleteFileCallers use it, each
+// in its own file. Any other caller fails here, through *Syncer, driveClient
+// or any other interface.
 func TestOnlyTheReplacementCallsDeleteFile(t *testing.T) {
-	uses := deleteFileUses(t, moduleRoot(t), nil)
+	root := moduleRoot(t)
+	uses := deleteFileUses(t, root, nil)
 	if len(uses) == 0 {
 		t.Fatal("found no use of DeleteFile: the check sees none of the code")
 	}
-	for _, use := range uses {
-		if use.function != "deleteReplacedFiles" {
-			t.Errorf("%s uses DeleteFile; only deleteReplacedFiles may", use)
-		}
+	for _, use := range refusedDeleteFileUses(root, uses) {
+		t.Errorf("%s uses DeleteFile; only %v may, each in its own file", use, deleteFileCallers)
 	}
 }
 
-// The check above finds a second caller, called directly or as a method
-// value through an interface.
+// The check above finds and refuses another caller, called directly or as a
+// method value through an interface, and one named as an allowed caller in
+// a file not its own, while it lets the allowed callers be.
 func TestTheDeleteFileCallerCheckFindsASecondCaller(t *testing.T) {
 	root := moduleRoot(t)
 	probe := filepath.Join(root, "internal", "gdrive", "zz_delete_file_probe.go")
@@ -479,19 +506,31 @@ func probeCleanUpFolder(ctx context.Context, s *Syncer, d driveClient, id string
 	deleteFile := d.DeleteFile
 	return deleteFile(ctx, id)
 }
+
+func deleteOldMeetingNotes(ctx context.Context, d driveClient, id string) error {
+	return d.DeleteFile(ctx, id)
+}
 `)}
-	found := 0
-	for _, use := range deleteFileUses(t, root, overlay) {
+	uses := deleteFileUses(t, root, overlay)
+	found := map[string]int{}
+	for _, use := range uses {
+		if use.path == probe {
+			found[use.function]++
+		}
+	}
+	if found["probeCleanUpFolder"] != 2 || found["deleteOldMeetingNotes"] != 1 || len(found) != 2 {
+		t.Fatalf("the check found the probe's uses of DeleteFile in %v, want 2 in probeCleanUpFolder and 1 in deleteOldMeetingNotes", found)
+	}
+	refused := 0
+	for _, use := range refusedDeleteFileUses(root, uses) {
 		if use.path != probe {
+			t.Errorf("the gate refuses %s, an allowed caller", use)
 			continue
 		}
-		if use.function != "probeCleanUpFolder" {
-			t.Errorf("probe use %s is placed in the wrong function", use)
-		}
-		found++
+		refused++
 	}
-	if found != 2 {
-		t.Fatalf("the check found %d of the probe's 2 uses of DeleteFile", found)
+	if refused != 3 {
+		t.Errorf("the gate refuses %d of the probe's 3 uses of DeleteFile", refused)
 	}
 }
 

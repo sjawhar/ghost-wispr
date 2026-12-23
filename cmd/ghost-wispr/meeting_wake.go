@@ -22,8 +22,7 @@ type meetingWakeStore interface {
 // The open runs on background, so the voice, which may notify under its own
 // lock, never waits for the store. A wake in a test session, or in a test
 // span before its session starts (testSpan), opens nothing, since a test
-// session's words never leave the unit and it joins no meeting. The replay
-// rig wraps its notify the same way.
+// session's words never leave the unit and it joins no meeting.
 func openMeetingOnWake(notify func(kind, sessionID string), background backgroundWork, store meetingWakeStore, testSpan func() bool, now func() time.Time, logger *slog.Logger) func(kind, sessionID string) {
 	return func(kind, sessionID string) {
 		if kind == voice.EventWakeHeard {

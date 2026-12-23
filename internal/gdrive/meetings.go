@@ -29,10 +29,11 @@ const meetingNotesFile = "notes.md"
 // meeting's own beside its sessions' folders, and records the version
 // synced, or failed, which the next call tries again. A meeting's sessions
 // can change (a merge, a delete) and can sync later than its notes, so the
-// notes go to no session's folder. Each new version replaces notes.md in
-// place, an emptied one too, so Drive keeps none of the words a deletion
-// took out; a version replaced while it uploaded is recorded as nothing,
-// and the next call uploads the newer one.
+// notes go to no session's folder. Each new version, an emptied one too, is
+// a new notes.md that replaces the earlier one (replaceMeetingNotes), so
+// neither the file nor its revisions keep the words a deletion took out; a
+// version replaced while it uploaded is recorded as nothing, and the next
+// call uploads the newer one.
 func (o *Orchestrator) SyncMeetings(ctx context.Context) error {
 	o.meetings.Lock()
 	defer o.meetings.Unlock()
@@ -76,19 +77,81 @@ func (o *Orchestrator) syncMeeting(ctx context.Context, m *storage.Meeting) erro
 // uploadMeeting puts file in m's Drive folder, named folderName, and returns
 // the folder's id. The folder is made at the first upload and recorded
 // before anything goes into it, so a retry after a failure uploads into it
-// rather than making a second one; later uploads update the file in place
-// (planUpload) and rename the folder in place when the title changed.
+// rather than making a second one; later uploads replace notes.md
+// (replaceMeetingNotes) and rename the folder in place when the title
+// changed.
 func (o *Orchestrator) uploadMeeting(ctx context.Context, m *storage.Meeting, file *SyncFile, folderName string) (string, error) {
-	files := []SyncFile{*file}
 	if m.GDriveFolderID == "" {
-		return o.uploader.UploadWithFolderRecorded(ctx, folderName, files, func(folderID string) error {
+		return o.uploader.UploadWithFolderRecorded(ctx, folderName, []SyncFile{*file}, func(folderID string) error {
 			return o.store.RecordMeetingFolder(ctx, m.ID, folderID)
 		})
 	}
-	if err := o.uploader.UploadInto(ctx, m.GDriveFolderID, files); err != nil {
+	if err := o.uploader.Serialize(func() error { return o.replaceMeetingNotes(ctx, m.GDriveFolderID, file) }); err != nil {
 		return m.GDriveFolderID, err
 	}
 	return m.GDriveFolderID, o.uploader.RenameFolder(ctx, m.GDriveFolderID, folderName)
+}
+
+// replaceMeetingNotes makes file the one notes.md in Drive folder folderID.
+// It keeps the newest notes.md that already holds file's content (an upload
+// of an earlier attempt) or uploads file, verifies what it keeps, and only
+// then deletes the other copies (deleteOldMeetingNotes). Every version is a
+// new file, never an update in place: Drive keeps an updated file's earlier
+// content in its revisions, which only deleting the file removes, and
+// nothing records which generation the copy on Drive was made at, so a sync
+// cannot tell whether a deletion came since. A failure before the deletes
+// leaves the earlier notes.md, and the next attempt finds the upload and
+// finishes them.
+func (o *Orchestrator) replaceMeetingNotes(ctx context.Context, folderID string, file *SyncFile) error {
+	if err := o.uploader.CheckFolder(ctx, folderID); err != nil {
+		return err
+	}
+	file.SHA256 = contentHash(file)
+	listed, err := o.uploader.ListFolderFiles(ctx, folderID)
+	if err != nil {
+		return err
+	}
+	var uploaded []driveFile
+	for _, f := range listed {
+		if f.Name == meetingNotesFile && f.AppProperties[contentHashProperty] == file.SHA256 {
+			uploaded = append(uploaded, toDriveFile(f))
+		}
+	}
+	keep := ""
+	if len(uploaded) != 0 {
+		keep = newestFile(uploaded).ID
+	} else if keep, err = o.uploader.UploadFile(ctx, folderID, file); err != nil {
+		return err
+	}
+	if err := o.uploader.VerifyFile(ctx, keep, file); err != nil {
+		return fmt.Errorf("verify %s %s: %w", meetingNotesFile, keep, err)
+	}
+	if err := o.deleteOldMeetingNotes(ctx, folderID, keep); err != nil {
+		return err
+	}
+	// The folder may have gone to the trash during the replacement.
+	return o.uploader.CheckFolder(ctx, folderID)
+}
+
+// deleteOldMeetingNotes deletes every notes.md in Drive folder folderID but
+// keep, the copy replaceMeetingNotes verified, with DeleteFile: a delete
+// takes a file's revisions with it, where the trash would keep them. The
+// folder is listed after the upload, so a second copy Drive made of it (a
+// retried request whose first answer was lost) goes too.
+func (o *Orchestrator) deleteOldMeetingNotes(ctx context.Context, folderID, keep string) error {
+	listed, err := o.uploader.ListFolderFiles(ctx, folderID)
+	if err != nil {
+		return err
+	}
+	for _, f := range listed {
+		if f.Name != meetingNotesFile || f.Id == keep {
+			continue
+		}
+		if err := o.uploader.DeleteFile(ctx, f.Id); err != nil {
+			return fmt.Errorf("delete the earlier %s %s: %w", meetingNotesFile, f.Id, err)
+		}
+	}
+	return nil
 }
 
 func (o *Orchestrator) markMeetingSynced(ctx context.Context, m *storage.Meeting, folderID string) error {

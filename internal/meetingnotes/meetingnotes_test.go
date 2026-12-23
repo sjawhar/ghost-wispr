@@ -13,6 +13,8 @@ var transcript = []string{
 	"[0:10:00] Speaker 1: Aditya, you take the load test report, plan by tomorrow?",
 }
 
+const goodTitle = "Billing rollout planning"
+
 func goodNotes() *storage.Notes {
 	return &storage.Notes{
 		Attendees:     []storage.NotesAttendee{{Name: "Aditya", HowNamed: storage.NamedMentioned}},
@@ -25,10 +27,10 @@ func goodNotes() *storage.Notes {
 	}
 }
 
-// TestCheckTakesNotesInTheirShape fails if Check refuses notes in R8's
-// shape that quote nobody.
+// TestCheckTakesNotesInTheirShape fails if Check refuses a title and notes
+// in R8's shape that quote nobody.
 func TestCheckTakesNotesInTheirShape(t *testing.T) {
-	if err := Check(goodNotes(), transcript); err != nil {
+	if err := Check(goodTitle, goodNotes(), transcript); err != nil {
 		t.Fatalf("Check of good notes: %v", err)
 	}
 }
@@ -61,13 +63,38 @@ func TestCheckRefusesNotesOutOfShape(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			n := goodNotes()
 			change(n)
-			err := Check(n, transcript)
+			err := Check(goodTitle, n, transcript)
 			if err == nil {
 				t.Fatalf("Check took notes with %s", name)
 			}
 			for _, word := range []string{"Friday", "loop", "holds", "Aditya"} {
 				if strings.Contains(err.Error(), word) {
 					t.Fatalf("Check's error repeats the notes' word %q: %v", word, err)
+				}
+			}
+		})
+	}
+}
+
+// TestCheckRefusesATitleThatQuotes fails if Check takes a title that
+// quotes someone (a quotation mark, or a run of the transcript's words),
+// or if its error does not name the title or repeats the title's words.
+func TestCheckRefusesATitleThatQuotes(t *testing.T) {
+	for name, title := range map[string]string{
+		"a quotation mark": `Sami said "we ship it on Friday"`,
+		"a transcript run": "We should try the canary rollout plan on billing and see",
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := Check(title, goodNotes(), transcript)
+			if err == nil {
+				t.Fatalf("Check took a title with %s", name)
+			}
+			if !strings.Contains(err.Error(), "the title") {
+				t.Errorf("Check's error does not name the title: %v", err)
+			}
+			for _, word := range []string{"Friday", "ship", "canary", "billing"} {
+				if strings.Contains(err.Error(), word) {
+					t.Fatalf("Check's error repeats the title's word %q: %v", word, err)
 				}
 			}
 		})

@@ -3,7 +3,9 @@
 # a recorded meeting into the Pi's loopback microphone (or take a meeting already recorded), merge
 # its two sessions, choose "Delete text" on one known sentence, and check each notes version on
 # Ghost Wispr's API, in the meeting's Drive file and among the notifications Envoy delivered: the
-# checks c-notes, in its office form (no calendar event), and c-items.
+# checks c-notes, in its office form (no calendar event), and c-items. With --run, c-items' control
+# runs first, on the pull request's citemscontrol build (deploy/pi/branch-run.sh --build
+# citemscontrol), and every other check on its ordinary build.
 set -uo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -20,6 +22,18 @@ recording=
 log_file=
 issue_key=SANDBOX-1
 phrase='purple elephant seventeen'
+run_id=
+# The script that starts a pull request's build on the Pi; GHOST_WISPR_BRANCH_RUN names another, as
+# the tests do.
+branch_run=${GHOST_WISPR_BRANCH_RUN:-$script_dir/branch-run.sh}
+# The settings of the build the driver starts: the loopback as its microphone, and the voice on as
+# GPT-Live. "Wispr, this meeting is about KEY" is a function of the exchange loop's voices (gptlive,
+# dgagent); voice A (tts), which the release config runs, has none.
+readonly build_settings=(--env GHOST_WISPR_MIC_DEVICE=Loopback --env GHOST_WISPR_VOICE_ENABLED=true
+  --env GHOST_WISPR_VOICE_ENGINE=gptlive)
+# The line the citemscontrol build logs for each meeting notes version it does not announce.
+readonly control_drop_message='citemscontrol: meeting notes announcement not sent'
+readonly control_check='control: on the citemscontrol build, the count falls short by one'
 readonly deploy_dir=/opt/ghost-wispr
 readonly drive_api=https://www.googleapis.com/drive/v3
 readonly drive_scope=https://www.googleapis.com/auth/drive.readonly
@@ -45,6 +59,9 @@ readonly sync_attempts=60
 # The publisher retries a failed publish for about two and a half minutes, and its sweep sends
 # again what no publish delivered.
 readonly notification_attempts=40
+# A build that branch-run.sh started answers on its API within this many reads, play_poll_seconds
+# apart.
+readonly api_attempts=60
 # Live transcription may join words with up to three marks, and a slug joins them with hyphens.
 readonly separator='[^[:alnum:]]{1,3}'
 # The payload fields of a meeting's summary_ready, none of which holds words.
@@ -52,29 +69,41 @@ readonly payload_keys='event_type payload_type session_id started_at ended_at du
 
 usage() {
   cat <<EOF
-Usage: deploy/pi/accept-meeting.sh [--host HOST] [--log FILE] [--issue KEY] [--phrase TEXT] RECORDING
+Usage: deploy/pi/accept-meeting.sh [--host HOST] [--log FILE] [--issue KEY] [--phrase TEXT] --run RUN_ID RECORDING
+       deploy/pi/accept-meeting.sh [--host HOST] [--log FILE] [--issue KEY] [--phrase TEXT] RECORDING
        deploy/pi/accept-meeting.sh [--host HOST] [--log FILE] [--issue KEY] [--phrase TEXT] --meeting ID
        deploy/pi/accept-meeting.sh --self-test
 
-Run from a tailnet member with curl, jq, nats and ssh to ghost-wispr@HOST, outside meetings, once a
-build with meetings runs on the Pi with the loopback microphone and the voice on:
+Run from a tailnet member with curl, jq, nats and ssh to ghost-wispr@HOST, outside meetings, with
+the loopback loaded on the Pi (sudo modprobe snd-aloop). With --run RUN_ID, a Release workflow run
+of the pull request, the driver starts that run's builds itself, with gh signed in as branch-run.sh
+needs: first its citemscontrol build, for c-items' control, and then its ordinary build, each as
 
-  deploy/pi/branch-run.sh RUN_ID --env GHOST_WISPR_MIC_DEVICE=Loopback --env GHOST_WISPR_VOICE_ENABLED=true
+  deploy/pi/branch-run.sh RUN_ID [--build citemscontrol] ${build_settings[*]}
 
-and the loopback is loaded (sudo modprobe snd-aloop). RECORDING is a WAV file on the Pi: an office
-meeting that says "Wispr" in its first half, which opens the meeting; "Wispr, this meeting is about
-KEY", which names its issue; and, after that, once and as a decision the notes write, one sentence
-with the --phrase, whose words it says nowhere else ("The project name is purple elephant
-seventeen."). The driver plays it into the loopback ($injection_device),
-ends the session that records once the meeting holds it and starts another, so the meeting holds
-two sessions, and ends the second when the recording ends. The meeting closes 10 minutes later.
+stopping the first before it starts the second. Without --run, a build with meetings must already
+run on the Pi with the loopback microphone and the voice on as GPT-Live, as that command starts it,
+and c-items' control is UNKNOWN. The voice must be a loop voice (voice.engine gptlive or dgagent):
+voice A (tts), which the release config runs, cannot record "Wispr, this meeting is about KEY", and
+the driver stops at its setup when GET /api/config names it.
+
+RECORDING is a WAV file on the Pi: an office meeting that says "Wispr" in its first half, which
+opens the meeting; "Wispr, this meeting is about KEY", which names its issue; and, after that, once
+and as a decision the notes write, one sentence with the --phrase, whose words it says nowhere else
+("The project name is purple elephant seventeen."). The driver plays it into the loopback
+($injection_device), ends the session that records once the meeting holds it and starts another,
+so the meeting holds two sessions, and ends the second when the recording ends. The meeting closes
+10 minutes later.
 
 c-notes: the first notes version, in the notes' shape, with times in the meeting and no quote,
 naming KEY, on the API and in the meeting's Drive file within 15 minutes of the last refinement of
 its sessions, which the Pi's journal times. Its control: copies of the notes with a quoted sentence
 of the transcript planted, with and without quotation marks, must fail the shape check. Then the
 merge of the meeting's sessions (POST /api/sessions/merge) and the version after it: the same
-checks, timed from the merged session's refinement, and its notes must replace the old ones.
+checks, timed from the merged session's refinement, and its notes must replace the old ones. A
+version that never comes is judged from the reads: FAILED when the meeting answered with no notes
+more than 15 minutes after the last refinement completed; UNKNOWN when no read of the meeting
+answered, or no refinement's completion was read.
 
 c-items: "Delete text" on the segment that holds the phrase, and the version after it, whose notes,
 items and Drive file must hold no word of the phrase. Then the summary_ready notifications that
@@ -83,10 +112,15 @@ this machine (the Pi publishes them with its own Envoy credential, which stays i
 Drive reads use the Pi's own Google credential, on the Pi): exactly one for
 each version the API lists (1 to its notes_version), the deletion's included, each with the
 session's id, the meeting's id and route, no calendar event, KEY among its issues, and no words of
-the meeting; each route answers with the meeting, and the newest without the phrase. Its control
-runs the same count on the delivered list without the notification of the version the deletion
-emptied, which must fail: it tests the checker; no build that drops that publish is run.
+the meeting; each route answers with the meeting, and the newest without the phrase. Its control,
+run first with --run: the recording played into the citemscontrol build, which announces no notes
+version whose notes are empty, and "Delete text" on the phrase's segment, with no merge, so the
+deletion's version is the one empty version; the same count of the same subscriber's notifications
+must fall short by that version alone, and the build's journal must name it as not sent.
 
+--run RUN_ID   the Release workflow run of the pull request whose builds the driver starts on the
+               Pi (PI_HOST of the deployment settings) with branch-run.sh. Needs a RECORDING, which
+               it plays once into each build.
 --meeting ID   use meeting ID, already recorded, whose sessions have ended, and that holds two or
                more, instead of playing a recording. A version made before the run's subscriber
                started is not seen, so c-items is UNKNOWN for each: give a meeting with no notes yet.
@@ -671,24 +705,70 @@ check_notification_count() {
   return 0
 }
 
-# check_count_control NOTIFICATIONS LAST BASELINE DELETION_VERSION: the count check's control. On
-# the delivered list without DELETION_VERSION's notification, as a build that drops that version's
-# publish would deliver it, the count check must fail.
-check_count_control() {
-  local without status
-  if [[ ! "$4" =~ ^[1-9][0-9]*$ ]]; then
-    reason='no version of the deletion is known, so none can be removed'
+# dropped_versions JOURNAL ID: the versions of meeting ID that the citemscontrol build's JOURNAL
+# lines say it did not announce, one a line, in order.
+dropped_versions() {
+  jq -Rr --arg id "$2" --arg message "$control_drop_message" 'fromjson? | select(type == "object"
+    and .message == $message and .meeting_id == $id) | .version | tostring' <<<"$1" 2>/dev/null | sort -n -u
+}
+
+# check_control_shortfall NOTIFICATIONS LAST DELETION JOURNAL ID: c-items' control, on the
+# citemscontrol build, which announces no version whose notes are empty. The count check of
+# NOTIFICATIONS (the subscriber's notifications of meeting ID, a JSON array) for versions 1 to LAST
+# must fail by DELETION alone, the version "Delete text" emptied, with no notification of it; and
+# the build's JOURNAL (empty when it could not be read) must name DELETION, and no other version of
+# ID, as not sent. A count that does not fall short shows nothing, so it is UNKNOWN; so is one short
+# of more versions when the journal names each as not sent, as a refinement that empties the notes
+# makes one. A count short of a version the build sent, or with a version twice, is a loss the build
+# did not plant, so it fails.
+check_control_shortfall() {
+  local list=$1 last=$2 deletion=$3 journal=$4 id=$5 status count_reason irregular dropped entry missing='' others=''
+  if [[ ! "$deletion" =~ ^[1-9][0-9]*$ || ! "$last" =~ ^[1-9][0-9]*$ ]] || (( last < deletion )); then
+    reason="no version of the deletion is known (deletion ${deletion:-none}, last version ${last:-none})"
     return 2
   fi
-  without=$(jq -c --arg v "$4" 'map(select((.payload.version // "" | tostring) != $v))' <<<"$1" 2>/dev/null)
-  check_notification_count "$without" "$2" "$3"
+  check_notification_count "$list" "$last" 0
   status=$?
-  if (( status == 1 )); then
-    reason="with the notification of version $4, the version the deletion emptied, removed, the count check fails: $reason. This control tests the checker; no build that drops that publish was run"
-    return 0
+  count_reason=$reason
+  if (( status == 0 )); then
+    reason="the count did not fall short on the citemscontrol build ($count_reason), so it may not see a version whose announcement was dropped"
+    return 2
   fi
-  reason="with the notification of version $4 removed, the count check did not fail ($reason), so it may not see a missing notification"
-  return 2
+  if (( status != 1 )); then
+    reason="the count could not be read on the citemscontrol build: $count_reason"
+    return 2
+  fi
+  irregular=$(jq -r --argjson last "$last" '[.[] | .payload.version // "" | tostring] as $seen
+    | [range(1; $last + 1) | tostring as $v | ([$seen[] | select(. == $v)] | length) as $n | select($n != 1) | "\($v):\($n)"]
+      + [$seen[] | select((test("^[1-9][0-9]*$") and (tonumber <= $last)) | not) | "\(.):extra"]
+    | unique | join(" ")' <<<"$list" 2>/dev/null)
+  dropped=$(dropped_versions "$journal" "$id" | paste -sd ' ')
+  if [[ "$irregular" != "$deletion:0" ]]; then
+    for entry in $irregular; do
+      if [[ "$entry" == *:0 ]]; then
+        missing+="${entry%:0}"$'\n'
+      else
+        others+="$entry "
+      fi
+    done
+    missing=$(sort -n <<<"$missing" | sed '/^$/d' | paste -sd ' ')
+    if [[ -z "$others" && " $missing " == *" $deletion "* && "$missing" == "$dropped" ]]; then
+      reason="on the citemscontrol build the count falls short by versions $missing, and the build's journal names each as not sent: an empty version besides the deletion's, so the control does not show the deletion's alone ($count_reason)"
+      return 2
+    fi
+    reason="on the citemscontrol build the count fails otherwise than by the deletion's version $deletion alone, which is a loss the build did not plant: $count_reason; the build's journal names ${dropped:-no version} of meeting $id as not sent"
+    return 1
+  fi
+  if blank "$journal"; then
+    reason="the count falls short by the deletion's version $deletion ($count_reason), but the citemscontrol build's journal could not be read, so whether the build dropped it is not known"
+    return 2
+  fi
+  if [[ "$dropped" != "$deletion" ]]; then
+    reason="the count falls short by the deletion's version $deletion ($count_reason), but the citemscontrol build's journal names ${dropped:-no version} of meeting $id as not sent, so the missing notification is not the one it dropped"
+    return 2
+  fi
+  reason="on the citemscontrol build the count falls short by one, as it must: $count_reason; the build's journal names version $deletion of meeting $id as not sent"
+  return 0
 }
 
 # check_notification_fields NOTIFICATION ID SESSIONS KEY: one notification of meeting ID names a
@@ -1060,10 +1140,12 @@ meeting_span() {
 # wait_version AFTER: poll the meeting until it has ended and holds notes made at a generation past
 # AFTER (-1 for any), reading each session's refinement as the notes wait for it. Sets
 # version_detail; version_seen_at, the read that first showed the notes; version_unseen_at, the
-# last read before it; and version_problem when it returns non-zero.
+# last read before it that answered with the meeting; version_answer, that read's meeting; and
+# version_problem when it returns non-zero. A read that did not answer says nothing of the notes,
+# so it times nothing.
 wait_version() {
   local after=$1 attempt detail now id state
-  version_detail='' version_seen_at='' version_unseen_at='' version_problem=''
+  version_detail='' version_seen_at='' version_unseen_at='' version_answer='' version_problem=''
   for (( attempt = 1; attempt <= version_attempts; attempt++ )); do
     now=$(date +%s)
     detail=$(meeting_detail) || detail=
@@ -1084,10 +1166,16 @@ wait_version() {
       version_seen_at=$now
       return 0
     fi
-    version_unseen_at=$now
+    if [[ "$(field "$detail" id)" == "$meeting_id" ]]; then
+      version_answer=$detail
+      version_unseen_at=$now
+    fi
     sleep "$poll_seconds"
   done
-  version_problem="no notes at a generation past $after in $((version_attempts * poll_seconds / 60)) minutes: $(field "$detail" notes_status) at version $(field "$detail" notes_version)"
+  version_problem="no notes at a generation past $after in $((version_attempts * poll_seconds / 60)) minutes"
+  if [[ -n "$version_answer" ]]; then
+    version_problem+=": $(field "$version_answer" notes_status) at version $(field "$version_answer" notes_version) at the last read that answered"
+  fi
   return 2
 }
 
@@ -1176,6 +1264,35 @@ evaluate_version() {
     "${synced_unseen_at:-$version_unseen_at}" "$synced_seen_at"
 }
 
+# missed_round LABEL: c-notes' checks when wait_version found no version: the 15-minute bound,
+# judged from the last read that answered with the meeting and no notes (version_answer, at
+# version_unseen_at) and the last refinement's completion of the sessions it held, from the journal
+# or the reads. With no read that answered, the bound cannot be judged.
+missed_round() {
+  local label=$1 dir sessions=()
+  printf 'c-notes RAN: %s: %s.\n' "$label" "$version_problem"
+  check 'reads of the meeting' check_meeting_answered "$version_answer"
+  [[ -n "$version_answer" ]] || return 0
+  mapfile -t sessions < <(jq -r '.session_ids[]? // empty' <<<"$version_answer")
+  dir=$(mktemp -d "$scratch_dir/missed.XXXXXX")
+  gather "$dir" "$(printf 'journal\tjournal\t%s\n' "$journal_since")"
+  last_refinement "$(result "$dir" journal.lines)" "${sessions[@]}"
+  check 'evidence from the Pi' check_remote_returned "$(result "$dir" remote.ok)"
+  check 'meeting ended' check_meeting_ended "$version_answer"
+  check 'on the API within 15 minutes' check_within_bound "$refined_at" "$refined_source" "$version_unseen_at" ''
+}
+
+# check_meeting_answered DETAIL: a read of the meeting answered with it; DETAIL is the last such
+# read, at version_unseen_at.
+check_meeting_answered() {
+  if blank "$1"; then
+    reason="no read of meeting $meeting_id answered, so whether a version came cannot be seen"
+    return 2
+  fi
+  reason="the last read that answered, at $(date -u -d "@$version_unseen_at" +%FT%TZ), held notes version $(field "$1" notes_version), $(field "$1" notes_status)"
+  return 0
+}
+
 check_remote_returned() {
   if [[ "$1" != 'done' ]]; then
     reason='the Pi did not return its evidence (ssh or tar failed)'
@@ -1230,7 +1347,7 @@ open_meeting_in() {
 }
 
 # precheck: the unit records nothing, holds no open meeting, syncs to Drive, and the loopback and
-# the recording are on the Pi; then the subscriber starts.
+# the recording are on the Pi.
 precheck() {
   local current dir list open
   current=$(api_get /api/status) || {
@@ -1245,9 +1362,17 @@ precheck() {
     setup_problem='capture is paused: resume it, then run again'
     return 2
   fi
-  if ! jq -e '.gdrive.sync_enabled == true and (.gdrive.folder_id | type == "string" and length > 0)' \
-    >/dev/null 2>&1 <<<"$(api_get /api/config)"; then
+  local config
+  config=$(api_get /api/config) || {
+    setup_problem="/api/config did not answer at $unit_url"
+    return 2
+  }
+  if ! jq -e '.gdrive.sync_enabled == true and (.gdrive.folder_id | type == "string" and length > 0)' >/dev/null 2>&1 <<<"$config"; then
     setup_problem='Drive sync is off or has no folder, so the Drive checks cannot run'
+    return 2
+  fi
+  if ! jq -e '.voice.enabled == true and (.voice.engine == "gptlive" or .voice.engine == "dgagent")' >/dev/null 2>&1 <<<"$config"; then
+    setup_problem='the voice is off or runs voice A (engine tts), which cannot record "Wispr, this meeting is about KEY": start the build with --env GHOST_WISPR_VOICE_ENABLED=true --env GHOST_WISPR_VOICE_ENGINE=gptlive'
     return 2
   fi
   list=$(api_get "/api/meetings?date=$(date -u +%F)") || {
@@ -1271,7 +1396,144 @@ precheck() {
       return 2
     fi
   fi
-  start_subscriber
+}
+
+# wait_api: the unit answers GET /api/status within api_attempts reads.
+wait_api() {
+  local attempt
+  for (( attempt = 1; attempt <= api_attempts; attempt++ )); do
+    api_get /api/status >/dev/null && return 0
+    sleep "$play_poll_seconds"
+  done
+  return 1
+}
+
+# start_build [NAME]: start run_id's build NAME, or the pull request's build, in the release's place
+# with branch-run.sh and build_settings, then wait until it answers. Sets setup_problem when it
+# returns non-zero.
+start_build() {
+  local args=("$run_id") out status
+  [[ -z "${1:-}" ]] || args+=(--build "$1")
+  out=$(bash "$branch_run" "${args[@]}" "${build_settings[@]}" 2>&1 </dev/null)
+  status=$?
+  if (( status != 0 )); then
+    setup_problem="branch-run.sh ${args[*]} did not start the build: $(one_line "$out")"
+    return 2
+  fi
+  sed 's/^/Setup RAN: /' <<<"$out"
+  if ! wait_api; then
+    setup_problem="the build branch-run.sh ${args[*]} started did not answer /api/status at $unit_url in $((api_attempts * play_poll_seconds)) s"
+    return 2
+  fi
+}
+
+# stop_build: end the build branch-run.sh started, unless a session records on it; the unit's stop
+# starts the release again, which must answer before the next build replaces it. Sets setup_problem
+# when it returns non-zero.
+stop_build() {
+  local current active
+  current=$(api_get /api/status) || {
+    setup_problem="/api/status did not answer at $unit_url, so whether a session records on the citemscontrol build is not known; the driver stopped nothing"
+    return 2
+  }
+  active=$(field "$current" active_session_id)
+  if [[ -n "$active" ]]; then
+    setup_problem="session $active records on the citemscontrol build, so the driver stopped nothing: end the session and the build, then run again"
+    return 2
+  fi
+  # shellcheck disable=SC2016 # The Pi's shell expands it.
+  if ! remote_run 'XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)} systemctl --user stop ghost-wispr-branch.service' \
+    </dev/null >"$scratch_dir/stop-build.out" 2>&1; then
+    setup_problem="the stop of ghost-wispr-branch.service failed: $(one_line "$(<"$scratch_dir/stop-build.out")")"
+    return 2
+  fi
+  if ! wait_api; then
+    setup_problem="the release did not answer /api/status at $unit_url in $((api_attempts * play_poll_seconds)) s after the citemscontrol build stopped"
+    return 2
+  fi
+}
+
+# control_round: c-items' control on the citemscontrol build that runs: the recording played into
+# it, "Delete text" on the phrase's segment with no merge, so the deletion's version is the one
+# version with empty notes, and the count of the subscriber's notifications of that meeting
+# (check_control_shortfall). Returns its result, with reason.
+control_round() {
+  local ids=() id session segment revision matches='' count=0 code deletion last list dir journal=''
+  if ! precheck; then
+    reason=$setup_problem
+    return 2
+  fi
+  if ! record_meeting; then
+    reason=$setup_problem
+    return 2
+  fi
+  printf 'c-items RAN: control: wait for the first notes version of meeting %s.\n' "$meeting_id"
+  if ! wait_version -1; then
+    reason="the control's meeting $meeting_id reached no notes: $version_problem"
+    return 2
+  fi
+  mapfile -t ids < <(jq -r '.session_ids[]? // empty' <<<"$version_detail")
+  for id in "${ids[@]}"; do
+    session=$(session_detail "$id") || continue
+    while IFS= read -r segment; do
+      matches+="$id $segment $(segment_revision "$session" "$segment")"$'\n'
+      count=$((count + 1))
+    done < <(segment_ids_matching "$session" "$phrase_pattern")
+  done
+  if (( count != 1 )); then
+    reason="\"$phrase\" is in $count refined segments of the sessions of meeting $meeting_id (${ids[*]}), not one"
+    return 2
+  fi
+  read -r id segment revision <<<"$matches"
+  deletion=$(( $(field "$version_detail" notes_version) + 1 ))
+  printf 'c-items RAN: control: choose "Delete text" on segment %s revision %s of session %s: DELETE /api/sessions/%s/segments/%s?mode=text&revision=%s\n' \
+    "$segment" "$revision" "$id" "$id" "$segment" "$revision"
+  code=$(api_send DELETE "/api/sessions/$id/segments/$segment?mode=text&revision=$revision" "$scratch_dir/control-delete.json")
+  if [[ "$code" != 204 ]]; then
+    reason="\"Delete text\" on the citemscontrol build answered ${code:-nothing}: $(one_line "$(result "$scratch_dir" control-delete.json)")"
+    return 2
+  fi
+  if ! wait_version "$(field "$version_detail" generation)"; then
+    reason="no notes version of meeting $meeting_id came after the deletion: $version_problem"
+    return 2
+  fi
+  last=$(field "$version_detail" notes_version)
+  printf 'c-items RAN: control: Ghost Wispr lists notes versions 1 to %s of meeting %s, version %s the deletion'"'"'s; read the summary_ready notifications Envoy delivered for it.\n' \
+    "$last" "$meeting_id" "$deletion"
+  list=$(wait_notifications "$last" 0)
+  dir=$(mktemp -d "$scratch_dir/control.XXXXXX")
+  gather "$dir" "$(printf 'journal\tjournal\t%s\n' "$journal_since")"
+  if [[ "$(result "$dir" remote.ok)" == 'done' && ! -s "$dir/journal.error" ]]; then
+    journal=$(result "$dir" journal.lines)
+  fi
+  check_control_shortfall "$list" "$last" "$deletion" "$journal" "$meeting_id"
+}
+
+# run_control: c-items' control first, on run_id's citemscontrol build (control_status and
+# control_reason, which c-items reports), then that build's stop and the pull request's build in
+# its place, for every other check. Returns non-zero, with setup_problem, when the pull request's
+# build did not start.
+run_control() {
+  printf 'c-items RAN: control: start the citemscontrol build of run %s (branch-run.sh %s --build citemscontrol).\n' "$run_id" "$run_id"
+  if start_build citemscontrol; then
+    control_round
+    control_status=$?
+    control_reason=$reason
+    meeting_id=
+    printf 'c-items RAN: control: stop the citemscontrol build; start the pull request'"'"'s build of run %s for every other check (branch-run.sh %s).\n' \
+      "$run_id" "$run_id"
+    stop_build || return
+  else
+    control_reason=$setup_problem
+    printf 'Setup RAN: start the pull request'"'"'s build of run %s for every check but the control (branch-run.sh %s).\n' "$run_id" "$run_id"
+  fi
+  start_build
+}
+
+# control_result: the result of c-items' control, which run_control ran first.
+control_result() {
+  reason=$control_reason
+  return "$control_status"
 }
 
 # record_meeting: play the recording into the loopback; once a meeting is open and holds the session
@@ -1359,18 +1621,28 @@ prepare() {
 
 # run_c_notes: the first version's checks, then the merge and the version after it.
 run_c_notes() {
-  local result=0 code merged first_markdown first_version first_generation
+  local result=0 code merged first_markdown first_version first_generation status
   if [[ "$meeting_ready" != true ]]; then
     printf 'c-notes UNKNOWN: not run: %s\n' "$setup_problem"
     return 2
   fi
   printf 'c-notes RAN: wait for the meeting to end and for its first notes version.\n'
-  if ! wait_version -1; then
-    printf 'c-notes UNKNOWN: %s\n' "$version_problem"
-    return 2
-  fi
+  wait_version -1
+  status=$?
   round_reset
-  version_round 'the first notes'
+  case "$status" in
+    0) version_round 'the first notes' ;;
+    1)
+      printf 'c-notes UNKNOWN: %s\n' "$version_problem"
+      return 2
+      ;;
+    *)
+      missed_round 'the first notes'
+      print_round c-notes
+      round_result
+      return
+      ;;
+  esac
   print_round c-notes
   round_result
   result=$?
@@ -1391,11 +1663,22 @@ run_c_notes() {
   merged_session=$merged
   known_sessions+=("$merged")
   printf 'c-notes RAN: the merge made session %s; wait for the version after it.\n' "$merged"
-  if ! wait_version "$first_generation"; then
-    printf 'c-notes UNKNOWN: after the merge: %s\n' "$version_problem"
-    return "$(worse "$result" 2)"
-  fi
+  wait_version "$first_generation"
+  status=$?
   round_reset
+  case "$status" in
+    0) ;;
+    1)
+      printf 'c-notes UNKNOWN: after the merge: %s\n' "$version_problem"
+      return "$(worse "$result" 2)"
+      ;;
+    *)
+      missed_round 'the notes after the merge'
+      print_round c-notes
+      round_result
+      return "$(worse "$result" "$?")"
+      ;;
+  esac
   version_round 'the notes after the merge'
   check 'the merge made a new version' check_versions_made "$first_version" "$(field "$round_detail" notes_version)" merge
   check 'the meeting holds the merged session' check_sessions_merged "$round_detail" "$merged"
@@ -1474,17 +1757,31 @@ wait_notifications() {
   printf '%s' "$list"
 }
 
-# run_c_items: "Delete text" on the phrase's segment, the version after it, and the notifications.
+# report_control: c-items' control's line, in a round of its own, for a c-items that stopped early;
+# returns its result.
+report_control() {
+  round_reset
+  check "$control_check" control_result
+  print_round c-items
+  round_result
+}
+
+# run_c_items: "Delete text" on the phrase's segment, the version after it, and the notifications,
+# with the control run_control ran first.
 run_c_items() {
-  local result=0 code dir detail last list newest url route_code index count notification sessions_json all route
+  local result=0 code dir detail last list newest url route_code index count notification sessions_json all route control
   if [[ "$meeting_ready" != true || -z "$merged_detail" ]]; then
     printf 'c-items UNKNOWN: not run: %s\n' "${setup_problem:-c-notes did not reach the notes after the merge}"
-    return 2
+    report_control
+    control=$?
+    return "$(worse 2 "$control")"
   fi
   round_reset
   if ! deletion_before "$merged_detail"; then
     printf 'c-items UNKNOWN: %s\n' "$reason"
-    return 2
+    report_control
+    control=$?
+    return "$(worse 2 "$control")"
   fi
   print_round c-items
   printf 'c-items RAN: choose "Delete text" on segment %s revision %s: DELETE /api/sessions/%s/segments/%s?mode=text&revision=%s\n' \
@@ -1492,12 +1789,14 @@ run_c_items() {
   code=$(api_send DELETE "/api/sessions/$merged_session/segments/$delete_segment?mode=text&revision=$delete_revision" "$scratch_dir/delete.json")
   if [[ "$code" != 204 ]]; then
     printf 'c-items FAILED: "Delete text" answered %s: %s\n' "${code:-nothing}" "$(result "$scratch_dir" delete.json)" >&2
+    report_control
     return 1
   fi
-  deletion_version=$(( $(field "$merged_detail" notes_version) + 1 ))
   if ! wait_version "$(field "$merged_detail" generation)"; then
     printf 'c-items UNKNOWN: after the delete: %s\n' "$version_problem"
-    return 2
+    report_control
+    control=$?
+    return "$(worse 2 "$control")"
   fi
   wait_synced "$(field "$version_detail" notes_version)"
   detail=${synced_detail:-$version_detail}
@@ -1518,8 +1817,7 @@ run_c_items() {
   sessions_json=$(printf '%s\n' "${known_sessions[@]}" "$meeting_id" | jq -Rcs 'split("\n") | map(select(length > 0))')
   round_reset
   check 'one notification for each version' check_notification_count "$list" "$last" "$baseline_version"
-  check 'control: without the deletion version'"'"'s notification, the count falls short' \
-    check_count_control "$list" "$last" "$baseline_version" "$deletion_version"
+  check "$control_check" control_result
   check 'no session of the meeting announces its own summary' check_member_announcements "$all" "$sessions_json"
   count=$(jq 'length' <<<"$list" 2>/dev/null)
   for (( index = 0; index < ${count:-0}; index++ )); do
@@ -1592,11 +1890,17 @@ run_live() {
     exit "$status"
   }
   trap cleanup EXIT
-  printf 'Meeting notes driver: unit %s, issue %s, phrase "%s", %s.\n' "$unit_url" "$issue_key" "$phrase" \
-    "${given_meeting:+meeting $given_meeting}${recording:+recording $recording}"
+  printf 'Meeting notes driver: unit %s, issue %s, phrase "%s", %s%s.\n' "$unit_url" "$issue_key" "$phrase" \
+    "${given_meeting:+meeting $given_meeting}${recording:+recording $recording}" "${run_id:+, the builds of run $run_id}"
   journal_since=$(( $(date +%s) - 3600 ))
-  prepare
-  setup_result=$?
+  setup_result=0
+  start_subscriber || setup_result=$?
+  if (( setup_result == 0 )) && [[ -n "$run_id" ]]; then
+    run_control || setup_result=$?
+  fi
+  if (( setup_result == 0 )); then
+    prepare || setup_result=$?
+  fi
   if (( setup_result != 0 )); then
     if (( setup_result == 1 )); then
       printf 'Setup FAILED: %s\n' "$setup_problem" >&2
@@ -1828,6 +2132,7 @@ run_self_test() (
   expect 2 'a version first read across the bound is UNKNOWN' check_within_bound 1000 journal 1890 1905
   expect 2 'no refinement time is UNKNOWN' check_within_bound '' journal 1585 1600
   expect 1 'a version never read, 1000 s after the refinement, fails' check_within_bound 1000 journal 2000 ''
+  expect 2 'a version never read, 500 s after the refinement, is UNKNOWN' check_within_bound 1000 journal 1500 ''
   expect 2 'a version there before any read, timed from a read, is UNKNOWN' check_within_bound 1000 read '' 1000
   expect 2 'a version first missing before the refinement read, timed from a read, is UNKNOWN' check_within_bound 1000 read 990 1005
   check_within_bound 1000 read 1585 1600
@@ -1927,23 +2232,49 @@ run_self_test() (
     "$(envelope "$(jq -c '.meeting_id = "meeting-other" | .version = "9"' <<<"$(payload 9)")")"))" meeting-20261222T150010Z)
   [[ "$(jq 'length' <<<"$list")" == 5 ]] || fail "self-test: the meeting's notifications are $(jq 'length' <<<"$list"), want 5"
   expect 0 'one notification for each of five versions passes' check_notification_count "$list" 5 "$baseline"
-  expect 1 'a missing version fails' check_notification_count "$(jq -c 'map(select(.payload.version != "4"))' <<<"$list")" 5 "$baseline"
+  expect 1 "the delivered list without the deletion version's notification fails the count" \
+    check_notification_count "$(jq -c 'map(select(.payload.version != "4"))' <<<"$list")" 5 "$baseline"
   expect 1 'a version delivered twice fails' check_notification_count "$(jq -c '. + [.[0]]' <<<"$list")" 5 "$baseline"
   expect 1 'a version Ghost Wispr does not list fails' check_notification_count "$list" 4 "$baseline"
   expect 2 'no notification at all is UNKNOWN' check_notification_count '[]' 5 "$baseline"
   expect 2 'no version listed is UNKNOWN' check_notification_count "$list" 0 "$baseline"
   expect 2 'a version made before the subscriber started, not seen, is UNKNOWN' check_notification_count \
     "$(jq -c 'map(select(.payload.version != "1"))' <<<"$list")" 5 1
-  expect 0 'the count control passes while the count check sees a missing version' check_count_control "$list" 5 "$baseline" 4
-  check_count_control "$list" 5 "$baseline" 4
-  [[ "$reason" == *'This control tests the checker; no build that drops that publish was run'* ]] \
-    || fail "self-test: the count control does not say what it tests: $reason"
-  expect 2 'a count control with no deletion version is UNKNOWN' check_count_control "$list" 5 "$baseline" ''
+  # The control on the citemscontrol build: versions 1 to 3, the deletion's version 2 not announced,
+  # and the build's journal line for it, beside one of another meeting.
+  local control_list control_journal
+  control_list=$(jq -c 'map(select(.payload.version == "1" or .payload.version == "3"))' <<<"$list")
+  drop_line() { jq -cn --arg m "$control_drop_message" --arg id "$1" --argjson v "$2" \
+    '{timestamp: "2026-12-22T15:30:00Z", level: "WARN", message: $m, module: "envoy", meeting_id: $id, version: $v}'; }
+  control_journal=$(printf '%s\n' 'ghost-wispr: starting' "$(drop_line meeting-other 2)" "$(drop_line meeting-20261222T150010Z 2)")
+  expect 0 'the control passes when the count falls short by the version the build dropped' \
+    check_control_shortfall "$control_list" 3 2 "$control_journal" meeting-20261222T150010Z
+  check_control_shortfall "$control_list" 3 2 "$control_journal" meeting-20261222T150010Z
+  [[ "$reason" == *'no notification for version 2'*'journal names version 2 of meeting meeting-20261222T150010Z as not sent'* ]] \
+    || fail "self-test: the control does not name the version missing and the one the build dropped: $reason"
+  expect 2 'a count that does not fall short on the citemscontrol build is UNKNOWN' check_control_shortfall \
+    "$(jq -c 'map(select((.payload.version | tonumber) <= 3))' <<<"$list")" 3 2 "$control_journal" meeting-20261222T150010Z
+  expect 1 'a count short of a version the build did not drop as well fails' check_control_shortfall \
+    "$(jq -c 'map(select(.payload.version == "1"))' <<<"$list")" 3 2 "$control_journal" meeting-20261222T150010Z
+  expect 1 'a count with another version twice as well fails' check_control_shortfall \
+    "$(jq -c '. + [.[0]]' <<<"$control_list")" 3 2 "$control_journal" meeting-20261222T150010Z
+  expect 2 'a count short of more versions, each of which the build names as not sent, is UNKNOWN' check_control_shortfall \
+    "$(jq -c 'map(select(.payload.version == "1"))' <<<"$list")" 3 2 \
+    "$control_journal"$'\n'"$(drop_line meeting-20261222T150010Z 3)" meeting-20261222T150010Z
+  expect 2 'a journal that could not be read makes the control UNKNOWN' check_control_shortfall \
+    "$control_list" 3 2 '' meeting-20261222T150010Z
+  expect 2 'a journal that names another version as not sent makes the control UNKNOWN' check_control_shortfall \
+    "$control_list" 3 2 "$(drop_line meeting-20261222T150010Z 3)" meeting-20261222T150010Z
+  expect 2 "a journal that names another meeting's version alone makes the control UNKNOWN" check_control_shortfall \
+    "$control_list" 3 2 "$(drop_line meeting-other 2)" meeting-20261222T150010Z
+  expect 2 'a control with no deletion version is UNKNOWN' check_control_shortfall \
+    "$control_list" 3 '' "$control_journal" meeting-20261222T150010Z
   (
     check_notification_count() { reason='planted blind count'; return 0; }
-    expect 2 'a count check that cannot see a missing version makes the control UNKNOWN' check_count_control "$list" 5 "$baseline" 4
+    expect 2 'a count check that cannot see a missing version makes the control UNKNOWN' check_control_shortfall \
+      "$control_list" 3 2 "$control_journal" meeting-20261222T150010Z
   ) || exit 1
-  printf 'c-items self-test RAN: the count needs one notification for each version listed, and its control fails without the deletion version'"'"'s\n'
+  printf '%s\n' "c-items self-test RAN: the count needs one notification for each version listed and fails without the deletion version's, and its control on the citemscontrol build passes only when the count falls short by the version the build's journal names as not sent"
 
   local good sessions_json='["20261222150005","20261222150240","20261222150005-merged","meeting-20261222T150010Z"]'
   good=$(jq -c '.[3]' <<<"$list")
@@ -2027,6 +2358,12 @@ while [[ $# -gt 0 ]]; do
       host=$2
       shift 2
       ;;
+    --run)
+      [[ $# -ge 2 ]] || fail '--run needs the ID of a Release workflow run'
+      [[ "$2" =~ ^[0-9]+$ ]] || fail "not the ID of a workflow run (the number after /actions/runs/ in its URL): $2"
+      run_id=$2
+      shift 2
+      ;;
     --meeting)
       [[ $# -ge 2 ]] || fail '--meeting needs a meeting id'
       [[ "$2" =~ ^[A-Za-z0-9_-]+$ ]] || fail "not a meeting id: $2"
@@ -2079,6 +2416,9 @@ fi
 [[ -n "$recording" || -n "$given_meeting" ]] || fail 'name a recording on the Pi, or --meeting ID (see --help)'
 [[ -z "$recording" || -z "$given_meeting" ]] || fail 'a recording and --meeting cannot both be given'
 [[ "$recording" != *$'\t'* && "$recording" != *$'\n'* ]] || fail 'the recording path holds a tab or a line break'
+[[ -z "$run_id" || -n "$recording" ]] || fail '--run needs a RECORDING: the control plays it into the citemscontrol build'
+[[ -z "$run_id" || "$host" == "$PI_HOST" ]] \
+  || fail "--run starts the builds on $PI_HOST (branch-run.sh reads PI_HOST), not on --host $host"
 set_phrase "$phrase" || fail "--phrase needs two words or more, one of them of four or more letters: $phrase"
 for command in awk curl cut date grep jq mktemp nats sed sort ssh tar tee tr; do
   command -v "$command" >/dev/null || fail "missing required command: $command"
@@ -2098,7 +2438,8 @@ merged_detail=
 round_detail=
 journal_since=
 transcript_before=
-deletion_version=
+control_status=2
+control_reason='not run: give --run RUN_ID, so that the driver starts that run'"'"'s citemscontrol build (branch-run.sh RUN_ID --build citemscontrol) and runs the control on it first'
 delete_segment=
 delete_revision=
 session_before=

@@ -81,7 +81,7 @@ func (f *fakeNotesMaker) MeetingNotes(_ context.Context, text *storage.MeetingTe
 	if f.err != nil {
 		return summary.MeetingNotesResult{}, f.err
 	}
-	return summary.MeetingNotesResult{Title: "Release train", Notes: storage.Notes{
+	return summary.MeetingNotesResult{Title: "Release train", Model: "notes-model-1", Notes: storage.Notes{
 		BottomLine:  []string{"The train leaves Thursday.", "Ben owns the checklist.", "Nothing blocks it."},
 		Decisions:   []storage.NotesDecision{{Text: "Ship on Thursday", Status: storage.DecisionDecided, Time: "0:00:00"}},
 		ActionItems: []storage.NotesActionItem{{Text: "Write the release checklist", Owner: "Ben", Due: "2026-11-20", Time: "0:01:00"}},
@@ -103,8 +103,10 @@ func (f *fakeDocuments) PutDocument(_ context.Context, key, slug, body string) (
 	return dispatch.Created{ID: "doc", Key: key, Link: "dispatch://" + key + "/artifact/" + slug}, nil
 }
 
-// runnerRig is a MeetingRunner over a real store whose announcements record
-// the notes version each one announced, and fail while failAnnounce is set.
+// runnerRig is a MeetingRunner over a real store whose announcements send
+// each pending notes version in order, as the Envoy publisher does,
+// recording the version each one announced, and fail while failAnnounce is
+// set.
 type runnerRig struct {
 	store        *storage.SQLiteStore
 	runner       *MeetingRunner
@@ -127,16 +129,17 @@ func newRunnerRig(t *testing.T) *runnerRig {
 			if r.failAnnounce {
 				return errors.New("the hub is down")
 			}
-			m, err := r.store.Meeting(ctx, id)
+			pending, err := r.store.PendingAnnouncementsOfMeeting(ctx, id)
 			if err != nil {
 				return err
 			}
-			if m.NotesVersion == 0 || m.EnvoyPublishStatus == storage.EnvoyPublishPublished {
-				return nil
+			for _, a := range pending {
+				r.announced = append(r.announced, a.NotesVersion)
+				if err := r.store.SetMeetingAnnouncementStatus(ctx, id, a.NotesVersion, storage.EnvoyPublishPublished); err != nil {
+					return err
+				}
 			}
-			r.announced = append(r.announced, m.NotesVersion)
-			_, err = r.store.SetMeetingEnvoyStatus(ctx, id, m.NotesVersion, storage.EnvoyPublishPublished)
-			return err
+			return nil
 		},
 		Sync: func(context.Context) error {
 			r.syncs++
@@ -203,6 +206,10 @@ func TestMeetingRunnerMakesAnnouncesAndSyncsNotes(t *testing.T) {
 	if r.notes.calls != 1 || len(r.notes.lines) != 2 || !slices.Equal(r.announced, []int{1}) || r.syncs != 1 {
 		t.Fatalf("model calls %d over %d lines, announced %v, syncs %d; want 1 call over 2 lines, version 1 announced, 1 sync", r.notes.calls, len(r.notes.lines), r.announced, r.syncs)
 	}
+	var model string
+	if err := r.store.DB().QueryRow(`SELECT summary_model FROM meeting_announcements WHERE meeting_id = ? AND notes_version = 1`, m.ID).Scan(&model); err != nil || model != "notes-model-1" {
+		t.Fatalf("version 1's recorded model = %q, %v; want the model that made it, notes-model-1", model, err)
+	}
 	r.runner.Pass(t.Context())
 	if r.notes.calls != 1 {
 		t.Fatalf("a second pass called the model again: %d calls", r.notes.calls)
@@ -215,10 +222,12 @@ func TestMeetingRunnerMakesAnnouncesAndSyncsNotes(t *testing.T) {
 	}
 }
 
-// TestMeetingRunnerAnnouncesAnEmptiedVersionBeforeItsNextNotes fails if the
-// version a deletion emptied is replaced by the next notes before Envoy has
-// it, so it is never announced.
-func TestMeetingRunnerAnnouncesAnEmptiedVersionBeforeItsNextNotes(t *testing.T) {
+// TestMeetingRunnerMakesNotesWhileEnvoyRefuses fails if the runner waits
+// for Envoy before it makes a meeting's next notes, so that an Envoy outage
+// keeps notes a deletion emptied from being made again; or if a version
+// made during the outage is not announced, in order, once Envoy takes
+// announcements again.
+func TestMeetingRunnerMakesNotesWhileEnvoyRefuses(t *testing.T) {
 	r := newRunnerRig(t)
 	m := closedMeeting(t, r.store, "s1", "Shall we start?", "The train leaves Thursday.")
 	r.now = runnerClock.Add(3 * time.Hour)
@@ -230,13 +239,15 @@ func TestMeetingRunnerAnnouncesAnEmptiedVersionBeforeItsNextNotes(t *testing.T) 
 
 	r.failAnnounce = true
 	r.runner.Pass(t.Context())
-	if got := readRunnerMeeting(t, r.store, m.ID); got.NotesVersion != 2 || r.notes.calls != 1 {
-		t.Fatalf("while Envoy refuses, the meeting is at version %d after %d model calls; want the emptied version 2 kept, no new call", got.NotesVersion, r.notes.calls)
+	if got := readRunnerMeeting(t, r.store, m.ID); got.NotesVersion != 3 || got.NotesJSON == "" || r.notes.calls != 2 {
+		t.Fatalf("while Envoy refuses, the meeting is at version %d after %d model calls; want its next notes made as version 3", got.NotesVersion, r.notes.calls)
 	}
 	r.failAnnounce = false
-	r.runner.Pass(t.Context())
-	if got := readRunnerMeeting(t, r.store, m.ID); got.NotesVersion != 3 || !slices.Equal(r.announced, []int{1, 2, 3}) {
-		t.Fatalf("at version %d the announced versions are %v; want each of 1, 2 and 3, in order", got.NotesVersion, r.announced)
+	if err := r.runner.Announce(t.Context(), m.ID); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(r.announced, []int{1, 2, 3}) {
+		t.Fatalf("announced versions = %v; want each of 1, 2 and 3, in order", r.announced)
 	}
 }
 

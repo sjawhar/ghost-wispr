@@ -930,6 +930,14 @@ A setting of the build alone, such as one an acceptance step needs, goes on the 
 deploy/pi/branch-run.sh RUN_ID --env GHOST_WISPR_MIC_DEVICE=Loopback --env GHOST_WISPR_VOICE_ENABLED=true
 ```
 
+The same run also holds `ghost-wispr-citemscontrol-linux-arm64`, built with `-tags kws,citemscontrol`,
+which no release publishes. In that build the Envoy publisher sends no announcement of a meeting
+notes version whose notes are empty (the version a deletion, a merge or a later refinement makes)
+and records it as sent, so check `c-items` of
+`deploy/pi/accept-meeting.sh` can show that its count falls short. `--build citemscontrol` starts it
+in place of the ordinary build; `accept-meeting.sh --run RUN_ID RECORDING` does that itself, then
+goes back to the ordinary build for the checks.
+
 On the Pi, under the lock, the script writes the `--env` settings to a file of their own beside the
 binary, `$XDG_RUNTIME_DIR/ghost-wispr-branch/env` (mode 0600), and the unit reads that file after
 `/opt/ghost-wispr/.env` (a second `EnvironmentFile=`), so a setting there wins over the same key in

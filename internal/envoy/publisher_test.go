@@ -71,12 +71,16 @@ func (*storeStub) MeetingForSession(context.Context, string) (storage.Meeting, e
 	return storage.Meeting{}, sql.ErrNoRows
 }
 
-func (*storeStub) MeetingsOwingAnnouncement(context.Context) ([]storage.Meeting, error) {
+func (*storeStub) PendingMeetingAnnouncements(context.Context) ([]storage.MeetingAnnouncement, error) {
 	return nil, nil
 }
 
-func (*storeStub) SetMeetingEnvoyStatus(context.Context, string, int, string) (bool, error) {
-	return false, nil
+func (*storeStub) PendingAnnouncementsOfMeeting(context.Context, string) ([]storage.MeetingAnnouncement, error) {
+	return nil, nil
+}
+
+func (*storeStub) SetMeetingAnnouncementStatus(context.Context, string, int, string) error {
+	return sql.ErrNoRows
 }
 
 func completedSession(version int) *storeStub {

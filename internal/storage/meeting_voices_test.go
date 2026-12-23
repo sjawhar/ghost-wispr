@@ -403,6 +403,63 @@ func TestEraseMeetingVoicesErasesAnUnreadableSpeakerMap(t *testing.T) {
 	}
 }
 
+// TestAVoiceRestoredAfterTheEraseIsErasedAtTheNextPass fails if speaker
+// numbers that a refinement publishes, or a speaker map that a summary
+// writes, into a session of a meeting already past its erase are not erased
+// by the next pass (the hourly job): a refinement or summary that started
+// before the erase can land after it.
+func TestAVoiceRestoredAfterTheEraseIsErasedAtTheNextPass(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ctx := t.Context()
+	const speakers = `{"0":{"name":"Ada","confidence":"mentioned"}}`
+	m := openTestMeeting(t, store, meetingClock)
+	voiceSession(t, store, "s", meetingClock.Add(time.Minute), meetingClock.Add(5*time.Minute), "s.mp3", []transcribe.Segment{
+		{Speaker: 0, Text: "We ship Friday.", StartTime: 0, EndTime: 1},
+	}, speakers)
+	end := meetingClock.Add(time.Hour)
+	if err := store.CloseMeeting(ctx, m.ID, end, MeetingEndWrapup); err != nil {
+		t.Fatal(err)
+	}
+	if erased, err := store.EraseMeetingVoices(ctx, end); err != nil || !slices.Equal(erased, []string{"s"}) {
+		t.Fatalf("first erase = %v, %v; want [s]", erased, err)
+	}
+	unerased := func() []voiceRow {
+		t.Helper()
+		var kept []voiceRow
+		for _, row := range voiceRows(t, store, "s") {
+			if row.speaker != -1 {
+				kept = append(kept, row)
+			}
+		}
+		return kept
+	}
+
+	refineVoiceSession(t, store, "s", []RefinedWord{{RecordingPath: "s.mp3", RecordingSHA256: "h", Ordinal: 0, Text: "We ship Friday.", Speaker: 0, Start: 0, End: 1}})
+	if len(unerased()) == 0 {
+		t.Fatal("control: the late refinement published no speaker number")
+	}
+	if erased, err := store.EraseMeetingVoices(ctx, end); err != nil || !slices.Equal(erased, []string{"s"}) {
+		t.Fatalf("the pass after a late refinement = %v, %v; want [s] erased again", erased, err)
+	}
+	if kept := unerased(); len(kept) != 0 {
+		t.Errorf("speaker numbers after the next pass = %+v, want each -1", kept)
+	}
+
+	if err := store.UpdateSummaryAtGeneration("s", "Release", "The release.", SummaryCompleted, "default", speakers, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := speakerMapOf(t, store, "s"); got == "{}" {
+		t.Fatal("control: the late summary wrote no speaker map")
+	}
+	if erased, err := store.EraseMeetingVoices(ctx, end); err != nil || !slices.Equal(erased, []string{"s"}) {
+		t.Fatalf("the pass after a late summary = %v, %v; want [s] erased again", erased, err)
+	}
+	if got := speakerMapOf(t, store, "s"); got != "{}" {
+		t.Errorf("speaker map after the next pass = %q, want {}", got)
+	}
+}
+
 // filesHold reports whether the database at path, its write-ahead log, or
 // its pre-migration backup (with the backup's log and index), holds text,
 // and which.

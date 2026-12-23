@@ -27,7 +27,7 @@ type MeetingStore interface {
 	MeetingsOwingNotes(ctx context.Context, now time.Time) ([]string, error)
 	StartMeetingNotes(ctx context.Context, id string) (int, error)
 	MeetingTranscript(ctx context.Context, id string) (storage.MeetingText, error)
-	StoreMeetingNotes(ctx context.Context, id string, generation int, title string, n *storage.Notes) (int, error)
+	StoreMeetingNotesMadeBy(ctx context.Context, id string, generation int, title, model string, n *storage.Notes) (int, error)
 	FailMeetingNotes(ctx context.Context, id string, generation int) error
 	CompleteMeetingWithoutNotes(ctx context.Context, id string, generation int) error
 	MeetingsOwingNoteTargets(ctx context.Context) ([]storage.Meeting, error)
@@ -60,9 +60,10 @@ type MeetingRunner struct {
 	// Documents writes the notes on issues; nil while the unit cannot write
 	// to Dispatch, when owed documents wait.
 	Documents func() DocumentWriter
-	// Announce announces the meeting's current notes version on Envoy if
-	// Envoy has not had it (envoy.Publisher.PublishMeetingNotes), and
-	// returns nil with nothing to send or Envoy off.
+	// Announce announces each version of the meeting's notes Envoy has not
+	// had, in order (envoy.Publisher.PublishMeetingNotes), and returns nil
+	// with nothing to send or Envoy off. A version it cannot send stays
+	// pending for the Envoy sweep; the next notes do not wait for it.
 	Announce func(ctx context.Context, meetingID string) error
 	// Sync puts each meeting's current notes version on Drive
 	// (gdrive.Orchestrator.SyncMeetings), and returns nil with Drive off.
@@ -118,10 +119,8 @@ func (r *MeetingRunner) closeSilentMeeting(ctx context.Context) {
 	}
 }
 
-// makeNotes makes the notes of each meeting that owes them, and reports
-// whether it stored a version. A meeting whose current version Envoy has
-// not had (one a deletion emptied, say) waits until Announce sends it, so
-// that its next notes do not replace it unannounced.
+// makeNotes makes the notes of each meeting that owes them, announces each
+// version it stores, and reports whether it stored one.
 func (r *MeetingRunner) makeNotes(ctx context.Context) bool {
 	ids, err := r.Store.MeetingsOwingNotes(ctx, r.Now())
 	if err != nil {
@@ -130,10 +129,6 @@ func (r *MeetingRunner) makeNotes(ctx context.Context) bool {
 	}
 	stored := false
 	for _, id := range ids {
-		if err := r.Announce(ctx, id); err != nil {
-			r.logger().Warn("the meeting's last notes version is not announced yet; its new notes wait for it", "operation", "meeting_notes", "meeting_id", id, "error", err)
-			continue
-		}
 		maker := r.Notes()
 		if maker == nil {
 			return stored
@@ -188,7 +183,7 @@ func (r *MeetingRunner) makeMeetingNotes(ctx context.Context, maker MeetingNotes
 		fail("making a meeting's notes failed; they are made again later", err)
 		return false
 	}
-	version, err := r.Store.StoreMeetingNotes(ctx, id, generation, result.Title, &result.Notes)
+	version, err := r.Store.StoreMeetingNotesMadeBy(ctx, id, generation, result.Title, result.Model, &result.Notes)
 	switch {
 	case errors.Is(err, storage.ErrMeetingNotesStale):
 		r.logger().Info("a meeting's text changed while its notes were made; they are made again", "operation", "meeting_notes", "meeting_id", id, "generation", generation)

@@ -70,8 +70,10 @@ func TestMeetingNotesAsksForTheNotesShape(t *testing.T) {
 
 // TestMeetingNotesAsksAgainForNotesThatQuote fails if notes that quote
 // someone (the c-notes check's planted quote) or quote the transcript are
-// taken, or if notes that keep doing so do not fail, or fail with an error
-// that repeats the meeting's words.
+// taken; if the model asked again is not told which fields failed, so it
+// tends to repeat them; if that correction repeats the meeting's words; or
+// if notes that keep quoting do not fail, or fail with an error that
+// repeats the meeting's words.
 func TestMeetingNotesAsksAgainForNotesThatQuote(t *testing.T) {
 	planted := strings.Replace(goodNotesAnswer, `Pager rotas need names.`, `Jason said \"ship it Friday\".`, 1)
 	copied := strings.Replace(goodNotesAnswer, `Try the canary-rollout plan on billing`, `We will try the canary rollout plan on billing and watch whether it holds`, 1)
@@ -83,6 +85,14 @@ func TestMeetingNotesAsksAgainForNotesThatQuote(t *testing.T) {
 	if client.calls != 3 || got.Notes.BottomLine[2] != "Pager rotas need names." {
 		t.Fatalf("after %d calls the notes are %+v; want the third, unquoted answer", client.calls, got.Notes)
 	}
+	retold := client.lastMessages[len(client.lastMessages)-1]
+	base := BuildNotesMessages(meetingText())
+	if len(client.lastMessages) != len(base)+1 || retold.Role != "user" || !strings.Contains(retold.Content, "the notes quote") {
+		t.Fatalf("the third call's messages end with %+v; want the prompt and one correction naming what failed", retold)
+	}
+	if strings.Contains(retold.Content, "watch whether it holds") || strings.Contains(retold.Content, "Friday") {
+		t.Fatalf("the correction repeats the notes' words: %q", retold.Content)
+	}
 
 	always := &mockLLMClient{response: planted}
 	_, err = notesSummarizer(t, always).MeetingNotes(context.Background(), meetingText())
@@ -91,6 +101,57 @@ func TestMeetingNotesAsksAgainForNotesThatQuote(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "Friday") || strings.Contains(err.Error(), "ship") {
 		t.Fatalf("the failure repeats the notes' words: %v", err)
+	}
+}
+
+// TestMeetingNotesTellsTheModelWhichSentenceQuoted fails if the model,
+// asked again after notes that quote the transcript, is not told which
+// sentence quoted: a model that restates that sentence only when told so
+// would answer the same quote until the notes fail.
+func TestMeetingNotesTellsTheModelWhichSentenceQuoted(t *testing.T) {
+	copied := strings.Replace(goodNotesAnswer, `Try the canary-rollout plan on billing`, `We will try the canary rollout plan on billing and watch whether it holds`, 1)
+	client := &mockLLMClient{jsonFor: func(messages []llm.Message) string {
+		last := messages[len(messages)-1].Content
+		if strings.Contains(last, "decision 1") && strings.Contains(last, "own words") {
+			return goodNotesAnswer
+		}
+		return copied
+	}}
+	got, err := notesSummarizer(t, client).MeetingNotes(context.Background(), meetingText())
+	if err != nil {
+		t.Fatalf("notes from a model that restates the quoted sentence when told: %v after %d calls", err, client.calls)
+	}
+	if client.calls != 2 || got.Notes.Decisions[0].Text != "Try the canary-rollout plan on billing" {
+		t.Fatalf("after %d calls the decisions are %+v; want the restated answer at the second call", client.calls, got.Notes.Decisions)
+	}
+}
+
+// TestMeetingNotesAsksAgainForATitleThatQuotes fails if an answer whose
+// title quotes someone or repeats the transcript is taken, or if answers
+// that keep doing so do not fail, or fail with an error that repeats the
+// meeting's words or does not name the title.
+func TestMeetingNotesAsksAgainForATitleThatQuotes(t *testing.T) {
+	marked := strings.Replace(goodNotesAnswer, `"title":"billing planning"`, `"title":"Jason said \"ship it Friday\""`, 1)
+	copied := strings.Replace(goodNotesAnswer, `"title":"billing planning"`, `"title":"We will try the canary rollout plan on billing and watch"`, 1)
+	client := &mockLLMClient{jsonQueue: []mockJSONResult{{response: marked}, {response: copied}, {response: goodNotesAnswer}}}
+	got, err := notesSummarizer(t, client).MeetingNotes(context.Background(), meetingText())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if client.calls != 3 || got.Title != "billing planning" {
+		t.Fatalf("after %d calls the title is %q; want the third answer's, which quotes nobody", client.calls, got.Title)
+	}
+
+	always := &mockLLMClient{response: marked}
+	_, err = notesSummarizer(t, always).MeetingNotes(context.Background(), meetingText())
+	if err == nil || always.calls < 2 {
+		t.Fatalf("a title that always quotes: %v after %d calls; want a failure after asking again", err, always.calls)
+	}
+	if !strings.Contains(err.Error(), "the title") {
+		t.Errorf("a title that always quotes fails without naming the title: %v", err)
+	}
+	if strings.Contains(err.Error(), "Friday") || strings.Contains(err.Error(), "ship") {
+		t.Fatalf("the failure repeats the title's words: %v", err)
 	}
 }
 

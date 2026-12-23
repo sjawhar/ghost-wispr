@@ -60,11 +60,17 @@ const (
 // ErrMeetingClosed refuses to close a meeting that has already ended.
 var ErrMeetingClosed = errors.New("the meeting has already ended")
 
+// ErrMergeAcrossMeetings refuses a merge of sessions of two meetings: the
+// merged session can belong to one meeting, and the other would lose that
+// speech. It wraps ErrMergeSourceUnavailable, so the merge route answers it
+// with 409, as it does each refusal of a source.
+var ErrMergeAcrossMeetings = fmt.Errorf("%w: its sessions belong to different meetings", ErrMergeSourceUnavailable)
+
 // Meeting is one meeting: the recording sessions from its start to its end,
 // and the notes made of them. EndAt is nil while it is open. Generation
-// moves with each deletion in, merge of or delete of a member session;
-// notes made at an older generation are stale. NotesJSON is the current
-// notes (the C2 object), "" before the first version.
+// moves with each deletion in, merge of, refinement of or delete of a member
+// session; notes made at an older generation are stale. NotesJSON is the
+// current notes (the C2 object), "" before the first version.
 type Meeting struct {
 	ID                 string         `json:"id"`
 	EventID            string         `json:"event_id"`
@@ -150,20 +156,40 @@ func issueKey(key string) (string, error) {
 // newMeetingGeneration is the change a new generation makes to a meeting:
 // its notes are owed again, and the notes it has are emptied at once, as a
 // deletion empties a session's summary, which makes a new notes version
-// that is announced and synced like any other.
+// that is announced and synced like any other. An office meeting's title
+// came from the emptied notes, so it goes with them; a calendar event's
+// title stays.
 const newMeetingGeneration = `generation = generation + 1,
 	notes_status = '` + NotesPending + `',
 	notes_version = CASE WHEN notes_json != '' THEN notes_version + 1 ELSE notes_version END,
 	envoy_publish_status = CASE WHEN notes_json != '' THEN '` + EnvoyPublishPending + `' ELSE envoy_publish_status END,
 	sync_state = CASE WHEN notes_json != '' THEN '` + SyncStatePending + `' ELSE sync_state END,
+	title = CASE WHEN event_id = '' THEN '' ELSE title END,
 	notes_json = '',
+	notes_model = '',
 	updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`
 
-// migrateMeetings makes the meeting tables (C1), and the triggers that make
-// a new generation of a meeting (newMeetingGeneration) with its sessions: a
+// recordNotesVersion is the announcement record (meeting_announcements) of
+// the notes version new.notes_version that an UPDATE of meetings made, in
+// the same transaction: the issue keys the version names (its notes'
+// issues, or the meeting's for a version a new generation emptied), its
+// model, and whether a new generation emptied it. It holds no word of the
+// meeting.
+const recordNotesVersion = `INSERT INTO meeting_announcements(meeting_id, notes_version, issues, summary_model, emptied, status, created_at)
+	VALUES(new.id, new.notes_version,
+		CASE WHEN new.notes_json = ''
+			THEN COALESCE((SELECT group_concat(key, ',' ORDER BY rowid) FROM meeting_issues WHERE meeting_id = new.id), '')
+			ELSE COALESCE((SELECT group_concat(value, ',' ORDER BY key) FROM json_each(new.notes_json, '$.issues')), '')
+		END,
+		new.notes_model, new.notes_json = '', '` + EnvoyPublishPending + `', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));`
+
+// migrateMeetings makes the meeting tables (C1); the triggers that make a
+// new generation of a meeting (newMeetingGeneration) with its sessions: a
 // deletion in or merge of a member session (each moves the session's
-// deletion_generation), and a member session leaving it (a delete of the
-// session, or a merge, which puts the merged session in its sources' place).
+// deletion_generation), a refinement of one (its refined_revision), and a
+// member session leaving it (a delete of the session, or a merge, which puts
+// the merged session in its sources' place); and the trigger that records
+// each notes version for its announcement (recordNotesVersion).
 func migrateMeetings(db *sql.DB) error {
 	if _, err := db.Exec(`
 		CREATE TABLE IF NOT EXISTS meetings (
@@ -178,6 +204,7 @@ func migrateMeetings(db *sql.DB) error {
 			notes_version INTEGER NOT NULL DEFAULT 0,
 			notes_status TEXT NOT NULL DEFAULT 'pending',
 			notes_json TEXT NOT NULL DEFAULT '',
+			notes_model TEXT NOT NULL DEFAULT '',
 			envoy_publish_status TEXT NOT NULL DEFAULT '',
 			gdrive_folder_id TEXT NOT NULL DEFAULT '',
 			sync_state TEXT NOT NULL DEFAULT '',
@@ -223,6 +250,16 @@ func migrateMeetings(db *sql.DB) error {
 			withdrawal_written INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (meeting_id, key)
 		);
+		CREATE TABLE IF NOT EXISTS meeting_announcements (
+			meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+			notes_version INTEGER NOT NULL,
+			issues TEXT NOT NULL DEFAULT '',
+			summary_model TEXT NOT NULL DEFAULT '',
+			emptied INTEGER NOT NULL DEFAULT 0,
+			status TEXT NOT NULL CHECK (status IN ('pending', 'published', 'failed')),
+			created_at TEXT NOT NULL,
+			PRIMARY KEY (meeting_id, notes_version)
+		);
 	`); err != nil {
 		return fmt.Errorf("create meeting tables: %w", err)
 	}
@@ -239,11 +276,27 @@ func migrateMeetings(db *sql.DB) error {
 			UPDATE meetings SET ` + newMeetingGeneration + `
 			WHERE id IN (SELECT meeting_id FROM meeting_sessions WHERE session_id = new.id);
 		END;`,
+		// A refinement numbers a session's voices anew, so names proposed for
+		// the old numbers, and notes made from the old words, are stale. A
+		// deletion moves refined_revision too, beside its own generation.
+		`DROP TRIGGER IF EXISTS meetings_member_refined`,
+		`CREATE TRIGGER meetings_member_refined AFTER UPDATE OF refined_revision ON sessions
+		WHEN new.refined_revision IS NOT old.refined_revision AND new.deletion_generation IS old.deletion_generation
+		BEGIN
+			UPDATE meetings SET ` + newMeetingGeneration + `
+			WHERE id IN (SELECT meeting_id FROM meeting_sessions WHERE session_id = new.id);
+		END;`,
 		`DROP TRIGGER IF EXISTS meetings_member_left`,
 		`CREATE TRIGGER meetings_member_left AFTER DELETE ON meeting_sessions
 		BEGIN
 			UPDATE meetings SET ` + newMeetingGeneration + `
 			WHERE id = old.meeting_id;
+		END;`,
+		`DROP TRIGGER IF EXISTS meetings_notes_version`,
+		`CREATE TRIGGER meetings_notes_version AFTER UPDATE OF notes_version ON meetings
+		WHEN new.notes_version > old.notes_version
+		BEGIN
+			` + recordNotesVersion + `
 		END;`,
 	} {
 		if _, err := tx.Exec(stmt); err != nil {
@@ -265,14 +318,43 @@ func joinOpenMeeting(q execer, id string) error {
 	return nil
 }
 
-// moveMeetingSessions puts merged session newID in the meeting of the
-// earliest of sources that is in one, in place of the sources.
+// moveMeetingSessions puts merged session newID in the meeting of its
+// sources, in place of the sources. Sources of two meetings are refused
+// with ErrMergeAcrossMeetings.
 func moveMeetingSessions(tx *sql.Tx, newID string, sources []string) error {
 	placeholders, args := placeholderList(sources)
-	if _, err := tx.Exec(`INSERT INTO meeting_sessions(meeting_id, session_id)
-		SELECT ms.meeting_id, ? FROM meeting_sessions AS ms JOIN sessions ON sessions.id = ms.session_id
-		WHERE ms.session_id IN (`+placeholders+`) ORDER BY sessions.started_at LIMIT 1`, append([]any{newID}, args...)...); err != nil {
-		return fmt.Errorf("put merged session %s in its sources' meeting: %w", newID, err)
+	rows, err := tx.Query(`SELECT ms.session_id, ms.meeting_id FROM meeting_sessions AS ms JOIN sessions ON sessions.id = ms.session_id
+		WHERE ms.session_id IN (`+placeholders+`) ORDER BY sessions.started_at, ms.session_id`, args...)
+	if err != nil {
+		return fmt.Errorf("find the meetings of the merged sources: %w", err)
+	}
+	var first, meetingID string
+	var refusal error
+	for rows.Next() && refusal == nil {
+		var sessionID, sessionMeeting string
+		if err := rows.Scan(&sessionID, &sessionMeeting); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("find the meetings of the merged sources: %w", err)
+		}
+		switch {
+		case meetingID == "":
+			first, meetingID = sessionID, sessionMeeting
+		case sessionMeeting != meetingID:
+			refusal = &sessionRefusal{action: "merge", sessionID: sessionID, sentinel: ErrMergeAcrossMeetings,
+				reason: fmt.Sprintf("it belongs to meeting %s, and session %s to meeting %s", sessionMeeting, first, meetingID)}
+		}
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return fmt.Errorf("find the meetings of the merged sources: %w", err)
+	}
+	if refusal != nil {
+		return refusal
+	}
+	if meetingID == "" {
+		return nil
+	}
+	if _, err := tx.Exec(`INSERT INTO meeting_sessions(meeting_id, session_id) VALUES(?, ?)`, meetingID, newID); err != nil {
+		return fmt.Errorf("put merged session %s in its sources' meeting %s: %w", newID, meetingID, err)
 	}
 	if _, err := tx.Exec(`DELETE FROM meeting_sessions WHERE session_id IN (`+placeholders+`)`, args...); err != nil {
 		return fmt.Errorf("take merged sources out of their meeting: %w", err)
@@ -498,7 +580,7 @@ func (s *SQLiteStore) RecordItem(ctx context.Context, meetingID string, it Item)
 		return 0, fmt.Errorf("begin recording an item of meeting %s: %w", meetingID, err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	id, err := recordItem(ctx, tx, meetingID, &it)
+	id, err := recordItem(ctx, tx, meetingID, &it, false)
 	if err != nil {
 		return 0, err
 	}
@@ -528,7 +610,11 @@ func checkItem(it *Item) error {
 	return nil
 }
 
-func recordItem(ctx context.Context, tx *sql.Tx, meetingID string, it *Item) (int64, error) {
+// recordItem records it in tx (RecordItem). With wholeOwnerAndDate, a row
+// neither settled nor filed takes it.Owner and it.Due even when they are
+// empty, as a notes version gives them; else only the ones it gives, as a
+// live record that names part of an item does.
+func recordItem(ctx context.Context, tx *sql.Tx, meetingID string, it *Item, wholeOwnerAndDate bool) (int64, error) {
 	var generation int
 	if err := tx.QueryRowContext(ctx, `SELECT generation FROM meetings WHERE id = ?`, meetingID).Scan(&generation); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -555,12 +641,13 @@ func recordItem(ctx context.Context, tx *sql.Tx, meetingID string, it *Item) (in
 	if _, err := tx.ExecContext(ctx, `UPDATE meeting_items
 		SET text = ?, generation = ?,
 		    status = CASE WHEN settled_at = '' AND filed_key = '' AND ? != '' THEN ? ELSE status END,
-		    owner = CASE WHEN settled_at = '' AND filed_key = '' AND ? != '' THEN ? ELSE owner END,
-		    due = CASE WHEN settled_at = '' AND filed_key = '' AND ? != '' THEN ? ELSE due END,
+		    owner = CASE WHEN settled_at = '' AND filed_key = '' AND (? OR ? != '') THEN ? ELSE owner END,
+		    due = CASE WHEN settled_at = '' AND filed_key = '' AND (? OR ? != '') THEN ? ELSE due END,
 		    said_at = CASE WHEN settled_at = '' AND filed_key = '' AND ? != '' THEN ? ELSE said_at END
 		WHERE id = ?`,
-		it.Text, generation, it.Status, it.Status, strings.TrimSpace(it.Owner), strings.TrimSpace(it.Owner),
-		strings.TrimSpace(it.Due), strings.TrimSpace(it.Due), saidAt, saidAt, id); err != nil {
+		it.Text, generation, it.Status, it.Status,
+		wholeOwnerAndDate, strings.TrimSpace(it.Owner), strings.TrimSpace(it.Owner),
+		wholeOwnerAndDate, strings.TrimSpace(it.Due), strings.TrimSpace(it.Due), saidAt, saidAt, id); err != nil {
 		return 0, fmt.Errorf("change item %d of meeting %s: %w", id, meetingID, err)
 	}
 	return id, nil

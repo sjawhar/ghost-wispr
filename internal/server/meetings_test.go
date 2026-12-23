@@ -283,6 +283,77 @@ func TestAnEmptiedMeetingServesNullNotes(t *testing.T) {
 	}
 }
 
+// TestAMeetingWithNoWordsLeftKeepsOnlySettledOrFiledItems fails if, once a
+// meeting's every word is gone (its one session deleted) and the runner
+// finds no words to make notes of, GET /api/meetings/{id} still lists an
+// item that is neither settled nor filed, or drops one that is; or if the
+// meeting keeps the title the emptied notes gave it rather than a heading
+// named by its date.
+func TestAMeetingWithNoWordsLeftKeepsOnlySettledOrFiledItems(t *testing.T) {
+	store := meetingsStore(t)
+	ctx := t.Context()
+	m := meetingWithNotes(t, store)
+	items, err := store.MeetingItems(ctx, m.ID)
+	if err != nil || len(items) != 3 || items[1].Kind != storage.ItemAction {
+		t.Fatalf("control: the meeting's items = %+v, %v; want a decision, an action item and a question", items, err)
+	}
+	if err := store.SettleItem(ctx, items[1].ID, "Ada", "2026-11-12", meetingDay.Add(10*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DeleteSession(meetingSessionA, t.TempDir()); err != nil {
+		t.Fatalf("DeleteSession: %v", err)
+	}
+	generation, err := store.StartMeetingNotes(ctx, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text, err := store.MeetingTranscript(ctx, m.ID); err != nil || len(text.Lines) != 0 {
+		t.Fatalf("control: the meeting's transcript = %q, %v; want no line", text.Lines, err)
+	}
+	if err := store.CompleteMeetingWithoutNotes(ctx, m.ID, generation); err != nil {
+		t.Fatal(err)
+	}
+
+	rr := serveMeetings(t, store, http.MethodGet, "/api/meetings/"+m.ID, "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/meetings/%s = %d %s, want 200", m.ID, rr.Code, rr.Body.String())
+	}
+	body := decodeMeetingBody(t, rr)
+	var served []storage.Item
+	body.field(t, "items", &served)
+	if len(served) != 1 || served[0].ID != items[1].ID || served[0].SettledAt == nil {
+		t.Errorf("items of a meeting with no words = %+v, want the settled action item alone", served)
+	}
+	var title, markdown string
+	body.field(t, "title", &title)
+	body.field(t, "notes_markdown", &markdown)
+	if title != "" || !strings.HasPrefix(markdown, "# Meeting of 2026-11-10\n") {
+		t.Errorf("title %q, notes_markdown:\n%s\nwant no title and a heading named by the meeting's date", title, markdown)
+	}
+}
+
+// TestMergingSessionsOfTwoMeetingsIsRefused fails if POST
+// /api/sessions/merge merges sessions of two meetings, which would take one
+// meeting's speech out of it, or refuses it with other than 409 and a
+// sentence that names both meetings.
+func TestMergingSessionsOfTwoMeetingsIsRefused(t *testing.T) {
+	store := meetingsStore(t)
+	first := meetingOver(t, store, meetingDay.Add(9*time.Hour+55*time.Minute), meetingDay.Add(11*time.Hour))
+	second := meetingOver(t, store, meetingDay.Add(13*time.Hour+55*time.Minute), meetingDay.Add(15*time.Hour))
+
+	rr := serveMeetings(t, store, http.MethodPost, "/api/sessions/merge", `{"session_ids": ["`+meetingSessionA+`", "`+meetingSessionB+`"]}`)
+	refusal := rr.Body.String()
+	if rr.Code != http.StatusConflict || !strings.Contains(refusal, first.ID) || !strings.Contains(refusal, second.ID) ||
+		!strings.Contains(refusal, "belongs to meeting") || strings.Contains(refusal, "can no longer be merged") {
+		t.Errorf("POST /api/sessions/merge of two meetings' sessions = %d %s, want 409 saying the sessions belong to meetings %s and %s", rr.Code, refusal, first.ID, second.ID)
+	}
+	for _, m := range []storage.Meeting{first, second} {
+		if got, err := store.Meeting(t.Context(), m.ID); err != nil || !slices.Equal(got.SessionIDs, m.SessionIDs) {
+			t.Errorf("meeting %s after the refused merge = %v, %v; want its sessions %v", m.ID, got.SessionIDs, err, m.SessionIDs)
+		}
+	}
+}
+
 // TestAnUnknownMeetingIsNotFound fails if GET /api/meetings/{id} of a
 // meeting the unit does not have answers other than 404.
 func TestAnUnknownMeetingIsNotFound(t *testing.T) {
@@ -487,8 +558,8 @@ func TestOpenAPISpecDocumentsTheMeetings(t *testing.T) {
 	// The fields of a meeting's summary_ready payload (C3), as the publisher
 	// sends them for a meeting with a calendar event and a public_url.
 	for _, field := range []string{
-		"event_type", "payload_type", "session_id", "started_at", "ended_at", "duration", "created_at", "version",
-		"meeting_id", "meeting_url", "event_id", "issues",
+		"event_type", "payload_type", "session_id", "session_url", "started_at", "ended_at", "duration", "created_at", "version",
+		"summary_model", "meeting_id", "meeting_url", "event_id", "issues",
 	} {
 		schema, _ := properties[field].(map[string]any)
 		if schema == nil || schema["type"] != "string" {
