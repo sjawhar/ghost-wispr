@@ -290,7 +290,7 @@ func discardOutput(t *testing.T) *audio.Output {
 
 func TestCloseReportsActiveTextWhosePlaybackNeverStarted(t *testing.T) {
 	output, entered, release := gatedLifecycleOutput(t)
-	s, conn := openLifecycleSession(t, output, nil)
+	s, conn := openLifecycleSession(t, output, dialClockSocket)
 	log := logEvents(s)
 	conn.OutputTranscriptAt("The queued ", 0, 100, "queued-1")
 	conn.OutputAudio([]int16{1000, 1000})
@@ -319,10 +319,7 @@ func TestCloseReportsActiveTextWhosePlaybackNeverStarted(t *testing.T) {
 	if len(recordedOutcomes(log.all())) != 0 {
 		t.Fatal("unplayed text was decided before close")
 	}
-	start := time.Now()
-	if err := s.Close(); err != nil || time.Since(start) > 500*time.Millisecond {
-		t.Fatalf("close returned in %v with error %v", time.Since(start), err)
-	}
+	closeWithinBound(t, s, "the speaker's stream had not opened")
 	release()
 	events := log.wait(t, "closed event", 3*time.Second, func(events []timedEvent) bool {
 		return len(ofKind(events, voice.Closed)) == 1

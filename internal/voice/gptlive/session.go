@@ -279,6 +279,8 @@ type session struct {
 	startErr  chan error
 	startOnce sync.Once
 	closedAck chan struct{}
+	// clock runs Close's budget: the wall clock (wallClock), or a test's.
+	clock voice.LoopTime
 
 	mu            sync.Mutex
 	closed        bool
@@ -662,6 +664,7 @@ func newSession(parent context.Context, start *voice.Start, conn *websocket.Conn
 		started:     make(chan struct{}),
 		startErr:    make(chan error, 1),
 		closedAck:   make(chan struct{}),
+		clock:       wallClock{},
 		ready:       make(chan struct{}),
 		recent:      make([]recentDelta, 0, 2),
 		reset:       -1,
@@ -1997,18 +2000,21 @@ func (s *session) Saved() []voice.SeedTurn {
 // to close, and returns at its deadline even if the rest of the teardown
 // (finishLocked) is still under way.
 func (s *session) Close() error {
-	// The write, acknowledgement and teardown share this deadline. The
-	// remaining 100 ms of K1's 500 ms bound is for scheduling and return.
-	deadline := time.Now().Add(closeWait)
-	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	// The write, acknowledgement and teardown share this deadline, on the
+	// session's clock. The remaining 100 ms of K1's 500 ms bound is for
+	// scheduling and return.
+	deadline := s.clock.Now().Add(closeWait)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	budget := s.clock.AfterFunc(closeWait, cancel)
+	defer budget.Stop()
 	s.cancel()
 	s.cutPlayback()
 	done := make(chan error, 1)
 	go func() {
 		var result error
 		s.closeOnce.Do(func() {
-			result = s.trySendCloseFor(min(100*time.Millisecond, time.Until(deadline)))
+			result = s.trySendCloseFor(min(100*time.Millisecond, deadline.Sub(s.clock.Now())))
 			if result == nil {
 				select {
 				case <-s.closedAck:
@@ -2111,13 +2117,14 @@ func encodePCM(samples []int16) string {
 func (s *session) send(event any) error { return s.sendContext(context.Background(), event) }
 
 func (s *session) trySendCloseFor(timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	timer := time.NewTimer(time.Until(deadline))
+	deadline := s.clock.Now().Add(timeout)
+	expired := make(chan struct{})
+	timer := s.clock.AfterFunc(timeout, func() { close(expired) })
 	defer timer.Stop()
 	select {
 	case s.writer <- struct{}{}:
 		defer func() { <-s.writer }()
-	case <-timer.C:
+	case <-expired:
 		return fmt.Errorf("gptlive: waiting for socket writer: %w", context.DeadlineExceeded)
 	}
 	s.mu.Lock()
@@ -2126,8 +2133,19 @@ func (s *session) trySendCloseFor(timeout time.Duration) error {
 	if closed {
 		return ErrClosed
 	}
+	// The socket's deadline is on the session's clock too: a test that runs
+	// Close on its own clock gives the socket that clock.
 	_ = s.conn.SetWriteDeadline(deadline)
 	return s.conn.WriteJSON(simpleEvent{Type: evSessionClose})
+}
+
+// wallClock is a session's clock outside a test: the time package's.
+type wallClock struct{}
+
+func (wallClock) Now() time.Time { return time.Now() }
+
+func (wallClock) AfterFunc(d time.Duration, f func()) interface{ Stop() bool } {
+	return time.AfterFunc(d, f)
 }
 
 func (s *session) emit(event *voice.TalkEvent) {
