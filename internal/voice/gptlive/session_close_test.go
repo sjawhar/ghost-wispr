@@ -122,14 +122,11 @@ type clockSocket struct {
 
 func (c *clockSocket) SetWriteDeadline(at time.Time) error {
 	c.mu.Lock()
-	onClock := c.clock != nil
-	if onClock {
-		c.deadline = at
-	}
-	c.mu.Unlock()
-	if !onClock {
+	defer c.mu.Unlock()
+	if c.clock == nil {
 		return c.Conn.SetWriteDeadline(at)
 	}
+	c.deadline = at
 	return c.Conn.SetWriteDeadline(time.Time{})
 }
 
