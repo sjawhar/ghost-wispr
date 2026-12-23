@@ -165,9 +165,14 @@ func TestAClaimRecordedBeforeAttemptsWereKeptAppliesUntilTheNextStart(t *testing
 			t.Fatal(err)
 		}
 	}
+	// A database from before attempts were kept is from before revisions
+	// were too.
 	for _, stmt := range []string{
 		`ALTER TABLE sessions DROP COLUMN summary_attempt`,
 		`ALTER TABLE summary_batches DROP COLUMN attempt`,
+		`ALTER TABLE sessions DROP COLUMN summary_revision`,
+		`ALTER TABLE summary_batches DROP COLUMN revision`,
+		`DELETE FROM migrations WHERE name = 'summary-revision-of-existing-sessions'`,
 		`INSERT INTO summary_batches(batch_name, session_id, generation) VALUES('batches/old', 'kept', 0), ('batches/old', 'started', 0)`,
 	} {
 		if _, err := store.DB().Exec(stmt); err != nil {

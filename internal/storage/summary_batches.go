@@ -10,12 +10,13 @@ import (
 // of: this unit never submitted it.
 var ErrUnknownSummaryBatch = errors.New("this unit submitted no summary batch job of that name")
 
-// SummaryClaim is a summary batch job's claim of a session's summary: the
-// transcript generation and refined revision its request read
-// (SummaryRead), and the summary attempt it started (StartBatchSummary). The
-// job's result or failure applies only while the generation and the attempt
-// are still the session's (UpdateSummaryAtClaim, FailSummaryAtClaim).
-// Revision is -1 for a claim recorded before revisions were kept.
+// SummaryClaim is the claim of a session's summary by the run that started
+// a summary attempt (StartSummary, a batch job's StartBatchSummary): the
+// transcript generation and refined revision its text was read at
+// (SummaryRead), and the attempt. The run's result or failure applies only
+// while the generation and the attempt are still the session's
+// (UpdateSummaryAtClaim, FailSummaryAtClaim). A batch claim recorded before
+// claims kept their revision has Revision NoRevision.
 type SummaryClaim struct {
 	Generation int
 	Revision   int

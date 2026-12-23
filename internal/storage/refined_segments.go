@@ -76,8 +76,9 @@ func transcriptWithUntimedSegments(q querier, sessionID, refined string) (string
 // leaves them (withErasedVoices), and segments rebuilt from them.
 //
 // The refinement numbers the voices anew, so the session's speaker map, keyed
-// by the old numbers, is cleared, and its summary is owed again (pending)
-// unless one runs now: a running summary that read the old text is refused
+// by the old numbers, is cleared, and the session owes a summary of the
+// refined text (owedSummary); its summary status shows it pending unless one
+// runs now, whose result, read from the old text, is refused
 // (ErrSummaryRevisionMoved). The summary's text stays until the next one.
 func (s *SQLiteStore) PublishRefinementAtGeneration(sessionID, transcript, model string, words []RefinedWord, segments []RefinedSegment, generation int) (int, error) {
 	tx, err := s.db.Begin()
