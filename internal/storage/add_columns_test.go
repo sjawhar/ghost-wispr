@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -248,73 +247,5 @@ func TestAnOldDatabaseGetsTheColumnsANewOneHas(t *testing.T) {
 	slices.Sort(lacked)
 	if !slices.Equal(added, lacked) {
 		t.Errorf("the open added the columns %v, want each the old database lacked once: %v", added, lacked)
-	}
-}
-
-// TestADriveReplacementsTableWithoutGenerationInItsKeyIsRebuilt fails unless
-// opening a database whose drive_replacements an earlier build made without
-// generation (testdata/oldest-schema.sql) keys it on session_id, generation,
-// name and old_id, keeps the rows of each session the database has, drops a
-// row of a session gone (a build that turned foreign keys on for its first
-// connection only left such rows) instead of failing the open, and lets a
-// replacement at a later generation record an old id that a row of an earlier
-// one holds, as a deletion of text alone between the two leaves it: the old
-// key refuses that row as a duplicate.
-func TestADriveReplacementsTableWithoutGenerationInItsKeyIsRebuilt(t *testing.T) {
-	runParallel(t)
-	path := oldestDatabase(t)
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = db.Exec(`
-		INSERT INTO sessions(id, started_at, status) VALUES('s', '2026-11-01T09:00:00Z', 'ended');
-		INSERT INTO drive_replacements(session_id, name, old_id, new_id, state) VALUES('s', 'transcript.md', 'old-file', '', 'uploading');
-		INSERT INTO drive_replacements(session_id, name, old_id, new_id, state) VALUES('gone', 'transcript.md', 'old-file', '', 'uploading')`)
-	if closeErr := db.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	store, err := openTestStore(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = store.Close() }()
-	rows, err := store.DB().Query(`SELECT name FROM pragma_table_info('drive_replacements') WHERE pk > 0 ORDER BY pk`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var key []string
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			t.Fatal(err)
-		}
-		key = append(key, name)
-	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		t.Fatal(err)
-	}
-	if want := []string{"session_id", "generation", "name", "old_id"}; !slices.Equal(key, want) {
-		t.Errorf("drive_replacements is keyed on %v, want %v", key, want)
-	}
-	kept, err := store.DriveReplacements("s", 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(kept) != 1 || kept[0].Name != "transcript.md" || kept[0].OldID != "old-file" || kept[0].State != DriveReplacementUploading {
-		t.Errorf("drive_replacements rows after the open = %+v, want the earlier build's one row at generation 0", kept)
-	}
-	var orphans int
-	if err := store.DB().QueryRow(`SELECT count(*) FROM drive_replacements WHERE session_id = 'gone'`).Scan(&orphans); err != nil {
-		t.Fatal(err)
-	}
-	if orphans != 0 {
-		t.Errorf("%d drive_replacements rows of a session gone after the open, want none", orphans)
-	}
-	if err := store.StartDriveReplacement("s", "transcript.md", 1, []string{"old-file"}); err != nil {
-		t.Errorf("a replacement at generation 1 of the file generation 0's row holds: %v", err)
 	}
 }

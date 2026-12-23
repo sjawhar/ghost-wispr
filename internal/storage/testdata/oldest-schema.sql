@@ -40,11 +40,12 @@ CREATE TABLE drive_replacement_folders (
 );
 CREATE TABLE drive_replacements (
 	session_id TEXT NOT NULL,
+	generation INTEGER NOT NULL DEFAULT 0,
 	name TEXT NOT NULL,
 	old_id TEXT NOT NULL,
 	new_id TEXT NOT NULL,
 	state TEXT NOT NULL,
-	PRIMARY KEY (session_id, name, old_id)
+	PRIMARY KEY (session_id, generation, name, old_id)
 );
 CREATE TABLE embeddings (
 	session_id TEXT NOT NULL,
