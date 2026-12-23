@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/config"
@@ -128,8 +129,13 @@ func TestTheUnitsFunctionsUseGeminisKeywords(t *testing.T) {
 			opened <- err
 		}()
 		settings := srv.Connection(t).Start(t)
-		if err := <-opened; err != nil {
-			t.Fatalf("the Deepgram voice did not open with the unit's functions: %v", err)
+		select {
+		case err := <-opened:
+			if err != nil {
+				t.Fatalf("the Deepgram voice did not open with the unit's functions: %v", err)
+			}
+		case <-time.After(testWait):
+			t.Fatal("the Deepgram voice did not return from Open after SettingsApplied")
 		}
 		t.Cleanup(func() { _ = conv.Close() })
 		google := 0
