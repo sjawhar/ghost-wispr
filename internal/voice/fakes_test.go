@@ -15,9 +15,15 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
+	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent/dgagenttest"
 )
 
-const testWait = 2 * time.Second
+// testWait bounds a wait for something a test is owed: an event, a call, a
+// closed session, a fake's held gate. Each such wait returns as soon as the
+// thing comes, so the bound only guards a hang, and it is the voice test
+// servers' own (dgagenttest.Wait): a loaded host can hold the loop for
+// seconds with nothing wrong.
+const testWait = dgagenttest.Wait
 
 var errFakeCancelled = errors.New("fake playback cancelled")
 

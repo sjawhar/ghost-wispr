@@ -247,7 +247,10 @@ func TestAJournalStalledAtItsCloseDropsWhatItHolds(t *testing.T) {
 	if j.close(100 * time.Millisecond) {
 		t.Fatal("the journal's close reported its writes made while a write hung")
 	}
-	if waited := time.Since(start); waited > testWait {
+	// close's own bound is 100 ms; 2 s leaves a loaded host room to schedule
+	// it, and is no hang guard (testWait), which would hide a close that
+	// waits seconds.
+	if waited := time.Since(start); waited > 2*time.Second {
 		t.Fatalf("close waited %v on a stalled write, past its bound of 100ms", waited)
 	}
 	log.hold.letGo()
