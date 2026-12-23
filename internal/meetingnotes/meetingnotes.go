@@ -169,8 +169,9 @@ func sharedRun(text string, spoken map[string]bool) bool {
 
 // howNamed is how the notes write an attendee's HowNamed.
 var howNamed = map[string]string{
-	storage.NamedMentioned: "named in the meeting",
-	storage.NamedInferred:  "name inferred",
+	storage.NamedMentioned:     "named in the meeting",
+	storage.NamedInferred:      "name inferred",
+	storage.NamedAttendeeNotes: "named in an attendee's notes",
 }
 
 // Markdown is meeting m's notes n as a person reads them: its title, when
