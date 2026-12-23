@@ -386,8 +386,12 @@ func TestPatchConfigRefusesTheRemovedFields(t *testing.T) {
 // setting this build removed (config.RemovedSettingWarnings) is not refused
 // with a 400 that gives the start's warning for it, which names it and what
 // replaced it, if the journal does not get that warning, or if any of the
-// patch is saved. Its control: the warning of voice.engine tts, which a PATCH
-// takes, reaches the same journal.
+// patch is saved. concierge.dispatch_url and concierge.envoy_url moved to
+// voice.dispatch_url and voice.envoy_url: a start reads them from a config
+// file under the new names and warns which file to change, while a PATCH that
+// sends one is refused with a warning that names the new setting. Its
+// control: the warning of voice.engine tts, which a PATCH takes, reaches the
+// same journal.
 func TestPatchConfigWarnsOfEachRemovedSetting(t *testing.T) {
 	var journal bytes.Buffer
 	previous := slog.Default()
@@ -407,21 +411,24 @@ func TestPatchConfigWarnsOfEachRemovedSetting(t *testing.T) {
 		// removed is each removed setting the body sets, with what its
 		// warning says replaced it.
 		removed map[string]string
+		// moved is each moved setting the body sets, with its new name.
+		moved map[string]string
 	}{
-		{`{"concierge":{"model":"vertex/gemini-example"}}`, map[string]string{"concierge.model": "nothing replaces it"}},
-		{`{"concierge":{"dispatch_url":"https://dispatch.example.test"}}`, map[string]string{"concierge.dispatch_url": "set voice.dispatch_url"}},
-		{`{"concierge":{"envoy_url":"http://envoy.example.test:9020"}}`, map[string]string{"concierge.envoy_url": "set voice.envoy_url"}},
+		{body: `{"concierge":{"model":"vertex/gemini-example"}}`, removed: map[string]string{"concierge.model": "nothing replaces it"}},
+		{body: `{"concierge":{"dispatch_url":"https://dispatch.example.test"}}`, moved: map[string]string{"concierge.dispatch_url": "voice.dispatch_url"}},
+		{body: `{"concierge":{"envoy_url":"http://envoy.example.test:9020"}}`, moved: map[string]string{"concierge.envoy_url": "voice.envoy_url"}},
 		{
-			`{"voice":{"enabled":false,"gptlive":{"openai_service_account_id":"sa-example"}},"concierge":{"model":"vertex/gemini-example","envoy_url":"http://envoy.example.test:9020"}}`,
-			map[string]string{"voice.gptlive.openai_service_account_id": "with kind openai_wif", "concierge.model": "nothing replaces it", "concierge.envoy_url": "set voice.envoy_url"},
+			body:    `{"voice":{"enabled":false,"gptlive":{"openai_service_account_id":"sa-example"}},"concierge":{"model":"vertex/gemini-example","envoy_url":"http://envoy.example.test:9020"}}`,
+			removed: map[string]string{"voice.gptlive.openai_service_account_id": "with kind openai_wif", "concierge.model": "nothing replaces it"},
+			moved:   map[string]string{"concierge.envoy_url": "voice.envoy_url"},
 		},
-		{`{"nats_url":"nats://broker.example.test:4222"}`, map[string]string{"nats_url": "use envoy_hub_url instead"}},
-		{`{"envoy_topic":"notifications.legacy"}`, map[string]string{"envoy_topic": "use envoy_hub_url instead"}},
-		{`{"envoy_webhook_url":"https://relay.example.test/webhook/ghostwispr"}`, map[string]string{"envoy_webhook_url": "use envoy_hub_url instead"}},
-		{`{"envoy_webhook_secret_name":"projects/p/secrets/s/versions/2"}`, map[string]string{"envoy_webhook_secret_name": "use envoy_hub_url instead"}},
+		{body: `{"nats_url":"nats://broker.example.test:4222"}`, removed: map[string]string{"nats_url": "use envoy_hub_url instead"}},
+		{body: `{"envoy_topic":"notifications.legacy"}`, removed: map[string]string{"envoy_topic": "use envoy_hub_url instead"}},
+		{body: `{"envoy_webhook_url":"https://relay.example.test/webhook/ghostwispr"}`, removed: map[string]string{"envoy_webhook_url": "use envoy_hub_url instead"}},
+		{body: `{"envoy_webhook_secret_name":"projects/p/secrets/s/versions/2"}`, removed: map[string]string{"envoy_webhook_secret_name": "use envoy_hub_url instead"}},
 		{
-			`{"voice":{"enabled":false},"nats_url":"nats://broker.example.test:4222","envoy_webhook_url":"https://relay.example.test/webhook/ghostwispr"}`,
-			map[string]string{"nats_url": "use envoy_hub_url instead", "envoy_webhook_url": "use envoy_hub_url instead"},
+			body:    `{"voice":{"enabled":false},"nats_url":"nats://broker.example.test:4222","envoy_webhook_url":"https://relay.example.test/webhook/ghostwispr"}`,
+			removed: map[string]string{"nats_url": "use envoy_hub_url instead", "envoy_webhook_url": "use envoy_hub_url instead"},
 		},
 	} {
 		t.Run(tc.body, func(t *testing.T) {
@@ -430,11 +437,27 @@ func TestPatchConfigWarnsOfEachRemovedSetting(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// warnings is the refusal's warning for each setting the body sets.
 			warnings := map[string]string{}
 			for setting, instead := range tc.removed {
-				warnings[setting] = startWarning(t, tc.body, setting)
+				warnings[setting] = startWarning(t, tc.body, setting, setting+" has been removed")
 				if !strings.Contains(warnings[setting], instead) {
 					t.Fatalf("the start's warning for %s does not say %q: %q", setting, instead, warnings[setting])
+				}
+			}
+			var body map[string]any
+			if err := json.Unmarshal([]byte(tc.body), &body); err != nil {
+				t.Fatal(err)
+			}
+			for setting, to := range tc.moved {
+				startWarning(t, tc.body, setting, setting+" has moved to "+to)
+				for _, w := range config.RemovedSettingWarnings(body) {
+					if strings.HasPrefix(w, setting+" has been removed") {
+						warnings[setting] = w
+					}
+				}
+				if !strings.Contains(warnings[setting], "set "+to) {
+					t.Fatalf("a PATCH's warning for %s does not say to set %s: %q", setting, to, warnings[setting])
 				}
 			}
 			var announced atomic.Int32
@@ -449,10 +472,10 @@ func TestPatchConfigWarnsOfEachRemovedSetting(t *testing.T) {
 			}
 			for setting, warning := range warnings {
 				if !strings.Contains(refusal["error"], warning) {
-					t.Errorf("the refusal %q does not give the start's warning for %s, %q", refusal["error"], setting, warning)
+					t.Errorf("the refusal %q does not give the warning for %s, %q", refusal["error"], setting, warning)
 				}
 				if !strings.Contains(journal.String(), strconv.Quote(warning)) {
-					t.Errorf("the journal %q does not give the start's warning for %s, %q", journal.String(), setting, warning)
+					t.Errorf("the journal %q does not give the warning for %s, %q", journal.String(), setting, warning)
 				}
 			}
 			if v := cfgStore.Get().Voice; !v.Enabled || v.Engine != "dgagent" {
@@ -469,9 +492,10 @@ func TestPatchConfigWarnsOfEachRemovedSetting(t *testing.T) {
 	}
 }
 
-// startWarning is the warning a start gives for the removed setting when its
-// config file holds body.
-func startWarning(t *testing.T, body, setting string) string {
+// startWarning is the warning, beginning with prefix, that a start gives for
+// setting when its config file holds body. A warning for a moved setting
+// names that file.
+func startWarning(t *testing.T, body, setting, prefix string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "ghost-wispr.yaml")
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
@@ -482,11 +506,14 @@ func startWarning(t *testing.T, body, setting string) string {
 		t.Fatal(err)
 	}
 	for _, w := range warnings {
-		if strings.HasPrefix(w, setting+" has been removed") {
+		if strings.HasPrefix(w, prefix) {
+			if strings.Contains(prefix, " has moved to ") && !strings.Contains(w, path) {
+				t.Fatalf("the start's warning for the moved %s does not name the file %s: %q", setting, path, w)
+			}
 			return w
 		}
 	}
-	t.Fatalf("a start whose config file holds %s gives no warning for %s: %q", body, setting, warnings)
+	t.Fatalf("a start whose config file holds %s gives no warning for %s that begins %q: %q", body, setting, prefix, warnings)
 	return ""
 }
 
