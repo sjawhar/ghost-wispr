@@ -124,12 +124,7 @@ func dial(t *testing.T, cfg Config, start voice.Start) *opened {
 	if cfg.APIKey == "" {
 		cfg.APIKey = testKey
 	}
-	if cfg.openBound == nil {
-		// Open's handshake bound runs on a clock the rig never moves: the
-		// rig waits for the handshake however long a loaded host takes to
-		// carry it (INFRA-7852). TestOpenGivesUpAtItsHandshakeBound moves it.
-		cfg.openBound = new(openClock).bound
-	}
+	cfg.openBound = new(openClock).bound
 	agent, err := New(&cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
