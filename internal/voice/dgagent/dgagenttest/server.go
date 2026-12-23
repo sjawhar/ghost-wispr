@@ -167,6 +167,16 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 // one never sent.
 func (s *Server) Connection(t testing.TB) *Conn {
 	t.Helper()
+	c, _ := s.ConnectionOrError(t, nil)
+	return c
+}
+
+// ConnectionOrError is Connection, but returns the first error failed
+// delivers when it comes before a connection: a test passes the errors of
+// the Opens it waits on, so an Open that fails before it connects ends the
+// wait with its error rather than at Wait.
+func (s *Server) ConnectionOrError(t testing.TB, failed <-chan error) (*Conn, error) {
+	t.Helper()
 	select {
 	case c := <-s.conns:
 		t.Cleanup(func() {
@@ -175,10 +185,12 @@ func (s *Server) Connection(t testing.TB) *Conn {
 				t.Errorf("the session sent more than %d frames the test did not read", frameBuffer)
 			}
 		})
-		return c
+		return c, nil
+	case err := <-failed:
+		return nil, err
 	case <-time.After(Wait):
 		t.Fatal("no session connected to the Deepgram test server")
-		return nil
+		return nil, nil
 	}
 }
 

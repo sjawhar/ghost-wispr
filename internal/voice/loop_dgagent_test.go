@@ -214,11 +214,8 @@ type dgVoice struct {
 func (v dgVoice) Open(ctx context.Context, s *voice.Start) (voice.Conversation, error) {
 	c, err := v.Agent.Open(ctx, s)
 	if err != nil {
-		v.r.mu.Lock()
-		v.r.openErr = err
-		v.r.mu.Unlock()
 		select {
-		case v.r.opened <- nil:
+		case v.r.openFailed <- err:
 		default:
 		}
 		return nil, err
@@ -258,13 +255,15 @@ type dgRig struct {
 	device    audio.PlaybackStream // the Output's stream; nil is a paced device with no position account, so no audible end
 	l         *voice.Loop
 	opened    chan *observed
-	wrap      func(*observed) voice.Conversation
+	// openFailed has the error of each Open of the loop that failed, so a
+	// wait for a session ends with it.
+	openFailed chan error
+	wrap       func(*observed) voice.Conversation
 	// ignoreHold breaks the session on purpose, for a check's control: it
 	// ignores HoldAudio(true).
 	ignoreHold bool
 
 	mu       sync.Mutex
-	openErr  error // the loop's last failed Open, which a nil on opened announces
 	closings int
 	start    float64
 	lines    []string
@@ -278,6 +277,7 @@ func newDGRig(t *testing.T, change func(*dgRig)) *dgRig {
 		tools: newHeldTools(), opened: make(chan *observed, 4),
 	}
 	r.functions = r.tools
+	r.openFailed = make(chan error, 4)
 	if change != nil {
 		change(r)
 	}
@@ -345,21 +345,27 @@ func (r *dgRig) hear(text string) {
 func (r *dgRig) wake(question string) *dgConn {
 	r.t.Helper()
 	r.hear("Wispr, " + question)
-	conn := r.server.Connection(r.t)
+	conn, err := r.connection()
+	if err != nil {
+		r.t.Fatalf("the loop's Open failed: %v", err)
+	}
 	c := &dgConn{Conn: conn, settings: conn.Start(r.t)}
 	select {
 	case c.obs = <-r.opened:
-	case <-time.After(dgagenttest.Wait):
-		r.t.Fatal("the loop did not get the opened session")
-	}
-	if c.obs == nil {
-		r.mu.Lock()
-		err := r.openErr
-		r.mu.Unlock()
+	case err := <-r.openFailed:
 		r.t.Fatalf("the loop's Open failed: %v", err)
+	case <-time.After(liveWait):
+		r.t.Fatal("the loop did not get the opened session")
 	}
 	go c.collect()
 	return c
+}
+
+// connection waits for the session the loop's Open connects, or for that
+// Open's error when it fails before it connects.
+func (r *dgRig) connection() (*dgagenttest.Conn, error) {
+	r.t.Helper()
+	return r.server.ConnectionOrError(r.t, r.openFailed)
 }
 
 // quietPastWork runs the clock past the wait that ends an exchange whose
@@ -416,6 +422,27 @@ func (r *dgRig) timing() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return slices.Clone(r.lines)
+}
+
+// refusedTools is heldTools with one function whose schema a google think
+// entry cannot carry (enum), so the Deepgram voice refuses its Settings
+// before it connects.
+type refusedTools struct{ *heldTools }
+
+func (refusedTools) Functions() []tools.Function {
+	params := json.RawMessage(`{"type":"object","properties":{"kind":{"type":"string","enum":["a"]}}}`)
+	return []tools.Function{{Name: "refused", Description: "A function Deepgram's google entry cannot declare.", Parameters: params}}
+}
+
+// TestTheRigsWaitEndsWithAnOpenThatFailsBeforeItConnects fails if the rig's
+// wait for a session outlasts an Open that failed before it connected: the
+// wait must end with that Open's error, not at liveWait.
+func TestTheRigsWaitEndsWithAnOpenThatFailsBeforeItConnects(t *testing.T) {
+	r := newDGRig(t, func(r *dgRig) { r.functions = refusedTools{r.tools} })
+	r.hear("Wispr, what is happening?")
+	if _, err := r.connection(); err == nil || !strings.Contains(err.Error(), `"enum"`) {
+		t.Fatalf("the rig's wait for a session ended with %v, want the Open's refusal of the enum keyword", err)
+	}
 }
 
 // --- c-dgagent ---

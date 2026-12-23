@@ -15,6 +15,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
+	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent/dgagenttest"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive/gptlivetest"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
@@ -26,7 +27,12 @@ import (
 // gptlivetest's fake Live server, with the loop's test clock. Package voice
 // holds the same names over fake voices of both lifecycles.
 
-const liveWait = 3 * time.Second
+// liveWait bounds a wait for something a test over a real voice session is
+// owed: an event, a call, a journal line, a closed socket. Each such wait
+// returns as soon as the thing comes, so the bound only guards a hang, and
+// it is the test servers' own (dgagenttest.Wait): a loaded host can hold the
+// loop or a session for seconds with nothing wrong.
+const liveWait = dgagenttest.Wait
 
 // speechEndWait is how long a test waits for a GPT-Live speech to end once its
 // loud audio was queued on the stream: GPT-Live ends a speech only at the

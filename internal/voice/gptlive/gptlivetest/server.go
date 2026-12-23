@@ -26,7 +26,11 @@ const (
 	ResponseItemCreate = "response.item.create"
 	ResponseCreate     = "response.create"
 
-	defaultWait         = 3 * time.Second
+	// defaultWait bounds a wait for something a test is owed: a connection,
+	// a client event, the stream's queued audio. The wait returns as soon as
+	// that comes, so the bound is long enough for a race build on loaded
+	// CPUs, as dgagenttest.Wait is.
+	defaultWait         = 60 * time.Second
 	liveSessionEndpoint = "/v1/live/sessions"
 )
 
