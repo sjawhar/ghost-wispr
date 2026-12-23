@@ -31,10 +31,10 @@ func (r *deliveryPropertyRecorder) AddVoiceItem(item storage.VoiceItem) (int64, 
 	return r.fakeLoopRecorder.AddVoiceItem(item)
 }
 
-func (r *deliveryPropertyRecorder) SetVoiceDelivery(id int64, text, status string, held bool, exchange int, from, to time.Time) (bool, error) {
+func (r *deliveryPropertyRecorder) SetVoiceDelivery(id int64, text, status string, held bool, exchange int, speech uint64, from, to time.Time) (bool, error) {
 	r.mu2.Lock()
 	defer r.mu2.Unlock()
-	return r.fakeLoopRecorder.SetVoiceDelivery(id, text, status, held && r.active, exchange, from, to)
+	return r.fakeLoopRecorder.SetVoiceDelivery(id, text, status, held && r.active, exchange, speech, from, to)
 }
 
 func (r *deliveryPropertyRecorder) ClearHeld(session string) error {
@@ -169,7 +169,7 @@ func TestDeliveryContractProperty(t *testing.T) {
 					for _, key := range strings.Split(strings.TrimSuffix(row.Text, "|"), "|") {
 						f, ok := expected[key]
 						if !ok || observed[key] || row.Status != f.status || row.Held != (active && f.status == "delivery_held") ||
-							row.Exchange != f.exchange || row.HeardFrom == nil || row.HeardTo == nil ||
+							row.Exchange != f.exchange || row.Speech != f.speech || row.HeardFrom == nil || row.HeardTo == nil ||
 							!row.HeardFrom.Equal(f.from) || !row.HeardTo.Equal(f.to) {
 							t.Fatalf("row %+v contains fragment %q with model %+v, seen=%t", row, key, f, observed[key])
 						}

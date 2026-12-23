@@ -30,7 +30,7 @@ type Start struct {
 // Seed is the saved context of a conversation.
 type Seed struct {
 	Turns  []SeedTurn
-	Held   []storage.VoiceItem
+	Held   []storage.HeldResultRows
 	Recent []TurnText
 }
 
@@ -108,9 +108,9 @@ type Recorder interface {
 	SetVoiceItem(int64, *storage.VoiceItemUpdate) error
 	SetVoiceItemText(int64, string) error
 	VoiceItems(string) ([]storage.VoiceItem, error)
-	SetVoiceDelivery(int64, string, string, bool, int, time.Time, time.Time) (bool, error)
+	SetVoiceDelivery(int64, string, string, bool, int, uint64, time.Time, time.Time) (bool, error)
 	ClearHeld(string) error
-	ClearHeldResult(int64) error
+	ClearHeldResult([]int64) error
 	VoiceItemByEvent(string) (storage.VoiceItem, bool, error)
 	MarkVoiceReplyAnnounced(int64, time.Time) (bool, error)
 	VoiceReplyByEvent(string) (storage.VoiceItem, bool, error)

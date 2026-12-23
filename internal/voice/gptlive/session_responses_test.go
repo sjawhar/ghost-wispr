@@ -467,7 +467,7 @@ func TestTheSeedKeepsTheRoomWithinTheBound(t *testing.T) {
 		SessionID: "recording-1",
 		Out:       fixture.output,
 		Seed: voice.Seed{
-			Held:   []storage.VoiceItem{{Held: true, Text: "The held result is not seeded."}},
+			Held:   []storage.HeldResultRows{{Text: "The held result is not seeded."}},
 			Recent: []voice.TurnText{{Speaker: 7, Text: "The recent room turn must remain."}},
 		},
 	}

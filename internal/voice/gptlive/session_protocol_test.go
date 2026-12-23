@@ -347,7 +347,7 @@ func TestSavedStartsWithSeedTurnsOnly(t *testing.T) {
 		Out:       fixture.output,
 		Seed: voice.Seed{
 			Turns:  []voice.SeedTurn{{Role: "user", Text: "Saved turn."}},
-			Held:   []storage.VoiceItem{{Text: "Held result."}},
+			Held:   []storage.HeldResultRows{{Text: "Held result."}},
 			Recent: []voice.TurnText{{Text: "Recent room text."}},
 		},
 	}

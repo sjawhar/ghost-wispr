@@ -3,9 +3,11 @@ package voice
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -356,10 +358,36 @@ func TestGenuineLateAnswerSeedsReplacementConversation(t *testing.T) {
 	c.endEvents()
 	eventually(t, "the first conversation to close", c.isClosed)
 	next := r.wake("what is held")
-	if !slices.ContainsFunc(next.start.Seed.Held, func(item storage.VoiceItem) bool {
-		return item.Text == "The bridge is ready." && item.Status != storage.VoiceDeliveryUnknown
-	}) {
+	if !slices.ContainsFunc(next.start.Seed.Held, func(result storage.HeldResultRows) bool { return result.Text == "The bridge is ready." }) {
 		t.Fatalf("replacement seed did not hold the late answer: %+v", next.start.Seed.Held)
+	}
+}
+
+// TestANewSessionIsSeededAHeldAnswerInPiecesAsOne fails if a conversation
+// that opens after a late answer was held in pieces is seeded a held result
+// for each piece, as the Deepgram agent then gives each to its model as an
+// answer of its own, or with the pieces' words joined otherwise than the
+// voice said them.
+func TestANewSessionIsSeededAHeldAnswerInPiecesAsOne(t *testing.T) {
+	runParallel(t)
+	r, rec, _ := heldRig(t)
+	c := r.wake("what happened")
+	c.setPending(1)
+	r.quietPastWork()
+	sayHeldInPieces(t, r, c, "Merged", " the", " refact", "oring.")
+	if held := heldTexts(rec); len(held) < 2 {
+		t.Fatalf("control: the late answer is held as %q, want several rows", held)
+	}
+	c.send(TalkEvent{Kind: Closed})
+	c.endEvents()
+	eventually(t, "the first conversation to close", c.isClosed)
+	next := r.wake("what is held")
+	var seeded []string
+	for _, result := range next.start.Seed.Held {
+		seeded = append(seeded, result.Text)
+	}
+	if want := []string{"Merged the refactoring."}; !slices.Equal(seeded, want) {
+		t.Fatalf("the new conversation was seeded the held results %q, want %q", seeded, want)
 	}
 }
 
@@ -413,6 +441,379 @@ func TestALateAnswerIsHeldAndPlaysOnGoAhead(t *testing.T) {
 	if light.lit() {
 		t.Fatal("LED 2 still flashes once the room heard the only held result")
 	}
+}
+
+// sayHeldInPieces has c say pieces as one speech while its audio is held, as
+// GPT-Live reports a late answer: each piece is decided held on its own and
+// written to the record before the next one comes.
+func sayHeldInPieces(t *testing.T, r *loopRig, c *fakeTalk, pieces ...string) {
+	t.Helper()
+	id := c.nextSpeech()
+	if !c.send(TalkEvent{Kind: SpeechStarted, Speech: id}) {
+		t.Fatal("the loop did not take the speech's start")
+	}
+	for i, text := range pieces {
+		key := fmt.Sprintf("piece-%d-%d", id, i)
+		if !c.send(TalkEvent{Kind: Said, Text: text, Speech: id, Fragment: key}) ||
+			!c.send(TalkEvent{Kind: Delivered, Speech: id, Fragments: []string{key}, Outcome: OutcomeHeld}) {
+			t.Fatalf("the loop did not take piece %q", text)
+		}
+		r.clock.Advance(loopSaidSettle)
+		drainRecord(t, r)
+	}
+	if !c.send(TalkEvent{Kind: SpeechEnded, Speech: id}) {
+		t.Fatal("the loop did not take the speech's end")
+	}
+	drainRecord(t, r)
+}
+
+// heldTexts is the text of each row the record still holds.
+func heldTexts(rec *heldRecorder) []string {
+	rows := heldRows(rec)
+	out := make([]string, 0, len(rows))
+	for i := range rows {
+		out = append(out, rows[i].Text)
+	}
+	return out
+}
+
+// TestAHeldAnswerInPiecesEndsOnceTheRoomHeardIt fails if a late answer that
+// the voice said in pieces, each held on its own, still waits once the room
+// heard the voice say most of its words in other words: the record still
+// holds a piece the voice did not say again ("Posted:") or one with no word
+// ("-"), or LED 2 still flashes. Its controls: the answer is held in several
+// rows and lights LED 2, and an answer of other words leaves it waiting.
+func TestAHeldAnswerInPiecesEndsOnceTheRoomHeardIt(t *testing.T) {
+	runParallel(t)
+	r, rec, light := heldRig(t)
+	c := r.wake("post a note on XYZ-37")
+	c.setPending(1)
+	r.quietPastWork()
+	sayHeldInPieces(t, r, c, "Posted:", " XYZ", "-", "three", " seven.")
+	if held := heldTexts(rec); len(held) < 2 || !light.lit() {
+		t.Fatalf("control: the late answer is held as %q with LED 2 lit %v, want several rows and LED 2 lit", held, light.lit())
+	}
+	r.hear("Wispr, go ahead", true)
+	eventually(t, "audio released for the next exchange", func() bool { return !c.isHeld() })
+	c.say(t, "The budget is fine.")
+	drainRecord(t, r)
+	if len(heldTexts(rec)) == 0 || !light.lit() {
+		t.Fatalf("control: an answer of other words ended the held answer (held %q, LED 2 %v)", heldTexts(rec), light.lit())
+	}
+	c.say(t, "Your note on XYZ-37 is up.")
+	drainRecord(t, r)
+	if held := heldTexts(rec); len(held) != 0 || light.lit() {
+		t.Fatalf("once the room heard the answer, the record holds %q and LED 2 lit is %v; want nothing held and LED 2 off", held, light.lit())
+	}
+}
+
+// TestAHeldAnswerSplitMidWordEndsOnceTheRoomHeardIt fails if a late answer
+// whose pieces split words, as GPT-Live's transcript deltas do, still waits
+// once the room heard the voice say it word for word: its pieces read as
+// words no one said ("brid", "ge"), a space the voice sent as a piece of its
+// own is lost ("bridgeis"), or LED 2 still flashes. Its controls: pieces split
+// between words end the same, and split pieces of an answer the room did not
+// hear keep waiting.
+func TestAHeldAnswerSplitMidWordEndsOnceTheRoomHeardIt(t *testing.T) {
+	runParallel(t)
+	for _, tc := range []struct {
+		name   string
+		pieces []string
+		heard  string
+		ends   bool
+	}{
+		{"pieces split words", []string{"The brid", "ge is rea", "dy."}, "The bridge is ready.", true},
+		{"a word in three pieces", []string{"The brid", "g", "e is rea", "dy."}, "The bridge is ready.", true},
+		{"a word split after a filler word", []string{"Merged", " the", " refact", "oring."}, "Merged the refactoring.", true},
+		{"a space in a piece of its own", []string{"The bridge", " ", "is ready."}, "The bridge is ready.", true},
+		{"control: pieces split between words", []string{"The bridge", " is", " ready."}, "The bridge is ready.", true},
+		{"control: split pieces, other words heard", []string{"The brid", "ge is rea", "dy."}, "The budget is fine.", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, rec, light := heldRig(t)
+			c := r.wake("check the bridge")
+			c.setPending(1)
+			r.quietPastWork()
+			sayHeldInPieces(t, r, c, tc.pieces...)
+			if held := heldTexts(rec); len(held) < 2 || !light.lit() {
+				t.Fatalf("control: held %q, LED 2 lit %v", held, light.lit())
+			}
+			r.hear("Wispr, go ahead", true)
+			eventually(t, "audio released", func() bool { return !c.isHeld() })
+			c.say(t, tc.heard)
+			drainRecord(t, r)
+			held := heldTexts(rec)
+			if ended := len(held) == 0 && !light.lit(); ended != tc.ends {
+				t.Fatalf("the room heard %q: the record holds %q and LED 2 lit is %v; want ended %v", tc.heard, held, light.lit(), tc.ends)
+			}
+		})
+	}
+}
+
+// pendingSaid returns the said rows of rec still waiting for their delivery
+// decision.
+func pendingSaid(rec *heldRecorder) []storage.VoiceItem {
+	var out []storage.VoiceItem
+	items := rec.all()
+	for i := range items {
+		if items[i].Kind == "said" && items[i].Status == storage.VoiceDeliveryPending {
+			out = append(out, items[i])
+		}
+	}
+	return out
+}
+
+// TestASpaceBeforeAnotherSpeechStartsStillJoinsItsAnswer fails if a space
+// GPT-Live sent as a piece of its own is lost when another speech starts
+// before the answer's next piece: the answer then reads "Helloworld.".
+func TestASpaceBeforeAnotherSpeechStartsStillJoinsItsAnswer(t *testing.T) {
+	runParallel(t)
+	r, rec, _ := heldRig(t)
+	c := r.wake("what happened")
+	c.setPending(1)
+	r.quietPastWork()
+	const answer, other = 501, 502
+	held := func(key, text string) {
+		t.Helper()
+		if !c.send(TalkEvent{Kind: Said, Speech: answer, Fragment: key, Text: text}) ||
+			!c.send(TalkEvent{Kind: Delivered, Speech: answer, Fragments: []string{key}, Outcome: OutcomeHeld}) {
+			t.Fatalf("the loop did not take piece %q", text)
+		}
+		r.clock.Advance(loopSaidSettle)
+		drainRecord(t, r)
+	}
+	c.send(TalkEvent{Kind: SpeechStarted, Speech: answer})
+	held("hello", "Hello")
+	held("space", " ")
+	c.send(TalkEvent{Kind: SpeechStarted, Speech: other})
+	held("world", "world.")
+	if got, want := storage.HeldResultTexts(rec.all()), []string{"Hello world."}; !slices.Equal(got, want) {
+		t.Fatalf("held results = %q, want %q", got, want)
+	}
+}
+
+// TestAPendingAnswerIsJoinedWhateverOrderItsPiecesAreDecidedIn fails if a
+// late answer written while undecided, then decided piece by piece in any
+// order, leaves a row undecided (a split that leaves a written row a space
+// alone, which then held words another row holds too), or joins its pieces
+// otherwise than the voice sent them (a space decided after the next piece's
+// row was written, "The bridgeis ready.").
+func TestAPendingAnswerIsJoinedWhateverOrderItsPiecesAreDecidedIn(t *testing.T) {
+	runParallel(t)
+	pieces := []string{"The bridge", " ", "is ready."}
+	for _, order := range [][]int{{0, 1, 2}, {2, 1, 0}, {1, 0, 2}, {0, 2, 1}} {
+		t.Run(fmt.Sprint(order), func(t *testing.T) {
+			r, rec, _ := heldRig(t)
+			c := r.wake("check the bridge")
+			c.setPending(1)
+			r.quietPastWork()
+			const speech = 601
+			c.send(TalkEvent{Kind: SpeechStarted, Speech: speech})
+			for i, text := range pieces {
+				if !c.send(TalkEvent{Kind: Said, Speech: speech, Fragment: fmt.Sprint(i), Text: text}) {
+					t.Fatalf("the loop did not take piece %q", text)
+				}
+			}
+			r.clock.Advance(loopSaidSettle)
+			drainRecord(t, r)
+			if n := len(pendingSaid(rec)); n != 1 {
+				t.Fatalf("control: the undecided answer is in %d pending rows, want 1: %+v", n, rec.all())
+			}
+			for _, i := range order {
+				if !c.send(TalkEvent{Kind: Delivered, Speech: speech, Fragments: []string{fmt.Sprint(i)}, Outcome: OutcomeHeld}) {
+					t.Fatalf("the loop did not take the decision of piece %d", i)
+				}
+				r.clock.Advance(loopSaidSettle)
+				drainRecord(t, r)
+			}
+			if pending := pendingSaid(rec); len(pending) != 0 {
+				t.Fatalf("decided pieces left rows pending: %+v", pending)
+			}
+			if got, want := storage.HeldResultTexts(rec.all()), []string{"The bridge is ready."}; !slices.Equal(got, want) {
+				t.Fatalf("held results = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// TestAWakeTellsAHeldAnswerInPiecesAsOneResult fails if the voice is told, at
+// a wake, a late answer it said in pieces as a held result for each piece the
+// record keeps, not as one, or with a space inside a word a piece split.
+func TestAWakeTellsAHeldAnswerInPiecesAsOneResult(t *testing.T) {
+	runParallel(t)
+	r, _, _ := heldRig(t)
+	c := r.wake("post a note on XYZ-37")
+	c.setPending(1)
+	r.quietPastWork()
+	sayHeldInPieces(t, r, c, "Post", "ed:", " XYZ", "-", "three", " seven.")
+	from := len(c.contextsNow())
+	r.hear("Wispr, go ahead", true)
+	var told string
+	eventually(t, "the held results told at the wake", func() bool {
+		for _, s := range c.contextsNow()[from:] {
+			if strings.Contains(s, "XYZ") {
+				told = s
+				return true
+			}
+		}
+		return false
+	})
+	if want := HeldResultsContext([]string{"Posted: XYZ-three seven."}); told != want {
+		t.Fatalf("the voice was told %q, want %q", told, want)
+	}
+}
+
+// TestAHeldAnswerOfNoWordsEndsOnceTheRoomHearsTheVoice fails if a late
+// answer that holds no content word still waits, with LED 2 flashing, once
+// the room heard the voice speak after it: no words of Wispr can hold most of
+// none. Its control: the answer is held and lights LED 2 until then.
+func TestAHeldAnswerOfNoWordsEndsOnceTheRoomHearsTheVoice(t *testing.T) {
+	runParallel(t)
+	r, rec, light := heldRig(t)
+	c := r.wake("what happened")
+	c.setPending(1)
+	r.quietPastWork()
+	sayHeldInPieces(t, r, c, "So,", " it", " is.")
+	if held := heldTexts(rec); len(held) == 0 || !light.lit() {
+		t.Fatalf("control: the late answer is held as %q with LED 2 lit %v, want it held and LED 2 lit", held, light.lit())
+	}
+	r.hear("Wispr, go ahead", true)
+	eventually(t, "audio released for the next exchange", func() bool { return !c.isHeld() })
+	c.say(t, "The budget is fine.")
+	drainRecord(t, r)
+	if held := heldTexts(rec); len(held) != 0 || light.lit() {
+		t.Fatalf("once the room heard the voice after the answer, the record holds %q and LED 2 lit is %v; want nothing held and LED 2 off", held, light.lit())
+	}
+}
+
+// TestTwoHeldAnswersOfOneExchangeEndOnlyAsTheRoomHearsEach fails if a late
+// answer stops waiting once the room heard another late answer of the same
+// exchange: the record holds nothing of "Zed closed.", LED 2 is off, or the
+// next wake does not tell the voice of it, although the room never heard it.
+// Its control: once the room hears it too, nothing waits.
+func TestTwoHeldAnswersOfOneExchangeEndOnlyAsTheRoomHearsEach(t *testing.T) {
+	runParallel(t)
+	r, rec, light := heldRig(t)
+	c := r.wake("two things")
+	c.setPending(1)
+	r.quietPastWork()
+	sayHeldInPieces(t, r, c, "The nightly build", " is green on every runner today.")
+	sayHeldInPieces(t, r, c, "Zed", " closed.")
+	r.hear("Wispr, go ahead", true)
+	eventually(t, "audio released for the next exchange", func() bool { return !c.isHeld() })
+	c.say(t, "The nightly build is green on every runner today.")
+	drainRecord(t, r)
+	if held := heldTexts(rec); !slices.Equal(held, []string{"Zed", " closed."}) || !light.lit() {
+		t.Fatalf("once the room heard only the first answer, the record holds %q and LED 2 lit is %v; want the second answer held and LED 2 lit", held, light.lit())
+	}
+	c.setPending(0)
+	r.quiet()
+	from := len(c.contextsNow())
+	r.hear("Wispr, anything else?", true)
+	want := HeldResultsContext([]string{"Zed closed."})
+	eventually(t, "the next wake tells the voice the answer the room has not heard", func() bool {
+		return slices.Contains(c.contextsNow()[from:], want)
+	})
+	c.say(t, "Zed is closed.")
+	drainRecord(t, r)
+	if held := heldTexts(rec); len(held) != 0 || light.lit() {
+		t.Fatalf("control: once the room heard both answers, the record holds %q and LED 2 lit is %v", held, light.lit())
+	}
+}
+
+// clearFailingRecorder refuses, once, the first end of a held result that
+// names row fail, and ends none of its rows then.
+type clearFailingRecorder struct {
+	*heldRecorder
+	fail   atomic.Int64
+	failed atomic.Bool
+}
+
+func (r *clearFailingRecorder) ClearHeldResult(ids []int64) error {
+	if slices.Contains(ids, r.fail.Load()) && r.failed.CompareAndSwap(false, true) {
+		return errors.New("store unavailable")
+	}
+	return r.heldRecorder.ClearHeldResult(ids)
+}
+
+// TestAFailedEndLeavesTheWholeHeldAnswerWaiting fails if a write that cannot
+// end a held answer the room heard ends some of its rows and leaves the
+// others, which then wait as an answer of their own that the room may never
+// hear again. Its controls: the write was refused, and the room hearing the
+// answer again ends it whole.
+func TestAFailedEndLeavesTheWholeHeldAnswerWaiting(t *testing.T) {
+	runParallel(t)
+	r, rec, light := heldRig(t)
+	failing := &clearFailingRecorder{heldRecorder: rec}
+	r.l.cfg.Recorder = failing
+	c := r.wake("post a note on XYZ-37")
+	c.setPending(1)
+	r.quietPastWork()
+	sayHeldInPieces(t, r, c, "Posted:", " XYZ", "-", "three", " seven.")
+	rows := heldRows(rec)
+	if len(rows) < 2 {
+		t.Fatalf("control: the late answer is held in %d rows, want several", len(rows))
+	}
+	failing.fail.Store(rows[1].ID)
+	r.hear("Wispr, go ahead", true)
+	eventually(t, "audio released for the next exchange", func() bool { return !c.isHeld() })
+	c.say(t, "Your note on XYZ-37 is up.")
+	drainRecord(t, r)
+	if !failing.failed.Load() {
+		t.Fatal("control: no end of the held answer was refused")
+	}
+	if held := heldTexts(rec); len(held) != len(rows) || !light.lit() {
+		t.Fatalf("after a refused end, the record holds %q of its %d rows and LED 2 lit is %v; want every row held and LED 2 lit", held, len(rows), light.lit())
+	}
+	c.say(t, "Your note on XYZ-37 is up.")
+	drainRecord(t, r)
+	if held := heldTexts(rec); len(held) != 0 || light.lit() {
+		t.Fatalf("control: the room heard the answer again, the record holds %q and LED 2 lit is %v", held, light.lit())
+	}
+}
+
+// TestAReplyIsTimedByItsArrivalOnTheUnit fails if an agent's reply is timed
+// by the sender's clock: 5 s ahead, the voice telling the room the reply just
+// after it arrived does not end it, and LED 2 flashes on; 5 s behind, words
+// the room heard before it arrived end it, though the room has not heard it.
+func TestAReplyIsTimedByItsArrivalOnTheUnit(t *testing.T) {
+	runParallel(t)
+	t.Run("sender's clock ahead", func(t *testing.T) {
+		r, rec, light := heldRig(t)
+		c := r.wake("check the bridge")
+		m := message()
+		m.IssuedAt = r.clock.Now().Add(5 * time.Second)
+		if err := r.l.Deliver(context.Background(), m); err != nil {
+			t.Fatal(err)
+		}
+		if held := heldTexts(rec); len(held) != 1 || !light.lit() {
+			t.Fatalf("control: the reply is held as %q with LED 2 lit %v", held, light.lit())
+		}
+		r.clock.Advance(time.Second)
+		c.say(t, "The bridge is ready.")
+		drainRecord(t, r)
+		if held := heldTexts(rec); len(held) != 0 || light.lit() {
+			t.Fatalf("the room heard the reply after it arrived, yet the record holds %q and LED 2 lit is %v", held, light.lit())
+		}
+	})
+	t.Run("sender's clock behind", func(t *testing.T) {
+		r, rec, light := heldRig(t)
+		c := r.wake("check the bridge")
+		c.say(t, "The bridge is ready.")
+		drainRecord(t, r)
+		r.clock.Advance(time.Second)
+		m := message()
+		m.IssuedAt = r.clock.Now().Add(-5 * time.Second)
+		if err := r.l.Deliver(context.Background(), m); err != nil {
+			t.Fatal(err)
+		}
+		r.clock.Advance(time.Second)
+		c.say(t, "The budget is fine.")
+		drainRecord(t, r)
+		if held := heldTexts(rec); len(held) != 1 || !light.lit() {
+			t.Fatalf("the room heard nothing of the reply after it arrived, yet the record holds %q and LED 2 lit is %v; want it held and LED 2 lit", held, light.lit())
+		}
+	})
 }
 
 // TestGoAheadIsToldOnlyTheUnheardResult fails if the voice, on "Wispr, go
