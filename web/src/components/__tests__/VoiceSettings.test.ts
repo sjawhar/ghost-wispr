@@ -52,9 +52,9 @@ describe('VoiceSettings', () => {
     await waitFor(() => expect(configState.config?.voice.engine).toBe(engine))
   })
 
-  // The voice's read-back and POST /api/tts/speak speak with tts.model under
-  // either voice.
-  it('offers the text-to-speech model and voice for the read-back, not a Gemini or Aura choice', () => {
+  // POST /api/tts/speak speaks with tts.model, which the voice page keeps
+  // under either voice.
+  it('offers the text-to-speech model and voice for other speech, not a Gemini or Aura choice', () => {
     render(VoiceSettings, { config })
 
     expect((screen.getByLabelText('Text-to-speech model') as HTMLInputElement).value).toBe(
@@ -62,7 +62,7 @@ describe('VoiceSettings', () => {
     )
     expect((screen.getByLabelText('Text-to-speech voice') as HTMLInputElement).value).toBe('Kore')
     expect(
-      screen.getByText(/^The voice's read-back and other speech \(POST \/api\/tts\/speak\) speak/),
+      screen.getByText(/^Other speech \(POST \/api\/tts\/speak\) speaks with it/),
     ).toBeTruthy()
     expect(screen.queryByLabelText('Gemini')).toBeNull()
     expect(screen.queryByLabelText('Aura')).toBeNull()

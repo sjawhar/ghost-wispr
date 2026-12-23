@@ -288,7 +288,7 @@ func TestTheJudgeReadsTheRequestAndMustAgree(t *testing.T) {
 // fail closed); or if it refuses a judge that shares the maker of a model a
 // run only compares, or of a voice it does not run; or if it resolves the
 // judge as anything but summarization.model, so that a judge on Anthropic's
-// Messages API, which the summary takes and the Concierge did not, is
+// Messages API, which the summary takes, is
 // refused. A chat model and a reasoning model of one maker are one maker's.
 // It runs in a process of its own (runInOwnProcess): its units set the
 // environment (unitEnv) and the providers every replay reads (unitProviders).

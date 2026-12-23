@@ -71,8 +71,8 @@ type Embedding struct {
 	Model string `yaml:"model"`
 }
 
-// TTS is text-to-speech: the provider/model and voice that the voice's
-// read-back and POST /api/tts/speak speak with.
+// TTS is text-to-speech: the provider/model and voice that POST
+// /api/tts/speak speaks with.
 type TTS struct {
 	Model     string `yaml:"model"`      // provider/model; "" turns text-to-speech off
 	Voice     string `yaml:"voice"`      // "" is the model's default voice

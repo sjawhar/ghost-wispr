@@ -143,8 +143,8 @@ summarization:
 # embedding:
 #   model: openai/text-embedding-3-small
 
-# Text-to-speech, for the voice's read-back and POST /api/tts/speak; "" turns it off. voice "" is
-# the model's default voice (README "Model providers").
+# Text-to-speech, for POST /api/tts/speak; "" turns it off. voice "" is the model's default voice
+# (README "Model providers").
 # tts:
 #   model: openai/gpt-4o-mini-tts
 #   voice: marin

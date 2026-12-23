@@ -392,9 +392,10 @@ began with a key a save has since replaced is not kept as the provider's last ch
 These settings are gone, and setting one does nothing: a start that finds one in the config file,
 the environment or the `.env` file beside the config warns and names what replaced it. A
 `PATCH /api/config` that sends one of them answers 400 and saves nothing; its body and the journal
-give the same warning. The one exception is the value `voice.engine: tts`, which a start and a
-`PATCH /api/config` both take, with a warning, as the row for it says. The last three rows are
-fields of the HTTP API; a `PATCH /api/config` that sends one answers 400.
+give the same warning. Two exceptions, as their rows say: the value `voice.engine: tts`, which a
+start and a `PATCH /api/config` both take with a warning, and `concierge.dispatch_url` and
+`concierge.envoy_url` in a config file, which a start reads under their new names. The last three
+rows are fields of the HTTP API; a `PATCH /api/config` that sends one answers 400.
 
 | Removed | What replaced it |
 |---------|------------------|
@@ -412,7 +413,7 @@ fields of the HTTP API; a `PATCH /api/config` that sends one answers 400.
 | `GHOST_WISPR_TTS_PROVIDER`, `GHOST_WISPR_VOICE_TTS_ENGINE`, `GHOST_WISPR_VOICE_TTS_MODEL`, `GHOST_WISPR_VOICE_TTS_VOICE` | `GHOST_WISPR_TTS_MODEL`, `GHOST_WISPR_TTS_VOICE` |
 | `GHOST_WISPR_TTS_API_KEY`, and any `GHOST_WISPR_..._API_KEY` that no provider's `auth.env` names | The variable a provider's `auth.env` names |
 | `concierge.model`, `GHOST_WISPR_CONCIERGE_MODEL` | Nothing: the voices word their own answers |
-| `concierge.dispatch_url`, `concierge.envoy_url`, `GHOST_WISPR_CONCIERGE_DISPATCH_URL`, `GHOST_WISPR_CONCIERGE_ENVOY_URL` | `voice.dispatch_url`, `voice.envoy_url`, `GHOST_WISPR_VOICE_DISPATCH_URL`, `GHOST_WISPR_VOICE_ENVOY_URL` |
+| `concierge.dispatch_url`, `concierge.envoy_url`, `GHOST_WISPR_CONCIERGE_DISPATCH_URL`, `GHOST_WISPR_CONCIERGE_ENVOY_URL` | `voice.dispatch_url`, `voice.envoy_url`, `GHOST_WISPR_VOICE_DISPATCH_URL`, `GHOST_WISPR_VOICE_ENVOY_URL`. A config file or `ghost-wispr.local.yaml` that still names `concierge.dispatch_url` or `concierge.envoy_url` is read as naming the new setting in that file, unless the file names the new one too, and the start warns which file to change. The two variables are not read |
 | `nats_url`, `envoy_topic`, `envoy_webhook_url`, `envoy_webhook_secret_name`, `GHOST_WISPR_NATS_URL`, `GHOST_WISPR_ENVOY_TOPIC`, `GHOST_WISPR_ENVOY_WEBHOOK_URL`, `GHOST_WISPR_ENVOY_WEBHOOK_SECRET_NAME` | `envoy_hub_url` (`GHOST_WISPR_ENVOY_HUB_URL`), the Envoy hub's listener ("Envoy events") |
 | `voice.engine: tts` (voice A), in the config file, the local settings, the environment or a `PATCH /api/config` | `gptlive`, which the unit runs instead, with `voice.enabled` as it is and a warning that says to set `voice.engine` to `gptlive` or `dgagent`. A `PATCH /api/config` that names `tts` answers 200 with `gptlive` |
 | `api_keys` in `GET` and `PATCH /api/config` | `providers` and `provider_keys` |

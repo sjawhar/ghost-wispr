@@ -65,7 +65,7 @@ func TestATokenExchangeFailureQuotesNothingOpenAISent(t *testing.T) {
 	}
 }
 
-// A refused exchange's error, which a voice's Open wraps and the Supervisor
+// A refused exchange's error, which a voice's Open wraps and the loop
 // logs, never holds the subject token, even when OpenAI's message echoes it,
 // and keeps the refusal's code.
 func TestARefusedExchangeNeverQuotesTheSubjectToken(t *testing.T) {

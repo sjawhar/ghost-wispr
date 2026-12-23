@@ -89,9 +89,8 @@ export interface ConfigResponse {
     max_age_days: number
     max_audio_size_mb: number
   }
-  // Text-to-speech: the provider/model the voice's read-back and other
-  // speech (POST /api/tts/speak) speak with, and its voice ("" is the
-  // model's default).
+  // Text-to-speech: the provider/model other speech (POST /api/tts/speak)
+  // speaks with, and its voice ("" is the model's default).
   tts: {
     model: string
     voice: string

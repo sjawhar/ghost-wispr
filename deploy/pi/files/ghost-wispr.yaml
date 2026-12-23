@@ -117,8 +117,8 @@ speaker_enabled: true
 # never lit.
 speaker_device: J75
 mic_device: J75
-# Text-to-speech, for the voice's read-back and POST /api/tts/speak: Gemini TTS's Kore voice,
-# streamed from Vertex AI's us multi-region.
+# Text-to-speech, for POST /api/tts/speak: Gemini TTS's Kore voice, streamed from Vertex AI's us
+# multi-region.
 tts:
   model: vertex-us/gemini-3.8-flash-tts
   voice: Kore

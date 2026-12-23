@@ -108,7 +108,7 @@
       placeholder="provider/model, such as vertex/gemini-3.8-flash-tts"
     />
     <p class="hint">
-      The voice's read-back and other speech (POST /api/tts/speak) speak with it. As provider/model:
+      Other speech (POST /api/tts/speak) speaks with it; the voices do not. As provider/model:
       the provider is one of the Model providers under Integrations. Empty turns text-to-speech off.
     </p>
     <ReplacedNote shown={ttsModel.replaced} />

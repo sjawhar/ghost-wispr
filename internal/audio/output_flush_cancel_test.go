@@ -117,8 +117,7 @@ func unopenedOutput(t *testing.T) *Output {
 
 // TestFlushSpeechDeliversWhatIsQueued fails if Output.FlushSpeech returns
 // before the listeners have had an event queued before the call, while the
-// Output's own delivery has not run (Sol's review of #133 at 51143e4: the
-// Supervisor's tests passed with FlushSpeech doing nothing).
+// Output's own delivery has not run.
 func TestFlushSpeechDeliversWhatIsQueued(t *testing.T) {
 	out := unopenedOutput(t)
 	var got atomic.Int32

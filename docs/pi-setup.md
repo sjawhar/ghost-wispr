@@ -2198,11 +2198,12 @@ instead (`dgagent`), which signs in with the Pi's Deepgram key. The fifth record
 room that a question sent to an agent leaves the unit.
 
 The nightly update installs the template over the Pi's `ghost-wispr.yaml`, keeping only its shared
-drive. It leaves `ghost-wispr.local.yaml`, where the settings page saves, as it is, and keeps the
-other lines of `.env`. Voice A's `voice.engine: tts`, which this release removed, in either of
-those runs as GPT-Live with a warning, and `concierge.dispatch_url` and `concierge.envoy_url`
-there are read as `voice.dispatch_url` and `voice.envoy_url`, with a warning (README, "Removed
-settings"). After the update, `/api/config` must show `"voice":{"enabled":true,"engine":"gptlive"}`.
+drive. It leaves `ghost-wispr.local.yaml`, where the settings page saves, as it is, and drops from
+`.env` only the variables of removed settings. Voice A's `voice.engine: tts`, which this release
+removed, runs as GPT-Live with a warning wherever it is set, and `concierge.dispatch_url` and
+`concierge.envoy_url` in `ghost-wispr.local.yaml` are read as `voice.dispatch_url` and
+`voice.envoy_url`, with a warning (README, "Removed settings"). After the update, `/api/config`
+must show `"voice":{"enabled":true,"engine":"gptlive"}`.
 
 1. Reach. The voice reads `voice.dispatch_url`, and registers the Pi's own Envoy session with the
    Envoy listener at `voice.envoy_url` while `voice.enabled` is on; the session closes when the
