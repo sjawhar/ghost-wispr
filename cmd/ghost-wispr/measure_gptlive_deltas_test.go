@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -51,6 +53,7 @@ func oddDeltaAnswers() *synthRun {
 // primary.pcm kept the samples but not where each delta began, and D1 closes a speech at the end
 // of a delta.
 func TestAKeptStreamOfOddDeltasScoresAsItRan(t *testing.T) {
+	runParallel(t)
 	b := oddDeltaAnswers()
 	var n int64
 	var deltas int
@@ -102,6 +105,7 @@ func TestAKeptStreamOfOddDeltasScoresAsItRan(t *testing.T) {
 // anything but UNKNOWN naming deltas.json; and if a kept session with no deltas.json, as every
 // run kept before it, is not cut into 100 ms deltas (the control: it reads as before).
 func TestKeptDeltasMustHoldThePrimaryStream(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name, deltas, want string
 	}{
@@ -150,15 +154,64 @@ func scoreKeptDir(t *testing.T, dir string) (report string, panicked any) {
 }
 
 // keptSynth is synthAnswers recorded and kept: 2,877,600 samples in 1,199 deltas of 100 ms, and
-// 240 transcript lines.
+// 240 transcript lines. Each call gets its own copy of one recording (keptSynthRecording): the
+// files in a directory of its own, and the trace.
 func keptSynth(t *testing.T) *timelineRecorder {
 	t.Helper()
-	r := recordSynth(t, synthAnswers())
-	if r.n != 2877600 || len(r.fragments) != 240 {
-		t.Fatalf("control: the kept synthetic run holds %d samples and %d fragments, want 2877600 and 240", r.n, len(r.fragments))
+	kept, err := keptSynthRecording()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kept.trace.n != 2877600 || len(kept.trace.fragments) != 240 {
+		t.Fatalf("control: the kept synthetic run holds %d samples and %d fragments, want 2877600 and 240", kept.trace.n, len(kept.trace.fragments))
+	}
+	r := &timelineRecorder{timelineTrace: kept.trace}
+	r.dir, r.fragments = t.TempDir(), slices.Clone(kept.trace.fragments)
+	for name, data := range kept.files {
+		if err := os.WriteFile(filepath.Join(r.dir, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return r
 }
+
+// keptRecording is a closed recording's trace and the files of its directory, by name.
+type keptRecording struct {
+	trace timelineTrace
+	files map[string][]byte
+}
+
+// keptSynthRecording records synthAnswers once for every keptSynth: TestAMalformedDeltasJSONIsUnknown
+// alone recorded it 25 times, one by one, in its 5.2 s under -race at main 413b78ae.
+var keptSynthRecording = sync.OnceValues(func() (*keptRecording, error) {
+	dir, err := os.MkdirTemp("", "kept-synth-")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	r, err := newTimelineRecorder(dir)
+	if err != nil {
+		return nil, err
+	}
+	synthAnswers().feed(r)
+	if err := r.close(); err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	kept := &keptRecording{trace: r.timelineTrace, files: map[string][]byte{}}
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() {
+			return nil, fmt.Errorf("the kept synthetic run holds %s, which is not a file", entry.Name())
+		}
+		if kept.files[entry.Name()], err = os.ReadFile(filepath.Join(dir, entry.Name())); err != nil {
+			return nil, err
+		}
+	}
+	return kept, nil
+})
 
 // TestAMalformedDeltasJSONIsUnknown fails if -score of a kept session whose deltas.json is not
 // one object of runs of two whole numbers above 0 reads anything but UNKNOWN naming deltas.json
@@ -166,6 +219,7 @@ func keptSynth(t *testing.T) *timelineRecorder {
 // third element, so {"runs":[[2400,1199,"corrupt"]]} read PASS; an unknown field was dropped too.
 // The control: the same session with its own deltas.json reads PASS.
 func TestAMalformedDeltasJSONIsUnknown(t *testing.T) {
+	runParallel(t)
 	const bad = "UNKNOWN: " + timelineDeltasFile
 	for _, tc := range []struct{ name, deltas, want string }{
 		{"control: the run's own", `{"runs":[[2400,1199]]}`, "PASS"},
@@ -217,6 +271,7 @@ func TestAMalformedDeltasJSONIsUnknown(t *testing.T) {
 // probe on PR #291, round 1: [[9223372036854775807,2],[2877602,1]] summed, wrapped, to
 // primary.pcm's 2,877,600 samples and then panicked growing a delta's buffer.
 func TestDeltasJSONRunsPastThePrimaryStreamAreUnknown(t *testing.T) {
+	runParallel(t)
 	const bad = "UNKNOWN: " + timelineDeltasFile
 	for _, tc := range []struct{ name, deltas, want string }{
 		{"a sum that wraps to the stream", `{"runs":[[9223372036854775807,2],[2877602,1]]}`, bad + " run 1, 2 deltas of 9223372036854775807 samples, runs past primary.pcm's 2877600 samples"},
@@ -258,6 +313,7 @@ func TestDeltasJSONRunsPastThePrimaryStreamAreUnknown(t *testing.T) {
 // PASS, where main read UNKNOWN. The control: with a deltas.json naming the 80 ms delta, the
 // fragment after it is where a fragment can arrive, and the session reads PASS.
 func TestAKeptRunWithNoDeltasJSONReadsAsOnMain(t *testing.T) {
+	runParallel(t)
 	// shortEnd keeps r with 80 ms more of quiet at the stream's end, and a fragment holding no
 	// word that arrived after it, line 241, when eofFragment.
 	shortEnd := func(t *testing.T, eofFragment bool) *timelineRecorder {

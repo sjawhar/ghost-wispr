@@ -268,8 +268,12 @@ func TestSendQueueKeepsRecordingUnderALongWriteLimit(t *testing.T) {
 // leaking-peer probe: a peer that accepts every connection and stops reading
 // each one. It fails if a stalled socket outlives its replacement, so that
 // sockets and goroutines grow with every reconnect; the control, a peer that
-// reads, keeps one socket.
+// reads, keeps one socket. It runs in a process of its own (runInOwnProcess):
+// it counts the process's goroutines, which another test's would change.
 func TestStalledDeepgramSocketsDoNotPileUp(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	for _, peerReads := range []bool{true, false} {
 		name := "control: the peer reads"
 		if !peerReads {

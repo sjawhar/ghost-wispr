@@ -24,6 +24,9 @@ func conciergeStore(t *testing.T) *storage.SQLiteStore {
 // or start-up waits, when the unit has no Dispatch token, or cannot reach
 // Envoy: the voice must still answer, saying it cannot reach Dispatch yet.
 func TestTheConciergeStartsWithoutReach(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	withToken := func(cfg config.Config, concierge config.Concierge) config.Config {
 		cfg.DispatchToken = "token"
 		concierge.Model = cfg.Concierge.Model

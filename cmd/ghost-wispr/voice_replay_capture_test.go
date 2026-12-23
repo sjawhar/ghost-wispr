@@ -129,8 +129,13 @@ func (w *buffersWriter) sizes() []int {
 // config's in it. The live transcription dials a port nobody listens on,
 // and the transcription's key is that port's digits, so each reconnect line
 // ("dial tcp 127.0.0.1:<port>") quotes the key. In the same run the
-// control: the replay's output holds those lines, the key taken out.
+// control: the replay's output holds those lines, the key taken out. It runs
+// in a process of its own (runInOwnProcess): it sets the environment and the
+// process's logger.
 func TestTheLiveTranscriptionLogsThroughTheRedactor(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -188,7 +193,12 @@ func TestTheLiveTranscriptionLogsThroughTheRedactor(t *testing.T) {
 // Error), the socket's open and close (Open, Close), and the close code the
 // socket logs as it ends (deepgramSocket.logSocketEnd). In the same run the
 // control: the replay's output holds each of those lines, the key taken out.
+// It runs in a process of its own (runInOwnProcess): it sets the environment
+// and the process's loggers.
 func TestTheLiveTranscriptionsCallbacksLogThroughTheRedactor(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	const key = "SyntheticCanaryKey"
 	var sockets, errorsSent atomic.Int64
 	upgrader := websocket.Upgrader{}

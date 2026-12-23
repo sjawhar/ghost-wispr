@@ -1,8 +1,10 @@
 package main
 
 import (
+	"flag"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
@@ -15,10 +17,25 @@ import (
 // stores they open flushing nothing to disk (storage.SkipFlushesForTests),
 // and with their temporary directories in memory where the machine allows
 // (tempdirtest.InMemory): they keep nothing, and their disk writes made the
-// package slow on a busy disk.
+// package slow on a busy disk. Unless the run gives -test.parallel, the
+// tests that call runParallel run as many at once as it bounds
+// (parallelSlots), not go test's default, as many as GOMAXPROCS.
 func TestMain(m *testing.M) {
+	flag.Parse()
+	if os.Getenv(ownProcessEnv) == "" && !flagGiven("test.parallel") {
+		if err := flag.Set("test.parallel", strconv.Itoa(cap(parallelSlots))); err != nil {
+			panic(err)
+		}
+	}
 	storage.SkipFlushesForTests()
 	os.Exit(audio.RunWithoutRealDevices(tempdirtest.InMemory(m)))
+}
+
+// flagGiven says whether the command line set the flag name.
+func flagGiven(name string) bool {
+	given := false
+	flag.Visit(func(f *flag.Flag) { given = given || f.Name == name })
+	return given
 }
 
 // TestThePackagesStoresSkipFlushes fails if a store this package's tests open

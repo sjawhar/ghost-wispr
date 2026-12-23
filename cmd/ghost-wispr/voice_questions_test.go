@@ -132,6 +132,9 @@ func questionsUnit(t *testing.T) string {
 // person without, in UTC, keeps only those asked from --since on, or changes
 // any file of the unit's data directory.
 func TestVoiceQuestionsPrintsTheLog(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	configPath := questionsUnit(t)
 	before := dirState(t, filepath.Dir(configPath))
 

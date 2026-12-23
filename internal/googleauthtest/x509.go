@@ -133,10 +133,20 @@ func NewCA(t *testing.T) (*x509.Certificate, *rsa.PrivateKey, []byte) {
 	return sharedCertificateAuthority.cert, sharedCertificateAuthority.key, sharedCertificateAuthority.pem
 }
 
-// NewCertificate creates a certificate signed by ca for an X.509 test fixture.
+// leafKey is the key of every certificate NewCertificate makes in this test
+// process, as NewCA's authority is shared: generating a 2048-bit RSA key
+// under -race takes a large fraction of a second of CPU, and each
+// X509CredentialFile makes two certificates (cmd/ghost-wispr's tests spent
+// 9.4 s of CPU on their keys on 2026-12-22).
+var leafKey = sync.OnceValues(func() (*rsa.PrivateKey, error) {
+	return rsa.GenerateKey(rand.Reader, 2048)
+})
+
+// NewCertificate creates a certificate signed by ca for an X.509 test fixture,
+// holding the process's leafKey.
 func NewCertificate(t *testing.T, ca *x509.Certificate, caKey *rsa.PrivateKey, subject *pkix.Name, dnsNames []string, ipAddresses []net.IP, usages []x509.ExtKeyUsage) ([]byte, []byte) {
 	t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	key, err := leafKey()
 	if err != nil {
 		t.Fatal(err)
 	}

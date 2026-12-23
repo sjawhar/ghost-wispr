@@ -223,6 +223,7 @@ func editJSON(t *testing.T, path string, line int, edit func(fields map[string]j
 // with no `asked` still reads PASS, as runs kept before it do; the timeout as a stream position
 // reads UNKNOWN for list's 0 words.
 func TestAKeptRunOfAnOldFormatReadsUnknown(t *testing.T) {
+	runParallel(t)
 	noAsked := func(fields map[string]json.RawMessage) { delete(fields, "asked") }
 	t.Run("search_timeout true", func(t *testing.T) {
 		dir, _, _ := lateWebAnswer(t, false)
@@ -261,6 +262,7 @@ func TestAKeptRunOfAnOldFormatReadsUnknown(t *testing.T) {
 // question's: here 2-web.wav's late answer, which comes in 3-list.wav's answer, must leave list
 // with no measured word. The control, the same session with no timeout, gives list its 109.
 func TestWordsAfterASearchTimedOutAreUnknown(t *testing.T) {
+	runParallel(t)
 	if _, verdict, code := lateWebAnswer(t, false); code != 0 || !strings.Contains(verdict, "list 109 measured, 0 unknown") {
 		t.Fatalf("control, no timeout: exit %d, %q; want PASS with list's 109 words", code, verdict)
 	}
@@ -330,6 +332,7 @@ func twoSessions(t *testing.T, web int) string {
 // UNKNOWN for web. Sol's reproduction on PR #277, round 1: session-2's questions.jsonl removed,
 // the run read PASS, exit 0, list 462 measured.
 func TestASessionsQuestionsMustAllBeKept(t *testing.T) {
+	runParallel(t)
 	dropFirstLine := func(t *testing.T, path string) {
 		data, err := os.ReadFile(path)
 		if err != nil {
@@ -662,6 +665,7 @@ func TestTheRunKeepsGPTLivesOtherEvents(t *testing.T) {
 // the loader stopped at the missing session-2, never read session-3, and the run read PASS, exit
 // 0.
 func TestEveryKeptSessionMustBeNamed(t *testing.T) {
+	runParallel(t)
 	for _, n := range []int{2, 3} {
 		r := recordSynth(t, synthAnswers())
 		dir := timelineSessionDir(r.dir, n)
@@ -797,6 +801,7 @@ func TestAnAnswerCutShortCountsAsHeard(t *testing.T) {
 // a run stopped while it opened keeps one. Sol's reproduction on this change: the live analysis
 // read PASS and -score UNKNOWN (questions.jsonl line 1: unexpected end of JSON input).
 func TestASessionThatEndsAfterItsLastQuestionIsNoShortEnd(t *testing.T) {
+	runParallel(t)
 	r, err := newTimelineRecorder(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

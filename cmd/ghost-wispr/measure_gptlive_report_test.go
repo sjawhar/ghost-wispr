@@ -56,6 +56,7 @@ func TestTheReportSaysTheContextWindowFellWhileTheSessionAnswered(t *testing.T) 
 // session does not say where on its stream each session it went on from ended. The D23b rerun's
 // said session 1 ended for a search that never ended, but not that it was 3,645 s in.
 func TestTheReportSaysWhereEachSessionEndedShort(t *testing.T) {
+	runParallel(t)
 	dir := twoSessions(t, 1)
 	info, err := os.Stat(filepath.Join(dir, "primary.pcm"))
 	if err != nil {
