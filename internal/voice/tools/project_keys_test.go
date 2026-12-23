@@ -84,8 +84,8 @@ func TestFileIssueDescriptionUsesCurrentProjectKeys(t *testing.T) {
 }
 
 func TestWriteDescriptionsExplainHowAWriteIsAskedFor(t *testing.T) {
-	set := New(&Config{Writer: &actWriter{}, ProjectKeys: func() []string { return []string{"ABC"} }})
-	remaining := map[string]bool{"file_issue": true, "comment": true, "ask_person": true, "put_notes": true, "undo": true}
+	set := New(&Config{Writer: &actWriter{}, Meetings: sessionMeeting(t, "meeting-1", meetingNow), ProjectKeys: func() []string { return []string{"ABC"} }})
+	remaining := map[string]bool{"file_issue": true, "file_item": true, "comment": true, "ask_person": true, "put_notes": true, "undo": true}
 	for _, fn := range set.Functions() {
 		if !remaining[fn.Name] {
 			continue
@@ -96,6 +96,7 @@ func TestWriteDescriptionsExplainHowAWriteIsAskedFor(t *testing.T) {
 			"do not repeat the content",
 			"missing or ambiguous required information",
 			"If a write or undo is refused or fails, tell the room in one sentence that it was not done, and why.",
+			"If it succeeds, say nothing about it.",
 		} {
 			if !strings.Contains(fn.Description, want) {
 				t.Errorf("%s description lacks %q: %s", fn.Name, want, fn.Description)

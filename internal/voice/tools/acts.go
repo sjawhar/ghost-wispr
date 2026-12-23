@@ -1,13 +1,16 @@
 package tools
 
 import (
+	"cmp"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
 	"net/mail"
+	"slices"
 	"strings"
 	"time"
 
@@ -25,9 +28,17 @@ type Act struct {
 	RowID                                  int64
 	Project, Title, Parent, Requester      string
 	At                                     time.Time
+	// Meeting is the meeting whose notes put_notes puts on Target, or whose
+	// item file_item files; Item is that item. meetingStart is that
+	// meeting's start, which dates the act's text.
+	Meeting      string
+	Item         int64
+	meetingStart time.Time
 	// sent says its request to Dispatch or Envoy went out: stopped after
 	// that, whether it was made is not known.
 	sent bool
+	// note tells the voice what a write that succeeded will still do.
+	note string
 }
 
 type actArgs struct {
@@ -40,11 +51,13 @@ type actArgs struct {
 	Question  string `json:"question"`
 	Act       string `json:"act"`
 	Requester string `json:"requester"`
+	Meeting   string `json:"meeting"`
+	Item      int64  `json:"item"`
 }
 
 // WriteControlGuidance says what the voice asks before a requested write, and
-// what it says when the write is refused.
-const WriteControlGuidance = "Ask only for missing or ambiguous required information. If a write or undo is refused or fails, tell the room in one sentence that it was not done, and why."
+// what it says once the write is done: only that it was refused or failed.
+const WriteControlGuidance = "Ask only for missing or ambiguous required information. If a write or undo is refused or fails, tell the room in one sentence that it was not done, and why. If it succeeds, say nothing about it."
 
 // WriteGuidance tells the backend how to start a requested write.
 const WriteGuidance = "When a requested Dispatch write or undo has all required information, call the write function without asking for confirmation; do not repeat the content. " + WriteControlGuidance
@@ -55,40 +68,46 @@ func registerActHandlers(s *Set, cfg *Config) {
 			{"file_issue", "File an unassigned issue in a project. Supply requester only when the room identified the person who asked.", `"project":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"},"parent":{"type":"string"},"requester":{"type":"string"}`, `"project","title","body"`},
 			{"comment", "Write a comment on an issue. Supply requester only when the room identified the person who asked.", `"issue":{"type":"string"},"body":{"type":"string"},"requester":{"type":"string"}`, `"issue","body"`},
 			{"ask_person", "Open an ask for a person on an issue. Give the person's name as said in the room, or their email. If the match is missing or ambiguous, ask the room to clarify. Supply requester only when known.", `"issue":{"type":"string"},"person":{"type":"string","description":"The person's name as said in the room, or their email"},"question":{"type":"string"},"requester":{"type":"string"}`, `"issue","person","question"`},
-			{"put_notes", "Put a summary of this meeting on an issue. Supply requester only when known.", `"issue":{"type":"string"},"requester":{"type":"string"}`, `"issue"`},
 		}
+		if cfg.Meetings != nil {
+			definitions = append(definitions,
+				struct{ name, description, properties, required string }{"put_notes", "Put a meeting's notes on an issue as the document meeting-YYYY-MM-DD: the version the meeting's notes run has made or makes next, and each new version of them. Give meeting only for an earlier meeting: its id, or the id past_meetings gives. Supply requester only when known.", `"issue":{"type":"string"},"meeting":{"type":"string"},"requester":{"type":"string"}`, `"issue"`},
+				struct{ name, description, properties, required string }{"file_item", "File one issue for one item of this meeting, for its owner, with no assignee: an action item whose owner said yes and that has a date, or an open question with who finds out. It goes under this meeting's issue unless parent names another, or in project when the meeting names no issue. Call it once for each item the room asks to file. Supply requester only when known.", `"item":{"type":"integer"},"parent":{"type":"string"},"project":{"type":"string"},"requester":{"type":"string"}`, `"item"`},
+			)
+		}
+		// Each prepare reads what its write needs before the write is
+		// admitted, outside the function set's lock.
+		prepare := map[string]func(context.Context, *Call) Result{"ask_person": s.resolveAskPerson, "put_notes": s.prepareNotes, "file_item": s.prepareItem}
 		for _, d := range definitions {
-			d := d
-			s.handlers[d.name] = handler{function: Function{Name: d.name, Description: d.description + " " + WriteGuidance, Parameters: json.RawMessage(`{"type":"object","properties":{` + d.properties + `},"required":[` + d.required + `],"additionalProperties":false}`), Writes: true}, run: s.runAct}
+			s.handlers[d.name] = handler{function: Function{Name: d.name, Description: d.description + " " + WriteGuidance, Parameters: json.RawMessage(`{"type":"object","properties":{` + d.properties + `},"required":[` + d.required + `],"additionalProperties":false}`), Writes: true}, prepare: prepare[d.name], run: s.runAct}
 		}
 	}
 	if cfg.Writer != nil || cfg.Agents != nil {
-		s.handlers["undo"] = handler{function: Function{Name: "undo", Description: "Take back an act from this recorder session. " + WriteGuidance, Parameters: json.RawMessage(`{"type":"object","properties":{"act":{"type":"string"}},"required":["act"],"additionalProperties":false}`), Writes: true}, run: s.runAct}
+		s.handlers["undo"] = handler{function: Function{Name: "undo", Description: "Take back an act from this recorder session. Supply requester only when known. " + WriteGuidance, Parameters: json.RawMessage(`{"type":"object","properties":{"act":{"type":"string"},"requester":{"type":"string"}},"required":["act"],"additionalProperties":false}`), Writes: true}, run: s.runAct}
 	}
 }
 
-// resolveAskPerson reads the directory before a write is admitted.
-func (s *Set) resolveAskPerson(ctx context.Context, c *Call) (string, Result) {
+func (s *Set) resolveAskPerson(ctx context.Context, c *Call) Result {
 	var args actArgs
 	if decodeArgs(c, &args) != nil || c.SessionID == "" {
-		return "", refusedResult("A recorder session and valid arguments are required.")
+		return refusedResult("A recorder session and valid arguments are required.")
 	}
 	person := strings.TrimSpace(args.Person)
 	if strings.TrimSpace(args.Issue) == "" || strings.TrimSpace(args.Question) == "" || person == "" {
-		return "", refusedResult("An issue, person and question are required.")
+		return refusedResult("An issue, person and question are required.")
 	}
 	if strings.Contains(person, "@") {
 		address, err := mail.ParseAddress(person)
 		if err != nil || address.Address != person {
-			return "", refusedResult("Give the person's name or email.")
+			return refusedResult("Give the person's name or email.")
 		}
 	}
 	if s.actConfig.Records == nil {
-		return "", errorResult(errors.New("the people directory is unavailable"))
+		return errorResult(errors.New("the people directory is unavailable"))
 	}
 	matches, err := s.actConfig.Records.People(ctx, person)
 	if err != nil {
-		return "", resultFromError("the Dispatch people request", err)
+		return resultFromError("the Dispatch people request", err)
 	}
 	if strings.Contains(person, "@") {
 		exact := matches[:0]
@@ -113,13 +132,14 @@ func (s *Set) resolveAskPerson(ctx context.Context, c *Call) (string, Result) {
 		}{message, matches})
 		result.Status = StatusRefused
 		result.reason = message
-		return "", result
+		return result
 	}
 	address, err := mail.ParseAddress(matches[0].Email)
 	if err != nil || address.Address != matches[0].Email || !strings.Contains(matches[0].Email, "@") {
-		return "", errorResult(errors.New("the matched person has no valid email"))
+		return errorResult(errors.New("the matched person has no valid email"))
 	}
-	return matches[0].Email, Result{Status: StatusOK}
+	c.resolvedPerson = matches[0].Email
+	return Result{Status: StatusOK}
 }
 
 // admitAct checks the write or undo c asks for and records it, held while
@@ -139,19 +159,15 @@ func (s *Set) admitAct(ctx context.Context, c *Call) (a Act, refusal Result, ok 
 		if a.Project == "" || a.Title == "" || a.Body == "" {
 			return Act{}, refusedResult("A project key, title and body are required."), false
 		}
-		var keys []string
-		if s.actConfig.ProjectKeys != nil {
-			keys = s.actConfig.ProjectKeys()
-		}
-		project := a.Project
-		if len(keys) == 0 {
-			project = args.Project
-		}
-		key, found := projectKey(project, keys)
-		if !found {
-			return Act{}, refusedResult("The project does not match exactly one current project key. Ask the room which project key they mean."), false
+		key, refused := s.projectOf(a.Project, args.Project)
+		if refused != "" {
+			return Act{}, refusedResult(refused), false
 		}
 		a.Project, a.Target = key, key
+	case "file_item":
+		if refusal, ok := s.admitItem(c, &a, &args); !ok {
+			return Act{}, refusal, false
+		}
 	case "comment":
 		a.Target = strings.TrimSpace(args.Issue)
 		if a.Target == "" || a.Body == "" {
@@ -162,13 +178,11 @@ func (s *Set) admitAct(ctx context.Context, c *Call) (a Act, refusal Result, ok 
 		a.Body = strings.TrimSpace(args.Question)
 		a.For = c.resolvedPerson
 	case "put_notes":
-		a.Target = strings.TrimSpace(args.Issue)
-		if a.Target == "" {
-			return Act{}, refusedResult("An issue is required."), false
+		key, err := dispatch.NormalizeIssueKey(args.Issue)
+		if err != nil {
+			return Act{}, refusedResult("An issue key is required."), false
 		}
-		if s.actConfig.Summarize == nil {
-			return Act{}, errorResult(errors.New("the meeting summarizer is unavailable")), false
-		}
+		a.Target, a.Meeting, a.meetingStart = key, c.meeting.ID, c.meeting.StartAt
 	case "undo":
 		a.Target = strings.TrimSpace(args.Act)
 		if _, err := s.undoTarget(a.SessionID, a.Target, s.liveActsLocked(a.SessionID, a.ID)); err != nil {
@@ -198,7 +212,177 @@ func (s *Set) admitAct(ctx context.Context, c *Call) (a Act, refusal Result, ok 
 		return Act{}, errorResult(errors.New("the held write was not recorded")), false
 	}
 	a.RowID = id
+	if a.Kind == "file_item" {
+		s.filing[a.Item] = a.ID
+	}
 	return a, Result{}, true
+}
+
+// projectOf is the current project key project names, or why it names
+// none. Without a snapshot of the keys, the key goes as the room gave it
+// (raw), for Dispatch to check.
+func (s *Set) projectOf(project, raw string) (key, refused string) {
+	var keys []string
+	if s.actConfig.ProjectKeys != nil {
+		keys = s.actConfig.ProjectKeys()
+	}
+	if len(keys) == 0 {
+		project = raw
+	}
+	key, found := projectKey(project, keys)
+	if !found {
+		return "", "The project does not match exactly one current project key. Ask the room which project key they mean."
+	}
+	return key, ""
+}
+
+// prepareItem reads the meeting and the item a file_item call files, before
+// the call is admitted. A filing the meeting record did not keep it records
+// again: a key Dispatch filed the item as, or that undo closed it, as
+// Set.filed holds it, or, after a restart, the voice record
+// (recordedFilings).
+func (s *Set) prepareItem(ctx context.Context, c *Call) Result {
+	var args actArgs
+	if decodeArgs(c, &args) != nil || c.SessionID == "" {
+		return refusedResult("A recorder session and valid arguments are required.")
+	}
+	m, refusal, ok := s.callMeeting(ctx, c)
+	if !ok {
+		return refusal
+	}
+	it, refusal, ok := s.meetingItemOf(ctx, &m, args.Item)
+	if !ok {
+		return refusal
+	}
+	s.mu.Lock()
+	key, known := s.filed[it.ID]
+	s.mu.Unlock()
+	if !known {
+		filings, err := s.recordedFilings(m.SessionIDs)
+		if err != nil {
+			return resultFromError("the voice record read", err)
+		}
+		if key, known = filings[it.ID]; known {
+			s.mu.Lock()
+			if filed, set := s.filed[it.ID]; set {
+				key = filed
+			} else {
+				s.filed[it.ID] = key
+			}
+			s.mu.Unlock()
+		}
+	}
+	switch {
+	case !known || key == it.FiledKey:
+	case key == "":
+		if err := s.actConfig.Meetings.UnmarkFiled(ctx, it.ID, it.FiledKey); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return errorResult(fmt.Errorf("undo closed %s, but the meeting record still holds item %d filed as it: %w", it.FiledKey, it.ID, err))
+		}
+	default:
+		if err := s.actConfig.Meetings.MarkFiled(ctx, it.ID, key); err != nil {
+			s.logError("voice: recording a filed item", "", err)
+		}
+	}
+	c.meeting, c.item = &m, &it
+	return Result{Status: StatusOK}
+}
+
+func (s *Set) prepareNotes(ctx context.Context, c *Call) Result {
+	var args actArgs
+	if decodeArgs(c, &args) != nil || c.SessionID == "" {
+		return refusedResult("A recorder session and valid arguments are required.")
+	}
+	m, refusal, ok := s.notesMeeting(ctx, c.SessionID, args.Meeting)
+	if !ok {
+		return refusal
+	}
+	c.meeting = &m
+	return Result{Status: StatusOK}
+}
+
+// admitItem checks a file_item call and fills a from the meeting's item
+// prepareItem read: its text is the title, its owner and date the body, and
+// it goes under the meeting's first issue, the parent the room named, or in
+// the project it named. Only an item whose owner took it is filed: an
+// action item settled in the wrap-up, or an open question with who finds
+// out. A filing since the read, which Set.filed holds, counts over the
+// read's. s.mu is held.
+func (s *Set) admitItem(c *Call, a *Act, args *actArgs) (Result, bool) {
+	m, it := c.meeting, c.item
+	filedKey := it.FiledKey
+	if key, known := s.filed[it.ID]; known {
+		filedKey = key
+	}
+	switch {
+	case filedKey != "":
+		return refusedResult(fmt.Sprintf("Item %d is filed already, as %s.", it.ID, filedKey)), false
+	case s.filing[it.ID] != "":
+		return refusedResult(fmt.Sprintf("Item %d is being filed now, by act %s.", it.ID, s.filing[it.ID])), false
+	case it.Kind == storage.ItemDecision:
+		return refusedResult(fmt.Sprintf("Item %d is a decision, not work to file.", it.ID)), false
+	case it.Kind == storage.ItemAction && it.SettledAt == nil:
+		return refusedResult(fmt.Sprintf("Item %d is not settled: its owner has not said yes to it with a date. Ask its owner \"Yours?\" and \"By when?\" first.", it.ID)), false
+	case it.Kind == storage.ItemQuestion && it.Owner == "":
+		return refusedResult(fmt.Sprintf("Nobody finds out item %d yet. Ask the room who finds out.", it.ID)), false
+	}
+	if a.Parent == "" && len(m.Issues) > 0 {
+		a.Parent = m.Issues[0].Key
+	}
+	if a.Parent != "" {
+		parent, err := dispatch.NormalizeIssueKey(a.Parent)
+		if err != nil {
+			return refusedResult(a.Parent + " is no issue key. Ask the room which issue to file it under."), false
+		}
+		a.Parent = parent
+		a.Project, _, _ = strings.Cut(parent, "-")
+	} else {
+		if a.Project == "" {
+			return refusedResult("This meeting names no issue to file under. Ask the room which issue or project to file it in."), false
+		}
+		key, refused := s.projectOf(a.Project, args.Project)
+		if refused != "" {
+			return refusedResult(refused), false
+		}
+		a.Project = key
+	}
+	a.Target, a.Title, a.Body = a.Project, it.Text, itemBody(it, m.StartAt.UTC().Format(dueLayout))
+	a.Meeting, a.Item, a.meetingStart = m.ID, it.ID, m.StartAt
+	return Result{}, true
+}
+
+func itemBody(it *storage.Item, meetingDate string) string {
+	if it.Kind == storage.ItemQuestion {
+		body := "Open question from the meeting of " + meetingDate + ". " + it.Owner + " finds out."
+		if it.Due != "" {
+			body += "\nDue: " + it.Due + "."
+		}
+		return body
+	}
+	return "Action item from the meeting of " + meetingDate + ".\nOwner: " + it.Owner + ", who said yes to it in the meeting.\nDue: " + it.Due + "."
+}
+
+// notesMeeting is the meeting whose notes put_notes puts on an issue: the
+// meeting of recording session sessionID, or the one meeting names, by its
+// id or by a session of it (past_meetings gives session ids).
+func (s *Set) notesMeeting(ctx context.Context, sessionID, meeting string) (storage.Meeting, Result, bool) {
+	meeting = strings.TrimSpace(meeting)
+	if meeting == "" {
+		return s.callMeeting(ctx, &Call{SessionID: sessionID})
+	}
+	var m storage.Meeting
+	var err error
+	if strings.HasPrefix(meeting, "meeting-") {
+		m, err = s.actConfig.Meetings.Meeting(ctx, meeting)
+	} else {
+		m, err = s.actConfig.Meetings.MeetingForSession(ctx, meeting)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return storage.Meeting{}, refusedResult("No meeting is " + meeting + ". Find the meeting with past_meetings, or ask the room which meeting they mean."), false
+	}
+	if err != nil {
+		return storage.Meeting{}, resultFromError("the meeting read", err), false
+	}
+	return m, Result{}, true
 }
 
 // runAct makes the write or undo c's call admitted, at once, and tells the
@@ -212,9 +396,21 @@ func (s *Set) runAct(ctx context.Context, c *Call) Result {
 	if a == nil {
 		return errorResult(errors.New("the write was not admitted"))
 	}
+	if a.Kind == "file_item" {
+		defer func() {
+			s.mu.Lock()
+			delete(s.filing, a.Item)
+			s.mu.Unlock()
+		}()
+	}
 	created, err := dispatch.Created{}, ctx.Err()
 	if err == nil {
 		created, err = s.executeAct(ctx, a)
+	}
+	var made *madeError
+	if errors.As(err, &made) {
+		s.setActRow(a, string(StatusOK), created.Link, made.Error())
+		return Result{Status: StatusError, Output: errorOutput(err), reason: made.Error()}
 	}
 	if err != nil && ctx.Err() != nil && created.Link == "" {
 		if a.sent {
@@ -231,17 +427,22 @@ func (s *Set) runAct(ctx context.Context, c *Call) Result {
 		return Result{Status: StatusCancelled}
 	}
 	if err != nil {
-		// The voice is told the error and Dispatch's code as they came; the
-		// record keeps only actReason, as another service's text can echo
-		// what it was sent.
-		code := err.Error()
-		var refusal *dispatch.Refusal
-		if errors.As(err, &refusal) && refusal.Code != "" {
-			code = refusal.Code
-		}
-		message := "Dispatch refused the write: " + code
-		if created.Link != "" {
-			message = "Dispatch created " + created.Link + " but the write was not confirmed: " + code
+		// The voice is told the error, and of another service's answer its
+		// code, as they came; the record keeps only actReason, as another
+		// service's text can echo what it was sent. An error of the function
+		// set's own, such as the meeting record's, is no refusal of Dispatch's.
+		message := err.Error()
+		var failed *remoteError
+		if errors.As(err, &failed) {
+			code := err.Error()
+			var refusal *dispatch.Refusal
+			if errors.As(err, &refusal) && refusal.Code != "" {
+				code = refusal.Code
+			}
+			message = "Dispatch refused the write: " + code
+			if created.Link != "" {
+				message = "Dispatch created " + created.Link + " but the write was not confirmed: " + code
+			}
 		}
 		result := Result{Status: StatusError, Output: errorOutput(errors.New(message)), reason: actReason(err)}
 		s.setActRow(a, string(StatusError), created.Link, result.reason)
@@ -264,7 +465,8 @@ func (s *Set) runAct(ctx context.Context, c *Call) Result {
 		Key     string `json:"key"`
 		Link    string `json:"link,omitempty"`
 		WaitsOn string `json:"waits_on,omitempty"`
-	}{a.ID, key, created.Link, waitsOn})
+		Note    string `json:"note,omitempty"`
+	}{a.ID, key, created.Link, waitsOn, a.note})
 }
 
 func (s *Set) setActRow(a *Act, status, link, note string) {
@@ -447,10 +649,14 @@ func (s *Set) undoBlock(row *storage.VoiceItem, undone map[string]string, live l
 		return act + " has no Envoy event in the record, so undo cannot withdraw it."
 	case row.Kind == "message":
 		return ""
-	case row.Kind != "write" || (row.Name != "file_issue" && row.Name != "comment" && row.Name != "put_notes" && row.Name != "ask_person"):
+	case row.Kind != "write" || !slices.Contains([]string{"file_issue", "file_item", "comment", "put_notes", "ask_person"}, row.Name):
 		return "Undo does not take back act " + row.Act + ": it is of kind " + row.Name + "."
 	case s.actConfig.Writer == nil:
 		return act + " is a Dispatch write, and Dispatch writes are unavailable."
+	case row.Name == "put_notes" && s.actConfig.Meetings == nil:
+		return act + " asked for a meeting's notes, and the meeting record is unavailable."
+	case row.Name == "put_notes":
+		return ""
 	case row.Link == "":
 		return act + " has no Dispatch link in the record, so undo cannot take it back."
 	}
@@ -472,16 +678,18 @@ func undoExcerpt(text string) string {
 	return cut + "…"
 }
 
+// attribution is the line a's text ends with, dated by its meeting's start
+// for an act of a meeting's items or notes, else by its recording session's
+// start.
 func attribution(a *Act) string {
-	name := a.Requester
-	if name == "" {
-		name = "a person in the meeting"
+	date := a.meetingStart
+	if date.IsZero() {
+		date = a.At
+		if started, err := time.Parse("20060102150405", a.SessionID); err == nil {
+			date = started
+		}
 	}
-	date := a.At
-	if started, err := time.Parse("20060102150405", a.SessionID); err == nil {
-		date = started
-	}
-	return "written by Ghost Wispr at the request of " + name + ", in the meeting of " + date.Format("2006-01-02")
+	return dispatch.Attribution(a.Requester, date)
 }
 
 func actText(a *Act, body string) string {
@@ -496,30 +704,24 @@ func actText(a *Act, body string) string {
 // (actReason).
 func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) {
 	cfg := s.actConfig
-	if a.Kind == "undo" {
+	switch a.Kind {
+	case "undo":
 		return s.executeUndo(ctx, a)
+	case "put_notes":
+		return s.putNotes(ctx, a)
 	}
-	body := a.Body
-	if a.Kind == "put_notes" {
-		segments, err := cfg.Store.SegmentsBetween(a.SessionID, time.Time{}, s.clock())
-		if err != nil {
-			return dispatch.Created{}, err
-		}
-		body, err = cfg.Summarize(ctx, a.SessionID, strings.Join(transcriptLines(segments, ""), "\n"))
-		if err != nil {
-			return dispatch.Created{}, remote("the meeting summarizer", err)
-		}
-	}
-	body = actText(a, body)
+	body := actText(a, a.Body)
 	if err := cfg.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: body}); err != nil {
 		return dispatch.Created{}, err
 	}
 	a.sent = true
 	switch a.Kind {
-	case "file_issue":
+	case "file_issue", "file_item":
 		n := dispatch.NewIssue{Project: a.Project, Title: a.Title, Parent: a.Parent, Body: body}
 		created, err := cfg.Writer.CreateIssue(ctx, n)
-		if errors.Is(err, dispatch.ErrParentRefused) && n.Parent != "" {
+		// An item goes under its meeting's issue or nowhere, so only an
+		// issue the room asked for goes without the parent Dispatch refused.
+		if errors.Is(err, dispatch.ErrParentRefused) && a.Kind == "file_issue" && n.Parent != "" {
 			n.Body = a.Body + "\n\nRequested parent: " + n.Parent + "\n\n" + attribution(a)
 			n.Parent = ""
 			if err := cfg.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: n.Body}); err != nil {
@@ -527,8 +729,11 @@ func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) 
 			}
 			created, err = cfg.Writer.CreateIssue(ctx, n)
 		}
+		if a.Kind == "file_item" && created.Key != "" {
+			s.markFiled(ctx, a, created.Key)
+		}
 		return created, remote("the Dispatch write", err)
-	case "comment", "put_notes":
+	case "comment":
 		created, err := cfg.Writer.Comment(ctx, a.Target, body)
 		return created, remote("the Dispatch write", err)
 	case "ask_person":
@@ -537,6 +742,55 @@ func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) 
 	default:
 		return dispatch.Created{}, errors.New("unknown act kind")
 	}
+}
+
+// markFiled records that Dispatch filed a's item as key, confirmed or not,
+// so a second "file these" does not file it twice: in Set.filed, and in the
+// meeting record. When the record does not take it, the voice is told, and
+// the next file_item of the item records it again (prepareItem).
+func (s *Set) markFiled(ctx context.Context, a *Act, key string) {
+	s.mu.Lock()
+	s.filed[a.Item] = key
+	s.mu.Unlock()
+	if err := s.actConfig.Meetings.MarkFiled(context.WithoutCancel(ctx), a.Item, key); err != nil {
+		s.logError("voice: recording a filed item", a.ID, err)
+		a.note = fmt.Sprintf("The meeting record did not keep item %d as filed as %s, so Wispr keeps it until the record does: the item is not filed again.", a.Item, key)
+	}
+}
+
+// putNotes records the request for meeting a.Meeting's notes on issue
+// a.Target: the meeting's notes run writes each version of them there.
+// Once AddNoteTarget committed it, the request is made, whatever stops the
+// call or fails after: the voice is told where the notes go as well as the
+// request's record, read back, says. An undo of an earlier request for the
+// issue between the record and its read takes the notes off it again, which
+// is an error, not a write.
+func (s *Set) putNotes(ctx context.Context, a *Act) (dispatch.Created, error) {
+	meetings := s.actConfig.Meetings
+	if err := meetings.AddNoteTarget(ctx, a.Meeting, a.Target, a.Requester, a.At); err != nil {
+		return dispatch.Created{}, err
+	}
+	where, requester := a.Target, a.Requester
+	targets, err := meetings.NoteTargets(context.WithoutCancel(ctx), a.Meeting)
+	if err != nil {
+		s.logError("voice: reading back a request for notes", a.ID, err)
+	}
+	if i := slices.IndexFunc(targets, func(t storage.NoteTarget) bool { return t.Key == a.Target }); i >= 0 {
+		target := targets[i]
+		if target.WithdrawnAt != nil {
+			by := target.WithdrawnBy
+			if by == "" {
+				by = "a person in the meeting"
+			}
+			return dispatch.Created{}, fmt.Errorf("the notes of this meeting were taken off %s at the request of %s", a.Target, by)
+		}
+		where, requester = a.Target+" as document "+target.ArtifactSlug, target.Requester
+	}
+	a.note = "The notes go on " + where + ": their current version, or their first once it is made, and each new version after."
+	if err := s.actConfig.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: a.note + "\n\n" + dispatch.Attribution(requester, a.meetingStart)}); err != nil {
+		s.logError("voice: recording act text", a.ID, err)
+	}
+	return dispatch.Created{Key: a.Target}, nil
 }
 
 func (s *Set) executeUndo(ctx context.Context, a *Act) (dispatch.Created, error) {
@@ -565,20 +819,29 @@ func (s *Set) executeUndo(ctx context.Context, a *Act) (dispatch.Created, error)
 		}
 		return dispatch.Created{Key: row.Target}, err
 	}
+	if row.Name == "put_notes" {
+		return s.undoNotes(ctx, a, &row)
+	}
 	parts := strings.Split(strings.TrimPrefix(row.Link, "dispatch://"), "/")
 	if len(parts) == 0 || parts[0] == "" {
 		return dispatch.Created{}, errors.New("the act has no Dispatch link")
 	}
 	key := parts[0]
 	switch row.Name {
-	case "file_issue":
+	case "file_issue", "file_item":
 		reason := "filed in error by Wispr, undone in the room"
 		if err := s.actConfig.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: reason}); err != nil {
 			return dispatch.Created{}, err
 		}
 		a.sent = true
 		err = remote("the Dispatch write", s.actConfig.Writer.CloseIssue(ctx, key, reason))
-	case "comment", "put_notes":
+		if err == nil && row.Name == "file_item" {
+			s.markUndone(a.SessionID, row.Act, a.ID)
+			if err := s.unfile(ctx, &row, key); err != nil {
+				return dispatch.Created{Key: key, Link: row.Link}, &madeError{err}
+			}
+		}
+	case "comment":
 		if len(parts) != 3 || parts[1] != "comment" || parts[2] == "" {
 			return dispatch.Created{}, errors.New("the comment link has no id")
 		}
@@ -597,4 +860,108 @@ func (s *Set) executeUndo(ctx context.Context, a *Act) (dispatch.Created, error)
 		s.markUndone(a.SessionID, row.Act, a.ID)
 	}
 	return dispatch.Created{Key: key, Link: row.Link}, err
+}
+
+func rowArgs(row *storage.VoiceItem) actArgs {
+	var args actArgs
+	if row.Arguments != nil {
+		_ = json.Unmarshal([]byte(*row.Arguments), &args)
+	}
+	return args
+}
+
+// madeError is an act made in Dispatch whose own record the meeting record
+// did not take: its row reads ok, with err as its reason, so the voice
+// record keeps what Dispatch did (recordedFilings), and the voice is told
+// err.
+type madeError struct{ err error }
+
+func (e *madeError) Error() string { return e.err.Error() }
+func (e *madeError) Unwrap() error { return e.err }
+
+// unfile records that undo closed key, the issue filed for the item of
+// row's file_item act, so the item is no longer filed: in Set.filed, and in
+// the meeting record. When the record does not take it, the next file_item
+// of the item records it again (prepareItem). A record that never kept the
+// filing has nothing to take back.
+func (s *Set) unfile(ctx context.Context, row *storage.VoiceItem, key string) error {
+	item := rowArgs(row).Item
+	s.mu.Lock()
+	s.filed[item] = ""
+	s.mu.Unlock()
+	err := s.actConfig.Meetings.UnmarkFiled(context.WithoutCancel(ctx), item, key)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("undo closed %s in Dispatch, but the meeting record still holds item %d filed as it: %w", key, item, err)
+	}
+	return nil
+}
+
+// recordedFilings is, by meeting item, the issue a file_item act of
+// sessions, or of a recording merged into one of them, filed it as, from
+// their voice record, or "" once an undo closed that issue. The acts of
+// every recording are read together, in the order they happened: a merge
+// leaves its sources' voice record under their ids, and its sources need not
+// be neighbours. The meeting record holds the same unless its update failed
+// (markFiled, unfile), which Set.filed knows only until a restart.
+func (s *Set) recordedFilings(sessions []string) (map[int64]string, error) {
+	filings := map[int64]string{}
+	if s.actConfig.Store == nil {
+		return filings, nil
+	}
+	type actOf struct{ session, act string }
+	seen := map[actOf]bool{}
+	var rows []*storage.VoiceItem
+	for _, merged := range sessions {
+		sources, err := s.actConfig.Meetings.SourceSessionIDs(merged)
+		if err != nil {
+			return nil, err
+		}
+		for _, session := range append(sources, merged) {
+			read, err := s.actConfig.Store.VoiceItems(session)
+			if err != nil {
+				return nil, err
+			}
+			for i := range read {
+				key := actOf{read[i].SessionID, read[i].Act}
+				if read[i].Kind == "write" && key.act != "" && !seen[key] {
+					seen[key] = true
+					rows = append(rows, &read[i])
+				}
+			}
+		}
+	}
+	slices.SortStableFunc(rows, func(a, b *storage.VoiceItem) int { return cmp.Or(a.At.Compare(b.At), cmp.Compare(a.ID, b.ID)) })
+	items := map[actOf]int64{}
+	for _, row := range rows {
+		switch {
+		case row.Name == "file_item" && row.Link != "":
+			item := rowArgs(row).Item
+			key, _, _ := strings.Cut(strings.TrimPrefix(row.Link, "dispatch://"), "/")
+			items[actOf{row.SessionID, row.Act}], filings[item] = item, key
+		case row.Name == "undo" && row.Status == string(StatusOK):
+			if item, found := items[actOf{row.SessionID, row.Target}]; found {
+				filings[item] = ""
+			}
+		}
+	}
+	return filings, nil
+}
+
+// undoNotes withdraws row's request for a meeting's notes on an issue, at
+// the undo's time and at the request of who asked for the undo: the notes
+// run writes no further version of them there.
+func (s *Set) undoNotes(ctx context.Context, a *Act, row *storage.VoiceItem) (dispatch.Created, error) {
+	m, refusal, ok := s.notesMeeting(ctx, row.SessionID, rowArgs(row).Meeting)
+	if !ok {
+		return dispatch.Created{}, errors.New(refusal.reason)
+	}
+	text := "taken back: no further version of the notes of " + m.ID + " goes on " + row.Target
+	if err := s.actConfig.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: text}); err != nil {
+		return dispatch.Created{}, err
+	}
+	err := s.actConfig.Meetings.RemoveNoteTarget(ctx, m.ID, row.Target, a.Requester, a.At)
+	if err == nil {
+		s.markUndone(a.SessionID, row.Act, a.ID)
+	}
+	return dispatch.Created{Key: row.Target}, err
 }

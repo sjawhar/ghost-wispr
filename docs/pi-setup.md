@@ -2345,7 +2345,6 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    ```json
    {
      "file": {"clip": "file.wav", "title": "Voice acceptance bridge", "text": "paper bridge marker"},
-     "notes": {"clip": "notes.wav", "text": "meeting summary marker"},
      "ask": {"clip": "ask.wav", "text": "ask marker", "asked_of": "reader@example.invalid"},
      "comment": {"clip": "comment.wav", "text": "comment marker"},
      "undo": {"clip": "undo.wav"}
@@ -2354,7 +2353,9 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
 
    Replace the recipient and project with a real person and a scratch project. Each write runs at
    once: for each clip the driver waits for the write's record row to leave `held`, fails on any
-   status but `ok`, and reads the result back from Dispatch.
+   status but `ok`, and reads the result back from Dispatch. The step runs in a test session, which
+   no meeting holds, so it does not put a meeting's notes on an issue: the meeting's acceptance
+   does. A `notes` object an older fixture has is not read.
 4. Whatever the result, and on Ctrl-C, it pauses capture, stops the service, writes `.env` back
    byte for byte and the saved capture state it read, starts the service and checks it reads paused.
    With `--unit` ("Run a pull request's build") it does none of that: it puts capture back through

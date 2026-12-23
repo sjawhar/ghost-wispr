@@ -538,10 +538,10 @@ func TestWriteArgumentsReachTheRecordPage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	set := tools.New(&tools.Config{
-		Store: store, Writer: recordArgumentWriter{}, Records: records,
-		Summarize: func(context.Context, string, string) (string, error) { return "notes", nil },
-	})
+	if _, err := store.OpenMeeting(t.Context(), recordStart, ""); err != nil {
+		t.Fatal(err)
+	}
+	set := tools.New(&tools.Config{Store: store, Meetings: store, Writer: recordArgumentWriter{}, Records: records})
 	if _, inserted, err := store.AddVoiceItem(storage.VoiceItem{
 		SessionID: recordSession, Exchange: 9, At: recordStart, Kind: "write",
 		Act: "previous", Name: "comment", Status: "ok", Link: "dispatch://INFRA-9/comment/old",
@@ -832,8 +832,8 @@ func (a blockingAgents) Send(ctx context.Context, r *envoy.SendRequest) (envoy.S
 	return a.recordArgumentAgents.Send(ctx, r)
 }
 
-// TestARejectedMessageShowsItsReasonInTheRecordPage is Sol's probe of PR
-// #269: a tell_agent whose call ID is still sending is refused, and the page
+// TestARejectedMessageShowsItsReasonInTheRecordPage: a tell_agent whose call
+// ID is still sending is refused, and the page
 // shows that row's reason; so does a message refused for its missing text.
 // The message that was sent shows none.
 func TestARejectedMessageShowsItsReasonInTheRecordPage(t *testing.T) {
@@ -880,8 +880,8 @@ func TestARejectedMessageShowsItsReasonInTheRecordPage(t *testing.T) {
 	}
 }
 
-// TestABackendCodeThatEchoesTheCredentialNeverReachesTheRecordPage is Sol's
-// probe of PR #269: Dispatch's people lookup answers 400 with a code that
+// TestABackendCodeThatEchoesTheCredentialNeverReachesTheRecordPage:
+// Dispatch's people lookup answers 400 with a code that
 // echoes the request's Authorization header, so the ask is rejected. The page
 // shows its reason as a fixed description and the HTTP status, without the
 // code, and with the code when it is a machine code.
@@ -932,8 +932,8 @@ func TestABackendCodeThatEchoesTheCredentialNeverReachesTheRecordPage(t *testing
 	}
 }
 
-// TestAMalformedEnvoyRedirectNeverReachesTheRecordPage is Sol's second-round
-// probe of PR #269: Envoy answers a tell_agent with a 307 whose Location
+// TestAMalformedEnvoyRedirectNeverReachesTheRecordPage: Envoy answers a
+// tell_agent with a 307 whose Location
 // header does not parse, so the HTTP client's error quotes that header. The
 // stored and exported reason says only that the Envoy send failed. The
 // control, a 403 with code NOT_ALLOWED, keeps its status and code. The voice

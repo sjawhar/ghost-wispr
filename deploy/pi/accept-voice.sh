@@ -191,7 +191,9 @@ Steps:
                       the agent's words at the Jabra. Needs --rig-mic.
   ask-agent           ask "Ghost Wispr test agent" in --question, then play --go-ahead for its reply
                       and an unsolicited message. Needs --request-words and --rig-mic.
-  write-acts          file, comment, put notes, ask and undo through the loopback.
+  write-acts          file, comment, ask and undo through the loopback. (Putting a meeting's notes
+                      on an issue needs a meeting, which a test session never joins: the meeting's
+                      acceptance, accept-meeting.sh, checks it.)
                       Needs --project and --script; writes only to a scratch project. UNKNOWN when
                       Dispatch's people directory does not list the ask's recipient, or its scratch
                       issue is created with an assignee or a route; the filed issue must have neither.
@@ -306,10 +308,11 @@ Options:
                       ended during the run, the exit fails and leaves what answers alone, but for a
                       pause if it captures.
   --project KEY --script FILE
-                      write-acts: scratch project and JSON fixture. The fixture has file, notes,
-                      ask, comment and undo objects, each with a clip path; file also has title
-                      and text, notes/ask/comment each have text, and ask has asked_of (the
-                      recipient's email). Paths are relative to the JSON file.
+                      write-acts: scratch project and JSON fixture. The fixture has file, ask,
+                      comment and undo objects, each with a clip path; file also has title and
+                      text, ask/comment each have text, and ask has asked_of (the recipient's
+                      email); a notes object, which older fixtures have, is not read. Paths are
+                      relative to the JSON file.
                       The first clip files the named issue in the project; later clips refer to
                       that issue. The undo clip asks to undo the comment. The text values are
                       distinctive words expected in each resulting entity.
@@ -2958,18 +2961,18 @@ raise SystemExit(0 if sys.argv[1].casefold() in text.casefold() else 1)
 step_write_acts() {
   local fixture_dir body key name index clip expected act link id deadline kind path field created row_at status spec comment_link= comment_id= comment_act=
   local -A clips texts
-  local -a queue=(file notes ask comment undo)
+  local -a queue=(file ask comment undo)
   spec=$(api_get /api/openapi.json) || unknown 'write-acts: cannot read test-session support'
   jq -e '.paths["/api/resume"].post.parameters // [] | any(.name == "test_session")' >/dev/null <<<"$spec" \
     || unknown 'write-acts: this unit does not support test sessions'
   [[ -r $script ]] || unknown "write-acts: cannot read fixture $script"
   jq -e 'type == "object" and
-    ([.file,.notes,.ask,.comment,.undo] | all(type == "object" and (.clip | type == "string" and length > 0))) and
-    ([.file.title,.file.text,.notes.text,.ask.text,.ask.asked_of,.comment.text] | all(type == "string" and length > 0)) and
+    ([.file,.ask,.comment,.undo] | all(type == "object" and (.clip | type == "string" and length > 0))) and
+    ([.file.title,.file.text,.ask.text,.ask.asked_of,.comment.text] | all(type == "string" and length > 0)) and
     (.ask.asked_of | test("^[^@[:space:]]+@[^@[:space:]]+$"))' \
     "$script" >/dev/null 2>&1 || unknown 'write-acts: invalid fixture'
   fixture_dir=$(cd -- "$(dirname -- "$script")" && pwd) || unknown 'write-acts: cannot locate fixture directory'
-  for name in file notes ask comment undo; do
+  for name in file ask comment undo; do
     clip=$(jq -r --arg n "$name" '.[$n].clip' "$script")
     [[ $clip == /* ]] || clip="$fixture_dir/$clip"
     [[ -r $clip ]] || unknown "write-acts: cannot read $name clip $clip"
@@ -3021,8 +3024,8 @@ step_write_acts() {
   while ((${#queue[@]})); do
     name=${queue[0]}
     queue=("${queue[@]:1}")
-    case $name in file) kind=file_issue; index=1 ;; notes) kind=put_notes; index=1 ;;
-      ask) kind=ask_person; index=1 ;; comment) kind=comment; index=1 ;; undo) kind=undo; index=1 ;; esac
+    case $name in file) kind=file_issue; index=1 ;; ask) kind=ask_person; index=1 ;;
+      comment) kind=comment; index=1 ;; undo) kind=undo; index=1 ;; esac
     play_clip "$name" "${clips[$name]}"
     deadline=$(($(now_ms) + answer_timeout * 1000))
     if [[ -z $write_session ]]; then
@@ -3085,7 +3088,7 @@ step_write_acts() {
       [[ $(jq -r '.target // empty' <<<"$write_row_json") == "$write_issue" ]] \
         || fail "write-acts: $kind targeted another issue"
       case $name in
-        notes|comment) [[ $link == "dispatch://$write_issue/comment/"* ]] || fail "write-acts: invalid $kind link"; id=${link##*/}; path="/api/v1/comments/$id"; field=comment ;;
+        comment) [[ $link == "dispatch://$write_issue/comment/"* ]] || fail "write-acts: invalid $kind link"; id=${link##*/}; path="/api/v1/comments/$id"; field=comment ;;
         ask) [[ $link == "dispatch://$write_issue/ask/"* ]] || fail 'write-acts: invalid ask link'; id=${link##*/}; path="/api/v1/asks/$id"; field=ask ;;
       esac
       [[ $id =~ ^[A-Za-z0-9_-]+$ ]] || fail "write-acts: invalid $kind id"

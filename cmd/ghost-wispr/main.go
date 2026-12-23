@@ -2039,10 +2039,8 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 				rc.OptionsChanged()
 			}
 		})
-		// The exchange loop's functions: Dispatch's reads, the meeting record's
-		// and wispr_state.
 		agents := newUnitAgents(&cfg, voiceEnvoy, appLogger)
-		functions := voiceFunctions(issues, store, summarizeWith(summaries), unitState{
+		functions := voiceFunctions(issues, store, store, unitState{
 			capture:  func() string { return capture.captureState(micStatus) },
 			hardware: hardware,
 			engine:   voices.Engine,

@@ -50,13 +50,13 @@ type timelineProduct struct {
 func timelineProductFor(ctx context.Context, cfg *config.Config, logger *slog.Logger) *timelineProduct {
 	keys := &projectKeys{}
 	unitProjectKeys(ctx, cfg, logger, keys)
-	set := voiceFunctions(unitDispatch(cfg, logger), timelineNoRecord{}, nil, timelineNoRecord{}, newUnitAgents(cfg, &envoyLifetime{}, logger),
+	set := voiceFunctions(unitDispatch(cfg, logger), timelineNoRecord{}, timelineNoRecord{}, timelineNoRecord{}, newUnitAgents(cfg, &envoyLifetime{}, logger),
 		voiceFunctionOptions{projectKeys: keys.Get})
 	return &timelineProduct{functions: set.Functions}
 }
 
-// timelineNoRecord is -product's record and state: present, so that the function set declares
-// what the unit's declares, and never read, as no function runs.
+// timelineNoRecord is -product's record, meeting store and state: present, so that the function
+// set declares what the unit's declares, and never read, as no function runs.
 type timelineNoRecord struct{}
 
 var errTimelineNoRecord = errors.New("a measurement keeps no meeting record")
@@ -84,6 +84,47 @@ func (timelineNoRecord) AddMeetingIssue(context.Context, string, string, string)
 	return errTimelineNoRecord
 }
 func (timelineNoRecord) State() tools.WisprState { return tools.WisprState{} }
+func (timelineNoRecord) Meeting(context.Context, string) (storage.Meeting, error) {
+	return storage.Meeting{}, errTimelineNoRecord
+}
+func (timelineNoRecord) MeetingTranscript(context.Context, string) (storage.MeetingText, error) {
+	return storage.MeetingText{}, errTimelineNoRecord
+}
+func (timelineNoRecord) MeetingOrigin(context.Context, string) (time.Time, error) {
+	return time.Time{}, errTimelineNoRecord
+}
+func (timelineNoRecord) MeetingsNamingIssues(context.Context, []string, time.Time) ([]storage.Meeting, error) {
+	return nil, errTimelineNoRecord
+}
+func (timelineNoRecord) MeetingItems(context.Context, string) ([]storage.Item, error) {
+	return nil, errTimelineNoRecord
+}
+
+//nolint:gocritic // tools.Meetings takes Item by value.
+func (timelineNoRecord) RecordItem(context.Context, string, storage.Item) (int64, error) {
+	return 0, errTimelineNoRecord
+}
+func (timelineNoRecord) RecordItemAtItsTime(context.Context, string, *storage.Item) (int64, error) {
+	return 0, errTimelineNoRecord
+}
+func (timelineNoRecord) SettleItem(context.Context, int64, string, string, time.Time) error {
+	return errTimelineNoRecord
+}
+func (timelineNoRecord) MarkFiled(context.Context, int64, string) error   { return errTimelineNoRecord }
+func (timelineNoRecord) UnmarkFiled(context.Context, int64, string) error { return errTimelineNoRecord }
+func (timelineNoRecord) CloseMeeting(context.Context, string, time.Time, string) error {
+	return errTimelineNoRecord
+}
+func (timelineNoRecord) AddNoteTarget(context.Context, string, string, string, time.Time) error {
+	return errTimelineNoRecord
+}
+func (timelineNoRecord) NoteTargets(context.Context, string) ([]storage.NoteTarget, error) {
+	return nil, errTimelineNoRecord
+}
+func (timelineNoRecord) RemoveNoteTarget(context.Context, string, string, string, time.Time) error {
+	return errTimelineNoRecord
+}
+func (timelineNoRecord) SourceSessionIDs(string) ([]string, error) { return nil, errTimelineNoRecord }
 
 // timelineRoom is what a -product run's room said and kept, as the loop keeps it: the room's
 // finals (the questions and interrupt.wav as Deepgram hears them, each when it was played), the
@@ -470,8 +511,7 @@ func timelinePacingSummary(answers []*timelinePacing, guardsKept bool) string {
 // reports it by way and the way of the exchange before in the same session (timelineExchanges),
 // which shows whether an exchange of one way changes the next one's pacing; and, when a short end
 // reopened the session, says the ways' answers mix sessions of different ages and seeds, and gives
-// each way's pacing in the first session alone (Sol's review of PR #301, round 1). A run with no
-// way reports nothing.
+// each way's pacing in the first session alone. A run with no way reports nothing.
 func reportTimelineWays(rep *timelineReport, ways []string, sessions []*timelineSessionResult) {
 	type paced struct {
 		a       *timelinePacing

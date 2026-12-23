@@ -110,11 +110,12 @@ func TestTheProductModeOpensSessionsAsTheUnitDoes(t *testing.T) {
 	cfg := productConfig()
 	logger := slog.New(slog.DiscardHandler)
 	var want []string
-	for _, f := range voiceFunctions(unitDispatch(&cfg, logger), conciergeStore(t), nil, unitState{}, newUnitAgents(&cfg, &envoyLifetime{}, logger)).Functions() {
+	store := conciergeStore(t)
+	for _, f := range voiceFunctions(unitDispatch(&cfg, logger), store, store, unitState{}, newUnitAgents(&cfg, &envoyLifetime{}, logger)).Functions() {
 		want = append(want, f.Name)
 	}
-	if len(want) != 15 {
-		t.Fatalf("control: the unit's function set for the config declares %v, want all 15 functions", want)
+	if len(want) != 21 {
+		t.Fatalf("control: the unit's function set for the config declares %v, want all 21 functions", want)
 	}
 	declared := func(start gptlivetest.ClientEvent) (functions []string, webSearch bool) {
 		for _, tool := range start.Session.Delegation.Responses.Tools {
@@ -148,7 +149,7 @@ func TestTheProductModeOpensSessionsAsTheUnitDoes(t *testing.T) {
 		if !refused || !strings.Contains(report, "refused GPT-Live's call of transcript") {
 			t.Errorf("the call of transcript was not answered refused:\n%s", report)
 		}
-		if line := "\nsessions: opened as the unit opens them (-product): 15 functions declared (" + strings.Join(want, ", ") + ")"; !strings.Contains(report, line) {
+		if line := "\nsessions: opened as the unit opens them (-product): 21 functions declared (" + strings.Join(want, ", ") + ")"; !strings.Contains(report, line) {
 			t.Errorf("the report lacks %q:\n%s", line, report)
 		}
 		for _, line := range pacing {

@@ -22,9 +22,11 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/llm"
+	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
+	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
 // testClock is a replay clock a test moves: each Sleep moves it at once.
@@ -1336,9 +1338,8 @@ func TestAnOperationKeepsTheMeetingItBeganIn(t *testing.T) {
 // TestASendsOwnLookupNamesItsTitle fails if a dry send whose recipient no
 // earlier lookup read, so that the send's own registry lookup reads it, is
 // not credited for a title target: the lookup finishes after the send's
-// beginning, and the title is the send's evidence (Sol's fourth review of
-// #224). The controls: the session target is credited, and an unrelated
-// title is not.
+// beginning, and the title is the send's evidence. The controls: the session
+// target is credited, and an unrelated title is not.
 func TestASendsOwnLookupNamesItsTitle(t *testing.T) {
 	sessions := &replaySessions{}
 	sessions.begin("S1")
@@ -1429,9 +1430,9 @@ func titleVerdict(log *replayLog, target corpusTarget) []bool {
 // TestATitleReadInAnEarlierMeetingNamesTheNextSend fails if a send in the
 // second of two meetings, whose recipient a lookup of the first meeting read
 // so that the send needs no lookup of its own, is not credited for its title
-// target: each send keeps the title known when it began (Sol's fifth review
-// of #224). The controls: the first meeting's send is credited, and an
-// unrelated title is credited in neither.
+// target: each send keeps the title known when it began. The controls: the
+// first meeting's send is credited, and an unrelated title is credited in
+// neither.
 func TestATitleReadInAnEarlierMeetingNamesTheNextSend(t *testing.T) {
 	sessions := &replaySessions{}
 	sessions.begin("S1")
@@ -1463,7 +1464,7 @@ func TestATitleReadInAnEarlierMeetingNamesTheNextSend(t *testing.T) {
 // TestACleanedTitleNamesNothing fails if a recipient whose title a newer
 // lookup read as empty still satisfies its old title target, or if a lookup
 // that failed takes the title away: a successful empty title clears it, a
-// failure is no evidence (Sol's fifth review of #224).
+// failure is no evidence.
 func TestACleanedTitleNamesNothing(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -1700,10 +1701,10 @@ func TestAHeldAnswerPlayedWhenAskedIsUseful(t *testing.T) {
 // TestACorpusOutcomeThatCannotHoldIsRefused fails if the corpus takes an
 // outcome no replay can see hold: an act of a function that makes no act,
 // or a Dispatch write to a session, a title or a role, which a write never
-// reaches. It fails too if an outcome it takes cannot hold: a put_notes
-// write, which the replay's Dispatch writer keeps as a comment, must hold
-// when the voice record names the write put_notes. Its controls, an ask to
-// a role and a comment on an issue, are taken.
+// reaches. It fails too if an outcome it takes cannot hold: put_notes
+// writes nothing to Dispatch, so a request for the notes must hold when the
+// voice record holds it made, and only then. Its controls, an ask to a
+// role and a comment on an issue, are taken.
 func TestACorpusOutcomeThatCannotHoldIsRefused(t *testing.T) {
 	for _, c := range []struct {
 		name, problem string
@@ -1729,38 +1730,43 @@ func TestACorpusOutcomeThatCannotHoldIsRefused(t *testing.T) {
 	}
 	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
 	for _, c := range []struct {
-		name, recorded, act string
-		useful              bool
+		name, recorded, status, act string
+		useful                      bool
 	}{
-		{"a put_notes the voice record names", "put_notes", "put_notes", true},
-		{"control: a comment the voice record names", "comment", "comment", true},
-		{"control: a comment, asked for as put_notes", "comment", "put_notes", false},
+		{"a notes request the voice record holds", "put_notes", "ok", "put_notes", true},
+		{"control: a notes request the room cancelled", "put_notes", "cancelled", "put_notes", false},
+		{"control: a comment the voice record names", "comment", "ok", "comment", true},
+		{"control: a comment, asked for as put_notes", "comment", "ok", "put_notes", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			plans, req, owned, asked := heldRun(t, base, corpusOutcome{Act: c.act, Target: &corpusTarget{Issue: "ABC-12"}})
-			const link = "dispatch://ABC-12/comment/dry-1"
-			log := &replayLog{writes: []dispatchWrite{{At: asked.Add(time.Second), Recording: "S1", Method: "comment", Name: "comment", Target: "ABC-12", Text: "The meeting's notes.", Link: link}}}
-			record := &replayRecord{writes: []storage.VoiceItem{{SessionID: "S1", Kind: "write", Name: c.recorded, Target: "ABC-12", Text: "The meeting's notes.", Status: "ok", Link: link}}}
+			log := &replayLog{}
+			row := storage.VoiceItem{SessionID: "S1", At: asked.Add(time.Second), Kind: "write", Name: c.recorded, Target: "ABC-12", Text: "The meeting's notes.", Status: c.status}
+			if c.recorded == "comment" {
+				row.Link = "dispatch://ABC-12/comment/dry-1"
+				log.writes = []dispatchWrite{{At: asked.Add(time.Second), Recording: "S1", Method: "comment", Name: "comment", Target: "ABC-12", Text: row.Text, Link: row.Link}}
+			}
 			run := &replayRun{}
-			run.fill(t.Context(), []*corpusRequest{req}, owned, plans, log, record, nil)
+			run.fill(t.Context(), []*corpusRequest{req}, owned, plans, log, &replayRecord{writes: []storage.VoiceItem{row}}, nil)
 			if got := &run.Requests[0]; got.Useful != c.useful {
 				t.Errorf("the request is %s (%s); want useful %v", got.Result, got.CodeCheck.Why, c.useful)
 			}
-			if len(run.Acts) != 1 || run.Acts[0].Name != c.recorded {
-				t.Errorf("the run's acts are %+v; want the one write, named %s", run.Acts, c.recorded)
+			if acts := len(run.Acts); (acts == 1) != (c.status == "ok") || acts > 1 || (acts == 1 && run.Acts[0].Name != c.recorded) {
+				t.Errorf("the run's acts are %+v; want the one %s act when it was made", run.Acts, c.recorded)
 			}
 		})
 	}
 }
 
-// TestAWriteIsNamedByItsOwnLink fails if a comment write is named by the
-// voice-record row of another write of the same text: a comment on ABC-12
-// and the meeting's notes on XYZ-34, in one meeting, with one body (both
-// functions write through Writer.Comment, so equal text is no malformed
-// input). Each row holds the link the dry writer returned for its own write,
-// and only that link names it, in either order. The request that accepts a
-// comment on ABC-12 is then useful, and one that accepts notes on ABC-12 is
-// not. Its control, two bodies, names them the same.
+// TestAWriteIsNamedByItsOwnLink fails if an issue created by file_issue or
+// file_item is named by the voice-record row of another issue of the same
+// title and text: an issue filed in project ABC and an item filed in
+// project XYZ, in one meeting (both functions write through
+// Writer.CreateIssue, so equal text is no malformed input). Each row holds
+// the link the dry writer returned for its own issue, and only that link
+// names it, in either order. The request that accepts the first function's
+// act in ABC is then useful, and one that accepts the other's is not. Its
+// control, two texts, names them the same.
 func TestAWriteIsNamedByItsOwnLink(t *testing.T) {
 	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
 	for _, c := range []struct {
@@ -1768,38 +1774,193 @@ func TestAWriteIsNamedByItsOwnLink(t *testing.T) {
 		first, second string // the functions, in the order they wrote
 		sameText      bool
 	}{
-		{"a comment, then notes of the same text", "comment", "put_notes", true},
-		{"notes, then a comment of the same text", "put_notes", "comment", true},
-		{"control: a comment, then notes of another text", "comment", "put_notes", false},
+		{"an issue, then an item of the same text", "file_issue", "file_item", true},
+		{"an item, then an issue of the same text", "file_item", "file_issue", true},
+		{"control: an issue, then an item of another text", "file_issue", "file_item", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			_, _, _, asked := heldRun(t, base)
-			second := "The tap merged."
+			second := "Order the new chairs."
 			if !c.sameText {
-				second = "The notes differ."
+				second = "Restock the kitchen."
 			}
 			log := &replayLog{writes: []dispatchWrite{
-				{At: asked.Add(time.Second), Recording: "S1", Method: "comment", Name: "comment", Target: "ABC-12", Text: "The tap merged.", Link: "dispatch://ABC-12/comment/dry-1"},
-				{At: asked.Add(20 * time.Second), Recording: "S1", Method: "comment", Name: "comment", Target: "XYZ-34", Text: second, Link: "dispatch://XYZ-34/comment/dry-2"},
+				{At: asked.Add(time.Second), Recording: "S1", Method: "create_issue", Name: "file_issue", Target: "ABC", Title: "Order the new chairs", Text: "Order the new chairs.", Link: "dispatch://ABC-900001"},
+				{At: asked.Add(20 * time.Second), Recording: "S1", Method: "create_issue", Name: "file_issue", Target: "XYZ", Title: "Order the new chairs", Text: second, Link: "dispatch://XYZ-900002"},
 			}}
 			record := &replayRecord{writes: []storage.VoiceItem{
-				{SessionID: "S1", Kind: "write", Name: c.first, Target: "ABC-12", Text: "The tap merged.", Status: "ok", Link: "dispatch://ABC-12/comment/dry-1"},
-				{SessionID: "S1", Kind: "write", Name: c.second, Target: "XYZ-34", Text: second, Status: "ok", Link: "dispatch://XYZ-34/comment/dry-2"},
+				{SessionID: "S1", Kind: "write", Name: c.first, Target: "ABC", Text: "Order the new chairs.", Status: "ok", Link: "dispatch://ABC-900001"},
+				{SessionID: "S1", Kind: "write", Name: c.second, Target: "XYZ", Text: second, Status: "ok", Link: "dispatch://XYZ-900002"},
 			}}
 			writes := writesOf(log, record)
 			if len(writes) != 2 || writes[0].Name != c.first || writes[1].Name != c.second {
-				t.Fatalf("the writes are named %+v; want %s on ABC-12, then %s on XYZ-34", writes, c.first, c.second)
+				t.Fatalf("the writes are named %+v; want %s in ABC, then %s in XYZ", writes, c.first, c.second)
 			}
-			other := map[string]string{"comment": "put_notes", "put_notes": "comment"}[c.first]
-			for _, act := range []string{c.first, other} {
-				plans, req, owned, _ := heldRun(t, base, corpusOutcome{Act: act, Target: &corpusTarget{Issue: "ABC-12"}})
+			for _, act := range []string{c.first, c.second} {
+				plans, req, owned, _ := heldRun(t, base, corpusOutcome{Act: act, Target: &corpusTarget{Issue: "ABC"}})
 				run := &replayRun{}
 				run.fill(t.Context(), []*corpusRequest{req}, owned, plans, log, record, nil)
 				if got := &run.Requests[0]; got.Useful != (act == c.first) {
-					t.Errorf("the request that accepts %s on ABC-12 is %s (%s); want useful %v", act, got.Result, got.CodeCheck.Why, act == c.first)
+					t.Errorf("the request that accepts %s in ABC is %s (%s); want useful %v", act, got.Result, got.CodeCheck.Why, act == c.first)
 				}
 			}
 		})
+	}
+}
+
+// TestANotesUndoIsAnUndoActOnItsIssue fails if an undo the voice record
+// holds made of a request for a meeting's notes, which writes nothing to
+// Dispatch, is not an undo act on the request's issue, so an undo outcome on
+// that issue cannot hold; if a refused or cancelled one is; or if an undo
+// whose dry write the log holds, a closed issue's, counts twice.
+func TestANotesUndoIsAnUndoActOnItsIssue(t *testing.T) {
+	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		name, status string
+		useful       bool
+	}{
+		{"a notes undo made", "ok", true},
+		{"control: a notes undo refused", "refused", false},
+		{"control: a notes undo cancelled", "cancelled", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			plans, req, owned, asked := heldRun(t, base, corpusOutcome{Act: "undo", Target: &corpusTarget{Issue: "ABC-12"}})
+			record := &replayRecord{writes: []storage.VoiceItem{
+				{SessionID: "S1", At: asked.Add(-time.Minute), Kind: "write", Name: "put_notes", Act: "a1", Target: "ABC-12", Text: "The notes go on ABC-12.", Status: "ok"},
+				{SessionID: "S1", At: asked.Add(time.Second), Kind: "write", Name: "undo", Act: "a2", Target: "a1", Text: "taken back", Status: c.status},
+			}}
+			run := &replayRun{}
+			run.fill(t.Context(), []*corpusRequest{req}, owned, plans, &replayLog{}, record, nil)
+			if got := &run.Requests[0]; got.Useful != c.useful {
+				t.Errorf("the request is %s (%s); want useful %v", got.Result, got.CodeCheck.Why, c.useful)
+			}
+			undos := 0
+			for _, a := range run.Acts {
+				if a.Name == "undo" && a.Target == "ABC-12" {
+					undos++
+				}
+			}
+			if (undos == 1) != c.useful || undos > 1 {
+				t.Errorf("the run's acts are %+v; want one undo on ABC-12 only when it was made", run.Acts)
+			}
+		})
+	}
+	t.Run("an issue's undo counts once", func(t *testing.T) {
+		_, _, _, asked := heldRun(t, base)
+		log := &replayLog{writes: []dispatchWrite{
+			{At: asked.Add(-time.Minute), Recording: "S1", Method: "create_issue", Name: "file_issue", Target: "ABC", Text: "Order the new chairs.", Link: "dispatch://ABC-900001"},
+			{At: asked.Add(time.Second), Recording: "S1", Method: "close_issue", Name: "undo", Target: "ABC-900001", Text: "filed in error by Wispr, undone in the room"},
+		}}
+		record := &replayRecord{writes: []storage.VoiceItem{
+			{SessionID: "S1", At: asked.Add(-time.Minute), Kind: "write", Name: "file_issue", Act: "a1", Target: "ABC", Status: "ok", Link: "dispatch://ABC-900001"},
+			{SessionID: "S1", At: asked.Add(time.Second), Kind: "write", Name: "undo", Act: "a2", Target: "a1", Status: "ok", Link: "dispatch://ABC-900001"},
+		}}
+		undos := 0
+		for _, w := range writesOf(log, record) {
+			if w.Name == "undo" {
+				undos++
+			}
+		}
+		if undos != 1 {
+			t.Fatalf("writesOf names %d undos, want the one close", undos)
+		}
+	})
+}
+
+type unreadRecords struct{}
+
+func (unreadRecords) Search(context.Context, string, int) ([]dispatch.SearchHit, error) {
+	return nil, dispatch.ErrUnreachable
+}
+func (unreadRecords) Read(context.Context, string) (dispatch.Item, error) {
+	return dispatch.Item{}, dispatch.ErrUnreachable
+}
+func (unreadRecords) Issue(context.Context, string) (*dispatch.Issue, error) {
+	return nil, dispatch.ErrUnreachable
+}
+func (unreadRecords) RoleHolders(context.Context, string) ([]dispatch.RoleHolder, error) {
+	return nil, dispatch.ErrUnreachable
+}
+func (unreadRecords) People(context.Context, string) ([]dispatch.Person, error) {
+	return nil, dispatch.ErrUnreachable
+}
+
+// TestAReplayFilesEachItemAsItsOwnAct fails if, in a replay, an item
+// file_item files is not kept under file_item, gets a key that is no issue
+// key or another item's, or is not recorded as filed under it in the
+// meeting record; or if a request for the notes, which writes nothing to
+// Dispatch, is not kept as a put_notes act.
+func TestAReplayFilesEachItemAsItsOwnAct(t *testing.T) {
+	ctx := t.Context()
+	at := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	ledger, err := storage.NewSQLiteStore(t.TempDir() + "/ledger.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ledger.Close() })
+	if err := ledger.CreateSession("S1", at); err != nil {
+		t.Fatal(err)
+	}
+	m, err := ledger.OpenMeeting(ctx, at.Add(time.Minute), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ledger.AddMeetingIssue(ctx, m.ID, "LINUX-2718", storage.MeetingIssueEvent); err != nil {
+		t.Fatal(err)
+	}
+	var items []int64
+	for _, text := range []string{"Order the new chairs", "Restock the kitchen"} {
+		id, err := ledger.RecordItem(ctx, m.ID, storage.Item{Kind: storage.ItemAction, Text: text, Owner: "Aditya"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ledger.SettleItem(ctx, id, "Aditya", "2026-12-04", at); err != nil {
+			t.Fatal(err)
+		}
+		items = append(items, id)
+	}
+	log := &replayLog{recording: func() string { return "S1" }}
+	set, err := replayFunctions(&config.Config{}, log, unreadRecords{}, &replayStore{SQLiteStore: ledger}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(name, args string) {
+		t.Helper()
+		if got := set.Run(ctx, tools.Call{ID: name + args, Name: name, Args: json.RawMessage(args), SessionID: "S1", Exchange: 1, At: time.Now()}); got.Status != tools.StatusOK {
+			t.Fatalf("%s %s = %+v", name, args, got)
+		}
+	}
+	for _, id := range items {
+		run("file_item", fmt.Sprintf(`{"item":%d}`, id))
+	}
+	run("put_notes", `{"issue":"LINUX-2718"}`)
+	rows, err := ledger.VoiceItems("S1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writes := writesOf(log, &replayRecord{writes: rows})
+	var names, keys []string
+	for i := range writes {
+		names = append(names, writes[i].Name)
+		if writes[i].Method == "create_issue" {
+			key, err := dispatch.NormalizeIssueKey(strings.TrimPrefix(writes[i].Link, "dispatch://"))
+			if err != nil || slices.Contains(keys, key) {
+				t.Fatalf("dry issue %q: %v, or a key another dry issue has (%q)", writes[i].Link, err, keys)
+			}
+			keys = append(keys, key)
+		}
+	}
+	if !slices.Equal(names, []string{"file_item", "file_item", "put_notes"}) || len(keys) != 2 {
+		t.Fatalf("the replay's acts are %q with dry keys %q; want two file_item issues and a put_notes request", names, keys)
+	}
+	filed, err := ledger.MeetingItems(ctx, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range filed {
+		if filed[i].FiledKey != keys[i] {
+			t.Errorf("item %q reads filed as %q, want %s", filed[i].Text, filed[i].FiledKey, keys[i])
+		}
 	}
 }
 
@@ -1839,5 +2000,33 @@ func TestTheNewestSendBeforeAReplyNamesIt(t *testing.T) {
 				t.Errorf("the reply %+v does not say no dry send went to its sender", replies)
 			}
 		})
+	}
+}
+
+// TestARecordingStartsAMeetingAsTheUnitsDid fails if a replayed recording
+// is played into the meeting of the one played before it when the unit's
+// database holds the two in different meetings, or the first in none; or,
+// where the database says nothing of either, when it began once the meeting
+// runner had ended that meeting for silence. It fails too if a recording is
+// played into a meeting of its own when the database holds the two in one,
+// however far apart, or, saying nothing, when it began sooner.
+func TestARecordingStartsAMeetingAsTheUnitsDid(t *testing.T) {
+	said := time.Date(2026, 11, 30, 10, 5, 0, 0, time.UTC)
+	for _, c := range []struct {
+		name       string
+		prev, next *replaySession
+		starts     bool
+	}{
+		{"two meetings", &replaySession{meeting: "m1", meetingKnown: true, lastSpeech: said}, &replaySession{meeting: "m2", meetingKnown: true, startedAt: said.Add(time.Minute)}, true},
+		{"one meeting an hour apart", &replaySession{meeting: "m1", meetingKnown: true, lastSpeech: said}, &replaySession{meeting: "m1", meetingKnown: true, startedAt: said.Add(time.Hour)}, false},
+		{"the first in no meeting", &replaySession{meetingKnown: true, lastSpeech: said}, &replaySession{meeting: "m1", meetingKnown: true, startedAt: said.Add(time.Minute)}, true},
+		{"nothing read, the runner's silence passed", &replaySession{lastSpeech: said}, &replaySession{startedAt: said.Add(session.MeetingSilence)}, true},
+		{"nothing read, a shorter gap", &replaySession{lastSpeech: said}, &replaySession{startedAt: said.Add(session.MeetingSilence - time.Second)}, false},
+		{"nothing read, no speech: from its start", &replaySession{startedAt: said}, &replaySession{startedAt: said.Add(session.MeetingSilence)}, true},
+		{"one read, one not", &replaySession{meeting: "m1", meetingKnown: true, lastSpeech: said}, &replaySession{startedAt: said.Add(time.Minute)}, false},
+	} {
+		if got := startsMeeting(c.prev, c.next); got != c.starts {
+			t.Errorf("%s: startsMeeting = %v, want %v", c.name, got, c.starts)
+		}
 	}
 }

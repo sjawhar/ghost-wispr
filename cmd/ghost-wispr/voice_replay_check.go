@@ -148,11 +148,11 @@ func decodeStrict(path string, v any) error {
 
 // replayActs are the functions whose acts the replay sees, with the targets
 // one can reach: a send or a publish (ask_agent, tell_agent) reaches any
-// target; a Dispatch write (file_issue, comment, put_notes, ask_person) an
-// issue, or file_issue's project; undo either.
+// target; a Dispatch write (file_issue, file_item, comment, put_notes,
+// ask_person) an issue, or file_issue's and file_item's project; undo either.
 var replayActs = map[string]struct{ writeOnly bool }{
 	"ask_agent": {}, "tell_agent": {}, "undo": {},
-	"file_issue": {writeOnly: true}, "comment": {writeOnly: true}, "put_notes": {writeOnly: true}, "ask_person": {writeOnly: true},
+	"file_issue": {writeOnly: true}, "file_item": {writeOnly: true}, "comment": {writeOnly: true}, "put_notes": {writeOnly: true}, "ask_person": {writeOnly: true},
 }
 
 // check refuses an outcome that is not exactly one kind, a target that
@@ -175,9 +175,9 @@ func (o *corpusOutcome) check() error {
 	case o.Act == "" && o.Target != nil:
 		return errors.New("only an act has a target")
 	case o.Act != "" && !known:
-		return fmt.Errorf("act %q is no function whose act the replay sees: give ask_agent, tell_agent, undo, file_issue, comment, put_notes or ask_person", o.Act)
+		return fmt.Errorf("act %q is no function whose act the replay sees: give ask_agent, tell_agent, undo, file_issue, file_item, comment, put_notes or ask_person", o.Act)
 	case act.writeOnly && o.Target.Issue == "":
-		return fmt.Errorf("a %s act writes to Dispatch, so its target is an issue (for file_issue, its project)", o.Act)
+		return fmt.Errorf("a %s act writes to Dispatch, so its target is an issue (for file_issue and file_item, its project)", o.Act)
 	case o.SpeakHeld != nil && (o.SpeakHeld.names() != 1 || o.SpeakHeld.Title != "" || o.SpeakHeld.Role != ""):
 		return errors.New("speak_held names one issue or one session")
 	}
@@ -491,8 +491,10 @@ func (r *requestRun) heldHolds(target *corpusTarget) (holding, string) {
 }
 
 // actHolds reports whether an act of o's function reached o's target in the
-// span: a dry send or publish (ask_agent, tell_agent, undo), or a dry
-// Dispatch write (file_issue, comment, put_notes, ask_person, undo).
+// span: a dry send or publish (ask_agent, tell_agent, undo), a dry Dispatch
+// write (file_issue, file_item, comment, ask_person, undo), or a request for
+// a meeting's notes, or an undo of one, the voice record holds made
+// (put_notes, undo; writesOf).
 func (r *requestRun) actHolds(o *corpusOutcome) (bool, string) {
 	var acts []string
 	for i := range r.sends {

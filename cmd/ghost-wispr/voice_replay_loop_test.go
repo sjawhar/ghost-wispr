@@ -61,11 +61,17 @@ func loopSegments() []transcribe.Segment {
 // markedRecording is length of the test recording at rate, as the
 // microphone writes it: PCM16 LE mono, each markerBlock its own value.
 func markedRecording(length time.Duration, rate int) []byte {
+	return markedRecordingFrom(length, rate, 0)
+}
+
+// markedRecordingFrom is markedRecording with its blocks numbered from
+// first, so a recording played after another marks blocks of its own.
+func markedRecordingFrom(length time.Duration, rate, first int) []byte {
 	n := int(length.Seconds() * float64(rate))
 	per := int(markerBlock.Seconds() * float64(rate))
 	pcm := make([]byte, 2*n)
 	for i := range n {
-		binary.LittleEndian.PutUint16(pcm[2*i:], uint16(markerValue(i/per)))
+		binary.LittleEndian.PutUint16(pcm[2*i:], uint16(markerValue(first+i/per)))
 	}
 	return pcm
 }
@@ -753,6 +759,17 @@ func TestTheLoopReplays(t *testing.T) {
 	}
 }
 
+// TestTheReplayKeepsTheMeetingPractices runs the replays of the meeting
+// practices after TestTheLoopReplays, not beside its replays: every replay
+// plays in real time, and on two CPUs the added ones delay the others past
+// the margins they check (a reply 1.4 s after the question's final names the
+// ask that went before it).
+func TestTheReplayKeepsTheMeetingPractices(t *testing.T) {
+	replayEnv(t)
+	t.Run("AWakeOpensAMeetingThePracticesFind", aWakeOpensAMeetingThePracticesFind)
+	t.Run("ARecordingOfAnotherMeetingOpensItsOwn", aRecordingOfAnotherMeetingOpensItsOwn)
+}
+
 // theReplayReachesTheLoopThroughTheLoopback (S5-1) replays a session of
 // the unit's database, with its recording in the unit's audio folder, and
 // with the recording the unit's GC removed, read from the session's Drive
@@ -1258,6 +1275,138 @@ func noEnvoyURLSendsNothingAndTheAskFails(t *testing.T) {
 	if req.Result != resultNotUseful || run.code != 1 {
 		t.Errorf("the request is %s (%s), exit %d; want NOT USEFUL, exit 1", req.Result, req.CodeCheck.Why, run.code)
 	}
+}
+
+// aWakeOpensAMeetingThePracticesFind fails if a replayed wake does not open
+// a meeting in the rig's ledger, as the unit's wake hook does
+// (openMeetingOnWake), holding the session that plays: a practice's
+// function, meeting_transcript, then finds no meeting and is refused.
+func aWakeOpensAMeetingThePracticesFind(t *testing.T) {
+	replaySlot(t)
+	_, recognizerURL := startFakeRecognizer(t)
+	configPath, _, _, _ := loopUnit(t, recognizerURL, startReplayDispatch(t), "")
+	v := &replayTestVoice{script: func(c *replayTestConversation) {
+		// The wake hook opens the meeting in the background.
+		time.Sleep(500 * time.Millisecond)
+		c.call("transcript", "meeting_transcript", `{}`)
+	}}
+	deps := &replayDeps{tail: 3 * time.Second, loopback: newFakeLoopback(), voice: v.of}
+	report, run := runLoopReplay(t, configPath, deps, "--session", loopSession, "--corpus", loopCorpus(t))
+	if report.Unknown != "" || len(report.Requests) != 1 {
+		t.Fatalf("exit %d, unknown %q, %d requests; stderr %q", run.code, report.Unknown, len(report.Requests), run.stderr)
+	}
+	if conversations := v.conversations(); len(conversations) != 1 {
+		t.Errorf("the voice opened %d conversations, want 1", len(conversations))
+	} else if r, ok := conversations[0].answer("transcript"); !ok || r.Status != tools.StatusOK || !strings.Contains(r.Output, `"meeting":"meeting-`) {
+		t.Errorf("the voice's meeting_transcript was answered %+v (%v); want the meeting the wake opened", r, ok)
+	}
+}
+
+// secondBlocks numbers the blocks of the second recording a replay plays,
+// past the first's.
+const secondBlocks = 200
+
+// aRecordingOfAnotherMeetingOpensItsOwn fails if a replay of two recordings
+// the unit's database holds in two meetings plays them into one scratch
+// meeting, so the second's practices read the first's meeting: the second
+// wake's meeting_transcript must name another meeting than the first's. Its
+// control, two recordings of one meeting an hour apart, must name one, as a
+// meeting's recordings stay one meeting whatever their gap.
+func aRecordingOfAnotherMeetingOpensItsOwn(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		oneMeeting bool
+	}{
+		{"two meetings", false},
+		{"control: one meeting an hour long", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			replaySlot(t)
+			_, recognizerURL := startPhraseRecognizer(t,
+				recognizedPhrase{text: loopQuestion, first: loopWakeBlock, last: loopEndBlock},
+				recognizedPhrase{text: loopQuestion, first: secondBlocks + loopWakeBlock, last: secondBlocks + loopEndBlock})
+			configPath, dir, audioDir, _ := loopUnit(t, recognizerURL, startReplayDispatch(t), "")
+			second := laterRecording(t, dir, audioDir, c.oneMeeting)
+			v := &replayTestVoice{script: func(conv *replayTestConversation) {
+				// The wake hook opens the meeting in the background.
+				time.Sleep(500 * time.Millisecond)
+				conv.call("transcript", "meeting_transcript", `{}`)
+			}}
+			deps := &replayDeps{tail: 3 * time.Second, loopback: newFakeLoopback(), voice: v.of}
+			report, run := runLoopReplay(t, configPath, deps, "--session", loopSession, "--session", second, "--corpus", loopCorpus(t))
+			if report.Unknown != "" {
+				t.Fatalf("exit %d, unknown %q; stderr %q", run.code, report.Unknown, run.stderr)
+			}
+			conversations := v.conversations()
+			if len(conversations) != 2 {
+				t.Fatalf("the voice opened %d conversations, want one for each recording's wake\nstderr %s", len(conversations), run.stderr)
+			}
+			var meetings []string
+			for i, conv := range conversations {
+				r, ok := conv.answer("transcript")
+				var out struct {
+					Meeting string `json:"meeting"`
+				}
+				if !ok || r.Status != tools.StatusOK || json.Unmarshal([]byte(r.Output), &out) != nil || out.Meeting == "" {
+					t.Fatalf("wake %d's meeting_transcript was answered %+v (%v); want its meeting", i+1, r, ok)
+				}
+				meetings = append(meetings, out.Meeting)
+			}
+			if (meetings[0] == meetings[1]) != c.oneMeeting {
+				t.Errorf("the wakes read the meetings %q; want one meeting: %v", meetings, c.oneMeeting)
+			}
+		})
+	}
+}
+
+func laterRecording(t *testing.T, dir, audioDir string, oneMeeting bool) string {
+	t.Helper()
+	ctx := t.Context()
+	const later = "20261130110000"
+	start := loopStart.Add(time.Hour)
+	unit, err := storage.NewSQLiteStore(filepath.Join(dir, "ghost-wispr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := unit.OpenMeeting(ctx, loopStart, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The test session ended before the meeting was opened here.
+	if _, err := unit.DB().Exec(`INSERT INTO meeting_sessions(meeting_id, session_id) VALUES(?, ?)`, first.ID, loopSession); err != nil {
+		t.Fatal(err)
+	}
+	if !oneMeeting {
+		if err := unit.CloseMeeting(ctx, first.ID, loopStart.Add(loopLength), storage.MeetingEndSilence); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := unit.CreateSession(later, start); err != nil {
+		t.Fatal(err)
+	}
+	if !oneMeeting {
+		if _, err := unit.OpenMeeting(ctx, start.Add(time.Second), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	segments := loopSegments()
+	for i := range segments {
+		segments[i].Timestamp = segments[i].Timestamp.Add(time.Hour)
+		if err := unit.AppendSegment(later, segments[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	saved := saveRecording(t, audioDir, later, markedRecordingFrom(loopLength, loopRate, secondBlocks), loopRate, false)
+	if err := unit.EndSession(later, start.Add(loopLength), filepath.Join("data", "audio", filepath.Base(saved)), ""); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := unit.MeetingForSession(ctx, later); err != nil || (m.ID == first.ID) != oneMeeting {
+		t.Fatalf("control: the later recording's meeting = %+v (%v), want the first meeting: %v", m, err, oneMeeting)
+	}
+	if err := unit.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return later
 }
 
 // aWakeAloneThenItsQuestionReachesTheVoice fails if a request shaped as

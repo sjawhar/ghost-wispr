@@ -93,9 +93,8 @@ func (c *integrationClock) advance(d time.Duration) {
 
 // integrationDevice takes each frame as fast as a 48 kHz device plays it and
 // holds none: its account (Delay) is 0, which settles a frame once the stream
-// has written the take-back history past it (#274's settlePlayed), as #274's
-// own test devices do. Without an account nothing settles until the stream
-// closes idle.
+// has written the take-back history past it (settlePlayed). Without an
+// account nothing settles until the stream closes idle.
 type integrationDevice struct{}
 
 func (integrationDevice) Write(frame []int16) error {
@@ -535,8 +534,7 @@ func (r *integrationRig) saidRow(text string) *storage.VoiceItem {
 // exchange, while the reply the room heard is recorded heard. A first reply
 // that stops with no AgentAudioDone never confirms (decision 8), and the
 // late words, which may be its own late words, are unknown: never heard and
-// never held (Sol's re-review at 48bd222a: the late words joined that
-// sentence's row, recorded heard).
+// never held.
 func TestUnheardAnswerWordsAreHeld(t *testing.T) {
 	for _, c := range []struct {
 		name           string
@@ -686,9 +684,8 @@ func (*integrationWriter) CloseIssue(context.Context, string, string) error { re
 // write and records it with them, in SQLite and in the voice record's API:
 // malformed JSON and empty arguments, as GPT-Live's do
 // (internal/voice/record_arguments_gptlive_test.go). The JSON object that
-// lacks the comment's body is the control: its refusal reached the record at
-// 2dc8d02b, so the check reads refused writes at all (Sol's review of PR
-// #270, finding 5).
+// lacks the comment's body is the control: its refusal reaches the record,
+// so the check reads refused writes at all.
 func TestRefusedWriteArgumentsReachTheRecordAsSent(t *testing.T) {
 	for _, tc := range []struct{ name, arguments string }{
 		{"control: JSON without the body", ` {"issue":"SMOKE-1"} `},
