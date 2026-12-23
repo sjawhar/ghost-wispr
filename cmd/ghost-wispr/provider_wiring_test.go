@@ -30,6 +30,8 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/server"
 	"github.com/sjawhar/ghost-wispr/internal/tts"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
+	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
+	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent/dgagenttest"
 )
 
 // TestASavedKeyReachesTheProvidersCheck fails if a key saved with PATCH
@@ -377,7 +379,12 @@ func TestVoiceCDialsTheProviderItsSettingsName(t *testing.T) {
 		Voice: config.Voice{Engine: config.VoiceEngineDGAgent, WakePhrases: []string{"Wispr"},
 			DGAgent: config.DGAgent{Provider: "office-agent", ThinkModel: "google/gemini-example"}},
 	}
-	v, err := newVoiceC(cfg)
+	c, err := voiceCConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.OpenBound = dgagenttest.NoOpenBound
+	v, err := dgagent.New(c)
 	if err != nil {
 		t.Fatal(err)
 	}
