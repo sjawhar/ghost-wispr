@@ -5,6 +5,7 @@ import App from './App.svelte'
 import { resetConfigState } from './lib/config.svelte'
 import { applyEvent, resetState } from './lib/state.svelte'
 import type { VoiceExchange } from './lib/types'
+import { detailOf, meeting, sessionAt } from './components/__tests__/meetingFixture'
 
 vi.mock('./lib/ws.svelte', () => ({
   connect: vi.fn(),
@@ -326,5 +327,82 @@ describe('App', () => {
       expect(within(record).getByText('It ships Friday.')).toBeTruthy()
     }
     expect(within(record).queryByText('running')).toBeNull()
+  })
+
+  it('shows each meeting beside its sessions, and its notes once its card opens', async () => {
+    stubUnit(
+      rules,
+      {},
+      {
+        '/api/dates': ['2026-12-21'],
+        '/api/sessions?date=2026-12-21': [
+          sessionAt('s1', 'First part', '2026-12-21T15:00:00Z'),
+          sessionAt('s0', 'Morning notes', '2026-12-21T09:00:00Z'),
+        ],
+        '/api/meetings?date=2026-12-21': [{ ...meeting, session_ids: ['s1'] }],
+        '/api/meetings/meeting-20261221-1500': detailOf(meeting),
+      },
+    )
+    render(App)
+
+    const group = await screen.findByRole('region', { name: 'Meeting: Pilot rollout check-in' })
+    expect(within(group).getByText('First part')).toBeTruthy()
+    expect(within(group).queryByText('Morning notes')).toBeNull()
+    expect(screen.getByText('Morning notes')).toBeTruthy()
+
+    await fireEvent.click(within(group).getByRole('button', { name: 'Pilot rollout check-in' }))
+    expect(await within(group).findByRole('heading', { level: 2, name: 'Decisions' })).toBeTruthy()
+  })
+
+  it('shows the sessions of a date whose meetings could not be read', async () => {
+    const meetingsURL = '/api/meetings?date=2026-12-21'
+    stubUnit(
+      rules,
+      { [meetingsURL]: Number.POSITIVE_INFINITY },
+      {
+        '/api/dates': ['2026-12-21'],
+        '/api/sessions?date=2026-12-21': [sessionAt('s1', 'First part', '2026-12-21T15:00:00Z')],
+        [meetingsURL]: [meeting],
+      },
+    )
+    render(App)
+
+    expect(await screen.findByText('First part')).toBeTruthy()
+    expect(
+      (await screen.findByText(/^The meetings of this date could not be read/)).textContent?.trim(),
+    ).toBe('The meetings of this date could not be read: restarting')
+    expect(screen.queryByRole('region', { name: 'Meeting: Pilot rollout check-in' })).toBeNull()
+  })
+
+  // A merge puts the merged session in its sources' meeting.
+  it('reads the meetings of a date again after a merge in it', async () => {
+    const unit: Record<string, unknown> = {
+      '/api/dates': ['2026-12-21'],
+      '/api/sessions?date=2026-12-21': [
+        sessionAt('s2', 'Second part', '2026-12-21T15:20:00Z'),
+        sessionAt('s1', 'First part', '2026-12-21T15:00:00Z'),
+      ],
+      '/api/meetings?date=2026-12-21': [meeting],
+      '/api/sessions/merge': sessionAt('s9', 'Merged parts', '2026-12-21T15:00:00Z'),
+    }
+    stubUnit(rules, {}, unit)
+    const { container } = render(App)
+    const group = await screen.findByRole('region', { name: 'Meeting: Pilot rollout check-in' })
+    expect(within(group).getByText('First part')).toBeTruthy()
+
+    for (const checkbox of container.querySelectorAll<HTMLInputElement>('.session-checkbox')) {
+      await fireEvent.click(checkbox)
+    }
+    unit['/api/sessions?date=2026-12-21'] = [unit['/api/sessions/merge']]
+    unit['/api/meetings?date=2026-12-21'] = [{ ...meeting, session_ids: ['s9'] }]
+    await fireEvent.click(screen.getByRole('button', { name: 'Merge' }))
+
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole('region', { name: 'Meeting: Pilot rollout check-in' })).getByText(
+          'Merged parts',
+        ),
+      ).toBeTruthy(),
+    )
   })
 })

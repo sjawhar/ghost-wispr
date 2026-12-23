@@ -15,6 +15,7 @@
     applySegmentDeletion,
     beginSessionDetailRequest,
     loadJoinedAgents,
+    loadMeetings,
     loadVoiceRecord,
     loadVoiceTasks,
     removeSession,
@@ -57,11 +58,14 @@
 
   const visibleWarnings = $derived(filterVisibleWarnings(appState.warnings))
 
+  // Not awaited: a failed or slow read of the meetings must not hold the
+  // sessions back.
   async function loadDate(date: string): Promise<void> {
     if (appState.sessionsByDate.has(date)) {
       return
     }
 
+    void loadMeetings(date)
     const sessions = await fetchSessions(date)
     setSessionsForDate(date, sessions)
   }
@@ -141,9 +145,12 @@
     removeSession(id)
   }
 
+  // A merge moves sessions between meetings, and it or a deletion empties
+  // their notes.
   async function refreshSessionList(sessionIds: readonly string[]): Promise<void> {
     for (const [date, sessions] of appState.sessionsByDate) {
       if (sessions.some((session) => sessionIds.includes(session.id))) {
+        void loadMeetings(date)
         setSessionsForDate(date, await fetchSessions(date))
       }
     }
@@ -360,6 +367,7 @@
       <SessionList
         dates={appState.dates}
         sessionsByDate={appState.sessionsByDate}
+        meetingsByDate={appState.meetingsByDate}
         sessionDetails={appState.sessionDetails}
         voiceTasks={appState.voiceTasks}
         presets={appState.presets}

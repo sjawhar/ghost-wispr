@@ -507,7 +507,11 @@ func TestALateRefinementOrSummaryRestoresNoVoice(t *testing.T) {
 		t.Errorf("control: a refinement of a session whose voices stay = %+v, want %+v", got, want)
 	}
 	for _, id := range []string{"live", "refined", "unmarked", "control"} {
-		if err := store.UpdateSummaryAtGeneration(id, "Release", "The release.", SummaryCompleted, "default", ada, "", 0); err != nil {
+		_, _, read, err := store.CanonicalizeForSummary(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpdateSummaryAtRead(id, "Release", "The release.", SummaryCompleted, "default", ada, "", read); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -594,8 +598,10 @@ func backupVoices(t *testing.T, path, id, column string) (speakers []int, names 
 // pre-migration backup, or leaves its speaker numbers in the backup: taken
 // again when no migration ran at this start, scrubbed in place, keeping its
 // older schema, when one did. The backup scrub copies the names as the erase
-// does. The erase from the log and the backup after the commit is what its
-// control removes.
+// does, and leaves the words of an unlabelled transcript as they are: one no
+// run named, and an older refinement's, whose kept live lines carry a name,
+// also while a retry of the refinement runs. The erase from the log and the
+// backup after the commit is what its control removes.
 func TestEraseMeetingVoicesErasesTheLogAndTheBackup(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -615,6 +621,43 @@ func TestEraseMeetingVoicesErasesTheLogAndTheBackup(t *testing.T) {
 			}, `{"0":{"name":"Sami","confidence":"`+voiceMapMark+`"}}`)
 			if _, _, err := store.Canonicalize("m"); err != nil {
 				t.Fatal(err)
+			}
+			// As a meeting's notes run names a voice: on its line, and in
+			// the transcript, where an unnamed line keeps its speaker number.
+			if _, err := store.DB().Exec(`UPDATE segments SET speaker_name = 'Sami', speaker_name_proposed = 1 WHERE session_id = 'm' AND speaker = 0`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.DB().Exec(`UPDATE sessions SET canonical_transcript = ? WHERE id = 'm'`, "Sami (proposed): We ship Friday.\nSpeaker 1: Agreed.\n"); err != nil {
+				t.Fatal(err)
+			}
+			// Words alone that read like a label, in a session no run named.
+			voiceSession(t, store, "w", meetingClock.Add(6*time.Minute), meetingClock.Add(7*time.Minute), "", []transcribe.Segment{
+				{Speaker: 0, Text: "Speaker 3: that is how the slide reads.", StartTime: 0, EndTime: 1},
+			}, "{}")
+			if _, _, err := store.Canonicalize("w"); err != nil {
+				t.Fatal(err)
+			}
+			// Older refinements (refined_revision 0) whose words read like a
+			// label: each transcript is the refined text, which a name a run
+			// gives a kept live line does not label. A retry ("r") empties
+			// the refined text and leaves the transcript as it is.
+			for i, id := range []string{"o", "r"} {
+				at := meetingClock.Add(time.Duration(8+2*i) * time.Minute)
+				voiceSession(t, store, id, at, at.Add(time.Minute), id+".mp3", []transcribe.Segment{
+					{Speaker: 0, Text: "That is how the slide reads.", StartTime: 0, EndTime: 1},
+				}, "{}")
+				if _, err := store.DB().Exec(`UPDATE sessions SET refined_transcript = 'Speaker 3: that is how the slide reads.', refinement_status = ? WHERE id = ?`, RefinementCompleted, id); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := store.DB().Exec(`UPDATE segments SET speaker_name = 'Sami', speaker_name_proposed = 1 WHERE session_id = ?`, id); err != nil {
+					t.Fatal(err)
+				}
+				if older, _, err := store.Canonicalize(id); err != nil || older != "Speaker 3: that is how the slide reads." {
+					t.Fatalf("control: %s's transcript = %q, %v; want its refined text", id, older, err)
+				}
+			}
+			if _, claimed, err := store.ClaimRefinement("r", "r.mp3"); err != nil || !claimed {
+				t.Fatalf("retry r's refinement: claimed %v, %v", claimed, err)
 			}
 			end := meetingClock.Add(time.Hour)
 			if err := store.CloseMeeting(t.Context(), m.ID, end, MeetingEndWrapup); err != nil {
@@ -647,8 +690,8 @@ func TestEraseMeetingVoicesErasesTheLogAndTheBackup(t *testing.T) {
 				t.Fatalf("control: the backup's speaker numbers before the erase = %v, want [0 1]", speakers)
 			}
 
-			if erased, err := store.EraseMeetingVoices(t.Context(), end); err != nil || !slices.Equal(erased, []string{"m"}) {
-				t.Fatalf("EraseMeetingVoices = %v, %v; want [m]", erased, err)
+			if erased, err := store.EraseMeetingVoices(t.Context(), end); err != nil || !slices.Equal(erased, []string{"m", "w", "o", "r"}) {
+				t.Fatalf("EraseMeetingVoices = %v, %v; want [m w o r]", erased, err)
 			}
 			if holders := filesHold(t, path, voiceMapMark); len(holders) != 0 {
 				t.Errorf("the speaker map is still in %v", holders)
@@ -662,6 +705,44 @@ func TestEraseMeetingVoicesErasesTheLogAndTheBackup(t *testing.T) {
 			}
 			if hasColumn == tc.older {
 				t.Errorf("the backup has drive_replace_error = %v, want %v: an older backup keeps its schema", hasColumn, !tc.older)
+			}
+			backup, err := sql.Open("sqlite", preMigrationBackupPath(path)+"?mode=ro")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var canonical, words string
+			err = backup.QueryRow(`SELECT canonical_transcript FROM sessions WHERE id = 'm'`).Scan(&canonical)
+			if err == nil {
+				err = backup.QueryRow(`SELECT canonical_transcript FROM sessions WHERE id = 'w'`).Scan(&words)
+			}
+			older := map[string]string{}
+			for _, id := range []string{"o", "r"} {
+				if err == nil {
+					var text string
+					err = backup.QueryRow(`SELECT canonical_transcript FROM sessions WHERE id = ?`, id).Scan(&text)
+					older[id] = text
+				}
+			}
+			_ = backup.Close()
+			if want := "Sami (proposed): We ship Friday.\nUnknown speaker: Agreed.\n"; err != nil || canonical != want {
+				t.Errorf("the backup's canonical transcript = %q, %v; want %q, with no speaker number", canonical, err, want)
+			}
+			if want := "Speaker 3: that is how the slide reads.\n"; words != want {
+				t.Errorf("the backup's unlabelled transcript = %q, want its words unchanged %q", words, want)
+			}
+			const olderWords = "Speaker 3: that is how the slide reads."
+			for id, text := range older {
+				want := olderWords
+				if !tc.older {
+					// A backup of the same schema is the database taken again.
+					want = canonicalOf(t, store, id)
+				}
+				if text != want {
+					t.Errorf("the backup's transcript of older refinement %s = %q, want %q", id, text, want)
+				}
+			}
+			if got := canonicalOf(t, store, "o"); got != olderWords {
+				t.Errorf("the transcript of older refinement o = %q, want its words unchanged %q", got, olderWords)
 			}
 			var owed int
 			if err := store.DB().QueryRow(`SELECT count(*) FROM app_state WHERE key = ?`, owedEraseKey).Scan(&owed); err != nil || owed != 0 {

@@ -822,6 +822,34 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	return nil
 }
 
+// SummarizeOwed makes, one after another, the summary of each session that
+// owes one (storage.SQLiteStore.OwedSummaries): a refinement numbered its
+// voices anew after its summary read the live words, or no summary of its
+// text was stored at all, whichever run's write was refused or whichever
+// status a writer left. It makes none while no summarizer is configured.
+// Each starts only while still owed (StartOwedSummary), so a run that took
+// it meanwhile keeps it. The app runs it every minute, after the meeting
+// runner's pass.
+func (m *Manager) SummarizeOwed(ctx context.Context) {
+	m.mu.Lock()
+	summarizer := m.summarizer
+	m.mu.Unlock()
+	if summarizer == nil {
+		return
+	}
+	owed, err := m.store.OwedSummaries()
+	if err != nil {
+		m.logger.Error("failed to list the owed summaries; the next pass lists them", "operation", "generate_summary", "error", err)
+		return
+	}
+	for _, o := range owed {
+		if ctx.Err() != nil {
+			return
+		}
+		m.makeSummary(ctx, o.ID, o.StartedAt, true)
+	}
+}
+
 // Go runs f in the background on the background context, as work
 // StopBackground cancels and waits for, unless StopBackground has run: work
 // it starts then is left to the next start. Every goroutine that writes the
@@ -1003,6 +1031,14 @@ func (m *Manager) SummarizeSession(ctx context.Context, sessionID string, starte
 }
 
 func (m *Manager) generateSummary(ctx context.Context, sessionID string, startedAt time.Time) {
+	m.makeSummary(ctx, sessionID, startedAt, false)
+}
+
+// makeSummary is generateSummary, and with owed it makes the summary only
+// while it is owed (storage.SQLiteStore.StartOwedSummary) and a summarizer
+// is configured, and waits for no refinement (none runs while one is owed),
+// so a run that took it since, or a summary made since, is left as it is.
+func (m *Manager) makeSummary(ctx context.Context, sessionID string, startedAt time.Time, owed bool) {
 	// A test session is never summarized, and so never indexed, synced to
 	// Drive or announced (ArmTestSessions). When the store cannot say whether
 	// it is one, nothing of it is sent anywhere either.
@@ -1021,12 +1057,18 @@ func (m *Manager) generateSummary(ctx context.Context, sessionID string, started
 	publisher := m.publisher
 	m.mu.Unlock()
 
-	// The transcript generation before the run starts. A failure before the
-	// run has read its text is recorded only at it, so once a segment
-	// deletion has changed the text, and its own run has started, this run
-	// records nothing over that one. It is read before the run starts, so a
-	// deletion between the two also makes such a failure refused.
-	startGeneration, err := m.store.DeletionGeneration(sessionID)
+	if summarizer == nil && owed {
+		return
+	}
+
+	// The transcript generation and refined revision before the run starts.
+	// A failure before the run has read its text is recorded only at them,
+	// and only while the run's attempt is the session's, so once a segment
+	// deletion or a refinement has changed the text, or another run has
+	// started, this run records nothing over that one. They are read before
+	// the run starts, so a change between the two also makes such a failure
+	// refused.
+	start, err := m.store.CurrentSummaryRead(sessionID)
 	if err != nil {
 		m.logger.Error("failed to read the transcript generation", "operation", "generate_summary", "session_id", sessionID, "error", err)
 		return
@@ -1042,8 +1084,10 @@ func (m *Manager) generateSummary(ctx context.Context, sessionID string, started
 		// generation fence after a segment deletion, and leaves the summary
 		// version and Envoy delivery state alone, so a summary Envoy already
 		// has is not sent again.
-		if attempt, err := m.store.StartEmptySummary(sessionID); err != nil {
+		attempt, err := m.store.StartEmptySummary(sessionID)
+		if err != nil {
 			m.logger.Error("failed to start empty summary", "operation", "generate_summary", "session_id", sessionID, "error", err)
+			attempt = 0
 		} else {
 			defer func() {
 				if !stored {
@@ -1051,48 +1095,62 @@ func (m *Manager) generateSummary(ctx context.Context, sessionID string, started
 				}
 			}()
 		}
-		transcript, generation, err := m.store.Canonicalize(sessionID)
+		transcript, _, read, err := m.store.CanonicalizeForSummary(sessionID)
 		if err != nil {
 			// Terminal, so a Drive replacement waiting for this session's
 			// summary stops waiting; the sync still runs, with the canonical
 			// transcript the session already has.
-			m.failSummary(sessionID, fmt.Sprintf("failed to canonicalize transcript: %v", err), startGeneration)
+			m.failSummaryOfRun(sessionID, fmt.Sprintf("failed to canonicalize transcript: %v", err), start, attempt)
 			m.logger.Error("failed to canonicalize transcript", "operation", "generate_summary", "session_id", sessionID, "error", err)
 			m.triggerDriveSync(syncer, sessionID)
 			return
 		}
-		if err := m.store.UpdateSummaryAtGeneration(sessionID, "", "", storage.SummaryCompleted, "", "{}", "", generation); err != nil {
+		if err := m.storeRunSummary(sessionID, "", "", "", "{}", "", read, attempt); err != nil {
 			m.logger.Error("failed to mark empty summary complete", "operation", "generate_summary", "session_id", sessionID, "error", err)
 		} else {
 			stored = true
 		}
-		m.triggerEmbeddingIndexAtGeneration(sessionID, transcript, generation)
+		m.triggerEmbeddingIndexAtGeneration(sessionID, transcript, read.Generation)
 		m.triggerDriveSync(syncer, sessionID)
 		return
 	}
 
-	if attempt, err := m.store.StartSummary(sessionID); err == nil {
+	startRun := m.store.StartSummary
+	if owed {
+		startRun = m.store.StartOwedSummary
+	}
+	attempt, startErr := startRun(sessionID)
+	switch {
+	case owed && startErr != nil:
+		if !errors.Is(startErr, sql.ErrNoRows) {
+			m.logger.Error("failed to start the owed summary; the next pass makes it", "operation", "generate_summary", "session_id", sessionID, "error", startErr)
+		}
+		return
+	case startErr == nil:
 		defer func() {
 			if !stored {
 				m.endSummaryAttempt(ctx, sessionID, attempt)
 			}
 		}()
+	default:
+		attempt = 0
 	}
 
 	// Wait for batch refinement if configured, then canonicalize.
 	m.mu.Lock()
 	batchConfigured := m.batchTranscriber != nil
 	m.mu.Unlock()
-	if batchConfigured {
+	if batchConfigured && !owed {
 		_ = m.waitForRefinedTranscript(ctx, sessionID)
 	}
 
 	// Canonicalize the transcript (picks refined if available, else assembles
 	// streaming). The summarizer reads it with each segment's speaker label;
 	// the title fallback and search read it without.
-	transcript, labeled, generation, err := m.store.CanonicalizeForSummary(sessionID)
+	transcript, labeled, read, err := m.store.CanonicalizeForSummary(sessionID)
+	generation := read.Generation
 	if err != nil {
-		m.failSummary(sessionID, fmt.Sprintf("failed to canonicalize transcript: %v", err), startGeneration)
+		m.failSummaryOfRun(sessionID, fmt.Sprintf("failed to canonicalize transcript: %v", err), start, attempt)
 		m.logger.Error("failed to canonicalize transcript", "operation", "generate_summary", "session_id", sessionID, "error", err)
 		return
 	}
@@ -1122,7 +1180,7 @@ func (m *Manager) generateSummary(ctx context.Context, sessionID string, started
 	}
 	if err != nil {
 		m.logger.Error("summarization failed", "operation", "generate_summary", "session_id", sessionID, "error", err)
-		m.failSummary(sessionID, fmt.Sprintf("summarization failed: %v", err), generation)
+		m.failSummaryOfRun(sessionID, fmt.Sprintf("summarization failed: %v", err), read, attempt)
 		m.triggerEmbeddingIndexAtGeneration(sessionID, transcript, generation)
 		if m.hub != nil {
 			m.hub.BroadcastSessionComponentStatus(sessionID, "summary", storage.ComponentStatusError, fmt.Sprintf("Summarization failed for session %s", sessionID))
@@ -1130,17 +1188,19 @@ func (m *Manager) generateSummary(ctx context.Context, sessionID string, started
 		return
 	}
 
-	storeErr := m.store.UpdateSummaryAtGeneration(sessionID, title, summaryText, storage.SummaryCompleted, preset, speakerNames, summaryModel, generation)
+	storeErr := m.storeRunSummary(sessionID, title, summaryText, preset, speakerNames, summaryModel, read, attempt)
 	if errors.Is(storeErr, sql.ErrNoRows) {
-		// The text changed since it was read (a segment deletion): this run
-		// records no failure. A newer attempt owns the summary, or, with
-		// none, endSummaryAttempt puts it back to pending.
+		// The text changed since it was read (a segment deletion, or a
+		// refinement that numbered the voices anew), or a newer attempt owns
+		// the summary: this run records no failure. With no newer attempt,
+		// endSummaryAttempt puts it back to pending, and the owed-summary
+		// pass (SummarizeOwed) makes it.
 		m.logger.Warn("discarded a stale summary: the session's transcript changed since it was read", "operation", "generate_summary", "session_id", sessionID)
 		return
 	}
 	if storeErr != nil {
 		m.logger.Error("failed to store summary", "operation", "generate_summary", "session_id", sessionID, "error", storeErr)
-		m.failSummary(sessionID, fmt.Sprintf("failed to store summary: %v", storeErr), generation)
+		m.failSummaryOfRun(sessionID, fmt.Sprintf("failed to store summary: %v", storeErr), read, attempt)
 		if m.hub != nil {
 			m.hub.BroadcastSessionComponentStatus(sessionID, "summary", storage.ComponentStatusError, fmt.Sprintf("Failed to store summary for session %s", sessionID))
 		}
@@ -1166,10 +1226,10 @@ func (m *Manager) generateSummary(ctx context.Context, sessionID string, started
 // started on session sessionID, when it returns or panics. A running summary
 // is one a worker makes now, which no backfill takes, so a run that stored
 // neither its summary nor its failure (the store refused the write, or it
-// panicked) puts it back to pending (SessionStore.ReleaseSummary), and a
-// backlog of this run makes it. One the stop cut off stays running, for the
-// next start. A summary or failure stored, or a newer attempt, is left as it
-// is.
+// panicked) puts it back to pending (SessionStore.ReleaseSummary), and the
+// owed-summary pass or a backlog makes it. One the stop cut off stays
+// running, for the next start. A summary or failure stored, or a newer
+// attempt, is left as it is.
 func (m *Manager) endSummaryAttempt(ctx context.Context, sessionID string, attempt int) {
 	if stopping.CutOff(ctx) {
 		return
@@ -1205,13 +1265,33 @@ func (m *Manager) broadcastSummaryStatus(sessionID, title, summary, status, pres
 	}
 }
 
-// failSummary records that making session sessionID's summary from the text
-// of transcript generation generation failed, and why (reason), and announces
-// the title and summary the session keeps, its last good ones if it has
-// them, with the reason. Once the text has changed since (a segment
-// deletion), it records nothing: the newer run's status stays.
-func (m *Manager) failSummary(sessionID, reason string, generation int) {
-	kept, err := m.store.FailSummaryAtGeneration(sessionID, reason, generation)
+// storeRunSummary stores session sessionID's completed summary, made from
+// the text read at read by summary attempt attempt (0 for none), only while
+// the attempt is still the session's (UpdateSummaryAtClaim), so an older run
+// never overwrites a newer one.
+func (m *Manager) storeRunSummary(sessionID, title, summary, preset, speakerNames, model string, read storage.SummaryRead, attempt int) error {
+	if attempt == 0 {
+		return m.store.UpdateSummaryAtRead(sessionID, title, summary, storage.SummaryCompleted, preset, speakerNames, model, read)
+	}
+	return m.store.UpdateSummaryAtClaim(sessionID, title, summary, storage.SummaryCompleted, preset, speakerNames, model,
+		storage.SummaryClaim{Generation: read.Generation, Revision: read.Revision, Attempt: attempt})
+}
+
+// failSummaryOfRun records that making session sessionID's summary from the
+// text read at read (before the run read it, as it was when the run
+// started) by summary attempt attempt (0 for none) failed, and why (reason),
+// and announces the title and summary the session keeps, its last good ones
+// if it has them, with the reason. It records nothing once a newer attempt
+// owns the summary, or once the text changed since the read (a segment
+// deletion; a refinement, after which the summary stays owed).
+func (m *Manager) failSummaryOfRun(sessionID, reason string, read storage.SummaryRead, attempt int) {
+	var kept storage.Session
+	var err error
+	if attempt != 0 {
+		kept, err = m.store.FailSummaryAtClaim(sessionID, reason, storage.SummaryClaim{Generation: read.Generation, Revision: read.Revision, Attempt: attempt})
+	} else {
+		kept, err = m.store.FailSummaryAtRead(sessionID, reason, read)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		m.logger.Warn("discarded a stale failed summary: the session's transcript changed since it was read", "operation", "generate_summary", "session_id", sessionID, "reason", reason)
 		return

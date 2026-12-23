@@ -72,7 +72,7 @@ func Check(title string, n *storage.Notes, lines []string) error {
 	for i := range n.Attendees {
 		a := &n.Attendees[i]
 		name := fmt.Sprintf("attendee %d", i+1)
-		if strings.TrimSpace(a.Name) == "" || (a.HowNamed != storage.NamedMentioned && a.HowNamed != storage.NamedInferred) {
+		if strings.TrimSpace(a.Name) == "" || !slices.Contains(storage.HowNamedValues, a.HowNamed) {
 			problems = append(problems, errors.New(name+" has no name, or no way it was named"))
 		}
 		texts = append(texts, field{name, a.Name})
@@ -169,8 +169,9 @@ func sharedRun(text string, spoken map[string]bool) bool {
 
 // howNamed is how the notes write an attendee's HowNamed.
 var howNamed = map[string]string{
-	storage.NamedMentioned: "named in the meeting",
-	storage.NamedInferred:  "name inferred",
+	storage.NamedMentioned:     "named in the meeting",
+	storage.NamedInferred:      "name inferred",
+	storage.NamedAttendeeNotes: "named in an attendee's notes",
 }
 
 // Markdown is meeting m's notes n as a person reads them: its title, when

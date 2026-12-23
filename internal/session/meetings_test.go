@@ -68,16 +68,19 @@ func readRunnerMeeting(t *testing.T, store *storage.SQLiteStore, id string) stor
 	return m
 }
 
-// fakeNotesMaker answers each meeting with notes, or err.
+// fakeNotesMaker answers each meeting with notes, or err, and keeps the
+// lines and attendees' notes it was given.
 type fakeNotesMaker struct {
-	calls int
-	lines []string
-	err   error
+	calls         int
+	lines         []string
+	attendeeNotes []storage.AttendeeNote
+	err           error
 }
 
 func (f *fakeNotesMaker) MeetingNotes(_ context.Context, text *storage.MeetingText) (summary.MeetingNotesResult, error) {
 	f.calls++
 	f.lines = text.Lines
+	f.attendeeNotes = text.AttendeeNotes
 	if f.err != nil {
 		return summary.MeetingNotesResult{}, f.err
 	}
@@ -101,6 +104,26 @@ func (f *fakeDocuments) PutDocument(_ context.Context, key, slug, body string) (
 	}
 	f.puts = append(f.puts, documentPut{key, slug, body})
 	return dispatch.Created{ID: "doc", Key: key, Link: "dispatch://" + key + "/artifact/" + slug}, nil
+}
+
+type peopleNotesRead struct {
+	key  string
+	skip []string
+}
+
+// fakePeopleNotes answers each issue's read with notes, or err.
+type fakePeopleNotes struct {
+	notes map[string][]dispatch.PersonNote
+	err   error
+	reads []peopleNotesRead
+}
+
+func (f *fakePeopleNotes) PeopleNotes(_ context.Context, key string, _, _ time.Time, skip []string) ([]dispatch.PersonNote, error) {
+	f.reads = append(f.reads, peopleNotesRead{key, skip})
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.notes[key], nil
 }
 
 // runnerRig is a MeetingRunner over a real store whose announcements send
@@ -334,5 +357,44 @@ func TestMeetingRunnerWritesTheNotesToEachIssue(t *testing.T) {
 	r.runner.Pass(ctx)
 	if got := readRunnerMeeting(t, r.store, m.ID); got.NotesVersion != 5 || len(r.docs.puts) != 3 {
 		t.Fatalf("after the withdrawal and version %d the documents are %+v; want nothing more written", got.NotesVersion, r.docs.puts)
+	}
+}
+
+// TestMeetingRunnerReadsTheAttendeesNotes fails if a meeting's notes are
+// made without the notes people wrote on its issues, if the read does not
+// skip the documents Ghost Wispr writes the notes in, or if a failed read,
+// or no Dispatch reader, keeps the notes from being made.
+func TestMeetingRunnerReadsTheAttendeesNotes(t *testing.T) {
+	r := newRunnerRig(t)
+	ctx := t.Context()
+	m := closedMeeting(t, r.store, "s1", "Shall we start?", "The train leaves Thursday.")
+	if err := r.store.AddMeetingIssue(ctx, m.ID, "OPS-12", storage.MeetingIssueSpoken); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store.AddNoteTarget(ctx, m.ID, "OPS-12", "Ben", runnerClock); err != nil {
+		t.Fatal(err)
+	}
+	note := dispatch.PersonNote{Ref: "dispatch://OPS-12/comment/c-1", Author: "wen@example.com", At: runnerClock.Add(time.Hour), Text: "Ben owns the checklist."}
+	reader := &fakePeopleNotes{notes: map[string][]dispatch.PersonNote{"OPS-12": {note}}}
+	r.runner.AttendeeNotes = func() meetingnotes.NotesReader { return reader }
+	r.now = runnerClock.Add(3 * time.Hour)
+
+	r.runner.Pass(ctx)
+	want := []storage.AttendeeNote{{Ref: note.Ref, Author: note.Author, At: note.At, Text: note.Text}}
+	if !slices.Equal(r.notes.attendeeNotes, want) {
+		t.Fatalf("the notes were made with attendees' notes %+v, want %+v", r.notes.attendeeNotes, want)
+	}
+	if len(reader.reads) != 1 || reader.reads[0].key != "OPS-12" || !slices.Equal(reader.reads[0].skip, []string{"meeting-2026-11-19"}) {
+		t.Fatalf("reads = %+v; want OPS-12 read once, skipping its notes document", reader.reads)
+	}
+
+	reader.err = errors.New("dispatch: comments answered 503")
+	r.deleteIn(t, "s1")
+	r.runner.Pass(ctx)
+	r.runner.AttendeeNotes = func() meetingnotes.NotesReader { return nil }
+	r.deleteIn(t, "s1")
+	r.runner.Pass(ctx)
+	if got := readRunnerMeeting(t, r.store, m.ID); r.notes.calls != 3 || got.NotesStatus != storage.NotesCompleted {
+		t.Fatalf("after a failed read and with no reader the notes were made %d times, meeting %+v; want 3, completed", r.notes.calls, got)
 	}
 }

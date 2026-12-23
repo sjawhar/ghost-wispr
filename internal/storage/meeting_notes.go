@@ -16,7 +16,11 @@ import (
 // API serves. It quotes nobody. Each Time is an offset into the meeting
 // (FormatNotesTime) from its MeetingText's Origin. An action item's ItemID is
 // its row in meeting_items; its Owner, Due, Settled and FiledKey are that
-// row's, never the model's.
+// row's, never the model's. Speakers are the names the run that made the
+// notes proposes for the meeting's voices, which StoreMeetingNotes writes
+// into each session's speaker map and onto its lines; they are per-voice
+// data, which R6 deletes 7 days after the meeting while the notes stay, so
+// the notes' JSON never holds them.
 type Notes struct {
 	Attendees     []NotesAttendee   `json:"attendees"`
 	BottomLine    []string          `json:"bottom_line"`
@@ -25,17 +29,24 @@ type Notes struct {
 	OpenQuestions []NotesQuestion   `json:"open_questions"`
 	Topics        []NotesTopic      `json:"topics"`
 	Issues        []string          `json:"issues"`
+	Speakers      []SpeakerProposal `json:"-"`
 }
 
-// How an attendee's name was come by (NotesAttendee.HowNamed): said in the
-// meeting, or taken from its context.
+// How a name was come by (NotesAttendee.HowNamed, and a speaker map entry's
+// Confidence): said in the meeting, taken from its context, or taken from a
+// note an attendee wrote on one of its issues (AttendeeNote).
 const (
-	NamedMentioned = "mentioned"
-	NamedInferred  = "inferred"
+	NamedMentioned     = "mentioned"
+	NamedInferred      = "inferred"
+	NamedAttendeeNotes = "attendee_notes"
 )
 
+// HowNamedValues lists the ways a name is come by, each of which the notes'
+// schema asks for and their check takes.
+var HowNamedValues = []string{NamedMentioned, NamedInferred, NamedAttendeeNotes}
+
 // NotesAttendee is one person at a meeting, and how the notes came by the
-// name (NamedMentioned or NamedInferred).
+// name (NamedMentioned, NamedInferred or NamedAttendeeNotes).
 type NotesAttendee struct {
 	Name     string `json:"name"`
 	HowNamed string `json:"how_named"`
@@ -125,16 +136,19 @@ var ErrNoSessionsInBounds = errors.New("no recording session that is in no meeti
 // MeetingText is what a meeting's notes are made from, read at one
 // generation (Meeting.Generation): its transcript, each line
 // "[H:MM:SS] label: text" at its offset from Origin; the speaker names each
-// session proposes; and its items, but those recorded before a deletion in
+// session proposes; its items, but those recorded before a deletion in
 // or departure of a member session (text_removed_generation) that are
-// neither settled nor filed: their words may be gone. A settled or filed
-// one is there for the notes to match.
+// neither settled nor filed: their words may be gone (a settled or filed
+// one is there for the notes to match); and the notes attendees wrote on
+// its issues, which the caller reads from Dispatch (MeetingTranscript
+// leaves them out).
 type MeetingText struct {
-	Meeting  Meeting
-	Origin   time.Time
-	Lines    []string
-	Speakers []string
-	Items    []Item
+	Meeting       Meeting
+	Origin        time.Time
+	Lines         []string
+	Speakers      []string
+	Items         []Item
+	AttendeeNotes []AttendeeNote
 }
 
 // MeetingTranscript reads what meeting id's notes are made from
@@ -142,7 +156,9 @@ type MeetingText struct {
 // meeting's start, or its first session's start when that is earlier (a
 // session recording at the wake, or merged with an earlier one). In a
 // meeting of several sessions each label names its part, "Part 2, Speaker
-// 1", since speaker numbers are each session's own.
+// 1", since speaker numbers are each session's own. A line whose speaker
+// still has a number is labelled by it even when a name is proposed for
+// that voice: the proposal is in Speakers, and the run proposes again.
 func (s *SQLiteStore) MeetingTranscript(ctx context.Context, id string) (MeetingText, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -177,7 +193,11 @@ func (s *SQLiteStore) MeetingTranscript(ctx context.Context, id string) (Meeting
 			if strings.TrimSpace(segments[j].Text) == "" {
 				continue
 			}
-			text.Lines = append(text.Lines, "["+FormatNotesTime(segments[j].Timestamp.Sub(origin))+"] "+part+segments[j].SpeakerLine())
+			line := segments[j].Segment
+			if line.Speaker >= 0 && line.SpeakerNameProposed {
+				line.SpeakerName = ""
+			}
+			text.Lines = append(text.Lines, "["+FormatNotesTime(segments[j].Timestamp.Sub(origin))+"] "+part+line.SpeakerLine())
 		}
 	}
 	items, err := meetingItems(ctx, tx, id)
@@ -215,13 +235,12 @@ func meetingSessions(q querier, m *Meeting) ([]Session, time.Time, error) {
 	return sessions, origin, nil
 }
 
-// proposedSpeakerNames writes a session's speaker names (speaker_names) as
-// "Speaker 1 may be Sami (mentioned); …", "" when it names nobody.
+// proposedSpeakerNames writes a session's speaker map (speaker_names) as
+// "Speaker 1 may be Sami (mentioned); Speaker 2 may be Priya
+// (attendee_notes, from dispatch://OPS-41/comment/c-1: why)", "" when it
+// names nobody.
 func proposedSpeakerNames(raw string) string {
-	var names map[string]struct {
-		Name       string `json:"name"`
-		Confidence string `json:"confidence"`
-	}
+	var names map[string]SpeakerMapEntry
 	if json.Unmarshal([]byte(raw), &names) != nil {
 		return ""
 	}
@@ -235,9 +254,16 @@ func proposedSpeakerNames(raw string) string {
 	parts := make([]string, 0, len(ids))
 	for _, n := range ids {
 		entry := names[strconv.Itoa(n)]
+		why := entry.Confidence
+		if entry.Source != "" {
+			why += ", from " + entry.Source
+		}
+		if entry.Evidence != "" {
+			why += ": " + entry.Evidence
+		}
 		part := "Speaker " + strconv.Itoa(n) + " may be " + strings.TrimSpace(entry.Name)
-		if entry.Confidence != "" {
-			part += " (" + entry.Confidence + ")"
+		if why != "" {
+			part += " (" + why + ")"
 		}
 		parts = append(parts, part)
 	}
@@ -534,8 +560,9 @@ func (s *SQLiteStore) StoreMeetingNotes(ctx context.Context, id string, generati
 // settled nor filed is deleted, one from before a deletion that is settled
 // or filed takes ItemTextRemoved), and fills n from the rows: each action item's
 // ItemID, Owner, Due, Settled and FiledKey. n's Issues become the meeting's
-// issues, then the issue keys n named. Notes made at a generation the
-// meeting has left are refused with ErrMeetingNotesStale.
+// issues, then the issue keys n named. n's Speakers become its sessions'
+// speaker maps and their lines' proposed names (proposeSpeakers). Notes made
+// at a generation the meeting has left are refused with ErrMeetingNotesStale.
 func (s *SQLiteStore) StoreMeetingNotesMadeBy(ctx context.Context, id string, generation int, title, model string, n *Notes) (int, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -603,6 +630,9 @@ func (s *SQLiteStore) StoreMeetingNotesMadeBy(ctx context.Context, id string, ge
 		}
 	}
 	if err := reconcileItems(ctx, tx, id, generation); err != nil {
+		return 0, err
+	}
+	if err := proposeSpeakers(ctx, tx, &m, n.Speakers); err != nil {
 		return 0, err
 	}
 	keys := make([]string, 0, len(m.Issues)+len(n.Issues))

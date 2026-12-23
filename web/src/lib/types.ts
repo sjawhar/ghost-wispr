@@ -375,3 +375,88 @@ export interface JoinedAgent {
   title: string
   joined_at: string
 }
+
+export interface MeetingIssue {
+  key: string
+  source: 'event' | 'spoken' | 'written'
+}
+
+// session_ids are by start; end_at is absent while the meeting is open. A
+// deletion in, a merge of, a delete of or a new refinement of a member
+// session moves generation and empties the notes, as a version of its own.
+export interface Meeting {
+  id: string
+  event_id: string
+  title: string
+  description: string
+  start_at: string
+  end_at?: string
+  end_reason: string
+  generation: number
+  notes_version: number
+  notes_status: SummaryStatus
+  envoy_publish_status: string
+  gdrive_folder_id: string
+  sync_state: string
+  created_at: string
+  updated_at: string
+  session_ids: string[]
+  issues: MeetingIssue[]
+}
+
+// Each time is an offset into the meeting, H:MM:SS.
+export interface MeetingNotes {
+  attendees: { name: string; how_named: 'mentioned' | 'inferred' | 'attendee_notes' }[]
+  bottom_line: string[]
+  decisions: { text: string; status: string; time: string }[]
+  action_items: {
+    item_id: number
+    text: string
+    owner: string
+    due: string
+    time: string
+    settled: boolean
+    filed_key: string
+  }[]
+  open_questions: { text: string; owner: string; time: string }[]
+  topics: { title: string; body: string }[]
+  issues: string[]
+}
+
+// status is a decision's, '' for the other kinds.
+export interface MeetingItem {
+  id: number
+  meeting_id: string
+  generation: number
+  kind: 'decision' | 'action' | 'question'
+  text: string
+  status: string
+  owner: string
+  due: string
+  said_at?: string
+  settled_at?: string
+  filed_key: string
+}
+
+// An issue someone asked to hold the meeting's notes; written_version is the
+// last notes version written there, 0 before the first.
+export interface NoteTarget {
+  meeting_id: string
+  key: string
+  artifact_slug: string
+  requester: string
+  requested_at: string
+  written_version: number
+  withdrawn_at?: string
+  withdrawn_by?: string
+}
+
+// notes is null before the first version, and in a version that a new
+// generation emptied. notes_markdown is the text the unit also writes to Drive
+// and Dispatch.
+export interface MeetingDetail extends Meeting {
+  notes: MeetingNotes | null
+  notes_markdown: string
+  items: MeetingItem[]
+  note_targets: NoteTarget[]
+}

@@ -10,7 +10,7 @@
   import { RefinementStatus, SyncState, type Segment, type SessionSummary } from '../lib/types'
   import { copyText } from '../lib/clipboard'
   import { audioLeftNote, canRestoreRefinement, recordingsNamed } from '../lib/audio'
-  import { speakerLabel } from '../lib/speaker'
+  import { speakerClass, speakerLabel } from '../lib/speaker'
 
   let {
     sessionId,
@@ -367,6 +367,9 @@
           <span class="line-time"
             >{segment.untimed ? 'Untimed' : prettyTime(segment.start_time)}</span
           >
+          <strong class={`line-speaker ${speakerClass(segment.speaker)}`}
+            >{speakerLabel(segment)}</strong
+          >
           <span class="line-text" id={`segment-${segment.id ?? index}`}>{segment.text}</span>
         </button>
         {#if segment.id !== undefined}
@@ -426,6 +429,12 @@
 
   .transcript-line .line {
     flex: 1;
+  }
+
+  .line-speaker {
+    font-size: 0.75rem;
+    font-weight: 600;
+    margin-right: 0.35rem;
   }
 
   .segment-delete-btn {

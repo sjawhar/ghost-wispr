@@ -18,7 +18,7 @@ func summarizedSyncedSession(t *testing.T, store *SQLiteStore, id string) {
 	if err := store.EndSession(id, started.Add(time.Minute), "", ""); err != nil {
 		t.Fatalf("end session: %v", err)
 	}
-	if err := store.UpdateSummaryAtGeneration(id, "Launch planning", "The last good summary.", SummaryCompleted, "default", `{"0":{"name":"Sam"}}`, "", 0); err != nil {
+	if err := store.UpdateSummaryAtRead(id, "Launch planning", "The last good summary.", SummaryCompleted, "default", `{"0":{"name":"Sam"}}`, "", SummaryRead{}); err != nil {
 		t.Fatalf("summarize: %v", err)
 	}
 	if err := setEnvoyPublishStatus(store, id, EnvoyPublishPublished); err != nil {

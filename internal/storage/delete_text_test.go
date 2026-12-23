@@ -32,8 +32,11 @@ func TestDeleteRefinedSegmentTextRemovesTextEverywhere(t *testing.T) {
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "text-everywhere")
 	revision, segments := publishRefinedSegmentTestSession(t, store, "text-everywhere", "recording.mp3", "recording-sha")
-	if err := store.UpdateSummaryAtGeneration("text-everywhere", "private deletion token title", "summary names private deletion token", SummaryCompleted, "default", `{"1":{"name":"private deletion token","confidence":"mentioned"}}`, "", 0); err != nil {
+	if err := store.UpdateSummaryAtRead("text-everywhere", "private deletion token title", "summary names private deletion token", SummaryCompleted, "default", `{"1":{"name":"private deletion token","confidence":"mentioned"}}`, "", SummaryRead{Revision: revision}); err != nil {
 		t.Fatalf("set summary: %v", err)
+	}
+	if planted := storeSession(t, store, "text-everywhere"); !strings.Contains(planted.SpeakerNames, "private deletion token") {
+		t.Fatalf("control: the summary's map = %q, want it to name the deleted words", planted.SpeakerNames)
 	}
 	if _, err := store.DB().Exec(`UPDATE sessions SET envoy_publish_status = ?, sync_status = ?, sync_state = ?, gdrive_folder_id = 'folder' WHERE id = ?`,
 		EnvoyPublishPublished, SyncSynced, SyncStateSynced, "text-everywhere"); err != nil {

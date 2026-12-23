@@ -22,9 +22,9 @@ func (s *canonicalizeFailingStore) Canonicalize(string) (string, int, error) {
 	return "", 0, errors.New("canonicalize: disk I/O error")
 }
 
-func (s *canonicalizeFailingStore) CanonicalizeForSummary(string) (string, string, int, error) {
+func (s *canonicalizeFailingStore) CanonicalizeForSummary(string) (string, string, storage.SummaryRead, error) {
 	s.before()
-	return "", "", 0, errors.New("canonicalize: disk I/O error")
+	return "", "", storage.SummaryRead{}, errors.New("canonicalize: disk I/O error")
 }
 
 // A summary run whose transcript read fails after a segment deletion has
@@ -57,6 +57,50 @@ func TestACanonicalizeFailureAfterADeletionLeavesTheNewerRunRunning(t *testing.T
 			}
 			if sess.SummaryStatus != storage.SummaryRunning || sess.SummaryError != "" {
 				t.Errorf("summary status %q, error %q; want the newer run's: %q, no error", sess.SummaryStatus, sess.SummaryError, storage.SummaryRunning)
+			}
+		})
+	}
+}
+
+// TestACanonicalizeFailureLeavesTheSummaryANewerRunStored fails if a summary
+// run whose transcript read fails after a newer run (a Resummarize, say)
+// started and stored its summary, with no deletion between, records its
+// failure over that summary: the failure is fenced by the run's summary
+// attempt, not only by the transcript generation.
+func TestACanonicalizeFailureLeavesTheSummaryANewerRunStored(t *testing.T) {
+	for _, run := range []struct {
+		name       string
+		summarizer Summarizer
+	}{
+		{"with a summarizer", &r3GateSummarizer{}},
+		{"with no summarizer", nil},
+	} {
+		t.Run(run.name, func(t *testing.T) {
+			real, _ := r3SessionStore(t)
+			store := &canonicalizeFailingStore{SQLiteStore: real, before: func() {
+				attempt, err := real.StartSummary("r3")
+				if err != nil {
+					t.Fatalf("start the newer summary run: %v", err)
+				}
+				_, _, read, err := real.CanonicalizeForSummary("r3")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := real.UpdateSummaryAtClaim("r3", "Newer", "The newer summary.", storage.SummaryCompleted, "default", "{}", "a-model",
+					storage.SummaryClaim{Generation: read.Generation, Revision: read.Revision, Attempt: attempt}); err != nil {
+					t.Fatalf("store the newer summary: %v", err)
+				}
+			}}
+			manager := NewManager(store, nil, run.summarizer, nil, nil, 0)
+
+			manager.generateSummary(context.Background(), "r3", time.Now())
+
+			sess, err := real.GetSession("r3")
+			if err != nil {
+				t.Fatalf("get session: %v", err)
+			}
+			if sess.SummaryStatus != storage.SummaryCompleted || sess.SummaryError != "" || sess.Summary != "The newer summary." {
+				t.Errorf("summary %q %q, error %q; want the newer run's: completed, no error", sess.SummaryStatus, sess.Summary, sess.SummaryError)
 			}
 		})
 	}

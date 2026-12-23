@@ -34,6 +34,7 @@ type MeetingStore interface {
 	NoteTargets(ctx context.Context, meetingID string) ([]storage.NoteTarget, error)
 	MarkNoteWritten(ctx context.Context, meetingID, key, slug string, version int) error
 	MarkNoteWithdrawalWritten(ctx context.Context, meetingID, key, slug string) error
+	NotesDocuments(ctx context.Context, key string) ([]string, error)
 }
 
 // MeetingNotesMaker makes a meeting's notes from its text (summary.Summarizer).
@@ -60,6 +61,11 @@ type MeetingRunner struct {
 	// Documents writes the notes on issues; nil while the unit cannot write
 	// to Dispatch, when owed documents wait.
 	Documents func() DocumentWriter
+	// AttendeeNotes reads what people wrote on a meeting's issues, from
+	// which the notes propose names for its voices; nil while the unit
+	// cannot read Dispatch, when the notes are made without them. Nil
+	// itself reads nothing.
+	AttendeeNotes func() meetingnotes.NotesReader
 	// Announce announces each version of the meeting's notes Envoy has not
 	// had, in order (envoy.Publisher.PublishMeetingNotes), and returns nil
 	// with nothing to send or Envoy off. A version it cannot send stays
@@ -174,6 +180,13 @@ func (r *MeetingRunner) makeMeetingNotes(ctx context.Context, maker MeetingNotes
 			r.logger().Warn("completing a meeting with no words failed", "operation", "meeting_notes", "meeting_id", id, "error", err)
 		}
 		return false
+	}
+	if r.AttendeeNotes != nil {
+		if reader := r.AttendeeNotes(); reader != nil {
+			if err := meetingnotes.ReadAttendeeNotes(ctx, reader, r.Store, &text); err != nil {
+				r.logger().Warn("reading the notes people wrote on a meeting's issues failed; its notes propose names from what was read", "operation", "meeting_notes", "meeting_id", id, "error", err)
+			}
+		}
 	}
 	result, err := maker.MeetingNotes(ctx, &text)
 	if ctx.Err() != nil {

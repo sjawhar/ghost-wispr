@@ -28,6 +28,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/concierge"
 	"github.com/sjawhar/ghost-wispr/internal/config"
+	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/gc"
 	"github.com/sjawhar/ghost-wispr/internal/gdrive"
@@ -1962,10 +1963,10 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 	// while the voice is on.
 	var conc *lazyConcierge
 	var voiceEnvoy *envoyLifetime
-	// The meeting runner writes the notes on issues with the voice's
-	// Dispatch client, whose writes name the unit's Envoy session; nil
-	// without one.
-	var meetingDocuments session.DocumentWriter
+	// The meeting runner writes the notes on issues, and reads what people
+	// wrote on a meeting's issues, with the voice's Dispatch client, whose
+	// writes name the unit's Envoy session; nil without one.
+	var meetingDispatch *dispatch.Client
 	if output != nil {
 		var voices voiceSource
 		voices.apply(ctx, &cfg)
@@ -2047,9 +2048,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			hardware: hardware,
 			engine:   voices.Engine,
 		}, agents, voiceFunctionOptions{projectKeys: dispatchProjects.Get})
-		if issues != nil {
-			meetingDocuments = issues
-		}
+		meetingDispatch = issues
 		if err := startVoice(withConciergeHooks(&voiceDeps{
 			output:      output,
 			tap:         voiceTap,
@@ -2131,7 +2130,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		go collectGarbage(ctx, manager, cfgStore, deletionNoticeGCStore{SQLiteStore: store, hub: hub, onDeleted: sessionsForgotten}, drive, gcHealthState, warningRegistry, appLogger, gcEvery)
 	}
 	go eraseMeetingVoices(ctx, manager, store, appLogger, meetingVoiceEraseEvery, time.Now)
-	go runMeetings(ctx, manager, store, newMeetingRunner(store, summaries, meetingDocuments, envoyEvents, drive, appLogger), meetingPassEvery, appLogger)
+	go runMeetings(ctx, manager, store, newMeetingRunner(store, summaries, meetingDispatch, envoyEvents, drive, appLogger), meetingPassEvery, appLogger)
 
 	// Create health checker with actual component references. With no Deepgram
 	// API key it gets no Deepgram client source, so readiness never excuses

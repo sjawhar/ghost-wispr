@@ -1,9 +1,9 @@
-import { fireEvent, render as renderSvelte, screen, waitFor } from '@testing-library/svelte'
+import { fireEvent, render as renderSvelte, screen, waitFor, within } from '@testing-library/svelte'
 import type { ComponentProps } from 'svelte'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import SessionList from '../SessionList.svelte'
 import { RequestError } from '../../lib/api'
-import { appState, loadVoiceRecord, resetState } from '../../lib/state.svelte'
+import { appState, loadVoiceRecord, resetState, type DateMeetings } from '../../lib/state.svelte'
 import {
   RefinementStatus,
   SessionStatus,
@@ -12,16 +12,18 @@ import {
   type SessionSummary,
   type VoiceExchange,
 } from '../../lib/types'
+import { meeting, sessionAt } from './meetingFixture'
 type SessionListProps = ComponentProps<typeof SessionList>
+type Defaulted = 'onRefreshSession' | 'onSegmentDeleted' | 'voiceTasks' | 'meetingsByDate'
 
 function render(
-  props: Omit<SessionListProps, 'onRefreshSession' | 'onSegmentDeleted' | 'voiceTasks'> &
-    Partial<Pick<SessionListProps, 'onRefreshSession' | 'onSegmentDeleted' | 'voiceTasks'>>,
+  props: Omit<SessionListProps, Defaulted> & Partial<Pick<SessionListProps, Defaulted>>,
 ) {
   return renderSvelte(SessionList, {
     onRefreshSession: vi.fn().mockResolvedValue(undefined),
     onSegmentDeleted: vi.fn(),
     voiceTasks: new Map(),
+    meetingsByDate: new Map(),
     ...props,
   })
 }
@@ -388,5 +390,93 @@ describe('SessionList', () => {
     await fireEvent.click(screen.getAllByRole('button', { name: /from this unit/ })[0])
 
     expect((await screen.findByRole('alert')).textContent).toBe(`Not deleted: ${reason}`)
+  })
+
+  function renderDates(
+    sessionsByDate: Map<string, SessionSummary[]>,
+    meetingsByDate: Map<string, DateMeetings>,
+  ) {
+    return render({
+      dates: [...sessionsByDate.keys()],
+      sessionsByDate,
+      meetingsByDate,
+      sessionDetails: new Map(),
+      presets: {},
+      expandedSessionId: '',
+      onToggleSession: vi.fn(),
+      onLoadDate: vi.fn().mockResolvedValue(undefined),
+      onLoadDetail: vi.fn().mockResolvedValue(undefined),
+      onResummarize: vi.fn().mockResolvedValue(undefined),
+      onDelete: vi.fn().mockResolvedValue(undefined),
+      onMerge: vi.fn().mockResolvedValue(undefined),
+    })
+  }
+
+  const day = '2026-12-21'
+  const morning = sessionAt('s0', 'Morning notes', '2026-12-21T09:00:00Z')
+  const first = sessionAt('s1', 'First part', '2026-12-21T15:00:00Z')
+  const second = sessionAt('s2', 'Second part', '2026-12-21T15:20:00Z')
+  const late = sessionAt('s3', 'Late notes', '2026-12-21T16:30:00Z')
+
+  it("puts a meeting's sessions under its card, and leaves a session in no meeting as it is", async () => {
+    renderDates(
+      new Map([[day, [late, second, first, morning]]]),
+      new Map([[day, { meetings: [meeting], error: '' }]]),
+    )
+
+    const group = screen.getByRole('region', { name: 'Meeting: Pilot rollout check-in' })
+    expect(within(group).getByText('Second part')).toBeTruthy()
+    expect(within(group).getByText('First part')).toBeTruthy()
+    expect(within(group).queryByText('Late notes')).toBeNull()
+    expect(within(group).queryByText('Morning notes')).toBeNull()
+    const lateCard = screen.getByText('Late notes')
+    const morningCard = screen.getByText('Morning notes')
+    expect(lateCard.compareDocumentPosition(group) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(
+      group.compareDocumentPosition(morningCard) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+
+    await fireEvent.click(within(lateCard.closest('article')!).getByRole('checkbox'))
+    expect(screen.getByText('1 selected')).toBeTruthy()
+  })
+
+  // A meeting that runs past midnight (UTC) holds sessions of two dates.
+  it('puts a session under its meeting when the meeting started on the date before', () => {
+    const overnight = {
+      ...meeting,
+      id: 'meeting-20261221-2350',
+      title: 'Late review',
+      start_at: '2026-12-21T23:50:00Z',
+      end_at: '2026-12-22T00:30:00Z',
+      session_ids: ['s4', 's5'],
+    }
+    renderDates(
+      new Map([
+        ['2026-12-22', [sessionAt('s5', 'After midnight', '2026-12-22T00:05:00Z')]],
+        ['2026-12-21', [sessionAt('s4', 'Before midnight', '2026-12-21T23:50:00Z')]],
+      ]),
+      new Map([
+        ['2026-12-22', { meetings: [], error: '' }],
+        ['2026-12-21', { meetings: [overnight], error: '' }],
+      ]),
+    )
+
+    const [after, before] = screen.getAllByRole('region', { name: 'Meeting: Late review' })
+    expect(within(after).getByText('After midnight')).toBeTruthy()
+    expect(within(after).queryByText('Before midnight')).toBeNull()
+    expect(within(before).getByText('Before midnight')).toBeTruthy()
+  })
+
+  it('says the meetings of a date could not be read, and still shows its sessions', () => {
+    renderDates(
+      new Map([[day, [first, morning]]]),
+      new Map([[day, { meetings: [], error: 'list meetings: database is locked' }]]),
+    )
+
+    expect(screen.getByRole('alert').textContent?.trim()).toBe(
+      'The meetings of this date could not be read: list meetings: database is locked',
+    )
+    expect(screen.getByText('First part')).toBeTruthy()
+    expect(screen.getByText('Morning notes')).toBeTruthy()
   })
 })

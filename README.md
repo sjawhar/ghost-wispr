@@ -1256,7 +1256,8 @@ deletion. `GET /api/openapi.json` describes the publish under `webhooks`.
 
 A meeting's notes are announced as `summary_ready` too, once for each notes version: a version that a
 deletion, a merge, a later refinement or a member session's delete makes by emptying the notes is
-announced like any other. Each version is recorded for its announcement when it is made, so a
+announced like any other (a refinement numbers the voices anew, so the names proposed for them are
+made again with the notes). Each version is recorded for its announcement when it is made, so a
 version made while the hub refuses is not lost to the next one. Ghost Wispr sends a meeting's
 version only once the hub has taken each earlier version, so the hub takes a meeting's versions in
 order; the meeting runner and the sweep can send one version at the same time, and its one

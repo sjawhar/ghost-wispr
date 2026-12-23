@@ -55,18 +55,21 @@ type summaryBroadcaster interface {
 // The summarizer reads the transcript with each segment's speaker label
 // (storage's CanonicalizeForSummary), as every summary does.
 func resummarize(ctx context.Context, store *storage.SQLiteStore, summarizer presetSummarizer, hub summaryBroadcaster, publish func(sessionID string), sessionID, preset string) error {
-	_, transcript, generation, err := store.CanonicalizeForSummary(sessionID)
+	_, transcript, read, err := store.CanonicalizeForSummary(sessionID)
 	if err != nil {
 		return err
 	}
 
 	stored := false // endSummaryAttempt has nothing to release once the summary is stored
-	if attempt, err := store.StartSummary(sessionID); err == nil {
+	attempt, startErr := store.StartSummary(sessionID)
+	if startErr == nil {
 		defer func() {
 			if !stored {
 				endSummaryAttempt(ctx, store, sessionID, attempt)
 			}
 		}()
+	} else {
+		attempt = 0
 	}
 	hub.BroadcastSummaryReady(sessionID, "", "", storage.SummaryRunning, "")
 
@@ -87,11 +90,11 @@ func resummarize(ctx context.Context, store *storage.SQLiteStore, summarizer pre
 		if cutOffByTheStop(ctx) {
 			return err
 		}
-		failSummary(store, hub, sessionID, generation, err)
+		failSummary(store, hub, sessionID, read, attempt, err)
 		return err
 	}
 
-	if err := store.UpdateSummaryAtGeneration(sessionID, title, summaryText, storage.SummaryCompleted, presetUsed, speakerNames, model, generation); err != nil {
+	if err := storeRunSummary(store, sessionID, title, summaryText, presetUsed, speakerNames, model, read, attempt); err != nil {
 		err = fmt.Errorf("store summary: %w", err)
 		if errors.Is(err, sql.ErrNoRows) {
 			// The text changed since it was read: this run records no
@@ -100,7 +103,7 @@ func resummarize(ctx context.Context, store *storage.SQLiteStore, summarizer pre
 			slog.Warn("discarded stale summary", "session_id", sessionID, "error", err)
 			return err
 		}
-		failSummary(store, hub, sessionID, generation, err)
+		failSummary(store, hub, sessionID, read, attempt, err)
 		return err
 	}
 	stored = true
@@ -114,7 +117,8 @@ func resummarize(ctx context.Context, store *storage.SQLiteStore, summarizer pre
 // words gets an empty completed summary. Each is stored only at the
 // transcript generation read with the text.
 func summarizeMergedSession(ctx context.Context, store *storage.SQLiteStore, summarizer session.ReportedSummarizer, hub summaryBroadcaster, publish func(sessionID string), sessionID string) {
-	transcript, labeled, generation, err := store.CanonicalizeForSummary(sessionID)
+	transcript, labeled, read, err := store.CanonicalizeForSummary(sessionID)
+	generation := read.Generation
 	if err != nil {
 		slog.Warn("failed to read the transcript of merged session", "session_id", sessionID, "error", err)
 		return
@@ -132,12 +136,15 @@ func summarizeMergedSession(ctx context.Context, store *storage.SQLiteStore, sum
 		return
 	}
 
-	if attempt, err := store.StartSummary(sessionID); err == nil {
+	attempt, startErr := store.StartSummary(sessionID)
+	if startErr == nil {
 		defer func() {
 			if !stored {
 				endSummaryAttempt(ctx, store, sessionID, attempt)
 			}
 		}()
+	} else {
+		attempt = 0
 	}
 	hub.BroadcastSummaryReady(sessionID, "", "", storage.SummaryRunning, "")
 
@@ -147,11 +154,11 @@ func summarizeMergedSession(ctx context.Context, store *storage.SQLiteStore, sum
 			return
 		}
 		slog.Warn("summarization failed for merged session", "session_id", sessionID, "error", err)
-		failSummary(store, hub, sessionID, generation, err)
+		failSummary(store, hub, sessionID, read, attempt, err)
 		return
 	}
 
-	if err := store.UpdateSummaryAtGeneration(sessionID, title, summaryText, storage.SummaryCompleted, preset, speakerNames, model, generation); err != nil {
+	if err := storeRunSummary(store, sessionID, title, summaryText, preset, speakerNames, model, read, attempt); err != nil {
 		slog.Warn("the merged session's summary was not stored", "session_id", sessionID, "error", err)
 		return
 	}
@@ -173,7 +180,8 @@ func summarizeMergedSession(ctx context.Context, store *storage.SQLiteStore, sum
 // summary: two backlogs that list one session summarize it once.
 func summarizeBackfillSession(ctx context.Context, store *storage.SQLiteStore, summarizer session.ReportedSummarizer, hub summaryBroadcaster, publish func(sessionID string), id string) {
 	log.Printf("summarizing session %s online", id)
-	transcript, labeled, generation, err := store.CanonicalizeForSummary(id)
+	transcript, labeled, read, err := store.CanonicalizeForSummary(id)
+	generation := read.Generation
 	if err != nil {
 		slog.Warn("failed to read the transcript of session", "session_id", id, "error", err)
 		return
@@ -210,10 +218,10 @@ func summarizeBackfillSession(ctx context.Context, store *storage.SQLiteStore, s
 			return
 		}
 		slog.Warn("summarization failed", "session_id", id, "error", err)
-		failSummary(store, hub, id, generation, err)
+		failSummary(store, hub, id, read, attempt, err)
 		return
 	}
-	if err := store.UpdateSummaryAtGeneration(id, title, summaryText, storage.SummaryCompleted, preset, speakerNames, model, generation); err != nil {
+	if err := storeRunSummary(store, id, title, summaryText, preset, speakerNames, model, read, attempt); err != nil {
 		slog.Warn("the summary was not stored", "session_id", id, "error", err)
 		return
 	}
@@ -419,11 +427,13 @@ type summaryRepairStore interface {
 }
 
 // repairStructuredSummaries rewrites every stored summary that is still the
-// raw structured (JSON) reply of a summarizer as its title, summary text and
-// speaker names, publishes each one that changed (publish), and returns how
-// many it rewrote. It reads each summary with its transcript generation and
-// rewrites it only at that generation, so it skips a summary a segment
-// deletion cleared since: it never writes the deleted words back.
+// raw structured (JSON) reply of a summarizer as its title and summary text,
+// publishes each one that changed (publish), and returns how many it
+// rewrote. The session keeps its speaker map: the reply's speaker numbers
+// may be ones a refinement has replaced since. It reads each summary with
+// its transcript generation and rewrites it only at that generation, so it
+// skips a summary a segment deletion cleared since: it never writes the
+// deleted words back.
 func repairStructuredSummaries(ctx context.Context, store summaryRepairStore, publish func(sessionID string)) (int, error) {
 	dates, err := store.GetDates()
 	if err != nil {
@@ -462,25 +472,22 @@ func repairStructuredSummaries(ctx context.Context, store summaryRepairStore, pu
 				continue
 			}
 
-			title, summaryText, speakerNames, err := parseStoredStructuredSummary(trimmedSummary)
+			title, summaryText, _, err := parseStoredStructuredSummary(trimmedSummary)
 			if err != nil {
 				continue
 			}
 			if title == "" {
 				title = sess.Title
 			}
-			if speakerNames == "" {
-				speakerNames = "{}"
-			}
 
-			if err := store.UpdateSummaryAtGeneration(sess.ID, title, summaryText, sess.SummaryStatus, sess.SummaryPreset, speakerNames, sess.SummaryModel, generation); err != nil {
+			if err := store.UpdateSummaryAtGeneration(sess.ID, title, summaryText, sess.SummaryStatus, sess.SummaryPreset, sess.SpeakerNames, sess.SummaryModel, generation); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					slog.Warn("discarded the repair of a session's summary: its transcript changed since it was read", "session_id", sess.ID)
 					continue
 				}
 				return repaired, err
 			}
-			if title != sess.Title || summaryText != sess.Summary || speakerNames != sess.SpeakerNames {
+			if title != sess.Title || summaryText != sess.Summary {
 				publish(sess.ID)
 			}
 			repaired++
@@ -490,14 +497,34 @@ func repairStructuredSummaries(ctx context.Context, store summaryRepairStore, pu
 	return repaired, nil
 }
 
+// storeRunSummary stores a completed summary of session id, made from the
+// text read at read by summary attempt attempt (0 for none), only while the
+// attempt is still the session's (storage's UpdateSummaryAtClaim), so an
+// older run never overwrites a newer one.
+func storeRunSummary(store *storage.SQLiteStore, id, title, summary, preset, speakerNames, model string, read storage.SummaryRead, attempt int) error {
+	if attempt == 0 {
+		return store.UpdateSummaryAtRead(id, title, summary, storage.SummaryCompleted, preset, speakerNames, model, read)
+	}
+	return store.UpdateSummaryAtClaim(id, title, summary, storage.SummaryCompleted, preset, speakerNames, model,
+		storage.SummaryClaim{Generation: read.Generation, Revision: read.Revision, Attempt: attempt})
+}
+
 // failSummary records that making session sessionID's summary from the text
-// of transcript generation generation failed, and why (cause), and announces
-// on hub (when not nil) the title and summary the session keeps, its last
-// good ones if it has them, with the reason. A failed summary takes nothing
-// away. Once the text has changed since (a segment deletion), it records
-// nothing: the newer run's status stays.
-func failSummary(store *storage.SQLiteStore, hub summaryBroadcaster, sessionID string, generation int, cause error) {
-	kept, err := store.FailSummaryAtGeneration(sessionID, fmt.Sprintf("summarization failed: %v", cause), generation)
+// read at read, by summary attempt attempt (0 for none), failed, and why
+// (cause), and announces on hub (when not nil) the title and summary the
+// session keeps, its last good ones if it has them, with the reason. A failed
+// summary takes nothing away. Once the text has changed since (a segment
+// deletion, or a refinement that numbered the voices anew), or a newer
+// attempt owns the summary, it records nothing.
+func failSummary(store *storage.SQLiteStore, hub summaryBroadcaster, sessionID string, read storage.SummaryRead, attempt int, cause error) {
+	reason := fmt.Sprintf("summarization failed: %v", cause)
+	var kept storage.Session
+	var err error
+	if attempt == 0 {
+		kept, err = store.FailSummaryAtRead(sessionID, reason, read)
+	} else {
+		kept, err = store.FailSummaryAtClaim(sessionID, reason, storage.SummaryClaim{Generation: read.Generation, Revision: read.Revision, Attempt: attempt})
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		slog.Warn("discarded a stale failed summary: its transcript changed since it was read", "session_id", sessionID, "cause", cause)
 		return

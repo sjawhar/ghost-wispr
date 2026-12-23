@@ -109,10 +109,11 @@ func TestMarkdown(t *testing.T) {
 	m := &storage.Meeting{Title: "billing planning", StartAt: time.Date(2026, 11, 19, 23, 10, 0, 0, time.UTC), EndAt: &end}
 	n := goodNotes()
 	n.ActionItems = append(n.ActionItems, storage.NotesActionItem{Text: "Ask for a second pager name", Time: "0:30:00", FiledKey: "LINUX-2720"})
+	n.Attendees = append(n.Attendees, storage.NotesAttendee{Name: "Priya", HowNamed: storage.NamedAttendeeNotes})
 	got := Markdown(m, n)
 	order := []string{
 		"# billing planning", "2026-11-19 23:10 to 00:20 UTC. Issues: LINUX-2718.",
-		"## Attendees", "- Aditya (named in the meeting)",
+		"## Attendees", "- Aditya (named in the meeting)", "- Priya (named in an attendee's notes)",
 		"## Bottom line", "- The team will try the canary-rollout plan on billing.",
 		"## Decisions", "- **Agreed direction** (0:00:05): Try the canary-rollout plan",
 		"## Action items", "- Aditya: Plan for the load-test report, by 2026-11-20 (0:10:00). Owner said yes.",

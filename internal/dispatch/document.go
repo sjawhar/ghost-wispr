@@ -51,5 +51,5 @@ func Attribution(requester string, meetingDate time.Time) string {
 	if requester == "" {
 		requester = "a person in the meeting"
 	}
-	return "written by Ghost Wispr at the request of " + requester + ", in the meeting of " + meetingDate.UTC().Format("2006-01-02")
+	return ghostWisprMark + " at the request of " + requester + ", in the meeting of " + meetingDate.UTC().Format("2006-01-02")
 }
