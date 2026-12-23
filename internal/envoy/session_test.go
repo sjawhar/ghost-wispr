@@ -217,6 +217,44 @@ func TestASessionAdvertisesItsCapabilities(t *testing.T) {
 	}
 }
 
+// TestASessionRegistersTheTopicsItFollows fails if a session's registration
+// does not carry the topics its configuration names, or its Registration does
+// not answer what the listener stored and the delivery it gave: a watch that
+// reads them would call a refused topic or a session with no consumer a
+// subscriber.
+func TestASessionRegistersTheTopicsItFollows(t *testing.T) {
+	fake, server := newFakeListener(t)
+	fake.answer("/v1/interests/subscribe", http.StatusOK, `{"session_id":"watch-1","topics":["notifications.ghostwispr.>"],"delivery":{"mode":"consumer","subject":"notifications.envoy.deliver.watch-1","stream_id":"stream-A","consumer_start":41}}`)
+	listener, err := NewListener(server.URL, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	watch, err := newSession(listener, &SessionConfig{SessionID: "watch-1", Plugin: "watch", Topics: []string{"notifications.ghostwispr.>"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := watch.Registration(); got.Delivery != "" || len(got.Topics) != 0 {
+		t.Fatalf("Registration before any = %+v, want none", got)
+	}
+	if err := watch.register(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := fake.lastBody(t, "/v1/interests/subscribe")["topics"].([]any); len(got) != 1 || got[0] != "notifications.ghostwispr.>" {
+		t.Fatalf("topics = %#v, want [notifications.ghostwispr.>]", got)
+	}
+	want := Registration{Topics: []string{"notifications.ghostwispr.>"}, Delivery: "consumer", StreamID: "stream-A", ConsumerStart: 41}
+	if got := watch.Registration(); !slices.Equal(got.Topics, want.Topics) || got.Delivery != want.Delivery || got.StreamID != want.StreamID || got.ConsumerStart != want.ConsumerStart {
+		t.Fatalf("Registration = %+v, want %+v", got, want)
+	}
+	fake.answer("/v1/interests/subscribe", http.StatusOK, `{"session_id":"watch-1","topics":[],"delivery":{"mode":"core","reason":"no_grant"}}`)
+	if err := watch.register(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := watch.Registration(); len(got.Topics) != 0 || got.Delivery != "core" || got.StreamID != "" {
+		t.Fatalf("Registration after a core answer storing no topic = %+v, want core with no topic and no stream", got)
+	}
+}
+
 func TestARefusedRegistrationIsAnError(t *testing.T) {
 	fake, server := newFakeListener(t)
 	fake.answer("/v1/interests/subscribe", http.StatusConflict, `{"error":"no consumer requested","reason":"not_requested"}`)
@@ -334,7 +372,7 @@ func TestFramesAnswered(t *testing.T) {
 	if strings.Join(replies, ",") != "received,done" {
 		t.Fatalf("replies = %q, want received then done", replies)
 	}
-	if len(got) != 1 || got[0].EventID != "evt-20" || got[0].SourceSession != "agent-7" || got[0].InReplyTo != "evt-9" || got[0].Text != "First line.\nSecond line." {
+	if len(got) != 1 || got[0].EventID != "evt-20" || got[0].SourceSession != "agent-7" || got[0].InReplyTo != "evt-9" || got[0].Text != "First line.\nSecond line." || string(got[0].Envelope) != envelope {
 		t.Fatalf("delivered = %+v", got)
 	}
 	if len(saved) != 1 || saved[0] != (ResumePoint{StreamID: "stream-A", Seq: 41}) {
@@ -547,5 +585,25 @@ func TestSessionEndsAtShutdown(t *testing.T) {
 	defer fake.mu.Unlock()
 	if len(fake.deletes) != 1 || !strings.HasPrefix(fake.deletes[0], "/v1/sessions/pi-session-1?client_instance_id=") {
 		t.Fatalf("deletes = %q", fake.deletes)
+	}
+	fake.deletes = nil
+	fake.mu.Unlock()
+
+	// A session that follows topics removes them before its registration,
+	// so the hub counts it as no recipient of them once it has gone.
+	listener, err := NewListener(server.URL, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	watch, err := newSession(listener, &SessionConfig{SessionID: "watch-1", Plugin: "watch", Topics: []string{"notifications.ghostwispr.>"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := watch.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	fake.mu.Lock()
+	if len(fake.deletes) != 2 || fake.deletes[0] != "/v1/interests/watch-1" || !strings.HasPrefix(fake.deletes[1], "/v1/sessions/watch-1?client_instance_id=") {
+		t.Fatalf("a watch's deletes = %q, want its interests, then its registration", fake.deletes)
 	}
 }

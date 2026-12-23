@@ -35,20 +35,27 @@ func newEnvoyCredential(cfg *config.Config, state envoy.AppState, logger *slog.L
 		}
 		return nil
 	}
-	credentials := cfg.GoogleCredentialsFile
-	source, err := brokertoken.NewSource(&brokertoken.Config{
-		BrokerURL: cfg.EnvoyBrokerURL,
-		Session:   func() (string, error) { return envoy.LoadSessionID(state) },
-		Subject: func(ctx context.Context, audience string) (string, error) {
-			return googleauth.IDToken(ctx, credentials, audience)
-		},
-		Logger: logger,
-	})
+	source, err := envoyBrokerSource(cfg, func() (string, error) { return envoy.LoadSessionID(state) }, logger)
 	if err != nil {
 		logger.Error("envoy: no call goes to the Envoy hub until "+config.EnvPrefix+"ENVOY_BROKER_URL is fixed", "error", err)
 		return brokertoken.Refusing(err)
 	}
 	return source
+}
+
+// envoyBrokerSource is a broker token traded for the unit's Google identity,
+// from its credential file, at the broker GHOST_WISPR_ENVOY_BROKER_URL names,
+// under the session id session reads at each trade.
+func envoyBrokerSource(cfg *config.Config, session func() (string, error), logger *slog.Logger) (*brokertoken.Source, error) {
+	credentials := cfg.GoogleCredentialsFile
+	return brokertoken.NewSource(&brokertoken.Config{
+		BrokerURL: cfg.EnvoyBrokerURL,
+		Session:   session,
+		Subject: func(ctx context.Context, audience string) (string, error) {
+			return googleauth.IDToken(ctx, credentials, audience)
+		},
+		Logger: logger,
+	})
 }
 
 // envoyHubTransport is the transport of each call to the Envoy hub: the envoy

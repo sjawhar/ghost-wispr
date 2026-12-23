@@ -1093,6 +1093,11 @@ func main() {
 		logging.SetDefault(logging.New(os.Stderr, slog.LevelWarn))
 		os.Exit(runAgentProbeCommand(context.Background(), os.Args[1:], configPath, os.Stdout, os.Stderr))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "envoy-watch" {
+		// Its stdout is the notifications alone; its stderr is why it stopped.
+		logging.SetDefault(logging.New(os.Stderr, slog.LevelWarn))
+		os.Exit(runEnvoyWatchCommand(context.Background(), os.Args[1:], configPath, os.Stdin, os.Stdout, os.Stderr))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "voice" {
 		os.Exit(runVoiceCommand(os.Args[1:], configPath, os.Stdout, os.Stderr))
 	}

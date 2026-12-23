@@ -239,6 +239,19 @@ type Message struct {
 	// longer than its one-line summary, else the summary.
 	Text     string
 	IssuedAt time.Time
+	// Envelope is the frame's envelope, byte for byte as the hub delivered it.
+	Envelope json.RawMessage
+}
+
+// Registration is what the listener's answer to the session's last
+// registration says: the topics it stored for the session, and how its
+// messages reach it (Delivery: "consumer", from the stream StreamID at
+// ConsumerStart, or "core" or "" with no consumer).
+type Registration struct {
+	Topics        []string
+	Delivery      string
+	StreamID      string
+	ConsumerStart uint64
 }
 
 // SessionConfig configures the unit's Envoy session.
@@ -249,6 +262,10 @@ type SessionConfig struct {
 	// port 4222 (NATSURLFor).
 	NATSURL                                 string
 	Title, Dir, Host, Plugin, PluginVersion string
+	// Topics are the notification topics the session follows, beside its own
+	// agent topic; nil is none. Close removes them before the registration, so
+	// the hub keeps no message of them for a session that has gone.
+	Topics []string
 	// Capabilities are what the session advertises, such as the delivery
 	// modes Dispatch sends a person's message with ("btw"); nil is none.
 	Capabilities []string
@@ -289,13 +306,15 @@ type Session struct {
 	// written and held are the frames behind it: the stream the relay
 	// delivers, the highest sequence answered done (or the consumer's start
 	// less one), and the sequences answered nak, which come again.
-	resume  *ResumePoint
-	stream  string
-	written uint64
-	held    map[uint64]bool
-	conn    *nats.Conn
-	sub     *nats.Subscription
-	stop    chan struct{}
+	resume *ResumePoint
+	// registration is the answer of the last registration that answered.
+	registration Registration
+	stream       string
+	written      uint64
+	held         map[uint64]bool
+	conn         *nats.Conn
+	sub          *nats.Subscription
+	stop         chan struct{}
 	// stopped counts the heartbeat, the credential's keeper, each registration
 	// a reconnect starts and each relay frame being handled: Close waits for
 	// them, since each may save the resume point where the unit keeps its
@@ -554,7 +573,7 @@ func (s *Session) register(ctx context.Context) error {
 	body := map[string]any{
 		"session_id":         s.cfg.SessionID,
 		"dir":                s.cfg.Dir,
-		"topics":             []string{},
+		"topics":             append([]string{}, s.cfg.Topics...),
 		"title":              s.cfg.Title,
 		"capabilities":       append([]string{}, s.cfg.Capabilities...),
 		"host":               s.cfg.Host,
@@ -564,7 +583,9 @@ func (s *Session) register(ctx context.Context) error {
 		"delivery":           delivery,
 	}
 	var answer struct {
+		Topics   []string `json:"topics"`
 		Delivery *struct {
+			Mode          string `json:"mode"`
 			StreamID      string `json:"stream_id"`
 			ConsumerStart uint64 `json:"consumer_start"`
 			Gap           *bool  `json:"gap"`
@@ -573,6 +594,13 @@ func (s *Session) register(ctx context.Context) error {
 	if err := s.do(ctx, http.MethodPost, "/v1/interests/subscribe", nil, body, &answer); err != nil {
 		return err
 	}
+	registration := Registration{Topics: answer.Topics}
+	if answer.Delivery != nil {
+		registration.Delivery, registration.StreamID, registration.ConsumerStart = answer.Delivery.Mode, answer.Delivery.StreamID, answer.Delivery.ConsumerStart
+	}
+	s.mu.Lock()
+	s.registration = registration
+	s.mu.Unlock()
 	if answer.Delivery == nil || answer.Delivery.StreamID == "" {
 		return nil
 	}
@@ -594,6 +622,16 @@ func (s *Session) register(ctx context.Context) error {
 	s.mu.Unlock()
 	s.flushResume()
 	return nil
+}
+
+// Registration is the listener's answer to the session's last registration
+// that answered; the zero Registration before any.
+func (s *Session) Registration() Registration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	registration := s.registration
+	registration.Topics = append([]string(nil), registration.Topics...)
+	return registration
 }
 
 // switchStream makes id the stream the session is in, and reports whether it
@@ -686,6 +724,7 @@ func (s *Session) handle(header nats.Header, data []byte, respond func(string)) 
 	message := Message{
 		EventID: envelope.EventID, SourceSession: envelope.SourceSession, Topic: envelope.Topic,
 		InReplyTo: envelope.InReplyTo, Supersedes: envelope.Supersedes, Text: envelope.PayloadSummary,
+		Envelope: data,
 	}
 	if envelope.Payload != "" {
 		message.Text = envelope.Payload
@@ -815,7 +854,8 @@ func (s *Session) Send(ctx context.Context, request *SendRequest) (SendResult, e
 // ctx for registrations and relay frames to finish before deregistering. If
 // the deadline expires, it attempts deregistration behind the caller, then
 // repeats it after the work ends in case a registration was in flight.
-// Both deletes name this client instance so they cannot remove a newer one.
+// Both registration deletes name this client instance so they cannot remove a
+// newer one. A session that follows topics removes them first (deregister).
 // A store write still under way after shutdown is refused by the closed store.
 // The NATS close is also bounded by ctx (closeConn).
 func (s *Session) Close(ctx context.Context) error {
@@ -838,7 +878,7 @@ func (s *Session) Close(ctx context.Context) error {
 	select {
 	case <-ended:
 		if ctx.Err() == nil {
-			err := s.do(ctx, http.MethodDelete, "/v1/sessions/"+s.cfg.SessionID, url.Values{"client_instance_id": {s.clientInstanceID}}, nil, nil)
+			err := s.deregister(ctx)
 			if ctx.Err() == nil {
 				return err
 			}
@@ -849,7 +889,7 @@ func (s *Session) Close(ctx context.Context) error {
 		remove := func() {
 			cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			if err := s.do(cleanupCtx, http.MethodDelete, "/v1/sessions/"+s.cfg.SessionID, url.Values{"client_instance_id": {s.clientInstanceID}}, nil, nil); err != nil {
+			if err := s.deregister(cleanupCtx); err != nil {
 				s.logger.Warn("envoy session could not remove its registration after close", "error", err)
 			}
 		}
@@ -858,6 +898,19 @@ func (s *Session) Close(ctx context.Context) error {
 		remove()
 	}()
 	return fmt.Errorf("envoy: the session's close exceeded its deadline: %w", context.Cause(ctx))
+}
+
+// deregister removes the session's registration, and before it the topics it
+// follows (SessionConfig.Topics): the listener keeps a deregistered session's
+// topics, and the hub counts it as their recipient, so that it finds their
+// messages when it comes back under the same id.
+func (s *Session) deregister(ctx context.Context) error {
+	if len(s.cfg.Topics) > 0 {
+		if err := s.do(ctx, http.MethodDelete, "/v1/interests/"+s.cfg.SessionID, nil, nil, nil); err != nil {
+			return err
+		}
+	}
+	return s.do(ctx, http.MethodDelete, "/v1/sessions/"+s.cfg.SessionID, url.Values{"client_instance_id": {s.clientInstanceID}}, nil, nil)
 }
 
 // closeConn closes conn, which may be nil, and waits for the close within
