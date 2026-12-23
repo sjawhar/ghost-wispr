@@ -152,6 +152,63 @@ func TestVoiceRecordSeparatesUncertainSpeechAfterSessionEnd(t *testing.T) {
 	}
 }
 
+// TestThePageShowsSaidWordsWithoutTheirEdgeSpaces fails if a said row the
+// record keeps with the spaces GPT-Live sent around its words reaches the
+// page with them, heard, held or not confirmed: the page keeps spaces as said.
+// It fails too if a row of spaces alone shows, as a line with no words or an
+// exchange of its own.
+func TestThePageShowsSaidWordsWithoutTheirEdgeSpaces(t *testing.T) {
+	store := voiceRecordStore(t, "dispatch://INFRA-9")
+	from, to := recordStart.Add(2*time.Minute), recordStart.Add(2*time.Minute+time.Second)
+	add := func(exchange int, text, status string) {
+		t.Helper()
+		if _, inserted, err := store.AddVoiceItem(storage.VoiceItem{
+			SessionID: recordSession, Exchange: exchange, At: to, HeardFrom: &from, HeardTo: &to,
+			Kind: "said", Text: text, Status: status, Held: status == storage.VoiceDeliveryHeld,
+		}); err != nil || !inserted {
+			t.Fatalf("add said %q of status %q: inserted=%t err=%v", text, status, inserted, err)
+		}
+	}
+	for _, status := range []string{"", storage.VoiceDeliveryHeld, storage.VoiceDeliveryUnknown} {
+		add(4, "  It ships Friday. ", status)
+		add(4, " ", status)
+		add(5, " ", status)
+	}
+	rr := getVoiceRecord(t, store, recordSession)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	type words struct {
+		Text string `json:"text"`
+	}
+	var page []struct {
+		Exchange  int     `json:"exchange"`
+		Said      []words `json:"said"`
+		Held      []words `json:"held"`
+		Uncertain []words `json:"uncertain"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, exchange := range page {
+		if exchange.Exchange == 5 {
+			t.Fatalf("an exchange of spaces alone shows: %+v", exchange)
+		}
+		if exchange.Exchange != 4 {
+			continue
+		}
+		for _, list := range [][]words{exchange.Said, exchange.Held, exchange.Uncertain} {
+			for _, w := range list {
+				got = append(got, w.Text)
+			}
+		}
+	}
+	if want := []string{"It ships Friday.", "It ships Friday.", "It ships Friday."}; !slices.Equal(got, want) {
+		t.Fatalf("the page shows the said words as %q, want %q", got, want)
+	}
+}
+
 // voiceRecordPage decodes a 200 answer as JSON values, so a field that is
 // missing or misnamed shows.
 func voiceRecordPage(t *testing.T, rr *httptest.ResponseRecorder) []any {

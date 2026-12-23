@@ -123,6 +123,7 @@ func dial(t *testing.T, cfg Config, start voice.Start) *opened {
 	if cfg.APIKey == "" {
 		cfg.APIKey = testKey
 	}
+	cfg.OpenBound = dgagenttest.NoOpenBound
 	agent, err := New(&cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)

@@ -1911,6 +1911,29 @@ func keptLoud(t *testing.T, dir string) []int64 {
 	return starts
 }
 
+// firstLoudFrom is the start of the first of loud's frames (keptLoud) at or after at. A stream
+// with none there fails t, as a check that finds no answer there does, where indexing past loud
+// panicked and ended the package's run with every test in it.
+func firstLoudFrom(t *testing.T, loud []int64, at int64) int64 {
+	t.Helper()
+	i := sort.Search(len(loud), func(i int) bool { return loud[i] >= at })
+	if i == len(loud) {
+		t.Fatalf("the kept stream has no loud frame at or after %.0f ms", float64(at)/timelinePerMS)
+	}
+	return loud[i]
+}
+
+// lastLoudEnd is the end of the last of loud's frames (keptLoud) before at. A stream with none
+// before it fails t (firstLoudFrom).
+func lastLoudEnd(t *testing.T, loud []int64, at int64) int64 {
+	t.Helper()
+	i := sort.Search(len(loud), func(i int) bool { return loud[i] >= at }) - 1
+	if i < 0 {
+		t.Fatalf("the kept stream has no loud frame before %.0f ms", float64(at)/timelinePerMS)
+	}
+	return loud[i] + timelineFrame
+}
+
 // keptAnswerAudio is each kept question's answer audio, in samples, as the report counts it:
 // from the first loud frame at or after the question's start to the end of the last before the
 // next question's.
@@ -1996,13 +2019,8 @@ func TestTheQuestionsArePacedByKind(t *testing.T) {
 	if !slices.Equal(names, []string{"1-list.wav", "2-back.wav", "3-list.wav", "4-back.wav", "5-barge.wav"}) || !slices.Equal(kinds, []string{"list", "back", "list", "barge", "barge"}) {
 		t.Fatalf("questions.jsonl names %v of kinds %v; want each question once, 4-back.wav recorded as barge", names, kinds)
 	}
-	lastLoudBefore := func(at int64) int64 {
-		k := sort.Search(len(loud), func(i int) bool { return loud[i] >= at }) - 1
-		return loud[k] + timelineFrame
-	}
-	firstLoudAfter := func(at int64) int64 {
-		return loud[sort.Search(len(loud), func(i int) bool { return loud[i] >= at })]
-	}
+	lastLoudBefore := func(at int64) int64 { return lastLoudEnd(t, loud, at) }
+	firstLoudAfter := func(at int64) int64 { return firstLoudFrom(t, loud, at) }
 	within := func(got, wantMS int64) bool {
 		return got >= wantMS*timelinePerMS && got <= (wantMS+paceSlack)*timelinePerMS
 	}
@@ -2051,7 +2069,7 @@ func TestABackQuestionWhosePredecessorResumesAfterItIsBarge(t *testing.T) {
 	}
 	// The control the case needs: the answer went on only after the 400 ms clip had ended.
 	loud := keptLoud(t, out)
-	resumed := loud[sort.Search(len(loud), func(i int) bool { return loud[i] >= kept[1].N })]
+	resumed := firstLoudFrom(t, loud, kept[1].N)
 	if resumed < kept[1].N+600*timelinePerMS {
 		t.Fatalf("the answer went on %.0f ms after the back clip started, within it; the case needs it after the clip", float64(resumed-kept[1].N)/timelinePerMS)
 	}

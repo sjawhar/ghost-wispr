@@ -107,6 +107,7 @@ func (r *ruleRig) outcome(key string) voice.Outcome {
 // decides no word until the stream has had 2,000 ms with no loud frame and
 // no lettered text. Control: once the answer goes quiet, the word confirms.
 func TestNoWordIsDecidedBeforeItsAnswerGoesQuiet(t *testing.T) {
+	runParallel(t)
 	r := newRuleRig(t)
 	r.audio(300, 0, 0)
 	r.text(" one", 100, 340, "one")
@@ -130,6 +131,7 @@ func TestNoWordIsDecidedBeforeItsAnswerGoesQuiet(t *testing.T) {
 // frame ending more than 1,860 ms after the latest text (G-b) makes every
 // undecided word unknown, and one ending 1,800 ms after it changes nothing.
 func TestAudioOutrunningItsTextMakesPendingWordsUnknown(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		gapMS int64
 		want  voice.Outcome
@@ -159,6 +161,7 @@ func TestAudioOutrunningItsTextMakesPendingWordsUnknown(t *testing.T) {
 // next speech. Control: on time, its window lies in the first speech and it
 // confirms under that speech.
 func TestAWordBetweenTwoSpeechesIsUnknown(t *testing.T) {
+	runParallel(t)
 	for _, late := range []bool{true, false} {
 		name := "on time"
 		if late {
@@ -203,6 +206,7 @@ func TestAWordBetweenTwoSpeechesIsUnknown(t *testing.T) {
 // in the 300 ms before its first text has no anchor, and its words are
 // unknown. Control: the text 200 ms before the audio confirms.
 func TestARunLoudBeforeItsTextIsUnknown(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		textMS int64
 		want   voice.Outcome
@@ -223,6 +227,7 @@ func TestARunLoudBeforeItsTextIsUnknown(t *testing.T) {
 // frame starts more than 820 ms after its first text has no anchor, and its
 // words are unknown. Control: 700 ms after it confirms.
 func TestARunWhoseAudioComesTooLateIsUnknown(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		audioMS int64
 		want    voice.Outcome
@@ -247,6 +252,7 @@ func TestARunWhoseAudioComesTooLateIsUnknown(t *testing.T) {
 // word before it; and a fragment that came after its word was decided is
 // unknown.
 func TestAFragmentTakesTheWorstOfItsWords(t *testing.T) {
+	runParallel(t)
 	s, _ := openLifecycleSession(t, discardOutput(t), nil)
 	s.mu.Lock()
 	add := func(text string) *deliveryFragment {
@@ -320,6 +326,7 @@ func TestAFragmentTakesTheWorstOfItsWords(t *testing.T) {
 // held answer's audio and text go on, never quiet, so H2 never decides it.
 // Control: a second before, it is still undecided.
 func TestAWordUndecidedTenMinutesIsUnknown(t *testing.T) {
+	runParallel(t)
 	r := newRuleRig(t)
 	r.s.HoldAudio(true)
 	r.audio(300, 0, 0)
@@ -368,6 +375,7 @@ func TestAWordUndecidedTenMinutesIsUnknown(t *testing.T) {
 // is held, and each whose window lies in the speech the release opens
 // confirms. Control: at least one of each.
 func TestAReleaseMidAnswerHoldsOnlyTheStraddlingFragments(t *testing.T) {
+	runParallel(t)
 	r := newRuleRig(t)
 	r.audio(300, 0, 0)
 	// Words 1.8 s apart, so a window before the hold ends before it.

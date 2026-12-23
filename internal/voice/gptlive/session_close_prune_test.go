@@ -34,6 +34,7 @@ import (
 // session's 900s. The control cuts the session's playback directly before
 // Close.
 func TestCloseCutsASpeechAnotherOwnersCutLeftInTheHistory(t *testing.T) {
+	runParallel(t)
 	for _, direct := range []bool{false, true} {
 		name := "Close after another owner's cut"
 		if direct {

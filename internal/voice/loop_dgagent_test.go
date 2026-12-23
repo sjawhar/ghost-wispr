@@ -273,7 +273,7 @@ func newDGRig(t *testing.T, change func(*dgRig)) *dgRig {
 	if change != nil {
 		change(r)
 	}
-	a, err := dgagent.New(&dgagent.Config{APIKey: "fake", URL: r.server.URL()})
+	a, err := dgagent.New(&dgagent.Config{APIKey: "fake", URL: r.server.URL(), OpenBound: dgagenttest.NoOpenBound})
 	if err != nil {
 		t.Fatal(err)
 	}

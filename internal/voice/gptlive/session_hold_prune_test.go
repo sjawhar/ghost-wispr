@@ -26,6 +26,7 @@ import (
 // stream is released and closes idle. After three cycles a quiet delta
 // prunes the list.
 func TestAHoldDuringASpeechLeavesItUnlisted(t *testing.T) {
+	runParallel(t)
 	const cycles = 3
 	for _, hold := range []bool{true, false} {
 		name := "HoldAudio"

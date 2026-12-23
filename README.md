@@ -614,12 +614,18 @@ licensed for research. When it hears the phrase, it decodes the ring once more a
 only text that holds "STAR", so "Wispr, stop recording" does not resume. A phrase, or a capture
 failure, belongs to the stretch of listening its audio was read in, and moves nothing once that
 stretch has ended: a close, a detach, a setting turned off or a new stretch wins over it. On the
-office Pi, `voice.paused_listener` stays off until a measurement on 10 h of speech counts fewer
-than 0.5 false starts an hour (`ghost-wispr measure wake -mode listener`) while the recorder is
-paused with no active session. `-status-url URL` selects the recorder status endpoint. Both
-controls must fire: the listener heard the start phrases spliced into that speech, and the same
-pipeline, listening for a keyword the speech says often ("and then") in place of the phrase,
-counted at least 10 hits in it. Without them the run prints UNKNOWN.
+office Pi, `voice.paused_listener` stays off until three checks pass. First,
+`ghost-wispr measure wake -mode listener` counts fewer than 0.5 false starts an hour on at least
+10 h of speech while the recorder is paused with no active session. `-status-url URL` selects the
+recorder status endpoint. Both controls must fire: the listener heard the start phrases spliced
+into that speech, and the same pipeline, listening for a keyword the speech says often ("and
+then") in place of the phrase, counted at least 10 hits in it. Without them a count that would
+pass prints UNKNOWN. Second, the same measurement with `-phrases DIR` hears at least 90 % of the
+start phrases recorded through the Jabra: 5 people, each saying it at least 10 times at each of
+1 m, 2 m and 2.3 m (docs/pi-setup.md, "Accept the meeting voice", point 9). Third,
+`deploy/pi/accept-voice.sh --step states` passes with a person at the Pi, and fails on its
+control, a build whose recording light reads (200, 0, 0), not exactly red (point 6 there, check
+c-states-pi).
 `ghost-wispr measure corpus -mode listener` builds the corpus of that 10 h of speech, and
 `-mode transcript` the corpus and the calls of `ghost-wispr measure wake -mode transcript`, from
 recordings that a person supplies, the Pi's own among them (docs/pi-setup.md, "Accept the meeting
@@ -740,10 +746,14 @@ also become held results. While recording, the answer sound plays and LED 2 flas
 60 seconds; ask "Wispr, go ahead" to hear a result. Held results stay available until the recording
 session ends, or until the room hears one: once the words of Wispr that the room heard after a
 result was held hold most of the result's words, on "Wispr, go ahead" or in another answer, the
-result waits no more. `wispr_state` no longer lists it, GPT-Live is no longer told of it, and LED 2
-stops flashing once no result waits. The session closes after
-2 minutes muted with nothing playing or pending, when the recording session ends, and when OpenAI
-ends it; the next wake opens a new one from what the unit saved. Other speech
+result waits no more. The words of one answer that the room did not hear are one result, however
+many pieces GPT-Live said them in, also within a word; two late answers of one question are two
+results, unless GPT-Live said them with less than 2 s of quiet between, which makes them one. A
+result of only such words as "so, it is" waits no more once the room hears Wispr say other words
+after it, and a reply counts from when it reached the unit. `wispr_state` no longer lists it,
+GPT-Live is no longer told of it, and LED 2 stops flashing once no result waits. The session
+closes after 2 minutes muted with nothing playing or pending, when the recording session ends,
+and when OpenAI ends it; the next wake opens a new one from what the unit saved. Other speech
 (`POST /api/tts/speak`) waits while an exchange is open. The session's page lists what the room
 said to Wispr and what Wispr said, each function call with its status, and messages with their replies.
 GPT-Live words appear under what Wispr said once the unit has confirmed their audio played: once

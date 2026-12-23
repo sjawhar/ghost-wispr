@@ -296,7 +296,7 @@ func dropDerivedText(tx *sql.Tx, sessionID string, sources []string, deletion st
 
 // placeholderList returns one placeholder per id, comma-separated for an IN
 // list, and the ids as the query's arguments.
-func placeholderList(ids []string) (string, []any) {
+func placeholderList[T any](ids []T) (string, []any) {
 	args := make([]any, len(ids))
 	for i, id := range ids {
 		args[i] = id

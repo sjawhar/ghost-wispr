@@ -277,7 +277,6 @@ func TestATooShortSummaryIsMadeOnceAndNotAgainAtTheNextStart(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			runParallel(t)
 			u := newSummaryUnit(t)
 			model := &countingModel{}
 			summarizer := summarizerOf(model)
@@ -359,7 +358,6 @@ func TestATooShortSummaryIsMadeAgainOnceItsTranscriptChanges(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			runParallel(t)
 			u := newSummaryUnit(t)
 			model := &countingModel{}
 			summarizer := summarizerOf(model)
@@ -504,7 +502,6 @@ func TestASummaryOfTextARefinementReplacedSinceItWasReadIsStillOwed(t *testing.T
 			{"refined once it was stored, the control", false},
 		} {
 			t.Run(path.name+", "+refined.name, func(t *testing.T) {
-				runParallel(t)
 				u := newSummaryUnit(t)
 				id := path.ended(t, u)
 				u.with(t, func(store *storage.SQLiteStore) {
@@ -575,7 +572,6 @@ func TestASummaryThatFailedOrWasNeverMadeIsTakenAtEachStartUntilMade(t *testing.
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			runParallel(t)
 			u := newSummaryUnit(t)
 			model := &countingModel{}
 			summarizer := summarizerOf(model)

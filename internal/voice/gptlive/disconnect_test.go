@@ -18,6 +18,7 @@ import (
 // twice, "gptlive: Live connection ended" and nothing more, so nothing told an OpenAI close from a
 // network loss.
 func TestALostConnectionSaysHowItClosed(t *testing.T) {
+	gptlive.RunParallel(t)
 	for _, tc := range []struct {
 		name string
 		end  func(*gptlivetest.Conn)

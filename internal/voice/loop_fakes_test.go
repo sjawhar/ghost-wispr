@@ -796,14 +796,14 @@ func (r *fakeLoopRecorder) VoiceItems(sessionID string) ([]storage.VoiceItem, er
 	return out, nil
 }
 
-func (r *fakeLoopRecorder) SetVoiceDelivery(id int64, text, status string, held bool, exchange int, from, to time.Time) (bool, error) {
+func (r *fakeLoopRecorder) SetVoiceDelivery(id int64, text, status string, held bool, exchange int, speech uint64, from, to time.Time) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for i := range r.items {
 		item := &r.items[i]
 		if item.ID == id && item.Kind == "said" && item.Status == storage.VoiceDeliveryPending {
 			item.Text, item.Status, item.Held = text, status, held
-			item.Exchange, item.HeardFrom, item.HeardTo = exchange, &from, &to
+			item.Exchange, item.Speech, item.HeardFrom, item.HeardTo = exchange, speech, &from, &to
 			return true, nil
 		}
 	}
@@ -812,11 +812,11 @@ func (r *fakeLoopRecorder) SetVoiceDelivery(id int64, text, status string, held 
 
 func (*fakeLoopRecorder) ClearHeld(string) error { return nil }
 
-func (r *fakeLoopRecorder) ClearHeldResult(id int64) error {
+func (r *fakeLoopRecorder) ClearHeldResult(ids []int64) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for i := range r.items {
-		if r.items[i].ID == id {
+		if slices.Contains(ids, r.items[i].ID) {
 			r.items[i].Held = false
 		}
 	}

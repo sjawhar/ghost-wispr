@@ -404,6 +404,7 @@ func (m *model) violation(w int, outcome voice.Outcome, at int64) string {
 // (D19), and every fragment is decided by the end. Control: a fully played
 // stream confirms every word, and Saved holds them.
 func TestFragmentOutcomesFollowTheirWindows(t *testing.T) {
+	runParallel(t)
 	rng := rand.New(rand.NewPCG(4592, 2026))
 	cases := []struct {
 		name string
