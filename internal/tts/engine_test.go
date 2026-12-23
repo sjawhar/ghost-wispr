@@ -467,7 +467,7 @@ func TestAnHTTPEngineRefusalDoesNotQuoteTheText(t *testing.T) {
 }
 
 // TestAnHTTPEngineFailsAnAnswerWithNoAudio fails if an answer of status 200
-// that carries no audio reaches voice A as speech.
+// that carries no audio is taken as speech.
 func TestAnHTTPEngineFailsAnAnswerWithNoAudio(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, ":synthesize") {

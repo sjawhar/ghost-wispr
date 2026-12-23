@@ -849,11 +849,9 @@ func makeDeepgramClientFactory(_ context.Context, key liveKey, cOptions *interfa
 			return nil, fmt.Errorf("deepgram key: %w", err)
 		}
 		options := optsFor()
-		var keyterms []string
 		if callback.keyterms != nil {
-			keyterms = callback.keyterms.List()
 			withKeyterms := *options
-			withKeyterms.Keyterm = keyterms
+			withKeyterms.Keyterm = callback.keyterms.List()
 			options = &withKeyterms
 		}
 		socket, err := dialDeepgramLive(factoryCtx, apiKey, cOptions, options, callback, writeTimeout)

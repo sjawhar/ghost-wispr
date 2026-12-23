@@ -32,18 +32,19 @@ func voiceStore(t *testing.T) *storage.SQLiteStore {
 // answers nothing.
 type fakeURLs struct{ vertex, deepgram string }
 
-// firstAudioUnit writes a unit's ghost-wispr.yaml, its providers pointing at
-// nothing, with extra appended; firstAudioUnitAt points them at fakes.
-func firstAudioUnit(t *testing.T, extra string) string {
+// replayUnit writes a voice replay's unit, its ghost-wispr.yaml, with its
+// providers pointing at nothing and extra appended; replayUnitAt points them
+// at fakes.
+func replayUnit(t *testing.T, extra string) string {
 	t.Helper()
-	return firstAudioUnitAt(t, fakeURLs{}, extra)
+	return replayUnitAt(t, fakeURLs{}, extra)
 }
 
-// firstAudioUnitAt writes a unit's ghost-wispr.yaml, whose text-to-speech is
+// replayUnitAt writes a unit's ghost-wispr.yaml, whose text-to-speech is
 // Gemini on Vertex AI's us multi-region with voice Kore, with Vertex AI in
 // us and global and Deepgram at the fakes, and extra appended. It sets the
 // environment the unit's .env would (unitEnv). It returns the config's path.
-func firstAudioUnitAt(t *testing.T, urls fakeURLs, extra string) string {
+func replayUnitAt(t *testing.T, urls fakeURLs, extra string) string {
 	t.Helper()
 	unitEnv(t)
 	return unitConfig(t, urls, extra)
@@ -96,7 +97,7 @@ func sharedEnv(t *testing.T) func(key, value string) {
 	}
 }
 
-// unitConfig writes firstAudioUnitAt's ghost-wispr.yaml, and sets no
+// unitConfig writes replayUnitAt's ghost-wispr.yaml, and sets no
 // environment: the unit reads unitEnv's. It returns the config's path.
 func unitConfig(t *testing.T, urls fakeURLs, extra string) string {
 	t.Helper()

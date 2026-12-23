@@ -33,8 +33,8 @@ func requestLabels(t *testing.T, raw []byte) (map[string]string, bool) {
 	return labels, has
 }
 
-// TestGeminiTTSOnVertexAICarriesTheProvidersLabels fails if voice A's
-// streamGenerateContent on a Vertex AI provider does not carry the
+// TestGeminiTTSOnVertexAICarriesTheProvidersLabels fails if the Gemini
+// engine's streamGenerateContent on a Vertex AI provider does not carry the
 // provider's labels, which Vertex AI copies into Cloud Billing.
 func TestGeminiTTSOnVertexAICarriesTheProvidersLabels(t *testing.T) {
 	rt := &recordingTransport{pcm: ramp(0, 960)}

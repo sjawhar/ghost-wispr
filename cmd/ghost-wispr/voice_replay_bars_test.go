@@ -137,7 +137,7 @@ func TestAJudgeThatPassesWhatWisprSaidMakesTheRunUnknown(t *testing.T) {
 				}
 				return `{"useful": true, "why": "It stayed silent, as asked."}`
 			})
-			configPath := firstAudioUnit(t, playUnit)
+			configPath := replayUnit(t, playUnit)
 			addJudgeProvider(t, configPath, endpoint)
 			session, recording, now := playedExport(t)
 			corpus := writeJSON(t, "corpus.json", map[string]any{"requests": []any{withOutcomes(
@@ -183,7 +183,7 @@ func TestAJudgeThatPassesWhatWisprSaidMakesTheRunUnknown(t *testing.T) {
 		{"a control with no judge", "give --judge", []string{"--judge-control", "questions.json", "--control-max-useful", "4"}},
 	} {
 		t.Run("refused: "+c.name, func(t *testing.T) {
-			configPath := firstAudioUnit(t, playUnit)
+			configPath := replayUnit(t, playUnit)
 			var stdout, stderr cliOutput
 			args := append([]string{"--session", "S1", "--corpus", writeJSON(t, "corpus.json", map[string]any{"requests": []any{}}), "--engine", "gptlive", "--dry-run-acts"}, c.args...)
 			code := runVoiceReplay(t.Context(), args, configPath, playDeps(), &stdout, &stderr)
@@ -241,7 +241,7 @@ func TestAControlExportWithNoRowOfTheRequestsIsUnknown(t *testing.T) {
 			asked.Add(1)
 			return `{"useful": false, "why": "It did not answer."}`
 		})
-		configPath := firstAudioUnit(t, playUnit)
+		configPath := replayUnit(t, playUnit)
 		addJudgeProvider(t, configPath, endpoint)
 		session, recording, now := playedExport(t)
 		corpus := writeJSON(t, "corpus.json", map[string]any{"requests": []any{withOutcomes(
