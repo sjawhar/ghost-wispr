@@ -45,7 +45,6 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/tts"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/wake/local"
-	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
 )
 
 var (
@@ -396,10 +395,9 @@ type transcriptCallback struct {
 	manager session.LifecycleManager
 	voice   voiceListener
 	stamp   func() (closings int, open bool)
-	// keyterms are the live stream's keyterms: each dial sends them, and a
-	// join or a leave changes them on the open socket. nil sends tOptions'
-	// own.
-	keyterms *transcript.LiveKeyterms
+	// keyterms gives the live stream's keyterms, which each dial reads and
+	// sends. nil sends the options' own.
+	keyterms func() []string
 	// heardAt times a word for the voice: when the audio at a point of the
 	// live stream was captured, and whether exactly
 	// (transcribe.ResilientClient.CapturedAt). nil, or a point it cannot
@@ -851,7 +849,7 @@ func makeDeepgramClientFactory(_ context.Context, key liveKey, cOptions *interfa
 		options := optsFor()
 		if callback.keyterms != nil {
 			withKeyterms := *options
-			withKeyterms.Keyterm = callback.keyterms.List()
+			withKeyterms.Keyterm = callback.keyterms()
 			options = &withKeyterms
 		}
 		socket, err := dialDeepgramLive(factoryCtx, apiKey, cOptions, options, callback, writeTimeout)

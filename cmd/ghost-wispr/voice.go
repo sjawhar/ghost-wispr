@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -39,6 +40,8 @@ type voiceControl interface {
 	OnTranscript(t *voice.Transcript)
 	OnUtteranceEnd(closings int, gateOpen bool, lastWordEnd time.Time, at monoclock.Stamp)
 	WithFloor(ctx context.Context, start func()) error
+	Deliver(ctx context.Context, message *envoy.Message) error
+	MidAnswerGaps() int64
 	Close()
 }
 
@@ -90,9 +93,7 @@ func (l *voiceLink) EnabledChanged() {
 // Deliver passes an Envoy message to the exchange loop. A voice that has not
 // started cannot acknowledge the message; Envoy will deliver it again.
 func (l *voiceLink) Deliver(ctx context.Context, message *envoy.Message) error {
-	if v, ok := l.get().(interface {
-		Deliver(context.Context, *envoy.Message) error
-	}); ok {
+	if v := l.get(); v != nil {
 		return v.Deliver(ctx, message)
 	}
 	return errors.New("voice: the exchange loop is not ready")
@@ -101,7 +102,7 @@ func (l *voiceLink) Deliver(ctx context.Context, message *envoy.Message) error {
 // MidAnswerGaps is the voice's count of GPT-Live's mid-answer gaps since it
 // started, GET /api/status's voice.mid_answer_gaps; 0 before it starts.
 func (l *voiceLink) MidAnswerGaps() int64 {
-	if v, ok := l.get().(interface{ MidAnswerGaps() int64 }); ok {
+	if v := l.get(); v != nil {
 		return v.MidAnswerGaps()
 	}
 	return 0
@@ -214,14 +215,22 @@ func voiceKeyterms(cfg *config.Config, projects []string) []string {
 	return transcript.Keyterms(cfg.Voice.WakePhrases, projects)
 }
 
-// newLiveKeyterms is the live stream's keyterms when the voice can run (the
-// rule of voiceKeyterms: a speaker and a Nova-3 model), else nil: the wake
-// phrases and Dispatch's project keys.
-func newLiveKeyterms(cfg *config.Config, projects func() []string) *transcript.LiveKeyterms {
+// newLiveKeyterms gives the live stream's keyterms when the voice can run
+// (the rule of voiceKeyterms: a speaker and a Nova-3 model), else nil: the
+// wake phrases, then Dispatch's project keys as projects (nil for none) gives
+// them at each call, so a key that arrives later reaches the next dial.
+func newLiveKeyterms(cfg *config.Config, projects func() []string) func() []string {
 	if voiceKeyterms(cfg, nil) == nil {
 		return nil
 	}
-	return transcript.NewLiveKeyterms(cfg.Voice.WakePhrases, projects)
+	phrases := slices.Clone(cfg.Voice.WakePhrases)
+	return func() []string {
+		var keys []string
+		if projects != nil {
+			keys = projects()
+		}
+		return transcript.Keyterms(phrases, keys)
+	}
 }
 
 // voiceDeps is what the voice needs from the rest of the unit.

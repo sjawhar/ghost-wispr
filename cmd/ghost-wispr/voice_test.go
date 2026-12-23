@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/config"
+	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
@@ -57,7 +58,9 @@ func TestVoiceCTakesTheKeyTheWakePhrasesAndTheThinkModel(t *testing.T) {
 }
 
 // TestKeytermsOnlyForNova3 fails if keyterms go to a Deepgram model that does
-// not take them.
+// not take them, as voiceKeyterms gives them and as the live stream's dials
+// read them (newLiveKeyterms), or if with no project keys a dial does not
+// read the wake phrases alone.
 func TestKeytermsOnlyForNova3(t *testing.T) {
 	base := deepgramKeyConfig("")
 	cfg := &base
@@ -66,9 +69,15 @@ func TestKeytermsOnlyForNova3(t *testing.T) {
 	if got := voiceKeyterms(cfg, nil); len(got) != 0 {
 		t.Fatalf("keyterms %q for nova-2, want none", got)
 	}
+	if newLiveKeyterms(cfg, nil) != nil {
+		t.Fatal("the live stream's dials read keyterms on nova-2, want none")
+	}
 	cfg.Transcription.Model = "deepgram/nova-3-general"
 	if got := voiceKeyterms(cfg, nil); !slices.Equal(got, []string{"Wispr", "Whisper"}) {
 		t.Fatalf("keyterms %q for nova-3-general, want the wake phrase", got)
+	}
+	if live := newLiveKeyterms(cfg, nil); live == nil || !slices.Equal(live(), []string{"Wispr", "Whisper"}) {
+		t.Fatal("with no project keys, the live stream's dials on nova-3-general do not read the wake phrase alone")
 	}
 }
 
@@ -107,6 +116,10 @@ func (*closingsHeard) SessionsDeleted([]string) {}
 func (*closingsHeard) SegmentsDeleted(string)   {}
 func (*closingsHeard) Started()                 {}
 func (*closingsHeard) RedCheckFailed()          {}
+func (*closingsHeard) Deliver(context.Context, *envoy.Message) error {
+	return nil
+}
+func (*closingsHeard) MidAnswerGaps() int64 { return 0 }
 
 // TestAPauseStopsTheVoiceThroughTheGate fails if a pause or a light hold of
 // the real capture gate does not reach the voice the link holds.

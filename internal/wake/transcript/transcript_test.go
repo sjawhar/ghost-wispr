@@ -179,26 +179,6 @@ func TestKeytermsKeepToDeepgramsLimits(t *testing.T) {
 	}
 }
 
-// TestLiveKeytermsReadTheProjectKeysAtEachDial fails if List, the list a dial
-// sends, does not give the wake phrases and then Dispatch's project keys as
-// the projects function gives them at that read: a key that arrived after the
-// last dial must be in the next one. With no projects function the list is
-// the wake phrases alone.
-func TestLiveKeytermsReadTheProjectKeysAtEachDial(t *testing.T) {
-	projects := []string{"INFRA", "OPS"}
-	k := NewLiveKeyterms([]string{"Wispr", "Ghost Wispr"}, func() []string { return projects })
-	if got, want := k.List(), []string{"Wispr", "Whisper", "Ghost Wispr", "INFRA", "OPS"}; !slices.Equal(got, want) {
-		t.Fatalf("the first dial reads %q, want %q", got, want)
-	}
-	projects = []string{"INFRA", "OPS", "LINUX"}
-	if got, want := k.List(), []string{"Wispr", "Whisper", "Ghost Wispr", "INFRA", "OPS", "LINUX"}; !slices.Equal(got, want) {
-		t.Fatalf("a dial after a project key arrived reads %q, want %q", got, want)
-	}
-	if got, want := NewLiveKeyterms([]string{"Wispr"}, nil).List(), []string{"Wispr", "Whisper"}; !slices.Equal(got, want) {
-		t.Fatalf("with no projects function a dial reads %q, want %q", got, want)
-	}
-}
-
 // TestIsName fails if a word Deepgram writes for the name, as configured or as
 // a sound-alike, is not recognised as the name, or another word is.
 func TestIsName(t *testing.T) {

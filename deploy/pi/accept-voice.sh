@@ -1162,10 +1162,26 @@ yaml_file_value() {
     }' "$1" 2>/dev/null
 }
 
+# yaml_value_moved KEY: voice.KEY as the recorder reads it from its config files: the local settings
+# file before the release config, and in each file voice.KEY, else concierge.KEY, its name before the
+# Concierge's URLs moved to voice, which the recorder reads as voice.KEY (config.moveSettings). It
+# fails when neither file sets either.
+yaml_value_moved() {
+  local file
+  for file in "$local_config_file" "$config_file"; do
+    [[ -f $file ]] || continue
+    if yaml_file_value "$file" voice "$1" || yaml_file_value "$file" concierge "$1"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 # setting ENV_KEY PARENT KEY: a setting as the recorder resolves it (config.applyEnvOverrides): its
-# environment's (env_value), else the local settings file's, else the release config's. An empty
-# value in the environment is no setting; the recorder trims the voice's Dispatch and Envoy URLs
-# before that test, and the microphone after it, and takes any other value as it is.
+# environment's (env_value), else the local settings file's, else the release config's, with the
+# voice's Dispatch and Envoy URLs read under their old names too (yaml_value_moved). An empty value in
+# the environment is no setting; the recorder trims the voice's Dispatch and Envoy URLs before that
+# test, and the microphone after it, and takes any other value as it is.
 setting() {
   local value
   if value=$(env_value "$1" 2>/dev/null) && [[ -n $value ]]; then
@@ -1187,7 +1203,10 @@ setting() {
         ;;
     esac
   fi
-  yaml_value "$2" "$3"
+  case $2.$3 in
+    voice.dispatch_url | voice.envoy_url) yaml_value_moved "$3" ;;
+    *) yaml_value "$2" "$3" ;;
+  esac
 }
 
 # go_space: the characters Go's unicode.IsSpace takes, which strings.TrimSpace removes from a

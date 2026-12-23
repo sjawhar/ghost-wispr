@@ -229,30 +229,6 @@ func Keyterms(phrases, issueKeys []string) []string {
 	return out
 }
 
-// LiveKeyterms are the keyterms of the live Deepgram stream (R4): the wake
-// phrases, then Dispatch's project keys, within Deepgram's limits
-// (Keyterms). Each dial reads List, so a project key that arrives later
-// reaches the stream at its next dial.
-type LiveKeyterms struct {
-	phrases  []string
-	projects func() []string
-}
-
-// NewLiveKeyterms returns the live stream's keyterms for the wake phrases;
-// projects, nil for none, gives Dispatch's project keys at each read.
-func NewLiveKeyterms(phrases []string, projects func() []string) *LiveKeyterms {
-	return &LiveKeyterms{phrases: slices.Clone(phrases), projects: projects}
-}
-
-// List is the keyterms a dial sends now.
-func (k *LiveKeyterms) List() []string {
-	var keys []string
-	if k.projects != nil {
-		keys = k.projects()
-	}
-	return Keyterms(k.phrases, keys)
-}
-
 // normalise lowercases w and strips the punctuation around it, keeping an
 // inner apostrophe ("what's").
 func normalise(w string) string {

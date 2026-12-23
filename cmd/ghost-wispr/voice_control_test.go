@@ -12,6 +12,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/config"
+	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
@@ -68,6 +69,11 @@ func (s *sideCalls) OnUtteranceEnd(int, bool, time.Time, monoclock.Stamp) {
 	s.note("OnUtteranceEnd")
 }
 func (s *sideCalls) Close() { s.note("Close") }
+func (s *sideCalls) Deliver(context.Context, *envoy.Message) error {
+	s.note("Deliver")
+	return nil
+}
+func (s *sideCalls) MidAnswerGaps() int64 { return 0 }
 
 func (s *sideCalls) WithFloor(ctx context.Context, start func()) error {
 	s.mu.Lock()
@@ -86,11 +92,16 @@ func (s *sideCalls) WithFloor(ctx context.Context, start func()) error {
 
 // TestTheVoiceLinkHandsEveryEventToTheVoice fails if a consent event (a gate
 // closing, a Jabra press, the voice turned off, shutdown), a session event (a
-// start, an end, a delete), the room's words or a sound the unit wires to
-// the voice link does not reach the voice it holds.
+// start, an end, a delete), the room's words, a sound or an Envoy message the
+// unit wires to the voice link does not reach the voice it holds, or if an
+// Envoy message to the link before the voice is set is not refused, which
+// makes Envoy deliver it again.
 func TestTheVoiceLinkHandsEveryEventToTheVoice(t *testing.T) {
 	side := &sideCalls{}
 	var link voiceLink
+	if err := link.Deliver(context.Background(), &envoy.Message{EventID: "e1"}); err == nil {
+		t.Error("an Envoy message before the voice is set was taken; want it refused for a redelivery")
+	}
 	link.set(side)
 	link.GateClosed(1)
 	link.Stop("Jabra button")
@@ -103,8 +114,11 @@ func TestTheVoiceLinkHandsEveryEventToTheVoice(t *testing.T) {
 	link.OnUtteranceEnd(0, true, time.Now(), monoclock.Now())
 	link.Started()
 	link.RedCheckFailed()
+	if err := link.Deliver(context.Background(), &envoy.Message{EventID: "e1"}); err != nil {
+		t.Errorf("an Envoy message to the set voice: %v", err)
+	}
 	link.Close()
-	want := []string{"GateClosed", "Stop", "EnabledChanged", "SessionStarted", "SessionEnded", "SessionsDeleted", "SegmentsDeleted", "OnTranscript", "OnUtteranceEnd", "Started", "RedCheckFailed", "Close"}
+	want := []string{"GateClosed", "Stop", "EnabledChanged", "SessionStarted", "SessionEnded", "SessionsDeleted", "SegmentsDeleted", "OnTranscript", "OnUtteranceEnd", "Started", "RedCheckFailed", "Deliver", "Close"}
 	if got := side.got(); !slices.Equal(got, want) {
 		t.Errorf("the voice heard %v, want %v", got, want)
 	}

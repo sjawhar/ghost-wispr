@@ -5272,6 +5272,11 @@ launch reach-unit-config-empty pass '' -- --step reach $unit_flag
 mkdir -p "$root/reach-local/deploy"
 printf 'voice:\n    dispatch_url: https://local.dispatch.example\n' >"$root/reach-local/deploy/ghost-wispr.local.yaml"
 launch reach-local pass '' -- --step reach
+# The same saved before the Concierge's URLs moved to voice: concierge.dispatch_url, which the unit
+# reads as voice.dispatch_url over ghost-wispr.yaml's.
+mkdir -p "$root/reach-local-moved/deploy"
+printf 'concierge:\n    dispatch_url: https://moved.dispatch.example\n' >"$root/reach-local-moved/deploy/ghost-wispr.local.yaml"
+launch reach-local-moved pass '' -- --step reach
 # A proxy in the unit's environment, which the recorder's Go clients take (http.ProxyFromEnvironment)
 # by rules curl does not follow (NO_PROXY's forms, a proxy's default port): with --unit, reach is
 # UNKNOWN, naming the variable and never its value, and reads nothing. NO_PROXY alone names no proxy,
@@ -6331,8 +6336,9 @@ done
 expect_only_unit reach-unit
 # The build's URL with Unicode white space at its ends, trimmed; the unit's own config file, alt.yaml,
 # and an empty URL in its environment, which is no setting; and without --unit the URL saved on the
-# page (ghost-wispr.local.yaml) over ghost-wispr.yaml's. Never the release config's URL.
-for pair in 'reach-unit-unicode-space build' 'reach-unit-config alt' 'reach-unit-config-empty alt' 'reach-local local'; do
+# page (ghost-wispr.local.yaml) over ghost-wispr.yaml's, also under its old name,
+# concierge.dispatch_url. Never the release config's URL.
+for pair in 'reach-unit-unicode-space build' 'reach-unit-config alt' 'reach-unit-config-empty alt' 'reach-local local' 'reach-local-moved moved'; do
   read -r name host <<<"$pair"
   expect_rc "$name" 0
   expect_untouched "$name"

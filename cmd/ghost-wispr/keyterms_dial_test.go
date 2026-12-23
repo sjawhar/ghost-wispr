@@ -12,8 +12,6 @@ import (
 
 	interfaces "github.com/deepgram/deepgram-go-sdk/v3/pkg/client/interfaces"
 	"github.com/dvonthenen/websocket"
-
-	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
 )
 
 // dialEndpoint is a Deepgram live endpoint that records the query of each
@@ -53,19 +51,26 @@ func (f *dialEndpoint) keyterms(n int) []string {
 }
 
 // TestEachDialCarriesTheLiveKeyterms fails if a dial of the live Deepgram
-// stream, as the unit dials it, does not carry the live keyterms as they are
-// at that dial: the wake phrases, then Dispatch's project keys, read at each
-// dial, so project keys read after one dial reach the next (R4).
+// stream, as the unit dials it with newLiveKeyterms, does not carry the live
+// keyterms as they are at that dial: the wake phrases, then Dispatch's
+// project keys, read at each dial, so project keys read after one dial reach
+// the next (R4).
 func TestEachDialCarriesTheLiveKeyterms(t *testing.T) {
 	runParallel(t)
 	fake, host := startDialEndpoint(t)
 	var mu sync.Mutex
 	projects := []string{"INFRA"}
-	keyterms := transcript.NewLiveKeyterms([]string{"Wispr", "Ghost Wispr"}, func() []string {
+	cfg := deepgramKeyConfig("")
+	cfg.Transcription.Model = "deepgram/nova-3"
+	cfg.SpeakerEnabled, cfg.Voice.WakePhrases = true, []string{"Wispr", "Ghost Wispr"}
+	keyterms := newLiveKeyterms(&cfg, func() []string {
 		mu.Lock()
 		defer mu.Unlock()
 		return slices.Clone(projects)
 	})
+	if keyterms == nil {
+		t.Fatal("newLiveKeyterms gave no keyterms for a unit with a speaker on Nova-3")
+	}
 	factory := makeDeepgramClientFactory(context.Background(), fixedKey("test-key"),
 		&interfaces.ClientOptions{Host: host},
 		constOpts(&interfaces.LiveTranscriptionOptions{Model: "nova-3", Language: "en-US", Encoding: "linear16", SampleRate: 16000, Channels: 1}),
