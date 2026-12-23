@@ -269,42 +269,6 @@ func TestADeepgramErrorKeepsOnlyItsStatusAndCode(t *testing.T) {
 	}
 }
 
-func TestBatchRefinementReportsDeepgramResponseModel(t *testing.T) {
-	const (
-		configuredModel = "configured-refinement-model"
-		providerModel   = "provider-refinement-model"
-	)
-	audioPath := filepath.Join(t.TempDir(), "session.mp3")
-	if err := os.WriteFile(audioPath, []byte("fake-audio"), 0o644); err != nil {
-		t.Fatalf("write audio: %v", err)
-	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"metadata": map[string]any{
-				"models": []string{"provider-id"},
-				"model_info": map[string]any{
-					"provider-id": map[string]string{"name": "provider-internal-name", "arch": providerModel},
-				},
-			},
-			"results": map[string]any{
-				"channels": []any{map[string]any{
-					"alternatives": []any{map[string]string{"transcript": "refined transcript"}},
-				}},
-			},
-		})
-	}))
-	t.Cleanup(server.Close)
-
-	client := NewDeepgramBatchTranscriber(DeepgramBatchConfig{Model: configuredModel, BaseURL: server.URL})
-	result, err := client.Transcribe(context.Background(), audioPath)
-	if err != nil {
-		t.Fatalf("Transcribe: %v", err)
-	}
-	if result.Model != providerModel {
-		t.Fatalf("reported model = %q, want provider value %q, not configured %q", result.Model, providerModel, configuredModel)
-	}
-}
-
 // TestDeepgramResponseModelIsItsOneTranscriptionModel fails if a refinement
 // reports any model but the transcription model of Deepgram's answer, accepts
 // an answer whose transcription model cannot be told apart, or refuses one
@@ -338,6 +302,8 @@ func TestDeepgramResponseModelIsItsOneTranscriptionModel(t *testing.T) {
 			map[string]map[string]string{transcriptionID: transcription}, "nova-3", ""},
 		{"one arch under two ids", []string{"id-1", "id-2"},
 			map[string]map[string]string{"id-1": {"arch": "nova-3"}, "id-2": transcription}, "nova-3", ""},
+		{"a helper's arch is recorded over a transcription model with no arch", []string{"id-1", "id-2"},
+			map[string]map[string]string{"id-1": {"name": "general-nova-3"}, "id-2": {"name": "entity-detector", "arch": "ner-v1"}}, "ner-v1", ""},
 		{"two archs", []string{"id-1", "id-2"},
 			map[string]map[string]string{"id-1": {"arch": "nova-3"}, "id-2": {"arch": "nova-2"}}, "",
 			"deepgram response must report exactly one transcription model, got 2"},

@@ -213,6 +213,7 @@ func deepgramResponseModel(models []string, modelInfo map[string]deepgramModelIn
 		}
 		model = archs[0]
 	} else {
+		// No entry has an arch here, so names holds every entry of models, in order.
 		if i := slices.Index(names, ""); i >= 0 {
 			return "", fmt.Errorf("deepgram response metadata.model_info for metadata.models[%d] has no model identity", i)
 		}
