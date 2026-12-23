@@ -85,22 +85,24 @@ func TestWisprStateNeverTreatsUncertainSpeechAsPending(t *testing.T) {
 }
 
 // TestWisprStateListsEachHeldAnswerOnce fails if held_results lists a late
-// answer that the record keeps in pieces as an entry for each piece, joins the
-// answers of two exchanges or an agent's reply into one entry, or lists a
-// piece whose delivery is unknown.
+// answer that the record keeps in pieces as an entry for each piece, joins
+// its pieces otherwise than the voice sent them (a space inside "ships", or
+// none before "on"), joins two answers of one exchange, the answers of two
+// exchanges or an agent's reply into one entry, or lists a piece whose
+// delivery is unknown.
 func TestWisprStateListsEachHeldAnswerOnce(t *testing.T) {
-	piece := func(exchange int, text string) storage.VoiceItem {
-		return storage.VoiceItem{Kind: "said", Exchange: exchange, Text: text, Held: true, Status: storage.VoiceDeliveryHeld}
+	piece := func(exchange int, speech uint64, text string) storage.VoiceItem {
+		return storage.VoiceItem{Kind: "said", Exchange: exchange, Speech: speech, Text: text, Held: true, Status: storage.VoiceDeliveryHeld}
 	}
 	items := []storage.VoiceItem{
-		piece(1, "Posted:"), piece(1, " XYZ"),
-		{Kind: "said", Exchange: 1, Text: "unsure", Held: true, Status: storage.VoiceDeliveryUnknown},
-		piece(1, "-"), piece(1, "three seven."),
+		piece(1, 1, "Posted:"), piece(1, 1, " XYZ"),
+		{Kind: "said", Exchange: 1, Speech: 1, Text: " unsure", Held: true, Status: storage.VoiceDeliveryUnknown},
+		piece(1, 1, "-"), piece(1, 2, "Zed"), piece(1, 1, "three seven."), piece(1, 2, " closed."),
 		{Kind: "reply", Exchange: 1, Text: "The build is green.", Held: true},
-		piece(2, "It ships"), piece(2, "on Friday."),
+		piece(2, 1, "It sh"), piece(2, 1, "ips"), piece(2, 1, " on Friday. "),
 	}
 	held, _ := voiceRecordState(items)
-	if want := []string{"Posted: XYZ - three seven.", "The build is green.", "It ships on Friday."}; !slices.Equal(held, want) {
+	if want := []string{"Posted: XYZ-three seven.", "Zed closed.", "The build is green.", "It ships on Friday."}; !slices.Equal(held, want) {
 		t.Fatalf("held results = %q, want %q", held, want)
 	}
 }

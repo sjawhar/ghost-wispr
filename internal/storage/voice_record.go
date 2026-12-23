@@ -37,6 +37,9 @@ type VoiceItem struct {
 	ReplyTo     *int64
 	Held        bool
 	AnnouncedAt *time.Time
+	// Speech is the voice's speech a said row's words are of: one answer
+	// can be in several rows (HeldResults). 0 when it is not known.
+	Speech uint64
 }
 
 // HeldResult reports whether item is a row of a result still held for its
@@ -48,44 +51,49 @@ func HeldResult(item *VoiceItem) bool {
 // HeldResultRows are the rows of one held result.
 type HeldResultRows struct {
 	At   time.Time // when its first row was held
-	Text string    // its rows' texts, trimmed and joined by spaces
+	Text string    // its rows' texts joined as the voice sent them, then trimmed
 	IDs  []int64
 }
 
 // HeldResults are the results still held among a session's rows items, in
 // the order of each one's first row: a held row of another kind alone, and
-// the held said rows of one exchange together. Those rows hold the words of
-// the exchange's answer that the room did not hear, a row for each piece the
-// voice decided on its own, as GPT-Live decides each transcript fragment.
+// the held said rows of one speech of one exchange together. Those rows hold
+// the words of an answer that the room did not hear, a row for each piece the
+// voice decided on its own, as GPT-Live decides each transcript fragment. A
+// said row keeps its spaces, since a piece can end or begin inside a word, so
+// the rows join with nothing between them.
 func HeldResults(items []VoiceItem) []HeldResultRows {
+	type answer struct {
+		exchange int
+		speech   uint64
+	}
 	var results []HeldResultRows
 	var texts [][]string
-	answers := make(map[int]int) // an exchange's held answer, as an index of results
+	answers := make(map[answer]int) // a held answer, as an index of results
 	for i := range items {
 		item := &items[i]
 		if !HeldResult(item) {
 			continue
 		}
-		n, found := answers[item.Exchange]
+		key := answer{item.Exchange, item.Speech}
+		n, found := answers[key]
 		if item.Kind != "said" || !found {
 			n = len(results)
 			results = append(results, HeldResultRows{At: item.At})
 			texts = append(texts, nil)
 			if item.Kind == "said" {
-				answers[item.Exchange] = n
+				answers[key] = n
 			}
 		}
 		result := &results[n]
 		if item.At.Before(result.At) {
 			result.At = item.At
 		}
-		if text := strings.TrimSpace(item.Text); text != "" {
-			texts[n] = append(texts[n], text)
-		}
+		texts[n] = append(texts[n], item.Text)
 		result.IDs = append(result.IDs, item.ID)
 	}
 	for n := range results {
-		results[n].Text = strings.Join(texts[n], " ")
+		results[n].Text = strings.TrimSpace(strings.Join(texts[n], ""))
 	}
 	return results
 }
@@ -123,7 +131,7 @@ var voiceItemKinds = []string{"heard", "said", "call", "write", "message", "repl
 // by the voice, which a segment deletion erases (eraseQuestionsHeardIn).
 func spokenKind(kind string) bool { return kind == "heard" || kind == "said" }
 
-const voiceItemColumns = `id, session_id, exchange, at, heard_from, heard_to, kind, name, act, status, target, link, text, event_id, reply_to, held, announced_at, reason, arguments`
+const voiceItemColumns = `id, session_id, exchange, at, heard_from, heard_to, kind, name, act, status, target, link, text, event_id, reply_to, held, announced_at, reason, arguments, speech`
 
 const voiceRecordSchema = `(
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -144,7 +152,8 @@ const voiceRecordSchema = `(
 	reason TEXT,
 	arguments TEXT,
 	held INTEGER NOT NULL DEFAULT 0,
-	announced_at TEXT
+	announced_at TEXT,
+	speech INTEGER NOT NULL DEFAULT 0
 )`
 
 // migrateVoiceRecordIDs keeps ids stable while rebuilding a reusable-rowid
@@ -200,16 +209,18 @@ func (s *SQLiteStore) AddVoiceItem(item VoiceItem) (int64, bool, error) {
 	if item.Kind == "write" || item.Kind == "message" || item.Kind == "call" {
 		arguments = item.Arguments
 	}
-	// One statement: a deletion commits wholly before it or after it.
-	result, err := s.db.Exec(`INSERT INTO voice_record(session_id, exchange, at, heard_from, heard_to, kind, name, act, status, target, link, text, event_id, reply_to, held, reason, arguments)
+	// One statement: a deletion commits wholly before it or after it. SQLite
+	// keeps signed 64-bit integers, and the Deepgram agent numbers its
+	// speeches from 1<<63, so a speech is stored as its bits.
+	result, err := s.db.Exec(`INSERT INTO voice_record(session_id, exchange, at, heard_from, heard_to, kind, name, act, status, target, link, text, event_id, reply_to, held, reason, arguments, speech)
 		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-		       CASE WHEN ? AND EXISTS (SELECT 1 FROM sessions WHERE id = ? AND status = 'active') THEN 1 ELSE 0 END, ?, ?
+		       CASE WHEN ? AND EXISTS (SELECT 1 FROM sessions WHERE id = ? AND status = 'active') THEN 1 ELSE 0 END, ?, ?, ?
 		WHERE (NOT ? OR NOT EXISTS (SELECT 1 FROM voice_question_erasures WHERE session_id = ? AND heard_from <= ? AND heard_to >= ?))
 		  AND (? != 'reply' OR ? = '' OR NOT EXISTS (SELECT 1 FROM voice_reply_erasures WHERE event_id = ?))
 		ON CONFLICT DO NOTHING`,
 		item.SessionID, item.Exchange, questionTime(item.At), from, to, item.Kind,
 		optionalText(item.Name), optionalText(item.Act), optionalText(item.Status), optionalText(item.Target), optionalText(item.Link),
-		optionalText(item.Text), optionalText(item.EventID), item.ReplyTo, item.Held, item.SessionID, optionalText(item.Reason), arguments,
+		optionalText(item.Text), optionalText(item.EventID), item.ReplyTo, item.Held, item.SessionID, optionalText(item.Reason), arguments, int64(item.Speech),
 		spoken, item.SessionID, to, from, item.Kind, item.EventID, item.EventID)
 	if err != nil {
 		return 0, false, fmt.Errorf("%s: %w", what, err)
@@ -260,8 +271,9 @@ func (s *SQLiteStore) SetVoiceItemText(id int64, text string) error {
 }
 
 // SetVoiceDelivery decides a pending said row once and moves it to the
-// final speech's exchange and heard span. An erased target span is refused.
-func (s *SQLiteStore) SetVoiceDelivery(id int64, text, status string, held bool, exchange int, from, to time.Time) (bool, error) {
+// final speech's exchange, speech and heard span. An erased target span is
+// refused.
+func (s *SQLiteStore) SetVoiceDelivery(id int64, text, status string, held bool, exchange int, speech uint64, from, to time.Time) (bool, error) {
 	switch status {
 	case "", VoiceDeliveryUnknown, VoiceDeliveryHeld:
 	default:
@@ -273,11 +285,11 @@ func (s *SQLiteStore) SetVoiceDelivery(id int64, text, status string, held bool,
 	}
 	defer func() { _ = tx.Rollback() }()
 	fromText, toText := questionTime(from), questionTime(to)
-	result, err := tx.Exec(`UPDATE voice_record SET text = ?, status = ?, exchange = ?, heard_from = ?, heard_to = ?,
+	result, err := tx.Exec(`UPDATE voice_record SET text = ?, status = ?, exchange = ?, speech = ?, heard_from = ?, heard_to = ?,
 		held = CASE WHEN ? AND EXISTS (SELECT 1 FROM sessions WHERE id = voice_record.session_id AND status = 'active') THEN 1 ELSE 0 END
 		WHERE id = ? AND kind = 'said' AND status = ?
 		  AND NOT EXISTS (SELECT 1 FROM voice_question_erasures WHERE session_id = voice_record.session_id AND heard_from <= ? AND heard_to >= ?)`,
-		optionalText(text), optionalText(status), exchange, fromText, toText, held, id, VoiceDeliveryPending, toText, fromText)
+		optionalText(text), optionalText(status), exchange, int64(speech), fromText, toText, held, id, VoiceDeliveryPending, toText, fromText)
 	if err != nil {
 		return false, fmt.Errorf("set voice delivery for row %d: %w", id, err)
 	}
@@ -308,7 +320,7 @@ func (s *SQLiteStore) SetVoiceDelivery(id int64, text, status string, held bool,
 func (s *SQLiteStore) VoiceItems(sessionID string) ([]VoiceItem, error) {
 	rows, err := s.db.Query(`SELECT id, session_id, exchange, at, heard_from, heard_to, kind, name, act, status, target, link, text,
 		COALESCE(event_id, (SELECT event_id FROM voice_reply_duplicate_events WHERE voice_record_id = voice_record.id)),
-		reply_to, held, announced_at, reason, arguments FROM voice_record WHERE session_id = ? ORDER BY exchange, at, id`, sessionID)
+		reply_to, held, announced_at, reason, arguments, speech FROM voice_record WHERE session_id = ? ORDER BY exchange, at, id`, sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("list the voice record of session %s: %w", sessionID, err)
 	}
@@ -336,11 +348,16 @@ func (s *SQLiteStore) ClearHeld(sessionID string) error {
 	return nil
 }
 
-// ClearHeldResult ends held result id: the room has heard what it holds, so
-// it waits for nobody any more.
-func (s *SQLiteStore) ClearHeldResult(id int64) error {
-	if _, err := s.db.Exec(`UPDATE voice_record SET held = 0 WHERE id = ? AND held != 0`, id); err != nil {
-		return fmt.Errorf("clear held result %d: %w", id, err)
+// ClearHeldResult ends the held result whose rows are ids (HeldResults): the
+// room has heard what it holds, so it waits for nobody any more. One
+// statement ends every row or none, so a failure leaves the result whole.
+func (s *SQLiteStore) ClearHeldResult(ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	placeholders, args := placeholderList(ids)
+	if _, err := s.db.Exec(`UPDATE voice_record SET held = 0 WHERE held != 0 AND id IN (`+placeholders+`)`, args...); err != nil {
+		return fmt.Errorf("clear held result %v: %w", ids, err)
 	}
 	return nil
 }
@@ -413,7 +430,8 @@ func scanVoiceItem(row interface{ Scan(...any) error }) (VoiceItem, error) {
 	var at string
 	var heardFrom, heardTo, announcedAt, name, act, status, target, link, text, eventID, reason, arguments sql.NullString
 	var replyTo sql.NullInt64
-	if err := row.Scan(&item.ID, &item.SessionID, &item.Exchange, &at, &heardFrom, &heardTo, &item.Kind, &name, &act, &status, &target, &link, &text, &eventID, &replyTo, &item.Held, &announcedAt, &reason, &arguments); err != nil {
+	var speech int64
+	if err := row.Scan(&item.ID, &item.SessionID, &item.Exchange, &at, &heardFrom, &heardTo, &item.Kind, &name, &act, &status, &target, &link, &text, &eventID, &replyTo, &item.Held, &announcedAt, &reason, &arguments, &speech); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return VoiceItem{}, err
 		}
@@ -438,7 +456,7 @@ func scanVoiceItem(row interface{ Scan(...any) error }) (VoiceItem, error) {
 	}
 	item.Name, item.Act, item.Status, item.Target = name.String, act.String, status.String, target.String
 	item.Link, item.Text, item.EventID = link.String, text.String, eventID.String
-	item.Reason = reason.String
+	item.Reason, item.Speech = reason.String, uint64(speech)
 	if arguments.Valid {
 		item.Arguments = &arguments.String
 	}

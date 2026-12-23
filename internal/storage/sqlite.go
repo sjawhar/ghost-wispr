@@ -1080,6 +1080,9 @@ func (s *SQLiteStore) init(dbPath string) error {
 	if _, err := s.db.Exec(`ALTER TABLE voice_record ADD COLUMN arguments TEXT`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 		return fmt.Errorf("migrate voice record arguments: %w", err)
 	}
+	if _, err := s.db.Exec(`ALTER TABLE voice_record ADD COLUMN speech INTEGER NOT NULL DEFAULT 0`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		return fmt.Errorf("migrate voice record speech: %w", err)
+	}
 	if err := migrateVoiceRecordIDs(s.db); err != nil {
 		return err
 	}

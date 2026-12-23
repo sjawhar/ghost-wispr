@@ -86,10 +86,11 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 	if rec == nil {
 		return errors.New("voice: no recorder for delivered message")
 	}
-	item := storage.VoiceItem{SessionID: sessionID, Kind: "reply", At: message.IssuedAt, Text: message.Text, EventID: message.EventID, Target: message.SourceSession}
-	if item.At.IsZero() {
-		item.At = l.now()
-	}
+	// A reply is timed when it reached the unit, on the unit's clock, as the
+	// room's words and the voice's are: its IssuedAt is the sender's clock,
+	// and a few seconds of skew would count words said before it arrived as
+	// its hearing, or miss those said just after (endHeardResults).
+	item := storage.VoiceItem{SessionID: sessionID, Kind: "reply", At: l.now(), Text: message.Text, EventID: message.EventID, Target: message.SourceSession}
 	if found {
 		item.SessionID, item.Exchange = original.SessionID, original.Exchange
 		id := original.ID
@@ -436,14 +437,12 @@ func (l *Loop) endHeardResults(rec Recorder, sessionID string, heard [][]heardFr
 			waiting = true
 			continue
 		}
-		for _, id := range result.IDs {
-			if err := rec.ClearHeldResult(id); err != nil {
-				l.logf("voice: end a held result the room heard: %v", err)
-				waiting = true
-				continue
-			}
-			ended = true
+		if err := rec.ClearHeldResult(result.IDs); err != nil {
+			l.logf("voice: end a held result the room heard: %v", err)
+			waiting = true
+			continue
 		}
+		ended = true
 	}
 	if !ended {
 		return

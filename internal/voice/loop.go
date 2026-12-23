@@ -345,7 +345,7 @@ type loopCall struct {
 type loopRow struct {
 	id             int64
 	announceTalk   *talk
-	announceSpeech uint64
+	originSpeech   uint64
 	originExchange int
 	originFrom     time.Time
 	originTo       time.Time
@@ -1077,11 +1077,7 @@ wait:
 			var items []storage.VoiceItem
 			items, seedErr = l.cfg.Recorder.VoiceItems(start.SessionID)
 			if seedErr == nil {
-				for i := range items {
-					if storage.HeldResult(&items[i]) {
-						start.Seed.Held = append(start.Seed.Held, items[i])
-					}
-				}
+				start.Seed.Held = storage.HeldResults(items)
 			}
 		case <-tk.openCtx.Done():
 			seedErr = tk.openCtx.Err()
@@ -1483,26 +1479,46 @@ func (l *Loop) flushSaidLocked(ex *loopExchange) {
 	if !ex.bound {
 		return
 	}
+	// A row keeps its run's text as the voice sent it, spaces included:
+	// GPT-Live splits words across fragments, a run can end or begin inside a
+	// word, and only the spaces tell storage.HeldResults whether the next row
+	// continues one. A run of spaces alone writes no row: its spaces begin the
+	// next run of the same speech, whose row is written again when they come.
+	var space strings.Builder
+	spaceSpeech, spaceDirty := uint64(0), false
 	for _, said := range ex.said {
-		if !said.dirty {
-			continue
-		}
-		said.dirty = false
 		var joined strings.Builder
 		for _, f := range said.fragments {
 			joined.WriteString(f.text)
 		}
-		text := strings.TrimSpace(joined.String())
-		if text == "" {
+		text := joined.String()
+		if strings.TrimSpace(text) == "" {
+			if space.Len() > 0 && spaceSpeech != said.speech {
+				space.Reset()
+				spaceDirty = false
+			}
+			space.WriteString(text)
+			spaceSpeech, spaceDirty = said.speech, spaceDirty || said.dirty
+			said.dirty = false
 			continue
 		}
+		if space.Len() > 0 && spaceSpeech == said.speech {
+			text = space.String() + text
+			said.dirty = said.dirty || spaceDirty
+		}
+		space.Reset()
+		spaceDirty = false
+		if !said.dirty {
+			continue
+		}
+		said.dirty = false
 		status := said.status
 		held := status == storage.VoiceDeliveryHeld
 		if said.row == nil {
-			said.row = &loopRow{announceTalk: ex.talk, announceSpeech: said.speech,
+			said.row = &loopRow{announceTalk: ex.talk, originSpeech: said.speech,
 				originExchange: ex.n, originFrom: ex.heardFrom, originTo: ex.heardTo}
 			from, to := ex.heardFrom, ex.heardTo
-			l.rowLocked(ex, &storage.VoiceItem{Kind: "said", At: said.at, Text: text, HeardFrom: &from, HeardTo: &to, Held: held, Status: status}, said.row)
+			l.rowLocked(ex, &storage.VoiceItem{Kind: "said", At: said.at, Text: text, HeardFrom: &from, HeardTo: &to, Held: held, Status: status, Speech: said.speech}, said.row)
 		} else if rec := l.cfg.Recorder; rec != nil {
 			row, sessionID, old, tk := said.row, ex.sessionID, said.publishedStatus, ex.talk
 			exchange, from, to, speech := ex.n, ex.heardFrom, ex.heardTo, said.speech
@@ -1520,7 +1536,7 @@ func (l *Loop) flushSaidLocked(ex *loopExchange) {
 						l.heldMu.Lock()
 						active := held && l.sessionNow() == sessionID
 						var changed bool
-						changed, err = rec.SetVoiceDelivery(row.id, text, status, active, exchange, from, to)
+						changed, err = rec.SetVoiceDelivery(row.id, text, status, active, exchange, speech, from, to)
 						if err == nil && changed && active {
 							l.announceSaid(tk, sessionID, speech)
 						}
@@ -1534,7 +1550,7 @@ func (l *Loop) flushSaidLocked(ex *loopExchange) {
 						// Erased, or still failing: unknown at the row's own
 						// exchange and span.
 						_, fallbackErr := rec.SetVoiceDelivery(row.id, text, storage.VoiceDeliveryUnknown, false,
-							row.originExchange, row.originFrom, row.originTo)
+							row.originExchange, row.originSpeech, row.originFrom, row.originTo)
 						// A row an erasure removed at its own span is gone,
 						// not lost.
 						if fallbackErr != nil && !errors.Is(fallbackErr, storage.ErrVoiceItemErased) {
@@ -1602,7 +1618,7 @@ func (l *Loop) abandonSaidLocked(ex *loopExchange) {
 			var err error
 			for range 2 {
 				if _, err = rec.SetVoiceDelivery(row.id, text, storage.VoiceDeliveryUnknown, false,
-					row.originExchange, row.originFrom, row.originTo); err == nil || errors.Is(err, storage.ErrVoiceItemErased) {
+					row.originExchange, row.originSpeech, row.originFrom, row.originTo); err == nil || errors.Is(err, storage.ErrVoiceItemErased) {
 					break
 				}
 				l.logf("voice: mark an abandoned delivery unknown: %v", err)
@@ -2571,7 +2587,7 @@ func (l *Loop) addRow(rec Recorder, add *storage.VoiceItem, row *loopRow) error 
 	}
 	if inserted && add.Held {
 		if add.Kind == "said" && row != nil && row.announceTalk != nil {
-			l.announceSaid(row.announceTalk, add.SessionID, row.announceSpeech)
+			l.announceSaid(row.announceTalk, add.SessionID, row.originSpeech)
 		} else if add.Kind != "said" {
 			l.announceHeld(add.SessionID)
 		}
