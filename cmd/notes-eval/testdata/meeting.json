@@ -1,0 +1,30 @@
+{
+  "id": "m-1",
+  "event_id": "",
+  "start_at": "2026-04-11T09:30:00Z",
+  "end_at": "2026-04-11T10:45:00Z",
+  "end_reason": "",
+  "generation": 2,
+  "notes_version": 3,
+  "notes_status": "completed",
+  "session_ids": ["20260411-093000", "20260411-101500"],
+  "issues": ["GDN-3"],
+  "notes": {
+    "attendees": [{"name": "Tobin", "how_named": "said by Ines"}, {"name": "Ines", "how_named": "proposed from the event"}],
+    "bottom_line": ["The tomatoes go in the south raised beds.", "Ines maps the spring beds.", "Tobin asks the city for another tap."],
+    "decisions": [
+      {"text": "The garden will put the tomatoes in the south raised beds", "status": "agreed direction", "time": "00:07:15"},
+      {"text": "A soil test of each bed before planting", "status": "proposed", "time": "00:22:50"}
+    ],
+    "action_items": [
+      {"item_id": 4, "text": "Map the spring beds", "owner": "Ines", "due": "2026-04-14", "time": "00:41:30", "settled": true, "filed_key": ""},
+      {"item_id": 5, "text": "Request another water tap from the city", "owner": "Tobin R.", "due": "Saturday", "time": "00:58:20", "settled": true, "filed_key": "GDN-7"}
+    ],
+    "open_questions": [{"text": "Does the nursery deliver seedlings?", "owner": "Ines", "time": "01:02:45"}],
+    "topics": [{"title": "Tomato beds", "body": "The group weighed the south beds against the east ones."}],
+    "issues": ["GDN-3", "GDN-7"]
+  },
+  "notes_markdown": "# Notes\n",
+  "items": [],
+  "note_targets": []
+}

@@ -284,7 +284,7 @@ func (j *replayJudge) tie(ctx context.Context, exchanges []tieExchange, speeches
 	}
 	answer, err := j.client.CompleteJSON(ctx, []llm.Message{{Role: "system", Content: tiePrompt}, {Role: "user", Content: b.String()}}, tieSchema)
 	if err != nil {
-		return nil, quietModelError(err)
+		return nil, llm.QuietError(err)
 	}
 	var got struct {
 		Speeches []struct {
