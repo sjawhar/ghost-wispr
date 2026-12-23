@@ -137,7 +137,7 @@ func TestCloseCutsTheResampledTail(t *testing.T) {
 		return stream, streamRate, nil
 	}})
 	t.Cleanup(func() { release(); _ = output.Close() })
-	s, conn := openLifecycleSession(t, output, nil)
+	s, conn := openLifecycleSession(t, output, dialClockSocket)
 	pcm := make([]int16, SampleRate/50)
 	for i := range pcm {
 		pcm[i] = 1000
@@ -197,7 +197,7 @@ func TestCloseCutsAudioWaitingForReplay(t *testing.T) {
 		return stream, streamRate, nil
 	}})
 	t.Cleanup(func() { open(); normalRelease(); replayRelease(); _ = output.Close() })
-	s, conn := openLifecycleSession(t, output, nil)
+	s, conn := openLifecycleSession(t, output, dialClockSocket)
 	chime := output.Begin(audio.InputChime, nil)
 	chimePCM := make([]byte, streamRate/100*2)
 	for i := 0; i < len(chimePCM); i += 2 {
@@ -379,7 +379,7 @@ func startPausedSpeech(t *testing.T) *pausedSpeech {
 		return stream, SampleRate, nil
 	}})
 	t.Cleanup(func() { release(); _ = output.Close() })
-	s, conn := openLifecycleSession(t, output, nil)
+	s, conn := openLifecycleSession(t, output, dialClockSocket)
 	conn.OutputTranscriptAt("The answer under way.", 0, 100, "under-way")
 	pcm := make([]int16, SampleRate/10)
 	for i := range pcm {
@@ -497,7 +497,7 @@ func queueUnstartedSpeech(t *testing.T) *queuedSpeech {
 		return stream, SampleRate, nil
 	}})
 	t.Cleanup(func() { release(); _ = output.Close() })
-	s, conn := openLifecycleSession(t, output, nil)
+	s, conn := openLifecycleSession(t, output, dialClockSocket)
 	conn.OutputTranscriptAt("The queued answer.", 0, 1000, "queued")
 	conn.OutputAudio([]int16{1000, 1000})
 	select {
@@ -541,21 +541,25 @@ func (q *queuedSpeech) closeWithinBound(t *testing.T, holding string) {
 	closeWithinBound(t, q.s, holding)
 }
 
+// closeWithinBound closes s, whose socket dialClockSocket dialed, on a
+// closeClock, and fails unless Close returns once that clock reaches
+// closeBudget after Close began, while what holding names is held. How late
+// a loaded host then runs Close is the scheduler's, not Close's budget.
 func closeWithinBound(t *testing.T, s *session, holding string) {
 	t.Helper()
-	started := time.Now()
+	clock, _ := closeOnClock(t, s, 0)
+	began := clock.Now()
 	closed := make(chan error, 1)
 	go func() { closed <- s.Close() }()
+	clock.waitForTimer(t)
+	clock.advance(began.Add(closeBudget).Sub(clock.Now()))
 	select {
 	case err := <-closed:
 		if err != nil {
 			t.Fatal(err)
 		}
-		if took := time.Since(started); took > 500*time.Millisecond {
-			t.Fatalf("Close took %v while %s; K1 gives it 500ms", took, holding)
-		}
-	case <-time.After(time.Second):
-		t.Fatalf("Close exceeded its 500ms bound while %s", holding)
+	case <-time.After(10 * time.Second):
+		t.Fatalf("Close did not return once its clock reached %v after it began, while %s; K1 gives it 500ms", closeBudget, holding)
 	}
 }
 

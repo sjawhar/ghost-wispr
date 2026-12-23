@@ -32,7 +32,6 @@ import (
 // the server however the host schedules the write, whose slowness still
 // counts against Close's budget: 150 ms is longer than the write's own 100 ms.
 func TestCloseSharesOneBudgetAcrossWriteAcknowledgementAndTeardown(t *testing.T) {
-	const budget = 400 * time.Millisecond
 	for _, delay := range []time.Duration{90 * time.Millisecond, 150 * time.Millisecond} {
 		t.Run(delay.String(), func(t *testing.T) {
 			server := gptlivetest.NewServer(t)
@@ -40,15 +39,7 @@ func TestCloseSharesOneBudgetAcrossWriteAcknowledgementAndTeardown(t *testing.T)
 			if err != nil {
 				t.Fatal(err)
 			}
-			clock := newCloseClock()
-			slow := &slowCloseWrite{clock: clock, delay: delay, wrote: make(chan struct{})}
-			v.dialer.NetDialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-				conn, err := (&net.Dialer{}).DialContext(ctx, network, address)
-				if err != nil {
-					return nil, err
-				}
-				return &delayedCloseWrite{Conn: conn, slow: slow}, nil
-			}
+			v.dialer.NetDialContext = dialClockSocket
 			output := discardOutput(t)
 			opened := make(chan voice.Conversation, 1)
 			go func() {
@@ -65,7 +56,6 @@ func TestCloseSharesOneBudgetAcrossWriteAcknowledgementAndTeardown(t *testing.T)
 				t.Fatal("Open returned no conversation")
 			}
 			s := conversation.(*session)
-			s.clock = clock
 			returned := make(chan struct{})
 			release := sync.OnceFunc(func() { close(returned) })
 			defer release()
@@ -74,24 +64,24 @@ func TestCloseSharesOneBudgetAcrossWriteAcknowledgementAndTeardown(t *testing.T)
 				<-returned
 				remove()
 			}
-			slow.on.Store(true)
+			clock, socket := closeOnClock(t, s, delay)
 			began := clock.Now()
 			done := make(chan error, 1)
 			go func() { done <- conversation.Close() }()
 			conn.Expect(t, gptlivetest.SessionClose)
 			select {
-			case <-slow.wrote:
+			case <-socket.wrote:
 			case <-time.After(10 * time.Second):
 				t.Fatal("the close write did not return")
 			}
-			clock.advance(began.Add(budget).Sub(clock.Now()))
+			clock.advance(began.Add(closeBudget).Sub(clock.Now()))
 			select {
 			case err := <-done:
 				if err != nil {
 					t.Fatal(err)
 				}
 			case <-time.After(10 * time.Second):
-				t.Fatalf("Close did not return once its clock reached %v after it began; write, acknowledgement and teardown must fit within it in total", budget)
+				t.Fatalf("Close did not return once its clock reached %v after it began; write, acknowledgement and teardown must fit within it in total", closeBudget)
 			}
 			release()
 			for range conversation.Events() {
@@ -100,52 +90,84 @@ func TestCloseSharesOneBudgetAcrossWriteAcknowledgementAndTeardown(t *testing.T)
 	}
 }
 
-// slowCloseWrite is what a delayedCloseWrite does once on is set: it runs the
-// socket's writes on clock, and each write that hands its bytes on takes
-// delay of it. wrote is closed once the first such write has returned.
-type slowCloseWrite struct {
-	on    atomic.Bool
-	clock *closeClock
-	delay time.Duration
-	once  sync.Once
-	wrote chan struct{}
+// closeBudget is how long Close may take on its clock: K1's 500 ms less the
+// 100 ms Close leaves for scheduling and return.
+const closeBudget = 400 * time.Millisecond
+
+// dialClockSocket dials a session's socket as a clockSocket, so that a test
+// can run the session's Close on a closeClock (closeOnClock).
+func dialClockSocket(ctx context.Context, network, address string) (net.Conn, error) {
+	conn, err := (&net.Dialer{}).DialContext(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	return &clockSocket{Conn: conn, wrote: make(chan struct{})}, nil
 }
 
-// delayedCloseWrite is a socket whose writes, once slow is on, keep their
-// deadline on the test's clock, as a socket keeps it on the host's: a write
-// at or past it is refused, and one before it hands its bytes on at once and
-// returns delay later on that clock.
-type delayedCloseWrite struct {
+// clockSocket is a session's socket. Once closeOnClock puts it on a
+// closeClock, it keeps its write deadline on that clock, as a socket keeps it
+// on the host's: a write at or past it is refused, and one before it hands
+// its bytes on at once and then takes delay of the clock. wrote is closed
+// once the first such write has returned.
+type clockSocket struct {
 	net.Conn
-	slow     *slowCloseWrite
+	wrote chan struct{}
+	once  sync.Once
+
 	mu       sync.Mutex
+	clock    *closeClock
+	delay    time.Duration
 	deadline time.Time
 }
 
-func (c *delayedCloseWrite) SetWriteDeadline(at time.Time) error {
-	if !c.slow.on.Load() {
+func (c *clockSocket) SetWriteDeadline(at time.Time) error {
+	c.mu.Lock()
+	onClock := c.clock != nil
+	if onClock {
+		c.deadline = at
+	}
+	c.mu.Unlock()
+	if !onClock {
 		return c.Conn.SetWriteDeadline(at)
 	}
-	c.mu.Lock()
-	c.deadline = at
-	c.mu.Unlock()
 	return c.Conn.SetWriteDeadline(time.Time{})
 }
 
-func (c *delayedCloseWrite) Write(data []byte) (int, error) {
-	if !c.slow.on.Load() {
+func (c *clockSocket) Write(data []byte) (int, error) {
+	c.mu.Lock()
+	clock, delay, deadline := c.clock, c.delay, c.deadline
+	c.mu.Unlock()
+	if clock == nil {
 		return c.Conn.Write(data)
 	}
-	c.mu.Lock()
-	deadline := c.deadline
-	c.mu.Unlock()
-	if !deadline.IsZero() && !c.slow.clock.Now().Before(deadline) {
+	if !deadline.IsZero() && !clock.Now().Before(deadline) {
 		return 0, os.ErrDeadlineExceeded
 	}
 	n, err := c.Conn.Write(data)
-	c.slow.clock.advance(c.slow.delay)
-	c.slow.once.Do(func() { close(c.slow.wrote) })
+	clock.advance(delay)
+	c.once.Do(func() { close(c.wrote) })
 	return n, err
+}
+
+// closeOnClock puts s's Close, and the write deadline of its socket, which
+// dialClockSocket dialed, on a new closeClock, each write to the socket
+// taking delay of it.
+func closeOnClock(t *testing.T, s *session, delay time.Duration) (*closeClock, *clockSocket) {
+	t.Helper()
+	socket, ok := s.conn.NetConn().(*clockSocket)
+	if !ok {
+		t.Fatalf("control: the session's socket is a %T, want a clockSocket (dialClockSocket)", s.conn.NetConn())
+	}
+	clock := newCloseClock()
+	socket.mu.Lock()
+	socket.clock, socket.delay = clock, delay
+	socket.mu.Unlock()
+	s.clock = clock
+	// A Close still waiting when the test ends, as when it outlived its
+	// bound, gets its budget then: nothing else moves the clock, and the
+	// session's cleanup closes it again.
+	t.Cleanup(func() { clock.advance(time.Hour) })
+	return clock, socket
 }
 
 // closeClock is a session's clock in a test: Now moves only on advance, which
@@ -154,6 +176,7 @@ type closeClock struct {
 	mu     sync.Mutex
 	now    time.Time
 	timers []*closeTimer
+	set    chan struct{} // signalled as a timer is set
 }
 
 type closeTimer struct {
@@ -164,7 +187,7 @@ type closeTimer struct {
 }
 
 func newCloseClock() *closeClock {
-	return &closeClock{now: time.Date(2026, 12, 20, 5, 0, 0, 0, time.UTC)}
+	return &closeClock{now: time.Date(2026, 12, 20, 5, 0, 0, 0, time.UTC), set: make(chan struct{}, 1)}
 }
 
 func (c *closeClock) Now() time.Time {
@@ -178,7 +201,22 @@ func (c *closeClock) AfterFunc(d time.Duration, f func()) interface{ Stop() bool
 	defer c.mu.Unlock()
 	t := &closeTimer{c: c, at: c.now.Add(d), f: f}
 	c.timers = append(c.timers, t)
+	select {
+	case c.set <- struct{}{}:
+	default:
+	}
 	return t
+}
+
+// waitForTimer waits until a timer is set on c. Close sets its budget's
+// timer before any other.
+func (c *closeClock) waitForTimer(t *testing.T) {
+	t.Helper()
+	select {
+	case <-c.set:
+	case <-time.After(10 * time.Second):
+		t.Fatal("control: Close set no timer on its clock")
+	}
 }
 
 func (t *closeTimer) Stop() bool {
