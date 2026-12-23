@@ -73,7 +73,7 @@ func (s *Summarizer) MeetingNotes(ctx context.Context, text *storage.MeetingText
 			logger.Warn("the model's notes do not parse; asking again", "answer_bytes", len(raw))
 			return errBrokenJSONAnswer
 		}
-		notes := answer.notes()
+		notes := answer.notes(text)
 		if err := meetingnotes.Check(answer.Title, &notes, text.Lines); err != nil {
 			logger.Warn("the model's notes are not in the notes' shape; asking again", "problems", err.Error())
 			// Check names fields, never the notes' words, so the correction
@@ -112,11 +112,22 @@ type notesAnswer struct {
 	OpenQuestions []storage.NotesQuestion `json:"open_questions"`
 	Topics        []storage.NotesTopic    `json:"topics"`
 	Issues        []string                `json:"issues"`
+	Speakers      []struct {
+		Part     int    `json:"part"`
+		Speaker  int    `json:"speaker"`
+		Name     string `json:"name"`
+		HowNamed string `json:"how_named"`
+		Source   string `json:"source"`
+		Evidence string `json:"evidence"`
+	} `json:"speakers"`
 }
 
 // notes is the answer as notes; an action item's settlement and filed key
-// are the store's to fill (storage.StoreMeetingNotes).
-func (a *notesAnswer) notes() storage.Notes {
+// are the store's to fill (storage.StoreMeetingNotes). A speaker's proposed
+// name is kept only with its evidence, and with a source exactly when it
+// comes from an attendee's note, one of text's: a name the run cannot back
+// stays unproposed, and the voice unknown.
+func (a *notesAnswer) notes(text *storage.MeetingText) storage.Notes {
 	n := storage.Notes{
 		Attendees: a.Attendees, BottomLine: a.BottomLine, Decisions: a.Decisions,
 		OpenQuestions: a.OpenQuestions, Topics: a.Topics, Issues: a.Issues,
@@ -124,12 +135,24 @@ func (a *notesAnswer) notes() storage.Notes {
 	for _, item := range a.ActionItems {
 		n.ActionItems = append(n.ActionItems, storage.NotesActionItem{ItemID: item.ItemID, Text: item.Text, Owner: item.Owner, Due: item.Due, Time: item.Time})
 	}
+	for _, s := range a.Speakers {
+		fromNote := slices.ContainsFunc(text.AttendeeNotes, func(note storage.AttendeeNote) bool { return note.Ref == s.Source })
+		if strings.TrimSpace(s.Evidence) == "" || fromNote != (s.HowNamed == storage.NamedAttendeeNotes) || (!fromNote && s.Source != "") {
+			continue
+		}
+		n.Speakers = append(n.Speakers, storage.SpeakerProposal{
+			Part: s.Part, Speaker: s.Speaker, Name: strings.TrimSpace(s.Name), HowNamed: s.HowNamed,
+			Source: s.Source, Evidence: strings.TrimSpace(s.Evidence),
+		})
+	}
 	return n
 }
 
 // BuildNotesMessages is the prompt of a meeting's notes: the rules of R8's
-// shape, then the meeting's date, issues, speaker names and items so far,
-// and its transcript, each line timed from the meeting's start.
+// shape and of the voices' names, then the meeting's date, issues, speaker
+// names, items so far and the notes attendees wrote on its issues (each cut
+// to attendeeNoteBytes, attendeeNotesBytes in all), and its transcript, each
+// line timed from the meeting's start.
 func BuildNotesMessages(text *storage.MeetingText) []llm.Message {
 	system := strings.Join([]string{
 		"You write the notes of a meeting from its transcript, for people who were there and people who were not.",
@@ -137,7 +160,7 @@ func BuildNotesMessages(text *storage.MeetingText) []llm.Message {
 		"Rules:",
 		"- Quote nobody. Never copy a sentence or a run of words from the transcript, and use no quotation marks. Say what was meant in your own words.",
 		"- title: 4 to 10 words naming what the meeting was about.",
-		"- attendees: each person who spoke or was addressed in the meeting, by name. how_named is \"mentioned\" when the name was said in the meeting, \"inferred\" when you take it from context. Leave out a voice you cannot name.",
+		"- attendees: each person who spoke or was addressed in the meeting, by name. how_named is \"mentioned\" when the name was said in the meeting, \"attendee_notes\" when you take it from a note an attendee wrote, \"inferred\" when you take it from context. Leave out a voice you cannot name.",
 		"- bottom_line: 3 to 5 short statements of what the meeting settled and what happens next, most important first.",
 		"- decisions: each thing the meeting decided or discussed deciding, with exactly one status:",
 		"  \"decided\": the room settled it;",
@@ -153,6 +176,7 @@ func BuildNotesMessages(text *storage.MeetingText) []llm.Message {
 		"- issues: each Dispatch issue key the meeting named, such as LINUX-2718, in capitals.",
 		"- time: the time of the transcript line where the decision, item or question was said, as that line writes it (H:MM:SS, the time inside the square brackets).",
 		"- When a known item is the same as one you write, reuse its text, so the two stay one item.",
+		"- speakers: a name for each voice of the transcript that you can name, which the transcript then shows as proposed. part is the number after \"Part\" in the voice's labels, 1 when its labels name no part; speaker is the number after \"Speaker\". how_named is as for attendees. source is the reference of the attendee's note the name comes from (dispatch://...), \"\" unless how_named is \"attendee_notes\". evidence says in a few words of your own why this voice is this person: what the voice said or took on, and where the name comes from. Give again each proposed name you hold to, with its evidence. Leave out a voice you cannot name; never guess one. Names come from what was said and written, never from how a voice sounds.",
 		"",
 		"Return only JSON matching the provided schema.",
 	}, "\n")
@@ -177,6 +201,7 @@ func BuildNotesMessages(text *storage.MeetingText) []llm.Message {
 			user.WriteString("- " + itemLine(&text.Items[i]) + "\n")
 		}
 	}
+	writeAttendeeNotes(&user, text.AttendeeNotes)
 	user.WriteString("\nTranscript:\n")
 	user.WriteString(strings.Join(text.Lines, "\n"))
 	return []llm.Message{{Role: "system", Content: system}, {Role: "user", Content: user.String()}}
@@ -201,12 +226,45 @@ func itemLine(it *storage.Item) string {
 	return line
 }
 
+// What of the attendees' notes the prompt holds: one note's text is cut at
+// attendeeNoteBytes, and notes past attendeeNotesBytes in all are left out,
+// so a long spec or a busy issue does not crowd out the transcript.
+const (
+	attendeeNoteBytes  = 4 << 10
+	attendeeNotesBytes = 16 << 10
+)
+
+// writeAttendeeNotes writes the notes attendees wrote on the meeting's
+// issues into the prompt, each under its reference, author and time, and
+// says how many it left out.
+func writeAttendeeNotes(user *strings.Builder, notes []storage.AttendeeNote) {
+	if len(notes) == 0 {
+		return
+	}
+	user.WriteString("\nNotes people wrote on the meeting's issues since it began, which can say who was there and who took on what:\n")
+	left := attendeeNotesBytes
+	for i, note := range notes {
+		text := strings.TrimSpace(note.Text)
+		if len(text) > attendeeNoteBytes {
+			text = strings.ToValidUTF8(text[:attendeeNoteBytes], "") + " …[cut]"
+		}
+		if len(text) > left {
+			user.WriteString("(" + strconv.Itoa(len(notes)-i) + " more notes left out)\n")
+			return
+		}
+		left -= len(text)
+		user.WriteString("- " + note.Ref + " by " + note.Author + " at " + note.At.UTC().Format("2006-01-02 15:04") + " UTC:\n")
+		user.WriteString("  " + strings.ReplaceAll(text, "\n", "\n  ") + "\n")
+	}
+}
+
 // NotesSchema is the schema a meeting's notes are asked in: storage.Notes'
 // fields and a title, an action item with its item_id and without the
-// settlement and filed key the store fills. Strict structured output takes
-// it (jsonschema.Strict): every object lists each of its properties as
-// required and allows no other. internal/providers' check asks a
-// summarization model in a copy of it (notesShapedSchema).
+// settlement and filed key the store fills, and the names proposed for the
+// voices (storage.SpeakerProposal). Strict structured output takes it
+// (jsonschema.Strict): every object lists each of its properties as required
+// and allows no other. internal/providers' check asks a summarization model
+// in a copy of it (notesShapedSchema).
 func NotesSchema() map[string]any {
 	str := func(description string) map[string]any {
 		if description == "" {
@@ -226,11 +284,14 @@ func NotesSchema() map[string]any {
 		return map[string]any{"type": "array", "description": description, "items": items}
 	}
 	timeField := str("The time of the transcript line it was said in, H:MM:SS.")
+	howNamed := func() map[string]any {
+		return map[string]any{"type": "string", "enum": []string{storage.NamedMentioned, storage.NamedInferred, storage.NamedAttendeeNotes}}
+	}
 	return object(map[string]any{
 		"title": str("What the meeting was about, in 4 to 10 words."),
 		"attendees": list("Each person in the meeting, by name.", object(map[string]any{
 			"name":      str(""),
-			"how_named": map[string]any{"type": "string", "enum": []string{storage.NamedMentioned, storage.NamedInferred}},
+			"how_named": howNamed(),
 		})),
 		"bottom_line": list("3 to 5 statements, most important first.", str("")),
 		"decisions": list("Each decision, with one status.", object(map[string]any{
@@ -255,5 +316,13 @@ func NotesSchema() map[string]any {
 			"body":  str(""),
 		})),
 		"issues": list("Each Dispatch issue key the meeting named.", str("")),
+		"speakers": list("A name for each voice you can name.", object(map[string]any{
+			"part":      map[string]any{"type": "integer", "description": "The number after Part in the voice's labels; 1 when they name no part."},
+			"speaker":   map[string]any{"type": "integer", "description": "The number after Speaker in the voice's labels."},
+			"name":      str(""),
+			"how_named": howNamed(),
+			"source":    str("The reference of the attendee's note the name comes from; empty unless how_named is attendee_notes."),
+			"evidence":  str("Why this voice is this person, in a few words."),
+		})),
 	})
 }

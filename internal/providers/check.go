@@ -604,11 +604,14 @@ var notesShapedSchema = func() map[string]any {
 	}
 	str := map[string]any{"type": "string"}
 	list := func(items map[string]any) map[string]any { return map[string]any{"type": "array", "items": items} }
+	howNamed := func() map[string]any {
+		return map[string]any{"type": "string", "enum": []string{"mentioned", "inferred", "attendee_notes"}}
+	}
 	return object(map[string]any{
 		"title": str,
 		"attendees": list(object(map[string]any{
 			"name":      str,
-			"how_named": map[string]any{"type": "string", "enum": []string{"mentioned", "inferred"}},
+			"how_named": howNamed(),
 		}, "how_named", "name")),
 		"bottom_line": list(str),
 		"decisions": list(object(map[string]any{
@@ -626,7 +629,15 @@ var notesShapedSchema = func() map[string]any {
 		"open_questions": list(object(map[string]any{"text": str, "owner": str, "time": str}, "owner", "text", "time")),
 		"topics":         list(object(map[string]any{"title": str, "body": str}, "body", "title")),
 		"issues":         list(str),
-	}, "action_items", "attendees", "bottom_line", "decisions", "issues", "open_questions", "title", "topics")
+		"speakers": list(object(map[string]any{
+			"part":      map[string]any{"type": "integer"},
+			"speaker":   map[string]any{"type": "integer"},
+			"name":      str,
+			"how_named": howNamed(),
+			"source":    str,
+			"evidence":  str,
+		}, "evidence", "how_named", "name", "part", "source", "speaker")),
+	}, "action_items", "attendees", "bottom_line", "decisions", "issues", "open_questions", "speakers", "title", "topics")
 }()
 
 // refusalCode is the code of a provider's refusal: its error's code, type
