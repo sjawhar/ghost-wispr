@@ -405,10 +405,10 @@ func (l *Loop) heardHeldLocked(ex *loopExchange) {
 	l.effects.push(func() { l.endHeardResults(rec, sessionID, heard) })
 }
 
-// endHeardResults ends each held result of sessionID whose content the
-// fragments of the runs in heard that came after it hold, joined within each
-// run, and stops LED 2 when no result of the session waits any more and none
-// was announced meanwhile.
+// endHeardResults ends each held result of sessionID (storage.HeldResults)
+// whose content the fragments of the runs in heard that came after it hold,
+// joined within each run, and stops LED 2 when no result of the session waits
+// any more and none was announced meanwhile.
 func (l *Loop) endHeardResults(rec Recorder, sessionID string, heard [][]heardFragment) {
 	l.mu.Lock()
 	generation := l.heldGeneration
@@ -419,16 +419,12 @@ func (l *Loop) endHeardResults(rec Recorder, sessionID string, heard [][]heardFr
 		return
 	}
 	ended, waiting := false, false
-	for i := range items {
-		item := &items[i]
-		if !storage.HeldResult(item) {
-			continue
-		}
+	for _, result := range storage.HeldResults(items) {
 		said := make(map[string]bool)
 		for _, run := range heard {
 			var text strings.Builder
 			for _, f := range run {
-				if f.at.After(item.At) {
+				if f.at.After(result.At) {
 					text.WriteString(f.text)
 				}
 			}
@@ -436,16 +432,18 @@ func (l *Loop) endHeardResults(rec Recorder, sessionID string, heard [][]heardFr
 				said[w] = true
 			}
 		}
-		if !holdsContent(said, contentWords(item.Text)) {
+		if !holdsContent(said, contentWords(result.Text)) {
 			waiting = true
 			continue
 		}
-		if err := rec.ClearHeldResult(item.ID); err != nil {
-			l.logf("voice: end a held result the room heard: %v", err)
-			waiting = true
-			continue
+		for _, id := range result.IDs {
+			if err := rec.ClearHeldResult(id); err != nil {
+				l.logf("voice: end a held result the room heard: %v", err)
+				waiting = true
+				continue
+			}
+			ended = true
 		}
-		ended = true
 	}
 	if !ended {
 		return
@@ -463,15 +461,19 @@ func (l *Loop) endHeardResults(rec Recorder, sessionID string, heard [][]heardFr
 	}
 }
 
-// holdsContent reports whether said holds more than half of held's words.
+// holdsContent reports whether said holds more than half of held's words,
+// or any word when held has none: no words can hold most of none.
 func holdsContent(said, held map[string]bool) bool {
+	if len(held) == 0 {
+		return len(said) > 0
+	}
 	matched := 0
 	for w := range held {
 		if said[w] {
 			matched++
 		}
 	}
-	return len(held) > 0 && 2*matched > len(held)
+	return 2*matched > len(held)
 }
 
 // contentWords are the words of text that carry its content: in lower case,

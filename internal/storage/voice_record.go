@@ -39,9 +39,55 @@ type VoiceItem struct {
 	AnnouncedAt *time.Time
 }
 
-// HeldResult reports a result still held for this recording session.
+// HeldResult reports whether item is a row of a result still held for its
+// recording session (HeldResults).
 func HeldResult(item *VoiceItem) bool {
 	return item.Held && (item.Kind != "said" || item.Status == VoiceDeliveryHeld)
+}
+
+// HeldResultRows are the rows of one held result.
+type HeldResultRows struct {
+	At   time.Time // when its first row was held
+	Text string    // its rows' texts, trimmed and joined by spaces
+	IDs  []int64
+}
+
+// HeldResults are the results still held among a session's rows items, in
+// the order of each one's first row: a held row of another kind alone, and
+// the held said rows of one exchange together. Those rows hold the words of
+// the exchange's answer that the room did not hear, a row for each piece the
+// voice decided on its own, as GPT-Live decides each transcript fragment.
+func HeldResults(items []VoiceItem) []HeldResultRows {
+	var results []HeldResultRows
+	var texts [][]string
+	answers := make(map[int]int) // an exchange's held answer, as an index of results
+	for i := range items {
+		item := &items[i]
+		if !HeldResult(item) {
+			continue
+		}
+		n, found := answers[item.Exchange]
+		if item.Kind != "said" || !found {
+			n = len(results)
+			results = append(results, HeldResultRows{At: item.At})
+			texts = append(texts, nil)
+			if item.Kind == "said" {
+				answers[item.Exchange] = n
+			}
+		}
+		result := &results[n]
+		if item.At.Before(result.At) {
+			result.At = item.At
+		}
+		if text := strings.TrimSpace(item.Text); text != "" {
+			texts[n] = append(texts[n], text)
+		}
+		result.IDs = append(result.IDs, item.ID)
+	}
+	for n := range results {
+		results[n].Text = strings.Join(texts[n], " ")
+	}
+	return results
 }
 
 // VoiceItemUpdate changes only nonempty fields of a record row.

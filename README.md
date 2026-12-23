@@ -740,8 +740,10 @@ also become held results. While recording, the answer sound plays and LED 2 flas
 60 seconds; ask "Wispr, go ahead" to hear a result. Held results stay available until the recording
 session ends, or until the room hears one: once the words of Wispr that the room heard after a
 result was held hold most of the result's words, on "Wispr, go ahead" or in another answer, the
-result waits no more. `wispr_state` no longer lists it, GPT-Live is no longer told of it, and LED 2
-stops flashing once no result waits. The session closes after
+result waits no more. The words of one exchange's answer that the room did not hear are one result,
+however many pieces GPT-Live said them in, and a result of only such words as "so, it is" waits no
+more once the room hears Wispr say other words after it. `wispr_state` no longer lists it, GPT-Live
+is no longer told of it, and LED 2 stops flashing once no result waits. The session closes after
 2 minutes muted with nothing playing or pending, when the recording session ends, and when OpenAI
 ends it; the next wake opens a new one from what the unit saved. Other speech
 (`POST /api/tts/speak`) waits while an exchange is open. The session's page lists what the room

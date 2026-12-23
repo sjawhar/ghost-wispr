@@ -1701,9 +1701,10 @@ func (l *Loop) contextLocked(tk *talk, text string) {
 }
 
 // tellHeldLocked tells tk's voice, in turn with what else it is told, the
-// held results of its recorder session as the record holds them once the
-// writes queued before are done (HeldResultsContext). A record it cannot read
-// tells nothing. told closes once it is done, told or not.
+// held results of its recorder session (storage.HeldResults) as the record
+// holds them once the writes queued before are done (HeldResultsContext). A
+// record it cannot read tells nothing. told closes once it is done, told or
+// not.
 func (l *Loop) tellHeldLocked(tk *talk) (told <-chan struct{}) {
 	rec := l.cfg.Recorder
 	done := make(chan struct{})
@@ -1726,9 +1727,9 @@ func (l *Loop) tellHeldLocked(tk *talk) (told <-chan struct{}) {
 				l.logf("voice: read the held results to tell the voice: %v", err)
 				return
 			}
-			for i := range items {
-				if text := strings.TrimSpace(items[i].Text); text != "" && storage.HeldResult(&items[i]) {
-					held = append(held, text)
+			for _, result := range storage.HeldResults(items) {
+				if result.Text != "" {
+					held = append(held, result.Text)
 				}
 			}
 		}
