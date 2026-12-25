@@ -155,13 +155,20 @@ const (
 // loopTimer is a timer the loop started (time.AfterFunc's in production).
 type loopTimer = interface{ Stop() bool }
 
-// loopOptions are what a test changes of the loop: its timers, its log, and
-// where it hears the Output's audible events (Output.OnAudible, which only a
-// device that reports its play position sends).
+// loopOptions are what a test changes of the loop: its timers, its log, where
+// it hears the Output's audible events (Output.OnAudible, which only a device
+// that reports its play position sends), and whether its journal writes on
+// its caller. NewLoop sets none of them.
 type loopOptions struct {
 	after     func(time.Duration, func()) loopTimer
 	logf      func(string, ...any)
 	onAudible func(func(audio.AudibleEvent)) (remove func())
+	// syncJournal makes the loop's log and timing lines on the call that
+	// writes them, as a nil journal does, not on the process's journal
+	// worker: a test that runs the loop in a testing/synctest bubble sets it,
+	// since that worker lives as long as the process and a bubble must end
+	// with every goroutine it started.
+	syncJournal bool
 }
 
 // outputAudible subscribes fn to out's audible events: the loop NewLoop
@@ -189,8 +196,8 @@ type loopTiming struct {
 type Loop struct {
 	cfg     LoopConfig
 	after   func(time.Duration, func()) loopTimer
-	logf    func(string, ...any) // queues on journal
-	journal *journal             // writes logf's lines and the timing lines
+	logf    func(string, ...any) // queues on journal; with loopOptions.syncJournal, writes on the caller
+	journal *journal             // writes logf's lines and the timing lines; nil with loopOptions.syncJournal
 	ctx     context.Context
 	cancel  context.CancelFunc
 	effects *loopQueue // record rows and /ws events, in order
@@ -423,9 +430,14 @@ func newLoop(c *LoopConfig, o loopOptions) *Loop {
 	ctx, cancel := context.WithCancel(context.Background())
 	floor := make(chan struct{})
 	close(floor)
-	j := newJournal(o.logf)
+	var j *journal
+	logf := o.logf
+	if !o.syncJournal {
+		j = newJournal(o.logf)
+		logf = j.printf
+	}
 	l := &Loop{
-		cfg: cfg, after: o.after, logf: j.printf, journal: j, ctx: ctx, cancel: cancel, effects: newLoopQueue(),
+		cfg: cfg, after: o.after, logf: logf, journal: j, ctx: ctx, cancel: cancel, effects: newLoopQueue(),
 		floor: floor, numbers: map[string]int{}, speeches: map[uint64]*loopExchange{}, sounds: map[*loopSound]struct{}{},
 	}
 	l.gs.idle = make(chan struct{})
@@ -638,6 +650,8 @@ func (l *Loop) Close() {
 	deadline := time.Now().Add(loopCloseWait)
 	if !l.gs.wait(loopCloseWait) {
 		// Posted, not written: Close calls no log, and waits for nothing more.
+		// (A loop with loopOptions.syncJournal, a test's, has no journal: the
+		// line is logged on Close's caller.)
 		l.journal.post("voice: a goroutine of the loop did not return within %v of shutdown", loopCloseWait)
 	}
 	l.journal.close(time.Until(deadline))
@@ -2137,7 +2151,7 @@ func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
 	keep := how.keep
 	refuseCtx, refuseCancel := context.WithCancel(l.ctx)
 	tk.refuseCancel = refuseCancel
-	finish := sync.OnceFunc(func() {
+	finish := onceAwaited(func() {
 		refuseCancel()
 		l.mu.Lock()
 		keep = keep && !tk.noRows && !tk.ended && !tk.discard

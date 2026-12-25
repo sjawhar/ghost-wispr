@@ -47,7 +47,7 @@ type session struct {
 
 	ctx          context.Context // ends at Close or once the connection is lost
 	cancel       context.CancelFunc
-	closeOnce    sync.Once
+	finishOnce   *voice.Once // finish runs once
 	closed       atomic.Bool // the connection is closed
 	writeMu      sync.Mutex
 	muted        atomic.Bool
@@ -147,6 +147,7 @@ func start(parent context.Context, cfg *Config, conn *websocket.Conn, st *voice.
 		ctx:        ctx,
 		cancel:     cancel,
 		wake:       make(chan struct{}, 1),
+		finishOnce: voice.NewOnce(),
 		calls:      make(map[string]*call),
 		saved:      make([]savedTurn, len(st.Seed.Turns)),
 		seedTurns:  len(st.Seed.Turns),
@@ -377,7 +378,7 @@ func (s *session) Close() error {
 // speech the woken writer dropped first would not be among those finish
 // stops, and what the Output holds of it would play after Close returned.
 func (s *session) finish(cause error) {
-	s.closeOnce.Do(func() {
+	s.finishOnce.Do(func() {
 		s.mu.Lock()
 		s.closeLocked()
 		s.ended = true

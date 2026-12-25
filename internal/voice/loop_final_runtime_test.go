@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
@@ -56,38 +57,44 @@ func TestQueuedFunctionAnswerRemainsCancellable(t *testing.T) {
 	}
 }
 
+// TestConsentInterruptsDeletionRefusalDrain fails if a consent event that
+// comes while a deleted meeting's refusals drain to the voice leaves its
+// session open more than 500 ms, on a testing/synctest bubble's clock
+// (bubbleRig), or delivers another refusal.
 func TestConsentInterruptsDeletionRefusalDrain(t *testing.T) {
 	for _, immediate := range []bool{false, true} {
 		t.Run(fmt.Sprintf("immediate=%v", immediate), func(t *testing.T) {
-			r := newLoopRig(t, !immediate, nil)
-			r.tools.hold = true
-			c := r.wake("what is happening?")
-			release := c.blockAnswers()
-			t.Cleanup(release)
-			for i := range 4 {
-				c.call(t, fmt.Sprintf("call-%d", i), time.Time{})
-				r.tools.waitRun(t)
-			}
-			r.l.SegmentsDeleted("sess-1")
-			if !immediate {
-				r.quietPastWork()
-			}
-			c.waitAnswering(t)
-			if got := len(c.answersNow()); got != 1 || c.isClosed() {
-				t.Fatalf("control: refusal drain did not start: answers=%d closed=%v", got, c.isClosed())
-			}
-			at := time.Now()
-			r.closeGate()
-			eventually(t, "consent to close the draining conversation", c.isClosed)
-			c.mu.Lock()
-			closedAt := c.closedAt
-			c.mu.Unlock()
-			if elapsed := closedAt.Sub(at); elapsed > 500*time.Millisecond {
-				t.Errorf("consent closed after %v, want at most 500ms", elapsed)
-			}
-			if got := len(c.answersNow()); got != 1 {
-				t.Errorf("refusals delivered across consent = %d, want only the one already started", got)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				r := bubbleRig(t, !immediate, nil)
+				r.tools.hold = true
+				c := r.wake("what is happening?")
+				release := c.blockAnswers()
+				t.Cleanup(release)
+				for i := range 4 {
+					c.call(t, fmt.Sprintf("call-%d", i), time.Time{})
+					r.tools.waitRun(t)
+				}
+				r.l.SegmentsDeleted("sess-1")
+				if !immediate {
+					r.quietPastWork()
+				}
+				c.waitAnswering(t)
+				if got := len(c.answersNow()); got != 1 || c.isClosed() {
+					t.Fatalf("control: refusal drain did not start: answers=%d closed=%v", got, c.isClosed())
+				}
+				at := time.Now()
+				r.closeGate()
+				eventually(t, "consent to close the draining conversation", c.isClosed)
+				c.mu.Lock()
+				closedAt := c.closedAt
+				c.mu.Unlock()
+				if elapsed := closedAt.Sub(at); elapsed > 500*time.Millisecond {
+					t.Errorf("consent closed after %v, want at most 500ms", elapsed)
+				}
+				if got := len(c.answersNow()); got != 1 {
+					t.Errorf("refusals delivered across consent = %d, want only the one already started", got)
+				}
+			})
 		})
 	}
 }
@@ -108,32 +115,37 @@ func (c uninterruptibleRefusal) Answer(_ context.Context, id string, result tool
 	return c.Conversation.Answer(context.Background(), id, result)
 }
 
+// TestConsentClosesWhileRefusalIgnoresCancellation fails if a consent event
+// waits more than 500 ms, on a testing/synctest bubble's clock (bubbleRig),
+// on a refusal the voice does not let cancel, or a later refusal is delivered.
 func TestConsentClosesWhileRefusalIgnoresCancellation(t *testing.T) {
-	r := newLoopRig(t, false, func(cfg *LoopConfig, r *loopRig) {
-		cfg.Voice = func() (Voice, error) { return uninterruptibleRefusalVoice{r.voice}, nil }
-	})
-	r.tools.hold = true
-	c := r.wake("what is happening?")
-	release := c.blockAnswers()
-	defer release()
-	for i := range 4 {
-		c.call(t, fmt.Sprintf("call-%d", i), time.Time{})
-		r.tools.waitRun(t)
-	}
-	r.l.SegmentsDeleted("sess-1")
-	c.waitAnswering(t)
-	at := time.Now()
-	r.closeGate()
-	select {
-	case <-c.stop:
-		if elapsed := time.Since(at); elapsed > 500*time.Millisecond {
-			t.Errorf("consent close took %v", elapsed)
+	synctest.Test(t, func(t *testing.T) {
+		r := bubbleRig(t, false, func(cfg *LoopConfig, r *loopRig) {
+			cfg.Voice = func() (Voice, error) { return uninterruptibleRefusalVoice{r.voice}, nil }
+		})
+		r.tools.hold = true
+		c := r.wake("what is happening?")
+		release := c.blockAnswers()
+		defer release()
+		for i := range 4 {
+			c.call(t, fmt.Sprintf("call-%d", i), time.Time{})
+			r.tools.waitRun(t)
 		}
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("consent waited on an uninterruptible refusal")
-	}
-	release()
-	never(t, "a later refusal was delivered after consent", 100*time.Millisecond, func() bool {
-		return len(c.answersNow()) != 1
+		r.l.SegmentsDeleted("sess-1")
+		c.waitAnswering(t)
+		at := time.Now()
+		r.closeGate()
+		select {
+		case <-c.stop:
+			if elapsed := time.Since(at); elapsed > 500*time.Millisecond {
+				t.Errorf("consent close took %v", elapsed)
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("consent waited on an uninterruptible refusal")
+		}
+		release()
+		never(t, "a later refusal was delivered after consent", 100*time.Millisecond, func() bool {
+			return len(c.answersNow()) != 1
+		})
 	})
 }

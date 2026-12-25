@@ -295,12 +295,7 @@ func TestOpenWaitsAsLongAsItsBoundLasts(t *testing.T) {
 	out := newSpeaker(t).out
 	synctest.Test(t, func(t *testing.T) {
 		const late = time.Hour
-		client, server := net.Pipe()
-		agent, err := New(&Config{APIKey: "k", URL: "ws://deepgram.test/v1/agent/converse", OpenBound: dgagenttest.NoOpenBound,
-			netDial: func(context.Context, string, string) (net.Conn, error) { return client, nil }})
-		if err != nil {
-			t.Fatal(err)
-		}
+		agent, server := pipeAgent(t)
 		served := make(chan error, 1)
 		go func() { served <- serveLateHandshake(server, late) }()
 		conv, err := agent.Open(context.Background(), &voice.Start{SessionID: "sess-1", Out: out})
@@ -319,37 +314,243 @@ func TestOpenWaitsAsLongAsItsBoundLasts(t *testing.T) {
 	})
 }
 
-// serveLateHandshake is Deepgram's side of one session over conn: it
-// answers the upgrade late after the request, sends Welcome, reads the
-// Settings, sends SettingsApplied late after them, and reads until the
-// session goes.
+// TestCloseResetsTheSocketBeforeAnyWait fails if Close lets time pass before
+// the session's socket closes: a timer, a deadline or a context timeout ahead
+// of the reset (K1 gives Close 500 ms, and the consent events close the
+// voice at once). In a synctest bubble only a wait on a timer moves the
+// clock, so the socket must close at the instant Close began, however late
+// the host runs the session; package voice's c-tap row over Deepgram
+// (deepgramClosesOnConsent) expects the close and compares no time. It times
+// the socket's reset, the connection's end, not the close frame before it.
+// It closes the session TestCloseReturnsWithin500ms loads, with the agent
+// speaking, two calls pending and the events unread and full, so that it is
+// no quieter than the check it stands in for.
+func TestCloseResetsTheSocketBeforeAnyWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var speechMu sync.Mutex
+		var speeches []audio.SpeechEvent
+		// The Output runs in the bubble, on a device that takes the agent's
+		// first frame and then waits on a channel of the bubble's, so its
+		// speech is still playing when Close comes and no timer of the
+		// device moves the clock.
+		device := &heldDevice{took: make(chan struct{}, 1), release: make(chan struct{})}
+		out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
+			return device, 48000, nil
+		}})
+		defer out.OnSpeech(func(e audio.SpeechEvent) {
+			if e.Input == audio.InputVoice {
+				speechMu.Lock()
+				speeches = append(speeches, e)
+				speechMu.Unlock()
+			}
+		})()
+		release := sync.OnceFunc(func() { close(device.release) })
+		defer func() {
+			release()
+			_ = out.Close()
+		}()
+		agent, server := pipeAgent(t)
+		type served struct {
+			at  time.Time
+			err error
+		}
+		end := make(chan served, 1)
+		opened := make(chan *websocket.Conn, 1)
+		go func() {
+			defer func() { _ = server.Close() }()
+			ws, err := handshake(server, 0)
+			if err != nil {
+				end <- served{err: err}
+				return
+			}
+			opened <- ws
+			for {
+				if _, _, err := ws.ReadMessage(); err != nil {
+					break // the close frame, or the reset
+				}
+			}
+			_, err = io.Copy(io.Discard, server) // until the reset
+			end <- served{time.Now(), err}
+		}()
+		conv, err := agent.Open(context.Background(), &voice.Start{SessionID: "sess-1", Out: out,
+			Functions: []tools.Function{{Name: "dispatch_read"}}})
+		if err != nil {
+			_ = server.Close()
+			<-end
+			t.Fatalf("Open: %v", err)
+		}
+		conv.HoldAudio(false)
+		ws := <-opened
+		send := func(message map[string]any) {
+			t.Helper()
+			if err := ws.WriteJSON(message); err != nil {
+				t.Fatalf("the test's Deepgram sends %v: %v", message["type"], err)
+			}
+		}
+		send(map[string]any{"type": "ConversationText", "role": "assistant", "content": "Here is a long answer."})
+		if err := ws.WriteMessage(websocket.BinaryMessage, tone(3*time.Second, 3000)); err != nil {
+			t.Fatalf("the test's Deepgram sends the agent's audio: %v", err)
+		}
+		<-device.took // the speaker began the agent's speech, and holds there
+		send(map[string]any{"type": "FunctionCallRequest", "functions": []dgagenttest.Call{{ID: "fc_1", Name: "dispatch_read", Arguments: `{}`, ClientSide: true}}})
+		for i := range 200 { // more events than anything buffers, unread
+			send(map[string]any{"type": "ConversationText", "role": "user", "content": fmt.Sprintf("room words %d", i)})
+		}
+		unread := conv.Events()
+		synctest.Wait()
+		if len(unread) != cap(unread) {
+			t.Fatalf("the unread events hold %d of %d: the session has not filled their channel", len(unread), cap(unread))
+		}
+		// The session reads on: a call that comes now is still taken.
+		send(map[string]any{"type": "FunctionCallRequest", "functions": []dgagenttest.Call{{ID: "fc_2", Name: "dispatch_read", Arguments: `{}`, ClientSide: true}}})
+		synctest.Wait()
+		if n := conv.Pending(); n != 2 {
+			t.Fatalf("Pending() = %d with two calls sent, want 2", n)
+		}
+		at := time.Now()
+		closed := make(chan error, 1)
+		go func() { closed <- conv.Close() }()
+		e := <-end
+		if e.err != nil {
+			t.Fatalf("the test's Deepgram: %v", e.err)
+		}
+		if d := e.at.Sub(at); d != 0 {
+			t.Errorf("the socket closed %v after Close began, on the bubble's clock; want at once", d)
+		}
+		if err := <-closed; err != nil {
+			t.Errorf("Close: %v", err)
+		}
+		release() // the speaker plays on, and takes the cut Close made
+		synctest.Wait()
+		speechMu.Lock()
+		cut := slices.ContainsFunc(speeches, func(e audio.SpeechEvent) bool { return !e.Started && e.Cancelled })
+		played := slices.Clone(speeches)
+		speechMu.Unlock()
+		if !cut {
+			t.Errorf("the speaker's speech events are %v, want the agent's speech cut", played)
+		}
+		if n := conv.Pending(); n != 0 {
+			t.Errorf("Pending() = %d after Close, want 0", n)
+		}
+		var last voice.TalkEvent
+		for e := range conv.Events() { // the session's events end with its Closed
+			last = e
+		}
+		if last.Kind != voice.Closed {
+			t.Errorf("the session's events ended with %v, want Closed last", last.Kind)
+		}
+	})
+}
+
+// heldDevice is a 48 kHz device that takes the first frame with sound,
+// reports it on took, and then takes no frame until release closes: a test
+// in a testing/synctest bubble holds a speech playing with it, and the
+// device's wait, on a channel of the bubble's, keeps the clock still where
+// a device that paces itself on a timer would move it.
+type heldDevice struct {
+	took    chan struct{}
+	release chan struct{}
+	sounded bool // the Output's writer, its one caller, took a frame with sound
+}
+
+func (d *heldDevice) Write(frame []int16) error {
+	if d.sounded {
+		<-d.release
+		return nil
+	}
+	if slices.ContainsFunc(frame, func(v int16) bool { return v != 0 }) {
+		d.sounded = true
+		d.took <- struct{}{}
+	}
+	return nil
+}
+
+func (d *heldDevice) Drop() (int, error)            { return 0, nil }
+func (d *heldDevice) Close() error                  { return nil }
+func (d *heldDevice) Delay() (time.Duration, error) { return 0, nil }
+
+// TestALaterFinishReturnsWhenTheFirstPanics fails if a later call of a
+// session's finish waits forever, or panics, once the first call has
+// panicked: finish runs on a voice.Once, which lets a later caller go once
+// the first call has returned, a panic included, as sync.Once.Do did.
+func TestALaterFinishReturnsWhenTheFirstPanics(t *testing.T) {
+	s := &session{finishOnce: voice.NewOnce(), cancel: func() { panic("first") }}
+	got := func() (p any) {
+		defer func() { p = recover() }()
+		s.finish(nil)
+		return nil
+	}()
+	if got != "first" {
+		t.Fatalf("the first finish's panic = %v, want first (from the session's cancel)", got)
+	}
+	later := make(chan any, 1)
+	go func() {
+		defer func() { later <- recover() }()
+		s.finish(errors.New("the connection was lost"))
+	}()
+	select {
+	case p := <-later:
+		if p != nil {
+			t.Errorf("a later finish panicked with %v, want it to return", p)
+		}
+	case <-time.After(testWait):
+		t.Fatal("a later finish still waits after the first panicked")
+	}
+}
+
+// pipeAgent is an agent whose one dial returns the client end of an
+// in-memory pipe, under a bound that never ends, and the pipe's server end.
+func pipeAgent(t *testing.T) (*Agent, net.Conn) {
+	t.Helper()
+	client, server := net.Pipe()
+	agent, err := New(&Config{APIKey: "k", URL: "ws://deepgram.test/v1/agent/converse", OpenBound: dgagenttest.NoOpenBound,
+		netDial: func(context.Context, string, string) (net.Conn, error) { return client, nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return agent, server
+}
+
+// serveLateHandshake is Deepgram's side of one session over conn: it opens
+// the session late (handshake), and reads until the session goes.
 func serveLateHandshake(conn net.Conn, late time.Duration) error {
 	defer func() { _ = conn.Close() }()
-	br := bufio.NewReader(conn)
-	req, err := http.ReadRequest(br)
+	ws, err := handshake(conn, late)
 	if err != nil {
-		return fmt.Errorf("read the upgrade: %w", err)
-	}
-	time.Sleep(late)
-	ws, err := (&websocket.Upgrader{}).Upgrade(&hijacked{conn: conn, br: br, header: http.Header{}}, req, nil)
-	if err != nil {
-		return fmt.Errorf("upgrade: %w", err)
-	}
-	if err := ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"Welcome","request_id":"x"}`)); err != nil {
-		return fmt.Errorf("send Welcome: %w", err)
-	}
-	if _, _, err := ws.ReadMessage(); err != nil {
-		return fmt.Errorf("read the Settings: %w", err)
-	}
-	time.Sleep(late)
-	if err := ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"SettingsApplied"}`)); err != nil {
-		return fmt.Errorf("send SettingsApplied: %w", err)
+		return err
 	}
 	for {
 		if _, _, err := ws.ReadMessage(); err != nil {
 			return nil
 		}
 	}
+}
+
+// handshake is Deepgram's side of a session's opening over conn: it answers
+// the upgrade late after the request, sends Welcome, reads the Settings, and
+// sends SettingsApplied late after them.
+func handshake(conn net.Conn, late time.Duration) (*websocket.Conn, error) {
+	br := bufio.NewReader(conn)
+	req, err := http.ReadRequest(br)
+	if err != nil {
+		return nil, fmt.Errorf("read the upgrade: %w", err)
+	}
+	time.Sleep(late)
+	ws, err := (&websocket.Upgrader{}).Upgrade(&hijacked{conn: conn, br: br, header: http.Header{}}, req, nil)
+	if err != nil {
+		return nil, fmt.Errorf("upgrade: %w", err)
+	}
+	if err := ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"Welcome","request_id":"x"}`)); err != nil {
+		return nil, fmt.Errorf("send Welcome: %w", err)
+	}
+	if _, _, err := ws.ReadMessage(); err != nil {
+		return nil, fmt.Errorf("read the Settings: %w", err)
+	}
+	time.Sleep(late)
+	if err := ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"SettingsApplied"}`)); err != nil {
+		return nil, fmt.Errorf("send SettingsApplied: %w", err)
+	}
+	return ws, nil
 }
 
 // hijacked is the http.ResponseWriter of a request read off conn, which the
@@ -420,52 +621,6 @@ func TestOpenRefusesAStartWithNoOutput(t *testing.T) {
 		t.Fatal("Open with no start succeeded")
 	}
 	server.RequireNoConnection(t, 100*time.Millisecond)
-}
-
-// TestCloseReturnsWithin500ms fails if the session stops reading Deepgram's
-// messages while nobody reads its events, or if Close, with the agent
-// speaking, a call pending and nobody reading the events, takes more than
-// K1's 500 ms, leaves the socket open or the speech playing, or never closes
-// the events.
-func TestCloseReturnsWithin500ms(t *testing.T) {
-	o := open(t, s1Set...)
-	o.conn.ConversationText("assistant", "Here is a long answer.")
-	o.conn.Audio(tone(3*time.Second, 3000))
-	started := waitEvent(t, o.conv, voice.SpeechStarted)
-	o.conn.FunctionCallRequest(dgagenttest.Call{ID: "fc_1", Name: "dispatch_read", Arguments: `{}`, ClientSide: true})
-	for i := range 200 { // more events than anything buffers, unread
-		o.conn.ConversationText("user", fmt.Sprintf("room words %d", i))
-	}
-	// Close begins once nobody has read the events the channel holds, all
-	// it can: the session has more to hand on than anyone takes.
-	unread := o.conv.Events()
-	eventually(t, "the unread events to fill their channel", func() bool { return len(unread) == cap(unread) })
-	// The session reads on: a call that comes now is still taken.
-	o.conn.FunctionCallRequest(dgagenttest.Call{ID: "fc_2", Name: "dispatch_read", Arguments: `{}`, ClientSide: true})
-	eventually(t, "the call that came after the events filled their channel", func() bool { return o.conv.Pending() == 2 })
-	began := time.Now()
-	if err := o.conv.Close(); err != nil {
-		t.Errorf("Close = %v", err)
-	}
-	if took := time.Since(began); took > 500*time.Millisecond {
-		t.Errorf("Close took %v, want at most 500 ms", took)
-	}
-	select {
-	case <-o.conn.Done():
-		if took := time.Since(began); took > 500*time.Millisecond {
-			t.Errorf("the socket closed %v after Close began, want at most 500 ms", took)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("the socket stayed open after Close")
-	}
-	eventually(t, "the speaker to cut the speech", func() bool { return o.speaker.cancelled(started.Speech) })
-	events := drain(t, o.conv)
-	if len(events) == 0 || events[len(events)-1].Kind != voice.Closed {
-		t.Fatalf("the events ended with %v, want Closed last", events)
-	}
-	if n := o.conv.Pending(); n != 0 {
-		t.Errorf("Pending() = %d after Close, want 0", n)
-	}
 }
 
 // TestCloseReportsNoError fails if Close is reported, or logged, as a

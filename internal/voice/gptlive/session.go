@@ -295,9 +295,8 @@ type session struct {
 	trace  func(TraceEvent) // Config.Trace; set before the reader starts
 
 	writer chan struct{}
-	// tearing and tornDown run the session's teardown once (teardown).
-	tearing   atomic.Bool
-	tornDown  chan struct{}
+	// teardown runs the session's teardown once, for Close or finish.
+	teardown  *voice.Once
 	started   chan struct{}
 	startErr  chan error
 	startOnce sync.Once
@@ -687,7 +686,7 @@ func newSession(parent context.Context, start *voice.Start, conn *websocket.Conn
 		started:     make(chan struct{}),
 		startErr:    make(chan error, 1),
 		closedAck:   make(chan struct{}),
-		tornDown:    make(chan struct{}),
+		teardown:    voice.NewOnce(),
 		clock:       voice.WallClock{},
 		ready:       make(chan struct{}),
 		recent:      make([]recentDelta, 0, 2),
@@ -2037,7 +2036,7 @@ func (s *session) Close() error {
 	done := make(chan error, 1)
 	go func() {
 		var result error
-		s.teardown(func() {
+		s.teardown.Do(func() {
 			result = s.trySendCloseFor(min(100*time.Millisecond, deadline.Sub(s.clock.Now())))
 			if result == nil {
 				select {
@@ -2193,20 +2192,7 @@ func (s *session) forwardEvents() {
 }
 
 func (s *session) finish(err error) {
-	s.teardown(func() { s.finishLocked(err) })
-}
-
-// teardown runs f the first time Close or finish gets here, and has every later caller wait
-// until it has run, as sync.Once does. The wait is on a channel, not a mutex: a test runs
-// sessions in a testing/synctest bubble, whose clock stands still while a goroutine waits on
-// a mutex, and the teardown under way can wait on that clock (Close's budget).
-func (s *session) teardown(f func()) {
-	if !s.tearing.CompareAndSwap(false, true) {
-		<-s.tornDown
-		return
-	}
-	defer close(s.tornDown)
-	f()
+	s.teardown.Do(func() { s.finishLocked(err) })
 }
 
 func (s *session) finishLocked(err error) {
