@@ -228,10 +228,11 @@ func (v dgVoice) Open(ctx context.Context, s *voice.Start) (voice.Conversation, 
 	}
 	o := observe(c, v.r.ignoreHold, false, nil)
 	v.r.opened <- o
+	var conv voice.Conversation = o
 	if v.r.wrap != nil {
-		return v.r.wrap(o), nil
+		conv = v.r.wrap(o)
 	}
-	return o, nil
+	return &closeReturns{Conversation: conv, done: o.closeDone}, nil
 }
 
 // closesAtTheEnd is a conversation that closes itself as its exchange ends
@@ -621,10 +622,17 @@ func TestAChainedLateCallKeepsItsExchange(t *testing.T) {
 // deepgramClosesOnConsent is c-tap's Deepgram row of
 // TestExchangeClosesOnEveryConsentEvent: the consent event do must close
 // the session's socket within 500 ms, cut its speech, end its running call
-// and answer no call after it, with a stop line.
+// and answer no call after it, with a stop line, and none of the agent's
+// audio may begin on the speaker after it. The speaker takes no frame from
+// the start of the agent's speech until the session's Close has returned
+// (heldSpeaker), as in liveClosesOnConsent.
 func deepgramClosesOnConsent(t *testing.T, do func(*dgRig)) {
 	t.Helper()
-	r := newDGRig(t, nil)
+	speaker := &heldSpeaker{release: make(chan struct{})}
+	r := newDGRig(t, func(r *dgRig) {
+		r.device, speaker.from = speaker, func() bool { return r.voiceStarts() > 0 }
+	})
+	t.Cleanup(speaker.let)
 	c := r.wake("what is happening?")
 	c.call("fc_1")
 	r.tools.waitRun(t)
@@ -641,6 +649,12 @@ func deepgramClosesOnConsent(t *testing.T, do func(*dgRig)) {
 	case <-time.After(liveWait):
 		t.Fatal("the session's socket stayed open after the consent event")
 	}
+	select {
+	case <-c.obs.closeDone:
+	case <-time.After(liveWait):
+		t.Fatal("the loop's Close of the session did not return")
+	}
+	speaker.let()
 	waitUntil(t, "the speaker to cut the agent's speech", r.cancelledSpeech)
 	waitUntil(t, "the running call's context to end", func() bool { return r.tools.ctxOf("fc_1").Err() != nil })
 	if got := c.responses(); len(got) > 0 {
@@ -648,6 +662,10 @@ func deepgramClosesOnConsent(t *testing.T, do func(*dgRig)) {
 	}
 	if !slices.Contains(r.timing(), "stop") {
 		t.Errorf("timing lines %v, want a stop line", r.timing())
+	}
+	playMarker(t, r.out)
+	if n := r.voiceStarts(); n > 1 {
+		t.Errorf("%d speeches of the agent's audio began on the speaker after the consent event", n-1)
 	}
 }
 
