@@ -156,11 +156,8 @@ voice:
   # Voice C, a voice agent, picked on the settings page: Deepgram's Voice Agent, with the Deepgram key.
   dgagent:
     provider: deepgram
-  # Dispatch, which the voice reads and writes with the Pi's own no-scope token
-  # (GHOST_WISPR_DISPATCH_TOKEN, Secret Manager's operator-only-ghost-wispr-dispatch-token, which
-  # update.sh reads), and the Envoy listener the Pi's Envoy session opens on, which carries its
-  # questions to an issue's agent.
-  dispatch_url: https://dispatch.tail12ec1c.ts.net
+  # update.sh supplies the voice's Dispatch address and token from Secret Manager.
+  # The Envoy listener carries the voice's questions to an issue's agent.
   envoy_url: http://envoy-hub.tail12ec1c.ts.net:9020
 # What the Pi gives the call bridge in its first message: the bot's name, the notices the bot posts
 # in the meeting's chat (each at most 500 characters, a paused notice with the resume hint or

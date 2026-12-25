@@ -265,9 +265,8 @@ func (c *Client) write(ctx context.Context, method, path string, body, into any,
 	if err != nil {
 		return fmt.Errorf("dispatch: build write: %w", withoutURL(err))
 	}
-	request.Header.Set("Authorization", "Bearer "+c.token)
+	c.setHeaders(request)
 	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("Accept", "application/json")
 	response, err := c.http.Do(request)
 	if err != nil {
 		return fmt.Errorf("%w: write: %w", ErrUnreachable, withoutURL(err))

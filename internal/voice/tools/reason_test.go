@@ -31,7 +31,7 @@ func echoingDispatch(t *testing.T, status int, code string) *dispatch.Client {
 		_ = json.NewEncoder(w).Encode(map[string]string{"code": answer, "error": "private marker " + r.Header.Get("Authorization")})
 	}))
 	t.Cleanup(server.Close)
-	client, err := dispatch.NewClient(server.URL, syntheticCredential, server.Client())
+	client, err := dispatch.NewClient(server.URL, syntheticCredential, "", server.Client())
 	if err != nil {
 		t.Fatal(err)
 	}

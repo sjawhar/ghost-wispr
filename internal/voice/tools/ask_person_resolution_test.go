@@ -48,7 +48,7 @@ func TestAskPersonResolvesTheRecipientBeforeTheReadBack(t *testing.T) {
 				}
 			}))
 			defer srv.Close()
-			client, err := dispatch.NewClient(srv.URL, "token", srv.Client())
+			client, err := dispatch.NewClient(srv.URL, "token", "", srv.Client())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -101,7 +101,7 @@ func TestAskPersonLookupCanBeCancelledWithoutBlockingOtherActs(t *testing.T) {
 	}))
 	defer srv.Close()
 	defer close(release)
-	client, err := dispatch.NewClient(srv.URL, "token", srv.Client())
+	client, err := dispatch.NewClient(srv.URL, "token", "", srv.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
