@@ -29,6 +29,9 @@ func TestWritesUseRoutesBodiesAndCurrentSession(t *testing.T) {
 			if got := r.Header.Get("Authorization"); got != "Bearer test-token" {
 				t.Errorf("authorization = %q", got)
 			}
+			if got := r.UserAgent(); got != testUserAgent {
+				t.Errorf("User-Agent = %q, want %q", got, testUserAgent)
+			}
 			requests = append(requests, struct {
 				method, path string
 				body         map[string]any

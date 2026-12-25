@@ -12,6 +12,8 @@ import (
 	"time"
 )
 
+const testUserAgent = "ghost-wispr/0123456789abcdef"
+
 // fakeDispatch serves one handler per path and records the requests. An
 // issue read sends its requests at once, so the record is locked.
 type fakeDispatch struct {
@@ -37,7 +39,7 @@ func newFakeDispatch(t *testing.T) (*fakeDispatch, *Client) {
 		handler(w, r)
 	}))
 	t.Cleanup(server.Close)
-	client, err := NewClient(server.URL, "test-token", server.Client())
+	client, err := NewClient(server.URL, "test-token", testUserAgent, server.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,13 +77,13 @@ func (f *fakeDispatch) requestsTo(path string) []*http.Request {
 }
 
 func TestNewClientRefusesNoURLOrNoToken(t *testing.T) {
-	if _, err := NewClient("", "token", nil); err == nil {
+	if _, err := NewClient("", "token", "", nil); err == nil {
 		t.Error("a client was made with no URL")
 	}
-	if _, err := NewClient("https://dispatch.example", " ", nil); err == nil {
+	if _, err := NewClient("https://dispatch.example", " ", "", nil); err == nil {
 		t.Error("a client was made with no token")
 	}
-	if _, err := NewClient("dispatch.example", "token", nil); err == nil {
+	if _, err := NewClient("dispatch.example", "token", "", nil); err == nil {
 		t.Error("a client was made with a URL that names no scheme")
 	}
 }
@@ -101,6 +103,11 @@ func TestSearchSendsTheQueryAndTheBearerToken(t *testing.T) {
 	request := fake.last()
 	if got := request.Header.Get("Authorization"); got != "Bearer test-token" {
 		t.Errorf("Authorization = %q", got)
+	}
+	// Dispatch's request log names the caller by its User-Agent: the one the
+	// client was given, not Go's default Go-http-client/1.1.
+	if got := request.UserAgent(); got != testUserAgent {
+		t.Errorf("User-Agent = %q, want %q", got, testUserAgent)
 	}
 	if got := request.URL.Query().Get("q"); got != "realtime voice & co" {
 		t.Errorf("q = %q", got)
@@ -311,7 +318,7 @@ func TestAnAnswerThatIsNoSuccessCarriesDispatchsCode(t *testing.T) {
 // fails with an error that does not hold the query, which comes from the room
 // and would otherwise reach the log.
 func TestAFailedSearchCarriesNoQueryWords(t *testing.T) {
-	client, err := NewClient("http://127.0.0.1:1", "test-token", &http.Client{Timeout: 2 * time.Second})
+	client, err := NewClient("http://127.0.0.1:1", "test-token", "", &http.Client{Timeout: 2 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -357,7 +364,7 @@ func TestAnErrorNamesTheRouteNotTheKey(t *testing.T) {
 	if strings.Contains(err.Error(), "LAST") || strings.Contains(err.Error(), "24") {
 		t.Fatalf("the error names the key: %v", err)
 	}
-	unreachable, err := NewClient("http://127.0.0.1:1", "test-token", &http.Client{Timeout: 2 * time.Second})
+	unreachable, err := NewClient("http://127.0.0.1:1", "test-token", "", &http.Client{Timeout: 2 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}

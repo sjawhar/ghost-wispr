@@ -703,7 +703,7 @@ func TestWriteArgumentsReachTheRecordPage(t *testing.T) {
 		_, _ = w.Write([]byte(`[{"name":null,"email":"ben@example.com"}]`))
 	}))
 	defer people.Close()
-	records, err := dispatch.NewClient(people.URL, "token", people.Client())
+	records, err := dispatch.NewClient(people.URL, "token", "", people.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1070,7 +1070,7 @@ func TestABackendCodeThatEchoesTheCredentialNeverReachesTheRecordPage(t *testing
 				_ = json.NewEncoder(w).Encode(map[string]string{"code": code, "error": "private marker " + r.Header.Get("Authorization")})
 			}))
 			defer server.Close()
-			client, err := dispatch.NewClient(server.URL, credential, server.Client())
+			client, err := dispatch.NewClient(server.URL, credential, "", server.Client())
 			if err != nil {
 				t.Fatal(err)
 			}

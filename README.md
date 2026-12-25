@@ -831,8 +831,7 @@ room's last turn takes the worst outcome of those replies: after a reply that ne
 AgentAudioDone, the voice's later words read "not confirmed heard" until the room's next turn.
 GPT-Live's text and audio drift apart, so the unit places each word's audio from two clocks: its
 answer's first audio and the moment its text arrived, with margins measured on the Pi
-(`measure gptlive-timeline` scores a run against them). Two exceptions are accepted
-([INFRA-7459's answer](https://dispatch.tail12ec1c.ts.net/issues/INFRA-7459/ask/4b03cb5c-8786-425e-ae1c-ae95def6b396)):
+(`measure gptlive-timeline` scores a run against them). Two exceptions apply.
 
 - Case 1: when GPT-Live's audio stops for more than 2 s in the middle of an answer, after all of
   the answer's text has come, the words after the gap are recorded as heard before they play. The
@@ -1067,9 +1066,10 @@ release run; to keep the Pi on an older release, revert the change on main.
   does not answer. A launcher runs it under a 45-minute time limit. The update prints a line for each
   install, hold and failure, and a drift line when a provisioning file or Tailscale Serve differs
   from the release.
-- The Pi's Deepgram key and Dispatch token are in Secret Manager. The update and each start of the
-  recorder read them with `ghost-wispr pi-secrets`, and the settings page cannot change the
-  Deepgram key (`auth.read_only`).
+- The Pi's Deepgram key and Dispatch token are in Secret Manager, and so is Dispatch's address,
+  which the Pi's config template does not hold. The update and each start of the recorder read them
+  with `ghost-wispr pi-secrets` into `.env`, and the settings page cannot change the Deepgram key
+  (`auth.read_only`).
 - Settings saved on the page stay in `ghost-wispr.local.yaml` ("Configuration"), which no release
   changes.
 - `deploy/pi/check-deploy.sh`, run from a tailnet member device, checks that the Pi runs the latest
