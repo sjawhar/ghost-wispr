@@ -319,6 +319,53 @@ func TestOpenWaitsAsLongAsItsBoundLasts(t *testing.T) {
 	})
 }
 
+// TestCloseResetsTheSocketBeforeAnyWait fails if Close lets time pass before
+// the session's socket closes: a timer, a deadline or a context timeout ahead
+// of the reset (K1 gives Close 500 ms, and the consent events close the
+// voice at once). In a synctest bubble only a wait on a timer moves the
+// clock, so the socket must close at the instant Close began, however late
+// the host runs the session; package voice's c-tap row over Deepgram
+// (deepgramClosesOnConsent) expects the close and compares no time.
+func TestCloseResetsTheSocketBeforeAnyWait(t *testing.T) {
+	out := newSpeaker(t).out
+	synctest.Test(t, func(t *testing.T) {
+		client, server := net.Pipe()
+		agent, err := New(&Config{APIKey: "k", URL: "ws://deepgram.test/v1/agent/converse", OpenBound: dgagenttest.NoOpenBound,
+			netDial: func(context.Context, string, string) (net.Conn, error) { return client, nil }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		type served struct {
+			at  time.Time
+			err error
+		}
+		end := make(chan served, 1)
+		go func() {
+			err := serveLateHandshake(server, 0)
+			end <- served{time.Now(), err}
+		}()
+		conv, err := agent.Open(context.Background(), &voice.Start{SessionID: "sess-1", Out: out})
+		if err != nil {
+			_ = server.Close()
+			<-end
+			t.Fatalf("Open: %v", err)
+		}
+		at := time.Now()
+		closed := make(chan error, 1)
+		go func() { closed <- conv.Close() }()
+		e := <-end
+		if e.err != nil {
+			t.Fatalf("the test's Deepgram: %v", e.err)
+		}
+		if d := e.at.Sub(at); d != 0 {
+			t.Errorf("the socket closed %v after Close began, on the bubble's clock; want at once", d)
+		}
+		if err := <-closed; err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	})
+}
+
 // serveLateHandshake is Deepgram's side of one session over conn: it
 // answers the upgrade late after the request, sends Welcome, reads the
 // Settings, sends SettingsApplied late after them, and reads until the
