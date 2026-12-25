@@ -3,6 +3,8 @@ package voice
 import (
 	"testing"
 	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/fakeclock"
 )
 
 // What package voice_test's rows over the real voice sessions read of the
@@ -15,12 +17,11 @@ func RunParallel(t *testing.T) {
 	runParallel(t)
 }
 
-// LoopClock is the loop tests' clock: Now moves only on Advance, which runs
-// each timer due by then, in order, on the caller's goroutine.
-type LoopClock = fakeLoopClock
+// LoopClock is the loop tests' clock.
+type LoopClock = fakeclock.Clock
 
 // NewLoopClock is a test clock that starts at start.
-func NewLoopClock(start time.Time) *LoopClock { return &fakeLoopClock{now: start} }
+func NewLoopClock(start time.Time) *LoopClock { return fakeclock.New(start) }
 
 // NewLoopOn is NewLoop on clock: its time and its timers.
 func NewLoopOn(c *LoopConfig, clock *LoopClock) *Loop {

@@ -12,6 +12,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/config"
+	"github.com/sjawhar/ghost-wispr/internal/fakeclock"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
@@ -128,79 +129,6 @@ func (l *fakeWaitingLight) callsCopy() []string {
 
 // loopBase is the test clock's start.
 var loopBase = time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
-
-// fakeLoopClock is the loop's clock in a test: Now moves only on Advance,
-// which runs each timer due by then, in order, on the caller's goroutine.
-type fakeLoopClock struct {
-	mu     sync.Mutex
-	now    time.Time
-	timers []*fakeLoopTimer
-	// keeps, when set, keeps each timer stopped before it ran, its function
-	// with it, as Go's runtime may keep a stopped timer in its heap.
-	keeps   bool
-	stopped []*fakeLoopTimer
-}
-
-type fakeLoopTimer struct {
-	c    *fakeLoopClock
-	at   time.Time
-	f    func()
-	done bool
-}
-
-func newFakeLoopClock() *fakeLoopClock { return &fakeLoopClock{now: loopBase} }
-
-func (c *fakeLoopClock) Now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.now
-}
-
-func (c *fakeLoopClock) AfterFunc(d time.Duration, f func()) loopTimer {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	t := &fakeLoopTimer{c: c, at: c.now.Add(d), f: f}
-	c.timers = append(c.timers, t)
-	return t
-}
-
-func (t *fakeLoopTimer) Stop() bool {
-	t.c.mu.Lock()
-	defer t.c.mu.Unlock()
-	active := !t.done
-	t.done = true
-	if active && t.c.keeps {
-		t.c.stopped = append(t.c.stopped, t)
-	}
-	return active
-}
-
-// Advance moves the clock by d, running each timer due by then at its time.
-func (c *fakeLoopClock) Advance(d time.Duration) {
-	c.mu.Lock()
-	target := c.now.Add(d)
-	for {
-		var next *fakeLoopTimer
-		for _, t := range c.timers {
-			if !t.done && !t.at.After(target) && (next == nil || t.at.Before(next.at)) {
-				next = t
-			}
-		}
-		if next == nil {
-			break
-		}
-		next.done = true
-		if next.at.After(c.now) {
-			c.now = next.at
-		}
-		c.mu.Unlock()
-		next.f()
-		c.mu.Lock()
-	}
-	c.now = target
-	c.timers = slices.DeleteFunc(c.timers, func(t *fakeLoopTimer) bool { return t.done })
-	c.mu.Unlock()
-}
 
 // fakeTalkVoice opens fakeTalks.
 type fakeTalkVoice struct {
@@ -971,7 +899,7 @@ func (r *fakeLoopRecorder) rows(kind string) []storage.VoiceItem {
 type loopRig struct {
 	t     *testing.T
 	l     *Loop
-	clock *fakeLoopClock
+	clock *fakeclock.Clock
 	voice *fakeTalkVoice
 	tools *fakeLoopTools
 	rec   *fakeLoopRecorder
@@ -1002,7 +930,7 @@ type loopRig struct {
 func newLoopRig(t *testing.T, keeps bool, change func(*LoopConfig, *loopRig)) *loopRig {
 	t.Helper()
 	r := &loopRig{
-		t: t, clock: newFakeLoopClock(), voice: newFakeTalkVoice(keeps), tools: newFakeLoopTools(), rec: &fakeLoopRecorder{},
+		t: t, clock: fakeclock.New(loopBase), voice: newFakeTalkVoice(keeps), tools: newFakeLoopTools(), rec: &fakeLoopRecorder{},
 		tap: NewTap(), enabled: true, session: "sess-1", seq: 1, starts: map[uint64]string{1: "sess-1"},
 	}
 	r.out = audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return &pacedDevice{}, 48000, nil }})

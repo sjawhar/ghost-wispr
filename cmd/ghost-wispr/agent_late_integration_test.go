@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/fakeclock"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
@@ -54,81 +55,6 @@ func (c *lateIntegrationConversation) Close() error {
 	return nil
 }
 
-// lateLoopClock drives the loop's real quiet and pending-work callbacks.
-type lateLoopClock struct {
-	mu       sync.Mutex
-	now      time.Time
-	timers   []*lateLoopTimer
-	requests []time.Duration
-}
-
-type lateLoopTimer struct {
-	clock *lateLoopClock
-	at    time.Time
-	fire  func()
-	done  bool
-}
-
-func (c *lateLoopClock) Now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.now
-}
-
-func (c *lateLoopClock) AfterFunc(d time.Duration, f func()) interface{ Stop() bool } {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	timer := &lateLoopTimer{clock: c, at: c.now.Add(d), fire: f}
-	c.timers = append(c.timers, timer)
-	c.requests = append(c.requests, d)
-	return timer
-}
-
-func (t *lateLoopTimer) Stop() bool {
-	t.clock.mu.Lock()
-	defer t.clock.mu.Unlock()
-	active := !t.done
-	t.done = true
-	return active
-}
-
-func (c *lateLoopClock) requestsFor(d time.Duration) int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	count := 0
-	for _, got := range c.requests {
-		if got == d {
-			count++
-		}
-	}
-	return count
-}
-
-func (c *lateLoopClock) Advance(d time.Duration) {
-	c.mu.Lock()
-	target := c.now.Add(d)
-	for {
-		var next *lateLoopTimer
-		for _, timer := range c.timers {
-			if !timer.done && !timer.at.After(target) && (next == nil || timer.at.Before(next.at)) {
-				next = timer
-			}
-		}
-		if next == nil {
-			break
-		}
-		next.done = true
-		if next.at.After(c.now) {
-			c.now = next.at
-		}
-		c.mu.Unlock()
-		next.fire()
-		c.mu.Lock()
-	}
-	c.now = target
-	c.mu.Unlock()
-}
-
 func lateQuoteHasOwnExchange(body string, from, to time.Time) bool {
 	return strings.Contains(body, "Wispr check the fictional bridge") &&
 		!strings.Contains(body, "Wispr the") &&
@@ -168,7 +94,7 @@ func TestALateCallNamesItsOwnExchangesSpan(t *testing.T) {
 			out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return nil, 0, context.Canceled }})
 			defer func() { _ = out.Close() }()
 			v := &lateIntegrationVoice{keeps: keeps, opened: make(chan *lateIntegrationConversation, 2)}
-			clock := &lateLoopClock{now: time.Now()}
+			clock := fakeclock.New(time.Now())
 			started := make(chan struct{}, 2)
 			spoken := make(chan struct{}, 1)
 			loop := voice.NewLoop(&voice.LoopConfig{
@@ -213,7 +139,7 @@ func TestALateCallNamesItsOwnExchangesSpan(t *testing.T) {
 				t.Fatal("control: first exchange did not process the voice's speech")
 			}
 			waitUntil(t, "10s quiet timer rearmed after speech", func() bool {
-				return clock.requestsFor(10*time.Second) >= 2
+				return clock.Started(10*time.Second) >= 2
 			})
 			// Let the real quiet callback end the exchange: its conversation
 			// reports pending work, which holds the exchange open up to a

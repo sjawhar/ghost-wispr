@@ -69,7 +69,7 @@ type Tap struct {
 
 // NewTap returns a tap for a microphone at TapRate until SetRate says
 // otherwise, on the wall clock.
-func NewTap() *Tap { return NewTapOn(realLoopClock{}) }
+func NewTap() *Tap { return NewTapOn(WallClock{}) }
 
 // NewTapOn is NewTap on clock: it paces its frames on the clock's timers, as
 // a test's tap does on its fake clock.

@@ -20,9 +20,7 @@ import (
 func TestEndedLoopExchangesAreNotKeptByTheirStoppedTimers(t *testing.T) {
 	runParallel(t)
 	r := newLoopRig(t, false, nil)
-	r.clock.mu.Lock()
-	r.clock.keeps = true
-	r.clock.mu.Unlock()
+	r.clock.KeepStopped()
 	const exchanges = 4
 	var exs []weak.Pointer[loopExchange]
 	var talks []weak.Pointer[talk]
@@ -41,11 +39,9 @@ func TestEndedLoopExchangesAreNotKeptByTheirStoppedTimers(t *testing.T) {
 			return tk.isGone && r.l.ex == nil
 		})
 	}
-	r.clock.mu.Lock()
-	stopped := len(r.clock.stopped)
-	r.clock.mu.Unlock()
-	if stopped < exchanges {
-		t.Fatalf("control: the test clock kept %d stopped timers for %d exchanges", stopped, exchanges)
+	kept := r.clock.Kept()
+	if kept < exchanges {
+		t.Fatalf("control: the test clock kept %d stopped timers for %d exchanges", kept, exchanges)
 	}
 	r.voice.mu.Lock()
 	r.voice.talks = nil
@@ -68,6 +64,6 @@ func TestEndedLoopExchangesAreNotKeptByTheirStoppedTimers(t *testing.T) {
 	}
 	runtime.KeepAlive(r)
 	if n != 0 {
-		t.Errorf("%d of %d ended exchanges and gone talks still reachable %v after, through %d stopped timers", n, 2*exchanges, testWait, stopped)
+		t.Errorf("%d of %d ended exchanges and gone talks still reachable %v after, through %d stopped timers", n, 2*exchanges, testWait, kept)
 	}
 }

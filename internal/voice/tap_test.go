@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/fakeclock"
 )
 
 // pcmBytes is n samples of PCM16 LE, each sample its index plus base.
@@ -24,7 +25,7 @@ func pcmBytes(n int, base int16) []byte {
 // while no exchange has it open, or after CloseOut.
 func TestTapPassesNothingWithoutAnExchange(t *testing.T) {
 	runParallel(t)
-	clock := newFakeLoopClock()
+	clock := fakeclock.New(loopBase)
 	tap := NewTapOn(clock)
 	tap.SetRate(16000)
 	if _, err := tap.Write(pcmBytes(4000, 0)); err != nil {
@@ -56,7 +57,7 @@ func TestTapPassesNothingWithoutAnExchange(t *testing.T) {
 // and a frame from now (a backlog written at once).
 func TestTapPacesEachBufferIn20msFrames(t *testing.T) {
 	runParallel(t)
-	clock := newFakeLoopClock()
+	clock := fakeclock.New(loopBase)
 	tap := NewTapOn(clock)
 	frames := tap.Open(0)
 	var got []int16
@@ -157,7 +158,7 @@ func TestTapPacesAWriteAfterAGap(t *testing.T) {
 		{"control: no part of a frame held", 8000, TapFrameEvery, 12},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			clock := newFakeLoopClock()
+			clock := fakeclock.New(loopBase)
 			tap := NewTapOn(clock)
 			frames := tap.Open(0)
 			var got []int16
@@ -206,7 +207,7 @@ func TestTapPacesAWriteAfterAGap(t *testing.T) {
 // writer, or drops without counting.
 func TestTapNeverBlocksTheGate(t *testing.T) {
 	runParallel(t)
-	clock := newFakeLoopClock()
+	clock := fakeclock.New(loopBase)
 	tap := NewTapOn(clock)
 	tap.SetRate(16000)
 	tap.Open(0)        // nobody reads
@@ -236,7 +237,7 @@ func TestTapNeverBlocksTheGate(t *testing.T) {
 // mono PCM16 in 20 ms frames, from a microphone at a fallback rate too.
 func TestTapFormat(t *testing.T) {
 	runParallel(t)
-	clock := newFakeLoopClock()
+	clock := fakeclock.New(loopBase)
 	tap := NewTapOn(clock)
 	tap.SetRate(48000)
 	frames := tap.Open(0)
