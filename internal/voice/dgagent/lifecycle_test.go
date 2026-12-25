@@ -897,8 +897,16 @@ type stallConn struct {
 	mu       sync.Mutex
 	stalled  bool
 	deadline time.Time // for writes
+	held     int       // writes the stall took, so a test can prove it engaged
 	closed   chan struct{}
 	once     sync.Once
+}
+
+// heldWrites is how many writes the stall has taken so far.
+func (c *stallConn) heldWrites() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.held
 }
 
 func (c *stallConn) stall() {
@@ -926,6 +934,9 @@ func (c *stallConn) setWriteDeadline(t time.Time) {
 func (c *stallConn) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	stalled, deadline := c.stalled, c.deadline
+	if stalled {
+		c.held++
+	}
 	c.mu.Unlock()
 	if !stalled {
 		return c.Conn.Write(p)
@@ -963,12 +974,12 @@ func TestAStalledWriteWaitsForItsDeadline(t *testing.T) {
 		raw := &stallConn{Conn: clientEnd, closed: make(chan struct{})}
 		defer func() { _ = raw.Close() }()
 		raw.stall()
-		held := func(which string, b byte) {
+		held := func(which string, b byte, budget time.Duration) {
 			t.Helper()
-			_ = raw.SetWriteDeadline(time.Now().Add(writeTimeout))
+			_ = raw.SetWriteDeadline(time.Now().Add(budget))
 			done := make(chan error, 1)
 			go func() { _, err := raw.Write([]byte{b}); done <- err }()
-			time.Sleep(writeTimeout - time.Millisecond)
+			time.Sleep(budget - time.Millisecond)
 			synctest.Wait()
 			select {
 			case err := <-done:
@@ -986,27 +997,30 @@ func TestAStalledWriteWaitsForItsDeadline(t *testing.T) {
 				t.Fatalf("the %s stalled write had not returned at its deadline", which)
 			}
 		}
-		held("first", 'x')
-		// Close writes its close frame before TLS's close_notify, so a stall
-		// that held only the first write would leave the alert free to go.
-		held("second", 'y')
+		// The two deadlines this guards are the session's own: writeTimeout
+		// for a message, and the 20 ms of the close frame that Close writes
+		// before TLS's close_notify (session.go:393-394). A stall that held
+		// only the first write would leave that alert free to go.
+		held("first", 'x', writeTimeout)
+		held("second", 'y', 20*time.Millisecond)
 	})
 }
 
-// TestCloseIsQuickOnAStalledTLSConnection fails if Close, on a wss
+// TestCloseCutsAStalledTLSConnectionOnABubbleClock fails if Close, on a wss
 // connection whose network takes no more data, waits for TLS's close_notify
 // rather than closing the transport under it (session.abort unwraps the
-// tls.Conn). It runs in a testing/synctest bubble over an in-memory
-// connection (memConnPair), so the 500 ms are the bubble's: a Close that
-// waits on a stalled write either fails by name at what the wait's deadline
-// costs, or, with no deadline, fails as `panic: test timed out`, and a host
-// that runs the test late fails it never. The TLS handshake and the
-// WebSocket upgrade both finish before the writes stall, as on the network
-// this stands for; the stall's own wait is a channel of the bubble's.
-// stallConn wraps that connection, as it wrapped a TCP
-// connection before, so abort's *net.TCPConn case and its SetLinger(0) are
-// not exercised here, and were not before.
-func TestCloseIsQuickOnAStalledTLSConnection(t *testing.T) {
+// tls.Conn). It adds to TestCloseIsQuickOnAStalledTLSConnection below, which
+// keeps that bound in real seconds over a real socket; this one runs in a
+// testing/synctest bubble over an in-memory connection (memConnPair), so its
+// 500 ms are the bubble's: a Close that waits on a stalled write either fails
+// by name at what the wait's deadline costs, or, with no deadline, fails as
+// `panic: test timed out`, and a host that runs the test late fails it never.
+// The TLS handshake and the WebSocket upgrade both finish before the writes
+// stall, as on the network this stands for; the stall's own wait is a channel
+// of the bubble's. stallConn wraps that connection, as it wraps a TCP
+// connection in the real-socket test, so abort's *net.TCPConn case and its
+// SetLinger(0) are not exercised here.
+func TestCloseCutsAStalledTLSConnectionOnABubbleClock(t *testing.T) {
 	serverTLS, roots := selfSigned(t, "deepgram.test")
 	synctest.Test(t, func(t *testing.T) {
 		clientEnd, serverEnd := memConnPair()
@@ -1044,10 +1058,72 @@ func TestCloseIsQuickOnAStalledTLSConnection(t *testing.T) {
 		if took := time.Since(began); took > 500*time.Millisecond {
 			t.Fatalf("Close took %v on a stalled TLS connection, want at most 500 ms", took)
 		}
+		// Correct code holds exactly one write here, the 20 ms close frame:
+		// abort closes the transport under the TLS connection, so the
+		// close_notify alert is never written at all. A second held write is
+		// the fault itself, which is why the control takes 5.02 s.
+		// TestAStalledWriteWaitsForItsDeadline proves the stall holds a write
+		// durably, so this count means writes held, not writes waved through.
+		if n := raw.heldWrites(); n != 1 {
+			t.Fatalf("the stall held %d writes, want exactly 1, the close frame; a second is Close writing close_notify over a transport that takes no data", n)
+		}
 		if err := <-served; err != nil {
 			t.Errorf("the test's Deepgram: %v", err)
 		}
 	})
+}
+
+// TestCloseIsQuickOnAStalledTLSConnection fails if Close, on a wss
+// connection whose network takes no more data, waits for TLS's close_notify,
+// up to 5 s, rather than resetting the connection.
+func TestCloseIsQuickOnAStalledTLSConnection(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = ws.Close() }()
+		for {
+			if _, _, err := ws.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+	var raw *stallConn
+	dialer := websocket.Dialer{
+		TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
+		NetDialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			raw = &stallConn{Conn: conn, closed: make(chan struct{})}
+			return raw, nil
+		},
+	}
+	conn, resp, err := dialer.DialContext(context.Background(), "wss"+strings.TrimPrefix(srv.URL, "https"), nil)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	if err != nil {
+		t.Fatalf("dial the TLS server: %v", err)
+	}
+	agent, err := New(&Config{APIKey: testKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := start(context.Background(), &agent.cfg, conn, &voice.Start{SessionID: "sess-1", Out: newSpeaker(t).out, Audio: make(chan audio.Frame)}, 0)
+	t.Cleanup(func() { _ = sess.Close() })
+	raw.stall()
+	began := time.Now()
+	_ = sess.Close()
+	if took := time.Since(began); took > 500*time.Millisecond {
+		t.Fatalf("Close took %v on a stalled TLS connection, want at most 500 ms", took)
+	}
 }
 
 // serveTLSWebSocket is Deepgram's side of one wss session over conn: it
