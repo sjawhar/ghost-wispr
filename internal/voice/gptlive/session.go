@@ -267,14 +267,14 @@ func (v *Voice) Open(ctx context.Context, start *voice.Start) (voice.Conversatio
 		s.finish(err)
 		return nil, fmt.Errorf("gptlive: start: %w", err)
 	case <-starting.Done():
+		if err := ctx.Err(); err != nil {
+			s.finish(err)
+			return nil, err
+		}
+		noStart := fmt.Errorf("gptlive: no session.started: %w", context.Cause(starting))
+		s.finish(noStart)
+		return nil, noStart
 	}
-	if err := ctx.Err(); err != nil {
-		s.finish(err)
-		return nil, err
-	}
-	noStart := fmt.Errorf("gptlive: no session.started: %w", context.Cause(starting))
-	s.finish(noStart)
-	return nil, noStart
 }
 
 func delegationTools(functions []tools.Function) []tool {

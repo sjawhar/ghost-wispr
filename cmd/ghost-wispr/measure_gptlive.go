@@ -479,7 +479,8 @@ func runTimeline(ctx context.Context, o *timelineOptions, b timelineBackends, st
 		_, _ = fmt.Fprintf(stdout, "UNKNOWN: "+format+"\n", args...)
 		return 1
 	}
-	if err := checkSafeUnitWith(ctx, cmp.Or(o.statusClient, http.DefaultClient), o.statusURL); err != nil {
+	statusClient := cmp.Or(o.statusClient, http.DefaultClient)
+	if err := checkSafeUnitWith(ctx, statusClient, o.statusURL); err != nil {
 		return unknown("%v", err)
 	}
 	questions, interrupt, err := readTimelineQuestions(o.questions)
@@ -527,7 +528,7 @@ func runTimeline(ctx context.Context, o *timelineOptions, b timelineBackends, st
 	// The guard reads the status from here to the report. -product's requests for the
 	// questions' words, the open, the session and Deepgram's requests run under its context,
 	// which a refusal cancels.
-	guard := startTimelineGuard(ctx, cmp.Or(o.statusClient, http.DefaultClient), o.statusURL, o.statusEvery)
+	guard := startTimelineGuard(ctx, statusClient, o.statusURL, o.statusEvery)
 	defer func() { _ = guard.stop() }()
 	var stopped timelineStop
 	if o.product != nil {

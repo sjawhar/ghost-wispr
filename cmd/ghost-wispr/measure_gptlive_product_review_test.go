@@ -101,7 +101,7 @@ type productRig struct {
 	asked    atomic.Int32
 }
 
-func (r *productRig) run(t *testing.T, questions []string, interrupt bool, status string, statusClient *http.Client, every time.Duration, before func(w http.ResponseWriter, body []byte) bool) (code int, out string) {
+func (r *productRig) run(t *testing.T, questions []string, interrupt bool, active *atomic.Bool, every time.Duration, before func(w http.ResponseWriter, body []byte) bool) (code int, out string) {
 	t.Helper()
 	dir := writeQuestions(t, questions, 400)
 	if interrupt {
@@ -119,7 +119,8 @@ func (r *productRig) run(t *testing.T, questions []string, interrupt bool, statu
 	}))
 	t.Cleanup(srv.Close)
 	o := liveOptions(t, dir)
-	o.statusURL, o.statusClient, o.statusEvery = status, statusClient, every
+	o.statusURL, o.statusClient = statusServer(t, active)
+	o.statusEvery = every
 	o.product = &timelineProduct{functions: func() []tools.Function { return nil }}
 	b := timelineBackends{
 		voice: func(func(gptlive.TraceEvent)) (voice.Voice, error) {
@@ -157,16 +158,14 @@ func TestAnAbsentInterruptIsNotTranscribed(t *testing.T) {
 	}
 	t.Run("no barge question, no interrupt.wav", func(t *testing.T) {
 		var r productRig
-		url, client := statusServer(t, new(atomic.Bool))
-		_, out := r.run(t, []string{"1-list.wav"}, false, url, client, 100*time.Millisecond, refuseEmpty)
+		_, out := r.run(t, []string{"1-list.wav"}, false, new(atomic.Bool), 100*time.Millisecond, refuseEmpty)
 		if empty.Load() != 0 || r.asked.Load() != 1 || r.sessions.Load() != 1 {
 			t.Fatalf("%d empty clips sent, %d asked, %d sessions asked for; want none, the question's alone, and a session:\n%s", empty.Load(), r.asked.Load(), r.sessions.Load(), out)
 		}
 	})
 	t.Run("control: a barge question plays interrupt.wav", func(t *testing.T) {
 		var r productRig
-		url, client := statusServer(t, new(atomic.Bool))
-		_, out := r.run(t, []string{"1-barge.wav"}, true, url, client, 100*time.Millisecond, refuseEmpty)
+		_, out := r.run(t, []string{"1-barge.wav"}, true, new(atomic.Bool), 100*time.Millisecond, refuseEmpty)
 		if r.asked.Load() != 2 || r.sessions.Load() != 1 {
 			t.Fatalf("%d asked, %d sessions asked for; want the question's and interrupt.wav's, and a session:\n%s", r.asked.Load(), r.sessions.Load(), out)
 		}
@@ -186,8 +185,7 @@ func TestTheQuestionsWordsWaitOnTheRecordersStatus(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			active := new(atomic.Bool)
 			var r productRig
-			url, client := statusServer(t, active)
-			code, out := r.run(t, []string{"1-list.wav", "2-list.wav"}, false, url, client, 5*time.Second, func(http.ResponseWriter, []byte) bool {
+			code, out := r.run(t, []string{"1-list.wav", "2-list.wav"}, false, active, 5*time.Second, func(http.ResponseWriter, []byte) bool {
 				active.Store(starts)
 				return false
 			})

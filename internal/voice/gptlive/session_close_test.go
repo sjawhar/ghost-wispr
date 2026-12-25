@@ -11,7 +11,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/fakeclock"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive/gptlivetest"
@@ -36,11 +35,10 @@ func TestCloseSharesOneBudgetAcrossWriteAcknowledgementAndTeardown(t *testing.T)
 	for _, delay := range []time.Duration{90 * time.Millisecond, 150 * time.Millisecond} {
 		t.Run(delay.String(), func(t *testing.T) {
 			server := gptlivetest.NewServer(t)
-			v, err := New(&Config{URL: server.URL(), BackendModel: "backend", OpenBound: gptlivetest.NoOpenBound, Token: func(context.Context) (string, error) { return "access-token", nil }})
+			v, err := New(&Config{URL: server.URL(), BackendModel: "backend", OpenBound: gptlivetest.NoOpenBound, Dial: dialClockSocket, Token: func(context.Context) (string, error) { return "access-token", nil }})
 			if err != nil {
 				t.Fatal(err)
 			}
-			v.dialer.NetDialContext = dialClockSocket
 			output := discardOutput(t)
 			opened := make(chan voice.Conversation, 1)
 			go func() {
@@ -317,10 +315,7 @@ func TestTwoClosesAtOnceBothReturnWithinTheBudget(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		output := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
-			return lifecycleDiscardStream{}, SampleRate, nil
-		}})
-		t.Cleanup(func() { _ = output.Close() })
+		output := discardOutput(t)
 		opened := make(chan voice.Conversation, 1)
 		go func() {
 			c, err := v.Open(context.Background(), &voice.Start{Out: output})

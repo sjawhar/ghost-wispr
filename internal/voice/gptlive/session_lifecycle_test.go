@@ -19,12 +19,9 @@ import (
 func openLifecycleSession(t *testing.T, output *audio.Output, dial func(context.Context, string, string) (net.Conn, error)) (*session, *gptlivetest.Conn) {
 	t.Helper()
 	server := gptlivetest.NewServer(t)
-	v, err := New(&Config{URL: server.URL(), BackendModel: "backend", OpenBound: gptlivetest.NoOpenBound, Token: func(context.Context) (string, error) { return "access-token", nil }})
+	v, err := New(&Config{URL: server.URL(), BackendModel: "backend", OpenBound: gptlivetest.NoOpenBound, Dial: dial, Token: func(context.Context) (string, error) { return "access-token", nil }})
 	if err != nil {
 		t.Fatal(err)
-	}
-	if dial != nil {
-		v.dialer.NetDialContext = dial
 	}
 	opened := make(chan voice.Conversation, 1)
 	go func() {
