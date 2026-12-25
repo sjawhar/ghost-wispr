@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/fakeclock"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
@@ -249,7 +250,7 @@ func (c closesAtTheEnd) Mute(muted bool) error {
 // fake Voice Agent server, in recorder session sess-1, on the loop's clock.
 type dgRig struct {
 	t         *testing.T
-	clock     *voice.LoopClock
+	clock     *fakeclock.Clock
 	server    *dgagenttest.Server
 	out       *audio.Output
 	tap       *voice.Tap
@@ -280,7 +281,7 @@ type dgRig struct {
 func newDGRig(t *testing.T, change func(*dgRig)) *dgRig {
 	t.Helper()
 	r := &dgRig{
-		t: t, clock: voice.NewLoopClock(time.Now()), server: dgagenttest.NewServer(t), tap: voice.NewTap(),
+		t: t, clock: fakeclock.New(t, time.Now()), server: dgagenttest.NewServer(t), tap: voice.NewTap(),
 		tools: newHeldTools(), opened: make(chan *observed, 4),
 	}
 	r.functions = r.tools

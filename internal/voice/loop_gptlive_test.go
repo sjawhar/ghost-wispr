@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/fakeclock"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive"
@@ -414,7 +415,7 @@ func (f *liveTools) ctxOf(id string) context.Context {
 // Live server, in recorder session sess-1, on the loop's test clock.
 type liveRig struct {
 	t            *testing.T
-	clock        *voice.LoopClock
+	clock        *fakeclock.Clock
 	server       *gptlivetest.Server
 	out          *audio.Output
 	tap          *voice.Tap
@@ -452,7 +453,7 @@ type liveRig struct {
 func newLiveRig(t *testing.T, change func(*liveRig)) *liveRig {
 	t.Helper()
 	r := &liveRig{
-		t: t, clock: voice.NewLoopClock(time.Now()), server: gptlivetest.NewServer(t), tap: voice.NewTap(),
+		t: t, clock: fakeclock.New(t, time.Now()), server: gptlivetest.NewServer(t), tap: voice.NewTap(),
 		tools:  &liveTools{ctxs: map[string]context.Context{}, ran: make(chan tools.Call, 8)},
 		opened: make(chan *observed, 4), session: "sess-1", seq: 1, starts: map[uint64]string{1: "sess-1"},
 	}
@@ -460,7 +461,7 @@ func newLiveRig(t *testing.T, change func(*liveRig)) *liveRig {
 	if change != nil {
 		change(r)
 	}
-	v, err := gptlive.New(&gptlive.Config{URL: r.server.URL(), BackendModel: "gpt-backend-example", Token: r.token})
+	v, err := gptlive.New(&gptlive.Config{URL: r.server.URL(), BackendModel: "gpt-backend-example", OpenBound: gptlivetest.NoOpenBound, Token: r.token})
 	if err != nil {
 		t.Fatal(err)
 	}

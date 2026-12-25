@@ -266,21 +266,19 @@ type timelineOptions struct {
 	keep      bool
 	score     string
 	statusURL string
+	// statusClient reads statusURL; nil is http.DefaultClient. A test gives one on an
+	// in-memory network (memnet).
+	statusClient *http.Client
 
 	quietAfter, backAfter, interruptAfter, answerTimeout, searchWait, streamStall, statusEvery time.Duration
 
 	// window is the window rule the words are scored with; nil is D18's (timelineD18Window). A
 	// test gives the rule D18 replaced to show the verdict can fail on it.
 	window timelineWindowFunc
-	// playRate is how many question samples the feeder plays a second of its clock; 0 is
-	// timelineQuestionRate, real time. A test plays faster, with GPT-Live's test stream sped up
-	// as much: quietAfter, backAfter and interruptAfter count the primary stream's samples, not
-	// the wall clock.
+	// playRate is how many question samples the feeder plays a second; 0 is timelineQuestionRate,
+	// real time. A test plays faster, with GPT-Live's test stream sped up as much: quietAfter,
+	// backAfter and interruptAfter count the primary stream's samples, not the clock.
 	playRate int
-	// clock is the clock the feeder plays on and -burst's wake waits on; nil is the wall clock
-	// (wallClock). A test gives a virtual one, to count what a session is given at each instant
-	// whatever the machine's load.
-	clock timelineClock
 	// controlAPastMS is how far past a window's bound control (a) moves a word's audio; nil is
 	// timelineShiftPast. A test gives 0 to break control (a) on purpose: its moves then stay on
 	// the bounds, which the check does not count as outside, and the verdict must not PASS.
@@ -292,43 +290,6 @@ type timelineOptions struct {
 	product     *timelineProduct
 	burst       bool
 	inputBuffer time.Duration
-}
-
-// timelineClock is the clock the feeder plays the room's audio on, -burst's wake waits on, and
-// the tap paces its frames on (feed, openExchange, voice.NewTapOn: a timelineClock is a
-// voice.LoopTime): the wall clock, or a test's virtual one.
-type timelineClock interface {
-	Now() time.Time
-	NewTimer(d time.Duration) timelineTimer
-	After(d time.Duration) <-chan time.Time
-	AfterFunc(d time.Duration, f func()) interface{ Stop() bool }
-}
-
-// timelineTimer is a timelineClock's timer, as a time.Timer is the wall clock's.
-type timelineTimer interface {
-	Chan() <-chan time.Time
-	Reset(d time.Duration) bool
-	Stop() bool
-}
-
-// The timeline's wall clock is the replay's (wallClock, voice_replay_play.go), with its timers.
-func (wallClock) NewTimer(d time.Duration) timelineTimer { return wallTimer{time.NewTimer(d)} }
-func (wallClock) After(d time.Duration) <-chan time.Time { return time.After(d) }
-func (wallClock) AfterFunc(d time.Duration, f func()) interface{ Stop() bool } {
-	return time.AfterFunc(d, f)
-}
-
-// wallTimer is a time.Timer as a timelineTimer.
-type wallTimer struct{ *time.Timer }
-
-func (t wallTimer) Chan() <-chan time.Time { return t.C }
-
-// clockOf is o's clock: the wall clock unless a test gave another.
-func (o *timelineOptions) clockOf() timelineClock {
-	if o.clock == nil {
-		return wallClock{}
-	}
-	return o.clock
 }
 
 // timelineBackends are what a run talks to: GPT-Live as voice B, with its Trace; Deepgram at the
@@ -518,7 +479,8 @@ func runTimeline(ctx context.Context, o *timelineOptions, b timelineBackends, st
 		_, _ = fmt.Fprintf(stdout, "UNKNOWN: "+format+"\n", args...)
 		return 1
 	}
-	if err := checkSafeUnit(ctx, o.statusURL); err != nil {
+	statusClient := cmp.Or(o.statusClient, http.DefaultClient)
+	if err := checkSafeUnitWith(ctx, statusClient, o.statusURL); err != nil {
 		return unknown("%v", err)
 	}
 	questions, interrupt, err := readTimelineQuestions(o.questions)
@@ -566,7 +528,7 @@ func runTimeline(ctx context.Context, o *timelineOptions, b timelineBackends, st
 	// The guard reads the status from here to the report. -product's requests for the
 	// questions' words, the open, the session and Deepgram's requests run under its context,
 	// which a refusal cancels.
-	guard := startTimelineGuard(ctx, o.statusURL, o.statusEvery)
+	guard := startTimelineGuard(ctx, statusClient, o.statusURL, o.statusEvery)
 	defer func() { _ = guard.stop() }()
 	var stopped timelineStop
 	if o.product != nil {
@@ -724,12 +686,15 @@ func printTimeline(report *timelineReport, stdout io.Writer, kept func()) int {
 // that refuses is kept and cancels ctx, under which the run opens its session, plays it and asks
 // Deepgram: the refusal stops each of them, and decides the run however else it ends.
 type timelineGuard struct {
+	client *http.Client
 	url    string
 	parent context.Context
 	ctx    context.Context
 	cancel context.CancelFunc
-	// reading is held through each read, so that settle waits for a read in flight.
-	reading  sync.Mutex
+	// reading holds one token through each read, so that settle waits for a read in flight. It is
+	// a channel, not a mutex: the live tests run the guard in a testing/synctest bubble, whose clock
+	// stands still while a goroutine waits on a mutex, and the read in flight can wait on that clock.
+	reading  chan struct{}
 	mu       sync.Mutex
 	err      error
 	quit     chan struct{}
@@ -737,9 +702,9 @@ type timelineGuard struct {
 	done     chan struct{}
 }
 
-func startTimelineGuard(parent context.Context, url string, every time.Duration) *timelineGuard {
+func startTimelineGuard(parent context.Context, client *http.Client, url string, every time.Duration) *timelineGuard {
 	ctx, cancel := context.WithCancel(parent)
-	g := &timelineGuard{url: url, parent: parent, ctx: ctx, cancel: cancel, quit: make(chan struct{}), done: make(chan struct{})}
+	g := &timelineGuard{client: client, url: url, parent: parent, ctx: ctx, cancel: cancel, reading: make(chan struct{}, 1), quit: make(chan struct{}), done: make(chan struct{})}
 	go g.watch(every)
 	return g
 }
@@ -763,12 +728,12 @@ func (g *timelineGuard) watch(every time.Duration) {
 // read reads the status once, unless a read refused before, and returns the first refusal. A
 // read the run's interrupt cut short is no refusal.
 func (g *timelineGuard) read() error {
-	g.reading.Lock()
-	defer g.reading.Unlock()
+	g.reading <- struct{}{}
+	defer func() { <-g.reading }()
 	if err := g.failure(); err != nil {
 		return err
 	}
-	err := checkSafeUnit(g.parent, g.url)
+	err := checkSafeUnitWith(g.parent, g.client, g.url)
 	if err == nil || g.parent.Err() != nil {
 		return nil
 	}
@@ -859,7 +824,7 @@ func playTimelineSession(ctx context.Context, o *timelineOptions, b timelineBack
 	// waits for no clip: the burst way's open, after its question began (openExchange).
 	p := &timelinePlay{o: o, run: run, rec: rec, stderr: stderr, room: run.room, in: in, clips: make(chan []int16), clipDone: make(chan struct{}, 1), stop: make(chan struct{}), answered: answered, next: from, exchangeNo: -1}
 	if o.inputBuffer > 0 {
-		p.tap = voice.NewTapOn(o.clockOf())
+		p.tap = voice.NewTap()
 		p.tap.SetRate(timelineQuestionRate)
 		p.tapSamples = int(o.inputBuffer * timelineQuestionRate / time.Second)
 	}
@@ -1186,28 +1151,28 @@ func (p *timelinePlay) answer(i int, start, end, quiet int64, cut []int16, web b
 // play has the feeder play pcm, and returns once it has, or false at a stop.
 func (p *timelinePlay) play(pcm []int16) bool { return p.startClip(pcm) && p.waitClip() }
 
-// feeder returns the feed: it sends the session the room's audio on the clock (clockOf: the wall
-// clock, at playRate's pace in a test): first, from its first step, when not nil, else a clip's
-// audio while one plays, else silence. Each step it takes the room's way now: while tapped
+// feeder returns the feed: it sends the session the room's audio in real time (at playRate's pace
+// in a test): first, from its first step, when not nil, else a clip's audio while one plays, else
+// silence. Each step it takes the room's way now: while tapped
 // (-burst, and -input-buffer's buffered exchanges) it writes the tap tapSamples once that much has
 // played, as the unit's microphone writes its buffers, a clip's last buffer filled out with
 // silence, and the tap delivers each as one frame; else it sends 20 ms into in every 20 ms, with
 // -product while feeding only. A clip begins with the step after the one under way when it is
-// given (startClip). The feed's steps count from the instant feeder is called, and its timer is
-// armed then, so a goroutine that runs the feed late still plays from that instant.
+// given (startClip): the feed takes a clip only once a step's time is over, and its first step is
+// under way from the instant feeder is called. The feed's steps count from that instant, and its
+// timer is armed then, so a goroutine that runs the feed late still plays from that instant.
 func (p *timelinePlay) feeder(first []int16) func() {
 	rate := time.Duration(cmp.Or(p.o.playRate, timelineQuestionRate))
-	clock := p.o.clockOf()
 	silence := make([]int16, timelineFeedFrame)
 	buf := make([]byte, 2*p.tapSamples)
 	clip, playing := first, first != nil
-	timer := clock.NewTimer(0)
-	next := clock.Now()
+	timer := time.NewTimer(0)
+	next := time.Now()
 	wait := func(samples int) bool {
 		next = next.Add(time.Second * time.Duration(samples) / rate)
-		timer.Reset(next.Sub(clock.Now()))
+		timer.Reset(time.Until(next))
 		select {
-		case <-timer.Chan():
+		case <-timer.C:
 			return true
 		case <-p.stop:
 			return false
@@ -1226,16 +1191,20 @@ func (p *timelinePlay) feeder(first []int16) func() {
 			return false
 		}
 	}
+	// take takes the clip given since the step before, when none plays.
+	take := func() {
+		if playing {
+			return
+		}
+		select {
+		case clip = <-p.clips:
+			playing = true
+		default:
+		}
+	}
 	return func() {
 		defer timer.Stop()
-		for {
-			if !playing {
-				select {
-				case clip = <-p.clips:
-					playing = true
-				default:
-				}
-			}
+		for ; ; take() {
 			if p.tapped.Load() {
 				n := 0
 				if playing {

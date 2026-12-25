@@ -2,10 +2,12 @@
 package gptlivetest
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,6 +16,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/sjawhar/ghost-wispr/internal/memnet"
 )
 
 const (
@@ -33,6 +37,13 @@ const (
 	defaultWait         = 60 * time.Second
 	liveSessionEndpoint = "/v1/live/sessions"
 )
+
+// NoOpenBound is gptlive.Config.OpenBound for a test: no bound on Open's
+// waits, as a loaded host can carry the handshake past gptlive's 15 s or
+// session.started past its 10 s; the test's own waits bound them instead.
+func NoOpenBound(ctx context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithCancel(ctx)
+}
 
 // Tool is one Responses tool in the session declaration.
 type Tool struct {
@@ -104,6 +115,7 @@ type ClientEvent struct {
 type Server struct {
 	t        testing.TB
 	http     *httptest.Server
+	dial     func(ctx context.Context, network, address string) (net.Conn, error)
 	conns    chan *Conn
 	upgrader websocket.Upgrader
 }
@@ -115,6 +127,26 @@ func NewServer(t testing.TB) *Server {
 	s.http = httptest.NewServer(http.HandlerFunc(s.serveHTTP))
 	t.Cleanup(s.http.Close)
 	return s
+}
+
+// NewMemServer is NewServer on an in-memory network (memnet): a client
+// reaches it only through Dial, and inside a testing/synctest bubble its
+// connections block durably, as a socket's do not. Call it inside the bubble.
+func NewMemServer(t testing.TB) *Server {
+	t.Helper()
+	listener := memnet.Listen()
+	s := &Server{t: t, conns: make(chan *Conn, 4), dial: listener.Dial}
+	s.http = httptest.NewUnstartedServer(http.HandlerFunc(s.serveHTTP))
+	s.http.Listener = listener
+	s.http.Start()
+	t.Cleanup(s.http.Close)
+	return s
+}
+
+// Dial is the dial hook a client of a NewMemServer server takes
+// (gptlive.Config.Dial); nil for NewServer's, which the network reaches.
+func (s *Server) Dial() func(ctx context.Context, network, address string) (net.Conn, error) {
+	return s.dial
 }
 
 // URL is the WebSocket endpoint for a GPT-Live session.
@@ -214,8 +246,10 @@ type Conn struct {
 
 	streamMu  sync.Mutex
 	streaming bool
-	queued    []int16 // audio the stream sends next, then zeros (Stream)
-	unsent    int     // samples queued and not yet written to the socket
+	flowing   bool          // the stream's goroutine runs: it ends at StopStream or the connection's end
+	queued    []int16       // audio the stream sends next, then zeros (Stream)
+	unsent    int           // samples queued and not yet written to the socket
+	sent      chan struct{} // closed, and replaced, at each delta the stream writes, and when it ends
 	stop      chan struct{}
 	stopped   chan struct{}
 }
@@ -425,13 +459,19 @@ func (c *Conn) StreamEvery(t testing.TB, every time.Duration) {
 		c.streamMu.Unlock()
 		t.Fatal("the GPT-Live test stream is already running")
 	}
-	c.streaming = true
+	c.streaming, c.flowing, c.sent = true, true, make(chan struct{})
 	c.stop, c.stopped = make(chan struct{}), make(chan struct{})
 	stop, stopped := c.stop, c.stopped
 	c.streamMu.Unlock()
 	t.Cleanup(c.StopStream)
 	go func() {
 		defer close(stopped)
+		defer func() {
+			c.streamMu.Lock()
+			c.flowing = false
+			c.wakeLocked()
+			c.streamMu.Unlock()
+		}()
 		ticker := time.NewTicker(every)
 		defer ticker.Stop()
 		for {
@@ -449,6 +489,7 @@ func (c *Conn) StreamEvery(t testing.TB, every time.Duration) {
 			}
 			c.streamMu.Lock()
 			c.unsent -= queued
+			c.wakeLocked()
 			c.streamMu.Unlock()
 			select {
 			case <-ticker.C:
@@ -478,28 +519,66 @@ func (c *Conn) WaitSent(t testing.TB) {
 
 // WaitSentBefore is WaitSent, but returns false, with no failure, when stop
 // closes first: a client that ended its session takes no more of the stream.
+// Each delta the stream writes wakes it, so it returns at the delta that
+// sends the last sample queued, not later.
 func (c *Conn) WaitSentBefore(t testing.TB, stop <-chan struct{}) bool {
 	t.Helper()
 	c.streamMu.Lock()
-	deadline := time.Now().Add(defaultWait + time.Duration(c.unsent/streamDeltaSamples+1)*StreamDelta)
+	deadline := time.NewTimer(defaultWait + time.Duration(c.unsent/streamDeltaSamples+1)*StreamDelta)
 	c.streamMu.Unlock()
+	defer deadline.Stop()
 	for {
+		c.streamMu.Lock()
+		unsent, flowing, sent := c.unsent, c.flowing, c.sent
+		c.streamMu.Unlock()
 		select {
 		case <-stop:
 			return false
 		default:
 		}
-		c.streamMu.Lock()
-		unsent, streaming := c.unsent, c.streaming
-		c.streamMu.Unlock()
 		if unsent <= 0 {
 			return true
 		}
-		if !streaming || time.Now().After(deadline) {
+		if !flowing {
+			t.Fatalf("the GPT-Live test stream ended with %d queued samples unsent", unsent)
+		}
+		select {
+		case <-stop:
+			return false
+		case <-sent:
+		case <-deadline.C:
 			t.Fatalf("the GPT-Live test stream did not send %d queued samples", unsent)
 		}
-		time.Sleep(time.Millisecond)
 	}
+}
+
+// WaitPrimaryBefore waits until the connection has sent at samples of output
+// audio, each delta the stream writes waking it, and returns false when stop
+// closes or the stream ends first.
+func (c *Conn) WaitPrimaryBefore(at int64, stop <-chan struct{}) bool {
+	for {
+		c.streamMu.Lock()
+		flowing, sent := c.flowing, c.sent
+		c.streamMu.Unlock()
+		if c.PrimarySamples() >= at {
+			return true
+		}
+		if !flowing {
+			return false
+		}
+		select {
+		case <-stop:
+			return false
+		case <-sent:
+		}
+	}
+}
+
+// wakeLocked wakes every wait on the stream (WaitSentBefore,
+// WaitPrimaryBefore). The caller holds streamMu.
+func (c *Conn) wakeLocked() {
+	close(c.sent)
+	c.sent = make(chan struct{})
 }
 
 // StopStream stops the stream mode and waits until it sends no more.

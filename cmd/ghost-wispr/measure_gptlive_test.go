@@ -23,10 +23,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/config"
+	"github.com/sjawhar/ghost-wispr/internal/memnet"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive/gptlivetest"
@@ -207,7 +209,6 @@ func synthAnswers() *synthRun {
 // same words as one it answered before with the times it gave then.
 type fakeListen struct {
 	t            *testing.T
-	server       *httptest.Server
 	ignoreInsert bool
 	noWords      bool
 	refuse       int
@@ -221,10 +222,14 @@ type fakeListen struct {
 	insertPad map[string]float64
 	// clip, when set, answers stored-region runs' audio that is no stored region, a re-listen's
 	// clip (relistenOutside): with its words, or, with status, refused so.
-	clip     *fakeClip
-	mu       sync.Mutex
-	asked    []*http.Request
-	answered map[string]json.RawMessage
+	clip *fakeClip
+	// server is on an in-memory network (memnet), which httpClient reaches, so a test in a
+	// testing/synctest bubble can use it; onSocket serves the fake on a socket too.
+	server     *httptest.Server
+	httpClient *http.Client
+	mu         sync.Mutex
+	asked      []*http.Request
+	answered   map[string]json.RawMessage
 }
 
 // fakeClip is the fake Deepgram's answer to a re-listen's clip, and how many clips it was asked.
@@ -242,15 +247,38 @@ type storedRegion struct {
 
 func newFakeListen(t *testing.T) *fakeListen {
 	f := &fakeListen{t: t, answered: map[string]json.RawMessage{}}
-	f.server = httptest.NewServer(http.HandlerFunc(f.serve))
-	t.Cleanup(f.server.Close)
+	f.server, f.httpClient = memHTTPServer(t, http.HandlerFunc(f.serve))
 	return f
+}
+
+// onSocket serves f on a socket of its own, for a client the test does not build (a provider's),
+// and returns its URL.
+func (f *fakeListen) onSocket(t *testing.T) string {
+	srv := httptest.NewServer(http.HandlerFunc(f.serve))
+	t.Cleanup(srv.Close)
+	return srv.URL
 }
 
 // client is the instrument's Deepgram client at f, with no credential: the
 // tests that check the credential build it from a provider (timelineDeepgramFor).
 func (f *fakeListen) client() *timelineDeepgram {
-	return &timelineDeepgram{url: f.server.URL + "/v1/listen?" + timelineDeepgramQuery, client: f.server.Client()}
+	return &timelineDeepgram{url: f.server.URL + "/v1/listen?" + timelineDeepgramQuery, client: f.httpClient}
+}
+
+// memHTTPServer starts handler on an in-memory network (memnet), and returns the server and a
+// client that reaches it. A test in a testing/synctest bubble makes both inside it, as every
+// connection it waits on must be in memory: a goroutine blocked on a socket is not durably
+// blocked, and the bubble's clock would stand still.
+func memHTTPServer(t *testing.T, handler http.Handler) (*httptest.Server, *http.Client) {
+	t.Helper()
+	listener := memnet.Listen()
+	srv := httptest.NewUnstartedServer(handler)
+	srv.Listener = listener
+	srv.Start()
+	transport := &http.Transport{DialContext: listener.Dial}
+	t.Cleanup(srv.Close)
+	t.Cleanup(transport.CloseIdleConnections)
+	return srv, &http.Client{Transport: transport}
 }
 
 func (f *fakeListen) requests() int {
@@ -1244,7 +1272,7 @@ func TestDeepgramIsAskedWithTheRecordersProviderAndKey(t *testing.T) {
 	}
 	deepgram := newFakeListen(t)
 	dir := recordSynth(t, synthAnswers()).dir
-	dg, err := timelineDeepgramFor(deepgramProvider(deepgram.server.URL, "dg-secret-1"))
+	dg, err := timelineDeepgramFor(deepgramProvider(deepgram.onSocket(t), "dg-secret-1"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1273,7 +1301,8 @@ func TestDeepgramIsAskedWithTheRecordersProviderAndKey(t *testing.T) {
 	refused := newFakeListen(t)
 	refused.refuse = http.StatusUnauthorized
 	again := recordSynth(t, synthAnswers()).dir
-	dg, err = timelineDeepgramFor(deepgramProvider(refused.server.URL, "dg-secret-1"))
+	refusedURL := refused.onSocket(t)
+	dg, err = timelineDeepgramFor(deepgramProvider(refusedURL, "dg-secret-1"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1283,7 +1312,7 @@ func TestDeepgramIsAskedWithTheRecordersProviderAndKey(t *testing.T) {
 		t.Fatalf("exit %d with %q; want 1, UNKNOWN with the HTTP status and no key", code, stdout.String())
 	}
 
-	dg, err = timelineDeepgramFor(deepgramProvider(refused.server.URL, ""))
+	dg, err = timelineDeepgramFor(deepgramProvider(refusedURL, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1344,8 +1373,9 @@ func TestTheQuestionsKindsComeFromTheirNames(t *testing.T) {
 		t.Fatalf("questions %v, interrupt %d samples, %v; want 2 questions, the second barge, and interrupt.wav", questions, len(interrupt), err)
 	}
 	var stdout, stderr strings.Builder
-	o := &timelineOptions{questions: writeQuestions(t, []string{"1-chat.wav"}, 400), statusURL: statusServer(t, new(atomic.Bool))}
-	if code := runTimeline(t.Context(), o, fakeLiveBackends(gptlivetest.NewServer(t), newFakeListen(t), 1), &stdout, &stderr); code != 2 {
+	o := &timelineOptions{questions: writeQuestions(t, []string{"1-chat.wav"}, 400)}
+	o.statusURL, o.statusClient = statusServer(t, new(atomic.Bool))
+	if code := runTimeline(t.Context(), o, fakeLiveBackends(gptlivetest.NewMemServer(t), newFakeListen(t), 1), &stdout, &stderr); code != 2 {
 		t.Fatalf("a question of no kind: exit %d, want 2", code)
 	}
 }
@@ -1383,25 +1413,26 @@ func TestTheTimelineFlagsAreChecked(t *testing.T) {
 }
 
 // statusServer answers GET /api/status with the recorder idle and paused,
-// or with a session active once active is set.
-func statusServer(t *testing.T, active *atomic.Bool) string {
+// or with a session active once active is set, on an in-memory network
+// (memHTTPServer); it returns the status's URL and a client that reaches it.
+func statusServer(t *testing.T, active *atomic.Bool) (string, *http.Client) {
 	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv, client := memHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		id := ""
 		if active.Load() {
 			id = "2026-12-14-meeting"
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"paused": id == "", "capturing": id != "", "active_session_id": id})
 	}))
-	t.Cleanup(srv.Close)
-	return srv.URL + "/api/status"
+	return srv.URL + "/api/status", client
 }
 
-// statusRig answers GET /api/status as statusServer does, counts the reads,
-// and holds read number hold (from 1; 0 holds none) until release closes,
-// closing held when it comes.
+// statusRig answers GET /api/status as statusServer does, at url through
+// client, counts the reads, and holds read number hold (from 1; 0 holds none)
+// until release closes, closing held when it comes.
 type statusRig struct {
 	url      string
+	client   *http.Client
 	active   atomic.Bool
 	reads    atomic.Int64
 	hold     int64
@@ -1413,7 +1444,7 @@ type statusRig struct {
 func newStatusRig(t *testing.T, hold int64) *statusRig {
 	t.Helper()
 	r := &statusRig{hold: hold, held: make(chan struct{}), release: make(chan struct{})}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv, client := memHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if r.reads.Add(1) == r.hold {
 			close(r.held)
 			<-r.release
@@ -1424,11 +1455,9 @@ func newStatusRig(t *testing.T, hold int64) *statusRig {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"paused": id == "", "capturing": id != "", "active_session_id": id})
 	}))
-	t.Cleanup(func() {
-		r.released.Do(func() { close(r.release) })
-		srv.Close()
-	})
-	r.url = srv.URL + "/api/status"
+	// A held read must end before the server's cleanup, which waits for it.
+	t.Cleanup(func() { r.released.Do(func() { close(r.release) }) })
+	r.url, r.client = srv.URL+"/api/status", client
 	return r
 }
 
@@ -1470,14 +1499,14 @@ func listQuestions(n int) []string {
 	return names
 }
 
-// fakeLiveBackends is the instrument's GPT-Live on the test server, its
-// Output on a speaker that plays nothing, speed times as fast as real time,
-// and Deepgram on f.
+// fakeLiveBackends is the instrument's GPT-Live on the test server, which is
+// in memory (gptlivetest.NewMemServer), its Output on a speaker that plays
+// nothing, speed times as fast as real time, and Deepgram on f.
 func fakeLiveBackends(server *gptlivetest.Server, f *fakeListen, speed int) timelineBackends {
 	return timelineBackends{
 		voice: func(trace func(gptlive.TraceEvent)) (voice.Voice, error) {
 			return gptlive.New(&gptlive.Config{URL: server.URL(), Model: "gpt-live-1.1", BackendModel: "gpt-5.2",
-				Token: func(context.Context) (string, error) { return "access-token", nil }, Trace: trace})
+				Token: func(context.Context) (string, error) { return "access-token", nil }, Trace: trace, Dial: server.Dial()})
 		},
 		deepgram: f.client(),
 		output: func() *audio.Output {
@@ -1490,9 +1519,9 @@ func fakeLiveBackends(server *gptlivetest.Server, f *fakeListen, speed int) time
 
 // liveSpeed is how many times as fast as real time liveRun runs GPT-Live's
 // test stream, the questions and the speaker. The instrument's pacing counts
-// the primary stream's samples, so it sees the run real time gives, in a
-// tenth of the time; only the wall clock's answer timeout and status reads do
-// not scale.
+// the primary stream's samples, so it sees the run real time gives; only its
+// answer timeout, its stream stall and its status reads count the clock, and
+// the live tests' values for them are set at this speed.
 const liveSpeed = 10
 
 // liveAnswer is how the fake GPT-Live answers one question: words words, each
@@ -1543,8 +1572,8 @@ func plainAnswer(n int) *liveAnswer { return &liveAnswer{words: n, late: -1, res
 // answers' words never interleave on the wire. It reports each question heard
 // on heard, and closes closed when the client sends session.close, or ends
 // the connection, as the adapter does when its close's write and
-// acknowledgement outlast their 500 ms (closeWait) on a loaded machine;
-// either stops any answer it is speaking.
+// acknowledgement outlast their 500 ms (closeWait); either stops any answer
+// it is speaking.
 func speakAnswers(t *testing.T, conn *gptlivetest.Conn, answerFor func(question int) *liveAnswer, heard chan<- int, closed chan<- struct{}) {
 	speakAnswersSeeing(t, conn, answerFor, heard, closed, nil)
 }
@@ -1698,7 +1727,7 @@ func speakAnswer(t testing.TB, conn *gptlivetest.Conn, a *liveAnswer, first int,
 		conn.Send(e)
 	}
 	if a.delay > 0 { // the stream's zeros meanwhile, with nothing queued that would hold back audio sent sooner
-		if !waitStream(conn, ears.ended(question)+int64(a.delay)*24, stop) {
+		if !conn.WaitPrimaryBefore(ears.ended(question)+int64(a.delay)*24, stop) {
 			return
 		}
 		slot += int64(a.delay)
@@ -1754,16 +1783,15 @@ func speakAnswer(t testing.TB, conn *gptlivetest.Conn, a *liveAnswer, first int,
 	}
 }
 
-// waitStream waits until the stream has sent at samples, and returns false once stop closes first.
-func waitStream(conn *gptlivetest.Conn, at int64, stop <-chan struct{}) bool {
-	for conn.PrimarySamples() < at {
-		select {
-		case <-stop:
-			return false
-		case <-time.After(time.Millisecond):
-		}
-	}
-	return true
+// streamLive starts conn's stream, at speed times real time, a quarter of a feed frame from now,
+// the instant the instrument's feed starts. A feed's frames, and the tap's, come at multiples of
+// 5 ms of real time from that instant, and the deltas then never do: an instant of a
+// testing/synctest bubble that held both a delta and a frame would let the order of two
+// goroutines decide whether the instrument read the delta's samples, or the fake its frame, first.
+func streamLive(t *testing.T, conn *gptlivetest.Conn, speed int) {
+	t.Helper()
+	time.Sleep(timelineFeedDuration / 4 / time.Duration(speed))
+	conn.StreamEvery(t, gptlivetest.StreamDelta/time.Duration(speed))
 }
 
 // liveRun runs the instrument against GPT-Live's test server, which answers as answerFor says,
@@ -1771,10 +1799,12 @@ func waitStream(conn *gptlivetest.Conn, at int64, stop <-chan struct{}) bool {
 // the server heard. It serves each session the run opens, a new one after a short end included:
 // answerFor numbers the questions across them, from 1. After a session closes it waits, within
 // the run's 90 s, for the next session or the run's end, its analysis included, however long
-// that takes (Sol's review of PR #277, round 2).
+// that takes (Sol's review of PR #277, round 2). Call it in a testing/synctest bubble, which o
+// and deepgram were made in: the clock is the bubble's, so nothing but the run decides when a
+// part of it acts.
 func liveRun(t *testing.T, o *timelineOptions, deepgram *fakeListen, answerFor func(int) *liveAnswer) (code int, report string, heard int) {
 	t.Helper()
-	server := gptlivetest.NewServer(t)
+	server := gptlivetest.NewMemServer(t)
 	var stdout, stderr strings.Builder
 	o.playRate = timelineQuestionRate * liveSpeed
 	finished := make(chan struct{})
@@ -1794,7 +1824,7 @@ func liveRun(t *testing.T, o *timelineOptions, deepgram *fakeListen, answerFor f
 		}
 		conn.Start(t)
 		conn.Expect(t, gptlivetest.SessionUnmute)
-		conn.StreamEvery(t, gptlivetest.StreamDelta/liveSpeed)
+		streamLive(t, conn, liveSpeed)
 		closed, before := make(chan struct{}), len(questions)
 		go speakAnswers(t, conn, func(q int) *liveAnswer { return answerFor(before + q) }, questions, closed)
 		select {
@@ -1818,11 +1848,13 @@ func liveRun(t *testing.T, o *timelineOptions, deepgram *fakeListen, answerFor f
 // liveOptions are a live run's options for the tests: the questions, -once, the status
 // always paused, and the real pacing but for the answer timeout.
 func liveOptions(t *testing.T, questions string) *timelineOptions {
-	return &timelineOptions{
-		questions: questions, once: true, statusURL: statusServer(t, new(atomic.Bool)),
+	o := &timelineOptions{
+		questions: questions, once: true,
 		quietAfter: 5 * time.Second, backAfter: 2 * time.Second, interruptAfter: 4 * time.Second,
 		answerTimeout: 10 * time.Second, statusEvery: 100 * time.Millisecond, searchWait: 90 * time.Second, streamStall: 10 * time.Second,
 	}
+	o.statusURL, o.statusClient = statusServer(t, new(atomic.Bool))
+	return o
 }
 
 // verdictOfOneAnswer runs one question over GPT-Live's test server, answered as answer says, and
@@ -1846,14 +1878,18 @@ func verdictOfOneAnswer(t *testing.T, question string, answer *liveAnswer, want 
 // Deepgram, a kind with 99 measured words is not UNKNOWN naming the kind (D22).
 func TestAKindWith99MeasuredWordsIsUnknown(t *testing.T) {
 	runParallel(t)
-	verdictOfOneAnswer(t, "1-list.wav", plainAnswer(100), "\nUNKNOWN: measured words by kind: list 99; each kind needs 100\n")
+	synctest.Test(t, func(t *testing.T) {
+		verdictOfOneAnswer(t, "1-list.wav", plainAnswer(100), "\nUNKNOWN: measured words by kind: list 99; each kind needs 100\n")
+	})
 }
 
 // TestAWebWordOutsideItsWindowFails fails if one measured word of a web answer outside its window
 // does not FAIL the run naming web (D22).
 func TestAWebWordOutsideItsWindowFails(t *testing.T) {
 	runParallel(t)
-	verdictOfOneAnswer(t, "1-web.wav", &liveAnswer{words: 102, late: 50, reset: -1}, "\nFAIL: 1 of the measured words lie outside their windows (web 1)\n")
+	synctest.Test(t, func(t *testing.T) {
+		verdictOfOneAnswer(t, "1-web.wav", &liveAnswer{words: 102, late: 50, reset: -1}, "\nFAIL: 1 of the measured words lie outside their windows (web 1)\n")
+	})
 }
 
 // unknownTail is an answer whose last 3 words are unknown: from word 101 a new run starts while
@@ -1864,14 +1900,18 @@ func unknownTail() *liveAnswer { return &liveAnswer{words: 104, late: -1, reset:
 // does not pass: barge's unknown words are reported and not bounded (D22).
 func TestUnknownWordsInBargeAreNotBounded(t *testing.T) {
 	runParallel(t)
-	verdictOfOneAnswer(t, "1-barge.wav", unknownTail(), "every measured word lies inside its window; barge 103 measured, 3 unknown\n")
+	synctest.Test(t, func(t *testing.T) {
+		verdictOfOneAnswer(t, "1-barge.wav", unknownTail(), "every measured word lies inside its window; barge 103 measured, 3 unknown\n")
+	})
 }
 
 // TestUnknownWordsInExplainAreBounded fails if 3% of an explain answer's measured words unknown
 // does not make the run UNKNOWN naming explain (D22).
 func TestUnknownWordsInExplainAreBounded(t *testing.T) {
 	runParallel(t)
-	verdictOfOneAnswer(t, "1-explain.wav", unknownTail(), "\nUNKNOWN: unknown words by kind: explain 3 of 103, more than 2%\n")
+	synctest.Test(t, func(t *testing.T) {
+		verdictOfOneAnswer(t, "1-explain.wav", unknownTail(), "\nUNKNOWN: unknown words by kind: explain 3 of 103, more than 2%\n")
+	})
 }
 
 // questionsKept reads questions.jsonl.
@@ -1979,71 +2019,66 @@ func keptAmp(t *testing.T, dir string, at int64) int {
 // or goes on past its last answer.
 func TestTheQuestionsArePacedByKind(t *testing.T) {
 	runParallel(t)
-	dir := writeQuestions(t, []string{"1-list.wav", "2-back.wav", "3-list.wav", "4-back.wav", "5-barge.wav"}, 1000)
-	writeTone(t, filepath.Join(dir, timelineInterruptName), 400)
-	out := filepath.Join(t.TempDir(), "run")
-	o := liveOptions(t, dir)
-	o.out, o.keep = out, true
-	answers := map[int]*liveAnswer{
-		1: plainAnswer(5),
-		2: plainAnswer(5),
-		// A pause inside the answer that ends 700 ms into the back question's 1 s clip: the back
-		// question starts once the answer has had 2 s of quiet, the answer goes on once GPT-Live
-		// has heard 700 ms of the clip, and the back question's own answer waits for it. So the
-		// resumed words come after the back question began and before any word of the next
-		// answer, however far the clip's wall-clock audio and the stream's ticks drift apart. A
-		// 2.7 s pause, counted on the stream's ticks, let the clip end first on a loaded machine
-		// (CI run 50555623548, #306's merge tree b0c35848): the back question's answer began
-		// then, its first fragment, a new run, reached the wire before the resumed word, D18
-		// put that word in a run of its own (a timeline reset), and 4-back.wav was recorded back.
-		3: {words: 10, late: -1, reset: -1, resume: map[int]int{4: 700}},
-		4: plainAnswer(3),
-		// The barge answer begins 1,000 ms after its clip on the stream: once the stream has gone
-		// 2,000 ms past where it stood when GPT-Live heard the clip begin, so that its first loud
-		// frame lies past the check's 1,500 ms below however far the clip's wall-clock audio and
-		// the stream's ticks drift apart. A 1,000 ms delay slept on the wall clock let a stream
-		// slower than the wall clock put that frame inside the 1,500 ms, and the check then
-		// measured from a later word.
-		5: {words: 60, late: -1, reset: -1, delay: 1000},
-	}
-	_, report, heard := liveRun(t, o, newFakeListen(t), func(q int) *liveAnswer { return answers[q] })
-	if heard != 6 {
-		t.Fatalf("the server heard %d questions, want 6: five and interrupt.wav\n%s", heard, report)
-	}
-	kept := questionsKept(t, out)
-	loud := keptLoud(t, out)
-	var names, kinds []string
-	for _, q := range kept {
-		names, kinds = append(names, q.Name), append(kinds, q.Kind)
-	}
-	if !slices.Equal(names, []string{"1-list.wav", "2-back.wav", "3-list.wav", "4-back.wav", "5-barge.wav"}) || !slices.Equal(kinds, []string{"list", "back", "list", "barge", "barge"}) {
-		t.Fatalf("questions.jsonl names %v of kinds %v; want each question once, 4-back.wav recorded as barge", names, kinds)
-	}
-	lastLoudBefore := func(at int64) int64 { return lastLoudEnd(t, loud, at) }
-	firstLoudAfter := func(at int64) int64 { return firstLoudFrom(t, loud, at) }
-	within := func(got, wantMS int64) bool {
-		return got >= wantMS*timelinePerMS && got <= (wantMS+paceSlack)*timelinePerMS
-	}
-	if gap := kept[1].N - lastLoudBefore(kept[1].N); !within(gap, 2000) {
-		t.Errorf("2-back.wav started %.0f ms after the answer before it, want 2000 to %d", float64(gap)/timelinePerMS, 2000+paceSlack)
-	}
-	if gap := kept[3].N - lastLoudBefore(kept[3].N); !within(gap, 2000) {
-		t.Errorf("4-back.wav started %.0f ms after the answer's last loud frame before it, want 2000 to %d", float64(gap)/timelinePerMS, 2000+paceSlack)
-	}
-	if kept[4].Interrupt == nil {
-		t.Fatal("questions.jsonl records no interrupt for 5-barge.wav")
-	}
-	// An answer is the audio after its question's 1,000 ms clip (the reply to a wake word is not
-	// one); this one begins 1,000 ms after it.
-	if gap := *kept[4].Interrupt - firstLoudAfter(kept[4].N+1500*timelinePerMS); !within(gap, 4000) {
-		t.Errorf("interrupt.wav started %.0f ms after the barge answer's first loud frame, want 4000 to %d", float64(gap)/timelinePerMS, 4000+paceSlack)
-	}
-	if gap := kept[2].N - lastLoudBefore(kept[2].N); gap < 5000*timelinePerMS {
-		t.Errorf("3-list.wav started %.0f ms after the answer before it, want 5000 or more", float64(gap)/timelinePerMS)
-	}
-	if n := kept[0].Interrupt; n != nil {
-		t.Errorf("1-list.wav has an interrupt at %d", *n)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		dir := writeQuestions(t, []string{"1-list.wav", "2-back.wav", "3-list.wav", "4-back.wav", "5-barge.wav"}, 1000)
+		writeTone(t, filepath.Join(dir, timelineInterruptName), 400)
+		out := filepath.Join(t.TempDir(), "run")
+		o := liveOptions(t, dir)
+		o.out, o.keep = out, true
+		answers := map[int]*liveAnswer{
+			1: plainAnswer(5),
+			2: plainAnswer(5),
+			// A pause inside the answer that ends 700 ms into the back question's 1 s clip: the back
+			// question starts once the answer has had 2 s of quiet, the answer goes on once GPT-Live
+			// has heard 700 ms of the clip, and the back question's own answer waits for it. So the
+			// resumed words come after the back question began and before any word of the next
+			// answer, as D18 must see them to keep them in the answer's run.
+			3: {words: 10, late: -1, reset: -1, resume: map[int]int{4: 700}},
+			4: plainAnswer(3),
+			// The barge answer begins 1,000 ms after its clip on the stream: once the stream has gone
+			// 2,000 ms past where it stood when GPT-Live heard the clip begin, so that its first loud
+			// frame lies past the check's 1,500 ms below.
+			5: {words: 60, late: -1, reset: -1, delay: 1000},
+		}
+		_, report, heard := liveRun(t, o, newFakeListen(t), func(q int) *liveAnswer { return answers[q] })
+		if heard != 6 {
+			t.Fatalf("the server heard %d questions, want 6: five and interrupt.wav\n%s", heard, report)
+		}
+		kept := questionsKept(t, out)
+		loud := keptLoud(t, out)
+		var names, kinds []string
+		for _, q := range kept {
+			names, kinds = append(names, q.Name), append(kinds, q.Kind)
+		}
+		if !slices.Equal(names, []string{"1-list.wav", "2-back.wav", "3-list.wav", "4-back.wav", "5-barge.wav"}) || !slices.Equal(kinds, []string{"list", "back", "list", "barge", "barge"}) {
+			t.Fatalf("questions.jsonl names %v of kinds %v; want each question once, 4-back.wav recorded as barge", names, kinds)
+		}
+		lastLoudBefore := func(at int64) int64 { return lastLoudEnd(t, loud, at) }
+		firstLoudAfter := func(at int64) int64 { return firstLoudFrom(t, loud, at) }
+		within := func(got, wantMS int64) bool {
+			return got >= wantMS*timelinePerMS && got <= (wantMS+paceSlack)*timelinePerMS
+		}
+		if gap := kept[1].N - lastLoudBefore(kept[1].N); !within(gap, 2000) {
+			t.Errorf("2-back.wav started %.0f ms after the answer before it, want 2000 to %d", float64(gap)/timelinePerMS, 2000+paceSlack)
+		}
+		if gap := kept[3].N - lastLoudBefore(kept[3].N); !within(gap, 2000) {
+			t.Errorf("4-back.wav started %.0f ms after the answer's last loud frame before it, want 2000 to %d", float64(gap)/timelinePerMS, 2000+paceSlack)
+		}
+		if kept[4].Interrupt == nil {
+			t.Fatal("questions.jsonl records no interrupt for 5-barge.wav")
+		}
+		// An answer is the audio after its question's 1,000 ms clip (the reply to a wake word is not
+		// one); this one begins 1,000 ms after it.
+		if gap := *kept[4].Interrupt - firstLoudAfter(kept[4].N+1500*timelinePerMS); !within(gap, 4000) {
+			t.Errorf("interrupt.wav started %.0f ms after the barge answer's first loud frame, want 4000 to %d", float64(gap)/timelinePerMS, 4000+paceSlack)
+		}
+		if gap := kept[2].N - lastLoudBefore(kept[2].N); gap < 5000*timelinePerMS {
+			t.Errorf("3-list.wav started %.0f ms after the answer before it, want 5000 or more", float64(gap)/timelinePerMS)
+		}
+		if n := kept[0].Interrupt; n != nil {
+			t.Errorf("1-list.wav has an interrupt at %d", *n)
+		}
+	})
 }
 
 // TestABackQuestionWhosePredecessorResumesAfterItIsBarge fails if a back question whose
@@ -2053,29 +2088,31 @@ func TestTheQuestionsArePacedByKind(t *testing.T) {
 // before the answer went on, and the question stayed back.
 func TestABackQuestionWhosePredecessorResumesAfterItIsBarge(t *testing.T) {
 	runParallel(t)
-	out := filepath.Join(t.TempDir(), "run")
-	o := liveOptions(t, writeQuestions(t, []string{"1-list.wav", "2-back.wav"}, 400))
-	o.out, o.keep = out, true
-	resuming := &liveAnswer{words: 10, late: -1, reset: -1, pause: map[int]int{4: 3500}}
-	_, report, _ := liveRun(t, o, newFakeListen(t), func(q int) *liveAnswer {
-		if q == 1 {
-			return resuming
+	synctest.Test(t, func(t *testing.T) {
+		out := filepath.Join(t.TempDir(), "run")
+		o := liveOptions(t, writeQuestions(t, []string{"1-list.wav", "2-back.wav"}, 400))
+		o.out, o.keep = out, true
+		resuming := &liveAnswer{words: 10, late: -1, reset: -1, pause: map[int]int{4: 3500}}
+		_, report, _ := liveRun(t, o, newFakeListen(t), func(q int) *liveAnswer {
+			if q == 1 {
+				return resuming
+			}
+			return nil
+		})
+		kept := questionsKept(t, out)
+		if len(kept) != 2 {
+			t.Fatalf("questions.jsonl holds %+v, want two questions\n%s", kept, report)
 		}
-		return nil
+		// The control the case needs: the answer went on only after the 400 ms clip had ended.
+		loud := keptLoud(t, out)
+		resumed := firstLoudFrom(t, loud, kept[1].N)
+		if resumed < kept[1].N+600*timelinePerMS {
+			t.Fatalf("the answer went on %.0f ms after the back clip started, within it; the case needs it after the clip", float64(resumed-kept[1].N)/timelinePerMS)
+		}
+		if kept[1].Kind != kindBarge {
+			t.Fatalf("2-back.wav, whose predecessor went on %.0f ms after it started, is recorded as %s, want barge\n%s", float64(resumed-kept[1].N)/timelinePerMS, kept[1].Kind, report)
+		}
 	})
-	kept := questionsKept(t, out)
-	if len(kept) != 2 {
-		t.Fatalf("questions.jsonl holds %+v, want two questions\n%s", kept, report)
-	}
-	// The control the case needs: the answer went on only after the 400 ms clip had ended.
-	loud := keptLoud(t, out)
-	resumed := firstLoudFrom(t, loud, kept[1].N)
-	if resumed < kept[1].N+600*timelinePerMS {
-		t.Fatalf("the answer went on %.0f ms after the back clip started, within it; the case needs it after the clip", float64(resumed-kept[1].N)/timelinePerMS)
-	}
-	if kept[1].Kind != kindBarge {
-		t.Fatalf("2-back.wav, whose predecessor went on %.0f ms after it started, is recorded as %s, want barge\n%s", float64(resumed-kept[1].N)/timelinePerMS, kept[1].Kind, report)
-	}
 }
 
 // TestOnlyTimedTextContinuingTheAnswerMakesABackQuestionBarge fails if audio after a back clip
@@ -2160,42 +2197,46 @@ func TestAnUntimedNewAnswerKeepsItsBackQuestionsBound(t *testing.T) {
 // kept with -keep, does not read UNKNOWN for that reason under -score: the kept files of a run cut
 // short look like a shorter run.
 func TestScoringKeepsTheLiveRunsRefusal(t *testing.T) {
-	server, deepgram := gptlivetest.NewServer(t), newFakeListen(t)
-	active := new(atomic.Bool)
-	out := filepath.Join(t.TempDir(), "run")
-	o := &timelineOptions{
-		questions: writeQuestions(t, listQuestions(3), 400), minutes: 10, out: out, keep: true, statusURL: statusServer(t, active),
-		quietAfter: 400 * time.Millisecond, answerTimeout: 5 * time.Second, statusEvery: 100 * time.Millisecond,
-	}
-	var stdout, stderr strings.Builder
-	done := make(chan int, 1)
-	go func() { done <- runTimeline(t.Context(), o, fakeLiveBackends(server, deepgram, 1), &stdout, &stderr) }()
-	conn := server.Connection(t)
-	conn.Start(t)
-	conn.Stream(t)
-	heard, closed := make(chan int, 8), make(chan struct{})
-	go speakAnswers(t, conn, func(int) *liveAnswer { return plainAnswer(8) }, heard, closed)
-	<-heard
-	active.Store(true)
-	select {
-	case <-closed:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the session stayed open after the unit left pause")
-	}
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the run did not end")
-	}
-	live := stdout.String()
-	if !strings.Contains(live, "UNKNOWN: refusing to run while recording") {
-		t.Fatalf("live run: %q, want UNKNOWN for the recorder", live)
-	}
-	stdout.Reset()
-	code := scoreTimeline(t.Context(), &timelineOptions{score: out}, deepgram.client(), &stdout, &stderr)
-	if last := lastLine(stdout.String()); code != 1 || !strings.HasPrefix(last, "UNKNOWN: refusing to run while recording") {
-		t.Fatalf("-score of the kept run: exit %d, verdict %q; want 1 and the live run's refusal", code, last)
-	}
+	runParallel(t)
+	synctest.Test(t, func(t *testing.T) {
+		server, deepgram := gptlivetest.NewMemServer(t), newFakeListen(t)
+		active := new(atomic.Bool)
+		out := filepath.Join(t.TempDir(), "run")
+		o := &timelineOptions{
+			questions: writeQuestions(t, listQuestions(3), 400), minutes: 10, out: out, keep: true,
+			quietAfter: 400 * time.Millisecond, answerTimeout: 5 * time.Second, statusEvery: 100 * time.Millisecond,
+		}
+		o.statusURL, o.statusClient = statusServer(t, active)
+		var stdout, stderr strings.Builder
+		done := make(chan int, 1)
+		go func() { done <- runTimeline(t.Context(), o, fakeLiveBackends(server, deepgram, 1), &stdout, &stderr) }()
+		conn := server.Connection(t)
+		conn.Start(t)
+		streamLive(t, conn, 1)
+		heard, closed := make(chan int, 8), make(chan struct{})
+		go speakAnswers(t, conn, func(int) *liveAnswer { return plainAnswer(8) }, heard, closed)
+		<-heard
+		active.Store(true)
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the session stayed open after the unit left pause")
+		}
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the run did not end")
+		}
+		live := stdout.String()
+		if !strings.Contains(live, "UNKNOWN: refusing to run while recording") {
+			t.Fatalf("live run: %q, want UNKNOWN for the recorder", live)
+		}
+		stdout.Reset()
+		code := scoreTimeline(t.Context(), &timelineOptions{score: out}, deepgram.client(), &stdout, &stderr)
+		if last := lastLine(stdout.String()); code != 1 || !strings.HasPrefix(last, "UNKNOWN: refusing to run while recording") {
+			t.Fatalf("-score of the kept run: exit %d, verdict %q; want 1 and the live run's refusal", code, last)
+		}
+	})
 }
 
 // TestALateRefusalOrInterruptIsKeptWithTheRun fails if a refusal of the recorder's status, or an
@@ -2206,102 +2247,110 @@ func TestScoringKeepsTheLiveRunsRefusal(t *testing.T) {
 // reads a meeting, or the run is interrupted. The controls: a normal end passes live and under
 // -score; a refusal before the analysis is UNKNOWN in both.
 func TestALateRefusalOrInterruptIsKeptWithTheRun(t *testing.T) {
+	runParallel(t)
 	for _, stop := range []string{"normal", "refusal before the analysis", "refusal during the analysis", "interrupt during the analysis"} {
 		t.Run(stop, func(t *testing.T) {
-			server, deepgram := gptlivetest.NewServer(t), newFakeListen(t)
-			status := newStatusRig(t, 0)
-			out := filepath.Join(t.TempDir(), "run")
-			o := liveOptions(t, writeQuestions(t, listQuestions(1), 20))
-			o.out, o.keep, o.statusURL, o.statusEvery = out, true, status.url, 10*time.Millisecond
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			backends := fakeLiveBackends(server, deepgram, 1)
-			live := backends.voice
-			traced := make(chan func(gptlive.TraceEvent), 1)
-			backends.voice = func(trace func(gptlive.TraceEvent)) (voice.Voice, error) {
-				traced <- trace
-				// The recorder takes synthAnswers' trace alone, not the test socket's stream.
-				return live(func(gptlive.TraceEvent) {})
-			}
-			if strings.HasSuffix(stop, "during the analysis") {
-				backends.deepgram.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-					data, err := os.ReadFile(filepath.Join(out, "run-end.json"))
-					if err != nil {
-						return nil, fmt.Errorf("the analysis began before run-end.json was written: %w", err)
-					}
-					// While the status reads go on, the record must not claim to be final.
-					if !bytes.Contains(data, []byte(`"final":false`)) {
-						t.Errorf("run-end.json during the analysis is %s, want it provisional", bytes.TrimSpace(data))
-					}
-					if strings.HasPrefix(stop, "refusal") {
-						status.meetingStarts()
-					} else {
-						cancel()
-					}
-					select {
-					case <-req.Context().Done():
-						return nil, req.Context().Err()
-					case <-time.After(3 * time.Second):
-						return nil, errors.New("the stop never cancelled the analysis")
-					}
-				})}
-			}
-			var stdout, stderr strings.Builder
-			done := make(chan int, 1)
-			go func() { done <- runTimeline(ctx, o, backends, &stdout, &stderr) }()
-			conn := server.Connection(t)
-			conn.Start(t)
-			conn.Expect(t, gptlivetest.SessionUnmute)
-			conn.Stream(t)
-			trace := <-traced
-			fed := make(chan struct{})
-			go func() {
-				defer close(fed)
-				injected := false
-				for event := range conn.Events() {
-					switch event.Type {
-					case gptlivetest.SessionAudioAppend:
-						if !injected {
-							injected = true
-							for _, step := range synthAnswers().steps {
-								if step.trace != nil {
-									trace(*step.trace)
+			synctest.Test(t, func(t *testing.T) {
+				server, deepgram := gptlivetest.NewMemServer(t), newFakeListen(t)
+				status := newStatusRig(t, 0)
+				out := filepath.Join(t.TempDir(), "run")
+				o := liveOptions(t, writeQuestions(t, listQuestions(1), 20))
+				o.out, o.keep, o.statusURL, o.statusClient, o.statusEvery = out, true, status.url, status.client, 10*time.Millisecond
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				backends := fakeLiveBackends(server, deepgram, 1)
+				live := backends.voice
+				traced := make(chan func(gptlive.TraceEvent), 1)
+				backends.voice = func(trace func(gptlive.TraceEvent)) (voice.Voice, error) {
+					traced <- trace
+					// The recorder takes synthAnswers' trace alone, not the test socket's stream.
+					return live(func(gptlive.TraceEvent) {})
+				}
+				if strings.HasSuffix(stop, "during the analysis") {
+					backends.deepgram.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						data, err := os.ReadFile(filepath.Join(out, "run-end.json"))
+						if err != nil {
+							return nil, fmt.Errorf("the analysis began before run-end.json was written: %w", err)
+						}
+						// While the status reads go on, the record must not claim to be final.
+						if !bytes.Contains(data, []byte(`"final":false`)) {
+							t.Errorf("run-end.json during the analysis is %s, want it provisional", bytes.TrimSpace(data))
+						}
+						if strings.HasPrefix(stop, "refusal") {
+							status.meetingStarts()
+						} else {
+							cancel()
+						}
+						select {
+						case <-req.Context().Done():
+							return nil, req.Context().Err()
+						case <-time.After(3 * time.Second):
+							return nil, errors.New("the stop never cancelled the analysis")
+						}
+					})}
+				}
+				var stdout, stderr strings.Builder
+				done := make(chan int, 1)
+				go func() { done <- runTimeline(ctx, o, backends, &stdout, &stderr) }()
+				conn := server.Connection(t)
+				conn.Start(t)
+				conn.Expect(t, gptlivetest.SessionUnmute)
+				streamLive(t, conn, 1)
+				trace := <-traced
+				fed := make(chan struct{})
+				go func() {
+					defer close(fed)
+					// The trace comes once the question's audio has stopped, as an answer does:
+					// after the run has read where the question ended.
+					heard, injected := false, false
+					for event := range conn.Events() {
+						switch event.Type {
+						case gptlivetest.SessionAudioAppend:
+							raw, _ := base64.StdEncoding.DecodeString(event.Audio)
+							sound := strings.Trim(string(raw), "\x00") != ""
+							if !injected && heard && !sound {
+								injected = true
+								for _, step := range synthAnswers().steps {
+									if step.trace != nil {
+										trace(*step.trace)
+									}
 								}
 							}
+							heard = heard || sound
+						case gptlivetest.SessionClose:
+							if stop == "refusal before the analysis" {
+								status.meetingStarts()
+							}
+							conn.SessionClosed()
+							return
 						}
-					case gptlivetest.SessionClose:
-						if stop == "refusal before the analysis" {
-							status.meetingStarts()
-						}
-						conn.SessionClosed()
-						return
 					}
+				}()
+				var code int
+				select {
+				case code = <-done:
+				case <-time.After(10 * time.Second):
+					t.Fatal("the run did not end")
 				}
-			}()
-			var code int
-			select {
-			case code = <-done:
-			case <-time.After(10 * time.Second):
-				t.Fatal("the run did not end")
-			}
-			<-fed
-			verdict := lastLine(stdout.String())
-			end, err := os.ReadFile(filepath.Join(out, "run-end.json"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			stdout.Reset()
-			rescored := scoreTimeline(t.Context(), &timelineOptions{score: out}, deepgram.client(), &stdout, &stderr)
-			again := lastLine(stdout.String())
-			t.Logf("live exit %d: %s; run-end.json %s; -score exit %d: %s", code, verdict, bytes.TrimSpace(end), rescored, again)
-			switch {
-			case stop == "normal" && (code != 0 || rescored != 0):
-				t.Fatalf("control: a normal end: live exit %d, -score exit %d; want 0 and 0", code, rescored)
-			case stop != "normal" && (code != 1 || !strings.HasPrefix(verdict, "UNKNOWN: ")):
-				t.Fatalf("control: the live run that stopped reads %q, exit %d; want UNKNOWN", verdict, code)
-			case stop != "normal" && (rescored != 1 || again != verdict):
-				t.Fatalf("-score of the kept run that stopped: exit %d, %q; want 1 and the live run's %q", rescored, again, verdict)
-			}
+				<-fed
+				verdict := lastLine(stdout.String())
+				end, err := os.ReadFile(filepath.Join(out, "run-end.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				stdout.Reset()
+				rescored := scoreTimeline(t.Context(), &timelineOptions{score: out}, deepgram.client(), &stdout, &stderr)
+				again := lastLine(stdout.String())
+				t.Logf("live exit %d: %s; run-end.json %s; -score exit %d: %s", code, verdict, bytes.TrimSpace(end), rescored, again)
+				switch {
+				case stop == "normal" && (code != 0 || rescored != 0):
+					t.Fatalf("control: a normal end: live exit %d, -score exit %d; want 0 and 0", code, rescored)
+				case stop != "normal" && (code != 1 || !strings.HasPrefix(verdict, "UNKNOWN: ")):
+					t.Fatalf("control: the live run that stopped reads %q, exit %d; want UNKNOWN", verdict, code)
+				case stop != "normal" && (rescored != 1 || again != verdict):
+					t.Fatalf("-score of the kept run that stopped: exit %d, %q; want 1 and the live run's %q", rescored, again, verdict)
+				}
+			})
 		})
 	}
 }
@@ -2361,139 +2410,147 @@ func TestARunEndNotMarkedFinalIsUnknown(t *testing.T) {
 // -out with -keep; or if a correct adapter's clock FAILs it. Its few words
 // make it UNKNOWN. quietAfter is 2.1 s, past Z, so each answer is a speech of
 // its own. The answer audio it expects is the kept stream's, as the report's
-// is, and so are how many questions the -minutes stop asks: a fake held up
-// between two words sends a delta of zeros between them (on d1c32278 on two
-// busy CPUs, in 18 of 430 runs: 1.5 s or 1.6 s, not 1.4 s, the longest quiet
-// run inside an answer 180 ms, not 80; and once one question, not two). Each
-// answer is 8 words in one region, 7 of them measured; with no hold-up, the
-// answers are 0.72 s and two of them hold the 1.2 s asked for.
+// is, and so are how many questions the -minutes stop asks. Each answer is 8
+// words in one region, 7 of them measured, 0.72 s, and two of them hold the
+// 1.2 s asked for.
 func TestTheTimelinePlaysEachQuestionAndKeepsTheStream(t *testing.T) {
-	out := filepath.Join(t.TempDir(), "run")
-	o := liveOptions(t, writeQuestions(t, listQuestions(3), 400))
-	o.once, o.minutes, o.out, o.keep, o.quietAfter = false, 1.2/60, out, true, 2100*time.Millisecond
-	code, report, heard := liveRun(t, o, newFakeListen(t), func(int) *liveAnswer { return plainAnswer(8) })
-	audio := keptAnswerAudio(t, out)
-	k, total := len(audio), int64(0)
-	for _, a := range audio {
-		total += a
-	}
-	if wanted := int64(1.2 * timelineRate); k == 0 || heard != k || total-audio[k-1] >= wanted || total < wanted {
-		t.Fatalf("the server heard %d questions and the kept answers hold %v samples: the run stopped before or after the 1.2 s asked for", heard, audio)
-	}
-	for _, want := range []string{
-		fmt.Sprintf("%d questions, %.1f s of answer audio", k, float64(total)/timelineRate),
-		fmt.Sprintf("%d words measured in %d regions", 7*k, k),
-		fmt.Sprintf("UNKNOWN: measured words by kind: list %d; each kind needs 100", 7*k),
-		"kept in " + out,
-	} {
-		if !strings.Contains(report, want) {
-			t.Errorf("the report lacks %q:\n%s", want, report)
+	runParallel(t)
+	synctest.Test(t, func(t *testing.T) {
+		out := filepath.Join(t.TempDir(), "run")
+		o := liveOptions(t, writeQuestions(t, listQuestions(3), 400))
+		o.once, o.minutes, o.out, o.keep, o.quietAfter = false, 1.2/60, out, true, 2100*time.Millisecond
+		code, report, heard := liveRun(t, o, newFakeListen(t), func(int) *liveAnswer { return plainAnswer(8) })
+		audio := keptAnswerAudio(t, out)
+		k, total := len(audio), int64(0)
+		for _, a := range audio {
+			total += a
 		}
-	}
-	if code != 1 || strings.Contains(report, "\nFAIL") {
-		t.Fatalf("exit %d with %q, want 1 and no FAIL", code, report)
-	}
-	info, err := os.Stat(out)
-	if err != nil || info.Mode().Perm() != 0o700 {
-		t.Fatalf("-out %s: %v, mode %v; want a directory of mode 0700", out, err, info)
-	}
-	pcm, err := os.ReadFile(filepath.Join(out, "primary.pcm"))
-	if err != nil || len(pcm) == 0 || len(pcm)%(2*synthDelta) != 0 {
-		t.Fatalf("primary.pcm: %d bytes, %v; want the whole stream in 100 ms deltas", len(pcm), err)
-	}
-	f, err := os.Open(filepath.Join(out, "transcript.jsonl"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = f.Close() }()
-	var lines int
-	for scan := bufio.NewScanner(f); scan.Scan(); lines++ {
-		var fragment struct {
-			Text    string `json:"text"`
-			StartMS *int64 `json:"start_ms"`
-			EndMS   *int64 `json:"end_ms"`
-			EventID string `json:"event_id"`
-			N       *int64 `json:"n"`
+		if wanted := int64(1.2 * timelineRate); k == 0 || heard != k || total-audio[k-1] >= wanted || total < wanted {
+			t.Fatalf("the server heard %d questions and the kept answers hold %v samples: the run stopped before or after the 1.2 s asked for", heard, audio)
 		}
-		if err := json.Unmarshal(scan.Bytes(), &fragment); err != nil || fragment.Text != fmt.Sprintf(" w%d", lines) || fragment.StartMS == nil || fragment.EndMS == nil || fragment.EventID == "" || fragment.N == nil {
-			t.Fatalf("transcript.jsonl line %d = %s (%v), want fragment w%d with its times, event_id and n", lines+1, scan.Text(), err, lines)
+		for _, want := range []string{
+			fmt.Sprintf("%d questions, %.1f s of answer audio", k, float64(total)/timelineRate),
+			fmt.Sprintf("%d words measured in %d regions", 7*k, k),
+			fmt.Sprintf("UNKNOWN: measured words by kind: list %d; each kind needs 100", 7*k),
+			"kept in " + out,
+		} {
+			if !strings.Contains(report, want) {
+				t.Errorf("the report lacks %q:\n%s", want, report)
+			}
 		}
-	}
-	if lines != 8*k {
-		t.Fatalf("transcript.jsonl holds %d fragments, want %d", lines, 8*k)
-	}
-	if kept := questionsKept(t, out); kept[0].Name != "q1.wav" || kept[k-1].Kind != kindList {
-		t.Fatalf("questions.jsonl holds %+v, want q1.wav on, list", kept)
-	}
-	if windows := readWindows(t, out); len(windows) != 7*k {
-		t.Fatalf("windows.jsonl holds %d lines, want one per measured word, %d", len(windows), 7*k)
-	}
-	if _, err := os.Stat(filepath.Join(out, timelineRegionsFile)); err != nil {
-		t.Fatalf("%s: %v", timelineRegionsFile, err)
-	}
+		if code != 1 || strings.Contains(report, "\nFAIL") {
+			t.Fatalf("exit %d with %q, want 1 and no FAIL", code, report)
+		}
+		info, err := os.Stat(out)
+		if err != nil || info.Mode().Perm() != 0o700 {
+			t.Fatalf("-out %s: %v, mode %v; want a directory of mode 0700", out, err, info)
+		}
+		pcm, err := os.ReadFile(filepath.Join(out, "primary.pcm"))
+		if err != nil || len(pcm) == 0 || len(pcm)%(2*synthDelta) != 0 {
+			t.Fatalf("primary.pcm: %d bytes, %v; want the whole stream in 100 ms deltas", len(pcm), err)
+		}
+		f, err := os.Open(filepath.Join(out, "transcript.jsonl"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = f.Close() }()
+		var lines int
+		for scan := bufio.NewScanner(f); scan.Scan(); lines++ {
+			var fragment struct {
+				Text    string `json:"text"`
+				StartMS *int64 `json:"start_ms"`
+				EndMS   *int64 `json:"end_ms"`
+				EventID string `json:"event_id"`
+				N       *int64 `json:"n"`
+			}
+			if err := json.Unmarshal(scan.Bytes(), &fragment); err != nil || fragment.Text != fmt.Sprintf(" w%d", lines) || fragment.StartMS == nil || fragment.EndMS == nil || fragment.EventID == "" || fragment.N == nil {
+				t.Fatalf("transcript.jsonl line %d = %s (%v), want fragment w%d with its times, event_id and n", lines+1, scan.Text(), err, lines)
+			}
+		}
+		if lines != 8*k {
+			t.Fatalf("transcript.jsonl holds %d fragments, want %d", lines, 8*k)
+		}
+		if kept := questionsKept(t, out); kept[0].Name != "q1.wav" || kept[k-1].Kind != kindList {
+			t.Fatalf("questions.jsonl holds %+v, want q1.wav on, list", kept)
+		}
+		if windows := readWindows(t, out); len(windows) != 7*k {
+			t.Fatalf("windows.jsonl holds %d lines, want one per measured word, %d", len(windows), 7*k)
+		}
+		if _, err := os.Stat(filepath.Join(out, timelineRegionsFile)); err != nil {
+			t.Fatalf("%s: %v", timelineRegionsFile, err)
+		}
+	})
 }
 
 // TestTheTimelineStopsWhenTheUnitLeavesPause fails if the command, once GET
 // /api/status reads a session active, does not close its session and stop
 // UNKNOWN, deleting -out, with no audio sent to Deepgram.
 func TestTheTimelineStopsWhenTheUnitLeavesPause(t *testing.T) {
-	server, deepgram := gptlivetest.NewServer(t), newFakeListen(t)
-	active := new(atomic.Bool)
-	out := filepath.Join(t.TempDir(), "run")
-	o := &timelineOptions{
-		questions: writeQuestions(t, listQuestions(3), 400), minutes: 10, out: out, statusURL: statusServer(t, active),
-		quietAfter: 400 * time.Millisecond, answerTimeout: 5 * time.Second, statusEvery: 100 * time.Millisecond,
-	}
-	var stdout, stderr strings.Builder
-	done := make(chan int, 1)
-	go func() { done <- runTimeline(t.Context(), o, fakeLiveBackends(server, deepgram, 1), &stdout, &stderr) }()
-	conn := server.Connection(t)
-	conn.Start(t)
-	conn.Stream(t)
-	heard, closed := make(chan int, 8), make(chan struct{})
-	go speakAnswers(t, conn, func(int) *liveAnswer { return plainAnswer(8) }, heard, closed)
-	<-heard
-	active.Store(true)
-	select {
-	case <-closed:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the session stayed open after the unit left pause")
-	}
-	var code int
-	select {
-	case code = <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the run did not end")
-	}
-	if code != 1 || !strings.Contains(stdout.String(), "UNKNOWN: refusing to run while recording") {
-		t.Fatalf("exit %d with %q, want 1 and UNKNOWN for the recorder", code, stdout.String())
-	}
-	if deepgram.requests() != 0 {
-		t.Errorf("Deepgram was asked %d times after the unit left pause, want none", deepgram.requests())
-	}
-	if _, err := os.Stat(out); !os.IsNotExist(err) {
-		t.Fatalf("-out after the run: %v, want it deleted", err)
-	}
+	runParallel(t)
+	synctest.Test(t, func(t *testing.T) {
+		server, deepgram := gptlivetest.NewMemServer(t), newFakeListen(t)
+		active := new(atomic.Bool)
+		out := filepath.Join(t.TempDir(), "run")
+		o := &timelineOptions{
+			questions: writeQuestions(t, listQuestions(3), 400), minutes: 10, out: out,
+			quietAfter: 400 * time.Millisecond, answerTimeout: 5 * time.Second, statusEvery: 100 * time.Millisecond,
+		}
+		o.statusURL, o.statusClient = statusServer(t, active)
+		var stdout, stderr strings.Builder
+		done := make(chan int, 1)
+		go func() { done <- runTimeline(t.Context(), o, fakeLiveBackends(server, deepgram, 1), &stdout, &stderr) }()
+		conn := server.Connection(t)
+		conn.Start(t)
+		streamLive(t, conn, 1)
+		heard, closed := make(chan int, 8), make(chan struct{})
+		go speakAnswers(t, conn, func(int) *liveAnswer { return plainAnswer(8) }, heard, closed)
+		<-heard
+		active.Store(true)
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the session stayed open after the unit left pause")
+		}
+		var code int
+		select {
+		case code = <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the run did not end")
+		}
+		if code != 1 || !strings.Contains(stdout.String(), "UNKNOWN: refusing to run while recording") {
+			t.Fatalf("exit %d with %q, want 1 and UNKNOWN for the recorder", code, stdout.String())
+		}
+		if deepgram.requests() != 0 {
+			t.Errorf("Deepgram was asked %d times after the unit left pause, want none", deepgram.requests())
+		}
+		if _, err := os.Stat(out); !os.IsNotExist(err) {
+			t.Fatalf("-out after the run: %v, want it deleted", err)
+		}
+	})
 }
 
 // TestTheTimelineRefusesWhileASessionIsActive fails if the command, while GET
 // /api/status reads a session active, opens GPT-Live, creates -out or
 // exits other than 1 with UNKNOWN.
 func TestTheTimelineRefusesWhileASessionIsActive(t *testing.T) {
-	server, deepgram := gptlivetest.NewServer(t), newFakeListen(t)
-	active := new(atomic.Bool)
-	active.Store(true)
-	out := filepath.Join(t.TempDir(), "run")
-	o := &timelineOptions{questions: writeQuestions(t, listQuestions(1), 400), minutes: 10, out: out, statusURL: statusServer(t, active)}
-	var stdout, stderr strings.Builder
-	code := runTimeline(t.Context(), o, fakeLiveBackends(server, deepgram, 1), &stdout, &stderr)
-	server.RequireNoConnection(t, 300*time.Millisecond)
-	if code != 1 || !strings.HasPrefix(stdout.String(), "UNKNOWN: refusing to run while recording") {
-		t.Fatalf("exit %d with %q, want 1 and UNKNOWN", code, stdout.String())
-	}
-	if _, err := os.Stat(out); !os.IsNotExist(err) {
-		t.Fatalf("-out: %v, want it not created", err)
-	}
+	runParallel(t)
+	synctest.Test(t, func(t *testing.T) {
+		server, deepgram := gptlivetest.NewMemServer(t), newFakeListen(t)
+		active := new(atomic.Bool)
+		active.Store(true)
+		out := filepath.Join(t.TempDir(), "run")
+		o := &timelineOptions{questions: writeQuestions(t, listQuestions(1), 400), minutes: 10, out: out}
+		o.statusURL, o.statusClient = statusServer(t, active)
+		var stdout, stderr strings.Builder
+		code := runTimeline(t.Context(), o, fakeLiveBackends(server, deepgram, 1), &stdout, &stderr)
+		server.RequireNoConnection(t, 300*time.Millisecond)
+		if code != 1 || !strings.HasPrefix(stdout.String(), "UNKNOWN: refusing to run while recording") {
+			t.Fatalf("exit %d with %q, want 1 and UNKNOWN", code, stdout.String())
+		}
+		if _, err := os.Stat(out); !os.IsNotExist(err) {
+			t.Fatalf("-out: %v, want it not created", err)
+		}
+	})
 }
 
 // TestAMeetingFoundAsTheRunEndsStopsIt fails if a status read in flight when
@@ -2502,50 +2559,53 @@ func TestTheTimelineRefusesWhileASessionIsActive(t *testing.T) {
 // #272: the normal end took the stop first, the read's refusal was dropped,
 // and the run uploaded a speech.
 func TestAMeetingFoundAsTheRunEndsStopsIt(t *testing.T) {
-	server, deepgram := gptlivetest.NewServer(t), newFakeListen(t)
-	status := newStatusRig(t, 2) // the first read after the start's
-	o := &timelineOptions{
-		questions: writeQuestions(t, listQuestions(1), 400), minutes: 0.1 / 60, statusURL: status.url,
-		quietAfter: 300 * time.Millisecond, answerTimeout: 5 * time.Second, statusEvery: 50 * time.Millisecond,
-	}
-	var stdout, stderr strings.Builder
-	done := make(chan int, 1)
-	go func() { done <- runTimeline(t.Context(), o, fakeLiveBackends(server, deepgram, 1), &stdout, &stderr) }()
-	conn := server.Connection(t)
-	conn.Start(t)
-	conn.Stream(t)
-	heard, closed := make(chan int, 8), make(chan struct{})
-	go speakAnswers(t, conn, func(int) *liveAnswer { return plainAnswer(2) }, heard, closed)
-	select {
-	case <-status.held:
-	case <-time.After(3 * time.Second):
-		t.Fatal("the run read the status no second time")
-	}
-	select {
-	case <-closed:
-	case <-time.After(4 * time.Second):
-		t.Fatal("the run did not end its session")
-	}
-	// The read stays under way 1 s past the session's end: a run that does not wait for it
-	// asks Deepgram meanwhile.
-	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-		if n := deepgram.requests(); n != 0 {
-			t.Fatalf("Deepgram was asked %d times while a status read was still under way", n)
+	runParallel(t)
+	synctest.Test(t, func(t *testing.T) {
+		server, deepgram := gptlivetest.NewMemServer(t), newFakeListen(t)
+		status := newStatusRig(t, 2) // the first read after the start's
+		o := &timelineOptions{
+			questions: writeQuestions(t, listQuestions(1), 400), minutes: 0.1 / 60, statusURL: status.url, statusClient: status.client,
+			quietAfter: 300 * time.Millisecond, answerTimeout: 5 * time.Second, statusEvery: 50 * time.Millisecond,
 		}
-	}
-	status.meetingStarts()
-	var code int
-	select {
-	case code = <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the run did not end")
-	}
-	if code != 1 || !strings.Contains(stdout.String(), "UNKNOWN: refusing to run while recording") {
-		t.Fatalf("exit %d with %q, want 1 and UNKNOWN for the recorder", code, stdout.String())
-	}
-	if n := deepgram.requests(); n != 0 {
-		t.Fatalf("Deepgram was asked %d times, want none: the status read found a meeting before the analysis", n)
-	}
+		var stdout, stderr strings.Builder
+		done := make(chan int, 1)
+		go func() { done <- runTimeline(t.Context(), o, fakeLiveBackends(server, deepgram, 1), &stdout, &stderr) }()
+		conn := server.Connection(t)
+		conn.Start(t)
+		streamLive(t, conn, 1)
+		heard, closed := make(chan int, 8), make(chan struct{})
+		go speakAnswers(t, conn, func(int) *liveAnswer { return plainAnswer(2) }, heard, closed)
+		select {
+		case <-status.held:
+		case <-time.After(3 * time.Second):
+			t.Fatal("the run read the status no second time")
+		}
+		select {
+		case <-closed:
+		case <-time.After(4 * time.Second):
+			t.Fatal("the run did not end its session")
+		}
+		// The read stays under way 1 s past the session's end: a run that does not wait for it
+		// asks Deepgram meanwhile.
+		for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			if n := deepgram.requests(); n != 0 {
+				t.Fatalf("Deepgram was asked %d times while a status read was still under way", n)
+			}
+		}
+		status.meetingStarts()
+		var code int
+		select {
+		case code = <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the run did not end")
+		}
+		if code != 1 || !strings.Contains(stdout.String(), "UNKNOWN: refusing to run while recording") {
+			t.Fatalf("exit %d with %q, want 1 and UNKNOWN for the recorder", code, stdout.String())
+		}
+		if n := deepgram.requests(); n != 0 {
+			t.Fatalf("Deepgram was asked %d times, want none: the status read found a meeting before the analysis", n)
+		}
+	})
 }
 
 // TestTheStatusIsReadWhileGPTLiveOpens fails if the run does not read the
@@ -2554,43 +2614,46 @@ func TestAMeetingFoundAsTheRunEndsStopsIt(t *testing.T) {
 // and no question sent. Sol's reproduction on PR #272: no read in five
 // intervals of a held start.
 func TestTheStatusIsReadWhileGPTLiveOpens(t *testing.T) {
-	server, deepgram := gptlivetest.NewServer(t), newFakeListen(t)
-	status := newStatusRig(t, 0)
-	o := &timelineOptions{
-		questions: writeQuestions(t, listQuestions(1), 400), minutes: 10, statusURL: status.url,
-		quietAfter: 300 * time.Millisecond, answerTimeout: 5 * time.Second, statusEvery: 20 * time.Millisecond,
-	}
-	var stdout, stderr strings.Builder
-	done := make(chan int, 1)
-	go func() { done <- runTimeline(t.Context(), o, fakeLiveBackends(server, deepgram, 1), &stdout, &stderr) }()
-	conn := server.Connection(t)
-	conn.Expect(t, gptlivetest.SessionStart) // and no session.started
-	for deadline := time.Now().Add(time.Second); status.reads.Load() < 4; time.Sleep(5 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("the status was read %d times in 1 s while GPT-Live opened, want 4 or more", status.reads.Load())
+	runParallel(t)
+	synctest.Test(t, func(t *testing.T) {
+		server, deepgram := gptlivetest.NewMemServer(t), newFakeListen(t)
+		status := newStatusRig(t, 0)
+		o := &timelineOptions{
+			questions: writeQuestions(t, listQuestions(1), 400), minutes: 10, statusURL: status.url, statusClient: status.client,
+			quietAfter: 300 * time.Millisecond, answerTimeout: 5 * time.Second, statusEvery: 20 * time.Millisecond,
 		}
-	}
-	status.meetingStarts()
-	var code int
-	select {
-	case code = <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("the open went on after the unit left pause")
-	}
-	if code != 1 || !strings.Contains(stdout.String(), "UNKNOWN: refusing to run while recording") {
-		t.Fatalf("exit %d with %q, want 1 and UNKNOWN for the recorder", code, stdout.String())
-	}
-	for {
-		select {
-		case event := <-conn.Events():
-			if event.Type == gptlivetest.SessionUnmute || event.Type == gptlivetest.SessionAudioAppend {
-				t.Fatalf("the run sent %s after the unit left pause", event.Type)
+		var stdout, stderr strings.Builder
+		done := make(chan int, 1)
+		go func() { done <- runTimeline(t.Context(), o, fakeLiveBackends(server, deepgram, 1), &stdout, &stderr) }()
+		conn := server.Connection(t)
+		conn.Expect(t, gptlivetest.SessionStart) // and no session.started
+		for deadline := time.Now().Add(time.Second); status.reads.Load() < 4; time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("the status was read %d times in 1 s while GPT-Live opened, want 4 or more", status.reads.Load())
 			}
-			continue
-		case <-time.After(100 * time.Millisecond):
 		}
-		break
-	}
+		status.meetingStarts()
+		var code int
+		select {
+		case code = <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("the open went on after the unit left pause")
+		}
+		if code != 1 || !strings.Contains(stdout.String(), "UNKNOWN: refusing to run while recording") {
+			t.Fatalf("exit %d with %q, want 1 and UNKNOWN for the recorder", code, stdout.String())
+		}
+		for {
+			select {
+			case event := <-conn.Events():
+				if event.Type == gptlivetest.SessionUnmute || event.Type == gptlivetest.SessionAudioAppend {
+					t.Fatalf("the run sent %s after the unit left pause", event.Type)
+				}
+				continue
+			case <-time.After(100 * time.Millisecond):
+			}
+			break
+		}
+	})
 }
 
 // TestTheTimelineDialsTheVoicesProvider fails if the instrument does not

@@ -541,19 +541,18 @@ func (q *queuedSpeech) closeWithinBound(t *testing.T, holding string) {
 	closeWithinBound(t, q.s, holding)
 }
 
-// closeWithinBound closes s, whose socket dialClockSocket dialed, on a
-// closeClock, and fails unless Close returns once that clock reaches
-// closeBudget after Close began, while what holding names is held. How late
-// a loaded host then runs Close is the scheduler's, not Close's budget.
+// closeWithinBound closes s, whose socket dialClockSocket dialed, on a fake
+// clock, and fails unless Close returns once that clock reaches closeBudget
+// after Close began, while what holding names is held. How late a loaded
+// host then runs Close is the scheduler's, not Close's budget.
 func closeWithinBound(t *testing.T, s *session, holding string) {
 	t.Helper()
 	clock, _ := closeOnClock(t, s, 0)
 	began := clock.Now()
 	closed := make(chan error, 1)
 	go func() { closed <- s.Close() }()
-	clock.waitForTimer(t)
 	waitCloseParked(t, s, holding)
-	clock.advance(began.Add(closeBudget).Sub(clock.Now()))
+	clock.Advance(began.Add(closeBudget).Sub(clock.Now()))
 	select {
 	case err := <-closed:
 		if err != nil {

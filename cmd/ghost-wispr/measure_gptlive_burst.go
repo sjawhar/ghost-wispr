@@ -64,7 +64,7 @@ type timelineAsked struct {
 func (p *timelinePlay) openExchange(run *timelineRun, q *timelineQuestionClip, start *voice.Start, wg *sync.WaitGroup) bool {
 	p.way = timelineWays[run.exchanges%len(timelineWays)]
 	run.exchanges++
-	p.tap = voice.NewTapOn(p.o.clockOf())
+	p.tap = voice.NewTap()
 	p.tap.SetRate(timelineQuestionRate)
 	p.tapSamples = timelineTapBuffer
 	p.tapped.Store(true)
@@ -82,7 +82,7 @@ func (p *timelinePlay) openExchange(run *timelineRun, q *timelineQuestionClip, s
 	rate := time.Duration(cmp.Or(p.o.playRate, timelineQuestionRate))
 	heard := time.Second*time.Duration(q.wakeStart)/rate + timelineWakeHeard*timelineQuestionRate/rate
 	select {
-	case <-p.o.clockOf().After(heard):
+	case <-time.After(heard):
 	case <-p.stop:
 		return false
 	}

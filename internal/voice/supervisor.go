@@ -48,7 +48,7 @@ type LoopConfig struct {
 	// Notify sends the /ws voice events (K4).
 	Notify func(kind, sessionID string)
 	Notice func(context.Context, string, string, string) error
-	// Clock supplies the time and timers; nil uses the real clock.
+	// Clock supplies the time and timers; nil uses the wall clock (WallClock).
 	Clock LoopTime
 	// Logf is where the loop logs its lines (a replay's redacted output);
 	// nil logs them through the log package, as the unit does.
@@ -61,10 +61,12 @@ type LoopTime interface {
 	AfterFunc(time.Duration, func()) interface{ Stop() bool }
 }
 
-type realLoopClock struct{}
+// WallClock is the time package's clock: a LoopTime outside a test.
+type WallClock struct{}
 
-func (realLoopClock) Now() time.Time { return time.Now() }
-func (realLoopClock) AfterFunc(d time.Duration, f func()) interface{ Stop() bool } {
+func (WallClock) Now() time.Time { return time.Now() }
+
+func (WallClock) AfterFunc(d time.Duration, f func()) interface{ Stop() bool } {
 	return time.AfterFunc(d, f)
 }
 
@@ -404,7 +406,7 @@ func NewLoop(c *LoopConfig) *Loop {
 func newLoop(c *LoopConfig, o loopOptions) *Loop {
 	cfg := *c
 	if cfg.Clock == nil {
-		cfg.Clock = realLoopClock{}
+		cfg.Clock = WallClock{}
 	}
 	if cfg.Tap == nil {
 		cfg.Tap = NewTap()

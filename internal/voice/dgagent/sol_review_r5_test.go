@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/fakeclock"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent/dgagenttest"
@@ -148,7 +149,9 @@ func TestReviewR5FailureBetweenSnapshotAndCancel(t *testing.T) {
 // outside Cancel ended, in the window between the plain hold judging its
 // speeches and its own Cancel, reach the next session through the real loop
 // and SQLite record: the row must be unknown, and neither Seed.Held nor the
-// next session's Settings may hold them.
+// next session's Settings may hold them. The loop runs on a clock the test
+// never moves: on the wall clock, a handshake that a loaded host carried past
+// the exchange's 10 s quiet ended the exchange before its session opened.
 func TestReviewR5ExternalCancelReachesNextSeed(t *testing.T) {
 	d := &armedDevice{failingDevice: &failingDevice{entered: make(chan struct{}), fail: make(chan struct{})}}
 	var once sync.Once
@@ -176,9 +179,10 @@ func TestReviewR5ExternalCancelReachesNextSeed(t *testing.T) {
 		t.Fatal(err)
 	}
 	v := &seedVoice{Agent: agent, opened: make(chan *session, 4), seeds: make(chan voice.Seed, 4)}
+	clock := fakeclock.New(t, time.Now())
 	loop := voice.NewLoop(&voice.LoopConfig{
 		Voice:    func() (voice.Voice, error) { return v, nil },
-		Recorder: store, Output: out, Tap: voice.NewTap(), Detector: transcript.New([]string{"Wispr"}),
+		Recorder: store, Output: out, Tap: voice.NewTap(), Detector: transcript.New([]string{"Wispr"}), Clock: clock,
 		Session:        func() string { return "r5-record" },
 		SessionMark:    func() (string, uint64) { return "r5-record", 1 },
 		SessionOfStart: func(uint64) string { return "r5-record" },
@@ -186,7 +190,7 @@ func TestReviewR5ExternalCancelReachesNextSeed(t *testing.T) {
 	})
 	t.Cleanup(loop.Close)
 	wake := func(words string) {
-		loop.OnTranscript(&voice.Transcript{Text: words, IsFinal: true, SpeechFinal: true, GateOpen: true, At: time.Now()})
+		loop.OnTranscript(&voice.Transcript{Text: words, IsFinal: true, SpeechFinal: true, GateOpen: true, At: clock.Now()})
 	}
 	wake("Wispr, check the first reply")
 	conn := vendor.Connection(t)

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
@@ -358,33 +359,45 @@ func TestSavedStartsWithSeedTurnsOnly(t *testing.T) {
 	}
 }
 
+// TestCloseWaitsForTheServerCloseWithoutBlockingEvents fails if Close returns
+// before the server confirms the close (session.closed), waits on a reader of
+// the session's events, 300 of them unread, or takes longer than K1's 500 ms
+// once the server has confirmed. It runs in a testing/synctest bubble on an
+// in-memory server, so Close's 400 ms budget runs on the bubble's clock: on
+// the wall clock a host that ran the test late let the budget end before the
+// test confirmed the close, and Close returned at it.
 func TestCloseWaitsForTheServerCloseWithoutBlockingEvents(t *testing.T) {
-	conversation, conn, _, _ := open(t)
-	for range 300 {
-		conn.InputTranscript("queued transcript")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		fixture := newFixtureOn(t, gptlivetest.NewMemServer)
+		conversation, conn, _ := openWithStart(t, fixture, &voice.Start{SessionID: "recording-1", Audio: make(chan audio.Frame), Out: fixture.output})
+		for range 300 {
+			conn.InputTranscript("queued transcript")
+		}
 
-	done := make(chan error, 1)
-	started := time.Now()
-	go func() { done <- conversation.Close() }()
-	conn.Expect(t, gptlivetest.SessionClose)
-	select {
-	case err := <-done:
-		t.Fatalf("Close returned before session.closed: %v", err)
-	case <-time.After(50 * time.Millisecond):
-	}
-	conn.SessionClosed()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("Close: %v", err)
+		done := make(chan error, 1)
+		started := time.Now()
+		go func() { done <- conversation.Close() }()
+		conn.Expect(t, gptlivetest.SessionClose)
+		select {
+		case err := <-done:
+			t.Fatalf("Close returned before session.closed: %v", err)
+		case <-time.After(50 * time.Millisecond):
 		}
-		if took := time.Since(started); took > 500*time.Millisecond {
-			t.Fatalf("Close took %v, want at most 500ms", took)
+		conn.SessionClosed()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			if took := time.Since(started); took > 500*time.Millisecond {
+				t.Fatalf("Close took %v, want at most 500ms", took)
+			}
+		case <-time.After(testWait):
+			t.Fatal("Close did not return")
 		}
-	case <-time.After(testWait):
-		t.Fatal("Close did not return")
-	}
+		for range conversation.Events() {
+		}
+	})
 }
 
 func TestOpeningContextCancellationClosesEvents(t *testing.T) {

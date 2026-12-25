@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive"
@@ -32,59 +33,60 @@ func loudIn(loud []int64, from, to int64) int {
 // answers came in later questions' answers and 12 never, and web had 30 measured words.
 func TestAWebQuestionWaitsForItsSearchsAnswer(t *testing.T) {
 	runParallel(t)
-	dir := writeQuestions(t, []string{"1-web.wav", "2-list.wav", "3-web.wav", "4-list.wav", "5-web.wav", "6-list.wav"}, 400)
-	out := filepath.Join(t.TempDir(), "run")
-	o := liveOptions(t, dir)
-	o.out, o.keep, o.searchWait = out, true, 20*time.Second
-	answers := map[int]*liveAnswer{
-		1: {words: 23, late: -1, reset: -1, ack: 3, search: 12000},
-		2: plainAnswer(3),
-		3: plainAnswer(5),
-		4: plainAnswer(3),
-		5: {words: 23, late: -1, reset: -1, ack: 3, search: -1},
-		6: plainAnswer(3),
-	}
-	_, report, _ := liveRun(t, o, newFakeListen(t), func(q int) *liveAnswer { return answers[q] })
-	kept := questionsKept(t, out)
-	if len(kept) != 5 {
-		t.Fatalf("the first session's questions.jsonl holds %+v, want five questions, the last 5-web.wav\n%s", kept, report)
-	}
-	loud := keptLoud(t, out)
-	ms := func(samples int64) float64 { return float64(samples) / timelinePerMS }
-	if n := loudIn(loud, kept[0].N, kept[1].N); n != 23 {
-		t.Errorf("1-web.wav's answer holds %d loud frames before 2-list.wav, want 23: the acknowledgement's 3 and, after the 12 s search, the answer's 20\n%s", n, report)
-	}
-	for _, k := range []int{1, 3} {
-		if gap := kept[k].N - lastLoudEnd(t, loud, kept[k].N); gap < 5000*timelinePerMS || gap > (5000+paceSlack)*timelinePerMS {
-			t.Errorf("%s started %.0f ms after the answer before it, want 5000 to %d", kept[k].Name, ms(gap), 5000+paceSlack)
+	synctest.Test(t, func(t *testing.T) {
+		dir := writeQuestions(t, []string{"1-web.wav", "2-list.wav", "3-web.wav", "4-list.wav", "5-web.wav", "6-list.wav"}, 400)
+		out := filepath.Join(t.TempDir(), "run")
+		o := liveOptions(t, dir)
+		o.out, o.keep, o.searchWait = out, true, 20*time.Second
+		answers := map[int]*liveAnswer{
+			1: {words: 23, late: -1, reset: -1, ack: 3, search: 12000},
+			2: plainAnswer(3),
+			3: plainAnswer(5),
+			4: plainAnswer(3),
+			5: {words: 23, late: -1, reset: -1, ack: 3, search: -1},
+			6: plainAnswer(3),
 		}
-	}
-	for k, q := range kept {
-		if (q.SearchTimeout != nil) != (k == 4) {
-			t.Errorf("%s: search_timeout %v, want one %v", q.Name, q.SearchTimeout, k == 4)
+		_, report, _ := liveRun(t, o, newFakeListen(t), func(q int) *liveAnswer { return answers[q] })
+		kept := questionsKept(t, out)
+		if len(kept) != 5 {
+			t.Fatalf("the first session's questions.jsonl holds %+v, want five questions, the last 5-web.wav\n%s", kept, report)
 		}
-	}
-	// The bound counts from where the stream was when the clip had played, which the feeder
-	// times on the wall clock and the test stream by its ticks.
-	if at := kept[4].SearchTimeout; at != nil {
-		if wait := *at - (kept[4].N + 400*timelinePerMS); wait < 19500*timelinePerMS || wait > (20000+paceSlack)*timelinePerMS {
-			t.Errorf("the run stopped waiting for 5-web.wav's search %.0f ms after its audio, want searchWait, 19500 to %d", ms(wait), 20000+paceSlack)
+		loud := keptLoud(t, out)
+		ms := func(samples int64) float64 { return float64(samples) / timelinePerMS }
+		if n := loudIn(loud, kept[0].N, kept[1].N); n != 23 {
+			t.Errorf("1-web.wav's answer holds %d loud frames before 2-list.wav, want 23: the acknowledgement's 3 and, after the 12 s search, the answer's 20\n%s", n, report)
 		}
-	}
-	if got := keptNames(t, filepath.Join(out, "session-2")); !slices.Equal(got, []string{"6-list.wav"}) {
-		t.Errorf("session-2 asked %v, want 6-list.wav, the question after the one whose search timed out", got)
-	}
-	data, err := os.ReadFile(filepath.Join(out, timelineEndFile))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var end timelineEndLine
-	if err := json.Unmarshal(data, &end); err != nil || len(end.Reopened) != 1 || !strings.HasPrefix(end.Reopened[0], "the search of 5-web.wav did not answer within 20s after ") || !slices.Equal(end.Asked, []int{5, 1}) {
-		t.Errorf("%s holds %s; want one reopen for 5-web.wav's search, and sessions that asked 5 and 1 questions", timelineEndFile, data)
-	}
-	if want := "\nsession 1: web: 3 asked; GPT-Live began a search in 2 of their answers; the run stopped waiting for the search's answer of 1: 5-web.wav\n"; !strings.Contains(report, want) {
-		t.Errorf("the report lacks %q:\n%s", want, report)
-	}
+		for _, k := range []int{1, 3} {
+			if gap := kept[k].N - lastLoudEnd(t, loud, kept[k].N); gap < 5000*timelinePerMS || gap > (5000+paceSlack)*timelinePerMS {
+				t.Errorf("%s started %.0f ms after the answer before it, want 5000 to %d", kept[k].Name, ms(gap), 5000+paceSlack)
+			}
+		}
+		for k, q := range kept {
+			if (q.SearchTimeout != nil) != (k == 4) {
+				t.Errorf("%s: search_timeout %v, want one %v", q.Name, q.SearchTimeout, k == 4)
+			}
+		}
+		// The bound counts from where the stream was when the clip had played.
+		if at := kept[4].SearchTimeout; at != nil {
+			if wait := *at - (kept[4].N + 400*timelinePerMS); wait < 19500*timelinePerMS || wait > (20000+paceSlack)*timelinePerMS {
+				t.Errorf("the run stopped waiting for 5-web.wav's search %.0f ms after its audio, want searchWait, 19500 to %d", ms(wait), 20000+paceSlack)
+			}
+		}
+		if got := keptNames(t, filepath.Join(out, "session-2")); !slices.Equal(got, []string{"6-list.wav"}) {
+			t.Errorf("session-2 asked %v, want 6-list.wav, the question after the one whose search timed out", got)
+		}
+		data, err := os.ReadFile(filepath.Join(out, timelineEndFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var end timelineEndLine
+		if err := json.Unmarshal(data, &end); err != nil || len(end.Reopened) != 1 || !strings.HasPrefix(end.Reopened[0], "the search of 5-web.wav did not answer within 20s after ") || !slices.Equal(end.Asked, []int{5, 1}) {
+			t.Errorf("%s holds %s; want one reopen for 5-web.wav's search, and sessions that asked 5 and 1 questions", timelineEndFile, data)
+		}
+		if want := "\nsession 1: web: 3 asked; GPT-Live began a search in 2 of their answers; the run stopped waiting for the search's answer of 1: 5-web.wav\n"; !strings.Contains(report, want) {
+			t.Errorf("the report lacks %q:\n%s", want, report)
+		}
+	})
 }
 
 // TestASearchsLateAnswerIsNotTheNextQuestions fails if, over GPT-Live's test server, a web
@@ -96,38 +98,38 @@ func TestAWebQuestionWaitsForItsSearchsAnswer(t *testing.T) {
 // searchWait 120 s, the control, it read UNKNOWN: list 0.
 func TestASearchsLateAnswerIsNotTheNextQuestions(t *testing.T) {
 	runParallel(t)
-	out := filepath.Join(t.TempDir(), "run")
-	o := liveOptions(t, writeQuestions(t, []string{"1-web.wav", "2-web.wav", "3-list.wav"}, 400))
-	// 3-list.wav gets no answer: 5 s of the wall clock (50 s of stream) shows it. 2-web.wav's
-	// answer must begin within the same wait, or 2-web.wav counts as unanswered and 3-list.wav
-	// plays in the first session: at 2 s, a held-up fake's answer that began more than 2 s after
-	// its question did that on CI (#299 at a85b3932), and a fake whose answer begins 2.1 s late
-	// does it every time.
-	o.out, o.keep, o.answerTimeout = out, true, 5*time.Second
-	deepgram := newFakeListen(t)
-	code, report, _ := liveRun(t, o, deepgram, func(q int) *liveAnswer {
-		switch q {
-		case 1:
-			return plainAnswer(110)
-		case 2:
-			return &liveAnswer{words: 113, late: -1, reset: -1, ack: 3, search: 97000}
+	synctest.Test(t, func(t *testing.T) {
+		out := filepath.Join(t.TempDir(), "run")
+		o := liveOptions(t, writeQuestions(t, []string{"1-web.wav", "2-web.wav", "3-list.wav"}, 400))
+		// 3-list.wav gets no answer: 5 s of the clock (50 s of stream) shows it. 2-web.wav's
+		// answer must begin within the same wait, or 2-web.wav counts as unanswered and 3-list.wav
+		// plays in the first session.
+		o.out, o.keep, o.answerTimeout = out, true, 5*time.Second
+		deepgram := newFakeListen(t)
+		code, report, _ := liveRun(t, o, deepgram, func(q int) *liveAnswer {
+			switch q {
+			case 1:
+				return plainAnswer(110)
+			case 2:
+				return &liveAnswer{words: 113, late: -1, reset: -1, ack: 3, search: 97000}
+			}
+			return nil
+		})
+		var stdout, stderr strings.Builder
+		rescored := scoreTimeline(t.Context(), &timelineOptions{score: out}, deepgram.client(), &stdout, &stderr)
+		if code == 0 || rescored == 0 {
+			t.Fatalf("an unanswered list question passed on a late web answer: live exit %d, -score exit %d\n%s\n%s", code, rescored, report, stdout.String())
 		}
-		return nil
+		if got := keptNames(t, out); !slices.Equal(got, []string{"1-web.wav", "2-web.wav"}) {
+			t.Errorf("the first session asked %v, want 1-web.wav and 2-web.wav: no question after a search timed out in the session that can still bring its answer", got)
+		}
+		if got := keptNames(t, filepath.Join(out, "session-2")); !slices.Equal(got, []string{"3-list.wav"}) {
+			t.Errorf("session-2 asked %v, want 3-list.wav", got)
+		}
+		if last := lastLine(stdout.String()); !strings.HasPrefix(last, "UNKNOWN: measured words by kind: list 0") {
+			t.Errorf("-score: %q, want UNKNOWN for list's 0 measured words\n%s", last, stdout.String())
+		}
 	})
-	var stdout, stderr strings.Builder
-	rescored := scoreTimeline(t.Context(), &timelineOptions{score: out}, deepgram.client(), &stdout, &stderr)
-	if code == 0 || rescored == 0 {
-		t.Fatalf("an unanswered list question passed on a late web answer: live exit %d, -score exit %d\n%s\n%s", code, rescored, report, stdout.String())
-	}
-	if got := keptNames(t, out); !slices.Equal(got, []string{"1-web.wav", "2-web.wav"}) {
-		t.Errorf("the first session asked %v, want 1-web.wav and 2-web.wav: no question after a search timed out in the session that can still bring its answer", got)
-	}
-	if got := keptNames(t, filepath.Join(out, "session-2")); !slices.Equal(got, []string{"3-list.wav"}) {
-		t.Errorf("session-2 asked %v, want 3-list.wav", got)
-	}
-	if last := lastLine(stdout.String()); !strings.HasPrefix(last, "UNKNOWN: measured words by kind: list 0") {
-		t.Errorf("-score: %q, want UNKNOWN for list's 0 measured words\n%s", last, stdout.String())
-	}
 }
 
 // lateWebAnswer keeps a session of 1-web.wav answered in 110 words, 2-web.wav answered "one sec"
@@ -274,22 +276,24 @@ func TestWordsAfterASearchTimedOutAreUnknown(t *testing.T) {
 func TestARunsLongAnalysisIsNotAMissingSession(t *testing.T) {
 	runParallel(t)
 	for _, delay := range []time.Duration{0, 4 * time.Second} {
-		o := liveOptions(t, writeQuestions(t, []string{"1-list.wav"}, 400))
-		deepgram := newFakeListen(t)
-		var once sync.Once
-		deepgram.edit = func(name string) (string, bool) {
-			once.Do(func() { time.Sleep(delay) })
-			return name, true
-		}
-		code, report, _ := liveRun(t, o, deepgram, func(q int) *liveAnswer {
-			if q == 1 {
-				return plainAnswer(110)
+		synctest.Test(t, func(t *testing.T) {
+			o := liveOptions(t, writeQuestions(t, []string{"1-list.wav"}, 400))
+			deepgram := newFakeListen(t)
+			var once sync.Once
+			deepgram.edit = func(name string) (string, bool) {
+				once.Do(func() { time.Sleep(delay) })
+				return name, true
 			}
-			return nil
+			code, report, _ := liveRun(t, o, deepgram, func(q int) *liveAnswer {
+				if q == 1 {
+					return plainAnswer(110)
+				}
+				return nil
+			})
+			if code != 0 {
+				t.Fatalf("Deepgram held up %v: exit %d; want PASS\n%s", delay, code, report)
+			}
 		})
-		if code != 0 {
-			t.Fatalf("Deepgram held up %v: exit %d; want PASS\n%s", delay, code, report)
-		}
 	}
 }
 
@@ -396,18 +400,22 @@ func keptNames(t *testing.T, dir string) []string {
 // answering 3,305 s into its one session, short of 3,600 s of stream.
 func TestAStalledSessionIsReopened(t *testing.T) {
 	runParallel(t)
-	checkReopen(t, &reopenCase{
-		newAnswers: true, first: []string{"1-list.wav", "2-list.wav", "3-list.wav", "4-list.wav"}, reopened: []string{"2-list.wav", "3-list.wav", "4-list.wav"},
-		ended: "3 questions in a row were not answered after ", verdict: "PASS: every measured word lies inside its window; list 112 measured, 0 unknown",
+	synctest.Test(t, func(t *testing.T) {
+		checkReopen(t, &reopenCase{
+			newAnswers: true, first: []string{"1-list.wav", "2-list.wav", "3-list.wav", "4-list.wav"}, reopened: []string{"2-list.wav", "3-list.wav", "4-list.wav"},
+			ended: "3 questions in a row were not answered after ", verdict: "PASS: every measured word lies inside its window; list 112 measured, 0 unknown",
+		})
 	})
 }
 
 // TestASessionGPTLiveClosesIsReopened: see TestAStalledSessionIsReopened.
 func TestASessionGPTLiveClosesIsReopened(t *testing.T) {
 	runParallel(t)
-	checkReopen(t, &reopenCase{
-		closes: true, newAnswers: true, first: []string{"1-list.wav", "2-list.wav"}, reopened: []string{"2-list.wav", "3-list.wav", "4-list.wav"},
-		ended: "the session ended after ", verdict: "PASS: every measured word lies inside its window; list 112 measured, 0 unknown",
+	synctest.Test(t, func(t *testing.T) {
+		checkReopen(t, &reopenCase{
+			closes: true, newAnswers: true, first: []string{"1-list.wav", "2-list.wav"}, reopened: []string{"2-list.wav", "3-list.wav", "4-list.wav"},
+			ended: "the session ended after ", verdict: "PASS: every measured word lies inside its window; list 112 measured, 0 unknown",
+		})
 	})
 }
 
@@ -421,20 +429,24 @@ func TestASessionGPTLiveClosesIsReopened(t *testing.T) {
 // connection, and must be named as one, with its cause, whatever its words.
 func TestALostConnectionIsReopenedAndSaysHow(t *testing.T) {
 	runParallel(t)
-	checkReopen(t, &reopenCase{
-		drops: true, newAnswers: true, first: []string{"1-list.wav", "2-list.wav"}, reopened: []string{"2-list.wav", "3-list.wav", "4-list.wav"},
-		ended: "the session ended (gptlive: Live connection ended: ", cause: true,
-		verdict: "PASS: every measured word lies inside its window; list 112 measured, 0 unknown",
+	synctest.Test(t, func(t *testing.T) {
+		checkReopen(t, &reopenCase{
+			drops: true, newAnswers: true, first: []string{"1-list.wav", "2-list.wav"}, reopened: []string{"2-list.wav", "3-list.wav", "4-list.wav"},
+			ended: "the session ended (gptlive: Live connection ended: ", cause: true,
+			verdict: "PASS: every measured word lies inside its window; list 112 measured, 0 unknown",
+		})
 	})
 }
 
 // TestANewSessionThatAnswersNothingEndsTheRun: see TestAStalledSessionIsReopened (the control).
 func TestANewSessionThatAnswersNothingEndsTheRun(t *testing.T) {
 	runParallel(t)
-	checkReopen(t, &reopenCase{
-		first: []string{"1-list.wav", "2-list.wav", "3-list.wav", "4-list.wav"}, reopened: []string{"2-list.wav", "3-list.wav", "4-list.wav"},
-		ended: "3 questions in a row were not answered after ", stop: "3 questions in a row were not answered after ",
-		verdict: "UNKNOWN: 3 questions in a row were not answered after ",
+	synctest.Test(t, func(t *testing.T) {
+		checkReopen(t, &reopenCase{
+			first: []string{"1-list.wav", "2-list.wav", "3-list.wav", "4-list.wav"}, reopened: []string{"2-list.wav", "3-list.wav", "4-list.wav"},
+			ended: "3 questions in a row were not answered after ", stop: "3 questions in a row were not answered after ",
+			verdict: "UNKNOWN: 3 questions in a row were not answered after ",
+		})
 	})
 }
 
@@ -460,17 +472,16 @@ func verdictIs(last, want string) bool {
 
 // checkReopen runs four list questions over GPT-Live's test server as tc says, and checks the
 // run's verdict live and under -score, each session's questions.jsonl and run-end.json, and that
-// both reports say why the first session ended, as run-end.json keeps it.
+// both reports say why the first session ended, as run-end.json keeps it. Call it in a
+// testing/synctest bubble (liveRun).
 func checkReopen(t *testing.T, tc *reopenCase) {
 	t.Helper()
 	out := filepath.Join(t.TempDir(), "run")
 	o := liveOptions(t, writeQuestions(t, []string{"1-list.wav", "2-list.wav", "3-list.wav", "4-list.wav"}, 400))
-	// Two seconds of the wall clock: three unanswered questions end the session in a few
-	// seconds, and an answer that comes, or GPT-Live's close, is seen well within it on a loaded
-	// machine (at one second, a held-up fake's answer to 3-list.wav came after it in 4 of 30 runs
-	// on two busy CPUs).
+	// Two seconds of the clock, 20 s of stream: three unanswered questions end the session in a
+	// few seconds of the clock.
 	o.out, o.keep, o.answerTimeout, o.playRate = out, true, 2*time.Second, timelineQuestionRate*liveSpeed
-	server, deepgram := gptlivetest.NewServer(t), newFakeListen(t)
+	server, deepgram := gptlivetest.NewMemServer(t), newFakeListen(t)
 	var stdout, stderr strings.Builder
 	done := make(chan int, 1)
 	finished := make(chan struct{})
@@ -480,7 +491,7 @@ func checkReopen(t *testing.T, tc *reopenCase) {
 	}()
 	deadlineAt := time.Now().Add(90 * time.Second)
 	// Each session is waited for within the run's 90 s, as liveRun does: the instrument opens
-	// the second only after closing the first, which a held-up machine can make slow.
+	// the second only after closing the first.
 	session := func(answerFor func(int) *liveAnswer) (*gptlivetest.Conn, chan int, chan struct{}) {
 		conn := server.ConnectionBefore(t, finished, time.Until(deadlineAt))
 		if conn == nil {
@@ -488,7 +499,7 @@ func checkReopen(t *testing.T, tc *reopenCase) {
 		}
 		conn.Start(t)
 		conn.Expect(t, gptlivetest.SessionUnmute)
-		conn.StreamEvery(t, gptlivetest.StreamDelta/liveSpeed)
+		streamLive(t, conn, liveSpeed)
 		heard, closed := make(chan int, 64), make(chan struct{})
 		go speakAnswers(t, conn, answerFor, heard, closed)
 		return conn, heard, closed
@@ -532,14 +543,9 @@ func checkReopen(t *testing.T, tc *reopenCase) {
 	if last := lastLine(stdout.String()); !verdictIs(last, tc.verdict) || code != map[bool]int{true: 0, false: 1}[strings.HasPrefix(tc.verdict, "PASS")] {
 		t.Fatalf("exit %d, verdict %q; want %q\n%s", code, last, tc.verdict, report)
 	}
-	// GPT-Live closes the first session once it has heard 2-list.wav; on a loaded machine the run
-	// can see that close only after 2-list.wav's wait for an answer is over and 3-list.wav began,
-	// which the close then cuts short (1 run in 10 on two busy CPUs). Either way the new session
-	// must ask again from 2-list.wav, the first left unanswered.
-	got := keptNames(t, out)
-	cut := append(slices.Clone(tc.first), "3-list.wav")
-	asked := slices.Equal(got, tc.first) || ((tc.closes || tc.drops) && slices.Equal(got, cut))
-	if !asked {
+	// GPT-Live closes the first session once it has heard 2-list.wav, while the run waits for its
+	// answer: the new session must ask again from 2-list.wav, the first left unanswered.
+	if got := keptNames(t, out); !slices.Equal(got, tc.first) {
 		t.Errorf("the first session asked %v, want %v", got, tc.first)
 	}
 	if got := keptNames(t, filepath.Join(out, "session-2")); !slices.Equal(got, tc.reopened) {
@@ -598,60 +604,62 @@ func parenthesised(s string) string {
 // them, so nothing showed why.
 func TestTheRunKeepsGPTLivesOtherEvents(t *testing.T) {
 	runParallel(t)
-	out := filepath.Join(t.TempDir(), "run")
-	o := liveOptions(t, writeQuestions(t, []string{"1-web.wav"}, 400))
-	o.out, o.keep = out, true
-	answer := &liveAnswer{words: 8, late: -1, reset: -1, ack: 3, search: 3000, events: []map[string]any{
-		{"type": "session.usage.updated", "usage": map[string]any{"seconds": 12}, "context_window": map[string]any{"usage_ratio": 0.42}},
-		{"type": "info", "code": "notice", "message": "a notice"},
-	}}
-	deepgram := newFakeListen(t)
-	_, report, _ := liveRun(t, o, deepgram, func(q int) *liveAnswer {
-		if q == 1 {
-			return answer
+	synctest.Test(t, func(t *testing.T) {
+		out := filepath.Join(t.TempDir(), "run")
+		o := liveOptions(t, writeQuestions(t, []string{"1-web.wav"}, 400))
+		o.out, o.keep = out, true
+		answer := &liveAnswer{words: 8, late: -1, reset: -1, ack: 3, search: 3000, events: []map[string]any{
+			{"type": "session.usage.updated", "usage": map[string]any{"seconds": 12}, "context_window": map[string]any{"usage_ratio": 0.42}},
+			{"type": "info", "code": "notice", "message": "a notice"},
+		}}
+		deepgram := newFakeListen(t)
+		_, report, _ := liveRun(t, o, deepgram, func(q int) *liveAnswer {
+			if q == 1 {
+				return answer
+			}
+			return nil
+		})
+		data, err := os.ReadFile(filepath.Join(out, timelineEventsFile))
+		if err != nil {
+			t.Fatal(err)
 		}
-		return nil
+		var types []string
+		for _, line := range bytes.Split(bytes.TrimSpace(data), []byte("\n")) {
+			var e struct {
+				N     *int64 `json:"n"`
+				Event struct {
+					Type string `json:"type"`
+				} `json:"event"`
+			}
+			if err := json.Unmarshal(line, &e); err != nil || e.N == nil {
+				t.Fatalf("%s line %q: %v, or no n", timelineEventsFile, line, err)
+			}
+			types = append(types, e.Event.Type)
+		}
+		for _, want := range []string{"session.started", "session.usage.updated", "info", "session.delegation.created", "response.event", "session.closed"} {
+			if !slices.Contains(types, want) {
+				t.Errorf("%s holds %v, no %s", timelineEventsFile, types, want)
+			}
+		}
+		wants := []string{
+			"\nGPT-Live context window: usage_ratio last 0.42 at ",
+			"\nGPT-Live searches: 1 created, 1 ended (0 failed or incomplete), 0 never ended\n",
+			"\nGPT-Live info \"notice\" (a notice) at ",
+			"\nGPT-Live session.closed: reason none given at ",
+		}
+		for _, want := range wants {
+			if !strings.Contains(report, want) {
+				t.Errorf("the live report lacks %q:\n%s", want, report)
+			}
+		}
+		var stdout, stderr strings.Builder
+		scoreTimeline(t.Context(), &timelineOptions{score: out}, deepgram.client(), &stdout, &stderr)
+		for _, want := range wants {
+			if !strings.Contains(stdout.String(), want) {
+				t.Errorf("-score's report lacks %q:\n%s", want, stdout.String())
+			}
+		}
 	})
-	data, err := os.ReadFile(filepath.Join(out, timelineEventsFile))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var types []string
-	for _, line := range bytes.Split(bytes.TrimSpace(data), []byte("\n")) {
-		var e struct {
-			N     *int64 `json:"n"`
-			Event struct {
-				Type string `json:"type"`
-			} `json:"event"`
-		}
-		if err := json.Unmarshal(line, &e); err != nil || e.N == nil {
-			t.Fatalf("%s line %q: %v, or no n", timelineEventsFile, line, err)
-		}
-		types = append(types, e.Event.Type)
-	}
-	for _, want := range []string{"session.started", "session.usage.updated", "info", "session.delegation.created", "response.event", "session.closed"} {
-		if !slices.Contains(types, want) {
-			t.Errorf("%s holds %v, no %s", timelineEventsFile, types, want)
-		}
-	}
-	wants := []string{
-		"\nGPT-Live context window: usage_ratio last 0.42 at ",
-		"\nGPT-Live searches: 1 created, 1 ended (0 failed or incomplete), 0 never ended\n",
-		"\nGPT-Live info \"notice\" (a notice) at ",
-		"\nGPT-Live session.closed: reason none given at ",
-	}
-	for _, want := range wants {
-		if !strings.Contains(report, want) {
-			t.Errorf("the live report lacks %q:\n%s", want, report)
-		}
-	}
-	var stdout, stderr strings.Builder
-	scoreTimeline(t.Context(), &timelineOptions{score: out}, deepgram.client(), &stdout, &stderr)
-	for _, want := range wants {
-		if !strings.Contains(stdout.String(), want) {
-			t.Errorf("-score's report lacks %q:\n%s", want, stdout.String())
-		}
-	}
 }
 
 // TestEveryKeptSessionMustBeNamed fails if -score of a kept run passes, or reads at all, a
@@ -836,61 +844,61 @@ func TestASessionThatEndsAfterItsLastQuestionIsNoShortEnd(t *testing.T) {
 // before the answers before them, and most were recorded as barge.
 func TestTheWakeWordsAcknowledgementIsNotTheAnswer(t *testing.T) {
 	runParallel(t)
-	// 6,000 ms clips: the fake's reply to the wake word, queued as it hears the clip begin, plays
-	// well inside the clip however slow the test's scheduler is, as GPT-Live's does (about 1.7 s
-	// into a 4 to 6 s question in the D23 run).
-	const clip = 6000
-	dir := writeQuestions(t, []string{"1-list.wav", "2-back.wav", "3-barge.wav"}, clip)
-	writeTone(t, filepath.Join(dir, timelineInterruptName), 400)
-	out := filepath.Join(t.TempDir(), "run")
-	o := liveOptions(t, dir)
-	o.out, o.keep = out, true
-	answers := map[int]*liveAnswer{
-		1: {words: 5, late: -1, reset: -1, wake: true, delay: 3000},
-		2: {words: 3, late: -1, reset: -1, wake: true, delay: 1000},
-		3: {words: 60, late: -1, reset: -1, wake: true, delay: 2000},
-	}
-	_, report, _ := liveRun(t, o, newFakeListen(t), func(q int) *liveAnswer { return answers[q] })
-	kept := questionsKept(t, out)
-	var kinds []string
-	for _, q := range kept {
-		kinds = append(kinds, q.Kind)
-	}
-	if !slices.Equal(kinds, []string{kindList, kindBack, kindBarge}) {
-		t.Fatalf("questions.jsonl records kinds %v, want list, back, barge: a reply to the back question's wake word is not the list answer going on\n%s", kinds, report)
-	}
-	loud := keptLoud(t, out)
-	ms := func(samples int64) float64 { return float64(samples) / timelinePerMS }
-	if n := loudIn(loud, kept[0].N, kept[1].N); n != 6 {
-		t.Errorf("1-list.wav's answer holds %d loud frames before 2-back.wav, want 6: the reply to its wake word and its 5-word answer", n)
-	}
-	if gap := kept[1].N - lastLoudEnd(t, loud, kept[1].N); gap < 2000*timelinePerMS || gap > (2000+paceSlack)*timelinePerMS {
-		t.Errorf("2-back.wav started %.0f ms after the answer before it, want 2000 to %d", ms(gap), 2000+paceSlack)
-	}
-	if kept[2].Interrupt == nil {
-		t.Fatal("questions.jsonl records no interrupt for 3-barge.wav")
-	}
-	// The fake names each word by its tone's amplitude (3000 + 10*id), the reply to the wake
-	// word's id one below the answer's first word's: the frames are found by what they say, not
-	// by where a starved test clock would put them (Sol's review of PR #277).
-	reply := firstLoudFrom(t, loud, kept[2].N)
-	answerStart := firstLoudFrom(t, loud, reply+timelineFrame)
-	if keptAmp(t, out, answerStart) != keptAmp(t, out, reply)+10 {
-		t.Fatalf("3-barge.wav's first loud frames at %.0f and %.0f ms say words of amplitude %d and %d, want the reply to the wake word and then the answer's first word",
-			ms(reply-kept[2].N), ms(answerStart-kept[2].N), keptAmp(t, out, reply), keptAmp(t, out, answerStart))
-	}
-	if reply >= kept[2].N+clip*timelinePerMS {
-		t.Errorf("the reply to 3-barge.wav's wake word came %.0f ms after the question began, past its %d ms clip: the fake was held up", ms(reply-kept[2].N), clip)
-	}
-	if gap := *kept[2].Interrupt - answerStart; gap < 4000*timelinePerMS || gap > (4000+paceSlack)*timelinePerMS {
-		t.Errorf("interrupt.wav started %.0f ms after the barge answer's first loud frame (the reply to the wake word %.0f ms before it), want 4000 to %d", ms(gap), ms(answerStart-reply), 4000+paceSlack)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		// 6,000 ms clips: the fake's reply to the wake word, queued as it hears the clip begin, plays
+		// well inside the clip however slow the test's scheduler is, as GPT-Live's does (about 1.7 s
+		// into a 4 to 6 s question in the D23 run).
+		const clip = 6000
+		dir := writeQuestions(t, []string{"1-list.wav", "2-back.wav", "3-barge.wav"}, clip)
+		writeTone(t, filepath.Join(dir, timelineInterruptName), 400)
+		out := filepath.Join(t.TempDir(), "run")
+		o := liveOptions(t, dir)
+		o.out, o.keep = out, true
+		answers := map[int]*liveAnswer{
+			1: {words: 5, late: -1, reset: -1, wake: true, delay: 3000},
+			2: {words: 3, late: -1, reset: -1, wake: true, delay: 1000},
+			3: {words: 60, late: -1, reset: -1, wake: true, delay: 2000},
+		}
+		_, report, _ := liveRun(t, o, newFakeListen(t), func(q int) *liveAnswer { return answers[q] })
+		kept := questionsKept(t, out)
+		var kinds []string
+		for _, q := range kept {
+			kinds = append(kinds, q.Kind)
+		}
+		if !slices.Equal(kinds, []string{kindList, kindBack, kindBarge}) {
+			t.Fatalf("questions.jsonl records kinds %v, want list, back, barge: a reply to the back question's wake word is not the list answer going on\n%s", kinds, report)
+		}
+		loud := keptLoud(t, out)
+		ms := func(samples int64) float64 { return float64(samples) / timelinePerMS }
+		if n := loudIn(loud, kept[0].N, kept[1].N); n != 6 {
+			t.Errorf("1-list.wav's answer holds %d loud frames before 2-back.wav, want 6: the reply to its wake word and its 5-word answer", n)
+		}
+		if gap := kept[1].N - lastLoudEnd(t, loud, kept[1].N); gap < 2000*timelinePerMS || gap > (2000+paceSlack)*timelinePerMS {
+			t.Errorf("2-back.wav started %.0f ms after the answer before it, want 2000 to %d", ms(gap), 2000+paceSlack)
+		}
+		if kept[2].Interrupt == nil {
+			t.Fatal("questions.jsonl records no interrupt for 3-barge.wav")
+		}
+		// The fake names each word by its tone's amplitude (3000 + 10*id), the reply to the wake
+		// word's id one below the answer's first word's: the frames are found by what they say, not
+		// by where a starved test clock would put them (Sol's review of PR #277).
+		reply := firstLoudFrom(t, loud, kept[2].N)
+		answerStart := firstLoudFrom(t, loud, reply+timelineFrame)
+		if keptAmp(t, out, answerStart) != keptAmp(t, out, reply)+10 {
+			t.Fatalf("3-barge.wav's first loud frames at %.0f and %.0f ms say words of amplitude %d and %d, want the reply to the wake word and then the answer's first word",
+				ms(reply-kept[2].N), ms(answerStart-kept[2].N), keptAmp(t, out, reply), keptAmp(t, out, answerStart))
+		}
+		if reply >= kept[2].N+clip*timelinePerMS {
+			t.Errorf("the reply to 3-barge.wav's wake word came %.0f ms after the question began, past its %d ms clip: the fake was held up", ms(reply-kept[2].N), clip)
+		}
+		if gap := *kept[2].Interrupt - answerStart; gap < 4000*timelinePerMS || gap > (4000+paceSlack)*timelinePerMS {
+			t.Errorf("interrupt.wav started %.0f ms after the barge answer's first loud frame (the reply to the wake word %.0f ms before it), want 4000 to %d", ms(gap), ms(answerStart-reply), 4000+paceSlack)
+		}
+	})
 }
 
 // paceSlack is how late, in ms of stream, a live test's step may come past its rule: the run
-// places each step where the stream was when it played it, and at liveSpeed 10 ms of the wall
-// clock is 100 ms of stream. With 100, main 7bd85fc2 failed 4 of 30 runs under load (a back
-// question 2,180 ms after the answer before it); with 500, this branch failed 1 run in 30 on two
-// CPUs that two busy loops shared (a list question 5,980 ms after the answer before it). The
-// faults the bounds guard are 3,000 ms away: a back question that waits 5,000 ms, not 2,000.
-const paceSlack = 1000
+// reads the stream as each 100 ms delta arrives, so it takes a step at the first delta at or past
+// its rule, and records where the stream was then. A live test runs in a testing/synctest
+// bubble, so no host's load adds to it.
+const paceSlack = 100

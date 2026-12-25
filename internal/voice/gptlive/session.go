@@ -110,6 +110,17 @@ type Config struct {
 	// goroutine while the session's state is locked, so it must not block or
 	// call the conversation. The unit sets none.
 	Trace func(TraceEvent)
+	// OpenBound gives each of Open's two waits a context of Open's that ends
+	// d after the wait began: the connection's handshake, for
+	// handshakeTimeout, and session.started, for startTimeout. nil is
+	// context.WithTimeout, on the wall clock. The websocket dialer ends the
+	// HTTP upgrade at that context's deadline, not at its cancellation. Tests
+	// set it.
+	OpenBound func(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc)
+	// Dial, when set, makes the session's connection in place of the network
+	// and any proxy, as an in-memory test server needs (memnet). The unit
+	// sets none.
+	Dial func(ctx context.Context, network, address string) (net.Conn, error)
 }
 
 // TraceKind says what a TraceEvent is.
@@ -179,7 +190,14 @@ func New(cfg *Config) (*Voice, error) {
 	}
 	c.ReasoningEffort = cmp.Or(c.ReasoningEffort, DefaultReasoningEffort)
 	c.ServiceTier = cmp.Or(c.ServiceTier, DefaultServiceTier)
-	return &Voice{cfg: c, dialer: websocket.Dialer{HandshakeTimeout: handshakeTimeout, Proxy: http.ProxyFromEnvironment}}, nil
+	if c.OpenBound == nil {
+		c.OpenBound = context.WithTimeout
+	}
+	dialer := websocket.Dialer{Proxy: http.ProxyFromEnvironment}
+	if c.Dial != nil {
+		dialer.NetDialContext, dialer.Proxy = c.Dial, nil
+	}
+	return &Voice{cfg: c, dialer: dialer}, nil
 }
 
 func (*Voice) Engine() string     { return "gptlive" }
@@ -197,7 +215,9 @@ func (v *Voice) Open(ctx context.Context, start *voice.Start) (voice.Conversatio
 	if err != nil {
 		return nil, fmt.Errorf("gptlive: access token: %w", err)
 	}
-	conn, response, err := v.dialer.DialContext(ctx, v.cfg.URL, http.Header{"Authorization": {"Bearer " + token}})
+	dialing, endDial := v.cfg.OpenBound(ctx, handshakeTimeout)
+	conn, response, err := v.dialer.DialContext(dialing, v.cfg.URL, http.Header{"Authorization": {"Bearer " + token}})
+	endDial()
 	if err != nil {
 		if response != nil {
 			return nil, fmt.Errorf("gptlive: connect: HTTP %d: %w", response.StatusCode, err)
@@ -234,8 +254,8 @@ func (v *Voice) Open(ctx context.Context, start *voice.Start) (voice.Conversatio
 		return nil, fmt.Errorf("gptlive: start: %w", err)
 	}
 
-	timer := time.NewTimer(startTimeout)
-	defer timer.Stop()
+	starting, endStart := v.cfg.OpenBound(ctx, startTimeout)
+	defer endStart()
 	select {
 	case <-s.started:
 		if s.ctx.Err() != nil {
@@ -246,13 +266,14 @@ func (v *Voice) Open(ctx context.Context, start *voice.Start) (voice.Conversatio
 	case err := <-s.startErr:
 		s.finish(err)
 		return nil, fmt.Errorf("gptlive: start: %w", err)
-	case <-ctx.Done():
-		s.finish(ctx.Err())
-		return nil, ctx.Err()
-	case <-timer.C:
-		err := errors.New("gptlive: no session.started")
-		s.finish(err)
-		return nil, err
+	case <-starting.Done():
+		if err := ctx.Err(); err != nil {
+			s.finish(err)
+			return nil, err
+		}
+		noStart := fmt.Errorf("gptlive: no session.started: %w", context.Cause(starting))
+		s.finish(noStart)
+		return nil, noStart
 	}
 }
 
@@ -273,13 +294,15 @@ type session struct {
 	cancel context.CancelFunc
 	trace  func(TraceEvent) // Config.Trace; set before the reader starts
 
-	writer    chan struct{}
-	closeOnce sync.Once
+	writer chan struct{}
+	// tearing and tornDown run the session's teardown once (teardown).
+	tearing   atomic.Bool
+	tornDown  chan struct{}
 	started   chan struct{}
 	startErr  chan error
 	startOnce sync.Once
 	closedAck chan struct{}
-	// clock runs Close's budget: the wall clock (wallClock), or a test's.
+	// clock runs Close's budget: the wall clock (voice.WallClock), or a test's.
 	clock voice.LoopTime
 
 	mu            sync.Mutex
@@ -664,7 +687,8 @@ func newSession(parent context.Context, start *voice.Start, conn *websocket.Conn
 		started:     make(chan struct{}),
 		startErr:    make(chan error, 1),
 		closedAck:   make(chan struct{}),
-		clock:       wallClock{},
+		tornDown:    make(chan struct{}),
+		clock:       voice.WallClock{},
 		ready:       make(chan struct{}),
 		recent:      make([]recentDelta, 0, 2),
 		reset:       -1,
@@ -2013,7 +2037,7 @@ func (s *session) Close() error {
 	done := make(chan error, 1)
 	go func() {
 		var result error
-		s.closeOnce.Do(func() {
+		s.teardown(func() {
 			result = s.trySendCloseFor(min(100*time.Millisecond, deadline.Sub(s.clock.Now())))
 			if result == nil {
 				select {
@@ -2139,15 +2163,6 @@ func (s *session) trySendCloseFor(timeout time.Duration) error {
 	return s.conn.WriteJSON(simpleEvent{Type: evSessionClose})
 }
 
-// wallClock is a session's clock outside a test: the time package's.
-type wallClock struct{}
-
-func (wallClock) Now() time.Time { return time.Now() }
-
-func (wallClock) AfterFunc(d time.Duration, f func()) interface{ Stop() bool } {
-	return time.AfterFunc(d, f)
-}
-
 func (s *session) emit(event *voice.TalkEvent) {
 	s.eventMu.Lock()
 	if !s.eventClosing {
@@ -2178,7 +2193,20 @@ func (s *session) forwardEvents() {
 }
 
 func (s *session) finish(err error) {
-	s.closeOnce.Do(func() { s.finishLocked(err) })
+	s.teardown(func() { s.finishLocked(err) })
+}
+
+// teardown runs f the first time Close or finish gets here, and has every later caller wait
+// until it has run, as sync.Once does. The wait is on a channel, not a mutex: a test runs
+// sessions in a testing/synctest bubble, whose clock stands still while a goroutine waits on
+// a mutex, and the teardown under way can wait on that clock (Close's budget).
+func (s *session) teardown(f func()) {
+	if !s.tearing.CompareAndSwap(false, true) {
+		<-s.tornDown
+		return
+	}
+	defer close(s.tornDown)
+	f()
 }
 
 func (s *session) finishLocked(err error) {

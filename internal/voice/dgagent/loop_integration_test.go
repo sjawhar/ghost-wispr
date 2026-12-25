@@ -19,6 +19,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
+	"github.com/sjawhar/ghost-wispr/internal/fakeclock"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/server"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
@@ -37,59 +38,6 @@ const integrationWait = 60 * time.Second
 // its last speech while its voice still works (a call not yet answered and
 // spoken): the exchange then ends, and a later answer is held.
 const workEnds = 61 * time.Second
-
-type integrationClock struct {
-	mu     sync.Mutex
-	now    time.Time
-	timers []*integrationTimer
-}
-type integrationTimer struct {
-	clock *integrationClock
-	at    time.Time
-	fn    func()
-	done  bool
-}
-
-func (c *integrationClock) Now() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.now }
-func (c *integrationClock) AfterFunc(d time.Duration, fn func()) interface{ Stop() bool } {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	t := &integrationTimer{clock: c, at: c.now.Add(d), fn: fn}
-	c.timers = append(c.timers, t)
-	return t
-}
-func (t *integrationTimer) Stop() bool {
-	t.clock.mu.Lock()
-	defer t.clock.mu.Unlock()
-	active := !t.done
-	t.done = true
-	return active
-}
-func (c *integrationClock) advance(d time.Duration) {
-	c.mu.Lock()
-	target := c.now.Add(d)
-	for {
-		var next *integrationTimer
-		for _, t := range c.timers {
-			if !t.done && !t.at.After(target) && (next == nil || t.at.Before(next.at)) {
-				next = t
-			}
-		}
-		if next == nil {
-			break
-		}
-		next.done = true
-		if next.at.After(c.now) {
-			c.now = next.at
-		}
-		c.mu.Unlock()
-		next.fn()
-		c.mu.Lock()
-	}
-	c.now = target
-	c.timers = slices.DeleteFunc(c.timers, func(t *integrationTimer) bool { return t.done })
-	c.mu.Unlock()
-}
 
 // integrationDevice takes each frame as fast as a 48 kHz device plays it and
 // holds none: its account (Delay) is 0, which settles a frame once the stream
@@ -289,7 +237,7 @@ func integrationEventually(t *testing.T, what string, ok func() bool) {
 
 type integrationRig struct {
 	t          *testing.T
-	clock      *integrationClock
+	clock      *fakeclock.Clock
 	server     *dgagenttest.Server
 	store      *storage.SQLiteStore
 	out        *audio.Output
@@ -304,7 +252,7 @@ type integrationRig struct {
 
 func newIntegrationRig(t *testing.T, functions voice.Tools) *integrationRig {
 	t.Helper()
-	r := &integrationRig{t: t, clock: &integrationClock{now: time.Now()}, server: dgagenttest.NewServer(t), tools: newIntegrationTools()}
+	r := &integrationRig{t: t, clock: fakeclock.New(t, time.Now()), server: dgagenttest.NewServer(t), tools: newIntegrationTools()}
 	if functions == nil {
 		functions = r.tools
 	}
@@ -436,7 +384,7 @@ func (r *integrationRig) barrier(t *testing.T, c *integrationConn, id string) {
 func (r *integrationRig) endExchange(t *testing.T, c *integrationConn) {
 	t.Helper()
 	integrationEventually(t, "the session's calls to settle", func() bool { return c.observed.Pending() == 0 })
-	r.clock.advance(11 * time.Second)
+	r.clock.Advance(11 * time.Second)
 	select {
 	case <-c.Done():
 	case <-time.After(integrationWait):
@@ -569,7 +517,7 @@ func TestUnheardAnswerWordsAreHeld(t *testing.T) {
 				conn.ConversationText("assistant", "One more check.")
 				integrationEventually(t, "the sentence after the response", func() bool { return conn.observed.count(voice.Said) > n })
 			}
-			r.clock.advance(workEnds)
+			r.clock.Advance(workEnds)
 			integrationEventually(t, "the exchange to hold the session's audio", conn.observed.isHeld)
 			n := conn.observed.count(voice.Said)
 			conn.ConversationText("assistant", "The bridge is ready.")
@@ -595,7 +543,7 @@ func TestUnheardAnswerWordsAreHeld(t *testing.T) {
 			integrationEventually(t, "the loop to hold the late words", func() bool {
 				return conn.has(dgagenttest.UpdatePrompt, "The room has not heard this answer")
 			})
-			r.clock.advance(time.Second)
+			r.clock.Advance(time.Second)
 			integrationEventually(t, "the late words recorded", func() bool { return r.saidRow("The bridge is ready.") != nil })
 			if heard := r.saidRow("Let me check."); heard == nil || heard.Held || heard.Status != "" {
 				t.Fatalf("the reply the room heard is recorded %+v, want it heard", heard)
@@ -614,7 +562,7 @@ func TestALateAnswerIsHeldAndPlaysOnGoAhead(t *testing.T) {
 	r.call()
 	c.answer(t, "Let me check.")
 	integrationEventually(t, "the loop to record the first answer", func() bool { return r.spokenCount() > 0 })
-	r.clock.advance(workEnds)
+	r.clock.Advance(workEnds)
 	integrationEventually(t, "exchange hold", c.observed.isHeld)
 	r.tools.result("first") <- tools.Result{Output: `{"status":"ready"}`, Status: tools.StatusOK}
 	integrationEventually(t, "function response", func() bool { return c.has(dgagenttest.FunctionCallResponse, "first") })
@@ -627,7 +575,7 @@ func TestALateAnswerIsHeldAndPlaysOnGoAhead(t *testing.T) {
 	integrationEventually(t, "the loop to hold the late words", func() bool {
 		return c.has(dgagenttest.UpdatePrompt, "The room has not heard this answer")
 	})
-	r.clock.advance(time.Second)
+	r.clock.Advance(time.Second)
 	integrationEventually(t, "late result held", func() bool { return r.held("The bridge is ready.") })
 	time.Sleep(300 * time.Millisecond)
 	if r.startsCount() != before {
@@ -646,7 +594,7 @@ func TestAChainedLateCallKeepsItsExchange(t *testing.T) {
 	first := r.wake("what is happening with INFRA-1027?")
 	first.call("first")
 	one := r.call()
-	r.clock.advance(workEnds)
+	r.clock.Advance(workEnds)
 	integrationEventually(t, "first exchange hold", first.observed.isHeld)
 	second := r.wake("and what is the budget?")
 	r.tools.result("first") <- tools.Result{Output: `{}`, Status: tools.StatusOK}
