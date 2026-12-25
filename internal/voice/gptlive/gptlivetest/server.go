@@ -136,8 +136,7 @@ func NewMemServer(t testing.TB) *Server {
 	t.Helper()
 	listener := memnet.Listen()
 	s := &Server{t: t, conns: make(chan *Conn, 4), dial: listener.Dial}
-	s.http = httptest.NewUnstartedServer(http.HandlerFunc(s.serveHTTP))
-	s.http.Listener = listener
+	s.http = &httptest.Server{Listener: listener, Config: &http.Server{Handler: http.HandlerFunc(s.serveHTTP)}}
 	s.http.Start()
 	t.Cleanup(s.http.Close)
 	return s

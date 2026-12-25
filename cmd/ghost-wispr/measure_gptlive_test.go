@@ -272,8 +272,7 @@ func (f *fakeListen) client() *timelineDeepgram {
 func memHTTPServer(t *testing.T, handler http.Handler) (*httptest.Server, *http.Client) {
 	t.Helper()
 	listener := memnet.Listen()
-	srv := httptest.NewUnstartedServer(handler)
-	srv.Listener = listener
+	srv := &httptest.Server{Listener: listener, Config: &http.Server{Handler: handler}}
 	srv.Start()
 	transport := &http.Transport{DialContext: listener.Dial}
 	t.Cleanup(srv.Close)
