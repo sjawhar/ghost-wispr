@@ -35,7 +35,10 @@ var consentEvents = []struct {
 // audio flowing, the tap's ring holding audio from before it, or a function
 // call running. Each row runs in a testing/synctest bubble (bubbleRig), so
 // the 500 ms count every wait on a timer and no time the host ran the loop
-// late.
+// late. A timer wait that the close path reaches under the loop's lock
+// (l.mu) fails this test as `panic: test timed out`, not by name, since a
+// goroutine waiting on a mutex holds the bubble's clock still: on such a
+// timeout, look first for a wait added under the lock.
 func TestExchangeClosesOnEveryConsentEvent(t *testing.T) {
 	runParallel(t)
 	for _, ev := range consentEvents {
