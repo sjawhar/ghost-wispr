@@ -370,10 +370,10 @@ func TestCloseResetsTheSocketBeforeAnyWait(t *testing.T) {
 
 // TestALaterFinishReturnsWhenTheFirstPanics fails if a later call of a
 // session's finish waits forever, or panics, once the first call has
-// panicked: the first call closes the session's finished channel in a
-// defer, as sync.Once.Do let a later caller return.
+// panicked: finish runs on a voice.Once, which lets a later caller go once
+// the first call has returned, a panic included, as sync.Once.Do did.
 func TestALaterFinishReturnsWhenTheFirstPanics(t *testing.T) {
-	s := &session{finished: make(chan struct{}), cancel: func() { panic("first") }}
+	s := &session{finishOnce: voice.NewOnce(), cancel: func() { panic("first") }}
 	got := func() (p any) {
 		defer func() { p = recover() }()
 		s.finish(nil)

@@ -1898,25 +1898,6 @@ func (ex *loopExchange) calling() bool {
 	return false
 }
 
-// onceAwaited is sync.OnceFunc(f) whose later callers wait on a channel, not
-// on a mutex, until the first call of f has returned: a test runs the loop in
-// a testing/synctest bubble, whose clock stands still while a goroutine waits
-// on a mutex, and f can wait on that clock (a closing talk's finish waits up
-// to loopSaveWait). Unlike sync.OnceFunc, a panic in f reaches only the first
-// caller.
-func onceAwaited(f func()) func() {
-	var began atomic.Bool
-	done := make(chan struct{})
-	return func() {
-		if !began.CompareAndSwap(false, true) {
-			<-done
-			return
-		}
-		defer close(done)
-		f()
-	}
-}
-
 // weakly is a timer's function that runs f on p and holds p only weakly:
 // once nothing else holds p, it does not run. A stopped timer stays in the
 // runtime's timer heap, its function with it, until its own time comes or

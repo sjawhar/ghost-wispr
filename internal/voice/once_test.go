@@ -6,16 +6,19 @@ import (
 	"time"
 )
 
-// TestOnceAwaitedLetsLaterCallersGoWhenTheFirstPanics fails if a later call
-// of onceAwaited's func waits forever, panics or runs f again once the first
-// call of f has panicked: the first call closes its channel in a defer, so a
-// panic reaches only the first caller.
-func TestOnceAwaitedLetsLaterCallersGoWhenTheFirstPanics(t *testing.T) {
+// TestOnceLetsLaterCallersGoWhenTheFirstPanics fails if a later call of a
+// Once's Do waits forever, panics or runs f again once the first call of f
+// has panicked: the first call closes the channel in a defer, so a panic
+// reaches only the first caller.
+func TestOnceLetsLaterCallersGoWhenTheFirstPanics(t *testing.T) {
 	runs := 0
-	f := onceAwaited(func() {
-		runs++
-		panic("first")
-	})
+	once := NewOnce()
+	f := func() {
+		once.Do(func() {
+			runs++
+			panic("first")
+		})
+	}
 	got := func() (p any) {
 		defer func() { p = recover() }()
 		f()
@@ -42,14 +45,15 @@ func TestOnceAwaitedLetsLaterCallersGoWhenTheFirstPanics(t *testing.T) {
 	}
 }
 
-// TestOnceAwaitedLaterCallersWaitDurablyForTheFirst fails if a later call
-// returns before the first call of f has, or waits in a way a
-// testing/synctest bubble does not count as blocked (a mutex, as
-// sync.OnceFunc's): synctest.Wait then never returns, and the test hangs.
-func TestOnceAwaitedLaterCallersWaitDurablyForTheFirst(t *testing.T) {
+// TestOnceLaterCallersWaitDurablyForTheFirst fails if a later call of a
+// Once's Do returns before the first call of f has, or waits in a way a
+// testing/synctest bubble does not count as blocked (a mutex, as sync.Once's):
+// synctest.Wait then never returns, and the test hangs.
+func TestOnceLaterCallersWaitDurablyForTheFirst(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		release := make(chan struct{})
-		f := onceAwaited(func() { <-release })
+		once := NewOnce()
+		f := func() { once.Do(func() { <-release }) }
 		go f()
 		synctest.Wait()
 		returned := make(chan struct{})
