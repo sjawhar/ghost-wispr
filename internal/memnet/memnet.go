@@ -2,7 +2,7 @@
 // connections are net.Pipe pairs. A goroutine blocked on one is durably
 // blocked inside a testing/synctest bubble, as one blocked on a socket is not,
 // so a bubble's fake clock can move while a client and a server wait on each
-// other. Make the listener inside the bubble that uses it.
+// other. A bubble that uses a listener must make it inside the bubble.
 package memnet
 
 import (

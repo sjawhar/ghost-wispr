@@ -13,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -25,6 +24,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/sjawhar/ghost-wispr/internal/memnet"
 )
 
 // measureSend is one send of the measuring bot's output: the clock's time
@@ -637,43 +638,15 @@ func (s *measureSpy) deadlines() []time.Time {
 	return slices.Clone(s.by)
 }
 
-// measurePipeListener gives an http.Server one connection, then nothing
-// until it is closed.
-type measurePipeListener struct {
-	conns  chan net.Conn
-	closed chan struct{}
-	once   sync.Once
-}
-
-func (l *measurePipeListener) Accept() (net.Conn, error) {
-	select {
-	case c := <-l.conns:
-		return c, nil
-	case <-l.closed:
-		return nil, net.ErrClosed
-	}
-}
-
-func (l *measurePipeListener) Close() error {
-	l.once.Do(func() { close(l.closed) })
-	return nil
-}
-
-func (l *measurePipeListener) Addr() net.Addr { return &net.UnixAddr{Name: "pipe", Net: "pipe"} }
-
 // measurePipeBot connects to sock, at path, a bot that reads nothing, over
-// a net.Pipe, which holds each write until its other end reads.
+// an in-memory connection (memnet), which holds each write until its other
+// end reads.
 func measurePipeBot(t *testing.T, sock *audioSocket, path string) {
 	t.Helper()
-	srvEnd, botEnd := net.Pipe()
-	ln := &measurePipeListener{conns: make(chan net.Conn, 1), closed: make(chan struct{})}
-	ln.conns <- srvEnd
+	ln := memnet.Listen()
 	srv := &http.Server{Handler: sock, ReadHeaderTimeout: 5 * time.Second}
 	go func() { _ = srv.Serve(ln) }()
-	d := websocket.Dialer{
-		NetDialContext:   func(context.Context, string, string) (net.Conn, error) { return botEnd, nil },
-		HandshakeTimeout: 5 * time.Second,
-	}
+	d := websocket.Dialer{NetDialContext: ln.Dial, HandshakeTimeout: 5 * time.Second}
 	conn, resp, err := d.Dial("ws://measure.test"+path, nil)
 	if err != nil {
 		t.Fatalf("connect the bot that reads nothing: %v", err)

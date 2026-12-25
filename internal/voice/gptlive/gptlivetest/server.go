@@ -123,7 +123,7 @@ type Server struct {
 // NewServer starts a server that expects the test bearer token.
 func NewServer(t testing.TB) *Server {
 	t.Helper()
-	s := &Server{t: t, conns: make(chan *Conn, 4)}
+	s := &Server{t: t, conns: make(chan *Conn, 4), dial: (&net.Dialer{}).DialContext}
 	s.http = httptest.NewServer(http.HandlerFunc(s.serveHTTP))
 	t.Cleanup(s.http.Close)
 	return s
@@ -136,15 +136,15 @@ func NewMemServer(t testing.TB) *Server {
 	t.Helper()
 	listener := memnet.Listen()
 	s := &Server{t: t, conns: make(chan *Conn, 4), dial: listener.Dial}
-	s.http = httptest.NewUnstartedServer(http.HandlerFunc(s.serveHTTP))
-	s.http.Listener = listener
+	s.http = &httptest.Server{Listener: listener, Config: &http.Server{Handler: http.HandlerFunc(s.serveHTTP)}}
 	s.http.Start()
 	t.Cleanup(s.http.Close)
 	return s
 }
 
-// Dial is the dial hook a client of a NewMemServer server takes
-// (gptlive.Config.Dial); nil for NewServer's, which the network reaches.
+// Dial is the dial hook a client of the server takes (gptlive.Config.Dial):
+// the network's for a NewServer server, the in-memory network's for a
+// NewMemServer server.
 func (s *Server) Dial() func(ctx context.Context, network, address string) (net.Conn, error) {
 	return s.dial
 }
