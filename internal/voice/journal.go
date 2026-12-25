@@ -49,7 +49,8 @@ var theJournal journalQueue
 
 // journal is a loop's part of the process's journal: its
 // log lines (Logf) and its timing lines (Timing). A caller only queues the
-// write, and never waits for it.
+// write, and never waits for it. A nil journal, a loop's with
+// loopOptions.syncJournal, makes each write on its caller.
 type journal struct {
 	q    *journalQueue
 	logf func(string, ...any) // the owner's log
@@ -185,9 +186,14 @@ func (j *journal) printf(format string, args ...any) {
 // post queues a line for the process's logger, as no journal's write: no
 // close waits for it or drops it, and it keeps nothing of j. A Close posts
 // its note of goroutines that did not return, so that it neither waits on a
-// log nor loses the note to its own limit.
+// log nor loses the note to its own limit. A nil journal logs it on the
+// caller.
 func (j *journal) post(format string, args ...any) {
 	line := fmt.Sprintf(format, args...)
+	if j == nil {
+		log.Print(line)
+		return
+	}
 	q := j.q
 	q.mu.Lock()
 	queued := q.pushLocked(nil, func() { log.Print(line) })
@@ -201,8 +207,11 @@ func (j *journal) post(format string, args ...any) {
 // were; a write after it is made on its caller. A write still stalled at d
 // stays with the worker, and j's writes queued behind it are dropped: a
 // test's log after the test ended is a failure, and at shutdown the service
-// exits anyway. close calls no log.
+// exits anyway. close calls no log. A nil journal holds no write.
 func (j *journal) close(d time.Duration) bool {
+	if j == nil {
+		return true
+	}
 	q := j.q
 	q.mu.Lock()
 	j.closed = true

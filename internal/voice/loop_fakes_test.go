@@ -908,6 +908,9 @@ type loopRig struct {
 	// onAudible, set by a change, stands for the Output's audible events,
 	// which the paced device cannot give (loopOptions.onAudible).
 	onAudible func(func(audio.AudibleEvent)) (remove func())
+	// syncJournal, set by bubbleRig, has the loop write its log and timing
+	// lines on their caller (loopOptions.syncJournal).
+	syncJournal bool
 
 	mu       sync.Mutex
 	enabled  bool
@@ -967,9 +970,24 @@ func newLoopRig(t *testing.T, keeps bool, change func(*LoopConfig, *loopRig)) *l
 	if change != nil {
 		change(cfg, r)
 	}
-	r.l = newLoop(cfg, loopOptions{after: r.clock.AfterFunc, logf: r.logf, onAudible: r.onAudible})
+	r.l = newLoop(cfg, loopOptions{after: r.clock.AfterFunc, logf: r.logf, onAudible: r.onAudible, syncJournal: r.syncJournal})
 	t.Cleanup(r.l.Close)
 	return r
+}
+
+// bubbleRig is newLoopRig for a test run in a testing/synctest bubble: its
+// loop writes its log and timing lines on their caller, as the process's
+// journal worker, which lives as long as the process, cannot run in a bubble
+// that must end. In a bubble the clock moves only when every goroutine in it
+// waits: a wait on a timer counts, a goroutine the host runs late does not.
+func bubbleRig(t *testing.T, keeps bool, change func(*LoopConfig, *loopRig)) *loopRig {
+	t.Helper()
+	return newLoopRig(t, keeps, func(cfg *LoopConfig, r *loopRig) {
+		r.syncJournal = true
+		if change != nil {
+			change(cfg, r)
+		}
+	})
 }
 
 func (r *loopRig) timing(event, sessionID string, at monoclock.Stamp, kv ...any) {
@@ -991,7 +1009,9 @@ func (r *loopRig) logf(format string, args ...any) {
 // timingLines is every timing line so far, once the loop's journal has
 // written them.
 func (r *loopRig) timingLines() []timingLine {
-	flushJournal(r.t)
+	if !r.syncJournal {
+		flushJournal(r.t)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return slices.Clone(r.lines)
@@ -1037,7 +1057,9 @@ func (r *loopRig) notesNow() []string {
 
 // logsNow is every log line so far, once the loop's journal has written them.
 func (r *loopRig) logsNow() []string {
-	flushJournal(r.t)
+	if !r.syncJournal {
+		flushJournal(r.t)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return slices.Clone(r.logs)

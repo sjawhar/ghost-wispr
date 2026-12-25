@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
@@ -32,48 +33,52 @@ var consentEvents = []struct {
 // TestExchangeClosesOnEveryConsentEvent fails if a consent event leaves the
 // voice's session open for more than 500 ms, its speech playing, its room
 // audio flowing, the tap's ring holding audio from before it, or a function
-// call running.
+// call running. Each row runs in a testing/synctest bubble (bubbleRig), so
+// the 500 ms count every wait on a timer and no time the host ran the loop
+// late.
 func TestExchangeClosesOnEveryConsentEvent(t *testing.T) {
 	runParallel(t)
 	for _, ev := range consentEvents {
 		for _, lc := range lifecycles {
 			t.Run(ev.name+", "+lc.name, func(t *testing.T) {
-				r := newLoopRig(t, lc.keeps, nil)
-				r.tools.hold = true
-				r.writeTap(TapRate, 10000)
-				c := r.wake("what is happening?")
-				c.call(t, "c1", r.clock.Now())
-				r.tools.waitRun(t)
-				c.startSpeaking(t)
-				eventually(t, "the voice speaking on the speaker", func() bool { return len(r.voiceSpeeches()) > 0 })
-				at := time.Now()
-				ev.do(r)
-				eventually(t, "the session to close", c.isClosed)
-				c.mu.Lock()
-				closedAt := c.closedAt
-				c.mu.Unlock()
-				if d := closedAt.Sub(at); d > 500*time.Millisecond {
-					t.Errorf("the session closed %v after the consent event, more than 500 ms", d)
-				}
-				eventually(t, "the speaker to cut the voice's speech", func() bool {
-					return slices.ContainsFunc(r.voiceSpeeches(), func(e audio.SpeechEvent) bool { return !e.Started && e.Cancelled })
-				})
-				eventually(t, "the voice's room audio to end", c.audioClosed)
-				eventually(t, "the running call's context to end", func() bool { return r.tools.ctxOf("c1").Err() != nil })
-				replay := r.tap.Open(tapRing)
-				select {
-				case f := <-replay:
-					if hasMarker(f.PCM, 10000) {
-						t.Error("the tap's ring kept audio from before the consent event")
+				synctest.Test(t, func(t *testing.T) {
+					r := bubbleRig(t, lc.keeps, nil)
+					r.tools.hold = true
+					r.writeTap(TapRate, 10000)
+					c := r.wake("what is happening?")
+					c.call(t, "c1", r.clock.Now())
+					r.tools.waitRun(t)
+					c.startSpeaking(t)
+					eventually(t, "the voice speaking on the speaker", func() bool { return len(r.voiceSpeeches()) > 0 })
+					at := time.Now()
+					ev.do(r)
+					eventually(t, "the session to close", c.isClosed)
+					c.mu.Lock()
+					closedAt := c.closedAt
+					c.mu.Unlock()
+					if d := closedAt.Sub(at); d > 500*time.Millisecond {
+						t.Errorf("the session closed %v after the consent event, more than 500 ms", d)
 					}
-				default:
-				}
-				r.tap.CloseOut()
-				c.stopTone()
-				never(t, "a call was answered after the consent event", 100*time.Millisecond, func() bool { return len(c.answersNow()) > 0 })
-				if !slices.Contains(r.timingEvents(), "stop") {
-					t.Errorf("timing lines %v, want a stop line", r.timingEvents())
-				}
+					eventually(t, "the speaker to cut the voice's speech", func() bool {
+						return slices.ContainsFunc(r.voiceSpeeches(), func(e audio.SpeechEvent) bool { return !e.Started && e.Cancelled })
+					})
+					eventually(t, "the voice's room audio to end", c.audioClosed)
+					eventually(t, "the running call's context to end", func() bool { return r.tools.ctxOf("c1").Err() != nil })
+					replay := r.tap.Open(tapRing)
+					select {
+					case f := <-replay:
+						if hasMarker(f.PCM, 10000) {
+							t.Error("the tap's ring kept audio from before the consent event")
+						}
+					default:
+					}
+					r.tap.CloseOut()
+					c.stopTone()
+					never(t, "a call was answered after the consent event", 100*time.Millisecond, func() bool { return len(c.answersNow()) > 0 })
+					if !slices.Contains(r.timingEvents(), "stop") {
+						t.Errorf("timing lines %v, want a stop line", r.timingEvents())
+					}
+				})
 			})
 		}
 	}
@@ -81,27 +86,30 @@ func TestExchangeClosesOnEveryConsentEvent(t *testing.T) {
 
 // TestAConsentEventClosesASessionAlreadyClosing fails if a session already
 // closing, its close waiting behind a slow call to its voice, is not closed
-// within 500 ms of a consent event.
+// within 500 ms of a consent event, on a testing/synctest bubble's clock
+// (bubbleRig).
 func TestAConsentEventClosesASessionAlreadyClosing(t *testing.T) {
 	runParallel(t)
-	r := newLoopRig(t, false, nil)
-	c := r.wake("what is happening?")
-	release := c.blockAnswers()
-	t.Cleanup(release)
-	c.call(t, "c1", time.Time{})
-	r.tools.waitRun(t)
-	c.waitAnswering(t)
-	r.quiet() // nothing pending: the session closes once the answer is sent
-	never(t, "control: the close did not wait behind the answer", 100*time.Millisecond, c.isClosed)
-	at := time.Now()
-	r.closeGate()
-	eventually(t, "the closing session to close", c.isClosed)
-	c.mu.Lock()
-	closedAt := c.closedAt
-	c.mu.Unlock()
-	if d := closedAt.Sub(at); d > 500*time.Millisecond {
-		t.Errorf("the session closed %v after the consent event, more than 500 ms", d)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		r := bubbleRig(t, false, nil)
+		c := r.wake("what is happening?")
+		release := c.blockAnswers()
+		t.Cleanup(release)
+		c.call(t, "c1", time.Time{})
+		r.tools.waitRun(t)
+		c.waitAnswering(t)
+		r.quiet() // nothing pending: the session closes once the answer is sent
+		never(t, "control: the close did not wait behind the answer", 100*time.Millisecond, c.isClosed)
+		at := time.Now()
+		r.closeGate()
+		eventually(t, "the closing session to close", c.isClosed)
+		c.mu.Lock()
+		closedAt := c.closedAt
+		c.mu.Unlock()
+		if d := closedAt.Sub(at); d > 500*time.Millisecond {
+			t.Errorf("the session closed %v after the consent event, more than 500 ms", d)
+		}
+	})
 }
 
 // TestExchangeDropsQueuedTapFrames fails if room audio still queued for the
@@ -287,7 +295,8 @@ func TestExchangeEndsWithNoWordAfterWake(t *testing.T) {
 // TestAnEventDuringOpenOpensNoSession fails if a consent event, or a delete
 // of the meeting a session opens for (kept or not: one still opening has no
 // exchange to finish), that comes while the voice's session is opening leaves
-// the open running for more than 500 ms, or a session opens after it.
+// the open running for more than 500 ms, on a testing/synctest bubble's clock
+// (bubbleRig), or a session opens after it.
 func TestAnEventDuringOpenOpensNoSession(t *testing.T) {
 	runParallel(t)
 	type row struct {
@@ -306,49 +315,54 @@ func TestAnEventDuringOpenOpensNoSession(t *testing.T) {
 	}
 	for _, tc := range rows {
 		t.Run(tc.name, func(t *testing.T) {
-			r := newLoopRig(t, tc.keeps, nil)
-			gate := make(chan struct{})
-			r.voice.openGate = gate
-			t.Cleanup(sync.OnceFunc(func() { close(gate) }))
-			r.hear("Wispr, what is happening?", true)
-			eventually(t, "the voice's Open", func() bool { return r.voice.calls() == 1 })
-			at := time.Now()
-			tc.do(r)
-			select {
-			case e := <-r.voice.openEnded:
-				if e.err == nil {
-					t.Fatal("the open ran to its end after the event")
+			synctest.Test(t, func(t *testing.T) {
+				r := bubbleRig(t, tc.keeps, nil)
+				gate := make(chan struct{})
+				r.voice.openGate = gate
+				t.Cleanup(sync.OnceFunc(func() { close(gate) }))
+				r.hear("Wispr, what is happening?", true)
+				eventually(t, "the voice's Open", func() bool { return r.voice.calls() == 1 })
+				at := time.Now()
+				tc.do(r)
+				select {
+				case e := <-r.voice.openEnded:
+					if e.err == nil {
+						t.Fatal("the open ran to its end after the event")
+					}
+					if d := e.at.Sub(at); d > 500*time.Millisecond {
+						t.Errorf("the open ended %v after the event, more than 500 ms", d)
+					}
+				case <-time.After(testWait):
+					t.Fatal("the open still runs after the event")
 				}
-				if d := e.at.Sub(at); d > 500*time.Millisecond {
-					t.Errorf("the open ended %v after the event, more than 500 ms", d)
-				}
-			case <-time.After(testWait):
-				t.Fatal("the open still runs after the event")
-			}
-			r.noOpen("a session opened after the event", 100*time.Millisecond)
+				r.noOpen("a session opened after the event", 100*time.Millisecond)
+			})
 		})
 	}
 }
 
 // TestAConsentEventWhileTheSeedWaitsOpensNoSession fails if a consent event
 // that comes while a new session waits for a closing one to save its turns
-// lets the new session open, with its seed, after it.
+// takes more than 500 ms, on a testing/synctest bubble's clock (bubbleRig),
+// or lets the new session open, with its seed, after it.
 func TestAConsentEventWhileTheSeedWaitsOpensNoSession(t *testing.T) {
 	runParallel(t)
-	r := newLoopRig(t, false, nil)
-	first := r.wake("what is happening?")
-	release := first.gate(func(g chan struct{}) { first.closeGate = g })
-	t.Cleanup(release)
-	first.say(t, "It is in review.")
-	r.quiet() // its exchange ended with nothing pending: it closes, its Close held
-	r.hear("Wispr, and when does it ship?", true)
-	at := time.Now()
-	r.closeGate()
-	if d := time.Since(at); d > 500*time.Millisecond {
-		t.Errorf("the closing took %v, more than 500 ms", d)
-	}
-	release() // the first session's close and save complete after the pause
-	never(t, "a session opened after the pause", loopSaveWait+500*time.Millisecond, func() bool { return r.voice.calls() > 1 })
+	synctest.Test(t, func(t *testing.T) {
+		r := bubbleRig(t, false, nil)
+		first := r.wake("what is happening?")
+		release := first.gate(func(g chan struct{}) { first.closeGate = g })
+		t.Cleanup(release)
+		first.say(t, "It is in review.")
+		r.quiet() // its exchange ended with nothing pending: it closes, its Close held
+		r.hear("Wispr, and when does it ship?", true)
+		at := time.Now()
+		r.closeGate()
+		if d := time.Since(at); d > 500*time.Millisecond {
+			t.Errorf("the closing took %v, more than 500 ms", d)
+		}
+		release() // the first session's close and save complete after the pause
+		never(t, "a session opened after the pause", loopSaveWait+500*time.Millisecond, func() bool { return r.voice.calls() > 1 })
+	})
 }
 
 // TestTheRoomReachesAKeptSessionOnlyOnceUnmuted fails if the room audio of a

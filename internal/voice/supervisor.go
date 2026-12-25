@@ -155,13 +155,20 @@ const (
 // loopTimer is a timer the loop started (time.AfterFunc's in production).
 type loopTimer = interface{ Stop() bool }
 
-// loopOptions are what a test changes of the loop: its timers, its log, and
-// where it hears the Output's audible events (Output.OnAudible, which only a
-// device that reports its play position sends).
+// loopOptions are what a test changes of the loop: its timers, its log, where
+// it hears the Output's audible events (Output.OnAudible, which only a device
+// that reports its play position sends), and whether its journal writes on
+// its caller. NewLoop sets none of them.
 type loopOptions struct {
 	after     func(time.Duration, func()) loopTimer
 	logf      func(string, ...any)
 	onAudible func(func(audio.AudibleEvent)) (remove func())
+	// syncJournal makes the loop's log and timing lines on the call that
+	// writes them, as a nil journal does, not on the process's journal
+	// worker: a test that runs the loop in a testing/synctest bubble sets it,
+	// since that worker lives as long as the process and a bubble must end
+	// with every goroutine it started.
+	syncJournal bool
 }
 
 // outputAudible subscribes fn to out's audible events: the loop NewLoop
@@ -423,9 +430,13 @@ func newLoop(c *LoopConfig, o loopOptions) *Loop {
 	ctx, cancel := context.WithCancel(context.Background())
 	floor := make(chan struct{})
 	close(floor)
-	j := newJournal(o.logf)
+	j, logf := (*journal)(nil), o.logf
+	if !o.syncJournal {
+		j = newJournal(o.logf)
+		logf = j.printf
+	}
 	l := &Loop{
-		cfg: cfg, after: o.after, logf: j.printf, journal: j, ctx: ctx, cancel: cancel, effects: newLoopQueue(),
+		cfg: cfg, after: o.after, logf: logf, journal: j, ctx: ctx, cancel: cancel, effects: newLoopQueue(),
 		floor: floor, numbers: map[string]int{}, speeches: map[uint64]*loopExchange{}, sounds: map[*loopSound]struct{}{},
 	}
 	l.gs.idle = make(chan struct{})
