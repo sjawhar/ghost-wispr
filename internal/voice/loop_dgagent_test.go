@@ -627,20 +627,20 @@ func TestAChainedLateCallKeepsItsExchange(t *testing.T) {
 // TestExchangeClosesOnEveryConsentEvent: the consent event do must close
 // the session's socket within 500 ms, cut its speech, end its running call
 // and answer no call after it, with a stop line, and none of the agent's
-// audio may begin on the speaker after it. The speaker takes no frame from
-// the start of the agent's speech until the session's Close has returned
+// audio may begin on the speaker after it. The speaker takes no frame after
+// the first of the agent's speech until the session's Close has returned
 // (heldSpeaker), as in liveClosesOnConsent.
 func deepgramClosesOnConsent(t *testing.T, do func(*dgRig)) {
 	t.Helper()
 	speaker := &heldSpeaker{release: make(chan struct{})}
-	r := newDGRig(t, func(r *dgRig) {
-		r.device, speaker.from = speaker, func() bool { return r.voiceStarts() > 0 }
-	})
+	r := newDGRig(t, func(r *dgRig) { r.device = speaker })
 	t.Cleanup(speaker.let)
+	arm := speaker.armAfterWake(t, r.out)
 	c := r.wake("what is happening?")
 	c.call("fc_1")
 	r.tools.waitRun(t)
 	c.ConversationText("assistant", "Here is a long answer.")
+	arm()
 	c.Samples(tone(3 * time.Second))
 	waitUntil(t, "the agent speaking on the speaker", func() bool { return r.voiceStarts() > 0 })
 	at := time.Now()

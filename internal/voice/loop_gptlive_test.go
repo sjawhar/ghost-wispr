@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1160,26 +1161,27 @@ func TestExchangeClosesOnEveryConsentEvent(t *testing.T) {
 // the session open past 500 ms, its speech playing, its running call alive,
 // a call answered or no stop line, and says which of GPT-Live's audio began
 // on the speaker after do, or "" when none did. The speaker takes no frame
-// from the start of GPT-Live's speech until the session's Close has
-// returned (heldSpeaker), so that the speech can end only by the cut: on a
-// speaker that plays on, a stream later than the Output's speech-end hold
-// ends the speech uncancelled, and a consent event after that finds nothing
-// to cut.
+// after the first of GPT-Live's speech until the session's Close has returned
+// (heldSpeaker), so that the speech can end only by the cut: on a speaker
+// that plays on, a stream later than the Output's speech-end hold ends the
+// speech uncancelled, and a consent event after that finds nothing to cut.
 func liveClosesOnConsent(t *testing.T, do func(*liveRig), wrap func(*liveRig) func(*observed) voice.Conversation) string {
 	t.Helper()
 	speaker := &heldSpeaker{release: make(chan struct{})}
 	r := newLiveRig(t, func(r *liveRig) {
 		r.tools.hold = true
-		r.device, speaker.from = speaker, func() bool { return r.voiceStarts() > 0 }
+		r.device = speaker
 		if wrap != nil {
 			r.wrap = wrap(r)
 		}
 	})
 	t.Cleanup(speaker.let)
+	arm := speaker.armAfterWake(t, r.out)
 	c := r.wake("what is happening?")
 	c.DelegationCreated("d1", "r1")
 	c.FunctionCall("d1", "c1", "dispatch_read", json.RawMessage(`{"ref":"dispatch://INFRA-1027"}`))
 	r.tools.waitRun(t)
+	arm()
 	c.speak(t, "Here is a long answer.", 3*time.Second)
 	waitUntil(t, "GPT-Live speaking on the speaker", func() bool { return r.voiceStarts() > 0 })
 	at := time.Now()
@@ -1214,21 +1216,52 @@ func liveClosesOnConsent(t *testing.T, do func(*liveRig), wrap func(*liveRig) fu
 	return ""
 }
 
-// heldSpeaker plays at a 48 kHz device's pace until from reports true, as
-// it does once the speaker began the voice's speech, and then takes no
-// frame until let.
+// heldSpeaker plays at a 48 kHz device's pace until it is armed. From then
+// it takes the first frame with sound, the voice's first, and no frame after
+// it until let: the Output counts a speech started once the device took its
+// first frame, and ends it only on a frame the device takes, so the speech
+// can end only by the cut. The test arms it once the wake chime has ended
+// and before the voice speaks. It decides at the frame it is given: how late
+// the Output delivers its speech events to listeners changes nothing.
 type heldSpeaker struct {
 	voice.PacedDevice
-	from    func() bool
+	armed   atomic.Bool
+	sounded bool // the Output's writer, its one caller, took a frame with sound once armed
 	release chan struct{}
 	once    sync.Once
 }
 
 func (d *heldSpeaker) Write(frame []int16) error {
-	if d.from() {
+	if d.sounded {
 		<-d.release
+	} else if d.armed.Load() && slices.ContainsFunc(frame, func(v int16) bool { return v != 0 }) {
+		d.sounded = true
 	}
 	return d.PacedDevice.Write(frame)
+}
+
+// armAfterWake returns a func that waits for the end of the next sound out
+// plays on its chime input, the wake chime, and then arms the speaker. Call
+// it before the wake.
+func (d *heldSpeaker) armAfterWake(t *testing.T, out *audio.Output) func() {
+	t.Helper()
+	ended := make(chan struct{})
+	once := sync.OnceFunc(func() { close(ended) })
+	remove := out.OnSpeech(func(e audio.SpeechEvent) {
+		if e.Input == audio.InputChime && !e.Started {
+			once()
+		}
+	})
+	return func() {
+		t.Helper()
+		defer remove()
+		select {
+		case <-ended:
+		case <-time.After(liveWait):
+			t.Fatal("the wake chime never ended on the speaker")
+		}
+		d.armed.Store(true)
+	}
 }
 
 // let has the speaker play on.
