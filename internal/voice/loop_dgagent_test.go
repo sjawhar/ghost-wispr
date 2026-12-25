@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -226,12 +227,13 @@ func (v dgVoice) Open(ctx context.Context, s *voice.Start) (voice.Conversation, 
 		}
 		return nil, err
 	}
-	o := observe(c, v.r.ignoreHold, false, nil)
+	o := observe(c, v.r.ignoreHold, false)
 	v.r.opened <- o
+	var conv voice.Conversation = o
 	if v.r.wrap != nil {
-		return v.r.wrap(o), nil
+		conv = v.r.wrap(o)
 	}
-	return o, nil
+	return &closeReturns{Conversation: conv, done: o.closeDone}, nil
 }
 
 // closesAtTheEnd is a conversation that closes itself as its exchange ends
@@ -488,7 +490,11 @@ func TestTheRigsWaitIsNotEndedByAnEarlierOpensError(t *testing.T) {
 // and the result come 15 s after that end: it says what kept the result from
 // Deepgram, or played the agent's answer to it on the speaker, or "" when the
 // result reached it on the open session, the answer was held, and the
-// session closed once it was said.
+// session closed once it was said. It reads the speaker once the session has
+// decided the answer's delivery, by its fragment key, which it decides once
+// it has all of the answer's audio and, if it plays it, once that audio has
+// played, and once a marker played after that decision has ended
+// (playMarker).
 func lateResultReachesTheAgent(t *testing.T, r *dgRig) string {
 	t.Helper()
 	c := r.wake("what is happening with INFRA-1027?")
@@ -515,8 +521,10 @@ func lateResultReachesTheAgent(t *testing.T, r *dgRig) string {
 	c.ConversationText("assistant", "It is in review.")
 	c.Samples(tone(100 * time.Millisecond))
 	c.AgentAudioDone()
-	waitUntil(t, "the loop to handle the held answer's words", func() bool { return c.obs.count(voice.Said) > n })
-	time.Sleep(300 * time.Millisecond) // the speaker would have begun 100 ms of audio by now
+	var key string
+	waitUntil(t, "the loop to handle the held answer's words", func() bool { key = c.obs.saidAfter(n); return key != "" })
+	c.obs.delivered(t, key)
+	playMarker(t, r.out)
 	if r.voiceStarts() > started {
 		return `the late answer "It is in review." played after its exchange ended`
 	}
@@ -619,16 +627,29 @@ func TestAChainedLateCallKeepsItsExchange(t *testing.T) {
 // --- c-tap ---
 
 // deepgramClosesOnConsent is c-tap's Deepgram row of
-// TestExchangeClosesOnEveryConsentEvent: the consent event do must close
-// the session's socket within 500 ms, cut its speech, end its running call
-// and answer no call after it, with a stop line.
-func deepgramClosesOnConsent(t *testing.T, do func(*dgRig)) {
+// TestExchangeClosesOnEveryConsentEvent, the rig's conversations wrapped by
+// wrap when it is set: it fails the test where the consent event do leaves
+// the session's socket open past 500 ms, its speech playing, its running call
+// alive, a call answered or no stop line, and says which of the agent's audio
+// began on the speaker after do, or "" when none did. The speaker takes no
+// frame after the first of the agent's speech until the session's Close has
+// returned (heldSpeaker), as in liveClosesOnConsent.
+func deepgramClosesOnConsent(t *testing.T, do func(*dgRig), wrap func(*dgRig) func(*observed) voice.Conversation) string {
 	t.Helper()
-	r := newDGRig(t, nil)
+	speaker := &heldSpeaker{release: make(chan struct{})}
+	r := newDGRig(t, func(r *dgRig) {
+		r.device = speaker
+		if wrap != nil {
+			r.wrap = wrap(r)
+		}
+	})
+	t.Cleanup(speaker.let)
+	arm := speaker.armAfterWake(t, r.out)
 	c := r.wake("what is happening?")
 	c.call("fc_1")
 	r.tools.waitRun(t)
 	c.ConversationText("assistant", "Here is a long answer.")
+	arm()
 	c.Samples(tone(3 * time.Second))
 	waitUntil(t, "the agent speaking on the speaker", func() bool { return r.voiceStarts() > 0 })
 	at := time.Now()
@@ -641,6 +662,12 @@ func deepgramClosesOnConsent(t *testing.T, do func(*dgRig)) {
 	case <-time.After(liveWait):
 		t.Fatal("the session's socket stayed open after the consent event")
 	}
+	select {
+	case <-c.obs.closeDone:
+	case <-time.After(liveWait):
+		t.Fatal("the loop's Close of the session did not return")
+	}
+	speaker.let()
 	waitUntil(t, "the speaker to cut the agent's speech", r.cancelledSpeech)
 	waitUntil(t, "the running call's context to end", func() bool { return r.tools.ctxOf("fc_1").Err() != nil })
 	if got := c.responses(); len(got) > 0 {
@@ -649,6 +676,11 @@ func deepgramClosesOnConsent(t *testing.T, do func(*dgRig)) {
 	if !slices.Contains(r.timing(), "stop") {
 		t.Errorf("timing lines %v, want a stop line", r.timing())
 	}
+	playMarker(t, r.out)
+	if n := r.voiceStarts(); n > 1 {
+		return fmt.Sprintf("%d speeches of the agent's audio began on the speaker after the consent event", n-1)
+	}
+	return ""
 }
 
 // deepgramConsentEvents are the consent events of c-tap.

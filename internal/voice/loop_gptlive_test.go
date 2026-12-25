@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -58,7 +59,9 @@ type observed struct {
 	out          chan voice.TalkEvent
 	ignoreHold   bool
 	muteOnSpeech bool
-	beforeError  func()
+	// closeDone closes once the loop's Close of the conversation, its
+	// control's wrapper included, has returned (closeReturns).
+	closeDone chan struct{}
 
 	mu      sync.Mutex
 	handled []voice.TalkEventKind
@@ -66,16 +69,13 @@ type observed struct {
 	holds   []bool
 }
 
-func observe(c voice.Conversation, ignoreHold, muteOnSpeech bool, beforeError func()) *observed {
-	o := &observed{Conversation: c, out: make(chan voice.TalkEvent), ignoreHold: ignoreHold, muteOnSpeech: muteOnSpeech, beforeError: beforeError}
+func observe(c voice.Conversation, ignoreHold, muteOnSpeech bool) *observed {
+	o := &observed{Conversation: c, out: make(chan voice.TalkEvent), ignoreHold: ignoreHold, muteOnSpeech: muteOnSpeech, closeDone: make(chan struct{})}
 	go func() {
 		defer close(o.out)
 		for e := range c.Events() {
 			if o.muteOnSpeech && e.Kind == voice.SpeechStarted {
 				_ = c.Mute(true)
-			}
-			if e.Kind == voice.Err && o.beforeError != nil {
-				o.beforeError()
 			}
 			o.out <- e
 			o.out <- voice.TalkEvent{}
@@ -113,10 +113,40 @@ func (o *observed) count(kind voice.TalkEventKind) int {
 	return n
 }
 
-func (o *observed) eventsNow() []voice.TalkEvent {
+// saidAfter is the fragment key of the Said event the loop handled after
+// its first n, or "" while it has handled no more.
+func (o *observed) saidAfter(n int) string {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return slices.Clone(o.events)
+	for i := range o.events {
+		if o.events[i].Kind != voice.Said {
+			continue
+		}
+		if n == 0 {
+			return o.events[i].Fragment
+		}
+		n--
+	}
+	return ""
+}
+
+// delivered waits for the session's decision on the fragment key, and
+// returns it.
+func (o *observed) delivered(t *testing.T, key string) voice.Outcome {
+	t.Helper()
+	var outcome voice.Outcome
+	waitUntil(t, "delivery of "+key, func() bool {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		for i := range o.events {
+			if e := &o.events[i]; e.Kind == voice.Delivered && slices.Contains(e.Fragments, key) {
+				outcome = e.Outcome
+				return true
+			}
+		}
+		return false
+	})
+	return outcome
 }
 
 func (o *observed) held() bool {
@@ -147,12 +177,28 @@ func (v liveVoice) Open(ctx context.Context, s *voice.Start) (voice.Conversation
 		v.r.installing <- c
 		<-v.r.installGate
 	}
-	o := observe(c, v.r.ignoreHold, v.r.muteOnSpeech, v.r.beforeError)
+	o := observe(c, v.r.ignoreHold, v.r.muteOnSpeech)
 	v.r.opened <- o
+	var conv voice.Conversation = o
 	if v.r.wrap != nil {
-		return v.r.wrap(o), nil
+		conv = v.r.wrap(o)
 	}
-	return o, nil
+	return &closeReturns{Conversation: conv, done: o.closeDone}, nil
+}
+
+// closeReturns closes done once Close has returned: after that, nothing of
+// the conversation, or of a control's wrapper around it, writes to the
+// speaker.
+type closeReturns struct {
+	voice.Conversation
+	done chan struct{}
+	once sync.Once
+}
+
+func (c *closeReturns) Close() error {
+	err := c.Conversation.Close()
+	c.once.Do(func() { close(c.done) })
+	return err
 }
 
 // --- the fake Live server's side ---
@@ -292,19 +338,27 @@ func (c *liveConn) timedText(text string, leadMS int64) string {
 
 func (c *liveConn) waitDelivery(t *testing.T, key string, want voice.Outcome) {
 	t.Helper()
-	waitUntil(t, "delivery of "+key, func() bool {
-		events := c.obs.eventsNow()
-		for i := range events {
-			event := &events[i]
-			if event.Kind == voice.Delivered && slices.Contains(event.Fragments, key) {
-				if event.Outcome != want {
-					t.Fatalf("delivery of %s = %v, want %v", key, event.Outcome, want)
-				}
-				return true
-			}
-		}
-		return false
-	})
+	if got := c.obs.delivered(t, key); got != want {
+		t.Fatalf("delivery of %s = %v, want %v", key, got, want)
+	}
+}
+
+// fence has what the loop told GPT-Live so far reach the server: the loop's
+// talks run what they queued (FlushTalks), and a context the session sends
+// after that comes, behind all of it on the socket.
+func (r *liveRig) fence(t *testing.T, c *liveConn) {
+	t.Helper()
+	if !voice.FlushTalks(r.l, liveWait) {
+		t.Fatal("the loop's talks did not run what they queued")
+	}
+	r.mu.Lock()
+	r.fences++
+	text := fmt.Sprintf("fence %d", r.fences)
+	r.mu.Unlock()
+	if err := c.obs.Context(context.Background(), text); err != nil {
+		t.Fatalf("send the fence: %v", err)
+	}
+	waitUntil(t, "the fence to reach the server", func() bool { return slices.Contains(c.contexts(), text) })
 }
 
 func (c *liveConn) timedAnswer(t *testing.T, text string, want voice.Outcome) {
@@ -418,6 +472,7 @@ type liveRig struct {
 	clock        *fakeclock.Clock
 	server       *gptlivetest.Server
 	out          *audio.Output
+	device       audio.PlaybackStream // the Output's stream; nil is a paced device
 	tap          *voice.Tap
 	tools        *liveTools
 	actTools     voice.Tools
@@ -427,7 +482,6 @@ type liveRig struct {
 	opened       chan *observed
 	ignoreHold   bool
 	muteOnSpeech bool
-	beforeError  func()
 	installing   chan voice.Conversation
 	installGate  chan struct{}
 	// wrap, if set, wraps each conversation, for a check's control.
@@ -447,6 +501,7 @@ type liveRig struct {
 	closings   int
 	lines      []string
 	speeches   []audio.SpeechEvent
+	fences     int
 }
 
 // newLiveRig is the rig; change, if set, changes it before the loop starts.
@@ -465,7 +520,10 @@ func newLiveRig(t *testing.T, change func(*liveRig)) *liveRig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.out = audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return &voice.PacedDevice{}, 48000, nil }})
+	if r.device == nil {
+		r.device = &voice.PacedDevice{}
+	}
+	r.out = audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return r.device, 48000, nil }})
 	t.Cleanup(func() { _ = r.out.Close() })
 	t.Cleanup(r.out.OnSpeech(func(e audio.SpeechEvent) {
 		if e.Input != audio.InputVoice {
@@ -842,13 +900,15 @@ func TestAFollowUp7sAfterWisprIsHeard(t *testing.T) {
 
 // inputStaysOpen speaks 2 s of GPT-Live's audio and runs the clock 30 s
 // while it plays: it says which mute reached the server while GPT-Live spoke,
-// or "" when none did and the input muted once GPT-Live was quiet.
+// or "" when none did and the input muted once GPT-Live was quiet. It reads
+// the mutes once all the loop told GPT-Live by then has reached the server
+// (fence).
 func inputStaysOpen(t *testing.T, r *liveRig) string {
 	t.Helper()
 	c := r.wake("what is happening?")
 	c.speak(t, "Here is a long answer.", 2*time.Second)
 	r.clock.Advance(30 * time.Second)
-	time.Sleep(100 * time.Millisecond)
+	r.fence(t, c)
 	if muted := c.got(gptlivetest.SessionMute); len(muted) > 0 {
 		return fmt.Sprintf("%s while GPT-Live spoke", muted[0].Raw)
 	}
@@ -879,7 +939,10 @@ func TestInputStaysOpenWhileWisprSpeaks(t *testing.T) {
 // and GPT-Live was told the room has not heard it. A GPT-Live speech plays
 // its 2 s quiet tail (D1, D2), and audio that follows that tail with no gap
 // joins its speech on the speaker, where voiceStarts cannot see it: the late
-// answer comes once the speaker ended the first speech.
+// answer comes once the speaker ended the first speech. It reads the speaker
+// once the session has decided the answer's delivery, which a session that
+// plays the answer decides only once its audio has played, and once a marker
+// played after that decision has ended (playMarker).
 func droppedOutsideTheExchange(t *testing.T, r *liveRig) string {
 	t.Helper()
 	c := r.wake("what is happening?")
@@ -898,11 +961,14 @@ func droppedOutsideTheExchange(t *testing.T, r *liveRig) string {
 	c.QueueAudio(tone(100 * time.Millisecond))
 	c.WaitSent(t)
 	waitUntil(t, "the loop to handle GPT-Live's late words", func() bool { return c.obs.count(voice.Said) > n })
-	time.Sleep(300 * time.Millisecond)
+	outcome := c.obs.delivered(t, key)
+	playMarker(t, r.out)
 	if r.voiceStarts() > started {
 		return `the speaker played GPT-Live's "It ships on Friday." after the exchange ended`
 	}
-	c.waitDelivery(t, key, voice.OutcomeHeld)
+	if outcome != voice.OutcomeHeld {
+		t.Fatalf("delivery of %s = %v, want %v", key, outcome, voice.OutcomeHeld)
+	}
 	waitUntil(t, "GPT-Live told the room has not heard its answer", func() bool {
 		return slices.Contains(c.contexts(), voice.HeldAnswerContext)
 	})
@@ -1061,13 +1127,28 @@ func TestNoSessionClosesWhileWorkIsPending(t *testing.T) {
 // TestExchangeClosesOnEveryConsentEvent fails if a gate closing, a Jabra
 // press or shutdown leaves the voice's session open for more than 500 ms, its
 // speech playing, its running call's context alive, or a call answered after
-// it, or writes no stop line: on GPT-Live here, and on the Deepgram voice in
-// deepgramClosesOnConsent.
+// it, or writes no stop line, or if any of the voice's audio begins on the
+// speaker after it: on GPT-Live here (liveClosesOnConsent), and on the
+// Deepgram voice in deepgramClosesOnConsent. Each voice's control lets one
+// delta of its audio play once the session's Close returned: the check must
+// name it.
 func TestExchangeClosesOnEveryConsentEvent(t *testing.T) {
 	voice.RunParallel(t)
 	for _, ev := range deepgramConsentEvents {
-		t.Run("Deepgram/"+ev.name, func(t *testing.T) { deepgramClosesOnConsent(t, ev.do) })
+		t.Run("Deepgram/"+ev.name, func(t *testing.T) {
+			if got := deepgramClosesOnConsent(t, ev.do, nil); got != "" {
+				t.Error(got)
+			}
+		})
 	}
+	t.Run("Deepgram/control: a delta played after the consent event", func(t *testing.T) {
+		got := deepgramClosesOnConsent(t, func(r *dgRig) { r.l.Close() }, func(r *dgRig) func(*observed) voice.Conversation {
+			return func(o *observed) voice.Conversation { return playsAfterClose{observed: o, out: r.out} }
+		})
+		if !strings.Contains(got, "after the consent event") {
+			t.Fatalf("the check passed a session that played a delta after the consent event: %q", got)
+		}
+	})
 	for _, ev := range []struct {
 		name string
 		do   func(*liveRig)
@@ -1077,44 +1158,198 @@ func TestExchangeClosesOnEveryConsentEvent(t *testing.T) {
 		{"shutdown", func(r *liveRig) { r.l.Close() }},
 	} {
 		t.Run("GPT-Live/"+ev.name, func(t *testing.T) {
-			r := newLiveRig(t, func(r *liveRig) { r.tools.hold = true })
-			c := r.wake("what is happening?")
-			c.DelegationCreated("d1", "r1")
-			c.FunctionCall("d1", "c1", "dispatch_read", json.RawMessage(`{"ref":"dispatch://INFRA-1027"}`))
-			r.tools.waitRun(t)
-			c.speak(t, "Here is a long answer.", 3*time.Second)
-			waitUntil(t, "GPT-Live speaking on the speaker", func() bool { return r.voiceStarts() > 0 })
-			at := time.Now()
-			ev.do(r)
-			c.waitFor(t, "the session to close", gptlivetest.SessionClose, 1)
-			if d := c.firstAt(gptlivetest.SessionClose).Sub(at); d > 500*time.Millisecond {
-				t.Errorf("session.close came %v after the consent event, more than 500 ms", d)
-			}
-			waitUntil(t, "the speaker to cut GPT-Live's speech", r.cancelledSpeech)
-			waitUntil(t, "the running call's context to end", func() bool { return r.tools.ctxOf("c1").Err() != nil })
-			select {
-			case <-c.Done():
-			case <-time.After(liveWait):
-				t.Fatal("the session's socket stayed open after its close")
-			}
-			if got := c.got(gptlivetest.ResponseItemCreate); len(got) > 0 {
-				t.Errorf("a call was answered after the consent event: %s", got[0].Raw)
-			}
-			if !slices.Contains(r.timing(), "stop") {
-				t.Errorf("timing lines %v, want a stop line", r.timing())
+			if got := liveClosesOnConsent(t, ev.do, nil); got != "" {
+				t.Error(got)
 			}
 		})
 	}
+	t.Run("GPT-Live/control: a delta played after the consent event", func(t *testing.T) {
+		got := liveClosesOnConsent(t, func(r *liveRig) { r.l.Close() }, func(r *liveRig) func(*observed) voice.Conversation {
+			return func(o *observed) voice.Conversation { return playsAfterClose{observed: o, out: r.out} }
+		})
+		if !strings.Contains(got, "after the consent event") {
+			t.Fatalf("the check passed a session that played a delta after the consent event: %q", got)
+		}
+	})
 }
 
+// liveClosesOnConsent is c-tap's GPT-Live row of
+// TestExchangeClosesOnEveryConsentEvent, the rig's conversations wrapped by
+// wrap when it is set: it fails the test where the consent event do leaves
+// the session open past 500 ms, its speech playing, its running call alive,
+// a call answered or no stop line, and says which of GPT-Live's audio began
+// on the speaker after do, or "" when none did. The speaker takes no frame
+// after the first of GPT-Live's speech until the session's Close has returned
+// (heldSpeaker), so that the speech can end only by the cut: on a speaker
+// that plays on, a stream later than the Output's speech-end hold ends the
+// speech uncancelled, and a consent event after that finds nothing to cut.
+func liveClosesOnConsent(t *testing.T, do func(*liveRig), wrap func(*liveRig) func(*observed) voice.Conversation) string {
+	t.Helper()
+	speaker := &heldSpeaker{release: make(chan struct{})}
+	r := newLiveRig(t, func(r *liveRig) {
+		r.tools.hold = true
+		r.device = speaker
+		if wrap != nil {
+			r.wrap = wrap(r)
+		}
+	})
+	t.Cleanup(speaker.let)
+	arm := speaker.armAfterWake(t, r.out)
+	c := r.wake("what is happening?")
+	c.DelegationCreated("d1", "r1")
+	c.FunctionCall("d1", "c1", "dispatch_read", json.RawMessage(`{"ref":"dispatch://INFRA-1027"}`))
+	r.tools.waitRun(t)
+	arm()
+	c.speak(t, "Here is a long answer.", 3*time.Second)
+	waitUntil(t, "GPT-Live speaking on the speaker", func() bool { return r.voiceStarts() > 0 })
+	at := time.Now()
+	do(r)
+	c.waitFor(t, "the session to close", gptlivetest.SessionClose, 1)
+	if d := c.firstAt(gptlivetest.SessionClose).Sub(at); d > 500*time.Millisecond {
+		t.Errorf("session.close came %v after the consent event, more than 500 ms", d)
+	}
+	select {
+	case <-c.obs.closeDone:
+	case <-time.After(liveWait):
+		t.Fatal("the loop's Close of the session did not return")
+	}
+	speaker.let()
+	waitUntil(t, "the speaker to cut GPT-Live's speech", r.cancelledSpeech)
+	waitUntil(t, "the running call's context to end", func() bool { return r.tools.ctxOf("c1").Err() != nil })
+	select {
+	case <-c.Done():
+	case <-time.After(liveWait):
+		t.Fatal("the session's socket stayed open after its close")
+	}
+	if got := c.got(gptlivetest.ResponseItemCreate); len(got) > 0 {
+		t.Errorf("a call was answered after the consent event: %s", got[0].Raw)
+	}
+	if !slices.Contains(r.timing(), "stop") {
+		t.Errorf("timing lines %v, want a stop line", r.timing())
+	}
+	playMarker(t, r.out)
+	if n := r.voiceStarts(); n > 1 {
+		return fmt.Sprintf("%d speeches of GPT-Live's audio began on the speaker after the consent event", n-1)
+	}
+	return ""
+}
+
+// heldSpeaker plays at a 48 kHz device's pace until it is armed. From then
+// it takes the first frame with sound, the voice's first, and no frame after
+// it until let: the Output counts a speech started once the device took its
+// first frame, and ends it only on a frame the device takes, so the speech
+// can end only by the cut. The test arms it once the wake chime has ended
+// and before the voice speaks. It decides at the frame it is given: how late
+// the Output delivers its speech events to listeners changes nothing.
+type heldSpeaker struct {
+	voice.PacedDevice
+	armed   atomic.Bool
+	sounded bool // the Output's writer, its one caller, took a frame with sound once armed
+	release chan struct{}
+	once    sync.Once
+}
+
+func (d *heldSpeaker) Write(frame []int16) error {
+	if d.sounded {
+		<-d.release
+	} else if d.armed.Load() && slices.ContainsFunc(frame, func(v int16) bool { return v != 0 }) {
+		d.sounded = true
+	}
+	return d.PacedDevice.Write(frame)
+}
+
+// armAfterWake returns a func that waits for the end of the next sound out
+// plays on its chime input, the wake chime, and then arms the speaker. Call
+// it before the wake.
+func (d *heldSpeaker) armAfterWake(t *testing.T, out *audio.Output) func() {
+	t.Helper()
+	ended := make(chan struct{})
+	once := sync.OnceFunc(func() { close(ended) })
+	remove := out.OnSpeech(func(e audio.SpeechEvent) {
+		if e.Input == audio.InputChime && !e.Started {
+			once()
+		}
+	})
+	return func() {
+		t.Helper()
+		defer remove()
+		select {
+		case <-ended:
+		case <-time.After(liveWait):
+			t.Fatal("the wake chime never ended on the speaker")
+		}
+		d.armed.Store(true)
+	}
+}
+
+// let has the speaker play on.
+func (d *heldSpeaker) let() { d.once.Do(func() { close(d.release) }) }
+
+// playMarker plays a 10 ms marker on an input of its own and waits for its
+// end: by then the speaker has begun whatever any input held before it, as
+// the Output mixes each input's audio into every frame it writes.
+func playMarker(t *testing.T, out *audio.Output) {
+	t.Helper()
+	ended := make(chan struct{})
+	once := sync.OnceFunc(func() { close(ended) })
+	defer out.OnSpeech(func(e audio.SpeechEvent) {
+		if e.Input == markerInput && !e.Started {
+			once()
+		}
+	})()
+	marker := make([]byte, 480*2)
+	for i := 0; i < len(marker); i += 2 {
+		marker[i] = 1
+	}
+	if err := out.Begin(markerInput, nil).WriteAll(t.Context(), marker, audio.AudioFormat{SampleRate: 48000, Channels: 1, Encoding: audio.EncodingPCM16}); err != nil {
+		t.Fatalf("play the marker: %v", err)
+	}
+	select {
+	case <-ended:
+	case <-time.After(liveWait):
+		t.Fatal("the marker never ended on the speaker")
+	}
+}
+
+// markerInput is the Output input of playMarker's marker.
+const markerInput = "marker"
+
+// playsAfterClose is a session that lets one 100 ms delta of its voice's
+// audio play once its Close has returned, as a session would whose reader
+// wrote a delta that came after a consent event.
+type playsAfterClose struct {
+	*observed
+	out *audio.Output
+}
+
+func (c playsAfterClose) Close() error {
+	err := c.observed.Close()
+	_ = c.out.Begin(audio.InputVoice, nil).WriteAll(context.Background(), pcm16(tone(100*time.Millisecond)), audio.AudioFormat{SampleRate: gptlive.SampleRate, Channels: 1, Encoding: audio.EncodingPCM16})
+	return err
+}
+
+// TestGPTLiveBackendErrorPlaysExactlyOneChime fails if a backend error in an
+// exchange plays other than one sound on the speaker's chime input, a second
+// error one more, or a sound joined to another's speech goes uncounted. Its
+// control is a session that plays a sound of its own as it reports the error,
+// which the loop's sound joins: the check must count both.
 func TestGPTLiveBackendErrorPlaysExactlyOneChime(t *testing.T) {
 	voice.RunParallel(t)
-	backendErrorChimes(t, false)
+	if got := backendErrorChimes(t, false, false); got != "" {
+		t.Fatal(got)
+	}
+	t.Run("control: a session that plays its own sound on the error", func(t *testing.T) {
+		if got := backendErrorChimes(t, false, true); !strings.Contains(got, "played 2 sounds") {
+			t.Fatalf("the check passed a session that played its own sound with the loop's: %q", got)
+		}
+	})
 }
 
 func TestGPTLiveTerminalErrorBetweenExchangesStaysSilent(t *testing.T) {
 	voice.RunParallel(t)
-	backendErrorChimes(t, true)
+	if got := backendErrorChimes(t, true, false); got != "" {
+		t.Fatal(got)
+	}
 }
 
 func TestGPTLiveCloseBetweenExchangesStaysSilent(t *testing.T) {
@@ -1166,20 +1401,17 @@ func TestGPTLiveCloseBetweenExchangesStaysSilent(t *testing.T) {
 	}
 }
 
-func backendErrorChimes(t *testing.T, afterExchange bool) {
+// backendErrorChimes has GPT-Live report a backend error, in an exchange or,
+// with afterExchange, once it ended, and then a second one: it says how many
+// sounds played on the speaker's chime input when that is not one in an
+// exchange and none after it, or "" when it is. With sessionSound, a sound
+// of the session's own starts playing as it reports the first error. It
+// counts each sound by its own Output event: the start of the speech it
+// began, or its join to another's (Output.OnJoin), which comes after that
+// speech's end.
+func backendErrorChimes(t *testing.T, afterExchange, sessionSound bool) string {
 	t.Helper()
-	sessionChime := make(chan struct{}, 1)
-	r := newLiveRig(t, func(r *liveRig) {
-		// Let any session-owned sound end before the loop handles Err.
-		// Contiguous playbacks share one Output speech, which would otherwise
-		// hide the second sound.
-		r.beforeError = func() {
-			select {
-			case <-sessionChime:
-			case <-time.After(time.Second):
-			}
-		}
-	})
+	r := newLiveRig(t, nil)
 	wakeEnded := make(chan struct{}, 1)
 	remove := r.out.OnSpeech(func(e audio.SpeechEvent) {
 		if e.Input == audio.InputChime && !e.Started {
@@ -1202,42 +1434,76 @@ func backendErrorChimes(t *testing.T, afterExchange bool) {
 	}
 
 	var mu sync.Mutex
-	starts := 0
+	starts, ends, joins := 0, 0, 0
 	t.Cleanup(r.out.OnSpeech(func(e audio.SpeechEvent) {
-		if e.Input == audio.InputChime && e.Started {
-			mu.Lock()
-			starts++
-			mu.Unlock()
+		if e.Input != audio.InputChime {
+			return
 		}
-		if e.Input == audio.InputChime && !e.Started {
-			select {
-			case sessionChime <- struct{}{}:
-			default:
-			}
+		mu.Lock()
+		defer mu.Unlock()
+		if e.Started {
+			starts++
+		} else {
+			ends++
 		}
 	}))
+	t.Cleanup(r.out.OnJoin(func(e audio.JoinEvent) {
+		if e.Input == audio.InputChime {
+			mu.Lock()
+			joins++
+			mu.Unlock()
+		}
+	}))
+	count := func() (sounds int, ended bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		return starts + joins, ends == starts
+	}
+	if sessionSound {
+		go func() {
+			_ = r.out.Begin(audio.InputChime, new(byte)).WriteAll(context.Background(), pcm16(tone(2*time.Second)), audio.AudioFormat{SampleRate: gptlive.SampleRate, Channels: 1, Encoding: audio.EncodingPCM16})
+		}()
+		waitUntil(t, "the session's sound on the speaker", func() bool { n, _ := count(); return n > 0 })
+	}
 	c.Error("backend_failed")
 	waitUntil(t, "the loop to handle the backend error", func() bool { return c.obs.count(voice.Err) == 1 })
 	if !afterExchange {
+		// The loop times its sound once it queued the first frame, before the
+		// speaker plays it: wait for a sound to begin and every speech to end.
 		waitUntil(t, "the loop's error timing", func() bool { return slices.Contains(r.timing(), "error_sound") })
+		waitUntil(t, "the error sound to begin and end on the speaker", func() bool { n, ended := count(); return n > 0 && ended })
 	}
-	// Both owners start asynchronously. Observe past the whole error sound,
-	// not just its first frame, so a second playback cannot evade the check.
+	// A sound begun later than the reads below, by an owner that should play
+	// none, has no event to wait for: the check reads 1 s on, and 200 ms after
+	// the second error, windows that can let a late one pass but cannot fail
+	// a loop that plays the one sound it should.
 	time.Sleep(time.Second)
 	c.Error("another_backend_failure")
 	waitUntil(t, "the loop to handle the second error", func() bool { return c.obs.count(voice.Err) == 2 })
 	time.Sleep(200 * time.Millisecond)
-	mu.Lock()
-	got := starts
-	mu.Unlock()
+	// Every speech ended, and a marker played after that has ended: by then
+	// each join, which comes after its speech's end, has come.
+	waitUntil(t, "every sound on the chime input to end", func() bool { _, ended := count(); return ended })
+	playMarker(t, r.out)
+	got, _ := count()
 	want := 1
 	if afterExchange {
 		want = 0
 	}
 	if got != want {
-		t.Fatalf("backend error began %d InputChime speeches, want %d", got, want)
+		return fmt.Sprintf("backend error played %d sounds on the chime input, want %d", got, want)
 	}
 	if afterExchange && slices.Contains(r.timing(), "error_sound") {
-		t.Fatal("a terminal error between exchanges logged an error sound")
+		return "a terminal error between exchanges logged an error sound"
 	}
+	return ""
+}
+
+// pcm16 is samples as little-endian 16-bit PCM.
+func pcm16(samples []int16) []byte {
+	pcm := make([]byte, 2*len(samples))
+	for i, v := range samples {
+		binary.LittleEndian.PutUint16(pcm[2*i:], uint16(v))
+	}
+	return pcm
 }
