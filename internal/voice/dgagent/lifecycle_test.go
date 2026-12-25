@@ -965,8 +965,11 @@ func (c *stallConn) Close() error {
 // deadline: each write must return nothing a millisecond before it, and
 // os.ErrDeadlineExceeded at it. A bound measured over a stall that spins,
 // returns at once, waits past the deadline it was given, or holds only the
-// first write means nothing, so this keeps the instrument of
-// TestCloseIsQuickOnAStalledTLSConnection honest by name.
+// first write means nothing, so this keeps both close tests honest by name:
+// TestCloseCutsAStalledTLSConnectionOnABubbleClock below, whose instrument
+// this is — memConnPair, the stall, and these deadlines on a bubble's clock —
+// and TestCloseIsQuickOnAStalledTLSConnection after it, which shares stallConn
+// over a real socket.
 func TestAStalledWriteWaitsForItsDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clientEnd, serverEnd := memConnPair()
