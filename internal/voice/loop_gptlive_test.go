@@ -1377,14 +1377,19 @@ func backendErrorChimes(t *testing.T, afterExchange bool) {
 	}
 
 	var mu sync.Mutex
-	starts := 0
+	starts, ends := 0, 0
 	t.Cleanup(r.out.OnSpeech(func(e audio.SpeechEvent) {
-		if e.Input == audio.InputChime && e.Started {
-			mu.Lock()
-			starts++
-			mu.Unlock()
+		if e.Input != audio.InputChime {
+			return
 		}
-		if e.Input == audio.InputChime && !e.Started {
+		mu.Lock()
+		if e.Started {
+			starts++
+		} else {
+			ends++
+		}
+		mu.Unlock()
+		if !e.Started {
 			select {
 			case sessionChime <- struct{}{}:
 			default:
@@ -1395,9 +1400,18 @@ func backendErrorChimes(t *testing.T, afterExchange bool) {
 	waitUntil(t, "the loop to handle the backend error", func() bool { return c.obs.count(voice.Err) == 1 })
 	if !afterExchange {
 		waitUntil(t, "the loop's error timing", func() bool { return slices.Contains(r.timing(), "error_sound") })
+		// The loop times its sound once it queued the first frame, before the
+		// speaker plays it: wait for the speech it counts to begin and end, so
+		// that a second playback cannot hide in it.
+		waitUntil(t, "the error sound to begin and end on the speaker", func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return starts > 0 && ends > 0
+		})
 	}
-	// Both owners start asynchronously. Observe past the whole error sound,
-	// not just its first frame, so a second playback cannot evade the check.
+	// A second sound, from an owner that should play none, has no event to
+	// wait for: the check reads 1 s on, a window that can let a late one pass
+	// but cannot fail a loop that plays the one sound it should.
 	time.Sleep(time.Second)
 	c.Error("another_backend_failure")
 	waitUntil(t, "the loop to handle the second error", func() bool { return c.obs.count(voice.Err) == 2 })
