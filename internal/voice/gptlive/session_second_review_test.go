@@ -97,7 +97,7 @@ func openSecondReviewSocketOn(t *testing.T, server *gptlivetest.Server) (*sessio
 		dial = (&net.Dialer{}).DialContext
 	}
 	var socket *secondReviewConn
-	v, err := New(&Config{URL: server.URL(), BackendModel: "backend",
+	v, err := New(&Config{URL: server.URL(), BackendModel: "backend", OpenBound: gptlivetest.NoOpenBound,
 		Token: func(context.Context) (string, error) { return "access-token", nil },
 		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
 			conn, err := dial(ctx, network, address)

@@ -13,6 +13,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive"
+	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive/gptlivetest"
 )
 
 // traceLog collects what Config.Trace is given.
@@ -83,7 +84,7 @@ func TestTraceGivesEveryDeltaOnThePrimaryClock(t *testing.T) {
 	fixture := newFixture(t)
 	log := &traceLog{}
 	v, err := gptlive.New(&gptlive.Config{
-		URL: fixture.server.URL(), Model: "gpt-live-1.1", BackendModel: "gpt-5.2",
+		URL: fixture.server.URL(), Model: "gpt-live-1.1", BackendModel: "gpt-5.2", OpenBound: gptlivetest.NoOpenBound,
 		Token: func(context.Context) (string, error) { return "access-token", nil },
 		Trace: log.add,
 	})
@@ -168,7 +169,7 @@ func TestTraceGivesEveryOtherServerEventAsItCame(t *testing.T) {
 	fixture := newFixture(t)
 	log := &traceLog{}
 	v, err := gptlive.New(&gptlive.Config{
-		URL: fixture.server.URL(), Model: "gpt-live-1.1", BackendModel: "gpt-5.2",
+		URL: fixture.server.URL(), Model: "gpt-live-1.1", BackendModel: "gpt-5.2", OpenBound: gptlivetest.NoOpenBound,
 		Token: func(context.Context) (string, error) { return "access-token", nil },
 		Trace: log.add,
 	})
@@ -262,7 +263,7 @@ func TestTraceGivesEveryGuardFiring(t *testing.T) {
 	fixture := newFixture(t)
 	log := &traceLog{}
 	v, err := gptlive.New(&gptlive.Config{
-		URL: fixture.server.URL(), Model: "gpt-live-1.1", BackendModel: "gpt-5.2",
+		URL: fixture.server.URL(), Model: "gpt-live-1.1", BackendModel: "gpt-5.2", OpenBound: gptlivetest.NoOpenBound,
 		Token: func(context.Context) (string, error) { return "access-token", nil },
 		Trace: log.add,
 	})

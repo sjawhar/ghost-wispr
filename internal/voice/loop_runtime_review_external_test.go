@@ -19,7 +19,7 @@ func TestClosingDuringOpenInstallsLocalAudioHold(t *testing.T) {
 	for _, action := range []string{"delete", "consent", "off"} {
 		t.Run(action, func(t *testing.T) {
 			server := gptlivetest.NewServer(t)
-			v, err := gptlive.New(&gptlive.Config{URL: server.URL(), BackendModel: "backend", Token: func(context.Context) (string, error) { return "access-token", nil }})
+			v, err := gptlive.New(&gptlive.Config{URL: server.URL(), BackendModel: "backend", OpenBound: gptlivetest.NoOpenBound, Token: func(context.Context) (string, error) { return "access-token", nil }})
 			if err != nil {
 				t.Fatal(err)
 			}

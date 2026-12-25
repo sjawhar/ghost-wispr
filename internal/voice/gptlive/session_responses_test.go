@@ -336,7 +336,7 @@ func TestABackendErrorPlaysTheErrorSound(t *testing.T) {
 	gptlive.RunParallel(t)
 	f := newFixture(t)
 	v, err := gptlive.New(&gptlive.Config{
-		URL: f.server.URL(), BackendModel: "gpt-backend-example",
+		URL: f.server.URL(), BackendModel: "gpt-backend-example", OpenBound: gptlivetest.NoOpenBound,
 		Token: func(context.Context) (string, error) { return "access-token", nil },
 	})
 	if err != nil {
@@ -641,10 +641,11 @@ func openWithStartContext(t *testing.T, fixture *fixture, ctx context.Context, s
 }
 
 // openWithConfig opens start on a voice of cfg, which it points at the
-// fixture's server, through the server's Dial hook, with the server's token.
+// fixture's server, through the server's Dial hook, with the server's token
+// and no bound on Open's waits (gptlivetest.NoOpenBound).
 func openWithConfig(t *testing.T, fixture *fixture, ctx context.Context, cfg *gptlive.Config, start *voice.Start) (voice.Conversation, *gptlivetest.Conn, gptlivetest.ClientEvent) {
 	t.Helper()
-	cfg.URL, cfg.Dial = fixture.server.URL(), fixture.server.Dial()
+	cfg.URL, cfg.Dial, cfg.OpenBound = fixture.server.URL(), fixture.server.Dial(), gptlivetest.NoOpenBound
 	cfg.Token = func(context.Context) (string, error) { return "access-token", nil }
 	v, err := gptlive.New(cfg)
 	if err != nil {

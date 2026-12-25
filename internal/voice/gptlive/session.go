@@ -110,6 +110,13 @@ type Config struct {
 	// goroutine while the session's state is locked, so it must not block or
 	// call the conversation. The unit sets none.
 	Trace func(TraceEvent)
+	// OpenBound gives each of Open's two waits a context of Open's that ends
+	// d after the wait began: the connection's handshake, for
+	// handshakeTimeout, and session.started, for startTimeout. nil is
+	// context.WithTimeout, on the wall clock. The websocket dialer ends the
+	// HTTP upgrade at that context's deadline, not at its cancellation. Tests
+	// set it.
+	OpenBound func(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc)
 	// Dial, when set, makes the session's connection in place of the network
 	// and any proxy, as an in-memory test server needs (memnet). The unit
 	// sets none.
@@ -183,7 +190,10 @@ func New(cfg *Config) (*Voice, error) {
 	}
 	c.ReasoningEffort = cmp.Or(c.ReasoningEffort, DefaultReasoningEffort)
 	c.ServiceTier = cmp.Or(c.ServiceTier, DefaultServiceTier)
-	dialer := websocket.Dialer{HandshakeTimeout: handshakeTimeout, Proxy: http.ProxyFromEnvironment}
+	if c.OpenBound == nil {
+		c.OpenBound = context.WithTimeout
+	}
+	dialer := websocket.Dialer{Proxy: http.ProxyFromEnvironment}
 	if c.Dial != nil {
 		dialer.NetDialContext, dialer.Proxy = c.Dial, nil
 	}
@@ -205,7 +215,9 @@ func (v *Voice) Open(ctx context.Context, start *voice.Start) (voice.Conversatio
 	if err != nil {
 		return nil, fmt.Errorf("gptlive: access token: %w", err)
 	}
-	conn, response, err := v.dialer.DialContext(ctx, v.cfg.URL, http.Header{"Authorization": {"Bearer " + token}})
+	dialing, endDial := v.cfg.OpenBound(ctx, handshakeTimeout)
+	conn, response, err := v.dialer.DialContext(dialing, v.cfg.URL, http.Header{"Authorization": {"Bearer " + token}})
+	endDial()
 	if err != nil {
 		if response != nil {
 			return nil, fmt.Errorf("gptlive: connect: HTTP %d: %w", response.StatusCode, err)
@@ -242,8 +254,8 @@ func (v *Voice) Open(ctx context.Context, start *voice.Start) (voice.Conversatio
 		return nil, fmt.Errorf("gptlive: start: %w", err)
 	}
 
-	timer := time.NewTimer(startTimeout)
-	defer timer.Stop()
+	starting, endStart := v.cfg.OpenBound(ctx, startTimeout)
+	defer endStart()
 	select {
 	case <-s.started:
 		if s.ctx.Err() != nil {
@@ -254,14 +266,15 @@ func (v *Voice) Open(ctx context.Context, start *voice.Start) (voice.Conversatio
 	case err := <-s.startErr:
 		s.finish(err)
 		return nil, fmt.Errorf("gptlive: start: %w", err)
-	case <-ctx.Done():
-		s.finish(ctx.Err())
-		return nil, ctx.Err()
-	case <-timer.C:
-		err := errors.New("gptlive: no session.started")
+	case <-starting.Done():
+	}
+	if err := ctx.Err(); err != nil {
 		s.finish(err)
 		return nil, err
 	}
+	noStart := fmt.Errorf("gptlive: no session.started: %w", context.Cause(starting))
+	s.finish(noStart)
+	return nil, noStart
 }
 
 func delegationTools(functions []tools.Function) []tool {

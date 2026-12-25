@@ -38,6 +38,13 @@ const (
 	liveSessionEndpoint = "/v1/live/sessions"
 )
 
+// NoOpenBound is gptlive.Config.OpenBound for a test: no bound on Open's
+// waits, as a loaded host can carry the handshake past gptlive's 15 s or
+// session.started past its 10 s; the test's own waits bound them instead.
+func NoOpenBound(ctx context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithCancel(ctx)
+}
+
 // Tool is one Responses tool in the session declaration.
 type Tool struct {
 	Type        string          `json:"type"`
