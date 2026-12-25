@@ -6,13 +6,18 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -322,9 +327,9 @@ func TestOpenWaitsAsLongAsItsBoundLasts(t *testing.T) {
 // the host runs the session; package voice's c-tap row over Deepgram
 // (deepgramClosesOnConsent) expects the close and compares no time. It times
 // the socket's reset, the connection's end, not the close frame before it.
-// It closes the session TestCloseReturnsWithin500ms loads, with the agent
-// speaking, two calls pending and the events unread and full, so that it is
-// no quieter than the check it stands in for.
+// It closes a loaded session, with the agent speaking, two calls pending and
+// the events unread and full, as the wall-clock check it replaced did
+// (INFRA-7852's found-rows-2 row 374), so that it is no quieter.
 func TestCloseResetsTheSocketBeforeAnyWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var speechMu sync.Mutex
@@ -892,8 +897,16 @@ type stallConn struct {
 	mu       sync.Mutex
 	stalled  bool
 	deadline time.Time // for writes
+	held     int       // writes the stall took, so a test can prove it engaged
 	closed   chan struct{}
 	once     sync.Once
+}
+
+// heldWrites is how many writes the stall has taken so far.
+func (c *stallConn) heldWrites() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.held
 }
 
 func (c *stallConn) stall() {
@@ -921,6 +934,9 @@ func (c *stallConn) setWriteDeadline(t time.Time) {
 func (c *stallConn) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	stalled, deadline := c.stalled, c.deadline
+	if stalled {
+		c.held++
+	}
 	c.mu.Unlock()
 	if !stalled {
 		return c.Conn.Write(p)
@@ -942,6 +958,122 @@ func (c *stallConn) Write(p []byte) (int, error) {
 func (c *stallConn) Close() error {
 	c.once.Do(func() { close(c.closed) })
 	return c.Conn.Close()
+}
+
+// TestAStalledWriteWaitsForItsDeadline fails if a stalled write of the fixture
+// below does not hold durably on the bubble's clock for exactly as long as its
+// deadline: each write must return nothing a millisecond before it, and
+// os.ErrDeadlineExceeded at it. A bound measured over a stall that spins,
+// returns at once, waits past the deadline it was given, or holds only the
+// first write means nothing, so this keeps both close tests honest by name:
+// TestCloseCutsAStalledTLSConnectionOnABubbleClock below, whose instrument
+// this is — memConnPair, the stall, and these deadlines on a bubble's clock —
+// and TestCloseIsQuickOnAStalledTLSConnection after it, which shares stallConn
+// over a real socket.
+func TestAStalledWriteWaitsForItsDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clientEnd, serverEnd := memConnPair()
+		defer func() { _ = serverEnd.Close() }()
+		raw := &stallConn{Conn: clientEnd, closed: make(chan struct{})}
+		defer func() { _ = raw.Close() }()
+		raw.stall()
+		held := func(which string, b byte, budget time.Duration) {
+			t.Helper()
+			_ = raw.SetWriteDeadline(time.Now().Add(budget))
+			done := make(chan error, 1)
+			go func() { _, err := raw.Write([]byte{b}); done <- err }()
+			time.Sleep(budget - time.Millisecond)
+			synctest.Wait()
+			select {
+			case err := <-done:
+				t.Fatalf("the %s stalled write returned %v before its deadline", which, err)
+			default:
+			}
+			time.Sleep(time.Millisecond)
+			synctest.Wait()
+			select {
+			case err := <-done:
+				if !errors.Is(err, os.ErrDeadlineExceeded) {
+					t.Fatalf("the %s stalled write ended with %v at its deadline, want os.ErrDeadlineExceeded", which, err)
+				}
+			default:
+				t.Fatalf("the %s stalled write had not returned at its deadline", which)
+			}
+		}
+		// The two deadlines this guards are the session's own: writeTimeout
+		// for a message, and the 20 ms of the close frame that Close writes
+		// before TLS's close_notify (session.go:393-394). A stall that held
+		// only the first write would leave that alert free to go.
+		held("first", 'x', writeTimeout)
+		held("second", 'y', 20*time.Millisecond)
+	})
+}
+
+// TestCloseCutsAStalledTLSConnectionOnABubbleClock fails if Close, on a wss
+// connection whose network takes no more data, waits for TLS's close_notify
+// rather than closing the transport under it (session.abort unwraps the
+// tls.Conn). It adds to TestCloseIsQuickOnAStalledTLSConnection below, which
+// keeps that bound in real seconds over a real socket; this one runs in a
+// testing/synctest bubble over an in-memory connection (memConnPair), so its
+// 500 ms are the bubble's: a Close that waits on a stalled write either fails
+// by name at what the wait's deadline costs, or, with no deadline, fails as
+// `panic: test timed out`, and a host that runs the test late fails it never.
+// The TLS handshake and the WebSocket upgrade both finish before the writes
+// stall, as on the network this stands for; the stall's own wait is a channel
+// of the bubble's. stallConn wraps that connection, as it wraps a TCP
+// connection in the real-socket test, so abort's *net.TCPConn case and its
+// SetLinger(0) are not exercised here.
+func TestCloseCutsAStalledTLSConnectionOnABubbleClock(t *testing.T) {
+	serverTLS, roots := selfSigned(t, "deepgram.test")
+	synctest.Test(t, func(t *testing.T) {
+		clientEnd, serverEnd := memConnPair()
+		served := make(chan error, 1)
+		go func() { served <- serveTLSWebSocket(serverEnd, serverTLS) }()
+		raw := &stallConn{Conn: clientEnd, closed: make(chan struct{})}
+		dialer := websocket.Dialer{
+			TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
+			NetDialContext:  func(context.Context, string, string) (net.Conn, error) { return raw, nil },
+		}
+		conn, resp, err := dialer.DialContext(context.Background(), "wss://deepgram.test/v1/agent/converse", nil)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if err != nil {
+			_ = clientEnd.Close()
+			t.Fatalf("dial the TLS server: %v, and its Deepgram: %v", err, <-served)
+		}
+		if _, ok := conn.NetConn().(*tls.Conn); !ok {
+			t.Fatalf("control: the session's connection is %T, want a tls.Conn over the stalled pipe", conn.NetConn())
+		}
+		agent, err := New(&Config{APIKey: testKey})
+		if err != nil {
+			t.Fatal(err)
+		}
+		device := &heldDevice{took: make(chan struct{}, 1), release: make(chan struct{})}
+		out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
+			return device, 48000, nil
+		}})
+		defer func() { _ = out.Close() }()
+		sess := start(context.Background(), &agent.cfg, conn, &voice.Start{SessionID: "sess-1", Out: out, Audio: make(chan audio.Frame)}, 0)
+		raw.stall()
+		began := time.Now()
+		_ = sess.Close()
+		if took := time.Since(began); took > 500*time.Millisecond {
+			t.Fatalf("Close took %v on a stalled TLS connection, want at most 500 ms", took)
+		}
+		// Correct code holds exactly one write here, the 20 ms close frame:
+		// abort closes the transport under the TLS connection, so the
+		// close_notify alert is never written at all. A second held write is
+		// the fault itself, which is why the control takes 5.02 s.
+		// TestAStalledWriteWaitsForItsDeadline proves the stall holds a write
+		// durably, so this count means writes held, not writes waved through.
+		if n := raw.heldWrites(); n != 1 {
+			t.Fatalf("the stall held %d writes, want exactly 1, the close frame; a second is Close writing close_notify over a transport that takes no data", n)
+		}
+		if err := <-served; err != nil {
+			t.Errorf("the test's Deepgram: %v", err)
+		}
+	})
 }
 
 // TestCloseIsQuickOnAStalledTLSConnection fails if Close, on a wss
@@ -996,6 +1128,134 @@ func TestCloseIsQuickOnAStalledTLSConnection(t *testing.T) {
 		t.Fatalf("Close took %v on a stalled TLS connection, want at most 500 ms", took)
 	}
 }
+
+// serveTLSWebSocket is Deepgram's side of one wss session over conn: it
+// takes the TLS handshake and the WebSocket upgrade, and then reads until
+// the session goes.
+func serveTLSWebSocket(conn net.Conn, cfg *tls.Config) error {
+	defer func() { _ = conn.Close() }()
+	server := tls.Server(conn, cfg)
+	br := bufio.NewReader(server)
+	req, err := http.ReadRequest(br)
+	if err != nil {
+		return fmt.Errorf("read the upgrade: %w", err)
+	}
+	ws, err := (&websocket.Upgrader{}).Upgrade(&hijacked{conn: server, br: br, header: http.Header{}}, req, nil)
+	if err != nil {
+		return fmt.Errorf("upgrade: %w", err)
+	}
+	for {
+		if _, _, err := ws.ReadMessage(); err != nil {
+			return nil
+		}
+	}
+}
+
+// selfSigned is a TLS configuration for a server of name, and the roots a
+// client checks it against.
+func selfSigned(t *testing.T, name string) (*tls.Config, *x509.CertPool) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: name},
+		DNSNames:     []string{name},
+		// A bubble's clock starts at 2000-01-01, so the certificate is valid
+		// from before that until long after any clock a test moves.
+		NotBefore:   time.Date(1999, 1, 1, 0, 0, 0, 0, time.UTC),
+		NotAfter:    time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC),
+		KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IsCA:        true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(leaf)
+	return &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}}, MinVersion: tls.VersionTLS12}, roots
+}
+
+// memConnPair is two ends of an in-memory connection that holds what is
+// written until the other end reads it, as a network's buffers do: a
+// net.Pipe takes a write only while the other end reads, which deadlocks
+// TLS's handshake, whose two sides write at once.
+func memConnPair() (*memConn, *memConn) {
+	toServer, toClient := make(chan []byte, 64), make(chan []byte, 64)
+	client := &memConn{in: toClient, out: toServer, closed: make(chan struct{})}
+	server := &memConn{in: toServer, out: toClient, closed: make(chan struct{})}
+	client.peer, server.peer = server.closed, client.closed
+	return client, server
+}
+
+// memConn is one end of memConnPair's connection. It keeps no deadline of
+// its own: a read or a write waits for the other end, or for either end's
+// close.
+type memConn struct {
+	in     <-chan []byte
+	out    chan<- []byte
+	peer   <-chan struct{} // the other end's closed
+	closed chan struct{}
+	once   sync.Once
+	rest   []byte // read from in, not yet taken
+}
+
+func (c *memConn) Read(p []byte) (int, error) {
+	for len(c.rest) == 0 {
+		select {
+		case b := <-c.in:
+			c.rest = b
+		case <-c.closed:
+			return 0, net.ErrClosed
+		case <-c.peer:
+			select { // what the other end wrote before it closed
+			case b := <-c.in:
+				c.rest = b
+			default:
+				return 0, io.EOF
+			}
+		}
+	}
+	n := copy(p, c.rest)
+	c.rest = c.rest[n:]
+	return n, nil
+}
+
+func (c *memConn) Write(p []byte) (int, error) {
+	select {
+	case c.out <- bytes.Clone(p):
+		return len(p), nil
+	case <-c.closed:
+		return 0, net.ErrClosed
+	case <-c.peer:
+		return 0, net.ErrClosed
+	}
+}
+
+func (c *memConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return nil
+}
+
+func (c *memConn) LocalAddr() net.Addr              { return memAddr{} }
+func (c *memConn) RemoteAddr() net.Addr             { return memAddr{} }
+func (c *memConn) SetDeadline(time.Time) error      { return nil }
+func (c *memConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *memConn) SetWriteDeadline(time.Time) error { return nil }
+
+// memAddr is a memConn's address.
+type memAddr struct{}
+
+func (memAddr) Network() string { return "mem" }
+func (memAddr) String() string  { return "mem" }
 
 // TestAnAnswerAfterCloseIsRefused fails if Answer sends anything once the
 // session is closed.
