@@ -489,7 +489,10 @@ func TestTheRigsWaitIsNotEndedByAnEarlierOpensError(t *testing.T) {
 // and the result come 15 s after that end: it says what kept the result from
 // Deepgram, or played the agent's answer to it on the speaker, or "" when the
 // result reached it on the open session, the answer was held, and the
-// session closed once it was said.
+// session closed once it was said. It reads the speaker once the session has
+// decided the answer's delivery, which it decides once it has all of the
+// answer's audio and, if it plays it, once that audio has played, and once a
+// marker played after that decision has ended (playMarker).
 func lateResultReachesTheAgent(t *testing.T, r *dgRig) string {
 	t.Helper()
 	c := r.wake("what is happening with INFRA-1027?")
@@ -512,12 +515,13 @@ func lateResultReachesTheAgent(t *testing.T, r *dgRig) string {
 	}
 	// The answer comes past the exchange's end: held, its words reported,
 	// and nothing of it on the speaker.
-	n, started := c.obs.count(voice.Said), r.voiceStarts()
+	n, decided, started := c.obs.count(voice.Said), c.obs.count(voice.Delivered), r.voiceStarts()
 	c.ConversationText("assistant", "It is in review.")
 	c.Samples(tone(100 * time.Millisecond))
 	c.AgentAudioDone()
 	waitUntil(t, "the loop to handle the held answer's words", func() bool { return c.obs.count(voice.Said) > n })
-	time.Sleep(300 * time.Millisecond) // the speaker would have begun 100 ms of audio by now
+	waitUntil(t, "the answer's delivery decided", func() bool { return c.obs.count(voice.Delivered) > decided })
+	playMarker(t, r.out)
 	if r.voiceStarts() > started {
 		return `the late answer "It is in review." played after its exchange ended`
 	}

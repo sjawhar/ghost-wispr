@@ -311,19 +311,46 @@ func (c *liveConn) timedText(text string, leadMS int64) string {
 
 func (c *liveConn) waitDelivery(t *testing.T, key string, want voice.Outcome) {
 	t.Helper()
+	if got := c.delivered(t, key); got != want {
+		t.Fatalf("delivery of %s = %v, want %v", key, got, want)
+	}
+}
+
+// delivered waits for the session's decision on the fragment key, and
+// returns it.
+func (c *liveConn) delivered(t *testing.T, key string) voice.Outcome {
+	t.Helper()
+	var outcome voice.Outcome
 	waitUntil(t, "delivery of "+key, func() bool {
 		events := c.obs.eventsNow()
 		for i := range events {
 			event := &events[i]
 			if event.Kind == voice.Delivered && slices.Contains(event.Fragments, key) {
-				if event.Outcome != want {
-					t.Fatalf("delivery of %s = %v, want %v", key, event.Outcome, want)
-				}
+				outcome = event.Outcome
 				return true
 			}
 		}
 		return false
 	})
+	return outcome
+}
+
+// fence has what the loop told GPT-Live so far reach the server: the loop's
+// talks run what they queued (FlushTalks), and a context the session sends
+// after that comes, behind all of it on the socket.
+func (r *liveRig) fence(t *testing.T, c *liveConn) {
+	t.Helper()
+	if !voice.FlushTalks(r.l, liveWait) {
+		t.Fatal("the loop's talks did not run what they queued")
+	}
+	r.mu.Lock()
+	r.fences++
+	text := fmt.Sprintf("fence %d", r.fences)
+	r.mu.Unlock()
+	if err := c.obs.Context(context.Background(), text); err != nil {
+		t.Fatalf("send the fence: %v", err)
+	}
+	waitUntil(t, "the fence to reach the server", func() bool { return slices.Contains(c.contexts(), text) })
 }
 
 func (c *liveConn) timedAnswer(t *testing.T, text string, want voice.Outcome) {
@@ -467,6 +494,7 @@ type liveRig struct {
 	closings   int
 	lines      []string
 	speeches   []audio.SpeechEvent
+	fences     int
 }
 
 // newLiveRig is the rig; change, if set, changes it before the loop starts.
@@ -865,13 +893,15 @@ func TestAFollowUp7sAfterWisprIsHeard(t *testing.T) {
 
 // inputStaysOpen speaks 2 s of GPT-Live's audio and runs the clock 30 s
 // while it plays: it says which mute reached the server while GPT-Live spoke,
-// or "" when none did and the input muted once GPT-Live was quiet.
+// or "" when none did and the input muted once GPT-Live was quiet. It reads
+// the mutes once all the loop told GPT-Live by then has reached the server
+// (fence).
 func inputStaysOpen(t *testing.T, r *liveRig) string {
 	t.Helper()
 	c := r.wake("what is happening?")
 	c.speak(t, "Here is a long answer.", 2*time.Second)
 	r.clock.Advance(30 * time.Second)
-	time.Sleep(100 * time.Millisecond)
+	r.fence(t, c)
 	if muted := c.got(gptlivetest.SessionMute); len(muted) > 0 {
 		return fmt.Sprintf("%s while GPT-Live spoke", muted[0].Raw)
 	}
@@ -902,7 +932,10 @@ func TestInputStaysOpenWhileWisprSpeaks(t *testing.T) {
 // and GPT-Live was told the room has not heard it. A GPT-Live speech plays
 // its 2 s quiet tail (D1, D2), and audio that follows that tail with no gap
 // joins its speech on the speaker, where voiceStarts cannot see it: the late
-// answer comes once the speaker ended the first speech.
+// answer comes once the speaker ended the first speech. It reads the speaker
+// once the session has decided the answer's delivery, which a session that
+// plays the answer decides only once its audio has played, and once a marker
+// played after that decision has ended (playMarker).
 func droppedOutsideTheExchange(t *testing.T, r *liveRig) string {
 	t.Helper()
 	c := r.wake("what is happening?")
@@ -921,11 +954,14 @@ func droppedOutsideTheExchange(t *testing.T, r *liveRig) string {
 	c.QueueAudio(tone(100 * time.Millisecond))
 	c.WaitSent(t)
 	waitUntil(t, "the loop to handle GPT-Live's late words", func() bool { return c.obs.count(voice.Said) > n })
-	time.Sleep(300 * time.Millisecond)
+	outcome := c.delivered(t, key)
+	playMarker(t, r.out)
 	if r.voiceStarts() > started {
 		return `the speaker played GPT-Live's "It ships on Friday." after the exchange ended`
 	}
-	c.waitDelivery(t, key, voice.OutcomeHeld)
+	if outcome != voice.OutcomeHeld {
+		t.Fatalf("delivery of %s = %v, want %v", key, outcome, voice.OutcomeHeld)
+	}
 	waitUntil(t, "GPT-Live told the room has not heard its answer", func() bool {
 		return slices.Contains(c.contexts(), voice.HeldAnswerContext)
 	})
