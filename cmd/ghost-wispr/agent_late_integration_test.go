@@ -94,7 +94,7 @@ func TestALateCallNamesItsOwnExchangesSpan(t *testing.T) {
 			out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return nil, 0, context.Canceled }})
 			defer func() { _ = out.Close() }()
 			v := &lateIntegrationVoice{keeps: keeps, opened: make(chan *lateIntegrationConversation, 2)}
-			clock := fakeclock.New(time.Now())
+			clock := fakeclock.New(t, time.Now())
 			started := make(chan struct{}, 2)
 			spoken := make(chan struct{}, 1)
 			loop := voice.NewLoop(&voice.LoopConfig{

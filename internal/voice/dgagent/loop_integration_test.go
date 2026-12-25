@@ -252,7 +252,7 @@ type integrationRig struct {
 
 func newIntegrationRig(t *testing.T, functions voice.Tools) *integrationRig {
 	t.Helper()
-	r := &integrationRig{t: t, clock: fakeclock.New(time.Now()), server: dgagenttest.NewServer(t), tools: newIntegrationTools()}
+	r := &integrationRig{t: t, clock: fakeclock.New(t, time.Now()), server: dgagenttest.NewServer(t), tools: newIntegrationTools()}
 	if functions == nil {
 		functions = r.tools
 	}

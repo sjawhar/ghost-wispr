@@ -16,7 +16,7 @@ var start = time.Date(2026, 12, 23, 9, 0, 0, 0, time.UTC)
 // or a timer not yet due; or if the clock does not read the time it was
 // moved to once Advance returns.
 func TestAdvanceRunsEachTimerDueByThenInOrderAtItsTime(t *testing.T) {
-	c := fakeclock.New(start)
+	c := fakeclock.New(t, start)
 	var ran []string
 	set := func(name string, d time.Duration) {
 		c.AfterFunc(d, func() {
@@ -48,7 +48,7 @@ func TestAdvanceRunsEachTimerDueByThenInOrderAtItsTime(t *testing.T) {
 // timer's function sets is not run by the same Advance when it falls due by
 // then, or is run when it falls due later.
 func TestATimerSetWhileAdvancingRunsIfDueByThen(t *testing.T) {
-	c := fakeclock.New(start)
+	c := fakeclock.New(t, start)
 	var ran []string
 	c.AfterFunc(10*time.Millisecond, func() {
 		ran = append(ran, "first")
@@ -64,7 +64,7 @@ func TestATimerSetWhileAdvancingRunsIfDueByThen(t *testing.T) {
 // TestStopKeepsATimerFromRunning fails if a stopped timer runs, or if Stop
 // reports that it stopped a timer that had already run or been stopped.
 func TestStopKeepsATimerFromRunning(t *testing.T) {
-	c := fakeclock.New(start)
+	c := fakeclock.New(t, start)
 	stoppedRan, laterRan := false, false
 	stopped := c.AfterFunc(10*time.Millisecond, func() { stoppedRan = true })
 	ran := c.AfterFunc(5*time.Millisecond, func() { laterRan = true })
@@ -89,7 +89,7 @@ func TestStopKeepsATimerFromRunning(t *testing.T) {
 // TestStartedCountsTheTimersOfADuration fails if Started leaves out a timer
 // of the duration it is asked for, stopped or not, or counts another's.
 func TestStartedCountsTheTimersOfADuration(t *testing.T) {
-	c := fakeclock.New(start)
+	c := fakeclock.New(t, start)
 	c.AfterFunc(10*time.Second, func() {})
 	c.AfterFunc(10*time.Second, func() {}).Stop()
 	c.AfterFunc(5*time.Second, func() {})
@@ -105,7 +105,7 @@ func TestStartedCountsTheTimersOfADuration(t *testing.T) {
 // if a clock not told to keeps any.
 func TestKeepStoppedKeepsEachTimerStoppedBeforeItRan(t *testing.T) {
 	for _, keeps := range []bool{false, true} {
-		c := fakeclock.New(start)
+		c := fakeclock.New(t, start)
 		if keeps {
 			c.KeepStopped()
 		}
@@ -119,6 +119,33 @@ func TestKeepStoppedKeepsEachTimerStoppedBeforeItRan(t *testing.T) {
 		}
 		if got := c.Kept(); got != want {
 			t.Errorf("keeps %v: Kept() = %d, want %d", keeps, got, want)
+		}
+	}
+}
+
+// TestATimerRunsOnceItsTestHasEnded fails if a timer still pending when the
+// test that made the clock ends does not run then, or if a timer set after
+// that end does not run at once: nothing moves the clock by then, so a wait
+// on such a timer, as a Close a cleanup begins waits on its budget, would last
+// until the test binary's timeout.
+func TestATimerRunsOnceItsTestHasEnded(t *testing.T) {
+	ran := make(chan string, 2)
+	var c *fakeclock.Clock
+	t.Run("the test", func(t *testing.T) {
+		c = fakeclock.New(t, start)
+		c.AfterFunc(time.Hour, func() { ran <- "pending at the end" })
+	})
+	for _, want := range []string{"pending at the end", "set after the end"} {
+		if want == "set after the end" {
+			c.AfterFunc(time.Hour, func() { ran <- want })
+		}
+		select {
+		case got := <-ran:
+			if got != want {
+				t.Fatalf("%q ran, want %q", got, want)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("the timer %s did not run", want)
 		}
 	}
 }

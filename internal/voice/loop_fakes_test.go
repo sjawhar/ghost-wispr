@@ -930,7 +930,7 @@ type loopRig struct {
 func newLoopRig(t *testing.T, keeps bool, change func(*LoopConfig, *loopRig)) *loopRig {
 	t.Helper()
 	r := &loopRig{
-		t: t, clock: fakeclock.New(loopBase), voice: newFakeTalkVoice(keeps), tools: newFakeLoopTools(), rec: &fakeLoopRecorder{},
+		t: t, clock: fakeclock.New(t, loopBase), voice: newFakeTalkVoice(keeps), tools: newFakeLoopTools(), rec: &fakeLoopRecorder{},
 		tap: NewTap(), enabled: true, session: "sess-1", seq: 1, starts: map[uint64]string{1: "sess-1"},
 	}
 	r.out = audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return &pacedDevice{}, 48000, nil }})

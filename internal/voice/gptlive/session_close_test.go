@@ -156,14 +156,11 @@ func closeOnClock(t *testing.T, s *session, delay time.Duration) (*fakeclock.Clo
 	if !ok {
 		t.Fatalf("control: the session's socket is a %T, want a clockSocket (dialClockSocket)", s.conn.NetConn())
 	}
-	clock := fakeclock.New(time.Date(2026, 12, 20, 5, 0, 0, 0, time.UTC))
+	clock := fakeclock.New(t, time.Date(2026, 12, 20, 5, 0, 0, 0, time.UTC))
 	socket.mu.Lock()
 	socket.clock, socket.delay = clock, delay
 	socket.mu.Unlock()
 	s.clock = clock
-	// A Close still waiting when the test ends, as when it outlived its
-	// bound, gets its budget then: nothing else moves the clock.
-	t.Cleanup(func() { clock.Advance(time.Hour) })
 	return clock, socket
 }
 

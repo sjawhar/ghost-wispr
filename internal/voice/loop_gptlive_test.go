@@ -452,7 +452,7 @@ type liveRig struct {
 func newLiveRig(t *testing.T, change func(*liveRig)) *liveRig {
 	t.Helper()
 	r := &liveRig{
-		t: t, clock: voice.NewLoopClock(time.Now()), server: gptlivetest.NewServer(t), tap: voice.NewTap(),
+		t: t, clock: voice.NewLoopClock(t, time.Now()), server: gptlivetest.NewServer(t), tap: voice.NewTap(),
 		tools:  &liveTools{ctxs: map[string]context.Context{}, ran: make(chan tools.Call, 8)},
 		opened: make(chan *observed, 4), session: "sess-1", seq: 1, starts: map[uint64]string{1: "sess-1"},
 	}

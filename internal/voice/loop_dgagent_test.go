@@ -280,7 +280,7 @@ type dgRig struct {
 func newDGRig(t *testing.T, change func(*dgRig)) *dgRig {
 	t.Helper()
 	r := &dgRig{
-		t: t, clock: voice.NewLoopClock(time.Now()), server: dgagenttest.NewServer(t), tap: voice.NewTap(),
+		t: t, clock: voice.NewLoopClock(t, time.Now()), server: dgagenttest.NewServer(t), tap: voice.NewTap(),
 		tools: newHeldTools(), opened: make(chan *observed, 4),
 	}
 	r.functions = r.tools

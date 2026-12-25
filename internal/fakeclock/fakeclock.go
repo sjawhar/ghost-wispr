@@ -6,22 +6,29 @@
 // Use it where a testing/synctest bubble cannot run the code: a bubble's
 // clock stands still while a goroutine waits on a sync.Mutex or a socket, as
 // a test that holds a lock of the code on purpose makes it wait.
+//
+// Once the test that made a clock has ended, nothing moves it: the clock then
+// runs every timer still pending, and each timer set later at once, so that a
+// wait on one, as a Close that a cleanup begins waits on its budget, ends
+// with the test and not at the test binary's timeout.
 package fakeclock
 
 import (
 	"slices"
 	"sync"
+	"testing"
 	"time"
 )
 
 // Clock is a fake clock. Make one with New.
 type Clock struct {
-	mu      sync.Mutex
-	now     time.Time
-	timers  []*timer
-	started map[time.Duration]int
-	keeps   bool
-	kept    []*timer
+	mu       sync.Mutex
+	now      time.Time
+	timers   []*timer
+	started  map[time.Duration]int
+	keeps    bool
+	kept     []*timer
+	released bool // the test has ended: a timer runs as it is set
 }
 
 type timer struct {
@@ -31,9 +38,12 @@ type timer struct {
 	done bool
 }
 
-// New is a clock that reads start until a test moves it.
-func New(start time.Time) *Clock {
-	return &Clock{now: start, started: make(map[time.Duration]int)}
+// New is a clock that reads start until t moves it, and that runs its timers
+// once t has ended.
+func New(t testing.TB, start time.Time) *Clock {
+	c := &Clock{now: start, started: make(map[time.Duration]int)}
+	t.Cleanup(c.release)
+	return c
 }
 
 // Now is the clock's time.
@@ -45,13 +55,19 @@ func (c *Clock) Now() time.Time {
 
 // AfterFunc runs f once the clock has moved d past now, on the goroutine that
 // moves it, unless the timer is stopped first. A timer due at once runs at the
-// next Advance.
+// next Advance. Once the clock's test has ended, f runs at once, on a goroutine
+// of its own.
 func (c *Clock) AfterFunc(d time.Duration, f func()) interface{ Stop() bool } {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	t := &timer{c: c, at: c.now.Add(d), f: f}
-	c.timers = append(c.timers, t)
 	c.started[d]++
+	if c.released {
+		t.done = true
+		go f()
+		return t
+	}
+	c.timers = append(c.timers, t)
 	return t
 }
 
@@ -75,6 +91,29 @@ func (t *timer) Stop() bool {
 func (c *Clock) Advance(d time.Duration) {
 	c.mu.Lock()
 	target := c.now.Add(d)
+	c.runDueLocked(target)
+	c.now = target
+	c.mu.Unlock()
+}
+
+// release runs every timer still pending, as Advance would, and makes each
+// timer set from then on run at once (AfterFunc).
+func (c *Clock) release() {
+	c.mu.Lock()
+	c.released = true
+	last := c.now
+	for _, t := range c.timers {
+		if t.at.After(last) {
+			last = t.at
+		}
+	}
+	c.runDueLocked(last)
+	c.mu.Unlock()
+}
+
+// runDueLocked runs each timer due by target as Advance says. c.mu is held,
+// and let go while a timer runs.
+func (c *Clock) runDueLocked(target time.Time) {
 	for {
 		var next *timer
 		for _, t := range c.timers {
@@ -93,9 +132,7 @@ func (c *Clock) Advance(d time.Duration) {
 		next.f()
 		c.mu.Lock()
 	}
-	c.now = target
 	c.timers = slices.DeleteFunc(c.timers, func(t *timer) bool { return t.done })
-	c.mu.Unlock()
 }
 
 // Started is how many timers of d AfterFunc has set, stopped or not.

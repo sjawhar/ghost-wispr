@@ -353,7 +353,7 @@ func TestReviewR4FailedWordsReachNextSeed(t *testing.T) {
 		t.Fatal(err)
 	}
 	v := &seedVoice{Agent: agent, opened: make(chan *session, 4), seeds: make(chan voice.Seed, 4)}
-	clock := fakeclock.New(time.Now())
+	clock := fakeclock.New(t, time.Now())
 	loop := voice.NewLoop(&voice.LoopConfig{
 		Voice:    func() (voice.Voice, error) { return v, nil },
 		Recorder: store, Output: out, Tap: voice.NewTap(), Detector: transcript.New([]string{"Wispr"}), Clock: clock,

@@ -20,8 +20,9 @@ func RunParallel(t *testing.T) {
 // LoopClock is the loop tests' clock.
 type LoopClock = fakeclock.Clock
 
-// NewLoopClock is a test clock that starts at start.
-func NewLoopClock(start time.Time) *LoopClock { return fakeclock.New(start) }
+// NewLoopClock is a test clock that starts at start, and that runs its timers
+// once t has ended.
+func NewLoopClock(t testing.TB, start time.Time) *LoopClock { return fakeclock.New(t, start) }
 
 // NewLoopOn is NewLoop on clock: its time and its timers.
 func NewLoopOn(c *LoopConfig, clock *LoopClock) *Loop {
