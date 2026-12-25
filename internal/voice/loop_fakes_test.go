@@ -1006,12 +1006,19 @@ func (r *loopRig) logf(format string, args ...any) {
 	r.mu.Unlock()
 }
 
-// timingLines is every timing line so far, once the loop's journal has
-// written them.
-func (r *loopRig) timingLines() []timingLine {
+// flush waits until the loop's journal has written every line so far. A
+// bubbleRig's loop writes its lines on their caller: it waits for nothing.
+func (r *loopRig) flush() {
+	r.t.Helper()
 	if !r.syncJournal {
 		flushJournal(r.t)
 	}
+}
+
+// timingLines is every timing line so far, once the loop's journal has
+// written them.
+func (r *loopRig) timingLines() []timingLine {
+	r.flush()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return slices.Clone(r.lines)
@@ -1057,9 +1064,7 @@ func (r *loopRig) notesNow() []string {
 
 // logsNow is every log line so far, once the loop's journal has written them.
 func (r *loopRig) logsNow() []string {
-	if !r.syncJournal {
-		flushJournal(r.t)
-	}
+	r.flush()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return slices.Clone(r.logs)

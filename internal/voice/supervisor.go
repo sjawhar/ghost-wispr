@@ -430,7 +430,8 @@ func newLoop(c *LoopConfig, o loopOptions) *Loop {
 	ctx, cancel := context.WithCancel(context.Background())
 	floor := make(chan struct{})
 	close(floor)
-	j, logf := (*journal)(nil), o.logf
+	var j *journal
+	logf := o.logf
 	if !o.syncJournal {
 		j = newJournal(o.logf)
 		logf = j.printf
