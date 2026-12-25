@@ -47,8 +47,9 @@ type session struct {
 
 	ctx          context.Context // ends at Close or once the connection is lost
 	cancel       context.CancelFunc
-	closeOnce    sync.Once
-	closed       atomic.Bool // the connection is closed
+	finishing    atomic.Bool   // finish began
+	finished     chan struct{} // closed once finish's first call has returned
+	closed       atomic.Bool   // the connection is closed
 	writeMu      sync.Mutex
 	muted        atomic.Bool
 	workers      sync.WaitGroup
@@ -147,6 +148,7 @@ func start(parent context.Context, cfg *Config, conn *websocket.Conn, st *voice.
 		ctx:        ctx,
 		cancel:     cancel,
 		wake:       make(chan struct{}, 1),
+		finished:   make(chan struct{}),
 		calls:      make(map[string]*call),
 		saved:      make([]savedTurn, len(st.Seed.Turns)),
 		seedTurns:  len(st.Seed.Turns),
@@ -376,40 +378,47 @@ func (s *session) Close() error {
 // drops that write's speech (playFailed) without cutting its Playback, so a
 // speech the woken writer dropped first would not be among those finish
 // stops, and what the Output holds of it would play after Close returned.
+// A later call waits until the first has returned, on a channel, not on a
+// mutex as sync.Once does: a test runs sessions in a testing/synctest bubble,
+// whose clock stands still while a goroutine waits on a mutex, and the first
+// call can wait on that clock.
 func (s *session) finish(cause error) {
-	s.closeOnce.Do(func() {
-		s.mu.Lock()
-		s.closeLocked()
-		s.ended = true
-		stopped := s.dropAllLocked(false)
-		clear(s.calls)
-		s.mu.Unlock()
-		s.cancel()
-		s.pauseAt(pauseEnding, nil)
-		if cause == nil {
-			// WriteControl may run beside a write that waits on the
-			// network: it does not wait for it.
-			_ = s.conn.WriteControl(websocket.CloseMessage,
-				websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(20*time.Millisecond))
-		}
-		s.abort()
-		s.stopSpeeches(stopped, false)
-		s.removeSpeech()
-		s.mu.Lock()
-		unlink := s.unlink
-		s.mu.Unlock()
-		if unlink != nil {
-			unlink()
-		}
-		s.eventMu.Lock()
-		if cause != nil {
-			s.eventQueue = append(s.eventQueue, voice.TalkEvent{Kind: voice.Err, Err: cause, At: time.Now()})
-		}
-		s.eventQueue = append(s.eventQueue, voice.TalkEvent{Kind: voice.Closed, Err: cause, At: time.Now()})
-		s.eventClosing = true
-		signal(s.eventWake)
-		s.eventMu.Unlock()
-	})
+	if !s.finishing.CompareAndSwap(false, true) {
+		<-s.finished
+		return
+	}
+	defer close(s.finished)
+	s.mu.Lock()
+	s.closeLocked()
+	s.ended = true
+	stopped := s.dropAllLocked(false)
+	clear(s.calls)
+	s.mu.Unlock()
+	s.cancel()
+	s.pauseAt(pauseEnding, nil)
+	if cause == nil {
+		// WriteControl may run beside a write that waits on the
+		// network: it does not wait for it.
+		_ = s.conn.WriteControl(websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(20*time.Millisecond))
+	}
+	s.abort()
+	s.stopSpeeches(stopped, false)
+	s.removeSpeech()
+	s.mu.Lock()
+	unlink := s.unlink
+	s.mu.Unlock()
+	if unlink != nil {
+		unlink()
+	}
+	s.eventMu.Lock()
+	if cause != nil {
+		s.eventQueue = append(s.eventQueue, voice.TalkEvent{Kind: voice.Err, Err: cause, At: time.Now()})
+	}
+	s.eventQueue = append(s.eventQueue, voice.TalkEvent{Kind: voice.Closed, Err: cause, At: time.Now()})
+	s.eventClosing = true
+	signal(s.eventWake)
+	s.eventMu.Unlock()
 }
 
 // abort closes the connection at once, with a reset so no unsent audio keeps
