@@ -222,7 +222,7 @@ func TestTheContextStaysWithin25000CharactersAfterAFullSeed(t *testing.T) {
 	at := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
 	seed := voice.Seed{
 		Turns:  []voice.SeedTurn{{Role: "user", Text: "SAVED-TURN " + strings.Repeat("s", 10000), At: at}},
-		Held:   []storage.VoiceItem{{Held: true, Text: "HELD-RESULT It ships on Friday.", At: at.Add(time.Second)}},
+		Held:   []storage.HeldResultRows{{Text: "HELD-RESULT It ships on Friday.", At: at.Add(time.Second)}},
 		Recent: []voice.TurnText{{Speaker: 0, Text: strings.Repeat("r", 30000), At: at.Add(2 * time.Second)}},
 	}
 	note := "A held reply: the bridge is ready; say it only when asked."

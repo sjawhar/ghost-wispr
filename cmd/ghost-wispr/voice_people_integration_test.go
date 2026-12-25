@@ -48,7 +48,7 @@ func TestVoicePeopleSelectionBeforeAnAsk(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store := conciergeStore(t)
+	store := voiceStore(t)
 	if err := store.CreateSession("meeting", time.Now()); err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +101,7 @@ func TestVoiceDoesNotReportSuccessForAnUnconfirmedRecipient(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			store := conciergeStore(t)
+			store := voiceStore(t)
 			if err := store.CreateSession("meeting", time.Now()); err != nil {
 				t.Fatal(err)
 			}

@@ -14,7 +14,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 )
 
-// TestTheEnvoyClientUsesTheHubTransport fails if the Concierge's Envoy client,
+// TestTheEnvoyClientUsesTheHubTransport fails if the unit's Envoy client,
 // whose session registers every 60 s, keeps a pooled connection past the
 // hub's idle limit, as Go's default transport does (dispatch://INFRA-6965).
 func TestTheEnvoyClientUsesTheHubTransport(t *testing.T) {
@@ -28,7 +28,7 @@ func TestTheEnvoyClientUsesTheHubTransport(t *testing.T) {
 }
 
 // TestDispatchCallsAreTimedByRouteOnly fails if a Dispatch call of the
-// Concierge's client is not logged with its route and time, or the log holds
+// voice's client is not logged with its route and time, or the log holds
 // the issue key or the search's words, which are the room's.
 func TestDispatchCallsAreTimedByRouteOnly(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -67,13 +67,10 @@ func TestDispatchCallsAreTimedByRouteOnly(t *testing.T) {
 }
 
 // TestACallWithNoAnswerSaysWhyItEnded fails if a Dispatch call that returned
-// no answer is logged without why it ended: the Concierge cancelled it (it took
-// the keyword result, or its exchange ended), its own bound passed (the
-// search's 5 s), or the call itself failed. On 2026-11-30 every full search
-// the office Pi made was logged "status=0 failed=true", which read as Dispatch
-// out of reach, though the Concierge had cancelled or bounded each one while
-// Dispatch's full search took 12 to 15 s that day (dispatch://INFRA-6601,
-// dispatch://INFRA-6916).
+// no answer is logged without why it ended: its caller cancelled it, its own
+// bound passed (the search's 5 s), or the call itself failed. A cancelled or
+// bounded call logged only as "status=0 failed=true" reads as Dispatch out of
+// reach.
 func TestACallWithNoAnswerSaysWhyItEnded(t *testing.T) {
 	runParallel(t)
 	release := make(chan struct{})
@@ -196,7 +193,7 @@ func TestDispatchRoutes(t *testing.T) {
 	}
 }
 
-// TestEnvoyRoutes fails if an Envoy call the Concierge waits on is not named,
+// TestEnvoyRoutes fails if an Envoy call the voice waits on is not named,
 // or the unit's own registration is logged every 90 s.
 func TestEnvoyRoutes(t *testing.T) {
 	for path, want := range map[string]string{

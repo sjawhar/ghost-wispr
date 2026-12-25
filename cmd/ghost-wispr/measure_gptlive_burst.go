@@ -38,7 +38,7 @@ const timelineBurstEnd = "-burst opens a session for each exchange"
 const timelineTapBuffer = voice.TapRate / 4
 
 // timelineWakeHeard is how long after its wake word starts the unit hears the wake, when its loop
-// opens the tap with the replay from that word (loop.go wakeLocked, replayOf): on the Pi, with
+// opens the tap with the replay from that word (supervisor.go wakeLocked, replayOf): on the Pi, with
 // the acceptance runs' question.wav, whose first word starts 0.24 s in, voice_wake came 523,
 // 1,490, 1,571 and 1,638 ms after the question began (run.tb849I9e's 3a-exchange-5d21380b,
 // 1-control-exchange-c164baf0 and 1b-control-exchange-c164baf0, and s2-0a/after-273.log): 0.28
@@ -54,7 +54,7 @@ type timelineAsked struct {
 
 // openExchange begins a -burst exchange on question q in a session of its own, in the next of the
 // ways (timelineWays), and gives start the tap's stream as the session's room audio, as the unit's
-// loop gives a new session at a wake (loop.go wakeLocked, Tap.Open). The burst way plays q into the
+// loop gives a new session at a wake (supervisor.go wakeLocked, Tap.Open). The burst way plays q into the
 // tap before the session opens: timelineWakeHeard after q's first word, the wake word, began on
 // the feeder's clock, the tap opens with the replay from that word's start (Tap.Open caps it at
 // 2 s), and the session opens with its stream, which queues what is said while the session

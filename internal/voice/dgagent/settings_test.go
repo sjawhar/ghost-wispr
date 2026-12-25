@@ -646,7 +646,7 @@ func TestTheSessionIsSeededWithHistory(t *testing.T) {
 			{Role: "user", Text: "SAVED-QUESTION what is happening?", At: at},
 			{Role: "assistant", Text: "SAVED-ANSWER It is in review.", At: at.Add(time.Second)},
 		},
-		Held:   []storage.VoiceItem{{Kind: "said", Held: true, Text: "HELD-RESULT It ships on Friday.", At: at.Add(2 * time.Second)}},
+		Held:   []storage.HeldResultRows{{Text: "HELD-RESULT It ships on Friday.", At: at.Add(2 * time.Second)}},
 		Recent: []voice.TurnText{{Speaker: 2, Text: "RECENT-ROOM the budget is due.", At: at.Add(3 * time.Second)}, {Speaker: -1, Text: "RECENT-UNKNOWN noted.", At: at.Add(4 * time.Second)}},
 	}})
 	want := []dgagenttest.History{
@@ -694,7 +694,7 @@ func TestThePromptAndHistoryStayWithin25000Characters(t *testing.T) {
 		seed.Turns = append(seed.Turns, voice.SeedTurn{Role: "user", Text: fmt.Sprintf("TURN-%03d %s", i, strings.Repeat("é", 100)), At: at.Add(time.Duration(2*i) * time.Second)})
 		seed.Recent = append(seed.Recent, voice.TurnText{Speaker: 1, Text: fmt.Sprintf("RECENT-%03d %s", i, strings.Repeat("ü", 100)), At: at.Add(time.Duration(2*i+1) * time.Second)})
 	}
-	seed.Held = []storage.VoiceItem{{Held: true, Text: "HELD-OLD the first result.", At: at}, {Held: true, Text: "HELD-NEW the second result.", At: at.Add(time.Hour)}}
+	seed.Held = []storage.HeldResultRows{{Text: "HELD-OLD the first result.", At: at}, {Text: "HELD-NEW the second result.", At: at.Add(time.Hour)}}
 	o := openWith(t, Config{}, voice.Start{SessionID: "sess-1", Seed: seed, Functions: s7Set})
 	if n := contextSize(&o.settings); n > maxContext {
 		t.Errorf("the prompt and History hold %d characters, want at most %d", n, maxContext)
@@ -753,7 +753,7 @@ func TestTheNotesOfAFullSessionSeedTheNext(t *testing.T) {
 			{Role: noteRole, Text: told, At: at.Add(2 * time.Second)},
 			{Role: noteRole, Text: sentence, At: at.Add(3 * time.Second)},
 		},
-		Held: []storage.VoiceItem{{Held: true, Text: reply, At: at.Add(2 * time.Second)}},
+		Held: []storage.HeldResultRows{{Text: reply, At: at.Add(2 * time.Second)}},
 	}
 	for _, control := range []bool{false, true} {
 		name := "the held result stands for its note"

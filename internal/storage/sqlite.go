@@ -357,6 +357,102 @@ func (s *SQLiteStore) syncFile(path string) error {
 	return f.Close()
 }
 
+// sessionColumns are the sessions table's columns, each as CREATE TABLE and
+// ALTER TABLE ADD COLUMN take it, in the order a new database has them.
+// init adds each one that a table an earlier build made lacks. The first
+// builds made id, started_at and status, which ALTER cannot add.
+var sessionColumns = []string{
+	`id TEXT PRIMARY KEY`,
+	`title TEXT NOT NULL DEFAULT ''`,
+	`started_at TEXT NOT NULL`,
+	`ended_at TEXT`,
+	`status TEXT NOT NULL`,
+	`summary TEXT NOT NULL DEFAULT ''`,
+	`summary_model TEXT NOT NULL DEFAULT ''`,
+	`summary_version INTEGER NOT NULL DEFAULT 1`,
+	`summary_status TEXT NOT NULL DEFAULT 'pending'`,
+	`summary_preset TEXT NOT NULL DEFAULT ''`,
+	`speaker_names TEXT NOT NULL DEFAULT '{}'`,
+	`refined_transcript TEXT NOT NULL DEFAULT ''`,
+	`refinement_status TEXT NOT NULL DEFAULT 'pending'`,
+	`refinement_model TEXT NOT NULL DEFAULT ''`,
+	`refined_revision INTEGER NOT NULL DEFAULT 0`,
+	`audio_path TEXT NOT NULL DEFAULT ''`,
+	`envoy_publish_status TEXT NOT NULL DEFAULT 'pending'`,
+	`gdrive_folder_id TEXT NOT NULL DEFAULT ''`,
+	`merged_into TEXT NOT NULL DEFAULT ''`,
+	`retry_count INTEGER NOT NULL DEFAULT 0`,
+	`last_sync_attempt TEXT`,
+	`error_message TEXT NOT NULL DEFAULT ''`,
+	`sync_state TEXT NOT NULL DEFAULT 'PENDING'`,
+	`canonical_transcript TEXT NOT NULL DEFAULT ''`,
+	`transcript_source TEXT NOT NULL DEFAULT ''`,
+	`drive_replace_pending INTEGER NOT NULL DEFAULT 0`,
+	`deletion_generation INTEGER NOT NULL DEFAULT 0`,
+	`refinement_generation INTEGER NOT NULL DEFAULT 0`,
+	`summary_generation INTEGER NOT NULL DEFAULT 0`,
+	`drive_replace_since TEXT NOT NULL DEFAULT ''`,
+	`drive_replace_failures INTEGER NOT NULL DEFAULT 0`,
+	`drive_replace_error TEXT NOT NULL DEFAULT ''`,
+	`sync_status TEXT NOT NULL DEFAULT 'pending'`,
+	`audio_removed_at TEXT NOT NULL DEFAULT ''`,
+	`restored_at TEXT NOT NULL DEFAULT ''`,
+	`sync_claim TEXT NOT NULL DEFAULT ''`,
+	// 1 while Drive may lack the session's current summary and transcript
+	// though it is synced (mark-synced-documents-unverified, in init); a sync
+	// of it that completes sets 0 (MarkSynced). The age policy never deletes
+	// a session marked 1.
+	`documents_unverified INTEGER NOT NULL DEFAULT 0`,
+	// Why the last summary attempt failed, apart from error_message, which
+	// says why the last sync did.
+	`summary_error TEXT NOT NULL DEFAULT ''`,
+	// The sync state a sync's claim came from, while it holds the session:
+	// startup recovery puts a sync claimed from REMOTE_DELETED back.
+	`sync_claimed_from TEXT NOT NULL DEFAULT ''`,
+	// 1 while a merged source's own Drive folder holds documents that a
+	// refined "Delete text" in the session it was merged into changed: the
+	// next sync of either updates them in place (DriveDocumentsOwed,
+	// ClearDriveDocumentsPending).
+	`drive_documents_pending INTEGER NOT NULL DEFAULT 0`,
+	// The sample rate the session's raw recording is captured at
+	// (SetSessionSampleRate); 0 for a session from before it was kept, which
+	// was captured at 16000 Hz.
+	`sample_rate INTEGER NOT NULL DEFAULT 0`,
+	// The automatic retry of a refinement a stop cut off: 'pending' while
+	// the next start owes it, 'attempted' from its claim until it ends,
+	// 'exhausted' once a stop cut that retry off too, '' otherwise
+	// (RecoverStaleRefinements, ClaimRefinementResume).
+	`refinement_resume TEXT NOT NULL DEFAULT ''`,
+	// The deletion generation the refinement a stop cut off was at when the
+	// start found it: its owed retry is for that transcript, and a deletion
+	// since ends it (ClaimRefinementResume).
+	`refinement_resume_generation INTEGER NOT NULL DEFAULT 0`,
+	// When an end of the active session closed its recording
+	// (RecordSessionClose), '' before one has: the next start ends a session
+	// the app stopped inside at that time (RecoverStaleSessions).
+	`closed_at TEXT NOT NULL DEFAULT ''`,
+	// Counts the starts of the session's summary, each an attempt: a summary
+	// batch job's claim (summary_batches.attempt) stores its result only
+	// while it is the session's attempt (StartSummary, UpdateSummaryAtClaim).
+	// 0 for a session from before it was kept.
+	`summary_attempt INTEGER NOT NULL DEFAULT 0`,
+	// 1 for a test session (CreateTestSession), which an acceptance step
+	// opens and deletes: nothing summarizes, refines, uploads or announces
+	// it, and every pass that takes sessions for that work leaves it out
+	// (ErrTestSession). 0 for every other session.
+	`test_session INTEGER NOT NULL DEFAULT 0`,
+	// The transcript revision (refined_revision) read in the same
+	// transaction as the text a summarizer last summarized, or -1 while none
+	// has: a summary completed while summaries were off, or before this was
+	// kept, which no stored field tells apart from a summarizer's, or one
+	// whose writer read no revision with its text. A completed summary with
+	// no text is owed (owedEmptySummary) unless it is a summarizer's of the
+	// current revision: a transcript too short to summarize gets its title
+	// alone. A refinement published while the summary was made moves
+	// refined_revision past it.
+	`summarized_revision INTEGER NOT NULL DEFAULT -1`,
+}
+
 func (s *SQLiteStore) init(dbPath string) error {
 	pragmas := []string{
 		"PRAGMA journal_mode = WAL",
@@ -404,42 +500,7 @@ func (s *SQLiteStore) init(dbPath string) error {
 		slog.Warn("failed to create pre-migration backup", "path", dbPath, "error", err)
 	}
 
-	if _, err := s.db.Exec(`
-		CREATE TABLE IF NOT EXISTS sessions (
-			id TEXT PRIMARY KEY,
-			title TEXT NOT NULL DEFAULT '',
-			started_at TEXT NOT NULL,
-			ended_at TEXT,
-			status TEXT NOT NULL,
-			summary TEXT NOT NULL DEFAULT '',
-			summary_model TEXT NOT NULL DEFAULT '',
-			summary_version INTEGER NOT NULL DEFAULT 1,
-			summary_status TEXT NOT NULL DEFAULT 'pending',
-			summary_preset TEXT NOT NULL DEFAULT '',
-			speaker_names TEXT NOT NULL DEFAULT '{}',
-			refined_transcript TEXT NOT NULL DEFAULT '',
-			refinement_status TEXT NOT NULL DEFAULT 'pending',
-			refinement_model TEXT NOT NULL DEFAULT '',
-			refined_revision INTEGER NOT NULL DEFAULT 0,
-			audio_path TEXT NOT NULL DEFAULT '',
-			envoy_publish_status TEXT NOT NULL DEFAULT 'pending',
-			gdrive_folder_id TEXT NOT NULL DEFAULT '',
-			merged_into TEXT NOT NULL DEFAULT '',
-			retry_count INTEGER NOT NULL DEFAULT 0,
-			last_sync_attempt TEXT,
-			error_message TEXT NOT NULL DEFAULT '',
-			sync_state TEXT NOT NULL DEFAULT 'PENDING',
-			canonical_transcript TEXT NOT NULL DEFAULT '',
-			transcript_source TEXT NOT NULL DEFAULT '',
-			drive_replace_pending INTEGER NOT NULL DEFAULT 0,
-			deletion_generation INTEGER NOT NULL DEFAULT 0,
-			refinement_generation INTEGER NOT NULL DEFAULT 0,
-			summary_generation INTEGER NOT NULL DEFAULT 0,
-			drive_replace_since TEXT NOT NULL DEFAULT '',
-			drive_replace_failures INTEGER NOT NULL DEFAULT 0,
-			drive_replace_error TEXT NOT NULL DEFAULT ''
-		);
-	`); err != nil {
+	if _, err := s.db.Exec("CREATE TABLE IF NOT EXISTS sessions (\n\t" + strings.Join(sessionColumns, ",\n\t") + "\n)"); err != nil {
 		return fmt.Errorf("create sessions table: %w", err)
 	}
 
@@ -542,99 +603,8 @@ func (s *SQLiteStore) init(dbPath string) error {
 		return fmt.Errorf("create sessions_fts table: %w", err)
 	}
 
-	// Migrate: add columns if they don't exist (for pre-existing DBs).
-	// Only ignore "duplicate column" errors; propagate other failures.
-	for _, stmt := range []string{
-		`ALTER TABLE sessions ADD COLUMN summary_preset TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE sessions ADD COLUMN speaker_names TEXT NOT NULL DEFAULT '{}'`,
-		`ALTER TABLE sessions ADD COLUMN summary_version INTEGER NOT NULL DEFAULT 1`,
-		`ALTER TABLE sessions ADD COLUMN title TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE sessions ADD COLUMN sync_status TEXT NOT NULL DEFAULT 'pending'`,
-		`ALTER TABLE sessions ADD COLUMN envoy_publish_status TEXT NOT NULL DEFAULT 'pending'`,
-		`ALTER TABLE sessions ADD COLUMN gdrive_folder_id TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE sessions ADD COLUMN refined_transcript TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE sessions ADD COLUMN refinement_status TEXT NOT NULL DEFAULT 'pending'`,
-		`ALTER TABLE sessions ADD COLUMN merged_into TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE sessions ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE sessions ADD COLUMN last_sync_attempt TEXT`,
-		`ALTER TABLE sessions ADD COLUMN error_message TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE sessions ADD COLUMN sync_state TEXT NOT NULL DEFAULT 'PENDING'`,
-		`ALTER TABLE sessions ADD COLUMN canonical_transcript TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE sessions ADD COLUMN transcript_source TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE sessions ADD COLUMN audio_removed_at TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE sessions ADD COLUMN restored_at TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE sessions ADD COLUMN sync_claim TEXT NOT NULL DEFAULT ''`,
-		// 1 while Drive may lack the session's current summary and
-		// transcript though it is synced (mark-synced-documents-unverified,
-		// below); a sync of it that completes sets 0 (MarkSynced). The age
-		// policy never deletes a session marked 1.
-		`ALTER TABLE sessions ADD COLUMN documents_unverified INTEGER NOT NULL DEFAULT 0`,
-		// Why the last summary attempt failed, apart from error_message, which
-		// says why the last sync did.
-		`ALTER TABLE sessions ADD COLUMN summary_error TEXT NOT NULL DEFAULT ''`,
-		// The sync state a sync's claim came from, while it holds the session:
-		// startup recovery puts a sync claimed from REMOTE_DELETED back.
-		`ALTER TABLE sessions ADD COLUMN sync_claimed_from TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE sessions ADD COLUMN summary_model TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE sessions ADD COLUMN refinement_model TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE sessions ADD COLUMN refined_revision INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE sessions ADD COLUMN drive_replace_pending INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE sessions ADD COLUMN deletion_generation INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE sessions ADD COLUMN refinement_generation INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE sessions ADD COLUMN summary_generation INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE sessions ADD COLUMN drive_replace_since TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE sessions ADD COLUMN drive_replace_failures INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE sessions ADD COLUMN drive_replace_error TEXT NOT NULL DEFAULT ''`,
-		// 1 while a merged source's own Drive folder holds documents that
-		// a refined "Delete text" in the session it was merged into changed:
-		// the next sync of either updates them in place
-		// (DriveDocumentsOwed, ClearDriveDocumentsPending).
-		`ALTER TABLE sessions ADD COLUMN drive_documents_pending INTEGER NOT NULL DEFAULT 0`,
-		// The sample rate the session's raw recording is captured at
-		// (SetSessionSampleRate); 0 for a session from before it was kept,
-		// which was captured at 16000 Hz.
-		`ALTER TABLE sessions ADD COLUMN sample_rate INTEGER NOT NULL DEFAULT 0`,
-		// The automatic retry of a refinement a stop cut off: 'pending' while
-		// the next start owes it, 'attempted' from its claim until it ends,
-		// 'exhausted' once a stop cut that retry off too, '' otherwise
-		// (RecoverStaleRefinements, ClaimRefinementResume).
-		`ALTER TABLE sessions ADD COLUMN refinement_resume TEXT NOT NULL DEFAULT ''`,
-		// The deletion generation the refinement a stop cut off was at when
-		// the start found it: its owed retry is for that transcript, and a
-		// deletion since ends it (ClaimRefinementResume).
-		`ALTER TABLE sessions ADD COLUMN refinement_resume_generation INTEGER NOT NULL DEFAULT 0`,
-		// When an end of the active session closed its recording
-		// (RecordSessionClose), '' before one has: the next start ends a
-		// session the app stopped inside at that time (RecoverStaleSessions).
-		`ALTER TABLE sessions ADD COLUMN closed_at TEXT NOT NULL DEFAULT ''`,
-		// Counts the starts of the session's summary, each an attempt: a
-		// summary batch job's claim (summary_batches.attempt) stores its
-		// result only while it is the session's attempt (StartSummary,
-		// UpdateSummaryAtClaim). 0 for a session from before it was kept.
-		`ALTER TABLE sessions ADD COLUMN summary_attempt INTEGER NOT NULL DEFAULT 0`,
-		// 1 for a test session (CreateTestSession), which an acceptance
-		// step opens and deletes: nothing summarizes, refines, uploads or
-		// announces it, and every pass that takes sessions for that work
-		// leaves it out (ErrTestSession). 0 for every other session.
-		`ALTER TABLE sessions ADD COLUMN test_session INTEGER NOT NULL DEFAULT 0`,
-		// The transcript revision (refined_revision) read in the same
-		// transaction as the text a summarizer last summarized, or -1 while
-		// none has: a summary completed while summaries were off, or before
-		// this was kept, which no stored field tells apart from a
-		// summarizer's, or one whose writer read no revision with its text.
-		// A completed summary with no text is owed (owedEmptySummary) unless
-		// it is a summarizer's of the current revision: a transcript too
-		// short to summarize gets its title alone. A refinement published
-		// while the summary was made moves refined_revision past it.
-		`ALTER TABLE sessions ADD COLUMN summarized_revision INTEGER NOT NULL DEFAULT -1`,
-	} {
-		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
-			return fmt.Errorf("migration failed: %w", err)
-		}
-	}
-
-	if _, err := s.db.Exec(`ALTER TABLE drive_replacements ADD COLUMN generation INTEGER NOT NULL DEFAULT 0`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
-		return fmt.Errorf("migrate drive replacements generation: %w", err)
+	if err := addColumns(s.db, "sessions", sessionColumns...); err != nil {
+		return err
 	}
 
 	if _, err := s.db.Exec(
@@ -815,20 +785,18 @@ func (s *SQLiteStore) init(dbPath string) error {
 		return fmt.Errorf("create segments table: %w", err)
 	}
 
-	for _, stmt := range []string{
-		`ALTER TABLE segments ADD COLUMN transcript_revision INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE segments ADD COLUMN recording_path TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE segments ADD COLUMN recording_sha256 TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE segments ADD COLUMN recording_ordinal INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE segments ADD COLUMN first_word_ordinal INTEGER NOT NULL DEFAULT -1`,
-		`ALTER TABLE segments ADD COLUMN last_word_ordinal INTEGER NOT NULL DEFAULT -1`,
-		`ALTER TABLE segments ADD COLUMN untimed INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE segments ADD COLUMN untimed_source_id TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE segments ADD COLUMN source_session_id TEXT NOT NULL DEFAULT ''`,
-	} {
-		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
-			return fmt.Errorf("migrate segment provenance: %w", err)
-		}
+	if err := addColumns(s.db, "segments",
+		`transcript_revision INTEGER NOT NULL DEFAULT 0`,
+		`recording_path TEXT NOT NULL DEFAULT ''`,
+		`recording_sha256 TEXT NOT NULL DEFAULT ''`,
+		`recording_ordinal INTEGER NOT NULL DEFAULT 0`,
+		`first_word_ordinal INTEGER NOT NULL DEFAULT -1`,
+		`last_word_ordinal INTEGER NOT NULL DEFAULT -1`,
+		`untimed INTEGER NOT NULL DEFAULT 0`,
+		`untimed_source_id TEXT NOT NULL DEFAULT ''`,
+		`source_session_id TEXT NOT NULL DEFAULT ''`,
+	); err != nil {
+		return err
 	}
 
 	if _, err := s.db.Exec(`
@@ -853,8 +821,8 @@ func (s *SQLiteStore) init(dbPath string) error {
 	// model: the batch model that timed the word. Every word published before
 	// the column existed came from a refinement of its whole session with one
 	// model, its session's refinement model.
-	if _, err := s.db.Exec(`ALTER TABLE refined_words ADD COLUMN model TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
-		return fmt.Errorf("migrate refined words model: %w", err)
+	if err := addColumns(s.db, "refined_words", `model TEXT NOT NULL DEFAULT ''`); err != nil {
+		return err
 	}
 	if _, err := s.db.Exec(`UPDATE refined_words SET model = COALESCE((SELECT refinement_model FROM sessions WHERE sessions.id = refined_words.session_id), '') WHERE model = ''`); err != nil {
 		return fmt.Errorf("backfill refined words model: %w", err)
@@ -900,8 +868,8 @@ func (s *SQLiteStore) init(dbPath string) error {
 	`); err != nil {
 		return fmt.Errorf("create deleted_segments table: %w", err)
 	}
-	if _, err := s.db.Exec(`ALTER TABLE deleted_segments ADD COLUMN splice_complete INTEGER NOT NULL DEFAULT 0`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
-		return fmt.Errorf("migrate deleted_segments splice completion: %w", err)
+	if err := addColumns(s.db, "deleted_segments", `splice_complete INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return err
 	}
 	// deleted_text_spans: where, in a recording that keeps them, the words of
 	// a refined "Delete text" are: the recording's file name, its span and
@@ -924,8 +892,8 @@ func (s *SQLiteStore) init(dbPath string) error {
 	}
 	// model: the batch model the span's word times came from. A span recorded
 	// before the column existed takes its session's refinement model.
-	if _, err := s.db.Exec(`ALTER TABLE deleted_text_spans ADD COLUMN model TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
-		return fmt.Errorf("migrate deleted_text_spans model: %w", err)
+	if err := addColumns(s.db, "deleted_text_spans", `model TEXT NOT NULL DEFAULT ''`); err != nil {
+		return err
 	}
 	if _, err := s.db.Exec(`UPDATE deleted_text_spans SET model = COALESCE((SELECT refinement_model FROM sessions WHERE sessions.id = deleted_text_spans.session_id), '') WHERE model = ''`); err != nil {
 		return fmt.Errorf("backfill deleted_text_spans model: %w", err)
@@ -986,17 +954,17 @@ func (s *SQLiteStore) init(dbPath string) error {
 	`); err != nil {
 		return fmt.Errorf("create summary_batches table: %w", err)
 	}
-	// The provider that took each batch job, which polls it (RecordSummaryBatch);
-	// '' for a job recorded before it was kept.
-	if _, err := s.db.Exec(`ALTER TABLE summary_batches ADD COLUMN provider TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
-		return fmt.Errorf("migrate summary batches provider: %w", err)
-	}
-	// The summary attempt each claim started (StartBatchSummary): its result
-	// stores only while that is the session's attempt. 0 for a claim recorded
-	// before it was kept, as every session's attempt then is, until its next
-	// start.
-	if _, err := s.db.Exec(`ALTER TABLE summary_batches ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
-		return fmt.Errorf("migrate summary batches attempt: %w", err)
+	if err := addColumns(s.db, "summary_batches",
+		// The provider that took each batch job, which polls it
+		// (RecordSummaryBatch); '' for a job recorded before it was kept.
+		`provider TEXT NOT NULL DEFAULT ''`,
+		// The summary attempt each claim started (StartBatchSummary): its
+		// result stores only while that is the session's attempt. 0 for a
+		// claim recorded before it was kept, as every session's attempt then
+		// is, until its next start.
+		`attempt INTEGER NOT NULL DEFAULT 0`,
+	); err != nil {
+		return err
 	}
 
 	if _, err := s.db.Exec(`
@@ -1023,34 +991,6 @@ func (s *SQLiteStore) init(dbPath string) error {
 		return fmt.Errorf("migrate embedding model names: %w", err)
 	}
 
-	// voice_tasks: the ledger of questions the voice sent an agent
-	// (voice_tasks.go). It holds no words of the room: the asker's words went
-	// in the Envoy message only. The foreign key deletes a session's rows with
-	// it, in the delete's own transaction, so the write-ahead log erase that
-	// follows the delete covers them. asked_number is the question's place
-	// among the questions asked, a number and no words; a row from before the
-	// column existed keeps 0, asked first.
-	if _, err := s.db.Exec(`
-		CREATE TABLE IF NOT EXISTS voice_tasks (
-			id TEXT PRIMARY KEY,
-			session_id TEXT NOT NULL,
-			asked_at TEXT NOT NULL,
-			issue_key TEXT NOT NULL DEFAULT '',
-			holder TEXT NOT NULL DEFAULT '',
-			state TEXT NOT NULL DEFAULT 'working' CHECK (state IN ('working', 'done', 'cancelled', 'replaced')),
-			answer_written TEXT NOT NULL DEFAULT '',
-			spoken_at TEXT,
-			asked_number INTEGER NOT NULL DEFAULT 0,
-			FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
-		);
-		CREATE INDEX IF NOT EXISTS idx_voice_tasks_session_id ON voice_tasks(session_id);
-	`); err != nil {
-		return fmt.Errorf("create voice_tasks table: %w", err)
-	}
-	if _, err := s.db.Exec(`ALTER TABLE voice_tasks ADD COLUMN asked_number INTEGER NOT NULL DEFAULT 0`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
-		return fmt.Errorf("migrate voice_tasks asked number: %w", err)
-	}
-
 	// voice_record: the meeting voice's record (voice_record.go), one row for
 	// each thing an exchange heard, said, called, wrote or sent, and each
 	// reply an agent sent back. Write and message rows hold the model's
@@ -1065,20 +1005,8 @@ func (s *SQLiteStore) init(dbPath string) error {
 	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS voice_record ` + voiceRecordSchema); err != nil {
 		return fmt.Errorf("create voice_record table: %w", err)
 	}
-	var announcedColumn int
-	if err := s.db.QueryRow(`SELECT count(*) FROM pragma_table_info('voice_record') WHERE name = 'announced_at'`).Scan(&announcedColumn); err != nil {
-		return fmt.Errorf("read voice record announcement schema: %w", err)
-	}
-	if announcedColumn == 0 {
-		if _, err := s.db.Exec(`ALTER TABLE voice_record ADD COLUMN announced_at TEXT`); err != nil {
-			return fmt.Errorf("add voice reply announcement state: %w", err)
-		}
-	}
-	if _, err := s.db.Exec(`ALTER TABLE voice_record ADD COLUMN reason TEXT`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
-		return fmt.Errorf("migrate voice record reason: %w", err)
-	}
-	if _, err := s.db.Exec(`ALTER TABLE voice_record ADD COLUMN arguments TEXT`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
-		return fmt.Errorf("migrate voice record arguments: %w", err)
+	if err := addColumns(s.db, "voice_record", `announced_at TEXT`, `reason TEXT`, `arguments TEXT`, `speech INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return err
 	}
 	if err := migrateVoiceRecordIDs(s.db); err != nil {
 		return err
@@ -1138,40 +1066,11 @@ func (s *SQLiteStore) init(dbPath string) error {
 		return fmt.Errorf("clear held results of ended sessions: %w", err)
 	}
 
-	// voice_questions: the question log, one row for each turn the
-	// Concierge handled (voice_questions.go). It holds the room's words: the
-	// turn as heard, a driving voice's wording of it, and Wispr's answer. The
-	// foreign key deletes a session's rows with it, in the delete's own
-	// transaction, so the write-ahead log erase that follows the delete
-	// covers them; a segment deletion erases the rows heard in its segment
-	// (eraseQuestionsHeardIn). heard_from and heard_to are when its words
-	// were said, on the wall clock, which places it among the segments.
-	if _, err := s.db.Exec(`
-		CREATE TABLE IF NOT EXISTS voice_questions (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			session_id TEXT NOT NULL,
-			asked_at TEXT NOT NULL,
-			heard_from TEXT NOT NULL,
-			heard_to TEXT NOT NULL,
-			heard TEXT NOT NULL DEFAULT '',
-			vendor_wording TEXT NOT NULL DEFAULT '',
-			engine TEXT NOT NULL DEFAULT '',
-			issue_key TEXT NOT NULL DEFAULT '',
-			outcome TEXT NOT NULL,
-			answer TEXT NOT NULL DEFAULT '',
-			first_audio_ms INTEGER,
-			took_ms INTEGER NOT NULL,
-			FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
-		);
-		CREATE INDEX IF NOT EXISTS idx_voice_questions_session_id ON voice_questions(session_id, heard_from);
-		CREATE INDEX IF NOT EXISTS idx_voice_questions_asked_at ON voice_questions(asked_at);
-	`); err != nil {
-		return fmt.Errorf("create voice_questions table: %w", err)
-	}
-	// voice_question_erasures: each span a segment deletion erased questions
-	// in, for each session, with no words (eraseQuestionsHeardIn), so a
-	// question whose write lands after the deletion is refused. The foreign
-	// key deletes a session's rows with it.
+	// voice_question_erasures: each span a segment deletion erased the
+	// record's words in, for each session, with no words
+	// (eraseQuestionsHeardIn), so a heard or said row whose write lands after
+	// the deletion is refused. The foreign key deletes a session's rows with
+	// it.
 	if _, err := s.db.Exec(`
 		CREATE TABLE IF NOT EXISTS voice_question_erasures (
 			session_id TEXT NOT NULL,
@@ -1182,6 +1081,11 @@ func (s *SQLiteStore) init(dbPath string) error {
 		CREATE INDEX IF NOT EXISTS idx_voice_question_erasures_session_id ON voice_question_erasures(session_id);
 	`); err != nil {
 		return fmt.Errorf("create voice_question_erasures table: %w", err)
+	}
+	// The question log and the ledger of questions to agents, which a build
+	// before the record kept, go into the record (migrateOldVoiceTables).
+	if err := migrateOldVoiceTables(s.db); err != nil {
+		return err
 	}
 
 	if _, err := s.db.Exec("CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions(started_at)"); err != nil {
@@ -1305,6 +1209,40 @@ func (s *SQLiteStore) runOnce(name, stmt string) error {
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit migration %s: %w", name, err)
+	}
+	return nil
+}
+
+// addColumns adds to table each of columns, a column as ALTER TABLE ADD
+// COLUMN takes it, that the table lacks. It reads the table's columns once,
+// and runs no ALTER for a column the table has. Another process that opens
+// the database at the same time can add a column after the read; its
+// duplicate-column error is no failure.
+func addColumns(db *sql.DB, table string, columns ...string) error {
+	rows, err := db.Query(`SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		return fmt.Errorf("read the columns of %s: %w", table, err)
+	}
+	defer func() { _ = rows.Close() }()
+	have := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return fmt.Errorf("read the columns of %s: %w", table, err)
+		}
+		have[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("read the columns of %s: %w", table, err)
+	}
+	for _, column := range columns {
+		name, _, _ := strings.Cut(column, " ")
+		if have[name] {
+			continue
+		}
+		if _, err := db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + column); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			return fmt.Errorf("add column %s to %s: %w", name, table, err)
+		}
 	}
 	return nil
 }

@@ -57,6 +57,74 @@ func voiceRecordRows(t *testing.T, store *SQLiteStore) []string {
 	return found
 }
 
+// hearWords stores a heard row of session sessionID whose text, "heard " +
+// words, the room said from from to to.
+func hearWords(t *testing.T, store *SQLiteStore, sessionID, words string, from, to time.Time) {
+	t.Helper()
+	addVoiceItem(t, store, spokenItem(sessionID, "heard", "heard "+words, from, to))
+}
+
+// voiceRecordHeard lists the text of every heard row the record holds, of
+// every session, in the order its words were heard.
+func voiceRecordHeard(t *testing.T, store *SQLiteStore) []string {
+	t.Helper()
+	rows, err := store.DB().Query(`SELECT COALESCE(text, '') FROM voice_record WHERE kind = 'heard' ORDER BY heard_from, id`)
+	if err != nil {
+		t.Fatalf("read the heard rows: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	heard := []string{}
+	for rows.Next() {
+		var text string
+		if err := rows.Scan(&text); err != nil {
+			t.Fatal(err)
+		}
+		heard = append(heard, text)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return heard
+}
+
+// segmentTestSessionWith is segmentTestSession, with during run while the
+// session records, before it ends.
+func segmentTestSessionWith(t *testing.T, store *SQLiteStore, id string, during func(started time.Time)) {
+	t.Helper()
+	started := time.Date(2026, 11, 11, 10, 0, 0, 0, time.UTC)
+	if err := store.CreateSession(id, started); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	for i, text := range []string{"before bridge", "deleted segment words", "after bridge"} {
+		segment := transcribeSegment(text, i, started)
+		segment.Speaker = i % 2
+		if err := store.AppendSegment(id, segment); err != nil {
+			t.Fatalf("append segment: %v", err)
+		}
+	}
+	during(started)
+	if err := store.EndSession(id, started.Add(6*time.Second), "recording.mp3", ""); err != nil {
+		t.Fatalf("end session: %v", err)
+	}
+}
+
+// segmentID is the id of the segment of session sessionID whose text holds
+// words.
+func segmentID(t *testing.T, store *SQLiteStore, sessionID, words string) int64 {
+	t.Helper()
+	segments, err := store.GetSegments(sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range segments {
+		if strings.Contains(segments[i].Text, words) {
+			return segments[i].ID
+		}
+	}
+	t.Fatalf("session %s has no segment that holds %q", sessionID, words)
+	return 0
+}
+
 // recordSessions creates the ended sessions ids, each starting at
 // recordStarted.
 func recordSessions(t *testing.T, store *SQLiteStore, ids ...string) {
@@ -583,6 +651,91 @@ func TestAHeardRowAfterItsSegmentWasDeletedIsRefused(t *testing.T) {
 	}
 }
 
+// TestSegmentDeleteInAMergedSessionErasesByItsRecordingsTime: a segment of a
+// merged session is placed on the wall clock by the start of the session
+// that recorded it, not the merged session's: the room's words heard in that
+// recording are erased, and those heard at the same offset into the merged
+// session's start are kept.
+func TestSegmentDeleteInAMergedSessionErasesByItsRecordingsTime(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	started := time.Date(2026, 11, 13, 9, 0, 0, 0, time.UTC)
+	if err := store.CreateSession("first", started); err != nil {
+		t.Fatal(err)
+	}
+	hearWords(t, store, "first", "at the merge's start", started.Add(200*time.Millisecond), started.Add(800*time.Millisecond))
+	if err := store.EndSession("first", started.Add(time.Minute), "/audio/first.mp3", ""); err != nil {
+		t.Fatal(err)
+	}
+	later := started.Add(time.Hour)
+	if err := store.CreateSession("second", later); err != nil {
+		t.Fatal(err)
+	}
+	hearWords(t, store, "second", "in the deleted words", later.Add(200*time.Millisecond), later.Add(800*time.Millisecond))
+	if err := store.EndSession("second", later.Add(time.Minute), "/audio/second.mp3", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MergeSessions("merged", []string{"first", "second"}, started, later.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	words := []RefinedWord{
+		{RecordingPath: "/audio/first.mp3", RecordingSHA256: "first", RecordingOrdinal: 0, Ordinal: 0, Text: "Alpha words.", Start: 30, End: 31},
+		{RecordingPath: "/audio/second.mp3", RecordingSHA256: "second", RecordingOrdinal: 1, Ordinal: 0, Text: "Bravo words.", Start: 0, End: 1},
+	}
+	revision, err := store.PublishRefinementAtGeneration("merged", RefinedTranscript(words), "test", words, BuildRefinedSegments(words), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteRefinedSegmentText("merged", segmentID(t, store, "merged", "Bravo words."), revision); err != nil {
+		t.Fatalf("delete the second recording's segment: %v", err)
+	}
+	if got := voiceRecordHeard(t, store); !slices.Equal(got, []string{"heard at the merge's start"}) {
+		t.Fatalf("heard rows after the delete = %q, want only the one heard at the merge's start", got)
+	}
+}
+
+// TestUntimedSegmentDeleteErasesTheWordsHeardInIt: an untimed segment, of a
+// merged source with no recording, holds the time it was stored, just after
+// its words: the room's words heard in it are erased, and those heard a
+// minute later are kept.
+func TestUntimedSegmentDeleteErasesTheWordsHeardInIt(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	started := time.Date(2026, 11, 13, 9, 0, 0, 0, time.UTC)
+	if err := store.CreateSession("without-recording", started); err != nil {
+		t.Fatal(err)
+	}
+	// Its words are said 09:00:00 to 09:00:02 and stored at 09:00:03.
+	stored := started.Add(3 * time.Second)
+	if err := store.AppendSegment("without-recording", transcribeSegment("alpha words without a recording", 0, stored)); err != nil {
+		t.Fatal(err)
+	}
+	hearWords(t, store, "without-recording", "in the untimed words", started.Add(500*time.Millisecond), started.Add(2*time.Second))
+	hearWords(t, store, "without-recording", "a minute later", started.Add(time.Minute), started.Add(61*time.Second))
+	if err := store.EndSession("without-recording", started.Add(2*time.Minute), "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateSession("with-recording", started.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EndSession("with-recording", started.Add(61*time.Minute), "/audio/with-recording.mp3", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MergeSessions("merged", []string{"without-recording", "with-recording"}, started, started.Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	words := []RefinedWord{{RecordingPath: "/audio/with-recording.mp3", RecordingSHA256: "recording", Ordinal: 0, Text: "Bravo words.", Start: 0, End: 1}}
+	if _, err := store.PublishRefinementAtGeneration("merged", RefinedTranscript(words), "test", words, BuildRefinedSegments(words), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteRefinedSegmentText("merged", segmentID(t, store, "merged", "alpha words"), 0); err != nil {
+		t.Fatalf("delete the untimed segment: %v", err)
+	}
+	if got := voiceRecordHeard(t, store); !slices.Equal(got, []string{"heard a minute later"}) {
+		t.Fatalf("heard rows after the delete = %q, want only the one a minute later", got)
+	}
+}
+
 // TestSegmentDeleteErasesTheVoiceTextFromAnOlderBackup fails if a segment
 // deletion leaves the room's words of a heard row heard in the segment in
 // the pre-migration backup, when a migration ran at this start and the
@@ -849,5 +1002,104 @@ func TestSessionDeleteErasesWriteArgumentsFromOlderBackup(t *testing.T) {
 	err = backup.QueryRow(`SELECT count(*) FILTER (WHERE arguments LIKE '%backup-argument-deleted%'), count(*) FILTER (WHERE arguments LIKE '%backup-argument-kept%') FROM voice_record`).Scan(&deleted, &kept)
 	if err != nil || deleted != 0 || kept != 1 {
 		t.Fatalf("backup argument rows after delete: deleted %d kept %d: %v", deleted, kept, err)
+	}
+}
+
+// TestHeldResultsKeepEachAnswerApart fails if two late answers of one
+// exchange, told apart by their speech, are one held result, if one answer's
+// pieces are not one result joined as the voice sent them, or if a reply, a
+// row of unknown delivery or a row no longer held is part of one.
+func TestHeldResultsKeepEachAnswerApart(t *testing.T) {
+	runParallel(t)
+	piece := func(id int64, exchange int, speech uint64, text string) VoiceItem {
+		return VoiceItem{ID: id, Exchange: exchange, Speech: speech, At: recordStarted.Add(time.Duration(id) * time.Second), Kind: "said", Text: text, Held: true, Status: VoiceDeliveryHeld}
+	}
+	unknown := piece(4, 1, 5, " unsure")
+	unknown.Status = VoiceDeliveryUnknown
+	heard := piece(6, 1, 6, " heard")
+	heard.Held = false
+	items := []VoiceItem{
+		piece(1, 1, 5, "The brid"), piece(2, 1, 6, "Zed"), piece(3, 1, 5, "ge is ready."), unknown,
+		{ID: 5, Exchange: 1, At: recordStarted.Add(5 * time.Second), Kind: "reply", Text: " The build is green. ", Held: true},
+		heard, piece(7, 1, 6, " closed."), piece(8, 2, 5, "It ships."),
+	}
+	type result struct {
+		Text string
+		IDs  []int64
+		At   time.Time
+	}
+	var got []result
+	for _, r := range HeldResults(items) {
+		got = append(got, result{r.Text, r.IDs, r.At})
+	}
+	want := []result{
+		{"The bridge is ready.", []int64{1, 3}, recordStarted.Add(time.Second)},
+		{"Zed closed.", []int64{2, 7}, recordStarted.Add(2 * time.Second)},
+		{"The build is green.", []int64{5}, recordStarted.Add(5 * time.Second)},
+		{"It ships.", []int64{8}, recordStarted.Add(8 * time.Second)},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("held results =\n%+v\nwant\n%+v", got, want)
+	}
+}
+
+// TestClearHeldResultEndsEachRowOfTheResultAndNoOther fails if ending a held
+// result leaves one of its rows held, or ends a row of another result.
+func TestClearHeldResultEndsEachRowOfTheResultAndNoOther(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	recordSessions(t, store, "s")
+	from, to := recordStarted.Add(time.Second), recordStarted.Add(2*time.Second)
+	var ids []int64
+	for _, text := range []string{"Zed", " closed.", "Other answer."} {
+		item := spokenItem("s", "said", text, from, to)
+		item.Held, item.Status = true, VoiceDeliveryHeld
+		ids = append(ids, addVoiceItem(t, store, item))
+	}
+	if err := store.ClearHeldResult(ids[:2]); err != nil {
+		t.Fatal(err)
+	}
+	items, err := store.VoiceItems("s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := map[string]bool{}
+	for i := range items {
+		held[items[i].Text] = items[i].Held
+	}
+	if want := map[string]bool{"Zed": false, " closed.": false, "Other answer.": true}; !reflect.DeepEqual(held, want) {
+		t.Fatalf("held rows = %v, want %v", held, want)
+	}
+}
+
+// A database made before speeches were recorded reads its said rows as of no
+// known speech, and records a speech once migrated.
+func TestVoiceRecordSpeechMigratesAnExistingDatabase(t *testing.T) {
+	runParallel(t)
+	path := filepath.Join(t.TempDir(), "old.db")
+	store, err := openTestStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recordSessions(t, store, "s1")
+	from, to := recordStarted.Add(time.Second), recordStarted.Add(2*time.Second)
+	addVoiceItem(t, store, spokenItem("s1", "said", "kept", from, to))
+	if _, err := store.DB().Exec(`ALTER TABLE voice_record DROP COLUMN speech`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = openTestStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	item := spokenItem("s1", "said", "new", from, to)
+	item.Speech = 7
+	addVoiceItem(t, store, item)
+	rows, err := store.VoiceItems("s1")
+	if err != nil || len(rows) != 2 || rows[0].Text != "kept" || rows[0].Speech != 0 || rows[1].Text != "new" || rows[1].Speech != 7 {
+		t.Fatalf("rows %+v, error %v", rows, err)
 	}
 }

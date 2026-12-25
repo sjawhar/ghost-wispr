@@ -16,9 +16,9 @@ import (
 // the caller's last strong reference.
 //
 //go:noinline
-func reviewQueueEndedOwner(t *testing.T, out *audio.Output) weak.Pointer[exchange] {
+func reviewQueueEndedOwner(t *testing.T, out *audio.Output) weak.Pointer[loopExchange] {
 	t.Helper()
-	ex := &exchange{x: Exchange{SessionID: "review-ended-owner"}}
+	ex := &loopExchange{sessionID: "review-ended-owner"}
 	w := weak.Make(ex)
 	pb := out.Begin(audio.InputVoice, ex)
 	if err := pb.Write(t.Context(), make([]byte, 960), audio.AudioFormat{SampleRate: 24000, Channels: 1, Encoding: audio.EncodingPCM16}); err != nil {
@@ -47,7 +47,7 @@ func TestReviewRound8OwnerLifetimeAfterIdle(t *testing.T) {
 			closed := make(chan struct{})
 			out := audio.NewOutput(audio.OutputConfig{
 				IdleClose: 20 * time.Millisecond,
-				Open:      func(string) (audio.PlaybackStream, int, error) { return &reviewPacedDevice{}, 48000, nil },
+				Open:      func(string) (audio.PlaybackStream, int, error) { return &pacedDevice{}, 48000, nil },
 				Closing:   func(closeStream func() error) { _ = closeStream(); close(closed) },
 			})
 			defer func() { _ = out.Close() }()
@@ -64,10 +64,10 @@ func TestReviewRound8OwnerLifetimeAfterIdle(t *testing.T) {
 			if cancel {
 				out.Cancel(audio.InputVoice)
 			}
-			// Collected within two seconds: a goroutine still delivering the
-			// end event, on a loaded machine, can hold it until then.
+			// Collected within testWait: a goroutine still delivering the end
+			// event, on a loaded machine, can hold it for a while.
 			alive := true
-			for deadline := time.Now().Add(2 * time.Second); alive && time.Now().Before(deadline); {
+			for deadline := time.Now().Add(testWait); alive && time.Now().Before(deadline); {
 				runtime.GC()
 				if alive = w.Value() != nil; alive {
 					time.Sleep(10 * time.Millisecond)
@@ -75,7 +75,7 @@ func TestReviewRound8OwnerLifetimeAfterIdle(t *testing.T) {
 			}
 			runtime.KeepAlive(out)
 			if alive {
-				t.Fatal("Output still retains the ended exchange two seconds after both events were delivered and the stream closed idle")
+				t.Fatalf("Output still retains the ended exchange %v after both events were delivered and the stream closed idle", testWait)
 			}
 		})
 	}

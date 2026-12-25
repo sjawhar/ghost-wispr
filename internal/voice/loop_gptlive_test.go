@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -26,23 +27,17 @@ import (
 // gptlivetest's fake Live server, with the loop's test clock. Package voice
 // holds the same names over fake voices of both lifecycles.
 
-const liveWait = 3 * time.Second
+// liveWait bounds a wait for something a test over a real voice session is
+// owed: an event, a call, a journal line, a closed socket, the end of a
+// speech. Each such wait returns as soon as the thing comes, so the bound
+// only guards a hang: a loaded host can hold the loop or a session for
+// seconds with nothing wrong.
+const liveWait = 60 * time.Second
 
-// speechEndWait is how long a test waits for a GPT-Live speech to end once its
-// loud audio was queued on the stream: GPT-Live ends a speech only at the
-// delta in which 2 s with no loud frame complete (D1), so the wait allows
-// that, and one delta more, on top of liveWait.
-const speechEndWait = liveWait + 2*time.Second + gptlivetest.StreamDelta
-
+// waitUntil waits up to liveWait for cond.
 func waitUntil(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	waitWithin(t, liveWait, what, cond)
-}
-
-// waitWithin waits up to d for cond.
-func waitWithin(t *testing.T, d time.Duration, what string, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(d)
+	deadline := time.Now().Add(liveWait)
 	for !cond() {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)
@@ -136,8 +131,15 @@ type liveVoice struct {
 }
 
 func (v liveVoice) Open(ctx context.Context, s *voice.Start) (voice.Conversation, error) {
+	v.r.mu.Lock()
+	failed := v.r.openFailed
+	v.r.mu.Unlock()
 	c, err := v.Voice.Open(ctx, s)
 	if err != nil {
+		select {
+		case failed <- err:
+		default:
+		}
 		return nil, err
 	}
 	if v.r.installing != nil {
@@ -263,7 +265,7 @@ func (c *liveConn) answer(t *testing.T, text string) {
 	n := c.obs.count(voice.SpeechEnded)
 	c.timedText(text, 0)
 	c.QueueAudio(tone(100 * time.Millisecond))
-	waitWithin(t, speechEndWait, "the loop to handle the end of GPT-Live's "+text, func() bool { return c.obs.count(voice.SpeechEnded) > n })
+	waitUntil(t, "the loop to handle the end of GPT-Live's "+text, func() bool { return c.obs.count(voice.SpeechEnded) > n })
 }
 
 // speak has GPT-Live start to say text in d of loud audio on its stream, and
@@ -289,7 +291,7 @@ func (c *liveConn) timedText(text string, leadMS int64) string {
 
 func (c *liveConn) waitDelivery(t *testing.T, key string, want voice.Outcome) {
 	t.Helper()
-	waitWithin(t, speechEndWait, "delivery of "+key, func() bool {
+	waitUntil(t, "delivery of "+key, func() bool {
 		events := c.obs.eventsNow()
 		for i := range events {
 			event := &events[i]
@@ -313,7 +315,7 @@ func (c *liveConn) timedAnswer(t *testing.T, text string, want voice.Outcome) {
 	c.WaitSent(t)
 	c.waitDelivery(t, key, want)
 	if want == voice.OutcomeConfirmed {
-		waitWithin(t, speechEndWait, "the played answer to end", func() bool { return c.obs.count(voice.SpeechEnded) > ended })
+		waitUntil(t, "the played answer to end", func() bool { return c.obs.count(voice.SpeechEnded) > ended })
 	}
 }
 
@@ -429,15 +431,21 @@ type liveRig struct {
 	installGate  chan struct{}
 	// wrap, if set, wraps each conversation, for a check's control.
 	wrap func(*observed) voice.Conversation
+	// token is GPT-Live's access token source.
+	token func(context.Context) (string, error)
 
-	mu       sync.Mutex
-	session  string
-	seq      uint64
-	starts   map[uint64]string
-	start    float64
-	closings int
-	lines    []string
-	speeches []audio.SpeechEvent
+	mu sync.Mutex
+	// openFailed has the error of each Open of the loop that began while it
+	// was set; connection sets a new one, so its wait sees no earlier
+	// Open's error.
+	openFailed chan error
+	session    string
+	seq        uint64
+	starts     map[uint64]string
+	start      float64
+	closings   int
+	lines      []string
+	speeches   []audio.SpeechEvent
 }
 
 // newLiveRig is the rig; change, if set, changes it before the loop starts.
@@ -448,10 +456,11 @@ func newLiveRig(t *testing.T, change func(*liveRig)) *liveRig {
 		tools:  &liveTools{ctxs: map[string]context.Context{}, ran: make(chan tools.Call, 8)},
 		opened: make(chan *observed, 4), session: "sess-1", seq: 1, starts: map[uint64]string{1: "sess-1"},
 	}
+	r.token = func(context.Context) (string, error) { return "access-token", nil }
 	if change != nil {
 		change(r)
 	}
-	v, err := gptlive.New(&gptlive.Config{URL: r.server.URL(), BackendModel: "gpt-backend-example", Token: func(context.Context) (string, error) { return "access-token", nil }})
+	v, err := gptlive.New(&gptlive.Config{URL: r.server.URL(), BackendModel: "gpt-backend-example", Token: r.token})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -520,28 +529,53 @@ func (r *liveRig) result(text string, final bool) *voice.Transcript {
 
 func (r *liveRig) hear(text string) { r.l.OnTranscript(r.result(text, true)) }
 
-// wake says "Wispr, question" and returns the session it opens.
+// wake says "Wispr, question" and returns the session it opens: it takes
+// the GPT-Live connection, starts its session, and starts its stream.
+// GPT-Live's primary connection sends a 100 ms output audio delta every
+// 100 ms from session.started until close, silence as zeros (D1).
 func (r *liveRig) wake(question string) *liveConn {
 	r.t.Helper()
-	r.hear("Wispr, " + question)
-	return r.connect()
-}
-
-// connect takes the next GPT-Live connection, starts its session, and starts
-// its stream: GPT-Live's primary connection sends a 100 ms output audio delta
-// every 100 ms from session.started until close, silence as zeros (D1).
-func (r *liveRig) connect() *liveConn {
-	r.t.Helper()
-	conn := r.server.Connection(r.t)
+	conn, failed, err := r.connection(question)
+	if err != nil {
+		r.t.Fatalf("the loop's Open failed: %v", err)
+	}
 	c := &liveConn{Conn: conn, start: conn.Start(r.t)}
 	conn.Stream(r.t)
 	select {
 	case c.obs = <-r.opened:
+	case err := <-failed:
+		r.t.Fatalf("the loop's Open failed: %v", err)
 	case <-time.After(liveWait):
 		r.t.Fatal("the loop did not get the opened session")
 	}
 	go c.collect()
 	return c
+}
+
+// connection says "Wispr, question" and waits for the GPT-Live connection
+// the loop's Open makes, or for that Open's error when it fails before it
+// connects. failed has the errors of the Opens that began since.
+func (r *liveRig) connection(question string) (conn *gptlivetest.Conn, failed <-chan error, err error) {
+	r.t.Helper()
+	ch := make(chan error, 4)
+	r.mu.Lock()
+	r.openFailed = ch
+	r.mu.Unlock()
+	r.hear("Wispr, " + question)
+	conn, err = r.server.ConnectionOrError(r.t, ch)
+	return conn, ch, err
+}
+
+// TestTheGPTLiveRigsWaitEndsWithAnOpenThatFailsBeforeItConnects fails if
+// the GPT-Live rig's wait for a session outlasts an Open that failed before
+// it connected: the wait must end with that Open's error, not at liveWait.
+func TestTheGPTLiveRigsWaitEndsWithAnOpenThatFailsBeforeItConnects(t *testing.T) {
+	r := newLiveRig(t, func(r *liveRig) {
+		r.token = func(context.Context) (string, error) { return "", errors.New("no token in this test") }
+	})
+	if _, _, err := r.connection("what is happening?"); err == nil || !strings.Contains(err.Error(), "no token in this test") {
+		t.Fatalf("the rig's wait for a session ended with %v, want the Open's token error", err)
+	}
 }
 
 // quiet runs the clock past the quiet that ends an exchange.
@@ -807,9 +841,7 @@ func TestAFollowUp7sAfterWisprIsHeard(t *testing.T) {
 
 // inputStaysOpen speaks 2 s of GPT-Live's audio and runs the clock 30 s
 // while it plays: it says which mute reached the server while GPT-Live spoke,
-// or "" when none did and the input muted once GPT-Live was quiet. The speech
-// ends 2 s after its audio (D1), so the wait for its end allows its 2 s of
-// audio on top of speechEndWait.
+// or "" when none did and the input muted once GPT-Live was quiet.
 func inputStaysOpen(t *testing.T, r *liveRig) string {
 	t.Helper()
 	c := r.wake("what is happening?")
@@ -819,7 +851,7 @@ func inputStaysOpen(t *testing.T, r *liveRig) string {
 	if muted := c.got(gptlivetest.SessionMute); len(muted) > 0 {
 		return fmt.Sprintf("%s while GPT-Live spoke", muted[0].Raw)
 	}
-	waitWithin(t, speechEndWait+2*time.Second, "the end of GPT-Live's speech", func() bool { return c.obs.count(voice.SpeechEnded) > 0 })
+	waitUntil(t, "the end of GPT-Live's speech", func() bool { return c.obs.count(voice.SpeechEnded) > 0 })
 	r.quiet()
 	c.waitFor(t, "the input muted once GPT-Live was quiet", gptlivetest.SessionMute, 1)
 	return ""
@@ -1008,7 +1040,7 @@ func TestNoSessionClosesWhileWorkIsPending(t *testing.T) {
 	}
 	c.ResponseCompleted("d1")
 	c.waitFor(t, "the response continued once the call had its output", gptlivetest.ResponseCreate, 1)
-	waitWithin(t, speechEndWait, "the end of the acknowledgement", func() bool { return c.obs.count(voice.SpeechEnded) > 0 })
+	waitUntil(t, "the end of the acknowledgement", func() bool { return c.obs.count(voice.SpeechEnded) > 0 })
 	r.quietPastWork()
 	c.waitFor(t, "the input muted", gptlivetest.SessionMute, 1)
 	r.clock.Advance(voice.LoopIdleClose + 30*time.Second)

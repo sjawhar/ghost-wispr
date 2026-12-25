@@ -44,7 +44,7 @@ func (r *failingDeliveryRecorder) block() (entered <-chan struct{}, release func
 	return r.entered, sync.OnceFunc(func() { close(r.release) })
 }
 
-func (r *failingDeliveryRecorder) SetVoiceDelivery(id int64, text, status string, held bool, exchange int, from, to time.Time) (bool, error) {
+func (r *failingDeliveryRecorder) SetVoiceDelivery(id int64, text, status string, held bool, exchange int, speech uint64, from, to time.Time) (bool, error) {
 	r.mu.Lock()
 	r.calls = append(r.calls, status)
 	fail := r.armed && r.failed < r.fail
@@ -67,7 +67,7 @@ func (r *failingDeliveryRecorder) SetVoiceDelivery(id int64, text, status string
 	if fail {
 		return false, errDeliveryWrite
 	}
-	return r.fakeLoopRecorder.SetVoiceDelivery(id, text, status, held, exchange, from, to)
+	return r.fakeLoopRecorder.SetVoiceDelivery(id, text, status, held, exchange, speech, from, to)
 }
 
 func (r *failingDeliveryRecorder) decisions() (statuses []string, failed int) {

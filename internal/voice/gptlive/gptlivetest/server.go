@@ -30,7 +30,11 @@ const (
 	ResponseItemCreate = "response.item.create"
 	ResponseCreate     = "response.create"
 
-	defaultWait         = 3 * time.Second
+	// defaultWait bounds a wait for something a test is owed: a connection,
+	// a client event, the stream's queued audio. The wait returns as soon as
+	// that comes, so the bound is long enough for a race build on loaded
+	// CPUs, as dgagenttest.Wait is.
+	defaultWait         = 60 * time.Second
 	liveSessionEndpoint = "/v1/live/sessions"
 )
 
@@ -169,13 +173,25 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 // the server's side of it.
 func (s *Server) Connection(t testing.TB) *Conn {
 	t.Helper()
+	conn, _ := s.ConnectionOrError(t, nil)
+	return conn
+}
+
+// ConnectionOrError is Connection, but returns the first error failed
+// delivers when it comes before a connection: a test passes the errors of
+// the Opens it waits on, so an Open that fails before it connects ends the
+// wait with its error rather than at defaultWait.
+func (s *Server) ConnectionOrError(t testing.TB, failed <-chan error) (*Conn, error) {
+	t.Helper()
 	select {
 	case conn := <-s.conns:
 		t.Cleanup(conn.closeServerSide)
-		return conn
+		return conn, nil
+	case err := <-failed:
+		return nil, err
 	case <-time.After(defaultWait):
 		t.Fatal("no connection reached the GPT-Live test server")
-		return nil
+		return nil, nil
 	}
 }
 

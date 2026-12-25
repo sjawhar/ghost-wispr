@@ -17,7 +17,7 @@ import (
 // test's -parallel, which is GOMAXPROCS by default (4 on a CI runner), to
 // this bound. The bound holds whatever -parallel is: on a machine with 288
 // CPUs, Go's default would start them all at once, and each would wait on the
-// others' CPU work, as #204 found of the concierge's tests.
+// others' CPU work.
 var parallelSlots = make(chan struct{}, 6)
 
 // runParallel runs t beside the other tests that call it, at most

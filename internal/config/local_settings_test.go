@@ -565,6 +565,42 @@ func TestAnEnvFailureRestoresTheLocalSettingsFile(t *testing.T) {
 	}
 }
 
+// TestAFailedSaveLeavesTheReportedLocalSettingsAlone fails if a save that
+// cannot write .env changes the local settings the store reports, which must
+// stay those of the file it put back: a voice.engine tts there, which a
+// successful save writes as gptlive, still reads tts. Its control: a local
+// dgagent, which no save rewrites.
+func TestAFailedSaveLeavesTheReportedLocalSettingsAlone(t *testing.T) {
+	for _, engine := range []string{"tts", "dgagent"} {
+		t.Run(engine, func(t *testing.T) {
+			clearEnv(t)
+			path := writeConfig(t, "silence_timeout: 30s\n")
+			if err := os.WriteFile(LocalSettingsPath(path), []byte("voice:\n  engine: "+engine+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			// A regular file where .env's directory must be: the .env write fails.
+			parent := filepath.Join(filepath.Dir(path), "not-a-directory")
+			if err := os.WriteFile(parent, nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			store, _, err := NewStoreWithEnv(path, filepath.Join(parent, ".env"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.TryUpdate(func(c *Config) error {
+				c.LogLevel = "debug"
+				return c.SetAPIKey("deepgram", "dg-example")
+			}); err == nil {
+				t.Fatal("the save wrote .env under a regular file")
+			}
+			_, _, local := store.GetWithLocalSettings()
+			if voice, _ := local.Settings["voice"].(map[string]any); voice["engine"] != engine {
+				t.Errorf("after the failed save the local settings report %v, want the file's voice.engine %s", local.Settings, engine)
+			}
+		})
+	}
+}
+
 // TestALocalSettingsFileFailureChangesNothing fails if a save whose read,
 // write or removal of the local settings file fails keeps its change in
 // memory, changes a file, moves the revision or fires a change callback.

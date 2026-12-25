@@ -106,6 +106,10 @@ type Config struct {
 	// Timings a test may shorten; New fills in the defaults.
 	keepAlive  time.Duration // how often the session tells Deepgram it is still there
 	textSettle time.Duration // how long an answer's words may come after its audio is done
+
+	// netDial makes the connection the WebSocket runs on; New fills in a
+	// TCP dial. Tests set it.
+	netDial func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // Timings, as Config's defaults.
@@ -165,6 +169,12 @@ func New(cfg *Config) (*Agent, error) {
 	if c.OpenBound == nil {
 		c.OpenBound = context.WithTimeout
 	}
+	if c.netDial == nil {
+		// TCP_USER_TIMEOUT ends the connection once sent data stays
+		// unacknowledged as long as a write may take, as the unit's other
+		// Deepgram sockets do.
+		c.netDial = (&net.Dialer{Control: netdial.TCPUserTimeout(writeTimeout)}).DialContext
+	}
 	return &Agent{cfg: c, think: think}, nil
 }
 
@@ -187,11 +197,8 @@ func (a *Agent) Open(ctx context.Context, s *voice.Start) (voice.Conversation, e
 	defer cancel()
 	header := http.Header{}
 	header.Set("Authorization", "token "+a.cfg.APIKey)
-	// opening already bounds the handshake. TCP_USER_TIMEOUT ends the
-	// connection once sent data stays unacknowledged as long as a write may
-	// take, as the unit's other Deepgram sockets do.
-	tcp := &net.Dialer{Control: netdial.TCPUserTimeout(writeTimeout)}
-	dialer := websocket.Dialer{NetDialContext: tcp.DialContext}
+	// opening alone bounds the handshake: the dialer adds no timeout.
+	dialer := websocket.Dialer{NetDialContext: a.cfg.netDial}
 	conn, resp, err := dialer.DialContext(opening, a.cfg.URL, header)
 	if resp != nil {
 		_ = resp.Body.Close()

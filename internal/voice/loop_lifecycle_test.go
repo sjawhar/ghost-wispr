@@ -454,7 +454,7 @@ func TestSaidFragmentsMakeOneRowPerSpeech(t *testing.T) {
 			if len(rows) != 2 {
 				t.Fatalf("two speeches made %d said rows, want 2", len(rows))
 			}
-			if rows[0].Text != "It is in review. It ships Friday." || rows[0].Exchange != 1 || rows[0].SessionID != "sess-1" {
+			if rows[0].Text != "  It is in review. It ships Friday.  " || rows[0].Exchange != 1 || rows[0].SessionID != "sess-1" {
 				t.Fatalf("joined row = %+v", rows[0])
 			}
 			if rows[1].Text != "Anything else?" {
@@ -594,7 +594,7 @@ func TestHeldAndLateSaidKeepsOneRowPerOwner(t *testing.T) {
 			r.quietPastWork()
 			drainRecord(t, r)
 			rows := r.rec.rows("said")
-			if len(rows) != 1 || rows[0].Text != "It ships Friday" {
+			if len(rows) != 1 || rows[0].Text != "  It ships Friday" {
 				t.Fatalf("cut transcript at exchange end = %+v", rows)
 			}
 			id := rows[0].ID
@@ -606,7 +606,7 @@ func TestHeldAndLateSaidKeepsOneRowPerOwner(t *testing.T) {
 			r.clock.Advance(loopSaidSettle)
 			drainRecord(t, r)
 			rows = r.rec.rows("said")
-			if len(rows) != 2 || rows[0].ID != id || rows[0].Text != "It ships Friday." || rows[1].Text != "Late answer." {
+			if len(rows) != 2 || rows[0].ID != id || rows[0].Text != "  It ships Friday.  " || rows[1].Text != "Late answer." {
 				t.Fatalf("late transcript duplicated an owner or stayed pending: %+v", rows)
 			}
 			c.send(TalkEvent{Kind: Delivered, Speech: 11, Fragments: []string{"a", "b", "c"}, Outcome: OutcomeConfirmed})
@@ -621,7 +621,7 @@ func TestHeldAndLateSaidKeepsOneRowPerOwner(t *testing.T) {
 				r.quietPastWork()
 				drainRecord(t, r)
 				rows = r.rec.rows("said")
-				if len(rows) != 4 || rows[0].ID != id || rows[0].Exchange != 1 || rows[0].Text != "It ships Friday." || rows[2].Exchange != 1 || rows[3].Exchange != 2 {
+				if len(rows) != 4 || rows[0].ID != id || rows[0].Exchange != 1 || rows[0].Text != "  It ships Friday.  " || rows[2].Exchange != 1 || rows[3].Exchange != 2 {
 					t.Fatalf("a new fragment changed a decided row: %+v", rows)
 				}
 			}

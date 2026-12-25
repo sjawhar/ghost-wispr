@@ -55,7 +55,7 @@ func wisprState(_ context.Context, cfg *Config, call *Call) Result {
 }
 
 func voiceRecordState(items []storage.VoiceItem) ([]string, []replyPending) {
-	held := make([]string, 0, len(items))
+	held := storage.HeldResultTexts(items)
 	replied := make(map[int64]bool, len(items))
 	for i := range items {
 		item := &items[i]
@@ -66,9 +66,6 @@ func voiceRecordState(items []storage.VoiceItem) ([]string, []replyPending) {
 	pending := make([]replyPending, 0, len(items))
 	for i := range items {
 		item := &items[i]
-		if storage.HeldResult(item) && item.Text != "" {
-			held = append(held, item.Text)
-		}
 		if item.Kind == "message" && item.Name == "ask_agent" && item.Status == string(StatusOK) && item.EventID != "" && !replied[item.ID] {
 			pending = append(pending, replyPending{Text: item.Text, Target: item.Target, EventID: item.EventID})
 		}

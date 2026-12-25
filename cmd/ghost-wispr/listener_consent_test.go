@@ -9,7 +9,7 @@ import (
 // TestListeningFrameReachesNoGateWriter fails if audio the paused listener
 // captures in listening reaches any writer behind the capture gate: the
 // recorder, its preroll, Deepgram's send queue, or the voice's tap, which
-// feeds the voices and the Concierge. It runs the real capture pipeline with
+// feeds the voices. It runs the real capture pipeline with
 // fake microphones. Control: while recording, each writer gets audio.
 func TestListeningFrameReachesNoGateWriter(t *testing.T) {
 	r := startMicStatesRig(t, statesOptions{listener: true, jabra: true, pipeline: true})

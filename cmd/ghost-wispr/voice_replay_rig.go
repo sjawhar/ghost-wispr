@@ -113,7 +113,7 @@ func newReplayRig(ctx context.Context, rc *replayRigConfig) (_ *replayRig, err e
 		keys, err := recorded.Projects(readCtx)
 		cancel()
 		if err != nil {
-			rc.logger.Warn("voice replay: Dispatch's project keys could not be read; spoken keys are not written as keys", "error", err)
+			rc.logger.Warn("voice replay: Dispatch's project keys could not be read; the replayed transcript's keyterms hold none", "error", err)
 		}
 		projects = keys
 	}
@@ -147,7 +147,6 @@ func newReplayRig(ctx context.Context, rc *replayRigConfig) (_ *replayRig, err e
 		Session:        r.sessions.settled,
 		SessionMark:    r.sessions.mark,
 		SessionOfStart: r.sessions.ofStart,
-		Projects:       func() []string { return projects },
 		Red:            r.sessions.recording,
 		Timing:         replayTiming(voiceTiming(rc.logger), rc.log),
 		Notice:         dryNotice(rc.log),
@@ -216,7 +215,7 @@ func replayVoice(cfg *config.Config, engine string, override func(string, *confi
 // unit builds it (voiceFunctions), its reads live and its acts dry: Dispatch
 // writes through dryWriter, and Envoy through dryAgents, which reads the
 // registry and sends nothing. With no Dispatch client it declares no
-// Dispatch reads or writes, and with no concierge.envoy_url no agents, as
+// Dispatch reads or writes, and with no voice.envoy_url no agents, as
 // the unit does. A write's failure to update its record is logged through
 // logf, the replay's redacted output (nil: as the unit logs).
 func replayFunctions(cfg *config.Config, log *replayLog, records tools.Records, store tools.Store, state tools.StateReader, logf func(string, ...any)) (*tools.Set, error) {
@@ -224,8 +223,8 @@ func replayFunctions(cfg *config.Config, log *replayLog, records tools.Records, 
 	if records != nil {
 		c.Records, c.Writer = records, dryWriter{log: log}
 	}
-	if cfg.Concierge.EnvoyURL != "" {
-		agents, err := newDryAgents(cfg.Concierge.EnvoyURL, log)
+	if cfg.Voice.EnvoyURL != "" {
+		agents, err := newDryAgents(cfg.Voice.EnvoyURL, log)
 		if err != nil {
 			return nil, err
 		}

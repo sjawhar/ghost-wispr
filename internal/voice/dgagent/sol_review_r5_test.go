@@ -262,7 +262,7 @@ func TestReviewR5ExternalCancelReachesNextSeed(t *testing.T) {
 	}
 	for i := range seed.Held {
 		if strings.Contains(seed.Held[i].Text, words) {
-			t.Errorf("the next Seed.Held holds the reply: status %q, held %v", seed.Held[i].Status, seed.Held[i].Held)
+			t.Errorf("the next Seed.Held holds the reply: %q", seed.Held[i].Text)
 		}
 	}
 	if strings.Contains(string(settings.Raw), words) {

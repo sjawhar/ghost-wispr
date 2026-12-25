@@ -189,7 +189,7 @@ func callUnitsHubRoutes(t *testing.T, hub *headerHub, cfg *config.Config, state 
 		looked <- err
 		return &adapterSession{id: session.SessionID}, nil
 	}
-	stop, err := startEnvoySession(ctx, hub.URL, state, discardLogger, opener, nil, func(envoySession) {}, func(context.Context) {})
+	stop, err := startEnvoySession(ctx, hub.URL, state, discardLogger, opener, nil, func(envoySession) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +223,7 @@ func TestTheUnitsHubCallsPresentItsBrokerToken(t *testing.T) {
 	hub := newHeaderHub(t)
 	store, manager := storeSessions(t)
 	cfg := &config.Config{EnvoyEnabled: true, EnvoyHubURL: hub.URL, EnvoyBrokerURL: broker.URL, GoogleCredentialsFile: google.path}
-	cfg.Concierge.EnvoyURL = hub.URL
+	cfg.Voice.EnvoyURL = hub.URL
 
 	credential := newEnvoyCredential(cfg, store, discardLogger)
 	if credential == nil {
@@ -271,7 +271,7 @@ func TestWithNoBrokerTheUnitsHubCallsCarryNoCredential(t *testing.T) {
 	hub := newHeaderHub(t)
 	store, manager := storeSessions(t)
 	cfg := &config.Config{EnvoyEnabled: true, EnvoyHubURL: hub.URL}
-	cfg.Concierge.EnvoyURL = hub.URL
+	cfg.Voice.EnvoyURL = hub.URL
 	credential := newEnvoyCredential(cfg, store, discardLogger)
 	if credential != nil {
 		t.Fatal("a unit with no broker URL got a broker credential")
@@ -323,7 +323,7 @@ func TestAnUnusableBrokerSendsNoHubCall(t *testing.T) {
 	hub := newHeaderHub(t)
 	store, _ := storeSessions(t)
 	cfg := &config.Config{EnvoyEnabled: true, EnvoyHubURL: hub.URL, EnvoyBrokerURL: "http://broker.example.test"}
-	cfg.Concierge.EnvoyURL = hub.URL
+	cfg.Voice.EnvoyURL = hub.URL
 	credential := newEnvoyCredential(cfg, store, discardLogger)
 	if credential == nil {
 		t.Fatal("a unit with an unusable broker URL got no credential, so its calls would carry none")

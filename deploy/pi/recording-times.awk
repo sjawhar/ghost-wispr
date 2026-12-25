@@ -23,13 +23,12 @@
 # It prints a line for each sound, "sound ON_MS OFF_MS LENGTH_US ON_EARLY_MS OFF_EARLY_MS GAP_MS ON OFF"
 # (its onset and end on the driver's clock, never early; its length in the file; its onset and end
 # again, never late; the silence before it, from the end of the sound before it or from the file's
-# start, never long; and its place in the file, the sample indices it was given), then "end END_MS
-# END_LATE_MS TRAIL_MS": the latest driver's time before which the recording shows every sound that
-# starts, never late; the time of the file's end, never early, or "none" when no anchor bounds it;
-# and the silence after the last sound, to the file's end, never long. When a time cannot be bounded
-# it prints "error REASON". The true time of an onset or an end lies between its two bounds: the late
-# one minus the early one is how late the anchors that bound it may have been read, and how early the
-# start was, which a check that decides on the time must allow for.
+# start, never long; and its place in the file, the sample indices it was given), then "end END_MS":
+# the latest driver's time before which the recording shows every sound that starts, never late.
+# When a time cannot be bounded it prints "error REASON". The true time of an onset or an end lies
+# between its two bounds: the late one minus the early one is how late the anchors that bound it may
+# have been read, and how early the start was, which a check that decides on the time must allow
+# for.
 #
 # A sample in the file was captured before any anchor whose bytes hold it was read. Between a place k
 # in the file and an anchor's place K after it, the sound card's clock, within 200 ppm of the driver's
@@ -47,11 +46,15 @@
 # With floor_us, the longest a sample can stay captured and not yet in the file (accept-voice.sh,
 # capture_buffer), an anchor bounds the places after it from below too: a sample not yet in the file
 # at the anchor's BEFORE_US was captured no earlier than BEFORE_US - floor_us, and the card took at
-# least (k - K) samples' time, less 200 ppm, from there to a place k after the anchor's place K. The
-# best of these bounds is early only by floor_us less how long the sample truly stayed, and by the
-# time between two anchors (0.5 s) at 400 ppm. Less mic_delay_us, the best bounds the sound's arrival,
-# and is early by mic_delay_us less the true delay more. An early bound is rounded down to the
-# millisecond.
+# least (k - K) samples' time, less 200 ppm, from there to a place k after the anchor's place K. That
+# holds only for a sample that reaches the file: one arecord never wrote, as after its last write,
+# can wait in the capture's buffer for any time. So an anchor that found the whole file bounds
+# nothing, though the substream still showed it running: arecord rewrites its header and closes the
+# file before it closes its capture (alsa-utils aplay.c, end_wave then snd_pcm_close), and a read in
+# between would put the file's end as late as the read. The best of these bounds is early only by
+# floor_us less how long the sample truly stayed, and by the time between two anchors (0.5 s) at 400
+# ppm. Less mic_delay_us, the best bounds the sound's arrival, and is early by mic_delay_us less the
+# true delay more. An early bound is rounded down to the millisecond.
 #
 # A silence's length is its length in the file, less 200 ppm and mic_delay_us: the card took at least
 # that long to capture it, a lost stretch of audio only adds to the true time, and the microphone may
@@ -77,14 +80,15 @@ function late_us(k,    j, d, u, best) {
 }
 
 # early_ms K: the time of place K, never late: the best of the bound from started_us and, with
-# floor_us, those from the anchors before it, on the capture, less mic_delay_us for the sound's
-# arrival at the microphone. An anchor of S samples did not yet hold sample K when K >= S.
+# floor_us, those from the anchors before it whose next sample is in the file, on the capture, less
+# mic_delay_us for the sound's arrival at the microphone. An anchor of S samples did not yet hold
+# sample K when K >= S.
 function early_ms(k,    q, best, j, d, v) {
   q = span_us(k)
   best = started_us + q - ceil_div(q, ppm_div)
   if (floor_us != "") {
     for (j = 1; j <= floors; j++) {
-      if (fl_samples[j] > k) continue
+      if (fl_samples[j] > k || fl_samples[j] >= samples) continue
       d = span_us(k - fl_samples[j])
       v = fl_before[j] - floor_us + d - ceil_div(d, ppm_div)
       if (v > best) best = v
@@ -166,10 +170,7 @@ END {
     if (failed) exit
     last_off = sound_off[i]
   }
-  file_end = late_us(samples)
-  file_end_bounded = bounded
   # Every sound that starts before the file's end is in it: a sound that reaches the microphone
   # before early_ms(samples) is captured before the file's last sample.
-  printf "end %.0f %s %.0f\n", early_ms(samples), \
-    file_end_bounded ? sprintf("%.0f", ceil_div(file_end, 1000)) : "none", short_ms(samples - last_off)
+  printf "end %.0f\n", early_ms(samples)
 }

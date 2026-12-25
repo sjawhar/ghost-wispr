@@ -22,6 +22,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/dvonthenen/websocket"
@@ -243,17 +244,139 @@ func TestOpenGivesUpAtItsHandshakeBound(t *testing.T) {
 }
 
 // TestNewBoundsTheHandshakeOnTheWallClock fails if New, given no OpenBound,
-// leaves Open's handshake unbounded or bounds it further off than
-// handshakeTimeout: the other tests of Open each set a bound of their own.
+// leaves Open's handshake unbounded or bounds it by other than
+// handshakeTimeout from Open's start: the other tests of Open each set a
+// bound of their own.
 func TestNewBoundsTheHandshakeOnTheWallClock(t *testing.T) {
 	a, err := New(&Config{APIKey: "k"})
 	if err != nil {
 		t.Fatal(err)
 	}
+	before := time.Now()
 	ctx, cancel := a.cfg.OpenBound(context.Background(), handshakeTimeout)
+	after := time.Now()
 	defer cancel()
-	if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > handshakeTimeout {
-		t.Fatalf("New's OpenBound gives a deadline of %v (%v), want one at most %v away", dl, ok, handshakeTimeout)
+	if dl, ok := ctx.Deadline(); !ok || dl.Before(before.Add(handshakeTimeout)) || dl.After(after.Add(handshakeTimeout)) {
+		t.Fatalf("New's OpenBound gives a deadline %v after it was called (set %v), want %v", dl.Sub(before), ok, handshakeTimeout)
+	}
+}
+
+// TestOpenDialsUnderOpenBound fails if Open dials Deepgram outside
+// OpenBound's context, or under one that the bound's end does not end, which
+// in production leaves the dial with no bound. A bound of Open's own beside
+// OpenBound fails TestOpenWaitsAsLongAsItsBoundLasts.
+func TestOpenDialsUnderOpenBound(t *testing.T) {
+	type boundKey struct{}
+	bound := func(ctx context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
+		return context.WithCancel(context.WithValue(ctx, boundKey{}, true))
+	}
+	var dialCtx context.Context
+	netDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dialCtx = ctx
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+	dial(t, Config{OpenBound: bound, netDial: netDial}, voice.Start{SessionID: "sess-1"})
+	if dialCtx.Value(boundKey{}) == nil {
+		t.Error("Open dialed outside OpenBound's context")
+	}
+	if dialCtx.Err() == nil {
+		t.Error("Open dialed under a context that its bound's end does not end")
+	}
+}
+
+// TestOpenWaitsAsLongAsItsBoundLasts fails if Open bounds its handshake by
+// time of its own beside OpenBound: a timer, a deadline or a context
+// timeout, on the dial or on the Settings exchange. In a synctest bubble,
+// Deepgram answers the upgrade and then SettingsApplied each an hour late on
+// the bubble's clock, far past any such bound, at no cost in run time; under
+// a bound that never ends (dgagenttest.NoOpenBound), Open must still open
+// the session.
+func TestOpenWaitsAsLongAsItsBoundLasts(t *testing.T) {
+	out := newSpeaker(t).out
+	synctest.Test(t, func(t *testing.T) {
+		const late = time.Hour
+		client, server := net.Pipe()
+		agent, err := New(&Config{APIKey: "k", URL: "ws://deepgram.test/v1/agent/converse", OpenBound: dgagenttest.NoOpenBound,
+			netDial: func(context.Context, string, string) (net.Conn, error) { return client, nil }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		served := make(chan error, 1)
+		go func() { served <- serveLateHandshake(server, late) }()
+		conv, err := agent.Open(context.Background(), &voice.Start{SessionID: "sess-1", Out: out})
+		if err == nil {
+			_ = conv.Close()
+		}
+		// The server's end comes first either way, so no goroutine of the
+		// bubble outlives the test.
+		serveErr := <-served
+		if err != nil {
+			t.Fatalf("Open with Deepgram %v late at the upgrade and at SettingsApplied, under a bound that never ends: %v", late, err)
+		}
+		if serveErr != nil {
+			t.Fatalf("the test's Deepgram: %v", serveErr)
+		}
+	})
+}
+
+// serveLateHandshake is Deepgram's side of one session over conn: it
+// answers the upgrade late after the request, sends Welcome, reads the
+// Settings, sends SettingsApplied late after them, and reads until the
+// session goes.
+func serveLateHandshake(conn net.Conn, late time.Duration) error {
+	defer func() { _ = conn.Close() }()
+	br := bufio.NewReader(conn)
+	req, err := http.ReadRequest(br)
+	if err != nil {
+		return fmt.Errorf("read the upgrade: %w", err)
+	}
+	time.Sleep(late)
+	ws, err := (&websocket.Upgrader{}).Upgrade(&hijacked{conn: conn, br: br, header: http.Header{}}, req, nil)
+	if err != nil {
+		return fmt.Errorf("upgrade: %w", err)
+	}
+	if err := ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"Welcome","request_id":"x"}`)); err != nil {
+		return fmt.Errorf("send Welcome: %w", err)
+	}
+	if _, _, err := ws.ReadMessage(); err != nil {
+		return fmt.Errorf("read the Settings: %w", err)
+	}
+	time.Sleep(late)
+	if err := ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"SettingsApplied"}`)); err != nil {
+		return fmt.Errorf("send SettingsApplied: %w", err)
+	}
+	for {
+		if _, _, err := ws.ReadMessage(); err != nil {
+			return nil
+		}
+	}
+}
+
+// hijacked is the http.ResponseWriter of a request read off conn, which the
+// upgrade takes over.
+type hijacked struct {
+	conn   net.Conn
+	br     *bufio.Reader
+	header http.Header
+}
+
+func (h *hijacked) Header() http.Header         { return h.header }
+func (h *hijacked) Write(b []byte) (int, error) { return h.conn.Write(b) }
+func (h *hijacked) WriteHeader(int)             {}
+
+func (h *hijacked) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return h.conn, bufio.NewReadWriter(h.br, bufio.NewWriter(h.conn)), nil
+}
+
+// TestTheRigGivesOpenNoHandshakeDeadline fails if dial, which most tests of
+// this package open through, gives Open a handshake bound with a deadline,
+// as the production one has: a loaded host can carry the handshake past it.
+func TestTheRigGivesOpenNoHandshakeDeadline(t *testing.T) {
+	o := dial(t, Config{}, voice.Start{SessionID: "sess-1"})
+	ctx, cancel := o.agent.cfg.OpenBound(context.Background(), handshakeTimeout)
+	defer cancel()
+	if dl, ok := ctx.Deadline(); ok {
+		t.Fatalf("the rig's Open bound has a deadline %v away", time.Until(dl).Round(time.Second))
 	}
 }
 

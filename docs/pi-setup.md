@@ -90,8 +90,8 @@ The Pi reads two secrets from Secret Manager: its Deepgram key,
 `PI_DISPATCH_TOKEN_SECRET`. No release and no file that a person keeps holds them. No box
 identity, the Google identity that an agent's machine signs in with, can read them or add a
 version: the box identities' Secret Manager access holds off each name that begins
-`operator-only-`. The token is a no-scope agent token, never a person's; the meeting voice's
-Concierge reads Dispatch with it ("Turn on the meeting voice").
+`operator-only-`. The token is a no-scope agent token, never a person's; the meeting voice reads
+and writes Dispatch with it ("Turn on the meeting voice").
 
 `update.sh` writes the two values into `/opt/ghost-wispr/.env`, mode 0600, which
 `ghost-wispr.service` reads. The first four lines of `.env` are the update's, in this order:
@@ -231,7 +231,7 @@ To check it, on the Pi as `ghost-wispr`:
 It is the one Envoy setting a line of `.env` gives. An operator's own entry stays the one entry:
 the Pi adds none beside it, keeps it as it keeps every line it does not own, and neither the
 update, `provision.sh` nor the models step refuses it, as they refuse `GHOST_WISPR_ENVOY_ENABLED`,
-`GHOST_WISPR_ENVOY_HUB_URL` and `GHOST_WISPR_CONCIERGE_ENVOY_URL` ("Turn on the meeting voice",
+`GHOST_WISPR_ENVOY_HUB_URL` and `GHOST_WISPR_VOICE_ENVOY_URL` ("Turn on the meeting voice",
 step 1). To stop presenting the token, set the entry empty, `GHOST_WISPR_ENVOY_BROKER_URL=`, and
 restart `ghost-wispr.service` outside a meeting: a removed line comes back at the next write of
 `.env`.
@@ -978,9 +978,9 @@ step `--unit ghost-wispr-branch.service`:
 bash accept-voice.sh --step states --phrase start.wav --speech stop.wav --unit ghost-wispr-branch.service
 ```
 
-With `--unit`, the driver runs only `states` and the steps that read without changing the unit
-(`reach`, `holder-cases` and `tts-first-audio`). Every other step prints `UNKNOWN`, naming itself,
-before any change: it runs against the release after the merge, as "Accept the meeting voice" says.
+With `--unit`, the driver runs only `states` and `reach`, the step that reads without changing the
+unit. Every other step prints `UNKNOWN`, naming itself, before any change: it runs against the
+release after the merge, as "Accept the meeting voice" says.
 
 The driver runs the step on that unit as it runs: it never starts, stops or restarts a unit and
 never writes `.env`. Where the step would write a setting into `.env` and restart the release, the
@@ -999,15 +999,14 @@ alone: it never resumes or closes it, and fails. It reads the unit at its start 
 before each resume and close. It only pauses what answers when it captures, since the run's resume
 is saved and a new process starts capturing from it; a pause opens no microphone.
 
-The commands the driver runs itself (`ghost-wispr light-state`, `issue-holder` and
-`tts-first-audio`) run the build's own binary: the path of the unit's `ExecStart`, whose `pid` must
-be its main process, with that process's environment alone (`/proc/<MainPID>/environ`), every key
-kept, in `/opt/ghost-wispr`. That environment never passes through a command line: the driver's
-Python helper reads it and starts the binary with it. A variable the driver's own shell holds, such
-as a token, never reaches it. Each setting the driver reads itself, such as `tts-first-audio`'s
-default model, `reach`'s Dispatch URL and token and the Envoy hub's URL, comes from that environment
-too, as the recorder reads it (an empty value is no setting), else from the config the unit loads
-(`GHOST_WISPR_CONFIG` in that environment, else `ghost-wispr.yaml`, a relative path in
+The command `states` runs itself (`ghost-wispr light-state`) runs the build's own binary: the path
+of the unit's `ExecStart`, whose `pid` must be its main process, with that process's environment
+alone (`/proc/<MainPID>/environ`), every key kept, in `/opt/ghost-wispr`. That environment never
+passes through a command line: the driver's Python helper reads it and starts the binary with it. A
+variable the driver's own shell holds, such as a token, never reaches it. Each setting the driver
+reads itself, such as `reach`'s Dispatch URL and token and the Envoy hub's URL, comes from that
+environment too, as the recorder reads it (an empty value is no setting), else from the config the
+unit loads (`GHOST_WISPR_CONFIG` in that environment, else `ghost-wispr.yaml`, a relative path in
 `/opt/ghost-wispr`) and its local settings file beside it, never from `.env`: a setting given with
 `--env` is the one it reads. `reach`'s requests connect directly, through no proxy of the driver's
 own shell, as a build with no proxy does; a unit whose environment names an HTTP proxy
@@ -1042,8 +1041,8 @@ ID of the installed config's `gdrive_folder_id:` line and both enablements, so t
 step again only to change its shared drive. The models step refuses before it writes anything if a
 line of `.env`, or the environment of `ghost-wispr`'s user manager, could set `GHOST_WISPR_CONFIG`,
 which would have the recorder load another file than the config it installs, or
-`GHOST_WISPR_ENVOY_ENABLED`, `GHOST_WISPR_ENVOY_HUB_URL` or `GHOST_WISPR_CONCIERGE_ENVOY_URL`, which
-override the template's `envoy_enabled`, `envoy_hub_url` and `concierge.envoy_url` ("Turn on the
+`GHOST_WISPR_ENVOY_ENABLED`, `GHOST_WISPR_ENVOY_HUB_URL` or `GHOST_WISPR_VOICE_ENVOY_URL`, which
+override the template's `envoy_enabled`, `envoy_hub_url` and `voice.envoy_url` ("Turn on the
 meeting voice", step 1), naming the variable. Set `GHOST_WISPR_CONFIG` only on a command line, as
 for the test instance ("Accept slice 2"). Before it reads the manager's environment it reloads the
 manager, and refuses while `ghost-wispr.service` or `ghost-wispr-update.service` has a drop-in,
@@ -1071,7 +1070,7 @@ secrets"). The Pi calls each of them directly: Theorem's model gateway carries n
 an embedding call that comes over the tailnet with 400, and serves no speech model. Both Vertex AI
 providers carry
 the labels `owner: sjawhar`, `project: infra` and `stream: agents-no-stream`: every Gemini generate
-call (the Concierge, summaries, speech) sends them, and Vertex AI copies them into Cloud Billing, so
+call (summaries, speech) sends them, and Vertex AI copies them into Cloud Billing, so
 the Pi's Gemini spend is attributed to its owner, Dispatch project and stream
 (dispatch://INFRA-1027); search's embeddings
 carry none. Its roles:
@@ -1079,9 +1078,9 @@ carry none. Its roles:
 `vertex/gemini-4-carbon` for summaries (each session online: `summarization.batch_jobs: false`,
 because `theorem-agent-infra`'s IAM deny policy `vertex-jobs-fence`, dispatch://INFRA-3614, refuses
 every Vertex AI batch job create, and genai sends Vertex AI no batch of inlined requests anyway),
-`vertex/gemini-embedding-2` for search,
-`vertex/gemini-3.5-flash-lite` for the Concierge, and `vertex-us/gemini-3.8-flash-tts` with voice
-`Kore` for speech. Another text-to-speech provider is a config change (README, "Text-to-speech"):
+`vertex/gemini-embedding-2` for search, `vertex-us/gemini-3.8-flash-tts` with voice `Kore` for
+speech, `openai/gpt-live-1.1` for GPT-Live, and the `deepgram` provider for Deepgram's Voice Agent.
+Another text-to-speech provider is a config change (README, "Text-to-speech"):
 Chirp 3: HD voices, for one, need a `google-tts` provider; Ghost Wispr does not switch by itself.
 Nothing sets `GOOGLE_APPLICATION_CREDENTIALS`. Garbage collection keeps every session
 (`gc_max_age_days: 0`) and holds local audio to a 20000 MB budget
@@ -1221,8 +1220,9 @@ the microphone`. At shutdown the blink(1) goes off once the microphone is closed
 The office Pi's blink(1) (USB `27b8:01ed`, an mk3: its version reply is `01760033 33000000`) has
 two LEDs. LED 1, the top one, is the recording light: every check above reads LED 1 alone, and
 only exact red counts. LED 2, the bottom one, is red with LED 1 while the unit records, and flashes
-green, half a second on and half a second off, while an agent's answer waits for "Wispr, go ahead".
-It goes back to red once the answer is spoken, "Wispr, never mind" drops it, it waits 60 s unspoken and drops, or its session ends,
+green, half a second on and half a second off, for 60 seconds after a held result of the meeting
+arrives (README, "Meeting voice"). It goes back to red when those 60 seconds end, when the voice
+turns off, or when its session ends,
 and goes off with LED 1 at a pause, a light hold or shutdown; it never flashes while the unit does
 not record, and flashes only while room audio reaches the recording: while the microphone closes
 after a pause or reopens under a red check, LED 2 shows red. A check that finds LED 1 not red writes
@@ -2190,24 +2190,33 @@ command (D23). Outside meetings:
 
 ## Turn on the meeting voice
 
-The template turns the meeting voice on (`voice.enabled: true`; README, "Meeting voice"): "Wispr,
-what is happening with …?" gets a chime, then voice A (text-to-speech) speaks the answer from Dispatch's record
-with the template's text-to-speech, `tts.model: vertex-us/gemini-3.8-flash-tts` and `tts.voice:
-Kore`: Gemini TTS's Kore voice, streamed from Vertex AI's `us` multi-region with the Pi's own
-Google identity. The fifth recording rule tells the room that a question sent to an agent leaves
-the unit.
+The template turns the meeting voice on (`voice.enabled: true`; README, "Meeting voice") with
+GPT-Live (`voice.engine: gptlive`): "Wispr, what is happening with …?" gets a chime, then GPT-Live
+answers from Dispatch's record. GPT-Live signs in with the Pi's own Google identity, by OpenAI
+workload identity (the `openai` provider). The settings page can pick Deepgram's Voice Agent
+instead (`dgagent`), which signs in with the Pi's Deepgram key. The fifth recording rule tells the
+room that a question sent to an agent leaves the unit.
 
-1. Reach. The voice reads `concierge.dispatch_url` and registers its own session with the Envoy
-   listener at `concierge.envoy_url` while `voice.enabled` is on. The session opens independently
-   of the Concierge and closes when the voice turns off. The Pi reaches neither service until the
-   tailnet grant of dispatch://INFRA-4617 is applied; without reach the voice reports it cannot
-   connect, and the Envoy session retries without a restart. The template
-   sets `envoy_enabled: true`, and `envoy_hub_url` and `concierge.envoy_url` to the hub's listener.
+The nightly update installs the template over the Pi's `ghost-wispr.yaml`, keeping only its shared
+drive. It leaves `ghost-wispr.local.yaml`, where the settings page saves, as it is, and drops from
+`.env` only the variables of removed settings. Voice A's `voice.engine: tts`, which this release
+removed, runs as GPT-Live with a warning wherever it is set, and `concierge.dispatch_url` and
+`concierge.envoy_url` in `ghost-wispr.local.yaml` are read as `voice.dispatch_url` and
+`voice.envoy_url`, with a warning (README, "Removed settings"). After the update, `/api/config`
+must show `"voice":{"enabled":true,"engine":"gptlive"}`.
+
+1. Reach. The voice reads `voice.dispatch_url`, and registers the Pi's own Envoy session with the
+   Envoy listener at `voice.envoy_url` while `voice.enabled` is on; the session closes when the
+   voice turns off. Agents tell the meeting something through that session (README, "Agents that
+   speak up"). The Pi reaches neither service until the tailnet grant of dispatch://INFRA-4617 is
+   applied; without reach the voice reports it cannot connect, and the Envoy session retries
+   without a restart. The template
+   sets `envoy_enabled: true`, and `envoy_hub_url` and `voice.envoy_url` to the hub's listener.
    A `.env` line overrides the YAML, so the nightly update refuses to install a release, new secrets
    or a renewed certificate, and the models step (`provision.sh --models`) refuses and changes
    nothing, while a line of the Pi's `.env` could set `GHOST_WISPR_ENVOY_ENABLED`,
    `GHOST_WISPR_ENVOY_HUB_URL` or
-   `GHOST_WISPR_CONCIERGE_ENVOY_URL`, or `GHOST_WISPR_CONFIG`, which would have the recorder load
+   `GHOST_WISPR_VOICE_ENVOY_URL`, or `GHOST_WISPR_CONFIG`, which would have the recorder load
    another file than the installed config and so replace every setting, Envoy's included: a line
    that, past leading space and an `export`, starts with the name and `=`, where a carriage return
    ends a line as a line feed does, as systemd reads `.env`. Each refuses the same way while
@@ -2229,15 +2238,15 @@ the unit.
    `.env`. While a config names a hub with Envoy off, the web page shows a notice
    under the warnings, and `/api/status` gives it in `notices`, never in `warnings`, which check 4
    of `check-deploy.sh` needs empty: no session event goes to the hub, each completed summary waits
-   until Envoy is on again, and, with no `concierge.envoy_url`, the voice cannot ask an issue's
-   agent.
+   until Envoy is on again, and, with no `voice.envoy_url`, the voice cannot reach an agent and no
+   agent can reach the meeting.
 2. The Pi's Dispatch token: a no-scope agent token, never a person's, which the nightly update
    reads from Secret Manager into `.env` as `GHOST_WISPR_DISPATCH_TOKEN`. "The Pi's secrets" says
    how to replace it, and how to check that the Pi runs with the secret's latest version. Without
-   it the voice answers "I cannot reach Dispatch yet".
+   it the voice gets no Dispatch function, so it can neither read nor write Dispatch.
 3. After the deploy, `/api/status` must hold no `voice` warning, and the running process must
-   have logged `voice: ready (wake phrases ["Wispr" "Ghost Wispr"]; ...)` and
-   `envoy: session is open`. The service writes JSON records, so the journal holds
+   have logged `voice: ready (wake phrases ["Wispr" "Ghost Wispr"]; ...)`; once the voice is on,
+   it logs `envoy: session is open` too. The service writes JSON records, so the journal holds
    the first with its quotes escaped, `voice: ready (wake phrases [\"Wispr\" \"Ghost Wispr\"]; ...)`,
    and it keeps the lines of the processes before the deploy. This prints the `message` of each
    record the running process wrote, its quotes decoded:
@@ -2247,21 +2256,17 @@ the unit.
      sudo journalctl _SYSTEMD_USER_UNIT=ghost-wispr.service _PID="$pid" -o cat | jq -R -r "fromjson? | .message // empty"'
    ```
 
-   The voice reads `voice.enabled` and `voice.engine` at each call, so the journal names no
-   voice: `/api/config` shows which one speaks (`"voice":{"enabled":true,"engine":"tts"}` with
-   `"tts":{"model":"vertex-us/gemini-3.8-flash-tts","voice":"Kore"}` is voice A, text-to-speech, on Gemini TTS).
-4. Time to first audio of the first sentence: the Gemini TTS engine warms its connection when the voice
-   opens, at the wake. Measure it once on the Pi, with and without the warm-up, using the voice
-   package's live test (`GHOST_WISPR_LIVE_TTS=gemini ... TestLiveFirstSayTimeToFirstAudio`, built for
-   arm64); keep the warm-up only if it lowers the median of the first sentence.
+   The voice reads `voice.enabled` and `voice.engine` at each wake, so the journal names no
+   voice: `/api/config` shows which one answers, `"voice":{"enabled":true,"engine":"gptlive"}` for
+   GPT-Live and `"engine":"dgagent"` for Deepgram's Voice Agent.
 
 ## Accept the meeting voice
 
-`deploy/pi/accept-voice.sh` runs slice 1 of the meeting voice on the loopback, so nothing plays in
-the room and nothing of the room is recorded; measurement 1 (point 8) is the one step of the driver
-that records the room, and the takes of point 9 record it through the unit. For both, tell the
-people in the room that a test recording is running; nobody has to agree to it (decided
-2026-12-06). The Pi's release does not hold the driver, so copy it
+`deploy/pi/accept-voice.sh` checks the meeting voice, GPT-Live and Deepgram's Voice Agent, on the
+Pi. Most of its steps run on the loopback, so nothing plays in the room and nothing of the room is
+recorded; measurement 1 (point 8) is the one step of the driver that records the room, and the
+takes of point 9 record it through the unit. For both, tell the people in the room that a test
+recording is running; nobody has to agree to it. The Pi's release does not hold the driver, so copy it
 to the Pi from a tailnet member device, in a checkout of the commit the Pi runs (its
 `/api/version`), with `recording-times.awk` and `pi-lib.sh`, which the driver reads beside itself
 (each `.env` it writes, and the restore's, goes in place with `pi-lib.sh`'s `durable_rename`, in the
@@ -2352,39 +2357,29 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    With `--unit` ("Run a pull request's build") it does none of that: it puts capture back through
    the API alone, and checks that `.env` and the unit's process are as it found them.
    Then unload the loopback: `sudo modprobe -r snd-aloop`.
-5. The after-merge checks of slice 1 each run one step: `bash accept-voice.sh --step NAME ...`;
-   `--help` lists the steps and what each needs. They need more inputs than the question:
-   - spoken clips made with any speech synthesizer: `--second-question` and `--never-mind` WAVs,
-     and the `--question-dir`, `--talkover-dir` and `--backchannel-dir` directories of WAVs;
-   - for `wake-sound`, `scripted`, `barge-in`, `playback-cancel`, `joined` and `ask-agent`, a USB
-     microphone about 30 cm from the Jabra, named by `--rig-mic` (such as
-     `plughw:CARD=Mic,DEV=0`). These steps play through the Jabra, so run them with the room empty.
-     The step asks you to confirm that, measures the room and sets its sound threshold 10 dB above
-     the room's peak;
-   - for `holder-cases` and `ask-holder`, scratch issues in Dispatch: one claimed by a live agent
-     session (`--issue-live`), one by a stopped session (`--issue-stopped`), one by a person
-     (`--issue-person`) and one with no session (`--issue-none`). The steps only read them, and ask
-     the live agent one question.
-   - for `ask-agent`, a question WAV that asks "Ghost Wispr test agent", a `--go-ahead` WAV, and
-     `--request-words` containing words from that question. The step opens its own test agent,
-     checks the message and reply, LED 2 and answer sound, then checks an unsolicited message.
+5. Each other check runs one step: `bash accept-voice.sh --step NAME ...`; `--help` lists the steps
+   and what each needs. `exchange` and `ask-agent` run on GPT-Live, `pause-closes-vendors` on each
+   voice its `--engine` names (both by default), `write-acts` on the one voice its `--engine` names
+   (GPT-Live by default), and `wake-sound` and `playback-cancel` on the voice the unit's settings
+   pick. They need more inputs than the question:
+   - for `wake-sound`, `playback-cancel`, `ask-agent` and `pause-closes-vendors`, a USB microphone
+     about 30 cm from the Jabra, named by `--rig-mic` (such as `plughw:CARD=Mic,DEV=0`). These
+     steps play through the Jabra, so run them with the room empty. The step asks you to confirm
+     that, measures the room and sets its sound threshold 10 dB above the room's peak;
+   - for `ask-agent`, a question WAV that asks "Ghost Wispr test agent", a `--go-ahead` WAV of
+     "Wispr, go ahead", which asks for a held result, and `--request-words` containing words from
+     that question. The step opens its own test agent, checks the message and reply, LED 2 and
+     answer sound, then checks an unsolicited message from the test agent;
+   - for `write-acts`, a scratch Dispatch project (`--project KEY`) and its JSON fixture of spoken
+     clips (`--script FILE`); it writes only to that project, and `--help` gives the fixture's
+     fields.
 
-   `reach`, `holder-cases` and `tts-first-audio` change nothing on the unit; the others restore it as
-   in point 4. `reach` runs its control first: the Dispatch, Envoy hub and NATS probes each read the
-   lowest loopback port that `ss -ltn` shows nothing listens on, and the registry probe asks the hub
-   for a fresh random session id that it does not hold. Each must report the failure, in a `PASS`
-   line. A probe that reports success there reports success whatever it reads, so it is blind: the
-   step prints `UNKNOWN` naming it, makes none of its real reads, and exits 2. `holder-cases` runs
-   `ghost-wispr issue-holder KEY`, which prints the Concierge's answer for the issue's holder without
-   opening an Envoy session; `tts-first-audio` runs
-   `ghost-wispr tts-first-audio --model PROVIDER/MODEL` for each `--model` (by default the unit's
-   `tts.model`), which times each sentence to its first audio frame and plays nothing. To compare
-   Vertex AI's locations and Aura, and run the whole-clip control:
-
-   ```bash
-   bash accept-voice.sh --step tts-first-audio --model vertex-us/gemini-3.8-flash-tts \
-     --model vertex/gemini-3.8-flash-tts --model deepgram/aura-2-harmonia-en --clip
-   ```
+   `reach` changes nothing on the unit; the others restore it as in point 4. `reach` runs its
+   control first: the Dispatch, Envoy hub and NATS probes each read the lowest loopback port that
+   `ss -ltn` shows nothing listens on, and the registry probe asks the hub for a fresh random
+   session id that it does not hold. Each must report the failure, in a `PASS` line. A probe that
+   reports success there reports success whatever it reads, so it is blind: the step prints
+   `UNKNOWN` naming it, makes none of its real reads, and exits 2.
 
    `playback-cancel` starts with `ghost-wispr play-sound wake` and `ghost-wispr play-sound start`,
    which each play that sound once on the speaker as the unit plays it and return once the
@@ -2399,7 +2394,7 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    and another second of quiet. This keeps the next question's chime separate from the start sound.
    A start sound that cannot be identified makes the result `UNKNOWN` unless other audio proves a leak.
    The steps that read the service's log lines (the voice timing lines, the speaker's stream and
-   underrun lines, the Concierge's cancel line) read the system journal with
+   underrun lines) read the system journal with
    `sudo -n journalctl _SYSTEMD_USER_UNIT=ghost-wispr.service _PID=<MainPID> --boot=0`, the
    running process's lines in the current boot: the Pi keeps no user journal, and a process ID can
    recur after a reboot. The underrun check reports UNKNOWN if its journal read fails. The voice
@@ -2440,21 +2435,19 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    write: it turns the bound off only if the file grows after it. A sample not yet in the file was
    captured at most two periods and the buffer before (61 ms with arecord's 40 ms buffer and 10 ms
    periods). That includes 1 ms for the interrupt that delivers a period, an assumption about the
-   Pi, not a measured bound. The size
+   Pi, not a measured bound. That holds only for a sample that reaches the file, so a read that
+   finds the whole file bounds nothing: arecord rewrites its header and closes the file before it
+   closes its capture, and the substream can show it running after its last write. The size
    read is the file's length, never arecord's offset in it: arecord seeks back to rewrite the
    header as it ends, and a read that finds only the header counts only before the first sample.
-   The recording's end lies between the start plus its length
-   and the last anchor, and a silence's length is never longer than its length in the file.
+   The recording shows every sound that starts before its end's early bound, which the start plus
+   its length gives, or a read that found fewer samples than the file holds, whichever is later;
+   and a silence's length is never longer than its length in the file.
    Every check passes or fails only when its verdict holds for every time between the bounds, and
    otherwise reports UNKNOWN with how late the recording's times may be. `playback-cancel` passes a
    stop when the late time of its tail is within 20 ms, and fails it when even the early time is
-   over. `wake-sound`, `scripted` and the exchange step's chime and speech pass a delay when its late
-   bound is within the bound, and fail it when its early bound is over. `barge-in` counts a round as
-   stopped or as speech that went on only when the bounds decide it. A backchannel that may have
-   stopped the speech counts against the allowance, and a talk-over that may not have stopped it
-   makes the step UNKNOWN. `joined` passes when even the early time of the words' onset is at or
-   after the end of the go-ahead and the late time is before `voice_spoken`. It fails when no sound
-   longer than the wake sound can start between them, and otherwise reports UNKNOWN.
+   over. `wake-sound` and the exchange step's chime and speech pass a delay when its late bound is
+   within the bound, and fail it when its early bound is over.
    So an arecord slow to open its device makes no time early, and one held back between its header
    and its first read makes no time early by more than those 61 ms, unless it overran or the
    substream is not shown: then these steps can read UNKNOWN.
@@ -2463,9 +2456,8 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    after it drains the clip. Its WAV length gives the other bound of each: the clip begins no later
    than its length before `aplay` returned, and ends no earlier than its length after `aplay` began.
    So the clips must be WAV files. A delay from a clip's end, such as the exchange step's speech,
-   `scripted`'s first fact and `joined`'s 1 s gap before the hand sound, and a delay from a clip's
-   start, such as `barge-in`'s talk-over median, lies between the two. `aplay`'s own start and exit
-   on a loaded Pi widen the bounds and can make these checks UNKNOWN.
+   lies between the two. `aplay`'s own start and exit on a loaded Pi widen the bounds and can make
+   these checks UNKNOWN.
    Every time the driver compares is on the Pi's monotonic clock (`CLOCK_MONOTONIC`): its own,
    read by a Python process, and the voice's, which each timing line, `/ws` voice event and test
    agent step carries as `at_mono_ns`. A step of the system clock (an NTP step, `settimeofday`)
@@ -2475,9 +2467,9 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    sound about 1 to 2 ms after it arrives: its converter's filter and the USB audio class transfer,
    which moves audio in 1 ms frames. The driver allows 2 ms for that delay: every early bound comes
    2 ms earlier, and every silence's lower bound 2 ms shorter. So a time within 2 ms of a bound reads
-   UNKNOWN: words that begin less than 2 ms after the end of the go-ahead do not pass `joined`, and a
-   playback-cancel tail that may be 18 to 20 ms is not a FAIL. The 2 ms is an assumption about the
-   rig, not a measured bound. A microphone slower than that can make an early bound late by the
+   UNKNOWN: words that begin less than 2 ms after the end of the go-ahead do not pass `ask-agent`,
+   and a playback-cancel tail that may be 18 to 20 ms is not a FAIL. The 2 ms is an assumption about
+   the rig, not a measured bound. A microphone slower than that can make an early bound late by the
    difference.
    `playback-cancel` also checks that nothing starts after the next question's chime before its
    answer can be heard. The service logs an `audible` timing line as each sound on the chime or the
@@ -2498,7 +2490,7 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    Of the remaining sounds, only the chime may precede the next answer, so two that each end more
    than 20 ms after the stop and start before the answer's `first_audio` fail the stop: one is audio
    of the cancelled answer, whichever is the chime.
-6. Slice 4's two steps check the three capture states and the paused listener, with the
+6. Two steps check the three capture states and the paused listener, with the
    listener turned on for the run only (`GHOST_WISPR_VOICE_PAUSED_LISTENER=true`, beside the
    voice). Both keep the microphone on the loopback, so the listener hears only what the step plays
    in, and the room is never captured. Before its first pause, each waits up to `--event-timeout`
@@ -2744,8 +2736,8 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     each read a corpus of at least 10 h of speech, which `ghost-wispr measure corpus` builds from
     recordings that a person supplies: it never chooses or synthesizes speech. The listener's
     speech, the background speech and the call clips are all inputs, and any recording may be one,
-    the Pi's own recordings included: nobody has to consent to its use in the measurement (decided
-    2026-12-06). Keep the inputs and the corpora out of the repository. Every input is a 16 kHz
+    the Pi's own recordings included: nobody has to consent to its use in the measurement. Keep the
+    inputs and the corpora out of the repository. Every input is a 16 kHz
     mono 16-bit WAV: the builder refuses any
     other file, names it and prints the command that converts it,
     `ffmpeg -i IN -ar 16000 -ac 1 -sample_fmt s16 OUT.wav`. Build on the device that holds the
@@ -2840,7 +2832,7 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     status read, and ends as the run that saved them did, so a change to the wake rule is scored
     on the same results in seconds, not in another night of streaming.
 
-    When Deepgram drops a stream's connection, as it reset one 5.6 h into a run on 2026-12-07, the
+    When Deepgram drops a stream's connection, the
     measurement keeps the results the connection returned and, 5 s later and with a status read
     that shows the recorder still safe, opens a new one. That connection starts at the cut, a seam
     at or before the end of the last final result the dropped one returned that no result of it
@@ -2873,8 +2865,9 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     on the loopback with the speaker recorded, as the exchange step does, and restores the unit as
     in point 4. Make both clips with any text-to-speech engine: the question starts with the name
     and lasts at least 2 s, so that the chime ends before it does ("Wispr, what is the capital of
-    France?"); the follow-up holds no name ("And what is the capital of Italy?"). `--engine` names
-    the voice, `gptlive` (the default) or `dgagent`, and repeats as for `scripted`: a voice the
+    France?"); the follow-up holds no name ("And what is the capital of Italy?"). `--engine NAME`
+    names the voice, `gptlive` (the default) or `dgagent`; give it once for each voice to run, as in
+    `--engine gptlive --engine dgagent`, and the step runs them in that order: a voice the
     build refuses reads `UNKNOWN`, and the step goes on to the next. Each voice runs four rounds,
     with the follow-up 7 s, 11 s, 7 s and 11 s after the voice's last word, in about two minutes;
     longer on a build whose exchange does not end. Each round plays the question and, without
@@ -3088,7 +3081,8 @@ The live driver reports `RAN`, `FAILED`, or `NEEDS-PERSON` for each slice 2 row.
   requires `summary.ready`, a synced Drive folder, and a keyword-search result for that session.
 - A8 requires `/api/status` to report no warnings, and the running process's `/api/config` to
   name the plan's provider/model for every role under `models` (live and batch transcription,
-  summaries, embeddings, the Concierge, text-to-speech and its voice, voices B and C), and under
+  summaries, embeddings, text-to-speech and its voice, GPT-Live's model and the Deepgram voice's
+  provider), and under
   `providers` to sign in to each provider as the plan says (Vertex AI in the Pi's project at
   `global` and `us`, OpenAI by workload identity, Deepgram with its key) and to name no other: a
   YAML edited after the service started does not change what runs. It also requires

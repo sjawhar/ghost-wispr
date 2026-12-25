@@ -62,22 +62,25 @@ func (f *countTokensFake) requests() (asked, texts []string) {
 }
 
 // vertexChecked checks a Vertex AI provider at srv whose roles call the given
-// summarization, embedding and concierge models on it.
-func vertexChecked(srv *httptest.Server, summarization, embedding, concierge string) Status {
+// summarization, embedding and summarization preset models on it.
+func vertexChecked(srv *httptest.Server, summarization, embedding, preset string) Status {
 	ref := func(model string) string {
 		if model == "" {
 			return ""
 		}
 		return "vertex/" + model
 	}
-	p, _ := New(&config.Config{
+	cfg := &config.Config{
 		Providers: map[string]config.Provider{
 			"vertex": {API: config.APIVertex, URL: srv.URL, Project: "example-project", Location: "us", Auth: config.ProviderAuth{Kind: config.AuthGoogle}},
 		},
 		Summarization: config.Summarization{Model: ref(summarization)},
 		Embedding:     config.Embedding{Model: ref(embedding)},
-		Concierge:     config.Concierge{Model: ref(concierge)},
-	}, Options{GoogleCredentials: staticGoogle}).Get("vertex")
+	}
+	if preset != "" {
+		cfg.Summarization.Presets = map[string]config.Preset{"notes": {Model: ref(preset)}}
+	}
+	p, _ := New(cfg, Options{GoogleCredentials: staticGoogle}).Get("vertex")
 	return p.Check(context.Background())
 }
 
@@ -106,8 +109,8 @@ func TestAVertexCheckCountsTokensOfAModelItServes(t *testing.T) {
 	s := vertexChecked(srv, "", "gemini-embedding-example", "gemini-example-lite")
 	asked, texts := fake.requests()
 	want := []string{
-		"POST " + path + "gemini-embedding-example:countTokens Bearer gt-1",
 		"POST " + path + "gemini-example-lite:countTokens Bearer gt-1",
+		"POST " + path + "gemini-embedding-example:countTokens Bearer gt-1",
 	}
 	if strings.Join(asked, "\n") != strings.Join(want, "\n") || len(texts) != 2 || texts[0] == "" {
 		t.Fatalf("the check asked %q with texts %q; want a count of each model in the roles' order with the token, one short user text each", asked, texts)
@@ -152,25 +155,25 @@ func TestAVertexCheckCountsTokensOfAModelItServes(t *testing.T) {
 
 // TestAVertexCheckCountsEveryModelItsRolesCall fails if a Vertex AI
 // provider reads Works once the first model its roles call is counted,
-// without counting the others: a refusal of the Concierge's model, after the
-// summary model was counted, would never be seen. The refusal must fail the
-// check and name the model it refused.
+// without counting the others: a refusal of a summarization preset's model,
+// after the summary model was counted, would never be seen. The refusal must
+// fail the check and name the model it refused.
 func TestAVertexCheckCountsEveryModelItsRolesCall(t *testing.T) {
 	const path = "/v1/projects/example-project/locations/us/publishers/google/models/"
-	fake := &countTokensFake{answers: map[string]int{"gemini-concierge-example": http.StatusForbidden}}
+	fake := &countTokensFake{answers: map[string]int{"gemini-preset-example": http.StatusForbidden}}
 	srv := httptest.NewServer(fake)
 	defer srv.Close()
-	s := vertexChecked(srv, "gemini-summary-example", "", "gemini-concierge-example")
+	s := vertexChecked(srv, "gemini-summary-example", "", "gemini-preset-example")
 	asked, _ := fake.requests()
 	want := []string{
 		"POST " + path + "gemini-summary-example:countTokens Bearer gt-1",
-		"POST " + path + "gemini-concierge-example:countTokens Bearer gt-1",
+		"POST " + path + "gemini-preset-example:countTokens Bearer gt-1",
 	}
 	if strings.Join(asked, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("the check asked %q; want a count of each model the roles call, in their order: %q", asked, want)
 	}
-	if s.OK || !s.Asked || !strings.Contains(s.Message, "gemini-concierge-example") || !strings.Contains(s.Message, "HTTP 403") {
-		t.Fatalf("a provider that counted the summary model and refused the Concierge's: %+v; want not OK, asked, naming the refused model and its HTTP 403", s)
+	if s.OK || !s.Asked || !strings.Contains(s.Message, "gemini-preset-example") || !strings.Contains(s.Message, "HTTP 403") {
+		t.Fatalf("a provider that counted the summary model and refused the preset's: %+v; want not OK, asked, naming the refused model and its HTTP 403", s)
 	}
 }
 

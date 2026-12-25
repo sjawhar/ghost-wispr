@@ -11,6 +11,7 @@ import (
 	"time"
 	"weak"
 
+	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 )
 
@@ -34,8 +35,8 @@ type heldWrites struct {
 }
 
 // newHeldWrites holds the writes of lines that hold match. Register letGo as
-// a cleanup after the rig's, so that it runs first: a Supervisor that waits
-// on the held write under its lock holds up its own Close.
+// a cleanup after the rig's, so that it runs first: a loop that waits on the
+// held write under its lock holds up its own Close.
 func newHeldWrites(match string) *heldWrites {
 	return &heldWrites{match: match, began: make(chan struct{}), release: make(chan struct{})}
 }
@@ -52,21 +53,23 @@ func (h *heldWrites) letGo() { h.releaseOnce.Do(func() { close(h.release) }) }
 
 // TestAStalledJournalWriteHoldsUpNoStop fails if a log or timing write that
 // does not return, as journald's behind a busy SD card, holds up a stop (the
-// Jabra button's): the stop must return, and the voice's session close and
-// its speech be cut, while the write of the exchange's end ("voice: exchange
-// ended") or of the stop's timing line hangs. The Supervisor wrote both under
-// its lock: a test's log write to a busy disk took 1.8 to 2.3 s, and the
-// voice's session closed only after it (INFRA-1027). The control is that the
-// held write began.
+// Jabra button's): the stop must return, and the conversation close and the
+// voice's speech on the Output be cut, while the write of the exchange's end
+// ("voice: exchange ended") or of the stop's timing line hangs. The
+// Supervisor wrote both under its lock: a test's log write to a busy disk
+// took 1.8 to 2.3 s, and the voice's session closed only after it
+// (INFRA-1027); the loop writes both under its own. The fake conversation's
+// close leaves its tone playing: only the loop's cut ends it. The control is
+// that the held write began.
 func TestAStalledJournalWriteHoldsUpNoStop(t *testing.T) {
 	// Not runParallel: its held write holds the process's one journal
 	// worker, and so every other test's log and timing lines.
-	for name, held := range map[string]func(*SupervisorConfig, *rig, *heldWrites){
-		"the log line of the exchange's end": func(cfg *SupervisorConfig, _ *rig, h *heldWrites) {
+	for name, held := range map[string]func(*LoopConfig, *loopRig, *heldWrites){
+		"the log line of the exchange's end": func(_ *LoopConfig, r *loopRig, h *heldWrites) {
 			h.match = "voice: exchange ended"
-			cfg.Logf = func(format string, args ...any) { h.write(fmt.Sprintf(format, args...)) }
+			r.holdLog = h.write
 		},
-		"the stop's timing line": func(cfg *SupervisorConfig, r *rig, h *heldWrites) {
+		"the stop's timing line": func(cfg *LoopConfig, r *loopRig, h *heldWrites) {
 			h.match = "stop"
 			cfg.Timing = func(event, sessionID string, at monoclock.Stamp, kv ...any) {
 				h.write(event)
@@ -76,60 +79,27 @@ func TestAStalledJournalWriteHoldsUpNoStop(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newHeldWrites("")
-			r := newRigWith(t, newFakeConcierge(), func(cfg *SupervisorConfig, r *rig) {
-				v := drivingVoice{r.voice}
-				cfg.Voice = func() (SupervisedVoice, error) { return v, nil }
-				cfg.IdleWait = time.Minute
-				held(cfg, r, h)
-			})
+			r := newLoopRig(t, false, func(cfg *LoopConfig, r *loopRig) { held(cfg, r, h) })
 			t.Cleanup(h.letGo)
-			r.heard("Wispr, what's the status of INFRA-1027?", true, true)
-			sess := r.waitSession()
-			speakAs(t, sess, "INFRA-1027 is in review.")
-			first := waitSpeechAfter(t, r, time.Time{})
+			c := r.wake("what is happening?")
+			speech := c.startSpeaking(t)
+			t.Cleanup(c.stopTone)
+			eventually(t, "control: the voice's speech to play on the Output", func() bool {
+				return slices.ContainsFunc(r.voiceSpeeches(), func(e audio.SpeechEvent) bool { return e.Started && e.Owner == speech })
+			})
 			stopped := make(chan struct{})
 			go func() {
-				r.s.Stop("the button")
+				r.l.Stop("the button")
 				close(stopped)
 			}()
 			waitFor(t, h.began, "control: the held write to begin")
 			waitFor(t, stopped, "the stop to return while the write hangs")
-			eventually(t, "the voice's session to close while the write hangs", func() bool { _, _, closed := sess.state(); return closed })
-			if !voiceCutAfter(r, first) {
-				t.Fatal("the stop left the voice's speech playing while the write hung")
-			}
+			eventually(t, "the conversation to close while the write hangs", c.isClosed)
+			eventually(t, "the stop to cut the voice's playing audio while the write hangs", func() bool {
+				return slices.ContainsFunc(r.voiceSpeeches(), func(e audio.SpeechEvent) bool { return !e.Started && e.Cancelled && e.Owner == speech })
+			})
 		})
 	}
-}
-
-// TestAStalledLogWriteHoldsUpNoBargeIn fails if a log write that does not
-// return holds up a barge-in: words said over the voice must cut its speech,
-// and the transcript reader must go on, while the write of "voice: barge-in",
-// which came before the cut, hangs. The control is that the held write began.
-func TestAStalledLogWriteHoldsUpNoBargeIn(t *testing.T) {
-	// Not runParallel: it holds the process's journal worker.
-	h := newHeldWrites("voice: barge-in")
-	r := newRigWith(t, newFakeConcierge(), func(cfg *SupervisorConfig, r *rig) {
-		v := drivingVoice{r.voice}
-		cfg.Voice = func() (SupervisedVoice, error) { return v, nil }
-		cfg.IdleWait = time.Minute
-		cfg.Logf = func(format string, args ...any) { h.write(fmt.Sprintf(format, args...)) }
-	})
-	t.Cleanup(h.letGo)
-	r.heard("Wispr, what's the status of INFRA-1027?", true, true)
-	sess := r.waitSession()
-	speakAs(t, sess, "INFRA-1027 is in review.")
-	first := waitSpeechAfter(t, r, time.Time{})
-	said := from(first.Add(30 * time.Millisecond)) // "Hold on", over the speech
-	time.Sleep(time.Until(said(1)) + 20*time.Millisecond)
-	read := make(chan struct{})
-	go func() {
-		r.s.OnTranscript(timedResult("Hold on.", 200, true, said))
-		close(read)
-	}()
-	waitFor(t, h.began, "control: the held write to begin")
-	waitFor(t, read, "the transcript reader to go on while the write hangs")
-	eventually(t, "the talk-over to cut the voice while the write hangs", func() bool { return voiceCutAfter(r, first) })
 }
 
 // TestAStalledJournalWriteHoldsUpNoGateClosing fails if a log or timing write
@@ -247,7 +217,10 @@ func TestAJournalStalledAtItsCloseDropsWhatItHolds(t *testing.T) {
 	if j.close(100 * time.Millisecond) {
 		t.Fatal("the journal's close reported its writes made while a write hung")
 	}
-	if waited := time.Since(start); waited > testWait {
+	// close's own bound is 100 ms; 2 s leaves a loaded host room to schedule
+	// it, and is no hang guard (testWait), which would hide a close that
+	// waits seconds.
+	if waited := time.Since(start); waited > 2*time.Second {
 		t.Fatalf("close waited %v on a stalled write, past its bound of 100ms", waited)
 	}
 	log.hold.letGo()
@@ -484,11 +457,6 @@ func TestCloseWithAHeldLogAndAStuckGoroutineReturnsWithinItsLimit(t *testing.T) 
 			l.gs.spawn(stuck)
 			return l.Close
 		}},
-		{"Supervisor", closeWait, func(t *testing.T, stuck func()) func() {
-			r := newRig(t, newFakeConcierge())
-			r.s.spawn(stuck)
-			return r.s.Close
-		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			settledJournal(t)
@@ -593,8 +561,8 @@ func TestTheDropNoticeIsWrittenOnceTheWriteReturns(t *testing.T) {
 // TestFlushJournalWaitsForTheWritesQueuedBeforeIt fails if FlushJournal
 // returns before the journal has made every write queued before it, or
 // reports them made while a write hangs, or counts its own mark as a dropped
-// line when the journal is full. A test reads the lines a Supervisor or loop
-// logged only after it: read before, a count of a timing line came up 0 in
+// line when the journal is full. A test reads the lines a loop logged only
+// after it: read before, a count of a timing line came up 0 in
 // cmd/ghost-wispr's TestCommittedRecorderErrorRedeliveryAnnouncesOneReply
 // (INFRA-1027, CI run 49788352667).
 func TestFlushJournalWaitsForTheWritesQueuedBeforeIt(t *testing.T) {

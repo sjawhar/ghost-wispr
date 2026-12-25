@@ -77,10 +77,9 @@ func (r *micStatesRig) requireDark(t *testing.T, state micState) {
 
 // TestLeavingRecordingEndsTheSessionForTheVoice fails if moving the unit from
 // recording to listening, or to closed, does not end the recording session
-// and tell the voice and the Concierge, wired as main wires them
-// (wireVoiceSessionHooks). The voice then drops the session's held answers and
-// turns its waiting light off (voice.Supervisor.SessionEnded), as after a pause
-// before the listener.
+// and tell the voice, wired as main wires it (wireVoiceSessionHooks). The
+// voice then drops the session's held results and turns its waiting light off
+// (voice.Loop.SessionEnded), as after a pause before the listener.
 func TestLeavingRecordingEndsTheSessionForTheVoice(t *testing.T) {
 	for _, state := range []micState{micListening, micClosed} {
 		t.Run(state.String(), func(t *testing.T) {
@@ -88,22 +87,17 @@ func TestLeavingRecordingEndsTheSessionForTheVoice(t *testing.T) {
 			var link voiceLink
 			v := &forgetting{}
 			link.set(v)
-			var hooks conciergeHooks
-			c := &recordedSessions{}
-			hooks.set(c)
-			wireVoiceSessionHooks(r.sessions, &hooks, &link)
+			wireVoiceSessionHooks(r.sessions, &link)
 			id, err := r.sessions.ManualStartSession(t.Context(), "")
 			if err != nil {
 				t.Fatal(err)
 			}
 
 			r.moveTo(t, state)
-			waitForStates(t, "the voice and the Concierge told that session "+id+" ended", func() bool {
+			waitForStates(t, "the voice told that session "+id+" ended", func() bool {
 				v.mu.Lock()
 				defer v.mu.Unlock()
-				c.mu.Lock()
-				defer c.mu.Unlock()
-				return slices.Equal(v.ended, []string{id}) && slices.Equal(c.ended, []string{id})
+				return slices.Equal(v.ended, []string{id})
 			})
 			if active, _ := r.sessions.ActiveSession(); active != "" {
 				t.Fatalf("session %s still active in %v", active, state)

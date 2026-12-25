@@ -60,6 +60,12 @@ One case removes the backup instead. If a deletion's erase after its commit fail
 
 This is the most important safety net. If migrations corrupt data, you can restore. A restored database has no row for the sessions recorded since the backup, but their audio stays in the audio directory: the app erases the audio of a session with no row only when a delete recorded it (`deleted_session_files`), and `GET /api/status` lists, in `kept_raw_by_hand`, the raw captures it neither saves nor erases.
 
+### 1a. Adding a Column
+
+Each start runs the whole migration in `init()`. A new sessions column goes in `sessionColumns` (`internal/storage/sqlite.go`), which both a new database's `CREATE TABLE` and `addColumns` read. A new column of any other table goes in both its `CREATE TABLE` and its `addColumns` call. `addColumns` reads the table's columns once and adds only those it lacks: an ALTER that adds a column makes SQLite read the whole schema again, and one that fails on a column the table has still costs its parse. `TestAnOpenRunsNoAlterOfAColumnTheTableHas` fails while a new or migrated database still needs one, and `TestAnOldDatabaseGetsTheColumnsANewOneHas`, which opens a database made from the oldest builds' tables (`internal/storage/testdata/oldest-schema.sql`), fails while a column of a `CREATE TABLE` is missing from its `addColumns` call.
+
+ALTER cannot put a column in a primary key. To change a table's key, read its rows, drop the table, create it with the new key and write the rows back, in one transaction, as `migrateEraseDirectories` does for `erase_directories`. `TestAnOldDatabaseGetsTheColumnsANewOneHas` compares each column's place in the key too.
+
 ### 2. Default Values for Restored Data
 
 When importing historical sessions into a schema with new columns, the columns default to their `DEFAULT` values. This can cause confusing UI states:
