@@ -489,9 +489,10 @@ type liveRig struct {
 	wrap func(*observed) voice.Conversation
 	// token is GPT-Live's access token source.
 	token func(context.Context) (string, error)
-	// bubble, set by a change, has the rig run in a testing/synctest bubble:
-	// GPT-Live's server is in memory (gptlivetest.NewMemServer) and the loop
-	// writes its journal on its caller (voice.NewBubbleLoopOn).
+	// bubble, set by a change in a test that runs in a testing/synctest
+	// bubble, makes the rig fit for one: GPT-Live's server is in memory
+	// (gptlivetest.NewMemServer) and the loop writes its journal on its
+	// caller (voice.NewBubbleLoopOn).
 	bubble bool
 
 	mu sync.Mutex
@@ -1135,13 +1136,14 @@ func TestNoSessionClosesWhileWorkIsPending(t *testing.T) {
 // --- c-tap ---
 
 // TestExchangeClosesOnEveryConsentEvent fails if a gate closing, a Jabra
-// press or shutdown leaves the voice's session open for more than 500 ms, its
-// speech playing, its running call's context alive, or a call answered after
-// it, or writes no stop line, or if any of the voice's audio begins on the
-// speaker after it: on GPT-Live here (liveClosesOnConsent), and on the
-// Deepgram voice in deepgramClosesOnConsent. Each voice's control lets one
-// delta of its audio play once the session's Close returned: the check must
-// name it.
+// press or shutdown leaves the voice's session open, its speech playing, its
+// running call's context alive, or a call answered after it, or writes no
+// stop line, or if any of the voice's audio begins on the speaker after it:
+// on GPT-Live here (liveClosesOnConsent), where the session must close within
+// 500 ms on a testing/synctest bubble's clock, and on the Deepgram voice in
+// deepgramClosesOnConsent, which compares no time. Each voice's control lets
+// one delta of its audio play once the session's Close returned: the check
+// must name it.
 func TestExchangeClosesOnEveryConsentEvent(t *testing.T) {
 	voice.RunParallel(t)
 	for _, ev := range deepgramConsentEvents {

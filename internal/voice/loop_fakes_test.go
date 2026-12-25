@@ -151,7 +151,7 @@ type fakeTalkVoice struct {
 // openEnd is how a gated Open ended.
 type openEnd struct {
 	err error
-	at  time.Time // real time
+	at  time.Time // time.Now: the bubble's clock in a bubble, the wall clock outside one
 }
 
 func newFakeTalkVoice(keeps bool) *fakeTalkVoice {
@@ -226,7 +226,7 @@ type fakeTalk struct {
 	pending      int
 	saved        []SeedTurn
 	closed       bool
-	closedAt     time.Time // real time
+	closedAt     time.Time // time.Now: the bubble's clock in a bubble, the wall clock outside one
 	frames       []audio.Frame
 	audioEnded   bool
 	played       []string

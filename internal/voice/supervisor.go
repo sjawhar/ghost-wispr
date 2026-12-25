@@ -196,8 +196,8 @@ type loopTiming struct {
 type Loop struct {
 	cfg     LoopConfig
 	after   func(time.Duration, func()) loopTimer
-	logf    func(string, ...any) // queues on journal
-	journal *journal             // writes logf's lines and the timing lines
+	logf    func(string, ...any) // queues on journal; with loopOptions.syncJournal, writes on the caller
+	journal *journal             // writes logf's lines and the timing lines; nil with loopOptions.syncJournal
 	ctx     context.Context
 	cancel  context.CancelFunc
 	effects *loopQueue // record rows and /ws events, in order
@@ -650,6 +650,8 @@ func (l *Loop) Close() {
 	deadline := time.Now().Add(loopCloseWait)
 	if !l.gs.wait(loopCloseWait) {
 		// Posted, not written: Close calls no log, and waits for nothing more.
+		// (A loop with loopOptions.syncJournal, a test's, has no journal: the
+		// line is logged on Close's caller.)
 		l.journal.post("voice: a goroutine of the loop did not return within %v of shutdown", loopCloseWait)
 	}
 	l.journal.close(time.Until(deadline))
@@ -1896,6 +1898,25 @@ func (ex *loopExchange) calling() bool {
 	return false
 }
 
+// onceAwaited is sync.OnceFunc(f) whose later callers wait on a channel, not
+// on a mutex, until the first call of f has returned: a test runs the loop in
+// a testing/synctest bubble, whose clock stands still while a goroutine waits
+// on a mutex, and f can wait on that clock (a closing talk's finish waits up
+// to loopSaveWait). Unlike sync.OnceFunc, a panic in f reaches only the first
+// caller.
+func onceAwaited(f func()) func() {
+	var began atomic.Bool
+	done := make(chan struct{})
+	return func() {
+		if !began.CompareAndSwap(false, true) {
+			<-done
+			return
+		}
+		defer close(done)
+		f()
+	}
+}
+
 // weakly is a timer's function that runs f on p and holds p only weakly:
 // once nothing else holds p, it does not run. A stopped timer stays in the
 // runtime's timer heap, its function with it, until its own time comes or
@@ -2149,7 +2170,7 @@ func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
 	keep := how.keep
 	refuseCtx, refuseCancel := context.WithCancel(l.ctx)
 	tk.refuseCancel = refuseCancel
-	finish := sync.OnceFunc(func() {
+	finish := onceAwaited(func() {
 		refuseCancel()
 		l.mu.Lock()
 		keep = keep && !tk.noRows && !tk.ended && !tk.discard

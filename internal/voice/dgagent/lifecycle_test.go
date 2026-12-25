@@ -295,12 +295,7 @@ func TestOpenWaitsAsLongAsItsBoundLasts(t *testing.T) {
 	out := newSpeaker(t).out
 	synctest.Test(t, func(t *testing.T) {
 		const late = time.Hour
-		client, server := net.Pipe()
-		agent, err := New(&Config{APIKey: "k", URL: "ws://deepgram.test/v1/agent/converse", OpenBound: dgagenttest.NoOpenBound,
-			netDial: func(context.Context, string, string) (net.Conn, error) { return client, nil }})
-		if err != nil {
-			t.Fatal(err)
-		}
+		agent, server := pipeAgent(t)
 		served := make(chan error, 1)
 		go func() { served <- serveLateHandshake(server, late) }()
 		conv, err := agent.Open(context.Background(), &voice.Start{SessionID: "sess-1", Out: out})
@@ -325,23 +320,30 @@ func TestOpenWaitsAsLongAsItsBoundLasts(t *testing.T) {
 // voice at once). In a synctest bubble only a wait on a timer moves the
 // clock, so the socket must close at the instant Close began, however late
 // the host runs the session; package voice's c-tap row over Deepgram
-// (deepgramClosesOnConsent) expects the close and compares no time.
+// (deepgramClosesOnConsent) expects the close and compares no time. It times
+// the socket's reset, the connection's end, not the close frame before it.
 func TestCloseResetsTheSocketBeforeAnyWait(t *testing.T) {
 	out := newSpeaker(t).out
 	synctest.Test(t, func(t *testing.T) {
-		client, server := net.Pipe()
-		agent, err := New(&Config{APIKey: "k", URL: "ws://deepgram.test/v1/agent/converse", OpenBound: dgagenttest.NoOpenBound,
-			netDial: func(context.Context, string, string) (net.Conn, error) { return client, nil }})
-		if err != nil {
-			t.Fatal(err)
-		}
+		agent, server := pipeAgent(t)
 		type served struct {
 			at  time.Time
 			err error
 		}
 		end := make(chan served, 1)
 		go func() {
-			err := serveLateHandshake(server, 0)
+			defer func() { _ = server.Close() }()
+			ws, err := handshake(server, 0)
+			if err != nil {
+				end <- served{err: err}
+				return
+			}
+			for {
+				if _, _, err := ws.ReadMessage(); err != nil {
+					break // the close frame, or the reset
+				}
+			}
+			_, err = io.Copy(io.Discard, server) // until the reset
 			end <- served{time.Now(), err}
 		}()
 		conv, err := agent.Open(context.Background(), &voice.Start{SessionID: "sess-1", Out: out})
@@ -366,37 +368,59 @@ func TestCloseResetsTheSocketBeforeAnyWait(t *testing.T) {
 	})
 }
 
-// serveLateHandshake is Deepgram's side of one session over conn: it
-// answers the upgrade late after the request, sends Welcome, reads the
-// Settings, sends SettingsApplied late after them, and reads until the
-// session goes.
+// pipeAgent is an agent whose one dial returns the client end of an
+// in-memory pipe, under a bound that never ends, and the pipe's server end.
+func pipeAgent(t *testing.T) (*Agent, net.Conn) {
+	t.Helper()
+	client, server := net.Pipe()
+	agent, err := New(&Config{APIKey: "k", URL: "ws://deepgram.test/v1/agent/converse", OpenBound: dgagenttest.NoOpenBound,
+		netDial: func(context.Context, string, string) (net.Conn, error) { return client, nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return agent, server
+}
+
+// serveLateHandshake is Deepgram's side of one session over conn: it opens
+// the session late (handshake), and reads until the session goes.
 func serveLateHandshake(conn net.Conn, late time.Duration) error {
 	defer func() { _ = conn.Close() }()
-	br := bufio.NewReader(conn)
-	req, err := http.ReadRequest(br)
+	ws, err := handshake(conn, late)
 	if err != nil {
-		return fmt.Errorf("read the upgrade: %w", err)
-	}
-	time.Sleep(late)
-	ws, err := (&websocket.Upgrader{}).Upgrade(&hijacked{conn: conn, br: br, header: http.Header{}}, req, nil)
-	if err != nil {
-		return fmt.Errorf("upgrade: %w", err)
-	}
-	if err := ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"Welcome","request_id":"x"}`)); err != nil {
-		return fmt.Errorf("send Welcome: %w", err)
-	}
-	if _, _, err := ws.ReadMessage(); err != nil {
-		return fmt.Errorf("read the Settings: %w", err)
-	}
-	time.Sleep(late)
-	if err := ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"SettingsApplied"}`)); err != nil {
-		return fmt.Errorf("send SettingsApplied: %w", err)
+		return err
 	}
 	for {
 		if _, _, err := ws.ReadMessage(); err != nil {
 			return nil
 		}
 	}
+}
+
+// handshake is Deepgram's side of a session's opening over conn: it answers
+// the upgrade late after the request, sends Welcome, reads the Settings, and
+// sends SettingsApplied late after them.
+func handshake(conn net.Conn, late time.Duration) (*websocket.Conn, error) {
+	br := bufio.NewReader(conn)
+	req, err := http.ReadRequest(br)
+	if err != nil {
+		return nil, fmt.Errorf("read the upgrade: %w", err)
+	}
+	time.Sleep(late)
+	ws, err := (&websocket.Upgrader{}).Upgrade(&hijacked{conn: conn, br: br, header: http.Header{}}, req, nil)
+	if err != nil {
+		return nil, fmt.Errorf("upgrade: %w", err)
+	}
+	if err := ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"Welcome","request_id":"x"}`)); err != nil {
+		return nil, fmt.Errorf("send Welcome: %w", err)
+	}
+	if _, _, err := ws.ReadMessage(); err != nil {
+		return nil, fmt.Errorf("read the Settings: %w", err)
+	}
+	time.Sleep(late)
+	if err := ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"SettingsApplied"}`)); err != nil {
+		return nil, fmt.Errorf("send SettingsApplied: %w", err)
+	}
+	return ws, nil
 }
 
 // hijacked is the http.ResponseWriter of a request read off conn, which the

@@ -628,13 +628,13 @@ func TestAChainedLateCallKeepsItsExchange(t *testing.T) {
 
 // deepgramClosesOnConsent is c-tap's Deepgram row of
 // TestExchangeClosesOnEveryConsentEvent, the rig's conversations wrapped by
-// wrap when it is set: it fails the test where the consent event do leaves
-// the session's socket open, while the loop's clock stands still, its speech
-// playing, its running call alive, a call answered or no stop line, and says
-// which of the agent's audio began on the speaker after do, or "" when none
-// did. It compares no elapsed time: the loop's own 500 ms are checked in
-// package voice's bubbles (TestExchangeClosesOnEveryConsentEvent there), and
-// that Close lets no time pass before the socket closes in
+// wrap when it is set. With the loop's clock standing still, it fails the
+// test where the consent event do leaves the session's socket open, its
+// speech playing, its running call alive, a call answered or no stop line,
+// and it says which of the agent's audio began on the speaker after do, or ""
+// when none did. It compares no elapsed time: the loop's own 500 ms are
+// checked in package voice's bubbles (TestExchangeClosesOnEveryConsentEvent
+// there), and that Close lets no time pass before the socket closes in
 // dgagent.TestCloseResetsTheSocketBeforeAnyWait. The speaker takes no frame
 // after the first of the agent's speech until the session's Close has
 // returned (heldSpeaker), as in liveClosesOnConsent.

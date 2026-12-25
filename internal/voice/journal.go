@@ -49,8 +49,9 @@ var theJournal journalQueue
 
 // journal is a loop's part of the process's journal: its
 // log lines (Logf) and its timing lines (Timing). A caller only queues the
-// write, and never waits for it. A nil journal, a loop's with
-// loopOptions.syncJournal, makes each write on its caller.
+// write, and never waits for it. A loop with loopOptions.syncJournal has a
+// nil journal: write, post and close then act on their caller, and the loop
+// logs through its own logf, not through printf, which needs a journal.
 type journal struct {
 	q    *journalQueue
 	logf func(string, ...any) // the owner's log
