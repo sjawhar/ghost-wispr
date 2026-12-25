@@ -949,6 +949,35 @@ func (c *stallConn) Close() error {
 	return c.Conn.Close()
 }
 
+// TestAStalledWriteWaitsForItsDeadline fails if a stalled write of the fixture
+// below does not hold durably on the bubble's clock: it must return nothing
+// before its deadline, and os.ErrDeadlineExceeded at it. A bound measured over
+// a stall that spins or returns at once means nothing, so this keeps the
+// instrument of TestCloseIsQuickOnAStalledTLSConnection honest by name.
+func TestAStalledWriteWaitsForItsDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clientEnd, serverEnd := memConnPair()
+		defer func() { _ = serverEnd.Close() }()
+		raw := &stallConn{Conn: clientEnd, closed: make(chan struct{})}
+		defer func() { _ = raw.Close() }()
+		raw.stall()
+		_ = raw.SetWriteDeadline(time.Now().Add(writeTimeout))
+		done := make(chan error, 1)
+		go func() { _, err := raw.Write([]byte("x")); done <- err }()
+		time.Sleep(writeTimeout - time.Millisecond)
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("the stalled write returned %v before its deadline", err)
+		default:
+		}
+		time.Sleep(time.Millisecond)
+		if err := <-done; !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("the stalled write ended with %v at its deadline, want os.ErrDeadlineExceeded", err)
+		}
+	})
+}
+
 // TestCloseIsQuickOnAStalledTLSConnection fails if Close, on a wss
 // connection whose network takes no more data, waits for TLS's close_notify
 // rather than closing the transport under it (session.abort unwraps the
