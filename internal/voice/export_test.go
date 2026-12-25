@@ -25,6 +25,16 @@ func NewLoopOn(c *LoopConfig, clock *fakeclock.Clock) *Loop {
 	return newLoop(&cfg, loopOptions{after: clock.AfterFunc})
 }
 
+// NewBubbleLoopOn is NewLoopOn for a loop run in a testing/synctest bubble:
+// it writes its log and timing lines on their caller
+// (loopOptions.syncJournal), as the process's journal worker cannot run in a
+// bubble.
+func NewBubbleLoopOn(c *LoopConfig, clock *fakeclock.Clock) *Loop {
+	cfg := *c
+	cfg.Clock = clock
+	return newLoop(&cfg, loopOptions{after: clock.AfterFunc, syncJournal: true})
+}
+
 // FlushTalks waits until each open talk of l has run what it had queued for
 // its conversation (its mutes and unmutes among them), and reports false if
 // that took longer than d. A check that reads what reached the voice after

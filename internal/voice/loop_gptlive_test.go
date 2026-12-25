@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
@@ -488,6 +489,10 @@ type liveRig struct {
 	wrap func(*observed) voice.Conversation
 	// token is GPT-Live's access token source.
 	token func(context.Context) (string, error)
+	// bubble, set by a change, has the rig run in a testing/synctest bubble:
+	// GPT-Live's server is in memory (gptlivetest.NewMemServer) and the loop
+	// writes its journal on its caller (voice.NewBubbleLoopOn).
+	bubble bool
 
 	mu sync.Mutex
 	// openFailed has the error of each Open of the loop that began while it
@@ -508,7 +513,7 @@ type liveRig struct {
 func newLiveRig(t *testing.T, change func(*liveRig)) *liveRig {
 	t.Helper()
 	r := &liveRig{
-		t: t, clock: fakeclock.New(t, time.Now()), server: gptlivetest.NewServer(t), tap: voice.NewTap(),
+		t: t, clock: fakeclock.New(t, time.Now()), tap: voice.NewTap(),
 		tools:  &liveTools{ctxs: map[string]context.Context{}, ran: make(chan tools.Call, 8)},
 		opened: make(chan *observed, 4), session: "sess-1", seq: 1, starts: map[uint64]string{1: "sess-1"},
 	}
@@ -516,7 +521,12 @@ func newLiveRig(t *testing.T, change func(*liveRig)) *liveRig {
 	if change != nil {
 		change(r)
 	}
-	v, err := gptlive.New(&gptlive.Config{URL: r.server.URL(), BackendModel: "gpt-backend-example", OpenBound: gptlivetest.NoOpenBound, Token: r.token})
+	newServer, newLoop := gptlivetest.NewServer, voice.NewLoopOn
+	if r.bubble {
+		newServer, newLoop = gptlivetest.NewMemServer, voice.NewBubbleLoopOn
+	}
+	r.server = newServer(t)
+	v, err := gptlive.New(&gptlive.Config{URL: r.server.URL(), Dial: r.server.Dial(), BackendModel: "gpt-backend-example", OpenBound: gptlivetest.NoOpenBound, Token: r.token})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -537,7 +547,7 @@ func newLiveRig(t *testing.T, change func(*liveRig)) *liveRig {
 	if r.actTools != nil {
 		configuredTools = r.actTools
 	}
-	r.l = voice.NewLoopOn(&voice.LoopConfig{
+	r.l = newLoop(&voice.LoopConfig{
 		Voice:    func() (voice.Voice, error) { return liveVoice{Voice: v, r: r}, nil },
 		Tools:    configuredTools,
 		Recorder: r.rec,
@@ -706,7 +716,7 @@ func (r *liveRig) cancelledSpeech() bool {
 }
 
 func (r *liveRig) timing() []string {
-	if !voice.FlushJournal(liveWait) {
+	if !r.bubble && !voice.FlushJournal(liveWait) {
 		r.t.Fatal("the journal did not write the loop's lines within liveWait")
 	}
 	r.mu.Lock()
@@ -1178,60 +1188,66 @@ func TestExchangeClosesOnEveryConsentEvent(t *testing.T) {
 // wrap when it is set: it fails the test where the consent event do leaves
 // the session open past 500 ms, its speech playing, its running call alive,
 // a call answered or no stop line, and says which of GPT-Live's audio began
-// on the speaker after do, or "" when none did. The speaker takes no frame
+// on the speaker after do, or "" when none did. It runs in a testing/synctest
+// bubble (liveRig.bubble), so the 500 ms count every wait on a timer and no
+// time the host ran the loop or the session late. The speaker takes no frame
 // after the first of GPT-Live's speech until the session's Close has returned
 // (heldSpeaker), so that the speech can end only by the cut: on a speaker
 // that plays on, a stream later than the Output's speech-end hold ends the
 // speech uncancelled, and a consent event after that finds nothing to cut.
 func liveClosesOnConsent(t *testing.T, do func(*liveRig), wrap func(*liveRig) func(*observed) voice.Conversation) string {
 	t.Helper()
-	speaker := &heldSpeaker{release: make(chan struct{})}
-	r := newLiveRig(t, func(r *liveRig) {
-		r.tools.hold = true
-		r.device = speaker
-		if wrap != nil {
-			r.wrap = wrap(r)
+	var said string
+	synctest.Test(t, func(t *testing.T) {
+		speaker := &heldSpeaker{release: make(chan struct{})}
+		r := newLiveRig(t, func(r *liveRig) {
+			r.bubble = true
+			r.tools.hold = true
+			r.device = speaker
+			if wrap != nil {
+				r.wrap = wrap(r)
+			}
+		})
+		t.Cleanup(speaker.let)
+		arm := speaker.armAfterWake(t, r.out)
+		c := r.wake("what is happening?")
+		c.DelegationCreated("d1", "r1")
+		c.FunctionCall("d1", "c1", "dispatch_read", json.RawMessage(`{"ref":"dispatch://INFRA-1027"}`))
+		r.tools.waitRun(t)
+		arm()
+		c.speak(t, "Here is a long answer.", 3*time.Second)
+		waitUntil(t, "GPT-Live speaking on the speaker", func() bool { return r.voiceStarts() > 0 })
+		at := time.Now()
+		do(r)
+		c.waitFor(t, "the session to close", gptlivetest.SessionClose, 1)
+		if d := c.firstAt(gptlivetest.SessionClose).Sub(at); d > 500*time.Millisecond {
+			t.Errorf("session.close came %v after the consent event, more than 500 ms", d)
+		}
+		select {
+		case <-c.obs.closeDone:
+		case <-time.After(liveWait):
+			t.Fatal("the loop's Close of the session did not return")
+		}
+		speaker.let()
+		waitUntil(t, "the speaker to cut GPT-Live's speech", r.cancelledSpeech)
+		waitUntil(t, "the running call's context to end", func() bool { return r.tools.ctxOf("c1").Err() != nil })
+		select {
+		case <-c.Done():
+		case <-time.After(liveWait):
+			t.Fatal("the session's socket stayed open after its close")
+		}
+		if got := c.got(gptlivetest.ResponseItemCreate); len(got) > 0 {
+			t.Errorf("a call was answered after the consent event: %s", got[0].Raw)
+		}
+		if !slices.Contains(r.timing(), "stop") {
+			t.Errorf("timing lines %v, want a stop line", r.timing())
+		}
+		playMarker(t, r.out)
+		if n := r.voiceStarts(); n > 1 {
+			said = fmt.Sprintf("%d speeches of GPT-Live's audio began on the speaker after the consent event", n-1)
 		}
 	})
-	t.Cleanup(speaker.let)
-	arm := speaker.armAfterWake(t, r.out)
-	c := r.wake("what is happening?")
-	c.DelegationCreated("d1", "r1")
-	c.FunctionCall("d1", "c1", "dispatch_read", json.RawMessage(`{"ref":"dispatch://INFRA-1027"}`))
-	r.tools.waitRun(t)
-	arm()
-	c.speak(t, "Here is a long answer.", 3*time.Second)
-	waitUntil(t, "GPT-Live speaking on the speaker", func() bool { return r.voiceStarts() > 0 })
-	at := time.Now()
-	do(r)
-	c.waitFor(t, "the session to close", gptlivetest.SessionClose, 1)
-	if d := c.firstAt(gptlivetest.SessionClose).Sub(at); d > 500*time.Millisecond {
-		t.Errorf("session.close came %v after the consent event, more than 500 ms", d)
-	}
-	select {
-	case <-c.obs.closeDone:
-	case <-time.After(liveWait):
-		t.Fatal("the loop's Close of the session did not return")
-	}
-	speaker.let()
-	waitUntil(t, "the speaker to cut GPT-Live's speech", r.cancelledSpeech)
-	waitUntil(t, "the running call's context to end", func() bool { return r.tools.ctxOf("c1").Err() != nil })
-	select {
-	case <-c.Done():
-	case <-time.After(liveWait):
-		t.Fatal("the session's socket stayed open after its close")
-	}
-	if got := c.got(gptlivetest.ResponseItemCreate); len(got) > 0 {
-		t.Errorf("a call was answered after the consent event: %s", got[0].Raw)
-	}
-	if !slices.Contains(r.timing(), "stop") {
-		t.Errorf("timing lines %v, want a stop line", r.timing())
-	}
-	playMarker(t, r.out)
-	if n := r.voiceStarts(); n > 1 {
-		return fmt.Sprintf("%d speeches of GPT-Live's audio began on the speaker after the consent event", n-1)
-	}
-	return ""
+	return said
 }
 
 // heldSpeaker plays at a 48 kHz device's pace until it is armed. From then
