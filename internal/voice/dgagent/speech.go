@@ -297,6 +297,24 @@ func (s *session) stopSpeeches(stopped []*speech, plain bool) {
 	}
 }
 
+// cutSession cuts what the Output still holds of the session's own
+// speeches: the end takes them from the session, not from the speeches
+// another end dropped, whose slice it cannot reach. A speech a plain hold
+// dropped (heldOnly) is left to that hold's own cut, which alone may hold
+// what it takes back (heldCut); one with no Playback has nothing at the
+// Output, and the session's cancel ends its writes.
+func (s *session) cutSession() {
+	s.mu.Lock()
+	stopped := make([]*speech, 0, len(s.speeches))
+	for _, sp := range s.speeches {
+		if sp.pb != nil && !sp.heldOnly {
+			stopped = append(stopped, sp)
+		}
+	}
+	s.mu.Unlock()
+	s.stopSpeeches(stopped, false)
+}
+
 // HoldAudio drops the agent's audio before the Output while hold is true:
 // the speech that plays is cut, and a reply's audio still to come stays
 // dropped after the hold. The first call lets the speech that waited for it
