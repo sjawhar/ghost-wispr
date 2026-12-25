@@ -289,7 +289,7 @@ type session struct {
 	startErr  chan error
 	startOnce sync.Once
 	closedAck chan struct{}
-	// clock runs Close's budget: the wall clock (wallClock), or a test's.
+	// clock runs Close's budget: the wall clock (voice.WallClock), or a test's.
 	clock voice.LoopTime
 
 	mu            sync.Mutex
@@ -675,7 +675,7 @@ func newSession(parent context.Context, start *voice.Start, conn *websocket.Conn
 		startErr:    make(chan error, 1),
 		closedAck:   make(chan struct{}),
 		tornDown:    make(chan struct{}),
-		clock:       wallClock{},
+		clock:       voice.WallClock{},
 		ready:       make(chan struct{}),
 		recent:      make([]recentDelta, 0, 2),
 		reset:       -1,
@@ -2148,15 +2148,6 @@ func (s *session) trySendCloseFor(timeout time.Duration) error {
 	// Close on its own clock gives the socket that clock.
 	_ = s.conn.SetWriteDeadline(deadline)
 	return s.conn.WriteJSON(simpleEvent{Type: evSessionClose})
-}
-
-// wallClock is a session's clock outside a test: the time package's.
-type wallClock struct{}
-
-func (wallClock) Now() time.Time { return time.Now() }
-
-func (wallClock) AfterFunc(d time.Duration, f func()) interface{ Stop() bool } {
-	return time.AfterFunc(d, f)
 }
 
 func (s *session) emit(event *voice.TalkEvent) {

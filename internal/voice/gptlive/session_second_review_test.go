@@ -80,23 +80,35 @@ func (c *secondReviewConn) Write(p []byte) (int, error) {
 
 func openSecondReviewSocket(t *testing.T) (*session, *gptlivetest.Conn, *secondReviewConn) {
 	t.Helper()
+	return openSecondReviewSocketOn(t, gptlivetest.NewServer(t))
+}
+
+// openSecondReviewSocketOn opens a session on server, a NewServer's or, in a
+// testing/synctest bubble, a NewMemServer's, its socket a secondReviewConn,
+// with a call of dispatch_read under way.
+func openSecondReviewSocketOn(t *testing.T, server *gptlivetest.Server) (*session, *gptlivetest.Conn, *secondReviewConn) {
+	t.Helper()
 	out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
 		return &startupStream{frames: make(chan struct{}, 32)}, SampleRate, nil
 	}})
 	t.Cleanup(func() { _ = out.Close() })
-	server := gptlivetest.NewServer(t)
-	v, err := New(&Config{URL: server.URL(), BackendModel: "backend", Token: func(context.Context) (string, error) { return "access-token", nil }})
-	if err != nil {
-		t.Fatal(err)
+	dial := server.Dial()
+	if dial == nil {
+		dial = (&net.Dialer{}).DialContext
 	}
 	var socket *secondReviewConn
-	v.dialer.NetDialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-		conn, err := (&net.Dialer{}).DialContext(ctx, network, address)
-		if err != nil {
-			return nil, err
-		}
-		socket = &secondReviewConn{Conn: conn, closed: make(chan struct{})}
-		return socket, nil
+	v, err := New(&Config{URL: server.URL(), BackendModel: "backend",
+		Token: func(context.Context) (string, error) { return "access-token", nil },
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			conn, err := dial(ctx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			socket = &secondReviewConn{Conn: conn, closed: make(chan struct{})}
+			return socket, nil
+		}})
+	if err != nil {
+		t.Fatal(err)
 	}
 	opened := make(chan voice.Conversation, 1)
 	go func() {

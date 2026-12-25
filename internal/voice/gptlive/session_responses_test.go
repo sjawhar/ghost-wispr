@@ -608,14 +608,18 @@ type fixture struct {
 	stream *testStream
 }
 
-func newFixture(t *testing.T) *fixture {
+func newFixture(t *testing.T) *fixture { return newFixtureOn(t, gptlivetest.NewServer) }
+
+// newFixtureOn is newFixture on the server newServer makes: NewServer, or
+// NewMemServer in a testing/synctest bubble.
+func newFixtureOn(t *testing.T, newServer func(testing.TB) *gptlivetest.Server) *fixture {
 	t.Helper()
 	stream := &testStream{frames: make(chan []int16, 32)}
 	output := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
 		return stream, 24000, nil
 	}})
 	t.Cleanup(func() { _ = output.Close() })
-	return &fixture{server: gptlivetest.NewServer(t), output: output, stream: stream}
+	return &fixture{server: newServer(t), output: output, stream: stream}
 }
 
 func open(t *testing.T, functions ...tools.Function) (voice.Conversation, *gptlivetest.Conn, gptlivetest.ClientEvent, *fixture) {
@@ -637,10 +641,10 @@ func openWithStartContext(t *testing.T, fixture *fixture, ctx context.Context, s
 }
 
 // openWithConfig opens start on a voice of cfg, which it points at the
-// fixture's server with the server's token.
+// fixture's server, through the server's Dial hook, with the server's token.
 func openWithConfig(t *testing.T, fixture *fixture, ctx context.Context, cfg *gptlive.Config, start *voice.Start) (voice.Conversation, *gptlivetest.Conn, gptlivetest.ClientEvent) {
 	t.Helper()
-	cfg.URL = fixture.server.URL()
+	cfg.URL, cfg.Dial = fixture.server.URL(), fixture.server.Dial()
 	cfg.Token = func(context.Context) (string, error) { return "access-token", nil }
 	v, err := gptlive.New(cfg)
 	if err != nil {
