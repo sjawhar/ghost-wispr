@@ -392,7 +392,7 @@ func TestALaterFinishReturnsWhenTheFirstPanics(t *testing.T) {
 		if p != nil {
 			t.Errorf("a later finish panicked with %v, want it to return", p)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testWait):
 		t.Fatal("a later finish still waits after the first panicked")
 	}
 }
