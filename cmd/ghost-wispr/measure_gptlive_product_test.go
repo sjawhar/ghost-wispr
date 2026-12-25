@@ -30,8 +30,10 @@ func productConfig() config.Config {
 // productRun runs the instrument once over GPT-Live's test server, with -product as product says,
 // on 1-list.wav, 2-back.wav and 3-list.wav, each answered with plainAnswer(4), and returns the
 // session's session.start, the client events after it but its audio, in order, and the report.
-// With call, the server, once the session starts, has GPT-Live call transcript in a delegation.
-// Call it in a testing/synctest bubble (liveRun), which product was made in.
+// With call, the server, once the session starts and before its stream does, has GPT-Live call
+// transcript in a delegation: the stream's first delta and the call, sent at one instant, would
+// reach the run in either order. Call it in a testing/synctest bubble (liveRun), which product
+// was made in.
 func productRun(t *testing.T, product *timelineProduct, call bool) (start gptlivetest.ClientEvent, events []gptlivetest.ClientEvent, report string) {
 	t.Helper()
 	dir := writeQuestions(t, []string{"1-list.wav", "2-back.wav", "3-list.wav"}, 400)
@@ -47,12 +49,12 @@ func productRun(t *testing.T, product *timelineProduct, call bool) (start gptliv
 	}()
 	conn := server.Connection(t)
 	start = conn.Start(t)
-	streamLive(t, conn, liveSpeed)
 	if call {
 		conn.DelegationCreated("delegation-1", "response-1")
 		conn.ResponseCreated("delegation-1", "response-1")
 		conn.FunctionCall("delegation-1", "call-1", "transcript", json.RawMessage(`{}`))
 	}
+	streamLive(t, conn, liveSpeed)
 	var mu sync.Mutex
 	heard, closed := make(chan int, 8), make(chan struct{})
 	go speakAnswersSeeing(t, conn, func(int) *liveAnswer { return plainAnswer(4) }, heard, closed, func(e gptlivetest.ClientEvent) {
