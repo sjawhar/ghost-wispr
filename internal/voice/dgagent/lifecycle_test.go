@@ -368,6 +368,35 @@ func TestCloseResetsTheSocketBeforeAnyWait(t *testing.T) {
 	})
 }
 
+// TestALaterFinishReturnsWhenTheFirstPanics fails if a later call of a
+// session's finish waits forever, or panics, once the first call has
+// panicked: the first call closes the session's finished channel in a
+// defer, as sync.Once.Do let a later caller return.
+func TestALaterFinishReturnsWhenTheFirstPanics(t *testing.T) {
+	s := &session{finished: make(chan struct{}), cancel: func() { panic("first") }}
+	got := func() (p any) {
+		defer func() { p = recover() }()
+		s.finish(nil)
+		return nil
+	}()
+	if got != "first" {
+		t.Fatalf("the first finish's panic = %v, want first (from the session's cancel)", got)
+	}
+	later := make(chan any, 1)
+	go func() {
+		defer func() { later <- recover() }()
+		s.finish(errors.New("the connection was lost"))
+	}()
+	select {
+	case p := <-later:
+		if p != nil {
+			t.Errorf("a later finish panicked with %v, want it to return", p)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a later finish still waits after the first panicked")
+	}
+}
+
 // pipeAgent is an agent whose one dial returns the client end of an
 // in-memory pipe, under a bound that never ends, and the pipe's server end.
 func pipeAgent(t *testing.T) (*Agent, net.Conn) {
