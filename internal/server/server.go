@@ -167,12 +167,16 @@ func envoyOffNotice(cfg *config.Config) string {
 // it: its Envoy session, that session's title, when it joined, and, once it
 // has left, when and why. A page lists an agent for the one recorder session
 // it listens to, so a reader of a past meeting sees who listened to it.
+//
+// Every key is written, open join or not: left_at is null and leave_reason
+// empty while the agent still listens, so a reader tells an open join from
+// one whose fields a change left out.
 type JoinedAgent struct {
 	Agent       string     `json:"agent"`
 	Title       string     `json:"title"`
 	JoinedAt    time.Time  `json:"joined_at"`
-	LeftAt      *time.Time `json:"left_at,omitempty"`
-	LeaveReason string     `json:"leave_reason,omitempty"`
+	LeftAt      *time.Time `json:"left_at"`
+	LeaveReason string     `json:"leave_reason"`
 }
 
 type ControlHooks struct {
