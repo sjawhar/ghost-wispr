@@ -643,12 +643,17 @@ func (c *Config) ParsedSilenceTimeout() time.Duration {
 	return d
 }
 
-// ParsedJoinPointerInterval returns Voice.JoinPointerInterval as a
-// time.Duration, falling back to 60s if the value is invalid.
+// defaultJoinPointerInterval is how often a joined agent may get a pointer,
+// the one place the span is written: the defaults take it, and a value that
+// is no duration falls back to it.
+const defaultJoinPointerInterval = 60 * time.Second
+
+// ParsedJoinPointerInterval is Voice.JoinPointerInterval as a duration, and
+// the default where the value is none.
 func (c *Config) ParsedJoinPointerInterval() time.Duration {
 	d, err := time.ParseDuration(c.Voice.JoinPointerInterval)
 	if err != nil {
-		return 60 * time.Second
+		return defaultJoinPointerInterval
 	}
 	return d
 }
