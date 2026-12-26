@@ -8034,7 +8034,7 @@ check_agent_join_cases() {
   # A build with no joined-agents route: the step fails, naming it, and never reads a 404 as a page
   # that lists nobody.
   expect_rc join-no-route 1
-  expect_line join-no-route 'FAIL: agent-join: the page of recorder session echo-1: GET /api/sessions/echo-1/joined-agents answered 404: this build has no joined-agents route'
+  expect_line join-no-route 'FAIL: agent-join: the page of recorder session echo-1: GET /api/sessions/echo-1/joined-agents answered 404, so the step read no list of the agents that listen to this meeting: either this build serves no such route, or the unit does not have this recorder session'
   expect_no_line join-no-route 'PASS: agent-join: the page of recorder session echo-1 lists'
   expect_rc join-held-result 1
   expect_line join-held-result 'FAIL: agent-join: a JOIN became a held result'
