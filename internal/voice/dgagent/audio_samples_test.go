@@ -188,13 +188,7 @@ func firstMismatch(got, want []int16) int {
 }
 
 func countPatternSamples(samples []int16, base int16) int {
-	n := 0
-	for _, sample := range samples {
-		if sample >= base && sample <= base+250 {
-			n++
-		}
-	}
-	return n
+	return len(heardOf(samples, base))
 }
 
 // TestInterruptedReplyDiscardsAudioAfterLateText catches a late assistant
@@ -936,18 +930,24 @@ func TestCloseCutsAReplyItsEndingWriterDropped(t *testing.T) {
 		return sp != nil && sp.written.Load() >= OutputRate/10
 	})
 	reached := false
+	// Close performs the end itself and defers a finish that runs it again,
+	// so this point comes twice; the forcing and its verdict are the first
+	// arrival's, which is Close's own, before it defers anything.
+	var forcing sync.Once
 	fn := pauseFunc(func(at pausePoint, _ *speech) {
 		if at != pauseEnding {
 			return
 		}
-		deadline := time.Now().Add(testWait / 4)
-		for !failedAndDropped() {
-			if time.Now().After(deadline) {
-				return
+		forcing.Do(func() {
+			deadline := time.Now().Add(testWait / 4)
+			for !failedAndDropped() {
+				if time.Now().After(deadline) {
+					return
+				}
+				time.Sleep(time.Millisecond)
 			}
-			time.Sleep(time.Millisecond)
-		}
-		reached = true
+			reached = true
+		})
 	})
 	s.pause.Store(&fn)
 	closed := make(chan error, 1)
