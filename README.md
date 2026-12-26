@@ -1036,7 +1036,9 @@ session is open while the voice is enabled; it is titled "Ghost Wispr", in the d
 (`GET /v1/sessions?title=Ghost%20Wispr`). The message becomes a held result of the meeting that
 records now: the answer sound plays, LED 2 flashes, and Wispr says it when someone asks. It stays in
 writing on the session's page. A message that comes while no meeting records is not kept, and its
-sender gets a notice that nobody heard it. A reply to a message the unit sent goes to that message's
+sender gets a notice that nobody heard it. A sender whose held message nobody asked for before the
+meeting ended gets that notice too, once, when the meeting ends or when the next start finds a
+meeting a crash left open. A reply to a message the unit sent goes to that message's
 meeting; when that meeting was deleted, its sender is told not to quote it. An agent finds the
 meeting under way in `GET /api/status` (`active_session_id`), and reads its transcript through the
 unit's API (`GET /api/sessions/current/transcript`, `GET /api/sessions/{id}/segments`), which

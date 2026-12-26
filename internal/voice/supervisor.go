@@ -48,6 +48,9 @@ type LoopConfig struct {
 	// Notify sends the /ws voice events (K4).
 	Notify func(kind, sessionID string)
 	Notice func(context.Context, string, string, string) error
+	// Unheard sends the queued notices of the held messages the room never
+	// heard, at each session's end (UnheardNotices); nil sends none.
+	Unheard *UnheardNotices
 	// Clock supplies the time and timers; nil uses the wall clock (WallClock).
 	Clock LoopTime
 	// Logf is where the loop logs its lines (a replay's redacted output);
@@ -497,8 +500,16 @@ func (l *Loop) MidAnswerGaps() int64 {
 // saved conversation and the recent text, so the next meeting gets none of
 // this one's words. Its kept session closes with its conversation
 // discarded; a session an exchange of it runs on until its work is done and
-// joins nothing.
+// joins nothing. The end's write queued a notice for each held message the
+// room never heard (storage.SQLiteStore.EndSession), and the senders get
+// them once the loop has let go of the meeting. It runs as work the stop
+// waits for (session.Manager.SetSessionEndedHook), so a send may hold it.
 func (l *Loop) SessionEnded(sessionID string) {
+	l.dropEndedSession(sessionID)
+	l.cfg.Unheard.Send(l.ctx)
+}
+
+func (l *Loop) dropEndedSession(sessionID string) {
 	l.mu.Lock()
 	defer l.unlock()
 	l.heldEpoch++

@@ -19,6 +19,10 @@ type envoyLifetime struct {
 	deliver func(context.Context, *envoy.Message) error
 	// opener opens the session; its zero value opens it on Envoy.
 	opener envoyOpener
+	// opened runs each time the unit's Envoy session opens, once the session
+	// can be reached (current): the notices of the messages the room never
+	// heard wait for it (internal/voice, UnheardNotices). It must not block.
+	opened func()
 
 	// State operations serialize across runs, without holding mu while a store
 	// operation is blocked. A canceled run cannot write after a newer run.
@@ -157,7 +161,11 @@ func (l *envoyLifetime) start(ctx context.Context, run *envoyRun) {
 			return
 		}
 		run.session = session
+		opened := l.opened
 		l.mu.Unlock()
+		if opened != nil {
+			opened()
+		}
 	})
 	if err != nil {
 		l.logger.Warn("envoy: cannot start session", "error", err)

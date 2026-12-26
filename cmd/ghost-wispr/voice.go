@@ -250,7 +250,8 @@ type voiceDeps struct {
 	red         func() bool             // the light reads red and audio passes the gate
 	notify      func(kind, sessionID string)
 	notice      func(context.Context, string, string, string) error
-	waiting     voice.WaitingLight // shows that something waits for a person; nil shows nothing
+	notices     *voice.UnheardNotices // sends the queued notices of the messages the room never heard
+	waiting     voice.WaitingLight    // shows that something waits for a person; nil shows nothing
 }
 
 // waitingLED is the voice's waiting light on the blink(1)'s LED 2, which
@@ -283,6 +284,7 @@ func startVoice(deps *voiceDeps) error {
 		Timing:         deps.timing,
 		Notify:         deps.notify,
 		Notice:         deps.notice,
+		Unheard:        deps.notices,
 	}))
 	log.Printf("voice: ready (wake phrases %q; voice.enabled and voice.engine are read at each wake)", deps.wakePhrases)
 	return nil
