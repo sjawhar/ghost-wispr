@@ -1,6 +1,7 @@
 package server
 
 import (
+	"fmt"
 	"net/http"
 	"slices"
 )
@@ -25,7 +26,12 @@ func registerJoinedAgentsRoute(mux routeMux, store SessionStore, controls *Contr
 		agents := []JoinedAgent{}
 		if controls.JoinedAgents != nil {
 			for _, id := range sessions {
-				agents = append(agents, controls.JoinedAgents(id)...)
+				of, err := controls.JoinedAgents(id)
+				if err != nil {
+					writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("list the agents of the meeting: %v", err))
+					return
+				}
+				agents = append(agents, of...)
 			}
 		}
 		slices.SortStableFunc(agents, func(a, b JoinedAgent) int {

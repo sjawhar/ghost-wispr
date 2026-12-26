@@ -372,6 +372,37 @@ describe('App', () => {
     expect(within(agents).getByText('Agents join a meeting')).toBeTruthy()
   })
 
+  // A list the unit could not read must say so on the page: an empty section
+  // would read as a meeting nobody listened to.
+  it('says on the page when the agents could not be read', async () => {
+    const session = {
+      id: 's1',
+      title: 'Standup',
+      started_at: '2026-12-26T10:00:00Z',
+      ended_at: '2026-12-26T10:45:00Z',
+      status: 'ended',
+      summary: '',
+      summary_status: 'pending',
+      summary_preset: 'default',
+      audio_path: '',
+    }
+    stubUnit(
+      rules,
+      { '/api/sessions/s1/joined-agents': 1 },
+      {
+        '/api/dates': ['2026-12-26'],
+        '/api/sessions?date=2026-12-26': [session],
+        '/api/sessions/s1': { session, segments: [] },
+        '/api/sessions/s1/joined-agents': [],
+      },
+    )
+    render(App)
+
+    await fireEvent.click(await screen.findByText('Standup'))
+    const agents = await screen.findByRole('region', { name: 'Agents in the meeting' })
+    expect(within(agents).getByRole('alert').textContent).toContain('could not be read')
+  })
+
   // The page that opens on a meeting under way reads its agents too, not only
   // a session someone clicks.
   it('reads the agents of the session under way when the page loads', async () => {

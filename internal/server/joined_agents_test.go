@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -40,7 +41,7 @@ func joinedStore() *apiStoreStub {
 
 // joinedHooks lists, for each recorder session, the agents by names for it.
 func joinedHooks(by map[string][]JoinedAgent) *ControlHooks {
-	return &ControlHooks{JoinedAgents: func(sessionID string) []JoinedAgent { return by[sessionID] }}
+	return &ControlHooks{JoinedAgents: func(sessionID string) ([]JoinedAgent, error) { return by[sessionID], nil }}
 }
 
 // serveJoinedAgents serves GET /api/sessions/{sessionID}/joined-agents with
@@ -153,6 +154,19 @@ func TestJoinedAgentsRefuseAnIdThatNamesNoSession(t *testing.T) {
 	var answer map[string]string
 	if err := json.Unmarshal(rr.Body.Bytes(), &answer); err != nil || !strings.HasPrefix(answer["error"], "get session: ") {
 		t.Errorf("the 404 says %s, want an error that names the session read", rr.Body)
+	}
+}
+
+// TestJoinedAgentsSayAReadTheUnitCouldNotMake fails if a list the unit could
+// not read is served as a page with no agent: a reader would then take a
+// meeting whose agents the unit cannot read for one nobody listened to.
+func TestJoinedAgentsSayAReadTheUnitCouldNotMake(t *testing.T) {
+	hooks := &ControlHooks{JoinedAgents: func(string) ([]JoinedAgent, error) {
+		return nil, errors.New("the joined agents of a meeting: database is locked")
+	}}
+	rr := serveJoinedAgents(t, joinedStore(), hooks, joinedPage)
+	if rr.Code != http.StatusInternalServerError || !strings.Contains(rr.Body.String(), "database is locked") {
+		t.Fatalf("a read the unit could not make answered %d %s, want 500 saying why", rr.Code, rr.Body)
 	}
 }
 
