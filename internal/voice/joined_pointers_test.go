@@ -8,6 +8,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
 // joinMessage is a JOIN as a delivery brings it, from agent-1.
@@ -120,6 +121,42 @@ func TestAJoinedAgentGetsOnePointerAnInterval(t *testing.T) {
 	}
 }
 
+// TestAPointerLeavesTheMillisecondThatRunsNow fails if a pointer counts a
+// line of the millisecond its round reads in. A flush appends its segments
+// one by one, each stamped as it is written, so a second line can land in
+// that millisecond just after the read; the next range starts above to_ms,
+// so that line would fall in no range at all and the agent would never be
+// told of it.
+func TestAPointerLeavesTheMillisecondThatRunsNow(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	rig.record("sess-1")
+	rig.join("agent-1")
+	at := rig.clock.Now().UTC()
+	if err := rig.store.AppendSegment("sess-1", transcribe.Segment{Text: "the bridge holds", Timestamp: at}); err != nil {
+		t.Fatal(err)
+	}
+
+	rig.round()
+	if tries := rig.envoy.tries("agent-1"); tries != 0 {
+		t.Fatalf("a round in the line's own millisecond sent %d pointers, want none", tries)
+	}
+
+	// The flush's second line lands in that same millisecond, after the
+	// round read it.
+	if err := rig.store.AppendSegment("sess-1", transcribe.Segment{Text: "the hinge is cut", Timestamp: at}); err != nil {
+		t.Fatal(err)
+	}
+	rig.clock.Advance(time.Millisecond)
+	rig.round()
+
+	one := rig.onePointer("agent-1")
+	if one.number(t, "lines") != 2 || one.number(t, "to_ms") != at.UnixMilli() {
+		t.Errorf("the pointer names %d lines to to_ms %d; want both lines of the flush, to %d:\n%s",
+			one.number(t, "lines"), one.number(t, "to_ms"), at.UnixMilli(), one.text)
+	}
+}
+
 func TestALineJustAfterAPointerIsNamedWithinTheInterval(t *testing.T) {
 	runParallel(t)
 	rig := newJoinRig(t, "")
@@ -133,14 +170,16 @@ func TestALineJustAfterAPointerIsNamedWithinTheInterval(t *testing.T) {
 	first := rig.envoy.to("agent-1")[0]
 	rig.clock.Advance(time.Second)
 	rig.say("sess-1", "the hinge is cut")
-	// The clock passes a second at a time, as it does while people talk,
-	// until the round that names the line has run: the round reads the
-	// clock, so a larger step would read a time the round never saw.
+	// The clock goes to one minute after the pointer before it, the instant
+	// the next round falls due, and then a second at a time: the round reads
+	// the clock on its own goroutine, after the test moved it, so a larger
+	// step would stamp the send at a time the round never saw.
+	rig.clock.Advance(first.at.Add(time.Minute).Sub(rig.clock.Now()))
 	for range 180 {
-		rig.clock.Advance(time.Second)
-		if pollFor(50*time.Millisecond, func() bool { return len(rig.envoy.to("agent-1")) > 1 }) {
+		if pollFor(100*time.Millisecond, func() bool { return len(rig.envoy.to("agent-1")) > 1 }) {
 			break
 		}
+		rig.clock.Advance(time.Second)
 	}
 
 	stored := rig.envoy.to("agent-1")
