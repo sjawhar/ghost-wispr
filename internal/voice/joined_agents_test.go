@@ -191,6 +191,20 @@ func (s *countingStore) JoinedAgentsOwedAPointer() ([]storage.JoinedAgent, error
 // ended reports whether round n has run to its end.
 func (s *countingStore) ended(n int64) bool { return s.reads.Load() >= 2*n }
 
+// awaitSend waits for a held send to begin and fails the test by name when
+// none comes. The bound decides only how a hang is reported, never whether
+// the test passes: a pointer that never arrives must name itself, rather
+// than end the whole package in go test's own timeout with a goroutine
+// dump that names no test.
+func (r *joinRig) awaitSend(started chan struct{}, what string) {
+	r.t.Helper()
+	select {
+	case <-started:
+	case <-time.After(30 * time.Second):
+		r.t.Fatalf("%s never came", what)
+	}
+}
+
 // newJoinRig is a roster whose Envoy session is open and that records
 // nothing yet. path, unless "", is where its store keeps its file, so a test
 // can build a second rig over it as a restart does.
