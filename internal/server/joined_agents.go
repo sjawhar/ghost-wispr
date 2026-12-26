@@ -24,15 +24,20 @@ func registerJoinedAgentsRoute(mux routeMux, store SessionStore, controls *Contr
 			return
 		}
 		agents := []JoinedAgent{}
-		if controls.JoinedAgents != nil {
-			for _, id := range sessions {
-				of, err := controls.JoinedAgents(id)
-				if err != nil {
-					writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("list the agents of the meeting: %v", err))
-					return
-				}
-				agents = append(agents, of...)
+		if controls.JoinedAgents == nil {
+			// A page with no hook lists nobody, which reads as a meeting
+			// nobody listened to; the unit always sets the hook, so no hook
+			// is a fault, as a read the store could not make is.
+			writeJSONError(w, http.StatusInternalServerError, "list the agents of the meeting: this unit keeps no roster of the agents that joined")
+			return
+		}
+		for _, id := range sessions {
+			of, err := controls.JoinedAgents(id)
+			if err != nil {
+				writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("list the agents of the meeting: %v", err))
+				return
 			}
+			agents = append(agents, of...)
 		}
 		slices.SortStableFunc(agents, func(a, b JoinedAgent) int {
 			return a.JoinedAt.Compare(b.JoinedAt)

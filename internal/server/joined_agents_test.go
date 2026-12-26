@@ -120,22 +120,16 @@ func TestJoinedAgentsListEachMergedSessionsAgents(t *testing.T) {
 	}
 }
 
-// TestJoinedAgentsListNobodyAsAnEmptyList fails if a session nobody joined,
-// or a unit whose hook is unset, answers anything but an empty list: the page
-// and the Pi step both read the answer as a list.
+// TestJoinedAgentsListNobodyAsAnEmptyList fails if a session nobody joined
+// answers anything but an empty list: the page and the Pi step both read the
+// answer as a list.
 func TestJoinedAgentsListNobodyAsAnEmptyList(t *testing.T) {
-	for name, hooks := range map[string]*ControlHooks{
-		"no joined-agents hook": {},
-		"a session nobody joined": joinedHooks(map[string][]JoinedAgent{
-			joinedElsewhere: {{Agent: "session-of-another", Title: "On another page", JoinedAt: joinedAt}},
-		}),
-	} {
-		t.Run(name, func(t *testing.T) {
-			rr := serveJoinedAgents(t, joinedStore(), hooks, joinedPage)
-			if rr.Code != http.StatusOK || strings.TrimSpace(rr.Body.String()) != "[]" {
-				t.Fatalf("the page answered %d %s, want 200 []", rr.Code, rr.Body)
-			}
-		})
+	hooks := joinedHooks(map[string][]JoinedAgent{
+		joinedElsewhere: {{Agent: "session-of-another", Title: "On another page", JoinedAt: joinedAt}},
+	})
+	rr := serveJoinedAgents(t, joinedStore(), hooks, joinedPage)
+	if rr.Code != http.StatusOK || strings.TrimSpace(rr.Body.String()) != "[]" {
+		t.Fatalf("the page answered %d %s, want 200 []", rr.Code, rr.Body)
 	}
 }
 
@@ -159,14 +153,24 @@ func TestJoinedAgentsRefuseAnIdThatNamesNoSession(t *testing.T) {
 
 // TestJoinedAgentsSayAReadTheUnitCouldNotMake fails if a list the unit could
 // not read is served as a page with no agent: a reader would then take a
-// meeting whose agents the unit cannot read for one nobody listened to.
+// meeting whose agents the unit cannot read for one nobody listened to. A
+// unit with no roster hook is such a read: the unit always sets the hook.
 func TestJoinedAgentsSayAReadTheUnitCouldNotMake(t *testing.T) {
-	hooks := &ControlHooks{JoinedAgents: func(string) ([]JoinedAgent, error) {
-		return nil, errors.New("the joined agents of a meeting: database is locked")
-	}}
-	rr := serveJoinedAgents(t, joinedStore(), hooks, joinedPage)
-	if rr.Code != http.StatusInternalServerError || !strings.Contains(rr.Body.String(), "database is locked") {
-		t.Fatalf("a read the unit could not make answered %d %s, want 500 saying why", rr.Code, rr.Body)
+	for name, pair := range map[string]struct {
+		hooks *ControlHooks
+		says  string
+	}{
+		"a store the unit could not read": {&ControlHooks{JoinedAgents: func(string) ([]JoinedAgent, error) {
+			return nil, errors.New("the joined agents of a meeting: database is locked")
+		}}, "database is locked"},
+		"a unit with no roster hook": {&ControlHooks{}, "keeps no roster"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rr := serveJoinedAgents(t, joinedStore(), pair.hooks, joinedPage)
+			if rr.Code != http.StatusInternalServerError || !strings.Contains(rr.Body.String(), pair.says) {
+				t.Fatalf("the page answered %d %s, want 500 saying %q", rr.Code, rr.Body, pair.says)
+			}
+		})
 	}
 }
 
