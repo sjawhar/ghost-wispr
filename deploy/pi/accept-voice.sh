@@ -157,6 +157,10 @@ Steps:
                       (ss -ltn), and the registry probe for a fresh random session id the hub does
                       not hold. A probe that reports success there is blind: the step prints
                       UNKNOWN naming it and makes none of its real reads.
+  agent-send-state    a test Envoy session sends the voice a message while nothing records. Envoy
+                      must answer that sender the state connected and the recipient state live, and
+                      the voice must then tell that session that nobody heard the message. Changes
+                      nothing.
   ask-agent           ask "Ghost Wispr test agent" in --question, then play --go-ahead for its reply
                       and an unsolicited message. Needs --request-words and --rig-mic.
   write-acts          file, comment, put notes, ask and undo through the loopback.
@@ -230,9 +234,10 @@ Options:
                       at least 20 of its words must be words --played-text does not hold
   --played-seconds S  measure-echo: the Jabra's speech with nobody reading (default $played_seconds)
   --unit NAME         run the step on the user unit NAME as it runs, such as ghost-wispr-branch.service,
-                      the pull request's build that deploy/pi/branch-run.sh starts. Only states and
-                      reach, the step that only reads, run with --unit; every other step prints
-                      UNKNOWN: it runs against the release after the merge.
+                      the pull request's build that deploy/pi/branch-run.sh starts. Only states,
+                      and reach and agent-send-state, the steps that change nothing on the unit,
+                      run with --unit; every other step prints UNKNOWN: it runs against the release
+                      after the merge.
                       The driver never starts, stops or restarts a unit and never writes .env: each
                       setting the step would write there must be in NAME's environment already
                       (branch-run.sh --env), or the step prints UNKNOWN naming it, by its name and the
@@ -404,16 +409,17 @@ case $step in
   ask-agent | write-acts) changes_unit=true ;;
   measure-echo) changes_unit=true restarts_unit=false ;;
   exchange | late-answer | follow-up | wake-sound | playback-cancel | pause-closes-vendors | states | listener-cpu) changes_unit=true ;;
-  reach) changes_unit=false ;;
+  reach | agent-send-state) changes_unit=false ;;
   *) usage_error "unknown step: $step" ;;
 esac
 # With --unit, the run is on a pull request's build as it runs (branch-run.sh): it runs states, which
-# the states check's control needs, and reach, the step that only reads. Every other step runs
-# against the release after the merge, and prints UNKNOWN, naming itself, before any change.
+# the states check's control needs, and reach and agent-send-state, the steps that change nothing on
+# the unit. Every other step runs against the release after the merge, and prints UNKNOWN, naming
+# itself, before any change.
 if [[ $attached == true ]]; then
   case $step in
-    states | reach) ;;
-    *) unknown "$step with --unit: this step does not run on a pull request's build; it runs against the release after the merge. With --unit the driver runs states and reach" ;;
+    states | reach | agent-send-state) ;;
+    *) unknown "$step with --unit: this step does not run on a pull request's build; it runs against the release after the merge. With --unit the driver runs states, reach and agent-send-state" ;;
   esac
 fi
 if [[ $step == exchange && -n $go_ahead ]]; then
@@ -1851,6 +1857,7 @@ anchor_pid=
 poller_pid=
 speak_pid=
 watcher_pid=
+probe_pid=
 step_unknown=false
 step_failed=false
 # measure-echo has begun to change the unit: its exits clean up (echo_cleanup), never restore.
@@ -1908,8 +1915,8 @@ on_exit() {
   exit "$status"
 }
 
-# stop_background: end the speaker recording, the playback poller, the /ws subscription, and
-# measure-echo's speech while the readers read.
+# stop_background: end the speaker recording, the playback poller, the /ws subscription, the test
+# agent, and measure-echo's speech while the readers read.
 # shellcheck disable=SC2329 # The EXIT trap calls it.
 stop_background() {
   if [[ -n $watcher_pid ]]; then
@@ -1921,6 +1928,18 @@ stop_background() {
   stop_poller
   stop_ws
   stop_speaking
+  stop_probe
+}
+
+# stop_probe: end the test agent of a step that left one running (agent-send-state's, which waits
+# for the voice's notice).
+# shellcheck disable=SC2329 # stop_background calls it, from the EXIT trap.
+stop_probe() {
+  if [[ -n $probe_pid ]]; then
+    kill "$probe_pid" 2>/dev/null
+    wait "$probe_pid" 2>/dev/null
+    probe_pid=
+  fi
 }
 
 stop_ws() {
@@ -4022,10 +4041,10 @@ step_reach() {
   fi
 }
 
-# The test agent of the ask-agent step (ghost-wispr agent-probe): its output, one JSON line a step,
-# and its process.
+# The test agent of the ask-agent and agent-send-state steps (ghost-wispr agent-probe): its output,
+# one JSON line a step. Its process id, probe_pid, is declared with the other background pids, so the
+# exit trap can end it (stop_probe).
 probe_out=
-probe_pid=
 probe_json=
 
 # probe_step STEP DEADLINE_MS: wait for the test agent's first line of STEP, in probe_json. It
@@ -4046,6 +4065,108 @@ probe_step() {
 # probe_says: the test agent's last lines, to say why a step failed.
 probe_says() {
   tail -n 3 "$probe_out" "$work_dir/probe.err" 2>/dev/null | tr '\n' ' ' | head -c 600
+}
+
+# ---- agent-send-state ----
+
+# The message the step sends the voice, and the words of the voice's notice that nobody heard it
+# (internal/voice, held.go). That notice is the voice's only reply to a message that arrives with no
+# recording meeting.
+readonly send_state_message='Ghost Wispr acceptance: is the voice connected? Nobody need answer this.'
+readonly send_state_heard='nobody heard'
+# What the test Envoy session answers the notice with: agent-probe replies to the first message it
+# receives, and the voice then tells it too that nobody heard it. Neither message reaches a meeting,
+# since the step runs with nothing recording.
+readonly send_state_reply='Ghost Wispr acceptance: no answer is needed.'
+
+# envoy_send URL SOURCE TARGET TEXT KEY: send TEXT from Envoy session SOURCE to session TARGET at the
+# hub URL, as a session's own send does (internal/envoy, Session.Send: POST /v1/messages/send, a
+# message that asks for no reply and replies to none). It sets send_state and send_recipient_state to
+# what the answer names, each empty where it names none, also when the answer is no success: the hub
+# names the state in a refusal too (internal/envoy, ListenerError). It fails when the answer is no
+# success, leaving what it says in http_code and http_body (http_says).
+send_state=
+send_recipient_state=
+envoy_send() {
+  local body
+  body=$(jq -cn --arg source "$2" --arg target "$3" --arg message "$4" --arg key "$5" \
+    '{source: "agent", source_session: $source, target_session: $target, message: $message,
+      idempotency_key: $key, expects_reply: false, urgency: "med"}')
+  http_body="$work_dir/send.body"
+  http_code=$(curl --silent --max-time 10 --output "$http_body" --write-out '%{http_code}' \
+    --request POST --header 'Content-Type: application/json' \
+    --data-binary @<(printf '%s' "$body") "$1/v1/messages/send" 2>/dev/null)
+  [[ $http_code =~ ^[0-9]{3}$ ]] || http_code=000
+  send_state=$(jq -r '.state // empty' "$http_body" 2>/dev/null)
+  send_recipient_state=$(jq -r '.recipient_state // empty' "$http_body" 2>/dev/null)
+  [[ $http_code == 2?? ]]
+}
+
+# step_agent_send_state: verification c-connected. A test Envoy session (ghost-wispr agent-probe, the
+# unit's own Envoy client, as the unit runs it) registers at the hub; the driver sends the voice one
+# message from that session and reads the state the hub answers the sender; then the voice must tell
+# that session that nobody heard the message. The step changes nothing: it starts, stops and
+# restarts no unit, writes no .env, and sends the unit's own API nothing, reading /api/status alone.
+step_agent_send_state() {
+  local envoy_url status_json active db session_id probe_session key from text
+  envoy_url=$(setting GHOST_WISPR_VOICE_ENVOY_URL voice envoy_url) \
+    || unknown 'agent-send-state: the unit names no Envoy hub URL (voice.envoy_url or GHOST_WISPR_VOICE_ENVOY_URL)'
+  envoy_url=${envoy_url%/}
+  # While a meeting records the voice holds the message and tells its sender nothing, so the step
+  # could not judge the notice. It changes nothing to make the unit idle: a person does.
+  status_json=$(api_status) || refuse "cannot read $api/api/status"
+  jq -e 'has("active_session_id") and (.active_session_id | type == "string")' >/dev/null <<<"$status_json" \
+    || refuse '/api/status does not say whether a session is active (no active_session_id)'
+  active=$(jq -r '.active_session_id' <<<"$status_json")
+  [[ -z $active ]] || refuse "a session is active: $active; run the step outside a meeting"
+  db=$(service_database) \
+    || refuse "$unit is not running for this user, or holds no single database open: run as the ghost-wispr user"
+  session_id=$(app_state "$db" voice_envoy_session_id) || unknown "agent-send-state: cannot read app_state in $db"
+  if [[ $session_id == missing ]]; then
+    printf 'FAIL: agent-send-state: the unit has no Envoy session id (voice_envoy_session_id in %s): it never opened one, so no agent can send it anything\n' "$db"
+    step_failed=true
+    return
+  fi
+  probe_out="$work_dir/probe.out"
+  unit_command agent-probe --envoy "$envoy_url" --reply "$send_state_reply" --print --wait "$event_timeout" \
+    >"$probe_out" 2>"$work_dir/probe.err" &
+  probe_pid=$!
+  probe_step registered $(($(now_ms) + event_timeout * 1000)) \
+    || unknown "agent-send-state: the test Envoy session did not register within $event_timeout s: $(probe_says)"
+  probe_session=$(jq -r '.session // empty' <<<"$probe_json")
+  [[ -n $probe_session ]] || unknown "agent-send-state: the test Envoy session printed no session id: $(probe_says)"
+  { read -r key <"$uuid_source"; } 2>/dev/null && [[ -n $key ]] \
+    || unknown "agent-send-state: cannot read a random idempotency key from $uuid_source"
+  if ! envoy_send "$envoy_url" "$probe_session" "$session_id" "$send_state_message" "$key"; then
+    [[ -n $send_state ]] \
+      || unknown "agent-send-state: the hub did not take the message, and named no state: $(http_says)"
+    note "agent-send-state: the hub did not take the message ($(http_says)), and named the sender a state"
+  fi
+  if [[ -z $send_state || -z $send_recipient_state ]]; then
+    unknown "agent-send-state: the hub's answer names the sender no state (state ${send_state:-none}, recipient state ${send_recipient_state:-none}), so what Envoy tells a sender is not known"
+  fi
+  if [[ $send_state == connected && $send_recipient_state == live ]]; then
+    pass "agent-send-state: Envoy answered the sender state $send_state, recipient state $send_recipient_state"
+  else
+    printf 'FAIL: agent-send-state: Envoy answered the sender state %s, recipient state %s, want connected and live: the voice takes no message into its conversation, as a session that registers no delivery mode does\n' \
+      "$send_state" "$send_recipient_state"
+    step_failed=true
+  fi
+  if ! probe_step received $(($(now_ms) + event_timeout * 1000)); then
+    printf 'FAIL: agent-send-state: the voice told the test Envoy session nothing within %s s, so a sender does not learn that nobody heard its message: %s\n' \
+      "$event_timeout" "$(probe_says)"
+    step_failed=true
+    return
+  fi
+  from=$(jq -r '.from // empty' <<<"$probe_json")
+  text=$(jq -r '.text // empty' <<<"$probe_json")
+  if [[ $from == "$session_id" && ${text,,} == *"$send_state_heard"* ]]; then
+    pass "agent-send-state: the voice told the test Envoy session that nobody heard the message: $text"
+  else
+    printf 'FAIL: agent-send-state: %s told the test Envoy session "%s", which is no notice from the voice (%s) that nobody heard the message\n' \
+      "${from:-nobody}" "$text" "$session_id"
+    step_failed=true
+  fi
 }
 
 # spoken_after SESSION FROM_MS DEADLINE_MS: wait for the first voice_spoken of SESSION timed at FROM
@@ -5809,9 +5930,12 @@ if [[ $attached == true ]]; then
 fi
 select_config
 
-# reach is the one step that changes nothing: it makes all its reads, then exits.
+# reach and agent-send-state change nothing: each makes its reads, sends what it sends, and exits.
 if [[ $changes_unit == false ]]; then
-  step_reach
+  case $step in
+    reach) step_reach ;;
+    agent-send-state) step_agent_send_state ;;
+  esac
   [[ $step_failed == false ]] || exit 1
   [[ $step_unknown == false ]] || exit 2
   exit 0

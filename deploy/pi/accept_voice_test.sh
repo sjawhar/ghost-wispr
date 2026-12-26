@@ -1595,10 +1595,37 @@ def aplay(args):
     return 0
 
 
-# ---- the ask-agent step's test agent ----
+# ---- the test agent of the ask-agent and agent-send-state steps ----
+
+
+def send_state_probe():
+    """The test Envoy session of the agent-send-state step. It registers, and once the driver's
+    message reaches the hub (the fake curl writes envoy-send) the voice tells it that nobody heard
+    the message, as the voice tells the sender of a message that arrives with no recording meeting
+    (internal/voice, held.go). It waits for a file, so it waits in real time."""
+    if "send-no-register" in SCENARIO:
+        sys.stderr.write("agent-probe: envoy: the hub refused the session\n")
+        return 1
+    session = "" if "send-no-session-id" in SCENARIO else "probe-session"
+    print(json.dumps({"step": "registered", "session": session}), flush=True)
+    deadline = time.time() + 40
+    while time.time() < deadline:
+        if read("envoy-send").strip():
+            if "send-no-notice" in SCENARIO:
+                return 0
+            text = ("A meeting is recording; your message is held."
+                    if "send-wrong-notice" in SCENARIO
+                    else "No meeting is recording on the office recorder, so nobody heard this message")
+            sender = "other-session-1" if "send-other-sender" in SCENARIO else db_row("voice_envoy_session_id")
+            print(json.dumps({"step": "received", "from": sender, "event": "evt-notice-1", "text": text}), flush=True)
+            return 0
+        time.sleep(0.02)
+    return 1
 
 
 def agent_probe(args):
+    if "send-state" in SCENARIO:
+        return send_state_probe()
     if "--tell-to" in args:
         t = now_ms() + 300
         if "agent-no-second-ready" not in SCENARIO:
@@ -2505,6 +2532,27 @@ def curl(args):
             return served(401, {"error": "this hub takes no credential"})
         if path == "v1/sessions":
             return served(200, [])
+        if method == "POST" and path == "v1/messages/send":
+            # The one message of the agent-send-state step, from its test Envoy session to the
+            # voice, in the body the unit's own client sends (internal/envoy, Session.Send). The
+            # answer's state is what the voice's registration makes of it: connected, or the
+            # no_receiver of a release whose voice advertises no delivery mode (send-no-receiver).
+            if not isinstance(data, dict) or data.get("source_session") != "probe-session" \
+                    or data.get("target_session") != db_row("voice_envoy_session_id") \
+                    or not data.get("message") or not data.get("idempotency_key") \
+                    or data.get("in_reply_to"):
+                return served(400, {"error": "the send names no test session, no voice or no message of its own"})
+            write("envoy-send", json.dumps(data))
+            if "send-refused" in SCENARIO:
+                return served(500, {"error": "the hub lost the message"})
+            # A refusal names the state too (internal/envoy, ListenerError).
+            if "send-refused-state" in SCENARIO:
+                return served(503, {"error": "the voice takes no message", "state": "no_receiver", "recipient_state": "live"})
+            sent = {"event_id": "evt-send-1"}
+            if "send-no-state" not in SCENARIO:
+                sent["state"] = "no_receiver" if "send-no-receiver" in SCENARIO else "connected"
+                sent["recipient_state"] = "gone" if "send-recipient-gone" in SCENARIO else "live"
+            return served(200, sent)
         if path.startswith("v1/registry/"):
             session = path.rsplit("/", 1)[1]
             # hub-all-live: a hub that reports every session id live, whether it holds it or not.
@@ -4215,6 +4263,108 @@ check_ask_agent_cases() {
   expect_line agent-pass 'PASS: ask-agent: LED 2 flashed green and off'
   expect_line agent-pass 'PASS: ask-agent: both answers were spoken after go-ahead'
   expect_restored agent-pass
+}
+
+# agent-send-state (c-connected): what Envoy tells an agent that sends the voice a message, and the
+# voice's notice that nobody heard it. The step changes nothing on the unit, so each case checks
+# that too. send-no-receiver is the check's negative control, the state the hub gives the sender of
+# a message to a voice that registers no delivery mode, as the release before this change does.
+run_send_state_cases() {
+  local send_args="--step agent-send-state --event-timeout 10" scenario
+  # shellcheck disable=SC2086
+  launch send-state send-state '' -- $send_args
+  for scenario in no-receiver recipient-gone no-state refused refused-state no-notice wrong-notice \
+    other-sender no-register no-session-id; do
+    # shellcheck disable=SC2086
+    launch "send-state-$scenario" "send-state,send-$scenario" '' -- $send_args
+  done
+  # A meeting records, so the voice would hold the message and tell its sender nothing.
+  # shellcheck disable=SC2086
+  launch send-state-recording send-state,session-active '' -- $send_args
+  # The step on the pull request's build that branch-run.sh runs in the release's place: its test
+  # Envoy session is that unit's own binary, with that unit's environment alone.
+  branch_env[send-state-unit]='GHOST_WISPR_VOICE_ENVOY_URL=http://envoy.example:9020'
+  # shellcheck disable=SC2086
+  launch send-state-unit send-state '' -- $send_args --unit ghost-wispr-branch.service
+}
+
+# expect_only_send NAME: the step's one POST is its message to the hub; it wrote nothing to the
+# unit's own API.
+expect_only_send() {
+  local posts
+  posts=$(grep '^POST ' "$root/$1/state/curl.log" 2>/dev/null)
+  [[ $posts == 'POST http://envoy.example:9020/v1/messages/send' ]] \
+    || check_failed "$1: the step sent [$(tr '\n' ' ' <<<"$posts")], want the one message to the hub"
+}
+
+# expect_sent_nothing NAME: the step sent no message at all.
+expect_sent_nothing() {
+  local posts
+  posts=$(grep '^POST ' "$root/$1/state/curl.log" 2>/dev/null)
+  [[ -z $posts ]] || check_failed "$1: the step sent $(tr '\n' ' ' <<<"$posts")"
+}
+
+check_send_state_cases() {
+  local name
+  expect_rc send-state 0
+  expect_line send-state 'PASS: agent-send-state: Envoy answered the sender state connected, recipient state live'
+  expect_line send-state 'PASS: agent-send-state: the voice told the test Envoy session that nobody heard the message: No meeting is recording'
+  expect_only_send send-state
+  expect_builds send-state release -
+  # The negative control of c-connected: the hub tells the sender that the voice takes no message,
+  # as it does for a voice that registers no delivery mode. The step fails on the state it read.
+  expect_rc send-state-no-receiver 1
+  expect_line send-state-no-receiver 'FAIL: agent-send-state: Envoy answered the sender state no_receiver, recipient state live, want connected and live'
+  expect_no_line send-state-no-receiver 'PASS: agent-send-state: Envoy answered'
+  expect_rc send-state-recipient-gone 1
+  expect_line send-state-recipient-gone 'FAIL: agent-send-state: Envoy answered the sender state connected, recipient state gone, want connected and live'
+  # An answer that names no state, and a refusal that names none, decide nothing.
+  expect_rc send-state-no-state 2
+  expect_line send-state-no-state "UNKNOWN: agent-send-state: the hub's answer names the sender no state (state none, recipient state none)"
+  expect_rc send-state-refused 2
+  expect_line send-state-refused 'UNKNOWN: agent-send-state: the hub did not take the message, and named no state: 500 the hub lost the message'
+  # A refusal that names the state is judged on it.
+  expect_rc send-state-refused-state 1
+  expect_line send-state-refused-state 'NOTE: agent-send-state: the hub did not take the message (503 the voice takes no message), and named the sender a state'
+  expect_line send-state-refused-state 'FAIL: agent-send-state: Envoy answered the sender state no_receiver, recipient state live'
+  # The voice says nothing, says it from another Envoy session, or says something that is no notice:
+  # the state it read still passes, so the two readings are independent.
+  expect_rc send-state-no-notice 1
+  expect_line send-state-no-notice 'FAIL: agent-send-state: the voice told the test Envoy session nothing within 10 s'
+  expect_line send-state-no-notice 'PASS: agent-send-state: Envoy answered the sender state connected, recipient state live'
+  expect_rc send-state-wrong-notice 1
+  expect_line send-state-wrong-notice 'FAIL: agent-send-state: pi-session-1 told the test Envoy session "A meeting is recording; your message is held.", which is no notice'
+  expect_rc send-state-other-sender 1
+  expect_line send-state-other-sender 'FAIL: agent-send-state: other-session-1 told the test Envoy session'
+  # The test Envoy session is the step's instrument: with none the step judges nothing, and sends
+  # nothing, since a message with no sender of its own would reach the voice from nobody.
+  expect_rc send-state-no-register 2
+  expect_line send-state-no-register 'UNKNOWN: agent-send-state: the test Envoy session did not register within 10 s'
+  expect_rc send-state-no-session-id 2
+  expect_line send-state-no-session-id 'UNKNOWN: agent-send-state: the test Envoy session printed no session id'
+  expect_sent_nothing send-state-no-register
+  expect_sent_nothing send-state-no-session-id
+  # A meeting records: the step refuses before it sends anything, and says why.
+  expect_rc send-state-recording 1
+  expect_line send-state-recording 'REFUSED: a session is active: session-0; run the step outside a meeting'
+  expect_no_line send-state-recording 'PASS: agent-send-state:'
+  expect_sent_nothing send-state-recording
+  # No case starts, stops or restarts a unit, writes .env or changes the saved capture state.
+  for name in send-state send-state-no-receiver send-state-recipient-gone send-state-no-state \
+    send-state-refused send-state-refused-state send-state-no-notice send-state-wrong-notice \
+    send-state-other-sender send-state-no-register send-state-no-session-id send-state-recording \
+    send-state-unit; do
+    expect_units_kept "$name"
+    [[ $(saved_row "$root/$name") == 1 ]] \
+      || check_failed "$name: the saved capture state is $(saved_row "$root/$name"), want 1"
+  done
+  # With --unit the test Envoy session is the build's own binary, with that unit's environment
+  # alone, and the driver calls systemctl for no other unit.
+  expect_rc send-state-unit 0
+  expect_line send-state-unit 'PASS: agent-send-state: the voice told the test Envoy session that nobody heard the message'
+  expect_builds send-state-unit branch unit-settings
+  expect_only_unit send-state-unit
+  expect_only_send send-state-unit
 }
 
 run_write_acts_cases() {
@@ -7289,8 +7439,8 @@ printf 'NOTE: %d cases decided against the answer'"'"'s first_audio\n' "$first_a
 # at once: once writes ran at once, the part took 146 s at 5, green, on a 24-CPU machine under a load
 # of about 42 (2026-12-21).
 # GW_TEST_JOBS overrides either.
-readonly sections=(follow-up early-ack steps cancel write-acts delivery ask-agent)
-readonly voice_parts=('cancel' 'follow-up' 'write-acts delivery' 'steps ask-agent early-ack')
+readonly sections=(follow-up early-ack steps cancel write-acts delivery ask-agent send-state)
+readonly voice_parts=('cancel' 'follow-up' 'write-acts delivery' 'steps ask-agent early-ack send-state')
 readonly voice_part_jobs=('' 9 5 '')
 if [[ -n ${GW_TEST_ONLY:-} ]]; then
   [[ " ${sections[*]} " == *" $GW_TEST_ONLY "* ]] \

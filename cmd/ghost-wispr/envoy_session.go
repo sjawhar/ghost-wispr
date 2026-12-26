@@ -82,7 +82,12 @@ func startEnvoySession(ctx context.Context, url string, state envoy.EnvoyState, 
 			session, err := opener.openSession(sessionCtx, listener, &envoy.SessionConfig{
 				SessionID: state.SessionID, Resume: state.Resume, SaveResume: state.SaveResume,
 				Title: "Ghost Wispr", Dir: "ghost-wispr", Host: "ghost-wispr", Plugin: "ghost-wispr", PluginVersion: Version,
-				Deliver: deliver, Logger: logger, Credential: opener.natsCredential(),
+				// steer is Dispatch's default delivery mode. Envoy answers a
+				// send to a session that advertises none with the state
+				// no_receiver, which tells the sender that the voice takes no
+				// message, although the message does reach the room.
+				Capabilities: []string{"steer"},
+				Deliver:      deliver, Logger: logger, Credential: opener.natsCredential(),
 			})
 			if err == nil {
 				opened(session)

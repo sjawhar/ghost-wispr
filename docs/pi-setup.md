@@ -978,9 +978,9 @@ step `--unit ghost-wispr-branch.service`:
 bash accept-voice.sh --step states --phrase start.wav --speech stop.wav --unit ghost-wispr-branch.service
 ```
 
-With `--unit`, the driver runs only `states` and `reach`, the step that reads without changing the
-unit. Every other step prints `UNKNOWN`, naming itself, before any change: it runs against the
-release after the merge, as "Accept the meeting voice" says.
+With `--unit`, the driver runs only `states`, `reach` and `agent-send-state`, the steps that change
+nothing on the unit. Every other step prints `UNKNOWN`, naming itself, before any change: it runs
+against the release after the merge, as "Accept the meeting voice" says.
 
 The driver runs the step on that unit as it runs: it never starts, stops or restarts a unit and
 never writes `.env`. Where the step would write a setting into `.env` and restart the release, the
@@ -2374,7 +2374,12 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
      clips (`--script FILE`); it writes only to that project, and `--help` gives the fixture's
      fields.
 
-   `reach` changes nothing on the unit; the others restore it as in point 4. `reach` runs its
+   `reach` and `agent-send-state` change nothing on the unit; the others restore it as in point 4.
+   `agent-send-state` needs nothing but an idle unit: it opens a test Envoy session
+   (`ghost-wispr agent-probe`), sends the voice one message from it, and reads the state Envoy
+   gives that sender. The state must be `connected` with the recipient state `live`, and the voice
+   must then tell the test session that nobody heard the message. Run it outside a meeting: while
+   one records, the voice holds the message and the step refuses. `reach` runs its
    control first: the Dispatch, Envoy hub and NATS probes each read the lowest loopback port that
    `ss -ltn` shows nothing listens on, and the registry probe asks the hub for a fresh random
    session id that it does not hold. Each must report the failure, in a `PASS` line. A probe that
