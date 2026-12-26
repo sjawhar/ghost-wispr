@@ -1,13 +1,17 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -16,7 +20,8 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 )
 
-const agentProbeUsage = "usage: ghost-wispr agent-probe --reply TEXT [--envoy URL] [--print] [--tell TEXT] [--tell-to SESSION] [--wait SECONDS]"
+const agentProbeUsage = "usage: ghost-wispr agent-probe --reply TEXT [--envoy URL] [--print] [--tell TEXT] [--tell-to SESSION] [--wait SECONDS]\n" +
+	"       ghost-wispr agent-probe --listen --tell-to SESSION [--envoy URL] [--print] [--wait SECONDS]"
 
 type agentProbe struct {
 	session  probeSender
@@ -89,6 +94,59 @@ func (p *agentProbe) tell(ctx context.Context, target, text string) error {
 	return nil
 }
 
+// listen keeps one agent identity for a whole acceptance step: it sends each
+// line of in to target from this session, so a join and the leave that
+// follows it come from one Envoy session, and it prints every message the
+// session receives without replying to any. It ends at the end of in, at a
+// signal, or when the wait passes.
+func (p *agentProbe) listen(ctx context.Context, target string, in io.Reader) error {
+	ctx, cancel := context.WithTimeout(ctx, p.wait)
+	defer cancel()
+	lines, scanned := make(chan string), make(chan error, 1)
+	go func() {
+		defer close(lines)
+		scanner := bufio.NewScanner(in)
+		for scanner.Scan() {
+			text := strings.TrimSpace(scanner.Text())
+			if text == "" {
+				continue
+			}
+			select {
+			case lines <- text:
+			case <-ctx.Done():
+				return
+			}
+		}
+		scanned <- scanner.Err()
+	}()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case err := <-scanned:
+			return err
+		case text, open := <-lines:
+			if !open {
+				return nil
+			}
+			if err := p.send(ctx, target, text, ""); err != nil {
+				return err
+			}
+			told := map[string]any{"to": target}
+			if p.print {
+				told["text"] = text
+			}
+			p.emit("told", told)
+		case m := <-p.messages:
+			fields := map[string]any{"from": m.SourceSession, "event": m.EventID}
+			if p.print {
+				fields["text"] = m.Text
+			}
+			p.emit("received", fields)
+		}
+	}
+}
+
 func runAgentProbeCommand(ctx context.Context, args []string, configPath string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("agent-probe", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -98,7 +156,16 @@ func runAgentProbeCommand(ctx context.Context, args []string, configPath string,
 	tell := flags.String("tell", "", "")
 	tellTo := flags.String("tell-to", "", "")
 	wait := flags.Int("wait", 120, "")
-	if err := flags.Parse(args[1:]); err != nil || flags.NArg() != 0 || *reply == "" || *wait <= 0 || (*tellTo != "" && *tell == "") {
+	listen := flags.Bool("listen", false, "")
+	badFlags := flags.Parse(args[1:]) != nil || flags.NArg() != 0 || *wait <= 0
+	if *listen {
+		// A listening probe needs no reply text: it answers nothing. It
+		// needs the session its lines go to, since it sends them itself.
+		badFlags = badFlags || *reply != "" || *tell != "" || *tellTo == ""
+	} else {
+		badFlags = badFlags || *reply == "" || (*tellTo != "" && *tell == "")
+	}
+	if badFlags {
 		_, _ = fmt.Fprintln(stderr, agentProbeUsage)
 		return 2
 	}
@@ -114,7 +181,9 @@ func runAgentProbeCommand(ctx context.Context, args []string, configPath string,
 	if err != nil {
 		return fail(err)
 	}
-	p := &agentProbe{out: stdout, reply: *reply, print: *print, wait: time.Duration(*wait) * time.Second, messages: make(chan *envoy.Message, 1)}
+	// A listening probe takes message after message, and Envoy's delivery
+	// waits while one sits in the channel.
+	p := &agentProbe{out: stdout, reply: *reply, print: *print, wait: time.Duration(*wait) * time.Second, messages: make(chan *envoy.Message, 16)}
 	host, _ := os.Hostname()
 	session, err := envoy.OpenSession(ctx, listener, &envoy.SessionConfig{
 		SessionID: uuid.NewString(), Title: "Ghost Wispr test agent", Dir: "ghost-wispr", Host: host,
@@ -138,6 +207,16 @@ func runAgentProbeCommand(ctx context.Context, args []string, configPath string,
 	}()
 	p.session = session
 	p.emit("registered", map[string]any{"session": session.ID()})
+	if *listen {
+		// A signal ends the step's probe as the end of its input does, so a
+		// step that stops it reads no failure.
+		signalled, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		if err := p.listen(signalled, *tellTo, os.Stdin); err != nil {
+			return fail(err)
+		}
+		return 0
+	}
 	if *tellTo != "" {
 		if err := p.tell(ctx, *tellTo, *tell); err != nil {
 			return fail(err)
