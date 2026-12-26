@@ -38,6 +38,17 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 	// sender takes the ordinary path: a person's Dispatch message names
 	// none (internal/envoy, dispatchText), and the room is meant to hear
 	// it, whatever its words are.
+	//
+	// The sender names itself: the hub copies source_session out of the
+	// send's own body (theorem-labs/legion,
+	// packages/envoy/cmd/listener/api.go) and only looks that id up to
+	// decorate the envelope, so it is never checked against the caller and
+	// this unit cannot check it either. A join is therefore as trusted as
+	// the Envoy network is: whoever can place a message on it can join as
+	// any session, or end that session's join with a LEAVE. The unit has
+	// no other identity to use, and nothing here is a secret: a pointer
+	// holds no word of the meeting, and the lines it names are served by
+	// the unit's API, whose own rules decide who may read them.
 	if command, ok := joinCommand(message.Text); ok && message.SourceSession != "" {
 		return l.cfg.Joined.deliver(ctx, command, message.SourceSession)
 	}
