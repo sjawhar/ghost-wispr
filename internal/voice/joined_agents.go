@@ -35,6 +35,12 @@ const DefaultJoinPointerInterval = 60 * time.Second
 // later, and Envoy must not hold its delivery on the registry.
 const joinLookupWait = 5 * time.Second
 
+// envoyCallWait bounds one call a round makes to Envoy, a registry read or
+// a send. A round holds the roster's lock, which a join, a leave and a
+// meeting's end wait on, and the end is work the unit's stop waits for, so
+// no call of a round may hang on the network.
+const envoyCallWait = 10 * time.Second
+
 // goneAfterLastSeen is how long after an Envoy session last registered Envoy
 // reports it gone, so it is when an agent that went away stopped listening.
 // A page would otherwise list it for a meeting it could not hear.
@@ -46,7 +52,7 @@ type JoinedStore interface {
 	LeaveJoinedAgent(agent string, at time.Time) (bool, error)
 	OpenJoinedAgents() ([]storage.JoinedAgent, error)
 	JoinedAgentsOwedAPointer() ([]storage.JoinedAgent, error)
-	JoinedAgentsOf(sessionID string) ([]storage.JoinedAgent, error)
+
 	BindJoinedAgent(id int64, sessionID string) error
 	SetJoinedAgentTitle(id int64, title string) error
 	NoteJoinedAgentPointer(id int64, toMs int64) error
@@ -75,14 +81,16 @@ type JoinedAgentsConfig struct {
 	// PublicURL is the unit's own address, where an agent reads the lines a
 	// pointer names.
 	PublicURL string
-	// Interval is how often an agent may get a pointer; 0 is
-	// DefaultJoinPointerInterval.
+	// Interval is how often a round runs, measured from a round's own
+	// start; 0 is DefaultJoinPointerInterval. An agent gets at most one
+	// pointer in a round, so two of its pointers can be closer than this
+	// by up to a round's length.
 	Interval time.Duration
-	// EnvoyOpen reports whether the unit's Envoy session is open. The unit
-	// keeps one answer to that question (UnheardNotices.Open), which the
-	// roster reads rather than keeping a second: a round holds its sends
-	// while the session is closed, as the notices of the messages the room
-	// never heard wait for it. nil sends whenever a round comes.
+	// EnvoyOpen reports whether the unit's Envoy session is open, which the
+	// envoyLifetime that owns that session answers (cmd/ghost-wispr). The
+	// roster keeps no second answer: a round holds its sends while the
+	// session is closed, and the round after it opens carries them. nil
+	// sends whenever a round comes.
 	EnvoyOpen func() bool
 	// Clock is the roster's time and its timer; nil uses the wall clock.
 	Clock LoopTime
@@ -102,18 +110,20 @@ type JoinedAgents struct {
 	mu sync.Mutex
 }
 
-// NewJoinedAgents is the roster cfg describes.
-func NewJoinedAgents(cfg JoinedAgentsConfig) *JoinedAgents {
-	if cfg.Logf == nil {
-		cfg.Logf = log.Printf
+// NewJoinedAgents is the roster cfg describes. It keeps a copy of cfg, so a
+// change to cfg after this call reaches no round.
+func NewJoinedAgents(cfg *JoinedAgentsConfig) *JoinedAgents {
+	roster := &JoinedAgents{cfg: *cfg}
+	if roster.cfg.Logf == nil {
+		roster.cfg.Logf = log.Printf
 	}
-	if cfg.Clock == nil {
-		cfg.Clock = WallClock{}
+	if roster.cfg.Clock == nil {
+		roster.cfg.Clock = WallClock{}
 	}
-	if cfg.Interval <= 0 {
-		cfg.Interval = DefaultJoinPointerInterval
+	if roster.cfg.Interval <= 0 {
+		roster.cfg.Interval = DefaultJoinPointerInterval
 	}
-	return &JoinedAgents{cfg: cfg}
+	return roster
 }
 
 // joinCommand reads text as a join or a leave, and reports false for every
@@ -148,9 +158,6 @@ func (r *JoinedAgents) deliver(ctx context.Context, command, agent string) error
 // leave one row. It listens to the recorder session that records now, and to
 // the next one that is not a test session when none does.
 func (r *JoinedAgents) Join(ctx context.Context, agent string) error {
-	if r == nil {
-		return nil
-	}
 	title := r.lookupTitle(ctx, agent)
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -169,9 +176,6 @@ func (r *JoinedAgents) Join(ctx context.Context, agent string) error {
 // pointer: it asked to go, so it needs no word of the lines it did not wait
 // for.
 func (r *JoinedAgents) Leave(agent string) error {
-	if r == nil {
-		return nil
-	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	left, err := r.cfg.Store.LeaveJoinedAgent(agent, r.now())
@@ -201,43 +205,49 @@ func (r *JoinedAgents) SessionEnded(ctx context.Context, sessionID string) {
 	}
 }
 
-// JoinedAgentsOf are the agents that listen or listened to recorder session
-// sessionID, as its page lists them.
-func (r *JoinedAgents) JoinedAgentsOf(sessionID string) ([]storage.JoinedAgent, error) {
-	if r == nil {
-		return nil, nil
-	}
-	return r.cfg.Store.JoinedAgentsOf(sessionID)
-}
-
-// Run sends the pointers, one round in each interval, until ctx ends. Its
-// first round sweeps before it sends: a join whose recorder session ended
-// while the unit was down, which the start's recovery has just ended
+// Run sends the pointers until ctx ends: a round in each interval, measured
+// from the round's own start, and at most one pointer to an agent in a
+// round. Two pointers to one agent can therefore be closer than an interval
+// by up to a round's length (INFRA-9984's plan, "Decisions that refine the
+// approved design"). An agent gets a pointer only when lines arrived, so at
+// the 60 s default it spends at most 60 turns in an hour of talk.
+//
+// Its first round sweeps before it sends: a join whose recorder session
+// ended while the unit was down, which the start's recovery has just ended
 // (storage.SQLiteStore.RecoverStaleSessions), gets its last pointer and no
 // pointer of a later meeting.
+//
+// Measuring from the start, not the end, keeps a slow round from pushing a
+// line past R3's window. A round that outlasts its own interval is already
+// due when it returns; the unit then waits a whole interval rather than
+// running rounds back to back, because a round holds the roster's lock,
+// which a join, a leave and a meeting's end each wait on.
 func (r *JoinedAgents) Run(ctx context.Context) {
-	if r == nil {
-		return
-	}
 	for {
+		due, timer := r.armRound()
 		r.Round(ctx)
-		if !r.wait(ctx) {
+		select {
+		case <-due:
+			r.cfg.Logf("voice: a pointer round took longer than %s, so the next one waits a whole interval", r.cfg.Interval)
+			due, timer = r.armRound()
+		default:
+		}
+		select {
+		case <-due:
+			if ctx.Err() != nil {
+				return
+			}
+		case <-ctx.Done():
+			timer.Stop()
 			return
 		}
 	}
 }
 
-// wait holds until the next round is due, and reports false once ctx ended.
-func (r *JoinedAgents) wait(ctx context.Context) bool {
+// armRound starts the wait for the next round and gives back what ends it.
+func (r *JoinedAgents) armRound() (chan struct{}, interface{ Stop() bool }) {
 	due := make(chan struct{})
-	timer := r.cfg.Clock.AfterFunc(r.cfg.Interval, func() { close(due) })
-	select {
-	case <-due:
-		return ctx.Err() == nil
-	case <-ctx.Done():
-		timer.Stop()
-		return false
-	}
+	return due, r.cfg.Clock.AfterFunc(r.cfg.Interval, func() { close(due) })
 }
 
 // Round is one pointer round: it ends each join whose meeting has ended or
@@ -245,9 +255,6 @@ func (r *JoinedAgents) wait(ctx context.Context) bool {
 // sends a pointer to each agent whose meeting stored lines since its last,
 // and sends again each last pointer Envoy has not stored.
 func (r *JoinedAgents) Round(ctx context.Context) {
-	if r == nil {
-		return
-	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	// The sweep writes the store alone, so it runs whether or not the unit's
@@ -257,7 +264,7 @@ func (r *JoinedAgents) Round(ctx context.Context) {
 	if !r.envoyOpen() {
 		return
 	}
-	r.dropGoneLocked(ctx)
+	r.readAgentsLocked(ctx)
 	r.bindWaitingLocked()
 	r.sendPointersLocked(ctx)
 	r.sendOwedLocked(ctx)
@@ -336,6 +343,12 @@ func (r *JoinedAgents) endJoinLocked(a *storage.JoinedAgent, at time.Time, reaso
 // stored after the pointer before it, and the stored time of the newest of
 // them. With none, the range is empty at the previous pointer's to_ms, and
 // the pointer still goes.
+//
+// It reads to the end of the meeting's lines, with no bound of its own, and
+// must: no round follows to name a line it left out, since the range is
+// fixed here and sent again unchanged. The meeting can store no more lines:
+// its end sealed it before the hook runs (session.Manager.endSession). A
+// round's pointers leave the millisecond that runs; this one does not.
 func (r *JoinedAgents) lastRange(a *storage.JoinedAgent) *storage.OwedPointer {
 	owed := &storage.OwedPointer{SinceMs: a.SinceMs, ToMs: a.SinceMs}
 	lines, err := r.cfg.Store.SegmentsInRange(a.SessionID, a.SinceMs, math.MaxInt64)
@@ -350,11 +363,13 @@ func (r *JoinedAgents) lastRange(a *storage.JoinedAgent) *storage.OwedPointer {
 	return owed
 }
 
-// dropGoneLocked ends each join whose Envoy session Envoy reports gone, and
-// drops the last pointer it is owed: no send can place it any more. Envoy
-// reports a session gone an hour after it last registered, which is when the
-// agent stopped listening.
-func (r *JoinedAgents) dropGoneLocked(ctx context.Context) {
+// readAgentsLocked asks Envoy about each joined agent: it ends the join of
+// one Envoy reports gone and drops the last pointer it is owed, since no
+// send can place that any more, and it writes the Envoy session title of
+// each one still there, which a meeting's page lists. Envoy reports a
+// session gone an hour after it last registered, which is when the agent
+// stopped listening.
+func (r *JoinedAgents) readAgentsLocked(ctx context.Context) {
 	rows, err := r.open()
 	if err != nil {
 		return
@@ -368,7 +383,7 @@ func (r *JoinedAgents) dropGoneLocked(ctx context.Context) {
 	for _, set := range [][]storage.JoinedAgent{rows, owed} {
 		for i := range set {
 			a := &set[i]
-			info, err := r.cfg.Envoy.Lookup(ctx, a.Agent)
+			info, err := r.lookup(ctx, a.Agent)
 			if err != nil {
 				r.cfg.Logf("voice: read the Envoy session of the joined %s: %v", a.Agent, err)
 				continue
@@ -524,7 +539,9 @@ type pointer struct {
 // agent stopped or without a receiver still stored it: the agent reads it
 // from its cursor when it runs again.
 func (r *JoinedAgents) send(ctx context.Context, p pointer) error {
-	_, err := r.cfg.Envoy.Send(ctx, &envoy.SendRequest{
+	send, cancel := context.WithTimeout(ctx, envoyCallWait)
+	defer cancel()
+	_, err := r.cfg.Envoy.Send(send, &envoy.SendRequest{
 		Target:         p.agent,
 		Message:        r.pointerText(p),
 		Reply:          envoy.ReplyNone,
@@ -571,13 +588,23 @@ func (r *JoinedAgents) pointerText(p pointer) string {
 // the range when its stored time, rounded down to the millisecond, is after
 // since and not after until. reader names the agent for the unit's log; it
 // grants nothing and changes no range.
+//
+// The parameters are written in the range's own order, not url.Values's
+// sorted one, so an agent and the acceptance step read the address they
+// expect (TestAPointerNamesTheRangeInTheAddress). The reader is escaped
+// because envoy.ValidSessionID allows & and =, which a raw id would carry
+// into the query as a second parameter.
 func (r *JoinedAgents) address(p pointer) string {
-	query := url.Values{
-		"since":  {fmt.Sprint(p.since)},
-		"until":  {fmt.Sprint(p.to)},
-		"reader": {p.agent},
-	}
-	return fmt.Sprintf("%s/api/sessions/%s/segments?%s", strings.TrimSuffix(r.cfg.PublicURL, "/"), p.sessionID, query.Encode())
+	return fmt.Sprintf("%s/api/sessions/%s/segments?since=%d&until=%d&reader=%s",
+		strings.TrimSuffix(r.cfg.PublicURL, "/"), p.sessionID, p.since, p.to, url.QueryEscape(p.agent))
+}
+
+// lookup reads one agent's Envoy session for a round, bounded so that a
+// registry that does not answer cannot hold the roster's lock.
+func (r *JoinedAgents) lookup(ctx context.Context, agent string) (envoy.SessionInfo, error) {
+	read, cancel := context.WithTimeout(ctx, envoyCallWait)
+	defer cancel()
+	return r.cfg.Envoy.Lookup(read, agent)
 }
 
 // lineCount writes how many lines a pointer names.

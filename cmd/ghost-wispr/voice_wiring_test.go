@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	api "github.com/deepgram/deepgram-go-sdk/v3/pkg/api/listen/v1/websocket/interfaces"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
@@ -468,4 +470,18 @@ func TestLiveOptionsCarryTheWakeKeyterms(t *testing.T) {
 // reaches a real speaker (ALSA's "default" can be a sound server elsewhere).
 func noSpeaker(string) (audio.PlaybackStream, int, error) {
 	return nil, 0, context.Canceled
+}
+
+// TestTheShippedPointerIntervalIsTheRostersDefault fails if the span the
+// settings ship and the span the roster falls back to drift apart. Each is
+// declared in its own package — the roster cannot read the config, and the
+// config must not pull the voice in — so this is where the two meet.
+func TestTheShippedPointerIntervalIsTheRostersDefault(t *testing.T) {
+	shipped, _, err := config.Load(filepath.Join(t.TempDir(), "no-such-config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := shipped.ParsedJoinPointerInterval(); got != voice.DefaultJoinPointerInterval {
+		t.Errorf("the settings ship %s and the roster falls back to %s; they are one span", got, voice.DefaultJoinPointerInterval)
+	}
 }

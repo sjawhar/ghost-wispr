@@ -50,4 +50,8 @@ const (
 	ComponentStatusPaused       = "paused"
 	ComponentStatusResuming     = "resuming"
 	ComponentStatusStalled      = "stalled"
+
+	LeaveMessage      = "leave message"
+	LeaveMeetingEnded = "meeting ended"
+	LeaveSessionGone  = "session gone"
 )

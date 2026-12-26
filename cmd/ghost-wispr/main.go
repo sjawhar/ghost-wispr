@@ -1975,7 +1975,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		// unit was down ends at the first round. The start's recovery of
 		// the meetings a crash left open has returned by here
 		// (recoverStaleSessions), so that round reads them ended.
-		joined := voice.NewJoinedAgents(voice.JoinedAgentsConfig{
+		joined := voice.NewJoinedAgents(&voice.JoinedAgentsConfig{
 			Store:     store,
 			Envoy:     agents,
 			Recording: joinedRecording(manager),
