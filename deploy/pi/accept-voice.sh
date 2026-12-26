@@ -159,8 +159,9 @@ Steps:
                       UNKNOWN naming it and makes none of its real reads.
   agent-send-state    a test Envoy session sends the voice a message while nothing records. Envoy
                       must answer that sender the state connected and the recipient state live, and
-                      the voice must then tell that session that nobody heard the message. Changes
-                      nothing.
+                      the voice must then tell that session that nobody heard the message. It
+                      starts, stops and restarts no unit and writes no .env; it sends the voice one
+                      message, and refuses while a meeting records.
   ask-agent           ask "Ghost Wispr test agent" in --question, then play --go-ahead for its reply
                       and an unsolicited message. Needs --request-words and --rig-mic.
   write-acts          file, comment, put notes, ask and undo through the loopback.
@@ -235,9 +236,9 @@ Options:
   --played-seconds S  measure-echo: the Jabra's speech with nobody reading (default $played_seconds)
   --unit NAME         run the step on the user unit NAME as it runs, such as ghost-wispr-branch.service,
                       the pull request's build that deploy/pi/branch-run.sh starts. Only states,
-                      reach and agent-send-state run with --unit, and the last two change nothing
-                      on the unit; every other step prints UNKNOWN: it runs against the release
-                      after the merge.
+                      reach and agent-send-state run with --unit, and the last two write nothing on
+                      the unit; every other step prints UNKNOWN: it runs against the release after
+                      the merge.
                       The driver never starts, stops or restarts a unit and never writes .env: each
                       setting the step would write there must be in NAME's environment already
                       (branch-run.sh --env), or the step prints UNKNOWN naming it, by its name and the
@@ -4146,14 +4147,17 @@ step_agent_send_state() {
       || unknown "agent-send-state: the hub did not take the message, and named no state: $(http_says)"
     note "agent-send-state: the hub did not take the message ($(http_says)), and named the sender a state"
   fi
-  if [[ -z $send_state || -z $send_recipient_state ]]; then
-    unknown "agent-send-state: the hub's answer names the sender no state (state ${send_state:-none}, recipient state ${send_recipient_state:-none}), so what Envoy tells a sender is not known"
+  # The hub names no recipient state where it answers no_receiver (its listener omits the field),
+  # so a missing one decides nothing by itself: only an answer that names no state at all leaves
+  # the step unable to judge.
+  if [[ -z $send_state ]]; then
+    unknown "agent-send-state: the hub's answer names the sender no state (recipient state ${send_recipient_state:-none}), so what Envoy tells a sender is not known"
   fi
   if [[ $send_state == connected && $send_recipient_state == live ]]; then
     pass "agent-send-state: Envoy answered the sender state $send_state, recipient state $send_recipient_state"
   else
     printf 'FAIL: agent-send-state: Envoy answered the sender state %s, recipient state %s, want connected and live: the voice takes no message into its conversation, as a session that registers no delivery mode does\n' \
-      "$send_state" "$send_recipient_state"
+      "$send_state" "${send_recipient_state:-none}"
     step_failed=true
   fi
   if ! probe_step received $(($(now_ms) + event_timeout * 1000)); then

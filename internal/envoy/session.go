@@ -646,6 +646,30 @@ func (s *Session) flushResume() {
 	}
 }
 
+// dispatchBody is the words a person typed, where source and payload are a
+// Dispatch delivery. Dispatch carries the body inside an event frame,
+// {"event":{"payload":{"body":...}},"delivery":{...}}, which the listener's
+// own client reads the same way (@sjawhar/pi-envoy, readDispatchPayload). A
+// host that says what it is given out loud, as Ghost Wispr's voice does, would
+// otherwise say that JSON in the room. A payload that is no such frame, or
+// that carries no body, is left as it came, so no message is lost.
+func dispatchBody(source, payload string) (string, bool) {
+	if source != "dispatch" && source != "dispatch-repair" {
+		return "", false
+	}
+	var frame struct {
+		Event struct {
+			Payload struct {
+				Body string `json:"body"`
+			} `json:"payload"`
+		} `json:"event"`
+	}
+	if err := json.Unmarshal([]byte(payload), &frame); err != nil || frame.Event.Payload.Body == "" {
+		return "", false
+	}
+	return frame.Event.Payload.Body, true
+}
+
 // handle answers one relay message: a probe done at once, a frame that does
 // not decode done (a redelivery cannot fix it), and a frame received, then
 // progress every progressEvery while Deliver holds it, then done once Deliver
@@ -666,6 +690,7 @@ func (s *Session) handle(header nats.Header, data []byte, respond func(string)) 
 	respond("received")
 	var envelope struct {
 		EventID        string `json:"event_id"`
+		Source         string `json:"source"`
 		SourceSession  string `json:"source_session"`
 		Topic          string `json:"topic"`
 		InReplyTo      string `json:"in_reply_to"`
@@ -689,6 +714,9 @@ func (s *Session) handle(header nats.Header, data []byte, respond func(string)) 
 	}
 	if envelope.Payload != "" {
 		message.Text = envelope.Payload
+	}
+	if body, ok := dispatchBody(envelope.Source, message.Text); ok {
+		message.Text = body
 	}
 	if message.SourceSession == "" && envelope.Sender != nil {
 		message.SourceSession = envelope.Sender.SessionID

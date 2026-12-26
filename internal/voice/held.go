@@ -93,6 +93,13 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 	sessionID := l.sessionNow()
 	if !found && sessionID == "" {
 		l.logf("voice: message %s from %s arrived with no recording meeting", message.EventID, message.SourceSession)
+		if message.SourceSession == "" {
+			// A person's Dispatch message names no sender session, so there is
+			// nobody to tell. A notice to nobody fails, and an unacknowledged
+			// frame comes again for ever, with the resume point pinned below it.
+			l.logf("voice: message %s names no sender, so nobody can be told that nobody heard it", message.EventID)
+			return nil
+		}
 		return l.notice(ctx, message, "No meeting is recording on the office recorder, so nobody heard this message")
 	}
 	if rec == nil {

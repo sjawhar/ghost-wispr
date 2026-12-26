@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -382,6 +383,51 @@ func TestFramesAnswered(t *testing.T) {
 	session.handle(probe, nil, func(body string) { replies = append(replies, body) })
 	if strings.Join(replies, ",") != "done" {
 		t.Fatalf("replies to a probe = %q, want done", replies)
+	}
+}
+
+// TestADispatchFrameIsDeliveredAsThePersonsWords fails if a person's Dispatch
+// message reaches the host as the JSON frame Dispatch sends. Dispatch carries
+// the words inside an event frame, {"event":{"payload":{"body":...}},
+// "delivery":{...}}, which the listener's own client reads the same way
+// (@sjawhar/pi-envoy, readDispatchPayload). A host that says its messages out
+// loud, as Ghost Wispr's voice does, would otherwise say the JSON in the room.
+// A frame with no body, a payload that is no frame, and a message from any
+// other source are all left as they came.
+func TestADispatchFrameIsDeliveredAsThePersonsWords(t *testing.T) {
+	_, server := newFakeListener(t)
+	var got []Message
+	session := testSession(t, server, func(_ context.Context, m *Message) error { got = append(got, *m); return nil }, nil)
+	ignore := func(string) {}
+	// One message of a person's Dispatch conversation, and one comment on an
+	// issue, in the shape the listener's client parses.
+	message := `{"event":{"type":"message.created","issue_key":null,"payload":{"id":"msg-1","body":"Wispr, are you there?"}},"delivery":{"attempt":1,"mode":"steer","id":"msg-1"}}`
+	comment := `{"event":{"type":"comment.created","issue_key":"INFRA-1","payload":{"id":"c-1","body":"Please read this one out."}},"delivery":{"attempt":2,"mode":"steer","comment_id":"c-1","target":"t"}}`
+	noBody := `{"event":{"type":"ask.answered","payload":{"id":"a-1"}},"delivery":{"attempt":1}}`
+	for seq, row := range []struct {
+		name, source, payload, want string
+	}{
+		{"a person's message", "dispatch", message, "Wispr, are you there?"},
+		{"a person's comment", "dispatch", comment, "Please read this one out."},
+		{"a repaired delivery", "dispatch-repair", message, "Wispr, are you there?"},
+		{"a frame with no body", "dispatch", noBody, noBody},
+		{"a payload that is no frame", "dispatch", "not json at all", "not json at all"},
+		{"another source's payload", "agent", message, message},
+	} {
+		envelope, err := json.Marshal(map[string]any{
+			"event_id": "evt-" + row.name, "source": row.source, "source_session": "agent-7",
+			"payload_summary": "summary", "payload": row.payload,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		session.handle(frame(strconv.Itoa(seq+1), "stream-D"), envelope, ignore)
+		if len(got) != seq+1 {
+			t.Fatalf("%s: the host was given %d messages, want %d", row.name, len(got), seq+1)
+		}
+		if text := got[seq].Text; text != row.want {
+			t.Errorf("%s: the host was given %q, want %q", row.name, text, row.want)
+		}
 	}
 }
 

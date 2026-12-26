@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -20,7 +19,6 @@ import (
 // the room (deploy/pi/accept-voice.sh, the agent-send-state step).
 func TestTheVoiceRegistersInADeliveryMode(t *testing.T) {
 	runParallel(t)
-	natsURL, _ := localNATS(t)
 	registered := make(chan []string, 4)
 	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && r.URL.Path == "/v1/interests/subscribe" {
@@ -38,21 +36,7 @@ func TestTheVoiceRegistersInADeliveryMode(t *testing.T) {
 		_, _ = fmt.Fprint(w, `{}`)
 	}))
 	defer hub.Close()
-	open := func(ctx context.Context, l *envoy.Listener, cfg *envoy.SessionConfig) (envoySession, error) {
-		local := *cfg
-		local.NATSURL = natsURL
-		return envoy.OpenSession(ctx, l, &local)
-	}
-	stop, err := startEnvoySession(context.Background(), hub.URL, envoy.EnvoyState{SessionID: "steer-test"}, discardLogger,
-		envoyOpener{open: open}, nil, func(envoySession) {})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		ctx, cancel := context.WithTimeout(context.Background(), testWait)
-		defer cancel()
-		stop(ctx)
-	}()
+	openVoiceSession(t, hub.URL, newNonceNATS(t), envoy.EnvoyState{SessionID: "steer-test"}, envoyOpener{})
 	select {
 	case capabilities := <-registered:
 		if !slices.Contains(capabilities, "steer") {

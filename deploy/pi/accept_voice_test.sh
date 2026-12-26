@@ -2536,7 +2536,10 @@ def curl(args):
             # The one message of the agent-send-state step, from its test Envoy session to the
             # voice, in the body the unit's own client sends (internal/envoy, Session.Send). The
             # answer's state is what the voice's registration makes of it: connected, or the
-            # no_receiver of a release whose voice advertises no delivery mode (send-no-receiver).
+            # no_receiver a release whose voice advertises no delivery mode gets. The hub names a
+            # recipient state beside connected and none beside no_receiver, as its listener writes
+            # them (sjawhar/legion, cmd/listener/api.go, and its plain_send_no_receiver_test.go,
+            # which pins 200 with the state alone).
             if not isinstance(data, dict) or data.get("source_session") != "probe-session" \
                     or data.get("target_session") != db_row("voice_envoy_session_id") \
                     or not data.get("message") or not data.get("idempotency_key") \
@@ -2547,15 +2550,17 @@ def curl(args):
                 return served(500, {"error": "the hub lost the message"})
             # A refusal names the state, and no recipient state: that is the body the unit's own
             # client models (internal/envoy, ListenerError, which reads error, reason and state).
-            # So the step reads one of the two it needs, and says it cannot judge.
             if "send-refused-state" in SCENARIO:
                 return served(503, {"error": "the voice takes no message",
                                     "reason": "the session advertises no delivery mode",
                                     "state": "no_receiver"})
             sent = {"event_id": "evt-send-1"}
             if "send-no-state" not in SCENARIO:
-                sent["state"] = "no_receiver" if "send-no-receiver" in SCENARIO else "connected"
-                sent["recipient_state"] = "gone" if "send-recipient-gone" in SCENARIO else "live"
+                if "send-no-receiver" in SCENARIO:
+                    sent["state"] = "no_receiver"
+                else:
+                    sent["state"] = "connected"
+                    sent["recipient_state"] = "gone" if "send-recipient-gone" in SCENARIO else "live"
             return served(200, sent)
         if path.startswith("v1/registry/"):
             session = path.rsplit("/", 1)[1]
@@ -2591,6 +2596,9 @@ def curl(args):
         # no-listener-ready: a build from before /api/status said whether the listener is ready.
         if "no-listener-ready" not in SCENARIO:
             status["listener_ready"] = listener_ready()
+        # status-no-session: a build whose /api/status does not say whether a session is active.
+        if "status-no-session" in SCENARIO:
+            del status["active_session_id"]
         # status-truncated and status-garbage: from the third status read after the resume (the first
         # two are the resume's own wait for capturing and start_listener_run's read) until the listener
         # is ready, the answer says listener_ready true but is broken: cut short, which curl prints and
@@ -3494,7 +3502,9 @@ EOF
 declare -A branch_env=()
 # initial_saved[NAME]: the saved capture state a case starts with, 1 (closed) by default, or 2
 # (listening). alt_config[NAME]: the content of deploy/alt.yaml, a second config beside ghost-wispr.yaml.
-declare -A initial_saved=() alt_config=()
+# no_envoy_session[NAME]: the case's database holds no voice_envoy_session_id, as a unit that never
+# opened an Envoy session leaves it.
+declare -A initial_saved=() alt_config=() no_envoy_session=()
 new_case() {
   local dir="$root/$1" env=${2:-$original_env} name unit=ghost-wispr.service scenario=
   mkdir -p "$dir/state" "$dir/tmp" "$dir/deploy" "$dir/asound/card3/pcm0p/sub0" "$dir/run/ghost-wispr-branch"
@@ -3532,8 +3542,9 @@ connection = sqlite3.connect(sys.argv[1])
 connection.execute("PRAGMA journal_mode=WAL")
 connection.execute("CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
 connection.execute("INSERT INTO app_state(key, value) VALUES(?, ?)", ("capture_paused", sys.argv[2]))
-connection.execute("INSERT INTO app_state(key, value) VALUES(?, ?)", ("voice_envoy_session_id", "pi-session-1"))
-connection.commit()' "$dir/ghost-wispr.db" "${initial_saved[$1]:-1}"
+if not sys.argv[3]:
+    connection.execute("INSERT INTO app_state(key, value) VALUES(?, ?)", ("voice_envoy_session_id", "pi-session-1"))
+connection.commit()' "$dir/ghost-wispr.db" "${initial_saved[$1]:-1}" "${no_envoy_session[$1]:-}"
   if [[ -n ${branch_env[$1]+set} ]]; then
     printf '%s\n' "${branch_env[$1]}" >"$dir/state/branch.env"
     unit=ghost-wispr-branch.service scenario=${3:-}
@@ -4273,18 +4284,34 @@ check_ask_agent_cases() {
 # voice's notice that nobody heard it. The step changes nothing on the unit, so each case checks
 # that too. send-no-receiver is the check's negative control, the state the hub gives the sender of
 # a message to a voice that registers no delivery mode, as the release before this change does.
+# send_state_scenarios: the scenario of each case that runs the step with the fixture of the same
+# name, so that run and check name the same list once.
+readonly send_state_scenarios=(no-receiver recipient-gone no-state refused refused-state no-notice
+  wrong-notice other-sender no-register no-session-id)
 run_send_state_cases() {
   local send_args="--step agent-send-state --event-timeout 10" scenario
   # shellcheck disable=SC2086
   launch send-state send-state '' -- $send_args
-  for scenario in no-receiver recipient-gone no-state refused refused-state no-notice wrong-notice \
-    other-sender no-register no-session-id; do
+  for scenario in "${send_state_scenarios[@]}"; do
     # shellcheck disable=SC2086
     launch "send-state-$scenario" "send-state,send-$scenario" '' -- $send_args
   done
   # A meeting records, so the voice would hold the message and tell its sender nothing.
   # shellcheck disable=SC2086
   launch send-state-recording send-state,session-active '' -- $send_args
+  # A build whose /api/status does not say whether a session is active.
+  # shellcheck disable=SC2086
+  launch send-state-no-status-field send-state,status-no-session '' -- $send_args
+  # A unit that never opened an Envoy session, so its database names none.
+  no_envoy_session[send-state-no-voice-session]=yes
+  # shellcheck disable=SC2086
+  launch send-state-no-voice-session send-state '' -- $send_args
+  # A unit whose own config names no Envoy hub: it loads alt.yaml, which has no voice.envoy_url,
+  # and its environment names none either.
+  branch_env[send-state-no-hub]=GHOST_WISPR_CONFIG=alt.yaml
+  alt_config[send-state-no-hub]=${config_yaml/$'  envoy_url: http://envoy.example:9020\n'/}
+  # shellcheck disable=SC2086
+  launch send-state-no-hub send-state '' -- $send_args --unit ghost-wispr-branch.service
   # The step on the pull request's build that branch-run.sh runs in the release's place: its test
   # Envoy session is that unit's own binary, with that unit's environment alone.
   branch_env[send-state-unit]='GHOST_WISPR_VOICE_ENVOY_URL=http://envoy.example:9020'
@@ -4301,16 +4328,14 @@ expect_only_send() {
     || check_failed "$1: the step sent [$(tr '\n' ' ' <<<"$posts")], want the one message to the hub"
 }
 
-# expect_sent_nothing NAME: the step sent no message at all. A log with no request in it is no
-# pass: every case reads /api/status, so the fake curl logged something.
+# expect_sent_nothing NAME: the step sent no message and played nothing. A log with no request in
+# it is no pass: every case reads /api/status, so the fake curl logged something.
 expect_sent_nothing() {
-  local log="$root/$1/state/curl.log" posts
-  if [[ ! -s $log ]]; then
+  if [[ ! -s $root/$1/state/curl.log ]]; then
     check_failed "$1: the fake curl logged no request, so what the step sent is not known"
     return
   fi
-  posts=$(grep '^POST ' "$log")
-  [[ -z $posts ]] || check_failed "$1: the step sent $(tr '\n' ' ' <<<"$posts")"
+  expect_nothing_sent "$1"
 }
 
 check_send_state_cases() {
@@ -4328,23 +4353,26 @@ check_send_state_cases() {
     [[ $probe_run == *"$flag"* ]] \
       || check_failed "send-state: the driver ran the test Envoy session as [${probe_run:-nothing}], without $flag"
   done
-  # The negative control of c-connected: the hub tells the sender that the voice takes no message,
-  # as it does for a voice that registers no delivery mode. The step fails on the state it read.
+  # The negative control of c-connected, in the hub's own shape: a voice that registers no delivery
+  # mode gets 200 with the state alone and no recipient state, so a step that took a missing
+  # recipient state for an unreadable answer would print UNKNOWN and the control could never fail.
   expect_rc send-state-no-receiver 1
-  expect_line send-state-no-receiver 'FAIL: agent-send-state: Envoy answered the sender state no_receiver, recipient state live, want connected and live'
+  expect_line send-state-no-receiver 'FAIL: agent-send-state: Envoy answered the sender state no_receiver, recipient state none, want connected and live'
   expect_no_line send-state-no-receiver 'PASS: agent-send-state: Envoy answered'
+  expect_no_line send-state-no-receiver 'UNKNOWN: agent-send-state:'
+  # A recipient state the hub does name, and that is not live. The hub's answer for a gone
+  # recipient is not pinned here; the case pins that the step reads the field and wants live.
   expect_rc send-state-recipient-gone 1
   expect_line send-state-recipient-gone 'FAIL: agent-send-state: Envoy answered the sender state connected, recipient state gone, want connected and live'
-  # An answer that names no state, and a refusal that names none, decide nothing.
+  # Only an answer that names no state at all leaves the step unable to judge.
   expect_rc send-state-no-state 2
-  expect_line send-state-no-state "UNKNOWN: agent-send-state: the hub's answer names the sender no state (state none, recipient state none)"
+  expect_line send-state-no-state "UNKNOWN: agent-send-state: the hub's answer names the sender no state (recipient state none)"
   expect_rc send-state-refused 2
   expect_line send-state-refused 'UNKNOWN: agent-send-state: the hub did not take the message, and named no state: 500 the hub lost the message'
-  # A refusal names the state and no recipient state, so the step says what it read and that it
-  # cannot judge it, rather than failing the voice on half an answer.
-  expect_rc send-state-refused-state 2
+  # A refusal that names a state is judged on it, after a NOTE that the hub took no message.
+  expect_rc send-state-refused-state 1
   expect_line send-state-refused-state 'NOTE: agent-send-state: the hub did not take the message (503 the voice takes no message), and named the sender a state'
-  expect_line send-state-refused-state "UNKNOWN: agent-send-state: the hub's answer names the sender no state (state no_receiver, recipient state none)"
+  expect_line send-state-refused-state 'FAIL: agent-send-state: Envoy answered the sender state no_receiver, recipient state none, want connected and live'
   expect_no_line send-state-refused-state 'PASS: agent-send-state: Envoy answered'
   # The voice says nothing, says it from another Envoy session, or says something that is no notice:
   # the state it read still passes, so the two readings are independent.
@@ -4368,11 +4396,24 @@ check_send_state_cases() {
   expect_line send-state-recording 'REFUSED: a session is active: session-0; run the step outside a meeting'
   expect_no_line send-state-recording 'PASS: agent-send-state:'
   expect_sent_nothing send-state-recording
+  # The three readings the step cannot make: a status that does not say whether a session is
+  # active, a unit that opened no Envoy session, and a unit whose config names no hub. Each reports
+  # what it could not read, and none of them sends.
+  expect_rc send-state-no-status-field 1
+  expect_line send-state-no-status-field 'REFUSED: /api/status does not say whether a session is active (no active_session_id)'
+  expect_sent_nothing send-state-no-status-field
+  expect_rc send-state-no-voice-session 1
+  expect_line send-state-no-voice-session 'FAIL: agent-send-state: the unit has no Envoy session id (voice_envoy_session_id in '
+  expect_sent_nothing send-state-no-voice-session
+  # The step names the hub before it reads anything, so this case alone made no request at all,
+  # which is what its empty log must say.
+  expect_rc send-state-no-hub 2
+  expect_line send-state-no-hub 'UNKNOWN: agent-send-state: the unit names no Envoy hub URL (voice.envoy_url or GHOST_WISPR_VOICE_ENVOY_URL)'
+  [[ ! -s $root/send-state-no-hub/state/curl.log ]] \
+    || check_failed "send-state-no-hub: the step made a request before it knew a hub: $(tr '\n' ' ' <"$root/send-state-no-hub/state/curl.log")"
   # No case starts, stops or restarts a unit, writes .env or changes the saved capture state.
-  for name in send-state send-state-no-receiver send-state-recipient-gone send-state-no-state \
-    send-state-refused send-state-refused-state send-state-no-notice send-state-wrong-notice \
-    send-state-other-sender send-state-no-register send-state-no-session-id send-state-recording \
-    send-state-unit; do
+  for name in send-state send-state-recording send-state-no-status-field send-state-no-voice-session \
+    send-state-no-hub send-state-unit "${send_state_scenarios[@]/#/send-state-}"; do
     expect_units_kept "$name"
     [[ $(saved_row "$root/$name") == 1 ]] \
       || check_failed "$name: the saved capture state is $(saved_row "$root/$name"), want 1"
