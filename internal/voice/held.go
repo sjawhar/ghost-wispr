@@ -207,6 +207,14 @@ func (l *Loop) retryHeldContext(ctx context.Context, item *storage.VoiceItem) er
 }
 
 func (l *Loop) notice(ctx context.Context, m *envoy.Message, text string) error {
+	if m.SourceSession == "" {
+		// A person's Dispatch message names no sender session, so there is
+		// nobody to tell. A notice to nobody fails, and a message the voice
+		// does not take comes again for ever, with the Envoy session's resume
+		// point pinned below it.
+		l.logf("voice: message %s names no sender, so nobody can be told that nobody heard it", m.EventID)
+		return nil
+	}
 	if l.cfg.Notice == nil {
 		return errors.New("voice: no Envoy notice sender")
 	}

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -382,6 +383,127 @@ func TestFramesAnswered(t *testing.T) {
 	session.handle(probe, nil, func(body string) { replies = append(replies, body) })
 	if strings.Join(replies, ",") != "done" {
 		t.Fatalf("replies to a probe = %q, want done", replies)
+	}
+}
+
+// TestADispatchFrameIsDeliveredAsThePersonsWords fails if a person's Dispatch
+// message reaches the host as the JSON frame Dispatch sends. Dispatch carries
+// the words inside an event frame, {"event":{"payload":{"body":...}},
+// "delivery":{...}}, which the listener's own client reads the same way
+// (@sjawhar/pi-envoy, readDispatchPayload). A host that says its messages out
+// loud, as Ghost Wispr's voice does, would otherwise say the JSON in the room.
+// A frame with no body, a payload that is no frame, and a message from any
+// other source are all left as they came.
+func TestADispatchFrameIsDeliveredAsThePersonsWords(t *testing.T) {
+	_, server := newFakeListener(t)
+	var got []Message
+	session := testSession(t, server, func(_ context.Context, m *Message) error { got = append(got, *m); return nil }, nil)
+	ignore := func(string) {}
+	// One message of a person's Dispatch conversation, and one comment on an
+	// issue, in the shape the listener's client parses.
+	message := `{"event":{"type":"message.created","issue_key":null,"payload":{"id":"msg-1","body":"Wispr, are you there?"}},"delivery":{"attempt":1,"mode":"steer","id":"msg-1"}}`
+	comment := `{"event":{"type":"comment.created","issue_key":"INFRA-1","payload":{"id":"c-1","body":"Please read this one out."}},"delivery":{"attempt":2,"mode":"steer","comment_id":"c-1","target":"t"}}`
+	noBody := `{"event":{"type":"ask.answered","payload":{"id":"a-1"}},"delivery":{"attempt":1}}`
+	// A body of white space alone, and one Dispatch cut at its limit, which it
+	// says beside the body. The property these rows hold is that a Dispatch
+	// frame is never spoken raw, given the summary the hub always sends: a
+	// frame whose fields are not the types the hub sends gives that summary,
+	// never the JSON. The one frame with no summary, which the hub's envelope
+	// schema refuses to send, is the row "an event with no body and no
+	// summary" below. Each summary row wants the rendered text, which holds no
+	// brace, so a frame that leaked would fail on the text itself.
+	blank := `{"event":{"type":"message.created","payload":{"id":"msg-2","body":"  \n "}},"delivery":{"attempt":1}}`
+	cut := func(flag string) string {
+		return `{"event":{"type":"message.created","payload":{"id":"msg-3","body":"The first half","body_truncated":` + flag + `}},"delivery":{"attempt":1}}`
+	}
+	// A frame whose event, payload or body is the given JSON, in place of the
+	// object or string the hub sends.
+	event := func(value string) string { return `{"event":` + value + `,"delivery":{"attempt":1}}` }
+	payloadOf := func(value string) string { return event(`{"type":"message.created","payload":` + value + `}`) }
+	bodyOf := func(value string) string { return payloadOf(`{"id":"msg-4","body":` + value + `}`) }
+	const rendered = "A person wrote to the room."
+	// A frame nested deeper than encoding/json reads, which gives up past
+	// 10,000 levels: in a field this reading never looks at, in the event, in
+	// the payload and in the body. The depths are the ones a review measured
+	// against the head before this one, where each was spoken raw.
+	deep := func(levels int) string { return strings.Repeat("[", levels) + strings.Repeat("]", levels) }
+	extraAt := func(levels int) string {
+		return `{"event":{"type":"message.created","payload":{"id":"msg-5","body":"The words."}},"extra":` + deep(levels) + `}`
+	}
+	eventAt := func(levels int) string { return `{"event":` + deep(levels) + `}` }
+	payloadAt := func(levels int) string { return `{"event":{"payload":` + deep(levels) + `}}` }
+	bodyAt := func(levels int) string { return `{"event":{"payload":{"body":` + deep(levels) + `}}}` }
+	for seq, row := range []struct {
+		name, source, payload, summary, want string
+	}{
+		{"a person's message", "dispatch", message, "summary", "Wispr, are you there?"},
+		{"a person's comment", "dispatch", comment, "summary", "Please read this one out."},
+		{"an event with no body", "dispatch", noBody, "An ask was answered.", "An ask was answered."},
+		{"an event with no body and no summary", "dispatch", noBody, "", noBody},
+		{"a body of white space alone", "dispatch", blank, "A person wrote.", "A person wrote."},
+		{"a body Dispatch cut at its limit", "dispatch", cut("true"), "summary", "The first half (the message was cut here)"},
+		{"a cut flag that is not cut", "dispatch", cut("false"), "summary", "The first half"},
+		{"a cut flag that is a string", "dispatch", cut(`"true"`), "summary", "The first half"},
+		{"a cut flag that is a number", "dispatch", cut("1"), "summary", "The first half"},
+		{"a cut flag that is null", "dispatch", cut("null"), "summary", "The first half"},
+		{"a cut flag that is another word", "dispatch", cut(`"yes"`), "summary", "The first half"},
+		{"an event that is a string", "dispatch", event(`"words"`), rendered, rendered},
+		{"an event that is an array", "dispatch", event(`[1,2]`), rendered, rendered},
+		{"an event that is a number", "dispatch", event("7"), rendered, rendered},
+		{"an event that is null", "dispatch", event("null"), rendered, rendered},
+		{"a payload that is a string", "dispatch", payloadOf(`"words"`), rendered, rendered},
+		{"a payload that is an array", "dispatch", payloadOf(`[1,2]`), rendered, rendered},
+		{"a payload that is a number", "dispatch", payloadOf("7"), rendered, rendered},
+		{"a payload that is null", "dispatch", payloadOf("null"), rendered, rendered},
+		{"a body that is a number", "dispatch", bodyOf("7"), rendered, rendered},
+		{"a body that is an object", "dispatch", bodyOf(`{"text":"words"}`), rendered, rendered},
+		{"a body that is an array", "dispatch", bodyOf(`["words"]`), rendered, rendered},
+		{"a body that is null", "dispatch", bodyOf("null"), rendered, rendered},
+		{"a body that is a boolean", "dispatch", bodyOf("true"), rendered, rendered},
+		{"an event key of another case", "dispatch", `{"Event":{"payload":{"body":"Wispr, hello."}}}`, "summary", "Wispr, hello."},
+		{"the key itself beside another case of it", "dispatch",
+			`{"Event":{"payload":{"body":"the other case"}},"event":{"payload":{"body":"the key itself"}}}`, "summary", "the key itself"},
+		{"two keys of other cases and no exact one", "dispatch",
+			`{"Event":{"payload":{"body":"the capital"}},"EVENT":{"payload":{"body":"the shout"}}}`, "summary", "the shout"},
+		{"an unrelated field 9999 deep", "dispatch", extraAt(9999), rendered, "The words."},
+		{"an unrelated field 10000 deep", "dispatch", extraAt(10000), rendered, rendered},
+		{"an unrelated field 10001 deep", "dispatch", extraAt(10001), rendered, rendered},
+		{"an unrelated field 12000 deep", "dispatch", extraAt(12000), rendered, rendered},
+		{"an event 9998 deep", "dispatch", eventAt(9998), rendered, rendered},
+		{"an event 10000 deep", "dispatch", eventAt(10000), rendered, rendered},
+		{"an event 10001 deep", "dispatch", eventAt(10001), rendered, rendered},
+		{"an event 12000 deep", "dispatch", eventAt(12000), rendered, rendered},
+		{"a payload 9998 deep", "dispatch", payloadAt(9998), rendered, rendered},
+		{"a payload 10000 deep", "dispatch", payloadAt(10000), rendered, rendered},
+		{"a payload 12000 deep", "dispatch", payloadAt(12000), rendered, rendered},
+		{"a body 9998 deep", "dispatch", bodyAt(9998), rendered, rendered},
+		{"a body 10000 deep", "dispatch", bodyAt(10000), rendered, rendered},
+		{"a body 10001 deep", "dispatch", bodyAt(10001), rendered, rendered},
+		{"a body 12000 deep", "dispatch", bodyAt(12000), rendered, rendered},
+		{"a frame behind a byte order mark", "dispatch", "\ufeff" + message, rendered, rendered},
+		{"a frame behind white space", "dispatch", " \n\t" + message, rendered, "Wispr, are you there?"},
+		{"a payload that is a top-level array", "dispatch",
+			`[{"event":{"payload":{"body":"in an array"}}}]`, rendered, `[{"event":{"payload":{"body":"in an array"}}}]`},
+		{"a payload that is a person's plain words", "dispatch", "Wispr, this is not JSON.", rendered, "Wispr, this is not JSON."},
+		{"a payload that names no event", "dispatch", `{"foo":"bar"}`, "summary", `{"foo":"bar"}`},
+		{"a payload that is no frame", "dispatch", "not json at all", "summary", "not json at all"},
+		{"another source's payload", "agent", message, "summary", message},
+		{"a source that is not Dispatch's", "dispatch-repair", message, "summary", message},
+	} {
+		envelope, err := json.Marshal(map[string]any{
+			"event_id": "evt-" + row.name, "source": row.source, "source_session": "agent-7",
+			"payload_summary": row.summary, "payload": row.payload,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		session.handle(frame(strconv.Itoa(seq+1), "stream-D"), envelope, ignore)
+		if len(got) != seq+1 {
+			t.Fatalf("%s: the host was given %d messages, want %d", row.name, len(got), seq+1)
+		}
+		if text := got[seq].Text; text != row.want {
+			t.Errorf("%s: the host was given %q, want %q", row.name, text, row.want)
+		}
 	}
 }
 
