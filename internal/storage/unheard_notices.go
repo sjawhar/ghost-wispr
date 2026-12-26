@@ -42,22 +42,32 @@ type UnheardNotice struct {
 // does not commit leaves both undone. A message the voice said is held no
 // more (ClearHeldResult), so it gets no notice.
 //
-// Unlike queueLifecycleEvent, this queues for a test session too: the notice
-// answers the agent's own message, and holds no word of the meeting.
+// A test recorder session queues none, as it sends no other event
+// (queueLifecycleEvent): nothing of it leaves the unit.
 func queueUnheardNotices(tx *sql.Tx, sessionID string) error {
 	what := fmt.Sprintf("queue the notices of the held messages of session %s", sessionID)
 	rows, err := tx.Query(`SELECT target, event_id FROM voice_record
 		WHERE session_id = ? AND held != 0 AND kind = 'reply'
-		  AND COALESCE(target, '') != '' AND COALESCE(event_id, '') != ''`, sessionID)
+		  AND COALESCE(target, '') != '' AND COALESCE(event_id, '') != ''
+		  AND EXISTS (SELECT 1 FROM sessions WHERE id = ? AND test_session = 0)`, sessionID, sessionID)
 	if err != nil {
 		return fmt.Errorf("%s: %w", what, err)
 	}
 	defer func() { _ = rows.Close() }()
 	var notices []UnheardNotice
 	for rows.Next() {
+		// target and event_id are nullable (voiceRecordSchema), and
+		// optionalText writes NULL for "", so a plain string scan would fail
+		// on a held reply that has neither, and its error would take the
+		// session's end down with it.
 		var notice UnheardNotice
-		if err := rows.Scan(&notice.Target, &notice.EventID); err != nil {
+		var target, eventID sql.NullString
+		if err := rows.Scan(&target, &eventID); err != nil {
 			return fmt.Errorf("%s: %w", what, err)
+		}
+		notice.Target, notice.EventID = target.String, eventID.String
+		if notice.Target == "" || notice.EventID == "" {
+			continue
 		}
 		notices = append(notices, notice)
 	}
@@ -96,12 +106,10 @@ func (s *SQLiteStore) PendingUnheardNotices() ([]UnheardNotice, error) {
 			return nil, fmt.Errorf("scan a queued unheard notice: %w", err)
 		}
 		// A row an older build queued carries no time until the open's
-		// backfill dates it; one no clock wrote is left at the zero time,
-		// which retires that notice rather than stopping every other.
-		if queuedAt != "" {
-			if notice.QueuedAt, err = time.Parse(voiceRecordTime, queuedAt); err != nil {
-				notice.QueuedAt = time.Time{}
-			}
+		// backfill dates it, and one no clock wrote cannot be read: the zero
+		// time retires that notice rather than stopping every other.
+		if notice.QueuedAt, err = time.Parse(voiceRecordTime, queuedAt); err != nil {
+			notice.QueuedAt = time.Time{}
 		}
 		notices = append(notices, notice)
 	}

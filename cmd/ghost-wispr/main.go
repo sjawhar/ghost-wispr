@@ -1947,14 +1947,13 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			ctx: ctx, url: cfg.Voice.EnvoyURL, store: store, logger: appLogger, deliver: voiceHooks.Deliver,
 			opener: envoyOpener{hub: envoyCredential},
 		}
-		// The agent adapter the exchange loop's functions and the notices
-		// below send through: Dispatch's reads, the meeting record's and
-		// wispr_state use it too.
+		// The exchange loop's functions: Dispatch's reads, the meeting record's
+		// and wispr_state. An agent whose held message the room never heard is
+		// told so once the unit's Envoy session is open, and the notices this
+		// start's recovery queued wait for that open, so the wiring comes
+		// before it.
 		agents := newUnitAgents(&cfg, voiceEnvoy, appLogger)
-		// An agent whose held message the room never heard is told so once
-		// the unit's Envoy session is open. The notices this start's recovery
-		// queued wait for that open, so the wiring comes before it.
-		notices := voice.NewUnheardNotices(store, agents.noticeOnce, nil)
+		notices := voice.NewUnheardNotices(store, agents.noticeOnce, nil, nil)
 		wireUnheardNotices(voiceEnvoy, manager, notices)
 		followVoiceEnabled(&voiceHooks, voiceEnvoy)(&cfg)
 		onConfigChange(cfgStore, followVoiceEnabled(&voiceHooks, voiceEnvoy))

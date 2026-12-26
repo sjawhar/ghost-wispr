@@ -49,8 +49,8 @@ type LoopConfig struct {
 	Notify func(kind, sessionID string)
 	Notice func(context.Context, string, string, string) error
 	// Unheard sends the queued notices of the held messages the room never
-	// heard, at each session's end (UnheardNotices); nil sends none.
-	Unheard *UnheardNotices
+	// heard, at each session's end (NewUnheardNotices); nil sends none.
+	Unheard *Outbox
 	// Clock supplies the time and timers; nil uses the wall clock (WallClock).
 	Clock LoopTime
 	// Logf is where the loop logs its lines (a replay's redacted output);
@@ -503,10 +503,13 @@ func (l *Loop) MidAnswerGaps() int64 {
 // joins nothing. The end's write queued a notice for each held message the
 // room never heard (storage.SQLiteStore.EndSession), and the senders get
 // them once the loop has let go of the meeting. It runs as work the stop
-// waits for (session.Manager.SetSessionEndedHook), so a send may hold it.
+// waits for (session.Manager.SetSessionEndedHook), so a send may hold it,
+// and it sends under a context the loop's own close does not cancel: at
+// shutdown the recorder session ends after the voice has closed, while the
+// unit's Envoy session is still open.
 func (l *Loop) SessionEnded(sessionID string) {
 	l.dropEndedSession(sessionID)
-	l.cfg.Unheard.Send(l.ctx)
+	l.cfg.Unheard.Send(context.WithoutCancel(l.ctx))
 }
 
 func (l *Loop) dropEndedSession(sessionID string) {

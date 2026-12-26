@@ -20,18 +20,7 @@ import (
 func TestAQueuedNoticeGoesOutOnTheOpenedEnvoySession(t *testing.T) {
 	runParallel(t)
 	store := voiceStore(t)
-	if err := store.CreateSession("meeting", time.Now().UTC()); err != nil {
-		t.Fatal(err)
-	}
-	if _, inserted, err := store.AddVoiceItem(storage.VoiceItem{
-		SessionID: "meeting", Kind: "reply", At: time.Now().UTC(), Text: "The bridge is ready.",
-		EventID: "event-1", Target: "worker", Held: true,
-	}); err != nil || !inserted {
-		t.Fatalf("hold the worker's message: inserted %v, %v", inserted, err)
-	}
-	if err := store.EndSession("meeting", time.Now().UTC(), "", ""); err != nil {
-		t.Fatal(err)
-	}
+	queueUnheardNotice(t, store, "meeting", "worker", "event-1")
 	queued, err := store.PendingUnheardNotices()
 	if err != nil || len(queued) != 1 {
 		t.Fatalf("the end queued %v, %v; want the worker's notice", queued, err)
@@ -44,7 +33,7 @@ func TestAQueuedNoticeGoesOutOnTheOpenedEnvoySession(t *testing.T) {
 		}}}
 	t.Cleanup(func() { lifetime.Stop(context.Background()) })
 	agents := &unitAgents{lifetime: lifetime}
-	notices := voice.NewUnheardNotices(store, agents.noticeOnce, nil)
+	notices := voice.NewUnheardNotices(store, agents.noticeOnce, nil, nil)
 	wireUnheardNotices(lifetime, runNow{}, notices)
 	// Control: the notice waits while the voice has no Envoy session, and
 	// the unit still owes it.
@@ -87,7 +76,7 @@ func TestAClosedEnvoySessionHoldsTheNotices(t *testing.T) {
 		}}}
 	t.Cleanup(func() { lifetime.Stop(context.Background()) })
 	queue := &readCountingQueue{SQLiteStore: store}
-	notices := voice.NewUnheardNotices(queue, (&unitAgents{lifetime: lifetime}).noticeOnce, nil)
+	notices := voice.NewUnheardNotices(queue, (&unitAgents{lifetime: lifetime}).noticeOnce, nil, nil)
 	wireUnheardNotices(lifetime, runNow{}, notices)
 	lifetime.followEnabled(true)
 	waitUntil(t, "the Envoy session open", func() bool { return lifetime.current() != nil })
@@ -107,6 +96,51 @@ func TestAClosedEnvoySessionHoldsTheNotices(t *testing.T) {
 	// goes then.
 	lifetime.followEnabled(true)
 	waitUntil(t, "the notice sent once the session is open again", func() bool { return len(session.sends()) == 1 })
+}
+
+// TestAnOldRunsCloseLeavesTheNewSessionSending fails if the close of the run
+// a turn-off ended shuts the gate of the run the turn-on that followed
+// opened: the unit would hold every later notice although its session is
+// live. The close is held until the new run is open, as a slow stop holds
+// it.
+func TestAnOldRunsCloseLeavesTheNewSessionSending(t *testing.T) {
+	runParallel(t)
+	store := voiceStore(t)
+	session := &adapterSession{id: "pi"}
+	lifetime := &envoyLifetime{ctx: t.Context(), url: "http://127.0.0.1:1", store: voiceStore(t), logger: discardLogger,
+		opener: envoyOpener{open: func(context.Context, *envoy.Listener, *envoy.SessionConfig) (envoySession, error) {
+			return session, nil
+		}}}
+	t.Cleanup(func() { lifetime.Stop(context.Background()) })
+	notices := voice.NewUnheardNotices(store, (&unitAgents{lifetime: lifetime}).noticeOnce, nil, nil)
+	wireUnheardNotices(lifetime, runNow{}, notices)
+	opened := make(chan uint64, 2)
+	lifetime.whenOpened(func(generation uint64) { opened <- generation })
+	holding, release := make(chan struct{}), make(chan struct{})
+	var closes atomic.Int64
+	lifetime.whenClosed(func(uint64) {
+		if closes.Add(1) == 1 {
+			close(holding)
+			<-release
+		}
+	})
+	lifetime.followEnabled(true)
+	waitUntil(t, "the first run open", func() bool { return len(opened) == 1 })
+	off := make(chan struct{})
+	go func() { lifetime.followEnabled(false); close(off) }()
+	<-holding
+	lifetime.followEnabled(true)
+	waitUntil(t, "the second run open", func() bool { return len(opened) == 2 })
+	close(release)
+	<-off
+	if lifetime.current() == nil {
+		t.Fatal("control: the second run's session is not open")
+	}
+	queueUnheardNotice(t, store, "meeting", "worker", "event-1")
+	notices.Send(t.Context())
+	if sends := session.sends(); len(sends) != 1 {
+		t.Fatalf("the live session sent %+v, want the notice the old run's close must not have held", sends)
+	}
 }
 
 // readCountingQueue counts the reads of the notice queue, so a test can see
@@ -146,8 +180,8 @@ func TestAMeetingsEndSendsTheQueuedNoticesThroughTheStartedVoice(t *testing.T) {
 	runParallel(t)
 	store := voiceStore(t)
 	session := &adapterSession{id: "pi"}
-	notices := voice.NewUnheardNotices(store, (&unitAgents{lifetime: &envoyLifetime{run: &envoyRun{session: session}}}).noticeOnce, nil)
-	notices.EnvoyOpened(t.Context())
+	notices := voice.NewUnheardNotices(store, (&unitAgents{lifetime: &envoyLifetime{run: &envoyRun{session: session}}}).noticeOnce, nil, nil)
+	notices.EnvoyOpened(t.Context(), 1)
 	out := audio.NewOutput(audio.OutputConfig{Open: noSpeaker})
 	defer func() { _ = out.Close() }()
 	var link voiceLink

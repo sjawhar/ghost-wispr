@@ -250,8 +250,8 @@ type voiceDeps struct {
 	red         func() bool             // the light reads red and audio passes the gate
 	notify      func(kind, sessionID string)
 	notice      func(context.Context, string, string, string) error
-	notices     *voice.UnheardNotices // sends the queued notices of the messages the room never heard
-	waiting     voice.WaitingLight    // shows that something waits for a person; nil shows nothing
+	notices     *voice.Outbox      // sends the queued notices of the messages the room never heard
+	waiting     voice.WaitingLight // shows that something waits for a person; nil shows nothing
 }
 
 // waitingLED is the voice's waiting light on the blink(1)'s LED 2, which
@@ -264,12 +264,17 @@ func (l waitingLED) Off() { l.hardware.showWaiting(false) }
 // wireUnheardNotices sends the queued notices of the messages the room never
 // heard each time the unit's Envoy session opens, as work the stop waits for
 // (session.Manager.Go), and holds them while that session is closed. The
-// notices a start's recovery queued wait for the first open.
+// notices a start's recovery queued wait for the first open. It registers
+// its hooks beside any other user's, and each hook carries the run's
+// generation, so a close that arrives after the next run opened changes
+// nothing (internal/voice, Outbox).
 func wireUnheardNotices(envoySession *envoyLifetime, work interface {
 	Go(func(context.Context))
-}, notices *voice.UnheardNotices) {
-	envoySession.onOpened = func() { work.Go(notices.EnvoyOpened) }
-	envoySession.onClosed = notices.EnvoyClosed
+}, notices *voice.Outbox) {
+	envoySession.whenOpened(func(generation uint64) {
+		work.Go(func(ctx context.Context) { notices.EnvoyOpened(ctx, generation) })
+	})
+	envoySession.whenClosed(notices.EnvoyClosed)
 }
 
 // startVoice starts the exchange loop over the speaker output, and sets it on

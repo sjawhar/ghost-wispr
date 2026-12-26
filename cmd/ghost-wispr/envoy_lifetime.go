@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -19,12 +20,15 @@ type envoyLifetime struct {
 	deliver func(context.Context, *envoy.Message) error
 	// opener opens the session; its zero value opens it on Envoy.
 	opener envoyOpener
-	// onOpened runs each time the unit's Envoy session opens, once the
-	// session can be reached (current), and onClosed when its run stops: the
-	// notices of the messages the room never heard wait for an open session
-	// (internal/voice, UnheardNotices). Neither may block.
-	onOpened func()
-	onClosed func()
+	// openedHooks run each time the unit's Envoy session opens, once the
+	// session can be reached (current), and closedHooks each time its run
+	// stops. Each hook is told the run's generation, so a user of several
+	// of them tells an open or a close of a run it has left behind from one
+	// of the run it is in (internal/voice, Outbox). No hook may block: a
+	// close runs inside the stop's deadline.
+	hooksMu     sync.Mutex
+	openedHooks []func(generation uint64)
+	closedHooks []func(generation uint64)
 
 	// State operations serialize across runs, without holding mu while a store
 	// operation is blocked. A canceled run cannot write after a newer run.
@@ -32,15 +36,48 @@ type envoyLifetime struct {
 
 	mu       sync.Mutex
 	run      *envoyRun
+	runs     uint64 // the generation the last run got
 	enabled  bool
 	closed   bool
 	stopping sync.WaitGroup
 }
 
 type envoyRun struct {
-	cancel  context.CancelFunc
-	ready   chan func(context.Context)
-	session envoySession // guarded by envoyLifetime.mu
+	cancel context.CancelFunc
+	ready  chan func(context.Context)
+	// generation names this run among the lifetime's, so a hook tells its
+	// own run's open and close from a run it has left behind.
+	generation uint64
+	session    envoySession // guarded by envoyLifetime.mu
+}
+
+// whenOpened adds a hook that the open of each later run runs.
+func (l *envoyLifetime) whenOpened(hook func(generation uint64)) {
+	l.hooksMu.Lock()
+	defer l.hooksMu.Unlock()
+	l.openedHooks = append(l.openedHooks, hook)
+}
+
+// whenClosed adds a hook that the stop of each later run runs.
+func (l *envoyLifetime) whenClosed(hook func(generation uint64)) {
+	l.hooksMu.Lock()
+	defer l.hooksMu.Unlock()
+	l.closedHooks = append(l.closedHooks, hook)
+}
+
+// runHooks runs the open hooks, or the close hooks when opened is false,
+// for run generation.
+func (l *envoyLifetime) runHooks(opened bool, generation uint64) {
+	l.hooksMu.Lock()
+	hooks := l.closedHooks
+	if opened {
+		hooks = l.openedHooks
+	}
+	hooks = slices.Clone(hooks)
+	l.hooksMu.Unlock()
+	for _, hook := range hooks {
+		hook(generation)
+	}
 }
 
 type lifetimeState struct {
@@ -106,7 +143,8 @@ func (l *envoyLifetime) followEnabled(on bool) {
 	l.enabled = on
 	if on {
 		ctx, cancel := context.WithCancel(l.ctx)
-		run := &envoyRun{cancel: cancel, ready: make(chan func(context.Context), 1)}
+		l.runs++
+		run := &envoyRun{cancel: cancel, ready: make(chan func(context.Context), 1), generation: l.runs}
 		l.run = run
 		go l.start(ctx, run)
 		l.mu.Unlock()
@@ -163,11 +201,8 @@ func (l *envoyLifetime) start(ctx context.Context, run *envoyRun) {
 			return
 		}
 		run.session = session
-		opened := l.onOpened
 		l.mu.Unlock()
-		if opened != nil {
-			opened()
-		}
+		l.runHooks(true, run.generation)
 	})
 	if err != nil {
 		l.logger.Warn("envoy: cannot start session", "error", err)
@@ -176,12 +211,7 @@ func (l *envoyLifetime) start(ctx context.Context, run *envoyRun) {
 }
 
 func (l *envoyLifetime) stopRun(ctx context.Context, run *envoyRun) {
-	l.mu.Lock()
-	closed := l.onClosed
-	l.mu.Unlock()
-	if closed != nil {
-		closed()
-	}
+	l.runHooks(false, run.generation)
 	run.cancel()
 	select {
 	case stop := <-run.ready:
