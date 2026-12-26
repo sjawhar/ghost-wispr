@@ -38,8 +38,7 @@ func joinedStore() *apiStoreStub {
 	}
 }
 
-// joinedHooks answer with the agents by, agents of each recorder session, and
-// list none of any other.
+// joinedHooks lists, for each recorder session, the agents by names for it.
 func joinedHooks(by map[string][]JoinedAgent) *ControlHooks {
 	return &ControlHooks{JoinedAgents: func(sessionID string) []JoinedAgent { return by[sessionID] }}
 }
@@ -75,15 +74,15 @@ func joinedRows(t *testing.T, rr *httptest.ResponseRecorder) []map[string]any {
 // left: an open join has no leave time and no reason, and an agent that left
 // carries both.
 func TestJoinedAgentsListAnOpenJoinAndOneThatEnded(t *testing.T) {
-	left := joinedAt.Add(9 * time.Minute)
+	joinedLater, left := joinedAt.Add(time.Minute), joinedAt.Add(9*time.Minute)
 	hooks := joinedHooks(map[string][]JoinedAgent{joinedPage: {
 		{Agent: "session-listening", Title: "The agent that stayed", JoinedAt: joinedAt},
-		{Agent: "session-gone", Title: "The agent that left", JoinedAt: joinedAt, LeftAt: &left, LeaveReason: storage.LeaveMessage},
+		{Agent: "session-gone", Title: "The agent that left", JoinedAt: joinedLater, LeftAt: &left, LeaveReason: storage.LeaveMessage},
 	}})
 	got := joinedRows(t, serveJoinedAgents(t, joinedStore(), hooks, joinedPage))
 	want := []map[string]any{
 		{"agent": "session-listening", "title": "The agent that stayed", "joined_at": "2026-12-19T14:02:00Z", "left_at": nil, "leave_reason": ""},
-		{"agent": "session-gone", "title": "The agent that left", "joined_at": "2026-12-19T14:02:00Z", "left_at": "2026-12-19T14:11:00Z", "leave_reason": "leave message"},
+		{"agent": "session-gone", "title": "The agent that left", "joined_at": "2026-12-19T14:03:00Z", "left_at": "2026-12-19T14:11:00Z", "leave_reason": "leave message"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("the page lists %v, want %v", got, want)
@@ -91,12 +90,13 @@ func TestJoinedAgentsListAnOpenJoinAndOneThatEnded(t *testing.T) {
 }
 
 // TestJoinedAgentsListEachMergedSessionsAgents fails if a page leaves out the
-// agents of a session merged into it, lists them before its own, or lists an
-// agent of a session that is not on the page: a merged source keeps its own
-// joins, which no other page holds.
+// agents of a session merged into it, lists an agent of a session that is not
+// on the page, or lists them in any order but the one they joined in: a
+// merged source keeps its own joins, which no other page holds, and a reader
+// of a merged meeting reads one meeting.
 func TestJoinedAgentsListEachMergedSessionsAgents(t *testing.T) {
 	hooks := joinedHooks(map[string][]JoinedAgent{
-		joinedPage:      {{Agent: "session-of-the-page", Title: "On the page", JoinedAt: joinedAt}},
+		joinedPage:      {{Agent: "session-of-the-page", Title: "On the page", JoinedAt: joinedAt.Add(time.Minute)}},
 		joinedSource:    {{Agent: "session-of-the-source", Title: "On the merged source", JoinedAt: joinedAt}},
 		joinedElsewhere: {{Agent: "session-of-another", Title: "On another page", JoinedAt: joinedAt}},
 	})
@@ -104,8 +104,8 @@ func TestJoinedAgentsListEachMergedSessionsAgents(t *testing.T) {
 	for _, row := range joinedRows(t, serveJoinedAgents(t, joinedStore(), hooks, joinedPage)) {
 		listed = append(listed, row["agent"].(string))
 	}
-	if want := []string{"session-of-the-page", "session-of-the-source"}; !slices.Equal(listed, want) {
-		t.Fatalf("the page lists %v, want %v: its own session's agents, then each merged source's", listed, want)
+	if want := []string{"session-of-the-source", "session-of-the-page"}; !slices.Equal(listed, want) {
+		t.Fatalf("the page lists %v, want %v: the agents of its sessions, in the order they joined", listed, want)
 	}
 }
 
@@ -133,8 +133,8 @@ func TestJoinedAgentsListNobodyAsAnEmptyList(t *testing.T) {
 // anything but 404 naming the session read: the Pi step reads that 404 as
 // this unit having no such recorder session.
 func TestJoinedAgentsRefuseAnIdThatNamesNoSession(t *testing.T) {
-	if rr := serveJoinedAgents(t, joinedStore(), &ControlHooks{}, "..%2f"); rr.Code != http.StatusForbidden && rr.Code != http.StatusNotFound {
-		t.Errorf("an id that is not a session's answered %d, want 403 or 404", rr.Code)
+	if rr := serveJoinedAgents(t, joinedStore(), &ControlHooks{}, "not.a.session.id"); rr.Code != http.StatusForbidden {
+		t.Errorf("an id that is not a session's answered %d, want 403", rr.Code)
 	}
 	rr := serveJoinedAgents(t, joinedStore(), &ControlHooks{}, "20261225120000")
 	if rr.Code != http.StatusNotFound {

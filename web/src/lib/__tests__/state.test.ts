@@ -17,6 +17,7 @@ import {
 } from '../state.svelte'
 import {
   ComponentStatus,
+  LeaveReason,
   RefinementStatus,
   SummaryStatus,
   type JoinedAgent,
@@ -676,7 +677,7 @@ describe('joined agents', () => {
   const left: JoinedAgent = {
     ...listening,
     left_at: '2026-12-26T10:42:00Z',
-    leave_reason: 'meeting ended',
+    leave_reason: LeaveReason.MeetingEnded,
   }
   const url = '/api/sessions/s1/joined-agents'
 

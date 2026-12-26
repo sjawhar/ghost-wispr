@@ -346,12 +346,11 @@ export interface VoiceExchange {
 // An agent that listens, or listened, to a recorder session, from GET
 // /api/sessions/{id}/joined-agents: its Envoy session, that session's title
 // ('' until the unit has read one), when it joined, and, once it has left,
-// when and why (leave_reason: 'leave message', 'meeting ended' or 'session
-// gone'). left_at is null and leave_reason empty while the agent listens.
+// when and why. left_at is null and leave_reason '' while the agent listens.
 export interface JoinedAgent {
   agent: string
   title: string
   joined_at: string
   left_at: string | null
-  leave_reason: string
+  leave_reason: LeaveReason | ''
 }

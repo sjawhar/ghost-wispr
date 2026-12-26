@@ -1007,7 +1007,7 @@ func OpenAPISpec() map[string]any {
 			"/api/sessions/{id}/joined-agents": map[string]any{
 				"get": map[string]any{
 					"summary":     "List the agents that listen to a meeting",
-					"description": "Every agent that listens, or listened, to this recording session and to the sessions merged into it, whose page it now is: its Envoy session, that session's title, when it joined and, once it has left, when and why. The agents of this session come first, then those of each session merged into it, oldest join first within each. An agent that still listens has no leave time and no reason. The list is a reading: nothing here removes an agent.",
+					"description": "Every agent that listens, or listened, to this recording session and to the sessions merged into it, whose page it now is: its Envoy session, that session's title, when it joined and, once it has left, when and why. The agents come in the order they joined, across the sessions of the page. An agent that still listens has no leave time and no reason. The list is a reading: nothing here removes an agent.",
 					"tags":        []string{"sessions"},
 					"security":    apiSecurity,
 					"parameters": []map[string]any{

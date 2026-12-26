@@ -2,7 +2,7 @@ import { render, screen, within } from '@testing-library/svelte'
 import { afterEach, describe, expect, it } from 'vitest'
 import JoinedAgents from '../JoinedAgents.svelte'
 import { appState, resetState } from '../../lib/state.svelte'
-import type { JoinedAgent } from '../../lib/types'
+import { LeaveReason, type JoinedAgent } from '../../lib/types'
 
 const listening: JoinedAgent = {
   agent: 'agent-1',
@@ -17,7 +17,7 @@ const left: JoinedAgent = {
   title: 'Laptop helper',
   joined_at: '2026-12-26T10:07:00Z',
   left_at: '2026-12-26T10:42:00Z',
-  leave_reason: 'meeting ended',
+  leave_reason: LeaveReason.MeetingEnded,
 }
 
 const section = () => screen.queryByRole('region', { name: 'Agents in the meeting' })
@@ -73,7 +73,7 @@ describe('JoinedAgents', () => {
   // one Envoy session id, which a list keyed by that id alone refuses.
   it('lists both joins of an agent that joined the same meeting twice', () => {
     show('s1', [
-      { ...listening, left_at: '2026-12-26T10:20:00Z', leave_reason: 'leave message' },
+      { ...listening, left_at: '2026-12-26T10:20:00Z', leave_reason: LeaveReason.Message },
       { ...listening, joined_at: '2026-12-26T10:30:00Z' },
     ])
     render(JoinedAgents, { sessionId: 's1' })

@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import App from './App.svelte'
 import { resetConfigState } from './lib/config.svelte'
 import { applyEvent, resetState } from './lib/state.svelte'
-import type { VoiceExchange } from './lib/types'
+import { LeaveReason, type JoinedAgent, type VoiceExchange } from './lib/types'
 
 vi.mock('./lib/ws.svelte', () => ({
   connect: vi.fn(),
@@ -332,5 +332,83 @@ describe('App', () => {
       expect(within(record).getByText('It ships Friday.')).toBeTruthy()
     }
     expect(within(record).queryByText('running')).toBeNull()
+  })
+
+  // A session's page lists the agents that listened to it: the page reads
+  // them when the session opens, beside its voice record.
+  it('lists the agents that listened to a session when its page opens', async () => {
+    const session = {
+      id: 's1',
+      title: 'Standup',
+      started_at: '2026-12-26T10:00:00Z',
+      ended_at: '2026-12-26T10:45:00Z',
+      status: 'ended',
+      summary: '',
+      summary_status: 'pending',
+      summary_preset: 'default',
+      audio_path: '',
+    }
+    const agent: JoinedAgent = {
+      agent: 'agent-1',
+      title: 'Agents join a meeting',
+      joined_at: '2026-12-26T10:05:00Z',
+      left_at: '2026-12-26T10:45:00Z',
+      leave_reason: LeaveReason.MeetingEnded,
+    }
+    stubUnit(
+      rules,
+      {},
+      {
+        '/api/dates': ['2026-12-26'],
+        '/api/sessions?date=2026-12-26': [session],
+        '/api/sessions/s1': { session, segments: [] },
+        '/api/sessions/s1/joined-agents': [agent],
+      },
+    )
+    render(App)
+
+    await fireEvent.click(await screen.findByText('Standup'))
+    const agents = await screen.findByRole('region', { name: 'Agents in the meeting' })
+    expect(within(agents).getByText('Agents join a meeting')).toBeTruthy()
+  })
+
+  // The page that opens on a meeting under way reads its agents too, not only
+  // a session someone clicks.
+  it('reads the agents of the session under way when the page loads', async () => {
+    const fetchMock = stubUnit(
+      rules,
+      {},
+      {
+        '/api/status': {
+          paused: false,
+          capturing: true,
+          capture_state: '',
+          warnings: [],
+          active_session_id: 's1',
+          active_session_started_at: '2026-12-26T10:00:00Z',
+        },
+        '/api/sessions/s1': {
+          session: {
+            id: 's1',
+            title: '',
+            started_at: '2026-12-26T10:00:00Z',
+            status: 'active',
+            summary: '',
+            summary_status: 'pending',
+            summary_preset: 'default',
+            audio_path: '',
+          },
+          segments: [],
+        },
+        '/api/sessions/s1/joined-agents': [],
+      },
+    )
+    render(App)
+
+    await waitFor(() =>
+      expect(fetchMock.mock.calls.map(([input]) => String(input))).toContain(
+        '/api/sessions/s1/joined-agents',
+      ),
+    )
   })
 })
