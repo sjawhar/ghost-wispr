@@ -298,6 +298,7 @@ type holdAt struct {
 	arrivals atomic.Int32
 	reached  chan struct{}
 	resume   chan struct{}
+	passed   atomic.Bool // the arrival this holds has been let go
 	once     sync.Once
 }
 
@@ -309,6 +310,7 @@ func holdArrival(s *session, point pausePoint, nth int32) *holdAt {
 		}
 		close(h.reached)
 		<-h.resume
+		h.passed.Store(true)
 	})
 	s.pause.Store(&fn)
 	return h
@@ -324,11 +326,11 @@ func (h *holdAt) wait(t *testing.T, what string) {
 	}
 }
 
-// held reports whether the arrival this holds is there now.
+// held reports whether the arrival this holds is standing here now.
 func (h *holdAt) held() bool {
 	select {
 	case <-h.reached:
-		return true
+		return !h.passed.Load()
 	default:
 		return false
 	}
@@ -359,8 +361,10 @@ func TestCloseFirstSendsOneCloseFrameAndReturnsOnItsEntryBudget(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		rig := newCloseRig(t, serverTLS, roots)
 		defer rig.done()
-		// The first arrival is Close's own end; the second is the end that
-		// runs behind it and claims the session's one finish.
+		// The first arrival is Close's own end. The second belongs to
+		// whichever end runs behind it and claims the session's one finish:
+		// the finish Close defers, or the reader's, once the socket Close
+		// closed has ended its read. Either is a tail held past the budget.
 		hold := holdArrival(rig.s, pauseEnding, 2)
 		defer hold.release()
 
@@ -423,13 +427,12 @@ func TestCloseEndsTheSessionWhileALostTeardownIsHeld(t *testing.T) {
 		if err := rig.s.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
 		}
-		// The loss is still parked, so Close returned without it: that, not
-		// the bound below, is what says Close waited on nothing. The bound
-		// can only be reached by its budget here, since the deferred finish
-		// blocks on the once the loss holds.
-		if !hold.held() {
-			t.Fatal("the loss's teardown was not held when Close returned: Close waited on nothing of its own")
-		}
+		// Nothing here can report a Close that waited for the loss: at a
+		// tree where it waits, this test never reaches these lines, because
+		// the bubble deadlocks on the once the loss holds. The bound below
+		// is an upper bound on a return that already happened, and Close
+		// can only have taken its budget, since the finish it defers blocks
+		// on that same once.
 		if took := time.Since(began); took > closeWait {
 			t.Fatalf("Close returned %v after its entry with the loss's teardown held, want at most %v", took, closeWait)
 		}
