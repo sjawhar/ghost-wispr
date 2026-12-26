@@ -33,7 +33,12 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 	// voice's own request is still a join. Neither is a held result: no
 	// sound plays, LED 2 does not flash, and the meeting record keeps no
 	// row of it.
-	if command, ok := joinCommand(message.Text); ok {
+	//
+	// Only an agent's own session can join, so a message that names no
+	// sender takes the ordinary path: a person's Dispatch message names
+	// none (internal/envoy, dispatchText), and the room is meant to hear
+	// it, whatever its words are.
+	if command, ok := joinCommand(message.Text); ok && message.SourceSession != "" {
 		return l.cfg.Joined.deliver(ctx, command, message.SourceSession)
 	}
 	l.heldMu.Lock()
