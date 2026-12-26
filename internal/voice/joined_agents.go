@@ -298,7 +298,9 @@ func (r *JoinedAgents) sweepEndedMeetingsLocked() {
 			// join, and while it stays open the agent's every later JOIN is
 			// a silent success that adds no row, so it would hear nothing
 			// again. It is owed no last pointer: the address would name a
-			// meeting the unit no longer has.
+			// meeting the unit no longer has. Its leave time is the clock,
+			// not the meeting's end, which went with the row; no page can
+			// show it either, for the same reason.
 			if err := r.cfg.Store.EndJoinedAgent(a.ID, r.now(), storage.LeaveMeetingEnded, nil); err != nil {
 				r.cfg.Logf("voice: end the join of %s in the deleted meeting %q: %v", a.Agent, a.SessionID, err)
 				continue
