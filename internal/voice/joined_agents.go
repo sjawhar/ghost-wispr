@@ -442,12 +442,15 @@ func (r *JoinedAgents) sendPointersLocked(ctx context.Context) {
 		if a.SessionID != sessionID {
 			continue
 		}
-		// No upper bound: to_ms is the stored time of the newest line this
-		// pointer counts, never a clock reading, since a range that ended at
-		// a clock reading would leave out a line of a flush stored into the
-		// same millisecond after the read, and the next range starts above
-		// to_ms.
-		lines, err := r.cfg.Store.SegmentsInRange(sessionID, a.SinceMs, math.MaxInt64)
+		// A pointer counts no line stored in the millisecond that runs now.
+		// A flush appends its segments one by one, each stamped as it is
+		// written (session.Manager.flushBuffer), so two can share a
+		// millisecond; to_ms is the newest line counted and the next range
+		// starts above it, so a sibling written into that millisecond just
+		// after the read would fall in no range at all. A millisecond that
+		// has passed can gain no line, and one skipped here is named at the
+		// next round, inside R3's window.
+		lines, err := r.cfg.Store.SegmentsInRange(sessionID, a.SinceMs, r.now().UnixMilli()-1)
 		if err != nil {
 			r.cfg.Logf("voice: count the new lines of the meeting %q for %s: %v", sessionID, a.Agent, err)
 			continue

@@ -287,13 +287,16 @@ func (r *joinRig) beginEnd(id string) {
 }
 
 // say stores one line in recorder session id, at the clock's time, and
-// returns its stored time in Unix milliseconds.
+// returns its stored time in Unix milliseconds. The clock then leaves that
+// millisecond, as it does on the unit: a round counts no line of the
+// millisecond that runs now, since a flush can still write into it.
 func (r *joinRig) say(id, text string) int64 {
 	r.t.Helper()
 	at := r.clock.Now().UTC()
 	if err := r.store.AppendSegment(id, transcribe.Segment{Text: text, Timestamp: at}); err != nil {
 		r.t.Fatal(err)
 	}
+	r.clock.Advance(time.Millisecond)
 	return at.UnixMilli()
 }
 
