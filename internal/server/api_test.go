@@ -124,6 +124,10 @@ func (s *apiStoreStub) GetSegmentsInTimeRange(sessionID string, startTime, endTi
 	return result, nil
 }
 
+func (s *apiStoreStub) SegmentsInRange(sessionID string, _, _ int64) ([]transcribe.Segment, error) {
+	return nil, fmt.Errorf("apiStoreStub serves no range of session %s: drive a range read against a real store", sessionID)
+}
+
 func (s *apiStoreStub) GetDates() ([]string, error) {
 	return s.dates, nil
 }

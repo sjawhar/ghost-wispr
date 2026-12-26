@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"cmp"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -791,6 +792,50 @@ func (s *SQLiteStore) SegmentsBetween(sessionID string, from, to time.Time) ([]t
 		return nil, err
 	}
 	return transcriptSegments(stored), nil
+}
+
+// SegmentsInRange reads a session's final segments whose stored time, rounded
+// down to the millisecond, is after sinceMs and not after untilMs (both Unix
+// milliseconds), oldest first. It is SegmentsBetween's half-open twin: a
+// reader's ranges meet at an untilMs, so the exclusive lower bound gives a
+// line at that boundary to the earlier range alone. Both the bound and the
+// order are decided in Go on the stored time, not in SQL: julianday carries a
+// sub-millisecond error, and SQLite's parser rounds a time to the nearest
+// millisecond, so a line at x.999 ms would fall out of the range that ends at
+// x, and two lines inside one millisecond would order by the id, not the time.
+func (s *SQLiteStore) SegmentsInRange(sessionID string, sinceMs, untilMs int64) ([]transcribe.Segment, error) {
+	session, err := s.GetSession(sessionID)
+	if errors.Is(err, sql.ErrNoRows) || session.Status == SessionMerged {
+		return []transcribe.Segment{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(`SELECT `+segmentColumns+` FROM segments WHERE session_id = ?`, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("query segments in range for session %s: %w", sessionID, err)
+	}
+	stored, err := scanSegments(rows, "in range for session "+sessionID)
+	if err != nil {
+		return nil, err
+	}
+	segments := make([]transcribe.Segment, 0, len(stored))
+	for i := range stored {
+		ms := stored[i].Timestamp.UnixMilli()
+		if ms > sinceMs && ms <= untilMs {
+			segments = append(segments, stored[i].Segment)
+		}
+	}
+	// Order by the stored time the filter uses, then the id: julianday in SQL
+	// would tie two lines a fraction of a millisecond apart and fall back to
+	// the id, which a restore's reinsertion can leave in the wrong order.
+	slices.SortStableFunc(segments, func(a, b transcribe.Segment) int {
+		if c := a.Timestamp.Compare(b.Timestamp); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+	return segments, nil
 }
 
 // StoredSegments returns the session's segments with their storage

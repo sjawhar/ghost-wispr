@@ -12,6 +12,7 @@ import (
 	"maps"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -46,6 +47,7 @@ type SessionStore interface {
 	GetAllEmbeddings() ([]storage.StoredEmbedding, error)
 	GetSegments(sessionID string) ([]transcribe.Segment, error)
 	GetSegmentsInTimeRange(sessionID string, startTime, endTime float64) ([]transcribe.Segment, error)
+	SegmentsInRange(sessionID string, sinceMs, untilMs int64) ([]transcribe.Segment, error)
 	GetDates() ([]string, error)
 	UpdateTitle(sessionID, title string) error
 	// DeleteSession deletes the session and returns the audio_path its row
@@ -160,6 +162,17 @@ func configuredAudioDir(cfgStore *config.Store) func() string {
 		}
 		return cfgStore.Get().AudioDir
 	}
+}
+
+// maxLoggedReader bounds the reader a segments read records. An Envoy session
+// id is far shorter.
+const maxLoggedReader = 200
+
+// auditLogger writes its record whatever the settings' log_level says, by
+// wrapping the default handler as the authorization table's audit does
+// (NewAuthorizer). A segments read must leave a record at every level.
+func auditLogger() *slog.Logger {
+	return slog.New(unleveled{slog.Default().Handler()})
 }
 
 func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks, healthChecker HealthChecker, cfgStore *config.Store, embeddingClient embedding.Client) {
@@ -690,6 +703,43 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 			return
 		}
 
+		// A value the URL decoder refuses drops out of r.URL.Query(), which
+		// would turn an unreadable bound into no bound and widen the read.
+		query, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "the query could not be read: percent-escape each value, and separate parameters with &")
+			return
+		}
+		// The log sink keeps its newest entries in memory, so a caller cannot
+		// hold the unit's memory with one long reader.
+		reader := strings.TrimSpace(query.Get("reader"))
+		if len(reader) > maxLoggedReader {
+			reader = reader[:maxLoggedReader]
+		}
+
+		// Absent bounds leave the whole session: 0 drops nothing below it, and
+		// no upper bound caps it.
+		var sinceMs int64
+		untilMs := int64(math.MaxInt64)
+		sinceStr := strings.TrimSpace(query.Get("since"))
+		untilStr := strings.TrimSpace(query.Get("until"))
+		if sinceStr != "" {
+			v, err := strconv.ParseInt(sinceStr, 10, 64)
+			if err != nil {
+				writeJSONError(w, http.StatusBadRequest, "since must be a Unix millisecond timestamp")
+				return
+			}
+			sinceMs = v
+		}
+		if untilStr != "" {
+			v, err := strconv.ParseInt(untilStr, 10, 64)
+			if err != nil {
+				writeJSONError(w, http.StatusBadRequest, "until must be a Unix millisecond timestamp")
+				return
+			}
+			untilMs = v
+		}
+
 		// Get session to access speaker names
 		sess, err := store.GetSession(sessionID)
 		if err != nil {
@@ -701,15 +751,22 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 			return
 		}
 
-		// Get all segments for the session
-		segments, err := store.GetSegments(sessionID)
+		// reader names the reader for the record and grants nothing.
+		auditLogger().Info("segments read", "reader", reader, "session_id", sessionID, "since", sinceMs, "until", untilMs)
+
+		var segments []transcribe.Segment
+		if sinceStr != "" || untilStr != "" {
+			segments, err = store.SegmentsInRange(sessionID, sinceMs, untilMs)
+		} else {
+			segments, err = store.GetSegments(sessionID)
+		}
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("get segments: %v", err))
 			return
 		}
 
 		// Filter by speaker if specified
-		speaker := strings.TrimSpace(r.URL.Query().Get("speaker"))
+		speaker := strings.TrimSpace(query.Get("speaker"))
 		if speaker != "" {
 			filtered := make([]transcribe.Segment, 0, len(segments))
 			for i := range segments {

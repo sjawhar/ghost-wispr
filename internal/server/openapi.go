@@ -822,7 +822,7 @@ func OpenAPISpec() map[string]any {
 			"/api/sessions/{id}/segments": map[string]any{
 				"get": map[string]any{
 					"summary":     "Get session segments",
-					"description": "Get transcript segments for a session with optional speaker filter",
+					"description": "Get transcript segments for a session, with an optional speaker filter and an optional time range. since and until are Unix milliseconds: a segment is in the range when its stored time, rounded down to the millisecond, is greater than since and not greater than until, so two ranges that meet give each segment once. reader names the reader of the range for the unit's log; it grants nothing and changes no range.",
 					"tags":        []string{"sessions"},
 					"security":    apiSecurity,
 					"parameters": []map[string]any{
@@ -840,10 +840,34 @@ func OpenAPISpec() map[string]any {
 							"required":    false,
 							"schema":      map[string]any{"type": "string"},
 						},
+						{
+							"name":        "since",
+							"in":          "query",
+							"description": "Exclusive lower bound of the stored time, in Unix milliseconds",
+							"required":    false,
+							"schema":      map[string]any{"type": "integer", "format": "int64"},
+						},
+						{
+							"name":        "until",
+							"in":          "query",
+							"description": "Inclusive upper bound of the stored time, in Unix milliseconds",
+							"required":    false,
+							"schema":      map[string]any{"type": "integer", "format": "int64"},
+						},
+						{
+							"name":        "reader",
+							"in":          "query",
+							"description": "The reader's Envoy session id, for the unit's log; it grants nothing",
+							"required":    false,
+							"schema":      map[string]any{"type": "string"},
+						},
 					},
 					"responses": map[string]any{
 						"200": map[string]any{
 							"description": "Transcript segments",
+						},
+						"400": map[string]any{
+							"description": "since or until is not a Unix millisecond timestamp, or the query string could not be decoded",
 						},
 					},
 				},
