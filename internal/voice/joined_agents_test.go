@@ -1,0 +1,394 @@
+package voice
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/envoy"
+	"github.com/sjawhar/ghost-wispr/internal/fakeclock"
+	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/transcribe"
+)
+
+// sentPointer is one send the fake Envoy saw, read apart from its text.
+type sentPointer struct {
+	to, key, text string
+	at            time.Time
+}
+
+// field reads one labelled line of a pointer, "" when it has none.
+func (p sentPointer) field(name string) string {
+	for line := range strings.SplitSeq(p.text, "\n") {
+		if rest, found := strings.CutPrefix(line, name+": "); found {
+			return rest
+		}
+	}
+	return ""
+}
+
+// number reads one labelled line of a pointer as a number.
+func (p sentPointer) number(t *testing.T, name string) int64 {
+	t.Helper()
+	n, err := strconv.ParseInt(p.field(name), 10, 64)
+	if err != nil {
+		t.Fatalf("the pointer has no %s:\n%s", name, p.text)
+	}
+	return n
+}
+
+// joinEnvoy is Envoy as the roster's sends meet it: it stores one message
+// for every send under one idempotency key, and reports each session's
+// state. A send answers recipient, which Envoy's own answer carries.
+type joinEnvoy struct {
+	mu        sync.Mutex
+	now       func() time.Time
+	states    map[string]envoy.SessionInfo
+	stored    []sentPointer
+	sends     []sentPointer
+	fail      error
+	recipient envoy.SessionState
+	state     string
+}
+
+func newJoinEnvoy(now func() time.Time) *joinEnvoy {
+	return &joinEnvoy{now: now, states: map[string]envoy.SessionInfo{}, recipient: envoy.StateLive, state: "connected"}
+}
+
+// lives makes Envoy report agent live, with title.
+func (e *joinEnvoy) lives(agent, title string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.states[agent] = envoy.SessionInfo{SessionID: agent, State: envoy.StateLive, Title: title}
+}
+
+// gone makes Envoy report agent gone, last seen at lastSeen.
+func (e *joinEnvoy) gone(agent string, lastSeen time.Time) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.states[agent] = envoy.SessionInfo{SessionID: agent, State: envoy.StateGone, LastSeen: lastSeen}
+}
+
+// fails makes every send fail until it is called with nil.
+func (e *joinEnvoy) fails(err error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.fail = err
+}
+
+func (e *joinEnvoy) Lookup(_ context.Context, id string) (envoy.SessionInfo, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if info, known := e.states[id]; known {
+		return info, nil
+	}
+	return envoy.SessionInfo{SessionID: id, State: envoy.StateGone}, nil
+}
+
+func (e *joinEnvoy) Send(_ context.Context, request *envoy.SendRequest) (envoy.SendResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	sent := sentPointer{to: request.Target, key: request.IdempotencyKey, text: request.Message, at: e.now()}
+	e.sends = append(e.sends, sent)
+	if e.fail != nil {
+		return envoy.SendResult{}, e.fail
+	}
+	for _, held := range e.stored {
+		if held.key == sent.key {
+			return envoy.SendResult{RecipientState: e.recipient, State: e.state, Duplicate: true}, nil
+		}
+	}
+	e.stored = append(e.stored, sent)
+	return envoy.SendResult{RecipientState: e.recipient, State: e.state}, nil
+}
+
+// to are the pointers Envoy stored for agent, oldest first.
+func (e *joinEnvoy) to(agent string) []sentPointer {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var mine []sentPointer
+	for _, p := range e.stored {
+		if p.to == agent {
+			mine = append(mine, p)
+		}
+	}
+	return mine
+}
+
+// tries are the sends attempted for agent, stored or not.
+func (e *joinEnvoy) tries(agent string) int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	n := 0
+	for _, p := range e.sends {
+		if p.to == agent {
+			n++
+		}
+	}
+	return n
+}
+
+// joinRig is a roster over a real store, a fake Envoy and a test clock.
+type joinRig struct {
+	t      *testing.T
+	store  *storage.SQLiteStore
+	path   string
+	envoy  *joinEnvoy
+	clock  *fakeclock.Clock
+	roster *JoinedAgents
+
+	mu        sync.Mutex
+	recording string
+	open      bool
+}
+
+// newJoinRig is a roster whose Envoy session is open and that records
+// nothing yet. path, unless "", is where its store keeps its file, so a test
+// can build a second rig over it as a restart does.
+func newJoinRig(t *testing.T, path string) *joinRig {
+	t.Helper()
+	if path == "" {
+		path = filepath.Join(t.TempDir(), "ghost-wispr.db")
+	}
+	store, err := storage.NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	rig := &joinRig{t: t, store: store, path: path, open: true, clock: fakeclock.New(t, loopBase)}
+	rig.envoy = newJoinEnvoy(rig.clock.Now)
+	rig.roster = NewJoinedAgents(JoinedAgentsConfig{
+		Store:     store,
+		Envoy:     rig.envoy,
+		Recording: rig.nowRecording,
+		PublicURL: "https://unit.example.test",
+		Interval:  time.Minute,
+		EnvoyOpen: rig.envoyOpen,
+		Clock:     rig.clock,
+		Logf:      t.Logf,
+	})
+	return rig
+}
+
+func (r *joinRig) nowRecording() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.recording
+}
+
+func (r *joinRig) envoyOpen() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.open
+}
+
+// closeEnvoy and openEnvoy are the unit's Envoy session going and coming.
+// While it is closed a send cannot reach Envoy, so one made then is lost.
+func (r *joinRig) closeEnvoy() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.open = false
+	r.envoy.fails(errEnvoyDown)
+}
+
+func (r *joinRig) openEnvoy() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.open = true
+	r.envoy.fails(nil)
+}
+
+// restart is the unit coming up again on the same store, with a roster and
+// an Envoy that remember nothing.
+func (r *joinRig) restart() *joinRig {
+	r.t.Helper()
+	if err := r.store.Close(); err != nil {
+		r.t.Fatal(err)
+	}
+	return newJoinRig(r.t, r.path)
+}
+
+// recoverStaleSessions ends the recorder sessions a crash left open, as the
+// unit's start does before its roster's first round.
+func (r *joinRig) recoverStaleSessions() {
+	r.t.Helper()
+	if _, err := r.store.RecoverStaleSessions("", ""); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// record starts recorder session id and makes it the one recording.
+func (r *joinRig) record(id string) {
+	r.t.Helper()
+	if err := r.store.CreateSession(id, r.clock.Now()); err != nil {
+		r.t.Fatal(err)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.recording = id
+}
+
+// recordTest starts a test recorder session, whose words never leave the
+// unit, and makes it the one recording.
+func (r *joinRig) recordTest(id string) {
+	r.t.Helper()
+	if err := r.store.CreateTestSession(id, r.clock.Now()); err != nil {
+		r.t.Fatal(err)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.recording = id
+}
+
+// pause stops the recording without ending the session, as a pause does
+// before the end is written.
+func (r *joinRig) pause() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.recording = ""
+}
+
+// end ends recorder session id as the manager's end does: the write, then
+// the hook.
+func (r *joinRig) end(id string) {
+	r.t.Helper()
+	r.endWrite(id)
+	r.roster.SessionEnded(context.Background(), id)
+}
+
+// endWrite writes the end of recorder session id and leaves the hook unrun,
+// as an end does that the unit's stop or a crash cut off.
+func (r *joinRig) endWrite(id string) {
+	r.t.Helper()
+	if err := r.store.EndSession(id, r.clock.Now(), "", ""); err != nil {
+		r.t.Fatal(err)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.recording == id {
+		r.recording = ""
+	}
+}
+
+// beginEnd writes the end of the recorder session that records, and leaves
+// the manager still naming it, as the unit does from the moment an end
+// claims the session until it clears it.
+func (r *joinRig) beginEnd(id string) {
+	r.t.Helper()
+	if err := r.store.EndSession(id, r.clock.Now(), "", ""); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// say stores one line in recorder session id, at the clock's time, and
+// returns its stored time in Unix milliseconds.
+func (r *joinRig) say(id, text string) int64 {
+	r.t.Helper()
+	at := r.clock.Now().UTC()
+	if err := r.store.AppendSegment(id, transcribe.Segment{Text: text, Timestamp: at}); err != nil {
+		r.t.Fatal(err)
+	}
+	return at.UnixMilli()
+}
+
+// join is a JOIN from agent, as a delivery brings it.
+func (r *joinRig) join(agent string) {
+	r.t.Helper()
+	r.envoy.lives(agent, "agent "+agent)
+	if err := r.roster.deliver(context.Background(), joinText, agent); err != nil {
+		r.t.Fatalf("JOIN from %s: %v", agent, err)
+	}
+}
+
+// leave is a LEAVE from agent.
+func (r *joinRig) leave(agent string) {
+	r.t.Helper()
+	if err := r.roster.deliver(context.Background(), leaveText, agent); err != nil {
+		r.t.Fatalf("LEAVE from %s: %v", agent, err)
+	}
+}
+
+// round runs one pointer round.
+func (r *joinRig) round() {
+	r.t.Helper()
+	r.roster.Round(context.Background())
+}
+
+// listed are the agents the page of recorder session id lists.
+func (r *joinRig) listed(id string) []storage.JoinedAgent {
+	r.t.Helper()
+	agents, err := r.store.JoinedAgentsOf(id)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return agents
+}
+
+// joins are the rows of the table that no meeting's page lists: those still
+// open, those owed a last pointer, and those that ended while they waited
+// for a meeting.
+func (r *joinRig) joins() []storage.JoinedAgent {
+	r.t.Helper()
+	open, err := r.store.OpenJoinedAgents()
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	owed, err := r.store.JoinedAgentsOwedAPointer()
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	rows, seen := []storage.JoinedAgent{}, map[int64]bool{}
+	for _, set := range [][]storage.JoinedAgent{open, owed, r.listed("")} {
+		for i := range set {
+			if !seen[set[i].ID] {
+				seen[set[i].ID] = true
+				rows = append(rows, set[i])
+			}
+		}
+	}
+	return rows
+}
+
+// openJoin is agent's join that has not ended, and fails the test when it
+// has none.
+func (r *joinRig) openJoin(agent string) storage.JoinedAgent {
+	r.t.Helper()
+	open, err := r.store.OpenJoinedAgents()
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	for i := range open {
+		if open[i].Agent == agent {
+			return open[i]
+		}
+	}
+	r.t.Fatalf("%s has no open join; the table holds %+v", agent, open)
+	return storage.JoinedAgent{}
+}
+
+// onePointer is the one pointer Envoy stored for agent, and fails the test
+// for any other count.
+func (r *joinRig) onePointer(agent string) sentPointer {
+	r.t.Helper()
+	stored := r.envoy.to(agent)
+	if len(stored) != 1 {
+		r.t.Fatalf("Envoy stored %d pointers for %s, want 1:\n%s", len(stored), agent, pointersOf(stored))
+	}
+	return stored[0]
+}
+
+func pointersOf(stored []sentPointer) string {
+	var b strings.Builder
+	for i := range stored {
+		fmt.Fprintf(&b, "--- %d ---\n%s", i, stored[i].text)
+	}
+	return b.String()
+}
+
+var errEnvoyDown = errors.New("the listener did not answer")
