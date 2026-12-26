@@ -108,9 +108,9 @@ func heldKinds(t *testing.T, store *storage.SQLiteStore, sessionID string) []str
 		t.Fatal(err)
 	}
 	var kinds []string
-	for _, item := range items {
-		if item.Held {
-			kinds = append(kinds, item.Kind)
+	for i := range items {
+		if items[i].Held {
+			kinds = append(kinds, items[i].Kind)
 		}
 	}
 	return kinds
