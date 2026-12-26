@@ -5,6 +5,7 @@ import {
   applySegmentDeletion,
   applySummaryUpdate,
   beginSessionDetailRequest,
+  loadJoinedAgents,
   loadVoiceRecord,
   removeSession,
   resetState,
@@ -18,6 +19,7 @@ import {
   ComponentStatus,
   RefinementStatus,
   SummaryStatus,
+  type JoinedAgent,
   type SessionDetailResponse,
   type SessionSummary,
   type VoiceExchange,
@@ -660,6 +662,125 @@ describe('voice record', () => {
 
     expect(fetchMock).not.toHaveBeenCalled()
     expect(appState.voiceRecord.has('s1')).toBe(false)
+  })
+})
+
+describe('joined agents', () => {
+  const listening: JoinedAgent = {
+    agent: 'agent-1',
+    title: 'Agents join a meeting',
+    joined_at: '2026-12-26T10:05:00Z',
+    left_at: null,
+    leave_reason: '',
+  }
+  const left: JoinedAgent = {
+    ...listening,
+    left_at: '2026-12-26T10:42:00Z',
+    leave_reason: 'meeting ended',
+  }
+  const url = '/api/sessions/s1/joined-agents'
+
+  // The unit's answer to each request in turn: a list of agents, or a
+  // Response; a request whose answer is a promise waits for it.
+  function stubFetch(...answers: (JoinedAgent[] | Response | Promise<Response>)[]) {
+    const fetchMock = vi.fn<(input: RequestInfo | URL) => Promise<Response>>(() => {
+      const answer = answers.shift()
+      if (answer === undefined) {
+        return Promise.reject(new Error('unexpected request'))
+      }
+      return Array.isArray(answer)
+        ? Promise.resolve(Response.json(answer))
+        : Promise.resolve(answer)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    return fetchMock
+  }
+
+  it("reads a session's joined agents", async () => {
+    const fetchMock = stubFetch([listening])
+
+    await loadJoinedAgents('s1')
+
+    expect(fetchMock.mock.calls.map(([input]) => String(input))).toEqual([url])
+    expect(appState.joinedAgents.get('s1')).toEqual({ agents: [listening], error: '' })
+  })
+
+  // A failed read says why and keeps what an earlier read showed, so a
+  // failure never reads as a meeting nobody listened to.
+  it('records why a read failed, and keeps the agents read before', async () => {
+    stubFetch([listening], Response.json({ error: 'get session: not found' }, { status: 404 }))
+    await loadJoinedAgents('s1')
+
+    await loadJoinedAgents('s1')
+
+    expect(appState.joinedAgents.get('s1')).toEqual({
+      agents: [listening],
+      error: 'get session: not found',
+    })
+  })
+
+  // A read that answers after a later one must not bring back the agent that
+  // has since left.
+  it('keeps the newest read when an older one answers last', async () => {
+    // The app's TypeScript library, ES2022, has no Promise.withResolvers.
+    let release: (agents: JoinedAgent[]) => void = () => {}
+    const first = new Promise<Response>((resolve) => {
+      release = (agents) => resolve(Response.json(agents))
+    })
+    stubFetch(first, [left])
+
+    const older = loadJoinedAgents('s1')
+    await loadJoinedAgents('s1')
+    release([listening])
+    await older
+
+    expect(appState.joinedAgents.get('s1')?.agents).toEqual([left])
+  })
+
+  it("drops a deleted session's agents, and a read in flight at the delete", async () => {
+    // The app's TypeScript library, ES2022, has no Promise.withResolvers.
+    let release: (agents: JoinedAgent[]) => void = () => {}
+    const inFlight = new Promise<Response>((resolve) => {
+      release = (agents) => resolve(Response.json(agents))
+    })
+    const fetchMock = stubFetch([listening], inFlight)
+    await loadJoinedAgents('s1')
+    const read = loadJoinedAgents('s1')
+
+    removeSession('s1')
+    expect(appState.joinedAgents.has('s1')).toBe(false)
+
+    release([left])
+    await read
+    await loadJoinedAgents('s1')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(appState.joinedAgents.has('s1')).toBe(false)
+  })
+
+  // The unit sends no event for a join or a leave, so a page that was away
+  // learns of them when it connects again.
+  it.each(connections)(
+    "reads a read session's agents again when %s after a disconnect",
+    async (_, connect) => {
+      const fetchMock = stubFetch([listening], [left])
+      await loadJoinedAgents('s1')
+      setConnected(false)
+
+      connect()
+
+      await vi.waitFor(() => expect(appState.joinedAgents.get('s1')?.agents).toEqual([left]))
+      expect(fetchMock.mock.calls.map(([input]) => String(input))).toEqual([url, url])
+    },
+  )
+
+  it('does not read on a connection the agents of a session the tab never read', () => {
+    const fetchMock = stubFetch()
+    setSessionDetail({ session: makeSession('s1'), segments: [] })
+
+    setConnected(true)
+
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(appState.joinedAgents.has('s1')).toBe(false)
   })
 })
 

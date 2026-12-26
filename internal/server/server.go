@@ -392,6 +392,7 @@ func HandlerWithLogger(staticFS fs.FS, hub *Hub, store SessionStore, controls *C
 	registerAPIRoutes(routes, store, controls, healthChecker, cs, embeddingClient)
 	registerSessionDeleteRoute(routes, store, controls, hub, configuredAudioDir(cs))
 	registerVoiceRecordRoute(routes, store)
+	registerJoinedAgentsRoute(routes, store, controls)
 
 	fileServer := http.FileServer(http.FS(staticFS))
 	routes.HandleFunc("/", serveSPA(staticFS, fileServer, moduleLogger))
