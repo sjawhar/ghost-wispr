@@ -118,6 +118,9 @@ func newCloseRig(t *testing.T, serverTLS *tls.Config, roots *x509.CertPool) *clo
 	}
 	r.load()
 	raw.stall()
+	if n := raw.heldWrites(); n != 0 {
+		t.Fatalf("fixture: the stall held %d writes before any close, so a later count would not be of this end's writes", n)
+	}
 	return r
 }
 
@@ -367,7 +370,7 @@ func TestCloseFirstSendsOneCloseFrameAndReturnsOnItsEntryBudget(t *testing.T) {
 		}
 		took := time.Since(began)
 		if !hold.held() {
-			t.Fatal("no second end was held at the session's cut of its speeches: Close waited on nothing, and its budget was not measured")
+			t.Fatal("no second end was held at the session's end (pauseEnding): Close waited on nothing, and its budget was not measured")
 		}
 		if took > closeWait {
 			t.Fatalf("Close returned %v after its entry with the end behind it held, want at most %v", took, closeWait)
@@ -414,11 +417,18 @@ func TestCloseEndsTheSessionWhileALostTeardownIsHeld(t *testing.T) {
 		if err := rig.ws.Close(); err != nil {
 			t.Fatalf("the test's Deepgram closes its end: %v", err)
 		}
-		hold.wait(t, "the lost connection's teardown at its cut of the session's speeches")
+		hold.wait(t, "the lost connection's teardown at the session's end (pauseEnding)")
 
 		began := time.Now()
 		if err := rig.s.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
+		}
+		// The loss is still parked, so Close returned without it: that, not
+		// the bound below, is what says Close waited on nothing. The bound
+		// can only be reached by its budget here, since the deferred finish
+		// blocks on the once the loss holds.
+		if !hold.held() {
+			t.Fatal("the loss's teardown was not held when Close returned: Close waited on nothing of its own")
 		}
 		if took := time.Since(began); took > closeWait {
 			t.Fatalf("Close returned %v after its entry with the loss's teardown held, want at most %v", took, closeWait)

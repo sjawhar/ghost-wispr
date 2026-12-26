@@ -302,7 +302,9 @@ func (s *session) stopSpeeches(stopped []*speech, plain bool) {
 // another end dropped, whose slice it cannot reach. A speech a plain hold
 // dropped (heldOnly) is left to that hold's own cut, which alone may hold
 // what it takes back (heldCut); one with no Playback has nothing at the
-// Output, and the session's cancel ends its writes.
+// Output, and the session's cancel ends its writes. What the filter keeps
+// is which end owns the cut, not any reply's outcome: closeLocked fixes
+// every outcome before either end cuts anything.
 func (s *session) cutSession() {
 	s.mu.Lock()
 	stopped := make([]*speech, 0, len(s.speeches))

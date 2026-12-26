@@ -48,7 +48,7 @@ type session struct {
 	ctx          context.Context // ends at Close or once the connection is lost
 	cancel       context.CancelFunc
 	finishOnce   *voice.Once // finish runs once
-	closing      atomic.Bool // Close began (finish)
+	closing      atomic.Bool // Close began, published at its entry (finish)
 	closed       atomic.Bool // the connection is closed
 	writeMu      sync.Mutex
 	muted        atomic.Bool
@@ -357,9 +357,8 @@ func (s *session) Pending() int {
 // returns within 500 ms.
 //
 // It ends the session's state itself (endLocal), beside a teardown the lost
-// connection began, rather than behind that teardown's whole run: a loss
-// held anywhere in its own end no longer keeps Close waiting with no
-// deadline. What is left runs once (finish), with the join of the session's
+// connection began: a loss held anywhere in its own end does not keep Close
+// waiting. What is left runs once (finish), with the join of the session's
 // goroutines, behind the budget this arms at its entry, so the session's
 // Closed may come after Close returned.
 func (s *session) Close() error {
@@ -384,11 +383,15 @@ func (s *session) Close() error {
 // those whose audio has all settled are confirmed, and its Delivered comes
 // before Closed.
 //
-// The cause is chosen before the once is claimed: a loss whose finish began
-// after a user's close began is that close's own end and reports no error,
-// while one that began before it keeps ErrDisconnected whichever call
-// claims the once. Close's cancel already makes most such losses choose nil
-// themselves (lost); the flag covers the window before that cancel.
+// The cause is chosen here, before the once is claimed, so each caller
+// carries its own: a loss whose finish began after a user's close began is
+// that close's own end and reports no error, while one that began before it
+// keeps ErrDisconnected and ends the session with it if it also claims the
+// once. A session whose once Close's own deferred finish(nil) claims first
+// ends with no error even then: once a user's close has begun, the
+// disconnect it caused is not a fault. Close's cancel already makes most
+// such losses choose nil themselves (lost); the flag covers the window
+// before that cancel.
 func (s *session) finish(cause error) {
 	if s.closing.Load() {
 		cause = nil
@@ -415,15 +418,13 @@ func (s *session) finish(cause error) {
 
 // endLocal ends the session's own state: each reply not decided yet is
 // unknown, the speeches are dropped, the calls go, the context is
-// cancelled, the socket closes and what the Output holds of the session's
-// speeches is cut. It drops the speeches before it cancels: the cancel
-// wakes a write that waits for room, and the player drops that write's
-// speech (playFailed) without cutting its Playback, so a speech the woken
-// writer dropped first would not be among those this end stops, and what
-// the Output holds of it would play after Close returned.
+// cancelled, the socket closes, and what the Output holds of the session's
+// speeches is cut (cutSession), which takes them from the session rather
+// than from the speeches this call itself dropped.
 //
-// Two ends of one session may run it at once, and every step is idempotent
-// or guarded, so each caller may rely on the state, the cut and the socket
+// Two ends of one session may run it at once, and a Close runs it twice,
+// itself and in the finish it defers, so every step is idempotent or
+// guarded and each caller may rely on the state, the cut and the socket
 // when it returns. The close frame goes only when the session ends with no
 // cause and this call made the state transition: a lost connection sends
 // none, and neither does a Close that finds the session ended already.

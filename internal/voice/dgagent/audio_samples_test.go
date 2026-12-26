@@ -188,13 +188,7 @@ func firstMismatch(got, want []int16) int {
 }
 
 func countPatternSamples(samples []int16, base int16) int {
-	n := 0
-	for _, sample := range samples {
-		if sample >= base && sample <= base+250 {
-			n++
-		}
-	}
-	return n
+	return len(heardOf(samples, base))
 }
 
 // TestInterruptedReplyDiscardsAudioAfterLateText catches a late assistant
