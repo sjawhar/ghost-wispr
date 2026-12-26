@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -159,6 +160,7 @@ func (e *joinEnvoy) tries(agent string) int {
 type joinRig struct {
 	t      *testing.T
 	store  *storage.SQLiteStore
+	rounds *countingStore
 	path   string
 	envoy  *joinEnvoy
 	clock  *fakeclock.Clock
@@ -168,6 +170,26 @@ type joinRig struct {
 	recording string
 	open      bool
 }
+
+// countingStore counts a round's reads of the joins owed a last pointer. A
+// round with the Envoy session open makes exactly two: one as it asks Envoy
+// about each agent, one as it sends what is owed, which is its last step
+// and after which it reads the clock no more. So a test that waits for the
+// count to reach twice the round's number knows the clock is its own again
+// and a step of it cannot land inside a round.
+type countingStore struct {
+	JoinedStore
+	reads atomic.Int64
+}
+
+func (s *countingStore) JoinedAgentsOwedAPointer() ([]storage.JoinedAgent, error) {
+	owed, err := s.JoinedStore.JoinedAgentsOwedAPointer()
+	s.reads.Add(1)
+	return owed, err
+}
+
+// ended reports whether round n has run to its end.
+func (s *countingStore) ended(n int64) bool { return s.reads.Load() >= 2*n }
 
 // newJoinRig is a roster whose Envoy session is open and that records
 // nothing yet. path, unless "", is where its store keeps its file, so a test
@@ -182,10 +204,10 @@ func newJoinRig(t *testing.T, path string) *joinRig {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	rig := &joinRig{t: t, store: store, path: path, open: true, clock: fakeclock.New(t, loopBase)}
+	rig := &joinRig{t: t, store: store, rounds: &countingStore{JoinedStore: store}, path: path, open: true, clock: fakeclock.New(t, loopBase)}
 	rig.envoy = newJoinEnvoy(rig.clock.Now)
 	rig.roster = NewJoinedAgents(&JoinedAgentsConfig{
-		Store:     store,
+		Store:     rig.rounds,
 		Envoy:     rig.envoy,
 		Recording: rig.nowRecording,
 		PublicURL: "https://unit.example.test",
