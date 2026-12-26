@@ -32,9 +32,9 @@ func openJoin(t *testing.T, store *SQLiteStore, agent string) JoinedAgent {
 	if err != nil {
 		t.Fatalf("list the open joins: %v", err)
 	}
-	for _, join := range open {
-		if join.Agent == agent {
-			return join
+	for i := range open {
+		if open[i].Agent == agent {
+			return open[i]
 		}
 	}
 	t.Fatalf("agent %s has no open join; the open joins are %v", agent, describeJoins(open))
@@ -49,9 +49,9 @@ func joinRow(t *testing.T, store *SQLiteStore, sessionID string, id int64) Joine
 	if err != nil {
 		t.Fatalf("list the agents of recorder session %q: %v", sessionID, err)
 	}
-	for _, join := range joins {
-		if join.ID == id {
-			return join
+	for i := range joins {
+		if joins[i].ID == id {
+			return joins[i]
 		}
 	}
 	t.Fatalf("join %d is not among the agents of recorder session %q: %v", id, sessionID, describeJoins(joins))
@@ -63,7 +63,8 @@ func joinRow(t *testing.T, store *SQLiteStore, sessionID string, id int64) Joine
 // that pointer's range.
 func describeJoins(joins []JoinedAgent) []string {
 	described := make([]string, 0, len(joins))
-	for _, join := range joins {
+	for i := range joins {
+		join := &joins[i]
 		owed := "nothing"
 		if join.Owed != nil {
 			owed = fmt.Sprintf("%d to %d ms, %d lines", join.Owed.SinceMs, join.Owed.ToMs, join.Owed.Lines)
