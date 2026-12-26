@@ -6135,6 +6135,26 @@ wait_pointer() {
   done
 }
 
+# wait_last_pointer NAME DEADLINE_MS SESSION: the next pointer of NAME that says its join is over,
+# before DEADLINE_MS. A pointer of SESSION that says it is not over was sent while the meeting was
+# still recording: the unit's round runs on its own interval, and between the step's last read and
+# the press of the power button stands a person, reading a line aloud and walking to the button, so
+# such a round fires there on a unit that is doing exactly what R3 asks. Each of those is read and
+# left behind, and the count of them is printed. It returns 1 when no last pointer came in time.
+wait_last_pointer() {
+  local skipped=0 named
+  while :; do
+    wait_pointer "$1" "$2" || return 1
+    [[ $(pointer_field ended "$pointer_text") != true ]] || break
+    named=$(pointer_field session "$pointer_text")
+    [[ $named == "$3" ]] \
+      || fail "$step: $1 got a pointer of recorder session ${named:-none} while it waited for the last pointer of $3"
+    skipped=$((skipped + 1))
+  done
+  ((skipped == 0)) \
+    || note "$step: $1 got $skipped pointers of recorder session $3 before its last one, each sent while the meeting still recorded"
+}
+
 # quiet_window NAME UNTIL_MS WHAT: wait to UNTIL_MS with the person reading, and return 0 when NAME
 # got no message in the meantime; otherwise the message is in pointer_text and it returns 1.
 quiet_window() {
@@ -6761,6 +6781,10 @@ step_agent_join() {
   drain_messages B
   send_agent A LEAVE
   wait_left A "$session" 'leave message'
+  # The page has the leave, so a round of the unit can no longer take A for a joined agent, and
+  # every message A has is one the unit sent before it: the window below judges what comes after
+  # the state it names, not what a round in flight sent while the leave was being written.
+  drain_messages A
   deadline=$(($(now_ms) + pointer_window_s * 1000))
   if ! wait_pointer B "$deadline"; then
     window_grew "$session" "$before" 'the window after A left'
@@ -6782,7 +6806,7 @@ step_agent_join() {
   press 'power button'
   wait_paused 'the pause'
   deadline=$(($(now_ms) + pointer_window_s * 1000))
-  wait_pointer B "$deadline" \
+  wait_last_pointer B "$deadline" "$session" \
     || fail "$step: B got no last pointer within $pointer_window_s s of the pause that ended recorder session $session"
   read_pointer B "B's last pointer" "$session" true
   last_to_ms=$pointer_to_ms
@@ -6799,6 +6823,10 @@ step_agent_join() {
     || fail "$step: B's last pointer ends at $last_to_ms, which is the stored time of no line of recorder session $session (GET /api/sessions/$session/segments?since=$((last_to_ms - 1)) gives none): a last pointer ends at its meeting's newest line, never at a reading of a clock"
   pass "$step: B's last pointer ends at $last_to_ms, the stored time of the newest line of recorder session $session, which stored none after it"
   wait_left B "$session" 'meeting ended'
+  # The page has B's leave with the meeting, so its join owes it nothing more; the window below
+  # judges the next meeting alone, and not a send of the last pointer repeated while the page was
+  # being written.
+  drain_messages B
 
   # The person records again: B left with the meeting before, so the next meeting's lines give it no
   # pointer, and no pointer follows its last one.

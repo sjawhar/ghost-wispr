@@ -164,6 +164,7 @@ type joinRig struct {
 	path   string
 	envoy  *joinEnvoy
 	clock  *fakeclock.Clock
+	holds  *joinAppends
 	roster *JoinedAgents
 
 	mu        sync.Mutex
@@ -171,25 +172,31 @@ type joinRig struct {
 	open      bool
 }
 
-// countingStore counts a round's reads of the joins owed a last pointer. A
-// round with the Envoy session open makes exactly two: one as it asks Envoy
-// about each agent, one as it sends what is owed, which is its last step
-// and after which it reads the clock no more. So a test that waits for the
-// count to reach twice the round's number knows the clock is its own again
-// and a step of it cannot land inside a round.
+// countingStore counts the writes with which a round finishes a pointer: it
+// records the cursor of the join it sent to, or forgets the last pointer it
+// owed, as the last thing it does for that pointer (applyStored), and then
+// reads the clock no more. So a test that has seen Envoy store a pointer
+// and waits for the write of it knows the clock is its own again and a step
+// of it cannot land inside the round.
 type countingStore struct {
 	JoinedStore
-	reads atomic.Int64
+	writes atomic.Int64
 }
 
-func (s *countingStore) JoinedAgentsOwedAPointer() ([]storage.JoinedAgent, error) {
-	owed, err := s.JoinedStore.JoinedAgentsOwedAPointer()
-	s.reads.Add(1)
-	return owed, err
+func (s *countingStore) NoteJoinedAgentPointer(id, toMs int64) error {
+	err := s.JoinedStore.NoteJoinedAgentPointer(id, toMs)
+	s.writes.Add(1)
+	return err
 }
 
-// ended reports whether round n has run to its end.
-func (s *countingStore) ended(n int64) bool { return s.reads.Load() >= 2*n }
+func (s *countingStore) ForgetOwedPointer(id int64) error {
+	err := s.JoinedStore.ForgetOwedPointer(id)
+	s.writes.Add(1)
+	return err
+}
+
+// recorded reports whether n pointers have been written down.
+func (s *countingStore) recorded(n int64) bool { return s.writes.Load() >= n }
 
 // awaitSend waits for a held send to begin and fails the test by name when
 // none comes. The bound decides only how a hang is reported, never whether
@@ -218,12 +225,13 @@ func newJoinRig(t *testing.T, path string) *joinRig {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	rig := &joinRig{t: t, store: store, rounds: &countingStore{JoinedStore: store}, path: path, open: true, clock: fakeclock.New(t, loopBase)}
+	rig := &joinRig{t: t, store: store, rounds: &countingStore{JoinedStore: store}, path: path, open: true, clock: fakeclock.New(t, loopBase), holds: &joinAppends{}}
 	rig.envoy = newJoinEnvoy(rig.clock.Now)
 	rig.roster = NewJoinedAgents(&JoinedAgentsConfig{
 		Store:     rig.rounds,
 		Envoy:     rig.envoy,
 		Recording: rig.nowRecording,
+		Appends:   rig.holds,
 		PublicURL: "https://unit.example.test",
 		// No Interval: the roster runs at the span the unit ships.
 		EnvoyOpen: rig.envoyOpen,
@@ -472,3 +480,31 @@ func pointersOf(stored []sentPointer) string {
 }
 
 var errEnvoyDown = errors.New("the listener did not answer")
+
+// joinAppends is the recorder's manager as the roster reads it: a test says
+// which line a flush has stamped and not yet stored
+// (session.Manager.EarliestPendingAppend).
+type joinAppends struct {
+	mu      sync.Mutex
+	pending time.Time
+}
+
+func (a *joinAppends) EarliestPendingAppend() time.Time {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.pending
+}
+
+// stamping is a flush that has stamped a line at at and has not stored it.
+func (r *joinRig) stamping(at time.Time) {
+	r.holds.mu.Lock()
+	defer r.holds.mu.Unlock()
+	r.holds.pending = at.UTC()
+}
+
+// flushed is that flush once its line is in the store.
+func (r *joinRig) flushed() {
+	r.holds.mu.Lock()
+	defer r.holds.mu.Unlock()
+	r.holds.pending = time.Time{}
+}

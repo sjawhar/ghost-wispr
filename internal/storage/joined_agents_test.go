@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 )
@@ -335,5 +336,91 @@ func TestAJoinedAgentsOwedLastPointerSurvivesARestart(t *testing.T) {
 	if join.Owed != nil || !join.LeftAt.Equal(ended) {
 		t.Errorf("the join is %v; want it owing nothing, left at %s",
 			describeJoins([]JoinedAgent{join}), ended.Format(time.RFC3339))
+	}
+}
+
+// TestAJoinWhileAnEndedMeetingsJoinIsOpenAddsNothingUntilItIsSettled fails if
+// a JOIN that arrives while the agent's join of a meeting that has already
+// ended is still open adds a row, or if it reports that it added one: the
+// agent would be listed in the meeting that is over and hear nothing of the
+// one that records now, and its caller could not tell. The caller ends the
+// join of the meeting that is over first, and the JOIN after that adds its
+// row, bound to the new meeting with its own cursor. It breaks if
+// AddJoinedAgent stops reporting whether it added a row.
+func TestAJoinWhileAnEndedMeetingsJoinIsOpenAddsNothingUntilItIsSettled(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	first := addJoin(t, store, "agent-one", "Agent One", "s1", joinStarted)
+	if err := store.NoteJoinedAgentPointer(first, 4321); err != nil {
+		t.Fatalf("note the pointer of join %d: %v", first, err)
+	}
+	second := joinStarted.Add(time.Hour)
+	added, err := store.AddJoinedAgent("agent-one", "Agent One", "s2", second)
+	if err != nil {
+		t.Fatalf("add the join of the second meeting: %v", err)
+	}
+	if added {
+		t.Error("the JOIN added a row while the ended meeting's join was open; want none, and no success to report")
+	}
+	if err := store.EndJoinedAgent(first, second, LeaveMeetingEnded, &OwedPointer{SinceMs: 4321, ToMs: 5000, Lines: 2}); err != nil {
+		t.Fatalf("end join %d: %v", first, err)
+	}
+	added, err = store.AddJoinedAgent("agent-one", "Agent One", "s2", second)
+	if err != nil {
+		t.Fatalf("add the join of the second meeting once the first was settled: %v", err)
+	}
+	if !added {
+		t.Fatal("the JOIN added no row once the ended meeting's join was settled")
+	}
+	join := openJoin(t, store, "agent-one")
+	if join.ID == first || join.SessionID != "s2" || join.SinceMs != 0 {
+		t.Errorf("the open join is %v; want a new one in \"s2\" with its cursor at 0", describeJoins([]JoinedAgent{join}))
+	}
+	if owed := joinRow(t, store, "s1", first).Owed; owed == nil || owed.Lines != 2 {
+		t.Errorf("the settled join of the first meeting is %v; want it still owed its last pointer of 2 lines",
+			describeJoins([]JoinedAgent{joinRow(t, store, "s1", first)}))
+	}
+}
+
+// TestTwentyJoinsAtOnceLeaveOneOpenRow fails if JOINs that arrive together
+// add more than one open join for an agent, or if more than one of them
+// reports that it added a row: the roster takes each JOIN as it is
+// delivered, and several can be in flight. The direct insert at the end is
+// the control: it bypasses AddJoinedAgent's condition, so the unique index
+// alone must refuse it. It breaks if that index is dropped, and if
+// AddJoinedAgent reads the open joins before it writes instead of in the
+// same statement.
+func TestTwentyJoinsAtOnceLeaveOneOpenRow(t *testing.T) {
+	store := newTestSQLiteStore(t)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var added int
+	for range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ok, err := store.AddJoinedAgent("agent-one", "Agent One", "", joinStarted)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if ok {
+				added++
+			}
+		}()
+	}
+	wg.Wait()
+	open, err := store.OpenJoinedAgents()
+	if err != nil {
+		t.Fatalf("list the open joins: %v", err)
+	}
+	if added != 1 || len(open) != 1 {
+		t.Errorf("%d of 20 JOINs added a row and the open joins are %v; want one of each", added, describeJoins(open))
+	}
+	if _, err := store.DB().Exec(`INSERT INTO joined_agents(agent, joined_at) VALUES(?, ?)`,
+		"agent-one", joinStarted.Format(time.RFC3339Nano)); err == nil {
+		t.Error("control: a second open join inserted straight into the table was not refused")
 	}
 }
