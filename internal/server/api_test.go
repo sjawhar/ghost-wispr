@@ -124,6 +124,18 @@ func (s *apiStoreStub) GetSegmentsInTimeRange(sessionID string, startTime, endTi
 	return result, nil
 }
 
+func (s *apiStoreStub) SegmentsInRange(sessionID string, sinceMs, untilMs int64) ([]transcribe.Segment, error) {
+	all := s.segments[sessionID]
+	var result []transcribe.Segment
+	for i := range all {
+		ms := all[i].Timestamp.UnixMilli()
+		if ms > sinceMs && ms <= untilMs {
+			result = append(result, all[i])
+		}
+	}
+	return result, nil
+}
+
 func (s *apiStoreStub) GetDates() ([]string, error) {
 	return s.dates, nil
 }

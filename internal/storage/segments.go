@@ -793,6 +793,40 @@ func (s *SQLiteStore) SegmentsBetween(sessionID string, from, to time.Time) ([]t
 	return transcriptSegments(stored), nil
 }
 
+// SegmentsInRange reads a session's final segments whose stored time, rounded
+// down to the millisecond, is after sinceMs and not after untilMs (both Unix
+// milliseconds), oldest first. It is SegmentsBetween's half-open twin: a
+// reader's ranges meet at an untilMs, so the exclusive lower bound gives a
+// line at that boundary to the earlier range alone. SQL decides no bound
+// here: julianday carries a sub-millisecond error, and SQLite's parser rounds
+// a time to the nearest millisecond, so a line stored at x.999 ms would fall
+// out of the range that ends at x. The stored time itself decides, in Go.
+func (s *SQLiteStore) SegmentsInRange(sessionID string, sinceMs, untilMs int64) ([]transcribe.Segment, error) {
+	session, err := s.GetSession(sessionID)
+	if errors.Is(err, sql.ErrNoRows) || session.Status == SessionMerged {
+		return []transcribe.Segment{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(`SELECT `+segmentColumns+` FROM segments WHERE session_id = ? ORDER BY julianday(timestamp), id`, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("query segments in range for session %s: %w", sessionID, err)
+	}
+	stored, err := scanSegments(rows, "in range for session "+sessionID)
+	if err != nil {
+		return nil, err
+	}
+	segments := make([]transcribe.Segment, 0, len(stored))
+	for i := range stored {
+		ms := stored[i].Timestamp.UnixMilli()
+		if ms > sinceMs && ms <= untilMs {
+			segments = append(segments, stored[i].Segment)
+		}
+	}
+	return segments, nil
+}
+
 // StoredSegments returns the session's segments with their storage
 // bookkeeping; a merged-away session has none.
 func (s *SQLiteStore) StoredSegments(sessionID string) ([]StoredSegment, error) {

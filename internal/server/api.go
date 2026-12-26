@@ -46,6 +46,7 @@ type SessionStore interface {
 	GetAllEmbeddings() ([]storage.StoredEmbedding, error)
 	GetSegments(sessionID string) ([]transcribe.Segment, error)
 	GetSegmentsInTimeRange(sessionID string, startTime, endTime float64) ([]transcribe.Segment, error)
+	SegmentsInRange(sessionID string, sinceMs, untilMs int64) ([]transcribe.Segment, error)
 	GetDates() ([]string, error)
 	UpdateTitle(sessionID, title string) error
 	// DeleteSession deletes the session and returns the audio_path its row
@@ -690,6 +691,34 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 			return
 		}
 
+		query := r.URL.Query()
+		reader := strings.TrimSpace(query.Get("reader"))
+
+		// A range read names its bounds in Unix milliseconds. A line is in the
+		// range when its stored time, rounded down to the millisecond, is after
+		// since and not after until. Absent bounds leave the whole session: 0
+		// drops nothing below it, and no upper bound caps it.
+		var sinceMs int64
+		untilMs := int64(math.MaxInt64)
+		sinceStr := strings.TrimSpace(query.Get("since"))
+		untilStr := strings.TrimSpace(query.Get("until"))
+		if sinceStr != "" {
+			v, err := strconv.ParseInt(sinceStr, 10, 64)
+			if err != nil {
+				writeJSONError(w, http.StatusBadRequest, "since must be a Unix millisecond timestamp")
+				return
+			}
+			sinceMs = v
+		}
+		if untilStr != "" {
+			v, err := strconv.ParseInt(untilStr, 10, 64)
+			if err != nil {
+				writeJSONError(w, http.StatusBadRequest, "until must be a Unix millisecond timestamp")
+				return
+			}
+			untilMs = v
+		}
+
 		// Get session to access speaker names
 		sess, err := store.GetSession(sessionID)
 		if err != nil {
@@ -701,15 +730,23 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 			return
 		}
 
-		// Get all segments for the session
-		segments, err := store.GetSegments(sessionID)
+		// Record who read, and the range, with no words: reader names the
+		// reader for the record and grants nothing.
+		slog.Info("segments read", "reader", reader, "session_id", sessionID, "since", sinceMs, "until", untilMs)
+
+		var segments []transcribe.Segment
+		if sinceStr != "" || untilStr != "" {
+			segments, err = store.SegmentsInRange(sessionID, sinceMs, untilMs)
+		} else {
+			segments, err = store.GetSegments(sessionID)
+		}
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("get segments: %v", err))
 			return
 		}
 
 		// Filter by speaker if specified
-		speaker := strings.TrimSpace(r.URL.Query().Get("speaker"))
+		speaker := strings.TrimSpace(query.Get("speaker"))
 		if speaker != "" {
 			filtered := make([]transcribe.Segment, 0, len(segments))
 			for i := range segments {

@@ -822,7 +822,7 @@ func OpenAPISpec() map[string]any {
 			"/api/sessions/{id}/segments": map[string]any{
 				"get": map[string]any{
 					"summary":     "Get session segments",
-					"description": "Get transcript segments for a session with optional speaker filter",
+					"description": "Get transcript segments for a session, with an optional speaker filter and an optional time range. since and until are Unix milliseconds: a segment is in the range when its stored time, rounded down to the millisecond, is greater than since and not greater than until, so two ranges that meet give each segment once. reader names the reader of the range for the unit's log; it grants nothing and changes no range.",
 					"tags":        []string{"sessions"},
 					"security":    apiSecurity,
 					"parameters": []map[string]any{
@@ -837,6 +837,27 @@ func OpenAPISpec() map[string]any {
 							"name":        "speaker",
 							"in":          "query",
 							"description": "Filter by speaker name or index (e.g., 'Ben' or '0')",
+							"required":    false,
+							"schema":      map[string]any{"type": "string"},
+						},
+						{
+							"name":        "since",
+							"in":          "query",
+							"description": "Exclusive lower bound of the stored time, in Unix milliseconds",
+							"required":    false,
+							"schema":      map[string]any{"type": "integer", "format": "int64"},
+						},
+						{
+							"name":        "until",
+							"in":          "query",
+							"description": "Inclusive upper bound of the stored time, in Unix milliseconds",
+							"required":    false,
+							"schema":      map[string]any{"type": "integer", "format": "int64"},
+						},
+						{
+							"name":        "reader",
+							"in":          "query",
+							"description": "The reader's Envoy session id, for the unit's log; it grants nothing",
 							"required":    false,
 							"schema":      map[string]any{"type": "string"},
 						},
