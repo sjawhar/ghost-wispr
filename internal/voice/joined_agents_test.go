@@ -168,7 +168,7 @@ func newJoinRig(t *testing.T, path string) *joinRig {
 		Envoy:     rig.envoy,
 		Recording: rig.nowRecording,
 		PublicURL: "https://unit.example.test",
-		Interval:  time.Minute,
+		// No Interval: the roster runs at the span the unit ships.
 		EnvoyOpen: rig.envoyOpen,
 		Clock:     rig.clock,
 		Logf:      t.Logf,
