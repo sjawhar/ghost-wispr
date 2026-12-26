@@ -707,7 +707,7 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 		// would turn an unreadable bound into no bound and widen the read.
 		query, err := url.ParseQuery(r.URL.RawQuery)
 		if err != nil {
-			writeJSONError(w, http.StatusBadRequest, "the query could not be read: check the percent-encoding of since, until, reader and speaker")
+			writeJSONError(w, http.StatusBadRequest, "the query could not be read: percent-escape each value, and separate parameters with &")
 			return
 		}
 		// The log sink keeps its newest entries in memory, so a caller cannot
@@ -751,10 +751,7 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 			return
 		}
 
-		// reader names the reader for the record and grants nothing. The
-		// record goes through a logger the settings' log_level does not gate,
-		// as the authorization table's audit lines do: a read leaves a record
-		// at every level.
+		// reader names the reader for the record and grants nothing.
 		auditLogger().Info("segments read", "reader", reader, "session_id", sessionID, "since", sinceMs, "until", untilMs)
 
 		var segments []transcribe.Segment
