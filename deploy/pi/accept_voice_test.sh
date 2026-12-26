@@ -8008,7 +8008,8 @@ check_agent_join_cases() {
   expect_rc join-late-line 0
   expect_line join-late-line "PASS: agent-join: B's last pointer ends at "
   expect_line join-late-line ', the stored time of the newest line of recorder session echo-1, which stored none after it'
-  expect_line join-late-line "PASS: agent-join: B's last pointer ends before each of the "
+  # No line about the next meeting's stored times: a late flush of the meeting that ended is
+  # stored after the next meeting's first lines, so comparing them fails a correct unit.
   # The same late line, left out of the last pointer: no round follows to name it, so the step fails
   # and says how many lines were stored after the cursor.
   expect_rc join-late-line-missed 1
