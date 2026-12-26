@@ -55,10 +55,23 @@ type joinEnvoy struct {
 	fail      error
 	recipient envoy.SessionState
 	state     string
+	// sending is closed as the next send starts and hold holds it there,
+	// so a test can make one round take time on its own clock.
+	sending chan struct{}
+	hold    chan struct{}
 }
 
 func newJoinEnvoy(now func() time.Time) *joinEnvoy {
 	return &joinEnvoy{now: now, states: map[string]envoy.SessionInfo{}, recipient: envoy.StateLive, state: "connected"}
+}
+
+// holdNextSend stops the next send where it is, and gives back the channel
+// that is closed when it gets there and the one that lets it go.
+func (e *joinEnvoy) holdNextSend() (started, release chan struct{}) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.sending, e.hold = make(chan struct{}), make(chan struct{})
+	return e.sending, e.hold
 }
 
 // lives makes Envoy report agent live, with title.
@@ -92,6 +105,14 @@ func (e *joinEnvoy) Lookup(_ context.Context, id string) (envoy.SessionInfo, err
 }
 
 func (e *joinEnvoy) Send(_ context.Context, request *envoy.SendRequest) (envoy.SendResult, error) {
+	e.mu.Lock()
+	sending, hold := e.sending, e.hold
+	e.sending, e.hold = nil, nil
+	e.mu.Unlock()
+	if hold != nil {
+		close(sending)
+		<-hold
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	sent := sentPointer{to: request.Target, key: request.IdempotencyKey, text: request.Message, at: e.now()}
@@ -163,7 +184,7 @@ func newJoinRig(t *testing.T, path string) *joinRig {
 	t.Cleanup(func() { _ = store.Close() })
 	rig := &joinRig{t: t, store: store, path: path, open: true, clock: fakeclock.New(t, loopBase)}
 	rig.envoy = newJoinEnvoy(rig.clock.Now)
-	rig.roster = NewJoinedAgents(JoinedAgentsConfig{
+	rig.roster = NewJoinedAgents(&JoinedAgentsConfig{
 		Store:     store,
 		Envoy:     rig.envoy,
 		Recording: rig.nowRecording,
@@ -321,6 +342,26 @@ func (r *joinRig) leave(agent string) {
 func (r *joinRig) round() {
 	r.t.Helper()
 	r.roster.Round(context.Background())
+}
+
+// run starts the roster's loop and waits for it at the end of the test. A
+// round still in flight then would read a store the rig's cleanup has
+// closed and log that through t.Logf, which panics the whole package once
+// the test has returned; the clock's own cleanup runs each pending timer,
+// so a round can start exactly there.
+func (r *joinRig) run() {
+	r.t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); r.roster.Run(ctx) }()
+	r.t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			r.t.Error("the roster's loop did not return within 10 s of the test's end")
+		}
+	})
 }
 
 // listed are the agents the page of recorder session id lists.

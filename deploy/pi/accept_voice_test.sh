@@ -1646,7 +1646,8 @@ def join_message(agent, text):
     """A message the test Envoy session AGENT sends the voice. JOIN adds it to the joined table with
     the meeting it listens to, and LEAVE ends its join and keeps its times; neither plays a sound.
     join-held-result: the voice takes a JOIN for an ordinary message and holds it, which plays the
-    answer sound, as a release before this change does."""
+    answer sound, as a release before this change does. join-left-pointer: the next round names the
+    meeting's lines to the agent that just left, in the window the step judges."""
     t = now_ms()
 
     def apply(rows):
@@ -1659,6 +1660,8 @@ def join_message(agent, text):
                 if row["agent"] == agent and not row["left_at"]:
                     row["left_at"] = iso(t)
                     row["leave_reason"] = "leave message"
+                    if "join-left-pointer" in SCENARIO:
+                        row["last_ms"] = t - POINTER_INTERVAL_MS
 
     joined_state(apply)
     if text == "JOIN" and "join-held-result" in SCENARIO:
@@ -1666,21 +1669,37 @@ def join_message(agent, text):
 
 
 def pointer_body(session_id, since, to, count, ended, agent, words=""):
-    """A pointer as the unit writes it: its prose, then its labelled fields, and no word of the
-    meeting. WORDS, which join-words gives it, is a line of the meeting in its prose, which the step
-    must find."""
+    """A pointer as the unit writes it (internal/voice/joined_agents.go, pointerText and address):
+    its prose, then its six labelled fields, and in a last pointer one sentence after them, which
+    names refinement_status; no word of the meeting. WORDS, which join-words gives it, is a line of
+    the meeting in its prose, which the step must find. join-sorted-address: the address names the
+    same range and reader with its parameters sorted by name, as url.Values.Encode writes them, which
+    the step must read as the range it is. join-wrong-reader: the address names another agent as the
+    reader. join-pointer-tail: a line follows the fields of every pointer, where only a last
+    pointer's one sentence may."""
+    from urllib.parse import quote
+
+    named = "1 new line" if count == 1 else "%d new lines" % count
     if ended:
-        prose = ("Ghost Wispr: %d new lines in the meeting %s, which has ended. Read them, then keep to_ms as your "
-                 "cursor. The meeting's refinement replaces those lines and their times once, and GET "
-                 "/api/sessions/%s reports refinement_status." % (count, session_id, session_id))
+        prose = ("Ghost Wispr: the meeting %s has ended, and your join with it. It stored %s since your last "
+                 "pointer. Read them; to hear a later meeting, join again." % (session_id, named))
     else:
-        prose = "Ghost Wispr: %d new lines in the meeting %s. Read them, then keep to_ms as your cursor." % (count, session_id)
+        prose = "Ghost Wispr: the meeting %s stored %s. Read them, then keep to_ms as your cursor." % (session_id, named)
     if words:
         prose += " " + words
-    return "\n".join([prose, "session: %s" % session_id, "since: %d" % since, "to_ms: %d" % to,
-                      "lines: %d" % count, "ended: %s" % ("true" if ended else "false"),
-                      "read: %s/api/sessions/%s/segments?since=%d&until=%d&reader=%s"
-                      % (POINTER_URL, session_id, since, to, agent)])
+    reader = quote("other-agent" if "join-wrong-reader" in SCENARIO else agent, safe="")
+    query = "since=%d&until=%d&reader=%s" % (since, to, reader)
+    if "join-sorted-address" in SCENARIO:
+        query = "reader=%s&since=%d&until=%d" % (reader, since, to)
+    body = [prose, "session: %s" % session_id, "since: %d" % since, "to_ms: %d" % to,
+            "lines: %d" % count, "ended: %s" % ("true" if ended else "false"),
+            "read: %s/api/sessions/%s/segments?%s" % (POINTER_URL, session_id, query)]
+    if ended:
+        body.append("The meeting's refinement replaces these lines and their times once. "
+                    "GET /api/sessions/%s reports refinement_status." % session_id)
+    if "join-pointer-tail" in SCENARIO:
+        body.append("Ask the voice for more.")
+    return "\n".join(body)
 
 
 def pointer_round(agent):
@@ -1689,14 +1708,15 @@ def pointer_round(agent):
     with the reason "meeting ended". join-no-pointer: the unit sends each agent its first pointer
     and no other. join-wrong-count: a pointer says one line more than its range gives.
     join-pointer-after-end: the unit goes on naming the next meeting's lines to an agent whose join
-    the end of the meeting before it ended."""
+    the end of the meeting before it ended. join-left-pointer: the unit goes on naming its lines to
+    an agent that left with a LEAVE message."""
     def round(rows):
         t = now_ms()
         sent = []
         for row in rows:
             if row["agent"] != agent or (row["ended_sent"] and not row["follow_next"]):
                 continue
-            if row["left_at"] and row["leave_reason"] == "leave message":
+            if row["left_at"] and row["leave_reason"] == "leave message" and "join-left-pointer" not in SCENARIO:
                 continue
             if row["ended_sent"]:
                 meeting = active_meeting()
@@ -1742,7 +1762,10 @@ def pointer_round(agent):
 def join_probe(args):
     """The test Envoy session of the agent-join step (ghost-wispr agent-probe --listen): it
     registers, sends each line of its standard input to the voice, and prints every message it
-    receives, which are the pointers the unit's rounds send it. It ends at the end of its input."""
+    receives, which are the pointers the unit's rounds send it. It ends at the end of its input.
+    join-probe-dies: it prints a message it received, holding a line of the meeting as a body the
+    step is there to catch would, and ends before it registers; the step then says why it ended,
+    and what it says must hold no word of the meeting."""
     import select
 
     def claim(_rows):
@@ -1751,6 +1774,10 @@ def join_probe(args):
         return "probe-session-%d" % number
 
     agent = joined_state(claim)
+    if "join-probe-dies" in SCENARIO:
+        print(json.dumps({"step": "received", "from": "pi-session-1", "event": "message-1",
+                          "text": 'Room quote: "reading 1 of the acceptance test text in the room"'}), flush=True)
+        return 1
     print(json.dumps({"step": "registered", "session": agent}), flush=True)
     voice = db_row("voice_envoy_session_id")
     wait = int(args[args.index("--wait") + 1]) if "--wait" in args else 120
@@ -3198,10 +3225,19 @@ def echo_api(method, path, body, answer):
                 segments = list(s["segments"])
                 if "slow-session-end" in SCENARIO and status == "ended":
                     segments.append({"text": "final delayed transcript"})
+                folder = "" if s.get("test") else "folder-" + s["id"]
+                # join-drive-late: the sync records the folder on the third read after the meeting
+                # ended, as a sync that is still uploading when the step's cleanup runs has
+                # recorded none yet; a cleanup that reads once takes such a meeting for one with no
+                # folder and leaves it on Drive.
+                if folder and status != "active" and "join-drive-late" in SCENARIO:
+                    if read("folder-reads.log").split().count(session_id) < 2:
+                        folder = ""
+                    log_to("folder-reads.log", session_id)
                 return answer(200, {"session": {"id": s["id"], "started_at": s["started_at"], "status": status,
                                                 "test_session": s.get("test", False),
                                                 "refinement_status": refinement_status(s, t),
-                                                "gdrive_folder_id": "" if s.get("test") else "folder-" + s["id"]},
+                                                "gdrive_folder_id": folder},
                                     "segments": segments})
         return answer(404, {"error": "get session: not found"})
     if method == "DELETE":
@@ -3226,7 +3262,9 @@ def echo_api(method, path, body, answer):
 def join_api(method, path, answer):
     """The routes the agent-join step reads of a recorder session: the lines of a range (since,
     until and reader, as a pointer names them), the agents the page lists, and "Delete text" on one
-    line. join-no-route: a build with no joined-agents route, which answers 404."""
+    line. join-no-route: a build with no joined-agents route, which answers 404. join-no-title: the
+    page lists each agent with an empty title, which names nobody. join-delete-drops-line: "Delete
+    text" removes the line instead of blanking its words."""
     t = now_ms()
     session_id = path.split("/")[3]
     rest = path.split("/", 4)[4]
@@ -3242,7 +3280,8 @@ def join_api(method, path, answer):
             return answer(404, {"error": "get session: not found"})
         # The keys internal/server writes (server.JoinedAgent): the recorder session is the path, so
         # no row names it, and an open join has left_at null with an empty reason.
-        return answer(200, [{"agent": row["agent"], "title": row["title"], "joined_at": row["joined_at"],
+        return answer(200, [{"agent": row["agent"], "title": "" if "join-no-title" in SCENARIO else row["title"],
+                             "joined_at": row["joined_at"],
                              "left_at": row["left_at"] or None, "leave_reason": row["leave_reason"]}
                             for row in json.loads(read("joined.json") or "[]") if row["session_id"] == session_id])
     if session is None:
@@ -3260,7 +3299,10 @@ def join_api(method, path, answer):
                     continue
                 for line in s["segments"]:
                     if str(line.get("id")) == parts[1]:
-                        line["text"] = ""
+                        if "join-delete-drops-line" in SCENARIO:
+                            s["segments"].remove(line)
+                        else:
+                            line["text"] = ""
                         log_to("deleted-text.log", "%s %s" % (session_id, parts[1]))
                         return 204
             return 404
@@ -7579,9 +7621,15 @@ printf 'NOTE: %d cases decided against the answer'"'"'s first_audio\n' "$first_a
 # window the person read in (the check's negative control), a window the unit stored no line in,
 # which judges no pointer and is UNKNOWN; no joined-agents route; a JOIN the voice holds, which
 # plays a sound; a pointer that holds a line of the meeting; one whose count is not its range's; one
-# that comes after the join's last pointer; and a Drive that keeps a meeting's folder.
+# that comes after the join's last pointer; one that goes on after a LEAVE; a pointer with a line
+# after its fields; an address that names another agent as the reader; a page that lists an agent
+# with no title; a "Delete text" that removes the line; a probe that ends holding a body; and a
+# Drive that keeps a meeting's folder. join-sorted-address and join-drive-late must pass: a unit
+# that writes the same range and reader in another order is a unit behaving as the spec requires,
+# and a sync that records a meeting's folder while the cleanup runs still leaves nothing on Drive.
 readonly join_args='--step agent-join --event-timeout 10 --answer-timeout 60'
-readonly join_scenarios=(no-pointer silent no-route held-result words wrong-count pointer-after-end)
+readonly join_scenarios=(no-pointer silent no-route held-result words wrong-count pointer-after-end
+  left-pointer pointer-tail wrong-reader no-title delete-drops-line probe-dies sorted-address drive-late)
 run_agent_join_cases() {
   local scenario
   if [[ -z $list_cases && ! -s $root/bin/device.crt ]]; then
@@ -7672,6 +7720,46 @@ check_agent_join_cases() {
   expect_line join-wrong-count 'FAIL: agent-join: A'"'"'s first pointer: the range the pointer names gives 1 lines, and the pointer says 2'
   expect_rc join-pointer-after-end 1
   expect_line join-pointer-after-end 'FAIL: agent-join: B got a pointer after its last one, in the meeting it never joined'
+  # A unit that goes on naming lines to an agent that left: the step must not take its own silence
+  # for A's, and the window after A left is no pass.
+  expect_rc join-left-pointer 1
+  expect_line join-left-pointer 'FAIL: agent-join: A got a message after it left, which no left agent gets'
+  expect_no_line join-left-pointer 'PASS: agent-join: in the 75 s after A left'
+  # A line after a pointer's fields, where only a last pointer's one sentence may be: a body of
+  # another shape may hold words of the meeting.
+  expect_rc join-pointer-tail 1
+  expect_line join-pointer-tail "FAIL: agent-join: A's first pointer: the message is not a pointer's prose, its six labelled fields and, in a last pointer, one sentence after them"
+  # An address that names another agent as its reader: the step compares the three parameters by
+  # their values, so a reader that is not this agent fails whatever order they are written in.
+  expect_rc join-wrong-reader 1
+  expect_line join-wrong-reader "FAIL: agent-join: A's first pointer: the address the pointer gives names the reader other-agent, and this agent is probe-session-1"
+  # A page that lists an agent with no title names nobody, which is R2's list data.
+  expect_rc join-no-title 1
+  expect_line join-no-title 'FAIL: agent-join: the page lists A (probe-session-1) as "", and the title of its Envoy session is "Ghost Wispr test agent"'
+  expect_no_line join-no-title 'PASS: agent-join: the page of recorder session echo-1 lists A'
+  # "Delete text" blanks a line's words and removes no line: a read that lost one read something
+  # else, and the words being gone with it is no pass.
+  expect_rc join-delete-drops-line 1
+  expect_line join-delete-drops-line ' lines, and it gave '
+  expect_no_line join-delete-drops-line 'PASS: agent-join: after Delete text on line'
+  # A test Envoy session that ends holding a message: the step says why, and says it without the
+  # body, which expect_no_words reads below.
+  expect_rc join-probe-dies 2
+  expect_line join-probe-dies 'UNKNOWN: agent-join: test Envoy session A ended before it registered'
+  # A unit that writes the same range and reader with the parameters sorted by name, as
+  # url.Values.Encode does, behaves as the spec requires: the whole step passes.
+  expect_rc join-sorted-address 0
+  expect_line join-sorted-address "PASS: agent-join: A's first pointer: 1 lines in (0, "
+  expect_line join-sorted-address "PASS: agent-join: B's last pointer:"
+  for name in probe-session-1 probe-session-2; do
+    grep -q " $name\$" "$root/join-sorted-address/state/segment-reads.log" 2>/dev/null \
+      || check_failed "join-sorted-address: no range was read with $name as its reader: $(tr '\n' '|' <"$root/join-sorted-address/state/segment-reads.log" 2>/dev/null)"
+  done
+  # A sync that records the second meeting's Drive folder while the cleanup runs: the cleanup waits
+  # for it and deletes it, and leaves nothing on Drive.
+  expect_rc join-drive-late 0
+  [[ $(sort "$root/join-drive-late/state/drive-deleted.log" 2>/dev/null | paste -sd ' ' -) == 'folder-echo-1 folder-echo-2' ]] \
+    || check_failed "join-drive-late: the step deleted the Drive folders $(tr '\n' ' ' <"$root/join-drive-late/state/drive-deleted.log" 2>/dev/null), want folder-echo-1 and folder-echo-2"
   # A Drive that keeps the folder: the cleanup deletes the meeting on the unit, says which folder is
   # left, and the run fails.
   expect_rc join-drive-refuses 1

@@ -8,9 +8,10 @@ import (
 
 // TestEndingSessionIsTrueFromTheClaimUntilTheSessionIsCleared fails if
 // EndingSession does not report an end of the session for the whole of it:
-// the roster of joined agents reads it, with ActiveSession, so that an agent
-// that joins while a meeting is ending listens to the next recorder session,
-// not to the one that is going, which ActiveSession still names meanwhile.
+// the roster of joined agents reads it, with SettledSession, so that an
+// agent that joins while a meeting is ending listens to the next recorder
+// session, not to the one that is going, which SettledSession still names
+// meanwhile.
 // The end is held in the recorder, which it calls while it holds the claim.
 func TestEndingSessionIsTrueFromTheClaimUntilTheSessionIsCleared(t *testing.T) {
 	store := newStoreMock()

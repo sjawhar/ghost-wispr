@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"slices"
 	"time"
+
+	gwstatus "github.com/sjawhar/ghost-wispr/internal/status"
 )
 
 // JoinedAgent is one agent's join of a meeting. The row stays after the join
@@ -32,9 +34,9 @@ type OwedPointer struct {
 }
 
 const (
-	LeaveMessage      = "leave message"
-	LeaveMeetingEnded = "meeting ended"
-	LeaveSessionGone  = "session gone"
+	LeaveMessage      = gwstatus.LeaveMessage
+	LeaveMeetingEnded = gwstatus.LeaveMeetingEnded
+	LeaveSessionGone  = gwstatus.LeaveSessionGone
 )
 
 // leaveReasons are the reasons a join ends, as a row keeps them.

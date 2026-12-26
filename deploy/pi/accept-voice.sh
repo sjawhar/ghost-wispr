@@ -5830,6 +5830,14 @@ readonly drive_api=https://www.googleapis.com/drive/v3
 readonly drive_scope=https://www.googleapis.com/auth/drive.file
 # The labels of a pointer's fields, the whole of its body beside its prose.
 readonly pointer_labels='session|since|to_ms|lines|ended|read'
+# The Envoy session title ghost-wispr agent-probe registers with (cmd/ghost-wispr/agent_probe.go,
+# OpenSession), which the page must give each test Envoy session: R2's list names the agent by the
+# title its session carries, and an empty one names nobody.
+readonly probe_title='Ghost Wispr test agent'
+# The longest the cleanup waits for a meeting's Drive folder to be recorded. The unit records the
+# folder while it syncs the meeting, which begins once the meeting's recording is saved, and the
+# second meeting ends seconds before the cleanup runs.
+readonly drive_folder_wait_s=120
 
 # The hub and the voice's own Envoy session, which the step's agents send JOIN and LEAVE to.
 envoy_url=
@@ -5863,9 +5871,14 @@ keep_speaking() {
   (($(now_ms) - spoke_at < speak_every_s * 1000)) || speak_now
 }
 
-# agent_says NAME: the last lines test Envoy session NAME printed, to say why a step failed.
+# agent_says NAME: the last lines test Envoy session NAME printed, to say why a step failed, with
+# the text of each message it received left out: the probe prints every body whole (--print), and
+# a body the step is there to catch is where the meeting's words would be.
 agent_says() {
-  tail -n 3 "${agent_log[$1]}" "$work_dir/agent-$1.err" 2>/dev/null | tr '\n' ' ' | head -c 400
+  {
+    jq -Rc '. as $line | try (fromjson | del(.text)) catch $line' "${agent_log[$1]}" 2>/dev/null | tail -n 3
+    tail -n 3 "$work_dir/agent-$1.err" 2>/dev/null
+  } | tr '\n' ' ' | head -c 400
 }
 
 # agent_steps NAME STEP: how many lines of STEP (registered, told, received) NAME has printed.
@@ -5926,43 +5939,71 @@ send_agent() {
 }
 
 # agent_message NAME: the next message test Envoy session NAME received that the step has not read,
-# its text in pointer_text; 1 when there is none.
+# its text in pointer_text; 1 when it received none, and 2 when its log could not be read, which
+# says nothing either way.
 agent_message() {
   local next=$((agent_read[$1] + 1)) json
   json=$(jq -c -n --argjson n "$next" \
     '[limit($n; inputs | select(type == "object" and .step == "received"))] | select(length == $n) | last' \
-    "${agent_log[$1]}" 2>/dev/null)
+    "${agent_log[$1]}" 2>/dev/null) || return 2
   [[ -n $json ]] || return 1
   agent_read[$1]=$next
   pointer_text=$(jq -r '.text // empty' <<<"$json")
   return 0
 }
 
+# got_nothing NAME WHAT: whether test Envoy session NAME received nothing the step has not read.
+# A log it cannot read and an agent that is no longer running both give no message for a reason
+# that is not the unit's, so each is UNKNOWN here and never the quiet pass of an assertion that
+# NAME was sent nothing.
+got_nothing() {
+  local status=0
+  agent_message "$1" || status=$?
+  ((status != 2)) \
+    || unknown "$step: $2: cannot read what test Envoy session $1 received (${agent_log[$1]}): $(agent_says "$1")"
+  kill -0 "${agent_pid[$1]}" 2>/dev/null \
+    || unknown "$step: $2: test Envoy session $1 is no longer running, so the unit could have sent it a message it never printed: $(agent_says "$1")"
+  ((status == 1))
+}
+
 # drain_messages NAME: read every message test Envoy session NAME has had, so that the next window
 # of the step judges what comes in it alone.
 drain_messages() {
-  while agent_message "$1"; do :; done
+  local status=0
+  while :; do
+    agent_message "$1" || { status=$?; break; }
+  done
+  ((status == 1)) \
+    || unknown "$step: cannot read what test Envoy session $1 received (${agent_log[$1]}): $(agent_says "$1")"
 }
 
 # wait_pointer NAME DEADLINE_MS: the next pointer of NAME, before DEADLINE_MS on the driver's clock,
-# with the person reading again as the meeting needs it; 1 when none came.
+# with the person reading again as the meeting needs it; 1 when none came. A log it cannot read is
+# read again until the deadline, and is UNKNOWN there: no pointer in a window the step could not
+# read is no answer about the unit.
 wait_pointer() {
+  local status
   while :; do
     agent_message "$1" && return 0
-    (($(now_ms) < $2)) || return 1
+    status=$?
+    if (($(now_ms) >= $2)); then
+      ((status != 2)) \
+        || unknown "$step: cannot read what test Envoy session $1 received (${agent_log[$1]}): $(agent_says "$1")"
+      return 1
+    fi
     keep_speaking
     sleep 0.5
   done
 }
 
-# quiet_window NAME UNTIL_MS: wait to UNTIL_MS with the person reading, and return 0 when NAME got
-# no message in the meantime; otherwise the message is in pointer_text and it returns 1.
+# quiet_window NAME UNTIL_MS WHAT: wait to UNTIL_MS with the person reading, and return 0 when NAME
+# got no message in the meantime; otherwise the message is in pointer_text and it returns 1.
 quiet_window() {
   while (($(now_ms) < $2)); do
     keep_speaking
     sleep 0.5
   done
-  ! agent_message "$1"
+  got_nothing "$1" "$3"
 }
 
 # count_lines SESSION WHAT: set line_count to the lines the unit holds in recorder session SESSION.
@@ -6043,18 +6084,49 @@ pointer_field() {
     index($0, label " ") == 1 { value = substr($0, length(label) + 2); sub(/[[:space:]]+$/, "", value); print value; exit }' <<<"$2"
 }
 
-# pointer_shape TEXT: whether TEXT is a pointer's body and nothing else: its prose, then one line for
-# each of its six labelled fields, with nothing after them. A body of another shape may hold words
-# of the meeting, which a pointer never does.
+# pointer_shape TEXT ENDED: whether TEXT is a pointer's body and nothing else: its prose, then its
+# six labelled fields, each once, and after them nothing; or, when ENDED is true, one line more,
+# the sentence a last pointer ends with (internal/voice/joined_agents.go, pointerText). A body of
+# another shape may hold words of the meeting, which a pointer never does.
 pointer_shape() {
-  LC_ALL=C awk -v labels="$pointer_labels" '
-    BEGIN { split(labels, list, "|"); for (i in list) known[list[i]] }
+  local tail=0
+  [[ $2 != true ]] || tail=1
+  LC_ALL=C awk -v labels="$pointer_labels" -v tail="$tail" '
+    BEGIN { count = split(labels, list, "|"); for (i = 1; i <= count; i++) known[list[i]] }
     /^[[:space:]]*$/ { next }
     { label = $0; sub(/:.*/, "", label) }
-    label in known && index($0, label ": ") == 1 { fields++; next }
-    fields > 0 { exit 1 }
+    after == 0 && label in known && index($0, label ": ") == 1 { seen[label]++; fields++; next }
+    fields > 0 { after++; next }
     { prose++ }
-    END { exit !(prose > 0 && fields == 6) }' <<<"$1"
+    END {
+      for (label in known) if (seen[label] != 1) exit 1
+      exit !(prose > 0 && after == tail)
+    }' <<<"$1"
+}
+
+# pointer_last_line TEXT: the last line of a pointer's body that holds anything, which in a last
+# pointer is the sentence after its fields.
+pointer_last_line() {
+  LC_ALL=C awk 'NF { line = $0 } END { print line }' <<<"$1"
+}
+
+# query_value NAME QUERY: the value parameter NAME carries in the query QUERY of an address, with
+# its percent escapes undone. It prints nothing and fails when QUERY gives NAME no value, and when
+# it gives NAME more than one: an id that carried a raw & into the address would do that, and the
+# agent would read a range the pointer does not name.
+query_value() {
+  local -a pairs
+  local pair value found=0
+  IFS='&' read -ra pairs <<<"$2"
+  for pair in "${pairs[@]}"; do
+    [[ $pair == *=* && ${pair%%=*} == "$1" ]] || continue
+    found=$((found + 1))
+    value=${pair#*=}
+  done
+  ((found == 1)) || return 1
+  value=${value//\\/\\\\}
+  value=${value//+/ }
+  printf '%b' "${value//%/\\x}"
 }
 
 # pointer_holds_line SESSION TEXT: whether TEXT holds, word for word, a line the unit stored in
@@ -6074,9 +6146,9 @@ pointer_holds_line() {
 # It sets pointer_to_ms, the cursor the agent keeps.
 read_pointer() {
   local name=$1 what=$2 session=$3 ended=$4
-  local p_session p_since p_to p_lines p_ended p_read path got
-  pointer_shape "$pointer_text" \
-    || fail "$step: $what: the message is not a pointer's prose and its six labelled fields, so it may hold words of the meeting"
+  local p_session p_since p_to p_lines p_ended p_read path route query q_since q_until q_reader got
+  pointer_shape "$pointer_text" "$ended" \
+    || fail "$step: $what: the message is not a pointer's prose, its six labelled fields and, in a last pointer, one sentence after them, so it may hold words of the meeting"
   p_session=$(pointer_field session "$pointer_text")
   p_since=$(pointer_field since "$pointer_text")
   p_to=$(pointer_field to_ms "$pointer_text")
@@ -6091,12 +6163,28 @@ read_pointer() {
   [[ $p_ended == "$ended" ]] || fail "$step: $what: the pointer says ended ${p_ended:-nothing}, want $ended"
   [[ $ended == true ]] || ((p_to > p_since)) \
     || fail "$step: $what: the pointer's range ends where it starts or before it (since $p_since, to_ms $p_to)"
-  if [[ $ended == true && $pointer_text != *refinement_status* ]]; then
-    fail "$step: $what: the last pointer does not say where the refinement's one change to the lines and their times shows (refinement_status in GET /api/sessions/<id>)"
+  if [[ $ended == true && $(pointer_last_line "$pointer_text") != *refinement_status* ]]; then
+    fail "$step: $what: the last pointer does not end with where the refinement's one change to the lines and their times shows (refinement_status in GET /api/sessions/<id>)"
   fi
+  # The three parameters the address must carry, by their values and not by the order they are
+  # written in: the spec names the parameters, and the Go test pins the order
+  # (internal/voice, TestAPointerNamesTheRangeInTheAddress).
   path=/${p_read#*://*/}
-  [[ $path == "/api/sessions/$session/segments?since=$p_since&until=$p_to&reader=${agent_session[$name]}" ]] \
-    || fail "$step: $what: the address the pointer gives is not the range it names, read by this agent: $path"
+  route=${path%%\?*}
+  query=''
+  [[ $path != *'?'* ]] || query=${path#*\?}
+  [[ $route == "/api/sessions/$session/segments" ]] \
+    || fail "$step: $what: the address the pointer gives does not read the lines of recorder session $session: $route"
+  q_since=$(query_value since "$query") \
+    || fail "$step: $what: the address the pointer gives names no one since: $path"
+  q_until=$(query_value until "$query") \
+    || fail "$step: $what: the address the pointer gives names no one until: $path"
+  q_reader=$(query_value reader "$query") \
+    || fail "$step: $what: the address the pointer gives names no one reader: $path"
+  [[ $q_since == "$p_since" && $q_until == "$p_to" ]] \
+    || fail "$step: $what: the address the pointer gives reads ($q_since, $q_until], and the pointer names the range ($p_since, $p_to]"
+  [[ $q_reader == "${agent_session[$name]}" ]] \
+    || fail "$step: $what: the address the pointer gives names the reader $q_reader, and this agent is ${agent_session[$name]}"
   if pointer_holds_line "$session" "$pointer_text"; then
     fail "$step: $what: the pointer holds a line of the meeting word for word; a pointer names lines and holds none"
   fi
@@ -6139,7 +6227,7 @@ joined_of() {
 # wait_listed NAME SESSION: wait for the page of recorder session SESSION to list test Envoy session
 # NAME, with its Envoy session title and its join time, and no leave time yet.
 wait_listed() {
-  local deadline=$(($(now_ms) + event_timeout * 1000))
+  local deadline=$(($(now_ms) + event_timeout * 1000)) listed_title
   until joined_of "$1" "$2"; do
     (($(now_ms) < deadline)) \
       || fail "$step: the page of recorder session $2 does not list $1 (${agent_session[$1]}) within $event_timeout s of its JOIN; it lists $(jq -c 'map(.agent)' <<<"$joined_json" 2>/dev/null)"
@@ -6147,7 +6235,10 @@ wait_listed() {
   done
   jq -e '((.joined_at // "") | strings | length > 0) and ((.left_at // "") == "")' >/dev/null <<<"$joined_row" \
     || fail "$step: the page lists $1 with no join time, or with a leave time it has not had: $joined_row"
-  pass "$step: the page of recorder session $2 lists $1 (${agent_session[$1]}) as \"$(jq -r '.title // ""' <<<"$joined_row")\", joined at $(jq -r '.joined_at' <<<"$joined_row")"
+  listed_title=$(jq -r '.title // ""' <<<"$joined_row")
+  [[ $listed_title == "$probe_title" ]] \
+    || fail "$step: the page lists $1 (${agent_session[$1]}) as \"$listed_title\", and the title of its Envoy session is \"$probe_title\": the page must name each agent by its title"
+  pass "$step: the page of recorder session $2 lists $1 (${agent_session[$1]}) as \"$listed_title\", joined at $(jq -r '.joined_at' <<<"$joined_row")"
 }
 
 # wait_left NAME SESSION REASON: wait for the page of SESSION to show NAME's leave time, with the
@@ -6199,10 +6290,11 @@ api_delete() {
 
 # delete_words SESSION: delete one line's words on the page ("Delete text": DELETE
 # /api/sessions/SESSION/segments/ID?mode=text&revision=N), and read the whole recorder session
-# again: no line of it holds them. The read before the deletion, which holds them, is the step's own
-# control, and neither read prints a word.
+# again: it holds as many lines as before, and none of them holds the deleted words. The read
+# before the deletion, which holds them, is the step's own control, and neither read prints a word.
+# A read it could not make is UNKNOWN: a count that was never taken is no pass.
 delete_words() {
-  local detail segment revision text held
+  local detail segment revision text held before after
   detail=$(api_get "/api/sessions/$1") || unknown "$step: cannot read recorder session $1"
   segment=$(jq -r '[.segments[]? | select(((.text // "") | length) >= 12) | .id // empty] | last // empty' <<<"$detail")
   [[ -n $segment ]] \
@@ -6210,86 +6302,75 @@ delete_words() {
   text=$(jq -r --argjson id "$segment" 'first(.segments[]? | select(.id == $id) | .text)' <<<"$detail")
   revision=$(jq -r --argjson id "$segment" 'first(.segments[]? | select(.id == $id) | .transcript_revision // 0)' <<<"$detail")
   whole_number "$revision" || unknown "$step: line $segment of recorder session $1 gives no transcript revision"
-  pass "$step: before the deletion, recorder session $1 gives line $segment, of ${#text} characters, in its $(jq '[.segments[]?] | length' <<<"$detail") lines: the control of the read after it"
+  before=$(jq '.segments | if type == "array" then length else "none" end' <<<"$detail" 2>/dev/null)
+  whole_number "$before" \
+    || unknown "$step: the read before the deletion gives recorder session $1 no list of lines, so the read after it has no control"
+  pass "$step: before the deletion, recorder session $1 gives line $segment, of ${#text} characters, in its $before lines: the control of the read after it"
   api_delete "/api/sessions/$1/segments/$segment?mode=text&revision=$revision"
   [[ $http_code == 204 ]] \
     || fail "$step: Delete text on line $segment of recorder session $1 answered $(http_says)"
   detail=$(api_get "/api/sessions/$1") || unknown "$step: cannot read recorder session $1 after the deletion"
-  held=$(jq --arg text "$text" '[.segments[]? | select(((.text // "") | ascii_downcase) | contains($text | ascii_downcase))] | length' <<<"$detail")
+  after=$(jq '.segments | if type == "array" then length else "none" end' <<<"$detail" 2>/dev/null)
+  whole_number "$after" \
+    || unknown "$step: the read after the deletion gives recorder session $1 no list of lines, so it says nothing about its words"
+  # "Delete text" blanks one line's words and removes no line: a read that lost a line read another
+  # recorder session, or the deletion took more than the words.
+  ((after == before)) \
+    || fail "$step: after Delete text on line $segment, recorder session $1 gives $after lines, and it gave $before before the deletion"
+  held=$(jq --arg text "$text" '[.segments[]? | select(((.text // "") | ascii_downcase) | contains($text | ascii_downcase))] | length' <<<"$detail" 2>/dev/null)
+  whole_number "$held" \
+    || unknown "$step: the read after the deletion of line $segment could not be counted, so it says nothing about the words it holds"
   ((held == 0)) \
     || fail "$step: after Delete text on line $segment, recorder session $1 still gives its words in $held of its lines"
-  pass "$step: after Delete text on line $segment, no line of recorder session $1 holds its ${#text} characters"
+  pass "$step: after Delete text on line $segment, recorder session $1 gives its $after lines and none holds its ${#text} characters"
+}
+
+# drive_credentials: the file that holds the Pi's own Google identity, the one the unit syncs a
+# meeting to Drive with and the step deletes its folder with.
+# shellcheck disable=SC2329 # drive_folder_of and drive_token call it, from the EXIT trap.
+drive_credentials() {
+  local file
+  file=$(setting GHOST_WISPR_GOOGLE_CREDENTIALS_FILE '' google_credentials_file) || file=
+  printf '%s' "${file:-$deploy_dir/google-credentials.json}"
 }
 
 # drive_folder_of SESSION: set drive_folder to the Drive folder the unit synced recorder session
-# SESSION into, which must be read before the session is deleted; empty when it has none.
+# SESSION into, which must be read before the session is deleted. The unit records the folder while
+# it syncs the meeting, which begins once the meeting's recording is saved, so a unit that holds
+# the Google identity its sync signs in with is waited on for drive_folder_wait_s: a meeting whose
+# folder the step never learns is one it leaves on Drive. It returns 0 with the folder, or with
+# none when the unit has no identity to sync with; 1 when the session cannot be read, and 2 when
+# the unit recorded no folder in that time.
 drive_folder=
 # shellcheck disable=SC2329 # join_cleanup calls it, from the EXIT trap.
 drive_folder_of() {
-  local detail
-  drive_folder=
-  detail=$(api_get "/api/sessions/$1" 2>/dev/null) || return 1
-  drive_folder=$(jq -r '(.session.gdrive_folder_id // "") | strings' <<<"$detail" 2>/dev/null)
-  [[ $drive_folder =~ ^[A-Za-z0-9_-]+$ ]] || drive_folder=
+  local deadline=$(($(now_ms) + drive_folder_wait_s * 1000)) detail
+  while :; do
+    drive_folder=
+    detail=$(api_get "/api/sessions/$1" 2>/dev/null) || return 1
+    drive_folder=$(jq -r '(.session.gdrive_folder_id // "") | strings' <<<"$detail" 2>/dev/null)
+    valid_drive_id "$drive_folder" && return 0
+    drive_folder=
+    [[ -r $(drive_credentials) ]] || return 0
+    (($(now_ms) < deadline)) || return 2
+    sleep 1
+  done
 }
 
-# drive_token: an access token for the Pi's own Google identity, the one the unit syncs with
-# (google_credentials_file): its device certificate is exchanged for a federated token at the
-# security token service, and that token impersonates the unit's service account for the Drive
-# scope, as the evidence script of deploy/pi/accept-slice3.sh does. The token reaches curl on a file
+# drive_token: an access token for the Pi's own Google identity, the one the unit syncs with, for
+# the Drive scope alone (google_access_token, deploy/pi/pi-lib.sh). The token reaches curl on a file
 # descriptor, never a command line, and nothing prints it. drive_says holds why there is none.
 drive_access=
 drive_says=
 # shellcheck disable=SC2329 # drive_delete calls it, from the EXIT trap.
 drive_token() {
-  local file config audience token_url subject_type impersonation der answer code
-  local cert='' key=''
+  local token
   [[ -z $drive_access ]] || return 0
-  file=$(setting GHOST_WISPR_GOOGLE_CREDENTIALS_FILE '' google_credentials_file) || file=
-  [[ -n $file ]] || file=$deploy_dir/google-credentials.json
-  [[ -r $file ]] || { drive_says="cannot read the unit's Google credentials at $file"; return 1; }
-  config=$(jq -r '.credential_source.certificate.certificate_config_location // empty' "$file" 2>/dev/null)
-  audience=$(jq -r '.audience // empty' "$file" 2>/dev/null)
-  token_url=$(jq -r '.token_url // empty' "$file" 2>/dev/null)
-  subject_type=$(jq -r '.subject_token_type // empty' "$file" 2>/dev/null)
-  impersonation=$(jq -r '.service_account_impersonation_url // empty' "$file" 2>/dev/null)
-  if [[ -n $config ]]; then
-    cert=$(jq -r '.cert_configs.workload.cert_path // empty' "$config" 2>/dev/null)
-    key=$(jq -r '.cert_configs.workload.key_path // empty' "$config" 2>/dev/null)
-  fi
-  if [[ -z $cert || -z $key || -z $audience || -z $token_url || -z $subject_type || -z $impersonation ]]; then
-    drive_says="$file, or the certificate config it names, lacks a field the token exchange needs, so the step cannot sign in to Drive as the Pi"
+  token=$(google_access_token "$(drive_credentials)" "$drive_scope" 2>"$work_dir/drive-token.err") || {
+    drive_says=$(tr '\n' ' ' <"$work_dir/drive-token.err")
     return 1
-  fi
-  der=$(openssl x509 -in "$cert" -outform DER 2>/dev/null | base64 -w 0)
-  [[ -n $der ]] || { drive_says="openssl read no certificate at $cert, the Pi's own"; return 1; }
-  answer=$(curl --silent --max-time 60 --cert "$cert" --key "$key" \
-    --data-urlencode "audience=$audience" \
-    --data-urlencode 'grant_type=urn:ietf:params:oauth:grant-type:token-exchange' \
-    --data-urlencode 'requested_token_type=urn:ietf:params:oauth:token-type:access_token' \
-    --data-urlencode 'scope=https://www.googleapis.com/auth/cloud-platform' \
-    --data-urlencode "subject_token_type=$subject_type" \
-    --data-urlencode "subject_token=$(jq -cn --arg certificate "$der" '[$certificate]')" \
-    --write-out '\n%{http_code}' "$token_url" 2>/dev/null)
-  code=${answer##*$'\n'}
-  answer=${answer%$'\n'*}
-  if [[ $code != 200 ]]; then
-    drive_says="the security token exchange answered ${code:-nothing}: $(jq -r '.error_description // .error // "no detail"' <<<"$answer" 2>/dev/null)"
-    return 1
-  fi
-  answer=$(curl --silent --max-time 60 --cert "$cert" --key "$key" \
-    --config <(printf 'header = "Authorization: Bearer %s"\n' "$(jq -r '.access_token // empty' <<<"$answer")") \
-    --header 'Content-Type: application/json' \
-    --data "$(jq -cn --arg scope "$drive_scope" '{scope: [$scope], lifetime: "600s"}')" \
-    --write-out '\n%{http_code}' "$impersonation" 2>/dev/null)
-  code=${answer##*$'\n'}
-  answer=${answer%$'\n'*}
-  if [[ $code != 200 ]]; then
-    drive_says="the service account impersonation answered ${code:-nothing}: $(jq -r '.error.message // "no detail"' <<<"$answer" 2>/dev/null)"
-    return 1
-  fi
-  drive_access=$(jq -r '.accessToken // empty' <<<"$answer")
-  [[ -n $drive_access ]] || { drive_says='the service account impersonation gave no token'; return 1; }
+  }
+  drive_access=$token
 }
 
 # drive_delete FOLDER: delete the Drive folder FOLDER with the Pi's own identity. It returns 0 once
@@ -6336,7 +6417,7 @@ stop_agents() {
 # happened; it returns 1 if any failed. It uses no fail or unknown, which would end the exit.
 # shellcheck disable=SC2329 # The EXIT trap calls it.
 join_cleanup() {
-  local result=0 id folder left=() status_json
+  local result=0 id folder folder_read left=() status_json
   stop_agents
   if status_json=$(api_status 2>/dev/null); then
     if jq -e '.paused == false' >/dev/null <<<"$status_json"; then
@@ -6353,6 +6434,7 @@ join_cleanup() {
   fi
   for id in "${join_sessions[@]}"; do
     drive_folder_of "$id"
+    folder_read=$?
     folder=$drive_folder
     if delete_session "$id"; then
       deleted_sessions=$((deleted_sessions + 1))
@@ -6361,8 +6443,16 @@ join_cleanup() {
       printf 'FAIL: %s: cleanup: %s\n' "$step" "$delete_says"
       result=1
     fi
-    if [[ -z $folder ]]; then
-      note "$step: cleanup: recorder session $id names no Drive folder, so the step deleted none"
+    if ((folder_read == 1)); then
+      printf 'FAIL: %s: cleanup: cannot read recorder session %s (GET /api/sessions/%s), so the step does not know the Drive folder it synced into; look for it on Drive and delete it by hand with the Pi'"'"'s own identity\n' \
+        "$step" "$id" "$id"
+      result=1
+    elif ((folder_read == 2)); then
+      printf 'FAIL: %s: cleanup: recorder session %s named no Drive folder within %d s, and the unit holds the Google identity its sync signs in with (%s): the sync may have made one since; look for it on Drive and delete it by hand\n' \
+        "$step" "$id" "$drive_folder_wait_s" "$(drive_credentials)"
+      result=1
+    elif [[ -z $folder ]]; then
+      note "$step: cleanup: the unit holds no Google identity to sync with, and recorder session $id names no Drive folder, so the step deleted none"
     elif drive_delete "$folder"; then
       pass "$step: cleanup: deleted the Drive folder of recorder session $id with the Pi's own Google identity"
     else
@@ -6484,9 +6574,8 @@ step_agent_join() {
   fi
   window_grew "$session" "$before" 'the window after A left'
   read_pointer B "B's pointer after A left" "$session" false
-  if agent_message A; then
-    fail "$step: A got a message after it left, which no left agent gets: it names recorder session $(pointer_field session "$pointer_text") to $(pointer_field to_ms "$pointer_text")"
-  fi
+  got_nothing A "the window after A left" \
+    || fail "$step: A got a message after it left, which no left agent gets: it names recorder session $(pointer_field session "$pointer_text") to $(pointer_field to_ms "$pointer_text")"
   pass "$step: in the $pointer_window_s s after A left, the unit stored $((line_count - before)) lines, B got its pointer for them and A got nothing"
 
   # The person pauses with the power button, which ends the meeting: B's last pointer names no line
@@ -6516,7 +6605,7 @@ step_agent_join() {
   count_lines "$second" 'the next meeting'
   before=$line_count
   deadline=$(($(now_ms) + pointer_window_s * 1000))
-  quiet_window B "$deadline" \
+  quiet_window B "$deadline" 'the window in the next meeting' \
     || fail "$step: B got a pointer after its last one, in the meeting it never joined: it names recorder session $(pointer_field session "$pointer_text") to $(pointer_field to_ms "$pointer_text")"
   window_grew "$second" "$before" 'the window in the next meeting'
   pass "$step: in the $pointer_window_s s of the next meeting the unit stored $((line_count - before)) lines and B, which left with the meeting before, got no pointer"
