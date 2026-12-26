@@ -1684,10 +1684,10 @@ def join_message(agent, text):
     """A message the test Envoy session AGENT sends the voice. JOIN adds it to the joined table with
     the meeting it listens to, and LEAVE ends its join and keeps its times; neither plays a sound.
     join-held-result: the voice takes a JOIN for an ordinary message and holds it, which plays the
-    answer sound, as a release before this change does. join-left-pointer: the round that follows
-    the LEAVE names the meeting's lines to the agent that just left. Its range is opened again from
-    the meeting's first line and its interval is spent, so that round is the next turn of the
-    agent's own probe, whatever the machine's pace: the step reads its log a window later."""
+    answer sound, as a release before this change does. join-leave-lag: a round of the unit was
+    already in flight when the LEAVE arrived, so its range is opened again from the meeting's first
+    line and its interval is spent, and the round that follows sends one more pointer; the page
+    holds the leave back for a few reads (listed_leave)."""
     t = now_ms()
 
     def apply(rows):
@@ -1697,17 +1697,36 @@ def join_message(agent, text):
                          "last_ms": t - POINTER_INTERVAL_MS, "ended_sent": False, "follow_next": False})
         elif text == "LEAVE":
             for row in rows:
-                if row["agent"] == agent and not row["left_at"]:
-                    row["left_at"] = iso(t)
-                    row["leave_reason"] = "leave message"
-                    if "join-left-pointer" in SCENARIO or "join-leave-lag" in SCENARIO:
+                if row["agent"] == agent and not row["left_at"] and not row.get("leave_pending"):
+                    if "join-leave-lag" in SCENARIO:
+                        # The unit took the message while a round of its own was already in flight:
+                        # that round sends its pointer first, and the leave is written after it
+                        # (apply_pending_leave), so the page never shows the leave before the
+                        # pointer that came before it, at any pace.
+                        row["leave_pending"] = True
                         row["since"] = 0
                         row["last_ms"] = t - POINTER_INTERVAL_MS
-                        row["in_flight"] = "join-leave-lag" in SCENARIO
+                        continue
+                    row["left_at"] = iso(t)
+                    row["leave_reason"] = "leave message"
 
     joined_state(apply)
     if text == "JOIN" and "join-held-result" in SCENARIO:
         emit(kind="ws", due=t + 200, event={"type": "voice_answer_ready", "session_id": active_meeting()})
+
+
+def apply_pending_leave(agent):
+    """Write the leave of AGENT that join-leave-lag held back, now that the round which was in
+    flight when its LEAVE arrived has printed its pointer. The probe calls it after the print, so
+    the two are in that order in every run."""
+    def apply(rows):
+        for row in rows:
+            if row["agent"] == agent and row.get("leave_pending"):
+                row["leave_pending"] = False
+                row["left_at"] = iso(now_ms())
+                row["leave_reason"] = "leave message"
+
+    joined_state(apply)
 
 
 def pointer_body(session_id, since, to, count, ended, agent, words=""):
@@ -1761,12 +1780,23 @@ def pointer_round(agent):
             if row["agent"] != agent or (row["ended_sent"] and not row["follow_next"]):
                 continue
             if row["left_at"] and row["leave_reason"] == "leave message":
-                # join-left-pointer: the unit goes on naming its lines to an agent that left.
-                # join-leave-lag: one round was in flight when the LEAVE arrived, so one more
-                # pointer goes out before the page shows the leave, which no agent is wronged by.
-                if "join-left-pointer" not in SCENARIO and not row.get("in_flight"):
+                # join-left-pointer: the unit goes on naming its lines to an agent that left, from
+                # the moment the page has shown the leave (leave-shown.log, written where the page
+                # answers), which is the state the step judges A against, and then at a quarter of
+                # its interval. Not in each round: a round each turn of the probe would hold the
+                # joined table's lock against the other agent's rounds and starve them on a loaded
+                # machine, and the window the step judges would have no pointer of its own in it.
+                # A join whose leave is still being written (join-leave-lag) is not here: its row
+                # is still open.
+                if "join-left-pointer" not in SCENARIO:
                     continue
-                row["in_flight"] = False
+                if row["agent"] not in read("leave-shown.log").split():
+                    continue
+                if t - row.get("left_sent_ms", 0) < POINTER_INTERVAL_MS // 4:
+                    continue
+                row["left_sent_ms"] = t
+                row["since"] = 0
+                row["last_ms"] = t - POINTER_INTERVAL_MS
             if row["ended_sent"]:
                 meeting = active_meeting()
                 lines = [ms for ms, _ in session_lines(meeting)] if meeting and meeting != row["session_id"] else []
@@ -1862,6 +1892,8 @@ def join_probe(args):
             messages += 1
             print(json.dumps({"step": "received", "from": voice, "event": "pointer-%s-%d" % (agent, messages),
                               "text": body}), flush=True)
+        if "join-leave-lag" in SCENARIO:
+            apply_pending_leave(agent)
     return 0
 
 
@@ -3415,23 +3447,12 @@ def listed_title(row, session_id):
     return row["title"]
 
 
-# How many reads of the page show a joined agent still open after its LEAVE in join-leave-lag: the
-# unit took the message and the page is written a moment later. It is counted in reads, not in
-# milliseconds, for the same reason as TITLE_LATE_READS.
-LEAVE_LATE_READS = 3
-
-
-def listed_leave(row, session_id):
-    """The leave time and reason the page gives a joined agent in the list of SESSION_ID, as
-    internal/server writes them: null and "" while the join is open. join-leave-lag: the leave shows
-    only from the LEAVE_LATE_READS'th read of its row, so the step reads the page while the unit
-    still has a round of its own in flight."""
-    if "join-leave-lag" in SCENARIO and row["left_at"]:
-        key = "%s %s" % (row["agent"], session_id)
-        seen = read("leave-reads.log").splitlines().count(key)
-        log_to("leave-reads.log", key)
-        if seen < LEAVE_LATE_READS:
-            return None, ""
+def listed_leave(row):
+    """The leave time and reason the page gives a joined agent, as internal/server writes them:
+    null and "" while the join is open, which a join whose leave the unit is still writing is
+    (join-leave-lag, leave_pending)."""
+    if row.get("leave_pending"):
+        return None, ""
     return row["left_at"] or None, row["leave_reason"]
 
 
@@ -3463,7 +3484,11 @@ def join_api(method, path, answer):
         for row in json.loads(read("joined.json") or "[]"):
             if row["session_id"] != session_id:
                 continue
-            left_at, leave_reason = listed_leave(row, session_id)
+            left_at, leave_reason = listed_leave(row)
+            if left_at and "join-left-pointer" in SCENARIO and row["agent"] not in read("leave-shown.log").split():
+                # The round that names a line to this agent after it left waits for this
+                # (pointer_round), so the step reads that pointer in the window it judges.
+                log_to("leave-shown.log", row["agent"])
             rows.append({"agent": row["agent"], "title": listed_title(row, session_id),
                          "joined_at": row["joined_at"], "left_at": left_at, "leave_reason": leave_reason})
         return answer(200, rows)
