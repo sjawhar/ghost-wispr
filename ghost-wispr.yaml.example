@@ -180,6 +180,7 @@ summarization:
 #     think_model: ""                 # the model that keeps the turn and calls the functions, by Deepgram's own provider/model names; "" is open_ai/gpt-5.6-luna, with google/gemini-3.5-flash behind it
 #   dispatch_url: https://dispatch.example.test  # Dispatch, which the voice reads and writes with the unit's own token (GHOST_WISPR_DISPATCH_TOKEN)
 #   envoy_url: http://envoy.example.test:9020    # the Envoy listener the unit's Envoy session opens on, which carries its questions to an issue's agent
+#   join_pointer_interval: 60s                   # how often an agent that joined the meeting is told about its new lines; oftener costs that agent turns and gains little
 
 # Garbage collection
 # gc_enabled: false

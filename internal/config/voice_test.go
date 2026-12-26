@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func clearVoiceEnv(t *testing.T) {
@@ -15,7 +16,8 @@ func clearVoiceEnv(t *testing.T) {
 		"VOICE_ENABLED", "VOICE_ENGINE", "VOICE_BACKEND_MODEL", "VOICE_GPTLIVE_REASONING_EFFORT", "VOICE_GPTLIVE_SERVICE_TIER",
 		"VOICE_TTS_ENGINE", "VOICE_TTS_MODEL", "VOICE_TTS_VOICE", "VOICE_TTS_LOCATION",
 		"VOICE_PAUSED_LISTENER", "VOICE_PAUSED_LISTENER_THREADS",
-		"VOICE_DISPATCH_URL", "VOICE_ENVOY_URL", "CONCIERGE_MODEL", "CONCIERGE_DISPATCH_URL", "CONCIERGE_ENVOY_URL", "DISPATCH_TOKEN",
+		"VOICE_DISPATCH_URL", "VOICE_ENVOY_URL", "VOICE_JOIN_POINTER_INTERVAL",
+		"CONCIERGE_MODEL", "CONCIERGE_DISPATCH_URL", "CONCIERGE_ENVOY_URL", "DISPATCH_TOKEN",
 	} {
 		t.Setenv(EnvPrefix+key, "")
 	}
@@ -115,6 +117,63 @@ dispatch_token: from-the-file
 	}
 	if strings.Contains(string(saved), "from-the-env") {
 		t.Errorf("a settings save wrote the Dispatch token:\n%s", saved)
+	}
+}
+
+// TestTheJoinPointerIntervalComesFromTheConfigAndTheEnvironment fails if
+// voice.join_pointer_interval is not a minute by default, is not read from
+// the config file, is not overridden by
+// GHOST_WISPR_VOICE_JOIN_POINTER_INTERVAL, or if a value that is no duration
+// is read as one or passes with no warning naming the setting. Each good
+// value is the control: it starts with no warning about the setting.
+func TestTheJoinPointerIntervalComesFromTheConfigAndTheEnvironment(t *testing.T) {
+	clearVoiceEnv(t)
+	warnedAboutIt := func(warnings []string) bool {
+		return slices.ContainsFunc(warnings, func(w string) bool { return strings.Contains(w, "join_pointer_interval") })
+	}
+
+	cfg, warnings, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Voice.JoinPointerInterval != "60s" || cfg.ParsedJoinPointerInterval() != time.Minute {
+		t.Errorf("by default voice.join_pointer_interval is %q, read as %v; want 60s", cfg.Voice.JoinPointerInterval, cfg.ParsedJoinPointerInterval())
+	}
+	if warnedAboutIt(warnings) {
+		t.Errorf("the default interval warned: %q", warnings)
+	}
+
+	path := writeConfig(t, "voice:\n  join_pointer_interval: 20s\n")
+	cfg, warnings, err = Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Voice.JoinPointerInterval != "20s" || cfg.ParsedJoinPointerInterval() != 20*time.Second {
+		t.Errorf("voice.join_pointer_interval is %q, read as %v; want the file's 20s", cfg.Voice.JoinPointerInterval, cfg.ParsedJoinPointerInterval())
+	}
+	if warnedAboutIt(warnings) {
+		t.Errorf("the file's 20s warned: %q", warnings)
+	}
+
+	t.Setenv(EnvPrefix+"VOICE_JOIN_POINTER_INTERVAL", "90s")
+	cfg, _, err = Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ParsedJoinPointerInterval() != 90*time.Second {
+		t.Errorf("with %sVOICE_JOIN_POINTER_INTERVAL 90s the interval is %v; want the environment's", EnvPrefix, cfg.ParsedJoinPointerInterval())
+	}
+
+	t.Setenv(EnvPrefix+"VOICE_JOIN_POINTER_INTERVAL", "")
+	cfg, warnings, err = Load(writeConfig(t, "voice:\n  join_pointer_interval: now and then\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ParsedJoinPointerInterval() != time.Minute {
+		t.Errorf("an interval that is no duration is read as %v; want the default minute", cfg.ParsedJoinPointerInterval())
+	}
+	if !warnedAboutIt(warnings) {
+		t.Errorf("an interval that is no duration passed with the warnings %q; want one naming voice.join_pointer_interval", warnings)
 	}
 }
 
