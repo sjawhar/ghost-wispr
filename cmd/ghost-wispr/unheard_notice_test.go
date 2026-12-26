@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -85,14 +86,20 @@ func TestAClosedEnvoySessionHoldsTheNotices(t *testing.T) {
 			return session, nil
 		}}}
 	t.Cleanup(func() { lifetime.Stop(context.Background()) })
-	notices := voice.NewUnheardNotices(store, (&unitAgents{lifetime: lifetime}).noticeOnce, nil)
+	queue := &readCountingQueue{SQLiteStore: store}
+	notices := voice.NewUnheardNotices(queue, (&unitAgents{lifetime: lifetime}).noticeOnce, nil)
 	wireUnheardNotices(lifetime, runNow{}, notices)
 	lifetime.followEnabled(true)
 	waitUntil(t, "the Envoy session open", func() bool { return lifetime.current() != nil })
-	// The voice is turned off, so the unit has no session to send with.
+	// The voice is turned off, so the unit has no session to send with: a
+	// round must not even read the queue.
 	lifetime.followEnabled(false)
 	queueUnheardNotice(t, store, "meeting", "worker", "event-1")
+	read := queue.reads.Load()
 	notices.Send(t.Context())
+	if queue.reads.Load() != read {
+		t.Fatalf("the closed session read the queue %d times, want none after %d", queue.reads.Load()-read, read)
+	}
 	if sends := session.sends(); len(sends) != 0 {
 		t.Fatalf("the closed session sent %+v, want nothing", sends)
 	}
@@ -100,6 +107,18 @@ func TestAClosedEnvoySessionHoldsTheNotices(t *testing.T) {
 	// goes then.
 	lifetime.followEnabled(true)
 	waitUntil(t, "the notice sent once the session is open again", func() bool { return len(session.sends()) == 1 })
+}
+
+// readCountingQueue counts the reads of the notice queue, so a test can see
+// whether a round ran at all.
+type readCountingQueue struct {
+	*storage.SQLiteStore
+	reads atomic.Int64
+}
+
+func (q *readCountingQueue) PendingUnheardNotices() ([]storage.UnheardNotice, error) {
+	q.reads.Add(1)
+	return q.SQLiteStore.PendingUnheardNotices()
 }
 
 // queueUnheardNotice records a held message from agent session target in a
