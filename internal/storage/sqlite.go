@@ -1147,10 +1147,33 @@ func (s *SQLiteStore) init(dbPath string) error {
 			owed_to_ms INTEGER NOT NULL DEFAULT 0,
 			owed_lines INTEGER NOT NULL DEFAULT 0
 		);
+	`); err != nil {
+		return fmt.Errorf("create joined agents table: %w", err)
+	}
+	// A database whose table was made before a column of it existed gets the
+	// column here, as every other table's does: the CREATE above passes over
+	// a table that is already there, whatever its columns
+	// (docs/solutions/schema-migration-safety.md). The two the key and the
+	// index read, agent and joined_at, are NOT NULL with no default, which
+	// ALTER cannot add.
+	if err := addColumns(s.db, "joined_agents",
+		`title TEXT NOT NULL DEFAULT ''`,
+		`session_id TEXT NOT NULL DEFAULT ''`,
+		`left_at TEXT`,
+		`leave_reason TEXT NOT NULL DEFAULT ''`,
+		`since_ms INTEGER NOT NULL DEFAULT 0`,
+		`owed INTEGER NOT NULL DEFAULT 0`,
+		`owed_since_ms INTEGER NOT NULL DEFAULT 0`,
+		`owed_to_ms INTEGER NOT NULL DEFAULT 0`,
+		`owed_lines INTEGER NOT NULL DEFAULT 0`,
+	); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`
 		CREATE UNIQUE INDEX IF NOT EXISTS idx_joined_agents_open ON joined_agents(agent) WHERE left_at IS NULL;
 		CREATE INDEX IF NOT EXISTS idx_joined_agents_session ON joined_agents(session_id);
 	`); err != nil {
-		return fmt.Errorf("create joined agents table: %w", err)
+		return fmt.Errorf("index joined agents: %w", err)
 	}
 
 	// A session that owed Drive a replacement before the folder ledger
@@ -1895,6 +1918,83 @@ func (s *SQLiteStore) HasSession(id string) (bool, error) {
 		return false, fmt.Errorf("check whether session %s exists: %w", id, err)
 	}
 	return exists, nil
+}
+
+// FirstSessionStartedAfter is the oldest recorder session that is not a test
+// session, is recording or has ended, and started strictly after at; ok is
+// false when there is none. A join that waits for a meeting binds by it, so
+// a meeting that began and ended between two rounds is still the one it
+// listens to. A discarded or merged session is none to listen to: it keeps
+// no lines of its own, so a join bound to it would read a range that
+// answers with nothing.
+//
+// started_at holds RFC3339Nano, which leaves a time's trailing zeros out, so
+// two starts in one second do not sort in time order as text ("...:05Z"
+// follows "...:05.9Z"). The text order is the time order down to the second,
+// which is all the query uses: it cuts at the second before at, and the
+// times themselves pick the oldest start after at, up to the first row a
+// whole second past it.
+func (s *SQLiteStore) FirstSessionStartedAfter(at time.Time) (Session, bool, error) {
+	id, err := s.firstSessionIDStartedAfter(at)
+	if err != nil || id == "" {
+		return Session{}, false, err
+	}
+	session, err := getSession(s.db, id)
+	if err != nil {
+		return Session{}, false, err
+	}
+	return session, true, nil
+}
+
+// firstSessionIDStartedAfter is the id FirstSessionStartedAfter names, "" for
+// none. It is its own call so that the rows, and the one connection the
+// store holds open, are given back before the session is read.
+func (s *SQLiteStore) firstSessionIDStartedAfter(at time.Time) (string, error) {
+	cutoff := at.UTC().Truncate(time.Second).Add(-time.Second).Format(time.RFC3339)
+	// started_at > ? cuts at the second before at, and no tighter: comparing
+	// the stored text against at itself is wrong, not merely rough.
+	// RFC3339Nano leaves a time's trailing zeros out, so "...:05Z" sorts
+	// AFTER "...:05.9Z", and the cut would drop a start that followed at, or
+	// keep one that came before it, with nothing to say so. The rows below
+	// are compared as times.
+	//
+	// The status list is the states a joined agent may be bound to, named
+	// rather than excluded: a state added later is no meeting to listen to
+	// until someone decides that it is. A merged session keeps no lines of
+	// its own, and a discarded one is gone, so a join bound to either would
+	// read a range that answers with nothing.
+	rows, err := s.db.Query(`SELECT id, started_at FROM sessions
+		 WHERE started_at > ? AND test_session = 0 AND status IN (?, ?)
+		 ORDER BY started_at ASC`, cutoff, SessionActive, SessionEnded)
+	if err != nil {
+		return "", fmt.Errorf("find the first session started after %s: %w", cutoff, err)
+	}
+	defer func() { _ = rows.Close() }()
+	var firstID string
+	var firstAt time.Time
+	for rows.Next() {
+		var id, startedAt string
+		if err := rows.Scan(&id, &startedAt); err != nil {
+			return "", fmt.Errorf("find the first session started after %s: %w", cutoff, err)
+		}
+		started, err := time.Parse(time.RFC3339Nano, startedAt)
+		if err != nil {
+			return "", fmt.Errorf("parse session %s started_at: %w", id, err)
+		}
+		if firstID != "" && started.Truncate(time.Second).After(firstAt.Truncate(time.Second)) {
+			// The rows come in the text order of started_at, which is the
+			// time order down to the second: no row left is older than one
+			// found a whole second before this one.
+			break
+		}
+		if started.After(at) && (firstID == "" || started.Before(firstAt)) {
+			firstID, firstAt = id, started
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", fmt.Errorf("find the first session started after %s: %w", cutoff, err)
+	}
+	return firstID, nil
 }
 
 func getSession(q querier, id string) (Session, error) {

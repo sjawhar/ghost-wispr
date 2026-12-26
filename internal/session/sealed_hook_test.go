@@ -1,0 +1,172 @@
+package session
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+)
+
+// sealedState is what the sealed hook found when it ran.
+type sealedState struct {
+	sessionID string
+	status    string
+	lines     int
+	recording string
+	refining  int
+	endedHook int
+}
+
+// TestTheSessionSealedHookRunsOnceTheLinesCanNoLongerChange fails if the
+// sealed hook runs while a flush of the session has not stored its line, if
+// the session is not ended in the store when it runs, if the roster could
+// still take the session as the one recording, or if the refinement that
+// replaces the lines, or the session-ended hook, has started before it: the
+// last range of each join is fixed in the hook, over the lines the unit
+// stored. It breaks if the hook moves before the EndSession write, before
+// the wait for the flushes, or after the refinement starts.
+func TestTheSessionSealedHookRunsOnceTheLinesCanNoLongerChange(t *testing.T) {
+	store := newStoreMock()
+	recorder := &recorderMock{}
+	entered := make(chan struct{}, 1)
+	held := make(chan struct{})
+	var once sync.Once
+	store.appendHook = func() {
+		once.Do(func() {
+			entered <- struct{}{}
+			<-held
+		})
+	}
+	manager := NewManager(store, recorder, nil, nil, NewDetector(time.Hour), 0)
+	refining := make(chan string, 1)
+	manager.SetBatchTranscriber(batchTranscriberMock{transcript: "the refined line", calledPath: refining})
+	endedHook := make(chan string, 1)
+	manager.SetSessionEndedHook(func(sessionID string) { endedHook <- sessionID })
+	sealed := make(chan sealedState, 2)
+	manager.SetSessionSealedHook(func(sessionID string) {
+		lines, err := store.GetSegments(sessionID)
+		if err != nil {
+			t.Errorf("the sealed hook could not read the lines: %v", err)
+		}
+		store.mu.Lock()
+		status := store.status[sessionID]
+		store.mu.Unlock()
+		// SettledSession takes the manager's lock: a hook called under it
+		// would not return.
+		sealed <- sealedState{
+			sessionID: sessionID,
+			status:    status,
+			lines:     len(lines),
+			recording: manager.SettledSession(),
+			refining:  len(refining),
+			endedHook: len(endedHook),
+		}
+	})
+
+	if err := manager.ensureSessionStarted(time.Now().UTC()); err != nil {
+		t.Fatalf("start session: %v", err)
+	}
+	sessionID := manager.currentSession()
+	manager.buffer.AddWords(spokenWord("the line the meeting ends on"))
+	flushed := make(chan error, 1)
+	go func() { flushed <- manager.flushBuffer() }()
+	<-entered
+
+	ended := make(chan error, 1)
+	go func() { ended <- manager.endCurrentSession(context.Background()) }()
+	select {
+	case state := <-sealed:
+		t.Fatalf("the sealed hook ran with %d lines stored while a flush still held its insert", state.lines)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(held)
+	if err := <-flushed; err != nil {
+		t.Fatalf("the held flush: %v", err)
+	}
+	if err := <-ended; err != nil {
+		t.Fatalf("end session: %v", err)
+	}
+
+	var state sealedState
+	select {
+	case state = <-sealed:
+	default:
+		t.Fatal("the sealed hook did not run on the end path")
+	}
+	if len(sealed) != 0 {
+		t.Errorf("the sealed hook ran %d times for one end; want once", 1+len(sealed))
+	}
+	if state.sessionID != sessionID {
+		t.Errorf("the sealed hook heard %q; want %q", state.sessionID, sessionID)
+	}
+	if state.lines != 1 {
+		t.Errorf("the sealed hook read %d lines; want the 1 the held flush stored", state.lines)
+	}
+	if state.status != "ended" {
+		t.Errorf("the session was %q when the hook ran; want it ended in the store", state.status)
+	}
+	if state.recording != "" {
+		t.Errorf("the manager still named %q as the session recording when the hook ran; want none", state.recording)
+	}
+	if state.refining != 0 || state.endedHook != 0 {
+		t.Errorf("when the hook ran the refinement had started %d times and the session-ended hook %d; want neither", state.refining, state.endedHook)
+	}
+	select {
+	case <-refining:
+	case <-time.After(2 * time.Second):
+		t.Error("the refinement never started after the hook")
+	}
+	select {
+	case <-endedHook:
+	case <-time.After(2 * time.Second):
+		t.Error("the session-ended hook never ran after the sealed one")
+	}
+	if err := manager.StopBackground(context.Background()); err != nil {
+		t.Fatalf("stop the background work: %v", err)
+	}
+}
+
+// TestTheSessionSealedHookRunsForAMeetingDiscardedAsTooShort fails if a
+// meeting with too few lines to keep reaches no sealed hook, or reaches one
+// after it was discarded: each join of it is still owed its last pointer,
+// and the hook is where the unit fixes it. It breaks if the hook moves below
+// the minimum-segments check.
+func TestTheSessionSealedHookRunsForAMeetingDiscardedAsTooShort(t *testing.T) {
+	store := newStoreMock()
+	manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 2)
+	sealed := make(chan string, 1)
+	status := make(chan string, 1)
+	manager.SetSessionSealedHook(func(sessionID string) {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		sealed <- sessionID
+		status <- store.status[sessionID]
+	})
+	if err := manager.ensureSessionStarted(time.Now().UTC()); err != nil {
+		t.Fatalf("start session: %v", err)
+	}
+	sessionID := manager.currentSession()
+	manager.buffer.AddWords(spokenWord("one line only"))
+	if err := manager.flushBuffer(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	if err := manager.endCurrentSession(context.Background()); err != nil {
+		t.Fatalf("end session: %v", err)
+	}
+	select {
+	case got := <-sealed:
+		if got != sessionID {
+			t.Errorf("the sealed hook heard %q; want %q", got, sessionID)
+		}
+	default:
+		t.Fatal("the sealed hook did not run for a meeting discarded as too short")
+	}
+	if got := <-status; got != "ended" {
+		t.Errorf("the session was %q when the hook ran; want it ended, not yet discarded", got)
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if got := store.status[sessionID]; got != "discarded" {
+		t.Errorf("control: the short meeting is %q once the end returned; want it discarded", got)
+	}
+}

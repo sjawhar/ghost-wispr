@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +37,7 @@ type Manager struct {
 	batchTranscriber   transcribe.BatchTranscriber
 	refinementWait     time.Duration
 	refinementWarning  func(sessionID, warning string)
+	sessionSealed      func(sessionID string)
 	sessionEnded       func(sessionID string)
 	sessionStarted     func(sessionID string, seq uint64)
 
@@ -70,6 +72,14 @@ type Manager struct {
 	testArmed   bool
 	testCapture bool
 	currentTest bool
+
+	// pendingAppends are the times flushBuffer has stamped on segments it has
+	// not stored yet, oldest first (EarliestPendingAppend). pendingMu alone
+	// holds them: a stamp is taken and entered under it in one step, so no
+	// reader sees a stamp that is neither pending nor stored, and the stamp
+	// never waits on the work mu holds.
+	pendingMu      sync.Mutex
+	pendingAppends []time.Time
 
 	// background is the context of the work StopBackground cancels, with
 	// stopping.ErrStopped, and waits for, so the store closes under none of
@@ -452,8 +462,14 @@ func (m *Manager) flushBuffer() error {
 	}
 
 	for i := range segments {
-		segments[i].Timestamp = time.Now().UTC()
-		if err := m.store.AppendSegment(sessionID, segments[i]); err != nil {
+		// The stamp counts as pending from the moment it is taken until the
+		// store has it: a reader that caps its range below the oldest pending
+		// stamp cannot leave this line behind, however long the insert takes
+		// (EarliestPendingAppend).
+		segments[i].Timestamp = m.beginAppend()
+		err := m.store.AppendSegment(sessionID, segments[i])
+		m.endAppend(segments[i].Timestamp)
+		if err != nil {
 			return fmt.Errorf("append segment: %w", err)
 		}
 
@@ -462,6 +478,43 @@ func (m *Manager) flushBuffer() error {
 		}
 	}
 	return nil
+}
+
+// beginAppend stamps a segment flushBuffer is about to store and counts the
+// stamp as pending until endAppend. The stamp is taken under pendingMu, with
+// the entry, so EarliestPendingAppend never runs between the two.
+func (m *Manager) beginAppend() time.Time {
+	m.pendingMu.Lock()
+	defer m.pendingMu.Unlock()
+	at := time.Now().UTC()
+	i, _ := slices.BinarySearchFunc(m.pendingAppends, at, time.Time.Compare)
+	m.pendingAppends = slices.Insert(m.pendingAppends, i, at)
+	return at
+}
+
+// endAppend drops the pending stamp at: the store has the segment, or
+// refused it, and a segment it never stored names no line. Two segments can
+// carry one stamp, and either entry stands for either of them.
+func (m *Manager) endAppend(at time.Time) {
+	m.pendingMu.Lock()
+	defer m.pendingMu.Unlock()
+	if i, found := slices.BinarySearchFunc(m.pendingAppends, at, time.Time.Compare); found {
+		m.pendingAppends = slices.Delete(m.pendingAppends, i, i+1)
+	}
+}
+
+// EarliestPendingAppend is the timestamp of the oldest segment this manager
+// has stamped but not yet committed, or the zero time when it has none.
+// flushBuffer stamps a segment before AppendSegment returns, so a segment
+// with an older stamp can commit after a newer one; a reader that caps its
+// range below this cannot issue a cursor a later commit would fall under.
+func (m *Manager) EarliestPendingAppend() time.Time {
+	m.pendingMu.Lock()
+	defer m.pendingMu.Unlock()
+	if len(m.pendingAppends) == 0 {
+		return time.Time{}
+	}
+	return m.pendingAppends[0]
 }
 
 // splitAtCloseLocked splits words, in the order Deepgram heard them, into
@@ -772,6 +825,13 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	ended = true
 	minSegs := m.minSessionSegments
 	m.mu.Unlock()
+	// The session's lines are final here: its end is in the store, and the
+	// flushes that took words for it stored them before that write (the
+	// sealed wait above). Nothing that replaces them has begun: the hook runs
+	// before the session-ended hook, before a short session is discarded and
+	// before the refinement this end starts. The roster of joined agents
+	// fixes each join's last range in it, over the lines the unit stored.
+	m.runSessionSealedHook(sessionID)
 	// Words spoken after the recording closed waited in the buffer
 	// (flushBuffer): they open the next session once this one has ended.
 	defer m.openWaitingSession()
@@ -1302,6 +1362,35 @@ func (m *Manager) SetRefinementWarningHook(hook func(sessionID, warning string))
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.refinementWarning = hook
+}
+
+// SetSessionSealedHook runs f on the manager's own end path, after the
+// session's last flush has committed and BEFORE anything that replaces its
+// lines can start. f must not touch the network.
+//
+// The end calls f itself, with no lock of the manager held, and waits for it,
+// as does a stop that waits for the ends under way
+// (WaitForLifecyclePublishes): f must write the store and nothing else. A
+// send in it holds the meeting's end for as long as the far side takes, with
+// the recording already closed and the next session's words waiting in the
+// buffer, so what f learns is sent by the work that follows it.
+//
+// f runs for a test session's end as well, which the meeting voice drops
+// itself. The roster of joined agents fixes each join's last range in f,
+// which the refinement of the meeting would otherwise move.
+func (m *Manager) SetSessionSealedHook(f func(sessionID string)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sessionSealed = f
+}
+
+func (m *Manager) runSessionSealedHook(sessionID string) {
+	m.mu.Lock()
+	hook := m.sessionSealed
+	m.mu.Unlock()
+	if hook != nil {
+		hook(sessionID)
+	}
 }
 
 // SetSessionEndedHook sets what runs, in its own goroutine and as work
