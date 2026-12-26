@@ -654,23 +654,27 @@ func (s *Session) flushResume() {
 // frame of an event that carries none, such as an answered ask, gives the
 // summary the hub rendered beside it; only where neither exists does the
 // payload stand, since no message is lost that way. The listener's own client
-// reads the body the same way and takes only a frame that names a delivery
-// (@sjawhar/pi-envoy, readDispatchPayload); this gate is looser on purpose,
-// since a frame of Dispatch's that names none still carries a person's words.
-// The sources are the envelope's own (the listener's EnvelopeSchema, where a
-// sender's own send writes "agent"), so no sender can ask for this.
+// reads the body the same way, but takes only a frame that names a delivery
+// and falls back to no summary (@sjawhar/pi-envoy, readDispatchPayload); both
+// differences are on purpose, since a frame of Dispatch's that names no
+// delivery still carries a person's words, and a host that speaks what it is
+// given has nothing better to say for an event that carries none. The sources
+// are the envelope's own (the listener's EnvelopeSchema, where a sender's own
+// send writes "agent"), so no sender can ask for this.
 func dispatchText(source, payload, summary string) (string, bool) {
 	if source != "dispatch" && source != "dispatch-repair" {
 		return "", false
 	}
 	var frame struct {
-		Event struct {
+		Event *struct {
 			Payload struct {
 				Body string `json:"body"`
 			} `json:"payload"`
 		} `json:"event"`
 	}
-	if err := json.Unmarshal([]byte(payload), &frame); err != nil {
+	// A payload that names no event is no frame, whatever else it parses as,
+	// and keeps its own words.
+	if err := json.Unmarshal([]byte(payload), &frame); err != nil || frame.Event == nil {
 		return "", false
 	}
 	if frame.Event.Payload.Body != "" {

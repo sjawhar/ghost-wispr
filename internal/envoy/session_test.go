@@ -412,6 +412,7 @@ func TestADispatchFrameIsDeliveredAsThePersonsWords(t *testing.T) {
 		{"a repaired delivery", "dispatch-repair", message, "summary", "Wispr, are you there?"},
 		{"an event with no body", "dispatch", noBody, "An ask was answered.", "An ask was answered."},
 		{"an event with no body and no summary", "dispatch", noBody, "", noBody},
+		{"a payload that names no event", "dispatch", `{"foo":"bar"}`, "summary", `{"foo":"bar"}`},
 		{"a payload that is no frame", "dispatch", "not json at all", "summary", "not json at all"},
 		{"another source's payload", "agent", message, "summary", message},
 	} {
