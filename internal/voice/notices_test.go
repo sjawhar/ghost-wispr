@@ -3,12 +3,14 @@ package voice
 import (
 	"context"
 	"errors"
+	"net/http"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 
+	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
@@ -114,6 +116,100 @@ func heldKinds(t *testing.T, store *storage.SQLiteStore, sessionID string) []str
 		}
 	}
 	return kinds
+}
+
+// TestANoticeNoSendCanPlaceIsDropped fails if a notice Envoy can never take
+// stays queued: every later meeting end and every Envoy open would send it
+// again, for the life of the database. Envoy reports a session gone an hour
+// after it last registered, so a start that recovers a meeting a crash left
+// open queues notices for agents that are already gone.
+func TestANoticeNoSendCanPlaceIsDropped(t *testing.T) {
+	runParallel(t)
+	for name, fail := range map[string]error{
+		"the agent's session is gone":   &envoy.ListenerError{Path: "/v1/messages/send", Status: http.StatusNotFound, State: string(envoy.StateGone)},
+		"the send failed on the way":    errors.New("the listener did not answer"),
+		"the listener refused the send": &envoy.ListenerError{Path: "/v1/messages/send", Status: http.StatusTooManyRequests},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
+			recordMeeting(t, store, "sess-1")
+			holdAgentMessage(t, store, "sess-1", "agent-1", "evt-1")
+			endMeeting(t, store, "sess-1")
+			envoyFake := &noticeEnvoy{fail: fail}
+			openNotices(t, store, envoyFake)
+			if len(envoyFake.sends) != 1 {
+				t.Fatalf("control: the round sent %v, want the one notice", envoyFake.sends)
+			}
+			gone := len(owedNotices(t, store)) == 0
+			if want := name == "the agent's session is gone"; gone != want {
+				t.Fatalf("after %s the notice is dropped = %v, want %v", name, gone, want)
+			}
+		})
+	}
+}
+
+// TestANoticeNamingNoEnvoySessionIsDropped fails if a notice whose sender is
+// no address Envoy carries is kept: no send of it can ever leave the unit.
+func TestANoticeNamingNoEnvoySessionIsDropped(t *testing.T) {
+	runParallel(t)
+	store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
+	recordMeeting(t, store, "sess-1")
+	holdAgentMessage(t, store, "sess-1", "agent/one", "evt-1")
+	holdAgentMessage(t, store, "sess-1", "agent-2", "evt-2")
+	endMeeting(t, store, "sess-1")
+	envoyFake := &noticeEnvoy{}
+	openNotices(t, store, envoyFake).Send(context.Background())
+	// The second agent's notice is the control: a sender Envoy can carry is
+	// sent, and the one it cannot is dropped without a send.
+	if len(envoyFake.sends) != 1 || envoyFake.sends[0].to != "agent-2" {
+		t.Fatalf("the round sent %v, want agent-2's notice alone", envoyFake.sends)
+	}
+	if left := owedNotices(t, store); len(left) != 0 {
+		t.Fatalf("the store still owes %v, want none", left)
+	}
+}
+
+// TestAClosedEnvoySessionSendsNoNotice fails if a round runs after the unit's
+// Envoy session closed, which the voice turned off does: each send would fail
+// and log, and the queue would be read for nothing.
+func TestAClosedEnvoySessionSendsNoNotice(t *testing.T) {
+	runParallel(t)
+	store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
+	recordMeeting(t, store, "sess-1")
+	holdAgentMessage(t, store, "sess-1", "agent-1", "evt-1")
+	envoyFake := &noticeEnvoy{}
+	notices := openNotices(t, store, envoyFake)
+	notices.EnvoyClosed()
+	endMeeting(t, store, "sess-1")
+	notices.Send(context.Background())
+	if len(envoyFake.sends) != 0 {
+		t.Fatalf("the closed session sent %v, want nothing", envoyFake.sends)
+	}
+	if owed := owedNotices(t, store); len(owed) != 1 {
+		t.Fatalf("the store owes %v while the session is closed, want the one notice", owed)
+	}
+	// Control: the same round sends once the session is open again.
+	notices.EnvoyOpened(context.Background())
+	if len(envoyFake.stored) != 1 {
+		t.Fatalf("the reopened session stored %v, want the one notice", envoyFake.stored)
+	}
+}
+
+// TestTheNoticeSaysNobodyHeardTheMessage fails if the words the agent reads
+// are not the ones the approved spec fixes (INFRA-9984, Design, "A message
+// that nobody heard").
+func TestTheNoticeSaysNobodyHeardTheMessage(t *testing.T) {
+	runParallel(t)
+	store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
+	recordMeeting(t, store, "sess-1")
+	holdAgentMessage(t, store, "sess-1", "agent-1", "evt-1")
+	endMeeting(t, store, "sess-1")
+	envoyFake := &noticeEnvoy{}
+	openNotices(t, store, envoyFake).Send(context.Background())
+	const spoken = "Nobody in the room asked for this message before the meeting ended, so nobody heard it."
+	if len(envoyFake.stored) != 1 || envoyFake.stored[0].text != spoken {
+		t.Fatalf("the agent read %v, want %q", envoyFake.stored, spoken)
+	}
 }
 
 // TestAHeldMessageAtTheSessionsEndGetsANotice fails if the agent whose held

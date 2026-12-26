@@ -261,6 +261,17 @@ type waitingLED struct{ hardware *hardwareControl }
 func (l waitingLED) On()  { l.hardware.showWaiting(true) }
 func (l waitingLED) Off() { l.hardware.showWaiting(false) }
 
+// wireUnheardNotices sends the queued notices of the messages the room never
+// heard each time the unit's Envoy session opens, as work the stop waits for
+// (session.Manager.Go), and holds them while that session is closed. The
+// notices a start's recovery queued wait for the first open.
+func wireUnheardNotices(envoySession *envoyLifetime, work interface {
+	Go(func(context.Context))
+}, notices *voice.UnheardNotices) {
+	envoySession.onOpened = func() { work.Go(notices.EnvoyOpened) }
+	envoySession.onClosed = notices.EnvoyClosed
+}
+
 // startVoice starts the exchange loop over the speaker output, and sets it on
 // deps.link. voice.enabled and voice.engine are read at each wake, so it
 // starts whatever they say; it returns why it cannot start.

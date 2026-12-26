@@ -7,9 +7,9 @@ import (
 	"github.com/google/uuid"
 )
 
-// UnheardNoticeText is what an agent is told when the meeting ended before
+// unheardNoticeText is what an agent is told when the meeting ended before
 // the room heard the message it held.
-const UnheardNoticeText = "Nobody in the room asked for this message before the meeting ended, so nobody heard it."
+const unheardNoticeText = "Nobody in the room asked for this message before the meeting ended, so nobody heard it."
 
 // unheardNoticeNamespace scopes the idempotency keys of those notices: each
 // key is the name-based UUID of the message's Envoy event id in it, as a
@@ -70,7 +70,7 @@ func queueUnheardNotices(tx *sql.Tx, sessionID string) error {
 	for i := range notices {
 		notice := &notices[i]
 		if _, err := tx.Exec(`INSERT OR IGNORE INTO unheard_notices(idempotency_key, target, event_id, text) VALUES(?, ?, ?, ?)`,
-			unheardNoticeKey(notice.EventID), notice.Target, notice.EventID, UnheardNoticeText); err != nil {
+			unheardNoticeKey(notice.EventID), notice.Target, notice.EventID, unheardNoticeText); err != nil {
 			return fmt.Errorf("%s: %w", what, err)
 		}
 	}

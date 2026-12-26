@@ -1951,11 +1951,11 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		// below send through: Dispatch's reads, the meeting record's and
 		// wispr_state use it too.
 		agents := newUnitAgents(&cfg, voiceEnvoy, appLogger)
-		// An agent whose held message the room never heard is told so. The
-		// notices this start's recovery queued wait for the session to open,
-		// which the wiring below must be in place for.
+		// An agent whose held message the room never heard is told so once
+		// the unit's Envoy session is open. The notices this start's recovery
+		// queued wait for that open, so the wiring comes before it.
 		notices := voice.NewUnheardNotices(store, agents.noticeOnce, nil)
-		voiceEnvoy.opened = func() { manager.Go(notices.EnvoyOpened) }
+		wireUnheardNotices(voiceEnvoy, manager, notices)
 		followVoiceEnabled(&voiceHooks, voiceEnvoy)(&cfg)
 		onConfigChange(cfgStore, followVoiceEnabled(&voiceHooks, voiceEnvoy))
 		// The live transcription asks for no_delay only while the meeting voice

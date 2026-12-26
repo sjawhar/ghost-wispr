@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
@@ -43,7 +44,7 @@ func TestAQueuedNoticeGoesOutOnTheOpenedEnvoySession(t *testing.T) {
 	t.Cleanup(func() { lifetime.Stop(context.Background()) })
 	agents := &unitAgents{lifetime: lifetime}
 	notices := voice.NewUnheardNotices(store, agents.noticeOnce, nil)
-	lifetime.opened = func() { notices.EnvoyOpened(t.Context()) }
+	wireUnheardNotices(lifetime, runNow{}, notices)
 	// Control: the notice waits while the voice has no Envoy session, and
 	// the unit still owes it.
 	notices.Send(t.Context())
@@ -64,4 +65,89 @@ func TestAQueuedNoticeGoesOutOnTheOpenedEnvoySession(t *testing.T) {
 		left, err := store.PendingUnheardNotices()
 		return err == nil && len(left) == 0
 	})
+}
+
+// runNow runs background work in the caller's goroutine, as
+// session.Manager.Go runs it in its own.
+type runNow struct{}
+
+func (runNow) Go(f func(context.Context)) { f(context.Background()) }
+
+// TestAClosedEnvoySessionHoldsTheNotices fails if the unit keeps sending
+// queued notices after its Envoy session closed, which turning the voice off
+// does: each send would fail and the queue would be read for nothing.
+func TestAClosedEnvoySessionHoldsTheNotices(t *testing.T) {
+	runParallel(t)
+	store := voiceStore(t)
+	session := &adapterSession{id: "pi"}
+	lifetime := &envoyLifetime{ctx: t.Context(), url: "http://127.0.0.1:1", store: voiceStore(t), logger: discardLogger,
+		opener: envoyOpener{open: func(context.Context, *envoy.Listener, *envoy.SessionConfig) (envoySession, error) {
+			return session, nil
+		}}}
+	t.Cleanup(func() { lifetime.Stop(context.Background()) })
+	notices := voice.NewUnheardNotices(store, (&unitAgents{lifetime: lifetime}).noticeOnce, nil)
+	wireUnheardNotices(lifetime, runNow{}, notices)
+	lifetime.followEnabled(true)
+	waitUntil(t, "the Envoy session open", func() bool { return lifetime.current() != nil })
+	// The voice is turned off, so the unit has no session to send with.
+	lifetime.followEnabled(false)
+	queueUnheardNotice(t, store, "meeting", "worker", "event-1")
+	notices.Send(t.Context())
+	if sends := session.sends(); len(sends) != 0 {
+		t.Fatalf("the closed session sent %+v, want nothing", sends)
+	}
+	// Control: the voice turned on again opens the session, and the notice
+	// goes then.
+	lifetime.followEnabled(true)
+	waitUntil(t, "the notice sent once the session is open again", func() bool { return len(session.sends()) == 1 })
+}
+
+// queueUnheardNotice records a held message from agent session target in a
+// new meeting and ends it, which queues the notice the room owes it.
+func queueUnheardNotice(t *testing.T, store *storage.SQLiteStore, meeting, target, eventID string) {
+	t.Helper()
+	if err := store.CreateSession(meeting, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	if _, inserted, err := store.AddVoiceItem(storage.VoiceItem{
+		SessionID: meeting, Kind: "reply", At: time.Now().UTC(), Text: "The bridge is ready.",
+		EventID: eventID, Target: target, Held: true,
+	}); err != nil || !inserted {
+		t.Fatalf("hold %s's message: inserted %v, %v", target, inserted, err)
+	}
+	if err := store.EndSession(meeting, time.Now().UTC(), "", ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestAMeetingsEndSendsTheQueuedNoticesThroughTheStartedVoice fails if the
+// exchange loop the unit starts does not carry the notice sender, so a
+// meeting's end tells no agent that the room never heard its message.
+func TestAMeetingsEndSendsTheQueuedNoticesThroughTheStartedVoice(t *testing.T) {
+	runParallel(t)
+	store := voiceStore(t)
+	session := &adapterSession{id: "pi"}
+	notices := voice.NewUnheardNotices(store, (&unitAgents{lifetime: &envoyLifetime{run: &envoyRun{session: session}}}).noticeOnce, nil)
+	notices.EnvoyOpened(t.Context())
+	out := audio.NewOutput(audio.OutputConfig{Open: noSpeaker})
+	defer func() { _ = out.Close() }()
+	var link voiceLink
+	if err := startVoice(&voiceDeps{
+		output: out, link: &link, recorder: store, notices: notices,
+		enabled: func() bool { return true }, session: func() string { return "" },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer link.Close()
+	// Control: nothing is owed yet, so the first end tells nobody.
+	link.SessionEnded("meeting-0")
+	if sends := session.sends(); len(sends) != 0 {
+		t.Fatalf("an end with nothing queued sent %+v, want nothing", sends)
+	}
+	queueUnheardNotice(t, store, "meeting-1", "worker", "event-1")
+	link.SessionEnded("meeting-1")
+	sends := session.sends()
+	if len(sends) != 1 || sends[0].Target != "worker" || sends[0].InReplyTo != "event-1" {
+		t.Fatalf("the end sent %+v, want one notice to worker in reply to its own message", sends)
+	}
 }
