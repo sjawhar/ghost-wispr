@@ -140,6 +140,9 @@ func TestPatchConfigChangesTheVoiceAndKeepsItsOtherFields(t *testing.T) {
 		BackendModel:          "gpt-backend-example",
 		GPTLive:               config.GPTLive{Model: "openai/gpt-live-example", ReasoningEffort: "high", ServiceTier: "flex"},
 		DGAgent:               config.DGAgent{Provider: "deepgram", ThinkModel: "google/gemini-example"},
+		// A patch of the voice changes no other voice setting, the pointer
+		// interval the defaults give among them.
+		JoinPointerInterval: "60s",
 	}
 	if got := cfgStore.Get().Voice; !reflect.DeepEqual(got, want) {
 		t.Errorf("config voice = %+v, want %+v", got, want)
