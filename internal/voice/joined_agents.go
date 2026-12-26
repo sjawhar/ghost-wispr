@@ -140,12 +140,18 @@ func joinCommand(text string) (string, bool) {
 
 // deliver takes a join or a leave from agent. It is no held result: no sound
 // plays, LED 2 does not flash, and the meeting record keeps no row of it.
+//
+// A message that names no sender session is taken and dropped, never
+// refused: a person's Dispatch message names none (internal/envoy,
+// dispatchText), and there is no session to join or to send a pointer to.
+// A refusal would make Envoy deliver it again for ever.
 func (r *JoinedAgents) deliver(ctx context.Context, command, agent string) error {
 	if r == nil {
 		return fmt.Errorf("voice: no roster takes %s", command)
 	}
 	if err := envoy.ValidSessionID(agent); err != nil {
-		return fmt.Errorf("voice: %s from no Envoy session: %w", command, err)
+		r.cfg.Logf("voice: %s names no Envoy session to join the meeting with: %v", command, err)
+		return nil
 	}
 	if command == leaveText {
 		return r.Leave(agent)
