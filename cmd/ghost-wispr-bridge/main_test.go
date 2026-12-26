@@ -26,7 +26,10 @@ func mainTestEnv() map[string]string {
 		"BRIDGE_PI_NAME":           "pi.example.com",
 		"BRIDGE_PI_AUDIENCE":       "https://pi.example.com",
 		"BRIDGE_ORG_DOMAINS":       "example.com, example.org",
-		"BRIDGE_TESTERS":           "tester@example.com",
+		"BRIDGE_TESTER_GROUP":      "access-testers@example.com",
+		"BRIDGE_BROKER_URL":        "https://broker.example.com",
+		"BRIDGE_BROKER_ADDRESS":    "192.0.2.10",
+		"BRIDGE_BROKER_AUDIENCE":   "broker-audience",
 		"BRIDGE_CALENDAR_USER":     "bot@meet.example.com",
 		"BRIDGE_ATTENDEE_URL":      "http://127.0.0.1:8000",
 		"BRIDGE_ATTENDEE_API_KEY":  "api-key",
@@ -54,11 +57,16 @@ func TestSettingsFromEnvReadsEachBridgeSetting(t *testing.T) {
 		t.Fatalf("settingsFromEnv: %v", err)
 	}
 	want := settings{
-		PiAddress:       "100.64.0.7",
-		PiName:          "pi.example.com",
-		PiAudience:      "https://pi.example.com",
-		OrgDomains:      []string{"example.com", "example.org"},
-		Testers:         []string{"tester@example.com"},
+		PiAddress:  "100.64.0.7",
+		PiName:     "pi.example.com",
+		PiAudience: "https://pi.example.com",
+		OrgDomains: []string{"example.com", "example.org"},
+		Testers: testerSettings{
+			Group:          "access-testers@example.com",
+			BrokerURL:      "https://broker.example.com",
+			BrokerAddress:  "192.0.2.10",
+			BrokerAudience: "broker-audience",
+		},
 		CalendarUser:    "bot@meet.example.com",
 		AttendeeURL:     "http://127.0.0.1:8000",
 		AttendeeAPIKey:  "api-key",
@@ -81,17 +89,16 @@ func TestSettingsFromEnvReadsEachBridgeSetting(t *testing.T) {
 	}
 }
 
-func TestSettingsFromEnvTakesAnEmptyTesterListNoRunSpecAndNoProbeDNS(t *testing.T) {
+func TestSettingsFromEnvTakesNoRunSpecAndNoProbeDNS(t *testing.T) {
 	env := mainTestEnv()
-	delete(env, "BRIDGE_TESTERS")
 	delete(env, "BRIDGE_RUN_SPEC_FILE")
 	delete(env, "BRIDGE_PROBE_DNS_ADDRESS")
 	got, err := settingsFromEnv(mainGetenv(env))
 	if err != nil {
 		t.Fatalf("settingsFromEnv: %v", err)
 	}
-	if len(got.Testers) != 0 || got.RunSpecFile != "" || got.ProbeDNSAddress != "" {
-		t.Fatalf("testers %q run spec %q probe DNS %q, want none", got.Testers, got.RunSpecFile, got.ProbeDNSAddress)
+	if got.RunSpecFile != "" || got.ProbeDNSAddress != "" {
+		t.Fatalf("run spec %q probe DNS %q, want none", got.RunSpecFile, got.ProbeDNSAddress)
 	}
 }
 
@@ -102,6 +109,19 @@ func TestSettingsFromEnvRefusesAMissingOrBadSetting(t *testing.T) {
 		{"BRIDGE_PI_AUDIENCE", ""},
 		{"BRIDGE_ORG_DOMAINS", " , "},
 		{"BRIDGE_CALENDAR_USER", ""},
+		// No tester group would take every organizer of the domains.
+		{"BRIDGE_TESTER_GROUP", ""},
+		{"BRIDGE_TESTER_GROUP", "testers"},
+		{"BRIDGE_TESTER_GROUP", "a@b@example.com"},
+		{"BRIDGE_TESTER_GROUP", "alice@example.com,carol@example.com"},
+		{"BRIDGE_BROKER_URL", ""},
+		{"BRIDGE_BROKER_URL", "http://broker.example.com"},
+		{"BRIDGE_BROKER_URL", "https://"},
+		{"BRIDGE_BROKER_URL", "https://broker.example.com/v1"},
+		{"BRIDGE_BROKER_URL", "https://user@broker.example.com"},
+		{"BRIDGE_BROKER_URL", "https://broker.example.com?x=1"},
+		{"BRIDGE_BROKER_ADDRESS", " "},
+		{"BRIDGE_BROKER_AUDIENCE", ""},
 		{"BRIDGE_ATTENDEE_URL", ""},
 		{"BRIDGE_ATTENDEE_API_KEY", ""},
 		{"BRIDGE_WEBHOOK_SECRET", ""},
