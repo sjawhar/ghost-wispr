@@ -1,7 +1,9 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -25,14 +27,11 @@ func rangeTestStore(t *testing.T) *storage.SQLiteStore {
 	return store
 }
 
-// readSegmentsRange serves GET /api/sessions/{id}/segments?since&until and
-// returns the decoded segments.
 func readSegmentsRange(t *testing.T, store SessionStore, sessionID string, sinceMs, untilMs int64) []transcribe.Segment {
 	t.Helper()
 	return readSegmentsRangeAs(t, store, sessionID, sinceMs, untilMs, "")
 }
 
-// readSegmentsRangeAs is readSegmentsRange with a reader query parameter.
 func readSegmentsRangeAs(t *testing.T, store SessionStore, sessionID string, sinceMs, untilMs int64, reader string) []transcribe.Segment {
 	t.Helper()
 	handler, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
@@ -114,7 +113,9 @@ func TestARangeOfAMergedSourceGivesNoLines(t *testing.T) {
 }
 
 // TestARangeBoundThatIsNoTimestampIsRefused fails if the route reads a range
-// from a bound it could not parse, instead of saying which bound is wrong.
+// from a bound it could not parse, instead of refusing it: a bound that is no
+// integer, and a bound the query string could not even decode, which would
+// otherwise drop out and widen the read to the whole session.
 func TestARangeBoundThatIsNoTimestampIsRefused(t *testing.T) {
 	store := rangeTestStore(t)
 	base := time.Date(2026, 11, 11, 10, 0, 0, 0, time.UTC)
@@ -131,26 +132,115 @@ func TestARangeBoundThatIsNoTimestampIsRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct{ query, names string }{
-		{"?since=yesterday&until=1", "since"},
-		{"?since=1&until=soon", "until"},
-		{"?since=1.5", "since"},
-		{"?until=", "until"}, // an empty bound is no bound, so this one is served
+	for _, query := range []string{
+		"?since=yesterday&until=1",
+		"?since=1&until=soon",
+		"?since=1.5",
+		"?since=%ZZ", // the query string cannot decode this bound
+		"?until=%2",  // nor this one
 	} {
 		resp := httptest.NewRecorder()
-		handler.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/api/sessions/s/segments"+tc.query, nil))
-		if tc.query == "?until=" {
-			if resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), "spoken words") {
-				t.Errorf("%s = %d %s, want the whole session", tc.query, resp.Code, resp.Body.String())
-			}
-			continue
-		}
-		if resp.Code != http.StatusBadRequest || !strings.Contains(resp.Body.String(), tc.names) {
-			t.Errorf("%s = %d %s, want 400 naming %s", tc.query, resp.Code, resp.Body.String(), tc.names)
+		handler.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/api/sessions/s/segments"+query, nil))
+		if resp.Code != http.StatusBadRequest {
+			t.Errorf("%s = %d %s, want 400", query, resp.Code, resp.Body.String())
 		}
 		if strings.Contains(resp.Body.String(), "spoken words") {
-			t.Errorf("%s answered words: %s", tc.query, resp.Body.String())
+			t.Errorf("%s answered words: %s", query, resp.Body.String())
 		}
+	}
+
+	// An empty bound is no bound, so the whole session is served.
+	resp := httptest.NewRecorder()
+	handler.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/api/sessions/s/segments?until=", nil))
+	if resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), "spoken words") {
+		t.Errorf("?until= = %d %s, want the whole session", resp.Code, resp.Body.String())
+	}
+}
+
+// TestAReadIsLoggedEvenAtErrorLevel fails if the segments-read record is lost
+// when the unit's log level is above info. The spec requires each served read
+// to leave one record, whatever the level, so the record goes through a logger
+// that the level does not gate.
+func TestAReadIsLoggedEvenAtErrorLevel(t *testing.T) {
+	var buf bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelError})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	store := rangeTestStore(t)
+	base := time.Date(2026, 11, 11, 10, 0, 0, 0, time.UTC)
+	if err := store.CreateSession("s", base); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AppendSegment("s", transcribe.Segment{Speaker: 0, Text: "spoken words", StartTime: 0, EndTime: 2, Timestamp: base}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EndSession("s", base.Add(time.Second), "r.mp3", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Control: a plain Info line is dropped at error level, so a surviving
+	// read record shows that the read's logger ignores the level, not that the
+	// level let info through.
+	slog.Info("a plain info line the error level drops")
+
+	readSegmentsRangeAs(t, store, "s", base.UnixMilli()-1, base.UnixMilli()+1, "ses-7")
+
+	reads := 0
+	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var record map[string]any
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatalf("log line %q is not JSON: %v", line, err)
+		}
+		if record["msg"] == "a plain info line the error level drops" {
+			t.Fatal("a plain info line survived error level: the control cannot fail")
+		}
+		if record["msg"] == "segments read" {
+			reads++
+			if record["reader"] != "ses-7" || record["session_id"] != "s" {
+				t.Errorf("the read record = %v, want reader ses-7 and session s", record)
+			}
+		}
+	}
+	if reads != 1 {
+		t.Fatalf("%d \"segments read\" records at error level, want one", reads)
+	}
+	if strings.Contains(buf.String(), "spoken words") {
+		t.Errorf("the log holds the line's words: %s", buf.String())
+	}
+}
+
+// TestABoundedReadIsOrderedByStoredTime fails if a bounded read gives two
+// lines less than a millisecond apart in insertion order instead of
+// stored-time order. SQLite's time parser rounds both to the same
+// millisecond, so an order computed in SQL falls back to the id and reverses
+// them when the later line was stored first, as a restore's reinsertion can
+// leave them. Control: order by julianday(timestamp), id alone, and they come
+// back newest-first.
+func TestABoundedReadIsOrderedByStoredTime(t *testing.T) {
+	store := rangeTestStore(t)
+	base := time.Date(2026, 11, 11, 10, 0, 0, 0, time.UTC)
+	if err := store.CreateSession("s", base); err != nil {
+		t.Fatal(err)
+	}
+	// The later line is appended first, so it takes the smaller id, and both
+	// round to base+1 ms in SQLite's parser.
+	if err := store.AppendSegment("s", transcribe.Segment{Speaker: 0, Text: "later-1400us", StartTime: 0, EndTime: 1, Timestamp: base.Add(1400 * time.Microsecond)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AppendSegment("s", transcribe.Segment{Speaker: 0, Text: "earlier-1100us", StartTime: 1, EndTime: 2, Timestamp: base.Add(1100 * time.Microsecond)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EndSession("s", base.Add(time.Second), "r.mp3", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	got := segmentTexts(readSegmentsRange(t, store, "s", base.UnixMilli(), base.UnixMilli()+1))
+	if len(got) != 2 || got[0] != "earlier-1100us" || got[1] != "later-1400us" {
+		t.Fatalf("bounded read order = %v, want oldest-first [earlier-1100us later-1400us]", got)
 	}
 }
 

@@ -124,8 +124,6 @@ func (s *apiStoreStub) GetSegmentsInTimeRange(sessionID string, startTime, endTi
 	return result, nil
 }
 
-// SegmentsInRange has no stub answer: a range read is driven against a real
-// store, so a second copy of the range's rule here could only drift from it.
 func (s *apiStoreStub) SegmentsInRange(sessionID string, _, _ int64) ([]transcribe.Segment, error) {
 	return nil, fmt.Errorf("apiStoreStub serves no range of session %s: drive a range read against a real store", sessionID)
 }

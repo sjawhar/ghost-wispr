@@ -12,6 +12,7 @@ import (
 	"maps"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -166,6 +167,13 @@ func configuredAudioDir(cfgStore *config.Store) func() string {
 // maxLoggedReader bounds the reader a segments read records. An Envoy session
 // id is far shorter.
 const maxLoggedReader = 200
+
+// auditLogger writes its record whatever the settings' log_level says, by
+// wrapping the default handler as the authorization table's audit does
+// (NewAuthorizer). A segments read must leave a record at every level.
+func auditLogger() *slog.Logger {
+	return slog.New(unleveled{slog.Default().Handler()})
+}
 
 func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks, healthChecker HealthChecker, cfgStore *config.Store, embeddingClient embedding.Client) {
 	audioDir := configuredAudioDir(cfgStore)
@@ -695,7 +703,13 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 			return
 		}
 
-		query := r.URL.Query()
+		// A value the URL decoder refuses drops out of r.URL.Query(), which
+		// would turn an unreadable bound into no bound and widen the read.
+		query, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "the query could not be read: check the percent-encoding of since, until, reader and speaker")
+			return
+		}
 		// The log sink keeps its newest entries in memory, so a caller cannot
 		// hold the unit's memory with one long reader.
 		reader := strings.TrimSpace(query.Get("reader"))
@@ -737,8 +751,11 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 			return
 		}
 
-		// reader names the reader for the record and grants nothing.
-		slog.Info("segments read", "reader", reader, "session_id", sessionID, "since", sinceMs, "until", untilMs)
+		// reader names the reader for the record and grants nothing. The
+		// record goes through a logger the settings' log_level does not gate,
+		// as the authorization table's audit lines do: a read leaves a record
+		// at every level.
+		auditLogger().Info("segments read", "reader", reader, "session_id", sessionID, "since", sinceMs, "until", untilMs)
 
 		var segments []transcribe.Segment
 		if sinceStr != "" || untilStr != "" {
