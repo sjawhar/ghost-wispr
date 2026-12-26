@@ -194,7 +194,11 @@ func (r *JoinedAgents) SessionEnded(ctx context.Context, sessionID string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.endMeetingLocked(sessionID)
-	r.sendOwedLocked(ctx)
+	// The end's writes go whatever Envoy does; only the send waits for the
+	// unit's Envoy session, and the round after it opens carries it.
+	if r.envoyOpen() {
+		r.sendOwedLocked(ctx)
+	}
 }
 
 // JoinedAgentsOf are the agents that listen or listened to recorder session
@@ -473,9 +477,6 @@ func (r *JoinedAgents) sendPointersLocked(ctx context.Context) {
 // Every other pointer has one send: a later one covers a lost one, and a
 // joined agent that misses one reads from its own cursor.
 func (r *JoinedAgents) sendOwedLocked(ctx context.Context) {
-	if !r.envoyOpen() {
-		return
-	}
 	owed, err := r.cfg.Store.JoinedAgentsOwedAPointer()
 	if err != nil {
 		r.cfg.Logf("voice: read the joins owed a last pointer: %v", err)
