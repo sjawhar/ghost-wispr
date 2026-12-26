@@ -679,7 +679,7 @@ func dispatchText(source, payload, summary string) (string, bool) {
 	if err := json.Unmarshal([]byte(payload), &fields); err != nil {
 		return "", false
 	}
-	event, isFrame := fields["event"]
+	event, isFrame := frameEvent(fields)
 	if !isFrame {
 		return "", false
 	}
@@ -692,6 +692,23 @@ func dispatchText(source, payload, summary string) (string, bool) {
 		return body, true
 	}
 	return summary, summary != ""
+}
+
+// frameEvent is the event a payload's fields name, and whether they name one
+// at all, which is what makes the payload a frame. A key of another case
+// counts, as it does for every field below it: Go's own decoder matches a
+// field name without its case, and a seam that matched one way at the top and
+// the other below it would speak a frame raw for a capital letter alone.
+func frameEvent(fields map[string]json.RawMessage) (json.RawMessage, bool) {
+	if event, named := fields["event"]; named {
+		return event, true
+	}
+	for name, value := range fields {
+		if strings.EqualFold(name, "event") {
+			return value, true
+		}
+	}
+	return nil, false
 }
 
 // frameBody is the words a Dispatch event carries, and whether Dispatch cut

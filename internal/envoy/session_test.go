@@ -406,10 +406,12 @@ func TestADispatchFrameIsDeliveredAsThePersonsWords(t *testing.T) {
 	noBody := `{"event":{"type":"ask.answered","payload":{"id":"a-1"}},"delivery":{"attempt":1}}`
 	// A body of white space alone, and one Dispatch cut at its limit, which it
 	// says beside the body. The property these rows hold is that a Dispatch
-	// frame is never spoken raw: a frame whose fields are not the types the hub
-	// sends gives the summary the hub rendered, never the JSON. Each such row
-	// wants the summary, which holds no brace, so a frame that leaked would
-	// fail on the text itself.
+	// frame is never spoken raw, given the summary the hub always sends: a
+	// frame whose fields are not the types the hub sends gives that summary,
+	// never the JSON. The one frame with no summary, which the hub's envelope
+	// schema refuses to send, is the row "an event with no body and no
+	// summary" below. Each summary row wants the rendered text, which holds no
+	// brace, so a frame that leaked would fail on the text itself.
 	blank := `{"event":{"type":"message.created","payload":{"id":"msg-2","body":"  \n "}},"delivery":{"attempt":1}}`
 	cut := func(flag string) string {
 		return `{"event":{"type":"message.created","payload":{"id":"msg-3","body":"The first half","body_truncated":` + flag + `}},"delivery":{"attempt":1}}`
@@ -447,6 +449,7 @@ func TestADispatchFrameIsDeliveredAsThePersonsWords(t *testing.T) {
 		{"a body that is an array", "dispatch", bodyOf(`["words"]`), rendered, rendered},
 		{"a body that is null", "dispatch", bodyOf("null"), rendered, rendered},
 		{"a body that is a boolean", "dispatch", bodyOf("true"), rendered, rendered},
+		{"an event key of another case", "dispatch", `{"Event":{"payload":{"body":"Wispr, hello."}}}`, "summary", "Wispr, hello."},
 		{"a payload that names no event", "dispatch", `{"foo":"bar"}`, "summary", `{"foo":"bar"}`},
 		{"a payload that is no frame", "dispatch", "not json at all", "summary", "not json at all"},
 		{"another source's payload", "agent", message, "summary", message},
