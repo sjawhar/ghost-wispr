@@ -4115,7 +4115,7 @@ envoy_send() {
 step_agent_send_state() {
   local envoy_url status_json active db session_id probe_session key from text
   envoy_url=$(setting GHOST_WISPR_VOICE_ENVOY_URL voice envoy_url) \
-    || unknown 'agent-send-state: the unit names no Envoy hub URL (voice.envoy_url or GHOST_WISPR_VOICE_ENVOY_URL)'
+    || unknown 'agent-send-state: the unit names no Envoy hub URL, or the config it loads could not be read (voice.envoy_url or GHOST_WISPR_VOICE_ENVOY_URL)'
   envoy_url=${envoy_url%/}
   # While a meeting records the voice holds the message and tells its sender nothing, so the step
   # could not judge the notice. It changes nothing to make the unit idle: a person does.

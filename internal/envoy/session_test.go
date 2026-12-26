@@ -405,18 +405,19 @@ func TestADispatchFrameIsDeliveredAsThePersonsWords(t *testing.T) {
 	comment := `{"event":{"type":"comment.created","issue_key":"INFRA-1","payload":{"id":"c-1","body":"Please read this one out."}},"delivery":{"attempt":2,"mode":"steer","comment_id":"c-1","target":"t"}}`
 	noBody := `{"event":{"type":"ask.answered","payload":{"id":"a-1"}},"delivery":{"attempt":1}}`
 	for seq, row := range []struct {
-		name, source, payload, want string
+		name, source, payload, summary, want string
 	}{
-		{"a person's message", "dispatch", message, "Wispr, are you there?"},
-		{"a person's comment", "dispatch", comment, "Please read this one out."},
-		{"a repaired delivery", "dispatch-repair", message, "Wispr, are you there?"},
-		{"a frame with no body", "dispatch", noBody, noBody},
-		{"a payload that is no frame", "dispatch", "not json at all", "not json at all"},
-		{"another source's payload", "agent", message, message},
+		{"a person's message", "dispatch", message, "summary", "Wispr, are you there?"},
+		{"a person's comment", "dispatch", comment, "summary", "Please read this one out."},
+		{"a repaired delivery", "dispatch-repair", message, "summary", "Wispr, are you there?"},
+		{"an event with no body", "dispatch", noBody, "An ask was answered.", "An ask was answered."},
+		{"an event with no body and no summary", "dispatch", noBody, "", noBody},
+		{"a payload that is no frame", "dispatch", "not json at all", "summary", "not json at all"},
+		{"another source's payload", "agent", message, "summary", message},
 	} {
 		envelope, err := json.Marshal(map[string]any{
 			"event_id": "evt-" + row.name, "source": row.source, "source_session": "agent-7",
-			"payload_summary": "summary", "payload": row.payload,
+			"payload_summary": row.summary, "payload": row.payload,
 		})
 		if err != nil {
 			t.Fatal(err)

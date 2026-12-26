@@ -93,13 +93,6 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 	sessionID := l.sessionNow()
 	if !found && sessionID == "" {
 		l.logf("voice: message %s from %s arrived with no recording meeting", message.EventID, message.SourceSession)
-		if message.SourceSession == "" {
-			// A person's Dispatch message names no sender session, so there is
-			// nobody to tell. A notice to nobody fails, and an unacknowledged
-			// frame comes again for ever, with the resume point pinned below it.
-			l.logf("voice: message %s names no sender, so nobody can be told that nobody heard it", message.EventID)
-			return nil
-		}
 		return l.notice(ctx, message, "No meeting is recording on the office recorder, so nobody heard this message")
 	}
 	if rec == nil {
@@ -214,6 +207,14 @@ func (l *Loop) retryHeldContext(ctx context.Context, item *storage.VoiceItem) er
 }
 
 func (l *Loop) notice(ctx context.Context, m *envoy.Message, text string) error {
+	if m.SourceSession == "" {
+		// A person's Dispatch message names no sender session, so there is
+		// nobody to tell. A notice to nobody fails, and a message the voice
+		// does not take comes again for ever, with the Envoy session's resume
+		// point pinned below it.
+		l.logf("voice: message %s names no sender, so nobody can be told that nobody heard it", m.EventID)
+		return nil
+	}
 	if l.cfg.Notice == nil {
 		return errors.New("voice: no Envoy notice sender")
 	}

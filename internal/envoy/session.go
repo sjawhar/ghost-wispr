@@ -646,14 +646,20 @@ func (s *Session) flushResume() {
 	}
 }
 
-// dispatchBody is the words a person typed, where source and payload are a
-// Dispatch delivery. Dispatch carries the body inside an event frame,
-// {"event":{"payload":{"body":...}},"delivery":{...}}, which the listener's
-// own client reads the same way (@sjawhar/pi-envoy, readDispatchPayload). A
-// host that says what it is given out loud, as Ghost Wispr's voice does, would
-// otherwise say that JSON in the room. A payload that is no such frame, or
-// that carries no body, is left as it came, so no message is lost.
-func dispatchBody(source, payload string) (string, bool) {
+// dispatchText is what a host is given for a Dispatch delivery, where source,
+// payload and summary are an envelope's. Dispatch carries a person's words
+// inside an event frame, {"event":{"payload":{"body":...}},"delivery":{...}},
+// and a host that says what it is given out loud, as Ghost Wispr's voice does,
+// would otherwise say that JSON in the room. So a frame gives its body, and a
+// frame of an event that carries none, such as an answered ask, gives the
+// summary the hub rendered beside it; only where neither exists does the
+// payload stand, since no message is lost that way. The listener's own client
+// reads the body the same way and takes only a frame that names a delivery
+// (@sjawhar/pi-envoy, readDispatchPayload); this gate is looser on purpose,
+// since a frame of Dispatch's that names none still carries a person's words.
+// The sources are the envelope's own (the listener's EnvelopeSchema, where a
+// sender's own send writes "agent"), so no sender can ask for this.
+func dispatchText(source, payload, summary string) (string, bool) {
 	if source != "dispatch" && source != "dispatch-repair" {
 		return "", false
 	}
@@ -664,10 +670,13 @@ func dispatchBody(source, payload string) (string, bool) {
 			} `json:"payload"`
 		} `json:"event"`
 	}
-	if err := json.Unmarshal([]byte(payload), &frame); err != nil || frame.Event.Payload.Body == "" {
+	if err := json.Unmarshal([]byte(payload), &frame); err != nil {
 		return "", false
 	}
-	return frame.Event.Payload.Body, true
+	if frame.Event.Payload.Body != "" {
+		return frame.Event.Payload.Body, true
+	}
+	return summary, summary != ""
 }
 
 // handle answers one relay message: a probe done at once, a frame that does
@@ -715,8 +724,8 @@ func (s *Session) handle(header nats.Header, data []byte, respond func(string)) 
 	if envelope.Payload != "" {
 		message.Text = envelope.Payload
 	}
-	if body, ok := dispatchBody(envelope.Source, message.Text); ok {
-		message.Text = body
+	if text, ok := dispatchText(envelope.Source, envelope.Payload, envelope.PayloadSummary); ok {
+		message.Text = text
 	}
 	if message.SourceSession == "" && envelope.Sender != nil {
 		message.SourceSession = envelope.Sender.SessionID

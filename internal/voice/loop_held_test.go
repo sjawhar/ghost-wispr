@@ -280,11 +280,12 @@ func TestAMessageWithNoMeetingIsAnsweredAndNotStored(t *testing.T) {
 }
 
 // TestAMessageWithNoSenderIsAcknowledged fails if a message that names no
-// sender session, delivered with no meeting recording, is left unacknowledged.
-// A person's Dispatch message carries no sender session, and Envoy delivers a
-// frame the host does not acknowledge again and again, with the session's
-// resume point pinned below it across restarts. There is nobody to tell that
-// nobody heard it, so the voice takes it and says so in its log.
+// sender session is left unacknowledged, on either path that tells a sender
+// that nobody heard it: no meeting recording, and a reply whose message the
+// unit does not know. A person's Dispatch message carries no sender session,
+// and Envoy delivers a frame the host does not acknowledge again and again,
+// with the session's resume point pinned below it across restarts. There is
+// nobody to tell, so the voice takes the message and says so in its log.
 func TestAMessageWithNoSenderIsAcknowledged(t *testing.T) {
 	runParallel(t)
 	notices := 0
@@ -295,10 +296,13 @@ func TestAMessageWithNoSenderIsAcknowledged(t *testing.T) {
 		return envoy.ValidSessionID(to)
 	}
 	r.endSession()
-	m := message()
-	m.SourceSession = ""
-	if err := r.l.Deliver(context.Background(), m); err != nil {
-		t.Fatalf("a message with no sender session: %v", err)
+	for _, replyTo := range []string{"", "a message the unit does not know"} {
+		m := message()
+		m.SourceSession = ""
+		m.InReplyTo = replyTo
+		if err := r.l.Deliver(context.Background(), m); err != nil {
+			t.Fatalf("a message with no sender session, in reply to %q: %v", replyTo, err)
+		}
 	}
 	if notices != 0 || len(rec.rows("reply")) != 0 {
 		t.Fatalf("notices %d, rows %+v, want neither", notices, rec.rows("reply"))

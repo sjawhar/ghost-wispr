@@ -4406,9 +4406,12 @@ check_send_state_cases() {
   expect_line send-state-no-voice-session 'FAIL: agent-send-state: the unit has no Envoy session id (voice_envoy_session_id in '
   expect_sent_nothing send-state-no-voice-session
   # The step names the hub before it reads anything, so this case alone made no request at all,
-  # which is what its empty log must say.
+  # which is what its empty log must say. Its unit's own config must be there and name no hub,
+  # or the case would read a config the step could not open as a unit that names none.
   expect_rc send-state-no-hub 2
-  expect_line send-state-no-hub 'UNKNOWN: agent-send-state: the unit names no Envoy hub URL (voice.envoy_url or GHOST_WISPR_VOICE_ENVOY_URL)'
+  expect_line send-state-no-hub 'UNKNOWN: agent-send-state: the unit names no Envoy hub URL, or the config it loads could not be read'
+  [[ -s $root/send-state-no-hub/deploy/alt.yaml ]] && ! grep -q envoy_url "$root/send-state-no-hub/deploy/alt.yaml" \
+    || check_failed 'send-state-no-hub: the config the unit loads is missing or still names a hub, so the case shows nothing'
   [[ ! -s $root/send-state-no-hub/state/curl.log ]] \
     || check_failed "send-state-no-hub: the step made a request before it knew a hub: $(tr '\n' ' ' <"$root/send-state-no-hub/state/curl.log")"
   # No case starts, stops or restarts a unit, writes .env or changes the saved capture state.
