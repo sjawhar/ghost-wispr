@@ -566,14 +566,17 @@ func joinedRecording(manager interface {
 // joinedAgentsOf is the meeting page's list of the agents that listen or
 // listened to it. It reads the table, not the roster, so a past meeting's
 // page lists its agents whether or not the voice runs now.
+//
+// A read it could not make is an error, never an empty list: a page that
+// shows "no agents" for a list the unit failed to read tells the reader the
+// opposite of the truth.
 func joinedAgentsOf(store interface {
 	JoinedAgentsOf(sessionID string) ([]storage.JoinedAgent, error)
-}) func(string) []server.JoinedAgent {
-	return func(sessionID string) []server.JoinedAgent {
+}) func(string) ([]server.JoinedAgent, error) {
+	return func(sessionID string) ([]server.JoinedAgent, error) {
 		rows, err := store.JoinedAgentsOf(sessionID)
 		if err != nil {
-			log.Printf("the agents that joined the meeting %q: %v", sessionID, err)
-			return nil
+			return nil, fmt.Errorf("the agents that joined the meeting %q: %w", sessionID, err)
 		}
 		agents := make([]server.JoinedAgent, 0, len(rows))
 		for i := range rows {
@@ -584,7 +587,7 @@ func joinedAgentsOf(store interface {
 			}
 			agents = append(agents, agent)
 		}
-		return agents
+		return agents, nil
 	}
 }
 
