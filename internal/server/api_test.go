@@ -124,16 +124,10 @@ func (s *apiStoreStub) GetSegmentsInTimeRange(sessionID string, startTime, endTi
 	return result, nil
 }
 
-func (s *apiStoreStub) SegmentsInRange(sessionID string, sinceMs, untilMs int64) ([]transcribe.Segment, error) {
-	all := s.segments[sessionID]
-	var result []transcribe.Segment
-	for i := range all {
-		ms := all[i].Timestamp.UnixMilli()
-		if ms > sinceMs && ms <= untilMs {
-			result = append(result, all[i])
-		}
-	}
-	return result, nil
+// SegmentsInRange has no stub answer: a range read is driven against a real
+// store, so a second copy of the range's rule here could only drift from it.
+func (s *apiStoreStub) SegmentsInRange(sessionID string, _, _ int64) ([]transcribe.Segment, error) {
+	return nil, fmt.Errorf("apiStoreStub serves no range of session %s: drive a range read against a real store", sessionID)
 }
 
 func (s *apiStoreStub) GetDates() ([]string, error) {

@@ -866,6 +866,9 @@ func OpenAPISpec() map[string]any {
 						"200": map[string]any{
 							"description": "Transcript segments",
 						},
+						"400": map[string]any{
+							"description": "since or until is not a Unix millisecond timestamp",
+						},
 					},
 				},
 			},

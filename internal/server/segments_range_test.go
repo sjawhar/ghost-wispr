@@ -72,6 +72,88 @@ func segmentsHoldText(segs []transcribe.Segment, text string) bool {
 	return false
 }
 
+// TestARangeOfAMergedSourceGivesNoLines fails if a range read of a session
+// that was merged away answers a row left behind under its id, as the
+// whole-session read already refuses to (TestMergedSourceSegmentsRouteHidesStaleRows).
+func TestARangeOfAMergedSourceGivesNoLines(t *testing.T) {
+	store := rangeTestStore(t)
+	base := time.Date(2026, 11, 11, 10, 0, 0, 0, time.UTC)
+	for i, id := range []string{"a", "b"} {
+		at := base.Add(time.Duration(i) * time.Hour)
+		if err := store.CreateSession(id, at); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.EndSession(id, at.Add(time.Minute), "/audio/"+id+".mp3", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stale := func() {
+		t.Helper()
+		if _, err := store.DB().Exec(`INSERT INTO segments(session_id, speaker, text, start_time, end_time, timestamp) VALUES('a', 0, 'stale source words', 0, 1, ?)`,
+			base.Add(100*time.Millisecond).UTC().Format(time.RFC3339Nano)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stale()
+
+	from, to := base.UnixMilli(), base.Add(time.Hour).UnixMilli()
+	before := readSegmentsRange(t, store, "a", from, to)
+	if len(before) != 1 {
+		t.Fatalf("before the merge the range = %v, want the row (control)", segmentTexts(before))
+	}
+
+	if err := store.MergeSessions("merged", []string{"a", "b"}, base, base.Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	stale() // the merge moved the rows; this one stays under the source's id
+
+	after := readSegmentsRange(t, store, "a", from, to)
+	if len(after) != 0 {
+		t.Fatalf("the merged-away source's range = %v, want none", segmentTexts(after))
+	}
+}
+
+// TestARangeBoundThatIsNoTimestampIsRefused fails if the route reads a range
+// from a bound it could not parse, instead of saying which bound is wrong.
+func TestARangeBoundThatIsNoTimestampIsRefused(t *testing.T) {
+	store := rangeTestStore(t)
+	base := time.Date(2026, 11, 11, 10, 0, 0, 0, time.UTC)
+	if err := store.CreateSession("s", base); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AppendSegment("s", transcribe.Segment{Speaker: 0, Text: "spoken words", StartTime: 0, EndTime: 2, Timestamp: base}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EndSession("s", base.Add(time.Second), "r.mp3", ""); err != nil {
+		t.Fatal(err)
+	}
+	handler, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ query, names string }{
+		{"?since=yesterday&until=1", "since"},
+		{"?since=1&until=soon", "until"},
+		{"?since=1.5", "since"},
+		{"?until=", "until"}, // an empty bound is no bound, so this one is served
+	} {
+		resp := httptest.NewRecorder()
+		handler.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/api/sessions/s/segments"+tc.query, nil))
+		if tc.query == "?until=" {
+			if resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), "spoken words") {
+				t.Errorf("%s = %d %s, want the whole session", tc.query, resp.Code, resp.Body.String())
+			}
+			continue
+		}
+		if resp.Code != http.StatusBadRequest || !strings.Contains(resp.Body.String(), tc.names) {
+			t.Errorf("%s = %d %s, want 400 naming %s", tc.query, resp.Code, resp.Body.String(), tc.names)
+		}
+		if strings.Contains(resp.Body.String(), "spoken words") {
+			t.Errorf("%s answered words: %s", tc.query, resp.Body.String())
+		}
+	}
+}
+
 // TestSegmentsSinceUntilGivesTheRange fails if the range is not exclusive at
 // since and inclusive at until, both read as the stored time rounded down to
 // the millisecond. The line stored at 200.999 ms must fall in the range that

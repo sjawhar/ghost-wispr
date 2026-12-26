@@ -163,6 +163,10 @@ func configuredAudioDir(cfgStore *config.Store) func() string {
 	}
 }
 
+// maxLoggedReader bounds the reader a segments read records. An Envoy session
+// id is far shorter.
+const maxLoggedReader = 200
+
 func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks, healthChecker HealthChecker, cfgStore *config.Store, embeddingClient embedding.Client) {
 	audioDir := configuredAudioDir(cfgStore)
 
@@ -692,12 +696,15 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 		}
 
 		query := r.URL.Query()
+		// The log sink keeps its newest entries in memory, so a caller cannot
+		// hold the unit's memory with one long reader.
 		reader := strings.TrimSpace(query.Get("reader"))
+		if len(reader) > maxLoggedReader {
+			reader = reader[:maxLoggedReader]
+		}
 
-		// A range read names its bounds in Unix milliseconds. A line is in the
-		// range when its stored time, rounded down to the millisecond, is after
-		// since and not after until. Absent bounds leave the whole session: 0
-		// drops nothing below it, and no upper bound caps it.
+		// Absent bounds leave the whole session: 0 drops nothing below it, and
+		// no upper bound caps it.
 		var sinceMs int64
 		untilMs := int64(math.MaxInt64)
 		sinceStr := strings.TrimSpace(query.Get("since"))
@@ -730,8 +737,7 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 			return
 		}
 
-		// Record who read, and the range, with no words: reader names the
-		// reader for the record and grants nothing.
+		// reader names the reader for the record and grants nothing.
 		slog.Info("segments read", "reader", reader, "session_id", sessionID, "since", sinceMs, "until", untilMs)
 
 		var segments []transcribe.Segment
