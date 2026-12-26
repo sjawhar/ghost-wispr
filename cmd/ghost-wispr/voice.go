@@ -563,6 +563,40 @@ func joinedRecording(manager interface {
 	}
 }
 
+// joinedManager is the recorder's manager as the roster is wired to it.
+type joinedManager interface {
+	SettledSession() string
+	EndingSession() bool
+	EarliestPendingAppend() time.Time
+	SetSessionSealedHook(hook func(sessionID string))
+}
+
+// joinedAgents is the roster of the agents that joined the meeting, wired
+// to the recorder's manager on both the paths it needs it.
+//
+// A flush stamps a line before it stores it, so the store can gain a line
+// older than one it already holds: the roster reads the manager's oldest
+// stamped and unstored line (Appends) and caps each pointer below it, which
+// is the only way a cursor it hands an agent cannot be overtaken. And each
+// join's last range is fixed on the manager's own end path, before anything
+// that replaces a meeting's lines can start: SessionSealed takes no context
+// and writes only the store, since the unit's stop waits for that hook and
+// a send in it would hold a meeting's end for as long as Envoy took. The
+// sends stay on the end hook and the rounds.
+func joinedAgents(manager joinedManager, store voice.JoinedStore, agents voice.JoinedEnvoy, publicURL string, interval time.Duration, envoyOpen func() bool) *voice.JoinedAgents {
+	joined := voice.NewJoinedAgents(&voice.JoinedAgentsConfig{
+		Store:     store,
+		Envoy:     agents,
+		Recording: joinedRecording(manager),
+		Appends:   manager,
+		PublicURL: publicURL,
+		Interval:  interval,
+		EnvoyOpen: envoyOpen,
+	})
+	manager.SetSessionSealedHook(joined.SessionSealed)
+	return joined
+}
+
 // joinedAgentsOf is the meeting page's list of the agents that listen or
 // listened to it. It reads the table, not the roster, so a past meeting's
 // page lists its agents whether or not the voice runs now.
