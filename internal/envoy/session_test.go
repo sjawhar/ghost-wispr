@@ -405,9 +405,13 @@ func TestADispatchFrameIsDeliveredAsThePersonsWords(t *testing.T) {
 	comment := `{"event":{"type":"comment.created","issue_key":"INFRA-1","payload":{"id":"c-1","body":"Please read this one out."}},"delivery":{"attempt":2,"mode":"steer","comment_id":"c-1","target":"t"}}`
 	noBody := `{"event":{"type":"ask.answered","payload":{"id":"a-1"}},"delivery":{"attempt":1}}`
 	// A body of white space alone, and one Dispatch cut at its limit, which it
-	// says beside the body.
+	// says beside the body. A frame whose flag is any other value still gives
+	// its body: a host that speaks must not fall back to the raw frame because
+	// the hub wrote a field it did not expect.
 	blank := `{"event":{"type":"message.created","payload":{"id":"msg-2","body":"  \n "}},"delivery":{"attempt":1}}`
-	cut := `{"event":{"type":"message.created","payload":{"id":"msg-3","body":"The first half","body_truncated":true}},"delivery":{"attempt":1}}`
+	cut := func(flag string) string {
+		return `{"event":{"type":"message.created","payload":{"id":"msg-3","body":"The first half","body_truncated":` + flag + `}},"delivery":{"attempt":1}}`
+	}
 	for seq, row := range []struct {
 		name, source, payload, summary, want string
 	}{
@@ -416,7 +420,12 @@ func TestADispatchFrameIsDeliveredAsThePersonsWords(t *testing.T) {
 		{"an event with no body", "dispatch", noBody, "An ask was answered.", "An ask was answered."},
 		{"an event with no body and no summary", "dispatch", noBody, "", noBody},
 		{"a body of white space alone", "dispatch", blank, "A person wrote.", "A person wrote."},
-		{"a body Dispatch cut at its limit", "dispatch", cut, "summary", "The first half (the message was cut here)"},
+		{"a body Dispatch cut at its limit", "dispatch", cut("true"), "summary", "The first half (the message was cut here)"},
+		{"a cut flag that is not cut", "dispatch", cut("false"), "summary", "The first half"},
+		{"a cut flag that is a string", "dispatch", cut(`"true"`), "summary", "The first half"},
+		{"a cut flag that is a number", "dispatch", cut("1"), "summary", "The first half"},
+		{"a cut flag that is null", "dispatch", cut("null"), "summary", "The first half"},
+		{"a cut flag that is another word", "dispatch", cut(`"yes"`), "summary", "The first half"},
 		{"a payload that names no event", "dispatch", `{"foo":"bar"}`, "summary", `{"foo":"bar"}`},
 		{"a payload that is no frame", "dispatch", "not json at all", "summary", "not json at all"},
 		{"another source's payload", "agent", message, "summary", message},

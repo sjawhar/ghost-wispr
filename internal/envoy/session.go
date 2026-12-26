@@ -672,7 +672,10 @@ func dispatchText(source, payload, summary string) (string, bool) {
 		Event *struct {
 			Payload struct {
 				Body string `json:"body"`
-				Cut  bool   `json:"body_truncated"`
+				// Cut is read as it came, not as a bool: a value of another
+				// type would otherwise fail the whole frame and put the JSON
+				// in the room, which is the fault this reading exists to stop.
+				Cut json.RawMessage `json:"body_truncated"`
 			} `json:"payload"`
 		} `json:"event"`
 	}
@@ -684,7 +687,7 @@ func dispatchText(source, payload, summary string) (string, bool) {
 	// A body of white space alone is nothing to say, and takes the summary as
 	// an absent one does.
 	if body := frame.Event.Payload.Body; strings.TrimSpace(body) != "" {
-		if frame.Event.Payload.Cut {
+		if string(bytes.TrimSpace(frame.Event.Payload.Cut)) == "true" {
 			return body + " (the message was cut here)", true
 		}
 		return body, true
@@ -737,6 +740,9 @@ func (s *Session) handle(header nats.Header, data []byte, respond func(string)) 
 	if envelope.Payload != "" {
 		message.Text = envelope.Payload
 	}
+	// This is the one read of the envelope's source, and Message carries none:
+	// nothing downstream can attribute or admit a message by it, which is what
+	// keeps a forged source worth nothing. A field on Message would end that.
 	if text, ok := dispatchText(envelope.Source, envelope.Payload, envelope.PayloadSummary); ok {
 		message.Text = text
 	}
