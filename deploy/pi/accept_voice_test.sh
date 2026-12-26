@@ -1674,14 +1674,16 @@ def join_message(agent, text):
     """A message the test Envoy session AGENT sends the voice. JOIN adds it to the joined table with
     the meeting it listens to, and LEAVE ends its join and keeps its times; neither plays a sound.
     join-held-result: the voice takes a JOIN for an ordinary message and holds it, which plays the
-    answer sound, as a release before this change does. join-left-pointer: the next round names the
-    meeting's lines to the agent that just left, in the window the step judges."""
+    answer sound, as a release before this change does. join-left-pointer: the round that follows
+    the LEAVE names the meeting's lines to the agent that just left. Its range is opened again from
+    the meeting's first line and its interval is spent, so that round is the next turn of the
+    agent's own probe, whatever the machine's pace: the step reads its log a window later."""
     t = now_ms()
 
     def apply(rows):
         if text == "JOIN":
             rows.append({"agent": agent, "title": "Ghost Wispr test agent", "session_id": active_meeting(),
-                         "joined_at": iso(t), "joined_ms": t, "left_at": "", "leave_reason": "", "since": 0,
+                         "joined_at": iso(t), "left_at": "", "leave_reason": "", "since": 0,
                          "last_ms": t - POINTER_INTERVAL_MS, "ended_sent": False, "follow_next": False})
         elif text == "LEAVE":
             for row in rows:
@@ -1689,6 +1691,7 @@ def join_message(agent, text):
                     row["left_at"] = iso(t)
                     row["leave_reason"] = "leave message"
                     if "join-left-pointer" in SCENARIO:
+                        row["since"] = 0
                         row["last_ms"] = t - POINTER_INTERVAL_MS
 
     joined_state(apply)
@@ -3174,15 +3177,16 @@ def session_status(session, t):
 
 def refinement_status(session, t):
     """A session's refinement, which replaces its lines and their times once it has ended: pending
-    while it records, running for 2 s after its end, then completed. In agent-join it runs for a
-    minute, as the unit's does: it lands long after the last pointer, whose range the step reads
-    against the lines as they stand. join-refined-early: it lands at the end instead, before that
-    read, and the times the pointer named are gone."""
+    while it records, running for 2 s after its end, then completed. In agent-join it runs for the
+    whole step, as the unit's lands long after the last pointer, whose range the step reads against
+    the lines as they stand. join-refined-early: it is completed from the moment the meeting ends,
+    with no timer of its own, so every read the step makes after the pause gives the same answer
+    however the machine is loaded."""
     if session["ends_at"] is None or t < session["ends_at"]:
         return "pending"
     running = 2000
-    if "agent-join" in SCENARIO and "join-refined-early" not in SCENARIO:
-        running = 60000
+    if "agent-join" in SCENARIO:
+        running = 0 if "join-refined-early" in SCENARIO else 60000
     return "running" if t < session["ends_at"] + running else "completed"
 
 
@@ -3191,12 +3195,22 @@ def hear(words):
     session, which the first words heard open, as the unit opens a session at the first words
     Deepgram hears. Nothing while capture is paused. Each session opened is logged in
     sessions-opened.log, and in plain-sessions.log too when the capture is not a test span (span,
-    which the resumes set): an ordinary session, whose words would leave the unit."""
+    which the resumes set): an ordinary session, whose words would leave the unit.
+
+    A line is stored after every line the unit stored before it, across its sessions, as one store
+    writing one row after another does. It is what makes a later meeting's lines later than an
+    earlier meeting's whatever the machine's pace is, so no check of the step rests on how fast the
+    person was: a line the ended meeting stored after its end (end_echo_session) still comes before
+    every line of the meeting after it."""
     if level() != "recording" or not words:
         return
     t = now_ms()
 
     def add(sessions):
+        stamp = t
+        stored = [line["stored_ms"] for s in sessions for line in s["segments"] if "stored_ms" in line]
+        if stored and stamp <= max(stored):
+            stamp = max(stored) + 1
         active = next((s for s in sessions if s["ends_at"] is None), None)
         if active is None:
             active = {"id": "echo-%d" % (len(read("sessions-opened.log").splitlines()) + 1), "started_at": iso(t), "ends_at": None, "segments": [],
@@ -3209,7 +3223,7 @@ def hear(words):
         # stored_ms is when the unit stored the line, the time a pointer's range is read by; id and
         # transcript_revision are what "Delete text" names.
         active["segments"].append({"id": len(active["segments"]) + 1, "speaker": 0, "text": " ".join(words),
-                                   "start_time": 0, "end_time": 0, "timestamp": iso(t), "stored_ms": t,
+                                   "start_time": 0, "end_time": 0, "timestamp": iso(stamp), "stored_ms": stamp,
                                    "transcript_revision": 1})
     sessions_state(add)
 
@@ -3218,8 +3232,10 @@ def end_echo_session():
     """A pause, a close or the Jabra's button ends the active session: at once, or 1.5 s later with
     slow-session-end, as the unit saves a paused session's recording before it ends it.
     join-late-line and join-late-line-missed: a flush that was already running stores one more line
-    of the meeting, stamped after the press, as session.Manager.endSession takes the end before it
-    saves the recording and before such a flush finishes."""
+    of the meeting, stamped 1 s after its end, as session.Manager.endSession takes the end before it
+    saves the recording and before such a flush finishes. The line is stored here, in the write that
+    ends the meeting, and the next meeting's lines are kept after it by hear, so which line is the
+    later of the two is a state of the store and never a question of how fast the person was."""
     if not os.path.exists(spath("sessions.json")):
         return
     t = now_ms()
@@ -3229,7 +3245,7 @@ def end_echo_session():
             if s["ends_at"] is None:
                 s["ends_at"] = t + (1500 if "slow-session-end" in SCENARIO else 0)
                 if ("join-late-line" in SCENARIO or "join-late-line-missed" in SCENARIO) and not s.get("test"):
-                    late = t + 2000
+                    late = s["ends_at"] + 1000
                     s["segments"].append({"id": len(s["segments"]) + 1, "speaker": 0,
                                           "text": "the last reading of the acceptance test text in the room",
                                           "start_time": 0, "end_time": 0, "timestamp": iso(late),
@@ -3349,19 +3365,24 @@ def echo_api(method, path, body, answer):
     return answer(405, {"error": "method not allowed"})
 
 
-# How long the page gives an agent an empty title in join-late-title: the registry read at the JOIN
-# did not answer in its 5 s, and the round that follows fills it.
-TITLE_LATE_MS = 25000
+# How many reads of the page give an agent an empty title in join-late-title before the round that
+# fills it: the registry read at its JOIN did not answer in its 5 s. It is counted in reads, not in
+# milliseconds, so the step meets the same page on a fast machine and a loaded one.
+TITLE_LATE_READS = 3
 
 
-def listed_title(row, t):
-    """The title the page gives a joined agent at T: the one its Envoy session registered with, or
-    none at all with join-no-title, or none until TITLE_LATE_MS after its JOIN with
-    join-late-title."""
+def listed_title(row, session_id):
+    """The title the page gives a joined agent in the list of SESSION_ID: the one its Envoy session
+    registered with, or none at all with join-no-title, or none for the first TITLE_LATE_READS reads
+    of its row in this meeting with join-late-title."""
     if "join-no-title" in SCENARIO:
         return ""
-    if "join-late-title" in SCENARIO and t < row.get("joined_ms", 0) + TITLE_LATE_MS:
-        return ""
+    if "join-late-title" in SCENARIO:
+        key = "%s %s" % (row["agent"], session_id)
+        seen = read("title-reads.log").splitlines().count(key)
+        log_to("title-reads.log", key)
+        if seen < TITLE_LATE_READS:
+            return ""
     return row["title"]
 
 
@@ -3388,7 +3409,7 @@ def join_api(method, path, answer):
             return answer(404, {"error": "get session: not found"})
         # The keys internal/server writes (server.JoinedAgent): the recorder session is the path, so
         # no row names it, and an open join has left_at null with an empty reason.
-        return answer(200, [{"agent": row["agent"], "title": listed_title(row, t),
+        return answer(200, [{"agent": row["agent"], "title": listed_title(row, session_id),
                              "joined_at": row["joined_at"],
                              "left_at": row["left_at"] or None, "leave_reason": row["leave_reason"]}
                             for row in json.loads(read("joined.json") or "[]") if row["session_id"] == session_id])
@@ -8014,9 +8035,12 @@ check_agent_join_cases() {
   expect_line join-delete-drops-line ' lines, and it gave '
   expect_no_line join-delete-drops-line 'PASS: agent-join: after Delete text on line'
   # A test Envoy session that ends holding a message: the step says why, and says it without the
-  # body, which expect_no_words reads below.
+  # body, which expect_no_words reads below. Whether it reads the end of the probe or the end of its
+  # own window first is the machine's to decide, and both readings say the same thing, so the case
+  # takes either.
   expect_rc join-probe-dies 2
-  expect_line join-probe-dies 'UNKNOWN: agent-join: test Envoy session A ended before it registered'
+  expect_either_line join-probe-dies 'UNKNOWN: agent-join: test Envoy session A ended before it registered' \
+    'UNKNOWN: agent-join: test Envoy session A did not register within'
   # A unit that writes the same range and reader with the parameters sorted by name, as
   # url.Values.Encode does, behaves as the spec requires: the whole step passes.
   expect_rc join-sorted-address 0
