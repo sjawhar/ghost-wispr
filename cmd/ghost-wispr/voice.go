@@ -18,6 +18,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/providers"
 	"github.com/sjawhar/ghost-wispr/internal/server"
+	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive"
@@ -250,7 +251,8 @@ type voiceDeps struct {
 	red         func() bool             // the light reads red and audio passes the gate
 	notify      func(kind, sessionID string)
 	notice      func(context.Context, string, string, string) error
-	waiting     voice.WaitingLight // shows that something waits for a person; nil shows nothing
+	joined      *voice.JoinedAgents // the roster the voice's JOIN and LEAVE reach; nil takes neither
+	waiting     voice.WaitingLight  // shows that something waits for a person; nil shows nothing
 }
 
 // waitingLED is the voice's waiting light on the blink(1)'s LED 2, which
@@ -283,6 +285,7 @@ func startVoice(deps *voiceDeps) error {
 		Timing:         deps.timing,
 		Notify:         deps.notify,
 		Notice:         deps.notice,
+		Joined:         deps.joined,
 	}))
 	log.Printf("voice: ready (wake phrases %q; voice.enabled and voice.engine are read at each wake)", deps.wakePhrases)
 	return nil
@@ -542,6 +545,47 @@ func wireVoiceSessionHooks(manager interface {
 	manager.SetSessionStartedHook(link.SessionStarted)
 	manager.SetSessionEndedHook(link.SessionEnded)
 	return link.SessionsDeleted
+}
+
+// joinedRecording is the meeting an agent that joins now listens to: none
+// while an end of the current one is under way, so a join made then waits
+// for the next meeting rather than taking the last pointer of the one that
+// is going.
+func joinedRecording(manager interface {
+	SettledSession() string
+	EndingSession() bool
+}) func() string {
+	return func() string {
+		if manager.EndingSession() {
+			return ""
+		}
+		return manager.SettledSession()
+	}
+}
+
+// joinedAgentsOf is the meeting page's list of the agents that listen or
+// listened to it. It reads the table, not the roster, so a past meeting's
+// page lists its agents whether or not the voice runs now.
+func joinedAgentsOf(store interface {
+	JoinedAgentsOf(sessionID string) ([]storage.JoinedAgent, error)
+}) func(string) []server.JoinedAgent {
+	return func(sessionID string) []server.JoinedAgent {
+		rows, err := store.JoinedAgentsOf(sessionID)
+		if err != nil {
+			log.Printf("the agents that joined the meeting %q: %v", sessionID, err)
+			return nil
+		}
+		agents := make([]server.JoinedAgent, 0, len(rows))
+		for i := range rows {
+			agent := server.JoinedAgent{Agent: rows[i].Agent, Title: rows[i].Title, JoinedAt: rows[i].JoinedAt}
+			if !rows[i].LeftAt.IsZero() {
+				left := rows[i].LeftAt
+				agent.LeftAt, agent.LeaveReason = &left, rows[i].LeaveReason
+			}
+			agents = append(agents, agent)
+		}
+		return agents
+	}
 }
 
 // wireVoiceSegmentDeletion makes the voice forget its recent transcript after

@@ -48,6 +48,9 @@ type LoopConfig struct {
 	// Notify sends the /ws voice events (K4).
 	Notify func(kind, sessionID string)
 	Notice func(context.Context, string, string, string) error
+	// Joined keeps the agents that joined the meeting and sends each of
+	// them its pointers; nil takes no join and no leave.
+	Joined *JoinedAgents
 	// Clock supplies the time and timers; nil uses the wall clock (WallClock).
 	Clock LoopTime
 	// Logf is where the loop logs its lines (a replay's redacted output);
@@ -499,6 +502,14 @@ func (l *Loop) MidAnswerGaps() int64 {
 // discarded; a session an exchange of it runs on until its work is done and
 // joins nothing.
 func (l *Loop) SessionEnded(sessionID string) {
+	l.dropEndedSession(sessionID)
+	// The join of each agent that listened to the meeting ends with it, and
+	// each gets its last pointer. It runs as work the stop waits for
+	// (session.Manager.SetSessionEndedHook), so a send may hold it.
+	l.cfg.Joined.SessionEnded(l.ctx, sessionID)
+}
+
+func (l *Loop) dropEndedSession(sessionID string) {
 	l.mu.Lock()
 	defer l.unlock()
 	l.heldEpoch++
