@@ -155,6 +155,46 @@ func TestAJoinThatNamesNoSessionIsHeardByTheRoom(t *testing.T) {
 	}
 }
 
+// TestADeletedMeetingEndsItsJoin fails if a join outlives the recorder
+// session it listens to. Nothing else would ever end it, and while it stays
+// open the agent's every later JOIN adds no row and reports success, so the
+// agent would join again and again and hear nothing.
+func TestADeletedMeetingEndsItsJoin(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	rig.record("sess-1")
+	rig.join("agent-1")
+	rig.say("sess-1", "the bridge holds")
+	rig.round()
+	rig.onePointer("agent-1")
+
+	// The unit was down when the meeting ended, so no hook ran and the join
+	// is still open; the meeting is then deleted from its page.
+	rig.endWrite("sess-1")
+	if _, err := rig.store.DeleteSession("sess-1", ""); err != nil {
+		t.Fatal(err)
+	}
+	rig.pause()
+	rig.round()
+
+	if open, err := rig.store.OpenJoinedAgents(); err != nil || len(open) != 0 {
+		t.Fatalf("the deleted meeting left %d joins open (%v); the agent could never join again", len(open), err)
+	}
+
+	// The agent joins the next meeting, which the open join would have
+	// swallowed.
+	rig.record("sess-2")
+	rig.join("agent-1")
+	line := rig.say("sess-2", "another meeting")
+	rig.round()
+
+	stored := rig.envoy.to("agent-1")
+	if len(stored) != 2 || stored[1].field("session") != "sess-2" || stored[1].number(t, "to_ms") != line {
+		t.Errorf("after the deletion the agent got %d pointers, the last naming %q; want one for sess-2:\n%s",
+			len(stored), stored[len(stored)-1].field("session"), pointersOf(stored))
+	}
+}
+
 // TestAnEndWhileTheEnvoySessionIsClosedSendsNothingYet fails if a meeting's
 // end tries its last pointer while the unit's Envoy session is closed. The
 // end's writes go whatever Envoy does; the send waits for the round after
