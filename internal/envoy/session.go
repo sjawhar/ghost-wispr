@@ -698,17 +698,25 @@ func dispatchText(source, payload, summary string) (string, bool) {
 // at all, which is what makes the payload a frame. A key of another case
 // counts, as it does for every field below it: Go's own decoder matches a
 // field name without its case, and a seam that matched one way at the top and
-// the other below it would speak a frame raw for a capital letter alone.
+// the other below it would speak a frame raw for a capital letter alone. The
+// key itself wins over any other case of it, and among those the first by
+// name, so that a payload naming two of them is read the same way every time:
+// a map has no order of its own, and a host that said one message on one run
+// and another on the next could not be told what it had said.
 func frameEvent(fields map[string]json.RawMessage) (json.RawMessage, bool) {
 	if event, named := fields["event"]; named {
 		return event, true
 	}
-	for name, value := range fields {
-		if strings.EqualFold(name, "event") {
-			return value, true
+	chosen := ""
+	for name := range fields {
+		if strings.EqualFold(name, "event") && (chosen == "" || name < chosen) {
+			chosen = name
 		}
 	}
-	return nil, false
+	if chosen == "" {
+		return nil, false
+	}
+	return fields[chosen], true
 }
 
 // frameBody is the words a Dispatch event carries, and whether Dispatch cut
