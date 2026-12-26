@@ -128,11 +128,13 @@ func TestOnlyTheWholeWordsJoinAndLeaveAreRead(t *testing.T) {
 	}
 }
 
-// TestAJoinThatNamesNoSessionIsTakenAndDropped fails if the voice refuses a
-// JOIN that carries no sender session. A person's Dispatch message names
-// none (internal/envoy, dispatchText), and a refusal makes Envoy deliver
-// the message again for ever.
-func TestAJoinThatNamesNoSessionIsTakenAndDropped(t *testing.T) {
+// TestAJoinThatNamesNoSessionIsHeardByTheRoom fails if a message whose whole
+// text is JOIN and which names no sender session is swallowed by the
+// roster. A person's Dispatch message names none (internal/envoy,
+// dispatchText), and the room is meant to hear it, whatever its words are;
+// only an agent's own session can join, and a refusal would make Envoy
+// bring the message again for ever.
+func TestAJoinThatNamesNoSessionIsHeardByTheRoom(t *testing.T) {
 	runParallel(t)
 	rig := newJoinRig(t, "")
 	rig.record("sess-1")
@@ -145,11 +147,11 @@ func TestAJoinThatNamesNoSessionIsTakenAndDropped(t *testing.T) {
 		t.Fatalf("a JOIN with no sender session was refused, so Envoy would bring it again: %v", err)
 	}
 
+	if rows := rec.all(); len(rows) != 1 {
+		t.Errorf("it left %d rows in the meeting record, want the held result the room can hear", len(rows))
+	}
 	if joins := rig.joins(); len(joins) != 0 {
 		t.Errorf("the roster holds %+v, want nothing: there is no session to send a pointer to", joins)
-	}
-	if rows := rec.all(); len(rows) != 0 {
-		t.Errorf("it left %d rows in the meeting record, want none", len(rows))
 	}
 }
 
@@ -293,7 +295,7 @@ func TestARoundsIntervalRunsFromItsStart(t *testing.T) {
 	rig.run()
 
 	// The first round takes half an interval.
-	<-started
+	rig.awaitSend(started, "the first round's pointer")
 	rig.clock.Advance(30 * time.Second)
 	close(release)
 	eventually(t, "the first pointer", func() bool { return len(rig.envoy.to("agent-1")) == 1 })
@@ -304,7 +306,7 @@ func TestARoundsIntervalRunsFromItsStart(t *testing.T) {
 	// One interval after the round began, the next round is due. The send
 	// itself is the signal, so nothing here waits on how loaded the box is.
 	rig.clock.Advance(begun.Add(time.Minute).Sub(rig.clock.Now()))
-	<-next
+	rig.awaitSend(next, "the pointer for the line stored during the first round")
 	close(let)
 	eventually(t, "the pointer for the line stored during the first round", func() bool {
 		return len(rig.envoy.to("agent-1")) > 1
@@ -337,7 +339,7 @@ func TestALineJustAfterAPointerIsNamedWithinTheInterval(t *testing.T) {
 	// The next send itself is the signal, so nothing here waits on how
 	// loaded the box is: the test holds that send, and the stamp it takes
 	// is the clock the round read.
-	<-started
+	rig.awaitSend(started, "the pointer one interval after the first")
 	close(release)
 	eventually(t, "the next pointer", func() bool { return len(rig.envoy.to("agent-1")) > 1 })
 	stored := rig.envoy.to("agent-1")
