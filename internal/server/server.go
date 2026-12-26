@@ -163,6 +163,22 @@ func envoyOffNotice(cfg *config.Config) string {
 	return notice
 }
 
+// JoinedAgent is an agent that joined a meeting, as the meeting's page lists
+// it: its Envoy session, that session's title, when it joined, and, once it
+// has left, when and why. A page lists an agent for the one recorder session
+// it listens to, so a reader of a past meeting sees who listened to it.
+//
+// Every key is written, open join or not: left_at is null and leave_reason
+// empty while the agent still listens, so a reader tells an open join from
+// one whose fields a change left out.
+type JoinedAgent struct {
+	Agent       string     `json:"agent"`
+	Title       string     `json:"title"`
+	JoinedAt    time.Time  `json:"joined_at"`
+	LeftAt      *time.Time `json:"left_at"`
+	LeaveReason string     `json:"leave_reason"`
+}
+
 type ControlHooks struct {
 	// Pause stops capture. A non-nil error means capture stopped but the
 	// stopped state was not persisted.
@@ -295,6 +311,9 @@ type ControlHooks struct {
 	// sign-in and its last check, checked again when older than maxAge
 	// (maxAge 0 checks every one now). Unset, the route answers 501.
 	ProviderStatuses func(ctx context.Context, maxAge time.Duration) []providers.Status
+	// JoinedAgents are the agents that listen or listened to a recorder
+	// session, as its page lists them; nil lists none.
+	JoinedAgents func(sessionID string) []JoinedAgent
 }
 
 func Handler(staticFS fs.FS, hub *Hub, store SessionStore, controls *ControlHooks, authToken string, healthChecker HealthChecker, cfgStore ...*config.Store) (http.Handler, error) {

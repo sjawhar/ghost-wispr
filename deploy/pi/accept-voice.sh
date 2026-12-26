@@ -199,6 +199,14 @@ Steps:
                       starts meanwhile, whose part it reports UNKNOWN. Needs a person.
   pause-closes-vendors  20 pauses during an answer per --engine; time the voice socket's close and
                       silence at the Jabra. Needs --question and --rig-mic.
+  agent-join          c-join-pi, with a person at the Pi, on the unit as it runs: the person starts
+                      a meeting with the power button and reads a test text aloud, two test Envoy
+                      sessions join it with JOIN and read the ranges their pointers name, one
+                      leaves with LEAVE and the other leaves with the meeting, and the page lists
+                      each join and leave. It then deletes one line's words with "Delete text" and
+                      reads the meeting again. It prints counts and times, never a word. It writes
+                      no .env and restarts no unit, and deletes each meeting it recorded, on the
+                      unit and on Drive. Needs a person.
 
 Options:
   --question WAV --follow-up WAV --go-ahead WAV --second-question WAV
@@ -402,7 +410,7 @@ readonly unit attached
 restarts_unit=true
 case $step in
   ask-agent | write-acts) changes_unit=true ;;
-  measure-echo) changes_unit=true restarts_unit=false ;;
+  measure-echo | agent-join) changes_unit=true restarts_unit=false ;;
   exchange | late-answer | follow-up | wake-sound | playback-cancel | pause-closes-vendors | states | listener-cpu) changes_unit=true ;;
   reach) changes_unit=false ;;
   *) usage_error "unknown step: $step" ;;
@@ -1855,6 +1863,8 @@ step_unknown=false
 step_failed=false
 # measure-echo has begun to change the unit: its exits clean up (echo_cleanup), never restore.
 echo_started=false
+# agent-join has begun to record a meeting: its exits clean up (join_cleanup), never restore.
+join_started=false
 write_dispatch_url=
 write_token=
 write_actor=
@@ -1890,6 +1900,9 @@ on_exit() {
     status=1
   fi
   if [[ $echo_started == true ]] && ! echo_cleanup; then
+    status=1
+  fi
+  if [[ $join_started == true ]] && ! join_cleanup; then
     status=1
   fi
   if [[ $attached == true || $changed != true || $env_restored == true ]]; then
@@ -5797,6 +5810,828 @@ echo_cleanup() {
   return "$result"
 }
 
+# ---- agent-join ----
+
+# The window R3 gives a pointer: the unit's pointer interval (60 s) and 15 s for Envoy to store it.
+readonly pointer_window_s=75
+# How often the person reads the test text again while a meeting runs: twice in each window the step
+# judges, so that the unit has a line to name in it and the silence timeout (300 s on the Pi) never
+# ends the recorder session before the person pauses it.
+readonly speak_every_s=30
+# The longest the step waits for a meeting's refinement, which replaces its lines and their times
+# once, before the deletion reads them.
+readonly refine_seconds=900
+# The longest a test Envoy session of the step stays open. The step ends each one by closing its
+# input; this bounds one left behind by a driver that was killed.
+readonly agent_wait_s=3600
+# Google Drive, and the scope that deletes a folder the Pi's own identity made: drive.file covers
+# the files the unit's service account created, which a meeting's folder is.
+readonly drive_api=https://www.googleapis.com/drive/v3
+readonly drive_scope=https://www.googleapis.com/auth/drive.file
+# The labels of a pointer's fields, the whole of its body beside its prose.
+readonly pointer_labels='session|since|to_ms|lines|ended|read'
+# The Envoy session title ghost-wispr agent-probe registers with (cmd/ghost-wispr/agent_probe.go,
+# OpenSession), which the page must give each test Envoy session: R2's list names the agent by the
+# title its session carries, and an empty one names nobody.
+readonly probe_title='Ghost Wispr test agent'
+# The longest the cleanup waits for a meeting's Drive folder to be recorded. The unit records the
+# folder while it syncs the meeting, which begins once the meeting's recording is saved, and the
+# second meeting ends seconds before the cleanup runs.
+readonly drive_folder_wait_s=120
+
+# The hub and the voice's own Envoy session, which the step's agents send JOIN and LEAVE to.
+envoy_url=
+voice_session=
+# The step's test Envoy sessions, A and B: one ghost-wispr agent-probe --listen each, which lives
+# through the step. agent_in is the pipe the step writes a message a line on, agent_log what the
+# agent printed, and agent_read how many of the messages it received the step has read, so each is
+# read once and a pointer that came where none should is found by the next read.
+declare -A agent_pid=() agent_in=() agent_log=() agent_session=() agent_read=()
+# The recorder sessions the person started during the step, which its cleanup deletes.
+join_sessions=()
+# When the person last read the test text, on the driver's clock.
+spoke_at=0
+# The message an agent received that the step read last, and the end of the range it names.
+pointer_text=
+pointer_to_ms=
+# The lines a recorder session holds (count_lines) and when the step first saw the newest of them.
+line_count=0
+line_ms=0
+
+# speak_now: the person reads the test text aloud. The step reads the lines the unit stored only to
+# count them, and prints no word of them.
+speak_now() {
+  ask_person 'Read the test text aloud now, about ten seconds of it, then type done.'
+  spoke_at=$(now_ms)
+}
+
+# keep_speaking: ask for another reading once the last one was speak_every_s ago, so that a wait of
+# the step leaves no minute of the meeting silent.
+keep_speaking() {
+  (($(now_ms) - spoke_at < speak_every_s * 1000)) || speak_now
+}
+
+# agent_says NAME: the last lines test Envoy session NAME printed, to say why a step failed, with
+# the text of each message it received left out: the probe prints every body whole (--print), and
+# a body the step is there to catch is where the meeting's words would be.
+agent_says() {
+  {
+    jq -Rc '. as $line | try (fromjson | del(.text)) catch $line' "${agent_log[$1]}" 2>/dev/null | tail -n 3
+    tail -n 3 "$work_dir/agent-$1.err" 2>/dev/null
+  } | tr '\n' ' ' | head -c 400
+}
+
+# agent_steps NAME STEP: how many lines of STEP (registered, told, received) NAME has printed.
+agent_steps() {
+  jq -n --arg step "$2" '[inputs | select(type == "object" and .step == $step)] | length' \
+    "${agent_log[$1]}" 2>/dev/null || printf 0
+}
+
+# start_agent NAME: open test Envoy session NAME on the unit's own Envoy client, as the unit runs it
+# (ghost-wispr agent-probe --listen, internal/envoy), and read the session id it registers with the
+# hub. Its standard input is a pipe: a line the step writes there is one message to the voice, and
+# closing the pipe ends the agent.
+start_agent() {
+  local name=$1 fd deadline line session
+  local fifo="$work_dir/agent-$name.in" log="$work_dir/agent-$name.out"
+  mkfifo "$fifo" || unknown "$step: cannot make $fifo, the pipe that carries $name's messages"
+  : >"$log"
+  # Opened for reading and writing, so neither end waits for the other: the agent's own open of it
+  # returns at once, and the step's close at the end of the step gives the agent the end of its input.
+  exec {fd}<>"$fifo"
+  agent_in[$name]=$fd
+  agent_log[$name]=$log
+  agent_read[$name]=0
+  unit_command agent-probe --envoy "$envoy_url" --listen --tell-to "$voice_session" --print \
+    --wait "$agent_wait_s" <"$fifo" >"$log" 2>"$work_dir/agent-$name.err" &
+  agent_pid[$name]=$!
+  deadline=$(($(now_ms) + event_timeout * 1000))
+  while :; do
+    line=$(jq -c 'select(.step == "registered")' "$log" 2>/dev/null | head -n 1)
+    session=$(jq -r '.session // empty' <<<"${line:-null}" 2>/dev/null)
+    [[ -n $session ]] && break
+    kill -0 "${agent_pid[$name]}" 2>/dev/null \
+      || unknown "$step: test Envoy session $name ended before it registered: $(agent_says "$name")"
+    (($(now_ms) < deadline)) \
+      || unknown "$step: test Envoy session $name did not register within $event_timeout s: $(agent_says "$name")"
+    sleep 0.2
+  done
+  agent_session[$name]=$session
+  pass "$step: test Envoy session $name registered with the hub as $session"
+}
+
+# send_agent NAME TEXT: test Envoy session NAME sends the voice TEXT, and the step waits for the
+# line the agent prints once the hub has taken it.
+send_agent() {
+  local name=$1 text=$2 told deadline
+  told=$(agent_steps "$name" told)
+  printf '%s\n' "$text" >&"${agent_in[$name]}" \
+    || fail "$step: cannot give test Envoy session $name the message $text to send"
+  deadline=$(($(now_ms) + event_timeout * 1000))
+  while (($(agent_steps "$name" told) <= told)); do
+    kill -0 "${agent_pid[$name]}" 2>/dev/null \
+      || fail "$step: test Envoy session $name ended before it sent $text: $(agent_says "$name")"
+    (($(now_ms) < deadline)) \
+      || fail "$step: test Envoy session $name did not send $text within $event_timeout s: $(agent_says "$name")"
+    sleep 0.2
+  done
+  pass "$step: $name (${agent_session[$name]}) sent the voice $text"
+}
+
+# agent_message NAME: the next message test Envoy session NAME received that the step has not read,
+# its text in pointer_text; 1 when it received none, and 2 when its log could not be read, which
+# says nothing either way.
+agent_message() {
+  local next=$((agent_read[$1] + 1)) json
+  json=$(jq -c -n --argjson n "$next" \
+    '[limit($n; inputs | select(type == "object" and .step == "received"))] | select(length == $n) | last' \
+    "${agent_log[$1]}" 2>/dev/null) || return 2
+  [[ -n $json ]] || return 1
+  agent_read[$1]=$next
+  pointer_text=$(jq -r '.text // empty' <<<"$json")
+  return 0
+}
+
+# got_nothing NAME WHAT: whether test Envoy session NAME received nothing the step has not read.
+# A log it cannot read and an agent that is no longer running both give no message for a reason
+# that is not the unit's, so each is UNKNOWN here and never the quiet pass of an assertion that
+# NAME was sent nothing.
+got_nothing() {
+  local status=0
+  agent_message "$1" || status=$?
+  ((status != 2)) \
+    || unknown "$step: $2: cannot read what test Envoy session $1 received (${agent_log[$1]}): $(agent_says "$1")"
+  kill -0 "${agent_pid[$1]}" 2>/dev/null \
+    || unknown "$step: $2: test Envoy session $1 is no longer running, so the unit could have sent it a message it never printed: $(agent_says "$1")"
+  ((status == 1))
+}
+
+# drain_messages NAME: read every message test Envoy session NAME has had, so that the next window
+# of the step judges what comes in it alone.
+drain_messages() {
+  local status=0
+  while :; do
+    agent_message "$1" || { status=$?; break; }
+  done
+  ((status == 1)) \
+    || unknown "$step: cannot read what test Envoy session $1 received (${agent_log[$1]}): $(agent_says "$1")"
+}
+
+# wait_pointer NAME DEADLINE_MS: the next pointer of NAME, before DEADLINE_MS on the driver's clock,
+# with the person reading again as the meeting needs it; 1 when none came. A log it cannot read is
+# read again until the deadline, and is UNKNOWN there: no pointer in a window the step could not
+# read is no answer about the unit.
+wait_pointer() {
+  local status
+  while :; do
+    agent_message "$1" && return 0
+    status=$?
+    if (($(now_ms) >= $2)); then
+      ((status != 2)) \
+        || unknown "$step: cannot read what test Envoy session $1 received (${agent_log[$1]}): $(agent_says "$1")"
+      return 1
+    fi
+    keep_speaking
+    sleep 0.5
+  done
+}
+
+# quiet_window NAME UNTIL_MS WHAT: wait to UNTIL_MS with the person reading, and return 0 when NAME
+# got no message in the meantime; otherwise the message is in pointer_text and it returns 1.
+quiet_window() {
+  while (($(now_ms) < $2)); do
+    keep_speaking
+    sleep 0.5
+  done
+  got_nothing "$1" "$3"
+}
+
+# count_lines SESSION WHAT: set line_count to the lines the unit holds in recorder session SESSION.
+# WHAT names the read in the message when it cannot be made.
+count_lines() {
+  local lines
+  lines=$(api_get "/api/sessions/$1/segments") \
+    || unknown "$step: $2: cannot read the lines of recorder session $1 (GET /api/sessions/$1/segments)"
+  line_count=$(jq 'if type == "array" then length else "none" end' <<<"$lines" 2>/dev/null)
+  whole_number "$line_count" \
+    || unknown "$step: $2: GET /api/sessions/$1/segments gave no list of lines"
+}
+
+# window_grew SESSION BEFORE WHAT: set line_count to the lines SESSION holds now, and report UNKNOWN
+# when it holds no more than BEFORE: a window in which the unit stored no line judges no pointer, so
+# a silent window is never a pass.
+window_grew() {
+  count_lines "$1" "$3"
+  ((line_count > $2)) \
+    || unknown "$step: $3: the unit stored no line of recorder session $1 in this window ($2 lines before it, $line_count after): the room was silent or the transcript heard nothing, so the window judges no pointer"
+}
+
+# wait_line SESSION BEFORE WHAT: wait until the unit holds more than BEFORE lines of SESSION, and
+# set line_ms to when the step first saw them. The step reads every 0.5 s, so a line was stored at
+# or just before line_ms, and a window the step opens from it is at most 0.5 s wider than the unit's.
+wait_line() {
+  local deadline=$(($(now_ms) + answer_timeout * 1000))
+  while :; do
+    count_lines "$1" "$3"
+    if ((line_count > $2)); then
+      line_ms=$(now_ms)
+      return 0
+    fi
+    (($(now_ms) < deadline)) \
+      || fail "$step: $3: the unit stored no line of recorder session $1 within $answer_timeout s of the person reading the test text aloud"
+    keep_speaking
+    sleep 0.5
+  done
+}
+
+# wait_meeting: the recorder session the person started, in meeting_id, once the unit records and
+# has heard words. A test session, whose words never leave the unit and which sends no pointer, is
+# not the meeting this step needs.
+meeting_id=
+wait_meeting() {
+  local deadline=$(($(now_ms) + answer_timeout * 1000)) detail id=''
+  while :; do
+    status_json=$(api_status 2>/dev/null) && id=$(jq -r '.active_session_id // empty' <<<"$status_json")
+    [[ -n $id ]] && break
+    (($(now_ms) < deadline)) \
+      || fail "$step: the unit opened no recorder session within $answer_timeout s of the person reading the test text aloud"
+    keep_speaking
+    sleep 0.5
+  done
+  detail=$(api_get "/api/sessions/$id") || unknown "$step: cannot read recorder session $id"
+  jq -e '.session.test_session != true' >/dev/null <<<"$detail" \
+    || unknown "$step: the unit opened test session $id, whose words never leave it and which sends no pointer; this step needs a meeting that is not a test session"
+  meeting_id=$id
+  join_sessions+=("$id")
+}
+
+# wait_paused WHAT: wait for the unit to stop capturing, as the person's press of the power button
+# makes it, which ends the meeting it was recording.
+wait_paused() {
+  local deadline=$(($(now_ms) + event_timeout * 1000)) state=
+  while :; do
+    status_json=$(api_status 2>/dev/null) && state=$(jq -r '.capture_state // empty' <<<"$status_json")
+    [[ -n $state && $state != capturing ]] && break
+    (($(now_ms) < deadline)) \
+      || fail "$step: $1: /api/status still reads capture_state ${state:-nothing} $event_timeout s after the press of the power button"
+    sleep 0.2
+  done
+}
+
+# pointer_field LABEL TEXT: the value of the labelled field LABEL in a pointer's TEXT, or nothing.
+pointer_field() {
+  LC_ALL=C awk -v label="$1:" '
+    index($0, label " ") == 1 { value = substr($0, length(label) + 2); sub(/[[:space:]]+$/, "", value); print value; exit }' <<<"$2"
+}
+
+# pointer_shape TEXT ENDED: whether TEXT is a pointer's body and nothing else: its prose, then its
+# six labelled fields, each once, and after them nothing; or, when ENDED is true, one line more,
+# the sentence a last pointer ends with (internal/voice/joined_agents.go, pointerText). A body of
+# another shape may hold words of the meeting, which a pointer never does.
+pointer_shape() {
+  local tail=0
+  [[ $2 != true ]] || tail=1
+  LC_ALL=C awk -v labels="$pointer_labels" -v tail="$tail" '
+    BEGIN { count = split(labels, list, "|"); for (i = 1; i <= count; i++) known[list[i]] }
+    /^[[:space:]]*$/ { next }
+    { label = $0; sub(/:.*/, "", label) }
+    after == 0 && label in known && index($0, label ": ") == 1 { seen[label]++; fields++; next }
+    fields > 0 { after++; next }
+    { prose++ }
+    END {
+      for (label in known) if (seen[label] != 1) exit 1
+      exit !(prose > 0 && after == tail)
+    }' <<<"$1"
+}
+
+# pointer_last_line TEXT: the last line of a pointer's body that holds anything, which in a last
+# pointer is the sentence after its fields.
+pointer_last_line() {
+  LC_ALL=C awk 'NF { line = $0 } END { print line }' <<<"$1"
+}
+
+# query_value NAME QUERY: the value parameter NAME carries in the query QUERY of an address, with
+# its percent escapes undone. It prints nothing and fails when QUERY gives NAME no value, and when
+# it gives NAME more than one: an id that carried a raw & into the address would do that, and the
+# agent would read a range the pointer does not name.
+query_value() {
+  local -a pairs
+  local pair value found=0
+  IFS='&' read -ra pairs <<<"$2"
+  for pair in "${pairs[@]}"; do
+    [[ $pair == *=* && ${pair%%=*} == "$1" ]] || continue
+    found=$((found + 1))
+    value=${pair#*=}
+  done
+  ((found == 1)) || return 1
+  value=${value//\\/\\\\}
+  value=${value//+/ }
+  printf '%b' "${value//%/\\x}"
+}
+
+# pointer_holds_line SESSION TEXT: whether TEXT holds, word for word, a line the unit stored in
+# SESSION. The step's own control on R4: a pointer names lines and holds none of them.
+pointer_holds_line() {
+  local segments
+  segments=$(api_get "/api/sessions/$1/segments") \
+    || unknown "$step: cannot read the lines of recorder session $1 to read that the pointer holds none"
+  jq -e --arg text "$2" '($text | ascii_downcase) as $sent
+    | any(.[]?; ((.text // "") | ascii_downcase) as $line | ($line | length) >= 12 and ($sent | contains($line)))' \
+    >/dev/null <<<"$segments" 2>/dev/null
+}
+
+# read_pointer NAME WHAT SESSION ENDED: judge the pointer test Envoy session NAME last got, in
+# pointer_text: its shape and its fields, that it holds no line of the meeting, and that the range
+# it names gives the unit as many lines as it says. ENDED is whether it must say the join is over.
+# It sets pointer_to_ms, the cursor the agent keeps.
+read_pointer() {
+  local name=$1 what=$2 session=$3 ended=$4
+  local p_session p_since p_to p_lines p_ended p_read path route query q_since q_until q_reader got
+  pointer_shape "$pointer_text" "$ended" \
+    || fail "$step: $what: the message is not a pointer's prose, its six labelled fields and, in a last pointer, one sentence after them, so it may hold words of the meeting"
+  p_session=$(pointer_field session "$pointer_text")
+  p_since=$(pointer_field since "$pointer_text")
+  p_to=$(pointer_field to_ms "$pointer_text")
+  p_lines=$(pointer_field lines "$pointer_text")
+  p_ended=$(pointer_field ended "$pointer_text")
+  p_read=$(pointer_field read "$pointer_text")
+  [[ $p_session == "$session" ]] \
+    || fail "$step: $what: the pointer names recorder session ${p_session:-none}, and the person is recording $session"
+  if ! { whole_number "$p_since" && whole_number "$p_to" && whole_number "$p_lines"; }; then
+    fail "$step: $what: the pointer's since (${p_since:-none}), to_ms (${p_to:-none}) or lines (${p_lines:-none}) is no whole number"
+  fi
+  [[ $p_ended == "$ended" ]] || fail "$step: $what: the pointer says ended ${p_ended:-nothing}, want $ended"
+  [[ $ended == true ]] || ((p_to > p_since)) \
+    || fail "$step: $what: the pointer's range ends where it starts or before it (since $p_since, to_ms $p_to)"
+  if [[ $ended == true && $(pointer_last_line "$pointer_text") != *refinement_status* ]]; then
+    fail "$step: $what: the last pointer does not end with where the refinement's one change to the lines and their times shows (refinement_status in GET /api/sessions/<id>)"
+  fi
+  # The three parameters the address must carry, by their values and not by the order they are
+  # written in: the spec names the parameters, and the Go test pins the order
+  # (internal/voice, TestAPointerNamesTheRangeInTheAddress).
+  path=/${p_read#*://*/}
+  route=${path%%\?*}
+  query=''
+  [[ $path != *'?'* ]] || query=${path#*\?}
+  [[ $route == "/api/sessions/$session/segments" ]] \
+    || fail "$step: $what: the address the pointer gives does not read the lines of recorder session $session: $route"
+  q_since=$(query_value since "$query") \
+    || fail "$step: $what: the address the pointer gives names no one since: $path"
+  q_until=$(query_value until "$query") \
+    || fail "$step: $what: the address the pointer gives names no one until: $path"
+  q_reader=$(query_value reader "$query") \
+    || fail "$step: $what: the address the pointer gives names no one reader: $path"
+  [[ $q_since == "$p_since" && $q_until == "$p_to" ]] \
+    || fail "$step: $what: the address the pointer gives reads ($q_since, $q_until], and the pointer names the range ($p_since, $p_to]"
+  [[ $q_reader == "${agent_session[$name]}" ]] \
+    || fail "$step: $what: the address the pointer gives names the reader $q_reader, and this agent is ${agent_session[$name]}"
+  if pointer_holds_line "$session" "$pointer_text"; then
+    fail "$step: $what: the pointer holds a line of the meeting word for word; a pointer names lines and holds none"
+  fi
+  got=$(api_get "$path") \
+    || fail "$step: $what: the agent cannot read the range the pointer names (GET $path)"
+  got=$(jq 'if type == "array" then length else "none" end' <<<"$got" 2>/dev/null)
+  [[ $got == "$p_lines" ]] \
+    || fail "$step: $what: the range the pointer names gives $got lines, and the pointer says $p_lines"
+  pointer_to_ms=$p_to
+  pass "$step: $what: $p_lines lines in ($p_since, $p_to], ended $p_ended, and the range it names gives $got"
+}
+
+# joined_list SESSION WHAT: the unit's list of the agents that listen to recorder session SESSION
+# (GET /api/sessions/SESSION/joined-agents), in joined_json. A build that serves no such route
+# answers 404, which is a FAIL: the page is what R2 requires, and a step that read a 404 as an empty
+# list would pass on a unit that lists nobody.
+joined_json=
+joined_list() {
+  http_get "$api/api/sessions/$1/joined-agents"
+  case $http_code in
+    200) ;;
+    404) fail "$step: $2: GET /api/sessions/$1/joined-agents answered 404: this build has no joined-agents route, so no page lists the agents that listen to a meeting" ;;
+    *) fail "$step: $2: GET /api/sessions/$1/joined-agents: $(http_says)" ;;
+  esac
+  joined_json=$(cat "$http_body")
+  jq -e 'type == "array"' >/dev/null <<<"$joined_json" 2>/dev/null \
+    || unknown "$step: $2: the joined-agents answer is no list of agents: $(head -c 200 "$http_body" | tr '\n' ' ')"
+}
+
+# joined_of NAME SESSION: the row of test Envoy session NAME in the list of SESSION, in joined_row;
+# 1 when the list holds no row of its own for it.
+joined_row=
+joined_of() {
+  joined_list "$2" "the page of recorder session $2"
+  joined_row=$(jq -c --arg agent "${agent_session[$1]}" \
+    'map(select(.agent == $agent)) | if length == 1 then .[0] else empty end' <<<"$joined_json" 2>/dev/null)
+  [[ -n $joined_row ]]
+}
+
+# wait_listed NAME SESSION: wait for the page of recorder session SESSION to list test Envoy session
+# NAME, with its Envoy session title and its join time, and no leave time yet.
+wait_listed() {
+  local deadline=$(($(now_ms) + event_timeout * 1000)) listed_title
+  until joined_of "$1" "$2"; do
+    (($(now_ms) < deadline)) \
+      || fail "$step: the page of recorder session $2 does not list $1 (${agent_session[$1]}) within $event_timeout s of its JOIN; it lists $(jq -c 'map(.agent)' <<<"$joined_json" 2>/dev/null)"
+    sleep 0.5
+  done
+  jq -e '((.joined_at // "") | strings | length > 0) and ((.left_at // "") == "")' >/dev/null <<<"$joined_row" \
+    || fail "$step: the page lists $1 with no join time, or with a leave time it has not had: $joined_row"
+  listed_title=$(jq -r '.title // ""' <<<"$joined_row")
+  [[ $listed_title == "$probe_title" ]] \
+    || fail "$step: the page lists $1 (${agent_session[$1]}) as \"$listed_title\", and the title of its Envoy session is \"$probe_title\": the page must name each agent by its title"
+  pass "$step: the page of recorder session $2 lists $1 (${agent_session[$1]}) as \"$listed_title\", joined at $(jq -r '.joined_at' <<<"$joined_row")"
+}
+
+# wait_left NAME SESSION REASON: wait for the page of SESSION to show NAME's leave time, with the
+# reason REASON.
+wait_left() {
+  local deadline=$(($(now_ms) + event_timeout * 1000)) why left=''
+  while :; do
+    joined_of "$1" "$2" \
+      || fail "$step: the page of recorder session $2 no longer lists $1 (${agent_session[$1]}), which joined it"
+    left=$(jq -r '(.left_at // "") | strings' <<<"$joined_row" 2>/dev/null)
+    [[ -n $left ]] && break
+    (($(now_ms) < deadline)) \
+      || fail "$step: the page of recorder session $2 shows no leave time for $1 within $event_timeout s: $joined_row"
+    sleep 0.5
+  done
+  why=$(jq -r '.leave_reason // ""' <<<"$joined_row")
+  [[ $why == "$3" ]] || fail "$step: the page gives $1's leave the reason \"$why\", want \"$3\""
+  pass "$step: the page of recorder session $2 shows $1 left at $left, reason $why"
+}
+
+# wait_refined SESSION: wait for the unit to finish refining recorder session SESSION, which replaces
+# its lines and their times once (refinement_status in GET /api/sessions/SESSION).
+wait_refined() {
+  local deadline=$(($(now_ms) + refine_seconds * 1000)) detail state=
+  while :; do
+    detail=$(api_get "/api/sessions/$1") || unknown "$step: cannot read recorder session $1"
+    state=$(jq -r '.session.refinement_status // empty' <<<"$detail")
+    [[ $state == completed ]] && break
+    case $state in
+      failed | no_audio)
+        unknown "$step: the refinement of recorder session $1 reads $state, so the step cannot delete a word of the lines it would have replaced"
+        ;;
+    esac
+    (($(now_ms) < deadline)) \
+      || unknown "$step: recorder session $1 was not refined within $refine_seconds s (refinement_status ${state:-nothing}); the deletion runs on the refined lines"
+    sleep 1
+  done
+  pass "$step: the refinement of recorder session $1 completed, so its lines and their times are the refined ones"
+}
+
+# api_delete PATH: DELETE PATH on the unit; its code is in http_code and its body in $http_body.
+api_delete() {
+  http_body="$work_dir/api-delete.body"
+  : >"$http_body"
+  http_code=$(curl --silent --max-time 30 --output "$http_body" --write-out '%{http_code}' \
+    --request DELETE "$api$1" 2>/dev/null)
+  [[ $http_code =~ ^[0-9]{3}$ ]] || http_code=000
+}
+
+# delete_words SESSION: delete one line's words on the page ("Delete text": DELETE
+# /api/sessions/SESSION/segments/ID?mode=text&revision=N), and read the whole recorder session
+# again: it holds as many lines as before, and none of them holds the deleted words. The read
+# before the deletion, which holds them, is the step's own control, and neither read prints a word.
+# A read it could not make is UNKNOWN: a count that was never taken is no pass.
+delete_words() {
+  local detail segment revision text held before after
+  detail=$(api_get "/api/sessions/$1") || unknown "$step: cannot read recorder session $1"
+  segment=$(jq -r '[.segments[]? | select(((.text // "") | length) >= 12) | .id // empty] | last // empty' <<<"$detail")
+  [[ -n $segment ]] \
+    || unknown "$step: recorder session $1 holds no line of twelve characters or more, so a deletion of one has no control"
+  text=$(jq -r --argjson id "$segment" 'first(.segments[]? | select(.id == $id) | .text)' <<<"$detail")
+  revision=$(jq -r --argjson id "$segment" 'first(.segments[]? | select(.id == $id) | .transcript_revision // 0)' <<<"$detail")
+  whole_number "$revision" || unknown "$step: line $segment of recorder session $1 gives no transcript revision"
+  before=$(jq '.segments | if type == "array" then length else "none" end' <<<"$detail" 2>/dev/null)
+  whole_number "$before" \
+    || unknown "$step: the read before the deletion gives recorder session $1 no list of lines, so the read after it has no control"
+  pass "$step: before the deletion, recorder session $1 gives line $segment, of ${#text} characters, in its $before lines: the control of the read after it"
+  api_delete "/api/sessions/$1/segments/$segment?mode=text&revision=$revision"
+  [[ $http_code == 204 ]] \
+    || fail "$step: Delete text on line $segment of recorder session $1 answered $(http_says)"
+  detail=$(api_get "/api/sessions/$1") || unknown "$step: cannot read recorder session $1 after the deletion"
+  after=$(jq '.segments | if type == "array" then length else "none" end' <<<"$detail" 2>/dev/null)
+  whole_number "$after" \
+    || unknown "$step: the read after the deletion gives recorder session $1 no list of lines, so it says nothing about its words"
+  # "Delete text" blanks one line's words and removes no line: a read that lost a line read another
+  # recorder session, or the deletion took more than the words.
+  ((after == before)) \
+    || fail "$step: after Delete text on line $segment, recorder session $1 gives $after lines, and it gave $before before the deletion"
+  held=$(jq --arg text "$text" '[.segments[]? | select(((.text // "") | ascii_downcase) | contains($text | ascii_downcase))] | length' <<<"$detail" 2>/dev/null)
+  whole_number "$held" \
+    || unknown "$step: the read after the deletion of line $segment could not be counted, so it says nothing about the words it holds"
+  ((held == 0)) \
+    || fail "$step: after Delete text on line $segment, recorder session $1 still gives its words in $held of its lines"
+  pass "$step: after Delete text on line $segment, recorder session $1 gives its $after lines and none holds its ${#text} characters"
+}
+
+# drive_credentials: the file that holds the Pi's own Google identity, the one the unit syncs a
+# meeting to Drive with and the step deletes its folder with.
+# shellcheck disable=SC2329 # drive_folder_of and drive_token call it, from the EXIT trap.
+drive_credentials() {
+  local file
+  file=$(setting GHOST_WISPR_GOOGLE_CREDENTIALS_FILE '' google_credentials_file) || file=
+  printf '%s' "${file:-$deploy_dir/google-credentials.json}"
+}
+
+# drive_folder_of SESSION: set drive_folder to the Drive folder the unit synced recorder session
+# SESSION into, which must be read before the session is deleted. The unit records the folder while
+# it syncs the meeting, which begins once the meeting's recording is saved, so a unit that holds
+# the Google identity its sync signs in with is waited on for drive_folder_wait_s: a meeting whose
+# folder the step never learns is one it leaves on Drive. It returns 0 with the folder, or with
+# none when the unit has no identity to sync with; 1 when the session cannot be read, and 2 when
+# the unit recorded no folder in that time.
+drive_folder=
+# shellcheck disable=SC2329 # join_cleanup calls it, from the EXIT trap.
+drive_folder_of() {
+  local deadline=$(($(now_ms) + drive_folder_wait_s * 1000)) detail
+  while :; do
+    drive_folder=
+    detail=$(api_get "/api/sessions/$1" 2>/dev/null) || return 1
+    drive_folder=$(jq -r '(.session.gdrive_folder_id // "") | strings' <<<"$detail" 2>/dev/null)
+    valid_drive_id "$drive_folder" && return 0
+    drive_folder=
+    [[ -r $(drive_credentials) ]] || return 0
+    (($(now_ms) < deadline)) || return 2
+    sleep 1
+  done
+}
+
+# drive_token: an access token for the Pi's own Google identity, the one the unit syncs with, for
+# the Drive scope alone (google_access_token, deploy/pi/pi-lib.sh). The token reaches curl on a file
+# descriptor, never a command line, and nothing prints it. drive_says holds why there is none.
+drive_access=
+drive_says=
+# shellcheck disable=SC2329 # drive_delete calls it, from the EXIT trap.
+drive_token() {
+  local token
+  [[ -z $drive_access ]] || return 0
+  token=$(google_access_token "$(drive_credentials)" "$drive_scope" 2>"$work_dir/drive-token.err") || {
+    drive_says=$(tr '\n' ' ' <"$work_dir/drive-token.err")
+    return 1
+  }
+  drive_access=$token
+}
+
+# drive_delete FOLDER: delete the Drive folder FOLDER with the Pi's own identity. It returns 0 once
+# Drive answers that it is gone (204, or 404: gone already); otherwise drive_says holds the answer.
+# shellcheck disable=SC2329 # join_cleanup calls it, from the EXIT trap.
+drive_delete() {
+  local code
+  drive_token || return 1
+  code=$(curl --silent --max-time 60 --output "$work_dir/drive.body" --write-out '%{http_code}' \
+    --config <(printf 'header = "Authorization: Bearer %s"\n' "$drive_access") \
+    --request DELETE "$drive_api/files/$1?supportsAllDrives=true" 2>/dev/null)
+  case $code in
+    204 | 404) return 0 ;;
+  esac
+  drive_says="DELETE $drive_api/files/$1 answered ${code:-nothing}: $(head -c 200 "$work_dir/drive.body" 2>/dev/null | tr '\n' ' ')"
+  return 1
+}
+
+# stop_agents: end each test Envoy session, by closing its input, which its agent reads to its end,
+# and then by signal if it is still there: the step backgrounds unit_command, a function, so the
+# process it knows is a shell whose child is the agent.
+# shellcheck disable=SC2329 # join_cleanup calls it, from the EXIT trap.
+stop_agents() {
+  local name fd deadline
+  for name in "${!agent_pid[@]}"; do
+    fd=${agent_in[$name]}
+    exec {fd}>&-
+    deadline=$(($(now_ms) + 5000))
+    while kill -0 "${agent_pid[$name]}" 2>/dev/null && (($(now_ms) < deadline)); do
+      sleep 0.2
+    done
+    pkill -P "${agent_pid[$name]}" 2>/dev/null
+    kill "${agent_pid[$name]}" 2>/dev/null
+    wait "${agent_pid[$name]}" 2>/dev/null
+    unset "agent_pid[$name]" "agent_in[$name]"
+  done
+}
+
+# join_cleanup: on every exit once the step has begun to record: end the test Envoy sessions; pause
+# capture, which ends the meeting the person started; delete each meeting the step recorded, on the
+# unit and then its Drive folder with the Pi's own identity; name any other session that started
+# during the run, which it leaves; and read that capture, the saved capture state, the .env and the
+# unit's process are as the step found them. Each part prints its line and the next runs whatever
+# happened; it returns 1 if any failed. It uses no fail or unknown, which would end the exit.
+# shellcheck disable=SC2329 # The EXIT trap calls it.
+join_cleanup() {
+  local result=0 id folder folder_read left=() status_json
+  stop_agents
+  if status_json=$(api_status 2>/dev/null); then
+    if jq -e '.paused == false' >/dev/null <<<"$status_json"; then
+      if api_post /api/pause >/dev/null; then
+        pass "$step: cleanup: capture paused (POST /api/pause), which ends the meeting"
+      else
+        printf 'FAIL: %s: cleanup: POST /api/pause failed\n' "$step"
+        result=1
+      fi
+    fi
+  else
+    printf 'FAIL: %s: cleanup: %s does not answer on %s/api/status\n' "$step" "$unit" "$api"
+    result=1
+  fi
+  for id in "${join_sessions[@]}"; do
+    drive_folder_of "$id"
+    folder_read=$?
+    folder=$drive_folder
+    if delete_session "$id"; then
+      deleted_sessions=$((deleted_sessions + 1))
+      pass "$step: cleanup: deleted recorder session $id on the unit"
+    else
+      printf 'FAIL: %s: cleanup: %s\n' "$step" "$delete_says"
+      result=1
+    fi
+    if ((folder_read == 1)); then
+      printf 'FAIL: %s: cleanup: cannot read recorder session %s (GET /api/sessions/%s), so the step does not know the Drive folder it synced into; look for it on Drive and delete it by hand with the Pi'"'"'s own identity\n' \
+        "$step" "$id" "$id"
+      result=1
+    elif ((folder_read == 2)); then
+      printf 'FAIL: %s: cleanup: recorder session %s named no Drive folder within %d s, and the unit holds the Google identity its sync signs in with (%s): the sync may have made one since; look for it on Drive and delete it by hand\n' \
+        "$step" "$id" "$drive_folder_wait_s" "$(drive_credentials)"
+      result=1
+    elif [[ -z $folder ]]; then
+      note "$step: cleanup: the unit holds no Google identity to sync with, and recorder session $id names no Drive folder, so the step deleted none"
+    elif drive_delete "$folder"; then
+      pass "$step: cleanup: deleted the Drive folder of recorder session $id with the Pi's own Google identity"
+    else
+      printf 'FAIL: %s: cleanup: the Drive folder of recorder session %s is still there: %s. Delete it by hand with the Pi'"'"'s own identity\n' \
+        "$step" "$id" "$drive_says"
+      result=1
+    fi
+  done
+  if new_sessions; then
+    for id in "${new_ids[@]}" "${new_ordinary[@]}"; do
+      if [[ " ${join_sessions[*]} " == *" $id "* ]]; then
+        left+=("$id")
+      else
+        note "$step: cleanup: left session $id on the unit: it started during the step and is none of the meetings the step recorded"
+      fi
+    done
+    if ((${#left[@]} == 0)); then
+      pass "$step: cleanup: the unit lists none of the $deleted_sessions meetings the step recorded"
+    else
+      printf 'FAIL: %s: cleanup: the unit still lists the meetings %s the step recorded; delete each by hand: curl --request DELETE %s/api/sessions/ID\n' \
+        "$step" "${left[*]}" "$api"
+      result=1
+    fi
+  else
+    printf 'FAIL: %s: cleanup: cannot list the unit'"'"'s sessions (GET /api/sessions), so what the step left is not known\n' "$step"
+    result=1
+  fi
+  unit_as_found "$step:" || result=1
+  return "$result"
+}
+
+# join_precondition: before any change, what the step reads and what its exit puts back: the Envoy
+# hub and the voice's own Envoy session, which its agents send to; the capture state and the process
+# the step found; the .env's checksum; and every session the unit holds already, which the step
+# leaves.
+join_precondition() {
+  local db id
+  envoy_url=$(setting GHOST_WISPR_VOICE_ENVOY_URL voice envoy_url) \
+    || refuse 'the unit names no Envoy hub URL, or the config it loads could not be read (voice.envoy_url or GHOST_WISPR_VOICE_ENVOY_URL)'
+  envoy_url=${envoy_url%/}
+  db=$(service_database) \
+    || refuse "$unit is not running for this user, or holds no single database open: run as the ghost-wispr user"
+  voice_session=$(app_state "$db" voice_envoy_session_id) || refuse "cannot read app_state in $db"
+  [[ $voice_session != missing ]] \
+    || refuse "the unit has no Envoy session id (voice_envoy_session_id in $db): it never opened one, so no agent can send it JOIN"
+  found_capture=$(jq -r '.capture_state // empty' <<<"$status_json")
+  [[ $found_capture == paused || $found_capture == listening ]] \
+    || refuse "/api/status reads capture_state ${found_capture:-nothing}, not paused or listening"
+  found_pid=$(service show --property=MainPID --value 2>/dev/null)
+  env_sum=$(sha256sum <"$env_file") || refuse "cannot read $env_file"
+  wall_s
+  echo_day=$(date -u -d "@$wall_now" +%F)
+  sessions_listed || refuse "cannot list the unit's sessions (GET /api/sessions?date=$echo_day)"
+  for id in "${listed_ids[@]}"; do
+    known_session[$id]=1
+  done
+}
+
+# step_agent_join: verification c-join-pi, with a person at the Pi, on the unit as it runs: its own
+# microphone, its .env untouched and no restart. The person starts a meeting with the power button
+# and reads a test text aloud; two test Envoy sessions join it, read the ranges their pointers name,
+# and leave, one with LEAVE and one with the meeting's end; the page lists each join and leave; and
+# the step deletes one line's words and reads the meeting again. It prints counts and times and
+# never a word, and its exit deletes each meeting it recorded, on the unit and on Drive.
+step_agent_join() {
+  local session second before answers spokens deadline pause_ms name
+  ask_person 'This step records the room in a meeting that it deletes at the end, on the unit and on its Drive folder. It needs you at the Pi: you press the power button when it asks and read a short test text aloud. Tell the people in the room that a test recording runs. Type yes to go on.'
+  [[ ${person_answer,,} == yes ]] || unknown "$step: no person confirmed on the terminal"
+  subscribe_ws
+  start_agent A
+  start_agent B
+
+  # The meeting the person starts, which is no test session: its words reach the page, and its end
+  # ends each join.
+  join_started=true
+  press 'power button'
+  wait_capture_state capturing "$step: the meeting"
+  speak_now
+  wait_meeting
+  session=$meeting_id
+  pass "$step: the person started recorder session $session, which is no test session"
+
+  # A and B join. Neither JOIN is a held result: no sound plays and the voice says nothing.
+  answers=$(ws_count voice_answer_ready)
+  spokens=$(ws_count voice_spoken)
+  send_agent A JOIN
+  send_agent B JOIN
+  wait_listed A "$session"
+  wait_listed B "$session"
+  sleep 5
+  if (($(ws_count voice_answer_ready) == answers && $(ws_count voice_spoken) == spokens)); then
+    pass "$step: the two JOIN messages played no sound: no answer-ready and no spoken event on /ws after them"
+  else
+    fail "$step: a JOIN became a held result: /ws gave $(($(ws_count voice_answer_ready) - answers)) answer-ready and $(($(ws_count voice_spoken) - spokens)) spoken events after the two JOIN messages"
+  fi
+
+  # Each agent's first pointer, within the window after the unit stored the meeting's first line,
+  # and the range it names.
+  wait_line "$session" 0 "the meeting's first line"
+  deadline=$((line_ms + pointer_window_s * 1000))
+  for name in A B; do
+    if ! wait_pointer "$name" "$deadline"; then
+      window_grew "$session" 0 "$name's first pointer"
+      fail "$step: $name got no pointer within $pointer_window_s s after the unit stored the meeting's first line, though the unit then held $line_count lines of recorder session $session"
+    fi
+    read_pointer "$name" "$name's first pointer" "$session" false
+  done
+
+  # A leaves while the person reads. B goes on getting pointers, and A gets none.
+  before=$line_count
+  drain_messages A
+  drain_messages B
+  send_agent A LEAVE
+  wait_left A "$session" 'leave message'
+  deadline=$(($(now_ms) + pointer_window_s * 1000))
+  if ! wait_pointer B "$deadline"; then
+    window_grew "$session" "$before" 'the window after A left'
+    fail "$step: B got no pointer in the $pointer_window_s s after A left, in which the unit stored $((line_count - before)) lines of recorder session $session"
+  fi
+  window_grew "$session" "$before" 'the window after A left'
+  read_pointer B "B's pointer after A left" "$session" false
+  got_nothing A "the window after A left" \
+    || fail "$step: A got a message after it left, which no left agent gets: it names recorder session $(pointer_field session "$pointer_text") to $(pointer_field to_ms "$pointer_text")"
+  pass "$step: in the $pointer_window_s s after A left, the unit stored $((line_count - before)) lines, B got its pointer for them and A got nothing"
+
+  # The person pauses with the power button, which ends the meeting: B's last pointer names no line
+  # stored after the pause, says the join is over, and is the last one.
+  keep_speaking
+  press 'power button'
+  wall_s
+  pause_ms=$((wall_now * 1000 + 999))
+  wait_paused 'the pause'
+  deadline=$(($(now_ms) + pointer_window_s * 1000))
+  wait_pointer B "$deadline" \
+    || fail "$step: B got no last pointer within $pointer_window_s s of the pause that ended recorder session $session"
+  read_pointer B "B's last pointer" "$session" true
+  ((pointer_to_ms <= pause_ms)) \
+    || fail "$step: B's last pointer ends at $pointer_to_ms, after the pause, which was at $pause_ms or before it on the wall clock"
+  pass "$step: B's last pointer ends at $pointer_to_ms, at or before the pause at $pause_ms"
+  wait_left B "$session" 'meeting ended'
+
+  # The person records again: B left with the meeting before, so the next meeting's lines give it no
+  # pointer, and no pointer follows its last one.
+  press 'power button'
+  wait_capture_state capturing "$step: the next meeting"
+  speak_now
+  wait_meeting
+  second=$meeting_id
+  pass "$step: the person started recorder session $second, the meeting after the one that ended"
+  count_lines "$second" 'the next meeting'
+  before=$line_count
+  deadline=$(($(now_ms) + pointer_window_s * 1000))
+  quiet_window B "$deadline" 'the window in the next meeting' \
+    || fail "$step: B got a pointer after its last one, in the meeting it never joined: it names recorder session $(pointer_field session "$pointer_text") to $(pointer_field to_ms "$pointer_text")"
+  window_grew "$second" "$before" 'the window in the next meeting'
+  pass "$step: in the $pointer_window_s s of the next meeting the unit stored $((line_count - before)) lines and B, which left with the meeting before, got no pointer"
+
+  # B joins again, and the next line of this meeting gives it a pointer.
+  before=$line_count
+  send_agent B JOIN
+  wait_listed B "$second"
+  speak_now
+  wait_line "$second" "$before" 'the first line after B joined again'
+  deadline=$((line_ms + pointer_window_s * 1000))
+  wait_pointer B "$deadline" \
+    || fail "$step: B got no pointer within $pointer_window_s s after the unit stored the next line of recorder session $second, though it joined again"
+  read_pointer B "B's pointer after it joined again" "$second" false
+
+  # The person ends the second meeting, so that the step can read and delete both.
+  press 'power button'
+  wait_paused 'the second pause'
+  stop_agents
+
+  # The deletion, once the refinement has replaced the lines and their times: the read before it
+  # holds the words, and the read after it holds none.
+  wait_refined "$session"
+  delete_words "$session"
+}
+
 # ---- the run ----
 
 # With --unit, the run is on that unit as it runs, and on no other: a unit that is not active is
@@ -5852,9 +6687,20 @@ saved_state=$(app_state "$database" capture_paused) || refuse "cannot read the s
 [[ $saved_state == 1 || $saved_state == 2 ]] \
   || refuse "the saved capture state is $saved_state, not 1 or 2: a restart would resume recording, so the run could not end paused"
 pass 'precondition: the unit is paused with no active session'
+# The steps that run on the unit as it is, with a person at the Pi: each reads what its exit puts
+# back, runs, and exits.
 if [[ $restarts_unit == false ]]; then
-  echo_precondition
-  step_measure_echo
+  case $step in
+    measure-echo)
+      echo_precondition
+      step_measure_echo
+      ;;
+    agent-join)
+      join_precondition
+      step_agent_join
+      ;;
+  esac
+  [[ $step_failed == false ]] || exit 1
   [[ $step_unknown == false ]] || exit 2
   exit 0
 fi

@@ -1347,6 +1347,7 @@ func main() {
 		UnverifiedSessions: gcHealthState.Unverified,
 		UnitOnlySessions:   unitOnlyCounter(store),
 		MidAnswerGaps:      voiceHooks.MidAnswerGaps,
+		JoinedAgents:       joinedAgentsOf(store),
 		KeptRawRecordings: func() server.KeptRawRecordings {
 			if kept := keptRaw.Load(); kept != nil {
 				return *kept
@@ -1967,6 +1968,22 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		// The exchange loop's functions: Dispatch's reads, the meeting record's
 		// and wispr_state.
 		agents := newUnitAgents(&cfg, voiceEnvoy, appLogger)
+		// The agents that joined the meeting, and the pointers that tell
+		// each of them when it stored new lines. The loop runs whether or
+		// not the unit records, so a join made while nothing records waits
+		// for the next meeting, and a join whose meeting ended while the
+		// unit was down ends at the first round. The start's recovery of
+		// the meetings a crash left open has returned by here
+		// (recoverStaleSessions), so that round reads them ended.
+		joined := voice.NewJoinedAgents(&voice.JoinedAgentsConfig{
+			Store:     store,
+			Envoy:     agents,
+			Recording: joinedRecording(manager),
+			PublicURL: cfg.PublicURL,
+			Interval:  cfg.ParsedJoinPointerInterval(),
+			EnvoyOpen: func() bool { return voiceEnvoy.current() != nil },
+		})
+		manager.Go(joined.Run)
 		functions := voiceFunctions(issues, store, summarizeWith(summaries), unitState{
 			capture:  func() string { return capture.captureState(micStatus) },
 			hardware: hardware,
@@ -1988,6 +2005,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			red:         func() bool { return hardware.voiceRed(capture, micStatus) },
 			notify:      hub.BroadcastVoiceEvent,
 			notice:      agents.notice,
+			joined:      joined,
 			waiting:     waitingLED{hardware},
 		}); err != nil {
 			slog.Warn("the meeting voice is off", "error", err)

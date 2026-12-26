@@ -1027,6 +1027,7 @@ What the voice hears, and where the room's words go:
 | `voice.dgagent.provider` | `deepgram` with no `providers` | The Deepgram voice's provider, a `deepgram` one, whose key opens the Voice Agent |
 | `voice.dispatch_url` (`GHOST_WISPR_VOICE_DISPATCH_URL`), `GHOST_WISPR_DISPATCH_TOKEN` | — | Dispatch and the unit's own token, for the voice's Dispatch functions; without both, the loop declares no Dispatch function |
 | `voice.envoy_url` (`GHOST_WISPR_VOICE_ENVOY_URL`) | — | The Envoy listener the unit registers its own session with while the voice is enabled. `envoy_enabled` controls session events, not this session. Without the URL, the unit opens no Envoy session and declares no agent function, and no agent can tell the meeting anything |
+| `voice.join_pointer_interval` (`GHOST_WISPR_VOICE_JOIN_POINTER_INTERVAL`) | `60s` | How often the unit sends each joined agent a pointer to the meeting's new lines. At a minute an agent spends at most 60 turns in each hour that people talk |
 
 ### Agents that speak up
 
