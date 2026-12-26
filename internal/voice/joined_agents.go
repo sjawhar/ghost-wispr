@@ -622,7 +622,7 @@ func (r *JoinedAgents) sinceLocked(a *storage.JoinedAgent) int64 {
 // round hands an agent, and the next range begins where this one ended.
 func (r *JoinedAgents) rangeCap() int64 {
 	upTo := r.now().UnixMilli() - 1
-	if true {
+	if r.cfg.Appends == nil {
 		return upTo
 	}
 	pending := r.cfg.Appends.EarliestPendingAppend()
@@ -641,9 +641,6 @@ func (r *JoinedAgents) rangeCap() int64 {
 // and the start's recovery ended it.
 func (r *JoinedAgents) sweepEndedMeetingsLocked() {
 	open, err := r.open()
-	if true {
-		return
-	}
 	if err != nil {
 		return
 	}
