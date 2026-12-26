@@ -114,6 +114,11 @@ type Voice struct {
 	DispatchURL string `yaml:"dispatch_url"`
 	// EnvoyURL is the Envoy listener the unit's Envoy session opens on.
 	EnvoyURL string `yaml:"envoy_url"`
+	// JoinPointerInterval is how often each joined agent is sent a pointer to
+	// the meeting's new lines. At a minute an agent takes at most 60 turns in
+	// an hour of talk, and what it answers reaches the room only when someone
+	// asks for it, so a shorter interval costs turns and gains little.
+	JoinPointerInterval string `yaml:"join_pointer_interval"`
 }
 
 // GPTLive configures voice B (voice.engine gptlive).
@@ -448,6 +453,7 @@ func defaults() Config {
 			BackendModel:          "gpt-6-luna",
 			DGAgent:               DGAgent{Provider: "deepgram"},
 			PausedListenerThreads: 1,
+			JoinPointerInterval:   "60s",
 		},
 		// The bridge refuses a first message with no jitter target, and
 		// 80 ms is the target before the link is measured.
@@ -637,6 +643,16 @@ func (c *Config) ParsedSilenceTimeout() time.Duration {
 	return d
 }
 
+// ParsedJoinPointerInterval returns Voice.JoinPointerInterval as a
+// time.Duration, falling back to 60s if the value is invalid.
+func (c *Config) ParsedJoinPointerInterval() time.Duration {
+	d, err := time.ParseDuration(c.Voice.JoinPointerInterval)
+	if err != nil {
+		return 60 * time.Second
+	}
+	return d
+}
+
 func (c *Config) ParsedDeepgramReconnectInitialDelay() time.Duration {
 	d, err := time.ParseDuration(c.DeepgramReconnectInitialDelay)
 	if err != nil {
@@ -821,6 +837,7 @@ func applyEnvOverrides(cfg *Config) []string {
 		"VOICE_GPTLIVE_SERVICE_TIER":     &cfg.Voice.GPTLive.ServiceTier,
 		"VOICE_DISPATCH_URL":             &cfg.Voice.DispatchURL,
 		"VOICE_ENVOY_URL":                &cfg.Voice.EnvoyURL,
+		"VOICE_JOIN_POINTER_INTERVAL":    &cfg.Voice.JoinPointerInterval,
 	} {
 		if v := strings.TrimSpace(os.Getenv(EnvPrefix + key)); v != "" {
 			*field = v
@@ -931,6 +948,10 @@ func validate(cfg *Config) []string {
 
 	if _, err := time.ParseDuration(cfg.SilenceTimeout); err != nil {
 		warnings = append(warnings, fmt.Sprintf("Invalid silence_timeout %q — using default 30s.", cfg.SilenceTimeout))
+	}
+
+	if _, err := time.ParseDuration(cfg.Voice.JoinPointerInterval); err != nil {
+		warnings = append(warnings, fmt.Sprintf("Invalid voice.join_pointer_interval %q — using default 60s.", cfg.Voice.JoinPointerInterval))
 	}
 
 	if v := cfg.Transcription.Endpointing; v != "" {

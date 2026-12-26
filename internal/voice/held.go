@@ -27,6 +27,15 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// A join and a leave are read before every other rule for a message:
+	// before the no-recording notice, so an agent can join while nothing
+	// records, and before the reply path, so a join sent as a reply to the
+	// voice's own request is still a join. Neither is a held result: no
+	// sound plays, LED 2 does not flash, and the meeting record keeps no
+	// row of it.
+	if command, ok := joinCommand(message.Text); ok {
+		return l.cfg.Joined.deliver(ctx, command, message.SourceSession)
+	}
 	l.heldMu.Lock()
 	locked := true
 	defer func() {

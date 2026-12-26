@@ -1,0 +1,205 @@
+package storage
+
+import (
+	"database/sql"
+	"fmt"
+	"slices"
+	"time"
+)
+
+// JoinedAgent is one agent's join of a meeting. The row stays after the join
+// ends, so a past recorder session's page lists every agent that listened to
+// it.
+type JoinedAgent struct {
+	ID          int64
+	Agent       string // the agent's Envoy session id
+	Title       string // its Envoy session title; "" until a lookup reads one
+	SessionID   string // the recorder session it listens to; "" while it waits for the next
+	JoinedAt    time.Time
+	LeftAt      time.Time    // zero while the join is open
+	LeaveReason string       // LeaveMessage, LeaveMeetingEnded or LeaveSessionGone
+	SinceMs     int64        // the to_ms of its last pointer in SessionID; 0 before its first
+	Owed        *OwedPointer // the last pointer the unit still owes it; nil when none
+}
+
+// OwedPointer is the range of a last pointer whose send has not reached Envoy
+// yet. The range is fixed when the join ends, so a refinement that rewrites
+// the lines' times later cannot move it.
+type OwedPointer struct {
+	SinceMs int64
+	ToMs    int64
+	Lines   int
+}
+
+const (
+	LeaveMessage      = "leave message"
+	LeaveMeetingEnded = "meeting ended"
+	LeaveSessionGone  = "session gone"
+)
+
+// leaveReasons are the reasons a join ends, as a row keeps them.
+var leaveReasons = []string{LeaveMessage, LeaveMeetingEnded, LeaveSessionGone}
+
+const joinedAgentColumns = `id, agent, title, session_id, joined_at, left_at, leave_reason, since_ms, owed, owed_since_ms, owed_to_ms, owed_lines`
+
+// AddJoinedAgent adds a join unless the agent already has an open one, and
+// reports whether it added a row.
+func (s *SQLiteStore) AddJoinedAgent(agent, title, sessionID string, at time.Time) (bool, error) {
+	// One statement, not a read and then a write: two JOIN messages from one
+	// agent can arrive together, and only the first may add a row.
+	result, err := s.db.Exec(`INSERT INTO joined_agents(agent, title, session_id, joined_at)
+		SELECT ?, ?, ?, ?
+		WHERE NOT EXISTS (SELECT 1 FROM joined_agents WHERE agent = ? AND left_at IS NULL)`,
+		agent, title, sessionID, at.UTC().Format(time.RFC3339Nano), agent)
+	if err != nil {
+		return false, fmt.Errorf("add the join of agent %s: %w", agent, err)
+	}
+	added, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("add the join of agent %s: %w", agent, err)
+	}
+	return added > 0, nil
+}
+
+// OpenJoinedAgents are the joins that have not ended, oldest first.
+func (s *SQLiteStore) OpenJoinedAgents() ([]JoinedAgent, error) {
+	return s.joinedAgents(`left_at IS NULL`)
+}
+
+// JoinedAgentsOwedAPointer are the joins, ended or not, whose last pointer
+// Envoy has not stored, oldest first.
+func (s *SQLiteStore) JoinedAgentsOwedAPointer() ([]JoinedAgent, error) {
+	return s.joinedAgents(`owed != 0`)
+}
+
+// JoinedAgentsOf are the agents that listen or listened to recorder session
+// sessionID, oldest join first.
+func (s *SQLiteStore) JoinedAgentsOf(sessionID string) ([]JoinedAgent, error) {
+	return s.joinedAgents(`session_id = ?`, sessionID)
+}
+
+// joinedAgents are the joins that meet the SQL condition where, with its
+// arguments, oldest first. They are ordered by id, the order they were
+// added: RFC3339Nano leaves a time's trailing zeros out, so the text of
+// joined_at does not sort in time order.
+func (s *SQLiteStore) joinedAgents(where string, args ...any) ([]JoinedAgent, error) {
+	rows, err := s.db.Query(`SELECT `+joinedAgentColumns+` FROM joined_agents WHERE `+where+` ORDER BY id`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list joined agents: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	agents := []JoinedAgent{}
+	for rows.Next() {
+		agent, err := scanJoinedAgent(rows)
+		if err != nil {
+			return nil, err
+		}
+		agents = append(agents, agent)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list joined agents: %w", err)
+	}
+	return agents, nil
+}
+
+// BindJoinedAgent binds an open, unbound join to the recorder session it
+// listens to, and starts its pointers at 0. It changes nothing once the join
+// has ended or is already bound.
+func (s *SQLiteStore) BindJoinedAgent(id int64, sessionID string) error {
+	if _, err := s.db.Exec(`UPDATE joined_agents SET session_id = ?, since_ms = 0
+		WHERE id = ? AND left_at IS NULL AND session_id = ''`, sessionID, id); err != nil {
+		return fmt.Errorf("bind join %d to recorder session %s: %w", id, sessionID, err)
+	}
+	return nil
+}
+
+// SetJoinedAgentTitle writes the Envoy session title a lookup read. It writes
+// it whatever the join's state: a page lists an ended join's title too.
+func (s *SQLiteStore) SetJoinedAgentTitle(id int64, title string) error {
+	if _, err := s.db.Exec(`UPDATE joined_agents SET title = ? WHERE id = ?`, title, id); err != nil {
+		return fmt.Errorf("set the title of join %d: %w", id, err)
+	}
+	return nil
+}
+
+// NoteJoinedAgentPointer records the to_ms of the pointer just stored, which
+// is where the join's next range starts. It changes nothing once the join has
+// ended.
+func (s *SQLiteStore) NoteJoinedAgentPointer(id int64, toMs int64) error {
+	if _, err := s.db.Exec(`UPDATE joined_agents SET since_ms = ? WHERE id = ? AND left_at IS NULL`, toMs, id); err != nil {
+		return fmt.Errorf("note the pointer of join %d: %w", id, err)
+	}
+	return nil
+}
+
+// EndJoinedAgent ends an open join at at, with reason, and owes it the last
+// pointer owed, unless nil. It changes nothing once the join has ended, so
+// two ends of one join leave one leave time and one owed pointer.
+func (s *SQLiteStore) EndJoinedAgent(id int64, at time.Time, reason string, owed *OwedPointer) error {
+	if !slices.Contains(leaveReasons, reason) {
+		return fmt.Errorf("end join %d: %q is no reason a join ends", id, reason)
+	}
+	var sinceMs, toMs int64
+	var lines int
+	if owed != nil {
+		sinceMs, toMs, lines = owed.SinceMs, owed.ToMs, owed.Lines
+	}
+	_, err := s.db.Exec(`UPDATE joined_agents
+		SET left_at = ?, leave_reason = ?, owed = ?, owed_since_ms = ?, owed_to_ms = ?, owed_lines = ?
+		WHERE id = ? AND left_at IS NULL`,
+		at.UTC().Format(time.RFC3339Nano), reason, owed != nil, sinceMs, toMs, lines, id)
+	if err != nil {
+		return fmt.Errorf("end join %d: %w", id, err)
+	}
+	return nil
+}
+
+// LeaveJoinedAgent ends agent's open join at at with LeaveMessage, and
+// reports whether it ended one. It owes no last pointer: the agent asked to
+// leave, so it needs no word of the lines it did not wait for.
+func (s *SQLiteStore) LeaveJoinedAgent(agent string, at time.Time) (bool, error) {
+	result, err := s.db.Exec(`UPDATE joined_agents SET left_at = ?, leave_reason = ? WHERE agent = ? AND left_at IS NULL`,
+		at.UTC().Format(time.RFC3339Nano), LeaveMessage, agent)
+	if err != nil {
+		return false, fmt.Errorf("end the join of agent %s: %w", agent, err)
+	}
+	ended, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("end the join of agent %s: %w", agent, err)
+	}
+	return ended > 0, nil
+}
+
+// ForgetOwedPointer drops the owed last pointer: Envoy stored it, or the
+// agent is gone.
+func (s *SQLiteStore) ForgetOwedPointer(id int64) error {
+	if _, err := s.db.Exec(`UPDATE joined_agents SET owed = 0, owed_since_ms = 0, owed_to_ms = 0, owed_lines = 0 WHERE id = ?`, id); err != nil {
+		return fmt.Errorf("forget the last pointer join %d is owed: %w", id, err)
+	}
+	return nil
+}
+
+func scanJoinedAgent(row interface{ Scan(...any) error }) (JoinedAgent, error) {
+	var agent JoinedAgent
+	var joinedAt string
+	var leftAt sql.NullString
+	var owed bool
+	var pointer OwedPointer
+	if err := row.Scan(&agent.ID, &agent.Agent, &agent.Title, &agent.SessionID, &joinedAt, &leftAt, &agent.LeaveReason,
+		&agent.SinceMs, &owed, &pointer.SinceMs, &pointer.ToMs, &pointer.Lines); err != nil {
+		return JoinedAgent{}, fmt.Errorf("read a joined agent: %w", err)
+	}
+	var err error
+	if agent.JoinedAt, err = time.Parse(time.RFC3339Nano, joinedAt); err != nil {
+		return JoinedAgent{}, fmt.Errorf("read join %d's join time: %w", agent.ID, err)
+	}
+	if leftAt.Valid {
+		if agent.LeftAt, err = time.Parse(time.RFC3339Nano, leftAt.String); err != nil {
+			return JoinedAgent{}, fmt.Errorf("read join %d's leave time: %w", agent.ID, err)
+		}
+	}
+	if owed {
+		agent.Owed = &pointer
+	}
+	return agent, nil
+}
