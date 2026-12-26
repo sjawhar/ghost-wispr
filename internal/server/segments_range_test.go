@@ -132,20 +132,23 @@ func TestARangeBoundThatIsNoTimestampIsRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, query := range []string{
-		"?since=yesterday&until=1",
-		"?since=1&until=soon",
-		"?since=1.5",
-		"?since=%ZZ", // the query string cannot decode this bound
-		"?until=%2",  // nor this one
+	for _, tc := range []struct{ query, says string }{
+		{"?since=yesterday&until=1", "since"},
+		{"?since=1&until=soon", "until"},
+		{"?since=1.5", "since"},
+		{"?since=%ZZ", "the query could not be read"}, // the query string cannot decode this bound
+		{"?until=%2", "the query could not be read"},  // nor this one
 	} {
 		resp := httptest.NewRecorder()
-		handler.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/api/sessions/s/segments"+query, nil))
+		handler.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/api/sessions/s/segments"+tc.query, nil))
 		if resp.Code != http.StatusBadRequest {
-			t.Errorf("%s = %d %s, want 400", query, resp.Code, resp.Body.String())
+			t.Errorf("%s = %d %s, want 400", tc.query, resp.Code, resp.Body.String())
+		}
+		if !strings.Contains(resp.Body.String(), tc.says) {
+			t.Errorf("%s = %s, want a refusal naming %q", tc.query, resp.Body.String(), tc.says)
 		}
 		if strings.Contains(resp.Body.String(), "spoken words") {
-			t.Errorf("%s answered words: %s", query, resp.Body.String())
+			t.Errorf("%s answered words: %s", tc.query, resp.Body.String())
 		}
 	}
 
