@@ -2,6 +2,7 @@ package voice
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -86,6 +87,94 @@ func TestAJoinWhileNothingRecordsAndAsAReplyIsAJoin(t *testing.T) {
 	}
 }
 
+// TestTheLeaveReasonsAreTheWordsTheSpecFixes fails if a leave reason's words
+// change. The spec fixes them, a meeting's page shows them, the API's
+// leave_reason carries them and the acceptance step on the Pi compares
+// them, so every other test here reading the constants back would pass a
+// rename that breaks all four.
+func TestTheLeaveReasonsAreTheWordsTheSpecFixes(t *testing.T) {
+	runParallel(t)
+	for want, got := range map[string]string{
+		"leave message": storage.LeaveMessage,
+		"meeting ended": storage.LeaveMeetingEnded,
+		"session gone":  storage.LeaveSessionGone,
+	} {
+		if got != want {
+			t.Errorf("a leave reason reads %q, want %q", got, want)
+		}
+	}
+}
+
+// TestOnlyTheWholeWordsJoinAndLeaveAreRead fails if the words an agent sends
+// change, or if a message that merely reads like one stops being a held
+// result for the room. The skill tells agents these two words and the
+// acceptance step sends them, so nothing else may stand in for them.
+func TestOnlyTheWholeWordsJoinAndLeaveAreRead(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	rig.record("sess-1")
+	rig.envoy.lives("agent-1", "the bridge agent")
+	loop, rec, _ := joinLoop(t, rig)
+	loop.startSession("sess-1")
+	deliver := func(text, eventID string) {
+		t.Helper()
+		m := joinMessage()
+		m.Text, m.EventID = text, eventID
+		if err := loop.l.Deliver(context.Background(), m); err != nil {
+			t.Fatalf("deliver %q: %v", text, err)
+		}
+	}
+
+	deliver("JOIN", "join-1")
+	if open := rig.openJoin("agent-1"); open.SessionID != "sess-1" {
+		t.Fatalf("JOIN listens to %q, want sess-1", open.SessionID)
+	}
+	deliver("LEAVE", "leave-1")
+	if listed := rig.listed("sess-1"); len(listed) != 1 || listed[0].LeaveReason != storage.LeaveMessage {
+		t.Fatalf("after LEAVE the meeting lists %+v, want one agent left for %q", listed, storage.LeaveMessage)
+	}
+	if rows := rec.all(); len(rows) != 0 {
+		t.Fatalf("the two words left %d rows in the meeting record, want none", len(rows))
+	}
+
+	deliver("join", "held-1")
+	if rows := rec.all(); len(rows) != 1 {
+		t.Errorf("a one-word answer left %d rows in the meeting record, want the held result", len(rows))
+	}
+	if listed := rig.listed("sess-1"); len(listed) != 1 || listed[0].LeaveReason != storage.LeaveMessage {
+		t.Errorf("a one-word answer changed the roster: %+v", listed)
+	}
+}
+
+// TestAnEndWhileTheEnvoySessionIsClosedSendsNothingYet fails if a meeting's
+// end tries its last pointer while the unit's Envoy session is closed. The
+// end's writes go whatever Envoy does; the send waits for the round after
+// the session opens.
+func TestAnEndWhileTheEnvoySessionIsClosedSendsNothingYet(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	rig.record("sess-1")
+	rig.join("agent-1")
+	rig.say("sess-1", "the bridge holds")
+	rig.closeEnvoy()
+
+	rig.end("sess-1")
+
+	if tries := rig.envoy.tries("agent-1"); tries != 0 {
+		t.Fatalf("the end tried %d sends while the voice's Envoy session was closed, want none", tries)
+	}
+	if listed := rig.listed("sess-1"); len(listed) != 1 || listed[0].LeaveReason != storage.LeaveMeetingEnded {
+		t.Fatalf("the end left %+v, want the join ended for %q whatever Envoy does", listed, storage.LeaveMeetingEnded)
+	}
+
+	rig.openEnvoy()
+	rig.round()
+
+	if stored := rig.envoy.to("agent-1"); len(stored) != 1 || stored[0].field("ended") != "true" {
+		t.Errorf("once the session opened Envoy stored %d pointers, want the last pointer:\n%s", len(stored), pointersOf(stored))
+	}
+}
+
 func TestAJoinedAgentGetsOnePointerAnInterval(t *testing.T) {
 	runParallel(t)
 	rig := newJoinRig(t, "")
@@ -157,15 +246,66 @@ func TestAPointerLeavesTheMillisecondThatRunsNow(t *testing.T) {
 	}
 }
 
+// TestAPointerNamesTheRangeInTheAddress fails if the address a pointer names
+// is not the range's three parameters in their own order. The acceptance
+// step on the Pi compares the whole address
+// (deploy/pi/accept-voice.sh, the agent-join step), and an agent reads it as
+// it stands, so the order is a contract and not a detail: url.Values.Encode
+// would sort it to reader, since, until.
+func TestAPointerNamesTheRangeInTheAddress(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	rig.record("sess-1")
+	rig.join("agent-1")
+	to := rig.say("sess-1", "the bridge holds")
+
+	rig.round()
+
+	one := rig.onePointer("agent-1")
+	want := fmt.Sprintf("https://unit.example.test/api/sessions/sess-1/segments?since=0&until=%d&reader=agent-1", to)
+	if got := one.field("read"); got != want {
+		t.Errorf("the pointer reads\n  %s\nwant\n  %s", got, want)
+	}
+}
+
+// TestARoundsIntervalRunsFromItsStart fails on a loop that measures the
+// interval from a round's END: a round that takes half an interval would
+// then put the next one half an interval late, and a line stored during
+// that round would wait longer than R3's window on a unit whose rounds are
+// slow. The rule the plan sets is a round in each interval, measured from
+// the round's own start (INFRA-9984's plan, "Decisions that refine the
+// approved design").
+func TestARoundsIntervalRunsFromItsStart(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	rig.record("sess-1")
+	rig.join("agent-1")
+	rig.say("sess-1", "the bridge holds")
+	started, release := rig.envoy.holdNextSend()
+	begun := rig.clock.Now()
+	rig.run()
+
+	// The first round takes half an interval.
+	<-started
+	rig.clock.Advance(30 * time.Second)
+	close(release)
+	eventually(t, "the first pointer", func() bool { return len(rig.envoy.to("agent-1")) == 1 })
+	rig.say("sess-1", "the hinge is cut")
+
+	// One interval after the round began, the next round is due.
+	rig.clock.Advance(begun.Add(time.Minute).Sub(rig.clock.Now()))
+	if !pollFor(2*time.Second, func() bool { return len(rig.envoy.to("agent-1")) > 1 }) {
+		t.Fatalf("one interval after the round began, the line stored during it is still unnamed:\n%s", pointersOf(rig.envoy.to("agent-1")))
+	}
+}
+
 func TestALineJustAfterAPointerIsNamedWithinTheInterval(t *testing.T) {
 	runParallel(t)
 	rig := newJoinRig(t, "")
 	rig.record("sess-1")
 	rig.join("agent-1")
 	rig.say("sess-1", "the bridge holds")
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go rig.roster.Run(ctx)
+	rig.run()
 	eventually(t, "the first pointer", func() bool { return len(rig.envoy.to("agent-1")) == 1 })
 	first := rig.envoy.to("agent-1")[0]
 	rig.clock.Advance(time.Second)
@@ -357,10 +497,18 @@ func TestAFailedLastPointerIsSentAgain(t *testing.T) {
 		}
 	}
 
-	rig.clock.Advance(time.Minute)
-	rig.round()
+	// Envoy stores one message for each key, so a last pointer re-sent for
+	// ever still reads as two stored: what must stop is the sending.
+	settled := rig.envoy.tries("agent-1")
+	for range 2 {
+		rig.clock.Advance(time.Minute)
+		rig.round()
+	}
+	if tries := rig.envoy.tries("agent-1"); tries != settled {
+		t.Errorf("two rounds after Envoy stored the last pointer sent it %d times more, want none", tries-settled)
+	}
 	if stored := rig.envoy.to("agent-1"); len(stored) != 2 {
-		t.Errorf("a round after Envoy stored the last pointer sent it again: %d stored", len(stored))
+		t.Errorf("Envoy stored %d pointers, want the first and the last", len(stored))
 	}
 }
 
@@ -429,9 +577,7 @@ func TestAStartSweepsAfterTheRecoveryAndBeforeTheFirstRound(t *testing.T) {
 	next := rig.restart()
 	next.envoy.lives("agent-1", "the bridge agent")
 	next.recoverStaleSessions()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go next.roster.Run(ctx)
+	next.run()
 
 	// The first round sweeps, so the last pointer comes before the clock
 	// reaches the next round.
