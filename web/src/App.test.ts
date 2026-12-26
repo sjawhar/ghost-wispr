@@ -400,7 +400,7 @@ describe('App', () => {
 
     await fireEvent.click(await screen.findByText('Standup'))
     const agents = await screen.findByRole('region', { name: 'Agents in the meeting' })
-    expect(within(agents).getByRole('alert').textContent).toContain('could not be read')
+    expect(within(agents).getByRole('alert').textContent).toContain('restarting')
   })
 
   // The page that opens on a meeting under way reads its agents too, not only

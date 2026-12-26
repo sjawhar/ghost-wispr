@@ -1033,7 +1033,7 @@ func OpenAPISpec() map[string]any {
 						},
 						"403": map[string]any{"description": "Invalid session id"},
 						"404": map[string]any{"description": "No such session"},
-						"500": map[string]any{"description": "The sessions of the page could not be read"},
+						"500": map[string]any{"description": "The sessions of the page, or their agents, could not be read"},
 					},
 				},
 			},
