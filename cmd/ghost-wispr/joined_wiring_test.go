@@ -12,21 +12,21 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
-// recordingManager is the recorder's manager as the roster's wiring uses it:
+// rosterManager is the recorder's manager as the roster's wiring uses it:
 // it names the meeting that records, answers for the lines it has stamped
 // and not yet stored, and keeps the hook its end path runs.
-type recordingManager struct {
+type rosterManager struct {
 	session string
 	pending atomic.Pointer[time.Time]
 	asked   atomic.Int64
 	sealed  func(sessionID string)
 }
 
-func (m *recordingManager) SettledSession() string { return m.session }
+func (m *rosterManager) SettledSession() string { return m.session }
 
-func (m *recordingManager) EndingSession() bool { return false }
+func (m *rosterManager) EndingSession() bool { return false }
 
-func (m *recordingManager) EarliestPendingAppend() time.Time {
+func (m *rosterManager) EarliestPendingAppend() time.Time {
 	m.asked.Add(1)
 	if at := m.pending.Load(); at != nil {
 		return *at
@@ -34,7 +34,7 @@ func (m *recordingManager) EarliestPendingAppend() time.Time {
 	return time.Time{}
 }
 
-func (m *recordingManager) SetSessionSealedHook(hook func(sessionID string)) { m.sealed = hook }
+func (m *rosterManager) SetSessionSealedHook(hook func(sessionID string)) { m.sealed = hook }
 
 // countingEnvoy is Envoy as the roster's wiring meets it: it reports each
 // agent live and counts what it is sent.
@@ -52,7 +52,7 @@ func (e *countingEnvoy) Send(_ context.Context, _ *envoy.SendRequest) (envoy.Sen
 // joinedWiring is the roster the unit builds, over a real store with one
 // meeting that records and one agent joined to it, and the line the meeting
 // stored at at.
-func joinedWiring(t *testing.T, at time.Time) (*storage.SQLiteStore, *recordingManager, *countingEnvoy, interface {
+func joinedWiring(t *testing.T, at time.Time) (*storage.SQLiteStore, *rosterManager, *countingEnvoy, interface {
 	Round(context.Context)
 }) {
 	t.Helper()
@@ -70,7 +70,7 @@ func joinedWiring(t *testing.T, at time.Time) (*storage.SQLiteStore, *recordingM
 	if _, err := store.AddJoinedAgent("agent-1", "", "sess-1", at.Add(-time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	manager := &recordingManager{session: "sess-1"}
+	manager := &rosterManager{session: "sess-1"}
 	agents := &countingEnvoy{}
 	return store, manager, agents, joinedAgents(manager, store, agents, "https://unit.example.test", time.Minute, func() bool { return true })
 }
