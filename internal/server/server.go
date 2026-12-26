@@ -313,8 +313,10 @@ type ControlHooks struct {
 	// (maxAge 0 checks every one now). Unset, the route answers 501.
 	ProviderStatuses func(ctx context.Context, maxAge time.Duration) []providers.Status
 	// JoinedAgents are the agents that listen or listened to a recorder
-	// session, as its page lists them; nil lists none.
-	JoinedAgents func(sessionID string) []JoinedAgent
+	// session, as its page lists them; nil lists none. An error is a list
+	// the unit could not read, which a page must say rather than show as
+	// empty.
+	JoinedAgents func(sessionID string) ([]JoinedAgent, error)
 }
 
 func Handler(staticFS fs.FS, hub *Hub, store SessionStore, controls *ControlHooks, authToken string, healthChecker HealthChecker, cfgStore ...*config.Store) (http.Handler, error) {

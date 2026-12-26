@@ -5470,8 +5470,10 @@ sessions_listed() {
 
 # new_sessions: set new_ids to the step's test sessions, those the unit lists that it did not list
 # before the step and marks test sessions, and new_ordinary to the others it did not list before
-# the step: ordinary sessions that started during the run, which the step must leave. It returns 1
-# when a listing cannot be read.
+# the step: ordinary sessions that started during the run, which each step judges for itself.
+# measure-echo leaves them, since its own recordings are test sessions and an ordinary one is
+# somebody else's; agent-join's cleanup deletes them, since its own presses of the power button
+# opened them. It returns 1 when a listing cannot be read.
 new_ids=()
 new_ordinary=()
 new_sessions() {
@@ -6159,6 +6161,19 @@ lines_since() {
     || unknown "$step: $3: GET /api/sessions/$1/segments?since=$2 gave no list of lines"
 }
 
+# refined_already SESSION WHAT: whether the unit has already replaced the lines and the times of
+# recorder session SESSION (refinement_status completed in GET /api/sessions/SESSION). The
+# replacement stores each line again at the meeting's start plus the word's offset
+# (internal/storage/refined_segments.go), earlier than the live stamp a pointer's range was taken
+# from, so once it has run no read of the unit's lines can say what a range held when the pointer
+# went. A step that compared them anyway would fail a unit that did nothing wrong.
+refined_already() {
+  local detail
+  detail=$(api_get "/api/sessions/$1") \
+    || unknown "$step: $2: cannot read recorder session $1, so whether its lines have been replaced is not known (refinement_status in GET /api/sessions/$1)"
+  [[ $(jq -r '.session.refinement_status // empty' <<<"$detail" 2>/dev/null) == completed ]]
+}
+
 # window_grew SESSION BEFORE WHAT: set line_count to the lines SESSION holds now, and report UNKNOWN
 # when it holds no more than BEFORE: a window in which the unit stored no line judges no pointer, so
 # a silent window is never a pass.
@@ -6330,6 +6345,11 @@ read_pointer() {
   if pointer_holds_line "$session" "$pointer_text"; then
     fail "$step: $what: the pointer holds a line of the meeting word for word; a pointer names lines and holds none"
   fi
+  # A last pointer's range is read after its meeting ended, so the replacement of its lines and
+  # their times can have run first; what the range held then is no longer there to count.
+  if [[ $ended == true ]] && refined_already "$session" "$what"; then
+    unknown "$step: $what: the lines and the times of recorder session $session have already been replaced (refinement_status completed), and the pointer's range was taken from the times before them: the step cannot count what that range held when the pointer went"
+  fi
   got=$(api_get "$path") \
     || fail "$step: $what: the agent cannot read the range the pointer names (GET $path)"
   got=$(jq 'if type == "array" then length else "none" end' <<<"$got" 2>/dev/null)
@@ -6367,19 +6387,27 @@ joined_of() {
 }
 
 # wait_listed NAME SESSION: wait for the page of recorder session SESSION to list test Envoy session
-# NAME, with its Envoy session title and its join time, and no leave time yet.
+# NAME, with its Envoy session title and its join time, and no leave time yet. The title is waited
+# for as the row is: a unit whose read of the hub's registry did not answer within its 5 s at the
+# JOIN stores an empty title and fills it in a later round, so a title that is not there yet is a
+# unit still working, and only one that is missing a whole pointer window later is a fault.
 wait_listed() {
-  local deadline=$(($(now_ms) + event_timeout * 1000)) listed_title
-  until joined_of "$1" "$2"; do
-    (($(now_ms) < deadline)) \
-      || fail "$step: the page of recorder session $2 does not list $1 (${agent_session[$1]}) within $event_timeout s of its JOIN; it lists $(jq -c 'map(.agent)' <<<"$joined_json" 2>/dev/null)"
+  local row_by=$(($(now_ms) + event_timeout * 1000)) title_by listed_title=''
+  title_by=$(($(now_ms) + pointer_window_s * 1000))
+  while :; do
+    if joined_of "$1" "$2"; then
+      listed_title=$(jq -r '.title // ""' <<<"$joined_row")
+      [[ $listed_title == "$probe_title" ]] && break
+      (($(now_ms) < title_by)) \
+        || fail "$step: the page of recorder session $2 lists $1 (${agent_session[$1]}) as \"$listed_title\" $pointer_window_s s after its JOIN, and the title of its Envoy session is \"$probe_title\": the page must name each agent by its title"
+    else
+      (($(now_ms) < row_by)) \
+        || fail "$step: the page of recorder session $2 does not list $1 (${agent_session[$1]}) within $event_timeout s of its JOIN; it lists $(jq -c 'map(.agent)' <<<"$joined_json" 2>/dev/null)"
+    fi
     sleep 0.5
   done
   jq -e '((.joined_at // "") | strings | length > 0) and ((.left_at // "") == "")' >/dev/null <<<"$joined_row" \
     || fail "$step: the page lists $1 with no join time, or with a leave time it has not had: $joined_row"
-  listed_title=$(jq -r '.title // ""' <<<"$joined_row")
-  [[ $listed_title == "$probe_title" ]] \
-    || fail "$step: the page lists $1 (${agent_session[$1]}) as \"$listed_title\", and the title of its Envoy session is \"$probe_title\": the page must name each agent by its title"
   pass "$step: the page of recorder session $2 lists $1 (${agent_session[$1]}) as \"$listed_title\", joined at $(jq -r '.joined_at' <<<"$joined_row")"
 }
 
@@ -6749,6 +6777,11 @@ step_agent_join() {
     || fail "$step: B got no last pointer within $pointer_window_s s of the pause that ended recorder session $session"
   read_pointer B "B's last pointer" "$session" true
   last_to_ms=$pointer_to_ms
+  # Each of the two reads below asks where the meeting's lines stand against a time the pointer
+  # named, so the replacement of those times must not have run first.
+  if refined_already "$session" "B's last pointer"; then
+    unknown "$step: B's last pointer ends at $last_to_ms, and the lines and the times of recorder session $session have already been replaced (refinement_status completed): the times it named are gone, so the step cannot say whether it ended at the meeting's newest line"
+  fi
   lines_since "$session" "$last_to_ms" "B's last pointer"
   ((line_count == 0)) \
     || fail "$step: B's last pointer ends at $last_to_ms, and recorder session $session stored $line_count lines after it (GET /api/sessions/$session/segments?since=$last_to_ms): a last pointer names each line of its meeting, and no round follows to name one it left out"
