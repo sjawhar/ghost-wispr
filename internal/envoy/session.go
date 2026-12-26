@@ -650,49 +650,70 @@ func (s *Session) flushResume() {
 // payload and summary are an envelope's. Dispatch carries a person's words
 // inside an event frame, {"event":{"payload":{"body":...}},"delivery":{...}},
 // and a host that says what it is given out loud, as Ghost Wispr's voice does,
-// would otherwise say that JSON in the room. So a frame gives its body, and a
-// frame of an event that carries none, such as an answered ask, gives the
-// summary the hub rendered beside it; only where neither exists does the
-// payload stand, since no message is lost that way. A body Dispatch cut at its
-// limit says so in the words it gives, because the frame that carried the flag
-// is gone. The listener's own client reads the body the same way, but takes
-// only a frame that names a delivery and falls back to no summary
-// (@sjawhar/pi-envoy, readDispatchPayload); both differences are on purpose,
-// since a frame of Dispatch's that names no delivery still carries a person's
-// words, and a host that speaks what it is given has nothing better to say for
-// an event that carries none. The hub builds the envelope's source from the
-// sender's own request (the listener's api.go, Source: body.Source), so a
-// sender can claim Dispatch's; a forged source gains nothing, since the sender
-// already chooses the text.
+// would otherwise say that JSON in the room.
+//
+// So a payload that names an event is a frame, whatever the types inside it,
+// and a frame is never spoken raw: it gives its body where every step down to
+// it is the type the hub sends, and the summary the hub rendered beside it in
+// every other case, an event that carries no body among them. A host must not
+// fall back to the frame because the hub wrote a field it did not expect, so
+// the raw payload stands only for a payload that is no frame at all. The last
+// resort, a frame with no readable body and no summary, the hub does not send:
+// its envelope schema refuses an empty payload_summary.
+//
+// A body Dispatch cut at its limit says so in the words it gives, because the
+// frame that carried the flag is gone. The listener's own client reads the
+// body the same way, but takes only a frame that names a delivery and falls
+// back to no summary (@sjawhar/pi-envoy, readDispatchPayload); both
+// differences are on purpose, since a frame of Dispatch's that names no
+// delivery still carries a person's words, and a host that speaks what it is
+// given has nothing better to say for an event that carries none. The hub
+// builds the envelope's source from the sender's own request (the listener's
+// api.go, Source: body.Source), so a sender can claim Dispatch's; a forged
+// source gains nothing, since the sender already chooses the text.
 func dispatchText(source, payload, summary string) (string, bool) {
 	if source != "dispatch" {
 		return "", false
 	}
-	var frame struct {
-		Event *struct {
-			Payload struct {
-				Body string `json:"body"`
-				// Cut is read as it came, not as a bool: a value of another
-				// type would otherwise fail the whole frame and put the JSON
-				// in the room, which is the fault this reading exists to stop.
-				Cut json.RawMessage `json:"body_truncated"`
-			} `json:"payload"`
-		} `json:"event"`
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(payload), &fields); err != nil {
+		return "", false
 	}
-	// A payload that names no event is no frame, whatever else it parses as,
-	// and keeps its own words.
-	if err := json.Unmarshal([]byte(payload), &frame); err != nil || frame.Event == nil {
+	event, isFrame := fields["event"]
+	if !isFrame {
 		return "", false
 	}
 	// A body of white space alone is nothing to say, and takes the summary as
-	// an absent one does.
-	if body := frame.Event.Payload.Body; strings.TrimSpace(body) != "" {
-		if string(bytes.TrimSpace(frame.Event.Payload.Cut)) == "true" {
+	// an unreadable one does.
+	if body, cut := frameBody(event); strings.TrimSpace(body) != "" {
+		if cut {
 			return body + " (the message was cut here)", true
 		}
 		return body, true
 	}
 	return summary, summary != ""
+}
+
+// frameBody is the words a Dispatch event carries, and whether Dispatch cut
+// them. Every step is read as it came, so a field of another type gives no
+// words rather than failing the frame: the caller then has the summary to say.
+// The cut flag marks the words only where it is the JSON true, since the hub
+// alone decides what it writes there.
+func frameBody(event json.RawMessage) (string, bool) {
+	var carried struct {
+		Payload *struct {
+			Body json.RawMessage `json:"body"`
+			Cut  json.RawMessage `json:"body_truncated"`
+		} `json:"payload"`
+	}
+	if err := json.Unmarshal(event, &carried); err != nil || carried.Payload == nil {
+		return "", false
+	}
+	var body string
+	if err := json.Unmarshal(carried.Payload.Body, &body); err != nil {
+		return "", false
+	}
+	return body, string(bytes.TrimSpace(carried.Payload.Cut)) == "true"
 }
 
 // handle answers one relay message: a probe done at once, a frame that does

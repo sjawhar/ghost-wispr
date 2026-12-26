@@ -405,13 +405,21 @@ func TestADispatchFrameIsDeliveredAsThePersonsWords(t *testing.T) {
 	comment := `{"event":{"type":"comment.created","issue_key":"INFRA-1","payload":{"id":"c-1","body":"Please read this one out."}},"delivery":{"attempt":2,"mode":"steer","comment_id":"c-1","target":"t"}}`
 	noBody := `{"event":{"type":"ask.answered","payload":{"id":"a-1"}},"delivery":{"attempt":1}}`
 	// A body of white space alone, and one Dispatch cut at its limit, which it
-	// says beside the body. A frame whose flag is any other value still gives
-	// its body: a host that speaks must not fall back to the raw frame because
-	// the hub wrote a field it did not expect.
+	// says beside the body. The property these rows hold is that a Dispatch
+	// frame is never spoken raw: a frame whose fields are not the types the hub
+	// sends gives the summary the hub rendered, never the JSON. Each such row
+	// wants the summary, which holds no brace, so a frame that leaked would
+	// fail on the text itself.
 	blank := `{"event":{"type":"message.created","payload":{"id":"msg-2","body":"  \n "}},"delivery":{"attempt":1}}`
 	cut := func(flag string) string {
 		return `{"event":{"type":"message.created","payload":{"id":"msg-3","body":"The first half","body_truncated":` + flag + `}},"delivery":{"attempt":1}}`
 	}
+	// A frame whose event, payload or body is the given JSON, in place of the
+	// object or string the hub sends.
+	event := func(value string) string { return `{"event":` + value + `,"delivery":{"attempt":1}}` }
+	payloadOf := func(value string) string { return event(`{"type":"message.created","payload":` + value + `}`) }
+	bodyOf := func(value string) string { return payloadOf(`{"id":"msg-4","body":` + value + `}`) }
+	const rendered = "A person wrote to the room."
 	for seq, row := range []struct {
 		name, source, payload, summary, want string
 	}{
@@ -426,6 +434,19 @@ func TestADispatchFrameIsDeliveredAsThePersonsWords(t *testing.T) {
 		{"a cut flag that is a number", "dispatch", cut("1"), "summary", "The first half"},
 		{"a cut flag that is null", "dispatch", cut("null"), "summary", "The first half"},
 		{"a cut flag that is another word", "dispatch", cut(`"yes"`), "summary", "The first half"},
+		{"an event that is a string", "dispatch", event(`"words"`), rendered, rendered},
+		{"an event that is an array", "dispatch", event(`[1,2]`), rendered, rendered},
+		{"an event that is a number", "dispatch", event("7"), rendered, rendered},
+		{"an event that is null", "dispatch", event("null"), rendered, rendered},
+		{"a payload that is a string", "dispatch", payloadOf(`"words"`), rendered, rendered},
+		{"a payload that is an array", "dispatch", payloadOf(`[1,2]`), rendered, rendered},
+		{"a payload that is a number", "dispatch", payloadOf("7"), rendered, rendered},
+		{"a payload that is null", "dispatch", payloadOf("null"), rendered, rendered},
+		{"a body that is a number", "dispatch", bodyOf("7"), rendered, rendered},
+		{"a body that is an object", "dispatch", bodyOf(`{"text":"words"}`), rendered, rendered},
+		{"a body that is an array", "dispatch", bodyOf(`["words"]`), rendered, rendered},
+		{"a body that is null", "dispatch", bodyOf("null"), rendered, rendered},
+		{"a body that is a boolean", "dispatch", bodyOf("true"), rendered, rendered},
 		{"a payload that names no event", "dispatch", `{"foo":"bar"}`, "summary", `{"foo":"bar"}`},
 		{"a payload that is no frame", "dispatch", "not json at all", "summary", "not json at all"},
 		{"another source's payload", "agent", message, "summary", message},
