@@ -6781,14 +6781,11 @@ step_agent_join() {
     || fail "$step: B got a pointer after its last one, in the meeting it never joined: it names recorder session $(pointer_field session "$pointer_text") to $(pointer_field to_ms "$pointer_text")"
   window_grew "$second" "$before" 'the window in the next meeting'
   pass "$step: in the $pointer_window_s s of the next meeting the unit stored $((line_count - before)) lines and B, which left with the meeting before, got no pointer"
-  # The cursor B keeps is before every line of the meeting it never joined, so a read of its range
-  # takes no word of this one.
-  lines_since "$second" 0 'the next meeting'
-  before=$line_count
-  lines_since "$second" "$last_to_ms" 'the next meeting'
-  ((line_count == before)) \
-    || fail "$step: B's last pointer ends at $last_to_ms, and $((before - line_count)) of the $before lines of recorder session $second, the meeting it never joined, were stored at or before it"
-  pass "$step: B's last pointer ends before each of the $before lines of recorder session $second, the meeting it never joined"
+  # No comparison of this meeting's stored times with the last pointer's to_ms: a flush of the
+  # meeting before can be stored after this meeting's first lines (endSession takes its end before
+  # the save and the running flushes), so such a check fails a correct unit. What keeps this
+  # meeting's words from B is the recorder session in the address it was given, which read_pointer
+  # already held to the meeting B joined.
 
   # B joins again, and the next line of this meeting gives it a pointer.
   before=$line_count
