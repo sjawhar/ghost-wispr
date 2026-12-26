@@ -118,11 +118,11 @@ func heldKinds(t *testing.T, store *storage.SQLiteStore, sessionID string) []str
 	return kinds
 }
 
-// TestANoticeNoSendCanPlaceIsDropped fails if a notice Envoy can never take
-// stays queued: every later meeting end and every Envoy open would send it
-// again, for the life of the database. Envoy reports a session gone an hour
-// after it last registered, so a start that recovers a meeting a crash left
-// open queues notices for agents that are already gone.
+// TestANoticeNoSendCanPlaceIsDropped fails if the unit sends a notice for
+// ever, or drops one an agent that comes back could still take. Envoy
+// reports a session gone an hour after it last registered, and a session
+// resumed under that id registers again, so only its age retires a notice
+// whose agent is away.
 func TestANoticeNoSendCanPlaceIsDropped(t *testing.T) {
 	runParallel(t)
 	for name, fail := range map[string]error{
@@ -136,15 +136,31 @@ func TestANoticeNoSendCanPlaceIsDropped(t *testing.T) {
 			holdAgentMessage(t, store, "sess-1", "agent-1", "evt-1")
 			endMeeting(t, store, "sess-1")
 			envoyFake := &noticeEnvoy{fail: fail}
-			openNotices(t, store, envoyFake)
+			notices := openNotices(t, store, envoyFake)
 			if len(envoyFake.sends) != 1 {
 				t.Fatalf("control: the round sent %v, want the one notice", envoyFake.sends)
 			}
-			gone := len(owedNotices(t, store)) == 0
-			if want := name == "the agent's session is gone"; gone != want {
-				t.Fatalf("after %s the notice is dropped = %v, want %v", name, gone, want)
+			if owed := owedNotices(t, store); len(owed) != 1 {
+				t.Fatalf("after %s the store owes %v, want the notice kept for the agent's return", name, owed)
+			}
+			// Past the time the unit keeps it, the notice goes: Envoy would
+			// hold it for the agent no longer either.
+			queuedLongAgo(t, store, "evt-1")
+			notices.Send(context.Background())
+			if owed := owedNotices(t, store); len(owed) != 0 {
+				t.Fatalf("the store still owes %v, want the notice retired by its age", owed)
 			}
 		})
+	}
+}
+
+// queuedLongAgo moves the notice of message eventID back beyond the time the
+// unit keeps one.
+func queuedLongAgo(t *testing.T, store *storage.SQLiteStore, eventID string) {
+	t.Helper()
+	long := time.Now().UTC().Add(-2 * unheardNoticeKept).Format("2006-01-02T15:04:05.000000000Z07:00")
+	if _, err := store.DB().Exec(`UPDATE unheard_notices SET queued_at = ? WHERE event_id = ?`, long, eventID); err != nil {
+		t.Fatal(err)
 	}
 }
 

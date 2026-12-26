@@ -5,8 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net/http"
 	"sync"
+	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
@@ -79,7 +79,9 @@ func (n *UnheardNotices) EnvoyClosed() {
 // closed it sends nothing, and the queue keeps every notice for the round
 // after it opens. A send that fails keeps its notice for the next round,
 // which sends it under the same key, so Envoy stores it once however often
-// it is sent; a notice no send can ever place is dropped (noSuchAgent).
+// it is sent, and an agent that comes back is still told. A notice no send
+// can ever place (noSuchAgent) is dropped, and so is one older than
+// unheardNoticeKept, which bounds what the queue can grow to.
 func (n *UnheardNotices) Send(ctx context.Context) {
 	if n == nil {
 		return
@@ -99,13 +101,17 @@ func (n *UnheardNotices) Send(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		switch err := n.sendOne(ctx, notice); {
-		case err == nil:
-		case noSuchAgent(err):
-			n.logf("voice: Envoy has no session %q, so the notice of its message %q is dropped: %v", notice.Target, notice.EventID, err)
-		default:
-			n.logf("voice: tell %q that nobody heard its message %q: %v", notice.Target, notice.EventID, err)
-			continue
+		if kept := time.Since(notice.QueuedAt); kept > unheardNoticeKept {
+			n.logf("voice: %q did not take the notice of its message %q in %s, so it is dropped", notice.Target, notice.EventID, kept.Round(time.Hour))
+		} else {
+			switch err := n.sendOne(ctx, notice); {
+			case err == nil:
+			case noSuchAgent(err):
+				n.logf("voice: Envoy carries no address %q, so the notice of its message %q is dropped: %v", notice.Target, notice.EventID, err)
+			default:
+				n.logf("voice: tell %q that nobody heard its message %q: %v", notice.Target, notice.EventID, err)
+				continue
+			}
 		}
 		if err := n.queue.MarkUnheardNoticeSent(notice.Key); err != nil {
 			n.logf("voice: forget the notice sent to %q for message %q: %v", notice.Target, notice.EventID, err)
@@ -120,17 +126,20 @@ func (n *UnheardNotices) sendOne(ctx context.Context, notice *storage.UnheardNot
 	return n.send(ctx, notice.Target, notice.EventID, notice.Text, notice.Key)
 }
 
-// noSuchAgent reports whether err says Envoy has no session to take the
-// notice, which no later send can undo: the agent's id is one Envoy carries
-// in no address (ValidSessionID), or Envoy answers the send 404 with the
-// state gone, which it reports an hour after that session last registered.
-// A session that is only unresponsive is none of those: Envoy stores the
-// message for it, and the send succeeds.
+// unheardNoticeKept bounds how long the unit keeps sending a notice its
+// agent does not take: Envoy keeps a stored message for 72 hours, so a
+// notice older than that could not be read even once a send placed it, and
+// the queue would otherwise hold a row for every agent that went away.
+// Envoy's own "gone" is no bound: it reports a session gone an hour after
+// its last registration, and a session resumed under that id registers
+// again (legion-envoy, the session registry's gone horizon), so a notice
+// dropped on a gone answer would be lost to an agent that comes back.
+const unheardNoticeKept = 72 * time.Hour
+
+// noSuchAgent reports whether err says the notice names an address Envoy
+// carries in none of its sends (ValidSessionID), which no later send can
+// undo.
 func noSuchAgent(err error) bool {
-	var refusal *envoy.ListenerError
-	if errors.As(err, &refusal) {
-		return refusal.Status == http.StatusNotFound && refusal.State == string(envoy.StateGone)
-	}
 	return errors.Is(err, errNoSessionID)
 }
 

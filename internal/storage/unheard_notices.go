@@ -3,6 +3,7 @@ package storage
 import (
 	"database/sql"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -25,13 +26,14 @@ func unheardNoticeKey(eventID string) string {
 }
 
 // UnheardNotice is one notice waiting for the unit's Envoy session: the
-// agent's session, the message it replies to, its words, and the key that
-// names its send.
+// agent's session, the message it replies to, its words, the key that names
+// its send, and when the unit took it on.
 type UnheardNotice struct {
-	Key     string
-	Target  string
-	EventID string
-	Text    string
+	Key      string
+	Target   string
+	EventID  string
+	Text     string
+	QueuedAt time.Time
 }
 
 // queueUnheardNotices queues a notice for each held message of session
@@ -67,10 +69,11 @@ func queueUnheardNotices(tx *sql.Tx, sessionID string) error {
 	if err := rows.Close(); err != nil {
 		return fmt.Errorf("%s: %w", what, err)
 	}
+	queuedAt := recordTime(time.Now().UTC())
 	for i := range notices {
 		notice := &notices[i]
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO unheard_notices(idempotency_key, target, event_id, text) VALUES(?, ?, ?, ?)`,
-			unheardNoticeKey(notice.EventID), notice.Target, notice.EventID, unheardNoticeText); err != nil {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO unheard_notices(idempotency_key, target, event_id, text, queued_at) VALUES(?, ?, ?, ?, ?)`,
+			unheardNoticeKey(notice.EventID), notice.Target, notice.EventID, unheardNoticeText, queuedAt); err != nil {
 			return fmt.Errorf("%s: %w", what, err)
 		}
 	}
@@ -80,7 +83,7 @@ func queueUnheardNotices(tx *sql.Tx, sessionID string) error {
 // PendingUnheardNotices are the queued notices no send has placed with
 // Envoy yet, oldest first.
 func (s *SQLiteStore) PendingUnheardNotices() ([]UnheardNotice, error) {
-	rows, err := s.db.Query(`SELECT idempotency_key, target, event_id, text FROM unheard_notices ORDER BY rowid ASC`)
+	rows, err := s.db.Query(`SELECT idempotency_key, target, event_id, text, queued_at FROM unheard_notices ORDER BY rowid ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("query the queued unheard notices: %w", err)
 	}
@@ -88,8 +91,12 @@ func (s *SQLiteStore) PendingUnheardNotices() ([]UnheardNotice, error) {
 	var notices []UnheardNotice
 	for rows.Next() {
 		var notice UnheardNotice
-		if err := rows.Scan(&notice.Key, &notice.Target, &notice.EventID, &notice.Text); err != nil {
+		var queuedAt string
+		if err := rows.Scan(&notice.Key, &notice.Target, &notice.EventID, &notice.Text, &queuedAt); err != nil {
 			return nil, fmt.Errorf("scan a queued unheard notice: %w", err)
+		}
+		if notice.QueuedAt, err = time.Parse(voiceRecordTime, queuedAt); err != nil {
+			return nil, fmt.Errorf("read when the notice %s was queued: %w", notice.Key, err)
 		}
 		notices = append(notices, notice)
 	}

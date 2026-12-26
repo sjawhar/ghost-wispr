@@ -1144,12 +1144,15 @@ func (s *SQLiteStore) init(dbPath string) error {
 	// messages the room never heard (unheard_notices.go). A notice outlives
 	// its meeting, so it names no session and has no foreign key: the agent
 	// is owed it after the meeting is deleted, and it holds no word of it.
+	// queued_at bounds how long the unit keeps trying to send one an agent
+	// that has gone away cannot take.
 	if _, err := s.db.Exec(`
 		CREATE TABLE IF NOT EXISTS unheard_notices (
 			idempotency_key TEXT PRIMARY KEY,
 			target TEXT NOT NULL,
 			event_id TEXT NOT NULL,
-			text TEXT NOT NULL
+			text TEXT NOT NULL,
+			queued_at TEXT NOT NULL
 		);
 	`); err != nil {
 		return fmt.Errorf("create unheard notices table: %w", err)
