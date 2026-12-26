@@ -277,6 +277,19 @@ func wireUnheardNotices(envoySession *envoyLifetime, work interface {
 	envoySession.whenClosed(notices.EnvoyClosed)
 }
 
+// startUnheardNotices is the unit's outbox of the notices store owes the
+// agents whose held messages the room never heard: it sends through agents'
+// Envoy session under the queue's own key, and follows each run of that
+// session (wireUnheardNotices). The exchange loop gets the same outbox, so a
+// meeting's end sends what its write queued (startVoice, LoopConfig.Unheard).
+func startUnheardNotices(store voice.NoticeStore, agents *unitAgents, envoySession *envoyLifetime, work interface {
+	Go(func(context.Context))
+}) *voice.Outbox {
+	notices := voice.NewUnheardNotices(store, agents.noticeOnce, nil, nil)
+	wireUnheardNotices(envoySession, work, notices)
+	return notices
+}
+
 // startVoice starts the exchange loop over the speaker output, and sets it on
 // deps.link. voice.enabled and voice.engine are read at each wake, so it
 // starts whatever they say; it returns why it cannot start.

@@ -143,6 +143,42 @@ func TestAnOldRunsCloseLeavesTheNewSessionSending(t *testing.T) {
 	}
 }
 
+// TestTheUnitsNoticesFollowItsEnvoySession fails if the wiring the unit
+// itself uses — the outbox over the store and the agent sender, bound to the
+// Envoy session's runs — does not send a queued notice when that session
+// opens, or keeps sending once it closes. It drives `startUnheardNotices`,
+// the one call `main` makes.
+func TestTheUnitsNoticesFollowItsEnvoySession(t *testing.T) {
+	runParallel(t)
+	store := voiceStore(t)
+	queueUnheardNotice(t, store, "meeting", "worker", "event-1")
+	session := &adapterSession{id: "pi"}
+	lifetime := &envoyLifetime{ctx: t.Context(), url: "http://127.0.0.1:1", store: voiceStore(t), logger: discardLogger,
+		opener: envoyOpener{open: func(context.Context, *envoy.Listener, *envoy.SessionConfig) (envoySession, error) {
+			return session, nil
+		}}}
+	t.Cleanup(func() { lifetime.Stop(context.Background()) })
+	notices := startUnheardNotices(store, &unitAgents{lifetime: lifetime}, lifetime, runNow{})
+	// Control: the outbox holds the notice while the unit has no session.
+	notices.Send(t.Context())
+	if sends := session.sends(); len(sends) != 0 {
+		t.Fatalf("the notice went out before the session opened: %+v", sends)
+	}
+	lifetime.followEnabled(true)
+	waitUntil(t, "the notice sent on the open session", func() bool { return len(session.sends()) == 1 })
+	if sent := session.sends()[0]; sent.Target != "worker" || sent.InReplyTo != "event-1" {
+		t.Errorf("the notice = %+v, want it to worker in reply to its own message", sent)
+	}
+	// The voice turned off closes the session, and the next meeting's end
+	// sends nothing.
+	lifetime.followEnabled(false)
+	queueUnheardNotice(t, store, "meeting-2", "worker-2", "event-2")
+	notices.Send(t.Context())
+	if sends := session.sends(); len(sends) != 1 {
+		t.Fatalf("the closed session sent %+v, want only the first notice", sends)
+	}
+}
+
 // readCountingQueue counts the reads of the notice queue, so a test can see
 // whether a round ran at all.
 type readCountingQueue struct {
