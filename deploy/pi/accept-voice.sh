@@ -6154,6 +6154,19 @@ count_lines() {
     || unknown "$step: $2: GET /api/sessions/$1/segments gave no list of lines"
 }
 
+# lines_since SESSION SINCE WHAT: set line_count to the lines of recorder session SESSION whose
+# stored time is after SINCE, with no upper bound (GET /api/sessions/SESSION/segments?since=SINCE,
+# whose until defaults to the end of the lines). It is how the step reads what a pointer's cursor
+# leaves behind, which a wall-clock reading of its own cannot say.
+lines_since() {
+  local lines
+  lines=$(api_get "/api/sessions/$1/segments?since=$2") \
+    || unknown "$step: $3: cannot read the lines of recorder session $1 after $2 (GET /api/sessions/$1/segments?since=$2)"
+  line_count=$(jq 'if type == "array" then length else "none" end' <<<"$lines" 2>/dev/null)
+  whole_number "$line_count" \
+    || unknown "$step: $3: GET /api/sessions/$1/segments?since=$2 gave no list of lines"
+}
+
 # window_grew SESSION BEFORE WHAT: set line_count to the lines SESSION holds now, and report UNKNOWN
 # when it holds no more than BEFORE: a window in which the unit stored no line judges no pointer, so
 # a silent window is never a pass.
@@ -6547,11 +6560,12 @@ stop_agents() {
 }
 
 # join_cleanup: on every exit once the step has begun to record: end the test Envoy sessions; pause
-# capture, which ends the meeting the person started; delete each meeting the step recorded, on the
-# unit and then its Drive folder with the Pi's own identity; name any other session that started
-# during the run, which it leaves; and read that capture, the saved capture state, the .env and the
-# unit's process are as the step found them. Each part prints its line and the next runs whatever
-# happened; it returns 1 if any failed. It uses no fail or unknown, which would end the exit.
+# capture, which ends the meeting the person started; delete each meeting the step recorded and
+# each ordinary session that started during it, which its own presses opened, on the unit and then
+# its Drive folder with the Pi's own identity; and read that capture, the saved capture state, the
+# .env and the unit's process are as the step found them. Each part prints its line and the next
+# runs whatever happened; it returns 1 if any failed. It uses no fail or unknown, which would end
+# the exit.
 # shellcheck disable=SC2329 # The EXIT trap calls it.
 join_cleanup() {
   local result=0 id folder folder_read left=() status_json
@@ -6567,6 +6581,20 @@ join_cleanup() {
     fi
   else
     printf 'FAIL: %s: cleanup: %s does not answer on %s/api/status\n' "$step" "$unit" "$api"
+    result=1
+  fi
+  # A meeting the step started and never read, as an exit between the press of the power button and
+  # the read of /api/status leaves, is the step's too: the room was told a test recording runs, so
+  # the cleanup deletes it on the unit and on Drive like the rest. Every ordinary session the unit
+  # did not list before the step began is one the step's presses started.
+  if new_sessions; then
+    for id in "${new_ordinary[@]}"; do
+      [[ " ${join_sessions[*]} " != *" $id "* ]] || continue
+      note "$step: cleanup: recorder session $id started during the step and the step never read it: the step's own meeting, deleted here"
+      join_sessions+=("$id")
+    done
+  else
+    printf 'FAIL: %s: cleanup: cannot list the unit'"'"'s sessions (GET /api/sessions), so a meeting the step started may be left on the unit and on Drive; look for it on the page and delete it by hand\n' "$step"
     result=1
   fi
   for id in "${join_sessions[@]}"; do
@@ -6655,7 +6683,7 @@ join_precondition() {
 # the step deletes one line's words and reads the meeting again. It prints counts and times and
 # never a word, and its exit deletes each meeting it recorded, on the unit and on Drive.
 step_agent_join() {
-  local session second before answers spokens deadline pause_ms name
+  local session second before answers spokens deadline last_to_ms name
   ask_person 'This step records the room in a meeting that it deletes at the end, on the unit and on its Drive folder. It needs you at the Pi: you press the power button when it asks and read a short test text aloud. Tell the people in the room that a test recording runs. Type yes to go on.'
   [[ ${person_answer,,} == yes ]] || unknown "$step: no person confirmed on the terminal"
   subscribe_ws
@@ -6715,20 +6743,27 @@ step_agent_join() {
     || fail "$step: A got a message after it left, which no left agent gets: it names recorder session $(pointer_field session "$pointer_text") to $(pointer_field to_ms "$pointer_text")"
   pass "$step: in the $pointer_window_s s after A left, the unit stored $((line_count - before)) lines, B got its pointer for them and A got nothing"
 
-  # The person pauses with the power button, which ends the meeting: B's last pointer names no line
-  # stored after the pause, says the join is over, and is the last one.
+  # The person pauses with the power button, which ends the meeting: B's last pointer ends at the
+  # stored time of the meeting's newest line, says the join is over, and is the last one. The press
+  # is no bound of it: the unit takes the meeting's end before it saves the recording and before the
+  # flushes already running finish (session.Manager.endSession), so a line of the meeting can be
+  # stored after the press, and the last pointer's range is unbounded above to name it
+  # (internal/voice/joined_agents.go, lastRange), there being no later round to.
   keep_speaking
   press 'power button'
-  wall_s
-  pause_ms=$((wall_now * 1000 + 999))
   wait_paused 'the pause'
   deadline=$(($(now_ms) + pointer_window_s * 1000))
   wait_pointer B "$deadline" \
     || fail "$step: B got no last pointer within $pointer_window_s s of the pause that ended recorder session $session"
   read_pointer B "B's last pointer" "$session" true
-  ((pointer_to_ms <= pause_ms)) \
-    || fail "$step: B's last pointer ends at $pointer_to_ms, after the pause, which was at $pause_ms or before it on the wall clock"
-  pass "$step: B's last pointer ends at $pointer_to_ms, at or before the pause at $pause_ms"
+  last_to_ms=$pointer_to_ms
+  lines_since "$session" "$last_to_ms" "B's last pointer"
+  ((line_count == 0)) \
+    || fail "$step: B's last pointer ends at $last_to_ms, and recorder session $session stored $line_count lines after it (GET /api/sessions/$session/segments?since=$last_to_ms): a last pointer names each line of its meeting, and no round follows to name one it left out"
+  lines_since "$session" "$((last_to_ms - 1))" "B's last pointer"
+  ((line_count > 0)) \
+    || fail "$step: B's last pointer ends at $last_to_ms, which is the stored time of no line of recorder session $session (GET /api/sessions/$session/segments?since=$((last_to_ms - 1)) gives none): a last pointer ends at its meeting's newest line, never at a reading of a clock"
+  pass "$step: B's last pointer ends at $last_to_ms, the stored time of the newest line of recorder session $session, which stored none after it"
   wait_left B "$session" 'meeting ended'
 
   # The person records again: B left with the meeting before, so the next meeting's lines give it no
@@ -6746,6 +6781,14 @@ step_agent_join() {
     || fail "$step: B got a pointer after its last one, in the meeting it never joined: it names recorder session $(pointer_field session "$pointer_text") to $(pointer_field to_ms "$pointer_text")"
   window_grew "$second" "$before" 'the window in the next meeting'
   pass "$step: in the $pointer_window_s s of the next meeting the unit stored $((line_count - before)) lines and B, which left with the meeting before, got no pointer"
+  # The cursor B keeps is before every line of the meeting it never joined, so a read of its range
+  # takes no word of this one.
+  lines_since "$second" 0 'the next meeting'
+  before=$line_count
+  lines_since "$second" "$last_to_ms" 'the next meeting'
+  ((line_count == before)) \
+    || fail "$step: B's last pointer ends at $last_to_ms, and $((before - line_count)) of the $before lines of recorder session $second, the meeting it never joined, were stored at or before it"
+  pass "$step: B's last pointer ends before each of the $before lines of recorder session $second, the meeting it never joined"
 
   # B joins again, and the next line of this meeting gives it a pointer.
   before=$line_count
