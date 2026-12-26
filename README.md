@@ -908,8 +908,8 @@ What the voice hears, and where the room's words go:
   recalls neither. An agent that read the transcript through the unit's API keeps what it read.
 - The voice record (`voice_record`), which the session's page shows, holds what the room said to
   Wispr and what Wispr said, with when the words were said, each function call with its status,
-  each write with its outcome, each message with its reply, and each message an agent sent the
-  unit. Deleting a session erases its
+  each write with its outcome, each message with its reply, each message an agent sent the unit,
+  and each message a person sent it through Dispatch. Deleting a session erases its
   record. A segment delete erases each heard and said row of the record whose words were said
   within a second of the segment's span, placed by when the words were said, also after an earlier
   "Delete text and audio" shortened the recording, and such a row the unit writes after that delete

@@ -422,6 +422,17 @@ func TestADispatchFrameIsDeliveredAsThePersonsWords(t *testing.T) {
 	payloadOf := func(value string) string { return event(`{"type":"message.created","payload":` + value + `}`) }
 	bodyOf := func(value string) string { return payloadOf(`{"id":"msg-4","body":` + value + `}`) }
 	const rendered = "A person wrote to the room."
+	// A frame nested deeper than encoding/json reads, which gives up past
+	// 10,000 levels: in a field this reading never looks at, in the event, in
+	// the payload and in the body. The depths are the ones a review measured
+	// against the head before this one, where each was spoken raw.
+	deep := func(levels int) string { return strings.Repeat("[", levels) + strings.Repeat("]", levels) }
+	extraAt := func(levels int) string {
+		return `{"event":{"type":"message.created","payload":{"id":"msg-5","body":"The words."}},"extra":` + deep(levels) + `}`
+	}
+	eventAt := func(levels int) string { return `{"event":` + deep(levels) + `}` }
+	payloadAt := func(levels int) string { return `{"event":{"payload":` + deep(levels) + `}}` }
+	bodyAt := func(levels int) string { return `{"event":{"payload":{"body":` + deep(levels) + `}}}` }
 	for seq, row := range []struct {
 		name, source, payload, summary, want string
 	}{
@@ -454,6 +465,26 @@ func TestADispatchFrameIsDeliveredAsThePersonsWords(t *testing.T) {
 			`{"Event":{"payload":{"body":"the other case"}},"event":{"payload":{"body":"the key itself"}}}`, "summary", "the key itself"},
 		{"two keys of other cases and no exact one", "dispatch",
 			`{"Event":{"payload":{"body":"the capital"}},"EVENT":{"payload":{"body":"the shout"}}}`, "summary", "the shout"},
+		{"an unrelated field 9999 deep", "dispatch", extraAt(9999), rendered, "The words."},
+		{"an unrelated field 10000 deep", "dispatch", extraAt(10000), rendered, rendered},
+		{"an unrelated field 10001 deep", "dispatch", extraAt(10001), rendered, rendered},
+		{"an unrelated field 12000 deep", "dispatch", extraAt(12000), rendered, rendered},
+		{"an event 9998 deep", "dispatch", eventAt(9998), rendered, rendered},
+		{"an event 10000 deep", "dispatch", eventAt(10000), rendered, rendered},
+		{"an event 10001 deep", "dispatch", eventAt(10001), rendered, rendered},
+		{"an event 12000 deep", "dispatch", eventAt(12000), rendered, rendered},
+		{"a payload 9998 deep", "dispatch", payloadAt(9998), rendered, rendered},
+		{"a payload 10000 deep", "dispatch", payloadAt(10000), rendered, rendered},
+		{"a payload 12000 deep", "dispatch", payloadAt(12000), rendered, rendered},
+		{"a body 9998 deep", "dispatch", bodyAt(9998), rendered, rendered},
+		{"a body 10000 deep", "dispatch", bodyAt(10000), rendered, rendered},
+		{"a body 10001 deep", "dispatch", bodyAt(10001), rendered, rendered},
+		{"a body 12000 deep", "dispatch", bodyAt(12000), rendered, rendered},
+		{"a frame behind a byte order mark", "dispatch", "\ufeff" + message, rendered, rendered},
+		{"a frame behind white space", "dispatch", " \n\t" + message, rendered, "Wispr, are you there?"},
+		{"a payload that is a top-level array", "dispatch",
+			`[{"event":{"payload":{"body":"in an array"}}}]`, rendered, `[{"event":{"payload":{"body":"in an array"}}}]`},
+		{"a payload that is a person's plain words", "dispatch", "Wispr, this is not JSON.", rendered, "Wispr, this is not JSON."},
 		{"a payload that names no event", "dispatch", `{"foo":"bar"}`, "summary", `{"foo":"bar"}`},
 		{"a payload that is no frame", "dispatch", "not json at all", "summary", "not json at all"},
 		{"another source's payload", "agent", message, "summary", message},

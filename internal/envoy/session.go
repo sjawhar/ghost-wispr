@@ -675,9 +675,17 @@ func dispatchText(source, payload, summary string) (string, bool) {
 	if source != "dispatch" {
 		return "", false
 	}
+	if !frameShaped(payload) {
+		return "", false
+	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(payload), &fields); err != nil {
-		return "", false
+		// A frame the reader cannot take apart is still a frame, and takes the
+		// summary rather than going to the room as JSON. encoding/json gives
+		// up past 10,000 levels of nesting, which a frame can reach in a field
+		// this reading never looks at, and a limit of the reader is no reason
+		// to say the words it was there to keep out.
+		return summary, summary != ""
 	}
 	event, isFrame := frameEvent(fields)
 	if !isFrame {
@@ -692,6 +700,20 @@ func dispatchText(source, payload, summary string) (string, bool) {
 		return body, true
 	}
 	return summary, summary != ""
+}
+
+// frameShaped reports whether a Dispatch payload is shaped like a frame: a
+// JSON object, by its first byte alone, after the white space JSON allows and
+// a byte order mark some writers put there. The shape is read before the
+// reading, so that whether a payload may be spoken raw never rests on whether
+// the reader could take it apart: a frame too deep for encoding/json is still
+// a frame, and anything else, from plain words to a top-level array, is the
+// sender's own text and stays as it came.
+func frameShaped(payload string) bool {
+	const jsonSpace = " \t\r\n"
+	trimmed := strings.TrimLeft(payload, jsonSpace)
+	trimmed = strings.TrimLeft(strings.TrimPrefix(trimmed, "\ufeff"), jsonSpace)
+	return strings.HasPrefix(trimmed, "{")
 }
 
 // frameEvent is the event a payload's fields name, and whether they name one
@@ -723,7 +745,10 @@ func frameEvent(fields map[string]json.RawMessage) (json.RawMessage, bool) {
 // them. Every step is read as it came, so a field of another type gives no
 // words rather than failing the frame: the caller then has the summary to say.
 // The cut flag marks the words only where it is the JSON true, since the hub
-// alone decides what it writes there.
+// alone decides what it writes there. Below the event, Go's own decode settles
+// a field named twice, by the last of them in the document, where frameEvent
+// settles the event key by name: the two rules differ, and neither is reached
+// by a frame of the hub's, whose schema names one payload and one body.
 func frameBody(event json.RawMessage) (string, bool) {
 	var carried struct {
 		Payload *struct {
