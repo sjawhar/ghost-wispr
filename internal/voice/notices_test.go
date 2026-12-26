@@ -202,6 +202,33 @@ func TestANoticeQueuedWhileTheVoiceWasOffIsNotRetiredUnsent(t *testing.T) {
 	}
 }
 
+// TestANoticeAnAgentNeverTakesIsRetiredAcrossRestarts fails if every start
+// gives a notice three days again: the unit would send one to an agent that
+// never comes back for ever, five minutes apart, and the queue would hold a
+// row for each. The notice's queued time bounds the trying, and a restart
+// does not move it.
+func TestANoticeAnAgentNeverTakesIsRetiredAcrossRestarts(t *testing.T) {
+	runParallel(t)
+	store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
+	recordMeeting(t, store, "sess-1")
+	holdAgentMessage(t, store, "sess-1", "agent-1", "evt-1")
+	endMeeting(t, store, "sess-1")
+	// The unit has been owed this notice for four days, and this start is
+	// its newest: the time it has been trying in this run says nothing.
+	if _, err := store.DB().Exec(`UPDATE unheard_notices SET queued_at = ?`,
+		time.Now().UTC().Add(-4*24*time.Hour).Format("2006-01-02T15:04:05.000000000Z07:00")); err != nil {
+		t.Fatal(err)
+	}
+	envoyFake := &noticeEnvoy{fail: errors.New("the listener did not answer")}
+	openNoticesOn(t, store, envoyFake, fakeclock.New(t, time.Now().UTC()))
+	if len(envoyFake.sends) != 1 {
+		t.Fatalf("control: the start sent %v, want one try before it gives up", envoyFake.sends)
+	}
+	if owed := owedNotices(t, store); len(owed) != 0 {
+		t.Fatalf("after a try four days on the store still owes %v, want the notice retired", owed)
+	}
+}
+
 // TestAFailedNoticeIsTriedAgainOnATimer fails if a notice whose send failed
 // waits for the next meeting's end or the next Envoy open: a single outage
 // would then leave an agent unnotified for as long as the room is quiet.
@@ -640,6 +667,23 @@ func TestARecoveredMeetingsNoticeIsQueuedInItsClearingWrite(t *testing.T) {
 	store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
 	recordMeeting(t, store, "sess-1")
 	holdAgentMessage(t, store, "sess-1", "agent-1", "evt-1")
+	// A notice the store refuses stops the recovery whole: the queue runs
+	// inside its write, so the meeting neither ends nor loses the message.
+	if _, err := store.DB().Exec(`CREATE TRIGGER refuse_notice BEFORE INSERT ON unheard_notices BEGIN SELECT RAISE(ABORT, 'notice refused'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecoverStaleSessions(t.TempDir(), ""); err == nil {
+		t.Fatal("the recovery succeeded though its notice could not be queued")
+	}
+	if meeting, err := store.GetSession("sess-1"); err != nil || meeting.Status != storage.SessionActive {
+		t.Fatalf("the refused notice left the meeting %q, %v; want it active still", meeting.Status, err)
+	}
+	if held := heldKinds(t, store, "sess-1"); len(held) != 1 {
+		t.Fatalf("the refused notice left %v held, want the message", held)
+	}
+	if _, err := store.DB().Exec(`DROP TRIGGER refuse_notice`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := store.DB().Exec(`CREATE TRIGGER refuse_held_clear BEFORE UPDATE OF held ON voice_record BEGIN SELECT RAISE(ABORT, 'held clear refused'); END`); err != nil {
 		t.Fatal(err)
 	}
@@ -669,10 +713,12 @@ func TestARecoveredMeetingsNoticeIsQueuedInItsClearingWrite(t *testing.T) {
 }
 
 // TestAMessageWithNoSenderOrNoEventEndsTheMeetingAndQueuesNothing fails if a
-// held reply that names no agent session or no Envoy event stops the end:
-// both columns are nullable, so a scan of them as plain strings would fail
-// inside the end's transaction, and the meeting could never end — not at a
-// pause, a stop or the silence timeout.
+// held reply that names no agent session or no Envoy event stops the end, or
+// is queued as a notice nobody could read. Both columns are nullable
+// (voiceRecordSchema): the query leaves such a row out, and the scan reads
+// them through sql.NullString, so a row that reached it could not fail the
+// end's transaction either. The meeting must end at a pause, a stop and the
+// silence timeout whatever an agent sent.
 func TestAMessageWithNoSenderOrNoEventEndsTheMeetingAndQueuesNothing(t *testing.T) {
 	runParallel(t)
 	store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))

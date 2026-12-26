@@ -43,8 +43,18 @@ func NewUnheardNotices(store NoticeStore, send MessageSender, clock LoopTime, lo
 	return NewOutbox(OutboxConfig{
 		Queue: noticeQueue{store: store},
 		Send:  send,
-		Keep: func(_ *QueuedMessage, attempt SendAttempt) bool {
-			return attempt.Err != nil && attempt.Trying <= unheardNoticeKept
+		Keep: func(message *QueuedMessage, attempt SendAttempt) bool {
+			if attempt.Err == nil {
+				return false
+			}
+			// The unit counts from its own first send, so a notice queued
+			// while the voice was off spends none of the three days unsent.
+			// A restart starts that count again, so the queued time bounds
+			// it too, and a notice no restart could place is retired.
+			if !message.QueuedAt.IsZero() && attempt.At.Sub(message.QueuedAt) > unheardNoticeKept {
+				return false
+			}
+			return attempt.Trying <= unheardNoticeKept
 		},
 		Retry: unheardNoticeRetry,
 		Clock: clock,

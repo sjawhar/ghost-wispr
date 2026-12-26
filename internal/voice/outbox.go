@@ -39,10 +39,12 @@ type MessageSender func(ctx context.Context, to, inReplyTo, text, key string) er
 // SendAttempt is what one send of a queued message came to. Err is nil when
 // Envoy stored it. Trying is how long the unit has been sending this
 // message, measured from its first attempt in this run, so a message queued
-// while the Envoy session was closed has spent none of it.
+// while the Envoy session was closed has spent none of it. At is when the
+// attempt ended, on the outbox's clock.
 type SendAttempt struct {
 	Err    error
 	Trying time.Duration
+	At     time.Time
 }
 
 // Retention decides what becomes of a message after an attempt: true keeps
@@ -88,8 +90,10 @@ type Outbox struct {
 	logf  func(format string, args ...any)
 
 	// sending admits one round at a time, so no message is sent twice; a
-	// round that finds another under way leaves it to that one.
+	// caller that finds a round in flight sets asked, and that round reads
+	// the queue once more before it ends.
 	sending atomic.Bool
+	asked   atomic.Bool
 
 	// mu guards what follows, and is never held across a send.
 	mu sync.Mutex
@@ -97,12 +101,10 @@ type Outbox struct {
 	// heard of, and open says whether that run's session is open.
 	generation uint64
 	open       bool
-	// firstTry is when the unit first sent each message it still owes.
+	// firstTry is when the unit first sent each message it still owes, and
+	// timer is the round it has pending.
 	firstTry map[string]time.Time
 	timer    interface{ Stop() bool }
-	// timerCtx is the context of the round that armed the timer: the
-	// caller's, which ends with the work the stop waits for.
-	timerCtx context.Context
 }
 
 // NewOutbox builds the outbox cfg describes.
@@ -164,14 +166,30 @@ func (o *Outbox) EnvoyClosed(generation uint64) {
 // keeps its message, and each round sends it under the same key, so Envoy
 // stores it once however often it is sent. A send its context cut off keeps
 // its message whatever the rule says: the unit is stopping, not giving up.
+//
+// One round runs at a time. A caller that finds a round in flight leaves it
+// to that round, which reads the queue once more before it ends, so a
+// message queued while it ran waits for no later trigger.
 func (o *Outbox) Send(ctx context.Context) {
 	if o == nil || o.queue == nil || o.send == nil {
 		return
 	}
 	if !o.sending.CompareAndSwap(false, true) {
+		o.asked.Store(true)
 		return
 	}
-	defer o.sending.Store(false)
+	for {
+		o.asked.Store(false)
+		o.round(ctx)
+		o.sending.Store(false)
+		if !o.asked.Load() || !o.sending.CompareAndSwap(false, true) {
+			return
+		}
+	}
+}
+
+// round sends what the queue holds now, once.
+func (o *Outbox) round(ctx context.Context) {
 	if !o.isOpen() {
 		return
 	}
@@ -222,7 +240,8 @@ func (o *Outbox) attempt(ctx context.Context, message *QueuedMessage) (attempt S
 		if r := recover(); r != nil {
 			attempt.Err = fmt.Errorf("the sender panicked: %v", r)
 		}
-		attempt.Trying = o.clock.Now().Sub(first)
+		attempt.At = o.clock.Now()
+		attempt.Trying = attempt.At.Sub(first)
 	}()
 	attempt.Err = o.send(ctx, message.Target, message.InReplyTo, message.Text, message.Key)
 	return attempt
@@ -274,21 +293,21 @@ func (o *Outbox) forget(message *QueuedMessage) {
 // armRetry has the outbox try again after Retry when a round left messages
 // owed: the next meeting's end or the next open would otherwise be the only
 // trigger, and a send that failed once would wait for one. A round that
-// leaves nothing stops the timer.
+// leaves nothing stops the timer, and a round the stop cut off arms none:
+// the next start sends what is still owed.
 func (o *Outbox) armRetry(ctx context.Context, left int) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.stopTimerLocked()
-	if left == 0 || o.retry <= 0 || !o.open {
+	if left == 0 || o.retry <= 0 || !o.open || ctx.Err() != nil {
 		return
 	}
-	o.timerCtx = ctx
 	o.timer = o.clock.AfterFunc(o.retry, func() { o.Send(ctx) })
 }
 
 func (o *Outbox) stopTimerLocked() {
 	if o.timer != nil {
 		o.timer.Stop()
-		o.timer, o.timerCtx = nil, nil
+		o.timer = nil
 	}
 }

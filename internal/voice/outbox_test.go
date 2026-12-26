@@ -122,6 +122,36 @@ func TestASendHoldsNoLockTheCloseNeeds(t *testing.T) {
 	<-round
 }
 
+// TestAMessageQueuedDuringARoundGoesWithThatRound fails if a caller that
+// finds a round in flight loses its message to the next meeting's end: the
+// round in flight read the queue before that message existed, so it must
+// read it once more before it ends.
+func TestAMessageQueuedDuringARoundGoesWithThatRound(t *testing.T) {
+	runParallel(t)
+	queue := oneMessage()
+	var sent []string
+	outbox := NewOutbox(OutboxConfig{Queue: queue, Logf: t.Logf})
+	outbox.send = func(_ context.Context, to, _, _, _ string) error {
+		sent = append(sent, to)
+		if to == "agent-1" {
+			// A meeting ends while this send is in flight: its round finds
+			// this one running and leaves the new message to it.
+			queue.mu.Lock()
+			queue.rows = append(queue.rows, QueuedMessage{Key: "key-2", Target: "agent-2", InReplyTo: "evt-2", Text: "Nobody heard it."})
+			queue.mu.Unlock()
+			outbox.Send(context.Background())
+		}
+		return nil
+	}
+	outbox.EnvoyOpened(context.Background(), 1)
+	if len(sent) != 2 || sent[1] != "agent-2" {
+		t.Fatalf("the round sent %v, want the message queued while it ran to follow", sent)
+	}
+	if queue.left() != 0 {
+		t.Fatalf("the queue holds %d, want nothing owed", queue.left())
+	}
+}
+
 // TestASenderPanicKeepsItsMessageAndTheRound fails if a sender that panics
 // takes the round with it: the rest of the queue would wait for the next
 // round, and the message that panicked would be lost to the panic.
