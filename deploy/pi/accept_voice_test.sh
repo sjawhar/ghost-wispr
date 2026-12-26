@@ -4297,10 +4297,15 @@ expect_only_send() {
     || check_failed "$1: the step sent [$(tr '\n' ' ' <<<"$posts")], want the one message to the hub"
 }
 
-# expect_sent_nothing NAME: the step sent no message at all.
+# expect_sent_nothing NAME: the step sent no message at all. A log with no request in it is no
+# pass: every case reads /api/status, so the fake curl logged something.
 expect_sent_nothing() {
-  local posts
-  posts=$(grep '^POST ' "$root/$1/state/curl.log" 2>/dev/null)
+  local log="$root/$1/state/curl.log" posts
+  if [[ ! -s $log ]]; then
+    check_failed "$1: the fake curl logged no request, so what the step sent is not known"
+    return
+  fi
+  posts=$(grep '^POST ' "$log")
   [[ -z $posts ]] || check_failed "$1: the step sent $(tr '\n' ' ' <<<"$posts")"
 }
 
@@ -6460,7 +6465,7 @@ expect_only_unit states-unit-inactive
 # unit run.
 for refused in $unit_refused_steps; do
   expect_rc "unit-refused-$refused" 2
-  expect_exact_line "unit-refused-$refused" "UNKNOWN: $refused with --unit: this step does not run on a pull request's build; it runs against the release after the merge. With --unit the driver runs states and reach"
+  expect_exact_line "unit-refused-$refused" "UNKNOWN: $refused with --unit: this step does not run on a pull request's build; it runs against the release after the merge. With --unit the driver runs states, reach and agent-send-state"
   expect_untouched "unit-refused-$refused"
   [[ ! -e $root/unit-refused-$refused/state/builds.log ]] \
     || check_failed "unit-refused-$refused: the driver ran a binary of the unit: $(tr '\n' '|' <"$root/unit-refused-$refused/state/builds.log")"

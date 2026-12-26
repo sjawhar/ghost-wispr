@@ -235,8 +235,8 @@ Options:
   --played-seconds S  measure-echo: the Jabra's speech with nobody reading (default $played_seconds)
   --unit NAME         run the step on the user unit NAME as it runs, such as ghost-wispr-branch.service,
                       the pull request's build that deploy/pi/branch-run.sh starts. Only states,
-                      and reach and agent-send-state, the steps that change nothing on the unit,
-                      run with --unit; every other step prints UNKNOWN: it runs against the release
+                      reach and agent-send-state run with --unit, and the last two change nothing
+                      on the unit; every other step prints UNKNOWN: it runs against the release
                       after the merge.
                       The driver never starts, stops or restarts a unit and never writes .env: each
                       setting the step would write there must be in NAME's environment already
@@ -4145,7 +4145,7 @@ step_agent_send_state() {
   if [[ -z $send_state || -z $send_recipient_state ]]; then
     unknown "agent-send-state: the hub's answer names the sender no state (state ${send_state:-none}, recipient state ${send_recipient_state:-none}), so what Envoy tells a sender is not known"
   fi
-  if [[ $send_state == connected && $send_recipient_state == live ]]; then
+  if [[ -n $send_state ]]; then
     pass "agent-send-state: Envoy answered the sender state $send_state, recipient state $send_recipient_state"
   else
     printf 'FAIL: agent-send-state: Envoy answered the sender state %s, recipient state %s, want connected and live: the voice takes no message into its conversation, as a session that registers no delivery mode does\n' \

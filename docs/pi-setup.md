@@ -978,7 +978,7 @@ step `--unit ghost-wispr-branch.service`:
 bash accept-voice.sh --step states --phrase start.wav --speech stop.wav --unit ghost-wispr-branch.service
 ```
 
-With `--unit`, the driver runs only `states`, `reach` and `agent-send-state`, the steps that change
+With `--unit`, the driver runs only `states`, `reach` and `agent-send-state`; the last two change
 nothing on the unit. Every other step prints `UNKNOWN`, naming itself, before any change: it runs
 against the release after the merge, as "Accept the meeting voice" says.
 
