@@ -1761,7 +1761,16 @@ def pointer_round(agent):
             ends_at = session_ends_at(row["session_id"])
             lines = [ms for ms, _ in session_lines(row["session_id"]) if ms > row["since"]]
             if ends_at is not None and t >= ends_at:
-                to = min(lines[-1], wall_ms(ends_at)) if lines else row["since"]
+                # The last range has no bound of its own (internal/voice/joined_agents.go,
+                # lastRange): it ends at the meeting's newest line, which a flush finishing after
+                # the end instant can stamp after the press. join-late-line-missed: the unit stops
+                # it at the end instant instead, and the line stored after it is named by nothing.
+                # join-clock-to-ms: it ends at a reading of the clock, past every line.
+                to = lines[-1] if lines else row["since"]
+                if lines and "join-late-line-missed" in SCENARIO:
+                    to = min(lines[-1], wall_ms(ends_at))
+                if "join-clock-to-ms" in SCENARIO:
+                    to = wall_ms(t) + 5000
                 count = len([ms for ms in lines if ms <= to])
                 sent.append(pointer_body(row["session_id"], row["since"], to, count, True, agent))
                 row["since"] = to
@@ -2814,7 +2823,10 @@ def curl(args):
         if service.get("no_listener_build"):
             warnings.append("voice.paused_listener is on, but this build has no paused listener: every pause closes the microphone")
         capture = {"recording": "capturing", "listening": "listening", "closed": "paused"}[state]
-        status = {"paused": paused, "capturing": not paused, "capture_state": capture, "warnings": warnings, "active_session_id": "session-0" if "session-active" in SCENARIO else read("active-session").strip(), "active_session_started_at": ""}
+        # join-no-session-id: the unit records and says so, and names no session, so the agent-join
+        # step never reads the meeting its own press started.
+        active_id = "" if "join-no-session-id" in SCENARIO else read("active-session").strip()
+        status = {"paused": paused, "capturing": not paused, "capture_state": capture, "warnings": warnings, "active_session_id": "session-0" if "session-active" in SCENARIO else active_id, "active_session_started_at": ""}
         # no-listener-ready: a build from before /api/status said whether the listener is ready.
         if "no-listener-ready" not in SCENARIO:
             status["listener_ready"] = listener_ready()
@@ -3198,7 +3210,10 @@ def hear(words):
 
 def end_echo_session():
     """A pause, a close or the Jabra's button ends the active session: at once, or 1.5 s later with
-    slow-session-end, as the unit saves a paused session's recording before it ends it."""
+    slow-session-end, as the unit saves a paused session's recording before it ends it.
+    join-late-line and join-late-line-missed: a flush that was already running stores one more line
+    of the meeting, stamped after the press, as session.Manager.endSession takes the end before it
+    saves the recording and before such a flush finishes."""
     if not os.path.exists(spath("sessions.json")):
         return
     t = now_ms()
@@ -3207,6 +3222,12 @@ def end_echo_session():
         for s in sessions:
             if s["ends_at"] is None:
                 s["ends_at"] = t + (1500 if "slow-session-end" in SCENARIO else 0)
+                if ("join-late-line" in SCENARIO or "join-late-line-missed" in SCENARIO) and not s.get("test"):
+                    late = t + 2000
+                    s["segments"].append({"id": len(s["segments"]) + 1, "speaker": 0,
+                                          "text": "the last reading of the acceptance test text in the room",
+                                          "start_time": 0, "end_time": 0, "timestamp": iso(late),
+                                          "stored_ms": late, "transcript_revision": 1})
                 if read("active-session").strip() == s["id"]:
                     os.remove(spath("active-session"))
 
@@ -7839,13 +7860,18 @@ printf 'NOTE: %d cases decided against the answer'"'"'s first_audio\n' "$first_a
 # plays a sound; a pointer that holds a line of the meeting; one whose count is not its range's; one
 # that comes after the join's last pointer; one that goes on after a LEAVE; a pointer with a line
 # after its fields; an address that names another agent as the reader; a page that lists an agent
-# with no title; a "Delete text" that removes the line; a probe that ends holding a body; and a
-# Drive that keeps a meeting's folder. join-sorted-address and join-drive-late must pass: a unit
-# that writes the same range and reader in another order is a unit behaving as the spec requires,
-# and a sync that records a meeting's folder while the cleanup runs still leaves nothing on Drive.
+# with no title; a "Delete text" that removes the line; a probe that ends holding a body; a last
+# pointer that leaves out a line stored after the press; one that ends at a reading of the clock;
+# and a Drive that keeps a meeting's folder. join-sorted-address, join-drive-late and
+# join-late-line must pass: a unit that writes the same range and reader in another order is a unit
+# behaving as the spec requires, a sync that records a meeting's folder while the cleanup runs
+# still leaves nothing on Drive, and a last pointer that names a line stored after the press is the
+# unit doing what R3 asks. join-no-session-id is the one case where the step never reads the
+# meeting its own press started: its cleanup must still delete it, on the unit and on Drive.
 readonly join_args='--step agent-join --event-timeout 10 --answer-timeout 60'
 readonly join_scenarios=(no-pointer silent no-route held-result words wrong-count pointer-after-end
-  left-pointer pointer-tail wrong-reader no-title delete-drops-line probe-dies sorted-address drive-late)
+  left-pointer pointer-tail wrong-reader no-title delete-drops-line probe-dies sorted-address drive-late
+  late-line late-line-missed clock-to-ms no-session-id)
 run_agent_join_cases() {
   local scenario
   if [[ -z $list_cases && ! -s $root/bin/device.crt ]]; then
@@ -7976,6 +8002,32 @@ check_agent_join_cases() {
   expect_rc join-drive-late 0
   [[ $(sort "$root/join-drive-late/state/drive-deleted.log" 2>/dev/null | paste -sd ' ' -) == 'folder-echo-1 folder-echo-2' ]] \
     || check_failed "join-drive-late: the step deleted the Drive folders $(tr '\n' ' ' <"$root/join-drive-late/state/drive-deleted.log" 2>/dev/null), want folder-echo-1 and folder-echo-2"
+  # A flush that finishes after the press stores one more line of the meeting, and the last pointer
+  # names it: the unit behaving as R3 asks, which a step that bounded the last pointer by its own
+  # reading of the wall clock could never pass.
+  expect_rc join-late-line 0
+  expect_line join-late-line "PASS: agent-join: B's last pointer ends at "
+  expect_line join-late-line ', the stored time of the newest line of recorder session echo-1, which stored none after it'
+  expect_line join-late-line "PASS: agent-join: B's last pointer ends before each of the "
+  # The same late line, left out of the last pointer: no round follows to name it, so the step fails
+  # and says how many lines were stored after the cursor.
+  expect_rc join-late-line-missed 1
+  expect_line join-late-line-missed 'FAIL: agent-join: B'"'"'s last pointer ends at '
+  expect_line join-late-line-missed ' stored 1 lines after it '
+  expect_no_line join-late-line-missed "PASS: agent-join: B's last pointer ends at "
+  # A last pointer that ends at a reading of the clock, past every line of its meeting.
+  expect_rc join-clock-to-ms 1
+  expect_line join-clock-to-ms 'which is the stored time of no line of recorder session echo-1'
+  expect_no_line join-clock-to-ms "PASS: agent-join: B's last pointer ends at "
+  # The unit records and names no session, so the step never reads the meeting its own press
+  # started: its cleanup must find it and delete it, on the unit and on Drive.
+  expect_rc join-no-session-id 1
+  expect_line join-no-session-id 'FAIL: agent-join: the unit opened no recorder session within 60 s'
+  expect_line join-no-session-id 'NOTE: agent-join: cleanup: recorder session echo-1 started during the step and the step never read it'
+  expect_line join-no-session-id 'PASS: agent-join: cleanup: deleted recorder session echo-1 on the unit'
+  expect_line join-no-session-id "PASS: agent-join: cleanup: deleted the Drive folder of recorder session echo-1 with the Pi's own Google identity"
+  [[ $(sort "$root/join-no-session-id/state/deleted.log" 2>/dev/null | paste -sd ' ' -) == 'echo-1' ]] \
+    || check_failed "join-no-session-id: the step deleted $(tr '\n' ' ' <"$root/join-no-session-id/state/deleted.log" 2>/dev/null), want echo-1"
   # A Drive that keeps the folder: the cleanup deletes the meeting on the unit, says which folder is
   # left, and the run fails.
   expect_rc join-drive-refuses 1

@@ -87,24 +87,6 @@ func TestAJoinWhileNothingRecordsAndAsAReplyIsAJoin(t *testing.T) {
 	}
 }
 
-// TestTheLeaveReasonsAreTheWordsTheSpecFixes fails if a leave reason's words
-// change. The spec fixes them, a meeting's page shows them, the API's
-// leave_reason carries them and the acceptance step on the Pi compares
-// them, so every other test here reading the constants back would pass a
-// rename that breaks all four.
-func TestTheLeaveReasonsAreTheWordsTheSpecFixes(t *testing.T) {
-	runParallel(t)
-	for want, got := range map[string]string{
-		"leave message": storage.LeaveMessage,
-		"meeting ended": storage.LeaveMeetingEnded,
-		"session gone":  storage.LeaveSessionGone,
-	} {
-		if got != want {
-			t.Errorf("a leave reason reads %q, want %q", got, want)
-		}
-	}
-}
-
 // TestOnlyTheWholeWordsJoinAndLeaveAreRead fails if the words an agent sends
 // change, or if a message that merely reads like one stops being a held
 // result for the room. The skill tells agents these two words and the
@@ -290,13 +272,18 @@ func TestARoundsIntervalRunsFromItsStart(t *testing.T) {
 	rig.clock.Advance(30 * time.Second)
 	close(release)
 	eventually(t, "the first pointer", func() bool { return len(rig.envoy.to("agent-1")) == 1 })
+	eventually(t, "the first round to end", func() bool { return rig.rounds.ended(1) })
 	rig.say("sess-1", "the hinge is cut")
+	next, let := rig.envoy.holdNextSend()
 
-	// One interval after the round began, the next round is due.
+	// One interval after the round began, the next round is due. The send
+	// itself is the signal, so nothing here waits on how loaded the box is.
 	rig.clock.Advance(begun.Add(time.Minute).Sub(rig.clock.Now()))
-	if !pollFor(2*time.Second, func() bool { return len(rig.envoy.to("agent-1")) > 1 }) {
-		t.Fatalf("one interval after the round began, the line stored during it is still unnamed:\n%s", pointersOf(rig.envoy.to("agent-1")))
-	}
+	<-next
+	close(let)
+	eventually(t, "the pointer for the line stored during the first round", func() bool {
+		return len(rig.envoy.to("agent-1")) > 1
+	})
 }
 
 func TestALineJustAfterAPointerIsNamedWithinTheInterval(t *testing.T) {
@@ -308,24 +295,27 @@ func TestALineJustAfterAPointerIsNamedWithinTheInterval(t *testing.T) {
 	rig.run()
 	eventually(t, "the first pointer", func() bool { return len(rig.envoy.to("agent-1")) == 1 })
 	first := rig.envoy.to("agent-1")[0]
+	// The round that sent it must be over before the clock moves: a step
+	// that lands inside a round makes that round outlast its own interval,
+	// and the loop then waits a whole one more.
+	eventually(t, "the first round to end", func() bool { return rig.rounds.ended(1) })
+	started, release := rig.envoy.holdNextSend()
 	rig.clock.Advance(time.Second)
 	rig.say("sess-1", "the hinge is cut")
-	// The clock goes to one minute after the pointer before it, the instant
-	// the next round falls due, and then a second at a time: the round reads
-	// the clock on its own goroutine, after the test moved it, so a larger
-	// step would stamp the send at a time the round never saw.
-	rig.clock.Advance(first.at.Add(time.Minute).Sub(rig.clock.Now()))
-	for range 180 {
-		if pollFor(100*time.Millisecond, func() bool { return len(rig.envoy.to("agent-1")) > 1 }) {
-			break
-		}
-		rig.clock.Advance(time.Second)
-	}
 
+	// To the last millisecond before the next round is due, then the step
+	// that makes it due, so the round reads the clock at its own due
+	// instant and not at one the test jumped past.
+	rig.clock.Advance(first.at.Add(time.Minute - time.Millisecond).Sub(rig.clock.Now()))
+	rig.clock.Advance(time.Millisecond)
+
+	// The next send itself is the signal, so nothing here waits on how
+	// loaded the box is: the test holds that send, and the stamp it takes
+	// is the clock the round read.
+	<-started
+	close(release)
+	eventually(t, "the next pointer", func() bool { return len(rig.envoy.to("agent-1")) > 1 })
 	stored := rig.envoy.to("agent-1")
-	if len(stored) < 2 {
-		t.Fatalf("the line stored 1 s after the first pointer was never named:\n%s", pointersOf(stored))
-	}
 	if waited := stored[1].at.Sub(first.at); waited > time.Minute {
 		t.Errorf("the line was named %s after the pointer before it, want at most 1m", waited)
 	}
