@@ -2545,9 +2545,13 @@ def curl(args):
             write("envoy-send", json.dumps(data))
             if "send-refused" in SCENARIO:
                 return served(500, {"error": "the hub lost the message"})
-            # A refusal names the state too (internal/envoy, ListenerError).
+            # A refusal names the state, and no recipient state: that is the body the unit's own
+            # client models (internal/envoy, ListenerError, which reads error, reason and state).
+            # So the step reads one of the two it needs, and says it cannot judge.
             if "send-refused-state" in SCENARIO:
-                return served(503, {"error": "the voice takes no message", "state": "no_receiver", "recipient_state": "live"})
+                return served(503, {"error": "the voice takes no message",
+                                    "reason": "the session advertises no delivery mode",
+                                    "state": "no_receiver"})
             sent = {"event_id": "evt-send-1"}
             if "send-no-state" not in SCENARIO:
                 sent["state"] = "no_receiver" if "send-no-receiver" in SCENARIO else "connected"
@@ -4310,12 +4314,20 @@ expect_sent_nothing() {
 }
 
 check_send_state_cases() {
-  local name
+  local name probe_run flag
   expect_rc send-state 0
   expect_line send-state 'PASS: agent-send-state: Envoy answered the sender state connected, recipient state live'
   expect_line send-state 'PASS: agent-send-state: the voice told the test Envoy session that nobody heard the message: No meeting is recording'
   expect_only_send send-state
   expect_builds send-state release -
+  # The fake test agent ignores its arguments, so the flags are checked here: a step that dropped
+  # --print would lose the notice's text on the Pi, where the real agent prints it only then
+  # (cmd/ghost-wispr/agent_probe.go), and every case would stay green.
+  probe_run=$(grep -F ' agent-probe ' "$root/send-state/state/builds.log" 2>/dev/null)
+  for flag in '--envoy http://envoy.example:9020' '--reply ' '--print' '--wait 10'; do
+    [[ $probe_run == *"$flag"* ]] \
+      || check_failed "send-state: the driver ran the test Envoy session as [${probe_run:-nothing}], without $flag"
+  done
   # The negative control of c-connected: the hub tells the sender that the voice takes no message,
   # as it does for a voice that registers no delivery mode. The step fails on the state it read.
   expect_rc send-state-no-receiver 1
@@ -4328,10 +4340,12 @@ check_send_state_cases() {
   expect_line send-state-no-state "UNKNOWN: agent-send-state: the hub's answer names the sender no state (state none, recipient state none)"
   expect_rc send-state-refused 2
   expect_line send-state-refused 'UNKNOWN: agent-send-state: the hub did not take the message, and named no state: 500 the hub lost the message'
-  # A refusal that names the state is judged on it.
-  expect_rc send-state-refused-state 1
+  # A refusal names the state and no recipient state, so the step says what it read and that it
+  # cannot judge it, rather than failing the voice on half an answer.
+  expect_rc send-state-refused-state 2
   expect_line send-state-refused-state 'NOTE: agent-send-state: the hub did not take the message (503 the voice takes no message), and named the sender a state'
-  expect_line send-state-refused-state 'FAIL: agent-send-state: Envoy answered the sender state no_receiver, recipient state live'
+  expect_line send-state-refused-state "UNKNOWN: agent-send-state: the hub's answer names the sender no state (state no_receiver, recipient state none)"
+  expect_no_line send-state-refused-state 'PASS: agent-send-state: Envoy answered'
   # The voice says nothing, says it from another Envoy session, or says something that is no notice:
   # the state it read still passes, so the two readings are independent.
   expect_rc send-state-no-notice 1

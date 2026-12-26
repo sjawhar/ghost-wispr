@@ -13,9 +13,9 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 )
 
-// TestTheVoiceRegistersInADeliveryMode fails if the unit's registration
-// advertises no delivery mode. Envoy answers a send to a session that
-// advertises none with the state no_receiver, so an agent that messages the
+// TestTheVoiceRegistersInADeliveryMode fails if the unit's registration does
+// not advertise steer. Envoy answers a send to a session that advertises no
+// delivery mode with the state no_receiver, so an agent that messages the
 // voice is told that the voice takes no message, although the message reaches
 // the room (deploy/pi/accept-voice.sh, the agent-send-state step).
 func TestTheVoiceRegistersInADeliveryMode(t *testing.T) {
@@ -56,7 +56,7 @@ func TestTheVoiceRegistersInADeliveryMode(t *testing.T) {
 	select {
 	case capabilities := <-registered:
 		if !slices.Contains(capabilities, "steer") {
-			t.Fatalf("the voice registered with capabilities %q, which name no delivery mode: Envoy answers a send to it no_receiver", capabilities)
+			t.Fatalf("the voice registered with capabilities %q, which do not name steer: Envoy answers a send to a session with no delivery mode no_receiver", capabilities)
 		}
 	case <-time.After(testWait):
 		t.Fatal("the voice never registered")

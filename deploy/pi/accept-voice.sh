@@ -1932,10 +1932,14 @@ stop_background() {
 }
 
 # stop_probe: end the test agent of a step that left one running (agent-send-state's, which waits
-# for the voice's notice).
+# for the voice's notice). The step backgrounds unit_command, a function, so probe_pid is the shell
+# that runs it and the agent is that shell's child: a kill of the shell alone leaves the test Envoy
+# session registered until its own --wait ends, and it can still answer the voice after the step
+# printed its verdict.
 # shellcheck disable=SC2329 # stop_background calls it, from the EXIT trap.
 stop_probe() {
   if [[ -n $probe_pid ]]; then
+    pkill -P "$probe_pid" 2>/dev/null
     kill "$probe_pid" 2>/dev/null
     wait "$probe_pid" 2>/dev/null
     probe_pid=
