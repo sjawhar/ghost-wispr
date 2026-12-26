@@ -99,37 +99,69 @@ func owedNotices(t *testing.T, store *storage.SQLiteStore) []storage.UnheardNoti
 	return notices
 }
 
+// heldKinds are the kinds of the rows of recorder session sessionID that are
+// still held.
+func heldKinds(t *testing.T, store *storage.SQLiteStore, sessionID string) []string {
+	t.Helper()
+	items, err := store.VoiceItems(sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kinds []string
+	for _, item := range items {
+		if item.Held {
+			kinds = append(kinds, item.Kind)
+		}
+	}
+	return kinds
+}
+
 // TestAHeldMessageAtTheSessionsEndGetsANotice fails if the agent whose held
 // message the room never heard is not told so when the meeting ends: the
-// agent is left believing the room has its answer (R7).
+// agent is left believing the room has its answer. A meeting too short to
+// keep is discarded after its end, and its sender is owed the notice all
+// the same, since it has no page to read either (R7).
 func TestAHeldMessageAtTheSessionsEndGetsANotice(t *testing.T) {
 	runParallel(t)
-	store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
-	recordMeeting(t, store, "sess-1")
-	holdAgentMessage(t, store, "sess-1", "agent-1", "evt-1")
-	envoy := &noticeEnvoy{}
-	loop := NewLoop(&LoopConfig{Recorder: store, Unheard: openNotices(t, store, envoy)})
-	defer loop.Close()
-	// Control: the voice's Envoy session is open and the sender works, and
-	// while the meeting records nobody is told anything.
-	loop.SessionEnded("another-meeting")
-	if len(envoy.sends) != 0 {
-		t.Fatalf("control: the recording meeting sent %v, want nothing", envoy.sends)
-	}
-	endMeeting(t, store, "sess-1")
-	loop.SessionEnded("sess-1")
-	if len(envoy.stored) != 1 {
-		t.Fatalf("the end stored %v, want one notice", envoy.stored)
-	}
-	got := envoy.stored[0]
-	if got.to != "agent-1" || got.inReplyTo != "evt-1" {
-		t.Errorf("the notice went to %q in reply to %q, want agent-1 and its own message evt-1", got.to, got.inReplyTo)
-	}
-	if got.text == "" {
-		t.Error("the notice carried no words")
-	}
-	if left := owedNotices(t, store); len(left) != 0 {
-		t.Errorf("the store still owes %v, want none", left)
+	for _, discarded := range []bool{false, true} {
+		name := "kept"
+		if discarded {
+			name = "discarded as too short"
+		}
+		t.Run(name, func(t *testing.T) {
+			store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
+			recordMeeting(t, store, "sess-1")
+			holdAgentMessage(t, store, "sess-1", "agent-1", "evt-1")
+			envoy := &noticeEnvoy{}
+			loop := NewLoop(&LoopConfig{Recorder: store, Unheard: openNotices(t, store, envoy)})
+			defer loop.Close()
+			// Control: the voice's Envoy session is open and its sender
+			// works, and while the meeting records nobody is told anything.
+			loop.SessionEnded("another-meeting")
+			if len(envoy.sends) != 0 {
+				t.Fatalf("control: the recording meeting sent %v, want nothing", envoy.sends)
+			}
+			endMeeting(t, store, "sess-1")
+			if discarded {
+				if err := store.DiscardSession("sess-1"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			loop.SessionEnded("sess-1")
+			if len(envoy.stored) != 1 {
+				t.Fatalf("the end stored %v, want one notice", envoy.stored)
+			}
+			got := envoy.stored[0]
+			if got.to != "agent-1" || got.inReplyTo != "evt-1" {
+				t.Errorf("the notice went to %q in reply to %q, want agent-1 and its own message evt-1", got.to, got.inReplyTo)
+			}
+			if got.text == "" {
+				t.Error("the notice carried no words")
+			}
+			if left := owedNotices(t, store); len(left) != 0 {
+				t.Errorf("the store still owes %v, want none", left)
+			}
+		})
 	}
 }
 
@@ -264,6 +296,25 @@ func TestANoticeIsQueuedInTheClearingWrite(t *testing.T) {
 	}); err != nil || !inserted {
 		t.Fatalf("hold an answer: inserted %v, %v", inserted, err)
 	}
+	// A notice the store refuses stops the end whole: the queue runs inside
+	// the end's write, so a meeting whose notice is not stored neither ends
+	// nor loses the message the room can still hear.
+	if _, err := store.DB().Exec(`CREATE TRIGGER refuse_notice BEFORE INSERT ON unheard_notices BEGIN SELECT RAISE(ABORT, 'notice refused'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EndSession("sess-1", loopBase.Add(time.Minute), "", ""); err == nil {
+		t.Fatal("the end succeeded though its notice could not be queued")
+	}
+	meeting, err := store.GetSession("sess-1")
+	if err != nil || meeting.Status != storage.SessionActive {
+		t.Fatalf("the refused notice left the meeting %q, %v; want it recording still", meeting.Status, err)
+	}
+	if held := heldKinds(t, store, "sess-1"); len(held) != 2 {
+		t.Fatalf("the refused notice left %v held, want the message and the answer", held)
+	}
+	if _, err := store.DB().Exec(`DROP TRIGGER refuse_notice`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := store.DB().Exec(`CREATE TRIGGER refuse_held_clear BEFORE UPDATE OF held ON voice_record BEGIN SELECT RAISE(ABORT, 'held clear refused'); END`); err != nil {
 		t.Fatal(err)
 	}
@@ -287,14 +338,8 @@ func TestANoticeIsQueuedInTheClearingWrite(t *testing.T) {
 	if _, err := uuid.Parse(owed[0].Key); err != nil {
 		t.Errorf("the notice's key %q is no UUID, which Envoy needs to count it a repeat: %v", owed[0].Key, err)
 	}
-	items, err := store.VoiceItems("sess-1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, item := range items {
-		if item.Held {
-			t.Errorf("the end left %s held, so its notice names a message the room can still hear", item.Kind)
-		}
+	if held := heldKinds(t, store, "sess-1"); len(held) != 0 {
+		t.Errorf("the end left %v held, so a notice names a message the room can still hear", held)
 	}
 	// The same message keeps its key across a restart, and another message
 	// gets a key of its own, so Envoy stores each notice once and no notice
