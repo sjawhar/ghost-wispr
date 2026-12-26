@@ -128,6 +128,31 @@ func TestOnlyTheWholeWordsJoinAndLeaveAreRead(t *testing.T) {
 	}
 }
 
+// TestAJoinThatNamesNoSessionIsTakenAndDropped fails if the voice refuses a
+// JOIN that carries no sender session. A person's Dispatch message names
+// none (internal/envoy, dispatchText), and a refusal makes Envoy deliver
+// the message again for ever.
+func TestAJoinThatNamesNoSessionIsTakenAndDropped(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	rig.record("sess-1")
+	loop, rec, _ := joinLoop(t, rig)
+	loop.startSession("sess-1")
+	m := joinMessage()
+	m.SourceSession = ""
+
+	if err := loop.l.Deliver(context.Background(), m); err != nil {
+		t.Fatalf("a JOIN with no sender session was refused, so Envoy would bring it again: %v", err)
+	}
+
+	if joins := rig.joins(); len(joins) != 0 {
+		t.Errorf("the roster holds %+v, want nothing: there is no session to send a pointer to", joins)
+	}
+	if rows := rec.all(); len(rows) != 0 {
+		t.Errorf("it left %d rows in the meeting record, want none", len(rows))
+	}
+}
+
 // TestAnEndWhileTheEnvoySessionIsClosedSendsNothingYet fails if a meeting's
 // end tries its last pointer while the unit's Envoy session is closed. The
 // end's writes go whatever Envoy does; the send waits for the round after
@@ -318,22 +343,6 @@ func TestALineJustAfterAPointerIsNamedWithinTheInterval(t *testing.T) {
 	stored := rig.envoy.to("agent-1")
 	if waited := stored[1].at.Sub(first.at); waited > time.Minute {
 		t.Errorf("the line was named %s after the pointer before it, want at most 1m", waited)
-	}
-}
-
-// pollFor polls until done is true, up to d, and reports whether it became
-// true. A poll, not a wait on the roster: the round it waits for runs on the
-// roster's own goroutine, which the test's clock set going.
-func pollFor(d time.Duration, done func() bool) bool {
-	deadline := time.Now().Add(d)
-	for {
-		if done() {
-			return true
-		}
-		if time.Now().After(deadline) {
-			return false
-		}
-		time.Sleep(time.Millisecond)
 	}
 }
 
