@@ -18,7 +18,7 @@ import (
 // clears those held rows (storage.SQLiteStore.EndSession).
 type NoticeQueue interface {
 	PendingUnheardNotices() ([]storage.UnheardNotice, error)
-	MarkUnheardNoticeSent(key string) error
+	ForgetUnheardNotice(key string) error
 }
 
 // NoticeSender sends one notice to the Envoy session to, as a reply to the
@@ -113,8 +113,8 @@ func (n *UnheardNotices) Send(ctx context.Context) {
 				continue
 			}
 		}
-		if err := n.queue.MarkUnheardNoticeSent(notice.Key); err != nil {
-			n.logf("voice: forget the notice sent to %q for message %q: %v", notice.Target, notice.EventID, err)
+		if err := n.queue.ForgetUnheardNotice(notice.Key); err != nil {
+			n.logf("voice: forget the notice of %q for message %q: %v", notice.Target, notice.EventID, err)
 		}
 	}
 }
@@ -127,13 +127,13 @@ func (n *UnheardNotices) sendOne(ctx context.Context, notice *storage.UnheardNot
 }
 
 // unheardNoticeKept bounds how long the unit keeps sending a notice its
-// agent does not take: Envoy keeps a stored message for 72 hours, so a
-// notice older than that could not be read even once a send placed it, and
-// the queue would otherwise hold a row for every agent that went away.
-// Envoy's own "gone" is no bound: it reports a session gone an hour after
-// its last registration, and a session resumed under that id registers
-// again (legion-envoy, the session registry's gone horizon), so a notice
-// dropped on a gone answer would be lost to an agent that comes back.
+// agent does not take: after three days it stops trying, so the queue holds
+// no row for an agent that never comes back. The span is Envoy's own
+// retention of a stored message, which is as long as a notice placed now
+// would wait to be read. Envoy's "gone" is no bound: it reports a session
+// gone an hour after its last registration, and a session resumed under
+// that id registers again (legion-envoy, the registry's gone horizon), so a
+// notice dropped on a gone answer would be lost to an agent that comes back.
 const unheardNoticeKept = 72 * time.Hour
 
 // noSuchAgent reports whether err says the notice names an address Envoy

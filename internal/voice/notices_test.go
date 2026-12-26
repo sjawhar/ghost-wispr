@@ -118,12 +118,12 @@ func heldKinds(t *testing.T, store *storage.SQLiteStore, sessionID string) []str
 	return kinds
 }
 
-// TestANoticeNoSendCanPlaceIsDropped fails if the unit sends a notice for
-// ever, or drops one an agent that comes back could still take. Envoy
-// reports a session gone an hour after it last registered, and a session
-// resumed under that id registers again, so only its age retires a notice
-// whose agent is away.
-func TestANoticeNoSendCanPlaceIsDropped(t *testing.T) {
+// TestAFailedSendKeepsItsNoticeUntilItsAgeRetiresIt fails if the unit sends
+// a notice for ever, or gives up on one an agent that comes back could still
+// take. Envoy reports a session gone an hour after it last registered, and a
+// session resumed under that id registers again, so only its age retires a
+// notice whose agent is away.
+func TestAFailedSendKeepsItsNoticeUntilItsAgeRetiresIt(t *testing.T) {
 	runParallel(t)
 	for name, fail := range map[string]error{
 		"the agent's session is gone":   &envoy.ListenerError{Path: "/v1/messages/send", Status: http.StatusNotFound, State: string(envoy.StateGone)},
@@ -143,10 +143,17 @@ func TestANoticeNoSendCanPlaceIsDropped(t *testing.T) {
 			if owed := owedNotices(t, store); len(owed) != 1 {
 				t.Fatalf("after %s the store owes %v, want the notice kept for the agent's return", name, owed)
 			}
-			// Past the time the unit keeps it, the notice goes: Envoy would
-			// hold it for the agent no longer either.
-			queuedLongAgo(t, store, "evt-1")
+			// Three days on, the unit stops trying, and it stops sending.
+			queuedHoursAgo(t, store, "evt-1", 71)
 			notices.Send(context.Background())
+			if len(envoyFake.sends) != 2 || len(owedNotices(t, store)) != 1 {
+				t.Fatalf("at 71 hours the unit sent %v and owes %v, want another try and the notice kept", envoyFake.sends, owedNotices(t, store))
+			}
+			queuedHoursAgo(t, store, "evt-1", 73)
+			notices.Send(context.Background())
+			if len(envoyFake.sends) != 2 {
+				t.Errorf("at 73 hours the unit sent %v, want no further try", envoyFake.sends)
+			}
 			if owed := owedNotices(t, store); len(owed) != 0 {
 				t.Fatalf("the store still owes %v, want the notice retired by its age", owed)
 			}
@@ -154,13 +161,55 @@ func TestANoticeNoSendCanPlaceIsDropped(t *testing.T) {
 	}
 }
 
-// queuedLongAgo moves the notice of message eventID back beyond the time the
-// unit keeps one.
-func queuedLongAgo(t *testing.T, store *storage.SQLiteStore, eventID string) {
+// queuedHoursAgo moves the notice of message eventID back by hours.
+func queuedHoursAgo(t *testing.T, store *storage.SQLiteStore, eventID string, hours int) {
 	t.Helper()
-	long := time.Now().UTC().Add(-2 * unheardNoticeKept).Format("2006-01-02T15:04:05.000000000Z07:00")
-	if _, err := store.DB().Exec(`UPDATE unheard_notices SET queued_at = ? WHERE event_id = ?`, long, eventID); err != nil {
+	// The layout the store writes (internal/storage, voiceRecordTime), which
+	// this package cannot name.
+	back := time.Now().UTC().Add(-time.Duration(hours) * time.Hour).Format("2006-01-02T15:04:05.000000000Z07:00")
+	if _, err := store.DB().Exec(`UPDATE unheard_notices SET queued_at = ? WHERE event_id = ?`, back, eventID); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestAnOlderDatabasesNoticeTableGetsItsTime fails if a database whose
+// unheard_notices an earlier build made without queued_at is left without
+// the column: the queue's write runs inside the meeting's end, so the end,
+// and with it every pause and stop, would fail for good.
+func TestAnOlderDatabasesNoticeTableGetsItsTime(t *testing.T) {
+	runParallel(t)
+	path := filepath.Join(t.TempDir(), "voice.db")
+	store := noticeStore(t, path)
+	if _, err := store.DB().Exec(`DROP TABLE unheard_notices;
+		CREATE TABLE unheard_notices (
+			idempotency_key TEXT PRIMARY KEY,
+			target TEXT NOT NULL,
+			event_id TEXT NOT NULL,
+			text TEXT NOT NULL
+		);
+		INSERT INTO unheard_notices(idempotency_key, target, event_id, text) VALUES('key-1', 'agent-0', 'evt-0', 'Nobody heard it.')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store = noticeStore(t, path)
+	recordMeeting(t, store, "sess-1")
+	holdAgentMessage(t, store, "sess-1", "agent-1", "evt-1")
+	endMeeting(t, store, "sess-1")
+	envoyFake := &noticeEnvoy{}
+	openNotices(t, store, envoyFake)
+	// The older build's notice is dated from this start, so it is sent and
+	// not retired unsent, and the new meeting's notice goes with it.
+	sent := map[string]bool{}
+	for _, notice := range envoyFake.stored {
+		sent[notice.to] = true
+	}
+	if !sent["agent-0"] || !sent["agent-1"] {
+		t.Fatalf("the open sent %v, want the older build's notice and this meeting's", envoyFake.stored)
+	}
+	if owed := owedNotices(t, store); len(owed) != 0 {
+		t.Fatalf("the store still owes %v, want none", owed)
 	}
 }
 
@@ -342,11 +391,11 @@ type markOnceFails struct {
 	key string
 }
 
-func (s *markOnceFails) MarkUnheardNoticeSent(key string) error {
+func (s *markOnceFails) ForgetUnheardNotice(key string) error {
 	if key == s.key {
 		return errors.New("the store stopped before it could forget the notice")
 	}
-	return s.SQLiteStore.MarkUnheardNoticeSent(key)
+	return s.SQLiteStore.ForgetUnheardNotice(key)
 }
 
 // TestANoticeIsStoredOnce fails if a notice sent again after a restart

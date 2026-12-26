@@ -1145,17 +1145,25 @@ func (s *SQLiteStore) init(dbPath string) error {
 	// its meeting, so it names no session and has no foreign key: the agent
 	// is owed it after the meeting is deleted, and it holds no word of it.
 	// queued_at bounds how long the unit keeps trying to send one an agent
-	// that has gone away cannot take.
+	// that has gone away cannot take; a row an older build queued carries
+	// no time, and the backfill below dates it from this start.
 	if _, err := s.db.Exec(`
 		CREATE TABLE IF NOT EXISTS unheard_notices (
 			idempotency_key TEXT PRIMARY KEY,
 			target TEXT NOT NULL,
 			event_id TEXT NOT NULL,
 			text TEXT NOT NULL,
-			queued_at TEXT NOT NULL
+			queued_at TEXT NOT NULL DEFAULT ''
 		);
 	`); err != nil {
 		return fmt.Errorf("create unheard notices table: %w", err)
+	}
+	if err := addColumns(s.db, "unheard_notices", `queued_at TEXT NOT NULL DEFAULT ''`); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`UPDATE unheard_notices SET queued_at = ? WHERE queued_at = ''`,
+		recordTime(time.Now().UTC())); err != nil {
+		return fmt.Errorf("date the notices an older build queued: %w", err)
 	}
 	// Finish the erase of deletions it was owed for when the app stopped. The
 	// backup taken at this start holds none of their words.

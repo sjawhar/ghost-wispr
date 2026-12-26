@@ -95,8 +95,13 @@ func (s *SQLiteStore) PendingUnheardNotices() ([]UnheardNotice, error) {
 		if err := rows.Scan(&notice.Key, &notice.Target, &notice.EventID, &notice.Text, &queuedAt); err != nil {
 			return nil, fmt.Errorf("scan a queued unheard notice: %w", err)
 		}
-		if notice.QueuedAt, err = time.Parse(voiceRecordTime, queuedAt); err != nil {
-			return nil, fmt.Errorf("read when the notice %s was queued: %w", notice.Key, err)
+		// A row an older build queued carries no time until the open's
+		// backfill dates it; one no clock wrote is left at the zero time,
+		// which retires that notice rather than stopping every other.
+		if queuedAt != "" {
+			if notice.QueuedAt, err = time.Parse(voiceRecordTime, queuedAt); err != nil {
+				notice.QueuedAt = time.Time{}
+			}
 		}
 		notices = append(notices, notice)
 	}
@@ -106,10 +111,11 @@ func (s *SQLiteStore) PendingUnheardNotices() ([]UnheardNotice, error) {
 	return notices, nil
 }
 
-// MarkUnheardNoticeSent forgets the notice key names: Envoy has stored it.
-func (s *SQLiteStore) MarkUnheardNoticeSent(key string) error {
+// ForgetUnheardNotice drops the notice key names: the unit owes it no more,
+// because Envoy has stored it or its age retired it.
+func (s *SQLiteStore) ForgetUnheardNotice(key string) error {
 	if _, err := s.db.Exec(`DELETE FROM unheard_notices WHERE idempotency_key = ?`, key); err != nil {
-		return fmt.Errorf("mark the unheard notice %s sent: %w", key, err)
+		return fmt.Errorf("forget the unheard notice %s: %w", key, err)
 	}
 	return nil
 }

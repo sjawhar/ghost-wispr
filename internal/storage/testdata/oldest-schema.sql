@@ -156,7 +156,6 @@ CREATE TABLE unheard_notices (
 	target TEXT NOT NULL,
 	event_id TEXT NOT NULL,
 	text TEXT NOT NULL,
-	queued_at TEXT NOT NULL,
 	PRIMARY KEY (idempotency_key)
 );
 CREATE TABLE voice_question_erasures (
