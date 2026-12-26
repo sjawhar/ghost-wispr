@@ -404,17 +404,23 @@ func TestADispatchFrameIsDeliveredAsThePersonsWords(t *testing.T) {
 	message := `{"event":{"type":"message.created","issue_key":null,"payload":{"id":"msg-1","body":"Wispr, are you there?"}},"delivery":{"attempt":1,"mode":"steer","id":"msg-1"}}`
 	comment := `{"event":{"type":"comment.created","issue_key":"INFRA-1","payload":{"id":"c-1","body":"Please read this one out."}},"delivery":{"attempt":2,"mode":"steer","comment_id":"c-1","target":"t"}}`
 	noBody := `{"event":{"type":"ask.answered","payload":{"id":"a-1"}},"delivery":{"attempt":1}}`
+	// A body of white space alone, and one Dispatch cut at its limit, which it
+	// says beside the body.
+	blank := `{"event":{"type":"message.created","payload":{"id":"msg-2","body":"  \n "}},"delivery":{"attempt":1}}`
+	cut := `{"event":{"type":"message.created","payload":{"id":"msg-3","body":"The first half","body_truncated":true}},"delivery":{"attempt":1}}`
 	for seq, row := range []struct {
 		name, source, payload, summary, want string
 	}{
 		{"a person's message", "dispatch", message, "summary", "Wispr, are you there?"},
 		{"a person's comment", "dispatch", comment, "summary", "Please read this one out."},
-		{"a repaired delivery", "dispatch-repair", message, "summary", "Wispr, are you there?"},
 		{"an event with no body", "dispatch", noBody, "An ask was answered.", "An ask was answered."},
 		{"an event with no body and no summary", "dispatch", noBody, "", noBody},
+		{"a body of white space alone", "dispatch", blank, "A person wrote.", "A person wrote."},
+		{"a body Dispatch cut at its limit", "dispatch", cut, "summary", "The first half (the message was cut here)"},
 		{"a payload that names no event", "dispatch", `{"foo":"bar"}`, "summary", `{"foo":"bar"}`},
 		{"a payload that is no frame", "dispatch", "not json at all", "summary", "not json at all"},
 		{"another source's payload", "agent", message, "summary", message},
+		{"a source that is not Dispatch's", "dispatch-repair", message, "summary", message},
 	} {
 		envelope, err := json.Marshal(map[string]any{
 			"event_id": "evt-" + row.name, "source": row.source, "source_session": "agent-7",

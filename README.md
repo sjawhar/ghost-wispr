@@ -900,6 +900,10 @@ What the voice hears, and where the room's words go:
   the request, at most 300 characters of what the room said, and the recording session's id and
   time range. Envoy keeps messages for 72 hours. The agent reads the message with its own model, so
   the message also reaches that model's vendor.
+- A person's message to the voice through Dispatch arrives as the words they typed, and becomes a
+  held result as an agent's answer does: it goes where held results go, to the voice's model when
+  a session opens and at each wake, and Wispr says it in the room when someone asks for it. One
+  that arrives while nothing records is taken and dropped: nothing is stored, and nobody is told.
 - A write leaves the unit, and so does a message to an agent: deleting a segment or the session
   recalls neither. An agent that read the transcript through the unit's API keeps what it read.
 - The voice record (`voice_record`), which the session's page shows, holds what the room said to

@@ -653,22 +653,26 @@ func (s *Session) flushResume() {
 // would otherwise say that JSON in the room. So a frame gives its body, and a
 // frame of an event that carries none, such as an answered ask, gives the
 // summary the hub rendered beside it; only where neither exists does the
-// payload stand, since no message is lost that way. The listener's own client
-// reads the body the same way, but takes only a frame that names a delivery
-// and falls back to no summary (@sjawhar/pi-envoy, readDispatchPayload); both
-// differences are on purpose, since a frame of Dispatch's that names no
-// delivery still carries a person's words, and a host that speaks what it is
-// given has nothing better to say for an event that carries none. The sources
-// are the envelope's own (the listener's EnvelopeSchema, where a sender's own
-// send writes "agent"), so no sender can ask for this.
+// payload stand, since no message is lost that way. A body Dispatch cut at its
+// limit says so in the words it gives, because the frame that carried the flag
+// is gone. The listener's own client reads the body the same way, but takes
+// only a frame that names a delivery and falls back to no summary
+// (@sjawhar/pi-envoy, readDispatchPayload); both differences are on purpose,
+// since a frame of Dispatch's that names no delivery still carries a person's
+// words, and a host that speaks what it is given has nothing better to say for
+// an event that carries none. The hub builds the envelope's source from the
+// sender's own request (the listener's api.go, Source: body.Source), so a
+// sender can claim Dispatch's; a forged source gains nothing, since the sender
+// already chooses the text.
 func dispatchText(source, payload, summary string) (string, bool) {
-	if source != "dispatch" && source != "dispatch-repair" {
+	if source != "dispatch" {
 		return "", false
 	}
 	var frame struct {
 		Event *struct {
 			Payload struct {
 				Body string `json:"body"`
+				Cut  bool   `json:"body_truncated"`
 			} `json:"payload"`
 		} `json:"event"`
 	}
@@ -677,8 +681,13 @@ func dispatchText(source, payload, summary string) (string, bool) {
 	if err := json.Unmarshal([]byte(payload), &frame); err != nil || frame.Event == nil {
 		return "", false
 	}
-	if frame.Event.Payload.Body != "" {
-		return frame.Event.Payload.Body, true
+	// A body of white space alone is nothing to say, and takes the summary as
+	// an absent one does.
+	if body := frame.Event.Payload.Body; strings.TrimSpace(body) != "" {
+		if frame.Event.Payload.Cut {
+			return body + " (the message was cut here)", true
+		}
+		return body, true
 	}
 	return summary, summary != ""
 }
