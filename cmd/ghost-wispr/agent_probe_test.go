@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -76,4 +77,84 @@ func TestAgentProbeTellIsUnsolicited(t *testing.T) {
 	if len(s.sent) != 1 || s.sent[0].InReplyTo != "" || s.sent[0].Target != "pi" || s.sent[0].Reply != envoy.ReplyNone || s.sent[0].Message != "News" {
 		t.Fatalf("tell = %+v", s.sent)
 	}
+}
+
+// TestAgentProbeListenKeepsOneIdentityForTheWholeStep fails if a listening
+// probe does not send each line of its input from its own session, or does
+// not print each message it receives: the agent-join step joins and leaves
+// from one Envoy session, so a JOIN and the LEAVE after it must carry one
+// source.
+func TestAgentProbeListenKeepsOneIdentityForTheWholeStep(t *testing.T) {
+	var output bytes.Buffer
+	s := &adapterSession{id: "probe"}
+	p := &agentProbe{session: s, out: &output, print: true, messages: make(chan *envoy.Message, 4), wait: 5 * time.Second}
+	if err := p.listen(context.Background(), "pi", strings.NewReader("JOIN\n\n  LEAVE  \n")); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.sent) != 2 {
+		t.Fatalf("the probe sent %+v, want JOIN and LEAVE and nothing for the blank line", s.sent)
+	}
+	for i, want := range []string{"JOIN", "LEAVE"} {
+		if s.sent[i].Message != want || s.sent[i].Target != "pi" || s.sent[i].InReplyTo != "" || s.sent[i].Reply != envoy.ReplyNone {
+			t.Errorf("send %d = %+v, want %q to pi, unsolicited", i, s.sent[i], want)
+		}
+	}
+	if s.sent[0].IdempotencyKey == s.sent[1].IdempotencyKey {
+		t.Errorf("both sends carry the key %q, so Envoy would store one of them", s.sent[0].IdempotencyKey)
+	}
+}
+
+// TestAgentProbeListenAnswersNoMessage fails if a listening probe replies to
+// a message it receives: the step reads the unit's pointers, and a reply to
+// one would reach the room as a held result.
+func TestAgentProbeListenAnswersNoMessage(t *testing.T) {
+	var output probeOutput
+	s := &adapterSession{id: "probe"}
+	p := &agentProbe{session: s, out: &output, print: true, reply: "Ready", messages: make(chan *envoy.Message, 4), wait: 5 * time.Second}
+	p.messages <- &envoy.Message{EventID: "pointer-1", SourceSession: "pi", Text: "Ghost Wispr: 2 new lines"}
+	input, writer := io.Pipe()
+	done := make(chan error, 1)
+	go func() { done <- p.listen(context.Background(), "pi", input) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(output.String(), "pointer-1") {
+		if time.Now().After(deadline) {
+			t.Fatalf("the probe printed no received line in 5 s: %q", output.String())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if len(s.sent) != 0 {
+		t.Errorf("the probe answered the message with %+v, want no send", s.sent)
+	}
+	if !strings.Contains(output.String(), "Ghost Wispr: 2 new lines") {
+		t.Errorf("the received line holds no text, so the step cannot read the pointer: %q", output.String())
+	}
+}
+
+// TestAgentProbeListenNeedsTheSessionItSendsTo fails if the usage lets a
+// listening probe start with no target, or with a reply text it never uses.
+func TestAgentProbeListenNeedsTheSessionItSendsTo(t *testing.T) {
+	for _, args := range [][]string{
+		{"agent-probe", "--listen"},
+		{"agent-probe", "--listen", "--reply", "Ready", "--tell-to", "pi"},
+	} {
+		var out, errOut bytes.Buffer
+		if code := runAgentProbeCommand(context.Background(), args, "", &out, &errOut); code != 2 {
+			t.Errorf("%v gave %d, want the usage and 2: %s", args[1:], code, errOut.String())
+		}
+	}
+}
+
+// probeOutput is the buffer the probe's goroutine writes and a test reads.
+type probeOutput struct{ lockedBuffer }
+
+func (b *probeOutput) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }

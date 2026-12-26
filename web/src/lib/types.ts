@@ -59,6 +59,12 @@ export enum HealthStatus {
   Loading = 'loading',
 }
 
+export enum LeaveReason {
+  Message = 'leave message',
+  MeetingEnded = 'meeting ended',
+  SessionGone = 'session gone',
+}
+
 export interface BaseEvent {
   type: string
   version: number
