@@ -1124,6 +1124,35 @@ func (s *SQLiteStore) init(dbPath string) error {
 		return fmt.Errorf("create mcp_events index: %w", err)
 	}
 
+	// joined_agents: the agents that listen to a meeting (joined_agents.go),
+	// a row for each join. The row stays after the join ends, so a past
+	// recorder session's page lists who listened to it. No foreign key names
+	// the recorder session: a join is not tied to one (it can wait for the
+	// next), and a deleted recorder session does not end a join. left_at is
+	// NULL while the join is open, which the partial unique index keys on, so
+	// an agent has at most one open join. The owed columns hold the last
+	// pointer the unit still owes the agent after its join ended.
+	if _, err := s.db.Exec(`
+		CREATE TABLE IF NOT EXISTS joined_agents (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			agent TEXT NOT NULL,
+			title TEXT NOT NULL DEFAULT '',
+			session_id TEXT NOT NULL DEFAULT '',
+			joined_at TEXT NOT NULL,
+			left_at TEXT,
+			leave_reason TEXT NOT NULL DEFAULT '',
+			since_ms INTEGER NOT NULL DEFAULT 0,
+			owed INTEGER NOT NULL DEFAULT 0,
+			owed_since_ms INTEGER NOT NULL DEFAULT 0,
+			owed_to_ms INTEGER NOT NULL DEFAULT 0,
+			owed_lines INTEGER NOT NULL DEFAULT 0
+		);
+		CREATE UNIQUE INDEX IF NOT EXISTS idx_joined_agents_open ON joined_agents(agent) WHERE left_at IS NULL;
+		CREATE INDEX IF NOT EXISTS idx_joined_agents_session ON joined_agents(session_id);
+	`); err != nil {
+		return fmt.Errorf("create joined agents table: %w", err)
+	}
+
 	// A session that owed Drive a replacement before the folder ledger
 	// existed owes it for its own folder and each merged source's that has
 	// one, as refined audio deletion records it now.

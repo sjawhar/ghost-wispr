@@ -1227,6 +1227,17 @@ func (m *Manager) ActiveSession() (string, time.Time) {
 	return m.currentSessionID, m.currentStartedAt
 }
 
+// EndingSession reports whether an end of the current recorder session is
+// under way: from the moment the end claims it until the session is
+// cleared. An agent that joins the meeting then listens to the next
+// recorder session, not to the one that is going (internal/voice, the
+// roster of joined agents).
+func (m *Manager) EndingSession() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.endingSession
+}
+
 // moveSessionLocked makes id ("" for none) the current session. With none
 // current, none is a test session (currentTest). m.mu is held.
 func (m *Manager) moveSessionLocked(id string) {
