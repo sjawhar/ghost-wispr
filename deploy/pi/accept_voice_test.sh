@@ -1710,7 +1710,7 @@ def join_message(agent, text):
     def apply(rows):
         if text == "JOIN":
             rows.append({"agent": agent, "title": "Ghost Wispr test agent", "session_id": active_meeting(),
-                         "joined_at": iso(t), "left_at": "", "leave_reason": "", "since": 0,
+                         "joined_at": iso(t), "joined_ms": t, "left_at": "", "leave_reason": "", "since": 0,
                          "last_ms": t - POINTER_INTERVAL_MS, "ended_sent": False, "follow_next": False})
         elif text == "LEAVE":
             for row in rows:
@@ -3206,10 +3206,16 @@ def session_status(session, t):
 
 def refinement_status(session, t):
     """A session's refinement, which replaces its lines and their times once it has ended: pending
-    while it records, running for 2 s after its end, then completed."""
+    while it records, running for 2 s after its end, then completed. In agent-join it runs for a
+    minute, as the unit's does: it lands long after the last pointer, whose range the step reads
+    against the lines as they stand. join-refined-early: it lands at the end instead, before that
+    read, and the times the pointer named are gone."""
     if session["ends_at"] is None or t < session["ends_at"]:
         return "pending"
-    return "running" if t < session["ends_at"] + 2000 else "completed"
+    running = 2000
+    if "agent-join" in SCENARIO and "join-refined-early" not in SCENARIO:
+        running = 60000
+    return "running" if t < session["ends_at"] + running else "completed"
 
 
 def hear(words):
@@ -3375,12 +3381,30 @@ def echo_api(method, path, body, answer):
     return answer(405, {"error": "method not allowed"})
 
 
+# How long the page gives an agent an empty title in join-late-title: the registry read at the JOIN
+# did not answer in its 5 s, and the round that follows fills it.
+TITLE_LATE_MS = 25000
+
+
+def listed_title(row, t):
+    """The title the page gives a joined agent at T: the one its Envoy session registered with, or
+    none at all with join-no-title, or none until TITLE_LATE_MS after its JOIN with
+    join-late-title."""
+    if "join-no-title" in SCENARIO:
+        return ""
+    if "join-late-title" in SCENARIO and t < row.get("joined_ms", 0) + TITLE_LATE_MS:
+        return ""
+    return row["title"]
+
+
 def join_api(method, path, answer):
     """The routes the agent-join step reads of a recorder session: the lines of a range (since,
     until and reader, as a pointer names them), the agents the page lists, and "Delete text" on one
     line. join-no-route: a build with no joined-agents route, which answers 404. join-no-title: the
-    page lists each agent with an empty title, which names nobody. join-delete-drops-line: "Delete
-    text" removes the line instead of blanking its words."""
+    page lists each agent with an empty title, which names nobody. join-late-title: the page lists
+    it with an empty title until a round fills it, as a unit whose registry read did not answer at
+    the JOIN does. join-delete-drops-line: "Delete text" removes the line instead of blanking its
+    words."""
     t = now_ms()
     session_id = path.split("/")[3]
     rest = path.split("/", 4)[4]
@@ -3396,7 +3420,7 @@ def join_api(method, path, answer):
             return answer(404, {"error": "get session: not found"})
         # The keys internal/server writes (server.JoinedAgent): the recorder session is the path, so
         # no row names it, and an open join has left_at null with an empty reason.
-        return answer(200, [{"agent": row["agent"], "title": "" if "join-no-title" in SCENARIO else row["title"],
+        return answer(200, [{"agent": row["agent"], "title": listed_title(row, t),
                              "joined_at": row["joined_at"],
                              "left_at": row["left_at"] or None, "leave_reason": row["leave_reason"]}
                             for row in json.loads(read("joined.json") or "[]") if row["session_id"] == session_id])
@@ -7900,10 +7924,15 @@ printf 'NOTE: %d cases decided against the answer'"'"'s first_audio\n' "$first_a
 # still leaves nothing on Drive, and a last pointer that names a line stored after the press is the
 # unit doing what R3 asks. join-no-session-id is the one case where the step never reads the
 # meeting its own press started: its cleanup must still delete it, on the unit and on Drive.
+# join-refined-early is the one case the step cannot answer: the replacement of the meeting's lines
+# and their times lands before it reads them, so the times the last pointer named are gone and the
+# step reports UNKNOWN rather than judging a unit on times that moved. join-late-title must pass: a
+# unit whose registry read did not answer at the JOIN fills the title in a later round, and the
+# step waits for it as it waits for the row.
 readonly join_args='--step agent-join --event-timeout 10 --answer-timeout 60'
 readonly join_scenarios=(no-pointer silent no-route held-result words wrong-count pointer-after-end
   left-pointer pointer-tail wrong-reader no-title delete-drops-line probe-dies sorted-address drive-late
-  late-line late-line-missed clock-to-ms no-session-id)
+  late-line late-line-missed clock-to-ms no-session-id refined-early late-title)
 run_agent_join_cases() {
   local scenario
   if [[ -z $list_cases && ! -s $root/bin/device.crt ]]; then
@@ -8009,7 +8038,7 @@ check_agent_join_cases() {
   expect_line join-wrong-reader "FAIL: agent-join: A's first pointer: the address the pointer gives names the reader other-agent, and this agent is probe-session-1"
   # A page that lists an agent with no title names nobody, which is R2's list data.
   expect_rc join-no-title 1
-  expect_line join-no-title 'FAIL: agent-join: the page lists A (probe-session-1) as "", and the title of its Envoy session is "Ghost Wispr test agent"'
+  expect_line join-no-title 'FAIL: agent-join: the page of recorder session echo-1 lists A (probe-session-1) as "" 75 s after its JOIN, and the title of its Envoy session is "Ghost Wispr test agent"'
   expect_no_line join-no-title 'PASS: agent-join: the page of recorder session echo-1 lists A'
   # "Delete text" blanks a line's words and removes no line: a read that lost one read something
   # else, and the words being gone with it is no pass.
@@ -8061,6 +8090,19 @@ check_agent_join_cases() {
   expect_line join-no-session-id "PASS: agent-join: cleanup: deleted the Drive folder of recorder session echo-1 with the Pi's own Google identity"
   [[ $(sort "$root/join-no-session-id/state/deleted.log" 2>/dev/null | paste -sd ' ' -) == 'echo-1' ]] \
     || check_failed "join-no-session-id: the step deleted $(tr '\n' ' ' <"$root/join-no-session-id/state/deleted.log" 2>/dev/null), want echo-1"
+  # The replacement of the meeting's lines and their times lands before the step reads them: the
+  # times the last pointer named are gone, so the step says it cannot tell, and judges nothing.
+  expect_rc join-refined-early 2
+  expect_line join-refined-early 'UNKNOWN: agent-join: '
+  expect_line join-refined-early 'have already been replaced (refinement_status completed)'
+  expect_no_line join-refined-early "PASS: agent-join: B's last pointer ends at "
+  expect_no_line join-refined-early 'FAIL: agent-join:'
+  # A unit that fills an agent's title a round after its JOIN, which the registry read at the JOIN
+  # did not answer in time for: the step waits for the title, and the whole run passes.
+  expect_rc join-late-title 0
+  expect_line join-late-title 'PASS: agent-join: the page of recorder session echo-1 lists A (probe-session-1) as "Ghost Wispr test agent"'
+  expect_line join-late-title 'PASS: agent-join: the page of recorder session echo-1 lists B (probe-session-2) as "Ghost Wispr test agent"'
+  expect_line join-late-title 'PASS: agent-join: the page of recorder session echo-2 lists B (probe-session-2) as "Ghost Wispr test agent"'
   # A Drive that keeps the folder: the cleanup deletes the meeting on the unit, says which folder is
   # left, and the run fails.
   expect_rc join-drive-refuses 1
