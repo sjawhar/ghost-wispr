@@ -72,17 +72,21 @@ func joinedRows(t *testing.T, rr *httptest.ResponseRecorder) []map[string]any {
 // TestJoinedAgentsListAnOpenJoinAndOneThatEnded fails if a page leaves out,
 // misnames or misvalues any key of an agent that listens, or of one that
 // left: an open join has no leave time and no reason, and an agent that left
-// carries both.
+// carries both. Two of the three rows are one agent's, which left and joined
+// again, so a page that keeps one row for each Envoy session loses a join R2
+// asks for.
 func TestJoinedAgentsListAnOpenJoinAndOneThatEnded(t *testing.T) {
-	joinedLater, left := joinedAt.Add(time.Minute), joinedAt.Add(9*time.Minute)
+	left, joinedBetween, joinedAgain := joinedAt.Add(3*time.Minute), joinedAt.Add(2*time.Minute), joinedAt.Add(4*time.Minute)
 	hooks := joinedHooks(map[string][]JoinedAgent{joinedPage: {
-		{Agent: "session-listening", Title: "The agent that stayed", JoinedAt: joinedAt},
-		{Agent: "session-gone", Title: "The agent that left", JoinedAt: joinedLater, LeftAt: &left, LeaveReason: storage.LeaveMessage},
+		{Agent: "envoy-one", Title: "The agent that came back", JoinedAt: joinedAt, LeftAt: &left, LeaveReason: storage.LeaveMessage},
+		{Agent: "envoy-two", Title: "The agent that stayed", JoinedAt: joinedBetween},
+		{Agent: "envoy-one", Title: "The agent that came back", JoinedAt: joinedAgain},
 	}})
 	got := joinedRows(t, serveJoinedAgents(t, joinedStore(), hooks, joinedPage))
 	want := []map[string]any{
-		{"agent": "session-listening", "title": "The agent that stayed", "joined_at": "2026-12-19T14:02:00Z", "left_at": nil, "leave_reason": ""},
-		{"agent": "session-gone", "title": "The agent that left", "joined_at": "2026-12-19T14:03:00Z", "left_at": "2026-12-19T14:11:00Z", "leave_reason": "leave message"},
+		{"agent": "envoy-one", "title": "The agent that came back", "joined_at": "2026-12-19T14:02:00Z", "left_at": "2026-12-19T14:05:00Z", "leave_reason": "leave message"},
+		{"agent": "envoy-two", "title": "The agent that stayed", "joined_at": "2026-12-19T14:04:00Z", "left_at": nil, "leave_reason": ""},
+		{"agent": "envoy-one", "title": "The agent that came back", "joined_at": "2026-12-19T14:06:00Z", "left_at": nil, "leave_reason": ""},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("the page lists %v, want %v", got, want)
@@ -93,18 +97,24 @@ func TestJoinedAgentsListAnOpenJoinAndOneThatEnded(t *testing.T) {
 // agents of a session merged into it, lists an agent of a session that is not
 // on the page, or lists them in any order but the one they joined in: a
 // merged source keeps its own joins, which no other page holds, and a reader
-// of a merged meeting reads one meeting.
+// of a merged meeting reads one meeting. Two joins of one instant come in the
+// order the page's sessions give them, its own session first.
 func TestJoinedAgentsListEachMergedSessionsAgents(t *testing.T) {
+	joinedLater := joinedAt.Add(time.Minute)
 	hooks := joinedHooks(map[string][]JoinedAgent{
-		joinedPage:      {{Agent: "session-of-the-page", Title: "On the page", JoinedAt: joinedAt.Add(time.Minute)}},
-		joinedSource:    {{Agent: "session-of-the-source", Title: "On the merged source", JoinedAt: joinedAt}},
+		joinedPage: {{Agent: "session-of-the-page", Title: "On the page", JoinedAt: joinedLater}},
+		joinedSource: {
+			{Agent: "session-of-the-source", Title: "On the merged source", JoinedAt: joinedAt},
+			{Agent: "session-of-the-source-again", Title: "On the merged source too", JoinedAt: joinedLater},
+		},
 		joinedElsewhere: {{Agent: "session-of-another", Title: "On another page", JoinedAt: joinedAt}},
 	})
 	var listed []string
 	for _, row := range joinedRows(t, serveJoinedAgents(t, joinedStore(), hooks, joinedPage)) {
 		listed = append(listed, row["agent"].(string))
 	}
-	if want := []string{"session-of-the-source", "session-of-the-page"}; !slices.Equal(listed, want) {
+	want := []string{"session-of-the-source", "session-of-the-page", "session-of-the-source-again"}
+	if !slices.Equal(listed, want) {
 		t.Fatalf("the page lists %v, want %v: the agents of its sessions, in the order they joined", listed, want)
 	}
 }
@@ -143,6 +153,35 @@ func TestJoinedAgentsRefuseAnIdThatNamesNoSession(t *testing.T) {
 	var answer map[string]string
 	if err := json.Unmarshal(rr.Body.Bytes(), &answer); err != nil || !strings.HasPrefix(answer["error"], "get session: ") {
 		t.Errorf("the 404 says %s, want an error that names the session read", rr.Body)
+	}
+}
+
+// TestJoinedAgentsNeedTheAuthToken fails if a page's agents are served
+// without the unit's auth token, or are not served with it.
+func TestJoinedAgentsNeedTheAuthToken(t *testing.T) {
+	hooks := joinedHooks(map[string][]JoinedAgent{joinedPage: {
+		{Agent: "session-listening", Title: "The agent that stayed", JoinedAt: joinedAt},
+	}})
+	h, err := piHandler(testStaticFS(t), NewHub(), joinedStore(), hooks, "secret123", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func(password string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/api/sessions/"+joinedPage+"/joined-agents", nil)
+		if password != "" {
+			req.SetBasicAuth("ghost-wispr", password)
+		}
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		return rr
+	}
+	for _, password := range []string{"", "wrong"} {
+		if rr := get(password); rr.Code != http.StatusUnauthorized || strings.Contains(rr.Body.String(), "The agent that stayed") {
+			t.Fatalf("password %q: status %d body %s, want 401 and no agent", password, rr.Code, rr.Body)
+		}
+	}
+	if rr := get("secret123"); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "The agent that stayed") {
+		t.Fatalf("with the token: status %d body %s, want 200 and the agent", rr.Code, rr.Body)
 	}
 }
 

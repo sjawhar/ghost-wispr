@@ -38,10 +38,14 @@ describe('JoinedAgents', () => {
 
     const [first, second] = within(section()!).getAllByRole('listitem')
     expect(within(first).getByText('Agents join a meeting')).toBeTruthy()
-    expect(first.querySelector('time[datetime="2026-12-26T10:05:00Z"]')?.textContent).toBeTruthy()
+    expect(first.querySelector('time[datetime="2026-12-26T10:05:00Z"]')?.textContent).toMatch(
+      /\d{1,2}:\d{2}/,
+    )
     expect(first.textContent).not.toContain('left')
     expect(within(second).getByText('Laptop helper')).toBeTruthy()
-    expect(second.querySelector('time[datetime="2026-12-26T10:42:00Z"]')?.textContent).toBeTruthy()
+    expect(second.querySelector('time[datetime="2026-12-26T10:42:00Z"]')?.textContent).toMatch(
+      /\d{1,2}:\d{2}/,
+    )
     expect(second.textContent).toContain('meeting ended')
   })
 

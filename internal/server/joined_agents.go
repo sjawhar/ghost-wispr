@@ -1,7 +1,6 @@
 package server
 
 import (
-	"cmp"
 	"net/http"
 	"slices"
 )
@@ -15,7 +14,8 @@ import (
 // A page's agents come in the order they joined, across its sessions, as its
 // exchanges come in the order they happened (voiceExchanges): a reader of a
 // merged meeting reads one meeting, not one list for each session merged
-// into it.
+// into it. Two joins of one instant keep the order the page's sessions give
+// them: the page's own session first, then each session merged into it.
 func registerJoinedAgentsRoute(mux routeMux, store SessionStore, controls *ControlHooks) {
 	mux.HandleFunc("GET /api/sessions/{id}/joined-agents", func(w http.ResponseWriter, r *http.Request) {
 		sessions, ok := pageSessionIDs(w, r, store)
@@ -29,7 +29,7 @@ func registerJoinedAgentsRoute(mux routeMux, store SessionStore, controls *Contr
 			}
 		}
 		slices.SortStableFunc(agents, func(a, b JoinedAgent) int {
-			return cmp.Or(a.JoinedAt.Compare(b.JoinedAt), cmp.Compare(a.Agent, b.Agent))
+			return a.JoinedAt.Compare(b.JoinedAt)
 		})
 		writeJSON(w, http.StatusOK, agents)
 	})
