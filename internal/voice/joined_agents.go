@@ -2,6 +2,8 @@ package voice
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -291,6 +293,19 @@ func (r *JoinedAgents) sweepEndedMeetingsLocked() {
 			continue
 		}
 		session, err := r.cfg.Store.GetSession(a.SessionID)
+		if errors.Is(err, sql.ErrNoRows) {
+			// The meeting was deleted. Nothing else would ever end this
+			// join, and while it stays open the agent's every later JOIN is
+			// a silent success that adds no row, so it would hear nothing
+			// again. It is owed no last pointer: the address would name a
+			// meeting the unit no longer has.
+			if err := r.cfg.Store.EndJoinedAgent(a.ID, r.now(), storage.LeaveMeetingEnded, nil); err != nil {
+				r.cfg.Logf("voice: end the join of %s in the deleted meeting %q: %v", a.Agent, a.SessionID, err)
+				continue
+			}
+			r.cfg.Logf("voice: the join of %s ended: the meeting %q was deleted", a.Agent, a.SessionID)
+			continue
+		}
 		if err != nil {
 			r.cfg.Logf("voice: read the meeting %q of the joined %s: %v", a.SessionID, a.Agent, err)
 			continue
@@ -497,7 +512,8 @@ func (r *JoinedAgents) sendPointersLocked(ctx context.Context) {
 }
 
 // sendOwedLocked sends each last pointer Envoy has not stored, under the key
-// it had, until Envoy stores it or reports the agent gone (dropGoneLocked).
+// it had, until Envoy stores it or reports the agent gone
+// (readAgentsLocked).
 // Every other pointer has one send: a later one covers a lost one, and a
 // joined agent that misses one reads from its own cursor.
 func (r *JoinedAgents) sendOwedLocked(ctx context.Context) {
