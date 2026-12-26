@@ -31,8 +31,10 @@ func TestAPointerStopsBelowALineTheRecorderHasNotStoredYet(t *testing.T) {
 
 	rig.round()
 
+	// Reported, not fatal: the test goes on to the line that matters, which
+	// is whether the delayed line is named at all.
 	if tries := rig.envoy.tries("agent-1"); tries != 0 {
-		t.Fatalf("a round sent %d pointers while the recorder held a line of that millisecond, want none", tries)
+		t.Errorf("a round sent %d pointers while the recorder held a line of that millisecond, want none", tries)
 	}
 	if err := rig.store.AppendSegment("sess-1", delayed); err != nil {
 		t.Fatal(err)
