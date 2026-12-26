@@ -1947,6 +1947,15 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			ctx: ctx, url: cfg.Voice.EnvoyURL, store: store, logger: appLogger, deliver: voiceHooks.Deliver,
 			opener: envoyOpener{hub: envoyCredential},
 		}
+		// The agent adapter the exchange loop's functions and the notices
+		// below send through: Dispatch's reads, the meeting record's and
+		// wispr_state use it too.
+		agents := newUnitAgents(&cfg, voiceEnvoy, appLogger)
+		// An agent whose held message the room never heard is told so once
+		// the unit's Envoy session is open. The notices this start's recovery
+		// queued wait for that open, so the wiring comes before it.
+		notices := voice.NewUnheardNotices(store, agents.noticeOnce, nil)
+		wireUnheardNotices(voiceEnvoy, manager, notices)
 		followVoiceEnabled(&voiceHooks, voiceEnvoy)(&cfg)
 		onConfigChange(cfgStore, followVoiceEnabled(&voiceHooks, voiceEnvoy))
 		// The live transcription asks for no_delay only while the meeting voice
@@ -1964,9 +1973,8 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 				rc.OptionsChanged()
 			}
 		})
-		// The exchange loop's functions: Dispatch's reads, the meeting record's
-		// and wispr_state.
-		agents := newUnitAgents(&cfg, voiceEnvoy, appLogger)
+		// The exchange loop's functions: Dispatch's reads, the meeting
+		// record's and wispr_state.
 		functions := voiceFunctions(issues, store, summarizeWith(summaries), unitState{
 			capture:  func() string { return capture.captureState(micStatus) },
 			hardware: hardware,
@@ -1988,6 +1996,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			red:         func() bool { return hardware.voiceRed(capture, micStatus) },
 			notify:      hub.BroadcastVoiceEvent,
 			notice:      agents.notice,
+			notices:     notices,
 			waiting:     waitingLED{hardware},
 		}); err != nil {
 			slog.Warn("the meeting voice is off", "error", err)

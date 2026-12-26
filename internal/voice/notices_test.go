@@ -1,0 +1,523 @@
+package voice
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/sjawhar/ghost-wispr/internal/envoy"
+	"github.com/sjawhar/ghost-wispr/internal/storage"
+)
+
+// sentNotice is one send a fake Envoy saw.
+type sentNotice struct{ to, inReplyTo, text, key string }
+
+// noticeEnvoy is Envoy as a notice's send meets it: it stores one message
+// for every send under one idempotency key, and answers a repeat as it
+// answers the send it stored. fail, when set, fails every send.
+type noticeEnvoy struct {
+	stored []sentNotice
+	sends  []sentNotice
+	fail   error
+}
+
+func (e *noticeEnvoy) send(_ context.Context, to, inReplyTo, text, key string) error {
+	e.sends = append(e.sends, sentNotice{to, inReplyTo, text, key})
+	if e.fail != nil {
+		return e.fail
+	}
+	for _, held := range e.stored {
+		if held.key == key {
+			return nil
+		}
+	}
+	e.stored = append(e.stored, sentNotice{to, inReplyTo, text, key})
+	return nil
+}
+
+// noticeStore is a store on its own file, with path so a test can reopen it.
+func noticeStore(t *testing.T, path string) *storage.SQLiteStore {
+	t.Helper()
+	store, err := storage.NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	return store
+}
+
+// recordMeeting starts recorder session id.
+func recordMeeting(t *testing.T, store *storage.SQLiteStore, id string) {
+	t.Helper()
+	if err := store.CreateSession(id, loopBase); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// holdAgentMessage records the message Envoy event eventID carried from
+// agent session target as a held result of recorder session sessionID, as a
+// delivery does (Loop.Deliver), and returns its row id.
+func holdAgentMessage(t *testing.T, store *storage.SQLiteStore, sessionID, target, eventID string) int64 {
+	t.Helper()
+	id, inserted, err := store.AddVoiceItem(storage.VoiceItem{
+		SessionID: sessionID, Kind: "reply", At: loopBase, Text: "The bridge is ready.",
+		EventID: eventID, Target: target, Held: true,
+	})
+	if err != nil || !inserted {
+		t.Fatalf("hold the message of %s: inserted %v, %v", target, inserted, err)
+	}
+	return id
+}
+
+// endMeeting ends recorder session id, as the session manager does.
+func endMeeting(t *testing.T, store *storage.SQLiteStore, id string) {
+	t.Helper()
+	if err := store.EndSession(id, loopBase.Add(time.Minute), "", ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// openNotices is the sender of the queued notices, with its Envoy session
+// already open.
+func openNotices(t *testing.T, store NoticeQueue, envoy *noticeEnvoy) *UnheardNotices {
+	t.Helper()
+	notices := NewUnheardNotices(store, envoy.send, t.Logf)
+	notices.EnvoyOpened(context.Background())
+	return notices
+}
+
+// owedNotices are the notices the store still owes.
+func owedNotices(t *testing.T, store *storage.SQLiteStore) []storage.UnheardNotice {
+	t.Helper()
+	notices, err := store.PendingUnheardNotices()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return notices
+}
+
+// heldKinds are the kinds of the rows of recorder session sessionID that are
+// still held.
+func heldKinds(t *testing.T, store *storage.SQLiteStore, sessionID string) []string {
+	t.Helper()
+	items, err := store.VoiceItems(sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kinds []string
+	for i := range items {
+		if items[i].Held {
+			kinds = append(kinds, items[i].Kind)
+		}
+	}
+	return kinds
+}
+
+// TestAFailedSendKeepsItsNoticeUntilItsAgeRetiresIt fails if the unit sends
+// a notice for ever, or gives up on one an agent that comes back could still
+// take. Envoy reports a session gone an hour after it last registered, and a
+// session resumed under that id registers again, so only its age retires a
+// notice whose agent is away.
+func TestAFailedSendKeepsItsNoticeUntilItsAgeRetiresIt(t *testing.T) {
+	runParallel(t)
+	for name, fail := range map[string]error{
+		"the agent's session is gone":   &envoy.ListenerError{Path: "/v1/messages/send", Status: http.StatusNotFound, State: string(envoy.StateGone)},
+		"the send failed on the way":    errors.New("the listener did not answer"),
+		"the listener refused the send": &envoy.ListenerError{Path: "/v1/messages/send", Status: http.StatusTooManyRequests},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
+			recordMeeting(t, store, "sess-1")
+			holdAgentMessage(t, store, "sess-1", "agent-1", "evt-1")
+			endMeeting(t, store, "sess-1")
+			envoyFake := &noticeEnvoy{fail: fail}
+			notices := openNotices(t, store, envoyFake)
+			if len(envoyFake.sends) != 1 {
+				t.Fatalf("control: the round sent %v, want the one notice", envoyFake.sends)
+			}
+			if owed := owedNotices(t, store); len(owed) != 1 {
+				t.Fatalf("after %s the store owes %v, want the notice kept for the agent's return", name, owed)
+			}
+			// Three days on, the unit stops trying, and it stops sending.
+			queuedHoursAgo(t, store, "evt-1", 71)
+			notices.Send(context.Background())
+			if len(envoyFake.sends) != 2 || len(owedNotices(t, store)) != 1 {
+				t.Fatalf("at 71 hours the unit sent %v and owes %v, want another try and the notice kept", envoyFake.sends, owedNotices(t, store))
+			}
+			queuedHoursAgo(t, store, "evt-1", 73)
+			notices.Send(context.Background())
+			if len(envoyFake.sends) != 2 {
+				t.Errorf("at 73 hours the unit sent %v, want no further try", envoyFake.sends)
+			}
+			if owed := owedNotices(t, store); len(owed) != 0 {
+				t.Fatalf("the store still owes %v, want the notice retired by its age", owed)
+			}
+		})
+	}
+}
+
+// queuedHoursAgo moves the notice of message eventID back by hours.
+func queuedHoursAgo(t *testing.T, store *storage.SQLiteStore, eventID string, hours int) {
+	t.Helper()
+	// The layout the store writes (internal/storage, voiceRecordTime), which
+	// this package cannot name.
+	back := time.Now().UTC().Add(-time.Duration(hours) * time.Hour).Format("2006-01-02T15:04:05.000000000Z07:00")
+	if _, err := store.DB().Exec(`UPDATE unheard_notices SET queued_at = ? WHERE event_id = ?`, back, eventID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestAnOlderDatabasesNoticeTableGetsItsTime fails if a database whose
+// unheard_notices an earlier build made without queued_at is left without
+// the column: the queue's write runs inside the meeting's end, so the end,
+// and with it every pause and stop, would fail for good.
+func TestAnOlderDatabasesNoticeTableGetsItsTime(t *testing.T) {
+	runParallel(t)
+	path := filepath.Join(t.TempDir(), "voice.db")
+	store := noticeStore(t, path)
+	if _, err := store.DB().Exec(`DROP TABLE unheard_notices;
+		CREATE TABLE unheard_notices (
+			idempotency_key TEXT PRIMARY KEY,
+			target TEXT NOT NULL,
+			event_id TEXT NOT NULL,
+			text TEXT NOT NULL
+		);
+		INSERT INTO unheard_notices(idempotency_key, target, event_id, text) VALUES('key-1', 'agent-0', 'evt-0', 'Nobody heard it.')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store = noticeStore(t, path)
+	recordMeeting(t, store, "sess-1")
+	holdAgentMessage(t, store, "sess-1", "agent-1", "evt-1")
+	endMeeting(t, store, "sess-1")
+	envoyFake := &noticeEnvoy{}
+	openNotices(t, store, envoyFake)
+	// The older build's notice is dated from this start, so it is sent and
+	// not retired unsent, and the new meeting's notice goes with it.
+	sent := map[string]bool{}
+	for _, notice := range envoyFake.stored {
+		sent[notice.to] = true
+	}
+	if !sent["agent-0"] || !sent["agent-1"] {
+		t.Fatalf("the open sent %v, want the older build's notice and this meeting's", envoyFake.stored)
+	}
+	if owed := owedNotices(t, store); len(owed) != 0 {
+		t.Fatalf("the store still owes %v, want none", owed)
+	}
+}
+
+// TestANoticeNamingNoEnvoySessionIsDropped fails if a notice whose sender is
+// no address Envoy carries is kept: no send of it can ever leave the unit.
+func TestANoticeNamingNoEnvoySessionIsDropped(t *testing.T) {
+	runParallel(t)
+	store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
+	recordMeeting(t, store, "sess-1")
+	holdAgentMessage(t, store, "sess-1", "agent/one", "evt-1")
+	holdAgentMessage(t, store, "sess-1", "agent-2", "evt-2")
+	endMeeting(t, store, "sess-1")
+	envoyFake := &noticeEnvoy{}
+	openNotices(t, store, envoyFake).Send(context.Background())
+	// The second agent's notice is the control: a sender Envoy can carry is
+	// sent, and the one it cannot is dropped without a send.
+	if len(envoyFake.sends) != 1 || envoyFake.sends[0].to != "agent-2" {
+		t.Fatalf("the round sent %v, want agent-2's notice alone", envoyFake.sends)
+	}
+	if left := owedNotices(t, store); len(left) != 0 {
+		t.Fatalf("the store still owes %v, want none", left)
+	}
+}
+
+// TestAClosedEnvoySessionSendsNoNotice fails if a round runs after the unit's
+// Envoy session closed, which the voice turned off does: each send would fail
+// and log, and the queue would be read for nothing.
+func TestAClosedEnvoySessionSendsNoNotice(t *testing.T) {
+	runParallel(t)
+	store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
+	recordMeeting(t, store, "sess-1")
+	holdAgentMessage(t, store, "sess-1", "agent-1", "evt-1")
+	envoyFake := &noticeEnvoy{}
+	notices := openNotices(t, store, envoyFake)
+	notices.EnvoyClosed()
+	endMeeting(t, store, "sess-1")
+	notices.Send(context.Background())
+	if len(envoyFake.sends) != 0 {
+		t.Fatalf("the closed session sent %v, want nothing", envoyFake.sends)
+	}
+	if owed := owedNotices(t, store); len(owed) != 1 {
+		t.Fatalf("the store owes %v while the session is closed, want the one notice", owed)
+	}
+	// Control: the same round sends once the session is open again.
+	notices.EnvoyOpened(context.Background())
+	if len(envoyFake.stored) != 1 {
+		t.Fatalf("the reopened session stored %v, want the one notice", envoyFake.stored)
+	}
+}
+
+// TestTheNoticeSaysNobodyHeardTheMessage fails if the words the agent reads
+// are not the ones the approved spec fixes (INFRA-9984, Design, "A message
+// that nobody heard").
+func TestTheNoticeSaysNobodyHeardTheMessage(t *testing.T) {
+	runParallel(t)
+	store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
+	recordMeeting(t, store, "sess-1")
+	holdAgentMessage(t, store, "sess-1", "agent-1", "evt-1")
+	endMeeting(t, store, "sess-1")
+	envoyFake := &noticeEnvoy{}
+	openNotices(t, store, envoyFake).Send(context.Background())
+	const spoken = "Nobody in the room asked for this message before the meeting ended, so nobody heard it."
+	if len(envoyFake.stored) != 1 || envoyFake.stored[0].text != spoken {
+		t.Fatalf("the agent read %v, want %q", envoyFake.stored, spoken)
+	}
+}
+
+// TestAHeldMessageAtTheSessionsEndGetsANotice fails if the agent whose held
+// message the room never heard is not told so when the meeting ends: the
+// agent is left believing the room has its answer. A meeting too short to
+// keep is discarded after its end, and its sender is owed the notice all
+// the same, since it has no page to read either (R7).
+func TestAHeldMessageAtTheSessionsEndGetsANotice(t *testing.T) {
+	runParallel(t)
+	for _, discarded := range []bool{false, true} {
+		name := "kept"
+		if discarded {
+			name = "discarded as too short"
+		}
+		t.Run(name, func(t *testing.T) {
+			store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
+			recordMeeting(t, store, "sess-1")
+			holdAgentMessage(t, store, "sess-1", "agent-1", "evt-1")
+			envoy := &noticeEnvoy{}
+			loop := NewLoop(&LoopConfig{Recorder: store, Unheard: openNotices(t, store, envoy)})
+			defer loop.Close()
+			// Control: the voice's Envoy session is open and its sender
+			// works, and while the meeting records nobody is told anything.
+			loop.SessionEnded("another-meeting")
+			if len(envoy.sends) != 0 {
+				t.Fatalf("control: the recording meeting sent %v, want nothing", envoy.sends)
+			}
+			endMeeting(t, store, "sess-1")
+			if discarded {
+				if err := store.DiscardSession("sess-1"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			loop.SessionEnded("sess-1")
+			if len(envoy.stored) != 1 {
+				t.Fatalf("the end stored %v, want one notice", envoy.stored)
+			}
+			got := envoy.stored[0]
+			if got.to != "agent-1" || got.inReplyTo != "evt-1" {
+				t.Errorf("the notice went to %q in reply to %q, want agent-1 and its own message evt-1", got.to, got.inReplyTo)
+			}
+			if got.text == "" {
+				t.Error("the notice carried no words")
+			}
+			if left := owedNotices(t, store); len(left) != 0 {
+				t.Errorf("the store still owes %v, want none", left)
+			}
+		})
+	}
+}
+
+// TestASpokenMessageGetsNoNotice fails if the agent whose message the voice
+// said in the room is told that nobody heard it (R7).
+func TestASpokenMessageGetsNoNotice(t *testing.T) {
+	runParallel(t)
+	store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
+	recordMeeting(t, store, "sess-1")
+	said := holdAgentMessage(t, store, "sess-1", "agent-said", "evt-said")
+	holdAgentMessage(t, store, "sess-1", "agent-unheard", "evt-unheard")
+	// The room heard one of them on "Wispr, go ahead" (Loop.endHeardResults).
+	if err := store.ClearHeldResult([]int64{said}); err != nil {
+		t.Fatal(err)
+	}
+	envoy := &noticeEnvoy{}
+	loop := NewLoop(&LoopConfig{Recorder: store, Unheard: openNotices(t, store, envoy)})
+	defer loop.Close()
+	endMeeting(t, store, "sess-1")
+	loop.SessionEnded("sess-1")
+	// The unheard message's notice is the control: the end does tell an
+	// agent that was owed a notice.
+	if len(envoy.stored) != 1 || envoy.stored[0].to != "agent-unheard" {
+		t.Fatalf("the end stored %v, want one notice, for agent-unheard", envoy.stored)
+	}
+}
+
+// TestARecoveredSessionsHeldMessageGetsANoticeOnceEnvoyOpens fails if the
+// notice a start queued for a meeting a crash left open is sent before the
+// unit has an Envoy session to send it with, or is never sent once it has
+// one (R7).
+func TestARecoveredSessionsHeldMessageGetsANoticeOnceEnvoyOpens(t *testing.T) {
+	runParallel(t)
+	path := filepath.Join(t.TempDir(), "voice.db")
+	store := noticeStore(t, path)
+	recordMeeting(t, store, "sess-1")
+	holdAgentMessage(t, store, "sess-1", "agent-1", "evt-1")
+	// The crash: the meeting is still active when the store closes.
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store = noticeStore(t, path)
+	if ids, err := store.RecoverStaleSessions(t.TempDir(), ""); err != nil || len(ids) != 1 {
+		t.Fatalf("the start recovered %v, %v; want the one meeting", ids, err)
+	}
+	envoy := &noticeEnvoy{}
+	notices := NewUnheardNotices(store, envoy.send, t.Logf)
+	notices.Send(context.Background())
+	if len(envoy.sends) != 0 {
+		t.Fatalf("the notice went out before the Envoy session opened: %v", envoy.sends)
+	}
+	if owed := owedNotices(t, store); len(owed) != 1 {
+		t.Fatalf("the store owes %v while it waits, want the one notice", owed)
+	}
+	notices.EnvoyOpened(context.Background())
+	if len(envoy.stored) != 1 || envoy.stored[0].to != "agent-1" || envoy.stored[0].inReplyTo != "evt-1" {
+		t.Fatalf("the open session stored %v, want one notice to agent-1 in reply to evt-1", envoy.stored)
+	}
+}
+
+// markOnceFails is the store with the write that forgets a sent notice
+// failing for one key: a stop between the send and that write leaves the
+// notice queued, and the next start sends it again.
+type markOnceFails struct {
+	*storage.SQLiteStore
+	key string
+}
+
+func (s *markOnceFails) ForgetUnheardNotice(key string) error {
+	if key == s.key {
+		return errors.New("the store stopped before it could forget the notice")
+	}
+	return s.SQLiteStore.ForgetUnheardNotice(key)
+}
+
+// TestANoticeIsStoredOnce fails if a notice sent again after a restart
+// reaches its agent twice: every send of one notice carries the key the
+// queue keeps, which Envoy stores once (R7).
+func TestANoticeIsStoredOnce(t *testing.T) {
+	runParallel(t)
+	store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
+	recordMeeting(t, store, "sess-1")
+	holdAgentMessage(t, store, "sess-1", "agent-1", "evt-1")
+	holdAgentMessage(t, store, "sess-1", "agent-2", "evt-2")
+	endMeeting(t, store, "sess-1")
+	owed := owedNotices(t, store)
+	if len(owed) != 2 {
+		t.Fatalf("the end queued %v, want a notice for each agent", owed)
+	}
+	var first storage.UnheardNotice
+	for _, notice := range owed {
+		if notice.Target == "agent-1" {
+			first = notice
+		}
+	}
+	envoy := &noticeEnvoy{}
+	openNotices(t, &markOnceFails{SQLiteStore: store, key: first.Key}, envoy).Send(context.Background())
+	if len(envoy.stored) != 2 {
+		t.Fatalf("the first round stored %v, want a notice for each agent", envoy.stored)
+	}
+	if left := owedNotices(t, store); len(left) != 1 || left[0].Key != first.Key {
+		t.Fatalf("the stop left %v queued, want agent-1's notice alone", left)
+	}
+	// The next start sends what is still queued.
+	openNotices(t, store, envoy).Send(context.Background())
+	if len(envoy.stored) != 2 {
+		t.Fatalf("the restart stored %v, want the two of the first round", envoy.stored)
+	}
+	again := envoy.sends[len(envoy.sends)-1]
+	if again.to != "agent-1" || again.key != first.Key {
+		t.Fatalf("the restart sent %+v, want agent-1's notice under its own key %s", again, first.Key)
+	}
+	if left := owedNotices(t, store); len(left) != 0 {
+		t.Fatalf("the store still owes %v, want none", left)
+	}
+}
+
+// TestANoticeIsQueuedInTheClearingWrite fails if the notice is queued beside
+// the write that clears the held message instead of in it: an end that does
+// not commit would leave a notice for a message the room can still hear, and
+// an end that commits before the queue would lose the notice for good (R7).
+func TestANoticeIsQueuedInTheClearingWrite(t *testing.T) {
+	runParallel(t)
+	store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
+	recordMeeting(t, store, "sess-1")
+	holdAgentMessage(t, store, "sess-1", "agent-1", "evt-1")
+	// An answer the voice held for the room has no sender to tell.
+	heard := loopBase.Add(time.Second)
+	if _, inserted, err := store.AddVoiceItem(storage.VoiceItem{
+		SessionID: "sess-1", Kind: "said", At: loopBase, Text: "I will ask.",
+		HeardFrom: &heard, HeardTo: &heard, Status: storage.VoiceDeliveryHeld, Held: true,
+	}); err != nil || !inserted {
+		t.Fatalf("hold an answer: inserted %v, %v", inserted, err)
+	}
+	// A notice the store refuses stops the end whole: the queue runs inside
+	// the end's write, so a meeting whose notice is not stored neither ends
+	// nor loses the message the room can still hear.
+	if _, err := store.DB().Exec(`CREATE TRIGGER refuse_notice BEFORE INSERT ON unheard_notices BEGIN SELECT RAISE(ABORT, 'notice refused'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EndSession("sess-1", loopBase.Add(time.Minute), "", ""); err == nil {
+		t.Fatal("the end succeeded though its notice could not be queued")
+	}
+	meeting, err := store.GetSession("sess-1")
+	if err != nil || meeting.Status != storage.SessionActive {
+		t.Fatalf("the refused notice left the meeting %q, %v; want it recording still", meeting.Status, err)
+	}
+	if held := heldKinds(t, store, "sess-1"); len(held) != 2 {
+		t.Fatalf("the refused notice left %v held, want the message and the answer", held)
+	}
+	if _, err := store.DB().Exec(`DROP TRIGGER refuse_notice`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().Exec(`CREATE TRIGGER refuse_held_clear BEFORE UPDATE OF held ON voice_record BEGIN SELECT RAISE(ABORT, 'held clear refused'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EndSession("sess-1", loopBase.Add(time.Minute), "", ""); err == nil {
+		t.Fatal("control: the end must fail while the held clear is refused")
+	}
+	if owed := owedNotices(t, store); len(owed) != 0 {
+		t.Fatalf("the end that did not commit queued %v, want nothing", owed)
+	}
+	if _, err := store.DB().Exec(`DROP TRIGGER refuse_held_clear`); err != nil {
+		t.Fatal(err)
+	}
+	endMeeting(t, store, "sess-1")
+	owed := owedNotices(t, store)
+	if len(owed) != 1 {
+		t.Fatalf("the end queued %v, want the agent's notice alone", owed)
+	}
+	if owed[0].Target != "agent-1" || owed[0].EventID != "evt-1" || owed[0].Text == "" {
+		t.Errorf("the queued notice is %+v, want agent-1's message evt-1 with words", owed[0])
+	}
+	if _, err := uuid.Parse(owed[0].Key); err != nil {
+		t.Errorf("the notice's key %q is no UUID, which Envoy needs to count it a repeat: %v", owed[0].Key, err)
+	}
+	if held := heldKinds(t, store, "sess-1"); len(held) != 0 {
+		t.Errorf("the end left %v held, so a notice names a message the room can still hear", held)
+	}
+	// The same message keeps its key across a restart, and another message
+	// gets a key of its own, so Envoy stores each notice once and no notice
+	// hides another.
+	next := noticeStore(t, filepath.Join(t.TempDir(), "next.db"))
+	recordMeeting(t, next, "sess-2")
+	holdAgentMessage(t, next, "sess-2", "agent-1", "evt-1")
+	holdAgentMessage(t, next, "sess-2", "agent-2", "evt-2")
+	endMeeting(t, next, "sess-2")
+	keys := map[string]string{}
+	for _, notice := range owedNotices(t, next) {
+		keys[notice.EventID] = notice.Key
+	}
+	if keys["evt-1"] != owed[0].Key {
+		t.Errorf("the restart keyed the notice of evt-1 %q, want its first key %q", keys["evt-1"], owed[0].Key)
+	}
+	if keys["evt-2"] == keys["evt-1"] {
+		t.Errorf("two messages share the key %q, so Envoy would drop one notice", keys["evt-2"])
+	}
+}

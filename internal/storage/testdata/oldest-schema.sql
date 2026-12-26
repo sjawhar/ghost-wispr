@@ -151,6 +151,13 @@ CREATE TABLE summary_requests (
 	prompt_hash TEXT NOT NULL,
 	created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE unheard_notices (
+	idempotency_key TEXT,
+	target TEXT NOT NULL,
+	event_id TEXT NOT NULL,
+	text TEXT NOT NULL,
+	PRIMARY KEY (idempotency_key)
+);
 CREATE TABLE voice_question_erasures (
 	session_id TEXT NOT NULL,
 	heard_from TEXT NOT NULL,

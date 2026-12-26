@@ -1,0 +1,121 @@
+package storage
+
+import (
+	"database/sql"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// unheardNoticeText is what an agent is told when the meeting ended before
+// the room heard the message it held.
+const unheardNoticeText = "Nobody in the room asked for this message before the meeting ended, so nobody heard it."
+
+// unheardNoticeNamespace scopes the idempotency keys of those notices: each
+// key is the name-based UUID of the message's Envoy event id in it, as a
+// session event's key is named by its delivery id (internal/envoy,
+// publisher.go). A send repeated after a restart carries the same key, which
+// Envoy stores once.
+var unheardNoticeNamespace = uuid.NewSHA1(uuid.NameSpaceURL, []byte("https://github.com/sjawhar/ghost-wispr#unheard-notice"))
+
+// unheardNoticeKey names the notice of the message Envoy event eventID
+// carried.
+func unheardNoticeKey(eventID string) string {
+	return uuid.NewSHA1(unheardNoticeNamespace, []byte(eventID)).String()
+}
+
+// UnheardNotice is one notice waiting for the unit's Envoy session: the
+// agent's session, the message it replies to, its words, the key that names
+// its send, and when the unit took it on.
+type UnheardNotice struct {
+	Key      string
+	Target   string
+	EventID  string
+	Text     string
+	QueuedAt time.Time
+}
+
+// queueUnheardNotices queues a notice for each held message of session
+// sessionID that an agent sent and the voice never said. The caller clears
+// those rows in tx, so the queue and the clear are one write: an end that
+// does not commit leaves both undone. A message the voice said is held no
+// more (ClearHeldResult), so it gets no notice.
+//
+// Unlike queueLifecycleEvent, this queues for a test session too: the notice
+// answers the agent's own message, and holds no word of the meeting.
+func queueUnheardNotices(tx *sql.Tx, sessionID string) error {
+	what := fmt.Sprintf("queue the notices of the held messages of session %s", sessionID)
+	rows, err := tx.Query(`SELECT target, event_id FROM voice_record
+		WHERE session_id = ? AND held != 0 AND kind = 'reply'
+		  AND COALESCE(target, '') != '' AND COALESCE(event_id, '') != ''`, sessionID)
+	if err != nil {
+		return fmt.Errorf("%s: %w", what, err)
+	}
+	defer func() { _ = rows.Close() }()
+	var notices []UnheardNotice
+	for rows.Next() {
+		var notice UnheardNotice
+		if err := rows.Scan(&notice.Target, &notice.EventID); err != nil {
+			return fmt.Errorf("%s: %w", what, err)
+		}
+		notices = append(notices, notice)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("%s: %w", what, err)
+	}
+	// The transaction holds one connection, so its next statement runs only
+	// once these rows are closed.
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("%s: %w", what, err)
+	}
+	queuedAt := recordTime(time.Now().UTC())
+	for i := range notices {
+		notice := &notices[i]
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO unheard_notices(idempotency_key, target, event_id, text, queued_at) VALUES(?, ?, ?, ?, ?)`,
+			unheardNoticeKey(notice.EventID), notice.Target, notice.EventID, unheardNoticeText, queuedAt); err != nil {
+			return fmt.Errorf("%s: %w", what, err)
+		}
+	}
+	return nil
+}
+
+// PendingUnheardNotices are the queued notices no send has placed with
+// Envoy yet, oldest first.
+func (s *SQLiteStore) PendingUnheardNotices() ([]UnheardNotice, error) {
+	rows, err := s.db.Query(`SELECT idempotency_key, target, event_id, text, queued_at FROM unheard_notices ORDER BY rowid ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("query the queued unheard notices: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var notices []UnheardNotice
+	for rows.Next() {
+		var notice UnheardNotice
+		var queuedAt string
+		if err := rows.Scan(&notice.Key, &notice.Target, &notice.EventID, &notice.Text, &queuedAt); err != nil {
+			return nil, fmt.Errorf("scan a queued unheard notice: %w", err)
+		}
+		// A row an older build queued carries no time until the open's
+		// backfill dates it; one no clock wrote is left at the zero time,
+		// which retires that notice rather than stopping every other.
+		if queuedAt != "" {
+			if notice.QueuedAt, err = time.Parse(voiceRecordTime, queuedAt); err != nil {
+				notice.QueuedAt = time.Time{}
+			}
+		}
+		notices = append(notices, notice)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate the queued unheard notices: %w", err)
+	}
+	return notices, nil
+}
+
+// ForgetUnheardNotice drops the notice key names: the unit owes it no more,
+// because Envoy has stored it or its age retired it.
+func (s *SQLiteStore) ForgetUnheardNotice(key string) error {
+	if _, err := s.db.Exec(`DELETE FROM unheard_notices WHERE idempotency_key = ?`, key); err != nil {
+		return fmt.Errorf("forget the unheard notice %s: %w", key, err)
+	}
+	return nil
+}

@@ -1140,6 +1140,31 @@ func (s *SQLiteStore) init(dbPath string) error {
 	`); err != nil {
 		return fmt.Errorf("record owed drive replacement folders: %w", err)
 	}
+	// unheard_notices: the notices the unit owes the agents whose held
+	// messages the room never heard (unheard_notices.go). A notice outlives
+	// its meeting, so it names no session and has no foreign key: the agent
+	// is owed it after the meeting is deleted, and it holds no word of it.
+	// queued_at bounds how long the unit keeps trying to send one an agent
+	// that has gone away cannot take; a row an older build queued carries
+	// no time, and the backfill below dates it from this start.
+	if _, err := s.db.Exec(`
+		CREATE TABLE IF NOT EXISTS unheard_notices (
+			idempotency_key TEXT PRIMARY KEY,
+			target TEXT NOT NULL,
+			event_id TEXT NOT NULL,
+			text TEXT NOT NULL,
+			queued_at TEXT NOT NULL DEFAULT ''
+		);
+	`); err != nil {
+		return fmt.Errorf("create unheard notices table: %w", err)
+	}
+	if err := addColumns(s.db, "unheard_notices", `queued_at TEXT NOT NULL DEFAULT ''`); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`UPDATE unheard_notices SET queued_at = ? WHERE queued_at = ''`,
+		recordTime(time.Now().UTC())); err != nil {
+		return fmt.Errorf("date the notices an older build queued: %w", err)
+	}
 	// Finish the erase of deletions it was owed for when the app stopped. The
 	// backup taken at this start holds none of their words.
 	if err := s.retryOwedErasure(backupTaken); err != nil {
@@ -1374,7 +1399,9 @@ func (s *SQLiteStore) RecordSessionClose(id string, closedAt time.Time) error {
 // queueEvent, unless "", is a lifecycle event the same transaction queues
 // for the session (EnqueueEnvoyLifecycleEvent): the end and its event are
 // saved together, so an event whose send the stop refuses stays queued for
-// the next start's sweep.
+// the next start's sweep. The same transaction clears the session's held
+// results and queues a notice for each held message an agent sent that the
+// voice never said (queueUnheardNotices).
 func (s *SQLiteStore) EndSession(id string, endedAt time.Time, audioPath, queueEvent string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -1412,6 +1439,9 @@ func (s *SQLiteStore) EndSession(id string, endedAt time.Time, audioPath, queueE
 			return &sessionRefusal{action: "end", sessionID: id, reason: "it was already merged into " + mergedInto, sentinel: ErrSessionMerged}
 		}
 		return sql.ErrNoRows
+	}
+	if err := queueUnheardNotices(tx, id); err != nil {
+		return err
 	}
 	if _, err := tx.Exec(`UPDATE voice_record SET held = 0 WHERE session_id = ? AND held != 0`, id); err != nil {
 		return fmt.Errorf("clear held results while ending session %s: %w", id, err)
@@ -2746,7 +2776,8 @@ func (s *SQLiteStore) RecoverStaleSessions(audioDir, queueEvent string) ([]strin
 }
 
 // endStaleSession ends active session id at endedAt with no recording, and
-// queues queueEvent for it, unless "", in the same transaction.
+// queues queueEvent for it, unless "", and the notices of the held messages
+// it clears (queueUnheardNotices), in the same transaction.
 func (s *SQLiteStore) endStaleSession(id string, endedAt time.Time, queueEvent string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -2763,6 +2794,9 @@ func (s *SQLiteStore) endStaleSession(id string, endedAt time.Time, queueEvent s
 	if ended, err := res.RowsAffected(); err != nil {
 		return fmt.Errorf("end stale session %s: %w", id, err)
 	} else if ended > 0 {
+		if err := queueUnheardNotices(tx, id); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(`UPDATE voice_record SET held = 0 WHERE session_id = ? AND held != 0`, id); err != nil {
 			return fmt.Errorf("clear held results while ending stale session %s: %w", id, err)
 		}

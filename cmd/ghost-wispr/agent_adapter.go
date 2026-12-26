@@ -95,7 +95,17 @@ func (a *unitAgents) Publish(ctx context.Context, r *envoy.PublishRequest) (envo
 	return s.Publish(ctx, r)
 }
 
+// notice tells the sender of a message that the room never heard it. Each
+// notice is its own send, under a key of its own.
 func (a *unitAgents) notice(ctx context.Context, to, inReplyTo, text string) error {
-	_, err := a.Send(ctx, &envoy.SendRequest{Target: to, Message: text, InReplyTo: inReplyTo, Reply: envoy.ReplyNone, IdempotencyKey: uuid.NewString()})
+	return a.noticeOnce(ctx, to, inReplyTo, text, uuid.NewString())
+}
+
+// noticeOnce sends a notice the unit may send again: key names the send, so
+// Envoy stores one message however often it is sent. The queued notices of
+// the messages the room never heard go this way (internal/voice,
+// UnheardNotices), under the key the queue keeps.
+func (a *unitAgents) noticeOnce(ctx context.Context, to, inReplyTo, text, key string) error {
+	_, err := a.Send(ctx, &envoy.SendRequest{Target: to, Message: text, InReplyTo: inReplyTo, Reply: envoy.ReplyNone, IdempotencyKey: key})
 	return err
 }
