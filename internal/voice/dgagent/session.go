@@ -353,14 +353,15 @@ func (s *session) Pending() int {
 }
 
 // Close ends the session: the socket closes at once, the agent's speech
-// stops, no call is answered after it, and the events end with Closed. It
-// returns within 500 ms.
+// stops, no call is answered after it, and the events end with Closed.
 //
 // It ends the session's state itself (endLocal), beside a teardown the lost
 // connection began: a loss held anywhere in its own end does not keep Close
-// waiting. What is left runs once (finish), with the join of the session's
-// goroutines, behind the budget this arms at its entry, so the session's
-// Closed may come after Close returned.
+// waiting. What it leaves to finish, and the join of the session's
+// goroutines, wait until closeWait after Close was entered and no longer,
+// so the session's Closed may come after Close returned. The rest of its
+// end is not bounded: the cut waits on sp.writeMu, s.mu and Output.mu, and
+// the close of a connection that is not a *net.TCPConn can run long.
 func (s *session) Close() error {
 	began := time.Now()
 	s.closing.Store(true)
@@ -419,8 +420,7 @@ func (s *session) finish(cause error) {
 // endLocal ends the session's own state: each reply not decided yet is
 // unknown, the speeches are dropped, the calls go, the context is
 // cancelled, the socket closes, and what the Output holds of the session's
-// speeches is cut (cutSession), which takes them from the session rather
-// than from the speeches this call itself dropped.
+// speeches is cut (cutSession).
 //
 // Two ends of one session may run it at once, and a Close runs it twice,
 // itself and in the finish it defers, so every step is idempotent or
