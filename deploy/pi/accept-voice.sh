@@ -4145,7 +4145,7 @@ step_agent_send_state() {
   if [[ -z $send_state || -z $send_recipient_state ]]; then
     unknown "agent-send-state: the hub's answer names the sender no state (state ${send_state:-none}, recipient state ${send_recipient_state:-none}), so what Envoy tells a sender is not known"
   fi
-  if [[ -n $send_state ]]; then
+  if [[ $send_state == connected && $send_recipient_state == live ]]; then
     pass "agent-send-state: Envoy answered the sender state $send_state, recipient state $send_recipient_state"
   else
     printf 'FAIL: agent-send-state: Envoy answered the sender state %s, recipient state %s, want connected and live: the voice takes no message into its conversation, as a session that registers no delivery mode does\n' \
