@@ -1045,8 +1045,9 @@ sender gets a notice that nobody heard it: an agent that sent it through Envoy i
 message that came through Dispatch, which names no Envoy sender, is answered in Dispatch, under the
 direct message or issue message, or in the thread of the comment that mentioned the voice. Each
 delivery gets one answer; with Dispatch unreachable the voice does not take the message, so Envoy
-delivers it again, and a meeting recording by then hears it instead. A reply to a message the unit
-sent goes to that message's
+delivers it again, and a meeting recording by then hears it instead. A Dispatch event the voice only
+follows, such as a comment on an issue it filed, is not a message to it and gets no notice. A reply
+to a message the unit sent goes to that message's
 meeting; when that meeting was deleted, its sender is told not to quote it. An agent finds the
 meeting under way in `GET /api/status` (`active_session_id`), and reads its transcript through the
 unit's API (`GET /api/sessions/current/transcript`, `GET /api/sessions/{id}/segments`), which

@@ -105,6 +105,9 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 	// and a few seconds of skew would count words said before it arrived as
 	// its hearing, or miss those said just after (endHeardResults).
 	item := storage.VoiceItem{SessionID: sessionID, Kind: "reply", At: l.now(), Text: message.Text, EventID: message.EventID, Target: message.SourceSession}
+	if message.Followed {
+		item.Target = "" // the agent that caused the event sent the voice nothing
+	}
 	if found {
 		item.SessionID, item.Exchange = original.SessionID, original.Exchange
 		id := original.ID
@@ -212,6 +215,10 @@ func (l *Loop) retryHeldContext(ctx context.Context, item *storage.VoiceItem) er
 // Dispatch delivered, else in the sender's Envoy session. Either is a network
 // call, so the caller has released heldMu before it.
 func (l *Loop) notice(ctx context.Context, m *envoy.Message, text string) error {
+	if m.Followed {
+		l.logf("voice: message %s is a Dispatch event the voice only follows, so nobody is told that nobody heard it", m.EventID)
+		return nil
+	}
 	if m.Dispatch != nil {
 		if l.cfg.Answer == nil {
 			return errors.New("voice: no Dispatch answer sender")

@@ -242,6 +242,10 @@ type Message struct {
 	// Dispatch is where an answer to this message goes in Dispatch; nil for
 	// a message no Dispatch delivery carried.
 	Dispatch *DispatchDelivery
+	// Followed marks an event of Dispatch's that the session only follows,
+	// which carries no delivery: nobody addressed the session, so nobody is
+	// owed a notice that the room did not hear it.
+	Followed bool
 }
 
 // DispatchDelivery names one attempt of Dispatch's to deliver a message, or a
@@ -720,13 +724,14 @@ func dispatchText(source, payload, summary string) (string, bool) {
 	return summary, true
 }
 
-// dispatchDelivery is the delivery a Dispatch frame names, nil for a payload
-// that names none, such as an event the session only follows: nobody
-// addressed the session there. A field of another type gives no delivery
-// rather than a wrong one.
-func dispatchDelivery(source, payload string) *DispatchDelivery {
+// dispatchFrame reads a payload of Dispatch's: the delivery it names, nil
+// where it names none, and whether it is an event the session only follows,
+// which is a payload of Dispatch's that names no delivery at all. A delivery
+// whose fields the reader cannot use gives no address, but is still a
+// delivery: someone addressed the session.
+func dispatchFrame(source, payload string) (*DispatchDelivery, bool) {
 	if source != "dispatch" || !frameShaped(payload) {
-		return nil
+		return nil, false
 	}
 	var frame struct {
 		Event struct {
@@ -740,16 +745,22 @@ func dispatchDelivery(source, payload string) *DispatchDelivery {
 			Target    string `json:"target"`
 		} `json:"delivery"`
 	}
-	if err := json.Unmarshal([]byte(payload), &frame); err != nil || frame.Delivery == nil || frame.Delivery.Attempt < 1 {
-		return nil
+	if err := json.Unmarshal([]byte(payload), &frame); err != nil {
+		return nil, false
+	}
+	if frame.Delivery == nil {
+		return nil, true
+	}
+	if frame.Delivery.Attempt < 1 {
+		return nil, false
 	}
 	if frame.Delivery.CommentID != "" {
-		return &DispatchDelivery{Comment: true, ID: frame.Delivery.CommentID, Attempt: frame.Delivery.Attempt, Target: frame.Delivery.Target}
+		return &DispatchDelivery{Comment: true, ID: frame.Delivery.CommentID, Attempt: frame.Delivery.Attempt, Target: frame.Delivery.Target}, false
 	}
 	if frame.Event.Payload.ID == "" {
-		return nil
+		return nil, false
 	}
-	return &DispatchDelivery{ID: frame.Event.Payload.ID, Attempt: frame.Delivery.Attempt}
+	return &DispatchDelivery{ID: frame.Event.Payload.ID, Attempt: frame.Delivery.Attempt}, false
 }
 
 // frameShaped reports whether a Dispatch payload is shaped like a frame: a
@@ -868,7 +879,7 @@ func (s *Session) handle(header nats.Header, data []byte, respond func(string)) 
 	if text, ok := dispatchText(envelope.Source, envelope.Payload, envelope.PayloadSummary); ok {
 		message.Text = text
 	}
-	message.Dispatch = dispatchDelivery(envelope.Source, envelope.Payload)
+	message.Dispatch, message.Followed = dispatchFrame(envelope.Source, envelope.Payload)
 	if message.SourceSession == "" && envelope.Sender != nil {
 		message.SourceSession = envelope.Sender.SessionID
 	}
