@@ -342,8 +342,9 @@ func HandlerWithLogger(staticFS fs.FS, hub *Hub, store SessionStore, controls *C
 	// The authorization sits inside the origin check and Basic auth, and
 	// outside the stop's wait, so a refused request is never work the stop
 	// waits for. It wraps the whole mux, so no route is outside it. The query
-	// check sits inside the authorization, so a caller the table refuses still
-	// gets its 401 or 403, and outside the stop's wait for the same reason.
+	// check sits between the authorization and the stop's wait: a caller the
+	// table refuses still gets its 401 or 403, and a query the check refuses
+	// is no work the stop waits for.
 	withAuth := BasicAuthMiddleware(authToken)(authz.Wrap(mux, refuseUndecodableQuery(admitRequests(controls, mux))))
 	withRequestID := logging.RequestIDMiddleware(moduleLogger, nil)(noStoreAPI(origins.guard(withAuth)))
 	return withRequestID, nil
@@ -435,15 +436,15 @@ func noStoreAPI(next http.Handler) http.Handler {
 	})
 }
 
-// refuseUndecodableQuery answers 400 to an API request that reaches the unit
-// with a query string the URL decoder refuses, before any route runs.
-// r.URL.Query() answers the pairs it could read and drops the rest without a
-// word, so a route would read on with no filter at all: every session for a
-// date_from of %ZZ. One check here, rather than one in each route, is what a
-// route added later cannot forget. It sees only what arrives: Tailscale Serve
+// refuseUndecodableQuery answers 400 to an admitted API request that reaches
+// the unit with a query string the URL decoder refuses, before any route
+// runs. r.URL.Query() drops each pair it cannot read without a word, and
+// above 10,000 parameters the whole query, so a route would answer as if they
+// had not been sent: /api/sessions/aggregate?date_from=%ZZ would count every
+// session. One check here, rather than one in each route, is what a route
+// added later cannot forget. It sees only what arrives: Tailscale Serve
 // forwards through a proxy (httputil.ReverseProxy with Rewrite) that has
-// already dropped each pair it cannot parse, so a caller through Serve gets
-// the wider answer and no refusal.
+// already dropped the same pairs, so a caller through Serve gets no refusal.
 func refuseUndecodableQuery(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if isAPIPath(r.URL.Path) {

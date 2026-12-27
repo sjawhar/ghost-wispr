@@ -22,6 +22,27 @@ import (
 // a filter out of a request without refusing it.
 var undecodableQueries = []string{"?x=%ZZ", "?a=1;b=2"}
 
+// serveCounting serves r through h, and gives the answer with how many times
+// pattern's route was reached by it.
+func serveCounting(h http.Handler, routes *routeLog, pattern string, r *http.Request) (*httptest.ResponseRecorder, int) {
+	before := routes.count(pattern)
+	rec := serveRequest(h, r)
+	return rec, routes.count(pattern) - before
+}
+
+// apiAndOtherRoutes splits the routes the server registered into those under
+// /api/ and the rest, by the path a request for each takes.
+func apiAndOtherRoutes(routes *routeLog) (api, other []string) {
+	for _, pattern := range routes.patterns() {
+		if _, target := patternRequest(pattern); strings.HasPrefix(target, "/api/") {
+			api = append(api, pattern)
+		} else {
+			other = append(other, pattern)
+		}
+	}
+	return api, other
+}
+
 // TestEveryAPIRouteRefusesAQueryItCannotDecode fails if any /api/ route is
 // reached by a request whose query string the URL decoder refuses. The walk
 // takes every route the server registers, so a route added later is covered
@@ -30,28 +51,21 @@ var undecodableQueries = []string{"?x=%ZZ", "?a=1;b=2"}
 // the control instead of passing.
 func TestEveryAPIRouteRefusesAQueryItCannotDecode(t *testing.T) {
 	h, routes := everyRouteHandler(t, nil)
-	var api []string
-	for _, pattern := range routes.patterns() {
-		if _, target := patternRequest(pattern); strings.HasPrefix(target, "/api/") {
-			api = append(api, pattern)
-		}
-	}
+	api, _ := apiAndOtherRoutes(routes)
 	if len(api) < 40 {
 		t.Fatalf("UNKNOWN: the server registered %d /api/ routes, want every one (more than 40): %q", len(api), api)
 	}
 	for _, pattern := range api {
 		method, target := patternRequest(pattern)
-		reached := routes.count(pattern)
-		if rec := serveRequest(h, thePi().request(method, target+"?x=1", nil)); routes.count(pattern) != reached+1 {
-			t.Fatalf("control: %s %s?x=1 answered %d and reached %q %d times, want once", method, target, rec.Code, pattern, routes.count(pattern)-reached)
+		if rec, n := serveCounting(h, routes, pattern, thePi().request(method, target+"?x=1", nil)); n != 1 {
+			t.Fatalf("control: %s %s?x=1 answered %d and reached %q %d times, want once", method, target, rec.Code, pattern, n)
 		}
 		for _, query := range undecodableQueries {
-			reached := routes.count(pattern)
-			rec := serveRequest(h, thePi().request(method, target+query, nil))
+			rec, n := serveCounting(h, routes, pattern, thePi().request(method, target+query, nil))
 			if rec.Code != http.StatusBadRequest {
 				t.Errorf("%s %s%s answered %d %s, want 400", method, target, query, rec.Code, rec.Body.String())
 			}
-			if n := routes.count(pattern) - reached; n != 0 {
+			if n != 0 {
 				t.Errorf("%s %s%s reached %q %d times, want never", method, target, query, pattern, n)
 			}
 			// A caller must be able to tell what to change in its request.
@@ -107,6 +121,7 @@ func TestABoundTheUnitCannotReadNeverWidensARead(t *testing.T) {
 		{"a refused pair before one that decodes", route, "date_from=%ZZ&group_by=date"},
 		{"a refused pair after one that decodes", route, "group_by=date&date_from=%ZZ"},
 		{"a refused key", route, "%ZZ" + bound},
+		{"a refused semicolon beside a pair that decodes", route, bound + ";x=1&group_by=date"},
 		{"more parameters than the decoder takes", route, bound + strings.Repeat("&x=1", 10_000)},
 		{"an escaped path", "/%61pi/sessions/aggregate", "date_from=%ZZ"},
 	} {
@@ -122,8 +137,8 @@ func TestABoundTheUnitCannotReadNeverWidensARead(t *testing.T) {
 }
 
 // TestAWellFormedQueryReachesItsRouteWhole fails if the check refuses, or
-// changes, a query that decodes: one with each escape a caller sends for a
-// space, a letter outside ASCII, and the characters a query gives a meaning.
+// changes, a query that decodes: spaces sent both ways, a letter outside ASCII
+// sent escaped and as it is, and an escaped &, %, ; and +.
 func TestAWellFormedQueryReachesItsRouteWhole(t *testing.T) {
 	var searched []string
 	store := &apiStoreStub{searchFunc: func(query string, _ storage.SearchOptions) ([]storage.SearchResult, error) {
@@ -134,49 +149,60 @@ func TestAWellFormedQueryReachesItsRouteWhole(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const target, want = "/api/search?q=the+early%20caf%C3%A9+%26+100%25%3B+a%2Bb", "the early café & 100%; a+b"
+	const target, want = "/api/search?q=the+early%20caf%C3%A9+%26+100%25%3B+a%2Bb+é", "the early café & 100%; a+b é"
 	rec := serveRequest(h, httptest.NewRequest(http.MethodGet, target, nil))
 	if rec.Code != http.StatusOK || len(searched) != 1 || searched[0] != want {
 		t.Errorf("GET %s = %d and searched for %q, want 200 and one search for %q", target, rec.Code, searched, want)
 	}
 }
 
+// TestTheQueryCheckLeavesTheBodyToItsRoute fails if the check reads the body
+// with the query, as r.ParseForm does for a body typed as a form: curl -d
+// sends JSON with that type, and the route would find an empty body and
+// answer 200 with nothing changed.
+func TestTheQueryCheckLeavesTheBodyToItsRoute(t *testing.T) {
+	store := &apiStoreStub{sessions: map[string]storage.Session{"s1": {ID: "s1", Title: "before"}}}
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodPatch, "/api/sessions/s1?x=1", strings.NewReader(`{"title":"after"}`))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if rec := serveRequest(h, r); rec.Code != http.StatusOK || store.sessions["s1"].Title != "after" {
+		t.Errorf("the PATCH = %d %s and left the title %q, want 200 and \"after\"", rec.Code, rec.Body.String(), store.sessions["s1"].Title)
+	}
+}
+
 // TestARouteOutsideTheAPIAnswersAnUndecodableQueryAsBefore fails if the
 // shared check reaches past the API: the web app's pages, the health checks
-// and the two WebSocket routes answer a query the URL decoder refuses
-// exactly as they answer one it reads. None of them reads a filter out of
-// its query, so a pair that drops out widens no read there. Each route is
-// compared with itself, so a route the authorization refuses is compared with
-// its own refusal, and the walk is UNKNOWN if every route refused.
+// and the two WebSocket routes serve a query the URL decoder refuses. None of
+// them reads a filter out of its query, so a pair that drops out widens no
+// read there. Control: the same request with a query that decodes, from a
+// caller the route's row admits, reaches the route.
 func TestARouteOutsideTheAPIAnswersAnUndecodableQueryAsBefore(t *testing.T) {
-	h, routes := everyRouteHandler(t, nil)
-	var outside []string
-	for _, pattern := range routes.patterns() {
-		if _, target := patternRequest(pattern); !strings.HasPrefix(target, "/api/") {
-			outside = append(outside, pattern)
-		}
-	}
+	keys := newKeyServer(t)
+	h, routes := everyRouteHandler(t, NewAuthorizer(testTable(true), testAudience, keys.validator(t), discardLogger(), time.Now))
+	bridge := viaServe(callAddr).withToken(keys.rs256(t, idClaims(callAccount)))
+	_, outside := apiAndOtherRoutes(routes)
 	if len(outside) < 5 {
 		t.Fatalf("UNKNOWN: the server registered %d routes outside /api/, want the pages, the health checks and the two sockets: %q", len(outside), outside)
 	}
-	served := 0
 	for _, pattern := range outside {
 		method, target := patternRequest(pattern)
-		before := routes.count(pattern)
-		decodable := serveRequest(h, thePi().request(method, target+"?x=1", nil))
-		reachedDecodable := routes.count(pattern) - before
-		served += reachedDecodable
+		admitted := thePi()
+		if target == callRoute {
+			admitted = bridge
+		}
+		decodable, n := serveCounting(h, routes, pattern, admitted.request(method, target+"?x=1", nil))
+		if n != 1 {
+			t.Fatalf("control: %s %s?x=1 answered %d and reached %q %d times, want once", method, target, decodable.Code, pattern, n)
+		}
 		for _, query := range undecodableQueries {
-			before := routes.count(pattern)
-			rec := serveRequest(h, thePi().request(method, target+query, nil))
-			if reached := routes.count(pattern) - before; rec.Code != decodable.Code || reached != reachedDecodable {
-				t.Errorf("%s %s%s answered %d and reached %q %d times; ?x=1 answered %d and reached it %d times",
-					method, target, query, rec.Code, pattern, reached, decodable.Code, reachedDecodable)
+			rec, reached := serveCounting(h, routes, pattern, admitted.request(method, target+query, nil))
+			if rec.Code != decodable.Code || reached != 1 {
+				t.Errorf("%s %s%s answered %d and reached %q %d times, want %d and once", method, target, query, rec.Code, pattern, reached, decodable.Code)
 			}
 		}
-	}
-	if served == 0 {
-		t.Fatalf("UNKNOWN: ?x=1 reached none of the routes outside /api/, so the walk compared refusals alone: %q", outside)
 	}
 }
 
@@ -224,19 +250,28 @@ func TestAnUndecodableBoundDoesNotWidenALiveRead(t *testing.T) {
 	}
 }
 
-// TestTheAuthorizationRefusesBeforeTheQueryCheck fails if a caller the table
-// refuses is answered 400 for its query instead of 401: the check sits inside
-// the authorization, so a caller it does not admit learns nothing about the
-// route it asked for. The control is the unit itself, which the table admits
-// and which gets the 400.
+// TestTheAuthorizationRefusesBeforeTheQueryCheck fails if a request the unit
+// does not admit is answered 400 for its query instead of its own refusal:
+// 401 for a caller the table refuses, and 403 for a POST from another site's
+// page. The check sits inside both, so neither learns anything about the
+// route it asked for. The control is the unit's own request, which is
+// admitted and gets the 400.
 func TestTheAuthorizationRefusesBeforeTheQueryCheck(t *testing.T) {
-	h, _ := everyRouteHandler(t, NewAuthorizer(testTable(true), testAudience, newKeyServer(t).validator(t), discardLogger(), time.Now))
-	const target = "/api/sessions?date=%ZZ"
-	if rec := serveRequest(h, thePi().request(http.MethodGet, target, nil)); rec.Code != http.StatusBadRequest {
-		t.Fatalf("control: the unit's own GET %s answered %d, want 400", target, rec.Code)
+	h, routes := everyRouteHandler(t, NewAuthorizer(testTable(true), testAudience, newKeyServer(t).validator(t), discardLogger(), time.Now))
+	const target = "/api/pause?x=%ZZ"
+	if rec := serveRequest(h, thePi().request(http.MethodPost, target, nil)); rec.Code != http.StatusBadRequest {
+		t.Fatalf("control: the unit's own POST %s answered %d, want 400", target, rec.Code)
 	}
-	if rec := serveRequest(h, viaServe(tailnetAddr).request(http.MethodGet, target, nil)); rec.Code != http.StatusUnauthorized {
-		t.Errorf("nobody's GET %s answered %d, want 401", target, rec.Code)
+	if rec := serveRequest(h, viaServe(tailnetAddr).request(http.MethodPost, target, nil)); rec.Code != http.StatusUnauthorized {
+		t.Errorf("nobody's POST %s answered %d, want 401", target, rec.Code)
+	}
+	crossSite := thePi().request(http.MethodPost, target, nil)
+	crossSite.Header.Set("Origin", "https://pages.example.org")
+	if rec := serveRequest(h, crossSite); rec.Code != http.StatusForbidden {
+		t.Errorf("another site's POST %s answered %d, want 403", target, rec.Code)
+	}
+	if n := routes.total(); n != 0 {
+		t.Errorf("the three requests reached %d routes, want none", n)
 	}
 }
 
