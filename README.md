@@ -1108,12 +1108,15 @@ provisioning steps, the update's lines and the acceptance checks.
 | `WS` | `/ws` | Real-time events (transcripts, session state) |
 | `WS` | `/call` | The call bridge's link: one bridge at a time. The account the table gives `call_preference` takes `/call` from another holder, whose link closes, and a dial of the holder's own account takes `/call` from its earlier connection once the unit has heard nothing on that connection for as long as counts the link down: 250 ms in a call after the chat check, else 750 ms (before that it is another instance of the pool, and gets `409`); any other second client gets `409`. A request that is not a WebSocket handshake, such as a `HEAD`, gets `400` and takes nothing. While a call goes on, only its own bridge or the preferred one changes it: another bridge's link closes with `1013` `call_held` before the unit's hello. |
 
-A request to any `/api/` route whose query string Go's URL decoder refuses, such as one with a
-percent escape that is no byte (`?since=%ZZ`) or a semicolon anywhere in it (`?a=1;b=2`,
-`?speaker=a;b`), gets `400` and no route runs, once the request's caller is admitted.
-Percent-escape each value, and separate parameters with `&`. A parameter that cannot be decoded
-would otherwise drop out, and the route would answer for more than the caller asked, such as every
-session for a `date_from` it could not read.
+The unit answers `400`, and runs no route, when a request from an admitted caller reaches it on an
+`/api/` path with a query string that Go's URL decoder refuses: one with a percent escape that is no
+byte (`?since=%ZZ`), a semicolon anywhere (`?speaker=a;b`), or more than 10,000 parameters. Without
+the refusal, the parameters the decoder cannot read would drop out, and the route would answer for
+more than the caller asked, such as every session for a `date_from` it could not read.
+
+A caller through Tailscale Serve does not get that `400`. Serve drops each parameter it cannot parse
+before it forwards the request, so the unit does not see it, and the route gives the wider answer.
+Send well-formed queries: percent-escape each value, and separate parameters with `&`.
 
 ### Who may use the API
 

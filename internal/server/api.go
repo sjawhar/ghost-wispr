@@ -702,8 +702,6 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 			return
 		}
 
-		// The shared check (refuseUndecodableQuery) has passed, so this holds
-		// every pair the caller sent.
 		query := r.URL.Query()
 		// The log sink keeps its newest entries in memory, so a caller cannot
 		// hold the unit's memory with one long reader.

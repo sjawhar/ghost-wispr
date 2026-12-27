@@ -1547,6 +1547,26 @@ func TestAPIResponsesAreNotKeptByBrowsers(t *testing.T) {
 	}
 }
 
+// TestAnAPIPathWithNoRouteIsNotThePage fails if a path under /api/ that no
+// route serves answers with the web page: a client that mistyped a route would
+// read a 200. Control: a path of the web app that names no file does give the
+// page.
+func TestAnAPIPathWithNoRouteIsNotThePage(t *testing.T) {
+	h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{}, &ControlHooks{}, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func(target string) *httptest.ResponseRecorder {
+		return serveRequest(h, httptest.NewRequest(http.MethodGet, target, nil))
+	}
+	if rec := get("/no-such-route"); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "<html>ok</html>") {
+		t.Fatalf("control: GET /no-such-route = %d %q, want the page", rec.Code, rec.Body.String())
+	}
+	if rec := get("/api/no-such-route"); rec.Code != http.StatusNotFound {
+		t.Errorf("GET /api/no-such-route = %d %q, want 404", rec.Code, rec.Body.String())
+	}
+}
+
 func TestAPIDates(t *testing.T) {
 	store := &apiStoreStub{
 		sessionsByDate: map[string][]storage.Session{},

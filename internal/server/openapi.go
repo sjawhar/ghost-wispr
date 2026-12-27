@@ -337,7 +337,7 @@ func OpenAPISpec() map[string]any {
 		"openapi": "3.1.0",
 		"info": map[string]any{
 			"title":       "Ghost Wispr API",
-			"description": "REST API for Ghost Wispr meeting transcription and summarization. One authorization admits each request before any route runs (README \"Who may use the API\"): every route but /call admits the unit itself and a member's own device through Tailscale Serve, with no credential, and an agent or a service by a Google ID token for public_url of an account the table names (bearerAuth); /call admits only the call pools' accounts, also by that token. A unit that sets GHOST_WISPR_AUTH_TOKEN also takes Basic auth (basicAuth), before the table. Every POST, PATCH, PUT and DELETE, and the /ws and /call WebSocket handshakes, whose Origin header names another site (or null) gets 403: only the host the request came to and the unit's public_url are accepted. A request with no Origin header, such as curl's, is accepted. Every /api/ request whose query string the URL decoder refuses, such as one with a percent escape that is no byte or a semicolon anywhere in it, gets 400 before any route runs: a pair that cannot be decoded would otherwise drop out and widen what the route reads.",
+			"description": "REST API for Ghost Wispr meeting transcription and summarization. One authorization admits each request before any route runs (README \"Who may use the API\"): every route but /call admits the unit itself and a member's own device through Tailscale Serve, with no credential, and an agent or a service by a Google ID token for public_url of an account the table names (bearerAuth); /call admits only the call pools' accounts, also by that token. A unit that sets GHOST_WISPR_AUTH_TOKEN also takes Basic auth (basicAuth), before the table. Every POST, PATCH, PUT and DELETE, and the /ws and /call WebSocket handshakes, whose Origin header names another site (or null) gets 403: only the host the request came to and the unit's public_url are accepted. A request with no Origin header, such as curl's, is accepted. Every /api/ request that reaches the unit with a query string the URL decoder refuses (a percent escape that is no byte, a semicolon anywhere, or more than 10,000 parameters) gets 400 before any route runs. A caller through Tailscale Serve does not get that 400: Serve drops each parameter it cannot parse before it forwards the request, so the route answers without that filter, for more than the caller asked. Send well-formed queries: percent-escape each value, and separate parameters with &.",
 			"version":     "1.0.0",
 		},
 		"servers": []map[string]any{
@@ -867,7 +867,7 @@ func OpenAPISpec() map[string]any {
 							"description": "Transcript segments",
 						},
 						"400": map[string]any{
-							"description": "since or until is not a Unix millisecond timestamp, or the query string could not be decoded",
+							"description": "since or until is not a Unix millisecond timestamp, or the query string that reached the unit could not be decoded. Tailscale Serve drops a parameter it cannot parse before the unit sees it, so through Serve such a since or until is no bound",
 						},
 					},
 				},

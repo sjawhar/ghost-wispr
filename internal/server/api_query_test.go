@@ -2,33 +2,32 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
 // undecodableQueries are two of the shapes Go's URL decoder refuses: a
-// percent escape that is no byte, and the semicolon it dropped as a
-// separator, which it now refuses anywhere in a query. It refuses more than
-// 10,000 parameters as well, which no test here sends. r.URL.Query() answers
-// the pairs it could read and says nothing about the rest, so each of these
-// takes a filter out of a request without refusing it.
+// percent escape that is no byte, and a semicolon. r.URL.Query() answers the
+// pairs it could read and says nothing about the rest, so each of these takes
+// a filter out of a request without refusing it.
 var undecodableQueries = []string{"?x=%ZZ", "?a=1;b=2"}
 
 // TestEveryAPIRouteRefusesAQueryItCannotDecode fails if any /api/ route is
-// reached by a request whose query string the URL decoder refuses. A pair
-// that drops out widens the read: a bound the caller sent becomes no bound,
-// and the answer covers more than the caller asked for. The walk takes every
-// route the server registers, so a route added later is covered without
-// being named here. Control: the same route and method, with a query that
-// decodes, reaches its handler, so a route the walk cannot reach fails the
-// control instead of passing.
+// reached by a request whose query string the URL decoder refuses. The walk
+// takes every route the server registers, so a route added later is covered
+// without being named here. Control: the same route and method, with a query
+// that decodes, reaches its handler, so a route the walk cannot reach fails
+// the control instead of passing.
 func TestEveryAPIRouteRefusesAQueryItCannotDecode(t *testing.T) {
 	h, routes := everyRouteHandler(t, nil)
 	var api []string
@@ -63,14 +62,92 @@ func TestEveryAPIRouteRefusesAQueryItCannotDecode(t *testing.T) {
 	}
 }
 
+// TestABoundTheUnitCannotReadNeverWidensARead fails if a read that names a
+// bound is answered from every session because the URL decoder refused part of
+// its query. Each case hides the refused part from a check that looks at less
+// than the whole query, or at the path as it was sent. Controls: with no
+// bound the read gives all three sessions, and with a bound that decodes it
+// gives none.
+func TestABoundTheUnitCannotReadNeverWidensARead(t *testing.T) {
+	store := rangeTestStore(t)
+	for i := range 3 {
+		id, at := "s"+strconv.Itoa(i), time.Date(2026, 12, 1+i, 10, 0, 0, 0, time.UTC)
+		if err := store.CreateSession(id, at); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.EndSession(id, at.Add(time.Minute), id+".mp3", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// read gives the answer's status and its count of sessions, -1 for none.
+	read := func(t *testing.T, target string) (status, sessions int) {
+		t.Helper()
+		rec := serveRequest(h, httptest.NewRequest(http.MethodGet, target, nil))
+		answer := struct {
+			SessionCount int `json:"session_count"`
+		}{SessionCount: -1}
+		if err := json.Unmarshal(rec.Body.Bytes(), &answer); err != nil {
+			t.Fatalf("decode the answer %q: %v", rec.Body.String(), err)
+		}
+		return rec.Code, answer.SessionCount
+	}
+	const route, bound = "/api/sessions/aggregate", "date_from=2099-01-01T00:00:00Z"
+	if status, sessions := read(t, route+"?group_by=date"); status != http.StatusOK || sessions != 3 {
+		t.Fatalf("control: with no bound the read = %d with %d sessions, want 200 with 3", status, sessions)
+	}
+	if status, sessions := read(t, route+"?group_by=date&"+bound); status != http.StatusOK || sessions != 0 {
+		t.Fatalf("control: with a bound that decodes the read = %d with %d sessions, want 200 with none", status, sessions)
+	}
+
+	for _, tc := range []struct{ name, path, query string }{
+		{"a refused pair before one that decodes", route, "date_from=%ZZ&group_by=date"},
+		{"a refused pair after one that decodes", route, "group_by=date&date_from=%ZZ"},
+		{"a refused key", route, "%ZZ" + bound},
+		{"more parameters than the decoder takes", route, bound + strings.Repeat("&x=1", 10_000)},
+		{"an escaped path", "/%61pi/sessions/aggregate", "date_from=%ZZ"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := url.ParseQuery(tc.query); err == nil {
+				t.Fatal("UNKNOWN: this Go decodes the case's query, so the case tests nothing")
+			}
+			if status, sessions := read(t, tc.path+"?"+tc.query); status != http.StatusBadRequest || sessions != -1 {
+				t.Errorf("the read = %d with %d sessions, want 400 with no count", status, sessions)
+			}
+		})
+	}
+}
+
+// TestAWellFormedQueryReachesItsRouteWhole fails if the check refuses, or
+// changes, a query that decodes: one with each escape a caller sends for a
+// space, a letter outside ASCII, and the characters a query gives a meaning.
+func TestAWellFormedQueryReachesItsRouteWhole(t *testing.T) {
+	var searched []string
+	store := &apiStoreStub{searchFunc: func(query string, _ storage.SearchOptions) ([]storage.SearchResult, error) {
+		searched = append(searched, query)
+		return nil, nil
+	}}
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const target, want = "/api/search?q=the+early%20caf%C3%A9+%26+100%25%3B+a%2Bb", "the early café & 100%; a+b"
+	rec := serveRequest(h, httptest.NewRequest(http.MethodGet, target, nil))
+	if rec.Code != http.StatusOK || len(searched) != 1 || searched[0] != want {
+		t.Errorf("GET %s = %d and searched for %q, want 200 and one search for %q", target, rec.Code, searched, want)
+	}
+}
+
 // TestARouteOutsideTheAPIAnswersAnUndecodableQueryAsBefore fails if the
 // shared check reaches past the API: the web app's pages, the health checks
 // and the two WebSocket routes answer a query the URL decoder refuses
 // exactly as they answer one it reads. None of them reads a filter out of
-// its query, so a pair that drops out widens no read there, and a page
-// refused for a stray parameter is a worse answer than the one it gave
-// before this check. Each route is compared with itself, so a route the
-// authorization refuses is compared with its own refusal.
+// its query, so a pair that drops out widens no read there. Each route is
+// compared with itself, so a route the authorization refuses is compared with
+// its own refusal, and the walk is UNKNOWN if every route refused.
 func TestARouteOutsideTheAPIAnswersAnUndecodableQueryAsBefore(t *testing.T) {
 	h, routes := everyRouteHandler(t, nil)
 	var outside []string
@@ -82,11 +159,13 @@ func TestARouteOutsideTheAPIAnswersAnUndecodableQueryAsBefore(t *testing.T) {
 	if len(outside) < 5 {
 		t.Fatalf("UNKNOWN: the server registered %d routes outside /api/, want the pages, the health checks and the two sockets: %q", len(outside), outside)
 	}
+	served := 0
 	for _, pattern := range outside {
 		method, target := patternRequest(pattern)
 		before := routes.count(pattern)
 		decodable := serveRequest(h, thePi().request(method, target+"?x=1", nil))
 		reachedDecodable := routes.count(pattern) - before
+		served += reachedDecodable
 		for _, query := range undecodableQueries {
 			before := routes.count(pattern)
 			rec := serveRequest(h, thePi().request(method, target+query, nil))
@@ -96,13 +175,16 @@ func TestARouteOutsideTheAPIAnswersAnUndecodableQueryAsBefore(t *testing.T) {
 			}
 		}
 	}
+	if served == 0 {
+		t.Fatalf("UNKNOWN: ?x=1 reached none of the routes outside /api/, so the walk compared refusals alone: %q", outside)
+	}
 }
 
 // TestAnUndecodableBoundDoesNotWidenALiveRead fails if a live transcript read
-// whose since bound the URL decoder refuses answers the whole session, as it
-// did before the shared check: the bound dropped out of r.URL.Query() and the
-// route read on with none. The control is the same read with a bound that
-// decodes, which leaves the earlier line out.
+// whose since bound the URL decoder refuses answers the whole session: the
+// bound drops out of r.URL.Query(), and the route reads on with none. The
+// control is the same read with a bound that decodes, which leaves the
+// earlier line out.
 func TestAnUndecodableBoundDoesNotWidenALiveRead(t *testing.T) {
 	store := rangeTestStore(t)
 	base := time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC)
@@ -117,16 +199,14 @@ func TestAnUndecodableBoundDoesNotWidenALiveRead(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	handler, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 		ActiveSession: func() (string, time.Time) { return "live", base },
 	}, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	read := func(query string) *httptest.ResponseRecorder {
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/sessions/current/transcript"+query, nil))
-		return rec
+		return serveRequest(h, httptest.NewRequest(http.MethodGet, "/api/sessions/current/transcript"+query, nil))
 	}
 
 	since := strconv.FormatInt(base.Add(30*time.Second).UnixMilli(), 10)
@@ -176,15 +256,10 @@ func TestARefusedQueryIsNoWorkTheStopWaitsFor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	serve := func(target string) *httptest.ResponseRecorder {
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, target, nil))
-		return rec
-	}
-	if rec := serve("/api/sessions?date=2026-12-27"); rec.Code != http.StatusServiceUnavailable || admitted != 1 {
+	if rec := serveRequest(h, httptest.NewRequest(http.MethodGet, "/api/sessions?date=2026-12-27", nil)); rec.Code != http.StatusServiceUnavailable || admitted != 1 {
 		t.Fatalf("control: a query that decodes answered %d after %d admissions, want 503 after one", rec.Code, admitted)
 	}
-	if rec := serve("/api/sessions?date=%ZZ"); rec.Code != http.StatusBadRequest || admitted != 1 {
+	if rec := serveRequest(h, httptest.NewRequest(http.MethodGet, "/api/sessions?date=%ZZ", nil)); rec.Code != http.StatusBadRequest || admitted != 1 {
 		t.Errorf("a query the decoder refuses answered %d after %d admissions, want 400 and no further admission", rec.Code, admitted)
 	}
 }
