@@ -105,14 +105,22 @@ func (s *SQLiteStore) joinedAgents(where string, args ...any) ([]JoinedAgent, er
 }
 
 // BindJoinedAgent binds an open, unbound join to the recorder session it
-// listens to, and starts its pointers at 0. It changes nothing once the join
-// has ended or is already bound.
-func (s *SQLiteStore) BindJoinedAgent(id int64, sessionID string) error {
-	if _, err := s.db.Exec(`UPDATE joined_agents SET session_id = ?, since_ms = 0
-		WHERE id = ? AND left_at IS NULL AND session_id = ''`, sessionID, id); err != nil {
-		return fmt.Errorf("bind join %d to recorder session %s: %w", id, sessionID, err)
+// listens to, starts its pointers at 0, and reports whether it bound one. It
+// changes nothing once the join has ended or is already bound, and reports
+// false then: the caller holds a row that is no longer what it read, and a
+// caller that wrote the binding into its own copy anyway would start that
+// join's next range at 0 and name the meeting's lines again.
+func (s *SQLiteStore) BindJoinedAgent(id int64, sessionID string) (bool, error) {
+	result, err := s.db.Exec(`UPDATE joined_agents SET session_id = ?, since_ms = 0
+		WHERE id = ? AND left_at IS NULL AND session_id = ''`, sessionID, id)
+	if err != nil {
+		return false, fmt.Errorf("bind join %d to recorder session %s: %w", id, sessionID, err)
 	}
-	return nil
+	bound, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("bind join %d to recorder session %s: %w", id, sessionID, err)
+	}
+	return bound > 0, nil
 }
 
 // SetJoinedAgentTitle writes the Envoy session title a lookup read. It writes
@@ -179,6 +187,24 @@ func (s *SQLiteStore) ForgetOwedPointer(id int64) error {
 		return fmt.Errorf("forget the last pointer join %d is owed: %w", id, err)
 	}
 	return nil
+}
+
+// ReplaceOwedPointer replaces the last pointer join id is owed, from was to
+// now, and reports whether it did: it changes nothing unless the join still
+// owes exactly was, so a send or a forget that came between the caller's
+// read and this write is not overwritten.
+func (s *SQLiteStore) ReplaceOwedPointer(id int64, was, now OwedPointer) (bool, error) {
+	result, err := s.db.Exec(`UPDATE joined_agents SET owed_since_ms = ?, owed_to_ms = ?, owed_lines = ?
+		WHERE id = ? AND owed != 0 AND owed_since_ms = ? AND owed_to_ms = ? AND owed_lines = ?`,
+		now.SinceMs, now.ToMs, now.Lines, id, was.SinceMs, was.ToMs, was.Lines)
+	if err != nil {
+		return false, fmt.Errorf("replace the last pointer join %d is owed: %w", id, err)
+	}
+	replaced, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("replace the last pointer join %d is owed: %w", id, err)
+	}
+	return replaced > 0, nil
 }
 
 func scanJoinedAgent(row interface{ Scan(...any) error }) (JoinedAgent, error) {

@@ -252,8 +252,8 @@ func TestAnEndedJoinedAgentTakesNoPointerCursorOrBinding(t *testing.T) {
 	if err := store.NoteJoinedAgentPointer(listening, 9000); err != nil {
 		t.Fatalf("note a pointer of the ended join %d: %v", listening, err)
 	}
-	if err := store.BindJoinedAgent(waiting, "s2"); err != nil {
-		t.Fatalf("bind the ended join %d: %v", waiting, err)
+	if bound, err := store.BindJoinedAgent(waiting, "s2"); err != nil || bound {
+		t.Fatalf("binding the ended join %d reported bound %t (%v); want false: an ended join is no row to bind", waiting, bound, err)
 	}
 	if join := joinRow(t, store, "s1", listening); join.SinceMs != 1500 {
 		t.Errorf("the ended join's pointers run from %d ms; want the 1500 ms of its last pointer before the end", join.SinceMs)
@@ -271,14 +271,14 @@ func TestABoundJoinedAgentKeepsItsRecorderSessionAndCursor(t *testing.T) {
 	runParallel(t)
 	store := newTestSQLiteStore(t)
 	id := addJoin(t, store, "agent-one", "Agent One", "", joinStarted)
-	if err := store.BindJoinedAgent(id, "s1"); err != nil {
-		t.Fatalf("bind join %d: %v", id, err)
+	if bound, err := store.BindJoinedAgent(id, "s1"); err != nil || !bound {
+		t.Fatalf("binding join %d reported bound %t (%v); want true", id, bound, err)
 	}
 	if err := store.NoteJoinedAgentPointer(id, 2500); err != nil {
 		t.Fatalf("note the pointer of join %d: %v", id, err)
 	}
-	if err := store.BindJoinedAgent(id, "s2"); err != nil {
-		t.Fatalf("bind join %d again: %v", id, err)
+	if bound, err := store.BindJoinedAgent(id, "s2"); err != nil || bound {
+		t.Fatalf("binding join %d again reported bound %t (%v); want false: it already listens to s1", id, bound, err)
 	}
 	join := openJoin(t, store, "agent-one")
 	if join.SessionID != "s1" || join.SinceMs != 2500 {

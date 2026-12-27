@@ -1975,9 +1975,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		// unit was down ends at the first round. The start's recovery of
 		// the meetings a crash left open has returned by here
 		// (recoverStaleSessions), so that round reads them ended.
-		joined := joinedAgents(manager, store, agents, cfg.PublicURL, cfg.ParsedJoinPointerInterval(),
-			func() bool { return voiceEnvoy.current() != nil })
-		manager.Go(joined.Run)
+		joined := startJoinedAgents(manager, store, agents, &cfg, voiceEnvoy, nil)
 		functions := voiceFunctions(issues, store, summarizeWith(summaries), unitState{
 			capture:  func() string { return capture.captureState(micStatus) },
 			hardware: hardware,
