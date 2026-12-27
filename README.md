@@ -1108,6 +1108,18 @@ provisioning steps, the update's lines and the acceptance checks.
 | `WS` | `/ws` | Real-time events (transcripts, session state) |
 | `WS` | `/call` | The call bridge's link: one bridge at a time. The account the table gives `call_preference` takes `/call` from another holder, whose link closes, and a dial of the holder's own account takes `/call` from its earlier connection once the unit has heard nothing on that connection for as long as counts the link down: 250 ms in a call after the chat check, else 750 ms (before that it is another instance of the pool, and gets `409`); any other second client gets `409`. A request that is not a WebSocket handshake, such as a `HEAD`, gets `400` and takes nothing. While a call goes on, only its own bridge or the preferred one changes it: another bridge's link closes with `1013` `call_held` before the unit's hello. |
 
+The unit answers `400`, and runs no route, when an admitted request reaches it on a path under
+`/api/` with a query string that Go's URL decoder refuses: one with a percent escape that is no byte
+(`?since=%ZZ`), a semicolon anywhere (`?speaker=a;b`), or more than 10,000 parameters. A request
+that is not admitted gets its `401` or `403` instead, whatever its query: one from a caller the unit
+refuses, or a `POST`, `PATCH`, `PUT` or `DELETE` from another site's page. Without the `400`, each
+parameter the decoder cannot read would drop out, and above 10,000 parameters the whole query would,
+the readable ones included. The route would answer as if they had not been sent.
+
+A caller through Tailscale Serve does not get that `400`. Serve drops the same parameters before it
+forwards the request, above 10,000 the whole query, and the route answers as if they had not been
+sent. Send well-formed queries: percent-escape each value, and separate parameters with `&`.
+
 ### Who may use the API
 
 Before any route runs, Ghost Wispr resolves who each request comes from, the first of:

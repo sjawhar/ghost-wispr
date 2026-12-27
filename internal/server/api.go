@@ -12,7 +12,6 @@ import (
 	"maps"
 	"math"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -703,13 +702,7 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 			return
 		}
 
-		// A value the URL decoder refuses drops out of r.URL.Query(), which
-		// would turn an unreadable bound into no bound and widen the read.
-		query, err := url.ParseQuery(r.URL.RawQuery)
-		if err != nil {
-			writeJSONError(w, http.StatusBadRequest, "the query could not be read: percent-escape each value, and separate parameters with &")
-			return
-		}
+		query := r.URL.Query()
 		// The log sink keeps its newest entries in memory, so a caller cannot
 		// hold the unit's memory with one long reader.
 		reader := strings.TrimSpace(query.Get("reader"))
