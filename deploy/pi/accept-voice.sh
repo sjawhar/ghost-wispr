@@ -6116,6 +6116,20 @@ drain_messages() {
     || unknown "$step: cannot read what test Envoy session $1 received (${agent_log[$1]}): $(agent_says "$1")"
 }
 
+# read_live_pointers NAME SESSION WHAT: read every message test Envoy session NAME has had, each of
+# which must be a live pointer of recorder session SESSION, so that the next window counts its own.
+read_live_pointers() {
+  local status named
+  while :; do
+    agent_message "$1" || { status=$?; break; }
+    named=$(pointer_field session "$pointer_text")
+    [[ $named == "$2" && $(pointer_field ended "$pointer_text") == false ]] \
+      || fail "$step: $1 got a pointer of recorder session ${named:-none}, ended: $(pointer_field ended "$pointer_text"), in $3, while recorder session $2 still recorded"
+  done
+  ((status == 1)) \
+    || unknown "$step: cannot read what test Envoy session $1 received (${agent_log[$1]}): $(agent_says "$1")"
+}
+
 # wait_pointer NAME DEADLINE_MS: the next pointer of NAME, before DEADLINE_MS on the driver's clock,
 # with the person reading again as the meeting needs it; 1 when none came. A log it cannot read is
 # read again until the deadline, and is UNKNOWN there: no pointer in a window the step could not
@@ -6732,7 +6746,16 @@ join_precondition() {
 # the step deletes one line's words and reads the meeting again. It prints counts and times and
 # never a word, and its exit deletes each meeting it recorded, on the unit and on Drive.
 step_agent_join() {
-  local session second before answers spokens deadline last_to_ms name landed gap
+  local session second before answers spokens deadline last_to_ms name landed gap interval
+  # The window after each event and the bound on A's leave are built on the unit's shipped 60 s
+  # interval (pointer_interval_s). On a unit set to another one they judge the wrong span, and a
+  # shorter one would fail a correct unit, so the step judges the shipped interval only. Unset, the
+  # unit runs the shipped one.
+  interval=$(setting GHOST_WISPR_VOICE_JOIN_POINTER_INTERVAL voice join_pointer_interval 2>/dev/null) || interval=''
+  case $interval in
+    '' | 60s | 1m | 1m0s) ;;
+    *) unknown "$step: the unit's pointer interval (voice.join_pointer_interval) is $interval; this step's windows and its bound on a leave are built on the shipped ${pointer_interval_s}s, so it judges no other" ;;
+  esac
   ask_person 'This step records the room in a meeting that it deletes at the end, on the unit and on its Drive folder. It needs you at the Pi: you press the power button when it asks and read a short test text aloud. Tell the people in the room that a test recording runs. Type yes to go on.'
   [[ ${person_answer,,} == yes ]] || unknown "$step: no person confirmed on the terminal"
   subscribe_ws
@@ -6786,7 +6809,7 @@ step_agent_join() {
   # Not reachable here: a pointer the unit planned before the leave and sent after the leave was
   # stored, which the read of the row the unit makes before each send stops. No field the step can
   # read tells such a pointer from one already on the wire at the leave, so no step on the Pi can see
-  # that race; the unit's own test does (TestALeaveBeforeTheSendStopsThePointer, c12 in INFRA-9984).
+  # that race; the unit's own test does (TestALeaveBeforeTheSendStopsThePointer).
   drain_messages A
   drain_messages B
   count_lines "$session" "the lines before A's pointer before it left"
@@ -6817,9 +6840,24 @@ step_agent_join() {
   fi
   window_grew "$session" "$before" 'the window after A left'
   read_pointer B "B's pointer after A left" "$session" false
-  got_nothing A "the window after A left" \
+  # A is judged to the window's end, not to B's pointer: a unit that ignores the LEAVE may send A
+  # its pointer later in the window than B's.
+  quiet_window A "$deadline" "the window after A left" \
     || fail "$step: A got a message after it left, which no left agent gets: it names recorder session $(pointer_field session "$pointer_text") to $(pointer_field to_ms "$pointer_text")"
   pass "$step: in the $pointer_window_s s after A left, the unit stored $((line_count - before)) lines, B got its pointer for them and A got nothing"
+  # B's rounds go on while A is judged to the window's end, so the window leaves B's rounds at any
+  # phase. Its pointers in the rest of the window are read here, and the press waits for a fresh one,
+  # as it did when it followed B's pointer straight away: between the step's last read and the press
+  # then stands the person alone, and the count before B's last pointer below is that of the press.
+  read_live_pointers B "$session" 'the window after A left'
+  count_lines "$session" 'the lines before the press'
+  before=$line_count
+  deadline=$(($(now_ms) + pointer_window_s * 1000))
+  if ! wait_pointer B "$deadline"; then
+    window_grew "$session" "$before" 'the window before the press'
+    fail "$step: B got no pointer in the $pointer_window_s s before the press, in which the unit stored $((line_count - before)) lines of recorder session $session"
+  fi
+  read_pointer B "B's pointer before the press" "$session" false
 
   # The person pauses with the power button, which ends the meeting: B's last pointer ends at the
   # stored time of the meeting's newest line, says the join is over, and is the last one. The press
