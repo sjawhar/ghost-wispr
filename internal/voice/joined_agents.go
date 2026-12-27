@@ -142,7 +142,9 @@ type JoinedAgents struct {
 	// cursors is where a join's next range starts, by row id, for the joins
 	// whose row does not hold it: a pointer Envoy stored whose write to the
 	// row failed. Every range of that join starts here until the write goes
-	// through, so a line a stored pointer named is never named twice.
+	// through, so within one run of the unit a line a stored pointer named is
+	// never named twice. The map is lost on restart, so a restart after a
+	// failed write names those lines again; it loses none.
 	cursors map[int64]int64
 	// sending are the joins, by row id, whose live pointer is on its way.
 	// Their last pointer waits until it lands (sendable): the end fixed its
@@ -238,19 +240,28 @@ func (r *JoinedAgents) Leave(agent string) error {
 	if err != nil {
 		return fmt.Errorf("voice: record the leave of %s: %w", agent, err)
 	}
-	r.dropOwedOfLocked(agent)
 	if left {
 		r.cfg.Logf("voice: %s left the meeting", agent)
+	}
+	// A failed drop refuses the LEAVE so Envoy brings it again: reported as
+	// delivered, it would leave the pointer owed, and the next round would
+	// send it to an agent that left. A LEAVE that comes again finds the join
+	// ended and runs the drop once more.
+	if err := r.dropOwedOfLocked(agent); err != nil {
+		return fmt.Errorf("voice: drop the last pointer owed to %s, who left: %w", agent, err)
 	}
 	return nil
 }
 
-// dropOwedOfLocked forgets each last pointer agent is owed.
-func (r *JoinedAgents) dropOwedOfLocked(agent string) {
+// dropOwedOfLocked forgets each last pointer agent is owed, and returns the
+// first failure after trying every one, so one failed write does not leave the
+// others owed.
+func (r *JoinedAgents) dropOwedOfLocked(agent string) error {
 	owed, err := r.owedLocked()
 	if err != nil {
-		return
+		return err
 	}
+	var first error
 	for i := range owed {
 		a := &owed[i]
 		if a.Agent != agent || a.Owed == nil {
@@ -258,11 +269,15 @@ func (r *JoinedAgents) dropOwedOfLocked(agent string) {
 		}
 		if err := r.cfg.Store.ForgetOwedPointer(a.ID); err != nil {
 			r.cfg.Logf("voice: forget the last pointer of %s: %v", a.Agent, err)
+			if first == nil {
+				first = err
+			}
 			continue
 		}
 		delete(r.cursors, a.ID)
 		r.cfg.Logf("voice: the last pointer of the meeting %q is not sent to %s: it left", a.SessionID, a.Agent)
 	}
+	return first
 }
 
 // SessionSealed ends each join of the meeting that has ended and fixes the
@@ -432,6 +447,13 @@ func (r *JoinedAgents) planRound(recording string, upTo int64) []work {
 	for i := range open {
 		a := &open[i]
 		r.writeCursorLocked(a)
+		// Fast path; the pre-send re-read in rowLocked decides. A join bound to
+		// another meeting would be planned with the recording's id (below), and
+		// rowLocked drops an item whose row names a different meeting. That
+		// holds while the item carries the recording's id rather than the
+		// row's, while binding happens only inside this round's lock hold, and
+		// while one round runs at a time; break any of those and this check
+		// decides again.
 		if recording == "" || a.SessionID != recording || sending[a.Agent] {
 			continue
 		}
@@ -979,6 +1001,8 @@ func (r *JoinedAgents) bindWaitingLocked(recording string) {
 	}
 	for i := range open {
 		a := &open[i]
+		// Fast path; the store's answer decides. BindJoinedAgent binds only a
+		// row whose session is empty, and memory follows what it reports.
 		if a.SessionID != "" {
 			continue
 		}
@@ -992,16 +1016,14 @@ func (r *JoinedAgents) bindWaitingLocked(recording string) {
 			continue
 		}
 		if !bound {
-			// The store decides, and memory follows its answer. A row this
-			// round read as waiting can be bound already: a count of a
-			// meeting's last lines that failed leaves its join open and
-			// bound (endJoinLocked), and this loop reaches it again. The
-			// store refuses that row; writing the binding here anyway would
-			// set the cursor below to 0, and the end that follows would owe
-			// a last pointer naming the meeting's lines from the start —
-			// lines the agent has been told of — or the lines of a later
-			// meeting it never listened to. The check above it is a fast
-			// path and nothing more.
+			// The store decides, and memory follows its answer. With the check
+			// above in place every row that reaches here is waiting, so the
+			// store binds it and this branch is not taken. It matters when that
+			// check is removed: the store then refuses a row that is already
+			// bound, and writing the binding here anyway would set the cursor
+			// below to 0, so the end that follows would owe a last pointer
+			// naming the meeting's lines from the start — lines the agent has
+			// been told of — or the lines of a later meeting it never heard.
 			r.cfg.Logf("voice: the join of %s was not bound to the meeting %q: its row changed", a.Agent, sessionID)
 			continue
 		}
