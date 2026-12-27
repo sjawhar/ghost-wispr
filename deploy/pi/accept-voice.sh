@@ -5951,8 +5951,11 @@ echo_cleanup() {
 
 # ---- agent-join ----
 
-# The window R3 gives a pointer: the unit's pointer interval (60 s) and 15 s for Envoy to store it.
-readonly pointer_window_s=75
+# The unit's pointer interval (voice.join_pointer_interval, 60 s as shipped): a joined agent gets at
+# most one pointer in a round, and the next round starts one interval after this one started.
+readonly pointer_interval_s=60
+# The window R3 gives a pointer: the unit's pointer interval and 15 s for Envoy to store it.
+readonly pointer_window_s=$((pointer_interval_s + 15))
 # How often the person reads the test text again while a meeting runs: twice in each window the step
 # judges, so that the unit has a line to name in it and the silence timeout (300 s on the Pi) never
 # ends the recorder session before the person pauses it.
@@ -5992,6 +5995,10 @@ join_sessions=()
 spoke_at=0
 # The message an agent received that the step read last, and the end of the range it names.
 pointer_text=
+# When the message the step read last reached its test Envoy session, on now_ms's clock: the
+# at_mono_ns the agent stamped it with as it arrived, not when the step came to read it. Empty when
+# the agent stamped none.
+pointer_at=
 pointer_to_ms=
 # The lines a recorder session holds (count_lines) and when the step first saw the newest of them.
 line_count=0
@@ -6088,6 +6095,7 @@ agent_message() {
   [[ -n $json ]] || return 1
   agent_read[$1]=$next
   pointer_text=$(jq -r '.text // empty' <<<"$json")
+  pointer_at=$(mono_ms "$json")
   return 0
 }
 
@@ -6732,7 +6740,7 @@ join_precondition() {
 # the step deletes one line's words and reads the meeting again. It prints counts and times and
 # never a word, and its exit deletes each meeting it recorded, on the unit and on Drive.
 step_agent_join() {
-  local session second before answers spokens deadline last_to_ms name
+  local session second before answers spokens deadline last_to_ms name landed gap
   ask_person 'This step records the room in a meeting that it deletes at the end, on the unit and on its Drive folder. It needs you at the Pi: you press the power button when it asks and read a short test text aloud. Tell the people in the room that a test recording runs. Type yes to go on.'
   [[ ${person_answer,,} == yes ]] || unknown "$step: no person confirmed on the terminal"
   subscribe_ws
@@ -6775,16 +6783,41 @@ step_agent_join() {
     read_pointer "$name" "$name's first pointer" "$session" false
   done
 
-  # A leaves while the person reads. B goes on getting pointers, and A gets none.
+  # A leaves straight after a pointer to it arrives, while the person reads. The unit sends a joined
+  # agent at most one pointer in a round and starts its next round one interval after this one
+  # started, so when the leave lands nothing is planned for A and nothing is on the wire to it:
+  # every message A gets after the leave is one the unit decided after it, and R5 allows none. The
+  # step checks that this held, from when A's pointer arrived (as A stamped it, not when the step
+  # came to read it) to when the page showed the leave. Past half an interval, a round may have
+  # planned A before the leave landed and may still send it, which the unit is allowed to do, so the
+  # step judges nothing and is UNKNOWN; it never widens the bound to pass.
+  # Not reachable here: a pointer the unit planned before the leave and sent after the leave was
+  # stored, which the read of the row the unit makes before each send stops. No field the step can
+  # read tells such a pointer from one already on the wire at the leave, so no step on the Pi can see
+  # that race; the unit's own test does (TestALeaveBeforeTheSendStopsThePointer, c12 in INFRA-9984).
+  drain_messages A
+  drain_messages B
+  count_lines "$session" "the lines before A's pointer before it left"
+  before=$line_count
+  deadline=$(($(now_ms) + pointer_window_s * 1000))
+  if ! wait_pointer A "$deadline"; then
+    window_grew "$session" "$before" "A's pointer before it left"
+    fail "$step: A got no pointer in the $pointer_window_s s before its LEAVE, in which the unit stored $((line_count - before)) lines of recorder session $session"
+  fi
+  landed=$pointer_at
+  [[ $landed =~ ^[0-9]+$ ]] \
+    || unknown "$step: A's pointer before it left carries no time of its arrival (at_mono_ns), so the step cannot show that its leave landed before the unit's next round: $(agent_says A)"
+  read_pointer A "A's pointer before it left" "$session" false
+  count_lines "$session" "the lines at A's leave"
   before=$line_count
   drain_messages A
   drain_messages B
   send_agent A LEAVE
   wait_left A "$session" 'leave message'
-  # The page has the leave, so a round of the unit can no longer take A for a joined agent, and
-  # every message A has is one the unit sent before it: the window below judges what comes after
-  # the state it names, not what a round in flight sent while the leave was being written.
-  drain_messages A
+  gap=$(($(now_ms) - landed))
+  ((gap <= pointer_interval_s * 1000 / 2)) \
+    || unknown "$step: the page showed A's leave $((gap / 1000)) s after A's pointer arrived, more than half the unit's $pointer_interval_s s interval, so the unit's next round may have planned a pointer for A before the leave landed, which it may still send: the window after the leave judges nothing"
+  note "$step: the page showed A's leave $((gap / 1000)) s after A's pointer arrived, within half the unit's $pointer_interval_s s interval, so no round had planned A again"
   deadline=$(($(now_ms) + pointer_window_s * 1000))
   if ! wait_pointer B "$deadline"; then
     window_grew "$session" "$before" 'the window after A left'
