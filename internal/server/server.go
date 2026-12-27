@@ -325,10 +325,10 @@ type ControlHooks struct {
 	// not read, which a page must say rather than show as empty.
 	//
 	// The unit must set it: a nil hook is a fault, not an empty list, and
-	// the route answers 500. A page that shows "no agents" because nobody
-	// wired the reader tells its reader the opposite of the truth, and no
-	// check can see the difference; answering 500 makes the omission loud
-	// wherever it happens.
+	// the route that reads it must answer 500 when it is nil. A page that
+	// shows "no agents" because nobody wired the reader tells its reader
+	// the opposite of the truth, and no check can see the difference; an
+	// answer of 500 makes the omission loud wherever it happens.
 	JoinedAgents func(sessionID string) ([]JoinedAgent, error)
 }
 
