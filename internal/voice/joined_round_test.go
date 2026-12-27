@@ -387,10 +387,11 @@ func TestAFailedCursorWriteNamesNoLineTwice(t *testing.T) {
 
 // TestNoLivePointerGoesOutAfterTheMeetingEnded fails if a round that began
 // while a meeting recorded starts a live pointer of it after a pause or an
-// end has stopped it. The agent would be told to read on from a cursor in a
-// meeting that is over, after it was told the meeting ended, or before: the
-// round's sends take as long as Envoy takes. The send already under way when
-// the end came cannot be called back; the one after it must not start.
+// end has stopped it, or if the end's last pointer to an agent whose live
+// pointer was on its way names the lines that live pointer named. The send
+// already under way when the end came cannot be called back; the one after
+// it must not start, and the last pointer must begin where the live one
+// ended, as every last pointer begins at the to_ms of the pointer before it.
 func TestNoLivePointerGoesOutAfterTheMeetingEnded(t *testing.T) {
 	runParallel(t)
 	rig := newJoinRig(t, "")
@@ -402,14 +403,17 @@ func TestNoLivePointerGoesOutAfterTheMeetingEnded(t *testing.T) {
 	round := make(chan struct{})
 	go func() { defer close(round); rig.round() }()
 
+	// The end runs whole while agent-1's live pointer is on its way: no lock
+	// is held across that send, so nothing makes the end wait for it.
 	rig.awaitSend(started, "the round's first pointer")
 	rig.clock.Advance(time.Second)
+	rig.say("sess-1", "the hinge is cut")
 	rig.endWrite("sess-1")
-	hook := make(chan struct{})
-	go func() { defer close(hook); rig.roster.SessionEnded(context.Background(), "sess-1") }()
+	rig.roster.SessionEnded(context.Background(), "sess-1")
 	close(release)
 	<-round
-	<-hook
+	rig.clock.Advance(time.Minute)
+	rig.round()
 
 	for _, p := range rig.envoy.to("agent-2") {
 		if p.field("ended") == "false" {
@@ -420,7 +424,54 @@ func TestNoLivePointerGoesOutAfterTheMeetingEnded(t *testing.T) {
 		stored := rig.envoy.to(agent)
 		if len(stored) == 0 || stored[len(stored)-1].field("ended") != "true" {
 			t.Errorf("%s got %d pointers, the last of them not the meeting's end:\n%s", agent, len(stored), pointersOf(stored))
+			continue
 		}
+		var before int64
+		if n := len(stored); n > 1 {
+			before = stored[n-2].number(t, "to_ms")
+		}
+		if since := stored[len(stored)-1].number(t, "since"); since != before {
+			t.Errorf("%s's last pointer begins at %d, want %d, the to_ms of the pointer before it: it names lines already named:\n%s", agent, since, before, pointersOf(stored))
+		}
+	}
+}
+
+// TestALeaveBeforeTheSendStopsThePointer fails if an agent that left after a
+// round planned its pointer still gets it. A round plans its pointers, lets
+// go of the roster, and sends them one by one; a LEAVE that lands in that
+// time ends the row, and an agent that left gets no pointer (R5), live or
+// last. The send already on its way when the LEAVE lands cannot be called
+// back; the ones after it must not start.
+func TestALeaveBeforeTheSendStopsThePointer(t *testing.T) {
+	runParallel(t)
+	for name, last := range map[string]bool{"a live pointer": false, "a last pointer": true} {
+		t.Run(name, func(t *testing.T) {
+			rig := newJoinRig(t, "")
+			rig.record("sess-1")
+			rig.join("agent-1")
+			rig.join("agent-2")
+			rig.say("sess-1", "the bridge holds")
+			if last {
+				rig.envoy.fails(errEnvoyDown)
+				rig.end("sess-1")
+				rig.envoy.fails(nil)
+			}
+			started, release := rig.envoy.holdNextSend()
+			round := make(chan struct{})
+			go func() { defer close(round); rig.round() }()
+
+			rig.awaitSend(started, "the round's first pointer, to agent-1")
+			rig.leave("agent-2")
+			close(release)
+			<-round
+
+			if stored := rig.envoy.to("agent-2"); len(stored) != 0 {
+				t.Errorf("agent-2 left before its pointer was sent and got %d:\n%s", len(stored), pointersOf(stored))
+			}
+			if stored := rig.envoy.to("agent-1"); len(stored) != 1 {
+				t.Errorf("agent-1 got %d pointers, want the one on its way when agent-2 left:\n%s", len(stored), pointersOf(stored))
+			}
+		})
 	}
 }
 
@@ -545,4 +596,70 @@ func lastPointerFor(t *testing.T, rig *joinRig, agent string) sentPointer {
 	}
 	t.Fatalf("%s is owed no last pointer and Envoy stored none for it", agent)
 	return sentPointer{}
+}
+
+// TestALoopsEndOfAMeetingReachesTheRoster fails if the exchange loop's end
+// of a meeting does not reach the roster. The unit's end hook runs
+// (*Loop).SessionEnded, and only that call sends a meeting's last pointers
+// at its end: every other test of the end calls the roster's SessionEnded
+// itself, which would pass with the loop never calling it, and the agents
+// would then wait for the next round to hear that the meeting is over.
+func TestALoopsEndOfAMeetingReachesTheRoster(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	loop, _, _ := joinLoop(t, rig)
+	rig.record("sess-1")
+	rig.join("agent-1")
+	line := rig.say("sess-1", "the bridge holds")
+	rig.endWrite("sess-1")
+
+	loop.l.SessionEnded("sess-1")
+
+	if open, err := rig.store.OpenJoinedAgents(); err != nil || len(open) != 0 {
+		t.Errorf("after the loop ended the meeting the store holds %+v open (%v): the loop's end did not reach the roster", open, err)
+	}
+	stored := rig.envoy.to("agent-1")
+	if len(stored) != 1 || stored[0].field("ended") != "true" || stored[0].number(t, "to_ms") != line {
+		t.Errorf("after the loop ended the meeting Envoy stored %d pointers, want the meeting's last pointer to %d:\n%s", len(stored), line, pointersOf(stored))
+	}
+}
+
+// TestALastPointerAfterAFailedEndCountBeginsAtTheCursor fails if a join whose
+// meeting has ended is bound again, from 0, after the count of its last
+// lines failed once. The failed count leaves the join open and bound, the
+// same round's binding step reaches it, and the store refuses to bind a row
+// that is bound already; a roster that took the binding as made anyway
+// would set the join's cursor to 0 and end it at once, owing a last pointer
+// that names the meeting's lines from the start — lines the agent was
+// already told of (R3, c-pointer).
+func TestALastPointerAfterAFailedEndCountBeginsAtTheCursor(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	// The join waits for a meeting, and binds to the first that begins after
+	// it: the binding step finds that same meeting again for it later.
+	rig.join("agent-1")
+	rig.clock.Advance(time.Millisecond)
+	rig.record("sess-1")
+	rig.say("sess-1", "the bridge holds")
+	rig.round()
+	first := rig.onePointer("agent-1")
+	rig.clock.Advance(time.Second)
+	last := rig.say("sess-1", "the hinge is cut")
+	rig.endWrite("sess-1")
+
+	rig.roster.cfg.Store = &failingLastCount{JoinedStore: rig.rounds, fail: true}
+	rig.round()
+	rig.roster.cfg.Store = rig.rounds
+	rig.clock.Advance(time.Minute)
+	rig.round()
+
+	stored := rig.envoy.to("agent-1")
+	if len(stored) != 2 {
+		t.Fatalf("Envoy stored %d pointers, want the first and the meeting's last:\n%s", len(stored), pointersOf(stored))
+	}
+	end := stored[1]
+	if end.field("ended") != "true" || end.field("session") != "sess-1" || end.number(t, "since") != first.number(t, "to_ms") || end.number(t, "to_ms") != last || end.number(t, "lines") != 1 {
+		t.Errorf("the last pointer is %q, ended %q, since %d, to_ms %d, lines %d; want sess-1, true, %d, %d, 1: the join was bound again from 0:\n%s",
+			end.field("session"), end.field("ended"), end.number(t, "since"), end.number(t, "to_ms"), end.number(t, "lines"), first.number(t, "to_ms"), last, end.text)
+	}
 }

@@ -569,10 +569,23 @@ type joinedManager interface {
 	EndingSession() bool
 	EarliestPendingAppend() time.Time
 	SetSessionSealedHook(hook func(sessionID string))
+	Go(f func(ctx context.Context))
 }
 
-// joinedAgents is the roster of the agents that joined the meeting, wired
-// to the recorder's manager on both the paths it needs it.
+// joinedEnvoyLifetime holds the unit's Envoy session while the meeting voice
+// is on: envoyLifetime is one. The roster's rounds send only while it has
+// one, and a round made while it has none keeps its last pointers for the
+// round after it opens.
+type joinedEnvoyLifetime interface {
+	current() envoySession
+}
+
+// startJoinedAgents builds the roster of the agents that joined the meeting,
+// wires it to the recorder's manager on both the paths it needs, and starts
+// its rounds as work the unit's stop waits for. It builds and starts, so it
+// is no constructor: nothing else starts the rounds, and a unit that never
+// calls this sends no pointer, ends no join and never reads which agents
+// Envoy still has.
 //
 // A flush stamps a line before it stores it, so the store can gain a line
 // older than one it already holds: the roster reads the manager's oldest
@@ -583,17 +596,24 @@ type joinedManager interface {
 // and writes only the store, since the unit's stop waits for that hook and
 // a send in it would hold a meeting's end for as long as Envoy took. The
 // sends stay on the end hook and the rounds.
-func joinedAgents(manager joinedManager, store voice.JoinedStore, agents voice.JoinedEnvoy, publicURL string, interval time.Duration, envoyOpen func() bool) *voice.JoinedAgents {
+//
+// clock is the rounds' time and timer; the unit passes nil, which is the
+// wall clock. A test passes a clock it moves itself, which is how the span
+// between rounds can be read at all: the roster keeps it privately, and a
+// test that waited a real interval for it would wait a minute.
+func startJoinedAgents(manager joinedManager, store voice.JoinedStore, agents voice.JoinedEnvoy, cfg *config.Config, lifetime joinedEnvoyLifetime, clock voice.LoopTime) *voice.JoinedAgents {
 	joined := voice.NewJoinedAgents(&voice.JoinedAgentsConfig{
 		Store:     store,
 		Envoy:     agents,
 		Recording: joinedRecording(manager),
 		Appends:   manager,
-		PublicURL: publicURL,
-		Interval:  interval,
-		EnvoyOpen: envoyOpen,
+		PublicURL: cfg.PublicURL,
+		Interval:  cfg.ParsedJoinPointerInterval(),
+		EnvoyOpen: func() bool { return lifetime.current() != nil },
+		Clock:     clock,
 	})
 	manager.SetSessionSealedHook(joined.SessionSealed)
+	manager.Go(joined.Run)
 	return joined
 }
 
