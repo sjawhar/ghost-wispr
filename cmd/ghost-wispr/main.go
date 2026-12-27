@@ -1988,6 +1988,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			red:         func() bool { return hardware.voiceRed(capture, micStatus) },
 			notify:      hub.BroadcastVoiceEvent,
 			notice:      agents.notice,
+			answer:      dispatchAnswer(issues, appLogger),
 			waiting:     waitingLED{hardware},
 		}); err != nil {
 			slog.Warn("the meeting voice is off", "error", err)

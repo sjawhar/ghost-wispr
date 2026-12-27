@@ -279,13 +279,15 @@ func TestAMessageWithNoMeetingIsAnsweredAndNotStored(t *testing.T) {
 	}
 }
 
-// TestAMessageWithNoSenderIsAcknowledged fails if a message that names no
-// sender session is left unacknowledged, on either path that tells a sender
+// TestAMessageWithNoSenderIsAcknowledged fails if a message that names
+// nobody to tell is left unacknowledged, on either path that tells a sender
 // that nobody heard it: no meeting recording, and a reply whose message the
-// unit does not know. A person's Dispatch message carries no sender session,
-// and Envoy delivers a frame the host does not acknowledge again and again,
-// with the session's resume point pinned below it across restarts. There is
-// nobody to tell, so the voice takes the message and says so in its log.
+// unit does not know. Envoy delivers a frame the host does not acknowledge
+// again and again, with the session's resume point pinned below it across
+// restarts. A message with no sender session and no Dispatch delivery to
+// answer names nobody, so the voice takes it and says so in its log; a
+// message Dispatch delivered is answered there instead
+// (TestNobodyHeardItIsToldWhereTheMessageCameFrom).
 func TestAMessageWithNoSenderIsAcknowledged(t *testing.T) {
 	runParallel(t)
 	notices := 0
@@ -1014,5 +1016,160 @@ func TestSegmentDeletionDoesNotDuplicateRetainedReply(t *testing.T) {
 	}
 	if len(c.contextsNow()) != before {
 		t.Fatal("reply re-entered a conversation invalidated by segment deletion")
+	}
+}
+
+// TestNobodyHeardItIsToldWhereTheMessageCameFrom fails if the voice does not
+// tell the sender of a message nobody heard on the road the message came by:
+// a delivery of Dispatch's is answered in Dispatch, under the message its
+// writer wrote, since Dispatch names no Envoy sender on it; an agent's Envoy
+// message is answered to its session, as before. Both roads are checked on
+// both paths that tell a sender: nothing recording, and a reply whose
+// message the unit does not know (INFRA-9984).
+func TestNobodyHeardItIsToldWhereTheMessageCameFrom(t *testing.T) {
+	runParallel(t)
+	address := &envoy.DispatchDelivery{ID: "730d61a9-1b8d-401b-b6c0-9c10dc12edde", Attempt: 2}
+	for _, tc := range []struct {
+		name      string
+		dispatch  *envoy.DispatchDelivery
+		sender    string
+		replyTo   string
+		wantWords string
+	}{
+		{"a message Dispatch delivered while nothing records", address, "", "", "nobody heard this message"},
+		{"a Dispatch reply whose message the unit does not know", address, "", "a message the unit does not know", "deleted"},
+		{"an agent's Envoy message while nothing records", nil, "agent-1", "", "nobody heard this message"},
+		{"an agent's Envoy reply whose message the unit does not know", nil, "agent-1", "a message the unit does not know", "deleted"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, rec, _ := heldRig(t)
+			var answers, notices []string
+			var answeredTo *envoy.DispatchDelivery
+			r.l.cfg.Answer = func(_ context.Context, to *envoy.DispatchDelivery, text string) error {
+				answeredTo, answers = to, append(answers, text)
+				return nil
+			}
+			r.l.cfg.Notice = func(_ context.Context, to, inReplyTo, text string) error {
+				notices = append(notices, to+" "+inReplyTo+" "+text)
+				return nil
+			}
+			r.endSession()
+			m := message()
+			m.SourceSession, m.Dispatch, m.InReplyTo = tc.sender, tc.dispatch, tc.replyTo
+			if err := r.l.Deliver(context.Background(), m); err != nil {
+				t.Fatal(err)
+			}
+			if tc.dispatch != nil {
+				if len(notices) != 0 {
+					t.Errorf("Envoy notices %q, want none for a message Dispatch delivered", notices)
+				}
+				if len(answers) != 1 || !strings.Contains(answers[0], tc.wantWords) || answeredTo != tc.dispatch {
+					t.Fatalf("answers %q to %+v, want one naming %q to %+v", answers, answeredTo, tc.wantWords, tc.dispatch)
+				}
+			} else {
+				if len(answers) != 0 {
+					t.Errorf("Dispatch answers %q, want none for a message an agent sent through Envoy", answers)
+				}
+				if len(notices) != 1 || !strings.Contains(notices[0], tc.wantWords) ||
+					!strings.Contains(notices[0], m.SourceSession) || !strings.Contains(notices[0], m.EventID) {
+					t.Fatalf("notices %q, want one to %s naming %q and the event", notices, m.SourceSession, tc.wantWords)
+				}
+			}
+			if rows := rec.rows("reply"); len(rows) != 0 {
+				t.Errorf("rows %+v, want a message nobody heard stored nowhere", rows)
+			}
+		})
+	}
+}
+
+// TestAnAnswerDispatchDidNotTakeIsNotAcked fails if the voice acknowledges a
+// message whose answer Dispatch did not take: Envoy would never deliver it
+// again, and its writer would never be told. The frame stays unacknowledged,
+// so Envoy delivers it again while it keeps the message.
+func TestAnAnswerDispatchDidNotTakeIsNotAcked(t *testing.T) {
+	runParallel(t)
+	r, rec, _ := heldRig(t)
+	r.l.cfg.Answer = func(context.Context, *envoy.DispatchDelivery, string) error {
+		return errors.New("dispatch: unreachable")
+	}
+	r.endSession()
+	m := message()
+	m.SourceSession, m.Dispatch = "", &envoy.DispatchDelivery{ID: "msg-1", Attempt: 1}
+	if err := r.l.Deliver(context.Background(), m); err == nil {
+		t.Fatal("the voice acknowledged a message whose answer Dispatch did not take")
+	}
+	if rows := rec.rows("reply"); len(rows) != 0 {
+		t.Errorf("rows %+v, want nothing stored", rows)
+	}
+}
+
+// TestAVoiceWiredWithNoDispatchAnswerTakesNoDispatchMessage fails if a loop
+// built without LoopConfig.Answer acknowledges a message Dispatch delivered:
+// a unit whose wiring lost it would tell nobody, and nothing would show it.
+func TestAVoiceWiredWithNoDispatchAnswerTakesNoDispatchMessage(t *testing.T) {
+	runParallel(t)
+	r, _, _ := heldRig(t)
+	r.endSession()
+	m := message()
+	m.SourceSession, m.Dispatch = "", &envoy.DispatchDelivery{ID: "msg-1", Attempt: 1}
+	if err := r.l.Deliver(context.Background(), m); err == nil {
+		t.Fatal("the voice acknowledged a message it has no way to answer")
+	}
+}
+
+// TestASlowDispatchAnswerHoldsNothingElse fails if the voice holds heldMu,
+// which orders every delivery and the end of a meeting, across the network
+// call that answers in Dispatch, on either path that answers there: the next
+// message, of a meeting that started meanwhile, would wait as long as that
+// call does.
+func TestASlowDispatchAnswerHoldsNothingElse(t *testing.T) {
+	runParallel(t)
+	for name, replyTo := range map[string]string{
+		"nothing records": "",
+		"a reply whose message the unit does not know": "a message the unit does not know",
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, rec, _ := heldRig(t)
+			started, release := make(chan struct{}), make(chan struct{})
+			releaseAnswer := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(releaseAnswer)
+			r.l.cfg.Answer = func(context.Context, *envoy.DispatchDelivery, string) error {
+				close(started)
+				<-release
+				return nil
+			}
+			r.endSession()
+			slow := message()
+			slow.EventID, slow.SourceSession, slow.InReplyTo = "from-dispatch", "", replyTo
+			slow.Dispatch = &envoy.DispatchDelivery{ID: "msg-1", Attempt: 1}
+			answered := make(chan error, 1)
+			go func() { answered <- r.l.Deliver(context.Background(), slow) }()
+			select {
+			case <-started:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the voice never answered in Dispatch")
+			}
+
+			next := make(chan error, 1)
+			go func() {
+				r.startSession("sess-2")
+				next <- r.l.Deliver(context.Background(), message())
+			}()
+			select {
+			case err := <-next:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the next meeting's message waited for the answer in Dispatch")
+			}
+			if rows := heldRows(rec); len(rows) != 1 || rows[0].SessionID != "sess-2" {
+				t.Errorf("held rows %+v, want the next meeting's message", rows)
+			}
+			releaseAnswer()
+			if err := <-answered; err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

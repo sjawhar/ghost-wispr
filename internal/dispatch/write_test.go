@@ -118,6 +118,7 @@ func TestEveryWriteRefusesWithoutSessionBeforeRequest(t *testing.T) {
 		func() error { return client.DeleteComment(ctx, "id") },
 		func() error { return client.RetractAsk(ctx, "id") },
 		func() error { return client.CloseIssue(ctx, "ABC-1", "x") },
+		func() error { return client.Answer(ctx, false, "message-id", "", 1, "x") },
 	}
 	for _, source := range []func() string{nil, func() string { return "  " }} {
 		client.SetActorSource(source)
@@ -373,5 +374,66 @@ func TestCreatedWritesRequireTheirReturnedIdentity(t *testing.T) {
 	}
 	if _, err := client.OpenAsk(ctx, "ABC-1", NewAsk{Text: "question", AskedOf: "ada@example.test"}); err == nil {
 		t.Error("ask with no id succeeded")
+	}
+}
+
+// TestAnAnswerGoesToTheDeliveryItNames fails if the voice's answer to what
+// Dispatch delivered does not reach that delivery's reply route, with the
+// attempt it answers, the mention a comment's delivery named, and the unit's
+// own session as the actor. Dispatch shows the answer under the message in
+// the writer's own conversation, which is the only way back to a person who
+// wrote to the voice through Dispatch (INFRA-9984).
+func TestAnAnswerGoesToTheDeliveryItNames(t *testing.T) {
+	const id = "730d61a9-1b8d-401b-b6c0-9c10dc12edde"
+	actor := map[string]any{"kind": "session", "id": "pi-session"}
+	for _, tc := range []struct {
+		name     string
+		comment  bool
+		target   string
+		wantPath string
+		want     map[string]any
+	}{
+		{"a message", false, "", "/api/v1/messages/" + id + "/reply",
+			map[string]any{"body": "Nobody heard this.", "attempt": float64(2), "actor": actor}},
+		{"a comment that mentioned the session", true, "session:pi-session", "/api/v1/comments/" + id + "/reply",
+			map[string]any{"body": "Nobody heard this.", "attempt": float64(2), "target": "session:pi-session", "actor": actor}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake, client := newFakeDispatch(t)
+			client.SetActorSource(func() string { return "pi-session" })
+			var body map[string]any
+			fake.routes[tc.wantPath] = func(w http.ResponseWriter, r *http.Request) {
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"id":"reply-1"}`))
+			}
+			if err := client.Answer(context.Background(), tc.comment, id, tc.target, 2, "Nobody heard this."); err != nil {
+				t.Fatal(err)
+			}
+			if path := fake.last().URL.EscapedPath(); path != tc.wantPath {
+				t.Fatalf("the answer went to %s, want %s", path, tc.wantPath)
+			}
+			if !reflect.DeepEqual(body, tc.want) {
+				t.Errorf("request %#v, want %#v", body, tc.want)
+			}
+		})
+	}
+}
+
+// TestAnAnswerToAnIdThatIsNoSlugSendsNothing fails if an id that is no slug
+// reaches the server in a path: the id comes from a frame, and a frame is
+// not the unit's to trust.
+func TestAnAnswerToAnIdThatIsNoSlugSendsNothing(t *testing.T) {
+	fake, client := newFakeDispatch(t)
+	client.SetActorSource(func() string { return "pi-session" })
+	for _, id := range []string{"", "..", "../issues/ABC-1/comments", "a/b", "x..y", " 730d61a9"} {
+		if err := client.Answer(context.Background(), false, id, "", 1, "Nobody heard this."); err == nil {
+			t.Errorf("an answer to the id %q was sent", id)
+		}
+	}
+	if len(fake.requests) != 0 {
+		t.Fatalf("%d requests reached Dispatch for an id that is no slug", len(fake.requests))
 	}
 }

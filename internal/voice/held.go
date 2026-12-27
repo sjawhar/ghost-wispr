@@ -74,6 +74,9 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 			if sending {
 				return errReplyStillSending
 			}
+			if message.Dispatch != nil {
+				unlock() // the answer in Dispatch is a network call
+			}
 			return l.notice(ctx, message, "Nobody in the room heard this message. Its meeting was deleted or the original message is unknown; do not quote a deleted meeting.")
 		}
 		// A moved question keeps its first answer; a message the voice sent
@@ -93,6 +96,9 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 	sessionID := l.sessionNow()
 	if !found && sessionID == "" {
 		l.logf("voice: message %s from %s arrived with no recording meeting", message.EventID, message.SourceSession)
+		if message.Dispatch != nil {
+			unlock() // the answer in Dispatch is a network call
+		}
 		return l.notice(ctx, message, "No meeting is recording on the office recorder, so nobody heard this message")
 	}
 	if rec == nil {
@@ -206,12 +212,23 @@ func (l *Loop) retryHeldContext(ctx context.Context, item *storage.VoiceItem) er
 	return nil
 }
 
+// notice tells whoever sent m that nobody heard it: in Dispatch for a message
+// Dispatch delivered, else in the sender's Envoy session. The caller holds
+// heldMu for an Envoy notice, and has released it for an answer in Dispatch.
 func (l *Loop) notice(ctx context.Context, m *envoy.Message, text string) error {
+	if m.Dispatch != nil {
+		if l.cfg.Answer == nil {
+			return errors.New("voice: no Dispatch answer sender")
+		}
+		if err := l.cfg.Answer(ctx, m.Dispatch, text); err != nil {
+			return fmt.Errorf("voice: answer in Dispatch: %w", err)
+		}
+		return nil
+	}
 	if m.SourceSession == "" {
-		// A person's Dispatch message names no sender session, so there is
-		// nobody to tell. A notice to nobody fails, and a message the voice
-		// does not take comes again for ever, with the Envoy session's resume
-		// point pinned below it.
+		// Nobody is named to tell. A notice to nobody fails, and a message
+		// the voice does not take comes again for ever, with the Envoy
+		// session's resume point pinned below it.
 		l.logf("voice: message %s names no sender, so nobody can be told that nobody heard it", m.EventID)
 		return nil
 	}
