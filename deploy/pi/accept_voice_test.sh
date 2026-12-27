@@ -1632,12 +1632,30 @@ POINTER_INTERVAL_MS = 20000
 POINTER_URL = "http://ghost-wispr.example"
 
 
+# join-leave-slow: how long after a LEAVE arrives the unit records it, on the case's clock. More than
+# half the step's 60 s interval, the bound past which the step cannot show that the leave landed
+# before the unit's next round, and within the 60 s event timeout the case runs the step with.
+SLOW_LEAVE_MS = 40000
+
+
+def settle_leaves(rows, t):
+    """join-leave-slow: a LEAVE the unit records only SLOW_LEAVE_MS after it arrived, as a unit
+    whose Envoy session took that long to bring it would. Until then the join is open, its rounds
+    go on naming lines to the agent, and the page shows no leave."""
+    for row in rows:
+        due = row.get("left_due")
+        if due and not row["left_at"] and t >= due:
+            row["left_at"] = iso(due)
+            row["leave_reason"] = "leave message"
+
+
 def joined_state(fn):
     """Run FN on the unit's joined agents (joined.json) under a lock, and keep what it leaves: the
     step's two test Envoy sessions run their pointer rounds beside each other."""
     with open(spath("joined.lock"), "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         rows = json.loads(read("joined.json") or "[]")
+        settle_leaves(rows, now_ms())
         result = fn(rows)
         write("joined.json", json.dumps(rows))
         return result
@@ -1684,9 +1702,8 @@ def join_message(agent, text):
     """A message the test Envoy session AGENT sends the voice. JOIN adds it to the joined table with
     the meeting it listens to, and LEAVE ends its join and keeps its times; neither plays a sound.
     join-held-result: the voice takes a JOIN for an ordinary message and holds it, which plays the
-    answer sound, as a release before this change does. join-leave-lag: a round had planned a
-    pointer for AGENT and had not sent it when the LEAVE landed, so the leave stands in the row
-    before that send is decided, and the pointer falls due against a row that carries it."""
+    answer sound, as a release before this change does. join-leave-slow: the unit records the LEAVE
+    only SLOW_LEAVE_MS after it arrived (settle_leaves)."""
     t = now_ms()
 
     def apply(rows):
@@ -1696,34 +1713,16 @@ def join_message(agent, text):
                          "last_ms": t - POINTER_INTERVAL_MS, "ended_sent": False, "follow_next": False})
         elif text == "LEAVE":
             for row in rows:
-                if row["agent"] == agent and not row["left_at"]:
+                if row["agent"] == agent and not row["left_at"] and not row.get("left_due"):
+                    if "join-leave-slow" in SCENARIO:
+                        row["left_due"] = t + SLOW_LEAVE_MS
+                        continue
                     row["left_at"] = iso(t)
                     row["leave_reason"] = "leave message"
-                    if "join-leave-lag" in SCENARIO:
-                        row["since"] = 0
-                        row["last_ms"] = t - POINTER_INTERVAL_MS
 
     joined_state(apply)
     if text == "JOIN" and "join-held-result" in SCENARIO:
         emit(kind="ws", due=t + 200, event={"type": "voice_answer_ready", "session_id": active_meeting()})
-
-
-def pointer_on_the_wire(agent):
-    """join-leave-lag: the pointer of a round whose send was already on the wire when AGENT's LEAVE
-    landed. The probe emits it before it gives the voice the LEAVE, so it was read from a row that
-    was still an open join and nothing the unit does afterwards can recall it. The page shows the
-    leave after it, and the step must take it for a message of the join it had."""
-    def arm(rows):
-        for row in rows:
-            if row["agent"] == agent and not row["left_at"]:
-                row["since"] = 0
-                row["last_ms"] = now_ms() - POINTER_INTERVAL_MS
-
-    joined_state(arm)
-    sent = pointer_round(agent)
-    for _ in sent:
-        log_to("wire-pointer.log", agent)
-    return sent
 
 
 def pointer_body(session_id, since, to, count, ended, agent, words=""):
@@ -1764,17 +1763,19 @@ def pointer_round(agent):
     """The pointers the unit's round would send the joined agent AGENT now: one in each interval
     while its meeting stores lines, and one last pointer at the meeting's end, which ends the join
     with the reason "meeting ended". join-no-pointer: the unit sends each agent its first pointer
-    and no other. join-wrong-count: a pointer says one line more than its range gives.
+    and no other. join-leave-stops-all: once an agent has left with a LEAVE message, the unit sends
+    no agent a pointer. join-wrong-count: a pointer says one line more than its range gives.
     join-pointer-after-end: the unit goes on naming the next meeting's lines to an agent whose join
     the end of the meeting before it ended. Each row is read here in the moment before its send, as
     the unit reads it (internal/voice/joined_agents.go), and a row that carries a leave is dropped
-    unsent: that is what stops the pointer join-leave-lag leaves due. join-left-pointer: the unit
-    goes on naming its lines to an agent that left with a LEAVE message. join-round-at-press: a
-    round was already in flight when the press arrived, which a unit behaving as R3 asks does
-    whenever a person takes longer than its interval."""
+    unsent. join-left-pointer: the unit goes on naming its lines to an agent that left with a LEAVE
+    message. join-round-at-press: a round was already in flight when the press arrived, which a unit
+    behaving as R3 asks does whenever a person takes longer than its interval."""
     def round(rows):
         t = now_ms()
         sent = []
+        if "join-leave-stops-all" in SCENARIO and any(r["left_at"] and r["leave_reason"] == "leave message" for r in rows):
+            return sent
         for row in rows:
             if row["agent"] != agent or (row["ended_sent"] and not row["follow_next"]):
                 continue
@@ -1883,17 +1884,12 @@ def join_probe(args):
             if line == "":
                 return 0
             if line.strip():
-                if line.strip() == "LEAVE" and "join-leave-lag" in SCENARIO:
-                    for body in pointer_on_the_wire(agent):
-                        messages += 1
-                        print(json.dumps({"step": "received", "from": voice, "event": "pointer-%s-%d" % (agent, messages),
-                                          "text": body}), flush=True)
                 join_message(agent, line.strip())
                 print(json.dumps({"step": "told", "to": voice, "text": line.strip()}), flush=True)
         for body in pointer_round(agent):
             messages += 1
             print(json.dumps({"step": "received", "from": voice, "event": "pointer-%s-%d" % (agent, messages),
-                              "text": body}), flush=True)
+                              "text": body, "at_mono_ns": mono_ns()}), flush=True)
     return 0
 
 
@@ -3477,7 +3473,9 @@ def join_api(method, path, answer):
         # The keys internal/server writes (server.JoinedAgent): the recorder session is the path, so
         # no row names it, and an open join has left_at null with an empty reason.
         rows = []
-        for row in json.loads(read("joined.json") or "[]"):
+        joined = json.loads(read("joined.json") or "[]")
+        settle_leaves(joined, t)
+        for row in joined:
             if row["session_id"] != session_id:
                 continue
             left_at, leave_reason = listed_leave(row)
@@ -8003,13 +8001,16 @@ printf 'NOTE: %d cases decided against the answer'"'"'s first_audio\n' "$first_a
 # and their times lands before it reads them, so the times the last pointer named are gone and the
 # step reports UNKNOWN rather than judging a unit on times that moved. join-late-title must pass: a
 # unit whose registry read did not answer at the JOIN fills the title in a later round, and the
-# step waits for it as it waits for the row. join-round-at-press and join-leave-lag must pass too:
-# the unit's round runs on its own interval, so one fires while a person walks to the power button,
-# and one is on the wire when a LEAVE lands, which nothing can recall; the pointer that same round
-# had still to send is stopped by the read of the row the unit makes before each send, and a unit
-# that does not make that read fails join-left-pointer. The person of join-round-at-press takes
-# slow_person_s to reach the button, longer than the fake's interval, so the step is run once with
-# a gap of a person's own length.
+# step waits for it as it waits for the row. join-round-at-press must pass too: the unit's round
+# runs on its own interval, so one fires while a person walks to the power button. The person of
+# join-round-at-press takes slow_person_s to reach the button, longer than the fake's interval, so
+# the step is run once with a gap of a person's own length. join-leave-slow is UNKNOWN: the unit
+# records A's LEAVE more than half an interval after A's pointer arrived, so a round may have
+# planned A before the leave landed and may still send it, and the step judges nothing. A pointer
+# the unit planned before the leave and sent after it was stored is not reachable from the Pi: no
+# field tells it from one already on the wire at the leave, and the step sends the LEAVE straight
+# after a pointer to A arrives so that none is on the wire then. The unit's own test covers that
+# race (TestALeaveBeforeTheSendStopsThePointer).
 readonly join_args='--step agent-join --event-timeout 10 --answer-timeout 60'
 # How long the person of join-round-at-press takes to reach the power button, in real seconds: the
 # fake's pointer interval is 20 s of the case's clock, a quarter of that in real time, so this is
@@ -8017,7 +8018,7 @@ readonly join_args='--step agent-join --event-timeout 10 --answer-timeout 60'
 readonly slow_person_s=7
 readonly join_scenarios=(no-pointer silent no-route held-result words wrong-count pointer-after-end
   left-pointer pointer-tail wrong-reader no-title delete-drops-line probe-dies sorted-address drive-late
-  late-line late-line-missed clock-to-ms no-session-id refined-early late-title round-at-press leave-lag)
+  late-line late-line-missed clock-to-ms no-session-id refined-early late-title round-at-press leave-stops-all)
 run_agent_join_cases() {
   local scenario
   if [[ -z $list_cases && ! -s $root/bin/device.crt ]]; then
@@ -8036,6 +8037,9 @@ run_agent_join_cases() {
   # must still delete the meeting on the unit, and say which folder it left.
   # shellcheck disable=SC2086
   launch_person join-drive-refuses 'agent-join,join-no-route,join-drive-refuses' -- $join_args
+  # The slow LEAVE needs an event timeout longer than SLOW_LEAVE_MS, or the step would fail waiting
+  # for the page to show the leave before it could say what the delay means.
+  launch_person join-leave-slow 'agent-join,join-leave-slow' -- --step agent-join --event-timeout 60 --answer-timeout 60
 }
 
 # expect_no_words NAME: the step printed no word of the meeting. Every line the fake transcript
@@ -8087,13 +8091,18 @@ check_agent_join_cases() {
   done
   [[ -s $root/join/state/deleted-text.log ]] || check_failed 'join: the step deleted no line'"'"'s words'
   # The negative control of c-join-pi: a unit that sends no pointer in a window the person read in
-  # fails, and names the window. Silence is no pass either: a window the unit stored no line in is
-  # UNKNOWN, which is no PASS of that window.
+  # fails, and names the window. join-no-pointer stops after each agent's first pointer, so the
+  # step's wait for A's pointer before its LEAVE catches it; join-leave-stops-all stops every agent
+  # once A has left, so the wait for B's pointer after the leave does. Silence is no pass either: a
+  # window the unit stored no line in is UNKNOWN, which is no PASS of that window.
   expect_rc join-no-pointer 1
-  expect_line join-no-pointer 'FAIL: agent-join: B got no pointer in the 75 s after A left, in which the unit stored '
+  expect_line join-no-pointer 'FAIL: agent-join: A got no pointer in the 75 s before its LEAVE, in which the unit stored '
   expect_no_line join-no-pointer 'PASS: agent-join: in the 75 s after A left'
+  expect_rc join-leave-stops-all 1
+  expect_line join-leave-stops-all 'FAIL: agent-join: B got no pointer in the 75 s after A left, in which the unit stored '
+  expect_no_line join-leave-stops-all 'PASS: agent-join: in the 75 s after A left'
   expect_rc join-silent 2
-  expect_line join-silent 'UNKNOWN: agent-join: the window after A left: the unit stored no line of recorder session echo-1 in this window'
+  expect_line join-silent "UNKNOWN: agent-join: A's pointer before it left: the unit stored no line of recorder session echo-1 in this window"
   expect_no_line join-silent 'PASS: agent-join: in the 75 s after A left'
   # A build with no joined-agents route: the step fails, naming it, and never reads a 404 as a page
   # that lists nobody.
@@ -8198,18 +8207,16 @@ check_agent_join_cases() {
   expect_rc join-round-at-press 0
   expect_line join-round-at-press 'NOTE: agent-join: B got 1 pointers of recorder session echo-1 before its last one, each sent while the meeting still recorded'
   expect_line join-round-at-press "PASS: agent-join: B's last pointer ends at "
-  # A's LEAVE lands between a round's plan and its send: the pointer already on the wire reaches A
-  # before the page has the leave, and the one still to be sent is decided against the row the
-  # leave now stands in and is dropped. The step, which reads A only from the page's leave on,
-  # passes that unit; a unit that sends the dropped pointer anyway fails here, as join-left-pointer
-  # does.
-  expect_rc join-leave-lag 0
-  expect_line join-leave-lag 'PASS: agent-join: the page of recorder session echo-1 shows A left at '
-  expect_line join-leave-lag 'PASS: agent-join: in the 75 s after A left, the unit stored '
-  # The pointer on the wire must have been sent, or the case says nothing about a step that judges
-  # A on one.
-  [[ -s $root/join-leave-lag/state/wire-pointer.log ]] \
-    || check_failed 'join-leave-lag: the fake sent A no pointer while its LEAVE was on the way'
+  # A's LEAVE is recorded more than half the unit's interval after A's pointer arrived, so a round
+  # may have planned A before the leave landed: the step reports UNKNOWN with the gap it measured,
+  # and neither passes nor fails a unit on a window it cannot judge.
+  expect_rc join-leave-slow 2
+  expect_line join-leave-slow "UNKNOWN: agent-join: the page showed A's leave "
+  expect_no_line join-leave-slow 'PASS: agent-join: in the 75 s after A left'
+  expect_no_line join-leave-slow 'FAIL: '
+  # A correct unit whose LEAVE lands straight after A's pointer: the step measured the gap and it
+  # was within the bound, so the window it judged is one in which no round had planned A.
+  expect_line join "NOTE: agent-join: the page showed A's leave "
   # A Drive that keeps the folder: the cleanup deletes the meeting on the unit, says which folder is
   # left, and the run fails.
   expect_rc join-drive-refuses 1
