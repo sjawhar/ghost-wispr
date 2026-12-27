@@ -1117,37 +1117,45 @@ func TestAVoiceWiredWithNoDispatchAnswerTakesNoDispatchMessage(t *testing.T) {
 	}
 }
 
-// TestASlowDispatchAnswerHoldsNothingElse fails if the voice holds heldMu,
-// which orders every delivery and the end of a meeting, across the network
-// call that answers in Dispatch, on either path that answers there: the next
-// message, of a meeting that started meanwhile, would wait as long as that
-// call does.
-func TestASlowDispatchAnswerHoldsNothingElse(t *testing.T) {
+// TestASlowNoticeHoldsNothingElse fails if the voice holds heldMu, which
+// orders every delivery and the end of a meeting, across the network call that
+// tells a sender nobody heard its message: the answer in Dispatch or the Envoy
+// notice, on either path that sends one. The next message, of a meeting that
+// started meanwhile, would wait as long as that call does.
+func TestASlowNoticeHoldsNothingElse(t *testing.T) {
 	runParallel(t)
-	for name, replyTo := range map[string]string{
-		"nothing records": "",
-		"a reply whose message the unit does not know": "a message the unit does not know",
+	delivery := &envoy.DispatchDelivery{ID: "msg-1", Attempt: 1}
+	for _, tc := range []struct {
+		name            string
+		dispatch        *envoy.DispatchDelivery
+		sender, replyTo string
+	}{
+		{"in Dispatch, nothing records", delivery, "", ""},
+		{"in Dispatch, a reply whose message the unit does not know", delivery, "", "a message the unit does not know"},
+		{"over Envoy, nothing records", nil, "agent-1", ""},
+		{"over Envoy, a reply whose message the unit does not know", nil, "agent-1", "a message the unit does not know"},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			r, rec, _ := heldRig(t)
 			started, release := make(chan struct{}), make(chan struct{})
-			releaseAnswer := sync.OnceFunc(func() { close(release) })
-			t.Cleanup(releaseAnswer)
-			r.l.cfg.Answer = func(context.Context, *envoy.DispatchDelivery, string) error {
+			releaseCall := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(releaseCall)
+			call := func() error {
 				close(started)
 				<-release
 				return nil
 			}
+			r.l.cfg.Answer = func(context.Context, *envoy.DispatchDelivery, string) error { return call() }
+			r.l.cfg.Notice = func(context.Context, string, string, string) error { return call() }
 			r.endSession()
 			slow := message()
-			slow.EventID, slow.SourceSession, slow.InReplyTo = "from-dispatch", "", replyTo
-			slow.Dispatch = &envoy.DispatchDelivery{ID: "msg-1", Attempt: 1}
+			slow.EventID, slow.SourceSession, slow.InReplyTo, slow.Dispatch = "slow", tc.sender, tc.replyTo, tc.dispatch
 			answered := make(chan error, 1)
 			go func() { answered <- r.l.Deliver(context.Background(), slow) }()
 			select {
 			case <-started:
 			case <-time.After(10 * time.Second):
-				t.Fatal("the voice never answered in Dispatch")
+				t.Fatal("the voice never told the sender")
 			}
 
 			next := make(chan error, 1)
@@ -1161,12 +1169,12 @@ func TestASlowDispatchAnswerHoldsNothingElse(t *testing.T) {
 					t.Fatal(err)
 				}
 			case <-time.After(5 * time.Second):
-				t.Fatal("the next meeting's message waited for the answer in Dispatch")
+				t.Fatal("the next meeting's message waited behind the call that tells the sender")
 			}
 			if rows := heldRows(rec); len(rows) != 1 || rows[0].SessionID != "sess-2" {
 				t.Errorf("held rows %+v, want the next meeting's message", rows)
 			}
-			releaseAnswer()
+			releaseCall()
 			if err := <-answered; err != nil {
 				t.Fatal(err)
 			}
