@@ -162,6 +162,30 @@ func (c *Client) Comment(ctx context.Context, key, body string) (Created, error)
 	return Created{ID: answer.ID, Key: key, Link: "dispatch://" + key + "/comment/" + answer.ID}, nil
 }
 
+// Answer answers one attempt of Dispatch's to deliver, to the current
+// session, message id, or comment id where comment is set, whose mention of
+// the session is target. Dispatch keeps the first answer to an attempt and
+// posts no second, so a caller may send it again.
+func (c *Client) Answer(ctx context.Context, comment bool, id, target string, attempt int, body string) error {
+	actor, err := c.writeActor()
+	if err != nil {
+		return err
+	}
+	if !validSlug(id) {
+		return errors.New("dispatch: the delivery names no id this client may put in a path")
+	}
+	collection := "messages"
+	if comment {
+		collection = "comments"
+	}
+	return c.write(ctx, http.MethodPost, "/api/v1/"+collection+"/"+id+"/reply", struct {
+		Body    string     `json:"body"`
+		Attempt int        `json:"attempt"`
+		Target  string     `json:"target,omitempty"`
+		Actor   writeActor `json:"actor"`
+	}{body, attempt, target, actor}, nil, false)
+}
+
 // OpenAsk opens a question on an issue.
 func (c *Client) OpenAsk(ctx context.Context, key string, ask NewAsk) (Created, error) {
 	actor, err := c.writeActor()

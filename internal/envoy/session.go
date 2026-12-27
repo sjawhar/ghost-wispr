@@ -239,6 +239,21 @@ type Message struct {
 	// longer than its one-line summary, else the summary.
 	Text     string
 	IssuedAt time.Time
+	// Dispatch is where an answer to this message goes in Dispatch; nil for
+	// a message no Dispatch delivery carried.
+	Dispatch *DispatchDelivery
+}
+
+// DispatchDelivery names one attempt of Dispatch's to deliver a message, or a
+// comment that mentions the session, as its frame names it. A delivery names
+// no sender session, so this is the only way back to its writer. It is an
+// address and no proof: Dispatch refuses an answer to an attempt it did not
+// make to the session that answers.
+type DispatchDelivery struct {
+	Comment bool // a comment that mentions the session, not a message
+	ID      string
+	Attempt int
+	Target  string // the mention a comment's delivery answers; empty for a message
 }
 
 // SessionConfig configures the unit's Envoy session.
@@ -655,17 +670,14 @@ func (s *Session) flushResume() {
 // delivery. A host that says what it is given out loud, as Ghost Wispr's
 // voice does, would otherwise say either JSON in the room.
 //
-// So no payload of Dispatch's that is shaped like a frame is ever spoken
-// raw, whatever the types inside it. It gives its body where every step down
-// to it is the type the hub sends, from the event the payload names or, where
-// it names none, from the payload's own fields; else the summary the hub
-// rendered beside it, which is what an event that carries no body has; and
-// else nothing to say. A host must not fall back to the JSON because the hub
-// wrote a field it did not expect, so the raw payload stands only for a
-// payload that is no JSON object at all: a person's plain words, or a
-// top-level array, which are the sender's own text and stay as they came.
-// The last resort, a frame with no readable body and no summary, the hub
-// does not send: its envelope schema refuses an empty payload_summary.
+// So no payload of Dispatch's that is shaped like a frame is spoken raw,
+// whatever the types inside it: a frame is JSON the hub built, and a person's
+// words are a string inside it. It gives its body where every step down to it
+// is the type the hub sends, from the event it names, or from the payload
+// itself where it names none; else the summary the hub rendered beside it,
+// which is all an event with no body has; else no words, which the hub does
+// not send, as its envelope schema refuses an empty payload_summary. A payload
+// that is no JSON object is a sender's own text, and stays as it came.
 //
 // A body Dispatch cut at its limit says so in the words it gives, because the
 // frame that carried the flag is gone. The listener's own client reads the
@@ -673,10 +685,7 @@ func (s *Session) flushResume() {
 // back to no summary (@sjawhar/pi-envoy, readDispatchPayload); both
 // differences are on purpose, since a frame of Dispatch's that names no
 // delivery still carries a person's words, and a host that speaks what it is
-// given has nothing better to say for an event that carries none. The hub
-// builds the envelope's source from the sender's own request (the listener's
-// api.go, Source: body.Source), so a sender can claim Dispatch's; a forged
-// source gains nothing, since the sender already chooses the text.
+// given has nothing better to say for an event that carries none.
 func dispatchText(source, payload, summary string) (string, bool) {
 	if source != "dispatch" {
 		return "", false
@@ -709,6 +718,38 @@ func dispatchText(source, payload, summary string) (string, bool) {
 		return body, true
 	}
 	return summary, true
+}
+
+// dispatchDelivery is the delivery a Dispatch frame names, nil for a payload
+// that names none, such as an event the session only follows: nobody
+// addressed the session there. A field of another type gives no delivery
+// rather than a wrong one.
+func dispatchDelivery(source, payload string) *DispatchDelivery {
+	if source != "dispatch" || !frameShaped(payload) {
+		return nil
+	}
+	var frame struct {
+		Event struct {
+			Payload struct {
+				ID string `json:"id"`
+			} `json:"payload"`
+		} `json:"event"`
+		Delivery *struct {
+			Attempt   int    `json:"attempt"`
+			CommentID string `json:"comment_id"`
+			Target    string `json:"target"`
+		} `json:"delivery"`
+	}
+	if err := json.Unmarshal([]byte(payload), &frame); err != nil || frame.Delivery == nil || frame.Delivery.Attempt < 1 {
+		return nil
+	}
+	if frame.Delivery.CommentID != "" {
+		return &DispatchDelivery{Comment: true, ID: frame.Delivery.CommentID, Attempt: frame.Delivery.Attempt, Target: frame.Delivery.Target}
+	}
+	if frame.Event.Payload.ID == "" {
+		return nil
+	}
+	return &DispatchDelivery{ID: frame.Event.Payload.ID, Attempt: frame.Delivery.Attempt}
 }
 
 // frameShaped reports whether a Dispatch payload is shaped like a frame: a
@@ -820,12 +861,14 @@ func (s *Session) handle(header nats.Header, data []byte, respond func(string)) 
 	if envelope.Payload != "" {
 		message.Text = envelope.Payload
 	}
-	// This is the one read of the envelope's source, and Message carries none:
-	// nothing downstream can attribute or admit a message by it, which is what
-	// keeps a forged source worth nothing. A field on Message would end that.
+	// The envelope's source decides only how the message is read and where
+	// an answer to it goes, never whether it is believed: the listener takes
+	// the source dispatch from Dispatch's own credential alone (its api.go,
+	// dispatchFieldRefusal).
 	if text, ok := dispatchText(envelope.Source, envelope.Payload, envelope.PayloadSummary); ok {
 		message.Text = text
 	}
+	message.Dispatch = dispatchDelivery(envelope.Source, envelope.Payload)
 	if message.SourceSession == "" && envelope.Sender != nil {
 		message.SourceSession = envelope.Sender.SessionID
 	}

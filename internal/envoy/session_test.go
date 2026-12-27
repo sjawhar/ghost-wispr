@@ -555,6 +555,75 @@ func TestADispatchFrameIsDeliveredAsThePersonsWords(t *testing.T) {
 	}
 }
 
+// TestADispatchDeliveryCarriesItsAnswerAddress fails if a message Dispatch
+// delivered to this session reaches the host without the address an answer
+// to it goes to, or if a payload that carries no delivery of Dispatch's
+// names one. Dispatch sets no sender session on what it delivers, so this
+// address is the only way back to whoever wrote the message, and the voice
+// answers there when nobody heard it (INFRA-9984).
+//
+// The address is no proof of anything: Dispatch refuses an answer to an
+// attempt it did not make to the session that answers.
+func TestADispatchDeliveryCarriesItsAnswerAddress(t *testing.T) {
+	_, server := newFakeListener(t)
+	var got []Message
+	session := testSession(t, server, func(_ context.Context, m *Message) error { got = append(got, *m); return nil }, nil)
+	ignore := func(string) {}
+	// The ids Dispatch sends are UUIDs.
+	const messageID = "730d61a9-1b8d-401b-b6c0-9c10dc12edde"
+	const commentID = "0f5c0f0e-6c4f-4a1e-9f0f-6a0d4a2b3c4d"
+	// A direct message of a person's conversation with the voice, as
+	// Dispatch's message delivery sends it: no issue key, and the writer in
+	// the event's actor and the payload's author.
+	direct := `{"event":{"type":"message.created","issue_key":null,"actor":{"kind":"user","id":"ada@example.test"},` +
+		`"payload":{"id":"` + messageID + `","issue_key":null,"author":{"kind":"user","id":"ada@example.test"},` +
+		`"body":"Wispr, are you there?","target":"session:pi-session-1","in_reply_to":null}},` +
+		`"delivery":{"attempt":1,"mode":"steer"}}`
+	// A message on an issue, delivered a second time: its answer names the
+	// attempt it answers.
+	onIssue := `{"event":{"type":"message.created","issue_key":"INFRA-1","payload":{"id":"` + messageID + `","body":"Did the room hear this?"}},` +
+		`"delivery":{"attempt":3,"mode":"steer"}}`
+	// A comment that mentions the voice: the comment's own id and the
+	// mention that was delivered.
+	mention := `{"event":{"type":"comment.created","issue_key":"INFRA-1","payload":{"id":"` + commentID + `","body":"Wispr, hear this."}},` +
+		`"delivery":{"attempt":1,"mode":"steer","comment_id":"` + commentID + `","target":"session:pi-session-1"}}`
+	// An event the session only follows carries no delivery: nobody
+	// addressed the voice, so there is nobody to answer.
+	followed := `{"type":"comment.created","issue_key":"INFRA-1","payload":{"id":"` + commentID + `","body":"A person wrote on the issue."},"quiet":false}`
+	for seq, row := range []struct {
+		name, source, payload string
+		want                  *DispatchDelivery
+	}{
+		{"a direct message", "dispatch", direct, &DispatchDelivery{ID: messageID, Attempt: 1}},
+		{"a message on an issue, delivered again", "dispatch", onIssue, &DispatchDelivery{ID: messageID, Attempt: 3}},
+		{"a comment that mentions the session", "dispatch", mention, &DispatchDelivery{Comment: true, ID: commentID, Attempt: 1, Target: "session:pi-session-1"}},
+		{"an event the session only follows", "dispatch", followed, nil},
+		{"a delivery with no attempt", "dispatch", `{"event":{"payload":{"id":"` + messageID + `"}},"delivery":{"mode":"steer"}}`, nil},
+		{"an attempt that is not a number", "dispatch", `{"event":{"payload":{"id":"` + messageID + `"}},"delivery":{"attempt":"1"}}`, nil},
+		{"a delivery whose message has no id", "dispatch", `{"event":{"payload":{"body":"Hi"}},"delivery":{"attempt":1}}`, nil},
+		{"another source's frame", "agent", direct, nil},
+		{"a payload that is a person's plain words", "dispatch", "Wispr, this is not JSON.", nil},
+	} {
+		envelope, err := json.Marshal(map[string]any{
+			"event_id": "evt-" + row.name, "source": row.source, "payload_summary": "s", "payload": row.payload,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		session.handle(frame(strconv.Itoa(seq+1), "stream-E"), envelope, ignore)
+		if len(got) != seq+1 {
+			t.Fatalf("%s: the host was given %d messages, want %d", row.name, len(got), seq+1)
+		}
+		address := got[seq].Dispatch
+		switch {
+		case row.want == nil && address != nil:
+			t.Errorf("%s: the host was given the address %+v, want none", row.name, address)
+		case row.want != nil && (address == nil || *address != *row.want):
+			t.Errorf("%s: the host was given the address %+v, want %+v", row.name, address, row.want)
+		}
+	}
+}
+
 // TestReRegistersWithin90s (c-identity): the listener calls a session live
 // for a while after each registration and asks for one at least every 90 s;
 // the heartbeat registers again on every tick.

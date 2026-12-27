@@ -2007,6 +2007,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			red:         func() bool { return hardware.voiceRed(capture, micStatus) },
 			notify:      hub.BroadcastVoiceEvent,
 			notice:      agents.notice,
+			answer:      dispatchAnswer(issues, appLogger),
 			notices:     notices,
 			waiting:     waitingLED{hardware},
 		}); err != nil {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -278,7 +279,8 @@ type voiceDeps struct {
 	red         func() bool                 // the light reads red and audio passes the gate
 	notify      func(kind, sessionID string)
 	notice      func(context.Context, string, string, string) error
-	notices     *voice.Outbox      // sends the queued notices of the messages the room never heard
+	notices     *voice.Outbox // sends the queued notices of the messages the room never heard
+	answer      func(context.Context, *envoy.DispatchDelivery, string) error
 	waiting     voice.WaitingLight // shows that something waits for a person; nil shows nothing
 }
 
@@ -339,6 +341,7 @@ func startVoice(deps *voiceDeps) error {
 		Notify:          deps.notify,
 		Notice:          deps.notice,
 		Unheard:         deps.notices,
+		Answer:          deps.answer,
 	}))
 	log.Printf("voice: ready (wake phrases %q; voice.enabled and voice.engine are read at each wake)", deps.wakePhrases)
 	return nil
@@ -357,6 +360,32 @@ func unitDispatch(cfg *config.Config, logger *slog.Logger) *dispatch.Client {
 		return nil
 	}
 	return client
+}
+
+// dispatchAnswer answers, through records, a message that Dispatch delivered
+// to the unit. It returns only a failure that can pass (no answer from
+// Dispatch, a 5xx or 429, no open Envoy session to answer as), so that Envoy
+// delivers the message again. It logs every other one, such as the refusal
+// for a message its writer deleted, and ends the message: Dispatch would
+// refuse each redelivery too, and each would hold the Envoy session's resume
+// point back. Without a Dispatch client it logs that nobody is told.
+func dispatchAnswer(records *dispatch.Client, logger *slog.Logger) func(context.Context, *envoy.DispatchDelivery, string) error {
+	return func(ctx context.Context, to *envoy.DispatchDelivery, text string) error {
+		if records == nil {
+			logger.Warn("the unit has no Dispatch client, so nobody is told that nobody heard their Dispatch message", "id", to.ID)
+			return nil
+		}
+		err := records.Answer(ctx, to.Comment, to.ID, to.Target, to.Attempt, text)
+		if err == nil || errors.Is(err, dispatch.ErrUnreachable) || errors.Is(err, dispatch.ErrNoActor) {
+			return err
+		}
+		var refused *dispatch.Refusal
+		if errors.As(err, &refused) && (refused.Status >= http.StatusInternalServerError || refused.Status == http.StatusTooManyRequests) {
+			return err
+		}
+		logger.Warn("Dispatch did not take the voice's answer to a message nobody heard, and will not", "id", to.ID, "error", err)
+		return nil
+	}
 }
 
 type voiceFunctionOptions struct {
