@@ -68,8 +68,9 @@ func (s *SQLiteStore) OpenJoinedAgents() ([]JoinedAgent, error) {
 	return s.joinedAgents(`left_at IS NULL`)
 }
 
-// JoinedAgentsOwedAPointer are the joins, ended or not, whose last pointer
-// Envoy has not stored, oldest first.
+// JoinedAgentsOwedAPointer are the joins whose last pointer Envoy has not
+// stored, oldest first. Every one of them has ended: EndJoinedAgent is the only
+// write that owes a pointer, and it ends the join in the same statement.
 func (s *SQLiteStore) JoinedAgentsOwedAPointer() ([]JoinedAgent, error) {
 	return s.joinedAgents(`owed != 0`)
 }
