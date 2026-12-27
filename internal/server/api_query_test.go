@@ -1,6 +1,8 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -51,8 +53,7 @@ func TestEveryAPIRouteRefusesAQueryItCannotDecode(t *testing.T) {
 			if n := routes.count(pattern) - reached; n != 0 {
 				t.Errorf("%s %s%s reached %q %d times, want never", method, target, query, pattern, n)
 			}
-			// The caller is told which part of its request was refused, not
-			// that something was wrong: it reads the answer, not this suite.
+			// A caller must be able to tell what to change in its request.
 			if !strings.Contains(rec.Body.String(), "query") {
 				t.Errorf("%s %s%s answered %s, want a refusal naming the query", method, target, query, rec.Body.String())
 			}
@@ -76,7 +77,7 @@ func TestARouteOutsideTheAPIAnswersAnUndecodableQueryAsBefore(t *testing.T) {
 			outside = append(outside, pattern)
 		}
 	}
-	if len(outside) < 3 {
+	if len(outside) < 5 {
 		t.Fatalf("UNKNOWN: the server registered %d routes outside /api/, want the pages, the health checks and the two sockets: %q", len(outside), outside)
 	}
 	for _, pattern := range outside {
@@ -154,5 +155,34 @@ func TestTheAuthorizationRefusesBeforeTheQueryCheck(t *testing.T) {
 	}
 	if rec := serveRequest(h, viaServe(tailnetAddr).request(http.MethodGet, target, nil)); rec.Code != http.StatusUnauthorized {
 		t.Errorf("nobody's GET %s answered %d, want 401", target, rec.Code)
+	}
+}
+
+// TestARefusedQueryIsNoWorkTheStopWaitsFor fails if a query the check refuses
+// is served through ControlHooks.AdmitRequest, the gate the app's stop waits
+// on. A refusal is no work, and a unit that is stopping must still answer the
+// caller the 400 that says what to fix, not the 503 that says to come back.
+// The control is the same route with a query that decodes, which does reach
+// the gate and is refused 503.
+func TestARefusedQueryIsNoWorkTheStopWaitsFor(t *testing.T) {
+	admitted := 0
+	hooks := &ControlHooks{AdmitRequest: func(context.Context, func(context.Context)) error {
+		admitted++
+		return errors.New("the app is stopping")
+	}}
+	h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{}, hooks, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serve := func(target string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, target, nil))
+		return rec
+	}
+	if rec := serve("/api/sessions?date=2026-12-27"); rec.Code != http.StatusServiceUnavailable || admitted != 1 {
+		t.Fatalf("control: a query that decodes answered %d after %d admissions, want 503 after one", rec.Code, admitted)
+	}
+	if rec := serve("/api/sessions?date=%ZZ"); rec.Code != http.StatusBadRequest || admitted != 1 {
+		t.Errorf("a query the decoder refuses answered %d after %d admissions, want 400 and no further admission", rec.Code, admitted)
 	}
 }
