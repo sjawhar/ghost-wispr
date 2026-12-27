@@ -151,12 +151,30 @@ type JoinedAgents struct {
 	// range from the cursor before that pointer moved it, so the landing
 	// moves the range on first (raiseOwedLocked).
 	sending map[int64]bool
+	// leaving are the agents whose LEAVE was refused because a write of it
+	// failed, and which of their pointers wait for that LEAVE to hold (sendable).
+	// Envoy brings it again; until then the agent has asked to go all the
+	// same. It is held in memory, so a restart forgets it.
+	leaving map[string]leaveHold
 }
+
+// leaveHold is which pointers to an agent wait for its refused LEAVE to hold.
+type leaveHold int
+
+const (
+	// holdEvery: every pointer, live or last. The agent asked to go.
+	holdEvery leaveHold = iota + 1
+	// holdLast: last pointers only. A JOIN after the refusal is the agent's
+	// later word for the meeting that records, so the live pointers of that
+	// join go; it says nothing of a meeting the agent asked to leave, whose
+	// last pointer the LEAVE drops when it holds.
+	holdLast
+)
 
 // NewJoinedAgents is the roster cfg describes. It keeps a copy of cfg, so a
 // change to cfg after this call reaches no round.
 func NewJoinedAgents(cfg *JoinedAgentsConfig) *JoinedAgents {
-	roster := &JoinedAgents{cfg: *cfg, cursors: map[int64]int64{}, sending: map[int64]bool{}}
+	roster := &JoinedAgents{cfg: *cfg, cursors: map[int64]int64{}, sending: map[int64]bool{}, leaving: map[string]leaveHold{}}
 	if roster.cfg.Logf == nil {
 		roster.cfg.Logf = log.Printf
 	}
@@ -226,6 +244,11 @@ func (r *JoinedAgents) Join(ctx context.Context, agent string) error {
 	if added {
 		r.cfg.Logf("voice: %s joined the meeting %q", agent, sessionID)
 	}
+	// A JOIN is the agent's latest word for the meeting that records, so a
+	// refused LEAVE before it no longer stops that join's live pointers.
+	if _, held := r.leaving[agent]; held {
+		r.leaving[agent] = holdLast
+	}
 	return nil
 }
 
@@ -238,6 +261,7 @@ func (r *JoinedAgents) Leave(agent string) error {
 	defer r.mu.Unlock()
 	left, err := r.cfg.Store.LeaveJoinedAgent(agent, r.now())
 	if err != nil {
+		r.leaving[agent] = holdEvery
 		return fmt.Errorf("voice: record the leave of %s: %w", agent, err)
 	}
 	if left {
@@ -246,10 +270,13 @@ func (r *JoinedAgents) Leave(agent string) error {
 	// A failed drop refuses the LEAVE so Envoy brings it again: reported as
 	// delivered, it would leave the pointer owed, and the next round would
 	// send it to an agent that left. A LEAVE that comes again finds the join
-	// ended and runs the drop once more.
+	// ended and runs the drop once more. Until then the agent is leaving
+	// (leaveHold), and no round sends it the pointer.
 	if err := r.dropOwedOfLocked(agent); err != nil {
+		r.leaving[agent] = holdEvery
 		return fmt.Errorf("voice: drop the last pointer owed to %s, who left: %w", agent, err)
 	}
+	delete(r.leaving, agent)
 	return nil
 }
 
@@ -334,8 +361,9 @@ func (r *JoinedAgents) endMeeting() []work {
 // Run sends the pointers until ctx ends: a round in each interval, measured
 // from the round's own start, and at most one pointer to an agent in a
 // round. Two pointers to one agent can therefore be closer than an interval
-// by up to a round's length (INFRA-9984's plan, "Decisions that refine the
-// approved design"). An agent gets a pointer only when lines arrived, so at
+// by up to a round's length: a round's start is the clock that bounds how
+// long a line waits, so no round waits for the one before it to finish. An
+// agent gets a pointer only when lines arrived, so at
 // the 60 s default it spends at most 60 turns in an hour of talk.
 //
 // Its first round sweeps before it sends: a join whose recorder session
@@ -439,7 +467,18 @@ func (r *JoinedAgents) planRound(recording string, upTo int64) []work {
 		return nil
 	}
 	r.keepCursorsLocked(owed, open)
-	items := owedQueue(owed)
+	// A last pointer held for a refused LEAVE (leaveHold) is not planned: it
+	// waits for the LEAVE, which drops it, and planned it would take the
+	// agent's one place in each round from the live pointers of a meeting it
+	// joined after the refusal. A refusal after this plan is caught by the
+	// hold's read in sendable.
+	queue := owedQueue(owed)
+	items := queue[:0]
+	for i := range queue {
+		if _, held := r.leaving[queue[i].p.agent]; !held {
+			items = append(items, queue[i])
+		}
+	}
 	sending := map[string]bool{}
 	for i := range items {
 		sending[items[i].p.agent] = true
@@ -547,6 +586,10 @@ func (r *JoinedAgents) sendable(item *work) bool {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if hold := r.leaving[item.p.agent]; hold == holdEvery || (hold == holdLast && item.owed) {
+		r.cfg.Logf("voice: %s asked to leave and its LEAVE has not held yet, so its pointer is not sent", item.p.agent)
+		return false
+	}
 	if _, unchanged := r.rowLocked(item); !unchanged {
 		r.cfg.Logf("voice: the join of %s changed before its pointer was sent, so it is not sent", item.p.agent)
 		return false
