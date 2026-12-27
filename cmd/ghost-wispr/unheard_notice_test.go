@@ -121,18 +121,31 @@ func TestAnOldRunsCloseLeavesTheNewSessionSending(t *testing.T) {
 	lifetime.whenClosed(func(uint64) {
 		if closes.Add(1) == 1 {
 			close(holding)
-			<-release
+			// The test's end releases a close it never got to release, so
+			// a failure ends the test instead of hanging it.
+			select {
+			case <-release:
+			case <-t.Context().Done():
+			}
 		}
 	})
 	lifetime.followEnabled(true)
 	waitUntil(t, "the first run open", func() bool { return len(opened) == 1 })
 	off := make(chan struct{})
 	go func() { lifetime.followEnabled(false); close(off) }()
-	<-holding
+	select {
+	case <-holding:
+	case <-time.After(testWait):
+		t.Fatal("the turn-off ran no close hook for the first run")
+	}
 	lifetime.followEnabled(true)
 	waitUntil(t, "the second run open", func() bool { return len(opened) == 2 })
 	close(release)
-	<-off
+	select {
+	case <-off:
+	case <-time.After(testWait):
+		t.Fatal("the turn-off did not return once its close hook was released")
+	}
 	if lifetime.current() == nil {
 		t.Fatal("control: the second run's session is not open")
 	}

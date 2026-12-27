@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -150,6 +151,101 @@ func TestAMessageQueuedDuringARoundGoesWithThatRound(t *testing.T) {
 	if queue.left() != 0 {
 		t.Fatalf("the queue holds %d, want nothing owed", queue.left())
 	}
+}
+
+// TestAMessageQueuedAgainStartsItsTryingAfresh fails if the outbox remembers
+// the first attempt of a message it no longer owes, and a retention rule by
+// time spent trying then retires the same key, queued again, at once. A
+// message leaves the queue in two ways: the outbox retires it, or the
+// queue's owner removes it, as a user of a shared outbox may (the roster's
+// last pointers ride on it too).
+func TestAMessageQueuedAgainStartsItsTryingAfresh(t *testing.T) {
+	runParallel(t)
+	for name, retiredByOutbox := range map[string]bool{"retired by the outbox": true, "removed by the queue's owner": false} {
+		t.Run(name, func(t *testing.T) {
+			queue := oneMessage()
+			clock := fakeclock.New(t, loopBase)
+			var tried []time.Duration
+			outbox := NewOutbox(OutboxConfig{Queue: queue, Clock: clock, Logf: t.Logf,
+				Send: func(context.Context, string, string, string, string) error {
+					return errors.New("the listener did not answer")
+				},
+				Keep: func(_ *QueuedMessage, attempt SendAttempt) bool {
+					tried = append(tried, attempt.Trying)
+					return !retiredByOutbox
+				}})
+			outbox.EnvoyOpened(context.Background(), 1)
+			if len(tried) != 1 || tried[0] != 0 {
+				t.Fatalf("control: the first round tried %v, want one attempt at no time spent", tried)
+			}
+			if !retiredByOutbox {
+				// The owner removes the row the outbox still owes, then a
+				// round reads the queue without it.
+				if err := queue.ForgetMessage("key-1"); err != nil {
+					t.Fatal(err)
+				}
+				outbox.Send(context.Background())
+			}
+			if queue.left() != 0 {
+				t.Fatalf("control: the queue still holds %d, want the message gone", queue.left())
+			}
+			// Three days on, the same key is queued again.
+			clock.Advance(3 * 24 * time.Hour)
+			queue.mu.Lock()
+			queue.rows = append(queue.rows, QueuedMessage{Key: "key-1", Target: "agent-1", InReplyTo: "evt-1", Text: "Nobody heard it."})
+			queue.mu.Unlock()
+			outbox.Send(context.Background())
+			if len(tried) != 2 || tried[1] != 0 {
+				t.Fatalf("the round after it was queued again tried %v, want its own attempt at no time spent", tried)
+			}
+		})
+	}
+}
+
+// TestAReopenedSessionTriesOnItsOwnSchedule fails if a message is tried
+// twice, or earlier than the new run's own schedule, after the Envoy session
+// closed and opened again, or if anything is sent or read once the unit has
+// stopped. A retry the closed run armed must not fire into the run that
+// follows it.
+func TestAReopenedSessionTriesOnItsOwnSchedule(t *testing.T) {
+	runParallel(t)
+	queue := &countingMessages{heldMessages: *oneMessage()}
+	clock := fakeclock.New(t, loopBase)
+	var tries []time.Duration
+	outbox := NewOutbox(OutboxConfig{Queue: queue, Clock: clock, Retry: 5 * time.Minute, Logf: t.Logf,
+		Send: func(context.Context, string, string, string, string) error {
+			tries = append(tries, clock.Now().Sub(loopBase))
+			return errors.New("the listener did not answer")
+		}})
+	outbox.EnvoyOpened(context.Background(), 1)
+	// The voice is turned off a minute later and on again at once: the first
+	// run's retry, due at five minutes, belongs to a session that is gone.
+	clock.Advance(time.Minute)
+	outbox.EnvoyClosed(1)
+	outbox.EnvoyOpened(context.Background(), 2)
+	clock.Advance(6 * time.Minute)
+	want := []time.Duration{0, time.Minute, 6 * time.Minute}
+	if !slices.Equal(tries, want) {
+		t.Fatalf("the unit tried at %v, want %v: once at each open and once on the new run's retry", tries, want)
+	}
+	// The unit stops: nothing is sent, and the queue is not read again.
+	outbox.EnvoyClosed(2)
+	reads, sends := queue.reads, len(tries)
+	clock.Advance(10 * 5 * time.Minute)
+	if queue.reads != reads || len(tries) != sends {
+		t.Fatalf("after the stop the unit read the queue %d more times and sent %d more, want none", queue.reads-reads, len(tries)-sends)
+	}
+}
+
+// countingMessages is a queue that counts its reads.
+type countingMessages struct {
+	heldMessages
+	reads int
+}
+
+func (q *countingMessages) PendingMessages() ([]QueuedMessage, error) {
+	q.reads++
+	return q.heldMessages.PendingMessages()
 }
 
 // TestASenderPanicKeepsItsMessageAndTheRound fails if a sender that panics
