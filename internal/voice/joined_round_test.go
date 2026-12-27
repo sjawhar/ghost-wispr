@@ -355,6 +355,176 @@ func TestALeaveWhoseDropFailsIsRefusedSoEnvoyBringsItAgain(t *testing.T) {
 	}
 }
 
+// failingLeaveStep is the store with one of the three calls a LEAVE makes
+// failing once, as a busy database does.
+type failingLeaveStep struct {
+	JoinedStore
+	call string
+}
+
+func (s *failingLeaveStep) failOnce(call string) bool {
+	if s.call != call {
+		return false
+	}
+	s.call = ""
+	return true
+}
+
+func (s *failingLeaveStep) LeaveJoinedAgent(agent string, at time.Time) (bool, error) {
+	if s.failOnce("leave") {
+		return false, errors.New("the leave could not be recorded")
+	}
+	return s.JoinedStore.LeaveJoinedAgent(agent, at)
+}
+
+func (s *failingLeaveStep) JoinedAgentsOwedAPointer() ([]storage.JoinedAgent, error) {
+	if s.failOnce("read") {
+		return nil, errors.New("the owed pointers could not be read")
+	}
+	return s.JoinedStore.JoinedAgentsOwedAPointer()
+}
+
+func (s *failingLeaveStep) ForgetOwedPointer(id int64) error {
+	if s.failOnce("forget") {
+		return errors.New("the owed pointer could not be forgotten")
+	}
+	return s.JoinedStore.ForgetOwedPointer(id)
+}
+
+// TestNoPointerReachesAnAgentWhoseLeaveWasRefused fails if a round that runs
+// between a refused LEAVE and the time Envoy brings it again sends the agent
+// a pointer. The unit refuses a LEAVE when a write of it fails, so that Envoy
+// brings it again; the agent has asked to go all the same, and an agent that
+// left gets no pointer (R5), live or last. Whichever of the LEAVE's three
+// store calls fails, the agent hears nothing, while the agent beside it that
+// did not leave still gets its pointer.
+func TestNoPointerReachesAnAgentWhoseLeaveWasRefused(t *testing.T) {
+	runParallel(t)
+	for _, tc := range []struct {
+		name, call string
+		ended      bool
+	}{
+		{"the leave's write, while the meeting records", "leave", false},
+		{"the drop's read, after the meeting ended", "read", true},
+		{"the drop's write, after the meeting ended", "forget", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := newJoinRig(t, "")
+			rig.record("sess-1")
+			rig.join("agent-1")
+			rig.join("agent-2")
+			rig.say("sess-1", "the bridge holds")
+			if tc.ended {
+				rig.envoy.fails(errEnvoyDown)
+				rig.end("sess-1")
+				rig.envoy.fails(nil)
+			}
+
+			rig.roster.cfg.Store = &failingLeaveStep{JoinedStore: rig.rounds, call: tc.call}
+			if err := rig.roster.Leave("agent-1"); err == nil {
+				t.Fatalf("a LEAVE whose %s call failed was taken as delivered", tc.call)
+			}
+			rig.roster.cfg.Store = rig.rounds
+
+			// A round before Envoy brings the LEAVE again.
+			rig.clock.Advance(time.Minute)
+			if !tc.ended {
+				rig.say("sess-1", "the hinge is cut")
+			}
+			rig.round()
+			if stored := rig.envoy.to("agent-1"); len(stored) != 0 {
+				t.Errorf("agent-1 asked to leave and got %d pointers before its refused LEAVE came again, want none:\n%s", len(stored), pointersOf(stored))
+			}
+			if stored := rig.envoy.to("agent-2"); len(stored) == 0 {
+				t.Error("agent-2, which never left, got no pointer: the round stopped every agent, not the one that asked to go")
+			}
+
+			// Envoy brings it again, and it holds.
+			before := len(rig.envoy.to("agent-1"))
+			rig.leave("agent-1")
+			rig.clock.Advance(time.Minute)
+			if !tc.ended {
+				rig.say("sess-1", "the gate swings")
+			}
+			rig.round()
+			if stored := rig.envoy.to("agent-1")[before:]; len(stored) != 0 {
+				t.Errorf("agent-1 got %d pointers after its LEAVE came again, want none:\n%s", len(stored), pointersOf(stored))
+			}
+			if owed, err := rig.store.JoinedAgentsOwedAPointer(); err != nil {
+				t.Fatal(err)
+			} else {
+				for _, a := range owed {
+					if a.Agent == "agent-1" {
+						t.Errorf("the roster still owes agent-1 %+v after its LEAVE came again", a.Owed)
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestAJoinAfterARefusedLeaveHoldsOnlyTheLastPointerItLeft fails if a JOIN
+// that comes between a refused LEAVE and the time Envoy brings it again either
+// lets the last pointer of the meeting the agent asked to leave go to it, or
+// keeps from it the live pointers of the join it asked for. The JOIN is the
+// agent's later word for the meeting that records; it says nothing of the
+// meeting it left, whose last pointer waits for the LEAVE to hold.
+func TestAJoinAfterARefusedLeaveHoldsOnlyTheLastPointerItLeft(t *testing.T) {
+	runParallel(t)
+	t.Run("the last pointer of the meeting it left stays held", func(t *testing.T) {
+		rig := newJoinRig(t, "")
+		rig.record("sess-1")
+		rig.join("agent-1")
+		rig.say("sess-1", "the bridge holds")
+		rig.envoy.fails(errEnvoyDown)
+		rig.end("sess-1")
+		rig.envoy.fails(nil)
+		rig.roster.cfg.Store = &failingLeaveStep{JoinedStore: rig.rounds, call: "forget"}
+		if err := rig.roster.Leave("agent-1"); err == nil {
+			t.Fatal("a LEAVE whose drop failed was taken as delivered")
+		}
+		rig.roster.cfg.Store = rig.rounds
+
+		rig.clock.Advance(time.Second)
+		rig.record("sess-2")
+		rig.join("agent-1")
+		rig.say("sess-2", "the hinge is cut")
+		rig.clock.Advance(time.Minute)
+		rig.round()
+		var live int
+		for _, p := range rig.envoy.to("agent-1") {
+			switch {
+			case p.field("session") == "sess-1":
+				t.Errorf("agent-1 asked to leave sess-1 and, joined again to sess-2, got its pointer:\n%s", p.text)
+			case p.field("ended") == "false":
+				live++
+			}
+		}
+		if live != 1 {
+			t.Errorf("agent-1 got %d live pointers of sess-2, the meeting it joined after the refused LEAVE, want 1:\n%s", live, pointersOf(rig.envoy.to("agent-1")))
+		}
+	})
+	t.Run("the live pointers of the meeting it joined again go", func(t *testing.T) {
+		rig := newJoinRig(t, "")
+		rig.record("sess-1")
+		rig.join("agent-1")
+		rig.say("sess-1", "the bridge holds")
+		rig.roster.cfg.Store = &failingLeaveStep{JoinedStore: rig.rounds, call: "leave"}
+		if err := rig.roster.Leave("agent-1"); err == nil {
+			t.Fatal("a LEAVE whose write failed was taken as delivered")
+		}
+		rig.roster.cfg.Store = rig.rounds
+
+		rig.join("agent-1")
+		rig.clock.Advance(time.Minute)
+		rig.say("sess-1", "the hinge is cut")
+		rig.round()
+		if stored := rig.envoy.to("agent-1"); len(stored) != 1 || stored[0].field("session") != "sess-1" {
+			t.Errorf("agent-1 joined sess-1 again after its refused LEAVE and got %d pointers, want 1 of sess-1:\n%s", len(stored), pointersOf(stored))
+		}
+	})
+}
+
 // TestARejoinAfterALeaveGetsItsOwnPointerKey fails if the pointer of a join
 // made after a leave carries the key of the join before it. Envoy stores one
 // message for each idempotency key, so the agent's first pointer of the new
@@ -528,6 +698,50 @@ func TestALeaveBeforeTheSendStopsThePointer(t *testing.T) {
 			}
 			if stored := rig.envoy.to("agent-1"); len(stored) != 1 {
 				t.Errorf("agent-1 got %d pointers, want the one on its way when agent-2 left:\n%s", len(stored), pointersOf(stored))
+			}
+		})
+	}
+}
+
+// TestARefusedLeaveBeforeTheSendStopsThePointer fails if an agent whose LEAVE
+// was refused after a round planned its pointer still gets it. The refusal
+// leaves the row as the round read it, so the pre-send read of the row lets
+// the pointer through; the agent has asked to go all the same, and the hold
+// the refusal sets is read again before each send.
+func TestARefusedLeaveBeforeTheSendStopsThePointer(t *testing.T) {
+	runParallel(t)
+	for name, last := range map[string]bool{"a live pointer": false, "a last pointer": true} {
+		t.Run(name, func(t *testing.T) {
+			rig := newJoinRig(t, "")
+			rig.record("sess-1")
+			rig.join("agent-1")
+			rig.join("agent-2")
+			rig.say("sess-1", "the bridge holds")
+			call := "leave"
+			if last {
+				rig.envoy.fails(errEnvoyDown)
+				rig.end("sess-1")
+				rig.envoy.fails(nil)
+				call = "forget"
+			}
+			started, release := rig.envoy.holdNextSend()
+			round := make(chan struct{})
+			go func() { defer close(round); rig.round() }()
+
+			rig.awaitSend(started, "the round's first pointer, to agent-1")
+			rig.roster.cfg.Store = &failingLeaveStep{JoinedStore: rig.rounds, call: call}
+			if err := rig.roster.Leave("agent-2"); err == nil {
+				t.Errorf("a LEAVE whose %s call failed was taken as delivered", call)
+			}
+			rig.roster.cfg.Store = rig.rounds
+			close(release)
+			<-round
+
+			if stored := rig.envoy.to("agent-2"); len(stored) != 0 {
+				t.Errorf("agent-2's LEAVE was refused before its pointer was sent, and it got %d:\n%s", len(stored), pointersOf(stored))
+			}
+			if stored := rig.envoy.to("agent-1"); len(stored) != 1 {
+				t.Errorf("agent-1 got %d pointers, want the one on its way when agent-2's LEAVE was refused:\n%s", len(stored), pointersOf(stored))
 			}
 		})
 	}

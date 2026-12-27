@@ -321,9 +321,8 @@ func TestAPointerNamesTheRangeInTheAddress(t *testing.T) {
 // interval from a round's END: a round that takes half an interval would
 // then put the next one half an interval late, and a line stored during
 // that round would wait longer than R3's window on a unit whose rounds are
-// slow. The rule the plan sets is a round in each interval, measured from
-// the round's own start (INFRA-9984's plan, "Decisions that refine the
-// approved design").
+// slow. The rule is a round in each interval, measured from the round's own
+// start.
 func TestARoundsIntervalRunsFromItsStart(t *testing.T) {
 	runParallel(t)
 	rig := newJoinRig(t, "")
