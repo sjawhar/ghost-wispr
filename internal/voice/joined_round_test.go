@@ -305,6 +305,56 @@ func TestALeaveDropsTheLastPointerItIsOwed(t *testing.T) {
 	}
 }
 
+// failingForget is the store with one write that forgets an owed last
+// pointer failing, as a busy database does.
+type failingForget struct {
+	JoinedStore
+	fail bool
+}
+
+func (s *failingForget) ForgetOwedPointer(id int64) error {
+	if s.fail {
+		s.fail = false
+		return errors.New("the owed pointer could not be forgotten")
+	}
+	return s.JoinedStore.ForgetOwedPointer(id)
+}
+
+// TestALeaveWhoseDropFailsIsRefusedSoEnvoyBringsItAgain fails if a LEAVE
+// whose drop of the owed last pointer fails is reported as delivered. Envoy
+// then never brings it again, the pointer stays owed, and the next round
+// sends it to an agent that left (R5). Refused, the LEAVE comes again, and a
+// LEAVE that comes again is safe: the join is already ended, and the drop
+// runs once more.
+func TestALeaveWhoseDropFailsIsRefusedSoEnvoyBringsItAgain(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	rig.record("sess-1")
+	rig.join("agent-1")
+	rig.say("sess-1", "the bridge holds")
+	rig.envoy.fails(errEnvoyDown)
+	rig.end("sess-1")
+	rig.envoy.fails(nil)
+
+	rig.roster.cfg.Store = &failingForget{JoinedStore: rig.rounds, fail: true}
+	if err := rig.roster.Leave("agent-1"); err == nil {
+		t.Fatal("a LEAVE whose owed pointer could not be forgotten was taken as delivered, so Envoy would never bring it again and the agent would get that pointer")
+	}
+	rig.roster.cfg.Store = rig.rounds
+
+	// Envoy brings the refused LEAVE again.
+	rig.leave("agent-1")
+	rig.clock.Advance(time.Minute)
+	rig.round()
+
+	if stored := rig.envoy.to("agent-1"); len(stored) != 0 {
+		t.Errorf("an agent whose LEAVE came again got %d pointers, want none:\n%s", len(stored), pointersOf(stored))
+	}
+	if owed, err := rig.store.JoinedAgentsOwedAPointer(); err != nil || len(owed) != 0 {
+		t.Errorf("the roster still owes %+v (%v) after the LEAVE came again", owed, err)
+	}
+}
+
 // TestARejoinAfterALeaveGetsItsOwnPointerKey fails if the pointer of a join
 // made after a leave carries the key of the join before it. Envoy stores one
 // message for each idempotency key, so the agent's first pointer of the new
