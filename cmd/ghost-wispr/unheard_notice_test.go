@@ -159,8 +159,10 @@ func TestAnOldRunsCloseLeavesTheNewSessionSending(t *testing.T) {
 // TestTheUnitsNoticesFollowItsEnvoySession fails if the wiring the unit
 // itself uses — the outbox over the store and the agent sender, bound to the
 // Envoy session's runs — does not send a queued notice when that session
-// opens, or keeps sending once it closes. It drives `startUnheardNotices`,
-// the one call `main` makes.
+// opens. It drives `startUnheardNotices`, the one call `main` makes. That
+// the closed session holds later notices is pinned by
+// TestAClosedEnvoySessionHoldsTheNotices, which counts the queue's reads: a
+// send here would fail on the missing session either way.
 func TestTheUnitsNoticesFollowItsEnvoySession(t *testing.T) {
 	runParallel(t)
 	store := voiceStore(t)

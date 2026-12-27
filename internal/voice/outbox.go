@@ -65,6 +65,8 @@ type OutboxConfig struct {
 	// at the next open or the next round its caller asks for.
 	Retry time.Duration
 	// Clock supplies the time and the retry timer; nil uses the wall clock.
+	// A rule that compares a message's QueuedAt, which a store writes on the
+	// wall clock, with SendAttempt.At assumes this clock reads the same.
 	Clock LoopTime
 	// Logf is where the outbox logs; nil logs through the log package.
 	Logf func(format string, args ...any)
@@ -94,6 +96,10 @@ type Outbox struct {
 	// the queue once more before it ends.
 	sending atomic.Bool
 	asked   atomic.Bool
+	// lostRace, when set, runs in a caller that lost to a round in flight,
+	// after it asked and before it returns; only a test sets it, to hold
+	// that caller there while the round ends.
+	lostRace func()
 
 	// mu guards what follows, and is never held across a send.
 	mu sync.Mutex
@@ -174,8 +180,16 @@ func (o *Outbox) Send(ctx context.Context) {
 	if o == nil || o.queue == nil || o.send == nil {
 		return
 	}
+	// Every caller asks before it competes: a caller that loses to a round
+	// in flight has then asked before that round's last read of asked,
+	// which comes after it gives the round up (sending.Store(false)), since
+	// atomic operations happen in one order and the loss saw the round
+	// still holding it.
+	o.asked.Store(true)
 	if !o.sending.CompareAndSwap(false, true) {
-		o.asked.Store(true)
+		if o.lostRace != nil {
+			o.lostRace()
+		}
 		return
 	}
 	for {

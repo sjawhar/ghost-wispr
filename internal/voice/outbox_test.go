@@ -153,6 +153,77 @@ func TestAMessageQueuedDuringARoundGoesWithThatRound(t *testing.T) {
 	}
 }
 
+// TestALateCallerIsHeardWhenTheRoundEndsBesideIt fails if a caller that
+// loses to a round in flight can go unheard: the round ends, gives up its
+// turn and finds nobody asked, in the instant before the loser says it
+// asked. The loser is held there until the round has ended, so the instant
+// is the whole test; its message must still go with that round.
+func TestALateCallerIsHeardWhenTheRoundEndsBesideIt(t *testing.T) {
+	runParallel(t)
+	queue := oneMessage()
+	var mu sync.Mutex
+	var sent []string
+	lost, release, loserDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	outbox := NewOutbox(OutboxConfig{Queue: queue, Logf: t.Logf})
+	outbox.lostRace = func() {
+		close(lost)
+		<-release
+	}
+	outbox.send = func(_ context.Context, to, _, _, _ string) error {
+		mu.Lock()
+		sent = append(sent, to)
+		mu.Unlock()
+		if to == "agent-1" {
+			queue.mu.Lock()
+			queue.rows = append(queue.rows, QueuedMessage{Key: "key-2", Target: "agent-2", InReplyTo: "evt-2", Text: "Nobody heard it."})
+			queue.mu.Unlock()
+			go func() { outbox.Send(context.Background()); close(loserDone) }()
+			select {
+			case <-lost:
+			case <-time.After(testWait):
+				t.Error("the late caller did not lose to the round in flight")
+			}
+		}
+		return nil
+	}
+	outbox.EnvoyOpened(context.Background(), 1)
+	close(release)
+	select {
+	case <-loserDone:
+	case <-time.After(testWait):
+		t.Fatal("the late caller did not return")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(sent) != 2 || sent[1] != "agent-2" {
+		t.Fatalf("the unit sent %v, want the late caller's message to follow in the same round", sent)
+	}
+}
+
+// TestARoundTheStopCutOffArmsNoRetry fails if a round whose context the
+// stop has cancelled arms a retry: under that context every later round
+// breaks before it sends and arms another, so the timer would read the
+// queue every retry period until the process exits.
+func TestARoundTheStopCutOffArmsNoRetry(t *testing.T) {
+	runParallel(t)
+	queue := &countingMessages{heldMessages: *oneMessage()}
+	clock := fakeclock.New(t, loopBase)
+	var sends int
+	outbox := NewOutbox(OutboxConfig{Queue: queue, Clock: clock, Retry: 5 * time.Minute, Logf: t.Logf,
+		Send: func(context.Context, string, string, string, string) error { sends++; return nil }})
+	t.Cleanup(func() { outbox.EnvoyClosed(^uint64(0)) })
+	stopping, stop := context.WithCancel(context.Background())
+	stop()
+	outbox.EnvoyOpened(stopping, 1)
+	if queue.reads != 1 || sends != 0 || queue.left() != 1 {
+		t.Fatalf("control: the cut-off round read %d times, sent %d and left %d, want one read, no send and the message kept", queue.reads, sends, queue.left())
+	}
+	clock.Advance(10 * 5 * time.Minute)
+	if queue.reads != 1 {
+		t.Fatalf("after the stop the unit read the queue %d more times, want none", queue.reads-1)
+	}
+}
+
 // TestAMessageQueuedAgainStartsItsTryingAfresh fails if the outbox remembers
 // the first attempt of a message it no longer owes, and a retention rule by
 // time spent trying then retires the same key, queued again, at once. A
