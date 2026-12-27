@@ -558,12 +558,10 @@ func TestADispatchFrameIsDeliveredAsThePersonsWords(t *testing.T) {
 // TestADispatchDeliveryCarriesItsAnswerAddress fails if a message Dispatch
 // delivered to this session reaches the host without the address an answer
 // to it goes to, or if a payload that carries no delivery of Dispatch's
-// names one. Dispatch sets no sender session on what it delivers, so this
-// address is the only way back to whoever wrote the message, and the voice
-// answers there when nobody heard it (INFRA-9984).
-//
-// The address is no proof of anything: Dispatch refuses an answer to an
-// attempt it did not make to the session that answers.
+// names one. A delivery names no sender session, so this address is the only
+// way back to whoever wrote the message (INFRA-9984). It fails too if an
+// event the session only follows, which has no delivery, is not marked as
+// one, or if anything else is: the voice tells nobody about such an event.
 func TestADispatchDeliveryCarriesItsAnswerAddress(t *testing.T) {
 	_, server := newFakeListener(t)
 	var got []Message
@@ -589,20 +587,22 @@ func TestADispatchDeliveryCarriesItsAnswerAddress(t *testing.T) {
 		`"delivery":{"attempt":1,"mode":"steer","comment_id":"` + commentID + `","target":"session:pi-session-1"}}`
 	// An event the session only follows carries no delivery: nobody
 	// addressed the voice, so there is nobody to answer.
-	followed := `{"type":"comment.created","issue_key":"INFRA-1","payload":{"id":"` + commentID + `","body":"A person wrote on the issue."},"quiet":false}`
+	followed := `{"type":"comment.created","issue_key":"INFRA-1","payload":{"id":"` + commentID + `","body":"An agent wrote on the issue."},"quiet":false}`
 	for seq, row := range []struct {
 		name, source, payload string
 		want                  *DispatchDelivery
+		followed              bool
 	}{
-		{"a direct message", "dispatch", direct, &DispatchDelivery{ID: messageID, Attempt: 1}},
-		{"a message on an issue, delivered again", "dispatch", onIssue, &DispatchDelivery{ID: messageID, Attempt: 3}},
-		{"a comment that mentions the session", "dispatch", mention, &DispatchDelivery{Comment: true, ID: commentID, Attempt: 1, Target: "session:pi-session-1"}},
-		{"an event the session only follows", "dispatch", followed, nil},
-		{"a delivery with no attempt", "dispatch", `{"event":{"payload":{"id":"` + messageID + `"}},"delivery":{"mode":"steer"}}`, nil},
-		{"an attempt that is not a number", "dispatch", `{"event":{"payload":{"id":"` + messageID + `"}},"delivery":{"attempt":"1"}}`, nil},
-		{"a delivery whose message has no id", "dispatch", `{"event":{"payload":{"body":"Hi"}},"delivery":{"attempt":1}}`, nil},
-		{"another source's frame", "agent", direct, nil},
-		{"a payload that is a person's plain words", "dispatch", "Wispr, this is not JSON.", nil},
+		{"a direct message", "dispatch", direct, &DispatchDelivery{ID: messageID, Attempt: 1}, false},
+		{"a message on an issue, delivered again", "dispatch", onIssue, &DispatchDelivery{ID: messageID, Attempt: 3}, false},
+		{"a comment that mentions the session", "dispatch", mention, &DispatchDelivery{Comment: true, ID: commentID, Attempt: 1, Target: "session:pi-session-1"}, false},
+		{"an event the session only follows", "dispatch", followed, nil, true},
+		{"a delivery with no attempt", "dispatch", `{"event":{"payload":{"id":"` + messageID + `"}},"delivery":{"mode":"steer"}}`, nil, false},
+		{"an attempt that is not a number", "dispatch", `{"event":{"payload":{"id":"` + messageID + `"}},"delivery":{"attempt":"1"}}`, nil, false},
+		{"a delivery whose message has no id", "dispatch", `{"event":{"payload":{"body":"Hi"}},"delivery":{"attempt":1}}`, nil, false},
+		{"another source's frame", "agent", direct, nil, false},
+		{"another source's payload in the shape of a followed event", "agent", followed, nil, false},
+		{"a payload that is a person's plain words", "dispatch", "Wispr, this is not JSON.", nil, false},
 	} {
 		envelope, err := json.Marshal(map[string]any{
 			"event_id": "evt-" + row.name, "source": row.source, "payload_summary": "s", "payload": row.payload,
@@ -620,6 +620,9 @@ func TestADispatchDeliveryCarriesItsAnswerAddress(t *testing.T) {
 			t.Errorf("%s: the host was given the address %+v, want none", row.name, address)
 		case row.want != nil && (address == nil || *address != *row.want):
 			t.Errorf("%s: the host was given the address %+v, want %+v", row.name, address, row.want)
+		}
+		if got[seq].Followed != row.followed {
+			t.Errorf("%s: marked as an event the session only follows %v, want %v", row.name, got[seq].Followed, row.followed)
 		}
 	}
 }

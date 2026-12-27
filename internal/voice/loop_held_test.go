@@ -1111,6 +1111,54 @@ func TestAnAnswerDispatchDidNotTakeIsNotAcked(t *testing.T) {
 	}
 }
 
+// TestAnEventTheUnitOnlyFollowsTellsNobody fails if the voice tells anyone
+// that nobody heard an event of Dispatch's it only follows, or holds it for a
+// meeting as a message from someone. Dispatch names the agent that caused such
+// an event as its source session, but that agent sent the voice no message:
+// a held row that names a sender is owed a notice when its meeting ends.
+func TestAnEventTheUnitOnlyFollowsTellsNobody(t *testing.T) {
+	runParallel(t)
+	for _, tc := range []struct {
+		name, replyTo string
+		records       bool
+		held          int
+	}{
+		{"nothing records", "", false, 0},
+		{"a reply whose message the unit does not know", "a message the unit does not know", true, 0},
+		{"a meeting records, which holds it from nobody", "", true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, rec, _ := heldRig(t)
+			told := 0
+			r.l.cfg.Answer = func(context.Context, *envoy.DispatchDelivery, string) error { told++; return nil }
+			r.l.cfg.Notice = func(context.Context, string, string, string) error { told++; return nil }
+			if !tc.records {
+				r.endSession()
+			}
+			m := message()
+			m.Followed, m.InReplyTo = true, tc.replyTo
+			if err := r.l.Deliver(context.Background(), m); err != nil {
+				t.Fatal(err)
+			}
+			if told != 0 {
+				t.Errorf("the voice told somebody %d times, want never", told)
+			}
+			rows := heldRows(rec)
+			if len(rows) != tc.held {
+				t.Fatalf("held rows %+v, want %d", rows, tc.held)
+			}
+			for i := range rows {
+				if rows[i].Target != "" {
+					t.Errorf("the held row names %q as its sender, want nobody", rows[i].Target)
+				}
+			}
+			if logs := strings.Join(r.logsNow(), "\n"); tc.held == 0 && !strings.Contains(logs, "message "+m.EventID+" is a Dispatch event") {
+				t.Errorf("log %q does not say why nobody is told", logs)
+			}
+		})
+	}
+}
+
 // TestAVoiceWiredWithNoDispatchAnswerTakesNoDispatchMessage fails if a loop
 // built without LoopConfig.Answer acknowledges a message Dispatch delivered:
 // a unit whose wiring lost it would tell nobody, and nothing would show it.
