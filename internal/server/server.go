@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"path"
 	"slices"
 	"strings"
@@ -340,8 +341,10 @@ func HandlerWithLogger(staticFS fs.FS, hub *Hub, store SessionStore, controls *C
 
 	// The authorization sits inside the origin check and Basic auth, and
 	// outside the stop's wait, so a refused request is never work the stop
-	// waits for. It wraps the whole mux, so no route is outside it.
-	withAuth := BasicAuthMiddleware(authToken)(authz.Wrap(mux, admitRequests(controls, mux)))
+	// waits for. It wraps the whole mux, so no route is outside it. The query
+	// check sits between the two: a caller the table refuses still gets its
+	// 401 or 403, and a refused query is no work the stop waits for either.
+	withAuth := BasicAuthMiddleware(authToken)(authz.Wrap(mux, refuseUndecodableQuery(admitRequests(controls, mux))))
 	withRequestID := logging.RequestIDMiddleware(moduleLogger, nil)(noStoreAPI(origins.guard(withAuth)))
 	return withRequestID, nil
 }
@@ -423,6 +426,26 @@ func noStoreAPI(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			w.Header().Set("Cache-Control", "no-store")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// refuseUndecodableQuery answers 400 to an API request whose query string the
+// URL decoder refuses, before any route runs. r.URL.Query() answers the pairs
+// it could read and drops the rest without a word, so a filter the decoder
+// refuses leaves the route reading with no filter at all: ?since=%ZZ on a
+// transcript read used to give the whole session instead of the range the
+// caller asked for. One check here, rather than one in each route, is what a
+// route added later cannot forget; past it, every handler's r.URL.Query()
+// holds every pair its caller sent.
+func refuseUndecodableQuery(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			if _, err := url.ParseQuery(r.URL.RawQuery); err != nil {
+				writeJSONError(w, http.StatusBadRequest, "the query could not be read: percent-escape each value, and separate parameters with &")
+				return
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
