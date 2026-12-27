@@ -438,10 +438,11 @@ func TestAFailedCursorWriteNamesNoLineTwice(t *testing.T) {
 // TestNoLivePointerGoesOutAfterTheMeetingEnded fails if a round that began
 // while a meeting recorded starts a live pointer of it after a pause or an
 // end has stopped it, or if the end's last pointer to an agent whose live
-// pointer was on its way names the lines that live pointer named. The send
-// already under way when the end came cannot be called back; the one after
-// it must not start, and the last pointer must begin where the live one
-// ended, as every last pointer begins at the to_ms of the pointer before it.
+// pointer was on its way names the lines that live pointer named, in its
+// range or in its count. The send already under way when the end came cannot
+// be called back; the one after it must not start, and the last pointer must
+// begin where the live one ended, as every last pointer begins at the to_ms
+// of the pointer before it, and count only the lines after it.
 func TestNoLivePointerGoesOutAfterTheMeetingEnded(t *testing.T) {
 	runParallel(t)
 	rig := newJoinRig(t, "")
@@ -482,6 +483,13 @@ func TestNoLivePointerGoesOutAfterTheMeetingEnded(t *testing.T) {
 		}
 		if since := stored[len(stored)-1].number(t, "since"); since != before {
 			t.Errorf("%s's last pointer begins at %d, want %d, the to_ms of the pointer before it: it names lines already named:\n%s", agent, since, before, pointersOf(stored))
+		}
+		var counted int64
+		for _, p := range stored {
+			counted += p.number(t, "lines")
+		}
+		if counted != 2 {
+			t.Errorf("%s's pointers count %d lines between them, want 2, the lines the meeting stored: a count names a line twice or misses one:\n%s", agent, counted, pointersOf(stored))
 		}
 	}
 }
