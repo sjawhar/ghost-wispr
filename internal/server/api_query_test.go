@@ -13,10 +13,12 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
-// undecodableQueries are the two shapes Go's URL decoder refuses: a percent
-// escape that is no byte, and the semicolon separator it dropped support for.
-// r.URL.Query() answers the pairs it could read and says nothing about the
-// rest, so each of these takes a filter out of a request without refusing it.
+// undecodableQueries are two of the shapes Go's URL decoder refuses: a
+// percent escape that is no byte, and the semicolon it dropped as a
+// separator, which it now refuses anywhere in a query. It refuses more than
+// 10,000 parameters as well, which no test here sends. r.URL.Query() answers
+// the pairs it could read and says nothing about the rest, so each of these
+// takes a filter out of a request without refusing it.
 var undecodableQueries = []string{"?x=%ZZ", "?a=1;b=2"}
 
 // TestEveryAPIRouteRefusesAQueryItCannotDecode fails if any /api/ route is
