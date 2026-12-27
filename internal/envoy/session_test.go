@@ -386,14 +386,21 @@ func TestFramesAnswered(t *testing.T) {
 	}
 }
 
-// TestADispatchFrameIsDeliveredAsThePersonsWords fails if a person's Dispatch
-// message reaches the host as the JSON frame Dispatch sends. Dispatch carries
-// the words inside an event frame, {"event":{"payload":{"body":...}},
-// "delivery":{...}}, which the listener's own client reads the same way
-// (@sjawhar/pi-envoy, readDispatchPayload). A host that says its messages out
-// loud, as Ghost Wispr's voice does, would otherwise say the JSON in the room.
-// A frame with no body, a payload that is no frame, and a message from any
-// other source are all left as they came.
+// TestADispatchFrameIsDeliveredAsThePersonsWords fails if a message Dispatch
+// sends reaches the host as the JSON Dispatch wrapped it in. Dispatch sends
+// two shapes: a delivery addressed to this session, which carries the words
+// in an event frame, {"event":{"payload":{"body":...}},"delivery":{...}},
+// which the listener's own client reads the same way (@sjawhar/pi-envoy,
+// readDispatchPayload); and an event the session only follows, which is the
+// event itself, {"type":...,"payload":{"body":...}}. A host that says what it
+// is given out loud, as Ghost Wispr's voice does, would otherwise say either
+// JSON in the room.
+//
+// The property every Dispatch row here holds is that a frame-shaped payload
+// never reaches the host as it came: it gives the body where the payload
+// carries one, else the summary the hub renders beside it, and no words at
+// all where it has neither. Only a payload that is no JSON object, and a
+// payload from another source, are left as they came.
 func TestADispatchFrameIsDeliveredAsThePersonsWords(t *testing.T) {
 	_, server := newFakeListener(t)
 	var got []Message
@@ -404,6 +411,13 @@ func TestADispatchFrameIsDeliveredAsThePersonsWords(t *testing.T) {
 	message := `{"event":{"type":"message.created","issue_key":null,"payload":{"id":"msg-1","body":"Wispr, are you there?"}},"delivery":{"attempt":1,"mode":"steer","id":"msg-1"}}`
 	comment := `{"event":{"type":"comment.created","issue_key":"INFRA-1","payload":{"id":"c-1","body":"Please read this one out."}},"delivery":{"attempt":2,"mode":"steer","comment_id":"c-1","target":"t"}}`
 	noBody := `{"event":{"type":"ask.answered","payload":{"id":"a-1"}},"delivery":{"attempt":1}}`
+	// An event the session only follows: Dispatch sends the event itself,
+	// with no event key and no delivery, and quiet beside it (its outbox's
+	// publisher). Nobody addressed the voice, and the event's own payload
+	// carries the words where it has any.
+	followed := `{"type":"comment.created","issue_key":"INFRA-1","payload":{"id":"c-2","body":"A person wrote on the issue."},"quiet":false}`
+	followedCut := `{"type":"comment.created","issue_key":"INFRA-1","payload":{"id":"c-3","body":"The first half","body_truncated":true},"quiet":false}`
+	followedNoBody := `{"type":"ask.answered","issue_key":"INFRA-1","payload":{"id":"a-2"},"quiet":false}`
 	// A body of white space alone, and one Dispatch cut at its limit, which it
 	// says beside the body. The property these rows hold is that a Dispatch
 	// frame is never spoken raw, given the summary the hub always sends: a
@@ -439,7 +453,12 @@ func TestADispatchFrameIsDeliveredAsThePersonsWords(t *testing.T) {
 		{"a person's message", "dispatch", message, "summary", "Wispr, are you there?"},
 		{"a person's comment", "dispatch", comment, "summary", "Please read this one out."},
 		{"an event with no body", "dispatch", noBody, "An ask was answered.", "An ask was answered."},
-		{"an event with no body and no summary", "dispatch", noBody, "", noBody},
+		{"an event with no body and no summary", "dispatch", noBody, "", ""},
+		{"an event the session only follows", "dispatch", followed, "summary", "A person wrote on the issue."},
+		{"a followed event whose body Dispatch cut", "dispatch", followedCut, "summary", "The first half (the message was cut here)"},
+		{"a followed event with no body", "dispatch", followedNoBody, "An ask was answered.", "An ask was answered."},
+		{"a followed event with no body and no summary", "dispatch", followedNoBody, "", ""},
+		{"a followed event whose payload is a string", "dispatch", `{"type":"comment.created","payload":"words","quiet":false}`, rendered, rendered},
 		{"a body of white space alone", "dispatch", blank, "A person wrote.", "A person wrote."},
 		{"a body Dispatch cut at its limit", "dispatch", cut("true"), "summary", "The first half (the message was cut here)"},
 		{"a cut flag that is not cut", "dispatch", cut("false"), "summary", "The first half"},
@@ -485,7 +504,7 @@ func TestADispatchFrameIsDeliveredAsThePersonsWords(t *testing.T) {
 		{"a payload that is a top-level array", "dispatch",
 			`[{"event":{"payload":{"body":"in an array"}}}]`, rendered, `[{"event":{"payload":{"body":"in an array"}}}]`},
 		{"a payload that is a person's plain words", "dispatch", "Wispr, this is not JSON.", rendered, "Wispr, this is not JSON."},
-		{"a payload that names no event", "dispatch", `{"foo":"bar"}`, "summary", `{"foo":"bar"}`},
+		{"a payload that names no event", "dispatch", `{"foo":"bar"}`, "summary", "summary"},
 		{"a payload that is no frame", "dispatch", "not json at all", "summary", "not json at all"},
 		{"another source's payload", "agent", message, "summary", message},
 		{"a source that is not Dispatch's", "dispatch-repair", message, "summary", message},
@@ -501,8 +520,15 @@ func TestADispatchFrameIsDeliveredAsThePersonsWords(t *testing.T) {
 		if len(got) != seq+1 {
 			t.Fatalf("%s: the host was given %d messages, want %d", row.name, len(got), seq+1)
 		}
-		if text := got[seq].Text; text != row.want {
+		text := got[seq].Text
+		if text != row.want {
 			t.Errorf("%s: the host was given %q, want %q", row.name, text, row.want)
+		}
+		// What every row of the table holds together, whatever the fields
+		// inside the payload: a frame-shaped payload of Dispatch's never
+		// reaches the host raw.
+		if row.source == "dispatch" && frameShaped(row.payload) && text == row.payload {
+			t.Errorf("%s: the host was given the frame raw", row.name)
 		}
 	}
 }

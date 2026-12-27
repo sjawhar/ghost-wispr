@@ -647,19 +647,25 @@ func (s *Session) flushResume() {
 }
 
 // dispatchText is what a host is given for a Dispatch delivery, where source,
-// payload and summary are an envelope's. Dispatch carries a person's words
-// inside an event frame, {"event":{"payload":{"body":...}},"delivery":{...}},
-// and a host that says what it is given out loud, as Ghost Wispr's voice does,
-// would otherwise say that JSON in the room.
+// payload and summary are an envelope's. Dispatch sends two shapes of
+// payload. A message addressed to this session comes inside an event frame,
+// {"event":{"payload":{"body":...}},"delivery":{...}}; an event the session
+// only follows, such as a comment on an issue it filed, comes as the event
+// itself, {"type":...,"payload":{"body":...}}, with no event key and no
+// delivery. A host that says what it is given out loud, as Ghost Wispr's
+// voice does, would otherwise say either JSON in the room.
 //
-// So a payload that names an event is a frame, whatever the types inside it,
-// and a frame is never spoken raw: it gives its body where every step down to
-// it is the type the hub sends, and the summary the hub rendered beside it in
-// every other case, an event that carries no body among them. A host must not
-// fall back to the frame because the hub wrote a field it did not expect, so
-// the raw payload stands only for a payload that is no frame at all. The last
-// resort, a frame with no readable body and no summary, the hub does not send:
-// its envelope schema refuses an empty payload_summary.
+// So no payload of Dispatch's that is shaped like a frame is ever spoken
+// raw, whatever the types inside it. It gives its body where every step down
+// to it is the type the hub sends, from the event the payload names or, where
+// it names none, from the payload's own fields; else the summary the hub
+// rendered beside it, which is what an event that carries no body has; and
+// else nothing to say. A host must not fall back to the JSON because the hub
+// wrote a field it did not expect, so the raw payload stands only for a
+// payload that is no JSON object at all: a person's plain words, or a
+// top-level array, which are the sender's own text and stay as they came.
+// The last resort, a frame with no readable body and no summary, the hub
+// does not send: its envelope schema refuses an empty payload_summary.
 //
 // A body Dispatch cut at its limit says so in the words it gives, because the
 // frame that carried the flag is gone. The listener's own client reads the
@@ -678,18 +684,21 @@ func dispatchText(source, payload, summary string) (string, bool) {
 	if !frameShaped(payload) {
 		return "", false
 	}
+	data := []byte(payload)
 	var fields map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(payload), &fields); err != nil {
+	if err := json.Unmarshal(data, &fields); err != nil {
 		// A frame the reader cannot take apart is still a frame, and takes the
 		// summary rather than going to the room as JSON. encoding/json gives
 		// up past 10,000 levels of nesting, which a frame can reach in a field
 		// this reading never looks at, and a limit of the reader is no reason
 		// to say the words it was there to keep out.
-		return summary, summary != ""
+		return summary, true
 	}
-	event, isFrame := frameEvent(fields)
-	if !isFrame {
-		return "", false
+	event, named := frameEvent(fields)
+	if !named {
+		// An event the session only follows is the event, so its own payload
+		// carries the body.
+		event = data
 	}
 	// A body of white space alone is nothing to say, and takes the summary as
 	// an unreadable one does.
@@ -699,7 +708,7 @@ func dispatchText(source, payload, summary string) (string, bool) {
 		}
 		return body, true
 	}
-	return summary, summary != ""
+	return summary, true
 }
 
 // frameShaped reports whether a Dispatch payload is shaped like a frame: a
