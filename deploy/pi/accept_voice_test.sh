@@ -1786,11 +1786,28 @@ def pointer_round(agent):
                 # interval. Not in each round: a round each turn of the probe would hold the
                 # joined table's lock against the other agent's rounds and starve them on a loaded
                 # machine, and the window the step judges would have no pointer of its own in it.
-                if "join-left-pointer" not in SCENARIO:
+                # join-left-late: the same unit, but it sends A one pointer only, one interval after
+                # the other agent's first pointer after the leave was shown, so A's pointer comes
+                # later in the window than B's. join-left-last: its one pointer to A comes 60 s after
+                # the page showed the leave, 15 s before the end of the step's 75 s window, so a step
+                # that judges A for less than the whole window misses it.
+                if not any(s in SCENARIO for s in ("join-left-pointer", "join-left-late", "join-left-last")):
                     continue
                 if row["agent"] not in read("leave-shown.log").split():
                     continue
-                if t - row.get("left_sent_ms", 0) < POINTER_INTERVAL_MS // 4:
+                if "join-left-late" in SCENARIO:
+                    shown = int(read("leave-shown-ms-" + agent).strip() or 0)
+                    others = {r["agent"] for r in rows if r["agent"] != agent}
+                    after = [int(x) for o in others for x in read("pointers-" + o).split() if int(x) > shown]
+                    if row.get("left_sent_ms") or not after or t < min(after) + POINTER_INTERVAL_MS:
+                        continue
+                    log_to("left-late.log", agent)
+                elif "join-left-last" in SCENARIO:
+                    shown = int(read("leave-shown-ms-" + agent).strip() or 0)
+                    if row.get("left_sent_ms") or not shown or t < shown + 60000:
+                        continue
+                    log_to("left-last.log", agent)
+                elif t - row.get("left_sent_ms", 0) < POINTER_INTERVAL_MS // 4:
                     continue
                 row["left_sent_ms"] = t
                 row["since"] = 0
@@ -3479,10 +3496,11 @@ def join_api(method, path, answer):
             if row["session_id"] != session_id:
                 continue
             left_at, leave_reason = listed_leave(row)
-            if left_at and "join-left-pointer" in SCENARIO and row["agent"] not in read("leave-shown.log").split():
+            if left_at and any(s in SCENARIO for s in ("join-left-pointer", "join-left-late", "join-left-last")) and row["agent"] not in read("leave-shown.log").split():
                 # The round that names a line to this agent after it left waits for this
                 # (pointer_round), so the step reads that pointer in the window it judges.
                 log_to("leave-shown.log", row["agent"])
+                write("leave-shown-ms-" + row["agent"], str(t))
             rows.append({"agent": row["agent"], "title": listed_title(row, session_id),
                          "joined_at": row["joined_at"], "left_at": left_at, "leave_reason": leave_reason})
         return answer(200, rows)
@@ -8018,7 +8036,8 @@ readonly join_args='--step agent-join --event-timeout 10 --answer-timeout 60'
 readonly slow_person_s=7
 readonly join_scenarios=(no-pointer silent no-route held-result words wrong-count pointer-after-end
   left-pointer pointer-tail wrong-reader no-title delete-drops-line probe-dies sorted-address drive-late
-  late-line late-line-missed clock-to-ms no-session-id refined-early late-title round-at-press leave-stops-all)
+  late-line late-line-missed clock-to-ms no-session-id refined-early late-title round-at-press leave-stops-all
+  left-late left-last)
 run_agent_join_cases() {
   local scenario
   if [[ -z $list_cases && ! -s $root/bin/device.crt ]]; then
@@ -8040,6 +8059,10 @@ run_agent_join_cases() {
   # The slow LEAVE needs an event timeout longer than SLOW_LEAVE_MS, or the step would fail waiting
   # for the page to show the leave before it could say what the delay means.
   launch_person join-leave-slow 'agent-join,join-leave-slow' -- --step agent-join --event-timeout 60 --answer-timeout 60
+  # A unit set to another pointer interval: the step's windows and its bound on a leave are built on
+  # the shipped 60 s, so it judges nothing, before it asks the person for anything.
+  # shellcheck disable=SC2086
+  launch_person join-other-interval agent-join "$original_env"$'\nGHOST_WISPR_VOICE_JOIN_POINTER_INTERVAL=20s' -- $join_args
 }
 
 # expect_no_words NAME: the step printed no word of the meeting. Every line the fake transcript
@@ -8122,6 +8145,20 @@ check_agent_join_cases() {
   expect_rc join-left-pointer 1
   expect_line join-left-pointer 'FAIL: agent-join: A got a message after it left, which no left agent gets'
   expect_no_line join-left-pointer 'PASS: agent-join: in the 75 s after A left'
+  # The same unit sending A its pointer one interval after B's first pointer after the leave, still
+  # inside the window: the step judges A to the window's end, so it fails this unit too.
+  expect_rc join-left-late 1
+  expect_line join-left-late 'FAIL: agent-join: A got a message after it left, which no left agent gets'
+  expect_no_line join-left-late 'PASS: agent-join: in the 75 s after A left'
+  [[ -s $root/join-left-late/state/left-late.log ]] \
+    || check_failed 'join-left-late: the fake sent A no pointer after its leave'
+  # A unit that sends A one pointer 15 s before the end of the window after the leave: the step
+  # judges A to the window's end, so it fails this unit too.
+  expect_rc join-left-last 1
+  expect_line join-left-last 'FAIL: agent-join: A got a message after it left, which no left agent gets'
+  expect_no_line join-left-last 'PASS: agent-join: in the 75 s after A left'
+  [[ -s $root/join-left-last/state/left-last.log ]] \
+    || check_failed 'join-left-last: the fake sent A no pointer after its leave'
   # A line after a pointer's fields, where only a last pointer's one sentence may be: a body of
   # another shape may hold words of the meeting.
   expect_rc join-pointer-tail 1
@@ -8214,6 +8251,10 @@ check_agent_join_cases() {
   expect_line join-leave-slow "UNKNOWN: agent-join: the page showed A's leave "
   expect_no_line join-leave-slow 'PASS: agent-join: in the 75 s after A left'
   expect_no_line join-leave-slow 'FAIL: '
+  # A unit set to a 20 s interval: UNKNOWN, naming the setting, before the step asks the person.
+  expect_rc join-other-interval 2
+  expect_line join-other-interval "UNKNOWN: agent-join: the unit's pointer interval (voice.join_pointer_interval) is 20s"
+  expect_no_line join-other-interval 'PERSON: This step records the room'
   # A correct unit whose LEAVE lands straight after A's pointer: the step measured the gap and it
   # was within the bound, so the window it judged is one in which no round had planned A.
   expect_line join "NOTE: agent-join: the page showed A's leave "
@@ -8254,7 +8295,7 @@ check_agent_join_cases() {
 # section, #274's exchange and late-answer record cases, at the Pi's pace (pi_pace: neither step is
 # one left at 0.25), as the write-acts cases read the same voice record. It runs voice_part_jobs[2]
 # at once: once writes ran at once, the part took 146 s at 5, green, on a 24-CPU machine under a load
-# of about 42 (2026-12-21). It holds the agent-join section too, whose nine cases wait through the
+# of about 42 (2026-12-21). It holds the agent-join section too, whose cases wait through the
 # step's 75 s windows and compute almost nothing, and whose part had the most room: this part took
 # 146 s against the 40 minutes the job allows.
 # GW_TEST_JOBS overrides either.
