@@ -73,9 +73,7 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 			if sending {
 				return errReplyStillSending
 			}
-			if message.Dispatch != nil {
-				unlock() // the answer in Dispatch is a network call
-			}
+			unlock() // telling a sender, either way, is a network call
 			return l.notice(ctx, message, "Nobody in the room heard this message. Its meeting was deleted or the original message is unknown; do not quote a deleted meeting.")
 		}
 		// A moved question keeps its first answer; a message the voice sent
@@ -95,9 +93,7 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 	sessionID := l.sessionNow()
 	if !found && sessionID == "" {
 		l.logf("voice: message %s from %s arrived with no recording meeting", message.EventID, message.SourceSession)
-		if message.Dispatch != nil {
-			unlock() // the answer in Dispatch is a network call
-		}
+		unlock() // telling a sender, either way, is a network call
 		return l.notice(ctx, message, storage.NoMeetingNotice)
 	}
 	if rec == nil {
@@ -241,8 +237,8 @@ func (l *Loop) retryHeldContext(ctx context.Context, item *storage.VoiceItem) er
 }
 
 // notice tells whoever sent m that nobody heard it: in Dispatch for a message
-// Dispatch delivered, else in the sender's Envoy session. The caller holds
-// heldMu for an Envoy notice, and has released it for an answer in Dispatch.
+// Dispatch delivered, else in the sender's Envoy session. Either is a network
+// call, so the caller has released heldMu before it.
 func (l *Loop) notice(ctx context.Context, m *envoy.Message, text string) error {
 	if m.Dispatch != nil {
 		if l.cfg.Answer == nil {
