@@ -709,7 +709,9 @@ func (s *endsAtTheInsert) AddVoiceItem(item storage.VoiceItem) (int64, bool, err
 // message reaches the unit while a meeting records, and that the room never
 // hears, is told nothing once the meeting ends: Loop.Deliver holds it under
 // the agent's own session, so the end's write queues the notice to that
-// session in reply to the message (R7).
+// session in reply to the message (R7). A message the end beats to the
+// insert is stored unheld, which no end's write names: Deliver tells its
+// agent at once that no meeting is recording, before it takes the message.
 func TestADeliveredMessageGetsAWordWhenTheMeetingEnds(t *testing.T) {
 	runParallel(t)
 	for _, c := range []struct {
@@ -720,6 +722,8 @@ func TestADeliveredMessageGetsAWordWhenTheMeetingEnds(t *testing.T) {
 		queued, direct []sentNotice
 	}{
 		{name: "the end commits after the insert", queued: []sentNotice{{to: "agent-1", inReplyTo: "reply-1"}}},
+		{name: "the end commits before the insert", endsFirst: true, direct: []sentNotice{{to: "agent-1", inReplyTo: "reply-1",
+			text: "No meeting is recording on the office recorder, so nobody heard this message"}}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
