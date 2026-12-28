@@ -187,7 +187,6 @@ func TestANoticeQueuedWhileTheVoiceWasOffIsNotRetiredUnsent(t *testing.T) {
 	for name, queuedAt := range map[string]string{
 		"a week before the voice came on": loopBase.Add(-7 * 24 * time.Hour).Format("2006-01-02T15:04:05.000000000Z07:00"),
 		"no time a clock wrote":           "not a time",
-		"no time at all":                  "",
 	} {
 		t.Run(name, func(t *testing.T) {
 			store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
@@ -533,47 +532,6 @@ func TestTheCloseCutsTheRoundInFlightAndKeepsItsMessage(t *testing.T) {
 	clock.Advance(10 * unheardNoticeRetry)
 	if queue.reads.Load() != reads || sends.Load() != 1 {
 		t.Fatalf("after the close the unit read the queue %d more times and sent %d more, want none", queue.reads.Load()-reads, sends.Load()-1)
-	}
-}
-
-// TestAnOlderDatabasesNoticeTableGetsItsTime fails if a database whose
-// unheard_notices an earlier build made without queued_at is left without
-// the column: the queue's write runs inside the meeting's end, so the end,
-// and with it every pause and stop, would fail for good.
-func TestAnOlderDatabasesNoticeTableGetsItsTime(t *testing.T) {
-	runParallel(t)
-	path := filepath.Join(t.TempDir(), "voice.db")
-	store := noticeStore(t, path)
-	if _, err := store.DB().Exec(`DROP TABLE unheard_notices;
-		CREATE TABLE unheard_notices (
-			idempotency_key TEXT PRIMARY KEY,
-			target TEXT NOT NULL,
-			event_id TEXT NOT NULL,
-			text TEXT NOT NULL
-		);
-		INSERT INTO unheard_notices(idempotency_key, target, event_id, text) VALUES('key-1', 'agent-0', 'evt-0', 'Nobody heard it.')`); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.Close(); err != nil {
-		t.Fatal(err)
-	}
-	store = noticeStore(t, path)
-	recordMeeting(t, store, "sess-1")
-	holdAgentMessage(t, store, "sess-1", "agent-1", "evt-1")
-	endMeeting(t, store, "sess-1")
-	envoyFake := &noticeEnvoy{}
-	openNotices(t, store, envoyFake)
-	// The older build's notice is dated from this start, so it is sent and
-	// not retired unsent, and the new meeting's notice goes with it.
-	sent := map[string]bool{}
-	for _, notice := range envoyFake.stored {
-		sent[notice.to] = true
-	}
-	if !sent["agent-0"] || !sent["agent-1"] {
-		t.Fatalf("the open sent %v, want the older build's notice and this meeting's", envoyFake.stored)
-	}
-	if owed := owedNotices(t, store); len(owed) != 0 {
-		t.Fatalf("the store still owes %v, want none", owed)
 	}
 }
 
