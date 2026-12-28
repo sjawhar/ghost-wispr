@@ -176,6 +176,34 @@ func TestAJoinsOrderIsKeptWithItAcrossAReopen(t *testing.T) {
 	}
 }
 
+// TestAFailedChangeStoresNoPlace fails if the place of a JOIN or LEAVE whose
+// change could not be written is stored all the same. The roster refuses that
+// message and Envoy brings it again; with its place stored, it would then be
+// no newer than the stored place, and change nothing.
+func TestAFailedChangeStoresNoPlace(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	if _, err := store.AddJoinedAgent("agent-one", "Agent One", "s1", joinStarted, MessageOrder{StreamID: "stream-A", Seq: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`CREATE TRIGGER refuse_the_leave BEFORE UPDATE ON joined_agents
+		BEGIN SELECT RAISE(ABORT, 'the leave could not be written'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.LeaveJoinedAgent("agent-one", joinStarted.Add(time.Minute), MessageOrder{StreamID: "stream-A", Seq: 2}); err == nil {
+		t.Fatal("a LEAVE whose write failed reported success")
+	}
+	if order, err := store.JoinOrderOf("agent-one"); err != nil || order != (MessageOrder{StreamID: "stream-A", Seq: 1}) {
+		t.Errorf("after the LEAVE's write failed agent-one's order is %+v, %v; want the JOIN's, stream-A 1, so the LEAVE is newer when it comes again", order, err)
+	}
+	if _, err := store.db.Exec(`DROP TRIGGER refuse_the_leave`); err != nil {
+		t.Fatal(err)
+	}
+	if ended, err := store.LeaveJoinedAgent("agent-one", joinStarted.Add(2*time.Minute), MessageOrder{StreamID: "stream-A", Seq: 2}); err != nil || !ended {
+		t.Errorf("the LEAVE that came again ended %v, %v; want agent-one's join ended", ended, err)
+	}
+}
+
 // TestJoinedAgentsOfListsEachJoinOfAnEndedMeeting fails unless the agents of
 // a recorder session that ended are listed, oldest join first, each with the
 // title a lookup read and its join and leave times and reason, and unless an
