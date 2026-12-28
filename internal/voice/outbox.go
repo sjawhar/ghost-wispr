@@ -300,7 +300,9 @@ func (o *Outbox) round(ctx context.Context) {
 	left := 0
 	for i := range messages {
 		message := &messages[i]
-		if ctx.Err() != nil || !o.isOpen() {
+		// EnvoyClosed cancels the run's context in the same hold of o.mu
+		// that marks the run closed, so ctx alone tells a round of the close.
+		if ctx.Err() != nil {
 			left += len(messages) - i
 			break
 		}
@@ -347,12 +349,6 @@ func (o *Outbox) attempt(ctx context.Context, message *QueuedMessage) (attempt S
 	}()
 	attempt.Err = o.send(ctx, message.Target, message.InReplyTo, message.Text, message.Key)
 	return attempt
-}
-
-func (o *Outbox) isOpen() bool {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	return o.open
 }
 
 // firstAttempt is when the unit first sent the message key names, set to now
