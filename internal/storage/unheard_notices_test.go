@@ -287,10 +287,10 @@ func TestARecoveredMeetingsNoticeIsQueuedInItsClearingWrite(t *testing.T) {
 // TestAMessageWithNoSenderOrNoEventEndsTheMeetingAndQueuesNothing fails if a
 // held reply that names no agent session or no Envoy event stops the end, or
 // is queued as a notice nobody could read. Both columns are nullable
-// (voiceRecordSchema): the query leaves such a row out, and the scan reads
-// them through sql.NullString, so a row that reached it could not fail the
-// end's transaction either. The meeting must end at a pause, a stop and the
-// silence timeout whatever an agent sent.
+// (voiceRecordSchema), and the end scans them as plain strings: only the
+// query's filter keeps such a row from the scan, whose error would fail the
+// end's transaction. The meeting must end at a pause, a stop and the silence
+// timeout whatever an agent sent.
 func TestAMessageWithNoSenderOrNoEventEndsTheMeetingAndQueuesNothing(t *testing.T) {
 	runParallel(t)
 	store := newTestSQLiteStore(t)

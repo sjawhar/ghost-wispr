@@ -50,6 +50,9 @@ type UnheardNotice struct {
 // (queueLifecycleEvent): nothing of it leaves the unit.
 func queueUnheardNotices(tx *sql.Tx, sessionID string) error {
 	what := fmt.Sprintf("queue the notices of the held messages of session %s", sessionID)
+	// target and event_id are nullable (voiceRecordSchema), and optionalText
+	// writes NULL for "": the filter leaves out a reply with no agent to tell
+	// or no message to answer, so no NULL reaches the scan and fails the end.
 	rows, err := tx.Query(`SELECT target, event_id FROM voice_record
 		WHERE session_id = ? AND held != 0 AND kind = 'reply'
 		  AND COALESCE(target, '') != '' AND COALESCE(event_id, '') != ''
@@ -58,22 +61,14 @@ func queueUnheardNotices(tx *sql.Tx, sessionID string) error {
 		return fmt.Errorf("%s: %w", what, err)
 	}
 	defer func() { _ = rows.Close() }()
-	var notices []UnheardNotice
+	type heldReply struct{ target, eventID string }
+	var replies []heldReply
 	for rows.Next() {
-		// target and event_id are nullable (voiceRecordSchema), and
-		// optionalText writes NULL for "", so a plain string scan would fail
-		// on a held reply that has neither, and its error would take the
-		// session's end down with it.
-		var notice UnheardNotice
-		var target, eventID sql.NullString
-		if err := rows.Scan(&target, &eventID); err != nil {
+		var reply heldReply
+		if err := rows.Scan(&reply.target, &reply.eventID); err != nil {
 			return fmt.Errorf("%s: %w", what, err)
 		}
-		notice.Target, notice.EventID = target.String, eventID.String
-		if notice.Target == "" || notice.EventID == "" {
-			continue
-		}
-		notices = append(notices, notice)
+		replies = append(replies, reply)
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("%s: %w", what, err)
@@ -84,10 +79,9 @@ func queueUnheardNotices(tx *sql.Tx, sessionID string) error {
 		return fmt.Errorf("%s: %w", what, err)
 	}
 	queuedAt := recordTime(time.Now().UTC())
-	for i := range notices {
-		notice := &notices[i]
+	for _, reply := range replies {
 		if _, err := tx.Exec(`INSERT OR IGNORE INTO unheard_notices(idempotency_key, target, event_id, text, queued_at) VALUES(?, ?, ?, ?, ?)`,
-			unheardNoticeKey(notice.EventID), notice.Target, notice.EventID, unheardNoticeText, queuedAt); err != nil {
+			unheardNoticeKey(reply.eventID), reply.target, reply.eventID, unheardNoticeText, queuedAt); err != nil {
 			return fmt.Errorf("%s: %w", what, err)
 		}
 	}
