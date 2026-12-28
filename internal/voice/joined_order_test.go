@@ -2,6 +2,7 @@ package voice
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,11 +27,11 @@ func onStreamA(seq uint64) storage.MessageOrder {
 func (r *joinRig) refuse(command, agent string, order storage.MessageOrder, call string) {
 	r.t.Helper()
 	r.envoy.lives(agent, "agent "+agent)
-	step := &failingLeaveStep{JoinedStore: r.rounds, call: call}
+	step := &failingStep{JoinedStore: r.rounds, call: call}
 	r.roster.cfg.Store = step
 	err := r.roster.deliver(context.Background(), command, agent, order)
 	r.roster.cfg.Store = r.rounds
-	if step.call != "" {
+	if !step.spent() {
 		r.t.Fatalf("%s from %s at %d made no %s call to fail", command, agent, order.Seq, call)
 	}
 	if err == nil {
@@ -678,5 +679,47 @@ func TestAPlaceOnANewStreamIsStoredWithItsStream(t *testing.T) {
 	rig.openJoin("agent-1")
 	if got := rig.laterRound("sess-1", "the bridge holds", "agent-1"); len(got) != 1 {
 		t.Errorf("agent-1's newest word is JOIN B 3, and after LEAVE B 2 came again it got %d pointers, want 1:\n%s", len(got), pointersOf(got))
+	}
+}
+
+// countingRegistry is Envoy counting the registry reads made of it.
+type countingRegistry struct {
+	*joinEnvoy
+	reads atomic.Int64
+}
+
+func (e *countingRegistry) Lookup(ctx context.Context, id string) (envoy.SessionInfo, error) {
+	e.reads.Add(1)
+	return e.joinEnvoy.Lookup(ctx, id)
+}
+
+// TestAJoinThatChangesNothingMakesNoRegistryRead fails if a JOIN that does
+// not apply reads the registry for the agent's title. Envoy hands the unit
+// one frame at a time, and the read waits up to five seconds in front of
+// every frame behind it, for an answer the JOIN would not use: a copy whose
+// done answer was lost, and one older than the agent's newest word, change
+// nothing. The JOIN after a LEAVE is the control: it applies, and reads. It
+// breaks if Join asks the registry before it reads the order.
+func TestAJoinThatChangesNothingMakesNoRegistryRead(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	registry := &countingRegistry{joinEnvoy: rig.envoy}
+	rig.roster.cfg.Envoy = registry
+	rig.record("sess-1")
+	rig.joinAt("agent-1", onStreamA(2))
+	if reads := registry.reads.Load(); reads != 1 {
+		t.Fatalf("control: the first JOIN made %d registry reads, want 1 for its title", reads)
+	}
+
+	rig.joinAt("agent-1", onStreamA(2))
+	rig.joinAt("agent-1", onStreamA(1))
+	if reads := registry.reads.Load(); reads != 1 {
+		t.Errorf("a copy of the JOIN and an older JOIN made %d registry reads in all, want none beyond the first JOIN's", reads-1)
+	}
+
+	rig.leaveAt("agent-1", onStreamA(3))
+	rig.joinAt("agent-1", onStreamA(4))
+	if reads := registry.reads.Load(); reads != 2 {
+		t.Errorf("control: the JOIN after the LEAVE made %d registry reads, want 1", reads-1)
 	}
 }
