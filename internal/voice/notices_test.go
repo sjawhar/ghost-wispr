@@ -689,6 +689,76 @@ func TestAHeldMessageAtTheSessionsEndGetsANotice(t *testing.T) {
 	}
 }
 
+// endsAtTheInsert is the store with the meeting's end committed just before
+// the voice's insert of a delivered message, after Deliver read the
+// recording session: end, when set, runs once, before that insert.
+type endsAtTheInsert struct {
+	*storage.SQLiteStore
+	end func()
+}
+
+func (s *endsAtTheInsert) AddVoiceItem(item storage.VoiceItem) (int64, bool, error) {
+	if end := s.end; end != nil {
+		s.end = nil
+		end()
+	}
+	return s.SQLiteStore.AddVoiceItem(item)
+}
+
+// TestADeliveredMessageGetsAWordWhenTheMeetingEnds fails if an agent whose
+// message reaches the unit while a meeting records, and that the room never
+// hears, is told nothing once the meeting ends: Loop.Deliver holds it under
+// the agent's own session, so the end's write queues the notice to that
+// session in reply to the message (R7).
+func TestADeliveredMessageGetsAWordWhenTheMeetingEnds(t *testing.T) {
+	runParallel(t)
+	for _, c := range []struct {
+		name string
+		// endsFirst ends the meeting between Deliver's read of the
+		// recording session and its insert.
+		endsFirst      bool
+		queued, direct []sentNotice
+	}{
+		{name: "the end commits after the insert", queued: []sentNotice{{to: "agent-1", inReplyTo: "reply-1"}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
+			recordMeeting(t, store, "sess-1")
+			rec := &endsAtTheInsert{SQLiteStore: store}
+			if c.endsFirst {
+				rec.end = func() { endMeeting(t, store, "sess-1") }
+			}
+			envoyFake := &noticeEnvoy{}
+			var direct []sentNotice
+			r := newLoopRig(t, true, func(cfg *LoopConfig, _ *loopRig) {
+				cfg.Recorder = rec
+				cfg.Unheard = openNotices(t, store, envoyFake)
+				cfg.Notice = func(_ context.Context, to, inReplyTo, text string) error {
+					direct = append(direct, sentNotice{to: to, inReplyTo: inReplyTo, text: text})
+					return nil
+				}
+			})
+			if err := r.l.Deliver(context.Background(), message()); err != nil {
+				t.Fatalf("Deliver = %v, want the message taken", err)
+			}
+			if !c.endsFirst {
+				endMeeting(t, store, "sess-1")
+			}
+			r.endSession()
+			var queued []sentNotice
+			for _, notice := range envoyFake.stored {
+				queued = append(queued, sentNotice{to: notice.to, inReplyTo: notice.inReplyTo})
+			}
+			if !slices.Equal(queued, c.queued) || !slices.Equal(direct, c.direct) {
+				t.Fatalf("the agent got %v through the queue and %v at once, want %v and %v", queued, direct, c.queued, c.direct)
+			}
+			if owed := owedNotices(t, store); len(owed) != 0 {
+				t.Errorf("the store still owes %v, want none", owed)
+			}
+		})
+	}
+}
+
 // TestASpokenMessageGetsNoNotice fails if the agent whose message the voice
 // said in the room is told that nobody heard it (R7).
 func TestASpokenMessageGetsNoNotice(t *testing.T) {
