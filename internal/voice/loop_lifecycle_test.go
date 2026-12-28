@@ -640,7 +640,9 @@ func TestHeldAndLateSaidKeepsOneRowPerOwner(t *testing.T) {
 
 // Late words wait loopSaidSettle for their next fragment. Fails if a stop or a
 // shutdown inside that wait loses them, or if a session deleted inside it
-// still has them written.
+// still has them written. The end of a sentence whose words came before its
+// exchange ended was held back from the room and those were not, so once the
+// close decides them it has its own row.
 func TestLateSaidStillSettlingIsWrittenOrDropped(t *testing.T) {
 	runParallel(t)
 	for _, tc := range []struct {
@@ -648,8 +650,12 @@ func TestLateSaidStillSettlingIsWrittenOrDropped(t *testing.T) {
 		end  func(*testing.T, *loopRig)
 		want []string
 	}{
-		{"stopped", func(t *testing.T, r *loopRig) { r.l.Stop("button"); drainRecord(t, r) }, []string{"It ships Friday.", "Late answer."}},
-		{"shut down", func(_ *testing.T, r *loopRig) { r.l.Close() }, []string{"It ships Friday.", "Late answer."}},
+		{"stopped", func(t *testing.T, r *loopRig) {
+			r.l.Stop("button")
+			eventually(t, "the conversation gone", r.noTalks)
+			drainRecord(t, r)
+		}, []string{"It ships Friday", "Late answer.", "."}},
+		{"shut down", func(_ *testing.T, r *loopRig) { r.l.Close() }, []string{"It ships Friday", "Late answer.", "."}},
 		{"session deleted", func(t *testing.T, r *loopRig) {
 			r.l.SessionsDeleted([]string{"sess-1"})
 			r.clock.Advance(loopSaidSettle)
