@@ -139,6 +139,7 @@ func TestAReplyGoesInAsThinkingWithTheSoundAndLED2(t *testing.T) {
 	runParallel(t)
 	r, rec, light := heldRig(t)
 	c := r.wake("check the bridge")
+	c.toldAtOpen(t)
 	id, _, _ := rec.AddVoiceItem(storage.VoiceItem{SessionID: "sess-1", Kind: "message", Act: "a1", EventID: "ask-1", Exchange: 1, At: loopBase})
 	m := message()
 	m.InReplyTo = "ask-1"
@@ -165,9 +166,7 @@ func TestTheSameMessageDeliveredTwiceIsHeldOnce(t *testing.T) {
 	runParallel(t)
 	r, rec, light := heldRig(t)
 	c := r.wake("check the bridge")
-	// The held results told at the open come first, so the failure below is
-	// the reply's own context.
-	eventually(t, "the held results told at the open", func() bool { return len(c.contextsNow()) > 0 })
+	c.toldAtOpen(t) // so the failure below is the reply's own context
 	m := message()
 	c.mu.Lock()
 	c.contextError = m.Text
@@ -673,9 +672,7 @@ func TestAWakeTellsAHeldAnswerInPiecesAsOneResult(t *testing.T) {
 	runParallel(t)
 	r, _, _ := heldRig(t)
 	c := r.wake("post a note on XYZ-37")
-	// The open tells the voice the held results too. Told late, with the answer
-	// half stored, that tell would be taken for the wake's below.
-	eventually(t, "the held results told at the open", func() bool { return len(c.contextsNow()) > 0 })
+	c.toldAtOpen(t)
 	c.setPending(1)
 	r.quietPastWork()
 	sayHeldInPieces(t, r, c, "Post", "ed:", " XYZ", "-", "three", " seven.")
@@ -728,12 +725,17 @@ func TestTwoHeldAnswersOfOneExchangeEndOnlyAsTheRoomHearsEach(t *testing.T) {
 	runParallel(t)
 	r, rec, light := heldRig(t)
 	c := r.wake("two things")
+	c.toldAtOpen(t)
 	c.setPending(1)
 	r.quietPastWork()
 	sayHeldInPieces(t, r, c, "The nightly build", " is green on every runner today.")
 	sayHeldInPieces(t, r, c, "Zed", " closed.")
 	r.hear("Wispr, go ahead", true)
 	eventually(t, "audio released for the next exchange", func() bool { return !c.isHeld() })
+	both := HeldResultsContext([]string{"The nightly build is green on every runner today.", "Zed closed."})
+	eventually(t, "the go-ahead tells the voice both answers", func() bool { return slices.Contains(c.contextsNow(), both) })
+	// Only then does the room hear the first answer: told after that, the
+	// go-ahead's held results read as the next wake's do.
 	c.say(t, "The nightly build is green on every runner today.")
 	drainRecord(t, r)
 	if held := heldTexts(rec); !slices.Equal(held, []string{"Zed", " closed."}) || !light.lit() {
@@ -872,6 +874,7 @@ func TestGoAheadIsToldOnlyTheUnheardResult(t *testing.T) {
 		}
 	}
 	c := r.wake("what is happening?")
+	c.toldAtOpen(t)
 	c.say(t, "It is in review.")
 	c.setPending(1)
 	r.quietPastWork()

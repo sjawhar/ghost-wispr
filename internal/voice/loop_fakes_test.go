@@ -491,6 +491,15 @@ func (c *fakeTalk) barrier(t *testing.T) {
 	}
 }
 
+// toldAtOpen returns once the loop told the voice the held results as it
+// opened c, a voice that keeps its session. That tell reads the record only
+// once c's queue runs it: late, it holds what the test did since, and a test
+// that looks for a later context would take it for that one.
+func (c *fakeTalk) toldAtOpen(t *testing.T) {
+	t.Helper()
+	eventually(t, "the held results told at the open", func() bool { return len(c.contextsNow()) > 0 })
+}
+
 func (c *fakeTalk) setPending(n int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
