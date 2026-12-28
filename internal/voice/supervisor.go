@@ -224,7 +224,7 @@ type Loop struct {
 	floor          chan struct{} // closed once no exchange is open
 	talks          []*talk       // the voice's conversations, open or closing
 	numbers        map[string]int
-	recent         []TurnText
+	recent         []roomTurn // the room's finals of the last recentKept (keepRecentLocked)
 	saved          []SeedTurn // the saved conversation of savedFor
 	savedFor       string
 	nextOwn        uint64
@@ -479,6 +479,13 @@ func (l *Loop) now() time.Time { return l.cfg.Clock.Now() }
 func (l *Loop) SessionStarted(sessionID string, seq uint64) {
 	l.mu.Lock()
 	defer l.unlock()
+	// The room's finals heard with no recorder session current opened this
+	// one, or came after the last one ended: they are this meeting's.
+	for i := range l.recent {
+		if l.recent[i].session == "" {
+			l.recent[i].session = sessionID
+		}
+	}
 	if ex := l.ex; ex != nil && !ex.bound && seq == ex.openSeq+1 {
 		if id := l.sessionOfStart(seq); id != "" {
 			sessionID = id
@@ -498,13 +505,15 @@ func (l *Loop) MidAnswerGaps() int64 {
 }
 
 // SessionEnded drops what the loop holds of the meeting that ended: its
-// saved conversation and the recent text, so the next meeting gets none of
-// this one's words. Its kept session closes with its conversation
-// discarded; a session an exchange of it runs on until its work is done and
-// joins nothing. The end's write queued a notice for each held message the
-// room never heard (storage.SQLiteStore.EndSession), and the senders get
-// them once the loop has let go of the meeting. It runs as work the stop
-// waits for (session.Manager.SetSessionEndedHook), so a send may hold it.
+// saved conversation and the room's words heard in it, so the next meeting
+// gets none of this one's words. It leaves the next meeting's, as its end
+// can come after the next meeting started. Its kept session closes with its
+// conversation discarded; a session an exchange of it runs on until its work
+// is done and joins nothing. The end's write queued a notice for each held
+// message the room never heard (storage.SQLiteStore.EndSession), and the
+// senders get them once the loop has let go of the meeting. It runs as work
+// the stop waits for (session.Manager.SetSessionEndedHook), so a send may
+// hold it.
 // It calls Send with a context the loop's own close does not cancel, since
 // a caller whose context is done runs no round (Outbox.Send): at shutdown
 // the recorder session ends after the voice has closed, while the unit's
@@ -562,7 +571,12 @@ func (l *Loop) dropEndedSession(sessionID string) {
 			}
 		})
 	}
-	l.recent, l.saved, l.savedFor = nil, nil, ""
+	// Only the ended meeting's: the session manager runs its end hook after it
+	// let go of its lock, so the next meeting can have started and been heard.
+	l.recent = slices.DeleteFunc(l.recent, func(t roomTurn) bool { return t.session == sessionID })
+	if l.savedFor == sessionID {
+		l.saved, l.savedFor = nil, ""
+	}
 	for _, tk := range slices.Clone(l.talks) {
 		if l.sessionOfTalkLocked(tk) != sessionID {
 			continue
@@ -1111,7 +1125,11 @@ func (l *Loop) seedLocked(sessionID string) Seed {
 	if sessionID != "" && sessionID == l.savedFor {
 		saved = l.saved
 	}
-	return NewSeed(saved, l.recent, l.now())
+	recent := make([]TurnText, len(l.recent))
+	for i, t := range l.recent {
+		recent[i] = t.TurnText
+	}
+	return NewSeed(saved, recent, l.now())
 }
 
 // NewSeed is a new conversation's seed as the loop builds it: saved, the conversation its
@@ -2853,17 +2871,32 @@ func (ex *loopExchange) dropHeard() {
 	ex.said = nil
 }
 
+// roomTurn is a final of the room the loop keeps, with the recorder session
+// it was heard in: the one current then, or the one that started next when
+// none was (SessionStarted). A meeting's end drops only its own
+// (dropEndedSession).
+type roomTurn struct {
+	TurnText
+	session string
+}
+
 func (l *Loop) keepRecentLocked(t *Transcript, now time.Time) {
 	speaker := -1
 	if len(t.Words) > 0 {
 		speaker = t.Words[0].Speaker
 	}
-	l.recent = append(l.recentLocked(now), TurnText{Speaker: speaker, Text: strings.TrimSpace(t.Text), At: now})
+	l.recent = append(l.recentLocked(now), roomTurn{TurnText{Speaker: speaker, Text: strings.TrimSpace(t.Text), At: now}, l.sessionNow()})
 }
 
 // recentLocked is the room's finals of the last recentKept.
-func (l *Loop) recentLocked(now time.Time) []TurnText {
-	return recentWithin(l.recent, now)
+func (l *Loop) recentLocked(now time.Time) []roomTurn {
+	var kept []roomTurn
+	for _, t := range l.recent {
+		if now.Sub(t.At) < recentKept {
+			kept = append(kept, t)
+		}
+	}
+	return kept
 }
 
 // recentWithin is the finals of recent that came within recentKept before now.
