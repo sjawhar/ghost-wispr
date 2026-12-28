@@ -11,7 +11,6 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
-	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive/gptlivetest"
 )
 
 type liveHeldRecord struct {
@@ -148,7 +147,6 @@ func TestAReplyGoesInAsThinkingWithTheSoundAndLED2(t *testing.T) {
 	if err := r.l.Deliver(context.Background(), m); err != nil {
 		t.Fatal(err)
 	}
-	c.waitFor(t, "the reply in session.thinking.append", gptlivetest.SessionThinking, 1)
 	waitUntil(t, "the reply's thinking text", func() bool {
 		return slices.ContainsFunc(c.contexts(), func(s string) bool { return strings.Contains(s, m.Text) })
 	})

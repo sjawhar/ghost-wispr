@@ -136,8 +136,8 @@ func TestDeliveryDoesNotAnnounceWhenStoredHeldStateCannotBeRead(t *testing.T) {
 	runParallel(t)
 	r, rec, light := heldRig(t)
 	conversation := r.wake("check the bridge")
-	// The reply below is stored before Deliver fails, and a later wake would
-	// tell it.
+	// The reply below is stored before Deliver fails, so the open's own tell,
+	// run late, would tell it.
 	conversation.toldAtOpen(t)
 	r.l.cfg.Recorder = &failStoredReplyRead{heldRecorder: rec}
 	m := message()

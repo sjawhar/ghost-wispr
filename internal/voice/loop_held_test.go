@@ -720,6 +720,7 @@ func TestAHeldAnswerOfNoWordsEndsOnceTheRoomHearsTheVoice(t *testing.T) {
 // answer stops waiting once the room heard another late answer of the same
 // exchange: the record holds nothing of "Zed closed.", LED 2 is off, or the
 // next wake does not tell the voice of it, although the room never heard it.
+// It also fails if the go-ahead does not tell the voice both.
 // Its control: once the room hears it too, nothing waits.
 func TestTwoHeldAnswersOfOneExchangeEndOnlyAsTheRoomHearsEach(t *testing.T) {
 	runParallel(t)
