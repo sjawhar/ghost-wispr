@@ -243,6 +243,13 @@ func (o *Outbox) Send(ctx context.Context) {
 		}
 		select {
 		case o.turn <- struct{}{}:
+			// Both cases can be ready at once, and select picks either: a
+			// caller whose context ended before the turn came free still
+			// runs no round.
+			if ctx.Err() != nil {
+				<-o.turn
+				return
+			}
 		case <-ctx.Done():
 			return
 		}

@@ -440,6 +440,46 @@ func TestAWaiterWhoseContextEndsStopsWaiting(t *testing.T) {
 	}
 }
 
+// TestAWaiterWhoseContextEndsAsTheTurnFreesRunsNoRound fails if a caller
+// whose context ended before the round in flight gave up the turn can still
+// run a round: at the stop, a retry's or an open's Send that was waiting
+// would run one more round, which the stop waits for ahead of the meeting
+// end's. Each try ends the waiter's context and the round in flight before
+// the waiter waits, so both cases of its wait are ready together and Go's
+// select may pick either; the tries make a pick of the turn certain to come.
+func TestAWaiterWhoseContextEndsAsTheTurnFreesRunsNoRound(t *testing.T) {
+	runParallel(t)
+	const tries = 64
+	ran := 0
+	for range tries {
+		var reads atomic.Int64
+		sending, release := make(chan struct{}), make(chan struct{})
+		outbox := NewOutbox(OutboxConfig{Queue: readCounter{MessageQueue: oneMessage(), reads: &reads}, Logf: t.Logf,
+			Send: func(context.Context, string, string, string, string) error {
+				close(sending)
+				<-release
+				return nil
+			}})
+		opened := make(chan struct{})
+		waiting, stopWaiting := context.WithCancel(context.Background())
+		outbox.roundInFlight = func() {
+			stopWaiting()
+			close(release)
+			<-opened // the open's round has given up the turn
+		}
+		go func() { outbox.EnvoyOpened(context.Background(), 1); close(opened) }()
+		waitFor(t, sending, "the open's round to send key-1")
+		outbox.Send(waiting)
+		if reads.Load() != 1 {
+			ran++
+		}
+		outbox.EnvoyClosed(^uint64(0))
+	}
+	if ran != 0 {
+		t.Fatalf("in %d of %d tries a caller whose context ended before the turn came free ran a round, want none", ran, tries)
+	}
+}
+
 // TestARetryRunsAsTheGivenWork fails if a retry round runs outside the work
 // the outbox was given (OutboxConfig.Go): the unit gives work its stop waits
 // for and refuses once it has run, so a retry outside it could write the
