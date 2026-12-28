@@ -673,6 +673,9 @@ func TestAWakeTellsAHeldAnswerInPiecesAsOneResult(t *testing.T) {
 	runParallel(t)
 	r, _, _ := heldRig(t)
 	c := r.wake("post a note on XYZ-37")
+	// The open tells the voice the held results too. Told late, with the answer
+	// half stored, that tell would be taken for the wake's below.
+	eventually(t, "the held results told at the open", func() bool { return len(c.contextsNow()) > 0 })
 	c.setPending(1)
 	r.quietPastWork()
 	sayHeldInPieces(t, r, c, "Post", "ed:", " XYZ", "-", "three", " seven.")
