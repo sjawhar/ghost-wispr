@@ -225,3 +225,77 @@ func TestALoopEffectThatCallsTheManagerRunsWhileTheEndWaits(t *testing.T) {
 		t.Errorf("the loop logged %q, want no warning", logs[warned])
 	}
 }
+
+// TestTheStopsEndDoesNotWaitForTheClosedLoop fails if the end of the meeting
+// a stop ends waits for the voice's loop, gives "nobody heard it" to a
+// message the voice said, or logs no warning that names the session and says
+// why the end did not wait. The stop closes the voice before it ends the
+// meeting (shutdownSteps.run), and the loop's close runs the record writes it
+// queued, the said message's clear among them (Loop.Close), so the end has
+// nothing to wait for. The control is a held message the voice never said,
+// which the same end gives its notice.
+func TestTheStopsEndDoesNotWaitForTheClosedLoop(t *testing.T) {
+	runParallel(t)
+	for _, said := range []bool{false, true} {
+		name := "control: the voice never said the message"
+		if said {
+			name = "the voice said the message, and its clear waits on the loop's queue as the stop begins"
+		}
+		t.Run(name, func(t *testing.T) {
+			store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
+			recordMeeting(t, store, "sess-1")
+			r := newLoopRig(t, true, func(c *LoopConfig, _ *loopRig) {
+				c.Recorder = store
+				c.Red = func() bool { return true }
+			})
+			c := r.wake("check the bridge")
+			m := message()
+			m.IssuedAt = r.clock.Now()
+			if err := r.l.Deliver(context.Background(), m); err != nil {
+				t.Fatal(err)
+			}
+			drainRecord(t, r)
+			r.clock.Advance(time.Second)
+			release := make(chan struct{})
+			free := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(free)
+			holdTheQueue(t, r.l, release)
+			if said {
+				c.send(TalkEvent{Kind: SpeechStarted, Speech: 901})
+				c.send(TalkEvent{Kind: Said, Speech: 901, Fragment: "a", Text: "The bridge is ready."})
+				c.send(TalkEvent{Kind: Delivered, Speech: 901, Fragments: []string{"a"}, Outcome: OutcomeConfirmed})
+				c.send(TalkEvent{Kind: SpeechEnded, Speech: 901})
+				c.barrier(t)
+			}
+			free()
+			r.l.Close()
+			waited := make(chan struct{})
+			go func() {
+				defer close(waited)
+				r.l.BeforeSessionEnd("sess-1")
+			}()
+			select {
+			case <-waited:
+			case <-time.After(testWait):
+				t.Fatal("the stop's end waits for the closed loop")
+			}
+			if err := store.EndSession("sess-1", loopBase.Add(time.Minute), "", ""); err != nil {
+				t.Fatal(err)
+			}
+			owed := owedNotices(t, store)
+			if said && len(owed) != 0 {
+				t.Fatalf("the store owes %v for the message the voice said, want no notice", owed)
+			}
+			if !said && len(owed) != 1 {
+				t.Fatalf("control: the store owes %v, want the notice of the message the voice never said", owed)
+			}
+			logs := r.logsNow()
+			warned := slices.IndexFunc(logs, func(line string) bool {
+				return strings.HasPrefix(line, "voice: warning: the end of session sess-1 did not wait for the loop: the loop has closed")
+			})
+			if warned < 0 {
+				t.Fatalf("the loop logged %q, want a warning that names the session and says the loop has closed", logs)
+			}
+		})
+	}
+}

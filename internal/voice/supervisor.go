@@ -524,9 +524,11 @@ const sessionEndFlushWait = 5 * time.Second
 // message the voice said already cleared (endHeardResults). The session
 // manager calls it before the end's clearing write, after the session's
 // capture has stopped (session.Manager.SetBeforeSessionEndHook). It waits
-// sessionEndFlushWait at most, on the loop's clock, and not past the loop's
-// close: then the end goes on, with a warning that names the session, and a
-// message whose clear has not run gets its notice.
+// sessionEndFlushWait at most, on the loop's clock: past that the end goes
+// on, with a warning that names the session, and a message whose clear has
+// not run gets its notice. It does not wait once the loop has closed, as at
+// a stop, which closes the voice before it ends the meeting: the loop's
+// close runs the record writes it queued (Close).
 func (l *Loop) BeforeSessionEnd(sessionID string) {
 	flushed, expired := make(chan struct{}), make(chan struct{})
 	timer := l.after(sessionEndFlushWait, func() { close(expired) })
@@ -537,7 +539,7 @@ func (l *Loop) BeforeSessionEnd(sessionID string) {
 	case <-expired:
 		l.logf("voice: warning: the end of session %s went on after %v, before the loop's queued record writes ran", sessionID, sessionEndFlushWait)
 	case <-l.ctx.Done():
-		l.logf("voice: warning: the end of session %s went on without the loop's queued record writes: the loop has closed", sessionID)
+		l.logf("voice: warning: the end of session %s did not wait for the loop: the loop has closed, and its close runs the record writes it queued", sessionID)
 	}
 }
 
