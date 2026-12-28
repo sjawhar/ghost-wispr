@@ -2,7 +2,9 @@ package voice_test
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -63,8 +65,8 @@ var meetingEnds = []meetingEnd{
 }
 
 // saidAtTheEnd is one meeting that ends after an agent's message reached the
-// voice: the message's row in the store, the speaker, and the voice's
-// session.
+// voice: the message's row in the store, the speaker, the voice's session,
+// and whether the row was held as the end began its write.
 type saidAtTheEnd struct {
 	t       *testing.T
 	store   *storage.SQLiteStore
@@ -73,13 +75,78 @@ type saidAtTheEnd struct {
 	device  *loudDevice
 	r       *liveRig
 	c       *liveConn
+	atEnd   *heldAtTheEnd
+}
+
+// heldAtTheEnd is the session manager's hook before the end's write: the
+// loop's BeforeSessionEnd, then a read of whether the message's row is still
+// held, which is what the end's write decides on. A case that finds it
+// cleared does not reach the end's rule. The hook can run off the test's
+// goroutine, so it keeps the read's error for the test to report.
+type heldAtTheEnd struct {
+	mu   sync.Mutex
+	held []bool // one read per end that ran the hook
+	err  error
+}
+
+// hook is the session manager's hook: before, then the read of the message's
+// row in store.
+func (h *heldAtTheEnd) hook(store *storage.SQLiteStore, before func(string)) func(string) {
+	return func(sessionID string) {
+		before(sessionID)
+		held, err := replyHeld(store, sessionID)
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.held = append(h.held, held)
+		if err != nil && h.err == nil {
+			h.err = err
+		}
+	}
+}
+
+// reads are the hook's reads, one per end that ran it, in order. It fails t
+// if a read failed.
+func (h *heldAtTheEnd) reads(t *testing.T) []bool {
+	t.Helper()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.err != nil {
+		t.Fatalf("read the message's row as the end began its write: %v", h.err)
+	}
+	return slices.Clone(h.held)
+}
+
+// last is whether the message's row was held as the last end began its
+// write. It fails t if no end ran the hook.
+func (h *heldAtTheEnd) last(t *testing.T) bool {
+	t.Helper()
+	reads := h.reads(t)
+	if len(reads) == 0 {
+		t.Fatal("control: the meeting's end ran no hook before its write")
+	}
+	return reads[len(reads)-1]
+}
+
+// replyHeld reports whether the first reply row of session sessionID, the
+// delivered message, is held.
+func replyHeld(store *storage.SQLiteStore, sessionID string) (bool, error) {
+	items, err := store.VoiceItems(sessionID)
+	if err != nil {
+		return false, err
+	}
+	for i := range items {
+		if items[i].Kind == "reply" {
+			return items[i].Held, nil
+		}
+	}
+	return false, errors.New("the delivered message has no row")
 }
 
 // newSaidAtTheEnd starts a meeting with a real session.Manager on a real
-// store, the loop's BeforeSessionEnd as its hook, wakes GPT-Live's real
-// session over the fake Live server, delivers agent-1's message "The bridge
-// is ready." (held, as the room has not asked for it), and waits until the
-// voice has it and 600 ms of its stream have gone.
+// store, the loop's BeforeSessionEnd in its hook (heldAtTheEnd), wakes
+// GPT-Live's real session over the fake Live server, delivers agent-1's
+// message "The bridge is ready." (held, as the room has not asked for it),
+// and waits until the voice has it and 600 ms of its stream have gone.
 func newSaidAtTheEnd(t *testing.T) *saidAtTheEnd {
 	t.Helper()
 	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "voice.db"))
@@ -98,8 +165,8 @@ func newSaidAtTheEnd(t *testing.T) *saidAtTheEnd {
 		r.rec, r.device = store, device
 		r.session, r.starts = id, map[uint64]string{1: id}
 	})
-	manager.SetBeforeSessionEndHook(r.l.BeforeSessionEnd)
-	s := &saidAtTheEnd{t: t, store: store, manager: manager, id: id, device: device, r: r}
+	s := &saidAtTheEnd{t: t, store: store, manager: manager, id: id, device: device, r: r, atEnd: &heldAtTheEnd{}}
+	manager.SetBeforeSessionEndHook(s.atEnd.hook(store, r.l.BeforeSessionEnd))
 	s.c = r.wake("check the bridge")
 	if err := r.l.Deliver(context.Background(), &envoy.Message{
 		EventID: "evt-1", SourceSession: "agent-1", Text: "The bridge is ready.", IssuedAt: r.clock.Now(),
@@ -125,17 +192,11 @@ func newSaidAtTheEnd(t *testing.T) *saidAtTheEnd {
 // held reports whether the message's row is still held.
 func (s *saidAtTheEnd) held() bool {
 	s.t.Helper()
-	items, err := s.store.VoiceItems(s.id)
+	held, err := replyHeld(s.store, s.id)
 	if err != nil {
 		s.t.Fatal(err)
 	}
-	for i := range items {
-		if items[i].Kind == "reply" {
-			return items[i].Held
-		}
-	}
-	s.t.Fatal("the delivered message has no row")
-	return false
+	return held
 }
 
 // end ends the meeting the way end does, and returns the notices the store
@@ -216,10 +277,16 @@ func TestAMessageTheVoiceSaidJustBeforeTheMeetingEndedGetsNoNotice(t *testing.T)
 					}
 				}
 				last, loud := s.device.heard()
-				since, heldAtEnd := time.Since(last), s.held()
+				since := time.Since(last)
 				owed, record := s.end(end)
-				t.Logf("the end came %v after the last sound (%d loud samples), the message held %v; the store owes %+v; the record holds %q",
+				heldAtEnd := s.atEnd.last(t)
+				t.Logf("the end came %v after the last sound (%d loud samples), the message held %v as the end began its write; the store owes %+v; the record holds %q",
 					since.Round(time.Millisecond), loud, heldAtEnd, owed, record)
+				// Every case but the cleared control reaches the end's rule
+				// only with the message still held as the end's write begins.
+				if wantHeld := after != cleared; heldAtEnd != wantHeld {
+					t.Errorf("the message's row was held %v as the end began its write, want %v", heldAtEnd, wantHeld)
+				}
 				want := 0
 				if after == never {
 					want = 1
@@ -254,7 +321,11 @@ func TestAMessageWhoseSoundTheEndCutBeforeAnyPlayedGetsNoNotice(t *testing.T) {
 			waitUntil(t, "the loop to take the message's words", func() bool { return s.c.obs.count(voice.Said) > saids })
 			owed, record := s.end(end)
 			_, loud := s.device.heard()
-			t.Logf("the speaker took %d loud samples after the words; the store owes %+v; the record holds %q", loud-before, owed, record)
+			heldAtEnd := s.atEnd.last(t)
+			t.Logf("the speaker took %d loud samples after the words; the message held %v as the end began its write; the store owes %+v; the record holds %q", loud-before, heldAtEnd, owed, record)
+			if !heldAtEnd {
+				t.Error("the message's row was cleared as the end began its write, want it held: the case does not reach the end's rule")
+			}
 			if loud != before {
 				t.Fatalf("control: the speaker played %d loud samples after the words, want none", loud-before)
 			}
