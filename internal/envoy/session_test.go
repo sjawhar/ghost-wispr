@@ -606,6 +606,23 @@ func TestANakedFrameHoldsTheResumePointBelowIt(t *testing.T) {
 	}
 }
 
+// TestAMessageNamesItsPlaceInTheStream: a reader that must apply messages in
+// the order they were sent reads it from here, since a frame answered nak
+// comes again after later ones (TestANakedFrameHoldsTheResumePointBelowIt).
+func TestAMessageNamesItsPlaceInTheStream(t *testing.T) {
+	_, server := newFakeListener(t)
+	var saved []ResumePoint
+	var got []Message
+	session := testSession(t, server, func(_ context.Context, message *Message) error {
+		got = append(got, *message)
+		return nil
+	}, &saved)
+	session.handle(frame("7", "stream-A"), []byte(`{"event_id":"e7","payload_summary":"x"}`), func(string) {})
+	if len(got) != 1 || got[0].StreamID != "stream-A" || got[0].Seq != 7 {
+		t.Fatalf("delivered %+v, want one message at stream-A 7", got)
+	}
+}
+
 // TestAnAnswerWithNoConsumerStartSetsNoPoint: a listener that names no
 // consumer start says nothing of where this session is in the stream, so no
 // point is kept (a point at 0 would ask for the whole stream again).

@@ -50,7 +50,7 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 	// holds no word of the meeting, and the lines it names are served by
 	// the unit's API, whose own rules decide who may read them.
 	if command, ok := joinCommand(message.Text); ok && message.SourceSession != "" {
-		return l.cfg.Joined.deliver(ctx, command, message.SourceSession)
+		return l.cfg.Joined.deliver(ctx, command, message.SourceSession, storage.MessageOrder{StreamID: message.StreamID, Seq: message.Seq})
 	}
 	l.heldMu.Lock()
 	locked := true
