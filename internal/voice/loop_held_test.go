@@ -200,20 +200,29 @@ func TestTheSameMessageDeliveredTwiceIsHeldOnce(t *testing.T) {
 		t.Fatalf("context called %d times, want failed attempt and retry", count)
 	}
 }
-func TestUncertainSpeechNeverSeedsHeldResults(t *testing.T) {
+
+// TestUncertainSpeechSeedsOnlyWhatIsHeld fails if a new session's seed holds an
+// answer of unknown delivery that no held result keeps, or lacks one that a
+// wake left unknown and that waits as a held result.
+func TestUncertainSpeechSeedsOnlyWhatIsHeld(t *testing.T) {
 	runParallel(t)
 	r, rec, _ := heldRig(t)
 	for _, item := range []storage.VoiceItem{
-		{SessionID: "sess-1", Kind: "said", Text: "late answer", Held: true, Status: storage.VoiceDeliveryHeld},
-		{SessionID: "sess-1", Kind: "said", Text: "unconfirmed answer", Held: true, Status: storage.VoiceDeliveryUnknown},
+		{SessionID: "sess-1", Kind: "said", Speech: 1, Text: "late answer", Held: true, Status: storage.VoiceDeliveryHeld},
+		{SessionID: "sess-1", Kind: "said", Speech: 2, Text: "unconfirmed answer", Status: storage.VoiceDeliveryUnknown},
+		{SessionID: "sess-1", Kind: "said", Speech: 3, Text: "answer a wake cut", Held: true, Status: storage.VoiceDeliveryUnknown},
 	} {
 		if _, inserted, err := rec.AddVoiceItem(item); err != nil || !inserted {
 			t.Fatalf("store control %q: inserted=%t err=%v", item.Text, inserted, err)
 		}
 	}
 	c := r.wake("what is held")
-	if len(c.start.Seed.Held) != 1 || c.start.Seed.Held[0].Text != "late answer" {
-		t.Fatalf("seed contains %+v, want only the genuine late answer", c.start.Seed.Held)
+	var held []string
+	for _, result := range c.start.Seed.Held {
+		held = append(held, result.Text)
+	}
+	if want := []string{"late answer", "answer a wake cut"}; !slices.Equal(held, want) {
+		t.Fatalf("the seed holds %q, want %q", held, want)
 	}
 }
 
