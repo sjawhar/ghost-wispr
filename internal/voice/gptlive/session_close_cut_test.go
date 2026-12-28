@@ -630,8 +630,8 @@ func (q *queuedSpeech) nothingPlaysAfterClose(t *testing.T) {
 		case event, ok := <-q.s.Events():
 			if !ok {
 				if len(delivered) != 1 || len(delivered[0].Fragments) != 1 || delivered[0].Fragments[0] != "queued" ||
-					delivered[0].Outcome != voice.OutcomeUnknown || delivered[0].Speech != q.id {
-					t.Errorf("Delivered = %+v before the events closed, want the queued fragment once, unknown, under speech %d", delivered, q.id)
+					delivered[0].Outcome != voice.OutcomeUnknown || !delivered[0].AtClose || delivered[0].Speech != q.id {
+					t.Errorf("Delivered = %+v before the events closed, want the queued fragment once, unknown by the close, under speech %d", delivered, q.id)
 				}
 				if !closedSeen {
 					t.Error("the events closed with no Closed")
