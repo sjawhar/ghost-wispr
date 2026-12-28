@@ -46,7 +46,7 @@ func endBehindTheQueue(t *testing.T, r *loopRig, end func() error, err *error) (
 	ended = make(chan struct{})
 	go func() {
 		defer close(ended)
-		r.l.BeforeSessionEnd("sess-1", nil)
+		r.l.BeforeSessionEnd("sess-1")
 		*err = end()
 	}()
 	deadline := time.Now().Add(testWait)
@@ -188,7 +188,7 @@ func TestALoopEffectThatCallsTheManagerRunsWhileTheEndWaits(t *testing.T) {
 	waiting := make(chan struct{})
 	manager.SetBeforeSessionEndHook(func(id string) {
 		close(waiting)
-		loop.BeforeSessionEnd(id, nil)
+		loop.BeforeSessionEnd(id)
 	})
 	if _, err := manager.ManualStartSession(context.Background(), ""); err != nil {
 		t.Fatal(err)
@@ -272,7 +272,7 @@ func TestTheStopsEndDoesNotWaitForTheClosedLoop(t *testing.T) {
 			waited := make(chan struct{})
 			go func() {
 				defer close(waited)
-				r.l.BeforeSessionEnd("sess-1", nil)
+				r.l.BeforeSessionEnd("sess-1")
 			}()
 			select {
 			case <-waited:
@@ -297,43 +297,5 @@ func TestTheStopsEndDoesNotWaitForTheClosedLoop(t *testing.T) {
 				t.Fatalf("the loop logged %q, want a warning that names the session and says the loop has closed", logs)
 			}
 		})
-	}
-}
-
-// TestTheEndStopsWaitingForTheLoopOnceCaptureWaitsForIt fails if the end's
-// wait for a loop whose queue is held goes on after its cut closes, which
-// the unit closes once a resume waits for the paused meeting's end: the gate
-// stays closed until the end is done, so the words spoken after the press
-// would be dropped for as long as the end waits. It also fails if the wait
-// stops before the cut closes, or logs no warning that names the session.
-// The loop's clock never moves, so only the cut can end the wait.
-func TestTheEndStopsWaitingForTheLoopOnceCaptureWaitsForIt(t *testing.T) {
-	runParallel(t)
-	r := newLoopRig(t, true, nil)
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
-	holdTheQueue(t, r.l, release)
-	cut := make(chan struct{})
-	waited := make(chan struct{})
-	go func() {
-		defer close(waited)
-		r.l.BeforeSessionEnd("sess-1", cut)
-	}()
-	select {
-	case <-waited:
-		t.Fatal("control: the end went on before its cut closed, with the loop's queue held")
-	case <-time.After(50 * time.Millisecond):
-	}
-	close(cut)
-	select {
-	case <-waited:
-	case <-time.After(testWait):
-		t.Fatal("the end still waits for the loop after its cut closed")
-	}
-	logs := r.logsNow()
-	if !slices.ContainsFunc(logs, func(line string) bool {
-		return strings.HasPrefix(line, "voice: warning: the end of session sess-1 did not wait for the loop's queued record writes")
-	}) {
-		t.Fatalf("the loop logged %q, want a warning that names the session", logs)
 	}
 }
