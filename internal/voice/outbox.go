@@ -271,7 +271,7 @@ func (o *Outbox) SendSoon() {
 		return
 	}
 	if o.work != nil {
-		o.work(func(ctx context.Context) { o.Send(ctx) })
+		o.work(o.Send)
 		return
 	}
 	go o.Send(run)
@@ -406,17 +406,13 @@ func (o *Outbox) armRetry(run context.Context, left int) {
 	if left == 0 || o.retry <= 0 || !o.open {
 		return
 	}
-	o.timer = o.clock.AfterFunc(o.retry, func() { o.goWork(run, func(ctx context.Context) { o.Send(ctx) }) })
-}
-
-// goWork runs f as the given work (OutboxConfig.Go), which gives f the
-// work's context, or else runs it at once with run.
-func (o *Outbox) goWork(run context.Context, f func(context.Context)) {
-	if o.work != nil {
-		o.work(f)
-		return
-	}
-	f(run)
+	o.timer = o.clock.AfterFunc(o.retry, func() {
+		if o.work != nil {
+			o.work(o.Send)
+			return
+		}
+		o.Send(run)
+	})
 }
 
 func (o *Outbox) stopTimerLocked() {
