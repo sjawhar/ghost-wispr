@@ -4342,6 +4342,12 @@ expect_exact_line() {
   grep -Fqx -- "$2" "$root/$1/out" || check_failed "$1: no line is \"$2\"; output: $(tr '\n' '|' <"$root/$1/out")"
 }
 
+# expect_matching_line NAME ERE: a line of NAME's output, whole, matches the extended regular
+# expression ERE.
+expect_matching_line() {
+  grep -Eqx -- "$2" "$root/$1/out" || check_failed "$1: no line matches \"$2\"; output: $(tr '\n' '|' <"$root/$1/out")"
+}
+
 # expect_builds NAME BUILD MARK: the driver ran the unit's binary at least once in NAME, and every run
 # was BUILD's binary (release or branch) with its environment marked MARK in the fake's builds.log:
 # unit-settings when it held every setting of the branch unit's own (branch-run.sh --env), - in a
@@ -8135,15 +8141,16 @@ check_agent_join_cases() {
   done
   [[ -s $root/join/state/deleted-text.log ]] || check_failed 'join: the step deleted no line'"'"'s words'
   # The negative control of c-join-pi: a unit that sends no pointer in a window the person read in
-  # fails, and names the window. join-no-pointer stops after each agent's first pointer, so the
-  # step's wait for A's pointer before its LEAVE catches it; join-leave-stops-all stops every agent
-  # once A has left, so the wait for B's pointer after the leave does. Silence is no pass either: a
-  # window the unit stored no line in is UNKNOWN, which is no PASS of that window.
+  # fails, and names the window, the lines the unit stored in it and the meeting. join-no-pointer
+  # stops after each agent's first pointer, so the step's wait for A's pointer before its LEAVE
+  # catches it; join-leave-stops-all stops every agent once A has left, so the wait for B's pointer
+  # after the leave does. Silence is no pass either: a window the unit stored no line in is UNKNOWN,
+  # which is no PASS of that window.
   expect_rc join-no-pointer 1
-  expect_line join-no-pointer 'FAIL: agent-join: A got no pointer in the 75 s before its LEAVE, in which the unit stored '
+  expect_matching_line join-no-pointer 'FAIL: agent-join: A got no pointer in the 75 s before its LEAVE, in which the unit stored [1-9][0-9]* lines of recorder session echo-1'
   expect_no_line join-no-pointer 'PASS: agent-join: in the 75 s after A left'
   expect_rc join-leave-stops-all 1
-  expect_line join-leave-stops-all 'FAIL: agent-join: B got no pointer in the 75 s after A left, in which the unit stored '
+  expect_matching_line join-leave-stops-all 'FAIL: agent-join: B got no pointer in the 75 s after A left, in which the unit stored [1-9][0-9]* lines of recorder session echo-1'
   expect_no_line join-leave-stops-all 'PASS: agent-join: in the 75 s after A left'
   expect_rc join-silent 2
   expect_line join-silent "UNKNOWN: agent-join: A's pointer before it left: the unit stored no line of recorder session echo-1 in this window"
@@ -8184,7 +8191,7 @@ check_agent_join_cases() {
   # stores lines: the step reads B's pointers of that window, so the one before the press must be
   # new, and none comes.
   expect_rc join-rest-quiet 1
-  expect_line join-rest-quiet 'FAIL: agent-join: B got no pointer in the 75 s before the press, in which the unit stored '
+  expect_matching_line join-rest-quiet 'FAIL: agent-join: B got no pointer in the 75 s before the press, in which the unit stored [1-9][0-9]* lines of recorder session echo-1'
   expect_no_line join-rest-quiet "PASS: agent-join: B's last pointer ends at"
   [[ -s $root/join-rest-quiet/state/rest-quiet.log ]] \
     || check_failed 'join-rest-quiet: the fake withheld no pointer from B after the window'
