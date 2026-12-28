@@ -73,11 +73,7 @@ func (p *agentProbe) answer(ctx context.Context) error {
 		return fmt.Errorf("no request within %v", p.wait)
 	case m := <-p.messages:
 		p.sender = m.SourceSession
-		fields := map[string]any{"from": m.SourceSession, "event": m.EventID}
-		if p.print {
-			fields["text"] = m.Text
-		}
-		p.emit("received", fields)
+		p.emitReceived(m)
 		if err := p.send(ctx, m.SourceSession, p.reply, m.EventID); err != nil {
 			return err
 		}
@@ -94,15 +90,29 @@ func (p *agentProbe) tell(ctx context.Context, target, text string) error {
 	return nil
 }
 
+// emitReceived writes the received line for m: who sent it, which event it
+// is, and its text when the probe prints.
+func (p *agentProbe) emitReceived(m *envoy.Message) {
+	fields := map[string]any{"from": m.SourceSession, "event": m.EventID}
+	if p.print {
+		fields["text"] = m.Text
+	}
+	p.emit("received", fields)
+}
+
 // listen keeps one agent identity for a whole acceptance step: it sends each
 // line of in to target from this session, so a join and the leave that
 // follows it come from one Envoy session, and it prints every message the
 // session receives without replying to any. It ends at the end of in, at a
-// signal, or when the wait passes.
+// signal, or when the wait passes; an end of in at a read that failed returns
+// that read's error.
 func (p *agentProbe) listen(ctx context.Context, target string, in io.Reader) error {
 	ctx, cancel := context.WithTimeout(ctx, p.wait)
 	defer cancel()
-	lines, scanned := make(chan string), make(chan error, 1)
+	lines := make(chan string)
+	// scanErr is written before the close of lines and read after it, so the
+	// close orders the two.
+	var scanErr error
 	go func() {
 		defer close(lines)
 		scanner := bufio.NewScanner(in)
@@ -117,17 +127,15 @@ func (p *agentProbe) listen(ctx context.Context, target string, in io.Reader) er
 				return
 			}
 		}
-		scanned <- scanner.Err()
+		scanErr = scanner.Err()
 	}()
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
-		case err := <-scanned:
-			return err
 		case text, open := <-lines:
 			if !open {
-				return nil
+				return scanErr
 			}
 			if err := p.send(ctx, target, text, ""); err != nil {
 				return err
@@ -138,11 +146,7 @@ func (p *agentProbe) listen(ctx context.Context, target string, in io.Reader) er
 			}
 			p.emit("told", told)
 		case m := <-p.messages:
-			fields := map[string]any{"from": m.SourceSession, "event": m.EventID}
-			if p.print {
-				fields["text"] = m.Text
-			}
-			p.emit("received", fields)
+			p.emitReceived(m)
 		}
 	}
 }
