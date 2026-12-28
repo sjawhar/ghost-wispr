@@ -431,8 +431,8 @@ func (s *session) finish(cause error) {
 func (s *session) endLocal(cause error) {
 	s.mu.Lock()
 	first := !s.ended
+	s.ended = true // before the close decides: each Delivered then says so (AtClose)
 	s.closeLocked()
-	s.ended = true
 	s.dropAllLocked(false)
 	clear(s.calls)
 	s.mu.Unlock()
