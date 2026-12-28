@@ -105,9 +105,10 @@ func (s *SQLiteStore) PendingUnheardNotices() ([]UnheardNotice, error) {
 		if err := rows.Scan(&notice.Key, &notice.Target, &notice.EventID, &notice.Text, &queuedAt); err != nil {
 			return nil, fmt.Errorf("scan a queued unheard notice: %w", err)
 		}
-		// A row an older build queued carries no time until the open's
-		// backfill dates it, and one no clock wrote cannot be read: the zero
-		// time retires that notice rather than stopping every other.
+		// A queued_at that cannot be read is the zero time, which the
+		// notice's rule exempts from the age bound and retires after 72
+		// hours of trying (internal/voice, NewUnheardNotices), so one bad
+		// row stops no other notice.
 		if notice.QueuedAt, err = time.Parse(voiceRecordTime, queuedAt); err != nil {
 			notice.QueuedAt = time.Time{}
 		}
