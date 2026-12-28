@@ -365,20 +365,33 @@ func (r *joinRig) say(id, text string) int64 {
 	return at.UnixMilli()
 }
 
-// join is a JOIN from agent, as a delivery brings it.
+// join is a JOIN from agent with no place in the stream, as a delivery
+// brings it; such a message cannot be ordered and always applies.
 func (r *joinRig) join(agent string) {
 	r.t.Helper()
+	r.joinAt(agent, storage.MessageOrder{})
+}
+
+// joinAt is a JOIN from agent at order in the Envoy stream.
+func (r *joinRig) joinAt(agent string, order storage.MessageOrder) {
+	r.t.Helper()
 	r.envoy.lives(agent, "agent "+agent)
-	if err := r.roster.deliver(context.Background(), joinText, agent); err != nil {
-		r.t.Fatalf("JOIN from %s: %v", agent, err)
+	if err := r.roster.deliver(context.Background(), joinText, agent, order); err != nil {
+		r.t.Fatalf("JOIN from %s at %+v: %v", agent, order, err)
 	}
 }
 
-// leave is a LEAVE from agent.
+// leave is a LEAVE from agent with no place in the stream.
 func (r *joinRig) leave(agent string) {
 	r.t.Helper()
-	if err := r.roster.deliver(context.Background(), leaveText, agent); err != nil {
-		r.t.Fatalf("LEAVE from %s: %v", agent, err)
+	r.leaveAt(agent, storage.MessageOrder{})
+}
+
+// leaveAt is a LEAVE from agent at order in the Envoy stream.
+func (r *joinRig) leaveAt(agent string, order storage.MessageOrder) {
+	r.t.Helper()
+	if err := r.roster.deliver(context.Background(), leaveText, agent, order); err != nil {
+		r.t.Fatalf("LEAVE from %s at %+v: %v", agent, order, err)
 	}
 }
 

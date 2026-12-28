@@ -1175,6 +1175,20 @@ func (s *SQLiteStore) init(dbPath string) error {
 	`); err != nil {
 		return fmt.Errorf("index joined agents: %w", err)
 	}
+	// joined_agent_order: for each agent, where the newest JOIN or LEAVE the
+	// unit applied stands in the Envoy listener's stream (joined_agents.go,
+	// MessageOrder). A frame answered nak comes again after later ones, so
+	// the roster keeps the order the agent sent them in here, across a
+	// restart, and passes over a message older than the newest one applied.
+	if _, err := s.db.Exec(`
+		CREATE TABLE IF NOT EXISTS joined_agent_order (
+			agent TEXT PRIMARY KEY,
+			stream_id TEXT NOT NULL,
+			seq INTEGER NOT NULL
+		);
+	`); err != nil {
+		return fmt.Errorf("create joined agent order table: %w", err)
+	}
 
 	// A session that owed Drive a replacement before the folder ledger
 	// existed owes it for its own folder and each merged source's that has

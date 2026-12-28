@@ -70,6 +70,12 @@ CREATE TABLE erase_directories (
 	device INTEGER NOT NULL,
 	PRIMARY KEY (path, device)
 );
+CREATE TABLE joined_agent_order (
+	agent TEXT,
+	stream_id TEXT NOT NULL,
+	seq INTEGER NOT NULL,
+	PRIMARY KEY (agent)
+);
 CREATE TABLE joined_agents (
 	id INTEGER,
 	agent TEXT NOT NULL,
