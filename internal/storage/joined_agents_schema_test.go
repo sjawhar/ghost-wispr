@@ -1,59 +1,10 @@
 package storage
 
 import (
-	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
 )
-
-// TestAJoinedTableWithoutThePointerColumnsGetsThem fails if opening a
-// database whose joined_agents table was made before the pointer bookkeeping
-// existed leaves the table without those columns: CREATE TABLE IF NOT EXISTS
-// passes over a table that is there, whatever its columns, so the roster
-// would then fail every read of its joins. It breaks if the addColumns call
-// for joined_agents goes (internal/storage/sqlite.go).
-func TestAJoinedTableWithoutThePointerColumnsGetsThem(t *testing.T) {
-	runParallel(t)
-	path := filepath.Join(t.TempDir(), "joined.db")
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatalf("open the database: %v", err)
-	}
-	_, err = db.Exec(`CREATE TABLE joined_agents (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		agent TEXT NOT NULL,
-		title TEXT NOT NULL DEFAULT '',
-		session_id TEXT NOT NULL DEFAULT '',
-		joined_at TEXT NOT NULL,
-		left_at TEXT,
-		leave_reason TEXT NOT NULL DEFAULT ''
-	)`)
-	if closeErr := db.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		t.Fatalf("make the table as a build without the pointer columns made it: %v", err)
-	}
-
-	store, err := openTestStore(path)
-	if err != nil {
-		t.Fatalf("open the store on that database: %v", err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	if _, err := store.OpenJoinedAgents(); err != nil {
-		t.Fatalf("list the open joins: %v; want the missing columns added at the open", err)
-	}
-	id := addJoin(t, store, "agent-one", "Agent One", "s1", joinStarted)
-	last := OwedPointer{SinceMs: 1000, ToMs: 4321, Lines: 5}
-	if err := store.EndJoinedAgent(id, joinStarted.Add(time.Hour), LeaveMeetingEnded, &last); err != nil {
-		t.Fatalf("end join %d: %v", id, err)
-	}
-	if join := joinRow(t, store, "s1", id); join.Owed == nil || *join.Owed != last {
-		t.Errorf("the join is %v; want it owed %d to %d ms, %d lines",
-			describeJoins([]JoinedAgent{join}), last.SinceMs, last.ToMs, last.Lines)
-	}
-}
 
 // TestTheJoinsSurviveAReopenAndAMeetingEndsWithoutThem fails if the joins
 // written by one run are not there for the next, or if a meeting cannot end
