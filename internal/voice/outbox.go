@@ -7,7 +7,6 @@ import (
 	"log"
 	"maps"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
@@ -25,7 +24,10 @@ type QueuedMessage struct {
 }
 
 // MessageQueue is a store of the messages the unit owes. An Outbox reads it
-// at each round and forgets a message it owes no more.
+// at each round and forgets a message it owes no more. Its methods run
+// inside a round, so they must not call Outbox.Send: the round holds the
+// outbox's turn, which is not re-entrant, and the call would wait for its
+// own round.
 type MessageQueue interface {
 	PendingMessages() ([]QueuedMessage, error)
 	ForgetMessage(key string) error
@@ -33,7 +35,9 @@ type MessageQueue interface {
 
 // MessageSender sends one message to the Envoy session to, as a reply to
 // inReplyTo that expects no answer. key names the send: Envoy stores one
-// message for every send under one key.
+// message for every send under one key. It runs inside a round, so it must
+// not call Outbox.Send: the round holds the outbox's turn, which is not
+// re-entrant, and the call would wait for its own round.
 type MessageSender func(ctx context.Context, to, inReplyTo, text, key string) error
 
 // SendAttempt is what one send of a queued message came to. Err is nil when
@@ -50,7 +54,9 @@ type SendAttempt struct {
 // Retention decides what becomes of a message after an attempt: true keeps
 // it for a later round, false means the unit owes it no more. Each user of
 // an Outbox writes its own rule, so one queue retires by age and another by
-// what Envoy answered.
+// what Envoy answered. It runs inside a round, so it must not call
+// Outbox.Send: the round holds the outbox's turn, which is not re-entrant,
+// and the call would wait for its own round.
 type Retention func(message *QueuedMessage, attempt SendAttempt) bool
 
 // OutboxConfig wires an Outbox.
@@ -68,6 +74,11 @@ type OutboxConfig struct {
 	// A rule that compares a message's QueuedAt, which a store writes on the
 	// wall clock, with SendAttempt.At assumes this clock reads the same.
 	Clock LoopTime
+	// Go runs each retry as a piece of work, which gives the retry's Send
+	// the work's own context: the unit gives work its stop waits for and
+	// refuses once it has run (session.Manager.Go). Nil runs the retry on
+	// the timer's goroutine, with the context of the run that armed it.
+	Go func(func(context.Context))
 	// Logf is where the outbox logs; nil logs through the log package.
 	Logf func(format string, args ...any)
 }
@@ -89,17 +100,18 @@ type Outbox struct {
 	keep  Retention
 	retry time.Duration
 	clock LoopTime
+	work  func(func(context.Context))
 	logf  func(format string, args ...any)
 
-	// sending admits one round at a time, so no message is sent twice. Each
-	// caller asks for a round (asked) before it bids for one, and the round
-	// in flight runs once more for an ask that arrives while it runs, under
-	// the context of the caller that asked.
-	sending atomic.Bool
-	asked   atomic.Pointer[roundAsk]
-	// competing, when set, runs in each caller between its ask and its bid;
-	// only a test sets it, to hold a caller there while a round ends.
-	competing func()
+	// turn admits one round at a time, so no message is sent twice: a
+	// caller holds it for its own round, and a caller that finds it taken
+	// waits for it. It is a one-slot channel, so a waiter can stop waiting
+	// when its context ends, and it is apart from mu.
+	turn chan struct{}
+	// roundInFlight, when set, runs in a caller that found the turn taken,
+	// before it waits; only a test sets it, to hold the round in flight
+	// until a caller has found it.
+	roundInFlight func()
 
 	// mu guards what follows, and is never held across a send.
 	mu sync.Mutex
@@ -107,6 +119,10 @@ type Outbox struct {
 	// heard of, and open says whether that run's session is open.
 	generation uint64
 	open       bool
+	// run is the context every round of the open run runs under, and
+	// stopRun cancels it: the run's close or a newer run's open.
+	run     context.Context
+	stopRun context.CancelFunc
 	// firstTry is when the unit first sent each message it still owes, and
 	// timer is the round it has pending.
 	firstTry map[string]time.Time
@@ -127,14 +143,20 @@ func NewOutbox(cfg OutboxConfig) *Outbox {
 	if keep == nil {
 		keep = func(_ *QueuedMessage, attempt SendAttempt) bool { return attempt.Err != nil }
 	}
-	return &Outbox{queue: cfg.Queue, send: cfg.Send, keep: keep, retry: cfg.Retry, clock: clock, logf: logf,
-		firstTry: map[string]time.Time{}}
+	return &Outbox{queue: cfg.Queue, send: cfg.Send, keep: keep, retry: cfg.Retry, clock: clock, work: cfg.Go, logf: logf,
+		turn: make(chan struct{}, 1), firstTry: map[string]time.Time{}}
 }
 
 // EnvoyOpened sends what is queued, and lets every later round send: the
 // unit's Envoy session is open under run generation, which counts from one
-// (cmd/ghost-wispr, envoyLifetime). An open of a run the outbox has left
-// behind, or of one it has already seen closed, changes nothing.
+// (cmd/ghost-wispr, envoyLifetime). The run gets a context of its own, made
+// from ctx without its cancel, and every round runs under it until the run
+// closes (EnvoyClosed); ctx decides only whether this call waits for its
+// round (Send). The open of a newer run cancels the older run's context, so
+// a round of the older run that is still sending is cut off. An open of the
+// run already open keeps its context and only sends; the unit opens each run
+// once (cmd/ghost-wispr, envoyLifetime.start). An open of a run the outbox
+// has left behind, or of one it has already seen closed, changes nothing.
 func (o *Outbox) EnvoyOpened(ctx context.Context, generation uint64) {
 	if o == nil {
 		return
@@ -144,15 +166,24 @@ func (o *Outbox) EnvoyOpened(ctx context.Context, generation uint64) {
 		o.mu.Unlock()
 		return
 	}
+	if generation > o.generation {
+		if o.stopRun != nil {
+			o.stopRun()
+		}
+		o.run, o.stopRun = context.WithCancel(context.WithoutCancel(ctx))
+	}
 	o.generation, o.open = generation, true
 	o.mu.Unlock()
 	o.Send(ctx)
 }
 
 // EnvoyClosed holds every later round until a session opens again: the run
-// generation's Envoy session is closed, and no send can reach Envoy. A close
-// of a run the outbox has left behind changes nothing. It never waits for a
-// send, so the stop of the Envoy session keeps its deadline.
+// generation's Envoy session is closed, and no send can reach Envoy. It
+// stops the retry timer and cancels the run's context, so a round still
+// sending is cut off and keeps what it did not send (Send). A close of a run
+// the outbox has left behind changes nothing. It never takes the turn and
+// never waits for a send, so the stop of the Envoy session keeps its
+// deadline.
 func (o *Outbox) EnvoyClosed(generation uint64) {
 	if o == nil {
 		return
@@ -164,73 +195,70 @@ func (o *Outbox) EnvoyClosed(generation uint64) {
 	}
 	o.generation, o.open = generation, false
 	o.stopTimerLocked()
+	if o.stopRun != nil {
+		o.stopRun()
+	}
 }
 
-// Send sends each queued message and forgets what the retention rule no
-// longer keeps. While the Envoy session is closed it sends nothing, and the
-// queue keeps every message for the round after it opens. A send that fails
-// keeps its message, and each round sends it under the same key, so Envoy
-// stores it once however often it is sent. A send its context cut off keeps
-// its message whatever the rule says: the unit is stopping, not giving up.
+// Send runs a round: it sends each queued message and forgets what the
+// retention rule no longer keeps. While the Envoy session is closed it sends
+// nothing, and the queue keeps every message for the round after it opens.
+// A send that fails keeps its message, and each round sends it under the
+// same key, so Envoy stores it once however often it is sent. A send its
+// context cut off keeps its message whatever the rule says: the unit is
+// stopping, not giving up.
 //
-// One round runs at a time. A caller that finds a round in flight leaves it
-// to that round, which reads the queue once more before it ends, under that
-// caller's context: a message queued while it ran waits for no later
-// trigger, even when the stop has cut off the round in flight.
+// One round runs at a time, under the open run's context (EnvoyOpened), not
+// ctx. A caller that finds a round in flight waits for it, then runs its own
+// round. So when Send returns, a round that read the queue after the call
+// began has ended, unless ctx ended first or the session is closed. ctx
+// decides only whether the caller waits: a caller whose ctx is done when it
+// calls runs no round, and one whose ctx ends while it waits for the turn
+// stops waiting.
+//
+// Send can therefore wait for the rounds ahead of it, then runs its own.
+// Each round sends up to k owed messages, and each send is bounded by the
+// sender's own timeout: 10 s for the unit's Envoy client (cmd/ghost-wispr,
+// newEnvoyHTTP). The turn serves its waiters in no set order, so a call can
+// take (rounds ahead + 1) × k × 10 s. The rounds ahead can be the open's
+// round and the retry timer's, so with Envoy unreachable the stop can spend
+// its whole wait on them even when no meeting ends. A meeting's end at the
+// unit's stop calls Send as work the stop waits for, within the stop's 30 s
+// (cmd/ghost-wispr, shutdownWait): past it the stop goes on, and the end's
+// message stays queued for the next start. The stop then closes the Envoy
+// session, whose close cuts off every round, before it closes the store.
+//
+// A MessageSender, a Retention rule and a MessageQueue's methods run inside
+// a round and must not call Send: the turn is not re-entrant, and the call
+// would wait for its own round.
 func (o *Outbox) Send(ctx context.Context) {
-	if o == nil || o.queue == nil || o.send == nil {
+	if o == nil || o.queue == nil || o.send == nil || ctx.Err() != nil {
 		return
 	}
-	// Every caller asks before it bids. A caller that loses the bid has then
-	// asked before the round in flight gives up its turn
-	// (sending.Store(false)) and reads asked again: atomic operations happen
-	// in one order, and the lost bid saw the round still holding its turn.
-	o.ask(ctx)
-	if o.competing != nil {
-		o.competing()
-	}
-	if !o.sending.CompareAndSwap(false, true) {
-		return
-	}
-	for {
-		// No ask left means a round that ran after this caller asked has
-		// served it, so this caller runs none.
-		if ask := o.asked.Swap(nil); ask != nil {
-			o.round(ask.ctx)
+	select {
+	case o.turn <- struct{}{}:
+	default:
+		if o.roundInFlight != nil {
+			o.roundInFlight()
 		}
-		o.sending.Store(false)
-		if o.asked.Load() == nil || !o.sending.CompareAndSwap(false, true) {
+		select {
+		case o.turn <- struct{}{}:
+		case <-ctx.Done():
 			return
 		}
+	}
+	defer func() { <-o.turn }()
+	o.mu.Lock()
+	run, open := o.run, o.open
+	o.mu.Unlock()
+	if open {
+		o.round(run)
 	}
 }
 
-// roundAsk is one caller's request for a round, with the context that round
-// runs under.
-type roundAsk struct{ ctx context.Context }
-
-// ask records a caller's request for a round. A request whose context is
-// already done replaces no pending request whose context is not: the round
-// would then run under the dead context, break before it sent, and the live
-// caller's message would wait for a later trigger.
-func (o *Outbox) ask(ctx context.Context) {
-	next := &roundAsk{ctx: ctx}
-	for {
-		pending := o.asked.Load()
-		if pending != nil && ctx.Err() != nil && pending.ctx.Err() == nil {
-			return
-		}
-		if o.asked.CompareAndSwap(pending, next) {
-			return
-		}
-	}
-}
-
-// round sends what the queue holds now, once.
+// round sends what the queue holds now, once, under ctx, the open run's
+// context.
 func (o *Outbox) round(ctx context.Context) {
-	if !o.isOpen() {
-		return
-	}
 	messages, err := o.queue.PendingMessages()
 	if err != nil {
 		o.logf("voice: read the messages the unit owes: %v", err)
@@ -331,16 +359,30 @@ func (o *Outbox) forget(message *QueuedMessage) {
 // armRetry has the outbox try again after Retry when a round left messages
 // owed: the next meeting's end or the next open would otherwise be the only
 // trigger, and a send that failed once would wait for one. A round that
-// leaves nothing stops the timer, and a round the stop cut off arms none:
-// the next start sends what is still owed.
-func (o *Outbox) armRetry(ctx context.Context, left int) {
+// leaves nothing stops the timer and arms none, and so does a round that
+// ends while the session is closed. The retry calls Send as the given work
+// (OutboxConfig.Go), or else on the timer's goroutine with run, the context
+// of the run that armed it. The run's close stops the timer; a timer that
+// fires after it passes run, now done, to Send, which then sends nothing,
+// and as given work its Send runs a round only while a session is open.
+func (o *Outbox) armRetry(run context.Context, left int) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.stopTimerLocked()
-	if left == 0 || o.retry <= 0 || !o.open || ctx.Err() != nil {
+	if left == 0 || o.retry <= 0 || !o.open {
 		return
 	}
-	o.timer = o.clock.AfterFunc(o.retry, func() { o.Send(ctx) })
+	o.timer = o.clock.AfterFunc(o.retry, func() { o.goWork(run, func(ctx context.Context) { o.Send(ctx) }) })
+}
+
+// goWork runs f as the given work (OutboxConfig.Go), which gives f the
+// work's context, or else runs it at once with run.
+func (o *Outbox) goWork(run context.Context, f func(context.Context)) {
+	if o.work != nil {
+		o.work(f)
+		return
+	}
+	f(run)
 }
 
 func (o *Outbox) stopTimerLocked() {

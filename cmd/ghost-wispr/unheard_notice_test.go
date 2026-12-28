@@ -33,7 +33,7 @@ func TestAQueuedNoticeGoesOutOnTheOpenedEnvoySession(t *testing.T) {
 		}}}
 	t.Cleanup(func() { lifetime.Stop(context.Background()) })
 	agents := &unitAgents{lifetime: lifetime}
-	notices := voice.NewUnheardNotices(store, agents.noticeOnce, nil, nil)
+	notices := voice.NewUnheardNotices(store, agents.noticeOnce, nil, nil, nil)
 	wireUnheardNotices(lifetime, runNow{}, notices)
 	// Control: the notice waits while the voice has no Envoy session, and
 	// the unit still owes it.
@@ -76,7 +76,7 @@ func TestAClosedEnvoySessionHoldsTheNotices(t *testing.T) {
 		}}}
 	t.Cleanup(func() { lifetime.Stop(context.Background()) })
 	queue := &readCountingQueue{SQLiteStore: store}
-	notices := voice.NewUnheardNotices(queue, (&unitAgents{lifetime: lifetime}).noticeOnce, nil, nil)
+	notices := voice.NewUnheardNotices(queue, (&unitAgents{lifetime: lifetime}).noticeOnce, nil, nil, nil)
 	wireUnheardNotices(lifetime, runNow{}, notices)
 	lifetime.followEnabled(true)
 	waitUntil(t, "the Envoy session open", func() bool { return lifetime.current() != nil })
@@ -112,7 +112,7 @@ func TestAnOldRunsCloseLeavesTheNewSessionSending(t *testing.T) {
 			return session, nil
 		}}}
 	t.Cleanup(func() { lifetime.Stop(context.Background()) })
-	notices := voice.NewUnheardNotices(store, (&unitAgents{lifetime: lifetime}).noticeOnce, nil, nil)
+	notices := voice.NewUnheardNotices(store, (&unitAgents{lifetime: lifetime}).noticeOnce, nil, nil, nil)
 	wireUnheardNotices(lifetime, runNow{}, notices)
 	opened := make(chan uint64, 2)
 	lifetime.whenOpened(func(generation uint64) { opened <- generation })
@@ -173,7 +173,7 @@ func TestTheUnitsNoticesFollowItsEnvoySession(t *testing.T) {
 			return session, nil
 		}}}
 	t.Cleanup(func() { lifetime.Stop(context.Background()) })
-	notices := startUnheardNotices(store, &unitAgents{lifetime: lifetime}, lifetime, runNow{})
+	notices := startUnheardNotices(store, &unitAgents{lifetime: lifetime}, lifetime, runNow{}, nil)
 	// Control: the outbox holds the notice while the unit has no session.
 	notices.Send(t.Context())
 	if sends := session.sends(); len(sends) != 0 {
@@ -223,7 +223,7 @@ func TestAMeetingsEndSendsTheQueuedNoticesThroughTheStartedVoice(t *testing.T) {
 	runParallel(t)
 	store := voiceStore(t)
 	session := &adapterSession{id: "pi"}
-	notices := voice.NewUnheardNotices(store, (&unitAgents{lifetime: &envoyLifetime{run: &envoyRun{session: session}}}).noticeOnce, nil, nil)
+	notices := voice.NewUnheardNotices(store, (&unitAgents{lifetime: &envoyLifetime{run: &envoyRun{session: session}}}).noticeOnce, nil, nil, nil)
 	notices.EnvoyOpened(t.Context(), 1)
 	out := audio.NewOutput(audio.OutputConfig{Open: noSpeaker})
 	defer func() { _ = out.Close() }()

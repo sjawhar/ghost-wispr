@@ -3,6 +3,8 @@ package voice
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"slices"
 	"sync"
@@ -123,175 +125,427 @@ func TestASendHoldsNoLockTheCloseNeeds(t *testing.T) {
 	<-round
 }
 
-// TestAMessageQueuedDuringARoundGoesWithThatRound fails if a caller that
-// finds a round in flight loses its message to the next meeting's end: the
-// round in flight read the queue before that message existed, so it must
-// read it once more before it ends.
-func TestAMessageQueuedDuringARoundGoesWithThatRound(t *testing.T) {
+// TestACallerBehindARoundReturnsOnceItsMessageIsSent fails if a caller that
+// finds a round in flight returns before its message is sent: that round
+// read the queue before the message existed, so the caller must wait for it
+// and then send the message in a round of its own.
+func TestACallerBehindARoundReturnsOnceItsMessageIsSent(t *testing.T) {
 	runParallel(t)
 	queue := oneMessage()
+	var reads atomic.Int64
+	var mu sync.Mutex
 	var sent []string
-	outbox := NewOutbox(OutboxConfig{Queue: queue, Logf: t.Logf})
-	outbox.send = func(_ context.Context, to, _, _, _ string) error {
-		sent = append(sent, to)
-		if to == "agent-1" {
-			// A meeting ends while this send is in flight: its round finds
-			// this one running and leaves the new message to it.
-			queue.mu.Lock()
-			queue.rows = append(queue.rows, QueuedMessage{Key: "key-2", Target: "agent-2", InReplyTo: "evt-2", Text: "Nobody heard it."})
-			queue.mu.Unlock()
-			outbox.Send(context.Background())
-		}
-		return nil
+	sending, release := make(chan struct{}), make(chan struct{})
+	outbox := NewOutbox(OutboxConfig{Queue: readCounter{MessageQueue: queue, reads: &reads}, Logf: t.Logf,
+		Send: func(_ context.Context, _, _, _, key string) error {
+			if key == "key-1" {
+				close(sending)
+				select {
+				case <-release:
+				case <-t.Context().Done(): // the test's end lets go a send it never released
+					return t.Context().Err()
+				}
+			}
+			mu.Lock()
+			sent = append(sent, key)
+			mu.Unlock()
+			return nil
+		}})
+	found := make(chan struct{})
+	outbox.roundInFlight = func() { close(found) }
+	opened := make(chan struct{})
+	go func() { outbox.EnvoyOpened(context.Background(), 1); close(opened) }()
+	waitFor(t, sending, "the open's round to send key-1")
+	// A meeting ends while that send is in flight.
+	returned := make(chan []string, 1)
+	go func() {
+		queue.mu.Lock()
+		queue.rows = append(queue.rows, QueuedMessage{Key: "key-2", Target: "agent-2", InReplyTo: "evt-2", Text: "Nobody heard it."})
+		queue.mu.Unlock()
+		outbox.Send(context.Background())
+		mu.Lock()
+		returned <- slices.Clone(sent)
+		mu.Unlock()
+	}()
+	waitFor(t, found, "the caller to find the round in flight")
+	close(release)
+	var atReturn []string
+	select {
+	case atReturn = <-returned:
+	case <-time.After(testWait):
+		t.Fatal("the caller behind the round did not return")
 	}
-	outbox.EnvoyOpened(context.Background(), 1)
-	if len(sent) != 2 || sent[1] != "agent-2" {
-		t.Fatalf("the round sent %v, want the message queued while it ran to follow", sent)
+	waitFor(t, opened, "the open's round to end")
+	if !slices.Contains(atReturn, "key-2") {
+		t.Fatalf("when the caller's Send returned the unit had sent %v, want key-2, the message it queued", atReturn)
 	}
-	if queue.left() != 0 {
-		t.Fatalf("the queue holds %d, want nothing owed", queue.left())
+	if queue.left() != 0 || reads.Load() != 2 {
+		t.Fatalf("the unit owes %d after %d reads of the queue, want nothing owed after two: the open's round and the caller's own", queue.left(), reads.Load())
 	}
 }
 
-// TestALateCallerIsHeardWhenTheRoundEndsBesideIt fails if a caller can go
-// unheard when the round in flight ends just as it calls: the round gives up
-// its turn and finds nobody asked, in the instant before the caller asks.
-// The caller is held after it asked and before it bids until the round has
-// ended, so wherever a later change puts the ask after the bid, this caller
-// has not asked when the round looks; its message must still go with that
-// round, and the caller, once let go, must run no round of its own.
-func TestALateCallerIsHeardWhenTheRoundEndsBesideIt(t *testing.T) {
+// TestARoundRunsUnderTheOpenRunNotItsCaller fails if a round runs under its
+// caller's context instead of the open run's: the stop cancels the work the
+// open runs as (session.Manager.StopBackground) before it closes the Envoy
+// session, so that cancel must not cut off the open's send, and a meeting
+// that ends then must still have its message sent.
+func TestARoundRunsUnderTheOpenRunNotItsCaller(t *testing.T) {
 	runParallel(t)
 	queue := oneMessage()
 	var mu sync.Mutex
 	var sent []string
-	var reads atomic.Int64
-	late, release, lateDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	var lateCalls atomic.Bool
-	outbox := NewOutbox(OutboxConfig{Queue: readCounter{MessageQueue: queue, reads: &reads}, Logf: t.Logf})
-	outbox.competing = func() {
-		if lateCalls.Load() {
-			close(late)
-			<-release
-		}
-	}
-	outbox.send = func(_ context.Context, to, _, _, _ string) error {
+	sending, release := make(chan struct{}), make(chan struct{})
+	var held, cutOff atomic.Bool
+	outbox := NewOutbox(OutboxConfig{Queue: queue, Logf: t.Logf,
+		Send: func(ctx context.Context, _, _, _, key string) error {
+			if key == "key-1" && !held.Swap(true) {
+				close(sending)
+				select {
+				case <-release:
+				case <-ctx.Done():
+				case <-t.Context().Done(): // the test's end lets go a send it never released
+					return t.Context().Err()
+				}
+				if ctx.Err() != nil {
+					cutOff.Store(true)
+					return ctx.Err()
+				}
+			}
+			mu.Lock()
+			sent = append(sent, key)
+			mu.Unlock()
+			return nil
+		}})
+	found := make(chan struct{})
+	outbox.roundInFlight = func() { close(found) }
+	working, stopWork := context.WithCancel(context.Background())
+	defer stopWork()
+	opened := make(chan struct{})
+	go func() { outbox.EnvoyOpened(working, 1); close(opened) }()
+	waitFor(t, sending, "the open's round to send key-1")
+	// A meeting ends, under a context the stop does not cancel.
+	returned := make(chan []string, 1)
+	go func() {
+		queue.mu.Lock()
+		queue.rows = append(queue.rows, QueuedMessage{Key: "key-2", Target: "agent-2", InReplyTo: "evt-2", Text: "Nobody heard it."})
+		queue.mu.Unlock()
+		outbox.Send(context.WithoutCancel(working))
 		mu.Lock()
-		sent = append(sent, to)
+		returned <- slices.Clone(sent)
 		mu.Unlock()
-		if to == "agent-1" {
-			queue.mu.Lock()
-			queue.rows = append(queue.rows, QueuedMessage{Key: "key-2", Target: "agent-2", InReplyTo: "evt-2", Text: "Nobody heard it."})
-			queue.mu.Unlock()
-			lateCalls.Store(true)
-			go func() { outbox.Send(context.Background()); close(lateDone) }()
+	}()
+	waitFor(t, found, "the meeting's end to find the open's round in flight")
+	// The stop cancels the open's work; only then does the send go on.
+	stopWork()
+	close(release)
+	var atReturn []string
+	select {
+	case atReturn = <-returned:
+	case <-time.After(testWait):
+		t.Fatal("the meeting's end did not return")
+	}
+	waitFor(t, opened, "the open's round to end")
+	if cutOff.Load() {
+		t.Fatal("the cancel of the open's own context cut off its send, want the round to run under the open run")
+	}
+	if !slices.Contains(atReturn, "key-1") || !slices.Contains(atReturn, "key-2") {
+		t.Fatalf("when the end's Send returned the unit had sent %v, want key-1 and key-2", atReturn)
+	}
+}
+
+// TestANewerOpenCutsTheOlderRunsSend fails if a send of a run the unit has
+// left behind runs on after a newer run opened without a close of the older
+// one: it would hold the turn the newer run's round waits for, on a session
+// that is gone.
+func TestANewerOpenCutsTheOlderRunsSend(t *testing.T) {
+	runParallel(t)
+	queue := oneMessage()
+	var mu sync.Mutex
+	var sent []string
+	sending, giveUp := make(chan struct{}), make(chan struct{})
+	var held, cutOff atomic.Bool
+	outbox := NewOutbox(OutboxConfig{Queue: queue, Logf: t.Logf,
+		Send: func(ctx context.Context, _, _, _, key string) error {
+			if !held.Swap(true) {
+				close(sending)
+				select {
+				case <-ctx.Done():
+					cutOff.Store(true)
+					return ctx.Err()
+				case <-giveUp:
+					return errors.New("the test gave up on the first run's send")
+				}
+			}
+			mu.Lock()
+			sent = append(sent, key)
+			mu.Unlock()
+			return nil
+		}})
+	first := make(chan struct{})
+	go func() { outbox.EnvoyOpened(context.Background(), 1); close(first) }()
+	waitFor(t, sending, "the first run's round to send key-1")
+	second := make(chan struct{})
+	go func() { outbox.EnvoyOpened(context.Background(), 2); close(second) }()
+	select {
+	case <-second:
+	case <-time.After(testWait):
+		close(giveUp)
+		<-second
+		<-first
+		t.Fatal("the newer open did not cut off the older run's send")
+	}
+	waitFor(t, first, "the first run's round to end")
+	if !cutOff.Load() {
+		t.Fatal("control: the first run's send was not cut off")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(sent, []string{"key-1"}) || queue.left() != 0 {
+		t.Fatalf("the second run sent %v and the unit owes %d, want key-1 sent once and nothing owed", sent, queue.left())
+	}
+}
+
+// TestAnOpenOfTheRunAlreadyOpenKeepsItsRound fails if a second open of the
+// run already open cuts off that run's send in flight, or does not send what
+// was queued since: the run is the same, and so is its session.
+func TestAnOpenOfTheRunAlreadyOpenKeepsItsRound(t *testing.T) {
+	runParallel(t)
+	queue := oneMessage()
+	var mu sync.Mutex
+	var sent []string
+	sending, release := make(chan struct{}), make(chan struct{})
+	var held, cutOff atomic.Bool
+	outbox := NewOutbox(OutboxConfig{Queue: queue, Logf: t.Logf,
+		Send: func(ctx context.Context, _, _, _, key string) error {
+			if key == "key-1" && !held.Swap(true) {
+				close(sending)
+				select {
+				case <-release:
+				case <-ctx.Done():
+				case <-t.Context().Done(): // the test's end lets go a send it never released
+					return t.Context().Err()
+				}
+				if ctx.Err() != nil {
+					cutOff.Store(true)
+					return ctx.Err()
+				}
+			}
+			mu.Lock()
+			sent = append(sent, key)
+			mu.Unlock()
+			return nil
+		}})
+	found := make(chan struct{})
+	outbox.roundInFlight = func() { close(found) }
+	opened := make(chan struct{})
+	go func() { outbox.EnvoyOpened(context.Background(), 1); close(opened) }()
+	waitFor(t, sending, "the open's round to send key-1")
+	queue.mu.Lock()
+	queue.rows = append(queue.rows, QueuedMessage{Key: "key-2", Target: "agent-2", InReplyTo: "evt-2", Text: "Nobody heard it."})
+	queue.mu.Unlock()
+	returned := make(chan []string, 1)
+	go func() {
+		outbox.EnvoyOpened(context.Background(), 1)
+		mu.Lock()
+		returned <- slices.Clone(sent)
+		mu.Unlock()
+	}()
+	// The second open has passed its own run's check once it finds the
+	// round in flight.
+	waitFor(t, found, "the second open to find the round in flight")
+	close(release)
+	var atReturn []string
+	select {
+	case atReturn = <-returned:
+	case <-time.After(testWait):
+		t.Fatal("the second open did not return")
+	}
+	waitFor(t, opened, "the first open's round to end")
+	if cutOff.Load() {
+		t.Fatal("the second open of run 1 cut off that run's send in flight, want the run kept")
+	}
+	if !slices.Equal(atReturn, []string{"key-1", "key-2"}) || queue.left() != 0 {
+		t.Fatalf("when the second open returned the unit had sent %v and owed %d, want key-1 then key-2 and nothing owed", atReturn, queue.left())
+	}
+}
+
+// TestADoneCallerSendsNothing fails if a caller whose context is already
+// done when it calls runs a round: a retry timer that fires after the stop
+// would read the queue, and send, though nothing waits for it.
+func TestADoneCallerSendsNothing(t *testing.T) {
+	runParallel(t)
+	queue := &countingMessages{}
+	var sends atomic.Int64
+	outbox := NewOutbox(OutboxConfig{Queue: queue, Logf: t.Logf,
+		Send: func(context.Context, string, string, string, string) error { sends.Add(1); return nil }})
+	outbox.EnvoyOpened(context.Background(), 1)
+	if queue.reads != 1 || sends.Load() != 0 {
+		t.Fatalf("control: the open read the empty queue %d times and sent %d, want one read and no send", queue.reads, sends.Load())
+	}
+	queue.mu.Lock()
+	queue.rows = append(queue.rows, QueuedMessage{Key: "key-1", Target: "agent-1", InReplyTo: "evt-1", Text: "Nobody heard it."})
+	queue.mu.Unlock()
+	done, cancel := context.WithCancel(context.Background())
+	cancel()
+	outbox.Send(done)
+	if queue.reads != 1 || sends.Load() != 0 || queue.left() != 1 {
+		t.Fatalf("a caller whose context was done read the queue %d more times and sent %d, and the unit owes %d; want no read, no send and the message kept", queue.reads-1, sends.Load(), queue.left())
+	}
+	// Control: a live caller sends it.
+	outbox.Send(context.Background())
+	if sends.Load() != 1 || queue.left() != 0 {
+		t.Fatalf("control: a live caller sent %d and left %d owed, want the message sent", sends.Load(), queue.left())
+	}
+}
+
+// TestAWaiterWhoseContextEndsStopsWaiting fails if a caller whose context
+// ends while it waits for the round in flight keeps waiting: the stop that
+// ended it would wait out that round, and then the caller's own.
+func TestAWaiterWhoseContextEndsStopsWaiting(t *testing.T) {
+	runParallel(t)
+	var reads atomic.Int64
+	sending, release := make(chan struct{}), make(chan struct{})
+	outbox := NewOutbox(OutboxConfig{Queue: readCounter{MessageQueue: oneMessage(), reads: &reads}, Logf: t.Logf,
+		Send: func(context.Context, string, string, string, string) error {
+			close(sending)
 			select {
-			case <-late:
-			case <-time.After(testWait):
-				t.Error("the late caller did not reach its bid")
+			case <-release:
+			case <-t.Context().Done(): // the test's end lets go a send it never released
+				return t.Context().Err()
+			}
+			return nil
+		}})
+	found := make(chan struct{})
+	outbox.roundInFlight = func() { close(found) }
+	opened := make(chan struct{})
+	go func() { outbox.EnvoyOpened(context.Background(), 1); close(opened) }()
+	waitFor(t, sending, "the open's round to send key-1")
+	waiting, stopWaiting := context.WithCancel(context.Background())
+	waited := make(chan struct{})
+	go func() { outbox.Send(waiting); close(waited) }()
+	waitFor(t, found, "the waiter to find the round in flight")
+	stopWaiting()
+	select {
+	case <-waited:
+	case <-time.After(testWait):
+		close(release)
+		<-waited
+		<-opened
+		t.Fatal("a waiter whose context ended kept waiting for the round in flight")
+	}
+	close(release)
+	waitFor(t, opened, "the open's round to end")
+	if reads.Load() != 1 {
+		t.Fatalf("the queue was read %d times, want once: the open's round, and no round for the waiter that stopped", reads.Load())
+	}
+}
+
+// TestARetryRunsAsTheGivenWork fails if a retry round runs outside the work
+// the outbox was given (OutboxConfig.Go): the unit gives work its stop waits
+// for and refuses once it has run, so a retry outside it could write the
+// store while it closes.
+func TestARetryRunsAsTheGivenWork(t *testing.T) {
+	runParallel(t)
+	clock := fakeclock.New(t, loopBase)
+	const retry = 5 * time.Minute
+	var works, sends, outside atomic.Int64
+	var inside, opened atomic.Bool
+	outbox := NewOutbox(OutboxConfig{Queue: oneMessage(), Clock: clock, Retry: retry, Logf: t.Logf,
+		Send: func(context.Context, string, string, string, string) error {
+			sends.Add(1)
+			if opened.Load() && !inside.Load() {
+				outside.Add(1)
+			}
+			return errors.New("the listener did not answer")
+		},
+		Go: func(f func(context.Context)) {
+			works.Add(1)
+			inside.Store(true)
+			defer inside.Store(false)
+			f(context.Background())
+		}})
+	t.Cleanup(func() { outbox.EnvoyClosed(^uint64(0)) })
+	outbox.EnvoyOpened(context.Background(), 1)
+	if sends.Load() != 1 || works.Load() != 0 {
+		t.Fatalf("control: the open sent %d and ran %d pieces of work, want one failed send and no work", sends.Load(), works.Load())
+	}
+	opened.Store(true)
+	clock.Advance(retry)
+	if works.Load() != 1 || sends.Load() != 2 || outside.Load() != 0 {
+		t.Fatalf("after the retry the outbox ran %d pieces of work and sent %d in all, %d of them outside the work; want the retry's send inside one piece of work", works.Load(), sends.Load(), outside.Load())
+	}
+}
+
+// TestManyCallersLoseNoMessageAndSendNoneTwice fails if, among many callers
+// at once whose contexts are live, already done or cancelled at random, a
+// message a live caller queued is still owed once every caller has
+// returned, or any message is sent twice.
+func TestManyCallersLoseNoMessageAndSendNoneTwice(t *testing.T) {
+	runParallel(t)
+	const rounds, callers = 20, 64
+	seed := uint64(time.Now().UnixNano())
+	t.Logf("seed %d", seed)
+	random := rand.New(rand.NewPCG(seed, seed))
+	for round := range rounds {
+		queue := &heldMessages{}
+		var mu sync.Mutex
+		sends := map[string]int{}
+		outbox := NewOutbox(OutboxConfig{Queue: queue, Logf: t.Logf,
+			Send: func(_ context.Context, _, _, _, key string) error {
+				// A send takes a while, so callers find rounds in flight.
+				time.Sleep(100 * time.Microsecond)
+				mu.Lock()
+				sends[key]++
+				mu.Unlock()
+				return nil
+			}})
+		outbox.EnvoyOpened(context.Background(), 1)
+		start := make(chan struct{})
+		var returned sync.WaitGroup
+		live := map[string]bool{}
+		for i := range callers {
+			key := fmt.Sprintf("key-%d-%d", round, i)
+			ctx, cancel := context.WithCancel(context.Background())
+			kind, delay := random.IntN(3), time.Duration(random.IntN(2000))*time.Microsecond
+			switch kind {
+			case 0:
+				live[key] = true
+			case 1:
+				cancel()
+			}
+			returned.Add(1)
+			go func() {
+				defer returned.Done()
+				defer cancel()
+				<-start
+				if kind == 2 {
+					go func() { time.Sleep(delay); cancel() }()
+				}
+				queue.mu.Lock()
+				queue.rows = append(queue.rows, QueuedMessage{Key: key, Target: "agent-1", InReplyTo: "evt-1", Text: "Nobody heard it."})
+				queue.mu.Unlock()
+				outbox.Send(ctx)
+			}()
+		}
+		close(start)
+		allReturned := make(chan struct{})
+		go func() { returned.Wait(); close(allReturned) }()
+		waitFor(t, allReturned, "every caller to return")
+		mu.Lock()
+		for key := range live {
+			if sends[key] != 1 {
+				t.Errorf("round %d: a live caller's %s was sent %d times by the time every caller returned, want once", round, key, sends[key])
 			}
 		}
-		return nil
-	}
-	outbox.EnvoyOpened(context.Background(), 1)
-	mu.Lock()
-	ended := slices.Clone(sent)
-	mu.Unlock()
-	close(release)
-	select {
-	case <-lateDone:
-	case <-time.After(testWait):
-		t.Fatal("the late caller did not return")
-	}
-	if !slices.Equal(ended, []string{"agent-1", "agent-2"}) {
-		t.Fatalf("the round ended having sent %v, want the late caller's message to follow in that round", ended)
-	}
-	if reads.Load() != 2 {
-		t.Fatalf("the queue was read %d times, want two: the round's and its read for the late caller, and none by the caller it served", reads.Load())
-	}
-}
-
-// TestTheStopsCutOffRoundStillSendsALiveCallersMessage fails if a message
-// waits for a later trigger because the round it was left to is the one the
-// stop cut off: a meeting that ends as the unit stops asks under a context
-// the stop does not cancel, so its notice must go while the Envoy session is
-// still open.
-func TestTheStopsCutOffRoundStillSendsALiveCallersMessage(t *testing.T) {
-	runParallel(t)
-	queue := oneMessage()
-	stopping, stop := context.WithCancel(context.Background())
-	var sent []string
-	cutOff := false
-	outbox := NewOutbox(OutboxConfig{Queue: queue, Logf: t.Logf})
-	outbox.send = func(ctx context.Context, to, _, _, _ string) error {
-		if !cutOff {
-			cutOff = true
-			stop()
-			queue.mu.Lock()
-			queue.rows = append(queue.rows, QueuedMessage{Key: "key-2", Target: "agent-2", InReplyTo: "evt-2", Text: "Nobody heard it."})
-			queue.mu.Unlock()
-			outbox.Send(context.WithoutCancel(stopping))
-			return ctx.Err()
+		for key, n := range sends {
+			if n > 1 {
+				t.Errorf("round %d: %s was sent %d times, want once at most", round, key, n)
+			}
 		}
-		sent = append(sent, to)
-		return nil
-	}
-	outbox.EnvoyOpened(stopping, 1)
-	if !slices.Equal(sent, []string{"agent-1", "agent-2"}) || queue.left() != 0 {
-		t.Fatalf("after the stop cut off its round the unit sent %v and owes %d, want both messages sent for the caller the stop did not cut off", sent, queue.left())
-	}
-}
-
-// TestACutOffCallerTakesNoRoundFromALiveOne fails if a caller whose context
-// is already done, such as a retry timer that fires after the stop, takes
-// over the round a live caller asked for: that round would break before it
-// sent the live caller's message.
-func TestACutOffCallerTakesNoRoundFromALiveOne(t *testing.T) {
-	runParallel(t)
-	queue := oneMessage()
-	stopped, stop := context.WithCancel(context.Background())
-	stop()
-	var sent []string
-	outbox := NewOutbox(OutboxConfig{Queue: queue, Logf: t.Logf})
-	outbox.send = func(_ context.Context, to, _, _, _ string) error {
-		sent = append(sent, to)
-		if to == "agent-1" {
-			queue.mu.Lock()
-			queue.rows = append(queue.rows, QueuedMessage{Key: "key-2", Target: "agent-2", InReplyTo: "evt-2", Text: "Nobody heard it."})
-			queue.mu.Unlock()
-			outbox.Send(context.Background())
-			outbox.Send(stopped)
+		mu.Unlock()
+		if t.Failed() {
+			return
 		}
-		return nil
-	}
-	outbox.EnvoyOpened(context.Background(), 1)
-	if !slices.Equal(sent, []string{"agent-1", "agent-2"}) || queue.left() != 0 {
-		t.Fatalf("the round sent %v and the queue owes %d, want the live caller's message sent", sent, queue.left())
-	}
-}
-
-// TestARoundTheStopCutOffArmsNoRetry fails if a round whose context the
-// stop has cancelled arms a retry: under that context every later round
-// breaks before it sends and arms another, so the timer would read the
-// queue every retry period until the process exits.
-func TestARoundTheStopCutOffArmsNoRetry(t *testing.T) {
-	runParallel(t)
-	queue := &countingMessages{heldMessages: *oneMessage()}
-	clock := fakeclock.New(t, loopBase)
-	var sends int
-	const retry = 5 * time.Minute
-	outbox := NewOutbox(OutboxConfig{Queue: queue, Clock: clock, Retry: retry, Logf: t.Logf,
-		Send: func(context.Context, string, string, string, string) error { sends++; return nil }})
-	t.Cleanup(func() { outbox.EnvoyClosed(^uint64(0)) })
-	stopping, stop := context.WithCancel(context.Background())
-	stop()
-	outbox.EnvoyOpened(stopping, 1)
-	if queue.reads != 1 || sends != 0 || queue.left() != 1 {
-		t.Fatalf("control: the cut-off round read %d times, sent %d and left %d, want one read, no send and the message kept", queue.reads, sends, queue.left())
-	}
-	clock.Advance(10 * retry)
-	if queue.reads != 1 {
-		t.Fatalf("after the stop the unit read the queue %d more times, want none", queue.reads-1)
 	}
 }
 

@@ -1953,7 +1953,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		// start's recovery queued wait for that open, so the wiring comes
 		// before it.
 		agents := newUnitAgents(&cfg, voiceEnvoy, appLogger)
-		notices := startUnheardNotices(store, agents, voiceEnvoy, manager)
+		notices := startUnheardNotices(store, agents, voiceEnvoy, manager, nil)
 		followVoiceEnabled(&voiceHooks, voiceEnvoy)(&cfg)
 		onConfigChange(cfgStore, followVoiceEnabled(&voiceHooks, voiceEnvoy))
 		// The live transcription asks for no_delay only while the meeting voice

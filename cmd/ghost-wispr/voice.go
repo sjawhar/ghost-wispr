@@ -280,12 +280,16 @@ func wireUnheardNotices(envoySession *envoyLifetime, work interface {
 // startUnheardNotices is the unit's outbox of the notices store owes the
 // agents whose held messages the room never heard: it sends through agents'
 // Envoy session under the queue's own key, and follows each run of that
-// session (wireUnheardNotices). The exchange loop gets the same outbox, so a
-// meeting's end sends what its write queued (startVoice, LoopConfig.Unheard).
+// session (wireUnheardNotices). Its retries run as work (work.Go): the
+// unit's work is the session manager's, so the stop waits for a retry in
+// flight and starts none once it has stopped that work (backgroundWork).
+// The exchange loop gets the same outbox, so a meeting's end sends what its
+// write queued (startVoice, LoopConfig.Unheard). A nil clock is the wall
+// clock, which the unit runs on; a test gives its own.
 func startUnheardNotices(store voice.NoticeStore, agents *unitAgents, envoySession *envoyLifetime, work interface {
 	Go(func(context.Context))
-}) *voice.Outbox {
-	notices := voice.NewUnheardNotices(store, agents.noticeOnce, nil, nil)
+}, clock voice.LoopTime) *voice.Outbox {
+	notices := voice.NewUnheardNotices(store, agents.noticeOnce, clock, work.Go, nil)
 	wireUnheardNotices(envoySession, work, notices)
 	return notices
 }

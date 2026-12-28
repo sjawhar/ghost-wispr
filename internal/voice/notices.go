@@ -1,6 +1,7 @@
 package voice
 
 import (
+	"context"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/storage"
@@ -38,8 +39,10 @@ const unheardNoticeRetry = 5 * time.Minute
 // NewUnheardNotices is the outbox of the notices store owes, sent through
 // send. A notice is kept while its send fails and dropped once Envoy has
 // stored it or the unit has been trying for unheardNoticeKept. A nil clock
-// is the wall clock, which the unit runs on; a test gives its own.
-func NewUnheardNotices(store NoticeStore, send MessageSender, clock LoopTime, logf func(format string, args ...any)) *Outbox {
+// is the wall clock, which the unit runs on; a test gives its own. goWork
+// runs each retry as a piece of work (OutboxConfig.Go); nil runs it on the
+// timer's goroutine.
+func NewUnheardNotices(store NoticeStore, send MessageSender, clock LoopTime, goWork func(func(context.Context)), logf func(format string, args ...any)) *Outbox {
 	return NewOutbox(OutboxConfig{
 		Queue: noticeQueue{store: store},
 		Send:  send,
@@ -58,6 +61,7 @@ func NewUnheardNotices(store NoticeStore, send MessageSender, clock LoopTime, lo
 		},
 		Retry: unheardNoticeRetry,
 		Clock: clock,
+		Go:    goWork,
 		Logf:  logf,
 	})
 }

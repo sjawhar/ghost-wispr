@@ -5,6 +5,9 @@ import (
 	"errors"
 	"net/http"
 	"path/filepath"
+	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -94,7 +97,7 @@ func openNotices(t *testing.T, store NoticeStore, envoy *noticeEnvoy) *Outbox {
 // gate closes when the test ends, so no retry round outlives it.
 func openNoticesOn(t *testing.T, store NoticeStore, envoy *noticeEnvoy, clock LoopTime) *Outbox {
 	t.Helper()
-	notices := NewUnheardNotices(store, envoy.send, clock, t.Logf)
+	notices := NewUnheardNotices(store, envoy.send, clock, nil, t.Logf)
 	t.Cleanup(func() { notices.EnvoyClosed(^uint64(0)) })
 	notices.EnvoyOpened(context.Background(), 1)
 	return notices
@@ -285,27 +288,133 @@ func TestTheShutdownsEndStillSendsItsNotices(t *testing.T) {
 	}
 }
 
-// TestASendCutOffKeepsItsNotice fails if a send the stop cut off is taken
-// for a notice the agent will never want: the unit is stopping, not giving
+// TestTheShutdownsEndWaitsForTheRoundInFlight fails if the notice of the
+// meeting the shutdown ends is left to a round already in flight: that round
+// read the queue before the end's write, and the stop has cancelled the work
+// it runs as. The end's send must wait for it, then send the notice itself
+// before it returns, while the unit's Envoy session is still open.
+func TestTheShutdownsEndWaitsForTheRoundInFlight(t *testing.T) {
+	runParallel(t)
+	store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
+	// An earlier meeting's notice is the one the open's round is sending.
+	recordMeeting(t, store, "sess-0")
+	holdAgentMessage(t, store, "sess-0", "agent-0", "evt-0")
+	endMeeting(t, store, "sess-0")
+	recordMeeting(t, store, "sess-1")
+	holdAgentMessage(t, store, "sess-1", "agent-1", "evt-1")
+	var mu sync.Mutex
+	var stored []string
+	sending, release := make(chan struct{}), make(chan struct{})
+	var held atomic.Bool
+	notices := NewUnheardNotices(store, func(_ context.Context, to, _, _, _ string) error {
+		if to == "agent-0" && !held.Swap(true) {
+			close(sending)
+			select {
+			case <-release:
+			case <-t.Context().Done(): // the test's end lets go a send it never released
+				return t.Context().Err()
+			}
+		}
+		mu.Lock()
+		stored = append(stored, to)
+		mu.Unlock()
+		return nil
+	}, nil, nil, t.Logf)
+	found := make(chan struct{})
+	notices.roundInFlight = func() { close(found) }
+	t.Cleanup(func() { notices.EnvoyClosed(^uint64(0)) })
+	working, stopWork := context.WithCancel(context.Background())
+	opened := make(chan struct{})
+	go func() { notices.EnvoyOpened(working, 1); close(opened) }()
+	waitFor(t, sending, "the open's round to send agent-0's notice")
+	// The stop cancels the work the open runs as, closes the voice and ends
+	// the meeting.
+	stopWork()
+	loop := NewLoop(&LoopConfig{Recorder: store, Unheard: notices})
+	loop.Close()
+	endMeeting(t, store, "sess-1")
+	returned := make(chan []string, 1)
+	go func() {
+		loop.SessionEnded("sess-1")
+		mu.Lock()
+		returned <- slices.Clone(stored)
+		mu.Unlock()
+	}()
+	waitFor(t, found, "the end's send to find the open's round in flight")
+	close(release)
+	var atReturn []string
+	select {
+	case atReturn = <-returned:
+	case <-time.After(testWait):
+		t.Fatal("the end did not return")
+	}
+	waitFor(t, opened, "the open's round to end")
+	if !slices.Contains(atReturn, "agent-1") {
+		t.Fatalf("when the end returned the unit had stored %v, want agent-1's notice among them", atReturn)
+	}
+	if owed := owedNotices(t, store); len(owed) != 0 {
+		t.Fatalf("the store still owes %v, want none", owed)
+	}
+}
+
+// readCountingNotices is a notice store that counts the reads of its queue.
+type readCountingNotices struct {
+	*storage.SQLiteStore
+	reads atomic.Int64
+}
+
+func (s *readCountingNotices) PendingUnheardNotices() ([]storage.UnheardNotice, error) {
+	s.reads.Add(1)
+	return s.SQLiteStore.PendingUnheardNotices()
+}
+
+// TestTheCloseCutsTheRoundInFlightAndKeepsItsMessage fails if a send in
+// flight runs on once the unit's Envoy session has closed, if the send the
+// close cut off is taken for a notice the agent will never want, or if
+// anything reads the queue after the close. The unit is stopping, not giving
 // up, and the next start owes the notice.
-func TestASendCutOffKeepsItsNotice(t *testing.T) {
+func TestTheCloseCutsTheRoundInFlightAndKeepsItsMessage(t *testing.T) {
 	runParallel(t)
 	store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
 	recordMeeting(t, store, "sess-1")
 	holdAgentMessage(t, store, "sess-1", "agent-1", "evt-1")
 	endMeeting(t, store, "sess-1")
-	envoyFake := &noticeEnvoy{fail: context.Canceled}
+	queue := &readCountingNotices{SQLiteStore: store}
 	clock := fakeclock.New(t, loopBase)
-	notices := NewUnheardNotices(store, envoyFake.send, clock, t.Logf)
+	sending, giveUp := make(chan struct{}), make(chan struct{})
+	var sends atomic.Int64
+	notices := NewUnheardNotices(queue, func(ctx context.Context, _, _, _, _ string) error {
+		sends.Add(1)
+		// The close comes long past the time the unit keeps a notice, so
+		// only the rule for a send cut off can keep it.
+		clock.Advance(2 * unheardNoticeKept)
+		close(sending)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-giveUp:
+			return errors.New("the test gave up on the send")
+		}
+	}, clock, nil, t.Logf)
 	t.Cleanup(func() { notices.EnvoyClosed(^uint64(0)) })
-	stopping, stop := context.WithCancel(context.Background())
-	stop()
-	notices.EnvoyOpened(stopping, 1)
-	// Even past the time the unit keeps a notice, a cut-off send keeps it.
-	clock.Advance(2 * unheardNoticeKept)
-	notices.Send(stopping)
+	opened := make(chan struct{})
+	go func() { notices.EnvoyOpened(context.Background(), 1); close(opened) }()
+	waitFor(t, sending, "the open's round to send the notice")
+	notices.EnvoyClosed(1)
+	select {
+	case <-opened:
+	case <-time.After(testWait):
+		close(giveUp)
+		<-opened
+		t.Fatal("the close did not cut off the send in flight")
+	}
 	if owed := owedNotices(t, store); len(owed) != 1 {
-		t.Fatalf("the stop left %v queued, want the notice for the next start", owed)
+		t.Fatalf("the close left %v queued, want the notice kept for the next start", owed)
+	}
+	reads := queue.reads.Load()
+	clock.Advance(10 * unheardNoticeRetry)
+	if queue.reads.Load() != reads || sends.Load() != 1 {
+		t.Fatalf("after the close the unit read the queue %d more times and sent %d more, want none", queue.reads.Load()-reads, sends.Load()-1)
 	}
 }
 
@@ -506,7 +615,7 @@ func TestARecoveredSessionsHeldMessageGetsANoticeOnceEnvoyOpens(t *testing.T) {
 		t.Fatalf("the start recovered %v, %v; want the one meeting", ids, err)
 	}
 	envoy := &noticeEnvoy{}
-	notices := NewUnheardNotices(store, envoy.send, nil, t.Logf)
+	notices := NewUnheardNotices(store, envoy.send, nil, nil, t.Logf)
 	notices.Send(context.Background())
 	if len(envoy.sends) != 0 {
 		t.Fatalf("the notice went out before the Envoy session opened: %v", envoy.sends)
