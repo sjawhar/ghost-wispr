@@ -52,16 +52,16 @@ func (s *sideCalls) hold() (release func()) {
 	})
 }
 
-func (s *sideCalls) SessionStarted(string, uint64) { s.note("SessionStarted") }
-func (s *sideCalls) SessionEnded(string)           { s.note("SessionEnded") }
-func (s *sideCalls) BeforeSessionEnd(string)       { s.note("BeforeSessionEnd") }
-func (s *sideCalls) EnabledChanged()               { s.note("EnabledChanged") }
-func (s *sideCalls) SessionsDeleted([]string)      { s.note("SessionsDeleted") }
-func (s *sideCalls) SegmentsDeleted(string)        { s.note("SegmentsDeleted") }
-func (s *sideCalls) GateClosed(int)                { s.note("GateClosed") }
-func (s *sideCalls) Stop(string)                   { s.note("Stop") }
-func (s *sideCalls) Started()                      { s.note("Started") }
-func (s *sideCalls) RedCheckFailed()               { s.note("RedCheckFailed") }
+func (s *sideCalls) SessionStarted(string, uint64)            { s.note("SessionStarted") }
+func (s *sideCalls) SessionEnded(string)                      { s.note("SessionEnded") }
+func (s *sideCalls) BeforeSessionEnd(string, <-chan struct{}) { s.note("BeforeSessionEnd") }
+func (s *sideCalls) EnabledChanged()                          { s.note("EnabledChanged") }
+func (s *sideCalls) SessionsDeleted([]string)                 { s.note("SessionsDeleted") }
+func (s *sideCalls) SegmentsDeleted(string)                   { s.note("SegmentsDeleted") }
+func (s *sideCalls) GateClosed(int)                           { s.note("GateClosed") }
+func (s *sideCalls) Stop(string)                              { s.note("Stop") }
+func (s *sideCalls) Started()                                 { s.note("Started") }
+func (s *sideCalls) RedCheckFailed()                          { s.note("RedCheckFailed") }
 func (s *sideCalls) OnTranscript(*voice.Transcript) {
 	s.note("OnTranscript")
 }

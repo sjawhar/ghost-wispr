@@ -33,7 +33,7 @@ func (f *forgetting) SessionEnded(id string) {
 	f.ended = append(f.ended, id)
 }
 
-func (f *forgetting) BeforeSessionEnd(id string) {
+func (f *forgetting) BeforeSessionEnd(id string, _ <-chan struct{}) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.ending = append(f.ending, id)

@@ -528,8 +528,13 @@ const sessionEndFlushWait = 5 * time.Second
 // on, with a warning that names the session, and a message whose clear has
 // not run gets its notice. It does not wait once the loop has closed, as at
 // a stop, which closes the voice before it ends the meeting: the loop's
-// close runs the record writes it queued (Close).
-func (l *Loop) BeforeSessionEnd(sessionID string) {
+// close runs the record writes it queued (Close). Nor does it wait once cut
+// closes, which the unit closes when a resume, or a hold's release, waits for
+// the pause this end settles: the gate stays closed until the end is done, so
+// capture starting again waits on nothing of the voice's, and no word spoken
+// after a resume's press is dropped at the closed gate for it. A nil cut
+// never closes.
+func (l *Loop) BeforeSessionEnd(sessionID string, cut <-chan struct{}) {
 	flushed, expired := make(chan struct{}), make(chan struct{})
 	timer := l.after(sessionEndFlushWait, func() { close(expired) })
 	defer timer.Stop()
@@ -540,6 +545,8 @@ func (l *Loop) BeforeSessionEnd(sessionID string) {
 		l.logf("voice: warning: the end of session %s went on after %v, before the loop's queued record writes ran", sessionID, sessionEndFlushWait)
 	case <-l.ctx.Done():
 		l.logf("voice: warning: the end of session %s did not wait for the loop: the loop has closed, and its close runs the record writes it queued", sessionID)
+	case <-cut:
+		l.logf("voice: warning: the end of session %s did not wait for the loop's queued record writes: capture waits for the end to start again", sessionID)
 	}
 }
 

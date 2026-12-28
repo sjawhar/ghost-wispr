@@ -177,6 +177,8 @@ type captureGate struct {
 	resumed         chan struct{} // closed while the gate is open
 	closing         chan struct{} // closed while the gate is closed
 	settled         chan struct{} // closed once the latest closing has settled
+	endWait         chan struct{} // closed once an opening waits for the latest closing to settle (cutEndWait): its meeting's end stops waiting for the voice (endWaitFor)
+	endWaitCut      bool          // endWait is closed
 	writing         int           // writes that passed the gate and are still running
 	writesDone      *sync.Cond    // signalled (with mu) when a write finishes
 	// stopCtx is the app's context, which ends as the shutdown begins: no
@@ -517,6 +519,7 @@ func (g *captureGate) closeGate() {
 	close(g.closing)
 	settled := make(chan struct{})
 	g.settled = settled
+	g.endWait, g.endWaitCut = make(chan struct{}), false
 	g.mu.Unlock()
 	if g.onClosed != nil {
 		g.onClosed(closings)
@@ -762,6 +765,36 @@ func (g *captureGate) startOpening(closing int, settled <-chan struct{}, forLigh
 	g.background.Go(func(ctx context.Context) { g.openAfter(ctx, closing, settled, forLight) })
 }
 
+// cutEndWait tells the end of the meeting that closing number closing paused
+// that an opening waits for it: the end then does not wait for the voice's
+// queued record writes (voice.Loop.BeforeSessionEnd), so a resume does not
+// wait on that wait, and the words spoken after the press are not dropped at
+// the closed gate meanwhile.
+func (g *captureGate) cutEndWait(closing int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closings == closing && g.endWait != nil && !g.endWaitCut {
+		close(g.endWait)
+		g.endWaitCut = true
+	}
+}
+
+// endWaitFor is the channel that also ends a meeting's wait for the voice
+// before its clearing write (voice.Loop.BeforeSessionEnd): while the gate is
+// closed, the latest closing's, which closes once an opening waits for that
+// closing to settle (cutEndWait). While the gate is open it is nil, which
+// never closes: an end with the gate open, as an idle meeting's, keeps its
+// whole wait, and the words spoken meanwhile pass the gate and wait in the
+// session's buffer.
+func (g *captureGate) endWaitFor() <-chan struct{} {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.closed {
+		return nil
+	}
+	return g.endWait
+}
+
 // openAfter opens the gate once closing number closing has settled, if the
 // switch is still on, neither the light nor the call's link holds it, and no
 // later closing has happened. forLight says a hold's release asked
@@ -778,6 +811,7 @@ func (g *captureGate) startOpening(closing int, settled <-chan struct{}, forLigh
 // which Stop takes. An opening that opens nothing after its red check
 // succeeded ends the hold that check took (afterGateOpen).
 func (g *captureGate) openAfter(ctx context.Context, closing int, settled <-chan struct{}, forLight bool) {
+	g.cutEndWait(closing)
 	select {
 	case <-settled:
 	case <-ctx.Done():

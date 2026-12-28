@@ -30,7 +30,7 @@ import (
 type voiceControl interface {
 	SessionStarted(sessionID string, seq uint64)
 	SessionEnded(sessionID string)
-	BeforeSessionEnd(sessionID string)
+	BeforeSessionEnd(sessionID string, cut <-chan struct{})
 	EnabledChanged()
 	SessionsDeleted(sessionIDs []string)
 	SegmentsDeleted(sessionID string)
@@ -54,6 +54,10 @@ type voiceControl interface {
 type voiceLink struct {
 	mu sync.RWMutex
 	v  voiceControl
+	// endWait gives what ends a meeting's wait for the voice before its
+	// clearing write besides the wait's own bound (captureGate.endWaitFor);
+	// nil gives nothing.
+	endWait func() <-chan struct{}
 }
 
 func (l *voiceLink) set(v voiceControl) {
@@ -66,6 +70,13 @@ func (l *voiceLink) get() voiceControl {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	return l.v
+}
+
+// setEndWait sets endWait.
+func (l *voiceLink) setEndWait(endWait func() <-chan struct{}) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.endWait = endWait
 }
 
 // GateClosed stops the voice on every capture gate closing: a pause or a
@@ -167,11 +178,20 @@ func (l *voiceLink) SessionEnded(sessionID string) {
 
 // BeforeSessionEnd waits, a bounded time, for the voice's queued record
 // writes, before the end's clearing write decides which held messages get a
-// notice; with the voice off, it does nothing.
+// notice, and not once capture waits for the end to start again
+// (captureGate.endWaitFor); with the voice off, it does nothing.
 func (l *voiceLink) BeforeSessionEnd(sessionID string) {
-	if v := l.get(); v != nil {
-		v.BeforeSessionEnd(sessionID)
+	l.mu.RLock()
+	v, endWait := l.v, l.endWait
+	l.mu.RUnlock()
+	if v == nil {
+		return
 	}
+	var cut <-chan struct{}
+	if endWait != nil {
+		cut = endWait()
+	}
+	v.BeforeSessionEnd(sessionID, cut)
 }
 
 // SessionsDeleted forgets deleted sessions.
@@ -205,12 +225,14 @@ func (l *voiceLink) RedCheckFailed() {
 // wireVoiceToCapture stops the voice on every capture gate closing, and plays
 // the start sound at the first audio each opening into recording records, so
 // it never holds the Jabra's light before the microphone opens, and the error
-// sound on every failed red check (R10). It must run before anything can
-// close the gate.
+// sound on every failed red check (R10). A paused meeting's end stops waiting
+// for the voice once capture waits for it to start again (endWaitFor). It
+// must run before anything can close the gate.
 func wireVoiceToCapture(capture *captureGate, link *voiceLink) {
 	capture.onClosed = link.GateClosed
 	capture.onRecording = link.Started
 	capture.onRedCheckFailed = link.RedCheckFailed
+	link.setEndWait(capture.endWaitFor)
 }
 
 // voiceKeyterms are the keyterms the live Deepgram request carries while a
