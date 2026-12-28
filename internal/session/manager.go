@@ -428,7 +428,16 @@ func (m *Manager) flushBuffer() error {
 	// One flush at a time: words taken from the buffer later are stored after
 	// those taken earlier. The end of a session flushes the words spoken
 	// during it into the next session (openWaitingSession) while Deepgram can
-	// end another utterance; neither holds m.mu while it stores.
+	// end another utterance; neither holds m.mu while it stores. A flush with
+	// no words to take does not wait for the flush under way: a session end
+	// flushes first, and must not wait past its deadline for another end's
+	// flush (TestASessionEndsOnlyAfterTheWordsAnotherEndIsFlushing).
+	m.mu.Lock()
+	empty := m.buffer.Len() == 0
+	m.mu.Unlock()
+	if empty {
+		return nil
+	}
 	m.flushing.Lock()
 	defer m.flushing.Unlock()
 	// Take the words and pick their session in one step under m.mu, which
