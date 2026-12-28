@@ -264,9 +264,11 @@ func (o *Outbox) Send(ctx context.Context) {
 }
 
 // round sends what the queue holds now, once, under ctx, the open run's
-// context. A queue it cannot read counts as owed: the retry reads it again,
-// since the store that failed one read can answer the next, and the next
-// meeting's end or open can be days away.
+// context. While the session is open, a round ends with the queue read and
+// every message it sent or retired deleted from the queue, or with a retry
+// armed (armRetry): a queue it cannot read, and a message it cannot delete,
+// count as owed. The store that failed once can answer the next round, and
+// the next meeting's end or open can be days away.
 func (o *Outbox) round(ctx context.Context) {
 	messages, err := o.queue.PendingMessages()
 	if err != nil {
@@ -284,7 +286,9 @@ func (o *Outbox) round(ctx context.Context) {
 		}
 		if err := envoy.ValidSessionID(message.Target); err != nil {
 			o.logf("voice: Envoy carries no address %q, so the message %q is dropped: %v", message.Target, message.Key, err)
-			o.forget(message)
+			if !o.forget(message) {
+				left++
+			}
 			continue
 		}
 		attempt := o.attempt(ctx, message)
@@ -302,7 +306,9 @@ func (o *Outbox) round(ctx context.Context) {
 		if attempt.Err != nil {
 			o.logf("voice: the unit stops sending %q to %q after %s of trying", message.Key, message.Target, attempt.Trying.Round(time.Minute))
 		}
-		o.forget(message)
+		if !o.forget(message) {
+			left++
+		}
 	}
 	o.armRetry(ctx, left)
 }
@@ -357,13 +363,17 @@ func (o *Outbox) keepOnly(messages []QueuedMessage) {
 	})
 }
 
-func (o *Outbox) forget(message *QueuedMessage) {
+// forget deletes the message from the queue, and reports whether the queue
+// deleted it: a message it could not delete is still owed (round).
+func (o *Outbox) forget(message *QueuedMessage) bool {
 	o.mu.Lock()
 	delete(o.firstTry, message.Key)
 	o.mu.Unlock()
 	if err := o.queue.ForgetMessage(message.Key); err != nil {
 		o.logf("voice: forget the message %q to %q: %v", message.Key, message.Target, err)
+		return false
 	}
+	return true
 }
 
 // armRetry has the outbox try again after Retry when a round left messages
