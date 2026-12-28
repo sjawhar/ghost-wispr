@@ -39,7 +39,7 @@ func (s *stuckVoiceRecord) ClearHeld(sessionID string) error {
 	if stuck {
 		close(s.entered)
 		<-s.release
-		if err := s.SQLiteStore.ClearHeldResult(s.clears); err != nil {
+		if err := s.ClearHeldResult(s.clears); err != nil {
 			return err
 		}
 	}
