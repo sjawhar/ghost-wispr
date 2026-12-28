@@ -49,7 +49,8 @@ type LoopConfig struct {
 	Notify func(kind, sessionID string)
 	Notice func(context.Context, string, string, string) error
 	// Unheard sends the queued notices of the held messages the room never
-	// heard, at each session's end (NewUnheardNotices); nil sends none.
+	// heard, at each session's end, and soon after Deliver stores a message
+	// that arrived as its meeting ended (NewUnheardNotices); nil sends none.
 	Unheard *Outbox
 	// Clock supplies the time and timers; nil uses the wall clock (WallClock).
 	Clock LoopTime

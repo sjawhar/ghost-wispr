@@ -16,10 +16,6 @@ import (
 
 const heldFlashTime = time.Minute
 
-// noMeetingNotice is what an agent is told when its message reached the unit
-// with no meeting recording, or as the meeting it was for ended.
-const noMeetingNotice = "No meeting is recording on the office recorder, so nobody heard this message"
-
 var errReplyStillSending = errors.New("voice: reply names a message still being sent")
 
 // Deliver acknowledges a message only after its record and any current voice
@@ -97,7 +93,7 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 	sessionID := l.sessionNow()
 	if !found && sessionID == "" {
 		l.logf("voice: message %s from %s arrived with no recording meeting", message.EventID, message.SourceSession)
-		return l.notice(ctx, message, noMeetingNotice)
+		return l.notice(ctx, message, storage.NoMeetingNotice)
 	}
 	if rec == nil {
 		return errors.New("voice: no recorder for delivered message")
@@ -158,11 +154,17 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 			}
 			item = persisted
 			if !item.Held {
-				// The end committed after sessionNow was read: the message
-				// sits unheld in the ended meeting, and the end's write
-				// queued no notice for it (storage, queueUnheardNotices).
+				// The end committed after sessionNow was read: the write
+				// stored the message unheld in the ended meeting and queued
+				// its notice (storage, AddVoiceItem). The outbox sends it
+				// on its own time, so this delivery does not wait behind a
+				// round in flight.
 				l.logf("voice: message %s from %s arrived as its meeting ended", message.EventID, message.SourceSession)
-				return l.notice(ctx, message, noMeetingNotice)
+				unlock()
+				if l.cfg.Unheard != nil {
+					l.cfg.Unheard.SendSoon()
+				}
+				return nil
 			}
 			if err := l.announceReply(&item, epoch); err != nil {
 				return err

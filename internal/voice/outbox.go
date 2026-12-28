@@ -263,6 +263,26 @@ func (o *Outbox) Send(ctx context.Context) {
 	}
 }
 
+// SendSoon starts a round as the outbox's work (OutboxConfig.Go), or on a
+// goroutine of its own when Go is nil, and returns at once; it does nothing
+// while no Envoy run is open, whose open sends the queue. The round is a
+// Send under the open run's context, as the retry timer's is, so it waits
+// for a round in flight and the caller does not. It never takes the turn
+// itself, so a caller inside a round may call it; Send's rule stands.
+func (o *Outbox) SendSoon() {
+	o.mu.Lock()
+	run, open := o.run, o.open
+	o.mu.Unlock()
+	if !open {
+		return
+	}
+	if o.work != nil {
+		o.work(func(ctx context.Context) { o.Send(ctx) })
+		return
+	}
+	go o.Send(run)
+}
+
 // round sends what the queue holds now, once, under ctx, the open run's
 // context. While the session is open, a round ends with the queue read and
 // every message it sent or retired deleted from the queue, or with a retry

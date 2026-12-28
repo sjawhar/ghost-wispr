@@ -12,6 +12,10 @@ import (
 // the room heard the message it held.
 const unheardNoticeText = "Nobody in the room asked for this message before the meeting ended, so nobody heard it."
 
+// NoMeetingNotice is what an agent is told when its message reached the unit
+// with no meeting recording, or as the meeting it was for ended.
+const NoMeetingNotice = "No meeting is recording on the office recorder, so nobody heard this message"
+
 // unheardNoticeNamespace scopes the idempotency keys of those notices: each
 // key is the name-based UUID of the message's Envoy event id in it, as a
 // session event's key is named by its delivery id (internal/envoy,
@@ -86,6 +90,23 @@ func queueUnheardNotices(tx *sql.Tx, sessionID string) error {
 			unheardNoticeKey(notice.EventID), notice.Target, notice.EventID, unheardNoticeText, queuedAt); err != nil {
 			return fmt.Errorf("%s: %w", what, err)
 		}
+	}
+	return nil
+}
+
+// queueNoMeetingNotice queues, in tx, the notice of reply row id, which its
+// write asked held and stored unheld: the meeting it was for was no longer
+// recording, so no end's write will queue a notice for it. It takes the end's
+// filters and key (queueUnheardNotices), so the agent gets one notice
+// whichever write queues it, and none for a test session.
+func queueNoMeetingNotice(tx *sql.Tx, id int64, eventID string) error {
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO unheard_notices(idempotency_key, target, event_id, text, queued_at)
+		SELECT ?, target, event_id, ?, ? FROM voice_record
+		WHERE id = ? AND held = 0
+		  AND COALESCE(target, '') != '' AND COALESCE(event_id, '') != ''
+		  AND EXISTS (SELECT 1 FROM sessions WHERE id = voice_record.session_id AND test_session = 0)`,
+		unheardNoticeKey(eventID), NoMeetingNotice, recordTime(time.Now().UTC()), id); err != nil {
+		return fmt.Errorf("queue the notice of reply %d, stored as its meeting ended: %w", id, err)
 	}
 	return nil
 }

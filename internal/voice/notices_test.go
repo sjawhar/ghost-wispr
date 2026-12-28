@@ -103,6 +103,29 @@ func openNoticesOn(t *testing.T, store NoticeStore, envoy *noticeEnvoy, clock Lo
 	return notices
 }
 
+// workingNotices is the outbox of the queued notices, sent through send, with
+// its work (OutboxConfig.Go) run on goroutines apart from their caller, as
+// the unit's session.Manager.Go runs it: a round SendSoon or a retry starts
+// does not run in the caller. settle waits for the work started so far. The
+// caller opens the Envoy session; when the test ends the session closes and
+// the work settles, so no round outlives the store.
+func workingNotices(t *testing.T, store NoticeStore, send MessageSender, clock LoopTime) (notices *Outbox, settle func()) {
+	t.Helper()
+	var work sync.WaitGroup
+	notices = NewUnheardNotices(store, send, clock, func(f func(context.Context)) {
+		work.Add(1)
+		go func() {
+			defer work.Done()
+			f(context.Background())
+		}()
+	}, t.Logf)
+	t.Cleanup(func() {
+		notices.EnvoyClosed(^uint64(0))
+		work.Wait()
+	})
+	return notices, work.Wait
+}
+
 // owedNotices are the notices the store still owes.
 func owedNotices(t *testing.T, store *storage.SQLiteStore) []storage.UnheardNotice {
 	t.Helper()
@@ -711,20 +734,19 @@ func (s *endsAtTheInsert) AddVoiceItem(item storage.VoiceItem) (int64, bool, err
 // hears, is told nothing once the meeting ends: Loop.Deliver holds it under
 // the agent's own session, so the end's write queues the notice to that
 // session in reply to the message (R7). A message the end beats to the
-// insert is stored unheld, which no end's write names: Deliver tells its
-// agent at once that no meeting is recording, before it takes the message.
+// insert is stored unheld, which no end's write names: the insert's own
+// write queues its notice (storage, AddVoiceItem), and the outbox sends it.
 func TestADeliveredMessageGetsAWordWhenTheMeetingEnds(t *testing.T) {
 	runParallel(t)
 	for _, c := range []struct {
 		name string
 		// endsFirst ends the meeting between Deliver's read of the
 		// recording session and its insert.
-		endsFirst      bool
-		queued, direct []sentNotice
+		endsFirst bool
+		text      string
 	}{
-		{name: "the end commits after the insert", queued: []sentNotice{{to: "agent-1", inReplyTo: "reply-1"}}},
-		{name: "the end commits before the insert", endsFirst: true, direct: []sentNotice{{to: "agent-1", inReplyTo: "reply-1",
-			text: "No meeting is recording on the office recorder, so nobody heard this message"}}},
+		{name: "the end commits after the insert", text: "Nobody in the room asked for this message before the meeting ended, so nobody heard it."},
+		{name: "the end commits before the insert", endsFirst: true, text: "No meeting is recording on the office recorder, so nobody heard this message"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
@@ -734,10 +756,12 @@ func TestADeliveredMessageGetsAWordWhenTheMeetingEnds(t *testing.T) {
 				rec.end = func() { endMeeting(t, store, "sess-1") }
 			}
 			envoyFake := &noticeEnvoy{}
+			notices, settle := workingNotices(t, store, envoyFake.send, nil)
+			notices.EnvoyOpened(context.Background(), 1)
 			var direct []sentNotice
 			r := newLoopRig(t, true, func(cfg *LoopConfig, _ *loopRig) {
 				cfg.Recorder = rec
-				cfg.Unheard = openNotices(t, store, envoyFake)
+				cfg.Unheard = notices
 				cfg.Notice = func(_ context.Context, to, inReplyTo, text string) error {
 					direct = append(direct, sentNotice{to: to, inReplyTo: inReplyTo, text: text})
 					return nil
@@ -750,17 +774,144 @@ func TestADeliveredMessageGetsAWordWhenTheMeetingEnds(t *testing.T) {
 				endMeeting(t, store, "sess-1")
 			}
 			r.endSession()
+			settle()
 			var queued []sentNotice
 			for _, notice := range envoyFake.stored {
-				queued = append(queued, sentNotice{to: notice.to, inReplyTo: notice.inReplyTo})
+				queued = append(queued, sentNotice{to: notice.to, inReplyTo: notice.inReplyTo, text: notice.text})
 			}
-			if !slices.Equal(queued, c.queued) || !slices.Equal(direct, c.direct) {
-				t.Fatalf("the agent got %v through the queue and %v at once, want %v and %v", queued, direct, c.queued, c.direct)
+			want := []sentNotice{{to: "agent-1", inReplyTo: "reply-1", text: c.text}}
+			if !slices.Equal(queued, want) || len(direct) != 0 {
+				t.Fatalf("the agent got %v through the queue and %v at once, want %v and nothing at once", queued, direct, want)
 			}
 			if owed := owedNotices(t, store); len(owed) != 0 {
 				t.Errorf("the store still owes %v, want none", owed)
 			}
 		})
+	}
+}
+
+// TestADeliveryAsItsMeetingEndsDoesNotWaitForARound fails if Deliver sends
+// the notice of a message that arrived as its meeting ended and waits for
+// it: a send waits behind the round in flight, and Deliver runs on Envoy's
+// one path for the unit's messages, so every later message would wait for a
+// send that hangs. Deliver returns, and the outbox sends the notice once the
+// round ahead of it ends.
+func TestADeliveryAsItsMeetingEndsDoesNotWaitForARound(t *testing.T) {
+	runParallel(t)
+	store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
+	// An earlier meeting's notice, whose send hangs until it is released.
+	recordMeeting(t, store, "sess-0")
+	holdAgentMessage(t, store, "sess-0", "agent-0", "evt-0")
+	endMeeting(t, store, "sess-0")
+	recordMeeting(t, store, "sess-1")
+	sending, release := make(chan struct{}), make(chan struct{})
+	var hung sync.Once
+	var mu sync.Mutex
+	var stored []sentNotice
+	notices, settle := workingNotices(t, store, func(ctx context.Context, to, inReplyTo, text, key string) error {
+		if to == "agent-0" {
+			hung.Do(func() { close(sending) })
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		stored = append(stored, sentNotice{to: to, inReplyTo: inReplyTo, text: text})
+		return nil
+	}, nil)
+	opened := make(chan struct{})
+	go func() {
+		defer close(opened)
+		notices.EnvoyOpened(context.Background(), 1)
+	}()
+	waitFor(t, sending, "the open's round to send the earlier notice")
+	var endErr error
+	rec := &endsAtTheInsert{SQLiteStore: store, end: func() {
+		endErr = store.EndSession("sess-1", loopBase.Add(time.Minute), "", "")
+	}}
+	r := newLoopRig(t, true, func(cfg *LoopConfig, _ *loopRig) {
+		cfg.Recorder = rec
+		cfg.Unheard = notices
+	})
+	delivered := make(chan error, 1)
+	go func() { delivered <- r.l.Deliver(context.Background(), message()) }()
+	select {
+	case err := <-delivered:
+		if err != nil {
+			t.Fatalf("Deliver = %v, want the message taken", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Deliver of a message that arrived as its meeting ended waited for the round in flight")
+	}
+	if endErr != nil {
+		t.Fatal(endErr)
+	}
+	if owed := owedNotices(t, store); len(owed) != 2 || owed[1].Target != "agent-1" {
+		t.Fatalf("with the round in flight the store owes %v, want the earlier notice and agent-1's", owed)
+	}
+	close(release)
+	<-opened
+	settle()
+	mu.Lock()
+	defer mu.Unlock()
+	want := []sentNotice{
+		{to: "agent-0", inReplyTo: "evt-0", text: "Nobody in the room asked for this message before the meeting ended, so nobody heard it."},
+		{to: "agent-1", inReplyTo: "reply-1", text: "No meeting is recording on the office recorder, so nobody heard this message"},
+	}
+	if !slices.Equal(stored, want) {
+		t.Fatalf("once the round ahead ended the unit sent %v, want %v", stored, want)
+	}
+}
+
+// TestANoticeOfAMessageAtTheEndsInstantIsTriedAgain fails if the notice of a
+// message that arrived as its meeting ended is lost when its first send
+// fails: it is queued with the message (storage, AddVoiceItem), so the
+// outbox tries it again on its timer, and Envoy stores it once, under the
+// key the end's write gives the notice of that message.
+func TestANoticeOfAMessageAtTheEndsInstantIsTriedAgain(t *testing.T) {
+	runParallel(t)
+	// The key the end's write gives the notice of the same message.
+	other := noticeStore(t, filepath.Join(t.TempDir(), "other.db"))
+	recordMeeting(t, other, "sess-1")
+	holdAgentMessage(t, other, "sess-1", "agent-1", "reply-1")
+	endMeeting(t, other, "sess-1")
+	endsKey := owedNotices(t, other)[0].Key
+
+	store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
+	recordMeeting(t, store, "sess-1")
+	envoyFake := &noticeEnvoy{fail: errors.New("the listener did not answer")}
+	clock := fakeclock.New(t, loopBase)
+	notices, settle := workingNotices(t, store, envoyFake.send, clock)
+	notices.EnvoyOpened(context.Background(), 1)
+	rec := &endsAtTheInsert{SQLiteStore: store, end: func() { endMeeting(t, store, "sess-1") }}
+	r := newLoopRig(t, true, func(cfg *LoopConfig, _ *loopRig) {
+		cfg.Recorder = rec
+		cfg.Unheard = notices
+	})
+	if err := r.l.Deliver(context.Background(), message()); err != nil {
+		t.Fatalf("Deliver = %v, want the message taken", err)
+	}
+	settle()
+	if len(envoyFake.sends) != 1 || len(envoyFake.stored) != 0 {
+		t.Fatalf("control: after the delivery the unit sent %v and Envoy stored %v, want one failed send", envoyFake.sends, envoyFake.stored)
+	}
+	envoyFake.fail = nil
+	clock.Advance(unheardNoticeRetry)
+	settle()
+	want := sentNotice{to: "agent-1", inReplyTo: "reply-1", text: "No meeting is recording on the office recorder, so nobody heard this message", key: endsKey}
+	if len(envoyFake.stored) != 1 || envoyFake.stored[0] != want {
+		t.Fatalf("after one retry interval Envoy stored %v, want %v", envoyFake.stored, want)
+	}
+	if owed := owedNotices(t, store); len(owed) != 0 {
+		t.Fatalf("the store still owes %v, want none", owed)
+	}
+	clock.Advance(10 * unheardNoticeRetry)
+	settle()
+	if len(envoyFake.sends) != 2 {
+		t.Errorf("the unit sent %v, want the failed send and the retry's, and no more", envoyFake.sends)
 	}
 }
 

@@ -202,7 +202,10 @@ var ErrVoiceItemErased = errors.New("the voice item was erased")
 
 // AddVoiceItem stores an item and returns its id. Spoken rows erased by a
 // segment deletion and reply events erased by a deletion are refused. A
-// redelivered reply returns its original id without storing another row.
+// redelivered reply returns its original id without storing another row. A
+// reply asked held that the write stores unheld, because its meeting is no
+// longer recording, has its notice queued in the same transaction
+// (queueNoMeetingNotice): no end's write will queue one for it.
 //
 //nolint:gocritic // hugeParam: voice.Recorder passes the item by value
 func (s *SQLiteStore) AddVoiceItem(item VoiceItem) (int64, bool, error) {
@@ -219,10 +222,16 @@ func (s *SQLiteStore) AddVoiceItem(item VoiceItem) (int64, bool, error) {
 	if item.Kind == "write" || item.Kind == "message" || item.Kind == "call" {
 		arguments = item.Arguments
 	}
-	// One statement: a deletion commits wholly before it or after it. SQLite
-	// keeps signed 64-bit integers, and the Deepgram agent numbers its
-	// speeches from 1<<63, so a speech is stored as its bits.
-	result, err := s.db.Exec(`INSERT INTO voice_record(session_id, exchange, at, heard_from, heard_to, kind, name, act, status, target, link, text, event_id, reply_to, held, reason, arguments, speech)
+	// One transaction: a deletion commits wholly before it or after it, and
+	// a stored row and its notice commit together. SQLite keeps signed 64-bit
+	// integers, and the Deepgram agent numbers its speeches from 1<<63, so a
+	// speech is stored as its bits.
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, false, fmt.Errorf("%s: %w", what, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	result, err := tx.Exec(`INSERT INTO voice_record(session_id, exchange, at, heard_from, heard_to, kind, name, act, status, target, link, text, event_id, reply_to, held, reason, arguments, speech)
 		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
 		       CASE WHEN ? AND EXISTS (SELECT 1 FROM sessions WHERE id = ? AND status = 'active') THEN 1 ELSE 0 END, ?, ?, ?
 		WHERE (NOT ? OR NOT EXISTS (SELECT 1 FROM voice_question_erasures WHERE session_id = ? AND heard_from <= ? AND heard_to >= ?))
@@ -242,7 +251,20 @@ func (s *SQLiteStore) AddVoiceItem(item VoiceItem) (int64, bool, error) {
 		if err != nil {
 			return 0, false, fmt.Errorf("%s: %w", what, err)
 		}
+		if item.Held && item.Kind == "reply" {
+			if err := queueNoMeetingNotice(tx, id, item.EventID); err != nil {
+				return 0, false, fmt.Errorf("%s: %w", what, err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return 0, false, fmt.Errorf("%s: %w", what, err)
+		}
 		return id, true, nil
+	}
+	// Nothing was written. The store has one connection, which the
+	// transaction holds until it ends, so it ends before the reads below.
+	if err := tx.Rollback(); err != nil {
+		return 0, false, fmt.Errorf("%s: %w", what, err)
 	}
 	if spoken {
 		return 0, false, fmt.Errorf("%s: %w", what, ErrVoiceItemErased)
