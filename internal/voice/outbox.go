@@ -158,9 +158,6 @@ func NewOutbox(cfg OutboxConfig) *Outbox {
 // once (cmd/ghost-wispr, envoyLifetime.start). An open of a run the outbox
 // has left behind, or of one it has already seen closed, changes nothing.
 func (o *Outbox) EnvoyOpened(ctx context.Context, generation uint64) {
-	if o == nil {
-		return
-	}
 	o.mu.Lock()
 	if generation < o.generation || (generation == o.generation && !o.open) {
 		o.mu.Unlock()
@@ -185,9 +182,6 @@ func (o *Outbox) EnvoyOpened(ctx context.Context, generation uint64) {
 // never waits for a send, so the stop of the Envoy session keeps its
 // deadline.
 func (o *Outbox) EnvoyClosed(generation uint64) {
-	if o == nil {
-		return
-	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if generation < o.generation {
