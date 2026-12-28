@@ -224,6 +224,26 @@ func (s *SQLiteStore) EndJoinedAgent(id int64, at time.Time, reason string, owed
 	return nil
 }
 
+// UnbindJoinedAgent ends join id as one that heard no meeting, at at with
+// LeaveSessionGone, unless it is no longer bound to sessionID: its agent went
+// away before that meeting began, so no page may list it there. It clears the
+// binding, the cursor and any owed last pointer, and reports whether it
+// changed the row.
+func (s *SQLiteStore) UnbindJoinedAgent(id int64, sessionID string, at time.Time) (bool, error) {
+	result, err := s.db.Exec(`UPDATE joined_agents
+		SET session_id = '', since_ms = 0, left_at = ?, leave_reason = ?, owed = 0, owed_since_ms = 0, owed_to_ms = 0, owed_lines = 0
+		WHERE id = ? AND session_id = ? AND session_id != ''`,
+		at.UTC().Format(time.RFC3339Nano), LeaveSessionGone, id, sessionID)
+	if err != nil {
+		return false, fmt.Errorf("unbind join %d from recorder session %s: %w", id, sessionID, err)
+	}
+	unbound, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("unbind join %d from recorder session %s: %w", id, sessionID, err)
+	}
+	return unbound > 0, nil
+}
+
 // LeaveJoinedAgent ends agent's open join at at with LeaveMessage, writes
 // order as its newest in the same transaction, and reports whether it ended
 // one. It owes no last pointer: the agent asked to leave, so it needs no word

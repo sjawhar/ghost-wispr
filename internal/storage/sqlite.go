@@ -1934,22 +1934,28 @@ func (s *SQLiteStore) HasSession(id string) (bool, error) {
 	return exists, nil
 }
 
-// FirstSessionStartedAfter is the oldest recorder session that is not a test
-// session, is recording or has ended, and started strictly after at; ok is
-// false when there is none. A join that waits for a meeting binds by it, so
-// a meeting that began and ended between two rounds is still the one it
-// listens to. A discarded or merged session is none to listen to: it keeps
-// no lines of its own, so a join bound to it would read a range that
+// FirstSessionNotEndedBy is the recorder session a join made at at listens
+// to: the oldest started that is not a test session, is recording or has
+// ended, and had not ended by at, so it is still recording or ended after
+// it; ok is false when there is none. A join that waits for a meeting binds
+// by it, so a meeting that began and ended between two rounds is still the
+// one it listens to. A discarded or merged session is none to listen to: it
+// keeps no lines of its own, so a join bound to it would read a range that
 // answers with nothing.
 //
-// started_at holds RFC3339Nano, which leaves a time's trailing zeros out, so
-// two starts in one second do not sort in time order as text ("...:05Z"
-// follows "...:05.9Z"). The text order is the time order down to the second,
-// which is all the query uses: it cuts at the second before at, and the
-// times themselves pick the oldest start after at, up to the first row a
-// whole second past it.
-func (s *SQLiteStore) FirstSessionStartedAfter(at time.Time) (Session, bool, error) {
-	id, err := s.firstSessionIDStartedAfter(at)
+// It goes by the end and not the start: started_at is dated back by the
+// recorder's preroll (session.Manager.recordingStart), so a session claimed
+// after at can have started before it. A join made during an end does not
+// listen to the session that ends, whose ended_at precedes it.
+//
+// started_at and ended_at hold RFC3339Nano, which leaves a time's trailing
+// zeros out, so two times in one second do not sort in time order as text
+// ("...:05Z" follows "...:05.9Z"). The text order is the time order down to
+// the second, which is all the query uses: it cuts ended_at at the second
+// before at, and the times themselves pick the oldest start of a session that
+// ended after at, up to the first row a whole second past it.
+func (s *SQLiteStore) FirstSessionNotEndedBy(at time.Time) (Session, bool, error) {
+	id, err := s.firstSessionIDNotEndedBy(at)
 	if err != nil || id == "" {
 		return Session{}, false, err
 	}
@@ -1960,15 +1966,15 @@ func (s *SQLiteStore) FirstSessionStartedAfter(at time.Time) (Session, bool, err
 	return session, true, nil
 }
 
-// firstSessionIDStartedAfter is the id FirstSessionStartedAfter names, "" for
+// firstSessionIDNotEndedBy is the id FirstSessionNotEndedBy names, "" for
 // none. It is its own call so that the rows, and the one connection the
 // store holds open, are given back before the session is read.
-func (s *SQLiteStore) firstSessionIDStartedAfter(at time.Time) (string, error) {
+func (s *SQLiteStore) firstSessionIDNotEndedBy(at time.Time) (string, error) {
 	cutoff := at.UTC().Truncate(time.Second).Add(-time.Second).Format(time.RFC3339)
-	// started_at > ? cuts at the second before at, and no tighter: comparing
+	// ended_at > ? cuts at the second before at, and no tighter: comparing
 	// the stored text against at itself is wrong, not merely rough.
 	// RFC3339Nano leaves a time's trailing zeros out, so "...:05Z" sorts
-	// AFTER "...:05.9Z", and the cut would drop a start that followed at, or
+	// AFTER "...:05.9Z", and the cut would drop an end that followed at, or
 	// keep one that came before it, with nothing to say so. The rows below
 	// are compared as times.
 	//
@@ -1977,19 +1983,20 @@ func (s *SQLiteStore) firstSessionIDStartedAfter(at time.Time) (string, error) {
 	// until someone decides that it is. A merged session keeps no lines of
 	// its own, and a discarded one is gone, so a join bound to either would
 	// read a range that answers with nothing.
-	rows, err := s.db.Query(`SELECT id, started_at FROM sessions
-		 WHERE started_at > ? AND test_session = 0 AND status IN (?, ?)
+	rows, err := s.db.Query(`SELECT id, started_at, ended_at FROM sessions
+		 WHERE (ended_at IS NULL OR ended_at > ?) AND test_session = 0 AND status IN (?, ?)
 		 ORDER BY started_at ASC`, cutoff, SessionActive, SessionEnded)
 	if err != nil {
-		return "", fmt.Errorf("find the first session started after %s: %w", cutoff, err)
+		return "", fmt.Errorf("find the first session not ended by %s: %w", cutoff, err)
 	}
 	defer func() { _ = rows.Close() }()
 	var firstID string
 	var firstAt time.Time
 	for rows.Next() {
 		var id, startedAt string
-		if err := rows.Scan(&id, &startedAt); err != nil {
-			return "", fmt.Errorf("find the first session started after %s: %w", cutoff, err)
+		var endedAt sql.NullString
+		if err := rows.Scan(&id, &startedAt, &endedAt); err != nil {
+			return "", fmt.Errorf("find the first session not ended by %s: %w", cutoff, err)
 		}
 		started, err := time.Parse(time.RFC3339Nano, startedAt)
 		if err != nil {
@@ -1997,16 +2004,25 @@ func (s *SQLiteStore) firstSessionIDStartedAfter(at time.Time) (string, error) {
 		}
 		if firstID != "" && started.Truncate(time.Second).After(firstAt.Truncate(time.Second)) {
 			// The rows come in the text order of started_at, which is the
-			// time order down to the second: no row left is older than one
+			// time order down to the second: no row left started before one
 			// found a whole second before this one.
 			break
 		}
-		if started.After(at) && (firstID == "" || started.Before(firstAt)) {
+		if endedAt.Valid {
+			ended, err := time.Parse(time.RFC3339Nano, endedAt.String)
+			if err != nil {
+				return "", fmt.Errorf("parse session %s ended_at: %w", id, err)
+			}
+			if !ended.After(at) {
+				continue
+			}
+		}
+		if firstID == "" || started.Before(firstAt) {
 			firstID, firstAt = id, started
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return "", fmt.Errorf("find the first session started after %s: %w", cutoff, err)
+		return "", fmt.Errorf("find the first session not ended by %s: %w", cutoff, err)
 	}
 	return firstID, nil
 }

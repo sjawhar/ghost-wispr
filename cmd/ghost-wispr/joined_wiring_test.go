@@ -21,14 +21,16 @@ import (
 )
 
 // rosterManager is the recorder's manager as startJoinedAgents wires it: it
-// names the meeting that records, answers for the lines it has stamped and
-// not yet stored, keeps the hook its end path runs, and keeps the work it is
-// given to start, which the test starts itself.
+// names the meeting that records, says whether an end of it is under way,
+// answers for the lines it has stamped and not yet stored, keeps the hook its
+// end path runs, and keeps the work it is given to start, which the test
+// starts itself.
 type rosterManager struct {
 	mu      sync.Mutex
 	session string
+	ending  bool
 	pending time.Time
-	sealed  func(sessionID string)
+	sealed  func(sessionID string) error
 	work    []func(context.Context)
 	asked   atomic.Int64
 }
@@ -39,7 +41,11 @@ func (m *rosterManager) SettledSession() string {
 	return m.session
 }
 
-func (m *rosterManager) EndingSession() bool { return false }
+func (m *rosterManager) EndingSession() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.ending
+}
 
 func (m *rosterManager) EarliestPendingAppend() time.Time {
 	m.asked.Add(1)
@@ -48,7 +54,7 @@ func (m *rosterManager) EarliestPendingAppend() time.Time {
 	return m.pending
 }
 
-func (m *rosterManager) SetSessionSealedHook(hook func(sessionID string)) {
+func (m *rosterManager) SetSessionSealedHook(hook func(sessionID string) error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.sealed = hook
@@ -67,6 +73,13 @@ func (m *rosterManager) records(id string) {
 	m.session = id
 }
 
+// ends says whether an end of the meeting that records is under way.
+func (m *rosterManager) ends(ending bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ending = ending
+}
+
 // stamping is a flush that has stamped a line at at and not stored it yet;
 // the zero time is none.
 func (m *rosterManager) stamping(at time.Time) {
@@ -81,7 +94,7 @@ func (m *rosterManager) startedWork() []func(context.Context) {
 	return m.work
 }
 
-func (m *rosterManager) sealedHook() func(sessionID string) {
+func (m *rosterManager) sealedHook() func(sessionID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.sealed
@@ -141,10 +154,11 @@ func (e *countingEnvoy) all() []sentMessage {
 // through the voice into the store for the meeting the manager names, stop
 // below the lines the manager has stamped and not stored, name its lines at
 // the unit's own address, end a meeting's joins while the unit's Envoy
-// session is closed and send nothing then, and fix each last range on the
-// manager's end path. Every test of the roster itself passes without this
-// wiring, because its rig supplies each of these: this test reads the
-// unit's.
+// session is closed and send nothing then, fix each last range on the
+// manager's end path, and make a JOIN that comes while the manager ends a
+// meeting wait for the next one. Every test of the roster itself passes
+// without this wiring, because its rig supplies each of these: this test
+// reads the unit's.
 func TestTheUnitWiresItsRosterEndToEnd(t *testing.T) {
 	runParallel(t)
 	base := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
@@ -313,7 +327,9 @@ func TestTheUnitWiresItsRosterEndToEnd(t *testing.T) {
 	manager.records("")
 	before := len(agents.all())
 
-	sealed("sess-2")
+	if err := sealed("sess-2"); err != nil {
+		t.Errorf("the sealed hook reported %v, want the last range of sess-2 fixed", err)
+	}
 
 	if n := len(agents.all()); n != before {
 		t.Errorf("the sealed hook sent %d messages, want none: the unit's stop waits for it", n-before)
@@ -324,5 +340,37 @@ func TestTheUnitWiresItsRosterEndToEnd(t *testing.T) {
 	}
 	if len(owed) != 1 || owed[0].Agent != "agent-2" || owed[0].Owed == nil || owed[0].Owed.Lines != 1 || owed[0].Owed.ToMs != line.UnixMilli() {
 		t.Errorf("after the sealed hook the store owes %+v; want agent-2 the last pointer of sess-2, 1 line to %d", owed, line.UnixMilli())
+	}
+
+	// A JOIN that comes while the manager ends the meeting it still names
+	// waits for the next meeting (joinedRecording): it would otherwise listen
+	// to the meeting that is going, and leave before it joined. The JOIN
+	// after the end is the control: it listens to the same meeting.
+	clock.Advance(time.Second)
+	if err := store.CreateSession("sess-3", clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	manager.records("sess-3")
+	manager.ends(true)
+	if err := link.Deliver(context.Background(), &envoy.Message{EventID: "join-3", SourceSession: "agent-3", Text: "JOIN", IssuedAt: clock.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	manager.ends(false)
+	if err := link.Deliver(context.Background(), &envoy.Message{EventID: "join-4", SourceSession: "agent-4", Text: "JOIN", IssuedAt: clock.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	open, err = store.OpenJoinedAgents()
+	if err != nil {
+		t.Fatal(err)
+	}
+	listening := map[string]string{}
+	for i := range open {
+		listening[open[i].Agent] = open[i].SessionID
+	}
+	if got, ok := listening["agent-4"]; !ok || got != "sess-3" {
+		t.Errorf("control: the JOIN after the end listens to %q (open %t); want sess-3, the meeting the manager names", got, ok)
+	}
+	if got, ok := listening["agent-3"]; !ok || got != "" {
+		t.Errorf("the JOIN made while the manager ended a meeting listens to %q (open %t); want it waiting for the next meeting", got, ok)
 	}
 }
