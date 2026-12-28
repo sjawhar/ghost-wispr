@@ -43,9 +43,12 @@ type VoiceItem struct {
 }
 
 // HeldResult reports whether item is a row of a result still held for its
-// recording session (HeldResults).
+// recording session (HeldResults): one whose Held is set, whatever its
+// delivery, but for a said row that the room is known to have heard. The voice
+// sets Held on words it said while its audio was held, also before their
+// delivery is decided, and on those that a wake left unknown.
 func HeldResult(item *VoiceItem) bool {
-	return item.Held && (item.Kind != "said" || item.Status == VoiceDeliveryHeld)
+	return item.Held && (item.Kind != "said" || item.Status != "")
 }
 
 // HeldResultRows are the rows of one held result.
@@ -53,13 +56,17 @@ type HeldResultRows struct {
 	At   time.Time // when its first row was held
 	Text string    // its rows' texts joined as the voice sent them, then trimmed
 	IDs  []int64
+	// Decided says that a row's delivery is decided: that part of the result
+	// waits, whatever is decided of the rest.
+	Decided bool
 }
 
 // HeldResults are the results still held among a session's rows items, in
 // the order of each one's first row: a held row of another kind alone, and
 // the held said rows of one speech of one exchange together. Those rows hold
-// the words of an answer that the room did not hear, a row for each piece the
-// voice decided on its own, as GPT-Live decides each transcript fragment. A
+// the words of an answer that the room is not known to have heard, a row for
+// each piece the voice decided on its own, as GPT-Live decides each transcript
+// fragment, and one for the pieces it has not decided. A
 // said row keeps its spaces, since a piece can end or begin inside a word, so
 // the rows join with nothing between them.
 func HeldResults(items []VoiceItem) []HeldResultRows {
@@ -91,6 +98,7 @@ func HeldResults(items []VoiceItem) []HeldResultRows {
 		}
 		texts[n] = append(texts[n], item.Text)
 		result.IDs = append(result.IDs, item.ID)
+		result.Decided = result.Decided || item.Status != VoiceDeliveryPending
 	}
 	for n := range results {
 		results[n].Text = strings.TrimSpace(strings.Join(texts[n], ""))

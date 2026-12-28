@@ -702,7 +702,9 @@ GPT-Live answers on OpenAI's `voice.gptlive.model`, through its backend model
 GPT-Live's session, seeded with the conversation the unit saved of this recording session and the
 last 2 minutes of the transcript, or unmutes the session already open. As the session opens and at
 each wake, GPT-Live is told the held results the room has not heard, word for word, or that none is
-held, and that the room heard everything else it said: on "Wispr, go ahead" it says only those.
+held: on "Wispr, go ahead" it says only those. It is told that the room heard everything else it
+said in this recording session, also in an earlier session of either voice, only when the unit has
+confirmed that; else, that the room may have missed other words.
 The room's audio reaches it only once it was told. GPT-Live sends silence between its answers; the
 unit plays an answer from just before its first voiced audio to 2 s after its last, and plays none
 of the silence between, and the exchange's 10 s count from GPT-Live's last voiced audio. GPT-Live's
@@ -751,9 +753,25 @@ however many pieces the voice said them in, also within a word; two late answers
 are two results, unless GPT-Live said them with less than 2 s of quiet between, which makes them
 one. A result of only such words as "so, it is" waits no more once the room hears Wispr say other
 words after it, and a reply counts from when it reached the unit. `wispr_state` no longer lists
-it, the voice is no longer told of it, and LED 2 stops flashing once no result waits. Every gate
-closing, a pause or a light hold, ends the recording session, and an ended session's held results
-are never spoken: they stay in writing on that session's page.
+it, the voice is no longer told of it, and LED 2 stops flashing once no result waits. An answer that
+the unit has not decided yet (below) does not keep it flashing. Every gate closing, a pause or a light
+hold, ends the recording session, and an ended session's held results are never spoken: they stay in
+writing on that session's page.
+
+The unit decides whether the room heard a late answer only after its last word: with GPT-Live some
+seconds after it, with Deepgram once all of the reply's audio has come (below). A wake before then
+tells the voice every word that has come, and that it may have been in the middle of its last
+answer. With GPT-Live, that wake also lets the rest of the answer play, so the unit cannot tell
+which words around it the room heard. The words that came before the wake stay a held result, so
+"Wispr, go ahead" can say a word or two twice. A word whose text comes after the wake, and that the
+unit cannot place either, does not wait: it plays aloud, and the unit cannot tell it from the
+voice's reply to the wake. (In the recorded stream, none of 742 words started its audio before the
+last of its text came, and each started it 114 ms or more after the first.) When `voice.engine`
+changed before that wake, GPT-Live's old session ends there: the words that had come stay a held
+result, which the new voice is told as it opens, and the rest of the answer is lost. The answer
+sound of an answer that a wake found undecided plays once it is decided: at that wake after a change
+of voice; else it can come about 2 s after the reply that gave the answer. A session that ends with
+no wake loses an answer that is not decided yet.
 
 Either voice can file an issue, comment on an issue, put a summary of the meeting on an issue, or
 open an ask for a person, when a person asks. For an ask, the Pi resolves the person's
@@ -815,7 +833,8 @@ the unit has confirmed their audio played: once their answer has gone 2 s with n
 text, a median of about 9 s after a word plays and longer in a long answer. Until then they read
 "not confirmed heard yet". Words whose audio a pause, a failure or the session's close kept from
 the room read "not confirmed heard" and do not enter the next session. A late
-answer's words appear under held; after the recording session ends they read "held, not played".
+answer's words appear under held once decided; after the recording session ends they read "held, not
+played". Those that a wake left undecidable read "not confirmed heard" and still wait as a held result.
 After a reconnect, the page clears its cached voice record before reading it again.
 With the Deepgram voice, a reply's words appear under what Wispr said once Deepgram has sent all
 of the reply's audio (its AgentAudioDone) and all of that audio has played; until then they read
@@ -1010,8 +1029,9 @@ What the voice hears, and where the room's words go:
   session starts only at the question's first final transcript. The exchange loop sends
   `voice_record_updated` after each record write, including exchange-end room and Wispr words,
   late transcript fragments and call status changes, so an open session page reads the record again.
-  A held answer's late fragments are written together once 250 ms pass with no new fragment, so
-  each burst is one write and one `voice_record_updated`, not one page reload per fragment.
+  A held answer's late fragments wait until 250 ms pass with no new fragment and no decision on
+  whether the room heard one, or until the next wake or the conversation's close if that comes
+  sooner. Then each run of fragments decided together is one write and one `voice_record_updated`.
   After a segment deletion commits, `voice_record_erased` tells every open page to drop cached words,
   reject reads already in progress and refresh the affected sessions' records.
 - A speech vendor's error message that quotes the text to speak is left out of the journal; the

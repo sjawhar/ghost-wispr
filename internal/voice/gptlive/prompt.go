@@ -36,7 +36,7 @@ func backendInstructions(functions []tools.Function) string {
 // words. Its held results are not in it: as assistant messages they read as
 // words the room heard, and "Wispr, go ahead" then repeated those. The loop
 // tells the session which results the room has not heard as it opens
-// (voice.HeldResultsContext).
+// (the voice package's recordContext).
 func seedInput(seed voice.Seed) []initialItem {
 	turns := make([]initialItem, 0, len(seed.Turns)+len(seed.Recent))
 	for i := range seed.Turns {

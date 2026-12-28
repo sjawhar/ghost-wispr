@@ -201,6 +201,9 @@ type Seed struct {
 	Turns  []SeedTurn
 	Held   []storage.HeldResultRows
 	Recent []TurnText
+	// Unfinished says that the voice may have been in the middle of the last of
+	// its own answers in Held when the wake that opens this session came.
+	Unfinished bool
 }
 
 // SeedTurn is one saved conversation turn.

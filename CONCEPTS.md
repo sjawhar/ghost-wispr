@@ -15,4 +15,4 @@ One conversation with the voice: it opens at a wake phrase, and the voice, GPT-L
 A follow-up within those 10 s needs no wake phrase. The voice's speech plays only during an exchange.
 
 ### Held result
-A result the room has not heard: an agent's reply, a message any agent sent the unit's Envoy session, or an answer the voice gave after its exchange ended. While the unit records, the answer sound plays and the light's second LED flashes; the voice says it only when someone asks for it, until the recording session ends.
+A result the room is not known to have heard: an agent's reply, a message any agent sent the unit's Envoy session, or an answer the voice gave after its exchange ended. While the unit records, the answer sound plays and the light's second LED flashes; the voice says it only when someone asks for it, until the recording session ends.

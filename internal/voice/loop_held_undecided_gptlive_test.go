@@ -1,0 +1,346 @@
+package voice_test
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/voice"
+)
+
+// GPT-Live decides a word only once its stream had 2 s with no loud audio and
+// no text, so a wake during a late answer, or just after it, finds words not
+// decided. These tests run its real session and delivery rule under the loop,
+// on a scripted stream and a clock of their own: every time is exact.
+
+// lateLive is a GPT-Live conversation whose exchange ended while it worked, so
+// that what it says next is held. Its times are ms from there.
+type lateLive struct {
+	t    *testing.T
+	r    *liveRig
+	c    *liveConn
+	rec  *liveHeldRecord
+	zero time.Time
+	cues []liveCue
+	// sounds are when an answer sound played.
+	sounds []int
+}
+
+type liveCue struct {
+	at int
+	do func()
+}
+
+func newLateLive(t *testing.T) *lateLive {
+	t.Helper()
+	l := &lateLive{t: t, rec: &liveHeldRecord{}}
+	l.r = newLiveRig(t, func(r *liveRig) { r.bubble, r.rec, r.waiting = true, l.rec, &liveHeldLight{} })
+	l.c = l.r.wake("check the bridge")
+	l.c.DelegationCreated("d1", "r1")
+	time.Sleep(time.Second)
+	l.r.quietPastWork()
+	synctest.Wait()
+	if !l.c.obs.held() {
+		t.Fatal("control: the voice's audio is not held after its exchange")
+	}
+	l.c.ResponseCompleted("d1")
+	l.zero = time.Now()
+	l.run(3000)
+	l.zero = time.Now()
+	return l
+}
+
+func (l *lateLive) now() int { return int(time.Since(l.zero) / time.Millisecond) }
+
+// say has GPT-Live say words from at: each word's text comes 250 ms after the
+// one before, and its audio, 250 ms of it, starts 300 ms after its text.
+func (l *lateLive) say(at int, words string) (end int) {
+	stamp := int64(at) + 20000 // the transcript's own clock
+	for i, word := range strings.Fields(words) {
+		n, key := at+250*i, fmt.Sprintf("word-%d-%d", at, i)
+		start := stamp + int64(250*i)
+		l.cues = append(l.cues,
+			liveCue{n, func() { l.c.OutputTranscriptAt(" "+word, start, start+250, key) }},
+			liveCue{n + 300, func() { l.c.QueueAudio(tone(250 * time.Millisecond)) }})
+		end = n + 550
+	}
+	return end
+}
+
+// run moves the stream and the loop's clock together to ms, doing each cue at
+// its time.
+func (l *lateLive) run(ms int) {
+	slices.SortStableFunc(l.cues, func(a, b liveCue) int { return a.at - b.at })
+	for {
+		for len(l.cues) > 0 && l.cues[0].at <= l.now() {
+			l.cues[0].do()
+			l.cues = l.cues[1:]
+			synctest.Wait()
+		}
+		sounds := 0
+		for _, event := range l.r.timing() {
+			if event == "answer_chime" {
+				sounds++
+			}
+		}
+		for len(l.sounds) < sounds {
+			l.sounds = append(l.sounds, l.now())
+		}
+		if l.now() >= ms {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+		synctest.Wait()
+		l.r.clock.Advance(10 * time.Millisecond)
+		synctest.Wait()
+	}
+}
+
+// goAhead has the room say "Wispr, go ahead" and returns what the voice is
+// told then.
+func (l *lateLive) goAhead() string {
+	l.t.Helper()
+	before := len(l.c.contexts())
+	l.r.hear("Wispr, go ahead")
+	synctest.Wait()
+	for _, told := range l.c.contexts()[before:] {
+		if told != voice.HeldAnswerContext {
+			return told
+		}
+	}
+	l.t.Fatal("the wake told the voice nothing")
+	return ""
+}
+
+func (l *lateLive) held() []string {
+	l.t.Helper()
+	items, err := l.rec.VoiceItems("sess-1")
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	return storage.HeldResultTexts(items)
+}
+
+// TestAWakeDuringAGPTLiveLateAnswerLosesNoWord fails if a wake while GPT-Live
+// says a late answer, or in the 2 s after it, does not tell it every word that
+// came, tells it that the room heard everything, or leaves a word that came
+// before the wake and never waits again: the wake lets the rest of the answer
+// play, so GPT-Live cannot place the words around it. Its control is a wake
+// after the answer was decided. A word that comes after the wake plays aloud
+// and does not wait.
+func TestAWakeDuringAGPTLiveLateAnswerLosesNoWord(t *testing.T) {
+	const short = "Posted XYZ three is done."
+	const long = "Apple banana cherry dragon eagle falcon grape hammer island jacket kettle lemon marble needle orange pepper quartz rocket saddle timber."
+	for _, tc := range []struct {
+		name, answer string
+		wake         int
+		told         string
+		unfinished   bool
+	}{
+		{"before its last words", short, 700, "Posted XYZ three", true},
+		{"after its last word", short, 1010, short, true},
+		{"as its audio ends", short, 1500, short, true},
+		{"after its audio", short, 2500, short, true},
+		{"in the middle of a long answer", long, 3510, "Apple banana cherry dragon eagle falcon grape hammer island jacket kettle lemon marble needle orange", true},
+		{"control: after its decision", short, 4000, short, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				l := newLateLive(t)
+				l.say(0, tc.answer)
+				l.run(tc.wake)
+				told := l.goAhead()
+				if !strings.HasSuffix(told, "\n- "+tc.told) {
+					t.Errorf("the wake told the voice %q, want the result %q", told, tc.told)
+				}
+				if strings.Contains(told, "the room has heard everything you said") {
+					t.Errorf("the wake told the voice %q, and the room has not heard the answer", told)
+				}
+				if got := strings.Contains(told, "You may have been in the middle"); got != tc.unfinished {
+					t.Errorf("the wake told the voice %q: it says that the voice may not have finished: %v, want %v", told, got, tc.unfinished)
+				}
+				l.run(12000)
+				if got := l.held(); !slices.Equal(got, []string{tc.told}) {
+					t.Errorf("once the answer was decided, the held results are %q, want %q", got, tc.told)
+				}
+				if len(l.sounds) != 1 {
+					t.Errorf("answer sounds at %v ms, want one", l.sounds)
+				}
+				l.r.quiet()
+				synctest.Wait()
+				if told := l.goAhead(); !strings.HasSuffix(told, "\n- "+tc.told) {
+					t.Errorf("the next wake told the voice %q, want the result %q again", told, tc.told)
+				}
+			})
+		})
+	}
+}
+
+// TestAChangeOfVoiceDuringAGPTLiveLateAnswerLosesNoWord fails if a wake that
+// opens another voice, while GPT-Live's last words are undecided, does not tell
+// that voice every word that came and that it may have been in the middle,
+// tells it that the room heard everything, or lets those words stop waiting before the room hears them. GPT-Live's own
+// close decides them unknown, before the new voice is told what waits. Its
+// control is a change after the answer was decided.
+func TestAChangeOfVoiceDuringAGPTLiveLateAnswerLosesNoWord(t *testing.T) {
+	const answer = "Posted XYZ three is done."
+	for _, tc := range []struct {
+		name       string
+		wake       int
+		waits      string
+		unfinished bool
+	}{
+		{"before its last words", 700, "Posted XYZ three", true},
+		{"after its last word", 1010, answer, true},
+		{"after its audio", 2500, answer, true},
+		{"control: after its decision", 4000, answer, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				l := newLateLive(t)
+				l.say(0, answer)
+				l.run(tc.wake)
+				l.cues = nil // the old session ends: it says no more
+				old := l.c
+				l.r.setVoice()
+				l.c = l.r.wake("go ahead")
+				synctest.Wait()
+				if n := old.obs.count(voice.Closed); n != 1 {
+					t.Fatalf("control: the old session ended %d times before the new one was told, want once", n)
+				}
+				told := l.c.contexts()
+				if len(told) != 1 || !strings.HasSuffix(told[0], "\n- "+tc.waits) || strings.Contains(told[0], "the room has heard everything you said") {
+					t.Errorf("the new voice was told %q, want the result %q", told, tc.waits)
+				}
+				if got := strings.Contains(told[0], "You may have been in the middle"); got != tc.unfinished {
+					t.Errorf("the new voice was told %q: it says that the voice may not have finished: %v, want %v", told, got, tc.unfinished)
+				}
+				l.r.quiet()
+				synctest.Wait()
+				if told := l.goAhead(); !strings.HasSuffix(told, "\n- "+tc.waits) {
+					t.Errorf("the next wake told the new voice %q, want the result %q again", told, tc.waits)
+				}
+				if got := l.held(); !slices.Equal(got, []string{tc.waits}) {
+					t.Errorf("before the room hears it, the held results are %q, want %q", got, tc.waits)
+				}
+				l.run(l.now() + 1000)
+				l.run(l.say(l.now(), tc.waits) + 4000)
+				if got := l.held(); len(got) != 0 {
+					t.Errorf("the room heard the new voice say the answer, and the held results are still %q", got)
+				}
+			})
+		})
+	}
+}
+
+// TestAWordThatComesAfterTheWakeDoesNotWait pins a limit: the text of a late
+// answer's last words comes after a wake, so they play aloud, GPT-Live leaves
+// them unknown, and they are no held result, while the words from before the
+// wake are. Its control is a wake after the answer was decided: every word
+// waits.
+func TestAWordThatComesAfterTheWakeDoesNotWait(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		wake  int
+		waits []string
+		after []string // unknown, and not held
+	}{
+		{"two words come after the wake", 700, []string{" Posted", " XYZ", " three"}, []string{" is", " done."}},
+		{"control: a wake after the decision", 4000, []string{" Posted", " XYZ", " three", " is", " done."}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				l := newLateLive(t)
+				l.say(0, "Posted XYZ three is done.")
+				l.run(tc.wake)
+				l.goAhead()
+				l.run(12000)
+				items, err := l.rec.VoiceItems("sess-1")
+				if err != nil {
+					t.Fatal(err)
+				}
+				var waits, after []string
+				for i := range items {
+					switch item := &items[i]; {
+					case item.Kind != "said":
+					case item.Held:
+						waits = append(waits, item.Text)
+					case item.Status == storage.VoiceDeliveryUnknown:
+						after = append(after, item.Text)
+					default:
+						t.Errorf("%q was decided %q and does not wait, want it unknown", item.Text, item.Status)
+					}
+				}
+				slices.Sort(after) // the two can be in two exchanges
+				want := slices.Sorted(slices.Values(tc.after))
+				if !slices.Equal(waits, tc.waits) || !slices.Equal(after, want) {
+					t.Errorf("%q wait, and %q are unknown and do not; want %q and %q", waits, after, tc.waits, want)
+				}
+			})
+		})
+	}
+}
+
+// TestAReplyAfterAWakeIsNoPartOfTheLateAnswer fails if words GPT-Live says to
+// the room 0.8 s after a wake during its late answer wait as a held result, or
+// change the one that waits, when the wake leaves both unknown.
+func TestAReplyAfterAWakeIsNoPartOfTheLateAnswer(t *testing.T) {
+	const answer = "Posted XYZ three is done."
+	for _, wake := range []int{1010, 1500, 2000} {
+		t.Run(fmt.Sprintf("a wake at %d ms", wake), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				l := newLateLive(t)
+				l.say(0, answer)
+				l.run(wake)
+				l.goAhead()
+				l.say(wake+800, "The budget is fine.")
+				l.run(14000)
+				if got := l.held(); !slices.Equal(got, []string{answer}) {
+					t.Errorf("held results = %q, want %q", got, answer)
+				}
+			})
+		})
+	}
+}
+
+// TestTheAnswerSoundCanFollowTheReplyThatGaveTheAnswer pins a known limit: a
+// wake finds a late answer undecided, GPT-Live gives it 0.8 s later, and the
+// answer sound still plays, about 2 s after that reply, because the reply puts
+// off the 2 s of quiet that the decision needs. The answer waits no more: the
+// room heard it. Its control is a wake after the decision: the sound came first.
+func TestTheAnswerSoundCanFollowTheReplyThatGaveTheAnswer(t *testing.T) {
+	const answer = "Posted XYZ three is done."
+	for _, tc := range []struct {
+		name string
+		wake int
+		late bool // the sound follows the reply
+	}{
+		{"the words are placed", 2000, true},
+		{"the wake leaves the words unknown", 1500, true},
+		{"control: a wake after the decision", 4000, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				l := newLateLive(t)
+				l.say(0, answer)
+				l.run(tc.wake)
+				l.goAhead()
+				end := l.say(tc.wake+800, answer)
+				l.run(14000)
+				if len(l.sounds) != 1 {
+					t.Fatalf("answer sounds at %v ms, want one", l.sounds)
+				}
+				if after := l.sounds[0] - end; tc.late != (after > 0) || tc.late && (after < 1900 || after > 2900) {
+					t.Errorf("the answer sound played %d ms after the reply's end, want about 2 s after it: %v", after, tc.late)
+				}
+				if got := l.held(); len(got) != 0 {
+					t.Errorf("the room heard the answer, and %q still waits", got)
+				}
+			})
+		})
+	}
+}
