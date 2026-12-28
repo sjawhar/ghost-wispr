@@ -141,7 +141,9 @@ func TestTheEndWaitsForTheLoopFiveSecondsAtMost(t *testing.T) {
 	holdTheQueue(t, r.l, release)
 	var ended error
 	waited := endBehindTheQueue(t, r, func() error { return nil }, &ended)
-	r.clock.Advance(sessionEndFlushWait - time.Millisecond)
+	// 5 s is the bound the end's wait was given (round 10 item 4), written
+	// here as a literal so a change of sessionEndFlushWait fails this test.
+	r.clock.Advance(5*time.Second - time.Millisecond)
 	select {
 	case <-waited:
 		t.Fatal("the end went on before 5 s had passed on the loop's clock")
@@ -197,7 +199,9 @@ func TestALoopEffectThatCallsTheManagerRunsWhileTheEndWaits(t *testing.T) {
 		manager.ActiveSession()
 		close(called)
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), sessionEndFlushWait-time.Second)
+	// Under the 5 s bound (round 10 item 4), as a literal: an end that waits
+	// for the write, and the write for the end, would reach it.
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	ended := make(chan error, 1)
 	go func() { ended <- manager.ForceEndSession(ctx) }()
@@ -206,7 +210,7 @@ func TestALoopEffectThatCallsTheManagerRunsWhileTheEndWaits(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(sessionEndFlushWait - time.Second):
+	case <-time.After(4 * time.Second):
 		t.Fatal("the end and a loop write that calls the manager wait for each other")
 	}
 	select {
