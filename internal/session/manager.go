@@ -237,7 +237,7 @@ func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (*ap
 	// were taken, nothing: they are from before the pause. Nor while the
 	// current session ends or a failed end keeps it sealed: the words heard
 	// then go to the next session, so the page must not show them under it.
-	if sessionID, capturing := m.capturingSince(resumes); m.hub != nil && capturing && !m.takesNoWords(sessionID) {
+	if sessionID, capturing, shown := m.capturingSince(resumes); m.hub != nil && capturing && shown {
 		var b strings.Builder
 		speaker, startTime := -1, 0.0
 		for _, w := range m.buffer.Words() {
@@ -270,28 +270,23 @@ func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (*ap
 	if mr.IsFinal && mr.SpeechFinal {
 		err = m.flushBuffer()
 	}
-	if _, capturing := m.capturingSince(resumes); !capturing {
+	if _, capturing, _ := m.capturingSince(resumes); !capturing {
 		return nil, err
 	}
 	return kept, err
 }
 
-// capturingSince returns the current session, and whether capture is not
-// paused and has not resumed since the resumes count was resumes.
-func (m *Manager) capturingSince(resumes int) (string, bool) {
+// capturingSince returns, from one hold of m.mu: the current session;
+// whether capture is not paused and has not resumed since the resumes count
+// was resumes; and whether the page may show the words heard now under that
+// session, which is so unless it is current and takes none of them
+// (noSessionTakesWordsLocked): it is ending, or a failed end keeps it
+// sealed. With no session current, words name no session, and are shown.
+func (m *Manager) capturingSince(resumes int) (id string, capturing, shown bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.currentSessionID, !m.capturePaused && m.resumes == resumes
-}
-
-// takesNoWords reports whether session id is current and takes no words
-// heard now (noSessionTakesWordsLocked): it is ending, or a failed end keeps
-// it sealed. With no session current, words name no session, so this is
-// false.
-func (m *Manager) takesNoWords(id string) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return id != "" && id == m.currentSessionID && m.noSessionTakesWordsLocked()
+	id = m.currentSessionID
+	return id, !m.capturePaused && m.resumes == resumes, id == "" || !m.noSessionTakesWordsLocked()
 }
 
 // liveWords returns the words of Deepgram live result mr.
@@ -364,9 +359,9 @@ func (m *Manager) holdPreroll(stream LiveStream, at time.Duration) {
 }
 
 // noSessionTakesWordsLocked reports whether no session takes the words heard
-// now (holdPreroll, releasePreroll): none is open, the current one is ending,
-// or a failed end of it keeps it sealed because capture resumed onto it
-// (ResumeCapture). It must be called with m.mu held.
+// now (holdPreroll, releasePreroll, capturingSince): none is open, the
+// current one is ending, or a failed end of it keeps it sealed because
+// capture resumed onto it (ResumeCapture). It must be called with m.mu held.
 func (m *Manager) noSessionTakesWordsLocked() bool {
 	return m.currentSessionID == "" || m.endingSession || (m.sealedSession != "" && m.sealedSession == m.currentSessionID)
 }
