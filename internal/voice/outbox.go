@@ -264,11 +264,14 @@ func (o *Outbox) Send(ctx context.Context) {
 }
 
 // round sends what the queue holds now, once, under ctx, the open run's
-// context.
+// context. A queue it cannot read counts as owed: the retry reads it again,
+// since the store that failed one read can answer the next, and the next
+// meeting's end or open can be days away.
 func (o *Outbox) round(ctx context.Context) {
 	messages, err := o.queue.PendingMessages()
 	if err != nil {
 		o.logf("voice: read the messages the unit owes: %v", err)
+		o.armRetry(ctx, 1)
 		return
 	}
 	o.keepOnly(messages)

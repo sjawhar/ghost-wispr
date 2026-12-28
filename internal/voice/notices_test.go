@@ -265,6 +265,92 @@ func TestAFailedNoticeIsTriedAgainOnATimer(t *testing.T) {
 	}
 }
 
+// readFailsOnce is the store with one read of its notice queue failing: the
+// read numbered failAt, counting from one.
+type readFailsOnce struct {
+	*storage.SQLiteStore
+	reads  int
+	failAt int
+}
+
+func (s *readFailsOnce) PendingUnheardNotices() ([]storage.UnheardNotice, error) {
+	s.reads++
+	if s.reads == s.failAt {
+		return nil, errors.New("the store could not read its notice queue")
+	}
+	return s.SQLiteStore.PendingUnheardNotices()
+}
+
+// TestANoticeWhoseQueueReadFailedIsTriedAgainOnATimer fails if a round that
+// cannot read the queue leaves no retry: the notices it holds would wait for
+// the next meeting's end or Envoy open, though the store answers again and
+// the room stays quiet. A read fails at the open's round, or at the round of
+// the retry an earlier failed send armed.
+func TestANoticeWhoseQueueReadFailedIsTriedAgainOnATimer(t *testing.T) {
+	runParallel(t)
+	for name, failAt := range map[string]int{"the open's read": 1, "a retry's read": 2} {
+		t.Run(name, func(t *testing.T) {
+			store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
+			recordMeeting(t, store, "sess-1")
+			holdAgentMessage(t, store, "sess-1", "agent-1", "evt-1")
+			endMeeting(t, store, "sess-1")
+			queue := &readFailsOnce{SQLiteStore: store, failAt: failAt}
+			envoyFake := &noticeEnvoy{}
+			if failAt == 2 {
+				// The open's send fails, so it arms a retry, whose read fails.
+				envoyFake.fail = errors.New("the listener did not answer")
+			}
+			clock := fakeclock.New(t, loopBase)
+			openNoticesOn(t, queue, envoyFake, clock)
+			if failAt == 2 {
+				clock.Advance(unheardNoticeRetry)
+				envoyFake.fail = nil
+			}
+			if queue.reads != failAt || len(envoyFake.stored) != 0 {
+				t.Fatalf("control: the unit read the queue %d times and stored %v, want %d reads, the last one failed, and nothing stored", queue.reads, envoyFake.stored, failAt)
+			}
+			// The store answers again, and nothing else happens in the room.
+			clock.Advance(unheardNoticeRetry)
+			if len(envoyFake.stored) != 1 || envoyFake.stored[0].to != "agent-1" {
+				t.Fatalf("after the failed read and one retry interval the unit stored %v after %d reads, want the agent's notice", envoyFake.stored, queue.reads)
+			}
+			if owed := owedNotices(t, store); len(owed) != 0 {
+				t.Fatalf("the store still owes %v, want none", owed)
+			}
+		})
+	}
+}
+
+// TestANoticeTheStoreCouldNotQueryIsTriedAgainOnATimer fails if a failed
+// query of the store's own notice queue leaves no retry: the failure above,
+// through SQLite, with the queue's table out of reach for the open's round.
+func TestANoticeTheStoreCouldNotQueryIsTriedAgainOnATimer(t *testing.T) {
+	runParallel(t)
+	store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
+	recordMeeting(t, store, "sess-1")
+	holdAgentMessage(t, store, "sess-1", "agent-1", "evt-1")
+	endMeeting(t, store, "sess-1")
+	if _, err := store.DB().Exec(`ALTER TABLE unheard_notices RENAME TO unheard_notices_away`); err != nil {
+		t.Fatal(err)
+	}
+	envoyFake := &noticeEnvoy{}
+	clock := fakeclock.New(t, loopBase)
+	openNoticesOn(t, store, envoyFake, clock)
+	if len(envoyFake.sends) != 0 {
+		t.Fatalf("control: the open sent %v with the queue's table out of reach, want nothing", envoyFake.sends)
+	}
+	if _, err := store.DB().Exec(`ALTER TABLE unheard_notices_away RENAME TO unheard_notices`); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(unheardNoticeRetry)
+	if len(envoyFake.stored) != 1 || envoyFake.stored[0].to != "agent-1" {
+		t.Fatalf("after the failed query and one retry interval the unit stored %v, want the agent's notice", envoyFake.stored)
+	}
+	if owed := owedNotices(t, store); len(owed) != 0 {
+		t.Fatalf("the store still owes %v, want none", owed)
+	}
+}
+
 // TestTheShutdownsEndStillSendsItsNotices fails if the notice of the meeting
 // the shutdown ends waits for the next start: the shutdown closes the voice
 // before it forces the recorder session to end, while the unit's Envoy
