@@ -16,7 +16,7 @@ var joinStarted = time.Date(2026, 12, 26, 9, 0, 0, 0, time.UTC)
 // for the next one, and returns the join's id. It fails unless a row went in.
 func addJoin(t *testing.T, store *SQLiteStore, agent, title, sessionID string, at time.Time) int64 {
 	t.Helper()
-	added, err := store.AddJoinedAgent(agent, title, sessionID, at)
+	added, err := store.AddJoinedAgent(agent, title, sessionID, at, MessageOrder{})
 	if err != nil {
 		t.Fatalf("add the join of %s: %v", agent, err)
 	}
@@ -88,7 +88,7 @@ func TestJoinedAgentsTakeNoSecondJoinWhileOneIsOpen(t *testing.T) {
 	runParallel(t)
 	store := newTestSQLiteStore(t)
 	first := addJoin(t, store, "agent-one", "Agent One", "s1", joinStarted)
-	added, err := store.AddJoinedAgent("agent-one", "Agent One", "s1", joinStarted.Add(time.Minute))
+	added, err := store.AddJoinedAgent("agent-one", "Agent One", "s1", joinStarted.Add(time.Minute), MessageOrder{})
 	if err != nil {
 		t.Fatalf("add the second join: %v", err)
 	}
@@ -115,11 +115,11 @@ func TestJoinedAgentsTakeAJoinAfterTheAgentLeft(t *testing.T) {
 	store := newTestSQLiteStore(t)
 	first := addJoin(t, store, "agent-one", "Agent One", "s1", joinStarted)
 	left := joinStarted.Add(time.Minute)
-	ended, err := store.LeaveJoinedAgent("agent-one", left)
+	ended, err := store.LeaveJoinedAgent("agent-one", left, MessageOrder{})
 	if err != nil || !ended {
 		t.Fatalf("the leave of agent-one: ended %v, %v; want one join ended", ended, err)
 	}
-	again, err := store.LeaveJoinedAgent("agent-one", left.Add(time.Minute))
+	again, err := store.LeaveJoinedAgent("agent-one", left.Add(time.Minute), MessageOrder{})
 	if err != nil || again {
 		t.Fatalf("a second leave of agent-one: ended %v, %v; want no join ended", again, err)
 	}
@@ -138,6 +138,41 @@ func TestJoinedAgentsTakeAJoinAfterTheAgentLeft(t *testing.T) {
 	}
 	if len(open) != 1 || open[0].ID != second {
 		t.Errorf("the open joins are %v; want only the second join %d", describeJoins(open), second)
+	}
+}
+
+// TestAJoinsOrderIsKeptWithItAcrossAReopen fails if the place of the newest
+// JOIN or LEAVE is not written with it, is lost when the database is opened
+// again, or is overwritten by a message with no place.
+func TestAJoinsOrderIsKeptWithItAcrossAReopen(t *testing.T) {
+	runParallel(t)
+	path := filepath.Join(t.TempDir(), "order.db")
+	store, err := NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if order, err := store.JoinOrderOf("agent-one"); err != nil || order != (MessageOrder{}) {
+		t.Fatalf("an agent with no message has order %+v, %v; want none", order, err)
+	}
+	if _, err := store.AddJoinedAgent("agent-one", "Agent One", "s1", joinStarted, MessageOrder{StreamID: "stream-A", Seq: 4}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.LeaveJoinedAgent("agent-one", joinStarted.Add(time.Minute), MessageOrder{StreamID: "stream-A", Seq: 9}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddJoinedAgent("agent-one", "Agent One", "s1", joinStarted.Add(2*time.Minute), MessageOrder{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	if order, err := reopened.JoinOrderOf("agent-one"); err != nil || order != (MessageOrder{StreamID: "stream-A", Seq: 9}) {
+		t.Errorf("after a reopen agent-one's order is %+v, %v; want the LEAVE's, stream-A 9", order, err)
 	}
 }
 
@@ -355,7 +390,7 @@ func TestAJoinWhileAnEndedMeetingsJoinIsOpenAddsNothingUntilItIsSettled(t *testi
 		t.Fatalf("note the pointer of join %d: %v", first, err)
 	}
 	second := joinStarted.Add(time.Hour)
-	added, err := store.AddJoinedAgent("agent-one", "Agent One", "s2", second)
+	added, err := store.AddJoinedAgent("agent-one", "Agent One", "s2", second, MessageOrder{})
 	if err != nil {
 		t.Fatalf("add the join of the second meeting: %v", err)
 	}
@@ -365,7 +400,7 @@ func TestAJoinWhileAnEndedMeetingsJoinIsOpenAddsNothingUntilItIsSettled(t *testi
 	if err := store.EndJoinedAgent(first, second, LeaveMeetingEnded, &OwedPointer{SinceMs: 4321, ToMs: 5000, Lines: 2}); err != nil {
 		t.Fatalf("end join %d: %v", first, err)
 	}
-	added, err = store.AddJoinedAgent("agent-one", "Agent One", "s2", second)
+	added, err = store.AddJoinedAgent("agent-one", "Agent One", "s2", second, MessageOrder{})
 	if err != nil {
 		t.Fatalf("add the join of the second meeting once the first was settled: %v", err)
 	}
@@ -399,7 +434,7 @@ func TestTwentyJoinsAtOnceLeaveOneOpenRow(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ok, err := store.AddJoinedAgent("agent-one", "Agent One", "", joinStarted)
+			ok, err := store.AddJoinedAgent("agent-one", "Agent One", "", joinStarted, MessageOrder{})
 			if err != nil {
 				t.Error(err)
 				return

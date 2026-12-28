@@ -239,6 +239,13 @@ type Message struct {
 	// longer than its one-line summary, else the summary.
 	Text     string
 	IssuedAt time.Time
+	// StreamID and Seq are where the frame stands in the listener's stream
+	// (the Envoy-Stream-Id and Envoy-Stream-Seq headers): on one stream a
+	// higher Seq was stored later. A frame answered nak comes again after
+	// later ones were taken, so a reader that must apply messages in the
+	// order they were sent compares Seq, not the order they arrive in.
+	StreamID string
+	Seq      uint64
 }
 
 // SessionConfig configures the unit's Envoy session.
@@ -807,6 +814,7 @@ func (s *Session) handle(header nats.Header, data []byte, respond func(string)) 
 	message := Message{
 		EventID: envelope.EventID, SourceSession: envelope.SourceSession, Topic: envelope.Topic,
 		InReplyTo: envelope.InReplyTo, Supersedes: envelope.Supersedes, Text: envelope.PayloadSummary,
+		StreamID: streamID, Seq: seq,
 	}
 	if envelope.Payload != "" {
 		message.Text = envelope.Payload

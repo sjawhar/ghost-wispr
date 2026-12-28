@@ -6749,11 +6749,12 @@ step_agent_join() {
   local session second before answers spokens deadline last_to_ms name landed gap interval
   # The window after each event and the bound on A's leave are built on the unit's shipped 60 s
   # interval (pointer_interval_s). On a unit set to another one they judge the wrong span, and a
-  # shorter one would fail a correct unit, so the step judges the shipped interval only. Unset, the
-  # unit runs the shipped one.
+  # shorter one would fail a correct unit, so the step judges the shipped interval only. The shipped
+  # config sets it (files/ghost-wispr.yaml), so a value the step cannot read is no answer.
   interval=$(setting GHOST_WISPR_VOICE_JOIN_POINTER_INTERVAL voice join_pointer_interval 2>/dev/null) || interval=''
   case $interval in
-    '' | 60s | 1m | 1m0s) ;;
+    60s | 1m | 1m0s) ;;
+    '') unknown "$step: the step cannot read the unit's pointer interval (voice.join_pointer_interval) from its environment or its config ($config_file), which as shipped sets ${pointer_interval_s}s, so it cannot say which interval its windows and its bound on a leave must be built on" ;;
     *) unknown "$step: the unit's pointer interval (voice.join_pointer_interval) is $interval; this step's windows and its bound on a leave are built on the shipped ${pointer_interval_s}s, so it judges no other" ;;
   esac
   ask_person 'This step records the room in a meeting that it deletes at the end, on the unit and on its Drive folder. It needs you at the Pi: you press the power button when it asks and read a short test text aloud. Tell the people in the room that a test recording runs. Type yes to go on.'
