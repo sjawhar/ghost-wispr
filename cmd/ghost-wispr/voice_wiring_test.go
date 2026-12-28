@@ -475,9 +475,9 @@ func noSpeaker(string) (audio.PlaybackStream, int, error) {
 }
 
 // TestTheShippedPointerIntervalIsTheRostersDefault fails if the span the
-// settings ship and the span the roster falls back to drift apart. Each is
-// declared in its own package — the roster cannot read the config, and the
-// config must not pull the voice in — so this is where the two meet.
+// settings ship and the span the roster falls back to drift apart. Both come
+// from config.DefaultJoinPointerInterval; the settings write it as text,
+// which this test reads back.
 func TestTheShippedPointerIntervalIsTheRostersDefault(t *testing.T) {
 	shipped, _, err := config.Load(filepath.Join(t.TempDir(), "no-such-config.yaml"))
 	if err != nil {
