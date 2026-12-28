@@ -514,6 +514,33 @@ func (l *Loop) SessionEnded(sessionID string) {
 	l.cfg.Unheard.Send(context.WithoutCancel(l.ctx))
 }
 
+// sessionEndFlushWait bounds how long a meeting's end waits for the loop's
+// queued record writes (BeforeSessionEnd).
+const sessionEndFlushWait = 5 * time.Second
+
+// BeforeSessionEnd waits until the record writes the loop queued before the
+// call have run, so the end's write, which queues a notice for each held
+// message the voice never said (storage.SQLiteStore.EndSession), finds each
+// message the voice said already cleared (endHeardResults). The session
+// manager calls it before the end's clearing write, after the session's
+// capture has stopped (session.Manager.SetBeforeSessionEndHook). It waits
+// sessionEndFlushWait at most, on the loop's clock, and not past the loop's
+// close: then the end goes on, with a warning that names the session, and a
+// message whose clear has not run gets its notice.
+func (l *Loop) BeforeSessionEnd(sessionID string) {
+	flushed, expired := make(chan struct{}), make(chan struct{})
+	timer := l.after(sessionEndFlushWait, func() { close(expired) })
+	defer timer.Stop()
+	l.effects.push(func() { close(flushed) })
+	select {
+	case <-flushed:
+	case <-expired:
+		l.logf("voice: warning: the end of session %s went on after %v, before the loop's queued record writes ran", sessionID, sessionEndFlushWait)
+	case <-l.ctx.Done():
+		l.logf("voice: warning: the end of session %s went on without the loop's queued record writes: the loop has closed", sessionID)
+	}
+}
+
 func (l *Loop) dropEndedSession(sessionID string) {
 	l.mu.Lock()
 	defer l.unlock()

@@ -107,6 +107,7 @@ func (*closingsHeard) WithFloor(_ context.Context, start func()) error      { st
 func (*closingsHeard) Close()                                               {}
 func (*closingsHeard) SessionStarted(string, uint64)                        {}
 func (*closingsHeard) SessionEnded(string)                                  {}
+func (*closingsHeard) BeforeSessionEnd(string)                              {}
 func (c *closingsHeard) EnabledChanged() {
 	c.mu.Lock()
 	defer c.mu.Unlock()

@@ -30,6 +30,7 @@ import (
 type voiceControl interface {
 	SessionStarted(sessionID string, seq uint64)
 	SessionEnded(sessionID string)
+	BeforeSessionEnd(sessionID string)
 	EnabledChanged()
 	SessionsDeleted(sessionIDs []string)
 	SegmentsDeleted(sessionID string)
@@ -161,6 +162,15 @@ func (l *voiceLink) SessionStarted(sessionID string, seq uint64) {
 func (l *voiceLink) SessionEnded(sessionID string) {
 	if v := l.get(); v != nil {
 		v.SessionEnded(sessionID)
+	}
+}
+
+// BeforeSessionEnd waits, a bounded time, for the voice's queued record
+// writes, before the end's clearing write decides which held messages get a
+// notice; with the voice off, it does nothing.
+func (l *voiceLink) BeforeSessionEnd(sessionID string) {
+	if v := l.get(); v != nil {
+		v.BeforeSessionEnd(sessionID)
 	}
 }
 
@@ -568,14 +578,17 @@ func voiceCConfig(cfg *config.Config) (*dgagent.Config, error) {
 }
 
 // wireVoiceSessionHooks makes every session start and end reach the voice,
-// and returns what a session delete (the API's and the GC's) calls to make it
-// forget them.
+// with the end's wait for the voice's queued record writes before its
+// clearing write, and returns what a session delete (the API's and the GC's)
+// calls to make it forget them.
 func wireVoiceSessionHooks(manager interface {
 	SetSessionStartedHook(func(string, uint64))
 	SetSessionEndedHook(func(string))
+	SetBeforeSessionEndHook(func(string))
 }, link *voiceLink) func([]string) {
 	manager.SetSessionStartedHook(link.SessionStarted)
 	manager.SetSessionEndedHook(link.SessionEnded)
+	manager.SetBeforeSessionEndHook(link.BeforeSessionEnd)
 	return link.SessionsDeleted
 }
 

@@ -16,6 +16,7 @@ type forgetting struct {
 	mu       sync.Mutex
 	started  []string
 	ended    []string
+	ending   []string
 	deleted  []string
 	segments []string
 }
@@ -30,6 +31,12 @@ func (f *forgetting) SessionEnded(id string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.ended = append(f.ended, id)
+}
+
+func (f *forgetting) BeforeSessionEnd(id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ending = append(f.ending, id)
 }
 
 func (f *forgetting) SessionsDeleted(ids []string) {
@@ -49,17 +56,21 @@ var _ voiceControl = (*forgetting)(nil)
 // sessionHookHolder is a session manager as wireVoiceSessionHooks wires it:
 // it keeps the hooks.
 type sessionHookHolder struct {
-	started func(string, uint64)
-	ended   func(string)
+	started   func(string, uint64)
+	ended     func(string)
+	beforeEnd func(string)
 }
 
 func (h *sessionHookHolder) SetSessionStartedHook(hook func(string, uint64)) { h.started = hook }
 
 func (h *sessionHookHolder) SetSessionEndedHook(hook func(string)) { h.ended = hook }
 
-// TestSessionAndSegmentChangesReachTheVoice fails if a session start, a
-// session end, a session delete (the API's and the GC's) or a segment
-// delete, wired as main wires them, does not reach the voice.
+func (h *sessionHookHolder) SetBeforeSessionEndHook(hook func(string)) { h.beforeEnd = hook }
+
+// TestSessionAndSegmentChangesReachTheVoice fails if a session start, the
+// wait before a session end's clearing write, a session end, a session delete
+// (the API's and the GC's) or a segment delete, wired as main wires them,
+// does not reach the voice.
 func TestSessionAndSegmentChangesReachTheVoice(t *testing.T) {
 	var link voiceLink
 	v := &forgetting{}
@@ -67,10 +78,11 @@ func TestSessionAndSegmentChangesReachTheVoice(t *testing.T) {
 	manager := &sessionHookHolder{}
 
 	forgotten := wireVoiceSessionHooks(manager, &link)
-	if manager.started == nil || manager.ended == nil {
-		t.Fatal("no session-started or session-ended hook on the manager")
+	if manager.started == nil || manager.ended == nil || manager.beforeEnd == nil {
+		t.Fatal("no session-started, session-ended or before-session-end hook on the manager")
 	}
 	manager.started("s0", 1)
+	manager.beforeEnd("s1")
 	manager.ended("s1")
 	forgotten([]string{"s2"})
 
@@ -89,10 +101,10 @@ func TestSessionAndSegmentChangesReachTheVoice(t *testing.T) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	want := map[string][]string{
-		"voice started": {"s0"}, "voice ended": {"s1"}, "voice deleted": {"s2"}, "voice segments": {"s3", "s4"},
+		"voice started": {"s0"}, "voice ending": {"s1"}, "voice ended": {"s1"}, "voice deleted": {"s2"}, "voice segments": {"s3", "s4"},
 	}
 	for name, got := range map[string][]string{
-		"voice started": v.started, "voice ended": v.ended, "voice deleted": v.deleted, "voice segments": v.segments,
+		"voice started": v.started, "voice ending": v.ending, "voice ended": v.ended, "voice deleted": v.deleted, "voice segments": v.segments,
 	} {
 		if !slices.Equal(got, want[name]) {
 			t.Errorf("%s: %v, want %v", name, got, want[name])
