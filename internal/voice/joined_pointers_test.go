@@ -2,8 +2,10 @@ package voice
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -156,15 +158,19 @@ func TestAJoinThatNamesNoSessionIsHeardByTheRoom(t *testing.T) {
 }
 
 // TestADeletedMeetingEndsItsJoin fails if a join outlives the recorder
-// session it listens to. Nothing else would ever end it, and while it stays
-// open the agent's every later JOIN adds no row and reports success, so the
-// agent would join again and again and hear nothing.
+// session it listens to, or ends without its last pointer. Nothing else
+// would ever end it, and while it stays open the agent's every later JOIN
+// adds no row and reports success, so the agent would join again and again
+// and hear nothing. The last pointer is what tells the agent its join is
+// over (R3); the lines went with the meeting, so it names none: an empty
+// range at the agent's cursor. It breaks if the sweep owes nothing for a
+// deleted meeting.
 func TestADeletedMeetingEndsItsJoin(t *testing.T) {
 	runParallel(t)
 	rig := newJoinRig(t, "")
 	rig.record("sess-1")
 	rig.join("agent-1")
-	rig.say("sess-1", "the bridge holds")
+	cursor := rig.say("sess-1", "the bridge holds")
 	rig.round()
 	rig.onePointer("agent-1")
 
@@ -180,6 +186,21 @@ func TestADeletedMeetingEndsItsJoin(t *testing.T) {
 	if open, err := rig.store.OpenJoinedAgents(); err != nil || len(open) != 0 {
 		t.Fatalf("the deleted meeting left %d joins open (%v); the agent could never join again", len(open), err)
 	}
+	stored := rig.envoy.to("agent-1")
+	if len(stored) != 2 {
+		t.Fatalf("after the deletion Envoy stored %d pointers for agent-1; want its first and the last pointer of sess-1:\n%s", len(stored), pointersOf(stored))
+	}
+	if last := stored[1]; last.field("session") != "sess-1" || last.field("ended") != "true" || last.number(t, "lines") != 0 ||
+		last.number(t, "since") != cursor || last.number(t, "to_ms") != cursor {
+		t.Errorf("the last pointer of the deleted meeting is session %q, ended %q, lines %d, since %d, to_ms %d; want sess-1, true, 0, %d, %d:\n%s",
+			last.field("session"), last.field("ended"), last.number(t, "lines"), last.number(t, "since"), last.number(t, "to_ms"), cursor, cursor, last.text)
+	}
+	// Its text says the session is gone, and not where to see a refinement
+	// of it, which no longer exists.
+	if last := stored[1]; !strings.Contains(last.text, "\nThe recorder session sess-1 was deleted, so it has no lines to read.\n") ||
+		strings.Contains(last.text, "refinement_status") {
+		t.Errorf("the last pointer of the deleted meeting does not say the recorder session was deleted, or still names refinement_status:\n%s", last.text)
+	}
 
 	// The agent joins the next meeting, which the open join would have
 	// swallowed.
@@ -188,9 +209,9 @@ func TestADeletedMeetingEndsItsJoin(t *testing.T) {
 	line := rig.say("sess-2", "another meeting")
 	rig.round()
 
-	stored := rig.envoy.to("agent-1")
-	if len(stored) != 2 || stored[1].field("session") != "sess-2" || stored[1].number(t, "to_ms") != line {
-		t.Errorf("after the deletion the agent got %d pointers, the last naming %q; want one for sess-2:\n%s",
+	stored = rig.envoy.to("agent-1")
+	if len(stored) != 3 || stored[2].field("session") != "sess-2" || stored[2].number(t, "to_ms") != line {
+		t.Errorf("after the deletion the agent got %d pointers, the last naming %q; want the first, the last of sess-1, and one for sess-2:\n%s",
 			len(stored), stored[len(stored)-1].field("session"), pointersOf(stored))
 	}
 }
@@ -879,6 +900,49 @@ func TestEachAgentsPointerHasItsOwnKey(t *testing.T) {
 	}
 }
 
+// TestALastPointerAfterALostAnswerHasItsOwnKey fails if the last pointer of
+// a join and a live pointer of it with the same range share an idempotency
+// key. Envoy stored the live pointer and its answer was lost, so the cursor
+// did not move; the meeting then ends with no new line, and the last pointer
+// names the same join, since and to_ms. Envoy stores one message for each
+// key, so it would take the last pointer for the live one, and the agent
+// would never hear that its join is over. It breaks if pointerKey leaves
+// out whether the join is over.
+func TestALastPointerAfterALostAnswerHasItsOwnKey(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	rig.record("sess-1")
+	rig.join("agent-1")
+	rig.say("sess-1", "the bridge holds")
+	rig.envoy.fails(context.DeadlineExceeded)
+	rig.round()
+	// Envoy stored the pointer; the answer that said so was lost.
+	rig.envoy.mu.Lock()
+	if len(rig.envoy.sends) != 1 || len(rig.envoy.stored) != 0 {
+		rig.envoy.mu.Unlock()
+		t.Fatalf("control: %d sends and %d stored, want one live send whose answer was lost", len(rig.envoy.sends), len(rig.envoy.stored))
+	}
+	rig.envoy.stored = append(rig.envoy.stored, rig.envoy.sends[0])
+	rig.envoy.mu.Unlock()
+	rig.envoy.fails(nil)
+	rig.clock.Advance(time.Second)
+
+	rig.end("sess-1")
+	rig.clock.Advance(time.Minute)
+	rig.round()
+
+	stored := rig.envoy.to("agent-1")
+	if len(stored) != 2 || stored[1].field("ended") != "true" {
+		t.Fatalf("Envoy stored %d pointers, want the live one and the last one:\n%s", len(stored), pointersOf(stored))
+	}
+	if stored[0].field("since") != stored[1].field("since") || stored[0].field("to_ms") != stored[1].field("to_ms") {
+		t.Errorf("control: the two pointers name different ranges, so their keys differ whatever the key holds:\n%s", pointersOf(stored))
+	}
+	if owed, err := rig.store.JoinedAgentsOwedAPointer(); err != nil || len(owed) != 0 {
+		t.Errorf("the store still owes %+v (%v)", owed, err)
+	}
+}
+
 func TestALeftOrGoneAgentGetsNoPointer(t *testing.T) {
 	runParallel(t)
 	rig := newJoinRig(t, "")
@@ -892,8 +956,11 @@ func TestALeftOrGoneAgentGetsNoPointer(t *testing.T) {
 
 	rig.leave("agent-1")
 	left := rig.clock.Now()
-	rig.envoy.gone("agent-2", rig.clock.Now().Add(-90*time.Minute))
-	rig.clock.Advance(time.Minute)
+	// agent-2 stops: Envoy has no live session for it, and its last
+	// registration came after the round that read it live. Its hour passes.
+	stopped := rig.clock.Now()
+	rig.envoy.gone("agent-2", stopped)
+	rig.clock.Advance(time.Hour + time.Minute)
 	rig.say("sess-1", "the hinge is cut")
 	rig.round()
 
@@ -913,6 +980,9 @@ func TestALeftOrGoneAgentGetsNoPointer(t *testing.T) {
 	for i := range listed {
 		if listed[i].Agent == "agent-1" && !listed[i].LeftAt.Equal(left) {
 			t.Errorf("agent-1 left at %s, want %s", listed[i].LeftAt, left)
+		}
+		if listed[i].Agent == "agent-2" && !listed[i].LeftAt.Equal(stopped.Add(time.Hour)) {
+			t.Errorf("agent-2 left at %s, want its last registration plus an hour, %s", listed[i].LeftAt, stopped.Add(time.Hour))
 		}
 	}
 }
@@ -938,6 +1008,156 @@ func TestAStoppedAgentKeepsItsJoin(t *testing.T) {
 	}
 	if open := rig.openJoin("agent-1"); open.SessionID != "sess-1" {
 		t.Errorf("the join of a stopped agent listens to %q, want sess-1", open.SessionID)
+	}
+}
+
+// silentRegistry is Envoy whose registry does not answer for one agent
+// while silent is set.
+type silentRegistry struct {
+	*joinEnvoy
+	agent  string
+	silent atomic.Bool
+}
+
+func (e *silentRegistry) Lookup(ctx context.Context, id string) (envoy.SessionInfo, error) {
+	if id == e.agent && e.silent.Load() {
+		return envoy.SessionInfo{}, errors.New("the registry did not answer")
+	}
+	return e.joinEnvoy.Lookup(ctx, id)
+}
+
+// TestAWaitingJoinOfAnAgentGoneBeforeTheMeetingIsNeverBoundToIt fails if a
+// page lists an agent for a meeting that began after it went away. The
+// round reads the registry before it binds a waiting join, and a join of an
+// agent Envoy last saw more than an hour before the meeting began is not
+// bound to it; one bound while the registry did not answer is unbound when
+// it does. With no last registration in the answer, the join ends unbound at
+// the clock. agent-2, which is live, is the control: its join binds. It
+// breaks if planRound binds before the answers are read, if the binding
+// ignores them, and if applyGone ends a join bound after its agent went
+// away without unbinding it.
+func TestAWaitingJoinOfAnAgentGoneBeforeTheMeetingIsNeverBoundToIt(t *testing.T) {
+	runParallel(t)
+	for _, tc := range []struct {
+		name          string
+		lastSeen      bool
+		answeredFirst bool
+	}{
+		{"the registry answers before the meeting is bound", true, true},
+		{"the registry answers once the meeting is bound", true, false},
+		{"the answer names no last registration", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := newJoinRig(t, "")
+			registry := &silentRegistry{joinEnvoy: rig.envoy, agent: "agent-1"}
+			rig.roster.cfg.Envoy = registry
+			rig.join("agent-1")
+			rig.join("agent-2")
+			seen := time.Time{}
+			if tc.lastSeen {
+				seen = rig.clock.Now().Add(-3 * time.Hour)
+			}
+			rig.envoy.gone("agent-1", seen)
+			registry.silent.Store(!tc.answeredFirst)
+			rig.clock.Advance(time.Second)
+			rig.record("sess-1")
+			rig.say("sess-1", "the bridge holds")
+			rig.round()
+			if !tc.answeredFirst {
+				registry.silent.Store(false)
+				rig.clock.Advance(time.Minute)
+				rig.round()
+			}
+			ended := rig.clock.Now()
+
+			if one := rig.onePointer("agent-2"); one.field("session") != "sess-1" {
+				t.Errorf("control: the live agent's pointer names %q, want sess-1", one.field("session"))
+			}
+			for _, listed := range rig.listed("sess-1") {
+				if listed.Agent == "agent-1" {
+					t.Errorf("sess-1, which began %s, lists agent-1 (left %s for %q), which Envoy last saw at %s",
+						rig.clock.Now().Format(time.RFC3339), listed.LeftAt.Format(time.RFC3339), listed.LeaveReason, seen.Format(time.RFC3339))
+				}
+			}
+			var gone *storage.JoinedAgent
+			joins := rig.joins()
+			for i := range joins {
+				if joins[i].Agent == "agent-1" {
+					gone = &joins[i]
+				}
+			}
+			if gone == nil || gone.SessionID != "" || gone.LeaveReason != storage.LeaveSessionGone {
+				t.Fatalf("agent-1's join is %+v; want it ended unbound for %q", gone, storage.LeaveSessionGone)
+			}
+			want := ended
+			if tc.lastSeen {
+				want = seen.Add(time.Hour)
+			}
+			if !gone.LeftAt.Equal(want) {
+				t.Errorf("agent-1 left at %s, want %s", gone.LeftAt.Format(time.RFC3339Nano), want.Format(time.RFC3339Nano))
+			}
+			if tc.answeredFirst {
+				if tries := rig.envoy.tries("agent-1"); tries != 0 {
+					t.Errorf("the gone agent drew %d sends, want none", tries)
+				}
+			}
+		})
+	}
+}
+
+// TestAnAgentThatStoppedKeepsItsJoinForAnHour fails if a join ends as soon
+// as Envoy has no live session for its agent, or not once the hour after
+// its last registration has passed. An agent that stops cleanly deletes its
+// registration, and Envoy answers it as it answers one gone: no live
+// session, and when it last registered. The Design gives it the hour after
+// that registration; its pointers go meanwhile, for it to read when it runs
+// again, and a registration that comes back starts the hour again. It
+// breaks if goneAt reads every answer with no live session as gone now.
+func TestAnAgentThatStoppedKeepsItsJoinForAnHour(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	rig.record("sess-1")
+	rig.join("agent-1")
+	rig.say("sess-1", "the bridge holds")
+	rig.round()
+
+	rig.envoy.gone("agent-1", rig.clock.Now())
+	rig.clock.Advance(time.Minute)
+	rig.say("sess-1", "the hinge is cut")
+	rig.round()
+	if open := rig.openJoin("agent-1"); open.SessionID != "sess-1" {
+		t.Fatalf("a minute after the agent stopped its join listens to %q, want sess-1", open.SessionID)
+	}
+	if stored := rig.envoy.to("agent-1"); len(stored) != 2 {
+		t.Fatalf("Envoy stored %d pointers for the stopped agent, want 2:\n%s", len(stored), pointersOf(stored))
+	}
+
+	// It runs again, and stops again.
+	rig.envoy.lives("agent-1", "agent agent-1")
+	rig.clock.Advance(30 * time.Minute)
+	rig.say("sess-1", "the door is open")
+	rig.round()
+	stopped := rig.clock.Now()
+	rig.envoy.gone("agent-1", stopped)
+	rig.clock.Advance(time.Hour - time.Second)
+	rig.say("sess-1", "the lamp is lit")
+	rig.round()
+	if open := rig.openJoin("agent-1"); open.SessionID != "sess-1" {
+		t.Fatalf("a second before its hour was over the join listens to %q, want sess-1", open.SessionID)
+	}
+	before := len(rig.envoy.to("agent-1"))
+
+	rig.clock.Advance(time.Second)
+	rig.say("sess-1", "the road is long")
+	rig.round()
+
+	rig.noOpenJoin("agent-1")
+	listed := rig.listed("sess-1")
+	if len(listed) != 1 || listed[0].LeaveReason != storage.LeaveSessionGone || !listed[0].LeftAt.Equal(stopped.Add(time.Hour)) {
+		t.Errorf("sess-1 lists %+v; want agent-1 gone at %s, its last registration plus an hour", listed, stopped.Add(time.Hour))
+	}
+	if stored := rig.envoy.to("agent-1"); len(stored) != before {
+		t.Errorf("the round that found the hour over sent %d more pointers, want none:\n%s", len(stored)-before, pointersOf(stored))
 	}
 }
 
