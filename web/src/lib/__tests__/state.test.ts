@@ -702,3 +702,45 @@ describe('a capture pause', () => {
     expect(appState.interimText).toBe('Seven quiet violins')
   })
 })
+
+describe("a meeting's end that comes after the next meeting started", () => {
+  const at = (s: number) => `2026-12-28T10:00:${String(s).padStart(2, '0')}Z`
+  const started = (id: string, s: number) =>
+    applyEvent({ type: 'session_started', version: 1, timestamp: at(s), session_id: id })
+  const ended = (id: string, s: number) =>
+    applyEvent({ type: 'session_ended', version: 1, timestamp: at(s), session_id: id, duration: 1 })
+  const line = (id: string, text: string, s: number) =>
+    applyEvent({
+      type: 'live_transcript',
+      version: 1,
+      timestamp: at(s),
+      session_id: id,
+      speaker: 0,
+      text,
+      start_time: 0,
+      end_time: 1,
+    })
+
+  // The server can send a meeting's end after the next meeting's start: a
+  // capture pause ends the meeting while the next one can already start. The
+  // page must keep the meeting that runs, with its words.
+  it('keeps the new meeting when it comes after the new one started', () => {
+    started('old', 0)
+    line('old', 'old words', 1)
+    started('new', 5)
+    line('new', 'first new words', 6)
+    ended('old', 7)
+    line('new', 'more new words', 8)
+
+    expect(appState.activeSessionId).toBe('new')
+    expect(appState.activeSessionStartedAt).toBe(Date.parse(at(5)))
+    expect(appState.liveSegmentsSessionId).toBe('new')
+    expect(appState.liveSegments.map((s) => s.text)).toEqual(['first new words', 'more new words'])
+  })
+
+  it('control: the end of the meeting that runs clears it', () => {
+    started('new', 5)
+    ended('new', 7)
+    expect(appState.activeSessionId).toBe('')
+  })
+})
