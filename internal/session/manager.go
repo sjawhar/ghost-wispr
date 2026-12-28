@@ -56,7 +56,7 @@ type Manager struct {
 	flushesRunning                 int               // flushes storing the words they took from the buffer (flushBuffer); an end waits for them before it writes
 	flushing                       sync.Mutex        // held by a flush from taking its words to storing them (flushBuffer), so words are stored in the order spoken
 	sealedSession                  string            // a session whose end is writing it: no flush takes words for it (endSession)
-	resumedIntoSeal                string            // a sealed session that capture resumed onto during its end (ResumeCapture): an end of it that fails keeps it sealed, so the words spoken since wait for the next session
+	resumedIntoSeal                string            // a session that capture resumed onto while its end was under way or failed (ResumeCapture): an end of it that fails keeps it sealed, so the words spoken since wait for the next session
 	failedEnd                      sessionEnd        // how far an end of the current session that failed got
 	finalizeWaiter                 chan struct{}     // closed by Deepgram's next Finalize reply; see AwaitFinalize
 	lastIDTime                     time.Time         // the start second the latest session ID names
@@ -745,13 +745,14 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 			m.mu.Lock()
 			m.failedEnd = end
 			m.endingSession = false
-			// While capture is paused, or once it resumed onto the sealed
-			// session (ResumeCapture), the session stays sealed: the capture
-			// gate can open once an end of it waited before its clearing
-			// write, and the words spoken after the resume are the next
-			// session's. They wait in the buffer until an end of it, the
-			// pause's retry, is done.
-			if !m.capturePaused && m.resumedIntoSeal != sessionID {
+			// Once capture resumed onto the session (ResumeCapture), it stays
+			// sealed: the capture gate can open once an end of it waited
+			// before its clearing write, and the words spoken after the
+			// resume are the next session's. They wait in the buffer until an
+			// end of it, the pause's retry, is done. While capture stays
+			// paused, every word in the buffer was spoken before the pause,
+			// so the session takes it again, and the retry stores it.
+			if m.resumedIntoSeal != sessionID {
 				m.sealedSession = ""
 			}
 			m.endsDone.Broadcast()
@@ -1758,8 +1759,8 @@ func (m *Manager) finalizeReplied() {
 // pause are dropped too (afterFloorLocked). It must run before audio flows
 // again. It takes an arm (ArmTestSessions): the capture it opens is then a
 // test span. Without one, the capture is what it was before the closing: a
-// hold's release opens the same span again. A resume onto a sealed session,
-// whose end waits before its clearing write, keeps it sealed even if that end
+// hold's release opens the same span again. A resume onto a session whose
+// end is under way or failed seals it, and keeps it sealed even if that end
 // fails (endSession), so no word spoken after the resume lands in it.
 func (m *Manager) ResumeCapture() {
 	m.mu.Lock()
@@ -1770,8 +1771,9 @@ func (m *Manager) ResumeCapture() {
 	}
 	m.resumes++
 	m.capturePaused = false
-	if m.sealedSession != "" && m.sealedSession == m.currentSessionID {
-		m.resumedIntoSeal = m.sealedSession
+	if id := m.currentSessionID; id != "" && (m.endingSession || m.failedEnd.sessionID == id) {
+		m.sealedSession = id
+		m.resumedIntoSeal = id
 	}
 	if m.testArmed {
 		m.testCapture = true
