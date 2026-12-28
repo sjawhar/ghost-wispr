@@ -515,6 +515,36 @@ func TestARetryRunsAsTheGivenWork(t *testing.T) {
 	}
 }
 
+// TestASendSoonWithNoOpenRunStartsNoWork fails if SendSoon starts work while
+// no Envoy run is open: the open sends the queue, and a delivery while the
+// unit's Envoy session is closed would start work that sends nothing. The
+// control is the same call once a run is open, which starts one piece of
+// work that sends the message.
+func TestASendSoonWithNoOpenRunStartsNoWork(t *testing.T) {
+	runParallel(t)
+	var works, sends atomic.Int64
+	outbox := NewOutbox(OutboxConfig{Queue: oneMessage(), Logf: t.Logf,
+		Send: func(context.Context, string, string, string, string) error {
+			sends.Add(1)
+			return errors.New("the listener did not answer")
+		},
+		Go: func(f func(context.Context)) {
+			works.Add(1)
+			f(context.Background())
+		}})
+	t.Cleanup(func() { outbox.EnvoyClosed(^uint64(0)) })
+	outbox.SendSoon()
+	if works.Load() != 0 || sends.Load() != 0 {
+		t.Fatalf("SendSoon with no Envoy run open started %d pieces of work and sent %d, want none", works.Load(), sends.Load())
+	}
+	outbox.EnvoyOpened(context.Background(), 1)
+	sent := sends.Load()
+	outbox.SendSoon()
+	if works.Load() != 1 || sends.Load() != sent+1 {
+		t.Fatalf("control: SendSoon with a run open started %d pieces of work and sent %d more, want one piece of work and one send", works.Load(), sends.Load()-sent)
+	}
+}
+
 // TestManyCallersLoseNoMessageAndSendNoneTwice fails if, among many callers
 // at once whose contexts are live, already done or cancelled at random, a
 // message a live caller queued is still owed once every caller has

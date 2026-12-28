@@ -102,9 +102,9 @@ func TestAReplyStoredAsItsMeetingEndedHasItsNoticeInTheSameWrite(t *testing.T) {
 // TestOnlyAReplyAskedHeldAndStoredUnheldQueuesANotice fails if AddVoiceItem
 // queues a notice the end's write would not (queueUnheardNotices): one for a
 // test session, whose words never leave the unit, for a reply with no agent
-// to tell or no message to answer, or for a reply its meeting holds, whose
-// notice the meeting's end decides. The reply in an ended meeting is the
-// control.
+// to tell or no message to answer, for a reply its meeting holds, whose
+// notice the meeting's end decides, or for an item that is no reply, which
+// the end's write never takes. The reply in an ended meeting is the control.
 func TestOnlyAReplyAskedHeldAndStoredUnheldQueuesANotice(t *testing.T) {
 	runParallel(t)
 	for _, c := range []struct {
@@ -131,12 +131,17 @@ func TestOnlyAReplyAskedHeldAndStoredUnheldQueuesANotice(t *testing.T) {
 			VoiceItem{EventID: "evt-1", Target: "agent-1"}, nil},
 		{"held in a recording meeting", func(t *testing.T, s *SQLiteStore) { recordSessions(t, s, "sess") },
 			VoiceItem{EventID: "evt-1", Target: "agent-1", Held: true}, nil},
+		{"a call, not a reply", func(t *testing.T, s *SQLiteStore) { recordEndedSession(t, s, "sess") },
+			VoiceItem{Kind: "call", Name: "dispatch_read", Status: "ok", EventID: "evt-1", Target: "agent-1", Held: true}, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			store := newTestSQLiteStore(t)
 			c.meeting(t, store)
 			reply := c.reply
-			reply.SessionID, reply.Kind, reply.At, reply.Text = "sess", "reply", recordStarted, "The bridge is ready."
+			reply.SessionID, reply.At, reply.Text = "sess", recordStarted, "The bridge is ready."
+			if reply.Kind == "" {
+				reply.Kind = "reply"
+			}
 			addVoiceItem(t, store, reply)
 			notices, err := store.PendingUnheardNotices()
 			if err != nil {

@@ -386,6 +386,37 @@ func TestANoticeTheStoreCouldNotForgetIsForgottenOnATimer(t *testing.T) {
 	}
 }
 
+// TestADroppedNoticeTheStoreCouldNotForgetIsForgottenOnATimer fails if a
+// round whose delete of a notice it drops, one whose sender is no address
+// Envoy carries, fails leaves no retry: the row would stay owed until the
+// next meeting's end or Envoy open. Nothing is ever sent for it.
+func TestADroppedNoticeTheStoreCouldNotForgetIsForgottenOnATimer(t *testing.T) {
+	runParallel(t)
+	store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
+	recordMeeting(t, store, "sess-1")
+	holdAgentMessage(t, store, "sess-1", "agent/one", "evt-1")
+	endMeeting(t, store, "sess-1")
+	if _, err := store.DB().Exec(`CREATE TRIGGER refuse_forget BEFORE DELETE ON unheard_notices BEGIN SELECT RAISE(FAIL, 'forget refused'); END`); err != nil {
+		t.Fatal(err)
+	}
+	envoyFake := &noticeEnvoy{}
+	clock := fakeclock.New(t, loopBase)
+	openNoticesOn(t, store, envoyFake, clock)
+	if owed := owedNotices(t, store); len(envoyFake.sends) != 0 || len(owed) != 1 {
+		t.Fatalf("control: the open sent %v and the store owes %v, want no send and the row kept by the refused delete", envoyFake.sends, owed)
+	}
+	if _, err := store.DB().Exec(`DROP TRIGGER refuse_forget`); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(unheardNoticeRetry)
+	if owed := owedNotices(t, store); len(owed) != 0 {
+		t.Fatalf("after the store recovered and one retry interval the store still owes %v, want the dropped notice deleted", owed)
+	}
+	if len(envoyFake.sends) != 0 {
+		t.Errorf("the unit sent %v, want nothing sent for a sender Envoy cannot carry", envoyFake.sends)
+	}
+}
+
 // TestARetiredNoticeTheStoreCouldNotForgetIsNotTriedAfresh fails if a round
 // whose delete of a retired notice fails also forgets how long the unit has
 // been trying it: the retry would find the notice new and send it for three
