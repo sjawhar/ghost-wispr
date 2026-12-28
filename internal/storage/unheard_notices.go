@@ -41,6 +41,15 @@ type UnheardNotice struct {
 	QueuedAt time.Time
 }
 
+// noticeableReply is the voice_record row a notice can name: a reply with an
+// agent to tell and a message to answer, in a session that is not a test
+// session, which sends no other event either (queueLifecycleEvent): nothing
+// of it leaves the unit. target and event_id are nullable
+// (voiceRecordSchema), and optionalText writes NULL for "", so the filter
+// also keeps a NULL from the scan of a query that reads them.
+const noticeableReply = `COALESCE(target, '') != '' AND COALESCE(event_id, '') != ''
+	AND EXISTS (SELECT 1 FROM sessions WHERE id = voice_record.session_id AND test_session = 0)`
+
 // clearHeldResults ends the hold of session sessionID's held results in tx,
 // the end's write (EndSession, endStaleSession), and first queues the
 // notices those rows owe (queueUnheardNotices): the queue and the clear are
@@ -67,17 +76,11 @@ func clearHeldResults(tx *sql.Tx, sessionID string) error {
 // sound the end cut before any of it played gets no notice either: the
 // record does not tell the two apart.
 //
-// A test recorder session queues none, as it sends no other event
-// (queueLifecycleEvent): nothing of it leaves the unit.
+// A test recorder session queues none (noticeableReply).
 func queueUnheardNotices(tx *sql.Tx, sessionID string) error {
 	what := fmt.Sprintf("queue the notices of the held messages of session %s", sessionID)
-	// target and event_id are nullable (voiceRecordSchema), and optionalText
-	// writes NULL for "": the filter leaves out a reply with no agent to tell
-	// or no message to answer, so no NULL reaches the scan and fails the end.
 	rows, err := tx.Query(`SELECT target, event_id, COALESCE(text, ''), at FROM voice_record
-		WHERE session_id = ? AND held != 0 AND kind = 'reply'
-		  AND COALESCE(target, '') != '' AND COALESCE(event_id, '') != ''
-		  AND EXISTS (SELECT 1 FROM sessions WHERE id = ? AND test_session = 0)`, sessionID, sessionID)
+		WHERE session_id = ? AND held != 0 AND kind = 'reply' AND `+noticeableReply, sessionID)
 	if err != nil {
 		return fmt.Errorf("%s: %w", what, err)
 	}
@@ -212,14 +215,12 @@ func (runs saidRuns) wordsAfter(at time.Time) map[string]bool {
 // queueNoMeetingNotice queues, in tx, the notice of reply row id, which its
 // write asked held and stored unheld: the meeting it was for was no longer
 // recording, so no end's write will queue a notice for it. It takes the end's
-// filters and key (queueUnheardNotices), so the agent gets one notice
-// whichever write queues it, and none for a test session.
+// filter (noticeableReply) and key (queueUnheardNotices), so the agent gets
+// one notice whichever write queues it, and none for a test session.
 func queueNoMeetingNotice(tx *sql.Tx, id int64, eventID string) error {
 	if _, err := tx.Exec(`INSERT OR IGNORE INTO unheard_notices(idempotency_key, target, event_id, text, queued_at)
 		SELECT ?, target, event_id, ?, ? FROM voice_record
-		WHERE id = ? AND held = 0
-		  AND COALESCE(target, '') != '' AND COALESCE(event_id, '') != ''
-		  AND EXISTS (SELECT 1 FROM sessions WHERE id = voice_record.session_id AND test_session = 0)`,
+		WHERE id = ? AND held = 0 AND `+noticeableReply,
 		unheardNoticeKey(eventID), NoMeetingNotice, recordTime(time.Now().UTC()), id); err != nil {
 		return fmt.Errorf("queue the notice of reply %d, stored as its meeting ended: %w", id, err)
 	}
