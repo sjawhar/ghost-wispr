@@ -28,7 +28,7 @@ type rosterManager struct {
 	mu      sync.Mutex
 	session string
 	pending time.Time
-	sealed  func(sessionID string)
+	sealed  func(sessionID string) error
 	work    []func(context.Context)
 	asked   atomic.Int64
 }
@@ -48,7 +48,7 @@ func (m *rosterManager) EarliestPendingAppend() time.Time {
 	return m.pending
 }
 
-func (m *rosterManager) SetSessionSealedHook(hook func(sessionID string)) {
+func (m *rosterManager) SetSessionSealedHook(hook func(sessionID string) error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.sealed = hook
@@ -81,7 +81,7 @@ func (m *rosterManager) startedWork() []func(context.Context) {
 	return m.work
 }
 
-func (m *rosterManager) sealedHook() func(sessionID string) {
+func (m *rosterManager) sealedHook() func(sessionID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.sealed
@@ -313,7 +313,9 @@ func TestTheUnitWiresItsRosterEndToEnd(t *testing.T) {
 	manager.records("")
 	before := len(agents.all())
 
-	sealed("sess-2")
+	if err := sealed("sess-2"); err != nil {
+		t.Errorf("the sealed hook reported %v, want the last range of sess-2 fixed", err)
+	}
 
 	if n := len(agents.all()); n != before {
 		t.Errorf("the sealed hook sent %d messages, want none: the unit's stop waits for it", n-before)
