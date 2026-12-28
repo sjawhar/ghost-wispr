@@ -63,6 +63,8 @@ func TestAWakeOpensOrUnmutesTheSession(t *testing.T) {
 		r.quiet()
 		eventually(t, "the input muted after the exchange", c.muted)
 		eventually(t, "the voice's audio held between exchanges", c.isHeld)
+		c.toldAtOpen(t)
+		told := len(c.contextsNow())
 		r.hear("Wispr, and when does it ship?", true)
 		r.noOpen("a second wake opened a second session of a voice that keeps its session", 200*time.Millisecond)
 		eventually(t, "the input unmuted at the second wake", func() bool { return !c.muted() })
@@ -70,8 +72,8 @@ func TestAWakeOpensOrUnmutesTheSession(t *testing.T) {
 		if n := r.count("wake_heard"); n != 2 {
 			t.Errorf("%d wake_heard lines, want one a wake", n)
 		}
-		eventually(t, "the held-results context at each wake", func() bool {
-			return slices.Contains(c.contextsNow(), HeldResultsContext(nil))
+		eventually(t, "the held-results context at the second wake", func() bool {
+			return slices.Contains(c.contextsNow()[told:], HeldResultsContext(nil))
 		})
 	})
 	t.Run("a session an exchange", func(t *testing.T) {
@@ -142,7 +144,7 @@ func TestQuietMutesInput(t *testing.T) {
 			r.hear("So we should check the budget.", true)
 			r.clock.Advance(6 * time.Second) // 12 s after the voice, 6 s after the room
 			c.barrier(t)
-			if c.muted() {
+			if c.muted() || !r.exchangeOpen() {
 				t.Fatal("the input closed 6 s after room speech")
 			}
 			r.clock.Advance(4100 * time.Millisecond)

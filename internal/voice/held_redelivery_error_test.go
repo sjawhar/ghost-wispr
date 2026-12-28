@@ -65,6 +65,7 @@ func TestReplyRedeliveryAfterRecorderErrorFollowingCommit(t *testing.T) {
 	runParallel(t)
 	r, rec, light := heldRig(t)
 	c := r.wake("check the bridge")
+	c.toldAtOpen(t)
 	r.l.cfg.Recorder = &committedReplyErrorRecorder{heldRecorder: rec}
 	m := message()
 	if err := r.l.Deliver(context.Background(), m); err == nil {

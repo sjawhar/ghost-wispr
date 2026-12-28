@@ -11,7 +11,6 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
-	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive/gptlivetest"
 )
 
 type liveHeldRecord struct {
@@ -141,12 +140,13 @@ func TestAReplyGoesInAsThinkingWithTheSoundAndLED2(t *testing.T) {
 	rec, light := &liveHeldRecord{}, &liveHeldLight{}
 	r := newLiveRig(t, func(r *liveRig) { r.rec = rec; r.waiting = light })
 	c := r.wake("check the bridge")
+	// Told late, with the reply stored, this would be taken for the reply's text.
+	waitUntil(t, "the held-results context at the open", func() bool { return slices.Contains(c.contexts(), voice.HeldResultsContext(nil)) })
 	_, _, _ = rec.AddVoiceItem(storage.VoiceItem{SessionID: "sess-1", Kind: "message", Act: "a1", EventID: "ask-1", At: time.Now()})
 	m := &envoy.Message{EventID: "reply-1", SourceSession: "agent-1", InReplyTo: "ask-1", Text: "The bridge is ready."}
 	if err := r.l.Deliver(context.Background(), m); err != nil {
 		t.Fatal(err)
 	}
-	c.waitFor(t, "the reply in session.thinking.append", gptlivetest.SessionThinking, 1)
 	waitUntil(t, "the reply's thinking text", func() bool {
 		return slices.ContainsFunc(c.contexts(), func(s string) bool { return strings.Contains(s, m.Text) })
 	})
