@@ -153,21 +153,27 @@ func TestAMessageQueuedDuringARoundGoesWithThatRound(t *testing.T) {
 	}
 }
 
-// TestALateCallerIsHeardWhenTheRoundEndsBesideIt fails if a caller that
-// loses to a round in flight can go unheard: the round ends, gives up its
-// turn and finds nobody asked, in the instant before the loser says it
-// asked. The loser is held there until the round has ended, so the instant
-// is the whole test; its message must still go with that round.
+// TestALateCallerIsHeardWhenTheRoundEndsBesideIt fails if a caller can go
+// unheard when the round in flight ends just as it calls: the round gives up
+// its turn and finds nobody asked, in the instant before the caller asks.
+// The caller is held after it asked and before it bids until the round has
+// ended, so wherever a later change puts the ask after the bid, this caller
+// has not asked when the round looks; its message must still go with that
+// round, and the caller, once let go, must run no round of its own.
 func TestALateCallerIsHeardWhenTheRoundEndsBesideIt(t *testing.T) {
 	runParallel(t)
 	queue := oneMessage()
 	var mu sync.Mutex
 	var sent []string
-	lost, release, loserDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	outbox := NewOutbox(OutboxConfig{Queue: queue, Logf: t.Logf})
-	outbox.lostRace = func() {
-		close(lost)
-		<-release
+	var reads atomic.Int64
+	late, release, lateDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var lateCalls atomic.Bool
+	outbox := NewOutbox(OutboxConfig{Queue: readCounter{MessageQueue: queue, reads: &reads}, Logf: t.Logf})
+	outbox.competing = func() {
+		if lateCalls.Load() {
+			close(late)
+			<-release
+		}
 	}
 	outbox.send = func(_ context.Context, to, _, _, _ string) error {
 		mu.Lock()
@@ -177,26 +183,90 @@ func TestALateCallerIsHeardWhenTheRoundEndsBesideIt(t *testing.T) {
 			queue.mu.Lock()
 			queue.rows = append(queue.rows, QueuedMessage{Key: "key-2", Target: "agent-2", InReplyTo: "evt-2", Text: "Nobody heard it."})
 			queue.mu.Unlock()
-			go func() { outbox.Send(context.Background()); close(loserDone) }()
+			lateCalls.Store(true)
+			go func() { outbox.Send(context.Background()); close(lateDone) }()
 			select {
-			case <-lost:
+			case <-late:
 			case <-time.After(testWait):
-				t.Error("the late caller did not lose to the round in flight")
+				t.Error("the late caller did not reach its bid")
 			}
 		}
 		return nil
 	}
 	outbox.EnvoyOpened(context.Background(), 1)
+	mu.Lock()
+	ended := slices.Clone(sent)
+	mu.Unlock()
 	close(release)
 	select {
-	case <-loserDone:
+	case <-lateDone:
 	case <-time.After(testWait):
 		t.Fatal("the late caller did not return")
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	if len(sent) != 2 || sent[1] != "agent-2" {
-		t.Fatalf("the unit sent %v, want the late caller's message to follow in the same round", sent)
+	if !slices.Equal(ended, []string{"agent-1", "agent-2"}) {
+		t.Fatalf("the round ended having sent %v, want the late caller's message to follow in that round", ended)
+	}
+	if reads.Load() != 2 {
+		t.Fatalf("the queue was read %d times, want two: the round's and its read for the late caller, and none by the caller it served", reads.Load())
+	}
+}
+
+// TestTheStopsCutOffRoundStillSendsALiveCallersMessage fails if a message
+// waits for a later trigger because the round it was left to is the one the
+// stop cut off: a meeting that ends as the unit stops asks under a context
+// the stop does not cancel, so its notice must go while the Envoy session is
+// still open.
+func TestTheStopsCutOffRoundStillSendsALiveCallersMessage(t *testing.T) {
+	runParallel(t)
+	queue := oneMessage()
+	stopping, stop := context.WithCancel(context.Background())
+	var sent []string
+	cutOff := false
+	outbox := NewOutbox(OutboxConfig{Queue: queue, Logf: t.Logf})
+	outbox.send = func(ctx context.Context, to, _, _, _ string) error {
+		if !cutOff {
+			cutOff = true
+			stop()
+			queue.mu.Lock()
+			queue.rows = append(queue.rows, QueuedMessage{Key: "key-2", Target: "agent-2", InReplyTo: "evt-2", Text: "Nobody heard it."})
+			queue.mu.Unlock()
+			outbox.Send(context.WithoutCancel(stopping))
+			return ctx.Err()
+		}
+		sent = append(sent, to)
+		return nil
+	}
+	outbox.EnvoyOpened(stopping, 1)
+	if !slices.Equal(sent, []string{"agent-1", "agent-2"}) || queue.left() != 0 {
+		t.Fatalf("after the stop cut off its round the unit sent %v and owes %d, want both messages sent for the caller the stop did not cut off", sent, queue.left())
+	}
+}
+
+// TestACutOffCallerTakesNoRoundFromALiveOne fails if a caller whose context
+// is already done, such as a retry timer that fires after the stop, takes
+// over the round a live caller asked for: that round would break before it
+// sent the live caller's message.
+func TestACutOffCallerTakesNoRoundFromALiveOne(t *testing.T) {
+	runParallel(t)
+	queue := oneMessage()
+	stopped, stop := context.WithCancel(context.Background())
+	stop()
+	var sent []string
+	outbox := NewOutbox(OutboxConfig{Queue: queue, Logf: t.Logf})
+	outbox.send = func(_ context.Context, to, _, _, _ string) error {
+		sent = append(sent, to)
+		if to == "agent-1" {
+			queue.mu.Lock()
+			queue.rows = append(queue.rows, QueuedMessage{Key: "key-2", Target: "agent-2", InReplyTo: "evt-2", Text: "Nobody heard it."})
+			queue.mu.Unlock()
+			outbox.Send(context.Background())
+			outbox.Send(stopped)
+		}
+		return nil
+	}
+	outbox.EnvoyOpened(context.Background(), 1)
+	if !slices.Equal(sent, []string{"agent-1", "agent-2"}) || queue.left() != 0 {
+		t.Fatalf("the round sent %v and the queue owes %d, want the live caller's message sent", sent, queue.left())
 	}
 }
 
@@ -209,7 +279,8 @@ func TestARoundTheStopCutOffArmsNoRetry(t *testing.T) {
 	queue := &countingMessages{heldMessages: *oneMessage()}
 	clock := fakeclock.New(t, loopBase)
 	var sends int
-	outbox := NewOutbox(OutboxConfig{Queue: queue, Clock: clock, Retry: 5 * time.Minute, Logf: t.Logf,
+	const retry = 5 * time.Minute
+	outbox := NewOutbox(OutboxConfig{Queue: queue, Clock: clock, Retry: retry, Logf: t.Logf,
 		Send: func(context.Context, string, string, string, string) error { sends++; return nil }})
 	t.Cleanup(func() { outbox.EnvoyClosed(^uint64(0)) })
 	stopping, stop := context.WithCancel(context.Background())
@@ -218,7 +289,7 @@ func TestARoundTheStopCutOffArmsNoRetry(t *testing.T) {
 	if queue.reads != 1 || sends != 0 || queue.left() != 1 {
 		t.Fatalf("control: the cut-off round read %d times, sent %d and left %d, want one read, no send and the message kept", queue.reads, sends, queue.left())
 	}
-	clock.Advance(10 * 5 * time.Minute)
+	clock.Advance(10 * retry)
 	if queue.reads != 1 {
 		t.Fatalf("after the stop the unit read the queue %d more times, want none", queue.reads-1)
 	}
@@ -317,6 +388,17 @@ type countingMessages struct {
 func (q *countingMessages) PendingMessages() ([]QueuedMessage, error) {
 	q.reads++
 	return q.heldMessages.PendingMessages()
+}
+
+// readCounter counts a queue's reads, which may come from any goroutine.
+type readCounter struct {
+	MessageQueue
+	reads *atomic.Int64
+}
+
+func (q readCounter) PendingMessages() ([]QueuedMessage, error) {
+	q.reads.Add(1)
+	return q.MessageQueue.PendingMessages()
 }
 
 // TestASenderPanicKeepsItsMessageAndTheRound fails if a sender that panics

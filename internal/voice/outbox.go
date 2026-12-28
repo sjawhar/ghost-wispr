@@ -91,15 +91,15 @@ type Outbox struct {
 	clock LoopTime
 	logf  func(format string, args ...any)
 
-	// sending admits one round at a time, so no message is sent twice; a
-	// caller that finds a round in flight sets asked, and that round reads
-	// the queue once more before it ends.
+	// sending admits one round at a time, so no message is sent twice. Each
+	// caller asks for a round (asked) before it bids for one, and the round
+	// in flight runs once more for an ask that arrives while it runs, under
+	// the context of the caller that asked.
 	sending atomic.Bool
-	asked   atomic.Bool
-	// lostRace, when set, runs in a caller that lost to a round in flight,
-	// after it asked and before it returns; only a test sets it, to hold
-	// that caller there while the round ends.
-	lostRace func()
+	asked   atomic.Pointer[roundAsk]
+	// competing, when set, runs in each caller between its ask and its bid;
+	// only a test sets it, to hold a caller there while a round ends.
+	competing func()
 
 	// mu guards what follows, and is never held across a send.
 	mu sync.Mutex
@@ -174,29 +174,53 @@ func (o *Outbox) EnvoyClosed(generation uint64) {
 // its message whatever the rule says: the unit is stopping, not giving up.
 //
 // One round runs at a time. A caller that finds a round in flight leaves it
-// to that round, which reads the queue once more before it ends, so a
-// message queued while it ran waits for no later trigger.
+// to that round, which reads the queue once more before it ends, under that
+// caller's context: a message queued while it ran waits for no later
+// trigger, even when the stop has cut off the round in flight.
 func (o *Outbox) Send(ctx context.Context) {
 	if o == nil || o.queue == nil || o.send == nil {
 		return
 	}
-	// Every caller asks before it competes: a caller that loses to a round
-	// in flight has then asked before that round's last read of asked,
-	// which comes after it gives the round up (sending.Store(false)), since
-	// atomic operations happen in one order and the loss saw the round
-	// still holding it.
-	o.asked.Store(true)
+	// Every caller asks before it bids. A caller that loses the bid has then
+	// asked before the round in flight gives up its turn
+	// (sending.Store(false)) and reads asked again: atomic operations happen
+	// in one order, and the lost bid saw the round still holding its turn.
+	o.ask(ctx)
+	if o.competing != nil {
+		o.competing()
+	}
 	if !o.sending.CompareAndSwap(false, true) {
-		if o.lostRace != nil {
-			o.lostRace()
-		}
 		return
 	}
 	for {
-		o.asked.Store(false)
-		o.round(ctx)
+		// No ask left means a round that ran after this caller asked has
+		// served it, so this caller runs none.
+		if ask := o.asked.Swap(nil); ask != nil {
+			o.round(ask.ctx)
+		}
 		o.sending.Store(false)
-		if !o.asked.Load() || !o.sending.CompareAndSwap(false, true) {
+		if o.asked.Load() == nil || !o.sending.CompareAndSwap(false, true) {
+			return
+		}
+	}
+}
+
+// roundAsk is one caller's request for a round, with the context that round
+// runs under.
+type roundAsk struct{ ctx context.Context }
+
+// ask records a caller's request for a round. A request whose context is
+// already done replaces no pending request whose context is not: the round
+// would then run under the dead context, break before it sent, and the live
+// caller's message would wait for a later trigger.
+func (o *Outbox) ask(ctx context.Context) {
+	next := &roundAsk{ctx: ctx}
+	for {
+		pending := o.asked.Load()
+		if pending != nil && ctx.Err() != nil && pending.ctx.Err() == nil {
+			return
+		}
+		if o.asked.CompareAndSwap(pending, next) {
 			return
 		}
 	}

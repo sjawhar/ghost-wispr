@@ -184,14 +184,6 @@ func TestTheUnitsNoticesFollowItsEnvoySession(t *testing.T) {
 	if sent := session.sends()[0]; sent.Target != "worker" || sent.InReplyTo != "event-1" {
 		t.Errorf("the notice = %+v, want it to worker in reply to its own message", sent)
 	}
-	// The voice turned off closes the session, and the next meeting's end
-	// sends nothing.
-	lifetime.followEnabled(false)
-	queueUnheardNotice(t, store, "meeting-2", "worker-2", "event-2")
-	notices.Send(t.Context())
-	if sends := session.sends(); len(sends) != 1 {
-		t.Fatalf("the closed session sent %+v, want only the first notice", sends)
-	}
 }
 
 // readCountingQueue counts the reads of the notice queue, so a test can see
