@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
+	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent/dgagenttest"
@@ -21,8 +22,9 @@ import (
 // cuts is never confirmed: its words reach the record through the loop as
 // pending, or unknown once the voice closes. The end's write counts them
 // said. The control is the message never said, which owes one notice. The
-// meeting ends as the session manager ends it: the loop's BeforeSessionEnd,
-// then the end's write.
+// meeting ends as the unit ends it: a real session.Manager on the real
+// store, the loop's BeforeSessionEnd in its hook before the end's write
+// (heldAtTheEnd), where every case must find the message still held.
 func TestADeepgramReplyTheEndCutGetsNoNotice(t *testing.T) {
 	ends := []struct {
 		name  string
@@ -45,15 +47,23 @@ func TestADeepgramReplyTheEndCutGetsNoNotice(t *testing.T) {
 					t.Fatal(err)
 				}
 				t.Cleanup(func() { _ = store.Close() })
-				if err := store.CreateSession("sess-1", time.Now()); err != nil {
+				manager := session.NewManager(store, nil, nil, nil, session.NewDetector(time.Hour), 0)
+				t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
+				id, err := manager.ManualStartSession(context.Background(), "")
+				if err != nil {
 					t.Fatal(err)
 				}
 				device := &loudDevice{}
-				r := newDGRig(t, func(r *dgRig) { r.rec, r.device = store, device })
+				r := newDGRig(t, func(r *dgRig) { r.rec, r.device, r.session = store, device, id })
+				atEnd := &heldAtTheEnd{}
+				manager.SetBeforeSessionEndHook(atEnd.hook(store, r.l.BeforeSessionEnd))
 				c := r.wake("check the bridge")
 				m := &envoy.Message{EventID: "evt-1", SourceSession: "agent-1", Text: "The bridge is ready.", IssuedAt: r.clock.Now()}
 				if err := r.l.Deliver(context.Background(), m); err != nil {
 					t.Fatal(err)
+				}
+				if held, err := replyHeld(store, id); err != nil || !held {
+					t.Fatalf("control: the delivered message is held %v, %v; want held", held, err)
 				}
 				waitUntil(t, "the message in UpdatePrompt", func() bool {
 					return slices.ContainsFunc(c.got(dgagenttest.UpdatePrompt), func(f dgagenttest.Frame) bool {
@@ -75,15 +85,15 @@ func TestADeepgramReplyTheEndCutGetsNoNotice(t *testing.T) {
 				}
 				_, loud := device.heard()
 				end.close(r)
-				r.l.BeforeSessionEnd("sess-1")
-				if err := store.EndSession("sess-1", time.Now(), "", ""); err != nil {
+				if err := manager.ForceEndSession(context.Background()); err != nil {
 					t.Fatal(err)
 				}
+				heldAtEnd := atEnd.last(t)
 				owed, err := store.PendingUnheardNotices()
 				if err != nil {
 					t.Fatal(err)
 				}
-				items, err := store.VoiceItems("sess-1")
+				items, err := store.VoiceItems(id)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -93,7 +103,10 @@ func TestADeepgramReplyTheEndCutGetsNoNotice(t *testing.T) {
 						record = append(record, items[i].Kind+":"+items[i].Text+"/"+items[i].Status)
 					}
 				}
-				t.Logf("the speaker took %d loud samples before the end; the store owes %+v; the record holds %q", loud, owed, record)
+				t.Logf("the speaker took %d loud samples before the end; the message held %v as the end began its write; the store owes %+v; the record holds %q", loud, heldAtEnd, owed, record)
+				if !heldAtEnd {
+					t.Error("the message's row was cleared as the end began its write, want it held: the case does not reach the end's rule")
+				}
 				want := 1
 				if said {
 					want = 0
