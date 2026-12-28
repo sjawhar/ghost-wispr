@@ -234,8 +234,10 @@ func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (*ap
 
 	// Show the page the utterance so far: the words buffered, then an
 	// interim's text. While paused, or once a resume has come since the words
-	// were taken, nothing: they are from before the pause.
-	if sessionID, capturing := m.capturingSince(resumes); m.hub != nil && capturing {
+	// were taken, nothing: they are from before the pause. Nor while the
+	// current session ends or a failed end keeps it sealed: the words heard
+	// then go to the next session, so the page must not show them under it.
+	if sessionID, capturing := m.capturingSince(resumes); m.hub != nil && capturing && !m.takesNoWords(sessionID) {
 		var b strings.Builder
 		speaker, startTime := -1, 0.0
 		for _, w := range m.buffer.Words() {
@@ -280,6 +282,16 @@ func (m *Manager) capturingSince(resumes int) (string, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.currentSessionID, !m.capturePaused && m.resumes == resumes
+}
+
+// takesNoWords reports whether session id is current and takes no words
+// heard now (noSessionTakesWordsLocked): it is ending, or a failed end keeps
+// it sealed. With no session current, words name no session, so this is
+// false.
+func (m *Manager) takesNoWords(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return id != "" && id == m.currentSessionID && m.noSessionTakesWordsLocked()
 }
 
 // liveWords returns the words of Deepgram live result mr.
