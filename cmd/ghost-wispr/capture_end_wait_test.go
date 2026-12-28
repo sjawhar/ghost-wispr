@@ -23,12 +23,14 @@ func (s *heldEndSessions) ForceEndSessionOf(ctx context.Context, id string) erro
 }
 
 // TestAResumeOpensTheGateOnceThePausedSessionsEndWaits fails if a resume
-// during a pause's settle opens the gate before capture's own steps are done
-// and the paused session's end waits before its clearing write
-// (captureGate.endWaiting), or waits for the rest of that end once both hold,
-// whichever came first; or if an end that stopped waiting before capture's
-// steps were done opens it. The control is a settle whose end never waits:
-// the gate opens only once the settle has ended.
+// during a pause's settle opens the gate before the paused session's end
+// waits before its clearing write (captureGate.endWaiting), or waits for the
+// rest of that end once capture's own steps are done and the end waits,
+// whichever came first; or if an end that stopped waiting before the gate
+// closed opens it. The control is a settle whose end never waits: the gate
+// opens only once the settle has ended. Here capture's own steps are done at
+// once (no Deepgram); TestAnEndThatWaitsBeforeCapturesStepsAreDoneOpensNoGate
+// holds them.
 func TestAResumeOpensTheGateOnceThePausedSessionsEndWaits(t *testing.T) {
 	runParallel(t)
 	for _, tc := range []struct {
@@ -80,6 +82,40 @@ func TestAResumeOpensTheGateOnceThePausedSessionsEndWaits(t *testing.T) {
 			free()
 			waitUntil(t, "control: the gate to open once the settle ended", func() bool { return !capture.isClosed() })
 		})
+	}
+}
+
+// TestAnEndThatWaitsBeforeCapturesStepsAreDoneOpensNoGate fails if a resume
+// opens the gate once a session's end waits before its clearing write
+// (captureGate.endWaiting) while the pause's settle has not yet done capture's
+// own steps: here Deepgram's reply to the pause's Finalize is still out. An
+// end can wait so when it began without the pause (an idle end, or the
+// stop's) as the gate closed. The gate must stay closed until the reply comes,
+// so no word spoken after the resume is finalized into the paused session.
+// The control delivers the reply: the gate then opens while the end still
+// waits.
+func TestAnEndThatWaitsBeforeCapturesStepsAreDoneOpensNoGate(t *testing.T) {
+	runParallel(t)
+	log := newCallLog()
+	sessions := &heldEndSessions{fakeSessions: &fakeSessions{log: log, active: "s1"}, release: make(chan struct{})}
+	free := sync.OnceFunc(func() { close(sessions.release) })
+	t.Cleanup(free)
+	capture := newSessionCaptureGate(context.Background(), sessions, fakePreroll{log}, func() deepgramFinalizer { return &fakeDeepgram{log: log} }, time.Hour, testEndRetry, nopLogf)
+	capture.Pause()
+	log.waitFor(t, "finalize")
+	done := capture.endWaiting()
+	defer done()
+	if err := capture.RequestResume(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if !capture.isClosed() {
+		t.Fatalf("calls = %v: the gate opened while Deepgram's reply to the pause's Finalize was still out", log.get())
+	}
+	sessions.finalizeReply()
+	waitUntil(t, "control: the gate to open once the reply came, with the end still waiting", func() bool { return !capture.isClosed() })
+	if slices.Contains(log.get(), "end-session") {
+		t.Fatalf("calls = %v: the end ran before the gate opened, so the control proves nothing", log.get())
 	}
 }
 
