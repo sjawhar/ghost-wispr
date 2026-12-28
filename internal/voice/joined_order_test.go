@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
@@ -342,5 +343,104 @@ func TestALeaveWhoseDropFailedDropsWhenItComesAgain(t *testing.T) {
 	rig.round()
 	if got := rig.envoy.to("agent-1"); len(got) != 0 {
 		t.Errorf("agent-1 left, and it got %d pointers, want none:\n%s", len(got), pointersOf(got))
+	}
+}
+
+// TestALoopDeliveryCarriesItsPlaceToTheRoster fails if the loop hands the
+// roster a JOIN or LEAVE without the place its frame stood at in the stream
+// (held.go). The JOIN below was sent before the LEAVE and comes after it, as
+// a JOIN Envoy brings again after a refusal does: with no place it would
+// apply, and the agent whose newest word is LEAVE would get a pointer (R5).
+func TestALoopDeliveryCarriesItsPlaceToTheRoster(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	rig.record("sess-1")
+	rig.envoy.lives("agent-1", "the bridge agent")
+	loop, _, _ := joinLoop(t, rig)
+	loop.startSession("sess-1")
+	for _, m := range []*envoy.Message{
+		{EventID: "leave-11", SourceSession: "agent-1", Text: "LEAVE", IssuedAt: loopBase, StreamID: "stream-A", Seq: 11},
+		{EventID: "join-10", SourceSession: "agent-1", Text: "JOIN", IssuedAt: loopBase, StreamID: "stream-A", Seq: 10},
+	} {
+		if err := loop.l.Deliver(context.Background(), m); err != nil {
+			t.Fatalf("%s at stream-A %d: %v", m.Text, m.Seq, err)
+		}
+	}
+
+	rig.noOpenJoin("agent-1")
+	if got := rig.laterRound("sess-1", "the bridge holds", "agent-1"); len(got) != 0 {
+		t.Errorf("agent-1's newest word is LEAVE 11, and after JOIN 10 came through the loop it got %d pointers, want none:\n%s", len(got), pointersOf(got))
+	}
+}
+
+// TestAJoinBroughtAgainAfterItsDoneAnswerWasLostChangesNothing fails if a
+// message at the stored place applies again. Envoy brings a frame again when
+// its done answer was lost, so a JOIN whose join a meeting's end has ended
+// since can come again at the place stored with it: applied, it would start
+// a join the agent never sent, and the next meeting's pointers would reach it.
+func TestAJoinBroughtAgainAfterItsDoneAnswerWasLostChangesNothing(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	rig.record("sess-1")
+	rig.joinAt("agent-1", onStreamA(5))
+	rig.say("sess-1", "the bridge holds")
+	rig.end("sess-1")
+
+	rig.joinAt("agent-1", onStreamA(5))
+	rig.noOpenJoin("agent-1")
+	rig.clock.Advance(time.Second)
+	rig.record("sess-2")
+	for _, p := range rig.laterRound("sess-2", "the hinge is cut", "agent-1") {
+		if p.field("session") == "sess-2" {
+			t.Errorf("agent-1's join ended with sess-1, and after its JOIN came again it got a pointer of sess-2:\n%s", p.text)
+		}
+	}
+}
+
+// TestALeaveWhoseOrderReadFailedHoldsThePointers fails if a round that runs
+// between a LEAVE refused at the read of its agent's order and the time Envoy
+// brings it again sends the agent a pointer. The LEAVE is newer than the
+// agent's JOIN, so the agent has asked to go (R5); the agent beside it still
+// gets its pointer.
+func TestALeaveWhoseOrderReadFailedHoldsThePointers(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	rig.record("sess-1")
+	rig.joinAt("agent-1", onStreamA(1))
+	rig.join("agent-2")
+	rig.refuse(leaveText, "agent-1", onStreamA(2), "order")
+
+	before := len(rig.envoy.to("agent-2"))
+	if got := rig.laterRound("sess-1", "the bridge holds", "agent-1"); len(got) != 0 {
+		t.Errorf("agent-1 asked to leave and got %d pointers before its LEAVE, refused at its order read, came again, want none:\n%s", len(got), pointersOf(got))
+	}
+	if len(rig.envoy.to("agent-2")) == before {
+		t.Error("agent-2, which never left, got no pointer: the round stopped every agent, not the one that asked to go")
+	}
+
+	rig.leaveAt("agent-1", onStreamA(2))
+	rig.noOpenJoin("agent-1")
+	if got := rig.laterRound("sess-1", "the hinge is cut", "agent-1"); len(got) != 0 {
+		t.Errorf("agent-1 got %d pointers after its LEAVE came again, want none:\n%s", len(got), pointersOf(got))
+	}
+}
+
+// TestALowerRefusedLeaveAfterAHigherOneKeepsTheHold fails if a refused LEAVE
+// that the agent sent before the LEAVE the roster holds moves the hold down
+// to it. The agent's newest word is the higher LEAVE, not yet applied, so a
+// JOIN sent between the two must not end the hold, and the agent hears
+// nothing (R5).
+func TestALowerRefusedLeaveAfterAHigherOneKeepsTheHold(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	rig.record("sess-1")
+	rig.joinAt("agent-1", onStreamA(1))
+	rig.refuse(leaveText, "agent-1", onStreamA(2), "leave")
+	rig.refuse(joinText, "agent-1", onStreamA(3), "order")
+	rig.refuse(leaveText, "agent-1", onStreamA(4), "leave")
+	rig.refuse(leaveText, "agent-1", onStreamA(2), "leave")
+	rig.joinAt("agent-1", onStreamA(3))
+	if got := rig.laterRound("sess-1", "the bridge holds", "agent-1"); len(got) != 0 {
+		t.Errorf("agent-1's newest word is LEAVE 4, not yet applied, and after LEAVE 2 was refused again and JOIN 3 came again it got %d pointers, want none:\n%s", len(got), pointersOf(got))
 	}
 }
