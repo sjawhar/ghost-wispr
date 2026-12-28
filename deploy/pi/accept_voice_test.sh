@@ -1858,6 +1858,21 @@ def pointer_round(agent):
                 continue
             if not lines or t - row["last_ms"] < POINTER_INTERVAL_MS:
                 continue
+            # join-rest-quiet: once the page has shown another agent's leave, the unit sends this
+            # agent its pointers of that meeting for 60 s, inside the step's 75 s window after that
+            # leave, and then none until the meeting ends, while the meeting goes on storing lines,
+            # which R3 names in a pointer each interval. The step reads the pointers of that window,
+            # so the one it waits for before the press must come after it, and none does. A later
+            # meeting's join gets its pointers as before.
+            if "join-rest-quiet" in SCENARIO:
+                shown = [int(read("leave-shown-ms-" + r["agent"]).strip() or 0) for r in rows
+                         if r["agent"] != agent and r["session_id"] == row["session_id"]
+                         and r["agent"] in read("leave-shown.log").split()]
+                if shown and t >= min(shown) + 60000:
+                    if not row.get("rest_quiet_logged"):
+                        log_to("rest-quiet.log", agent)
+                        row["rest_quiet_logged"] = True
+                    continue
             if "join-no-pointer" in SCENARIO and read("pointers-" + agent):
                 continue
             words = 'Room quote: "%s"' % session_lines(row["session_id"])[-1][1] if "join-words" in SCENARIO else ""
@@ -3496,9 +3511,10 @@ def join_api(method, path, answer):
             if row["session_id"] != session_id:
                 continue
             left_at, leave_reason = listed_leave(row)
-            if left_at and any(s in SCENARIO for s in ("join-left-pointer", "join-left-late", "join-left-last")) and row["agent"] not in read("leave-shown.log").split():
+            if left_at and any(s in SCENARIO for s in ("join-left-pointer", "join-left-late", "join-left-last", "join-rest-quiet")) and row["agent"] not in read("leave-shown.log").split():
                 # The round that names a line to this agent after it left waits for this
-                # (pointer_round), so the step reads that pointer in the window it judges.
+                # (pointer_round), so the step reads that pointer in the window it judges;
+                # join-rest-quiet's rounds to the other agent stop 60 s after it.
                 log_to("leave-shown.log", row["agent"])
                 write("leave-shown-ms-" + row["agent"], str(t))
             rows.append({"agent": row["agent"], "title": listed_title(row, session_id),
@@ -8037,7 +8053,7 @@ readonly slow_person_s=7
 readonly join_scenarios=(no-pointer silent no-route held-result words wrong-count pointer-after-end
   left-pointer pointer-tail wrong-reader no-title delete-drops-line probe-dies sorted-address drive-late
   late-line late-line-missed clock-to-ms no-session-id refined-early late-title round-at-press leave-stops-all
-  left-late left-last)
+  left-late left-last rest-quiet)
 run_agent_join_cases() {
   local scenario
   if [[ -z $list_cases && ! -s $root/bin/device.crt ]]; then
@@ -8164,6 +8180,14 @@ check_agent_join_cases() {
   expect_no_line join-left-last 'PASS: agent-join: in the 75 s after A left'
   [[ -s $root/join-left-last/state/left-last.log ]] \
     || check_failed 'join-left-last: the fake sent A no pointer after its leave'
+  # A unit that stops sending B pointers after the window that follows A's leave, while the meeting
+  # stores lines: the step reads B's pointers of that window, so the one before the press must be
+  # new, and none comes.
+  expect_rc join-rest-quiet 1
+  expect_line join-rest-quiet 'FAIL: agent-join: B got no pointer in the 75 s before the press, in which the unit stored '
+  expect_no_line join-rest-quiet "PASS: agent-join: B's last pointer ends at"
+  [[ -s $root/join-rest-quiet/state/rest-quiet.log ]] \
+    || check_failed 'join-rest-quiet: the fake withheld no pointer from B after the window'
   # A line after a pointer's fields, where only a last pointer's one sentence may be: a body of
   # another shape may hold words of the meeting.
   expect_rc join-pointer-tail 1
