@@ -503,10 +503,11 @@ func (l *Loop) MidAnswerGaps() int64 {
 // joins nothing. The end's write queued a notice for each held message the
 // room never heard (storage.SQLiteStore.EndSession), and the senders get
 // them once the loop has let go of the meeting. It runs as work the stop
-// waits for (session.Manager.SetSessionEndedHook), so a send may hold it,
-// and it sends under a context the loop's own close does not cancel: at
-// shutdown the recorder session ends after the voice has closed, while the
-// unit's Envoy session is still open.
+// waits for (session.Manager.SetSessionEndedHook), so a send may hold it.
+// It calls Send with a context the loop's own close does not cancel, since
+// a caller whose context is done runs no round (Outbox.Send): at shutdown
+// the recorder session ends after the voice has closed, while the unit's
+// Envoy session is still open.
 func (l *Loop) SessionEnded(sessionID string) {
 	l.dropEndedSession(sessionID)
 	l.cfg.Unheard.Send(context.WithoutCancel(l.ctx))
