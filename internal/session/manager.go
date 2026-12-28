@@ -536,14 +536,9 @@ func (m *Manager) splitAtCloseLocked(words []transcribe.Word) (before, after []t
 	return words, nil
 }
 
-func (m *Manager) ForceEndSession(ctx context.Context) error {
-	// Flush any buffered words before ending — is_final=true words not yet persisted.
-	if err := m.flushBuffer(); err != nil && !errors.Is(err, ErrNoActiveSession) {
-		// Log flush failure but don't block session end.
-		m.logger.Warn("flush buffer failed", "error", err)
-	}
-	return m.endCurrentSession(ctx)
-}
+// ForceEndSession ends the current session, after it stores the words its
+// buffer holds (forceEnd).
+func (m *Manager) ForceEndSession(ctx context.Context) error { return m.forceEnd(ctx, "") }
 
 // ForceEndSessionOf is ForceEndSession for session id alone: once any end of
 // it already under way is done, it ends nothing and returns
@@ -556,10 +551,17 @@ func (m *Manager) ForceEndSessionOf(ctx context.Context, id string) error {
 	if id == "" {
 		return ErrNoActiveSession
 	}
+	return m.forceEnd(ctx, id)
+}
+
+// forceEnd flushes the buffer, whose final words are not stored yet, then
+// ends the current session, or only session want (endSession). A failed
+// flush is logged and does not stop the end.
+func (m *Manager) forceEnd(ctx context.Context, want string) error {
 	if err := m.flushBuffer(); err != nil && !errors.Is(err, ErrNoActiveSession) {
-		m.logger.Warn("flush buffer failed", "session_id", id, "error", err)
+		m.logger.Warn("flush buffer failed", "session_id", want, "error", err)
 	}
-	return m.endSession(ctx, id)
+	return m.endSession(ctx, want)
 }
 
 // newSessionIDLocked returns the ID of a session starting at now: its start
