@@ -1153,25 +1153,6 @@ func (s *SQLiteStore) init(dbPath string) error {
 	`); err != nil {
 		return fmt.Errorf("create joined agents table: %w", err)
 	}
-	// A database whose table was made before a column of it existed gets the
-	// column here, as every other table's does: the CREATE above passes over
-	// a table that is already there, whatever its columns
-	// (docs/solutions/schema-migration-safety.md). The two the key and the
-	// index read, agent and joined_at, are NOT NULL with no default, which
-	// ALTER cannot add.
-	if err := addColumns(s.db, "joined_agents",
-		`title TEXT NOT NULL DEFAULT ''`,
-		`session_id TEXT NOT NULL DEFAULT ''`,
-		`left_at TEXT`,
-		`leave_reason TEXT NOT NULL DEFAULT ''`,
-		`since_ms INTEGER NOT NULL DEFAULT 0`,
-		`owed INTEGER NOT NULL DEFAULT 0`,
-		`owed_since_ms INTEGER NOT NULL DEFAULT 0`,
-		`owed_to_ms INTEGER NOT NULL DEFAULT 0`,
-		`owed_lines INTEGER NOT NULL DEFAULT 0`,
-	); err != nil {
-		return err
-	}
 	if _, err := s.db.Exec(`
 		CREATE UNIQUE INDEX IF NOT EXISTS idx_joined_agents_open ON joined_agents(agent) WHERE left_at IS NULL;
 		CREATE INDEX IF NOT EXISTS idx_joined_agents_session ON joined_agents(session_id);
