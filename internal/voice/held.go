@@ -161,9 +161,7 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 				// round in flight.
 				l.logf("voice: message %s from %s arrived as its meeting ended", message.EventID, message.SourceSession)
 				unlock()
-				if l.cfg.Unheard != nil {
-					l.cfg.Unheard.SendSoon()
-				}
+				l.cfg.Unheard.SendSoon()
 				return nil
 			}
 			if err := l.announceReply(&item, epoch); err != nil {
