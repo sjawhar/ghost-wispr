@@ -89,7 +89,11 @@ func TestAReplyStoredAsItsMeetingEndedHasItsNoticeInTheSameWrite(t *testing.T) {
 	if len(notices) != 1 {
 		t.Fatalf("the store owes %+v, want the reply's notice", notices)
 	}
-	want := UnheardNotice{Key: unheardNoticeKey("evt-1"), Target: "agent-1", EventID: "evt-1", Text: NoMeetingNotice}
+	// The words are the unit's existing no-meeting notice, as round 10 item 3
+	// names it and the Pi acceptance test pins it, written here as a literal
+	// so a change of NoMeetingNotice fails this test.
+	want := UnheardNotice{Key: unheardNoticeKey("evt-1"), Target: "agent-1", EventID: "evt-1",
+		Text: "No meeting is recording on the office recorder, so nobody heard this message"}
 	if got := notices[0]; got.Key != want.Key || got.Target != want.Target || got.EventID != want.EventID || got.Text != want.Text || got.QueuedAt.IsZero() {
 		t.Fatalf("the store owes %+v, want %+v with its queued time", got, want)
 	}
