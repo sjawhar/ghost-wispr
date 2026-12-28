@@ -57,13 +57,21 @@ type joinEnvoy struct {
 	recipient envoy.SessionState
 	state     string
 	// sending is closed as the next send starts and hold holds it there,
-	// so a test can make one round take time on its own clock.
+	// so a test can make one round take time on its own clock. byAgent
+	// does the same for the next send to one agent: a round sends to its
+	// agents together, so the next send of all may be any agent's.
 	sending chan struct{}
 	hold    chan struct{}
+	byAgent map[string]sendHold
+}
+
+// sendHold is a held send: closed when it starts, and what lets it go.
+type sendHold struct {
+	started, release chan struct{}
 }
 
 func newJoinEnvoy(now func() time.Time) *joinEnvoy {
-	return &joinEnvoy{now: now, states: map[string]envoy.SessionInfo{}, recipient: envoy.StateLive, state: "connected"}
+	return &joinEnvoy{now: now, states: map[string]envoy.SessionInfo{}, recipient: envoy.StateLive, state: "connected", byAgent: map[string]sendHold{}}
 }
 
 // holdNextSend stops the next send where it is, and gives back the channel
@@ -73,6 +81,16 @@ func (e *joinEnvoy) holdNextSend() (started, release chan struct{}) {
 	defer e.mu.Unlock()
 	e.sending, e.hold = make(chan struct{}), make(chan struct{})
 	return e.sending, e.hold
+}
+
+// holdNextSendTo stops the next send to agent where it is, as holdNextSend
+// stops the next send of all.
+func (e *joinEnvoy) holdNextSendTo(agent string) (started, release chan struct{}) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	held := sendHold{started: make(chan struct{}), release: make(chan struct{})}
+	e.byAgent[agent] = held
+	return held.started, held.release
 }
 
 // lives makes Envoy report agent live, with title.
@@ -107,12 +125,17 @@ func (e *joinEnvoy) Lookup(_ context.Context, id string) (envoy.SessionInfo, err
 
 func (e *joinEnvoy) Send(_ context.Context, request *envoy.SendRequest) (envoy.SendResult, error) {
 	e.mu.Lock()
-	sending, hold := e.sending, e.hold
-	e.sending, e.hold = nil, nil
+	held, byAgent := e.byAgent[request.Target]
+	if byAgent {
+		delete(e.byAgent, request.Target)
+	} else {
+		held = sendHold{started: e.sending, release: e.hold}
+		e.sending, e.hold = nil, nil
+	}
 	e.mu.Unlock()
-	if hold != nil {
-		close(sending)
-		<-hold
+	if held.release != nil {
+		close(held.started)
+		<-held.release
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
