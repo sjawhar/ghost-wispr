@@ -131,12 +131,11 @@ func TestASendHoldsNoLockTheCloseNeeds(t *testing.T) {
 // and then send the message in a round of its own.
 func TestACallerBehindARoundReturnsOnceItsMessageIsSent(t *testing.T) {
 	runParallel(t)
-	queue := oneMessage()
-	var reads atomic.Int64
+	queue := oneCountedMessage()
 	var mu sync.Mutex
 	var sent []string
 	sending, release := make(chan struct{}), make(chan struct{})
-	outbox := NewOutbox(OutboxConfig{Queue: readCounter{MessageQueue: queue, reads: &reads}, Logf: t.Logf,
+	outbox := NewOutbox(OutboxConfig{Queue: queue, Logf: t.Logf,
 		Send: func(_ context.Context, _, _, _, key string) error {
 			if key == "key-1" {
 				close(sending)
@@ -179,8 +178,8 @@ func TestACallerBehindARoundReturnsOnceItsMessageIsSent(t *testing.T) {
 	if !slices.Contains(atReturn, "key-2") {
 		t.Fatalf("when the caller's Send returned the unit had sent %v, want key-2, the message it queued", atReturn)
 	}
-	if queue.left() != 0 || reads.Load() != 2 {
-		t.Fatalf("the unit owes %d after %d reads of the queue, want nothing owed after two: the open's round and the caller's own", queue.left(), reads.Load())
+	if queue.left() != 0 || queue.reads.Load() != 2 {
+		t.Fatalf("the unit owes %d after %d reads of the queue, want nothing owed after two: the open's round and the caller's own", queue.left(), queue.reads.Load())
 	}
 }
 
@@ -379,8 +378,8 @@ func TestADoneCallerSendsNothing(t *testing.T) {
 	outbox := NewOutbox(OutboxConfig{Queue: queue, Logf: t.Logf,
 		Send: func(context.Context, string, string, string, string) error { sends.Add(1); return nil }})
 	outbox.EnvoyOpened(context.Background(), 1)
-	if queue.reads != 1 || sends.Load() != 0 {
-		t.Fatalf("control: the open read the empty queue %d times and sent %d, want one read and no send", queue.reads, sends.Load())
+	if queue.reads.Load() != 1 || sends.Load() != 0 {
+		t.Fatalf("control: the open read the empty queue %d times and sent %d, want one read and no send", queue.reads.Load(), sends.Load())
 	}
 	queue.mu.Lock()
 	queue.rows = append(queue.rows, QueuedMessage{Key: "key-1", Target: "agent-1", InReplyTo: "evt-1", Text: "Nobody heard it."})
@@ -388,8 +387,8 @@ func TestADoneCallerSendsNothing(t *testing.T) {
 	done, cancel := context.WithCancel(context.Background())
 	cancel()
 	outbox.Send(done)
-	if queue.reads != 1 || sends.Load() != 0 || queue.left() != 1 {
-		t.Fatalf("a caller whose context was done read the queue %d more times and sent %d, and the unit owes %d; want no read, no send and the message kept", queue.reads-1, sends.Load(), queue.left())
+	if queue.reads.Load() != 1 || sends.Load() != 0 || queue.left() != 1 {
+		t.Fatalf("a caller whose context was done read the queue %d more times and sent %d, and the unit owes %d; want no read, no send and the message kept", queue.reads.Load()-1, sends.Load(), queue.left())
 	}
 	// Control: a live caller sends it.
 	outbox.Send(context.Background())
@@ -403,9 +402,9 @@ func TestADoneCallerSendsNothing(t *testing.T) {
 // ended it would wait out that round, and then the caller's own.
 func TestAWaiterWhoseContextEndsStopsWaiting(t *testing.T) {
 	runParallel(t)
-	var reads atomic.Int64
+	queue := oneCountedMessage()
 	sending, release := make(chan struct{}), make(chan struct{})
-	outbox := NewOutbox(OutboxConfig{Queue: readCounter{MessageQueue: oneMessage(), reads: &reads}, Logf: t.Logf,
+	outbox := NewOutbox(OutboxConfig{Queue: queue, Logf: t.Logf,
 		Send: func(context.Context, string, string, string, string) error {
 			close(sending)
 			select {
@@ -435,8 +434,8 @@ func TestAWaiterWhoseContextEndsStopsWaiting(t *testing.T) {
 	}
 	close(release)
 	waitFor(t, opened, "the open's round to end")
-	if reads.Load() != 1 {
-		t.Fatalf("the queue was read %d times, want once: the open's round, and no round for the waiter that stopped", reads.Load())
+	if queue.reads.Load() != 1 {
+		t.Fatalf("the queue was read %d times, want once: the open's round, and no round for the waiter that stopped", queue.reads.Load())
 	}
 }
 
@@ -452,9 +451,9 @@ func TestAWaiterWhoseContextEndsAsTheTurnFreesRunsNoRound(t *testing.T) {
 	const tries = 64
 	ran := 0
 	for range tries {
-		var reads atomic.Int64
+		queue := oneCountedMessage()
 		sending, release := make(chan struct{}), make(chan struct{})
-		outbox := NewOutbox(OutboxConfig{Queue: readCounter{MessageQueue: oneMessage(), reads: &reads}, Logf: t.Logf,
+		outbox := NewOutbox(OutboxConfig{Queue: queue, Logf: t.Logf,
 			Send: func(context.Context, string, string, string, string) error {
 				close(sending)
 				<-release
@@ -470,7 +469,7 @@ func TestAWaiterWhoseContextEndsAsTheTurnFreesRunsNoRound(t *testing.T) {
 		go func() { outbox.EnvoyOpened(context.Background(), 1); close(opened) }()
 		waitFor(t, sending, "the open's round to send key-1")
 		outbox.Send(waiting)
-		if reads.Load() != 1 {
+		if queue.reads.Load() != 1 {
 			ran++
 		}
 		outbox.EnvoyClosed(^uint64(0))
@@ -645,7 +644,7 @@ func TestAMessageQueuedAgainStartsItsTryingAfresh(t *testing.T) {
 // follows it.
 func TestAReopenedSessionTriesOnItsOwnSchedule(t *testing.T) {
 	runParallel(t)
-	queue := &countingMessages{heldMessages: *oneMessage()}
+	queue := oneCountedMessage()
 	clock := fakeclock.New(t, loopBase)
 	var tries []time.Duration
 	outbox := NewOutbox(OutboxConfig{Queue: queue, Clock: clock, Retry: 5 * time.Minute, Logf: t.Logf,
@@ -666,33 +665,30 @@ func TestAReopenedSessionTriesOnItsOwnSchedule(t *testing.T) {
 	}
 	// The unit stops: nothing is sent, and the queue is not read again.
 	outbox.EnvoyClosed(2)
-	reads, sends := queue.reads, len(tries)
+	reads, sends := queue.reads.Load(), len(tries)
 	clock.Advance(10 * 5 * time.Minute)
-	if queue.reads != reads || len(tries) != sends {
-		t.Fatalf("after the stop the unit read the queue %d more times and sent %d more, want none", queue.reads-reads, len(tries)-sends)
+	if queue.reads.Load() != reads || len(tries) != sends {
+		t.Fatalf("after the stop the unit read the queue %d more times and sent %d more, want none", queue.reads.Load()-reads, len(tries)-sends)
 	}
 }
 
-// countingMessages is a queue that counts its reads.
+// countingMessages is a queue in memory that counts its reads, which may
+// come from any goroutine.
 type countingMessages struct {
 	heldMessages
-	reads int
+	reads atomic.Int64
 }
 
 func (q *countingMessages) PendingMessages() ([]QueuedMessage, error) {
-	q.reads++
+	q.reads.Add(1)
 	return q.heldMessages.PendingMessages()
 }
 
-// readCounter counts a queue's reads, which may come from any goroutine.
-type readCounter struct {
-	MessageQueue
-	reads *atomic.Int64
-}
-
-func (q readCounter) PendingMessages() ([]QueuedMessage, error) {
-	q.reads.Add(1)
-	return q.MessageQueue.PendingMessages()
+// oneCountedMessage is oneMessage's queue, counting its reads.
+func oneCountedMessage() *countingMessages {
+	queue := &countingMessages{}
+	queue.rows = oneMessage().rows
+	return queue
 }
 
 // TestASenderPanicKeepsItsMessageAndTheRound fails if a sender that panics
