@@ -55,6 +55,7 @@ type Manager struct {
 	endsRunning                    int               // session ends under way, from their claim until they return (WaitForLifecyclePublishes)
 	flushesRunning                 int               // flushes storing the words they took from the buffer (flushBuffer); an end waits for them before it writes
 	sealedSession                  string            // a session whose end is writing it: no flush takes words for it (endSession)
+	resumedIntoSeal                string            // a sealed session that capture resumed onto during its end (ResumeCapture): an end of it that fails keeps it sealed, so the words spoken since wait for the next session
 	failedEnd                      sessionEnd        // how far an end of the current session that failed got
 	finalizeWaiter                 chan struct{}     // closed by Deepgram's next Finalize reply; see AwaitFinalize
 	lastIDTime                     time.Time         // the start second the latest session ID names
@@ -337,7 +338,7 @@ func (m *Manager) holdPreroll(stream LiveStream, at time.Duration) {
 		return
 	}
 	m.mu.Lock()
-	idle := (m.currentSessionID == "" || m.endingSession) && !m.capturePaused
+	idle := m.noSessionTakesWordsLocked() && !m.capturePaused
 	m.mu.Unlock()
 	if !idle {
 		return
@@ -347,6 +348,14 @@ func (m *Manager) holdPreroll(stream LiveStream, at time.Duration) {
 		ago = stream.CapturedSince(at)
 	}
 	m.recorder.HoldPreroll(ago)
+}
+
+// noSessionTakesWordsLocked reports whether no session takes the words heard
+// now (holdPreroll, releasePreroll): none is open, the current one is ending,
+// or a failed end of it keeps it sealed because capture resumed onto it
+// (ResumeCapture). It must be called with m.mu held.
+func (m *Manager) noSessionTakesWordsLocked() bool {
+	return m.currentSessionID == "" || m.endingSession || (m.sealedSession != "" && m.sealedSession == m.currentSessionID)
 }
 
 // lateResultMargin is how much more audio than the live stream can fall
@@ -387,7 +396,7 @@ func (m *Manager) releasePreroll() {
 		return
 	}
 	m.mu.Lock()
-	idle := (m.currentSessionID == "" || m.endingSession) && m.buffer.Len() == 0
+	idle := m.noSessionTakesWordsLocked() && m.buffer.Len() == 0
 	m.mu.Unlock()
 	if idle {
 		m.recorder.ReleasePreroll()
@@ -506,6 +515,23 @@ func (m *Manager) ForceEndSession(ctx context.Context) error {
 		m.logger.Warn("flush buffer failed", "error", err)
 	}
 	return m.endCurrentSession(ctx)
+}
+
+// ForceEndSessionOf is ForceEndSession for session id alone: once any end of
+// it already under way is done, it ends nothing and returns
+// ErrNoActiveSession if another session, or none, is current. A capture
+// pause ends so the session it paused: a resume can open the gate while
+// another end of that session waits before its clearing write, and the words
+// spoken since then open the next session once that end is done
+// (openWaitingSession), which the pause must not end.
+func (m *Manager) ForceEndSessionOf(ctx context.Context, id string) error {
+	if id == "" {
+		return ErrNoActiveSession
+	}
+	if err := m.flushBuffer(); err != nil && !errors.Is(err, ErrNoActiveSession) {
+		m.logger.Warn("flush buffer failed", "session_id", id, "error", err)
+	}
+	return m.endSession(ctx, id)
 }
 
 // newSessionIDLocked returns the ID of a session starting at now: its start
@@ -691,7 +717,15 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 			m.mu.Lock()
 			m.failedEnd = end
 			m.endingSession = false
-			m.sealedSession = ""
+			// While capture is paused, or once it resumed onto the sealed
+			// session (ResumeCapture), the session stays sealed: the capture
+			// gate can open once an end of it waited before its clearing
+			// write, and the words spoken after the resume are the next
+			// session's. They wait in the buffer until an end of it, the
+			// pause's retry, is done.
+			if !m.capturePaused && m.resumedIntoSeal != sessionID {
+				m.sealedSession = ""
+			}
 			m.endsDone.Broadcast()
 			m.mu.Unlock()
 		}
@@ -772,6 +806,7 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	m.raiseFloorToCloseLocked()
 	m.endingSession = false
 	m.sealedSession = ""
+	m.resumedIntoSeal = ""
 	m.endsDone.Broadcast()
 	ended = true
 	minSegs := m.minSessionSegments
@@ -1695,7 +1730,9 @@ func (m *Manager) finalizeReplied() {
 // pause are dropped too (afterFloorLocked). It must run before audio flows
 // again. It takes an arm (ArmTestSessions): the capture it opens is then a
 // test span. Without one, the capture is what it was before the closing: a
-// hold's release opens the same span again.
+// hold's release opens the same span again. A resume onto a sealed session,
+// whose end waits before its clearing write, keeps it sealed even if that end
+// fails (endSession), so no word spoken after the resume lands in it.
 func (m *Manager) ResumeCapture() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1705,6 +1742,9 @@ func (m *Manager) ResumeCapture() {
 	}
 	m.resumes++
 	m.capturePaused = false
+	if m.sealedSession != "" && m.sealedSession == m.currentSessionID {
+		m.resumedIntoSeal = m.sealedSession
+	}
 	if m.testArmed {
 		m.testCapture = true
 		m.testArmed = false
