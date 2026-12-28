@@ -766,12 +766,15 @@ which words around it the room heard. The words that came before the wake stay a
 "Wispr, go ahead" can say a word or two twice. A word whose text comes after the wake, and that the
 unit cannot place either, does not wait: it plays aloud, and the unit cannot tell it from the
 voice's reply to the wake. (In the recorded stream, none of 742 words started its audio before the
-last of its text came, and each started it 114 ms or more after the first.) When `voice.engine`
-changed before that wake, GPT-Live's old session ends there: the words that had come stay a held
-result, which the new voice is told as it opens, and the rest of the answer is lost. The answer
-sound of an answer that a wake found undecided plays once it is decided: at that wake after a change
-of voice; else it can come about 2 s after the reply that gave the answer. A session that ends with
-no wake loses an answer that is not decided yet.
+last of its text came, and each started it 114 ms or more after the first.) The answer sound of an
+answer that a wake found undecided can come about 2 s after the reply that gave the answer.
+
+When the voice's own session ends before that decision, the words that had come stay a held result
+too, with either voice: OpenAI or Deepgram can end the session, its connection can be lost, or a wake
+can close it because `voice.engine` changed. The answer sound plays then, and the next session is told
+those words as it opens, and once that it may have been in the middle of its last answer. The words
+that had not come are lost. A close by a pause, a light hold or the Jabra's Mute button plays no
+sound, and it ends the recording session as well.
 
 Either voice can file an issue, comment on an issue, put a summary of the meeting on an issue, or
 open an ask for a person, when a person asks. For an ask, the Pi resolves the person's
@@ -834,7 +837,8 @@ text, a median of about 9 s after a word plays and longer in a long answer. Unti
 "not confirmed heard yet". Words whose audio a pause, a failure or the session's close kept from
 the room read "not confirmed heard" and do not enter the next session. A late
 answer's words appear under held once decided; after the recording session ends they read "held, not
-played". Those that a wake left undecidable read "not confirmed heard" and still wait as a held result.
+played". Those that a wake or the end of the voice's session left undecided read "not confirmed
+heard" and still wait as a held result.
 After a reconnect, the page clears its cached voice record before reading it again.
 With the Deepgram voice, a reply's words appear under what Wispr said once Deepgram has sent all
 of the reply's audio (its AgentAudioDone) and all of that audio has played; until then they read
@@ -844,7 +848,9 @@ speaks over before Deepgram has sent all of its
 audio reads "not confirmed heard" as a whole, and the part the room heard does not enter the next
 session either: Deepgram's text is not aligned to its audio. A reply that never gets its
 AgentAudioDone is never confirmed. A late answer's words, which a hold kept from the room in full or
-in part, appear under held; after the recording session ends they read "held, not played".
+in part, appear under held; after the recording session ends they read "held, not played". Those that
+the end of Deepgram's session left undecided read "not confirmed heard" and still wait as a held
+result.
 Deepgram names no reply in its text, so text that can belong to more than one reply since the
 room's last turn takes the worst outcome of those replies: after a reply that never gets its
 AgentAudioDone, the voice's later words read "not confirmed heard" until the room's next turn.

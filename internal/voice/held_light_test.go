@@ -27,9 +27,9 @@ func TestAnUndecidedAnswerDoesNotKeepLED2On(t *testing.T) {
 		after   bool // and once the answer is decided
 	}{
 		{"decided heard", true, false, 0, OutcomeConfirmed, false, false},
-		{"decided unknown, said by an earlier session", false, false, 0, OutcomeUnknown, false, false},
 		{"decided held", false, false, 0, OutcomeHeld, false, true},
-		{"left unknown by the wake", true, false, 0, OutcomeUnknown, false, true},
+		{"left unknown after the wake", true, false, 0, OutcomeUnknown, false, true},
+		{"left unknown after the wake, by an earlier session", false, false, 0, OutcomeUnknown, false, true},
 		{"control: a second result waits", false, true, 0, OutcomeUnknown, true, true},
 		{"control: a part of the answer waits", false, false, 2, OutcomeUnknown, true, true},
 	} {

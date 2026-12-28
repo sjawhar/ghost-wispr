@@ -1,6 +1,7 @@
 package voice
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -141,8 +142,8 @@ func (w *wakeTold) read() {
 
 // changeVoice has the room say "Wispr, go ahead" once another voice is set, one
 // that keeps its session or not, and returns what that voice is told as it
-// opens. The old conversation c closes in GPT-Live's order (session.finishLocked):
-// it decides the words of keys unknown, and only then ends its events.
+// opens. The old conversation c closes meanwhile, with the words of keys not
+// decided (endUndecided).
 func changeVoice(t *testing.T, r *loopRig, c *fakeTalk, keeps bool, keys ...string) *wakeTold {
 	t.Helper()
 	closed := make(chan struct{})
@@ -151,14 +152,20 @@ func changeVoice(t *testing.T, r *loopRig, c *fakeTalk, keeps bool, keys ...stri
 		for !c.isClosed() {
 			time.Sleep(time.Millisecond)
 		}
-		for _, key := range keys {
-			c.send(TalkEvent{Kind: Delivered, Fragments: []string{key}, Outcome: OutcomeUnknown})
-		}
-		c.endEvents()
+		endUndecided(c, keys...)
 	}()
 	told := openAnother(t, r, keeps)
 	<-closed
 	return told
+}
+
+// endUndecided ends c's events as both voices' sessions end them, whoever ends
+// the session: its close decides the words of keys unknown first.
+func endUndecided(c *fakeTalk, keys ...string) {
+	for _, key := range keys {
+		c.send(TalkEvent{Kind: Delivered, Fragments: []string{key}, Outcome: OutcomeUnknown, AtClose: true})
+	}
+	c.endEvents()
 }
 
 // openAnother sets another voice, one that keeps its session or not, has the
@@ -635,4 +642,96 @@ func TestAChangeOfVoiceKeepsALateAnswerWaiting(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestAnEndedConversationsUndecidedAnswerWaits fails if a conversation that
+// ends takes with it a late answer that it had not decided: the answer waits
+// from then on, and the next conversation is told it and that the voice may have
+// been in the middle, once, also when the first one after the end does not open.
+// A wake that found the answer undecided before the end has said that already.
+// Its controls are an answer that the voice itself left unknown before the end,
+// which does not wait, and one that it decided held, which has no middle.
+func TestAnEndedConversationsUndecidedAnswerWaits(t *testing.T) {
+	runParallel(t)
+	const late = "A late answer."
+	for _, tc := range []struct {
+		name       string
+		end        func(*testing.T, *loopRig, *fakeTalk, bool, []string)
+		waits      []string
+		unfinished bool
+	}{
+		{"it had not decided it", func(_ *testing.T, _ *loopRig, c *fakeTalk, _ bool, keys []string) {
+			endUndecided(c, keys...)
+		}, []string{late}, true},
+		{"its events ended with no decision", func(_ *testing.T, _ *loopRig, c *fakeTalk, _ bool, _ []string) {
+			c.endEvents()
+		}, []string{late}, true},
+		{"a wake had found it undecided", func(t *testing.T, r *loopRig, c *fakeTalk, keeps bool, keys []string) {
+			goAhead(t, r, c, keeps).is(t, []string{late}, true, keeps)
+			r.quiet()
+			endUndecided(c, keys...)
+		}, []string{late}, false},
+		{"the next conversation did not open", func(t *testing.T, r *loopRig, c *fakeTalk, keeps bool, keys []string) {
+			endUndecided(c, keys...)
+			eventually(t, "the ended conversation gone", r.noTalks)
+			failing := newFakeTalkVoice(keeps)
+			failing.openErr = errors.New("no session")
+			r.voice = failing
+			r.hear("Wispr, go ahead", true)
+			eventually(t, "the failed open", func() bool {
+				failing.mu.Lock()
+				defer failing.mu.Unlock()
+				return failing.openCalls > 0
+			})
+			r.quiet()
+		}, []string{late}, true},
+		{"control: it had left it unknown", func(t *testing.T, r *loopRig, c *fakeTalk, _ bool, keys []string) {
+			decide(t, r, c, OutcomeUnknown, keys...)
+			endUndecided(c)
+		}, nil, false},
+		{"control: it had decided it held", func(t *testing.T, r *loopRig, c *fakeTalk, _ bool, keys []string) {
+			decide(t, r, c, OutcomeHeld, keys...)
+			endUndecided(c)
+		}, []string{late}, false},
+	} {
+		for _, lc := range lifecycles {
+			t.Run(tc.name+", "+lc.name, func(t *testing.T) {
+				r, rec, c := lateAnswerRig(t, lc.keeps, func(r *loopRig) { r.voice.lingers = true })
+				tc.end(t, r, c, lc.keeps, sayUndecided(t, c, 713, late))
+				eventually(t, "the ended conversation closed", c.isClosed)
+				eventually(t, "no conversation closing", func() bool { return r.closingTalks() == 0 })
+				drainRecord(t, r)
+				items, err := rec.VoiceItems("sess-1")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := storage.HeldResultTexts(items); !slices.Equal(got, tc.waits) {
+					t.Fatalf("once the conversation ended, the held results are %q, want %q", got, tc.waits)
+				}
+				told := openAnother(t, r, lc.keeps)
+				told.is(t, tc.waits, tc.unfinished, lc.keeps && tc.waits != nil)
+				r.quiet()
+				goAhead(t, r, told.by, lc.keeps).is(t, tc.waits, false, lc.keeps && tc.waits != nil)
+			})
+		}
+	}
+}
+
+// closingTalks counts the loop's conversations that close and are not gone.
+func (r *loopRig) closingTalks() (n int) {
+	r.l.mu.Lock()
+	defer r.l.mu.Unlock()
+	for _, tk := range r.l.talks {
+		if tk.closing {
+			n++
+		}
+	}
+	return n
+}
+
+// noTalks reports whether the loop has no conversation.
+func (r *loopRig) noTalks() bool {
+	r.l.mu.Lock()
+	defer r.l.mu.Unlock()
+	return len(r.l.talks) == 0
 }

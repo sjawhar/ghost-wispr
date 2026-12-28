@@ -255,13 +255,18 @@ func TestNoLaterVoiceIsToldTheRoomHeardAnAnswerItMissed(t *testing.T) {
 				case "a change from a voice that opens a session per exchange":
 					told = openAnother(t, r, true)
 				default:
-					decide(t, r, c, OutcomeUnknown, keys...)
-					c.endEvents()
+					endUndecided(c, keys...)
 					eventually(t, "the ended conversation closed", c.isClosed)
 					if path == "control: the next recorder session" {
 						r.setSession("sess-2")
 					}
 					told = openAnother(t, r, true)
+				}
+				r.l.mu.Lock()
+				past := len(r.l.past)
+				r.l.mu.Unlock()
+				if path == "control: the next recorder session" && past > 1 {
+					t.Errorf("the loop keeps what the conversations of %d recorder sessions left, want this one's alone", past)
 				}
 				row := lack == "control: it has a row"
 				check := func(told *wakeTold, undecided bool) { // at the wake
@@ -270,8 +275,6 @@ func TestNoLaterVoiceIsToldTheRoomHeardAnAnswerItMissed(t *testing.T) {
 					case strings.HasPrefix(path, "control"):
 						told.is(t, nil, false, true)
 					case !row:
-						told.is(t, nil, false, false)
-					case path == "the vendor ended the session": // no wake came before the decision
 						told.is(t, nil, false, false)
 					default:
 						told.is(t, []string{late}, undecided, true)

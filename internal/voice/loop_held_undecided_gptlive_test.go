@@ -180,30 +180,66 @@ func TestAWakeDuringAGPTLiveLateAnswerLosesNoWord(t *testing.T) {
 	}
 }
 
+// newSessionTold checks what the session a wake just opened is told of the late
+// answer waits, whose session is gone: the whole of it, with unfinished whether
+// it may have been in the middle, and never that the room heard everything. The
+// next wake tells it again, with no middle, until the room hears it.
+func (l *lateLive) newSessionTold(waits string, unfinished bool) {
+	l.t.Helper()
+	const middle = "You may have been in the middle"
+	told := l.c.contexts()
+	if len(told) != 1 {
+		l.t.Fatalf("the new session was told %q, want one context", told)
+	}
+	if !strings.HasSuffix(told[0], "\n- "+waits) || strings.Contains(told[0], "the room has heard everything you said") {
+		l.t.Errorf("the new session was told %q, want the result %q", told[0], waits)
+	}
+	if got := strings.Contains(told[0], middle); got != unfinished {
+		l.t.Errorf("the new session was told %q: it says that the voice may not have finished: %v, want %v", told[0], got, unfinished)
+	}
+	l.r.quiet()
+	synctest.Wait()
+	if told := l.goAhead(); !strings.HasSuffix(told, "\n- "+waits) || strings.Contains(told, middle) {
+		l.t.Errorf("the next wake told the new session %q, want the result %q again, and no middle", told, waits)
+	}
+	if got := l.held(); !slices.Equal(got, []string{waits}) {
+		l.t.Errorf("before the room hears it, the held results are %q, want %q", got, waits)
+	}
+	l.run(l.now() + 1000)
+	l.run(l.say(l.now(), waits) + 4000)
+	if got := l.held(); len(got) != 0 {
+		l.t.Errorf("the room heard the new session say the answer, and the held results are still %q", got)
+	}
+}
+
+// lateEnds are the times, in ms of a late answer, at which its session ends:
+// what of the answer had come, and whether GPT-Live had not decided it.
+var lateEnds = []struct {
+	name       string
+	at         int
+	waits      string
+	unfinished bool
+}{
+	{"before its last words", 700, "Posted XYZ three", true},
+	{"after its last word", 1010, "Posted XYZ three is done.", true},
+	{"after its audio", 2500, "Posted XYZ three is done.", true},
+	{"control: after its decision", 4000, "Posted XYZ three is done.", false},
+}
+
 // TestAChangeOfVoiceDuringAGPTLiveLateAnswerLosesNoWord fails if a wake that
 // opens another voice, while GPT-Live's last words are undecided, does not tell
 // that voice every word that came and that it may have been in the middle,
-// tells it that the room heard everything, or lets those words stop waiting before the room hears them. GPT-Live's own
-// close decides them unknown, before the new voice is told what waits. Its
-// control is a change after the answer was decided.
+// tells it that the room heard everything, or lets those words stop waiting
+// before the room hears them. GPT-Live's own close decides them unknown, before
+// the new voice is told what waits. Its control is a change after the answer
+// was decided.
 func TestAChangeOfVoiceDuringAGPTLiveLateAnswerLosesNoWord(t *testing.T) {
-	const answer = "Posted XYZ three is done."
-	for _, tc := range []struct {
-		name       string
-		wake       int
-		waits      string
-		unfinished bool
-	}{
-		{"before its last words", 700, "Posted XYZ three", true},
-		{"after its last word", 1010, answer, true},
-		{"after its audio", 2500, answer, true},
-		{"control: after its decision", 4000, answer, false},
-	} {
+	for _, tc := range lateEnds {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				l := newLateLive(t)
-				l.say(0, answer)
-				l.run(tc.wake)
+				l.say(0, "Posted XYZ three is done.")
+				l.run(tc.at)
 				l.cues = nil // the old session ends: it says no more
 				old := l.c
 				l.r.setVoice()
@@ -212,28 +248,57 @@ func TestAChangeOfVoiceDuringAGPTLiveLateAnswerLosesNoWord(t *testing.T) {
 				if n := old.obs.count(voice.Closed); n != 1 {
 					t.Fatalf("control: the old session ended %d times before the new one was told, want once", n)
 				}
-				told := l.c.contexts()
-				if len(told) != 1 || !strings.HasSuffix(told[0], "\n- "+tc.waits) || strings.Contains(told[0], "the room has heard everything you said") {
-					t.Errorf("the new voice was told %q, want the result %q", told, tc.waits)
-				}
-				if got := strings.Contains(told[0], "You may have been in the middle"); got != tc.unfinished {
-					t.Errorf("the new voice was told %q: it says that the voice may not have finished: %v, want %v", told, got, tc.unfinished)
-				}
-				l.r.quiet()
-				synctest.Wait()
-				if told := l.goAhead(); !strings.HasSuffix(told, "\n- "+tc.waits) {
-					t.Errorf("the next wake told the new voice %q, want the result %q again", told, tc.waits)
-				}
-				if got := l.held(); !slices.Equal(got, []string{tc.waits}) {
-					t.Errorf("before the room hears it, the held results are %q, want %q", got, tc.waits)
-				}
-				l.run(l.now() + 1000)
-				l.run(l.say(l.now(), tc.waits) + 4000)
-				if got := l.held(); len(got) != 0 {
-					t.Errorf("the room heard the new voice say the answer, and the held results are still %q", got)
-				}
+				l.newSessionTold(tc.waits, tc.unfinished)
 			})
 		})
+	}
+}
+
+// TestAGPTLiveSessionThatEndsDuringALateAnswerLosesNoWord fails if a GPT-Live
+// session that ends with no wake, while its last words are undecided, takes
+// them with it: they wait at once, with their answer sound, and the next
+// session is told them and that it may have been in the middle. OpenAI ends
+// it, the connection is lost, or the loop closes it as the capture gate closes,
+// which no sound follows (on the unit the recording session ends then too). Its
+// control is an end after the answer was decided.
+func TestAGPTLiveSessionThatEndsDuringALateAnswerLosesNoWord(t *testing.T) {
+	for _, end := range []struct {
+		name   string
+		silent bool // no answer sound comes after it
+		do     func(*lateLive)
+	}{
+		{"OpenAI ends it", false, func(l *lateLive) { l.c.SessionClosed() }},
+		{"its connection is lost", false, func(l *lateLive) { l.c.Drop() }},
+		{"the capture gate closes", true, func(l *lateLive) { l.r.closeGate() }},
+	} {
+		for _, tc := range lateEnds {
+			t.Run(end.name+", "+tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					l := newLateLive(t)
+					l.say(0, "Posted XYZ three is done.")
+					l.run(tc.at)
+					l.cues = nil // it says no more
+					if n := len(l.sounds); n != 0 && tc.unfinished || n != 1 && !tc.unfinished {
+						t.Fatalf("control: %d answer sounds before the end", n)
+					}
+					end.do(l)
+					synctest.Wait()
+					if n := l.c.obs.count(voice.Closed); n != 1 {
+						t.Fatalf("control: the session ended %d times, want once", n)
+					}
+					if got := l.held(); !slices.Equal(got, []string{tc.waits}) {
+						t.Errorf("once the session ended, the held results are %q, want %q", got, tc.waits)
+					}
+					l.run(l.now() + 100)
+					if want := !tc.unfinished || !end.silent; (len(l.sounds) == 1) != want {
+						t.Errorf("answer sounds at %v ms, want one: %v", l.sounds, want)
+					}
+					l.c = l.r.wake("go ahead")
+					synctest.Wait()
+					l.newSessionTold(tc.waits, tc.unfinished)
+				})
+			})
+		}
 	}
 }
 

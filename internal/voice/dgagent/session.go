@@ -58,6 +58,7 @@ type session struct {
 
 	mu      sync.Mutex
 	ended   bool    // Close ran, or the connection was lost
+	atClose bool    // what is decided from here on, the session's end decides
 	ready   bool    // the loop said once whether the audio is held: speech may begin
 	hold    bool    // the loop holds the session's audio
 	current *speech // the reply that takes the agent's audio and words now

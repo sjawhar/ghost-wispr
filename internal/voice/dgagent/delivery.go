@@ -33,7 +33,10 @@ func (s *session) roomCutLocked() { s.unknownLocked(func(sp *speech) bool { retu
 
 // closeLocked is the session's end: each reply not decided yet is unknown.
 // s.mu is held.
-func (s *session) closeLocked() { s.unknownLocked(func(*speech) bool { return true }) }
+func (s *session) closeLocked() {
+	s.atClose = true
+	s.unknownLocked(func(*speech) bool { return true })
+}
 
 // unknownLocked makes each reply not decided yet for which cut says so
 // unknown, after deciding each that can be, so a reply whose audio has all
@@ -165,7 +168,8 @@ func (s *session) deliverLocked() {
 	s.undecided = kept
 	now := time.Now()
 	for _, d := range decided {
-		s.emit(&voice.TalkEvent{Kind: voice.Delivered, Speech: d.speech, Fragments: d.keys, Outcome: d.outcome, At: now})
+		s.emit(&voice.TalkEvent{Kind: voice.Delivered, Speech: d.speech, Fragments: d.keys, Outcome: d.outcome,
+			AtClose: s.atClose && d.outcome == voice.OutcomeUnknown, At: now})
 	}
 }
 

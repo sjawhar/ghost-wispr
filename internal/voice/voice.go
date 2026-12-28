@@ -266,6 +266,7 @@ type TalkEvent struct {
 	Fragment  string
 	Fragments []string
 	Outcome   Outcome
+	AtClose   bool // a Delivered is unknown because the session's close came before its decision
 	Call      tools.Call
 	HandedAt  time.Time
 	CallID    string
