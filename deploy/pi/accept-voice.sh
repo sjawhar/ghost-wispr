@@ -6233,6 +6233,15 @@ window_grew() {
     || unknown "$step: $3: the unit stored no line of recorder session $1 in this window ($2 lines before it, $line_count after): the room was silent or the transcript heard nothing, so the window judges no pointer"
 }
 
+# pointer_in_window NAME DEADLINE_MS SESSION BEFORE WHAT WINDOW: wait_pointer NAME DEADLINE_MS. When
+# none came, the step ends: UNKNOWN when SESSION holds no more than BEFORE lines (window_grew, under
+# WHAT), and otherwise a FAIL that names the window by WINDOW, such as "before its LEAVE".
+pointer_in_window() {
+  wait_pointer "$1" "$2" && return 0
+  window_grew "$3" "$4" "$5"
+  fail "$step: $1 got no pointer in the $pointer_window_s s $6, in which the unit stored $((line_count - $4)) lines of recorder session $3"
+}
+
 # wait_line SESSION BEFORE WHAT: wait until the unit holds more than BEFORE lines of SESSION, and
 # set line_ms to when the step first saw them. The step reads every 0.5 s, so a line was stored at
 # or just before line_ms, and a window the step opens from it is at most 0.5 s wider than the unit's.
@@ -6824,10 +6833,7 @@ step_agent_join() {
   count_lines "$session" "the lines before A's pointer before it left"
   before=$line_count
   deadline=$(($(now_ms) + pointer_window_s * 1000))
-  if ! wait_pointer A "$deadline"; then
-    window_grew "$session" "$before" "A's pointer before it left"
-    fail "$step: A got no pointer in the $pointer_window_s s before its LEAVE, in which the unit stored $((line_count - before)) lines of recorder session $session"
-  fi
+  pointer_in_window A "$deadline" "$session" "$before" "A's pointer before it left" 'before its LEAVE'
   landed=$pointer_at
   [[ $landed =~ ^[0-9]+$ ]] \
     || unknown "$step: A's pointer before it left carries no time of its arrival (at_mono_ns), so the step cannot show that its leave landed before the unit's next round: $(agent_says A)"
@@ -6843,10 +6849,7 @@ step_agent_join() {
     || unknown "$step: the page showed A's leave $((gap / 1000)) s after A's pointer arrived, more than half the unit's $pointer_interval_s s interval, so the unit's next round may have planned a pointer for A before the leave landed, which it may still send: the window after the leave judges nothing"
   note "$step: the page showed A's leave $((gap / 1000)) s after A's pointer arrived, within half the unit's $pointer_interval_s s interval, so no round had planned A again"
   deadline=$(($(now_ms) + pointer_window_s * 1000))
-  if ! wait_pointer B "$deadline"; then
-    window_grew "$session" "$before" 'the window after A left'
-    fail "$step: B got no pointer in the $pointer_window_s s after A left, in which the unit stored $((line_count - before)) lines of recorder session $session"
-  fi
+  pointer_in_window B "$deadline" "$session" "$before" 'the window after A left' 'after A left'
   window_grew "$session" "$before" 'the window after A left'
   read_pointer B "B's pointer after A left" "$session" false
   # A is judged to the window's end, not to B's pointer: a unit that ignores the LEAVE may send A
@@ -6862,10 +6865,7 @@ step_agent_join() {
   count_lines "$session" 'the lines before the press'
   before=$line_count
   deadline=$(($(now_ms) + pointer_window_s * 1000))
-  if ! wait_pointer B "$deadline"; then
-    window_grew "$session" "$before" 'the window before the press'
-    fail "$step: B got no pointer in the $pointer_window_s s before the press, in which the unit stored $((line_count - before)) lines of recorder session $session"
-  fi
+  pointer_in_window B "$deadline" "$session" "$before" 'the window before the press' 'before the press'
   read_pointer B "B's pointer before the press" "$session" false
 
   # The person pauses with the power button, which ends the meeting: B's last pointer ends at the
