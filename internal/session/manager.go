@@ -37,7 +37,7 @@ type Manager struct {
 	batchTranscriber   transcribe.BatchTranscriber
 	refinementWait     time.Duration
 	refinementWarning  func(sessionID, warning string)
-	sessionSealed      func(sessionID string)
+	sessionSealed      func(sessionID string) error
 	sessionEnded       func(sessionID string)
 	sessionStarted     func(sessionID string, seq uint64)
 
@@ -829,9 +829,14 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	// flushes that took words for it stored them before that write (the
 	// sealed wait above). Nothing that replaces them has begun: the hook runs
 	// before the session-ended hook, before a short session is discarded and
-	// before the refinement this end starts. The roster of joined agents
-	// fixes each join's last range in it, over the lines the unit stored.
-	m.runSessionSealedHook(sessionID)
+	// before the refinement this end starts, which waits for the hook to
+	// report the lines sealed (awaitSessionSealed). The roster of joined
+	// agents fixes each join's last range in it, over the lines the unit
+	// stored.
+	sealErr := m.runSessionSealedHook(sessionID)
+	if sealErr != nil {
+		m.logger.Warn("the session's lines are not sealed for everything that counts them; its refinement waits until they are", "operation", "end_session", "session_id", sessionID, "error", sealErr)
+	}
 	// Words spoken after the recording closed waited in the buffer
 	// (flushBuffer): they open the next session once this one has ended.
 	defer m.openWaitingSession()
@@ -869,7 +874,12 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	m.mu.Unlock()
 
 	if batchTranscriber != nil && strings.TrimSpace(end.audioPath) != "" {
-		m.Go(func(ctx context.Context) { m.runBatchRefinement(ctx, sessionID, end.audioPath) })
+		m.Go(func(ctx context.Context) {
+			if sealErr != nil && !m.awaitSessionSealed(ctx, sessionID) {
+				return
+			}
+			m.runBatchRefinement(ctx, sessionID, end.audioPath)
+		})
 	}
 
 	m.Go(func(ctx context.Context) { m.generateSummary(ctx, sessionID, startedAt) })
@@ -1022,6 +1032,11 @@ func (m *Manager) runBatchRefinement(ctx context.Context, sessionID, audioPath s
 // request path. It runs as work StopBackground waits for (Run), whoever calls
 // it, and returns stopping.ErrStopped once the stop has run. A test session
 // is refused with storage.ErrTestSession: its recording never leaves the unit.
+//
+// The refinement replaces the session's lines, so it first calls the sealed
+// hook, and waits while the hook reports an error, as an end's refinement
+// does (sealedForRefinement). If the stop comes first, neither the refinement
+// nor the summary runs.
 func (m *Manager) RefineSession(ctx context.Context, sessionID, audioPath string, startedAt time.Time) error {
 	if strings.TrimSpace(audioPath) == "" {
 		return fmt.Errorf("session %s has no audio to refine", sessionID)
@@ -1038,10 +1053,25 @@ func (m *Manager) RefineSession(ctx context.Context, sessionID, audioPath string
 	}
 
 	return m.Run(ctx, func(ctx context.Context) error {
+		if !m.sealedForRefinement(ctx, sessionID) {
+			return nil
+		}
 		m.runBatchRefinement(ctx, sessionID, audioPath)
 		m.generateSummary(ctx, sessionID, startedAt)
 		return nil
 	})
+}
+
+// sealedForRefinement calls the sealed hook for sessionID and, while it reports
+// an error, waits for it as an end's refinement does (awaitSessionSealed). It
+// reports false when the stop came first.
+func (m *Manager) sealedForRefinement(ctx context.Context, sessionID string) bool {
+	err := m.runSessionSealedHook(sessionID)
+	if err == nil {
+		return true
+	}
+	m.logger.Warn("the session's lines are not sealed for everything that counts them; its refinement waits until they are", "operation", "refine_session", "session_id", sessionID, "error", err)
+	return m.awaitSessionSealed(ctx, sessionID)
 }
 
 // SummarizeSession makes session sessionID's summary again from its
@@ -1375,21 +1405,60 @@ func (m *Manager) SetRefinementWarningHook(hook func(sessionID, warning string))
 // the recording already closed and the next session's words waiting in the
 // buffer, so what f learns is sent by the work that follows it.
 //
+// f reports whether what it must do with the session's lines before they
+// are replaced is done. While it reports an error, the session's refinement
+// does not start: it waits, and calls f again until f reports nil or the
+// stop comes (awaitSessionSealed). A refinement the stop finds waiting does
+// not start, and the session's refinement stays pending. A later refinement
+// of the session (RefineSession) calls f first, and waits the same way.
+//
 // f runs for a test session's end as well, which the meeting voice drops
 // itself. The roster of joined agents fixes each join's last range in f,
 // which the refinement of the meeting would otherwise move.
-func (m *Manager) SetSessionSealedHook(f func(sessionID string)) {
+func (m *Manager) SetSessionSealedHook(f func(sessionID string) error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.sessionSealed = f
 }
 
-func (m *Manager) runSessionSealedHook(sessionID string) {
+func (m *Manager) runSessionSealedHook(sessionID string) error {
 	m.mu.Lock()
 	hook := m.sessionSealed
 	m.mu.Unlock()
-	if hook != nil {
-		hook(sessionID)
+	if hook == nil {
+		return nil
+	}
+	return hook(sessionID)
+}
+
+// sealRetryFirst and sealRetryMost are how long a refinement that waits for
+// the sealed hook waits before it calls the hook again: the first wait, which
+// doubles each time up to the most.
+const (
+	sealRetryFirst = 250 * time.Millisecond
+	sealRetryMost  = 30 * time.Second
+)
+
+// awaitSessionSealed calls the sealed hook again until it reports
+// sessionID's lines sealed, and reports false when ctx ended first: a
+// refinement started before then would replace lines the hook still counts.
+func (m *Manager) awaitSessionSealed(ctx context.Context, sessionID string) bool {
+	wait := sealRetryFirst
+	for {
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			m.batchLogger.Info("batch refinement not started: the stop came while it waited for the session's lines to be sealed", "operation", "batch_refinement", "session_id", sessionID)
+			return false
+		case <-timer.C:
+		}
+		err := m.runSessionSealedHook(sessionID)
+		if err == nil {
+			return true
+		}
+		m.logger.Warn("the session's lines are still not sealed; its refinement waits", "operation", "end_session", "session_id", sessionID, "error", err)
+		wait = min(2*wait, sealRetryMost)
 	}
 }
 
