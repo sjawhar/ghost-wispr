@@ -566,11 +566,23 @@ func (l *Loop) BeforeSessionEnd(sessionID string) {
 // decided are written pending, and their decision updates the same rows. An
 // exchange whose end would write no runs (no heard span, no rows, deleted)
 // writes none, and keeps them. A closed loop wrote them as it closed.
+//
+// A talk whose audio is held or shut writes none: its words may not have
+// played, and the end's write would count a held message they hold as said.
+// The loop leaves no exchange open in such a talk: a wake opens an exchange
+// only when none is open and releases its talk's hold in the same step
+// (OnTranscript, wakeLocked), an exchange ends before its talk's hold
+// (endExchangeLocked), and a talk that closes ends its open exchange first
+// (closeTalkLocked). The guard keeps that true for this write whatever
+// those steps become.
 func (l *Loop) writeOpenSaidLocked(sessionID string) {
 	if l.closed {
 		return
 	}
 	for _, tk := range l.talks {
+		if tk.held || tk.closing {
+			continue
+		}
 		for _, ex := range tk.exchanges {
 			if ex.ended || !ex.bound || ex.sessionID != sessionID || ex.deleted || ex.talk == nil || ex.talk.noRows ||
 				ex.heardFrom.IsZero() || ex.heardTo.IsZero() {
