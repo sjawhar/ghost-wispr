@@ -342,3 +342,89 @@ func TestAMessageWhoseSoundTheEndCutBeforeAnyPlayedGetsNoNotice(t *testing.T) {
 		})
 	}
 }
+
+// saidRows are the ids and words of the said rows of session sessionID.
+func saidRows(t *testing.T, store *storage.SQLiteStore, sessionID string) (ids []int64, words []string) {
+	t.Helper()
+	items, err := store.VoiceItems(sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range items {
+		if items[i].Kind == "said" {
+			ids, words = append(ids, items[i].ID), append(words, items[i].Text+"/"+items[i].Status)
+		}
+	}
+	return ids, words
+}
+
+// TestAFailedEndsRetryQueuesTheNoticesTheEndWould fails if a meeting's end
+// that fails after the loop wrote the said words of its open exchange
+// (BeforeSessionEnd), and is then retried by the session manager, changes
+// which agents are told that nobody heard their message, or writes the said
+// words twice. The meeting ends with the capture gate open, the end in which
+// that write comes first. agent-1's message, which the voice said to its
+// last sound, gets no notice; agent-2's, which the voice never said, gets
+// one. The store refuses the first end's clearing write, as a full disk
+// would; the retry runs the hook again, and the record must hold the same
+// said rows.
+func TestAFailedEndsRetryQueuesTheNoticesTheEndWould(t *testing.T) {
+	voice.RunParallel(t)
+	s := newSaidAtTheEnd(t)
+	if err := s.r.l.Deliver(context.Background(), &envoy.Message{
+		EventID: "evt-2", SourceSession: "agent-2", Text: "The deploy finished.", IssuedAt: s.r.clock.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, before := s.device.heard()
+	s.c.timedText(" The bridge is ready.", 600)
+	s.c.QueueAudio(tone(600 * time.Millisecond))
+	s.c.WaitSent(t)
+	waitUntil(t, "the speaker to play the message to its last sound", func() bool {
+		last, n := s.device.heard()
+		return n > before && time.Since(last) > 100*time.Millisecond
+	})
+
+	if _, err := s.store.DB().Exec(`CREATE TRIGGER refuse_held_clear BEFORE UPDATE OF held ON voice_record
+		BEGIN SELECT RAISE(ABORT, 'held clear refused'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.manager.ForceEndSession(context.Background()); err == nil {
+		t.Fatal("control: the end succeeded although the store refused its clearing write")
+	}
+	if _, err := s.store.DB().Exec(`DROP TRIGGER refuse_held_clear`); err != nil {
+		t.Fatal(err)
+	}
+	firstIDs, firstWords := saidRows(t, s.store, s.id)
+	owed, err := s.store.PendingUnheardNotices()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("after the failed end the record holds said rows %q; the store owes %+v", firstWords, owed)
+	if len(owed) != 0 {
+		t.Errorf("the failed end queued %+v, want nothing: its write did not commit", owed)
+	}
+	if !slices.ContainsFunc(firstWords, func(w string) bool { return strings.HasPrefix(w, " The bridge is ready./") }) {
+		t.Fatalf("control: the failed end's hook left said rows %q, want agent-1's message's words", firstWords)
+	}
+
+	if err := s.manager.ForceEndSession(context.Background()); err != nil {
+		t.Fatalf("the retry of the end: %v", err)
+	}
+	ids, words := saidRows(t, s.store, s.id)
+	owed, err = s.store.PendingUnheardNotices()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reads := s.atEnd.reads(t)
+	t.Logf("after the retry the record holds said rows %q; the store owes %+v; agent-1's message held %v as each end began its write", words, owed, reads)
+	if !slices.Equal(reads, []bool{true, true}) {
+		t.Errorf("agent-1's message was held %v as each end began its write, want held at both: each must reach the end's rule", reads)
+	}
+	if !slices.Equal(ids, firstIDs) {
+		t.Errorf("the retry left said rows %v %q, want the failed end's %v %q", ids, words, firstIDs, firstWords)
+	}
+	if len(owed) != 1 || owed[0].Target != "agent-2" || owed[0].EventID != "evt-2" {
+		t.Errorf("the retried end queued %+v, want only agent-2's notice for evt-2", owed)
+	}
+}
