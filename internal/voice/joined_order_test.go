@@ -373,6 +373,37 @@ func TestALoopDeliveryCarriesItsPlaceToTheRoster(t *testing.T) {
 	}
 }
 
+// TestALoopDeliveryOfNewerMessagesApplies fails if the loop hands the roster
+// a place without its sequence (held.go): every message after an agent's
+// first on a stream would then stand at the stored place, so its LEAVE would
+// change nothing (R5), and nor would its JOIN after that (R1).
+func TestALoopDeliveryOfNewerMessagesApplies(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	rig.record("sess-1")
+	rig.envoy.lives("agent-1", "the bridge agent")
+	loop, _, _ := joinLoop(t, rig)
+	loop.startSession("sess-1")
+	deliver := func(m *envoy.Message) {
+		t.Helper()
+		if err := loop.l.Deliver(context.Background(), m); err != nil {
+			t.Fatalf("%s at stream-A %d: %v", m.Text, m.Seq, err)
+		}
+	}
+	deliver(&envoy.Message{EventID: "join-10", SourceSession: "agent-1", Text: "JOIN", IssuedAt: loopBase, StreamID: "stream-A", Seq: 10})
+	deliver(&envoy.Message{EventID: "leave-11", SourceSession: "agent-1", Text: "LEAVE", IssuedAt: loopBase, StreamID: "stream-A", Seq: 11})
+	rig.noOpenJoin("agent-1")
+	if got := rig.laterRound("sess-1", "the bridge holds", "agent-1"); len(got) != 0 {
+		t.Errorf("agent-1 sent LEAVE 11 after JOIN 10 through the loop, and it got %d pointers, want none:\n%s", len(got), pointersOf(got))
+	}
+
+	deliver(&envoy.Message{EventID: "join-12", SourceSession: "agent-1", Text: "JOIN", IssuedAt: loopBase, StreamID: "stream-A", Seq: 12})
+	rig.openJoin("agent-1")
+	if got := rig.laterRound("sess-1", "the hinge is cut", "agent-1"); len(got) != 1 {
+		t.Errorf("agent-1 sent JOIN 12 after LEAVE 11 through the loop, and it got %d pointers, want 1:\n%s", len(got), pointersOf(got))
+	}
+}
+
 // TestAJoinBroughtAgainAfterItsDoneAnswerWasLostChangesNothing fails if a
 // message at the stored place applies again. Envoy brings a frame again when
 // its done answer was lost, so a JOIN whose join a meeting's end has ended
@@ -442,5 +473,210 @@ func TestALowerRefusedLeaveAfterAHigherOneKeepsTheHold(t *testing.T) {
 	rig.joinAt("agent-1", onStreamA(3))
 	if got := rig.laterRound("sess-1", "the bridge holds", "agent-1"); len(got) != 0 {
 		t.Errorf("agent-1's newest word is LEAVE 4, not yet applied, and after LEAVE 2 was refused again and JOIN 3 came again it got %d pointers, want none:\n%s", len(got), pointersOf(got))
+	}
+}
+
+// onStreamB is seq's place on the stream Envoy takes up after stream-A, as a
+// session does after its old stream is gone (internal/envoy/session.go).
+func onStreamB(seq uint64) storage.MessageOrder {
+	return storage.MessageOrder{StreamID: "stream-B", Seq: seq}
+}
+
+// TestEachAgentsOrderIsItsOwn fails if the place a message is checked against
+// is another agent's. Every agent's frames come on the voice's one stream, so
+// another agent's later message stands above this agent's message that Envoy
+// brings again after a refusal; read as this agent's, it would make that
+// message stale. (RosterTester2's probe, 3242e396.)
+func TestEachAgentsOrderIsItsOwn(t *testing.T) {
+	runParallel(t)
+	t.Run("a JOIN brought again after another agent's later JOIN", func(t *testing.T) {
+		rig := newJoinRig(t, "")
+		rig.record("sess-1")
+		rig.refuse(joinText, "agent-1", onStreamA(1), "join")
+		rig.joinAt("agent-2", onStreamA(2))
+		rig.joinAt("agent-1", onStreamA(1))
+		if got := rig.laterRound("sess-1", "the bridge holds", "agent-1"); len(got) != 1 {
+			t.Errorf("agent-1's JOIN 1 came again after agent-2's JOIN 2, and agent-1 got %d pointers, want 1:\n%s", len(got), pointersOf(got))
+		}
+	})
+	t.Run("a LEAVE brought again after another agent's later JOIN", func(t *testing.T) {
+		rig := newJoinRig(t, "")
+		rig.record("sess-1")
+		rig.joinAt("agent-1", onStreamA(1))
+		rig.refuse(leaveText, "agent-1", onStreamA(2), "leave")
+		rig.joinAt("agent-2", onStreamA(3))
+		rig.leaveAt("agent-1", onStreamA(2))
+		rig.noOpenJoin("agent-1")
+		if got := rig.laterRound("sess-1", "the bridge holds", "agent-1"); len(got) != 0 {
+			t.Errorf("agent-1's LEAVE 2 came again after agent-2's JOIN 3, and agent-1 got %d pointers, want none:\n%s", len(got), pointersOf(got))
+		}
+	})
+}
+
+// owedLastPointerAndRefusedLeave leaves agent-1 owed sess-1's last pointer,
+// with its LEAVE 2 refused at the drop of that pointer, and sess-2 recording.
+func (r *joinRig) owedLastPointerAndRefusedLeave() {
+	r.t.Helper()
+	r.record("sess-1")
+	r.joinAt("agent-1", onStreamA(1))
+	r.say("sess-1", "the bridge holds")
+	r.envoy.fails(errEnvoyDown)
+	r.end("sess-1")
+	r.envoy.fails(nil)
+	r.refuse(leaveText, "agent-1", onStreamA(2), "forget")
+	r.clock.Advance(time.Second)
+	r.record("sess-2")
+}
+
+// noPointerOfSess1 fails the test if agent-1, which sent LEAVE 2 for sess-1,
+// gets a pointer of sess-1 in the next round.
+func (r *joinRig) noPointerOfSess1(what string) {
+	r.t.Helper()
+	for _, p := range r.laterRound("sess-2", "the hinge is cut", "agent-1") {
+		if p.field("session") == "sess-1" {
+			r.t.Errorf("agent-1 sent LEAVE 2 for sess-1 and, after %s, got its last pointer:\n%s", what, p.text)
+		}
+	}
+}
+
+// TestAJoinWhoseHeldLeaveFailsIsRefused fails if a JOIN goes on when the held
+// LEAVE it applies first cannot be applied: the JOIN would end the hold, and
+// the agent would get the last pointer of the meeting it left (R5).
+// (RosterTester2's probe, 3242e396.)
+func TestAJoinWhoseHeldLeaveFailsIsRefused(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	rig.owedLastPointerAndRefusedLeave()
+	rig.refuse(joinText, "agent-1", onStreamA(3), "forget")
+	rig.noPointerOfSess1("JOIN 3, whose held LEAVE 2 failed at its drop again, was refused")
+}
+
+// failSecondOrderRead is the store with the second read of an agent's order
+// failing: a JOIN's own read passes, and the read for its held LEAVE fails.
+type failSecondOrderRead struct {
+	JoinedStore
+	reads int
+}
+
+func (s *failSecondOrderRead) JoinOrderOf(agent string) (storage.MessageOrder, error) {
+	s.reads++
+	if s.reads == 2 {
+		return storage.MessageOrder{}, errEnvoyDown
+	}
+	return s.JoinedStore.JoinOrderOf(agent)
+}
+
+// TestAJoinWhoseHeldLeavesOrderReadFailsIsRefused fails if a JOIN goes on
+// when the read of the order for the held LEAVE it applies first fails.
+// (RosterTester2's probe, 3242e396.)
+func TestAJoinWhoseHeldLeavesOrderReadFailsIsRefused(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	rig.owedLastPointerAndRefusedLeave()
+	step := &failSecondOrderRead{JoinedStore: rig.rounds}
+	rig.roster.cfg.Store = step
+	err := rig.roster.deliver(context.Background(), joinText, "agent-1", onStreamA(3))
+	rig.roster.cfg.Store = rig.rounds
+	if step.reads < 2 {
+		t.Fatalf("JOIN 3 made %d order reads, want the second, its held LEAVE's, to fail", step.reads)
+	}
+	if err == nil {
+		t.Error("JOIN 3, whose held LEAVE 2's order read failed, was taken as delivered")
+	}
+	rig.noPointerOfSess1("JOIN 3's read of its held LEAVE's order failed")
+}
+
+// TestAJoinOnANewStreamAppliesTheLeaveRefusedOnTheOld fails if a JOIN on a
+// new stream is taken for one sent before a LEAVE refused on the old stream.
+// Places on two streams cannot be compared, so the JOIN is the agent's newer
+// word: it applies the held LEAVE first and starts a new join.
+// (RosterTester2's probe, 3242e396.)
+func TestAJoinOnANewStreamAppliesTheLeaveRefusedOnTheOld(t *testing.T) {
+	runParallel(t)
+	t.Run("while the meeting records", func(t *testing.T) {
+		rig := newJoinRig(t, "")
+		rig.record("sess-1")
+		rig.joinAt("agent-1", onStreamA(1))
+		first := rig.openJoin("agent-1")
+		rig.refuse(leaveText, "agent-1", onStreamA(40), "leave")
+		rig.joinAt("agent-1", onStreamB(3))
+		if open := rig.openJoin("agent-1"); open.ID == first.ID {
+			t.Errorf("agent-1 left (LEAVE A 40) and joined (JOIN B 3), and its open join is still the first one, %d", first.ID)
+		}
+		if got := rig.laterRound("sess-1", "the bridge holds", "agent-1"); len(got) != 1 {
+			t.Errorf("agent-1's newest word is JOIN B 3, and it got %d pointers, want 1:\n%s", len(got), pointersOf(got))
+		}
+	})
+	t.Run("after the meeting it left ended", func(t *testing.T) {
+		rig := newJoinRig(t, "")
+		rig.record("sess-1")
+		rig.joinAt("agent-1", onStreamA(1))
+		rig.say("sess-1", "the bridge holds")
+		rig.envoy.fails(errEnvoyDown)
+		rig.end("sess-1")
+		rig.envoy.fails(nil)
+		rig.refuse(leaveText, "agent-1", onStreamA(40), "forget")
+		rig.clock.Advance(time.Second)
+		rig.record("sess-2")
+		rig.joinAt("agent-1", onStreamB(3))
+		got := rig.laterRound("sess-2", "the hinge is cut", "agent-1")
+		if len(got) != 1 || got[0].field("session") != "sess-2" || got[0].field("ended") != "false" {
+			t.Errorf("agent-1 left sess-1 (LEAVE A 40) and joined sess-2 (JOIN B 3), and got %d pointers, want one live pointer of sess-2:\n%s", len(got), pointersOf(got))
+		}
+	})
+}
+
+// TestALeaveRefusedOnANewStreamReplacesTheHold fails if a hold kept from the
+// old stream stays when a LEAVE refused on the new stream comes: appliesLocked
+// takes that LEAVE for the newer word, so the hold must be its.
+// (RosterTester2's probe, 3242e396.)
+func TestALeaveRefusedOnANewStreamReplacesTheHold(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	rig.record("sess-1")
+	rig.joinAt("agent-1", onStreamA(1))
+	rig.refuse(leaveText, "agent-1", onStreamA(40), "leave")
+	rig.refuse(leaveText, "agent-1", onStreamB(5), "leave")
+	rig.joinAt("agent-1", onStreamB(3))
+	if got := rig.laterRound("sess-1", "the bridge holds", "agent-1"); len(got) != 0 {
+		t.Errorf("agent-1's newest word is LEAVE B 5, not yet applied, and after JOIN B 3 it got %d pointers, want none:\n%s", len(got), pointersOf(got))
+	}
+}
+
+// TestAJoinBroughtAgainEndsAStaleHold fails if a JOIN that Envoy brings
+// again (its done answer lost) leaves a hold below it in place. The LEAVE
+// held was stale when it was refused, and the agent's newest word is the
+// JOIN, so the JOIN changes nothing and ends the hold, though its place is
+// not the held one. (RosterTester2's probe, 3242e396.)
+func TestAJoinBroughtAgainEndsAStaleHold(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	rig.record("sess-1")
+	rig.joinAt("agent-1", onStreamA(1))
+	rig.leaveAt("agent-1", onStreamA(2))
+	rig.joinAt("agent-1", onStreamA(3))
+	rig.refuse(leaveText, "agent-1", onStreamA(2), "order")
+	rig.joinAt("agent-1", onStreamA(3))
+	if got := rig.laterRound("sess-1", "the bridge holds", "agent-1"); len(got) != 1 {
+		t.Errorf("agent-1's newest word is JOIN 3, which came again after the stale LEAVE 2 was refused at its order read, and it got %d pointers, want 1:\n%s", len(got), pointersOf(got))
+	}
+}
+
+// TestAPlaceOnANewStreamIsStoredWithItsStream fails if a place that replaces
+// one stored from another stream keeps the old stream. A LEAVE Envoy brings
+// again on the new stream would then be compared with nothing, apply, and end
+// the later JOIN the agent sent on that stream (R1, R5). (The reviewer's B21,
+// 3242e396.)
+func TestAPlaceOnANewStreamIsStoredWithItsStream(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	rig.record("sess-1")
+	rig.joinAt("agent-1", onStreamA(5))
+	rig.leaveAt("agent-1", onStreamB(2))
+	rig.joinAt("agent-1", onStreamB(3))
+	rig.leaveAt("agent-1", onStreamB(2))
+	rig.openJoin("agent-1")
+	if got := rig.laterRound("sess-1", "the bridge holds", "agent-1"); len(got) != 1 {
+		t.Errorf("agent-1's newest word is JOIN B 3, and after LEAVE B 2 came again it got %d pointers, want 1:\n%s", len(got), pointersOf(got))
 	}
 }
