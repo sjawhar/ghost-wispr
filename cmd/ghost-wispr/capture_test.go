@@ -1474,7 +1474,7 @@ type fakeSessions struct {
 	mu        sync.Mutex
 	active    string
 	finalized chan struct{}
-	endErr    error // when set, every ForceEndSession fails with it
+	endErr    error // when set, every ForceEndSessionOf fails with it
 }
 
 func (f *fakeSessions) PauseCapture()         { f.log.add("pause-capture") }
@@ -1502,14 +1502,14 @@ func (f *fakeSessions) finalizeReply() {
 	close(f.finalized)
 }
 
-func (f *fakeSessions) ForceEndSession(context.Context) error {
+func (f *fakeSessions) ForceEndSessionOf(_ context.Context, id string) error {
 	f.log.add("end-session")
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.endErr != nil {
 		return f.endErr
 	}
-	if f.active == "" {
+	if f.active == "" || f.active != id {
 		return session.ErrNoActiveSession
 	}
 	f.active = ""

@@ -54,6 +54,10 @@ type voiceControl interface {
 type voiceLink struct {
 	mu sync.RWMutex
 	v  voiceControl
+	// endWaiting tells capture that a session's end waits for the voice
+	// before its clearing write, and returns the call that ends that wait
+	// (captureGate.endWaiting); nil without capture.
+	endWaiting func() (done func())
 }
 
 func (l *voiceLink) set(v voiceControl) {
@@ -167,11 +171,20 @@ func (l *voiceLink) SessionEnded(sessionID string) {
 
 // BeforeSessionEnd waits, a bounded time, for the voice's queued record
 // writes, before the end's clearing write decides which held messages get a
-// notice; with the voice off, it does nothing.
+// notice; with the voice off, it does nothing. Capture knows of the wait
+// (endWaiting): a resume of the paused session's capture need not wait for
+// it (captureGate.openAfter).
 func (l *voiceLink) BeforeSessionEnd(sessionID string) {
-	if v := l.get(); v != nil {
-		v.BeforeSessionEnd(sessionID)
+	l.mu.RLock()
+	v, endWaiting := l.v, l.endWaiting
+	l.mu.RUnlock()
+	if v == nil {
+		return
 	}
+	if endWaiting != nil {
+		defer endWaiting()()
+	}
+	v.BeforeSessionEnd(sessionID)
 }
 
 // SessionsDeleted forgets deleted sessions.
@@ -205,12 +218,16 @@ func (l *voiceLink) RedCheckFailed() {
 // wireVoiceToCapture stops the voice on every capture gate closing, and plays
 // the start sound at the first audio each opening into recording records, so
 // it never holds the Jabra's light before the microphone opens, and the error
-// sound on every failed red check (R10). It must run before anything can
-// close the gate.
+// sound on every failed red check (R10). It tells capture while a session's
+// end waits for the voice (endWaiting). It must run before anything can close
+// the gate.
 func wireVoiceToCapture(capture *captureGate, link *voiceLink) {
 	capture.onClosed = link.GateClosed
 	capture.onRecording = link.Started
 	capture.onRedCheckFailed = link.RedCheckFailed
+	link.mu.Lock()
+	link.endWaiting = capture.endWaiting
+	link.mu.Unlock()
 }
 
 // voiceKeyterms are the keyterms the live Deepgram request carries while a

@@ -105,11 +105,17 @@ var errClosedSinceMicOpen = errors.New("the capture gate closed while the microp
 // the gate closes, and must not wait on anything: audio passes until it
 // returns. settle runs in the background once no write that passed the gate
 // before the pause is still running. beforeResume runs after the pause has
-// settled and before the gate opens.
+// settled, or once its capture is done (captured), and before the gate
+// opens.
 //
 // Pause and Resume never wait for settle (it ends the session, which can take
 // as long as encoding its recording). Resume moves the switch at once; the gate
-// opens once the pause has settled, unless a Pause comes first.
+// opens once the pause has settled, or once its capture is done, unless a Pause
+// comes first. The capture is done once settle has done capture's own steps
+// (captureStepsDone) and the paused session's end waits before its clearing
+// write (endWaiting): that session is sealed, so the words spoken from then on
+// wait for the next session, which its end opens (session.Manager's
+// openWaitingSession), as when the gate is open during a session's end.
 //
 // HoldForLight closes the gate as Pause does, without moving the switch, when
 // the recording light cannot be confirmed red. The gate then opens only after
@@ -179,6 +185,14 @@ type captureGate struct {
 	settled         chan struct{} // closed once the latest closing has settled
 	writing         int           // writes that passed the gate and are still running
 	writesDone      *sync.Cond    // signalled (with mu) when a write finishes
+	// captured closes once the latest closing's capture is done: its settle
+	// has done capture's own steps (stepsDone) and the paused session's end
+	// waits before its clearing write (endsWaiting). An opening then need not
+	// wait for settled (openAfter).
+	captured       chan struct{}
+	capturedClosed bool // captured is closed
+	stepsDone      bool // the latest closing's settle has done capture's own steps (captureStepsDone)
+	endsWaiting    int  // session ends waiting before their clearing write (endWaiting)
 	// stopCtx is the app's context, which ends as the shutdown begins: no
 	// opening opens the gate after that either (stopBegun). Nil for a gate
 	// with none (newCaptureGate); set before the gate is shared.
@@ -517,6 +531,7 @@ func (g *captureGate) closeGate() {
 	close(g.closing)
 	settled := make(chan struct{})
 	g.settled = settled
+	g.captured, g.capturedClosed, g.stepsDone = make(chan struct{}), false, false
 	g.mu.Unlock()
 	if g.onClosed != nil {
 		g.onClosed(closings)
@@ -555,6 +570,48 @@ func (g *captureGate) startSettling(settled chan struct{}) {
 			return nil
 		})
 	}()
+}
+
+// captureStepsDone tells the gate that the latest closing's settle has done
+// capture's own steps (the audio write in flight, Deepgram's finalize) and
+// now ends the paused session (settleCapturePause). Only the latest
+// closing's settle can call it while the gate is closed: the gate opens
+// again only once that settle has called it, or has ended.
+func (g *captureGate) captureStepsDone() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		g.stepsDone = true
+		g.markCapturedLocked()
+	}
+}
+
+// endWaiting tells the gate that a session's end waits before its clearing
+// write, for the voice's queued record writes (voiceLink.BeforeSessionEnd):
+// that session is sealed, and its recording closed (session.Manager's
+// endSession). done ends the wait. While the gate is closed, the session can
+// only be the one current at the closing, as no session starts while
+// capture is paused.
+func (g *captureGate) endWaiting() (done func()) {
+	g.mu.Lock()
+	g.endsWaiting++
+	g.markCapturedLocked()
+	g.mu.Unlock()
+	return sync.OnceFunc(func() {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		g.endsWaiting--
+	})
+}
+
+// markCapturedLocked closes captured once the closed gate's capture is done:
+// its settle has done capture's own steps and the paused session's end waits
+// before its clearing write. The caller holds mu.
+func (g *captureGate) markCapturedLocked() {
+	if g.closed && g.stepsDone && g.endsWaiting > 0 && !g.capturedClosed {
+		close(g.captured)
+		g.capturedClosed = true
+	}
 }
 
 // Resume requests an asynchronous gate opening. Call RequestResume when the
@@ -762,9 +819,18 @@ func (g *captureGate) startOpening(closing int, settled <-chan struct{}, forLigh
 	g.background.Go(func(ctx context.Context) { g.openAfter(ctx, closing, settled, forLight) })
 }
 
-// openAfter opens the gate once closing number closing has settled, if the
-// switch is still on, neither the light nor the call's link holds it, and no
-// later closing has happened. forLight says a hold's release asked
+// latestCaptured is the latest closing's captured. An opening for an earlier
+// closing that wakes on it opens nothing (canOpen).
+func (g *captureGate) latestCaptured() <-chan struct{} {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.captured
+}
+
+// openAfter opens the gate once closing number closing has settled, or once
+// its capture is done (captured), if the switch is still on, neither the
+// light nor the call's link holds it, and no later closing has happened.
+// forLight says a hold's release asked
 // (ReleaseLightHold, ReleaseLinkHold): a refusal from
 // beforeGateOpen then holds the gate for the light again, where a person's
 // resume is refused and the switch goes off. While no capture device is
@@ -780,6 +846,7 @@ func (g *captureGate) startOpening(closing int, settled <-chan struct{}, forLigh
 func (g *captureGate) openAfter(ctx context.Context, closing int, settled <-chan struct{}, forLight bool) {
 	select {
 	case <-settled:
+	case <-g.latestCaptured():
 	case <-ctx.Done():
 		return
 	}
@@ -1380,7 +1447,7 @@ type captureSessions interface {
 	ResumeCapture()
 	ActiveSession() (string, time.Time)
 	AwaitFinalize() <-chan struct{}
-	ForceEndSession(ctx context.Context) error
+	ForceEndSessionOf(ctx context.Context, id string) error
 }
 
 // deepgramFinalizer asks Deepgram for final results on the audio it already has.
@@ -1394,7 +1461,8 @@ type deepgramFinalizer interface{ Finalize() error }
 //     way, Deepgram is asked to finalize, the call and its reply get up to
 //     finalizeWait to reach the session that was recording, and that session
 //     ends (after any other end of it already under way), so its last words
-//     are kept and its recording is closed.
+//     are kept and its recording is closed. The settle ends only that
+//     session: a session the words after a resume opened is not its to end.
 //   - After the next opening drops preroll audio from before the closing,
 //     sessions start again, all before audio flows.
 //   - Every close of the microphone, which turns the light off, drops the
@@ -1408,9 +1476,15 @@ type deepgramFinalizer interface{ Finalize() error }
 // and the preroll drop take the recorder's lock, which a write to the
 // recording file holds. Those waits last as long as the database or the file
 // write does. A session end that fails is retried, first after endRetry, until
-// it succeeds. The gate stays closed through all of it: opening it while the
-// session from before the pause is still current would file speech after the
-// resume into it. A recording that cannot be saved is given up after five
+// it succeeds. The gate stays closed until the paused session is sealed and
+// its recording closed: opening it while that session can still take words
+// would file speech after the resume into it. The session is sealed once its
+// end waits before its clearing write (session.Manager's endSession); the gate
+// can open then, without waiting for that end's wait for the voice's queued
+// record writes (voiceLink.BeforeSessionEnd, up to 5 s), and the words spoken
+// meanwhile wait for the next session, which the end opens. An end that then
+// fails keeps the session sealed until a retry ends it (ResumeCapture). A
+// recording that cannot be saved is given up after five
 // attempts, and the session ends without it (its raw audio stays on disk), but
 // a database that stays stuck or keeps failing, or a write to the recording
 // file that never returns, keeps the microphone off until it recovers or the
@@ -1420,9 +1494,12 @@ type deepgramFinalizer interface{ Finalize() error }
 // gate's opening opens nothing (stopCtx): the mic loops drop every buffer
 // written after shutdown began anyway, and end.
 func newSessionCaptureGate(ctx context.Context, sessions captureSessions, preroll interface{ DiscardPreroll() }, deepgram func() deepgramFinalizer, finalizeWait, endRetry time.Duration, logf func(string, ...any)) *captureGate {
-	g := newCaptureGate(
+	var g *captureGate
+	g = newCaptureGate(
 		sessions.PauseCapture,
-		func() { settleCapturePause(ctx, sessions, deepgram(), finalizeWait, endRetry, logf) },
+		func() {
+			settleCapturePause(ctx, sessions, deepgram(), finalizeWait, endRetry, logf, g.captureStepsDone)
+		},
 		func() {
 			preroll.DiscardPreroll()
 			sessions.ResumeCapture()
@@ -1433,16 +1510,23 @@ func newSessionCaptureGate(ctx context.Context, sessions captureSessions, prerol
 	return g
 }
 
-func settleCapturePause(ctx context.Context, sessions captureSessions, dg deepgramFinalizer, finalizeWait, endRetry time.Duration, logf func(string, ...any)) {
+// settleCapturePause settles a capture pause: it waits out a session start
+// under way, asks Deepgram to finalize, then ends the session current then,
+// and only that one, retrying a failed end. stepsDone, when not nil, runs
+// once capture's own steps are done, just before the end: the gate can open
+// once that end waits before its clearing write (captureGate.endWaiting).
+func settleCapturePause(ctx context.Context, sessions captureSessions, dg deepgramFinalizer, finalizeWait, endRetry time.Duration, logf func(string, ...any), stepsDone func()) {
 	// A session start under way finishes before anything else, so its session
-	// is the one this pause ends. Its database writes are not bounded.
+	// is the one this pause ends. Its database writes are not bounded. No
+	// session starts after it while capture is paused.
 	sessions.WaitForSessionStarts()
+	paused, _ := sessions.ActiveSession()
 
 	if dg != nil {
 		// With no session recording, Deepgram's reply is dropped, but Finalize
 		// still clears the audio it holds so none of it reaches a later session.
 		var finalized <-chan struct{}
-		if id, _ := sessions.ActiveSession(); id != "" {
+		if paused != "" {
 			finalized = sessions.AwaitFinalize()
 		}
 		// The call can block on a half-open socket. Past finalizeWait the pause
@@ -1469,6 +1553,10 @@ func settleCapturePause(ctx context.Context, sessions captureSessions, dg deepgr
 		deadline.Stop()
 	}
 
+	if stepsDone != nil {
+		stepsDone()
+	}
+
 	// Not bounded by a deadline: the end waits for any other end of the session
 	// already under way, then for the recorder's lock, then encodes (bounded by
 	// the recorder's encode time limit) and writes the database, which is not.
@@ -1477,7 +1565,7 @@ func settleCapturePause(ctx context.Context, sessions captureSessions, dg deepgr
 	// session.
 	wait := endRetry
 	for {
-		err := sessions.ForceEndSession(ctx)
+		err := sessions.ForceEndSessionOf(ctx, paused)
 		if err == nil || errors.Is(err, session.ErrNoActiveSession) || ctx.Err() != nil {
 			return
 		}
