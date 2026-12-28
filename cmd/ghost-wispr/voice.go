@@ -568,7 +568,7 @@ type joinedManager interface {
 	SettledSession() string
 	EndingSession() bool
 	EarliestPendingAppend() time.Time
-	SetSessionSealedHook(hook func(sessionID string))
+	SetSessionSealedHook(hook func(sessionID string) error)
 	Go(f func(ctx context.Context))
 }
 
