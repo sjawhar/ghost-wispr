@@ -150,6 +150,10 @@ type SessionInfo struct {
 
 // Lookup reads a session's state, including unresponsive sessions. A session
 // the listener does not know, or knows as gone, is StateGone with no error.
+// The listener answers such a session 404, and LastSeen is the last_seen of
+// that answer's body (listenerwire.NoLiveSessionRefusal): when the session
+// last registered. It is the zero time when the body names no time above 0
+// or is not JSON, as when the listener does not know.
 func (l *Listener) Lookup(ctx context.Context, id string) (SessionInfo, error) {
 	if err := ValidSessionID(id); err != nil {
 		return SessionInfo{}, err
@@ -163,7 +167,14 @@ func (l *Listener) Lookup(ctx context.Context, id string) (SessionInfo, error) {
 	err := l.do(ctx, http.MethodGet, "/v1/registry/"+id, url.Values{"include": {"unresponsive"}}, nil, &answer)
 	var listenerErr *ListenerError
 	if errors.As(err, &listenerErr) && listenerErr.Status == http.StatusNotFound {
-		return SessionInfo{SessionID: id, State: StateGone}, nil
+		gone := SessionInfo{SessionID: id, State: StateGone}
+		var refusal struct {
+			LastSeen int64 `json:"last_seen"`
+		}
+		if json.Unmarshal(listenerErr.Body, &refusal) == nil && refusal.LastSeen > 0 {
+			gone.LastSeen = time.UnixMilli(refusal.LastSeen)
+		}
+		return gone, nil
 	}
 	if err != nil {
 		return SessionInfo{}, err
