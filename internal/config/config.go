@@ -453,7 +453,7 @@ func defaults() Config {
 			BackendModel:          "gpt-6-luna",
 			DGAgent:               DGAgent{Provider: "deepgram"},
 			PausedListenerThreads: 1,
-			JoinPointerInterval:   "60s",
+			JoinPointerInterval:   joinPointerIntervalText(),
 		},
 		// The bridge refuses a first message with no jitter target, and
 		// 80 ms is the target before the link is measured.
@@ -643,17 +643,25 @@ func (c *Config) ParsedSilenceTimeout() time.Duration {
 	return d
 }
 
-// defaultJoinPointerInterval is how often a joined agent may get a pointer,
-// the one place the span is written: the defaults take it, and a value that
-// is no duration falls back to it.
-const defaultJoinPointerInterval = 60 * time.Second
+// DefaultJoinPointerInterval is how often a joined agent may get a pointer
+// when the settings name no other span, and the one place the span is
+// written: the defaults write it as text (joinPointerIntervalText), a value
+// that is no duration falls back to it, and the roster of joined agents
+// takes it for its own fallback (voice.DefaultJoinPointerInterval).
+const DefaultJoinPointerInterval = 60 * time.Second
+
+// joinPointerIntervalText is DefaultJoinPointerInterval as the settings
+// write it, in whole seconds: "60s", not time.Duration's "1m0s".
+func joinPointerIntervalText() string {
+	return strconv.FormatInt(int64(DefaultJoinPointerInterval/time.Second), 10) + "s"
+}
 
 // ParsedJoinPointerInterval is Voice.JoinPointerInterval as a duration, and
 // the default where the value is none.
 func (c *Config) ParsedJoinPointerInterval() time.Duration {
 	d, err := time.ParseDuration(c.Voice.JoinPointerInterval)
 	if err != nil {
-		return defaultJoinPointerInterval
+		return DefaultJoinPointerInterval
 	}
 	return d
 }
@@ -956,7 +964,7 @@ func validate(cfg *Config) []string {
 	}
 
 	if _, err := time.ParseDuration(cfg.Voice.JoinPointerInterval); err != nil {
-		warnings = append(warnings, fmt.Sprintf("Invalid voice.join_pointer_interval %q — using default 60s.", cfg.Voice.JoinPointerInterval))
+		warnings = append(warnings, fmt.Sprintf("Invalid voice.join_pointer_interval %q — using default %s.", cfg.Voice.JoinPointerInterval, joinPointerIntervalText()))
 	}
 
 	if v := cfg.Transcription.Endpointing; v != "" {
