@@ -1393,7 +1393,7 @@ func (s *SQLiteStore) RecordSessionClose(id string, closedAt time.Time) error {
 // saved together, so an event whose send the stop refuses stays queued for
 // the next start's sweep. The same transaction clears the session's held
 // results and queues a notice for each held message an agent sent that the
-// voice never said (queueUnheardNotices).
+// voice never said (clearHeldResults).
 func (s *SQLiteStore) EndSession(id string, endedAt time.Time, audioPath, queueEvent string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -1432,11 +1432,8 @@ func (s *SQLiteStore) EndSession(id string, endedAt time.Time, audioPath, queueE
 		}
 		return sql.ErrNoRows
 	}
-	if err := queueUnheardNotices(tx, id); err != nil {
+	if err := clearHeldResults(tx, id); err != nil {
 		return err
-	}
-	if _, err := tx.Exec(`UPDATE voice_record SET held = 0 WHERE session_id = ? AND held != 0`, id); err != nil {
-		return fmt.Errorf("clear held results while ending session %s: %w", id, err)
 	}
 	if queueEvent != "" {
 		if _, err := tx.Exec(queueLifecycleEvent, queueEvent, id); err != nil {
@@ -2769,7 +2766,7 @@ func (s *SQLiteStore) RecoverStaleSessions(audioDir, queueEvent string) ([]strin
 
 // endStaleSession ends active session id at endedAt with no recording, and
 // queues queueEvent for it, unless "", and the notices of the held messages
-// it clears (queueUnheardNotices), in the same transaction.
+// it clears (clearHeldResults), in the same transaction.
 func (s *SQLiteStore) endStaleSession(id string, endedAt time.Time, queueEvent string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -2786,11 +2783,8 @@ func (s *SQLiteStore) endStaleSession(id string, endedAt time.Time, queueEvent s
 	if ended, err := res.RowsAffected(); err != nil {
 		return fmt.Errorf("end stale session %s: %w", id, err)
 	} else if ended > 0 {
-		if err := queueUnheardNotices(tx, id); err != nil {
+		if err := clearHeldResults(tx, id); err != nil {
 			return err
-		}
-		if _, err := tx.Exec(`UPDATE voice_record SET held = 0 WHERE session_id = ? AND held != 0`, id); err != nil {
-			return fmt.Errorf("clear held results while ending stale session %s: %w", id, err)
 		}
 		if queueEvent != "" {
 			if _, err := tx.Exec(queueLifecycleEvent, queueEvent, id); err != nil {

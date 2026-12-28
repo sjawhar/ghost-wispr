@@ -40,11 +40,24 @@ type UnheardNotice struct {
 	QueuedAt time.Time
 }
 
+// clearHeldResults ends the hold of session sessionID's held results in tx,
+// the end's write (EndSession, endStaleSession), and first queues the
+// notices those rows owe (queueUnheardNotices): the queue and the clear are
+// one write, so an end that does not commit leaves both undone.
+func clearHeldResults(tx *sql.Tx, sessionID string) error {
+	if err := queueUnheardNotices(tx, sessionID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE voice_record SET held = 0 WHERE session_id = ? AND held != 0`, sessionID); err != nil {
+		return fmt.Errorf("clear the held results of ending session %s: %w", sessionID, err)
+	}
+	return nil
+}
+
 // queueUnheardNotices queues a notice for each held message of session
-// sessionID that an agent sent and the voice never said. The caller clears
-// those rows in tx, so the queue and the clear are one write: an end that
-// does not commit leaves both undone. A message the voice said is held no
-// more (ClearHeldResult), so it gets no notice.
+// sessionID that an agent sent and the voice never said, in the end's write
+// (clearHeldResults). A message the voice said is held no more
+// (ClearHeldResult), so it gets no notice.
 //
 // A test recorder session queues none, as it sends no other event
 // (queueLifecycleEvent): nothing of it leaves the unit.
