@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -136,6 +138,24 @@ func TestAgentProbeListenAnswersNoMessage(t *testing.T) {
 	}
 }
 
+// TestAgentProbeListenReportsAnInputItCannotRead fails if a listening probe
+// ends without an error when its input fails: the step that drives it would
+// read the probe's exit as a clean end of its lines. The send of the first
+// line holds the probe until the input has failed, so the probe finds the end
+// of its input only after the failure.
+func TestAgentProbeListenReportsAnInputItCannotRead(t *testing.T) {
+	readFault := errors.New("read fault")
+	input := &failingInput{lines: strings.NewReader("JOIN\n"), err: readFault, failed: make(chan struct{})}
+	s := &holdingSession{release: input.failed}
+	p := &agentProbe{session: s, out: io.Discard, messages: make(chan *envoy.Message), wait: 5 * time.Second}
+	if err := p.listen(context.Background(), "pi", input); !errors.Is(err, readFault) {
+		t.Fatalf("listen returned %v after its input failed with %q, want that failure", err, readFault)
+	}
+	if sent := s.sends(); len(sent) != 1 || sent[0].Message != "JOIN" {
+		t.Fatalf("the probe sent %+v, want the JOIN before the failure", sent)
+	}
+}
+
 // TestAgentProbeListenNeedsTheSessionItSendsTo fails if the usage lets a
 // listening probe start with no target, or with a reply text it never uses.
 func TestAgentProbeListenNeedsTheSessionItSendsTo(t *testing.T) {
@@ -157,4 +177,36 @@ func (b *probeOutput) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
+}
+
+// failingInput reads lines and then fails with err where they end, and closes
+// failed when it does.
+type failingInput struct {
+	lines  io.Reader
+	err    error
+	failed chan struct{}
+	once   sync.Once
+}
+
+func (r *failingInput) Read(b []byte) (int, error) {
+	n, err := r.lines.Read(b)
+	if errors.Is(err, io.EOF) {
+		r.once.Do(func() { close(r.failed) })
+		return n, r.err
+	}
+	return n, err
+}
+
+// holdingSession holds each send until release is closed, and 20 ms past it:
+// what the probe's reader does after the input fails waits on nothing, so it
+// is done before the send returns.
+type holdingSession struct {
+	adapterSession
+	release chan struct{}
+}
+
+func (s *holdingSession) Send(ctx context.Context, r *envoy.SendRequest) (envoy.SendResult, error) {
+	<-s.release
+	time.Sleep(20 * time.Millisecond)
+	return s.adapterSession.Send(ctx, r)
 }
