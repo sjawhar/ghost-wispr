@@ -17,18 +17,19 @@ type NoticeStore interface {
 }
 
 // unheardNoticeKept bounds how long the unit keeps sending a notice its
-// agent does not take: after three days of trying it stops, so the queue
-// holds no row for an agent that never comes back. The span is Envoy's
-// documented retention of a stored message, which README.md states twice
-// ("Envoy keeps messages for 72 hours", and "Envoy keeps every event for 72
-// hours"), and which is as long as a notice placed now would wait to be
-// read. It counts from the unit's first send, not from the queueing, so a
-// notice queued while the voice was off is never retired unsent, and one
-// whose stored time cannot be read is not retired for that. Envoy's "gone"
-// is no bound: it reports a session gone an hour after its last
-// registration, and a session resumed under that id registers again
-// (legion-envoy, the registry's gone horizon), so a notice dropped on a
-// gone answer would be lost to an agent that comes back.
+// agent does not take, so the queue holds no row for an agent that never
+// comes back. Both of its bounds apply after a failed send, so every notice
+// is tried at least once, however long it waited for the voice to come on:
+// a notice is retired once unheardNoticeKept has passed since it was queued,
+// over any number of restarts, and one whose queued time cannot be read is
+// retired once this run has been trying it for unheardNoticeKept. The span
+// is Envoy's documented retention of a stored message, which README.md
+// states twice ("Envoy keeps messages for 72 hours", and "Envoy keeps every
+// event for 72 hours"), and which is as long as a notice placed now would
+// wait to be read. Envoy's "gone" is no bound: it reports a session gone an
+// hour after its last registration, and a session resumed under that id
+// registers again (legion-envoy, the registry's gone horizon), so a notice
+// dropped on a gone answer would be lost to an agent that comes back.
 const unheardNoticeKept = 72 * time.Hour
 
 // unheardNoticeRetry is how long a round that could not place a notice waits
@@ -37,8 +38,8 @@ const unheardNoticeKept = 72 * time.Hour
 const unheardNoticeRetry = 5 * time.Minute
 
 // NewUnheardNotices is the outbox of the notices store owes, sent through
-// send. A notice is kept while its send fails and dropped once Envoy has
-// stored it or the unit has been trying for unheardNoticeKept. A nil clock
+// send. A notice is kept while its send fails, and dropped once Envoy has
+// stored it or a failed send finds it past unheardNoticeKept. A nil clock
 // is the wall clock, which the unit runs on; a test gives its own. goWork
 // runs each retry as a piece of work (OutboxConfig.Go); nil runs it on the
 // timer's goroutine.
@@ -50,10 +51,10 @@ func NewUnheardNotices(store NoticeStore, send MessageSender, clock LoopTime, go
 			if attempt.Err == nil {
 				return false
 			}
-			// The unit counts from its own first send, so a notice queued
-			// while the voice was off spends none of the three days unsent.
-			// A restart starts that count again, so the queued time bounds
-			// it too, and a notice no restart could place is retired.
+			// After a failed send, a notice is retired once three days
+			// have passed since it was queued, over any restart. A queued
+			// time that cannot be read is no bound: the time this run has
+			// been trying the notice retires it instead.
 			if !message.QueuedAt.IsZero() && attempt.At.Sub(message.QueuedAt) > unheardNoticeKept {
 				return false
 			}

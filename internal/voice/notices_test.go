@@ -177,10 +177,11 @@ func TestAFailedSendKeepsItsNoticeUntilItsAgeRetiresIt(t *testing.T) {
 	}
 }
 
-// TestANoticeQueuedWhileTheVoiceWasOffIsNotRetiredUnsent fails if the three
-// days run from the queueing instead of the unit's first send: a notice
-// queued while the voice was off, or one whose stored time cannot be read,
-// would then be dropped before any agent could be told.
+// TestANoticeQueuedWhileTheVoiceWasOffIsNotRetiredUnsent fails if a notice
+// is retired before its first send: one queued more than three days before
+// the voice came on, or one whose stored time cannot be read, would be
+// dropped before any agent could be told. Both bounds apply only after a
+// failed send (unheardNoticeKept).
 func TestANoticeQueuedWhileTheVoiceWasOffIsNotRetiredUnsent(t *testing.T) {
 	runParallel(t)
 	for name, queuedAt := range map[string]string{
