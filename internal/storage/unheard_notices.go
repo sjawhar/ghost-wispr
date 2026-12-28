@@ -128,6 +128,8 @@ func queueUnheardNotices(tx *sql.Tx, sessionID string) error {
 				"session_id", sessionID, "event_id", reply.eventID, "error", reply.atErr)
 			words = said.everyWord()
 		}
+		// Words written but never played count too, so two notices are missed: words the end cut before they played,
+		// and GPT-Live's text of audio held before a wake, still pending under a new speech when the end comes.
 		if HoldsContent(words, ContentWords(reply.text)) {
 			continue
 		}
