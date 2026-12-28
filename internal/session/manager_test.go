@@ -47,6 +47,10 @@ type storeMock struct {
 	errorMessage            map[string]string
 	canonicalizeGeneration  map[string]int
 	summaryWriteGenerations []int
+	// sealWaitLog is, in order, each mark of a refinement waiting for the
+	// sealed hook ("mark <id>"), each end of that wait ("end <id>") and each
+	// refinement claim ("claim <id>").
+	sealWaitLog []string
 
 	endSessionErr         error
 	endSessionCalls       int
@@ -297,12 +301,36 @@ func (s *storeMock) PublishRefinementAtGeneration(sessionID, transcript, model s
 func (s *storeMock) ClaimRefinement(sessionID, audioPath string) (int, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.sealWaitLog = append(s.sealWaitLog, "claim "+sessionID)
 	if audioPath == "" || s.audio[sessionID] != audioPath || s.test[sessionID] {
 		return 0, false, nil
 	}
 	s.refinementStatus[sessionID] = "running"
 	delete(s.refinedTranscript, sessionID)
 	return s.canonicalizeGeneration[sessionID], true, nil
+}
+
+// MarkRefinementSealWait records the mark; the mock keeps no retry state.
+func (s *storeMock) MarkRefinementSealWait(sessionID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sealWaitLog = append(s.sealWaitLog, "mark "+sessionID)
+	return nil
+}
+
+// EndRefinementSealWait records the end of the wait.
+func (s *storeMock) EndRefinementSealWait(sessionID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sealWaitLog = append(s.sealWaitLog, "end "+sessionID)
+	return nil
+}
+
+// sealWaits returns the log of marks, their ends and the claims.
+func (s *storeMock) sealWaits() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.sealWaitLog)
 }
 
 func (s *storeMock) GetRefinement(sessionID string) (string, string, error) {
