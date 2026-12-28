@@ -276,14 +276,15 @@ func (l waitingLED) Off() { l.hardware.showWaiting(false) }
 // Envoy session under the queue's own key. It sends what is queued each time
 // that session opens, as work the stop waits for (work.Go), and holds the
 // notices while the session is closed; those a start's recovery queued wait
-// for the first open. It registers its hooks beside any other user's, and
-// each hook carries the run's generation, so a close that arrives after the
-// next run opened changes nothing (internal/voice, Outbox). Its retries run
-// as work too: the unit's work is the session manager's, so the stop waits
-// for a retry in flight and starts none once it has stopped that work
-// (backgroundWork). The exchange loop gets the same outbox, so a meeting's
-// end sends what its write queued (startVoice, LoopConfig.Unheard). A nil
-// clock is the wall clock, which the unit runs on; a test gives its own.
+// for the first open. Its hooks carry the run's generation, so a close that
+// arrives after the next run opened changes nothing (internal/voice,
+// Outbox); main calls it before the lifetime first follows voice.enabled,
+// as envoyLifetime's hooks require. Its retries run as work too: the unit's
+// work is the session manager's, so the stop waits for a retry in flight and
+// starts none once it has stopped that work (backgroundWork). The exchange
+// loop gets the same outbox, so a meeting's end sends what its write queued
+// (startVoice, LoopConfig.Unheard). A nil clock is the wall clock, which the
+// unit runs on; a test gives its own.
 func startUnheardNotices(store voice.NoticeStore, agents *unitAgents, envoySession *envoyLifetime, work interface {
 	Go(func(context.Context))
 }, clock voice.LoopTime) *voice.Outbox {

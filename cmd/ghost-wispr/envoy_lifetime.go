@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"log/slog"
-	"slices"
 	"sync"
 	"time"
 
@@ -25,8 +24,9 @@ type envoyLifetime struct {
 	// stops. Each hook is told the run's generation, so a user of several
 	// of them tells an open or a close of a run it has left behind from one
 	// of the run it is in (internal/voice, Outbox). No hook may block: a
-	// close runs inside the stop's deadline.
-	hooksMu     sync.Mutex
+	// close runs inside the stop's deadline. Every hook is added before the
+	// lifetime first follows voice.enabled (startUnheardNotices, then
+	// followVoiceEnabled in main), so the runs only read the lists.
 	openedHooks []func(generation uint64)
 	closedHooks []func(generation uint64)
 
@@ -51,30 +51,25 @@ type envoyRun struct {
 	session    envoySession // guarded by envoyLifetime.mu
 }
 
-// whenOpened adds a hook that the open of each later run runs.
+// whenOpened adds a hook that the open of each later run runs. It is called
+// before the lifetime first follows voice.enabled.
 func (l *envoyLifetime) whenOpened(hook func(generation uint64)) {
-	l.hooksMu.Lock()
-	defer l.hooksMu.Unlock()
 	l.openedHooks = append(l.openedHooks, hook)
 }
 
-// whenClosed adds a hook that the stop of each later run runs.
+// whenClosed adds a hook that the stop of each later run runs. It is called
+// before the lifetime first follows voice.enabled.
 func (l *envoyLifetime) whenClosed(hook func(generation uint64)) {
-	l.hooksMu.Lock()
-	defer l.hooksMu.Unlock()
 	l.closedHooks = append(l.closedHooks, hook)
 }
 
 // runHooks runs the open hooks, or the close hooks when opened is false,
 // for run generation.
 func (l *envoyLifetime) runHooks(opened bool, generation uint64) {
-	l.hooksMu.Lock()
 	hooks := l.closedHooks
 	if opened {
 		hooks = l.openedHooks
 	}
-	hooks = slices.Clone(hooks)
-	l.hooksMu.Unlock()
 	for _, hook := range hooks {
 		hook(generation)
 	}
