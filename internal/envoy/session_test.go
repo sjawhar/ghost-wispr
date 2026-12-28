@@ -301,6 +301,39 @@ func TestLookupReadsTheRegistry(t *testing.T) {
 	}
 }
 
+// TestLookupOfAGoneSessionSaysWhenItLastRegistered fails if Lookup drops the
+// last_seen of the listener's 404 for a session it has no live entry for
+// (listenerwire.NoLiveSessionRefusal): the roster dates a gone agent's leave
+// from it. Every such 404 is StateGone with no error, and one that names no
+// time, names 0, or carries no JSON gives the zero time.
+func TestLookupOfAGoneSessionSaysWhenItLastRegistered(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want time.Time
+	}{
+		{"last_seen", `{"error":"no live session agent-9","state":"gone","last_seen":1795066288022}`, time.UnixMilli(1795066288022)},
+		{"no last_seen", `{"error":"no live session agent-9; this listener does not know when it last registered","state":"gone"}`, time.Time{}},
+		{"last_seen 0", `{"error":"no live session agent-9","state":"gone","last_seen":0}`, time.Time{}},
+		{"no body", ``, time.Time{}},
+		{"no JSON", `404 page not found`, time.Time{}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fake, server := newFakeListener(t)
+			fake.answer("/v1/registry/agent-9", http.StatusNotFound, c.body)
+			listener, err := NewListener(server.URL, server.Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+			info, err := listener.Lookup(context.Background(), "agent-9")
+			if err != nil || info.SessionID != "agent-9" || info.State != StateGone || !info.LastSeen.Equal(c.want) {
+				t.Fatalf("Lookup of a session answered 404 %q = %+v, %v; want it gone, last seen %v", c.body, info, err, c.want)
+			}
+		})
+	}
+}
+
 // frame builds a relay frame's headers.
 func frame(seq, streamID string) nats.Header {
 	header := nats.Header{}
