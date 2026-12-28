@@ -133,9 +133,9 @@ fi
 readonly original_env=$'# Ghost Wispr settings\nGHOST_WISPR_DEEPGRAM_API_KEY=example-not-a-key\nGHOST_WISPR_DISPATCH_TOKEN="good-token"\nGHOST_WISPR_ADDR=127.0.0.1:8080\nGHOST_WISPR_VOICE_ENABLED=false\nGHOST_WISPR_NOTE="two  spaces\tand a tab"\nLAST_LINE=no-newline'
 # The config each case starts with, as the Pi's ghost-wispr.yaml holds it: its providers written as
 # yaml.v3 writes them and as a person may (an api after a nested auth, an auth in flow style), its
-# tts and voice sections, and the devices and the voice's Dispatch and Envoy URLs the steps read
-# (setting).
-readonly config_yaml=$'db_path: data/ghost-wispr.db\nspeaker_device: J75\nmic_device: J75\nproviders:\n  vertex:\n    api: vertex\n    project: example-project\n    auth:\n      kind: google\n  vertex-us:\n    api: vertex\n    project: example-project\n    location: us\n    auth: {kind: google}\n  deepgram:\n    auth:\n      kind: api_key\n      env: GHOST_WISPR_DEEPGRAM_API_KEY\n    api: deepgram\ntts:\n  model: vertex-us/gemini-3.8-flash-tts\n  voice: Kore\nvoice:\n  enabled: false\n  dispatch_url: https://dispatch.example\n  envoy_url: http://envoy.example:9020\n'
+# tts and voice sections, and the devices, the voice's Dispatch and Envoy URLs and the pointer
+# interval (set as files/ghost-wispr.yaml ships it) that the steps read (setting).
+readonly config_yaml=$'db_path: data/ghost-wispr.db\nspeaker_device: J75\nmic_device: J75\nproviders:\n  vertex:\n    api: vertex\n    project: example-project\n    auth:\n      kind: google\n  vertex-us:\n    api: vertex\n    project: example-project\n    location: us\n    auth: {kind: google}\n  deepgram:\n    auth:\n      kind: api_key\n      env: GHOST_WISPR_DEEPGRAM_API_KEY\n    api: deepgram\ntts:\n  model: vertex-us/gemini-3.8-flash-tts\n  voice: Kore\nvoice:\n  enabled: false\n  dispatch_url: https://dispatch.example\n  envoy_url: http://envoy.example:9020\n  join_pointer_interval: 60s\n'
 
 cat >"$fakepi_lib" <<'EOF'
 """The fake Pi of accept_voice_test.sh: every fake command, chosen by its first argument (main).
@@ -8095,6 +8095,11 @@ run_agent_join_cases() {
   # the shipped 60 s, so it judges nothing, before it asks the person for anything.
   # shellcheck disable=SC2086
   launch_person join-other-interval agent-join "$original_env"$'\nGHOST_WISPR_VOICE_JOIN_POINTER_INTERVAL=20s' -- $join_args
+  # A unit whose config the step reads sets no pointer interval: the shipped config sets 60s, so the
+  # step cannot say which interval the unit runs, and judges nothing, before it asks the person.
+  alt_config[join-no-interval]=${config_yaml/$'  join_pointer_interval: 60s\n'/}
+  # shellcheck disable=SC2086
+  launch_person join-no-interval agent-join "$original_env"$'\nGHOST_WISPR_CONFIG=alt.yaml' -- $join_args
 }
 
 # expect_no_words NAME: the step printed no word of the meeting. Every line the fake transcript
@@ -8287,6 +8292,10 @@ check_agent_join_cases() {
   expect_rc join-other-interval 2
   expect_line join-other-interval "UNKNOWN: agent-join: the unit's pointer interval (voice.join_pointer_interval) is 20s"
   expect_no_line join-other-interval 'PERSON: This step records the room'
+  # A unit whose config sets no pointer interval: UNKNOWN, naming the setting, before the person.
+  expect_rc join-no-interval 2
+  expect_line join-no-interval "UNKNOWN: agent-join: the step cannot read the unit's pointer interval (voice.join_pointer_interval)"
+  expect_no_line join-no-interval 'PERSON: This step records the room'
   # A correct unit whose LEAVE lands straight after A's pointer: the step measured the gap and it
   # was within the bound, so the window it judged is one in which no round had planned A.
   expect_line join "NOTE: agent-join: the page showed A's leave "

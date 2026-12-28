@@ -92,7 +92,7 @@ func TestALineStampedBeforeAPointerAndStoredAfterItIsStillNamed(t *testing.T) {
 		PublicURL: "https://unit.example",
 		Logf:      log.Printf,
 	})
-	if err := roster.Join(context.Background(), "agent-one"); err != nil {
+	if err := roster.Join(context.Background(), "agent-one", storage.MessageOrder{}); err != nil {
 		t.Fatalf("join the meeting: %v", err)
 	}
 

@@ -2,7 +2,9 @@ package storage
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"time"
 
@@ -44,23 +46,80 @@ var leaveReasons = []string{LeaveMessage, LeaveMeetingEnded, LeaveSessionGone}
 
 const joinedAgentColumns = `id, agent, title, session_id, joined_at, left_at, leave_reason, since_ms, owed, owed_since_ms, owed_to_ms, owed_lines`
 
+// MessageOrder is where a JOIN or LEAVE stands in the Envoy listener's
+// stream: on one StreamID a higher Seq was sent later. The zero value is a
+// message with no place, which is neither read against nor written.
+type MessageOrder struct {
+	StreamID string
+	Seq      uint64
+}
+
 // AddJoinedAgent adds a join unless the agent already has an open one, and
-// reports whether it added a row.
-func (s *SQLiteStore) AddJoinedAgent(agent, title, sessionID string, at time.Time) (bool, error) {
-	// One statement, not a read and then a write: two JOIN messages from one
-	// agent can arrive together, and only the first may add a row.
-	result, err := s.db.Exec(`INSERT INTO joined_agents(agent, title, session_id, joined_at)
-		SELECT ?, ?, ?, ?
-		WHERE NOT EXISTS (SELECT 1 FROM joined_agents WHERE agent = ? AND left_at IS NULL)`,
-		agent, title, sessionID, at.UTC().Format(time.RFC3339Nano), agent)
-	if err != nil {
-		return false, fmt.Errorf("add the join of agent %s: %w", agent, err)
-	}
-	added, err := result.RowsAffected()
+// reports whether it added a row. A JOIN that adds no row is applied all the
+// same, so its order is written either way, in the same transaction.
+func (s *SQLiteStore) AddJoinedAgent(agent, title, sessionID string, at time.Time, order MessageOrder) (bool, error) {
+	var added int64
+	err := s.withJoinOrder(agent, order, func(tx *sql.Tx) error {
+		// One statement, not a read and then a write: two JOIN messages from
+		// one agent can arrive together, and only the first may add a row.
+		result, err := tx.Exec(`INSERT INTO joined_agents(agent, title, session_id, joined_at)
+			SELECT ?, ?, ?, ?
+			WHERE NOT EXISTS (SELECT 1 FROM joined_agents WHERE agent = ? AND left_at IS NULL)`,
+			agent, title, sessionID, at.UTC().Format(time.RFC3339Nano), agent)
+		if err != nil {
+			return err
+		}
+		added, err = result.RowsAffected()
+		return err
+	})
 	if err != nil {
 		return false, fmt.Errorf("add the join of agent %s: %w", agent, err)
 	}
 	return added > 0, nil
+}
+
+// JoinOrderOf is the order of the newest JOIN or LEAVE applied for agent; the
+// zero MessageOrder when none with a place was.
+func (s *SQLiteStore) JoinOrderOf(agent string) (MessageOrder, error) {
+	var order MessageOrder
+	var seq int64
+	err := s.db.QueryRow(`SELECT stream_id, seq FROM joined_agent_order WHERE agent = ?`, agent).Scan(&order.StreamID, &seq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return MessageOrder{}, nil
+	}
+	if err != nil {
+		return MessageOrder{}, fmt.Errorf("read the order of agent %s's joins: %w", agent, err)
+	}
+	if seq < 0 {
+		return MessageOrder{}, fmt.Errorf("read the order of agent %s's joins: sequence %d is negative", agent, seq)
+	}
+	order.Seq = uint64(seq)
+	return order, nil
+}
+
+// withJoinOrder runs change and writes order as agent's newest in one
+// transaction, so a JOIN or LEAVE and its place are kept together or not at
+// all. A zero order writes none.
+func (s *SQLiteStore) withJoinOrder(agent string, order MessageOrder, change func(*sql.Tx) error) error {
+	if order.Seq > math.MaxInt64 {
+		return fmt.Errorf("sequence %d does not fit the table", order.Seq)
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := change(tx); err != nil {
+		return err
+	}
+	if order.StreamID != "" {
+		if _, err := tx.Exec(`INSERT INTO joined_agent_order(agent, stream_id, seq) VALUES (?, ?, ?)
+			ON CONFLICT(agent) DO UPDATE SET stream_id = excluded.stream_id, seq = excluded.seq`,
+			agent, order.StreamID, int64(order.Seq)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // OpenJoinedAgents are the joins that have not ended, oldest first.
@@ -165,16 +224,21 @@ func (s *SQLiteStore) EndJoinedAgent(id int64, at time.Time, reason string, owed
 	return nil
 }
 
-// LeaveJoinedAgent ends agent's open join at at with LeaveMessage, and
-// reports whether it ended one. It owes no last pointer: the agent asked to
-// leave, so it needs no word of the lines it did not wait for.
-func (s *SQLiteStore) LeaveJoinedAgent(agent string, at time.Time) (bool, error) {
-	result, err := s.db.Exec(`UPDATE joined_agents SET left_at = ?, leave_reason = ? WHERE agent = ? AND left_at IS NULL`,
-		at.UTC().Format(time.RFC3339Nano), LeaveMessage, agent)
-	if err != nil {
-		return false, fmt.Errorf("end the join of agent %s: %w", agent, err)
-	}
-	ended, err := result.RowsAffected()
+// LeaveJoinedAgent ends agent's open join at at with LeaveMessage, writes
+// order as its newest in the same transaction, and reports whether it ended
+// one. It owes no last pointer: the agent asked to leave, so it needs no word
+// of the lines it did not wait for.
+func (s *SQLiteStore) LeaveJoinedAgent(agent string, at time.Time, order MessageOrder) (bool, error) {
+	var ended int64
+	err := s.withJoinOrder(agent, order, func(tx *sql.Tx) error {
+		result, err := tx.Exec(`UPDATE joined_agents SET left_at = ?, leave_reason = ? WHERE agent = ? AND left_at IS NULL`,
+			at.UTC().Format(time.RFC3339Nano), LeaveMessage, agent)
+		if err != nil {
+			return err
+		}
+		ended, err = result.RowsAffected()
+		return err
+	})
 	if err != nil {
 		return false, fmt.Errorf("end the join of agent %s: %w", agent, err)
 	}
