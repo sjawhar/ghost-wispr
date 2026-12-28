@@ -1151,7 +1151,8 @@ func main() {
 	// each ends when its raw recording was last written, with its
 	// session_ended event queued in the same write.
 	recoveredIDs := recoverStaleSessions(store, &cfg)
-	// A refinement left running by the previous run stopped with it. The store
+	// A refinement left running by the previous run stopped with it, as did
+	// one waiting to start for its lines to be sealed. The store
 	// owes each one automatic retry, which runs below, once the recording
 	// directories are cleaned up; the stop ends with it (stopRecovery).
 	recovery := recoverAtStart(store)
