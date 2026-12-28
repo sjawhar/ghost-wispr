@@ -1007,36 +1007,48 @@ func TestSessionDeleteErasesWriteArgumentsFromOlderBackup(t *testing.T) {
 
 // TestHeldResultsKeepEachAnswerApart fails if two late answers of one
 // exchange, told apart by their speech, are one held result, if one answer's
-// pieces are not one result joined as the voice sent them, or if a reply, a
-// row of unknown delivery or a row no longer held is part of one.
+// pieces are not one result joined as the voice sent them, a held piece of
+// unknown or pending delivery included, if a pending one alone makes it
+// decided, or if a reply, a row the room heard or a row not held is part of one.
 func TestHeldResultsKeepEachAnswerApart(t *testing.T) {
 	runParallel(t)
 	piece := func(id int64, exchange int, speech uint64, text string) VoiceItem {
 		return VoiceItem{ID: id, Exchange: exchange, Speech: speech, At: recordStarted.Add(time.Duration(id) * time.Second), Kind: "said", Text: text, Held: true, Status: VoiceDeliveryHeld}
 	}
-	unknown := piece(4, 1, 5, " unsure")
+	unknown := piece(4, 1, 5, " It holds.")
 	unknown.Status = VoiceDeliveryUnknown
-	heard := piece(6, 1, 6, " heard")
-	heard.Held = false
+	pending := piece(9, 2, 5, " On Friday.")
+	pending.Status = VoiceDeliveryPending
+	alone := piece(12, 2, 6, "Maybe.")
+	alone.Status = VoiceDeliveryPending
+	ended := piece(6, 1, 6, " ended")
+	ended.Held = false
+	unheld := piece(10, 1, 5, " unsure")
+	unheld.Status, unheld.Held = VoiceDeliveryUnknown, false
+	heard := piece(11, 1, 6, " heard")
+	heard.Status = ""
 	items := []VoiceItem{
 		piece(1, 1, 5, "The brid"), piece(2, 1, 6, "Zed"), piece(3, 1, 5, "ge is ready."), unknown,
 		{ID: 5, Exchange: 1, At: recordStarted.Add(5 * time.Second), Kind: "reply", Text: " The build is green. ", Held: true},
-		heard, piece(7, 1, 6, " closed."), piece(8, 2, 5, "It ships."),
+		ended, piece(7, 1, 6, " closed."), unheld, heard, piece(8, 2, 5, "It ships."), pending,
+		alone,
 	}
 	type result struct {
-		Text string
-		IDs  []int64
-		At   time.Time
+		Text    string
+		IDs     []int64
+		At      time.Time
+		Decided bool
 	}
 	var got []result
 	for _, r := range HeldResults(items) {
-		got = append(got, result{r.Text, r.IDs, r.At})
+		got = append(got, result{r.Text, r.IDs, r.At, r.Decided})
 	}
 	want := []result{
-		{"The bridge is ready.", []int64{1, 3}, recordStarted.Add(time.Second)},
-		{"Zed closed.", []int64{2, 7}, recordStarted.Add(2 * time.Second)},
-		{"The build is green.", []int64{5}, recordStarted.Add(5 * time.Second)},
-		{"It ships.", []int64{8}, recordStarted.Add(8 * time.Second)},
+		{"The bridge is ready. It holds.", []int64{1, 3, 4}, recordStarted.Add(time.Second), true},
+		{"Zed closed.", []int64{2, 7}, recordStarted.Add(2 * time.Second), true},
+		{"The build is green.", []int64{5}, recordStarted.Add(5 * time.Second), true},
+		{"It ships. On Friday.", []int64{8, 9}, recordStarted.Add(8 * time.Second), true},
+		{"Maybe.", []int64{12}, recordStarted.Add(12 * time.Second), false},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("held results =\n%+v\nwant\n%+v", got, want)

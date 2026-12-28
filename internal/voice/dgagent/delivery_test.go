@@ -12,7 +12,8 @@ import (
 // talkLog reads a conversation's events and keeps what the delivery
 // contract (K1) is about: each Said fragment, and the one Delivered that
 // decides it. It fails the test on a fragment decided twice, a Delivered for
-// a fragment no Said reported, or a Said with no key.
+// a fragment no Said reported, one that names the session's close (AtClose) in
+// a session that goes on, or a Said with no key.
 type talkLog struct {
 	t       *testing.T
 	o       *opened
@@ -47,6 +48,13 @@ func (l *talkLog) take(e *voice.TalkEvent) {
 	case voice.Delivered:
 		if e.Outcome < voice.OutcomeConfirmed || e.Outcome > voice.OutcomeUnknown {
 			l.t.Errorf("Delivered %+v has no valid outcome", e)
+		}
+		s := l.o.conv.(*session)
+		s.mu.Lock()
+		ended := s.ended
+		s.mu.Unlock()
+		if e.AtClose && (!ended || e.Outcome != voice.OutcomeUnknown) {
+			l.t.Errorf("Delivered %+v names the session's close, want it unknown at the close alone (ended: %v)", e, ended)
 		}
 		for _, key := range e.Fragments {
 			if _, ok := l.byKey[key]; !ok {
