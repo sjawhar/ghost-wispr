@@ -382,6 +382,48 @@ func TestANoticeTheStoreCouldNotForgetIsForgottenOnATimer(t *testing.T) {
 	}
 }
 
+// TestARetiredNoticeTheStoreCouldNotForgetIsNotTriedAfresh fails if a round
+// whose delete of a retired notice fails also forgets how long the unit has
+// been trying it: the retry would find the notice new and send it for three
+// more days. The queued time of this one cannot be read, so the trying time
+// is its only bound. The retry's attempt finds it still retired and deletes
+// it, and no send follows.
+func TestARetiredNoticeTheStoreCouldNotForgetIsNotTriedAfresh(t *testing.T) {
+	runParallel(t)
+	store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
+	recordMeeting(t, store, "sess-1")
+	holdAgentMessage(t, store, "sess-1", "agent-1", "evt-1")
+	endMeeting(t, store, "sess-1")
+	if _, err := store.DB().Exec(`UPDATE unheard_notices SET queued_at = 'not a time'`); err != nil {
+		t.Fatal(err)
+	}
+	envoyFake := &noticeEnvoy{fail: errors.New("the listener did not answer")}
+	clock := fakeclock.New(t, loopBase)
+	openNoticesOn(t, store, envoyFake, clock)
+	// At three days of trying the rule still keeps it; the next round
+	// retires it, and the store refuses that round's delete.
+	clock.Advance(unheardNoticeKept)
+	if _, err := store.DB().Exec(`CREATE TRIGGER refuse_forget BEFORE DELETE ON unheard_notices BEGIN SELECT RAISE(FAIL, 'forget refused'); END`); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(unheardNoticeRetry)
+	if owed := owedNotices(t, store); len(owed) != 1 {
+		t.Fatalf("control: after the retiring round's refused delete the store owes %v, want the notice kept", owed)
+	}
+	if _, err := store.DB().Exec(`DROP TRIGGER refuse_forget`); err != nil {
+		t.Fatal(err)
+	}
+	retired := len(envoyFake.sends)
+	clock.Advance(unheardNoticeRetry)
+	if owed := owedNotices(t, store); len(owed) != 0 {
+		t.Fatalf("after the store recovered and one retry interval the store still owes %v, want the retired notice deleted", owed)
+	}
+	clock.Advance(10 * unheardNoticeRetry)
+	if sent := len(envoyFake.sends) - retired; sent != 1 {
+		t.Errorf("after the refused delete the unit sent %d more, want the retry's one attempt, which retires it again", sent)
+	}
+}
+
 // TestTheShutdownsEndStillSendsItsNotices fails if the notice of the meeting
 // the shutdown ends waits for the next start: the shutdown closes the voice
 // before it forces the recorder session to end, while the unit's Envoy

@@ -364,15 +364,19 @@ func (o *Outbox) keepOnly(messages []QueuedMessage) {
 }
 
 // forget deletes the message from the queue, and reports whether the queue
-// deleted it: a message it could not delete is still owed (round).
+// deleted it: a message it could not delete is still owed (round). The
+// outbox forgets when it first sent the message only once the queue has
+// deleted it, so a message it could not delete keeps its trying time: one
+// the rule retired is retired again by the next round's attempt, and is not
+// tried afresh.
 func (o *Outbox) forget(message *QueuedMessage) bool {
-	o.mu.Lock()
-	delete(o.firstTry, message.Key)
-	o.mu.Unlock()
 	if err := o.queue.ForgetMessage(message.Key); err != nil {
 		o.logf("voice: forget the message %q to %q: %v", message.Key, message.Target, err)
 		return false
 	}
+	o.mu.Lock()
+	delete(o.firstTry, message.Key)
+	o.mu.Unlock()
 	return true
 }
 
