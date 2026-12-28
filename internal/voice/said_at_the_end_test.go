@@ -1,0 +1,273 @@
+package voice_test
+
+import (
+	"context"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/envoy"
+	"github.com/sjawhar/ghost-wispr/internal/session"
+	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/voice"
+)
+
+// loudDevice is the paced speaker, noting when it took its last loud frame
+// and how many samples of loud frames it took.
+type loudDevice struct {
+	voice.PacedDevice
+	mu   sync.Mutex
+	last time.Time
+	loud int
+}
+
+func (d *loudDevice) Write(frame []int16) error {
+	err := d.PacedDevice.Write(frame)
+	for _, s := range frame {
+		if s > 500 || s < -500 {
+			d.mu.Lock()
+			d.last = time.Now()
+			d.loud += len(frame)
+			d.mu.Unlock()
+			break
+		}
+	}
+	return err
+}
+
+// heard is when the speaker took its last loud frame, and how many samples
+// of loud frames it took.
+func (d *loudDevice) heard() (time.Time, int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.last, d.loud
+}
+
+// meetingEnd is a way a meeting ends: close is what the unit does to the
+// voice before the session manager ends the meeting.
+type meetingEnd struct {
+	name  string
+	close func(r *liveRig)
+}
+
+// meetingEnds are the three ways a meeting ends with a voice in it: a pause
+// closes the capture gate first, a stop closes the loop first, and an end
+// with the gate open (a new meeting, or the end of a quiet one) closes
+// nothing first.
+var meetingEnds = []meetingEnd{
+	{"pause", func(r *liveRig) { r.closeGate() }},
+	{"stop", func(r *liveRig) { r.l.Close() }},
+	{"end with the gate open", func(*liveRig) {}},
+}
+
+// saidAtTheEnd is one meeting that ends after an agent's message reached the
+// voice: the message's row in the store, the speaker, and the voice's
+// session.
+type saidAtTheEnd struct {
+	t       *testing.T
+	store   *storage.SQLiteStore
+	manager *session.Manager
+	id      string
+	device  *loudDevice
+	r       *liveRig
+	c       *liveConn
+}
+
+// newSaidAtTheEnd starts a meeting with a real session.Manager on a real
+// store, the loop's BeforeSessionEnd as its hook, wakes GPT-Live's real
+// session over the fake Live server, delivers agent-1's message "The bridge
+// is ready." (held, as the room has not asked for it), and waits until the
+// voice has it and 600 ms of its stream have gone.
+func newSaidAtTheEnd(t *testing.T) *saidAtTheEnd {
+	t.Helper()
+	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "voice.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	manager := session.NewManager(store, nil, nil, nil, session.NewDetector(time.Hour), 0)
+	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
+	id, err := manager.ManualStartSession(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	device := &loudDevice{}
+	r := newLiveRig(t, func(r *liveRig) {
+		r.rec, r.device = store, device
+		r.session, r.starts = id, map[uint64]string{1: id}
+	})
+	manager.SetBeforeSessionEndHook(r.l.BeforeSessionEnd)
+	s := &saidAtTheEnd{t: t, store: store, manager: manager, id: id, device: device, r: r}
+	s.c = r.wake("check the bridge")
+	if err := r.l.Deliver(context.Background(), &envoy.Message{
+		EventID: "evt-1", SourceSession: "agent-1", Text: "The bridge is ready.", IssuedAt: r.clock.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !s.held() {
+		t.Fatal("control: the delivered message is not held")
+	}
+	waitUntil(t, "the voice to get the message", func() bool {
+		for _, text := range s.c.contexts() {
+			if strings.Contains(text, "The bridge is ready.") {
+				return true
+			}
+		}
+		return false
+	})
+	r.clock.Advance(time.Second)
+	waitUntil(t, "the primary clock to reach 600 ms", func() bool { return s.c.PrimarySamples() >= 600*24 })
+	return s
+}
+
+// held reports whether the message's row is still held.
+func (s *saidAtTheEnd) held() bool {
+	s.t.Helper()
+	items, err := s.store.VoiceItems(s.id)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	for i := range items {
+		if items[i].Kind == "reply" {
+			return items[i].Held
+		}
+	}
+	s.t.Fatal("the delivered message has no row")
+	return false
+}
+
+// end ends the meeting the way end does, and returns the notices the store
+// owes after it and the rows of the voice's record, as kind:text/status.
+func (s *saidAtTheEnd) end(end meetingEnd) (owed []storage.UnheardNotice, record []string) {
+	s.t.Helper()
+	end.close(s.r)
+	if err := s.manager.ForceEndSession(context.Background()); err != nil {
+		s.t.Fatal(err)
+	}
+	owed, err := s.store.PendingUnheardNotices()
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	items, err := s.store.VoiceItems(s.id)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	for i := range items {
+		if items[i].Kind != "reply" {
+			record = append(record, items[i].Kind+":"+items[i].Text+"/"+items[i].Status)
+		}
+	}
+	return owed, record
+}
+
+// TestAMessageTheVoiceSaidJustBeforeTheMeetingEndedGetsNoNotice fails if an
+// agent whose held message the voice said, to its last sound on the speaker,
+// is told that nobody heard it because the meeting ended before GPT-Live
+// confirmed the words (2 s with no sound and no text), or while the voice
+// still talked. The end's write counts the message said when the said words
+// of the voice's record hold its content, confirmed or not (heard, pending
+// or unknown). Each way to end runs with two controls: the message never
+// said, which owes one notice, and the message whose row the confirmed words
+// had already cleared, which owes none.
+func TestAMessageTheVoiceSaidJustBeforeTheMeetingEndedGetsNoNotice(t *testing.T) {
+	const (
+		never   = time.Duration(-1)
+		cleared = time.Duration(-2)
+		talksOn = time.Duration(-3)
+	)
+	for _, end := range meetingEnds {
+		for _, after := range []time.Duration{never, cleared, talksOn, 100 * time.Millisecond, time.Second, 1800 * time.Millisecond} {
+			name := end.name + "/" + after.String() + " after the last sound"
+			switch after {
+			case never:
+				name = end.name + "/control: the voice never said it"
+			case cleared:
+				name = end.name + "/control: the confirmed words cleared it first"
+			case talksOn:
+				name = end.name + "/the voice said it and still talks"
+			}
+			t.Run(name, func(t *testing.T) {
+				voice.RunParallel(t)
+				s := newSaidAtTheEnd(t)
+				if after != never {
+					_, before := s.device.heard()
+					s.c.timedText(" The bridge is ready.", 600)
+					s.c.QueueAudio(tone(600 * time.Millisecond))
+					if after == talksOn {
+						waitUntil(t, "the speaker to play the message", func() bool { _, n := s.device.heard(); return n-before >= 48000/2 })
+						s.c.timedText(" The team also moved the review to Friday.", 0)
+						s.c.QueueAudio(tone(6 * time.Second))
+						waitUntil(t, "3.5 s of talk after the message began", func() bool { _, n := s.device.heard(); return n-before >= 48000*41/10 })
+					} else {
+						s.c.WaitSent(t)
+						// The last loud frame is the last sound once none came for 100 ms.
+						waitUntil(t, "the speaker to play the message to its last sound", func() bool {
+							last, n := s.device.heard()
+							return n > before && time.Since(last) > 100*time.Millisecond
+						})
+						if after == cleared {
+							waitUntil(t, "the confirmed words to clear the message", func() bool { return !s.held() })
+						} else {
+							last, _ := s.device.heard()
+							time.Sleep(time.Until(last.Add(after)))
+						}
+					}
+				}
+				last, loud := s.device.heard()
+				since, heldAtEnd := time.Since(last), s.held()
+				owed, record := s.end(end)
+				t.Logf("the end came %v after the last sound (%d loud samples), the message held %v; the store owes %+v; the record holds %q",
+					since.Round(time.Millisecond), loud, heldAtEnd, owed, record)
+				want := 0
+				if after == never {
+					want = 1
+				}
+				if len(owed) != want {
+					t.Errorf("the store owes %d notices %+v, want %d", len(owed), owed, want)
+				}
+			})
+		}
+	}
+}
+
+// TestAMessageWhoseSoundTheEndCutBeforeAnyPlayedGetsNoNotice pins a known
+// limit of the end's rule: GPT-Live wrote the message's words, but the
+// meeting ended before any of their sound reached the speaker, and the agent
+// gets no notice, though nobody heard the message. The record holds the
+// words (said, not confirmed), which is all the end's write reads.
+func TestAMessageWhoseSoundTheEndCutBeforeAnyPlayedGetsNoNotice(t *testing.T) {
+	for _, end := range meetingEnds {
+		t.Run(end.name, func(t *testing.T) {
+			voice.RunParallel(t)
+			s := newSaidAtTheEnd(t)
+			// The wake's start sound ends before the words come, so any loud
+			// frame after them would be theirs.
+			waitUntil(t, "the speaker to end the start sound", func() bool {
+				last, n := s.device.heard()
+				return n > 0 && time.Since(last) > 100*time.Millisecond
+			})
+			_, before := s.device.heard()
+			saids := s.c.obs.count(voice.Said)
+			s.c.timedText(" The bridge is ready.", 600)
+			waitUntil(t, "the loop to take the message's words", func() bool { return s.c.obs.count(voice.Said) > saids })
+			owed, record := s.end(end)
+			_, loud := s.device.heard()
+			t.Logf("the speaker took %d loud samples after the words; the store owes %+v; the record holds %q", loud-before, owed, record)
+			if loud != before {
+				t.Fatalf("control: the speaker played %d loud samples after the words, want none", loud-before)
+			}
+			if len(owed) != 0 {
+				t.Errorf("the store owes %d notices %+v, want none: the record holds the message's words", len(owed), owed)
+			}
+			said := false
+			for _, row := range record {
+				said = said || strings.HasPrefix(row, "said: The bridge is ready./")
+			}
+			if !said {
+				t.Errorf("the record holds %q, want the message's words as said", record)
+			}
+		})
+	}
+}

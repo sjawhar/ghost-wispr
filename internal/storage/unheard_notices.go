@@ -3,6 +3,7 @@ package storage
 import (
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -56,8 +57,15 @@ func clearHeldResults(tx *sql.Tx, sessionID string) error {
 
 // queueUnheardNotices queues a notice for each held message of session
 // sessionID that an agent sent and the voice never said, in the end's write
-// (clearHeldResults). A message the voice said is held no more
-// (ClearHeldResult), so it gets no notice.
+// (clearHeldResults). A message the room heard is held no more
+// (ClearHeldResult). A message still held counts as said, and gets no
+// notice, when the words the voice said after it came hold its content
+// (HoldsContent), confirmed or not (saidStatus): GPT-Live confirms words
+// only after 2 s with no sound, and an end that closes the voice first
+// decides the words not yet confirmed unknown, as a start does after a crash
+// (RecoverStaleSessions). So a message whose words the voice wrote but whose
+// sound the end cut before any of it played gets no notice either: the
+// record does not tell the two apart.
 //
 // A test recorder session queues none, as it sends no other event
 // (queueLifecycleEvent): nothing of it leaves the unit.
@@ -66,7 +74,7 @@ func queueUnheardNotices(tx *sql.Tx, sessionID string) error {
 	// target and event_id are nullable (voiceRecordSchema), and optionalText
 	// writes NULL for "": the filter leaves out a reply with no agent to tell
 	// or no message to answer, so no NULL reaches the scan and fails the end.
-	rows, err := tx.Query(`SELECT target, event_id FROM voice_record
+	rows, err := tx.Query(`SELECT target, event_id, COALESCE(text, ''), at FROM voice_record
 		WHERE session_id = ? AND held != 0 AND kind = 'reply'
 		  AND COALESCE(target, '') != '' AND COALESCE(event_id, '') != ''
 		  AND EXISTS (SELECT 1 FROM sessions WHERE id = ? AND test_session = 0)`, sessionID, sessionID)
@@ -74,13 +82,20 @@ func queueUnheardNotices(tx *sql.Tx, sessionID string) error {
 		return fmt.Errorf("%s: %w", what, err)
 	}
 	defer func() { _ = rows.Close() }()
-	type heldReply struct{ target, eventID string }
+	type heldReply struct {
+		target, eventID, text string
+		at                    time.Time
+		timed                 bool // at could be read
+	}
 	var replies []heldReply
 	for rows.Next() {
 		var reply heldReply
-		if err := rows.Scan(&reply.target, &reply.eventID); err != nil {
+		var at string
+		if err := rows.Scan(&reply.target, &reply.eventID, &reply.text, &at); err != nil {
 			return fmt.Errorf("%s: %w", what, err)
 		}
+		reply.at, err = time.Parse(time.RFC3339Nano, at)
+		reply.timed = err == nil
 		replies = append(replies, reply)
 	}
 	if err := rows.Err(); err != nil {
@@ -91,14 +106,107 @@ func queueUnheardNotices(tx *sql.Tx, sessionID string) error {
 	if err := rows.Close(); err != nil {
 		return fmt.Errorf("%s: %w", what, err)
 	}
+	if len(replies) == 0 {
+		return nil
+	}
+	said, err := voiceSaid(tx, sessionID)
+	if err != nil {
+		return fmt.Errorf("%s: %w", what, err)
+	}
 	queuedAt := recordTime(time.Now().UTC())
 	for _, reply := range replies {
+		// A message whose time cannot be read cannot be placed before any
+		// words, so it keeps its notice.
+		if reply.timed && HoldsContent(said.wordsAfter(reply.at), ContentWords(reply.text)) {
+			continue
+		}
 		if _, err := tx.Exec(`INSERT OR IGNORE INTO unheard_notices(idempotency_key, target, event_id, text, queued_at) VALUES(?, ?, ?, ?, ?)`,
 			unheardNoticeKey(reply.eventID), reply.target, reply.eventID, unheardNoticeText, queuedAt); err != nil {
 			return fmt.Errorf("%s: %w", what, err)
 		}
 	}
 	return nil
+}
+
+// saidStatus reports whether a said row of delivery status status holds
+// words the voice said to the room: heard (""), not confirmed yet
+// (pending), or never confirmed (unknown). A held row's words never played.
+func saidStatus(status string) bool {
+	return status == "" || status == VoiceDeliveryPending || status == VoiceDeliveryUnknown
+}
+
+// saidPiece is a said row's text, and when the voice began it.
+type saidPiece struct {
+	at   time.Time
+	text string
+}
+
+// saidRuns are the words the voice said in a session (voiceSaid): each run
+// is the rows of one speech of one exchange that follow each other with no
+// held row between them, in order.
+type saidRuns [][]saidPiece
+
+// voiceSaid reads, in tx, the runs of words the voice said in session
+// sessionID (saidStatus). A row whose time cannot be read ends its run and
+// joins none, as no message can be placed before it.
+func voiceSaid(tx *sql.Tx, sessionID string) (saidRuns, error) {
+	rows, err := tx.Query(`SELECT exchange, speech, at, COALESCE(status, ''), COALESCE(text, '') FROM voice_record
+		WHERE session_id = ? AND kind = 'said' ORDER BY exchange, at, id`, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("read the words the voice said: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	type answer struct {
+		exchange int
+		speech   int64
+	}
+	var runs saidRuns
+	open := make(map[answer]int) // an answer's run still open, as an index of runs
+	for rows.Next() {
+		var key answer
+		var at, status, text string
+		if err := rows.Scan(&key.exchange, &key.speech, &at, &status, &text); err != nil {
+			return nil, fmt.Errorf("read the words the voice said: %w", err)
+		}
+		began, err := time.Parse(time.RFC3339Nano, at)
+		if err != nil || !saidStatus(status) {
+			delete(open, key)
+			continue
+		}
+		n, found := open[key]
+		if !found {
+			n = len(runs)
+			runs = append(runs, nil)
+			open[key] = n
+		}
+		runs[n] = append(runs[n], saidPiece{at: began, text: text})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read the words the voice said: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("read the words the voice said: %w", err)
+	}
+	return runs, nil
+}
+
+// wordsAfter are the content words (ContentWords) of the rows of runs the
+// voice began after at, joined within each run with nothing between them,
+// as a row can end or begin inside a word (HeldResults).
+func (runs saidRuns) wordsAfter(at time.Time) map[string]bool {
+	words := make(map[string]bool)
+	for _, run := range runs {
+		var text strings.Builder
+		for _, piece := range run {
+			if piece.at.After(at) {
+				text.WriteString(piece.text)
+			}
+		}
+		for w := range ContentWords(text.String()) {
+			words[w] = true
+		}
+	}
+	return words
 }
 
 // queueNoMeetingNotice queues, in tx, the notice of reply row id, which its

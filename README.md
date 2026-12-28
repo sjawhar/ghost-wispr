@@ -1038,8 +1038,10 @@ records now: the answer sound plays, LED 2 flashes, and Wispr says it when someo
 writing on the session's page. A message that comes while no meeting records is not kept, and its
 sender gets a notice that nobody heard it. A sender whose held message nobody asked for before the
 meeting ended is told so too, in a message of its own, once the voice's Envoy session is open:
-when the meeting ends, or when the next start finds a meeting a crash left open. A reply to a
-message the unit sent goes to that message's
+when the meeting ends, or when the next start finds a meeting a crash left open. A held message
+whose words the voice said gets no notice, also when the unit had not confirmed that their audio
+played, or the end cut that audio before any of it played. A reply to a message the unit sent goes
+to that message's
 meeting; when that meeting was deleted, its sender is told not to quote it. An agent finds the
 meeting under way in `GET /api/status` (`active_session_id`), and reads its transcript through the
 unit's API (`GET /api/sessions/current/transcript`, `GET /api/sessions/{id}/segments`), which

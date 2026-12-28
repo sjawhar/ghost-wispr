@@ -527,18 +527,25 @@ func (l *Loop) SessionEnded(sessionID string) {
 // queued record writes (BeforeSessionEnd).
 const sessionEndFlushWait = 5 * time.Second
 
-// BeforeSessionEnd waits until the record writes the loop queued before the
-// call have run, so the end's write, which queues a notice for each held
-// message the voice never said (storage.SQLiteStore.EndSession), finds each
-// message the voice said already cleared (endHeardResults). The session
-// manager calls it before the end's clearing write, after the session's
-// capture has stopped (session.Manager.SetBeforeSessionEndHook). It waits
-// sessionEndFlushWait at most, on the loop's clock: past that the end goes
-// on, with a warning that names the session, and a message whose clear has
-// not run gets its notice. It does not wait once the loop has closed, as at
+// BeforeSessionEnd writes the words the voice said so far in the session's
+// exchanges that have not ended (writeOpenSaidLocked), then waits until the
+// record writes the loop queued before the call have run, so the end's
+// write, which queues a notice for each held message the voice never said
+// (storage.SQLiteStore.EndSession), finds each message the room heard
+// already cleared (endHeardResults) and the words of each the voice said
+// but did not confirm in the record. The session manager calls it before the
+// end's clearing write, after the session's capture has stopped
+// (session.Manager.SetBeforeSessionEndHook). It waits sessionEndFlushWait at
+// most, on the loop's clock: past that the end goes on, with a warning that
+// names the session, and a message whose words or clear have not been
+// written gets its notice. It does not wait once the loop has closed, as at
 // a stop, which closes the voice before it ends the meeting: the loop's
-// close runs the record writes it queued (Close).
+// close writes every exchange's words and runs the record writes it queued
+// (Close).
 func (l *Loop) BeforeSessionEnd(sessionID string) {
+	l.mu.Lock()
+	l.writeOpenSaidLocked(sessionID)
+	l.unlock()
 	flushed, expired := make(chan struct{}), make(chan struct{})
 	timer := l.after(sessionEndFlushWait, func() { close(expired) })
 	defer timer.Stop()
@@ -549,6 +556,28 @@ func (l *Loop) BeforeSessionEnd(sessionID string) {
 		l.logf("voice: warning: the end of session %s went on after %v, before the loop's queued record writes ran", sessionID, sessionEndFlushWait)
 	case <-l.ctx.Done():
 		l.logf("voice: warning: the end of session %s did not wait for the loop: the loop has closed, and its close runs the record writes it queued", sessionID)
+	}
+}
+
+// writeOpenSaidLocked writes, as they stand, the runs of each exchange of
+// sessionID that has not ended (flushSaidLocked): an exchange writes its
+// runs as it ends, and a meeting that ends with the capture gate open ends
+// its exchange only after the end's write (SessionEnded). Words not yet
+// decided are written pending, and their decision updates the same rows. An
+// exchange whose end would write no runs (no heard span, no rows, deleted)
+// writes none, and keeps them. A closed loop wrote them as it closed.
+func (l *Loop) writeOpenSaidLocked(sessionID string) {
+	if l.closed {
+		return
+	}
+	for _, tk := range l.talks {
+		for _, ex := range tk.exchanges {
+			if ex.ended || !ex.bound || ex.sessionID != sessionID || ex.deleted || ex.talk == nil || ex.talk.noRows ||
+				ex.heardFrom.IsZero() || ex.heardTo.IsZero() {
+				continue
+			}
+			l.flushSaidLocked(ex)
+		}
 	}
 }
 
