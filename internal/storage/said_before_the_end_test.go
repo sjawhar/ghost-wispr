@@ -95,3 +95,63 @@ func TestTheEndCountsAMessageSaidOnlyByTheVoicesWordsAfterIt(t *testing.T) {
 		})
 	}
 }
+
+// unreadableTime makes the stored time of voice_record row id one the end
+// cannot read, as a damaged row could hold.
+func unreadableTime(t *testing.T, store *SQLiteStore, id int64) {
+	t.Helper()
+	if _, err := store.DB().Exec(`UPDATE voice_record SET at = 'not a time' WHERE id = ?`, id); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestATimeTheEndCannotReadGivesNoFalseNotice fails if the end's write tells
+// an agent that nobody heard its held message when the voice's record holds
+// the message's words, but a stored time the end would compare cannot be
+// read. A message whose time cannot be read is compared with every word the
+// voice said in the meeting, with no time bound; words whose time cannot be
+// read count as said after any message. Words held, which never played,
+// still do not count. The controls are a message never said, and one said
+// only by held words, which each owe one notice.
+func TestATimeTheEndCannotReadGivesNoFalseNotice(t *testing.T) {
+	runParallel(t)
+	before, after := recordStarted.Add(-time.Second), recordStarted.Add(time.Second)
+	for _, c := range []struct {
+		name        string
+		messageTime bool // the message's time can be read
+		said        VoiceItem
+		wordsTime   bool // the said row's time can be read
+		want        int
+	}{
+		{"control: a message whose time cannot be read, never said", false,
+			saidRow("sess-1", "The review moved to Friday.", VoiceDeliveryUnknown, 7, after), true, 1},
+		{"a message whose time cannot be read, said after it came", false,
+			saidRow("sess-1", "The bridge is ready.", VoiceDeliveryPending, 7, after), true, 0},
+		{"a message whose time cannot be read, said by words timed before its stored time", false,
+			saidRow("sess-1", "The bridge is ready.", VoiceDeliveryUnknown, 7, before), true, 0},
+		{"a message whose time cannot be read, said by words whose time cannot be read", false,
+			saidRow("sess-1", "The bridge is ready.", VoiceDeliveryPending, 7, after), false, 0},
+		{"control: a message whose time cannot be read, said only by held words", false,
+			saidRow("sess-1", "The bridge is ready.", VoiceDeliveryHeld, 7, after), true, 1},
+		{"a message whose time reads, said by words whose time cannot be read", true,
+			saidRow("sess-1", "The bridge is ready.", VoiceDeliveryUnknown, 7, after), false, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			store := newTestSQLiteStore(t)
+			recordSessions(t, store, "sess-1")
+			message := addVoiceItem(t, store, VoiceItem{SessionID: "sess-1", Kind: "reply", At: recordStarted, Text: "The bridge is ready.",
+				EventID: "evt-1", Target: "agent-1", Held: true})
+			if !c.messageTime {
+				unreadableTime(t, store, message)
+			}
+			words := addVoiceItem(t, store, c.said)
+			if !c.wordsTime {
+				unreadableTime(t, store, words)
+			}
+			endRecorded(t, store, "sess-1")
+			if owed := owedNotices(t, store); len(owed) != c.want {
+				t.Fatalf("the end queued %+v, want %d notices", owed, c.want)
+			}
+		})
+	}
+}

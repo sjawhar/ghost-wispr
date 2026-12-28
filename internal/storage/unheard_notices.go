@@ -3,6 +3,7 @@ package storage
 import (
 	"database/sql"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -74,7 +75,9 @@ func clearHeldResults(tx *sql.Tx, sessionID string) error {
 // decides the words not yet confirmed unknown, as a start does after a crash
 // (RecoverStaleSessions). So a message whose words the voice wrote but whose
 // sound the end cut before any of it played gets no notice either: the
-// record does not tell the two apart.
+// record does not tell the two apart. A message whose stored time cannot be
+// read is compared with every word the voice said in the meeting, so that
+// no notice says nobody heard a message the voice said; the end logs it.
 //
 // A test recorder session queues none (noticeableReply).
 func queueUnheardNotices(tx *sql.Tx, sessionID string) error {
@@ -88,7 +91,7 @@ func queueUnheardNotices(tx *sql.Tx, sessionID string) error {
 	type heldReply struct {
 		target, eventID, text string
 		at                    time.Time
-		timed                 bool // at could be read
+		atErr                 error // why at could not be read
 	}
 	var replies []heldReply
 	for rows.Next() {
@@ -97,8 +100,7 @@ func queueUnheardNotices(tx *sql.Tx, sessionID string) error {
 		if err := rows.Scan(&reply.target, &reply.eventID, &reply.text, &at); err != nil {
 			return fmt.Errorf("%s: %w", what, err)
 		}
-		reply.at, err = time.Parse(time.RFC3339Nano, at)
-		reply.timed = err == nil
+		reply.at, reply.atErr = time.Parse(time.RFC3339Nano, at)
 		replies = append(replies, reply)
 	}
 	if err := rows.Err(); err != nil {
@@ -118,9 +120,15 @@ func queueUnheardNotices(tx *sql.Tx, sessionID string) error {
 	}
 	queuedAt := recordTime(time.Now().UTC())
 	for _, reply := range replies {
-		// A message whose time cannot be read cannot be placed before any
-		// words, so it keeps its notice.
-		if reply.timed && HoldsContent(said.wordsAfter(reply.at), ContentWords(reply.text)) {
+		var words map[string]bool
+		if reply.atErr == nil {
+			words = said.wordsAfter(reply.at)
+		} else {
+			slog.Warn("the end compares a held message whose stored time cannot be read with every word the voice said in its meeting",
+				"session_id", sessionID, "event_id", reply.eventID, "error", reply.atErr)
+			words = said.everyWord()
+		}
+		if HoldsContent(words, ContentWords(reply.text)) {
 			continue
 		}
 		if _, err := tx.Exec(`INSERT OR IGNORE INTO unheard_notices(idempotency_key, target, event_id, text, queued_at) VALUES(?, ?, ?, ?, ?)`,
@@ -138,10 +146,12 @@ func saidStatus(status string) bool {
 	return status == "" || status == VoiceDeliveryPending || status == VoiceDeliveryUnknown
 }
 
-// saidPiece is a said row's text, and when the voice began it.
+// saidPiece is a said row's text, and when the voice began it, if its stored
+// time could be read (timed).
 type saidPiece struct {
-	at   time.Time
-	text string
+	at    time.Time
+	timed bool
+	text  string
 }
 
 // saidRuns are the words the voice said in a session (voiceSaid): each run
@@ -150,8 +160,9 @@ type saidPiece struct {
 type saidRuns [][]saidPiece
 
 // voiceSaid reads, in tx, the runs of words the voice said in session
-// sessionID (saidStatus). A row whose time cannot be read ends its run and
-// joins none, as no message can be placed before it.
+// sessionID (saidStatus). A row whose stored time cannot be read joins its
+// run untimed: no message can be placed after it, so it counts as said after
+// every message (wordsAfter), and the end logs how many there are.
 func voiceSaid(tx *sql.Tx, sessionID string) (saidRuns, error) {
 	rows, err := tx.Query(`SELECT exchange, speech, at, COALESCE(status, ''), COALESCE(text, '') FROM voice_record
 		WHERE session_id = ? AND kind = 'said' ORDER BY exchange, at, id`, sessionID)
@@ -165,16 +176,20 @@ func voiceSaid(tx *sql.Tx, sessionID string) (saidRuns, error) {
 	}
 	var runs saidRuns
 	open := make(map[answer]int) // an answer's run still open, as an index of runs
+	untimed := 0
 	for rows.Next() {
 		var key answer
 		var at, status, text string
 		if err := rows.Scan(&key.exchange, &key.speech, &at, &status, &text); err != nil {
 			return nil, fmt.Errorf("read the words the voice said: %w", err)
 		}
-		began, err := time.Parse(time.RFC3339Nano, at)
-		if err != nil || !saidStatus(status) {
+		if !saidStatus(status) {
 			delete(open, key)
 			continue
+		}
+		began, err := time.Parse(time.RFC3339Nano, at)
+		if err != nil {
+			untimed++
 		}
 		n, found := open[key]
 		if !found {
@@ -182,7 +197,7 @@ func voiceSaid(tx *sql.Tx, sessionID string) (saidRuns, error) {
 			runs = append(runs, nil)
 			open[key] = n
 		}
-		runs[n] = append(runs[n], saidPiece{at: began, text: text})
+		runs[n] = append(runs[n], saidPiece{at: began, timed: err == nil, text: text})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("read the words the voice said: %w", err)
@@ -190,24 +205,45 @@ func voiceSaid(tx *sql.Tx, sessionID string) (saidRuns, error) {
 	if err := rows.Close(); err != nil {
 		return nil, fmt.Errorf("read the words the voice said: %w", err)
 	}
+	if untimed > 0 {
+		slog.Warn("the end counts said words whose stored time cannot be read as said after every message", "session_id", sessionID, "rows", untimed)
+	}
 	return runs, nil
 }
 
 // wordsAfter are the content words (ContentWords) of the rows of runs the
-// voice began after at, joined within each run with nothing between them,
-// as a row can end or begin inside a word (HeldResults).
+// voice began after at, or whose time cannot be read (voiceSaid).
 func (runs saidRuns) wordsAfter(at time.Time) map[string]bool {
+	return runs.words(func(piece saidPiece) bool { return !piece.timed || piece.at.After(at) })
+}
+
+// everyWord are the content words of every row of runs, with no time bound.
+func (runs saidRuns) everyWord() map[string]bool {
+	return runs.words(func(saidPiece) bool { return true })
+}
+
+// words are the content words of the rows of runs that counts keeps, joined
+// within each run with nothing between them, as a row can end or begin
+// inside a word (HeldResults). A row counts leaves out ends the text joined
+// before it.
+func (runs saidRuns) words(counts func(saidPiece) bool) map[string]bool {
 	words := make(map[string]bool)
 	for _, run := range runs {
 		var text strings.Builder
-		for _, piece := range run {
-			if piece.at.After(at) {
-				text.WriteString(piece.text)
+		take := func() {
+			for w := range ContentWords(text.String()) {
+				words[w] = true
 			}
+			text.Reset()
 		}
-		for w := range ContentWords(text.String()) {
-			words[w] = true
+		for _, piece := range run {
+			if !counts(piece) {
+				take()
+				continue
+			}
+			text.WriteString(piece.text)
 		}
+		take()
 	}
 	return words
 }
