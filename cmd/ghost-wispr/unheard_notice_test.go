@@ -33,8 +33,7 @@ func TestAQueuedNoticeGoesOutOnTheOpenedEnvoySession(t *testing.T) {
 		}}}
 	t.Cleanup(func() { lifetime.Stop(context.Background()) })
 	agents := &unitAgents{lifetime: lifetime}
-	notices := voice.NewUnheardNotices(store, agents.noticeOnce, nil, nil, nil)
-	wireUnheardNotices(lifetime, runNow{}, notices)
+	notices := startUnheardNotices(store, agents, lifetime, runNow{}, nil)
 	// Control: the notice waits while the voice has no Envoy session, and
 	// the unit still owes it.
 	notices.Send(t.Context())
@@ -76,8 +75,7 @@ func TestAClosedEnvoySessionHoldsTheNotices(t *testing.T) {
 		}}}
 	t.Cleanup(func() { lifetime.Stop(context.Background()) })
 	queue := &readCountingQueue{SQLiteStore: store}
-	notices := voice.NewUnheardNotices(queue, (&unitAgents{lifetime: lifetime}).noticeOnce, nil, nil, nil)
-	wireUnheardNotices(lifetime, runNow{}, notices)
+	notices := startUnheardNotices(queue, &unitAgents{lifetime: lifetime}, lifetime, runNow{}, nil)
 	lifetime.followEnabled(true)
 	waitUntil(t, "the Envoy session open", func() bool { return lifetime.current() != nil })
 	// The voice is turned off, so the unit has no session to send with: a
@@ -112,8 +110,7 @@ func TestAnOldRunsCloseLeavesTheNewSessionSending(t *testing.T) {
 			return session, nil
 		}}}
 	t.Cleanup(func() { lifetime.Stop(context.Background()) })
-	notices := voice.NewUnheardNotices(store, (&unitAgents{lifetime: lifetime}).noticeOnce, nil, nil, nil)
-	wireUnheardNotices(lifetime, runNow{}, notices)
+	notices := startUnheardNotices(store, &unitAgents{lifetime: lifetime}, lifetime, runNow{}, nil)
 	opened := make(chan uint64, 2)
 	lifetime.whenOpened(func(generation uint64) { opened <- generation })
 	holding, release := make(chan struct{}), make(chan struct{})
@@ -153,36 +150,6 @@ func TestAnOldRunsCloseLeavesTheNewSessionSending(t *testing.T) {
 	notices.Send(t.Context())
 	if sends := session.sends(); len(sends) != 1 {
 		t.Fatalf("the live session sent %+v, want the notice the old run's close must not have held", sends)
-	}
-}
-
-// TestTheUnitsNoticesFollowItsEnvoySession fails if the wiring the unit
-// itself uses — the outbox over the store and the agent sender, bound to the
-// Envoy session's runs — does not send a queued notice when that session
-// opens. It drives `startUnheardNotices`, the one call `main` makes. That
-// the closed session holds later notices is pinned by
-// TestAClosedEnvoySessionHoldsTheNotices, which counts the queue's reads: a
-// send here would fail on the missing session either way.
-func TestTheUnitsNoticesFollowItsEnvoySession(t *testing.T) {
-	runParallel(t)
-	store := voiceStore(t)
-	queueUnheardNotice(t, store, "meeting", "worker", "event-1")
-	session := &adapterSession{id: "pi"}
-	lifetime := &envoyLifetime{ctx: t.Context(), url: "http://127.0.0.1:1", store: voiceStore(t), logger: discardLogger,
-		opener: envoyOpener{open: func(context.Context, *envoy.Listener, *envoy.SessionConfig) (envoySession, error) {
-			return session, nil
-		}}}
-	t.Cleanup(func() { lifetime.Stop(context.Background()) })
-	notices := startUnheardNotices(store, &unitAgents{lifetime: lifetime}, lifetime, runNow{}, nil)
-	// Control: the outbox holds the notice while the unit has no session.
-	notices.Send(t.Context())
-	if sends := session.sends(); len(sends) != 0 {
-		t.Fatalf("the notice went out before the session opened: %+v", sends)
-	}
-	lifetime.followEnabled(true)
-	waitUntil(t, "the notice sent on the open session", func() bool { return len(session.sends()) == 1 })
-	if sent := session.sends()[0]; sent.Target != "worker" || sent.InReplyTo != "event-1" {
-		t.Errorf("the notice = %+v, want it to worker in reply to its own message", sent)
 	}
 }
 
