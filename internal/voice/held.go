@@ -444,8 +444,8 @@ func (l *Loop) heardHeldLocked(ex *loopExchange) {
 
 // endHeardResults ends each held result of sessionID (storage.HeldResults)
 // whose content the fragments of the runs in heard that came after it hold,
-// joined within each run, and stops LED 2 when no result of the session waits
-// any more and none was announced meanwhile.
+// joined within each run, and stops LED 2 when no announced result of the
+// session waits any more and none was announced meanwhile.
 func (l *Loop) endHeardResults(rec Recorder, sessionID string, heard [][]heardFragment) {
 	l.mu.Lock()
 	generation := l.heldGeneration
@@ -470,7 +470,9 @@ func (l *Loop) endHeardResults(rec Recorder, sessionID string, heard [][]heardFr
 			}
 		}
 		if !holdsContent(said, contentWords(result.Text)) {
-			waiting = true
+			// LED 2 is not lit for an answer with nothing decided: it lights
+			// when the answer is decided to wait.
+			waiting = waiting || result.Decided
 			continue
 		}
 		if err := rec.ClearHeldResult(result.IDs); err != nil {

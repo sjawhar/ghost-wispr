@@ -71,15 +71,20 @@ func TestWisprStateTracksOnlyUnansweredAsks(t *testing.T) {
 	}
 }
 
-func TestWisprStateNeverTreatsUncertainSpeechAsPending(t *testing.T) {
+// TestWisprStateListsUncertainSpeechOnlyWhileHeld fails if held_results lists
+// words of unknown or pending delivery that no hold keeps, or lacks those that
+// one does.
+func TestWisprStateListsUncertainSpeechOnlyWhileHeld(t *testing.T) {
 	items := []storage.VoiceItem{
-		{Kind: "said", Text: "unconfirmed", Held: true, Status: "delivery_unknown"},
-		{Kind: "said", Text: "pending", Held: true, Status: "delivery_pending"},
-		{Kind: "said", Text: "genuine late answer", Held: true, Status: "delivery_held"},
+		{Kind: "said", Speech: 1, Text: "unconfirmed", Status: "delivery_unknown"},
+		{Kind: "said", Speech: 2, Text: "pending", Status: "delivery_pending"},
+		{Kind: "said", Speech: 3, Text: "genuine late answer", Held: true, Status: "delivery_held"},
+		{Kind: "said", Speech: 4, Text: "late answer a wake cut", Held: true, Status: "delivery_unknown"},
+		{Kind: "said", Speech: 5, Text: "late answer still being said", Held: true, Status: "delivery_pending"},
 		{Kind: "reply", Text: "agent reply", Held: true},
 	}
 	held, _ := voiceRecordState(items)
-	if !slices.Equal(held, []string{"genuine late answer", "agent reply"}) {
+	if !slices.Equal(held, []string{"genuine late answer", "late answer a wake cut", "late answer still being said", "agent reply"}) {
 		t.Fatalf("held results = %q", held)
 	}
 }
@@ -88,15 +93,15 @@ func TestWisprStateNeverTreatsUncertainSpeechAsPending(t *testing.T) {
 // answer that the record keeps in pieces as an entry for each piece, joins
 // its pieces otherwise than the voice sent them (a space inside "ships", or
 // none before "on"), joins two answers of one exchange, the answers of two
-// exchanges or an agent's reply into one entry, or lists a piece whose
-// delivery is unknown.
+// exchanges or an agent's reply into one entry, or lists a piece of unknown
+// delivery that is not held.
 func TestWisprStateListsEachHeldAnswerOnce(t *testing.T) {
 	piece := func(exchange int, speech uint64, text string) storage.VoiceItem {
 		return storage.VoiceItem{Kind: "said", Exchange: exchange, Speech: speech, Text: text, Held: true, Status: storage.VoiceDeliveryHeld}
 	}
 	items := []storage.VoiceItem{
 		piece(1, 1, "Posted:"), piece(1, 1, " XYZ"),
-		{Kind: "said", Exchange: 1, Speech: 1, Text: " unsure", Held: true, Status: storage.VoiceDeliveryUnknown},
+		{Kind: "said", Exchange: 1, Speech: 1, Text: " unsure", Status: storage.VoiceDeliveryUnknown},
 		piece(1, 1, "-"), piece(1, 2, "Zed"), piece(1, 1, "three seven."), piece(1, 2, " closed."),
 		{Kind: "reply", Exchange: 1, Text: "The build is green.", Held: true},
 		piece(2, 1, "It sh"), piece(2, 1, "ips"), piece(2, 1, " on Friday. "),

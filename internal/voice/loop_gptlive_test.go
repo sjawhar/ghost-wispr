@@ -131,23 +131,25 @@ func (o *observed) saidAfter(n int) string {
 	return ""
 }
 
+// outcomeOf is the session's decision on the fragment key, or 0 while the
+// loop has handled none.
+func (o *observed) outcomeOf(key string) voice.Outcome {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for i := range o.events {
+		if e := &o.events[i]; e.Kind == voice.Delivered && slices.Contains(e.Fragments, key) {
+			return e.Outcome
+		}
+	}
+	return 0
+}
+
 // delivered waits for the session's decision on the fragment key, and
 // returns it.
 func (o *observed) delivered(t *testing.T, key string) voice.Outcome {
 	t.Helper()
-	var outcome voice.Outcome
-	waitUntil(t, "delivery of "+key, func() bool {
-		o.mu.Lock()
-		defer o.mu.Unlock()
-		for i := range o.events {
-			if e := &o.events[i]; e.Kind == voice.Delivered && slices.Contains(e.Fragments, key) {
-				outcome = e.Outcome
-				return true
-			}
-		}
-		return false
-	})
-	return outcome
+	waitUntil(t, "delivery of "+key, func() bool { return o.outcomeOf(key) != 0 })
+	return o.outcomeOf(key)
 }
 
 func (o *observed) held() bool {
@@ -489,6 +491,8 @@ type liveRig struct {
 	wrap func(*observed) voice.Conversation
 	// token is GPT-Live's access token source.
 	token func(context.Context) (string, error)
+	// gpt is the voice that the next wake finds set (setVoice).
+	gpt *gptlive.Voice
 	// bubble, set by a change in a test that runs in a testing/synctest
 	// bubble, makes the rig fit for one: GPT-Live's server is in memory
 	// (gptlivetest.NewMemServer) and the loop writes its journal on its
@@ -527,10 +531,7 @@ func newLiveRig(t *testing.T, change func(*liveRig)) *liveRig {
 		newServer, newLoop = gptlivetest.NewMemServer, voice.NewBubbleLoopOn
 	}
 	r.server = newServer(t)
-	v, err := gptlive.New(&gptlive.Config{URL: r.server.URL(), Dial: r.server.Dial(), BackendModel: "gpt-backend-example", OpenBound: gptlivetest.NoOpenBound, Token: r.token})
-	if err != nil {
-		t.Fatal(err)
-	}
+	r.setVoice()
 	if r.device == nil {
 		r.device = &voice.PacedDevice{}
 	}
@@ -549,7 +550,11 @@ func newLiveRig(t *testing.T, change func(*liveRig)) *liveRig {
 		configuredTools = r.actTools
 	}
 	r.l = newLoop(&voice.LoopConfig{
-		Voice:    func() (voice.Voice, error) { return liveVoice{Voice: v, r: r}, nil },
+		Voice: func() (voice.Voice, error) {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			return liveVoice{Voice: r.gpt, r: r}, nil
+		},
 		Tools:    configuredTools,
 		Recorder: r.rec,
 		Waiting:  r.waiting,
@@ -598,6 +603,19 @@ func (r *liveRig) result(text string, final bool) *voice.Transcript {
 }
 
 func (r *liveRig) hear(text string) { r.l.OnTranscript(r.result(text, true)) }
+
+// setVoice sets another voice than the one set, as a change of the settings
+// does: the next wake opens it.
+func (r *liveRig) setVoice() {
+	r.t.Helper()
+	v, err := gptlive.New(&gptlive.Config{URL: r.server.URL(), Dial: r.server.Dial(), BackendModel: "gpt-backend-example", OpenBound: gptlivetest.NoOpenBound, Token: r.token})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.mu.Lock()
+	r.gpt = v
+	r.mu.Unlock()
+}
 
 // wake says "Wispr, question" and returns the session it opens: it takes
 // the GPT-Live connection, starts its session, and starts its stream.
@@ -759,7 +777,10 @@ func TestAWakeOpensOrUnmutesTheSession(t *testing.T) {
 	r.clock.Advance(30 * time.Second)
 	first := r.wake("what is happening?")
 	first.InputTranscript("SAVED-MARK what is happening?")
-	first.answer(t, "It is in review.")
+	// The clock jumps to the end of the exchange, which on the unit comes 10 s
+	// after the answer: by then GPT-Live's session has decided that the room
+	// heard it. An end before that decision makes the answer one held back.
+	first.timedAnswer(t, "It is in review.", voice.OutcomeConfirmed)
 	r.quiet()
 	first.waitFor(t, "the first session's input muted", gptlivetest.SessionMute, 1)
 	first.SessionClosed() // OpenAI ends it
@@ -773,7 +794,7 @@ func TestAWakeOpensOrUnmutesTheSession(t *testing.T) {
 		t.Errorf("session.start %s, want %s with Responses delegation and the function set's functions", c.start.Raw, gptlive.DefaultModel)
 	}
 	waitUntil(t, "the held-results context at the open", func() bool { return slices.Contains(c.contexts(), voice.HeldResultsContext(nil)) })
-	c.answer(t, "On Friday.")
+	c.timedAnswer(t, "On Friday.", voice.OutcomeConfirmed)
 	r.quiet()
 	c.waitFor(t, "the input muted after the exchange", gptlivetest.SessionMute, 1)
 	r.hear("Wispr, and who reviews it?")

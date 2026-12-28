@@ -213,7 +213,8 @@ func (s *session) deliverLocked() {
 	now := time.Now()
 	var events []voice.TalkEvent
 	for _, d := range decided {
-		events = append(events, voice.TalkEvent{Kind: voice.Delivered, Speech: d.speech, Fragments: d.keys, Outcome: d.outcome, At: now})
+		events = append(events, voice.TalkEvent{Kind: voice.Delivered, Speech: d.speech, Fragments: d.keys, Outcome: d.outcome,
+			AtClose: s.ended && d.outcome == voice.OutcomeUnknown, At: now})
 	}
 	if deliveryFault == "defer_delivered" {
 		late, _ := deferredDelivered.Swap(s, events)
