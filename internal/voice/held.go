@@ -210,8 +210,18 @@ func hasReply(rec Recorder, message *storage.VoiceItem) (bool, error) {
 	return false, nil
 }
 
+// retryHeldContext repeats a delivery of item, which the record already
+// holds. A held item goes to its meeting's voice again. One stored unheld
+// may owe its agent a notice that no round has sent: the write that stored
+// it queued the notice, and the delivery that made that write can have
+// failed before it started the send (a read of the stored message that
+// failed), so this one starts it, as that delivery would have.
 func (l *Loop) retryHeldContext(ctx context.Context, item *storage.VoiceItem) error {
-	if item.Held && item.SessionID == l.sessionNow() {
+	if !item.Held {
+		l.cfg.Unheard.SendSoon()
+		return nil
+	}
+	if item.SessionID == l.sessionNow() {
 		return l.deliverContext(ctx, item.SessionID, item.Text)
 	}
 	return nil
