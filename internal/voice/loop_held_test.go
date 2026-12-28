@@ -187,6 +187,7 @@ func TestTheSameMessageDeliveredTwiceIsHeldOnce(t *testing.T) {
 	if got := light.callsCopy(); len(got) != 1 {
 		t.Fatalf("duplicate flashed LED: %v", got)
 	}
+	r.waitSounds() // a second answer sound logs only once it plays
 	if got := r.count("answer_chime"); got != 1 {
 		t.Fatalf("answer sound played %d times", got)
 	}

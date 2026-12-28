@@ -87,6 +87,7 @@ func TestReplyRedeliveryAfterRecorderErrorFollowingCommit(t *testing.T) {
 	if got := light.callsCopy(); len(got) != 1 {
 		t.Fatalf("reply was announced %d times, want once: %v", len(got), got)
 	}
+	r.waitSounds() // a second answer sound logs only once it plays
 	if n := r.count("answer_chime"); n != 1 {
 		t.Fatalf("reply played %d answer sounds, want one", n)
 	}

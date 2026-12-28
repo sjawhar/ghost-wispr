@@ -254,7 +254,16 @@ func TestLoopsClosedUnderAStalledJournalLeaveNoGoroutine(t *testing.T) {
 	if took := time.Since(start); took > loopCloseWait+time.Second {
 		t.Fatalf("20 loops took %v to close beside each other, past loopCloseWait of %v", took, loopCloseWait)
 	}
-	if after := runtime.NumGoroutine(); after > before {
+	// Close returns once each goroutine of a loop has counted itself out
+	// (loopGoroutines.exit), just before it returns, and NumGoroutine counts
+	// it until it has returned: wait for the count to come down. A goroutine
+	// that the held write holds never returns before this check, since the
+	// write returns only at letGo, which runs after it.
+	after := runtime.NumGoroutine()
+	for deadline := time.Now().Add(testWait); after > before && time.Now().Before(deadline); after = runtime.NumGoroutine() {
+		time.Sleep(time.Millisecond)
+	}
+	if after > before {
 		t.Fatalf("20 loops closed under a stalled journal left %d more goroutines (%d, then %d)", after-before, before, after)
 	}
 }
