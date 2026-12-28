@@ -1,6 +1,7 @@
 package voice
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -239,6 +240,7 @@ type fakeTalk struct {
 	answerDone   chan struct{} // when set, gets a value after each Answer returns
 	unmuteGate   chan struct{} // while set, each Mute(false) waits for it to close
 	closeGate    chan struct{} // while set, Close waits for it to close
+	contextGate  chan struct{} // while set, each Context waits for it to close, its text taken
 }
 
 func newFakeTalk(s *Start, lingers bool, gate chan struct{}) *fakeTalk {
@@ -286,6 +288,15 @@ func (c *fakeTalk) gate(set func(chan struct{})) (release func()) {
 
 func (c *fakeTalk) Context(_ context.Context, text string) error {
 	c.mu.Lock()
+	gate := c.contextGate
+	defer func() { // once c.mu is free
+		if gate != nil {
+			select {
+			case <-gate:
+			case <-time.After(testWait):
+			}
+		}
+	}()
 	defer c.mu.Unlock()
 	c.contexts = append(c.contexts, text)
 	if c.contextError != "" && strings.Contains(text, c.contextError) {
@@ -834,7 +845,16 @@ func (r *fakeLoopRecorder) VoiceItems(sessionID string) ([]storage.VoiceItem, er
 			out = append(out, r.items[i])
 		}
 	}
+	SortVoiceItems(out)
 	return out, nil
+}
+
+// SortVoiceItems puts a session's rows in the order the store lists them in:
+// by exchange, then time, then id.
+func SortVoiceItems(items []storage.VoiceItem) {
+	slices.SortFunc(items, func(a, b storage.VoiceItem) int {
+		return cmp.Or(cmp.Compare(a.Exchange, b.Exchange), a.At.Compare(b.At), cmp.Compare(a.ID, b.ID))
+	})
 }
 
 func (r *fakeLoopRecorder) SetVoiceDelivery(id int64, text, status string, held bool, exchange int, speech uint64, from, to time.Time) (bool, error) {
