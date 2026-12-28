@@ -702,6 +702,9 @@ type endsAtTheInsert struct {
 	end func()
 }
 
+// AddVoiceItem runs end, once, then the store's insert.
+//
+//nolint:gocritic // hugeParam: voice.Recorder passes the item by value
 func (s *endsAtTheInsert) AddVoiceItem(item storage.VoiceItem) (int64, bool, error) {
 	if end := s.end; end != nil {
 		s.end = nil
