@@ -212,7 +212,10 @@ func voiceSaid(tx *sql.Tx, sessionID string) (saidRuns, error) {
 }
 
 // wordsAfter are the content words (ContentWords) of the rows of runs the
-// voice began after at, or whose time cannot be read (voiceSaid).
+// voice began after at, or whose time cannot be read (voiceSaid). A row is
+// timed by its start: a run that says a held message starts after the
+// message is stored, as the voice is told it only once its row is in the
+// record (internal/voice, Loop.Deliver).
 func (runs saidRuns) wordsAfter(at time.Time) map[string]bool {
 	return runs.words(func(piece saidPiece) bool { return !piece.timed || piece.at.After(at) })
 }
