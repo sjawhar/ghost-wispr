@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
@@ -29,8 +30,9 @@ const (
 )
 
 // DefaultJoinPointerInterval is how often a joined agent may get a pointer
-// when the settings name no other span (config, voice.join_pointer_interval).
-const DefaultJoinPointerInterval = 60 * time.Second
+// when the settings name no other span: the settings' own default, so the
+// span is written once (config.DefaultJoinPointerInterval).
+const DefaultJoinPointerInterval = config.DefaultJoinPointerInterval
 
 // joinLookupWait bounds the registry read that names a joining agent. The
 // join is recorded whether or not the read answers: a round fills the title
