@@ -874,9 +874,15 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	m.mu.Unlock()
 
 	if batchTranscriber != nil && strings.TrimSpace(end.audioPath) != "" {
+		if sealErr != nil {
+			m.markRefinementSealWait(sessionID, "end_session")
+		}
 		m.Go(func(ctx context.Context) {
-			if sealErr != nil && !m.awaitSessionSealed(ctx, sessionID) {
-				return
+			if sealErr != nil {
+				if !m.awaitSessionSealed(ctx, sessionID) {
+					return
+				}
+				m.endRefinementSealWait(sessionID, "end_session")
 			}
 			m.runBatchRefinement(ctx, sessionID, end.audioPath)
 		})
@@ -1071,7 +1077,35 @@ func (m *Manager) sealedForRefinement(ctx context.Context, sessionID string) boo
 		return true
 	}
 	m.logger.Warn("the session's lines are not sealed for everything that counts them; its refinement waits until they are", "operation", "refine_session", "session_id", sessionID, "error", err)
-	return m.awaitSessionSealed(ctx, sessionID)
+	m.markRefinementSealWait(sessionID, "refine_session")
+	if !m.awaitSessionSealed(ctx, sessionID) {
+		return false
+	}
+	m.endRefinementSealWait(sessionID, "refine_session")
+	return true
+}
+
+// markRefinementSealWait records, before the refinement's wait for the sealed
+// hook begins, that it waits (storage.SQLiteStore.MarkRefinementSealWait): a
+// stop during the wait leaves the refinement unstarted, and the next start
+// owes it one automatic retry. When the mark cannot be written the
+// refinement still waits; only that retry is lost.
+func (m *Manager) markRefinementSealWait(sessionID, operation string) {
+	if err := m.store.MarkRefinementSealWait(sessionID); err != nil {
+		m.logger.Warn("a stop during the refinement's wait for the sealed lines would leave it to a person's Retry", "operation", operation, "session_id", sessionID, "error", err)
+	}
+}
+
+// endRefinementSealWait records that the refinement's wait for the sealed
+// hook ended (storage.SQLiteStore.EndRefinementSealWait), before the
+// refinement claims its recording: a refinement that then cannot start (its
+// recording or session gone) is not taken at the next start for one a stop
+// cut off. The refinement's claim clears the mark too, so a failed write here
+// matters only for such a refinement.
+func (m *Manager) endRefinementSealWait(sessionID, operation string) {
+	if err := m.store.EndRefinementSealWait(sessionID); err != nil {
+		m.logger.Warn("the end of the refinement's wait for the sealed lines is not recorded", "operation", operation, "session_id", sessionID, "error", err)
+	}
 }
 
 // SummarizeSession makes session sessionID's summary again from its
@@ -1414,8 +1448,10 @@ func (m *Manager) SetRefinementWarningHook(hook func(sessionID, warning string))
 // are replaced is done. While it reports an error, the session's refinement
 // does not start: it waits, and calls f again until f reports nil or the
 // stop comes (awaitSessionSealed). A refinement the stop finds waiting does
-// not start, and the session's refinement stays pending. A later refinement
-// of the session (RefineSession) calls f first, and waits the same way.
+// not start; the store marked the wait when it began
+// (markRefinementSealWait), so the next start owes that refinement one
+// automatic retry, which calls f first again. A later refinement of the
+// session (RefineSession) calls f first, and waits the same way.
 //
 // f runs for a test session's end as well, which the meeting voice drops
 // itself. The roster of joined agents fixes each join's last range in f,
