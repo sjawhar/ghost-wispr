@@ -157,6 +157,51 @@ func TestTheEndOfASessionLowersNoFloorAResumeRaised(t *testing.T) {
 	}
 }
 
+// TestAFlushThatPutsBackTheNextSessionsWordsRecordsNoFilingEvent fails if a
+// flush records a filing event for the current session (flushBuffer) when it
+// stores only the words from before the recording closed and puts the words
+// filed for the next session back in the buffer: the record would then name
+// the old session for the next meeting's opening words. The current session
+// ends with capture on, its recording closed at 6 s; a final from before the
+// close is buffered, and a final from after it ends the speech and flushes
+// both. (Ported from a reviewer's probe of round 12.)
+func TestAFlushThatPutsBackTheNextSessionsWordsRecordsNoFilingEvent(t *testing.T) {
+	const old = "20261229000000"
+	store := newStoreMock()
+	rec := &closedRecorder{closed: true, since: 4 * time.Second}
+	m := NewManager(store, rec, nil, nil, NewDetector(time.Hour), 0)
+	m.mu.Lock()
+	m.stream = countStream{captured: 10 * time.Second}
+	m.currentSessionID = old
+	m.endingSession = true
+	m.mu.Unlock()
+
+	before := resultAt(t, 4)
+	before.SpeechFinal = false
+	if kept, filed, err := m.MessageKeptOn(nil, before); err != nil || kept == nil || filed.Session != old {
+		t.Fatalf("control: the final from before the close was kept %v, filed in %q, err %v; want kept, in %s", kept != nil, filed.Session, err, old)
+	}
+	kept, filed, err := m.MessageKeptOn(nil, resultAt(t, 7))
+	if err != nil || kept == nil {
+		t.Fatalf("control: the final from after the close was kept %v, err %v", kept != nil, err)
+	}
+	store.mu.Lock()
+	stored := len(store.segments[old])
+	store.mu.Unlock()
+	m.mu.Lock()
+	buffered := m.buffer.Len()
+	m.mu.Unlock()
+	if stored == 0 || buffered == 0 {
+		t.Fatalf("control: the flush stored %d segments in the old session and left %d words in the buffer, want some of each", stored, buffered)
+	}
+	if filed.Session != "" {
+		t.Errorf("the final from after the close, whose words wait in the buffer for the next session, was filed in %q", filed.Session)
+	}
+	if got := m.SessionOfFiling(filed.After); got != "" {
+		t.Errorf("before any start, the filing record names %q for the words the flush put back for the next session", got)
+	}
+}
+
 // TestTheFilingRecordNamesTheSessionThatStoresTheWordsAFailedEndLeftForTheNext
 // fails if the session the filing record names for words heard while an end
 // seals their session (SessionOfFiling), after the close, is not the session
