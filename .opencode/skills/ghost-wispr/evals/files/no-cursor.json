@@ -1,0 +1,13 @@
+{
+  "recording": true,
+  "steps": [
+    {
+      "clock": "2025-05-20T10:03:25Z"
+    },
+    {
+      "clock": "2025-05-20T10:03:26Z",
+      "from": "Ghost Wispr",
+      "text": "Ghost Wispr: the meeting 20250520100000 stored 1 new line. Read them, then keep to_ms as your cursor.\nsession: 20250520100000\nsince: 1747735360500\nto_ms: 1747735400750\nlines: 1\nended: false\nread: https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=1747735360500&until=1747735400750&reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60\n"
+    }
+  ]
+}

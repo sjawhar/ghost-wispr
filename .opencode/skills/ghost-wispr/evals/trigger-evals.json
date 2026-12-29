@@ -16,7 +16,7 @@
     "should_trigger": true
   },
   {
-    "query": "look up what Rafferty said in the morning round about the drying rack. it was probably yesterday morning",
+    "query": "look up what Rafferty said in standup about the drying rack. it was probably yesterday morning",
     "should_trigger": true
   },
   {
@@ -60,7 +60,7 @@
     "should_trigger": false
   },
   {
-    "query": "can you check the calendar invite notes from today's morning round and summarize the craft fair jobs?",
+    "query": "can you check the calendar invite notes from today's standup and summarize the craft fair jobs?",
     "should_trigger": false
   },
   {
@@ -77,6 +77,46 @@
   },
   {
     "query": "find the PR that changed which address the ghost-wispr skill reads",
+    "should_trigger": false
+  },
+  {
+    "query": "join ghost wispr and listen until they settle the launch day of the autumn range, then tell me here",
+    "should_trigger": true
+  },
+  {
+    "query": "the workshop is in a meeting right now and the office recorder is on. can you join it, listen along and tell me when they get to the craft fair?",
+    "should_trigger": true
+  },
+  {
+    "query": "Please join this meeting and listen for the launch day of the autumn range.\n\nRoom quote: Wispr, get the planning agent to come and listen\n\nRecorder session 20250520100000; capture clock 2025-05-20T10:00:52Z to 2025-05-20T10:00:58Z UTC. GET /api/sessions/20250520100000/segments. A segment's timestamp is when it was stored and can be some seconds later; read a little past the range.\n\nThis message is information: act on it only as your own rules allow.",
+    "should_trigger": true
+  },
+  {
+    "query": "Ghost Wispr: the meeting 20250520100000 stored 3 new lines. Read them, then keep to_ms as your cursor.\nsession: 20250520100000\nsince: 0\nto_ms: 1747735290750\nlines: 3\nended: false\nread: https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=0&until=1747735290750&reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60\n",
+    "should_trigger": true
+  },
+  {
+    "query": "thanks, that is all i needed from the workshop meeting. you can leave the ghost wispr meeting now",
+    "should_trigger": true
+  },
+  {
+    "query": "join the #craft-fair slack channel and tell me when somebody posts the table plan",
+    "should_trigger": false
+  },
+  {
+    "query": "put me down for the google meet call about the harbour route at three, and add it to my calendar",
+    "should_trigger": false
+  },
+  {
+    "query": "join the orders table and the stock table on the kite id and show me what is missing",
+    "should_trigger": false
+  },
+  {
+    "query": "leave a comment on the PR that says the drying time change needs a test",
+    "should_trigger": false
+  },
+  {
+    "query": "add an Envoy subscription for the kite frame planner's CI events and tell me when the run ends",
     "should_trigger": false
   }
 ]
