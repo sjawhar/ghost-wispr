@@ -67,6 +67,8 @@ type Manager struct {
 	lastIDTime                     time.Time                // the start second the latest session ID names
 	stream                         LiveStream               // the live transcription's audio stream (SetLiveStream); nil until set
 	floor                          time.Duration            // on the live stream's Captured() count, no word from before it reaches a later session (afterFloorLocked); 0 before any
+	closeFloor                     time.Duration            // on that count, where the recording that closed last closed, read once as its end closed it (closeFloorLocked)
+	closeFloorSet                  bool                     // whether closeFloor holds the close of the recording that closed last
 	resumes                        int                      // capture resumes so far
 	lifecyclePublishes             sync.WaitGroup
 	lifecycleStartPublishesStopped bool
@@ -421,7 +423,8 @@ const lateResultMargin = 30 * time.Second
 func (m *Manager) SetLiveStream(stream LiveStream) {
 	m.mu.Lock()
 	m.stream = stream
-	m.floor = 0 // a mark on the old stream's count
+	m.floor = 0             // a mark on the old stream's count
+	m.closeFloorSet = false // the close was read on the old stream's count
 	m.mu.Unlock()
 	if m.recorder == nil {
 		return
@@ -703,6 +706,13 @@ func (m *Manager) startSession(sessionID string, startedAt time.Time, test bool)
 			}
 		}
 		if err == nil {
+			if m.recorder != nil {
+				// A recording is open again: the close read last governs
+				// no word spoken from here.
+				m.mu.Lock()
+				m.closeFloorSet = false
+				m.mu.Unlock()
+			}
 			return sessionID, nil
 		}
 		if attempt == maxSessionIDAttempts {
@@ -817,6 +827,19 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	}
 	if !end.saved && m.recorder != nil {
 		path, err := m.recorder.EndSession(sessionID)
+		// The recording is closed now, whether or not it was saved. Read
+		// where it closed once, here, and keep that reading: a chunk the
+		// live stream counted and the recorder has not taken yet moves it,
+		// so a word across the close would be filed by one value and
+		// stored by another. A retry of an end that failed closes nothing
+		// again, so it keeps the first reading.
+		m.mu.Lock()
+		if !m.closeFloorSet && m.stream != nil {
+			if taken, closed := m.recorder.SinceClose(); closed {
+				m.closeFloor, m.closeFloorSet = m.stream.Captured()-taken, true
+			}
+		}
+		m.mu.Unlock()
 		if err != nil {
 			end.saveFailures++
 			if end.saveFailures < maxRecordingSaveAttempts {
@@ -1980,6 +2003,12 @@ func (m *Manager) closeFloorLocked() (floor time.Duration, closed bool) {
 	since, closed := m.recorder.SinceClose()
 	if !closed {
 		return 0, false
+	}
+	if m.closeFloorSet {
+		// The one reading taken as the end closed the recording: every
+		// reader of the close places a word by the same value, so the
+		// filing of a word across it and the store that keeps it agree.
+		return max(m.floor, m.closeFloor), true
 	}
 	return max(m.floor, m.stream.Captured()-since), true
 }
