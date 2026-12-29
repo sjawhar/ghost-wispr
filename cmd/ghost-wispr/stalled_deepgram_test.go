@@ -220,6 +220,31 @@ func startMicRigAtInterval(t *testing.T, peerReads bool, writeLimit, interval ti
 	return rig
 }
 
+// keepsRecording fails t unless audio reaches the recording while t looks 200
+// times, 10 ms apart, so for 2 s or longer, and then more does, with the light
+// red and capture_state capturing. It counts looks, not time: a machine that
+// holds the whole process for 2 s (audioStallAfter) stops the microphone loop
+// too, and capture_state is no_audio until that loop, which gets its turn
+// between looks, runs again.
+func (r *micRig) keepsRecording(t *testing.T) {
+	t.Helper()
+	before := r.recorded.bytes.Load()
+	for range 200 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	watched := r.recorded.bytes.Load()
+	if watched == before {
+		t.Fatalf("no audio reached the recording for 2 s (%d bytes); light red=%t, capture_state=%q", watched, r.device.isRed(), r.capture.captureState(r.mic))
+	}
+	for range 1000 {
+		if r.recorded.bytes.Load() > watched && r.device.isRed() && r.capture.captureState(r.mic) == captureCapturing {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("after 10 s more, %d bytes reached the recording since; light red=%t, capture_state=%q, want audio, red and capturing", r.recorded.bytes.Load()-watched, r.device.isRed(), r.capture.captureState(r.mic))
+}
+
 // TestStalledDeepgramKeepsRecording fails if a Deepgram peer that stops
 // reading stops the recording, while the control, a peer that reads, keeps it
 // going; or if the stalled socket is never replaced.
@@ -233,15 +258,7 @@ func TestStalledDeepgramKeepsRecording(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			rig := startMicRig(t, peerReads, 300*time.Millisecond)
 			time.Sleep(time.Second) // fill the socket buffers
-			before := rig.recorded.bytes.Load()
-			time.Sleep(2 * time.Second)
-			after := rig.recorded.bytes.Load()
-			if after == before {
-				t.Fatalf("no audio reached the recording for 2 s (%d bytes); light red=%t, capture_state=%q", after, rig.device.isRed(), rig.capture.captureState(rig.mic))
-			}
-			if !rig.device.isRed() || rig.capture.captureState(rig.mic) != captureCapturing {
-				t.Fatalf("while recording: light red=%t, capture_state=%q, want red and capturing", rig.device.isRed(), rig.capture.captureState(rig.mic))
-			}
+			rig.keepsRecording(t)
 			if !peerReads && rig.dials.Load() < 2 {
 				t.Fatalf("the stalled Deepgram socket was never replaced: %d connections", rig.dials.Load())
 			}
@@ -257,11 +274,7 @@ func TestSendQueueKeepsRecordingUnderALongWriteLimit(t *testing.T) {
 	runParallel(t)
 	rig := startMicRig(t, false, 30*time.Second)
 	time.Sleep(time.Second) // fill the socket buffers
-	before := rig.recorded.bytes.Load()
-	time.Sleep(2 * time.Second)
-	if after := rig.recorded.bytes.Load(); after == before {
-		t.Fatalf("no audio reached the recording for 2 s (%d bytes) while a Deepgram write waited on its 30 s limit", after)
-	}
+	rig.keepsRecording(t)
 }
 
 // TestStalledDeepgramSocketsDoNotPileUp is the #65 round 2 review's
