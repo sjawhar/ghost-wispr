@@ -18,6 +18,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/providers"
 	"github.com/sjawhar/ghost-wispr/internal/server"
+	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
@@ -547,26 +548,48 @@ func wireVoiceSessionHooks(manager interface {
 	return link.SessionsDeleted
 }
 
-// joinedRecording is the meeting an agent that joins now listens to: none
-// while an end of the current one is under way, so a join made then waits
-// for the next meeting rather than taking the last pointer of the one that
-// is going.
-func joinedRecording(manager interface {
-	SettledSession() string
-	EndingSession() bool
-}) func() string {
-	return func() string {
-		if manager.EndingSession() {
-			return ""
-		}
-		return manager.SettledSession()
+// meetingPhaseOf is the recorder's phase as the roster names it. The roster
+// declares its own MeetingPhase rather than importing session.Phase, since
+// internal/session's own tests import internal/voice and the import back is
+// a cycle; this switch is the one place the two meet. It names every
+// session.Phase and has no default, so a phase added there is read by this
+// wiring as no other (TestTheRostersPhasesNameEverySessionPhase), and it
+// panics on a value that is no phase at all rather than naming one.
+func meetingPhaseOf(phase session.Phase) voice.MeetingPhase {
+	switch phase {
+	case session.PhaseNone:
+		return voice.PhaseNone
+	case session.PhaseStarting:
+		return voice.PhaseStarting
+	case session.PhaseRecording:
+		return voice.PhaseRecording
+	case session.PhaseEnding:
+		return voice.PhaseEnding
+	case session.PhaseEndFailedRecording:
+		return voice.PhaseEndFailedRecording
+	case session.PhaseEndFailedSealed:
+		return voice.PhaseEndFailedSealed
+	}
+	panic(fmt.Sprintf("ghost-wispr: the roster has no phase for %s", phase))
+}
+
+// joinedMeeting is the one read of the recorder's meeting the roster makes:
+// the current session and its phase, under one hold of the manager's lock.
+// The roster asks that phase its own two questions (voice.joinTarget,
+// voice.liveMeeting): which meeting a JOIN made now binds to, and which
+// meeting's lines are stored now. Neither is the plain "a session is
+// current": an end under way holds its session until it is cleared, and an
+// end that failed after it stored the close time goes on recording.
+func joinedMeeting(manager joinedManager) func() (string, voice.MeetingPhase) {
+	return func() (string, voice.MeetingPhase) {
+		id, phase := manager.MeetingPhase()
+		return id, meetingPhaseOf(phase)
 	}
 }
 
 // joinedManager is the recorder's manager as the roster is wired to it.
 type joinedManager interface {
-	SettledSession() string
-	EndingSession() bool
+	MeetingPhase() (sessionID string, phase session.Phase)
 	EarliestPendingAppend() time.Time
 	SetSessionSealedHook(hook func(sessionID string) error)
 	Go(f func(ctx context.Context))
@@ -605,7 +628,7 @@ func startJoinedAgents(manager joinedManager, store voice.JoinedStore, agents vo
 	joined := voice.NewJoinedAgents(&voice.JoinedAgentsConfig{
 		Store:     store,
 		Envoy:     agents,
-		Recording: joinedRecording(manager),
+		Meeting:   joinedMeeting(manager),
 		Appends:   manager,
 		PublicURL: cfg.PublicURL,
 		Interval:  cfg.ParsedJoinPointerInterval(),
