@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/fakeclock"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
@@ -100,6 +101,63 @@ func (s *slowFlightStore) StoreJoinedAgentFlight(id int64, sessionID string, fli
 	return s.JoinedStore.StoreJoinedAgentFlight(id, sessionID, flight)
 }
 
+// sleepyEnvoy is the rig's Envoy with each registry read and each send
+// taking real time, as a slow hub does.
+type sleepyEnvoy struct {
+	JoinedEnvoy
+	read, send time.Duration
+}
+
+func (e *sleepyEnvoy) Lookup(ctx context.Context, id string) (envoy.SessionInfo, error) {
+	time.Sleep(e.read)
+	return e.JoinedEnvoy.Lookup(ctx, id)
+}
+
+func (e *sleepyEnvoy) Send(ctx context.Context, request *envoy.SendRequest) (envoy.SendResult, error) {
+	time.Sleep(e.send)
+	return e.JoinedEnvoy.Send(ctx, request)
+}
+
+// TestTheLinesSpanIsRealTimeUnderTheWallClock fails if, under the wall clock
+// the unit gives its roster, the line's round does not lie inside the real
+// round: the acceptance step takes the round's start as at_mono_ns less
+// round_ms, two readings of two clocks, so both must be real time there. Each
+// rig test reads round_ms from its fake clock instead, where it is the fake
+// time the test moved and no real span, and such a line never reaches the
+// journal: only the unit's own hook writes there (main.go, voiceTiming).
+// The Envoy waits here are real, 40 ms for the read and 30 ms for the send,
+// and must lie inside the round as well.
+func TestTheLinesSpanIsRealTimeUnderTheWallClock(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	rig.record("m1")
+	rig.join("a1")
+	rig.say("m1", "one")
+	rig.roster.cfg.Envoy = &sleepyEnvoy{JoinedEnvoy: rig.envoy, read: 40 * time.Millisecond, send: 30 * time.Millisecond}
+	rig.roster.cfg.Clock = WallClock{}
+	log := &timingLog{}
+	rig.roster.cfg.Timing = log.write
+
+	before := monoclock.Read()
+	rig.round()
+	after := monoclock.Read()
+
+	line := log.only(t)
+	if line.number(t, "pointers") != 1 {
+		t.Fatalf("control: the round's line is %+v, want its 1 pointer", line)
+	}
+	registry, sends, round := line.number(t, "registry_ms"), line.number(t, "sends_ms"), line.number(t, "round_ms")
+	if registry < 40 || sends < 30 {
+		t.Errorf("registry_ms %d and sends_ms %d, want at least the 40 and 30 ms Envoy really took", registry, sends)
+	}
+	if registry+sends > round {
+		t.Errorf("registry_ms plus sends_ms is %d, over round_ms %d", registry+sends, round)
+	}
+	if start := line.at.Mono - round*int64(time.Millisecond); start < before || line.at.Mono > after {
+		t.Errorf("the line's round runs from %d to %d by CLOCK_MONOTONIC, want it inside the real round, %d to %d", start, line.at.Mono, before, after)
+	}
+}
+
 // TestARoundWritesEachAgentsPointerRoundLine fails if one agent's round does
 // not write its pointer_round line where that round ends, with the time it
 // waited on Envoy split as the acceptance step reads it: registry_ms the
@@ -158,6 +216,12 @@ func TestARoundWritesEachAgentsPointerRoundLine(t *testing.T) {
 			}
 			if got[0]+got[1] > 15000 {
 				t.Errorf("registry_ms plus sends_ms is %d, over R3's 15 s exception, in a round whose Envoy waits were %s", got[0]+got[1], tc.read+tc.store)
+			}
+			// The step fails a line whose Envoy waits are longer than its
+			// whole round: the read and the sends run one after the other
+			// inside the round, never beside it (roundOf).
+			if got[0]+got[1] > got[2] {
+				t.Errorf("registry_ms plus sends_ms is %d, over round_ms %d: the acceptance step fails such a line", got[0]+got[1], got[2])
 			}
 			if line.at.Mono < before || line.at.Mono > after {
 				t.Errorf("the line's at_mono_ns %d is outside the round's own %d..%d", line.at.Mono, before, after)
@@ -264,6 +328,93 @@ func TestTheEndHooksSenderWritesALine(t *testing.T) {
 	got := [3]int64{line.number(t, "registry_ms"), line.number(t, "sends_ms"), line.number(t, "round_ms")}
 	if want := [3]int64{0, 2000, 2000}; got != want {
 		t.Errorf("the hook's registry_ms, sends_ms and round_ms are %v, want %v", got, want)
+	}
+}
+
+// TestASendLockWaitShowsInRoundMsAlone fails if the wait for the agent's
+// send lock counts as a wait on Envoy. The end hook's sender holds the lock
+// while Envoy holds its last pointer for 20 s; the round for the same agent
+// waits on that lock, and when it gets it the pointer has landed, so the
+// round sends nothing. Its line shows the 20 s in round_ms and none of it in
+// sends_ms, and the hook's line shows the 20 s in its own sends_ms, where
+// Envoy spent it.
+func TestASendLockWaitShowsInRoundMsAlone(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	rig.record("m1")
+	rig.join("a1")
+	rig.say("m1", "one")
+	rig.round()
+	rig.say("m1", "two")
+	rig.endWrite("m1")
+	log := &timingLog{}
+	rig.roster.cfg.Timing = log.write
+
+	hookSend, hookRelease := rig.envoy.holdNextSendTo("a1")
+	hookDone := make(chan struct{})
+	go func() { defer close(hookDone); rig.roster.SessionEnded(context.Background(), "m1") }()
+	<-hookSend
+	read, readRelease := rig.envoy.holdNextLookupOf("a1")
+	roundDone := make(chan struct{})
+	go func() { defer close(roundDone); rig.round() }()
+	<-read
+	close(readRelease)
+	// The round goes on to the send lock the hook holds; nothing it does
+	// before it waits on the network. The hook's send cannot return before
+	// it is let go, so the round cannot get the lock before then either.
+	time.Sleep(100 * time.Millisecond)
+	rig.clock.Advance(20 * time.Second)
+	close(hookRelease)
+	<-hookDone
+	<-roundDone
+
+	lines := map[string]pointerRoundLine{}
+	for _, line := range log.all(t) {
+		if line.sessionID == "m1" && line.kv["agent"] == "a1" && line.number(t, "pointers") == 1 {
+			lines["hook"] = line
+		} else {
+			lines["round"] = line
+		}
+	}
+	if len(lines) != 2 || len(log.all(t)) != 2 {
+		t.Fatalf("control: the roster wrote %+v, want the hook's line with its last pointer and the round's line", log.all(t))
+	}
+	if hook := lines["hook"]; hook.number(t, "sends_ms") != 20000 {
+		t.Errorf("the hook's sends_ms is %d, want 20000: Envoy held its send 20 s", hook.number(t, "sends_ms"))
+	}
+	round := lines["round"]
+	if round.number(t, "pointers") != 0 || round.number(t, "round_ms") < 20000 {
+		t.Fatalf("control: the round's line is %+v, want no pointer and the 20 s it waited for the lock in round_ms", round)
+	}
+	if got := round.number(t, "sends_ms"); got != 0 {
+		t.Errorf("the round's sends_ms is %d, want 0: it waited on the hook's send lock, not on Envoy, and sent nothing", got)
+	}
+}
+
+// TestARefusedSendCountsNoPointer fails if a send Envoy refused counts in
+// pointers: the acceptance step reads pointers as the pointers Envoy holds.
+// The time the refused send waited counts in sends_ms all the same.
+func TestARefusedSendCountsNoPointer(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	rig.record("m1")
+	rig.join("a1")
+	rig.say("m1", "one")
+	hub := newBudgetEnvoy(rig)
+	hub.storeTakes("a1", 3*time.Second)
+	rig.roster.cfg.Envoy = hub
+	rig.envoy.fails(errEnvoyDown)
+	log := &timingLog{}
+	rig.roster.cfg.Timing = log.write
+
+	rig.round()
+
+	if sends := hub.sendsTo("a1"); len(sends) != 1 {
+		t.Fatalf("control: a1 got %d sends, want the one Envoy refuses", len(sends))
+	}
+	line := log.only(t)
+	if line.number(t, "pointers") != 0 || line.number(t, "sends_ms") != 3000 {
+		t.Errorf("the line of a round whose one send Envoy refused is %+v, want pointers 0 and the 3000 ms it waited", line)
 	}
 }
 

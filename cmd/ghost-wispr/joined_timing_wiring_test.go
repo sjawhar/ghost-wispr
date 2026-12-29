@@ -7,11 +7,11 @@ import (
 	"testing"
 )
 
-// rosterTimingArgs names the last argument of each startJoinedAgents call in
-// src, the roster's Timing hook: the callee's name when it is a call, as in
-// voiceTiming(appLogger), and the expression's own text when it is a name,
-// as in nil.
-func rosterTimingArgs(t *testing.T, name string, src any) []string {
+// rosterTimingArgs names one argument of each startJoinedAgents call in src,
+// counted from the last (fromEnd 0 is the Timing hook, 1 the clock): the
+// callee's name when it is a call, as in voiceTiming(appLogger), and the
+// expression's own text when it is a name, as in nil.
+func rosterTimingArgs(t *testing.T, name string, src any, fromEnd int) []string {
 	t.Helper()
 	file, err := parser.ParseFile(token.NewFileSet(), name, src, 0)
 	if err != nil {
@@ -23,10 +23,10 @@ func rosterTimingArgs(t *testing.T, name string, src any) []string {
 		if !ok {
 			return true
 		}
-		if fn, ok := call.Fun.(*ast.Ident); !ok || fn.Name != "startJoinedAgents" || len(call.Args) == 0 {
+		if fn, ok := call.Fun.(*ast.Ident); !ok || fn.Name != "startJoinedAgents" || len(call.Args) <= fromEnd {
 			return true
 		}
-		switch last := call.Args[len(call.Args)-1].(type) {
+		switch last := call.Args[len(call.Args)-1-fromEnd].(type) {
 		case *ast.CallExpr:
 			if fn, ok := last.Fun.(*ast.Ident); ok {
 				args = append(args, fn.Name+"()")
@@ -48,15 +48,25 @@ func rosterTimingArgs(t *testing.T, name string, src any) []string {
 // reach the journal only through that writer, as every voice timing line
 // does. The wiring test reads the lines through a hook of its own, so it
 // passes whatever main.go hands over; this reads what main.go hands over.
-// The control is a unit that passes nil, which the same reading must name.
+//
+// It fails too if the unit gives its roster a clock of its own: nil is the
+// wall clock, and a line's round_ms is read from the roster's clock while
+// its at_mono_ns is CLOCK_MONOTONIC, which the driver subtracts one from the
+// other, so both must be real time. The controls are a unit that passes nil
+// for the hook and one that passes a clock, which the same reading must name.
 func TestTheUnitGivesItsRosterTheVoiceTimingLog(t *testing.T) {
 	runParallel(t)
-	control := rosterTimingArgs(t, "control.go", "package main\nfunc f() { startJoinedAgents(manager, store, agents, &cfg, voiceEnvoy, nil, nil) }\n")
-	if len(control) != 1 || control[0] != "nil" {
-		t.Fatalf("control: a unit that gives its roster no Timing hook reads as %q, want [nil]", control)
+	control := "package main\nfunc f() { startJoinedAgents(manager, store, agents, &cfg, voiceEnvoy, clock, nil) }\n"
+	if got := rosterTimingArgs(t, "control.go", control, 0); len(got) != 1 || got[0] != "nil" {
+		t.Fatalf("control: a unit that gives its roster no Timing hook reads as %q, want [nil]", got)
 	}
-	got := rosterTimingArgs(t, "main.go", nil)
-	if len(got) != 1 || got[0] != "voiceTiming()" {
+	if got := rosterTimingArgs(t, "control.go", control, 1); len(got) != 1 || got[0] != "clock" {
+		t.Fatalf("control: a unit that gives its roster a clock of its own reads as %q, want [clock]", got)
+	}
+	if got := rosterTimingArgs(t, "main.go", nil, 0); len(got) != 1 || got[0] != "voiceTiming()" {
 		t.Errorf("main.go builds its roster with the Timing hooks %q, want one call, given voiceTiming(...)", got)
+	}
+	if got := rosterTimingArgs(t, "main.go", nil, 1); len(got) != 1 || got[0] != "nil" {
+		t.Errorf("main.go builds its roster with the clocks %q, want nil, the wall clock: round_ms must be real time beside at_mono_ns", got)
 	}
 }
