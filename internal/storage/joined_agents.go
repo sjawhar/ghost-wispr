@@ -20,10 +20,27 @@ type JoinedAgent struct {
 	Title       string // its Envoy session title; "" until a lookup reads one
 	SessionID   string // the recorder session it listens to; "" while it waits for the next
 	JoinedAt    time.Time
-	LeftAt      time.Time    // zero while the join is open
-	LeaveReason string       // LeaveMessage, LeaveMeetingEnded or LeaveSessionGone
-	SinceMs     int64        // the to_ms of its last pointer in SessionID; 0 before its first
-	Owed        *OwedPointer // the last pointer the unit still owes it; nil when none
+	LeftAt      time.Time      // zero while the join is open
+	LeaveReason string         // LeaveMessage, LeaveMeetingEnded or LeaveSessionGone
+	SinceMs     int64          // the to_ms of its last pointer in SessionID; 0 before its first
+	Owed        *OwedPointer   // the last pointer the unit still owes it; nil when none
+	Flight      *PointerFlight // the pointer whose send is out; nil when none is
+}
+
+// PointerFlight is the pointer one send has out for a join, written on the
+// join's row before the send and cleared when its answer lands it. The row
+// is the only record of a flight: the sender that runs next for the agent
+// rebuilds the same idempotency key and the same message from it, and sends
+// it again before anything newer, however the first send ended. It holds the
+// fields of that key which the row does not hold already — the agent, the
+// meeting and the join itself are the row's own columns — beside the line
+// count, which the key leaves out and which no later read can find again
+// once a refinement has rewritten the lines' times.
+type PointerFlight struct {
+	SinceMs int64
+	ToMs    int64
+	Lines   int
+	Ended   bool // the pointer is the one that says the join is over
 }
 
 // OwedPointer is the range of a last pointer whose send has not reached Envoy
@@ -44,7 +61,7 @@ const (
 // leaveReasons are the reasons a join ends, as a row keeps them.
 var leaveReasons = []string{LeaveMessage, LeaveMeetingEnded, LeaveSessionGone}
 
-const joinedAgentColumns = `id, agent, title, session_id, joined_at, left_at, leave_reason, since_ms, owed, owed_since_ms, owed_to_ms, owed_lines`
+const joinedAgentColumns = `id, agent, title, session_id, joined_at, left_at, leave_reason, since_ms, owed, owed_since_ms, owed_to_ms, owed_lines, flight, flight_since_ms, flight_to_ms, flight_lines, flight_ended`
 
 // MessageOrder is where a JOIN or LEAVE stands in the Envoy listener's
 // stream: on one StreamID a higher Seq was sent later. The zero value is a
@@ -202,9 +219,78 @@ func (s *SQLiteStore) NoteJoinedAgentPointer(id int64, toMs int64) error {
 	return nil
 }
 
+// clearedFlight is the SET of an UPDATE that drops a join's flight: no
+// pointer of it goes anywhere, and whatever its send did reaches nobody.
+const clearedFlight = `flight = 0, flight_since_ms = 0, flight_to_ms = 0, flight_lines = 0, flight_ended = 0`
+
+// ClearJoinedAgentFlight drops the flight of join id. Its callers are the
+// ends that leave no listener: a LEAVE message, an unbind and an agent Envoy
+// reports gone clear the flight of a join that had already ended, which
+// their own writes do not reach.
+func (s *SQLiteStore) ClearJoinedAgentFlight(id int64) error {
+	if _, err := s.db.Exec(`UPDATE joined_agents SET `+clearedFlight+` WHERE id = ?`, id); err != nil {
+		return fmt.Errorf("clear the flight of join %d: %w", id, err)
+	}
+	return nil
+}
+
+// StoreJoinedAgentFlight writes on join id the pointer whose send is about to
+// go, and reports whether the join still listens to recorder session
+// sessionID. The flight names its meeting through the row, so one written
+// for a meeting the row no longer names could be neither landed nor cleared;
+// a caller that is told false sends nothing. It writes the flight whether
+// the join is open or over: the last pointer goes after the join ended.
+func (s *SQLiteStore) StoreJoinedAgentFlight(id int64, sessionID string, flight PointerFlight) (bool, error) {
+	result, err := s.db.Exec(`UPDATE joined_agents
+		SET flight = 1, flight_since_ms = ?, flight_to_ms = ?, flight_lines = ?, flight_ended = ?
+		WHERE id = ? AND session_id = ? AND session_id != ''`,
+		flight.SinceMs, flight.ToMs, flight.Lines, flight.Ended, id, sessionID)
+	if err != nil {
+		return false, fmt.Errorf("store the flight of join %d in recorder session %s: %w", id, sessionID, err)
+	}
+	stored, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("store the flight of join %d in recorder session %s: %w", id, sessionID, err)
+	}
+	return stored > 0, nil
+}
+
+// LandJoinedAgentPointer records that Envoy stored the pointer the join's
+// flight names, from sinceMs to toMs of recorder session sessionID: in one
+// statement it moves the join's cursor to where that range ends and clears
+// the flight, and it reports whether it matched the stored flight.
+//
+// It matches the flight, not an open join (ruling V1): a join that ended
+// while its send was out — its meeting ended, and an end for the meeting
+// keeps the flight — would otherwise keep that flight for ever, and the
+// sender that runs next would send its pointer again before the last one. An
+// answer that names another range, another meeting, or a flight that is
+// already over lands nothing, so no cursor moves past a range nobody sent.
+func (s *SQLiteStore) LandJoinedAgentPointer(id int64, sessionID string, sinceMs, toMs int64) (bool, error) {
+	result, err := s.db.Exec(`UPDATE joined_agents SET since_ms = ?, `+clearedFlight+`
+		WHERE id = ? AND session_id = ? AND flight != 0 AND flight_since_ms = ? AND flight_to_ms = ?`,
+		toMs, id, sessionID, sinceMs, toMs)
+	if err != nil {
+		return false, fmt.Errorf("land the pointer of join %d in recorder session %s: %w", id, sessionID, err)
+	}
+	landed, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("land the pointer of join %d in recorder session %s: %w", id, sessionID, err)
+	}
+	return landed > 0, nil
+}
+
 // EndJoinedAgent ends an open join at at, with reason, and owes it the last
 // pointer owed, unless nil. It changes nothing once the join has ended, so
 // two ends of one join leave one leave time and one owed pointer.
+//
+// An end for a meeting that ended keeps the join's flight: the pointer whose
+// send was out when the meeting ended goes again, under its own key, before
+// the last pointer. For the other two reasons nobody is listening any more,
+// so the flight goes, in a statement of its own and with no left_at IS NULL:
+// an agent read as gone after its join had ended ends nothing here, and its
+// flight must go all the same. The two statements are one transaction, so a
+// join is never ended with a flight that belongs to neither state.
 func (s *SQLiteStore) EndJoinedAgent(id int64, at time.Time, reason string, owed *OwedPointer) error {
 	if !slices.Contains(leaveReasons, reason) {
 		return fmt.Errorf("end join %d: %q is no reason a join ends", id, reason)
@@ -214,11 +300,23 @@ func (s *SQLiteStore) EndJoinedAgent(id int64, at time.Time, reason string, owed
 	if owed != nil {
 		sinceMs, toMs, lines = owed.SinceMs, owed.ToMs, owed.Lines
 	}
-	_, err := s.db.Exec(`UPDATE joined_agents
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("end join %d: %w", id, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`UPDATE joined_agents
 		SET left_at = ?, leave_reason = ?, owed = ?, owed_since_ms = ?, owed_to_ms = ?, owed_lines = ?
 		WHERE id = ? AND left_at IS NULL`,
-		at.UTC().Format(time.RFC3339Nano), reason, owed != nil, sinceMs, toMs, lines, id)
-	if err != nil {
+		at.UTC().Format(time.RFC3339Nano), reason, owed != nil, sinceMs, toMs, lines, id); err != nil {
+		return fmt.Errorf("end join %d: %w", id, err)
+	}
+	if reason != LeaveMeetingEnded {
+		if _, err := tx.Exec(`UPDATE joined_agents SET `+clearedFlight+` WHERE id = ?`, id); err != nil {
+			return fmt.Errorf("end join %d: %w", id, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("end join %d: %w", id, err)
 	}
 	return nil
@@ -242,11 +340,11 @@ func (s *SQLiteStore) CheckJoinedAgent(id int64, sessionID string) error {
 // UnbindJoinedAgent ends join id as one that heard no meeting, at at with
 // LeaveSessionGone, unless it is no longer bound to sessionID: its agent went
 // away before that meeting began, so no page may list it there. It clears the
-// binding, the cursor and any owed last pointer, and reports whether it
-// changed the row.
+// binding, the cursor, any owed last pointer and any flight, and reports
+// whether it changed the row.
 func (s *SQLiteStore) UnbindJoinedAgent(id int64, sessionID string, at time.Time) (bool, error) {
 	result, err := s.db.Exec(`UPDATE joined_agents
-		SET session_id = '', since_ms = 0, left_at = ?, leave_reason = ?, owed = 0, owed_since_ms = 0, owed_to_ms = 0, owed_lines = 0
+		SET session_id = '', since_ms = 0, left_at = ?, leave_reason = ?, owed = 0, owed_since_ms = 0, owed_to_ms = 0, owed_lines = 0, `+clearedFlight+`
 		WHERE id = ? AND session_id = ? AND session_id != ''`,
 		at.UTC().Format(time.RFC3339Nano), LeaveSessionGone, id, sessionID)
 	if err != nil {
@@ -259,14 +357,16 @@ func (s *SQLiteStore) UnbindJoinedAgent(id int64, sessionID string, at time.Time
 	return unbound > 0, nil
 }
 
-// LeaveJoinedAgent ends agent's open join at at with LeaveMessage, writes
-// order as its newest in the same transaction, and reports whether it ended
-// one. It owes no last pointer: the agent asked to leave, so it needs no word
-// of the lines it did not wait for.
+// LeaveJoinedAgent ends agent's open join at at with LeaveMessage, clears
+// any flight of it, writes order as its newest in the same transaction, and
+// reports whether it ended one. It owes no last pointer, and the pointer
+// whose send was out reaches the agent or does not: the agent asked to
+// leave, so it needs no word of the lines it did not wait for.
 func (s *SQLiteStore) LeaveJoinedAgent(agent string, at time.Time, order MessageOrder) (bool, error) {
 	var ended int64
 	err := s.withJoinOrder(agent, order, func(tx *sql.Tx) error {
-		result, err := tx.Exec(`UPDATE joined_agents SET left_at = ?, leave_reason = ? WHERE agent = ? AND left_at IS NULL`,
+		result, err := tx.Exec(`UPDATE joined_agents SET left_at = ?, leave_reason = ?, `+clearedFlight+`
+			WHERE agent = ? AND left_at IS NULL`,
 			at.UTC().Format(time.RFC3339Nano), LeaveMessage, agent)
 		if err != nil {
 			return err
@@ -313,8 +413,11 @@ func scanJoinedAgent(row interface{ Scan(...any) error }) (JoinedAgent, error) {
 	var leftAt sql.NullString
 	var owed bool
 	var pointer OwedPointer
+	var out bool
+	var flight PointerFlight
 	if err := row.Scan(&agent.ID, &agent.Agent, &agent.Title, &agent.SessionID, &joinedAt, &leftAt, &agent.LeaveReason,
-		&agent.SinceMs, &owed, &pointer.SinceMs, &pointer.ToMs, &pointer.Lines); err != nil {
+		&agent.SinceMs, &owed, &pointer.SinceMs, &pointer.ToMs, &pointer.Lines,
+		&out, &flight.SinceMs, &flight.ToMs, &flight.Lines, &flight.Ended); err != nil {
 		return JoinedAgent{}, fmt.Errorf("read a joined agent: %w", err)
 	}
 	var err error
@@ -328,6 +431,9 @@ func scanJoinedAgent(row interface{ Scan(...any) error }) (JoinedAgent, error) {
 	}
 	if owed {
 		agent.Owed = &pointer
+	}
+	if out {
+		agent.Flight = &flight
 	}
 	return agent, nil
 }
