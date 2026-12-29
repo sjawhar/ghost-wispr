@@ -1,0 +1,146 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+// fileIssue runs one file_issue call with the arguments given, and returns the
+// result with the writer and the record it ran against.
+func fileIssue(t *testing.T, args string) (Result, *actWriter, *actStore) {
+	t.Helper()
+	writer, store := &actWriter{}, &actStore{}
+	set := New(&Config{Writer: writer, Store: store})
+	result := set.Run(context.Background(), Call{ID: "call-1", Name: "file_issue", Args: json.RawMessage(args),
+		SessionID: "meeting-1", Exchange: 1, At: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)})
+	return result, writer, store
+}
+
+// The request line the unit writes under every act of this session.
+const titleOnlyRequestLine = "written by Ghost Wispr at the request of a person in the meeting, in the meeting of 2026-01-02"
+
+// A project key and a title file the issue, with nothing else said about it.
+// Dispatch takes an issue whose description is empty (measured on SMOKE-299,
+// 2026-12-29), so the description is the request line alone.
+func TestFileIssueFilesOnAProjectAndATitleAlone(t *testing.T) {
+	result, writer, store := fileIssue(t, `{"project":"TEST","title":"The kettle leaks"}`)
+	if result.Status != StatusOK {
+		t.Fatalf("result %+v; want a filed issue", result)
+	}
+	if len(writer.issues) != 1 || writer.issues[0].Project != "TEST" || writer.issues[0].Title != "The kettle leaks" {
+		t.Fatalf("Dispatch writes %+v; want one issue in TEST titled %q", writer.issues, "The kettle leaks")
+	}
+	if writer.issues[0].Body != titleOnlyRequestLine {
+		t.Fatalf("description %q; want the request line alone", writer.issues[0].Body)
+	}
+	if len(store.rows) != 1 || store.rows[0].Status != string(StatusOK) || store.rows[0].Text != titleOnlyRequestLine {
+		t.Fatalf("record %+v; want one ok write row holding the request line", store.rows)
+	}
+	// Control: the same call without a title is refused and writes nothing, so
+	// the pass above is not a unit that admits every call.
+	t.Run("control: no title", func(t *testing.T) {
+		result, writer, _ := fileIssue(t, `{"project":"TEST","title":""}`)
+		if result.Status != StatusRefused || len(writer.issues) != 0 {
+			t.Fatalf("result %+v, writes %+v; want a refusal and no write", result, writer.issues)
+		}
+	})
+}
+
+// The project stays required: a request that names none still gets the question.
+func TestFileIssueWithoutAProjectIsRefused(t *testing.T) {
+	result, writer, store := fileIssue(t, `{"title":"The kettle leaks","body":"It drips in the kitchen."}`)
+	if result.Status != StatusRefused || len(writer.issues) != 0 {
+		t.Fatalf("result %+v, writes %+v; want a refusal and no write", result, writer.issues)
+	}
+	for i := range store.rows {
+		if store.rows[i].Kind == "write" && store.rows[i].Status != string(StatusRefused) {
+			t.Fatalf("record %+v; a refused call left a write row that is not refused", store.rows)
+		}
+	}
+	if !strings.Contains(strings.ToLower(result.reason), "project") {
+		t.Fatalf("refusal %q does not say a project is needed", result.reason)
+	}
+	// Control: the same call with a project files, so the refusal above is the
+	// missing project and not a unit that refuses every call.
+	t.Run("control: with a project", func(t *testing.T) {
+		result, writer, _ := fileIssue(t, `{"project":"TEST","title":"The kettle leaks","body":"It drips in the kitchen."}`)
+		if result.Status != StatusOK || len(writer.issues) != 1 {
+			t.Fatalf("result %+v, writes %+v; want one filed issue", result, writer.issues)
+		}
+	})
+}
+
+// What the room said about the issue reaches Dispatch unchanged, above the
+// request line.
+func TestFileIssueSendsAGivenDescriptionUnchanged(t *testing.T) {
+	const said = "It drips in the kitchen, and the floor is wet by noon."
+	_, writer, store := fileIssue(t, `{"project":"TEST","title":"The kettle leaks","body":"`+said+`"}`)
+	want := said + "\n\n" + titleOnlyRequestLine
+	if len(writer.issues) != 1 || writer.issues[0].Body != want {
+		t.Fatalf("description %+v; want %q", writer.issues, want)
+	}
+	if len(store.rows) != 1 || store.rows[0].Text != want {
+		t.Fatalf("record %+v; want the same text as Dispatch got", store.rows)
+	}
+	// Control: without that argument those words are in neither the issue nor
+	// the record, so the pass above reads the argument and not a fixed text.
+	t.Run("control: no description", func(t *testing.T) {
+		_, writer, store := fileIssue(t, `{"project":"TEST","title":"The kettle leaks"}`)
+		if len(writer.issues) != 1 || strings.Contains(writer.issues[0].Body, said) {
+			t.Fatalf("description %+v holds words nobody said", writer.issues)
+		}
+		if len(store.rows) != 1 || strings.Contains(store.rows[0].Text, said) {
+			t.Fatalf("record %+v holds words nobody said", store.rows)
+		}
+	})
+}
+
+// The arguments file_issue declares as required are the ones the unit refuses
+// without: a field the schema calls required and the unit admits without tells
+// the voice to ask for what it does not need, which is the question this
+// change removes.
+func TestFileIssueRequiresInItsSchemaWhatTheUnitRefusesWithout(t *testing.T) {
+	set := New(&Config{Writer: &actWriter{}, Store: &actStore{}})
+	var schema struct {
+		Properties map[string]json.RawMessage `json:"properties"`
+		Required   []string                   `json:"required"`
+	}
+	for _, fn := range set.Functions() {
+		if fn.Name == "file_issue" {
+			if err := json.Unmarshal(fn.Parameters, &schema); err != nil {
+				t.Fatalf("file_issue parameters: %v", err)
+			}
+		}
+	}
+	if len(schema.Properties) == 0 {
+		t.Fatal("file_issue declares no arguments; the set did not build its schema")
+	}
+	full := map[string]string{"project": "TEST", "title": "The kettle leaks", "body": "It drips.", "parent": "", "requester": "Ben"}
+	for name := range schema.Properties {
+		if _, ok := full[name]; !ok {
+			t.Fatalf("the test has no value for the declared argument %q", name)
+		}
+		without := map[string]string{}
+		for key, value := range full {
+			if key != name {
+				without[key] = value
+			}
+		}
+		args, err := json.Marshal(without)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, writer, _ := fileIssue(t, string(args))
+		required := slices.Contains(schema.Required, name)
+		switch {
+		case required && (result.Status != StatusRefused || len(writer.issues) != 0):
+			t.Errorf("%q is declared required, and the call without it was %s with writes %+v", name, result.Status, writer.issues)
+		case !required && result.Status != StatusOK:
+			t.Errorf("%q is not declared required, and the call without it was %s: %s", name, result.Status, result.Output)
+		}
+	}
+}

@@ -52,7 +52,7 @@ const WriteGuidance = "When a requested Dispatch write or undo has all required 
 func registerActHandlers(s *Set, cfg *Config) {
 	if cfg.Writer != nil {
 		definitions := []struct{ name, description, properties, required string }{
-			{"file_issue", "File an unassigned issue in a project. Supply requester only when the room identified the person who asked.", `"project":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"},"parent":{"type":"string"},"requester":{"type":"string"}`, `"project","title","body"`},
+			{"file_issue", "File an unassigned issue in a project. A project key and a title are enough: file at once, and do not ask the room for a description. Put what the room said about the issue in body, and leave body out when the room said nothing more. Supply requester only when the room identified the person who asked.", `"project":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"},"parent":{"type":"string"},"requester":{"type":"string"}`, `"project","title"`},
 			{"comment", "Write a comment on an issue. Supply requester only when the room identified the person who asked.", `"issue":{"type":"string"},"body":{"type":"string"},"requester":{"type":"string"}`, `"issue","body"`},
 			{"ask_person", "Open an ask for a person on an issue. Give the person's name as said in the room, or their email. If the match is missing or ambiguous, ask the room to clarify. Supply requester only when known.", `"issue":{"type":"string"},"person":{"type":"string","description":"The person's name as said in the room, or their email"},"question":{"type":"string"},"requester":{"type":"string"}`, `"issue","person","question"`},
 			{"put_notes", "Put a summary of this meeting on an issue. Supply requester only when known.", `"issue":{"type":"string"},"requester":{"type":"string"}`, `"issue"`},
@@ -136,8 +136,8 @@ func (s *Set) admitAct(ctx context.Context, c *Call) (a Act, refusal Result, ok 
 	}
 	switch a.Kind {
 	case "file_issue":
-		if a.Project == "" || a.Title == "" || a.Body == "" {
-			return Act{}, refusedResult("A project key, title and body are required."), false
+		if a.Project == "" || a.Title == "" {
+			return Act{}, refusedResult("A project key and a title are required."), false
 		}
 		var keys []string
 		if s.actConfig.ProjectKeys != nil {
@@ -481,9 +481,16 @@ func attribution(a *Act) string {
 	return "written by Ghost Wispr at the request of " + name + ", in the meeting of " + date.Format("2006-01-02")
 }
 
+// actText is what an act writes: what the room said, then the request line
+// under it. With nothing said, as in an issue filed on a title alone, the
+// request line is the whole text: an empty first paragraph would leave the
+// undo list without an excerpt of the act.
 func actText(a *Act, body string) string {
 	if a.Kind == "ask_person" {
 		body = a.For + ": " + body
+	}
+	if body == "" {
+		return attribution(a)
 	}
 	return body + "\n\n" + attribution(a)
 }
