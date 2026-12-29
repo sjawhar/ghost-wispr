@@ -383,3 +383,70 @@ func TestTheVoiceOfAMeetingGetsTheWordsThatMeetingKept(t *testing.T) {
 		})
 	}
 }
+
+// TestAVoiceOpenedAfterTheOldMeetingEndedGetsNoneOfItsWords fails if a wake
+// after the old meeting's end, and before the loop hears that end
+// (Loop.SessionEnded, which the session manager runs once it moved off the
+// meeting), opens the voice with the old meeting's words in its seed: with no
+// meeting current, or in the next meeting. The control wakes before the old
+// end: its seed holds them.
+func TestAVoiceOpenedAfterTheOldMeetingEndedGetsNoneOfItsWords(t *testing.T) {
+	const words = "Old meeting chose crimson."
+	const (
+		control   = "control: the wake comes before the old meeting's end"
+		noMeeting = "the wake comes after the old end, with no meeting current"
+		next      = "the wake comes in the next meeting"
+	)
+	for _, mode := range []string{control, noMeeting, next} {
+		t.Run(mode, func(t *testing.T) {
+			runParallel(t)
+			r := newFilingRig(t)
+			r.letStarts()
+			old, err := r.manager.ManualStartSession(t.Context(), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := nextOn(t, r.started, "start hook of the old meeting"); got != old {
+				t.Fatalf("control: the start hook ran for %s, want the old meeting %s", got, old)
+			}
+			r.handOn(t, r.hear(t, words))
+			if heard := nextOn(t, r.heard, "final handed to the voice"); !heard.Filed || heard.FiledIn != old {
+				t.Fatalf("control: the final reached the voice filed %v in %q, want filed in the old meeting %s", heard.Filed, heard.FiledIn, old)
+			}
+			want := old
+			if mode != control {
+				if err := r.manager.ForceEndSessionOf(t.Context(), old); err != nil {
+					t.Fatal(err)
+				}
+				want = ""
+			}
+			if mode == next {
+				nextID, err := r.manager.ManualStartSession(t.Context(), "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := nextOn(t, r.started, "start hook of the next meeting"); got != nextID {
+					t.Fatalf("control: the start hook ran for %s, want the next meeting %s", got, nextID)
+				}
+				want = nextID
+			}
+			opened, recent := r.wake(t)
+
+			if got := r.storedText(t, old); !slices.Equal(got, []string{words}) {
+				t.Fatalf("control: the old meeting stored %q, want %q", got, words)
+			}
+			if opened != want {
+				t.Fatalf("control: the wake opened the voice in %q, want %q", opened, want)
+			}
+			if mode == control {
+				if !slices.Contains(recent, words) {
+					t.Errorf("control: the old meeting's voice opened without its words in its seed: %q", recent)
+				}
+				return
+			}
+			if slices.Contains(recent, words) {
+				t.Errorf("a voice opened after the old meeting ended has the old meeting's words in its seed: %q", recent)
+			}
+		})
+	}
+}

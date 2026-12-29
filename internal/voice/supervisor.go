@@ -1160,15 +1160,23 @@ func sameSession(tk *talk, ex *loopExchange) bool {
 }
 
 // seedLocked is a new conversation's seed in sessionID: its saved
-// conversation and the last two minutes of the room (NewSeed).
+// conversation and the last two minutes of the room (NewSeed). It leaves out
+// the room's words filed in a session that is no longer the settled one: the
+// session manager moves off a session before it runs the session's end hook
+// (dropEndedSession), so a seed read between the two would carry the ended
+// meeting's words into the voice of whatever comes next.
 func (l *Loop) seedLocked(sessionID string) Seed {
 	var saved []SeedTurn
 	if sessionID != "" && sessionID == l.savedFor {
 		saved = l.saved
 	}
-	recent := make([]TurnText, len(l.recent))
-	for i, t := range l.recent {
-		recent[i] = t.TurnText
+	settled := l.sessionNow()
+	var recent []TurnText
+	for _, t := range l.recent {
+		if t.session != "" && t.session != settled && l.cfg.Session != nil {
+			continue
+		}
+		recent = append(recent, t.TurnText)
 	}
 	return NewSeed(saved, recent, l.now())
 }
