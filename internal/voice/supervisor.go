@@ -1701,6 +1701,17 @@ func (l *Loop) flushSaidLocked(ex *loopExchange) {
 		if !said.dirty && text == said.publishedText {
 			continue
 		}
+		// Words that left a row this flush has not reached yet wait for it.
+		// A close names a run's final owner by the speech's start, so the
+		// row these words left can be in a later exchange than the run
+		// (speechStartedLocked), and the exchanges are flushed in order.
+		// Writing the row here would make the split two writes, and the
+		// record would hold the words twice until the shortening came.
+		// That later flush takes this run into the shortening's own write
+		// (prepareSplitRestLocked).
+		if said.row == nil && l.originFlushesLaterLocked(ex, said.origin) {
+			continue
+		}
 		said.dirty = false
 		status := said.status
 		held := status == storage.VoiceDeliveryHeld
@@ -2792,6 +2803,35 @@ func (w *saidWrites) restLocked(add *saidAdd) {
 func (w *saidWrites) addLocked(add *saidAdd) {
 	w.writes = append(w.writes, saidWrite{rec: w.rec, tk: w.tk, sessionID: w.sessionID,
 		adds: []saidAdd{*add}})
+}
+
+// originFlushesLaterLocked reports whether row, the row a run's words left,
+// is held by a run of a later exchange of the same talk that still has a
+// write to make. The talk's exchanges are flushed in their own order
+// (closeTalkLocked, finishDeliveryLocked), so a later one's flush is still
+// to come, and it takes the waiting run into the write that shortens row.
+// It is false for a row no exchange holds, so no run waits for a write that
+// will never come.
+func (l *Loop) originFlushesLaterLocked(ex *loopExchange, row *loopRow) bool {
+	if row == nil || ex.talk == nil {
+		return false
+	}
+	after := false
+	for _, other := range ex.talk.exchanges {
+		if other == ex {
+			after = true
+			continue
+		}
+		if !after || !other.bound || other.deleted {
+			continue
+		}
+		for _, run := range other.said {
+			if run.row == row && run.dirty {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // prepareSplitRestLocked gives every run whose words left row the row it
