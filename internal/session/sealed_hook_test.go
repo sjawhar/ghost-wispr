@@ -1,0 +1,571 @@
+package session
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/storage"
+)
+
+// sealedState is what the sealed hook found when it ran.
+type sealedState struct {
+	sessionID string
+	status    string
+	lines     int
+	recording string
+	refining  int
+	endedHook int
+}
+
+// TestTheSessionSealedHookRunsOnceTheLinesCanNoLongerChange fails if the
+// sealed hook runs while a flush of the session has not stored its line, if
+// the session is not ended in the store when it runs, if the roster could
+// still take the session as the one recording, or if the refinement that
+// replaces the lines, or the session-ended hook, has started before it: the
+// last range of each join is fixed in the hook, over the lines the unit
+// stored. It breaks if the hook moves before the EndSession write, before
+// the wait for the flushes, or after the refinement starts.
+func TestTheSessionSealedHookRunsOnceTheLinesCanNoLongerChange(t *testing.T) {
+	store := newStoreMock()
+	recorder := &recorderMock{}
+	entered := make(chan struct{}, 1)
+	held := make(chan struct{})
+	var once sync.Once
+	store.appendHook = func() {
+		once.Do(func() {
+			entered <- struct{}{}
+			<-held
+		})
+	}
+	manager := NewManager(store, recorder, nil, nil, NewDetector(time.Hour), 0)
+	refining := make(chan string, 1)
+	manager.SetBatchTranscriber(batchTranscriberMock{transcript: "the refined line", calledPath: refining})
+	endedHook := make(chan string, 1)
+	manager.SetSessionEndedHook(func(sessionID string) { endedHook <- sessionID })
+	sealed := make(chan sealedState, 2)
+	manager.SetSessionSealedHook(func(sessionID string) error {
+		lines, err := store.GetSegments(sessionID)
+		if err != nil {
+			t.Errorf("the sealed hook could not read the lines: %v", err)
+		}
+		store.mu.Lock()
+		status := store.status[sessionID]
+		store.mu.Unlock()
+		// SettledSession takes the manager's lock: a hook called under it
+		// would not return.
+		sealed <- sealedState{
+			sessionID: sessionID,
+			status:    status,
+			lines:     len(lines),
+			recording: manager.SettledSession(),
+			refining:  len(refining),
+			endedHook: len(endedHook),
+		}
+		return nil
+	})
+
+	if err := manager.ensureSessionStarted(time.Now().UTC()); err != nil {
+		t.Fatalf("start session: %v", err)
+	}
+	sessionID := manager.currentSession()
+	manager.buffer.AddWords(spokenWord("the line the meeting ends on"))
+	flushed := make(chan error, 1)
+	go func() { flushed <- manager.flushBuffer() }()
+	<-entered
+
+	ended := make(chan error, 1)
+	go func() { ended <- manager.endCurrentSession(context.Background()) }()
+	select {
+	case state := <-sealed:
+		t.Fatalf("the sealed hook ran with %d lines stored while a flush still held its insert", state.lines)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(held)
+	if err := <-flushed; err != nil {
+		t.Fatalf("the held flush: %v", err)
+	}
+	if err := <-ended; err != nil {
+		t.Fatalf("end session: %v", err)
+	}
+
+	var state sealedState
+	select {
+	case state = <-sealed:
+	default:
+		t.Fatal("the sealed hook did not run on the end path")
+	}
+	if len(sealed) != 0 {
+		t.Errorf("the sealed hook ran %d times for one end; want once", 1+len(sealed))
+	}
+	if state.sessionID != sessionID {
+		t.Errorf("the sealed hook heard %q; want %q", state.sessionID, sessionID)
+	}
+	if state.lines != 1 {
+		t.Errorf("the sealed hook read %d lines; want the 1 the held flush stored", state.lines)
+	}
+	if state.status != "ended" {
+		t.Errorf("the session was %q when the hook ran; want it ended in the store", state.status)
+	}
+	if state.recording != "" {
+		t.Errorf("the manager still named %q as the session recording when the hook ran; want none", state.recording)
+	}
+	if state.refining != 0 || state.endedHook != 0 {
+		t.Errorf("when the hook ran the refinement had started %d times and the session-ended hook %d; want neither", state.refining, state.endedHook)
+	}
+	select {
+	case <-refining:
+	case <-time.After(2 * time.Second):
+		t.Error("the refinement never started after the hook")
+	}
+	select {
+	case <-endedHook:
+	case <-time.After(2 * time.Second):
+		t.Error("the session-ended hook never ran after the sealed one")
+	}
+	if err := manager.StopBackground(context.Background()); err != nil {
+		t.Fatalf("stop the background work: %v", err)
+	}
+}
+
+// TestTheSessionSealedHookRunsForAMeetingDiscardedAsTooShort fails if a
+// meeting with too few lines to keep reaches no sealed hook, or reaches one
+// after it was discarded: each join of it is still owed its last pointer,
+// and the hook is where the unit fixes it. It breaks if the hook moves below
+// the minimum-segments check.
+func TestTheSessionSealedHookRunsForAMeetingDiscardedAsTooShort(t *testing.T) {
+	store := newStoreMock()
+	manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 2)
+	sealed := make(chan string, 1)
+	status := make(chan string, 1)
+	manager.SetSessionSealedHook(func(sessionID string) error {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		sealed <- sessionID
+		status <- store.status[sessionID]
+		return nil
+	})
+	if err := manager.ensureSessionStarted(time.Now().UTC()); err != nil {
+		t.Fatalf("start session: %v", err)
+	}
+	sessionID := manager.currentSession()
+	manager.buffer.AddWords(spokenWord("one line only"))
+	if err := manager.flushBuffer(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	if err := manager.endCurrentSession(context.Background()); err != nil {
+		t.Fatalf("end session: %v", err)
+	}
+	select {
+	case got := <-sealed:
+		if got != sessionID {
+			t.Errorf("the sealed hook heard %q; want %q", got, sessionID)
+		}
+	default:
+		t.Fatal("the sealed hook did not run for a meeting discarded as too short")
+	}
+	if got := <-status; got != "ended" {
+		t.Errorf("the session was %q when the hook ran; want it ended, not yet discarded", got)
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if got := store.status[sessionID]; got != "discarded" {
+		t.Errorf("control: the short meeting is %q once the end returned; want it discarded", got)
+	}
+}
+
+// TestARefinementWaitsUntilTheSealedHookReportsTheLinesSealed fails if a
+// meeting's refinement starts while the sealed hook still reports that it
+// could not do its work with the lines, or never starts once the hook
+// reports it done. The roster of joined agents fixes each join's last range
+// in the hook, over the lines the unit stored; a refinement that replaced
+// them first would leave a last pointer counting the refined lines, and a
+// refinement that waited for ever would leave the meeting unrefined. It
+// breaks if the end starts the refinement whatever the hook answered, and if
+// the wait never calls the hook again.
+func TestARefinementWaitsUntilTheSealedHookReportsTheLinesSealed(t *testing.T) {
+	store := newStoreMock()
+	manager := NewManager(store, &recorderMock{}, nil, nil, NewDetector(time.Hour), 0)
+	refining := make(chan string, 1)
+	manager.SetBatchTranscriber(batchTranscriberMock{transcript: "the refined line", calledPath: refining})
+	var mu sync.Mutex
+	calls, failures := 0, 3
+	manager.SetSessionSealedHook(func(string) error {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		if calls <= failures {
+			if len(refining) != 0 {
+				t.Errorf("the refinement had started by the hook's call %d, which still reports the lines unsealed", calls)
+			}
+			return errors.New("the last ranges could not be fixed")
+		}
+		return nil
+	})
+	if err := manager.ensureSessionStarted(time.Now().UTC()); err != nil {
+		t.Fatalf("start session: %v", err)
+	}
+	manager.buffer.AddWords(spokenWord("the line the meeting ends on"))
+	if err := manager.flushBuffer(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	if err := manager.endCurrentSession(context.Background()); err != nil {
+		t.Fatalf("end session: %v", err)
+	}
+	select {
+	case <-refining:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the refinement never started once the sealed hook reported the lines sealed")
+	}
+	mu.Lock()
+	got := calls
+	mu.Unlock()
+	if got != failures+1 {
+		t.Errorf("the sealed hook ran %d times before the refinement started; want %d, the last of them reporting the lines sealed", got, failures+1)
+	}
+	if err := manager.StopBackground(context.Background()); err != nil {
+		t.Fatalf("stop the background work: %v", err)
+	}
+}
+
+// TestARefinementTheStopFindsWaitingForTheSealedHookDoesNotStart fails if
+// the stop starts a refinement whose sealed hook never reported the lines
+// sealed, or waits for one that never will. It breaks if the wait for the
+// hook does not end with the stop.
+func TestARefinementTheStopFindsWaitingForTheSealedHookDoesNotStart(t *testing.T) {
+	store := newStoreMock()
+	manager := NewManager(store, &recorderMock{}, nil, nil, NewDetector(time.Hour), 0)
+	refining := make(chan string, 1)
+	manager.SetBatchTranscriber(batchTranscriberMock{transcript: "the refined line", calledPath: refining})
+	called := make(chan struct{}, 16)
+	manager.SetSessionSealedHook(func(string) error {
+		select {
+		case called <- struct{}{}:
+		default:
+		}
+		return errors.New("the last ranges could not be fixed")
+	})
+	if err := manager.ensureSessionStarted(time.Now().UTC()); err != nil {
+		t.Fatalf("start session: %v", err)
+	}
+	manager.buffer.AddWords(spokenWord("the line the meeting ends on"))
+	if err := manager.flushBuffer(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	if err := manager.endCurrentSession(context.Background()); err != nil {
+		t.Fatalf("end session: %v", err)
+	}
+	// The end's own call, then one call of the wait: the refinement is
+	// waiting when the stop comes.
+	for range 2 {
+		select {
+		case <-called:
+		case <-time.After(30 * time.Second):
+			t.Fatal("the sealed hook was not called again while the refinement waited")
+		}
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- manager.StopBackground(context.Background()) }()
+	select {
+	case err := <-stopped:
+		if err != nil {
+			t.Fatalf("stop the background work: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the stop waited for a refinement whose lines are never sealed")
+	}
+	if len(refining) != 0 {
+		t.Error("the stop started the refinement of a meeting whose lines the sealed hook never reported sealed")
+	}
+}
+
+// TestALaterRefinementWaitsUntilTheSealedHookReportsTheLinesSealed fails if
+// RefineSession, which refines a session that ended long before (a
+// recording saved late, or a refinement tried again), replaces the
+// session's lines while the sealed hook still reports that it could not do
+// its work with them. An end that saved no recording starts no refinement,
+// so nothing else holds this one. It breaks if RefineSession refines without
+// asking the hook.
+func TestALaterRefinementWaitsUntilTheSealedHookReportsTheLinesSealed(t *testing.T) {
+	store := newStoreMock()
+	if err := store.CreateSession("sess-late", time.Now().UTC()); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	audioPath := filepath.Join(t.TempDir(), "sess-late.mp3")
+	if err := os.WriteFile(audioPath, []byte("recorded audio"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EndSession("sess-late", time.Now().UTC(), audioPath, ""); err != nil {
+		t.Fatalf("EndSession: %v", err)
+	}
+	manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0)
+	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
+	refining := make(chan string, 1)
+	manager.SetBatchTranscriber(batchTranscriberMock{transcript: "the refined line", calledPath: refining})
+	var mu sync.Mutex
+	calls, failures := 0, 2
+	manager.SetSessionSealedHook(func(string) error {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		if calls <= failures {
+			if len(refining) != 0 {
+				t.Errorf("the refinement had started by the hook's call %d, which still reports the lines unsealed", calls)
+			}
+			return errors.New("the last ranges could not be fixed")
+		}
+		return nil
+	})
+
+	if err := manager.RefineSession(context.Background(), "sess-late", audioPath, time.Time{}); err != nil {
+		t.Fatalf("RefineSession: %v", err)
+	}
+
+	mu.Lock()
+	got := calls
+	mu.Unlock()
+	if got != failures+1 {
+		t.Errorf("the sealed hook ran %d times before the refinement; want %d, the last of them reporting the lines sealed", got, failures+1)
+	}
+	if len(refining) != 1 {
+		t.Error("control: the refinement never ran once the sealed hook reported the lines sealed")
+	}
+}
+
+// TestARefinementThatWaitsForTheSealedHookIsMarkedWhenItsWaitBegins fails if
+// a refinement that waits for the sealed hook, at a meeting's end or in
+// RefineSession, is not marked waiting in the store before the wait calls
+// the hook again (Store.MarkRefinementSealWait): a stop during the wait then
+// leaves it pending, and no start runs it. It fails if the wait's end is not
+// recorded before the refinement's claim (Store.EndRefinementSealWait), also
+// when the claim is refused because the recording is gone: the next start
+// would take that refinement for one a stop cut off. It fails if a stop
+// during the wait ends the mark, or if a refinement the hook reports sealed
+// at once is marked.
+func TestARefinementThatWaitsForTheSealedHookIsMarkedWhenItsWaitBegins(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		later    bool // RefineSession, not the end's refinement
+		gone     bool // RefineSession names a recording the session no longer has
+		stop     bool // the stop comes during the wait
+		failures int
+	}{
+		{name: "end waits", failures: 1},
+		{name: "later refinement waits", later: true, failures: 1},
+		{name: "later refinement waits and its recording is gone", later: true, gone: true, failures: 1},
+		{name: "end waits and the stop comes", stop: true, failures: 1 << 30},
+		{name: "later refinement waits and the stop comes", later: true, stop: true, failures: 1 << 30},
+		{name: "end sealed at once"},
+		{name: "later refinement sealed at once", later: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newStoreMock()
+			manager := NewManager(store, &recorderMock{}, nil, nil, NewDetector(time.Hour), 0)
+			t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
+			refining := make(chan string, 1)
+			manager.SetBatchTranscriber(batchTranscriberMock{transcript: "the refined line", calledPath: refining})
+			var mu sync.Mutex
+			var logAtCall [][]string
+			called := make(chan struct{}, 16)
+			manager.SetSessionSealedHook(func(string) error {
+				log := store.sealWaits()
+				mu.Lock()
+				defer mu.Unlock()
+				logAtCall = append(logAtCall, log)
+				select {
+				case called <- struct{}{}:
+				default:
+				}
+				if len(logAtCall) <= tc.failures {
+					return errors.New("the last ranges could not be fixed")
+				}
+				return nil
+			})
+			var sessionID string
+			refined := make(chan error, 1)
+			if tc.later {
+				sessionID = "sess-late"
+				if err := store.CreateSession(sessionID, time.Now().UTC()); err != nil {
+					t.Fatalf("CreateSession: %v", err)
+				}
+				audioPath := filepath.Join(t.TempDir(), "sess-late.mp3")
+				if err := os.WriteFile(audioPath, []byte("recorded audio"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := store.EndSession(sessionID, time.Now().UTC(), audioPath, ""); err != nil {
+					t.Fatalf("EndSession: %v", err)
+				}
+				refine := audioPath
+				if tc.gone {
+					refine = audioPath + ".gone"
+				}
+				if tc.stop {
+					go func() { refined <- manager.RefineSession(context.Background(), sessionID, refine, time.Time{}) }()
+				} else if err := manager.RefineSession(context.Background(), sessionID, refine, time.Time{}); err != nil {
+					t.Fatalf("RefineSession: %v", err)
+				}
+			} else {
+				if err := manager.ensureSessionStarted(time.Now().UTC()); err != nil {
+					t.Fatalf("start session: %v", err)
+				}
+				sessionID = manager.currentSession()
+				manager.buffer.AddWords(spokenWord("the line the meeting ends on"))
+				if err := manager.flushBuffer(); err != nil {
+					t.Fatalf("flush: %v", err)
+				}
+				if err := manager.endCurrentSession(context.Background()); err != nil {
+					t.Fatalf("end session: %v", err)
+				}
+			}
+			mark, ended, claim := "mark "+sessionID, "end "+sessionID, "claim "+sessionID
+			want := []string{mark, ended, claim}
+			switch {
+			case tc.stop:
+				for range 2 { // the end's call, and one by the wait
+					select {
+					case <-called:
+					case <-time.After(30 * time.Second):
+						t.Fatal("control: the sealed hook was not called again while the refinement waited")
+					}
+				}
+				if err := manager.StopBackground(context.Background()); err != nil {
+					t.Fatalf("stop the background work: %v", err)
+				}
+				if tc.later {
+					select {
+					case err := <-refined:
+						if err != nil {
+							t.Fatalf("RefineSession, stopped during its wait: %v, want nil", err)
+						}
+					case <-time.After(30 * time.Second):
+						t.Fatal("RefineSession did not return once the stop came during its wait")
+					}
+				}
+				want = []string{mark}
+			case tc.gone:
+				if len(refining) != 0 {
+					t.Fatal("control: the refinement ran on a recording the session no longer has")
+				}
+			default:
+				select {
+				case <-refining:
+				case <-time.After(30 * time.Second):
+					t.Fatal("control: the refinement never started once the sealed hook reported the lines sealed")
+				}
+				if tc.failures == 0 {
+					want = []string{claim}
+				}
+			}
+			if got := store.sealWaits(); !slices.Equal(got, want) {
+				t.Fatalf("the store recorded %q, want %q", got, want)
+			}
+			if tc.failures != 1 {
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(logAtCall) < 2 || len(logAtCall[0]) != 0 || !slices.Equal(logAtCall[1], []string{mark}) {
+				t.Fatalf("the store had recorded %q by each call of the hook, want nothing by the first and the mark alone by the wait's call", logAtCall)
+			}
+		})
+	}
+}
+
+// TestAnEndOwesTheNextStartARefinementOnlyWhenItHasOne fails if a session's
+// end leaves the next start (storage.SQLiteStore.RecoverStaleRefinements) a
+// refinement retry it should not, or none when it should. An end with no
+// recording, or while batch transcription is off, starts no refinement, so
+// no refinement of it waits for the sealed lines or is refused by the stop:
+// when its sealed hook fails at the end, or when it ends once the stop has
+// run, its refinement must stay as the end left it, with no retry owed. The
+// start would make that refinement failed and owe it a retry that cannot
+// run. An end with both, whose refinement the stop refused, must be owed that
+// retry: before, one whose lines the hook reported sealed at once was not,
+// and its refinement stayed pending for good. It breaks if the end marks the
+// refinement's wait (MarkRefinementSealWait) before it checks that it has a
+// refinement to start, or does not mark a refinement the stop refused.
+func TestAnEndOwesTheNextStartARefinementOnlyWhenItHasOne(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		recording  bool   // the recorder saves the session's recording
+		batch      bool   // batch transcription is on
+		stopped    bool   // the stop has run when the session ends
+		sealed     bool   // the sealed hook reports the lines sealed at the end
+		refinement string // the refinement's status after the next start's recovery
+		owed       bool   // the next start owes the refinement one retry
+	}{
+		{name: "no recording, lines not sealed", batch: true, refinement: storage.RefinementNoAudio},
+		{name: "no batch transcription, lines not sealed", recording: true, refinement: storage.RefinementPending},
+		{name: "no recording, ended after the stop", batch: true, stopped: true, sealed: true, refinement: storage.RefinementNoAudio},
+		{name: "no batch transcription, ended after the stop", recording: true, stopped: true, sealed: true, refinement: storage.RefinementPending},
+		{name: "refused by the stop, lines sealed", recording: true, batch: true, stopped: true, sealed: true, refinement: storage.RefinementFailed, owed: true},
+		{name: "refused by the stop, lines not sealed", recording: true, batch: true, stopped: true, refinement: storage.RefinementFailed, owed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "ghost-wispr.db"))
+			if err != nil {
+				t.Fatalf("open store: %v", err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			var recorder Recorder
+			if tc.recording {
+				recorder = &recorderMock{recordingPath: filepath.Join(t.TempDir(), "meeting.mp3")}
+			}
+			manager := NewManager(store, recorder, nil, nil, NewDetector(time.Hour), 0)
+			t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
+			if tc.batch {
+				manager.SetBatchTranscriber(batchTranscriberMock{transcript: "the refined line"})
+			}
+			manager.SetSessionSealedHook(func(string) error {
+				if tc.sealed {
+					return nil
+				}
+				return errors.New("the last ranges could not be fixed")
+			})
+			id, err := manager.ManualStartSession(context.Background(), "")
+			if err != nil {
+				t.Fatalf("start session: %v", err)
+			}
+			if tc.stopped {
+				if err := manager.StopBackground(context.Background()); err != nil {
+					t.Fatalf("stop the background work: %v", err)
+				}
+			}
+			if err := manager.ForceEndSession(context.Background()); err != nil {
+				t.Fatalf("end session: %v", err)
+			}
+			// The stop: the end's background work ends before the store closes.
+			if err := manager.StopBackground(context.Background()); err != nil {
+				t.Fatalf("stop the background work: %v", err)
+			}
+
+			if err := store.RecoverStaleRefinements(); err != nil { // the next start
+				t.Fatalf("RecoverStaleRefinements: %v", err)
+			}
+			session, err := store.GetSession(id)
+			if err != nil {
+				t.Fatalf("GetSession: %v", err)
+			}
+			var resume string
+			if err := store.DB().QueryRow(`SELECT refinement_resume FROM sessions WHERE id = ?`, id).Scan(&resume); err != nil {
+				t.Fatalf("read refinement_resume: %v", err)
+			}
+			pending, exhausted, err := store.RefinementResumes()
+			if err != nil {
+				t.Fatalf("RefinementResumes: %v", err)
+			}
+			var want []string
+			if tc.owed {
+				want = []string{id}
+			}
+			if session.RefinementStatus != tc.refinement || !slices.Equal(pending, want) || len(exhausted) != 0 || (!tc.owed && resume != "") {
+				t.Fatalf("after the next start's recovery the refinement is %q with refinement_resume %q, and the start owes pending %v and exhausted %v; want %q, owed %v", session.RefinementStatus, resume, pending, exhausted, tc.refinement, want)
+			}
+		})
+	}
+}
