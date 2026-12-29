@@ -189,12 +189,9 @@ func TestBlockedAnnouncementMarkerDoesNotBlockVoiceOff(t *testing.T) {
 	if !light.lit() || r.count("answer_ready") != 1 {
 		t.Fatal("control: reply was not announced before marker write")
 	}
-	// The announcement's answer sound plays out while the marker write stays
-	// blocked, so that voice-off cuts none and the sound logs once.
-	r.waitSounds()
-	if n := r.count("answer_chime"); n != 1 {
-		t.Fatalf("the announcement played %d answer sounds, want one", n)
-	}
+	// Voice-off comes while the announcement's answer sound plays, and cuts
+	// it. The sound has logged by then, so the count below still sees it.
+	eventually(t, "the announcement's answer sound", func() bool { return r.count("answer_chime") == 1 })
 	enabled.Store(false)
 	stopped := make(chan struct{})
 	go func() { r.l.EnabledChanged(); close(stopped) }()
@@ -224,9 +221,9 @@ func TestBlockedAnnouncementMarkerDoesNotBlockVoiceOff(t *testing.T) {
 	if err := r.l.Deliver(context.Background(), m); err != nil {
 		t.Fatal(err)
 	}
-	r.waitSounds() // a second answer sound logs only once it plays
-	if r.count("answer_ready") != 1 || r.count("answer_chime") != 1 || light.lit() {
-		t.Fatalf("redelivery repeated the prior announcement: ready %d, sounds %d, light %v", r.count("answer_ready"), r.count("answer_chime"), light.lit())
+	r.oneAnswerSound("the announcement and its redelivery")
+	if r.count("answer_ready") != 1 || light.lit() {
+		t.Fatalf("redelivery repeated the prior announcement: ready %d, light %v", r.count("answer_ready"), light.lit())
 	}
 }
 
@@ -262,11 +259,7 @@ func TestRedGateClosesDuringReplyInsert(t *testing.T) {
 	if err := r.l.Deliver(context.Background(), m); err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, "answer after red gate reopens", func() bool { return r.count("answer_chime") == 1 })
-	r.waitSounds() // a second answer sound logs only once it plays
-	if n := r.count("answer_chime"); n != 1 {
-		t.Fatalf("the redelivery played %d answer sounds, want one", n)
-	}
+	r.oneAnswerSound("the redelivery after the red gate reopened")
 	if !light.lit() {
 		t.Fatal("redelivery did not announce")
 	}
@@ -351,11 +344,7 @@ func TestUnannouncedReplyRedeliveryRequiresConsent(t *testing.T) {
 			if err := r.l.Deliver(context.Background(), m); err != nil {
 				t.Fatal(err)
 			}
-			eventually(t, "answer sound after consent", func() bool { return r.count("answer_chime") == 1 })
-			r.waitSounds() // a second answer sound logs only once it plays
-			if n := r.count("answer_chime"); n != 1 {
-				t.Fatalf("the consented redelivery played %d answer sounds, want one", n)
-			}
+			r.oneAnswerSound("the consented redelivery")
 			rows = heldRows(rec)
 			if len(rows) != 1 || rows[0].AnnouncedAt == nil || !light.lit() {
 				t.Fatalf("open gate did not announce the reply: %+v", rows)

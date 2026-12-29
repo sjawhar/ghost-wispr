@@ -24,10 +24,9 @@ func TestFailedStoredReplyReadRedeliveryAnnouncesOnce(t *testing.T) {
 			t.Fatalf("redelivery %d: %v", i+1, err)
 		}
 	}
-	eventually(t, "answer sound", func() bool { return r.count("answer_chime") == 1 })
-	r.waitSounds() // a second answer sound logs only once it plays
-	if !light.lit() || len(light.callsCopy()) != 1 || r.count("answer_ready") != 1 || r.count("answer_chime") != 1 {
-		t.Fatalf("redeliveries should announce once: light calls %v, ready %d, sounds %d", light.callsCopy(), r.count("answer_ready"), r.count("answer_chime"))
+	r.oneAnswerSound("the redeliveries")
+	if !light.lit() || len(light.callsCopy()) != 1 || r.count("answer_ready") != 1 {
+		t.Fatalf("redeliveries should announce once: light calls %v, ready %d", light.callsCopy(), r.count("answer_ready"))
 	}
 }
 
@@ -54,10 +53,9 @@ func TestConcurrentRedeliveriesAnnounceStoredReplyOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	eventually(t, "answer sound", func() bool { return r.count("answer_chime") == 1 })
-	r.waitSounds() // a second answer sound logs only once it plays
-	if len(heldRows(rec)) != 1 || !light.lit() || len(light.callsCopy()) != 1 || r.count("answer_ready") != 1 || r.count("answer_chime") != 1 {
-		t.Fatalf("concurrent deliveries should announce once: light calls %v, ready %d, sounds %d", light.callsCopy(), r.count("answer_ready"), r.count("answer_chime"))
+	r.oneAnswerSound("the concurrent deliveries")
+	if len(heldRows(rec)) != 1 || !light.lit() || len(light.callsCopy()) != 1 || r.count("answer_ready") != 1 {
+		t.Fatalf("concurrent deliveries should announce once: light calls %v, ready %d", light.callsCopy(), r.count("answer_ready"))
 	}
 }
 
@@ -92,9 +90,8 @@ func TestStoredReplyAnnouncesAfterStoreRestart(t *testing.T) {
 			t.Fatalf("delivery after restart %d: %v", i+1, err)
 		}
 	}
-	eventually(t, "answer sound after restart", func() bool { return r.count("answer_chime") == 1 })
-	r.waitSounds() // a second answer sound logs only once it plays
-	if !light.lit() || len(light.callsCopy()) != 1 || r.count("answer_ready") != 1 || r.count("answer_chime") != 1 {
-		t.Fatalf("restart redeliveries should announce once: light calls %v, ready %d, sounds %d", light.callsCopy(), r.count("answer_ready"), r.count("answer_chime"))
+	r.oneAnswerSound("the deliveries after the restart")
+	if !light.lit() || len(light.callsCopy()) != 1 || r.count("answer_ready") != 1 {
+		t.Fatalf("restart redeliveries should announce once: light calls %v, ready %d", light.callsCopy(), r.count("answer_ready"))
 	}
 }

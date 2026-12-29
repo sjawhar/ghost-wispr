@@ -254,17 +254,15 @@ func TestLoopsClosedUnderAStalledJournalLeaveNoGoroutine(t *testing.T) {
 	if took := time.Since(start); took > loopCloseWait+time.Second {
 		t.Fatalf("20 loops took %v to close beside each other, past loopCloseWait of %v", took, loopCloseWait)
 	}
-	// A goroutine made since before that runs code of this module, but for a
-	// loop goroutine's way out, or that code of this module other than spawn
-	// made, is one the loops left (leftBehind): it fails at once. Any other
-	// only returns or waits in the standard library: Close returns once each
-	// goroutine of its loop has counted itself out (loopGoroutines.exit), and
-	// wg.Wait once each of wg's has called Done, a few instructions before it
-	// returns. Wait for those up to testWait, and then fail, so a goroutine
-	// left for good always fails. This cannot see a standard function given
-	// straight to spawn that returns late but within testWait. A goroutine
-	// that the held write holds never returns before this check, since the
-	// write returns only at letGo, which runs after it.
+	// A goroutine made since before that leftBehind reports is one the loops
+	// left: it fails at once. Any other only returns or waits in the standard
+	// library: Close returns once each goroutine of its loop has counted
+	// itself out (loopGoroutines.exit), and wg.Wait once each of wg's has
+	// called Done, a few instructions before it returns. Wait for those up to
+	// testWait, and then fail, so a goroutine left for good always fails. This
+	// cannot see a standard function given straight to spawn that returns late
+	// but within testWait. A goroutine that the held write holds never returns
+	// before this check: the write returns only at letGo, which runs after it.
 	for deadline := time.Now().Add(testWait); ; time.Sleep(time.Millisecond) {
 		var left, waiting []string
 		for id, stack := range goroutineStacks() {
@@ -318,6 +316,10 @@ func goroutineStacks() map[string]string {
 func leftBehind(stack string) bool {
 	const module = "github.com/sjawhar/ghost-wispr/"
 	const way = module + "internal/voice.(*loopGoroutines)."
+	wayOut := func(fn string) bool {
+		return fn == way+"exit" || fn == way+"idleIfDoneLocked" ||
+			fn == way+"spawn.func1" || strings.HasPrefix(fn, way+"spawn.func1.")
+	}
 	for _, line := range strings.Split(stack, "\n")[1:] { // [0] is "goroutine N [state]:"
 		if line == "" || strings.HasPrefix(line, "\t") {
 			continue
@@ -333,11 +335,7 @@ func leftBehind(stack string) bool {
 		if args := strings.LastIndexByte(line, '('); args >= 0 {
 			fn = line[:args]
 		}
-		switch {
-		case !strings.HasPrefix(fn, module):
-		case fn == way+"exit", fn == way+"idleIfDoneLocked",
-			fn == way+"spawn.func1", strings.HasPrefix(fn, way+"spawn.func1."):
-		default:
+		if strings.HasPrefix(fn, module) && !wayOut(fn) {
 			return true
 		}
 	}

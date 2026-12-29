@@ -173,6 +173,8 @@ func TestAnOutputIdle300msClosesAndTheResumeProceeds(t *testing.T) {
 				if stream.open.Load() {
 					t.Fatal("the microphone opened while the output's stream was open")
 				}
+				// The Output reads its idle time once for each frame it
+				// mixes, 10 ms now. The bound leaves room for a longer frame.
 				idle := stream.closed().Sub(stream.lastSound())
 				if idle < 300*time.Millisecond || idle > 400*time.Millisecond {
 					t.Fatalf("the output closed its stream %v after its last sound was written, want 300 ms", idle)

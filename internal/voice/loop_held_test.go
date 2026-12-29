@@ -156,11 +156,7 @@ func TestAReplyGoesInAsThinkingWithTheSoundAndLED2(t *testing.T) {
 	eventually(t, "answer context", func() bool {
 		return slices.ContainsFunc(c.contextsNow(), func(s string) bool { return strings.Contains(s, m.Text) })
 	})
-	eventually(t, "answer sound", func() bool { return r.count("answer_chime") == 1 })
-	r.waitSounds() // a second answer sound logs only once it plays
-	if n := r.count("answer_chime"); n != 1 {
-		t.Fatalf("the reply played %d answer sounds, want one", n)
-	}
+	r.oneAnswerSound("the reply")
 	r.clock.Advance(60 * time.Second)
 	if light.lit() {
 		t.Fatal("LED 2 still on after 60 seconds")
@@ -191,10 +187,7 @@ func TestTheSameMessageDeliveredTwiceIsHeldOnce(t *testing.T) {
 	if got := light.callsCopy(); len(got) != 1 {
 		t.Fatalf("duplicate flashed LED: %v", got)
 	}
-	r.waitSounds() // a second answer sound logs only once it plays
-	if got := r.count("answer_chime"); got != 1 {
-		t.Fatalf("answer sound played %d times", got)
-	}
+	r.oneAnswerSound("the reply and its duplicate")
 	var count int
 	for _, text := range c.contextsNow() {
 		if strings.Contains(text, m.Text) {
@@ -452,10 +445,6 @@ func TestALateAnswerIsHeldAndPlaysOnGoAhead(t *testing.T) {
 		t.Fatal("late answer did not light LED 2")
 	}
 	eventually(t, "late answer sound", func() bool { return r.count("answer_chime") == 1 })
-	r.waitSounds() // a second answer sound logs only once it plays
-	if n := r.count("answer_chime"); n != 1 {
-		t.Fatalf("the late answer played %d answer sounds, want one", n)
-	}
 	_, dropped := c.spoken()
 	if !slices.Contains(dropped, "The bridge is ready.") {
 		t.Fatalf("late audio was not dropped: %v", dropped)

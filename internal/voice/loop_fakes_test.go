@@ -1056,9 +1056,9 @@ func (r *loopRig) count(event string) int {
 // waitSounds returns once every sound the loop began has played out or
 // stopped. A sound logs its first frame (answer_chime for an answer sound)
 // before it ends, so a count after this misses none, where a count made at
-// once misses an answer sound queued behind another. A cut (a wake, a
-// session's end, a stop) drops a sound at once, and the sound may still log
-// after it: call this where none comes.
+// once misses an answer sound queued behind another. A cut (a wake, voice-off,
+// a session's end, a stop) drops a sound at once, and one that has not logged
+// may still do so after it: call this where no cut comes before a sound logs.
 func (r *loopRig) waitSounds() {
 	r.t.Helper()
 	eventually(r.t, "the loop's sounds to end", func() bool {
@@ -1066,6 +1066,18 @@ func (r *loopRig) waitSounds() {
 		defer r.l.mu.Unlock()
 		return len(r.l.sounds) == 0
 	})
+}
+
+// oneAnswerSound fails unless the loop played exactly one answer sound,
+// counted once every sound it began has ended (waitSounds). what names, in the
+// failure, what the sound is for.
+func (r *loopRig) oneAnswerSound(what string) {
+	r.t.Helper()
+	eventually(r.t, "the answer sound of "+what, func() bool { return r.count("answer_chime") > 0 })
+	r.waitSounds()
+	if n := r.count("answer_chime"); n != 1 {
+		r.t.Fatalf("%s played %d answer sounds, want one", what, n)
+	}
 }
 
 func (r *loopRig) waitTiming(events ...string) {
