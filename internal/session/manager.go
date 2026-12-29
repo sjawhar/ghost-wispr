@@ -437,11 +437,13 @@ func (m *Manager) flushBuffer() error {
 	sealed := m.sealedSession != "" && m.sealedSession == m.currentSessionID
 	// What this phase does with the words heard now: a switch over every
 	// phase, with no default, so a phase added later is decided here
-	// (phase.go).
-	splitAtClose := false
+	// (phase.go). Each case says whether the session takes the words: a
+	// phase no case names takes none, and panics below.
+	takesWords, splitAtClose := false, false
 	switch phase {
 	case PhaseNone, PhaseStarting, PhaseRecording, PhaseEndFailedRecording:
 		// The words are the current session's, or they open one.
+		takesWords = true
 	case PhaseEnding:
 		// Once the end has sealed the session, words stored now would land
 		// in an ended session. They stay in the buffer, and the end sorts
@@ -454,13 +456,23 @@ func (m *Manager) flushBuffer() error {
 			m.mu.Unlock()
 			return nil
 		}
-		splitAtClose = !m.capturePaused
+		takesWords, splitAtClose = true, !m.capturePaused
 	case PhaseEndFailedSealed:
 		// A failed end keeps the session sealed (ResumeCapture, pull
 		// request #347): the words heard since are the next session's, and
 		// wait in the buffer for an end of this one.
 		m.mu.Unlock()
 		return nil
+	}
+	if !takesWords {
+		// No case named this phase. It is a phase added without deciding
+		// what the words heard in it are, which
+		// TestEveryPhaseSwitchNamesEveryPhase fails on: this panics, as the
+		// other readers of the phase do (MeetingPhase,
+		// noSessionTakesWordsLocked), rather than store a meeting's words
+		// in whichever session is current, which is the mistake the phase
+		// type was made to stop.
+		panic(fmt.Sprintf("session: no rule for the words heard in %s", phase))
 	}
 	words := m.buffer.Flush()
 	if splitAtClose {
@@ -845,9 +857,10 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	}
 	// Whether this end owes the session a refinement: a recording to refine,
 	// batch transcription on, and no test session (ArmTestSessions). The
-	// end's own write then marks it (storage.OwesRefinement), so no exit or
-	// stop between that write and the refinement's claim, which alone clears
-	// the mark, leaves it pending with nothing to run it.
+	// end's own write then marks it (storage.OwesRefinement), so no exit and
+	// no stop between that write and the refinement's claim, which alone
+	// clears the mark while the session is still refined, leaves it pending
+	// with nothing to run it.
 	owesRefinement := m.batchTranscriber != nil && !test && strings.TrimSpace(end.audioPath) != ""
 	m.mu.Unlock()
 	var endOptions []storage.EndOption
@@ -1093,12 +1106,14 @@ func (m *Manager) runBatchRefinement(ctx context.Context, sessionID, audioPath s
 // hook, and waits while the hook reports an error, as an end's refinement
 // does (sealedForRefinement). If the stop comes first, neither the refinement
 // nor the summary runs. Before the hook, it marks the refinement owed
-// (Store.MarkRefinementSealWait), which only the refinement's claim clears:
-// a stop during the wait, a process exit, or a claim that fails leaves it
-// owed the next start's automatic retry. When that mark cannot be written,
-// it records the refinement failed, which the page offers Retry for, and
-// returns the error (failUnmarkedRefinement): it never waits, nor runs,
-// unmarked.
+// (Store.MarkRefinementSealWait), which only the refinement's claim clears
+// while the session is still refined: a stop during the wait, a process
+// exit, or a claim that fails leaves it owed the next start's automatic
+// retry, which that start's recovery writes in the mark's place
+// (storage.SQLiteStore.RecoverStaleRefinements). When that mark cannot be
+// written, it records the refinement failed, which the page offers Retry
+// for, and returns the error (failUnmarkedRefinement): it never waits, nor
+// runs, unmarked.
 func (m *Manager) RefineSession(ctx context.Context, sessionID, audioPath string, startedAt time.Time) error {
 	if strings.TrimSpace(audioPath) == "" {
 		return fmt.Errorf("session %s has no audio to refine", sessionID)
@@ -1164,7 +1179,9 @@ func (m *Manager) failUnmarkedRefinement(sessionID string, markErr error) error 
 // an error, waits for it as an end's refinement does (awaitSessionSealed). It
 // reports false when the stop came first. The refinement is marked owed
 // before it is called (RefineSession), so the wait leaves no mark to clear:
-// only the refinement's claim clears it.
+// only the refinement's claim clears it while the session is still refined,
+// and the next start's recovery replaces it with the automatic retry it then
+// owes (storage.SQLiteStore.RecoverStaleRefinements).
 func (m *Manager) sealedForRefinement(ctx context.Context, sessionID string) bool {
 	err := m.runSessionSealedHook(sessionID)
 	if err == nil {
@@ -1499,10 +1516,11 @@ func (m *Manager) SetRefinementWarningHook(hook func(sessionID, warning string))
 // does not start: it waits, and calls f again until f reports nil or the
 // stop comes (awaitSessionSealed). A refinement the stop finds waiting does
 // not start; it was marked owed before the wait began (the end's own write,
-// storage.OwesRefinement, or RefineSession's mark), and only its claim clears
-// that mark, so the next start owes that refinement one automatic retry,
-// which calls f first again. A later refinement of the session
-// (RefineSession) calls f first, and waits the same way.
+// storage.OwesRefinement, or RefineSession's mark), and only its claim
+// clears that mark while the session is still refined, so the next start
+// owes that refinement one automatic retry, which calls f first again. A
+// later refinement of the session (RefineSession) calls f first, and waits
+// the same way.
 //
 // f runs for a test session's end as well, which the meeting voice drops
 // itself. The roster of joined agents fixes each join's last range in f,
