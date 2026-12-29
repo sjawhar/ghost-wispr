@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
@@ -219,7 +221,7 @@ func (r *worldRecord) say(format string, args ...any) {
 func (r *worldRecord) logf(format string, args ...any) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.log = append(r.log, "    "+fmt.Sprintf(format, args...))
+	r.log = append(r.log, r.now().Format("15:04:05.000 ")+"    "+fmt.Sprintf(format, args...))
 }
 
 // next is the next place in the record.
@@ -569,12 +571,30 @@ func (e *worldEnvoy) store(r *envoy.SendRequest, left bool) {
 	}
 }
 
+// worldKeyNamespace is the namespace of the pointers' idempotency keys,
+// written here as the key's own name and not read from the code under test
+// (pointerNamespace), for the reason worldPointerKey gives.
+var worldKeyNamespace = uuid.NewSHA1(uuid.NameSpaceURL, []byte("https://github.com/sjawhar/ghost-wispr#join-pointer"))
+
+// worldPointerKey is the key a pointer of the join join must carry: a v5
+// UUID over the agent, the meeting, the join, both ends of the range and
+// whether the join is over, in that order.
+//
+// It is written here, from what the key must name, and not computed by
+// pointerKey. An expectation taken from the code under test cannot see that
+// code change: the KEY check read the key back through pointerKey itself,
+// and a cut that dropped the join from the key left every key still
+// resolving, so the check could not fail (the key cut of R6's controls).
+func worldPointerKey(agent, session string, join, since, to int64, ended bool) string {
+	return uuid.NewSHA1(worldKeyNamespace, fmt.Appendf(nil, "%s\x00%s\x00%d\x00%d\x00%d\x00%t", agent, session, join, since, to, ended)).String()
+}
+
 // joinOfKey is the joined_agents row whose pointer p is, read from its
-// idempotency key (pointerKey), which holds the row; 0 when no row of a world
-// gives that key.
+// idempotency key, which must name the row; 0 when the key is not the key of
+// any row's pointer over p's range.
 func joinOfKey(p *storedPointer) int64 {
 	for id := int64(1); id <= 4096; id++ {
-		if pointerKey(pointer{join: id, agent: p.agent, sessionID: p.session, since: p.since, to: p.to, ended: p.ended}) == p.key {
+		if worldPointerKey(p.agent, p.session, id, p.since, p.to, p.ended) == p.key {
 			return id
 		}
 	}
@@ -633,6 +653,7 @@ type worldMeeting struct {
 	// them, and refinedOrder the place in the record where it did.
 	refinedLines []int64
 	refinedOrder int
+	refinedAt    time.Time
 }
 
 // endFailed reports whether an end of the meeting failed and none has
@@ -956,7 +977,7 @@ func (w *world) seal(m *worldMeeting) {
 	for _, s := range segments {
 		m.refinedLines = append(m.refinedLines, s.Timestamp.UnixMilli())
 	}
-	m.refined, m.refinedOrder = true, w.rec.next()
+	m.refined, m.refinedOrder, m.refinedAt = true, w.rec.next(), w.clockNow()
 	w.say("refined %s", m.id)
 }
 
@@ -1690,6 +1711,75 @@ func (w *world) checkMeetingEnd(m *worldMeeting, stored []storedPointer) {
 	}
 }
 
+// timeline is the world's own account of what happened, for a world that
+// broke a rule: every meeting with the times of its start, its close, its
+// end, its seal and its refinement, the lines it stored before and after the
+// refinement; every join the store holds, with the meeting it was bound to
+// and when it ended; and every pointer Envoy stored, in order, with its
+// range. It answers, for a line in no pointer, which of the two came first:
+// the pointer's range or the refinement that replaced the line it names.
+func (w *world) timeline() string {
+	var b strings.Builder
+	at := func(t time.Time) string {
+		if t.IsZero() {
+			return "-"
+		}
+		return t.Format("15:04:05.000")
+	}
+	b.WriteString("meetings (start, close of a failed end, end, refinement, lines):\n")
+	for _, m := range w.meetings {
+		kind := ""
+		switch {
+		case m.test:
+			kind = " test session"
+		case m.orphan:
+			kind = " the start failed and its row stayed active"
+		case m.failedStart:
+			kind = " the start failed"
+		}
+		refined := "-"
+		if m.refined {
+			refined = fmt.Sprintf("%s (order %d), its lines after it %v", at(m.refinedAt), m.refinedOrder, m.refinedLines)
+		}
+		fmt.Fprintf(&b, "  %s%s start %s close %s end %s refined %s\n    lines as the room spoke them %v\n",
+			m.id, kind, at(m.start), at(m.closedAt), at(m.end), refined, m.lines)
+	}
+	b.WriteString("joins the store holds (agent, joined, meeting, left, reason, owed):\n")
+	rows, err := w.rig.store.OpenJoinedAgents()
+	if err != nil {
+		fmt.Fprintf(&b, "  read the open joins: %v\n", err)
+	}
+	for _, m := range w.meetings {
+		of, err := w.rig.store.JoinedAgentsOf(m.id)
+		if err != nil {
+			fmt.Fprintf(&b, "  read the joins of %s: %v\n", m.id, err)
+			continue
+		}
+		rows = append(rows, of...)
+	}
+	for i := range rows {
+		r := &rows[i]
+		owed := "-"
+		if r.Owed != nil {
+			owed = fmt.Sprintf("(%d,%d] %d lines", r.Owed.SinceMs, r.Owed.ToMs, r.Owed.Lines)
+		}
+		fmt.Fprintf(&b, "  join %d %s joined %s meeting %q left %s %q since_ms %d owed %s\n",
+			r.ID, r.Agent, at(r.JoinedAt), r.SessionID, at(r.LeftAt), r.LeaveReason, r.SinceMs, owed)
+	}
+	b.WriteString("the binds and ends of joins, as the rosters logged them:\n")
+	for _, line := range w.rec.lines() {
+		if strings.Contains(line, "listens to the meeting") || strings.Contains(line, "joined the meeting") || strings.Contains(line, "in the meeting") {
+			fmt.Fprintf(&b, "  %s\n", strings.TrimSpace(line))
+		}
+	}
+	b.WriteString("the pointers Envoy stored, in order:\n")
+	for _, p := range w.e.pointers() {
+		fmt.Fprintf(&b, "  order %d at %s to %s join %d of %s over (%d,%d] %d lines ended %v answered %v held %v\n",
+			p.order, at(p.at), p.agent, p.join, p.session, p.since, p.to, p.lines, p.ended, p.answered, p.held)
+	}
+	return b.String()
+}
+
 // worldsToRun is how many worlds run and the first one's seed.
 func worldsToRun(t *testing.T) (count, from int) {
 	count, from = 50, 1
@@ -1706,9 +1796,9 @@ func worldsToRun(t *testing.T) (count, from int) {
 }
 
 // runWorld runs the world of seed and gives back its problems, its record,
-// and how many meetings it held, how many it refined and how many pointers
-// Envoy stored.
-func runWorld(t *testing.T, seed int) (problems, record []string, meetings, refined, pointers int) {
+// its timeline, and how many meetings it held, how many it refined and how
+// many pointers Envoy stored.
+func runWorld(t *testing.T, seed int) (problems, record []string, timeline string, meetings, refined, pointers int) {
 	rng := rand.New(rand.NewPCG(uint64(seed), 1))
 	rig := newJoinRig(t, "")
 	rig.clock.Advance(3 * time.Hour)
@@ -1740,7 +1830,7 @@ func runWorld(t *testing.T, seed int) (problems, record []string, meetings, refi
 			refined++
 		}
 	}
-	return w.problems, rec.lines(), meetings, refined, len(e.pointers())
+	return w.problems, rec.lines(), w.timeline(), meetings, refined, len(e.pointers())
 }
 
 // TestRandomWorldsKeepTheRostersRules fails if any random world breaks a rule
@@ -1755,7 +1845,7 @@ func TestRandomWorldsKeepTheRostersRules(t *testing.T) {
 	var meetings, refined, pointers int
 	for seed := from; seed < from+count; seed++ {
 		t.Run(fmt.Sprintf("seed-%d", seed), func(t *testing.T) {
-			problems, record, m, r, p := runWorld(t, seed)
+			problems, record, timeline, m, r, p := runWorld(t, seed)
 			meetings, refined, pointers = meetings+m, refined+r, pointers+p
 			if len(problems) == 0 {
 				return
@@ -1766,7 +1856,7 @@ func TestRandomWorldsKeepTheRostersRules(t *testing.T) {
 					kinds[kind] = append(kinds[kind], seed)
 				}
 			}
-			t.Errorf("seed %d broke the roster's rules:\n%s", seed, strings.Join(problems, "\n"))
+			t.Errorf("seed %d broke the roster's rules:\n%s\nwhat happened in it:\n%s", seed, strings.Join(problems, "\n"), timeline)
 			if os.Getenv("GW_RANDOM_WORLDS_LOG") != "" {
 				t.Logf("the world of seed %d:\n%s", seed, strings.Join(record, "\n"))
 			}
@@ -1775,5 +1865,77 @@ func TestRandomWorldsKeepTheRostersRules(t *testing.T) {
 	t.Logf("%d worlds from seed %d: %d meetings (%d refined), %d pointers stored", count, from, meetings, refined, pointers)
 	for _, kind := range slices.Sorted(maps.Keys(kinds)) {
 		t.Logf("KIND %s: %d worlds, seeds %v", kind, len(kinds[kind]), kinds[kind])
+	}
+}
+
+// TestTheSealedHookRefusesAMeetingWhoseJoinIsStillOpen fails if the sealed
+// hook reports a meeting's lines sealed while a join of that meeting is
+// open. The manager runs the hook only after the meeting's end is written
+// (session.Manager.endSession), and the hook's sweep ends every open join of
+// an ended meeting first, so the random worlds never reach the hook's own
+// check of the open joins, and cutting it changed none of them. Here the
+// meeting still records when the hook runs: the one state in which that
+// check, and nothing before it, refuses the hook.
+func TestTheSealedHookRefusesAMeetingWhoseJoinIsStillOpen(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	rig.record("m1")
+	rig.join("agent-1")
+	rig.say("m1", "a line")
+	open, err := rig.store.OpenJoinedAgents()
+	if err != nil || len(open) != 1 || open[0].SessionID != "m1" {
+		t.Fatalf("control: the open joins are %+v (%v), want agent-1's, bound to m1", open, err)
+	}
+	if err := rig.roster.SessionSealed("m1"); err == nil {
+		t.Fatal("the sealed hook reported the lines of m1 sealed while the join of agent-1 to it is open")
+	}
+}
+
+// TestARaiseKeepsALastPointerWhoseRangeTheLivePointerDoesNotBegin fails if a
+// live pointer that lands late raises a last pointer whose range it does not
+// begin. A raise moves the last pointer's start to the live pointer's end
+// and takes the live pointer's count off it (raiseOwedLocked), which is
+// right only for the last pointer the end wrote from the same cursor: one
+// already raised past a later pointer, or written for a later meeting,
+// begins elsewhere, and raising it again drops the lines between the two
+// starts from every pointer the agent will ever get.
+//
+// The random worlds reach no such landing, so cutting the guard changed none
+// of them (R6's control m-guard941). Here the state is built in the store
+// and raiseOwedLocked is called on it.
+func TestARaiseKeepsALastPointerWhoseRangeTheLivePointerDoesNotBegin(t *testing.T) {
+	runParallel(t)
+	for _, c := range []struct {
+		name string
+		owed storage.OwedPointer
+	}{
+		{"the last pointer was raised past a later live pointer", storage.OwedPointer{SinceMs: 100, ToMs: 200, Lines: 2}},
+		{"the last pointer ends before the live pointer does", storage.OwedPointer{SinceMs: 0, ToMs: 40, Lines: 1}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rig := newJoinRig(t, "")
+			rig.record("m1")
+			rig.join("agent-1")
+			join := rig.openJoin("agent-1")
+			rig.endWrite("m1")
+			if err := rig.store.EndJoinedAgent(join.ID, rig.clock.Now(), storage.LeaveMeetingEnded, &c.owed); err != nil {
+				t.Fatal(err)
+			}
+			// A live pointer of the same join and meeting, landing after the
+			// end wrote the last pointer: it begins at the cursor the join
+			// had before the owed range above.
+			landed := &work{p: pointer{join: join.ID, agent: "agent-1", sessionID: "m1", since: 0, to: 50, lines: 1}}
+			rig.roster.mu.Lock()
+			rig.roster.raiseOwedLocked(landed)
+			rig.roster.mu.Unlock()
+			owed, err := rig.store.JoinedAgentsOwedAPointer()
+			if err != nil || len(owed) != 1 || owed[0].Owed == nil {
+				t.Fatalf("the joins owed a last pointer are %+v (%v), want agent-1's", owed, err)
+			}
+			if *owed[0].Owed != c.owed {
+				t.Errorf("the last pointer of agent-1 is (%d,%d] %d lines; the live pointer over (0,50] does not begin its range, so it must stay (%d,%d] %d lines",
+					owed[0].Owed.SinceMs, owed[0].Owed.ToMs, owed[0].Owed.Lines, c.owed.SinceMs, c.owed.ToMs, c.owed.Lines)
+			}
+		})
 	}
 }
