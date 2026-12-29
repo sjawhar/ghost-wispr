@@ -1012,16 +1012,20 @@ func TestAStoppedAgentKeepsItsJoin(t *testing.T) {
 }
 
 // silentRegistry is Envoy whose registry does not answer for one agent
-// while silent is set.
+// while silent is set. It counts the reads of that agent, answered or not.
 type silentRegistry struct {
 	*joinEnvoy
 	agent  string
 	silent atomic.Bool
+	reads  atomic.Int32
 }
 
 func (e *silentRegistry) Lookup(ctx context.Context, id string) (envoy.SessionInfo, error) {
-	if id == e.agent && e.silent.Load() {
-		return envoy.SessionInfo{}, errors.New("the registry did not answer")
+	if id == e.agent {
+		e.reads.Add(1)
+		if e.silent.Load() {
+			return envoy.SessionInfo{}, errors.New("the registry did not answer")
+		}
 	}
 	return e.joinEnvoy.Lookup(ctx, id)
 }
@@ -1101,6 +1105,402 @@ func TestAWaitingJoinOfAnAgentGoneBeforeTheMeetingIsNeverBoundToIt(t *testing.T)
 					t.Errorf("the gone agent drew %d sends, want none", tries)
 				}
 			}
+		})
+	}
+}
+
+// endsUnanswered ends sess-1, with its last pointer stored, before any
+// round reads agent-1, and checks agent-1's join is then bound to sess-1,
+// ended and owed nothing: a row no round acts on.
+func endsUnanswered(t *testing.T, rig *joinRig) {
+	t.Helper()
+	rig.say("sess-1", "the bridge holds")
+	rig.clock.Advance(30 * time.Second)
+	rig.say("sess-1", "the bridge still holds")
+	rig.endWrite("sess-1")
+	if err := rig.roster.SessionSealed("sess-1"); err != nil {
+		t.Fatalf("SessionSealed: %v", err)
+	}
+	rig.roster.SessionEnded(t.Context(), "sess-1")
+	joins := rig.joins()
+	for i := range joins {
+		if a := &joins[i]; a.Agent == "agent-1" && (a.SessionID != "sess-1" || a.LeftAt.IsZero() || a.Owed != nil) {
+			t.Fatalf("control: after the end agent-1's join is %+v; want it bound to sess-1, ended, owing nothing", *a)
+		}
+	}
+}
+
+// checkUnbound runs the round that reads agent-1's answer, gone since
+// three hours before sess-1 began, and checks its join ended unbound and
+// sess-1 lists only agent-2.
+func checkUnbound(t *testing.T, rig *joinRig, seen time.Time) {
+	t.Helper()
+	rig.clock.Advance(time.Minute)
+	rig.round() // the answer: gone, last seen three hours before sess-1 began
+	live := false
+	listed := rig.listed("sess-1")
+	for i := range listed {
+		switch listed[i].Agent {
+		case "agent-2":
+			live = true
+		case "agent-1":
+			t.Errorf("sess-1 lists agent-1 (left %s for %q), which Envoy last saw at %s, three hours before sess-1 began",
+				listed[i].LeftAt.Format(time.RFC3339), listed[i].LeaveReason, seen.Format(time.RFC3339))
+		}
+	}
+	if !live {
+		t.Error("control: sess-1 does not list agent-2, which is live")
+	}
+	joins := rig.joins()
+	for i := range joins {
+		if a := &joins[i]; a.Agent == "agent-1" && (a.SessionID != "" || a.LeaveReason != storage.LeaveSessionGone || !a.LeftAt.Equal(seen.Add(time.Hour))) {
+			t.Errorf("agent-1's join is %+v; want it ended unbound for %q at %s", *a, storage.LeaveSessionGone, seen.Add(time.Hour).Format(time.RFC3339))
+		}
+	}
+}
+
+// TestAJoinBoundBeforeAnyAnswerIsUnboundAfterItsMeetingEnded fails if a page
+// lists an agent for a meeting that began after it went away, when no round
+// read the agent before its join was bound, and the meeting ended, with the
+// join's last pointer stored, before one did. Envoy stores a send to a
+// session that is gone, so that last pointer counts as stored, and the row
+// is then neither open nor owed one: no round read its agent or checked the
+// binding. The join must end unbound, an hour after the agent's last
+// registration, once a round reads the agent. agent-2, which is live, is the
+// control: sess-1 lists it. It breaks if bindWaitingLocked or Join does not
+// keep the binding for an answer to check, if the round does not read its
+// agent, and if applyGone checks only the rows it still acts on.
+// (RosterTester2's probes and RosterReviewer3, round 13.)
+func TestAJoinBoundBeforeAnyAnswerIsUnboundAfterItsMeetingEnded(t *testing.T) {
+	runParallel(t)
+	t.Run("the registry did not answer for the agent", func(t *testing.T) {
+		rig := newJoinRig(t, "")
+		registry := &silentRegistry{joinEnvoy: rig.envoy, agent: "agent-1"}
+		rig.roster.cfg.Envoy = registry
+		rig.join("agent-1")
+		rig.join("agent-2")
+		seen := rig.clock.Now().Add(-3 * time.Hour)
+		rig.envoy.gone("agent-1", seen)
+		registry.silent.Store(true)
+		rig.clock.Advance(time.Second)
+		rig.record("sess-1")
+		rig.round() // no answer for agent-1: the round binds its waiting join
+		endsUnanswered(t, rig)
+		registry.silent.Store(false)
+		checkUnbound(t, rig, seen)
+	})
+	t.Run("a JOIN Envoy brought late bound to the meeting recording", func(t *testing.T) {
+		rig := newJoinRig(t, "")
+		rig.join("agent-2")
+		seen := rig.clock.Now().Add(-3 * time.Hour)
+		rig.envoy.gone("agent-1", seen)
+		rig.record("sess-1")
+		// Sent before agent-1 went away, and brought now: rig.join would
+		// register it live again.
+		if err := rig.roster.deliver(context.Background(), joinText, "agent-1", storage.MessageOrder{}); err != nil {
+			t.Fatalf("the late JOIN from agent-1: %v", err)
+		}
+		endsUnanswered(t, rig)
+		checkUnbound(t, rig, seen)
+	})
+	t.Run("the round after a restart read nobody, as Envoy was not open", func(t *testing.T) {
+		first := newJoinRig(t, "")
+		first.join("agent-1")
+		first.join("agent-2")
+		rig := first.restart()
+		rig.clock.Advance(4 * time.Hour)
+		seen := rig.clock.Now().Add(-3 * time.Hour)
+		rig.envoy.gone("agent-1", seen)
+		rig.envoy.lives("agent-2", "agent agent-2")
+		rig.closeEnvoy()
+		rig.round() // the unit's Envoy session is not open: the round reads nobody
+		rig.openEnvoy()
+		rig.record("sess-1")
+		endsUnanswered(t, rig) // the sealed hook binds the waiting joins with no answer
+		checkUnbound(t, rig, seen)
+	})
+}
+
+// TestAJoinBoundBeforeARestartIsUnboundByTheFirstAnswerAfterIt fails if a
+// join bound before a restart, with no answer for its agent, is left bound
+// once the answers after the restart say the agent went away before the
+// meeting began. The bindings no answer has checked are held in memory, so
+// after a restart only applyGone finds the join, among the open rows it acts
+// on, and hands it to the check. A meeting read that fails in the first
+// answering round must leave the binding for the next one, not take it for
+// one made before the agent went away: by then that round has ended the join
+// and owes it nothing, so no other path reads its agent again. It breaks if
+// applyGone does not hand a gone agent's bound join to the check.
+// (RosterReviewer3, round 13.)
+func TestAJoinBoundBeforeARestartIsUnboundByTheFirstAnswerAfterIt(t *testing.T) {
+	runParallel(t)
+	for _, tc := range []struct {
+		name       string
+		failedRead bool
+	}{
+		{"every read answers", false},
+		{"the meeting could not be read in the first answering round", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := newJoinRig(t, "")
+			registry := &silentRegistry{joinEnvoy: first.envoy, agent: "agent-1"}
+			first.roster.cfg.Envoy = registry
+			first.join("agent-1")
+			first.join("agent-2")
+			seen := first.clock.Now().Add(-3 * time.Hour)
+			first.envoy.gone("agent-1", seen)
+			registry.silent.Store(true)
+			first.clock.Advance(time.Second)
+			first.record("sess-1")
+			first.say("sess-1", "the bridge holds")
+			first.round() // no answer for agent-1: the round binds its waiting join
+			if open := first.openJoin("agent-1"); open.SessionID != "sess-1" {
+				t.Fatalf("control: before the restart agent-1's join listens to %q, want sess-1", open.SessionID)
+			}
+
+			rig := first.restart()
+			store := &failingCheck{JoinedStore: rig.rounds, meeting: "sess-1"}
+			rig.roster.cfg.Store = store
+			rig.envoy.gone("agent-1", seen)
+			rig.envoy.lives("agent-2", "agent agent-2")
+			if tc.failedRead {
+				// Every read of sess-1 in this round fails: the round's
+				// pointers read it before the check does.
+				store.reads.Store(1 << 20)
+				rig.round()
+				store.reads.Store(0)
+				listed := rig.listed("sess-1")
+				listedNow := false
+				for i := range listed {
+					listedNow = listedNow || listed[i].Agent == "agent-1"
+				}
+				if !listedNow {
+					t.Fatal("control: the round whose meeting read failed unbound agent-1 all the same; the failure hit another path")
+				}
+				rig.clock.Advance(time.Minute)
+			}
+			rig.round()
+			listed := rig.listed("sess-1")
+			for i := range listed {
+				if listed[i].Agent == "agent-1" {
+					t.Errorf("after the restart sess-1 lists agent-1 (left %s for %q), which Envoy last saw at %s, three hours before sess-1 began",
+						listed[i].LeftAt.Format(time.RFC3339), listed[i].LeaveReason, seen.Format(time.RFC3339))
+				}
+			}
+		})
+	}
+}
+
+// TestAKeptBindingIsCheckedOnce fails if the check of a binding no answer had
+// checked takes a join from a meeting its agent may have heard, or keeps the
+// binding once its check is done, so that every round reads that agent
+// again. agent-1's join is bound while the registry does not answer for it,
+// and sess-1 ends with its last pointer stored, so only the kept binding has
+// a round read agent-1. Each case is one way the check ends: an agent that is
+// live, that stopped within its hour, that heard the meeting and went away
+// after it, or whose answer names no last registration keeps its meeting; one
+// that went away before the meeting began is unbound; and the binding of a
+// deleted meeting has nothing left to check. A failed meeting read is no
+// answer to the check: the next round checks again. The three rounds after
+// the check must not read agent-1. agent-2, which is live, is the control.
+// (RosterTester3, round 13.)
+func TestAKeptBindingIsCheckedOnce(t *testing.T) {
+	runParallel(t)
+	for _, tc := range []struct {
+		name     string
+		answer   func(t *testing.T, rig *joinRig, began time.Time)
+		failRead bool
+		listed   bool
+		deleted  bool
+	}{
+		{name: "agent-1 is live", answer: func(*testing.T, *joinRig, time.Time) {}, listed: true},
+		{name: "agent-1 stopped ten minutes before the meeting began, within its hour", answer: func(_ *testing.T, rig *joinRig, began time.Time) {
+			rig.envoy.gone("agent-1", began.Add(-10*time.Minute))
+		}, listed: true},
+		{name: "agent-1 heard the meeting and went away after it", answer: wentAwayAfterTheMeeting, listed: true},
+		{name: "agent-1 heard the meeting; its first check could not read it", answer: wentAwayAfterTheMeeting, failRead: true, listed: true},
+		{name: "the answer names no last registration", answer: func(_ *testing.T, rig *joinRig, _ time.Time) {
+			rig.envoy.gone("agent-1", time.Time{})
+		}, listed: true},
+		{name: "agent-1 went away three hours before the meeting began", answer: func(_ *testing.T, rig *joinRig, began time.Time) {
+			rig.envoy.gone("agent-1", began.Add(-3*time.Hour))
+		}},
+		{name: "the meeting was deleted", answer: func(t *testing.T, rig *joinRig, began time.Time) {
+			if _, err := rig.store.DeleteSession("sess-1", ""); err != nil {
+				t.Fatal(err)
+			}
+			rig.envoy.gone("agent-1", began.Add(-3*time.Hour))
+		}, deleted: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := newJoinRig(t, "")
+			store := &failingCheck{JoinedStore: rig.rounds, meeting: "sess-1"}
+			rig.roster.cfg.Store = store
+			registry := &silentRegistry{joinEnvoy: rig.envoy, agent: "agent-1"}
+			rig.roster.cfg.Envoy = registry
+			rig.join("agent-1")
+			rig.join("agent-2")
+			registry.silent.Store(true)
+			rig.clock.Advance(time.Second)
+			rig.record("sess-1")
+			began := rig.clock.Now()
+			rig.round() // no answer for agent-1: the round binds its waiting join
+			endsUnanswered(t, rig)
+			tc.answer(t, rig, began)
+			registry.silent.Store(false)
+			checkListed := func(after string) {
+				t.Helper()
+				found, live := false, false
+				listed := rig.listed("sess-1")
+				for i := range listed {
+					switch listed[i].Agent {
+					case "agent-2":
+						live = true
+					case "agent-1":
+						found = true
+						if !tc.listed {
+							t.Errorf("sess-1 lists agent-1 (left %s for %q), which went away before it began, after %s",
+								listed[i].LeftAt.Format(time.RFC3339), listed[i].LeaveReason, after)
+						}
+					}
+				}
+				if tc.listed && !found {
+					t.Errorf("sess-1 does not list agent-1, which keeps its meeting, after %s", after)
+				}
+				if !live {
+					t.Errorf("control: sess-1 does not list agent-2, which is live, after %s", after)
+				}
+			}
+			if tc.failRead {
+				const armed = 1 << 20
+				store.reads.Store(armed)
+				rig.clock.Advance(time.Minute)
+				rig.round()
+				if store.reads.Swap(0) == armed {
+					t.Fatal("control: the round that answered for agent-1 did not read sess-1")
+				}
+				checkListed("a check that could not read the meeting")
+			}
+			rig.clock.Advance(time.Minute)
+			before := registry.reads.Load()
+			rig.round() // the check
+			checked := registry.reads.Load()
+			if checked == before {
+				t.Fatal("control: the round after the end did not read agent-1 for its kept binding")
+			}
+			for range 3 {
+				rig.clock.Advance(time.Minute)
+				rig.round()
+			}
+			if later := registry.reads.Load(); later != checked {
+				t.Errorf("the three rounds after the check read agent-1 %d more times; a checked binding is kept for good", later-checked)
+			}
+			if !tc.deleted {
+				checkListed("the check")
+			}
+		})
+	}
+}
+
+// wentAwayAfterTheMeeting has agent-1 last register as sess-1 ends, and the
+// registry answer two hours later, when it is gone: it heard the meeting.
+func wentAwayAfterTheMeeting(_ *testing.T, rig *joinRig, _ time.Time) {
+	rig.envoy.gone("agent-1", rig.clock.Now())
+	rig.clock.Advance(2 * time.Hour)
+}
+
+// TestAJoinBoundByAStaleLiveAnswerIsUnboundAfterItsMeetingEnded fails if a
+// join the round bound by an answer that said its agent was live, read
+// before the agent went away, stays listed once a later answer says it went
+// away before the meeting began. The registry stopped answering for the agent,
+// so the round binds by the answer before (goneBeforeLocked), and the meeting
+// ends, with its last pointer stored, before the registry answers again. It
+// breaks if the roster keeps only the bindings it made with no answer.
+// (RosterTester3, round 13.)
+func TestAJoinBoundByAStaleLiveAnswerIsUnboundAfterItsMeetingEnded(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	registry := &silentRegistry{joinEnvoy: rig.envoy, agent: "agent-1"}
+	rig.roster.cfg.Envoy = registry
+	rig.join("agent-1")
+	rig.join("agent-2")
+	rig.round() // both answer live: the roster keeps agent-1's answer
+	seen := rig.clock.Now()
+	rig.envoy.gone("agent-1", seen)
+	registry.silent.Store(true)
+	rig.clock.Advance(3 * time.Hour)
+	rig.record("sess-1")
+	rig.round() // no new answer for agent-1: the round binds by the live one
+	endsUnanswered(t, rig)
+	registry.silent.Store(false)
+	checkUnbound(t, rig, seen)
+}
+
+// failingCheck is the store with the meeting read and the unbind write of a
+// join's check failing as many times as armed.
+type failingCheck struct {
+	JoinedStore
+	meeting        string
+	reads, unbinds atomic.Int32
+}
+
+func (s *failingCheck) GetSession(id string) (storage.Session, error) {
+	if id == s.meeting && s.reads.Add(-1) >= 0 {
+		return storage.Session{}, errors.New("the meeting could not be read")
+	}
+	return s.JoinedStore.GetSession(id)
+}
+
+func (s *failingCheck) UnbindJoinedAgent(id int64, sessionID string, at time.Time) (bool, error) {
+	if s.unbinds.Add(-1) >= 0 {
+		return false, errors.New("the unbind was not written")
+	}
+	return s.JoinedStore.UnbindJoinedAgent(id, sessionID, at)
+}
+
+// TestAKeptBindingIsCheckedAgainAfterAFailedStep fails if a binding no
+// answer had checked is dropped when its check could not read the meeting or
+// write the unbind: its join has ended and owes nothing, so no other path
+// reads its agent again, and a page would list the agent for a meeting that
+// began after it went away. The first answering round fails the step and
+// leaves agent-1 listed, which shows the failure hit the check; the next one
+// unbinds it. (RosterTester3's probe, round 13.)
+func TestAKeptBindingIsCheckedAgainAfterAFailedStep(t *testing.T) {
+	runParallel(t)
+	for _, tc := range []struct {
+		name string
+		arm  func(*failingCheck)
+	}{
+		{"the meeting could not be read", func(s *failingCheck) { s.reads.Store(1) }},
+		{"the unbind was not written", func(s *failingCheck) { s.unbinds.Store(1) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := newJoinRig(t, "")
+			store := &failingCheck{JoinedStore: rig.rounds, meeting: "sess-1"}
+			rig.roster.cfg.Store = store
+			registry := &silentRegistry{joinEnvoy: rig.envoy, agent: "agent-1"}
+			rig.roster.cfg.Envoy = registry
+			rig.join("agent-1")
+			rig.join("agent-2")
+			seen := rig.clock.Now().Add(-3 * time.Hour)
+			rig.envoy.gone("agent-1", seen)
+			registry.silent.Store(true)
+			rig.clock.Advance(time.Second)
+			rig.record("sess-1")
+			rig.round() // no answer for agent-1: the round binds its waiting join
+			endsUnanswered(t, rig)
+			registry.silent.Store(false)
+			tc.arm(store)
+			rig.clock.Advance(time.Minute)
+			rig.round()
+			listed := false
+			for _, a := range rig.listed("sess-1") { //nolint:gocritic // a short test list
+				listed = listed || a.Agent == "agent-1"
+			}
+			if !listed {
+				t.Fatal("control: the round whose check failed unbound agent-1 all the same; the failure hit another path")
+			}
+			checkUnbound(t, rig, seen)
 		})
 	}
 }
