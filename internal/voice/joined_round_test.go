@@ -148,6 +148,161 @@ func TestAJoinDuringTheNextMeetingIsNotSwallowedByTheOldOne(t *testing.T) {
 	}
 }
 
+// TestAJoinBindsItsOwnWaitingRowAndNoOther fails if a JOIN made while a
+// meeting records leaves the agent's own waiting join unbound, or binds the
+// waiting join of any other agent. The JOIN is the agent's own word that it
+// is there, so its row listens to the meeting that records from its JOIN;
+// another agent's waiting row is the round's to bind, by the registry answer
+// that round reads for it. agent-1, which Envoy reports gone with no last
+// registration, is what that answer decides: a meeting that began after it
+// went away never lists it, and a JOIN of another agent must not bind it
+// there. (N-e, and the architect's ruling of 2026-12-29.)
+func TestAJoinBindsItsOwnWaitingRowAndNoOther(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	rig.join("agent-1")
+	rig.join("agent-2")
+	// No round has read either agent. agent-1 has gone away since its JOIN,
+	// and Envoy gives no last registration for it.
+	rig.envoy.gone("agent-1", time.Time{})
+	rig.clock.Advance(time.Second)
+	rig.record("sess-1")
+	line := rig.say("sess-1", "the bridge holds")
+
+	rig.join("agent-2")
+
+	if bound := rig.openJoin("agent-2"); bound.SessionID != "sess-1" {
+		t.Fatalf("the JOIN made while sess-1 records listens to %q, want sess-1", bound.SessionID)
+	}
+	if other := rig.openJoin("agent-1"); other.SessionID != "" {
+		t.Fatalf("the JOIN of agent-2 bound the waiting join of agent-1 to %q; that row waits for the round that reads its agent", other.SessionID)
+	}
+	rig.clock.Advance(time.Minute)
+	rig.round()
+
+	if one := rig.onePointer("agent-2"); one.field("session") != "sess-1" || one.number(t, "to_ms") != line {
+		t.Errorf("the pointer of the agent that joined names %q to %d, want sess-1 to %d:\n%s", one.field("session"), one.number(t, "to_ms"), line, one.text)
+	}
+	for _, listed := range rig.listed("sess-1") { //nolint:gocritic // a short test list
+		if listed.Agent == "agent-1" {
+			t.Errorf("sess-1, which began after agent-1 went away, lists it (left %s for %q)", listed.LeftAt.Format(time.RFC3339), listed.LeaveReason)
+		}
+	}
+}
+
+// TestAJoinAfterACrashIsNotAbsorbedByTheJoinBeforeIt fails if a JOIN made
+// while a meeting records reports success and adds nothing because the
+// agent's earlier JOIN is still waiting for a meeting that has ended. A crash
+// leaves such a row: the end was written and its hook never reached the
+// roster, and no round ran while that meeting was on. The agent would believe
+// it joined the meeting that records and hear nothing of it ever, since its
+// every later JOIN finds the same waiting row. The JOIN binds that row to the
+// meeting it waited for, which ends it, and adds the row of its own meeting.
+// (N-e.)
+func TestAJoinAfterACrashIsNotAbsorbedByTheJoinBeforeIt(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	rig.join("agent-1")
+	rig.clock.Advance(time.Millisecond)
+	rig.record("sess-1")
+	line := rig.say("sess-1", "the bridge holds")
+	rig.endWrite("sess-1")
+	rig.record("sess-2")
+	next := rig.say("sess-2", "another meeting")
+
+	rig.join("agent-1")
+
+	if bound := rig.openJoin("agent-1"); bound.SessionID != "sess-2" {
+		t.Fatalf("the JOIN made during sess-2 listens to %q, want sess-2", bound.SessionID)
+	}
+	rig.round()
+	rig.clock.Advance(time.Minute)
+	rig.round()
+
+	stored := rig.envoy.to("agent-1")
+	if len(stored) != 2 {
+		t.Fatalf("the agent got %d pointers, want the last of sess-1 and the first of sess-2:\n%s", len(stored), pointersOf(stored))
+	}
+	if stored[0].field("session") != "sess-1" || stored[0].field("ended") != "true" || stored[0].number(t, "to_ms") != line ||
+		stored[1].field("session") != "sess-2" || stored[1].number(t, "to_ms") != next {
+		t.Errorf("the agent got:\n%swant the last pointer of sess-1 to %d, then the live pointer of sess-2 to %d", pointersOf(stored), line, next)
+	}
+	for _, meeting := range []string{"sess-1", "sess-2"} {
+		if listed := rig.listed(meeting); len(listed) != 1 || listed[0].Agent != "agent-1" {
+			t.Errorf("%s lists %+v, want the agent that joined it", meeting, listed)
+		}
+	}
+}
+
+// failingBind is the store with the bind of one join failing, as a busy
+// database makes it, and a record of whether that bind was tried at all.
+type failingBind struct {
+	JoinedStore
+	id    int64
+	tried atomic.Bool
+}
+
+func (s *failingBind) BindJoinedAgent(id int64, sessionID string) (bool, error) {
+	if id != s.id {
+		return s.JoinedStore.BindJoinedAgent(id, sessionID)
+	}
+	s.tried.Store(true)
+	return false, errors.New("the join could not be bound to its meeting")
+}
+
+// TestAJoinWhoseOwnBindIsNotWrittenIsRefused fails if a JOIN reports success
+// while the write that binds the agent's own waiting row failed. The row
+// stays waiting, the JOIN adds none beside it, and the agent hears nothing of
+// the meeting it joined; refused, the JOIN comes from Envoy again. The
+// control is the same failure on another agent's waiting row: a JOIN binds no
+// row but its own, so that write is never made and the JOIN goes through.
+// (Note 2 of the plan review.)
+func TestAJoinWhoseOwnBindIsNotWrittenIsRefused(t *testing.T) {
+	runParallel(t)
+	for _, own := range []bool{true, false} {
+		name := "the bind of the joining agent's own waiting join fails"
+		if !own {
+			name = "control: the bind that fails is another agent's"
+		}
+		t.Run(name, func(t *testing.T) {
+			rig := newJoinRig(t, "")
+			rig.join("agent-1")
+			rig.join("agent-2")
+			rig.clock.Advance(time.Second)
+			rig.record("sess-1")
+			rig.say("sess-1", "the bridge holds")
+			failing := rig.openJoin("agent-1").ID
+			if !own {
+				failing = rig.openJoin("agent-2").ID
+			}
+			store := &failingBind{JoinedStore: rig.rounds, id: failing}
+			rig.roster.cfg.Store = store
+
+			err := rig.roster.Join(context.Background(), "agent-1", storage.MessageOrder{})
+			rig.roster.cfg.Store = rig.rounds
+
+			if own {
+				if err == nil {
+					t.Fatal("the JOIN reported success while the write that binds its own waiting join failed; Envoy sends a refused JOIN again")
+				}
+				if !store.tried.Load() {
+					t.Fatal("control: the bind of the joining agent's own row was never written, so the failure hit another call")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("the JOIN was refused by another agent's failed bind: %v", err)
+			}
+			if store.tried.Load() {
+				t.Error("the JOIN wrote the bind of another agent's waiting join; only its own row is its to bind")
+			}
+			if bound := rig.openJoin("agent-1"); bound.SessionID != "sess-1" {
+				t.Errorf("the JOIN listens to %q, want sess-1", bound.SessionID)
+			}
+		})
+	}
+}
+
 // failingStep is the store with one of its calls failing, as a busy database
 // does: the call it names fails the next times it is made, once when times
 // is 0, and then goes through. A JOIN, a LEAVE, a round and a meeting's end
@@ -172,6 +327,7 @@ var failingCalls = map[string]string{
 	"read":   "the owed pointers could not be read",
 	"open":   "the open joins could not be read",
 	"bind":   "the join could not be bound to its meeting",
+	"end":    "the end of the join could not be recorded",
 }
 
 // fails is the error call makes now, nil when it goes through.
@@ -274,6 +430,13 @@ func (s *failingStep) BindJoinedAgent(id int64, sessionID string) (bool, error) 
 		return false, err
 	}
 	return s.JoinedStore.BindJoinedAgent(id, sessionID)
+}
+
+func (s *failingStep) EndJoinedAgent(id int64, at time.Time, reason string, owed *storage.OwedPointer) error {
+	if err := s.fails("end"); err != nil {
+		return err
+	}
+	return s.JoinedStore.EndJoinedAgent(id, at, reason, owed)
 }
 
 // TestAFailedCountOfTheLastLinesLeavesTheEndOwed fails if one failed read
