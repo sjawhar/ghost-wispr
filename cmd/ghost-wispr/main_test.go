@@ -805,10 +805,13 @@ func TestRefreshKeptRawRecordings(t *testing.T) {
 		if err := store.CreateSession(id, started); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := store.RecoverStaleSessions(dir, ""); err != nil {
+		// The raw recording is on disk before the restart, as it is in life:
+		// the start ends such a session, and discards one with nothing of a
+		// meeting (storage.SQLiteStore.RecoverStaleSessions).
+		if err := os.WriteFile(filepath.Join(dir, id+".pcm"), make([]byte, size), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(dir, id+".pcm"), make([]byte, size), 0o644); err != nil {
+		if _, err := store.RecoverStaleSessions(dir, ""); err != nil {
 			t.Fatal(err)
 		}
 	}

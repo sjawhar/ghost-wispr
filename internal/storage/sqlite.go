@@ -1435,8 +1435,8 @@ func (s *SQLiteStore) EndSession(id string, endedAt time.Time, audioPath, queueE
 		}
 		return sql.ErrNoRows
 	}
-	if _, err := tx.Exec(`UPDATE voice_record SET held = 0 WHERE session_id = ? AND held != 0`, id); err != nil {
-		return fmt.Errorf("clear held results while ending session %s: %w", id, err)
+	if err := clearHeldResults(tx, id); err != nil {
+		return err
 	}
 	if queueEvent != "" {
 		if _, err := tx.Exec(queueLifecycleEvent, queueEvent, id); err != nil {
@@ -1451,9 +1451,16 @@ func (s *SQLiteStore) EndSession(id string, endedAt time.Time, audioPath, queueE
 
 // DiscardSession retires session id: it keeps no meeting, and nothing refines
 // it. The same write clears the mark of a refinement owed and not yet claimed
-// (OwesRefinement, MarkRefinementSealWait), which nothing will run.
+// (OwesRefinement, MarkRefinementSealWait), which nothing will run, and ends
+// the hold of the session's held results (clearHeldResults), as an end's
+// write does: nothing will say them now.
 func (s *SQLiteStore) DiscardSession(id string) error {
-	res, err := s.db.Exec(`UPDATE sessions SET status = 'discarded',
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("discard session %s: %w", id, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.Exec(`UPDATE sessions SET status = 'discarded',
 			refinement_resume = CASE WHEN refinement_resume = ? THEN '' ELSE refinement_resume END
 		WHERE id = ?`, refinementResumeSealWait, id)
 	if err != nil {
@@ -1465,6 +1472,24 @@ func (s *SQLiteStore) DiscardSession(id string) error {
 	}
 	if rows == 0 {
 		return sql.ErrNoRows
+	}
+	if err := clearHeldResults(tx, id); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("discard session %s: %w", id, err)
+	}
+	return nil
+}
+
+// clearHeldResults ends the hold of session sessionID's held results in tx,
+// the write that ends or discards the session (EndSession, endStaleSession,
+// DiscardSession): no voice will say them in it now. Every such write calls
+// it, so whatever else an end must write about the held results goes here
+// once and reaches every path.
+func clearHeldResults(tx *sql.Tx, sessionID string) error {
+	if _, err := tx.Exec(`UPDATE voice_record SET held = 0 WHERE session_id = ? AND held != 0`, sessionID); err != nil {
+		return fmt.Errorf("clear the held results of session %s: %w", sessionID, err)
 	}
 	return nil
 }
@@ -1915,8 +1940,15 @@ func (s *SQLiteStore) HasSession(id string) (bool, error) {
 // the second, which is all the query uses: it cuts ended_at at the second
 // before at, and the times themselves pick the oldest start of a session that
 // ended after at, up to the first row a whole second past it.
-func (s *SQLiteStore) FirstSessionNotEndedBy(at time.Time) (Session, bool, error) {
-	id, err := s.firstSessionIDNotEndedBy(at)
+//
+// An active row is a meeting to listen to only when it is live, the session
+// recording now (session.Manager.MeetingPhase), and its recording had not
+// closed by at (closed_at empty or after it, compared as times): an active
+// row that is not live is one the app stopped inside or whose start failed,
+// which the next start retires, and one whose recording closed before the
+// join is ending, so the join listens to the next.
+func (s *SQLiteStore) FirstSessionNotEndedBy(at time.Time, live string) (Session, bool, error) {
+	id, err := s.firstSessionIDNotEndedBy(at, live)
 	if err != nil || id == "" {
 		return Session{}, false, err
 	}
@@ -1930,7 +1962,7 @@ func (s *SQLiteStore) FirstSessionNotEndedBy(at time.Time) (Session, bool, error
 // firstSessionIDNotEndedBy is the id FirstSessionNotEndedBy names, "" for
 // none. It is its own call so that the rows, and the one connection the
 // store holds open, are given back before the session is read.
-func (s *SQLiteStore) firstSessionIDNotEndedBy(at time.Time) (string, error) {
+func (s *SQLiteStore) firstSessionIDNotEndedBy(at time.Time, live string) (string, error) {
 	cutoff := at.UTC().Truncate(time.Second).Add(-time.Second).Format(time.RFC3339)
 	// ended_at > ? cuts at the second before at, and no tighter: comparing
 	// the stored text against at itself is wrong, not merely rough.
@@ -1944,7 +1976,7 @@ func (s *SQLiteStore) firstSessionIDNotEndedBy(at time.Time) (string, error) {
 	// until someone decides that it is. A merged session keeps no lines of
 	// its own, and a discarded one is gone, so a join bound to either would
 	// read a range that answers with nothing.
-	rows, err := s.db.Query(`SELECT id, started_at, ended_at FROM sessions
+	rows, err := s.db.Query(`SELECT id, started_at, ended_at, status, COALESCE(closed_at, '') FROM sessions
 		 WHERE (ended_at IS NULL OR ended_at > ?) AND test_session = 0 AND status IN (?, ?)
 		 ORDER BY started_at ASC`, cutoff, SessionActive, SessionEnded)
 	if err != nil {
@@ -1954,9 +1986,9 @@ func (s *SQLiteStore) firstSessionIDNotEndedBy(at time.Time) (string, error) {
 	var firstID string
 	var firstAt time.Time
 	for rows.Next() {
-		var id, startedAt string
+		var id, startedAt, status, closedAt string
 		var endedAt sql.NullString
-		if err := rows.Scan(&id, &startedAt, &endedAt); err != nil {
+		if err := rows.Scan(&id, &startedAt, &endedAt, &status, &closedAt); err != nil {
 			return "", fmt.Errorf("find the first session not ended by %s: %w", cutoff, err)
 		}
 		started, err := time.Parse(time.RFC3339Nano, startedAt)
@@ -1977,6 +2009,24 @@ func (s *SQLiteStore) firstSessionIDNotEndedBy(at time.Time) (string, error) {
 			if !ended.After(at) {
 				continue
 			}
+		}
+		switch status {
+		case SessionActive:
+			if id != live {
+				continue
+			}
+			if closedAt != "" {
+				closed, err := time.Parse(time.RFC3339Nano, closedAt)
+				if err != nil {
+					return "", fmt.Errorf("parse session %s closed_at: %w", id, err)
+				}
+				if !closed.After(at) {
+					continue
+				}
+			}
+		case SessionEnded:
+		default:
+			return "", fmt.Errorf("find the first session not ended by %s: session %s is %q, which the query does not select", cutoff, id, status)
 		}
 		if firstID == "" || started.Before(firstAt) {
 			firstID, firstAt = id, started
@@ -2900,7 +2950,10 @@ func (s *SQLiteStore) RecoverStaleSessions(audioDir, queueEvent string) ([]strin
 				endedAt = now
 			}
 		}
-		if err := s.endStaleSession(sess.id, endedAt, queueEvent); err != nil {
+		// A session with no close time and no recording on disk, raw or
+		// saved, left nothing of a meeting behind: retired as discarded when
+		// it has no line either.
+		if err := s.endStaleSession(sess.id, endedAt, queueEvent, !known && !hasRecordingFiles(audioDir, sess.id)); err != nil {
 			return nil, err
 		}
 		ids = append(ids, sess.id)
@@ -2910,16 +2963,23 @@ func (s *SQLiteStore) RecoverStaleSessions(audioDir, queueEvent string) ([]strin
 }
 
 // endStaleSession ends active session id at endedAt with no recording, and
-// queues queueEvent for it, unless "", in the same transaction.
-func (s *SQLiteStore) endStaleSession(id string, endedAt time.Time, queueEvent string) error {
+// queues queueEvent for it, unless "", in the same transaction. An orphan, a
+// session with no close time and no raw recording, with no segment counted
+// in the same transaction, is retired as discarded instead: it is no meeting
+// (the start of its recording failed, or the app stopped before it took a
+// word). It is retired as an ended session is otherwise, with its held
+// results cleared and its event queued.
+func (s *SQLiteStore) endStaleSession(id string, endedAt time.Time, queueEvent string, orphan bool) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("end stale session %s: %w", id, err)
 	}
 	defer func() { _ = tx.Rollback() }()
 	res, err := tx.Exec(
-		`UPDATE sessions SET ended_at = ?, status = 'ended', refinement_status = ? WHERE id = ? AND status = 'active'`,
-		endedAt.Format(time.RFC3339Nano), RefinementNoAudio, id,
+		`UPDATE sessions SET ended_at = ?, refinement_status = ?,
+			status = CASE WHEN ? AND NOT EXISTS (SELECT 1 FROM segments WHERE session_id = sessions.id) THEN ? ELSE ? END
+		WHERE id = ? AND status = ?`,
+		endedAt.Format(time.RFC3339Nano), RefinementNoAudio, orphan, SessionDiscarded, SessionEnded, id, SessionActive,
 	)
 	if err != nil {
 		return fmt.Errorf("end stale session %s: %w", id, err)
@@ -2927,8 +2987,8 @@ func (s *SQLiteStore) endStaleSession(id string, endedAt time.Time, queueEvent s
 	if ended, err := res.RowsAffected(); err != nil {
 		return fmt.Errorf("end stale session %s: %w", id, err)
 	} else if ended > 0 {
-		if _, err := tx.Exec(`UPDATE voice_record SET held = 0 WHERE session_id = ? AND held != 0`, id); err != nil {
-			return fmt.Errorf("clear held results while ending stale session %s: %w", id, err)
+		if err := clearHeldResults(tx, id); err != nil {
+			return err
 		}
 		if queueEvent != "" {
 			if _, err := tx.Exec(queueLifecycleEvent, queueEvent, id); err != nil {
@@ -2940,6 +3000,18 @@ func (s *SQLiteStore) endStaleSession(id string, endedAt time.Time, queueEvent s
 		return fmt.Errorf("end stale session %s: %w", id, err)
 	}
 	return nil
+}
+
+// hasRecordingFiles reports whether audioDir holds a file named for session
+// sessionID's recording, raw or saved (sessionID.pcm, .mp3, .wav): a saved
+// recording no session names yet is given to its session by the kept
+// recordings pass, so its session is a meeting.
+func hasRecordingFiles(audioDir, sessionID string) bool {
+	if strings.TrimSpace(audioDir) == "" {
+		return false
+	}
+	matches, err := filepath.Glob(filepath.Join(audioDir, sessionID+".*"))
+	return err != nil || len(matches) > 0
 }
 
 // lastRawWrite returns when session sessionID's raw recording in audioDir was
