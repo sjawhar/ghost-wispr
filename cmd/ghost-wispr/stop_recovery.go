@@ -217,9 +217,11 @@ func (r *stopRecovery) stop(shutdownCtx context.Context, manager shutdownSession
 	}
 }
 
-// errRefinementRetryCutOff is why a refinement whose automatic retry was cut
-// off is not retried again on its own.
-var errRefinementRetryCutOff = errors.New("a stop cut off its refinement, and another stop cut off the automatic retry at the next start; it is not retried again on its own: press Retry refinement")
+// errRefinementRetryCutOff is why a refinement whose automatic retry ended
+// without refining it is not retried again on its own: a stop cut that
+// retry off, or it was under way when a person's Retry made the refinement
+// pending again and nothing claimed it.
+var errRefinementRetryCutOff = errors.New("the automatic retry of its refinement ended without refining it; it is not retried again on its own: press Retry refinement")
 
 // resumeStoppedRefinements is the retries' loop (stopRecovery.retry).
 func resumeStoppedRefinements(ctx context.Context, store stopRecoveryStore, warnings *warningsRegistry, retryRefinement func(context.Context, string) error) {

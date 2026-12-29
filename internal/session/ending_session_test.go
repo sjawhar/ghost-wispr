@@ -164,8 +164,12 @@ func TestAFailedEndThatKeepsTheSessionSealedStoresNoWords(t *testing.T) {
 // takes the phases from the package's own source, not from the phases list,
 // and fails if the list leaves one out: a constant in neither the list nor
 // Phase.String is named by nothing the readers are checked against, and
-// every reader would pass without it. Phase.String, which names them all, is
-// the control: it must pass.
+// every reader would pass without it. It also fails if a reader known to
+// decide by the phase no longer switches over it, which every other check
+// here is blind to: each of those reads a switch that is there. A reader
+// that decides by the phase without a switch (an if, an == or a map) is
+// read by none of this, so a reader of that shape must bring a test of its
+// own. Phase.String, which names them all, is the control: it must pass.
 func TestEveryPhaseSwitchNamesEveryPhase(t *testing.T) {
 	fset := token.NewFileSet()
 	paths, err := filepath.Glob("*.go")
@@ -224,6 +228,41 @@ func readsOnePhase(phase session.Phase) bool {
 	if len(outsideFindings) != 1 {
 		t.Errorf("control: a switch outside the package that names one phase of %d was read as %v; want one finding, that it leaves the others out", len(want), outsideFindings)
 	}
+
+	// A switch that is gone is a reader the findings above cannot see:
+	// each one checks a switch that is there. These functions decide by the
+	// meeting's phase, and a merge or an edit that takes the switch out of
+	// one of them leaves it deciding by something else (a merge with pull
+	// request #347 resolves noSessionTakesWordsLocked to a boolean
+	// expression, which compiles and passes every other test).
+	for _, reader := range []string{"noSessionTakesWordsLocked", "flushBuffer", "String", "MeetingPhase"} {
+		if !switchesOnAPhase(files, reader, want) {
+			t.Errorf("%s decides by the meeting's phase, and no switch in it names one: a reader that stopped switching over the phase decides every phase the same way", reader)
+		}
+	}
+	// The control for the same reader through a constant of its own, which
+	// decides a phase without writing the phase's name.
+	alias := parsePhaseFile(t, fset, "outside_through_a_constant.go", `package other
+
+import "github.com/sjawhar/ghost-wispr/internal/session"
+
+const startingPhase = session.PhaseStarting
+
+func readsOnePhaseByAnotherName(phase session.Phase) bool {
+	switch phase {
+	case startingPhase:
+		return true
+	}
+	return false
+}
+`)
+	aliasFindings, aliasSwitches := phaseSwitches(fset, []*ast.File{alias}, want)
+	if aliasSwitches != 1 {
+		t.Errorf("control: a switch outside the package, on a constant of its own declared from session.PhaseStarting, was read as %d switch(es) over the meeting's phase", aliasSwitches)
+	}
+	if len(aliasFindings) != 1 {
+		t.Errorf("control: a switch outside the package that names one phase of %d through a constant of its own was read as %v; want one finding, that it leaves the others out", len(want), aliasFindings)
+	}
 }
 
 // phaseSwitches reads every switch in files that names a phase of the
@@ -232,7 +271,9 @@ func readsOnePhase(phase session.Phase) bool {
 // finding. A reader in this package names the phases as PhaseX, one outside
 // it as session.PhaseX.
 func phaseSwitches(fset *token.FileSet, files []*ast.File, want []string) (findings []string, switches int) {
+	aliases := phaseAliases(fset, files)
 	for _, file := range files {
+		local := aliases[phaseDir(fset, file)]
 		ast.Inspect(file, func(node ast.Node) bool {
 			stmt, ok := node.(*ast.SwitchStmt)
 			if !ok {
@@ -250,7 +291,7 @@ func phaseSwitches(fset *token.FileSet, files []*ast.File, want []string) (findi
 					continue
 				}
 				for _, expr := range clause.List {
-					if name, ok := phaseName(expr); ok {
+					if name, ok := phaseName(expr, local); ok {
 						named = append(named, name)
 					}
 				}
@@ -273,17 +314,109 @@ func phaseSwitches(fset *token.FileSet, files []*ast.File, want []string) (findi
 	return findings, switches
 }
 
-// phaseName is the name of the phase expr names, as this package writes it:
-// PhaseX in this package, session.PhaseX in any other.
-func phaseName(expr ast.Expr) (string, bool) {
+// switchesOnAPhase reports whether the function named name, in files,
+// switches over the meeting's phase: a case of a switch in it names one of
+// want. A reader known to decide by the phase that no longer switches over
+// it is one every other check here is blind to, since each of those reads
+// the switches that are there.
+func switchesOnAPhase(files []*ast.File, name string, want []string) bool {
+	found := false
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Name.Name != name {
+				continue
+			}
+			ast.Inspect(fn, func(node ast.Node) bool {
+				stmt, ok := node.(*ast.SwitchStmt)
+				if !ok {
+					return true
+				}
+				for _, item := range stmt.Body.List {
+					clause, ok := item.(*ast.CaseClause)
+					if !ok {
+						continue
+					}
+					for _, expr := range clause.List {
+						if phase, ok := phaseName(expr, nil); ok && slices.Contains(want, phase) {
+							found = true
+							return false
+						}
+					}
+				}
+				return true
+			})
+		}
+	}
+	return found
+}
+
+// phaseName is the name of the phase expr names, as a reader writes it:
+// PhaseX in this package, session.PhaseX in any other, or the name of a
+// constant declared from one of those (aliases), which names the phase
+// without writing its name.
+func phaseName(expr ast.Expr, aliases map[string]string) (string, bool) {
 	switch named := expr.(type) {
 	case *ast.Ident:
-		return named.Name, strings.HasPrefix(named.Name, "Phase")
+		if strings.HasPrefix(named.Name, "Phase") {
+			return named.Name, true
+		}
+		phase, ok := aliases[named.Name]
+		return phase, ok
 	case *ast.SelectorExpr:
 		pkg, ok := named.X.(*ast.Ident)
 		return named.Sel.Name, ok && pkg.Name == "session" && strings.HasPrefix(named.Sel.Name, "Phase")
 	}
 	return "", false
+}
+
+// phaseAliases maps, for each directory of files, the name of a constant
+// declared from a phase (const startingPhase = session.PhaseStarting, or
+// from another such constant) to the phase it names. A reader outside this
+// package can switch on such a constant, which decides a phase without
+// writing the phase's name; it is read as the phase it holds. Constants of
+// one directory are read as one package, so two packages that give the same
+// name to constants of different phases are read as the last one found.
+func phaseAliases(fset *token.FileSet, files []*ast.File) map[string]map[string]string {
+	aliases := map[string]map[string]string{}
+	for grew := true; grew; {
+		grew = false
+		for _, file := range files {
+			dir := phaseDir(fset, file)
+			for _, decl := range file.Decls {
+				gen, ok := decl.(*ast.GenDecl)
+				if !ok || gen.Tok != token.CONST {
+					continue
+				}
+				for _, spec := range gen.Specs {
+					value, ok := spec.(*ast.ValueSpec)
+					if !ok || len(value.Names) != len(value.Values) {
+						continue
+					}
+					for i, name := range value.Names {
+						if strings.HasPrefix(name.Name, "Phase") {
+							continue
+						}
+						phase, ok := phaseName(value.Values[i], aliases[dir])
+						if !ok || aliases[dir][name.Name] == phase {
+							continue
+						}
+						if aliases[dir] == nil {
+							aliases[dir] = map[string]string{}
+						}
+						aliases[dir][name.Name] = phase
+						grew = true
+					}
+				}
+			}
+		}
+	}
+	return aliases
+}
+
+// phaseDir is the directory of file, which is its package's.
+func phaseDir(fset *token.FileSet, file *ast.File) string {
+	return filepath.Dir(fset.Position(file.Pos()).Filename)
 }
 
 // appFiles parses every file of the app that is not a test, from the
@@ -341,9 +474,11 @@ func phaseConstName(phase Phase) string {
 
 // declaredPhases lists, sorted, the names of the package's constants of type
 // Phase, as its source declares them: the ones that name the type, those a
-// const block carries the type on to (iota), and those given a Phase value.
-// It reads what a phase added later is named by, whether or not anyone added
-// it to the phases list or to Phase.String.
+// const block carries the type on to (iota), those given a Phase value, and
+// those whose name begins with Phase, which an untyped constant used as a
+// phase does (var _ Phase = PhaseX compiles, and a switch over the phase
+// can name it). It reads what a phase added later is named by, whether or
+// not anyone added it to the phases list or to Phase.String.
 func declaredPhases(files []*ast.File) []string {
 	var names []string
 	for _, file := range files {
@@ -367,11 +502,10 @@ func declaredPhases(files []*ast.File) []string {
 				case len(value.Values) != 0:
 					phaseTyped = isPhaseValue(value.Values)
 				}
-				if !phaseTyped {
-					continue
-				}
 				for _, name := range value.Names {
-					names = append(names, name.Name)
+					if phaseTyped || strings.HasPrefix(name.Name, "Phase") {
+						names = append(names, name.Name)
+					}
 				}
 			}
 		}
