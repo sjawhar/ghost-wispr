@@ -1314,6 +1314,54 @@ func (m *Manager) SettledSession() string {
 	return m.currentSessionID
 }
 
+// FiledIn is the session the words of kept are filed in, read now by the
+// rules their flush follows (flushBuffer): kept is what MessageKeptOn kept of
+// a result from stream (nil: the live stream's current socket). It is the
+// current session, or "" when the words go to the next session or to a start
+// under way:
+//   - while the current session's end seals it, its end drops the words
+//     captured before its recording closed (raiseFloorToCloseLocked), so
+//     those stay the old session's, and the later ones open the next;
+//   - while it ends with capture on, the words captured after its recording
+//     closed wait for the next (splitAtCloseLocked).
+//
+// A result split across the close is filed by its last word. The voice tags
+// the room's recent words with it, so the old meeting's end drops only its
+// own, and not the words that open the next meeting.
+func (m *Manager) FiledIn(stream LiveStream, kept *api.MessageResponse) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.sessionStarts > 0 || m.currentSessionID == "" {
+		return ""
+	}
+	sealed := m.sealedSession != "" && m.sealedSession == m.currentSessionID
+	if !sealed && (!m.endingSession || m.capturePaused) || kept == nil || len(kept.Channel.Alternatives) == 0 {
+		return m.currentSessionID
+	}
+	if stream == nil {
+		stream = m.stream
+	}
+	words := liveWords(kept)
+	if len(words) == 0 {
+		words = []transcribe.Word{{PunctuatedWord: strings.TrimSpace(kept.Channel.Alternatives[0].Transcript)}}
+	}
+	m.timeCapturedLocked(stream, words)
+	if sealed {
+		if m.stream == nil || m.recorder == nil {
+			return ""
+		}
+		since, closed := m.recorder.SinceClose()
+		if !closed || words[len(words)-1].CapturedMid >= max(m.floor, m.stream.Captured()-since) {
+			return ""
+		}
+		return m.currentSessionID
+	}
+	if _, after := m.splitAtCloseLocked(words); len(after) > 0 {
+		return ""
+	}
+	return m.currentSessionID
+}
+
 // SetSummarizer replaces the summarizer used for new sessions.
 // Safe to call concurrently.
 func (m *Manager) SetSummarizer(s Summarizer) {

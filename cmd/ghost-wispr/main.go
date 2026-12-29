@@ -479,6 +479,16 @@ type keptMessager interface {
 // a pause included (contract 4, R4).
 var _ keptMessager = (*session.Manager)(nil)
 
+// wordsFiler is a session manager that says which session the words of a
+// result it kept are filed in (session.Manager.FiledIn), so the voice keeps
+// the room's recent words under that session: the words that open the next
+// meeting while the old one ends are the next meeting's.
+type wordsFiler interface {
+	FiledIn(stream session.LiveStream, kept *api.MessageResponse) string
+}
+
+var _ wordsFiler = (*session.Manager)(nil)
+
 // Message hands a Deepgram result to the session manager, with the stream of
 // the socket that heard it, then what the manager's transcript kept of it to
 // the voice, with the capture gate's stamp and the time this callback began
@@ -498,14 +508,16 @@ func (c transcriptCallback) Message(mr *api.MessageResponse) error {
 	}
 	kept := mr
 	var err error
+	var stream session.LiveStream // nil: the live stream's current socket
+	if c.stream != nil {
+		stream = c.stream
+	}
+	var filer wordsFiler
 	switch manager := c.manager.(type) {
 	case nil:
 	case keptMessager:
-		var stream session.LiveStream // nil: the live stream's current socket
-		if c.stream != nil {
-			stream = c.stream
-		}
 		kept, err = manager.MessageKeptOn(stream, mr)
+		filer, _ = manager.(wordsFiler)
 	default:
 		err = manager.Message(mr)
 	}
@@ -515,6 +527,9 @@ func (c transcriptCallback) Message(mr *api.MessageResponse) error {
 			heardAt = c.stream.CapturedAt
 		}
 		if t := voiceTranscript(kept, entered, func() (int, bool) { return closings, open }, heardAt); t != nil {
+			if filer != nil && t.IsFinal {
+				t.Filed, t.FiledIn = true, filer.FiledIn(stream, kept)
+			}
 			c.voice.OnTranscript(t)
 		}
 	}

@@ -2913,9 +2913,9 @@ func (ex *loopExchange) dropHeard() {
 }
 
 // roomTurn is a final of the room the loop keeps, with the recorder session
-// it was heard in: the one current then, or the one that started next when
-// none was (SessionStarted). A meeting's end drops only its own
-// (dropEndedSession).
+// its words are filed in (Transcript.FiledIn), else the one current then: ""
+// when they go to the next session, which takes them as it starts
+// (SessionStarted). A meeting's end drops only its own (dropEndedSession).
 type roomTurn struct {
 	TurnText
 	session string
@@ -2926,7 +2926,11 @@ func (l *Loop) keepRecentLocked(t *Transcript, now time.Time) {
 	if len(t.Words) > 0 {
 		speaker = t.Words[0].Speaker
 	}
-	l.recent = append(l.recentLocked(now), roomTurn{TurnText{Speaker: speaker, Text: strings.TrimSpace(t.Text), At: now}, l.sessionNow()})
+	session := l.sessionNow()
+	if t.Filed {
+		session = t.FiledIn
+	}
+	l.recent = append(l.recentLocked(now), roomTurn{TurnText{Speaker: speaker, Text: strings.TrimSpace(t.Text), At: now}, session})
 }
 
 // recentLocked is the room's finals of the last recentKept.
