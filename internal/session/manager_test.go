@@ -492,7 +492,7 @@ type batchTranscriberMock struct {
 	transcript string
 	model      string
 	err        error
-	delay      time.Duration
+	release    chan struct{} // if set, a transcription ends only once it is closed
 	calledPath chan string
 }
 
@@ -500,8 +500,8 @@ func (b batchTranscriberMock) Transcribe(_ context.Context, audioPath string) (t
 	if b.calledPath != nil {
 		b.calledPath <- audioPath
 	}
-	if b.delay > 0 {
-		time.Sleep(b.delay)
+	if b.release != nil {
+		<-b.release
 	}
 	if b.err != nil {
 		return transcribe.BatchResult{}, b.err
@@ -1598,11 +1598,12 @@ func TestManager_BatchRefinement_TimeoutFallsBackToStreamingTranscript(t *testin
 	store := newStoreMock()
 	recorder := &recorderMock{recordingPath: filepath.Join(t.TempDir(), "recording.mp3")}
 	transcriptC := make(chan string, 1)
+	late := make(chan struct{})
 
 	manager := NewManager(store, recorder, transcriptCapturingSummarizer{transcriptC: transcriptC}, nil, NewDetector(time.Hour), 0)
 	manager.SetBatchTranscriber(batchTranscriberMock{
 		transcript: "late refinement transcript",
-		delay:      250 * time.Millisecond,
+		release:    late,
 	})
 	manager.SetRefinementWaitTimeout(25 * time.Millisecond)
 
@@ -1626,11 +1627,12 @@ func TestManager_BatchRefinement_TimeoutFallsBackToStreamingTranscript(t *testin
 		if !strings.Contains(usedTranscript, "streaming transcript only") {
 			t.Fatalf("expected summary to use streaming transcript, got %q", usedTranscript)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("expected summarization call")
 	}
 
-	time.Sleep(300 * time.Millisecond)
+	close(late)
+	manager.backgroundWork.Wait() // the refinement stores its result before it ends
 
 	store.mu.Lock()
 	defer store.mu.Unlock()
@@ -1695,11 +1697,12 @@ func TestManager_BatchRefinement_LateCompletionRecanonicalizes(t *testing.T) {
 	store := newStoreMock()
 	recorder := &recorderMock{recordingPath: filepath.Join(t.TempDir(), "recording.mp3")}
 	transcriptC := make(chan string, 1)
+	late := make(chan struct{})
 
 	manager := NewManager(store, recorder, transcriptCapturingSummarizer{transcriptC: transcriptC}, nil, NewDetector(time.Hour), 0)
 	manager.SetBatchTranscriber(batchTranscriberMock{
 		transcript: "late refined transcript",
-		delay:      250 * time.Millisecond,
+		release:    late,
 	})
 	manager.SetRefinementWaitTimeout(25 * time.Millisecond)
 
@@ -1721,12 +1724,13 @@ func TestManager_BatchRefinement_LateCompletionRecanonicalizes(t *testing.T) {
 		if strings.Contains(usedTranscript, "late refined transcript") {
 			t.Fatalf("expected streaming fallback transcript on timeout, got %q", usedTranscript)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("expected summarization call")
 	}
 
 	// Wait for late refinement to complete and re-canonicalize.
-	time.Sleep(400 * time.Millisecond)
+	close(late)
+	manager.backgroundWork.Wait()
 
 	store.mu.Lock()
 	source := store.transcriptSource[sessionID]
