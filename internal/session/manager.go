@@ -54,6 +54,7 @@ type Manager struct {
 	filedTo                        map[uint64]sessionRecord // the filing events of the last recordsKept, by number (SessionOfFiling)
 	filingsForgotten               uint64                   // every filing count at or below it has left the record (SessionOfFiling)
 	filedForNext                   bool                     // a final's words were filed for the next session since the last filing event (MessageKeptOn, flushBuffer)
+	now                            func() time.Time         // the record's clock: nil for time.Now, set by a test (UseClock)
 	startsDone                     *sync.Cond               // signalled (with mu) when a session start finishes
 	endingSession                  bool                     // an end of the current session is under way
 	endsDone                       *sync.Cond               // signalled (with mu) when an end of the session finishes, when endsRunning falls, and when a flush ends
@@ -1539,6 +1540,25 @@ type sessionRecord struct {
 	at time.Time
 }
 
+// UseClock makes the record of starts and filing events take its times from
+// now, instead of time.Now. Only a test calls it, to age the record without
+// waiting for recordsKept; the app leaves the manager on time.Now, whose
+// monotonic reading no clock step moves (sessionRecord).
+func (m *Manager) UseClock(now func() time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.now = now
+}
+
+// recordNow is the clock the record's times come from: time.Now unless a
+// test set another (UseClock). It must be called with m.mu held.
+func (m *Manager) recordNow() time.Time {
+	if m.now != nil {
+		return m.now()
+	}
+	return time.Now()
+}
+
 // forgetOldRecordsLocked drops the starts and filing events recorded more
 // than recordsKept before now, oldest first, and raises the counts below
 // which the record names nothing, so a reader can tell a record that is
@@ -1596,7 +1616,7 @@ func (m *Manager) SessionOfStart(seq uint64) (id string, forgotten bool) {
 // called with m.mu held.
 func (m *Manager) fileLocked(id string) {
 	// Monotonic: see sessionRecord.
-	now := time.Now()
+	now := m.recordNow()
 	m.filings++
 	if m.filedTo == nil {
 		m.filedTo = map[uint64]sessionRecord{}
@@ -1911,7 +1931,7 @@ func (m *Manager) finishSessionStart() {
 			m.startIDs = map[uint64]sessionRecord{}
 		}
 		// Monotonic, as fileLocked's own reading is: see sessionRecord.
-		m.startIDs[seq] = sessionRecord{id: id, at: time.Now()}
+		m.startIDs[seq] = sessionRecord{id: id, at: m.recordNow()}
 		// The record of this start, and of the filing event the start
 		// records, is dropped by its age, not by a count: fileLocked forgets
 		// what is older than recordsKept.

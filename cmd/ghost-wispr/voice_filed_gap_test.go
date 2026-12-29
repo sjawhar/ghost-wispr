@@ -1048,3 +1048,59 @@ func TestAMeetingsWordsStayOutOfALaterVoiceAcrossABurstOfMeetings(t *testing.T) 
 		})
 	}
 }
+
+// TestAFinalWhoseFilingRecordAgedOutReachesNoMeetingsVoice: a final the
+// voice still holds, whose words were filed for the next meeting, must
+// reach no meeting's voice once the record of its filing event has aged out
+// (recordsKept): the loop cannot name the meeting those words went to, so
+// no later meeting's seed may hold them. The record forgets at the next
+// filing event, so the test moves the manager's own record clock past
+// recordsKept (UseClock) and starts one more meeting; it reads no window
+// from the code, only "past the window" and "inside it". The control is the
+// same run with the clock left alone, where the record still names the
+// meeting that stores the words.
+func TestAFinalWhoseFilingRecordAgedOutReachesNoMeetingsVoice(t *testing.T) {
+	const words = "The first meeting chose amber."
+	for _, aged := range []bool{true, false} {
+		name := "the record of the filing event aged out"
+		if !aged {
+			name = "control: the record still names the meeting"
+		}
+		t.Run(name, func(t *testing.T) {
+			r := newFilingRig(t)
+			r.letStarts()
+			r.letEnds()
+			var step atomic.Int64
+			r.manager.UseClock(func() time.Time { return time.Now().Add(time.Duration(step.Load())) })
+			done := r.hearFinal(t, words, false)
+			first := r.startMeeting(t, "the meeting that takes the words")
+			r.endMeeting(t, first, "the meeting that takes the words")
+			if aged {
+				// Far past any window the record could keep, measured by
+				// the clock the record reads.
+				step.Store(int64(24 * time.Hour))
+			}
+			last := r.startMeeting(t, "the meeting that started after it")
+			r.handOn(t, done)
+			heard := nextOn(t, r.heard, "final handed to the voice")
+			opened, recent := r.wake(t)
+			named, forgotten := r.manager.SessionOfFiling(heard.FiledAfter)
+			stored := r.storedText(t, first)
+			t.Logf("aged %v: the record names %q (forgotten %v), the first meeting stores %q, and the voice of %q opened with %q",
+				aged, named, forgotten, stored, opened, recent)
+			if opened != last || !slices.Equal(stored, []string{words}) {
+				t.Fatalf("control: the wake opened the voice in %q and the first meeting stores %q, want the voice in the meeting that started last %s and the words in the first meeting", opened, stored, last)
+			}
+			if aged {
+				if named != "" || !forgotten {
+					t.Errorf("once the record aged out the filing event reads (%q, forgotten %v), want no meeting and forgotten", named, forgotten)
+				}
+			} else if named != first || forgotten {
+				t.Errorf("the filing event reads (%q, forgotten %v), want the meeting that stores the words %s and not forgotten", named, forgotten, first)
+			}
+			if slices.Contains(recent, words) {
+				t.Errorf("the voice of the meeting that started last opened with the earlier meeting's words %q in its seed: %q", words, recent)
+			}
+		})
+	}
+}

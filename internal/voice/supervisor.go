@@ -2822,18 +2822,20 @@ func (l *Loop) prepareSplitRestLocked(w *saidWrites, ex *loopExchange, row *loop
 			rest := &loopRow{announceTalk: other.talk, originSpeech: run.speech,
 				originExchange: other.n, originFrom: other.heardFrom, originTo: other.heardTo}
 			from, to := other.heardFrom, other.heardTo
+			// The run takes its row before the exchange is asked to store
+			// it, as a flush's own run does: an exchange with no session
+			// yet holds the row until it binds, and the run must not then
+			// make a second one of its own.
+			run.row, run.origin = rest, nil
+			run.dirty = false
+			run.publishedStatus, run.publishedText = status, text
 			add, ok := l.prepareRowLocked(other, &storage.VoiceItem{Kind: "said", At: run.at, Text: text,
 				HeardFrom: &from, HeardTo: &to, Held: status == storage.VoiceDeliveryHeld, Status: status,
 				Speech: run.speech}, rest)
 			if !ok {
 				continue
 			}
-			run.row, run.origin = rest, nil
-			if !w.restLocked(&saidAdd{item: *add, row: rest}) {
-				continue
-			}
-			run.dirty = false
-			run.publishedStatus, run.publishedText = status, text
+			w.restLocked(&saidAdd{item: *add, row: rest})
 		}
 	}
 }
