@@ -1934,3 +1934,87 @@ func TestARaiseKeepsALastPointerWhoseRangeTheLivePointerDoesNotBegin(t *testing.
 		})
 	}
 }
+
+// unansweredRegistry is the rig's Envoy with a registry that does not
+// answer while refusing is set; sends go through.
+type unansweredRegistry struct {
+	*joinEnvoy
+	refusing atomic.Bool
+}
+
+func (u *unansweredRegistry) Lookup(ctx context.Context, id string) (envoy.SessionInfo, error) {
+	if u.refusing.Load() {
+		return envoy.SessionInfo{}, errors.New("the registry did not answer")
+	}
+	return u.joinEnvoy.Lookup(ctx, id)
+}
+
+// TestAJoinThatWaitsPastARefinementIsToldTheMeetingsLines fails if a join
+// that waits through a whole meeting, because the registry does not answer
+// for its agent until the meeting has ended and been refined, is never told
+// the lines the room spoke. It is the order seed 304 of the random worlds
+// reached, written out so that it does not depend on that world's draws.
+// The agent was read as gone once, an hour after it was last seen, which
+// ended its first join; it comes back and joins again while nothing
+// records, and from then on the registry does not answer for it, so the
+// roster still holds the answer that it is gone. The meeting records five
+// lines and ends, its sealed hook runs and its refinement replaces the
+// lines, and only then does the registry answer. Each line the room spoke
+// must be in some pointer to the agent; a last pointer that names only the
+// refined line leaves the agent no pointer to the meeting's own lines.
+func TestAJoinThatWaitsPastARefinementIsToldTheMeetingsLines(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	registry := &unansweredRegistry{joinEnvoy: rig.envoy}
+	cfg := rig.roster.cfg
+	cfg.Envoy = registry
+	rig.roster = NewJoinedAgents(&cfg)
+	rig.join("agent-1")
+	rig.envoy.gone("agent-1", rig.clock.Now().Add(-2*time.Hour))
+	rig.round()
+	if open, err := rig.store.OpenJoinedAgents(); err != nil || len(open) != 0 {
+		t.Fatalf("control: after a round read agent-1 gone the open joins are %+v (%v), want none", open, err)
+	}
+	registry.refusing.Store(true)
+	rig.clock.Advance(time.Minute)
+	rig.join("agent-1")
+	rig.record("m1")
+	var spoken []int64
+	for range 5 {
+		spoken = append(spoken, rig.say("m1", "a line"))
+		rig.clock.Advance(20 * time.Second)
+		rig.round()
+	}
+	rig.endWrite("m1")
+	if err := rig.roster.SessionSealed("m1"); err != nil {
+		t.Logf("the sealed hook of m1: %v", err)
+	}
+	rig.roster.SessionEnded(context.Background(), "m1")
+	rig.refine("m1")
+	registry.refusing.Store(false)
+	for range 4 {
+		rig.clock.Advance(time.Minute)
+		rig.round()
+	}
+	sent := rig.envoy.to("agent-1")
+	var ranges []string
+	unnamed := 0
+	for _, ms := range spoken {
+		named := false
+		for i := range sent {
+			p := &sent[i]
+			since, _ := strconv.ParseInt(p.field("since"), 10, 64)
+			to, _ := strconv.ParseInt(p.field("to_ms"), 10, 64)
+			named = named || (p.field("session") == "m1" && since < ms && ms <= to)
+		}
+		if !named {
+			unnamed++
+		}
+	}
+	for i := range sent {
+		ranges = append(ranges, fmt.Sprintf("(%s,%s] %s lines ended %s", sent[i].field("since"), sent[i].field("to_ms"), sent[i].field("lines"), sent[i].field("ended")))
+	}
+	if unnamed > 0 {
+		t.Errorf("%d of the %d lines the room spoke in m1 (%v) are in no pointer to agent-1; it got %d: %s", unnamed, len(spoken), spoken, len(sent), strings.Join(ranges, "; "))
+	}
+}
