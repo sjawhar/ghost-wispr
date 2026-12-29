@@ -2932,9 +2932,18 @@ func (s *SQLiteStore) ClaimRefinementResume(id string) (bool, error) {
 }
 
 // FinishRefinementResume records that session id's automatic refinement retry
-// ended, whatever its result: the session owes nothing more.
+// ended, whatever its result: the session owes nothing more. It means that
+// the attempt is over, not that the refinement is done, so it keeps the
+// record while the refinement is pending or running, as a refused claim
+// does (ClaimRefinementResume): a person's Retry can have made the
+// refinement pending again under the retry (RestoreAudioForRefinement), and
+// clearing the record then would leave it pending, not running and not
+// marked, which no start runs and the page offers no Retry for. Kept, the
+// next start makes that refinement failed, which the page offers a Retry
+// for, and owes no further automatic retry (RecoverStaleRefinements).
 func (s *SQLiteStore) FinishRefinementResume(id string) error {
-	if _, err := s.db.Exec(`UPDATE sessions SET refinement_resume = '' WHERE id = ? AND refinement_resume = ?`, id, refinementResumeAttempted); err != nil {
+	if _, err := s.db.Exec(`UPDATE sessions SET refinement_resume = '' WHERE id = ? AND refinement_resume = ? AND refinement_status NOT IN (?, ?)`,
+		id, refinementResumeAttempted, RefinementPending, RefinementRunning); err != nil {
 		return fmt.Errorf("finish the automatic refinement retry of session %s: %w", id, err)
 	}
 	return nil
