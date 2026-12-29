@@ -18,6 +18,21 @@ import (
 // recording. Any other sync state is left as it is: a REMOTE_DELETED session
 // is uploaded to no folder the user deleted.
 //
+// The same write marks the refinement it makes pending as owed
+// (refinement_resume seal_wait, as MarkRefinementSealWait does): the app
+// starts that refinement after this write commits (cmd/ghost-wispr,
+// keptRecordings.adopt and keptRecordings.save), and a mark written after it
+// would leave a window in which a process exit or a stop finds the
+// refinement pending, not running and not marked, which no start runs and
+// the page offers no Retry for; no_audio, which this replaced, keeps its
+// own. It marks nothing for a test session (nothing refines one), nothing
+// where the refinement was not no_audio, and it never replaces the start's
+// own automatic retry (attempted), which is under way. A unit with no batch
+// transcriber runs no refinement, and the next start makes that refinement
+// failed, which the page offers a Retry for: the store cannot tell such a
+// unit from one whose refinement is owed, and a refinement that is never run
+// and never named is the worse of the two.
+//
 // place, when not nil, puts the recording at audioPath (a rename from the
 // temporary name it was saved under). It runs inside the transaction, once
 // the session is found to take the recording and before it is recorded, so a
@@ -50,11 +65,13 @@ func (s *SQLiteStore) RecordKeptRecording(id, audioPath string, place func() err
 	if _, err := tx.Exec(
 		`UPDATE sessions SET audio_path = ?,
 			refinement_status = CASE WHEN refinement_status = ? THEN ? ELSE refinement_status END,
+			refinement_resume = CASE WHEN refinement_status = ? AND test_session = 0 AND refinement_resume != ? THEN ? ELSE refinement_resume END,
 			sync_status = CASE WHEN sync_state = ? THEN ? ELSE sync_status END,
 			sync_state = CASE WHEN sync_state = ? THEN ? ELSE sync_state END
 		 WHERE id = ?`,
 		audioPath,
 		RefinementNoAudio, RefinementPending,
+		RefinementNoAudio, refinementResumeAttempted, refinementResumeSealWait,
 		SyncStateSynced, SyncPending,
 		SyncStateSynced, SyncStatePending,
 		id,

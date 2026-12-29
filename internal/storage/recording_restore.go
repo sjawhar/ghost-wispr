@@ -180,14 +180,29 @@ func refinementRecordingPaths(q querier, query string, args ...any) ([]string, e
 // refinement before it restores a removed recording (onSessionMerged), so a
 // stop between the restore and the refinement leaves it running, which the
 // next start retries (RecoverStaleRefinements).
+//
+// The same write marks a refinement it makes pending as owed
+// (refinement_resume seal_wait, as MarkRefinementSealWait does): the retry
+// this restores for refines once this write commits (cmd/ghost-wispr,
+// retryRefinementAfterRestoringRecording), and that refinement's own mark
+// comes after it (Manager.RefineSession), so a process exit or a stop
+// between the two would leave the refinement pending, not running and not
+// marked, which no start runs and the page offers no Retry for, where the
+// failed or no_audio this replaced offered one. It marks nothing for a test
+// session, nothing for a session merged into another, and it never replaces
+// the start's own automatic retry (attempted), which this restore is part
+// of.
 func (s *SQLiteStore) RestoreAudioForRefinement(id, beforeAudioPath, restoredAudioPath string) (bool, error) {
 	if strings.TrimSpace(restoredAudioPath) == "" {
 		return false, errors.New("restored audio path is required")
 	}
 	res, err := s.db.Exec(`UPDATE sessions SET audio_path = ?, audio_removed_at = '',
-			refinement_status = CASE WHEN refinement_status = ? THEN refinement_status ELSE ? END
+			refinement_status = CASE WHEN refinement_status = ? THEN refinement_status ELSE ? END,
+			refinement_resume = CASE WHEN refinement_status != ? AND test_session = 0 AND status != ? AND refinement_resume != ? THEN ? ELSE refinement_resume END
 		WHERE id = ? AND audio_path = ?`,
-		restoredAudioPath, RefinementRunning, RefinementPending, id, beforeAudioPath)
+		restoredAudioPath, RefinementRunning, RefinementPending,
+		RefinementRunning, SessionMerged, refinementResumeAttempted, refinementResumeSealWait,
+		id, beforeAudioPath)
 	if err != nil {
 		return false, fmt.Errorf("record restored audio for session %s: %w", id, err)
 	}
