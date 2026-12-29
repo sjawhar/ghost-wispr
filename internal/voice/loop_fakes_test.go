@@ -1230,14 +1230,16 @@ func seedHas(s Seed, text string) bool {
 
 // SplitSaidRow writes a split's rows as the store does, one after another:
 // a fake's writes have no other writer between them.
+//
+//nolint:gocritic // hugeParam: Recorder's contract passes the change by value.
 func (r *fakeLoopRecorder) SplitSaidRow(change storage.SaidRowChange, rest []storage.VoiceItem) (bool, []storage.VoiceItemInsert, error) {
 	changed := true
-	var err error
 	if change.Decide {
+		var err error
 		if changed, err = r.SetVoiceDelivery(change.ID, change.Text, change.Status, change.Held, change.Exchange, change.Speech, change.From, change.To); err != nil {
 			return false, nil, err
 		}
-	} else if err = r.SetVoiceItemText(change.ID, change.Text); err != nil {
+	} else if err := r.SetVoiceItemText(change.ID, change.Text); err != nil {
 		return false, nil, err
 	}
 	added := make([]storage.VoiceItemInsert, 0, len(rest))

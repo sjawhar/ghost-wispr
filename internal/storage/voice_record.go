@@ -326,6 +326,8 @@ type VoiceItemInsert struct {
 // With one transaction every reader sees the rows before the split or
 // after, never between. An erasure of the shortened row or of any of the
 // rest refuses the whole change, which leaves the record as it was.
+//
+//nolint:gocritic // hugeParam: voice.Recorder passes the change by value
 func (s *SQLiteStore) SplitSaidRow(change SaidRowChange, rest []VoiceItem) (bool, []VoiceItemInsert, error) {
 	what := fmt.Sprintf("split said row %d into %d rows", change.ID, len(rest)+1)
 	for i := range rest {
@@ -350,7 +352,7 @@ func (s *SQLiteStore) SplitSaidRow(change SaidRowChange, rest []VoiceItem) (bool
 	defer func() { _ = tx.Rollback() }()
 	changed := true
 	if change.Decide {
-		if changed, err = setVoiceDeliveryTx(tx, change); err != nil {
+		if changed, err = setVoiceDeliveryTx(tx, &change); err != nil {
 			return false, nil, fmt.Errorf("%s: %w", what, err)
 		}
 	} else if _, err = tx.Exec(`UPDATE voice_record SET text = ? WHERE id = ? AND kind = 'said'`, optionalText(change.Text), change.ID); err != nil {
@@ -424,8 +426,9 @@ func (s *SQLiteStore) SetVoiceDelivery(id int64, text, status string, held bool,
 		return false, fmt.Errorf("begin voice delivery update: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	changed, err := setVoiceDeliveryTx(tx, SaidRowChange{ID: id, Text: text, Decide: true, Status: status,
-		Held: held, Exchange: exchange, Speech: speech, From: from, To: to})
+	change := SaidRowChange{ID: id, Text: text, Decide: true, Status: status,
+		Held: held, Exchange: exchange, Speech: speech, From: from, To: to}
+	changed, err := setVoiceDeliveryTx(tx, &change)
 	if err != nil {
 		return false, err
 	}
@@ -437,7 +440,7 @@ func (s *SQLiteStore) SetVoiceDelivery(id int64, text, status string, held bool,
 
 // setVoiceDeliveryTx decides a pending said row in tx and reports whether it
 // changed the row. A row an erasure removed gives ErrVoiceItemErased.
-func setVoiceDeliveryTx(tx *sql.Tx, change SaidRowChange) (bool, error) {
+func setVoiceDeliveryTx(tx *sql.Tx, change *SaidRowChange) (bool, error) {
 	fromText, toText := recordTime(change.From), recordTime(change.To)
 	result, err := tx.Exec(`UPDATE voice_record SET text = ?, status = ?, exchange = ?, speech = ?, heard_from = ?, heard_to = ?,
 		held = CASE WHEN ? AND EXISTS (SELECT 1 FROM sessions WHERE id = voice_record.session_id AND status = 'active') THEN 1 ELSE 0 END

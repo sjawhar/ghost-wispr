@@ -70,6 +70,7 @@ func (s *endBetweenWritesStore) SetVoiceItemText(id int64, text string) error {
 	return err
 }
 
+//nolint:gocritic // hugeParam: Recorder's contract passes the row by value.
 func (s *endBetweenWritesStore) AddVoiceItem(item storage.VoiceItem) (int64, bool, error) {
 	if item.Kind == "said" {
 		s.at(beforeFirstWrite)
@@ -81,11 +82,25 @@ func (s *endBetweenWritesStore) AddVoiceItem(item storage.VoiceItem) (int64, boo
 	return id, inserted, err
 }
 
+//nolint:gocritic // hugeParam: Recorder's contract passes the change by value.
 func (s *endBetweenWritesStore) SplitSaidRow(change storage.SaidRowChange, rest []storage.VoiceItem) (bool, []storage.VoiceItemInsert, error) {
 	s.at(beforeFirstWrite)
 	changed, added, err := s.SQLiteStore.SplitSaidRow(change, rest)
 	s.after("split: shorten to " + change.Text + ", then insert the rest")
 	return changed, added, err
+}
+
+// waitForLoopWrites waits until the loop has made a write of a said row
+// since the store was armed. The control "after every write of the loop"
+// runs the meeting's end after the loop's writes; without this wait it can
+// run before any of them, and then it passes while saying nothing.
+func waitForLoopWrites(t *testing.T, cut *endBetweenWritesStore) {
+	t.Helper()
+	eventually(t, "the loop's own writes of the split", func() bool {
+		cut.mu.Lock()
+		defer cut.mu.Unlock()
+		return len(cut.wrote) > 0
+	})
 }
 
 // The points at which the meeting's end writes. "After the loop's first
@@ -160,17 +175,16 @@ func TestAMessageTheVoiceSaidGetsNoNoticeWhenTheEndWritesBetweenTheRowsOfASplit(
 				}
 				ended := make(chan error, 1)
 				cut.end = func() { ended <- store.EndSession("sess-1", loopBase.Add(time.Hour), "", "") }
-				if point != afterEveryWrite {
-					cut.mu.Lock()
-					cut.armed = true
-					cut.mu.Unlock()
-				}
+				cut.mu.Lock()
+				cut.armed = true
+				cut.mu.Unlock()
 				for _, fragment := range []string{"a", "b"} {
 					c.send(TalkEvent{Kind: Delivered, Speech: speech, Fragments: []string{fragment}, Outcome: OutcomeUnknown})
 				}
 				release() // the voice's events end, and the loop writes its decisions
 				if point == afterEveryWrite {
 					drainRecord(t, r)
+					waitForLoopWrites(t, cut)
 					cut.end()
 				}
 				select {

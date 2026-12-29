@@ -396,6 +396,12 @@ type loopSaid struct {
 	publishedStatus string
 	publishedText   string // the text its row last carried
 	dirty           bool
+	// origin is the row this run's words left when a split took them out of
+	// it. The flush that shortens that row writes this run's own row in the
+	// same write: between two writes these words are in no row at all. A
+	// later split hands origin on, and a run that moves to another exchange
+	// keeps it, so the flush finds it wherever it is by then.
+	origin *loopRow
 }
 
 type loopFragment struct {
@@ -1611,7 +1617,15 @@ func (l *Loop) splitDeliveryLocked(ex *loopExchange, said *loopSaid) []*loopExch
 		}
 		run := said
 		if from != 0 {
-			run = &loopSaid{at: first.at}
+			// These words leave the row that holds them, which is said's
+			// own row, or the row said's words left if it has none yet:
+			// the shortening of that row and this run's own row are one
+			// write (prepareSplitRestLocked), wherever this run ends up.
+			origin := said.row
+			if origin == nil {
+				origin = said.origin
+			}
+			run = &loopSaid{at: first.at, origin: origin}
 		}
 		run.speech, run.status, run.dirty = speech, status, true
 		run.fragments = append([]*loopFragment(nil), fragments[from:to]...)
@@ -1695,13 +1709,17 @@ func (l *Loop) flushSaidLocked(ex *loopExchange) {
 				originExchange: ex.n, originFrom: ex.heardFrom, originTo: ex.heardTo}
 			from, to := ex.heardFrom, ex.heardTo
 			if add, ok := l.prepareRowLocked(ex, &storage.VoiceItem{Kind: "said", At: said.at, Text: text, HeardFrom: &from, HeardTo: &to, Held: held, Status: status, Speech: said.speech}, said.row); ok {
-				writes.addLocked(said.speech, saidAdd{item: *add, row: said.row})
+				writes.addLocked(&saidAdd{item: *add, row: said.row})
 			}
 		} else if writes.rec != nil {
 			change := storage.SaidRowChange{Text: text, Status: status, Held: held,
 				Exchange: ex.n, Speech: said.speech, From: ex.heardFrom, To: ex.heardTo}
 			change.Decide = said.publishedStatus == storage.VoiceDeliveryPending && status != storage.VoiceDeliveryPending
-			writes.changeLocked(said.speech, change, said.row, said.fragments)
+			writes.changeLocked(&change, said.row, said.fragments)
+			// The rows the words this row lost now need belong to this
+			// write: the shortening and they are one write of the record,
+			// whatever speech owns them and whichever exchange keeps them.
+			l.prepareSplitRestLocked(&writes, ex, said.row)
 		}
 		said.publishedStatus, said.publishedText = status, text
 	}
@@ -2747,22 +2765,77 @@ type saidWrites struct {
 	writes    []saidWrite
 }
 
-// changeLocked starts the group of the speech whose row this flush changes
-// and returns it, so the rows of that speech's split join it.
-func (w *saidWrites) changeLocked(speech uint64, change storage.SaidRowChange, row *loopRow, fragments []*loopFragment) {
-	w.writes = append(w.writes, saidWrite{rec: w.rec, tk: w.tk, sessionID: w.sessionID, speech: speech,
-		hasChange: true, change: change, changeRow: row, fragments: fragments})
+// changeLocked opens the group of a row this flush changes. The rows the
+// words that row lost now need join it (restLocked), so a split is one
+// write of the record.
+func (w *saidWrites) changeLocked(change *storage.SaidRowChange, row *loopRow, fragments []*loopFragment) {
+	w.writes = append(w.writes, saidWrite{rec: w.rec, tk: w.tk, sessionID: w.sessionID,
+		hasChange: true, change: *change, changeRow: row, fragments: fragments})
 }
 
-// addLocked puts add in the group of its speech, which is the group this
-// flush last opened for it, or a group of its own.
-func (w *saidWrites) addLocked(speech uint64, add saidAdd) {
-	if n := len(w.writes); n > 0 && w.writes[n-1].speech == speech {
-		w.writes[n-1].adds = append(w.writes[n-1].adds, add)
+// restLocked puts add in the group this flush opened last, which is the
+// change of the row add's words left.
+func (w *saidWrites) restLocked(add *saidAdd) bool {
+	n := len(w.writes)
+	if n == 0 || !w.writes[n-1].hasChange {
+		return false
+	}
+	w.writes[n-1].adds = append(w.writes[n-1].adds, *add)
+	return true
+}
+
+// addLocked gives add a write of its own: it is a row this flush adds that
+// no row of the record lost its words to.
+func (w *saidWrites) addLocked(add *saidAdd) {
+	w.writes = append(w.writes, saidWrite{rec: w.rec, tk: w.tk, sessionID: w.sessionID,
+		adds: []saidAdd{*add}})
+}
+
+// prepareSplitRestLocked gives every run whose words left row the row it
+// now needs, in the group of that row's change, so a split is one write of
+// the record. It looks for those runs in every exchange of the talk, since
+// a split moves a run whose final owner started in a later exchange to that
+// exchange (splitDeliveryLocked), and prepares each in the exchange that
+// keeps it, which is where its words were heard. A run of spaces alone has
+// no words a notice could name, so it waits for its own flush as any other
+// run of spaces does. A run whose exchange has no session yet keeps no row
+// here: its exchange holds it until it binds (prepareRowLocked), and the
+// shortening is then a write of its own.
+func (l *Loop) prepareSplitRestLocked(w *saidWrites, ex *loopExchange, row *loopRow) {
+	if row == nil || ex.talk == nil {
 		return
 	}
-	w.writes = append(w.writes, saidWrite{rec: w.rec, tk: w.tk, sessionID: w.sessionID, speech: speech,
-		adds: []saidAdd{add}})
+	for _, other := range ex.talk.exchanges {
+		for _, run := range other.said {
+			if run.origin != row || run.row != nil {
+				continue
+			}
+			var joined strings.Builder
+			for _, f := range run.fragments {
+				joined.WriteString(f.text)
+			}
+			text := joined.String()
+			if strings.TrimSpace(text) == "" {
+				continue
+			}
+			status := run.status
+			rest := &loopRow{announceTalk: other.talk, originSpeech: run.speech,
+				originExchange: other.n, originFrom: other.heardFrom, originTo: other.heardTo}
+			from, to := other.heardFrom, other.heardTo
+			add, ok := l.prepareRowLocked(other, &storage.VoiceItem{Kind: "said", At: run.at, Text: text,
+				HeardFrom: &from, HeardTo: &to, Held: status == storage.VoiceDeliveryHeld, Status: status,
+				Speech: run.speech}, rest)
+			if !ok {
+				continue
+			}
+			run.row, run.origin = rest, nil
+			if !w.restLocked(&saidAdd{item: *add, row: rest}) {
+				continue
+			}
+			run.dirty = false
+			run.publishedStatus, run.publishedText = status, text
+		}
+	}
 }
 
 // queueSaidWritesLocked queues w on the effects queue, as one piece of
