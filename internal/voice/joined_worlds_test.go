@@ -340,11 +340,25 @@ func (s *worldStore) SetJoinedAgentTitle(id int64, title string) error {
 	return s.JoinedStore.SetJoinedAgentTitle(id, title)
 }
 
-func (s *worldStore) NoteJoinedAgentPointer(id, to int64) error {
-	if err := s.refuse("NoteJoinedAgentPointer", id, to); err != nil {
+func (s *worldStore) StoreJoinedAgentFlight(id int64, m string, flight storage.PointerFlight) (bool, error) {
+	if err := s.refuse("StoreJoinedAgentFlight", id, m, flight); err != nil {
+		return false, err
+	}
+	return s.JoinedStore.StoreJoinedAgentFlight(id, m, flight)
+}
+
+func (s *worldStore) LandJoinedAgentPointer(id int64, m string, since, to int64) (bool, error) {
+	if err := s.refuse("LandJoinedAgentPointer", id, m, since, to); err != nil {
+		return false, err
+	}
+	return s.JoinedStore.LandJoinedAgentPointer(id, m, since, to)
+}
+
+func (s *worldStore) ClearJoinedAgentFlight(id int64) error {
+	if err := s.refuse("ClearJoinedAgentFlight", id); err != nil {
 		return err
 	}
-	return s.JoinedStore.NoteJoinedAgentPointer(id, to)
+	return s.JoinedStore.ClearJoinedAgentFlight(id)
 }
 
 func (s *worldStore) EndJoinedAgent(id int64, at time.Time, reason string, owed *storage.OwedPointer) error {
@@ -359,13 +373,6 @@ func (s *worldStore) ForgetOwedPointer(id int64) error {
 		return err
 	}
 	return s.JoinedStore.ForgetOwedPointer(id)
-}
-
-func (s *worldStore) ReplaceOwedPointer(id int64, was, now storage.OwedPointer) (bool, error) {
-	if err := s.refuse("ReplaceOwedPointer", id, was, now); err != nil {
-		return false, err
-	}
-	return s.JoinedStore.ReplaceOwedPointer(id, was, now)
 }
 
 func (s *worldStore) GetSession(id string) (storage.Session, error) {
@@ -413,9 +420,9 @@ func (s *worldStore) SegmentsInRange(id string, since, until int64) ([]transcrib
 // joinedStoreCalls are the store calls a held send's landing may have refused.
 var joinedStoreCalls = []string{
 	"AddJoinedAgent", "LeaveJoinedAgent", "JoinOrderOf", "OpenJoinedAgents", "JoinedAgentsOwedAPointer",
-	"BindJoinedAgent", "SetJoinedAgentTitle", "NoteJoinedAgentPointer", "EndJoinedAgent", "ForgetOwedPointer",
-	"ReplaceOwedPointer", "GetSession", "FirstSessionNotEndedBy", "UnbindJoinedAgent", "UncheckedJoinedAgents",
-	"CheckJoinedAgent", "SegmentsInRange",
+	"BindJoinedAgent", "SetJoinedAgentTitle", "StoreJoinedAgentFlight", "LandJoinedAgentPointer",
+	"ClearJoinedAgentFlight", "EndJoinedAgent", "ForgetOwedPointer", "GetSession", "FirstSessionNotEndedBy",
+	"UnbindJoinedAgent", "UncheckedJoinedAgents", "CheckJoinedAgent", "SegmentsInRange",
 }
 
 // awaySpan is one time an agent's Envoy session stopped; back is zero while
@@ -723,6 +730,9 @@ type world struct {
 	unhealthy time.Time
 	sealsOwed []*worldMeeting
 	holding   *worldHold
+	// pending are the senders started beside a held send that wait for
+	// it (sender).
+	pending []pendingCall
 
 	problems []string
 	seen     map[string]bool
@@ -1038,7 +1048,79 @@ func (w *world) end() {
 		return
 	}
 	w.seal(m)
-	w.roster().SessionEnded(context.Background(), m.id)
+	roster := w.roster()
+	w.sender("the end hook of "+m.id, func() { roster.SessionEnded(context.Background(), m.id) }, nil)
+}
+
+// pendingCall is a call of the roster the world started on a goroutine of
+// its own, with what the world owes once it returns.
+type pendingCall struct {
+	what  string
+	done  chan struct{}
+	after func()
+}
+
+// sender runs a call of the roster that sends to agents — a round, or a
+// meeting's end hook — and then after. While Envoy holds a send open it runs
+// the call on a goroutine of its own, and a call that has not returned within
+// senderGrace is waited for once that send is let go (awaitSenders), with
+// after run then.
+//
+// It must, and this is R3's rule seen from the world: one sender for one
+// agent at a time (sendAgent). A second sender of an agent whose send Envoy
+// holds waits for that send, and the unit's own two senders are each
+// background work of the manager (session.Manager.Go for the end hook, the
+// Run loop for the rounds), so on the unit that wait costs nothing but the
+// agent's round deadline. A world that called the second one in the
+// goroutine that must later let the held send go would wait for itself, and
+// its step would hang rather than fail.
+func (w *world) sender(what string, call, after func()) {
+	if w.holding == nil {
+		call()
+		if after != nil {
+			after()
+		}
+		return
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); call() }()
+	// Most such calls never reach the held agent's send lock and return at
+	// once; the world then goes on in the order a call made here would have
+	// kept. One that does not return in the grace waits on that lock, with
+	// every store write before its sends already done.
+	select {
+	case <-done:
+		if after != nil {
+			after()
+		}
+		return
+	case <-time.After(senderGrace):
+	}
+	w.pending = append(w.pending, pendingCall{what: what, done: done, after: after})
+	w.say("%s waits for the held send", what)
+}
+
+// senderGrace is how long the world gives a sender started beside a held send
+// to return before it takes it for one that waits on that send's lock. It
+// decides only the order of the world's next steps against that sender's
+// remaining sends, never whether a check passes.
+const senderGrace = 200 * time.Millisecond
+
+// awaitSenders waits for each call sender started beside a held send, each
+// under the step's own bound, and then runs what it owes the world.
+func (w *world) awaitSenders() {
+	pending := w.pending
+	w.pending = nil
+	for _, p := range pending {
+		func() {
+			stop := watchStep(fmt.Sprintf("random world seed %d, step %d: %s, after the held send was let go", w.seed, w.steps, p.what), worldStepBound)
+			defer stop()
+			<-p.done
+		}()
+		if p.after != nil {
+			p.after()
+		}
+	}
 }
 
 // restart stops the unit and starts it again on the same store. A meeting
@@ -1355,6 +1437,7 @@ func (w *world) holdASend(agents []string, agent string) {
 	w.f.refuseLanding(nil)
 	w.e.dropHold()
 	w.holding = nil
+	w.awaitSenders()
 	refused, _ := w.rec.between(from, to)
 	w.e.mu.Lock()
 	if p := w.e.byKey[h.key]; p != nil {
@@ -1402,8 +1485,9 @@ func (w *world) whileHeld(agents []string, fromEnd bool) {
 	case p < 94 && fromEnd:
 		// The round that is due runs beside the end hook's held send.
 		w.moveClock(w.next.Sub(w.clockNow()))
-		w.roster().Round(context.Background())
-		w.roundDone()
+		w.next = w.next.Add(time.Minute)
+		roster := w.roster()
+		w.sender("the round", func() { roster.Round(context.Background()) }, w.checkDue)
 	default:
 		w.stopOrReturn(a)
 	}
@@ -1565,10 +1649,8 @@ func (w *world) whyTwice(first, second *storedPointer) string {
 	switch {
 	case !first.answered:
 		return "the first one's answer was lost"
-	case first.held && !first.ended && slices.Contains(first.refusedLanding, "JoinedAgentsOwedAPointer"):
-		return "S-B1, the owed read failed as the live pointer landed"
-	case first.held && !first.ended && slices.Contains(first.refusedLanding, "OpenJoinedAgents"):
-		return "item 9, the open read failed as the live pointer landed"
+	case first.held && slices.Contains(first.refusedLanding, "LandJoinedAgentPointer"):
+		return "the landing write was refused as the held pointer landed"
 	case restarted || (first.held && slices.ContainsFunc(first.whileHeld, func(e string) bool { return e == "restart" })):
 		return "a restart came between them"
 	case len(refused) > 0:
@@ -1886,25 +1968,29 @@ func TestTheSealedHookRefusesAMeetingWhoseJoinIsStillOpen(t *testing.T) {
 	}
 }
 
-// TestARaiseKeepsALastPointerWhoseRangeTheLivePointerDoesNotBegin fails if a
-// live pointer that lands late raises a last pointer whose range it does not
-// begin. A raise moves the last pointer's start to the live pointer's end
-// and takes the live pointer's count off it (raiseOwedLocked), which is
-// right only for the last pointer the end wrote from the same cursor: one
-// already raised past a later pointer, or written for a later meeting,
-// begins elsewhere, and raising it again drops the lines between the two
-// starts from every pointer the agent will ever get.
+// TestALivePointerThatLandsLateLeavesTheLastPointerAsItWas fails if a live
+// pointer that lands after its join ended changes the last pointer the end
+// fixed, whatever range that last pointer holds. The end fixes the last
+// range from where the flight ends (sinceOf), so a live pointer's landing has
+// nothing to give it: the landing write moves the cursor and clears the
+// flight (landFlight, storage.SQLiteStore.LandJoinedAgentPointer), and only
+// the landing of a last pointer forgets what the join is owed.
 //
-// The random worlds reach no such landing, so cutting the guard changed none
-// of them (R6's control m-guard941). Here the state is built in the store
-// and raiseOwedLocked is called on it.
-func TestARaiseKeepsALastPointerWhoseRangeTheLivePointerDoesNotBegin(t *testing.T) {
+// It is R6's test of the base-equality guard of raiseOwedLocked (control
+// m-guard941), ported to the stored flight. R3 deleted the raise, and the
+// guard with it: no landing rewrites a last pointer now. What stands between
+// a live landing and the last pointer is landFlight's own check that the
+// pointer it landed is a last one before it forgets the owed range. The
+// state is built in the store, a live flight kept across a "meeting ended"
+// end, and landFlight is called on it; the two owed ranges are R6's, one
+// that begins after the live pointer and one that ends inside it.
+func TestALivePointerThatLandsLateLeavesTheLastPointerAsItWas(t *testing.T) {
 	runParallel(t)
 	for _, c := range []struct {
 		name string
 		owed storage.OwedPointer
 	}{
-		{"the last pointer was raised past a later live pointer", storage.OwedPointer{SinceMs: 100, ToMs: 200, Lines: 2}},
+		{"the last pointer begins after the live pointer", storage.OwedPointer{SinceMs: 100, ToMs: 200, Lines: 2}},
 		{"the last pointer ends before the live pointer does", storage.OwedPointer{SinceMs: 0, ToMs: 40, Lines: 1}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -1912,23 +1998,26 @@ func TestARaiseKeepsALastPointerWhoseRangeTheLivePointerDoesNotBegin(t *testing.
 			rig.record("m1")
 			rig.join("agent-1")
 			join := rig.openJoin("agent-1")
+			// A live pointer of the same join and meeting is out: its flight
+			// is on the row, and the end for the meeting keeps it.
+			live := pointer{join: join.ID, agent: "agent-1", sessionID: "m1", since: 0, to: 50, lines: 1}
+			if stored, err := rig.store.StoreJoinedAgentFlight(join.ID, "m1", storage.PointerFlight{SinceMs: live.since, ToMs: live.to, Lines: live.lines}); err != nil || !stored {
+				t.Fatalf("control: the flight of the live pointer was not written (%v, %v)", stored, err)
+			}
 			rig.endWrite("m1")
 			if err := rig.store.EndJoinedAgent(join.ID, rig.clock.Now(), storage.LeaveMeetingEnded, &c.owed); err != nil {
 				t.Fatal(err)
 			}
-			// A live pointer of the same join and meeting, landing after the
-			// end wrote the last pointer: it begins at the cursor the join
-			// had before the owed range above.
-			landed := &work{p: pointer{join: join.ID, agent: "agent-1", sessionID: "m1", since: 0, to: 50, lines: 1}}
-			rig.roster.mu.Lock()
-			rig.roster.raiseOwedLocked(landed)
-			rig.roster.mu.Unlock()
+			rig.roster.landFlight(live)
 			owed, err := rig.store.JoinedAgentsOwedAPointer()
 			if err != nil || len(owed) != 1 || owed[0].Owed == nil {
 				t.Fatalf("the joins owed a last pointer are %+v (%v), want agent-1's", owed, err)
 			}
+			if owed[0].Flight != nil || owed[0].SinceMs != live.to {
+				t.Fatalf("control: the live pointer did not land (flight %+v, cursor %d), so its landing was never tried against the last pointer", owed[0].Flight, owed[0].SinceMs)
+			}
 			if *owed[0].Owed != c.owed {
-				t.Errorf("the last pointer of agent-1 is (%d,%d] %d lines; the live pointer over (0,50] does not begin its range, so it must stay (%d,%d] %d lines",
+				t.Errorf("the last pointer of agent-1 is (%d,%d] %d lines; the live pointer over (0,50] landed after the end fixed it, so it must stay (%d,%d] %d lines",
 					owed[0].Owed.SinceMs, owed[0].Owed.ToMs, owed[0].Owed.Lines, c.owed.SinceMs, c.owed.ToMs, c.owed.Lines)
 			}
 		})
