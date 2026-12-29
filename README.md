@@ -1180,6 +1180,32 @@ login, a WebSocket handshake (`/ws`, `/call`) and every `POST`, `PATCH`, `PUT` a
 request came to and `public_url`. A client that sends no `Origin`, such as `curl`, an agent or the
 call bridge, is not affected.
 
+### The record of a deleted session
+
+Every delete of a session leaves a record in the journal, in two kinds of line. A reader joins
+them on `session_id`:
+
+- `SESSION-DELETED`, one for each session row the delete removed, with `session_id`,
+  `test_session`, `segments_deleted` and `voice_records_deleted`. The store writes it, so a
+  delete through `DELETE /api/sessions/{id}` and the age delete that garbage collection makes
+  both leave it. The counts are read in the delete's own transaction.
+- `SESSION-DELETED-BY`, one for each of the same sessions, with `session_id`, `by` and
+  `principal`: who asked. `by` is the kind of the caller's principal, as
+  [Who may use the API](#who-may-use-the-api) resolves it, so a delete from the unit itself is
+  `by=pi`; the age delete is `by=gc`.
+
+The time is the record's own `timestamp`. No line holds a word of the session: no title,
+transcript, speaker name or voice-record text. Each is written whatever `log_level` says, as
+each `AUTH-` line is, so a unit set to `warn` still accounts for every session it removed. On
+the Pi:
+
+```bash
+sudo journalctl _SYSTEMD_USER_UNIT=ghost-wispr.service -o cat | grep SESSION-DELETED
+```
+
+A delete made outside the app, with the `sqlite3` shell against the database file, leaves no
+such line.
+
 ### Envoy events
 
 With `envoy_enabled`, Ghost Wispr publishes `session_started`, `session_ended` and `summary_ready`

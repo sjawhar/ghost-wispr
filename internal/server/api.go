@@ -22,6 +22,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/embedding"
+	"github.com/sjawhar/ghost-wispr/internal/logging"
 	"github.com/sjawhar/ghost-wispr/internal/providers"
 	recordingname "github.com/sjawhar/ghost-wispr/internal/recording"
 	"github.com/sjawhar/ghost-wispr/internal/session"
@@ -69,6 +70,8 @@ type SessionStore interface {
 	// session is off its name.
 	DeletedSessionAudio() ([]storage.DeletedSessionAudio, error)
 	ClearDeletedSessionAudio(id string) error
+	// DeleteSession deletes the session and those merged into it, and
+	// writes the SESSION-DELETED journal line of each row it removed.
 	DeleteSession(id, audioDir string) (string, error)
 	MergeSessions(newID string, sourceIDs []string, startedAt, endedAt time.Time) error
 	Search(query string, opts storage.SearchOptions) ([]storage.SearchResult, error)
@@ -171,7 +174,7 @@ const maxLoggedReader = 200
 // wrapping the default handler as the authorization table's audit does
 // (NewAuthorizer). A segments read must leave a record at every level.
 func auditLogger() *slog.Logger {
-	return slog.New(unleveled{slog.Default().Handler()})
+	return logging.Unleveled(slog.Default())
 }
 
 func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks, healthChecker HealthChecker, cfgStore *config.Store, embeddingClient embedding.Client) {
