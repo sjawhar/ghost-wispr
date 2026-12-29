@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +16,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/fakeclock"
+	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
@@ -159,6 +161,34 @@ func (e *countingEnvoy) all() []sentMessage {
 	return append([]sentMessage(nil), e.sent...)
 }
 
+// rosterTiming records the timing lines the roster writes through the hook
+// startJoinedAgents gives it.
+type rosterTiming struct {
+	mu    sync.Mutex
+	lines []timingLine
+}
+
+type timingLine struct {
+	event, sessionID string
+	kv               map[string]any
+}
+
+func (r *rosterTiming) write(event, sessionID string, _ monoclock.Stamp, kv ...any) {
+	line := timingLine{event: event, sessionID: sessionID, kv: map[string]any{}}
+	for i := 0; i+1 < len(kv); i += 2 {
+		line.kv[fmt.Sprint(kv[i])] = kv[i+1]
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.lines = append(r.lines, line)
+}
+
+func (r *rosterTiming) all() []timingLine {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.lines)
+}
+
 // TestTheUnitWiresItsRosterEndToEnd fails if a line of the roster's wiring
 // is missing: the roster as startJoinedAgents builds it, with the voice
 // startVoice builds over it, must start its rounds at the configured
@@ -185,7 +215,8 @@ func TestTheUnitWiresItsRosterEndToEnd(t *testing.T) {
 	agents := &countingEnvoy{}
 	cfg := &config.Config{PublicURL: "https://unit.example.test/", Voice: config.Voice{JoinPointerInterval: "45s"}}
 
-	joined := startJoinedAgents(manager, store, agents, cfg, lifetime, clock)
+	timing := &rosterTiming{}
+	joined := startJoinedAgents(manager, store, agents, cfg, lifetime, clock, timing.write)
 
 	sealed := manager.sealedHook()
 	if sealed == nil {
@@ -286,6 +317,16 @@ func TestTheUnitWiresItsRosterEndToEnd(t *testing.T) {
 	want := fmt.Sprintf("read: https://unit.example.test/api/sessions/sess-1/segments?since=0&until=%d&reader=agent-1", at.UnixMilli())
 	if !strings.Contains(sent[0].text, want) || !strings.Contains(sent[0].text, "lines: 2") {
 		t.Errorf("the pointer does not name both lines at the unit's own address:\n%s\nwant 2 lines and %q", sent[0].text, want)
+	}
+	// Each of the two rounds over the open session wrote the agent's
+	// pointer_round line through the unit's hook: the first sent nothing,
+	// held below the stamped line, and the second sent the one pointer.
+	var rounds []string
+	for _, line := range timing.all() {
+		rounds = append(rounds, fmt.Sprintf("%s %s %v %v", line.event, line.sessionID, line.kv["agent"], line.kv["pointers"]))
+	}
+	if want := []string{"pointer_round sess-1 agent-1 0", "pointer_round sess-1 agent-1 1"}; !slices.Equal(rounds, want) {
+		t.Errorf("the roster wrote the timing lines %q through the unit's hook, want %q", rounds, want)
 	}
 
 	// The meeting ends while the unit's Envoy session is closed: the round
