@@ -78,6 +78,8 @@ type JoinedStore interface {
 	GetSession(id string) (storage.Session, error)
 	FirstSessionNotEndedBy(at time.Time) (storage.Session, bool, error)
 	UnbindJoinedAgent(id int64, sessionID string, at time.Time) (bool, error)
+	UncheckedJoinedAgents() ([]storage.JoinedAgent, error)
+	CheckJoinedAgent(id int64, sessionID string) error
 	SegmentsInRange(sessionID string, sinceMs, untilMs int64) ([]transcribe.Segment, error)
 }
 
@@ -1238,8 +1240,9 @@ func (r *JoinedAgents) readAgents(ctx context.Context) func() map[string]envoy.S
 // applyGone ends the join of each agent Envoy reports gone and drops the
 // last pointer it is owed, since no send can place that any more, and
 // writes the Envoy session title of each one still there, which a meeting's
-// page lists. It gives back the round's pointers without those of an agent
-// that is gone: it stopped listening an hour ago (goneAt).
+// page lists, and checks each binding no answer has checked yet
+// (checkBindingsLocked). It gives back the round's pointers without those of
+// an agent that is gone: it stopped listening an hour ago (goneAt).
 //
 // It takes the answers to the rows as they are now, which the reads did not
 // hold the lock to wait for.
@@ -1267,10 +1270,6 @@ func (r *JoinedAgents) applyGone(items []work, answered map[string]envoy.Session
 			continue
 		}
 		gone[a.Agent] = true
-		if r.boundAfterGoneLocked(a, info, at) {
-			r.unbindLocked(a, at)
-			continue
-		}
 		if a.LeftAt.IsZero() {
 			_ = r.endJoinLocked(a, at, storage.LeaveSessionGone)
 		}
@@ -1283,6 +1282,7 @@ func (r *JoinedAgents) applyGone(items []work, answered map[string]envoy.Session
 			delete(r.raises, a.ID)
 		}
 	}
+	r.checkBindingsLocked(answered)
 	if len(gone) == 0 {
 		return items
 	}
@@ -1295,20 +1295,60 @@ func (r *JoinedAgents) applyGone(items []work, answered map[string]envoy.Session
 	return kept
 }
 
-// boundAfterGoneLocked reports whether a join is bound to a meeting that
-// began at or after its agent went away, by when Envoy says it last
-// registered. The sealed hook binds a waiting join with the answers the last
-// round read (noteAnswers), and has none for an agent no round has read since
-// the unit started; that binding is undone here (unbindLocked).
-func (r *JoinedAgents) boundAfterGoneLocked(a *storage.JoinedAgent, info envoy.SessionInfo, goneAt time.Time) bool {
-	if a.SessionID == "" || info.LastSeen.IsZero() {
-		return false
-	}
-	session, err := r.cfg.Store.GetSession(a.SessionID)
+// checkBindingsLocked checks each binding no answer has checked (the store's
+// unchecked rows: a row is one from its bind until a check is done) against
+// its agent's answer, when this round read one, and unbinds the join when its
+// agent went away before the meeting began, so no page lists it there. The
+// sealed hook binds by the answers of the last round, an agent with no answer
+// is bound, and a JOIN binds to the meeting recording; the join may then end,
+// and its last pointer be stored, before a round reads the agent, and a
+// restart may come between. The agent's last registration says when it went
+// away: an answer with none cannot place that before the meeting, and the
+// join keeps its meeting. A check is done once its answer is decided: the
+// join keeps its meeting (checkedLocked), its meeting is gone, as a deleted
+// one is, or the unbind is written, which takes the row out of the unchecked
+// ones. One whose meeting cannot be read, or whose unbind or mark is not
+// written, is checked again at the next answer.
+func (r *JoinedAgents) checkBindingsLocked(answered map[string]envoy.SessionInfo) {
+	rows, err := r.cfg.Store.UncheckedJoinedAgents()
 	if err != nil {
-		return false
+		r.cfg.Logf("voice: read the joins no answer has checked: %v", err)
+		return
 	}
-	return !session.StartedAt.Before(goneAt)
+	for i := range rows {
+		a := &rows[i]
+		info, read := answered[a.Agent]
+		if !read {
+			continue
+		}
+		at, isGone := r.goneAt(info)
+		if !isGone || info.LastSeen.IsZero() {
+			r.checkedLocked(a)
+			continue
+		}
+		session, err := r.cfg.Store.GetSession(a.SessionID)
+		if errors.Is(err, sql.ErrNoRows) {
+			r.checkedLocked(a)
+			continue
+		}
+		if err != nil {
+			r.cfg.Logf("voice: read the meeting %q to check the join of %s: %v", a.SessionID, a.Agent, err)
+			continue
+		}
+		if session.StartedAt.Before(at) {
+			r.checkedLocked(a)
+			continue
+		}
+		r.unbindLocked(a, at)
+	}
+}
+
+// checkedLocked marks a join's binding checked, so no round reads its agent
+// for it again.
+func (r *JoinedAgents) checkedLocked(a *storage.JoinedAgent) {
+	if err := r.cfg.Store.CheckJoinedAgent(a.ID, a.SessionID); err != nil {
+		r.cfg.Logf("voice: mark the join of %s to the meeting %q checked: %v", a.Agent, a.SessionID, err)
+	}
 }
 
 // unbindLocked ends a join as one that heard no meeting, at at, so no page
@@ -1371,18 +1411,28 @@ func (r *JoinedAgents) joinedRowsLocked() []storage.JoinedAgent {
 	return append(rows, owed...)
 }
 
-// joinedAgentsLocked are the agents of those rows, each once: an agent owed
-// the end of one meeting and joined to the next is one Envoy read, not two.
+// joinedAgentsLocked are the agents of those rows, and of each binding no
+// answer has checked (checkBindingsLocked), each once: an agent owed the end
+// of one meeting and joined to the next is one Envoy read, not two.
 func (r *JoinedAgents) joinedAgentsLocked() []string {
 	rows := r.joinedRowsLocked()
 	var agents []string
 	seen := map[string]bool{}
-	for i := range rows {
-		if seen[rows[i].Agent] {
-			continue
+	add := func(agent string) {
+		if !seen[agent] {
+			seen[agent] = true
+			agents = append(agents, agent)
 		}
-		seen[rows[i].Agent] = true
-		agents = append(agents, rows[i].Agent)
+	}
+	for i := range rows {
+		add(rows[i].Agent)
+	}
+	unchecked, err := r.cfg.Store.UncheckedJoinedAgents()
+	if err != nil {
+		r.cfg.Logf("voice: read the joins no answer has checked: %v", err)
+	}
+	for i := range unchecked {
+		add(unchecked[i].Agent)
 	}
 	return agents
 }
