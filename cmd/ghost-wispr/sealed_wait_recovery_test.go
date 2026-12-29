@@ -207,3 +207,83 @@ func TestARefinementThatWaitedForTheSealedLinesAndRanIsNotRetried(t *testing.T) 
 		t.Fatalf("after the next start the app transcribed %v, want the meeting's recording %s once", got, recording)
 	}
 }
+
+// refinedOnceAtTheNextStart runs the next start, with a sealed hook that
+// reports the lines sealed at once, then a third start. It fails the test
+// unless the next start refines meeting id's recording exactly once, after
+// the hook's first call, and the third refines nothing more and owes nothing.
+func refinedOnceAtTheNextStart(t *testing.T, store *storage.SQLiteStore, dir string, transcriber *transcriptions, id, recording string) {
+	t.Helper()
+	sealed := newSealedLines(0, transcriber)
+	next := startSealed(t.Context(), t, store, dir, transcriber, sealed.seal)
+	next.settle()
+	next.stop(2*time.Second, lifecyclePublishWait)
+	if got := transcriber.list(); !slices.Equal(got, []string{recording}) {
+		t.Fatalf("after the next start the app transcribed %v, want the meeting's recording %s once", got, recording)
+	}
+	if calls := sealed.transcribedAtEachCall(); len(calls) == 0 || calls[0] != 0 {
+		t.Fatalf("the next start's retry called the sealed hook at %v transcriptions, want its first call before the refinement", calls)
+	}
+	if got := refinementOf(t, store, id).RefinementStatus; got != storage.RefinementCompleted {
+		t.Fatalf("after the next start the meeting's refinement is %q, want completed", got)
+	}
+	if w := retryWarning(next.warnings, id); w != "" {
+		t.Fatalf("after the next start a Retry warning remains: %q", w)
+	}
+	third := startSealed(t.Context(), t, store, dir, transcriber, sealed.seal)
+	third.settle()
+	third.stop(2*time.Second, lifecyclePublishWait)
+	if got := transcriber.list(); !slices.Equal(got, []string{recording}) {
+		t.Fatalf("after a third start the app transcribed %v, want the meeting's recording %s once", got, recording)
+	}
+	if pending, exhausted, err := store.RefinementResumes(); err != nil || len(pending)+len(exhausted) != 0 {
+		t.Fatalf("after a third start the store still owes pending %v and exhausted %v (%v)", pending, exhausted, err)
+	}
+}
+
+// TestAnEndAfterTheStopIsRefinedAtTheNextStart fails if a meeting that ends
+// once the stop has refused new background work is not refined at the next
+// start, or is refined more than once, or before the sealed hook reports its
+// lines sealed. An end under way when the stop comes can end so: the stop
+// (StopBackground) refuses the end's refinement, which never starts. Before,
+// an end whose lines the hook reported sealed at once left no mark of that
+// refinement, so it stayed pending and no start ran it. It breaks if the end
+// does not mark the refinement the stop refused for the next start
+// (MarkRefinementSealWait), with the lines sealed or not, or if only the
+// refused work itself writes that mark.
+func TestAnEndAfterTheStopIsRefinedAtTheNextStart(t *testing.T) {
+	runParallel(t)
+	for _, tc := range []struct {
+		name     string
+		failures int // how many calls of the first run's sealed hook fail
+	}{
+		{name: "lines sealed at the end"},
+		{name: "lines not sealed at the end", failures: 1 << 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			store := openResumeStore(t, filepath.Join(dir, "late.db"))
+			transcriber := &transcriptions{}
+			first := startSealed(t.Context(), t, store, dir, transcriber, newSealedLines(tc.failures, transcriber).seal)
+			first.settle()
+			id, err := first.manager.ManualStartSession(t.Context(), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := first.manager.StopBackground(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := first.manager.ForceEndSession(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			first.stop(2*time.Second, lifecyclePublishWait)
+			if got := transcriber.list(); len(got) != 0 {
+				t.Fatalf("control: the first run transcribed %v after its background work was stopped", got)
+			}
+			if got := refinementOf(t, store, id).RefinementStatus; got != storage.RefinementPending {
+				t.Fatalf("control: after the stop the meeting's refinement is %q, want pending: it never started", got)
+			}
+			refinedOnceAtTheNextStart(t, store, dir, transcriber, id, id+".mp3")
+		})
+	}
+}

@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
 // sealedState is what the sealed hook found when it ran.
@@ -469,6 +471,100 @@ func TestARefinementThatWaitsForTheSealedHookIsMarkedWhenItsWaitBegins(t *testin
 			defer mu.Unlock()
 			if len(logAtCall) < 2 || len(logAtCall[0]) != 0 || !slices.Equal(logAtCall[1], []string{mark}) {
 				t.Fatalf("the store had recorded %q by each call of the hook, want nothing by the first and the mark alone by the wait's call", logAtCall)
+			}
+		})
+	}
+}
+
+// TestAnEndOwesTheNextStartARefinementOnlyWhenItHasOne fails if a session's
+// end leaves the next start (storage.SQLiteStore.RecoverStaleRefinements) a
+// refinement retry it should not, or none when it should. An end with no
+// recording, or while batch transcription is off, starts no refinement, so
+// no refinement of it waits for the sealed lines or is refused by the stop:
+// when its sealed hook fails at the end, or when it ends once the stop has
+// run, its refinement must stay as the end left it, with no retry owed. The
+// start would make that refinement failed and owe it a retry that cannot
+// run. An end with both, whose refinement the stop refused, must be owed that
+// retry: before, one whose lines the hook reported sealed at once was not,
+// and its refinement stayed pending for good. It breaks if the end marks the
+// refinement's wait (MarkRefinementSealWait) before it checks that it has a
+// refinement to start, or does not mark a refinement the stop refused.
+func TestAnEndOwesTheNextStartARefinementOnlyWhenItHasOne(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		recording  bool   // the recorder saves the session's recording
+		batch      bool   // batch transcription is on
+		stopped    bool   // the stop has run when the session ends
+		sealed     bool   // the sealed hook reports the lines sealed at the end
+		refinement string // the refinement's status after the next start's recovery
+		owed       bool   // the next start owes the refinement one retry
+	}{
+		{name: "no recording, lines not sealed", batch: true, refinement: storage.RefinementNoAudio},
+		{name: "no batch transcription, lines not sealed", recording: true, refinement: storage.RefinementPending},
+		{name: "no recording, ended after the stop", batch: true, stopped: true, sealed: true, refinement: storage.RefinementNoAudio},
+		{name: "no batch transcription, ended after the stop", recording: true, stopped: true, sealed: true, refinement: storage.RefinementPending},
+		{name: "refused by the stop, lines sealed", recording: true, batch: true, stopped: true, sealed: true, refinement: storage.RefinementFailed, owed: true},
+		{name: "refused by the stop, lines not sealed", recording: true, batch: true, stopped: true, refinement: storage.RefinementFailed, owed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "ghost-wispr.db"))
+			if err != nil {
+				t.Fatalf("open store: %v", err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			var recorder Recorder
+			if tc.recording {
+				recorder = &recorderMock{recordingPath: filepath.Join(t.TempDir(), "meeting.mp3")}
+			}
+			manager := NewManager(store, recorder, nil, nil, NewDetector(time.Hour), 0)
+			t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
+			if tc.batch {
+				manager.SetBatchTranscriber(batchTranscriberMock{transcript: "the refined line"})
+			}
+			manager.SetSessionSealedHook(func(string) error {
+				if tc.sealed {
+					return nil
+				}
+				return errors.New("the last ranges could not be fixed")
+			})
+			id, err := manager.ManualStartSession(context.Background(), "")
+			if err != nil {
+				t.Fatalf("start session: %v", err)
+			}
+			if tc.stopped {
+				if err := manager.StopBackground(context.Background()); err != nil {
+					t.Fatalf("stop the background work: %v", err)
+				}
+			}
+			if err := manager.ForceEndSession(context.Background()); err != nil {
+				t.Fatalf("end session: %v", err)
+			}
+			// The stop: the end's background work ends before the store closes.
+			if err := manager.StopBackground(context.Background()); err != nil {
+				t.Fatalf("stop the background work: %v", err)
+			}
+
+			if err := store.RecoverStaleRefinements(); err != nil { // the next start
+				t.Fatalf("RecoverStaleRefinements: %v", err)
+			}
+			session, err := store.GetSession(id)
+			if err != nil {
+				t.Fatalf("GetSession: %v", err)
+			}
+			var resume string
+			if err := store.DB().QueryRow(`SELECT refinement_resume FROM sessions WHERE id = ?`, id).Scan(&resume); err != nil {
+				t.Fatalf("read refinement_resume: %v", err)
+			}
+			pending, exhausted, err := store.RefinementResumes()
+			if err != nil {
+				t.Fatalf("RefinementResumes: %v", err)
+			}
+			var want []string
+			if tc.owed {
+				want = []string{id}
+			}
+			if session.RefinementStatus != tc.refinement || !slices.Equal(pending, want) || len(exhausted) != 0 || (!tc.owed && resume != "") {
+				t.Fatalf("after the next start's recovery the refinement is %q with refinement_resume %q, and the start owes pending %v and exhausted %v; want %q, owed %v", session.RefinementStatus, resume, pending, exhausted, tc.refinement, want)
 			}
 		})
 	}

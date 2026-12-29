@@ -877,7 +877,7 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 		if sealErr != nil {
 			m.markRefinementSealWait(sessionID, "end_session")
 		}
-		m.Go(func(ctx context.Context) {
+		started := m.goUnlessStopped(func(ctx context.Context) {
 			if sealErr != nil {
 				if !m.awaitSessionSealed(ctx, sessionID) {
 					return
@@ -886,6 +886,13 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 			}
 			m.runBatchRefinement(ctx, sessionID, end.audioPath)
 		})
+		if !started && sealErr == nil {
+			// The stop has run and refused the refinement, which never
+			// starts: the mark leaves it owed the next start's automatic
+			// retry, as a stop during the wait for the sealed lines does.
+			// An end whose lines are not sealed has the mark already.
+			m.markRefinementSealWait(sessionID, "end_session")
+		}
 	}
 
 	m.Go(func(ctx context.Context) { m.generateSummary(ctx, sessionID, startedAt) })
@@ -897,13 +904,20 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 // it starts then is left to the next start. Every goroutine that writes the
 // store, and that no caller waits for, starts through Go or runs inside Run.
 func (m *Manager) Go(f func(ctx context.Context)) {
+	m.goUnlessStopped(f)
+}
+
+// goUnlessStopped is Go, and reports whether it started f: once
+// StopBackground has run it starts nothing and reports false.
+func (m *Manager) goUnlessStopped(f func(ctx context.Context)) bool {
 	if !m.beginBackground() {
-		return
+		return false
 	}
 	go func() {
 		defer m.endBackground()
 		f(m.background)
 	}()
+	return true
 }
 
 // Run runs f now, as work StopBackground waits for: f's context ends when ctx
@@ -1088,8 +1102,9 @@ func (m *Manager) sealedForRefinement(ctx context.Context, sessionID string) boo
 // markRefinementSealWait records, before the refinement's wait for the sealed
 // hook begins, that it waits (storage.SQLiteStore.MarkRefinementSealWait): a
 // stop during the wait leaves the refinement unstarted, and the next start
-// owes it one automatic retry. When the mark cannot be written the
-// refinement still waits; only that retry is lost.
+// owes it one automatic retry. An end's refinement that the stop refused is
+// marked the same way (endSession), and is owed the same retry. When the mark
+// cannot be written the refinement still waits; only that retry is lost.
 func (m *Manager) markRefinementSealWait(sessionID, operation string) {
 	if err := m.store.MarkRefinementSealWait(sessionID); err != nil {
 		m.logger.Warn("a stop during the refinement's wait for the sealed lines would leave it to a person's Retry", "operation", operation, "session_id", sessionID, "error", err)
