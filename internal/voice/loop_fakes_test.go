@@ -1054,18 +1054,30 @@ func (r *loopRig) count(event string) int {
 }
 
 // waitSounds returns once every sound the loop began has played out or
-// stopped. A sound logs its first frame (answer_chime for an answer sound)
-// before it ends, so a count after this misses none, where a count made at
-// once misses an answer sound queued behind another. A cut (a wake, voice-off,
-// a session's end, a stop) drops a sound at once, and one that has not logged
-// may still do so after it: call this where no cut comes before a sound logs.
+// stopped, also one that its effects queue had yet to begin. In a loop with no
+// conversation, it waits for each goroutine of the loop but that queue's, so
+// also for a sound that one of them had yet to begin. A sound logs its first
+// frame (answer_chime for an answer sound) before it ends, so a count after
+// this misses none, where a count made at once misses an answer sound queued
+// behind another. A cut (a wake, voice-off, a session's end, a stop) drops a
+// sound at once, and one that has not logged may still do so after it: call
+// this where no cut comes before a sound logs.
 func (r *loopRig) waitSounds() {
 	r.t.Helper()
-	eventually(r.t, "the loop's sounds to end", func() bool {
+	ended := func() bool {
 		r.l.mu.Lock()
-		defer r.l.mu.Unlock()
-		return len(r.l.sounds) == 0
-	})
+		sounds, conversations := len(r.l.sounds), len(r.l.talks)
+		r.l.mu.Unlock()
+		if sounds > 0 || conversations > 0 {
+			return sounds == 0 // a conversation's own goroutines run on
+		}
+		r.l.gs.mu.Lock()
+		defer r.l.gs.mu.Unlock()
+		return r.l.gs.running == 1 // the effects queue's
+	}
+	eventually(r.t, "the loop's sounds to end", ended)
+	drainRecord(r.t, r)
+	eventually(r.t, "the loop's sounds to end", ended)
 }
 
 // oneAnswerSound fails unless the loop played exactly one answer sound,
