@@ -44,14 +44,29 @@ func (r *joinRig) threeLines(id string) int64 {
 	return r.say(id, "the door is open")
 }
 
-// lastOfThree fails the test unless agent's one pointer is the last pointer
-// of the three lines the room spoke, to last, and none of the refinement.
+// lastOfThree fails the test unless the pointers agent got name the three
+// lines the room spoke once between them and none of the refinement, and the
+// last of them says the join is over, at last.
+//
+// One pointer is the shape where no live pointer of the meeting went. Where
+// a live send was out when the meeting ended, that pointer's flight is
+// resent first — the agent reads its lines from Envoy's copy — and the last
+// pointer is the empty range at its end (B3), so two pointers name the three
+// lines once between them.
 func (r *joinRig) lastOfThree(agent string, last int64) {
 	r.t.Helper()
-	p := r.onePointer(agent)
-	if p.field("ended") != "true" || p.number(r.t, "lines") != 3 || p.number(r.t, "to_ms") != last {
-		r.t.Errorf("the last pointer is ended %q, %d lines to_ms %d; want true, 3 lines to %d, the lines the room spoke:\n%s",
-			p.field("ended"), p.number(r.t, "lines"), p.number(r.t, "to_ms"), last, p.text)
+	stored := r.envoy.to(agent)
+	if len(stored) == 0 {
+		r.t.Fatalf("Envoy stored no pointer for %s, want the last pointer of the three lines the room spoke", agent)
+	}
+	lines := int64(0)
+	for _, p := range stored {
+		lines += p.number(r.t, "lines")
+	}
+	end := stored[len(stored)-1]
+	if lines != 3 || end.field("ended") != "true" || end.number(r.t, "to_ms") != last {
+		r.t.Errorf("%s got %d lines over %d pointers, the last ended %q at to_ms %d; want the 3 lines the room spoke, named once, and a last pointer to %d:\n%s",
+			agent, lines, len(stored), end.field("ended"), end.number(r.t, "to_ms"), last, pointersOf(stored))
 	}
 }
 
@@ -266,8 +281,9 @@ func TestAJoinIsRefusedWhileItsOldJoinCannotBeEnded(t *testing.T) {
 }
 
 // landAtTheEnd has a live pointer of sess-1 to agent-1 land once the meeting
-// has ended and its last range is fixed, so the last pointer is raised past
-// it (raiseOwedLocked). The store's call named fails while the pointer
+// has ended and its last range is fixed. The pointer's flight is on the join's
+// row while the seal runs, so the seal fixes the last range from its to_ms and
+// waits for no send (B3). The store's call named fails while the pointer
 // lands; with "", none does. It returns the stored time of the meeting's
 // last line, which the live pointer did not name.
 func (r *joinRig) landAtTheEnd(call string) int64 {
@@ -294,8 +310,22 @@ func (r *joinRig) landAtTheEnd(call string) int64 {
 
 // lastAfterLive fails the test unless stored is the live pointer and then
 // the last pointer from its to_ms to tail: the one line it did not name.
+//
+// Envoy stores one message for each idempotency key, so a pointer sent again
+// under a key already stored is one message. A restart gives the test a new
+// fake hub, which holds nothing of the one before it, so the keys are
+// counted here instead.
 func lastAfterLive(t *testing.T, stored []sentPointer, tail int64) {
 	t.Helper()
+	var once []sentPointer
+	seen := map[string]bool{}
+	for _, p := range stored {
+		if !seen[p.key] {
+			seen[p.key] = true
+			once = append(once, p)
+		}
+	}
+	stored = once
 	if len(stored) != 2 {
 		t.Fatalf("Envoy stored %d pointers, want the live one and the last:\n%s", len(stored), pointersOf(stored))
 	}
@@ -308,13 +338,16 @@ func lastAfterLive(t *testing.T, stored []sentPointer, tail int64) {
 
 // TestAFailedRaiseOfALastPointerNamesNoLineTwice fails if a live pointer
 // Envoy stored while the meeting ended has its lines named again by the last
-// pointer because the write that moves the last pointer on failed. The raise
-// is kept in memory and written again, as a failed cursor write is. The run
-// where the write goes through is the control. It breaks if a failed raise
-// is dropped.
+// pointer. The last range is fixed from the flight's to_ms, and the landing
+// write that moves the cursor there matches the flight and not an open join
+// (ruling V1), so a landing write that fails leaves the flight on the row and
+// the pointer is sent again under its own key; the last pointer still begins
+// where the live one ended. The run where that write goes through is the
+// control. It breaks if the last range is fixed from the row's cursor, and if
+// a landing write that failed drops the flight.
 func TestAFailedRaiseOfALastPointerNamesNoLineTwice(t *testing.T) {
 	runParallel(t)
-	for name, call := range map[string]string{"control: the raise is written": "", "the raise's write fails": "raise"} {
+	for name, call := range map[string]string{"control: the pointer lands": "", "the landing write fails": "cursor"} {
 		t.Run(name, func(t *testing.T) {
 			rig := newJoinRig(t, "")
 			tail := rig.landAtTheEnd(call)
@@ -327,16 +360,16 @@ func TestAFailedRaiseOfALastPointerNamesNoLineTwice(t *testing.T) {
 	}
 }
 
-// TestARaiseWhoseWriteFailedIsWrittenByTheNextRound fails if a raise of a
-// last pointer whose write failed stays in memory alone, which a restart
-// loses: the next round writes it into the row (writeRaisesLocked), so the
-// unit that comes up after that round still sends the last pointer from the
-// live pointer's to_ms. Envoy refuses the last pointer in that round, so it
-// is still owed at the restart. The run where the first write goes through
-// is the control. It breaks if no round writes a raise held in memory.
+// TestARaiseWhoseWriteFailedIsWrittenByTheNextRound fails if what the last
+// pointer begins at is held in memory alone, which a restart loses: the row
+// holds the flight and the range the end fixed from it, so the unit that
+// comes up after that round still sends the last pointer from the live
+// pointer's to_ms. Envoy refuses the last pointer in that round, so it is
+// still owed at the restart. The run where the landing write goes through is
+// the control. It breaks if any part of a flight is kept in memory.
 func TestARaiseWhoseWriteFailedIsWrittenByTheNextRound(t *testing.T) {
 	runParallel(t)
-	for name, call := range map[string]string{"control: the raise is written": "", "the raise's write fails": "raise"} {
+	for name, call := range map[string]string{"control: the pointer lands": "", "the landing write fails": "cursor"} {
 		t.Run(name, func(t *testing.T) {
 			rig := newJoinRig(t, "")
 			tail := rig.landAtTheEnd(call)
@@ -354,13 +387,12 @@ func TestARaiseWhoseWriteFailedIsWrittenByTheNextRound(t *testing.T) {
 
 // TestALastPointerIsRaisedPastALivePointerNoReadCouldPlace fails if the last
 // pointer a meeting's end fixed names the lines of a live pointer Envoy
-// stored while the joins owed a last pointer could not be read. That read
-// says whether the pointer moved an open join's cursor on or raises a last
-// pointer already fixed; one that failed says neither, so the pointer is
-// kept until a read does (holdLandedLocked, raiseLandedLocked), and the end
-// hook's own send of the last pointer takes the raise. The run where the
-// read goes through is the control. It breaks if a pointer no read could be
-// placed against is dropped.
+// stored while the joins owed a last pointer could not be read. The landing
+// write needs no such read: it matches the row's own flight and moves the
+// cursor to where that range ends in one statement, so a read that failed
+// costs the pointer nothing. The run where the read goes through is the
+// control. It breaks if the landing of a pointer is decided by a read of
+// what the joins are owed.
 func TestALastPointerIsRaisedPastALivePointerNoReadCouldPlace(t *testing.T) {
 	runParallel(t)
 	for name, call := range map[string]string{"control: the read goes through": "", "the read of what the joins are owed fails": "read"} {
@@ -376,13 +408,13 @@ func TestALastPointerIsRaisedPastALivePointerNoReadCouldPlace(t *testing.T) {
 	}
 }
 
-// TestARaiseOfALandedPointerIsWrittenByTheRoundThatMakesIt fails if the
-// raise a later read makes of a pointer no read could place stays in memory
-// alone, which a restart loses: the round that makes it writes it into the
-// row (writeRaisesLocked), so the unit that comes up after that round still
-// sends the last pointer from the live pointer's to_ms. Envoy refuses the
-// last pointer in that round, so it is still owed at the restart. The run
-// where the read goes through is the control.
+// TestARaiseOfALandedPointerIsWrittenByTheRoundThatMakesIt fails if what the
+// last pointer begins at, after a round whose read of the owed joins failed,
+// stays in memory alone, which a restart loses: the row holds it, so the unit
+// that comes up after that round still sends the last pointer from the live
+// pointer's to_ms. Envoy refuses the last pointer in that round, so it is
+// still owed at the restart. The run where the read goes through is the
+// control.
 func TestARaiseOfALandedPointerIsWrittenByTheRoundThatMakesIt(t *testing.T) {
 	runParallel(t)
 	for name, call := range map[string]string{"control: the read goes through": "", "the read of what the joins are owed fails": "read"} {
