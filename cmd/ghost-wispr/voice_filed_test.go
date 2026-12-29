@@ -12,11 +12,11 @@ import (
 
 // TestTheVoiceHearsWhichSessionAFinalsWordsAreFiledIn fails if the transcript
 // callback hands a final to the voice without the session the session
-// manager files its words in (session.Manager.FiledIn): the meeting's own
-// while it takes words, and none ("", the next meeting) for words heard while
-// the meeting's end seals it, which the next meeting takes. Without it the
-// voice keeps the next meeting's first words under the old meeting, whose end
-// drops them.
+// manager files its words in (session.Manager.MessageKeptOn): the meeting's
+// own while it takes words, and none ("", the next meeting) for words heard
+// while the meeting's end seals it, which the next meeting takes. Without it
+// the voice keeps the next meeting's first words under the old meeting, whose
+// end drops them.
 func TestTheVoiceHearsWhichSessionAFinalsWordsAreFiledIn(t *testing.T) {
 	runParallel(t)
 	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "ghost-wispr.db"))

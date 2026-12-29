@@ -63,9 +63,9 @@ type Transcript struct {
 	// it can be, and is not exact (Sol's twenty-ninth review of #191).
 	FromExact bool
 	// Filed: the session manager said which recorder session the result's
-	// words are filed in, FiledIn, "" for the next session
-	// (session.Manager.FiledIn). The loop keeps the room's recent words under
-	// that session; without it, under the session current then.
+	// words are filed in, FiledIn, "" for the next session, as it kept them
+	// (session.Manager.MessageKeptOn). The loop keeps the room's recent words
+	// under that session; without it, under the session current then.
 	Filed   bool
 	FiledIn string
 }
