@@ -51,9 +51,11 @@ func (h heardByLoop) OnTranscript(t *voice.Transcript) {
 // filingRig is the transcript callback over the real session manager, store
 // and exchange loop, wired as main wires them. The manager's start and end
 // hooks run the loop's, then report the session; each waits until the test
-// lets it run (letStarts, letEnds).
+// lets it run (letStarts, letEnds). The manager writes through ends, whose
+// session ends a test can refuse.
 type filingRig struct {
 	store    *storage.SQLiteStore
+	ends     *refusingStore
 	manager  *session.Manager
 	loop     *voice.Loop
 	held     *heldAfterKeeping
@@ -73,10 +75,11 @@ func newFilingRig(t *testing.T) *filingRig {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	manager := session.NewManager(store, nil, nil, nil, session.NewDetector(time.Hour), 0)
+	refusing := &refusingStore{SQLiteStore: store}
+	manager := session.NewManager(refusing, nil, nil, nil, session.NewDetector(time.Hour), 0)
 	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
 	r := &filingRig{
-		store: store, manager: manager,
+		store: store, ends: refusing, manager: manager,
 		heard:   make(chan voice.Transcript, 4),
 		opened:  make(chan *voice.Start, 1),
 		started: make(chan string, 4),
@@ -530,6 +533,96 @@ func TestTheWordsFiledForTheNextMeetingFollowItWhenItsStartHookRunsFirst(t *test
 			}
 			if slices.Contains(recent, words) {
 				t.Errorf("the next meeting's voice opened with words the meeting before it stored in its seed: %q", recent)
+			}
+		})
+	}
+}
+
+// TestTheWordsAFailedEndGivesBackToTheOldMeetingStayOutOfTheNextMeetingsVoice
+// fails if words heard while the old meeting's end seals it, which the
+// session manager files for the next session, reach the next meeting's voice
+// seed once that end failed and its retry stored them in the old meeting: the
+// end that fails gives them back to the old meeting, and the old meeting's end
+// must drop them. The control's end succeeds, and the words open the next
+// meeting, whose voice seed has them.
+func TestTheWordsAFailedEndGivesBackToTheOldMeetingStayOutOfTheNextMeetingsVoice(t *testing.T) {
+	const words = "Old meeting chose crimson."
+	for _, fails := range []bool{false, true} {
+		name := "control: the end succeeds, and the words open the next meeting"
+		if fails {
+			name = "the end fails, and its retry stores the words in the old meeting"
+		}
+		t.Run(name, func(t *testing.T) {
+			runParallel(t)
+			r := newFilingRig(t)
+			r.letStarts()
+			r.letEnds()
+			entered, release := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			r.manager.SetBeforeSessionEndHook(func(id string) {
+				r.loop.BeforeSessionEnd(id)
+				once.Do(func() { close(entered); <-release })
+			})
+			old, err := r.manager.ManualStartSession(t.Context(), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := nextOn(t, r.started, "start hook of the old meeting"); got != old {
+				t.Fatalf("control: the start hook ran for %s, want the old meeting %s", got, old)
+			}
+			r.ends.refuse.Store(fails)
+			ended := make(chan error, 1)
+			go func() { ended <- r.manager.ForceEndSessionOf(t.Context(), old) }()
+			// The end has sealed the old meeting, and waits before its write.
+			nextOn(t, entered, "wait of the old end before its write")
+			r.handOn(t, r.hear(t, words))
+			heard := nextOn(t, r.heard, "final handed to the voice")
+			close(release)
+			err = nextOn(t, ended, "return of the old end")
+			if fails {
+				if err == nil {
+					t.Fatal("control: the end whose write was refused succeeded")
+				}
+				r.ends.refuse.Store(false)
+				// The retry stores the words waiting in the buffer first
+				// (forceEnd).
+				if err := r.manager.ForceEndSessionOf(t.Context(), old); err != nil {
+					t.Fatalf("the retry: %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if got := nextOn(t, r.ended, "end hook of the old meeting"); got != old {
+				t.Fatalf("control: the end hook ran for %s, want the old meeting %s", got, old)
+			}
+			if fails {
+				if _, err := r.manager.ManualStartSession(t.Context(), ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// The control's next meeting is the one the words open as the old
+			// end finishes (openWaitingSession).
+			nextID := nextOn(t, r.started, "start hook of the next meeting")
+			opened, recent := r.wake(t)
+
+			if !heard.Filed || heard.FiledIn != "" {
+				t.Fatalf("control: the final reached the voice filed %v in %q, want filed for the next session", heard.Filed, heard.FiledIn)
+			}
+			inOld, inNext := r.storedText(t, old), r.storedText(t, nextID)
+			if fails && (!slices.Equal(inOld, []string{words}) || len(inNext) != 0) {
+				t.Fatalf("control: the old meeting stored %q and the next %q, want the words in the old only", inOld, inNext)
+			}
+			if !fails && (len(inOld) != 0 || !slices.Equal(inNext, []string{words})) {
+				t.Fatalf("control: the old meeting stored %q and the next %q, want the words in the next only", inOld, inNext)
+			}
+			if opened != nextID {
+				t.Fatalf("control: the wake opened the voice in %q, want the next meeting %s", opened, nextID)
+			}
+			if fails && slices.Contains(recent, words) {
+				t.Errorf("the next meeting's voice opened with words the old meeting stored in its seed: %q", recent)
+			}
+			if !fails && !slices.Contains(recent, words) {
+				t.Errorf("control: the next meeting's voice opened without the words that opened the meeting in its seed: %q", recent)
 			}
 		})
 	}

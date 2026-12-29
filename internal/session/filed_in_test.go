@@ -1,7 +1,10 @@
 package session
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -107,6 +110,90 @@ func TestFiledInNamesTheSessionTheFlushGivesTheWords(t *testing.T) {
 			m.mu.Unlock()
 			if got != tc.want {
 				t.Errorf("filedInLocked = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestTheFilingRecordNamesTheSessionThatStoresTheWordsAFailedEndLeftForTheNext
+// fails if the session the filing record names for words heard while an end
+// seals their session (SessionOfFiling), after the close, is not the session
+// that stores them once that end failed. The end that fails gives the words
+// back to the session: a retry that stores what waits in the buffer first
+// (forceEnd) stores them in it. A retry that does not, as the silence timer
+// ends a session (NewManager), seals it again first, and its end leaves the
+// words to the next session.
+func TestTheFilingRecordNamesTheSessionThatStoresTheWordsAFailedEndLeftForTheNext(t *testing.T) {
+	for _, flushFirst := range []bool{true, false} {
+		name := "a retry that stores the buffer first"
+		if !flushFirst {
+			name = "a retry with no store first, as the silence timer's"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			c := newCapture(t)
+			c.manager.SetLiveStream(clockStream{c})
+			c.say(1, 2, 3)
+			c.hear(timedResult(t, true, true, 0, "Good", "morning."))
+			old, _ := c.manager.ActiveSession()
+			if old == "" {
+				t.Fatal("control: no session started")
+			}
+			// While the end waits before its write, its session sealed and its
+			// recording closed, the room goes on.
+			var once sync.Once
+			var filed Filing
+			var kept bool
+			c.manager.SetBeforeSessionEndHook(func(string) {
+				once.Do(func() {
+					c.say(4, 5)
+					got, f, err := c.manager.MessageKeptOn(nil, timedResult(t, true, true, 3*time.Second, "Late", "words."))
+					if err != nil {
+						t.Error(err)
+					}
+					filed, kept = f, got != nil
+				})
+			})
+			c.store.mu.Lock()
+			c.store.endSessionErr = errors.New("disk I/O error")
+			c.store.mu.Unlock()
+			if err := c.manager.ForceEndSessionOf(ctx, old); err == nil {
+				t.Fatal("control: the end whose write the store refused succeeded")
+			}
+			c.store.mu.Lock()
+			c.store.endSessionErr = nil
+			c.store.mu.Unlock()
+			retry := c.manager.ForceEndSessionOf
+			if !flushFirst {
+				retry = c.manager.endSession
+			}
+			if err := retry(ctx, old); err != nil {
+				t.Fatalf("the end's retry: %v", err)
+			}
+			if !kept || filed.Session != "" {
+				t.Fatalf("control: the words heard while the end sealed the session were kept %v and filed in %q, want kept, for the next session", kept, filed.Session)
+			}
+			storedIn := ""
+			c.store.mu.Lock()
+			for id, segments := range c.store.segments {
+				for _, s := range segments {
+					if s.Text == "Late words." {
+						storedIn = id
+					}
+				}
+			}
+			c.store.mu.Unlock()
+			next, _ := c.manager.ActiveSession()
+			want := old
+			if !flushFirst {
+				want = next
+			}
+			if storedIn == "" || storedIn != want {
+				t.Fatalf("control: the words were stored in %q (old %s, next %q), want %q", storedIn, old, next, want)
+			}
+			if got := c.manager.SessionOfFiling(filed.After); got != storedIn {
+				t.Errorf("the filing record names %q for the words, which session %s stores (old %s)", got, storedIn, old)
 			}
 		})
 	}
