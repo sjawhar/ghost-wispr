@@ -210,29 +210,48 @@ func TestANoticeQueuedWhileTheVoiceWasOffIsNotRetiredUnsent(t *testing.T) {
 }
 
 // TestANoticeAnAgentNeverTakesIsRetiredAcrossRestarts fails if every start
-// gives a notice three days again: the unit would send one to an agent that
-// never comes back for ever, five minutes apart, and the queue would hold a
-// row for each. The notice's queued time bounds the trying, and a restart
-// does not move it.
+// gives a notice the whole span again: the unit would send one to an agent
+// that never comes back for ever, five minutes apart, and the queue would
+// hold a row for each. The notice's queued time bounds the trying, and a
+// restart does not move it. The span is Envoy's retention of a stored
+// message, 72 hours, which README.md states twice: a notice queued 73 hours
+// back is past it and retired, and one queued 71 hours back is not. The
+// control is that second case, which the same start must keep.
 func TestANoticeAnAgentNeverTakesIsRetiredAcrossRestarts(t *testing.T) {
 	runParallel(t)
-	store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
-	recordMeeting(t, store, "sess-1")
-	holdAgentMessage(t, store, "sess-1", "agent-1", "evt-1")
-	endMeeting(t, store, "sess-1")
-	// The unit has been owed this notice for four days, and this start is
-	// its newest: the time it has been trying in this run says nothing.
-	if _, err := store.DB().Exec(`UPDATE unheard_notices SET queued_at = ?`,
-		time.Now().UTC().Add(-4*24*time.Hour).Format("2006-01-02T15:04:05.000000000Z07:00")); err != nil {
-		t.Fatal(err)
-	}
-	envoyFake := &noticeEnvoy{fail: errors.New("the listener did not answer")}
-	openNoticesOn(t, store, envoyFake, fakeclock.New(t, time.Now().UTC()))
-	if len(envoyFake.sends) != 1 {
-		t.Fatalf("control: the start sent %v, want one try before it gives up", envoyFake.sends)
-	}
-	if owed := owedNotices(t, store); len(owed) != 0 {
-		t.Fatalf("after a try four days on the store still owes %v, want the notice retired", owed)
+	for _, c := range []struct {
+		name    string
+		queued  time.Duration
+		retired bool
+	}{
+		{"queued 73 hours back, past Envoy's 72 hours", 73 * time.Hour, true},
+		{"control: queued 71 hours back, within Envoy's 72 hours", 71 * time.Hour, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			runParallel(t)
+			store := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
+			recordMeeting(t, store, "sess-1")
+			holdAgentMessage(t, store, "sess-1", "agent-1", "evt-1")
+			endMeeting(t, store, "sess-1")
+			// The unit has been owed this notice since before this start,
+			// which is its newest: the time it has been trying in this run
+			// says nothing.
+			if _, err := store.DB().Exec(`UPDATE unheard_notices SET queued_at = ?`,
+				time.Now().UTC().Add(-c.queued).Format("2006-01-02T15:04:05.000000000Z07:00")); err != nil {
+				t.Fatal(err)
+			}
+			envoyFake := &noticeEnvoy{fail: errors.New("the listener did not answer")}
+			openNoticesOn(t, store, envoyFake, fakeclock.New(t, time.Now().UTC()))
+			if len(envoyFake.sends) != 1 {
+				t.Fatalf("control: the start sent %v, want one try before it decides", envoyFake.sends)
+			}
+			switch owed := owedNotices(t, store); {
+			case c.retired && len(owed) != 0:
+				t.Errorf("after a try on a notice queued %v back the store still owes %v, want it retired", c.queued, owed)
+			case !c.retired && len(owed) != 1:
+				t.Errorf("after a try on a notice queued %v back the store owes %v, want the notice kept", c.queued, owed)
+			}
+		})
 	}
 }
 
