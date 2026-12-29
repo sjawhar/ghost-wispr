@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 	"weak"
 
@@ -230,40 +231,72 @@ func TestAJournalStalledAtItsCloseDropsWhatItHolds(t *testing.T) {
 	}
 }
 
-// TestLoopsClosedUnderAStalledJournalLeaveNoGoroutine fails if loops made and
-// closed while the journal's write hangs leave goroutines behind, or if a
-// loop's Close waits past loopCloseWait. A journal worker of each loop's own
-// stayed blocked on the write for good after its Close (Sol's review of
-// #290), one more for every loop made.
-func TestLoopsClosedUnderAStalledJournalLeaveNoGoroutine(t *testing.T) {
-	// Not runParallel: it holds the process's journal worker, and looks at
-	// the process's goroutines.
+// stallJournal holds the process's journal worker in a write until t ends,
+// and is the config of loops whose stop's timing line hangs the same way. t
+// must not be runParallel.
+func stallJournal(t *testing.T) *LoopConfig {
+	t.Helper()
 	hold := newHeldWrites("stop")
-	defer hold.letGo()
-	timing := func(event, _ string, _ monoclock.Stamp, _ ...any) { hold.write(event) }
-	first := NewLoop(&LoopConfig{Timing: timing})
+	t.Cleanup(hold.letGo)
+	cfg := &LoopConfig{Timing: func(event, _ string, _ monoclock.Stamp, _ ...any) { hold.write(event) }}
+	first := NewLoop(cfg)
 	go first.Close() // its stop's timing line is the write that hangs
 	waitFor(t, hold.began, "control: the held write to begin")
+	return cfg
+}
+
+// TestALoopsCloseKeepsItsBoundUnderAStalledJournal fails if a loop's Close
+// waits longer than loopCloseWait in all while the journal's write hangs, as
+// one that gives its goroutines and then its journal that long each. 20 loops
+// close beside each other in a testing/synctest bubble. Its clock moves only
+// when each of its goroutines waits, so there every Close takes exactly
+// loopCloseWait, on a busy machine too.
+func TestALoopsCloseKeepsItsBoundUnderAStalledJournal(t *testing.T) {
+	cfg := stallJournal(t) // outside the bubble, with the journal's worker
+	// The bubble's clock does not move while a goroutine waits for a mutex, so
+	// closes that take turns behind one would hang the test for good.
+	hung := time.AfterFunc(testWait, func() { panic("20 loops did not close beside each other within testWait: they may take turns") })
+	defer hung.Stop()
+	synctest.Test(t, func(t *testing.T) {
+		took := make([]time.Duration, 20)
+		var wg sync.WaitGroup
+		for i := range took {
+			wg.Go(func() {
+				l := NewLoop(cfg)
+				start := time.Now()
+				l.Close()
+				took[i] = time.Since(start)
+			})
+		}
+		wg.Wait()
+		for i, d := range took {
+			if d != loopCloseWait {
+				t.Errorf("the Close of loop %d waited %v with the journal's write held, want loopCloseWait, %v", i, d, loopCloseWait)
+			}
+		}
+	})
+}
+
+// TestLoopsClosedUnderAStalledJournalLeaveNoGoroutine fails if loops made and
+// closed while the journal's write hangs leave goroutines behind, or close one
+// after another. A journal worker of each loop's own stayed blocked on the
+// write for good after its Close (Sol's review of #290), one more for every
+// loop made.
+func TestLoopsClosedUnderAStalledJournalLeaveNoGoroutine(t *testing.T) {
+	// Not runParallel: it looks at the process's goroutines, too.
+	cfg := stallJournal(t)
 	before := goroutineStacks()
-	loops := make([]*Loop, 20)
-	for i := range loops {
-		loops[i] = NewLoop(&LoopConfig{Timing: timing})
-	}
-	// A Close waits up to loopCloseWait in all. A busy machine can add seconds
-	// to one, so the fastest of the 20 is held near that bound, and each to
-	// five times it, which closes that take turns pass.
-	took := make([]time.Duration, len(loops))
+	start := time.Now()
 	var wg sync.WaitGroup
-	for i, l := range loops {
-		wg.Go(func() {
-			start := time.Now()
-			l.Close()
-			took[i] = time.Since(start)
-		})
+	for range 20 {
+		wg.Go(func() { NewLoop(cfg).Close() })
 	}
 	wg.Wait()
-	if fastest, slowest := slices.Min(took), slices.Max(took); fastest > loopCloseWait+time.Second || slowest > 5*loopCloseWait {
-		t.Fatalf("20 loops took %v to %v each to close beside each other, past loopCloseWait of %v", fastest, slowest, loopCloseWait)
+	// Closes that take turns need 20 times loopCloseWait. This is no bound of
+	// one Close, which a busy machine can hold up for seconds: the test above
+	// has that.
+	if took := time.Since(start); took > 10*loopCloseWait {
+		t.Fatalf("20 loops took %v to close beside each other: they take turns, each up to loopCloseWait, %v", took, loopCloseWait)
 	}
 	// A goroutine made since before that leftBehind reports is one the loops
 	// left: it fails at once. Any other is on its way out, or computes in
