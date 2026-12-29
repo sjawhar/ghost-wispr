@@ -1973,11 +1973,11 @@ type refusingStore struct {
 	refuse atomic.Bool
 }
 
-func (s *refusingStore) EndSession(id string, endedAt time.Time, audioPath, queueEvent string) error {
+func (s *refusingStore) EndSession(id string, endedAt time.Time, audioPath, queueEvent string, opts ...storage.EndOption) error {
 	if s.refuse.Load() {
 		return errors.New("disk I/O error")
 	}
-	return s.SQLiteStore.EndSession(id, endedAt, audioPath, queueEvent)
+	return s.SQLiteStore.EndSession(id, endedAt, audioPath, queueEvent, opts...)
 }
 
 // blockRecordingFiles puts a directory where each file the recording of
