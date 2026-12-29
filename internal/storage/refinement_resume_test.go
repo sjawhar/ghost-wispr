@@ -142,6 +142,40 @@ func TestAFinishedAutomaticRetryOwesNothing(t *testing.T) {
 	expectAudio(t, store, "20261120081500", "/audio/b.mp3", "", RefinementCompleted)
 }
 
+// TestACompletedRetryWhoseEndAStopMissedLetsALaterWaitBeMarked fails if an
+// automatic retry that completed, with the stop coming before its end was
+// recorded (FinishRefinementResume), still reads as a retry under way after
+// the next start's recovery. A later wait of the same session for its sealed
+// lines, as a person's Retry of it has, is then not marked
+// (MarkRefinementSealWait never replaces a retry under way), and a stop
+// during that wait leaves the refinement owed nothing. It breaks if
+// RecoverStaleRefinements does not clear the claim of a retry that completed.
+func TestACompletedRetryWhoseEndAStopMissedLetsALaterWaitBeMarked(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	const id = "20261120080131"
+	endedWith(t, store, id, "/audio/a.mp3", RefinementRunning)
+	recoverRefinements(t, store) // a stop cut the refinement off: one retry owed
+	if !claimResume(t, store, id) {
+		t.Fatal("control: the automatic retry was not claimed")
+	}
+	if _, claimed, err := store.ClaimRefinement(id, "/audio/a.mp3"); err != nil || !claimed {
+		t.Fatalf("the retry's ClaimRefinement: claimed=%t, %v", claimed, err)
+	}
+	if err := store.UpdateRefinementAtGeneration(id, "", RefinementCompleted, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	recoverRefinements(t, store) // the retry completed; the stop came before its end was recorded
+	expectResumes(t, store, "after a completed retry whose end the stop missed", nil, nil)
+
+	// A person's Retry of the session waits for the sealed lines, and a stop
+	// cuts the wait off.
+	markSealWait(t, store, id)
+	recoverRefinements(t, store)
+	expectResumes(t, store, "after a stop during a later wait for the sealed lines", []string{id}, nil)
+	expectAudio(t, store, id, "/audio/a.mp3", "", RefinementFailed)
+}
+
 // TestAnAutomaticRetryIsNotClaimedOverAPersonsRetry fails if the start's
 // automatic retry runs a refinement a person's Retry has run since the stop,
 // or keeps owing it once it cannot run it.
