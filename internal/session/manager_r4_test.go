@@ -103,7 +103,7 @@ func TestR4RealIndexerRunsAfterSummaryFailure(t *testing.T) {
 	manager.generateSummary(context.Background(), "s", started)
 	select {
 	case <-client.entered:
-	case <-time.After(time.Second):
+	case <-time.After(owedWait):
 		t.Fatal("failed summary did not start real-indexer fallback")
 	}
 	close(client.release)

@@ -40,7 +40,7 @@ func TestR7GenerateSummaryReturnsAfterCanonicalizeError(t *testing.T) {
 	}()
 	select {
 	case <-done:
-	case <-time.After(time.Second):
+	case <-time.After(owedWait):
 		t.Fatal("generateSummary did not return after Canonicalize failed")
 	}
 	select {
@@ -70,7 +70,7 @@ func TestR7NoSummarizerSyncsAfterCanonicalizeError(t *testing.T) {
 		if sessionID != "session" {
 			t.Fatalf("sync session = %q, want session", sessionID)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(owedWait):
 		t.Fatal("Drive sync did not start after Canonicalize failed without a summarizer")
 	}
 	select {
