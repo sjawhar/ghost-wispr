@@ -342,7 +342,7 @@ func (r *undoRefusal) result() Result {
 }
 
 // undoCandidate is an act undo can take back: its kind is the function that
-// made it, and its excerpt the start of what it wrote or sent.
+// made it, and its excerpt the start of what it wrote or sent (undoText).
 type undoCandidate struct {
 	Act     string `json:"act"`
 	Kind    string `json:"kind"`
@@ -386,7 +386,7 @@ func (s *Set) undoTarget(session, id string, live liveActs) (storage.VoiceItem, 
 	for i := len(rows) - 1; i >= 0; i-- {
 		row := &rows[i]
 		if row.SessionID == session && row.Act != "" && s.undoBlock(row, undone, live) == "" {
-			undoable = append(undoable, undoCandidate{Act: row.Act, Kind: row.Name, Target: row.Target, Excerpt: undoExcerpt(row.Text)})
+			undoable = append(undoable, undoCandidate{Act: row.Act, Kind: row.Name, Target: row.Target, Excerpt: undoExcerpt(undoText(row))})
 		}
 	}
 	return storage.VoiceItem{}, &undoRefusal{reason: reason, undoable: undoable}
@@ -454,6 +454,17 @@ func (s *Set) undoBlock(row *storage.VoiceItem, undone map[string]string, live l
 	return ""
 }
 
+// undoText is the text row's excerpt is cut from: what it wrote or sent, or,
+// for an issue filed with no description, its title. The text of such an
+// issue is the request line, the same for each one of a meeting.
+func undoText(row *storage.VoiceItem) string {
+	var args actArgs
+	if row.Name == "file_issue" && row.Arguments != nil && json.Unmarshal([]byte(*row.Arguments), &args) == nil && strings.TrimSpace(args.Body) == "" {
+		return args.Title
+	}
+	return row.Text
+}
+
 // undoExcerpt is the start of text's first paragraph, which holds what an act
 // wrote or sent: at most 80 characters, cut at a space.
 func undoExcerpt(text string) string {
@@ -483,8 +494,7 @@ func attribution(a *Act) string {
 
 // actText is what an act writes: what the room said, then the request line
 // under it. With nothing said, as in an issue filed on a title alone, the
-// request line is the whole text: an empty first paragraph would leave the
-// undo list without an excerpt of the act.
+// request line is the whole text.
 func actText(a *Act, body string) string {
 	if a.Kind == "ask_person" {
 		body = a.For + ": " + body
@@ -524,7 +534,11 @@ func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) 
 		n := dispatch.NewIssue{Project: a.Project, Title: a.Title, Parent: a.Parent, Body: body}
 		created, err := cfg.Writer.CreateIssue(ctx, n)
 		if errors.Is(err, dispatch.ErrParentRefused) && n.Parent != "" {
-			n.Body = a.Body + "\n\nRequested parent: " + n.Parent + "\n\n" + attribution(a)
+			n.Body = "Requested parent: " + n.Parent
+			if a.Body != "" {
+				n.Body = a.Body + "\n\n" + n.Body
+			}
+			n.Body = actText(a, n.Body)
 			n.Parent = ""
 			if err := cfg.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: n.Body}); err != nil {
 				return dispatch.Created{}, err

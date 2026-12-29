@@ -144,3 +144,39 @@ func TestFileIssueRequiresInItsSchemaWhatTheUnitRefusesWithout(t *testing.T) {
 		}
 	}
 }
+
+// Undo names each act it can take back by an excerpt, for the voice to choose
+// one by. Issues filed on a title alone all hold the same request line, so
+// the title is what tells them apart.
+func TestUndoNamesAnIssueFiledOnATitleAloneByItsTitle(t *testing.T) {
+	writer, store := &actWriter{}, &actStore{}
+	set := New(&Config{Writer: writer, Store: store})
+	runAct(t, set, "file_issue", `{"project":"TEST","title":"The kettle leaks"}`, 1)
+	runAct(t, set, "file_issue", `{"project":"TEST","title":"The door sticks"}`, 2)
+	runAct(t, set, "file_issue", `{"project":"TEST","title":"The lamp hums","body":"It hums at night."}`, 3)
+	got, _ := refuseUndo(t, set, store, writer, "a9")
+	want := []undoChoice{
+		{"a3", "file_issue", "TEST", "It hums at night."},
+		{"a2", "file_issue", "TEST", "The door sticks"},
+		{"a1", "file_issue", "TEST", "The kettle leaks"},
+	}
+	if !slices.Equal(got.Undoable, want) {
+		t.Fatalf("undoable %+v; want %+v", got.Undoable, want)
+	}
+}
+
+// Dispatch can refuse the parent the room named. The issue is then filed
+// without it, and with nothing said its description starts with the parent
+// that was asked for, not with an empty paragraph.
+func TestATitleOnlyIssueUnderARefusingParentStartsWithTheRequestedParent(t *testing.T) {
+	writer, store := &actWriter{refuseParent: true}, &actStore{}
+	set := New(&Config{Writer: writer, Store: store})
+	runAct(t, set, "file_issue", `{"project":"TEST","title":"The kettle leaks","parent":"TEST-2"}`, 1)
+	want := "Requested parent: TEST-2\n\n" + titleOnlyRequestLine
+	if len(writer.issues) != 2 || writer.issues[1].Parent != "" || writer.issues[1].Body != want {
+		t.Fatalf("Dispatch writes %+v; want the second with no parent and the description %q", writer.issues, want)
+	}
+	if store.rows[0].Text != want {
+		t.Fatalf("record %q; want the text Dispatch got", store.rows[0].Text)
+	}
+}
