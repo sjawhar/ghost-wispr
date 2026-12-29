@@ -75,12 +75,15 @@ func clearHeldResults(tx *sql.Tx, sessionID string) error {
 // the words of separate answers never add up to a message. GPT-Live confirms
 // words only after 2 s with no sound, and an end that closes the voice first
 // decides the words not yet confirmed unknown, as a start does after a crash
-// (RecoverStaleSessions). So a message whose words the voice wrote but whose
-// sound the end cut before any of it played gets no notice either: the
-// record does not tell the two apart. A message whose stored time cannot be
-// read is compared with every word the voice said in each exchange of the
-// meeting, each exchange alone, so that no notice says nobody heard a
-// message the voice said; the end logs it.
+// (RecoverStaleSessions). So two messages nobody heard get no notice either,
+// as the record does not tell their words from words that played: one whose
+// words the voice wrote but whose sound the end cut before any of it played,
+// and, with GPT-Live, one the voice said from audio held before a wake,
+// whose text came after the wake under a new speech and is still pending as
+// the end comes. A message whose stored time cannot be read is compared with
+// every word the voice said in each exchange of the meeting, each exchange
+// alone, so that no notice says nobody heard a message the voice said; the
+// end logs it.
 //
 // A test recorder session queues none (noticeableReply).
 func queueUnheardNotices(tx *sql.Tx, sessionID string) error {
@@ -123,19 +126,11 @@ func queueUnheardNotices(tx *sql.Tx, sessionID string) error {
 	}
 	queuedAt := recordTime(time.Now().UTC())
 	for _, reply := range replies {
-		content := ContentWords(reply.text)
-		var said bool
-		if reply.atErr == nil {
-			said = exchanges.sayAfter(reply.at, content)
-		} else {
+		if reply.atErr != nil {
 			slog.Warn("the end compares a held message whose stored time cannot be read with every word the voice said in each exchange of its meeting",
 				"session_id", sessionID, "event_id", reply.eventID, "error", reply.atErr)
-			said = exchanges.sayAnywhere(content)
 		}
-		// The words of one exchange must hold the message. Words written but never played count too, so two notices
-		// are missed: words the end cut before they played, and GPT-Live's text of audio held before a wake, still
-		// pending under a new speech when the end comes.
-		if said {
+		if exchanges.said(ContentWords(reply.text), reply.at, reply.atErr == nil) {
 			continue
 		}
 		if _, err := tx.Exec(`INSERT OR IGNORE INTO unheard_notices(idempotency_key, target, event_id, text, queued_at) VALUES(?, ?, ?, ?, ?)`,
@@ -173,7 +168,7 @@ type saidExchanges []saidRuns
 // voiceSaid reads, in tx, the runs of words the voice said in session
 // sessionID (saidStatus), by exchange. A row whose stored time cannot be
 // read joins its run untimed: no message can be placed after it, so it
-// counts as said after every message (wordsAfter), and the end logs how many
+// counts as said after every message (said), and the end logs how many
 // there are.
 func voiceSaid(tx *sql.Tx, sessionID string) (saidExchanges, error) {
 	rows, err := tx.Query(`SELECT exchange, speech, at, COALESCE(status, ''), COALESCE(text, '') FROM voice_record
@@ -230,43 +225,25 @@ func voiceSaid(tx *sql.Tx, sessionID string) (saidExchanges, error) {
 	return exchanges, nil
 }
 
-// sayAfter reports whether the words one exchange of exchanges said after at
-// (wordsAfter) hold content (HoldsContent).
-func (exchanges saidExchanges) sayAfter(at time.Time, content map[string]bool) bool {
-	return exchanges.say(content, func(runs saidRuns) map[string]bool { return runs.wordsAfter(at) })
-}
-
-// sayAnywhere reports whether every word of one exchange of exchanges
-// (everyWord), with no time bound, holds content (HoldsContent).
-func (exchanges saidExchanges) sayAnywhere(content map[string]bool) bool {
-	return exchanges.say(content, saidRuns.everyWord)
-}
-
-// say reports whether the words of one exchange that words takes hold
-// content: each exchange is matched alone, as the loop's own clear matches
-// the words of one exchange (internal/voice, heardHeldLocked), so the words
-// of separate answers never add up to a message.
-func (exchanges saidExchanges) say(content map[string]bool, words func(saidRuns) map[string]bool) bool {
+// said reports whether the words one exchange of exchanges said hold content
+// (HoldsContent): the rows the voice began after at, every row when at is
+// not timed (a message whose stored time cannot be read), and always a row
+// whose own time cannot be read (voiceSaid). Each exchange is matched alone,
+// as the loop's own clear matches the words of one exchange (internal/voice,
+// heardHeldLocked), so the words of separate answers never add up to a
+// message. A row is timed by its start, and a row that says a held message
+// starts after the message is stored: the voice is told a message only once
+// its row is in the record (internal/voice, Loop.Deliver), and the loop
+// begins a new row at the first word after a held message is stored, also
+// inside a speech the voice has not decided yet (saidLocked).
+func (exchanges saidExchanges) said(content map[string]bool, at time.Time, timed bool) bool {
+	counts := func(piece saidPiece) bool { return !timed || !piece.timed || piece.at.After(at) }
 	for _, runs := range exchanges {
-		if HoldsContent(words(runs), content) {
+		if HoldsContent(runs.words(counts), content) {
 			return true
 		}
 	}
 	return false
-}
-
-// wordsAfter are the content words (ContentWords) of the rows of runs the
-// voice began after at, or whose time cannot be read (voiceSaid). A row is
-// timed by its start: a run that says a held message starts after the
-// message is stored, as the voice is told it only once its row is in the
-// record (internal/voice, Loop.Deliver).
-func (runs saidRuns) wordsAfter(at time.Time) map[string]bool {
-	return runs.words(func(piece saidPiece) bool { return !piece.timed || piece.at.After(at) })
-}
-
-// everyWord are the content words of every row of runs, with no time bound.
-func (runs saidRuns) everyWord() map[string]bool {
-	return runs.words(func(saidPiece) bool { return true })
 }
 
 // words are the content words of the rows of runs that counts keeps, joined

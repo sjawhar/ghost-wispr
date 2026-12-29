@@ -17,10 +17,10 @@ func recordEndedSession(t *testing.T, store *SQLiteStore, id string) {
 
 // holdReply records the message Envoy event eventID carried from agent
 // session target as a held reply of recorder session sessionID, as a
-// delivery does (internal/voice, Loop.Deliver).
-func holdReply(t *testing.T, store *SQLiteStore, sessionID, target, eventID string) {
+// delivery does (internal/voice, Loop.Deliver), and returns its row's id.
+func holdReply(t *testing.T, store *SQLiteStore, sessionID, target, eventID string) int64 {
 	t.Helper()
-	addVoiceItem(t, store, VoiceItem{SessionID: sessionID, Kind: "reply", At: recordStarted, Text: "The bridge is ready.",
+	return addVoiceItem(t, store, VoiceItem{SessionID: sessionID, Kind: "reply", At: recordStarted, Text: "The bridge is ready.",
 		EventID: eventID, Target: target, Held: true})
 }
 

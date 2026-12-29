@@ -581,12 +581,11 @@ func (l *Loop) writeOpenSaidLocked(sessionID string) {
 		return
 	}
 	for _, tk := range l.talks {
-		if tk.held || tk.closing {
+		if tk.held || tk.closing || tk.noRows {
 			continue
 		}
 		for _, ex := range tk.exchanges {
-			if ex.ended || !ex.bound || ex.sessionID != sessionID || ex.deleted || ex.talk == nil || ex.talk.noRows ||
-				ex.heardFrom.IsZero() || ex.heardTo.IsZero() {
+			if ex.ended || !ex.bound || ex.sessionID != sessionID || ex.deleted || ex.heardFrom.IsZero() || ex.heardTo.IsZero() {
 				continue
 			}
 			l.flushSaidLocked(ex)

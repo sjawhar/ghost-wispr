@@ -147,8 +147,7 @@ func TestATimeTheEndCannotReadGivesNoFalseNotice(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			store := newTestSQLiteStore(t)
 			recordSessions(t, store, "sess-1")
-			message := addVoiceItem(t, store, VoiceItem{SessionID: "sess-1", Kind: "reply", At: recordStarted, Text: "The bridge is ready.",
-				EventID: "evt-1", Target: "agent-1", Held: true})
+			message := holdReply(t, store, "sess-1", "agent-1", "evt-1")
 			if !c.messageTime {
 				unreadableTime(t, store, message)
 			}
