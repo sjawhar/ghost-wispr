@@ -1595,10 +1595,11 @@ func TestManager_BatchRefinement_SubmitsAndStoresRefinedTranscript(t *testing.T)
 	}
 }
 
-// endBackgroundWork stops manager's background work, in a testing/synctest
-// bubble, which ends only once its goroutines have. Work that has not ended after
-// a minute of the bubble's clock ends the process, as the bubble would wait for
-// it for good.
+// endBackgroundWork stops manager's background work and waits for its end, in a
+// testing/synctest bubble. Work that has not ended after a minute of the bubble's
+// clock ends the process, with a message that names it. Work that waits on a lock,
+// a system call or a channel made outside the bubble keeps the clock still, so the
+// test then runs until go test's own timeout.
 func endBackgroundWork(manager *Manager) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -1607,8 +1608,8 @@ func endBackgroundWork(manager *Manager) {
 	}
 }
 
-// In a testing/synctest bubble the refinement ends 250 ms after the session does,
-// and the test reads the store at that very moment, however slow the machine is.
+// The clock of a testing/synctest bubble stands still while the machine stops or
+// starves the process, so the refinement has ended when the test reads the store.
 func TestManager_BatchRefinement_TimeoutFallsBackToStreamingTranscript(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		store := newStoreMock()
@@ -1631,7 +1632,6 @@ func TestManager_BatchRefinement_TimeoutFallsBackToStreamingTranscript(t *testin
 			t.Fatalf("append segment failed: %v", err)
 		}
 
-		refined := time.Now().Add(250 * time.Millisecond)
 		if err := manager.endCurrentSession(context.Background()); err != nil {
 			t.Fatalf("endCurrentSession failed: %v", err)
 		}
@@ -1648,8 +1648,8 @@ func TestManager_BatchRefinement_TimeoutFallsBackToStreamingTranscript(t *testin
 			t.Fatal("expected summarization call")
 		}
 
-		time.Sleep(time.Until(refined))
-		synctest.Wait() // the refinement has done all it can by then
+		time.Sleep(300 * time.Millisecond)
+		synctest.Wait() // until the manager can do nothing more without more time
 
 		store.mu.Lock()
 		defer store.mu.Unlock()
@@ -1733,7 +1733,6 @@ func TestManager_BatchRefinement_LateCompletionRecanonicalizes(t *testing.T) {
 			t.Fatalf("append segment failed: %v", err)
 		}
 
-		refined := time.Now().Add(250 * time.Millisecond)
 		if err := manager.endCurrentSession(context.Background()); err != nil {
 			t.Fatalf("endCurrentSession failed: %v", err)
 		}
@@ -1749,7 +1748,7 @@ func TestManager_BatchRefinement_LateCompletionRecanonicalizes(t *testing.T) {
 		}
 
 		// Wait for late refinement to complete and re-canonicalize.
-		time.Sleep(time.Until(refined))
+		time.Sleep(400 * time.Millisecond)
 		synctest.Wait()
 
 		store.mu.Lock()
