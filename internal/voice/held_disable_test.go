@@ -320,6 +320,7 @@ func TestSessionEndOrDeleteDuringStoredReplyReadDoesNotAnnounce(t *testing.T) {
 			case <-time.After(testWait):
 				t.Fatal("delivery did not finish")
 			}
+			r.waitSounds() // a sound logs only once it starts to play
 			if light.lit() || r.count("answer_ready") != 0 || r.count("answer_chime") != 0 {
 				t.Fatal("stale reply was announced after its session ended or was deleted")
 			}
