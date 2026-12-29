@@ -3488,7 +3488,9 @@ def join_api(method, path, answer):
     page lists each agent with an empty title, which names nobody. join-late-title: the page lists
     it with an empty title until a round fills it, as a unit whose registry read did not answer at
     the JOIN does. join-delete-drops-line: "Delete text" removes the line instead of blanking its
-    words."""
+    words. A read of all of a session's lines, with no range, logs how many it gave in
+    line-counts.log, from which the checks take how many lines the unit stored between two such
+    reads of the step."""
     t = now_ms()
     session_id = path.split("/")[3]
     rest = path.split("/", 4)[4]
@@ -3550,7 +3552,10 @@ def join_api(method, path, answer):
     since = int(query.get("since", 0))
     until = int(query.get("until", 2 ** 62))
     log_to("segment-reads.log", "%s %s %s %s" % (session_id, since, until, query.get("reader", "")))
-    return answer(200, [line for line in session["segments"] if since < line_wall_ms(line) <= until])
+    lines = [line for line in session["segments"] if since < line_wall_ms(line) <= until]
+    if not query:
+        log_to("line-counts.log", "%s %d" % (session_id, len(lines)))
+    return answer(200, lines)
 
 
 def google_api(method, url, authorization, answer):
@@ -4340,12 +4345,6 @@ expect_no_line() {
 # expect_exact_line NAME LINE: a line of NAME's output is LINE, whole.
 expect_exact_line() {
   grep -Fqx -- "$2" "$root/$1/out" || check_failed "$1: no line is \"$2\"; output: $(tr '\n' '|' <"$root/$1/out")"
-}
-
-# expect_matching_line NAME ERE: a line of NAME's output, whole, matches the extended regular
-# expression ERE.
-expect_matching_line() {
-  grep -Eqx -- "$2" "$root/$1/out" || check_failed "$1: no line matches \"$2\"; output: $(tr '\n' '|' <"$root/$1/out")"
 }
 
 # expect_builds NAME BUILD MARK: the driver ran the unit's binary at least once in NAME, and every run
@@ -8100,6 +8099,25 @@ expect_no_words() {
     || check_failed "$1: the step printed a word of the meeting: $(grep -F -- 'acceptance test text' "$root/$1/out" | head -n 1)"
 }
 
+# expect_window_fail NAME WHO WINDOW: NAME's step failed because WHO got no pointer in the 75 s
+# WINDOW, such as "before its LEAVE", and named how many lines recorder session echo-1 stored in
+# that window: the count the fake gave at the step's last read of all the session's lines, at the
+# window's end, less the count it gave at the read before that one, at the window's start
+# (line-counts.log). Those two reads are the window's ends because the step reads all the lines
+# nowhere between them and nowhere after its FAIL. The session already held lines at the window's
+# start, so the count of all its lines is not the window's. It breaks if the step names a count
+# other than the window's, such as the count of all the lines the session holds.
+expect_window_fail() {
+  local counts before after
+  counts=$(awk '$1 == "echo-1" { print $2 }' "$root/$1/state/line-counts.log" 2>/dev/null | tail -n 2 | paste -sd ' ' -)
+  read -r before after <<<"$counts"
+  if [[ ! $before =~ ^[1-9][0-9]*$ || ! $after =~ ^[0-9]+$ ]] || ((after <= before)); then
+    check_failed "$1: the fake logged no read of all the lines of recorder session echo-1 at a window's start that held lines, followed by one that held more, so the count the step names cannot be checked: ${counts:-no reads}"
+    return
+  fi
+  expect_exact_line "$1" "FAIL: agent-join: $2 got no pointer in the 75 s $3, in which the unit stored $((after - before)) lines of recorder session echo-1"
+}
+
 check_agent_join_cases() {
   local name
   expect_rc join 0
@@ -8147,10 +8165,10 @@ check_agent_join_cases() {
   # after the leave does. Silence is no pass either: a window the unit stored no line in is UNKNOWN,
   # which is no PASS of that window.
   expect_rc join-no-pointer 1
-  expect_matching_line join-no-pointer 'FAIL: agent-join: A got no pointer in the 75 s before its LEAVE, in which the unit stored [1-9][0-9]* lines of recorder session echo-1'
+  expect_window_fail join-no-pointer A 'before its LEAVE'
   expect_no_line join-no-pointer 'PASS: agent-join: in the 75 s after A left'
   expect_rc join-leave-stops-all 1
-  expect_matching_line join-leave-stops-all 'FAIL: agent-join: B got no pointer in the 75 s after A left, in which the unit stored [1-9][0-9]* lines of recorder session echo-1'
+  expect_window_fail join-leave-stops-all B 'after A left'
   expect_no_line join-leave-stops-all 'PASS: agent-join: in the 75 s after A left'
   expect_rc join-silent 2
   expect_line join-silent "UNKNOWN: agent-join: A's pointer before it left: the unit stored no line of recorder session echo-1 in this window"
@@ -8191,7 +8209,7 @@ check_agent_join_cases() {
   # stores lines: the step reads B's pointers of that window, so the one before the press must be
   # new, and none comes.
   expect_rc join-rest-quiet 1
-  expect_matching_line join-rest-quiet 'FAIL: agent-join: B got no pointer in the 75 s before the press, in which the unit stored [1-9][0-9]* lines of recorder session echo-1'
+  expect_window_fail join-rest-quiet B 'before the press'
   expect_no_line join-rest-quiet "PASS: agent-join: B's last pointer ends at"
   [[ -s $root/join-rest-quiet/state/rest-quiet.log ]] \
     || check_failed 'join-rest-quiet: the fake withheld no pointer from B after the window'
