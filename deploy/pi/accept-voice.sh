@@ -5967,10 +5967,11 @@ readonly envoy_share_ms=15000
 readonly pointer_slow_window_s=$((pointer_window_s + envoy_share_ms / 1000))
 # How long before a pointer reached its agent the round that sent it may have ended. The unit
 # writes a round's pointer_round line as the round ends, and Envoy can deliver the pointer after it
-# answered the unit's send. An agent's rounds start at least an interval (60 s) apart and each ends
-# within 30 s of its start (agentRoundWait, internal/voice/joined_agents.go), so the round before
-# the one that sent a pointer ended at least 30 s before the pointer came: 15 s reaches back into
-# no earlier round.
+# answered the unit's send. One agent's rounds never overlap, and at the 60 s interval, the only one
+# the step judges, the next starts at least an interval after the one before started. A round has
+# no ceiling on its length: agentRoundWait (30 s) cuts its Envoy calls, not the store's writes after
+# them. So a round that ran long can end within these 15 s before the next round's pointer came,
+# and then two lines of the agent match that pointer: late_pointer_rounds fails then and picks none.
 readonly round_slack_ms=15000
 # How often the person reads the test text again while a meeting runs: twice in each window the step
 # judges, so that the unit has a line to name in it and the silence timeout (300 s on the Pi) never
@@ -6219,7 +6220,8 @@ pointer_by() {
 # its whole length for that agent, in milliseconds (registry_ms, sends_ms, round_ms); the sends Envoy
 # accepted (pointers); and at_mono_ns, when it ended. It carries no word of the meeting. A pointer
 # is a round's when the round is that agent's, began (at_mono_ns less round_ms) before the pointer
-# came and ended at most round_slack_ms before it; of those, the one that ended last. The count of
+# came and ended at most round_slack_ms before it. When two or more lines of the agent match, which
+# round sent the pointer is not known, and the step fails rather than pick one. The count of
 # pointers chooses nothing: a send Envoy delivered but answered late or with an error counts none,
 # and that send is the slow Envoy R3's 90 s is for. Its time in Envoy is its registry read and its
 # sends; the rest of its round, which the step prints beside them, is the unit's own, such as a
@@ -6251,9 +6253,11 @@ late_pointer_rounds() {
     found=$(jq -r -n --arg agent "$agent" --argjson at "${late_at[i]}" --argjson slack "$round_slack_ms" \
       '[inputs | select(.agent == $agent and .end >= 0 and .length >= 0
           and .end - .length <= $at and $at <= .end + $slack)]
-       | max_by(.end) // empty | "\(.registry) \(.sends) \(.length)"' <<<"$rounds")
+       | .[] | "\(.registry) \(.sends) \(.length)"' <<<"$rounds")
     [[ -n $found ]] \
       || fail "$step: ${late_whats[i]} reached $name ${late_after[i]} ms after its window began, past the $pointer_window_s s R3 gives it, and the unit's journal holds no pointer_round line of the round that sent it: none of the ${count:-0} pointer_round lines of $name ($agent) is of a round that began before this one came and ended at most $((round_slack_ms / 1000)) s before it, so nothing shows that Envoy held that round up"
+    (($(awk 'END { print NR }' <<<"$found") == 1)) \
+      || fail "$step: ${late_whats[i]}: $(awk 'END { print NR }' <<<"$found") pointer_round lines of $name ($agent) are of a round that was running when it came, so which round sent it is not known and the step judges none of them; a unit whose rounds of one agent overlap, or an interval shorter than this step judges, gives such lines"
     read -r registry sends length <<<"$found"
     if ! { whole_number "$registry" && whole_number "$sends" && whole_number "$length"; }; then
       fail "$step: ${late_whats[i]}: the pointer_round line of the round that sent it gives no whole number of milliseconds for its registry read ($registry), its sends ($sends) or its round ($length), so what it spent in Envoy is not known"
@@ -6885,13 +6889,17 @@ step_agent_join() {
   local session second before answers spokens deadline last_to_ms name landed gap interval opened
   # The window after each event and the bound on A's leave are built on the unit's shipped 60 s
   # interval (pointer_interval_s). On a unit set to another one they judge the wrong span, and a
-  # shorter one would fail a correct unit, so the step judges the shipped interval only. The shipped
-  # config sets it (files/ghost-wispr.yaml), so a value the step cannot read is no answer.
+  # shorter one would fail a correct unit, so the step judges the shipped interval only. R3 states
+  # its 75 s and its 90 s at that interval, so a unit at another one is outside R3, not failing it:
+  # its bound is UNKNOWN there, and never a pass. The shipped config sets it (files/ghost-wispr.yaml),
+  # so a value the step cannot read is no answer. The same holds for the pointer_round lines: the
+  # 15 s by which a line may end before its pointer reaches into no earlier round of the agent only
+  # at this interval (round_slack_ms).
   interval=$(setting GHOST_WISPR_VOICE_JOIN_POINTER_INTERVAL voice join_pointer_interval 2>/dev/null) || interval=''
   case $interval in
     60s | 1m | 1m0s) ;;
-    '') unknown "$step: the step cannot read the unit's pointer interval (voice.join_pointer_interval) from its environment or its config ($config_file), which as shipped sets ${pointer_interval_s}s, so it cannot say which interval its windows and its bound on a leave must be built on" ;;
-    *) unknown "$step: the unit's pointer interval (voice.join_pointer_interval) is $interval; this step's windows and its bound on a leave are built on the shipped ${pointer_interval_s}s, so it judges no other" ;;
+    '') unknown "$step: the step cannot read the unit's pointer interval (voice.join_pointer_interval) from its environment or its config ($config_file), which as shipped sets ${pointer_interval_s}s, so it cannot say which interval its windows and its bound on a leave must be built on: R3's bound of $pointer_window_s s, or $pointer_slow_window_s s when Envoy is slow, is UNKNOWN on this unit" ;;
+    *) unknown "$step: the unit's pointer interval (voice.join_pointer_interval) is $interval; this step's windows and its bound on a leave are built on the shipped ${pointer_interval_s}s, so it judges no other: R3 states its bound of $pointer_window_s s, or $pointer_slow_window_s s when Envoy is slow, at ${pointer_interval_s}s, and that bound is UNKNOWN on this unit" ;;
   esac
   ask_person 'This step records the room in a meeting that it deletes at the end, on the unit and on its Drive folder. It needs you at the Pi: you press the power button when it asks and read a short test text aloud. Tell the people in the room that a test recording runs. Type yes to go on.'
   [[ ${person_answer,,} == yes ]] || unknown "$step: no person confirmed on the terminal"
