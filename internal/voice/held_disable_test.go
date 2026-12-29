@@ -189,6 +189,12 @@ func TestBlockedAnnouncementMarkerDoesNotBlockVoiceOff(t *testing.T) {
 	if !light.lit() || r.count("answer_ready") != 1 {
 		t.Fatal("control: reply was not announced before marker write")
 	}
+	// The announcement's answer sound plays out while the marker write stays
+	// blocked, so that voice-off cuts none and the sound logs once.
+	r.waitSounds()
+	if r.count("answer_chime") != 1 {
+		t.Fatal("control: the announcement's answer sound did not play once")
+	}
 	enabled.Store(false)
 	stopped := make(chan struct{})
 	go func() { r.l.EnabledChanged(); close(stopped) }()
@@ -218,8 +224,9 @@ func TestBlockedAnnouncementMarkerDoesNotBlockVoiceOff(t *testing.T) {
 	if err := r.l.Deliver(context.Background(), m); err != nil {
 		t.Fatal(err)
 	}
-	if r.count("answer_ready") != 1 || light.lit() {
-		t.Fatal("redelivery repeated the prior announcement")
+	r.waitSounds() // a second answer sound logs only once it plays
+	if r.count("answer_ready") != 1 || r.count("answer_chime") != 1 || light.lit() {
+		t.Fatalf("redelivery repeated the prior announcement: ready %d, sounds %d, light %v", r.count("answer_ready"), r.count("answer_chime"), light.lit())
 	}
 }
 
