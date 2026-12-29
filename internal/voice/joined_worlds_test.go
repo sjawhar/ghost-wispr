@@ -467,6 +467,15 @@ type worldEnvoy struct {
 	byKey  map[string]*storedPointer
 	hold   *heldSend
 	bad    []string // what the roster did that no roster may do, seen at a send
+	// goneRead is, for each agent, the number of the read (answers) that
+	// last answered it gone and last seen an hour or more before: the
+	// answer by which a round ends that agent's join (goneAt,
+	// applyAnswerLocked). No such read, no end. A refused end write is
+	// written by the next round, which reads the same answer. A number,
+	// not a time, since the agent may come back and JOIN at the very
+	// instant of the read.
+	answers  uint64
+	goneRead map[string]uint64
 }
 
 // heldSend is the next send to agent, which Envoy holds open: started is
@@ -513,7 +522,27 @@ func (e *worldEnvoy) lookup(id string) (envoy.SessionInfo, error) {
 		return envoy.SessionInfo{SessionID: id, State: envoy.StateLive, Title: "agent " + id, LastSeen: e.now()}, nil
 	}
 	a := e.away[id]
-	return envoy.SessionInfo{SessionID: id, State: envoy.StateGone, LastSeen: a[len(a)-1].stopped}, nil
+	info := envoy.SessionInfo{SessionID: id, State: envoy.StateGone, LastSeen: a[len(a)-1].stopped}
+	if now := e.now(); !info.LastSeen.Add(time.Hour).After(now) {
+		e.answers++
+		e.goneRead[id] = e.answers
+	}
+	return info, nil
+}
+
+// goneReadOf is the number of the read that last answered id gone an hour
+// or more after it was last seen (goneRead), 0 when none has.
+func (e *worldEnvoy) goneReadOf(id string) uint64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.goneRead[id]
+}
+
+// goneAnswers is the number of the last read that answered an agent gone.
+func (e *worldEnvoy) goneAnswers() uint64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.answers
 }
 
 func (e *worldEnvoy) send(r *envoy.SendRequest) (envoy.SendResult, error) {
@@ -685,6 +714,14 @@ type worldJoin struct {
 	agent   string
 	at      time.Time
 	meeting string // the meeting it must hear, "" until one runs
+	// answers is the number of the last gone answer read before the JOIN
+	// that made it applied (worldEnvoy.answers): only a later one ends it.
+	answers uint64
+	// waited is true while nothing could yet have bound the row that waited
+	// for meeting: start gave it meeting, and no round started (rounds) and
+	// no JOIN of the agent came since.
+	waited bool
+	rounds int // the rounds started when start gave it meeting
 }
 
 // dueLine is a line a joined agent must be told of within 75 s: join is the
@@ -718,6 +755,9 @@ type world struct {
 	gone  *atomic.Bool
 	steps int
 	next  time.Time // when the next round is due
+	// rounds counts the rounds started, each counted on this goroutine as
+	// it starts: a round binds the waiting joins (worldJoin.waited).
+	rounds int
 
 	meetings  []*worldMeeting
 	byID      map[string]*worldMeeting
@@ -788,6 +828,7 @@ func (w *world) advance(d time.Duration) {
 	target := w.clockNow().Add(d)
 	for !w.next.After(target) {
 		w.moveClock(w.next.Sub(w.clockNow()))
+		w.rounds++
 		w.roster().Round(context.Background())
 		w.roundDone()
 	}
@@ -800,17 +841,23 @@ func (w *world) roundDone() {
 	w.checkDue()
 }
 
-// forgetGoneJoins forgets the join of each agent away an hour or more: a
-// round that reads it ends that join (R5), so the world owes it nothing.
+// forgetGoneJoins forgets the join of each agent a registry read answered
+// gone, an hour or more after it was last seen, since that join was made:
+// the round that read the answer ended the join (R5, applyAnswerLocked), so
+// the world owes it nothing.
+//
+// Away an hour is not enough by itself. No round reads the registry while
+// the unit's Envoy session is closed, or while the registry does not
+// answer, and the roster keeps the join open until one does; the agent's
+// next JOIN then binds that open join, as the world's own deliver does.
+// Forgetting on the clock alone made the world expect a new join the roster
+// never made (seed 463 of 600: the unit's Envoy session closed while the
+// agent was away, and stayed closed past its hour).
 func (w *world) forgetGoneJoins() {
-	now := w.clockNow()
-	for a := range w.joins {
-		if spans := w.e.away[a]; len(spans) > 0 {
-			last := spans[len(spans)-1]
-			if last.back.IsZero() && !last.stopped.Add(time.Hour).After(now) {
-				delete(w.joins, a)
-				w.dropDue(a)
-			}
+	for a, j := range w.joins {
+		if w.e.goneReadOf(a) > j.answers {
+			delete(w.joins, a)
+			w.dropDue(a)
 		}
 	}
 }
@@ -858,6 +905,9 @@ func (w *world) setPhase(id string, phase MeetingPhase) {
 }
 
 func (w *world) deliver(m worldMail) {
+	// The answers read before this word are applied first: a round that read
+	// the agent gone ended its join, so the JOIN below makes one of its own.
+	w.forgetGoneJoins()
 	err := w.roster().deliver(context.Background(), m.command, m.agent, storage.MessageOrder{StreamID: "s", Seq: m.seq})
 	w.say("%s %s seq %d: %v", m.command, m.agent, m.seq, err)
 	if err != nil {
@@ -880,9 +930,10 @@ func (w *world) deliver(m worldMail) {
 		return
 	}
 	if old := w.joins[m.agent]; old != nil && (old.meeting == "" || (w.now != nil && old.meeting == w.now.id)) {
-		return // it has a join that has not ended
+		old.waited = false // the JOIN binds its own waiting row (Join, bindWaitingOfLocked)
+		return             // it has a join that has not ended
 	}
-	j := &worldJoin{agent: m.agent, at: w.clockNow()}
+	j := &worldJoin{agent: m.agent, at: w.clockNow(), answers: w.e.goneAnswers()}
 	// A JOIN made while an end of the meeting runs, or after one failed,
 	// listens to the next meeting (N2).
 	if w.now != nil && !w.now.test && !w.now.endFailed() {
@@ -930,7 +981,7 @@ func (w *world) start(test bool) {
 	if !test {
 		for _, j := range w.joins {
 			if j.meeting == "" {
-				j.meeting = m.id
+				j.meeting, j.waited, j.rounds = m.id, true, w.rounds
 			}
 		}
 	}
@@ -964,6 +1015,41 @@ func (w *world) failEnd() {
 	}
 	w.setPhase(m.id, PhaseEndFailedRecording)
 	w.say("an end of %s failed after its recording closed; it goes on recording", m.id)
+	w.waitOnPastTheClose(m)
+}
+
+// waitOnPastTheClose moves to the next meeting each join that waited for m,
+// was made at the instant m's recording closed, and that nothing bound
+// before the close: the store binds a waiting join only to a meeting that
+// had not ended by the join's time (FirstSessionNotEndedBy, B5 bind-by-end),
+// and a meeting whose recording closed at that very instant had. endJoinsOf
+// counts by the same rule, so m's end does not expect it either; the lines
+// already owed to it as m's are not owed.
+//
+// It reads the store for each join it moves, which fails the world when the
+// roster bound that join to m after all: the move would otherwise stop the
+// world expecting lines the roster owes, which no check of the world could
+// then fail (worldJoin.waited is the world's own reckoning of what could
+// have bound the row, and this is what proves it right).
+func (w *world) waitOnPastTheClose(m *worldMeeting) {
+	for a, j := range w.joins {
+		if j.meeting != m.id || !j.waited || j.rounds != w.rounds || m.closedAt.After(j.at) {
+			continue
+		}
+		open, err := w.rig.store.OpenJoinedAgents()
+		if err != nil {
+			w.t.Fatal(err)
+		}
+		for i := range open {
+			if open[i].Agent == a && open[i].SessionID == m.id {
+				w.t.Fatalf("seed %d: the world moved the waiting join of %s made at %s on past %s, closed at that instant, while the store has that join bound to %s: the world's reckoning of what could have bound the row is wrong",
+					w.seed, a, j.at.Format("15:04:05.000"), m.id, m.id)
+			}
+		}
+		j.meeting, j.waited = "", false
+		w.due = slices.DeleteFunc(w.due, func(l dueLine) bool { return l.join.agent == a && l.meeting == m.id })
+		w.say("the waiting join of %s made at %s waits on: %s closed at that instant, so it binds to the next meeting", a, j.at.Format("15:04:05.000"), m.id)
+	}
 }
 
 // seal runs the sealed hook of m, and starts its refinement as the manager
@@ -1428,6 +1514,7 @@ func (w *world) holdASend(agents []string, agent string) {
 	} else {
 		hold.what = "the round"
 		w.moveClock(w.next.Sub(w.clockNow()))
+		w.rounds++
 		go func() { defer close(done); roster.Round(context.Background()) }()
 	}
 	stop := watchStep(fmt.Sprintf("random world seed %d, step %d: %s, until its send to %s is held or it returns", w.seed, w.steps, hold.what, agent), worldStepBound)
@@ -1536,6 +1623,7 @@ func (w *world) whileHeld(agents []string, fromEnd bool) {
 		w.moveClock(w.next.Sub(w.clockNow()))
 		w.next = w.next.Add(time.Minute)
 		roster := w.roster()
+		w.rounds++
 		w.sender("the round", func() { roster.Round(context.Background()) }, w.checkDue)
 	default:
 		w.stopOrReturn(a)
@@ -1930,7 +2018,7 @@ func runWorld(t *testing.T, seed int) (problems, record []string, timeline strin
 	rig.clock.Advance(3 * time.Hour)
 	f := &worldFaults{seed: uint64(seed), made: map[string]uint64{}}
 	rec := &worldRecord{now: rig.clock.Now}
-	e := &worldEnvoy{f: f, rec: rec, now: rig.clock.Now, live: map[string]bool{}, away: map[string][]awaySpan{}, left: map[string]bool{}, byKey: map[string]*storedPointer{}}
+	e := &worldEnvoy{f: f, rec: rec, now: rig.clock.Now, live: map[string]bool{}, away: map[string][]awaySpan{}, left: map[string]bool{}, goneRead: map[string]uint64{}, byKey: map[string]*storedPointer{}}
 	w := &world{
 		t: t, seed: seed, rig: rig, f: f, rec: rec, e: e, rng: rng, gone: &atomic.Bool{},
 		byID: map[string]*worldMeeting{}, newest: map[string]uint64{}, joins: map[string]*worldJoin{},
