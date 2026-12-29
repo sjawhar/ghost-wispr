@@ -958,21 +958,29 @@ func TestEachAgentsPointerHasItsOwnKey(t *testing.T) {
 // out whether the join is over.
 func TestALastPointerAfterALostAnswerHasItsOwnKey(t *testing.T) {
 	runParallel(t)
+	// The key apart from the range: one join, one meeting, one range, and
+	// the two pointers that can name it — the live one and the last one.
+	// Envoy stores one message for each key, so one key for both would make
+	// the hub take the last pointer for the live one and the agent would
+	// never hear that its join is over.
+	live := pointer{join: 7, agent: "agent-1", sessionID: "sess-1", since: 11, to: 22, lines: 1}
+	last := live
+	last.ended = true
+	if pointerKey(live) == pointerKey(last) {
+		t.Fatalf("the live pointer and the last pointer of one range share the key %s: pointerKey leaves out whether the join is over", pointerKey(live))
+	}
+
+	// End to end: the answer to the live send is lost, so the flight stays
+	// and the agent's next sender sends it again under its own key; the
+	// meeting then ends with no new line, and the last pointer names the
+	// empty range at the flight's end, under a key of its own.
 	rig := newJoinRig(t, "")
 	rig.record("sess-1")
 	rig.join("agent-1")
-	rig.say("sess-1", "the bridge holds")
-	rig.envoy.fails(context.DeadlineExceeded)
+	line := rig.say("sess-1", "the bridge holds")
+	rig.envoy.answers(&hubAnswer{stores: true, err: context.DeadlineExceeded})
 	rig.round()
-	// Envoy stored the pointer; the answer that said so was lost.
-	rig.envoy.mu.Lock()
-	if len(rig.envoy.sends) != 1 || len(rig.envoy.stored) != 0 {
-		rig.envoy.mu.Unlock()
-		t.Fatalf("control: %d sends and %d stored, want one live send whose answer was lost", len(rig.envoy.sends), len(rig.envoy.stored))
-	}
-	rig.envoy.stored = append(rig.envoy.stored, rig.envoy.sends[0])
-	rig.envoy.mu.Unlock()
-	rig.envoy.fails(nil)
+	rig.envoy.answers(nil)
 	rig.clock.Advance(time.Second)
 
 	rig.end("sess-1")
@@ -983,8 +991,12 @@ func TestALastPointerAfterALostAnswerHasItsOwnKey(t *testing.T) {
 	if len(stored) != 2 || stored[1].field("ended") != "true" {
 		t.Fatalf("Envoy stored %d pointers, want the live one and the last one:\n%s", len(stored), pointersOf(stored))
 	}
-	if stored[0].field("since") != stored[1].field("since") || stored[0].field("to_ms") != stored[1].field("to_ms") {
-		t.Errorf("control: the two pointers name different ranges, so their keys differ whatever the key holds:\n%s", pointersOf(stored))
+	if stored[0].key == stored[1].key {
+		t.Errorf("the live pointer and the last one share the key %s, so Envoy stores one of the two:\n%s", stored[0].key, pointersOf(stored))
+	}
+	if stored[1].number(t, "since") != line || stored[1].number(t, "to_ms") != line {
+		t.Errorf("the last pointer is since %d to_ms %d, want the empty range at the flight's end %d: the last range is fixed from flight.to_ms (B3):\n%s",
+			stored[1].number(t, "since"), stored[1].number(t, "to_ms"), line, stored[1].text)
 	}
 	if owed, err := rig.store.JoinedAgentsOwedAPointer(); err != nil || len(owed) != 0 {
 		t.Errorf("the store still owes %+v (%v)", owed, err)

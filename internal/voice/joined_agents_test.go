@@ -245,6 +245,26 @@ func (e *joinEnvoy) attempts(agent string) []sentPointer {
 	return mine
 }
 
+// awaitOwed waits until agent's join is owed a last pointer, as a meeting's
+// end writes it, and fails the test by name when none comes. The bound
+// decides only how a hang is reported: an end that never owes it must name
+// itself rather than end the package in go test's own timeout.
+func (r *joinRig) awaitOwed(agent string) {
+	r.t.Helper()
+	for until := time.Now().Add(30 * time.Second); time.Now().Before(until); time.Sleep(time.Millisecond) {
+		owed, err := r.store.JoinedAgentsOwedAPointer()
+		if err != nil {
+			r.t.Fatalf("read the joins owed a last pointer: %v", err)
+		}
+		for i := range owed {
+			if owed[i].Agent == agent && owed[i].Owed != nil {
+				return
+			}
+		}
+	}
+	r.t.Fatalf("no end owed %s a last pointer within 30 s", agent)
+}
+
 // to are the pointers Envoy stored for agent, oldest first.
 func (e *joinEnvoy) to(agent string) []sentPointer {
 	e.mu.Lock()
