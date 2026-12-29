@@ -209,16 +209,6 @@ func (s *SQLiteStore) SetJoinedAgentTitle(id int64, title string) error {
 	return nil
 }
 
-// NoteJoinedAgentPointer records the to_ms of the pointer just stored, which
-// is where the join's next range starts. It changes nothing once the join has
-// ended.
-func (s *SQLiteStore) NoteJoinedAgentPointer(id int64, toMs int64) error {
-	if _, err := s.db.Exec(`UPDATE joined_agents SET since_ms = ? WHERE id = ? AND left_at IS NULL`, toMs, id); err != nil {
-		return fmt.Errorf("note the pointer of join %d: %w", id, err)
-	}
-	return nil
-}
-
 // clearedFlight is the SET of an UPDATE that drops a join's flight: no
 // pointer of it goes anywhere, and whatever its send did reaches nobody.
 const clearedFlight = `flight = 0, flight_since_ms = 0, flight_to_ms = 0, flight_lines = 0, flight_ended = 0`
@@ -387,24 +377,6 @@ func (s *SQLiteStore) ForgetOwedPointer(id int64) error {
 		return fmt.Errorf("forget the last pointer join %d is owed: %w", id, err)
 	}
 	return nil
-}
-
-// ReplaceOwedPointer replaces the last pointer join id is owed, from was to
-// now, and reports whether it did: it changes nothing unless the join still
-// owes exactly was, so a send or a forget that came between the caller's
-// read and this write is not overwritten.
-func (s *SQLiteStore) ReplaceOwedPointer(id int64, was, now OwedPointer) (bool, error) {
-	result, err := s.db.Exec(`UPDATE joined_agents SET owed_since_ms = ?, owed_to_ms = ?, owed_lines = ?
-		WHERE id = ? AND owed != 0 AND owed_since_ms = ? AND owed_to_ms = ? AND owed_lines = ?`,
-		now.SinceMs, now.ToMs, now.Lines, id, was.SinceMs, was.ToMs, was.Lines)
-	if err != nil {
-		return false, fmt.Errorf("replace the last pointer join %d is owed: %w", id, err)
-	}
-	replaced, err := result.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("replace the last pointer join %d is owed: %w", id, err)
-	}
-	return replaced > 0, nil
 }
 
 func scanJoinedAgent(row interface{ Scan(...any) error }) (JoinedAgent, error) {
