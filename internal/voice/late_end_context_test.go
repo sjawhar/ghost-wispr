@@ -14,12 +14,13 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
 )
 
-// recentTexts are the texts of the recent turns in sessionID's seed.
+// recentTexts are the texts of the recent turns in the seed of a conversation
+// of sessionID's meeting.
 func recentTexts(l *Loop, sessionID string) []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var texts []string
-	for _, turn := range l.seedLocked(sessionID).Recent {
+	for _, turn := range l.seedLocked(sessionID, sessionID).Recent {
 		texts = append(texts, turn.Text)
 	}
 	return texts
@@ -67,7 +68,7 @@ func TestALateEndOfTheOldMeetingKeepsTheNewMeetingsVoiceContext(t *testing.T) {
 				t.Errorf("the new meeting's seed holds the room's words %q, want only the new meeting's %q", got, newWords)
 			}
 			r.l.mu.Lock()
-			turns := r.l.seedLocked("new-meeting").Turns
+			turns := r.l.seedLocked("new-meeting", "new-meeting").Turns
 			r.l.mu.Unlock()
 			if !slices.Equal(turns, saved) {
 				t.Errorf("the new meeting's seed holds the saved conversation %+v, want %+v", turns, saved)
@@ -182,5 +183,61 @@ func TestAManagersLateEndOfTheOldMeetingKeepsTheNewMeetingsVoiceContext(t *testi
 	}
 	if got := recentTexts(l, newer); !slices.Equal(got, []string{newWords}) {
 		t.Errorf("after the old meeting %s ended, the new meeting %s's seed holds the room's words %q, want %q", old, newer, got, newWords)
+	}
+}
+
+// TestASeedReadAfterItsMeetingEndedHoldsThatMeetingsWordsOnly fails if a
+// conversation of one meeting, whose open waits for a closing conversation to
+// save its turns, reads a seed without that meeting's room words, or with the
+// next meeting's, when the session manager moved off the meeting before the
+// seed is read and the loop has not heard the end yet: with no meeting
+// current, or with the next one started and heard. The control reads the seed
+// while the meeting is still the settled one.
+func TestASeedReadAfterItsMeetingEndedHoldsThatMeetingsWordsOnly(t *testing.T) {
+	const (
+		oldWords  = "The release moved to Friday."
+		nextWords = "The next meeting starts with hiring."
+	)
+	const (
+		control = "control: the meeting is still the settled one"
+		ended   = "the meeting ended, with none current"
+		next    = "the meeting ended and the next one started"
+	)
+	for _, mode := range []string{control, ended, next} {
+		t.Run(mode, func(t *testing.T) {
+			runParallel(t)
+			r := newLoopRig(t, false, nil)
+			r.hear(oldWords, true)
+			first := r.wake("what is happening?")
+			release := first.gate(func(g chan struct{}) { first.closeGate = g })
+			t.Cleanup(release)
+			first.say(t, "It is in review.")
+			r.quiet() // its exchange ended with nothing pending: it closes, its Close held
+			// The second wake's conversation is the meeting's; its open waits
+			// for the first one's close.
+			r.hear("Wispr, and when does it ship?", true)
+			switch mode {
+			case ended:
+				r.setSession("")
+			case next:
+				r.setSession("")
+				r.startSession("sess-2")
+				r.hear(nextWords, true)
+			}
+			if n := r.voice.calls(); n != 1 {
+				t.Fatalf("control: the voice opened %d conversations before the first one closed, want 1", n)
+			}
+			release()
+			second := r.waitOpen()
+			if second.start.SessionID != "sess-1" {
+				t.Fatalf("control: the second conversation opened in %q, want sess-1", second.start.SessionID)
+			}
+			if !seedHas(second.start.Seed, oldWords) {
+				t.Errorf("the meeting's conversation opened without the meeting's words in its seed: %+v", second.start.Seed.Recent)
+			}
+			if seedHas(second.start.Seed, nextWords) {
+				t.Errorf("the meeting's conversation opened with the next meeting's words in its seed: %+v", second.start.Seed.Recent)
+			}
+		})
 	}
 }
