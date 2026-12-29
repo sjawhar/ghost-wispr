@@ -54,12 +54,14 @@ func resultAt(t *testing.T, starts ...float64) *api.MessageResponse {
 	return &mr
 }
 
-// TestFiledInNamesTheSessionTheFlushGivesTheWords fails if FiledIn names a
-// session other than the one the words' flush stores them in (flushBuffer),
-// or that the end of a sealed session leaves them to (raiseFloorToCloseLocked,
-// openWaitingSession): "" is the next session. The stream has captured 10 s;
-// a recording that closed 4 s ago closed at 6 s into it, so a word at 5 s was
-// captured before the close and a word at 7 s after it.
+// TestFiledInNamesTheSessionTheFlushGivesTheWords fails if filedInLocked
+// names a session other than the one the words' flush stores them in
+// (flushBuffer), or that the end of a sealed session leaves them to
+// (raiseFloorToCloseLocked, openWaitingSession): "" is the next session. The
+// words are timed as MessageKeptOn times them before it files them. The
+// stream has captured 10 s; a recording that closed 4 s ago closed at 6 s
+// into it, so a word at 5 s was captured before the close and a word at 7 s
+// after it.
 func TestFiledInNamesTheSessionTheFlushGivesTheWords(t *testing.T) {
 	const old = "20261229000000"
 	for _, tc := range []struct {
@@ -99,9 +101,12 @@ func TestFiledInNamesTheSessionTheFlushGivesTheWords(t *testing.T) {
 			if tc.sealed {
 				m.sealedSession = old
 			}
+			words := liveWords(resultAt(t, tc.starts...))
+			m.timeCapturedLocked(m.stream, words)
+			got := m.filedInLocked(words)
 			m.mu.Unlock()
-			if got := m.FiledIn(nil, resultAt(t, tc.starts...)); got != tc.want {
-				t.Errorf("FiledIn = %q, want %q", got, tc.want)
+			if got != tc.want {
+				t.Errorf("filedInLocked = %q, want %q", got, tc.want)
 			}
 		})
 	}

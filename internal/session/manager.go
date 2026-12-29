@@ -163,9 +163,10 @@ func (m *Manager) Message(mr *api.MessageResponse) error {
 }
 
 // MessageKept is MessageKeptOn for a result of the live stream's current
-// socket (SetLiveStream).
+// socket (SetLiveStream), without the session its words are filed in.
 func (m *Manager) MessageKept(mr *api.MessageResponse) (*api.MessageResponse, error) {
-	return m.MessageKeptOn(nil, mr)
+	kept, _, err := m.MessageKeptOn(nil, mr)
+	return kept, err
 }
 
 // MessageKeptOn takes a Deepgram live result, timed in stream, the stream of
@@ -179,8 +180,14 @@ func (m *Manager) MessageKept(mr *api.MessageResponse) (*api.MessageResponse, er
 // mr: such words are from before the pause, and go at most to the session
 // the pause ends, never to a later one. The voice reads the result it
 // returns, so no word from before a pause, or from an ended recording, can
-// wake it.
-func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (*api.MessageResponse, error) {
+// wake it. For a final, it also returns the session the words it keeps are
+// filed in (filedInLocked), decided in the hold that buffers them, so no end
+// or start of a session can come between. Words filed in the next session
+// go to the first start that settles after that hold: its session once it
+// has settled before MessageKeptOn returns, as when they open it
+// (SessionOfStart), else "". For an interim, or a result it keeps nothing
+// of, it returns "".
+func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (kept *api.MessageResponse, filedIn string, err error) {
 	if mr.FromFinalize {
 		// After the words below are buffered or saved, so a waiter ending the
 		// session on this signal saves them too.
@@ -190,28 +197,28 @@ func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (*ap
 		if mr.IsFinal {
 			m.releasePreroll()
 		}
-		return nil, nil
+		return nil, "", nil
 	}
 	m.mu.Lock()
 	if stream == nil {
 		stream = m.stream
 	}
-	kept := m.afterFloorLocked(stream, mr)
+	kept = m.afterFloorLocked(stream, mr)
 	m.mu.Unlock()
 	if kept == nil {
 		if mr.IsFinal {
 			m.releasePreroll()
 		}
-		return nil, nil
+		return nil, "", nil
 	}
 	m.holdPreroll(stream, heardFrom(kept, liveWords(kept)))
 
 	// Take the words: place them again, as a resume or the end of a session
-	// may have moved the floor since, and buffer a final's, in one step under
-	// m.mu, which ResumeCapture and the end also hold.
+	// may have moved the floor since, buffer a final's, and file them, in one
+	// step under m.mu, which ResumeCapture and the end also hold.
 	m.mu.Lock()
 	kept = m.afterFloorLocked(stream, kept)
-	resumes := m.resumes
+	resumes, starts := m.resumes, m.sessionSeq
 	if kept != nil && mr.IsFinal {
 		words := liveWords(kept)
 		if len(words) == 0 {
@@ -220,13 +227,14 @@ func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (*ap
 		}
 		m.timeCapturedLocked(stream, words)
 		m.buffer.AddWords(words)
+		filedIn = m.filedInLocked(words)
 	}
 	m.mu.Unlock()
 	if kept == nil {
 		if mr.IsFinal {
 			m.releasePreroll()
 		}
-		return nil, nil
+		return nil, "", nil
 	}
 	if mr.IsFinal {
 		m.detector.OnSpeech()
@@ -266,14 +274,22 @@ func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (*ap
 		}
 	}
 
-	var err error
 	if mr.IsFinal && mr.SpeechFinal {
 		err = m.flushBuffer()
 	}
 	if _, capturing, _ := m.capturingSince(resumes); !capturing {
-		return nil, err
+		return nil, "", err
 	}
-	return kept, err
+	if mr.IsFinal && filedIn == "" {
+		// Words filed in the next session go to the first start that settles
+		// after the hold that filed them. Once that start has settled, as when
+		// these words opened it, its record names the session, and no end or
+		// start since can change it. A start runs its hook in its own
+		// goroutine (finishSessionStart), so the voice can hear the start
+		// before this final, and must not get it filed in no session then.
+		filedIn = m.SessionOfStart(starts + 1)
+	}
+	return kept, filedIn, err
 }
 
 // capturingSince returns, from one hold of m.mu: the current session;
@@ -1314,11 +1330,11 @@ func (m *Manager) SettledSession() string {
 	return m.currentSessionID
 }
 
-// FiledIn is the session the words of kept are filed in, read now by the
-// rules their flush follows (flushBuffer): kept is what MessageKeptOn kept of
-// a result from stream (nil: the live stream's current socket). It is the
-// current session, or "" when the words go to the next session or to a start
-// under way:
+// filedInLocked is the session the words of a final are filed in, by the
+// rules their flush follows (flushBuffer): words are what MessageKeptOn
+// keeps of the final, timed on the stream of the socket that heard it
+// (timeCapturedLocked). It is the current session, or "" when the words go
+// to the next session or to a start under way:
 //   - while the current session's end seals it, its end drops the words
 //     captured before its recording closed (raiseFloorToCloseLocked), so
 //     those stay the old session's, and the later ones open the next;
@@ -1327,31 +1343,22 @@ func (m *Manager) SettledSession() string {
 //
 // A result split across the close is filed by its last word. The voice tags
 // the room's recent words with it, so the old meeting's end drops only its
-// own, and not the words that open the next meeting.
-func (m *Manager) FiledIn(stream LiveStream, kept *api.MessageResponse) string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+// own, and not the words that open the next meeting. MessageKeptOn calls it
+// in the hold that buffers the words: an end or a start that came after
+// would change the session it names, but not where the words go. It must be
+// called with m.mu held, with at least one word; the recorder and the live
+// stream never take m.mu.
+func (m *Manager) filedInLocked(words []transcribe.Word) string {
 	if m.sessionStarts > 0 || m.currentSessionID == "" {
 		return ""
 	}
 	sealed := m.sealedSession != "" && m.sealedSession == m.currentSessionID
-	if !sealed && (!m.endingSession || m.capturePaused) || kept == nil || len(kept.Channel.Alternatives) == 0 {
+	if !sealed && (!m.endingSession || m.capturePaused) {
 		return m.currentSessionID
 	}
-	if stream == nil {
-		stream = m.stream
-	}
-	words := liveWords(kept)
-	if len(words) == 0 {
-		words = []transcribe.Word{{PunctuatedWord: strings.TrimSpace(kept.Channel.Alternatives[0].Transcript)}}
-	}
-	m.timeCapturedLocked(stream, words)
 	if sealed {
-		if m.stream == nil || m.recorder == nil {
-			return ""
-		}
-		since, closed := m.recorder.SinceClose()
-		if !closed || words[len(words)-1].CapturedMid >= max(m.floor, m.stream.Captured()-since) {
+		floor, closed := m.closeFloorLocked()
+		if !closed || words[len(words)-1].CapturedMid >= floor {
 			return ""
 		}
 		return m.currentSessionID
@@ -1827,24 +1834,18 @@ func (m *Manager) ResumeCapture() {
 }
 
 // raiseFloorToCloseLocked raises the floor to where the recording that
-// closed last closed, on the live stream's count, once its session's end is
-// done, and drops the words captured before it from the buffer: their audio
-// is in that recording, so no later session may hold them, and Deepgram can
-// deliver them, or keep them buffered, past the end. The close is the
-// stream's count less the audio the recorder has taken since, read first; it
-// is never early, as live transcription gets each chunk before the recorder.
-// A buffered word is placed by its middle, read when its result came
-// (timeCapturedLocked). It must be called with m.mu held; the recorder and
-// the live stream never take m.mu.
+// closed last closed (closeFloorLocked), once its session's end is done, and
+// drops the words captured before it from the buffer: their audio is in that
+// recording, so no later session may hold them, and Deepgram can deliver
+// them, or keep them buffered, past the end. A buffered word is placed by its
+// middle, read when its result came (timeCapturedLocked). It must be called
+// with m.mu held; the recorder and the live stream never take m.mu.
 func (m *Manager) raiseFloorToCloseLocked() {
-	if m.stream == nil || m.recorder == nil {
-		return
-	}
-	since, closed := m.recorder.SinceClose()
+	floor, closed := m.closeFloorLocked()
 	if !closed {
 		return
 	}
-	m.floor = max(m.floor, m.stream.Captured()-since)
+	m.floor = floor
 	words := m.buffer.Flush()
 	kept := words[:0]
 	for _, word := range words {
@@ -1853,6 +1854,26 @@ func (m *Manager) raiseFloorToCloseLocked() {
 		}
 	}
 	m.buffer.PutBack(kept)
+}
+
+// closeFloorLocked is the floor the end of the session whose recording
+// closed last leaves (raiseFloorToCloseLocked), on the live stream's count:
+// where that recording closed, or the floor as it is when that is later. The
+// close is the stream's count less the audio the recorder has taken since,
+// read first; it is never early, as live transcription gets each chunk
+// before the recorder. It reports false while the recording is open, and
+// without a live stream or a recorder. filedInLocked files a sealed
+// session's words by it, so they go where its end leaves them. It must be
+// called with m.mu held; the recorder and the live stream never take m.mu.
+func (m *Manager) closeFloorLocked() (floor time.Duration, closed bool) {
+	if m.stream == nil || m.recorder == nil {
+		return 0, false
+	}
+	since, closed := m.recorder.SinceClose()
+	if !closed {
+		return 0, false
+	}
+	return max(m.floor, m.stream.Captured()-since), true
 }
 
 // beforeFloorLocked reports whether the point at seconds into stream was

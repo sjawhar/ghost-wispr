@@ -469,9 +469,14 @@ type voiceListener interface {
 // keptMessager is a session manager that takes each result with the stream
 // of the socket that heard it and reports what of it its transcript keeps
 // (session.Manager.MessageKeptOn): words from before the latest pause are
-// dropped, and the voice reads exactly what is left.
+// dropped, and the voice reads exactly what is left. For a final it also
+// reports the session the words it keeps are filed in, decided in the step
+// that keeps them, so the voice keeps the room's recent words under that
+// session: the words that open the next meeting while the old one ends are
+// the next meeting's, and an end and a start that come before the voice
+// hears the final do not move the old meeting's words to the next.
 type keptMessager interface {
-	MessageKeptOn(stream session.LiveStream, mr *api.MessageResponse) (*api.MessageResponse, error)
+	MessageKeptOn(stream session.LiveStream, mr *api.MessageResponse) (kept *api.MessageResponse, filedIn string, err error)
 }
 
 // The build fails if the session manager stops reporting what its transcript
@@ -479,23 +484,15 @@ type keptMessager interface {
 // a pause included (contract 4, R4).
 var _ keptMessager = (*session.Manager)(nil)
 
-// wordsFiler is a session manager that says which session the words of a
-// result it kept are filed in (session.Manager.FiledIn), so the voice keeps
-// the room's recent words under that session: the words that open the next
-// meeting while the old one ends are the next meeting's.
-type wordsFiler interface {
-	FiledIn(stream session.LiveStream, kept *api.MessageResponse) string
-}
-
-var _ wordsFiler = (*session.Manager)(nil)
-
 // Message hands a Deepgram result to the session manager, with the stream of
 // the socket that heard it, then what the manager's transcript kept of it to
 // the voice, with the capture gate's stamp and the time this callback began
 // handing it on, before the manager's work: the SDK runs the callbacks in
 // turn off the socket's one receive loop, so this is callback time, not
-// Deepgram's transport time. On the first words of a recording session the
-// manager's work starts the session.
+// Deepgram's transport time. A final goes with the session its words are
+// filed in, as the manager reported it when it kept them (keptMessager). On
+// the first words of a recording session the manager's work starts the
+// session.
 func (c transcriptCallback) Message(mr *api.MessageResponse) error {
 	if !c.admit("result", mr.Start) {
 		return nil
@@ -512,12 +509,13 @@ func (c transcriptCallback) Message(mr *api.MessageResponse) error {
 	if c.stream != nil {
 		stream = c.stream
 	}
-	var filer wordsFiler
+	var filed bool
+	var filedIn string
 	switch manager := c.manager.(type) {
 	case nil:
 	case keptMessager:
-		kept, err = manager.MessageKeptOn(stream, mr)
-		filer, _ = manager.(wordsFiler)
+		kept, filedIn, err = manager.MessageKeptOn(stream, mr)
+		filed = true
 	default:
 		err = manager.Message(mr)
 	}
@@ -527,8 +525,8 @@ func (c transcriptCallback) Message(mr *api.MessageResponse) error {
 			heardAt = c.stream.CapturedAt
 		}
 		if t := voiceTranscript(kept, entered, func() (int, bool) { return closings, open }, heardAt); t != nil {
-			if filer != nil && t.IsFinal {
-				t.Filed, t.FiledIn = true, filer.FiledIn(stream, kept)
+			if filed && t.IsFinal {
+				t.Filed, t.FiledIn = true, filedIn
 			}
 			c.voice.OnTranscript(t)
 		}
