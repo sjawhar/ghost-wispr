@@ -194,14 +194,19 @@ func TestTheBridgeSendsOnlyAudioOnTheSocket(t *testing.T) {
 		}
 	}
 
-	// Everything the bridge wrote, until it is quiet for 300 ms.
+	// Everything the bridge wrote: the frames, and what else comes until it is
+	// quiet for 300 ms.
 	type message struct {
 		kind int
 		data []byte
 	}
 	var got []message
 	for {
-		_ = conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		wait := clockWaitLimit
+		if len(got) >= len(frames) {
+			wait = 300 * time.Millisecond
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(wait))
 		kind, data, err := conn.ReadMessage()
 		if err != nil {
 			var ne net.Error

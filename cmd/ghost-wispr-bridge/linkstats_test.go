@@ -12,6 +12,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"github.com/sjawhar/ghost-wispr/internal/calendar"
 	"github.com/sjawhar/ghost-wispr/internal/call"
 )
 
@@ -145,7 +146,29 @@ type statsRig struct {
 
 func newStatsRig(t *testing.T) *statsRig {
 	t.Helper()
-	r := &statsRig{t: t, linkBridge: startLinkBridge(t, nil, botCalEvent("ev1", botT0.Add(2*time.Minute), botT0.Add(32*time.Minute)))}
+	return startStatsRig(t, newLinkBridge(t, nil, statsEvent()))
+}
+
+// newMemStatsRig is newStatsRig on the in-memory network (startMemLink), for
+// a test that measures the link's time: call it inside a testing/synctest
+// bubble.
+func newMemStatsRig(t *testing.T) *statsRig {
+	t.Helper()
+	m := startMemLink(t)
+	b := newLinkBridgeTo(m.pi, m.md, statsEvent())
+	m.join(b.link)
+	return startStatsRig(t, b)
+}
+
+func statsEvent() calendar.Event {
+	return botCalEvent("ev1", botT0.Add(2*time.Minute), botT0.Add(32*time.Minute))
+}
+
+// startStatsRig runs b's bridge, and serves its first connection.
+func startStatsRig(t *testing.T, b *linkBridge) *statsRig {
+	t.Helper()
+	b.run(t)
+	r := &statsRig{t: t, linkBridge: b}
 	r.connect()
 	clockWaitFor(t, func() bool { return len(r.api.createdSettings()) == 1 }, "the event's bot")
 	r.id, r.nonce = r.api.callsOf("CreateBot")[0].ID, r.api.createdSettings()[0].Nonce

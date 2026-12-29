@@ -101,10 +101,15 @@ type helloAnswerer interface {
 // the name its certificate must carry, the audience of the bridge's ID
 // token, the metadata server that mints it, and the roots that check the
 // certificate (nil: the system's). The link client and the callfault
-// build's probe_network reach the Pi through it alike.
+// build's probe_network reach the Pi through it alike. A test on an
+// in-memory network (memnet) sets netDial and metadata; unset, as in both
+// builds, the dial is the network's and the token comes through
+// metadataClient.
 type piTarget struct {
 	addr, name, audience, metadataURL string
 	roots                             *x509.CertPool
+	netDial                           func(ctx context.Context, network, address string) (net.Conn, error)
+	metadata                          *http.Client
 }
 
 // tlsConfig checks the Pi's certificate for its tailnet name, so the bridge
@@ -135,7 +140,11 @@ func (p *piTarget) idToken(ctx context.Context, audience string) (string, error)
 		return "", err
 	}
 	req.Header.Set("Metadata-Flavor", "Google")
-	resp, err := metadataClient.Do(req)
+	client := p.metadata
+	if client == nil {
+		client = metadataClient
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -159,7 +168,7 @@ func (p *piTarget) idToken(ctx context.Context, audience string) (string, error)
 // shrinks, and the link's delay counts.
 func (p *piTarget) dial(ctx context.Context, token string) (*websocket.Conn, *http.Response, error) {
 	d := websocket.Dialer{
-		NetDialContext:   (&net.Dialer{}).DialContext,
+		NetDialContext:   p.netDial, // nil: a net.Dialer's
 		TLSClientConfig:  p.tlsConfig(),
 		HandshakeTimeout: linkDialTimeout,
 	}

@@ -5,16 +5,19 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gorilla/websocket"
 
 	"github.com/sjawhar/ghost-wispr/internal/call"
+	"github.com/sjawhar/ghost-wispr/internal/memnet"
 )
 
 // The Pi's rule in a call after the chat check (spec, "Keepalive and a lost
@@ -35,7 +38,7 @@ type liveEntry struct {
 	silent bool
 }
 
-// livePi is the Pi's side of one connection in the real-time tests: it
+// livePi is the Pi's side of one connection in the live tests: it
 // sends its hello, and from the bridge's hello on it pings every 250 ms, as
 // the Pi does, and keeps each message of the bridge with its time.
 type livePi struct {
@@ -158,30 +161,66 @@ func (p *livePi) mixFrames(from, to time.Time) (n, silent int) {
 	return n, silent
 }
 
-// lagRelay is a TCP relay between the bridge and the Pi that delays what the
-// bridge sends by a lag that grows by 1 ms every 250 ms, so each pong's
-// round trip is longer than the last; what the Pi sends passes at once.
+// memLink is the fake Pi and the metadata server on an in-memory network
+// (memnet), the Pi behind a lagRelay.
+type memLink struct {
+	pi       *linkPi
+	md       *linkMetadata
+	relay    *lagRelay
+	metadata *http.Client
+}
+
+// startMemLink starts a memLink. Call it inside a testing/synctest bubble.
+// The times a test measures there are the bubble's. A wait of the bridge or
+// the link on a timer, a channel or the network lasts its full length in it,
+// and the time in which the host runs none of the process's goroutines does
+// not count. On the wall clock it did: a loaded host that stopped the bridge,
+// the relay and the Pi together for 250 ms read as the bridge's silence. The
+// time a goroutine computes or is in a system call does not count either, so
+// no test here sees a bridge that stalls that way.
+func startMemLink(t *testing.T) *memLink {
+	t.Helper()
+	piNet, mdNet := memnet.Listen(), memnet.Listen()
+	transport := &http.Transport{DialContext: mdNet.Dial}
+	m := &memLink{
+		pi:       startLinkPiOn(t, memServer(piNet), newLinkCA(t), linkPiName, nil),
+		md:       startLinkMetadataOn(t, memServer(mdNet)),
+		relay:    startLagRelay(t, piNet),
+		metadata: &http.Client{Transport: transport},
+	}
+	t.Cleanup(transport.CloseIdleConnections)
+	return m
+}
+
+// join makes l dial the Pi, through the relay, and the metadata server.
+func (m *memLink) join(l *linkClient) {
+	l.pi.netDial, l.pi.metadata = m.relay.ln.Dial, m.metadata
+}
+
+// lagRelay is a relay between the bridge and the Pi, on the in-memory
+// network, that delays what the bridge sends by a lag that grows by 1 ms
+// every 250 ms, so each pong's round trip is longer than the last; what the
+// Pi sends passes at once. It takes what either side writes at once, as a
+// socket's buffer does and an in-memory connection does not: the end of a
+// TLS connection writes to a peer that may read no more.
 type lagRelay struct {
-	ln     net.Listener
-	target string
+	ln     *memnet.Listener // the bridge dials it
+	pi     *memnet.Listener
 	start  time.Time
+	frozen atomic.Bool
 	done   chan struct{}
 
 	mu    sync.Mutex
 	conns []net.Conn
 }
 
-func startLagRelay(t *testing.T, target string) *lagRelay {
+func startLagRelay(t *testing.T, pi *memnet.Listener) *lagRelay {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := &lagRelay{ln: ln, target: target, start: time.Now(), done: make(chan struct{})}
+	r := &lagRelay{ln: memnet.Listen(), pi: pi, start: time.Now(), done: make(chan struct{})}
 	go r.accept()
 	t.Cleanup(func() {
 		close(r.done)
-		_ = ln.Close()
+		_ = r.ln.Close()
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		for _, c := range r.conns {
@@ -191,7 +230,11 @@ func startLagRelay(t *testing.T, target string) *lagRelay {
 	return r
 }
 
-func (r *lagRelay) addr() string { return r.ln.Addr().String() }
+// freeze stops the relay in both directions and closes nothing, as when the
+// Pi's Wi-Fi or process stops mid-call: nothing more arrives at either side,
+// and what the bridge writes is still taken, as its socket's buffer takes it
+// for a while.
+func (r *lagRelay) freeze() { r.frozen.Store(true) }
 
 func (r *lagRelay) lag() time.Duration { return time.Since(r.start) / 250 }
 
@@ -201,7 +244,7 @@ func (r *lagRelay) accept() {
 		if err != nil {
 			return
 		}
-		pi, err := net.Dial("tcp", r.target)
+		pi, err := r.pi.Dial(context.Background(), "", "")
 		if err != nil {
 			_ = bridge.Close()
 			continue
@@ -209,18 +252,14 @@ func (r *lagRelay) accept() {
 		r.mu.Lock()
 		r.conns = append(r.conns, bridge, pi)
 		r.mu.Unlock()
-		go func() {
-			_, _ = io.Copy(bridge, pi)
-			_ = bridge.Close()
-			_ = pi.Close()
-		}()
-		go r.delay(pi, bridge)
+		go r.pass(bridge, pi, func() time.Duration { return 0 })
+		go r.pass(pi, bridge, r.lag)
 	}
 }
 
-// delay copies src to dst, each chunk held until its lag has passed, in
-// order.
-func (r *lagRelay) delay(dst, src net.Conn) {
+// pass copies src to dst until either fails, each chunk held until its lag
+// has passed, in order. Frozen, it drops what it holds and what it reads.
+func (r *lagRelay) pass(dst, src net.Conn, lag func() time.Duration) {
 	type chunk struct {
 		data []byte
 		due  time.Time
@@ -235,7 +274,7 @@ func (r *lagRelay) delay(dst, src net.Conn) {
 				return
 			}
 			select {
-			case line <- chunk{data: slices.Clone(buf[:n]), due: time.Now().Add(r.lag())}:
+			case line <- chunk{data: slices.Clone(buf[:n]), due: time.Now().Add(lag())}:
 			case <-r.done:
 				return
 			}
@@ -246,38 +285,26 @@ func (r *lagRelay) delay(dst, src net.Conn) {
 		_ = src.Close()
 	}()
 	for c := range line {
-		time.Sleep(time.Until(c.due))
+		select {
+		case <-time.After(time.Until(c.due)):
+		case <-r.done:
+			return
+		}
+		if r.frozen.Load() {
+			continue
+		}
 		if _, err := dst.Write(c.data); err != nil {
 			return
 		}
 	}
 }
 
-// jumpClock is the real clock, which a test can move forward at once: the
-// bridge's time bounds of seconds (the consent notice's 10 s window) pass
-// without waiting, while the call mix's beat and the link run in real time.
-type jumpClock struct{ off atomic.Int64 }
-
-func (c *jumpClock) Now() time.Time                         { return time.Now().Add(time.Duration(c.off.Load())) }
-func (c *jumpClock) After(d time.Duration) <-chan time.Time { return time.After(d) }
-func (c *jumpClock) Until(t time.Time) <-chan time.Time     { return time.After(t.Sub(c.Now())) }
-
-// ticker ticks in real time, as realClock's does (realTimeClock).
-func (c *jumpClock) ticker(d time.Duration) (<-chan time.Time, func()) {
-	t := time.NewTicker(d)
-	return t.C, t.Stop
-}
-
-// jump moves the clock d forward.
-func (c *jumpClock) jump(d time.Duration) { c.off.Add(int64(d)) }
-
-// liveRig is runBridge on a real clock with the release link client, to a
-// Pi the test serves through a lagRelay, with a fake Attendee and a
+// liveRig is runBridge on the release's clock with the release link client,
+// to a Pi the test serves through a lagRelay, with a fake Attendee and a
 // calendar whose one event is in progress. The bot is admitted and its chat
 // check passed.
 type liveRig struct {
 	t        *testing.T
-	clk      *jumpClock
 	pi       *linkPi
 	link     *linkClient
 	api      *fakeAttendee
@@ -289,22 +316,22 @@ type liveRig struct {
 	checkAt  time.Time // when the passed chat check came at the Pi
 }
 
+// startLiveRig starts the rig on the in-memory network (startMemLink): call
+// it inside a testing/synctest bubble.
 func startLiveRig(t *testing.T) *liveRig {
 	t.Helper()
-	clk := &jumpClock{}
+	clk := realClock{}
 	now := time.Now()
-	ca := newLinkCA(t)
+	m := startMemLink(t)
 	r := &liveRig{
-		t: t, clk: clk, pi: startLinkPi(t, ca, linkPiName, nil), api: newFakeAttendee(clk),
+		t: t, pi: m.pi, api: newFakeAttendee(clk),
 		webhooks: make(chan webhookEvent), audio: make(chan audioIn, audioQueue),
 	}
-	md := startLinkMetadata(t)
-	relay := startLagRelay(t, r.pi.addr())
-	s := linkSettings(r.pi, md)
-	s.PiAddress = relay.addr()
+	s := linkSettings(m.pi, m.md)
 	s.AudioPort, s.WebhookPort, s.BridgeKey = 9443, 9081, []byte("bridge-key")
 	log := newLogger(io.Discard, "bridge", slog.LevelDebug)
-	r.link = newLinkClient(&s, ca.roots, clk, log)
+	r.link = newLinkClient(&s, m.pi.ca.roots, clk, log)
+	m.join(r.link)
 	deps := bridgeDeps{
 		API: r.api, Link: r.link, Clock: clk, Log: log, Webhooks: r.webhooks, Audio: r.audio, Sockets: &botSockets{},
 		Calendar: newFakeCalendar(clk, botCalEvent("ev1", now.Add(-time.Minute), now.Add(30*time.Minute))),
@@ -327,7 +354,7 @@ func startLiveRig(t *testing.T) *liveRig {
 	r.side = serveLivePi(t, r.pi.next(t))
 	clockWaitFor(t, func() bool { return len(r.api.createdSettings()) == 1 }, "the event's bot")
 	r.id, r.nonce = r.api.callsOf("CreateBot")[0].ID, r.api.createdSettings()[0].Nonce
-	r.api.setBot(r.id, "joined_recording", botEvent{Type: "joined_meeting", At: clk.Now()})
+	r.api.setBot(r.id, "joined_recording", botEvent{Type: "joined_meeting", At: time.Now()})
 	r.webhooks <- webhookEvent{Trigger: "bot.state_change", BotID: r.id, State: &stateChange{New: "joined_recording", Old: "joining", EventType: "joined_meeting"}}
 	r.chat("bot-device", botTexts().Consent)
 	clockWaitFor(t, func() bool { return !r.side.firstOf(call.TypeChatCheck).IsZero() }, "the chat check at the Pi")
@@ -338,14 +365,14 @@ func startLiveRig(t *testing.T) *liveRig {
 // chat writes a line in the call's chat, through Attendee's webhook.
 func (r *liveRig) chat(sender, text string) {
 	r.api.mu.Lock()
-	m := chatMessage{ID: "chat-" + strconv.Itoa(len(r.api.chats[r.id])+1), SenderID: sender, Text: text, At: r.clk.Now()}
+	m := chatMessage{ID: "chat-" + strconv.Itoa(len(r.api.chats[r.id])+1), SenderID: sender, Text: text, At: time.Now()}
 	r.api.chats[r.id] = append(r.api.chats[r.id], m)
 	r.api.mu.Unlock()
 	r.webhooks <- webhookEvent{Trigger: "chat_messages.update", BotID: r.id, Chat: &m}
 }
 
-// feed sends Attendee's mixed audio, 10 ms messages of 1s, for d in real
-// time.
+// feed sends Attendee's mixed audio, 10 ms messages of 1s, one each 10 ms
+// for d.
 func (r *liveRig) feed(d time.Duration) {
 	start := time.Now()
 	for i := 0; ; i++ {
@@ -354,7 +381,7 @@ func (r *liveRig) feed(d time.Duration) {
 			return
 		}
 		time.Sleep(time.Until(at))
-		r.audio <- *mixChunk(r.nonce, 1, callMixSamples/2, r.clk.Now())
+		r.audio <- *mixChunk(r.nonce, 1, callMixSamples/2, time.Now())
 	}
 }
 
@@ -365,29 +392,31 @@ func (r *liveRig) feed(d time.Duration) {
 // at 20 ms with silence frames, so the Pi never sees 250 ms with no message.
 // Here Attendee sends 1 s of audio, nothing for 2 s, then 1 s again.
 func TestTheCallMixKeepsItsCadenceThroughAGapInAttendeesAudio(t *testing.T) {
-	r := startLiveRig(t)
-	r.feed(time.Second)
-	gapFrom := time.Now()
-	time.Sleep(2 * time.Second)
-	gapTo := time.Now()
-	r.feed(time.Second)
-	end := time.Now()
+	synctest.Test(t, func(t *testing.T) {
+		r := startLiveRig(t)
+		r.feed(time.Second)
+		gapFrom := time.Now()
+		time.Sleep(2 * time.Second)
+		gapTo := time.Now()
+		r.feed(time.Second)
+		end := time.Now()
 
-	if d, at := r.side.longestSilence(r.checkAt, end); d >= livePiSilence {
-		t.Fatalf("after the chat check the Pi went %v with no message of the bridge, from %v after the check; want less than 250 ms",
-			d, at.Sub(r.checkAt))
-	}
-	// The gap less a margin each side for the audio and the frames in flight.
-	from, to := gapFrom.Add(200*time.Millisecond), gapTo.Add(-100*time.Millisecond)
-	n, silent := r.side.mixFrames(from, to)
-	t.Logf("frames of the call mix during %v of Attendee's silence: %d, %d of them silence", to.Sub(from), n, silent)
-	if want := int(to.Sub(from)/(20*time.Millisecond)) * 9 / 10; n < want || silent != n {
-		t.Fatalf("frames of the call mix during %v of Attendee's silence = %d, %d of them silence; want at least %d, all silence",
-			to.Sub(from), n, silent, want)
-	}
-	if n, silent := r.side.mixFrames(gapTo.Add(200*time.Millisecond), end); n == 0 || silent == n {
-		t.Fatalf("frames after Attendee's audio came back = %d, %d of them silence; want its audio", n, silent)
-	}
+		if d, at := r.side.longestSilence(r.checkAt, end); d >= livePiSilence {
+			t.Fatalf("after the chat check the Pi went %v with no message of the bridge, from %v after the check; want less than 250 ms",
+				d, at.Sub(r.checkAt))
+		}
+		// The gap less a margin each side for the audio and the frames in flight.
+		from, to := gapFrom.Add(200*time.Millisecond), gapTo.Add(-100*time.Millisecond)
+		n, silent := r.side.mixFrames(from, to)
+		t.Logf("frames of the call mix during %v of Attendee's silence: %d, %d of them silence", to.Sub(from), n, silent)
+		if want := int(to.Sub(from)/(20*time.Millisecond)) * 9 / 10; n < want || silent != n {
+			t.Fatalf("frames of the call mix during %v of Attendee's silence = %d, %d of them silence; want at least %d, all silence",
+				to.Sub(from), n, silent, want)
+		}
+		if n, silent := r.side.mixFrames(gapTo.Add(200*time.Millisecond), end); n == 0 || silent == n {
+			t.Fatalf("frames after Attendee's audio came back = %d, %d of them silence; want its audio", n, silent)
+		}
+	})
 }
 
 // Review N1: the link answers a link-up itself with the call as the loop
@@ -401,77 +430,80 @@ func TestTheCallMixKeepsItsCadenceThroughAGapInAttendeesAudio(t *testing.T) {
 // link-up's time: a message received before it, which waited in the audio
 // queue, does not go on it, and one received after it does.
 func TestALinkUpWhileTheLoopIsHeldKeepsTheCallMixCadence(t *testing.T) {
-	r := startLiveRig(t)
-	held, released := make(chan struct{}, 1), make(chan struct{})
-	r.api.fail(func(a *fakeAttendee) {
-		a.chatHold = func(ctx context.Context) {
-			held <- struct{}{}
-			<-ctx.Done()
-			close(released)
+	synctest.Test(t, func(t *testing.T) {
+		r := startLiveRig(t)
+		held, released := make(chan struct{}, 1), make(chan struct{})
+		r.api.fail(func(a *fakeAttendee) {
+			a.chatHold = func(ctx context.Context) {
+				held <- struct{}{}
+				<-ctx.Done()
+				close(released)
+			}
+		})
+		// The admission posted the consent notice; a join after it posts the
+		// next one at the end of its 10 s window. The bubble's clock may not have
+		// moved since that notice, and a join at the notice's own time needs none.
+		time.Sleep(time.Millisecond)
+		p := participantEvent{ID: "spaces/s/devices/p1", Name: "Person One", Join: true, At: time.Now()}
+		r.webhooks <- webhookEvent{Trigger: "participant_events.join_leave", BotID: r.id, Participant: &p}
+		select {
+		case <-held:
+		case <-time.After(noticeWindow + clockWaitLimit):
+			t.Fatal("the join's consent notice was not posted")
+		}
+
+		downAt := time.Now()
+		r.side.stop()
+		r.side.c.close(websocket.CloseNormalClosure, "")
+		r.side = serveLivePi(t, r.pi.next(t))
+		clockWaitFor(t, func() bool { return !r.side.firstOf(call.TypeHello).IsZero() }, "the bridge's hello on the next link-up")
+		helloAt := r.side.firstOf(call.TypeHello)
+		select {
+		case <-released:
+			t.Fatal("the hold ended before the next link-up: the test cannot show the link-up during it")
+		case <-time.After(2 * time.Second):
+		}
+		until := time.Now()
+		select {
+		case <-released:
+			t.Fatal("the hold ended during the measure")
+		default:
+		}
+
+		if d, at := r.side.longestSilence(helloAt, until); d >= livePiSilence {
+			t.Fatalf("on the link-up during the loop's hold the Pi went %v with no message of the bridge, from %v after its hello; want less than 250 ms",
+				d, at.Sub(helloAt))
+		}
+		n, _ := r.side.mixFrames(helloAt, until)
+		t.Logf("frames of the call mix in the %v after the link-up during the hold: %d", until.Sub(helloAt), n)
+		if want := int(until.Sub(helloAt)/(20*time.Millisecond)) * 9 / 10; n < want {
+			t.Fatalf("frames of the call mix in the %v after the link-up during the hold = %d, want at least %d: one every 20 ms", until.Sub(helloAt), n, want)
+		}
+
+		r.audio <- *mixChunk(r.nonce, 1, callMixSamples, downAt)
+		r.audio <- *mixChunk(r.nonce, 1, callMixSamples, time.Now())
+		// loud gives the frames of Attendee's audio at the Pi, and whether a
+		// frame came after the last of them, so none is still on its way.
+		loud := func() (n int, settled bool) {
+			for _, e := range r.side.entries() {
+				switch {
+				case e.typ != "frame":
+				case !e.silent:
+					n, settled = n+1, false
+				default:
+					settled = n > 0
+				}
+			}
+			return n, settled
+		}
+		clockWaitFor(t, func() bool { _, settled := loud(); return settled }, "a frame of Attendee's audio, then a frame after it")
+		if n, _ := loud(); n != 1 {
+			t.Fatalf("frames of Attendee's audio on the link-up = %d, want 1: the message received before the link-up does not go on it", n)
+		}
+		select {
+		case <-released:
+			t.Fatal("the hold ended before the audio reached the Pi: the test cannot show the link-up during it")
+		default:
 		}
 	})
-	// The admission posted the consent notice; a join posts the next one at
-	// the end of its 10 s window, which the jump brings now.
-	p := participantEvent{ID: "spaces/s/devices/p1", Name: "Person One", Join: true, At: r.clk.Now()}
-	r.webhooks <- webhookEvent{Trigger: "participant_events.join_leave", BotID: r.id, Participant: &p}
-	r.clk.jump(noticeWindow + time.Second)
-	select {
-	case <-held:
-	case <-time.After(clockWaitLimit):
-		t.Fatal("the join's consent notice was not posted")
-	}
-
-	downAt := r.clk.Now()
-	r.side.stop()
-	r.side.c.close(websocket.CloseNormalClosure, "")
-	r.side = serveLivePi(t, r.pi.next(t))
-	clockWaitFor(t, func() bool { return !r.side.firstOf(call.TypeHello).IsZero() }, "the bridge's hello on the next link-up")
-	helloAt := r.side.firstOf(call.TypeHello)
-	select {
-	case <-released:
-		t.Fatal("the hold ended before the next link-up: the test cannot show the link-up during it")
-	case <-time.After(2 * time.Second):
-	}
-	until := time.Now()
-	select {
-	case <-released:
-		t.Fatal("the hold ended during the measure")
-	default:
-	}
-
-	if d, at := r.side.longestSilence(helloAt, until); d >= livePiSilence {
-		t.Fatalf("on the link-up during the loop's hold the Pi went %v with no message of the bridge, from %v after its hello; want less than 250 ms",
-			d, at.Sub(helloAt))
-	}
-	n, _ := r.side.mixFrames(helloAt, until)
-	t.Logf("frames of the call mix in the %v after the link-up during the hold: %d", until.Sub(helloAt), n)
-	if want := int(until.Sub(helloAt)/(20*time.Millisecond)) * 9 / 10; n < want {
-		t.Fatalf("frames of the call mix in the %v after the link-up during the hold = %d, want at least %d: one every 20 ms", until.Sub(helloAt), n, want)
-	}
-
-	r.audio <- *mixChunk(r.nonce, 1, callMixSamples, downAt)
-	r.audio <- *mixChunk(r.nonce, 1, callMixSamples, r.clk.Now())
-	// loud gives the frames of Attendee's audio at the Pi, and whether a
-	// frame came after the last of them, so none is still on its way.
-	loud := func() (n int, settled bool) {
-		for _, e := range r.side.entries() {
-			switch {
-			case e.typ != "frame":
-			case !e.silent:
-				n, settled = n+1, false
-			default:
-				settled = n > 0
-			}
-		}
-		return n, settled
-	}
-	clockWaitFor(t, func() bool { _, settled := loud(); return settled }, "a frame of Attendee's audio, then a frame after it")
-	if n, _ := loud(); n != 1 {
-		t.Fatalf("frames of Attendee's audio on the link-up = %d, want 1: the message received before the link-up does not go on it", n)
-	}
-	select {
-	case <-released:
-		t.Fatal("the hold ended before the audio reached the Pi: the test cannot show the link-up during it")
-	default:
-	}
 }
