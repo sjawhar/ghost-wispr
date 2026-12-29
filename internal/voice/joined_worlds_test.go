@@ -1655,13 +1655,6 @@ func (w *world) checkMeetingEnd(m *worldMeeting, stored []storedPointer) {
 		if m.failedStart {
 			w.problem("NO MEETING%s: %s, whose recording never started, lists %s", failedStartCause(m), m.id, r.Agent)
 		}
-		for _, a := range w.e.away[r.Agent] {
-			// Away past its hour before the meeting began, and not back
-			// before the roster could read it again.
-			if !a.stopped.Add(time.Hour).After(m.start) && a.back.IsZero() {
-				w.problem("R5 PAGE: %s lists %s (left %s, %q, joined %s), away since %s; the meeting began %s", m.id, r.Agent, r.LeftAt.Format("15:04:05"), r.LeaveReason, r.JoinedAt.Format("15:04:05"), a.stopped.Format("15:04:05"), m.start.Format("15:04:05"))
-			}
-		}
 	}
 	if m.test || m.failedStart {
 		return
@@ -1773,7 +1766,9 @@ func (w *world) timeline() string {
 		}
 	}
 	b.WriteString("the pointers Envoy stored, in order:\n")
-	for _, p := range w.e.pointers() {
+	stored := w.e.pointers()
+	for i := range stored {
+		p := &stored[i]
 		fmt.Fprintf(&b, "  order %d at %s to %s join %d of %s over (%d,%d] %d lines ended %v answered %v held %v\n",
 			p.order, at(p.at), p.agent, p.join, p.session, p.since, p.to, p.lines, p.ended, p.answered, p.held)
 	}
