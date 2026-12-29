@@ -1631,6 +1631,18 @@ func (m *Manager) SetBatchTranscriber(t transcribe.BatchTranscriber) {
 	m.batchTranscriber = t
 }
 
+// RefinesRecordings reports whether this unit refines a recording it keeps:
+// whether a batch transcriber is configured, which a reload of the config
+// turns on and off while the app runs. A write that leaves a session's
+// refinement pending reads it to say whether that refinement is owed to the
+// next start (storage.OwesRefinement): where nothing refines the recording,
+// nothing is owed, and the refinement reads pending with no retry.
+func (m *Manager) RefinesRecordings() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.batchTranscriber != nil
+}
+
 func (m *Manager) SetRefinementWaitTimeout(timeout time.Duration) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

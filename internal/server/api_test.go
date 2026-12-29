@@ -234,7 +234,7 @@ func (s *apiStoreStub) ClearDeletedSessionAudio(id string) error {
 	return nil
 }
 
-func (s *apiStoreStub) MergeSessions(newID string, sourceIDs []string, startedAt, endedAt time.Time) error {
+func (s *apiStoreStub) MergeSessions(newID string, sourceIDs []string, startedAt, endedAt time.Time, opts ...storage.EndOption) error {
 	endedAtPtr := &endedAt
 	s.sessions[newID] = storage.Session{
 		ID:            newID,
