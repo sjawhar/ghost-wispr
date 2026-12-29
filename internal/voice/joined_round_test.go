@@ -1070,18 +1070,25 @@ func TestNoLivePointerGoesOutAfterTheMeetingEnded(t *testing.T) {
 	round := make(chan struct{})
 	go func() { defer close(round); rig.round() }()
 
-	// The end runs whole while agent-1's live pointer and agent-2's last
-	// pointer of sess-0 are on their way: no lock is held across a send, so
-	// nothing makes the end wait for them.
+	// The end's writes run whole while agent-1's live pointer and agent-2's
+	// last pointer of sess-0 are on their way: no lock is held across a
+	// send, so nothing makes them wait. The end's own sends do wait, since
+	// an agent has one sender at a time and the flight on its row is the one
+	// record of the pointer out (B3), so the hook runs here as the unit runs
+	// it: background work of the recorder's manager
+	// (session.Manager.SetSessionEndedHook).
 	rig.awaitSend(first, "agent-1's live pointer")
 	rig.awaitSend(second, "agent-2's last pointer of sess-0")
 	rig.clock.Advance(time.Second)
 	rig.say("sess-1", "the hinge is cut")
 	rig.endWrite("sess-1")
-	rig.roster.SessionEnded(context.Background(), "sess-1")
+	ended := make(chan struct{})
+	go func() { defer close(ended); rig.roster.SessionEnded(context.Background(), "sess-1") }()
+	rig.awaitOwed("agent-1")
 	close(letFirst)
 	close(letSecond)
 	<-round
+	<-ended
 	rig.clock.Advance(time.Minute)
 	rig.round()
 
