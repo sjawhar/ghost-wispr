@@ -1156,8 +1156,16 @@ func TestManager_StartSession_RecorderFailureRollsBack(t *testing.T) {
 
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	if store.endSessionCalls != 1 {
-		t.Fatalf("expected EndSession rollback to be called once, got %d", store.endSessionCalls)
+	if store.endSessionCalls != 0 {
+		t.Fatalf("the start whose recorder failed ended its session %d time(s); want it discarded, not ended", store.endSessionCalls)
+	}
+	for id, status := range store.status {
+		if status != storage.SessionDiscarded {
+			t.Fatalf("the start whose recorder failed left session %s %q; want it discarded", id, status)
+		}
+	}
+	if len(store.status) != 1 {
+		t.Fatalf("control: the start made %d session(s); want one", len(store.status))
 	}
 }
 

@@ -678,6 +678,7 @@ func TestRecoverStaleSessionsMarksRefinementNoAudio(t *testing.T) {
 	if err := store.CreateSession("20261106140930", time.Date(2026, 11, 6, 14, 9, 30, 0, time.UTC)); err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
+	withALine(t, store, "20261106140930") // a meeting: the start would discard one with no line
 	if _, err := store.RecoverStaleSessions(t.TempDir(), ""); err != nil {
 		t.Fatalf("RecoverStaleSessions: %v", err)
 	}
@@ -711,6 +712,7 @@ func TestRecoverStaleSessionsEndsASessionAtItsLastAudio(t *testing.T) {
 		if err := store.CreateSession(id, started); err != nil {
 			t.Fatal(err)
 		}
+		withALine(t, store, id) // a meeting: the start would discard one with no line and no raw recording
 	}
 	for id, at := range written {
 		raw := filepath.Join(audioDir, id+".pcm")

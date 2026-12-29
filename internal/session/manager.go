@@ -346,7 +346,7 @@ func (m *Manager) holdPreroll(stream LiveStream, at time.Duration) {
 		return
 	}
 	m.mu.Lock()
-	idle := (m.currentSessionID == "" || m.endingSession) && !m.capturePaused
+	idle := m.noSessionTakesWordsLocked() && !m.capturePaused
 	m.mu.Unlock()
 	if !idle {
 		return
@@ -356,6 +356,22 @@ func (m *Manager) holdPreroll(stream LiveStream, at time.Duration) {
 		ago = stream.CapturedSince(at)
 	}
 	m.recorder.HoldPreroll(ago)
+}
+
+// noSessionTakesWordsLocked reports whether no session takes the words heard
+// now, so the recorder holds them for the next one (holdPreroll,
+// releasePreroll): none is current, the current one is ending, or a failed
+// end keeps it sealed. It is a switch over every phase, with no default: a
+// phase added later must be decided here (phase.go). m.mu is held.
+func (m *Manager) noSessionTakesWordsLocked() bool {
+	phase := m.phaseLocked()
+	switch phase {
+	case PhaseNone, PhaseEnding, PhaseEndFailedSealed:
+		return true
+	case PhaseStarting, PhaseRecording, PhaseEndFailedRecording:
+		return false
+	}
+	panic(fmt.Sprintf("session: no rule for the words heard in %s", phase))
 }
 
 // lateResultMargin is how much more audio than the live stream can fall
@@ -396,7 +412,7 @@ func (m *Manager) releasePreroll() {
 		return
 	}
 	m.mu.Lock()
-	idle := (m.currentSessionID == "" || m.endingSession) && m.buffer.Len() == 0
+	idle := m.noSessionTakesWordsLocked() && m.buffer.Len() == 0
 	m.mu.Unlock()
 	if idle {
 		m.recorder.ReleasePreroll()
@@ -417,20 +433,37 @@ func (m *Manager) flushBuffer() error {
 	// to the session they were spoken in, or are dropped while paused, and can
 	// never open a session after the resume.
 	m.mu.Lock()
-	if m.sealedSession != "" && m.sealedSession == m.currentSessionID {
-		// The session's end is writing it: words stored now would land in an
-		// ended session. They stay in the buffer, and the end sorts them as
-		// it sorts the words that come after it (raiseFloorToCloseLocked,
-		// openWaitingSession).
+	phase := m.phaseLocked()
+	sealed := m.sealedSession != "" && m.sealedSession == m.currentSessionID
+	// What this phase does with the words heard now: a switch over every
+	// phase, with no default, so a phase added later is decided here
+	// (phase.go).
+	splitAtClose := false
+	switch phase {
+	case PhaseNone, PhaseStarting, PhaseRecording, PhaseEndFailedRecording:
+		// The words are the current session's, or they open one.
+	case PhaseEnding:
+		// Once the end has sealed the session, words stored now would land
+		// in an ended session. They stay in the buffer, and the end sorts
+		// them as it sorts the words that come after it
+		// (raiseFloorToCloseLocked, openWaitingSession). Before the seal,
+		// the session's recording may be closed already: the words captured
+		// after it wait for the next session, which this end opens
+		// (endCurrentSession), and whose recording holds them (holdPreroll).
+		if sealed {
+			m.mu.Unlock()
+			return nil
+		}
+		splitAtClose = !m.capturePaused
+	case PhaseEndFailedSealed:
+		// A failed end keeps the session sealed (ResumeCapture, pull
+		// request #347): the words heard since are the next session's, and
+		// wait in the buffer for an end of this one.
 		m.mu.Unlock()
 		return nil
 	}
 	words := m.buffer.Flush()
-	if m.endingSession && !m.capturePaused {
-		// The current session is ending, and its recording may be closed
-		// already: the words spoken after it closed wait for the next
-		// session, which its end opens (endCurrentSession), and whose
-		// recording holds them (holdPreroll).
+	if splitAtClose {
 		var later []transcribe.Word
 		words, later = m.splitAtCloseLocked(words)
 		m.buffer.PutBack(later)
@@ -647,8 +680,11 @@ func (m *Manager) startSession(sessionID string, startedAt time.Time, test bool)
 			}
 			if err = start(sessionID); err != nil && !errors.Is(err, os.ErrExist) {
 				// It never started: no session_started went out, so no
-				// session_ended is queued.
-				_ = m.store.EndSession(sessionID, time.Now().UTC(), "", "")
+				// session_ended is queued. A session whose recording never
+				// started is no meeting: it is discarded, not ended.
+				if discardErr := m.store.DiscardSession(sessionID); discardErr != nil {
+					m.logger.Warn("could not retire a session whose recording never started", "operation", "start_session", "session_id", sessionID, "error", discardErr)
+				}
 				return "", fmt.Errorf("start audio recorder session: %w", err)
 			}
 			if err != nil {
@@ -1371,22 +1407,6 @@ func (m *Manager) ActiveSession() (string, time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.currentSessionID, m.currentStartedAt
-}
-
-// EndingSession reports whether an end of the current recorder session is
-// under way: from the moment the end claims it until the session is
-// cleared, and on through an end that failed after it stored when the
-// recording closed, until an end of the session is written or the session is
-// no longer current: such an end is retried with that close time. An end
-// that failed before it stored the close time leaves the recording going,
-// and the session is not ending. An agent that joins the meeting while it is
-// listens to the next recorder session, not to the one that is going
-// (internal/voice, the roster of joined agents): its join would end at
-// once, at the close time, before it was made.
-func (m *Manager) EndingSession() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.endingSession || (m.failedEnd.closeStored && m.failedEnd.sessionID != "" && m.failedEnd.sessionID == m.currentSessionID)
 }
 
 // moveSessionLocked makes id ("" for none) the current session. With none

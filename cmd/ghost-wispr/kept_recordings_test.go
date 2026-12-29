@@ -1002,11 +1002,16 @@ func TestKeptRawCensusTellsTheKindsApart(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Each raw recording is on disk before the restart, as it is in life: the
+	// start ends such a session, and discards one with nothing of a meeting
+	// (storage.SQLiteStore.RecoverStaleSessions).
+	raw(unsaved, 1000)
+	awaitingRaw := raw(awaiting, 2000)
+	raw(merged, 4000)
+	raw(deleted, 16000) // a recorded delete: the next pass erases it
 	if _, err := store.RecoverStaleSessions(audioDir, ""); err != nil {
 		t.Fatal(err)
 	}
-	raw(unsaved, 1000)
-	awaitingRaw := raw(awaiting, 2000)
 	if err := os.WriteFile(filepath.Join(audioDir, awaiting+".mp3"), []byte("saved"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -1016,9 +1021,7 @@ func TestKeptRawCensusTellsTheKindsApart(t *testing.T) {
 	if _, err := store.DB().Exec(`UPDATE sessions SET status = ?, merged_into = 'elsewhere' WHERE id = ?`, storage.SessionMerged, merged); err != nil {
 		t.Fatal(err)
 	}
-	raw(merged, 4000)
 	raw(unrecorded, 8000) // no row, and no delete recorded it: a person's
-	raw(deleted, 16000)   // a recorded delete: the next pass erases it
 	if _, err := store.DeleteSession(deleted, audioDir); err != nil {
 		t.Fatal(err)
 	}

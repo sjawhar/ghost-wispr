@@ -25,11 +25,11 @@ func endMeeting(t *testing.T, store *SQLiteStore, id string, ended time.Time) {
 	}
 }
 
-// listensTo is the meeting a join made at at listens to, so a failure
-// names what the store answered.
-func listensTo(t *testing.T, store *SQLiteStore, at time.Time) (Session, bool) {
+// listensTo is the meeting a join made at at listens to, with live the
+// meeting recording then, so a failure names what the store answered.
+func listensTo(t *testing.T, store *SQLiteStore, at time.Time, live string) (Session, bool) {
 	t.Helper()
-	session, ok, err := store.FirstSessionNotEndedBy(at)
+	session, ok, err := store.FirstSessionNotEndedBy(at, live)
 	if err != nil {
 		t.Fatalf("read the first session not ended by %s: %v", at.Format(time.RFC3339Nano), err)
 	}
@@ -48,7 +48,7 @@ func listensTo(t *testing.T, store *SQLiteStore, at time.Time) (Session, bool) {
 func TestAJoinListensToTheOldestMeetingNotEndedWhenItWasMade(t *testing.T) {
 	runParallel(t)
 	store := newTestSQLiteStore(t)
-	if _, ok := listensTo(t, store, joinMade); ok {
+	if _, ok := listensTo(t, store, joinMade, ""); ok {
 		t.Error("a store with no meeting named one")
 	}
 	startMeeting(t, store, "over", joinMade.Add(-10*time.Minute))
@@ -61,7 +61,7 @@ func TestAJoinListensToTheOldestMeetingNotEndedWhenItWasMade(t *testing.T) {
 	endMeeting(t, store, "next", joinMade.Add(90*time.Second))
 	startMeeting(t, store, "later", joinMade.Add(3*time.Minute))
 
-	session, ok := listensTo(t, store, joinMade)
+	session, ok := listensTo(t, store, joinMade, "dated-back")
 	if !ok || session.ID != "dated-back" {
 		t.Errorf("a join made at %s listens to %q (found %t); want \"dated-back\"",
 			joinMade.Format(time.RFC3339), session.ID, ok)
@@ -72,18 +72,18 @@ func TestAJoinListensToTheOldestMeetingNotEndedWhenItWasMade(t *testing.T) {
 	}
 
 	endMeeting(t, store, "dated-back", joinMade.Add(30*time.Second))
-	if session, ok := listensTo(t, store, joinMade); !ok || session.ID != "dated-back" {
+	if session, ok := listensTo(t, store, joinMade, "later"); !ok || session.ID != "dated-back" {
 		t.Errorf("once it ended, a join made at %s listens to %q (found %t); want \"dated-back\" still",
 			joinMade.Format(time.RFC3339), session.ID, ok)
 	}
-	if session, ok := listensTo(t, store, joinMade.Add(30*time.Second)); !ok || session.ID != "next" {
+	if session, ok := listensTo(t, store, joinMade.Add(30*time.Second), "later"); !ok || session.ID != "next" {
 		t.Errorf("a join made as \"dated-back\" ended listens to %q (found %t); want \"next\"", session.ID, ok)
 	}
-	if session, ok := listensTo(t, store, joinMade.Add(2*time.Minute)); !ok || session.ID != "later" {
+	if session, ok := listensTo(t, store, joinMade.Add(2*time.Minute), "later"); !ok || session.ID != "later" {
 		t.Errorf("a join made after \"next\" ended listens to %q (found %t); want \"later\"", session.ID, ok)
 	}
 	endMeeting(t, store, "later", joinMade.Add(4*time.Minute))
-	if session, ok := listensTo(t, store, joinMade.Add(4*time.Minute)); ok {
+	if session, ok := listensTo(t, store, joinMade.Add(4*time.Minute), ""); ok {
 		t.Errorf("a join made as the last meeting ended listens to %q; want none", session.ID)
 	}
 }
@@ -113,11 +113,11 @@ func TestAJoinListensToNoTestDiscardedOrMergedMeeting(t *testing.T) {
 		SessionMerged, "the-meeting-it-joined", "merged"); err != nil {
 		t.Fatalf("merge the meeting into another: %v", err)
 	}
-	if session, ok := listensTo(t, store, joinMade); ok {
+	if session, ok := listensTo(t, store, joinMade, ""); ok {
 		t.Errorf("control: the test, discarded and merged meetings left %q to listen to; want none", session.ID)
 	}
 	startMeeting(t, store, "kept", joinMade.Add(4*time.Minute))
-	if session, ok := listensTo(t, store, joinMade); !ok || session.ID != "kept" {
+	if session, ok := listensTo(t, store, joinMade, "kept"); !ok || session.ID != "kept" {
 		t.Errorf("a join made at %s listens to %q (found %t); want \"kept\"",
 			joinMade.Format(time.RFC3339), session.ID, ok)
 	}
@@ -141,15 +141,17 @@ func TestAJoinsMeetingIsReadByTimesNotTheirText(t *testing.T) {
 	endMeeting(t, store, "ended-on-the-second", second)
 	startMeeting(t, store, "ended-a-fraction-later", second.Add(-30*time.Second))
 	endMeeting(t, store, "ended-a-fraction-later", second.Add(900*time.Millisecond))
-	if session, ok := listensTo(t, store, second.Add(500*time.Millisecond)); !ok || session.ID != "ended-a-fraction-later" {
+	if session, ok := listensTo(t, store, second.Add(500*time.Millisecond), ""); !ok || session.ID != "ended-a-fraction-later" {
 		t.Errorf("a join made half a second after %s listens to %q (found %t); want \"ended-a-fraction-later\", the one meeting that had not ended",
 			second.Format(time.RFC3339), session.ID, ok)
 	}
 
 	later := second.Add(time.Hour)
 	startMeeting(t, store, "fraction", later.Add(900*time.Millisecond))
+	endMeeting(t, store, "fraction", later.Add(time.Hour))
 	startMeeting(t, store, "whole", later)
-	if session, ok := listensTo(t, store, later.Add(-time.Minute)); !ok || session.ID != "whole" {
+	endMeeting(t, store, "whole", later.Add(time.Hour))
+	if session, ok := listensTo(t, store, later.Add(-time.Minute), ""); !ok || session.ID != "whole" {
 		t.Errorf("a join made before two meetings began in one second listens to %q (found %t); want \"whole\", which began first",
 			session.ID, ok)
 	}
