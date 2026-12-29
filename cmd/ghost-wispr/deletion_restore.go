@@ -255,7 +255,7 @@ func retryRefinementAfterRestoringRecording(ctx context.Context, sessionID strin
 // refinement reads and writes.
 type refinementAudioRestoreStore interface {
 	GetSession(id string) (storage.Session, error)
-	RestoreAudioForRefinement(id, beforeAudioPath, restoredAudioPath string) (bool, error)
+	RestoreAudioForRefinement(id, beforeAudioPath, restoredAudioPath string, opts ...storage.EndOption) (bool, error)
 	DriveRestoreAllowed(sessionID string) (bool, error)
 	RefinementRecordingPaths(sessionID string) ([]string, error)
 }
@@ -386,7 +386,13 @@ func (d *segmentDeleteRunner) restoreRefinementRecording(ctx context.Context, st
 		}
 		return errors.New("drive did not restore every recording removed from this unit")
 	}
-	restored, err := store.RestoreAudioForRefinement(session.ID, session.AudioPath, restoredAudioPath)
+	// Only a unit that refines a recording owes the refinement this leaves
+	// pending; on one that refines none the row is left as it was found.
+	var owed []storage.EndOption
+	if d.refines != nil && d.refines() {
+		owed = append(owed, storage.OwesRefinement)
+	}
+	restored, err := store.RestoreAudioForRefinement(session.ID, session.AudioPath, restoredAudioPath, owed...)
 	if err != nil {
 		return fmt.Errorf("record restored audio for refinement: %w", err)
 	}
