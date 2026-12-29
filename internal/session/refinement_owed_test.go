@@ -3,11 +3,13 @@ package session
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -76,13 +78,21 @@ func owedAtNextStart(t *testing.T, store *storage.SQLiteStore, id string) (statu
 }
 
 // writeFaultStore is a SQLite store whose session ends, marks of an owed
-// refinement and refinement claims fail while their counts last, with the
-// store still open, as on a database that errors once (a full disk, an I/O
-// error). It counts the marks and the claims.
+// refinement, records of a failed refinement and refinement claims fail
+// while their counts last, with the store still open, as on a database that
+// errors once (a full disk, an I/O error). It counts the marks and the
+// claims.
 type writeFaultStore struct {
 	*storage.SQLiteStore
-	endFailures, markFailures, claimFailures atomic.Int32
-	marks, claims                            atomic.Int32
+	endFailures, markFailures, claimFailures, failedFailures atomic.Int32
+	marks, claims                                            atomic.Int32
+}
+
+func (s *writeFaultStore) UpdateRefinementAtGeneration(id, transcript, status, model string, generation int) error {
+	if s.failedFailures.Add(-1) >= 0 {
+		return errors.New("synthetic failure of the write that records the refinement failed")
+	}
+	return s.SQLiteStore.UpdateRefinementAtGeneration(id, transcript, status, model, generation)
 }
 
 func (s *writeFaultStore) EndSession(id string, endedAt time.Time, audioPath, queueEvent string, opts ...storage.EndOption) error {
@@ -387,5 +397,106 @@ func TestARefinementWhoseMarkCannotBeWrittenIsFailed(t *testing.T) {
 				t.Errorf("the refinement ran on %v while it could not be marked owed", transcriber.asked)
 			}
 		})
+	}
+}
+
+// errorLog is a log handler that keeps the message, level and "error" field
+// of each record.
+type errorLog struct {
+	mu      sync.Mutex
+	records []errorRecord
+}
+
+type errorRecord struct {
+	message, err string
+	level        slog.Level
+}
+
+func (*errorLog) Enabled(context.Context, slog.Level) bool { return true }
+
+//nolint:gocritic // slog.Handler's Handle takes the record by value.
+func (h *errorLog) Handle(_ context.Context, r slog.Record) error {
+	record := errorRecord{message: r.Message, level: r.Level}
+	r.Attrs(func(a slog.Attr) bool {
+		if a.Key == "error" {
+			record.err = a.Value.String()
+			return false
+		}
+		return true
+	})
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.records = append(h.records, record)
+	return nil
+}
+
+func (h *errorLog) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *errorLog) WithGroup(string) slog.Handler      { return h }
+
+// TestARefinementWhoseMarkAndFailureCannotBeWrittenIsANamedLimit fails if
+// RefineSession, whose store refuses two writes in a row (the mark that the
+// refinement is owed, then the record that it failed), does not return the
+// joined error that names both, log it at Error level, and tell the page the
+// refinement is in error. It is the witness of a named limit: the refinement
+// is then left pending, not running and not marked, the state no other fault
+// reaches, and the next start's recovery (RecoverStaleRefinements) leaves it
+// so, pending and owed no retry. No code can tell such a session, from the
+// store, from one ended on a unit with no batch transcriber, whose
+// refinement reads pending for good; only the error, the log and that one
+// broadcast name it. The sealed hook and the refinement do not run.
+func TestARefinementWhoseMarkAndFailureCannotBeWrittenIsANamedLimit(t *testing.T) {
+	const id = "20261112100000"
+	db := openStore(t, "both.db")
+	recording := endedWithRecording(t, db, id)
+	store := &writeFaultStore{SQLiteStore: db}
+	store.markFailures.Store(1 << 20)
+	store.failedFailures.Store(1 << 20)
+	logs := &errorLog{}
+	hub := &hubMock{}
+	manager := NewManager(store, nil, nil, hub, NewDetector(time.Hour), 0, slog.New(logs))
+	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
+	transcriber := &recordingTranscriber{results: map[string]transcribe.BatchResult{recording: deletedTextWords()}}
+	manager.SetBatchTranscriber(transcriber)
+	var hookCalls atomic.Int32
+	manager.SetSessionSealedHook(func(string) error { hookCalls.Add(1); return nil })
+
+	err := manager.RefineSession(context.Background(), id, recording, time.Time{})
+	const markErr, failedErr = "synthetic failure of the mark's write", "synthetic failure of the write that records the refinement failed"
+	if err == nil || !strings.Contains(err.Error(), markErr) || !strings.Contains(err.Error(), failedErr) {
+		t.Errorf("RefineSession returned %v; want the error of both writes", err)
+	}
+	logs.mu.Lock()
+	logged := false
+	for _, record := range logs.records {
+		if record.level == slog.LevelError && strings.Contains(record.err, markErr) && strings.Contains(record.err, failedErr) {
+			logged = true
+		}
+	}
+	records := slices.Clone(logs.records)
+	logs.mu.Unlock()
+	if !logged {
+		t.Errorf("no Error record names both refused writes; the records: %+v", records)
+	}
+	if got := hookCalls.Load(); got != 0 {
+		t.Errorf("the sealed hook ran %d times for a refinement that could not be marked owed", got)
+	}
+	if len(transcriber.asked) != 0 {
+		t.Errorf("the refinement ran on %v while it could not be marked owed", transcriber.asked)
+	}
+	hub.mu.Lock()
+	components := slices.Clone(hub.componentStatuses)
+	hub.mu.Unlock()
+	want := componentStatusEvent{sessionID: id, component: "refinement", status: storage.ComponentStatusError, message: "Batch refinement failed for session " + id}
+	if !slices.Contains(components, want) {
+		t.Errorf("the page was told %+v; want the refinement's error %+v", components, want)
+	}
+
+	// The named limit: pending, not running and not marked, and the next
+	// start's recovery leaves it so.
+	if got := pendingUnmarked(t, db); !slices.Equal(got, []string{id}) {
+		t.Fatalf("control: after two refused writes the query for a refinement pending, not running and not marked returns %v; want %v", got, []string{id})
+	}
+	if status, owed := owedAtNextStart(t, db, id); owed || status != storage.RefinementPending {
+		t.Fatalf("after the next start's recovery the refinement is %q, owed a retry %t; the limit says pending and owed none", status, owed)
 	}
 }
