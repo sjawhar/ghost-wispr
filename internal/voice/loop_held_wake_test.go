@@ -786,6 +786,55 @@ func TestAnEndedConversationsUndecidedAnswerWaits(t *testing.T) {
 	}
 }
 
+// TestAWakeWritesHowManyResultsItTold fails unless a wake writes one timing line
+// with the voice it told, whether that was held results or that none is held, how
+// many, and none of their words; or if a wake that could not tell its voice writes
+// one.
+func TestAWakeWritesHowManyResultsItTold(t *testing.T) {
+	runParallel(t)
+	told := func(r *loopRig) (lines []string) {
+		for _, line := range r.timingLines() {
+			if line.event == "wake_told" {
+				lines = append(lines, fmt.Sprintf("%s: %v", line.sessionID, line.kv))
+			}
+		}
+		return lines
+	}
+	for _, keeps := range []bool{true, false} {
+		for held, text := range []string{"nothing-held", "held", "held"} {
+			t.Run(fmt.Sprintf("kept session %v, %d held", keeps, held), func(t *testing.T) {
+				r := newLoopRig(t, keeps, nil)
+				for i := range held {
+					_, _, _ = r.rec.AddVoiceItem(storage.VoiceItem{SessionID: "sess-1", Kind: "reply", Held: true, Text: fmt.Sprintf("Build %d is green.", i)})
+				}
+				c := r.wake("go ahead")
+				want := []string{fmt.Sprintf("sess-1: [voice %s text %s held %d]", r.voice.engine, text, held)}
+				eventually(t, "the line of what the wake told", func() bool { return len(told(r)) > 0 })
+				if got := told(r); !slices.Equal(got, want) {
+					t.Fatalf("the wake wrote %q, want %q", got, want)
+				}
+				if !keeps {
+					return
+				}
+				c.mu.Lock()
+				c.contextError = "held"
+				if held > 0 {
+					c.contextError = "Build 0"
+				}
+				c.mu.Unlock()
+				r.quiet()
+				r.hear("Wispr, go ahead", true)
+				eventually(t, "the failed telling", func() bool {
+					return slices.ContainsFunc(r.logsNow(), func(line string) bool { return strings.Contains(line, "tell the voice") })
+				})
+				if got := told(r); !slices.Equal(got, want) {
+					t.Errorf("a wake that could not tell its voice wrote %q", got[len(want):])
+				}
+			})
+		}
+	}
+}
+
 // TestAVoiceThatWasNotToldLeavesTheMiddleToTheNext fails if a wake that found a
 // late answer undecided, but could not tell its voice so, keeps the next wake
 // from saying that the voice may have been in the middle: the telling failed, the

@@ -779,6 +779,12 @@ unless a session that is still open was told that or is about to be. The words t
 lost. A close by a pause, a light hold or the Jabra's Mute button plays no sound, and it ends the
 recording session as well.
 
+Each wake that tells the voice about held results writes a `wake_told` "voice timing" line to the
+journal, with `voice` (`gptlive` or `dgagent`), `text` (`held`, or `nothing-held` when none is held)
+and `held`, how many are held. It gives none of their words. A wake that could not tell the voice
+writes none. (On the Pi:
+`sudo journalctl _SYSTEMD_USER_UNIT=ghost-wispr.service -o cat | grep wake_told`.)
+
 Either voice can file an issue, comment on an issue, put a summary of the meeting on an issue, or
 open an ask for a person, when a person asks. For an ask, the Pi resolves the person's
 name or email against Dispatch's people directory. If none or more than one person matches, the

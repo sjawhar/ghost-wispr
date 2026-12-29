@@ -1112,7 +1112,7 @@ func (l *Loop) talkForLocked(v Voice, ex *loopExchange) (tk *talk, unmuted <-cha
 			tk.muted = false
 			// The held results first: the room's words reach the voice once
 			// its unmute is done, and "Wispr, go ahead" asks for them.
-			l.tellHeldLocked(tk)
+			l.tellHeldLocked(tk, ex)
 			done := make(chan struct{})
 			tk.ops.push(func() {
 				_ = tk.conv.Mute(false)
@@ -1142,7 +1142,7 @@ func (l *Loop) talkForLocked(v Voice, ex *loopExchange) (tk *talk, unmuted <-cha
 	l.talks = append(l.talks, tk)
 	start := &Start{SessionID: ex.sessionID, Audio: tk.audio, Out: l.cfg.Output}
 	if tk.keeps {
-		unmuted = l.tellHeldLocked(tk)
+		unmuted = l.tellHeldLocked(tk, ex)
 	}
 	l.gs.spawn(func() { l.open(v, tk, ex, start, saving) })
 	return tk, unmuted
@@ -1282,6 +1282,7 @@ wait:
 	}
 	if !tk.keeps {
 		toldCut(cut) // its seed told it; one that closed as it opened was told nothing
+		l.wakeToldLocked(tk, ex, len(storage.HeldResultTexts(record.items)))
 	}
 	if !ex.ended {
 		l.noteLocked(ex, EventExchangeStarted)
@@ -2116,8 +2117,8 @@ func (l *Loop) readRecordLocked(tk *talk, sessionID string, look func(items []st
 // held results of its recorder session as the record holds them once the
 // writes queued before are done (heldContext). It tells nothing of what the
 // room heard. A record it cannot read tells nothing. told closes once it is
-// done, told or not.
-func (l *Loop) tellHeldLocked(tk *talk) (told <-chan struct{}) {
+// done, told or not. ex is the exchange of the wake that tells it.
+func (l *Loop) tellHeldLocked(tk *talk, ex *loopExchange) (told <-chan struct{}) {
 	done := make(chan struct{})
 	tk.ops.push(func() {
 		defer close(done)
@@ -2163,7 +2164,8 @@ func (l *Loop) tellHeldLocked(tk *talk) (told <-chan struct{}) {
 		}
 		ctx, cancel := context.WithTimeout(l.ctx, loopVoiceWait)
 		defer cancel()
-		if err := tk.conv.Context(ctx, heldContext(storage.HeldResultTexts(record.items), holdsCut(storage.HeldResults(record.items), cut))); err != nil {
+		held := storage.HeldResultTexts(record.items)
+		if err := tk.conv.Context(ctx, heldContext(held, holdsCut(storage.HeldResults(record.items), cut))); err != nil {
 			l.logf("voice: tell the voice: %v", err)
 			return
 		}
@@ -2172,9 +2174,21 @@ func (l *Loop) tellHeldLocked(tk *talk) (told <-chan struct{}) {
 			f.told = true
 		}
 		toldCut(cut)
-		l.mu.Unlock()
+		l.wakeToldLocked(tk, ex, len(held))
+		l.unlock()
 	})
 	return done
+}
+
+// wakeToldLocked writes the timing line of what the wake of ex told tk's voice:
+// which voice, whether it was told held results or that none is held, and how
+// many are held. It gives none of their words.
+func (l *Loop) wakeToldLocked(tk *talk, ex *loopExchange, held int) {
+	text := "held"
+	if held == 0 {
+		text = "nothing-held"
+	}
+	l.exTimingLocked(ex, "wake_told", monoclock.Now(), "voice", tk.source.Engine(), "text", text, "held", held)
 }
 
 // holdLocked holds the voice's audio outside an exchange: a late answer.

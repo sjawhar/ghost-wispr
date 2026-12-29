@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
@@ -105,7 +106,9 @@ func TestAWakeDuringADeepgramLateReplyTellsTheNextSession(t *testing.T) {
 // none does; if they say that the voice may have been in the middle of a reply
 // that was decided, or do not of one that was not; if they say that the room
 // heard anything; or if any of it comes from one more read of the record, which
-// can say something else.
+// can say something else. Each think model's prompt is checked. It fails too
+// unless the wake writes one timing line that says whether it told Deepgram of
+// held results, and how many.
 func TestAWakeTellsDeepgramWhatOneReadOfTheRecordHolds(t *testing.T) {
 	const reply = "The bridge is ready."
 	for _, tc := range []struct {
@@ -142,25 +145,42 @@ func TestAWakeTellsDeepgramWhatOneReadOfTheRecordHolds(t *testing.T) {
 				waitUntil(t, "no held result once the room heard the reply", func() bool { return !rows.has(reply) })
 			}
 			rec.armed.Store(true)
+			lines := len(r.wakeTold())
 			settings := r.wake("anything else").settings
-			prompt, last := settings.Agent.Think[0].Prompt, ""
-			if n := len(settings.Agent.Context.Messages); n > 0 {
-				last = settings.Agent.Context.Messages[n-1].Content
-			}
-			if got := strings.Contains(prompt, "results the room has not heard"); got == tc.heard {
-				t.Errorf("Deepgram received a prompt that says results wait: %v, want %v: %s", got, !tc.heard, prompt)
+			last := ""
+			for _, message := range settings.Agent.Context.Messages {
+				last = message.Content
+				if claimsHeard(last) {
+					t.Errorf("the History that Deepgram received says %q: the record cannot show that the room heard all it said", last)
+				}
 			}
 			if !tc.heard && last != reply {
 				t.Errorf("the History that Deepgram received ends with %q, want the late reply %q", last, reply)
 			}
-			if got := strings.Contains(prompt, "in the middle"); got != tc.cut {
-				t.Errorf("Deepgram received a prompt that says that the voice may have been in the middle: %v, want %v: %s", got, tc.cut, prompt)
+			if len(settings.Agent.Think) == 0 {
+				t.Fatal("control: Deepgram received no prompt")
+			}
+			for _, think := range settings.Agent.Think {
+				if got := strings.Contains(think.Prompt, "results the room has not heard"); got == tc.heard {
+					t.Errorf("Deepgram received a prompt that says results wait: %v, want %v: %s", got, !tc.heard, think.Prompt)
+				}
+				if got := strings.Contains(think.Prompt, "in the middle"); got != tc.cut {
+					t.Errorf("Deepgram received a prompt that says that the voice may have been in the middle: %v, want %v: %s", got, tc.cut, think.Prompt)
+				}
+				if claimsHeard(think.Prompt) {
+					t.Errorf("Deepgram received the prompt %q: the record cannot show that the room heard all it said", think.Prompt)
+				}
 			}
 			if strings.Contains(string(settings.Raw), changedTo) {
 				t.Errorf("Deepgram received %q, which came after the wake read the record: %s", changedTo, settings.Raw)
 			}
-			if claimsHeard(prompt) {
-				t.Errorf("Deepgram received the prompt %q: the record cannot show that the room heard all it said", prompt)
+			held := 1
+			if tc.heard {
+				held = 0
+			}
+			waitUntil(t, "the wake's line of what it told Deepgram", func() bool { return len(r.wakeTold()) > lines })
+			if got, want := r.wakeTold()[lines:], []string{wakeToldLine(config.VoiceEngineDGAgent, held)}; !slices.Equal(got, want) {
+				t.Errorf("the wake wrote the wake_told lines %q, want %q", got, want)
 			}
 			rec.readAsIs(t)
 		})

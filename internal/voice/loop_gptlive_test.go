@@ -510,6 +510,7 @@ type liveRig struct {
 	start      float64
 	closings   int
 	lines      []string
+	told       []string // each wake_told line: its session and its fields
 	speeches   []audio.SpeechEvent
 	fences     int
 }
@@ -569,10 +570,13 @@ func newLiveRig(t *testing.T, change func(*liveRig)) *liveRig {
 			return r.session, r.seq
 		},
 		SessionOfStart: func(seq uint64) string { r.mu.Lock(); defer r.mu.Unlock(); return r.starts[seq] },
-		Timing: func(event, _ string, _ monoclock.Stamp, _ ...any) {
+		Timing: func(event, session string, _ monoclock.Stamp, kv ...any) {
 			r.mu.Lock()
 			defer r.mu.Unlock()
 			r.lines = append(r.lines, event)
+			if event == "wake_told" {
+				r.told = append(r.told, fmt.Sprintf("%s: %v", session, kv))
+			}
 		},
 	}, r.clock)
 	t.Cleanup(r.l.Close)
@@ -741,6 +745,14 @@ func (r *liveRig) timing() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return slices.Clone(r.lines)
+}
+
+// wakeTold is every wake_told line so far.
+func (r *liveRig) wakeTold() []string {
+	r.timing()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.told)
 }
 
 // writeTap writes n samples of marker base to the tap, in 250 ms buffers.

@@ -10,6 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 )
@@ -117,7 +118,10 @@ func (l *lateLive) goAhead() string {
 	synctest.Wait()
 	var told []string
 	for _, text := range l.c.contexts()[before:] {
-		if text != voice.HeldAnswerContext {
+		// A message that reaches the open session is told with the answer's own
+		// text after it (Loop.deliverContext), and is no part of the wake's
+		// telling.
+		if !strings.HasPrefix(text, voice.HeldAnswerContext) {
 			told = append(told, text)
 		}
 	}
@@ -244,13 +248,24 @@ func claimsHeard(told string) bool {
 	return strings.Contains(strings.ReplaceAll(told, "not heard", ""), "heard")
 }
 
+// wakeToldLine is the wake_told timing line of a wake that told engine's voice
+// n held results.
+func wakeToldLine(engine string, n int) string {
+	text := "held"
+	if n == 0 {
+		text = "nothing-held"
+	}
+	return fmt.Sprintf("sess-1: [voice %s text %s held %d]", engine, text, n)
+}
+
 // TestAWakeTellsGPTLiveWhatOneReadOfTheRecordHolds fails if what GPT-Live
 // receives at a wake, in the session it has or in one that the wake opens, does
 // not give the late answer that waits, or gives one that the room heard; if it
 // says that the voice may have been in the middle of an answer when the wake cut
 // none, or does not when it did; if it says that the room heard anything; or if
 // any of it comes from one more read of the record, which can say something
-// else.
+// else. It fails too unless the wake writes one timing line that says which of
+// the two texts it was, and how many results it gave.
 func TestAWakeTellsGPTLiveWhatOneReadOfTheRecordHolds(t *testing.T) {
 	const answer = "Posted XYZ three is done."
 	for _, tc := range []struct {
@@ -288,6 +303,7 @@ func TestAWakeTellsGPTLiveWhatOneReadOfTheRecordHolds(t *testing.T) {
 						synctest.Wait()
 					}
 					rec.armed.Store(true)
+					lines := len(l.r.wakeTold())
 					var told string
 					if opens {
 						l.cues = nil // the old session ends: it says no more
@@ -316,6 +332,13 @@ func TestAWakeTellsGPTLiveWhatOneReadOfTheRecordHolds(t *testing.T) {
 					}
 					if claimsHeard(told) {
 						t.Errorf("GPT-Live received %q: the record cannot show that the room heard all it said", told)
+					}
+					held := 1
+					if tc.heard {
+						held = 0
+					}
+					if got, want := l.r.wakeTold()[lines:], []string{wakeToldLine(config.VoiceEngineGPTLive, held)}; !slices.Equal(got, want) {
+						t.Errorf("the wake wrote the wake_told lines %q, want %q", got, want)
 					}
 					rec.readAsIs(t)
 				})
