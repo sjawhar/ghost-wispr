@@ -2773,14 +2773,18 @@ func (w *saidWrites) changeLocked(change *storage.SaidRowChange, row *loopRow, f
 }
 
 // restLocked puts add in the group this flush opened last, which is the
-// change of the row add's words left.
-func (w *saidWrites) restLocked(add *saidAdd) bool {
+// change of the row add's words left, so the shortening and this row are
+// one write. Its one caller (prepareSplitRestLocked) runs from that change,
+// so the group is there; if it ever were not, the row takes a write of its
+// own rather than none, because a row that is never queued is a message
+// with no record at all.
+func (w *saidWrites) restLocked(add *saidAdd) {
 	n := len(w.writes)
 	if n == 0 || !w.writes[n-1].hasChange {
-		return false
+		w.addLocked(add)
+		return
 	}
 	w.writes[n-1].adds = append(w.writes[n-1].adds, *add)
-	return true
 }
 
 // addLocked gives add a write of its own: it is a row this flush adds that
