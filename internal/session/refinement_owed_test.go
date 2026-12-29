@@ -132,8 +132,10 @@ func openStore(t *testing.T, name string) *storage.SQLiteStore {
 
 // endedWithRecording stores session id, ended with a saved recording and
 // its refinement pending, as one RefineSession refines, and returns the
-// recording's path.
-func endedWithRecording(t *testing.T, store *storage.SQLiteStore, id string) string {
+// recording's path. opts are the end's options: with
+// storage.OwesRefinement the end is one a unit with batch transcription on
+// makes, and its own write marks the refinement it owes.
+func endedWithRecording(t *testing.T, store *storage.SQLiteStore, id string, opts ...storage.EndOption) string {
 	t.Helper()
 	audio := filepath.Join(t.TempDir(), id+".mp3")
 	if err := os.WriteFile(audio, []byte("recorded audio"), 0o600); err != nil {
@@ -143,7 +145,7 @@ func endedWithRecording(t *testing.T, store *storage.SQLiteStore, id string) str
 	if err := store.CreateSession(id, started); err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
-	if err := store.EndSession(id, started.Add(time.Minute), audio, ""); err != nil {
+	if err := store.EndSession(id, started.Add(time.Minute), audio, "", opts...); err != nil {
 		t.Fatalf("EndSession: %v", err)
 	}
 	return audio
@@ -498,5 +500,107 @@ func TestARefinementWhoseMarkAndFailureCannotBeWrittenIsANamedLimit(t *testing.T
 	}
 	if status, owed := owedAtNextStart(t, db, id); owed || status != storage.RefinementPending {
 		t.Fatalf("after the next start's recovery the refinement is %q, owed a retry %t; the limit says pending and owed none", status, owed)
+	}
+}
+
+// TestAMergeLeavesTheRefinementItMakesPendingOwed fails if the write that
+// gives a merged session the sources' recordings leaves its refinement
+// pending, not running and not marked. The app claims that refinement after
+// the merge's write commits (cmd/ghost-wispr, onSessionMerged), so a process
+// exit between the two leaves it with nothing to run it: the next start's
+// recovery lists no merely pending refinement
+// (storage.SQLiteStore.RecoverStaleRefinements), and the page offers no
+// Retry for one (web/src/components/SessionCard.svelte). The merge's own
+// write must mark it, as an end that owes a refinement does
+// (storage.OwesRefinement).
+func TestAMergeLeavesTheRefinementItMakesPendingOwed(t *testing.T) {
+	store := openStore(t, "merged.db")
+	const merged = "20261120090000"
+	sources := []string{"20261120080131", "20261120081500"}
+	for _, id := range sources {
+		endedWithRecording(t, store, id, storage.OwesRefinement)
+	}
+	expectNonePendingUnmarked(t, store, "the ends that owe the sources' refinements")
+
+	started := time.Date(2026, 11, 20, 8, 1, 31, 0, time.UTC)
+	if err := store.MergeSessions(merged, sources, started, started.Add(time.Hour)); err != nil {
+		t.Fatalf("MergeSessions: %v", err)
+	}
+
+	expectNonePendingUnmarked(t, store, "the merge")
+	if status, owed := owedAtNextStart(t, store, merged); !owed || status != storage.RefinementFailed {
+		t.Fatalf("after the next start's recovery the merged session's refinement is %q, owed a retry %t; want %q and owed", status, owed, storage.RefinementFailed)
+	}
+}
+
+// TestAKeptRecordingLeavesTheRefinementItMakesPendingOwed fails if the write
+// that gives a session which ended with no recording the one saved from its
+// kept raw recording (storage.SQLiteStore.RecordKeptRecording) leaves its
+// refinement pending, not running and not marked. The refinement was
+// no_audio, which keeps its own Retry; pending and unmarked it has none, and
+// no start runs it. The app starts what an end starts after it saves a
+// recording once that write commits (cmd/ghost-wispr, keptRecordings.adopt
+// and keptRecordings.save), so a process exit between the two leaves the
+// refinement with nothing to run it.
+func TestAKeptRecordingLeavesTheRefinementItMakesPendingOwed(t *testing.T) {
+	store := openStore(t, "kept.db")
+	const id = "20261120081500"
+	started := time.Date(2026, 11, 20, 8, 15, 0, 0, time.UTC)
+	if err := store.CreateSession(id, started); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	// The end saved no recording, so nothing could refine the session.
+	if err := store.EndSession(id, started.Add(time.Minute), "", "", storage.OwesRefinement); err != nil {
+		t.Fatalf("EndSession: %v", err)
+	}
+	audio := filepath.Join(t.TempDir(), id+".mp3")
+	if err := os.WriteFile(audio, []byte("recorded audio"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	recorded, err := store.RecordKeptRecording(id, audio, nil)
+	if err != nil || !recorded {
+		t.Fatalf("RecordKeptRecording = %t, %v; want the recording recorded", recorded, err)
+	}
+
+	expectNonePendingUnmarked(t, store, "the recording kept for a session that ended without one")
+	if status, owed := owedAtNextStart(t, store, id); !owed || status != storage.RefinementFailed {
+		t.Fatalf("after the next start's recovery the refinement is %q, owed a retry %t; want %q and owed", status, owed, storage.RefinementFailed)
+	}
+}
+
+// TestARestoreForARetryLeavesTheRefinementItMakesPendingOwed fails if the
+// write that gives a session the recordings restored for a retry of its
+// refinement (storage.SQLiteStore.RestoreAudioForRefinement) leaves that
+// refinement pending, not running and not marked. A Retry restores the
+// recordings this unit lacks, then refines (cmd/ghost-wispr,
+// retryRefinementAfterRestoringRecording), and the refinement marks itself
+// owed when it starts (Manager.RefineSession): a process exit between the
+// restore's write and that mark leaves the refinement with nothing to run
+// it, where failed, which the restore replaced, offered a Retry.
+func TestARestoreForARetryLeavesTheRefinementItMakesPendingOwed(t *testing.T) {
+	store := openStore(t, "restored.db")
+	const id = "20261120080131"
+	recording := endedWithRecording(t, store, id, storage.OwesRefinement)
+	if _, claimed, err := store.ClaimRefinement(id, recording); err != nil || !claimed {
+		t.Fatalf("ClaimRefinement = %t, %v; want claimed", claimed, err)
+	}
+	if err := store.UpdateRefinementAtGeneration(id, "", storage.RefinementFailed, "", 0); err != nil {
+		t.Fatalf("record the refinement failed: %v", err)
+	}
+	restored := filepath.Join(filepath.Dir(recording), id+"-restored.mp3")
+	if err := os.WriteFile(restored, []byte("recorded audio"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// The Retry's restore: Drive's copies come back under their own names.
+	ok, err := store.RestoreAudioForRefinement(id, recording, restored)
+	if err != nil || !ok {
+		t.Fatalf("RestoreAudioForRefinement = %t, %v; want the recordings recorded", ok, err)
+	}
+
+	expectNonePendingUnmarked(t, store, "the recordings restored for a Retry")
+	if status, owed := owedAtNextStart(t, store, id); !owed || status != storage.RefinementFailed {
+		t.Fatalf("after the next start's recovery the refinement is %q, owed a retry %t; want %q and owed", status, owed, storage.RefinementFailed)
 	}
 }
