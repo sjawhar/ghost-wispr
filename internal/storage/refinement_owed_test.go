@@ -320,13 +320,17 @@ func TestARestoreForARetryMarksOnlyARefinementItMakesPending(t *testing.T) {
 }
 
 // TestARestoreForARetryOwesARefinementOnlyWhenTheUnitRefines fails if the
-// write that records the recordings restored for a person's Retry marks the
-// refinement it makes pending on a unit that refines no recording, or
-// leaves it unmarked on one that does. The Retry route gives the option its
-// own unit answers (cmd/ghost-wispr, segmentDeleteRunner.refines,
-// session.Manager.RefinesRecordings). Marked where nothing refines, the
-// next start would make the refinement failed and the page would offer a
-// Retry the unit can never run, a state the restore never made before.
+// write that records the recordings restored for a person's Retry owes the
+// refinement to the next start on a unit that refines no recording, or owes
+// nothing on one that does. The Retry route gives the option its own unit
+// answers (cmd/ghost-wispr, segmentDeleteRunner.refines,
+// session.Manager.RefinesRecordings). Where nothing refines, the write must
+// leave the row as it found it but for the recording: made pending, the
+// refinement would read as one under way that nothing runs, the page would
+// offer no Retry for it (web/src/components/SessionCard.svelte) and its
+// delete note would say the conversation is still being refined
+// (web/src/components/AudioPlayer.svelte); marked as well, the next start
+// would make it failed with a Retry that unit can never run.
 func TestARestoreForARetryOwesARefinementOnlyWhenTheUnitRefines(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -350,18 +354,43 @@ func TestARestoreForARetryOwesARefinementOnlyWhenTheUnitRefines(t *testing.T) {
 				t.Fatalf("RestoreAudioForRefinement = %t, %v; want the recordings recorded", restored, err)
 			}
 
-			want := ""
+			want, status := "", RefinementFailed
 			var owed []string
 			if tc.refines {
-				want, owed = refinementResumeSealWait, []string{id}
+				want, status, owed = refinementResumeSealWait, RefinementPending, []string{id}
 			}
 			if got := refinementResume(t, store, id); got != want {
 				t.Errorf("after the recordings restored for a Retry on a unit that refines recordings %t, session %s has refinement_resume %q; want %q", tc.refines, id, got, want)
 			}
+			session, err := store.GetSession(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if session.RefinementStatus != status {
+				t.Errorf("after the recordings restored for a Retry on a unit that refines recordings %t, the refinement of %s is %q; want %q", tc.refines, id, session.RefinementStatus, status)
+			}
+			if !tc.refines && !retryOffered(session.RefinementStatus) {
+				t.Errorf("after the Retry's restore on a unit that refines no recording the refinement is %q, which the page offers no Retry for: the person has lost the button the restore was pressed from", session.RefinementStatus)
+			}
 			recoverRefinements(t, store) // the next start
 			expectResumes(t, store, "after the next start", owed, nil)
+			after, err := store.GetSession(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.refines && !retryOffered(after.RefinementStatus) {
+				t.Errorf("after the next start the refinement of %s is %q on a unit that refines no recording, which the page offers no Retry for", id, after.RefinementStatus)
+			}
 		})
 	}
+}
+
+// retryOffered reports whether the page offers a Retry for a refinement in
+// status (web/src/components/SessionCard.svelte): failed, and no_audio
+// whose recording can be restored. It offers none for pending, which reads
+// as a refinement under way.
+func retryOffered(status string) bool {
+	return status == RefinementFailed || status == RefinementNoAudio
 }
 
 // TestARefusedClaimKeepsARetryTheSessionMayStillTake fails if the start's
