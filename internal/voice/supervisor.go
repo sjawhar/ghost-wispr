@@ -2747,7 +2747,6 @@ type saidWrite struct {
 	rec       Recorder
 	tk        *talk
 	sessionID string
-	speech    uint64
 	hasChange bool
 	change    storage.SaidRowChange
 	changeRow *loopRow

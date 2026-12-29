@@ -350,7 +350,7 @@ func (s *SQLiteStore) SplitSaidRow(change SaidRowChange, rest []VoiceItem) (bool
 		return false, nil, fmt.Errorf("%s: %w", what, err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	changed := true
+	var changed bool
 	if change.Decide {
 		if changed, err = setVoiceDeliveryTx(tx, &change); err != nil {
 			return false, nil, fmt.Errorf("%s: %w", what, err)

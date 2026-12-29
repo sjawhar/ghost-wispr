@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -344,6 +345,9 @@ func TestTheRecordOfStartsAndFilingsIsTimedByAClockNoStepCanMove(t *testing.T) {
 	if !startKept || !filingKept {
 		t.Fatalf("control: the meeting left no record to read: start kept %v, filing kept %v", startKept, filingKept)
 	}
+	// A time with a monotonic reading prints a final field "m=±<value>"
+	// (time.Time.String), and a calendar time prints none.
+	monotonic := func(at time.Time) bool { return strings.Contains(at.String(), " m=") }
 	for _, c := range []struct {
 		what string
 		at   time.Time
@@ -351,12 +355,11 @@ func TestTheRecordOfStartsAndFilingsIsTimedByAClockNoStepCanMove(t *testing.T) {
 		{"the record of a start", start.at},
 		{"the record of a filing event", filing.at},
 	} {
-		if c.at.Round(0) == c.at {
+		if !monotonic(c.at) {
 			t.Errorf("%s is timed by the wall clock alone, so a clock step ages it: %v", c.what, c.at)
 		}
 	}
-	calendar := time.Now().UTC()
-	if calendar.Round(0) != calendar {
+	if monotonic(time.Now().UTC()) {
 		t.Errorf("control: a calendar time still carries a monotonic reading, so this check cannot fail")
 	}
 }
