@@ -39,6 +39,8 @@ type deliveringMic struct {
 	open      atomic.Bool
 	held      atomic.Bool
 	delivered atomic.Int64
+	resting   atomic.Bool  // Stream sleeps between two buffers
+	goroutine atomic.Int64 // the ID of the goroutine that called Stream last
 	chunk     int
 	interval  time.Duration
 }
@@ -50,6 +52,7 @@ func (m *deliveringMic) Close() error  { m.open.Store(false); return nil }
 func (m *deliveringMic) Open() error   { m.open.Store(true); return nil }
 func (m *deliveringMic) Reopen() error { m.open.Store(true); return nil }
 func (m *deliveringMic) Stream(w io.Writer) error {
+	m.goroutine.Store(goroutineID())
 	buf := make([]byte, m.chunk)
 	for {
 		if !m.open.Load() {
@@ -61,8 +64,42 @@ func (m *deliveringMic) Stream(w io.Writer) error {
 			}
 			m.delivered.Add(1)
 		}
+		m.resting.Store(true)
 		time.Sleep(m.interval)
+		m.resting.Store(false)
 	}
+}
+
+// loopWaits reports whether the goroutine that streams m waits for something
+// (a socket, a lock, a channel, a timer), and whether it found that goroutine
+// at all. One that has work but no CPU is runnable, and one that writes to a
+// busy disk is in a system call: neither waits.
+func (m *deliveringMic) loopWaits() (waits, found bool) {
+	buf := make([]byte, 1<<20)
+	n := runtime.Stack(buf, true)
+	for n == len(buf) {
+		buf = make([]byte, 2*len(buf))
+		n = runtime.Stack(buf, true)
+	}
+	_, after, found := strings.Cut("\n"+string(buf[:n]), fmt.Sprintf("\ngoroutine %d [", m.goroutine.Load()))
+	if !found {
+		return false, false
+	}
+	state, _, _ := strings.Cut(after, "]")
+	state, _, _ = strings.Cut(state, ",") // "select, 2 minutes"
+	switch state {
+	case "running", "runnable", "syscall", "preempted":
+		return false, true
+	}
+	return !strings.HasPrefix(state, "GC "), true
+}
+
+// goroutineID is the ID of the goroutine that calls it, as a stack names it.
+func goroutineID() int64 {
+	buf := make([]byte, 64)
+	var id int64
+	_, _ = fmt.Sscanf(string(buf[:runtime.Stack(buf, false)]), "goroutine %d ", &id)
+	return id
 }
 
 // recordedBytes counts what reaches the recording. It is the voice's tap the
@@ -222,17 +259,49 @@ func startMicRigAtInterval(t *testing.T, peerReads bool, writeLimit, interval ti
 
 // keepsRecording fails t unless audio reaches the recording while t looks 200
 // times, 10 ms apart, so for 2 s or longer, and then more does, with the light
-// red and capture_state capturing. It counts looks, not time: a machine that
-// holds the whole process for 2 s (audioStallAfter) stops the microphone loop
-// too, and capture_state is no_audio until that loop, which gets its turn
-// between looks, runs again.
+// red and capture_state capturing. It also fails t if something holds the
+// microphone loop for 100 looks in a row, 1 s or longer, with no new audio,
+// even if the recording goes on later. It counts looks, not time: a machine
+// that holds the whole process for 2 s (audioStallAfter) holds the looks too,
+// and capture_state is then no_audio until the loop runs again. A loop that
+// only lacks the CPU or the disk is not held (loopWaits), and one in the
+// microphone's own sleep between two buffers is not either. But t must see the
+// loop wait there at least once: if it cannot read the loop's state, no look
+// could ever count, so it fails.
 func (r *micRig) keepsRecording(t *testing.T) {
 	t.Helper()
+	const heldLooks = 100
 	before := r.recorded.bytes.Load()
-	for range 200 {
+	last, held, foundLooks, waitLooks := before, 0, 0, 0
+	look := func() {
+		t.Helper()
 		time.Sleep(10 * time.Millisecond)
+		resting := r.mic.resting.Load()
+		waits, found := r.mic.loopWaits()
+		if found {
+			foundLooks++
+		}
+		if waits {
+			waitLooks++
+		}
+		now := r.recorded.bytes.Load()
+		if now == last && waits && !resting {
+			held++
+		} else {
+			held = 0
+		}
+		last = now
+		if held == heldLooks {
+			t.Fatalf("something held the microphone loop for %d looks, 1 s or longer, and no audio reached the recording (%d bytes); light red=%t, capture_state=%q", held, now, r.device.isRed(), r.capture.captureState(r.mic))
+		}
 	}
-	watched := r.recorded.bytes.Load()
+	for range 200 {
+		look()
+	}
+	if waitLooks == 0 {
+		t.Fatalf("could not see the microphone loop's state: of 200 looks %d found its goroutine, and none saw it wait, as it does between two buffers", foundLooks)
+	}
+	watched := last
 	if watched == before {
 		t.Fatalf("no audio reached the recording for 2 s (%d bytes); light red=%t, capture_state=%q", watched, r.device.isRed(), r.capture.captureState(r.mic))
 	}
@@ -240,7 +309,7 @@ func (r *micRig) keepsRecording(t *testing.T) {
 		if r.recorded.bytes.Load() > watched && r.device.isRed() && r.capture.captureState(r.mic) == captureCapturing {
 			return
 		}
-		time.Sleep(10 * time.Millisecond)
+		look()
 	}
 	t.Fatalf("after 10 s more, %d bytes reached the recording since; light red=%t, capture_state=%q, want audio, red and capturing", r.recorded.bytes.Load()-watched, r.device.isRed(), r.capture.captureState(r.mic))
 }
