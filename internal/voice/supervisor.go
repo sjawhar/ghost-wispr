@@ -2822,7 +2822,13 @@ func (l *Loop) originFlushesLaterLocked(ex *loopExchange, row *loopRow) bool {
 			after = true
 			continue
 		}
-		if !after || !other.bound || other.deleted {
+		// Only an exchange whose flush will write. A flush abandons the
+		// runs of an exchange with no session, no rows, or no heard span
+		// (flushSaidLocked, abandonSaidLocked), and an abandoned flush
+		// never reaches the waiting run, which would then keep neither a
+		// row nor the status it was decided with.
+		if !after || !other.bound || other.deleted || other.talk.noRows ||
+			other.heardFrom.IsZero() || other.heardTo.IsZero() {
 			continue
 		}
 		for _, run := range other.said {
