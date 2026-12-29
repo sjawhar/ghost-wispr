@@ -300,6 +300,16 @@ func (s *worldStore) AddJoinedAgent(agent, title, id string, at time.Time, o sto
 	return s.JoinedStore.AddJoinedAgent(agent, title, id, at, o)
 }
 
+// AddJoinedAgentBeside is refused as AddJoinedAgent is. Without its own
+// method here the embedded store would serve it, and a JOIN past a
+// meeting's end would be the one write of the roster no world refuses.
+func (s *worldStore) AddJoinedAgentBeside(agent, title, beside string, at time.Time, o storage.MessageOrder) (bool, error) {
+	if err := s.refuse("AddJoinedAgentBeside", agent, beside); err != nil {
+		return false, err
+	}
+	return s.JoinedStore.AddJoinedAgentBeside(agent, title, beside, at, o)
+}
+
 func (s *worldStore) LeaveJoinedAgent(agent string, at time.Time, o storage.MessageOrder) (bool, error) {
 	if err := s.refuse("LeaveJoinedAgent", agent); err != nil {
 		return false, err
