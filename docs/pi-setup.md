@@ -2271,11 +2271,14 @@ recording is running; nobody has to agree to it. The Pi's release does not hold 
 to the Pi from a tailnet member device, in a checkout of the commit the Pi runs (its
 `/api/version`), with `recording-times.awk` and `pi-lib.sh`, which the driver reads beside itself
 (each `.env` it writes, and the restore's, goes in place with `pi-lib.sh`'s `durable_rename`, in the
-mode the `.env` has: "The release and its deploy set"):
+mode the `.env` has: "The release and its deploy set"), and with the request clip and fixture that
+`--step write-title` reads from a `clips` directory beside the driver:
 
 ```bash
 d=$(ssh ghost-wispr@ghost-wispr 'mktemp -d') &&
 scp deploy/pi/accept-voice.sh deploy/pi/recording-times.awk deploy/pi/pi-lib.sh "ghost-wispr@ghost-wispr:$d/" &&
+ssh ghost-wispr@ghost-wispr "mkdir -- '$d/clips'" &&
+scp deploy/pi/clips/file-title.wav deploy/pi/clips/file-title.json "ghost-wispr@ghost-wispr:$d/clips/" &&
 printf '%s\n' "$d"
 ```
 
@@ -2324,6 +2327,7 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    ```bash
    bash accept-voice.sh --step late-answer --question weather.wav --go-ahead go-ahead.wav
    bash accept-voice.sh --step write-acts --project SCRATCH --script writes.json
+   bash accept-voice.sh --step write-title --project SMOKE
    ```
 
    `late-answer` asks the web question once. It checks that the answer is held after the exchange
@@ -2353,6 +2357,16 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    Replace the recipient and project with a real person and a scratch project. Each write runs at
    once: for each clip the driver waits for the write's record row to leave `held`, fails on any
    status but `ok`, and reads the result back from Dispatch.
+
+   `write-title` plays one request that names a project and a title and says nothing more, and never
+   a second clip: the voice must file the issue without asking for a description. The clip,
+   `clips/file-title.wav`, says SMOKE, so run it with `--project SMOKE`. Once the exchange has ended,
+   the session's record must hold one `file_issue` row, `ok`, and no second one. The issue, read back
+   from Dispatch, must be the unit's own, hold the spoken title and a description, and have no
+   assignee and no route. A voice that answered the request and filed nothing fails the step, which
+   quotes what it said: that is the regression this step is for. `UNKNOWN` there means the voice
+   never answered at all, which is the rig, the vendor or the unit, not the filing. The exit closes
+   each issue the run filed and deletes its test session.
 4. Whatever the result, and on Ctrl-C, it pauses capture, stops the service, writes `.env` back
    byte for byte and the saved capture state it read, starts the service and checks it reads paused.
    With `--unit` ("Run a pull request's build") it does none of that: it puts capture back through
@@ -2360,9 +2374,9 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    Then unload the loopback: `sudo modprobe -r snd-aloop`.
 5. Each other check runs one step: `bash accept-voice.sh --step NAME ...`; `--help` lists the steps
    and what each needs. `exchange` and `ask-agent` run on GPT-Live, `pause-closes-vendors` on each
-   voice its `--engine` names (both by default), `write-acts` on the one voice its `--engine` names
-   (GPT-Live by default), and `wake-sound` and `playback-cancel` on the voice the unit's settings
-   pick. They need more inputs than the question:
+   voice its `--engine` names (both by default), `write-acts` and `write-title` on the one voice
+   their `--engine` names (GPT-Live by default), and `wake-sound` and `playback-cancel` on the
+   voice the unit's settings pick. They need more inputs than the question:
    - for `wake-sound`, `playback-cancel`, `ask-agent` and `pause-closes-vendors`, a USB microphone
      about 30 cm from the Jabra, named by `--rig-mic` (such as `plughw:CARD=Mic,DEV=0`). These
      steps play through the Jabra, so run them with the room empty. The step asks you to confirm
@@ -2373,7 +2387,9 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
      answer sound, then checks an unsolicited message from the test agent;
    - for `write-acts`, a scratch Dispatch project (`--project KEY`) and its JSON fixture of spoken
      clips (`--script FILE`); it writes only to that project, and `--help` gives the fixture's
-     fields.
+     fields;
+   - for `write-title`, the project its clip names (`--project SMOKE` for the clip the copy block
+     brings); `--script FILE` takes another fixture, for a clip that names another project.
 
    `reach` writes nothing on the unit, and `agent-send-state` sends it one message and writes
    nothing; the others restore it as in point 4. `agent-send-state` needs no clip and no rig
