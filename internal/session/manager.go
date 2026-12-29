@@ -49,8 +49,9 @@ type Manager struct {
 	sessionStarts                  int               // session starts under way
 	sessionSeq                     uint64            // settled session starts so far; each start's sequence number (SessionMark)
 	startIDs                       map[uint64]string // the last startIDsKept settled starts' ids, by sequence number (SessionOfStart)
-	filings                        uint64            // filing events so far: each settled session start, which takes the words that wait for the next session (SessionOfFiling)
+	filings                        uint64            // filing events so far: each settled session start, and each flush that stores in the current session the words filed for the next one, as after an end that failed (SessionOfFiling)
 	filedTo                        map[uint64]string // the last filingsKept filing events' sessions, by number (SessionOfFiling)
+	filedForNext                   bool              // a final's words were filed for the next session since the last filing event (MessageKeptOn, flushBuffer)
 	startsDone                     *sync.Cond        // signalled (with mu) when a session start finishes
 	endingSession                  bool              // an end of the current session is under way
 	endsDone                       *sync.Cond        // signalled (with mu) when an end of the session finishes, when endsRunning falls, and when a flush ends
@@ -240,6 +241,9 @@ func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (kep
 		m.timeCapturedLocked(stream, words)
 		m.buffer.AddWords(words)
 		filed = Filing{Session: m.filedInLocked(words), After: m.filings}
+		if filed.Session == "" {
+			m.filedForNext = true
+		}
 	}
 	m.mu.Unlock()
 	if kept == nil {
@@ -473,12 +477,12 @@ func (m *Manager) flushBuffer() error {
 		return nil
 	}
 	words := m.buffer.Flush()
+	var later []transcribe.Word
 	if m.endingSession && !m.capturePaused {
 		// The current session is ending, and its recording may be closed
 		// already: the words spoken after it closed wait for the next
 		// session, which its end opens (endCurrentSession), and whose
 		// recording holds them (holdPreroll).
-		var later []transcribe.Word
 		words, later = m.splitAtCloseLocked(words)
 		m.buffer.PutBack(later)
 	}
@@ -486,6 +490,14 @@ func (m *Manager) flushBuffer() error {
 	if len(segments) == 0 {
 		m.mu.Unlock()
 		return nil
+	}
+	if m.filedForNext && len(later) == 0 && m.sessionStarts == 0 && m.currentSessionID != "" {
+		// The words filed for the next session are among these, and go to the
+		// current one, as after an end that failed gave it back the words it
+		// left for the next: a filing event says so (SessionOfFiling). A start
+		// records its own event, and the words put back wait for the next
+		// start.
+		m.fileLocked(m.currentSessionID)
 	}
 	// The words are out of the buffer but not yet stored: an end of their
 	// session waits until they are before it writes the end (endSession), so
@@ -1353,11 +1365,11 @@ func (m *Manager) SettledSession() string {
 // the room's recent words with it, so the old meeting's end drops only its
 // own, and not the words that open the next meeting. MessageKeptOn calls it
 // in the hold that buffers the words, so no end or start comes between the
-// two. One later step can still move the words: an end that fails
-// (endSession) gives the current session back the words it left for the
-// next one, while the voice keeps them as the next session's. It must be
-// called with m.mu held, with at least one word; the recorder and the live
-// stream never take m.mu.
+// two. Words filed for the next session go where a filing event says
+// (SessionOfFiling): to the next start, or to the current session when a
+// flush stores them in it, as after an end that fails (endSession) gives it
+// back the words it left for the next one. It must be called with m.mu held,
+// with at least one word; the recorder and the live stream never take m.mu.
 func (m *Manager) filedInLocked(words []transcribe.Word) string {
 	if m.sessionStarts > 0 || m.currentSessionID == "" {
 		return ""
@@ -1493,11 +1505,14 @@ func (m *Manager) SessionOfStart(seq uint64) string {
 }
 
 // filingsKept is how many filing events SessionOfFiling can still name: far
-// more than come while the voice keeps a final, two minutes at most.
+// more than come while the voice keeps a final, two minutes at most. A flush
+// records one only while words filed for the next session wait.
 const filingsKept = 64
 
 // fileLocked records a filing event: the words that wait for the next
-// session go to session id. It must be called with m.mu held.
+// session go to session id, as its start settles (finishSessionStart), or as
+// a flush stores them in it, the current session (flushBuffer). It must be
+// called with m.mu held.
 func (m *Manager) fileLocked(id string) {
 	m.filings++
 	if m.filedTo == nil {
@@ -1506,6 +1521,7 @@ func (m *Manager) fileLocked(id string) {
 	m.filedTo[m.filings] = id
 	// In the counter's own wrapping arithmetic, as startIDs.
 	delete(m.filedTo, m.filings-filingsKept)
+	m.filedForNext = false
 }
 
 // SessionOfFiling is the session of the first filing event after the count
