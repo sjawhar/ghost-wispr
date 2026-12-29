@@ -1199,14 +1199,15 @@ func (w *world) restart() {
 }
 
 // joinRow is the row the JOIN that made j added, if the store has one: an
-// open row, or a row of one of the world's meetings.
+// open row, a row of one of the world's meetings, or a row that ended while
+// it waited for a meeting (JoinedAgentsOf("")).
 func (w *world) joinRow(j worldJoin) (storage.JoinedAgent, bool) {
 	rows, err := w.rig.store.OpenJoinedAgents()
 	if err != nil {
 		w.t.Fatal(err)
 	}
-	for _, m := range w.meetings {
-		of, err := w.rig.store.JoinedAgentsOf(m.id)
+	for _, id := range append([]string{""}, w.meetingIDs()...) {
+		of, err := w.rig.store.JoinedAgentsOf(id)
 		if err != nil {
 			w.t.Fatal(err)
 		}
@@ -1220,6 +1221,15 @@ func (w *world) joinRow(j worldJoin) (storage.JoinedAgent, bool) {
 	return storage.JoinedAgent{}, false
 }
 
+// meetingIDs are the ids of the world's meetings, in the order they began.
+func (w *world) meetingIDs() []string {
+	ids := make([]string, 0, len(w.meetings))
+	for _, m := range w.meetings {
+		ids = append(ids, m.id)
+	}
+	return ids
+}
+
 // joinCause names the fault of the world that explains why the join j heard
 // less of m than R1 and R3 promise, by the name the review of #348 gives
 // that finding; "" when the world injected nothing that does. A failed end
@@ -1228,6 +1238,9 @@ func (w *world) joinCause(j worldJoin, m *worldMeeting, before time.Time) string
 	row, found := w.joinRow(j)
 	if !found {
 		return " (N-e, its JOIN made no row of its own)"
+	}
+	if row.SessionID == "" && !row.LeftAt.IsZero() {
+		return fmt.Sprintf(" (its row ended unbound, %s, at %s)", row.LeaveReason, row.LeftAt.Format("15:04:05.000"))
 	}
 	if f := w.byID[row.SessionID]; f != nil && f != m {
 		switch {
