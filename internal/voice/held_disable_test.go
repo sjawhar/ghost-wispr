@@ -256,6 +256,10 @@ func TestRedGateClosesDuringReplyInsert(t *testing.T) {
 		t.Fatal(err)
 	}
 	eventually(t, "answer after red gate reopens", func() bool { return r.count("answer_chime") == 1 })
+	r.waitSounds() // a second answer sound logs only once it plays
+	if n := r.count("answer_chime"); n != 1 {
+		t.Fatalf("the redelivery played %d answer sounds, want one", n)
+	}
 	if !light.lit() {
 		t.Fatal("redelivery did not announce")
 	}
@@ -340,6 +344,10 @@ func TestUnannouncedReplyRedeliveryRequiresConsent(t *testing.T) {
 				t.Fatal(err)
 			}
 			eventually(t, "answer sound after consent", func() bool { return r.count("answer_chime") == 1 })
+			r.waitSounds() // a second answer sound logs only once it plays
+			if n := r.count("answer_chime"); n != 1 {
+				t.Fatalf("the consented redelivery played %d answer sounds, want one", n)
+			}
 			rows = heldRows(rec)
 			if len(rows) != 1 || rows[0].AnnouncedAt == nil || !light.lit() {
 				t.Fatalf("open gate did not announce the reply: %+v", rows)

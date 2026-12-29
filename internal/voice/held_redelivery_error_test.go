@@ -55,7 +55,10 @@ func TestReplyRedeliveryAfterAnnouncementClaimError(t *testing.T) {
 	if rows := heldRows(rec); len(rows) != 1 || rows[0].AnnouncedAt == nil {
 		t.Fatalf("retry did not persist the announcement marker: %+v", rows)
 	}
-	eventually(t, "answer sound after claim retry", func() bool { return r.count("answer_chime") == 1 })
+	r.waitSounds() // a second answer sound logs only once it plays
+	if n := r.count("answer_chime"); n != 1 {
+		t.Fatalf("claim retry played %d answer sounds, want one", n)
+	}
 	if !light.lit() || len(light.callsCopy()) != 1 {
 		t.Fatalf("claim retry did not announce once: %v", light.callsCopy())
 	}

@@ -236,15 +236,15 @@ func TestAJournalStalledAtItsCloseDropsWhatItHolds(t *testing.T) {
 // stayed blocked on the write for good after its Close (Sol's review of
 // #290), one more for every loop made.
 func TestLoopsClosedUnderAStalledJournalLeaveNoGoroutine(t *testing.T) {
-	// Not runParallel: it holds the process's journal worker, and counts the
-	// process's goroutines.
+	// Not runParallel: it holds the process's journal worker, and looks at
+	// the process's goroutines.
 	hold := newHeldWrites("stop")
 	defer hold.letGo()
 	timing := func(event, _ string, _ monoclock.Stamp, _ ...any) { hold.write(event) }
 	first := NewLoop(&LoopConfig{Timing: timing})
 	go first.Close() // its stop's timing line is the write that hangs
 	waitFor(t, hold.began, "control: the held write to begin")
-	before := runtime.NumGoroutine()
+	before := goroutineStacks()
 	start := time.Now()
 	var wg sync.WaitGroup
 	for range 20 {
@@ -254,18 +254,78 @@ func TestLoopsClosedUnderAStalledJournalLeaveNoGoroutine(t *testing.T) {
 	if took := time.Since(start); took > loopCloseWait+time.Second {
 		t.Fatalf("20 loops took %v to close beside each other, past loopCloseWait of %v", took, loopCloseWait)
 	}
-	// Close returns once each goroutine of a loop has counted itself out
-	// (loopGoroutines.exit), just before it returns, and NumGoroutine counts
-	// it until it has returned: wait for the count to come down. A goroutine
-	// that the held write holds never returns before this check, since the
-	// write returns only at letGo, which runs after it.
-	after := runtime.NumGoroutine()
-	for deadline := time.Now().Add(testWait); after > before && time.Now().Before(deadline); after = runtime.NumGoroutine() {
-		time.Sleep(time.Millisecond)
+	// A goroutine made since before is one the loops left, but for one that
+	// only returns: Close returns once each goroutine of its loop has counted
+	// itself out (loopGoroutines.exit), and wg.Wait once each of wg's has
+	// called Done, a few instructions before it returns. Wait for those; any
+	// other fails at once. A goroutine that the held write holds never
+	// returns before this check, since the write returns only at letGo,
+	// which runs after it.
+	for deadline := time.Now().Add(testWait); ; time.Sleep(time.Millisecond) {
+		var left, returning []string
+		for id, stack := range goroutineStacks() {
+			if _, old := before[id]; old {
+				continue
+			}
+			if onlyReturns(stack) {
+				returning = append(returning, stack)
+			} else {
+				left = append(left, stack)
+			}
+		}
+		if len(left) > 0 {
+			t.Fatalf("20 loops closed under a stalled journal left goroutines behind (%d):\n\n%s", len(left), strings.Join(left, "\n\n"))
+		}
+		if len(returning) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("goroutines that only return had not returned after %v (%d):\n\n%s", testWait, len(returning), strings.Join(returning, "\n\n"))
+		}
 	}
-	if after > before {
-		t.Fatalf("20 loops closed under a stalled journal left %d more goroutines (%d, then %d)", after-before, before, after)
+}
+
+// goroutineStacks is each goroutine's stack, as runtime.Stack writes it, by
+// the goroutine's id.
+func goroutineStacks() map[string]string {
+	buf := make([]byte, 64<<10)
+	n := runtime.Stack(buf, true)
+	for n == len(buf) {
+		buf = make([]byte, 2*len(buf))
+		n = runtime.Stack(buf, true)
 	}
+	stacks := make(map[string]string)
+	for _, s := range strings.Split(string(buf[:n]), "\n\n") {
+		id, _, _ := strings.Cut(strings.TrimPrefix(s, "goroutine "), " ")
+		stacks[id] = s
+	}
+	return stacks
+}
+
+// onlyReturns reports whether stack, one goroutine's as runtime.Stack writes
+// it, holds nothing but the goroutine's return: no frame but runtime and sync
+// ones, loopGoroutines' exit and the goroutine that spawn starts. It goes by
+// the frames' names, and errs towards a failure: a frame renamed is any other
+// frame, so a rename makes a right unit fail the test, not a broken one pass.
+func onlyReturns(stack string) bool {
+	for _, line := range strings.Split(stack, "\n")[1:] { // [0] is "goroutine N [state]:"
+		if line == "" || strings.HasPrefix(line, "\t") || strings.HasPrefix(line, "created by ") {
+			continue
+		}
+		args := strings.LastIndexByte(line, '(')
+		if args < 0 {
+			return false
+		}
+		switch fn := line[:args]; {
+		case strings.HasPrefix(fn, "runtime."), strings.HasPrefix(fn, "sync."):
+		case strings.HasSuffix(fn, "/voice.(*loopGoroutines).exit"),
+			strings.HasSuffix(fn, "/voice.(*loopGoroutines).idleIfDoneLocked"),
+			strings.HasSuffix(fn, "/voice.(*loopGoroutines).spawn.func1"):
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // stallFull holds the process's journal worker in a write of a, until
