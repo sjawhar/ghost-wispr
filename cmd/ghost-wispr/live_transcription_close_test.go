@@ -33,7 +33,7 @@ func (g *gatedManager) Message(mr *api.MessageResponse) error {
 
 // MessageKeptOn is the path the transcript callback takes when the manager
 // reports what its transcript keeps (keptMessager), so the gate sits here.
-func (g *gatedManager) MessageKeptOn(stream session.LiveStream, mr *api.MessageResponse) (*api.MessageResponse, string, error) {
+func (g *gatedManager) MessageKeptOn(stream session.LiveStream, mr *api.MessageResponse) (*api.MessageResponse, session.Filing, error) {
 	if !g.waited && len(mr.Channel.Alternatives) > 0 && mr.Channel.Alternatives[0].Transcript != "" {
 		g.waited = true
 		close(g.entered)

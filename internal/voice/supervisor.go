@@ -39,7 +39,11 @@ type LoopConfig struct {
 	// settled session: the session a start's sequence settles on.
 	SessionMark    func() (string, uint64)
 	SessionOfStart func(uint64) string
-	Waiting        WaitingLight
+	// SessionOfFiling is the session that takes the words the session
+	// manager filed for the next session, by the count of its filing events
+	// then (Transcript.FiledAfter): "" while that session is not known yet.
+	SessionOfFiling func(uint64) string
+	Waiting         WaitingLight
 	// Red reads the recording light and capture gate for answer sounds.
 	// A nil check fails closed.
 	Red func() bool
@@ -480,9 +484,12 @@ func (l *Loop) SessionStarted(sessionID string, seq uint64) {
 	l.mu.Lock()
 	defer l.unlock()
 	// The room's finals heard with no recorder session current opened this
-	// one, or came after the last one ended: they are this meeting's.
+	// one, or came after the last one ended: they are this meeting's. A
+	// final the session manager filed for the next session goes where its
+	// filing event says, which this start may not be.
+	l.fileWaitingLocked()
 	for i := range l.recent {
-		if l.recent[i].session == "" {
+		if l.recent[i].session == "" && !l.recent[i].waiting {
 			l.recent[i].session = sessionID
 		}
 	}
@@ -614,6 +621,7 @@ func (l *Loop) dropEndedSession(sessionID string) {
 	}
 	// Only the ended meeting's: the session manager runs its end hook after it
 	// let go of its lock, so the next meeting can have started and been heard.
+	l.fileWaitingLocked()
 	l.recent = slices.DeleteFunc(l.recent, func(t roomTurn) bool { return t.session == sessionID })
 	if l.savedFor == sessionID {
 		l.saved, l.savedFor = nil, ""
@@ -1173,6 +1181,7 @@ func (l *Loop) seedLocked(sessionID, in string) Seed {
 	if sessionID != "" && sessionID == l.savedFor {
 		saved = l.saved
 	}
+	l.fileWaitingLocked()
 	var recent []TurnText
 	for _, t := range l.recent {
 		if t.session != "" && t.session != in && l.cfg.Session != nil {
@@ -2936,9 +2945,14 @@ func (ex *loopExchange) dropHeard() {
 // its words are filed in (Transcript.FiledIn), else the one current then: ""
 // when they go to the next session, which takes them as it starts
 // (SessionStarted). A meeting's end drops only its own (dropEndedSession).
+// waiting: the session manager filed the words for the next session, and
+// its filing event after the count after names their session once it comes
+// (fileWaitingLocked), whatever order the session hooks run in.
 type roomTurn struct {
 	TurnText
 	session string
+	waiting bool
+	after   uint64
 }
 
 // keepRecentLocked keeps final t among the room's recent words, under the
@@ -2954,14 +2968,45 @@ func (l *Loop) keepRecentLocked(t *Transcript, now time.Time) {
 	if len(t.Words) > 0 {
 		speaker = t.Words[0].Speaker
 	}
-	session := l.sessionNow()
-	if t.Filed {
-		if t.FiledIn != "" && t.FiledIn != session && l.cfg.Session != nil {
-			return
-		}
-		session = t.FiledIn
+	turn := roomTurn{TurnText: TurnText{Speaker: speaker, Text: strings.TrimSpace(t.Text), At: now}}
+	if !t.Filed {
+		turn.session = l.sessionNow()
+		l.recent = append(l.recentLocked(now), turn)
+		return
 	}
-	l.recent = append(l.recentLocked(now), roomTurn{TurnText{Speaker: speaker, Text: strings.TrimSpace(t.Text), At: now}, session})
+	turn.session = t.FiledIn
+	if t.FiledIn == "" && l.cfg.SessionOfFiling != nil {
+		// The start that takes these words can settle, and its hook run,
+		// before the transcript callback hands this final on: the record of
+		// filing events, not the hook, names their session.
+		turn.waiting, turn.after = true, t.FiledAfter
+		l.fileTurnLocked(&turn)
+	}
+	// Read after the record: a session it names has settled by then.
+	if turn.session != "" && turn.session != l.sessionNow() && l.cfg.Session != nil {
+		return
+	}
+	l.recent = append(l.recentLocked(now), turn)
+}
+
+// fileTurnLocked gives waiting turn t the session its filing event names,
+// once that event has come (LoopConfig.SessionOfFiling).
+func (l *Loop) fileTurnLocked(t *roomTurn) {
+	if id := l.cfg.SessionOfFiling(t.after); id != "" {
+		t.session, t.waiting = id, false
+	}
+}
+
+// fileWaitingLocked gives each waiting room turn the session its filing
+// event names, once that event has come. Each reader of the turns' sessions
+// calls it first, so the order in which the session hooks run does not
+// change where the words go.
+func (l *Loop) fileWaitingLocked() {
+	for i := range l.recent {
+		if l.recent[i].waiting {
+			l.fileTurnLocked(&l.recent[i])
+		}
+	}
 }
 
 // recentLocked is the room's finals of the last recentKept.

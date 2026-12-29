@@ -470,13 +470,13 @@ type voiceListener interface {
 // of the socket that heard it and reports what of it its transcript keeps
 // (session.Manager.MessageKeptOn): words from before the latest pause are
 // dropped, and the voice reads exactly what is left. For a final it also
-// reports the session the words it keeps are filed in, decided in the step
-// that keeps them, so the voice keeps the room's recent words under that
-// session: the words that open the next meeting while the old one ends are
-// the next meeting's, and an end and a start that come before the voice
-// hears the final do not move the old meeting's words to the next.
+// reports where the words it keeps are filed, decided in the step that keeps
+// them, so the voice keeps the room's recent words under that session: the
+// words that open the next meeting while the old one ends are the next
+// meeting's, and an end and a start that come before the voice hears the
+// final do not move the old meeting's words to the next.
 type keptMessager interface {
-	MessageKeptOn(stream session.LiveStream, mr *api.MessageResponse) (kept *api.MessageResponse, filedIn string, err error)
+	MessageKeptOn(stream session.LiveStream, mr *api.MessageResponse) (kept *api.MessageResponse, filed session.Filing, err error)
 }
 
 // The build fails if the session manager stops reporting what its transcript
@@ -509,13 +509,13 @@ func (c transcriptCallback) Message(mr *api.MessageResponse) error {
 	if c.stream != nil {
 		stream = c.stream
 	}
-	var filed bool
-	var filedIn string
+	var filed session.Filing
+	var reported bool
 	switch manager := c.manager.(type) {
 	case nil:
 	case keptMessager:
-		kept, filedIn, err = manager.MessageKeptOn(stream, mr)
-		filed = true
+		kept, filed, err = manager.MessageKeptOn(stream, mr)
+		reported = true
 	default:
 		err = manager.Message(mr)
 	}
@@ -525,8 +525,8 @@ func (c transcriptCallback) Message(mr *api.MessageResponse) error {
 			heardAt = c.stream.CapturedAt
 		}
 		if t := voiceTranscript(kept, entered, func() (int, bool) { return closings, open }, heardAt); t != nil {
-			if filed && t.IsFinal {
-				t.Filed, t.FiledIn = true, filedIn
+			if reported && t.IsFinal {
+				t.Filed, t.FiledIn, t.FiledAfter = true, filed.Session, filed.After
 			}
 			c.voice.OnTranscript(t)
 		}
@@ -2003,6 +2003,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			session:     manager.SettledSession,
 			mark:        manager.SessionMark,
 			ofStart:     manager.SessionOfStart,
+			ofFiling:    manager.SessionOfFiling,
 			red:         func() bool { return hardware.voiceRed(capture, micStatus) },
 			notify:      hub.BroadcastVoiceEvent,
 			notice:      agents.notice,

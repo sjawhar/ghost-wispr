@@ -274,6 +274,7 @@ type voiceDeps struct {
 	session     func() string           // the recording session now, once its start is done ("" before)
 	mark        func() (string, uint64) // the settled session and the count of settled starts, together (SessionMark)
 	ofStart     func(uint64) string     // the id of the settled start with that sequence (SessionOfStart)
+	ofFiling    func(uint64) string     // the session that takes words filed for the next session, by the filing count then (SessionOfFiling)
 	red         func() bool             // the light reads red and audio passes the gate
 	notify      func(kind, sessionID string)
 	notice      func(context.Context, string, string, string) error
@@ -321,22 +322,23 @@ func startVoice(deps *voiceDeps) error {
 		return errors.New("the voice needs the speaker: set speaker_enabled")
 	}
 	deps.link.set(voice.NewLoop(&voice.LoopConfig{
-		Voice:          deps.live,
-		Enabled:        deps.enabled,
-		Tools:          deps.functions,
-		Recorder:       deps.recorder,
-		Tap:            deps.tap,
-		Output:         deps.output,
-		Detector:       transcript.New(deps.wakePhrases),
-		Session:        deps.session,
-		SessionMark:    deps.mark,
-		SessionOfStart: deps.ofStart,
-		Waiting:        deps.waiting,
-		Red:            deps.red,
-		Timing:         deps.timing,
-		Notify:         deps.notify,
-		Notice:         deps.notice,
-		Unheard:        deps.notices,
+		Voice:           deps.live,
+		Enabled:         deps.enabled,
+		Tools:           deps.functions,
+		Recorder:        deps.recorder,
+		Tap:             deps.tap,
+		Output:          deps.output,
+		Detector:        transcript.New(deps.wakePhrases),
+		Session:         deps.session,
+		SessionMark:     deps.mark,
+		SessionOfStart:  deps.ofStart,
+		SessionOfFiling: deps.ofFiling,
+		Waiting:         deps.waiting,
+		Red:             deps.red,
+		Timing:          deps.timing,
+		Notify:          deps.notify,
+		Notice:          deps.notice,
+		Unheard:         deps.notices,
 	}))
 	log.Printf("voice: ready (wake phrases %q; voice.enabled and voice.engine are read at each wake)", deps.wakePhrases)
 	return nil

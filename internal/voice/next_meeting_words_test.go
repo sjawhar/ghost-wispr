@@ -83,10 +83,10 @@ func seedTexts(l *Loop, sessionID string) []string {
 // meeting, which those words open: the session manager files them in the next
 // meeting, so the old meeting's end must not drop them from the room's recent
 // words. The loop is wired to a real session.Manager as main wires it
-// (Session: SettledSession), and each final reaches it with the session its
-// words are filed in (session.Manager.MessageKeptOn), as main's transcript
-// callback hands it on. The control hears the words after the old end. Found
-// by the tester's and the reviewer's probes at e8172e70.
+// (Session: SettledSession, SessionOfFiling), and each final reaches it with
+// where its words are filed (session.Manager.MessageKeptOn), as main's
+// transcript callback hands it on. The control hears the words after the old
+// end. Found by the tester's and the reviewer's probes at e8172e70.
 func TestTheWordsThatOpenTheNextMeetingDuringTheOldEndStayInItsVoiceContext(t *testing.T) {
 	const words = "Next meeting opens here."
 	const (
@@ -105,7 +105,7 @@ func TestTheWordsThatOpenTheNextMeetingDuringTheOldEndStayInItsVoiceContext(t *t
 			l := NewLoop(&LoopConfig{
 				Recorder: db, Clock: clock, Detector: transcript.New([]string{"Wispr"}),
 				Enabled: func() bool { return true },
-				Session: manager.SettledSession,
+				Session: manager.SettledSession, SessionOfFiling: manager.SessionOfFiling,
 			})
 			defer l.Close()
 			// The manager runs its start hook in its own goroutine. The test
@@ -146,7 +146,7 @@ func TestTheWordsThatOpenTheNextMeetingDuringTheOldEndStayInItsVoiceContext(t *t
 			}
 			startHookRan(old)
 			hear := func() {
-				kept, filedIn, err := manager.MessageKeptOn(nil, finalOf(t, strings.Fields(words)...))
+				kept, filed, err := manager.MessageKeptOn(nil, finalOf(t, strings.Fields(words)...))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -154,7 +154,7 @@ func TestTheWordsThatOpenTheNextMeetingDuringTheOldEndStayInItsVoiceContext(t *t
 					t.Fatal("control: the manager kept nothing of the result for the voice")
 				}
 				l.OnTranscript(&Transcript{Text: words, IsFinal: true, SpeechFinal: true, GateOpen: true, At: clock.Now(),
-					Words: []Word{{Text: words, At: clock.Now()}}, Filed: true, FiledIn: filedIn})
+					Words: []Word{{Text: words, At: clock.Now()}}, Filed: true, FiledIn: filed.Session, FiledAfter: filed.After})
 			}
 			if mode != gateOpen {
 				manager.PauseCapture()
