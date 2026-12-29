@@ -487,3 +487,115 @@ func TestTwentyJoinsAtOnceLeaveOneOpenRow(t *testing.T) {
 		t.Error("control: a second open join inserted straight into the table was not refused")
 	}
 }
+
+// uncheckedJoins is the id of each join the store lists as bound and not
+// checked, in order.
+func uncheckedJoins(t *testing.T, store *SQLiteStore) []int64 {
+	t.Helper()
+	rows, err := store.UncheckedJoinedAgents()
+	if err != nil {
+		t.Fatalf("list the unchecked bindings: %v", err)
+	}
+	ids := make([]int64, 0, len(rows))
+	for i := range rows {
+		ids = append(ids, rows[i].ID)
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// TestABindingIsUncheckedFromItsBindUntilItsCheck fails if a join bound to a
+// recorder session is not listed unchecked from its bind until a check marks
+// it, across a reopen and after its join ended, or if a mark for another
+// session, or an unbind, leaves the list as it was. The roster reads the
+// agent of each unchecked binding until an answer from Envoy checks it, so a
+// restart between must not lose it. It breaks if AddJoinedAgent or
+// BindJoinedAgent marks a binding checked, if UncheckedJoinedAgents lists
+// only open joins or ignores the mark, if CheckJoinedAgent marks a join bound
+// to another session, and if UnbindJoinedAgent leaves the join listed.
+func TestABindingIsUncheckedFromItsBindUntilItsCheck(t *testing.T) {
+	runParallel(t)
+	path := filepath.Join(t.TempDir(), "joined.db")
+	store, err := openTestStore(path)
+	if err != nil {
+		t.Fatalf("open the store: %v", err)
+	}
+	joined := addJoin(t, store, "agent-one", "Agent One", "s1", joinStarted)
+	waiting := addJoin(t, store, "agent-two", "Agent Two", "", joinStarted)
+	unbound := addJoin(t, store, "agent-three", "Agent Three", "s1", joinStarted)
+	if got, want := uncheckedJoins(t, store), []int64{joined, unbound}; !slices.Equal(got, want) {
+		t.Fatalf("after the JOINs the unchecked bindings are %v; want %v: a join that waits has no binding", got, want)
+	}
+	if bound, err := store.BindJoinedAgent(waiting, "s1"); err != nil || !bound {
+		t.Fatalf("binding join %d reported bound %t (%v); want true", waiting, bound, err)
+	}
+	ended := joinStarted.Add(time.Hour)
+	if err := store.EndJoinedAgent(joined, ended, LeaveMeetingEnded, nil); err != nil {
+		t.Fatalf("end join %d: %v", joined, err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close the store: %v", err)
+	}
+
+	store, err = openTestStore(path)
+	if err != nil {
+		t.Fatalf("open the store again: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	all := []int64{joined, waiting, unbound}
+	if got := uncheckedJoins(t, store); !slices.Equal(got, all) {
+		t.Fatalf("after the bind, the end and a reopen the unchecked bindings are %v; want %v", got, all)
+	}
+	if err := store.CheckJoinedAgent(joined, "s2"); err != nil {
+		t.Fatalf("mark join %d checked for s2: %v", joined, err)
+	}
+	if got := uncheckedJoins(t, store); !slices.Equal(got, all) {
+		t.Errorf("a mark of join %d for s2, a session it is not bound to, left the unchecked bindings %v; want %v", joined, got, all)
+	}
+	if err := store.CheckJoinedAgent(joined, "s1"); err != nil {
+		t.Fatalf("mark join %d checked: %v", joined, err)
+	}
+	if _, err := store.UnbindJoinedAgent(unbound, "s1", ended); err != nil {
+		t.Fatalf("unbind join %d: %v", unbound, err)
+	}
+	if got, want := uncheckedJoins(t, store), []int64{waiting}; !slices.Equal(got, want) {
+		t.Errorf("after the mark of join %d and the unbind of join %d the unchecked bindings are %v; want %v", joined, unbound, got, want)
+	}
+}
+
+// TestAnUnbindTakesOnlyItsSessionsJoinAndClearsWhatItOwes fails if
+// UnbindJoinedAgent changes a join bound to another recorder session, or
+// leaves the join it unbinds owed a last pointer: a round would send that
+// pointer to an agent that went away, naming no meeting. It breaks if the
+// unbind loses its session_id = ? or stops clearing the owed columns.
+// (RosterTester3's survivors unbind-any-session and unbind-keeps-owed, round
+// 13.)
+func TestAnUnbindTakesOnlyItsSessionsJoinAndClearsWhatItOwes(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	id := addJoin(t, store, "agent-one", "Agent One", "s1", joinStarted)
+	ended := joinStarted.Add(time.Hour)
+	last := OwedPointer{SinceMs: 1000, ToMs: 4321, Lines: 5}
+	if err := store.EndJoinedAgent(id, ended, LeaveMeetingEnded, &last); err != nil {
+		t.Fatalf("end join %d: %v", id, err)
+	}
+	gone := joinStarted.Add(-time.Hour)
+	if unbound, err := store.UnbindJoinedAgent(id, "s2", gone); err != nil || unbound {
+		t.Fatalf("unbinding join %d from s2 reported %t (%v); want false: it listens to s1", id, unbound, err)
+	}
+	if join := joinRow(t, store, "s1", id); join.Owed == nil || !join.LeftAt.Equal(ended) {
+		t.Errorf("after an unbind from s2 the join is %v; want it unchanged, left at %s and owed its last pointer",
+			describeJoins([]JoinedAgent{join}), ended.Format(time.RFC3339))
+	}
+	if unbound, err := store.UnbindJoinedAgent(id, "s1", gone); err != nil || !unbound {
+		t.Fatalf("unbinding join %d from s1 reported %t (%v); want true", id, unbound, err)
+	}
+	join := joinRow(t, store, "", id)
+	if join.Owed != nil || !join.LeftAt.Equal(gone) || join.LeaveReason != LeaveSessionGone {
+		t.Errorf("the unbound join is %v; want it left at %s for %q, owing nothing",
+			describeJoins([]JoinedAgent{join}), gone.Format(time.RFC3339), LeaveSessionGone)
+	}
+	if owing, err := store.JoinedAgentsOwedAPointer(); err != nil || len(owing) != 0 {
+		t.Errorf("after the unbind the joins owed a last pointer are %v, %v; want none", describeJoins(owing), err)
+	}
+}
