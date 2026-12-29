@@ -26,6 +26,25 @@ func addJoin(t *testing.T, store *SQLiteStore, agent, title, sessionID string, a
 	return openJoin(t, store, agent).ID
 }
 
+// landCursor moves join id's cursor to toMs of recorder session sessionID
+// through the two writes that remain: a flight is stored on the row and then
+// landed. Since the stored flight is the only record of a send, this is the
+// only way a cursor moves, and a test that wants a join to have read up to a
+// point says so here rather than writing since_ms behind the design's back.
+// The flight begins at the join's current cursor, so the ranges tile with no
+// gap, as a join's live pointers must.
+func landCursor(t *testing.T, store *SQLiteStore, id int64, sessionID string, toMs int64) {
+	t.Helper()
+	since := joinRow(t, store, sessionID, id).SinceMs
+	flight := PointerFlight{SinceMs: since, ToMs: toMs, Lines: 1}
+	if stored, err := store.StoreJoinedAgentFlight(id, sessionID, flight); err != nil || !stored {
+		t.Fatalf("store the flight that moves join %d's cursor to %d ms: stored %t, %v", id, toMs, stored, err)
+	}
+	if landed, err := store.LandJoinedAgentPointer(id, sessionID, since, toMs); err != nil || !landed {
+		t.Fatalf("land the pointer that moves join %d's cursor to %d ms: landed %t, %v", id, toMs, landed, err)
+	}
+}
+
 // openJoin is agent's open join; it fails unless the agent has one.
 func openJoin(t *testing.T, store *SQLiteStore, agent string) JoinedAgent {
 	t.Helper()
@@ -296,28 +315,29 @@ func TestAnEndOfAJoinedAgentWithAnUnknownReasonChangesNothing(t *testing.T) {
 	}
 }
 
-// TestAnEndedJoinedAgentTakesNoPointerCursorOrBinding fails if a pointer
-// noted after the join ended moves its cursor, or a binding after it ended
-// gives it a recorder session: a round that read the join before it ended
-// must change nothing. It breaks if NoteJoinedAgentPointer or
-// BindJoinedAgent loses its left_at IS NULL.
-func TestAnEndedJoinedAgentTakesNoPointerCursorOrBinding(t *testing.T) {
+// TestAnEndedJoinedAgentKeepsItsCursorAndTakesNoBinding fails if a binding
+// made after the join ended gives it a recorder session, or if the end moves
+// the cursor the join's last landed pointer set: a round that read the join
+// before it ended must change nothing. It breaks if BindJoinedAgent loses
+// its left_at IS NULL.
+//
+// It no longer holds that an ended join takes no cursor. The landing write
+// reaches an ended join on purpose (ruling V1: no left_at IS NULL), so that
+// a join whose meeting ended while its send was out does not keep that
+// flight for ever; TestAPointerLandsOnAJoinWhoseMeetingEndedWhileItsSendWasOut
+// holds that rule, in the opposite direction.
+func TestAnEndedJoinedAgentKeepsItsCursorAndTakesNoBinding(t *testing.T) {
 	runParallel(t)
 	store := newTestSQLiteStore(t)
 	listening := addJoin(t, store, "agent-one", "Agent One", "s1", joinStarted)
 	waiting := addJoin(t, store, "agent-two", "Agent Two", "", joinStarted)
-	if err := store.NoteJoinedAgentPointer(listening, 1500); err != nil {
-		t.Fatalf("note the pointer of join %d: %v", listening, err)
-	}
+	landCursor(t, store, listening, "s1", 1500)
 	ended := joinStarted.Add(time.Hour)
 	if err := store.EndJoinedAgent(listening, ended, LeaveMeetingEnded, nil); err != nil {
 		t.Fatalf("end join %d: %v", listening, err)
 	}
 	if err := store.EndJoinedAgent(waiting, ended, LeaveSessionGone, nil); err != nil {
 		t.Fatalf("end join %d: %v", waiting, err)
-	}
-	if err := store.NoteJoinedAgentPointer(listening, 9000); err != nil {
-		t.Fatalf("note a pointer of the ended join %d: %v", listening, err)
 	}
 	if bound, err := store.BindJoinedAgent(waiting, "s2"); err != nil || bound {
 		t.Fatalf("binding the ended join %d reported bound %t (%v); want false: an ended join is no row to bind", waiting, bound, err)
@@ -341,9 +361,7 @@ func TestABoundJoinedAgentKeepsItsRecorderSessionAndCursor(t *testing.T) {
 	if bound, err := store.BindJoinedAgent(id, "s1"); err != nil || !bound {
 		t.Fatalf("binding join %d reported bound %t (%v); want true", id, bound, err)
 	}
-	if err := store.NoteJoinedAgentPointer(id, 2500); err != nil {
-		t.Fatalf("note the pointer of join %d: %v", id, err)
-	}
+	landCursor(t, store, id, "s1", 2500)
 	if bound, err := store.BindJoinedAgent(id, "s2"); err != nil || bound {
 		t.Fatalf("binding join %d again reported bound %t (%v); want false: it already listens to s1", id, bound, err)
 	}
@@ -418,9 +436,7 @@ func TestAJoinWhileAnEndedMeetingsJoinIsOpenAddsNothingUntilItIsSettled(t *testi
 	runParallel(t)
 	store := newTestSQLiteStore(t)
 	first := addJoin(t, store, "agent-one", "Agent One", "s1", joinStarted)
-	if err := store.NoteJoinedAgentPointer(first, 4321); err != nil {
-		t.Fatalf("note the pointer of join %d: %v", first, err)
-	}
+	landCursor(t, store, first, "s1", 4321)
 	second := joinStarted.Add(time.Hour)
 	added, err := store.AddJoinedAgent("agent-one", "Agent One", "s2", second, MessageOrder{})
 	if err != nil {
@@ -755,9 +771,7 @@ func TestALandingThatDoesNotNameTheStoredFlightChangesNothing(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newTestSQLiteStore(t)
 			id := addJoin(t, store, "agent-one", "Agent One", "s1", joinStarted)
-			if err := store.NoteJoinedAgentPointer(id, 1000); err != nil {
-				t.Fatalf("note the pointer of join %d: %v", id, err)
-			}
+			landCursor(t, store, id, "s1", 1000)
 			if tc.stored {
 				if stored, err := store.StoreJoinedAgentFlight(id, "s1", flight); err != nil || !stored {
 					t.Fatalf("store the flight of join %d: stored %t, %v; want it stored", id, stored, err)
