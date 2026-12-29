@@ -115,6 +115,48 @@ func TestFiledInNamesTheSessionTheFlushGivesTheWords(t *testing.T) {
 	}
 }
 
+// TestTheEndOfASessionLowersNoFloorAResumeRaised fails if the end of a session
+// (raiseFloorToCloseLocked) sets the floor to where its recording closed when
+// a resume raised it higher (ResumeCapture): Deepgram's late final for audio
+// spoken after the close and before the pause then gets through, though the
+// resume drops every word from before the pause. The recording closed at 6 s
+// into the stream, capture went on to 9 s, paused and resumed there, and 1 s
+// more was captured before the end was done. The control has no resume: the
+// end's floor is the close.
+func TestTheEndOfASessionLowersNoFloorAResumeRaised(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		resume bool
+		starts []float64
+		kept   bool
+	}{
+		{name: "a word after the close and before the pause", resume: true, starts: []float64{7.5}},
+		{name: "control: a word after the resume", resume: true, starts: []float64{9.25}, kept: true},
+		{name: "control, no resume: a word before the close", starts: []float64{5}},
+		{name: "control, no resume: a word after the close", starts: []float64{7.5}, kept: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &closedRecorder{closed: true, since: 3 * time.Second}
+			m := NewManager(nil, rec, nil, nil, NewDetector(time.Hour), 0)
+			m.mu.Lock()
+			m.stream = countStream{captured: 9 * time.Second}
+			m.mu.Unlock()
+			if tc.resume {
+				m.ResumeCapture()
+			}
+			m.mu.Lock()
+			m.stream = countStream{captured: 10 * time.Second}
+			rec.since = 4 * time.Second
+			m.raiseFloorToCloseLocked()
+			kept := m.afterFloorLocked(m.stream, resultAt(t, tc.starts...)) != nil
+			m.mu.Unlock()
+			if kept != tc.kept {
+				t.Errorf("after the end, a final at %v s was kept %v, want %v", tc.starts, kept, tc.kept)
+			}
+		})
+	}
+}
+
 // TestTheFilingRecordNamesTheSessionThatStoresTheWordsAFailedEndLeftForTheNext
 // fails if the session the filing record names for words heard while an end
 // seals their session (SessionOfFiling), after the close, is not the session
