@@ -18,6 +18,7 @@ func TestRecordKeptRecording(t *testing.T) {
 		if err := store.CreateSession(id, time.Date(2026, 11, 6, 14, 9, 30, 0, time.UTC)); err != nil {
 			t.Fatal(err)
 		}
+		withALine(t, store, id) // a meeting: the start would discard one with no line and no raw recording
 	}
 	if _, err := store.RecoverStaleSessions(t.TempDir(), ""); err != nil {
 		t.Fatal(err)
@@ -94,6 +95,7 @@ func TestRecordKeptRecordingRecordsNothingWhenThePlaceFails(t *testing.T) {
 	if err := store.CreateSession(id, time.Date(2026, 11, 6, 14, 9, 30, 0, time.UTC)); err != nil {
 		t.Fatal(err)
 	}
+	withALine(t, store, id) // a meeting: the start would discard one with no line and no raw recording
 	if _, err := store.RecoverStaleSessions(t.TempDir(), ""); err != nil {
 		t.Fatal(err)
 	}
