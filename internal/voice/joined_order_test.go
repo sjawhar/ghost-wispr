@@ -552,16 +552,16 @@ func TestAJoinWhoseHeldLeaveFailsIsRefused(t *testing.T) {
 	rig.noPointerOfSess1("JOIN 3, whose held LEAVE 2 failed at its drop again, was refused")
 }
 
-// failSecondOrderRead is the store with the second read of an agent's order
-// failing: a JOIN's own read passes, and the read for its held LEAVE fails.
-type failSecondOrderRead struct {
+// orderReads is the store counting the reads of an agent's order, with the
+// read numbered fail (from 1) failing; fail 0 fails none.
+type orderReads struct {
 	JoinedStore
-	reads int
+	fail, reads int
 }
 
-func (s *failSecondOrderRead) JoinOrderOf(agent string) (storage.MessageOrder, error) {
+func (s *orderReads) JoinOrderOf(agent string) (storage.MessageOrder, error) {
 	s.reads++
-	if s.reads == 2 {
+	if s.reads == s.fail {
 		return storage.MessageOrder{}, errEnvoyDown
 	}
 	return s.JoinedStore.JoinOrderOf(agent)
@@ -569,17 +569,35 @@ func (s *failSecondOrderRead) JoinOrderOf(agent string) (storage.MessageOrder, e
 
 // TestAJoinWhoseHeldLeavesOrderReadFailsIsRefused fails if a JOIN goes on
 // when the read of the order for the held LEAVE it applies first fails.
+// A JOIN reads the agent's order before it asks the registry for the title
+// (joinApplies), again under the roster's lock (appliesLocked), and then for
+// the held LEAVE: the last of its three reads. The reads are counted first
+// with every read answered, so a JOIN that makes another read fails that
+// control, and no other read takes the failure in the held LEAVE's place.
 // (RosterTester2's probe, 3242e396.)
 func TestAJoinWhoseHeldLeavesOrderReadFailsIsRefused(t *testing.T) {
 	runParallel(t)
+	clean := newJoinRig(t, "")
+	clean.owedLastPointerAndRefusedLeave()
+	count := &orderReads{JoinedStore: clean.rounds}
+	clean.roster.cfg.Store = count
+	err := clean.roster.deliver(context.Background(), joinText, "agent-1", onStreamA(3))
+	clean.roster.cfg.Store = clean.rounds
+	if err != nil {
+		t.Fatalf("control: JOIN 3 with every order read answered: %v", err)
+	}
+	if count.reads != 3 {
+		t.Fatalf("control: JOIN 3 made %d order reads, want 3: its own two, then its held LEAVE's", count.reads)
+	}
+
 	rig := newJoinRig(t, "")
 	rig.owedLastPointerAndRefusedLeave()
-	step := &failSecondOrderRead{JoinedStore: rig.rounds}
+	step := &orderReads{JoinedStore: rig.rounds, fail: count.reads}
 	rig.roster.cfg.Store = step
-	err := rig.roster.deliver(context.Background(), joinText, "agent-1", onStreamA(3))
+	err = rig.roster.deliver(context.Background(), joinText, "agent-1", onStreamA(3))
 	rig.roster.cfg.Store = rig.rounds
-	if step.reads < 2 {
-		t.Fatalf("JOIN 3 made %d order reads, want the second, its held LEAVE's, to fail", step.reads)
+	if step.reads != count.reads {
+		t.Fatalf("JOIN 3 made %d order reads, want %d, the last, its held LEAVE's, failing", step.reads, count.reads)
 	}
 	if err == nil {
 		t.Error("JOIN 3, whose held LEAVE 2's order read failed, was taken as delivered")
