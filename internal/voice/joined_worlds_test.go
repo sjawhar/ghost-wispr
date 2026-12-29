@@ -892,9 +892,13 @@ func (w *world) deliver(m worldMail) {
 }
 
 // start starts a meeting, a test session if test. One in seven starts of a
-// meeting fails: the recorder cannot open its recording, so the manager ends
-// the row it made at once, and one in four of those ends fails too, which
-// leaves the row active and current to nobody (session.Manager.startSession).
+// real meeting fails: the recorder cannot open its recording, so the manager
+// discards the row it made — a session whose recording never started is no
+// meeting, so it is discarded and not ended (session.Manager.startSession)
+// — and one in four of those discards fails too, which leaves the row
+// active and current to nobody. The next start's recovery retires such a
+// row as discarded too, as it left no close time and no recording
+// (storage.SQLiteStore.RecoverStaleSessions).
 func (w *world) start(test bool) {
 	m := &worldMeeting{id: fmt.Sprintf("m%02d", len(w.meetings)+1), test: test, start: w.clockNow()}
 	w.meetings = append(w.meetings, m)
@@ -906,14 +910,14 @@ func (w *world) start(test bool) {
 		}
 		if w.rng.IntN(4) == 0 {
 			m.orphan = true
-			w.say("the start of %s failed, and so did the end of its row: it stays active", m.id)
+			w.say("the start of %s failed, and so did the discard of its row: it stays active", m.id)
 			return
 		}
 		m.end = w.clockNow()
-		if err := w.rig.store.EndSession(m.id, m.end, "", ""); err != nil {
+		if err := w.rig.store.DiscardSession(m.id); err != nil {
 			w.t.Fatal(err)
 		}
-		w.say("the start of %s failed: its row ended at once", m.id)
+		w.say("the start of %s failed: its row was discarded at once", m.id)
 		return
 	}
 	if test {
@@ -1156,13 +1160,16 @@ func (w *world) restart() {
 		w.say("the start's recovery ended %s", m.id)
 		w.endJoinsOf(m)
 	}
+	// A failed start's active row has no close time, no recording and no
+	// line, so the start's recovery retires it as discarded, not ended
+	// (storage.SQLiteStore.endStaleSession).
 	for _, m := range w.meetings {
 		if m.orphan && m.end.IsZero() {
 			m.end = w.clockNow()
-			if err := w.rig.store.EndSession(m.id, m.end, "", ""); err != nil {
+			if err := w.rig.store.DiscardSession(m.id); err != nil {
 				w.t.Fatal(err)
 			}
-			w.say("the start's recovery ended the active row of %s", m.id)
+			w.say("the start's recovery discarded the active row of %s", m.id)
 		}
 	}
 	w.rig.roster = w.newRoster()
