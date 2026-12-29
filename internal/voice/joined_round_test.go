@@ -319,8 +319,8 @@ type failingStep struct {
 var failingCalls = map[string]string{
 	"lines":  "the lines could not be read",
 	"forget": "the owed pointer could not be forgotten",
-	"cursor": "the row could not be written",
-	"raise":  "the last pointer could not be raised",
+	"cursor": "the pointer Envoy holds could not be recorded",
+	"flight": "the pointer could not be written before its send",
 	"leave":  "the leave could not be recorded",
 	"join":   "the join could not be recorded",
 	"order":  "the order of the agent's joins could not be read",
@@ -376,18 +376,29 @@ func (s *failingStep) ForgetOwedPointer(id int64) error {
 	return s.JoinedStore.ForgetOwedPointer(id)
 }
 
-func (s *failingStep) NoteJoinedAgentPointer(id, toMs int64) error {
+func (s *failingStep) LandJoinedAgentPointer(id int64, sessionID string, sinceMs, toMs int64) (bool, error) {
 	if err := s.fails("cursor"); err != nil {
-		return err
-	}
-	return s.JoinedStore.NoteJoinedAgentPointer(id, toMs)
-}
-
-func (s *failingStep) ReplaceOwedPointer(id int64, was, now storage.OwedPointer) (bool, error) {
-	if err := s.fails("raise"); err != nil {
 		return false, err
 	}
-	return s.JoinedStore.ReplaceOwedPointer(id, was, now)
+	return s.JoinedStore.LandJoinedAgentPointer(id, sessionID, sinceMs, toMs)
+}
+
+func (s *failingStep) StoreJoinedAgentFlight(id int64, sessionID string, flight storage.PointerFlight) (bool, error) {
+	if err := s.fails("flight"); err != nil {
+		return false, err
+	}
+	return s.JoinedStore.StoreJoinedAgentFlight(id, sessionID, flight)
+}
+
+// agentWork is what a round would send to agent now, planned as planAgent
+// plans it: the flight each of its joins still owes, and the pointer behind
+// it.
+func (r *joinRig) agentWork(agent string) []pointer {
+	r.t.Helper()
+	recording, upTo := r.roster.recording(), r.roster.rangeCap()
+	r.roster.mu.Lock()
+	defer r.roster.mu.Unlock()
+	return r.roster.agentWorkLocked(agent, recording, upTo)
 }
 
 func (s *failingStep) LeaveJoinedAgent(agent string, at time.Time, order storage.MessageOrder) (bool, error) {
@@ -697,7 +708,7 @@ func TestALastPointerSentMeanwhileHoldsBackNoPointerBehindIt(t *testing.T) {
 			next := rig.say("sess-2", "another meeting")
 			rig.clock.Advance(time.Second)
 
-			items := rig.roster.planRound(rig.roster.recording(), rig.roster.rangeCap(), nil)
+			items := rig.agentWork("agent-1")
 			if len(items) != 2 {
 				t.Fatalf("control: the round planned %d pointers, want the last pointer of sess-1 and the live one of sess-2", len(items))
 			}
@@ -705,7 +716,7 @@ func TestALastPointerSentMeanwhileHoldsBackNoPointerBehindIt(t *testing.T) {
 				rig.roster.SessionEnded(context.Background(), "sess-1")
 			}
 			before := len(rig.envoy.to("agent-1"))
-			rig.roster.sendItems(context.Background(), items)
+			rig.roster.sendAgent(context.Background(), "agent-1", items)
 
 			stored := rig.envoy.to("agent-1")
 			want := 2
