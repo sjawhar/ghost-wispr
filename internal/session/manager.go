@@ -1135,20 +1135,28 @@ func (m *Manager) RefineSession(ctx context.Context, sessionID, audioPath string
 // for a pending refinement; failed, it offers one. The write is fenced by the
 // session's transcript generation, which a deletion moves together with the
 // refinement's (storage.SQLiteStore.UpdateRefinementAtGeneration).
+//
+// The limit: when the store refuses that write too, the refinement is left
+// pending, not running and not marked. The next start's recovery owes it
+// nothing, and the page offers it no Retry, so nothing runs it again. The
+// store keeps no sign of it, since the row reads as one on a unit with no
+// batch transcriber: the error this returns and the record it logs are all
+// that name it.
 func (m *Manager) failUnmarkedRefinement(sessionID string, markErr error) error {
 	err := fmt.Errorf("refine session %s: record that its refinement is owed: %w", sessionID, markErr)
 	generation, failErr := m.store.DeletionGeneration(sessionID)
 	if failErr == nil {
 		failErr = m.store.UpdateRefinementAtGeneration(sessionID, "", storage.RefinementFailed, "", generation)
 	}
-	if failErr != nil {
-		m.batchLogger.Error("failed to mark refinement failed", "operation", "refine_session", "session_id", sessionID, "error", failErr)
-		return errors.Join(err, fmt.Errorf("record its refinement failed: %w", failErr))
-	}
-	m.batchLogger.Error("batch refinement not started: it could not be recorded as owed, so it is failed, for a person's Retry", "operation", "refine_session", "session_id", sessionID, "error", markErr)
 	if m.hub != nil {
 		m.hub.BroadcastSessionComponentStatus(sessionID, "refinement", storage.ComponentStatusError, fmt.Sprintf("Batch refinement failed for session %s", sessionID))
 	}
+	if failErr != nil {
+		err = errors.Join(err, fmt.Errorf("record its refinement failed: %w", failErr))
+		m.batchLogger.Error("batch refinement not started, and the store refused to record it failed: it stays pending, which no start retries and the page offers no Retry for; only this record names it", "operation", "refine_session", "session_id", sessionID, "error", err)
+		return err
+	}
+	m.batchLogger.Error("batch refinement not started: it could not be recorded as owed, so it is failed, for a person's Retry", "operation", "refine_session", "session_id", sessionID, "error", markErr)
 	return err
 }
 
