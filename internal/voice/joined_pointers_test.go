@@ -1105,6 +1105,108 @@ func TestAWaitingJoinOfAnAgentGoneBeforeTheMeetingIsNeverBoundToIt(t *testing.T)
 	}
 }
 
+// TestAJoinBoundBeforeAnyAnswerIsUnboundAfterItsMeetingEnded fails if a page
+// lists an agent for a meeting that began after it went away, when no round
+// read the agent before its join was bound, and the meeting ended, with the
+// join's last pointer stored, before one did. Envoy stores a send to a
+// session that is gone, so that last pointer counts as stored, and the row
+// is then neither open nor owed one: no round read its agent or checked the
+// binding. The join must end unbound, an hour after the agent's last
+// registration, once a round reads the agent. agent-2, which is live, is the
+// control: sess-1 lists it. It breaks if bindWaitingLocked or Join does not
+// keep the binding for an answer to check, if the round does not read its
+// agent, and if applyGone checks only the rows it still acts on.
+// (RosterTester2's probes and RosterReviewer3, round 13.)
+func TestAJoinBoundBeforeAnyAnswerIsUnboundAfterItsMeetingEnded(t *testing.T) {
+	runParallel(t)
+	endsUnanswered := func(t *testing.T, rig *joinRig) {
+		t.Helper()
+		rig.say("sess-1", "the bridge holds")
+		rig.clock.Advance(30 * time.Second)
+		rig.say("sess-1", "the bridge still holds")
+		rig.endWrite("sess-1")
+		if err := rig.roster.SessionSealed("sess-1"); err != nil {
+			t.Fatalf("SessionSealed: %v", err)
+		}
+		rig.roster.SessionEnded(t.Context(), "sess-1")
+		for _, a := range rig.joins() {
+			if a.Agent == "agent-1" && (a.SessionID != "sess-1" || a.LeftAt.IsZero() || a.Owed != nil) {
+				t.Fatalf("control: after the end agent-1's join is %+v; want it bound to sess-1, ended, owing nothing", a)
+			}
+		}
+	}
+	checkUnbound := func(t *testing.T, rig *joinRig, seen time.Time) {
+		t.Helper()
+		rig.clock.Advance(time.Minute)
+		rig.round() // the answer: gone, last seen three hours before sess-1 began
+		live := false
+		for _, listed := range rig.listed("sess-1") {
+			switch listed.Agent {
+			case "agent-2":
+				live = true
+			case "agent-1":
+				t.Errorf("sess-1 lists agent-1 (left %s for %q), which Envoy last saw at %s, three hours before sess-1 began",
+					listed.LeftAt.Format(time.RFC3339), listed.LeaveReason, seen.Format(time.RFC3339))
+			}
+		}
+		if !live {
+			t.Error("control: sess-1 does not list agent-2, which is live")
+		}
+		for _, a := range rig.joins() {
+			if a.Agent == "agent-1" && (a.SessionID != "" || a.LeaveReason != storage.LeaveSessionGone || !a.LeftAt.Equal(seen.Add(time.Hour))) {
+				t.Errorf("agent-1's join is %+v; want it ended unbound for %q at %s", a, storage.LeaveSessionGone, seen.Add(time.Hour).Format(time.RFC3339))
+			}
+		}
+	}
+
+	t.Run("the registry did not answer for the agent", func(t *testing.T) {
+		rig := newJoinRig(t, "")
+		registry := &silentRegistry{joinEnvoy: rig.envoy, agent: "agent-1"}
+		rig.roster.cfg.Envoy = registry
+		rig.join("agent-1")
+		rig.join("agent-2")
+		seen := rig.clock.Now().Add(-3 * time.Hour)
+		rig.envoy.gone("agent-1", seen)
+		registry.silent.Store(true)
+		rig.clock.Advance(time.Second)
+		rig.record("sess-1")
+		rig.round() // no answer for agent-1: the round binds its waiting join
+		endsUnanswered(t, rig)
+		registry.silent.Store(false)
+		checkUnbound(t, rig, seen)
+	})
+	t.Run("a JOIN Envoy brought late bound to the meeting recording", func(t *testing.T) {
+		rig := newJoinRig(t, "")
+		rig.join("agent-2")
+		seen := rig.clock.Now().Add(-3 * time.Hour)
+		rig.envoy.gone("agent-1", seen)
+		rig.record("sess-1")
+		// Sent before agent-1 went away, and brought now: rig.join would
+		// register it live again.
+		if err := rig.roster.deliver(context.Background(), joinText, "agent-1", storage.MessageOrder{}); err != nil {
+			t.Fatalf("the late JOIN from agent-1: %v", err)
+		}
+		endsUnanswered(t, rig)
+		checkUnbound(t, rig, seen)
+	})
+	t.Run("the round after a restart read nobody, as Envoy was not open", func(t *testing.T) {
+		first := newJoinRig(t, "")
+		first.join("agent-1")
+		first.join("agent-2")
+		rig := first.restart()
+		rig.clock.Advance(4 * time.Hour)
+		seen := rig.clock.Now().Add(-3 * time.Hour)
+		rig.envoy.gone("agent-1", seen)
+		rig.envoy.lives("agent-2", "agent agent-2")
+		rig.closeEnvoy()
+		rig.round() // the unit's Envoy session is not open: the round reads nobody
+		rig.openEnvoy()
+		rig.record("sess-1")
+		endsUnanswered(t, rig) // the sealed hook binds the waiting joins with no answer
+		checkUnbound(t, rig, seen)
+	})
+}
+
 // TestAnAgentThatStoppedKeepsItsJoinForAnHour fails if a join ends as soon
 // as Envoy has no live session for its agent, or not once the hour after
 // its last registration has passed. An agent that stops cleanly deletes its
