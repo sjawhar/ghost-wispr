@@ -175,7 +175,7 @@ func (m *measurement) measureOnScratch(index int) string {
 // the deletion. *storage.SQLiteStore is one.
 type scratchStore interface {
 	CreateSession(id string, startedAt time.Time) error
-	EndSession(id string, endedAt time.Time, audioPath, queueEvent string) error
+	EndSession(id string, endedAt time.Time, audioPath, queueEvent string, opts ...storage.EndOption) error
 	ClaimRefinement(id, audioPath string) (generation int, claimed bool, err error)
 	PublishRefinementAtGeneration(sessionID, transcript, model string, words []storage.RefinedWord, segments []storage.RefinedSegment, generation int) (int, error)
 	StoredSegments(sessionID string) ([]storage.StoredSegment, error)
