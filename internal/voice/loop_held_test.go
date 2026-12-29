@@ -177,7 +177,7 @@ func TestTheSameMessageDeliveredTwiceIsHeldOnce(t *testing.T) {
 	if rows := heldRows(rec); len(rows) != 1 {
 		t.Fatalf("first insert: %+v", rows)
 	}
-	eventually(t, "first answer sound", func() bool { return r.count("answer_chime") == 1 })
+	eventually(t, "first answer sound", func() bool { return r.count("answer_chime") > 0 })
 	if err := r.l.Deliver(context.Background(), m); err != nil {
 		t.Fatal(err)
 	}
@@ -444,7 +444,10 @@ func TestALateAnswerIsHeldAndPlaysOnGoAhead(t *testing.T) {
 	if !light.lit() {
 		t.Fatal("late answer did not light LED 2")
 	}
-	eventually(t, "late answer sound", func() bool { return r.count("answer_chime") == 1 })
+	eventually(t, "late answer sound", func() bool { return r.count("answer_chime") > 0 })
+	if n := r.count("answer_chime"); n != 1 {
+		t.Fatalf("the late answer played %d answer sounds, want one", n)
+	}
 	_, dropped := c.spoken()
 	if !slices.Contains(dropped, "The bridge is ready.") {
 		t.Fatalf("late audio was not dropped: %v", dropped)

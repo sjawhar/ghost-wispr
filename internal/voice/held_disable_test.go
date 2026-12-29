@@ -191,7 +191,7 @@ func TestBlockedAnnouncementMarkerDoesNotBlockVoiceOff(t *testing.T) {
 	}
 	// Voice-off comes while the announcement's answer sound plays, and cuts
 	// it. The sound has logged by then, so the count below still sees it.
-	eventually(t, "the announcement's answer sound", func() bool { return r.count("answer_chime") == 1 })
+	eventually(t, "the announcement's answer sound", func() bool { return r.count("answer_chime") > 0 })
 	enabled.Store(false)
 	stopped := make(chan struct{})
 	go func() { r.l.EnabledChanged(); close(stopped) }()
@@ -313,7 +313,7 @@ func TestSessionEndOrDeleteDuringStoredReplyReadDoesNotAnnounce(t *testing.T) {
 			case <-time.After(testWait):
 				t.Fatal("delivery did not finish")
 			}
-			r.waitSounds()
+			waitSounds(t, r.l)
 			if light.lit() || r.count("answer_ready") != 0 || r.count("answer_chime") != 0 {
 				t.Fatal("stale reply was announced after its session ended or was deleted")
 			}

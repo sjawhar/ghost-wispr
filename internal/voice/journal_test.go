@@ -255,16 +255,15 @@ func TestLoopsClosedUnderAStalledJournalLeaveNoGoroutine(t *testing.T) {
 		t.Fatalf("20 loops took %v to close beside each other, past loopCloseWait of %v", took, loopCloseWait)
 	}
 	// A goroutine made since before that leftBehind reports is one the loops
-	// left: it fails at once. Any other only returns or waits in the standard
-	// library: Close returns once each goroutine of its loop has counted
-	// itself out (loopGoroutines.exit), and wg.Wait once each of wg's has
-	// called Done, a few instructions before it returns. Wait for those up to
-	// testWait, and then fail, so a goroutine left for good always fails. This
-	// cannot see a standard function given straight to spawn that returns late
-	// but within testWait. A goroutine that the held write holds never returns
-	// before this check: the write returns only at letGo, which runs after it.
+	// left: it fails at once. Any other is on its way out: Close returns once
+	// each goroutine of its loop has counted itself out (loopGoroutines.exit),
+	// and wg.Wait once each of wg's has called Done, a few instructions before
+	// it returns. A busy machine can stop it there, so wait for those up to
+	// testWait, and then fail. A goroutine that the held write holds never
+	// returns before this check: the write returns only at letGo, which runs
+	// after it.
 	for deadline := time.Now().Add(testWait); ; time.Sleep(time.Millisecond) {
-		var left, waiting []string
+		var left, leaving []string
 		for id, stack := range goroutineStacks() {
 			if _, old := before[id]; old {
 				continue
@@ -272,17 +271,17 @@ func TestLoopsClosedUnderAStalledJournalLeaveNoGoroutine(t *testing.T) {
 			if leftBehind(stack) {
 				left = append(left, stack)
 			} else {
-				waiting = append(waiting, stack)
+				leaving = append(leaving, stack)
 			}
 		}
 		if len(left) > 0 {
 			t.Fatalf("20 loops closed under a stalled journal left goroutines behind (%d):\n\n%s", len(left), strings.Join(left, "\n\n"))
 		}
-		if len(waiting) == 0 {
+		if len(leaving) == 0 {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("20 loops closed under a stalled journal left goroutines behind, in the standard library after %v (%d):\n\n%s", testWait, len(waiting), strings.Join(waiting, "\n\n"))
+			t.Fatalf("20 loops closed under a stalled journal left goroutines behind, still running after %v (%d):\n\n%s", testWait, len(leaving), strings.Join(leaving, "\n\n"))
 		}
 	}
 }
@@ -305,14 +304,15 @@ func goroutineStacks() map[string]string {
 }
 
 // leftBehind reports whether stack, one goroutine's as runtime.Stack writes
-// it, holds a frame of this module other than a loop goroutine's way out
-// (loopGoroutines' exit and idleIfDoneLocked, and the function that spawn
-// starts, with the call it defers), or was created by a function of this
-// module other than spawn. The package's only other go statement starts the
-// process's journal worker, which runs before the loops. It goes by the
-// functions' names, and errs towards a failure: a renamed way out or spawn
-// is any other function of the module, so a rename makes a right unit fail
-// the test, not a broken one pass.
+// it, waits for something, as in a sleep or on a channel or a lock; holds a
+// frame of this module other than a loop goroutine's way out (loopGoroutines'
+// exit and idleIfDoneLocked, and the function that spawn starts, with the call
+// it defers); or was created by a function of this module other than spawn. A
+// goroutine on its way out waits for nothing: it is running or runnable. The
+// package's only other go statement starts the process's journal worker, which
+// runs before the loops. The frames go by the functions' names, and err
+// towards a failure: a renamed way out or spawn is any other function of the
+// module, so a rename makes a right unit fail the test, not a broken one pass.
 func leftBehind(stack string) bool {
 	const module = "github.com/sjawhar/ghost-wispr/"
 	const way = module + "internal/voice.(*loopGoroutines)."
@@ -320,7 +320,12 @@ func leftBehind(stack string) bool {
 		return fn == way+"exit" || fn == way+"idleIfDoneLocked" ||
 			fn == way+"spawn.func1" || strings.HasPrefix(fn, way+"spawn.func1.")
 	}
-	for _, line := range strings.Split(stack, "\n")[1:] { // [0] is "goroutine N [state]:"
+	head, frames, _ := strings.Cut(stack, "\n") // "goroutine 7 [chan receive, 2 minutes]:"
+	_, state, _ := strings.Cut(head, "[")
+	if state = state[:max(0, strings.IndexAny(state, ",]"))]; state != "running" && state != "runnable" {
+		return true
+	}
+	for _, line := range strings.Split(frames, "\n") {
 		if line == "" || strings.HasPrefix(line, "\t") {
 			continue
 		}
