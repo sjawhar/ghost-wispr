@@ -70,7 +70,7 @@ type SessionStore interface {
 	DeletedSessionAudio() ([]storage.DeletedSessionAudio, error)
 	ClearDeletedSessionAudio(id string) error
 	DeleteSession(id, audioDir string) (string, error)
-	MergeSessions(newID string, sourceIDs []string, startedAt, endedAt time.Time) error
+	MergeSessions(newID string, sourceIDs []string, startedAt, endedAt time.Time, opts ...storage.EndOption) error
 	Search(query string, opts storage.SearchOptions) ([]storage.SearchResult, error)
 	AggregateSessions(opts storage.AggregateOptions) (storage.AggregateResult, error)
 	GetEventsSince(cursor int64, limit int) ([]storage.StoredEvent, error)
@@ -942,7 +942,7 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("choose merged session id: %v", err))
 			return
 		}
-		if err := store.MergeSessions(newID, body.SessionIDs, earliest, latest); err != nil {
+		if err := store.MergeSessions(newID, body.SessionIDs, earliest, latest, refinementOwed(controls)...); err != nil {
 			if errors.Is(err, storage.ErrMergeReplacementPending) || errors.Is(err, storage.ErrMergeSessionActive) || errors.Is(err, storage.ErrMergeSourceUnavailable) || errors.Is(err, storage.ErrMergeSessionExists) || errors.Is(err, storage.ErrSessionAudioPending) {
 				writeJSONError(w, http.StatusConflict, err.Error())
 				return
@@ -1068,7 +1068,7 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 				slog.Error("choose auto-merge session id", "group", group, "error", err)
 				continue
 			}
-			if err := store.MergeSessions(newID, group, earliest, latest); err != nil {
+			if err := store.MergeSessions(newID, group, earliest, latest, refinementOwed(controls)...); err != nil {
 				slog.Error("auto-merge failed", "group", group, "error", err)
 				continue
 			}
@@ -1737,6 +1737,21 @@ func cosineSimilarity(a, b []float32) float32 {
 	}
 
 	return float32(dot / (math.Sqrt(normA) * math.Sqrt(normB)))
+}
+
+// refinementOwed is what a write that leaves a session's refinement pending
+// records about it: with a recording, on a unit that refines one
+// (ControlHooks.RefinesRecordings), the refinement is owed to the next
+// start, and the write marks it in its own statement
+// (storage.OwesRefinement), so a process exit or a stop before the app
+// claims it leaves it the next start's automatic retry. An app that refines
+// no recording, or says nothing, owes none: the refinement stays pending
+// with no retry, as every refinement does on such a unit.
+func refinementOwed(controls *ControlHooks) []storage.EndOption {
+	if controls == nil || controls.RefinesRecordings == nil || !controls.RefinesRecordings() {
+		return nil
+	}
+	return []storage.EndOption{storage.OwesRefinement}
 }
 
 func nextMergedSessionID(store SessionStore, earliest time.Time) (string, error) {

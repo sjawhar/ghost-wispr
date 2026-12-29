@@ -59,6 +59,11 @@ func wireStoreWork(hooks *server.ControlHooks, w *storeWork) {
 	}
 	hooks.Resummarize = resummarizeUntilStop(w.manager, w.store, w.summarizer, w.hub, w.publishSummaryReady)
 	hooks.OnSessionMerged = mergedSessionHook(w.manager, w.store, w.summarizer, w.hub, w.publishSummaryReady, w.deletion.retryRefinement, w.recordMergedRefinementFailure)
+	// The merge route's write leaves the merged session's refinement
+	// pending, and OnSessionMerged claims it only after that write commits:
+	// this says whether the write marks that refinement owed to the next
+	// start, so a stop in between leaves it an automatic retry.
+	hooks.RefinesRecordings = w.manager.RefinesRecordings
 	hooks.EndSession = w.manager.ForceEndSession
 	hooks.StartSession = w.manager.ManualStartSession
 	hooks.StopSession = w.manager.StopSession
