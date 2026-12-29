@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"maps"
 	"math"
 	"net/url"
 	"strings"
@@ -198,10 +197,6 @@ type JoinedAgents struct {
 	// out of order, is not the agent's newest word. It is held in memory, so
 	// a restart forgets it.
 	leaving map[string]storage.MessageOrder
-	// answers is Envoy's newest answer for each agent the roster acts on,
-	// which the rounds read (noteAnswers) and the sealed hook binds by,
-	// since it may not read the registry itself (goneBeforeLocked).
-	answers map[string]envoy.SessionInfo
 }
 
 // raise is a last pointer moved on in memory: the range its row holds, and
@@ -220,7 +215,6 @@ func NewJoinedAgents(cfg *JoinedAgentsConfig) *JoinedAgents {
 		landed:  map[int64]pointer{},
 		sending: map[int64]bool{},
 		leaving: map[string]storage.MessageOrder{},
-		answers: map[string]envoy.SessionInfo{},
 	}
 	if roster.cfg.Logf == nil {
 		roster.cfg.Logf = log.Printf
@@ -572,7 +566,11 @@ func (r *JoinedAgents) sealMeeting(sessionID string) error {
 	defer r.mu.Unlock()
 	// The hook binds a waiting join only to a meeting that has ended: one
 	// that records is the rounds' to bind, and its range is not fixed here.
-	r.bindWaitingLocked("")
+	// It reads no registry and has no answer to bind by, so it binds every
+	// waiting join whose meeting has ended; the round that next reads the
+	// agents checks each binding, and unbinds a join whose agent went away
+	// before its meeting began (checkBindingsLocked).
+	r.bindWaitingLocked("", nil)
 	unsettled, err := r.sweepEndedMeetingsLocked()
 	if err != nil {
 		return err
@@ -594,7 +592,7 @@ func (r *JoinedAgents) sealMeeting(sessionID string) error {
 		if a.SessionID != "" {
 			continue
 		}
-		meeting, err := r.meetingForLocked(a, "")
+		meeting, err := r.meetingForLocked(a, "", nil)
 		if err != nil {
 			return err
 		}
@@ -711,8 +709,7 @@ func (r *JoinedAgents) Round(ctx context.Context) {
 	recording := r.recording()
 	upTo := r.rangeCap()
 	answered := reading()
-	r.noteAnswers(answered)
-	items := r.planRound(recording, upTo)
+	items := r.planRound(recording, upTo, answered)
 	r.sendItems(ctx, r.applyGone(items, answered))
 }
 
@@ -738,10 +735,13 @@ type work struct {
 // it listened to before the first pointer of the next one, and in the same
 // round: a last pointer that was owed must not push a stored line of the
 // next meeting past the 75 s R3 gives it.
-func (r *JoinedAgents) planRound(recording string, upTo int64) []work {
+//
+// It binds each waiting join by answered, the answers this round read from
+// the registry, and by no other (bindWaitingLocked).
+func (r *JoinedAgents) planRound(recording string, upTo int64, answered map[string]envoy.SessionInfo) []work {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.bindWaitingLocked(recording)
+	r.bindWaitingLocked(recording, answered)
 	owed, err := r.owedLocked()
 	if err != nil {
 		return nil
@@ -1391,7 +1391,7 @@ func (r *JoinedAgents) applyGone(items []work, answered map[string]envoy.Session
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	rows, _ := r.joinedRowsLocked()
+	rows := r.joinedRowsLocked()
 	gone := map[string]bool{}
 	for i := range rows {
 		a := &rows[i]
@@ -1433,8 +1433,8 @@ func (r *JoinedAgents) applyGone(items []work, answered map[string]envoy.Session
 // unchecked rows: a row is one from its bind until a check is done) against
 // its agent's answer, when this round read one, and unbinds the join when its
 // agent went away before the meeting began, so no page lists it there. The
-// sealed hook binds by the answers of the last round, an agent with no answer
-// is bound, and a JOIN binds to the meeting recording; the join may then end,
+// sealed hook binds with no answer at all, a round binds an agent whose read
+// failed, and a JOIN binds to the meeting recording; the join may then end,
 // and its last pointer be stored, before a round reads the agent, and a
 // restart may come between. The agent's last registration says when it went
 // away: an answer with none cannot place that before the meeting, and the
@@ -1500,51 +1500,26 @@ func (r *JoinedAgents) unbindLocked(a *storage.JoinedAgent, at time.Time) {
 	}
 }
 
-// noteAnswers keeps each agent's newest answer from Envoy, which the sealed
-// hook binds a waiting join by, since it may not read the registry itself
-// (goneBeforeLocked). An agent whose read failed keeps the answer before it;
-// one the roster no longer acts on is forgotten.
-func (r *JoinedAgents) noteAnswers(answered map[string]envoy.SessionInfo) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	maps.Copy(r.answers, answered)
-	rows, err := r.joinedRowsLocked()
-	if err != nil {
-		return
-	}
-	joined := map[string]bool{}
-	for i := range rows {
-		joined[rows[i].Agent] = true
-	}
-	for agent := range r.answers {
-		if !joined[agent] {
-			delete(r.answers, agent)
-		}
-	}
-}
-
 // joinedRowsLocked are the joins the roster still acts on: those open and
 // those owed a last pointer. A join owed one has ended, so no row is in both
-// sets. With a failed read it reports the error beside the rows it read: none
-// when the open joins could not be read, the open ones alone when the owed
-// ones could not.
-func (r *JoinedAgents) joinedRowsLocked() ([]storage.JoinedAgent, error) {
+// sets.
+func (r *JoinedAgents) joinedRowsLocked() []storage.JoinedAgent {
 	rows, err := r.open()
 	if err != nil {
-		return nil, err
+		return nil
 	}
 	owed, err := r.owedLocked()
 	if err != nil {
-		return rows, err
+		return rows
 	}
-	return append(rows, owed...), nil
+	return append(rows, owed...)
 }
 
 // joinedAgentsLocked are the agents of those rows, and of each binding no
 // answer has checked (checkBindingsLocked), each once: an agent owed the end
 // of one meeting and joined to the next is one Envoy read, not two.
 func (r *JoinedAgents) joinedAgentsLocked() []string {
-	rows, _ := r.joinedRowsLocked()
+	rows := r.joinedRowsLocked()
 	var agents []string
 	seen := map[string]bool{}
 	add := func(agent string) {
@@ -1589,11 +1564,15 @@ func (r *JoinedAgents) goneAt(info envoy.SessionInfo) (time.Time, bool) {
 	return at, true
 }
 
-// goneBeforeLocked reports whether Envoy's newest word of agent says it went
-// away before at, or went away at a time Envoy did not give: a meeting that
-// began then is one it could not hear.
-func (r *JoinedAgents) goneBeforeLocked(agent string, at time.Time) bool {
-	info, read := r.answers[agent]
+// goneBeforeLocked reports whether Envoy's answer for agent in answered says
+// the agent went away before at, or went away at a time Envoy did not give:
+// a meeting that began then is one it could not hear.
+//
+// The answers are the ones the caller read for this bind, and no others: an
+// answer kept past the round that read it refused the bind of an agent that
+// had gone away, come back, and joined again (R-B2).
+func (r *JoinedAgents) goneBeforeLocked(answered map[string]envoy.SessionInfo, agent string, at time.Time) bool {
+	info, read := answered[agent]
 	if !read {
 		return false
 	}
@@ -1610,7 +1589,10 @@ func (r *JoinedAgents) goneBeforeLocked(agent string, at time.Time) bool {
 // Envoy session was closed, would otherwise pass the agent unheard and
 // unnamed, and the agent would hear the meeting after it instead, which it
 // never joined.
-func (r *JoinedAgents) bindWaitingLocked(recording string) {
+//
+// It binds by answered, the answers of the round that calls it; the sealed
+// hook reads no registry and passes none (goneBeforeLocked).
+func (r *JoinedAgents) bindWaitingLocked(recording string, answered map[string]envoy.SessionInfo) {
 	open, err := r.open()
 	if err != nil {
 		return
@@ -1622,7 +1604,7 @@ func (r *JoinedAgents) bindWaitingLocked(recording string) {
 		if a.SessionID != "" {
 			continue
 		}
-		meeting, err := r.meetingForLocked(a, recording)
+		meeting, err := r.meetingForLocked(a, recording, answered)
 		if err != nil {
 			r.cfg.Logf("voice: %v", err)
 			continue
@@ -1670,15 +1652,15 @@ func (r *JoinedAgents) bindWaitingLocked(recording string) {
 // A meeting the store holds as recording is taken only when it is the one
 // recording now (recording): an end under way leaves its session so in the
 // store until it writes the end, and a JOIN made then waits for the next
-// meeting. A meeting that began after the agent went away, by Envoy's newest
-// word of it, is none either: a page never lists an agent for a meeting it
-// could not hear (goneBeforeLocked).
-func (r *JoinedAgents) meetingForLocked(a *storage.JoinedAgent, recording string) (storage.Session, error) {
+// meeting. A meeting that began after the agent went away, by the answer
+// answered holds for it, is none either: a page never lists an agent for a
+// meeting it could not hear (goneBeforeLocked).
+func (r *JoinedAgents) meetingForLocked(a *storage.JoinedAgent, recording string, answered map[string]envoy.SessionInfo) (storage.Session, error) {
 	session, found, err := r.cfg.Store.FirstSessionNotEndedBy(a.JoinedAt)
 	if err != nil {
 		return storage.Session{}, fmt.Errorf("read the meeting the join of %s made at %s listens to: %w", a.Agent, a.JoinedAt.Format(time.RFC3339Nano), err)
 	}
-	if !found || (session.EndedAt == nil && session.ID != recording) || r.goneBeforeLocked(a.Agent, session.StartedAt) {
+	if !found || (session.EndedAt == nil && session.ID != recording) || r.goneBeforeLocked(answered, a.Agent, session.StartedAt) {
 		return storage.Session{}, nil
 	}
 	return session, nil
