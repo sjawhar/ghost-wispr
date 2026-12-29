@@ -60,8 +60,8 @@ func joinRow(t *testing.T, store *SQLiteStore, sessionID string, id int64) Joine
 }
 
 // describeJoins is each join as text, for a comparison and for a failure
-// message: a %v of a join prints the address of the pointer it is owed, not
-// that pointer's range.
+// message: a %v of a join prints the addresses of the pointer it is owed and
+// of the one whose send is out, not their ranges.
 func describeJoins(joins []JoinedAgent) []string {
 	described := make([]string, 0, len(joins))
 	for i := range joins {
@@ -70,12 +70,16 @@ func describeJoins(joins []JoinedAgent) []string {
 		if join.Owed != nil {
 			owed = fmt.Sprintf("%d to %d ms, %d lines", join.Owed.SinceMs, join.Owed.ToMs, join.Owed.Lines)
 		}
+		flight := "nothing"
+		if join.Flight != nil {
+			flight = fmt.Sprintf("%d to %d ms, %d lines, over %t", join.Flight.SinceMs, join.Flight.ToMs, join.Flight.Lines, join.Flight.Ended)
+		}
 		left := "still open"
 		if !join.LeftAt.IsZero() {
 			left = fmt.Sprintf("left %s for %q", join.LeftAt.Format(time.RFC3339), join.LeaveReason)
 		}
-		described = append(described, fmt.Sprintf("join %d of %s %q in %q, joined %s, %s, since %d ms, owed %s",
-			join.ID, join.Agent, join.Title, join.SessionID, join.JoinedAt.Format(time.RFC3339), left, join.SinceMs, owed))
+		described = append(described, fmt.Sprintf("join %d of %s %q in %q, joined %s, %s, since %d ms, owed %s, a flight of %s",
+			join.ID, join.Agent, join.Title, join.SessionID, join.JoinedAt.Format(time.RFC3339), left, join.SinceMs, owed, flight))
 	}
 	return described
 }
@@ -597,5 +601,288 @@ func TestAnUnbindTakesOnlyItsSessionsJoinAndClearsWhatItOwes(t *testing.T) {
 	}
 	if owing, err := store.JoinedAgentsOwedAPointer(); err != nil || len(owing) != 0 {
 		t.Errorf("after the unbind the joins owed a last pointer are %v, %v; want none", describeJoins(owing), err)
+	}
+}
+
+// TestAStoredFlightIsReadWithItsJoinAndSurvivesARestart fails if the flight
+// written before a send is not read back with its join, if its fields are
+// not the ones written, or if it is lost when the unit stops between the
+// send and its answer: the row is the only record of a flight, and whichever
+// sender runs next for the agent rebuilds the same key and the same message
+// from it. The join with nothing out is the control: a flight read where
+// none was written would name lines to an agent waiting for none. It breaks
+// if the flight columns are not written, not listed or not scanned.
+func TestAStoredFlightIsReadWithItsJoinAndSurvivesARestart(t *testing.T) {
+	runParallel(t)
+	path := filepath.Join(t.TempDir(), "joined.db")
+	store, err := openTestStore(path)
+	if err != nil {
+		t.Fatalf("open the store: %v", err)
+	}
+	sending := addJoin(t, store, "agent-one", "Agent One", "s1", joinStarted)
+	quiet := addJoin(t, store, "agent-two", "Agent Two", "s1", joinStarted)
+	flight := PointerFlight{SinceMs: 1000, ToMs: 4321, Lines: 5}
+	if stored, err := store.StoreJoinedAgentFlight(sending, "s1", flight); err != nil || !stored {
+		t.Fatalf("store the flight of join %d: stored %t, %v; want it stored", sending, stored, err)
+	}
+	if join := joinRow(t, store, "s1", sending); join.Flight == nil || *join.Flight != flight {
+		t.Errorf("the join is %v; want a flight of %d to %d ms, %d lines",
+			describeJoins([]JoinedAgent{join}), flight.SinceMs, flight.ToMs, flight.Lines)
+	}
+	if join := joinRow(t, store, "s1", quiet); join.Flight != nil {
+		t.Errorf("control: the join with no send out is %v; want no flight", describeJoins([]JoinedAgent{join}))
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close the store: %v", err)
+	}
+
+	store, err = openTestStore(path)
+	if err != nil {
+		t.Fatalf("open the store again: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if join := joinRow(t, store, "s1", sending); join.Flight == nil || *join.Flight != flight {
+		t.Errorf("after the restart the join is %v; want a flight of %d to %d ms, %d lines",
+			describeJoins([]JoinedAgent{join}), flight.SinceMs, flight.ToMs, flight.Lines)
+	}
+	if join := joinRow(t, store, "s1", quiet); join.Flight != nil {
+		t.Errorf("control: after the restart the join with no send out is %v; want no flight", describeJoins([]JoinedAgent{join}))
+	}
+}
+
+// TestAFlightIsStoredOnAnEndedJoinAndNotForAnotherMeeting fails if the
+// flight of the last pointer, which goes after the join ended, is refused, or
+// if a flight is stored for a meeting the join no longer listens to: a
+// stored flight names its meeting through the row, so one written after an
+// unbind would rebuild the key of a meeting the row no longer names, and
+// nothing would clear it. It breaks if the write takes a left_at IS NULL, and
+// if it loses its session_id.
+func TestAFlightIsStoredOnAnEndedJoinAndNotForAnotherMeeting(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	ending := addJoin(t, store, "agent-one", "Agent One", "s1", joinStarted)
+	unbound := addJoin(t, store, "agent-two", "Agent Two", "s1", joinStarted)
+	ended := joinStarted.Add(time.Hour)
+	last := OwedPointer{SinceMs: 1000, ToMs: 4321, Lines: 5}
+	if err := store.EndJoinedAgent(ending, ended, LeaveMeetingEnded, &last); err != nil {
+		t.Fatalf("end join %d: %v", ending, err)
+	}
+	flight := PointerFlight{SinceMs: 1000, ToMs: 4321, Lines: 5, Ended: true}
+	if stored, err := store.StoreJoinedAgentFlight(ending, "s1", flight); err != nil || !stored {
+		t.Fatalf("store the last pointer's flight of the ended join %d: stored %t, %v; want it stored", ending, stored, err)
+	}
+	if join := joinRow(t, store, "s1", ending); join.Flight == nil || *join.Flight != flight {
+		t.Errorf("the ended join is %v; want a flight of %d to %d ms, %d lines, over",
+			describeJoins([]JoinedAgent{join}), flight.SinceMs, flight.ToMs, flight.Lines)
+	}
+	gone := joinStarted.Add(-time.Hour)
+	if unbinding, err := store.UnbindJoinedAgent(unbound, "s1", gone); err != nil || !unbinding {
+		t.Fatalf("unbinding join %d from s1 reported %t (%v); want true", unbound, unbinding, err)
+	}
+	if stored, err := store.StoreJoinedAgentFlight(unbound, "s1", flight); err != nil || stored {
+		t.Fatalf("storing a flight of s1 on the unbound join %d reported %t (%v); want false: it listens to no meeting",
+			unbound, stored, err)
+	}
+	if join := joinRow(t, store, "", unbound); join.Flight != nil {
+		t.Errorf("the unbound join is %v; want no flight", describeJoins([]JoinedAgent{join}))
+	}
+}
+
+// TestAPointerLandsOnAJoinWhoseMeetingEndedWhileItsSendWasOut fails if the
+// answer to a send that was still out when the meeting ended does not record
+// its pointer: the join's left_at is written by then, so a landing write
+// that asked for an open join would leave the flight on the row for ever and
+// the end hook would send that pointer again before the last one. The
+// landing moves the join's cursor to where the sent range ends, clears the
+// flight in the same statement, and leaves the last pointer the join is owed
+// alone; a second answer to the same send lands nothing. It breaks if the
+// landing write takes a left_at IS NULL (ruling V1's control), if it keeps
+// the flight, and if it clears what the join is owed.
+func TestAPointerLandsOnAJoinWhoseMeetingEndedWhileItsSendWasOut(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	id := addJoin(t, store, "agent-one", "Agent One", "s1", joinStarted)
+	flight := PointerFlight{SinceMs: 1000, ToMs: 4321, Lines: 5}
+	if stored, err := store.StoreJoinedAgentFlight(id, "s1", flight); err != nil || !stored {
+		t.Fatalf("store the flight of join %d: stored %t, %v; want it stored", id, stored, err)
+	}
+	ended := joinStarted.Add(time.Hour)
+	last := OwedPointer{SinceMs: 4321, ToMs: 9000, Lines: 2}
+	if err := store.EndJoinedAgent(id, ended, LeaveMeetingEnded, &last); err != nil {
+		t.Fatalf("end join %d: %v", id, err)
+	}
+	if join := joinRow(t, store, "s1", id); join.Flight == nil || *join.Flight != flight {
+		t.Fatalf("after the meeting ended the join is %v; want its flight kept", describeJoins([]JoinedAgent{join}))
+	}
+	landed, err := store.LandJoinedAgentPointer(id, "s1", flight.SinceMs, flight.ToMs)
+	if err != nil || !landed {
+		t.Fatalf("landing the pointer of join %d reported %t (%v); want true: Envoy stored the send that was out", id, landed, err)
+	}
+	join := joinRow(t, store, "s1", id)
+	if join.SinceMs != flight.ToMs || join.Flight != nil || join.Owed == nil || *join.Owed != last {
+		t.Errorf("after the landing the join is %v; want its pointers running from %d ms, no flight, and its last pointer still owed",
+			describeJoins([]JoinedAgent{join}), flight.ToMs)
+	}
+	if landed, err := store.LandJoinedAgentPointer(id, "s1", flight.SinceMs, flight.ToMs); err != nil || landed {
+		t.Errorf("a second answer to the same send landed %t (%v); want false: that flight is over", landed, err)
+	}
+}
+
+// TestALandingThatDoesNotNameTheStoredFlightChangesNothing fails if an
+// answer lands a pointer the stored flight does not name: the flight is the
+// only record of what was sent, so a cursor moved to a range nobody sent
+// would leave the lines between them named to no one. Each case is an answer
+// that reached the unit after the flight it belongs to was replaced, cleared
+// or sent for another meeting. It breaks if the landing write loses its
+// compare of the flight's since and to, its session_id, or its check that a
+// flight is out at all.
+func TestALandingThatDoesNotNameTheStoredFlightChangesNothing(t *testing.T) {
+	runParallel(t)
+	flight := PointerFlight{SinceMs: 1000, ToMs: 4321, Lines: 5}
+	for _, tc := range []struct {
+		name    string
+		stored  bool
+		session string
+		sinceMs int64
+		toMs    int64
+	}{
+		{name: "another range's start", stored: true, session: "s1", sinceMs: 2000, toMs: 4321},
+		{name: "another range's end", stored: true, session: "s1", sinceMs: 1000, toMs: 9999},
+		{name: "another meeting", stored: true, session: "s2", sinceMs: 1000, toMs: 4321},
+		{name: "a flight that is over", session: "s1", sinceMs: 1000, toMs: 4321},
+		{name: "the cleared columns of a flight that is over", session: "s1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newTestSQLiteStore(t)
+			id := addJoin(t, store, "agent-one", "Agent One", "s1", joinStarted)
+			if err := store.NoteJoinedAgentPointer(id, 1000); err != nil {
+				t.Fatalf("note the pointer of join %d: %v", id, err)
+			}
+			if tc.stored {
+				if stored, err := store.StoreJoinedAgentFlight(id, "s1", flight); err != nil || !stored {
+					t.Fatalf("store the flight of join %d: stored %t, %v; want it stored", id, stored, err)
+				}
+			}
+			landed, err := store.LandJoinedAgentPointer(id, tc.session, tc.sinceMs, tc.toMs)
+			if err != nil || landed {
+				t.Fatalf("landing %d to %d ms of %q on join %d reported %t (%v); want false",
+					tc.sinceMs, tc.toMs, tc.session, id, landed, err)
+			}
+			join := joinRow(t, store, "s1", id)
+			if join.SinceMs != 1000 {
+				t.Errorf("the join's pointers run from %d ms; want the 1000 ms of the last pointer that landed", join.SinceMs)
+			}
+			if tc.stored && (join.Flight == nil || *join.Flight != flight) {
+				t.Errorf("the join is %v; want its flight of %d to %d ms kept",
+					describeJoins([]JoinedAgent{join}), flight.SinceMs, flight.ToMs)
+			}
+			if !tc.stored && join.Flight != nil {
+				t.Errorf("the join is %v; want no flight", describeJoins([]JoinedAgent{join}))
+			}
+		})
+	}
+}
+
+// TestTheEndOfAJoinKeepsOrClearsItsFlight fails if an end leaves the wrong
+// record of the send that is out. LEAVE, an unbind and an end because the
+// agent is gone clear the flight, so no sender names its lines to an agent
+// that is not listening; an end because the meeting ended keeps it, so that
+// pointer goes again under its own key before the last one. The gone case
+// runs again on a join that already ended, where the end itself changes
+// nothing: that clear is its own statement and asks for no open join. It
+// breaks if a clear is dropped, and if the clear reaches the end of a
+// meeting.
+func TestTheEndOfAJoinKeepsOrClearsItsFlight(t *testing.T) {
+	runParallel(t)
+	flight := PointerFlight{SinceMs: 1000, ToMs: 4321, Lines: 5}
+	ended := joinStarted.Add(time.Hour)
+	gone := joinStarted.Add(-time.Hour)
+	for _, tc := range []struct {
+		name    string
+		end     func(t *testing.T, store *SQLiteStore, id int64)
+		session string
+		keeps   bool
+	}{
+		{
+			name:    "a LEAVE message",
+			session: "s1",
+			end: func(t *testing.T, store *SQLiteStore, id int64) {
+				if left, err := store.LeaveJoinedAgent("agent-one", ended, MessageOrder{}); err != nil || !left {
+					t.Fatalf("the leave of agent-one ended %t (%v); want one join ended", left, err)
+				}
+			},
+		},
+		{
+			name:    "an unbind",
+			session: "",
+			end: func(t *testing.T, store *SQLiteStore, id int64) {
+				if unbound, err := store.UnbindJoinedAgent(id, "s1", gone); err != nil || !unbound {
+					t.Fatalf("unbinding join %d from s1 reported %t (%v); want true", id, unbound, err)
+				}
+			},
+		},
+		{
+			name:    "the meeting ended",
+			session: "s1",
+			keeps:   true,
+			end: func(t *testing.T, store *SQLiteStore, id int64) {
+				if err := store.EndJoinedAgent(id, ended, LeaveMeetingEnded, nil); err != nil {
+					t.Fatalf("end join %d: %v", id, err)
+				}
+			},
+		},
+		{
+			name:    "the agent is gone",
+			session: "s1",
+			end: func(t *testing.T, store *SQLiteStore, id int64) {
+				if err := store.EndJoinedAgent(id, ended, LeaveSessionGone, nil); err != nil {
+					t.Fatalf("end join %d: %v", id, err)
+				}
+			},
+		},
+		{
+			name:    "the agent is gone after the meeting ended",
+			session: "s1",
+			end: func(t *testing.T, store *SQLiteStore, id int64) {
+				if err := store.EndJoinedAgent(id, ended, LeaveMeetingEnded, nil); err != nil {
+					t.Fatalf("end join %d: %v", id, err)
+				}
+				if err := store.EndJoinedAgent(id, ended.Add(time.Hour), LeaveSessionGone, nil); err != nil {
+					t.Fatalf("end join %d again, the agent being gone: %v", id, err)
+				}
+				join := joinRow(t, store, "s1", id)
+				if !join.LeftAt.Equal(ended) || join.LeaveReason != LeaveMeetingEnded {
+					t.Errorf("the join is %v; want it left at %s for %q, as the first end wrote it",
+						describeJoins([]JoinedAgent{join}), ended.Format(time.RFC3339), LeaveMeetingEnded)
+				}
+			},
+		},
+		{
+			name:    "the unit forgets the flight",
+			session: "s1",
+			end: func(t *testing.T, store *SQLiteStore, id int64) {
+				if err := store.ClearJoinedAgentFlight(id); err != nil {
+					t.Fatalf("clear the flight of join %d: %v", id, err)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newTestSQLiteStore(t)
+			id := addJoin(t, store, "agent-one", "Agent One", "s1", joinStarted)
+			if stored, err := store.StoreJoinedAgentFlight(id, "s1", flight); err != nil || !stored {
+				t.Fatalf("store the flight of join %d: stored %t, %v; want it stored", id, stored, err)
+			}
+			tc.end(t, store, id)
+			join := joinRow(t, store, tc.session, id)
+			switch {
+			case tc.keeps && (join.Flight == nil || *join.Flight != flight):
+				t.Errorf("the join is %v; want its flight of %d to %d ms kept: that pointer goes again before the last one",
+					describeJoins([]JoinedAgent{join}), flight.SinceMs, flight.ToMs)
+			case !tc.keeps && join.Flight != nil:
+				t.Errorf("the join is %v; want no flight: no pointer of it goes to an agent that is not listening",
+					describeJoins([]JoinedAgent{join}))
+			}
+		})
 	}
 }
