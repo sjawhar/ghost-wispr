@@ -278,26 +278,20 @@ func TestALoopsCloseKeepsItsBoundUnderAStalledJournal(t *testing.T) {
 }
 
 // TestLoopsClosedUnderAStalledJournalLeaveNoGoroutine fails if loops made and
-// closed while the journal's write hangs leave goroutines behind, or close one
-// after another. A journal worker of each loop's own stayed blocked on the
-// write for good after its Close (Sol's review of #290), one more for every
-// loop made.
+// closed while the journal's write hangs leave goroutines behind. A journal
+// worker of each loop's own stayed blocked on the write for good after its
+// Close (Sol's review of #290), one more for every loop made. It has no limit
+// on how long the closes take: a busy machine once held right ones up for 30 s.
+// The test above has each Close's bound, and fails for closes that take turns.
 func TestLoopsClosedUnderAStalledJournalLeaveNoGoroutine(t *testing.T) {
 	// Not runParallel: it looks at the process's goroutines, too.
 	cfg := stallJournal(t)
 	before := goroutineStacks()
-	start := time.Now()
 	var wg sync.WaitGroup
 	for range 20 {
 		wg.Go(func() { NewLoop(cfg).Close() })
 	}
 	wg.Wait()
-	// Closes that take turns need 20 times loopCloseWait. This is no bound of
-	// one Close, which a busy machine can hold up for seconds: the test above
-	// has that.
-	if took := time.Since(start); took > 10*loopCloseWait {
-		t.Fatalf("20 loops took %v to close beside each other: they take turns, each up to loopCloseWait, %v", took, loopCloseWait)
-	}
 	// A goroutine made since before that leftBehind reports is one the loops
 	// left: it fails at once. Any other is on its way out, or computes in
 	// spawn's own function or in the standard library, which looks the same.
