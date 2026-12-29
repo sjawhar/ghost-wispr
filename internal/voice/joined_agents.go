@@ -334,6 +334,14 @@ func sentBefore(a, b storage.MessageOrder) bool {
 // binds it to (bindWaitingLocked). A JOIN older than the agent's newest
 // applied JOIN or LEAVE changes nothing (appliesLocked).
 //
+// A JOIN binds the agent's own waiting row before it adds one
+// (bindWaitingOfLocked), and is refused when that write fails. Such a row is
+// the agent's one open join, and AddJoinedAgent adds none beside it, so the
+// JOIN would otherwise report success, add nothing, and leave the agent
+// hearing a meeting it no longer waits for, or none at all: the row waited
+// for a meeting that has ended, which binding it ends, and the meeting the
+// agent joins now is the one this JOIN writes.
+//
 // The order is read before the registry is asked for the agent's title:
 // Envoy hands the unit one frame at a time, so a JOIN that changes nothing,
 // as a copy whose done answer was lost is, must not hold the frames behind it
@@ -360,6 +368,12 @@ func (r *JoinedAgents) Join(ctx context.Context, agent string, order storage.Mes
 	title := r.lookupTitle(ctx, agent)
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	sessionID := r.recording()
+	// The agent's own waiting row is bound before the ends that are due are
+	// written: bound to a meeting that has ended, it is one of them.
+	if err := r.bindWaitingOfLocked(agent, sessionID); err != nil {
+		return err
+	}
 	// The ends that are due are written before the row is counted. A join of
 	// a meeting that has ended is still the one open row an agent may have,
 	// and AddJoinedAgent adds none beside it: the JOIN would report success,
@@ -390,7 +404,6 @@ func (r *JoinedAgents) Join(ctx context.Context, agent string, order storage.Mes
 			}
 		}
 	}
-	sessionID := r.recording()
 	added, err := r.cfg.Store.AddJoinedAgent(agent, title, sessionID, r.now(), order)
 	if err != nil {
 		return fmt.Errorf("voice: record the join of %s: %w", agent, err)
@@ -1598,43 +1611,79 @@ func (r *JoinedAgents) bindWaitingLocked(recording string, answered map[string]e
 		return
 	}
 	for i := range open {
-		a := &open[i]
-		// Fast path; the store's answer decides. BindJoinedAgent binds only a
-		// row whose session is empty, and memory follows what it reports.
-		if a.SessionID != "" {
-			continue
-		}
-		meeting, err := r.meetingForLocked(a, recording, answered)
-		if err != nil {
+		if err := r.bindRowLocked(&open[i], recording, answered); err != nil {
 			r.cfg.Logf("voice: %v", err)
-			continue
-		}
-		if meeting.ID == "" {
-			continue
-		}
-		bound, err := r.cfg.Store.BindJoinedAgent(a.ID, meeting.ID)
-		if err != nil {
-			r.cfg.Logf("voice: bind the join of %s to the meeting %q: %v", a.Agent, meeting.ID, err)
-			continue
-		}
-		if !bound {
-			// The store decides, and memory follows its answer. With the check
-			// above in place every row that reaches here is waiting, so the
-			// store binds it and this branch is not taken. It matters when that
-			// check is removed: the store then refuses a row that is already
-			// bound, and writing the binding here anyway would set the cursor
-			// below to 0, so the end that follows would owe a last pointer
-			// naming the meeting's lines from the start — lines the agent has
-			// been told of — or the lines of a later meeting it never heard.
-			r.cfg.Logf("voice: the join of %s was not bound to the meeting %q: its row changed", a.Agent, meeting.ID)
-			continue
-		}
-		a.SessionID, a.SinceMs = meeting.ID, 0
-		r.cfg.Logf("voice: %s listens to the meeting %q", a.Agent, meeting.ID)
-		if meeting.EndedAt != nil {
-			_ = r.endJoinLocked(a, meeting.EndedAt.UTC(), storage.LeaveMeetingEnded)
 		}
 	}
+}
+
+// bindWaitingOfLocked binds the waiting join of agent, and of no other
+// agent: a JOIN is the agent's own word that it is there, so it binds its
+// own row before it adds one (Join), while another agent's waiting row is
+// the round's to bind, by the registry answer that round reads for it. A
+// JOIN that bound every waiting row would bind them with no answer at all,
+// and a page would list an agent for a meeting that began after it went
+// away.
+//
+// It reports the failure that leaves the agent's own row waiting, which
+// refuses the JOIN: the row would hold the agent's only open join, the JOIN
+// would add none beside it, and the agent would hear nothing of the meeting
+// it joined.
+func (r *JoinedAgents) bindWaitingOfLocked(agent, recording string) error {
+	open, err := r.open()
+	if err != nil {
+		return fmt.Errorf("voice: read the joins before the JOIN of %s: %w", agent, err)
+	}
+	for i := range open {
+		if open[i].Agent != agent {
+			continue
+		}
+		if err := r.bindRowLocked(&open[i], recording, nil); err != nil {
+			return fmt.Errorf("voice: bind the waiting join of %s before its JOIN: %w", agent, err)
+		}
+	}
+	return nil
+}
+
+// bindRowLocked binds the one waiting join a, and ends it with its meeting
+// when that meeting has already ended. It reports the read or the write that
+// left the row waiting; a row that is already bound, and one whose meeting
+// has not begun, are no failure and report none.
+func (r *JoinedAgents) bindRowLocked(a *storage.JoinedAgent, recording string, answered map[string]envoy.SessionInfo) error {
+	// Fast path; the store's answer decides. BindJoinedAgent binds only a
+	// row whose session is empty, and memory follows what it reports.
+	if a.SessionID != "" {
+		return nil
+	}
+	meeting, err := r.meetingForLocked(a, recording, answered)
+	if err != nil {
+		return err
+	}
+	if meeting.ID == "" {
+		return nil
+	}
+	bound, err := r.cfg.Store.BindJoinedAgent(a.ID, meeting.ID)
+	if err != nil {
+		return fmt.Errorf("bind the join of %s to the meeting %q: %w", a.Agent, meeting.ID, err)
+	}
+	if !bound {
+		// The store decides, and memory follows its answer. With the check
+		// above in place every row that reaches here is waiting, so the
+		// store binds it and this branch is not taken. It matters when that
+		// check is removed: the store then refuses a row that is already
+		// bound, and writing the binding here anyway would set the cursor
+		// below to 0, so the end that follows would owe a last pointer
+		// naming the meeting's lines from the start — lines the agent has
+		// been told of — or the lines of a later meeting it never heard.
+		r.cfg.Logf("voice: the join of %s was not bound to the meeting %q: its row changed", a.Agent, meeting.ID)
+		return nil
+	}
+	a.SessionID, a.SinceMs = meeting.ID, 0
+	r.cfg.Logf("voice: %s listens to the meeting %q", a.Agent, meeting.ID)
+	if meeting.EndedAt != nil {
+		return r.endJoinLocked(a, meeting.EndedAt.UTC(), storage.LeaveMeetingEnded)
+	}
+	return nil
 }
 
 // meetingForLocked is the meeting a waiting join listens to now, or the zero
