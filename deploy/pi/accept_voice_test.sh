@@ -1182,13 +1182,43 @@ def write_title_act(start, end):
     emit(kind="ws", due=end + 50, event={"type": "voice_exchange_started", "session_id": "session-1"})
     if "title-no-end" not in SCENARIO:
         emit(kind="timing", due=end + 6000, event="exchange_end", session_id="session-1")
+    if "title-words-after-end" not in SCENARIO:
+        emit(kind="timing", due=end + 6200, event="delivery_settled", session_id="session-1",
+             exchanges="1", complete=True)
+    if "title-words-after-end" in SCENARIO:
+        # The exchange's end is readable before the voice's words are stored, which the unit's two
+        # queues allow: the step must wait for the delivery barrier rather than read once and call
+        # the exchange wordless. The words come 14 s after that end, 8 s inside the step's answer
+        # deadline: a step that reads the record once must miss them however late its one read
+        # lands, and at 3 s it did not, since a loaded machine stretches that read by seconds.
+        speech("speech-title-late-words", end + 14000, 900,
+               text="I can file that. What should the description say?")
+        emit(kind="timing", due=end + 14500, event="delivery_settled", session_id="session-1",
+             exchanges="1", complete=True)
+        return
+    if "title-error-link" in SCENARIO:
+        # Dispatch created the issue and did not confirm it: the row settles as an error and keeps
+        # its link (write-acts calls this dispatch_assigned). The issue is still the run's to close.
+        emit(kind="write-row", due=end + 100, act="file", row=title_row(1, "file", end + 100))
+        emit(kind="write-row", due=end + 400, act="file",
+             row={"status": "error", "link": "dispatch://" + TITLE_ISSUE, "reason": "created but not confirmed"})
+        return
+    if "title-late-file" in SCENARIO:
+        # The voice began the call before the exchange ended and Dispatch answered after it: the
+        # row lands 8 s past exchange_end, 6 s inside the step's answer deadline. The gap is that
+        # wide so that the step that reads the record once fails this case whatever its read's
+        # jitter; at 2 s it passed, because a loaded machine stretched the read past the row.
+        emit(kind="write-row", due=end + 14000, act="file", row=title_row(1, "file", end + 14000))
+        emit(kind="write-row", due=end + 14300, act="file",
+             row={"status": "ok", "link": "dispatch://" + TITLE_ISSUE})
+        return
     if "title-silent" in SCENARIO:
         # The voice never answers the request: no speech and no write, which the rig, the vendor or
         # the unit can each cause.
         return
     if "title-question" in SCENARIO:
         speech("speech-title-question", end + 100, 900,
-               text="On it. What description should I include in the issue?")
+               text="I can file that. What should the description say?")
         return
     emit(kind="write-row", due=end + 100, act="file", row=title_row(1, "file", end + 100))
     if "title-refused-then-ok" in SCENARIO:
@@ -2518,6 +2548,8 @@ def curl(args):
                 key = path.split("/")[3] if path.startswith("api/v1/issues/") else ""
                 if key in TITLE_KEYS and method == "GET":
                     if path == "api/v1/issues/%s/events?after=0&limit=1&order=asc" % key:
+                        if "title-twice-no-events" in SCENARIO and key == TITLE_SECOND:
+                            return answer(503, {"error": "events temporarily unavailable"})
                         return answer(200, [{"type": "issue.created", "issue_key": key,
                                              "actor": {"kind": "session", "id": "pi-session-1"},
                                              "created_at": iso(now_ms())}])
@@ -4577,6 +4609,21 @@ launch title-capitals 'write-title,title-capitals' '' -- "${title_args[@]}"
 launch title-no-end 'write-title,title-no-end' '' -- "${title_args[@]}"
 launch title-question 'write-title,title-question' '' -- "${title_args[@]}"
 launch title-silent 'write-title,title-silent' '' -- "${title_args[@]}"
+# A call that lands after the exchange ended: the step must wait its answer deadline out and pass,
+# not call it a voice that answered and filed nothing.
+# The second call's issue cannot be attributed, which is one of write_claim's four UNKNOWN paths:
+# the step must still name the double filing, because its rows alone prove it.
+case_scale[title-twice-no-events]=1
+launch title-twice-no-events 'write-title,title-files-twice,title-twice-no-events' '' -- "${title_args[@]}"
+# An error row that keeps its link: the step must name the status and still close the issue
+# Dispatch made. With the claim after the status check it closes nothing, which is the control.
+launch title-error-link 'write-title,title-error-link' '' -- "${title_args[@]}"
+# The voice's words reach the record after the exchange's end: the step must wait for the delivery
+# barrier before it judges an empty record, not read once and report that nothing was seen.
+case_scale[title-words-after-end]=1
+launch title-words-after-end 'write-title,title-words-after-end' '' -- "${title_args[@]}"
+case_scale[title-late-file]=1
+launch title-late-file 'write-title,title-late-file' '' -- "${title_args[@]}"
 # The two-call cases and their control run at the Pi's pace (pi_pace): the fake calls file_issue
 # again 5 s after the first row settled, and only a driver that waits for the exchange to end sees
 # it. At 0.25 a loaded machine can stretch one read of the record past those 5 virtual s, and then
@@ -4855,7 +4902,7 @@ done
 # names what the voice said; UNKNOWN there would read as "could not see". The step must not play a
 # second clip to answer the question either.
 expect_rc title-question 1
-expect_line title-question 'FAIL: write-title: the voice answered the request and filed no issue (it said "On it. What description should I include in the issue?")'
+expect_line title-question 'FAIL: write-title: the voice answered the request and filed no issue (it said "I can file that. What should the description say?")'
 expect_no_line title-question 'UNKNOWN'
 expect_no_line title-question 'PASS: write-title: one file_issue row'
 expect_no_line title-question 'holds the spoken title'
@@ -4874,6 +4921,21 @@ PY
   || check_failed 'title-question: the run closed an issue nothing filed'
 # A voice that never answered at all: the rig, the vendor or the unit, not the behaviour under
 # test, so this one is UNKNOWN.
+expect_rc title-late-file 0
+expect_line title-late-file "PASS: write-title: one file_issue row, act file, status ok, dispatch://$title_issue in ABC"
+expect_no_line title-late-file 'filed no issue'
+[[ -s $root/title-late-file/state/closed-$title_issue ]] \
+  || check_failed 'title-late-file: the run left the issue it filed open'
+expect_rc title-twice-no-events 1
+expect_line title-twice-no-events "FAIL: write-title: the session holds 2 file_issue rows, not one; the second is act file-again, status ok, link dispatch://$title_second"
+expect_no_line title-twice-no-events 'UNKNOWN'
+expect_rc title-error-link 1
+expect_line title-error-link 'FAIL: write-title: file_issue status error (created but not confirmed), want ok'
+[[ -s $root/title-error-link/state/closed-$title_issue ]] \
+  || check_failed 'title-error-link: the run left open the issue Dispatch created for it'
+expect_rc title-words-after-end 1
+expect_line title-words-after-end 'FAIL: write-title: the voice answered the request and filed no issue (it said "I can file that. What should the description say?")'
+expect_no_line title-words-after-end 'UNKNOWN'
 expect_rc title-silent 2
 expect_line title-silent 'UNKNOWN: write-title: the voice neither answered the request nor filed an issue'
 expect_no_line title-silent 'FAIL:'
@@ -4925,7 +4987,8 @@ for name in title-no-fixture title-bad-fixture title-no-clip title-no-envoy; do
 done
 # Each run restores the unit, deletes the test session it opened, keeps the meeting recorded before
 # it, and changes nothing in Dispatch but the issues it filed.
-for name in title-pass title-capitals title-no-end title-question title-silent title-files-twice \
+for name in title-pass title-capitals title-no-end title-question title-silent title-late-file \
+  title-words-after-end title-error-link title-files-twice title-twice-no-events \
   title-refused-then-ok title-twice-no-wait title-wrong-title title-no-spec title-no-fixture \
   title-bad-fixture title-no-clip title-no-envoy; do
   expect_restored "$name"
@@ -4938,7 +5001,8 @@ for name in title-pass title-capitals title-no-end title-question title-silent t
     esac
   done <"$root/$name/state/curl.log"
 done
-for name in title-pass title-capitals title-no-end title-question title-silent title-files-twice \
+for name in title-pass title-capitals title-no-end title-question title-silent title-late-file \
+  title-words-after-end title-error-link title-files-twice title-twice-no-events \
   title-refused-then-ok title-twice-no-wait title-wrong-title title-no-spec; do
   [[ -s $root/$name/state/deleted.log ]] && grep -Fxq session-1 "$root/$name/state/deleted.log" \
     || check_failed "$name: the write session was not deleted"
@@ -4955,6 +5019,19 @@ jq -e '.file_title | type == "object" and (.clip | type == "string" and length >
 title_clip=$repo_root/deploy/pi/clips/$(jq -r '.file_title.clip // empty' "$title_fixture" 2>/dev/null)
 [[ -s $title_clip && $(head -c 4 "$title_clip") == RIFF ]] \
   || check_failed "the shipped write-title fixture names $title_clip, which is no WAV file"
+# The runbook's copy block brings those two files to the Pi, and runbook_blocks_test.sh cannot see
+# it: that test reads only blocks with its own marker, and this block carries none. So the paths it
+# names are checked here, where the fixture and the clip already are.
+title_copied=$(sed -n '/--step write-title/,$p' "$repo_root/docs/pi-setup.md" \
+  | sed -n '/^scp .*deploy\/pi\/clips\//p' | tr ' ' '\n' | sed -n 's#^deploy/pi/clips/##p' | sort -u)
+for line in $title_copied; do
+  [[ -f $repo_root/deploy/pi/clips/$line ]] \
+    || check_failed "docs/pi-setup.md tells the reader to copy deploy/pi/clips/$line, which the checkout does not hold"
+done
+for line in "${title_fixture##*/}" "${title_clip##*/}"; do
+  [[ $'\n'$title_copied$'\n' == *$'\n'"$line"$'\n'* ]] \
+    || check_failed "docs/pi-setup.md's copy block does not bring $line to the Pi, which --step write-title reads without --script"
+done
 }
 
 # The follow-up step: R5's 10 s window and GPT-Live's first audio, four rounds a voice (7 s, 11 s, 7 s,

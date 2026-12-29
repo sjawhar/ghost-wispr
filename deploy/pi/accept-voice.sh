@@ -3016,7 +3016,7 @@ write_claim() {
 # voice answered this request with a question about the description and filed nothing, and a step
 # that answered the question would pass on the second request instead of the first.
 step_write_title() {
-  local fixture_dir clip title key link act status rows second deadline said
+  local fixture_dir clip title key link act status rows second deadline said settled
   write_test_sessions
   [[ -r $script ]] || unknown "write-title: cannot read fixture $script"
   jq -e '.file_title | type == "object" and
@@ -3051,6 +3051,30 @@ step_write_title() {
   await_exchange_end "$clip_started" "$deadline"
   write_record
   rows=$(write_file_rows | grep -c '')
+  # A call the voice began before the exchange ended can land after it, so an empty record is not an
+  # answer yet: the step waits out the same answer deadline the row reads use before it decides.
+  while ((rows == 0)) && (($(now_ms) < deadline)); do
+    sleep 0.2
+    write_record
+    rows=$(write_file_rows | grep -c '')
+  done
+  if ((rows == 0)); then
+    # The words of the voice and the exchange_end line are on different queues: the unit logs the
+    # line from the journal and stores the said rows through the record queue, so an empty said is
+    # not an answer until that queue has settled. delivery_settled, which the unit logs behind every
+    # delivery row of the conversation, is the barrier; a run whose build logs none waits out the
+    # deadline the poll above already used, and the read below is of the last snapshot taken.
+    while :; do
+      settled=$(delivery_settled_of "$write_session" 1 "$clip_started")
+      [[ -n $settled ]] && break
+      (($(now_ms) < deadline)) || break
+      sleep 0.2
+    done
+    [[ $settled != incomplete ]] || note 'write-title: the unit could not store every word of the exchange'
+    write_record
+    rows=$(write_file_rows | grep -c '')
+    ((rows == 0)) || note 'write-title: the file_issue row arrived with the words of the exchange'
+  fi
   if ((rows == 0)); then
     # This step decides the empty case itself, rather than leaving it to write_row's deadline. A
     # voice that answered the request and filed nothing is the regression the step is written for,
@@ -3063,9 +3087,20 @@ step_write_title() {
     unknown 'write-title: the voice neither answered the request nor filed an issue'
   fi
   if ((rows != 1)); then
-    # Each issue this run filed is still this run's to close, the repeated call's included.
+    # Each issue this run filed is still this run's to close, the repeated call's included. The keys
+    # come from the rows themselves, not through write_claim, whose reads end the step in UNKNOWN on
+    # four paths: cleanup must not decide the verdict of a filing this run has already proved.
     while IFS= read -r second; do
-      [[ -n $second ]] && write_claim "$second"
+      key=$(jq -r '.link // empty' <<<"$second")
+      key=${key#dispatch://}
+      [[ $key =~ ^${project}-[0-9]+$ ]] || continue
+      if [[ -z $write_issue || $write_issue == "$key" ]]; then
+        write_issue=$key
+      elif [[ -z $write_probe || $write_probe == "$key" ]]; then
+        write_probe=$key
+      else
+        note "write-title: this run also filed $key; close it by hand"
+      fi
     done < <(write_file_rows)
     second=$(write_file_rows | sed -n 2p)
     fail "write-title: the session holds $rows file_issue rows, not one; the second is act $(jq -r '.act // "none"' <<<"$second"), status $(jq -r '.status // "none"' <<<"$second"), link $(jq -r '.link // "none"' <<<"$second"): one spoken request that names a project and a title must file once, with no second call"
@@ -3077,14 +3112,20 @@ step_write_title() {
   [[ -n $act ]] || unknown 'write-title: the file_issue row has no act id'
   status=$(jq -r '.status // empty' <<<"$write_row_json")
   link=$(jq -r '.link // empty' <<<"$write_row_json")
-  [[ $status == ok ]] \
-    || fail "write-title: file_issue status $status ($(jq -r '.reason // "no reason"' <<<"$write_row_json")), want ok"
   [[ -n $link ]] || fail 'write-title: the file_issue row has no record link'
   key=${link#dispatch://}
   [[ $key =~ ^${project}-[0-9]+$ ]] \
     || fail "write-title: filed issue $link is outside $project; it was not changed by cleanup"
+  # An issue Dispatch created is this run's to close, whatever the row's status says: a write that
+  # settles as an error can still keep its link (write-acts calls that state dispatch_assigned), and
+  # every check below can end the step. So cleanup is settled here, before any of them.
+  [[ -n $write_issue && $write_issue != "$key" ]] || write_issue=$key
+  [[ $status == ok ]] \
+    || fail "write-title: file_issue status $status ($(jq -r '.reason // "no reason"' <<<"$write_row_json")), want ok"
   [[ $(jq -r '.target // empty' <<<"$write_row_json") == "$project" ]] \
     || fail 'write-title: the file_issue row names another project'
+  # The claim is the evidence that the Pi's own session created the issue, not the cleanup. Its
+  # refusal is unreachable from the two checks above, and the guard stays for an edit that moves them.
   write_claim "$write_row_json" || fail "write-title: the file_issue row links to no issue of $project"
   pass "write-title: one file_issue row, act $act, status ok, $link in $project, created by the Pi after the request"
 

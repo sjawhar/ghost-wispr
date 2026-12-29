@@ -2365,8 +2365,10 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    from Dispatch, must be the unit's own, hold the spoken title and a description, and have no
    assignee and no route. A voice that answered the request and filed nothing fails the step, which
    quotes what it said: that is the regression this step is for. `UNKNOWN` there means the voice
-   never answered at all, which is the rig, the vendor or the unit, not the filing. The exit closes
-   each issue the run filed and deletes its test session.
+   never answered at all, which is the rig, the vendor or the unit, not the filing. That `FAIL` line
+   quotes what the voice said in the room, which no other step's output holds: read it before you
+   paste a failed run anywhere outside the Pi, and take the quotation out. The exit closes each
+   issue the run filed and deletes its test session.
 4. Whatever the result, and on Ctrl-C, it pauses capture, stops the service, writes `.env` back
    byte for byte and the saved capture state it read, starts the service and checks it reads paused.
    With `--unit` ("Run a pull request's build") it does none of that: it puts capture back through
