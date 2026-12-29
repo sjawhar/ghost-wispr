@@ -103,7 +103,7 @@ func TestTheManagersRefinementWaitsForEveryLastRange(t *testing.T) {
 				Store:     store,
 				Envoy:     sent,
 				Appends:   manager,
-				Recording: manager.SettledSession,
+				Meeting:   rosterMeeting(manager),
 				PublicURL: "https://unit.example.test",
 				Logf:      t.Logf,
 			})
