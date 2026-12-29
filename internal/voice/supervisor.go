@@ -1695,13 +1695,13 @@ func (l *Loop) flushSaidLocked(ex *loopExchange) {
 				originExchange: ex.n, originFrom: ex.heardFrom, originTo: ex.heardTo}
 			from, to := ex.heardFrom, ex.heardTo
 			if add, ok := l.prepareRowLocked(ex, &storage.VoiceItem{Kind: "said", At: said.at, Text: text, HeardFrom: &from, HeardTo: &to, Held: held, Status: status, Speech: said.speech}, said.row); ok {
-				writes.adds = append(writes.adds, saidAdd{item: *add, row: said.row})
+				writes.addLocked(said.speech, saidAdd{item: *add, row: said.row})
 			}
 		} else if writes.rec != nil {
-			writes.change = storage.SaidRowChange{Text: text, Status: status, Held: held,
+			change := storage.SaidRowChange{Text: text, Status: status, Held: held,
 				Exchange: ex.n, Speech: said.speech, From: ex.heardFrom, To: ex.heardTo}
-			writes.change.Decide = said.publishedStatus == storage.VoiceDeliveryPending && status != storage.VoiceDeliveryPending
-			writes.changeRow, writes.fragments, writes.hasChange = said.row, said.fragments, true
+			change.Decide = said.publishedStatus == storage.VoiceDeliveryPending && status != storage.VoiceDeliveryPending
+			writes.changeLocked(said.speech, change, said.row, said.fragments)
 		}
 		said.publishedStatus, said.publishedText = status, text
 	}
@@ -2720,16 +2720,16 @@ type saidAdd struct {
 	row  *loopRow
 }
 
-// saidWrites are the record writes one flush of an exchange's said runs
-// makes: at most one change to the row that already holds part of a
-// speech, and the rows the rest of its words need. A speech a close splits
-// late makes both, and they go in ONE write (Recorder.SplitSaidRow):
-// between two writes a message's words are in no row, and a meeting's end
-// that reads the record then tells the message's agent nobody heard it.
-type saidWrites struct {
+// saidWrite is one row a flush changes together with the rows the rest of
+// that speech's words need. A speech a close splits late makes both, and
+// they go in ONE write of the record (Recorder.SplitSaidRow): between two
+// writes a message's words are in no row, and a meeting's end that reads
+// the record then tells the message's agent nobody heard it.
+type saidWrite struct {
 	rec       Recorder
 	tk        *talk
 	sessionID string
+	speech    uint64
 	hasChange bool
 	change    storage.SaidRowChange
 	changeRow *loopRow
@@ -2737,19 +2737,51 @@ type saidWrites struct {
 	adds      []saidAdd
 }
 
+// saidWrites are every record write one flush of an exchange's said runs
+// makes, in the order the runs were read: one group for each speech whose
+// row the flush changes, and one for each speech it only adds rows for.
+type saidWrites struct {
+	rec       Recorder
+	tk        *talk
+	sessionID string
+	writes    []saidWrite
+}
+
+// changeLocked starts the group of the speech whose row this flush changes
+// and returns it, so the rows of that speech's split join it.
+func (w *saidWrites) changeLocked(speech uint64, change storage.SaidRowChange, row *loopRow, fragments []*loopFragment) {
+	w.writes = append(w.writes, saidWrite{rec: w.rec, tk: w.tk, sessionID: w.sessionID, speech: speech,
+		hasChange: true, change: change, changeRow: row, fragments: fragments})
+}
+
+// addLocked puts add in the group of its speech, which is the group this
+// flush last opened for it, or a group of its own.
+func (w *saidWrites) addLocked(speech uint64, add saidAdd) {
+	if n := len(w.writes); n > 0 && w.writes[n-1].speech == speech {
+		w.writes[n-1].adds = append(w.writes[n-1].adds, add)
+		return
+	}
+	w.writes = append(w.writes, saidWrite{rec: w.rec, tk: w.tk, sessionID: w.sessionID, speech: speech,
+		adds: []saidAdd{add}})
+}
+
 // queueSaidWritesLocked queues w on the effects queue, as one piece of
 // work: a split's writes are then one write of the record, and no other
 // write of this loop comes between them.
 func (l *Loop) queueSaidWritesLocked(w *saidWrites) {
-	if w.rec == nil || !w.hasChange && len(w.adds) == 0 {
+	if w.rec == nil || len(w.writes) == 0 {
 		return
 	}
 	queued := *w
-	l.effects.push(func() { l.writeSaid(&queued) })
+	l.effects.push(func() {
+		for i := range queued.writes {
+			l.writeSaid(&queued.writes[i])
+		}
+	})
 }
 
-// writeSaid writes a flush's rows. Only the effects queue calls it.
-func (l *Loop) writeSaid(w *saidWrites) {
+// writeSaid writes one group's rows. Only the effects queue calls it.
+func (l *Loop) writeSaid(w *saidWrite) {
 	if w.hasChange && len(w.adds) > 0 && w.changeRow.id != 0 && l.writeSplitRows(w) {
 		return
 	}
@@ -2765,7 +2797,7 @@ func (l *Loop) writeSaid(w *saidWrites) {
 // its words in one write of the record, and reports whether that write
 // settled them. A write that fails leaves the caller its own paths, which
 // try again and record what they could not store.
-func (l *Loop) writeSplitRows(w *saidWrites) bool {
+func (l *Loop) writeSplitRows(w *saidWrite) bool {
 	change := w.change
 	change.ID = w.changeRow.id
 	items := make([]storage.VoiceItem, len(w.adds))
@@ -2803,7 +2835,7 @@ func (l *Loop) writeSplitRows(w *saidWrites) bool {
 
 // writeSaidChange decides or rewrites the row a flush changed, on its own.
 // Only the effects queue calls it.
-func (l *Loop) writeSaidChange(w *saidWrites) {
+func (l *Loop) writeSaidChange(w *saidWrite) {
 	rec, row, tk, sessionID := w.rec, w.changeRow, w.tk, w.sessionID
 	if row.id == 0 {
 		return
