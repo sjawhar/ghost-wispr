@@ -274,9 +274,10 @@ func endThenExitAtTheClaim(t *testing.T, path string) {
 // TestAClaimThatFailsLeavesTheRefinementOwed fails if a refinement whose
 // claim fails, with the store open, is left pending, not running and not
 // marked, at a meeting's end or in RefineSession, whether it waited for the
-// sealed hook first or not. Only the claim's own write clears the mark
-// (storage.SQLiteStore.ClaimRefinement): a mark cleared when the wait ends,
-// or never written for a refinement sealed at once, is lost with the claim.
+// sealed hook first or not. Only the claim's own write clears the mark while
+// the session is still refined (storage.SQLiteStore.ClaimRefinement): a mark
+// cleared when the wait ends, or never written for a refinement sealed at
+// once, is lost with the claim.
 func TestAClaimThatFailsLeavesTheRefinementOwed(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -506,8 +507,11 @@ func TestARefinementWhoseMarkAndFailureCannotBeWrittenIsANamedLimit(t *testing.T
 // TestAMergeLeavesTheRefinementItMakesPendingOwed fails if the write that
 // gives a merged session the sources' recordings leaves its refinement
 // pending, not running and not marked. The app claims that refinement after
-// the merge's write commits (cmd/ghost-wispr, onSessionMerged), so a process
-// exit between the two leaves it with nothing to run it: the next start's
+// the merge's write commits (cmd/ghost-wispr, onSessionMerged), so a stop
+// between the two leaves it with nothing to run it. An ordinary shutdown is
+// enough: that work runs inside Manager.Run, which admits none once
+// StopBackground has run, and the stop calls StopBackground before it waits
+// for the retries (cmd/ghost-wispr, stopRecovery.stop). The next start's
 // recovery lists no merely pending refinement
 // (storage.SQLiteStore.RecoverStaleRefinements), and the page offers no
 // Retry for one (web/src/components/SessionCard.svelte). The merge's own
@@ -540,8 +544,9 @@ func TestAMergeLeavesTheRefinementItMakesPendingOwed(t *testing.T) {
 // no_audio, which keeps its own Retry; pending and unmarked it has none, and
 // no start runs it. The app starts what an end starts after it saves a
 // recording once that write commits (cmd/ghost-wispr, keptRecordings.adopt
-// and keptRecordings.save), so a process exit between the two leaves the
-// refinement with nothing to run it.
+// and keptRecordings.save), so a stop between the two leaves the refinement
+// with nothing to run it: an ordinary shutdown is enough, since that work
+// runs inside Manager.Run, which admits none once StopBackground has run.
 func TestAKeptRecordingLeavesTheRefinementItMakesPendingOwed(t *testing.T) {
 	store := openStore(t, "kept.db")
 	const id = "20261120081500"
@@ -575,9 +580,12 @@ func TestAKeptRecordingLeavesTheRefinementItMakesPendingOwed(t *testing.T) {
 // refinement pending, not running and not marked. A Retry restores the
 // recordings this unit lacks, then refines (cmd/ghost-wispr,
 // retryRefinementAfterRestoringRecording), and the refinement marks itself
-// owed when it starts (Manager.RefineSession): a process exit between the
-// restore's write and that mark leaves the refinement with nothing to run
-// it, where failed, which the restore replaced, offered a Retry.
+// owed when it starts (Manager.RefineSession): a stop between the restore's
+// write and that mark leaves the refinement with nothing to run it, where
+// failed, which the restore replaced, offered a Retry. An ordinary shutdown
+// is enough: the mark is written inside Manager.Run, which admits no work
+// once StopBackground has run, and the stop calls StopBackground before it
+// waits for the retries (cmd/ghost-wispr, stopRecovery.stop).
 func TestARestoreForARetryLeavesTheRefinementItMakesPendingOwed(t *testing.T) {
 	store := openStore(t, "restored.db")
 	const id = "20261120080131"
@@ -603,4 +611,57 @@ func TestARestoreForARetryLeavesTheRefinementItMakesPendingOwed(t *testing.T) {
 	if status, owed := owedAtNextStart(t, store, id); !owed || status != storage.RefinementFailed {
 		t.Fatalf("after the next start's recovery the refinement is %q, owed a retry %t; want %q and owed", status, owed, storage.RefinementFailed)
 	}
+}
+
+// TestTheStartTakesTheRetryItOwesAfterARetrysRestore fails if the start
+// throws away the automatic retry it owes a refinement whose recording a
+// person's Retry restored before a stop. The sequence, all of it the
+// machinery this branch adds: an end owes the refinement
+// (storage.OwesRefinement); a stop leaves it owed one automatic retry
+// (RecoverStaleRefinements, refinement_resume pending); the person's Retry
+// restores the recording (RestoreAudioForRefinement), which makes the
+// refinement pending again; the process ends before the Retry's own mark
+// (Manager.RefineSession). The next start must run that retry. The claim of
+// the owed retry (ClaimRefinementResume) takes only a failed or no_audio
+// refinement, and the record it refuses to take is the only sign the
+// refinement is owed: dropped, the refinement is pending, not running and
+// not marked, which no start runs and the page offers no Retry for.
+func TestTheStartTakesTheRetryItOwesAfterARetrysRestore(t *testing.T) {
+	store := openStore(t, "retry-restore.db")
+	const id = "20261120080131"
+	recording := endedWithRecording(t, store, id, storage.OwesRefinement)
+	if status, owed := owedAtNextStart(t, store, id); !owed || status != storage.RefinementFailed {
+		t.Fatalf("control: after the stop the refinement is %q, owed a retry %t; want %q and owed", status, owed, storage.RefinementFailed)
+	}
+	restored := filepath.Join(filepath.Dir(recording), id+"-restored.mp3")
+	if err := os.WriteFile(restored, []byte("recorded audio"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ok, err := store.RestoreAudioForRefinement(id, recording, restored)
+	if err != nil || !ok {
+		t.Fatalf("the Retry's restore: restored=%t, %v", ok, err)
+	}
+	expectNonePendingUnmarked(t, store, "the restore of a session the start owes a retry")
+
+	// The next start: its recovery, the retries it owes, and the claim.
+	if err := store.RecoverStaleRefinements(); err != nil {
+		t.Fatalf("RecoverStaleRefinements: %v", err)
+	}
+	owed, _, err := store.RefinementResumes()
+	if err != nil {
+		t.Fatalf("RefinementResumes: %v", err)
+	}
+	claimed, err := store.ClaimRefinementResume(id)
+	if err != nil {
+		t.Fatalf("ClaimRefinementResume: %v", err)
+	}
+	session, err := store.GetSession(id)
+	if err != nil {
+		t.Fatalf("GetSession: %v", err)
+	}
+	if !claimed {
+		t.Errorf("after the restore and the start's claim: claimed=%t, refinement %q, the start owes %v, the invariant query returns %v",
+			claimed, session.RefinementStatus, owed, pendingUnmarked(t, store))
+	}
+	expectNonePendingUnmarked(t, store, "the start's claim of the retry it owed")
 }
