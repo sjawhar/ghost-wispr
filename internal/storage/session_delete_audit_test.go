@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"log/slog"
+	"maps"
 	"strings"
 	"sync"
 	"testing"
@@ -293,9 +294,10 @@ func TestTheAgeDeleteLeavesAJournalLine(t *testing.T) {
 }
 
 // TestADeleteOfAMergedSessionLeavesALineForEachRow fails if a delete of a
-// merged session accounts for the merged row alone, or counts a removed row
-// twice: each source is a meeting that went too, and every segment and
-// voice-record row removed belongs to exactly one line.
+// merged session accounts for the merged row alone, names a removed row
+// twice, or gives a line the counts of another row: each source is a
+// meeting that went too, and a reader must be able to say how much of
+// each one went.
 func TestADeleteOfAMergedSessionLeavesALineForEachRow(t *testing.T) {
 	store := newTestSQLiteStore(t)
 	sources := []string{"20261229120000", "20261229120100"}
@@ -306,14 +308,20 @@ func TestADeleteOfAMergedSessionLeavesALineForEachRow(t *testing.T) {
 		time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC), time.Date(2026, 12, 29, 12, 5, 0, 0, time.UTC)); err != nil {
 		t.Fatalf("merge the sessions: %v", err)
 	}
-	// What the delete is about to remove, read from the database itself.
-	wantSegments, wantVoice := 0, 0
-	for _, id := range append([]string{merged}, sources...) {
-		wantSegments += rowsOf(t, store, "segments", id)
-		wantVoice += rowsOf(t, store, "voice_record", id)
+	removed := append([]string{merged}, sources...)
+	// What the delete is about to remove, row by row, read from the
+	// database and not assumed from the seeding above.
+	rows := map[string][2]int{}
+	for _, id := range removed {
+		rows[id] = [2]int{rowsOf(t, store, "segments", id), rowsOf(t, store, "voice_record", id)}
 	}
-	if wantSegments != 5 || wantVoice != 3 {
-		t.Fatalf("the merged set holds %d segment and %d voice rows; the test seeded 5 and 3", wantSegments, wantVoice)
+	// The merge moves every segment to the merged row and leaves each
+	// source its own voice rows, so the three rows hold three different
+	// pairs. That asymmetry is what gives the check below its power: were
+	// the counts equal, a line could hold another row's numbers and pass.
+	want := map[string][2]int{merged: {5, 0}, sources[0]: {0, 1}, sources[1]: {0, 2}}
+	if !maps.Equal(rows, want) {
+		t.Fatalf("the merged set holds %v; this test needs %v, or it cannot tell one row's counts from another's", rows, want)
 	}
 	_, deletes := journalOf(t, slog.LevelInfo)
 
@@ -321,23 +329,24 @@ func TestADeleteOfAMergedSessionLeavesALineForEachRow(t *testing.T) {
 		t.Fatalf("delete the merged session: %v", err)
 	}
 
-	lines := deleteLinesOf(t, deletes(), append([]string{merged}, sources...))
+	// Three lines, and deleteLineOf fails unless exactly one of them names
+	// each removed row. With the counts below, every removed row is
+	// accounted for once, with its own numbers: a sum of the three would
+	// add nothing these two do not already hold.
+	lines := deleteLinesOf(t, deletes(), removed)
 	if len(lines) != 3 {
 		t.Fatalf("%d journal lines for a delete of a merged session and its two sources; want 3: %v", len(lines), lines)
 	}
-	gotSegments, gotVoice := 0.0, 0.0
-	for _, id := range append([]string{merged}, sources...) {
+	for _, id := range removed {
 		line := deleteLineOf(t, lines, id)
 		segments, segmentsOK := line["segments_deleted"].(float64)
 		voice, voiceOK := line["voice_records_deleted"].(float64)
 		if !segmentsOK || !voiceOK {
 			t.Fatalf("the line of %s has no counts: %v", id, line)
 		}
-		gotSegments, gotVoice = gotSegments+segments, gotVoice+voice
-	}
-	if int(gotSegments) != wantSegments || int(gotVoice) != wantVoice {
-		t.Errorf("the lines account for %v segment and %v voice-record rows; the delete removed %d and %d",
-			gotSegments, gotVoice, wantSegments, wantVoice)
+		if got := [2]int{int(segments), int(voice)}; got != rows[id] {
+			t.Errorf("the line of %s says %v segment and voice-record rows went with it; that row held %v", id, got, rows[id])
+		}
 	}
 }
 
