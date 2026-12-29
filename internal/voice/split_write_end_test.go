@@ -11,26 +11,25 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
-// endBetweenWritesStore is the loop's record with a point at which the
-// meeting's own end writes: before the write that shortens a said row, after
-// it, or after the write that stores the rest of its words as a row of their
-// own. The store has one connection, so the end's write runs between two of
-// the loop's writes, never inside one.
+// endBetweenWritesStore is the loop's record with the meeting's own end
+// written at a chosen point among the loop's own writes: before the first
+// write it makes once the store is armed, or after it. The store has one
+// connection, so the end's write runs between two of the loop's writes,
+// never inside one.
 type endBetweenWritesStore struct {
 	*storage.SQLiteStore
-	mu    sync.Mutex
-	armed bool
-	point string
-	end   func()
-	wrote []string
+	mu     sync.Mutex
+	armed  bool
+	point  string
+	end    func()
+	writes int
+	wrote  []string
 }
 
-func (s *endBetweenWritesStore) at(point, what string) {
+// at runs the end at point, once.
+func (s *endBetweenWritesStore) at(point string) {
 	s.mu.Lock()
 	run := s.armed && s.point == point
-	if s.armed && what != "" {
-		s.wrote = append(s.wrote, what)
-	}
 	if run {
 		s.armed = false
 	}
@@ -40,20 +39,65 @@ func (s *endBetweenWritesStore) at(point, what string) {
 	}
 }
 
+// after counts one write of the loop, once the test has armed the store,
+// and runs the end after the first of them when that is the point.
+func (s *endBetweenWritesStore) after(what string) {
+	s.mu.Lock()
+	if !s.armed {
+		s.mu.Unlock()
+		return
+	}
+	s.writes++
+	first := s.writes == 1
+	s.wrote = append(s.wrote, what)
+	s.mu.Unlock()
+	if first {
+		s.at(afterFirstWrite)
+	}
+}
+
 func (s *endBetweenWritesStore) SetVoiceDelivery(id int64, text, status string, held bool, exchange int, speech uint64, from, to time.Time) (bool, error) {
-	s.at("before the row is shortened", "")
+	s.at(beforeFirstWrite)
 	changed, err := s.SQLiteStore.SetVoiceDelivery(id, text, status, held, exchange, speech, from, to)
-	s.at("between the two writes", "shorten to "+text)
+	s.after("shorten to " + text)
 	return changed, err
 }
 
+func (s *endBetweenWritesStore) SetVoiceItemText(id int64, text string) error {
+	s.at(beforeFirstWrite)
+	err := s.SQLiteStore.SetVoiceItemText(id, text)
+	s.after("rewrite to " + text)
+	return err
+}
+
 func (s *endBetweenWritesStore) AddVoiceItem(item storage.VoiceItem) (int64, bool, error) {
+	if item.Kind == "said" {
+		s.at(beforeFirstWrite)
+	}
 	id, inserted, err := s.SQLiteStore.AddVoiceItem(item)
 	if item.Kind == "said" {
-		s.at("after the rest is stored", "insert "+item.Text)
+		s.after("insert " + item.Text)
 	}
 	return id, inserted, err
 }
+
+func (s *endBetweenWritesStore) SplitSaidRow(change storage.SaidRowChange, rest []storage.VoiceItem) (bool, []storage.VoiceItemInsert, error) {
+	s.at(beforeFirstWrite)
+	changed, added, err := s.SQLiteStore.SplitSaidRow(change, rest)
+	s.after("split: shorten to " + change.Text + ", then insert the rest")
+	return changed, added, err
+}
+
+// The points at which the meeting's end writes. "After the loop's first
+// write" is the point that decides this test: while a split is two writes
+// it falls between them, and the message's words are then in no row. The
+// other two are controls, where the record holds the whole answer or both
+// rows of the split.
+const (
+	beforeFirstWrite = "the end writes before the loop's first write"
+	afterFirstWrite  = "the end writes after the loop's first write"
+	afterEveryWrite  = "control: the end writes after every write of the loop"
+)
 
 // TestAMessageTheVoiceSaidGetsNoNoticeWhenTheEndWritesBetweenTheRowsOfASplit
 // fails if an agent is told nobody heard a message the voice said, because
@@ -62,13 +106,15 @@ func (s *endBetweenWritesStore) AddVoiceItem(item storage.VoiceItem) (int64, boo
 // fragment of one speech. The end waited for the loop (BeforeSessionEnd
 // returned, and the record holds the whole answer), and then the closing
 // voice decides each fragment alone, as a close does: the loop shortens the
-// stored row and stores the rest as a row of its own. While those are two
-// writes, an end between them sees the message's words in no row at all. The
-// controls are the same schedule with the end's write before and after both,
-// and each of the three with a message the voice never said, which owes its
-// notice. Ported from the red team's probe at bc1cabe5.
+// row it stored and stores the rest of the words as a row of their own.
+// While those are two writes, the end between them finds the message's
+// words in no row at all; as one write there is no moment between them.
+// The controls are the same schedule with the end's write before the loop's
+// writes and after all of them, and each of the three with a message the
+// voice never said, which owes its notice. Ported from the red team's probe
+// at bc1cabe5.
 func TestAMessageTheVoiceSaidGetsNoNoticeWhenTheEndWritesBetweenTheRowsOfASplit(t *testing.T) {
-	points := []string{"before the row is shortened", "between the two writes", "after the rest is stored"}
+	points := []string{beforeFirstWrite, afterFirstWrite, afterEveryWrite}
 	for _, said := range []bool{true, false} {
 		for _, point := range points {
 			name := point
@@ -114,13 +160,19 @@ func TestAMessageTheVoiceSaidGetsNoNoticeWhenTheEndWritesBetweenTheRowsOfASplit(
 				}
 				ended := make(chan error, 1)
 				cut.end = func() { ended <- store.EndSession("sess-1", loopBase.Add(time.Hour), "", "") }
-				cut.mu.Lock()
-				cut.armed = true
-				cut.mu.Unlock()
+				if point != afterEveryWrite {
+					cut.mu.Lock()
+					cut.armed = true
+					cut.mu.Unlock()
+				}
 				for _, fragment := range []string{"a", "b"} {
 					c.send(TalkEvent{Kind: Delivered, Speech: speech, Fragments: []string{fragment}, Outcome: OutcomeUnknown})
 				}
 				release() // the voice's events end, and the loop writes its decisions
+				if point == afterEveryWrite {
+					drainRecord(t, r)
+					cut.end()
+				}
 				select {
 				case err := <-ended:
 					if err != nil {
@@ -131,7 +183,7 @@ func TestAMessageTheVoiceSaidGetsNoNoticeWhenTheEndWritesBetweenTheRowsOfASplit(
 				}
 				drainRecord(t, r)
 				owed := owedNotices(t, store)
-				t.Logf("the loop wrote %q up to the end; the store owes %d notices, want %d", cut.wrote, len(owed), want)
+				t.Logf("the loop wrote %q; the store owes %d notices, want %d", cut.wrote, len(owed), want)
 				if len(owed) != want {
 					t.Errorf("the store owes %d notices, want %d", len(owed), want)
 				}

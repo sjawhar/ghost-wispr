@@ -231,31 +231,11 @@ func (s *SQLiteStore) AddVoiceItem(item VoiceItem) (int64, bool, error) {
 		return 0, false, fmt.Errorf("%s: %w", what, err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	result, err := tx.Exec(`INSERT INTO voice_record(session_id, exchange, at, heard_from, heard_to, kind, name, act, status, target, link, text, event_id, reply_to, held, reason, arguments, speech)
-		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-		       CASE WHEN ? AND EXISTS (SELECT 1 FROM sessions WHERE id = ? AND status = 'active') THEN 1 ELSE 0 END, ?, ?, ?
-		WHERE (NOT ? OR NOT EXISTS (SELECT 1 FROM voice_question_erasures WHERE session_id = ? AND heard_from <= ? AND heard_to >= ?))
-		  AND (? != 'reply' OR ? = '' OR NOT EXISTS (SELECT 1 FROM voice_reply_erasures WHERE event_id = ?))
-		ON CONFLICT DO NOTHING`,
-		item.SessionID, item.Exchange, recordTime(item.At), from, to, item.Kind,
-		optionalText(item.Name), optionalText(item.Act), optionalText(item.Status), optionalText(item.Target), optionalText(item.Link),
-		optionalText(item.Text), optionalText(item.EventID), item.ReplyTo, item.Held, item.SessionID, optionalText(item.Reason), arguments, int64(item.Speech),
-		spoken, item.SessionID, to, from, item.Kind, item.EventID, item.EventID)
+	id, inserted, err := insertVoiceItemTx(tx, item, from, to, arguments, spoken)
 	if err != nil {
 		return 0, false, fmt.Errorf("%s: %w", what, err)
 	}
-	if n, err := result.RowsAffected(); err != nil {
-		return 0, false, fmt.Errorf("%s: %w", what, err)
-	} else if n == 1 {
-		id, err := result.LastInsertId()
-		if err != nil {
-			return 0, false, fmt.Errorf("%s: %w", what, err)
-		}
-		if item.Held && item.Kind == "reply" {
-			if err := queueNoMeetingNotice(tx, id, item.EventID); err != nil {
-				return 0, false, fmt.Errorf("%s: %w", what, err)
-			}
-		}
+	if inserted {
 		if err := tx.Commit(); err != nil {
 			return 0, false, fmt.Errorf("%s: %w", what, err)
 		}
@@ -277,6 +257,121 @@ func (s *SQLiteStore) AddVoiceItem(item VoiceItem) (int64, bool, error) {
 		return 0, false, fmt.Errorf("%s: it was not stored and no reply exists for the event", what)
 	}
 	return reply.ID, false, nil
+}
+
+// insertVoiceItemTx stores item in tx and reports whether it stored a row.
+// It writes nothing, with no error, for a row a deletion erased and for a
+// reply event already stored; the caller decides what that means.
+//
+//nolint:gocritic // hugeParam: it takes the item AddVoiceItem took by value
+func insertVoiceItemTx(tx *sql.Tx, item VoiceItem, from, to, arguments any, spoken bool) (int64, bool, error) {
+	result, err := tx.Exec(`INSERT INTO voice_record(session_id, exchange, at, heard_from, heard_to, kind, name, act, status, target, link, text, event_id, reply_to, held, reason, arguments, speech)
+		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+		       CASE WHEN ? AND EXISTS (SELECT 1 FROM sessions WHERE id = ? AND status = 'active') THEN 1 ELSE 0 END, ?, ?, ?
+		WHERE (NOT ? OR NOT EXISTS (SELECT 1 FROM voice_question_erasures WHERE session_id = ? AND heard_from <= ? AND heard_to >= ?))
+		  AND (? != 'reply' OR ? = '' OR NOT EXISTS (SELECT 1 FROM voice_reply_erasures WHERE event_id = ?))
+		ON CONFLICT DO NOTHING`,
+		item.SessionID, item.Exchange, recordTime(item.At), from, to, item.Kind,
+		optionalText(item.Name), optionalText(item.Act), optionalText(item.Status), optionalText(item.Target), optionalText(item.Link),
+		optionalText(item.Text), optionalText(item.EventID), item.ReplyTo, item.Held, item.SessionID, optionalText(item.Reason), arguments, int64(item.Speech),
+		spoken, item.SessionID, to, from, item.Kind, item.EventID, item.EventID)
+	if err != nil {
+		return 0, false, err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return 0, false, err
+	}
+	if n != 1 {
+		return 0, false, nil
+	}
+	id, err := result.LastInsertId()
+	if err != nil {
+		return 0, false, err
+	}
+	if item.Held && item.Kind == "reply" {
+		if err := queueNoMeetingNotice(tx, id, item.EventID); err != nil {
+			return 0, false, err
+		}
+	}
+	return id, true, nil
+}
+
+// SaidRowChange is a change to a said row that already has a row: its new
+// text, and, for a row still pending, the decision that moves it to the
+// final speech's exchange, speech and heard span (Decide).
+type SaidRowChange struct {
+	ID       int64
+	Text     string
+	Decide   bool
+	Status   string
+	Held     bool
+	Exchange int
+	Speech   uint64
+	From, To time.Time
+}
+
+// VoiceItemInsert is what one insert of SplitSaidRow stored: the row's id,
+// and whether this call stored it.
+type VoiceItemInsert struct {
+	ID       int64
+	Inserted bool
+}
+
+// SplitSaidRow shortens a said row and stores the rest of its words as rows
+// of their own, in ONE transaction. A speech the voice splits late leaves
+// its words in two rows, and a reader between the two writes would find the
+// words in neither: a meeting's end that reads the record then counts no
+// row for a message the voice said, and tells its agent nobody heard it.
+// With one transaction every reader sees the rows before the split or
+// after, never between. An erasure of the shortened row or of any of the
+// rest refuses the whole change, which leaves the record as it was.
+func (s *SQLiteStore) SplitSaidRow(change SaidRowChange, rest []VoiceItem) (bool, []VoiceItemInsert, error) {
+	what := fmt.Sprintf("split said row %d into %d rows", change.ID, len(rest)+1)
+	for i := range rest {
+		if rest[i].Kind != "said" {
+			return false, nil, fmt.Errorf("%s: a %s row is none a split stores", what, rest[i].Kind)
+		}
+		if rest[i].HeardFrom == nil || rest[i].HeardTo == nil {
+			return false, nil, fmt.Errorf("%s: a row has no heard span, so no segment deletion could find it", what)
+		}
+	}
+	if change.Decide {
+		switch change.Status {
+		case "", VoiceDeliveryUnknown, VoiceDeliveryHeld:
+		default:
+			return false, nil, fmt.Errorf("%s: invalid status %q", what, change.Status)
+		}
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, nil, fmt.Errorf("%s: %w", what, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	changed := true
+	if change.Decide {
+		if changed, err = setVoiceDeliveryTx(tx, change); err != nil {
+			return false, nil, fmt.Errorf("%s: %w", what, err)
+		}
+	} else if _, err = tx.Exec(`UPDATE voice_record SET text = ? WHERE id = ? AND kind = 'said'`, optionalText(change.Text), change.ID); err != nil {
+		return false, nil, fmt.Errorf("%s: %w", what, err)
+	}
+	added := make([]VoiceItemInsert, 0, len(rest))
+	for i := range rest {
+		from, to := optionalTime(rest[i].HeardFrom), optionalTime(rest[i].HeardTo)
+		id, inserted, insertErr := insertVoiceItemTx(tx, rest[i], from, to, nil, true)
+		if insertErr != nil {
+			return false, nil, fmt.Errorf("%s: %w", what, insertErr)
+		}
+		if !inserted {
+			return false, nil, fmt.Errorf("%s: %w", what, ErrVoiceItemErased)
+		}
+		added = append(added, VoiceItemInsert{ID: id, Inserted: true})
+	}
+	if err := tx.Commit(); err != nil {
+		return false, nil, fmt.Errorf("%s: %w", what, err)
+	}
+	return changed, added, nil
 }
 
 // SetVoiceItem updates nonempty fields; only writes and messages can change
@@ -329,34 +424,46 @@ func (s *SQLiteStore) SetVoiceDelivery(id int64, text, status string, held bool,
 		return false, fmt.Errorf("begin voice delivery update: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	fromText, toText := recordTime(from), recordTime(to)
+	changed, err := setVoiceDeliveryTx(tx, SaidRowChange{ID: id, Text: text, Decide: true, Status: status,
+		Held: held, Exchange: exchange, Speech: speech, From: from, To: to})
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit voice delivery for row %d: %w", id, err)
+	}
+	return changed, nil
+}
+
+// setVoiceDeliveryTx decides a pending said row in tx and reports whether it
+// changed the row. A row an erasure removed gives ErrVoiceItemErased.
+func setVoiceDeliveryTx(tx *sql.Tx, change SaidRowChange) (bool, error) {
+	fromText, toText := recordTime(change.From), recordTime(change.To)
 	result, err := tx.Exec(`UPDATE voice_record SET text = ?, status = ?, exchange = ?, speech = ?, heard_from = ?, heard_to = ?,
 		held = CASE WHEN ? AND EXISTS (SELECT 1 FROM sessions WHERE id = voice_record.session_id AND status = 'active') THEN 1 ELSE 0 END
 		WHERE id = ? AND kind = 'said' AND status = ?
 		  AND NOT EXISTS (SELECT 1 FROM voice_question_erasures WHERE session_id = voice_record.session_id AND heard_from <= ? AND heard_to >= ?)`,
-		optionalText(text), optionalText(status), exchange, int64(speech), fromText, toText, held, id, VoiceDeliveryPending, toText, fromText)
+		optionalText(change.Text), optionalText(change.Status), change.Exchange, int64(change.Speech), fromText, toText,
+		change.Held, change.ID, VoiceDeliveryPending, toText, fromText)
 	if err != nil {
-		return false, fmt.Errorf("set voice delivery for row %d: %w", id, err)
+		return false, fmt.Errorf("set voice delivery for row %d: %w", change.ID, err)
 	}
 	n, err := result.RowsAffected()
 	if err != nil {
-		return false, fmt.Errorf("set voice delivery for row %d: %w", id, err)
+		return false, fmt.Errorf("set voice delivery for row %d: %w", change.ID, err)
 	}
 	if n == 0 {
 		var erased bool
 		err = tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM voice_record AS r
 			WHERE r.id = ? AND r.kind = 'said' AND r.status = ?
 			  AND EXISTS (SELECT 1 FROM voice_question_erasures AS e WHERE e.session_id = r.session_id AND e.heard_from <= ? AND e.heard_to >= ?))`,
-			id, VoiceDeliveryPending, toText, fromText).Scan(&erased)
+			change.ID, VoiceDeliveryPending, toText, fromText).Scan(&erased)
 		if err != nil {
-			return false, fmt.Errorf("check erased delivery span for row %d: %w", id, err)
+			return false, fmt.Errorf("check erased delivery span for row %d: %w", change.ID, err)
 		}
 		if erased {
-			return false, fmt.Errorf("set voice delivery for row %d: %w", id, ErrVoiceItemErased)
+			return false, fmt.Errorf("set voice delivery for row %d: %w", change.ID, ErrVoiceItemErased)
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return false, fmt.Errorf("commit voice delivery for row %d: %w", id, err)
 	}
 	return n != 0, nil
 }
