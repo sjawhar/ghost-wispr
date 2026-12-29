@@ -786,10 +786,42 @@ func TestAnEndedConversationsUndecidedAnswerWaits(t *testing.T) {
 	}
 }
 
+// TestATellingRunsTheWorkLeftForAfterTheLock fails unless what a wake tells the
+// voice, as it ends, runs the work that code under the loop's lock left for after
+// it (unlock). Nothing that the telling itself does leaves such work today, so the
+// test leaves some while the telling waits for the voice.
+func TestATellingRunsTheWorkLeftForAfterTheLock(t *testing.T) {
+	runParallel(t)
+	r := newLoopRig(t, true, nil)
+	c := r.wake("what is happening?")
+	r.waitTiming("wake_told") // the wake's own telling
+	tell := c.gate(func(g chan struct{}) { c.contextGate = g })
+	defer tell()
+	before := len(c.contextsNow())
+	r.l.mu.Lock()
+	told := r.l.tellHeldLocked(r.l.ex.talk, r.l.ex)
+	r.l.mu.Unlock()
+	eventually(t, "a second telling under way", func() bool { return len(c.contextsNow()) > before })
+	var ran atomic.Bool
+	r.l.mu.Lock()
+	r.l.later = append(r.l.later, func() { ran.Store(true) })
+	r.l.mu.Unlock()
+	tell()
+	select {
+	case <-told:
+	case <-time.After(testWait):
+		t.Fatal("the telling did not end")
+	}
+	if !ran.Load() {
+		t.Error("the telling ended and did not run the work left for after the lock")
+	}
+}
+
 // TestAWakeWritesHowManyResultsItTold fails unless a wake writes one timing line
 // with the voice it told, whether that was held results or that none is held, how
 // many, and none of their words; or if a wake that could not tell its voice writes
-// one.
+// one. A held row of spaces alone, which a split can leave, is no result that a
+// voice is told, so the line does not count it.
 func TestAWakeWritesHowManyResultsItTold(t *testing.T) {
 	runParallel(t)
 	told := func(r *loopRig) (lines []string) {
@@ -801,9 +833,24 @@ func TestAWakeWritesHowManyResultsItTold(t *testing.T) {
 		return lines
 	}
 	for _, keeps := range []bool{true, false} {
-		for held, text := range []string{"nothing-held", "held", "held"} {
-			t.Run(fmt.Sprintf("kept session %v, %d held", keeps, held), func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			held   int
+			spaces bool // the record also holds a held row of spaces alone
+			text   string
+		}{
+			{"0 held", 0, false, "nothing-held"},
+			{"1 held", 1, false, "held"},
+			{"2 held", 2, false, "held"},
+			{"0 held and a row of spaces", 0, true, "nothing-held"},
+			{"1 held and a row of spaces", 1, true, "held"},
+		} {
+			held, text := tc.held, tc.text
+			t.Run(fmt.Sprintf("kept session %v, %s", keeps, tc.name), func(t *testing.T) {
 				r := newLoopRig(t, keeps, nil)
+				if tc.spaces {
+					_, _, _ = r.rec.AddVoiceItem(storage.VoiceItem{SessionID: "sess-1", Kind: "said", Held: true, Status: storage.VoiceDeliveryHeld, Speech: 700, Text: " "})
+				}
 				for i := range held {
 					_, _, _ = r.rec.AddVoiceItem(storage.VoiceItem{SessionID: "sess-1", Kind: "reply", Held: true, Text: fmt.Sprintf("Build %d is green.", i)})
 				}
