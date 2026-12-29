@@ -2925,6 +2925,14 @@ type roomTurn struct {
 	session string
 }
 
+// keepRecentLocked keeps final t among the room's recent words, under the
+// session its words are filed in. A final filed in a session that is no
+// longer the settled one came after that session's end, whose hook may have
+// dropped the session's words already (dropEndedSession): it is not kept, so
+// no later meeting's seed gets it. The session manager moves off a session
+// only once its end is written, and runs the end's hook after that, so a
+// final kept here under its session is one that hook drops. Without a
+// session source (LoopConfig.Session), every final is kept.
 func (l *Loop) keepRecentLocked(t *Transcript, now time.Time) {
 	speaker := -1
 	if len(t.Words) > 0 {
@@ -2932,6 +2940,9 @@ func (l *Loop) keepRecentLocked(t *Transcript, now time.Time) {
 	}
 	session := l.sessionNow()
 	if t.Filed {
+		if t.FiledIn != "" && t.FiledIn != session && l.cfg.Session != nil {
+			return
+		}
 		session = t.FiledIn
 	}
 	l.recent = append(l.recentLocked(now), roomTurn{TurnText{Speaker: speaker, Text: strings.TrimSpace(t.Text), At: now}, session})
