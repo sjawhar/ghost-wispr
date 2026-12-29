@@ -13,7 +13,7 @@ func Routing(functions []Function) []string {
 	if declared["file_issue"] {
 		lines = append(lines,
 			"For work that is too long for the meeting, use file_issue.",
-			"A project key and a title are enough for file_issue: file on them, and do not ask the room for a description.")
+			IssueGuidance)
 	}
 	writes := declared["file_issue"] || declared["comment"] || declared["ask_person"] || declared["put_notes"]
 	if writes || declared["undo"] {

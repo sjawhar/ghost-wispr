@@ -49,10 +49,15 @@ const WriteControlGuidance = "Ask only for missing or ambiguous required informa
 // WriteGuidance tells the backend how to start a requested write.
 const WriteGuidance = "When a requested Dispatch write or undo has all required information, call the write function without asking for confirmation; do not repeat the content. " + WriteControlGuidance
 
+// IssueGuidance says what a request to file an issue needs. Every model that
+// can ask the room for more is told it: the one that speaks, and the one that
+// calls file_issue.
+const IssueGuidance = "To file an issue, a project and a title are enough: file it at once, and do not ask the room for a description."
+
 func registerActHandlers(s *Set, cfg *Config) {
 	if cfg.Writer != nil {
 		definitions := []struct{ name, description, properties, required string }{
-			{"file_issue", "File an unassigned issue in a project. A project key and a title are enough: file at once, and do not ask the room for a description. Put what the room said about the issue in body, and leave body out when the room said nothing more. Supply requester only when the room identified the person who asked.", `"project":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"},"parent":{"type":"string"},"requester":{"type":"string"}`, `"project","title"`},
+			{"file_issue", "File an unassigned issue in a project. " + IssueGuidance + " Put what the room said about the issue in body, in the room's own words rather than your summary of them, and leave body out when the room said nothing more. Supply requester only when the room identified the person who asked.", `"project":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"},"parent":{"type":"string"},"requester":{"type":"string"}`, `"project","title"`},
 			{"comment", "Write a comment on an issue. Supply requester only when the room identified the person who asked.", `"issue":{"type":"string"},"body":{"type":"string"},"requester":{"type":"string"}`, `"issue","body"`},
 			{"ask_person", "Open an ask for a person on an issue. Give the person's name as said in the room, or their email. If the match is missing or ambiguous, ask the room to clarify. Supply requester only when known.", `"issue":{"type":"string"},"person":{"type":"string","description":"The person's name as said in the room, or their email"},"question":{"type":"string"},"requester":{"type":"string"}`, `"issue","person","question"`},
 			{"put_notes", "Put a summary of this meeting on an issue. Supply requester only when known.", `"issue":{"type":"string"},"requester":{"type":"string"}`, `"issue"`},

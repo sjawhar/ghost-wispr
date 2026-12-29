@@ -20,13 +20,43 @@ func fileIssue(t *testing.T, args string) (Result, *actWriter, *actStore) {
 	return result, writer, store
 }
 
-// The request line the unit writes under every act of this session.
-const titleOnlyRequestLine = "written by Ghost Wispr at the request of a person in the meeting, in the meeting of 2026-01-02"
+// requestLine asks the unit for the line it writes under every act of this
+// session, rather than holding a copy of it: it files one issue with words no
+// line of the product holds, and takes what the unit wrote below them. A copy
+// here would make these tests agree with the product's own prose instead of
+// checking it, and would pass on a unit that wrote that line and nothing else.
+func requestLine(t *testing.T) string {
+	t.Helper()
+	const said = "A sentence from the room that no prompt and no act line holds."
+	_, writer, _ := fileIssue(t, `{"project":"TEST","title":"A title","body":"`+said+`"}`)
+	if len(writer.issues) != 1 {
+		t.Fatalf("control write %+v; want one issue", writer.issues)
+	}
+	line, cut := strings.CutPrefix(writer.issues[0].Body, said+"\n\n")
+	if !cut || line == "" {
+		t.Fatalf("description %q; want the room's words, a blank line, then the unit's own line", writer.issues[0].Body)
+	}
+	return line
+}
+
+// titleOnlyDescription is what the unit writes when the room said nothing
+// beyond a project and a title. The test of a description the room did give
+// anchors on this call, and this one on that, so neither holds a copy of the
+// unit's own words and a change to them fails one of the two.
+func titleOnlyDescription(t *testing.T) string {
+	t.Helper()
+	_, writer, _ := fileIssue(t, `{"project":"TEST","title":"A title"}`)
+	if len(writer.issues) != 1 {
+		t.Fatalf("control write %+v; want one issue", writer.issues)
+	}
+	return writer.issues[0].Body
+}
 
 // A project key and a title file the issue, with nothing else said about it.
-// Dispatch takes an issue whose description is empty (measured on SMOKE-299,
-// 2026-12-29), so the description is the request line alone.
+// Dispatch takes an issue whose description is empty, measured on the route
+// the unit writes through, so the description is the request line alone.
 func TestFileIssueFilesOnAProjectAndATitleAlone(t *testing.T) {
+	titleOnlyRequestLine := requestLine(t)
 	result, writer, store := fileIssue(t, `{"project":"TEST","title":"The kettle leaks"}`)
 	if result.Status != StatusOK {
 		t.Fatalf("result %+v; want a filed issue", result)
@@ -79,7 +109,7 @@ func TestFileIssueWithoutAProjectIsRefused(t *testing.T) {
 func TestFileIssueSendsAGivenDescriptionUnchanged(t *testing.T) {
 	const said = "It drips in the kitchen, and the floor is wet by noon."
 	_, writer, store := fileIssue(t, `{"project":"TEST","title":"The kettle leaks","body":"`+said+`"}`)
-	want := said + "\n\n" + titleOnlyRequestLine
+	want := said + "\n\n" + titleOnlyDescription(t)
 	if len(writer.issues) != 1 || writer.issues[0].Body != want {
 		t.Fatalf("description %+v; want %q", writer.issues, want)
 	}
@@ -169,14 +199,23 @@ func TestUndoNamesAnIssueFiledOnATitleAloneByItsTitle(t *testing.T) {
 // without it, and with nothing said its description starts with the parent
 // that was asked for, not with an empty paragraph.
 func TestATitleOnlyIssueUnderARefusingParentStartsWithTheRequestedParent(t *testing.T) {
+	line := requestLine(t)
 	writer, store := &actWriter{refuseParent: true}, &actStore{}
 	set := New(&Config{Writer: writer, Store: store})
 	runAct(t, set, "file_issue", `{"project":"TEST","title":"The kettle leaks","parent":"TEST-2"}`, 1)
-	want := "Requested parent: TEST-2\n\n" + titleOnlyRequestLine
-	if len(writer.issues) != 2 || writer.issues[1].Parent != "" || writer.issues[1].Body != want {
-		t.Fatalf("Dispatch writes %+v; want the second with no parent and the description %q", writer.issues, want)
+	if len(writer.issues) != 2 || writer.issues[1].Parent != "" {
+		t.Fatalf("Dispatch writes %+v; want a second write with no parent", writer.issues)
 	}
-	if store.rows[0].Text != want {
-		t.Fatalf("record %q; want the text Dispatch got", store.rows[0].Text)
+	// The shape, not the wording: a first paragraph that names the parent the
+	// room asked for, then the line the unit writes under every act. The fault
+	// this guards left that first paragraph empty, which undo reads as the
+	// excerpt of the act.
+	body := writer.issues[1].Body
+	first, rest, cut := strings.Cut(body, "\n\n")
+	if !cut || first == "" || !strings.Contains(first, "TEST-2") || rest != line {
+		t.Fatalf("description %q; want a first paragraph naming TEST-2, then %q", body, line)
+	}
+	if store.rows[0].Text != body {
+		t.Fatalf("record %q; want the text Dispatch got, %q", store.rows[0].Text, body)
 	}
 }

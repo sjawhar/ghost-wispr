@@ -214,6 +214,23 @@ func TestBothModelsAreToldToWriteWithoutConfirmation(t *testing.T) {
 	}
 }
 
+// TestBothModelsAreToldWhatAnIssueNeeds: the model that speaks can ask the
+// room for a description before it delegates anything, and the backend before
+// it calls file_issue, so each is told that a project and a title are enough.
+func TestBothModelsAreToldWhatAnIssueNeeds(t *testing.T) {
+	gptlive.RunParallel(t)
+	conversation, _, start, _ := open(t, function("file_issue"))
+	defer closeConversation(t, conversation)
+	for _, tc := range []struct{ name, prompt string }{
+		{"live", start.Session.Instructions},
+		{"backend", start.Session.Delegation.Responses.Instructions},
+	} {
+		if !strings.Contains(tc.prompt, tools.IssueGuidance) {
+			t.Errorf("%s instructions lack %q:\n%s", tc.name, tools.IssueGuidance, tc.prompt)
+		}
+	}
+}
+
 // TestBothModelsAreToldToSayARefusedWriteWasNotDone: in INFRA-7459's live write check of session
 // 20261214031148 an undo was refused, and the voice told the room "Okay." and never said the undo
 // was not done.
