@@ -472,7 +472,7 @@ func (r *JoinedAgents) Join(ctx context.Context, agent string, order storage.Mes
 	target, live := r.meetingNowLocked()
 	// The agent's own waiting row is bound before the ends that are due are
 	// written: bound to a meeting that has ended, it is one of them.
-	if err := r.bindWaitingOfLocked(agent, live); err != nil {
+	if err := r.bindWaitingOfLocked(agent, live, joinText); err != nil {
 		return err
 	}
 	// The ends that are due are written before the row is counted. A join of
@@ -569,14 +569,31 @@ func (r *JoinedAgents) Leave(agent string, order storage.MessageOrder) error {
 	return nil
 }
 
-// leaveLocked applies agent's LEAVE at order: it drops what the agent is
-// owed, ends its open join, writes order, and ends a hold at or below order.
+// leaveLocked applies agent's LEAVE at order: it binds the agent's own
+// waiting join, drops what the agent is owed, ends its open join, writes
+// order, and ends a hold at or below order.
+//
+// The bind comes first, as a JOIN's does (Join, bindWaitingOfLocked): the
+// LEAVE is the agent's own word that it was there, so a meeting that ran
+// while its join waited is one it listened to, and that meeting's page must
+// list it (R1). Nothing else may have bound the row by now: an end the
+// unit's stop cut off runs no sealed hook, and after the restart the LEAVE
+// can come before the first round. Bound to a meeting that has ended, the
+// join ends with it there, and the drop below forgets the last pointer it
+// is then owed. A failed bind refuses the LEAVE, which is held and applied
+// again, since the row would otherwise end unbound and the page would never
+// list the agent.
+//
 // The drop runs before the leave's write, which also writes the LEAVE's
 // place: once that place is written the LEAVE is applied and a copy of it
 // changes nothing, so the drop must already be done. Reported as delivered
 // with a pointer still owed, the next round would send that pointer to an
 // agent that left.
 func (r *JoinedAgents) leaveLocked(agent string, order storage.MessageOrder) error {
+	_, live := r.meetingNowLocked()
+	if err := r.bindWaitingOfLocked(agent, live, leaveText); err != nil {
+		return err
+	}
 	if err := r.dropOwedOfLocked(agent); err != nil {
 		return fmt.Errorf("voice: drop the last pointer owed to %s, who left: %w", agent, err)
 	}
@@ -1622,28 +1639,29 @@ func (r *JoinedAgents) bindWaitingLocked(live string, answered map[string]envoy.
 }
 
 // bindWaitingOfLocked binds the waiting join of agent, and of no other
-// agent: a JOIN is the agent's own word that it is there, so it binds its
-// own row before it adds one (Join), while another agent's waiting row is
-// the round's to bind, by the registry answer that round reads for it. A
-// JOIN that bound every waiting row would bind them with no answer at all,
-// and a page would list an agent for a meeting that began after it went
-// away.
+// agent, before the agent's word applies: a JOIN or a LEAVE is the agent's
+// own word that it is there, so each binds its own row first (Join,
+// leaveLocked), while another agent's waiting row is the round's to bind,
+// by the registry answer that round reads for it. A word that bound every
+// waiting row would bind them with no answer at all, and a page would list
+// an agent for a meeting that began after it went away.
 //
 // It reports the failure that leaves the agent's own row waiting, which
-// refuses the JOIN: the row would hold the agent's only open join, the JOIN
-// would add none beside it, and the agent would hear nothing of the meeting
-// it joined.
-func (r *JoinedAgents) bindWaitingOfLocked(agent, live string) error {
+// refuses the word: for a JOIN the row would hold the agent's only open
+// join, the JOIN would add none beside it, and the agent would hear nothing
+// of the meeting it joined; for a LEAVE the row would end unbound, and the
+// meeting it waited through would never list it.
+func (r *JoinedAgents) bindWaitingOfLocked(agent, live, word string) error {
 	open, err := r.open()
 	if err != nil {
-		return fmt.Errorf("voice: read the joins before the JOIN of %s: %w", agent, err)
+		return fmt.Errorf("voice: read the joins before the %s of %s: %w", word, agent, err)
 	}
 	for i := range open {
 		if open[i].Agent != agent {
 			continue
 		}
 		if err := r.bindRowLocked(&open[i], live, nil); err != nil {
-			return fmt.Errorf("voice: bind the waiting join of %s before its JOIN: %w", agent, err)
+			return fmt.Errorf("voice: bind the waiting join of %s before its %s: %w", agent, word, err)
 		}
 	}
 	return nil
