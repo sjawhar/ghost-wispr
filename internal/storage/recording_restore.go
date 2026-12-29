@@ -195,18 +195,23 @@ func refinementRecordingPaths(q querier, query string, args ...any) ([]string, e
 // session, nothing for a session merged into another, and it never replaces
 // the start's own automatic retry (attempted), which this restore is part
 // of. Without the option nothing on this unit refines the restored
-// recording, and the row is left as the restore found it: pending with no
-// retry owed, as every refinement reads on such a unit.
+// recording, so the write leaves the row as it found it but for the
+// recording itself: the refinement keeps the status it had, which for a
+// failed or no_audio refinement is the one the page offers a Retry for
+// (web/src/components/SessionCard.svelte). Made pending there, it would
+// read as a refinement under way that nothing runs, with no Retry offered
+// and the page's delete note saying it is still being refined
+// (web/src/components/AudioPlayer.svelte).
 func (s *SQLiteStore) RestoreAudioForRefinement(id, beforeAudioPath, restoredAudioPath string, opts ...EndOption) (bool, error) {
 	owesRefinement := slices.Contains(opts, OwesRefinement)
 	if strings.TrimSpace(restoredAudioPath) == "" {
 		return false, errors.New("restored audio path is required")
 	}
 	res, err := s.db.Exec(`UPDATE sessions SET audio_path = ?, audio_removed_at = '',
-			refinement_status = CASE WHEN refinement_status = ? THEN refinement_status ELSE ? END,
+			refinement_status = CASE WHEN ? AND refinement_status != ? THEN ? ELSE refinement_status END,
 			refinement_resume = CASE WHEN ? AND refinement_status != ? AND test_session = 0 AND status != ? AND refinement_resume != ? THEN ? ELSE refinement_resume END
 		WHERE id = ? AND audio_path = ?`,
-		restoredAudioPath, RefinementRunning, RefinementPending,
+		restoredAudioPath, owesRefinement, RefinementRunning, RefinementPending,
 		owesRefinement, RefinementRunning, SessionMerged, refinementResumeAttempted, refinementResumeSealWait,
 		id, beforeAudioPath)
 	if err != nil {
