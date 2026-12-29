@@ -78,7 +78,7 @@ func TestAWaitingJoinHearsAMeetingWhoseStartThePrerollDatedBack(t *testing.T) {
 					t.Fatal(err)
 				}
 				rig.mu.Lock()
-				rig.recording = "sess-1"
+				rig.meeting, rig.phase = "sess-1", PhaseRecording
 				rig.mu.Unlock()
 				line := rig.say("sess-1", "the bridge holds")
 				if closed {
@@ -395,10 +395,11 @@ func (s *failingStep) StoreJoinedAgentFlight(id int64, sessionID string, flight 
 // it.
 func (r *joinRig) agentWork(agent string) []pointer {
 	r.t.Helper()
-	recording, upTo := r.roster.recording(), r.roster.rangeCap()
+	upTo := r.roster.rangeCap()
 	r.roster.mu.Lock()
 	defer r.roster.mu.Unlock()
-	return r.roster.agentWorkLocked(agent, recording, upTo)
+	_, live := r.roster.meetingNowLocked()
+	return r.roster.agentWorkLocked(agent, live, upTo)
 }
 
 func (s *failingStep) LeaveJoinedAgent(agent string, at time.Time, order storage.MessageOrder) (bool, error) {
