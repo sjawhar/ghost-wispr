@@ -348,15 +348,14 @@ func TestALaterRefinementWaitsUntilTheSealedHookReportsTheLinesSealed(t *testing
 }
 
 // TestARefinementThatWaitsForTheSealedHookIsMarkedWhenItsWaitBegins fails if
-// a refinement that waits for the sealed hook, at a meeting's end or in
-// RefineSession, is not marked waiting in the store before the wait calls
-// the hook again (Store.MarkRefinementSealWait): a stop during the wait then
-// leaves it pending, and no start runs it. It fails if the wait's end is not
-// recorded before the refinement's claim (Store.EndRefinementSealWait), also
-// when the claim is refused because the recording is gone: the next start
-// would take that refinement for one a stop cut off. It fails if a stop
-// during the wait ends the mark, or if a refinement the hook reports sealed
-// at once is marked.
+// a refinement, at a meeting's end or in RefineSession, is not marked owed in
+// the store before the first call of the sealed hook: by the end's own write
+// (storage.OwesRefinement, "owed"), or by RefineSession's mark
+// (Store.MarkRefinementSealWait, "mark"). A stop or an exit during the wait,
+// or a claim that fails, then leaves it pending, and no start runs it. It
+// fails if anything but the claim ends the mark (the store records no end
+// of a wait), also when the claim is refused because the recording is gone,
+// or if a stop during the wait ends the mark.
 func TestARefinementThatWaitsForTheSealedHookIsMarkedWhenItsWaitBegins(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -412,8 +411,12 @@ func TestARefinementThatWaitsForTheSealedHookIsMarkedWhenItsWaitBegins(t *testin
 			} else {
 				sessionID = endedMeeting(t, manager)
 			}
-			mark, ended, claim := "mark "+sessionID, "end "+sessionID, "claim "+sessionID
-			want := []string{mark, ended, claim}
+			mark := "mark " + sessionID
+			if !tc.later {
+				mark = "owed " + sessionID
+			}
+			claim := "claim " + sessionID
+			want := []string{mark, claim}
 			switch {
 			case tc.stop:
 				for range 2 { // the end's call, and one by the wait
@@ -447,20 +450,17 @@ func TestARefinementThatWaitsForTheSealedHookIsMarkedWhenItsWaitBegins(t *testin
 				case <-time.After(30 * time.Second):
 					t.Fatal("control: the refinement never started once the sealed hook reported the lines sealed")
 				}
-				if tc.failures == 0 {
-					want = []string{claim}
-				}
 			}
 			if got := store.sealWaits(); !slices.Equal(got, want) {
 				t.Fatalf("the store recorded %q, want %q", got, want)
 			}
-			if tc.failures != 1 {
-				return
-			}
 			mu.Lock()
 			defer mu.Unlock()
-			if len(logAtCall) < 2 || len(logAtCall[0]) != 0 || !slices.Equal(logAtCall[1], []string{mark}) {
-				t.Fatalf("the store had recorded %q by each call of the hook, want nothing by the first and the mark alone by the wait's call", logAtCall)
+			if len(logAtCall) == 0 || !slices.Equal(logAtCall[0], []string{mark}) {
+				t.Fatalf("the store had recorded %q by each call of the hook, want the mark alone by the first", logAtCall)
+			}
+			if tc.failures == 1 && (len(logAtCall) < 2 || !slices.Equal(logAtCall[1], []string{mark})) {
+				t.Fatalf("the store had recorded %q by each call of the hook, want the mark alone by the wait's call", logAtCall)
 			}
 		})
 	}
@@ -635,14 +635,14 @@ func TestTheSealedWaitLogsThePathThatWaitsAndWhatEndedIt(t *testing.T) {
 // refinement retry it should not, or none when it should. An end with no
 // recording, or while batch transcription is off, starts no refinement, so
 // no refinement of it waits for the sealed lines or is refused by the stop:
-// when its sealed hook fails at the end, or when it ends once the stop has
-// run, its refinement must stay as the end left it, with no retry owed. The
-// start would make that refinement failed and owe it a retry that cannot
-// run. An end with both, whose refinement the stop refused, must be owed that
-// retry: before, one whose lines the hook reported sealed at once was not,
-// and its refinement stayed pending for good. It breaks if the end marks the
-// refinement's wait (MarkRefinementSealWait) before it checks that it has a
-// refinement to start, or does not mark a refinement the stop refused.
+// its refinement must stay as the end left it, with no retry owed, also for
+// the ordinary end of a unit with no batch transcriber, whose refinements
+// read pending for good. The start would make that refinement failed and owe
+// it a retry that cannot run. An end with both, whose refinement the stop
+// refused, must be owed that retry: before, one whose lines the hook
+// reported sealed at once was not, and its refinement stayed pending for
+// good. It breaks if the end marks a refinement owed (storage.OwesRefinement)
+// without checking that it has one to start, or does not mark one it has.
 func TestAnEndOwesTheNextStartARefinementOnlyWhenItHasOne(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -654,9 +654,11 @@ func TestAnEndOwesTheNextStartARefinementOnlyWhenItHasOne(t *testing.T) {
 		owed       bool   // the next start owes the refinement one retry
 	}{
 		{name: "no recording, lines not sealed", batch: true, refinement: storage.RefinementNoAudio},
+		{name: "no batch transcription", recording: true, sealed: true, refinement: storage.RefinementPending},
 		{name: "no batch transcription, lines not sealed", recording: true, refinement: storage.RefinementPending},
 		{name: "no recording, ended after the stop", batch: true, stopped: true, sealed: true, refinement: storage.RefinementNoAudio},
 		{name: "no batch transcription, ended after the stop", recording: true, stopped: true, sealed: true, refinement: storage.RefinementPending},
+		{name: "refined", recording: true, batch: true, sealed: true, refinement: storage.RefinementCompleted},
 		{name: "refused by the stop, lines sealed", recording: true, batch: true, stopped: true, sealed: true, refinement: storage.RefinementFailed, owed: true},
 		{name: "refused by the stop, lines not sealed", recording: true, batch: true, stopped: true, refinement: storage.RefinementFailed, owed: true},
 	} {
@@ -693,9 +695,28 @@ func TestAnEndOwesTheNextStartARefinementOnlyWhenItHasOne(t *testing.T) {
 			if err := manager.ForceEndSession(context.Background()); err != nil {
 				t.Fatalf("end session: %v", err)
 			}
+			if tc.refinement == storage.RefinementCompleted {
+				deadline := time.Now().Add(30 * time.Second)
+				for {
+					session, err := store.GetSession(id)
+					if err != nil {
+						t.Fatalf("GetSession: %v", err)
+					}
+					if session.RefinementStatus == storage.RefinementCompleted {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatalf("control: the end's refinement is %q, never completed", session.RefinementStatus)
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+			}
 			// The stop: the end's background work ends before the store closes.
 			if err := manager.StopBackground(context.Background()); err != nil {
 				t.Fatalf("stop the background work: %v", err)
+			}
+			if tc.batch {
+				expectNonePendingUnmarked(t, store, "the end and the stop")
 			}
 
 			if err := store.RecoverStaleRefinements(); err != nil { // the next start
