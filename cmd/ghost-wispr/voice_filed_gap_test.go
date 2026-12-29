@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -26,13 +27,13 @@ type heldAfterKeeping struct {
 	kept, release chan struct{}
 }
 
-func (h *heldAfterKeeping) MessageKeptOn(stream session.LiveStream, mr *api.MessageResponse) (*api.MessageResponse, string, error) {
-	kept, filedIn, err := h.Manager.MessageKeptOn(stream, mr)
+func (h *heldAfterKeeping) MessageKeptOn(stream session.LiveStream, mr *api.MessageResponse) (*api.MessageResponse, session.Filing, error) {
+	kept, filed, err := h.Manager.MessageKeptOn(stream, mr)
 	h.once.Do(func() {
 		close(h.kept)
 		<-h.release
 	})
-	return kept, filedIn, err
+	return kept, filed, err
 }
 
 // heardByLoop is the exchange loop, which also reports each transcript the
@@ -85,6 +86,7 @@ func newFilingRig(t *testing.T) *filingRig {
 		Voice:    func() (voice.Voice, error) { return loopVoice{opened: r.opened}, nil },
 		Recorder: store, Tap: voice.NewTap(), Detector: transcript.New([]string{"Wispr"}),
 		Session: manager.SettledSession, SessionMark: manager.SessionMark, SessionOfStart: manager.SessionOfStart,
+		SessionOfFiling: manager.SessionOfFiling,
 	})
 	t.Cleanup(r.loop.Close)
 	starts, ends := make(chan struct{}), make(chan struct{})
@@ -111,7 +113,16 @@ func newFilingRig(t *testing.T) *filingRig {
 // once the manager has taken it; the callback's error comes on the channel.
 func (r *filingRig) hear(t *testing.T, text string) <-chan error {
 	t.Helper()
-	final := deepgramResult(t, `{"type":"Results","is_final":true,"speech_final":true,"channel":{"alternatives":[{"transcript":"`+text+
+	return r.hearFinal(t, text, true)
+}
+
+// hearFinal is hear for a final that ends its speech (speechFinal), which
+// stores the words the manager buffered, or one that does not, whose words
+// wait in the buffer for the next store.
+func (r *filingRig) hearFinal(t *testing.T, text string, speechFinal bool) <-chan error {
+	t.Helper()
+	final := deepgramResult(t, `{"type":"Results","is_final":true,"speech_final":`+strconv.FormatBool(speechFinal)+
+		`,"channel":{"alternatives":[{"transcript":"`+text+
 		`","words":[{"word":"x","punctuated_word":"`+text+`","start":1.0,"end":1.5}]}]}}`)
 	done := make(chan error, 1)
 	go func() { done <- r.callback.Message(final) }()
@@ -446,6 +457,79 @@ func TestAVoiceOpenedAfterTheOldMeetingEndedGetsNoneOfItsWords(t *testing.T) {
 			}
 			if slices.Contains(recent, words) {
 				t.Errorf("a voice opened after the old meeting ended has the old meeting's words in its seed: %q", recent)
+			}
+		})
+	}
+}
+
+// TestTheWordsFiledForTheNextMeetingFollowItWhenItsStartHookRunsFirst fails
+// if a final the session manager filed for the next session, heard with no
+// meeting current, reaches the voice after the next start settled and the
+// loop heard it (Loop.SessionStarted, in the manager's own goroutine), and
+// the voice of the meeting after that opens with its words in its seed. The
+// words go to the meeting that start opened, so its end must drop them: the
+// loop must learn their meeting from the manager's record of filing events,
+// not from the start hook, which ran before it kept them. The control hands
+// the final on before the start.
+func TestTheWordsFiledForTheNextMeetingFollowItWhenItsStartHookRunsFirst(t *testing.T) {
+	const words = "Before the meeting we chose crimson."
+	for _, hookFirst := range []bool{false, true} {
+		name := "control: the callback hands the final on before the start"
+		if hookFirst {
+			name = "the start settles and its hook runs before the callback hands the final on"
+		}
+		t.Run(name, func(t *testing.T) {
+			runParallel(t)
+			r := newFilingRig(t)
+			r.letStarts()
+			r.letEnds()
+			// A final that does not end its speech: its words wait in the
+			// buffer, and the start below, not this final, opens the meeting.
+			done := r.hearFinal(t, words, false)
+			if !hookFirst {
+				r.handOn(t, done)
+			}
+			meeting, err := r.manager.ManualStartSession(t.Context(), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := nextOn(t, r.started, "start hook of the meeting"); got != meeting {
+				t.Fatalf("control: the start hook ran for %s, want the meeting %s", got, meeting)
+			}
+			if hookFirst {
+				r.handOn(t, done)
+			}
+			heard := nextOn(t, r.heard, "final handed to the voice")
+			// The end stores the words waiting in the buffer first (forceEnd).
+			if err := r.manager.ForceEndSessionOf(t.Context(), meeting); err != nil {
+				t.Fatal(err)
+			}
+			if got := nextOn(t, r.ended, "end hook of the meeting"); got != meeting {
+				t.Fatalf("control: the end hook ran for %s, want the meeting %s", got, meeting)
+			}
+			nextID, err := r.manager.ManualStartSession(t.Context(), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := nextOn(t, r.started, "start hook of the next meeting"); got != nextID {
+				t.Fatalf("control: the start hook ran for %s, want the next meeting %s", got, nextID)
+			}
+			opened, recent := r.wake(t)
+
+			if !heard.Filed || heard.FiledIn != "" {
+				t.Fatalf("control: the final reached the voice filed %v in %q, want filed for the next session", heard.Filed, heard.FiledIn)
+			}
+			if got := r.storedText(t, meeting); !slices.Equal(got, []string{words}) {
+				t.Fatalf("control: the meeting stored %q, want %q", got, words)
+			}
+			if got := r.storedText(t, nextID); len(got) != 0 {
+				t.Fatalf("control: the next meeting stored %q, want nothing", got)
+			}
+			if opened != nextID {
+				t.Fatalf("control: the wake opened the voice in %q, want the next meeting %s", opened, nextID)
+			}
+			if slices.Contains(recent, words) {
+				t.Errorf("the next meeting's voice opened with words the meeting before it stored in its seed: %q", recent)
 			}
 		})
 	}

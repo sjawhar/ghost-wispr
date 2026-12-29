@@ -47,9 +47,9 @@ func (m *namedWordClock) Message(mr *api.MessageResponse) error {
 	return err
 }
 
-func (m *namedWordClock) MessageKeptOn(stream session.LiveStream, mr *api.MessageResponse) (*api.MessageResponse, string, error) {
+func (m *namedWordClock) MessageKeptOn(stream session.LiveStream, mr *api.MessageResponse) (*api.MessageResponse, session.Filing, error) {
 	if len(mr.Channel.Alternatives) == 0 || len(mr.Channel.Alternatives[0].Words) == 0 {
-		return mr, "", nil
+		return mr, session.Filing{}, nil
 	}
 	if stream == nil {
 		stream = m.rc
@@ -57,7 +57,7 @@ func (m *namedWordClock) MessageKeptOn(stream session.LiveStream, mr *api.Messag
 	w := mr.Channel.Alternatives[0].Words[0]
 	at := time.Duration(w.Start * float64(time.Second))
 	m.words <- namedWord{w.Word, stream.CapturedBefore(at), stream.CapturedSince(at), stream.Captured(), time.Now()}
-	return mr, "", nil
+	return mr, session.Filing{}, nil
 }
 
 // oneWordResult is a final result whose one word is at 10 ms into its

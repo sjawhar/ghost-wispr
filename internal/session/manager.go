@@ -49,6 +49,8 @@ type Manager struct {
 	sessionStarts                  int               // session starts under way
 	sessionSeq                     uint64            // settled session starts so far; each start's sequence number (SessionMark)
 	startIDs                       map[uint64]string // the last startIDsKept settled starts' ids, by sequence number (SessionOfStart)
+	filings                        uint64            // filing events so far: each settled session start, which takes the words that wait for the next session (SessionOfFiling)
+	filedTo                        map[uint64]string // the last filingsKept filing events' sessions, by number (SessionOfFiling)
 	startsDone                     *sync.Cond        // signalled (with mu) when a session start finishes
 	endingSession                  bool              // an end of the current session is under way
 	endsDone                       *sync.Cond        // signalled (with mu) when an end of the session finishes, when endsRunning falls, and when a flush ends
@@ -163,10 +165,19 @@ func (m *Manager) Message(mr *api.MessageResponse) error {
 }
 
 // MessageKept is MessageKeptOn for a result of the live stream's current
-// socket (SetLiveStream), without the session its words are filed in.
+// socket (SetLiveStream), without where its words are filed.
 func (m *Manager) MessageKept(mr *api.MessageResponse) (*api.MessageResponse, error) {
 	kept, _, err := m.MessageKeptOn(nil, mr)
 	return kept, err
+}
+
+// Filing is where the session manager files the words it keeps of a final
+// (MessageKeptOn): in session Session, or, with Session "", in the session
+// of the first filing event after the count After (SessionOfFiling), which
+// had not come when it filed them.
+type Filing struct {
+	Session string
+	After   uint64
 }
 
 // MessageKeptOn takes a Deepgram live result, timed in stream, the stream of
@@ -180,14 +191,15 @@ func (m *Manager) MessageKept(mr *api.MessageResponse) (*api.MessageResponse, er
 // mr: such words are from before the pause, and go at most to the session
 // the pause ends, never to a later one. The voice reads the result it
 // returns, so no word from before a pause, or from an ended recording, can
-// wake it. For a final, it also returns the session the words it keeps are
-// filed in (filedInLocked), decided in the hold that buffers them, so no end
-// or start of a session can come between. Words filed in the next session
-// go to the first start that settles after that hold: its session once it
-// has settled before MessageKeptOn returns, as when they open it
-// (SessionOfStart), else "". For an interim, or a result it keeps nothing
-// of, it returns "".
-func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (kept *api.MessageResponse, filedIn string, err error) {
+// wake it. For a final, it also returns where the words it keeps are filed
+// (Filing), decided in the hold that buffers them, so no end or start of a
+// session can come between: the session filedInLocked names, or, for words
+// filed in the next session, the count of filing events so far; their
+// session is the first filing event's after it. Once that event has come
+// before MessageKeptOn returns, as when the words open the session, it also
+// names the session (SessionOfFiling). For an interim, or a result it keeps
+// nothing of, it returns the zero Filing.
+func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (kept *api.MessageResponse, filed Filing, err error) {
 	if mr.FromFinalize {
 		// After the words below are buffered or saved, so a waiter ending the
 		// session on this signal saves them too.
@@ -197,7 +209,7 @@ func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (kep
 		if mr.IsFinal {
 			m.releasePreroll()
 		}
-		return nil, "", nil
+		return nil, Filing{}, nil
 	}
 	m.mu.Lock()
 	if stream == nil {
@@ -209,7 +221,7 @@ func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (kep
 		if mr.IsFinal {
 			m.releasePreroll()
 		}
-		return nil, "", nil
+		return nil, Filing{}, nil
 	}
 	m.holdPreroll(stream, heardFrom(kept, liveWords(kept)))
 
@@ -218,7 +230,7 @@ func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (kep
 	// step under m.mu, which ResumeCapture and the end also hold.
 	m.mu.Lock()
 	kept = m.afterFloorLocked(stream, kept)
-	resumes, starts := m.resumes, m.sessionSeq
+	resumes := m.resumes
 	if kept != nil && mr.IsFinal {
 		words := liveWords(kept)
 		if len(words) == 0 {
@@ -227,14 +239,14 @@ func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (kep
 		}
 		m.timeCapturedLocked(stream, words)
 		m.buffer.AddWords(words)
-		filedIn = m.filedInLocked(words)
+		filed = Filing{Session: m.filedInLocked(words), After: m.filings}
 	}
 	m.mu.Unlock()
 	if kept == nil {
 		if mr.IsFinal {
 			m.releasePreroll()
 		}
-		return nil, "", nil
+		return nil, Filing{}, nil
 	}
 	if mr.IsFinal {
 		m.detector.OnSpeech()
@@ -278,18 +290,14 @@ func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (kep
 		err = m.flushBuffer()
 	}
 	if _, capturing, _ := m.capturingSince(resumes); !capturing {
-		return nil, "", err
+		return nil, Filing{}, err
 	}
-	if mr.IsFinal && filedIn == "" {
-		// Words filed in the next session go to the first start that settles
-		// after the hold that filed them. Once that start has settled, as when
-		// these words opened it, its record names the session, and no end or
-		// start since can change it. A start runs its hook in its own
-		// goroutine (finishSessionStart), so the voice can hear the start
-		// before this final, and must not get it filed in no session then.
-		filedIn = m.SessionOfStart(starts + 1)
+	if mr.IsFinal && filed.Session == "" {
+		// A filing event that came since the hold, as the start these words
+		// opened, names their session, and no event since can change it.
+		filed.Session = m.SessionOfFiling(filed.After)
 	}
-	return kept, filedIn, err
+	return kept, filed, err
 }
 
 // capturingSince returns, from one hold of m.mu: the current session;
@@ -1484,6 +1492,32 @@ func (m *Manager) SessionOfStart(seq uint64) string {
 	return m.startIDs[seq]
 }
 
+// filingsKept is how many filing events SessionOfFiling can still name: far
+// more than come while the voice keeps a final, two minutes at most.
+const filingsKept = 64
+
+// fileLocked records a filing event: the words that wait for the next
+// session go to session id. It must be called with m.mu held.
+func (m *Manager) fileLocked(id string) {
+	m.filings++
+	if m.filedTo == nil {
+		m.filedTo = map[uint64]string{}
+	}
+	m.filedTo[m.filings] = id
+	// In the counter's own wrapping arithmetic, as startIDs.
+	delete(m.filedTo, m.filings-filingsKept)
+}
+
+// SessionOfFiling is the session of the first filing event after the count
+// after (Filing.After): the session that takes words filed then for the next
+// session. It is "" while no such event has come, or once it is older than
+// filingsKept.
+func (m *Manager) SessionOfFiling(after uint64) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.filedTo[after+1]
+}
+
 func (m *Manager) SetBatchTranscriber(t transcribe.BatchTranscriber) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1779,6 +1813,7 @@ func (m *Manager) finishSessionStart() {
 		// arithmetic: before that many starts it names none, and across the
 		// counter's wrap it names the start the record must drop.
 		delete(m.startIDs, seq-startIDsKept)
+		m.fileLocked(id)
 	}
 	m.mu.Unlock()
 	if hook != nil && id != "" {

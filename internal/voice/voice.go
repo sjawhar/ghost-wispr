@@ -63,11 +63,14 @@ type Transcript struct {
 	// it can be, and is not exact (Sol's twenty-ninth review of #191).
 	FromExact bool
 	// Filed: the session manager said which recorder session the result's
-	// words are filed in, FiledIn, "" for the next session, as it kept them
-	// (session.Manager.MessageKeptOn). The loop keeps the room's recent words
+	// words are filed in, FiledIn, as it kept them
+	// (session.Manager.MessageKeptOn). With FiledIn "", the words wait for a
+	// session: that of the first filing event after the count FiledAfter
+	// (LoopConfig.SessionOfFiling). The loop keeps the room's recent words
 	// under that session; without it, under the session current then.
-	Filed   bool
-	FiledIn string
+	Filed      bool
+	FiledIn    string
+	FiledAfter uint64
 }
 
 // Word is one word of a Transcript, with Deepgram's speaker label and its

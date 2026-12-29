@@ -19,7 +19,7 @@ type resumeFilter struct {
 	messages  int
 }
 
-func (f *resumeFilter) MessageKeptOn(_ session.LiveStream, mr *api.MessageResponse) (*api.MessageResponse, string, error) {
+func (f *resumeFilter) MessageKeptOn(_ session.LiveStream, mr *api.MessageResponse) (*api.MessageResponse, session.Filing, error) {
 	f.messages++
 	alt := mr.Channel.Alternatives[0]
 	var kept []api.Word
@@ -30,9 +30,9 @@ func (f *resumeFilter) MessageKeptOn(_ session.LiveStream, mr *api.MessageRespon
 	}
 	switch len(kept) {
 	case 0:
-		return nil, "", nil
+		return nil, session.Filing{}, nil
 	case len(alt.Words):
-		return mr, "", nil
+		return mr, session.Filing{}, nil
 	}
 	trimmed := *mr
 	words := make([]string, len(kept))
@@ -41,7 +41,7 @@ func (f *resumeFilter) MessageKeptOn(_ session.LiveStream, mr *api.MessageRespon
 	}
 	alt.Words, alt.Transcript = kept, strings.Join(words, " ")
 	trimmed.Channel.Alternatives = []api.Alternative{alt}
-	return &trimmed, "", nil
+	return &trimmed, session.Filing{}, nil
 }
 
 func (f *resumeFilter) Message(mr *api.MessageResponse) error {
