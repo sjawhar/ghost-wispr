@@ -1344,8 +1344,10 @@ func (m *Manager) SettledSession() string {
 // A result split across the close is filed by its last word. The voice tags
 // the room's recent words with it, so the old meeting's end drops only its
 // own, and not the words that open the next meeting. MessageKeptOn calls it
-// in the hold that buffers the words: an end or a start that came after
-// would change the session it names, but not where the words go. It must be
+// in the hold that buffers the words, so no end or start comes between the
+// two. One later step can still move the words: an end that fails
+// (endSession) gives the current session back the words it left for the
+// next one, while the voice keeps them as the next session's. It must be
 // called with m.mu held, with at least one word; the recorder and the live
 // stream never take m.mu.
 func (m *Manager) filedInLocked(words []transcribe.Word) string {
