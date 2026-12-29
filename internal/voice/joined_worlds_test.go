@@ -759,15 +759,19 @@ type world struct {
 	// it starts: a round binds the waiting joins (worldJoin.waited).
 	rounds int
 
-	meetings  []*worldMeeting
-	byID      map[string]*worldMeeting
-	now       *worldMeeting
-	seq       uint64
-	newest    map[string]uint64
-	mail      []worldMail
-	joins     map[string]*worldJoin // the join each agent's newest applied word made
-	expect    []worldJoin           // agent must be listed for the meeting
-	leaves    []worldLeave          // each LEAVE that applied
+	meetings []*worldMeeting
+	byID     map[string]*worldMeeting
+	now      *worldMeeting
+	seq      uint64
+	newest   map[string]uint64
+	mail     []worldMail
+	joins    map[string]*worldJoin // the join each agent's newest applied word made
+	// past is an agent's join of a meeting whose end failed, kept beside
+	// the waiting join its JOIN made after that failure, until the retry
+	// ends that meeting (Join, pastItsEnd).
+	past      map[string]*worldJoin
+	expect    []worldJoin  // agent must be listed for the meeting
+	leaves    []worldLeave // each LEAVE that applied
 	due       []dueLine
 	unhealthy time.Time
 	sealsOwed []*worldMeeting
@@ -854,10 +858,12 @@ func (w *world) roundDone() {
 // never made (seed 463 of 600: the unit's Envoy session closed while the
 // agent was away, and stayed closed past its hour).
 func (w *world) forgetGoneJoins() {
-	for a, j := range w.joins {
-		if w.e.goneReadOf(a) > j.answers {
-			delete(w.joins, a)
-			w.dropDue(a)
+	for _, joins := range []map[string]*worldJoin{w.joins, w.past} {
+		for a, j := range joins {
+			if w.e.goneReadOf(a) > j.answers {
+				delete(joins, a)
+				w.dropDue(a)
+			}
 		}
 	}
 }
@@ -927,11 +933,21 @@ func (w *world) deliver(m worldMail) {
 	w.dropDue(m.agent)
 	if m.command == leaveText {
 		delete(w.joins, m.agent)
+		delete(w.past, m.agent)
 		return
 	}
-	if old := w.joins[m.agent]; old != nil && (old.meeting == "" || (w.now != nil && old.meeting == w.now.id)) {
-		old.waited = false // the JOIN binds its own waiting row (Join, bindWaitingOfLocked)
-		return             // it has a join that has not ended
+	if old := w.joins[m.agent]; old != nil {
+		if w.now != nil && old.meeting == w.now.id && w.now.endFailed() {
+			// The JOIN came after an end of the meeting old listens to
+			// failed: it binds old if old still waited (bindWaitingOfLocked),
+			// and adds a waiting join beside it, while old keeps hearing
+			// that meeting until the retry ends it (Join, pastItsEnd).
+			old.waited = false
+			w.past[m.agent] = old
+		} else if old.meeting == "" || (w.now != nil && old.meeting == w.now.id) {
+			old.waited = false // the JOIN binds its own waiting row (Join, bindWaitingOfLocked)
+			return             // it has a join that has not ended
+		}
 	}
 	j := &worldJoin{agent: m.agent, at: w.clockNow(), answers: w.e.goneAnswers()}
 	// A JOIN made while an end of the meeting runs, or after one failed,
@@ -994,9 +1010,11 @@ func (w *world) line() {
 	if w.now.test {
 		return
 	}
-	for a, j := range w.joins {
-		if j.meeting == w.now.id && w.e.live[a] && !w.goneFor(a, w.now.start) {
-			w.due = append(w.due, dueLine{join: *j, meeting: w.now.id, ms: ms, at: at, round: w.next})
+	for _, joins := range []map[string]*worldJoin{w.joins, w.past} {
+		for a, j := range joins {
+			if j.meeting == w.now.id && w.e.live[a] && !w.goneFor(a, w.now.start) {
+				w.due = append(w.due, dueLine{join: *j, meeting: w.now.id, ms: ms, at: at, round: w.next})
+			}
 		}
 	}
 }
@@ -1118,12 +1136,14 @@ func (w *world) endJoinsOf(m *worldMeeting) {
 	if m.test {
 		return
 	}
-	for a, j := range w.joins {
-		if j.meeting == m.id {
-			if m.end.After(j.at) {
-				w.expect = append(w.expect, *j)
+	for _, joins := range []map[string]*worldJoin{w.joins, w.past} {
+		for a, j := range joins {
+			if j.meeting == m.id {
+				if m.end.After(j.at) {
+					w.expect = append(w.expect, *j)
+				}
+				delete(joins, a)
 			}
-			delete(w.joins, a)
 		}
 	}
 }
@@ -2021,7 +2041,7 @@ func runWorld(t *testing.T, seed int) (problems, record []string, timeline strin
 	e := &worldEnvoy{f: f, rec: rec, now: rig.clock.Now, live: map[string]bool{}, away: map[string][]awaySpan{}, left: map[string]bool{}, goneRead: map[string]uint64{}, byKey: map[string]*storedPointer{}}
 	w := &world{
 		t: t, seed: seed, rig: rig, f: f, rec: rec, e: e, rng: rng, gone: &atomic.Bool{},
-		byID: map[string]*worldMeeting{}, newest: map[string]uint64{}, joins: map[string]*worldJoin{},
+		byID: map[string]*worldMeeting{}, newest: map[string]uint64{}, joins: map[string]*worldJoin{}, past: map[string]*worldJoin{},
 		next: rig.clock.Now().Add(time.Minute), seen: map[string]bool{},
 	}
 	w.cfg = rig.roster.cfg
