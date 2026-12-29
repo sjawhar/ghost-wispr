@@ -527,7 +527,7 @@ func TestAMergeLeavesTheRefinementItMakesPendingOwed(t *testing.T) {
 	expectNonePendingUnmarked(t, store, "the ends that owe the sources' refinements")
 
 	started := time.Date(2026, 11, 20, 8, 1, 31, 0, time.UTC)
-	if err := store.MergeSessions(merged, sources, started, started.Add(time.Hour)); err != nil {
+	if err := store.MergeSessions(merged, sources, started, started.Add(time.Hour), storage.OwesRefinement); err != nil {
 		t.Fatalf("MergeSessions: %v", err)
 	}
 
@@ -563,7 +563,7 @@ func TestAKeptRecordingLeavesTheRefinementItMakesPendingOwed(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	recorded, err := store.RecordKeptRecording(id, audio, nil)
+	recorded, err := store.RecordKeptRecording(id, audio, nil, storage.OwesRefinement)
 	if err != nil || !recorded {
 		t.Fatalf("RecordKeptRecording = %t, %v; want the recording recorded", recorded, err)
 	}
@@ -571,6 +571,82 @@ func TestAKeptRecordingLeavesTheRefinementItMakesPendingOwed(t *testing.T) {
 	expectNonePendingUnmarked(t, store, "the recording kept for a session that ended without one")
 	if status, owed := owedAtNextStart(t, store, id); !owed || status != storage.RefinementFailed {
 		t.Fatalf("after the next start's recovery the refinement is %q, owed a retry %t; want %q and owed", status, owed, storage.RefinementFailed)
+	}
+}
+
+// TestAWriteOwesARefinementOnlyWhenTheUnitRefinesRecordings fails if a write
+// that leaves a session's refinement pending owes it to the next start on a
+// unit that refines no recording, or owes it nothing on a unit that does.
+// It is TestAnEndOwesTheNextStartARefinementOnlyWhenItHasOne's rule (an
+// ordinary end of a unit with no batch transcriber leaves its refinement
+// pending for good, and the start must not make it failed with a Retry that
+// cannot run) for the two other writes that leave one pending: a merge and
+// the recording kept for a session that ended without one. Only the caller
+// knows whether this unit refines a recording
+// (Manager.RefinesRecordings), so only the caller can say whether the
+// refinement is owed (storage.OwesRefinement): the merge route reads it
+// (server.ControlHooks.RefinesRecordings) and so does the kept recordings
+// pass (cmd/ghost-wispr, keptRecordings.owed). It breaks if either write
+// marks what the caller did not ask it to, or leaves unmarked a refinement
+// the caller owes.
+func TestAWriteOwesARefinementOnlyWhenTheUnitRefinesRecordings(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		refines bool   // the unit refines a recording it keeps
+		status  string // the refinement's status after the next start's recovery
+	}{
+		{name: "the unit refines recordings", refines: true, status: storage.RefinementFailed},
+		{name: "no batch transcription", status: storage.RefinementPending},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var opts []storage.EndOption
+			if tc.refines {
+				opts = append(opts, storage.OwesRefinement)
+			}
+			store := openStore(t, "refines.db")
+			const merged = "20261120090000"
+			sources := []string{"20261120080131", "20261120081500"}
+			for _, id := range sources {
+				endedWithRecording(t, store, id, opts...)
+			}
+			started := time.Date(2026, 11, 20, 8, 1, 31, 0, time.UTC)
+			if err := store.MergeSessions(merged, sources, started, started.Add(time.Hour), opts...); err != nil {
+				t.Fatalf("MergeSessions: %v", err)
+			}
+
+			const kept = "20261120083000"
+			keptStart := time.Date(2026, 11, 20, 8, 30, 0, 0, time.UTC)
+			if err := store.CreateSession(kept, keptStart); err != nil {
+				t.Fatalf("CreateSession: %v", err)
+			}
+			if err := store.EndSession(kept, keptStart.Add(time.Minute), "", "", opts...); err != nil {
+				t.Fatalf("EndSession: %v", err)
+			}
+			audio := filepath.Join(t.TempDir(), kept+".mp3")
+			if err := os.WriteFile(audio, []byte("recorded audio"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if recorded, err := store.RecordKeptRecording(kept, audio, nil, opts...); err != nil || !recorded {
+				t.Fatalf("RecordKeptRecording = %t, %v; want the recording recorded", recorded, err)
+			}
+
+			var unmarked []string
+			if !tc.refines {
+				// A unit that refines nothing leaves both refinements
+				// pending and unmarked: nothing is owed, and the next
+				// start must leave them as they are.
+				unmarked = []string{kept, merged}
+			}
+			if got := pendingUnmarked(t, store); !slices.Equal(got, unmarked) {
+				t.Errorf("after the merge and the recording kept on a unit that refines recordings %t, the query for a refinement pending, not running and not marked returns %v; want %v", tc.refines, got, unmarked)
+			}
+			for _, id := range []string{merged, kept} {
+				status, owed := owedAtNextStart(t, store, id)
+				if status != tc.status || owed != tc.refines {
+					t.Errorf("after the next start's recovery the refinement of %s is %q, owed a retry %t; want %q, owed %t", id, status, owed, tc.status, tc.refines)
+				}
+			}
+		})
 	}
 }
 
