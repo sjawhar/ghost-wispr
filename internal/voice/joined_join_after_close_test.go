@@ -290,3 +290,42 @@ func TestALeaveEndsBothOpenJoinsOfAnAgent(t *testing.T) {
 		})
 	}
 }
+
+// TestAJoinPastAnEndWhoseWriteFailsIsRefused fails if a JOIN made after a
+// meeting's end failed, whose write of the waiting join beside the agent's
+// open one fails, reports success. Envoy then never brings the JOIN again,
+// and the agent is on no later page though it joined. The JOIN must be
+// refused, change nothing, and take effect when it comes again.
+//
+// The failure goes in the store the roster really calls for that write,
+// AddJoinedAgentBeside (failingStep, at its "join" step): a store that
+// served it from the embedded store would let the write through, and the
+// test would then fail on the first JOIN's success.
+func TestAJoinPastAnEndWhoseWriteFailsIsRefused(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	rig.join("a1")
+	rig.clock.Advance(time.Second)
+	rig.record("m1")
+	rig.say("m1", "one")
+	rig.clock.Advance(time.Second)
+	rig.failEndRecording("m1", rig.clock.Now())
+	rig.clock.Advance(time.Second)
+
+	rig.roster.cfg.Store = &failingStep{JoinedStore: rig.rounds, call: "join"}
+	err := rig.roster.Join(context.Background(), "a1", storage.MessageOrder{})
+	rig.roster.cfg.Store = rig.rounds
+	if err == nil {
+		t.Fatal("a JOIN past the failed end of m1, whose waiting join could not be written, was taken as delivered, so Envoy would never bring it again")
+	}
+	if open := rig.openJoinsOf("a1"); len(open) != 1 || open[0].SessionID != "m1" {
+		t.Fatalf("after the refused JOIN a1's open joins are %+v; want only its join of m1", open)
+	}
+
+	if err := rig.roster.Join(context.Background(), "a1", storage.MessageOrder{}); err != nil {
+		t.Fatalf("the JOIN that came again: %v", err)
+	}
+	if open := rig.openJoinsOf("a1"); len(open) != 2 || open[0].SessionID != "m1" || open[1].SessionID != "" {
+		t.Errorf("after the JOIN came again a1's open joins are %+v; want its join of m1 and a waiting join beside it", open)
+	}
+}
