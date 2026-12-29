@@ -382,11 +382,11 @@ func (s *worldStore) GetSession(id string) (storage.Session, error) {
 	return s.JoinedStore.GetSession(id)
 }
 
-func (s *worldStore) FirstSessionNotEndedBy(at time.Time) (storage.Session, bool, error) {
+func (s *worldStore) FirstSessionNotEndedBy(at time.Time, live string) (storage.Session, bool, error) {
 	if err := s.refuse("FirstSessionNotEndedBy", at.UnixMilli()); err != nil {
 		return storage.Session{}, false, err
 	}
-	return s.JoinedStore.FirstSessionNotEndedBy(at)
+	return s.JoinedStore.FirstSessionNotEndedBy(at, live)
 }
 
 func (s *worldStore) UnbindJoinedAgent(id int64, m string, at time.Time) (bool, error) {
