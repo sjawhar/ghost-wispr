@@ -313,3 +313,73 @@ func TestTheNextMeetingsVoiceGetsNoneOfTheWordsThatOpenedTheOldMeeting(t *testin
 		})
 	}
 }
+
+// TestTheVoiceOfAMeetingGetsTheWordsThatMeetingKept fails if a wake in a
+// meeting opens the voice without the words of a final that meeting keeps.
+// The loop does not keep a final filed in a meeting that is no longer the
+// settled one, since that meeting's end may have dropped its words already;
+// it must keep each final filed in the meeting that is, whether the loop
+// hears the meeting's start before or after the final: one spoken in the
+// meeting, and the one that opened it.
+func TestTheVoiceOfAMeetingGetsTheWordsThatMeetingKept(t *testing.T) {
+	const words = "This meeting chose crimson."
+	type mode struct {
+		name             string
+		opens, hookFirst bool
+	}
+	for _, m := range []mode{
+		{"a final spoken in the meeting after the loop heard its start", false, true},
+		{"a final spoken in the meeting before the loop heard its start", false, false},
+		{"the final that opened the meeting, handed on after the loop heard its start", true, true},
+		{"the final that opened the meeting, handed on before the loop heard its start", true, false},
+	} {
+		t.Run(m.name, func(t *testing.T) {
+			runParallel(t)
+			r := newFilingRig(t)
+			r.letEnds()
+			var started string
+			if !m.opens {
+				id, err := r.manager.ManualStartSession(t.Context(), "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				started = id
+			}
+			heardStart := func() string {
+				t.Helper()
+				r.letStarts()
+				return nextOn(t, r.started, "start hook of the meeting")
+			}
+			var meeting string
+			if m.hookFirst && !m.opens {
+				meeting = heardStart()
+			}
+			done := r.hear(t, words)
+			if m.hookFirst && m.opens {
+				meeting = heardStart()
+			}
+			r.handOn(t, done)
+			if !m.hookFirst {
+				meeting = heardStart()
+			}
+			heard := nextOn(t, r.heard, "final handed to the voice")
+			opened, recent := r.wake(t)
+
+			if !m.opens && meeting != started {
+				t.Fatalf("control: the start hook ran for %s, want the meeting %s", meeting, started)
+			}
+			if got := r.storedText(t, meeting); !slices.Equal(got, []string{words}) {
+				t.Fatalf("control: the meeting stored %q, want %q", got, words)
+			}
+			if opened != meeting {
+				t.Fatalf("control: the wake opened the voice in %q, want the meeting %s", opened, meeting)
+			}
+			if !heard.Filed || heard.FiledIn != meeting {
+				t.Errorf("the final the meeting stored reached the voice filed %v in %q, want filed in the meeting %s", heard.Filed, heard.FiledIn, meeting)
+			}
+			if !slices.Contains(recent, words) {
+				t.Errorf("the meeting's voice opened without the words of the final the meeting kept in its seed: %q", recent)
+			}
+		})
+	}
+}
