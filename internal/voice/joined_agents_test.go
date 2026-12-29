@@ -302,9 +302,10 @@ type joinRig struct {
 	holds  *joinAppends
 	roster *JoinedAgents
 
-	mu        sync.Mutex
-	recording string
-	open      bool
+	mu      sync.Mutex
+	meeting string
+	phase   MeetingPhase
+	open    bool
 }
 
 // countingStore counts the writes with which a sender finishes a pointer: it
@@ -365,7 +366,7 @@ func newJoinRig(t *testing.T, path string) *joinRig {
 	rig.roster = NewJoinedAgents(&JoinedAgentsConfig{
 		Store:     rig.rounds,
 		Envoy:     rig.envoy,
-		Recording: rig.nowRecording,
+		Meeting:   rig.nowMeeting,
 		Appends:   rig.holds,
 		PublicURL: "https://unit.example.test",
 		// No Interval: the roster runs at the span the unit ships.
@@ -376,10 +377,12 @@ func newJoinRig(t *testing.T, path string) *joinRig {
 	return rig
 }
 
-func (r *joinRig) nowRecording() string {
+// nowMeeting is the recorder's phase as the rig models it, which is what
+// the unit's wiring reads from the manager (cmd/ghost-wispr.joinedMeeting).
+func (r *joinRig) nowMeeting() (string, MeetingPhase) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.recording
+	return r.meeting, r.phase
 }
 
 func (r *joinRig) envoyOpen() bool {
@@ -431,7 +434,7 @@ func (r *joinRig) record(id string) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.recording = id
+	r.meeting, r.phase = id, PhaseRecording
 }
 
 // recordTest starts a test recorder session, whose words never leave the
@@ -443,7 +446,7 @@ func (r *joinRig) recordTest(id string) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.recording = id
+	r.meeting, r.phase = id, PhaseRecording
 }
 
 // pause stops the recording without ending the session, as a pause does
@@ -451,7 +454,7 @@ func (r *joinRig) recordTest(id string) {
 func (r *joinRig) pause() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.recording = ""
+	r.meeting, r.phase = "", PhaseNone
 }
 
 // end ends recorder session id as the manager's end does: the write, then
@@ -471,19 +474,51 @@ func (r *joinRig) endWrite(id string) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.recording == id {
-		r.recording = ""
+	if r.meeting == id {
+		r.meeting, r.phase = "", PhaseNone
 	}
 }
 
 // beginEnd writes the end of the recorder session that records, and leaves
 // the manager still naming it, as the unit does from the moment an end
-// claims the session until it clears it.
+// claims the session until it clears it (PhaseEnding).
 func (r *joinRig) beginEnd(id string) {
 	r.t.Helper()
 	if err := r.store.EndSession(id, r.clock.Now(), "", ""); err != nil {
 		r.t.Fatal(err)
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.meeting == id {
+		r.phase = PhaseEnding
+	}
+}
+
+// claimEnd names the end of the recorder session as claimed, with no close
+// time stored yet: the moment of session.Manager.endSession between its
+// claim and the write of the close time, in which the store still holds the
+// session as active and open (PhaseEnding).
+func (r *joinRig) claimEnd(id string) {
+	r.t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.meeting != id {
+		r.t.Fatalf("claimEnd(%q): the meeting is %q", id, r.meeting)
+	}
+	r.phase = PhaseEnding
+}
+
+// failEndRecording is an end that failed after it stored when the recording
+// closed (storeClose): the session still records and stores lines, and the
+// retry will end it at that stored close time (PhaseEndFailedRecording).
+func (r *joinRig) failEndRecording(id string, closedAt time.Time) {
+	r.t.Helper()
+	if err := r.store.RecordSessionClose(id, closedAt); err != nil {
+		r.t.Fatal(err)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.meeting, r.phase = id, PhaseEndFailedRecording
 }
 
 // say stores one line in recorder session id, at the clock's time, and

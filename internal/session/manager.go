@@ -1417,22 +1417,6 @@ func (m *Manager) ActiveSession() (string, time.Time) {
 	return m.currentSessionID, m.currentStartedAt
 }
 
-// EndingSession reports whether an end of the current recorder session is
-// under way: from the moment the end claims it until the session is
-// cleared, and on through an end that failed after it stored when the
-// recording closed, until an end of the session is written or the session is
-// no longer current: such an end is retried with that close time. An end
-// that failed before it stored the close time leaves the recording going,
-// and the session is not ending. An agent that joins the meeting while it is
-// listens to the next recorder session, not to the one that is going
-// (internal/voice, the roster of joined agents): its join would end at
-// once, at the close time, before it was made.
-func (m *Manager) EndingSession() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.endingSession || (m.failedEnd.closeStored && m.failedEnd.sessionID != "" && m.failedEnd.sessionID == m.currentSessionID)
-}
-
 // moveSessionLocked makes id ("" for none) the current session. With none
 // current, none is a test session (currentTest). m.mu is held.
 func (m *Manager) moveSessionLocked(id string) {

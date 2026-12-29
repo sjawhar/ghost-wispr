@@ -53,15 +53,17 @@ import (
 // world.
 //
 // The world plays the recorder's manager as the unit wires it to the roster
-// (cmd/ghost-wispr, joinedRecording over session.Manager): the roster is
-// told no meeting records while an end is under way, and after an end that
-// failed once it stored when the recording closed (EndingSession), while the
-// manager goes on storing the meeting's lines. A start the recorder refuses
-// ends the row it made at once, or leaves it active when that end's own
-// write fails too (session.Manager.startSession). What the world expects is
-// the spec's, not the roster's: a meeting whose end failed still records, so
-// its joined agents are owed its new lines within 75 s; a session whose
-// recording never started is no meeting.
+// (cmd/ghost-wispr, joinedMeeting over session.Manager.MeetingPhase): the
+// meeting it names carries its phase, so an end under way (PhaseEnding)
+// binds no new join, and an end that failed once it stored when the
+// recording closed (PhaseEndFailedRecording) binds no new join either and
+// still owes its lines to the agents already on it, since the manager goes
+// on storing them. A start the recorder refuses ends the row it made at
+// once, or leaves it active when that end's own write fails too
+// (session.Manager.startSession). What the world expects is the spec's, not
+// the roster's: a meeting whose end failed still records, so its joined
+// agents are owed its new lines within 75 s; a session whose recording
+// never started is no meeting.
 //
 // GW_RANDOM_WORLDS sets how many worlds run (50 by default, the gates run
 // 600), from seed GW_RANDOM_WORLDS_FROM (1). GW_RANDOM_WORLDS_LOG=1 prints the
@@ -847,11 +849,12 @@ func (w *world) dropDue(agent string) {
 	w.due = slices.DeleteFunc(w.due, func(l dueLine) bool { return l.join.agent == agent })
 }
 
-// setRecording is the meeting the recorder's manager names to the roster.
-func (w *world) setRecording(id string) {
+// setPhase is the meeting the recorder's manager names to the roster, and
+// the phase it is in (session.Manager.MeetingPhase).
+func (w *world) setPhase(id string, phase MeetingPhase) {
 	w.rig.mu.Lock()
 	defer w.rig.mu.Unlock()
-	w.rig.recording = id
+	w.rig.meeting, w.rig.phase = id, phase
 }
 
 func (w *world) deliver(m worldMail) {
@@ -945,15 +948,17 @@ func (w *world) line() {
 
 // failEnd is an end of the meeting that saved no recording after it stored
 // when the recording closed: the manager keeps the meeting current and goes
-// on storing its lines, and reports an end under way, so the roster is told
-// that no meeting records (session.Manager.EndingSession).
+// on storing its lines, and names it PhaseEndFailedRecording until a retry
+// ends it at that close time. A JOIN made now waits for the next meeting,
+// since this one's close time is before it; the agents already on this one
+// are owed every line it still stores.
 func (w *world) failEnd() {
 	m := w.now
 	m.closedAt = w.clockNow()
 	if err := w.rig.store.RecordSessionClose(m.id, m.closedAt); err != nil {
 		w.t.Fatal(err)
 	}
-	w.setRecording("")
+	w.setPhase(m.id, PhaseEndFailedRecording)
 	w.say("an end of %s failed after its recording closed; it goes on recording", m.id)
 }
 
@@ -1012,7 +1017,7 @@ func (w *world) endMeeting() *worldMeeting {
 	if err := w.rig.store.EndSession(m.id, m.end, "", ""); err != nil {
 		w.t.Fatal(err)
 	}
-	w.setRecording("")
+	w.setPhase("", PhaseNone)
 	w.say("end %s after %d lines", m.id, len(m.lines))
 	w.endJoinsOf(m)
 	return m
@@ -1147,7 +1152,7 @@ func (w *world) restart() {
 		if err := w.rig.store.EndSession(m.id, m.end, "", ""); err != nil {
 			w.t.Fatal(err)
 		}
-		w.setRecording("")
+		w.setPhase("", PhaseNone)
 		w.say("the start's recovery ended %s", m.id)
 		w.endJoinsOf(m)
 	}

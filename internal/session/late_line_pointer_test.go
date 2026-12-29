@@ -16,6 +16,32 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 )
 
+// rosterMeeting wires the roster of joined agents to a manager as the unit
+// does (cmd/ghost-wispr.joinedMeeting): the current meeting and its phase,
+// read under one hold of the manager's lock. The switch names every Phase
+// and has no default, as every reader of a phase must
+// (TestEveryPhaseSwitchNamesEveryPhase).
+func rosterMeeting(manager *Manager) func() (string, voice.MeetingPhase) {
+	return func() (string, voice.MeetingPhase) {
+		id, phase := manager.MeetingPhase()
+		switch phase {
+		case PhaseNone:
+			return id, voice.PhaseNone
+		case PhaseStarting:
+			return id, voice.PhaseStarting
+		case PhaseRecording:
+			return id, voice.PhaseRecording
+		case PhaseEnding:
+			return id, voice.PhaseEnding
+		case PhaseEndFailedRecording:
+			return id, voice.PhaseEndFailedRecording
+		case PhaseEndFailedSealed:
+			return id, voice.PhaseEndFailedSealed
+		}
+		panic("session: the roster has no phase for " + phase.String())
+	}
+}
+
 // heldAppendStore holds the first segment of a real store between the stamp
 // the flush gave it and the insert that stores it, so a second flush can
 // store a newer line first.
@@ -87,7 +113,7 @@ func TestALineStampedBeforeAPointerAndStoredAfterItIsStillNamed(t *testing.T) {
 	roster := voice.NewJoinedAgents(&voice.JoinedAgentsConfig{
 		Store:     db,
 		Envoy:     sent,
-		Recording: manager.SettledSession,
+		Meeting:   rosterMeeting(manager),
 		Appends:   manager,
 		PublicURL: "https://unit.example",
 		Logf:      log.Printf,
