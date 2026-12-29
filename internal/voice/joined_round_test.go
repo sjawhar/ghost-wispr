@@ -416,6 +416,16 @@ func (s *failingStep) AddJoinedAgent(agent, title, sessionID string, at time.Tim
 	return s.JoinedStore.AddJoinedAgent(agent, title, sessionID, at, order)
 }
 
+// AddJoinedAgentBeside is the JOIN's write past a meeting's end, so it fails
+// at the same step as AddJoinedAgent; the embedded store would serve it
+// otherwise, and such a JOIN would never fail here.
+func (s *failingStep) AddJoinedAgentBeside(agent, title, beside string, at time.Time, order storage.MessageOrder) (bool, error) {
+	if err := s.fails("join"); err != nil {
+		return false, err
+	}
+	return s.JoinedStore.AddJoinedAgentBeside(agent, title, beside, at, order)
+}
+
 func (s *failingStep) JoinOrderOf(agent string) (storage.MessageOrder, error) {
 	if err := s.fails("order"); err != nil {
 		return storage.MessageOrder{}, err
