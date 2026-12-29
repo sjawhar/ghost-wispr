@@ -420,8 +420,10 @@ var sessionColumns = []string{
 	`sample_rate INTEGER NOT NULL DEFAULT 0`,
 	// The automatic retry of a refinement a stop cut off: 'pending' while
 	// the next start owes it, 'attempted' from its claim until it ends,
-	// 'exhausted' once a stop cut that retry off too, '' otherwise
-	// (RecoverStaleRefinements, ClaimRefinementResume).
+	// 'exhausted' once a stop cut that retry off too, 'seal_wait' while the
+	// refinement waits to start for its lines to be sealed
+	// (MarkRefinementSealWait), '' otherwise (RecoverStaleRefinements,
+	// ClaimRefinementResume).
 	`refinement_resume TEXT NOT NULL DEFAULT ''`,
 	// The deletion generation the refinement a stop cut off was at when the
 	// start found it: its owed retry is for that transcript, and a deletion
@@ -1868,6 +1870,99 @@ func (s *SQLiteStore) HasSession(id string) (bool, error) {
 	return exists, nil
 }
 
+// FirstSessionNotEndedBy is the recorder session a join made at at listens
+// to: the oldest started that is not a test session, is recording or has
+// ended, and had not ended by at, so it is still recording or ended after
+// it; ok is false when there is none. A join that waits for a meeting binds
+// by it, so a meeting that began and ended between two rounds is still the
+// one it listens to. A discarded or merged session is none to listen to: it
+// keeps no lines of its own, so a join bound to it would read a range that
+// answers with nothing.
+//
+// It goes by the end and not the start: started_at is dated back by the
+// recorder's preroll (session.Manager.recordingStart), so a session claimed
+// after at can have started before it. A join made during an end does not
+// listen to the session that ends, whose ended_at precedes it.
+//
+// started_at and ended_at hold RFC3339Nano, which leaves a time's trailing
+// zeros out, so two times in one second do not sort in time order as text
+// ("...:05Z" follows "...:05.9Z"). The text order is the time order down to
+// the second, which is all the query uses: it cuts ended_at at the second
+// before at, and the times themselves pick the oldest start of a session that
+// ended after at, up to the first row a whole second past it.
+func (s *SQLiteStore) FirstSessionNotEndedBy(at time.Time) (Session, bool, error) {
+	id, err := s.firstSessionIDNotEndedBy(at)
+	if err != nil || id == "" {
+		return Session{}, false, err
+	}
+	session, err := getSession(s.db, id)
+	if err != nil {
+		return Session{}, false, err
+	}
+	return session, true, nil
+}
+
+// firstSessionIDNotEndedBy is the id FirstSessionNotEndedBy names, "" for
+// none. It is its own call so that the rows, and the one connection the
+// store holds open, are given back before the session is read.
+func (s *SQLiteStore) firstSessionIDNotEndedBy(at time.Time) (string, error) {
+	cutoff := at.UTC().Truncate(time.Second).Add(-time.Second).Format(time.RFC3339)
+	// ended_at > ? cuts at the second before at, and no tighter: comparing
+	// the stored text against at itself is wrong, not merely rough.
+	// RFC3339Nano leaves a time's trailing zeros out, so "...:05Z" sorts
+	// AFTER "...:05.9Z", and the cut would drop an end that followed at, or
+	// keep one that came before it, with nothing to say so. The rows below
+	// are compared as times.
+	//
+	// The status list is the states a joined agent may be bound to, named
+	// rather than excluded: a state added later is no meeting to listen to
+	// until someone decides that it is. A merged session keeps no lines of
+	// its own, and a discarded one is gone, so a join bound to either would
+	// read a range that answers with nothing.
+	rows, err := s.db.Query(`SELECT id, started_at, ended_at FROM sessions
+		 WHERE (ended_at IS NULL OR ended_at > ?) AND test_session = 0 AND status IN (?, ?)
+		 ORDER BY started_at ASC`, cutoff, SessionActive, SessionEnded)
+	if err != nil {
+		return "", fmt.Errorf("find the first session not ended by %s: %w", cutoff, err)
+	}
+	defer func() { _ = rows.Close() }()
+	var firstID string
+	var firstAt time.Time
+	for rows.Next() {
+		var id, startedAt string
+		var endedAt sql.NullString
+		if err := rows.Scan(&id, &startedAt, &endedAt); err != nil {
+			return "", fmt.Errorf("find the first session not ended by %s: %w", cutoff, err)
+		}
+		started, err := time.Parse(time.RFC3339Nano, startedAt)
+		if err != nil {
+			return "", fmt.Errorf("parse session %s started_at: %w", id, err)
+		}
+		if firstID != "" && started.Truncate(time.Second).After(firstAt.Truncate(time.Second)) {
+			// The rows come in the text order of started_at, which is the
+			// time order down to the second: no row left started before one
+			// found a whole second before this one.
+			break
+		}
+		if endedAt.Valid {
+			ended, err := time.Parse(time.RFC3339Nano, endedAt.String)
+			if err != nil {
+				return "", fmt.Errorf("parse session %s ended_at: %w", id, err)
+			}
+			if !ended.After(at) {
+				continue
+			}
+		}
+		if firstID == "" || started.Before(firstAt) {
+			firstID, firstAt = id, started
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", fmt.Errorf("find the first session not ended by %s: %w", cutoff, err)
+	}
+	return firstID, nil
+}
+
 func getSession(q querier, id string) (Session, error) {
 	row := q.QueryRow(
 		`SELECT id, title, started_at, ended_at, status, summary, summary_model, summary_version, summary_status, summary_preset, speaker_names, refined_transcript, refinement_status, refinement_model, refined_revision, audio_path, sync_status, envoy_publish_status, sync_state, retry_count, last_sync_attempt, error_message, gdrive_folder_id, merged_into, canonical_transcript, transcript_source, audio_removed_at, restored_at, summary_error, drive_replace_pending, test_session FROM sessions WHERE id = ?`,
@@ -2260,8 +2355,9 @@ func (s *SQLiteStore) UpdateRefinementAtGeneration(sessionID, transcript, status
 // and GC takes nothing from a session whose refinement is running. It returns
 // the transcript generation it claimed at, the one the refinement stores its
 // result at (UpdateRefinementAtGeneration). A claim by anything but the
-// start's automatic retry ends an owed or exhausted automatic retry: the
-// refinement runs now. The automatic retry's own claim keeps it attempted, so
+// start's automatic retry ends an owed or exhausted automatic retry, and the
+// mark of a wait for the session's lines to be sealed (MarkRefinementSealWait):
+// the refinement runs now. The automatic retry's own claim keeps it attempted, so
 // a stop that cuts it off is seen at the next start (RecoverStaleRefinements).
 // A test session's refinement is never claimed (CreateTestSession): its
 // recording never goes to the batch transcriber.
@@ -2562,7 +2658,42 @@ const (
 	refinementResumePending   = "pending"   // the next start owes the refinement a stop cut off one automatic retry
 	refinementResumeAttempted = "attempted" // that retry is claimed, and has not ended
 	refinementResumeExhausted = "exhausted" // a stop cut that retry off too: only a person's Retry runs it now
+	refinementResumeSealWait  = "seal_wait" // the refinement waits for the session's lines to be sealed, and has not started (MarkRefinementSealWait)
 )
+
+// MarkRefinementSealWait records that session id's refinement waits, before
+// it starts, for the session's lines to be sealed for everything that counts
+// them (session.Manager.SetSessionSealedHook). A stop during that wait leaves
+// the refinement unstarted; the next start owes it one automatic retry, as it
+// owes one a stop cut off while it ran (RecoverStaleRefinements). The mark
+// lasts only for the wait: the wait's end clears it (EndRefinementSealWait),
+// and so does the refinement's claim (ClaimRefinement), so a refinement that
+// started, or that its wait's end found it could not start, is never retried
+// for its wait. The mark replaces an owed or exhausted automatic retry, as the
+// claim a moment later does: the refinement runs now, the start cannot claim
+// the owed retry while it waits, and a stop during the wait leaves one
+// automatic retry owed. It never replaces the start's own retry (attempted):
+// a stop during that retry's wait leaves it exhausted, as a stop during its
+// run does.
+func (s *SQLiteStore) MarkRefinementSealWait(id string) error {
+	if _, err := s.db.Exec(`UPDATE sessions SET refinement_resume = ?
+		WHERE id = ? AND refinement_resume != ? AND status != ? AND test_session = 0`,
+		refinementResumeSealWait, id, refinementResumeAttempted, SessionMerged); err != nil {
+		return fmt.Errorf("record that the refinement of session %s waits for its lines to be sealed: %w", id, err)
+	}
+	return nil
+}
+
+// EndRefinementSealWait records that session id's refinement no longer waits
+// for its lines to be sealed: the wait ended, and the refinement starts now
+// or cannot start (MarkRefinementSealWait). It clears that mark alone.
+func (s *SQLiteStore) EndRefinementSealWait(id string) error {
+	if _, err := s.db.Exec(`UPDATE sessions SET refinement_resume = '' WHERE id = ? AND refinement_resume = ?`,
+		id, refinementResumeSealWait); err != nil {
+		return fmt.Errorf("record that the refinement of session %s no longer waits for its lines to be sealed: %w", id, err)
+	}
+	return nil
+}
 
 // RecoverStaleRefinements marks failed every refinement left running by an
 // earlier run of the app, which stopped inside it: nothing is running when the
@@ -2571,7 +2702,10 @@ const (
 // refinement does not leave it failed until a person presses Retry, the store
 // records that the start owes each such refinement one automatic retry
 // (RefinementResumes, ClaimRefinementResume); an owed retry the start has not
-// reached stays owed at the next. A refinement whose automatic retry was
+// reached stays owed at the next. A refinement the stop found waiting to
+// start for its session's lines to be sealed (MarkRefinementSealWait) is cut
+// off the same way, and is owed the same retry; a refinement that is merely
+// pending, with no such mark, is not. A refinement whose automatic retry was
 // itself cut off, by a crash or a hang in it or by another stop, is owed no
 // more: it is exhausted, so a refinement that crashes the process is not run
 // again at every restart.
@@ -2585,16 +2719,21 @@ func (s *SQLiteStore) RecoverStaleRefinements() error {
 		query string
 		args  []any
 	}{
-		// An automatic retry that had not ended: a stop cut it off.
-		{`UPDATE sessions SET refinement_status = CASE WHEN refinement_status = ? THEN ? ELSE refinement_status END, refinement_resume = ?
-			WHERE refinement_resume = ? AND refinement_status IN (?, ?)`,
-			[]any{RefinementRunning, RefinementFailed, refinementResumeExhausted, refinementResumeAttempted, RefinementRunning, RefinementFailed}},
+		// An automatic retry that had not ended: a stop cut it off, while it
+		// ran, or before it started, as when its restore of the recording
+		// made the refinement pending and it then waited for the sealed
+		// lines (RestoreAudioForRefinement, MarkRefinementSealWait), or GC
+		// then took that recording again (no_audio, which keeps its Retry).
+		{`UPDATE sessions SET refinement_status = CASE WHEN refinement_status IN (?, ?) THEN ? ELSE refinement_status END, refinement_resume = ?
+			WHERE refinement_resume = ? AND refinement_status IN (?, ?, ?, ?)`,
+			[]any{RefinementRunning, RefinementPending, RefinementFailed, refinementResumeExhausted, refinementResumeAttempted, RefinementRunning, RefinementFailed, RefinementPending, RefinementNoAudio}},
 		// One that completed, before the stop recorded its end.
 		{`UPDATE sessions SET refinement_resume = '' WHERE refinement_resume = ?`, []any{refinementResumeAttempted}},
-		// Every other refinement the stop cut off is owed one, for its
-		// transcript as it is now.
-		{`UPDATE sessions SET refinement_status = ?, refinement_resume = ?, refinement_resume_generation = deletion_generation WHERE refinement_status = ?`,
-			[]any{RefinementFailed, refinementResumePending, RefinementRunning}},
+		// Every other refinement the stop cut off, running or waiting to
+		// start for its lines to be sealed, is owed one, for its transcript
+		// as it is now.
+		{`UPDATE sessions SET refinement_status = ?, refinement_resume = ?, refinement_resume_generation = deletion_generation WHERE refinement_status = ? OR refinement_resume = ?`,
+			[]any{RefinementFailed, refinementResumePending, RefinementRunning, refinementResumeSealWait}},
 	} {
 		if _, err := tx.Exec(stmt.query, stmt.args...); err != nil {
 			return fmt.Errorf("recover stale refinements: %w", err)
