@@ -879,7 +879,7 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 		}
 		started := m.goUnlessStopped(func(ctx context.Context) {
 			if sealErr != nil {
-				if !m.awaitSessionSealed(ctx, sessionID) {
+				if !m.awaitSessionSealed(ctx, sessionID, "end_session") {
 					return
 				}
 				m.endRefinementSealWait(sessionID, "end_session")
@@ -1092,7 +1092,7 @@ func (m *Manager) sealedForRefinement(ctx context.Context, sessionID string) boo
 	}
 	m.logger.Warn("the session's lines are not sealed for everything that counts them; its refinement waits until they are", "operation", "refine_session", "session_id", sessionID, "error", err)
 	m.markRefinementSealWait(sessionID, "refine_session")
-	if !m.awaitSessionSealed(ctx, sessionID) {
+	if !m.awaitSessionSealed(ctx, sessionID, "refine_session") {
 		return false
 	}
 	m.endRefinementSealWait(sessionID, "refine_session")
@@ -1498,14 +1498,21 @@ const (
 // awaitSessionSealed calls the sealed hook again until it reports
 // sessionID's lines sealed, and reports false when ctx ended first: a
 // refinement started before then would replace lines the hook still counts.
-func (m *Manager) awaitSessionSealed(ctx context.Context, sessionID string) bool {
+// operation names the path that waits, an end or RefineSession, in its log.
+func (m *Manager) awaitSessionSealed(ctx context.Context, sessionID, operation string) bool {
 	wait := sealRetryFirst
 	for {
 		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			m.batchLogger.Info("batch refinement not started: the stop came while it waited for the session's lines to be sealed", "operation", "batch_refinement", "session_id", sessionID)
+			// An end's wait runs on the background context, which only the
+			// stop ends; RefineSession's also ends with its caller's (Run).
+			if stopping.CutOff(ctx) {
+				m.batchLogger.Info("batch refinement not started: the stop came while it waited for the session's lines to be sealed", "operation", operation, "session_id", sessionID)
+			} else {
+				m.batchLogger.Info("batch refinement not started: its caller's context ended while it waited for the session's lines to be sealed", "operation", operation, "session_id", sessionID, "error", context.Cause(ctx))
+			}
 			return false
 		case <-timer.C:
 		}
@@ -1513,7 +1520,7 @@ func (m *Manager) awaitSessionSealed(ctx context.Context, sessionID string) bool
 		if err == nil {
 			return true
 		}
-		m.logger.Warn("the session's lines are still not sealed; its refinement waits", "operation", "end_session", "session_id", sessionID, "error", err)
+		m.logger.Warn("the session's lines are still not sealed; its refinement waits", "operation", operation, "session_id", sessionID, "error", err)
 		wait = min(2*wait, sealRetryMost)
 	}
 }
