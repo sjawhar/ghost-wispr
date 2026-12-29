@@ -525,3 +525,72 @@ func TestAFinalAfterAFailedEndThatWaitsInTheBufferIsFiledInTheSessionThatStoresI
 		})
 	}
 }
+
+// TestAFlushDuringAStartThatFailsFilesTheWordsInTheSessionItOpens fails if
+// the filing record names the id a failed start claimed for words that a
+// flush, waiting for that start, stores in a session of its own: a start
+// under way moves the manager to the id it claims (claimSessionLocked), so a
+// final heard then is filed for the next session, and the flush of a final
+// that ends its speech waits for the start to settle. The start fails, as a
+// refused session row fails it (moveSessionLocked(""), finishSessionStart),
+// and the flush opens its own session, which stores the words. (Ported from
+// a reviewer's probe of round 12.)
+func TestAFlushDuringAStartThatFailsFilesTheWordsInTheSessionItOpens(t *testing.T) {
+	const claimed = "20261229000000"
+	store := newStoreMock()
+	m := NewManager(store, &recorderMock{}, nil, nil, NewDetector(time.Hour), 0)
+	m.mu.Lock()
+	m.currentSessionID = claimed
+	m.sessionStarts = 1
+	m.mu.Unlock()
+	type result struct {
+		kept  bool
+		filed Filing
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		kept, filed, err := m.MessageKeptOn(nil, resultAt(t, 1))
+		done <- result{kept != nil, filed, err}
+	}()
+	// The flush has taken the words once one runs; it then waits for the
+	// start (claimSessionLocked).
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		m.mu.Lock()
+		running := m.flushesRunning
+		m.mu.Unlock()
+		if running > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("control: the flush never began")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	m.mu.Lock()
+	m.moveSessionLocked("")
+	m.mu.Unlock()
+	m.finishSessionStart()
+	r := <-done
+	if r.err != nil || !r.kept {
+		t.Fatalf("control: the final was kept %v, err %v", r.kept, r.err)
+	}
+	stored := ""
+	store.mu.Lock()
+	for id, segments := range store.segments {
+		if len(segments) > 0 {
+			stored = id
+		}
+	}
+	store.mu.Unlock()
+	if stored == "" || stored == claimed {
+		t.Fatalf("control: the words were stored in %q, want a session the flush opened (the failed start claimed %s)", stored, claimed)
+	}
+	if r.filed.Session != stored {
+		t.Errorf("the final is filed in %q, but session %s stores its words (the failed start claimed %s)", r.filed.Session, stored, claimed)
+	}
+	if got := m.SessionOfFiling(r.filed.After); got != stored {
+		t.Errorf("the filing record names %q for the words, which session %s stores (the failed start claimed %s)", got, stored, claimed)
+	}
+}
