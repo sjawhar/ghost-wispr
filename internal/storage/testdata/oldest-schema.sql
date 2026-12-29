@@ -89,6 +89,7 @@ CREATE TABLE joined_agents (
 	owed_since_ms INTEGER NOT NULL DEFAULT 0,
 	owed_to_ms INTEGER NOT NULL DEFAULT 0,
 	owed_lines INTEGER NOT NULL DEFAULT 0,
+	checked INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (id)
 );
 CREATE TABLE mcp_events (

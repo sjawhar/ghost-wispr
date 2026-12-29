@@ -224,6 +224,21 @@ func (s *SQLiteStore) EndJoinedAgent(id int64, at time.Time, reason string, owed
 	return nil
 }
 
+// UncheckedJoinedAgents are the joins bound to a meeting whose binding no
+// answer from Envoy has checked yet, oldest first.
+func (s *SQLiteStore) UncheckedJoinedAgents() ([]JoinedAgent, error) {
+	return s.joinedAgents(`session_id != '' AND checked = 0`)
+}
+
+// CheckJoinedAgent marks join id's binding to sessionID checked. It changes
+// nothing once the join is no longer bound to sessionID.
+func (s *SQLiteStore) CheckJoinedAgent(id int64, sessionID string) error {
+	if _, err := s.db.Exec(`UPDATE joined_agents SET checked = 1 WHERE id = ? AND session_id = ?`, id, sessionID); err != nil {
+		return fmt.Errorf("mark join %d to recorder session %s checked: %w", id, sessionID, err)
+	}
+	return nil
+}
+
 // UnbindJoinedAgent ends join id as one that heard no meeting, at at with
 // LeaveSessionGone, unless it is no longer bound to sessionID: its agent went
 // away before that meeting began, so no page may list it there. It clears the
