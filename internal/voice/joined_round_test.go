@@ -717,7 +717,7 @@ func TestALastPointerSentMeanwhileHoldsBackNoPointerBehindIt(t *testing.T) {
 				rig.roster.SessionEnded(context.Background(), "sess-1")
 			}
 			before := len(rig.envoy.to("agent-1"))
-			rig.roster.sendAgent(context.Background(), "agent-1", items)
+			rig.roster.sendAgent(context.Background(), "agent-1", items, nil)
 
 			stored := rig.envoy.to("agent-1")
 			want := 2

@@ -16,6 +16,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
+	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
@@ -260,7 +261,13 @@ type JoinedAgentsConfig struct {
 	EnvoyOpen func() bool
 	// Clock is the roster's time and its timer; nil uses the wall clock.
 	Clock LoopTime
-	Logf  func(format string, args ...any)
+	// Timing writes the voice timing log's lines, as the loop's hook of the
+	// same name does (Loop.Timing, cmd/ghost-wispr voiceTiming): the roster
+	// writes pointer_round, one line for each agent of each round and of
+	// each end hook. nil writes nothing, and the spans no line carries are
+	// not measured.
+	Timing func(event, sessionID string, at monoclock.Stamp, kv ...any)
+	Logf   func(format string, args ...any)
 }
 
 // JoinedAgents keeps the agents that joined a meeting and sends each of them
@@ -768,13 +775,17 @@ func (r *JoinedAgents) SessionEnded(ctx context.Context, sessionID string) {
 	}
 	// Each agent's sends run on one deadline of that agent's own, as a
 	// round's do (agentRoundWait): the hook is that agent's sender here, and
-	// what one agent owes spends no other agent's bound.
+	// what one agent owes spends no other agent's bound. Each agent's
+	// sender writes its pointer_round line, as a round does: the hook can
+	// be what sends a last pointer, which is judged by that line.
 	var sends sync.WaitGroup
 	for agent, items := range queues {
 		sends.Go(func() {
 			send, cancel := context.WithTimeout(ctx, agentRoundWait)
 			defer cancel()
-			r.sendAgent(send, agent, items)
+			timing := r.startPointerRound()
+			r.sendAgent(send, agent, items, timing)
+			r.writePointerRound(timing, sessionID, agent)
 		})
 	}
 	sends.Wait()
@@ -916,15 +927,88 @@ func (r *JoinedAgents) Round(ctx context.Context) {
 // stopped listening an hour ago: a round that sent first would hand it a
 // pointer it cannot read and end its join in the same round, and one that
 // bound first would list it for a meeting that began after it went away.
+//
+// Its pointer_round line is written where the agent's round ends, a gone
+// agent's and one that had nothing to send included, and names the meeting
+// planAgent read as recording.
 func (r *JoinedAgents) roundOf(ctx context.Context, agent string, upTo int64) {
 	round, cancel := context.WithTimeout(ctx, agentRoundWait)
 	defer cancel()
-	answered := r.readAgent(round, agent)
-	items, gone := r.planAgent(agent, upTo, answered)
-	if gone {
+	timing := r.startPointerRound()
+	answered := r.readAgent(round, agent, timing)
+	items, live, gone := r.planAgent(agent, upTo, answered)
+	if !gone {
+		r.sendAgent(round, agent, items, timing)
+	}
+	r.writePointerRound(timing, live, agent)
+}
+
+// pointerRound is what one agent's sender spent and sent, for the
+// pointer_round line that sender writes where it ends: a round of that
+// agent (roundOf) or the end hook's sender for it (SessionEnded). registry
+// and sends are each only a wait on Envoy, the registry read and the sends'
+// calls, so their sum is all the time Envoy held that sender, which the
+// acceptance step weighs against R3's 15 s exception; the store's writes
+// and the wait for the agent's send lock count in the whole round alone.
+// pointers counts the sends Envoy took. nil while the roster has no Timing
+// hook, which reads no clock for it.
+type pointerRound struct {
+	started  time.Time
+	registry time.Duration
+	sends    time.Duration
+	pointers int
+}
+
+// startPointerRound starts the line of one agent's sender, nil when no
+// Timing hook writes it.
+func (r *JoinedAgents) startPointerRound() *pointerRound {
+	if r.cfg.Timing == nil {
+		return nil
+	}
+	return &pointerRound{started: r.cfg.Clock.Now()}
+}
+
+// begin is when a wait on Envoy begins, by the roster's clock.
+func (t *pointerRound) begin(r *JoinedAgents) time.Time {
+	if t == nil {
+		return time.Time{}
+	}
+	return r.cfg.Clock.Now()
+}
+
+// read counts the registry read that began at began.
+func (t *pointerRound) read(r *JoinedAgents, began time.Time) {
+	if t != nil {
+		t.registry += r.cfg.Clock.Now().Sub(began)
+	}
+}
+
+// sent counts the send that began at began, and its pointer when it went.
+func (t *pointerRound) sent(r *JoinedAgents, began time.Time, went bool) {
+	if t == nil {
 		return
 	}
-	r.sendAgent(round, agent, items)
+	t.sends += r.cfg.Clock.Now().Sub(began)
+	if went {
+		t.pointers++
+	}
+}
+
+// writePointerRound writes the pointer_round line of one agent's sender,
+// stamped now, where that sender ends. sessionID is the meeting the round
+// read as recording, "" while none did, or the meeting whose end ran the
+// hook. It carries ids and counts alone, nothing of a meeting's words.
+func (r *JoinedAgents) writePointerRound(t *pointerRound, sessionID, agent string) {
+	if t == nil {
+		return
+	}
+	round := r.cfg.Clock.Now().Sub(t.started)
+	r.cfg.Timing("pointer_round", sessionID, monoclock.Now(),
+		"agent", agent,
+		"registry_ms", t.registry.Milliseconds(),
+		"sends_ms", t.sends.Milliseconds(),
+		"round_ms", round.Milliseconds(),
+		"pointers", t.pointers)
 }
 
 // planAgent binds the agent's waiting join by the answer this round read for
@@ -936,20 +1020,21 @@ func (r *JoinedAgents) roundOf(ctx context.Context, agent string, upTo int64) {
 // the lock bound a join to a meeting whose end had been written meanwhile,
 // and sent a live pointer of a meeting that had stopped recording. The read
 // takes the recorder's manager's own lock for a moment and waits on nothing
-// else, as a JOIN's does (Join, and the lock rule at mu).
+// else, as a JOIN's does (Join, and the lock rule at mu). It returns that
+// meeting, live, "" while none records.
 //
 // It reports the agent gone, which sends it nothing this round, also when
 // the write that ends its join failed: the agent stopped listening an hour
 // ago either way.
-func (r *JoinedAgents) planAgent(agent string, upTo int64, answered map[string]envoy.SessionInfo) ([]pointer, bool) {
+func (r *JoinedAgents) planAgent(agent string, upTo int64, answered map[string]envoy.SessionInfo) (items []pointer, live string, gone bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	_, live := r.meetingNowLocked()
+	_, live = r.meetingNowLocked()
 	r.bindWaitingOfRoundLocked(agent, live, answered)
 	if r.applyAnswerLocked(agent, answered) {
-		return nil, true
+		return nil, live, true
 	}
-	return r.agentWorkLocked(agent, live, upTo), false
+	return r.agentWorkLocked(agent, live, upTo), live, false
 }
 
 // settle ends each join whose meeting has ended.
@@ -1032,7 +1117,7 @@ func (r *JoinedAgents) agentWorkLocked(agent, live string, upTo int64) []pointer
 // round. One sender for one agent at a time is what makes the row's flight
 // the one record of the pointer whose send is out: a round and a meeting's
 // end hook both send for the same agent.
-func (r *JoinedAgents) sendAgent(ctx context.Context, agent string, items []pointer) {
+func (r *JoinedAgents) sendAgent(ctx context.Context, agent string, items []pointer, timing *pointerRound) {
 	if len(items) == 0 {
 		return
 	}
@@ -1040,7 +1125,7 @@ func (r *JoinedAgents) sendAgent(ctx context.Context, agent string, items []poin
 	lock.Lock()
 	defer lock.Unlock()
 	for _, p := range items {
-		if !r.flyPointer(ctx, p) {
+		if !r.flyPointer(ctx, p, timing) {
 			return
 		}
 	}
@@ -1071,7 +1156,7 @@ func (r *JoinedAgents) senderOf(agent string) *sync.Mutex {
 // it was sent with and so under the same key (pointerKey), so Envoy stores
 // one copy and the agent is told of each line once. A write that fails, or
 // that reports the row no longer listening to that meeting, sends nothing.
-func (r *JoinedAgents) flyPointer(ctx context.Context, p pointer) bool {
+func (r *JoinedAgents) flyPointer(ctx context.Context, p pointer, timing *pointerRound) bool {
 	send, skip := r.beginFlight(p)
 	if !send {
 		// A last pointer its join is owed no more — the end hook's own
@@ -1087,7 +1172,7 @@ func (r *JoinedAgents) flyPointer(ctx context.Context, p pointer) bool {
 		// flight.
 		p.deleted = r.meetingDeleted(p.sessionID)
 	}
-	if err := r.send(ctx, p); err != nil {
+	if err := r.send(ctx, p, timing); err != nil {
 		if p.ended {
 			r.cfg.Logf("voice: tell %s that the meeting %q ended: %v", p.agent, p.sessionID, err)
 		} else {
@@ -1384,10 +1469,15 @@ func (r *JoinedAgents) lastRange(a *storage.JoinedAgent) (*storage.OwedPointer, 
 // answers leaves the agent's sends the rest. An answer that does not come
 // leaves the map empty, which binds and checks nothing for this agent and
 // sends it its pointers all the same.
-func (r *JoinedAgents) readAgent(ctx context.Context, agent string) map[string]envoy.SessionInfo {
+//
+// The span it waits for that answer, whether or not one comes, is the
+// round's registry_ms.
+func (r *JoinedAgents) readAgent(ctx context.Context, agent string, timing *pointerRound) map[string]envoy.SessionInfo {
 	read, cancel := context.WithTimeout(ctx, registryReadWait)
 	defer cancel()
+	began := timing.begin(r)
 	info, err := r.cfg.Envoy.Lookup(read, agent)
+	timing.read(r, began)
 	if err != nil {
 		r.cfg.Logf("voice: read the Envoy session of the joined %s: %v", agent, err)
 		return nil
@@ -1796,14 +1886,19 @@ func (r *JoinedAgents) meetingDeleted(id string) bool {
 //
 // It sets no bound of its own: ctx carries the one deadline of the agent's
 // sender (agentRoundWait, roundOf and SessionEnded), so every send of that
-// sender takes what the ones before it left.
-func (r *JoinedAgents) send(ctx context.Context, p pointer) error {
-	_, err := r.cfg.Envoy.Send(ctx, &envoy.SendRequest{
+// sender takes what the ones before it left. The span it waits on Envoy,
+// and no other, is this sender's sends_ms; a send that went counts in its
+// pointers.
+func (r *JoinedAgents) send(ctx context.Context, p pointer, timing *pointerRound) error {
+	request := &envoy.SendRequest{
 		Target:         p.agent,
 		Message:        r.pointerText(p),
 		Reply:          envoy.ReplyNone,
 		IdempotencyKey: pointerKey(p),
-	})
+	}
+	began := timing.begin(r)
+	_, err := r.cfg.Envoy.Send(ctx, request)
+	timing.sent(r, began, err == nil)
 	return err
 }
 
