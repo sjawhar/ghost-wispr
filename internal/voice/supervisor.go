@@ -1160,25 +1160,37 @@ func sameSession(tk *talk, ex *loopExchange) bool {
 }
 
 // seedLocked is a new conversation's seed in sessionID: its saved
-// conversation and the last two minutes of the room (NewSeed). It leaves out
-// the room's words filed in a session that is no longer the settled one: the
-// session manager moves off a session before it runs the session's end hook
-// (dropEndedSession), so a seed read between the two would carry the ended
-// meeting's words into the voice of whatever comes next.
-func (l *Loop) seedLocked(sessionID string) Seed {
+// conversation and the last two minutes of the room (NewSeed). Of the room's
+// words it takes those filed in session in, the meeting the conversation is
+// in, and those not filed in any session yet. It leaves out the words filed
+// in any other session: the session manager moves off a session before it
+// runs the session's end hook (dropEndedSession), so a seed read between the
+// two would carry the ended meeting's words into the voice of whatever comes
+// next, and a conversation of the ended meeting must not take the next
+// meeting's words.
+func (l *Loop) seedLocked(sessionID, in string) Seed {
 	var saved []SeedTurn
 	if sessionID != "" && sessionID == l.savedFor {
 		saved = l.saved
 	}
-	settled := l.sessionNow()
 	var recent []TurnText
 	for _, t := range l.recent {
-		if t.session != "" && t.session != settled && l.cfg.Session != nil {
+		if t.session != "" && t.session != in && l.cfg.Session != nil {
 			continue
 		}
 		recent = append(recent, t.TurnText)
 	}
 	return NewSeed(saved, recent, l.now())
+}
+
+// seedSessionLocked is the meeting whose room words tk's seed takes: tk's
+// recorder session, or the one its open waits for (sessionOfTalkLocked), else
+// the settled one now.
+func (l *Loop) seedSessionLocked(tk *talk) string {
+	if id := l.sessionOfTalkLocked(tk); id != "" {
+		return id
+	}
+	return l.sessionNow()
 }
 
 // NewSeed is a new conversation's seed as the loop builds it: saved, the conversation its
@@ -1213,7 +1225,7 @@ wait:
 		l.unlock()
 		return
 	}
-	start.Seed = l.seedLocked(start.SessionID)
+	start.Seed = l.seedLocked(start.SessionID, l.seedSessionLocked(tk))
 	l.mu.Unlock()
 	var seedErr error
 	if l.cfg.Recorder != nil && start.SessionID != "" {

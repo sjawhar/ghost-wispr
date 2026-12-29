@@ -65,12 +65,13 @@ func (s *endRefusedOnce) EndSession(id string, endedAt time.Time, audioPath, que
 	return s.SQLiteStore.EndSession(id, endedAt, audioPath, queue)
 }
 
-// seedTexts are the texts of the room's recent words in sessionID's seed.
+// seedTexts are the texts of the room's recent words in the seed of a
+// conversation of sessionID's meeting.
 func seedTexts(l *Loop, sessionID string) []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var texts []string
-	for _, turn := range l.seedLocked(sessionID).Recent {
+	for _, turn := range l.seedLocked(sessionID, sessionID).Recent {
 		texts = append(texts, turn.Text)
 	}
 	return texts
