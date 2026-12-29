@@ -32,15 +32,11 @@ func TestTheVoiceHearsWhichSessionAFinalsWordsAreFiledIn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	final := func(text string) string {
-		return `{"type":"Results","is_final":true,"speech_final":true,"channel":{"alternatives":[{"transcript":"` + text +
-			`","words":[{"word":"x","punctuated_word":"` + text + `","start":1.0,"end":1.5}]}]}}`
-	}
-	if err := callback.Message(deepgramResult(t, final("During."))); err != nil {
+	if err := callback.Message(finalAt(t, "During.", 1, true)); err != nil {
 		t.Fatal(err)
 	}
 	manager.SetBeforeSessionEndHook(func(string) {
-		if err := callback.Message(deepgramResult(t, final("Sealed."))); err != nil {
+		if err := callback.Message(finalAt(t, "Sealed.", 1, true)); err != nil {
 			t.Error(err)
 		}
 	})

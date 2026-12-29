@@ -259,15 +259,7 @@ func TestTheFilingRecordNamesTheSessionThatStoresTheWordsAFailedEndLeftForTheNex
 					filed, kept = f, got != nil
 				})
 			})
-			c.store.mu.Lock()
-			c.store.endSessionErr = errors.New("disk I/O error")
-			c.store.mu.Unlock()
-			if err := c.manager.ForceEndSessionOf(ctx, old); err == nil {
-				t.Fatal("control: the end whose write the store refused succeeded")
-			}
-			c.store.mu.Lock()
-			c.store.endSessionErr = nil
-			c.store.mu.Unlock()
+			failEnd(ctx, t, c, old)
 			retry := c.manager.ForceEndSessionOf
 			if !flushFirst {
 				retry = c.manager.endSession
@@ -278,26 +270,17 @@ func TestTheFilingRecordNamesTheSessionThatStoresTheWordsAFailedEndLeftForTheNex
 			if !kept || filed.Session != "" {
 				t.Fatalf("control: the words heard while the end sealed the session were kept %v and filed in %q, want kept, for the next session", kept, filed.Session)
 			}
-			storedIn := ""
-			c.store.mu.Lock()
-			for id, segments := range c.store.segments {
-				for _, s := range segments {
-					if s.Text == "Late words." {
-						storedIn = id
-					}
-				}
-			}
-			c.store.mu.Unlock()
+			stored := storedIn(c, "Late words.")
 			next, _ := c.manager.ActiveSession()
 			want := old
 			if !flushFirst {
 				want = next
 			}
-			if storedIn == "" || storedIn != want {
-				t.Fatalf("control: the words were stored in %q (old %s, next %q), want %q", storedIn, old, next, want)
+			if stored == "" || stored != want {
+				t.Fatalf("control: the words were stored in %q (old %s, next %q), want %q", stored, old, next, want)
 			}
-			if got, _ := c.manager.SessionOfFiling(filed.After); got != storedIn {
-				t.Errorf("the filing record names %q for the words, which session %s stores (old %s)", got, storedIn, old)
+			if got, _ := c.manager.SessionOfFiling(filed.After); got != stored {
+				t.Errorf("the filing record names %q for the words, which session %s stores (old %s)", got, stored, old)
 			}
 		})
 	}
@@ -373,6 +356,43 @@ func failEnd(ctx context.Context, t *testing.T, c *capture, id string) {
 	c.store.mu.Unlock()
 }
 
+// result is what MessageKeptOn returned to a test that runs it in a
+// goroutine of its own: whether it kept the words, where they are filed, and
+// its error.
+type result struct {
+	kept  bool
+	filed Filing
+	err   error
+}
+
+// keptOn hands m the result mr in a goroutine of its own, so that an end or
+// a start can run while the manager takes it, and reports what MessageKeptOn
+// returned on the channel.
+func keptOn(m *Manager, mr *api.MessageResponse) <-chan result {
+	done := make(chan result, 1)
+	go func() {
+		kept, filed, err := m.MessageKeptOn(nil, mr)
+		done <- result{kept != nil, filed, err}
+	}()
+	return done
+}
+
+// flushAsRetryClaim flushes the buffer with endingSession set, as a flush
+// that takes the manager's lock between the claim of an end's retry and its
+// seal runs (endSession).
+func flushAsRetryClaim(t *testing.T, c *capture) {
+	t.Helper()
+	c.manager.mu.Lock()
+	c.manager.endingSession = true
+	c.manager.mu.Unlock()
+	if err := c.manager.flushBuffer(); err != nil {
+		t.Fatal(err)
+	}
+	c.manager.mu.Lock()
+	c.manager.endingSession = false
+	c.manager.mu.Unlock()
+}
+
 // TestAFinalAfterAFailedEndIsFiledInTheSessionThatStoresIt fails if a final
 // heard after an end failed past its recording's close, with capture on, is
 // filed in a session other than the one that stores its words, when the end's
@@ -428,16 +448,7 @@ func TestAFinalAfterAFailedEndIsFiledInTheSessionThatStoresIt(t *testing.T) {
 			if tc.between {
 				entered, release = hub.arm()
 			}
-			type result struct {
-				kept  bool
-				filed Filing
-				err   error
-			}
-			done := make(chan result, 1)
-			go func() {
-				kept, filed, err := c.manager.MessageKeptOn(nil, timedResult(t, true, true, 4*time.Second, "After."))
-				done <- result{kept != nil, filed, err}
-			}()
+			done := keptOn(c.manager, timedResult(t, true, true, 4*time.Second, "After."))
 			if tc.between {
 				select {
 				case <-entered:
@@ -508,15 +519,7 @@ func TestAFinalAfterAFailedEndThatWaitsInTheBufferIsFiledInTheSessionThatStoresI
 					t.Fatalf("the retry: %v", err)
 				}
 			} else {
-				c.manager.mu.Lock()
-				c.manager.endingSession = true
-				c.manager.mu.Unlock()
-				if err := c.manager.flushBuffer(); err != nil {
-					t.Fatal(err)
-				}
-				c.manager.mu.Lock()
-				c.manager.endingSession = false
-				c.manager.mu.Unlock()
+				flushAsRetryClaim(t, c)
 				if err := c.manager.endSession(ctx, old); err != nil {
 					t.Fatalf("the retry: %v", err)
 				}
@@ -554,16 +557,7 @@ func TestAFlushDuringAStartThatFailsFilesTheWordsInTheSessionItOpens(t *testing.
 	m.currentSessionID = claimed
 	m.sessionStarts = 1
 	m.mu.Unlock()
-	type result struct {
-		kept  bool
-		filed Filing
-		err   error
-	}
-	done := make(chan result, 1)
-	go func() {
-		kept, filed, err := m.MessageKeptOn(nil, resultAt(t, 1))
-		done <- result{kept != nil, filed, err}
-	}()
+	done := keptOn(m, resultAt(t, 1))
 	// The flush has taken the words once one runs; it then waits for the
 	// start (claimSessionLocked).
 	deadline := time.Now().Add(10 * time.Second)
@@ -681,15 +675,7 @@ func TestAWordAcrossTheCloseIsFiledInTheSessionThatStoresIt(t *testing.T) {
 				if _, _, err := c.manager.MessageKeptOn(nil, timedResult(t, true, false, 4*time.Second, "After.")); err != nil {
 					t.Fatal(err)
 				}
-				c.manager.mu.Lock()
-				c.manager.endingSession = true
-				c.manager.mu.Unlock()
-				if err := c.manager.flushBuffer(); err != nil {
-					t.Fatal(err)
-				}
-				c.manager.mu.Lock()
-				c.manager.endingSession = false
-				c.manager.mu.Unlock()
+				flushAsRetryClaim(t, c)
 				if err := c.manager.endSession(ctx, old); err != nil {
 					t.Fatalf("the retry: %v", err)
 				}

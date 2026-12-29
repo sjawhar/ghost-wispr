@@ -153,6 +153,44 @@ func newFilingRigOn(t *testing.T, recorder session.Recorder) *filingRig {
 	return r
 }
 
+// startMeeting starts a meeting, which what names, and waits for its start
+// hook.
+func (r *filingRig) startMeeting(t *testing.T, what string) string {
+	t.Helper()
+	id, err := r.manager.ManualStartSession(t.Context(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := nextOn(t, r.started, "start hook of "+what); got != id {
+		t.Fatalf("control: the start hook ran for %s, want %s %s", got, what, id)
+	}
+	return id
+}
+
+// endMeeting ends meeting id, which what names, and waits for its end hook.
+func (r *filingRig) endMeeting(t *testing.T, id, what string) {
+	t.Helper()
+	if err := r.manager.ForceEndSessionOf(t.Context(), id); err != nil {
+		t.Fatalf("the end of %s: %v", what, err)
+	}
+	if got := nextOn(t, r.ended, "end hook of "+what); got != id {
+		t.Fatalf("control: the end hook ran for %s, want %s %s", got, what, id)
+	}
+}
+
+// holdEnd makes the next end wait before its write, once the loop's
+// BeforeSessionEnd has run: entered closes as that end waits, and the end
+// goes on once release is closed.
+func (r *filingRig) holdEnd() (entered, release chan struct{}) {
+	entered, release = make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	r.manager.SetBeforeSessionEndHook(func(id string) {
+		r.loop.BeforeSessionEnd(id)
+		once.Do(func() { close(entered); <-release })
+	})
+	return entered, release
+}
+
 // hear hands the callback a final of text that ends its speech, and returns
 // once the manager has taken it; the callback's error comes on the channel.
 func (r *filingRig) hear(t *testing.T, text string) <-chan error {
@@ -228,6 +266,17 @@ func (r *filingRig) wake(t *testing.T) (sessionID string, recent []string) {
 	return start.SessionID, recent
 }
 
+// wakeIn wakes the voice, checks that it opened in meeting want, and returns
+// the room's words in the seed it opens with.
+func (r *filingRig) wakeIn(t *testing.T, want string) []string {
+	t.Helper()
+	opened, recent := r.wake(t)
+	if opened != want {
+		t.Fatalf("control: the wake opened the voice in %q, want %q", opened, want)
+	}
+	return recent
+}
+
 // storedText is the text of each segment the store holds for sessionID.
 func (r *filingRig) storedText(t *testing.T, sessionID string) []string {
 	t.Helper()
@@ -264,13 +313,7 @@ func TestTheNextMeetingsVoiceGetsNoneOfTheWordsTheOldMeetingKeptAsItEnded(t *tes
 			runParallel(t)
 			r := newFilingRig(t)
 			r.letStarts()
-			old, err := r.manager.ManualStartSession(t.Context(), "")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := nextOn(t, r.started, "start hook of the old meeting"); got != old {
-				t.Fatalf("control: the start hook ran for %s, want the old meeting %s", got, old)
-			}
+			old := r.startMeeting(t, "the old meeting")
 			done := r.hear(t, words)
 			if mode == control {
 				r.handOn(t, done)
@@ -288,13 +331,7 @@ func TestTheNextMeetingsVoiceGetsNoneOfTheWordsTheOldMeetingKeptAsItEnded(t *tes
 			if mode == gapHook {
 				endHookRan()
 			}
-			nextID, err := r.manager.ManualStartSession(t.Context(), "")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := nextOn(t, r.started, "start hook of the next meeting"); got != nextID {
-				t.Fatalf("control: the start hook ran for %s, want the next meeting %s", got, nextID)
-			}
+			nextID := r.startMeeting(t, "the next meeting")
 			if mode != control {
 				r.handOn(t, done)
 			}
@@ -302,16 +339,13 @@ func TestTheNextMeetingsVoiceGetsNoneOfTheWordsTheOldMeetingKeptAsItEnded(t *tes
 				endHookRan()
 			}
 			heard := nextOn(t, r.heard, "final handed to the voice")
-			opened, recent := r.wake(t)
+			recent := r.wakeIn(t, nextID)
 
 			if got := r.storedText(t, old); !slices.Equal(got, []string{words}) {
 				t.Fatalf("control: the old meeting stored %q, want %q", got, words)
 			}
 			if got := r.storedText(t, nextID); len(got) != 0 {
 				t.Fatalf("control: the next meeting stored %q, want nothing", got)
-			}
-			if opened != nextID {
-				t.Fatalf("control: the wake opened the voice in %q, want the next meeting %s", opened, nextID)
 			}
 			if !heard.Filed || heard.FiledIn != old {
 				t.Errorf("the final the old meeting stored reached the voice filed %v in %q, want filed in the old meeting %s", heard.Filed, heard.FiledIn, old)
@@ -353,26 +387,12 @@ func TestTheNextMeetingsVoiceGetsNoneOfTheWordsThatOpenedTheOldMeeting(t *testin
 				old = nextOn(t, r.started, "start hook of the meeting the words opened")
 			}
 			heard := nextOn(t, r.heard, "final handed to the voice")
-			if err := r.manager.ForceEndSessionOf(t.Context(), old); err != nil {
-				t.Fatal(err)
-			}
-			if got := nextOn(t, r.ended, "end hook of the old meeting"); got != old {
-				t.Fatalf("control: the end hook ran for %s, want the old meeting %s", got, old)
-			}
-			nextID, err := r.manager.ManualStartSession(t.Context(), "")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := nextOn(t, r.started, "start hook of the next meeting"); got != nextID {
-				t.Fatalf("control: the start hook ran for %s, want the next meeting %s", got, nextID)
-			}
-			opened, recent := r.wake(t)
+			r.endMeeting(t, old, "the old meeting")
+			nextID := r.startMeeting(t, "the next meeting")
+			recent := r.wakeIn(t, nextID)
 
 			if got := r.storedText(t, old); !slices.Equal(got, []string{words}) {
 				t.Fatalf("control: the meeting the words opened stored %q, want %q", got, words)
-			}
-			if opened != nextID {
-				t.Fatalf("control: the wake opened the voice in %q, want the next meeting %s", opened, nextID)
 			}
 			if hookFirst && (!heard.Filed || heard.FiledIn != old) {
 				t.Errorf("the final that opened the meeting reached the voice filed %v in %q after the loop heard its start, want filed in that meeting %s", heard.Filed, heard.FiledIn, old)
@@ -433,16 +453,13 @@ func TestTheVoiceOfAMeetingGetsTheWordsThatMeetingKept(t *testing.T) {
 				meeting = heardStart()
 			}
 			heard := nextOn(t, r.heard, "final handed to the voice")
-			opened, recent := r.wake(t)
+			recent := r.wakeIn(t, meeting)
 
 			if !m.opens && meeting != started {
 				t.Fatalf("control: the start hook ran for %s, want the meeting %s", meeting, started)
 			}
 			if got := r.storedText(t, meeting); !slices.Equal(got, []string{words}) {
 				t.Fatalf("control: the meeting stored %q, want %q", got, words)
-			}
-			if opened != meeting {
-				t.Fatalf("control: the wake opened the voice in %q, want the meeting %s", opened, meeting)
 			}
 			if !heard.Filed || heard.FiledIn != meeting {
 				t.Errorf("the final the meeting stored reached the voice filed %v in %q, want filed in the meeting %s", heard.Filed, heard.FiledIn, meeting)
@@ -472,13 +489,7 @@ func TestAVoiceOpenedAfterTheOldMeetingEndedGetsNoneOfItsWords(t *testing.T) {
 			runParallel(t)
 			r := newFilingRig(t)
 			r.letStarts()
-			old, err := r.manager.ManualStartSession(t.Context(), "")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := nextOn(t, r.started, "start hook of the old meeting"); got != old {
-				t.Fatalf("control: the start hook ran for %s, want the old meeting %s", got, old)
-			}
+			old := r.startMeeting(t, "the old meeting")
 			r.handOn(t, r.hear(t, words))
 			if heard := nextOn(t, r.heard, "final handed to the voice"); !heard.Filed || heard.FiledIn != old {
 				t.Fatalf("control: the final reached the voice filed %v in %q, want filed in the old meeting %s", heard.Filed, heard.FiledIn, old)
@@ -491,22 +502,13 @@ func TestAVoiceOpenedAfterTheOldMeetingEndedGetsNoneOfItsWords(t *testing.T) {
 				want = ""
 			}
 			if mode == next {
-				nextID, err := r.manager.ManualStartSession(t.Context(), "")
-				if err != nil {
-					t.Fatal(err)
-				}
-				if got := nextOn(t, r.started, "start hook of the next meeting"); got != nextID {
-					t.Fatalf("control: the start hook ran for %s, want the next meeting %s", got, nextID)
-				}
+				nextID := r.startMeeting(t, "the next meeting")
 				want = nextID
 			}
-			opened, recent := r.wake(t)
+			recent := r.wakeIn(t, want)
 
 			if got := r.storedText(t, old); !slices.Equal(got, []string{words}) {
 				t.Fatalf("control: the old meeting stored %q, want %q", got, words)
-			}
-			if opened != want {
-				t.Fatalf("control: the wake opened the voice in %q, want %q", opened, want)
 			}
 			if mode == control {
 				if !slices.Contains(recent, words) {
@@ -548,32 +550,15 @@ func TestTheWordsFiledForTheNextMeetingFollowItWhenItsStartHookRunsFirst(t *test
 			if !hookFirst {
 				r.handOn(t, done)
 			}
-			meeting, err := r.manager.ManualStartSession(t.Context(), "")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := nextOn(t, r.started, "start hook of the meeting"); got != meeting {
-				t.Fatalf("control: the start hook ran for %s, want the meeting %s", got, meeting)
-			}
+			meeting := r.startMeeting(t, "the meeting")
 			if hookFirst {
 				r.handOn(t, done)
 			}
 			heard := nextOn(t, r.heard, "final handed to the voice")
 			// The end stores the words waiting in the buffer first (forceEnd).
-			if err := r.manager.ForceEndSessionOf(t.Context(), meeting); err != nil {
-				t.Fatal(err)
-			}
-			if got := nextOn(t, r.ended, "end hook of the meeting"); got != meeting {
-				t.Fatalf("control: the end hook ran for %s, want the meeting %s", got, meeting)
-			}
-			nextID, err := r.manager.ManualStartSession(t.Context(), "")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := nextOn(t, r.started, "start hook of the next meeting"); got != nextID {
-				t.Fatalf("control: the start hook ran for %s, want the next meeting %s", got, nextID)
-			}
-			opened, recent := r.wake(t)
+			r.endMeeting(t, meeting, "the meeting")
+			nextID := r.startMeeting(t, "the next meeting")
+			recent := r.wakeIn(t, nextID)
 
 			if !heard.Filed || heard.FiledIn != "" {
 				t.Fatalf("control: the final reached the voice filed %v in %q, want filed for the next session", heard.Filed, heard.FiledIn)
@@ -583,9 +568,6 @@ func TestTheWordsFiledForTheNextMeetingFollowItWhenItsStartHookRunsFirst(t *test
 			}
 			if got := r.storedText(t, nextID); len(got) != 0 {
 				t.Fatalf("control: the next meeting stored %q, want nothing", got)
-			}
-			if opened != nextID {
-				t.Fatalf("control: the wake opened the voice in %q, want the next meeting %s", opened, nextID)
 			}
 			if slices.Contains(recent, words) {
 				t.Errorf("the next meeting's voice opened with words the meeting before it stored in its seed: %q", recent)
@@ -613,19 +595,8 @@ func TestTheWordsAFailedEndGivesBackToTheOldMeetingStayOutOfTheNextMeetingsVoice
 			r := newFilingRig(t)
 			r.letStarts()
 			r.letEnds()
-			entered, release := make(chan struct{}), make(chan struct{})
-			var once sync.Once
-			r.manager.SetBeforeSessionEndHook(func(id string) {
-				r.loop.BeforeSessionEnd(id)
-				once.Do(func() { close(entered); <-release })
-			})
-			old, err := r.manager.ManualStartSession(t.Context(), "")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := nextOn(t, r.started, "start hook of the old meeting"); got != old {
-				t.Fatalf("control: the start hook ran for %s, want the old meeting %s", got, old)
-			}
+			entered, release := r.holdEnd()
+			old := r.startMeeting(t, "the old meeting")
 			r.ends.refuse.Store(fails)
 			ended := make(chan error, 1)
 			go func() { ended <- r.manager.ForceEndSessionOf(t.Context(), old) }()
@@ -634,7 +605,7 @@ func TestTheWordsAFailedEndGivesBackToTheOldMeetingStayOutOfTheNextMeetingsVoice
 			r.handOn(t, r.hear(t, words))
 			heard := nextOn(t, r.heard, "final handed to the voice")
 			close(release)
-			err = nextOn(t, ended, "return of the old end")
+			err := nextOn(t, ended, "return of the old end")
 			if fails {
 				if err == nil {
 					t.Fatal("control: the end whose write was refused succeeded")
@@ -659,7 +630,7 @@ func TestTheWordsAFailedEndGivesBackToTheOldMeetingStayOutOfTheNextMeetingsVoice
 			// The control's next meeting is the one the words open as the old
 			// end finishes (openWaitingSession).
 			nextID := nextOn(t, r.started, "start hook of the next meeting")
-			opened, recent := r.wake(t)
+			recent := r.wakeIn(t, nextID)
 
 			if !heard.Filed || heard.FiledIn != "" {
 				t.Fatalf("control: the final reached the voice filed %v in %q, want filed for the next session", heard.Filed, heard.FiledIn)
@@ -670,9 +641,6 @@ func TestTheWordsAFailedEndGivesBackToTheOldMeetingStayOutOfTheNextMeetingsVoice
 			}
 			if !fails && (len(inOld) != 0 || !slices.Equal(inNext, []string{words})) {
 				t.Fatalf("control: the old meeting stored %q and the next %q, want the words in the next only", inOld, inNext)
-			}
-			if opened != nextID {
-				t.Fatalf("control: the wake opened the voice in %q, want the next meeting %s", opened, nextID)
 			}
 			if fails && slices.Contains(recent, words) {
 				t.Errorf("the next meeting's voice opened with words the old meeting stored in its seed: %q", recent)
@@ -703,12 +671,7 @@ func TestTheWordsThatOpenTheNextMeetingStayInItsVoiceWhenTheOldStartHookRunsLate
 			runParallel(t)
 			r := newFilingRig(t)
 			r.letEnds()
-			entered, release := make(chan struct{}), make(chan struct{})
-			var once sync.Once
-			r.manager.SetBeforeSessionEndHook(func(id string) {
-				r.loop.BeforeSessionEnd(id)
-				once.Do(func() { close(entered); <-release })
-			})
+			entered, release := r.holdEnd()
 			old, err := r.manager.ManualStartSession(t.Context(), "")
 			if err != nil {
 				t.Fatal(err)
@@ -746,16 +709,13 @@ func TestTheWordsThatOpenTheNextMeetingStayInItsVoiceWhenTheOldStartHookRunsLate
 			// The next meeting is the one the words open as the old end
 			// finishes (openWaitingSession).
 			nextID := nextOn(t, r.started, "start hook of the next meeting")
-			opened, recent := r.wake(t)
+			recent := r.wakeIn(t, nextID)
 
 			if !heard.Filed || heard.FiledIn != "" {
 				t.Fatalf("control: the final reached the voice filed %v in %q, want filed for the next session", heard.Filed, heard.FiledIn)
 			}
 			if got := r.storedText(t, nextID); !slices.Equal(got, []string{words}) {
 				t.Fatalf("control: the next meeting stored %q, want %q", got, words)
-			}
-			if opened != nextID {
-				t.Fatalf("control: the wake opened the voice in %q, want the next meeting %s", opened, nextID)
 			}
 			if !slices.Contains(recent, words) {
 				t.Errorf("the next meeting's voice opened without the words that opened the meeting in its seed: %q", recent)
@@ -797,13 +757,7 @@ func TestTheWordsHeardAfterAFailedEndOpenTheNextMeetingsVoiceWhenTheSilenceTimer
 			r := newFilingRig(t)
 			r.letStarts()
 			r.letEnds()
-			old, err := r.manager.ManualStartSession(t.Context(), "")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := nextOn(t, r.started, "start hook of the old meeting"); got != old {
-				t.Fatalf("control: the start hook ran for %s, want the old meeting %s", got, old)
-			}
+			old := r.startMeeting(t, "the old meeting")
 			r.ends.refuse.Store(true)
 			if err := r.manager.ForceEndSessionOf(t.Context(), old); err == nil {
 				t.Fatal("control: the end whose write was refused succeeded")
@@ -824,16 +778,13 @@ func TestTheWordsHeardAfterAFailedEndOpenTheNextMeetingsVoiceWhenTheSilenceTimer
 			if late {
 				handOn()
 			}
-			opened, recent := r.wake(t)
+			recent := r.wakeIn(t, nextID)
 
 			if got := r.storedText(t, nextID); !slices.Equal(got, []string{words}) {
 				t.Fatalf("control: the next meeting stored %q, want %q", got, words)
 			}
 			if got := r.storedText(t, old); slices.Contains(got, words) {
 				t.Fatalf("control: the old meeting stored %q, want none of the words", got)
-			}
-			if opened != nextID {
-				t.Fatalf("control: the wake opened the voice in %q, want the next meeting %s", opened, nextID)
 			}
 			if !slices.Contains(recent, words) {
 				t.Errorf("the next meeting's voice opened without the words that meeting stores in its seed: %q (filed %v in %q)", recent, heard.Filed, heard.FiledIn)
@@ -978,12 +929,7 @@ func TestAWordAcrossTheCloseReachesTheVoiceTaggedWithTheMeetingThatStoresIt(t *t
 			edgeDone, laterDone := make(chan error, 1), make(chan error, 1)
 			if !splitByFlush {
 				rec.runAfterClose(heardIn(edgeFinal, 2, edgeDone))
-				if err := r.manager.ForceEndSessionOf(t.Context(), old); err != nil {
-					t.Fatalf("the old meeting's end: %v", err)
-				}
-				if got := nextOn(t, r.ended, "end hook of the old meeting"); got != old {
-					t.Fatalf("control: the end hook ran for %s, want the old meeting %s", got, old)
-				}
+				r.endMeeting(t, old, "the old meeting")
 			} else {
 				rec.failNextSave()
 				if err := r.manager.ForceEndSessionOf(t.Context(), old); err == nil {
@@ -1006,7 +952,7 @@ func TestAWordAcrossTheCloseReachesTheVoiceTaggedWithTheMeetingThatStoresIt(t *t
 					heard = h
 				}
 			}
-			opened, recent := r.wake(t)
+			recent := r.wakeIn(t, nextID)
 
 			// A flush joins a speaker's buffered finals into one segment.
 			storedIn := func(text string) string {
@@ -1028,9 +974,6 @@ func TestAWordAcrossTheCloseReachesTheVoiceTaggedWithTheMeetingThatStoresIt(t *t
 			edgeIn := storedIn(edge)
 			if edgeIn == "" || !heard.Filed {
 				t.Fatalf("control: the word across the close was stored in %q and reached the voice filed %v, want stored and filed", edgeIn, heard.Filed)
-			}
-			if opened != nextID {
-				t.Fatalf("control: the wake opened the voice in %q, want the next meeting %s", opened, nextID)
 			}
 			tag := heard.FiledIn
 			if tag == "" {
@@ -1079,13 +1022,7 @@ func TestAMeetingsWordsStayOutOfALaterVoiceAcrossABurstOfMeetings(t *testing.T) 
 			done := r.hearFinal(t, words, false)
 			var first, last string
 			for i := range meetings {
-				id, err := r.manager.ManualStartSession(t.Context(), "")
-				if err != nil {
-					t.Fatal(err)
-				}
-				if got := nextOn(t, r.started, "settled start"); got != id {
-					t.Fatalf("the start hook ran with %q, want the meeting that started, %s", got, id)
-				}
+				id := r.startMeeting(t, "the meeting that started")
 				if i == 0 {
 					first = id
 				}
@@ -1093,12 +1030,7 @@ func TestAMeetingsWordsStayOutOfALaterVoiceAcrossABurstOfMeetings(t *testing.T) 
 				if i == meetings-1 {
 					break
 				}
-				if err := r.manager.ForceEndSessionOf(t.Context(), id); err != nil {
-					t.Fatal(err)
-				}
-				if got := nextOn(t, r.ended, "end hook"); got != id {
-					t.Fatalf("the end hook ran with %q, want the meeting that ended, %s", got, id)
-				}
+				r.endMeeting(t, id, "the meeting that ended")
 			}
 			r.handOn(t, done)
 			heard := nextOn(t, r.heard, "final handed to the voice")
