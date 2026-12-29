@@ -534,7 +534,7 @@ func TestALastPointerSentMeanwhileHoldsBackNoPointerBehindIt(t *testing.T) {
 			next := rig.say("sess-2", "another meeting")
 			rig.clock.Advance(time.Second)
 
-			items := rig.roster.planRound(rig.roster.recording(), rig.roster.rangeCap())
+			items := rig.roster.planRound(rig.roster.recording(), rig.roster.rangeCap(), nil)
 			if len(items) != 2 {
 				t.Fatalf("control: the round planned %d pointers, want the last pointer of sess-1 and the live one of sess-2", len(items))
 			}
