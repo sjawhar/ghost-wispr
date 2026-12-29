@@ -112,7 +112,9 @@ func (s *storeMock) TestSession(id string) (bool, error) {
 // RecordSessionClose keeps nothing: these tests read no recovery.
 func (s *storeMock) RecordSessionClose(string, time.Time) error { return nil }
 
-func (s *storeMock) EndSession(id string, _ time.Time, audioPath, _ string) error {
+// EndSession ends the session; with storage.OwesRefinement it logs the mark
+// the real store writes in the same statement ("owed <id>").
+func (s *storeMock) EndSession(id string, _ time.Time, audioPath, _ string, opts ...storage.EndOption) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.endSessionCalls++
@@ -121,6 +123,9 @@ func (s *storeMock) EndSession(id string, _ time.Time, audioPath, _ string) erro
 	}
 	s.status[id] = "ended"
 	s.audio[id] = audioPath
+	if slices.Contains(opts, storage.OwesRefinement) {
+		s.sealWaitLog = append(s.sealWaitLog, "owed "+id)
+	}
 	return nil
 }
 
@@ -318,15 +323,8 @@ func (s *storeMock) MarkRefinementSealWait(sessionID string) error {
 	return nil
 }
 
-// EndRefinementSealWait records the end of the wait.
-func (s *storeMock) EndRefinementSealWait(sessionID string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.sealWaitLog = append(s.sealWaitLog, "end "+sessionID)
-	return nil
-}
-
-// sealWaits returns the log of marks, their ends and the claims.
+// sealWaits returns the log of the marks (owed by an end, or by
+// RefineSession) and the claims.
 func (s *storeMock) sealWaits() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()

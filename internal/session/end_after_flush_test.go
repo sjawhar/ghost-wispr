@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
 // orderedStore is storeMock with the order of its segment writes and session
@@ -31,9 +33,9 @@ func (s *orderedStore) order() []string {
 	return append([]string(nil), s.events...)
 }
 
-func (s *orderedStore) EndSession(id string, endedAt time.Time, audioPath, queueEvent string) error {
+func (s *orderedStore) EndSession(id string, endedAt time.Time, audioPath, queueEvent string, opts ...storage.EndOption) error {
 	s.note("end")
-	return s.storeMock.EndSession(id, endedAt, audioPath, queueEvent)
+	return s.storeMock.EndSession(id, endedAt, audioPath, queueEvent, opts...)
 }
 
 func newOrderedStore() *orderedStore {
@@ -202,10 +204,10 @@ type endHeldStore struct {
 	once             *sync.Once
 }
 
-func (s *endHeldStore) EndSession(id string, endedAt time.Time, audioPath, queueEvent string) error {
+func (s *endHeldStore) EndSession(id string, endedAt time.Time, audioPath, queueEvent string, opts ...storage.EndOption) error {
 	s.once.Do(func() {
 		close(s.writing)
 		<-s.release
 	})
-	return s.orderedStore.EndSession(id, endedAt, audioPath, queueEvent)
+	return s.orderedStore.EndSession(id, endedAt, audioPath, queueEvent, opts...)
 }

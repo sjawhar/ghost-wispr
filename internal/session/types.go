@@ -19,11 +19,15 @@ type Store interface {
 	// for an unknown one.
 	TestSession(id string) (bool, error)
 	// EndSession ends the session, and queues the lifecycle event queueEvent,
-	// unless "", in the same write (storage.SQLiteStore.EndSession).
-	EndSession(id string, endedAt time.Time, audioPath, queueEvent string) error
+	// unless "", in the same write (storage.SQLiteStore.EndSession). With
+	// storage.OwesRefinement, the same write marks the refinement the end owes
+	// and has not started, for the next start if none claims it.
+	EndSession(id string, endedAt time.Time, audioPath, queueEvent string, opts ...storage.EndOption) error
 	// RecordSessionClose records when an end of the active session closed its
 	// recording, so a start after an end that did not finish ends it then.
 	RecordSessionClose(id string, closedAt time.Time) error
+	// DiscardSession retires the session; the same write clears the mark of
+	// a refinement owed and not yet claimed.
 	DiscardSession(id string) error
 	AppendSegment(sessionID string, seg transcribe.Segment) error
 	GetSegments(sessionID string) ([]transcribe.Segment, error)
@@ -67,13 +71,12 @@ type Store interface {
 	// names audioPath, the recording it will read, reports whether it did,
 	// and returns the transcript generation it claimed at.
 	ClaimRefinement(sessionID, audioPath string) (generation int, claimed bool, err error)
-	// MarkRefinementSealWait records that the session's refinement waits, before
-	// it starts, for the sealed hook to report the session's lines sealed: a stop
-	// during the wait leaves it owed one automatic retry at the next start
-	// (storage.SQLiteStore.MarkRefinementSealWait). EndRefinementSealWait
-	// records that the wait ended.
+	// MarkRefinementSealWait records that the session's refinement is owed
+	// and not yet claimed, before anything that can fail: a stop or a process
+	// exit before the claim leaves it owed one automatic retry at the next
+	// start (storage.SQLiteStore.MarkRefinementSealWait). Only the claim, in
+	// its own write, and a discard clear the mark.
 	MarkRefinementSealWait(sessionID string) error
-	EndRefinementSealWait(sessionID string) error
 	GetRefinement(sessionID string) (transcript, status string, err error)
 	// TextDeletionSpans returns the spans "Delete text" recorded in
 	// recording, whose words a refinement of it leaves out.
