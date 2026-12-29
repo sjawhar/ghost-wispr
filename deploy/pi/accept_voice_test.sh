@@ -4193,9 +4193,7 @@ launch() {
       exec 9<>"$dir/state/vendor-fast-ready"
       env "${vars[@]}" python3 "$fakepi" vendor-fast-server >"$dir/vendor-fast.log" 2>&1 &
       fast_pid=$!
-      if IFS= read -r -t 30 ready <&9; then
-        :
-      else
+      if ! IFS= read -r -t 30 _ <&9; then
         kill "$fast_pid" 2>/dev/null
         wait "$fast_pid" 2>/dev/null
         printf 'vendor fake did not start; see %s\n' "$dir/vendor-fast.log" >"$dir/out"
