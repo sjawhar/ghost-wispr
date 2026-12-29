@@ -67,6 +67,13 @@ type Store interface {
 	// names audioPath, the recording it will read, reports whether it did,
 	// and returns the transcript generation it claimed at.
 	ClaimRefinement(sessionID, audioPath string) (generation int, claimed bool, err error)
+	// MarkRefinementSealWait records that the session's refinement waits, before
+	// it starts, for the sealed hook to report the session's lines sealed: a stop
+	// during the wait leaves it owed one automatic retry at the next start
+	// (storage.SQLiteStore.MarkRefinementSealWait). EndRefinementSealWait
+	// records that the wait ended.
+	MarkRefinementSealWait(sessionID string) error
+	EndRefinementSealWait(sessionID string) error
 	GetRefinement(sessionID string) (transcript, status string, err error)
 	// TextDeletionSpans returns the spans "Delete text" recorded in
 	// recording, whose words a refinement of it leaves out.
