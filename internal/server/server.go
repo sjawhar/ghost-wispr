@@ -252,9 +252,17 @@ type ControlHooks struct {
 	// handler, and its result serves the route: a test lists the routes the
 	// server registers, and which of them it reached. nil serves each route
 	// as registered.
-	RouteHandler            func(pattern string, handler http.Handler) http.Handler
-	OnSessionsMerged        func(sessionIDs []string)
-	OnSessionMerged         func(ctx context.Context, sessionID string)
+	RouteHandler     func(pattern string, handler http.Handler) http.Handler
+	OnSessionsMerged func(sessionIDs []string)
+	OnSessionMerged  func(ctx context.Context, sessionID string)
+	// RefinesRecordings reports whether this unit refines a recording it
+	// keeps (session.Manager.RefinesRecordings). A route whose write leaves
+	// a session's refinement pending reads it to say whether that
+	// refinement is owed to the next start (storage.OwesRefinement): a
+	// merge, and the recording kept for a session that ended without one.
+	// nil refines nothing, and such a refinement stays pending with no
+	// retry owed.
+	RefinesRecordings       func() bool
 	EndSession              func(ctx context.Context) error
 	StartSession            func(ctx context.Context, titleHint string) (string, error)
 	StopSession             func(ctx context.Context, sessionID string) error

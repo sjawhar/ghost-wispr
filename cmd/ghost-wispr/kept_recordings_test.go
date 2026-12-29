@@ -161,7 +161,7 @@ func TestARecordingTheAppStoppedInsideIsSavedSyncedThenErased(t *testing.T) {
 	syncer := &driveSync{}
 	syncer.Set(orchestrator)
 	manager := session.NewManager(store, recorder, nil, nil, session.NewDetector(time.Hour), 0)
-	kept := newKeptRecordings(store, recorder, audioDir, syncer, refineRecoveredRecording(manager))
+	kept := newKeptRecordings(store, recorder, audioDir, syncer, manager)
 
 	// As the app starts: the recording is saved and becomes the session's,
 	// which goes back to sync in its folder. Drive does not have it yet, so
@@ -316,7 +316,7 @@ func TestAKeptRecordingIsErasedOnceSavedWhenDriveCannotTakeIt(t *testing.T) {
 // for a session deleted, or given a recording, while it was being saved.
 type refusingKeptStore struct{ *storage.SQLiteStore }
 
-func (refusingKeptStore) RecordKeptRecording(string, string, func() error) (bool, error) {
+func (refusingKeptStore) RecordKeptRecording(string, string, func() error, ...storage.EndOption) (bool, error) {
 	return false, nil
 }
 
@@ -332,7 +332,7 @@ func TestARecordingSavedForASessionThatChangedIsErased(t *testing.T) {
 	raw := keptSession(t, store, audioDir, id, 1)
 	finished := false
 	kept := newKeptRecordings(refusingKeptStore{store}, audio.NewRecorder(audioDir), audioDir, nil,
-		func(context.Context, string, string, time.Time) { finished = true })
+		refinerFunc(func(context.Context, string, string, time.Time) { finished = true }))
 
 	kept.run(context.Background())
 
@@ -419,11 +419,11 @@ func TestASavedRecordingNoSessionNamesIsGivenToItsSession(t *testing.T) {
 	}
 	finished := map[string]string{}
 	var mu sync.Mutex
-	kept := newKeptRecordings(store, audio.NewRecorder(audioDir), audioDir, nil, func(_ context.Context, id, audioPath string, _ time.Time) {
+	kept := newKeptRecordings(store, audio.NewRecorder(audioDir), audioDir, nil, refinerFunc(func(_ context.Context, id, audioPath string, _ time.Time) {
 		mu.Lock()
 		defer mu.Unlock()
 		finished[id] = audioPath
-	})
+	}))
 
 	kept.run(context.Background())
 
@@ -827,9 +827,20 @@ type orderStore struct {
 	flushed bool
 }
 
-func (s *orderStore) RecordKeptRecording(id, audioPath string, place func() error) (bool, error) {
+func (s *orderStore) RecordKeptRecording(id, audioPath string, place func() error, opts ...storage.EndOption) (bool, error) {
 	s.flushed = len(*s.synced) > 0
-	return s.SQLiteStore.RecordKeptRecording(id, audioPath, place)
+	return s.SQLiteStore.RecordKeptRecording(id, audioPath, place, opts...)
+}
+
+// refinerFunc is a unit that refines the recording given to a session which
+// ended without one, with f (keptRecordingRefiner).
+type refinerFunc func(context.Context, string, string, time.Time)
+
+func (refinerFunc) RefinesRecordings() bool { return true }
+
+func (f refinerFunc) RefineSession(ctx context.Context, sessionID, audioPath string, startedAt time.Time) error {
+	f(ctx, sessionID, audioPath, startedAt)
+	return nil
 }
 
 // Re-review of #76, P3: the saved recording is on the disk before it takes

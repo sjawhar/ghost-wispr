@@ -99,9 +99,9 @@ func TestAClaimThatDoesNotClaimKeepsTheMark(t *testing.T) {
 // the no_audio that keeps its own. Nothing clears the mark in the merge's or
 // GC's write; the start's recovery reads the row. The session a merge makes
 // of one is owed a retry of its own: the merge left its refinement pending
-// and marked it (MergeSessions). The controls: a marked ordinary session,
-// and one GC removed only part of the recording of, stay owed. A discard
-// clears the mark in its own write (DiscardSession).
+// and marked it (MergeSessions with OwesRefinement). The controls: a marked
+// ordinary session, and one GC removed only part of the recording of, stay
+// owed. A discard clears the mark in its own write (DiscardSession).
 func TestAMarkTheRowNoLongerBearsOutOwesNothing(t *testing.T) {
 	const id = "20261120080131"
 	removed := func(audioLeft bool) func(*testing.T, *SQLiteStore) {
@@ -121,13 +121,13 @@ func TestAMarkTheRowNoLongerBearsOutOwesNothing(t *testing.T) {
 		owed bool // the next start owes the refinement a retry, and makes it failed
 		// alsoOwed are the other sessions the next start owes a retry: the
 		// session a merge made of this one, whose own refinement the merge
-		// left pending and marked (MergeSessions).
+		// left pending and marked (MergeSessions with OwesRefinement).
 		alsoOwed []string
 	}{
 		{name: "ordinary (control)", owed: true},
 		{name: "merged into another", alsoOwed: []string{"20261120080132"}, then: func(t *testing.T, store *SQLiteStore) {
 			started := time.Date(2026, 11, 6, 14, 0, 0, 0, time.UTC)
-			if err := store.MergeSessions("20261120080132", []string{id}, started, started.Add(time.Minute)); err != nil {
+			if err := store.MergeSessions("20261120080132", []string{id}, started, started.Add(time.Minute), OwesRefinement); err != nil {
 				t.Fatalf("MergeSessions: %v", err)
 			}
 		}},
@@ -189,11 +189,13 @@ func TestAMarkTheRowNoLongerBearsOutOwesNothing(t *testing.T) {
 
 // TestAKeptRecordingMarksOnlyTheRefinementItMakesPending fails if the write
 // that gives a session which ended with no recording the one saved from its
-// kept raw recording (RecordKeptRecording) does not mark the refinement it
-// makes pending, or marks a row it must not: a test session, which nothing
-// refines, or one whose automatic retry is under way, whose record that
-// write must not replace. The control, an ordinary session, is marked and
-// owed one automatic retry at the next start; neither of the others is.
+// kept raw recording (RecordKeptRecording with OwesRefinement, as the
+// caller gives on a unit that refines a recording) does not mark the
+// refinement it makes pending, or marks a row it must not: a test session,
+// which nothing refines, or one whose automatic retry is under way, whose
+// record that write must not replace. The control, an ordinary session, is
+// marked and owed one automatic retry at the next start; neither of the
+// others is.
 func TestAKeptRecordingMarksOnlyTheRefinementItMakesPending(t *testing.T) {
 	runParallel(t)
 	store := newTestSQLiteStore(t)
@@ -218,7 +220,7 @@ func TestAKeptRecordingMarksOnlyTheRefinementItMakesPending(t *testing.T) {
 	}
 
 	for _, id := range []string{ordinary, test, retried} {
-		recorded, err := store.RecordKeptRecording(id, "/audio/"+id+".mp3", nil)
+		recorded, err := store.RecordKeptRecording(id, "/audio/"+id+".mp3", nil, OwesRefinement)
 		if err != nil || !recorded {
 			t.Fatalf("RecordKeptRecording(%s) = %t, %v; want the recording recorded", id, recorded, err)
 		}
@@ -240,7 +242,8 @@ func TestAKeptRecordingMarksOnlyTheRefinementItMakesPending(t *testing.T) {
 
 // TestAMergeMarksTheRefinementItMakesPending fails if the write that gives a
 // merged session the sources' recordings does not mark the refinement it
-// makes pending (MergeSessions), or marks one where the merge leaves no
+// makes pending (MergeSessions with OwesRefinement, as the caller gives on
+// a unit that refines a recording), or marks one where the merge leaves no
 // refinement to run: sources with no recording leave the merged session
 // no_audio. The sources, merged away, are refined no more, and the next
 // start owes them nothing, whatever their own marks say.
@@ -253,10 +256,10 @@ func TestAMergeMarksTheRefinementItMakesPending(t *testing.T) {
 	markSealWait(t, store, "20261120080131")
 	endedWith(t, store, "20261120081500", "", RefinementNoAudio)
 	endedWith(t, store, "20261120083000", "", RefinementNoAudio)
-	if err := store.MergeSessions(recorded, []string{"20261120080131", "20261120081500"}, started, started.Add(time.Hour)); err != nil {
+	if err := store.MergeSessions(recorded, []string{"20261120080131", "20261120081500"}, started, started.Add(time.Hour), OwesRefinement); err != nil {
 		t.Fatalf("MergeSessions: %v", err)
 	}
-	if err := store.MergeSessions(unrecorded, []string{"20261120083000"}, started, started.Add(time.Hour)); err != nil {
+	if err := store.MergeSessions(unrecorded, []string{"20261120083000"}, started, started.Add(time.Hour), OwesRefinement); err != nil {
 		t.Fatalf("MergeSessions of a source with no recording: %v", err)
 	}
 
@@ -342,7 +345,7 @@ func TestARefusedClaimKeepsARetryTheSessionMayStillTake(t *testing.T) {
 		}},
 		{name: "merged into another (control)", want: "", then: func(t *testing.T, store *SQLiteStore) {
 			started := time.Date(2026, 11, 20, 9, 0, 0, 0, time.UTC)
-			if err := store.MergeSessions("20261120090000", []string{id}, started, started.Add(time.Minute)); err != nil {
+			if err := store.MergeSessions("20261120090000", []string{id}, started, started.Add(time.Minute), OwesRefinement); err != nil {
 				t.Fatal(err)
 			}
 		}},
