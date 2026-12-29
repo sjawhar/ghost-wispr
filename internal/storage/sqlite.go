@@ -1181,8 +1181,18 @@ func (s *SQLiteStore) init(dbPath string) error {
 		`flight_ended INTEGER NOT NULL DEFAULT 0`); err != nil {
 		return err
 	}
+	// At most one open join of an agent for each meeting, a waiting join
+	// ('') counted as one meeting: an agent whose join is bound to a meeting
+	// whose end has begun or failed holds a second, waiting join for the
+	// next meeting beside it (AddJoinedAgentBeside), and never two waiting
+	// joins. session_id is NOT NULL, so a waiting join holds '' and no NULL
+	// can be stored; the COALESCE keeps the rule if that ever changes, since
+	// a unique index holds each NULL distinct. The index of one open join of
+	// an agent before it goes; dropping it and creating this one each open
+	// is a no-op once done, and touches no row.
 	if _, err := s.db.Exec(`
-		CREATE UNIQUE INDEX IF NOT EXISTS idx_joined_agents_open ON joined_agents(agent) WHERE left_at IS NULL;
+		DROP INDEX IF EXISTS idx_joined_agents_open;
+		CREATE UNIQUE INDEX IF NOT EXISTS idx_joined_agents_open_meeting ON joined_agents(agent, COALESCE(session_id, '')) WHERE left_at IS NULL;
 		CREATE INDEX IF NOT EXISTS idx_joined_agents_session ON joined_agents(session_id);
 	`); err != nil {
 		return fmt.Errorf("index joined agents: %w", err)

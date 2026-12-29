@@ -95,6 +95,37 @@ func (s *SQLiteStore) AddJoinedAgent(agent, title, sessionID string, at time.Tim
 	return added > 0, nil
 }
 
+// AddJoinedAgentBeside adds a waiting join of agent, as AddJoinedAgent adds
+// one, beside the agent's open join of the meeting beside, which it leaves
+// open: the JOIN came after the end of that meeting began or failed, so it
+// listens to the next meeting, while the open join keeps hearing beside's
+// lines until that end is written and is then owed its last pointer as
+// before. It adds none while the agent has an open join of any other
+// meeting or a waiting one, as AddJoinedAgent adds none beside an open join;
+// with no open join at all it adds the waiting join AddJoinedAgent would.
+// The order is written either way, in the same transaction.
+func (s *SQLiteStore) AddJoinedAgentBeside(agent, title, beside string, at time.Time, order MessageOrder) (bool, error) {
+	if beside == "" {
+		return false, fmt.Errorf("add the join of agent %s beside a meeting: no meeting is named", agent)
+	}
+	var added int64
+	err := s.withJoinOrder(agent, order, func(tx *sql.Tx) error {
+		result, err := tx.Exec(`INSERT INTO joined_agents(agent, title, session_id, joined_at)
+			SELECT ?, ?, '', ?
+			WHERE NOT EXISTS (SELECT 1 FROM joined_agents WHERE agent = ? AND left_at IS NULL AND session_id != ?)`,
+			agent, title, at.UTC().Format(time.RFC3339Nano), agent, beside)
+		if err != nil {
+			return err
+		}
+		added, err = result.RowsAffected()
+		return err
+	})
+	if err != nil {
+		return false, fmt.Errorf("add the join of agent %s beside the meeting %s: %w", agent, beside, err)
+	}
+	return added > 0, nil
+}
+
 // JoinOrderOf is the order of the newest JOIN or LEAVE applied for agent; the
 // zero MessageOrder when none with a place was.
 func (s *SQLiteStore) JoinOrderOf(agent string) (MessageOrder, error) {
