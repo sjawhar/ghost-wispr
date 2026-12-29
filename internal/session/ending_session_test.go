@@ -3,9 +3,11 @@ package session
 import (
 	"context"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io/fs"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -154,18 +156,17 @@ func TestAFailedEndThatKeepsTheSessionSealedStoresNoWords(t *testing.T) {
 	}
 }
 
-// TestEveryPhaseSwitchNamesEveryPhase fails if a switch in the package that
-// names one phase of the meeting (phase.go) leaves another out, or takes a
-// default: a phase added later would then be read as an old one by a reader
-// that never decided what it means. Phase.String, which names them all, is
+// TestEveryPhaseSwitchNamesEveryPhase fails if a switch that names one phase
+// of the meeting (phase.go) leaves another out, or takes a default: a phase
+// added later would then be read as an old one by a reader that never
+// decided what it means. It reads every package of the app, not this one
+// alone, since a reader outside it names the phases as session.PhaseX. It
+// takes the phases from the package's own source, not from the phases list,
+// and fails if the list leaves one out: a constant in neither the list nor
+// Phase.String is named by nothing the readers are checked against, and
+// every reader would pass without it. Phase.String, which names them all, is
 // the control: it must pass.
 func TestEveryPhaseSwitchNamesEveryPhase(t *testing.T) {
-	want := make([]string, 0, len(phases))
-	for _, phase := range phases {
-		want = append(want, phaseConstName(phase))
-	}
-	slices.Sort(want)
-
 	fset := token.NewFileSet()
 	paths, err := filepath.Glob("*.go")
 	if err != nil {
@@ -176,13 +177,61 @@ func TestEveryPhaseSwitchNamesEveryPhase(t *testing.T) {
 		if strings.HasSuffix(path, "_test.go") {
 			continue
 		}
-		file, err := parser.ParseFile(fset, path, nil, 0)
-		if err != nil {
-			t.Fatalf("read %s: %v", path, err)
-		}
-		files = append(files, file)
+		files = append(files, parsePhaseFile(t, fset, path, nil))
 	}
-	switches := 0
+
+	want := declaredPhases(files)
+	if len(want) == 0 {
+		t.Fatalf("control: the package declares no constant of type Phase; %d file(s) were read", len(files))
+	}
+	listed := make([]string, 0, len(phases))
+	for _, phase := range phases {
+		listed = append(listed, phaseConstName(phase))
+	}
+	slices.Sort(listed)
+	if !slices.Equal(want, listed) {
+		t.Errorf("the package declares the phases %v; the phases list and Phase.String name %v (phase.go): a phase in neither is checked against no reader", want, listed)
+	}
+
+	findings, switches := phaseSwitches(fset, appFiles(t, fset), want)
+	for _, finding := range findings {
+		t.Error(finding)
+	}
+	if switches < 2 {
+		t.Fatalf("control: %d switch(es) over the meeting's phase were read; the app has more", switches)
+	}
+
+	// The control for a reader outside this package, which names the phases
+	// as session.PhaseX: the check must read that switch, and say it leaves
+	// the other phases out. No package of the app reads a phase that way yet
+	// (pull request #348 does), so this source stands for one.
+	outside := parsePhaseFile(t, fset, "outside_the_package.go", `package other
+
+import "github.com/sjawhar/ghost-wispr/internal/session"
+
+func readsOnePhase(phase session.Phase) bool {
+	switch phase {
+	case session.PhaseNone:
+		return true
+	}
+	return false
+}
+`)
+	outsideFindings, outsideSwitches := phaseSwitches(fset, []*ast.File{outside}, want)
+	if outsideSwitches != 1 {
+		t.Errorf("control: a switch outside the package, which names session.PhaseNone, was read as %d switch(es) over the meeting's phase", outsideSwitches)
+	}
+	if len(outsideFindings) != 1 {
+		t.Errorf("control: a switch outside the package that names one phase of %d was read as %v; want one finding, that it leaves the others out", len(want), outsideFindings)
+	}
+}
+
+// phaseSwitches reads every switch in files that names a phase of the
+// meeting, and returns what is wrong with each and how many it read: a
+// switch that takes a default, or that leaves a phase of want out, is a
+// finding. A reader in this package names the phases as PhaseX, one outside
+// it as session.PhaseX.
+func phaseSwitches(fset *token.FileSet, files []*ast.File, want []string) (findings []string, switches int) {
 	for _, file := range files {
 		ast.Inspect(file, func(node ast.Node) bool {
 			stmt, ok := node.(*ast.SwitchStmt)
@@ -201,8 +250,8 @@ func TestEveryPhaseSwitchNamesEveryPhase(t *testing.T) {
 					continue
 				}
 				for _, expr := range clause.List {
-					if name, ok := expr.(*ast.Ident); ok && strings.HasPrefix(name.Name, "Phase") {
-						named = append(named, name.Name)
+					if name, ok := phaseName(expr); ok {
+						named = append(named, name)
 					}
 				}
 			}
@@ -213,17 +262,71 @@ func TestEveryPhaseSwitchNamesEveryPhase(t *testing.T) {
 			slices.Sort(named)
 			where := fset.Position(stmt.Pos())
 			if hasDefault {
-				t.Errorf("the switch over the meeting's phase at %s takes a default: a phase added later would be read as one of these", where)
+				findings = append(findings, fmt.Sprintf("the switch over the meeting's phase at %s takes a default: a phase added later would be read as one of these", where))
 			}
 			if !slices.Equal(named, want) {
-				t.Errorf("the switch over the meeting's phase at %s names %v; want every phase, %v", where, named, want)
+				findings = append(findings, fmt.Sprintf("the switch over the meeting's phase at %s names %v; want every phase, %v", where, named, want))
 			}
 			return true
 		})
 	}
-	if switches < 2 {
-		t.Fatalf("control: %d switch(es) over the meeting's phase were read; the package has more", switches)
+	return findings, switches
+}
+
+// phaseName is the name of the phase expr names, as this package writes it:
+// PhaseX in this package, session.PhaseX in any other.
+func phaseName(expr ast.Expr) (string, bool) {
+	switch named := expr.(type) {
+	case *ast.Ident:
+		return named.Name, strings.HasPrefix(named.Name, "Phase")
+	case *ast.SelectorExpr:
+		pkg, ok := named.X.(*ast.Ident)
+		return named.Sel.Name, ok && pkg.Name == "session" && strings.HasPrefix(named.Sel.Name, "Phase")
 	}
+	return "", false
+}
+
+// appFiles parses every file of the app that is not a test, from the
+// module's root: a reader of the meeting's phase in any package is read.
+func appFiles(t *testing.T, fset *token.FileSet) []*ast.File {
+	t.Helper()
+	root := filepath.Join("..", "..")
+	var files []*ast.File
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			switch entry.Name() {
+			case ".git", "node_modules", "testdata", "vendor":
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		files = append(files, parsePhaseFile(t, fset, path, nil))
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("read the app: %v", err)
+	}
+	if len(files) == 0 {
+		t.Fatalf("control: no file of the app was read under %s", root)
+	}
+	return files
+}
+
+// parsePhaseFile parses one file, src when it is not nil, and fails t if it
+// cannot: a file the check cannot read is a reader it cannot see.
+func parsePhaseFile(t *testing.T, fset *token.FileSet, path string, src any) *ast.File {
+	t.Helper()
+	file, err := parser.ParseFile(fset, path, src, 0)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return file
 }
 
 // phaseConstName is the name of phase's constant, as the source writes it.
@@ -234,4 +337,60 @@ func phaseConstName(phase Phase) string {
 		name += strings.ToUpper(part[:1]) + part[1:]
 	}
 	return name
+}
+
+// declaredPhases lists, sorted, the names of the package's constants of type
+// Phase, as its source declares them: the ones that name the type, those a
+// const block carries the type on to (iota), and those given a Phase value.
+// It reads what a phase added later is named by, whether or not anyone added
+// it to the phases list or to Phase.String.
+func declaredPhases(files []*ast.File) []string {
+	var names []string
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || gen.Tok != token.CONST {
+				continue
+			}
+			// A spec with neither a type nor a value repeats the one before
+			// it, as iota does, so the type carries down the block.
+			phaseTyped := false
+			for _, spec := range gen.Specs {
+				value, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				switch {
+				case value.Type != nil:
+					name, ok := value.Type.(*ast.Ident)
+					phaseTyped = ok && name.Name == "Phase"
+				case len(value.Values) != 0:
+					phaseTyped = isPhaseValue(value.Values)
+				}
+				if !phaseTyped {
+					continue
+				}
+				for _, name := range value.Names {
+					names = append(names, name.Name)
+				}
+			}
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+// isPhaseValue reports whether values, a constant's, is a Phase conversion
+// (Phase(7)): such a constant is of type Phase with no type written.
+func isPhaseValue(values []ast.Expr) bool {
+	for _, value := range values {
+		call, ok := value.(*ast.CallExpr)
+		if !ok {
+			continue
+		}
+		if name, ok := call.Fun.(*ast.Ident); ok && name.Name == "Phase" {
+			return true
+		}
+	}
+	return false
 }
