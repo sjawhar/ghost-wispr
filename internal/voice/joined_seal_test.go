@@ -44,14 +44,29 @@ func (r *joinRig) threeLines(id string) int64 {
 	return r.say(id, "the door is open")
 }
 
-// lastOfThree fails the test unless agent's one pointer is the last pointer
-// of the three lines the room spoke, to last, and none of the refinement.
+// lastOfThree fails the test unless the pointers agent got name the three
+// lines the room spoke once between them and none of the refinement, and the
+// last of them says the join is over, at last.
+//
+// One pointer is the shape where no live pointer of the meeting went. Where
+// a live send was out when the meeting ended, that pointer's flight is
+// resent first — the agent reads its lines from Envoy's copy — and the last
+// pointer is the empty range at its end (B3), so two pointers name the three
+// lines once between them.
 func (r *joinRig) lastOfThree(agent string, last int64) {
 	r.t.Helper()
-	p := r.onePointer(agent)
-	if p.field("ended") != "true" || p.number(r.t, "lines") != 3 || p.number(r.t, "to_ms") != last {
-		r.t.Errorf("the last pointer is ended %q, %d lines to_ms %d; want true, 3 lines to %d, the lines the room spoke:\n%s",
-			p.field("ended"), p.number(r.t, "lines"), p.number(r.t, "to_ms"), last, p.text)
+	stored := r.envoy.to(agent)
+	if len(stored) == 0 {
+		r.t.Fatalf("Envoy stored no pointer for %s, want the last pointer of the three lines the room spoke", agent)
+	}
+	lines := int64(0)
+	for _, p := range stored {
+		lines += p.number(r.t, "lines")
+	}
+	end := stored[len(stored)-1]
+	if lines != 3 || end.field("ended") != "true" || end.number(r.t, "to_ms") != last {
+		r.t.Errorf("%s got %d lines over %d pointers, the last ended %q at to_ms %d; want the 3 lines the room spoke, named once, and a last pointer to %d:\n%s",
+			agent, lines, len(stored), end.field("ended"), end.number(r.t, "to_ms"), last, pointersOf(stored))
 	}
 }
 
@@ -295,8 +310,22 @@ func (r *joinRig) landAtTheEnd(call string) int64 {
 
 // lastAfterLive fails the test unless stored is the live pointer and then
 // the last pointer from its to_ms to tail: the one line it did not name.
+//
+// Envoy stores one message for each idempotency key, so a pointer sent again
+// under a key already stored is one message. A restart gives the test a new
+// fake hub, which holds nothing of the one before it, so the keys are
+// counted here instead.
 func lastAfterLive(t *testing.T, stored []sentPointer, tail int64) {
 	t.Helper()
+	var once []sentPointer
+	seen := map[string]bool{}
+	for _, p := range stored {
+		if !seen[p.key] {
+			seen[p.key] = true
+			once = append(once, p)
+		}
+	}
+	stored = once
 	if len(stored) != 2 {
 		t.Fatalf("Envoy stored %d pointers, want the live one and the last:\n%s", len(stored), pointersOf(stored))
 	}
