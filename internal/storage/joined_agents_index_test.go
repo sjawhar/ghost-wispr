@@ -268,3 +268,54 @@ func TestAJoinBesideAFailedMeetingIsAddedOnlyThere(t *testing.T) {
 		}
 	})
 }
+
+// TestALeaveEndsEveryOpenJoinOfTheAgent fails if LeaveJoinedAgent leaves one
+// of an agent's two open joins open: the join of a meeting whose end failed
+// and the waiting join AddJoinedAgentBeside added beside it. The LEAVE is
+// the agent's word that it hears nothing more, so both end with
+// LeaveMessage, and another agent's join is not touched.
+//
+// It guards behaviour that already held when the second open join became
+// possible (the statement names the agent alone), so it is shown live by a
+// mutation that ends only the oldest open join, not by a red run.
+func TestALeaveEndsEveryOpenJoinOfTheAgent(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	at := joinStarted
+	addJoin(t, store, "agent-one", "Agent One", "m1", at)
+	if added, err := store.AddJoinedAgentBeside("agent-one", "Agent One", "m1", at.Add(time.Second), MessageOrder{}); err != nil || !added {
+		t.Fatalf("control: the waiting join beside the join of m1 was added %t (%v)", added, err)
+	}
+	other := addJoin(t, store, "agent-two", "Agent Two", "m1", at)
+	if open, err := store.OpenJoinedAgents(); err != nil || len(open) != 3 {
+		t.Fatalf("control: the open joins are %v (%v), want agent-one's two and agent-two's one", describeJoins(open), err)
+	}
+
+	left, err := store.LeaveJoinedAgent("agent-one", at.Add(2*time.Second), MessageOrder{})
+	if err != nil || !left {
+		t.Fatalf("the LEAVE of agent-one ended %t (%v), want its joins ended", left, err)
+	}
+
+	open, err := store.OpenJoinedAgents()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(open) != 1 || open[0].ID != other {
+		t.Errorf("after the LEAVE of agent-one the open joins are %v, want only agent-two's: the LEAVE ends every open join of the agent that sent it", describeJoins(open))
+	}
+	ended := 0
+	for _, id := range []string{"m1", ""} {
+		rows, err := store.JoinedAgentsOf(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range rows {
+			if rows[i].Agent == "agent-one" && rows[i].LeaveReason == LeaveMessage && !rows[i].LeftAt.IsZero() {
+				ended++
+			}
+		}
+	}
+	if ended != 2 {
+		t.Errorf("%d of agent-one's joins ended by its LEAVE, want 2", ended)
+	}
+}
