@@ -244,3 +244,38 @@ func TestAPersonsRetryThatAStopFoundWaitingIsOwedOneRetry(t *testing.T) {
 		}
 	}
 }
+
+// TestASealWaitMarksNeitherAMergedNorATestSession fails if
+// MarkRefinementSealWait marks a session that was merged into another, or a
+// test session, or does not mark an ordinary ended one (the control). The
+// merge refines a merged session's recording, and a test session is never
+// refined (CreateTestSession): the next start would make either's refinement
+// failed and owe it a retry that cannot run. It breaks if the mark's UPDATE
+// loses its condition on the merged status or on test_session.
+func TestASealWaitMarksNeitherAMergedNorATestSession(t *testing.T) {
+	runParallel(t)
+	store := newTestSQLiteStore(t)
+	const ordinary, merged, test = "20261120080131", "20261120081500", "20261120083000"
+	endedWith(t, store, ordinary, "/audio/a.mp3", RefinementPending)
+	endedWith(t, store, merged, "/audio/b.mp3", RefinementPending)
+	started := time.Date(2026, 11, 6, 14, 0, 0, 0, time.UTC)
+	if err := store.MergeSessions("20261120081501", []string{merged}, started, started.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateTestSession(test, started); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EndSession(test, started.Add(time.Minute), "/audio/c.wav", ""); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]string{ordinary: refinementResumeSealWait, merged: "", test: ""} {
+		markSealWait(t, store, id)
+		var got string
+		if err := store.db.QueryRow(`SELECT refinement_resume FROM sessions WHERE id = ?`, id).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("after MarkRefinementSealWait(%s) refinement_resume is %q, want %q", id, got, want)
+		}
+	}
+}
