@@ -424,7 +424,7 @@ func startJoinedUnit(t *testing.T, cfg joinedUnitConfig) *joinedUnit {
 	t.Cleanup(func() { u.envoy.Stop(context.Background()) })
 	followVoiceEnabled(u.link, u.envoy)(&unit)
 	agents := newUnitAgents(&unit, u.envoy, discardLogger)
-	joined := startJoinedAgents(u.manager, store, agents, &unit, u.envoy, nil)
+	joined := startJoinedAgents(u.manager, store, agents, &unit, u.envoy, nil, nil)
 	t.Cleanup(func() {
 		stop, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
