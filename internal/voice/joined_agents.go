@@ -120,16 +120,125 @@ type JoinedAppends interface {
 	EarliestPendingAppend() time.Time
 }
 
+// MeetingPhase is where the recorder's current meeting is in its life, as
+// the roster reads it: session.Phase, which this package cannot import
+// (session's own tests build a roster, so the import would be a cycle), and
+// which the unit's wiring carries across one phase for one
+// (cmd/ghost-wispr, meetingPhaseOf). Every reader of it is a switch that
+// names every phase and takes no default
+// (TestEveryMeetingPhaseSwitchNamesEveryPhase), so a phase added later is
+// read by no reader as an old one by accident: each must decide what it
+// means.
+type MeetingPhase int
+
+const (
+	// PhaseNone: no recorder session is current.
+	PhaseNone MeetingPhase = iota
+	// PhaseStarting: a start is under way, and the manager names no session
+	// yet: the id it claimed may still move.
+	PhaseStarting
+	// PhaseRecording: the session records and stores the lines heard.
+	PhaseRecording
+	// PhaseEnding: an end of the session is under way, from its claim, at
+	// whose time it ends the session, until the session is cleared. Its
+	// close time is stored a moment after the claim, so for that moment the
+	// store holds none.
+	PhaseEnding
+	// PhaseEndFailedRecording: an end failed after it stored when the
+	// recording closed. The recording goes on and the session still stores
+	// the lines heard, until the end's retry ends it at that close time.
+	PhaseEndFailedRecording
+	// PhaseEndFailedSealed: an end failed after capture resumed onto the
+	// session, which stays sealed until an end of it is done: it stores no
+	// line more, and the lines it stored before are still its own.
+	PhaseEndFailedSealed
+)
+
+// meetingPhases is every MeetingPhase, in order.
+var meetingPhases = []MeetingPhase{PhaseNone, PhaseStarting, PhaseRecording, PhaseEnding, PhaseEndFailedRecording, PhaseEndFailedSealed}
+
+func (p MeetingPhase) String() string {
+	switch p {
+	case PhaseNone:
+		return "none"
+	case PhaseStarting:
+		return "starting"
+	case PhaseRecording:
+		return "recording"
+	case PhaseEnding:
+		return "ending"
+	case PhaseEndFailedRecording:
+		return "end_failed_recording"
+	case PhaseEndFailedSealed:
+		return "end_failed_sealed"
+	}
+	return fmt.Sprintf("MeetingPhase(%d)", int(p))
+}
+
+// joinTarget is the meeting a JOIN made in phase listens to from its first
+// pointer: the session that records, and none in every other phase, where
+// the join waits for a meeting (bindRowLocked).
+//
+// A JOIN made while an end runs, or after an end that failed once it stored
+// when the recording closed, came after the time at which that end, or its
+// retry, ends the meeting: listening to it, the join would be over at once,
+// with a leave time before its join (N2). A session that stays sealed after
+// a failed end stores no line more. A start under way names no session.
+func joinTarget(sessionID string, phase MeetingPhase) string {
+	switch phase {
+	case PhaseRecording:
+		return sessionID
+	case PhaseNone, PhaseStarting, PhaseEnding, PhaseEndFailedRecording, PhaseEndFailedSealed:
+		return ""
+	}
+	panic(fmt.Sprintf("voice: joinTarget has no answer for %s", phase))
+}
+
+// liveMeeting is the meeting whose new lines the rounds name in live
+// pointers in phase, and the one recorder session still active that a
+// waiting join may be bound to (meetingForLocked), which the store grants
+// only to a join made before the session's stored close time, when it has
+// one (storage.SQLiteStore.FirstSessionNotEndedBy, B5(a)).
+//
+// An end that failed after it stored when the recording closed leaves the
+// recording going on and its lines stored in the same session (R-B1): the
+// agents that listen to it are owed them within R3's bound, and a join that
+// waited from before that close time listens to it, as it would by the end
+// the retry writes at that close time. A session that stays sealed after a
+// failed end stores nothing more, but the lines it stored are owed all the
+// same, and the end of it that is still to come is no earlier than any join
+// made before it: one whose close time is stored keeps it, and one whose
+// close time is not stored ends at its retry's own claim.
+//
+// An end under way is none. It fixes each join's last range at its seal,
+// binds each join that waited from before it (SessionSealed), and its hook
+// sends the last pointers. And for a moment after its claim the store holds
+// no close time to refuse a join made after that claim, which the end then
+// ends at the claim's time, before the join (N2).
+func liveMeeting(sessionID string, phase MeetingPhase) string {
+	switch phase {
+	case PhaseRecording, PhaseEndFailedRecording, PhaseEndFailedSealed:
+		return sessionID
+	case PhaseNone, PhaseStarting, PhaseEnding:
+		return ""
+	}
+	panic(fmt.Sprintf("voice: liveMeeting has no answer for %s", phase))
+}
+
 // JoinedAgentsConfig wires the roster.
 type JoinedAgentsConfig struct {
 	Store JoinedStore
 	Envoy JoinedEnvoy
-	// Recording is the recorder session an agent that joins now listens to:
-	// "" while none records, and from the moment an end of one begins until
-	// it is written or the recording goes on after it failed
-	// (session.Manager.EndingSession), so a join made then waits for the
-	// next. The roster drops a test session itself, by Session.TestSession.
-	Recording func() string
+	// Meeting is the recorder's current session and its phase, read in one
+	// hold of the manager's lock (session.Manager.MeetingPhase, which the
+	// unit's wiring carries across one phase for one: cmd/ghost-wispr,
+	// meetingPhaseOf). The roster asks it two questions — which meeting a
+	// JOIN made now listens to (joinTarget) and which meeting's lines go
+	// out live (liveMeeting) — whose answers differ after an end that
+	// failed. nil is PhaseNone. The roster drops a test session itself, by
+	// Session.TestSession, and a session the store no longer holds as
+	// active.
+	Meeting func() (sessionID string, phase MeetingPhase)
 	// Appends is the recorder's manager, which says how far back a line it
 	// has not written yet may land (rangeCap). nil ends a range below the
 	// millisecond that runs, which holds only where nothing writes lines
@@ -172,9 +281,9 @@ type JoinedAgents struct {
 	// the two writes of a flight take this lock, each for a moment
 	// (beginFlight, landFlight). So a join, a leave and a meeting's end wait
 	// on a store write, never on the network, and a slow send costs the
-	// unit's stop nothing. A JOIN reads which meeting records under it
-	// (Join), which takes the recorder's manager's own lock for a moment and
-	// waits on nothing else.
+	// unit's stop nothing. A JOIN and each agent's bind read the meeting's
+	// phase under it (Join, planAgent), which takes the recorder's
+	// manager's own lock for a moment and waits on nothing else.
 	//
 	// The lock rule, with the send locks below: the send lock is taken only
 	// for sends, never for a registry read; a bind and a gone check take
@@ -360,10 +469,10 @@ func (r *JoinedAgents) Join(ctx context.Context, agent string, order storage.Mes
 	title := r.lookupTitle(ctx, agent)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	sessionID := r.recording()
+	target, live := r.meetingNowLocked()
 	// The agent's own waiting row is bound before the ends that are due are
 	// written: bound to a meeting that has ended, it is one of them.
-	if err := r.bindWaitingOfLocked(agent, sessionID); err != nil {
+	if err := r.bindWaitingOfLocked(agent, live); err != nil {
 		return err
 	}
 	// The ends that are due are written before the row is counted. A join of
@@ -396,12 +505,12 @@ func (r *JoinedAgents) Join(ctx context.Context, agent string, order storage.Mes
 			}
 		}
 	}
-	added, err := r.cfg.Store.AddJoinedAgent(agent, title, sessionID, r.now(), order)
+	added, err := r.cfg.Store.AddJoinedAgent(agent, title, target, r.now(), order)
 	if err != nil {
 		return fmt.Errorf("voice: record the join of %s: %w", agent, err)
 	}
 	if added {
-		r.cfg.Logf("voice: %s joined the meeting %q", agent, sessionID)
+		r.cfg.Logf("voice: %s joined the meeting %q", agent, target)
 	}
 	return nil
 }
@@ -753,7 +862,7 @@ func (r *JoinedAgents) armRound() (chan struct{}, interface{ Stop() bool }) {
 // Round is one pointer round: it ends each join whose meeting has ended,
 // reads which agents Envoy still has, binds each join that waited for a
 // meeting, and sends each agent the last pointers it is owed and then the
-// live pointer of the meeting that records.
+// live pointer of the meeting whose lines are stored now.
 func (r *JoinedAgents) Round(ctx context.Context) {
 	// The sweep writes the store alone, so it runs whether or not the unit's
 	// Envoy session is open: a join whose meeting is over ends at once, and
@@ -764,14 +873,13 @@ func (r *JoinedAgents) Round(ctx context.Context) {
 	}
 	// The clock, then the manager, then the lines: rangeCap holds only in
 	// that order.
-	recording := r.recording()
 	upTo := r.rangeCap()
 	r.mu.Lock()
 	agents := r.joinedAgentsLocked()
 	r.mu.Unlock()
 	var running sync.WaitGroup
 	for _, agent := range agents {
-		running.Go(func() { r.roundOf(ctx, agent, recording, upTo) })
+		running.Go(func() { r.roundOf(ctx, agent, upTo) })
 	}
 	running.Wait()
 }
@@ -791,11 +899,11 @@ func (r *JoinedAgents) Round(ctx context.Context) {
 // stopped listening an hour ago: a round that sent first would hand it a
 // pointer it cannot read and end its join in the same round, and one that
 // bound first would list it for a meeting that began after it went away.
-func (r *JoinedAgents) roundOf(ctx context.Context, agent, recording string, upTo int64) {
+func (r *JoinedAgents) roundOf(ctx context.Context, agent string, upTo int64) {
 	round, cancel := context.WithTimeout(ctx, agentRoundWait)
 	defer cancel()
 	answered := r.readAgent(round, agent)
-	items, gone := r.planAgent(agent, recording, upTo, answered)
+	items, gone := r.planAgent(agent, upTo, answered)
 	if gone {
 		return
 	}
@@ -806,17 +914,25 @@ func (r *JoinedAgents) roundOf(ctx context.Context, agent, recording string, upT
 // it, applies that answer to its rows and plans its pointers. It takes r.mu
 // and no send lock, and holds r.mu for no network call.
 //
+// It reads the meeting and its phase here, under r.mu and at the bind, and
+// not once for the whole round (B5(b)): a round that read it before it took
+// the lock bound a join to a meeting whose end had been written meanwhile,
+// and sent a live pointer of a meeting that had stopped recording. The read
+// takes the recorder's manager's own lock for a moment and waits on nothing
+// else, as a JOIN's does (Join, and the lock rule at mu).
+//
 // It reports the agent gone, which sends it nothing this round, also when
 // the write that ends its join failed: the agent stopped listening an hour
 // ago either way.
-func (r *JoinedAgents) planAgent(agent, recording string, upTo int64, answered map[string]envoy.SessionInfo) ([]pointer, bool) {
+func (r *JoinedAgents) planAgent(agent string, upTo int64, answered map[string]envoy.SessionInfo) ([]pointer, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.bindWaitingOfRoundLocked(agent, recording, answered)
+	_, live := r.meetingNowLocked()
+	r.bindWaitingOfRoundLocked(agent, live, answered)
 	if r.applyAnswerLocked(agent, answered) {
 		return nil, true
 	}
-	return r.agentWorkLocked(agent, recording, upTo), false
+	return r.agentWorkLocked(agent, live, upTo), false
 }
 
 // settle ends each join whose meeting has ended.
@@ -829,16 +945,16 @@ func (r *JoinedAgents) settle() {
 // agentWorkLocked is what one agent may be sent now, oldest obligation
 // first: for each of its joins, in the order they were made, the pointer
 // whose send is out and then the pointer the join owes behind it — the last
-// pointer of a meeting that ended, or the live pointer of the meeting that
-// records. An agent hears the end of the meeting it listened to before the
-// first pointer of the next one, and in the same round: a last pointer that
-// was owed must not push a stored line of the next meeting past the 75 s R3
-// gives it.
+// pointer of a meeting that ended, or the live pointer of live, the meeting
+// whose lines are stored now (liveMeeting). An agent hears the end of the
+// meeting it listened to before the first pointer of the next one, and in
+// the same round: a last pointer that was owed must not push a stored line
+// of the next meeting past the 75 s R3 gives it.
 //
 // A live range begins where the flight ends (sinceOf), so the pointers of a
 // join tile its meeting's lines whatever an answer did: a line is named
 // once, and none is left for nobody to name.
-func (r *JoinedAgents) agentWorkLocked(agent, recording string, upTo int64) []pointer {
+func (r *JoinedAgents) agentWorkLocked(agent, live string, upTo int64) []pointer {
 	owed, err := r.owedLocked()
 	if err != nil {
 		return nil
@@ -861,16 +977,16 @@ func (r *JoinedAgents) agentWorkLocked(agent, recording string, upTo int64) []po
 		}
 		items = append(items, obligationsOf(a)...)
 		// Fast path; the write of the flight decides. A join bound to
-		// another meeting would be planned with the recording's id (below),
-		// and StoreJoinedAgentFlight writes no flight on a row that names a
-		// different meeting, so that pointer is not sent.
-		if recording == "" || a.SessionID != recording {
+		// another meeting would be planned with the live meeting's id
+		// (below), and StoreJoinedAgentFlight writes no flight on a row that
+		// names a different meeting, so that pointer is not sent.
+		if live == "" || a.SessionID != live {
 			continue
 		}
 		since := sinceOf(a)
-		lines, err := r.cfg.Store.SegmentsInRange(recording, since, upTo)
+		lines, err := r.cfg.Store.SegmentsInRange(live, since, upTo)
 		if err != nil {
-			r.cfg.Logf("voice: count the new lines of the meeting %q for %s: %v", recording, a.Agent, err)
+			r.cfg.Logf("voice: count the new lines of the meeting %q for %s: %v", live, a.Agent, err)
 			continue
 		}
 		if len(lines) == 0 {
@@ -879,7 +995,7 @@ func (r *JoinedAgents) agentWorkLocked(agent, recording string, upTo int64) []po
 		items = append(items, pointer{
 			join:      a.ID,
 			agent:     a.Agent,
-			sessionID: recording,
+			sessionID: live,
 			since:     since,
 			to:        lines[len(lines)-1].Timestamp.UnixMilli(),
 			lines:     len(lines),
@@ -1310,10 +1426,11 @@ func (r *JoinedAgents) applyAnswerLocked(agent string, answered map[string]envoy
 }
 
 // bindWaitingOfRoundLocked binds the waiting joins of one agent, and of no
-// other, by the answer this round read for that agent (R5, bindRowLocked).
-// It reads the meeting under r.mu, so a JOIN made after a meeting's close
-// time was stored is not bound to it (B5(b)).
-func (r *JoinedAgents) bindWaitingOfRoundLocked(agent, recording string, answered map[string]envoy.SessionInfo) {
+// other, by the answer this round read for that agent (R5, bindRowLocked),
+// to live, the meeting its caller read under r.mu (planAgent), or to one
+// that has ended. Read there, the meeting is the one at the bind, so a JOIN
+// made after a meeting's end began is not bound to it (B5(b)).
+func (r *JoinedAgents) bindWaitingOfRoundLocked(agent, live string, answered map[string]envoy.SessionInfo) {
 	open, err := r.open()
 	if err != nil {
 		return
@@ -1322,7 +1439,7 @@ func (r *JoinedAgents) bindWaitingOfRoundLocked(agent, recording string, answere
 		if open[i].Agent != agent {
 			continue
 		}
-		if err := r.bindRowLocked(&open[i], recording, answered); err != nil {
+		if err := r.bindRowLocked(&open[i], live, answered); err != nil {
 			r.cfg.Logf("voice: %v", err)
 		}
 	}
@@ -1489,14 +1606,16 @@ func (r *JoinedAgents) goneBeforeLocked(answered map[string]envoy.SessionInfo, a
 // never joined.
 //
 // It binds by answered, the answers of the round that calls it; the sealed
-// hook reads no registry and passes none (goneBeforeLocked).
-func (r *JoinedAgents) bindWaitingLocked(recording string, answered map[string]envoy.SessionInfo) {
+// hook reads no registry and passes none (goneBeforeLocked). live is the
+// active session a join may be bound to (liveMeeting); the sealed hook
+// passes none, and binds to a meeting that has ended alone.
+func (r *JoinedAgents) bindWaitingLocked(live string, answered map[string]envoy.SessionInfo) {
 	open, err := r.open()
 	if err != nil {
 		return
 	}
 	for i := range open {
-		if err := r.bindRowLocked(&open[i], recording, answered); err != nil {
+		if err := r.bindRowLocked(&open[i], live, answered); err != nil {
 			r.cfg.Logf("voice: %v", err)
 		}
 	}
@@ -1514,7 +1633,7 @@ func (r *JoinedAgents) bindWaitingLocked(recording string, answered map[string]e
 // refuses the JOIN: the row would hold the agent's only open join, the JOIN
 // would add none beside it, and the agent would hear nothing of the meeting
 // it joined.
-func (r *JoinedAgents) bindWaitingOfLocked(agent, recording string) error {
+func (r *JoinedAgents) bindWaitingOfLocked(agent, live string) error {
 	open, err := r.open()
 	if err != nil {
 		return fmt.Errorf("voice: read the joins before the JOIN of %s: %w", agent, err)
@@ -1523,7 +1642,7 @@ func (r *JoinedAgents) bindWaitingOfLocked(agent, recording string) error {
 		if open[i].Agent != agent {
 			continue
 		}
-		if err := r.bindRowLocked(&open[i], recording, nil); err != nil {
+		if err := r.bindRowLocked(&open[i], live, nil); err != nil {
 			return fmt.Errorf("voice: bind the waiting join of %s before its JOIN: %w", agent, err)
 		}
 	}
@@ -1534,13 +1653,13 @@ func (r *JoinedAgents) bindWaitingOfLocked(agent, recording string) error {
 // when that meeting has already ended. It reports the read or the write that
 // left the row waiting; a row that is already bound, and one whose meeting
 // has not begun, are no failure and report none.
-func (r *JoinedAgents) bindRowLocked(a *storage.JoinedAgent, recording string, answered map[string]envoy.SessionInfo) error {
+func (r *JoinedAgents) bindRowLocked(a *storage.JoinedAgent, live string, answered map[string]envoy.SessionInfo) error {
 	// Fast path; the store's answer decides. BindJoinedAgent binds only a
 	// row whose session is empty, and memory follows what it reports.
 	if a.SessionID != "" {
 		return nil
 	}
-	meeting, err := r.meetingForLocked(a, recording, answered)
+	meeting, err := r.meetingForLocked(a, live, answered)
 	if err != nil {
 		return err
 	}
@@ -1573,8 +1692,8 @@ func (r *JoinedAgents) bindRowLocked(a *storage.JoinedAgent, recording string, a
 
 // meetingForLocked is the meeting a waiting join listens to now, or the zero
 // Session while it must wait: the oldest recorder session that is not a test
-// session, is recording or has ended, and had not ended when the join was
-// made (storage.SQLiteStore.FirstSessionNotEndedBy).
+// session, has ended or is live, and had not ended when the join was made
+// (storage.SQLiteStore.FirstSessionNotEndedBy).
 //
 // The binding goes by the meeting's end and not by its start: a session's
 // started_at is dated back by the recorder's preroll (5 s, and up to 300 s
@@ -1583,18 +1702,22 @@ func (r *JoinedAgents) bindRowLocked(a *storage.JoinedAgent, recording string, a
 // made during an end still waits for the next meeting, since that end's
 // ended_at precedes it.
 //
-// A meeting the store holds as recording is taken only when it is the one
-// recording now (recording): an end under way leaves its session so in the
-// store until it writes the end, and a JOIN made then waits for the next
-// meeting. A meeting that began after the agent went away, by the answer
-// answered holds for it, is none either: a page never lists an agent for a
-// meeting it could not hear (goneBeforeLocked).
-func (r *JoinedAgents) meetingForLocked(a *storage.JoinedAgent, recording string, answered map[string]envoy.SessionInfo) (storage.Session, error) {
-	session, found, err := r.cfg.Store.FirstSessionNotEndedBy(a.JoinedAt, recording)
+// A session the store holds as active is taken only when it is live, the
+// one liveMeeting names (the store's own rule: it returns no other active
+// row), and only for a join made before its stored close time, when it has
+// one: an end that failed after it stored that time is retried with it, so
+// a join made after it waits for the next meeting, and one made before it
+// listens to the meeting it was made in (B5(a)). An end under way leaves its
+// session active in the store until it writes the end, and is no live
+// meeting, so a JOIN made then waits. A meeting that began after the agent
+// went away, by the answer answered holds for it, is none either: a page
+// never lists an agent for a meeting it could not hear (goneBeforeLocked).
+func (r *JoinedAgents) meetingForLocked(a *storage.JoinedAgent, live string, answered map[string]envoy.SessionInfo) (storage.Session, error) {
+	session, found, err := r.cfg.Store.FirstSessionNotEndedBy(a.JoinedAt, live)
 	if err != nil {
 		return storage.Session{}, fmt.Errorf("read the meeting the join of %s made at %s listens to: %w", a.Agent, a.JoinedAt.Format(time.RFC3339Nano), err)
 	}
-	if !found || (session.EndedAt == nil && session.ID != recording) || r.goneBeforeLocked(answered, a.Agent, session.StartedAt) {
+	if !found || r.goneBeforeLocked(answered, a.Agent, session.StartedAt) {
 		return storage.Session{}, nil
 	}
 	return session, nil
@@ -1736,26 +1859,35 @@ func lineCount(n int) string {
 	return fmt.Sprintf("%d new lines", n)
 }
 
-// recording is the meeting whose lines the joined agents hear now: "" while
-// none records, while an end of one is under way, and while what records is
-// a test session, whose words never leave the unit.
-func (r *JoinedAgents) recording() string {
-	if r.cfg.Recording == nil {
-		return ""
+// meetingNowLocked is the meeting a JOIN made now listens to and the meeting
+// whose lines are stored now, from one read of the recorder's phase
+// (joinTarget, liveMeeting). Each is "" where the phase names none, and
+// where the store no longer holds that session as one to listen to: a test
+// session, whose words never leave the unit, and a session the store has
+// ended, as it holds one for the moment between an end's write and the
+// manager clearing it.
+//
+// It is called with r.mu held and reads the recorder's manager, which takes
+// that manager's own lock for a moment and waits on nothing else (the lock
+// rule at mu).
+func (r *JoinedAgents) meetingNowLocked() (target, live string) {
+	if r.cfg.Meeting == nil {
+		return "", ""
 	}
-	id := r.cfg.Recording()
-	if id == "" {
-		return ""
+	id, phase := r.cfg.Meeting()
+	target, live = joinTarget(id, phase), liveMeeting(id, phase)
+	if target == "" && live == "" {
+		return "", ""
 	}
 	session, err := r.cfg.Store.GetSession(id)
 	if err != nil {
-		r.cfg.Logf("voice: read the meeting %q that records: %v", id, err)
-		return ""
+		r.cfg.Logf("voice: read the meeting %q the recorder holds, %s: %v", id, phase, err)
+		return "", ""
 	}
 	if session.TestSession || session.Status != storage.SessionActive {
-		return ""
+		return "", ""
 	}
-	return id
+	return target, live
 }
 
 // open are the joins that have not ended.
