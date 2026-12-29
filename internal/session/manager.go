@@ -331,21 +331,30 @@ func liveWords(mr *api.MessageResponse) []transcribe.Word {
 	return words
 }
 
-// timeCapturedLocked sets when each word was captured (Word.CapturedStart,
-// Word.CapturedMid) from its times into stream, the stream of the socket
+// timeCapturedLocked sets when the middle of each word was captured
+// (Word.CapturedMid) from its times into stream, the stream of the socket
 // that heard it, while the session takes its result, so a reconnect before
-// the word is placed (splitAtCloseLocked, raiseFloorToCloseLocked) cannot
-// read it against another socket's stream. It must be called with m.mu held;
-// the stream never takes m.mu.
+// the word is placed (capturedAfter) cannot read it against another socket's
+// stream. It must be called with m.mu held; the stream never takes m.mu.
 func (m *Manager) timeCapturedLocked(stream LiveStream, words []transcribe.Word) {
 	if stream == nil {
 		return
 	}
 	for i := range words {
 		word := &words[i]
-		word.CapturedStart = stream.CapturedBefore(time.Duration(word.Start * float64(time.Second)))
 		word.CapturedMid = stream.CapturedBefore(time.Duration((word.Start + word.End) / 2 * float64(time.Second)))
 	}
+}
+
+// capturedAfter reports whether word belongs after point on the live stream's
+// count, as a recording's close or the floor: a word is placed by its middle
+// (timeCapturedLocked), so a word across a close goes with most of its audio.
+// The split of a buffer at a close (splitAtCloseLocked), the floor an end
+// leaves (raiseFloorToCloseLocked) and the filing of a final (filedInLocked)
+// all place words by it, so the session that stores a word is the one it is
+// filed in.
+func capturedAfter(word transcribe.Word, point time.Duration) bool {
+	return word.CapturedMid >= point
 }
 
 // heardFrom returns where in the live stream the words of result mr begin:
@@ -535,32 +544,29 @@ func (m *Manager) flushBuffer() error {
 
 // splitAtCloseLocked splits words, in the order Deepgram heard them, into
 // those captured before the current recording closed, which its session
-// keeps (its recording holds their audio), and those captured after. A word
-// was captured before the close when it was captured longer ago than the
-// audio the recorder has taken since the close: the live stream's count of
-// all the audio captured, less the word's own place on it, read when its
-// result came (timeCapturedLocked). Without a live stream, words are taken as
-// captured now. While the recording is still open, every word is before the
-// close. It must be called with m.mu held; it reads the recorder and the live
-// stream, which never take m.mu.
+// keeps (its recording holds their audio), and those captured after, which
+// wait for the next session. It places them as the end of that session
+// places the words its buffer holds (raiseFloorToCloseLocked): against the
+// floor that end leaves (closeFloorLocked), by capturedAfter. Without a live
+// stream, words are taken as captured now. While the recording is still
+// open, every word is before the close. It must be called with m.mu held; it
+// reads the recorder and the live stream, which never take m.mu.
 func (m *Manager) splitAtCloseLocked(words []transcribe.Word) (before, after []transcribe.Word) {
 	if m.recorder == nil {
 		return words, nil
 	}
-	since, closed := m.recorder.SinceClose()
+	if m.stream == nil {
+		if _, closed := m.recorder.SinceClose(); closed {
+			return nil, words
+		}
+		return words, nil
+	}
+	floor, closed := m.closeFloorLocked()
 	if !closed {
 		return words, nil
 	}
-	var captured time.Duration
-	if m.stream != nil {
-		captured = m.stream.Captured()
-	}
 	for i, word := range words {
-		var ago time.Duration
-		if m.stream != nil {
-			ago = max(captured-word.CapturedStart, 0)
-		}
-		if ago <= since {
+		if capturedAfter(word, floor) {
 			return words[:i], words[i:]
 		}
 	}
@@ -1389,7 +1395,7 @@ func (m *Manager) filedInLocked(words []transcribe.Word) string {
 	}
 	if sealed || failed {
 		floor, closed := m.closeFloorLocked()
-		if !closed || words[len(words)-1].CapturedMid >= floor {
+		if !closed || capturedAfter(words[len(words)-1], floor) {
 			return ""
 		}
 		return m.currentSessionID
@@ -1897,11 +1903,10 @@ func (m *Manager) ResumeCapture() {
 
 // raiseFloorToCloseLocked raises the floor to where the recording that
 // closed last closed (closeFloorLocked), once its session's end is done, and
-// drops the words captured before it from the buffer: their audio is in that
-// recording, so no later session may hold them, and Deepgram can deliver
-// them, or keep them buffered, past the end. A buffered word is placed by its
-// middle, read when its result came (timeCapturedLocked). It must be called
-// with m.mu held; the recorder and the live stream never take m.mu.
+// drops the words captured before it from the buffer (capturedAfter): their
+// audio is in that recording, so no later session may hold them, and
+// Deepgram can deliver them, or keep them buffered, past the end. It must be
+// called with m.mu held; the recorder and the live stream never take m.mu.
 func (m *Manager) raiseFloorToCloseLocked() {
 	floor, closed := m.closeFloorLocked()
 	if !closed {
@@ -1911,7 +1916,7 @@ func (m *Manager) raiseFloorToCloseLocked() {
 	words := m.buffer.Flush()
 	kept := words[:0]
 	for _, word := range words {
-		if word.CapturedMid >= m.floor {
+		if capturedAfter(word, m.floor) {
 			kept = append(kept, word)
 		}
 	}
@@ -1924,8 +1929,8 @@ func (m *Manager) raiseFloorToCloseLocked() {
 // close is the stream's count less the audio the recorder has taken since,
 // read first; it is never early, as live transcription gets each chunk
 // before the recorder. It reports false while the recording is open, and
-// without a live stream or a recorder. filedInLocked files a sealed
-// session's words by it, so they go where its end leaves them. It must be
+// without a live stream or a recorder. splitAtCloseLocked and filedInLocked
+// place words against it, so they go where the end leaves them. It must be
 // called with m.mu held; the recorder and the live stream never take m.mu.
 func (m *Manager) closeFloorLocked() (floor time.Duration, closed bool) {
 	if m.stream == nil || m.recorder == nil {

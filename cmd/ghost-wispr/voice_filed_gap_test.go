@@ -2,15 +2,20 @@ package main
 
 import (
 	"context"
+	"errors"
+	"io"
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	api "github.com/deepgram/deepgram-go-sdk/v3/pkg/api/listen/v1/websocket/interfaces"
 
+	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
@@ -99,6 +104,12 @@ type filingRig struct {
 
 func newFilingRig(t *testing.T) *filingRig {
 	t.Helper()
+	return newFilingRigOn(t, nil)
+}
+
+// newFilingRigOn is newFilingRig with the manager on recorder, nil for none.
+func newFilingRigOn(t *testing.T, recorder session.Recorder) *filingRig {
+	t.Helper()
 	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "ghost-wispr.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -106,7 +117,7 @@ func newFilingRig(t *testing.T) *filingRig {
 	t.Cleanup(func() { _ = store.Close() })
 	refusing := &filingStore{refusingStore: &refusingStore{SQLiteStore: store}}
 	det := session.NewDetector(time.Hour)
-	manager := session.NewManager(refusing, nil, nil, nil, det, 0)
+	manager := session.NewManager(refusing, recorder, nil, nil, det, 0)
 	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
 	r := &filingRig{
 		store: store, ends: refusing, det: det, manager: manager,
@@ -154,13 +165,28 @@ func (r *filingRig) hear(t *testing.T, text string) <-chan error {
 // wait in the buffer for the next store.
 func (r *filingRig) hearFinal(t *testing.T, text string, speechFinal bool) <-chan error {
 	t.Helper()
-	final := deepgramResult(t, `{"type":"Results","is_final":true,"speech_final":`+strconv.FormatBool(speechFinal)+
-		`,"channel":{"alternatives":[{"transcript":"`+text+
-		`","words":[{"word":"x","punctuated_word":"`+text+`","start":1.0,"end":1.5}]}]}}`)
+	return r.hearResult(t, finalAt(t, text, 1, speechFinal))
+}
+
+// hearResult is hear for the Deepgram result mr.
+func (r *filingRig) hearResult(t *testing.T, mr *api.MessageResponse) <-chan error {
+	t.Helper()
 	done := make(chan error, 1)
-	go func() { done <- r.callback.Message(final) }()
+	go func() { done <- r.callback.Message(mr) }()
 	nextOn(t, r.held.kept, "word from the session manager that it took the final")
 	return done
+}
+
+// finalAt is a Deepgram final of text, as one word from start seconds into
+// the stream to half a second later, that ends its speech (speechFinal) or
+// not.
+func finalAt(t *testing.T, text string, start float64, speechFinal bool) *api.MessageResponse {
+	t.Helper()
+	at := strconv.FormatFloat(start, 'f', -1, 64)
+	end := strconv.FormatFloat(start+0.5, 'f', -1, 64)
+	return deepgramResult(t, `{"type":"Results","is_final":true,"speech_final":`+strconv.FormatBool(speechFinal)+
+		`,"channel":{"alternatives":[{"transcript":"`+text+
+		`","words":[{"word":"x","punctuated_word":"`+text+`","start":`+at+`,"end":`+end+`}]}]}}`)
 }
 
 // handOn lets the callback go on past the manager, and waits until it
@@ -811,6 +837,215 @@ func TestTheWordsHeardAfterAFailedEndOpenTheNextMeetingsVoiceWhenTheSilenceTimer
 			}
 			if !slices.Contains(recent, words) {
 				t.Errorf("the next meeting's voice opened without the words that meeting stores in its seed: %q (filed %v in %q)", recent, heard.Filed, heard.FiledIn)
+			}
+		})
+	}
+}
+
+// closingRecorder is the real recorder whose next end can fail once it has
+// closed and saved the recording (failNextSave), as a save that fails does;
+// the retry of that end gets the save it made. An end that does not fail runs
+// afterClose, if set, once the recording is closed: the session's end is then
+// under way and has not sealed the session (session.Manager).
+type closingRecorder struct {
+	*audio.Recorder
+	mu         sync.Mutex
+	failSave   bool
+	saved      *string
+	afterClose func()
+}
+
+func (r *closingRecorder) failNextSave() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.failSave = true
+}
+
+func (r *closingRecorder) runAfterClose(f func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.afterClose = f
+}
+
+func (r *closingRecorder) EndSession(id string) (string, error) {
+	r.mu.Lock()
+	failSave, saved, afterClose := r.failSave, r.saved, r.afterClose
+	r.failSave, r.saved = false, nil
+	if !failSave {
+		r.afterClose = nil
+	}
+	r.mu.Unlock()
+	var path string
+	if saved != nil {
+		path = *saved
+	} else {
+		var err error
+		if path, err = r.Recorder.EndSession(id); err != nil {
+			return "", err
+		}
+	}
+	if failSave {
+		r.mu.Lock()
+		r.saved = &path
+		r.mu.Unlock()
+		return "", errors.New("save the recording: no space left on device")
+	}
+	if afterClose != nil {
+		afterClose()
+	}
+	return path, nil
+}
+
+// saidStream is the live stream of the audio a test says into the
+// recorder's microphone writer: no lag, and one socket from the count's
+// start, so a word at into the stream was captured at into the count.
+type saidStream struct {
+	mic  io.Writer
+	said atomic.Int64
+}
+
+// say captures seconds more seconds of audio.
+func (s *saidStream) say(seconds int) error {
+	for range seconds {
+		if _, err := s.mic.Write(reconnectSecond(1)); err != nil {
+			return err
+		}
+		s.said.Add(int64(time.Second))
+	}
+	return nil
+}
+
+func (s *saidStream) Captured() time.Duration { return time.Duration(s.said.Load()) }
+
+func (s *saidStream) CapturedSince(at time.Duration) time.Duration {
+	return max(s.Captured()-at, 0)
+}
+
+func (*saidStream) CapturedBefore(at time.Duration) time.Duration { return at }
+
+func (*saidStream) MaxBehind() time.Duration { return time.Minute }
+
+// TestAWordAcrossTheCloseReachesTheVoiceTaggedWithTheMeetingThatStoresIt
+// fails if a word that starts before the old meeting's recording closed, and
+// has most of it after, reaches the voice tagged with a meeting other than
+// the one that stores it, or if the next meeting's voice opens with a word
+// the old meeting stores in its seed, or without one the next meeting
+// stores. The session manager files a final as its end will store it: the
+// end's seal and a flush that splits the buffer during the end must place
+// such a word alike. In the first order the word comes while the old
+// meeting's end runs, after the close and before the seal, and the seal finds
+// it in the buffer. In the second the old meeting's save fails, the word
+// comes after that failed end, and the silence timer's retry, which stores
+// nothing first, saves the recording again; a final that ends its speech
+// comes in that save, and its flush splits the buffer before the retry seals
+// the meeting. The recording closes at 3 s into the stream; the word is from
+// 2.8 s to 3.3 s.
+func TestAWordAcrossTheCloseReachesTheVoiceTaggedWithTheMeetingThatStoresIt(t *testing.T) {
+	const (
+		opening = "Good morning."
+		edge    = "Across the close."
+		later   = "Later words."
+	)
+	for _, splitByFlush := range []bool{false, true} {
+		name := "the old meeting's end seals it with the word in the buffer"
+		if splitByFlush {
+			name = "a flush in the retry of a failed save splits the buffer"
+		}
+		t.Run(name, func(t *testing.T) {
+			runParallel(t)
+			rec := &closingRecorder{Recorder: audio.NewRecorder(t.TempDir())}
+			r := newFilingRigOn(t, rec)
+			stream := &saidStream{mic: rec.Writer(io.Discard)}
+			r.manager.SetLiveStream(stream)
+			r.letOn()
+			r.letStarts()
+			r.letEnds()
+			if err := stream.say(3); err != nil {
+				t.Fatal(err)
+			}
+			r.handOn(t, r.hearResult(t, finalAt(t, opening, 0, true)))
+			old := nextOn(t, r.started, "start hook of the meeting the opening words opened")
+			edgeFinal, laterFinal := finalAt(t, edge, 2.8, false), finalAt(t, later, 4, true)
+			heardIn := func(final *api.MessageResponse, seconds int, done chan<- error) func() {
+				return func() {
+					if err := stream.say(seconds); err != nil {
+						done <- err
+						return
+					}
+					done <- r.callback.Message(final)
+				}
+			}
+			edgeDone, laterDone := make(chan error, 1), make(chan error, 1)
+			if !splitByFlush {
+				rec.runAfterClose(heardIn(edgeFinal, 2, edgeDone))
+				if err := r.manager.ForceEndSessionOf(t.Context(), old); err != nil {
+					t.Fatalf("the old meeting's end: %v", err)
+				}
+				if got := nextOn(t, r.ended, "end hook of the old meeting"); got != old {
+					t.Fatalf("control: the end hook ran for %s, want the old meeting %s", got, old)
+				}
+			} else {
+				rec.failNextSave()
+				if err := r.manager.ForceEndSessionOf(t.Context(), old); err == nil {
+					t.Fatal("control: the end whose save failed succeeded")
+				}
+				heardIn(edgeFinal, 2, edgeDone)()
+				rec.runAfterClose(heardIn(laterFinal, 1, laterDone))
+				r.silenceRetry(t, old)
+				if err := nextOn(t, laterDone, "final heard in the retry's save"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := nextOn(t, edgeDone, "final across the close"); err != nil {
+				t.Fatal(err)
+			}
+			nextID := nextOn(t, r.started, "start hook of the next meeting")
+			var heard voice.Transcript
+			for range 2 {
+				if h := nextOn(t, r.heard, "final handed to the voice"); h.Text == edge {
+					heard = h
+				}
+			}
+			opened, recent := r.wake(t)
+
+			// A flush joins a speaker's buffered finals into one segment.
+			storedIn := func(text string) string {
+				for _, id := range []string{old, nextID} {
+					for _, segment := range r.storedText(t, id) {
+						if strings.Contains(segment, text) {
+							return id
+						}
+					}
+				}
+				return ""
+			}
+			if got := storedIn(opening); got != old {
+				t.Fatalf("control: %q was stored in %q, want the old meeting %s", opening, got, old)
+			}
+			if got := storedIn(later); splitByFlush && got != nextID {
+				t.Fatalf("control: %q was stored in %q, want the next meeting %s", later, got, nextID)
+			}
+			edgeIn := storedIn(edge)
+			if edgeIn == "" || !heard.Filed {
+				t.Fatalf("control: the word across the close was stored in %q and reached the voice filed %v, want stored and filed", edgeIn, heard.Filed)
+			}
+			if opened != nextID {
+				t.Fatalf("control: the wake opened the voice in %q, want the next meeting %s", opened, nextID)
+			}
+			tag := heard.FiledIn
+			if tag == "" {
+				tag = r.manager.SessionOfFiling(heard.FiledAfter)
+			}
+			if tag != edgeIn {
+				t.Errorf("the word across the close reached the voice tagged with meeting %q, but meeting %q stores it (old %s, next %s)", tag, edgeIn, old, nextID)
+			}
+			for _, text := range []string{opening, edge, later} {
+				switch in := storedIn(text); {
+				case in == old && slices.Contains(recent, text):
+					t.Errorf("the next meeting's voice opened with the old meeting's words %q in its seed: %q", text, recent)
+				case in == nextID && !slices.Contains(recent, text):
+					t.Errorf("the next meeting's voice opened without its words %q in its seed: %q", text, recent)
+				}
 			}
 		})
 	}

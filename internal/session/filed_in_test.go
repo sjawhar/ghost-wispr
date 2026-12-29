@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	api "github.com/deepgram/deepgram-go-sdk/v3/pkg/api/listen/v1/websocket/interfaces"
+
+	"github.com/sjawhar/ghost-wispr/internal/audio"
 )
 
 // closedRecorder is a recorder whose recording closed since ago: that much
@@ -64,7 +67,9 @@ func resultAt(t *testing.T, starts ...float64) *api.MessageResponse {
 // "" is the next session. The words are timed as MessageKeptOn times them
 // before it files them. The stream has captured 10 s; a recording that closed
 // 4 s ago closed at 6 s into it, so a word at 5 s was captured before the
-// close and a word at 7 s after it.
+// close and a word at 7 s after it. A word from 5.8 s to 6.3 s is across the
+// close, with most of it after; a word from 5.6 s to 6.1 s, with most of it
+// before. An end's split of its buffer and its seal place such a word alike.
 func TestFiledInNamesTheSessionTheFlushGivesTheWords(t *testing.T) {
 	const old = "20261229000000"
 	for _, tc := range []struct {
@@ -82,8 +87,12 @@ func TestFiledInNamesTheSessionTheFlushGivesTheWords(t *testing.T) {
 		{name: "it ends with capture on: words before the close", ending: true, closed: true, starts: []float64{4, 5}, want: old},
 		{name: "it ends with capture on: words after the close", ending: true, closed: true, starts: []float64{7, 8}, want: ""},
 		{name: "it ends with capture on: a result across the close", ending: true, closed: true, starts: []float64{5, 7}, want: ""},
+		{name: "it ends with capture on: a word across the close, most of it after", ending: true, closed: true, starts: []float64{5.8}, want: ""},
+		{name: "it ends with capture on: a word across the close, most of it before", ending: true, closed: true, starts: []float64{5.6}, want: old},
 		{name: "its end seals it: words before the close", ending: true, sealed: true, closed: true, starts: []float64{4, 5}, want: old},
 		{name: "its end seals it: words after the close", ending: true, sealed: true, closed: true, starts: []float64{7}, want: ""},
+		{name: "its end seals it: a word across the close, most of it after", ending: true, sealed: true, closed: true, starts: []float64{5.8}, want: ""},
+		{name: "its end seals it: a word across the close, most of it before", ending: true, sealed: true, closed: true, starts: []float64{5.6}, want: old},
 		{name: "a failed end keeps it sealed: words after the close", sealed: true, closed: true, starts: []float64{7}, want: ""},
 		{name: "its end seals it, no recorder", ending: true, sealed: true, noRecorder: true, starts: []float64{5}, want: ""},
 		{name: "an end of it failed past the close, capture on: words before the close", failed: true, closed: true, starts: []float64{4, 5}, want: old},
@@ -324,13 +333,14 @@ func (h *interimHeld) BroadcastLiveTranscriptInterim(sessionID string, speaker i
 	h.hubMock.BroadcastLiveTranscriptInterim(sessionID, speaker, text, startTime)
 }
 
-// storedIn is the session whose segments hold a segment of text, "" if none.
+// storedIn is the session whose segments hold text, "" if none: a flush joins
+// a speaker's buffered finals into one segment.
 func storedIn(c *capture, text string) string {
 	c.store.mu.Lock()
 	defer c.store.mu.Unlock()
 	for id, segments := range c.store.segments {
 		for _, s := range segments {
-			if s.Text == text {
+			if strings.Contains(s.Text, text) {
 				return id
 			}
 		}
@@ -592,5 +602,108 @@ func TestAFlushDuringAStartThatFailsFilesTheWordsInTheSessionItOpens(t *testing.
 	}
 	if got := m.SessionOfFiling(r.filed.After); got != stored {
 		t.Errorf("the filing record names %q for the words, which session %s stores (the failed start claimed %s)", got, stored, claimed)
+	}
+}
+
+// closingRecorder is the real recorder whose end runs afterClose once, after
+// the recording closed (Recorder.EndSession): the session's end is then under
+// way and has not sealed it.
+type closingRecorder struct {
+	*audio.Recorder
+	afterClose func()
+}
+
+func (r *closingRecorder) EndSession(id string) (string, error) {
+	path, err := r.Recorder.EndSession(id)
+	if f := r.afterClose; f != nil {
+		r.afterClose = nil
+		f()
+	}
+	return path, err
+}
+
+// TestAWordAcrossTheCloseIsFiledInTheSessionThatStoresIt fails if a word
+// that starts before its session's recording closed, and has its middle
+// after the close, is filed in a session other than the one that stores it,
+// or is stored in the old session. The end's split of the buffer
+// (splitAtCloseLocked), its floor (raiseFloorToCloseLocked) and the filing
+// (filedInLocked) place it by one rule, its middle: it goes to the next
+// session. In the first order the word comes while the end runs, after the
+// close and before the seal, and the seal finds it in the buffer. In the
+// second it comes while the end seals the session, so it is filed for the
+// next session; the end fails, a later word waits in the buffer, and a flush
+// between the retry's claim and its seal splits the buffer (endSession). The
+// test sets endingSession for that flush as the retry's claim does. Split by
+// its start, the word would stay in the old session while the record gives
+// it to the next meeting's voice with the later word. The recording closes
+// at 3 s into the stream; the word is from 2.8 s to 3.3 s.
+func TestAWordAcrossTheCloseIsFiledInTheSessionThatStoresIt(t *testing.T) {
+	for _, splitByFlush := range []bool{false, true} {
+		name := "the end's seal finds the word in the buffer"
+		if splitByFlush {
+			name = "a flush between a retry's claim and its seal splits the buffer"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			var rec *closingRecorder
+			c := newCaptureOn(t, func(r *audio.Recorder) Recorder {
+				rec = &closingRecorder{Recorder: r}
+				return rec
+			})
+			c.manager.SetLiveStream(clockStream{c})
+			c.say(1, 2, 3)
+			c.hear(timedResult(t, true, true, 0, "Good", "morning."))
+			old, _ := c.manager.ActiveSession()
+			if old == "" {
+				t.Fatal("control: no session started")
+			}
+			var filed Filing
+			var kept bool
+			hear := func() {
+				c.say(4, 5)
+				got, f, err := c.manager.MessageKeptOn(nil, timedResult(t, true, false, 2800*time.Millisecond, "Edge."))
+				if err != nil {
+					t.Error(err)
+				}
+				filed, kept = f, got != nil
+			}
+			if !splitByFlush {
+				rec.afterClose = hear
+				if err := c.manager.endSession(ctx, old); err != nil {
+					t.Fatalf("the end: %v", err)
+				}
+			} else {
+				var once sync.Once
+				c.manager.SetBeforeSessionEndHook(func(string) { once.Do(hear) })
+				failEnd(ctx, t, c, old)
+				if _, _, err := c.manager.MessageKeptOn(nil, timedResult(t, true, false, 4*time.Second, "After.")); err != nil {
+					t.Fatal(err)
+				}
+				c.manager.mu.Lock()
+				c.manager.endingSession = true
+				c.manager.mu.Unlock()
+				if err := c.manager.flushBuffer(); err != nil {
+					t.Fatal(err)
+				}
+				c.manager.mu.Lock()
+				c.manager.endingSession = false
+				c.manager.mu.Unlock()
+				if err := c.manager.endSession(ctx, old); err != nil {
+					t.Fatalf("the retry: %v", err)
+				}
+			}
+			next, _ := c.manager.ActiveSession()
+			stored := storedIn(c, "Edge.")
+			if !kept || stored == "" {
+				t.Fatalf("control: the word was kept %v and stored in %q, want kept and stored", kept, stored)
+			}
+			if got := namedFor(c.manager, filed); got != stored {
+				t.Errorf("the word across the close is filed in %q, which session %s stores (old %s, next %q): the voice keeps it under another meeting", got, stored, old, next)
+			}
+			if stored != next {
+				t.Errorf("the word across the close, most of it captured after, is stored in %s, want the next session %q (old %s)", stored, next, old)
+			}
+		})
 	}
 }
