@@ -1,0 +1,119 @@
+package main
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/gdrive"
+	"github.com/sjawhar/ghost-wispr/internal/storage"
+)
+
+// TestAKeptRecordingIsOwedARefinementOnlyWhenTheUnitRefines fails if the
+// pass that gives a session which ended with no recording the one saved from
+// its raw recording marks that session's refinement owed on a unit that
+// refines no recording, or leaves it unmarked on one that does. The write
+// turns the refinement from no_audio, which the page offers a Retry for, to
+// pending, which it does not, and the pass starts the refinement only after
+// that write commits (keptRecordings.refine): a stop in between leaves it
+// pending, not running and not marked, which no start runs. The write marks
+// it in its own statement (storage.OwesRefinement) where this unit refines a
+// recording at all (keptRecordings.owed, session.Manager.RefinesRecordings);
+// where it refines none nothing is owed, as for every refinement of such a
+// unit. The pass gives the session a recording a session end saved and no
+// session names, which needs no encoder here. It breaks if the pass stops
+// reading the refiner, or marks without it.
+func TestAKeptRecordingIsOwedARefinementOnlyWhenTheUnitRefines(t *testing.T) {
+	runParallel(t)
+	for _, tc := range []struct {
+		name   string
+		marked bool
+	}{
+		{name: "the unit refines recordings", marked: true},
+		{name: "no batch transcription"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := openKeptStore(t)
+			audioDir := t.TempDir()
+			const id = "20261106140930"
+			started := time.Date(2026, 11, 6, 14, 9, 30, 0, time.UTC)
+			if err := store.CreateSession(id, started); err != nil {
+				t.Fatal(err)
+			}
+			// The stop between the end's save and the row that names it:
+			// the saved recording is on disk, named by no session, and the
+			// next start ends the session with none.
+			if err := os.WriteFile(filepath.Join(audioDir, id+".mp3"), []byte("recorded audio"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.RecoverStaleSessions(audioDir, ""); err != nil {
+				t.Fatal(err)
+			}
+			var refiner keptRecordingRefiner
+			if tc.marked {
+				refiner = refinerFunc(func(context.Context, string, string, time.Time) {})
+			} else {
+				refiner = unrefiningUnit{}
+			}
+
+			newKeptRecordings(store, audio.NewRecorder(audioDir), audioDir, nil, refiner).run(context.Background())
+
+			sess, err := store.GetSession(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sess.AudioPath == "" {
+				t.Fatalf("control: the session names no recording; the pass gives it the recording no session names")
+			}
+			var resume string
+			if err := store.DB().QueryRow(`SELECT refinement_resume FROM sessions WHERE id = ?`, id).Scan(&resume); err != nil {
+				t.Fatalf("read refinement_resume: %v", err)
+			}
+			want := ""
+			if tc.marked {
+				want = "seal_wait"
+			}
+			if resume != want {
+				t.Errorf("after the recording kept for session %s the row has refinement_resume %q; want %q", id, resume, want)
+			}
+		})
+	}
+}
+
+// unrefiningUnit is a unit that refines no recording: a unit with no batch
+// transcriber (keptRecordingRefiner).
+type unrefiningUnit struct{}
+
+func (unrefiningUnit) RefinesRecordings() bool { return false }
+
+func (unrefiningUnit) RefineSession(context.Context, string, string, time.Time) error { return nil }
+
+// TestARestoredDriveSessionImportsNoRefinementToRun fails if the session a
+// Drive restore imports (storage.SQLiteStore.ImportSession, the app's only
+// caller) could be left with a refinement that is pending, not running and
+// not marked for the next start. That write takes the refinement status it
+// is given and writes no mark of an owed refinement, so it is the one write
+// of the store that could leave that state; this is why the app's own
+// restore cannot. It imports no_audio, which keeps its own Retry, and names
+// no recording, with or without the audio a restore found on Drive.
+func TestARestoredDriveSessionImportsNoRefinementToRun(t *testing.T) {
+	started := time.Date(2026, 11, 20, 9, 0, 0, 0, time.UTC)
+	ended := started.Add(time.Minute)
+	for _, hasAudio := range []bool{false, true} {
+		rs := gdrive.RestoredSession{
+			ID:            "20261120090000",
+			StartedAt:     started,
+			EndedAt:       &ended,
+			DriveFolderID: "folder-1",
+			HasAudio:      hasAudio,
+		}
+		sess := restoredDriveSession(&rs, ended)
+		if sess.RefinementStatus != storage.RefinementNoAudio || sess.AudioPath != "" {
+			t.Errorf("the session restored from Drive with audio %t has refinement %q and names %q; want %q and no recording",
+				hasAudio, sess.RefinementStatus, sess.AudioPath, storage.RefinementNoAudio)
+		}
+	}
+}

@@ -1304,7 +1304,7 @@ func main() {
 	// The kept recordings pass saves the raw recordings of sessions that
 	// ended without a recording, and erases a raw recording once Drive has
 	// its saved recording or cannot take it; its census feeds the status.
-	kept := newKeptRecordings(store, audioRecorder, cfg.AudioDir, drive, refineRecoveredRecording(manager))
+	kept := newKeptRecordings(store, audioRecorder, cfg.AudioDir, drive, manager)
 	var keptRaw atomic.Pointer[server.KeptRawRecordings]
 	go refreshKeptRawRecordings(ctx, manager, kept, func() int { return cfgStore.Get().GCMaxAudioSizeMB }, &keptRaw, keptRawRefreshEvery)
 	gcHealthState := &gcHealth{}
