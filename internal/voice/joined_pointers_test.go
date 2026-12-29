@@ -1035,6 +1035,48 @@ func TestALeftOrGoneAgentGetsNoPointer(t *testing.T) {
 	}
 }
 
+// TestAGoneAgentGetsNoPointerWhenItsEndIsNotWritten fails if an agent Envoy
+// reported gone draws a send in the round that read that answer, when the
+// write that ends its join failed. The agent stopped listening an hour ago
+// whatever the store did: the pointer would name lines it cannot read, and
+// the end comes again at the next round, which would send again. agent-2,
+// which is live, is the control: it gets the new line in the same round. It
+// breaks if the round drops only the pointers of the agents whose end was
+// written. (The architect's ruling of 2026-12-29.)
+func TestAGoneAgentGetsNoPointerWhenItsEndIsNotWritten(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	rig.record("sess-1")
+	rig.join("agent-1")
+	rig.join("agent-2")
+	rig.say("sess-1", "the bridge holds")
+	rig.round()
+	rig.onePointer("agent-1")
+	rig.onePointer("agent-2")
+
+	stopped := rig.clock.Now()
+	rig.envoy.gone("agent-1", stopped)
+	rig.clock.Advance(time.Hour + time.Minute)
+	line := rig.say("sess-1", "the hinge is cut")
+	step := &failingStep{JoinedStore: rig.rounds, call: "end"}
+	rig.roster.cfg.Store = step
+	rig.round()
+	rig.roster.cfg.Store = rig.rounds
+
+	if !step.spent() {
+		t.Fatal("control: no end write failed in that round, so the round never tried to end the join of the gone agent")
+	}
+	if stored := rig.envoy.to("agent-1"); len(stored) != 1 {
+		t.Errorf("the gone agent got %d pointers, want the one from before it went:\n%s", len(stored), pointersOf(stored))
+	}
+	if open := rig.openJoin("agent-1"); open.SessionID != "sess-1" || !open.LeftAt.IsZero() {
+		t.Errorf("control: the join of agent-1 is %+v; the failed write leaves it open and bound", open)
+	}
+	if stored := rig.envoy.to("agent-2"); len(stored) != 2 || stored[1].number(t, "to_ms") != line {
+		t.Errorf("control: the live agent got:\n%swant its second pointer to %d", pointersOf(stored), line)
+	}
+}
+
 func TestAStoppedAgentKeepsItsJoin(t *testing.T) {
 	runParallel(t)
 	rig := newJoinRig(t, "")
