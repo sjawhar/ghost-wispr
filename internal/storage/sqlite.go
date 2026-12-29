@@ -1134,7 +1134,9 @@ func (s *SQLiteStore) init(dbPath string) error {
 	// next), and a deleted recorder session does not end a join. left_at is
 	// NULL while the join is open, which the partial unique index keys on, so
 	// an agent has at most one open join. The owed columns hold the last
-	// pointer the unit still owes the agent after its join ended. checked is
+	// pointer the unit still owes the agent after its join ended, and the
+	// flight columns the pointer whose send is out, which is the unit's only
+	// record of one (joined_agents.go, PointerFlight). checked is
 	// set once an answer from Envoy has checked the join's binding: a row
 	// bound to a meeting and not checked is one whose agent the rounds read
 	// until a check is done (voice, checkBindingsLocked). A row binds at most
@@ -1153,10 +1155,24 @@ func (s *SQLiteStore) init(dbPath string) error {
 			owed_since_ms INTEGER NOT NULL DEFAULT 0,
 			owed_to_ms INTEGER NOT NULL DEFAULT 0,
 			owed_lines INTEGER NOT NULL DEFAULT 0,
-			checked INTEGER NOT NULL DEFAULT 0
+			checked INTEGER NOT NULL DEFAULT 0,
+			flight INTEGER NOT NULL DEFAULT 0,
+			flight_since_ms INTEGER NOT NULL DEFAULT 0,
+			flight_to_ms INTEGER NOT NULL DEFAULT 0,
+			flight_lines INTEGER NOT NULL DEFAULT 0,
+			flight_ended INTEGER NOT NULL DEFAULT 0
 		);
 	`); err != nil {
 		return fmt.Errorf("create joined agents table: %w", err)
+	}
+	// A join written before a flight was kept on its row has none out.
+	if err := addColumns(s.db, "joined_agents",
+		`flight INTEGER NOT NULL DEFAULT 0`,
+		`flight_since_ms INTEGER NOT NULL DEFAULT 0`,
+		`flight_to_ms INTEGER NOT NULL DEFAULT 0`,
+		`flight_lines INTEGER NOT NULL DEFAULT 0`,
+		`flight_ended INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return err
 	}
 	if _, err := s.db.Exec(`
 		CREATE UNIQUE INDEX IF NOT EXISTS idx_joined_agents_open ON joined_agents(agent) WHERE left_at IS NULL;
