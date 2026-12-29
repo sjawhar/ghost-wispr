@@ -141,7 +141,7 @@ func TestAManagersLateEndOfTheOldMeetingKeepsTheNewMeetingsVoiceContext(t *testi
 	l := NewLoop(&LoopConfig{
 		Recorder: db, Clock: clock, Detector: transcript.New([]string{"Wispr"}),
 		Enabled: func() bool { return true },
-		Session: func() string { id, _ := manager.ActiveSession(); return id },
+		Session: manager.SettledSession,
 	})
 	defer l.Close()
 	manager.SetSessionStartedHook(l.SessionStarted)
