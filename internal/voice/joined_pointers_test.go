@@ -1113,10 +1113,10 @@ func TestAWaitingJoinOfAnAgentGoneBeforeTheMeetingIsNeverBoundToIt(t *testing.T)
 // is then neither open nor owed one: no round read its agent or checked the
 // binding. The join must end unbound, an hour after the agent's last
 // registration, once a round reads the agent. agent-2, which is live, is the
-// control: sess-1 lists it. It breaks if bindWaitingLocked does not keep the
-// binding for an answer to check, if the round does not read its agent, and
-// if applyGone checks only the rows it still acts on.
-// (RosterTester2's probes, round 13.)
+// control: sess-1 lists it. It breaks if bindWaitingLocked or Join does not
+// keep the binding for an answer to check, if the round does not read its
+// agent, and if applyGone checks only the rows it still acts on.
+// (RosterTester2's probes and RosterReviewer3, round 13.)
 func TestAJoinBoundBeforeAnyAnswerIsUnboundAfterItsMeetingEnded(t *testing.T) {
 	runParallel(t)
 	endsUnanswered := func(t *testing.T, rig *joinRig) {
@@ -1173,6 +1173,16 @@ func TestAJoinBoundBeforeAnyAnswerIsUnboundAfterItsMeetingEnded(t *testing.T) {
 		rig.round() // no answer for agent-1: the round binds its waiting join
 		endsUnanswered(t, rig)
 		registry.silent.Store(false)
+		checkUnbound(t, rig, seen)
+	})
+	t.Run("a JOIN Envoy brought late bound to the meeting recording", func(t *testing.T) {
+		rig := newJoinRig(t, "")
+		rig.join("agent-2")
+		seen := rig.clock.Now().Add(-3 * time.Hour)
+		rig.envoy.gone("agent-1", seen)
+		rig.record("sess-1")
+		rig.join("agent-1") // sent before it went away, and brought now
+		endsUnanswered(t, rig)
 		checkUnbound(t, rig, seen)
 	})
 	t.Run("the round after a restart read nobody, as Envoy was not open", func(t *testing.T) {

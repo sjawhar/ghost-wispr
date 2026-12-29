@@ -404,8 +404,27 @@ func (r *JoinedAgents) Join(ctx context.Context, agent string, order storage.Mes
 	}
 	if added {
 		r.cfg.Logf("voice: %s joined the meeting %q", agent, sessionID)
+		if sessionID != "" {
+			r.keepUncheckedLocked(agent, sessionID)
+		}
 	}
 	return nil
+}
+
+// keepUncheckedLocked keeps the binding of agent's open join to sessionID for
+// an answer to check (unchecked): a JOIN that binds to the meeting recording
+// now reads the registry only for the title, and one Envoy brings late, from
+// an agent gone since, may bind to a meeting that began after it went away.
+func (r *JoinedAgents) keepUncheckedLocked(agent, sessionID string) {
+	open, err := r.open()
+	if err != nil {
+		return
+	}
+	for i := range open {
+		if open[i].Agent == agent && open[i].SessionID == sessionID {
+			r.unchecked[open[i].ID] = binding{agent: agent, sessionID: sessionID}
+		}
+	}
 }
 
 // joinApplies reports whether a JOIN from agent at order would change
