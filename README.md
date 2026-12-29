@@ -703,7 +703,7 @@ GPT-Live's session, seeded with the conversation the unit saved of this recordin
 last 2 minutes of the transcript, or unmutes the session already open. As the session opens and at
 each wake, GPT-Live is told the held results that the room is not known to have heard, word for
 word, as the unit's record holds them: on "Wispr, go ahead" it says only those. When none is held,
-it is told that, and that it has already said all its answers. It is told not to say again anything
+it is told that, and that its earlier answers are finished. It is told not to say again anything
 else it said unless someone asks for it, and nothing of what the room heard: the record cannot show
 that of every word the voice said.
 The room's audio reaches it only once it was told. GPT-Live sends silence between its answers; the

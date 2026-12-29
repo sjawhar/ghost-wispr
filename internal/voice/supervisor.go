@@ -129,13 +129,13 @@ const (
 func HeldResultsContext(held []string) string { return heldContext(held, false) }
 
 // nothingHeldContext is what a voice is told when no result is held. It does not say that the
-// room heard what the voice said: a row that is not held can still be unknown. It says that the
-// voice gave all its answers, since the voice needs a reason not to give one again. On the real
-// GPT-Live, "Wispr, go ahead" after this text brought an earlier answer again in 6 of 400
-// sessions, and after "the room has heard everything you said" in 26 of 400. In an earlier run of
-// 200 sessions each, the instruction with no reason brought it in 29. After a wake or a session's
-// end that cut an answer short, the text can be false.
-const nothingHeldContext = "No result of an earlier request is held: you have already said all your answers. Do not say any of them again unless someone asks for it."
+// room heard what the voice said: a row that is not held can still be unknown. On the real
+// GPT-Live, "Wispr, go ahead" after this text brought an earlier answer again in 49 of 800
+// sessions, and after "the room has heard everything you said" in 46 of 800. Asked for its last
+// answer, the voice gave it more often after this text: in 959 of 1000 sessions against 888 when
+// that was the wake, and in 301 of 400 against 239 later in the exchange. After a wake or a
+// session's end that cut an answer short, "finished" is false.
+const nothingHeldContext = "No result of an earlier request is held. Your earlier answers are finished: do not say any of them again unless someone asks for it."
 
 // heldContext is HeldResultsContext for a wake that may have come in the middle of the voice's
 // last answer among held (unfinished).
