@@ -624,7 +624,12 @@ type joinedEnvoyLifetime interface {
 // wall clock. A test passes a clock it moves itself, which is how the span
 // between rounds can be read at all: the roster keeps it privately, and a
 // test that waited a real interval for it would wait a minute.
-func startJoinedAgents(manager joinedManager, store voice.JoinedStore, agents voice.JoinedEnvoy, cfg *config.Config, lifetime joinedEnvoyLifetime, clock voice.LoopTime) *voice.JoinedAgents {
+//
+// timing writes the roster's pointer_round lines to the voice timing log;
+// the unit passes voiceTiming, the loop's own writer, so the acceptance
+// driver reads them as it reads every other voice timing line. nil writes
+// none.
+func startJoinedAgents(manager joinedManager, store voice.JoinedStore, agents voice.JoinedEnvoy, cfg *config.Config, lifetime joinedEnvoyLifetime, clock voice.LoopTime, timing func(event, sessionID string, at monoclock.Stamp, kv ...any)) *voice.JoinedAgents {
 	joined := voice.NewJoinedAgents(&voice.JoinedAgentsConfig{
 		Store:     store,
 		Envoy:     agents,
@@ -634,6 +639,7 @@ func startJoinedAgents(manager joinedManager, store voice.JoinedStore, agents vo
 		Interval:  cfg.ParsedJoinPointerInterval(),
 		EnvoyOpen: func() bool { return lifetime.current() != nil },
 		Clock:     clock,
+		Timing:    timing,
 	})
 	manager.SetSessionSealedHook(joined.SessionSealed)
 	manager.Go(joined.Run)
