@@ -312,7 +312,7 @@ type JoinedAgents struct {
 	// of the agent's order or of what it was owed, or a failed write of the
 	// drop, refuses it so that Envoy brings it again. Until then the agent
 	// has asked to go all the same, so no pointer, live or last, is sent to
-	// it (sendable). Only a JOIN or LEAVE sent at or after that LEAVE, or one
+	// it (beginFlight). Only a JOIN or LEAVE sent at or after that LEAVE, or one
 	// whose place cannot be compared with it (another stream, or none), ends
 	// the hold (releaseLocked): one sent before it, which Envoy brings again
 	// out of order, is not the agent's newest word. It is held in memory, so
