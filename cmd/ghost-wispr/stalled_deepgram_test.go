@@ -342,12 +342,14 @@ func TestStalledDeepgramKeepsRecording(t *testing.T) {
 			// It counts sleeps, not time: a machine that holds the whole process
 			// holds the sleep too, so a stop of any length counts as one.
 			var sleeps atomic.Int64
-			go func() {
-				for rig.redials.Load() == 0 && t.Context().Err() == nil {
-					time.Sleep(10 * time.Millisecond)
-					sleeps.Add(1)
-				}
-			}()
+			if !peerReads {
+				go func() {
+					for rig.redials.Load() == 0 && t.Context().Err() == nil {
+						time.Sleep(10 * time.Millisecond)
+						sleeps.Add(1)
+					}
+				}()
+			}
 			time.Sleep(time.Second) // fill the socket buffers
 			rig.keepsRecording(t)
 			if !peerReads {

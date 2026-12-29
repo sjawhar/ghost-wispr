@@ -366,7 +366,9 @@ func leftBehind(stack string) bool {
 	}
 	head, frames, _ := strings.Cut(stack, "\n") // "goroutine 7 [chan receive, 2 minutes]:"
 	_, state, _ := strings.Cut(head, "[")
-	if state = state[:max(0, strings.IndexAny(state, ",]"))]; state != "running" && state != "runnable" {
+	state, _, _ = strings.Cut(state, "]")
+	state, _, _ = strings.Cut(state, ",")
+	if state != "running" && state != "runnable" {
 		return true
 	}
 	for _, line := range strings.Split(frames, "\n") {

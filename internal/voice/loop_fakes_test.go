@@ -1067,6 +1067,12 @@ func (r *loopRig) count(event string) int {
 // After l.Close the queue runs nothing, and this fails.
 func waitSounds(t *testing.T, l *Loop) {
 	t.Helper()
+	l.effects.mu.Lock()
+	closed := l.effects.closed
+	l.effects.mu.Unlock()
+	if closed {
+		t.Fatal("waitSounds on a closed loop, whose queue runs nothing")
+	}
 	eventually(t, "the loop's sounds to end, its effects queue to empty and its other goroutines to return", func() bool {
 		idle := make(chan bool, 1)
 		l.effects.push(func() { // the queue runs this, so no other effect

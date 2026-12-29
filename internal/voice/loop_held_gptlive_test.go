@@ -153,9 +153,9 @@ func TestAReplyGoesInAsThinkingWithTheSoundAndLED2(t *testing.T) {
 	if !rec.has(m.Text) || !light.lit() {
 		t.Fatalf("held=%v light=%v", rec.has(m.Text), light.lit())
 	}
-	waitUntil(t, "the answer sound", func() bool { return slices.Contains(r.timing(), "answer_chime") })
+	waitUntil(t, "the answer sound", func() bool { return r.count("answer_chime") > 0 })
 	voice.WaitSounds(t, r.l)
-	if n := len(slices.DeleteFunc(r.timing(), func(line string) bool { return line != "answer_chime" })); n != 1 {
+	if n := r.count("answer_chime"); n != 1 {
 		t.Fatalf("the reply played %d answer sounds, want one", n)
 	}
 	r.clock.Advance(60 * time.Second)
