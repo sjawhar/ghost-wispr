@@ -178,8 +178,8 @@ func TestTheSettledSessionIsNoneWhileItsStartMayMoveIt(t *testing.T) {
 	if id, starts := manager.SessionMark(); id != free || starts != 1 {
 		t.Errorf("once the start is done SessionMark = (%q, %d), want (%q, 1)", id, starts, free)
 	}
-	if id := manager.SessionOfStart(1); id != free {
-		t.Errorf("SessionOfStart(1) = %q, want the id the start settled on, %q", id, free)
+	if id, forgotten := manager.SessionOfStart(1); id != free || forgotten {
+		t.Errorf("SessionOfStart(1) = (%q, forgotten %v), want the id the start settled on, %q, and not forgotten", id, forgotten, free)
 	}
 }
 
@@ -228,8 +228,8 @@ func TestTheSessionStartedHookGetsTheSessionAsItStarted(t *testing.T) {
 	}
 	// The record keeps each start's id by its number, the ended one too.
 	for seq, want := range map[uint64]string{1: free, 2: manual, 3: ""} {
-		if id := manager.SessionOfStart(seq); id != want {
-			t.Errorf("SessionOfStart(%d) = %q, want %q", seq, id, want)
+		if id, forgotten := manager.SessionOfStart(seq); id != want || forgotten {
+			t.Errorf("SessionOfStart(%d) = (%q, forgotten %v), want %q and not forgotten", seq, id, forgotten, want)
 		}
 	}
 	if id, starts := manager.SessionMark(); id != manual || starts != 2 {
@@ -237,26 +237,28 @@ func TestTheSessionStartedHookGetsTheSessionAsItStarted(t *testing.T) {
 	}
 }
 
-// TestTheRecordOfStartsKeepsItsBoundAcrossTheCounterWrapping fails if the
-// record SessionOfStart reads keeps more than startIDsKept ids once the start
-// counter wraps past its largest value: the eviction skipped the starts
-// numbered below startIDsKept, so the record grew by one each start after the
-// wrap. It keeps the last startIDsKept starts on either side of the wrap.
-func TestTheRecordOfStartsKeepsItsBoundAcrossTheCounterWrapping(t *testing.T) {
+// TestTheRecordOfStartsKeepsEveryStartOfABurstAndTellsForgottenFromNotYet
+// fails if the record SessionOfStart and SessionOfFiling read drops a start
+// or a filing event that is still within its keep window, however many
+// meetings started in between, or if a reader cannot tell a record that is
+// forgotten from one that has not come yet. A count bound fails the first:
+// a burst of meetings passes any count in seconds, while a voice still holds
+// a final for minutes. The record drops a start only by its age, and says so
+// when it has.
+func TestTheRecordOfStartsKeepsEveryStartOfABurstAndTellsForgottenFromNotYet(t *testing.T) {
 	manager := NewManager(openIDStore(t), &takenRecorder{}, nil, nil, NewDetector(time.Hour), 1)
-	seed := ^uint64(0) - startIDsKept - 2 // the counter wraps at the 67th start
-	manager.mu.Lock()
-	manager.sessionSeq = seed
-	manager.mu.Unlock()
-	const total = 2*startIDsKept + 3
-	base := time.Now().UTC().Add(-total * time.Second).Truncate(time.Second)
-	ids := make(map[uint64]string, total)
-	for i := range uint64(total) {
+	// More meetings in one burst than any count a record could keep, and
+	// more than one voice could ever hold a final across. The test reads no
+	// count from the code.
+	const burst = 300
+	base := time.Now().UTC().Add(-burst * time.Second).Truncate(time.Second)
+	ids := make(map[uint64]string, burst)
+	for i := range uint64(burst) {
 		if err := manager.ensureSessionStarted(base.Add(time.Duration(i) * time.Second)); err != nil {
 			t.Fatalf("start %d: %v", i+1, err)
 		}
 		id, seq := manager.SessionMark()
-		if want := seed + i + 1; seq != want {
+		if want := i + 1; seq != want {
 			t.Fatalf("start %d settled as number %d, want %d", i+1, seq, want)
 		}
 		ids[seq] = id
@@ -264,22 +266,35 @@ func TestTheRecordOfStartsKeepsItsBoundAcrossTheCounterWrapping(t *testing.T) {
 			t.Fatalf("end %d: %v", i+1, err)
 		}
 	}
-	manager.mu.Lock()
-	kept := len(manager.startIDs)
-	manager.mu.Unlock()
-	if kept != startIDsKept {
-		t.Errorf("after %d starts across the wrap the record keeps %d ids, want %d", total, kept, startIDsKept)
+	for seq := uint64(1); seq <= burst; seq++ {
+		if got, forgotten := manager.SessionOfStart(seq); got != ids[seq] || forgotten {
+			t.Fatalf("after a burst of %d meetings SessionOfStart(%d) = (%q, forgotten %v), want %q and not forgotten", burst, seq, got, forgotten, ids[seq])
+		}
 	}
-	last := seed + total // wraps past the largest value
-	for back := range uint64(total) {
-		seq := last - back
-		want := ids[seq]
-		if back >= startIDsKept {
-			want = ""
+	if got, forgotten := manager.SessionOfFiling(0); got != ids[1] || forgotten {
+		t.Fatalf("after a burst of %d meetings the first filing event names (%q, forgotten %v), want the first meeting %q and not forgotten", burst, got, forgotten, ids[1])
+	}
+	if got, forgotten := manager.SessionOfStart(burst + 1); got != "" || forgotten {
+		t.Errorf("a start that has not settled reads (%q, forgotten %v), want no id and not forgotten", got, forgotten)
+	}
+	if got, forgotten := manager.SessionOfFiling(burst); got != "" || forgotten {
+		t.Errorf("a filing event that has not come reads (%q, forgotten %v), want no session and not forgotten", got, forgotten)
+	}
+	// Far past any keep window, so every record above has aged out; the
+	// test names no window of its own.
+	manager.mu.Lock()
+	manager.forgetOldRecordsLocked(time.Now().UTC().Add(24 * time.Hour))
+	manager.mu.Unlock()
+	for _, seq := range []uint64{1, burst} {
+		if got, forgotten := manager.SessionOfStart(seq); got != "" || !forgotten {
+			t.Errorf("once the record aged out SessionOfStart(%d) = (%q, forgotten %v), want no id and forgotten", seq, got, forgotten)
 		}
-		if got := manager.SessionOfStart(seq); got != want {
-			t.Errorf("SessionOfStart(%d), %d starts back, = %q, want %q", seq, back, got, want)
-		}
+	}
+	if got, forgotten := manager.SessionOfFiling(0); got != "" || !forgotten {
+		t.Errorf("once the record aged out the first filing event reads (%q, forgotten %v), want no session and forgotten", got, forgotten)
+	}
+	if got, forgotten := manager.SessionOfFiling(burst); got != "" || forgotten {
+		t.Errorf("a filing event that has not come still reads (%q, forgotten %v) once older records aged out, want no session and not forgotten", got, forgotten)
 	}
 }
 

@@ -1034,7 +1034,7 @@ func TestAWordAcrossTheCloseReachesTheVoiceTaggedWithTheMeetingThatStoresIt(t *t
 			}
 			tag := heard.FiledIn
 			if tag == "" {
-				tag = r.manager.SessionOfFiling(heard.FiledAfter)
+				tag, _ = r.manager.SessionOfFiling(heard.FiledAfter)
 			}
 			if tag != edgeIn {
 				t.Errorf("the word across the close reached the voice tagged with meeting %q, but meeting %q stores it (old %s, next %s)", tag, edgeIn, old, nextID)
@@ -1046,6 +1046,72 @@ func TestAWordAcrossTheCloseReachesTheVoiceTaggedWithTheMeetingThatStoresIt(t *t
 				case in == nextID && !slices.Contains(recent, text):
 					t.Errorf("the next meeting's voice opened without its words %q in its seed: %q", text, recent)
 				}
+			}
+		})
+	}
+}
+
+// TestAMeetingsWordsStayOutOfALaterVoiceAcrossABurstOfMeetings fails if the
+// words of a final the session manager kept for one meeting reach a later
+// meeting's voice because many meetings started while the transcript
+// callback still held that final. The record that names the meeting the
+// words went to must outlast the final the voice holds: a final waits in the
+// room's recent words for minutes, so a record bounded by a count of
+// meetings, which a burst passes in seconds, loses it, and words with no
+// meeting named reach whichever voice opens next. The control is the same
+// schedule with two meetings. Ported from the reviewer's probe at
+// bc1cabe5.
+func TestAMeetingsWordsStayOutOfALaterVoiceAcrossABurstOfMeetings(t *testing.T) {
+	const words = "The first meeting chose amber."
+	// A burst large enough that no count of meetings the record could keep
+	// outlives it; the test reads no count from the code.
+	const burst = 66
+	for _, meetings := range []int{2, burst} {
+		name := "control: two meetings"
+		if meetings > 2 {
+			name = "a final held across sixty-six meetings"
+		}
+		t.Run(name, func(t *testing.T) {
+			began := time.Now()
+			r := newFilingRig(t)
+			r.letStarts()
+			r.letEnds()
+			done := r.hearFinal(t, words, false)
+			var first, last string
+			for i := range meetings {
+				id, err := r.manager.ManualStartSession(t.Context(), "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := nextOn(t, r.started, "settled start"); got != id {
+					t.Fatalf("the start hook ran with %q, want the meeting that started, %s", got, id)
+				}
+				if i == 0 {
+					first = id
+				}
+				last = id
+				if i == meetings-1 {
+					break
+				}
+				if err := r.manager.ForceEndSessionOf(t.Context(), id); err != nil {
+					t.Fatal(err)
+				}
+				if got := nextOn(t, r.ended, "end hook"); got != id {
+					t.Fatalf("the end hook ran with %q, want the meeting that ended, %s", got, id)
+				}
+			}
+			r.handOn(t, done)
+			heard := nextOn(t, r.heard, "final handed to the voice")
+			opened, recent := r.wake(t)
+			old, next := r.storedText(t, first), r.storedText(t, last)
+			if !slices.Equal(old, []string{words}) || len(next) != 0 || opened != last {
+				t.Fatalf("control: the first meeting stores %q and the last %q, and the wake opened the voice in %q, want the words in the first meeting, none in the last, and the voice in the last meeting %s", old, next, opened, last)
+			}
+			named, forgotten := r.manager.SessionOfFiling(heard.FiledAfter)
+			t.Logf("%d meetings in %v: the final is filed in %q after %d, the record names %q (forgotten %v), and the last voice opened with %q",
+				meetings, time.Since(began), heard.FiledIn, heard.FiledAfter, named, forgotten, recent)
+			if slices.Contains(recent, words) {
+				t.Errorf("the voice of the last meeting opened with the first meeting's words %q in its seed: %q", words, recent)
 			}
 		})
 	}

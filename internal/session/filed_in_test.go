@@ -214,7 +214,7 @@ func TestAFlushThatPutsBackTheNextSessionsWordsRecordsNoFilingEvent(t *testing.T
 	if filed.Session != "" {
 		t.Errorf("the final from after the close, whose words wait in the buffer for the next session, was filed in %q", filed.Session)
 	}
-	if got := m.SessionOfFiling(filed.After); got != "" {
+	if got, _ := m.SessionOfFiling(filed.After); got != "" {
 		t.Errorf("before any start, the filing record names %q for the words the flush put back for the next session", got)
 	}
 }
@@ -296,7 +296,7 @@ func TestTheFilingRecordNamesTheSessionThatStoresTheWordsAFailedEndLeftForTheNex
 			if storedIn == "" || storedIn != want {
 				t.Fatalf("control: the words were stored in %q (old %s, next %q), want %q", storedIn, old, next, want)
 			}
-			if got := c.manager.SessionOfFiling(filed.After); got != storedIn {
+			if got, _ := c.manager.SessionOfFiling(filed.After); got != storedIn {
 				t.Errorf("the filing record names %q for the words, which session %s stores (old %s)", got, storedIn, old)
 			}
 		})
@@ -354,7 +354,8 @@ func namedFor(m *Manager, filed Filing) string {
 	if filed.Session != "" {
 		return filed.Session
 	}
-	return m.SessionOfFiling(filed.After)
+	id, _ := m.SessionOfFiling(filed.After)
+	return id
 }
 
 // failEnd has the store refuse the clearing write of an end of session id
@@ -600,7 +601,7 @@ func TestAFlushDuringAStartThatFailsFilesTheWordsInTheSessionItOpens(t *testing.
 	if r.filed.Session != stored {
 		t.Errorf("the final is filed in %q, but session %s stores its words (the failed start claimed %s)", r.filed.Session, stored, claimed)
 	}
-	if got := m.SessionOfFiling(r.filed.After); got != stored {
+	if got, _ := m.SessionOfFiling(r.filed.After); got != stored {
 		t.Errorf("the filing record names %q for the words, which session %s stores (the failed start claimed %s)", got, stored, claimed)
 	}
 }

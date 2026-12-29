@@ -218,3 +218,91 @@ func TestTheWordsThatOpenTheNextMeetingDuringTheOldEndStayInItsVoiceContext(t *t
 		})
 	}
 }
+
+// TestAFinalWhoseFilingRecordIsForgottenReachesNoMeetingsVoice fails if a
+// final the session manager filed for a meeting it could not name yet
+// reaches a meeting's voice once the record of filing events has forgotten
+// where those words went. A record that has not come yet leaves the words
+// waiting for the meeting that takes them; a record that is forgotten names
+// no meeting ever again, so the words belong to a meeting this loop cannot
+// name and no meeting's voice may hear them. The control is the same final
+// while its filing event has not come yet, which the meeting that takes it
+// still gets.
+func TestAFinalWhoseFilingRecordIsForgottenReachesNoMeetingsVoice(t *testing.T) {
+	const words = "The first meeting chose amber."
+	const (
+		forgottenRecord = "the record has forgotten the filing event"
+		notYet          = "control: the filing event has not come yet"
+	)
+	for _, mode := range []string{forgottenRecord, notYet} {
+		t.Run(mode, func(t *testing.T) {
+			runParallel(t)
+			db := noticeStore(t, filepath.Join(t.TempDir(), "voice.db"))
+			clock := fakeclock.New(t, time.Now().UTC())
+			l := NewLoop(&LoopConfig{
+				Recorder: db, Clock: clock, Detector: transcript.New([]string{"Wispr"}),
+				Enabled: func() bool { return true },
+				Session: func() string { return "" },
+				SessionOfFiling: func(uint64) (string, bool) {
+					return "", mode == forgottenRecord
+				},
+			})
+			defer l.Close()
+			l.OnTranscript(&Transcript{Text: words, IsFinal: true, SpeechFinal: true, GateOpen: true, At: clock.Now(),
+				Words: []Word{{Text: words, At: clock.Now()}}, Filed: true, FiledAfter: 1})
+			got := seedTexts(l, "a-later-meeting")
+			switch mode {
+			case forgottenRecord:
+				if len(got) != 0 {
+					t.Errorf("a later meeting's voice opened with %q in its seed, words whose meeting the filing record has forgotten", got)
+				}
+			case notYet:
+				if !slices.Equal(got, []string{words}) {
+					t.Errorf("control: the meeting that takes the waiting words opened with %q in its seed, want %q", got, []string{words})
+				}
+			}
+		})
+	}
+}
+
+// TestAnExchangeWhoseStartTheRecordForgotSettlesOnNoMeeting fails if an
+// exchange that opened before any meeting had settled waits for a meeting
+// for ever once the record of starts has forgotten the start it waits for.
+// A later start belongs to some other meeting, so the exchange must settle
+// on no meeting and refuse what waited for one. The control is the same
+// exchange while that start has not settled yet, which still waits.
+func TestAnExchangeWhoseStartTheRecordForgotSettlesOnNoMeeting(t *testing.T) {
+	const (
+		forgottenRecord = "the record has forgotten the start"
+		notYet          = "control: the start has not settled yet"
+	)
+	for _, mode := range []string{forgottenRecord, notYet} {
+		t.Run(mode, func(t *testing.T) {
+			runParallel(t)
+			l := NewLoop(&LoopConfig{
+				Clock: fakeclock.New(t, time.Now().UTC()), Detector: transcript.New([]string{"Wispr"}),
+				Enabled: func() bool { return true },
+				Session: func() string { return "" },
+				SessionOfStart: func(uint64) (string, bool) {
+					return "", mode == forgottenRecord
+				},
+			})
+			defer l.Close()
+			ex := &loopExchange{}
+			l.mu.Lock()
+			l.bindLocked(ex)
+			bound, sessionID := ex.bound, ex.sessionID
+			l.mu.Unlock()
+			switch mode {
+			case forgottenRecord:
+				if !bound || sessionID != "" {
+					t.Errorf("an exchange whose start the record forgot is bound %v to meeting %q, want settled on no meeting", bound, sessionID)
+				}
+			case notYet:
+				if bound {
+					t.Errorf("control: an exchange whose start has not settled is bound to meeting %q, want still waiting", sessionID)
+				}
+			}
+		})
+	}
+}

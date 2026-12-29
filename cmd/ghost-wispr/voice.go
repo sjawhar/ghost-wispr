@@ -271,11 +271,11 @@ type voiceDeps struct {
 	enabled     func() bool                 // voice.enabled, live
 	wakePhrases []string
 	timing      func(event, sessionID string, at monoclock.Stamp, kv ...any)
-	session     func() string           // the recording session now, once its start is done ("" before)
-	mark        func() (string, uint64) // the settled session and the count of settled starts, together (SessionMark)
-	ofStart     func(uint64) string     // the id of the settled start with that sequence (SessionOfStart)
-	ofFiling    func(uint64) string     // the session that takes words filed for the next session, by the filing count then (SessionOfFiling)
-	red         func() bool             // the light reads red and audio passes the gate
+	session     func() string               // the recording session now, once its start is done ("" before)
+	mark        func() (string, uint64)     // the settled session and the count of settled starts, together (SessionMark)
+	ofStart     func(uint64) (string, bool) // the id of the settled start with that sequence, and whether the record has forgotten it (SessionOfStart)
+	ofFiling    func(uint64) (string, bool) // the session that takes words filed for the next session, by the filing count then, and whether the record has forgotten it (SessionOfFiling)
+	red         func() bool                 // the light reads red and audio passes the gate
 	notify      func(kind, sessionID string)
 	notice      func(context.Context, string, string, string) error
 	notices     *voice.Outbox      // sends the queued notices of the messages the room never heard

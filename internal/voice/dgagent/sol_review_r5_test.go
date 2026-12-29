@@ -185,7 +185,7 @@ func TestReviewR5ExternalCancelReachesNextSeed(t *testing.T) {
 		Recorder: store, Output: out, Tap: voice.NewTap(), Detector: transcript.New([]string{"Wispr"}), Clock: clock,
 		Session:        func() string { return "r5-record" },
 		SessionMark:    func() (string, uint64) { return "r5-record", 1 },
-		SessionOfStart: func(uint64) string { return "r5-record" },
+		SessionOfStart: func(uint64) (string, bool) { return "r5-record", false },
 		Red:            func() bool { return true },
 	})
 	t.Cleanup(loop.Close)

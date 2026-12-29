@@ -45,27 +45,29 @@ type Manager struct {
 	currentStartedAt               time.Time
 	manualSession                  bool
 	prevTimeout                    time.Duration
-	capturePaused                  bool              // no session may start while true
-	sessionStarts                  int               // session starts under way
-	sessionSeq                     uint64            // settled session starts so far; each start's sequence number (SessionMark)
-	startIDs                       map[uint64]string // the last startIDsKept settled starts' ids, by sequence number (SessionOfStart)
-	filings                        uint64            // filing events so far: each settled session start, and each flush that stores in the current session the words filed for the next one, as after an end that failed (SessionOfFiling)
-	filedTo                        map[uint64]string // the last filingsKept filing events' sessions, by number (SessionOfFiling)
-	filedForNext                   bool              // a final's words were filed for the next session since the last filing event (MessageKeptOn, flushBuffer)
-	startsDone                     *sync.Cond        // signalled (with mu) when a session start finishes
-	endingSession                  bool              // an end of the current session is under way
-	endsDone                       *sync.Cond        // signalled (with mu) when an end of the session finishes, when endsRunning falls, and when a flush ends
-	endsRunning                    int               // session ends under way, from their claim until they return (WaitForLifecyclePublishes)
-	flushesRunning                 int               // flushes storing the words they took from the buffer (flushBuffer); an end waits for them before it writes
-	flushing                       sync.Mutex        // held by a flush from taking its words to storing them (flushBuffer), so words are stored in the order spoken
-	sealedSession                  string            // a session whose end is writing it: no flush takes words for it (endSession)
-	resumedIntoSeal                string            // a session that capture resumed onto while its end was under way or failed (ResumeCapture): an end of it that fails keeps it sealed, so the words spoken since wait for the next session
-	failedEnd                      sessionEnd        // how far an end of the current session that failed got
-	finalizeWaiter                 chan struct{}     // closed by Deepgram's next Finalize reply; see AwaitFinalize
-	lastIDTime                     time.Time         // the start second the latest session ID names
-	stream                         LiveStream        // the live transcription's audio stream (SetLiveStream); nil until set
-	floor                          time.Duration     // on the live stream's Captured() count, no word from before it reaches a later session (afterFloorLocked); 0 before any
-	resumes                        int               // capture resumes so far
+	capturePaused                  bool                     // no session may start while true
+	sessionStarts                  int                      // session starts under way
+	sessionSeq                     uint64                   // settled session starts so far; each start's sequence number (SessionMark)
+	startIDs                       map[uint64]sessionRecord // the settled starts of the last recordsKept, by sequence number (SessionOfStart)
+	startsForgotten                uint64                   // every start sequence at or below it has left the record (SessionOfStart)
+	filings                        uint64                   // filing events so far: each settled session start, and each flush that stores in the current session the words filed for the next one, as after an end that failed (SessionOfFiling)
+	filedTo                        map[uint64]sessionRecord // the filing events of the last recordsKept, by number (SessionOfFiling)
+	filingsForgotten               uint64                   // every filing count at or below it has left the record (SessionOfFiling)
+	filedForNext                   bool                     // a final's words were filed for the next session since the last filing event (MessageKeptOn, flushBuffer)
+	startsDone                     *sync.Cond               // signalled (with mu) when a session start finishes
+	endingSession                  bool                     // an end of the current session is under way
+	endsDone                       *sync.Cond               // signalled (with mu) when an end of the session finishes, when endsRunning falls, and when a flush ends
+	endsRunning                    int                      // session ends under way, from their claim until they return (WaitForLifecyclePublishes)
+	flushesRunning                 int                      // flushes storing the words they took from the buffer (flushBuffer); an end waits for them before it writes
+	flushing                       sync.Mutex               // held by a flush from taking its words to storing them (flushBuffer), so words are stored in the order spoken
+	sealedSession                  string                   // a session whose end is writing it: no flush takes words for it (endSession)
+	resumedIntoSeal                string                   // a session that capture resumed onto while its end was under way or failed (ResumeCapture): an end of it that fails keeps it sealed, so the words spoken since wait for the next session
+	failedEnd                      sessionEnd               // how far an end of the current session that failed got
+	finalizeWaiter                 chan struct{}            // closed by Deepgram's next Finalize reply; see AwaitFinalize
+	lastIDTime                     time.Time                // the start second the latest session ID names
+	stream                         LiveStream               // the live transcription's audio stream (SetLiveStream); nil until set
+	floor                          time.Duration            // on the live stream's Captured() count, no word from before it reaches a later session (afterFloorLocked); 0 before any
+	resumes                        int                      // capture resumes so far
 	lifecyclePublishes             sync.WaitGroup
 	lifecycleStartPublishesStopped bool
 
@@ -299,7 +301,7 @@ func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (kep
 	if mr.IsFinal && filed.Session == "" {
 		// A filing event that came since the hold, as the start these words
 		// opened, names their session, and no event since can change it.
-		filed.Session = m.SessionOfFiling(filed.After)
+		filed.Session, _ = m.SessionOfFiling(filed.After)
 	}
 	return kept, filed, err
 }
@@ -1493,9 +1495,45 @@ func (m *Manager) runBeforeSessionEndHook(sessionID string) {
 	}
 }
 
-// startIDsKept is how many settled starts' ids SessionOfStart can still name:
-// far more than can start during one exchange, which lasts minutes at most.
-const startIDsKept = 64
+// recordsKept is how long the record of a settled start (SessionOfStart) and
+// of a filing event (SessionOfFiling) still names its session. It outlasts
+// the voice's own keep window for a final, which is two minutes
+// (voice.recentKept), by far, so a final the voice still holds either finds
+// the session that stores its words or is told the record has forgotten it.
+// A count cannot do this: a burst of starts outruns any count while the
+// voice still holds one final.
+const recordsKept = 30 * time.Minute
+
+// sessionRecord is a session the record names, with the time it was
+// recorded: the record keeps it for recordsKept after that.
+type sessionRecord struct {
+	id string
+	at time.Time
+}
+
+// forgetOldRecordsLocked drops the starts and filing events recorded more
+// than recordsKept before now, oldest first, and raises the counts below
+// which the record names nothing, so a reader can tell a record that is
+// forgotten from one that has not come yet. It must be called with m.mu
+// held.
+func (m *Manager) forgetOldRecordsLocked(now time.Time) {
+	for seq := m.startsForgotten + 1; seq <= m.sessionSeq; seq++ {
+		r, ok := m.startIDs[seq]
+		if !ok || now.Sub(r.at) <= recordsKept {
+			break
+		}
+		delete(m.startIDs, seq)
+		m.startsForgotten = seq
+	}
+	for n := m.filingsForgotten + 1; n <= m.filings; n++ {
+		r, ok := m.filedTo[n]
+		if !ok || now.Sub(r.at) <= recordsKept {
+			break
+		}
+		delete(m.filedTo, n)
+		m.filingsForgotten = n
+	}
+}
 
 // SessionMark is the settled session now (SettledSession) and the count of
 // settled session starts, read together: an exchange that opens with no
@@ -1512,41 +1550,45 @@ func (m *Manager) SessionMark() (sessionID string, starts uint64) {
 
 // SessionOfStart is the id of the settled session start with sequence number
 // seq, counted from 1 with no gaps, whether or not that session has ended
-// since; "" while that start has not settled, or is older than startIDsKept.
-func (m *Manager) SessionOfStart(seq uint64) string {
+// since. It is "" with forgotten false while that start has not settled, and
+// "" with forgotten true once the record has dropped it, recordsKept after
+// it settled: the caller knows no session for it and never will.
+func (m *Manager) SessionOfStart(seq uint64) (id string, forgotten bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.startIDs[seq]
+	if r, ok := m.startIDs[seq]; ok {
+		return r.id, false
+	}
+	return "", seq <= m.startsForgotten
 }
-
-// filingsKept is how many filing events SessionOfFiling can still name: far
-// more than come while the voice keeps a final, two minutes at most. A flush
-// records one only while words filed for the next session wait.
-const filingsKept = 64
 
 // fileLocked records a filing event: the words that wait for the next
 // session go to session id, as its start settles (finishSessionStart), or as
 // a flush stores them in it, the current session (flushBuffer). It must be
 // called with m.mu held.
 func (m *Manager) fileLocked(id string) {
+	now := time.Now().UTC()
 	m.filings++
 	if m.filedTo == nil {
-		m.filedTo = map[uint64]string{}
+		m.filedTo = map[uint64]sessionRecord{}
 	}
-	m.filedTo[m.filings] = id
-	// In the counter's own wrapping arithmetic, as startIDs.
-	delete(m.filedTo, m.filings-filingsKept)
+	m.filedTo[m.filings] = sessionRecord{id: id, at: now}
+	m.forgetOldRecordsLocked(now)
 	m.filedForNext = false
 }
 
 // SessionOfFiling is the session of the first filing event after the count
 // after (Filing.After): the session that takes words filed then for the next
-// session. It is "" while no such event has come, or once it is older than
-// filingsKept.
-func (m *Manager) SessionOfFiling(after uint64) string {
+// session. It is "" with forgotten false while no such event has come, and
+// "" with forgotten true once the record has dropped that event, recordsKept
+// after it: the words belong to no session the caller can name.
+func (m *Manager) SessionOfFiling(after uint64) (id string, forgotten bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.filedTo[after+1]
+	if r, ok := m.filedTo[after+1]; ok {
+		return r.id, false
+	}
+	return "", after+1 <= m.filingsForgotten
 }
 
 func (m *Manager) SetBatchTranscriber(t transcribe.BatchTranscriber) {
@@ -1837,13 +1879,12 @@ func (m *Manager) finishSessionStart() {
 		m.sessionSeq++
 		seq = m.sessionSeq
 		if m.startIDs == nil {
-			m.startIDs = map[uint64]string{}
+			m.startIDs = map[uint64]sessionRecord{}
 		}
-		m.startIDs[seq] = id
-		// The start startIDsKept back, in the counter's own wrapping
-		// arithmetic: before that many starts it names none, and across the
-		// counter's wrap it names the start the record must drop.
-		delete(m.startIDs, seq-startIDsKept)
+		m.startIDs[seq] = sessionRecord{id: id, at: time.Now().UTC()}
+		// The record of this start, and of the filing event the start
+		// records, is dropped by its age, not by a count: fileLocked forgets
+		// what is older than recordsKept.
 		m.fileLocked(id)
 	}
 	m.mu.Unlock()
