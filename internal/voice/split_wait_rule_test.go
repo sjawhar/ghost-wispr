@@ -18,7 +18,12 @@ import (
 //
 // Each case is the one before it with a single reason to wait removed, so
 // every clause of the rule is read by at least one case, and the first case
-// is the control: with nothing removed, the run waits.
+// is the control: with nothing removed, the run waits. Two of the cases
+// build a state the loop itself does not reach, and they read the clause
+// that keeps the rule's reading plain: a talk that keeps no rows is already
+// abandoned by the caller's own flush before the loop, and hear() writes
+// the heard span's two ends in one locked step, so an exchange never holds
+// one of them alone.
 func TestARunWaitsOnlyForAnExchangeWhoseFlushWillWriteItsRow(t *testing.T) {
 	from, to := time.Now(), time.Now().Add(time.Second)
 	// build makes a talk of two exchanges: the first holds a run whose words
@@ -48,6 +53,7 @@ func TestARunWaitsOnlyForAnExchangeWhoseFlushWillWriteItsRow(t *testing.T) {
 		{"the later exchange's session was deleted", func(ex *loopExchange, _ *loopSaid) { ex.deleted = true }, false},
 		{"the talk keeps no rows", func(ex *loopExchange, _ *loopSaid) { ex.talk.noRows = true }, false},
 		{"the later exchange heard nothing", func(ex *loopExchange, _ *loopSaid) { ex.heardFrom, ex.heardTo = time.Time{}, time.Time{} }, false},
+		{"the later exchange's heard span has no end", func(ex *loopExchange, _ *loopSaid) { ex.heardTo = time.Time{} }, false},
 		{"the later exchange's run has no write to make", func(_ *loopExchange, run *loopSaid) { run.dirty = false }, false},
 		{"no exchange holds the row", func(_ *loopExchange, run *loopSaid) { run.row = &loopRow{} }, false},
 	} {
