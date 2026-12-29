@@ -209,9 +209,12 @@ Steps:
                       sessions join it with JOIN and read the ranges their pointers name, one
                       leaves with LEAVE and the other leaves with the meeting, and the page lists
                       each join and leave. It then deletes one line's words with "Delete text" and
-                      reads the meeting again. It prints counts and times, never a word. It writes
-                      no .env and restarts no unit, and deletes each meeting it recorded, on the
-                      unit and on Drive. Needs a person.
+                      reads the meeting again. A pointer later than 75 s stands only where the
+                      unit's journal shows that the round that sent it spent more than 15 s in
+                      Envoy (its pointer_round line), and none later than 90 s. It prints counts
+                      and times, never a word. It writes no .env and restarts no unit, and deletes
+                      each meeting it recorded, on the unit and on Drive. Needs a person, and
+                      sudo -n for the service's journal.
 
 Options:
   --question WAV --follow-up WAV --go-ahead WAV --second-question WAV
@@ -5956,6 +5959,19 @@ echo_cleanup() {
 readonly pointer_interval_s=60
 # The window R3 gives a pointer: the unit's pointer interval and 15 s for Envoy to store it.
 readonly pointer_window_s=$((pointer_interval_s + 15))
+# The 15 s of that window that are Envoy's, and the widest window a pointer has: one whose round
+# spent more than those 15 s waiting on Envoy may reach its agent up to 90 s after its window
+# opened, and no pointer later. The step reads a round's time in Envoy from its pointer_round line
+# (late_pointer_rounds).
+readonly envoy_share_ms=15000
+readonly pointer_slow_window_s=$((pointer_window_s + envoy_share_ms / 1000))
+# How long before a pointer reached its agent the round that sent it may have ended. The unit
+# writes a round's pointer_round line as the round ends, and Envoy can deliver the pointer after it
+# answered the unit's send. An agent's rounds start at least an interval (60 s) apart and each ends
+# within 30 s of its start (agentRoundWait, internal/voice/joined_agents.go), so the round before
+# the one that sent a pointer ended at least 30 s before the pointer came: 15 s reaches back into
+# no earlier round.
+readonly round_slack_ms=15000
 # How often the person reads the test text again while a meeting runs: twice in each window the step
 # judges, so that the unit has a line to name in it and the silence timeout (300 s on the Pi) never
 # ends the recorder session before the person pauses it.
@@ -6003,6 +6019,14 @@ pointer_to_ms=
 # The lines a recorder session holds (count_lines) and when the step first saw the newest of them.
 line_count=0
 line_ms=0
+# The pointers that reached their agent after pointer_window_s and within pointer_slow_window_s of
+# their window's start (pointer_by), which late_pointer_rounds judges at the step's end: the test
+# Envoy session each reached, when it reached it on now_ms's clock, how long after its window's
+# start, and what it was.
+late_names=()
+late_at=()
+late_after=()
+late_whats=()
 
 # speak_now: the person reads the test text aloud. The step reads the lines the unit stored only to
 # count them, and prints no word of them.
@@ -6157,16 +6181,103 @@ wait_pointer() {
   done
 }
 
-# wait_last_pointer NAME DEADLINE_MS SESSION: the next pointer of NAME that says its join is over,
-# before DEADLINE_MS. A pointer of SESSION that says it is not over was sent while the meeting was
-# still recording: the unit's round runs on its own interval, and between the step's last read and
-# the press of the power button stands a person, reading a line aloud and walking to the button, so
-# such a round fires there on a unit that is doing exactly what R3 asks. Each of those is read and
-# left behind, and the count of them is printed. It returns 1 when no last pointer came in time.
+# pointer_by NAME FROM_MS WHAT: the next pointer of NAME the step has not read, within the window R3
+# gives it from FROM_MS, when the window began on now_ms's clock; 1 when none came within
+# pointer_slow_window_s, the widest window R3 has. When it reached NAME is when NAME stamped it
+# (pointer_at), not when the step came to read it. Within pointer_window_s it is in time. One that
+# came later is in time only if the round that sent it spent more than envoy_share_ms in Envoy,
+# which the step reads from that round's pointer_round line at its end (late_pointer_rounds), once
+# every round has ended and written its line: the unit can write a round's line after Envoy has
+# delivered the pointer, as a slow answer to the unit's send comes after the agent has the message,
+# and a wait for the line here would hold up A's LEAVE. Until then the pointer is kept (late_*). One
+# that came after pointer_slow_window_s fails. A pointer with no stamp that the step read within
+# pointer_window_s came within it; one it read later came at a time the step cannot know.
+pointer_by() {
+  local after
+  wait_pointer "$1" "$(($2 + pointer_slow_window_s * 1000))" || return 1
+  if [[ ! $pointer_at =~ ^[0-9]+$ ]]; then
+    after=$(($(now_ms) - $2))
+    ((after <= pointer_window_s * 1000)) && return 0
+    unknown "$step: $3 carries no time of its arrival (at_mono_ns), and the step read it $((after / 1000)) s after its window began, past the $pointer_window_s s R3 gives it, so when it came is not known: $(agent_says "$1")"
+  fi
+  after=$((pointer_at - $2))
+  ((after <= pointer_window_s * 1000)) && return 0
+  ((after <= pointer_slow_window_s * 1000)) \
+    || fail "$step: $3 reached $1 $after ms after its window began, later than the $pointer_slow_window_s s R3 allows a pointer whose round Envoy held up"
+  late_names+=("$1")
+  late_at+=("$pointer_at")
+  late_after+=("$after")
+  late_whats+=("$3")
+  note "$step: $3 reached $1 $after ms after its window began, past the $pointer_window_s s R3 gives it: the step judges it at its end, by the pointer_round line of the round that sent it"
+}
+
+# late_pointer_rounds: judge each pointer pointer_by kept, by the pointer_round line of the round
+# that sent it, and say when there was none to judge. The unit writes one such line, a "voice
+# timing" line (cmd/ghost-wispr/voice.go, voiceTiming), for each agent at the end of each pointer
+# round and of each send of a meeting's end (internal/voice/joined_agents.go): the agent's Envoy
+# session id (agent); the round's registry read, the time inside its Envoy sends to that agent and
+# its whole length for that agent, in milliseconds (registry_ms, sends_ms, round_ms); the sends Envoy
+# accepted (pointers); and at_mono_ns, when it ended. It carries no word of the meeting. A pointer
+# is a round's when the round is that agent's, began (at_mono_ns less round_ms) before the pointer
+# came and ended at most round_slack_ms before it; of those, the one that ended last. The count of
+# pointers chooses nothing: a send Envoy delivered but answered late or with an error counts none,
+# and that send is the slow Envoy R3's 90 s is for. Its time in Envoy is its registry read and its
+# sends; the rest of its round, which the step prints beside them, is the unit's own, such as a
+# wait for that agent's send lock, and widens no window. A pointer that no line accounts for fails:
+# nothing shows that Envoy held its round up, and a step that cannot find its evidence reports no
+# pass. A journal the step cannot read, or one that dropped lines (timing_lines), is UNKNOWN, and so
+# is one that gives no line of the unit since its start, which cannot tell a missing line from a
+# journal it cannot see.
+late_pointer_rounds() {
+  local lines rounds i name agent count found registry sends length envoy
+  if ((${#late_names[@]} == 0)); then
+    note "$step: every pointer reached its agent within $pointer_window_s s of its window's start, so the step read no pointer_round line"
+    return 0
+  fi
+  lines=$(timing_lines) \
+    || unknown "$step: cannot read the journal of $unit (process $unit_pid), which holds the pointer_round lines of the pointers that came after $pointer_window_s s$(journal_error)"
+  [[ -n $lines ]] \
+    || unknown "$step: the journal of $unit (process $unit_pid) gives no line since its start, so a missing pointer_round line cannot be told from a journal the step does not see"
+  rounds=$(jq -R -c 'fromjson? | select(type == "object" and .message == "voice timing" and .event == "pointer_round")
+    | {agent: ((.agent // "") | tostring),
+       end: ((((.at_mono_ns | tonumber?) // -1000000) / 1000000) | floor),
+       registry: ((.registry_ms | tonumber? | floor) // -1), sends: ((.sends_ms | tonumber? | floor) // -1),
+       length: ((.round_ms | tonumber? | floor) // -1), pointers: ((.pointers | tonumber? | floor) // -1)}' \
+    <<<"$lines" 2>/dev/null)
+  for i in "${!late_names[@]}"; do
+    name=${late_names[i]}
+    agent=${agent_session[$name]}
+    count=$(jq -n --arg agent "$agent" '[inputs | select(.agent == $agent)] | length' <<<"$rounds")
+    found=$(jq -r -n --arg agent "$agent" --argjson at "${late_at[i]}" --argjson slack "$round_slack_ms" \
+      '[inputs | select(.agent == $agent and .end >= 0 and .length >= 0
+          and .end - .length <= $at and $at <= .end + $slack)]
+       | max_by(.end) // empty | "\(.registry) \(.sends) \(.length)"' <<<"$rounds")
+    [[ -n $found ]] \
+      || fail "$step: ${late_whats[i]} reached $name ${late_after[i]} ms after its window began, past the $pointer_window_s s R3 gives it, and the unit's journal holds no pointer_round line of the round that sent it: none of the ${count:-0} pointer_round lines of $name ($agent) is of a round that began before this one came and ended at most $((round_slack_ms / 1000)) s before it, so nothing shows that Envoy held that round up"
+    read -r registry sends length <<<"$found"
+    if ! { whole_number "$registry" && whole_number "$sends" && whole_number "$length"; }; then
+      fail "$step: ${late_whats[i]}: the pointer_round line of the round that sent it gives no whole number of milliseconds for its registry read ($registry), its sends ($sends) or its round ($length), so what it spent in Envoy is not known"
+    fi
+    envoy=$((registry + sends))
+    ((envoy <= length)) \
+      || fail "$step: ${late_whats[i]}: the pointer_round line of the round that sent it gives a registry read and sends of $envoy ms, longer than its whole round of $length ms, so its times are not the round's"
+    ((envoy > envoy_share_ms)) \
+      || fail "$step: ${late_whats[i]} reached $name ${late_after[i]} ms after its window began, past the $pointer_window_s s R3 gives it, and the round that sent it spent $envoy ms in Envoy (registry read $registry ms, sends $sends ms, of a $length ms round): no more than the $((envoy_share_ms / 1000)) s that would give it $pointer_slow_window_s s"
+    pass "$step: ${late_whats[i]} reached $name ${late_after[i]} ms after its window began, within $pointer_slow_window_s s, and the round that sent it spent $envoy ms in Envoy (registry read $registry ms, sends $sends ms, of a $length ms round): more than the $((envoy_share_ms / 1000)) s R3 gives Envoy, so it was in time"
+  done
+}
+
+# wait_last_pointer NAME FROM_MS SESSION: the next pointer of NAME that says its join is over,
+# within the window R3 gives it from FROM_MS (pointer_by). A pointer of SESSION that says it is not
+# over was sent while the meeting was still recording: the unit's round runs on its own interval,
+# and between the step's last read and the press of the power button stands a person, reading a
+# line aloud and walking to the button, so such a round fires there on a unit that is doing exactly
+# what R3 asks. Each of those is read and left behind, and the count of them is printed. It returns
+# 1 when no last pointer came in time.
 wait_last_pointer() {
   local skipped=0 named
   while :; do
-    wait_pointer "$1" "$2" || return 1
+    pointer_by "$1" "$2" "$1's last pointer" || return 1
     [[ $(pointer_field ended "$pointer_text") != true ]] || break
     named=$(pointer_field session "$pointer_text")
     [[ $named == "$3" ]] \
@@ -6233,13 +6344,13 @@ window_grew() {
     || unknown "$step: $3: the unit stored no line of recorder session $1 in this window ($2 lines before it, $line_count after): the room was silent or the transcript heard nothing, so the window judges no pointer"
 }
 
-# pointer_in_window NAME DEADLINE_MS SESSION BEFORE WHAT WINDOW: wait_pointer NAME DEADLINE_MS. When
-# none came, the step ends: UNKNOWN when SESSION holds no more than BEFORE lines (window_grew, under
+# pointer_in_window NAME FROM_MS SESSION BEFORE WHAT WINDOW: pointer_by NAME FROM_MS WHAT. When none
+# came, the step ends: UNKNOWN when SESSION holds no more than BEFORE lines (window_grew, under
 # WHAT), and otherwise a FAIL that names the window by WINDOW, such as "before its LEAVE".
 pointer_in_window() {
-  wait_pointer "$1" "$2" && return 0
+  pointer_by "$1" "$2" "$5" && return 0
   window_grew "$3" "$4" "$5"
-  fail "$step: $1 got no pointer in the $pointer_window_s s $6, in which the unit stored $((line_count - $4)) lines of recorder session $3"
+  fail "$step: $1 got no pointer in the $pointer_slow_window_s s $6, in which the unit stored $((line_count - $4)) lines of recorder session $3"
 }
 
 # wait_line SESSION BEFORE WHAT: wait until the unit holds more than BEFORE lines of SESSION, and
@@ -6731,10 +6842,11 @@ join_cleanup() {
 
 # join_precondition: before any change, what the step reads and what its exit puts back: the Envoy
 # hub and the voice's own Envoy session, which its agents send to; the capture state and the process
-# the step found; the .env's checksum; and every session the unit holds already, which the step
-# leaves.
+# the step found; the journal of that process since its start, which holds the pointer_round lines
+# a late pointer is judged by (late_pointer_rounds); the .env's checksum; and every session the unit
+# holds already, which the step leaves.
 join_precondition() {
-  local db id
+  local db id started
   envoy_url=$(setting GHOST_WISPR_VOICE_ENVOY_URL voice envoy_url) \
     || refuse 'the unit names no Envoy hub URL, or the config it loads could not be read (voice.envoy_url or GHOST_WISPR_VOICE_ENVOY_URL)'
   envoy_url=${envoy_url%/}
@@ -6747,6 +6859,13 @@ join_precondition() {
   [[ $found_capture == paused || $found_capture == listening ]] \
     || refuse "/api/status reads capture_state ${found_capture:-nothing}, not paused or listening"
   found_pid=$(service show --property=MainPID --value 2>/dev/null)
+  unit_pid=$found_pid
+  started=$(service show --property=ExecMainStartTimestamp --value --timestamp=unix 2>/dev/null)
+  [[ $started =~ ^@([0-9]+)$ ]] \
+    || refuse "cannot read when $unit started (ExecMainStartTimestamp), from which its journal is read"
+  restart_wall_s=${BASH_REMATCH[1]}
+  journal_lines >/dev/null \
+    || refuse "cannot read the journal of $unit (process $unit_pid) with sudo -n journalctl$(journal_error): the step reads there the pointer_round lines that judge a pointer later than $pointer_window_s s"
   env_sum=$(sha256sum <"$env_file") || refuse "cannot read $env_file"
   wall_s
   echo_day=$(date -u -d "@$wall_now" +%F)
@@ -6763,7 +6882,7 @@ join_precondition() {
 # the step deletes one line's words and reads the meeting again. It prints counts and times and
 # never a word, and its exit deletes each meeting it recorded, on the unit and on Drive.
 step_agent_join() {
-  local session second before answers spokens deadline last_to_ms name landed gap interval
+  local session second before answers spokens deadline last_to_ms name landed gap interval opened
   # The window after each event and the bound on A's leave are built on the unit's shipped 60 s
   # interval (pointer_interval_s). On a unit set to another one they judge the wrong span, and a
   # shorter one would fail a correct unit, so the step judges the shipped interval only. The shipped
@@ -6807,11 +6926,10 @@ step_agent_join() {
   # Each agent's first pointer, within the window after the unit stored the meeting's first line,
   # and the range it names.
   wait_line "$session" 0 "the meeting's first line"
-  deadline=$((line_ms + pointer_window_s * 1000))
   for name in A B; do
-    if ! wait_pointer "$name" "$deadline"; then
+    if ! pointer_by "$name" "$line_ms" "$name's first pointer"; then
       window_grew "$session" 0 "$name's first pointer"
-      fail "$step: $name got no pointer within $pointer_window_s s after the unit stored the meeting's first line, though the unit then held $line_count lines of recorder session $session"
+      fail "$step: $name got no pointer within $pointer_slow_window_s s after the unit stored the meeting's first line, though the unit then held $line_count lines of recorder session $session"
     fi
     read_pointer "$name" "$name's first pointer" "$session" false
   done
@@ -6832,8 +6950,8 @@ step_agent_join() {
   drain_messages B
   count_lines "$session" "the lines before A's pointer before it left"
   before=$line_count
-  deadline=$(($(now_ms) + pointer_window_s * 1000))
-  pointer_in_window A "$deadline" "$session" "$before" "A's pointer before it left" 'before its LEAVE'
+  opened=$(now_ms)
+  pointer_in_window A "$opened" "$session" "$before" "A's pointer before it left" 'before its LEAVE'
   landed=$pointer_at
   [[ $landed =~ ^[0-9]+$ ]] \
     || unknown "$step: A's pointer before it left carries no time of its arrival (at_mono_ns), so the step cannot show that its leave landed before the unit's next round: $(agent_says A)"
@@ -6848,15 +6966,15 @@ step_agent_join() {
   ((gap <= pointer_interval_s * 1000 / 2)) \
     || unknown "$step: the page showed A's leave $((gap / 1000)) s after A's pointer arrived, more than half the unit's $pointer_interval_s s interval, so the unit's next round may have planned a pointer for A before the leave landed, which it may still send: the window after the leave judges nothing"
   note "$step: the page showed A's leave $((gap / 1000)) s after A's pointer arrived, within half the unit's $pointer_interval_s s interval, so no round had planned A again"
-  deadline=$(($(now_ms) + pointer_window_s * 1000))
-  pointer_in_window B "$deadline" "$session" "$before" 'the window after A left' 'after A left'
+  opened=$(now_ms)
+  pointer_in_window B "$opened" "$session" "$before" 'the window after A left' 'after A left'
   window_grew "$session" "$before" 'the window after A left'
   read_pointer B "B's pointer after A left" "$session" false
   # A is judged to the window's end, not to B's pointer: a unit that ignores the LEAVE may send A
-  # its pointer later in the window than B's.
-  quiet_window A "$deadline" "the window after A left" \
+  # its pointer later in the window than B's. The window is the widest R3 gives B's pointer.
+  quiet_window A "$((opened + pointer_slow_window_s * 1000))" "the window after A left" \
     || fail "$step: A got a message after it left, which no left agent gets: it names recorder session $(pointer_field session "$pointer_text") to $(pointer_field to_ms "$pointer_text")"
-  pass "$step: in the $pointer_window_s s after A left, the unit stored $((line_count - before)) lines, B got its pointer for them and A got nothing"
+  pass "$step: in the $pointer_slow_window_s s after A left, the unit stored $((line_count - before)) lines, B got its pointer for them and A got nothing"
   # B's rounds go on while A is judged to the window's end, so the window leaves B's rounds at any
   # phase. Its pointers in the rest of the window are read here, and the press waits for a fresh one,
   # as it did when it followed B's pointer straight away: between the step's last read and the press
@@ -6864,8 +6982,8 @@ step_agent_join() {
   read_live_pointers B "$session" 'the window after A left'
   count_lines "$session" 'the lines before the press'
   before=$line_count
-  deadline=$(($(now_ms) + pointer_window_s * 1000))
-  pointer_in_window B "$deadline" "$session" "$before" 'the window before the press' 'before the press'
+  opened=$(now_ms)
+  pointer_in_window B "$opened" "$session" "$before" 'the window before the press' 'before the press'
   read_pointer B "B's pointer before the press" "$session" false
 
   # The person pauses with the power button, which ends the meeting: B's last pointer ends at the
@@ -6877,9 +6995,9 @@ step_agent_join() {
   keep_speaking
   press 'power button'
   wait_paused 'the pause'
-  deadline=$(($(now_ms) + pointer_window_s * 1000))
-  wait_last_pointer B "$deadline" "$session" \
-    || fail "$step: B got no last pointer within $pointer_window_s s of the pause that ended recorder session $session"
+  opened=$(now_ms)
+  wait_last_pointer B "$opened" "$session" \
+    || fail "$step: B got no last pointer within $pointer_slow_window_s s of the pause that ended recorder session $session"
   read_pointer B "B's last pointer" "$session" true
   last_to_ms=$pointer_to_ms
   # Each of the two reads below asks where the meeting's lines stand against a time the pointer
@@ -6927,15 +7045,19 @@ step_agent_join() {
   wait_listed B "$second"
   speak_now
   wait_line "$second" "$before" 'the first line after B joined again'
-  deadline=$((line_ms + pointer_window_s * 1000))
-  wait_pointer B "$deadline" \
-    || fail "$step: B got no pointer within $pointer_window_s s after the unit stored the next line of recorder session $second, though it joined again"
+  if ! pointer_by B "$line_ms" "B's pointer after it joined again"; then
+    fail "$step: B got no pointer within $pointer_slow_window_s s after the unit stored the next line of recorder session $second, though it joined again"
+  fi
   read_pointer B "B's pointer after it joined again" "$second" false
 
   # The person ends the second meeting, so that the step can read and delete both.
   press 'power button'
   wait_paused 'the second pause'
   stop_agents
+
+  # Each pointer that came after the window R3 gives it, judged by the pointer_round line of the
+  # round that sent it, now that every such round has ended and written its line.
+  late_pointer_rounds
 
   # The deletion, once the refinement has replaced the lines and their times: the read before it
   # holds the words, and the read after it holds none.
