@@ -39,7 +39,7 @@ type deliveringMic struct {
 	open      atomic.Bool
 	held      atomic.Bool
 	delivered atomic.Int64
-	resting   atomic.Bool  // Stream sleeps between two buffers
+	writing   atomic.Bool  // Stream is in a Write, where a wait holds the recording
 	goroutine atomic.Int64 // the ID of the goroutine that called Stream last
 	chunk     int
 	interval  time.Duration
@@ -59,14 +59,15 @@ func (m *deliveringMic) Stream(w io.Writer) error {
 			return errors.New("stream closed")
 		}
 		if !m.held.Load() {
-			if _, err := w.Write(buf); err != nil {
+			m.writing.Store(true)
+			_, err := w.Write(buf)
+			m.writing.Store(false)
+			if err != nil {
 				return err
 			}
 			m.delivered.Add(1)
 		}
-		m.resting.Store(true)
 		time.Sleep(m.interval)
-		m.resting.Store(false)
 	}
 }
 
@@ -126,7 +127,8 @@ type micRig struct {
 	capture  *captureGate
 	device   *pluggableLight
 	warnings *warningsRegistry
-	dials    *atomic.Int64
+	dials    *atomic.Int64 // the connections that the peer took
+	redials  *atomic.Int64 // the connections that the client began to replace one
 	peerRead *atomic.Int64
 	recorded *recordedBytes
 	port     int // the local Deepgram peer's port
@@ -163,7 +165,7 @@ func startMicRig(t *testing.T, peerReads bool, writeLimit time.Duration) *micRig
 
 func startMicRigAtInterval(t *testing.T, peerReads bool, writeLimit, interval time.Duration) *micRig {
 	t.Helper()
-	var dials atomic.Int64
+	var dials, redials atomic.Int64
 	var peerRead atomic.Int64
 	// A stalled peer keeps each connection open and unread, with no
 	// goroutine of its own, so the test's goroutine count is the client's.
@@ -225,7 +227,10 @@ func startMicRigAtInterval(t *testing.T, peerReads bool, writeLimit, interval ti
 	// log.Printf, not t.Logf: the resilient client's reconnect and the send
 	// queue can log after the test ends.
 	resilient := transcribe.NewResilientClient(ctx, nil, transcribe.ResilientConfig{BufferSize: 1 << 20, InitialReconnectDelay: 50 * time.Millisecond, MaxReconnectBackoff: 200 * time.Millisecond}, log.Printf, nil)
-	resilient.Factory = factory
+	resilient.Factory = func(ctx context.Context) (io.WriteCloser, error) {
+		redials.Add(1)
+		return factory(ctx)
+	}
 	resilient.Client = initial
 	t.Cleanup(func() { stopWithin(t, "the Deepgram client", func() { _ = resilient.Close() }) })
 
@@ -235,6 +240,7 @@ func startMicRigAtInterval(t *testing.T, peerReads bool, writeLimit, interval ti
 		device:   &pluggableLight{present: true},
 		warnings: newWarningsRegistry(),
 		dials:    &dials,
+		redials:  &redials,
 		peerRead: &peerRead,
 		port:     srv.Listener.Addr().(*net.TCPAddr).Port,
 	}
@@ -260,14 +266,15 @@ func startMicRigAtInterval(t *testing.T, peerReads bool, writeLimit, interval ti
 // keepsRecording fails t unless audio reaches the recording while t looks 200
 // times, 10 ms apart, so for 2 s or longer, and then more does, with the light
 // red and capture_state capturing. It also fails t if something holds the
-// microphone loop for 100 looks in a row, 1 s or longer, with no new audio,
+// microphone's Write for 100 looks in a row, 1 s or longer, with no new audio,
 // even if the recording goes on later. It counts looks, not time: a machine
 // that holds the whole process for 2 s (audioStallAfter) holds the looks too,
-// and capture_state is then no_audio until the loop runs again. A loop that
-// only lacks the CPU or the disk is not held (loopWaits), and one in the
-// microphone's own sleep between two buffers is not either. But t must see the
-// loop wait there at least once: if it cannot read the loop's state, no look
-// could ever count, so it fails.
+// and capture_state is then no_audio until the loop runs again. A Write that
+// only lacks the CPU or the disk is not held (loopWaits). Nor is the loop
+// between two Writes: after such a stop of the process it closes the microphone,
+// and waits 1 s or longer before it opens it again. But t must see the loop wait
+// at least once, as it does between two buffers: if it cannot read the loop's
+// state, no look could ever count, so it fails.
 func (r *micRig) keepsRecording(t *testing.T) {
 	t.Helper()
 	const heldLooks = 100
@@ -276,7 +283,7 @@ func (r *micRig) keepsRecording(t *testing.T) {
 	look := func() {
 		t.Helper()
 		time.Sleep(10 * time.Millisecond)
-		resting := r.mic.resting.Load()
+		writing := r.mic.writing.Load()
 		waits, found := r.mic.loopWaits()
 		if found {
 			foundLooks++
@@ -285,7 +292,7 @@ func (r *micRig) keepsRecording(t *testing.T) {
 			waitLooks++
 		}
 		now := r.recorded.bytes.Load()
-		if now == last && waits && !resting {
+		if now == last && waits && writing {
 			held++
 		} else {
 			held = 0
@@ -316,9 +323,15 @@ func (r *micRig) keepsRecording(t *testing.T) {
 
 // TestStalledDeepgramKeepsRecording fails if a Deepgram peer that stops
 // reading stops the recording, while the control, a peer that reads, keeps it
-// going; or if the stalled socket is never replaced.
+// going; or if the client begins too late to replace the stalled socket, or
+// never does replace it.
 func TestStalledDeepgramKeepsRecording(t *testing.T) {
 	runParallel(t)
+	// The test sleeps 10 ms at a time until the client begins to replace the
+	// stalled socket. A right client began after 86 sleeps at most, with 16
+	// busy processes on 2 CPUs, and one that begins 5 s late after 185 or more
+	// (2026-12-29).
+	const maxSleeps = 150
 	for _, peerReads := range []bool{true, false} {
 		name := "control: the peer reads"
 		if !peerReads {
@@ -326,10 +339,24 @@ func TestStalledDeepgramKeepsRecording(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			rig := startMicRig(t, peerReads, 300*time.Millisecond)
+			// It counts sleeps, not time: a machine that holds the whole process
+			// holds the sleep too, so a stop of any length counts as one.
+			var sleeps atomic.Int64
+			go func() {
+				for rig.redials.Load() == 0 && t.Context().Err() == nil {
+					time.Sleep(10 * time.Millisecond)
+					sleeps.Add(1)
+				}
+			}()
 			time.Sleep(time.Second) // fill the socket buffers
 			rig.keepsRecording(t)
-			if !peerReads && rig.dials.Load() < 2 {
-				t.Fatalf("the stalled Deepgram socket was never replaced: %d connections", rig.dials.Load())
+			if !peerReads {
+				if n := sleeps.Load(); rig.redials.Load() == 0 || n > maxSleeps {
+					t.Fatalf("the client had not begun to replace the stalled Deepgram socket after %d sleeps of 10 ms, want at most %d", n, maxSleeps)
+				}
+				// When the new socket is connected is the machine's work too: once
+				// no process on it could open a connection for 5 s (2026-12-29).
+				waitForHardwareWithin(t, 30*time.Second, "a new socket in place of the stalled one", func() bool { return rig.dials.Load() >= 2 })
 			}
 		})
 	}
