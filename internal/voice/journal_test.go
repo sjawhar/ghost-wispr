@@ -255,14 +255,19 @@ func TestLoopsClosedUnderAStalledJournalLeaveNoGoroutine(t *testing.T) {
 		t.Fatalf("20 loops took %v to close beside each other, past loopCloseWait of %v", took, loopCloseWait)
 	}
 	// A goroutine made since before that leftBehind reports is one the loops
-	// left: it fails at once. Any other is on its way out: Close returns once
-	// each goroutine of its loop has counted itself out (loopGoroutines.exit),
-	// and wg.Wait once each of wg's has called Done, a few instructions before
-	// it returns. A busy machine can stop it there, so wait for those up to
-	// testWait, and then fail. A goroutine that the held write holds never
-	// returns before this check: the write returns only at letGo, which runs
-	// after it.
-	for deadline := time.Now().Add(testWait); ; time.Sleep(time.Millisecond) {
+	// left: it fails at once. Any other is on its way out, or computes in
+	// spawn's own function or in the standard library, which looks the same.
+	// Close returns once each goroutine of its loop has counted itself out
+	// (loopGoroutines.exit), and wg.Wait once each of wg's has called Done, a
+	// few instructions before it returns. A busy machine can stop it there: 6 ms
+	// was the longest stay in 1600 runs, 8 at a time on one CPU. So one still
+	// there after wayOut was left too; one that computes and returns in that
+	// time passes. The test looks once more after it, since a stop of the whole
+	// process can use it up before the goroutine runs. One that the held write
+	// holds returns only at letGo, which runs after this.
+	const wayOut = 500 * time.Millisecond
+	deadline := time.Now().Add(wayOut)
+	for late := false; ; time.Sleep(time.Millisecond) {
 		var left, leaving []string
 		for id, stack := range goroutineStacks() {
 			if _, old := before[id]; old {
@@ -280,9 +285,10 @@ func TestLoopsClosedUnderAStalledJournalLeaveNoGoroutine(t *testing.T) {
 		if len(leaving) == 0 {
 			return
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("20 loops closed under a stalled journal left goroutines behind, still running after %v (%d):\n\n%s", testWait, len(leaving), strings.Join(leaving, "\n\n"))
+		if late {
+			t.Fatalf("20 loops closed under a stalled journal left goroutines behind, still running after %v (%d):\n\n%s", wayOut, len(leaving), strings.Join(leaving, "\n\n"))
 		}
+		late = time.Now().After(deadline)
 	}
 }
 
