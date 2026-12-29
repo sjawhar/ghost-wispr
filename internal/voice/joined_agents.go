@@ -62,8 +62,9 @@ const joinLookupWait = 5 * time.Second
 // pointer the bound cuts is late and never lost.
 //
 // The Envoy HTTP client the unit hands the roster has a bound of its own
-// (cmd/ghost-wispr/dispatch_timing.go), which cuts a call before this one
-// does until R4 lifts it for the roster's two calls.
+// (cmd/ghost-wispr/dispatch_timing.go, envoyCallBound). It is longer than
+// this one, so this deadline is what cuts a call of the roster's, and the
+// client's bound only catches a caller that sets no deadline at all.
 const agentRoundWait = 30 * time.Second
 
 // registryReadWait is the most of an agent's round the registry read may
