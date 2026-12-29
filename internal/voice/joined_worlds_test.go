@@ -1,0 +1,2020 @@
+package voice
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"maps"
+	"math"
+	"math/rand/v2"
+	"os"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/sjawhar/ghost-wispr/internal/envoy"
+	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/transcribe"
+)
+
+// The random worlds run the roster over the real store through 160 random
+// steps each: meetings that start, talk, end and are refined; starts and
+// ends that fail; agents that join, leave, stop and come back; JOINs and
+// LEAVEs that Envoy brings again when they are refused; restarts; an Envoy
+// session that closes; a registry that does not answer; sends that fail or
+// whose answer is lost; store calls that fail; and a send that Envoy holds
+// open while the world ends the meeting, seals and refines it, refuses the
+// store calls of the send's landing, or restarts the unit. The world keeps
+// its own record of what the room said and who was there.
+//
+// After every step it checks the pointers Envoy has stored against that
+// record: no line is named twice to one join; once a join's last pointer is
+// stored, every line of the meeting is named to it, unless it left or its
+// agent went away while it listened (R5); no pointer of a join follows its
+// last pointer; no pointer names a session whose recording never started;
+// every line stored while everything answered is named to each join that
+// listens within 75 s (R3); and no join of a meeting is open once its
+// refinement has started. After the last step every fault stops, everything
+// answers for four rounds, and the world checks what must have arrived by
+// then (checkEnd).
+//
+// Each problem's kind names the rule, and in brackets the injected fault
+// that explains it, by the name the review of #348 gives that finding (S-B1,
+// R-B1, N-a, N-b, N-e), read from the store and the record (joinCause,
+// whyTwice). The bracket is a label, not an excuse: every problem fails the
+// world.
+//
+// The world plays the recorder's manager as the unit wires it to the roster
+// (cmd/ghost-wispr, joinedRecording over session.Manager): the roster is
+// told no meeting records while an end is under way, and after an end that
+// failed once it stored when the recording closed (EndingSession), while the
+// manager goes on storing the meeting's lines. A start the recorder refuses
+// ends the row it made at once, or leaves it active when that end's own
+// write fails too (session.Manager.startSession). What the world expects is
+// the spec's, not the roster's: a meeting whose end failed still records, so
+// its joined agents are owed its new lines within 75 s; a session whose
+// recording never started is no meeting.
+//
+// GW_RANDOM_WORLDS sets how many worlds run (50 by default, the gates run
+// 600), from seed GW_RANDOM_WORLDS_FROM (1). GW_RANDOM_WORLDS_LOG=1 prints the
+// whole record of each world that fails.
+
+// worldStepBound is how long one step of a world may take on the wall clock.
+// A step takes milliseconds; the bound decides only how a hang is reported:
+// a step that does not return fails the run here, naming its seed and step
+// and dumping every goroutine, not in go test's own timeout, whose dump names
+// neither.
+const worldStepBound = 30 * time.Second
+
+// watchStep panics with every goroutine's stack unless the done it returns is
+// called within bound. A hung step cannot fail its test from its own
+// goroutine, and no other goroutine may call t.FailNow, so the panic ends the
+// test binary, and its message names the step.
+func watchStep(name string, bound time.Duration) (done func()) {
+	timer := time.AfterFunc(bound, func() {
+		panic(fmt.Sprintf("%s did not return within %s on the wall clock; every goroutine:\n%s", name, bound, everyStack()))
+	})
+	return func() { timer.Stop() }
+}
+
+// everyStack is the stack of every goroutine.
+func everyStack() []byte {
+	for size := 1 << 16; ; size *= 2 {
+		buf := make([]byte, size)
+		if n := runtime.Stack(buf, true); n < size {
+			return buf[:n]
+		}
+	}
+}
+
+// errStoreRefused is the store's refusal the world injects. errUnitGone is
+// what each call of a roster gets once the world has restarted its unit: that
+// process has stopped, so nothing it does reaches the store or Envoy.
+var (
+	errStoreRefused = errors.New("the store refused the call")
+	errUnitGone     = errors.New("the unit that made this call has stopped")
+)
+
+// worldFaults decides which calls of a world fail. A decision is a hash of
+// the seed, the call and how many times that call was made before, not a
+// draw from one shared generator: the roster reads the registry and sends to
+// each agent on a goroutine of its own, and a shared draw would hand each run
+// of one seed a different world. Calls that two goroutines make at once with
+// the same arguments still race for their decisions, so a world whose rounds
+// send to two agents together is not always the same world.
+type worldFaults struct {
+	mu   sync.Mutex
+	seed uint64
+	made map[string]uint64
+	// The chance that a store call, a registry read or a send fails, and
+	// that Envoy stores a send whose answer is then lost.
+	store, lookup, send, lost float64
+	// landing are the store calls refused while a held send lands: from its
+	// release until the round or end hook that made it returns. "" refuses
+	// every call.
+	landing map[string]bool
+}
+
+// drawLocked reports whether call fails at chance.
+func (f *worldFaults) drawLocked(chance float64, call string) bool {
+	if chance <= 0 {
+		return false
+	}
+	n := f.made[call]
+	f.made[call] = n + 1
+	h := fnv.New64a()
+	_, _ = fmt.Fprintf(h, "%d\x00%s\x00%d", f.seed, call, n)
+	x := h.Sum64()
+	// splitmix64's finalizer: FNV's high bits alone are not uniform.
+	x ^= x >> 30
+	x *= 0xbf58476d1ce4e5b9
+	x ^= x >> 27
+	x *= 0x94d049bb133111eb
+	x ^= x >> 31
+	return float64(x>>11)/(1<<53) < chance
+}
+
+// storeRefuses reports whether the store refuses call, a call of method name.
+func (f *worldFaults) storeRefuses(name, call string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.landing[""] || f.landing[name] {
+		return true
+	}
+	return f.drawLocked(f.store, call)
+}
+
+func (f *worldFaults) lookupFails(agent string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.drawLocked(f.lookup, "lookup "+agent)
+}
+
+func (f *worldFaults) sendFails(key string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.drawLocked(f.send, "send "+key)
+}
+
+func (f *worldFaults) answerLost(key string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.drawLocked(f.lost, "lost "+key)
+}
+
+// any reports whether any chance of failure is set.
+func (f *worldFaults) any() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.store+f.lookup+f.send+f.lost > 0
+}
+
+// set sets the four chances of failure.
+func (f *worldFaults) set(store, lookup, send, lost float64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.store, f.lookup, f.send, f.lost = store, lookup, send, lost
+}
+
+// refuseLanding refuses the store calls named while a held send lands; nil
+// refuses none.
+func (f *worldFaults) refuseLanding(names map[string]bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.landing = names
+}
+
+// worldRecord is what happened in a world, in order: its log, and the faults
+// it injected, numbered by one counter with the pointers Envoy stored, so a
+// check can say which came between two pointers.
+type worldRecord struct {
+	mu       sync.Mutex
+	now      func() time.Time
+	log      []string
+	order    int
+	refused  []worldRefusal
+	restarts []int
+}
+
+// worldRefusal is one store call the world refused, at its place in the
+// record.
+type worldRefusal struct {
+	order int
+	name  string
+}
+
+func (r *worldRecord) say(format string, args ...any) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.log = append(r.log, r.now().Format("15:04:05.000 ")+fmt.Sprintf(format, args...))
+}
+
+// logf is the rosters' log, indented under the world's own lines.
+func (r *worldRecord) logf(format string, args ...any) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.log = append(r.log, r.now().Format("15:04:05.000 ")+"    "+fmt.Sprintf(format, args...))
+}
+
+// next is the next place in the record.
+func (r *worldRecord) next() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.order++
+	return r.order
+}
+
+func (r *worldRecord) refusedCall(name string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.order++
+	r.refused = append(r.refused, worldRefusal{order: r.order, name: name})
+}
+
+func (r *worldRecord) restarted() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.order++
+	r.restarts = append(r.restarts, r.order)
+}
+
+// between are the names of the store calls refused, and whether the unit
+// restarted, after place from and before place to.
+func (r *worldRecord) between(from, to int) (refused []string, restarted bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, f := range r.refused {
+		if f.order > from && f.order < to && !slices.Contains(refused, f.name) {
+			refused = append(refused, f.name)
+		}
+	}
+	for _, o := range r.restarts {
+		restarted = restarted || (o > from && o < to)
+	}
+	slices.Sort(refused)
+	return refused, restarted
+}
+
+func (r *worldRecord) lines() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.log)
+}
+
+// worldStore is the unit's store as one roster of a world reaches it: each
+// call may be refused, and every call fails once the world has restarted the
+// unit that roster ran in.
+type worldStore struct {
+	JoinedStore
+	f    *worldFaults
+	rec  *worldRecord
+	gone *atomic.Bool
+}
+
+// refuse reports whether the store refuses a call of method name with args.
+func (s *worldStore) refuse(name string, args ...any) error {
+	if s.gone.Load() {
+		return errUnitGone
+	}
+	if s.f.storeRefuses(name, fmt.Sprint(append([]any{name}, args...)...)) {
+		s.rec.refusedCall(name)
+		return errStoreRefused
+	}
+	return nil
+}
+
+func (s *worldStore) AddJoinedAgent(agent, title, id string, at time.Time, o storage.MessageOrder) (bool, error) {
+	if err := s.refuse("AddJoinedAgent", agent, id); err != nil {
+		return false, err
+	}
+	return s.JoinedStore.AddJoinedAgent(agent, title, id, at, o)
+}
+
+func (s *worldStore) LeaveJoinedAgent(agent string, at time.Time, o storage.MessageOrder) (bool, error) {
+	if err := s.refuse("LeaveJoinedAgent", agent); err != nil {
+		return false, err
+	}
+	return s.JoinedStore.LeaveJoinedAgent(agent, at, o)
+}
+
+func (s *worldStore) JoinOrderOf(agent string) (storage.MessageOrder, error) {
+	if err := s.refuse("JoinOrderOf", agent); err != nil {
+		return storage.MessageOrder{}, err
+	}
+	return s.JoinedStore.JoinOrderOf(agent)
+}
+
+func (s *worldStore) OpenJoinedAgents() ([]storage.JoinedAgent, error) {
+	if err := s.refuse("OpenJoinedAgents"); err != nil {
+		return nil, err
+	}
+	return s.JoinedStore.OpenJoinedAgents()
+}
+
+func (s *worldStore) JoinedAgentsOwedAPointer() ([]storage.JoinedAgent, error) {
+	if err := s.refuse("JoinedAgentsOwedAPointer"); err != nil {
+		return nil, err
+	}
+	return s.JoinedStore.JoinedAgentsOwedAPointer()
+}
+
+func (s *worldStore) BindJoinedAgent(id int64, m string) (bool, error) {
+	if err := s.refuse("BindJoinedAgent", id, m); err != nil {
+		return false, err
+	}
+	return s.JoinedStore.BindJoinedAgent(id, m)
+}
+
+func (s *worldStore) SetJoinedAgentTitle(id int64, title string) error {
+	if err := s.refuse("SetJoinedAgentTitle", id); err != nil {
+		return err
+	}
+	return s.JoinedStore.SetJoinedAgentTitle(id, title)
+}
+
+func (s *worldStore) NoteJoinedAgentPointer(id, to int64) error {
+	if err := s.refuse("NoteJoinedAgentPointer", id, to); err != nil {
+		return err
+	}
+	return s.JoinedStore.NoteJoinedAgentPointer(id, to)
+}
+
+func (s *worldStore) EndJoinedAgent(id int64, at time.Time, reason string, owed *storage.OwedPointer) error {
+	if err := s.refuse("EndJoinedAgent", id, reason); err != nil {
+		return err
+	}
+	return s.JoinedStore.EndJoinedAgent(id, at, reason, owed)
+}
+
+func (s *worldStore) ForgetOwedPointer(id int64) error {
+	if err := s.refuse("ForgetOwedPointer", id); err != nil {
+		return err
+	}
+	return s.JoinedStore.ForgetOwedPointer(id)
+}
+
+func (s *worldStore) ReplaceOwedPointer(id int64, was, now storage.OwedPointer) (bool, error) {
+	if err := s.refuse("ReplaceOwedPointer", id, was, now); err != nil {
+		return false, err
+	}
+	return s.JoinedStore.ReplaceOwedPointer(id, was, now)
+}
+
+func (s *worldStore) GetSession(id string) (storage.Session, error) {
+	if err := s.refuse("GetSession", id); err != nil {
+		return storage.Session{}, err
+	}
+	return s.JoinedStore.GetSession(id)
+}
+
+func (s *worldStore) FirstSessionNotEndedBy(at time.Time) (storage.Session, bool, error) {
+	if err := s.refuse("FirstSessionNotEndedBy", at.UnixMilli()); err != nil {
+		return storage.Session{}, false, err
+	}
+	return s.JoinedStore.FirstSessionNotEndedBy(at)
+}
+
+func (s *worldStore) UnbindJoinedAgent(id int64, m string, at time.Time) (bool, error) {
+	if err := s.refuse("UnbindJoinedAgent", id, m); err != nil {
+		return false, err
+	}
+	return s.JoinedStore.UnbindJoinedAgent(id, m, at)
+}
+
+func (s *worldStore) UncheckedJoinedAgents() ([]storage.JoinedAgent, error) {
+	if err := s.refuse("UncheckedJoinedAgents"); err != nil {
+		return nil, err
+	}
+	return s.JoinedStore.UncheckedJoinedAgents()
+}
+
+func (s *worldStore) CheckJoinedAgent(id int64, m string) error {
+	if err := s.refuse("CheckJoinedAgent", id, m); err != nil {
+		return err
+	}
+	return s.JoinedStore.CheckJoinedAgent(id, m)
+}
+
+func (s *worldStore) SegmentsInRange(id string, since, until int64) ([]transcribe.Segment, error) {
+	if err := s.refuse("SegmentsInRange", id, since, until); err != nil {
+		return nil, err
+	}
+	return s.JoinedStore.SegmentsInRange(id, since, until)
+}
+
+// joinedStoreCalls are the store calls a held send's landing may have refused.
+var joinedStoreCalls = []string{
+	"AddJoinedAgent", "LeaveJoinedAgent", "JoinOrderOf", "OpenJoinedAgents", "JoinedAgentsOwedAPointer",
+	"BindJoinedAgent", "SetJoinedAgentTitle", "NoteJoinedAgentPointer", "EndJoinedAgent", "ForgetOwedPointer",
+	"ReplaceOwedPointer", "GetSession", "FirstSessionNotEndedBy", "UnbindJoinedAgent", "UncheckedJoinedAgents",
+	"CheckJoinedAgent", "SegmentsInRange",
+}
+
+// awaySpan is one time an agent's Envoy session stopped; back is zero while
+// it has not come back.
+type awaySpan struct{ stopped, back time.Time }
+
+// storedPointer is one pointer Envoy stored, read apart from its text.
+type storedPointer struct {
+	key              string
+	agent, session   string
+	join             int64 // the joined_agents row its key names; 0 for none
+	since, to, lines int64
+	ended            bool
+	at               time.Time
+	order            int
+	// answered is whether the roster got Envoy's success answer for this key
+	// at least once, so it could know the pointer landed.
+	answered bool
+	// held is whether Envoy held this send open. whileHeld is what the world
+	// did meanwhile, and refusedLanding the store calls refused as the send
+	// landed.
+	held           bool
+	whileHeld      []string
+	refusedLanding []string
+}
+
+// worldEnvoy is Envoy as a world runs it: the registry's answer for each
+// agent, the pointers stored, one under each idempotency key, and at most one
+// send held open. Each roster reaches it through an envoyLink.
+type worldEnvoy struct {
+	f   *worldFaults
+	rec *worldRecord
+	now func() time.Time
+
+	mu     sync.Mutex
+	live   map[string]bool
+	away   map[string][]awaySpan
+	left   map[string]bool // the agent's newest applied word is LEAVE
+	stored []*storedPointer
+	byKey  map[string]*storedPointer
+	hold   *heldSend
+	bad    []string // what the roster did that no roster may do, seen at a send
+}
+
+// heldSend is the next send to agent, which Envoy holds open: started is
+// closed when it arrives, and release says what Envoy then does.
+type heldSend struct {
+	agent string
+	// storeFirst makes Envoy store the send as it arrives, so only its
+	// answer waits; else the send waits before Envoy stores it.
+	storeFirst bool
+	taken      bool
+	key        string
+	started    chan struct{}
+	release    chan heldOutcome
+}
+
+// heldOutcome is what Envoy does with a held send once it is let go.
+type heldOutcome struct {
+	store bool  // store it now, unless it was stored as it arrived
+	err   error // the answer the roster gets; nil is Envoy's success answer
+}
+
+// holdNext holds the next send to agent.
+func (e *worldEnvoy) holdNext(agent string, storeFirst bool) *heldSend {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.hold = &heldSend{agent: agent, storeFirst: storeFirst, started: make(chan struct{}), release: make(chan heldOutcome, 1)}
+	return e.hold
+}
+
+// dropHold holds nothing any more.
+func (e *worldEnvoy) dropHold() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.hold = nil
+}
+
+func (e *worldEnvoy) lookup(id string) (envoy.SessionInfo, error) {
+	if e.f.lookupFails(id) {
+		return envoy.SessionInfo{}, errors.New("the registry did not answer")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.live[id] {
+		return envoy.SessionInfo{SessionID: id, State: envoy.StateLive, Title: "agent " + id, LastSeen: e.now()}, nil
+	}
+	a := e.away[id]
+	return envoy.SessionInfo{SessionID: id, State: envoy.StateGone, LastSeen: a[len(a)-1].stopped}, nil
+}
+
+func (e *worldEnvoy) send(r *envoy.SendRequest) (envoy.SendResult, error) {
+	e.mu.Lock()
+	// R5 is judged by the agent's word when the send began: a pointer on its
+	// way when a LEAVE applies cannot be called back.
+	left := e.left[r.Target]
+	h := e.hold
+	held := h != nil && !h.taken && h.agent == r.Target
+	if held {
+		h.taken, h.key = true, r.IdempotencyKey
+	}
+	e.mu.Unlock()
+	var err error
+	if held {
+		if h.storeFirst {
+			e.store(r, left)
+		}
+		close(h.started)
+		outcome := <-h.release
+		if outcome.store && !h.storeFirst {
+			e.store(r, left)
+		}
+		err = outcome.err
+	} else {
+		if e.f.sendFails(r.IdempotencyKey) {
+			return envoy.SendResult{}, errors.New("the send was refused")
+		}
+		e.store(r, left)
+		if e.f.answerLost(r.IdempotencyKey) {
+			err = errors.New("the answer was lost")
+		}
+	}
+	if err != nil {
+		return envoy.SendResult{}, err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if p := e.byKey[r.IdempotencyKey]; p != nil {
+		p.answered = true
+	}
+	return envoy.SendResult{RecipientState: envoy.StateLive, State: "connected"}, nil
+}
+
+// store keeps a send, once under its key, as Envoy does.
+func (e *worldEnvoy) store(r *envoy.SendRequest, left bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.byKey[r.IdempotencyKey] != nil {
+		return
+	}
+	text := sentPointer{text: r.Message}
+	num := func(f string) int64 { n, _ := strconv.ParseInt(text.field(f), 10, 64); return n }
+	p := &storedPointer{
+		key: r.IdempotencyKey, agent: r.Target, session: text.field("session"),
+		since: num("since"), to: num("to_ms"), lines: num("lines"), ended: text.field("ended") == "true",
+		at: e.now(), order: e.rec.next(),
+	}
+	p.join = joinOfKey(p)
+	e.stored = append(e.stored, p)
+	e.byKey[p.key] = p
+	if left {
+		e.bad = append(e.bad, fmt.Sprintf("R5: %s left and then a pointer of %s was sent to it", r.Target, p.session))
+	}
+}
+
+// worldKeyNamespace is the namespace of the pointers' idempotency keys,
+// written here as the key's own name and not read from the code under test
+// (pointerNamespace), for the reason worldPointerKey gives.
+var worldKeyNamespace = uuid.NewSHA1(uuid.NameSpaceURL, []byte("https://github.com/sjawhar/ghost-wispr#join-pointer"))
+
+// worldPointerKey is the key a pointer of the join join must carry: a v5
+// UUID over the agent, the meeting, the join, both ends of the range and
+// whether the join is over, in that order.
+//
+// It is written here, from what the key must name, and not computed by
+// pointerKey. An expectation taken from the code under test cannot see that
+// code change: the KEY check read the key back through pointerKey itself,
+// and a cut that dropped the join from the key left every key still
+// resolving, so the check could not fail (the key cut of R6's controls).
+func worldPointerKey(agent, session string, join, since, to int64, ended bool) string {
+	return uuid.NewSHA1(worldKeyNamespace, fmt.Appendf(nil, "%s\x00%s\x00%d\x00%d\x00%d\x00%t", agent, session, join, since, to, ended)).String()
+}
+
+// joinOfKey is the joined_agents row whose pointer p is, read from its
+// idempotency key, which must name the row; 0 when the key is not the key of
+// any row's pointer over p's range.
+func joinOfKey(p *storedPointer) int64 {
+	for id := int64(1); id <= 4096; id++ {
+		if worldPointerKey(p.agent, p.session, id, p.since, p.to, p.ended) == p.key {
+			return id
+		}
+	}
+	return 0
+}
+
+// pointers are copies of the pointers Envoy stored, in the order it stored
+// them.
+func (e *worldEnvoy) pointers() []storedPointer {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([]storedPointer, len(e.stored))
+	for i, p := range e.stored {
+		out[i] = *p
+	}
+	return out
+}
+
+// envoyLink is the unit's Envoy session as one roster of a world reaches it:
+// once the world has restarted the unit that roster ran in, nothing of it
+// reaches Envoy.
+type envoyLink struct {
+	e    *worldEnvoy
+	gone *atomic.Bool
+}
+
+func (l *envoyLink) Lookup(_ context.Context, id string) (envoy.SessionInfo, error) {
+	if l.gone.Load() {
+		return envoy.SessionInfo{}, errUnitGone
+	}
+	return l.e.lookup(id)
+}
+
+func (l *envoyLink) Send(_ context.Context, r *envoy.SendRequest) (envoy.SendResult, error) {
+	if l.gone.Load() {
+		return envoy.SendResult{}, errUnitGone
+	}
+	return l.e.send(r)
+}
+
+// worldMeeting is one recorder session of a world.
+type worldMeeting struct {
+	id   string
+	test bool
+	// failedStart: the recorder refused to start it, so it is no meeting,
+	// though the store has its row; orphan: the end of that row failed too,
+	// so it stays active until a start's recovery ends it.
+	failedStart, orphan bool
+	start, end          time.Time
+	// closedAt is when an end that failed closed the recording; the retry
+	// of that end ends the meeting at it (session.Manager.endSession).
+	closedAt time.Time
+	lines    []int64
+	refined  bool
+	// refinedLines are the meeting's lines once its refinement replaced
+	// them, and refinedOrder the place in the record where it did.
+	refinedLines []int64
+	refinedOrder int
+	refinedAt    time.Time
+}
+
+// endFailed reports whether an end of the meeting failed and none has
+// ended it since.
+func (m *worldMeeting) endFailed() bool { return !m.closedAt.IsZero() && m.end.IsZero() }
+
+// worldMail is a JOIN or LEAVE an agent sent, at its place in the stream.
+type worldMail struct {
+	command, agent string
+	seq            uint64
+}
+
+type worldLeave struct {
+	agent string
+	at    time.Time
+}
+
+// worldJoin is the join an agent's newest applied JOIN made.
+type worldJoin struct {
+	agent   string
+	at      time.Time
+	meeting string // the meeting it must hear, "" until one runs
+}
+
+// dueLine is a line a joined agent must be told of within 75 s: join is the
+// world's join that listens to it, and round the first round due after it.
+type dueLine struct {
+	join      worldJoin
+	meeting   string
+	ms        int64
+	at, round time.Time
+}
+
+// worldHold is what the world does while Envoy holds a send open.
+type worldHold struct {
+	what      string // where the send came from: a round or an end hook
+	events    []string
+	restarted bool
+	refuse    map[string]bool // the store calls refused as the send lands
+}
+
+// world is one random world.
+type world struct {
+	t    *testing.T
+	seed int
+	rig  *joinRig
+	f    *worldFaults
+	rec  *worldRecord
+	e    *worldEnvoy
+	rng  *rand.Rand
+	cfg  JoinedAgentsConfig
+	// gone stops the unit the current roster runs in (restart).
+	gone  *atomic.Bool
+	steps int
+	next  time.Time // when the next round is due
+
+	meetings  []*worldMeeting
+	byID      map[string]*worldMeeting
+	now       *worldMeeting
+	seq       uint64
+	newest    map[string]uint64
+	mail      []worldMail
+	joins     map[string]*worldJoin // the join each agent's newest applied word made
+	expect    []worldJoin           // agent must be listed for the meeting
+	leaves    []worldLeave          // each LEAVE that applied
+	due       []dueLine
+	unhealthy time.Time
+	sealsOwed []*worldMeeting
+	holding   *worldHold
+
+	problems []string
+	seen     map[string]bool
+}
+
+func (w *world) say(format string, args ...any) {
+	line := fmt.Sprintf(format, args...)
+	w.rec.say("%s", line)
+	if w.holding != nil {
+		w.holding.events = append(w.holding.events, line)
+	}
+}
+
+// problem records a broken rule once, however many steps find it. Its kind
+// is the text before the first colon.
+func (w *world) problem(format string, args ...any) {
+	p := fmt.Sprintf(format, args...)
+	if w.seen[p] {
+		return
+	}
+	w.seen[p] = true
+	w.problems = append(w.problems, p)
+	w.rec.say("PROBLEM %s", p)
+}
+
+func (w *world) clockNow() time.Time { return w.rig.clock.Now() }
+
+func (w *world) roster() *JoinedAgents { return w.rig.roster }
+
+// newRoster is a roster of a unit that has just started.
+func (w *world) newRoster() *JoinedAgents {
+	cfg := w.cfg
+	cfg.Store = &worldStore{JoinedStore: w.rig.store, f: w.f, rec: w.rec, gone: w.gone}
+	cfg.Envoy = &envoyLink{e: w.e, gone: w.gone}
+	return NewJoinedAgents(&cfg)
+}
+
+func (w *world) healthy() bool { return !w.f.any() && w.rig.envoyOpen() }
+
+// moveClock moves the clock by d with no round.
+func (w *world) moveClock(d time.Duration) {
+	w.rig.clock.Advance(d)
+	if !w.healthy() {
+		w.unhealthy = w.clockNow()
+	}
+	w.forgetGoneJoins()
+}
+
+// advance moves the clock by d, with each round due in that time.
+func (w *world) advance(d time.Duration) {
+	target := w.clockNow().Add(d)
+	for !w.next.After(target) {
+		w.moveClock(w.next.Sub(w.clockNow()))
+		w.roster().Round(context.Background())
+		w.roundDone()
+	}
+	w.moveClock(target.Sub(w.clockNow()))
+}
+
+// roundDone is the end of the round that was due.
+func (w *world) roundDone() {
+	w.next = w.next.Add(time.Minute)
+	w.checkDue()
+}
+
+// forgetGoneJoins forgets the join of each agent away an hour or more: a
+// round that reads it ends that join (R5), so the world owes it nothing.
+func (w *world) forgetGoneJoins() {
+	now := w.clockNow()
+	for a := range w.joins {
+		if spans := w.e.away[a]; len(spans) > 0 {
+			last := spans[len(spans)-1]
+			if last.back.IsZero() && !last.stopped.Add(time.Hour).After(now) {
+				delete(w.joins, a)
+				w.dropDue(a)
+			}
+		}
+	}
+}
+
+// checkDue checks R3's 75 s for each line stored while everything answered.
+func (w *world) checkDue() {
+	now := w.clockNow()
+	keep := w.due[:0]
+	stored := w.e.pointers()
+	for i := range w.due {
+		l := &w.due[i]
+		if !w.unhealthy.Before(l.at.Add(-61 * time.Second)) {
+			continue
+		}
+		if now.Sub(l.at) < 75*time.Second {
+			keep = append(keep, *l)
+			continue
+		}
+		named := false
+		for i := range stored {
+			p := &stored[i]
+			if p.agent == l.join.agent && p.session == l.meeting && p.since < l.ms && l.ms <= p.to && p.at.Sub(l.at) <= 75*time.Second {
+				named = true
+			}
+		}
+		if named {
+			continue
+		}
+		w.problem("R3 75s%s: the line %d of %s was not named to %s within 75 s while everything answered",
+			w.joinCause(l.join, w.byID[l.meeting], l.round), l.ms, l.meeting, l.join.agent)
+	}
+	w.due = keep
+}
+
+func (w *world) dropDue(agent string) {
+	w.due = slices.DeleteFunc(w.due, func(l dueLine) bool { return l.join.agent == agent })
+}
+
+// setRecording is the meeting the recorder's manager names to the roster.
+func (w *world) setRecording(id string) {
+	w.rig.mu.Lock()
+	defer w.rig.mu.Unlock()
+	w.rig.recording = id
+}
+
+func (w *world) deliver(m worldMail) {
+	err := w.roster().deliver(context.Background(), m.command, m.agent, storage.MessageOrder{StreamID: "s", Seq: m.seq})
+	w.say("%s %s seq %d: %v", m.command, m.agent, m.seq, err)
+	if err != nil {
+		w.mail = append(w.mail, m)
+		return
+	}
+	if m.seq < w.newest[m.agent] {
+		return
+	}
+	w.newest[m.agent] = m.seq
+	w.e.mu.Lock()
+	w.e.left[m.agent] = m.command == leaveText
+	if m.command == leaveText {
+		w.leaves = append(w.leaves, worldLeave{m.agent, w.clockNow()})
+	}
+	w.e.mu.Unlock()
+	w.dropDue(m.agent)
+	if m.command == leaveText {
+		delete(w.joins, m.agent)
+		return
+	}
+	if old := w.joins[m.agent]; old != nil && (old.meeting == "" || (w.now != nil && old.meeting == w.now.id)) {
+		return // it has a join that has not ended
+	}
+	j := &worldJoin{agent: m.agent, at: w.clockNow()}
+	// A JOIN made while an end of the meeting runs, or after one failed,
+	// listens to the next meeting (N2).
+	if w.now != nil && !w.now.test && !w.now.endFailed() {
+		j.meeting = w.now.id
+	}
+	w.joins[m.agent] = j
+}
+
+// start starts a meeting, a test session if test. One in seven starts of a
+// meeting fails: the recorder cannot open its recording, so the manager ends
+// the row it made at once, and one in four of those ends fails too, which
+// leaves the row active and current to nobody (session.Manager.startSession).
+func (w *world) start(test bool) {
+	m := &worldMeeting{id: fmt.Sprintf("m%02d", len(w.meetings)+1), test: test, start: w.clockNow()}
+	w.meetings = append(w.meetings, m)
+	w.byID[m.id] = m
+	if !test && w.rng.IntN(7) == 0 {
+		m.failedStart = true
+		if err := w.rig.store.CreateSession(m.id, m.start); err != nil {
+			w.t.Fatal(err)
+		}
+		if w.rng.IntN(4) == 0 {
+			m.orphan = true
+			w.say("the start of %s failed, and so did the end of its row: it stays active", m.id)
+			return
+		}
+		m.end = w.clockNow()
+		if err := w.rig.store.EndSession(m.id, m.end, "", ""); err != nil {
+			w.t.Fatal(err)
+		}
+		w.say("the start of %s failed: its row ended at once", m.id)
+		return
+	}
+	if test {
+		w.rig.recordTest(m.id)
+	} else {
+		w.rig.record(m.id)
+	}
+	w.now = m
+	w.say("start %s test %v", m.id, test)
+	if !test {
+		for _, j := range w.joins {
+			if j.meeting == "" {
+				j.meeting = m.id
+			}
+		}
+	}
+}
+
+func (w *world) line() {
+	at := w.clockNow()
+	ms := w.rig.say(w.now.id, "a line")
+	w.now.lines = append(w.now.lines, ms)
+	if w.now.test {
+		return
+	}
+	for a, j := range w.joins {
+		if j.meeting == w.now.id && w.e.live[a] && !w.goneFor(a, w.now.start) {
+			w.due = append(w.due, dueLine{join: *j, meeting: w.now.id, ms: ms, at: at, round: w.next})
+		}
+	}
+}
+
+// failEnd is an end of the meeting that saved no recording after it stored
+// when the recording closed: the manager keeps the meeting current and goes
+// on storing its lines, and reports an end under way, so the roster is told
+// that no meeting records (session.Manager.EndingSession).
+func (w *world) failEnd() {
+	m := w.now
+	m.closedAt = w.clockNow()
+	if err := w.rig.store.RecordSessionClose(m.id, m.closedAt); err != nil {
+		w.t.Fatal(err)
+	}
+	w.setRecording("")
+	w.say("an end of %s failed after its recording closed; it goes on recording", m.id)
+}
+
+// seal runs the sealed hook of m, and starts its refinement as the manager
+// does once the hook reports its lines sealed, unless the world checks that
+// no join of it is still open.
+func (w *world) seal(m *worldMeeting) {
+	if err := w.roster().SessionSealed(m.id); err != nil {
+		w.say("seal %s: %v", m.id, err)
+		w.sealsOwed = append(w.sealsOwed, m)
+		return
+	}
+	w.say("sealed %s", m.id)
+	if m.test || m.refined || len(m.lines) == 0 || w.rng.Float64() >= 0.8 {
+		return
+	}
+	open, err := w.rig.store.OpenJoinedAgents()
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	for i := range open {
+		if r := &open[i]; r.SessionID == m.id {
+			w.problem("REFINED WHILE OPEN: the sealed hook of %s reported its lines sealed while the join %d of %s to it was open", m.id, r.ID, r.Agent)
+		}
+	}
+	w.rig.refine(m.id)
+	segments, err := w.rig.store.SegmentsInRange(m.id, 0, math.MaxInt64)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	for _, s := range segments {
+		m.refinedLines = append(m.refinedLines, s.Timestamp.UnixMilli())
+	}
+	m.refined, m.refinedOrder, m.refinedAt = true, w.rec.next(), w.clockNow()
+	w.say("refined %s", m.id)
+}
+
+// sealOwed runs again each sealed hook that reported its meeting unsealed.
+func (w *world) sealOwed() {
+	owed := w.sealsOwed
+	w.sealsOwed = nil
+	for _, m := range owed {
+		w.seal(m)
+	}
+}
+
+// endMeeting ends the meeting that records, with no hook: an end that is
+// retried after one failed ends it when the failed one closed its recording.
+func (w *world) endMeeting() *worldMeeting {
+	m := w.now
+	w.now = nil
+	m.end = w.clockNow()
+	if !m.closedAt.IsZero() {
+		m.end = m.closedAt
+	}
+	if err := w.rig.store.EndSession(m.id, m.end, "", ""); err != nil {
+		w.t.Fatal(err)
+	}
+	w.setRecording("")
+	w.say("end %s after %d lines", m.id, len(m.lines))
+	w.endJoinsOf(m)
+	return m
+}
+
+// endJoinsOf ends the joins of the world that listened to m.
+func (w *world) endJoinsOf(m *worldMeeting) {
+	if m.test {
+		return
+	}
+	for a, j := range w.joins {
+		if j.meeting == m.id {
+			if m.end.After(j.at) {
+				w.expect = append(w.expect, *j)
+			}
+			delete(w.joins, a)
+		}
+	}
+}
+
+// end ends the meeting that records: one in seven first ends of a meeting
+// fail, and one in ten ends that do not runs no hook, as when the stop came
+// first, and the unit restarts.
+func (w *world) end() {
+	if m := w.now; !m.test && m.closedAt.IsZero() && w.rng.IntN(7) == 0 {
+		w.failEnd()
+		return
+	}
+	m := w.endMeeting()
+	if w.rng.Float64() < 0.1 {
+		w.say("no hook for %s", m.id)
+		w.restart()
+		return
+	}
+	w.seal(m)
+	w.roster().SessionEnded(context.Background(), m.id)
+}
+
+// restart stops the unit and starts it again on the same store. A meeting
+// that recorded ends as the start's recovery ends it: at the time an end
+// stored when its recording closed, else now; an active row a failed start
+// left ends now (storage.SQLiteStore.RecoverStaleSessions). No hook runs for
+// them.
+func (w *world) restart() {
+	w.say("restart")
+	w.gone.Store(true)
+	w.gone = &atomic.Bool{}
+	w.rec.restarted()
+	if w.holding != nil {
+		w.holding.restarted = true
+	}
+	w.unhealthy = w.clockNow()
+	if w.now != nil {
+		m := w.now
+		w.now = nil
+		m.end = w.clockNow()
+		if !m.closedAt.IsZero() {
+			m.end = m.closedAt
+		}
+		if err := w.rig.store.EndSession(m.id, m.end, "", ""); err != nil {
+			w.t.Fatal(err)
+		}
+		w.setRecording("")
+		w.say("the start's recovery ended %s", m.id)
+		w.endJoinsOf(m)
+	}
+	for _, m := range w.meetings {
+		if m.orphan && m.end.IsZero() {
+			m.end = w.clockNow()
+			if err := w.rig.store.EndSession(m.id, m.end, "", ""); err != nil {
+				w.t.Fatal(err)
+			}
+			w.say("the start's recovery ended the active row of %s", m.id)
+		}
+	}
+	w.rig.roster = w.newRoster()
+}
+
+// joinRow is the row the JOIN that made j added, if the store has one: an
+// open row, or a row of one of the world's meetings.
+func (w *world) joinRow(j worldJoin) (storage.JoinedAgent, bool) {
+	rows, err := w.rig.store.OpenJoinedAgents()
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	for _, m := range w.meetings {
+		of, err := w.rig.store.JoinedAgentsOf(m.id)
+		if err != nil {
+			w.t.Fatal(err)
+		}
+		rows = append(rows, of...)
+	}
+	for i := range rows {
+		if rows[i].Agent == j.agent && rows[i].JoinedAt.Equal(j.at) {
+			return rows[i], true
+		}
+	}
+	return storage.JoinedAgent{}, false
+}
+
+// joinCause names the fault of the world that explains why the join j heard
+// less of m than R1 and R3 promise, by the name the review of #348 gives
+// that finding; "" when the world injected nothing that does. A failed end
+// counts when it came before the time before.
+func (w *world) joinCause(j worldJoin, m *worldMeeting, before time.Time) string {
+	row, found := w.joinRow(j)
+	if !found {
+		return " (N-e, its JOIN made no row of its own)"
+	}
+	if f := w.byID[row.SessionID]; f != nil && f != m {
+		switch {
+		case f.failedStart && f.orphan:
+			return " (N-b, bound to the active row a failed start left)"
+		case f.failedStart:
+			return " (N-a, bound to a failed start)"
+		default:
+			return " (bound to another meeting)"
+		}
+	}
+	if row.SessionID == "" {
+		for _, f := range w.meetings {
+			if f != m && f.orphan && !f.start.After(m.start) && (f.end.IsZero() || f.end.After(m.start)) {
+				return " (N-b, waits while the active row a failed start left stands)"
+			}
+		}
+	}
+	if !m.closedAt.IsZero() && m.closedAt.Before(before) {
+		return " (R-B1, after a failed end)"
+	}
+	return ""
+}
+
+// awayBetween reports whether agent's Envoy session stopped at any time
+// from from to to.
+func (w *world) awayBetween(agent string, from, to time.Time) bool {
+	for _, a := range w.e.away[agent] {
+		if a.stopped.Before(to) && (a.back.IsZero() || a.back.After(from)) {
+			return true
+		}
+	}
+	return false
+}
+
+// goneFor reports whether agent had been away an hour or more at at.
+func (w *world) goneFor(agent string, at time.Time) bool {
+	for _, a := range w.e.away[agent] {
+		if !a.stopped.Add(time.Hour).After(at) && (a.back.IsZero() || a.back.After(at)) {
+			return true
+		}
+	}
+	return false
+}
+
+// stopOrReturn stops agent's Envoy session, or brings it back.
+func (w *world) stopOrReturn(a string) {
+	w.e.mu.Lock()
+	defer w.e.mu.Unlock()
+	if w.e.live[a] {
+		w.e.live[a] = false
+		w.e.away[a] = append(w.e.away[a], awaySpan{stopped: w.clockNow()})
+		w.say("%s stops", a)
+		w.dropDue(a)
+		return
+	}
+	w.e.live[a] = true
+	w.e.away[a][len(w.e.away[a])-1].back = w.clockNow()
+	w.say("%s is back", a)
+}
+
+// mailAgain delivers again each JOIN and LEAVE that was refused.
+func (w *world) mailAgain() {
+	mail := w.mail
+	w.mail = nil
+	for _, m := range mail {
+		w.deliver(m)
+	}
+}
+
+// toggleFaults turns the faults off, or one set of them on.
+func (w *world) toggleFaults() {
+	if w.f.any() {
+		w.f.set(0, 0, 0, 0)
+	} else {
+		switch w.rng.IntN(4) {
+		case 0:
+			w.f.set(0.15, 0, 0, 0)
+		case 1:
+			w.f.set(0, 0.6, 0, 0)
+		case 2:
+			w.f.set(0, 0, 0.3, 0.3)
+		case 3:
+			w.f.set(0.05, 0.3, 0.2, 0.2)
+		}
+	}
+	w.f.mu.Lock()
+	w.say("faults store %.2f lookup %.2f send %.2f lost %.2f", w.f.store, w.f.lookup, w.f.send, w.f.lost)
+	w.f.mu.Unlock()
+	w.unhealthy = w.clockNow()
+}
+
+// toggleEnvoy closes the unit's Envoy session, or opens it.
+func (w *world) toggleEnvoy() {
+	w.rig.mu.Lock()
+	w.rig.open = !w.rig.open
+	w.rig.mu.Unlock()
+	w.unhealthy = w.clockNow()
+	w.say("envoy open %v", w.rig.envoyOpen())
+}
+
+// act runs one step of the world under the wall-clock bound, and checks the
+// world after it.
+func (w *world) act(name string, bound time.Duration, step func()) {
+	w.steps++
+	done := watchStep(fmt.Sprintf("random world seed %d, step %d (%s)", w.seed, w.steps, name), bound)
+	defer done()
+	step()
+	w.check()
+}
+
+// step takes one random step.
+func (w *world) step(agents []string) {
+	a := agents[w.rng.IntN(len(agents))]
+	switch p := w.rng.IntN(100); {
+	case p < 24:
+		d := time.Duration(1+w.rng.IntN(40000)) * time.Millisecond
+		w.act("advance "+d.String(), worldStepBound, func() { w.advance(d) })
+	case p < 28:
+		d := time.Duration(20+w.rng.IntN(80)) * time.Minute
+		w.act("advance "+d.String(), worldStepBound, func() { w.advance(d) })
+	case p < 42:
+		if w.now == nil {
+			test := w.rng.IntN(8) == 0
+			w.act("start a meeting", worldStepBound, func() { w.start(test) })
+		} else {
+			w.act("a line", worldStepBound, w.line)
+		}
+	case p < 58:
+		if w.now != nil {
+			w.act("a line", worldStepBound, w.line)
+		}
+	case p < 68:
+		if w.now != nil {
+			w.act("end "+w.now.id, worldStepBound, w.end)
+		}
+	case p < 78:
+		if w.e.live[a] {
+			w.seq++
+			m := worldMail{joinText, a, w.seq}
+			w.act("JOIN from "+a, worldStepBound, func() { w.deliver(m) })
+		}
+	case p < 81:
+		if w.e.live[a] {
+			w.seq++
+			m := worldMail{leaveText, a, w.seq}
+			w.act("LEAVE from "+a, worldStepBound, func() { w.deliver(m) })
+		}
+	case p < 85:
+		w.act("deliver the refused messages again", worldStepBound, w.mailAgain)
+	case p < 89:
+		w.act("stop or bring back "+a, worldStepBound, func() { w.stopOrReturn(a) })
+	case p < 91:
+		w.act("close or open Envoy", worldStepBound, w.toggleEnvoy)
+	case p < 94:
+		w.act("turn faults on or off", worldStepBound, w.toggleFaults)
+	case p < 95:
+		if w.now == nil {
+			w.act("restart", worldStepBound, w.restart)
+		}
+	case p < 96:
+		w.act("run the owed sealed hooks again", worldStepBound, w.sealOwed)
+	default:
+		// The hold's own bound covers every event it runs, each under a
+		// bound of its own, so a hang inside one names that event first.
+		w.act("hold the next send to "+a, 8*worldStepBound, func() { w.holdASend(agents, a) })
+	}
+}
+
+// holdASend holds a send open: the first send to agent in the round now due,
+// or, one time in four while a meeting records, in the end hook of that
+// meeting, which ends now. While Envoy holds it the world does one to four
+// other things; then Envoy stores it or not and answers.
+func (w *world) holdASend(agents []string, agent string) {
+	fromEnd := w.now != nil && !w.now.endFailed() && w.rng.IntN(4) == 0
+	h := w.e.holdNext(agent, w.rng.IntN(2) == 0)
+	done := make(chan struct{})
+	roster := w.roster()
+	hold := &worldHold{}
+	if fromEnd {
+		m := w.endMeeting()
+		hold.what = "the end hook of " + m.id
+		w.seal(m)
+		go func() { defer close(done); roster.SessionEnded(context.Background(), m.id) }()
+	} else {
+		hold.what = "the round"
+		w.moveClock(w.next.Sub(w.clockNow()))
+		go func() { defer close(done); roster.Round(context.Background()) }()
+	}
+	stop := watchStep(fmt.Sprintf("random world seed %d, step %d: %s, until its send to %s is held or it returns", w.seed, w.steps, hold.what, agent), worldStepBound)
+	select {
+	case <-h.started:
+		stop()
+	case <-done:
+		stop()
+		w.e.dropHold()
+		w.say("%s sent nothing to %s, so no send was held", hold.what, agent)
+		if !fromEnd {
+			w.roundDone()
+		}
+		return
+	}
+	w.holding = hold
+	w.say("Envoy holds the send to %s in %s", agent, hold.what)
+	for i := range 1 + w.rng.IntN(4) {
+		name := fmt.Sprintf("random world seed %d, step %d, event %d while the send to %s in %s is held", w.seed, w.steps, i+1, agent, hold.what)
+		func() {
+			stop := watchStep(name, worldStepBound)
+			defer stop()
+			w.whileHeld(agents, fromEnd)
+			w.check()
+		}()
+	}
+	var outcome heldOutcome
+	switch r := w.rng.IntN(10); {
+	case hold.restarted:
+		// The unit that sent it has stopped: what Envoy does with the
+		// request still on its way, nobody hears.
+		outcome = heldOutcome{store: w.rng.IntN(2) == 0, err: errUnitGone}
+	case h.storeFirst && r < 8, !h.storeFirst && r < 7:
+		outcome = heldOutcome{store: true}
+	case h.storeFirst, r < 8:
+		outcome = heldOutcome{store: true, err: errors.New("the answer was lost")}
+	default:
+		outcome = heldOutcome{err: errors.New("the send was refused")}
+	}
+	w.f.refuseLanding(hold.refuse)
+	from := w.rec.next()
+	w.say("Envoy lets the send to %s go: stored %v, answer %v", agent, outcome.store || h.storeFirst, outcome.err)
+	h.release <- outcome
+	func() {
+		stop := watchStep(fmt.Sprintf("random world seed %d, step %d: %s, after its held send to %s was let go", w.seed, w.steps, hold.what, agent), worldStepBound)
+		defer stop()
+		<-done
+	}()
+	to := w.rec.next()
+	if outcome.err != nil || len(hold.refuse) > 0 {
+		// A refused send, a lost answer and a refused landing are faults
+		// like any other: no line is due within 75 s across them.
+		w.unhealthy = w.clockNow()
+	}
+	w.f.refuseLanding(nil)
+	w.e.dropHold()
+	w.holding = nil
+	refused, _ := w.rec.between(from, to)
+	w.e.mu.Lock()
+	if p := w.e.byKey[h.key]; p != nil {
+		p.held, p.whileHeld, p.refusedLanding = true, hold.events, refused
+	}
+	w.e.mu.Unlock()
+	if !fromEnd {
+		w.roundDone()
+	}
+}
+
+// whileHeld is one thing the world does while Envoy holds a send open.
+func (w *world) whileHeld(agents []string, fromEnd bool) {
+	a := agents[w.rng.IntN(len(agents))]
+	switch p := w.rng.IntN(100); {
+	case p < 18:
+		if w.now != nil {
+			w.line()
+		} else {
+			w.start(false)
+		}
+	case p < 36:
+		if w.now != nil {
+			w.end()
+		} else {
+			w.sealOwed()
+		}
+	case p < 44:
+		w.sealOwed()
+	case p < 60:
+		w.refuseLanding()
+	case p < 68:
+		w.restart()
+	case p < 80:
+		if w.e.live[a] {
+			w.seq++
+			command := joinText
+			if w.rng.IntN(3) == 0 {
+				command = leaveText
+			}
+			w.deliver(worldMail{command, a, w.seq})
+		}
+	case p < 88:
+		w.moveClock(time.Duration(1+w.rng.IntN(5000)) * time.Millisecond)
+	case p < 94 && fromEnd:
+		// The round that is due runs beside the end hook's held send.
+		w.moveClock(w.next.Sub(w.clockNow()))
+		w.roster().Round(context.Background())
+		w.roundDone()
+	default:
+		w.stopOrReturn(a)
+	}
+}
+
+// refuseLanding picks the store calls the held send's landing finds refused:
+// every one, one time in four, else each with a chance of three in ten.
+func (w *world) refuseLanding() {
+	names := map[string]bool{}
+	if w.rng.IntN(4) == 0 {
+		names[""] = true
+	} else {
+		for _, n := range joinedStoreCalls {
+			if w.rng.Float64() < 0.3 {
+				names[n] = true
+			}
+		}
+	}
+	w.holding.refuse = names
+	list := slices.Sorted(maps.Keys(names))
+	w.say("the store will refuse %q as the held send lands", list)
+}
+
+// settle stops every fault, delivers each refused message, ends the meeting,
+// seals each meeting whose seal is owed, and lets four rounds run.
+func (w *world) settle() {
+	w.f.set(0, 0, 0, 0)
+	w.rig.mu.Lock()
+	w.rig.open = true
+	w.rig.mu.Unlock()
+	w.unhealthy = w.clockNow()
+	for range 3 {
+		mail := w.mail
+		w.mail = nil
+		slices.SortFunc(mail, func(a, b worldMail) int { return int(a.seq) - int(b.seq) })
+		for _, m := range mail {
+			w.deliver(m)
+		}
+	}
+	if w.now != nil {
+		m := w.endMeeting()
+		w.seal(m)
+		w.roster().SessionEnded(context.Background(), m.id)
+	}
+	for range 3 {
+		w.sealOwed()
+	}
+	w.say("settled")
+	w.advance(4 * time.Minute)
+}
+
+// check checks the world after a step.
+func (w *world) check() {
+	byJoin := map[int64][]storedPointer{}
+	stored := w.e.pointers()
+	for i := range stored {
+		p := &stored[i]
+		m := w.byID[p.session]
+		switch {
+		case m == nil:
+			w.problem("UNKNOWN SESSION: a pointer to %s names the session %q, which the world never made", p.agent, p.session)
+			continue
+		case p.join == 0:
+			w.problem("KEY: the key of the pointer to %s of %s over (%d,%d] names no join", p.agent, p.session, p.since, p.to)
+			continue
+		case m.test:
+			w.problem("TEST SESSION: a pointer of the test session %s went to %s", m.id, p.agent)
+		case m.failedStart:
+			w.problem("NO MEETING%s: a pointer of %s, whose recording never started, went to %s (join %d, ended %v, %d lines)", failedStartCause(m), m.id, p.agent, p.join, p.ended, p.lines)
+		}
+		// A pointer Envoy stored after the refinement may count the lines
+		// the refinement left: the round that counted may have come after it.
+		refinedFirst := m.refined && p.order > m.refinedOrder && countIn(m.refinedLines, p.since, p.to) == p.lines
+		if n := countIn(m.lines, p.since, p.to); n != p.lines && !refinedFirst {
+			w.problem("R3 COUNT: the pointer of %s to %s over (%d,%d] ended %v says %d lines, the room spoke %d there", p.session, p.agent, p.since, p.to, p.ended, p.lines, n)
+		}
+		byJoin[p.join] = append(byJoin[p.join], *p)
+	}
+	for join, ps := range byJoin {
+		w.checkJoin(join, ps)
+	}
+	open, err := w.rig.store.OpenJoinedAgents()
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	for i := range open {
+		r := &open[i]
+		if m := w.byID[r.SessionID]; m != nil && m.refined {
+			w.problem("OPEN AFTER REFINEMENT: the join %d of %s is open and bound to %s, whose refinement has started", r.ID, r.Agent, m.id)
+		}
+	}
+}
+
+// checkJoin checks the pointers one join was sent, in the order Envoy stored
+// them.
+func (w *world) checkJoin(join int64, ps []storedPointer) {
+	m := w.byID[ps[0].session]
+	last := -1
+	for i := range ps {
+		p := &ps[i]
+		if last >= 0 {
+			w.problem("ORDER: the join %d of %s got a pointer of %s over (%d,%d] ended %v after its last pointer", join, p.agent, p.session, p.since, p.to, p.ended)
+		}
+		if p.ended && last < 0 {
+			last = i
+		}
+		for k := i + 1; k < len(ps); k++ {
+			q := &ps[k]
+			if twice := countIn(m.lines, max(p.since, q.since), min(p.to, q.to)); twice > 0 {
+				w.problem("NAMED TWICE (%s): %d lines of %s were named to the join %d of %s by %s and again by %s",
+					w.whyTwice(p, q), twice, m.id, join, p.agent, describe(p), describe(q))
+			}
+		}
+	}
+	if last < 0 {
+		return
+	}
+	rows, err := w.rig.store.JoinedAgentsOf(m.id)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	for i := range rows {
+		r := &rows[i]
+		// A join whose agent went away while it listened is owed nothing
+		// more (R5).
+		if r.ID != join || r.LeaveReason != storage.LeaveMeetingEnded || w.awayBetween(r.Agent, r.JoinedAt, m.end) {
+			continue
+		}
+		unnamed, afterClose := 0, 0
+		for _, ms := range m.lines {
+			named := false
+			for i := range ps {
+				named = named || (ps[i].since < ms && ms <= ps[i].to)
+			}
+			if !named {
+				unnamed++
+				if !m.closedAt.IsZero() && ms >= m.closedAt.UnixMilli() {
+					afterClose++
+				}
+			}
+		}
+		if unnamed == 0 {
+			continue
+		}
+		cause := ""
+		switch {
+		case afterClose == unnamed:
+			cause = " (R-B1, lines stored after a failed end)"
+		case m.refined && ps[0].order > m.refinedOrder:
+			cause = " (its first pointer came after the refinement)"
+		}
+		w.problem("R3 UNNAMED%s: the join %d of %s listened to %s through its end and its last pointer is stored, but %d of its %d lines were named by none of its pointers", cause, join, r.Agent, m.id, unnamed, len(m.lines))
+	}
+}
+
+// whyTwice says what came between two pointers that named a line twice.
+func (w *world) whyTwice(first, second *storedPointer) string {
+	refused, restarted := w.rec.between(first.order, second.order)
+	switch {
+	case !first.answered:
+		return "the first one's answer was lost"
+	case first.held && !first.ended && slices.Contains(first.refusedLanding, "JoinedAgentsOwedAPointer"):
+		return "S-B1, the owed read failed as the live pointer landed"
+	case first.held && !first.ended && slices.Contains(first.refusedLanding, "OpenJoinedAgents"):
+		return "item 9, the open read failed as the live pointer landed"
+	case restarted || (first.held && slices.ContainsFunc(first.whileHeld, func(e string) bool { return e == "restart" })):
+		return "a restart came between them"
+	case len(refused) > 0:
+		return "after refused " + strings.Join(refused, ", ")
+	default:
+		return "no injected fault came between them"
+	}
+}
+
+// describe names a pointer in a problem.
+func describe(p *storedPointer) string {
+	kind := "live"
+	if p.ended {
+		kind = "last"
+	}
+	s := fmt.Sprintf("the %s pointer over (%d,%d]", kind, p.since, p.to)
+	if p.held {
+		s += fmt.Sprintf(" (held while %q; the landing found %q refused)", p.whileHeld, p.refusedLanding)
+	}
+	return s
+}
+
+// failedStartCause names the finding a failed start's row is evidence of:
+// N-a when the manager ended the row at once, N-b when it stayed active.
+func failedStartCause(m *worldMeeting) string {
+	if m.orphan {
+		return " (N-b)"
+	}
+	return " (N-a)"
+}
+
+// countIn is how many of lines are in (since, to].
+func countIn(lines []int64, since, to int64) int64 {
+	n := int64(0)
+	for _, ms := range lines {
+		if since < ms && ms <= to {
+			n++
+		}
+	}
+	return n
+}
+
+// checkEnd checks what must have arrived once everything has answered for
+// four rounds.
+func (w *world) checkEnd() {
+	if len(w.mail) > 0 || len(w.sealsOwed) > 0 {
+		w.problem("SETTLE: after everything answers, %d messages are still refused and %d meetings are not sealed", len(w.mail), len(w.sealsOwed))
+	}
+	owed, err := w.rig.store.JoinedAgentsOwedAPointer()
+	if err != nil || len(owed) > 0 {
+		w.problem("R3 OWED: %d last pointers are still owed after four good rounds (%v)", len(owed), err)
+	}
+	open, err := w.rig.store.OpenJoinedAgents()
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	for i := range open {
+		if r := &open[i]; r.SessionID != "" {
+			w.problem("R5 OPEN: the join of %s to the ended meeting %s is still open", r.Agent, r.SessionID)
+		}
+	}
+	stored := w.e.pointers()
+	for _, m := range w.meetings {
+		w.checkMeetingEnd(m, stored)
+	}
+	for _, b := range w.e.bad {
+		w.problem("%s", b)
+	}
+}
+
+// checkMeetingEnd checks one meeting's page and the pointers its joins got.
+func (w *world) checkMeetingEnd(m *worldMeeting, stored []storedPointer) {
+	rows, err := w.rig.store.JoinedAgentsOf(m.id)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	listed := map[string]bool{}
+	for i := range rows {
+		r := &rows[i]
+		listed[r.Agent] = true
+		if m.test {
+			w.problem("TEST SESSION: the test session %s lists %s", m.id, r.Agent)
+		}
+		if m.failedStart {
+			w.problem("NO MEETING%s: %s, whose recording never started, lists %s", failedStartCause(m), m.id, r.Agent)
+		}
+	}
+	if m.test || m.failedStart {
+		return
+	}
+	for _, j := range w.expect {
+		if j.meeting != m.id {
+			continue
+		}
+		// Only an agent that was there from its join to the end.
+		there := true
+		for _, a := range w.e.away[j.agent] {
+			if a.back.IsZero() || a.back.After(j.at) {
+				there = false
+			}
+		}
+		if !there {
+			continue
+		}
+		if !listed[j.agent] {
+			w.problem("R1%s: %s joined at %s and was live throughout, but %s (began %s) does not list it",
+				w.joinCause(j, m, m.end.Add(time.Millisecond)), j.agent, j.at.Format("15:04:05.000"), m.id, m.start.Format("15:04:05.000"))
+			continue
+		}
+		leftLater := slices.ContainsFunc(w.leaves, func(l worldLeave) bool { return l.agent == j.agent && !l.at.Before(j.at) })
+		if leftLater {
+			continue
+		}
+		last := false
+		named := map[int64]bool{}
+		for i := range stored {
+			p := &stored[i]
+			if p.agent != j.agent || p.session != m.id {
+				continue
+			}
+			last = last || p.ended
+			for _, ms := range m.lines {
+				if p.since < ms && ms <= p.to {
+					named[ms] = true
+				}
+			}
+		}
+		if !last {
+			w.problem("R3 NO LAST POINTER%s: %s never got the last pointer of %s", w.joinCause(j, m, m.end.Add(time.Millisecond)), j.agent, m.id)
+		} else if len(named) != len(m.lines) {
+			w.problem("R3 TOLD%s: %s was told of %d of the %d lines of %s", w.joinCause(j, m, m.end.Add(time.Millisecond)), j.agent, len(named), len(m.lines), m.id)
+		}
+	}
+}
+
+// timeline is the world's own account of what happened, for a world that
+// broke a rule: every meeting with the times of its start, its close, its
+// end, its seal and its refinement, the lines it stored before and after the
+// refinement; every join the store holds, with the meeting it was bound to
+// and when it ended; and every pointer Envoy stored, in order, with its
+// range. It answers, for a line in no pointer, which of the two came first:
+// the pointer's range or the refinement that replaced the line it names.
+func (w *world) timeline() string {
+	var b strings.Builder
+	at := func(t time.Time) string {
+		if t.IsZero() {
+			return "-"
+		}
+		return t.Format("15:04:05.000")
+	}
+	b.WriteString("meetings (start, close of a failed end, end, refinement, lines):\n")
+	for _, m := range w.meetings {
+		kind := ""
+		switch {
+		case m.test:
+			kind = " test session"
+		case m.orphan:
+			kind = " the start failed and its row stayed active"
+		case m.failedStart:
+			kind = " the start failed"
+		}
+		refined := "-"
+		if m.refined {
+			refined = fmt.Sprintf("%s (order %d), its lines after it %v", at(m.refinedAt), m.refinedOrder, m.refinedLines)
+		}
+		fmt.Fprintf(&b, "  %s%s start %s close %s end %s refined %s\n    lines as the room spoke them %v\n",
+			m.id, kind, at(m.start), at(m.closedAt), at(m.end), refined, m.lines)
+	}
+	b.WriteString("joins the store holds (agent, joined, meeting, left, reason, owed):\n")
+	rows, err := w.rig.store.OpenJoinedAgents()
+	if err != nil {
+		fmt.Fprintf(&b, "  read the open joins: %v\n", err)
+	}
+	for _, m := range w.meetings {
+		of, err := w.rig.store.JoinedAgentsOf(m.id)
+		if err != nil {
+			fmt.Fprintf(&b, "  read the joins of %s: %v\n", m.id, err)
+			continue
+		}
+		rows = append(rows, of...)
+	}
+	for i := range rows {
+		r := &rows[i]
+		owed := "-"
+		if r.Owed != nil {
+			owed = fmt.Sprintf("(%d,%d] %d lines", r.Owed.SinceMs, r.Owed.ToMs, r.Owed.Lines)
+		}
+		fmt.Fprintf(&b, "  join %d %s joined %s meeting %q left %s %q since_ms %d owed %s\n",
+			r.ID, r.Agent, at(r.JoinedAt), r.SessionID, at(r.LeftAt), r.LeaveReason, r.SinceMs, owed)
+	}
+	b.WriteString("the binds and ends of joins, as the rosters logged them:\n")
+	for _, line := range w.rec.lines() {
+		if strings.Contains(line, "listens to the meeting") || strings.Contains(line, "joined the meeting") || strings.Contains(line, "in the meeting") {
+			fmt.Fprintf(&b, "  %s\n", strings.TrimSpace(line))
+		}
+	}
+	b.WriteString("the pointers Envoy stored, in order:\n")
+	stored := w.e.pointers()
+	for i := range stored {
+		p := &stored[i]
+		fmt.Fprintf(&b, "  order %d at %s to %s join %d of %s over (%d,%d] %d lines ended %v answered %v held %v\n",
+			p.order, at(p.at), p.agent, p.join, p.session, p.since, p.to, p.lines, p.ended, p.answered, p.held)
+	}
+	return b.String()
+}
+
+// worldsToRun is how many worlds run and the first one's seed.
+func worldsToRun(t *testing.T) (count, from int) {
+	count, from = 50, 1
+	for name, v := range map[string]*int{"GW_RANDOM_WORLDS": &count, "GW_RANDOM_WORLDS_FROM": &from} {
+		if s := os.Getenv(name); s != "" {
+			n, err := strconv.Atoi(s)
+			if err != nil || n < 1 {
+				t.Fatalf("%s=%q is no positive whole number", name, s)
+			}
+			*v = n
+		}
+	}
+	return count, from
+}
+
+// runWorld runs the world of seed and gives back its problems, its record,
+// its timeline, and how many meetings it held, how many it refined and how
+// many pointers Envoy stored.
+func runWorld(t *testing.T, seed int) (problems, record []string, timeline string, meetings, refined, pointers int) {
+	rng := rand.New(rand.NewPCG(uint64(seed), 1))
+	rig := newJoinRig(t, "")
+	rig.clock.Advance(3 * time.Hour)
+	f := &worldFaults{seed: uint64(seed), made: map[string]uint64{}}
+	rec := &worldRecord{now: rig.clock.Now}
+	e := &worldEnvoy{f: f, rec: rec, now: rig.clock.Now, live: map[string]bool{}, away: map[string][]awaySpan{}, left: map[string]bool{}, byKey: map[string]*storedPointer{}}
+	w := &world{
+		t: t, seed: seed, rig: rig, f: f, rec: rec, e: e, rng: rng, gone: &atomic.Bool{},
+		byID: map[string]*worldMeeting{}, newest: map[string]uint64{}, joins: map[string]*worldJoin{},
+		next: rig.clock.Now().Add(time.Minute), seen: map[string]bool{},
+	}
+	w.cfg = rig.roster.cfg
+	w.cfg.Logf = rec.logf
+	rig.roster = w.newRoster()
+	agents := []string{"a1", "a2", "a3"}
+	for _, a := range agents {
+		e.live[a] = true
+	}
+	for range 160 {
+		w.step(agents)
+	}
+	w.act("settle", 2*worldStepBound, w.settle)
+	w.act("the checks after four good rounds", worldStepBound, w.checkEnd)
+	for _, m := range w.meetings {
+		if !m.failedStart {
+			meetings++
+		}
+		if m.refined {
+			refined++
+		}
+	}
+	return w.problems, rec.lines(), w.timeline(), meetings, refined, len(e.pointers())
+}
+
+// TestRandomWorldsKeepTheRostersRules fails if any random world breaks a rule
+// the world checks (the comment at the top of this file). Each problem names
+// its kind; the test's log ends with each kind and the seeds of the worlds
+// that reached it. A seed is reproduced by running that seed alone:
+// GW_RANDOM_WORLDS_FROM=<seed> GW_RANDOM_WORLDS=1 GW_RANDOM_WORLDS_LOG=1.
+func TestRandomWorldsKeepTheRostersRules(t *testing.T) {
+	runParallel(t)
+	count, from := worldsToRun(t)
+	kinds := map[string][]int{}
+	var meetings, refined, pointers int
+	for seed := from; seed < from+count; seed++ {
+		t.Run(fmt.Sprintf("seed-%d", seed), func(t *testing.T) {
+			problems, record, timeline, m, r, p := runWorld(t, seed)
+			meetings, refined, pointers = meetings+m, refined+r, pointers+p
+			if len(problems) == 0 {
+				return
+			}
+			for _, p := range problems {
+				kind, _, _ := strings.Cut(p, ":")
+				if !slices.Contains(kinds[kind], seed) {
+					kinds[kind] = append(kinds[kind], seed)
+				}
+			}
+			t.Errorf("seed %d broke the roster's rules:\n%s\nwhat happened in it:\n%s", seed, strings.Join(problems, "\n"), timeline)
+			if os.Getenv("GW_RANDOM_WORLDS_LOG") != "" {
+				t.Logf("the world of seed %d:\n%s", seed, strings.Join(record, "\n"))
+			}
+		})
+	}
+	t.Logf("%d worlds from seed %d: %d meetings (%d refined), %d pointers stored", count, from, meetings, refined, pointers)
+	for _, kind := range slices.Sorted(maps.Keys(kinds)) {
+		t.Logf("KIND %s: %d worlds, seeds %v", kind, len(kinds[kind]), kinds[kind])
+	}
+}
+
+// TestTheSealedHookRefusesAMeetingWhoseJoinIsStillOpen fails if the sealed
+// hook reports a meeting's lines sealed while a join of that meeting is
+// open. The manager runs the hook only after the meeting's end is written
+// (session.Manager.endSession), and the hook's sweep ends every open join of
+// an ended meeting first, so the random worlds never reach the hook's own
+// check of the open joins, and cutting it changed none of them. Here the
+// meeting still records when the hook runs: the one state in which that
+// check, and nothing before it, refuses the hook.
+func TestTheSealedHookRefusesAMeetingWhoseJoinIsStillOpen(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	rig.record("m1")
+	rig.join("agent-1")
+	rig.say("m1", "a line")
+	open, err := rig.store.OpenJoinedAgents()
+	if err != nil || len(open) != 1 || open[0].SessionID != "m1" {
+		t.Fatalf("control: the open joins are %+v (%v), want agent-1's, bound to m1", open, err)
+	}
+	if err := rig.roster.SessionSealed("m1"); err == nil {
+		t.Fatal("the sealed hook reported the lines of m1 sealed while the join of agent-1 to it is open")
+	}
+}
+
+// TestARaiseKeepsALastPointerWhoseRangeTheLivePointerDoesNotBegin fails if a
+// live pointer that lands late raises a last pointer whose range it does not
+// begin. A raise moves the last pointer's start to the live pointer's end
+// and takes the live pointer's count off it (raiseOwedLocked), which is
+// right only for the last pointer the end wrote from the same cursor: one
+// already raised past a later pointer, or written for a later meeting,
+// begins elsewhere, and raising it again drops the lines between the two
+// starts from every pointer the agent will ever get.
+//
+// The random worlds reach no such landing, so cutting the guard changed none
+// of them (R6's control m-guard941). Here the state is built in the store
+// and raiseOwedLocked is called on it.
+func TestARaiseKeepsALastPointerWhoseRangeTheLivePointerDoesNotBegin(t *testing.T) {
+	runParallel(t)
+	for _, c := range []struct {
+		name string
+		owed storage.OwedPointer
+	}{
+		{"the last pointer was raised past a later live pointer", storage.OwedPointer{SinceMs: 100, ToMs: 200, Lines: 2}},
+		{"the last pointer ends before the live pointer does", storage.OwedPointer{SinceMs: 0, ToMs: 40, Lines: 1}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rig := newJoinRig(t, "")
+			rig.record("m1")
+			rig.join("agent-1")
+			join := rig.openJoin("agent-1")
+			rig.endWrite("m1")
+			if err := rig.store.EndJoinedAgent(join.ID, rig.clock.Now(), storage.LeaveMeetingEnded, &c.owed); err != nil {
+				t.Fatal(err)
+			}
+			// A live pointer of the same join and meeting, landing after the
+			// end wrote the last pointer: it begins at the cursor the join
+			// had before the owed range above.
+			landed := &work{p: pointer{join: join.ID, agent: "agent-1", sessionID: "m1", since: 0, to: 50, lines: 1}}
+			rig.roster.mu.Lock()
+			rig.roster.raiseOwedLocked(landed)
+			rig.roster.mu.Unlock()
+			owed, err := rig.store.JoinedAgentsOwedAPointer()
+			if err != nil || len(owed) != 1 || owed[0].Owed == nil {
+				t.Fatalf("the joins owed a last pointer are %+v (%v), want agent-1's", owed, err)
+			}
+			if *owed[0].Owed != c.owed {
+				t.Errorf("the last pointer of agent-1 is (%d,%d] %d lines; the live pointer over (0,50] does not begin its range, so it must stay (%d,%d] %d lines",
+					owed[0].Owed.SinceMs, owed[0].Owed.ToMs, owed[0].Owed.Lines, c.owed.SinceMs, c.owed.ToMs, c.owed.Lines)
+			}
+		})
+	}
+}
+
+// unansweredRegistry is the rig's Envoy with a registry that does not
+// answer while refusing is set; sends go through.
+type unansweredRegistry struct {
+	*joinEnvoy
+	refusing atomic.Bool
+}
+
+func (u *unansweredRegistry) Lookup(ctx context.Context, id string) (envoy.SessionInfo, error) {
+	if u.refusing.Load() {
+		return envoy.SessionInfo{}, errors.New("the registry did not answer")
+	}
+	return u.joinEnvoy.Lookup(ctx, id)
+}
+
+// TestAJoinThatWaitsPastARefinementIsToldTheMeetingsLines fails if a join
+// that waits through a whole meeting, because the registry does not answer
+// for its agent until the meeting has ended and been refined, is never told
+// the lines the room spoke. It is the order seed 304 of the random worlds
+// reached, written out so that it does not depend on that world's draws.
+// The agent was read as gone once, an hour after it was last seen, which
+// ended its first join; it comes back and joins again while nothing
+// records, and from then on the registry does not answer for it, so the
+// roster still holds the answer that it is gone. The meeting records five
+// lines and ends, its sealed hook runs and its refinement replaces the
+// lines, and only then does the registry answer. Each line the room spoke
+// must be in some pointer to the agent; a last pointer that names only the
+// refined line leaves the agent no pointer to the meeting's own lines.
+func TestAJoinThatWaitsPastARefinementIsToldTheMeetingsLines(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	registry := &unansweredRegistry{joinEnvoy: rig.envoy}
+	cfg := rig.roster.cfg
+	cfg.Envoy = registry
+	rig.roster = NewJoinedAgents(&cfg)
+	rig.join("agent-1")
+	rig.envoy.gone("agent-1", rig.clock.Now().Add(-2*time.Hour))
+	rig.round()
+	if open, err := rig.store.OpenJoinedAgents(); err != nil || len(open) != 0 {
+		t.Fatalf("control: after a round read agent-1 gone the open joins are %+v (%v), want none", open, err)
+	}
+	registry.refusing.Store(true)
+	rig.clock.Advance(time.Minute)
+	rig.join("agent-1")
+	rig.record("m1")
+	var spoken []int64
+	for range 5 {
+		spoken = append(spoken, rig.say("m1", "a line"))
+		rig.clock.Advance(20 * time.Second)
+		rig.round()
+	}
+	rig.endWrite("m1")
+	if err := rig.roster.SessionSealed("m1"); err != nil {
+		t.Logf("the sealed hook of m1: %v", err)
+	}
+	rig.roster.SessionEnded(context.Background(), "m1")
+	rig.refine("m1")
+	registry.refusing.Store(false)
+	for range 4 {
+		rig.clock.Advance(time.Minute)
+		rig.round()
+	}
+	sent := rig.envoy.to("agent-1")
+	var ranges []string
+	unnamed := 0
+	for _, ms := range spoken {
+		named := false
+		for i := range sent {
+			p := &sent[i]
+			since, _ := strconv.ParseInt(p.field("since"), 10, 64)
+			to, _ := strconv.ParseInt(p.field("to_ms"), 10, 64)
+			named = named || (p.field("session") == "m1" && since < ms && ms <= to)
+		}
+		if !named {
+			unnamed++
+		}
+	}
+	for i := range sent {
+		ranges = append(ranges, fmt.Sprintf("(%s,%s] %s lines ended %s", sent[i].field("since"), sent[i].field("to_ms"), sent[i].field("lines"), sent[i].field("ended")))
+	}
+	if unnamed > 0 {
+		t.Errorf("%d of the %d lines the room spoke in m1 (%v) are in no pointer to agent-1; it got %d: %s", unnamed, len(spoken), spoken, len(sent), strings.Join(ranges, "; "))
+	}
+}
