@@ -813,8 +813,9 @@ func TestAWakeWritesHowManyResultsItTold(t *testing.T) {
 				if got := told(r); !slices.Equal(got, want) {
 					t.Fatalf("the wake wrote %q, want %q", got, want)
 				}
-				if !keeps {
-					return
+				failed := "open the voice" // the opening tells it
+				if keeps {
+					failed = "tell the voice"
 				}
 				c.mu.Lock()
 				c.contextError = "held"
@@ -822,10 +823,13 @@ func TestAWakeWritesHowManyResultsItTold(t *testing.T) {
 					c.contextError = "Build 0"
 				}
 				c.mu.Unlock()
+				r.voice.mu.Lock()
+				r.voice.openErr = errors.New("no session")
+				r.voice.mu.Unlock()
 				r.quiet()
 				r.hear("Wispr, go ahead", true)
 				eventually(t, "the failed telling", func() bool {
-					return slices.ContainsFunc(r.logsNow(), func(line string) bool { return strings.Contains(line, "tell the voice") })
+					return slices.ContainsFunc(r.logsNow(), func(line string) bool { return strings.Contains(line, failed) })
 				})
 				if got := told(r); !slices.Equal(got, want) {
 					t.Errorf("a wake that could not tell its voice wrote %q", got[len(want):])
