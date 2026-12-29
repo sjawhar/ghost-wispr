@@ -192,8 +192,8 @@ func TestBlockedAnnouncementMarkerDoesNotBlockVoiceOff(t *testing.T) {
 	// The announcement's answer sound plays out while the marker write stays
 	// blocked, so that voice-off cuts none and the sound logs once.
 	r.waitSounds()
-	if r.count("answer_chime") != 1 {
-		t.Fatal("control: the announcement's answer sound did not play once")
+	if n := r.count("answer_chime"); n != 1 {
+		t.Fatalf("the announcement played %d answer sounds, want one", n)
 	}
 	enabled.Store(false)
 	stopped := make(chan struct{})

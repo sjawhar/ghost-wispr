@@ -254,33 +254,37 @@ func TestLoopsClosedUnderAStalledJournalLeaveNoGoroutine(t *testing.T) {
 	if took := time.Since(start); took > loopCloseWait+time.Second {
 		t.Fatalf("20 loops took %v to close beside each other, past loopCloseWait of %v", took, loopCloseWait)
 	}
-	// A goroutine made since before is one the loops left, but for one that
-	// only returns: Close returns once each goroutine of its loop has counted
-	// itself out (loopGoroutines.exit), and wg.Wait once each of wg's has
-	// called Done, a few instructions before it returns. Wait for those; any
-	// other fails at once. A goroutine that the held write holds never
-	// returns before this check, since the write returns only at letGo,
-	// which runs after it.
+	// A goroutine made since before that runs code of this module, but for a
+	// loop goroutine's way out, or that code of this module other than spawn
+	// made, is one the loops left (leftBehind): it fails at once. Any other
+	// only returns or waits in the standard library: Close returns once each
+	// goroutine of its loop has counted itself out (loopGoroutines.exit), and
+	// wg.Wait once each of wg's has called Done, a few instructions before it
+	// returns. Wait for those up to testWait, and then fail, so a goroutine
+	// left for good always fails. This cannot see a standard function given
+	// straight to spawn that returns late but within testWait. A goroutine
+	// that the held write holds never returns before this check, since the
+	// write returns only at letGo, which runs after it.
 	for deadline := time.Now().Add(testWait); ; time.Sleep(time.Millisecond) {
-		var left, returning []string
+		var left, waiting []string
 		for id, stack := range goroutineStacks() {
 			if _, old := before[id]; old {
 				continue
 			}
-			if onlyReturns(stack) {
-				returning = append(returning, stack)
-			} else {
+			if leftBehind(stack) {
 				left = append(left, stack)
+			} else {
+				waiting = append(waiting, stack)
 			}
 		}
 		if len(left) > 0 {
 			t.Fatalf("20 loops closed under a stalled journal left goroutines behind (%d):\n\n%s", len(left), strings.Join(left, "\n\n"))
 		}
-		if len(returning) == 0 {
+		if len(waiting) == 0 {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("goroutines that only return had not returned after %v (%d):\n\n%s", testWait, len(returning), strings.Join(returning, "\n\n"))
+			t.Fatalf("20 loops closed under a stalled journal left goroutines behind, in the standard library after %v (%d):\n\n%s", testWait, len(waiting), strings.Join(waiting, "\n\n"))
 		}
 	}
 }
@@ -302,30 +306,42 @@ func goroutineStacks() map[string]string {
 	return stacks
 }
 
-// onlyReturns reports whether stack, one goroutine's as runtime.Stack writes
-// it, holds nothing but the goroutine's return: no frame but runtime and sync
-// ones, loopGoroutines' exit and the goroutine that spawn starts. It goes by
-// the frames' names, and errs towards a failure: a frame renamed is any other
-// frame, so a rename makes a right unit fail the test, not a broken one pass.
-func onlyReturns(stack string) bool {
+// leftBehind reports whether stack, one goroutine's as runtime.Stack writes
+// it, holds a frame of this module other than a loop goroutine's way out
+// (loopGoroutines' exit and idleIfDoneLocked, and the function that spawn
+// starts, with the call it defers), or was created by a function of this
+// module other than spawn. The package's only other go statement starts the
+// process's journal worker, which runs before the loops. It goes by the
+// functions' names, and errs towards a failure: a renamed way out or spawn
+// is any other function of the module, so a rename makes a right unit fail
+// the test, not a broken one pass.
+func leftBehind(stack string) bool {
+	const module = "github.com/sjawhar/ghost-wispr/"
+	const way = module + "internal/voice.(*loopGoroutines)."
 	for _, line := range strings.Split(stack, "\n")[1:] { // [0] is "goroutine N [state]:"
-		if line == "" || strings.HasPrefix(line, "\t") || strings.HasPrefix(line, "created by ") {
+		if line == "" || strings.HasPrefix(line, "\t") {
 			continue
 		}
-		args := strings.LastIndexByte(line, '(')
-		if args < 0 {
-			return false
+		if by, ok := strings.CutPrefix(line, "created by "); ok {
+			by, _, _ = strings.Cut(by, " in goroutine ")
+			if strings.HasPrefix(by, module) && by != way+"spawn" {
+				return true
+			}
+			continue
 		}
-		switch fn := line[:args]; {
-		case strings.HasPrefix(fn, "runtime."), strings.HasPrefix(fn, "sync."):
-		case strings.HasSuffix(fn, "/voice.(*loopGoroutines).exit"),
-			strings.HasSuffix(fn, "/voice.(*loopGoroutines).idleIfDoneLocked"),
-			strings.HasSuffix(fn, "/voice.(*loopGoroutines).spawn.func1"):
+		fn := line
+		if args := strings.LastIndexByte(line, '('); args >= 0 {
+			fn = line[:args]
+		}
+		switch {
+		case !strings.HasPrefix(fn, module):
+		case fn == way+"exit", fn == way+"idleIfDoneLocked",
+			fn == way+"spawn.func1", strings.HasPrefix(fn, way+"spawn.func1."):
 		default:
-			return false
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 // stallFull holds the process's journal worker in a write of a, until
