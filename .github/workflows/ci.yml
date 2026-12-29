@@ -147,6 +147,12 @@ jobs:
       - name: Vet the build without the listener
         run: go vet ./...
 
+      # What an agent with the recorder's skill (.opencode/skills/ghost-wispr) must do, graded from
+      # the committed model runs: no model is called (README, "Skill evals"). -v names each eval and
+      # says how many runs were graded. The flags are the Test step's, which then reuses the build.
+      - name: Skill evals
+        run: go test -race -tags kws -count=1 -v ./tools/skillevals/
+
       # go test runs as many packages at once, and as many parallel tests in each, as the runner
       # has CPUs; the first line says how many.
       - name: Test

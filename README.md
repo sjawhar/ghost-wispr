@@ -900,6 +900,8 @@ What the voice hears, and where the room's words go:
   the request, at most 300 characters of what the room said, and the recording session's id and
   time range. Envoy keeps messages for 72 hours. The agent reads the message with its own model, so
   the message also reaches that model's vendor.
+- An agent that joined a meeting gets pointers from the unit through Envoy, which name the new lines
+  and hold no words. It reads the lines from the unit's API.
 - A person's message to the voice through Dispatch arrives as the words they typed, and becomes a
   held result as an agent's answer does: it goes where held results go, to the voice's model when
   a session opens and at each wake, and Wispr says it in the room when someone asks for it. One
@@ -1277,6 +1279,30 @@ cd web && npm test
 # Frontend dev server (with hot reload, proxies API to :8080)
 cd web && npm run dev
 ```
+
+### Skill evals
+
+Agents use the recorder through the skill in `.opencode/skills/ghost-wispr`. Its `evals/` directory
+holds what an agent with the skill must do: `evals.json` has prompts, the messages that follow them
+and the expected results, over the invented meetings in `evals/files`, and `trigger-evals.json` has
+the requests that must load the skill, or must not. CI calls no model. It grades the model runs
+committed in `tools/skillevals/testdata/runs` against the evals, and fails when a run misses what an
+eval expects, when an eval has no run, when a run is of another model than the command's default, or
+when the skill (`SKILL.md` or a file in `references/`) or an eval's prompt, messages or meetings
+changed after its runs were recorded. Record them again with a model:
+
+```bash
+# ANTHROPIC_BASE_URL and ANTHROPIC_AUTH_TOKEN, or ANTHROPIC_API_KEY, name the model provider.
+# It records only what is out of date; -only 15,20,triggers names evals. When the provider refuses
+# calls for its rate limit, the command waits and tries again; -parallel 1 makes fewer at once.
+go run ./tools/skillevals
+
+# Grade the recorded runs, as CI does
+go test ./tools/skillevals
+```
+
+A run that fails shows a fault in the skill or in the eval. Correct that, then record again: do not
+record the same text until it passes.
 
 ## License
 

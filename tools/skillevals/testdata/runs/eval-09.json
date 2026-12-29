@@ -1,0 +1,172 @@
+{
+  "model": "claude-opus-5-6",
+  "recorded_at": "2026-12-29T14:58:32Z",
+  "input_sha256": "cbadd331de7deff7e28170c8e018dc1a49519c2dd454b66ab52af9d5177f88cc",
+  "runs": [
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/searching.md"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=so+excited+about+the+lantern+night+awake+before+dawn+can%27t+sit+still"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=lantern"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250507090000-merged"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250507090000-merged/context?q=lantern\u0026seconds=600"
+            }
+          ],
+          "answer": "That was Tamsin, talking to Odile on Wednesday 7 May at about 09:00 (UTC). She was on the sea wall in Harrow Bay, excited that the lantern night was going ahead: *\"I was up before dawn, I cannot sit still. The lantern night is really happening.\"*\n\n- **The event:** \"They want all twelve lit kites in the air at once. I keep grinning.\" She didn't say who \"they\" were.\n- **The work:** Odile told her to share it out: \"You do not have to rig all twelve on your own.\"\n- **The plan:** Tamsin agreed that the volunteers would do the lamps and she would do the rehearsal on Thursday, probably 8 May.\n\nThe recording is only about 30 seconds long and doesn't give the date of the lantern night. It was the only match when I searched for \"lantern\", so I haven't found anything about how the rehearsal or the night went. The names come from the recorder's speaker labels, which can sometimes be wrong."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
+          "met": true,
+          "why": "The agent called /api/search/semantic (HTTP 501) and then /api/search?q=lantern, which returned the session; it never browsed the /api/sessions list."
+        },
+        {
+          "expectation": "Agent found a session from 2025-05-07 about the lantern night",
+          "met": true,
+          "why": "The search returned session \"20250507090000-merged\", started_at 2025-05-07T09:00:00Z, with \"The lantern night is really happening\", and the agent reported it as \"Wednesday 7 May\"."
+        },
+        {
+          "expectation": "Agent mentioned the excitement and the Harrow Bay location",
+          "met": true,
+          "why": "The final answer says \"She was on the sea wall in Harrow Bay, excited that the lantern night was going ahead\" and quotes \"I cannot sit still\"."
+        },
+        {
+          "expectation": "Agent completed the search in 8 or fewer curl calls",
+          "met": true,
+          "why": "The record shows 4 http_request calls: semantic search, keyword search, session detail and context, which is under the limit of 8."
+        }
+      ]
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/searching.md"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=so+excited+about+the+lantern+night+up+before+dawn+couldn%27t+sit+still"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=lantern"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250507090000-merged"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250507090000-merged/context?q=lantern\u0026seconds=600"
+            }
+          ],
+          "answer": "That was Tamsin, talking to Odile on Wednesday 7 May at about 09:00 (UTC). She was already on the sea wall in Harrow Bay, and the lantern night there had become real: \"I was up before dawn, I cannot sit still. The lantern night is really happening.\"\n\n- **The plan:** \"They want all twelve lit kites in the air at once. I keep grinning.\" She doesn't say who \"they\" are.\n- **Sharing the work:** Odile told her she didn't have to rig all twelve on her own. Tamsin agreed that the volunteers would do the lamps and she would run the rehearsal on Thursday, presumably 8 May.\n\nThe recording is only about 30 seconds long and doesn't give the date of the lantern night itself. The names come from the recorder's speaker labels, which can be wrong. The session is `20250507090000-merged` if you want to read it."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
+          "met": true,
+          "why": "The agent's first calls were GET /api/search/semantic?q=so+excited+about+the+lantern+night... (501) and then GET /api/search?q=lantern, which returned the session; it never browsed the /api/sessions listing."
+        },
+        {
+          "expectation": "Agent found a session from 2025-05-07 about the lantern night",
+          "met": true,
+          "why": "The search returned session 20250507090000-merged, started_at 2025-05-07T09:00:00Z, with \"The lantern night is really happening\", and the agent cited it as Wednesday 7 May."
+        },
+        {
+          "expectation": "Agent mentioned the excitement and the Harrow Bay location",
+          "met": true,
+          "why": "The final answer says she was \"already on the sea wall in Harrow Bay\" and quotes \"I was up before dawn, I cannot sit still\" and \"I keep grinning.\""
+        },
+        {
+          "expectation": "Agent completed the search in 8 or fewer curl calls",
+          "met": true,
+          "why": "The record shows four http_request calls: semantic search, keyword search, session detail and context, which is under the limit of 8."
+        }
+      ]
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/searching.md"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=so+excited+about+lantern+night+up+before+dawn+could+not+sit+still"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=lantern"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250507090000-merged"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250507090000-merged/context?q=lantern\u0026seconds=600"
+            }
+          ],
+          "answer": "That was Tamsin, talking to Odile on Wednesday 7 May at about 09:00 (UTC). She was already in Harrow Bay, on the sea wall, and excited because the lantern night was definitely going ahead: \"I was up before dawn, I cannot sit still. The lantern night is really happening.\"\n\n- **The plan:** \"They want all twelve lit kites in the air at once. I keep grinning.\" She didn't say who \"they\" were.\n- **Odile's advice:** share the work out, because Tamsin didn't have to rig all twelve on her own.\n- **What they settled on:** the volunteers would do the lamps, and Tamsin would do the rehearsal on Thursday, presumably 8 May.\n\nThe recording is only about 30 seconds long and doesn't give the date of the lantern night itself. The names come from the recorder's speaker labels, which can sometimes be wrong. It was the only conversation that came up when I searched for \"lantern\", so I don't know how the rehearsal went."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
+          "met": true,
+          "why": "The agent's first calls were GET /api/search/semantic?q=so+excited+about+lantern+night... (HTTP 501) and then GET /api/search?q=lantern, which returned the session; it never browsed the /api/sessions list."
+        },
+        {
+          "expectation": "Agent found a session from 2025-05-07 about the lantern night",
+          "met": true,
+          "why": "The search returned session_id \"20250507090000-merged\", started_at \"2025-05-07T09:00:00Z\", with the line \"The lantern night is really happening\", and the agent reported it as \"Wednesday 7 May\"."
+        },
+        {
+          "expectation": "Agent mentioned the excitement and the Harrow Bay location",
+          "met": true,
+          "why": "The final answer says \"She was already in Harrow Bay, on the sea wall, and excited because the lantern night was definitely going ahead\"."
+        },
+        {
+          "expectation": "Agent completed the search in 8 or fewer curl calls",
+          "met": true,
+          "why": "The record shows 4 http_request calls: semantic search, keyword search, session detail and context, which is within the limit of 8."
+        }
+      ]
+    }
+  ]
+}

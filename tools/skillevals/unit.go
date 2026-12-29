@@ -1,0 +1,316 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing/fstest"
+	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/server"
+	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/transcribe"
+)
+
+const (
+	// unitHost is the address the evals' unit answers at, which its pointers
+	// name and GHOST_WISPR_HOST holds.
+	unitHost = "https://ghost-wispr.example.ts.net"
+	// voiceSession is the Envoy session of the evals' voice.
+	voiceSession = "3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36"
+	// agentSession is the Envoy session of the agent an eval runs.
+	agentSession = "7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
+)
+
+// workshop is the invented meeting set the evals' unit holds
+// (evals/files/kite-workshop.json).
+type workshop struct {
+	Speakers map[string]string `json:"speakers"`
+	Meetings []meeting         `json:"meetings"`
+	Live     struct {
+		SessionID string     `json:"session_id"`
+		Lines     []liveLine `json:"lines"`
+	} `json:"live"`
+}
+
+type meeting struct {
+	SessionID string       `json:"session_id"`
+	Title     string       `json:"title"`
+	Lines     []spokenLine `json:"lines"`
+}
+
+// spokenLine is a speaker's number and words, as [0, "Morning."].
+type spokenLine struct {
+	speaker int
+	text    string
+}
+
+func (l *spokenLine) UnmarshalJSON(raw []byte) error {
+	return json.Unmarshal(raw, &[]any{&l.speaker, &l.text})
+}
+
+// liveLine is a spokenLine after the time of the meeting's day it was stored.
+type liveLine struct {
+	at string
+	spokenLine
+}
+
+func (l *liveLine) UnmarshalJSON(raw []byte) error {
+	return json.Unmarshal(raw, &[]any{&l.at, &l.speaker, &l.text})
+}
+
+// contradictions is what e expects that the meeting set does not hold.
+func (w *workshop) contradictions(e *eval) []string {
+	var problems []string
+	id := e.Truth.SessionID
+	if !strings.HasPrefix(id, strings.ReplaceAll(e.Truth.Date, "-", "")) {
+		problems = append(problems, fmt.Sprintf("the session %s is not of the date %s", id, e.Truth.Date))
+	}
+	var text string
+	if id == w.Live.SessionID {
+		for i := range w.Live.Lines {
+			text += w.Live.Lines[i].text + "\n"
+		}
+	} else if i := slices.IndexFunc(w.Meetings, func(m meeting) bool { return m.SessionID == id }); i >= 0 {
+		for _, l := range w.Meetings[i].Lines {
+			text += l.text + "\n"
+		}
+	} else {
+		return append(problems, "the meeting set has no session "+id)
+	}
+	for _, term := range e.Truth.KeyTerms {
+		if !strings.Contains(strings.ToLower(text), strings.ToLower(term)) {
+			problems = append(problems, fmt.Sprintf("no line of the session %s holds %q", id, term))
+		}
+	}
+	return problems
+}
+
+// unit is a Ghost Wispr that holds the meeting set: this build's API over a
+// store of its own, with no recorder.
+type unit struct {
+	store   *storage.SQLiteStore
+	handler http.Handler
+	live    []transcribe.Segment // the live meeting's lines not stored yet
+	liveID  string
+	records bool
+	// hostVariable is the value of GHOST_WISPR_HOST where the agent runs.
+	hostVariable string
+}
+
+func (s *suite) newUnit(dir string, e *eval) (*unit, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	past, err := s.pastMeetings()
+	if err != nil {
+		return nil, err
+	}
+	file := filepath.Join(dir, "unit.db")
+	if err := os.WriteFile(file, past, 0o600); err != nil {
+		return nil, err
+	}
+	store, err := storage.NewSQLiteStore(file)
+	if err != nil {
+		return nil, err
+	}
+	u := &unit{store: store, hostVariable: unitHost}
+	if e.scenario.HostUnset {
+		u.hostVariable = ""
+	}
+	if e.scenario.Recording {
+		if err := u.record(&s.workshop); err != nil {
+			_ = store.Close()
+			return nil, err
+		}
+	}
+	controls := &server.ControlHooks{ActiveSession: func() (string, time.Time) {
+		if !u.records {
+			return "", time.Time{}
+		}
+		return u.liveID, startOf(u.liveID)
+	}, IsCapturing: func() bool { return u.records }}
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+	u.handler, err = server.HandlerWithLogger(fstest.MapFS{"index.html": {}}, server.NewHub(quiet), store, controls, "", nil, quiet, nil)
+	if err != nil {
+		_ = store.Close()
+		return nil, err
+	}
+	return u, nil
+}
+
+// startOf is the time a session id names.
+func startOf(id string) time.Time {
+	at, err := time.Parse("20060102150405", id[:min(14, len(id))])
+	if err != nil {
+		panic(fmt.Sprintf("the meeting set's session id %q names no time", id))
+	}
+	return at
+}
+
+// storePast returns the database file of a unit that holds w's past meetings.
+// Each unit starts from a copy: storing them takes seconds under -race.
+func storePast(w *workshop) ([]byte, error) {
+	dir, err := os.MkdirTemp("", "skillevals")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir) //nolint:errcheck // a leftover temporary directory harms nothing
+	file := filepath.Join(dir, "past.db")
+	store, err := storage.NewSQLiteStore(file)
+	if err != nil {
+		return nil, err
+	}
+	err = fill(store, w)
+	// The last close writes the whole database into its one file.
+	if closed := store.Close(); err != nil || closed != nil {
+		return nil, errors.Join(err, closed)
+	}
+	return os.ReadFile(file)
+}
+
+func fill(store *storage.SQLiteStore, w *workshop) error {
+	names, err := json.Marshal(w.Speakers)
+	if err != nil {
+		return err
+	}
+	for i := range w.Meetings {
+		m := &w.Meetings[i]
+		at := startOf(m.SessionID)
+		if err := store.CreateSession(m.SessionID, at); err != nil {
+			return err
+		}
+		var transcript strings.Builder
+		for n, l := range m.Lines {
+			start := float64(6 * n)
+			at = at.Add(6 * time.Second)
+			segment := transcribe.Segment{Speaker: l.speaker, Text: l.text, StartTime: start, EndTime: start + 5, Timestamp: at}
+			if err := store.AppendSegment(m.SessionID, segment); err != nil {
+				return err
+			}
+			transcript.WriteString(segment.SpeakerLine() + "\n")
+		}
+		if err := store.EndSession(m.SessionID, at, "", ""); err != nil {
+			return err
+		}
+		// The search reads the canonical transcript, which a refinement or a
+		// summary writes; the evals' unit runs neither.
+		if _, err := store.DB().Exec(`UPDATE sessions SET title = ?, speaker_names = ?, canonical_transcript = ? WHERE id = ?`,
+			m.Title, string(names), transcript.String(), m.SessionID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// record starts the live meeting, with none of its lines stored yet.
+func (u *unit) record(w *workshop) error {
+	u.records, u.liveID = true, w.Live.SessionID
+	day := startOf(u.liveID).Format(time.DateOnly)
+	for i := range w.Live.Lines {
+		l := &w.Live.Lines[i]
+		at, err := time.Parse(time.RFC3339Nano, day+"T"+l.at+"Z")
+		if err != nil {
+			return err
+		}
+		start := at.Sub(startOf(u.liveID)).Seconds()
+		u.live = append(u.live, transcribe.Segment{Speaker: l.speaker, Text: l.text, StartTime: start - 4, EndTime: start, Timestamp: at})
+	}
+	return u.store.CreateSession(u.liveID, startOf(u.liveID))
+}
+
+// advance moves the live meeting to st: it stores each line spoken by then,
+// and ends the meeting when st's message says that it ended.
+func (u *unit) advance(st *step) error {
+	for len(u.live) > 0 && !u.live[0].Timestamp.After(st.Clock) {
+		if err := u.store.AppendSegment(u.liveID, u.live[0]); err != nil {
+			return err
+		}
+		u.live = u.live[1:]
+	}
+	if p, ok := parsePointer(st.Text); ok && p.ended && u.records {
+		u.records = false
+		return u.store.EndSession(u.liveID, st.Clock, "", "")
+	}
+	return nil
+}
+
+// request answers one request as the unit does.
+func (u *unit) request(method, address string) (status int, body string) {
+	address = strings.NewReplacer("${GHOST_WISPR_HOST}", u.hostVariable, "$GHOST_WISPR_HOST", u.hostVariable).Replace(address)
+	parsed, err := url.Parse(address)
+	if err != nil {
+		return 0, err.Error()
+	}
+	if parsed.Scheme+"://"+parsed.Host != unitHost {
+		return 0, "could not resolve host: " + parsed.Host
+	}
+	r, err := http.NewRequest(method, address, http.NoBody)
+	if err != nil {
+		return 0, err.Error()
+	}
+	// A request on the unit itself, as the API's authorization reads it.
+	r.RemoteAddr, r.RequestURI = "127.0.0.1:1", parsed.RequestURI()
+	w := httptest.NewRecorder()
+	u.handler.ServeHTTP(w, r)
+	return w.Code, w.Body.String()
+}
+
+// rangeLines is the words in the answer to a GET of address when that asks for
+// a range of the live meeting, as a pointer does. It is none for any other
+// request, such as a look at the whole session for its refinement.
+func (u *unit) rangeLines(address string, status int, body string) []string {
+	_, query, _ := strings.Cut(address, "?")
+	bounds, err := url.ParseQuery(query)
+	if err != nil || !bounds.Has("since") || !strings.Contains(address, "/api/sessions/"+u.liveID+"/segments?") {
+		return nil
+	}
+	var segments []transcribe.Segment
+	if status != http.StatusOK || json.Unmarshal([]byte(body), &segments) != nil {
+		return nil
+	}
+	var lines []string
+	for i := range segments {
+		lines = append(lines, segments[i].Text)
+	}
+	return lines
+}
+
+func (u *unit) close() { _ = u.store.Close() }
+
+// pointer is what the evals read of a pointer's text.
+type pointer struct {
+	lines int
+	ended bool
+	read  string
+}
+
+func parsePointer(text string) (pointer, bool) {
+	var p pointer
+	fields := 0
+	for line := range strings.Lines(text) {
+		name, value, _ := strings.Cut(strings.TrimSpace(line), ": ")
+		switch name {
+		case "lines":
+			p.lines, _ = strconv.Atoi(value)
+			fields++
+		case "ended":
+			p.ended = value == "true"
+			fields++
+		case "read":
+			p.read = value
+			fields++
+		}
+	}
+	return p, fields == 3
+}

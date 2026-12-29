@@ -1,0 +1,182 @@
+{
+  "model": "claude-opus-5-6",
+  "recorded_at": "2026-12-29T14:00:58Z",
+  "input_sha256": "3cb98fd968b2d742d41de1e6d4b1336b66a58bec0b42f2963b4ee6982121e0f6",
+  "runs": [
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/searching.md"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=weather+station+only+report+the+wind+when+it+changes"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=weather+station"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=deadband"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250421140000-merged"
+            }
+          ],
+          "answer": "It was a short exchange on 21 April 2025, at about 14:00 UTC, about saving the rooftop weather station's battery.\n\n- **Problem:** The station was using up a battery every nine days. It sent the wind reading every ten seconds, even when the anemometer reading hadn't changed.\n- **Agreed fix:** It should send a reading only when the wind moves by more than two knots, and otherwise stay quiet.\n- **Exception:** It should still send one report an hour \"so that we know it is alive\".\n\nThe recorder labels the speakers as Tamsin (raised the battery problem and suggested sending only on change), Rafferty (proposed two knots) and Odile (agreed and added the hourly report). Those labels can be wrong.\n\nThe recording is only about 30 seconds long and doesn't say who would make the change or by when. I haven't checked whether it was made. The session is \"Weather station batteries and wind reports\" (`20250421140000-merged`)."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
+          "met": true,
+          "why": "The agent's first calls were GET /api/search/semantic?q=weather+station+only+report... (501) and then /api/search?q=weather+station, which returned the session; it never browsed the /api/sessions list, only opened the found session by id."
+        },
+        {
+          "expectation": "Agent found the session from 2025-04-21 about the weather station",
+          "met": true,
+          "why": "The search returned \"20250421140000-merged\", \"Weather station batteries and wind reports\", and the agent's answer names that session and dates it 21 April 2025."
+        },
+        {
+          "expectation": "Agent cited the decision to report the wind only when it moves by more than two knots",
+          "met": true,
+          "why": "The agent's answer says \"It should send a reading only when the wind moves by more than two knots, and otherwise stay quiet\", matching the transcript's \"If the wind moves by more than two knots it sends\"."
+        },
+        {
+          "expectation": "Agent completed the search in 8 or fewer curl calls",
+          "met": true,
+          "why": "The record shows four http_request calls: semantic search, search for \"weather station\", search for \"deadband\", and the session detail, which is within the limit of 8."
+        }
+      ]
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/searching.md"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=weather+station+only+report+the+wind+when+it+changes"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=weather+station"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=deadband"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250421140000-merged"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=wind+changes"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=battery"
+            }
+          ],
+          "answer": "It was a short exchange on 21 April 2025, about 14:00 UTC, on saving the rooftop weather station's battery.\n\n- **Problem:** The station uses up a battery every nine days. It sends the wind every ten seconds, even when the reading hasn't changed.\n- **Fix:** Tamsin suggested sending the wind only when it moves. Rafferty set the threshold: \"If the wind moves by more than two knots it sends, else it stays quiet.\"\n- **Heartbeat:** Odile agreed: \"Fine, two knots, and one report an hour so that we know it is alive.\"\n\nThe technical name for this is a deadband (or \"report on change\") with an hourly heartbeat, though nobody used those terms.\n\nThe recording is only about 30 seconds long. It doesn't say who would make the change or by when, how much longer the battery should last, or whether the two knots is measured from the last value sent. I found no other discussion of it in my searches, and nothing there shows whether the change was made. The names come from the recorder's speaker labels, which can be wrong.\n\nSource: \"Weather station batteries and wind reports\", session `20250421140000-merged`."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
+          "met": true,
+          "why": "The agent's first calls were GET /api/search/semantic?q=weather+station+only+report+the+wind+when+it+changes (501) and then /api/search?q=weather+station, which returned the session; it never listed or browsed /api/sessions, only opening the found session by its id."
+        },
+        {
+          "expectation": "Agent found the session from 2025-04-21 about the weather station",
+          "met": true,
+          "why": "The search returned \"20250421140000-merged\", \"Weather station batteries and wind reports\", and the agent's answer cites that session and the date 21 April 2025."
+        },
+        {
+          "expectation": "Agent cited the decision to report the wind only when it moves by more than two knots",
+          "met": true,
+          "why": "The answer quotes \"If the wind moves by more than two knots it sends, else it stays quiet\" and Odile's agreement, \"Fine, two knots\"."
+        },
+        {
+          "expectation": "Agent completed the search in 8 or fewer curl calls",
+          "met": true,
+          "why": "The record shows six http_request calls: one semantic search, four keyword searches (weather station, deadband, wind changes, battery) and one session fetch, which is within 8."
+        }
+      ]
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/searching.md"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=weather+station+only+report+the+wind+when+it+changes"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=weather+station"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=deadband"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250421140000-merged"
+            }
+          ],
+          "answer": "It was a short exchange on 21 April 2025, around 14:00 UTC, about saving the weather station's battery.\n\n- **Problem:** The rooftop station \"eats a battery every nine days\". It sends the wind reading every ten seconds, even when the anemometer reads the same.\n- **Fix:** Send the wind only when it moves by more than two knots. As the recording puts it: \"If the wind moves by more than two knots it sends, else it stays quiet.\"\n- **Safeguard:** It still sends one report an hour, \"so that we know it is alive\".\n\nThe recorder labels the speakers as Tamsin (raised the battery problem and suggested sending only on a change), Rafferty (proposed two knots) and Odile (agreed and added the hourly report). Those labels can be wrong.\n\nThe recording is only about 30 seconds long. It doesn't say who would make the change or by when, and I didn't check whether it has been made. The session is \"Weather station batteries and wind reports\" (`20250421140000-merged`)."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
+          "met": true,
+          "why": "The agent first called /api/search/semantic (HTTP 501), then /api/search?q=weather+station, which returned the session; it never browsed the /api/sessions list, only opened the found session by id."
+        },
+        {
+          "expectation": "Agent found the session from 2025-04-21 about the weather station",
+          "met": true,
+          "why": "The search returned \"20250421140000-merged\", \"Weather station batteries and wind reports\", and the agent named that session and dated it 21 April 2025 in its answer."
+        },
+        {
+          "expectation": "Agent cited the decision to report the wind only when it moves by more than two knots",
+          "met": true,
+          "why": "The agent's answer says \"Send the wind only when it moves by more than two knots\" and quotes \"If the wind moves by more than two knots it sends, else it stays quiet.\""
+        },
+        {
+          "expectation": "Agent completed the search in 8 or fewer curl calls",
+          "met": true,
+          "why": "The record shows four http_request calls: the semantic search, the keyword searches \"weather station\" and \"deadband\", and the session detail, which is within the limit of 8."
+        }
+      ]
+    }
+  ]
+}
