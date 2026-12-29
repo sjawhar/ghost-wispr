@@ -216,6 +216,54 @@ func TestADeletedMeetingEndsItsJoin(t *testing.T) {
 	}
 }
 
+// TestTheLastPointerOfAMeetingDeletedAfterItsEndReadsAsOneText fails unless
+// the last pointer of a meeting deleted after its end fixed a range of lines
+// reads exactly as below: it says the recorder session was deleted, and does
+// not tell the agent to read the lines that went with it, nor where their
+// refinement shows. A short meeting the end discards, or one a person deletes
+// before the pointer goes, is such a meeting. A meeting that is kept is the
+// control, with its own exact text. It breaks if pointerText tells the agent
+// of a deleted meeting to read its lines.
+func TestTheLastPointerOfAMeetingDeletedAfterItsEndReadsAsOneText(t *testing.T) {
+	runParallel(t)
+	for _, tc := range []struct {
+		name        string
+		deleted     bool
+		prose, tail string
+	}{
+		{"control: the meeting is kept", false,
+			"Ghost Wispr: the meeting sess-1 has ended, and your join with it. It stored 2 new lines since your last pointer. Read them; to hear a later meeting, join again.",
+			"The meeting's refinement replaces these lines and their times once. GET /api/sessions/sess-1 reports refinement_status."},
+		{"the meeting is deleted after its end", true,
+			"Ghost Wispr: the meeting sess-1 has ended, and your join with it. To hear a later meeting, join again.",
+			"The recorder session sess-1 was deleted, so it has no lines to read."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := newJoinRig(t, "")
+			rig.record("sess-1")
+			rig.join("agent-1")
+			rig.say("sess-1", "the bridge holds")
+			rig.clock.Advance(time.Millisecond)
+			last := rig.say("sess-1", "the hinge is cut")
+			rig.clock.Advance(time.Second)
+			rig.endWrite("sess-1")
+			rig.seal("sess-1")
+			if tc.deleted {
+				if _, err := rig.store.DeleteSession("sess-1", ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rig.roster.SessionEnded(context.Background(), "sess-1")
+
+			want := fmt.Sprintf("%s\nsession: sess-1\nsince: 0\nto_ms: %d\nlines: 2\nended: true\nread: https://unit.example.test/api/sessions/sess-1/segments?since=0&until=%d&reader=agent-1\n%s\n",
+				tc.prose, last, last, tc.tail)
+			if got := rig.onePointer("agent-1").text; got != want {
+				t.Errorf("the last pointer reads:\n%s\nwant exactly:\n%s", got, want)
+			}
+		})
+	}
+}
+
 // TestAnEndWhileTheEnvoySessionIsClosedSendsNothingYet fails if a meeting's
 // end tries its last pointer while the unit's Envoy session is closed. The
 // end's writes go whatever Envoy does; the send waits for the round after

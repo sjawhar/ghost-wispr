@@ -265,6 +265,47 @@ func TestAJoinIsRefusedWhileItsOldJoinCannotBeEnded(t *testing.T) {
 	}
 }
 
+// landAtTheEnd has a live pointer of sess-1 to agent-1 land once the meeting
+// has ended and its last range is fixed, so the last pointer is raised past
+// it (raiseOwedLocked). The store's call named fails while the pointer
+// lands; with "", none does. It returns the stored time of the meeting's
+// last line, which the live pointer did not name.
+func (r *joinRig) landAtTheEnd(call string) int64 {
+	r.t.Helper()
+	r.record("sess-1")
+	r.join("agent-1")
+	r.say("sess-1", "the bridge holds")
+	started, release := r.envoy.holdNextSend()
+	round := make(chan struct{})
+	go func() { defer close(round); r.round() }()
+	r.awaitSend(started, "the live pointer")
+	r.clock.Advance(time.Second)
+	tail := r.say("sess-1", "the hinge is cut")
+	r.endWrite("sess-1")
+	r.seal("sess-1")
+	if call != "" {
+		r.roster.cfg.Store = &failingStep{JoinedStore: r.rounds, call: call}
+	}
+	close(release)
+	<-round
+	r.roster.cfg.Store = r.rounds
+	return tail
+}
+
+// lastAfterLive fails the test unless stored is the live pointer and then
+// the last pointer from its to_ms to tail: the one line it did not name.
+func lastAfterLive(t *testing.T, stored []sentPointer, tail int64) {
+	t.Helper()
+	if len(stored) != 2 {
+		t.Fatalf("Envoy stored %d pointers, want the live one and the last:\n%s", len(stored), pointersOf(stored))
+	}
+	live, end := stored[0], stored[1]
+	if end.field("ended") != "true" || end.number(t, "since") != live.number(t, "to_ms") || end.number(t, "to_ms") != tail || end.number(t, "lines") != 1 {
+		t.Errorf("the last pointer is ended %q, since %d, to_ms %d, %d lines; want true, since %d (the live pointer's to_ms), to %d, 1 line:\n%s",
+			end.field("ended"), end.number(t, "since"), end.number(t, "to_ms"), end.number(t, "lines"), live.number(t, "to_ms"), tail, pointersOf(stored))
+	}
+}
+
 // TestAFailedRaiseOfALastPointerNamesNoLineTwice fails if a live pointer
 // Envoy stored while the meeting ended has its lines named again by the last
 // pointer because the write that moves the last pointer on failed. The raise
@@ -273,38 +314,130 @@ func TestAJoinIsRefusedWhileItsOldJoinCannotBeEnded(t *testing.T) {
 // is dropped.
 func TestAFailedRaiseOfALastPointerNamesNoLineTwice(t *testing.T) {
 	runParallel(t)
-	for name, fails := range map[string]bool{"control: the raise is written": false, "the raise's write fails": true} {
+	for name, call := range map[string]string{"control: the raise is written": "", "the raise's write fails": "raise"} {
 		t.Run(name, func(t *testing.T) {
 			rig := newJoinRig(t, "")
-			rig.record("sess-1")
-			rig.join("agent-1")
-			rig.say("sess-1", "the bridge holds")
-			started, release := rig.envoy.holdNextSend()
-			round := make(chan struct{})
-			go func() { defer close(round); rig.round() }()
-			rig.awaitSend(started, "the live pointer")
-			rig.clock.Advance(time.Second)
-			tail := rig.say("sess-1", "the hinge is cut")
-			rig.endWrite("sess-1")
-			rig.seal("sess-1")
-			if fails {
-				rig.roster.cfg.Store = &failingStep{JoinedStore: rig.rounds, call: "raise"}
-			}
-			close(release)
-			<-round
-			rig.roster.cfg.Store = rig.rounds
+			tail := rig.landAtTheEnd(call)
 			rig.roster.SessionEnded(context.Background(), "sess-1")
 			rig.clock.Advance(time.Minute)
 			rig.round()
 
+			lastAfterLive(t, rig.envoy.to("agent-1"), tail)
+		})
+	}
+}
+
+// TestARaiseWhoseWriteFailedIsWrittenByTheNextRound fails if a raise of a
+// last pointer whose write failed stays in memory alone, which a restart
+// loses: the next round writes it into the row (writeRaisesLocked), so the
+// unit that comes up after that round still sends the last pointer from the
+// live pointer's to_ms. Envoy refuses the last pointer in that round, so it
+// is still owed at the restart. The run where the first write goes through
+// is the control. It breaks if no round writes a raise held in memory.
+func TestARaiseWhoseWriteFailedIsWrittenByTheNextRound(t *testing.T) {
+	runParallel(t)
+	for name, call := range map[string]string{"control: the raise is written": "", "the raise's write fails": "raise"} {
+		t.Run(name, func(t *testing.T) {
+			rig := newJoinRig(t, "")
+			tail := rig.landAtTheEnd(call)
+			rig.envoy.fails(errEnvoyDown)
+			rig.clock.Advance(time.Minute)
+			rig.round()
+
+			after := rig.restart()
+			after.envoy.lives("agent-1", "agent agent-1")
+			after.round()
+			lastAfterLive(t, append(rig.envoy.to("agent-1"), after.envoy.to("agent-1")...), tail)
+		})
+	}
+}
+
+// TestALastPointerIsRaisedPastALivePointerNoReadCouldPlace fails if the last
+// pointer a meeting's end fixed names the lines of a live pointer Envoy
+// stored while the joins owed a last pointer could not be read. That read
+// says whether the pointer moved an open join's cursor on or raises a last
+// pointer already fixed; one that failed says neither, so the pointer is
+// kept until a read does (holdLandedLocked, raiseLandedLocked), and the end
+// hook's own send of the last pointer takes the raise. The run where the
+// read goes through is the control. It breaks if a pointer no read could be
+// placed against is dropped.
+func TestALastPointerIsRaisedPastALivePointerNoReadCouldPlace(t *testing.T) {
+	runParallel(t)
+	for name, call := range map[string]string{"control: the read goes through": "", "the read of what the joins are owed fails": "read"} {
+		t.Run(name, func(t *testing.T) {
+			rig := newJoinRig(t, "")
+			tail := rig.landAtTheEnd(call)
+			rig.roster.SessionEnded(context.Background(), "sess-1")
+			rig.clock.Advance(time.Minute)
+			rig.round()
+
+			lastAfterLive(t, rig.envoy.to("agent-1"), tail)
+		})
+	}
+}
+
+// TestARaiseOfALandedPointerIsWrittenByTheRoundThatMakesIt fails if the
+// raise a later read makes of a pointer no read could place stays in memory
+// alone, which a restart loses: the round that makes it writes it into the
+// row (writeRaisesLocked), so the unit that comes up after that round still
+// sends the last pointer from the live pointer's to_ms. Envoy refuses the
+// last pointer in that round, so it is still owed at the restart. The run
+// where the read goes through is the control.
+func TestARaiseOfALandedPointerIsWrittenByTheRoundThatMakesIt(t *testing.T) {
+	runParallel(t)
+	for name, call := range map[string]string{"control: the read goes through": "", "the read of what the joins are owed fails": "read"} {
+		t.Run(name, func(t *testing.T) {
+			rig := newJoinRig(t, "")
+			tail := rig.landAtTheEnd(call)
+			rig.envoy.fails(errEnvoyDown)
+			rig.clock.Advance(time.Minute)
+			rig.round()
+
+			after := rig.restart()
+			after.envoy.lives("agent-1", "agent agent-1")
+			after.round()
+			lastAfterLive(t, append(rig.envoy.to("agent-1"), after.envoy.to("agent-1")...), tail)
+		})
+	}
+}
+
+// TestALivePointerNoReadCouldPlaceNamesItsLinesOnce fails if the next live
+// pointer of a join names the lines of one Envoy stored while the open joins
+// could not be read: that read says where the join's next range starts, and
+// one that failed must not lose the range the stored pointer named. The
+// cursor is written as soon as the pointer lands (holdLandedLocked). The run
+// where the read goes through is the control.
+func TestALivePointerNoReadCouldPlaceNamesItsLinesOnce(t *testing.T) {
+	runParallel(t)
+	for name, call := range map[string]string{"control: the read goes through": "", "the read of the open joins fails": "open"} {
+		t.Run(name, func(t *testing.T) {
+			rig := newJoinRig(t, "")
+			rig.record("sess-1")
+			rig.join("agent-1")
+			first := rig.say("sess-1", "the bridge holds")
+			started, release := rig.envoy.holdNextSend()
+			round := make(chan struct{})
+			go func() { defer close(round); rig.round() }()
+			rig.awaitSend(started, "the live pointer")
+			if call != "" {
+				rig.roster.cfg.Store = &failingStep{JoinedStore: rig.rounds, call: call}
+			}
+			close(release)
+			<-round
+			rig.roster.cfg.Store = rig.rounds
+
+			rig.clock.Advance(time.Minute)
+			next := rig.say("sess-1", "the hinge is cut")
+			rig.clock.Advance(time.Second)
+			rig.round()
+
 			stored := rig.envoy.to("agent-1")
 			if len(stored) != 2 {
-				t.Fatalf("Envoy stored %d pointers, want the live one and the last:\n%s", len(stored), pointersOf(stored))
+				t.Fatalf("Envoy stored %d pointers, want one of each line:\n%s", len(stored), pointersOf(stored))
 			}
-			live, end := stored[0], stored[1]
-			if end.field("ended") != "true" || end.number(t, "since") != live.number(t, "to_ms") || end.number(t, "to_ms") != tail || end.number(t, "lines") != 1 {
-				t.Errorf("the last pointer is ended %q, since %d, to_ms %d, %d lines; want true, since %d (the live pointer's to_ms), to %d, 1 line:\n%s",
-					end.field("ended"), end.number(t, "since"), end.number(t, "to_ms"), end.number(t, "lines"), live.number(t, "to_ms"), tail, pointersOf(stored))
+			if stored[1].number(t, "since") != first || stored[1].number(t, "to_ms") != next || stored[1].number(t, "lines") != 1 {
+				t.Errorf("the next live pointer is since %d, to_ms %d, %d lines; want since %d (the pointer before it), to %d, 1 line:\n%s",
+					stored[1].number(t, "since"), stored[1].number(t, "to_ms"), stored[1].number(t, "lines"), first, next, pointersOf(stored))
 			}
 		})
 	}
