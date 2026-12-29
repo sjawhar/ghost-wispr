@@ -173,21 +173,24 @@ func (r *filingRig) storedText(t *testing.T, sessionID string) []string {
 }
 
 // TestTheNextMeetingsVoiceGetsNoneOfTheWordsTheOldMeetingKeptAsItEnded fails
-// if a final whose words the old meeting keeps reaches the voice filed in
-// another meeting when the old meeting's end and the next meeting's start run
-// after the session manager took the final and before the transcript
-// callback hands it on: the voice keeps the words under the next meeting, the
-// old meeting's end does not drop them, and the next meeting's voice opens
-// with them in its seed. The manager says where the words are filed in the
-// step that keeps them. The control hands the final on before the old end.
+// if the next meeting's voice opens with the words of a final the old meeting
+// keeps, when the old meeting's end and the next meeting's start run after
+// the session manager took the final and before the transcript callback
+// hands it on. The manager must say where the words are filed in the step
+// that keeps them: read later, it names the next meeting, and the old end
+// does not drop them. The loop must not keep a final filed in a meeting whose
+// end it has taken already: the manager runs the end's hook as background
+// work, which can run before the hand-off. The control hands the final on
+// before the old end.
 func TestTheNextMeetingsVoiceGetsNoneOfTheWordsTheOldMeetingKeptAsItEnded(t *testing.T) {
 	const words = "Old meeting chose crimson."
-	for _, gap := range []bool{false, true} {
-		name := "control: the callback hands the final on before the old end"
-		if gap {
-			name = "the old end and the next start run before the callback hands the final on"
-		}
-		t.Run(name, func(t *testing.T) {
+	const (
+		control = "control: the callback hands the final on before the old end"
+		gap     = "the old end and the next start run before the callback hands the final on"
+		gapHook = "the old end, its hook and the next start run before the callback hands the final on"
+	)
+	for _, mode := range []string{control, gap, gapHook} {
+		t.Run(mode, func(t *testing.T) {
 			runParallel(t)
 			r := newFilingRig(t)
 			r.letStarts()
@@ -199,11 +202,21 @@ func TestTheNextMeetingsVoiceGetsNoneOfTheWordsTheOldMeetingKeptAsItEnded(t *tes
 				t.Fatalf("control: the start hook ran for %s, want the old meeting %s", got, old)
 			}
 			done := r.hear(t, words)
-			if !gap {
+			if mode == control {
 				r.handOn(t, done)
+			}
+			endHookRan := func() {
+				t.Helper()
+				r.letEnds()
+				if got := nextOn(t, r.ended, "end hook of the old meeting"); got != old {
+					t.Fatalf("control: the end hook ran for %s, want the old meeting %s", got, old)
+				}
 			}
 			if err := r.manager.ForceEndSessionOf(t.Context(), old); err != nil {
 				t.Fatal(err)
+			}
+			if mode == gapHook {
+				endHookRan()
 			}
 			nextID, err := r.manager.ManualStartSession(t.Context(), "")
 			if err != nil {
@@ -212,12 +225,11 @@ func TestTheNextMeetingsVoiceGetsNoneOfTheWordsTheOldMeetingKeptAsItEnded(t *tes
 			if got := nextOn(t, r.started, "start hook of the next meeting"); got != nextID {
 				t.Fatalf("control: the start hook ran for %s, want the next meeting %s", got, nextID)
 			}
-			if gap {
+			if mode != control {
 				r.handOn(t, done)
 			}
-			r.letEnds()
-			if got := nextOn(t, r.ended, "end hook of the old meeting"); got != old {
-				t.Fatalf("control: the end hook ran for %s, want the old meeting %s", got, old)
+			if mode != gapHook {
+				endHookRan()
 			}
 			heard := nextOn(t, r.heard, "final handed to the voice")
 			opened, recent := r.wake(t)
