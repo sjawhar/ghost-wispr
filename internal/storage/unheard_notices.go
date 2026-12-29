@@ -69,15 +69,18 @@ func clearHeldResults(tx *sql.Tx, sessionID string) error {
 // sessionID that an agent sent and the voice never said, in the end's write
 // (clearHeldResults). A message the room heard is held no more
 // (ClearHeldResult). A message still held counts as said, and gets no
-// notice, when the words the voice said after it came hold its content
-// (HoldsContent), confirmed or not (saidStatus): GPT-Live confirms words
-// only after 2 s with no sound, and an end that closes the voice first
+// notice, when the words the voice said after it came in one exchange hold
+// its content (HoldsContent), confirmed or not (saidStatus). The match is
+// per exchange, as the loop's own clear (internal/voice, heardHeldLocked):
+// the words of separate answers never add up to a message. GPT-Live confirms
+// words only after 2 s with no sound, and an end that closes the voice first
 // decides the words not yet confirmed unknown, as a start does after a crash
 // (RecoverStaleSessions). So a message whose words the voice wrote but whose
 // sound the end cut before any of it played gets no notice either: the
 // record does not tell the two apart. A message whose stored time cannot be
-// read is compared with every word the voice said in the meeting, so that
-// no notice says nobody heard a message the voice said; the end logs it.
+// read is compared with every word the voice said in each exchange of the
+// meeting, each exchange alone, so that no notice says nobody heard a
+// message the voice said; the end logs it.
 //
 // A test recorder session queues none (noticeableReply).
 func queueUnheardNotices(tx *sql.Tx, sessionID string) error {
@@ -114,23 +117,25 @@ func queueUnheardNotices(tx *sql.Tx, sessionID string) error {
 	if len(replies) == 0 {
 		return nil
 	}
-	said, err := voiceSaid(tx, sessionID)
+	exchanges, err := voiceSaid(tx, sessionID)
 	if err != nil {
 		return fmt.Errorf("%s: %w", what, err)
 	}
 	queuedAt := recordTime(time.Now().UTC())
 	for _, reply := range replies {
-		var words map[string]bool
+		content := ContentWords(reply.text)
+		var said bool
 		if reply.atErr == nil {
-			words = said.wordsAfter(reply.at)
+			said = exchanges.sayAfter(reply.at, content)
 		} else {
-			slog.Warn("the end compares a held message whose stored time cannot be read with every word the voice said in its meeting",
+			slog.Warn("the end compares a held message whose stored time cannot be read with every word the voice said in each exchange of its meeting",
 				"session_id", sessionID, "event_id", reply.eventID, "error", reply.atErr)
-			words = said.everyWord()
+			said = exchanges.sayAnywhere(content)
 		}
-		// Words written but never played count too, so two notices are missed: words the end cut before they played,
-		// and GPT-Live's text of audio held before a wake, still pending under a new speech when the end comes.
-		if HoldsContent(words, ContentWords(reply.text)) {
+		// The words of one exchange must hold the message. Words written but never played count too, so two notices
+		// are missed: words the end cut before they played, and GPT-Live's text of audio held before a wake, still
+		// pending under a new speech when the end comes.
+		if said {
 			continue
 		}
 		if _, err := tx.Exec(`INSERT OR IGNORE INTO unheard_notices(idempotency_key, target, event_id, text, queued_at) VALUES(?, ?, ?, ?, ?)`,
@@ -156,16 +161,21 @@ type saidPiece struct {
 	text  string
 }
 
-// saidRuns are the words the voice said in a session (voiceSaid): each run
-// is the rows of one speech of one exchange that follow each other with no
-// held row between them, in order.
+// saidRuns are the words the voice said in one exchange (voiceSaid): each
+// run is the rows of one speech that follow each other with no held row
+// between them, in order.
 type saidRuns [][]saidPiece
 
+// saidExchanges are the words the voice said in a session (voiceSaid), the
+// runs of each exchange, in order.
+type saidExchanges []saidRuns
+
 // voiceSaid reads, in tx, the runs of words the voice said in session
-// sessionID (saidStatus). A row whose stored time cannot be read joins its
-// run untimed: no message can be placed after it, so it counts as said after
-// every message (wordsAfter), and the end logs how many there are.
-func voiceSaid(tx *sql.Tx, sessionID string) (saidRuns, error) {
+// sessionID (saidStatus), by exchange. A row whose stored time cannot be
+// read joins its run untimed: no message can be placed after it, so it
+// counts as said after every message (wordsAfter), and the end logs how many
+// there are.
+func voiceSaid(tx *sql.Tx, sessionID string) (saidExchanges, error) {
 	rows, err := tx.Query(`SELECT exchange, speech, at, COALESCE(status, ''), COALESCE(text, '') FROM voice_record
 		WHERE session_id = ? AND kind = 'said' ORDER BY exchange, at, id`, sessionID)
 	if err != nil {
@@ -176,14 +186,20 @@ func voiceSaid(tx *sql.Tx, sessionID string) (saidRuns, error) {
 		exchange int
 		speech   int64
 	}
-	var runs saidRuns
-	open := make(map[answer]int) // an answer's run still open, as an index of runs
+	var exchanges saidExchanges
+	open := make(map[answer]int) // an answer's run still open, as an index of its exchange's runs
+	current := 0                 // the exchange of the rows read last
 	untimed := 0
 	for rows.Next() {
 		var key answer
 		var at, status, text string
 		if err := rows.Scan(&key.exchange, &key.speech, &at, &status, &text); err != nil {
 			return nil, fmt.Errorf("read the words the voice said: %w", err)
+		}
+		// The rows come in exchange order: a new exchange starts its own runs.
+		if len(exchanges) == 0 || key.exchange != current {
+			exchanges = append(exchanges, nil)
+			current = key.exchange
 		}
 		if !saidStatus(status) {
 			delete(open, key)
@@ -193,13 +209,14 @@ func voiceSaid(tx *sql.Tx, sessionID string) (saidRuns, error) {
 		if err != nil {
 			untimed++
 		}
+		runs := &exchanges[len(exchanges)-1]
 		n, found := open[key]
 		if !found {
-			n = len(runs)
-			runs = append(runs, nil)
+			n = len(*runs)
+			*runs = append(*runs, nil)
 			open[key] = n
 		}
-		runs[n] = append(runs[n], saidPiece{at: began, timed: err == nil, text: text})
+		(*runs)[n] = append((*runs)[n], saidPiece{at: began, timed: err == nil, text: text})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("read the words the voice said: %w", err)
@@ -210,7 +227,32 @@ func voiceSaid(tx *sql.Tx, sessionID string) (saidRuns, error) {
 	if untimed > 0 {
 		slog.Warn("the end counts said words whose stored time cannot be read as said after every message", "session_id", sessionID, "rows", untimed)
 	}
-	return runs, nil
+	return exchanges, nil
+}
+
+// sayAfter reports whether the words one exchange of exchanges said after at
+// (wordsAfter) hold content (HoldsContent).
+func (exchanges saidExchanges) sayAfter(at time.Time, content map[string]bool) bool {
+	return exchanges.say(content, func(runs saidRuns) map[string]bool { return runs.wordsAfter(at) })
+}
+
+// sayAnywhere reports whether every word of one exchange of exchanges
+// (everyWord), with no time bound, holds content (HoldsContent).
+func (exchanges saidExchanges) sayAnywhere(content map[string]bool) bool {
+	return exchanges.say(content, saidRuns.everyWord)
+}
+
+// say reports whether the words of one exchange that words takes hold
+// content: each exchange is matched alone, as the loop's own clear matches
+// the words of one exchange (internal/voice, heardHeldLocked), so the words
+// of separate answers never add up to a message.
+func (exchanges saidExchanges) say(content map[string]bool, words func(saidRuns) map[string]bool) bool {
+	for _, runs := range exchanges {
+		if HoldsContent(words(runs), content) {
+			return true
+		}
+	}
+	return false
 }
 
 // wordsAfter are the content words (ContentWords) of the rows of runs the
