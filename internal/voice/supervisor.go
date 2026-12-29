@@ -397,8 +397,12 @@ type loopCall struct {
 // loopRow is a record row's id, which the effects queue sets once it added
 // the row. Only that queue reads or writes it, and what tells a voice the held
 // results (tellHeldLocked, open), once the queue has done the writes before.
+// stale says that the record does not hold what the loop last wrote of the row:
+// a text write failed twice, or a decision and its fallback did (flushSaidLocked).
+// Only functions in the effects queue read or write it.
 type loopRow struct {
 	id             int64
+	stale          bool
 	announceTalk   *talk
 	originSpeech   uint64
 	originExchange int
@@ -1199,10 +1203,11 @@ func NewSeed(saved []SeedTurn, recent []TurnText, now time.Time) Seed {
 	return Seed{Turns: slices.Clone(saved), Recent: recentWithin(recent, now)}
 }
 
-// open opens tk's conversation, for ex, and starts reading it. Its seed is
-// read once the conversations in saving closed, up to loopSaveWait. A close of
-// tk meanwhile (a consent event, a delete) cancels its open context: no seed
-// is read and no session opens, or the Open under way ends.
+// open opens tk's conversation, for ex, and starts reading it. Its seed is read
+// in the write queue (readRecordLocked), once the conversations in saving
+// closed, up to loopSaveWait, also when there is no recorder session. A close of
+// tk meanwhile (a consent event, a delete) cancels its open context: no session
+// opens, or the Open under way ends.
 func (l *Loop) open(v Voice, tk *talk, ex *loopExchange, start *Start, saving []chan struct{}) {
 	deadline := time.After(loopSaveWait)
 wait:
@@ -1224,8 +1229,8 @@ wait:
 		return
 	}
 	start.Seed = l.seedLocked(start.SessionID)
-	cut := l.cutRowsLocked(tk)
-	record := l.readRecordLocked(start.SessionID, nil)
+	record := l.readRecordLocked(tk, start.SessionID, nil)
+	cut := l.cutRowsLocked(tk) // after the writes just queued, which give rows to cut words too
 	l.mu.Unlock()
 	var err error
 	select {
@@ -1547,8 +1552,11 @@ func (l *Loop) deliveredLocked(tk *talk, keys []string, outcome Outcome, atClose
 		}
 		// The final owner and what the voice is told of an answer that the room
 		// did not hear do not depend on a record run: a deletion can leave this
-		// conversation's fragments with none.
-		if speech != 0 {
+		// conversation's fragments with none. A word decided held moves to its
+		// final owner. A word left unknown that still waits, as one a wake or a
+		// close left undecided, keeps its answer's speech and exchange, so that
+		// the answer stays one held result (storage.HeldResults).
+		if speech != 0 && (outcome != OutcomeUnknown || !f.waits()) {
 			f.speech = speech
 			if f.ex != nil {
 				if target := tk.speechExchange[speech]; target != nil {
@@ -1683,7 +1691,7 @@ func (l *Loop) flushSaidLocked(ex *loopExchange) {
 			from, to := ex.heardFrom, ex.heardTo
 			l.rowLocked(ex, &storage.VoiceItem{Kind: "said", At: said.at, Text: text, HeardFrom: &from, HeardTo: &to, Held: held, Status: status, Speech: said.speech}, said.row)
 		} else if rec := l.cfg.Recorder; rec != nil {
-			row, sessionID, old, tk := said.row, ex.sessionID, said.publishedStatus, ex.talk
+			row, sessionID, old, tk, run := said.row, ex.sessionID, said.publishedStatus, ex.talk, said
 			exchange, from, to, speech := ex.n, ex.heardFrom, ex.heardTo, said.speech
 			fragments := said.fragments
 			l.effects.push(func() {
@@ -1709,14 +1717,17 @@ func (l *Loop) flushSaidLocked(ex *loopExchange) {
 						}
 						l.logf("voice: decide speech delivery: %v", err)
 					}
-					if err != nil {
+					if err == nil {
+						row.stale = false
+					} else {
 						// Erased, or still failing: unknown at the row's own
-						// exchange and span.
+						// exchange and span. When that fails too, the row stays
+						// pending with its old text (stale). A row an erasure
+						// removed at its own span is gone, not lost.
 						_, fallbackErr := rec.SetVoiceDelivery(row.id, text, storage.VoiceDeliveryUnknown, false,
 							row.originExchange, row.originSpeech, row.originFrom, row.originTo)
-						// A row an erasure removed at its own span is gone,
-						// not lost.
-						if fallbackErr != nil && !errors.Is(fallbackErr, storage.ErrVoiceItemErased) {
+						row.stale = fallbackErr != nil && !errors.Is(fallbackErr, storage.ErrVoiceItemErased)
+						if row.stale {
 							l.logf("voice: mark undecided delivery unknown: %v", fallbackErr)
 							l.lostDelivery(tk)
 						}
@@ -1740,8 +1751,14 @@ func (l *Loop) flushSaidLocked(ex *loopExchange) {
 						}
 						l.logf("voice: record a said row's transcript: %v", err)
 					}
+					// A text that is not stored leaves the row stale, and its run
+					// is written again at the next flush.
+					row.stale = err != nil
 					if err != nil {
 						l.lostDelivery(tk)
+						l.mu.Lock()
+						run.dirty = true
+						l.unlock()
 					}
 				}
 				if notify := l.cfg.Notify; notify != nil {
@@ -2044,13 +2061,32 @@ type recordRead struct {
 }
 
 // readRecordLocked reads the rows of recorder session sessionID, or none when
-// there is no such session or no recorder, in the write queue: after each write
-// that the loop queued before, and before each later one. A decision can split a
-// row, which is two writes with words missing from the record between them. They
-// are queued under one hold of l.mu (flushSaidLocked), and so is this read: it
-// comes before both or after both. look, if any, gets the rows there too, with
-// l.mu held, since only the queue gives a row its ID.
-func (l *Loop) readRecordLocked(sessionID string, look func(items []storage.VoiceItem)) *recordRead {
+// sessionID is empty or there is no recorder, in the write queue: after each
+// write that the loop queued before, and before each later one. look, if any,
+// gets the rows there too, with l.mu held, since only the queue gives a row its
+// ID, unless the read fails.
+//
+// A decision can split a row, which is two writes with words missing from the
+// record between them. When it moves words to the exchange of a later reply
+// (deliveredLocked), each of the two exchanges writes its part when its own
+// settle ends. So, under the hold of l.mu that queues the read, it first writes
+// what each exchange of the conversations of tk's recorder session has not
+// written (flushSaidLocked): each one that ended, and the open one when its
+// settle is pending, as after such a move. Both writes then come before the
+// read. Else the open exchange is written when it ends, as before. An exchange
+// with no recorder session yet still writes nothing: the look counts its words
+// as unrecorded.
+func (l *Loop) readRecordLocked(tk *talk, sessionID string, look func(items []storage.VoiceItem)) *recordRead {
+	for _, t := range l.talks {
+		if t.session() != tk.session() {
+			continue
+		}
+		for _, ex := range t.exchanges {
+			if ex.ended || ex.saidTimer != nil {
+				l.flushSaidLocked(ex)
+			}
+		}
+	}
 	read := &recordRead{done: make(chan struct{})}
 	l.effects.push(func() {
 		defer close(read.done)
@@ -2072,8 +2108,9 @@ func (l *Loop) readRecordLocked(sessionID string, look func(items []storage.Voic
 // held results of its recorder session as the record holds them once the
 // writes queued before are done (recordContext). The record can lack words that
 // a conversation of that session said, as when there is no recorder session,
-// another session was deleted, or they came since the wake: tk's voice is then
-// not told that the room heard everything else, whichever conversation said
+// another session was deleted, a write of their row failed (loopRow.stale), or
+// they came since the wake and before the read (readRecordLocked): tk's voice is
+// then not told that the room heard everything else, whichever conversation said
 // them, and also once that one is gone (leaveLocked). A record it cannot read
 // tells nothing. told closes once it is done, told or not.
 func (l *Loop) tellHeldLocked(tk *talk) (told <-chan struct{}) {
@@ -2094,10 +2131,9 @@ func (l *Loop) tellHeldLocked(tk *talk) (told <-chan struct{}) {
 			l.mu.Unlock()
 			return
 		}
-		cut := l.cutRowsLocked(tk)
 		var named []*loopFragment // the words not known heard that a held result has
 		unrecorded := false       // the record lacks others
-		record := l.readRecordLocked(l.sessionOfTalkLocked(tk), func(items []storage.VoiceItem) {
+		record := l.readRecordLocked(tk, l.sessionOfTalkLocked(tk), func(items []storage.VoiceItem) {
 			held := make(map[int64]bool, len(items)) // each row in the record, and whether it waits
 			for i := range items {
 				held[items[i].ID] = storage.HeldResult(&items[i])
@@ -2108,11 +2144,12 @@ func (l *Loop) tellHeldLocked(tk *talk) (told <-chan struct{}) {
 					if !f.unheard() {
 						continue
 					}
-					// A word since the wake can be in a row whose text lacks it so far.
+					// A word since the wake can be in a row whose text lacks it so far,
+					// and a stale row's text can lack words too.
 					row := f.stored()
 					if row == nil || !atWake[f] {
 						unrecorded = true
-					} else if waits, ok := held[row.id]; !ok {
+					} else if waits, ok := held[row.id]; !ok || row.stale {
 						unrecorded = true
 					} else if waits {
 						named = append(named, f)
@@ -2120,6 +2157,7 @@ func (l *Loop) tellHeldLocked(tk *talk) (told <-chan struct{}) {
 				}
 			}
 		})
+		cut := l.cutRowsLocked(tk) // after the writes just queued, which give rows to cut words too
 		l.mu.Unlock()
 		select {
 		case <-record.done:
@@ -2639,7 +2677,7 @@ func (l *Loop) notesLocked(session loopSession) *wakeNotes {
 }
 
 // leaveLocked notes, as tk goes, that the record lacks words it said, if it does
-// (wakeNotes).
+// (wakeNotes): a row that was not added, or whose last write failed (stale).
 func (l *Loop) leaveLocked(tk *talk) {
 	session := tk.session()
 	var rows []*loopRow
@@ -2658,7 +2696,7 @@ func (l *Loop) leaveLocked(tk *talk) {
 		return
 	}
 	l.effects.push(func() { // after the writes of these rows
-		if slices.ContainsFunc(rows, func(row *loopRow) bool { return row.id == 0 }) {
+		if slices.ContainsFunc(rows, func(row *loopRow) bool { return row.id == 0 || row.stale }) {
 			l.mu.Lock()
 			defer l.unlock()
 			l.notesLocked(session).missed = true

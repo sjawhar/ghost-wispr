@@ -1,6 +1,7 @@
 package voice
 
 import (
+	"errors"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -237,8 +238,9 @@ func TestAWakeWaitsForWhatAnEndedVoiceLeft(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				// Where the wake opens the other voice's session first, c has to stay open
-				// beside it, as only a voice with a session for each exchange does.
+				// When another voice's session opens before c ends, c has to stay open
+				// beside it, and only a voice with a session for each exchange does: a
+				// wake closes a kept session when it opens another voice's.
 				r, _, c := lateAnswerRig(t, !tc.open, func(r *loopRig) {
 					r.syncJournal = true // the bubble has to end
 					r.session, r.starts = "", map[uint64]string{}
@@ -252,10 +254,8 @@ func TestAWakeWaitsForWhatAnEndedVoiceLeft(t *testing.T) {
 					synctest.Wait()
 					from, left = len(by.contextsNow()), 1
 				}
-				letGo := make(chan struct{})
-				release := sync.OnceFunc(func() { close(letGo) })
+				release := holdQueue(r)
 				defer release()
-				r.l.effects.push(func() { <-letGo })
 				if !c.send(TalkEvent{Kind: Delivered, Fragments: keys, Outcome: tc.outcome, AtClose: true}) {
 					t.Fatal("control: the loop did not take the decision")
 				}
@@ -289,11 +289,11 @@ func TestAWakeWaitsForWhatAnEndedVoiceLeft(t *testing.T) {
 // TestAWordThatComesBeforeTheTellingIsNotToldHeard fails if a wake tells the
 // voice that the room heard everything else, when a word came between the wake
 // and the telling and is not known heard. The telling waits for the write
-// queue, which the test holds still meanwhile, and again behind the telling's
-// place in it, so that the record lacks the word as the voice is told. The word
-// is the told voice's own, or one of another voice, whose session then ends
-// before the telling. Its controls are the same word decided heard before the
-// telling, and no such word.
+// queue, which the test holds still meanwhile, and then holds the word's writes
+// for 1 s behind the telling's place in it, so that a read queued at the wake
+// lacks the word. The word is the told voice's own, or one of another voice,
+// whose session then ends before the telling. Its controls are the same word
+// decided heard before the telling, and no such word.
 func TestAWordThatComesBeforeTheTellingIsNotToldHeard(t *testing.T) {
 	runParallel(t)
 	for _, tc := range []struct {
@@ -309,8 +309,9 @@ func TestAWordThatComesBeforeTheTellingIsNotToldHeard(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				// The other voice has to stay open beside the told one, as only a voice
-				// with a session for each exchange does.
+				// When another voice's session opens before c ends, c has to stay open
+				// beside it, and only a voice with a session for each exchange does: a
+				// wake closes a kept session when it opens another voice's.
 				r, _, c := lateAnswerRig(t, !tc.other, func(r *loopRig) { r.syncJournal = true }) // the bubble has to end
 				keys := sayUndecided(t, c, 728, "Posted:")
 				by := c
@@ -327,8 +328,7 @@ func TestAWordThatComesBeforeTheTellingIsNotToldHeard(t *testing.T) {
 				if n := len(by.contextsNow()); n != from {
 					t.Fatalf("control: the wake told the voice %q before the queue let go", by.contextsNow()[from:])
 				}
-				releaseLater := holdQueue(r)
-				defer releaseLater()
+				r.l.effects.push(func() { time.Sleep(time.Second) }) // the telling's read comes first, or 1 s later
 				send := func(ev TalkEvent) {
 					if !c.send(ev) {
 						t.Fatalf("control: the loop did not take %+v", ev)
@@ -350,7 +350,7 @@ func TestAWordThatComesBeforeTheTellingIsNotToldHeard(t *testing.T) {
 					t.Fatalf("control: %d conversations before the telling, want the told one alone", n)
 				}
 				release()
-				synctest.Wait()
+				time.Sleep(2 * time.Second)
 				told := by.contextsNow()[from:]
 				if len(told) != 1 {
 					t.Fatalf("the wake told the voice %q, want one context", told)
@@ -358,7 +358,8 @@ func TestAWordThatComesBeforeTheTellingIsNotToldHeard(t *testing.T) {
 				got := &wakeTold{by: by, text: told[0]}
 				got.read()
 				if tc.other && slices.Equal(got.results, []string{"Posted: XYZ"}) {
-					return // the word waits too, so a unit can also tell it
+					got.is(t, []string{"Posted: XYZ"}, true, got.heardRest) // the word waits too, so a unit can also tell it
+					return
 				}
 				got.is(t, []string{"Posted:"}, true, !tc.comes || tc.heard)
 			})
@@ -375,9 +376,10 @@ func holdQueue(r *loopRig) (release func()) {
 }
 
 // splitRecorder is heldRecorder that stops, while it is armed, at the write of a
-// new row with text, until letGo closes. A read of the record waits until that
-// write is reached, for up to 1 s of the bubble's clock: a read in the write
-// queue comes before it or after it.
+// new row with text, until letGo closes or for 1 s of the bubble's clock. A read
+// of the record waits until that write is reached, for up to 1 s of the bubble's
+// clock, so that a read outside the write queue sees the record between the two
+// writes. A read in the queue comes before that write, or after it.
 type splitRecorder struct {
 	*heldRecorder
 	text           string
@@ -389,7 +391,10 @@ type splitRecorder struct {
 func (s *splitRecorder) AddVoiceItem(item storage.VoiceItem) (int64, bool, error) {
 	if item.Text == s.text && s.armed.CompareAndSwap(true, false) {
 		close(s.reached)
-		<-s.letGo
+		select {
+		case <-s.letGo:
+		case <-time.After(time.Second):
+		}
 	}
 	return s.heldRecorder.AddVoiceItem(item)
 }
@@ -408,9 +413,10 @@ func (s *splitRecorder) VoiceItems(sessionID string) ([]storage.VoiceItem, error
 // late answer, because the unit read its record between the two writes of a
 // decision that came after the wake: the row of "Posted XYZ" becomes "Posted",
 // and " XYZ" gets a row of its own. The voice is told in the session it has open,
-// or in the seed of a new one. Whether it is also told that the room may have
-// missed other words is not checked: with the whole answer told, both are true.
-// Its controls are the same wakes with no decision.
+// or in the seed of a new one. Whether it is also told that the room heard
+// everything else, or that it may have missed other words, is not checked: with
+// the whole answer told, either is right. Its controls are the same wakes with no
+// decision.
 func TestAWakeTellsARowWholeThatADecisionSplits(t *testing.T) {
 	runParallel(t)
 	for _, tc := range []struct {
@@ -472,7 +478,7 @@ func TestAWakeTellsARowWholeThatADecisionSplits(t *testing.T) {
 					}
 					told.unfinished = told.by.start.Unfinished
 				}
-				told.is(t, []string{"Posted XYZ"}, true, told.heardRest)
+				told.is(t, []string{"Posted XYZ"}, true, told.heardRest) // heardRest: not checked (above)
 			})
 		})
 	}
@@ -555,5 +561,285 @@ func TestNoLaterVoiceIsToldTheRoomHeardAnAnswerItMissed(t *testing.T) {
 				check(goAhead(t, r, told.by, true), path == "a change from a voice that opens a session per exchange")
 			})
 		}
+	}
+}
+
+// holdOps holds the operation queue of c's conversation still, behind what is in
+// it, until release: a wake's telling waits behind it.
+func holdOps(t *testing.T, r *loopRig, c *fakeTalk) (release func()) {
+	t.Helper()
+	r.l.mu.Lock()
+	var tk *talk
+	if i := slices.IndexFunc(r.l.talks, func(x *talk) bool { return x.conv == c }); i >= 0 {
+		tk = r.l.talks[i]
+	}
+	r.l.mu.Unlock()
+	if tk == nil {
+		t.Fatal("control: the loop has no conversation of c")
+	}
+	letGo := make(chan struct{})
+	tk.ops.push(func() { <-letGo })
+	return sync.OnceFunc(func() { close(letGo) })
+}
+
+// writeFailRecorder is heldRecorder whose writes of a said row's text fail while
+// failText is set, and whose next failDecisions delivery writes fail. failed
+// counts the writes that failed.
+type writeFailRecorder struct {
+	*heldRecorder
+	failText      atomic.Bool
+	failDecisions atomic.Int32
+	failed        atomic.Int32
+}
+
+func (s *writeFailRecorder) SetVoiceItemText(id int64, text string) error {
+	if s.failText.Load() {
+		s.failed.Add(1)
+		return errors.New("store unavailable")
+	}
+	return s.heldRecorder.SetVoiceItemText(id, text)
+}
+
+func (s *writeFailRecorder) SetVoiceDelivery(id int64, text, status string, held bool, exchange int, speech uint64, from, to time.Time) (bool, error) {
+	if s.failDecisions.Add(-1) >= 0 {
+		s.failed.Add(1)
+		return false, errors.New("store unavailable")
+	}
+	return s.heldRecorder.SetVoiceDelivery(id, text, status, held, exchange, speech, from, to)
+}
+
+// TestAWordAFailedWriteLeftOutIsNotToldHeard fails if a wake tells the voice that
+// the room heard everything else, when the record lacks words of a late answer
+// because a write of its row failed: the write of its new text, or its decision
+// and the fallback to unknown, each tried twice. That holds also when the
+// conversation that said the answer is gone before the wake. Once the store is
+// back, the unit writes the text again before it reads the record, and the voice
+// is told the whole answer. Its controls are a decision whose fallback is stored,
+// which the record shows as words the room may have missed, the text stored,
+// and a row whose insert failed.
+func TestAWordAFailedWriteLeftOutIsNotToldHeard(t *testing.T) {
+	runParallel(t)
+	for _, tc := range []struct {
+		name                  string
+		insert, text, back    bool  // the row's insert fails; its text writes fail; the store is back before the telling
+		held, unknown         bool  // the answer is decided held before the wake, or unknown after it
+		decisions             int32 // the delivery writes that fail
+		gone                  bool  // the conversation ends before the wake, and another voice is told
+		results               []string
+		unfinished, heardRest bool
+	}{
+		{name: "a text write fails", text: true, results: []string{"Posted"}, unfinished: true},
+		{name: "a decision and its fallback fail", held: true, decisions: 3, results: []string{"Posted"}},
+		{name: "each write fails, and the conversation is gone before the wake", text: true, decisions: 3, gone: true, results: []string{"Posted"}, unfinished: true},
+		{name: "a text write fails, and the store is back before the telling", text: true, back: true, results: []string{"Posted XYZ"}, unfinished: true, heardRest: true},
+		{name: "control: a decision fails twice, and its fallback is stored", unknown: true, decisions: 2},
+		{name: "control: the text write is stored", results: []string{"Posted XYZ"}, unfinished: true, heardRest: true},
+		{name: "control: the row's insert fails", insert: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				rec := &writeFailRecorder{}
+				r, held, c := lateAnswerRigOver(t, true, func(h *heldRecorder) Recorder {
+					rec.heldRecorder = h
+					return rec
+				}, func(r *loopRig) { r.syncJournal = true }) // the bubble has to end
+				if tc.insert {
+					held.mu2.Lock()
+					held.fail = true
+					held.mu2.Unlock()
+				}
+				keys := sayUndecided(t, c, 731, "Posted")
+				r.clock.Advance(loopSaidSettle) // the row of "Posted" is written
+				synctest.Wait()
+				send := func(ev TalkEvent) {
+					t.Helper()
+					if !c.send(ev) {
+						t.Fatalf("control: the loop did not take %+v", ev)
+					}
+				}
+				rec.failText.Store(tc.text)
+				rec.failDecisions.Store(tc.decisions)
+				send(TalkEvent{Kind: Said, Speech: 731, Fragment: "more", Text: " XYZ"}) // it joins the row of "Posted"
+				keys = append(keys, "more")
+				var told *wakeTold
+				if tc.gone {
+					r.clock.Advance(loopSaidSettle) // the row's new text is written
+					synctest.Wait()
+					send(TalkEvent{Kind: Delivered, Fragments: keys, Outcome: OutcomeUnknown, AtClose: true})
+					c.endEvents()
+					eventually(t, "the ended conversation gone", r.noTalks)
+					drainRecord(t, r)
+					rec.failText.Store(false)
+					told = openAnother(t, r, true)
+				} else {
+					if tc.held {
+						send(TalkEvent{Kind: Delivered, Fragments: keys, Outcome: OutcomeHeld})
+					}
+					release := holdOps(t, r, c)
+					defer release()
+					from := len(c.contextsNow())
+					r.hear("Wispr, go ahead", true)
+					synctest.Wait() // the wake's writes are done, and the telling waits
+					if tc.unknown {
+						send(TalkEvent{Kind: Delivered, Fragments: keys, Outcome: OutcomeUnknown})
+						r.clock.Advance(loopSaidSettle)
+						synctest.Wait()
+					}
+					if tc.back {
+						rec.failText.Store(false)
+					}
+					release()
+					synctest.Wait()
+					texts := slices.DeleteFunc(slices.Clone(c.contextsNow()[from:]), func(s string) bool { return s == heldAnswerContext })
+					if len(texts) != 1 {
+						t.Fatalf("the wake told the voice %q, want one context", texts)
+					}
+					told = &wakeTold{by: c, text: texts[0]}
+					told.read()
+				}
+				if tc.text && rec.failed.Load() == 0 {
+					t.Fatal("control: no write of the row's text failed")
+				}
+				if n := rec.failDecisions.Load(); n > 0 {
+					t.Fatalf("control: %d failures of a delivery write were not used", n)
+				}
+				told.is(t, tc.results, tc.unfinished, tc.heardRest)
+			})
+		})
+	}
+}
+
+// TestAWordAWakeLeftWaitingStaysInItsAnswer fails if a word that a wake left
+// waiting becomes a held result of its own when it is left unknown under a speech
+// that started after the wake, as GPT-Live names the speech whose audio played a
+// word. The answer stays one result. Its controls are the same decision under the
+// answer's own speech, and under none.
+func TestAWordAWakeLeftWaitingStaysInItsAnswer(t *testing.T) {
+	runParallel(t)
+	for _, tc := range []struct {
+		name   string
+		speech uint64 // the speech the decision names
+	}{
+		{"under a speech that started after the wake", 900},
+		{"control: under the answer's own speech", 730},
+		{"control: under no speech", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r, rec, c := lateAnswerRig(t, true, func(r *loopRig) { r.syncJournal = true }) // the bubble has to end
+				keys := sayUndecided(t, c, 730, "Posted", " XYZ")
+				r.hear("Wispr, go ahead", true)
+				synctest.Wait()
+				if !c.send(TalkEvent{Kind: SpeechStarted, Speech: 900, At: r.clock.Now()}) {
+					t.Fatal("control: the loop did not take the speech start")
+				}
+				if !c.send(TalkEvent{Kind: Delivered, Fragments: keys[1:], Outcome: OutcomeUnknown, Speech: tc.speech}) {
+					t.Fatal("control: the loop did not take the decision")
+				}
+				r.clock.Advance(loopSaidSettle)
+				drainRecord(t, r)
+				if got := storage.HeldResultTexts(rec.all()); !slices.Equal(got, []string{"Posted XYZ"}) {
+					t.Fatalf("held results = %q, want [\"Posted XYZ\"]: the word the wake left waiting is a result of its own", got)
+				}
+			})
+		})
+	}
+}
+
+// TestAWakeReadsAnAnswerThatADecisionMovesWhole fails if a voice is told part of
+// a late answer, or a word of it twice, because the unit read its record between
+// the two writes of a decision that came after the wake and moved the answer's
+// first word, which the room heard, to the exchange of the voice's reply: the row
+// of "Posted XYZ" goes to that exchange as "Posted", and " XYZ" gets a row of its
+// own in the answer's exchange. Each exchange writes its row when its own settle
+// ends, so either can come first. Its controls are the same decision with no
+// move, and a telling that reads the record at the wake.
+func TestAWakeReadsAnAnswerThatADecisionMovesWhole(t *testing.T) {
+	runParallel(t)
+	for _, tc := range []struct {
+		name        string
+		moves, late bool   // the decision moves the word; the telling reads the record only after the decision
+		first       string // the exchange whose row is written first: "reply" by the settles, or "answer"
+	}{
+		{"the reply's exchange writes first", true, true, "reply"},
+		{"the answer's exchange writes first", true, true, "answer"},
+		{"control: no move", false, true, "reply"},
+		{"control: the record read at the wake", true, false, "reply"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r, held, c := lateAnswerRig(t, true, func(r *loopRig) { r.syncJournal = true }) // the bubble has to end
+				keys := sayUndecided(t, c, 729, "Posted", " XYZ")
+				from := len(c.contextsNow())
+				release := func() {}
+				if tc.late {
+					release = holdOps(t, r, c)
+					defer release()
+				}
+				r.hear("Wispr, go ahead", true)
+				synctest.Wait() // the wake is taken and has written "Posted XYZ"
+				send := func(ev TalkEvent) {
+					t.Helper()
+					if !c.send(ev) {
+						t.Fatalf("control: the loop did not take %+v", ev)
+					}
+				}
+				const reply = 800 // the voice's reply to the wake, in exchange 2
+				send(TalkEvent{Kind: SpeechStarted, Speech: reply, At: r.clock.Now()})
+				owner := uint64(0)
+				if tc.moves {
+					owner = reply
+				}
+				send(TalkEvent{Kind: Delivered, Speech: owner, Fragments: keys[:1], Outcome: OutcomeConfirmed})
+				if tc.first == "answer" {
+					// The answer's exchange writes " XYZ" first, as its settle timer
+					// would when it runs before the reply's at the same instant.
+					r.l.mu.Lock()
+					var first, next *loopExchange
+					if len(r.l.talks) == 1 && len(r.l.talks[0].exchanges) == 2 {
+						first, next = r.l.talks[0].exchanges[0], r.l.talks[0].exchanges[1]
+					}
+					timers := first != nil && first.saidTimer != nil && next.saidTimer != nil
+					if timers {
+						r.l.flushSaidLocked(first)
+					}
+					r.l.unlock()
+					if !timers {
+						t.Fatal("control: there are not two exchanges, each with its settle timer")
+					}
+				} else {
+					// " XYZ" is decided 100 ms later, so the reply's exchange writes
+					// first.
+					r.clock.Advance(100 * time.Millisecond)
+					send(TalkEvent{Kind: Delivered, Fragments: keys[1:], Outcome: OutcomeUnknown})
+					r.clock.Advance(loopSaidSettle - 100*time.Millisecond)
+				}
+				synctest.Wait()
+				release() // the telling reads the record now
+				synctest.Wait()
+				texts := c.contextsNow()[from:]
+				if len(texts) == 0 {
+					t.Fatal("the wake told the voice nothing")
+				}
+				told := &wakeTold{by: c, text: texts[0]}
+				told.read()
+				r.clock.Advance(loopSaidSettle)
+				drainRecord(t, r)
+				wantExchange := 1
+				if tc.moves {
+					wantExchange = 2
+				}
+				if i := slices.IndexFunc(held.all(), func(row storage.VoiceItem) bool { return row.Kind == "said" && row.Text == "Posted" }); i < 0 {
+					t.Fatalf("control: no row of \"Posted\" in %+v", held.all())
+				} else if row := held.all()[i]; row.Exchange != wantExchange {
+					t.Fatalf("control: the row of %q is in exchange %d, want %d", row.Text, row.Exchange, wantExchange)
+				}
+				before, after := []string{"Posted XYZ"}, []string{"XYZ"}
+				if (!slices.Equal(told.results, before) && !slices.Equal(told.results, after)) || !told.unfinished {
+					t.Fatalf("the wake told the voice the results %q, in the middle of its last answer: %v; want the record before both writes %q or after both %q, and true; the text was %q",
+						told.results, told.unfinished, before, after, told.text)
+				}
+			})
+		})
 	}
 }

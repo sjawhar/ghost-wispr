@@ -704,7 +704,8 @@ last 2 minutes of the transcript, or unmutes the session already open. As the se
 each wake, GPT-Live is told the held results the room has not heard, word for word, or that none is
 held: on "Wispr, go ahead" it says only those. It is told that the room heard everything else it
 said in this recording session, also in an earlier session of either voice, only when the unit has
-confirmed that; else, that the room may have missed other words.
+confirmed that as it reads its record to tell it; else, that the room may have missed other words.
+A word that comes as it is told is not counted.
 The room's audio reaches it only once it was told. GPT-Live sends silence between its answers; the
 unit plays an answer from just before its first voiced audio to 2 s after its last, and plays none
 of the silence between, and the exchange's 10 s count from GPT-Live's last voiced audio. GPT-Live's
