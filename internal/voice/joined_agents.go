@@ -41,19 +41,35 @@ const DefaultJoinPointerInterval = config.DefaultJoinPointerInterval
 // (Join).
 const joinLookupWait = 5 * time.Second
 
-// agentRoundWait bounds one Envoy call of one agent in a round: its registry
-// read, and then each of its sends. Each agent runs its own read, its own
-// bind and gone check and its own sends, one after another (roundOf), so
-// this is a bound for one call of one agent and never a budget the agents
-// share (B2): a round that waited for every read before it bound or sent
-// anything let one hung read spend every agent's budget, for ever. An agent
-// whose read takes the whole of this still gets a fresh bound for each of
-// its sends in the same round, so its pointer is late and never lost.
+// agentRoundWait is one agent's whole round of Envoy calls: its registry
+// read, and then every send that round makes to it — the resend of a flight,
+// the last pointer of a meeting that ended and the live pointer of the one
+// recording. It is counted from that agent's own round start, and it is a
+// bound for one agent and never a budget the agents share (B2): a round that
+// waited for every read before it bound or sent anything let one hung read
+// spend every agent's budget, for ever.
+//
+// One deadline for the agent's round, not one for each call, is what a check
+// can read: a bound of 15 s for each call lets an agent owed two pointers
+// take 45 s, so a line can reach it 105 s after it was stored and R3's 90 s
+// carve-out does not hold. A bound of 15 s for the sends alone fails the
+// same way for a reason of its own: a read that answers in 14 s would leave
+// two sends a second between them, and a slow but working Envoy would lose
+// the pointer to the next round. A send the deadline cuts keeps its flight,
+// and the agent's next sender sends it again under the same key, so a
+// pointer the bound cuts is late and never lost.
 //
 // The Envoy HTTP client the unit hands the roster has a bound of its own
 // (cmd/ghost-wispr/dispatch_timing.go), which cuts a call before this one
 // does until R4 lifts it for the roster's two calls.
-const agentRoundWait = 15 * time.Second
+const agentRoundWait = 30 * time.Second
+
+// registryReadWait is the most of an agent's round the registry read may
+// take. What it leaves is what that agent's sends have: a read that answers
+// in a second leaves 29 s for them, and one that never answers leaves 15 s,
+// which two stores of 14 s do not both fit in. The pointer the deadline cuts
+// is resent under its own key by the next round.
+const registryReadWait = 15 * time.Second
 
 // goneAfterLastSeen is how long after an Envoy session last registered Envoy
 // reports it gone, so it is when an agent that went away stopped listening,
@@ -624,9 +640,16 @@ func (r *JoinedAgents) SessionEnded(ctx context.Context, sessionID string) {
 	if !r.envoyOpen() {
 		return
 	}
+	// Each agent's sends run on one deadline of that agent's own, as a
+	// round's do (agentRoundWait): the hook is that agent's sender here, and
+	// what one agent owes spends no other agent's bound.
 	var sends sync.WaitGroup
 	for agent, items := range queues {
-		sends.Go(func() { r.sendAgent(ctx, agent, items) })
+		sends.Go(func() {
+			send, cancel := context.WithTimeout(ctx, agentRoundWait)
+			defer cancel()
+			r.sendAgent(send, agent, items)
+		})
 	}
 	sends.Wait()
 }
@@ -754,22 +777,29 @@ func (r *JoinedAgents) Round(ctx context.Context) {
 }
 
 // roundOf is one agent's whole round (B2): its own registry read, then its
-// own bind and gone check, then its own sends, each call on its own deadline
-// (agentRoundWait). No agent waits for another agent's read or send, so a
-// registry that answers slowly, or not at all, delays that agent's pointers
-// alone and spends no other agent's budget.
+// own bind and gone check, then its own sends, all on ONE deadline of its
+// own (agentRoundWait), counted from here. No agent waits for another
+// agent's read or send, so a registry that answers slowly, or not at all,
+// delays that agent's pointers alone and spends no other agent's budget.
+//
+// The read takes at most registryReadWait of that deadline and the sends
+// take what it leaves, oldest obligation first, so what one agent owes
+// cannot push its last pointer past the bound: a send the deadline cuts
+// keeps its flight and goes again under the same key at the next round.
 //
 // The three steps keep the order R5 fixes. An agent Envoy reports gone
 // stopped listening an hour ago: a round that sent first would hand it a
 // pointer it cannot read and end its join in the same round, and one that
 // bound first would list it for a meeting that began after it went away.
 func (r *JoinedAgents) roundOf(ctx context.Context, agent, recording string, upTo int64) {
-	answered := r.readAgent(ctx, agent)
+	round, cancel := context.WithTimeout(ctx, agentRoundWait)
+	defer cancel()
+	answered := r.readAgent(round, agent)
 	items, gone := r.planAgent(agent, recording, upTo, answered)
 	if gone {
 		return
 	}
-	r.sendAgent(ctx, agent, items)
+	r.sendAgent(round, agent, items)
 }
 
 // planAgent binds the agent's waiting join by the answer this round read for
@@ -1214,13 +1244,15 @@ func (r *JoinedAgents) lastRange(a *storage.JoinedAgent) (*storage.OwedPointer, 
 	return owed, nil
 }
 
-// readAgent asks Envoy about one agent, on that agent's own deadline
-// (agentRoundWait) and with no lock held: the send lock is taken only for
-// sends and never here, and r.mu is never held across the network. An answer
-// that does not come leaves the map empty, which binds and checks nothing
-// for this agent and sends it its pointers all the same.
+// readAgent asks Envoy about one agent, with no lock held: the send lock is
+// taken only for sends and never here, and r.mu is never held across the
+// network. ctx carries that agent's one round deadline (roundOf), and the
+// read takes at most registryReadWait of it, so a registry that never
+// answers leaves the agent's sends the rest. An answer that does not come
+// leaves the map empty, which binds and checks nothing for this agent and
+// sends it its pointers all the same.
 func (r *JoinedAgents) readAgent(ctx context.Context, agent string) map[string]envoy.SessionInfo {
-	read, cancel := context.WithTimeout(ctx, agentRoundWait)
+	read, cancel := context.WithTimeout(ctx, registryReadWait)
 	defer cancel()
 	info, err := r.cfg.Envoy.Lookup(read, agent)
 	if err != nil {
@@ -1620,10 +1652,12 @@ func (r *JoinedAgents) meetingDeleted(id string) bool {
 // recipient_state of "gone" in a stored answer is the hand-off row, not a
 // gone check, and the registry read stays the only gone check there is
 // (goneAt).
+//
+// It sets no bound of its own: ctx carries the one deadline of the agent's
+// sender (agentRoundWait, roundOf and SessionEnded), so every send of that
+// sender takes what the ones before it left.
 func (r *JoinedAgents) send(ctx context.Context, p pointer) error {
-	send, cancel := context.WithTimeout(ctx, agentRoundWait)
-	defer cancel()
-	_, err := r.cfg.Envoy.Send(send, &envoy.SendRequest{
+	_, err := r.cfg.Envoy.Send(ctx, &envoy.SendRequest{
 		Target:         p.agent,
 		Message:        r.pointerText(p),
 		Reply:          envoy.ReplyNone,
