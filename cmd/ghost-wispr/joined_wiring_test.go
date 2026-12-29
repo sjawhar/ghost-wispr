@@ -15,36 +15,43 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/fakeclock"
+	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 )
 
 // rosterManager is the recorder's manager as startJoinedAgents wires it: it
-// names the meeting that records, says whether an end of it is under way,
-// answers for the lines it has stamped and not yet stored, keeps the hook its
-// end path runs, and keeps the work it is given to start, which the test
-// starts itself.
+// names the current meeting and its phase, answers for the lines it has
+// stamped and not yet stored, keeps the hook its end path runs, and keeps
+// the work it is given to start, which the test starts itself.
 type rosterManager struct {
 	mu      sync.Mutex
 	session string
-	ending  bool
+	phase   session.Phase
 	pending time.Time
 	sealed  func(sessionID string) error
 	work    []func(context.Context)
 	asked   atomic.Int64
 }
 
+// SettledSession is the session the voice's own deps read; it names the
+// session in every phase but none and a start, as the manager's does.
 func (m *rosterManager) SettledSession() string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.session
+	id, _ := m.MeetingPhase()
+	return id
 }
 
-func (m *rosterManager) EndingSession() bool {
+func (m *rosterManager) MeetingPhase() (string, session.Phase) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.ending
+	switch m.phase {
+	case session.PhaseNone, session.PhaseStarting:
+		return "", m.phase
+	case session.PhaseRecording, session.PhaseEnding, session.PhaseEndFailedRecording, session.PhaseEndFailedSealed:
+		return m.session, m.phase
+	}
+	panic(fmt.Sprintf("rosterManager: no answer for %s", m.phase))
 }
 
 func (m *rosterManager) EarliestPendingAppend() time.Time {
@@ -70,14 +77,19 @@ func (m *rosterManager) Go(f func(ctx context.Context)) {
 func (m *rosterManager) records(id string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.session = id
+	m.session, m.phase = id, session.PhaseRecording
+	if id == "" {
+		m.phase = session.PhaseNone
+	}
 }
 
-// ends says whether an end of the meeting that records is under way.
-func (m *rosterManager) ends(ending bool) {
+// enters puts the meeting that records in phase, as the manager's end path
+// moves it (PhaseEnding from its claim, PhaseEndFailedRecording after an end
+// that failed once it stored the close time).
+func (m *rosterManager) enters(phase session.Phase) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.ending = ending
+	m.phase = phase
 }
 
 // stamping is a flush that has stamped a line at at and not stored it yet;
@@ -343,19 +355,26 @@ func TestTheUnitWiresItsRosterEndToEnd(t *testing.T) {
 	}
 
 	// A JOIN that comes while the manager ends the meeting it still names
-	// waits for the next meeting (joinedRecording): it would otherwise listen
-	// to the meeting that is going, and leave before it joined. The JOIN
-	// after the end is the control: it listens to the same meeting.
+	// (PhaseEnding), or after an end of it failed once it stored the close
+	// time (PhaseEndFailedRecording), waits for the next meeting
+	// (joinedMeeting, voice's joinTarget): it would otherwise listen to the
+	// meeting that is going, and leave before it joined. The JOIN made while
+	// the manager names the meeting as recording is the control: it listens
+	// to the same meeting.
 	clock.Advance(time.Second)
 	if err := store.CreateSession("sess-3", clock.Now()); err != nil {
 		t.Fatal(err)
 	}
 	manager.records("sess-3")
-	manager.ends(true)
+	manager.enters(session.PhaseEnding)
 	if err := link.Deliver(context.Background(), &envoy.Message{EventID: "join-3", SourceSession: "agent-3", Text: "JOIN", IssuedAt: clock.Now()}); err != nil {
 		t.Fatal(err)
 	}
-	manager.ends(false)
+	manager.enters(session.PhaseEndFailedRecording)
+	if err := link.Deliver(context.Background(), &envoy.Message{EventID: "join-5", SourceSession: "agent-5", Text: "JOIN", IssuedAt: clock.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	manager.enters(session.PhaseRecording)
 	if err := link.Deliver(context.Background(), &envoy.Message{EventID: "join-4", SourceSession: "agent-4", Text: "JOIN", IssuedAt: clock.Now()}); err != nil {
 		t.Fatal(err)
 	}
@@ -368,9 +387,12 @@ func TestTheUnitWiresItsRosterEndToEnd(t *testing.T) {
 		listening[open[i].Agent] = open[i].SessionID
 	}
 	if got, ok := listening["agent-4"]; !ok || got != "sess-3" {
-		t.Errorf("control: the JOIN after the end listens to %q (open %t); want sess-3, the meeting the manager names", got, ok)
+		t.Errorf("control: the JOIN made while the meeting records listens to %q (open %t); want sess-3, the meeting the manager names", got, ok)
 	}
 	if got, ok := listening["agent-3"]; !ok || got != "" {
 		t.Errorf("the JOIN made while the manager ended a meeting listens to %q (open %t); want it waiting for the next meeting", got, ok)
+	}
+	if got, ok := listening["agent-5"]; !ok || got != "" {
+		t.Errorf("the JOIN made after an end of the meeting failed with its close time stored listens to %q (open %t); want it waiting for the next meeting: that end is retried at a time before this JOIN", got, ok)
 	}
 }
