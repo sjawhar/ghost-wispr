@@ -97,7 +97,7 @@ type JoinedStore interface {
 	EndJoinedAgent(id int64, at time.Time, reason string, owed *storage.OwedPointer) error
 	ForgetOwedPointer(id int64) error
 	GetSession(id string) (storage.Session, error)
-	FirstSessionNotEndedBy(at time.Time) (storage.Session, bool, error)
+	FirstSessionNotEndedBy(at time.Time, live string) (storage.Session, bool, error)
 	UnbindJoinedAgent(id int64, sessionID string, at time.Time) (bool, error)
 	UncheckedJoinedAgents() ([]storage.JoinedAgent, error)
 	CheckJoinedAgent(id int64, sessionID string) error
@@ -1590,7 +1590,7 @@ func (r *JoinedAgents) bindRowLocked(a *storage.JoinedAgent, recording string, a
 // answered holds for it, is none either: a page never lists an agent for a
 // meeting it could not hear (goneBeforeLocked).
 func (r *JoinedAgents) meetingForLocked(a *storage.JoinedAgent, recording string, answered map[string]envoy.SessionInfo) (storage.Session, error) {
-	session, found, err := r.cfg.Store.FirstSessionNotEndedBy(a.JoinedAt)
+	session, found, err := r.cfg.Store.FirstSessionNotEndedBy(a.JoinedAt, recording)
 	if err != nil {
 		return storage.Session{}, fmt.Errorf("read the meeting the join of %s made at %s listens to: %w", a.Agent, a.JoinedAt.Format(time.RFC3339Nano), err)
 	}
