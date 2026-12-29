@@ -380,17 +380,23 @@ func declaredPhases(files []*ast.File) []string {
 	return names
 }
 
-// isPhaseValue reports whether values, a constant's, is a Phase conversion
-// (Phase(7)): such a constant is of type Phase with no type written.
+// isPhaseValue reports whether values, a constant's, give it the type Phase
+// with no type written: a Phase conversion (Phase(7)), or an expression that
+// names a constant of that type (PhaseNone + 100), whose type Go carries to
+// the constant declared from it.
 func isPhaseValue(values []ast.Expr) bool {
+	phase := false
 	for _, value := range values {
-		call, ok := value.(*ast.CallExpr)
-		if !ok {
-			continue
-		}
-		if name, ok := call.Fun.(*ast.Ident); ok && name.Name == "Phase" {
-			return true
-		}
+		ast.Inspect(value, func(node ast.Node) bool {
+			name, ok := node.(*ast.Ident)
+			if !ok || !strings.HasPrefix(name.Name, "Phase") {
+				return true
+			}
+			// Phase(7) names the type, PhaseNone a constant of it: both
+			// make the constant declared from them one of the phases.
+			phase = true
+			return false
+		})
 	}
-	return false
+	return phase
 }

@@ -741,3 +741,105 @@ func TestTheStartTakesTheRetryItOwesAfterARetrysRestore(t *testing.T) {
 	}
 	expectNonePendingUnmarked(t, store, "the start's claim of the retry it owed")
 }
+
+// TestTheEndOfARetryKeepsTheRefinementARestoreMadePendingOwed fails if the
+// record that the start's automatic retry ended
+// (storage.SQLiteStore.FinishRefinementResume) throws away the record of a
+// refinement that is pending again. The sequence is the app's own: an end
+// owes the refinement (storage.OwesRefinement); a stop leaves the next
+// start owing one automatic retry; the start claims it (refinement_resume
+// attempted); a person's Retry restores the recording
+// (RestoreAudioForRefinement), which makes the refinement pending and keeps
+// the retry under way; the refinement never claims the restored recording;
+// and the start then records the retry finished (cmd/ghost-wispr,
+// resumeStoppedRefinements). That last write means "this attempt is over",
+// not "this refinement is done": while the refinement is pending or
+// running, clearing the record leaves it pending, not running and not
+// marked, which no start runs and the page offers no Retry for. Kept, the
+// next start makes the refinement failed, which the page offers a Retry
+// for, and owes no further automatic retry: this retry is exhausted.
+func TestTheEndOfARetryKeepsTheRefinementARestoreMadePendingOwed(t *testing.T) {
+	store := openStore(t, "retry-end.db")
+	const id = "20261120080131"
+	recording := endedWithRecording(t, store, id, storage.OwesRefinement)
+	if status, owed := owedAtNextStart(t, store, id); !owed || status != storage.RefinementFailed {
+		t.Fatalf("control: after the stop the refinement is %q, owed a retry %t; want %q and owed", status, owed, storage.RefinementFailed)
+	}
+	claimed, err := store.ClaimRefinementResume(id)
+	if err != nil || !claimed {
+		t.Fatalf("the start's claim of the retry it owed = %t, %v; want claimed", claimed, err)
+	}
+	restored := filepath.Join(filepath.Dir(recording), id+"-restored.mp3")
+	if err := os.WriteFile(restored, []byte("recorded audio"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The person's Retry restores the recording, and the refinement does
+	// not claim it: a stop, or a failure before the claim.
+	ok, err := store.RestoreAudioForRefinement(id, recording, restored)
+	if err != nil || !ok {
+		t.Fatalf("the Retry's restore: restored=%t, %v", ok, err)
+	}
+	expectNonePendingUnmarked(t, store, "the restore made during the retry")
+
+	if err := store.FinishRefinementResume(id); err != nil {
+		t.Fatalf("FinishRefinementResume: %v", err)
+	}
+
+	expectNonePendingUnmarked(t, store, "the end of the start's automatic retry")
+	status, owed := owedAtNextStart(t, store, id)
+	if owed || status != storage.RefinementFailed {
+		t.Fatalf("after the next start's recovery the refinement is %q, owed a retry %t; want %q, which the page offers a Retry for, and no automatic retry", status, owed, storage.RefinementFailed)
+	}
+}
+
+// TestTheEndOfARetryClearsTheRecordOfARefinementThatRan fails if the record
+// of the start's automatic retry outlives a retry whose refinement ran: the
+// control in the other direction for
+// storage.SQLiteStore.FinishRefinementResume, which keeps the record only
+// while the refinement is pending or running. A record left on a refinement
+// that completed makes the next start read the retry as one a stop cut off,
+// and tell a person it was lost (RecoverStaleRefinements, exhausted), for a
+// refinement that is done.
+func TestTheEndOfARetryClearsTheRecordOfARefinementThatRan(t *testing.T) {
+	store := openStore(t, "retry-ran.db")
+	const id = "20261120080131"
+	recording := endedWithRecording(t, store, id, storage.OwesRefinement)
+	if status, owed := owedAtNextStart(t, store, id); !owed || status != storage.RefinementFailed {
+		t.Fatalf("control: after the stop the refinement is %q, owed a retry %t; want %q and owed", status, owed, storage.RefinementFailed)
+	}
+	claimed, err := store.ClaimRefinementResume(id)
+	if err != nil || !claimed {
+		t.Fatalf("the start's claim of the retry it owed = %t, %v; want claimed", claimed, err)
+	}
+
+	// The retry runs the refinement, which completes.
+	generation, taken, err := store.ClaimRefinement(id, recording)
+	if err != nil || !taken {
+		t.Fatalf("ClaimRefinement = %t, %v; want claimed", taken, err)
+	}
+	if err := store.UpdateRefinementAtGeneration(id, "the refined line", storage.RefinementCompleted, "model", generation); err != nil {
+		t.Fatalf("record the refinement completed: %v", err)
+	}
+	if err := store.FinishRefinementResume(id); err != nil {
+		t.Fatalf("FinishRefinementResume: %v", err)
+	}
+
+	var resume string
+	if err := store.DB().QueryRow(`SELECT refinement_resume FROM sessions WHERE id = ?`, id).Scan(&resume); err != nil {
+		t.Fatalf("read refinement_resume: %v", err)
+	}
+	if resume != "" {
+		t.Errorf("after the end of a retry whose refinement completed the record is %q; want it cleared", resume)
+	}
+	status, owed := owedAtNextStart(t, store, id)
+	if owed || status != storage.RefinementCompleted {
+		t.Errorf("after the next start's recovery the refinement is %q, owed a retry %t; want %q and nothing owed", status, owed, storage.RefinementCompleted)
+	}
+	_, exhausted, err := store.RefinementResumes()
+	if err != nil {
+		t.Fatalf("RefinementResumes: %v", err)
+	}
+	if len(exhausted) != 0 {
+		t.Errorf("after the next start the retry of a refinement that completed reads as one a stop cut off: %v", exhausted)
+	}
+}
