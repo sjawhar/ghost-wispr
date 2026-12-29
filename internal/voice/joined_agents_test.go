@@ -56,6 +56,13 @@ type joinEnvoy struct {
 	fail      error
 	recipient envoy.SessionState
 	state     string
+	// answer, unless nil, is the hub's answer to the next sends: whether
+	// the hub stores the copy, what it answers and what the unit's client
+	// gives back. It is how a test plays one row of the answer map
+	// (/work/i3416/joinroster-private/r14-envoy-answer-map.md): a store
+	// with an answer the unit cannot read is a 503 after the store, and a
+	// refusal stores nothing.
+	answer *hubAnswer
 	// sending is closed as the next send starts and hold holds it there,
 	// so a test can make one round take time on its own clock. byAgent
 	// does the same for the next send to one agent: a round sends to its
@@ -63,6 +70,18 @@ type joinEnvoy struct {
 	sending chan struct{}
 	hold    chan struct{}
 	byAgent map[string]sendHold
+	// lookups holds the registry read of one agent where it is, so a test
+	// can see what the rest of a round does while one read is out.
+	lookups map[string]sendHold
+}
+
+// hubAnswer is one row of the answer map as the fake hub plays it: whether
+// the hub holds the message under its key after the call, and what the
+// unit's own client gives back for it.
+type hubAnswer struct {
+	stores bool
+	result envoy.SendResult
+	err    error
 }
 
 // sendHold is a held send: closed when it starts, and what lets it go.
@@ -71,7 +90,25 @@ type sendHold struct {
 }
 
 func newJoinEnvoy(now func() time.Time) *joinEnvoy {
-	return &joinEnvoy{now: now, states: map[string]envoy.SessionInfo{}, recipient: envoy.StateLive, state: "connected", byAgent: map[string]sendHold{}}
+	return &joinEnvoy{now: now, states: map[string]envoy.SessionInfo{}, recipient: envoy.StateLive, state: "connected", byAgent: map[string]sendHold{}, lookups: map[string]sendHold{}}
+}
+
+// answers makes the hub answer every send as that row of the answer map,
+// until it is called with nil.
+func (e *joinEnvoy) answers(answer *hubAnswer) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.answer = answer
+}
+
+// holdNextLookupOf stops the registry read of agent where it is, as
+// holdNextSendTo stops a send.
+func (e *joinEnvoy) holdNextLookupOf(agent string) (started, release chan struct{}) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	held := sendHold{started: make(chan struct{}), release: make(chan struct{})}
+	e.lookups[agent] = held
+	return held.started, held.release
 }
 
 // holdNextSend stops the next send where it is, and gives back the channel
@@ -114,7 +151,21 @@ func (e *joinEnvoy) fails(err error) {
 	e.fail = err
 }
 
-func (e *joinEnvoy) Lookup(_ context.Context, id string) (envoy.SessionInfo, error) {
+func (e *joinEnvoy) Lookup(ctx context.Context, id string) (envoy.SessionInfo, error) {
+	e.mu.Lock()
+	held, holding := e.lookups[id]
+	if holding {
+		delete(e.lookups, id)
+	}
+	e.mu.Unlock()
+	if holding {
+		close(held.started)
+		select {
+		case <-held.release:
+		case <-ctx.Done():
+			return envoy.SessionInfo{}, ctx.Err()
+		}
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if info, known := e.states[id]; known {
@@ -144,13 +195,54 @@ func (e *joinEnvoy) Send(_ context.Context, request *envoy.SendRequest) (envoy.S
 	if e.fail != nil {
 		return envoy.SendResult{}, e.fail
 	}
+	duplicate := false
 	for _, held := range e.stored {
 		if held.key == sent.key {
-			return envoy.SendResult{RecipientState: e.recipient, State: e.state, Duplicate: true}, nil
+			duplicate = true
+			break
 		}
 	}
-	e.stored = append(e.stored, sent)
-	return envoy.SendResult{RecipientState: e.recipient, State: e.state}, nil
+	// Every answer the hub gives carries an event id, a duplicate's
+	// included: publishHeld answers with the copy it read back
+	// (cmd/listener/stored_copy.go:91,99 at hub 41754000). The unit's own
+	// client takes an answer with none for an error it cannot read
+	// (internal/envoy/session.go:228-230, 954-955), which the rows below
+	// name as such.
+	if e.answer == nil {
+		if duplicate {
+			return envoy.SendResult{EventID: sent.key, RecipientState: e.recipient, State: e.state, Duplicate: true}, nil
+		}
+		e.stored = append(e.stored, sent)
+		return envoy.SendResult{EventID: sent.key, RecipientState: e.recipient, State: e.state}, nil
+	}
+	// The hub stores the copy before it answers, so a row that stores and
+	// then fails to answer is the lost answer, not a lost pointer.
+	if e.answer.stores && !duplicate {
+		e.stored = append(e.stored, sent)
+	}
+	result := e.answer.result
+	if duplicate {
+		// A resend of a message the hub holds under that key: duplicate,
+		// with whatever state the row names, and with its event id.
+		result.Duplicate = true
+	}
+	if result.EventID == "" && e.answer.err == nil {
+		result.EventID = sent.key
+	}
+	return result, e.answer.err
+}
+
+// attempts are the sends made to agent, in order, stored or not.
+func (e *joinEnvoy) attempts(agent string) []sentPointer {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var mine []sentPointer
+	for _, p := range e.sends {
+		if p.to == agent {
+			mine = append(mine, p)
+		}
+	}
+	return mine
 }
 
 // to are the pointers Envoy stored for agent, oldest first.
@@ -195,21 +287,21 @@ type joinRig struct {
 	open      bool
 }
 
-// countingStore counts the writes with which a round finishes a pointer: it
-// records the cursor of the join it sent to, or forgets the last pointer it
-// owed, as the last thing it does for that pointer (applyStored), and then
-// reads the clock no more. So a test that has seen Envoy store a pointer
-// and waits for the write of it knows the clock is its own again and a step
-// of it cannot land inside the round.
+// countingStore counts the writes with which a sender finishes a pointer: it
+// lands the pointer Envoy holds for the join it sent to, or forgets the last
+// pointer it owed, as the last thing it does for that pointer (landFlight),
+// and then reads the clock no more. So a test that has seen Envoy store a
+// pointer and waits for the write of it knows the clock is its own again and
+// a step of it cannot land inside the round.
 type countingStore struct {
 	JoinedStore
 	writes atomic.Int64
 }
 
-func (s *countingStore) NoteJoinedAgentPointer(id, toMs int64) error {
-	err := s.JoinedStore.NoteJoinedAgentPointer(id, toMs)
+func (s *countingStore) LandJoinedAgentPointer(id int64, sessionID string, sinceMs, toMs int64) (bool, error) {
+	landed, err := s.JoinedStore.LandJoinedAgentPointer(id, sessionID, sinceMs, toMs)
 	s.writes.Add(1)
-	return err
+	return landed, err
 }
 
 func (s *countingStore) ForgetOwedPointer(id int64) error {
