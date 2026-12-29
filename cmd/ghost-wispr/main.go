@@ -1314,7 +1314,7 @@ func main() {
 	// the store, while its segment is there, naming the session and the
 	// segment's time.
 	refusedCuts := newRefusedCuts(store)
-	deletion, err := newAppDeleteRunner(store, cfgStore, manager, manager.RefineSession, manager.SummarizeSession, refusedCuts, warningRegistry, appLogger)
+	deletion, err := newAppDeleteRunner(store, cfgStore, manager, manager.RefineSession, manager.RefinesRecordings, manager.SummarizeSession, refusedCuts, warningRegistry, appLogger)
 	if err != nil {
 		panic(fmt.Sprintf("segment deletion: %v", err))
 	}

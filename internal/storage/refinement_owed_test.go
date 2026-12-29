@@ -305,7 +305,7 @@ func TestARestoreForARetryMarksOnlyARefinementItMakesPending(t *testing.T) {
 	}
 
 	for id, path := range map[string]string{failed: "/audio/a.mp3", running: "/audio/b.mp3", retried: "/audio/c.mp3", test: "/audio/d.wav"} {
-		restored, err := store.RestoreAudioForRefinement(id, path, path+".restored")
+		restored, err := store.RestoreAudioForRefinement(id, path, path+".restored", OwesRefinement)
 		if err != nil || !restored {
 			t.Fatalf("RestoreAudioForRefinement(%s) = %t, %v; want the recordings recorded", id, restored, err)
 		}
@@ -317,6 +317,51 @@ func TestARestoreForARetryMarksOnlyARefinementItMakesPending(t *testing.T) {
 		}
 	}
 	expectAudio(t, store, running, "/audio/b.mp3.restored", "", RefinementRunning)
+}
+
+// TestARestoreForARetryOwesARefinementOnlyWhenTheUnitRefines fails if the
+// write that records the recordings restored for a person's Retry marks the
+// refinement it makes pending on a unit that refines no recording, or
+// leaves it unmarked on one that does. The Retry route gives the option its
+// own unit answers (cmd/ghost-wispr, segmentDeleteRunner.refines,
+// session.Manager.RefinesRecordings). Marked where nothing refines, the
+// next start would make the refinement failed and the page would offer a
+// Retry the unit can never run, a state the restore never made before.
+func TestARestoreForARetryOwesARefinementOnlyWhenTheUnitRefines(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		refines bool
+	}{
+		{name: "the unit refines recordings", refines: true},
+		{name: "no batch transcription"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runParallel(t)
+			store := newTestSQLiteStore(t)
+			const id = "20261120080131"
+			endedAndSynced(t, store, id, "/audio/a.mp3", RefinementFailed)
+			var opts []EndOption
+			if tc.refines {
+				opts = append(opts, OwesRefinement)
+			}
+
+			restored, err := store.RestoreAudioForRefinement(id, "/audio/a.mp3", "/audio/a-restored.mp3", opts...)
+			if err != nil || !restored {
+				t.Fatalf("RestoreAudioForRefinement = %t, %v; want the recordings recorded", restored, err)
+			}
+
+			want := ""
+			var owed []string
+			if tc.refines {
+				want, owed = refinementResumeSealWait, []string{id}
+			}
+			if got := refinementResume(t, store, id); got != want {
+				t.Errorf("after the recordings restored for a Retry on a unit that refines recordings %t, session %s has refinement_resume %q; want %q", tc.refines, id, got, want)
+			}
+			recoverRefinements(t, store) // the next start
+			expectResumes(t, store, "after the next start", owed, nil)
+		})
+	}
 }
 
 // TestARefusedClaimKeepsARetryTheSessionMayStillTake fails if the start's

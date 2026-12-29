@@ -678,7 +678,7 @@ func TestARestoreForARetryLeavesTheRefinementItMakesPendingOwed(t *testing.T) {
 	}
 
 	// The Retry's restore: Drive's copies come back under their own names.
-	ok, err := store.RestoreAudioForRefinement(id, recording, restored)
+	ok, err := store.RestoreAudioForRefinement(id, recording, restored, storage.OwesRefinement)
 	if err != nil || !ok {
 		t.Fatalf("RestoreAudioForRefinement = %t, %v; want the recordings recorded", ok, err)
 	}
@@ -713,7 +713,7 @@ func TestTheStartTakesTheRetryItOwesAfterARetrysRestore(t *testing.T) {
 	if err := os.WriteFile(restored, []byte("recorded audio"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	ok, err := store.RestoreAudioForRefinement(id, recording, restored)
+	ok, err := store.RestoreAudioForRefinement(id, recording, restored, storage.OwesRefinement)
 	if err != nil || !ok {
 		t.Fatalf("the Retry's restore: restored=%t, %v", ok, err)
 	}
@@ -775,7 +775,7 @@ func TestTheEndOfARetryKeepsTheRefinementARestoreMadePendingOwed(t *testing.T) {
 	}
 	// The person's Retry restores the recording, and the refinement does
 	// not claim it: a stop, or a failure before the claim.
-	ok, err := store.RestoreAudioForRefinement(id, recording, restored)
+	ok, err := store.RestoreAudioForRefinement(id, recording, restored, storage.OwesRefinement)
 	if err != nil || !ok {
 		t.Fatalf("the Retry's restore: restored=%t, %v", ok, err)
 	}
