@@ -1597,9 +1597,11 @@ func TestManager_BatchRefinement_SubmitsAndStoresRefinedTranscript(t *testing.T)
 
 // endBackgroundWork stops manager's background work and waits for its end, in a
 // testing/synctest bubble. Work that has not ended after a minute of the bubble's
-// clock ends the process, with a message that names it. Work that waits on a lock,
-// a system call or a channel made outside the bubble keeps the clock still, so the
-// test then runs until go test's own timeout.
+// clock ends the process, with a message that names it. It panics because, after
+// a t.Fatal, synctest.Test still waits for every goroutine of the bubble. The
+// clock stands still during a system call, a computation, and a wait for a lock or
+// for a channel made outside the bubble. Such work passes, however long it takes,
+// if it ends by itself; if it does not, the test runs until go test's own timeout.
 func endBackgroundWork(manager *Manager) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -1617,11 +1619,11 @@ func TestManager_BatchRefinement_TimeoutFallsBackToStreamingTranscript(t *testin
 		transcriptC := make(chan string, 1)
 
 		manager := NewManager(store, recorder, transcriptCapturingSummarizer{transcriptC: transcriptC}, nil, NewDetector(time.Hour), 0)
+		defer endBackgroundWork(manager)
 		manager.SetBatchTranscriber(batchTranscriberMock{
 			transcript: "late refinement transcript",
 			delay:      250 * time.Millisecond,
 		})
-		defer endBackgroundWork(manager)
 		manager.SetRefinementWaitTimeout(25 * time.Millisecond)
 
 		if err := manager.ensureSessionStarted(time.Now().UTC()); err != nil {
@@ -1718,11 +1720,11 @@ func TestManager_BatchRefinement_LateCompletionRecanonicalizes(t *testing.T) {
 		transcriptC := make(chan string, 1)
 
 		manager := NewManager(store, recorder, transcriptCapturingSummarizer{transcriptC: transcriptC}, nil, NewDetector(time.Hour), 0)
+		defer endBackgroundWork(manager)
 		manager.SetBatchTranscriber(batchTranscriberMock{
 			transcript: "late refined transcript",
 			delay:      250 * time.Millisecond,
 		})
-		defer endBackgroundWork(manager)
 		manager.SetRefinementWaitTimeout(25 * time.Millisecond)
 
 		if err := manager.ensureSessionStarted(time.Now().UTC()); err != nil {
