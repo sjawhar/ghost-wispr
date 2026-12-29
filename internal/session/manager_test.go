@@ -1594,6 +1594,31 @@ func TestManager_BatchRefinement_SubmitsAndStoresRefinedTranscript(t *testing.T)
 	}
 }
 
+// lateSummaryWait bounds the wait for a summary that goes on without its
+// refinement. It is below the manager's own refinement wait of 30 s, so a
+// manager that ignores SetRefinementWaitTimeout fails.
+const lateSummaryWait = 20 * time.Second
+
+// waitSummaryCompleted waits until the store holds the session's summary. A
+// refinement released after it is late for certain: its result comes after
+// the summary's.
+func (s *storeMock) waitSummaryCompleted(t *testing.T, sessionID string) {
+	t.Helper()
+	deadline := time.Now().Add(lateSummaryWait)
+	for {
+		s.mu.Lock()
+		status := s.summaryStatus[sessionID]
+		s.mu.Unlock()
+		if status == storage.SummaryCompleted {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected summary status %q, got %q", storage.SummaryCompleted, status)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestManager_BatchRefinement_TimeoutFallsBackToStreamingTranscript(t *testing.T) {
 	store := newStoreMock()
 	recorder := &recorderMock{recordingPath: filepath.Join(t.TempDir(), "recording.mp3")}
@@ -1627,10 +1652,11 @@ func TestManager_BatchRefinement_TimeoutFallsBackToStreamingTranscript(t *testin
 		if !strings.Contains(usedTranscript, "streaming transcript only") {
 			t.Fatalf("expected summary to use streaming transcript, got %q", usedTranscript)
 		}
-	case <-time.After(30 * time.Second):
+	case <-time.After(lateSummaryWait):
 		t.Fatal("expected summarization call")
 	}
 
+	store.waitSummaryCompleted(t, sessionID)
 	close(late)
 	manager.backgroundWork.Wait() // the refinement stores its result before it ends
 
@@ -1724,11 +1750,12 @@ func TestManager_BatchRefinement_LateCompletionRecanonicalizes(t *testing.T) {
 		if strings.Contains(usedTranscript, "late refined transcript") {
 			t.Fatalf("expected streaming fallback transcript on timeout, got %q", usedTranscript)
 		}
-	case <-time.After(30 * time.Second):
+	case <-time.After(lateSummaryWait):
 		t.Fatal("expected summarization call")
 	}
 
 	// Wait for late refinement to complete and re-canonicalize.
+	store.waitSummaryCompleted(t, sessionID)
 	close(late)
 	manager.backgroundWork.Wait()
 
