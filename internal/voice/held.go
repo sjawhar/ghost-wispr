@@ -116,6 +116,14 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 		l.mu.Unlock()
 	}
 	item.Held = item.SessionID == sessionID && sessionID != ""
+	if item.Held {
+		// Before the insert: the voice can say the message only once its row
+		// is stored, so each word it says of it begins a said run after it
+		// (saidLocked).
+		l.mu.Lock()
+		l.heldAt = item.At
+		l.mu.Unlock()
+	}
 	id, inserted, err := rec.AddVoiceItem(item)
 	if errors.Is(err, storage.ErrVoiceItemErased) {
 		return nil

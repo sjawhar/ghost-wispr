@@ -48,10 +48,11 @@ func (d *loudDevice) heard() (time.Time, int) {
 }
 
 // meetingEnd is a way a meeting ends: close is what the unit does to the
-// voice before the session manager ends the meeting.
+// voice before the session manager ends the meeting, given the rig's gate
+// closing and its loop.
 type meetingEnd struct {
 	name  string
-	close func(r *liveRig)
+	close func(closeGate func(), l *voice.Loop)
 }
 
 // meetingEnds are the three ways a meeting ends with a voice in it: a pause
@@ -59,9 +60,44 @@ type meetingEnd struct {
 // with the gate open (a new meeting, or the end of a quiet one) closes
 // nothing first.
 var meetingEnds = []meetingEnd{
-	{"pause", func(r *liveRig) { r.closeGate() }},
-	{"stop", func(r *liveRig) { r.l.Close() }},
-	{"end with the gate open", func(*liveRig) {}},
+	{"pause", func(closeGate func(), _ *voice.Loop) { closeGate() }},
+	{"stop", func(_ func(), l *voice.Loop) { l.Close() }},
+	{"end with the gate open", func(func(), *voice.Loop) {}},
+}
+
+// startedMeeting is a real store and a real session.Manager on it, with a
+// meeting started.
+func startedMeeting(t *testing.T) (*storage.SQLiteStore, *session.Manager, string) {
+	t.Helper()
+	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "voice.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	manager := session.NewManager(store, nil, nil, nil, session.NewDetector(time.Hour), 0)
+	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
+	id, err := manager.ManualStartSession(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store, manager, id
+}
+
+// recordRows are the rows of session sessionID's voice record but its
+// agents' messages, as kind:text/status.
+func recordRows(t *testing.T, store *storage.SQLiteStore, sessionID string) []string {
+	t.Helper()
+	items, err := store.VoiceItems(sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []string
+	for i := range items {
+		if items[i].Kind != "reply" {
+			rows = append(rows, items[i].Kind+":"+items[i].Text+"/"+items[i].Status)
+		}
+	}
+	return rows
 }
 
 // saidAtTheEnd is one meeting that ends after an agent's message reached the
@@ -142,24 +178,23 @@ func replyHeld(store *storage.SQLiteStore, sessionID string) (bool, error) {
 	return false, errors.New("the delivered message has no row")
 }
 
-// newSaidAtTheEnd starts a meeting with a real session.Manager on a real
-// store, the loop's BeforeSessionEnd in its hook (heldAtTheEnd), wakes
-// GPT-Live's real session over the fake Live server, delivers agent-1's
-// message "The bridge is ready." (held, as the room has not asked for it),
-// and waits until the voice has it and 600 ms of its stream have gone.
+// newSaidAtTheEnd starts a meeting (startSaidAtTheEnd), delivers agent-1's
+// message (deliver), and waits until 600 ms of the voice's stream have gone.
 func newSaidAtTheEnd(t *testing.T) *saidAtTheEnd {
 	t.Helper()
-	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "voice.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	manager := session.NewManager(store, nil, nil, nil, session.NewDetector(time.Hour), 0)
-	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
-	id, err := manager.ManualStartSession(context.Background(), "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := startSaidAtTheEnd(t)
+	s.deliver()
+	s.r.clock.Advance(time.Second)
+	waitUntil(t, "the primary clock to reach 600 ms", func() bool { return s.c.PrimarySamples() >= 600*24 })
+	return s
+}
+
+// startSaidAtTheEnd starts a meeting with a real session.Manager on a real
+// store, the loop's BeforeSessionEnd in its hook (heldAtTheEnd), and wakes
+// GPT-Live's real session over the fake Live server.
+func startSaidAtTheEnd(t *testing.T) *saidAtTheEnd {
+	t.Helper()
+	store, manager, id := startedMeeting(t)
 	device := &loudDevice{}
 	r := newLiveRig(t, func(r *liveRig) {
 		r.rec, r.device = store, device
@@ -168,15 +203,22 @@ func newSaidAtTheEnd(t *testing.T) *saidAtTheEnd {
 	s := &saidAtTheEnd{t: t, store: store, manager: manager, id: id, device: device, r: r, atEnd: &heldAtTheEnd{}}
 	manager.SetBeforeSessionEndHook(s.atEnd.hook(store, r.l.BeforeSessionEnd))
 	s.c = r.wake("check the bridge")
-	if err := r.l.Deliver(context.Background(), &envoy.Message{
-		EventID: "evt-1", SourceSession: "agent-1", Text: "The bridge is ready.", IssuedAt: r.clock.Now(),
+	return s
+}
+
+// deliver delivers agent-1's message "The bridge is ready.", which is held,
+// as the room has not asked for it, and waits until the voice has it.
+func (s *saidAtTheEnd) deliver() {
+	s.t.Helper()
+	if err := s.r.l.Deliver(context.Background(), &envoy.Message{
+		EventID: "evt-1", SourceSession: "agent-1", Text: "The bridge is ready.", IssuedAt: s.r.clock.Now(),
 	}); err != nil {
-		t.Fatal(err)
+		s.t.Fatal(err)
 	}
 	if !s.held() {
-		t.Fatal("control: the delivered message is not held")
+		s.t.Fatal("control: the delivered message is not held")
 	}
-	waitUntil(t, "the voice to get the message", func() bool {
+	waitUntil(s.t, "the voice to get the message", func() bool {
 		for _, text := range s.c.contexts() {
 			if strings.Contains(text, "The bridge is ready.") {
 				return true
@@ -184,9 +226,6 @@ func newSaidAtTheEnd(t *testing.T) *saidAtTheEnd {
 		}
 		return false
 	})
-	r.clock.Advance(time.Second)
-	waitUntil(t, "the primary clock to reach 600 ms", func() bool { return s.c.PrimarySamples() >= 600*24 })
-	return s
 }
 
 // held reports whether the message's row is still held.
@@ -203,7 +242,7 @@ func (s *saidAtTheEnd) held() bool {
 // owes after it and the rows of the voice's record, as kind:text/status.
 func (s *saidAtTheEnd) end(end meetingEnd) (owed []storage.UnheardNotice, record []string) {
 	s.t.Helper()
-	end.close(s.r)
+	end.close(s.r.closeGate, s.r.l)
 	if err := s.manager.ForceEndSession(context.Background()); err != nil {
 		s.t.Fatal(err)
 	}
@@ -211,16 +250,7 @@ func (s *saidAtTheEnd) end(end meetingEnd) (owed []storage.UnheardNotice, record
 	if err != nil {
 		s.t.Fatal(err)
 	}
-	items, err := s.store.VoiceItems(s.id)
-	if err != nil {
-		s.t.Fatal(err)
-	}
-	for i := range items {
-		if items[i].Kind != "reply" {
-			record = append(record, items[i].Kind+":"+items[i].Text+"/"+items[i].Status)
-		}
-	}
-	return owed, record
+	return owed, recordRows(s.t, s.store, s.id)
 }
 
 // TestAMessageTheVoiceSaidJustBeforeTheMeetingEndedGetsNoNotice fails if an
@@ -289,6 +319,84 @@ func TestAMessageTheVoiceSaidJustBeforeTheMeetingEndedGetsNoNotice(t *testing.T)
 				}
 				want := 0
 				if after == never {
+					want = 1
+				}
+				if len(owed) != want {
+					t.Errorf("the store owes %d notices %+v, want %d", len(owed), owed, want)
+				}
+			})
+		}
+	}
+}
+
+// TestAMessageThatCameWhileGPTLiveTalkedAndThatItSaidGetsNoNotice fails if an
+// agent whose held message came while GPT-Live was talking, and which the
+// voice then said in the same speech, to its last sound on the speaker, is
+// told that nobody heard it because the meeting ended 100 ms after that
+// sound. GPT-Live decides no word of the speech before 2 s of quiet, so the
+// words before the message and the message's own are undecided together as
+// the meeting ends. The controls: the message never said, which owes one
+// notice, and the message whose row the confirmed words had already cleared.
+//
+// A pause escapes the fault on this path: GPT-Live's close decides each
+// fragment in an event of its own, which splits the row at the message. The
+// same fault through a close that decides them together is pinned with the
+// fake voice (TestAMessageTheVoiceSaidInTheSpeechUnderWayWhenItCameGetsNoNotice).
+func TestAMessageThatCameWhileGPTLiveTalkedAndThatItSaidGetsNoNotice(t *testing.T) {
+	const (
+		said    = "the voice said it in the speech under way"
+		never   = "control: the voice never said it"
+		cleared = "control: the confirmed words cleared it first"
+	)
+	for _, end := range meetingEnds {
+		for _, how := range []string{said, never, cleared} {
+			t.Run(end.name+"/"+how, func(t *testing.T) {
+				voice.RunParallel(t)
+				s := startSaidAtTheEnd(t)
+				waitUntil(t, "the primary clock to reach 600 ms", func() bool { return s.c.PrimarySamples() >= 600*24 })
+				// The wake's start sound ends before the words come, so the
+				// loud frames after them are theirs.
+				waitUntil(t, "the speaker to end the start sound", func() bool {
+					last, n := s.device.heard()
+					return n > 0 && time.Since(last) > 100*time.Millisecond
+				})
+				_, before := s.device.heard()
+				saids := s.c.obs.count(voice.Said)
+				s.c.timedText(" One moment, let me look.", 0)
+				s.c.QueueAudio(tone(1500 * time.Millisecond))
+				waitUntil(t, "the loop to take the first words", func() bool { return s.c.obs.count(voice.Said) > saids })
+				waitUntil(t, "the speaker to play half a second of the first words", func() bool {
+					_, n := s.device.heard()
+					return n-before >= 48000/2
+				})
+				s.r.clock.Advance(time.Second)
+				s.deliver()
+				s.r.clock.Advance(time.Second)
+				_, mid := s.device.heard()
+				if how != never {
+					s.c.timedText(" The bridge is ready.", 0)
+					s.c.QueueAudio(tone(600 * time.Millisecond))
+				}
+				s.c.WaitSent(t)
+				// The last loud frame is the last sound once none came for 100 ms.
+				waitUntil(t, "the speaker to play to its last sound", func() bool {
+					last, n := s.device.heard()
+					return (how == never || n > mid) && time.Since(last) > 100*time.Millisecond
+				})
+				if how == cleared {
+					waitUntil(t, "the confirmed words to clear the message", func() bool { return !s.held() })
+				}
+				last, loud := s.device.heard()
+				since := time.Since(last)
+				owed, record := s.end(end)
+				heldAtEnd := s.atEnd.last(t)
+				t.Logf("the end came %v after the last sound (%d loud samples of the voice), the message held %v as the end began its write; the store owes %+v; the record holds %q",
+					since.Round(time.Millisecond), loud-before, heldAtEnd, owed, record)
+				if wantHeld := how != cleared; heldAtEnd != wantHeld {
+					t.Errorf("the message's row was held %v as the end began its write, want %v", heldAtEnd, wantHeld)
+				}
+				want := 0
+				if how == never {
 					want = 1
 				}
 				if len(owed) != want {

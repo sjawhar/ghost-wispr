@@ -216,6 +216,7 @@ type Loop struct {
 	heldEpoch      uint64
 	heldLit        bool
 	heldFor        string
+	heldAt         time.Time
 	later          []func() // run once mu is released (unlock)
 	closed         bool
 	off            bool
@@ -1487,7 +1488,11 @@ func (l *Loop) saidLocked(tk *talk, e *TalkEvent, now time.Time) {
 		}
 	}
 	if ex != nil && !tk.noRows && !ex.heardFrom.IsZero() && !ex.heardTo.IsZero() {
-		if said == nil || said.status != storage.VoiceDeliveryPending {
+		// A held message stored since the run began starts a run of its own
+		// at this word: the end counts only the runs that began after a
+		// message was stored (storage, queueUnheardNotices), and the words
+		// that say it come after it, as the voice is told it only then.
+		if said == nil || said.status != storage.VoiceDeliveryPending || !said.at.After(l.heldAt) && now.After(l.heldAt) {
 			said = &loopSaid{speech: e.Speech, at: now, status: storage.VoiceDeliveryPending}
 			ex.said = append(ex.said, said)
 		}
