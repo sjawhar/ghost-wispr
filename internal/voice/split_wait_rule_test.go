@@ -16,9 +16,9 @@ import (
 // status it was decided with. It must not wait for an exchange it has
 // already passed either, since that flush is done.
 //
-// Each case is the one before it with a single reason to wait removed, so
-// every clause of the rule is read by at least one case, and the first case
-// is the control: with nothing removed, the run waits. Two of the cases
+// Each case is the control with one reason to wait removed, so every clause
+// of the rule is read by a case of its own, and the control itself, with
+// nothing removed, is the case where the run waits. Two of the cases
 // build a state the loop itself does not reach, and they read the clause
 // that keeps the rule's reading plain: a talk that keeps no rows is already
 // abandoned by the caller's own flush before the loop, and hear() writes
