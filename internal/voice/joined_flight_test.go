@@ -265,3 +265,66 @@ func TestASlowRegistryReadOfOneAgentHoldsNoOther(t *testing.T) {
 		t.Fatalf("a1 got %d pointers once its read answered, want one in the same round", got)
 	}
 }
+
+// TestALeaveDuringAFlightNamesItsLinesToNobody is B3's third red test: an
+// agent that leaves while a send is out gets that pointer from nobody. The
+// leave clears the flight in its own write, so no later sender finds it and
+// resends it, and the row keeps none (R5: an agent that left gets no
+// pointer, live or last).
+func TestALeaveDuringAFlightNamesItsLinesToNobody(t *testing.T) {
+	t.Parallel()
+	rig := newJoinRig(t, "")
+	rig.record("m1")
+	rig.join("a1")
+	rig.say("m1", "one")
+	rig.envoy.answers(storedThenLost())
+	rig.round()
+	rig.envoy.answers(nil)
+	if sent := rig.envoy.attempts("a1"); len(sent) != 1 {
+		t.Fatalf("a1 got %d sends in the round, want the one whose answer was lost", len(sent))
+	}
+
+	rig.leave("a1")
+	rig.say("m1", "two")
+	rig.round()
+
+	if sent := rig.envoy.attempts("a1"); len(sent) != 1 {
+		t.Fatalf("a1 got %d sends once it left, want no pointer after the one whose answer was lost:\n%s", len(sent), pointersOf(sent))
+	}
+	for _, row := range rig.listed("m1") {
+		if row.Agent == "a1" && row.Flight != nil {
+			t.Fatalf("the join of a1 keeps the flight %+v after its LEAVE, so a later sender names its lines to an agent that left", row.Flight)
+		}
+	}
+}
+
+// TestASealWithEnvoyDownDoesNotHoldTheRefinement is B3's fourth red test: the
+// sealed hook fixes the last ranges and reports them fixed while a send is
+// out and Envoy answers nothing, so the manager starts the meeting's batch
+// refinement. The seal takes no send lock and waits for no Envoy: the last
+// range is fixed from the flight's to_ms (B3, V1).
+func TestASealWithEnvoyDownDoesNotHoldTheRefinement(t *testing.T) {
+	t.Parallel()
+	rig := newJoinRig(t, "")
+	rig.record("m1")
+	rig.join("a1")
+	line := rig.say("m1", "one")
+	rig.envoy.answers(storedThenLost())
+	rig.round()
+	if open := rig.openJoin("a1"); open.Flight == nil {
+		t.Fatal("control: the round left no flight on a1's join, so this seal has no send out to wait for")
+	}
+
+	rig.envoy.fails(errEnvoyDown)
+	rig.endWrite("m1")
+	if err := rig.roster.SessionSealed("m1"); err != nil {
+		t.Fatalf("the sealed hook held the refinement of m1 while a send was out and Envoy was down: %v", err)
+	}
+	owed, err := rig.store.JoinedAgentsOwedAPointer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(owed) != 1 || owed[0].Owed == nil || owed[0].Owed.SinceMs != line {
+		t.Fatalf("the seal fixed %+v, want one last range beginning at the flight's end %d", owed, line)
+	}
+}
