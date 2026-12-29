@@ -2,8 +2,10 @@ package voice_test
 
 import (
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -35,10 +37,16 @@ type liveCue struct {
 	do func()
 }
 
-func newLateLive(t *testing.T) *lateLive {
+// newLateLive is one; change, if set, changes its rig before the loop starts.
+func newLateLive(t *testing.T, change ...func(*liveRig)) *lateLive {
 	t.Helper()
 	l := &lateLive{t: t, rec: &liveHeldRecord{}}
-	l.r = newLiveRig(t, func(r *liveRig) { r.bubble, r.rec, r.waiting = true, l.rec, &liveHeldLight{} })
+	l.r = newLiveRig(t, func(r *liveRig) {
+		r.bubble, r.rec, r.waiting = true, l.rec, &liveHeldLight{}
+		for _, f := range change {
+			f(r)
+		}
+	})
 	l.c = l.r.wake("check the bridge")
 	l.c.DelegationCreated("d1", "r1")
 	time.Sleep(time.Second)
@@ -107,16 +115,19 @@ func (l *lateLive) goAhead() string {
 	before := len(l.c.contexts())
 	l.r.hear("Wispr, go ahead")
 	synctest.Wait()
-	for _, told := range l.c.contexts()[before:] {
-		if told != voice.HeldAnswerContext {
-			if strings.Contains(told, "heard everything") {
-				l.t.Errorf("the wake told the voice %q, and the record cannot show that", told)
-			}
-			return told
+	var told []string
+	for _, text := range l.c.contexts()[before:] {
+		if text != voice.HeldAnswerContext {
+			told = append(told, text)
 		}
 	}
-	l.t.Fatal("the wake told the voice nothing")
-	return ""
+	if len(told) != 1 {
+		l.t.Fatalf("the wake told the voice %q, want one text", told)
+	}
+	if strings.Contains(told[0], "heard everything") {
+		l.t.Errorf("the wake told the voice %q, and the record cannot show that", told[0])
+	}
+	return told[0]
 }
 
 func (l *lateLive) held() []string {
@@ -177,6 +188,139 @@ func TestAWakeDuringAGPTLiveLateAnswerLosesNoWord(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// changingRecord is a record that changes, from when it is armed, once the loop
+// has read it asIs times to tell the voice what it holds: no answer that waited
+// does, and changedTo does. The reads that only end the results the room heard
+// do not count, and see the record as it is.
+type changingRecord struct {
+	voice.Recorder
+	asIs  int64
+	armed atomic.Bool
+	reads atomic.Int64
+}
+
+const changedTo = "The deploy failed at noon."
+
+func (r *changingRecord) VoiceItems(session string) ([]storage.VoiceItem, error) {
+	if !r.armed.Load() || endsHeard() || r.reads.Add(1) <= r.asIs {
+		return r.Recorder.VoiceItems(session)
+	}
+	return []storage.VoiceItem{{ID: 1000, SessionID: session, Kind: "said", Status: storage.VoiceDeliveryHeld, Held: true, Text: changedTo}}, nil
+}
+
+// endsHeard reports whether the caller's read is one that ends the results the
+// room heard (Loop.endHeardLocked, Loop.endHeardResults). A new name for those
+// makes readAsIs fail.
+func endsHeard() bool {
+	pcs := make([]uintptr, 16)
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs)])
+	for {
+		frame, more := frames.Next()
+		if strings.Contains(frame.Function, ".endHeard") {
+			return true
+		}
+		if !more {
+			return false
+		}
+	}
+}
+
+// readAsIs fails the test unless the loop read the record, to tell the voice,
+// as often as it stays the same. One more read could give the voice another
+// record than the first.
+func (r *changingRecord) readAsIs(t *testing.T) {
+	t.Helper()
+	if n := r.reads.Load(); n != r.asIs {
+		t.Errorf("the wake read the record %d times to tell the voice, want %d", n, r.asIs)
+	}
+}
+
+// claimsHeard reports whether told says that the room heard something: the
+// record cannot show that of every word the voice said.
+func claimsHeard(told string) bool {
+	return strings.Contains(strings.ReplaceAll(told, "not heard", ""), "heard")
+}
+
+// TestAWakeTellsGPTLiveWhatOneReadOfTheRecordHolds fails if what GPT-Live
+// receives at a wake, in the session it has or in one that the wake opens, does
+// not give the late answer that waits, or gives one that the room heard; if it
+// says that the voice may have been in the middle of an answer when the wake cut
+// none, or does not when it did; if it says that the room heard anything; or if
+// any of it comes from one more read of the record, which can say something
+// else.
+func TestAWakeTellsGPTLiveWhatOneReadOfTheRecordHolds(t *testing.T) {
+	const answer = "Posted XYZ three is done."
+	for _, tc := range []struct {
+		name  string
+		wake  int  // when, in ms of the late answer
+		heard bool // the room heard the answer before the wake
+		cut   bool // the wake comes before the answer is decided
+	}{
+		{"an answer is held", 4000, false, false},
+		{"the wake cuts the answer", 1010, false, true},
+		{"nothing is held", 4000, true, false},
+	} {
+		for _, opens := range []bool{false, true} {
+			name := tc.name + ", in the open session"
+			// An opening also reads the record for the seed, from which GPT-Live
+			// takes no held result (seedInput).
+			rec := &changingRecord{asIs: 1}
+			if opens {
+				name = tc.name + ", in a session that the wake opens"
+				rec.asIs = 2
+			}
+			t.Run(name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					l := newLateLive(t, func(r *liveRig) { rec.Recorder, r.rec = r.rec, rec })
+					l.say(0, answer)
+					l.run(tc.wake)
+					if tc.heard {
+						l.goAhead()
+						l.run(l.now() + 1000)
+						l.run(l.say(l.now(), answer) + 4000)
+						if held := l.held(); len(held) != 0 {
+							t.Fatalf("control: the room heard the answer, and the held results are %q", held)
+						}
+						l.r.quiet()
+						synctest.Wait()
+					}
+					rec.armed.Store(true)
+					var told string
+					if opens {
+						l.cues = nil // the old session ends: it says no more
+						l.r.setVoice()
+						l.c = l.r.wake("go ahead")
+						synctest.Wait()
+						contexts := l.c.contexts()
+						if len(contexts) != 1 {
+							t.Fatalf("the new session received %q, want one context", contexts)
+						}
+						told = contexts[0]
+					} else {
+						told = l.goAhead()
+					}
+					if got := strings.Contains(told, answer); got == tc.heard {
+						t.Errorf("GPT-Live received %q: it gives the late answer: %v, want %v", told, got, !tc.heard)
+					}
+					if got := strings.Contains(told, "in the middle"); got != tc.cut {
+						t.Errorf("GPT-Live received %q: it says that the voice may have been in the middle: %v, want %v", told, got, tc.cut)
+					}
+					if got := strings.Contains(told, "No result"); got != tc.heard {
+						t.Errorf("GPT-Live received %q: it says that no result is held: %v, want %v", told, got, tc.heard)
+					}
+					if strings.Contains(told, changedTo) {
+						t.Errorf("GPT-Live received %q: %q came after the wake read the record", told, changedTo)
+					}
+					if claimsHeard(told) {
+						t.Errorf("GPT-Live received %q: the record cannot show that the room heard all it said", told)
+					}
+					rec.readAsIs(t)
+				})
+			})
+		}
 	}
 }
 

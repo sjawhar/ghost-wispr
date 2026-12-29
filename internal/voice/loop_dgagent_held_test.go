@@ -33,11 +33,17 @@ func TestAReplyGoesInWithUpdatePrompt(t *testing.T) {
 }
 
 // dgLateRig is a Deepgram conversation that got the result of a call after its
-// exchange ended, so that what it says next is held.
-func dgLateRig(t *testing.T) (*liveHeldRecord, *dgRig, *dgConn) {
+// exchange ended, so that what it says next is held. change, if set, changes the
+// rig before the loop starts.
+func dgLateRig(t *testing.T, change ...func(*dgRig)) (*liveHeldRecord, *dgRig, *dgConn) {
 	t.Helper()
 	rec := &liveHeldRecord{}
-	r := newDGRig(t, func(r *dgRig) { r.rec = rec })
+	r := newDGRig(t, func(r *dgRig) {
+		r.rec = rec
+		for _, f := range change {
+			f(r)
+		}
+	})
 	c := r.wake("check the bridge")
 	c.call("fc_1")
 	r.tools.waitRun(t)
@@ -89,6 +95,74 @@ func TestAWakeDuringADeepgramLateReplyTellsTheNextSession(t *testing.T) {
 					return row.Text == "The bridge is ready." && row.Held && row.Status == storage.VoiceDeliveryHeld
 				})
 			})
+		})
+	}
+}
+
+// TestAWakeTellsDeepgramWhatOneReadOfTheRecordHolds fails if the Settings that
+// Deepgram receives at a wake, which opens a session for each exchange, do not
+// end the History with the late reply that waits, or say that results wait when
+// none does; if they say that the voice may have been in the middle of a reply
+// that was decided, or do not of one that was not; if they say that the room
+// heard anything; or if any of it comes from one more read of the record, which
+// can say something else.
+func TestAWakeTellsDeepgramWhatOneReadOfTheRecordHolds(t *testing.T) {
+	const reply = "The bridge is ready."
+	for _, tc := range []struct {
+		name  string
+		cut   bool // the wake comes before the reply is decided
+		heard bool // the room heard the next session say the reply before the wake
+	}{
+		{"a reply is held", false, false},
+		{"the wake cuts the reply", true, false},
+		{"nothing is held", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &changingRecord{asIs: 1}
+			rows, r, c := dgLateRig(t, func(r *dgRig) { rec.Recorder, r.rec = r.rec, rec })
+			said := c.obs.count(voice.Said)
+			c.ConversationText("assistant", reply)
+			c.Samples(tone(100 * time.Millisecond))
+			waitUntil(t, "late transcript", func() bool { return c.obs.count(voice.Said) > said })
+			if !tc.cut {
+				c.AgentAudioDone()
+				if got := c.obs.delivered(t, c.obs.saidAfter(said)); got != voice.OutcomeHeld {
+					t.Fatalf("control: the late reply was decided %d, want held", got)
+				}
+				r.clock.Advance(time.Second)
+				waitUntil(t, "the late reply in the record", func() bool { return rows.has(reply) })
+			}
+			if tc.heard {
+				next := r.wake("go ahead")
+				next.answer(t, reply)
+				if got := next.obs.delivered(t, next.obs.saidAfter(0)); got != voice.OutcomeConfirmed {
+					t.Fatalf("control: the next session's reply was decided %d, want heard", got)
+				}
+				r.clock.Advance(voice.ExchangeQuietWait + 100*time.Millisecond)
+				waitUntil(t, "no held result once the room heard the reply", func() bool { return !rows.has(reply) })
+			}
+			rec.armed.Store(true)
+			settings := r.wake("anything else").settings
+			prompt, last := settings.Agent.Think[0].Prompt, ""
+			if n := len(settings.Agent.Context.Messages); n > 0 {
+				last = settings.Agent.Context.Messages[n-1].Content
+			}
+			if got := strings.Contains(prompt, "results the room has not heard"); got == tc.heard {
+				t.Errorf("Deepgram received a prompt that says results wait: %v, want %v: %s", got, !tc.heard, prompt)
+			}
+			if !tc.heard && last != reply {
+				t.Errorf("the History that Deepgram received ends with %q, want the late reply %q", last, reply)
+			}
+			if got := strings.Contains(prompt, "in the middle"); got != tc.cut {
+				t.Errorf("Deepgram received a prompt that says that the voice may have been in the middle: %v, want %v: %s", got, tc.cut, prompt)
+			}
+			if strings.Contains(string(settings.Raw), changedTo) {
+				t.Errorf("Deepgram received %q, which came after the wake read the record: %s", changedTo, settings.Raw)
+			}
+			if claimsHeard(prompt) {
+				t.Errorf("Deepgram received the prompt %q: the record cannot show that the room heard all it said", prompt)
+			}
+			rec.readAsIs(t)
 		})
 	}
 }
