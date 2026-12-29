@@ -1524,6 +1524,49 @@ func TestAJoinBoundByAStaleLiveAnswerIsUnboundAfterItsMeetingEnded(t *testing.T)
 	checkUnbound(t, rig, seen)
 }
 
+// TestARejoinedAgentIsBoundWhileItsRegistryReadFails fails if an answer read
+// in an earlier round refuses the bind of an agent that came back and joined
+// again. Envoy reported agent-1 gone, and the round that read that ended its
+// join; the agent registered again and sent a JOIN, which waits for the next
+// meeting. The registry does not answer for it at the round that binds, and
+// no answer of an earlier round may decide that bind: the JOIN is the agent's
+// own word that it is there, and the meeting began after it. agent-2 is the
+// control: it is read live and binds in the same round. It breaks if the
+// roster keeps a registry answer past the round that read it. (R-B2, round
+// 14.)
+func TestARejoinedAgentIsBoundWhileItsRegistryReadFails(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	registry := &silentRegistry{joinEnvoy: rig.envoy, agent: "agent-1"}
+	rig.roster.cfg.Envoy = registry
+	rig.join("agent-1")
+	rig.join("agent-2")
+	rig.envoy.gone("agent-1", rig.clock.Now().Add(-3*time.Hour))
+	rig.round() // the answer: gone three hours ago, so its join ends
+	rig.clock.Advance(time.Minute)
+	rig.join("agent-1") // it is back: the JOIN waits for the next meeting
+	registry.silent.Store(true)
+	rig.clock.Advance(time.Second)
+	rig.record("sess-1")
+	line := rig.say("sess-1", "the bridge holds")
+	rig.clock.Advance(time.Minute)
+	rig.round() // no answer for agent-1 in this round
+
+	if one := rig.onePointer("agent-2"); one.field("session") != "sess-1" {
+		t.Errorf("control: the live agent's pointer names %q, want sess-1", one.field("session"))
+	}
+	if open := rig.openJoin("agent-1"); open.SessionID != "sess-1" {
+		t.Errorf("the join agent-1 made when it came back listens to %q, want sess-1", open.SessionID)
+	}
+	stored := rig.envoy.to("agent-1")
+	if len(stored) != 1 || stored[0].field("session") != "sess-1" || stored[0].number(t, "to_ms") != line {
+		t.Errorf("the agent that joined again got:\n%swant the one live pointer of sess-1 to %d", pointersOf(stored), line)
+	}
+	if listed := rig.listed("sess-1"); len(listed) != 2 {
+		t.Errorf("sess-1 lists %+v, want both agents", listed)
+	}
+}
+
 // failingCheck is the store with the meeting read and the unbind write of a
 // join's check failing as many times as armed.
 type failingCheck struct {
