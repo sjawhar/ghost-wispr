@@ -27,10 +27,20 @@ func storedThenLost() *hubAnswer {
 // noFlightStore is the store with the write of the flight dropped: it reports
 // the row still listening and writes nothing. It is the named control of
 // every test here that rests on the row holding the pointer whose send is
-// out, and each of those tests goes red under it.
+// out, and each of those tests goes red under it (B3's first control, run
+// and recorded in r14-r3voice-state.md).
+//
+// A control is run by hand: the run that proves the tests live sets this as
+// the store of the rig, or of the test's own store where the test sets one,
+// and the run is then reverted. It is kept here, rather than written out
+// each time, so the control that is run is the control that is read. The
+// line below says so to the compiler: the control must go on satisfying the
+// store the roster takes, or the next session's control will not build.
 type noFlightStore struct {
 	JoinedStore
 }
+
+var _ JoinedStore = (*noFlightStore)(nil)
 
 func (s *noFlightStore) StoreJoinedAgentFlight(int64, string, storage.PointerFlight) (bool, error) {
 	return true, nil
