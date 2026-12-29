@@ -105,3 +105,47 @@ func TestASplitKeepsAnAnswerInSomeRowForEveryReader(t *testing.T) {
 		t.Errorf("%d reads found the round's words in no whole answer, the first %q, want %q in one row or in two", len(lost), lost[0], whole)
 	}
 }
+
+// TestASplitOfARowThatIsGoneReportsNoChange: a split that only rewrites a
+// row's text, with no decision to make, must report changed false when the
+// row is not there to take it. The loop announces an answer on a change it
+// made (writeSplitRows), and a row a deletion erased holds no answer to
+// announce. The control is the same split of a row that is there, which
+// reports changed true.
+func TestASplitOfARowThatIsGoneReportsNoChange(t *testing.T) {
+	store, err := NewSQLiteStore(filepath.Join(t.TempDir(), "voice.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	const session = "20261229130000"
+	base := time.Now().UTC()
+	if err := store.CreateSession(session, base); err != nil {
+		t.Fatal(err)
+	}
+	to := base.Add(time.Second)
+	id, inserted, err := store.AddVoiceItem(VoiceItem{SessionID: session, Exchange: 1, At: base,
+		HeardFrom: &base, HeardTo: &to, Kind: "said", Text: "One moment. The bridge is ready.", Speech: 907})
+	if err != nil || !inserted {
+		t.Fatalf("store the row: inserted %v, %v", inserted, err)
+	}
+	mid := base.Add(500 * time.Millisecond)
+	rest := []VoiceItem{{SessionID: session, Exchange: 1, At: mid, HeardFrom: &mid, HeardTo: &to,
+		Kind: "said", Text: "The bridge is ready.", Speech: 907}}
+	changed, _, err := store.SplitSaidRow(SaidRowChange{ID: id, Text: "One moment. "}, rest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Errorf("control: the split of a row that is there reports no change")
+	}
+	gone := []VoiceItem{{SessionID: session, Exchange: 2, At: mid, HeardFrom: &mid, HeardTo: &to,
+		Kind: "said", Text: "The bridge is ready.", Speech: 908}}
+	changed, _, err = store.SplitSaidRow(SaidRowChange{ID: id + 10_000, Text: "One moment. "}, gone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed {
+		t.Errorf("the split of a row that is not in the record reports a change, so the loop would announce an answer whose row is gone")
+	}
+}

@@ -1528,7 +1528,12 @@ func (m *Manager) runBeforeSessionEndHook(sessionID string) {
 const recordsKept = 30 * time.Minute
 
 // sessionRecord is a session the record names, with the time it was
-// recorded: the record keeps it for recordsKept after that.
+// recorded: the record keeps it for recordsKept after that. The time comes
+// from time.Now() with its monotonic reading kept, never from a calendar
+// time: a clock step, such as the one the Pi takes when NTP first syncs
+// (startSession), would otherwise age every record at once and the loop
+// would drop the finals of meetings that are under way. Nothing reads at as
+// a wall-clock time.
 type sessionRecord struct {
 	id string
 	at time.Time
@@ -1590,7 +1595,8 @@ func (m *Manager) SessionOfStart(seq uint64) (id string, forgotten bool) {
 // a flush stores them in it, the current session (flushBuffer). It must be
 // called with m.mu held.
 func (m *Manager) fileLocked(id string) {
-	now := time.Now().UTC()
+	// Monotonic: see sessionRecord.
+	now := time.Now()
 	m.filings++
 	if m.filedTo == nil {
 		m.filedTo = map[uint64]sessionRecord{}
@@ -1904,7 +1910,8 @@ func (m *Manager) finishSessionStart() {
 		if m.startIDs == nil {
 			m.startIDs = map[uint64]sessionRecord{}
 		}
-		m.startIDs[seq] = sessionRecord{id: id, at: time.Now().UTC()}
+		// Monotonic, as fileLocked's own reading is: see sessionRecord.
+		m.startIDs[seq] = sessionRecord{id: id, at: time.Now()}
 		// The record of this start, and of the filing event the start
 		// records, is dropped by its age, not by a count: fileLocked forgets
 		// what is older than recordsKept.

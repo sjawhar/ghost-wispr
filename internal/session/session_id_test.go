@@ -321,3 +321,42 @@ func TestAManualStartTakesTheNextIDWhenOneIsTaken(t *testing.T) {
 		expectUnchanged(t, store, &before)
 	}
 }
+
+// TestTheRecordOfStartsAndFilingsIsTimedByAClockNoStepCanMove: the record
+// forgets a start or a filing event by its age (recordsKept). It must
+// measure that age with Go's monotonic reading, which no change of the wall
+// clock moves: the Pi sets its clock when NTP first syncs, and a forward
+// step of more than recordsKept measured on the wall clock alone would
+// forget every record at once, so the loop would drop the waiting finals of
+// meetings that are under way. The records read here are the ones a real
+// start and its filing event wrote. The control is a calendar time, which
+// carries no monotonic reading and which this check rejects.
+func TestTheRecordOfStartsAndFilingsIsTimedByAClockNoStepCanMove(t *testing.T) {
+	manager := NewManager(openIDStore(t), &takenRecorder{}, nil, nil, NewDetector(time.Hour), 1)
+	if err := manager.ensureSessionStarted(time.Now().UTC()); err != nil {
+		t.Fatalf("start the meeting: %v", err)
+	}
+	_, seq := manager.SessionMark()
+	manager.mu.Lock()
+	start, startKept := manager.startIDs[seq]
+	filing, filingKept := manager.filedTo[manager.filings]
+	manager.mu.Unlock()
+	if !startKept || !filingKept {
+		t.Fatalf("control: the meeting left no record to read: start kept %v, filing kept %v", startKept, filingKept)
+	}
+	for _, c := range []struct {
+		what string
+		at   time.Time
+	}{
+		{"the record of a start", start.at},
+		{"the record of a filing event", filing.at},
+	} {
+		if c.at.Round(0) == c.at {
+			t.Errorf("%s is timed by the wall clock alone, so a clock step ages it: %v", c.what, c.at)
+		}
+	}
+	calendar := time.Now().UTC()
+	if calendar.Round(0) != calendar {
+		t.Errorf("control: a calendar time still carries a monotonic reading, so this check cannot fail")
+	}
+}

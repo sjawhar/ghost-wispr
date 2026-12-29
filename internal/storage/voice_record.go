@@ -355,8 +355,19 @@ func (s *SQLiteStore) SplitSaidRow(change SaidRowChange, rest []VoiceItem) (bool
 		if changed, err = setVoiceDeliveryTx(tx, &change); err != nil {
 			return false, nil, fmt.Errorf("%s: %w", what, err)
 		}
-	} else if _, err = tx.Exec(`UPDATE voice_record SET text = ? WHERE id = ? AND kind = 'said'`, optionalText(change.Text), change.ID); err != nil {
-		return false, nil, fmt.Errorf("%s: %w", what, err)
+	} else {
+		result, execErr := tx.Exec(`UPDATE voice_record SET text = ? WHERE id = ? AND kind = 'said'`, optionalText(change.Text), change.ID)
+		if execErr != nil {
+			return false, nil, fmt.Errorf("%s: %w", what, execErr)
+		}
+		// changed means the same in both arms: the row took the change. A
+		// row a deletion erased takes none, and the caller must not
+		// announce an answer whose row is gone.
+		rows, rowsErr := result.RowsAffected()
+		if rowsErr != nil {
+			return false, nil, fmt.Errorf("%s: %w", what, rowsErr)
+		}
+		changed = rows != 0
 	}
 	added := make([]VoiceItemInsert, 0, len(rest))
 	for i := range rest {
