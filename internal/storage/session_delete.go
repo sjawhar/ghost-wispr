@@ -162,10 +162,10 @@ func (s *SQLiteStore) DeleteSession(id, audioDir string) (string, error) {
 	}); err != nil {
 		return "", fmt.Errorf("delete session %s: %w", id, err)
 	}
-	if _, err := tx.Exec(`WITH RECURSIVE doomed(id) AS (
-			SELECT ?
-			UNION SELECT source.id FROM sessions AS source JOIN doomed ON source.merged_into = doomed.id
-		) DELETE FROM raw_erase_reservations WHERE session_id IN (SELECT id FROM doomed)`, id); err != nil {
+	// deletedIDs holds id and each session merged into it, so it is never
+	// empty and the IN lists below are never the syntax error IN ().
+	doomedList, doomedArgs := placeholderList(deletedIDs)
+	if _, err := tx.Exec(`DELETE FROM raw_erase_reservations WHERE session_id IN (`+doomedList+`)`, doomedArgs...); err != nil {
 		return "", fmt.Errorf("clear raw erase reservations for session %s: %w", id, err)
 	}
 	if err := dropSessionSetEvents(tx, id); err != nil {
@@ -175,14 +175,11 @@ func (s *SQLiteStore) DeleteSession(id, audioDir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("delete session %s: %w", id, err)
 	}
-	deleted, err := deletedSessionsOf(tx, id)
+	deleted, err := deletedSessionsOf(tx, deletedIDs)
 	if err != nil {
 		return "", err
 	}
-	if _, err := tx.Exec(`WITH RECURSIVE doomed(id) AS (
-			SELECT ?
-			UNION SELECT source.id FROM sessions AS source JOIN doomed ON source.merged_into = doomed.id
-		) DELETE FROM sessions WHERE id IN (SELECT id FROM doomed)`, id); err != nil {
+	if _, err := tx.Exec(`DELETE FROM sessions WHERE id IN (`+doomedList+`)`, doomedArgs...); err != nil {
 		return "", fmt.Errorf("delete session %s and its merged sources: %w", id, err)
 	}
 	if err := rebuildSearchIndex(tx); err != nil {
@@ -519,14 +516,14 @@ func (s *SQLiteStore) DeleteEndedSessionAndSources(id, audioPath, audioDir strin
 	if err != nil {
 		return nil, false, fmt.Errorf("GC deletion of session %s: %w", id, err)
 	}
-	deleted, err := deletedSessionsOf(tx, id)
+	deleted, err := deletedSessionsOf(tx, deletedIDs)
 	if err != nil {
 		return nil, false, err
 	}
-	if _, err := tx.Exec(`WITH RECURSIVE doomed(id) AS (
-			SELECT ?
-			UNION SELECT source.id FROM sessions AS source JOIN doomed ON source.merged_into = doomed.id
-		) DELETE FROM sessions WHERE id IN (SELECT id FROM doomed)`, id); err != nil {
+	// The walk above starts at id itself, so deletedIDs is never empty and
+	// the IN list below is never the syntax error IN ().
+	doomedList, doomedArgs := placeholderList(deletedIDs)
+	if _, err := tx.Exec(`DELETE FROM sessions WHERE id IN (`+doomedList+`)`, doomedArgs...); err != nil {
 		return nil, false, fmt.Errorf("delete session %s and its sources for GC: %w", id, err)
 	}
 	if err := rebuildSearchIndex(tx); err != nil {

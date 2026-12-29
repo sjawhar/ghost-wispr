@@ -156,3 +156,134 @@ func TestDeletingASessionFromThePiLeavesItsJournalLines(t *testing.T) {
 		t.Errorf("the journal names no deleted session; the check reads nothing: %s", journal)
 	}
 }
+
+// TestDeletingAMergedSessionFromThePiNamesEveryRemovedRow fails if a delete
+// of a merged session through DELETE /api/sessions/{id} accounts for some
+// of the rows it removed and not others. A merged session's delete takes
+// its sources with it, and the route names who asked from a list it reads
+// before the delete, while the store writes what went from the list it
+// reads inside the transaction. The test holds the two lists together, and
+// fails if the route names only the session the request asked for.
+//
+// Each of the three rows must end with different counts, or the assertion
+// could pass on lines that all carry the same numbers. MergeSessions moves
+// the sources' segments onto the merged row and leaves their voice-record
+// rows where they are, so seeding a different number of voice rows per
+// source gives the merged row every segment and no voice row, and each
+// source no segment and its own count. The counts come from the database
+// after the merge and before the delete, not from literals, because that
+// distribution is the merge's to decide.
+func TestDeletingAMergedSessionFromThePiNamesEveryRemovedRow(t *testing.T) {
+	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "ghost-wispr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	audioDir := t.TempDir()
+	at := time.Date(2026, 12, 29, 17, 0, 0, 0, time.UTC)
+
+	sources := []string{"20261229170000", "20261229170100"}
+	for i, id := range sources {
+		if err := store.CreateSession(id, at.Add(time.Duration(i)*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpdateTitle(id, "spokentitle"+id); err != nil {
+			t.Fatal(err)
+		}
+		for n := range i + 2 {
+			if err := store.AppendSegment(id, transcribe.Segment{Text: "spokensegment" + id, Timestamp: at.Add(time.Duration(n) * time.Second)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for n := range i + 1 {
+			from, to := at.Add(time.Duration(n)*time.Second), at.Add(time.Duration(n)*time.Second+time.Second)
+			if _, _, err := store.AddVoiceItem(storage.VoiceItem{SessionID: id, Exchange: n + 1, At: from, HeardFrom: &from, HeardTo: &to, Kind: "heard", Text: "spokenvoice" + id}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		recording := filepath.Join(audioDir, id+".mp3")
+		if err := os.WriteFile(recording, []byte("audio"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.EndSession(id, at.Add(5*time.Minute), recording, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	merged := "20261229170000-merged"
+	if err := store.MergeSessions(merged, sources, at, at.Add(10*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	removed := append([]string{merged}, sources...)
+
+	type rowCounts struct{ segments, voice float64 }
+	want := map[string]rowCounts{}
+	for _, id := range removed {
+		var counts rowCounts
+		if err := store.DB().QueryRow(`SELECT (SELECT count(*) FROM segments WHERE session_id = ?), (SELECT count(*) FROM voice_record WHERE session_id = ?)`,
+			id, id).Scan(&counts.segments, &counts.voice); err != nil {
+			t.Fatal(err)
+		}
+		want[id] = counts
+	}
+
+	cfgStore := newTestConfigStore(t)
+	if err := cfgStore.Update(func(cfg *config.Config) { cfg.AudioDir = audioDir }); err != nil {
+		t.Fatal(err)
+	}
+	hub := NewHub()
+	hub.SetEventStore(store)
+	handler, err := piHandler(testStaticFS(t), hub, store, &ControlHooks{}, "", nil, cfgStore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := &lockedBuffer{}
+	previous := slog.Default()
+	slog.SetDefault(logging.New(out, slog.LevelError))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodDelete, "/api/sessions/"+merged, nil))
+	if recorder.Code != http.StatusNoContent {
+		t.Fatalf("DELETE /api/sessions/%s = %d; want 204: %s", merged, recorder.Code, recorder.Body)
+	}
+	var left int
+	if err := store.DB().QueryRow(`SELECT count(*) FROM sessions`).Scan(&left); err != nil {
+		t.Fatal(err)
+	}
+	if left != 0 {
+		t.Fatalf("the delete left %d of 3 rows, so the merged set was not removed and this check reads nothing", left)
+	}
+
+	what, who := map[string]int{}, map[string]int{}
+	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		record := map[string]any{}
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatalf("the journal line %q is no JSON: %v", line, err)
+		}
+		id, _ := record["session_id"].(string)
+		switch record["message"] {
+		case deletedLine:
+			what[id]++
+			if record["segments_deleted"] != want[id].segments || record["voice_records_deleted"] != want[id].voice {
+				t.Errorf("the %s line of %s says %v segment and %v voice-record rows; the database held %+v",
+					deletedLine, id, record["segments_deleted"], record["voice_records_deleted"], want[id])
+			}
+		case deletedByLine:
+			who[id]++
+			if record["by"] != "pi" || record["principal"] != "pi" {
+				t.Errorf("the %s line of %s says by=%v principal=%v; want pi and pi", deletedByLine, id, record["by"], record["principal"])
+			}
+		}
+	}
+	for _, id := range removed {
+		if what[id] != 1 || who[id] != 1 {
+			t.Errorf("session %s has %d %s and %d %s lines; want 1 and 1 (journal: %s)",
+				id, what[id], deletedLine, who[id], deletedByLine, out.String())
+		}
+	}
+	for _, word := range []string{"spokentitle", "spokensegment", "spokenvoice"} {
+		if strings.Contains(out.String(), word) {
+			t.Errorf("the journal holds %q, a word of the deleted meeting: %s", word, out.String())
+		}
+	}
+}

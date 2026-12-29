@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"github.com/sjawhar/ghost-wispr/internal/logging"
 )
@@ -24,7 +25,7 @@ const (
 // auditLog writes a line whatever the settings' log_level says: a unit set
 // to warn or error must still account for every meeting it removed, as it
 // still writes the authorization's AUTH- lines (internal/server).
-func auditLog() *slog.Logger { return logging.Unleveled(slog.Default()) }
+func auditLog() *slog.Logger { return logging.Audit() }
 
 // LogSessionDeletedBy writes, for each session of a committed delete, the
 // line that says who asked for it: by is the kind of the caller's principal,
@@ -45,35 +46,37 @@ type deletedSession struct {
 	voiceRecords int64
 }
 
-// deletedSessionsOf reads, in tx, what the journal lines of a delete of
-// session id and the sessions merged into it hold. It runs in the delete's
-// own transaction, before the rows go, so the counts are of the rows that
-// delete removes: the foreign keys take a session's segments and
-// voice-record rows with it (ON DELETE CASCADE, with foreign_keys on, as
-// the app's connection has them).
-func deletedSessionsOf(tx *sql.Tx, id string) ([]deletedSession, error) {
-	rows, err := tx.Query(`WITH RECURSIVE doomed(id) AS (
-			SELECT ?
-			UNION SELECT source.id FROM sessions AS source JOIN doomed ON source.merged_into = doomed.id
-		) SELECT sessions.id, sessions.test_session,
+// deletedSessionsOf reads, in tx, what the journal lines of the delete of
+// ids hold. Its caller passes the ids its own walk of the merge chain
+// found, so the lines account for the set that walk deletes and cannot
+// name a different one. It runs in the delete's own transaction, before
+// the rows go, so the counts are of the rows that delete removes: the
+// foreign keys take a session's segments and voice-record rows with it (ON
+// DELETE CASCADE, with foreign_keys on, as the app's connection has them).
+func deletedSessionsOf(tx *sql.Tx, ids []string) ([]deletedSession, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	list, args := placeholderList(ids)
+	rows, err := tx.Query(`SELECT sessions.id, sessions.test_session,
 			(SELECT COUNT(*) FROM segments WHERE segments.session_id = sessions.id),
 			(SELECT COUNT(*) FROM voice_record WHERE voice_record.session_id = sessions.id)
-		FROM sessions JOIN doomed ON sessions.id = doomed.id
-		ORDER BY sessions.id`, id)
+		FROM sessions WHERE sessions.id IN (`+list+`)
+		ORDER BY sessions.id`, args...)
 	if err != nil {
-		return nil, fmt.Errorf("read what the delete of session %s removes: %w", id, err)
+		return nil, fmt.Errorf("read what the delete of sessions %s removes: %w", strings.Join(ids, ", "), err)
 	}
 	var deleted []deletedSession
 	for rows.Next() {
 		var row deletedSession
 		if err := rows.Scan(&row.id, &row.test, &row.segments, &row.voiceRecords); err != nil {
 			_ = rows.Close()
-			return nil, fmt.Errorf("scan what the delete of session %s removes: %w", id, err)
+			return nil, fmt.Errorf("scan what the delete of sessions %s removes: %w", strings.Join(ids, ", "), err)
 		}
 		deleted = append(deleted, row)
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return nil, fmt.Errorf("read what the delete of session %s removes: %w", id, err)
+		return nil, fmt.Errorf("read what the delete of sessions %s removes: %w", strings.Join(ids, ", "), err)
 	}
 	return deleted, nil
 }

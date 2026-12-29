@@ -170,11 +170,11 @@ func configuredAudioDir(cfgStore *config.Store) func() string {
 // id is far shorter.
 const maxLoggedReader = 200
 
-// auditLogger writes its record whatever the settings' log_level says, by
-// wrapping the default handler as the authorization table's audit does
-// (NewAuthorizer). A segments read must leave a record at every level.
+// auditLogger writes its record whatever the settings' log_level says, as
+// the authorization table's audit does (NewAuthorizer). A segments read
+// must leave a record at every level.
 func auditLogger() *slog.Logger {
-	return logging.Unleveled(slog.Default())
+	return logging.Audit()
 }
 
 func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks, healthChecker HealthChecker, cfgStore *config.Store, embeddingClient embedding.Client) {

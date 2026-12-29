@@ -1190,9 +1190,13 @@ them on `session_id`:
   delete through `DELETE /api/sessions/{id}` and the age delete that garbage collection makes
   both leave it. The counts are read in the delete's own transaction.
 - `SESSION-DELETED-BY`, one for each of the same sessions, with `session_id`, `by` and
-  `principal`: who asked. `by` is the kind of the caller's principal, as
-  [Who may use the API](#who-may-use-the-api) resolves it, so a delete from the unit itself is
-  `by=pi`; the age delete is `by=gc`.
+  `principal`: who asked. For a delete the API served, `by` is the kind of the caller's
+  principal and `principal` its name, as [Who may use the API](#who-may-use-the-api)
+  resolves them: `pi` for the unit itself, `member` with the login, `account` with the
+  token's email, `nobody` for an admitted caller the unit could not identify, or `invalid`
+  for one whose bearer token failed a test, which a unit that does not enforce its table
+  still serves. The age delete that garbage collection makes is `by=gc`. `by=unknown` means
+  the route ran outside the caller check, which a released build never does.
 
 The time is the record's own `timestamp`. No line holds a word of the session: no title,
 transcript, speaker name or voice-record text. Each is written whatever `log_level` says, as
@@ -1203,8 +1207,11 @@ the Pi:
 sudo journalctl _SYSTEMD_USER_UNIT=ghost-wispr.service -o cat | grep SESSION-DELETED
 ```
 
-A delete made outside the app, with the `sqlite3` shell against the database file, leaves no
-such line.
+Two deletes leave no such line. One made outside the app, with the `sqlite3` shell against
+the database file, writes nothing: the app never sees it. And if the unit stops between the
+delete's commit and the line, the rows are gone and no line was written. The line is
+written after the commit on purpose, so that a delete which rolled back leaves no line
+claiming a recording went; the cost is that window.
 
 ### Envoy events
 

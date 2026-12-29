@@ -82,6 +82,71 @@ func deleteLineOf(t *testing.T, lines []map[string]any, id string) map[string]an
 	return found[0]
 }
 
+// deleteLinesOf returns the delete lines that name one of ids, so a count
+// of them does not depend on what else the process logged.
+func deleteLinesOf(t *testing.T, lines []map[string]any, ids []string) []map[string]any {
+	t.Helper()
+	var found []map[string]any
+	for _, line := range lines {
+		for _, id := range ids {
+			if line["session_id"] == id {
+				found = append(found, line)
+				break
+			}
+		}
+	}
+	return found
+}
+
+// deletedByLineMessage is the message of the line that says who asked for a
+// delete, written out here rather than read from the code.
+const deletedByLineMessage = "SESSION-DELETED-BY"
+
+// TestEveryRemovedSessionIsNamedInACallerLine fails if a delete of several
+// sessions names only one of them in the lines that say who asked. A delete
+// of a merged session removes its sources too, and a reader joins these
+// lines to the store's on session_id: a source with no line of its own is a
+// meeting the journal cannot say who removed.
+func TestEveryRemovedSessionIsNamedInACallerLine(t *testing.T) {
+	removed := []string{"20261229160000", "20261229160100", "20261229160200"}
+	out := &lockedJournal{}
+	previous := slog.Default()
+	slog.SetDefault(logging.New(out, slog.LevelError))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	LogSessionDeletedBy("pi", "pi", removed)
+
+	named := map[string]int{}
+	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		record := map[string]any{}
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatalf("the journal line %q is no JSON: %v", line, err)
+		}
+		if record["message"] != deletedByLineMessage {
+			continue
+		}
+		id, ok := record["session_id"].(string)
+		if !ok {
+			t.Fatalf("the %s line names no session: %v", deletedByLineMessage, record)
+		}
+		named[id]++
+		if record["by"] != "pi" || record["principal"] != "pi" {
+			t.Errorf("the %s line of %s says by=%#v principal=%#v; want pi and pi", deletedByLineMessage, id, record["by"], record["principal"])
+		}
+	}
+	for _, id := range removed {
+		if named[id] != 1 {
+			t.Errorf("%d %s lines name session %s; want 1 (journal: %s)", named[id], deletedByLineMessage, id, out.String())
+		}
+	}
+	if len(named) != len(removed) {
+		t.Errorf("the caller lines name %d sessions; the delete removed %d (journal: %s)", len(named), len(removed), out.String())
+	}
+}
+
 // expectDeleteLine fails for each field of want the line does not hold.
 // JSON numbers come back as float64, so a count is written as one.
 func expectDeleteLine(t *testing.T, line map[string]any, want map[string]any) {
@@ -256,7 +321,7 @@ func TestADeleteOfAMergedSessionLeavesALineForEachRow(t *testing.T) {
 		t.Fatalf("delete the merged session: %v", err)
 	}
 
-	lines := deletes()
+	lines := deleteLinesOf(t, deletes(), append([]string{merged}, sources...))
 	if len(lines) != 3 {
 		t.Fatalf("%d journal lines for a delete of a merged session and its two sources; want 3: %v", len(lines), lines)
 	}
