@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -35,10 +36,16 @@ type liveCue struct {
 	do func()
 }
 
-func newLateLive(t *testing.T) *lateLive {
+// newLateLive is one; change, if set, changes its rig before the loop starts.
+func newLateLive(t *testing.T, change ...func(*liveRig)) *lateLive {
 	t.Helper()
 	l := &lateLive{t: t, rec: &liveHeldRecord{}}
-	l.r = newLiveRig(t, func(r *liveRig) { r.bubble, r.rec, r.waiting = true, l.rec, &liveHeldLight{} })
+	l.r = newLiveRig(t, func(r *liveRig) {
+		r.bubble, r.rec, r.waiting = true, l.rec, &liveHeldLight{}
+		for _, f := range change {
+			f(r)
+		}
+	})
 	l.c = l.r.wake("check the bridge")
 	l.c.DelegationCreated("d1", "r1")
 	time.Sleep(time.Second)
@@ -174,6 +181,83 @@ func TestAWakeDuringAGPTLiveLateAnswerLosesNoWord(t *testing.T) {
 				synctest.Wait()
 				if told := l.goAhead(); !strings.HasSuffix(told, "\n- "+tc.told) {
 					t.Errorf("the next wake told the voice %q, want the result %q again", told, tc.told)
+				}
+			})
+		})
+	}
+}
+
+// changingRecord is a record that changes as soon as it has been read once,
+// from when it is armed: no answer that waited does, and changedTo does.
+type changingRecord struct {
+	voice.Recorder
+	armed atomic.Bool
+	reads atomic.Int64
+}
+
+const changedTo = "The deploy failed at noon."
+
+func (r *changingRecord) VoiceItems(session string) ([]storage.VoiceItem, error) {
+	if !r.armed.Load() || r.reads.Add(1) == 1 {
+		return r.Recorder.VoiceItems(session)
+	}
+	return []storage.VoiceItem{{ID: 1000, SessionID: session, Kind: "said", Status: storage.VoiceDeliveryHeld, Held: true, Text: changedTo}}, nil
+}
+
+// TestAWakeTellsGPTLiveWhatOneReadOfTheRecordHolds fails if what GPT-Live
+// receives at a wake does not give the late answer that waits, or gives one that
+// the room heard; if it says that the voice may have been in the middle of an
+// answer when the wake cut none, or does not when it did; if it says that the
+// room heard anything, which the record cannot show of every word; or if any of
+// it comes from a later read of the record than the wake's first, which can say
+// something else.
+func TestAWakeTellsGPTLiveWhatOneReadOfTheRecordHolds(t *testing.T) {
+	const answer = "Posted XYZ three is done."
+	for _, tc := range []struct {
+		name  string
+		wake  int  // when, in ms of the late answer
+		heard bool // the room heard the answer before the wake
+		cut   bool // the wake comes before the answer is decided
+	}{
+		{"an answer is held", 4000, false, false},
+		{"the wake cuts the answer", 1010, false, true},
+		{"nothing is held", 4000, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				rec := &changingRecord{}
+				l := newLateLive(t, func(r *liveRig) { rec.Recorder, r.rec = r.rec, rec })
+				l.say(0, answer)
+				l.run(tc.wake)
+				if tc.heard {
+					l.goAhead()
+					l.run(l.now() + 1000)
+					l.run(l.say(l.now(), answer) + 4000)
+					if held := l.held(); len(held) != 0 {
+						t.Fatalf("control: the room heard the answer, and the held results are %q", held)
+					}
+					l.r.quiet()
+					synctest.Wait()
+				}
+				rec.armed.Store(true)
+				told := l.goAhead()
+				if rec.reads.Load() == 0 {
+					t.Fatal("control: the wake did not read the record")
+				}
+				if got := strings.Contains(told, answer); got == tc.heard {
+					t.Errorf("GPT-Live received %q: it gives the late answer: %v, want %v", told, got, !tc.heard)
+				}
+				if got := strings.Contains(told, "in the middle"); got != tc.cut {
+					t.Errorf("GPT-Live received %q: it says that the voice may have been in the middle: %v, want %v", told, got, tc.cut)
+				}
+				if got := strings.Contains(told, "No result"); got != tc.heard {
+					t.Errorf("GPT-Live received %q: it says that no result is held: %v, want %v", told, got, tc.heard)
+				}
+				if strings.Contains(told, changedTo) {
+					t.Errorf("GPT-Live received %q: %q came after the wake read the record", told, changedTo)
+				}
+				if strings.Contains(strings.ReplaceAll(told, "not heard", ""), "heard") {
+					t.Errorf("GPT-Live received %q: the record cannot show that the room heard all it said", told)
 				}
 			})
 		})
