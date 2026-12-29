@@ -1639,10 +1639,12 @@ POINTER_URL = "http://ghost-wispr.example"
 SLOW_LEAVE_MS = 40000
 
 # join-late-*: the step's first test Envoy session, A, to which the unit's round sends its first
-# pointer of the meeting late: JOIN_LATE_MS after the meeting's first line was stored, on the case's
-# clock. join-late-fast, join-late-slow and join-late-no-line send it at 85 s, past the step's 75 s
-# and inside its 90 s with room on both sides for the step's own reads; join-late-over at 110 s, past
-# the 90 s by more than any read of the step lags.
+# pointer of the meeting late: JOIN_LATE_MS after the step first read a line of the meeting, on the
+# case's clock, which is where the step opens that pointer's window (wait_line). The unit stored
+# that line earlier, before the agents' JOIN, so a hold from the store would reach A that much
+# sooner in the step's window. join-late-fast, join-late-slow and join-late-no-line send it at 85 s,
+# past the step's 75 s and inside its 90 s with room on both sides for the step's own reads;
+# join-late-over at 110 s, past the 90 s by more than any read of the step lags.
 JOIN_LATE_AGENT = "probe-session-1"
 JOIN_LATE_MS = {"join-late-fast": 85000, "join-late-slow": 85000, "join-late-no-line": 85000, "join-late-over": 110000,
                 "join-late-overlap": 85000, "join-late-bad-times": 85000, "join-late-zero": 85000,
@@ -1660,12 +1662,10 @@ def join_late_ms():
     return next((ms for name, ms in JOIN_LATE_MS.items() if name in SCENARIO), 0)
 
 
-def first_line_ms(session_id):
-    """When the unit stored SESSION_ID's first line, on now_ms's clock, or None before it has one."""
-    for session in json.loads(read("sessions.json") or "[]"):
-        if session["id"] == session_id and session["segments"]:
-            return session["segments"][0].get("stored_ms")
-    return None
+def first_read_ms(session_id):
+    """When the step first read SESSION_ID's lines and got one, on now_ms's clock, or None before."""
+    text = read("first-read-" + session_id).strip()
+    return int(text) if text else None
 
 
 def round_line(agent, end, times, pointers):
@@ -1681,9 +1681,10 @@ def round_line(agent, end, times, pointers):
 
 def round_lines(agent, end, pointers, first):
     """The pointer_round lines of the fake's round of AGENT that ended at END and sent POINTERS.
-    FIRST is the time of the meeting's first line when this round sent the pointer join-late-* held
-    back, else None. join-late-slow and join-late-over: that round spent SLOW_ROUND, more than the
-    15 s R3 gives Envoy; join-late-fast: FAST_LATE_ROUND, which the step must fail. join-late-no-line:
+    FIRST is when the step first read a line of the meeting, when this round sent the pointer
+    join-late-* held back, else None. join-late-slow and join-late-over: that round spent SLOW_ROUND,
+    more than the 15 s R3 gives Envoy; join-late-fast: FAST_LATE_ROUND, which the step must fail.
+    join-late-no-line:
     that round writes no line of its own, and in its place two lines that are not its own, where a
     step that matched a line by its time alone, or by its agent alone, would take one of them for
     it: one of B's, of a SLOW_ROUND round that ended with it, and one of A's, of a SLOW_ROUND round
@@ -1940,7 +1941,7 @@ def pointer_round(agent):
                 continue
             hold = join_late_ms()
             if hold and agent == JOIN_LATE_AGENT and row["since"] == 0:
-                first = first_line_ms(row["session_id"])
+                first = first_read_ms(row["session_id"])
                 if first is None or t < first + hold:
                     continue
                 state["first"] = first
@@ -3653,6 +3654,10 @@ def join_api(method, path, answer):
     lines = [line for line in session["segments"] if since < line_wall_ms(line) <= until]
     if not query:
         log_to("line-counts.log", "%s %d" % (session_id, len(lines)))
+        # When the step first read this session's lines and got one (first_read_ms): the step's
+        # window for an agent's first pointer opens there (wait_line), not when the line was stored.
+        if lines and not read("first-read-" + session_id):
+            write("first-read-" + session_id, "%d\n" % t)
     return answer(200, lines)
 
 
@@ -8485,15 +8490,15 @@ check_agent_join_cases() {
   for name in join-late-fast join-late-slow join-late-no-line join-late-blind join-late-overlap \
     join-late-bad-times join-late-zero; do
     [[ $(awk '$1 == "probe-session-1" { print $2 }' "$root/$name/state/join-late.log" 2>/dev/null) == 85??? ]] \
-      || check_failed "$name: the fake released A's first pointer $(tr '\n' ' ' <"$root/$name/state/join-late.log" 2>/dev/null)ms after the meeting's first line, want 85 s"
+      || check_failed "$name: the fake released A's first pointer $(tr '\n' ' ' <"$root/$name/state/join-late.log" 2>/dev/null)ms after the step first read a line of the meeting, want 85 s"
     late=$(grep -oE "NOTE: agent-join: A's first pointer reached A [0-9]+ ms" "$root/$name/out" | grep -oE '[0-9]+ ms' | grep -oE '^[0-9]+')
     if [[ ! $late =~ ^[0-9]+$ ]] || ((late <= 75000 || late > 90000)); then
-      check_failed "$name: the step saw A's first pointer land ${late:-never} ms after the meeting's first line, not in (75000, 90000]"
+      check_failed "$name: the step saw A's first pointer land ${late:-never} ms after its window began, not in (75000, 90000]"
     fi
   done
   # join-late-over's hold outlasts the step, so the fake released no first pointer to A at all.
   [[ ! -s $root/join-late-over/state/join-late.log ]] \
-    || check_failed "join-late-over: the fake released A's first pointer $(tr '\n' ' ' <"$root/join-late-over/state/join-late.log" 2>/dev/null)ms after the meeting's first line, and the step was to end before it came"
+    || check_failed "join-late-over: the fake released A's first pointer $(tr '\n' ' ' <"$root/join-late-over/state/join-late.log" 2>/dev/null)ms after the step first read a line of the meeting, and the step was to end before it came"
   # Two lines of A match the late pointer: the step fails and judges neither, though both show
   # more than 15 s in Envoy, so a step that picked one would pass this unit.
   expect_rc join-late-overlap 1
