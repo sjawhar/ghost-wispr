@@ -1358,6 +1358,11 @@ func (m *Manager) SettledSession() string {
 //   - while the current session's end seals it, its end drops the words
 //     captured before its recording closed (raiseFloorToCloseLocked), so
 //     those stay the old session's, and the later ones open the next;
+//   - after an end of it failed past its recording's close, with capture
+//     on, they are filed as while it is sealed: the end's retry, when the
+//     silence timer runs it, stores nothing first and sorts the words as a
+//     sealed end does, and a flush that stores in it words filed for the
+//     next session records that (flushBuffer);
 //   - while it ends with capture on, the words captured after its recording
 //     closed wait for the next (splitAtCloseLocked).
 //
@@ -1375,10 +1380,14 @@ func (m *Manager) filedInLocked(words []transcribe.Word) string {
 		return ""
 	}
 	sealed := m.sealedSession != "" && m.sealedSession == m.currentSessionID
-	if !sealed && (!m.endingSession || m.capturePaused) {
+	// A failed end leaves failedEnd naming its session only once it stored
+	// the close time, and its next step closed the recording before any
+	// failure (Recorder.EndSession): such an end failed past the close.
+	failed := !m.endingSession && !m.capturePaused && m.failedEnd.sessionID == m.currentSessionID
+	if !sealed && !failed && (!m.endingSession || m.capturePaused) {
 		return m.currentSessionID
 	}
-	if sealed {
+	if sealed || failed {
 		floor, closed := m.closeFloorLocked()
 		if !closed || words[len(words)-1].CapturedMid >= floor {
 			return ""

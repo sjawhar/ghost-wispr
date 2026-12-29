@@ -79,10 +79,12 @@ func (s *filingStore) CreateSession(id string, startedAt time.Time) error {
 // filingRig is the transcript callback over the real session manager, store
 // and exchange loop, wired as main wires them. The manager's start and end
 // hooks run the loop's, then report the session; each waits until the test
-// lets it run (letStarts, letEnds). The manager writes through ends.
+// lets it run (letStarts, letEnds). The manager writes through ends, and its
+// silence timer is det's.
 type filingRig struct {
 	store    *storage.SQLiteStore
 	ends     *filingStore
+	det      *session.Detector
 	manager  *session.Manager
 	loop     *voice.Loop
 	held     *heldAfterKeeping
@@ -103,10 +105,11 @@ func newFilingRig(t *testing.T) *filingRig {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	refusing := &filingStore{refusingStore: &refusingStore{SQLiteStore: store}}
-	manager := session.NewManager(refusing, nil, nil, nil, session.NewDetector(time.Hour), 0)
+	det := session.NewDetector(time.Hour)
+	manager := session.NewManager(refusing, nil, nil, nil, det, 0)
 	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
 	r := &filingRig{
-		store: store, ends: refusing, manager: manager,
+		store: store, ends: refusing, det: det, manager: manager,
 		heard:   make(chan voice.Transcript, 4),
 		opened:  make(chan *voice.Start, 1),
 		started: make(chan string, 4),
@@ -730,6 +733,84 @@ func TestTheWordsThatOpenTheNextMeetingStayInItsVoiceWhenTheOldStartHookRunsLate
 			}
 			if !slices.Contains(recent, words) {
 				t.Errorf("the next meeting's voice opened without the words that opened the meeting in its seed: %q", recent)
+			}
+		})
+	}
+}
+
+// silenceRetry has the silence timer end the current meeting old, as the
+// detector's callback ends it (session.NewManager), and waits for that end's
+// hook.
+func (r *filingRig) silenceRetry(t *testing.T, old string) {
+	t.Helper()
+	r.det.SetTimeout(time.Millisecond)
+	r.det.OnUtteranceEnd()
+	r.det.SetTimeout(time.Hour)
+	if got := nextOn(t, r.ended, "end hook of the silence timer's end"); got != old {
+		t.Fatalf("control: the silence timer ended %s, want the old meeting %s", got, old)
+	}
+}
+
+// TestTheWordsHeardAfterAFailedEndOpenTheNextMeetingsVoiceWhenTheSilenceTimerEndsIt
+// fails if a final heard after the old meeting's end failed, whose speech
+// has not ended, is missing from the voice seed of the next meeting once the
+// silence timer's retry ended the old meeting: that retry stores nothing
+// first (session.NewManager), so the words wait in the buffer through its
+// seal and open the next meeting, which stores them. The callback hands the
+// final on before the retry, or after the retry and both of its hooks.
+// (Ported from a tester's probe of round 12.)
+func TestTheWordsHeardAfterAFailedEndOpenTheNextMeetingsVoiceWhenTheSilenceTimerEndsIt(t *testing.T) {
+	const words = "Words after the failed end."
+	for _, late := range []bool{false, true} {
+		name := "the hand-off comes before the retry"
+		if late {
+			name = "the hand-off comes after the retry and both of its hooks"
+		}
+		t.Run(name, func(t *testing.T) {
+			runParallel(t)
+			r := newFilingRig(t)
+			r.letStarts()
+			r.letEnds()
+			old, err := r.manager.ManualStartSession(t.Context(), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := nextOn(t, r.started, "start hook of the old meeting"); got != old {
+				t.Fatalf("control: the start hook ran for %s, want the old meeting %s", got, old)
+			}
+			r.ends.refuse.Store(true)
+			if err := r.manager.ForceEndSessionOf(t.Context(), old); err == nil {
+				t.Fatal("control: the end whose write was refused succeeded")
+			}
+			r.ends.refuse.Store(false)
+			done := r.hearFinal(t, words, false)
+			var heard voice.Transcript
+			handOn := func() {
+				t.Helper()
+				r.handOn(t, done)
+				heard = nextOn(t, r.heard, "final handed to the voice")
+			}
+			if !late {
+				handOn()
+			}
+			r.silenceRetry(t, old)
+			nextID := nextOn(t, r.started, "start hook of the next meeting")
+			if late {
+				handOn()
+			}
+			opened, recent := r.wake(t)
+
+			if got := r.storedText(t, nextID); !slices.Equal(got, []string{words}) {
+				t.Fatalf("control: the next meeting stored %q, want %q", got, words)
+			}
+			if got := r.storedText(t, old); slices.Contains(got, words) {
+				t.Fatalf("control: the old meeting stored %q, want none of the words", got)
+			}
+			if opened != nextID {
+				t.Fatalf("control: the wake opened the voice in %q, want the next meeting %s", opened, nextID)
+			}
+			if !slices.Contains(recent, words) {
+				t.Errorf("the next meeting's voice opened without the words that meeting stores in its seed: %q (filed %v in %q)", recent, heard.Filed, heard.FiledIn)
 			}
 		})
 	}

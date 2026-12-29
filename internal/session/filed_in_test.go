@@ -59,19 +59,19 @@ func resultAt(t *testing.T, starts ...float64) *api.MessageResponse {
 
 // TestFiledInNamesTheSessionTheFlushGivesTheWords fails if filedInLocked
 // names a session other than the one the words' flush stores them in
-// (flushBuffer), or that the end of a sealed session leaves them to
-// (raiseFloorToCloseLocked, openWaitingSession): "" is the next session. The
-// words are timed as MessageKeptOn times them before it files them. The
-// stream has captured 10 s; a recording that closed 4 s ago closed at 6 s
-// into it, so a word at 5 s was captured before the close and a word at 7 s
-// after it.
+// (flushBuffer), or that the end of a sealed session, or the retry of an end
+// that failed, leaves them to (raiseFloorToCloseLocked, openWaitingSession):
+// "" is the next session. The words are timed as MessageKeptOn times them
+// before it files them. The stream has captured 10 s; a recording that closed
+// 4 s ago closed at 6 s into it, so a word at 5 s was captured before the
+// close and a word at 7 s after it.
 func TestFiledInNamesTheSessionTheFlushGivesTheWords(t *testing.T) {
 	const old = "20261229000000"
 	for _, tc := range []struct {
 		name                   string
 		starting, ending       bool
 		sealed, paused, closed bool
-		noRecorder             bool
+		failed, noRecorder     bool
 		starts                 []float64
 		want                   string
 	}{
@@ -86,6 +86,11 @@ func TestFiledInNamesTheSessionTheFlushGivesTheWords(t *testing.T) {
 		{name: "its end seals it: words after the close", ending: true, sealed: true, closed: true, starts: []float64{7}, want: ""},
 		{name: "a failed end keeps it sealed: words after the close", sealed: true, closed: true, starts: []float64{7}, want: ""},
 		{name: "its end seals it, no recorder", ending: true, sealed: true, noRecorder: true, starts: []float64{5}, want: ""},
+		{name: "an end of it failed past the close, capture on: words before the close", failed: true, closed: true, starts: []float64{4, 5}, want: old},
+		{name: "an end of it failed past the close, capture on: words after the close", failed: true, closed: true, starts: []float64{7}, want: ""},
+		{name: "an end of it failed past the close, capture on: a result across the close", failed: true, closed: true, starts: []float64{5, 7}, want: ""},
+		{name: "an end of it failed past the close, capture paused", failed: true, paused: true, closed: true, starts: []float64{7}, want: old},
+		{name: "an end of it failed, no recorder", failed: true, noRecorder: true, starts: []float64{5}, want: ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := &closedRecorder{closed: tc.closed, since: 4 * time.Second}
@@ -103,6 +108,9 @@ func TestFiledInNamesTheSessionTheFlushGivesTheWords(t *testing.T) {
 			m.capturePaused = tc.paused
 			if tc.sealed {
 				m.sealedSession = old
+			}
+			if tc.failed {
+				m.failedEnd = sessionEnd{sessionID: old, closeStored: true, saved: true}
 			}
 			words := liveWords(resultAt(t, tc.starts...))
 			m.timeCapturedLocked(m.stream, words)
@@ -281,6 +289,238 @@ func TestTheFilingRecordNamesTheSessionThatStoresTheWordsAFailedEndLeftForTheNex
 			}
 			if got := c.manager.SessionOfFiling(filed.After); got != storedIn {
 				t.Errorf("the filing record names %q for the words, which session %s stores (old %s)", got, storedIn, old)
+			}
+		})
+	}
+}
+
+// interimHeld is a hub whose next interim broadcast, once armed, waits until
+// the test lets it go: MessageKeptOn then waits between the hold that files a
+// final and the flush of a final that ends its speech.
+type interimHeld struct {
+	hubMock
+	held             sync.Mutex
+	entered, release chan struct{}
+}
+
+// arm holds the next interim broadcast: entered closes once it waits, and it
+// goes on once release is closed.
+func (h *interimHeld) arm() (entered, release chan struct{}) {
+	h.held.Lock()
+	defer h.held.Unlock()
+	h.entered, h.release = make(chan struct{}), make(chan struct{})
+	return h.entered, h.release
+}
+
+func (h *interimHeld) BroadcastLiveTranscriptInterim(sessionID string, speaker int, text string, startTime float64) {
+	h.held.Lock()
+	entered, release := h.entered, h.release
+	h.entered, h.release = nil, nil
+	h.held.Unlock()
+	if entered != nil {
+		close(entered)
+		<-release
+	}
+	h.hubMock.BroadcastLiveTranscriptInterim(sessionID, speaker, text, startTime)
+}
+
+// storedIn is the session whose segments hold a segment of text, "" if none.
+func storedIn(c *capture, text string) string {
+	c.store.mu.Lock()
+	defer c.store.mu.Unlock()
+	for id, segments := range c.store.segments {
+		for _, s := range segments {
+			if s.Text == text {
+				return id
+			}
+		}
+	}
+	return ""
+}
+
+// namedFor is the session the filing names: its session, or, for words filed
+// for the next session, the session of its filing event (SessionOfFiling).
+func namedFor(m *Manager, filed Filing) string {
+	if filed.Session != "" {
+		return filed.Session
+	}
+	return m.SessionOfFiling(filed.After)
+}
+
+// failEnd has the store refuse the clearing write of an end of session id
+// once, past the recording's close, and checks that the end failed.
+func failEnd(ctx context.Context, t *testing.T, c *capture, id string) {
+	t.Helper()
+	c.store.mu.Lock()
+	c.store.endSessionErr = errors.New("disk I/O error")
+	c.store.mu.Unlock()
+	if err := c.manager.ForceEndSessionOf(ctx, id); err == nil {
+		t.Fatal("control: the end whose write the store refused succeeded")
+	}
+	c.store.mu.Lock()
+	c.store.endSessionErr = nil
+	c.store.mu.Unlock()
+}
+
+// TestAFinalAfterAFailedEndIsFiledInTheSessionThatStoresIt fails if a final
+// heard after an end failed past its recording's close, with capture on, is
+// filed in a session other than the one that stores its words, when the end's
+// retry comes between the hold that files the final and the flush of its
+// words (MessageKeptOn). The silence timer's retry (NewManager) stores
+// nothing first: it seals the session and leaves the words captured after
+// the close to the next session, so the final must not be filed in the old
+// one. A retry that stores the buffer first (forceEnd) stores them in the old
+// session. The recording closed at 3 s into the stream; the final is at 4 s.
+// The first control has no failed end: the silence timer's end closes the
+// recording at 5 s, after the final, and drops its words, which no session
+// stores, so they stay the old session's. The other controls run the retry
+// after the final.
+func TestAFinalAfterAFailedEndIsFiledInTheSessionThatStoresIt(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		fails, between, flushFirst bool
+	}{
+		{name: "control: no failed end, the silence timer's end comes between the filing and the flush", between: true},
+		{name: "the silence timer's retry comes between the filing and the flush", fails: true, between: true},
+		{name: "a retry that stores the buffer first comes between the filing and the flush", fails: true, between: true, flushFirst: true},
+		{name: "control: the silence timer's retry comes after the final", fails: true},
+		{name: "control: a retry that stores the buffer first comes after the final", fails: true, flushFirst: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			c := newCapture(t)
+			hub := &interimHeld{}
+			c.manager.hub = hub
+			c.manager.SetLiveStream(clockStream{c})
+			c.say(1, 2, 3)
+			c.hear(timedResult(t, true, true, 0, "Good", "morning."))
+			old, _ := c.manager.ActiveSession()
+			if old == "" {
+				t.Fatal("control: no session started")
+			}
+			if tc.fails {
+				failEnd(ctx, t, c, old)
+			}
+			c.say(4, 5)
+			retry := func() {
+				t.Helper()
+				end := c.manager.endSession
+				if tc.flushFirst {
+					end = c.manager.ForceEndSessionOf
+				}
+				if err := end(ctx, old); err != nil {
+					t.Fatalf("the end: %v", err)
+				}
+			}
+			var entered, release chan struct{}
+			if tc.between {
+				entered, release = hub.arm()
+			}
+			type result struct {
+				kept  bool
+				filed Filing
+				err   error
+			}
+			done := make(chan result, 1)
+			go func() {
+				kept, filed, err := c.manager.MessageKeptOn(nil, timedResult(t, true, true, 4*time.Second, "After."))
+				done <- result{kept != nil, filed, err}
+			}()
+			if tc.between {
+				select {
+				case <-entered:
+				case <-ctx.Done():
+					t.Fatal("control: the final never reached its interim broadcast")
+				}
+				retry()
+				close(release)
+			}
+			r := <-done
+			if r.err != nil || !r.kept {
+				t.Fatalf("control: the final was kept %v, err %v", r.kept, r.err)
+			}
+			if !tc.between {
+				retry()
+			}
+			stored := storedIn(c, "After.")
+			want := stored
+			if want == "" {
+				if tc.fails {
+					t.Fatal("control: no session stores the words captured after the close")
+				}
+				want = old
+			}
+			if got := namedFor(c.manager, r.filed); got != want {
+				t.Errorf("the final is filed in %q, which session %q stores (old %s)", got, stored, old)
+			}
+		})
+	}
+}
+
+// TestAFinalAfterAFailedEndThatWaitsInTheBufferIsFiledInTheSessionThatStoresIt
+// fails if a final heard after an end failed past its recording's close, with
+// capture on, whose speech has not ended, is filed in a session other than
+// the one that stores its words once the end's retry is done. A retry takes
+// the manager's lock to claim the end, and again to seal the session
+// (endSession); a flush that takes it between the two leaves the words
+// captured after the close in the buffer (splitAtCloseLocked), and the retry
+// then leaves them to the next session. The test sets endingSession for that
+// flush as the retry's claim does, then lets the retry run. The control's
+// retry stores the buffer first (forceEnd): the old session stores the words.
+// The recording closed at 3 s into the stream; the final is at 4 s.
+func TestAFinalAfterAFailedEndThatWaitsInTheBufferIsFiledInTheSessionThatStoresIt(t *testing.T) {
+	for _, flushFirst := range []bool{true, false} {
+		name := "control: a retry that stores the buffer first"
+		if !flushFirst {
+			name = "a flush between the retry's claim and its seal"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			c := newCapture(t)
+			c.manager.SetLiveStream(clockStream{c})
+			c.say(1, 2, 3)
+			c.hear(timedResult(t, true, true, 0, "Good", "morning."))
+			old, _ := c.manager.ActiveSession()
+			if old == "" {
+				t.Fatal("control: no session started")
+			}
+			failEnd(ctx, t, c, old)
+			c.say(4, 5)
+			kept, filed, err := c.manager.MessageKeptOn(nil, timedResult(t, true, false, 4*time.Second, "After."))
+			if err != nil || kept == nil {
+				t.Fatalf("control: the final was kept %v, err %v", kept != nil, err)
+			}
+			if flushFirst {
+				if err := c.manager.ForceEndSessionOf(ctx, old); err != nil {
+					t.Fatalf("the retry: %v", err)
+				}
+			} else {
+				c.manager.mu.Lock()
+				c.manager.endingSession = true
+				c.manager.mu.Unlock()
+				if err := c.manager.flushBuffer(); err != nil {
+					t.Fatal(err)
+				}
+				c.manager.mu.Lock()
+				c.manager.endingSession = false
+				c.manager.mu.Unlock()
+				if err := c.manager.endSession(ctx, old); err != nil {
+					t.Fatalf("the retry: %v", err)
+				}
+			}
+			next, _ := c.manager.ActiveSession()
+			stored := storedIn(c, "After.")
+			want := old
+			if !flushFirst {
+				want = next
+			}
+			if stored == "" || stored != want {
+				t.Fatalf("control: the words were stored in %q (old %s, next %q), want %q", stored, old, next, want)
+			}
+			if got := namedFor(c.manager, filed); got != stored {
+				t.Errorf("the final is filed in %q, which session %s stores (old %s)", got, stored, old)
 			}
 		})
 	}
