@@ -1110,10 +1110,33 @@ func (w *world) sender(what string, call, after func()) {
 }
 
 // senderGrace is how long the world gives a sender started beside a held send
-// to return before it takes it for one that waits on that send's lock. It
-// decides only the order of the world's next steps against that sender's
-// remaining sends, never whether a check passes.
+// to return before it takes it for one that waits on that send's lock.
+//
+// It cannot park a blocked sender too early: one that waits on the lock
+// cannot return before the hold is let go, whatever the grace. It can park
+// one that was merely slow (a loaded machine, -race). That sender then goes
+// on beside the world's next steps instead of before them, an order the
+// unit also sees, since its rounds run beside the recorder and Envoy's
+// deliveries; and what it owes the world (after: the round's due check)
+// runs once the hold is let go, over a record that only grew, so a line
+// overdue then was overdue before. What it costs is the seed's replay: such
+// a world need not repeat step for step. noteParkedSenders writes it in the
+// record when it happened, so no world hides it.
 const senderGrace = 200 * time.Millisecond
+
+// noteParkedSenders writes in the record each sender the grace parked that
+// returned while the send was still held: it waited on no lock, so the
+// grace, not R3's rule, put it beside the world's next steps. It is called
+// just before the held send is let go, as only then does a return prove it.
+func (w *world) noteParkedSenders() {
+	for _, p := range w.pending {
+		select {
+		case <-p.done:
+			w.say("%s returned while the send was held: it waited on no lock, and only the grace parked it", p.what)
+		default:
+		}
+	}
+}
 
 // awaitSenders waits for each call sender started beside a held send, each
 // under the step's own bound, and then runs what it owes the world.
@@ -1431,6 +1454,7 @@ func (w *world) holdASend(agents []string, agent string) {
 	default:
 		outcome = heldOutcome{err: errors.New("the send was refused")}
 	}
+	w.noteParkedSenders()
 	w.f.refuseLanding(hold.refuse)
 	from := w.rec.next()
 	w.say("Envoy lets the send to %s go: stored %v, answer %v", agent, outcome.store || h.storeFirst, outcome.err)
