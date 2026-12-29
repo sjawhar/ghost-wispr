@@ -70,11 +70,10 @@ func TestAPendingRefinementWithNoSealWaitIsNotRetried(t *testing.T) {
 
 // TestTheRefinementsClaimClearsItsSealWait fails if a refinement that waited
 // for its sealed lines, then started and completed, is retried by the next
-// start: the refinement's claim (ClaimRefinement) clears the mark, as the
-// wait's end does. It also fails if the mark replaces the start's own
-// automatic retry, whose wait a stop cut off: that refinement is exhausted,
-// as when a stop cuts the retry off while it runs, and only a person's Retry
-// runs it.
+// start: the refinement's claim (ClaimRefinement) clears the mark, in its own
+// statement. It also fails if the mark replaces the start's own automatic
+// retry, whose wait a stop cut off: that refinement is exhausted, as when a
+// stop cuts the retry off while it runs, and only a person's Retry runs it.
 func TestTheRefinementsClaimClearsItsSealWait(t *testing.T) {
 	runParallel(t)
 	store := newTestSQLiteStore(t)
@@ -153,39 +152,6 @@ func TestAnAutomaticRetryCutOffAfterItsRestoreIsExhausted(t *testing.T) {
 			}
 		})
 	}
-}
-
-// TestTheEndOfASealWaitClearsOnlyItsMark fails if a wait for the sealed lines
-// that ended, with no refinement claimed after it (the recording or the
-// session was gone), leaves the refinement owed a retry at the next start, or
-// if the end of a wait changes a retry the store owes or records.
-func TestTheEndOfASealWaitClearsOnlyItsMark(t *testing.T) {
-	runParallel(t)
-	store := newTestSQLiteStore(t)
-	endedWith(t, store, "20261120080131", "/audio/a.mp3", RefinementPending)
-	markSealWait(t, store, "20261120080131")
-	if err := store.EndRefinementSealWait("20261120080131"); err != nil {
-		t.Fatal(err)
-	}
-
-	// One owed a retry, and one whose retry was cut off; neither waits.
-	endedWith(t, store, "20261120081500", "/audio/b.mp3", RefinementRunning)
-	endedWith(t, store, "20261120083000", "/audio/c.mp3", RefinementRunning)
-	recoverRefinements(t, store)
-	if !claimResume(t, store, "20261120083000") {
-		t.Fatal("control: the automatic retry was not claimed")
-	}
-	recoverRefinements(t, store) // a stop cut that retry off
-	expectResumes(t, store, "control: before the ends", []string{"20261120081500"}, []string{"20261120083000"})
-	for _, id := range []string{"20261120081500", "20261120083000"} {
-		if err := store.EndRefinementSealWait(id); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	recoverRefinements(t, store)
-	expectResumes(t, store, "after the ends", []string{"20261120081500"}, []string{"20261120083000"})
-	expectAudio(t, store, "20261120080131", "/audio/a.mp3", "", RefinementPending)
 }
 
 // TestAPersonsRetryThatAStopFoundWaitingIsOwedOneRetry fails if a person's

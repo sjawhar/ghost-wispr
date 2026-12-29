@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1370,14 +1371,31 @@ func (s *SQLiteStore) RecordSessionClose(id string, closedAt time.Time) error {
 	return nil
 }
 
+// EndOption is something more an end of a session writes in the end's own
+// write (EndSession).
+type EndOption int
+
+// OwesRefinement says the end owes the session a refinement it has not
+// started: the end saved a recording, and batch transcription is on, which
+// only the caller knows (the column refinement_status is pending by default
+// also on a unit with none). The end's write marks it (refinement_resume
+// seal_wait, as MarkRefinementSealWait does), so a process exit or a stop
+// before the refinement's claim (ClaimRefinement), which alone clears the
+// mark, leaves it owed the next start's automatic retry
+// (RecoverStaleRefinements). It marks nothing for a test session, or with no
+// recording.
+const OwesRefinement EndOption = 1
+
 // EndSession ends a session with its saved recording. A session that ends
 // without one (it could not be saved, or none was made) can never be refined,
 // so its refinement status becomes the terminal no_audio in the same write.
 // queueEvent, unless "", is a lifecycle event the same transaction queues
 // for the session (EnqueueEnvoyLifecycleEvent): the end and its event are
 // saved together, so an event whose send the stop refuses stays queued for
-// the next start's sweep.
-func (s *SQLiteStore) EndSession(id string, endedAt time.Time, audioPath, queueEvent string) error {
+// the next start's sweep. With OwesRefinement, the same write marks the
+// refinement the end owes.
+func (s *SQLiteStore) EndSession(id string, endedAt time.Time, audioPath, queueEvent string, opts ...EndOption) error {
+	owesRefinement := slices.Contains(opts, OwesRefinement)
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("end session %s: %w", id, err)
@@ -1385,12 +1403,14 @@ func (s *SQLiteStore) EndSession(id string, endedAt time.Time, audioPath, queueE
 	defer func() { _ = tx.Rollback() }()
 	res, err := tx.Exec(
 		`UPDATE sessions SET ended_at = ?, status = 'ended', audio_path = ?,
-			refinement_status = CASE WHEN ? = '' THEN ? ELSE refinement_status END
+			refinement_status = CASE WHEN ? = '' THEN ? ELSE refinement_status END,
+			refinement_resume = CASE WHEN ? AND ? != '' AND test_session = 0 AND refinement_resume != ? THEN ? ELSE refinement_resume END
 		 WHERE id = ? AND status != ?`,
 		endedAt.UTC().Format(time.RFC3339Nano),
 		audioPath,
 		audioPath,
 		RefinementNoAudio,
+		owesRefinement, audioPath, refinementResumeAttempted, refinementResumeSealWait,
 		id,
 		SessionMerged,
 	)
@@ -1429,8 +1449,13 @@ func (s *SQLiteStore) EndSession(id string, endedAt time.Time, audioPath, queueE
 	return nil
 }
 
+// DiscardSession retires session id: it keeps no meeting, and nothing refines
+// it. The same write clears the mark of a refinement owed and not yet claimed
+// (OwesRefinement, MarkRefinementSealWait), which nothing will run.
 func (s *SQLiteStore) DiscardSession(id string) error {
-	res, err := s.db.Exec(`UPDATE sessions SET status = 'discarded' WHERE id = ?`, id)
+	res, err := s.db.Exec(`UPDATE sessions SET status = 'discarded',
+			refinement_resume = CASE WHEN refinement_resume = ? THEN '' ELSE refinement_resume END
+		WHERE id = ?`, refinementResumeSealWait, id)
 	if err != nil {
 		return fmt.Errorf("discard session %s: %w", id, err)
 	}
@@ -2356,9 +2381,14 @@ func (s *SQLiteStore) UpdateRefinementAtGeneration(sessionID, transcript, status
 // the transcript generation it claimed at, the one the refinement stores its
 // result at (UpdateRefinementAtGeneration). A claim by anything but the
 // start's automatic retry ends an owed or exhausted automatic retry, and the
-// mark of a wait for the session's lines to be sealed (MarkRefinementSealWait):
-// the refinement runs now. The automatic retry's own claim keeps it attempted, so
-// a stop that cuts it off is seen at the next start (RecoverStaleRefinements).
+// mark of a refinement owed and not yet claimed (OwesRefinement,
+// MarkRefinementSealWait), in the claim's own statement: no other write
+// clears that mark of a session that is still refined, so a refinement is
+// never pending, not running and unmarked between the two. A claim that
+// finds the recording gone changes nothing, the mark included: the next
+// start decides by the row then (RecoverStaleRefinements). The automatic
+// retry's own claim keeps it attempted, so a stop that cuts it off is seen at
+// the next start (RecoverStaleRefinements).
 // A test session's refinement is never claimed (CreateTestSession): its
 // recording never goes to the batch transcriber.
 func (s *SQLiteStore) ClaimRefinement(id, audioPath string) (generation int, claimed bool, err error) {
@@ -2658,39 +2688,30 @@ const (
 	refinementResumePending   = "pending"   // the next start owes the refinement a stop cut off one automatic retry
 	refinementResumeAttempted = "attempted" // that retry is claimed, and has not ended
 	refinementResumeExhausted = "exhausted" // a stop cut that retry off too: only a person's Retry runs it now
-	refinementResumeSealWait  = "seal_wait" // the refinement waits for the session's lines to be sealed, and has not started (MarkRefinementSealWait)
+	refinementResumeSealWait  = "seal_wait" // a refinement is owed and not yet claimed: the end owes it (OwesRefinement), or RefineSession is about to run it (MarkRefinementSealWait)
 )
 
-// MarkRefinementSealWait records that session id's refinement waits, before
-// it starts, for the session's lines to be sealed for everything that counts
-// them (session.Manager.SetSessionSealedHook). A stop during that wait leaves
-// the refinement unstarted; the next start owes it one automatic retry, as it
-// owes one a stop cut off while it ran (RecoverStaleRefinements). The mark
-// lasts only for the wait: the wait's end clears it (EndRefinementSealWait),
-// and so does the refinement's claim (ClaimRefinement), so a refinement that
-// started, or that its wait's end found it could not start, is never retried
-// for its wait. The mark replaces an owed or exhausted automatic retry, as the
-// claim a moment later does: the refinement runs now, the start cannot claim
-// the owed retry while it waits, and a stop during the wait leaves one
-// automatic retry owed. It never replaces the start's own retry (attempted):
-// a stop during that retry's wait leaves it exhausted, as a stop during its
-// run does.
+// MarkRefinementSealWait records that session id's refinement is owed and
+// not yet claimed: RefineSession writes it before anything that can fail,
+// before its wait for the session's lines to be sealed for everything that
+// counts them (session.Manager.SetSessionSealedHook), as an end that owes a
+// refinement writes it in its own write (OwesRefinement). A process exit or a
+// stop before the refinement's claim leaves the refinement unstarted; the
+// next start owes it one automatic retry, as it owes one a stop cut off while
+// it ran (RecoverStaleRefinements). Only the refinement's claim clears the
+// mark (ClaimRefinement), in the claim's own statement, and a discard
+// (DiscardSession); a claim that fails leaves it, so the refinement stays
+// owed. The mark replaces an owed or exhausted automatic retry, as the claim
+// a moment later does: the refinement runs now, the start cannot claim the
+// owed retry while it waits, and a stop during the wait leaves one automatic
+// retry owed. It never replaces the start's own retry (attempted): a stop
+// during that retry's wait leaves it exhausted, as a stop during its run
+// does.
 func (s *SQLiteStore) MarkRefinementSealWait(id string) error {
 	if _, err := s.db.Exec(`UPDATE sessions SET refinement_resume = ?
 		WHERE id = ? AND refinement_resume != ? AND status != ? AND test_session = 0`,
 		refinementResumeSealWait, id, refinementResumeAttempted, SessionMerged); err != nil {
-		return fmt.Errorf("record that the refinement of session %s waits for its lines to be sealed: %w", id, err)
-	}
-	return nil
-}
-
-// EndRefinementSealWait records that session id's refinement no longer waits
-// for its lines to be sealed: the wait ended, and the refinement starts now
-// or cannot start (MarkRefinementSealWait). It clears that mark alone.
-func (s *SQLiteStore) EndRefinementSealWait(id string) error {
-	if _, err := s.db.Exec(`UPDATE sessions SET refinement_resume = '' WHERE id = ? AND refinement_resume = ?`,
-		id, refinementResumeSealWait); err != nil {
-		return fmt.Errorf("record that the refinement of session %s no longer waits for its lines to be sealed: %w", id, err)
+		return fmt.Errorf("record that the refinement of session %s is owed: %w", id, err)
 	}
 	return nil
 }
@@ -2702,13 +2723,16 @@ func (s *SQLiteStore) EndRefinementSealWait(id string) error {
 // refinement does not leave it failed until a person presses Retry, the store
 // records that the start owes each such refinement one automatic retry
 // (RefinementResumes, ClaimRefinementResume); an owed retry the start has not
-// reached stays owed at the next. A refinement the stop found waiting to
-// start for its session's lines to be sealed (MarkRefinementSealWait) is cut
-// off the same way, and is owed the same retry; a refinement that is merely
-// pending, with no such mark, is not. A refinement whose automatic retry was
-// itself cut off, by a crash or a hang in it or by another stop, is owed no
-// more: it is exhausted, so a refinement that crashes the process is not run
-// again at every restart.
+// reached stays owed at the next. A refinement owed and not yet claimed
+// (OwesRefinement, MarkRefinementSealWait), which the stop found waiting for
+// its session's lines to be sealed or which never started, is cut off the
+// same way, and is owed the same retry; a refinement that is merely pending,
+// with no such mark, is not. A mark the row no longer bears out owes nothing,
+// and stays as it is: a session merged into another or discarded is refined
+// no more, and one whose recording GC took is no_audio, which keeps its own
+// Retry. A refinement whose automatic retry was itself cut off, by a crash or
+// a hang in it or by another stop, is owed no more: it is exhausted, so a
+// refinement that crashes the process is not run again at every restart.
 func (s *SQLiteStore) RecoverStaleRefinements() error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -2729,11 +2753,12 @@ func (s *SQLiteStore) RecoverStaleRefinements() error {
 			[]any{RefinementRunning, RefinementPending, RefinementFailed, refinementResumeExhausted, refinementResumeAttempted, RefinementRunning, RefinementFailed, RefinementPending, RefinementNoAudio}},
 		// One that completed, before the stop recorded its end.
 		{`UPDATE sessions SET refinement_resume = '' WHERE refinement_resume = ?`, []any{refinementResumeAttempted}},
-		// Every other refinement the stop cut off, running or waiting to
-		// start for its lines to be sealed, is owed one, for its transcript
-		// as it is now.
-		{`UPDATE sessions SET refinement_status = ?, refinement_resume = ?, refinement_resume_generation = deletion_generation WHERE refinement_status = ? OR refinement_resume = ?`,
-			[]any{RefinementFailed, refinementResumePending, RefinementRunning, refinementResumeSealWait}},
+		// Every other refinement the stop cut off, running or owed and not
+		// yet claimed, is owed one, for its transcript as it is now. A mark
+		// on a session merged, discarded, or whose recording is gone is not.
+		{`UPDATE sessions SET refinement_status = ?, refinement_resume = ?, refinement_resume_generation = deletion_generation
+			WHERE refinement_status = ? OR (refinement_resume = ? AND refinement_status != ? AND status NOT IN (?, ?))`,
+			[]any{RefinementFailed, refinementResumePending, RefinementRunning, refinementResumeSealWait, RefinementNoAudio, SessionMerged, SessionDiscarded}},
 	} {
 		if _, err := tx.Exec(stmt.query, stmt.args...); err != nil {
 			return fmt.Errorf("recover stale refinements: %w", err)
