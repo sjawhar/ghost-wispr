@@ -1644,7 +1644,8 @@ SLOW_LEAVE_MS = 40000
 # and inside its 90 s with room on both sides for the step's own reads; join-late-over at 110 s, past
 # the 90 s by more than any read of the step lags.
 JOIN_LATE_AGENT = "probe-session-1"
-JOIN_LATE_MS = {"join-late-fast": 85000, "join-late-slow": 85000, "join-late-no-line": 85000, "join-late-over": 110000}
+JOIN_LATE_MS = {"join-late-fast": 85000, "join-late-slow": 85000, "join-late-no-line": 85000, "join-late-over": 110000,
+                "join-late-overlap": 85000}
 # A round's time in Envoy as its pointer_round line gives it, in ms: its registry read, its sends and
 # its whole length for one agent. A round of the fake answers at once, so it spends little (QUICK);
 # SLOW spends 17 s of a 17.5 s round in Envoy, more than the 15 s R3 gives Envoy, and FAST_LATE 0.7 s.
@@ -1693,6 +1694,11 @@ def round_lines(agent, end, pointers, first):
     elif "join-late-no-line" in SCENARIO:
         round_line("probe-session-2", end, SLOW_ROUND, 1)
         round_line(agent, first + SLOW_ROUND[2], SLOW_ROUND, 1)
+    elif "join-late-overlap" in SCENARIO:
+        # Two lines of A that both match the late pointer: the round's own, and one of a 40 s round
+        # that ended 5 s before it, as a round of A that ran long into the next one's start would.
+        round_line(agent, end - 5000, (9000, 8000, 40000), 1)
+        round_line(agent, end, SLOW_ROUND, pointers)
     else:
         round_line(agent, end, FAST_LATE_ROUND if "join-late-fast" in SCENARIO else SLOW_ROUND, pointers)
 
@@ -8130,8 +8136,11 @@ printf 'NOTE: %d cases decided against the answer'"'"'s first_audio\n' "$first_a
 # writes the pointer_round line of that round (round_lines). join-late-slow must pass, its round
 # having spent more than 15 s in Envoy; join-late-fast fails, its round having spent less;
 # join-late-over fails whatever its round spent, being past 90 s; and join-late-no-line fails as a
-# line that is missing, the journal holding only lines of other rounds and of B. join-no-journal is
-# a Pi whose sudo rule does not reach the journal: the step refuses before the person is asked.
+# line that is missing, the journal holding only lines of other rounds and of B. join-late-overlap
+# is two lines of A that both match the late pointer: the step fails and picks neither.
+# join-late-interval is join-late-fast's unit at a 20 s interval, where R3 states no bound: the
+# step reports UNKNOWN with the interval. join-no-journal is a Pi whose sudo rule does not reach
+# the journal: the step refuses before the person is asked.
 readonly join_args='--step agent-join --event-timeout 10 --answer-timeout 60'
 # How long the person of join-round-at-press takes to reach the power button, in real seconds: the
 # fake's pointer interval is 20 s of the case's clock, a quarter of that in real time, so this is
@@ -8140,7 +8149,7 @@ readonly slow_person_s=7
 readonly join_scenarios=(no-pointer silent no-route held-result words wrong-count pointer-after-end
   left-pointer pointer-tail wrong-reader no-title delete-drops-line probe-dies sorted-address drive-late
   late-line late-line-missed clock-to-ms no-session-id refined-early late-title round-at-press leave-stops-all
-  left-late left-last rest-quiet late-fast late-slow late-over late-no-line no-journal)
+  left-late left-last rest-quiet late-fast late-slow late-over late-no-line late-overlap no-journal)
 run_agent_join_cases() {
   local scenario
   if [[ -z $list_cases && ! -s $root/bin/device.crt ]]; then
@@ -8170,6 +8179,12 @@ run_agent_join_cases() {
   # the shipped 60 s, so it judges nothing, before it asks the person for anything.
   # shellcheck disable=SC2086
   launch_person join-other-interval agent-join "$original_env"$'\nGHOST_WISPR_VOICE_JOIN_POINTER_INTERVAL=20s' -- $join_args
+  # The same unit and the same late pointer as join-late-fast, on an interval that is not the
+  # shipped one: R3 states its bound at the shipped interval, and the Pi sets none, so a unit at
+  # another one is outside R3 rather than failing it. The step reports UNKNOWN, naming the interval,
+  # and judges that pointer neither way.
+  # shellcheck disable=SC2086
+  launch_person join-late-interval 'agent-join,join-late-fast' "$original_env"$'\nGHOST_WISPR_VOICE_JOIN_POINTER_INTERVAL=20s' -- $join_args
   # A unit whose config the step reads sets no pointer interval: the shipped config sets 60s, so the
   # step cannot say which interval the unit runs, and judges nothing, before it asks the person.
   alt_config[join-no-interval]=${config_yaml/$'  join_pointer_interval: 60s\n'/}
@@ -8394,10 +8409,12 @@ check_agent_join_cases() {
   # A unit set to a 20 s interval: UNKNOWN, naming the setting, before the step asks the person.
   expect_rc join-other-interval 2
   expect_line join-other-interval "UNKNOWN: agent-join: the unit's pointer interval (voice.join_pointer_interval) is 20s"
+  expect_line join-other-interval "and that bound is UNKNOWN on this unit"
   expect_no_line join-other-interval 'PERSON: This step records the room'
   # A unit whose config sets no pointer interval: UNKNOWN, naming the setting, before the person.
   expect_rc join-no-interval 2
   expect_line join-no-interval "UNKNOWN: agent-join: the step cannot read the unit's pointer interval (voice.join_pointer_interval)"
+  expect_line join-no-interval "R3's bound of 75 s, or 90 s when Envoy is slow, is UNKNOWN on this unit"
   expect_no_line join-no-interval 'PERSON: This step records the room'
   # A correct unit whose LEAVE lands straight after A's pointer: the step measured the gap and it
   # was within the bound, so the window it judged is one in which no round had planned A.
@@ -8447,7 +8464,7 @@ check_agent_join_cases() {
   expect_no_line join-no-journal 'PERSON: This step records the room'
   # The fixture's own control: each late case held A's first pointer back as long as it says, and
   # the step saw it land in the 75 s to 90 s band that these cases are about.
-  for name in join-late-fast join-late-slow join-late-no-line join-late-blind; do
+  for name in join-late-fast join-late-slow join-late-no-line join-late-blind join-late-overlap; do
     [[ $(awk '$1 == "probe-session-1" { print $2 }' "$root/$name/state/join-late.log" 2>/dev/null) == 85??? ]] \
       || check_failed "$name: the fake released A's first pointer $(tr '\n' ' ' <"$root/$name/state/join-late.log" 2>/dev/null)ms after the meeting's first line, want 85 s"
     late=$(grep -oE "NOTE: agent-join: A's first pointer reached A [0-9]+ ms" "$root/$name/out" | grep -oE '[0-9]+ ms' | grep -oE '^[0-9]+')
@@ -8458,6 +8475,19 @@ check_agent_join_cases() {
   # join-late-over's hold outlasts the step, so the fake released no first pointer to A at all.
   [[ ! -s $root/join-late-over/state/join-late.log ]] \
     || check_failed "join-late-over: the fake released A's first pointer $(tr '\n' ' ' <"$root/join-late-over/state/join-late.log" 2>/dev/null)ms after the meeting's first line, and the step was to end before it came"
+  # Two lines of A match the late pointer: the step fails and judges neither, though both show
+  # more than 15 s in Envoy, so a step that picked one would pass this unit.
+  expect_rc join-late-overlap 1
+  expect_line join-late-overlap "FAIL: agent-join: A's first pointer: 2 pointer_round lines of A (probe-session-1) are of a round that was running when it came, so which round sent it is not known and the step judges none of them"
+  expect_no_line join-late-overlap "PASS: agent-join: A's first pointer reached A "
+  # join-late-fast's unit at a 20 s interval: the same late pointer that fails at the shipped 60 s
+  # is UNKNOWN here, naming the interval, and neither a FAIL nor a PASS.
+  expect_rc join-late-interval 2
+  expect_line join-late-interval "UNKNOWN: agent-join: the unit's pointer interval (voice.join_pointer_interval) is 20s"
+  expect_line join-late-interval "R3 states its bound of 75 s, or 90 s when Envoy is slow, at 60s, and that bound is UNKNOWN on this unit"
+  expect_no_line join-late-interval 'FAIL: '
+  expect_no_line join-late-interval "PASS: agent-join: A's first pointer reached A "
+  expect_no_words join-late-interval
   # No case prints a word of the meeting, restarts the unit or writes .env, and each leaves the
   # saved capture state as it found it.
   for name in join join-drive-refuses "${join_scenarios[@]/#/join-}"; do
