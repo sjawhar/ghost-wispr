@@ -9,7 +9,10 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/gdrive"
+	"github.com/sjawhar/ghost-wispr/internal/server"
+	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
 // TestAKeptRecordingIsOwedARefinementOnlyWhenTheUnitRefines fails if the
@@ -115,5 +118,36 @@ func TestARestoredDriveSessionImportsNoRefinementToRun(t *testing.T) {
 			t.Errorf("the session restored from Drive with audio %t has refinement %q and names %q; want %q and no recording",
 				hasAudio, sess.RefinementStatus, sess.AudioPath, storage.RefinementNoAudio)
 		}
+	}
+}
+
+// TestTheAppTellsTheMergeRouteWhetherThisUnitRefines fails if the app does
+// not give the API the hook that says whether this unit refines a recording
+// (wireStoreWork, server.ControlHooks.RefinesRecordings), or gives one that
+// does not follow the unit's batch transcriber. The merge route reads it to
+// say whether the merged session's refinement is owed to the next start
+// (storage.OwesRefinement): with no hook the route owes none, so a merge on
+// a unit that refines its recordings would leave that refinement for
+// nothing to run if a stop came before the app claimed it. The server's own
+// test builds its hooks and cannot see this wiring; this reads the app's.
+func TestTheAppTellsTheMergeRouteWhetherThisUnitRefines(t *testing.T) {
+	runParallel(t)
+	store := openKeptStore(t)
+	manager := session.NewManager(store, nil, nil, nil, session.NewDetector(time.Hour), 0)
+	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
+	hooks := &server.ControlHooks{}
+	wireStoreWork(hooks, &storeWork{manager: manager, store: store, drive: &driveSync{}, deletion: &segmentDeleteRunner{}})
+
+	if hooks.RefinesRecordings == nil {
+		t.Fatal("the app does not tell the API whether this unit refines a recording: every merge would owe its refinement nothing, whatever the unit does")
+	}
+	if hooks.RefinesRecordings() {
+		t.Errorf("control: with no batch transcriber the app says this unit refines its recordings")
+	}
+	manager.SetBatchTranscriber(batchFunc(func(context.Context, string) (transcribe.BatchResult, error) {
+		return transcribe.BatchResult{}, nil
+	}))
+	if !hooks.RefinesRecordings() {
+		t.Error("with a batch transcriber configured the app says this unit refines no recording: a merge would owe its refinement nothing")
 	}
 }

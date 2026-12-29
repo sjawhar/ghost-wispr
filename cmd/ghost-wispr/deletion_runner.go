@@ -35,7 +35,13 @@ type segmentDeleteRunner struct {
 	duration         func(context.Context, string) (float64, error)
 	splice           func(context.Context, string, float64, float64) (string, error)
 	refine           func(context.Context, string, string, time.Time) error
-	summarize        func(context.Context, string, time.Time) error
+	// refines reports whether this unit refines a recording at all
+	// (session.Manager.RefinesRecordings). The restore a person's Retry
+	// makes marks the refinement it leaves pending only then
+	// (restoreRefinementRecording, storage.OwesRefinement): on a unit that
+	// refines none the row is left as the restore found it.
+	refines   func() bool
+	summarize func(context.Context, string, time.Time) error
 	// transcribeCut transcribes a cut copy of a recording with the model the
 	// session was refined with, for the check after each cut of "Delete text
 	// and audio" (cutAndCheck).
@@ -66,6 +72,7 @@ func newSegmentDeleteRunner(r *segmentDeleteRunner) (*segmentDeleteRunner, error
 		"duration":         r.duration == nil,
 		"splice":           r.splice == nil,
 		"refine":           r.refine == nil,
+		"refines":          r.refines == nil,
 		"summarize":        r.summarize == nil,
 		"transcribeCut":    r.transcribeCut == nil,
 		"refused":          r.refused == nil,
@@ -87,7 +94,7 @@ func newSegmentDeleteRunner(r *segmentDeleteRunner) (*segmentDeleteRunner, error
 // configuration as it is then: its audio directory, its Drive folder and the
 // batch transcription that checks a cut. Batch transcription has already
 // persisted the exact word spans, so deleting never creates a locator.
-func newAppDeleteRunner(store *storage.SQLiteStore, cfgStore *config.Store, background backgroundWork, refine func(context.Context, string, string, time.Time) error, summarize func(context.Context, string, time.Time) error, refused *refusedCuts, warnings *warningsRegistry, logger *slog.Logger) (*segmentDeleteRunner, error) {
+func newAppDeleteRunner(store *storage.SQLiteStore, cfgStore *config.Store, background backgroundWork, refine func(context.Context, string, string, time.Time) error, refines func() bool, summarize func(context.Context, string, time.Time) error, refused *refusedCuts, warnings *warningsRegistry, logger *slog.Logger) (*segmentDeleteRunner, error) {
 	return newSegmentDeleteRunner(&segmentDeleteRunner{
 		store:      store,
 		background: background,
@@ -108,6 +115,7 @@ func newAppDeleteRunner(store *storage.SQLiteStore, cfgStore *config.Store, back
 		duration:  audio.Duration,
 		splice:    audio.Splice,
 		refine:    refine,
+		refines:   refines,
 		summarize: summarize,
 		transcribeCut: func(ctx context.Context, model, path string) ([]transcribe.TimestampedWord, error) {
 			cfg := cfgStore.Get()

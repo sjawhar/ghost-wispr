@@ -50,6 +50,10 @@ func withTestDefaults(r *segmentDeleteRunner) *segmentDeleteRunner {
 	if r.refine == nil {
 		r.refine = func(context.Context, string, string, time.Time) error { return nil }
 	}
+	if r.refines == nil {
+		// A test unit refines its recordings unless it says otherwise.
+		r.refines = func() bool { return true }
+	}
 	if r.summarize == nil {
 		r.summarize = func(context.Context, string, time.Time) error { return nil }
 	}
