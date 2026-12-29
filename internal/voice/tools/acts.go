@@ -459,13 +459,30 @@ func (s *Set) undoBlock(row *storage.VoiceItem, undone map[string]string, live l
 	return ""
 }
 
-// undoText is the text row's excerpt is cut from: what it wrote or sent, or,
-// for an issue filed with no description, its title. The text of such an
-// issue is the request line, the same for each one of a meeting.
+// undoText is what undo names an act by: the act's written text, except where the room said
+// nothing the act could be told apart by. Every act of one meeting ends in the same line, so two
+// acts whose text is that line and the unit's own additions read alike, and the room cannot pick
+// one. The excerpt then comes from what the room did name: the title for a filing, the issue for
+// notes. That cause is shared; the two arms differ only in where the room's words would have been,
+// which is why they test for it differently.
+//   - file_issue carries the room's words in the call's body, so the body is the test. The text is
+//     not: a filing whose parent Dispatch refused keeps a paragraph the unit wrote itself, and the
+//     room would not know an issue by it, nor two such filings under one parent from each other.
+//   - put_notes has no such argument: its words are the summary, which reaches the text alone,
+//     above the unit's line. A summary that came back empty leaves a text with no paragraph above
+//     it, and nothing rewrites that text later.
 func undoText(row *storage.VoiceItem) string {
-	var args actArgs
-	if row.Name == "file_issue" && row.Arguments != nil && json.Unmarshal([]byte(*row.Arguments), &args) == nil && strings.TrimSpace(args.Body) == "" {
-		return args.Title
+	switch row.Name {
+	case "file_issue":
+		var args actArgs
+		if row.Arguments != nil && json.Unmarshal([]byte(*row.Arguments), &args) == nil &&
+			strings.TrimSpace(args.Body) == "" && strings.TrimSpace(args.Title) != "" {
+			return args.Title
+		}
+	case "put_notes":
+		if !strings.Contains(row.Text, "\n\n") && row.Target != "" {
+			return row.Target
+		}
 	}
 	return row.Text
 }

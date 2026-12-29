@@ -195,6 +195,38 @@ func TestUndoNamesAnIssueFiledOnATitleAloneByItsTitle(t *testing.T) {
 	}
 }
 
+// Notes put on an issue reach undo's list the same way, and a meeting whose summary comes back
+// empty writes the unit's own line for each of them, as a title-only issue does. What tells two
+// such acts apart is the issue each went on.
+func TestUndoNamesNotesWithAnEmptySummaryByTheirIssue(t *testing.T) {
+	writer, store := &actWriter{}, &actStore{}
+	set := New(&Config{Writer: writer, Store: store,
+		Summarize: func(context.Context, string, string) (string, error) { return "", nil }})
+	runAct(t, set, "put_notes", `{"issue":"TEST-7"}`, 1)
+	runAct(t, set, "put_notes", `{"issue":"TEST-9"}`, 2)
+	// Control: a meeting the summarizer did describe is named by its summary, not by its issue, so
+	// this test cannot pass on a unit that always reads the issue.
+	summarized, summarizedStore := &actWriter{}, &actStore{}
+	withSummary := New(&Config{Writer: summarized, Store: summarizedStore,
+		Summarize: func(context.Context, string, string) (string, error) {
+			return "The room agreed to ship on Friday.", nil
+		}})
+	runAct(t, withSummary, "put_notes", `{"issue":"TEST-7"}`, 1)
+
+	got, _ := refuseUndo(t, set, store, writer, "a9")
+	want := []undoChoice{
+		{"a2", "put_notes", "TEST-9", "TEST-9"},
+		{"a1", "put_notes", "TEST-7", "TEST-7"},
+	}
+	if !slices.Equal(got.Undoable, want) {
+		t.Fatalf("undoable %+v; want %+v", got.Undoable, want)
+	}
+	gotSummary, _ := refuseUndo(t, withSummary, summarizedStore, summarized, "a9")
+	if len(gotSummary.Undoable) != 1 || gotSummary.Undoable[0].Excerpt != "The room agreed to ship on Friday." {
+		t.Fatalf("control: undoable %+v; want the summary as the excerpt", gotSummary.Undoable)
+	}
+}
+
 // Dispatch can refuse the parent the room named. The issue is then filed
 // without it, and with nothing said its description starts with the parent
 // that was asked for, not with an empty paragraph.
@@ -217,5 +249,12 @@ func TestATitleOnlyIssueUnderARefusingParentStartsWithTheRequestedParent(t *test
 	}
 	if store.rows[0].Text != body {
 		t.Fatalf("record %q; want the text Dispatch got, %q", store.rows[0].Text, body)
+	}
+	// Undo still names this act by the title the room spoke, not by the paragraph the unit added
+	// for the refused parent: the room knows the issue it asked for, and two filings refused under
+	// one parent would read alike again. Pinned here so a later rule has to change it on purpose.
+	refusal, _ := refuseUndo(t, set, store, writer, "a9")
+	if len(refusal.Undoable) != 1 || refusal.Undoable[0].Excerpt != "The kettle leaks" {
+		t.Fatalf("undoable %+v; want the spoken title as the excerpt", refusal.Undoable)
 	}
 }
