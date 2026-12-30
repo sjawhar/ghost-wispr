@@ -10,12 +10,12 @@ export const SAMPLE_RATE = 16000;
 // ---------- speech-to-text ----------
 export type SttEvent =
   | { kind: "interim"; text: string }
-  | { kind: "final"; text: string; speechFinal: boolean; fromFinalize: boolean; endSec: number }
+  | { kind: "final"; text: string; speechFinal: boolean; fromFinalize: boolean; startSec: number; endSec: number }
   | { kind: "utteranceEnd"; endSec: number }
   | { kind: "speechStarted" }
   | { kind: "closed"; reason: string };
 
-type DgWord = { end?: number };
+type DgWord = { start?: number; end?: number };
 type DgMessage = {
   type?: string;
   is_final?: boolean;
@@ -61,7 +61,8 @@ export class Stt {
       }
       const words = alt?.words ?? [];
       const endSec = words.length ? words[words.length - 1].end ?? 0 : (msg.start ?? 0) + (msg.duration ?? 0);
-      onEvent({ kind: "final", text, speechFinal: !!msg.speech_final, fromFinalize: !!msg.from_finalize, endSec });
+      const startSec = words.length ? words[0].start ?? msg.start ?? 0 : msg.start ?? 0;
+      onEvent({ kind: "final", text, speechFinal: !!msg.speech_final, fromFinalize: !!msg.from_finalize, startSec, endSec });
     };
     // Deepgram closes an idle stream after 10 s; keep it open between turns.
     const keep = setInterval(() => {
@@ -69,8 +70,11 @@ export class Stt {
       else if (this.ws.readyState === WebSocket.CLOSED) clearInterval(keep);
     }, 5000);
   }
-  send(pcm: ArrayBuffer | Uint8Array) {
-    if (this.ws.readyState === WebSocket.OPEN) this.ws.send(pcm);
+  // Returns whether Deepgram got the bytes: its word times count only bytes it got.
+  send(pcm: ArrayBuffer | Uint8Array): boolean {
+    if (this.ws.readyState !== WebSocket.OPEN) return false;
+    this.ws.send(pcm);
+    return true;
   }
   finalize() {
     if (this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ type: "Finalize" }));

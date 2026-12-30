@@ -19,6 +19,7 @@ export type Intent =
   | { kind: "changes"; reason: string | null }
   | { kind: "decline"; note: string | null }
   | { kind: "reply"; text: string }
+  | { kind: "which" }
   | { kind: "question"; text: string };
 
 export function norm(s: string): string {
@@ -101,5 +102,7 @@ export function parse(raw: string, ask: Ask | null, confirming: boolean, hinted:
     const n = ask.options.find((o) => /^(no|do not|dont|hold|wait|not now|neither|cant)\b/i.test(o.label));
     if (n) return { kind: "choose", label: n.label, text: null };
   }
+  // A bare yes or no that maps to no option: ask which, without the model.
+  if (YES[t] || /^(no|nope)$/.test(t)) return { kind: "which" };
   return { kind: "question", text: raw };
 }

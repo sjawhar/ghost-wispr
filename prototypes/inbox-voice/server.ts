@@ -9,7 +9,11 @@
 //   DISPATCH_TOKEN_ENV  name of the env var holding Sami's approver token; unset = `dispatch` CLI
 //   DEEPGRAM_ADMIN_KEY, ELEVENLABS_API_KEY, LLM_BASE_URL, LLM_TOKEN_CMD, FAST_MODEL, BRIEF_MODEL
 //   DRY_RUN=1           log the writes instead of sending them
-//   UNDO_MS             default 8000; CONFIRM_MS default 8000
+//   UNDO_MS             default 8000: every post waits this long before it leaves; "undo" stops it
+//   CONFIRM_MS          default 8000: how long a read-back waits for the yes
+//   POST_MODE           "readback" (default): read the post back and send only after a spoken yes;
+//                       "at-once": Ghost Wispr's way: say what will be sent and send it after UNDO_MS
+//   ALLOWED_LOGINS      comma-separated Tailscale logins let in; default sami@theorem.dev
 //   ONLY_ASK            answer only this ask id (tests); STATE_DIR for audit and latency logs
 import { mkdirSync, appendFileSync, writeFileSync, readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -25,9 +29,18 @@ if (!TOKEN) throw new Error("VOICE_PATH_TOKEN is not set");
 const DRY = process.env.DRY_RUN === "1";
 const UNDO_MS = Number(process.env.UNDO_MS ?? 8000);
 const CONFIRM_MS = Number(process.env.CONFIRM_MS ?? 8000);
-// Margin after the phone's playback ends in which its own words are still treated as echo
-// (speaker tail, network and Deepgram's delay).
+// Margin after the phone's playback ends in which an interim transcript of its own words does not
+// count as Sami cutting in (speaker tail, network and Deepgram's delay).
 const ECHO_TAIL_MS = Number(process.env.ECHO_TAIL_MS ?? 500);
+// Hands-free, words that begin while the phone plays, or up to this long after (the audio path's
+// delay: network, phone buffers, speaker to microphone), and match its recent words are its echo.
+const ECHO_START_MS = Number(process.env.ECHO_START_MS ?? 300);
+const POST_MODE: "readback" | "at-once" = process.env.POST_MODE === "at-once" ? "at-once" : "readback";
+const PROMPT = POST_MODE === "readback" ? "Yes?" : "Sending.";
+// `tailscale serve` sets Tailscale-User-Login on each request from a tailnet user and removes any
+// copy the client sent. A request without an allowed login is refused, so only Sami's devices get
+// in (the local test harness sends the header itself).
+const ALLOWED = (process.env.ALLOWED_LOGINS ?? "sami@theorem.dev").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
 const STATE_DIR = process.env.STATE_DIR ?? join(import.meta.dir, "state");
 mkdirSync(STATE_DIR, { recursive: true });
 const AUDIT = join(STATE_DIR, "audit.jsonl");
@@ -98,11 +111,19 @@ async function contextFor(ask: D.Ask): Promise<string> {
 
 function readbackFor(ask: D.Ask, subject: string, label: string): string {
   if (ask.kind === "approval") {
-    if (label === "Request changes") return `Request changes on ${subject}. Yes?`;
+    if (label === "Request changes") return `Request changes on ${subject}. ${PROMPT}`;
     const docs = (ask.approval?.documents ?? (ask.approval ? [ask.approval] : [])).map((d) => `${d.name.replace(/\.md$/, "")} version ${d.requested_version}`).join(" and ");
-    return `Approve ${docs || "it"}, on ${subject}. Yes?`;
+    return `Approve ${docs || "it"}, on ${subject}. ${PROMPT}`;
   }
-  return `Answer: ${label.replace(/\(recommended\)/i, "").trim()}, on ${subject}. Yes?`;
+  return `Answer: ${shortLabel(label)}, on ${subject}. ${PROMPT}`;
+}
+
+// The read-back names the option by its first clause, at most 10 words; the post sends the full
+// label from the record. Some asks' labels run to several sentences.
+function shortLabel(label: string): string {
+  const first = label.replace(/\(recommended\)/i, "").trim().split(/(?<=[a-z0-9)])[.:;]\s|\s[—–-]\s/i)[0];
+  const words = first.split(/\s+/);
+  return words.length > 10 ? `${words.slice(0, 10).join(" ")}…` : first;
 }
 
 async function makeBrief(ask: D.Ask): Promise<Brief> {
@@ -190,6 +211,8 @@ class Conversation {
   // When the phone will finish playing what was sent: 16 kHz 16-bit mono is 32 bytes per ms.
   // The server sends audio faster than it plays, so "still sending" is not "still audible".
   playUntil = 0;
+  spans: { from: number; to: number }[] = [];
+  said: { at: number; text: string }[] = [];
   turnN = 0;
   turn: Turn | null = null;
   history = new Map<string, Msg[]>();
@@ -231,10 +254,13 @@ class Conversation {
   arrivals: { byte: number; at: number }[] = [];
   bytesIn = 0;
   mic(pcm: Uint8Array) {
-    this.arrivals.push({ byte: this.bytesIn, at: performance.now() });
+    // Deepgram's word times count from the first byte it got; bytes sent before its stream opened
+    // are lost, so they must not move the map from stream time to wall time.
+    const at = performance.now();
+    if (!this.stt?.send(pcm)) return;
+    this.arrivals.push({ byte: this.bytesIn, at });
     if (this.arrivals.length > 6000) this.arrivals.splice(0, 3000);
     this.bytesIn += pcm.byteLength;
-    this.stt?.send(pcm);
   }
 
   wallOf(streamSec: number): number {
@@ -281,7 +307,14 @@ class Conversation {
     // final
     // While the button is held, every word is Sami's; hands-free, words that match what the phone
     // is still playing are its own voice coming back through the microphone.
-    if (e.text && !(!this.ptt && !this.pttUpAt && this.audible() && this.isEcho(e.text))) {
+    const handsFree = !this.ptt && !this.pttUpAt;
+    const began = this.wallOf(e.startSec);
+    const echo = handsFree && !!e.text && this.playingAt(began) && this.isEcho(e.text);
+    if (handsFree && e.text && this.spans.length) {
+      const last = this.spans.at(-1)!;
+      log(echo ? "echo dropped:" : "heard:", JSON.stringify(e.text), `began ${Math.round(began - last.from)}ms into the last playback of ${Math.round(last.to - last.from)}ms`);
+    }
+    if (e.text && !echo) {
       this.utter.push(e.text);
       this.lastEndSec = e.endSec;
       this.send({ type: "transcript", text: this.utter.join(" "), final: true });
@@ -305,20 +338,34 @@ class Conversation {
     return performance.now() < this.playUntil + ECHO_TAIL_MS;
   }
 
+  // Whether the phone was playing at wall time t. Spans of playback, from what was sent; a span
+  // ends early on barge-in. Speech that began inside one, plus the audio path's delay, can be echo.
+  playingAt(t: number): boolean {
+    return this.spans.some((s) => t >= s.from && t <= s.to + ECHO_START_MS);
+  }
+
   sendAudio(chunk: Uint8Array) {
     this.ws.send(chunk);
-    this.playUntil = Math.max(this.playUntil, performance.now()) + chunk.length / 32;
+    const now = performance.now();
+    const last = this.spans.at(-1);
+    if (!last || now > last.to) this.spans.push({ from: now, to: now + chunk.length / 32 });
+    else last.to += chunk.length / 32;
+    if (this.spans.length > 50) this.spans.shift();
+    this.playUntil = Math.max(this.playUntil, now) + chunk.length / 32;
   }
 
   noteSpoken(text: string) {
-    this.spokenNow = this.audible() && this.spokenNow ? `${this.spokenNow} ${text}` : text;
+    const now = performance.now();
+    this.said = this.said.filter((s) => now - s.at < 30_000);
+    this.said.push({ at: now, text });
+    this.spokenNow = text;
   }
 
+  // Words heard match what it said in the last 30 s.
   isEcho(text: string): boolean {
-    if (!this.spokenNow) return false;
     const heard = text.toLowerCase().match(/[a-z0-9]+/g) ?? [];
     if (!heard.length) return false;
-    const said = new Set(this.spokenNow.toLowerCase().match(/[a-z0-9]+/g) ?? []);
+    const said = new Set(this.said.flatMap((s) => s.text.toLowerCase().match(/[a-z0-9]+/g) ?? []));
     return heard.filter((w) => said.has(w)).length / heard.length >= 0.6;
   }
 
@@ -345,6 +392,8 @@ class Conversation {
     }
     this.send({ type: "flush" });
     this.playUntil = 0;
+    const last = this.spans.at(-1);
+    if (last) last.to = Math.min(last.to, performance.now());
   }
 
   markFirstAudio() {
@@ -438,9 +487,13 @@ class Conversation {
       case "changes":
         if (!intent.reason) { this.awaitingReason = ask; return void (await this.say("What must change?")); }
         this.awaitingReason = null;
-        return this.propose(ask!, { type: "review", state: "changes_requested", reason: intent.reason }, text, undefined, `Request changes on ${b!.subject}: ${intent.reason.split(/\s+/).slice(0, 25).join(" ")}. Yes?`);
-      case "decline": return this.propose(ask!, { type: "decline", note: intent.note }, text, undefined, `Decline ${b!.subject}${intent.note ? `, saying: ${intent.note}` : ""}. Yes?`);
-      case "reply": return this.propose(ask!, { type: "answer", selected: [], text: intent.text }, text, undefined, `Reply on ${b!.subject}: ${intent.text.split(/\s+/).slice(0, 25).join(" ")}${intent.text.split(/\s+/).length > 25 ? ", and more" : ""}. Yes?`);
+        return this.propose(ask!, { type: "review", state: "changes_requested", reason: intent.reason }, text, undefined, `Request changes on ${b!.subject}: ${intent.reason.split(/\s+/).slice(0, 25).join(" ")}. ${PROMPT}`);
+      case "decline": return this.propose(ask!, { type: "decline", note: intent.note }, text, undefined, `Decline ${b!.subject}${intent.note ? `, saying: ${intent.note}` : ""}. ${PROMPT}`);
+      case "reply": return this.propose(ask!, { type: "answer", selected: [], text: intent.text }, text, undefined, `Reply on ${b!.subject}: ${intent.text.split(/\s+/).slice(0, 25).join(" ")}${intent.text.split(/\s+/).length > 25 ? ", and more" : ""}. ${PROMPT}`);
+      case "which": {
+        const opts = (ask?.options ?? []).slice(0, 5).map((o, i) => `${i + 1}: ${shortLabel(o.label)}`);
+        return void (await this.say(opts.length ? `Which one? ${opts.join(". ")}. Say its words or its number.` : "There is nothing to choose here. Say reply, then your words."));
+      }
       case "question": return this.followUp(ask, b, text);
     }
   }
@@ -453,6 +506,8 @@ class Conversation {
     }, CONFIRM_MS + 4000);
     this.pending = { ask, action, heard, readback: text, timer, subject: b.subject };
     await this.say(cached?.audio ?? text, text);
+    // Ghost Wispr's way: no yes asked; the post is held UNDO_MS like any other, so undo still works.
+    if (POST_MODE === "at-once") await this.confirm("(post at once: no yes asked)");
   }
 
   async confirm(confirmHeard: string) {
@@ -462,11 +517,11 @@ class Conversation {
     const w: Write = { id: ++this.writeSeq, ask: p.ask, action: p.action, heard: p.heard, confirmHeard, sent: false, subject: p.subject,
       timer: setTimeout(() => void this.execute(w), UNDO_MS) };
     this.writes.push(w);
-    audit({ event: "confirmed", ask: p.ask.id, issue: p.ask.issue_key, action: p.action, heard: p.heard, readback: p.readback, confirm_heard: confirmHeard, undo_ms: UNDO_MS, dry_run: DRY });
+    audit({ event: "confirmed", ask: p.ask.id, issue: p.ask.issue_key, action: p.action, heard: p.heard, readback: p.readback, confirm_heard: confirmHeard, post_mode: POST_MODE, undo_ms: UNDO_MS, dry_run: DRY });
     this.send({ type: "queued", id: w.id, subject: p.subject, undo_ms: UNDO_MS });
     // Move on at once; the post leaves when the undo window ends.
     if (this.ask?.id === p.ask.id) this.idx = Math.min(this.idx + 1, asks.length);
-    await this.say("Sending.");
+    if (POST_MODE === "readback") await this.say("Sending.");
     await this.present();
   }
 
@@ -527,6 +582,7 @@ class Conversation {
       const played = (async () => {
         for await (const piece of speakable(chat(FAST_MODEL, msgs, 160, ctl.signal))) {
           answerText += (answerText ? " " : "") + piece;
+          this.noteSpoken(piece);
           this.spokenNow = answerText;
           pieces.push((async () => { const out: Uint8Array[] = []; for await (const c of tts(piece, ctl.signal)) out.push(c); return out; })());
         }
@@ -558,9 +614,18 @@ class Conversation {
 }
 
 // ---------- server ----------
+// Lengths of the prepared read-backs (16 kHz 16-bit: 32 bytes per ms), so the read-back's cost
+// per post can be read across the whole Inbox.
+async function stats(): Promise<Response> {
+  const done = (await Promise.allSettled([...briefs.values()])).flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+  const readbacks = done.flatMap((b) => [...b.readbacks.values()].map((r) => ({ text: r.text, ms: Math.round(r.audio.length / 32) })));
+  const phrases = Object.fromEntries([...phraseAudio].map(([p, a]) => [p, Math.round(a.length / 32)]));
+  return Response.json({ asks: asks.length, briefs: briefs.size, dry_run: DRY, mode: D.MODE, token: D.TOKEN_FORM, post_mode: POST_MODE, phrases, readbacks });
+}
 await refresh().catch((e) => log("first inbox read failed", String(e)));
 void prefetch(0, 3);
-setInterval(() => refresh().catch((e) => log("inbox refresh failed", String(e))), 120_000);
+// New asks get their briefs before Sami reaches them.
+setInterval(() => refresh().then(() => prefetch(0, 3)).catch((e) => log("inbox refresh failed", String(e))), 120_000);
 
 Bun.serve<{ conv?: Conversation }, never>({
   hostname: "127.0.0.1",
@@ -569,8 +634,13 @@ Bun.serve<{ conv?: Conversation }, never>({
     const u = new URL(req.url);
     if (!u.pathname.startsWith(`/${TOKEN}/`)) return new Response("not found", { status: 404 });
     const rest = u.pathname.slice(TOKEN.length + 2);
+    const who = (req.headers.get("tailscale-user-login") ?? "").trim().toLowerCase();
+    if (!ALLOWED.includes(who)) {
+      log("refused", rest || "page", "login:", who || "(none)");
+      return new Response("forbidden", { status: 403 });
+    }
     if (rest === "ws") return server.upgrade(req, { data: {} }) ? undefined : new Response("upgrade failed", { status: 400 });
-    if (rest === "stats") return Response.json({ asks: asks.length, briefs: briefs.size, dry_run: DRY, mode: D.MODE, token: D.TOKEN_FORM });
+    if (rest === "stats") return stats();
     return new Response(page, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
   },
   websocket: {
@@ -585,4 +655,4 @@ Bun.serve<{ conv?: Conversation }, never>({
     close(ws) { ws.data.conv?.close(); log("page closed"); },
   },
 });
-log(`inbox voice on 127.0.0.1:${PORT}/<token>/ (${D.MODE} mode${D.MODE === "token" ? `, token as ${D.TOKEN_FORM}` : ""}${DRY ? ", dry run" : ""})`);
+log(`inbox voice on 127.0.0.1:${PORT}/<token>/ (${D.MODE} mode${D.MODE === "token" ? `, token as ${D.TOKEN_FORM}` : ""}, posts: ${POST_MODE}, logins: ${ALLOWED.join(" ")}${DRY ? ", dry run" : ""})`);
