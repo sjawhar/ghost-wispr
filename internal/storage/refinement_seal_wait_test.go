@@ -167,20 +167,27 @@ func TestAnAutomaticRetryCutOffAfterItsRestoreIsExhausted(t *testing.T) {
 // (two refinements of one session), and after the stop the refinement is owed
 // one automatic retry. A third session, owed a retry with its recording still
 // on the unit (failed, so the start could claim it), shows the start cannot
-// claim the owed retry while the person's Retry of it waits.
+// claim the owed retry while the person's Retry of it waits. A fourth, whose
+// automatic retry a stop cut off with its recording still on the unit, is
+// the one that holds the mark itself (MarkRefinementSealWait) to replacing
+// an exhausted retry: the restore does not run for it, so nothing else
+// writes the mark in the exhausted record's place.
 func TestAPersonsRetryThatAStopFoundWaitingIsOwedOneRetry(t *testing.T) {
 	runParallel(t)
 	store := newTestSQLiteStore(t)
-	const owed, exhausted, kept = "20261120081500", "20261120083000", "20261120084500"
+	const owed, exhausted, kept, spent = "20261120081500", "20261120083000", "20261120084500", "20261120090000"
 	endedAndSynced(t, store, owed, "/audio/b.mp3", RefinementRunning)
 	endedAndSynced(t, store, exhausted, "/audio/c.mp3", RefinementRunning)
 	endedWith(t, store, kept, "/audio/d.mp3", RefinementRunning)
+	endedWith(t, store, spent, "/audio/e.mp3", RefinementRunning)
 	recoverRefinements(t, store)
-	if !claimResume(t, store, exhausted) {
-		t.Fatal("control: the automatic retry was not claimed")
+	for _, id := range []string{exhausted, spent} {
+		if !claimResume(t, store, id) {
+			t.Fatalf("control: the automatic retry of %s was not claimed", id)
+		}
 	}
-	recoverRefinements(t, store) // a stop cut that retry off
-	expectResumes(t, store, "control: before the Retries", []string{owed, kept}, []string{exhausted})
+	recoverRefinements(t, store) // a stop cut those retries off
+	expectResumes(t, store, "control: before the Retries", []string{owed, kept}, []string{exhausted, spent})
 	for id, path := range map[string]string{owed: "/audio/b.mp3", exhausted: "/audio/c.mp3"} {
 		if _, changed, err := store.MarkAudioRemoved(id, path, "", false, time.Now()); err != nil || !changed {
 			t.Fatalf("GC's mark of %s: changed=%t, %v", id, changed, err)
@@ -194,7 +201,9 @@ func TestAPersonsRetryThatAStopFoundWaitingIsOwedOneRetry(t *testing.T) {
 		}
 		markSealWait(t, store, id) // the Retry's wait; a stop cuts it off
 	}
-	markSealWait(t, store, kept) // its recording is here: the Retry waits at once
+	for _, id := range []string{kept, spent} {
+		markSealWait(t, store, id) // its recording is here: the Retry waits at once
+	}
 	for _, id := range []string{kept, owed} {
 		if claimResume(t, store, id) {
 			t.Fatalf("the start claimed the owed automatic retry of %s while a person's Retry of it waited", id)
@@ -202,11 +211,12 @@ func TestAPersonsRetryThatAStopFoundWaitingIsOwedOneRetry(t *testing.T) {
 	}
 
 	recoverRefinements(t, store)
-	expectResumes(t, store, "after a stop during the Retries' waits", []string{owed, exhausted, kept}, nil)
+	expectResumes(t, store, "after a stop during the Retries' waits", []string{owed, exhausted, kept, spent}, nil)
 	expectAudio(t, store, owed, "/audio/b.mp3", "", RefinementFailed)
 	expectAudio(t, store, exhausted, "/audio/c.mp3", "", RefinementFailed)
 	expectAudio(t, store, kept, "/audio/d.mp3", "", RefinementFailed)
-	for _, id := range []string{owed, exhausted, kept} {
+	expectAudio(t, store, spent, "/audio/e.mp3", "", RefinementFailed)
+	for _, id := range []string{owed, exhausted, kept, spent} {
 		if !claimResume(t, store, id) {
 			t.Fatalf("the automatic retry of %s, owed after the stop, was not claimed", id)
 		}

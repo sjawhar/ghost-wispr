@@ -177,13 +177,14 @@ func refinementRecordingPaths(q querier, query string, args ...any) ([]string, e
 // RestoreAudioForRefinement records recordings restored from Drive so the
 // normal generation-fenced refinement path can claim and process them. It
 // writes only when audioPath remains the path read before the restoration.
-// The refinement becomes pending, unless it is running: a merge claims its
-// refinement before it restores a removed recording (onSessionMerged), so a
-// stop between the restore and the refinement leaves it running, which the
-// next start retries (RecoverStaleRefinements).
+// With OwesRefinement the refinement becomes pending, unless it is running:
+// a merge claims its refinement before it restores a removed recording
+// (onSessionMerged), so a stop between the restore and the refinement
+// leaves it running, which the next start retries
+// (RecoverStaleRefinements).
 //
-// With OwesRefinement, which the caller gives when this unit refines a
-// recording (session.Manager.RefinesRecordings), the same write marks a
+// The caller gives OwesRefinement when this unit refines a recording
+// (session.Manager.RefinesRecordings), and the same write then marks a
 // refinement it makes pending as owed (refinement_resume seal_wait, as
 // MarkRefinementSealWait does): the retry this restores for refines once
 // this write commits (cmd/ghost-wispr,
@@ -194,24 +195,35 @@ func refinementRecordingPaths(q querier, query string, args ...any) ([]string, e
 // failed or no_audio this replaced offered one. It marks nothing for a test
 // session, nothing for a session merged into another, and it never replaces
 // the start's own automatic retry (attempted), which this restore is part
-// of. Without the option nothing on this unit refines the restored
-// recording, so the write leaves the row as it found it but for the
-// recording itself: the refinement keeps the status it had, which for a
-// failed or no_audio refinement is the one the page offers a Retry for
-// (web/src/components/SessionCard.svelte). Made pending there, it would
-// read as a refinement under way that nothing runs, with no Retry offered
-// and the page's delete note saying it is still being refined
-// (web/src/components/AudioPlayer.svelte).
+// of.
+//
+// Without the option nothing on this unit refines the restored recording,
+// and the status rule has two cases. A refinement that failed, or any other
+// but no_audio, is left as it was found: it keeps the state the page offers
+// its Retry from (web/src/components/SessionCard.svelte), and made pending
+// it would read as a refinement under way that nothing runs, with no Retry
+// and a delete note saying it is still being refined
+// (web/src/components/AudioPlayer.svelte). A no_audio refinement becomes
+// failed, because it is no longer true: the recording is back, and the
+// refinement did not run. Left at no_audio it would lose both the Retry,
+// which such a row keeps only while its recording is away
+// (canRestoreRefinement, web/src/lib/audio.ts, and this write clears
+// audio_removed_at), and the player, which reads every no_audio row as a
+// session that ended with no recording.
 func (s *SQLiteStore) RestoreAudioForRefinement(id, beforeAudioPath, restoredAudioPath string, opts ...EndOption) (bool, error) {
 	owesRefinement := slices.Contains(opts, OwesRefinement)
 	if strings.TrimSpace(restoredAudioPath) == "" {
 		return false, errors.New("restored audio path is required")
 	}
 	res, err := s.db.Exec(`UPDATE sessions SET audio_path = ?, audio_removed_at = '',
-			refinement_status = CASE WHEN ? AND refinement_status != ? THEN ? ELSE refinement_status END,
+			refinement_status = CASE
+				WHEN ? AND refinement_status != ? THEN ?
+				WHEN refinement_status = ? THEN ?
+				ELSE refinement_status END,
 			refinement_resume = CASE WHEN ? AND refinement_status != ? AND test_session = 0 AND status != ? AND refinement_resume != ? THEN ? ELSE refinement_resume END
 		WHERE id = ? AND audio_path = ?`,
 		restoredAudioPath, owesRefinement, RefinementRunning, RefinementPending,
+		RefinementNoAudio, RefinementFailed,
 		owesRefinement, RefinementRunning, SessionMerged, refinementResumeAttempted, refinementResumeSealWait,
 		id, beforeAudioPath)
 	if err != nil {
