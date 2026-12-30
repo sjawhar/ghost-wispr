@@ -903,7 +903,7 @@ func (w *world) checkDue() {
 			continue
 		}
 		w.problem("R3 75s%s: the line %d of %s was not named to %s within 75 s while everything answered",
-			w.joinCause(l.join, w.byID[l.meeting], l.round), l.ms, l.meeting, l.join.agent)
+			w.joinCause(&l.join, w.byID[l.meeting], l.round), l.ms, l.meeting, l.join.agent)
 	}
 	w.due = keep
 }
@@ -1317,7 +1317,7 @@ func (w *world) restart() {
 // joinRow is the row the JOIN that made j added, if the store has one: an
 // open row, a row of one of the world's meetings, or a row that ended while
 // it waited for a meeting (JoinedAgentsOf("")).
-func (w *world) joinRow(j worldJoin) (storage.JoinedAgent, bool) {
+func (w *world) joinRow(j *worldJoin) (storage.JoinedAgent, bool) {
 	rows, err := w.rig.store.OpenJoinedAgents()
 	if err != nil {
 		w.t.Fatal(err)
@@ -1350,7 +1350,7 @@ func (w *world) meetingIDs() []string {
 // less of m than R1 and R3 promise, by the name the review of #348 gives
 // that finding; "" when the world injected nothing that does. A failed end
 // counts when it came before the time before.
-func (w *world) joinCause(j worldJoin, m *worldMeeting, before time.Time) string {
+func (w *world) joinCause(j *worldJoin, m *worldMeeting, before time.Time) string {
 	row, found := w.joinRow(j)
 	if !found {
 		return " (N-e, its JOIN made no row of its own)"
@@ -1924,7 +1924,7 @@ func (w *world) checkMeetingEnd(m *worldMeeting, stored []storedPointer) {
 		}
 		if !listed[j.agent] {
 			w.problem("R1%s: %s joined at %s and was live throughout, but %s (began %s) does not list it",
-				w.joinCause(j, m, m.end.Add(time.Millisecond)), j.agent, j.at.Format("15:04:05.000"), m.id, m.start.Format("15:04:05.000"))
+				w.joinCause(&j, m, m.end.Add(time.Millisecond)), j.agent, j.at.Format("15:04:05.000"), m.id, m.start.Format("15:04:05.000"))
 			continue
 		}
 		leftLater := slices.ContainsFunc(w.leaves, func(l worldLeave) bool { return l.agent == j.agent && !l.at.Before(j.at) })
@@ -1946,9 +1946,9 @@ func (w *world) checkMeetingEnd(m *worldMeeting, stored []storedPointer) {
 			}
 		}
 		if !last {
-			w.problem("R3 NO LAST POINTER%s: %s never got the last pointer of %s", w.joinCause(j, m, m.end.Add(time.Millisecond)), j.agent, m.id)
+			w.problem("R3 NO LAST POINTER%s: %s never got the last pointer of %s", w.joinCause(&j, m, m.end.Add(time.Millisecond)), j.agent, m.id)
 		} else if len(named) != len(m.lines) {
-			w.problem("R3 TOLD%s: %s was told of %d of the %d lines of %s", w.joinCause(j, m, m.end.Add(time.Millisecond)), j.agent, len(named), len(m.lines), m.id)
+			w.problem("R3 TOLD%s: %s was told of %d of the %d lines of %s", w.joinCause(&j, m, m.end.Add(time.Millisecond)), j.agent, len(named), len(m.lines), m.id)
 		}
 	}
 }
