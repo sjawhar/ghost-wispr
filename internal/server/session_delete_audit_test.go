@@ -157,6 +157,58 @@ func TestDeletingASessionFromThePiLeavesItsJournalLines(t *testing.T) {
 	}
 }
 
+// TestASessionDeleteNamesTheCallerWhoAsked fails if the route's line names
+// anyone but the caller the authorizer resolved. The table lets a member and
+// a developer's account delete a session as well as the Pi, so a line that
+// always said "pi" would blame the unit for a delete a person asked for.
+func TestASessionDeleteNamesTheCallerWhoAsked(t *testing.T) {
+	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "ghost-wispr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	keys := newKeyServer(t)
+	hooks := &ControlHooks{
+		Authorizer: NewAuthorizer(testTable(true), testAudience, keys.validator(t), discardLogger(), time.Now),
+	}
+	handler, err := Handler(testStaticFS(t), NewHub(), store, hooks, "", nil, newTestConfigStore(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, lines := deleteJournal(t)
+
+	at := time.Date(2026, 12, 29, 18, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		id            string
+		from          caller
+		by, principal string
+	}{
+		{"20261229180000", thePi(), "pi", "pi"},
+		{"20261229180100", viaServe(tailnetAddr).withLogin(memberLogin), "member", memberLogin},
+		{"20261229180200", viaServe(tailnetAddr).withToken(keys.rs256(t, idClaims(devAccount))), "account", devAccount},
+	} {
+		if err := store.CreateSession(tc.id, at); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.EndSession(tc.id, at.Add(time.Minute), "", ""); err != nil {
+			t.Fatal(err)
+		}
+		before := len(lines(deletedByLine))
+		if rec := serveRequest(handler, tc.from.request(http.MethodDelete, "/api/sessions/"+tc.id, nil)); rec.Code != http.StatusNoContent {
+			t.Fatalf("the %s's DELETE /api/sessions/%s = %d; want 204: %s", tc.by, tc.id, rec.Code, rec.Body)
+		}
+		who := lines(deletedByLine)[before:]
+		if len(who) != 1 {
+			t.Fatalf("%d %s lines for the %s's delete; want 1: %v", len(who), deletedByLine, tc.by, who)
+		}
+		for key, want := range map[string]any{"session_id": tc.id, "by": tc.by, "principal": tc.principal} {
+			if who[0][key] != want {
+				t.Errorf("the %s line of the %s's delete has %s = %#v; want %#v", deletedByLine, tc.by, key, who[0][key], want)
+			}
+		}
+	}
+}
+
 // TestDeletingAMergedSessionFromThePiNamesEveryRemovedRow fails if a delete
 // of a merged session through DELETE /api/sessions/{id} accounts for some
 // of the rows it removed and not others. A merged session's delete takes

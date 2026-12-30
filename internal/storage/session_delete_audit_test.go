@@ -321,7 +321,7 @@ func TestADeleteOfAMergedSessionLeavesALineForEachRow(t *testing.T) {
 	// the counts equal, a line could hold another row's numbers and pass.
 	want := map[string][2]int{merged: {5, 0}, sources[0]: {0, 1}, sources[1]: {0, 2}}
 	if !maps.Equal(rows, want) {
-		t.Fatalf("the merged set holds %v; this test needs %v, or it cannot tell one row's counts from another's", rows, want)
+		t.Fatalf("the merged set holds %v; this test is written for %v", rows, want)
 	}
 	_, deletes := journalOf(t, slog.LevelInfo)
 
