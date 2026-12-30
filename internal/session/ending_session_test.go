@@ -170,12 +170,15 @@ func TestAFailedEndThatKeepsTheSessionSealedStoresNoWords(t *testing.T) {
 //
 // What it cannot see, so a reader of these shapes must bring a test of its
 // own: a reader that decides by the phase without a switch (an if, an ==,
-// a || chain or a map); a phase named through a third package's constant,
-// since the constants it reads are those of the reader's own directory; a
-// phase held in a var rather than a const; and a phase declared in this
-// package with neither the type Phase, nor a Phase value, nor a name
-// beginning with Phase. Phase.String, which names them all, is the
-// control: it must pass.
+// a || chain or a map), or with a case that holds an expression rather
+// than the phase's name (switch { case phase == meeting.PhaseNone: });
+// a phase named through a third package's constant, since the constants it
+// reads are those of the reader's own directory; a phase held in a var
+// rather than a const; a constant declared inside a function rather than
+// at the top of a file (const none = meeting.PhaseNone in the reader's
+// body); and a phase declared in this package with neither the type Phase,
+// nor a Phase value, nor a name beginning with Phase. Phase.String, which
+// names them all, is the control: it must pass.
 func TestEveryPhaseSwitchNamesEveryPhase(t *testing.T) {
 	fset := token.NewFileSet()
 	paths, err := filepath.Glob("*.go")
@@ -291,17 +294,48 @@ func readsOnePhaseOfTheMeeting(phase meeting.Phase) bool {
 	if len(renamedFindings) != 1 {
 		t.Errorf("control: a switch outside the package that names one phase of %d through a renamed import was read as %v; want one finding, that it leaves the others out", len(want), renamedFindings)
 	}
+
+	// The control for two files of one package that name this package
+	// differently, which Go allows: a file that renames the import and
+	// reads no phase must not silence a reader in a sibling file that uses
+	// the plain name.
+	plain := parsePhaseFile(t, fset, filepath.Join("sibling", "reader.go"), `package other
+
+import "github.com/sjawhar/ghost-wispr/internal/session"
+
+func readsOnePhaseOfTheMeeting(phase session.Phase) bool {
+	switch phase {
+	case session.PhaseNone:
+		return true
+	}
+	return false
+}
+`)
+	sibling := parsePhaseFile(t, fset, filepath.Join("sibling", "renames.go"), `package other
+
+import meeting "github.com/sjawhar/ghost-wispr/internal/session"
+
+func holdsAPhase(phase meeting.Phase) meeting.Phase { return phase }
+`)
+	siblingFindings, siblingSwitches := phaseSwitches(fset, []*ast.File{plain, sibling}, want)
+	if siblingSwitches != 1 {
+		t.Errorf("control: a switch on session.PhaseNone, beside a file of the same package that imports this one as meeting, was read as %d switch(es) over the meeting's phase", siblingSwitches)
+	}
+	if len(siblingFindings) != 1 {
+		t.Errorf("control: a switch that names one phase of %d, beside a file of the same package that renames the import, was read as %v; want one finding, that it leaves the others out", len(want), siblingFindings)
+	}
 }
 
 // phaseSwitches reads every switch in files that names a phase of the
 // meeting, and returns what is wrong with each and how many it read: a
 // switch that takes a default, or that leaves a phase of want out, is a
 // finding. A reader in this package names the phases as PhaseX, one outside
-// it as meeting.PhaseX, under whatever name its import gives this package.
+// it as meeting.PhaseX, under whatever name its own file's import gives
+// this package.
 func phaseSwitches(fset *token.FileSet, files []*ast.File, want []string) (findings []string, switches int) {
 	scopes := phaseScopes(fset, files)
 	for _, file := range files {
-		local := scopes[phaseDir(fset, file)]
+		local := scopes[phaseFile(fset, file)]
 		ast.Inspect(file, func(node ast.Node) bool {
 			stmt, ok := node.(*ast.SwitchStmt)
 			if !ok {
@@ -379,10 +413,10 @@ func switchesOnAPhase(files []*ast.File, name string, want []string) bool {
 	return found
 }
 
-// phaseScope is what one package calls the phases it reads: the name it
-// gives this package in its imports, which a renamed import changes
-// (import meeting ".../internal/session"), and the constants of its own it
-// declares from a phase.
+// phaseScope is what one file calls the phases it reads: the name that file
+// gives this package in its own imports, which a renamed import changes
+// (import meeting ".../internal/session"), and the constants of its package
+// declared from a phase.
 type phaseScope struct {
 	pkg     string
 	aliases map[string]string
@@ -413,25 +447,26 @@ func phaseName(expr ast.Expr, scope *phaseScope) (string, bool) {
 	return "", false
 }
 
-// phaseScopes reads, for each directory of files, what that package calls
-// the phases: the name it gives this package in its imports, and each
-// constant of its own declared from a phase (const startingPhase =
-// meeting.PhaseStarting, or from another such constant), which decides a
-// phase without writing the phase's name. Constants of one directory are
-// read as one package, so two packages that give the same name to
-// constants of different phases are read as the last one found.
+// phaseScopes reads what each file calls the phases: the name that file
+// gives this package in its own imports, and each constant of its package
+// declared from a phase (const startingPhase = meeting.PhaseStarting, or
+// from another such constant), which decides a phase without writing the
+// phase's name. The import name is each file's own, because Go lets two
+// files of one package name the same import differently, and one file's
+// renamed import must not silence the readers of the others. Constants are
+// the directory's, as the package shares them, so two packages that give
+// the same name to constants of different phases are read as the last one
+// found. The scopes are keyed by file name.
 func phaseScopes(fset *token.FileSet, files []*ast.File) map[string]*phaseScope {
 	const path = `"github.com/sjawhar/ghost-wispr/internal/session"`
+	aliases := map[string]map[string]string{}
 	scopes := map[string]*phaseScope{}
-	scopeOf := func(file *ast.File) *phaseScope {
-		dir := phaseDir(fset, file)
-		if scopes[dir] == nil {
-			scopes[dir] = &phaseScope{aliases: map[string]string{}}
-		}
-		return scopes[dir]
-	}
 	for _, file := range files {
-		scope := scopeOf(file)
+		dir := phaseDir(fset, file)
+		if aliases[dir] == nil {
+			aliases[dir] = map[string]string{}
+		}
+		scope := &phaseScope{aliases: aliases[dir]}
 		for _, imported := range file.Imports {
 			if imported.Path == nil || imported.Path.Value != path {
 				continue
@@ -442,11 +477,12 @@ func phaseScopes(fset *token.FileSet, files []*ast.File) map[string]*phaseScope 
 			}
 			scope.pkg = "session"
 		}
+		scopes[phaseFile(fset, file)] = scope
 	}
 	for grew := true; grew; {
 		grew = false
 		for _, file := range files {
-			scope := scopeOf(file)
+			scope := scopes[phaseFile(fset, file)]
 			for _, decl := range file.Decls {
 				gen, ok := decl.(*ast.GenDecl)
 				if !ok || gen.Tok != token.CONST {
@@ -478,6 +514,11 @@ func phaseScopes(fset *token.FileSet, files []*ast.File) map[string]*phaseScope 
 // phaseDir is the directory of file, which is its package's.
 func phaseDir(fset *token.FileSet, file *ast.File) string {
 	return filepath.Dir(fset.Position(file.Pos()).Filename)
+}
+
+// phaseFile is the name of file, which keys the scope it reads phases in.
+func phaseFile(fset *token.FileSet, file *ast.File) string {
+	return fset.Position(file.Pos()).Filename
 }
 
 // appFiles parses every file of the app that is not a test, from the

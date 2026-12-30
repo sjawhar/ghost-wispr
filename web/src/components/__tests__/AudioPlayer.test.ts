@@ -174,6 +174,36 @@ describe('AudioPlayer', () => {
     expect(screen.queryByTestId('refining-indicator')).toBeNull()
   })
 
+  // The rows a person's Retry can leave on a unit that refines no recording,
+  // with the recording back from Drive and the refinement not run
+  // (internal/storage, RestoreAudioForRefinement): failed, which the store
+  // writes, offers the recording; no_audio, which it wrote before for a
+  // refinement GC had left no_audio, reads as a session that never had one,
+  // with the recording on the unit.
+  it.each([
+    ['failed, as the store leaves it', RefinementStatus.Failed, true],
+    ['no_audio, as the store must never leave it', RefinementStatus.NoAudio, false],
+  ])('after a Retry brought the recording back, a refinement left %s', (_, status, plays) => {
+    render({
+      sessionId: 's1',
+      segments: [],
+      session: makeSession({
+        audio_path: '/tmp/audio.mp3',
+        audio_removed_at: '',
+        refinement_status: status,
+      }),
+    })
+
+    expect(
+      Boolean(
+        screen.queryByText(
+          'No recording was saved for this session, so it cannot be played or refined.',
+        ),
+      ),
+    ).toBe(!plays)
+    expect(Boolean(screen.queryByRole('button', { name: 'Play Audio' }))).toBe(plays)
+  })
+
   it('says the audio was removed to free space instead of loading it, and keeps the transcript', () => {
     render({
       sessionId: 's1',
