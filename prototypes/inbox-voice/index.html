@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Inbox by voice</title>
+<style>
+  body { font: 17px system-ui, sans-serif; margin: 16px; max-width: 36em; }
+  button { font-size: 20px; padding: 12px 20px; border-radius: 10px; border: 1px solid #888; background: #f4f4f4; }
+  #talk { display: block; width: 100%; height: 34vh; font-size: 28px; margin: 12px 0; touch-action: none; user-select: none; }
+  #talk.down { background: #2a7; color: white; }
+  #card { border: 1px solid #ccc; border-radius: 10px; padding: 10px; margin: 10px 0; max-height: 30vh; overflow: auto; }
+  #card .meta { color: #666; font-size: 14px; }
+  #say, #heard { margin: 6px 0; } #heard { color: #246; } #say { color: #333; }
+  #lat { font: 13px ui-monospace, monospace; color: #555; white-space: pre-wrap; }
+  #queue div { font-size: 14px; color: #a50; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+</style>
+</head>
+<body>
+<div class="row"><button id="go">Start</button><label><input type="checkbox" id="hf"> Hands-free</label><button id="undo">Undo</button></div>
+<button id="talk" disabled>Hold to talk</button>
+<div id="card"><div class="meta">Not started.</div></div>
+<div id="heard"></div><div id="say"></div>
+<div id="queue"></div>
+<div id="lat"></div>
+<script>
+const base = location.pathname.replace(/[^/]*$/, "");
+const wsUrl = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + base + "ws";
+const $ = (id) => document.getElementById(id);
+const worklet = `
+class Mic extends AudioWorkletProcessor {
+  constructor() { super(); this.buf = new Int16Array(320); this.n = 0; }
+  process(inputs) {
+    const ch = inputs[0][0];
+    if (ch) for (let i = 0; i < ch.length; i++) {
+      this.buf[this.n++] = Math.max(-1, Math.min(1, ch[i])) * 32767;
+      if (this.n === 320) { this.port.postMessage(this.buf.buffer, [this.buf.buffer]); this.buf = new Int16Array(320); this.n = 0; }
+    }
+    return true;
+  }
+}
+class Player extends AudioWorkletProcessor {
+  constructor() { super(); this.q = []; this.off = 0;
+    this.port.onmessage = (e) => { if (e.data === "flush") { this.q = []; this.off = 0; } else this.q.push(new Int16Array(e.data)); }; }
+  process(_, outputs) {
+    const o = outputs[0][0]; let i = 0;
+    while (i < o.length && this.q.length) {
+      const b = this.q[0];
+      while (i < o.length && this.off < b.length) o[i++] = b[this.off++] / 32768;
+      if (this.off >= b.length) { this.q.shift(); this.off = 0; }
+    }
+    for (; i < o.length; i++) o[i] = 0;
+    return true;
+  }
+}
+registerProcessor("mic", Mic); registerProcessor("player", Player);`;
+
+let ws, player, talking = false;
+const send = (o) => ws && ws.readyState === 1 && ws.send(JSON.stringify(o));
+$("go").onclick = async () => {
+  $("go").disabled = true;
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  const ctx = new AudioContext({ sampleRate: 16000, latencyHint: "interactive" });
+  await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([worklet], { type: "text/javascript" })));
+  const mic = new AudioWorkletNode(ctx, "mic");
+  ctx.createMediaStreamSource(stream).connect(mic);
+  player = new AudioWorkletNode(ctx, "player", { outputChannelCount: [1] });
+  player.connect(ctx.destination);
+  ws = new WebSocket(wsUrl); ws.binaryType = "arraybuffer";
+  // Push-to-talk sends audio only while held; hands-free sends it all the time.
+  mic.port.onmessage = (e) => { if (ws.readyState === 1 && (talking || $("hf").checked)) ws.send(e.data); };
+  ws.onopen = () => { send({ type: "start" }); $("talk").disabled = false; };
+  ws.onclose = () => { $("card").innerHTML = '<div class="meta">Disconnected. Reload to start again.</div>'; };
+  ws.onmessage = (e) => {
+    if (typeof e.data !== "string") { player.port.postMessage(e.data, [e.data]); return; }
+    const m = JSON.parse(e.data);
+    if (m.type === "flush") player.port.postMessage("flush");
+    else if (m.type === "say") $("say").textContent = m.text ? "🔊 " + m.text : "";
+    else if (m.type === "transcript") $("heard").textContent = "🎤 " + m.text;
+    else if (m.type === "card") {
+      $("card").innerHTML = `<div class="meta">${m.n} of ${m.of} · ${m.issue} · ${m.kind} · <a href="${m.url}" target="_blank">open</a></div><b></b><p></p><div class="meta"></div>`;
+      $("card").querySelector("b").textContent = m.title;
+      $("card").querySelector("p").textContent = m.question;
+      $("card").querySelectorAll(".meta")[1].textContent = "Options: " + m.options.join(" · ");
+    }
+    else if (m.type === "queued") $("queue").insertAdjacentHTML("afterbegin", `<div id="w${m.id}">Sending in ${Math.round(m.undo_ms/1000)} s: ${m.subject}</div>`);
+    else if (m.type === "undone") $("w" + m.id)?.remove();
+    else if (m.type === "sent") { const d = $("w" + m.id); if (d) d.textContent = "Sent: " + m.subject; }
+    else if (m.type === "failed") { const d = $("w" + m.id); if (d) d.textContent = "FAILED: " + m.subject + ": " + m.error; }
+    else if (m.type === "lat") $("lat").textContent = `turn ${m.turn} (${m.mode}, ${m.kind}): end of speech to reply ${m.speech_end_to_audio_ms} ms [words ${m.speech_end_to_final_ms}, verb ${m.final_to_intent_ms}, speech ${m.intent_to_audio_ms}]\n` + $("lat").textContent.slice(0, 2000);
+  };
+  try { await navigator.wakeLock.request("screen"); } catch {}
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") ctx.resume(); });
+};
+const down = (e) => { e.preventDefault(); if (talking) return; talking = true; $("talk").classList.add("down"); player?.port.postMessage("flush"); send({ type: "ptt", down: true }); };
+const up = (e) => { e.preventDefault(); if (!talking) return; talking = false; $("talk").classList.remove("down"); send({ type: "ptt", down: false }); };
+$("talk").addEventListener("pointerdown", down);
+$("talk").addEventListener("pointerup", up);
+$("talk").addEventListener("pointercancel", up);
+$("talk").addEventListener("pointerleave", up);
+document.addEventListener("keydown", (e) => { if (e.code === "Space" && !e.repeat) down(e); });
+document.addEventListener("keyup", (e) => { if (e.code === "Space") up(e); });
+$("undo").onclick = () => send({ type: "undo" });
+</script>
+</body>
+</html>
