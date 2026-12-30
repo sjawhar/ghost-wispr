@@ -1678,6 +1678,11 @@ JOIN_LATE_AGENT = "probe-session-1"
 JOIN_LATE_MS = {"join-late-fast": 85000, "join-late-slow": 85000, "join-late-no-line": 85000, "join-late-over": 110000,
                 "join-late-overlap": 85000, "join-late-bad-times": 85000, "join-late-zero": 85000,
                 "join-late-nostamp": 85000}
+# slow-first-read: how long after the unit stored the meeting's first line the step's reads of all
+# its lines first give one. With join-late-over, a fake that held A's pointer from the store would
+# send it 110 - 30 = 80 s into the step's window, inside the 90 s, and the case would pass a pointer
+# that came 110 s late: join-late-over-read is the control of that fake's origin.
+SLOW_FIRST_READ_MS = 30000
 # A round's time in Envoy as its pointer_round line gives it, in ms: its registry read, its sends and
 # its whole length for one agent. A round of the fake answers at once, so it spends little (QUICK);
 # SLOW spends 17 s of a 17.5 s round in Envoy, more than the 15 s R3 gives Envoy, and FAST_LATE 0.7 s.
@@ -1687,7 +1692,7 @@ FAST_LATE_ROUND = (300, 400, 900)
 
 
 def join_late_ms():
-    """How long join-late-* holds A's first pointer back after the meeting's first line, or 0."""
+    """How long join-late-* holds A's first pointer back after the step first read a line, or 0."""
     return next((ms for name, ms in JOIN_LATE_MS.items() if name in SCENARIO), 0)
 
 
@@ -3684,12 +3689,21 @@ def join_api(method, path, answer):
     until = int(query.get("until", 2 ** 62))
     log_to("segment-reads.log", "%s %s %s %s" % (session_id, since, until, query.get("reader", "")))
     lines = [line for line in session["segments"] if since < line_wall_ms(line) <= until]
+    # slow-first-read: the step's reads of all the session's lines give none until SLOW_FIRST_READ_MS
+    # after the unit stored its first line, as on a loaded machine whose step comes late to its first
+    # read. The step's window for the first pointers then opens that much after the store, which a
+    # fake that held a pointer from the store, and not from the step's first read, would not follow.
+    first_stored = session["segments"][0].get("stored_ms", 0) if session["segments"] else 0
+    if not query and "slow-first-read" in SCENARIO and t < first_stored + SLOW_FIRST_READ_MS:
+        lines = []
     if not query:
         log_to("line-counts.log", "%s %d" % (session_id, len(lines)))
         # When the step first read this session's lines and got one (first_read_ms): the step's
         # window for an agent's first pointer opens there (wait_line), not when the line was stored.
+        # How long after the store that read came is kept too, for join-late-over-read's check.
         if lines and not read("first-read-" + session_id):
             write("first-read-" + session_id, "%d\n" % t)
+            write("first-read-gap-" + session_id, "%d\n" % (t - first_stored))
     return answer(200, lines)
 
 
@@ -8227,6 +8241,10 @@ run_agent_join_cases() {
   # cannot be told from a journal the step does not see, so the late pointer is UNKNOWN, not a FAIL.
   # shellcheck disable=SC2086
   launch_person join-late-blind 'agent-join,join-late-slow,journal-blind' -- $join_args
+  # join-late-over on a step that first reads the meeting's lines 30 s after the unit stored the
+  # first one: the control of the fake's hold, which must count from the step's first read.
+  # shellcheck disable=SC2086
+  launch_person join-late-over-read 'agent-join,join-late-over,slow-first-read' -- $join_args
   # The slow LEAVE needs an event timeout longer than SLOW_LEAVE_MS, or the step would fail waiting
   # for the page to show the leave before it could say what the delay means.
   launch_person join-leave-slow 'agent-join,join-leave-slow' -- --step agent-join --event-timeout 60 --answer-timeout 60
@@ -8275,7 +8293,7 @@ expect_window_fail() {
 }
 
 check_agent_join_cases() {
-  local name late
+  local name late read_gap
   expect_rc join 0
   expect_line join 'PASS: agent-join: test Envoy session A registered with the hub as probe-session-1'
   expect_line join 'PASS: agent-join: test Envoy session B registered with the hub as probe-session-2'
@@ -8529,8 +8547,24 @@ check_agent_join_cases() {
     fi
   done
   # join-late-over's hold outlasts the step, so the fake released no first pointer to A at all.
-  [[ ! -s $root/join-late-over/state/join-late.log ]] \
-    || check_failed "join-late-over: the fake released A's first pointer $(tr '\n' ' ' <"$root/join-late-over/state/join-late.log" 2>/dev/null)ms after the step first read a line of the meeting, and the step was to end before it came"
+  # join-late-over-read is the same unit on a step that first reads the meeting's lines 30 s after
+  # the unit stored the first one: the hold counts from that read, so A's pointer is still 110 s
+  # late and the step fails it. A fake that counted from the store sends it 80 s into the window,
+  # and this case then passes a pointer that came 110 s late.
+  for name in join-late-over join-late-over-read; do
+    [[ ! -s $root/$name/state/join-late.log ]] \
+      || check_failed "$name: the fake released A's first pointer $(tr '\n' ' ' <"$root/$name/state/join-late.log" 2>/dev/null)ms after the step first read a line of the meeting, and the step was to end before it came"
+  done
+  expect_rc join-late-over-read 1
+  expect_line join-late-over-read "FAIL: agent-join: A got no pointer within 90 s after the unit stored the meeting's first line"
+  expect_no_line join-late-over-read "A's first pointer reached A"
+  # The control's own control: the step read no line of the meeting for those 30 s, so its window
+  # for A's first pointer opened that late (first-read-gap, which the fake writes at that read).
+  read_gap=$(awk 'NR == 1' "$root/join-late-over-read/state/first-read-gap-echo-1" 2>/dev/null)
+  if [[ ! $read_gap =~ ^[0-9]+$ ]] || ((read_gap < 30000)); then
+    check_failed "join-late-over-read: the step first read a line of the meeting ${read_gap:-at no known time} ms after the unit stored it, not 30 s or more, so the case did not widen the gap it controls"
+  fi
+  expect_no_words join-late-over-read
   # Two lines of A match the late pointer: the step fails and judges neither, though both show
   # more than 15 s in Envoy, so a step that picked one would pass this unit.
   expect_rc join-late-overlap 1
