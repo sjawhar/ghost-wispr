@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/storage"
@@ -108,24 +109,32 @@ func waitR3(t *testing.T, done <-chan struct{}, description string) {
 	}
 }
 
+// The test runs in a testing/synctest bubble. Its clock moves only while every
+// goroutine of the test waits, so a machine that holds up an index's goroutine
+// cannot make the minute pass before that index. The store is opened outside the
+// bubble: a goroutine of its connection pool outlives its Close, and a bubble must
+// end with none left.
 func TestR3StaleSummaryIsRefusedAndNotIndexed(t *testing.T) {
 	store, id := r3SessionStore(t)
-	summary := &r3GateSummarizer{entered: make(chan struct{}), release: make(chan struct{})}
-	indexer := &r3RecordingIndexer{store: store}
-	manager := NewManager(store, nil, summary, nil, nil, 0)
-	manager.SetIndexer(indexer)
-	done := make(chan struct{})
-	go func() { manager.generateSummary(context.Background(), "r3", time.Now()); close(done) }()
-	waitR3(t, summary.entered, "summarizer did not start")
-	deleteR3Session(t, store, id)
-	close(summary.release)
-	waitR3(t, done, "summary did not finish")
-	time.Sleep(300 * time.Millisecond)
-	session, _ := store.GetSession("r3")
-	embeddings, _ := store.GetEmbeddings("r3")
-	if session.Title != "" || len(indexer.calls) != 0 || len(embeddings) != 0 {
-		t.Fatal("stale summary or its index reached the store")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		summary := &r3GateSummarizer{entered: make(chan struct{}), release: make(chan struct{})}
+		indexer := &r3RecordingIndexer{store: store}
+		manager := NewManager(store, nil, summary, nil, nil, 0)
+		manager.SetIndexer(indexer)
+		done := make(chan struct{})
+		go func() { manager.generateSummary(context.Background(), "r3", time.Now()); close(done) }()
+		waitR3(t, summary.entered, "summarizer did not start")
+		deleteR3Session(t, store, id)
+		close(summary.release)
+		waitR3(t, done, "summary did not finish")
+		time.Sleep(time.Minute)    // longer than an index gets, so a late one shows
+		endBackgroundWork(manager) // the manager starts no index after this
+		session, _ := store.GetSession("r3")
+		embeddings, _ := store.GetEmbeddings("r3")
+		if session.Title != "" || len(indexer.calls) != 0 || len(embeddings) != 0 {
+			t.Fatal("stale summary or its index reached the store")
+		}
+	})
 }
 
 func TestR3EmbeddingAfterSuccessfulSummaryRacesTheDelete(t *testing.T) {
