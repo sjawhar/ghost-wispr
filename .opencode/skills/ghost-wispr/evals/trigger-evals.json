@@ -1,58 +1,58 @@
 [
   {
-    "query": "can you search our transcripts for what Peter said about blocked issues on the GitHub board? i remember he had a specific rule about when something counts as blocked",
+    "query": "can you search our transcripts for what Tamsin said about frames waiting on varnish? i remember she had a specific rule about when a frame counts as dry",
     "should_trigger": true
   },
   {
-    "query": "find the conversation where we talked about tax consequences of moving to california before fundraising. i just need the transcript summary and exact recommendation",
+    "query": "find the conversation where we talked about leasing the delivery van before the harbour route is settled. i just need the transcript summary and exact recommendation",
     "should_trigger": true
   },
   {
-    "query": "search ghost wispr for recent voice conversations about priorities and blockers from today + yesterday",
+    "query": "search ghost wispr for recent voice conversations about the craft fair and the paint bench from today + yesterday",
     "should_trigger": true
   },
   {
-    "query": "read through today's meeting transcripts and pull out any action items assigned to Sami",
+    "query": "read through today's meeting transcripts and pull out any action items assigned to Odile",
     "should_trigger": true
   },
   {
-    "query": "look up what Ben said in standup about env config work. it was probably yesterday morning",
+    "query": "look up what Rafferty said in the morning round about the drying rack. it was probably yesterday morning",
     "should_trigger": true
   },
   {
-    "query": "find the conversation where someone mentioned the Maillard reaction and the temperature needed for browning food",
+    "query": "find the conversation where someone mentioned a hygrometer and the humidity you want around a guitar",
     "should_trigger": true
   },
   {
-    "query": "can you search my voice transcripts for anything about panama apartments, gyms, or fitness preferences? i'm trying to remember what we already discussed",
+    "query": "can you search my voice transcripts for anything about beaches, tides, or car parks for the test flights? i'm trying to remember what we already discussed",
     "should_trigger": true
   },
   {
-    "query": "what did we discuss recently about xAI presentation ordering and showing task volume before computer use?",
+    "query": "what did we discuss recently about the order of the craft fair display and putting the wall of kites before the box kite?",
     "should_trigger": true
   },
   {
-    "query": "check if ghost wispr has any recordings from march 26 where someone asked me to lead an investigation",
+    "query": "check if ghost wispr has any recordings from may 14 where someone asked me to book the wind tunnel",
     "should_trigger": true
   },
   {
-    "query": "search the session history and transcripts for the conversation about a machine running out of disk space during builds",
+    "query": "search the session history and transcripts for the conversation about the laser cutter overheating halfway through a sheet",
     "should_trigger": true
   },
   {
-    "query": "search Slack for what Peter said about blocked issues on the GitHub board",
+    "query": "search Slack for what Tamsin said about frames waiting on varnish",
     "should_trigger": false
   },
   {
-    "query": "grep the codebase for the blocked-by logic in our GitHub board tooling",
+    "query": "grep the codebase for the drying time logic in our kite frame planner",
     "should_trigger": false
   },
   {
-    "query": "look through Linear comments and GitHub PR threads for any mention of panama apartment buildings",
+    "query": "look through Trello comments and GitHub PR threads for any mention of test flight beaches",
     "should_trigger": false
   },
   {
-    "query": "find the google doc where i wrote down notes about california capital gains before moving",
+    "query": "find the google doc where i wrote down notes about leasing a van before the harbour route opens",
     "should_trigger": false
   },
   {
@@ -60,23 +60,23 @@
     "should_trigger": false
   },
   {
-    "query": "can you check the calendar invite notes from today's standup and summarize priorities?",
+    "query": "can you check the calendar invite notes from today's morning round and summarize the craft fair jobs?",
     "should_trigger": false
   },
   {
-    "query": "search YouTube transcripts for interviews where Bryan Johnson talks about burnout",
+    "query": "search YouTube transcripts for interviews where a lighthouse keeper talks about getting seasick",
     "should_trigger": false
   },
   {
-    "query": "look up what someone said in the #daily-standup slack channel about env config work",
+    "query": "look up what someone said in the #paint-bench slack channel about the drying rack",
     "should_trigger": false
   },
   {
-    "query": "open the local jsonl transcript file in .claude/transcripts and extract every mention of the Regent building",
+    "query": "open the local jsonl transcript file in .claude/transcripts and extract every mention of the hall clock",
     "should_trigger": false
   },
   {
-    "query": "find the PR where we fixed the ghost-wispr host env var handling in the skill itself",
+    "query": "find the PR that changed which address the ghost-wispr skill reads",
     "should_trigger": false
   }
 ]

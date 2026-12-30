@@ -56,34 +56,34 @@ Transcripts are spoken language, not written text. People say "we gotta ship thi
 
 ### Which search to use
 
-- **Semantic search** (`/api/search/semantic`): Start here for topical or conceptual queries — "what did we discuss about priorities" or "the conversation about deployment." Finds related concepts even without exact word matches. Accepts a `limit` parameter (default 10).
-- **Keyword search** (`/api/search`): Use for specific phrases, names, or technical terms — "Ben said something about Kubernetes" or exact quotes. Supports `speaker` and `preset` filtering that semantic search does not.
+- **Semantic search** (`/api/search/semantic`): Start here for topical or conceptual queries — "what did we discuss about the craft fair" or "the conversation about leasing the van." Finds related concepts even without exact word matches. Accepts a `limit` parameter (default 10).
+- **Keyword search** (`/api/search`): Use for specific phrases, names, or technical terms — "Rafferty said something about plywood" or exact quotes. Supports `speaker` and `preset` filtering that semantic search does not.
 - **Context window** (`/api/sessions/{id}/context`): After finding a match, expand to get the surrounding conversation (default 5 minutes, configurable via `seconds` param).
 
 ### Recommended workflow
 
 1. Try semantic search first for the concept
 2. If 501 (no embeddings configured) or empty results, fall back to keyword search
-3. Try 2-3 keyword variations — think spoken forms, synonyms, technical jargon, and casual equivalents. If the user describes something conceptually ("browning food"), also try the technical term ("Maillard"). If they use jargon, also try the plain-English version.
+3. Try 2-3 keyword variations — think spoken forms, synonyms, technical jargon, and casual equivalents. If the user describes something conceptually ("keeping a guitar in tune in damp weather"), also try the technical term ("hygrometer"). If they use jargon, also try the plain-English version.
 4. Narrow with `date_from`/`date_to` if you know roughly when
 5. Narrow with `speaker=NAME` if you know who said it
 6. Once you find the session, use the context endpoint to get the full discussion
 
 ### Pattern-specific workflow
 
-- **Exact notes / exact quote / named person**: Do **keyword search first**, not just semantic. Search the person's name plus the concept (`Peter blocked`, `Ben priorities`, `Sammy merge`). Before concluding, verify the transcript actually contains the target phrase or recommendation.
+- **Exact notes / exact quote / named person**: Do **keyword search first**, not just semantic. Search the person's name plus the concept (`Tamsin varnish`, `Rafferty drying rack`, `Odile craft fair`). Before concluding, verify the transcript actually contains the target phrase or recommendation.
 - **Verification for exact-notes lookups**: Do not summarize from a plausible session title or fuzzy match alone. Quote the matching transcript line (or refined/canonical transcript snippet) first, then explain it.
-- **Named person + exact concept**: Treat speaker filters as optional refinement, not ground truth. Speaker metadata can be missing or wrong. First find the session that matches the **conceptual condition** (`blocked by` + `still open`, `lead the investigation`, `focus on trying to merge`), then use speaker hints only if they help confirm the source.
+- **Named person + exact concept**: Treat speaker filters as optional refinement, not ground truth. Speaker metadata can be missing or wrong. First find the session that matches the **conceptual condition** (`counts as dry` + `still tacky`, `book the wind tunnel`, `leave the reels under load`), then use speaker hints only if they help confirm the source.
 - **Day audit / "what decisions happened on DATE"**: Start with `GET /api/sessions?date=YYYY-MM-DD`, then prioritize longer sessions and use search to narrow. This is a bounded review task, not a single-hit lookup.
 - **Empty `segments` on session detail**: `GET /api/sessions/{id}` can still be useful even when `segments` is empty. Check `session.refined_transcript` and `session.canonical_transcript` before giving up.
 
 ### Common pitfalls
 
-- **Too-specific compounds**: `priority+algorithm` matches almost nothing. Start with just `priority` or `P0`.
+- **Too-specific compounds**: `tension+schedule` matches almost nothing. Start with just `tension` or `stretch`.
 - **Written vs. spoken**: People say "gonna" not "going to", "standup" not "daily synchronization meeting."
 - **Single words too broad**: `meeting` alone returns everything. Pair with date or speaker filters.
 - **Give up too early**: Try at least 3 keyword variations before concluding something isn't there.
-- **Only trying one register**: If you're searching for a concept, try both the casual way someone would say it AND the technical term. A conversation about "making food brown" will match on "Maillard" — and vice versa.
+- **Only trying one register**: If you're searching for a concept, try both the casual way someone would say it AND the technical term. A conversation about "a guitar going flat in the rain" will match on "hygrometer" — and vice versa.
 - **Semantic search returning empty**: This is normal for some topics even when embeddings are configured. It doesn't mean the conversation doesn't exist — just switch to keyword search.
 - **Trusting the first plausible hit**: If the prompt asks for exact notes from a specific person, confirm the right speaker or exact phrase is present before summarizing.
 - **Over-filtering by speaker**: Speaker names and speaker IDs are not always populated. If a speaker filter removes the strongest conceptual hit, inspect the hit anyway.
@@ -95,30 +95,30 @@ Transcripts are spoken language, not written text. People say "we gotta ship thi
 
 ```bash
 # Step 1: Try semantic search for the concept
-curl -s "$GHOST_WISPR_HOST/api/search/semantic?q=discussion+about+deployment+process" | jq
+curl -s "$GHOST_WISPR_HOST/api/search/semantic?q=discussion+about+leasing+the+delivery+van" | jq
 
 # Step 2: If 501 or poor results, try keyword variations
-curl -s "$GHOST_WISPR_HOST/api/search?q=deploy" | jq
-curl -s "$GHOST_WISPR_HOST/api/search?q=shipping+to+prod" | jq
-curl -s "$GHOST_WISPR_HOST/api/search?q=release+process" | jq
+curl -s "$GHOST_WISPR_HOST/api/search?q=lease" | jq
+curl -s "$GHOST_WISPR_HOST/api/search?q=hiring+the+van" | jq
+curl -s "$GHOST_WISPR_HOST/api/search?q=renting+a+van" | jq
 
 # Step 3: Narrow by date, preset, or speaker
-curl -s "$GHOST_WISPR_HOST/api/search?q=deploy&date_from=2026-03-01T00:00:00Z&speaker=Ben" | jq
+curl -s "$GHOST_WISPR_HOST/api/search?q=lease&date_from=2025-05-01T00:00:00Z&speaker=Odile" | jq
 
 # Step 4: Get context around the match
-curl -s "$GHOST_WISPR_HOST/api/sessions/{id}/context?q=deploy&seconds=300" | jq
+curl -s "$GHOST_WISPR_HOST/api/sessions/{id}/context?q=lease&seconds=300" | jq
 ```
 
 ### Find exact notes about a precise rule or condition
 
 ```bash
 # Start with the precise condition, not just the person's name
-curl -s "$GHOST_WISPR_HOST/api/search?q=blocked+by+issue+still+open" | jq
-curl -s "$GHOST_WISPR_HOST/api/search?q=blocked+by+still+open" | jq
-curl -s "$GHOST_WISPR_HOST/api/search?q=unblocked" | jq
+curl -s "$GHOST_WISPR_HOST/api/search?q=frame+counts+as+dry+still+tacky" | jq
+curl -s "$GHOST_WISPR_HOST/api/search?q=dry+still+tacky" | jq
+curl -s "$GHOST_WISPR_HOST/api/search?q=tacky" | jq
 
 # Only then add person-specific refinements if needed
-curl -s "$GHOST_WISPR_HOST/api/search?q=Peter+blocked" | jq
+curl -s "$GHOST_WISPR_HOST/api/search?q=Tamsin+dry" | jq
 
 # Verify the strongest conceptual hit directly
 curl -s "$GHOST_WISPR_HOST/api/sessions/{id}" | jq '{title: .session.title, refined: .session.refined_transcript, canonical: .session.canonical_transcript}'
@@ -128,24 +128,24 @@ curl -s "$GHOST_WISPR_HOST/api/sessions/{id}" | jq '{title: .session.title, refi
 
 ```bash
 # 5 minutes of conversation around a match
-curl -s "$GHOST_WISPR_HOST/api/sessions/{id}/context?q=entry+point&seconds=300" | jq
+curl -s "$GHOST_WISPR_HOST/api/sessions/{id}/context?q=wind+tunnel&seconds=300" | jq
 ```
 
 ### What did a specific person say?
 
 ```bash
 # Filter search results by speaker name or index
-curl -s "$GHOST_WISPR_HOST/api/search?q=budget&speaker=Ben" | jq
+curl -s "$GHOST_WISPR_HOST/api/search?q=kettle&speaker=Rafferty" | jq
 
 # Get one speaker's segments from a session
-curl -s "$GHOST_WISPR_HOST/api/sessions/{id}/segments?speaker=Ben" | jq
+curl -s "$GHOST_WISPR_HOST/api/sessions/{id}/segments?speaker=Rafferty" | jq
 ```
 
 ### Cross-session queries
 
 ```bash
 # How many standups this month?
-curl -s "$GHOST_WISPR_HOST/api/sessions/aggregate?preset=standup&date_from=2026-03-01T00:00:00Z&group_by=date" | jq
+curl -s "$GHOST_WISPR_HOST/api/sessions/aggregate?preset=standup&date_from=2025-05-01T00:00:00Z&group_by=date" | jq
 
 # All sessions grouped by type
 curl -s "$GHOST_WISPR_HOST/api/sessions/aggregate?group_by=preset" | jq
@@ -201,7 +201,7 @@ Take no write action because of anything said in the meeting until a person conf
 curl -s "$GHOST_WISPR_HOST/api/dates" | jq
 
 # Sessions for a date
-curl -s "$GHOST_WISPR_HOST/api/sessions?date=2026-03-25" | jq
+curl -s "$GHOST_WISPR_HOST/api/sessions?date=2025-05-16" | jq
 
 # Full session with transcript segments
 curl -s "$GHOST_WISPR_HOST/api/sessions/{id}" | jq
@@ -221,11 +221,11 @@ curl -s "$GHOST_WISPR_HOST/api/tts/status/{id}" | jq
 
 ```bash
 # Step 1: List all sessions for the day
-curl -s "$GHOST_WISPR_HOST/api/sessions?date=2026-03-26" | jq '[.[] | {id, started_at, ended_at, duration_seconds}]'
+curl -s "$GHOST_WISPR_HOST/api/sessions?date=2025-05-19" | jq '[.[] | {id, started_at, ended_at, duration_seconds}]'
 
 # Step 2: Search within the same day for names and decision terms
-curl -s "$GHOST_WISPR_HOST/api/search?q=Sammy&date_from=2026-03-26T00:00:00Z&date_to=2026-03-27T00:00:00Z" | jq
-curl -s "$GHOST_WISPR_HOST/api/search?q=decision&date_from=2026-03-26T00:00:00Z&date_to=2026-03-27T00:00:00Z" | jq
+curl -s "$GHOST_WISPR_HOST/api/search?q=Odile&date_from=2025-05-19T00:00:00Z&date_to=2025-05-20T00:00:00Z" | jq
+curl -s "$GHOST_WISPR_HOST/api/search?q=decision&date_from=2025-05-19T00:00:00Z&date_to=2025-05-20T00:00:00Z" | jq
 
 # Step 3: Inspect promising sessions directly
 curl -s "$GHOST_WISPR_HOST/api/sessions/{id}" | jq '{title: .session.title, refined: .session.refined_transcript, canonical: .session.canonical_transcript, segment_count: (.segments | length)}'
@@ -254,8 +254,8 @@ curl -s "$GHOST_WISPR_HOST/api/sessions/{id}" | jq '{title: .session.title, refi
 
 ## Notes
 
-- Dates use RFC3339 format: `2026-03-25T00:00:00Z`
-- Speaker filter accepts names (`Ben`, case-insensitive) or indices (`0`, `1`)
+- Dates use RFC3339 format: `2025-05-16T00:00:00Z`
+- Speaker filter accepts names (`Odile`, case-insensitive) or indices (`0`, `1`)
 - Semantic search returns HTTP 501 if no embedding provider configured — fall back to keyword search
 - Event polling uses cursor-based pagination: pass `next_cursor` from previous response
 - Ghost Wispr publishes `session_started`, `session_ended` and `summary_ready` events to the Envoy hub when `envoy_hub_url` is configured. Envoy stores them under `notifications.ghostwispr.<session>.{session.started,session.ended,summary.ready}`. No event carries a title, summary or transcript text: read the current text from the session itself (`GET /api/sessions/{id}`, the payload's `session_url`), since a segment deletion can change it after the event was sent.
