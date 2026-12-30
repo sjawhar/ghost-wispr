@@ -61,7 +61,7 @@ func TestARetrysRestoreOwesARefinementOnlyWhenTheUnitRefines(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !retryOfferedByThePage(session) {
+			if !retryOfferedByThePage(&session) {
 				t.Fatalf("control: the page offers no Retry for the row the Retry is pressed on (%q, audio_removed_at %q)", session.RefinementStatus, session.AudioRemovedAt)
 			}
 
@@ -93,10 +93,10 @@ func TestARetrysRestoreOwesARefinementOnlyWhenTheUnitRefines(t *testing.T) {
 			if after.RefinementStatus != tc.status {
 				t.Errorf("after the Retry's restore on a unit that refines recordings %t, the refinement of %s is %q, audio_removed_at %q, recording %q; want %q", tc.refines, id, after.RefinementStatus, after.AudioRemovedAt, after.AudioPath, tc.status)
 			}
-			if !recordingOfferedByThePage(after) {
+			if !recordingOfferedByThePage(&after) {
 				t.Errorf("after the Retry's restore the page offers no recording to play, with the recording %q on the unit: the refinement is %q with audio_removed_at %q", after.AudioPath, after.RefinementStatus, after.AudioRemovedAt)
 			}
-			if !tc.refines && !retryOfferedByThePage(after) {
+			if !tc.refines && !retryOfferedByThePage(&after) {
 				t.Errorf("after the Retry's restore on a unit that refines no recording the refinement of %s is %q with audio_removed_at %q, which the page offers no Retry for", id, after.RefinementStatus, after.AudioRemovedAt)
 			}
 		})
@@ -111,7 +111,7 @@ func TestARetrysRestoreOwesARefinementOnlyWhenTheUnitRefines(t *testing.T) {
 // no_audio row whose recording is already back gets none. It is the same
 // rule as internal/storage's retryOffered, which the storage tests read
 // from inside their package, where this package cannot reach it.
-func retryOfferedByThePage(session storage.Session) bool {
+func retryOfferedByThePage(session *storage.Session) bool {
 	switch session.RefinementStatus {
 	case storage.RefinementFailed:
 		return true
@@ -128,7 +128,7 @@ func retryOfferedByThePage(session storage.Session) bool {
 // (web/src/components/AudioPlayer.svelte, noRecording): it reads every
 // no_audio refinement as a session that ended with no recording, whatever
 // the row names.
-func recordingOfferedByThePage(session storage.Session) bool {
+func recordingOfferedByThePage(session *storage.Session) bool {
 	return session.RefinementStatus != storage.RefinementNoAudio
 }
 
