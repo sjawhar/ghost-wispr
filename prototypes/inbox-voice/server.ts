@@ -549,7 +549,7 @@ Bun.serve<{ conv?: Conversation }, never>({
     if (!u.pathname.startsWith(`/${TOKEN}/`)) return new Response("not found", { status: 404 });
     const rest = u.pathname.slice(TOKEN.length + 2);
     if (rest === "ws") return server.upgrade(req, { data: {} }) ? undefined : new Response("upgrade failed", { status: 400 });
-    if (rest === "stats") return Response.json({ asks: asks.length, briefs: briefs.size, dry_run: DRY, mode: D.MODE });
+    if (rest === "stats") return Response.json({ asks: asks.length, briefs: briefs.size, dry_run: DRY, mode: D.MODE, token: D.TOKEN_FORM });
     return new Response(page, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
   },
   websocket: {
@@ -564,4 +564,4 @@ Bun.serve<{ conv?: Conversation }, never>({
     close(ws) { ws.data.conv?.close(); log("page closed"); },
   },
 });
-log(`inbox voice on 127.0.0.1:${PORT}/<token>/ (${D.MODE} mode${DRY ? ", dry run" : ""})`);
+log(`inbox voice on 127.0.0.1:${PORT}/<token>/ (${D.MODE} mode${D.MODE === "token" ? `, token as ${D.TOKEN_FORM}` : ""}${DRY ? ", dry run" : ""})`);

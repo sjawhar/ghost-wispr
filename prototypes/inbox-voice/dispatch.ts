@@ -35,6 +35,14 @@ export type Ask = {
 const BASE = (process.env.DISPATCH_URL ?? "https://dispatch.tail12ec1c.ts.net").replace(/\/$/, "");
 const TOKEN_ENV = process.env.DISPATCH_TOKEN_ENV ?? "";
 export const MODE: "token" | "cli" = TOKEN_ENV && process.env[TOKEN_ENV] ? "token" : "cli";
+// A key behind the broker's airlock reaches the program as a placeholder; the broker's proxy
+// (HTTPS_PROXY, which Bun's fetch honors) swaps in the real token on the calls its rules allow.
+export const TOKEN_FORM: "value" | "placeholder" | "none" =
+  MODE !== "token" ? "none" : process.env[TOKEN_ENV]!.trim().startsWith("agent-secrets-placeholder-") ? "placeholder" : "value";
+if (TOKEN_FORM === "placeholder" && !process.env.HTTPS_PROXY && !process.env.https_proxy) {
+  console.error("dispatch: the token is a broker placeholder but HTTPS_PROXY is unset, so Dispatch will refuse it");
+}
+let readsViaCli = false;
 
 function runCli(args: string[], body?: string): Promise<{ code: number; out: string; err: string }> {
   const { promise, resolve } = Promise.withResolvers<{ code: number; out: string; err: string }>();
@@ -55,7 +63,7 @@ function parseJSON(text: string): unknown {
 
 // Dispatch JSON is trusted to match the route it came from; callers type the result.
 export async function api<T = unknown>(method: string, path: string, body?: unknown): Promise<T> {
-  if (MODE === "token") {
+  if (MODE === "token" && !(method === "GET" && readsViaCli)) {
     const res = await fetch(BASE + path, {
       method,
       headers: {
@@ -65,8 +73,11 @@ export async function api<T = unknown>(method: string, path: string, body?: unkn
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     const text = await res.text();
-    if (!res.ok) throw new Error(`Dispatch ${method} ${path}: HTTP ${res.status}: ${text.slice(0, 300)}`);
-    return (text ? JSON.parse(text) : null) as T;
+    if (res.ok) return (text ? JSON.parse(text) : null) as T;
+    // A proxy that allows only the write routes refuses reads; read with the box's own `dispatch`.
+    if (method !== "GET") throw new Error(`Dispatch ${method} ${path}: HTTP ${res.status}: ${text.slice(0, 300)}`);
+    console.error(`dispatch: token read refused (HTTP ${res.status}: ${text.slice(0, 160)}); reading with the dispatch command from now on, writing with the token`);
+    readsViaCli = true;
   }
   const args = ["api", "--path", path];
   if (method !== "GET") args.push("--method", method, "--body-file", "-");
