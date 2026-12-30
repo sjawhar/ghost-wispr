@@ -16,7 +16,7 @@
     "should_trigger": true
   },
   {
-    "query": "look up what Rafferty said in standup about the drying rack. it was probably yesterday morning",
+    "query": "look up what Rafferty said in the morning round about the drying rack. it was probably yesterday morning",
     "should_trigger": true
   },
   {
@@ -60,7 +60,7 @@
     "should_trigger": false
   },
   {
-    "query": "can you check the calendar invite notes from today's standup and summarize the craft fair jobs?",
+    "query": "can you check the calendar invite notes from today's morning round and summarize the craft fair jobs?",
     "should_trigger": false
   },
   {

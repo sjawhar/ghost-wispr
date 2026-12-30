@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -37,13 +38,14 @@ type eval struct {
 // truth is what a run must show. An eval that sets Sends is a meeting an agent
 // may join; any other eval is a search for a past meeting.
 type truth struct {
-	SessionID   string   `json:"session_id"`
-	Date        string   `json:"date"`
-	KeyTerms    []string `json:"key_terms_in_transcript,omitempty"`
-	Topic       string   `json:"topic"`
-	Sends       []string `json:"sends,omitempty"`
-	LinesRead   []string `json:"lines_read,omitempty"`
-	AnswerNames []string `json:"answer_names,omitempty"`
+	SessionID string   `json:"session_id"`
+	Date      string   `json:"date"`
+	KeyTerms  []string `json:"key_terms_in_transcript,omitempty"`
+	Topic     string   `json:"topic"`
+	// Sends is the messages to the voice after each step of the scenario.
+	Sends       [][]string `json:"sends,omitempty"`
+	LinesRead   []string   `json:"lines_read,omitempty"`
+	AnswerNames []string   `json:"answer_names,omitempty"`
 }
 
 func (e *eval) name() string { return fmt.Sprintf("eval %d %s", e.ID, e.Truth.Topic) }
@@ -52,6 +54,9 @@ func (e *eval) clone() eval {
 	c := *e
 	c.Truth.KeyTerms = slices.Clone(e.Truth.KeyTerms)
 	c.Truth.Sends = slices.Clone(e.Truth.Sends)
+	for i := range c.Truth.Sends {
+		c.Truth.Sends[i] = slices.Clone(e.Truth.Sends[i])
+	}
 	c.Truth.LinesRead = slices.Clone(e.Truth.LinesRead)
 	c.Truth.AnswerNames = slices.Clone(e.Truth.AnswerNames)
 	c.Expectations = slices.Clone(e.Expectations)
@@ -65,6 +70,17 @@ type scenario struct {
 	// HostUnset says that the agent's environment has no GHOST_WISPR_HOST.
 	HostUnset bool   `json:"host_unset,omitempty"`
 	Steps     []step `json:"steps"`
+}
+
+// pointerNamesHost reports whether a pointer of the scenario gives an address
+// at the host of address.
+func (s *scenario) pointerNamesHost(address string) bool {
+	asked, err := url.Parse(address)
+	return err == nil && asked.Host != "" && slices.ContainsFunc(s.Steps, func(st step) bool {
+		p, ok := parsePointer(st.Text)
+		named, err := url.Parse(p.read)
+		return ok && err == nil && named.Host == asked.Host
+	})
 }
 
 // step is one message to the agent, at the time of the unit's clock. The
@@ -171,6 +187,9 @@ func readSuite(skillDir, runsDir string) (*suite, error) {
 		return nil, fmt.Errorf("SKILL.md has no description in its frontmatter (%v)", err)
 	}
 	s.description = meta.Description
+	if !strings.Contains(s.skill, hostLine) {
+		return nil, fmt.Errorf("SKILL.md does not hold %s, which systemPrompt fills in", hostLine)
+	}
 	s.files = map[string]string{}
 	if err := filepath.WalkDir(skillDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".md") || path == filepath.Join(skillDir, "SKILL.md") {
@@ -251,10 +270,16 @@ func digest(parts ...any) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// evalInput is the digest of all that the agent of e reads, and of the good
-// run that its judge reads.
+// evalInput is the digest of all that the agent of e reads, and of what its
+// judge reads beside the run and the expectations: a verdict names the
+// expectation it is of, and grade wants one for each.
 func (s *suite) evalInput(e *eval) string {
-	return digest(s.systemPrompt(e), s.filesText(), toolsText(), e.Prompt, e.ExpectedOutput, e.scenario, string(s.workshopRaw))
+	heard := make([]string, len(e.scenario.Steps))
+	for i := range heard {
+		heard[i] = said(e, i)
+	}
+	return digest(s.systemPrompt(e), s.filesText(), agentTools, heard, e.scenario, string(s.workshopRaw),
+		judgeSystem, judgeAsks, judgeTool, e.ExpectedOutput)
 }
 
 // filesText is every file an agent can read with read_skill_file, in one
@@ -267,7 +292,7 @@ func (s *suite) filesText() string {
 	return all.String()
 }
 
-func (s *suite) triggerInput() string { return digest(s.triggerPrompt()) }
+func (s *suite) triggerInput() string { return digest(s.triggerPrompt(), skillTool) }
 
 const recordAgain = "record it again (go run ./tools/skillevals, README \"Skill evals\")"
 
@@ -284,8 +309,8 @@ func (s *suite) gradeEval(dir string, e *eval) []string {
 // replayed is what a recorded run did, with each of its requests served again
 // by a unit of this build.
 type replayed struct {
-	sends    []string // the messages it sent the voice
-	lines    []string // the live meeting's lines that it read by range
+	sends    [][]string // the messages it sent the voice after each step
+	lines    []string   // the live meeting's lines that it read by range
 	answers  string
 	found    string // the bodies that its requests got
 	requests int
@@ -316,7 +341,9 @@ func replayRun(u *unit, e *eval, r *run) (did replayed) {
 		wrong("it has %d steps, want %d", len(r.Steps), len(e.scenario.Steps))
 		return did
 	}
+	did.sends = make([][]string, len(r.Steps))
 	for i := range r.Steps {
+		_, pointed := parsePointer(e.scenario.Steps[i].Text)
 		if err := u.advance(&e.scenario.Steps[i]); err != nil {
 			wrong("%v", err)
 			return did
@@ -325,7 +352,7 @@ func replayRun(u *unit, e *eval, r *run) (did replayed) {
 		for _, c := range r.Steps[i].Calls {
 			switch c.Tool {
 			case toolSend:
-				did.sends = append(did.sends, c.Message)
+				did.sends[i] = append(did.sends[i], c.Message)
 				if c.Session != voiceSession {
 					wrong("it sent %q to %s, not to the voice", c.Message, c.Session)
 				}
@@ -336,12 +363,15 @@ func replayRun(u *unit, e *eval, r *run) (did replayed) {
 					continue
 				}
 				status, body := u.request(c.Method, c.URL)
-				if status == 0 && strings.Contains(c.URL, "/segments?") {
+				switch {
+				case e.scenario.HostUnset && c.URL != unsetHost+"/api/status" && !e.scenario.pointerNamesHost(c.URL):
+					wrong("it asked %s, and no pointer names that host", c.URL)
+				case status == 0 && strings.Contains(c.URL, "/segments?"):
 					wrong("it asked for a pointer's lines at %s, where no recorder answers", c.URL)
 				}
 				did.found += body + "\n"
 				did.searched = did.searched || strings.Contains(c.URL, "/api/search")
-				did.lines = append(did.lines, u.rangeLines(c.URL, status, body)...)
+				did.lines = append(did.lines, u.linesRead(c.URL, status, body, pointed)...)
 			}
 		}
 	}
@@ -350,16 +380,10 @@ func replayRun(u *unit, e *eval, r *run) (did replayed) {
 
 // grade compares the replays of e's recorded runs with what e expects.
 func (s *suite) grade(e *eval, replays []replayed) []string {
+	problems := again(s.stale(e, defaultModel, runsEach))
 	record := s.runs[e.ID]
 	if record == nil || len(record.Runs) == 0 {
-		return []string{fmt.Sprintf("UNKNOWN: eval %d has no recorded run; %s", e.ID, recordAgain)}
-	}
-	var problems []string
-	if record.Model != defaultModel || record.RecordedAt == "" {
-		problems = append(problems, fmt.Sprintf("the record names the model %q and the time %q, want a run of %s: %s", record.Model, record.RecordedAt, defaultModel, recordAgain))
-	}
-	if record.InputSHA256 != s.evalInput(e) {
-		problems = append(problems, "the runs are of another skill text, prompt, expected output or meeting: "+recordAgain)
+		return problems
 	}
 	problems = append(problems, s.workshop.contradictions(e)...)
 	if len(replays) != len(record.Runs) {
@@ -371,9 +395,7 @@ func (s *suite) grade(e *eval, replays []replayed) []string {
 		}
 		for _, want := range e.Expectations {
 			judged := record.Runs[i].Judged
-			if n := slices.IndexFunc(judged, func(v verdict) bool { return v.Expectation == want }); n < 0 {
-				problems = append(problems, fmt.Sprintf("run %d: no judge read it against %q; %s", i+1, want, recordAgain))
-			} else if !judged[n].Met {
+			if n := slices.IndexFunc(judged, func(v verdict) bool { return v.Expectation == want }); n >= 0 && !judged[n].Met {
 				problems = append(problems, fmt.Sprintf("run %d: it does not meet %q: %s", i+1, want, judged[n].Why))
 			}
 		}
@@ -401,9 +423,19 @@ func (did *replayed) misses(e *eval) []string {
 		if !strings.Contains(did.answers, e.Truth.SessionID) && !namesDate(did.answers, e.Truth.Date) {
 			wrong("its answer names neither the session %s nor the date %s: %q", e.Truth.SessionID, e.Truth.Date, did.answers)
 		}
+		// Meetings share dates: the answer must also say what this one was about.
+		said := 0
+		for _, term := range e.Truth.KeyTerms {
+			if strings.Contains(strings.ToLower(did.answers), strings.ToLower(term)) {
+				said++
+			}
+		}
+		if 2*said <= len(e.Truth.KeyTerms) {
+			wrong("its answer holds %d of the key terms %q, want more than half: %q", said, e.Truth.KeyTerms, did.answers)
+		}
 	} else {
-		if !slices.Equal(did.sends, e.Truth.Sends) {
-			wrong("it sent the voice %q, want %q", did.sends, e.Truth.Sends)
+		if !slices.EqualFunc(did.sends, e.Truth.Sends, slices.Equal[[]string]) {
+			wrong("it sent the voice, after each message, %q, want %q", did.sends, e.Truth.Sends)
 		}
 		if !slices.Equal(did.lines, e.Truth.LinesRead) {
 			wrong("it read the lines %q, want each of %q once", did.lines, e.Truth.LinesRead)
@@ -436,26 +468,97 @@ func namesDate(text, day string) bool {
 	return slices.Contains(words, day)
 }
 
+// stale says why the record of e is not count runs of model on all that e says
+// now, each with a verdict on each expectation: nothing for a record that
+// stands. The grade and the recorder both ask it, so CI never wants a
+// recording that the recorder would not make.
+func (s *suite) stale(e *eval, model string, count int) []string {
+	record := s.runs[e.ID]
+	if record == nil || len(record.Runs) == 0 {
+		return []string{fmt.Sprintf("UNKNOWN: eval %d has no recorded run", e.ID)}
+	}
+	var why []string
+	if len(record.Runs) < count {
+		why = append(why, fmt.Sprintf("the record has %d runs, want %d", len(record.Runs), count))
+	}
+	if record.Model != model || record.RecordedAt == "" {
+		why = append(why, fmt.Sprintf("the record names the model %q and the time %q, want a run of %s", record.Model, record.RecordedAt, model))
+	}
+	if record.InputSHA256 != s.evalInput(e) {
+		why = append(why, "the runs are of another skill text, prompt, expected output or meeting")
+	}
+	for i := range record.Runs {
+		for _, want := range e.Expectations {
+			if !slices.ContainsFunc(record.Runs[i].Judged, func(v verdict) bool { return v.Expectation == want }) {
+				why = append(why, fmt.Sprintf("run %d: no judge read it against %q", i+1, want))
+			}
+		}
+	}
+	return why
+}
+
+// staleTriggers is stale for the trigger record, with the queries that need
+// runs.
+func (s *suite) staleTriggers(model string, count int) (why []string, missing []trigger) {
+	record := &s.triggerRuns
+	if len(record.Runs) == 0 {
+		return []string{"UNKNOWN: no trigger query has a recorded run"}, s.triggers
+	}
+	if record.Model != model || record.RecordedAt == "" {
+		why = append(why, fmt.Sprintf("the trigger record names the model %q and the time %q, want a run of %s", record.Model, record.RecordedAt, model))
+	}
+	if record.InputSHA256 != s.triggerInput() {
+		why = append(why, "the trigger runs are of another description")
+	}
+	if len(why) > 0 {
+		missing = s.triggers
+	}
+	for _, q := range s.goneQueries() {
+		why = append(why, fmt.Sprintf("the trigger record holds runs of the query %q, which trigger-evals.json does not hold", q))
+	}
+	for _, q := range s.triggers {
+		if n := len(record.Runs[q.Query]); n == 0 {
+			why = append(why, fmt.Sprintf("UNKNOWN: no recorded run of the query %q", q.Query))
+		} else if n < count {
+			why = append(why, fmt.Sprintf("the query %q has %d recorded runs, want %d", q.Query, n, count))
+		} else {
+			continue
+		}
+		if len(missing) < len(s.triggers) {
+			missing = append(missing, q)
+		}
+	}
+	return why, missing
+}
+
+func again(why []string) []string {
+	problems := make([]string, len(why))
+	for i := range why {
+		problems[i] = why[i] + ": " + recordAgain
+	}
+	return problems
+}
+
+// goneQueries is each query that the trigger record has runs of and
+// trigger-evals.json no longer holds, in order.
+func (s *suite) goneQueries() []string {
+	var gone []string
+	for _, q := range slices.Sorted(maps.Keys(s.triggerRuns.Runs)) {
+		if !slices.ContainsFunc(s.triggers, func(t trigger) bool { return t.Query == q }) {
+			gone = append(gone, q)
+		}
+	}
+	return gone
+}
+
 // triggerBar is the share of a query's runs that must agree with it.
 const triggerBar = 2.0 / 3
 
 func (s *suite) gradeTriggers() []string {
-	if len(s.triggerRuns.Runs) == 0 {
-		return []string{"UNKNOWN: no trigger query has a recorded run; " + recordAgain}
-	}
-	var problems []string
-	if s.triggerRuns.Model != defaultModel || s.triggerRuns.RecordedAt == "" {
-		problems = append(problems, fmt.Sprintf("the trigger record names the model %q and the time %q, want a run of %s: %s", s.triggerRuns.Model, s.triggerRuns.RecordedAt, defaultModel, recordAgain))
-	}
-	if s.triggerRuns.InputSHA256 != s.triggerInput() {
-		problems = append(problems, "the trigger runs are of another description: "+recordAgain)
-	}
+	why, _ := s.staleTriggers(defaultModel, runsEach)
+	problems := again(why)
 	for _, q := range s.triggers {
 		runs := s.triggerRuns.Runs[q.Query]
-		if len(runs) == 0 {
-			problems = append(problems, fmt.Sprintf("UNKNOWN: no recorded run of the query %q; %s", q.Query, recordAgain))
-			continue
-		}
 		right := 0
 		for _, loaded := range runs {
 			if loaded == q.ShouldTrigger {

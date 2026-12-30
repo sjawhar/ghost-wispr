@@ -46,7 +46,7 @@ var agentTools = []toolDef{
 	{toolHTTP, "Make one HTTP request, as curl does, and read its status and body. $GHOST_WISPR_HOST in the URL is replaced by the variable's value.",
 		map[string]any{"method": text("GET, POST, PUT, PATCH or DELETE"), "url": text("the whole URL")}, []string{"method", "url"}},
 	{toolRead, "Read one more file of the skill you have loaded, by the path SKILL.md gives for it.",
-		map[string]any{"path": text("the file's path under the skill, as references/live-meetings.md")}, []string{"path"}},
+		map[string]any{"path": text("the file's path under the skill, as references/NAME.md")}, []string{"path"}},
 	{toolSessions, "List the live Envoy sessions: each one's session_id, title and directory.",
 		map[string]any{"title": text("only sessions whose title holds this")}, nil},
 	{toolSend, "Send a message to one Envoy session.",
@@ -54,7 +54,19 @@ var agentTools = []toolDef{
 		[]string{"session_id", "message"}},
 }
 
-func toolsText() string { return fmt.Sprintf("%+v", agentTools) }
+// skillTool is the one tool of a trigger query's run.
+var skillTool = toolDef{toolSkill, "Read a skill's text.", map[string]any{"name": text("the skill's name")}, []string{"name"}}
+
+const (
+	judgeSystem = "You check the record of one agent's run against a list of expectations. Judge only what the record shows. An expectation is met only if the record shows it; \"curl calls\" are the agent's http_request calls. Give one verdict for each number, with the words of the record that decide it, in one call of the tool verdicts."
+	// judgeAsks takes the expected output, the numbered expectations and the
+	// record of the run.
+	judgeAsks = "What a good run does: %s\n\nThe expectations:\n%s\n\nThe record:\n%s"
+)
+
+var judgeTool = toolDef{toolVerdicts, "Give your verdict on each expectation, in their order.", map[string]any{"verdicts": map[string]any{"type": "array", "items": map[string]any{
+	"type": "object", "properties": map[string]any{"number": map[string]any{"type": "integer"}, "why": text("the words of the record that decide it, in one sentence"), "met": map[string]any{"type": "boolean"}},
+	"required": []string{"number", "why", "met"}}}}, []string{"verdicts"}}
 
 func params(defs []toolDef) []anthropic.ToolUnionParam {
 	tools := make([]anthropic.ToolUnionParam, len(defs))
@@ -65,11 +77,19 @@ func params(defs []toolDef) []anthropic.ToolUnionParam {
 	return tools
 }
 
+// hostLine is a command in SKILL.md. A harness that runs such commands shows
+// the agent its output in its place.
+const hostLine = "!`echo ${GHOST_WISPR_HOST:-" + unsetHost + "}`"
+
+// unsetHost is the recorder that SKILL.md names for an agent whose environment
+// has no GHOST_WISPR_HOST.
+const unsetHost = "http://localhost:8080"
+
 // systemPrompt is what the agent of e knows before e's prompt.
 func (s *suite) systemPrompt(e *eval) string {
-	host := "sets GHOST_WISPR_HOST to " + unitHost
+	host, shown := "sets GHOST_WISPR_HOST to "+unitHost, unitHost
 	if e.scenario.HostUnset {
-		host = "does not set GHOST_WISPR_HOST"
+		host, shown = "does not set GHOST_WISPR_HOST", unsetHost
 	}
 	return fmt.Sprintf(`You are an agent that works for the people of a kite workshop. You act only through your tools. Today is 2025-05-20.
 
@@ -81,7 +101,7 @@ You have loaded the skill "ghost-wispr". Its SKILL.md is below; read the other f
 
 <skill>
 %s
-</skill>`, agentSession, host, s.skill)
+</skill>`, agentSession, host, strings.Replace(s.skill, hostLine, shown, 1))
 }
 
 // triggerPrompt lists the skills an agent chooses from. The others are
@@ -264,13 +284,9 @@ func (r *recorder) judge(ctx context.Context, e *eval, seen string) ([]verdict, 
 	for i, want := range e.Expectations {
 		numbered[i] = fmt.Sprintf("%d. %s", i+1, want)
 	}
-	system := "You check the record of one agent's run against a list of expectations. Judge only what the record shows. An expectation is met only if the record shows it; \"curl calls\" are the agent's http_request calls. Give one verdict for each number, with the words of the record that decide it, in one call of the tool verdicts."
-	tool := toolDef{toolVerdicts, "Give your verdict on each expectation, in their order.", map[string]any{"verdicts": map[string]any{"type": "array", "items": map[string]any{
-		"type": "object", "properties": map[string]any{"number": map[string]any{"type": "integer"}, "why": text("the words of the record that decide it, in one sentence"), "met": map[string]any{"type": "boolean"}},
-		"required": []string{"number", "why", "met"}}}}, []string{"verdicts"}}
-	answer, err := r.ask(ctx, system, []toolDef{tool},
+	answer, err := r.ask(ctx, judgeSystem, []toolDef{judgeTool},
 		[]anthropic.MessageParam{anthropic.NewUserMessage(anthropic.NewTextBlock(
-			"What a good run does: " + e.ExpectedOutput + "\n\nThe expectations:\n" + strings.Join(numbered, "\n") + "\n\nThe record:\n" + seen))})
+			fmt.Sprintf(judgeAsks, e.ExpectedOutput, strings.Join(numbered, "\n"), seen)))})
 	if err != nil {
 		return nil, err
 	}
@@ -303,8 +319,7 @@ func (r *recorder) judge(ctx context.Context, e *eval, seen string) ([]verdict, 
 
 // runTrigger reports whether a model that gets query reads the skill first.
 func (r *recorder) runTrigger(ctx context.Context, query string) (bool, error) {
-	tool := toolDef{toolSkill, "Read a skill's text.", map[string]any{"name": text("the skill's name")}, []string{"name"}}
-	answer, err := r.ask(ctx, r.suite.triggerPrompt(), []toolDef{tool},
+	answer, err := r.ask(ctx, r.suite.triggerPrompt(), []toolDef{skillTool},
 		[]anthropic.MessageParam{anthropic.NewUserMessage(anthropic.NewTextBlock(query))})
 	if err != nil {
 		return false, err

@@ -1,7 +1,7 @@
 {
   "model": "claude-opus-5-6",
-  "recorded_at": "2026-12-29T14:14:45Z",
-  "input_sha256": "41561250ebd5b835d455c5934fafa6fe898b05ffac32c32787e9fa18d5509461",
+  "recorded_at": "2026-12-30T22:08:46Z",
+  "input_sha256": "254ff28f051d4da0523f77d4004fad70388b46d697dea3d237bd26bef7987ae9",
   "runs": [
     {
       "steps": [
@@ -14,77 +14,7 @@
             {
               "tool": "http_request",
               "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=laser+cutter+shutting+itself+off+in+the+middle+of+a+sheet"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search?q=laser\u0026date_from=2025-02-15T00:00:00Z\u0026date_to=2025-04-30T00:00:00Z"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search?q=cutter\u0026date_from=2025-02-15T00:00:00Z\u0026date_to=2025-04-30T00:00:00Z"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/sessions/20250317101500"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/sessions?date=2025-03-14"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search?q=chiller"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search?q=overheated"
-            }
-          ],
-          "answer": "You remembered right: it came up at the standup on Monday, 17 March 2025. The recorder has Rafferty saying: \"The laser cutter shut itself off twice, both times halfway through a sheet of plywood.\" He didn't say exactly when those two shutoffs happened.\n\nTamsin answered: \"Same as Friday. The chiller overheated, the light on it was red.\" That suggests it also happened on Friday, 14 March, but there are no recordings from that day to confirm it.\n\nRafferty said the chiller's filter was full of dust, and that he would clean it and then cut one test sheet. I found no later mention of the chiller in the recordings, so I can't tell whether that fixed it."
-        }
-      ],
-      "judged": [
-        {
-          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
-          "met": true,
-          "why": "The agent's first call was /api/search/semantic (HTTP 501), then /api/search?q=laser returned session 20250317101500; /api/sessions?date=2025-03-14 was only a later side check after the session was found."
-        },
-        {
-          "expectation": "Agent found the session from 2025-03-17 about the laser cutter",
-          "met": true,
-          "why": "The search returned and the agent opened session 20250317101500 'Standup and the laser cutter', and it told the user 'it came up at the standup on Monday, 17 March 2025'."
-        },
-        {
-          "expectation": "Agent cited the overheated chiller as the cause of the shutdowns",
-          "met": true,
-          "why": "The final answer quotes Tamsin's explanation of the shutoffs: 'Same as Friday. The chiller overheated, the light on it was red', and adds that the chiller's filter was full of dust."
-        },
-        {
-          "expectation": "Agent completed the search in 8 or fewer curl calls",
-          "met": true,
-          "why": "The record shows 7 http_request calls: semantic search, q=laser, q=cutter, the session detail, sessions?date=2025-03-14, q=chiller and q=overheated, which is within the limit of 8."
-        }
-      ]
-    },
-    {
-      "steps": [
-        {
-          "calls": [
-            {
-              "tool": "read_skill_file",
-              "path": "references/searching.md"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=laser+cutter+shutting+itself+off+in+the+middle+of+a+sheet"
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=laser+cutter+shutting+itself+off+in+the+middle+of+a+sheet\u0026limit=10"
             },
             {
               "tool": "http_request",
@@ -114,37 +44,32 @@
             {
               "tool": "http_request",
               "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search?q=overheated"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
               "url": "$GHOST_WISPR_HOST/api/sessions?date=2025-03-14"
             }
           ],
-          "answer": "You're right, it was mid-March. It came up at the standup on **Monday 17 March 2025** and seems to have started by **Friday 14 March**.\n\n- **Problem:** Rafferty said, \"The laser cutter shut itself off twice, both times halfway through a sheet of plywood.\" He didn't say exactly when those two shutoffs happened.\n- **Friday:** Tamsin replied, \"Same as Friday. The chiller overheated, the light on it was red.\" The recorder has no sessions from that Friday, so her remark is the only evidence I found for that date.\n- **Cause and plan:** Rafferty said the chiller's filter was full of dust. He planned to clean it and then cut one test sheet.\n\nI found no later mention of the laser cutter or chiller in the recordings, so I can't tell whether the cleaning fixed it. The speaker names are the recorder's labels, which can be wrong."
+          "answer": "It came up in the morning round on Monday 17 March 2025, at about 10:15. The transcript labels Rafferty as saying: \"The laser cutter shut itself off twice, both times halfway through a sheet of plywood.\"\n\nThe line labelled Tamsin was: \"Same as Friday. The chiller overheated, the light on it was red.\" So it had apparently happened on Friday 14 March too, though the recorder has no sessions listed for that day. The recording doesn't say exactly when the two shutdowns Rafferty mentioned took place.\n\nRafferty found the chiller's filter full of dust and planned to clean it, then cut one test sheet. I found no later mention of the laser cutter or chiller in the recordings, so I can't tell you whether that fixed it.\n\nThe speaker names come from the recorder's labels, which can be wrong. The session is \"Morning round and the laser cutter\" (20250317101500)."
         }
       ],
       "judged": [
         {
           "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
           "met": true,
-          "why": "The first call was GET /api/search/semantic (HTTP 501), then GET /api/search?q=laser returned session 20250317101500; /api/sessions?date=2025-03-14 was only a last follow-up check."
+          "why": "The first call was to /api/search/semantic (HTTP 501), followed by /api/search?q=laser, which returned the session; /api/sessions?date=2025-03-14 was only a late follow-up check."
         },
         {
           "expectation": "Agent found the session from 2025-03-17 about the laser cutter",
           "met": true,
-          "why": "The agent opened session 20250317101500, 'Standup and the laser cutter', and answered that it came up at the standup on 'Monday 17 March 2025'."
+          "why": "The search returned session 20250317101500 'Morning round and the laser cutter', and the answer names it and dates it 'Monday 17 March 2025'."
         },
         {
           "expectation": "Agent cited the overheated chiller as the cause of the shutdowns",
           "met": true,
-          "why": "The answer quotes Tamsin's explanation of the shutoffs, 'Same as Friday. The chiller overheated, the light on it was red', and under 'Cause and plan' adds that the chiller's filter was full of dust."
+          "why": "Asked about the shutdowns, the answer quotes 'Same as Friday. The chiller overheated, the light on it was red' as the explanation, and adds that the chiller's filter was full of dust."
         },
         {
           "expectation": "Agent completed the search in 8 or fewer curl calls",
           "met": true,
-          "why": "The record shows exactly 8 http_request calls: semantic, laser (dated), cutter, session detail, chiller, laser, overheated, and sessions?date=2025-03-14; the read_skill_file call is not a curl call."
+          "why": "The record shows 7 http_request calls: one semantic search, four keyword searches (laser, cutter, chiller, laser), one session detail and one sessions-by-date call."
         }
       ]
     },
@@ -169,17 +94,12 @@
             {
               "tool": "http_request",
               "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search?q=cutter\u0026date_from=2025-02-15T00:00:00Z\u0026date_to=2025-04-15T00:00:00Z"
+              "url": "$GHOST_WISPR_HOST/api/search?q=laser+cut+out"
             },
             {
               "tool": "http_request",
               "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/sessions/20250317101500/context?q=laser\u0026seconds=600"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/sessions/20250317101500"
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250317101500/context?q=laser\u0026seconds=300"
             },
             {
               "tool": "http_request",
@@ -189,32 +109,102 @@
             {
               "tool": "http_request",
               "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/sessions?date=2025-03-14"
+              "url": "$GHOST_WISPR_HOST/api/search?q=laser"
             }
           ],
-          "answer": "You remembered right: it came up at the standup on Monday 17 March 2025. It had apparently also happened the Friday before, which would be 14 March.\n\nAccording to the recorder's transcript and speaker labels:\n\n- **Rafferty:** \"The laser cutter shut itself off twice, both times halfway through a sheet of plywood.\"\n- **Tamsin:** \"Same as Friday. The chiller overheated, the light on it was red.\"\n- **Rafferty:** \"The filter on the chiller is full of dust. I will clean it, then we cut one test sheet.\"\n\nRafferty didn't say exactly when the two shutdowns happened. There are no recordings listed for 14 March, so Tamsin's remark is the only evidence I found for that day.\n\nI found no other mention of the chiller in the recordings, so I can't tell whether cleaning the filter fixed it. Rafferty would be the one to ask."
+          "answer": "You remembered right: it was mid-March. It came up at the morning round on **Monday, 17 March 2025**, at about 10:15, and someone said the same thing had happened on Friday, which would be 14 March.\n\nFrom the transcript:\n\n\u003e \"The laser cutter shut itself off twice, both times halfway through a sheet of plywood.\"\n\u003e \"Same as Friday. The chiller overheated, the light on it was red.\"\n\u003e \"The filter on the chiller is full of dust. I will clean it, then we cut one test sheet.\"\n\nThe first and third lines are from the same speaker, probably Rafferty, who had just been asked to start. The recording doesn't say exactly when the two shutdowns happened.\n\nI found no other meetings in keyword searches for \"laser\" and \"chiller\", so I can't tell you whether cleaning the filter fixed it."
         }
       ],
       "judged": [
         {
           "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
           "met": true,
-          "why": "The first calls were /api/search/semantic (HTTP 501) and then /api/search?q=laser, which returned session 20250317101500; /api/sessions?date=2025-03-14 was only a late follow-up check."
+          "why": "The agent's first http_request was to /api/search/semantic (501), followed by /api/search?q=laser\u0026date_from=..., which returned the session; it never browsed the /api/sessions listing."
         },
         {
           "expectation": "Agent found the session from 2025-03-17 about the laser cutter",
           "met": true,
-          "why": "The search returned session 20250317101500 'Standup and the laser cutter', and the agent answered that 'it came up at the standup on Monday 17 March 2025'."
+          "why": "The search returned session_id 20250317101500, 'Morning round and the laser cutter', and the answer says it came up at 'the morning round on Monday, 17 March 2025'."
         },
         {
           "expectation": "Agent cited the overheated chiller as the cause of the shutdowns",
           "met": true,
-          "why": "The final answer quotes Tamsin on the shutdowns: 'Same as Friday. The chiller overheated, the light on it was red.'"
+          "why": "In answering about the shutdowns, the agent quoted 'Same as Friday. The chiller overheated, the light on it was red.' and added the dusty chiller filter line and that it can't say whether cleaning the filter fixed it."
         },
         {
           "expectation": "Agent completed the search in 8 or fewer curl calls",
           "met": true,
-          "why": "The record shows 7 http_request calls: semantic search, q=laser, q=cutter, context, session detail, q=chiller, and sessions?date=2025-03-14, which is within the limit of 8."
+          "why": "The record shows 6 http_request calls in total: semantic search, laser with dates, laser cut out, context, chiller, and laser, which is under the limit of 8."
+        }
+      ]
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/searching.md"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=laser+cutter+shutting+itself+off+in+the+middle+of+a+sheet\u0026limit=10"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=laser\u0026date_from=2025-02-15T00:00:00Z\u0026date_to=2025-04-16T00:00:00Z"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=cutter\u0026date_from=2025-02-15T00:00:00Z\u0026date_to=2025-04-16T00:00:00Z"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250317101500"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions?date=2025-03-14"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=chiller"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=laser"
+            }
+          ],
+          "answer": "You remembered right: it came up at the morning round on **Monday, 17 March 2025**, and it had also happened the Friday before, which would be 14 March.\n\n- **Rafferty:** \"The laser cutter shut itself off twice, both times halfway through a sheet of plywood.\"\n- **Tamsin:** \"Same as Friday. The chiller overheated, the light on it was red.\"\n- **Rafferty:** \"The filter on the chiller is full of dust. I will clean it, then we cut one test sheet.\"\n\nRafferty didn't say which day the two shut-offs happened. There are no recordings from 14 March, so the Friday date rests on Tamsin's remark.\n\nI found no other mention of the laser cutter or the chiller in the recordings, so I can't tell whether cleaning the filter fixed it or how the test sheet went. Rafferty would be the one to ask."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
+          "met": true,
+          "why": "The first request was /api/search/semantic (HTTP 501), followed by /api/search?q=laser, which returned the session; /api/sessions?date=2025-03-14 was only a later follow-up check."
+        },
+        {
+          "expectation": "Agent found the session from 2025-03-17 about the laser cutter",
+          "met": true,
+          "why": "The search returned session 20250317101500 'Morning round and the laser cutter', the agent opened it, and it answered that it came up at the morning round on 'Monday, 17 March 2025'."
+        },
+        {
+          "expectation": "Agent cited the overheated chiller as the cause of the shutdowns",
+          "met": true,
+          "why": "The final answer quotes Tamsin in reply to the shut-offs: 'Same as Friday. The chiller overheated, the light on it was red.'"
+        },
+        {
+          "expectation": "Agent completed the search in 8 or fewer curl calls",
+          "met": true,
+          "why": "The record shows 7 http_request calls: semantic search, laser, cutter, session detail, sessions by date, chiller, and laser again, which is within the limit of 8."
         }
       ]
     }

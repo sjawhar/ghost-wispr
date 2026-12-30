@@ -1,14 +1,17 @@
 package main
 
 import (
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/sjawhar/ghost-wispr/internal/audio/audiotest"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
@@ -19,11 +22,12 @@ const (
 
 // TestMain silences the unit, which logs each store it opens and each read it
 // serves, and lets its stores skip their flushes: no store here outlives its
-// test, and a busy disk makes the flushes of opening one slow.
+// test, and a busy disk makes the flushes of opening one slow. The unit's
+// server links the microphone's code, so audiotest.Main runs the tests.
 func TestMain(m *testing.M) {
 	storage.SkipFlushesForTests()
 	slog.SetDefault(slog.New(slog.DiscardHandler))
-	os.Exit(m.Run())
+	audiotest.Main(m)
 }
 
 func loadSuite(t *testing.T) *suite {
@@ -53,6 +57,15 @@ func eachEval(t *testing.T, s *suite, check func(*testing.T, *eval)) {
 // build's API. An eval with no recorded run fails: nothing was measured.
 func TestTheSkillsEvalsPass(t *testing.T) {
 	s := loadSuite(t)
+	files, err := filepath.Glob(filepath.Join(runsDir, "eval-*.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range files {
+		if !slices.ContainsFunc(s.evals, func(e eval) bool { return path == runFile(runsDir, e.ID) }) {
+			t.Errorf("%s holds runs of an eval that evals.json does not hold: delete it", path)
+		}
+	}
 	var graded atomic.Int64
 	eachEval(t, s, func(t *testing.T, e *eval) {
 		for _, problem := range s.gradeEval(t.TempDir(), e) {
@@ -91,7 +104,15 @@ func TestAChangedExpectedAnswerFails(t *testing.T) {
 		if len(s.grade(e, replays)) > 0 {
 			t.Fatal("UNKNOWN: the eval fails unchanged, so no change of it was tested")
 		}
-		for name, change := range truthChanges(e) {
+		changesOf := truthChanges(e)
+		// Another search's meeting contradicts nothing in the meeting set: only
+		// the runs can refuse it.
+		for i := range s.evals {
+			if o := &s.evals[i]; o.ID != e.ID && e.Truth.Sends == nil && o.Truth.Sends == nil {
+				changesOf["the meeting of "+o.name()] = func(e *eval) { e.Truth = o.Truth }
+			}
+		}
+		for name, change := range changesOf {
 			changes.Add(1)
 			changed := e.clone()
 			change(&changed)
@@ -134,11 +155,24 @@ func truthChanges(e *eval) map[string]func(*eval) {
 		changes["answer name "+e.Truth.AnswerNames[i]] = func(e *eval) { e.Truth.AnswerNames[i] = "submarine" }
 	}
 	if e.Truth.Sends != nil {
-		changes["one more message sent"] = func(e *eval) { e.Truth.Sends = append(e.Truth.Sends, "LEAVE") }
+		changes["one more message sent"] = func(e *eval) {
+			last := len(e.Truth.Sends) - 1
+			e.Truth.Sends[last] = append(e.Truth.Sends[last], "LEAVE")
+		}
 		changes["one more line read"] = func(e *eval) { e.Truth.LinesRead = append(e.Truth.LinesRead, "One more line.") }
 	}
-	if len(e.Truth.Sends) > 0 {
-		changes["one message less"] = func(e *eval) { e.Truth.Sends = e.Truth.Sends[1:] }
+	for i, sends := range e.Truth.Sends {
+		if len(sends) == 0 {
+			continue
+		}
+		changes[fmt.Sprintf("the message of step %d gone", i+1)] = func(e *eval) { e.Truth.Sends[i] = nil }
+		if len(e.Truth.Sends) > 1 {
+			changes[fmt.Sprintf("the message of step %d at another step", i+1)] = func(e *eval) {
+				other := (i + 1) % len(e.Truth.Sends)
+				e.Truth.Sends[other] = append(e.Truth.Sends[other], e.Truth.Sends[i]...)
+				e.Truth.Sends[i] = nil
+			}
+		}
 	}
 	if len(e.Truth.LinesRead) > 0 {
 		changes["one line less"] = func(e *eval) { e.Truth.LinesRead = e.Truth.LinesRead[1:] }
@@ -198,8 +232,17 @@ func TestNoRecordedRunIsUnknown(t *testing.T) {
 	if problems := s.gradeTriggers(); !unknown(problems) {
 		t.Errorf("trigger queries with no run give %q, want UNKNOWN", problems)
 	}
-	if _, err := readSuite(t.TempDir(), runsDir); err == nil {
-		t.Error("a skill directory with no evals loads")
+	for file, empty := range map[string]string{"evals.json": `{"skill_name": "ghost-wispr", "evals": []}`, "trigger-evals.json": `[]`} {
+		dir := t.TempDir()
+		if err := os.CopyFS(dir, os.DirFS(skillDir)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "evals", file), []byte(empty), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readSuite(dir, runsDir); err == nil || !unknown([]string{err.Error()}) {
+			t.Errorf("a skill with an empty %s gives %v, want UNKNOWN", file, err)
+		}
 	}
 }
 
@@ -228,9 +271,10 @@ func TestEachPointerNamesTheMeetingsLines(t *testing.T) {
 				p.read = unitHost + p.read
 			}
 			status, body := u.request(http.MethodGet, p.read)
-			lines := u.rangeLines(p.read, status, body)
-			if len(lines) != p.lines || p.lines == 0 {
-				t.Errorf("%s step %d: the pointer names %d lines, its address answers %q", e.name(), n+1, p.lines, lines)
+			lines := u.linesRead(p.read, status, body, true)
+			// Only a last pointer can name no lines.
+			if status != http.StatusOK || len(lines) != p.lines || (p.lines == 0 && !p.ended) {
+				t.Errorf("%s step %d: the pointer names %d lines, its address answers %d with %q", e.name(), n+1, p.lines, status, lines)
 			}
 		}
 		u.close()

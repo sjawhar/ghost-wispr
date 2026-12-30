@@ -1287,9 +1287,11 @@ holds what an agent with the skill must do: `evals.json` has prompts, the messag
 and the expected results, over the invented meetings in `evals/files`, and `trigger-evals.json` has
 the requests that must load the skill, or must not. CI calls no model. It grades the model runs
 committed in `tools/skillevals/testdata/runs` against the evals, and fails when a run misses what an
-eval expects, when an eval has no run, when a run is of another model than the command's default, or
-when the skill (`SKILL.md` or a file in `references/`) or an eval's prompt, messages or meetings
-changed after its runs were recorded. Record them again with a model:
+eval expects, when an eval or a request has fewer than three runs, when a run is of another model than
+the command's default, when runs belong to no eval or request, or when something that the model or its
+judge read changed after the runs were recorded: the skill (`SKILL.md` or a file in `references/`), an
+eval's prompt, messages, meetings, expected output or expectations, or the command's own prompts and
+tools. Record them again with a model:
 
 ```bash
 # ANTHROPIC_BASE_URL and ANTHROPIC_AUTH_TOKEN, or ANTHROPIC_API_KEY, name the model provider.

@@ -190,7 +190,6 @@ func fill(store *storage.SQLiteStore, w *workshop) error {
 		if err := store.CreateSession(m.SessionID, at); err != nil {
 			return err
 		}
-		var transcript strings.Builder
 		for n, l := range m.Lines {
 			start := float64(6 * n)
 			at = at.Add(6 * time.Second)
@@ -198,15 +197,16 @@ func fill(store *storage.SQLiteStore, w *workshop) error {
 			if err := store.AppendSegment(m.SessionID, segment); err != nil {
 				return err
 			}
-			transcript.WriteString(segment.SpeakerLine() + "\n")
 		}
 		if err := store.EndSession(m.SessionID, at, "", ""); err != nil {
 			return err
 		}
 		// The search reads the canonical transcript, which a refinement or a
 		// summary writes; the evals' unit runs neither.
-		if _, err := store.DB().Exec(`UPDATE sessions SET title = ?, speaker_names = ?, canonical_transcript = ? WHERE id = ?`,
-			m.Title, string(names), transcript.String(), m.SessionID); err != nil {
+		if _, _, err := store.Canonicalize(m.SessionID); err != nil {
+			return err
+		}
+		if _, err := store.DB().Exec(`UPDATE sessions SET title = ?, speaker_names = ? WHERE id = ?`, m.Title, string(names), m.SessionID); err != nil {
 			return err
 		}
 	}
@@ -266,17 +266,29 @@ func (u *unit) request(method, address string) (status int, body string) {
 	return w.Code, w.Body.String()
 }
 
-// rangeLines is the words in the answer to a GET of address when that asks for
-// a range of the live meeting, as a pointer does. It is none for any other
-// request, such as a look at the whole session for its refinement.
-func (u *unit) rangeLines(address string, status int, body string) []string {
-	_, query, _ := strings.Cut(address, "?")
+// linesRead is the words in the answer to a GET of address when that asks for
+// a range of the live meeting, as a pointer does. After a pointer (pointed)
+// it is also those of the other routes to the lines, which would read them a
+// second time; before one, an agent may look at what the meeting says. It is
+// none for a look at the session itself, which holds the final words.
+func (u *unit) linesRead(address string, status int, body string, pointed bool) []string {
+	path, query, _ := strings.Cut(address, "?")
 	bounds, err := url.ParseQuery(query)
-	if err != nil || !bounds.Has("since") || !strings.Contains(address, "/api/sessions/"+u.liveID+"/segments?") {
+	if err != nil || status != http.StatusOK {
 		return nil
 	}
 	var segments []transcribe.Segment
-	if status != http.StatusOK || json.Unmarshal([]byte(body), &segments) != nil {
+	switch {
+	case strings.HasSuffix(path, "/api/sessions/"+u.liveID+"/segments") && (pointed || bounds.Has("since")):
+		err = json.Unmarshal([]byte(body), &segments)
+	case strings.HasSuffix(path, "/api/sessions/current/transcript") && pointed:
+		var current struct {
+			Segments []transcribe.Segment `json:"segments"`
+		}
+		err = json.Unmarshal([]byte(body), &current)
+		segments = current.Segments
+	}
+	if err != nil {
 		return nil
 	}
 	var lines []string

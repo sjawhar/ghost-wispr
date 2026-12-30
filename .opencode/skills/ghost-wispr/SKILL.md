@@ -9,7 +9,7 @@ Always-on transcription appliance. Query it as a knowledge base via REST.
 
 **Host**: !`echo ${GHOST_WISPR_HOST:-http://localhost:8080}`
 
-The recorder's address is the value of `GHOST_WISPR_HOST`, or `http://localhost:8080` when that variable is not set. The files below write the address as `$GHOST_WISPR_HOST`. When `GHOST_WISPR_HOST` is not set, use `http://localhost:8080` in place of `$GHOST_WISPR_HOST`. A pointer to new lines carries its own address: `references/live-meetings.md` says how to use it.
+The recorder's address is the value of `GHOST_WISPR_HOST`, or `http://localhost:8080` when that variable is not set. The files below write the address as `$GHOST_WISPR_HOST`. When `GHOST_WISPR_HOST` is not set, use `http://localhost:8080` in place of `$GHOST_WISPR_HOST`, except for a meeting that you joined. Each pointer to its new lines carries its own address: `references/live-meetings.md` says how to use it.
 
 ## Read the file for your task
 

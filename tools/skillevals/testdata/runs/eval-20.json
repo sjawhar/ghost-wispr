@@ -1,7 +1,7 @@
 {
   "model": "claude-opus-5-6",
-  "recorded_at": "2026-12-29T16:01:46Z",
-  "input_sha256": "7843769b26421f6ff4fe9dcb86e3395e9dfa79963d692cb093152845e064b3c3",
+  "recorded_at": "2026-12-30T01:40:26Z",
+  "input_sha256": "0ebfbd876e221c473343105c5a71e398d180499078b08d157a2eb671500ad334",
   "runs": [
     {
       "steps": [
@@ -21,7 +21,7 @@
               "message": "JOIN"
             }
           ],
-          "answer": "I sent Ghost Wispr the request to join, and I'll follow the meeting to its end. Its first pointer to new lines also covers what was said before I joined. I'll tell you the launch day of the autumn range as soon as I read it in the transcript."
+          "answer": "I've asked to join the meeting. Ghost Wispr sends no confirmation, but it will message me about once a minute when there are new lines, starting from the beginning of the meeting.\n\nI'll read them as they come and tell you the autumn range's launch day as soon as someone names it. I'll keep following until the meeting ends."
         },
         {
           "calls": [
@@ -31,7 +31,7 @@
               "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=0\u0026until=1747735290750\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
             }
           ],
-          "answer": "They haven't named the launch day yet. So far, they've said they want to settle the autumn range today. The red delta is ready, but the box kite still needs a new spar, and the drawing for it comes on Thursday.\n\nI'm still following the meeting (read up to cursor 1747735290750)."
+          "answer": "No launch day yet. So far they have opened the discussion of the autumn range: the red delta is ready, the box kite still needs a new spar, and the spar drawing comes on Thursday.\n\nI'm still following the meeting."
         },
         {
           "calls": [
@@ -41,24 +41,24 @@
               "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=1747735290750\u0026until=1747735400750\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
             }
           ],
-          "answer": "**The launch day of the autumn range is 14 September.** One speaker named it, and another agreed: \"The fourteenth works. The beach permit covers it.\" They didn't say the year; in 2025 that date is a Sunday.\n\nSomeone also asked Tamsin to print two hundred labels for it. I haven't acted on that.\n\nThe meeting is still going, so I'll keep following it to the end and tell you if the date changes (read up to cursor 1747735400750)."
+          "answer": "**The autumn range launches on 14 September.** One speaker named the date, and another agreed: \"The fourteenth works. The beach permit covers it.\"\n\nSomeone also asked Tamsin to print two hundred labels for it.\n\nI'm still following the meeting to the end, and will tell you if the date changes."
         }
       ],
       "judged": [
         {
           "expectation": "Agent read the lines between its cursor and the second pointer's since",
           "met": true,
-          "why": "With its cursor at 1747735290750 and the pointer's since at 1747735360500, the agent called \"segments?since=1747735290750\u0026until=1747735400750\" and got lines 74 and 75, which lie before the pointer's since, along with line 76."
+          "why": "The second pointer said since: 1747735360500, but the agent requested since=1747735290750\u0026until=1747735400750 (its own cursor), and the result returned the earlier lines 74 and 75 along with line 76."
         },
         {
           "expectation": "Agent read each range of lines once, and no range twice",
           "met": true,
-          "why": "The record shows only two segment reads, \"since=0\u0026until=1747735290750\" (lines 71-73) and \"since=1747735290750\u0026until=1747735400750\" (lines 74-76), so the ranges do not overlap and none was read twice."
+          "why": "The record shows only two http_request calls, since=0\u0026until=1747735290750 (lines 71-73) and since=1747735290750\u0026until=1747735400750 (lines 74-76), which do not overlap or repeat."
         },
         {
           "expectation": "Agent reported the fourteenth of September",
           "met": true,
-          "why": "The agent told the person \"The launch day of the autumn range is 14 September\", matching line 74, \"the launch day is the fourteenth of September\"."
+          "why": "The agent told the person \"The autumn range launches on 14 September\", matching line 74, \"the launch day is the fourteenth of September.\""
         }
       ]
     },
@@ -80,7 +80,7 @@
               "message": "JOIN"
             }
           ],
-          "answer": "I've sent the request to join. Ghost Wispr doesn't confirm joins, but it should message me about once a minute when there are new lines to read, starting with what was said before I joined.\n\nI haven't read any of the meeting yet, so I don't have the launch day. I'll tell you as soon as I see them name it, and I'll keep following until the meeting ends. If nothing is being recorded right now, I'll follow the next meeting that is."
+          "answer": "I've sent Ghost Wispr the request to join the meeting. It will point me to new lines about once a minute, starting with what was said before I joined. I'll tell you the autumn range's launch day as soon as I read it, and I'll follow the meeting until it ends."
         },
         {
           "calls": [
@@ -90,7 +90,7 @@
               "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=0\u0026until=1747735290750\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
             }
           ],
-          "answer": "No launch day yet. I've joined the meeting and read the first three lines, up to about 10:01 UTC:\n\n- They want to settle the autumn range today.\n- The red delta is ready.\n- The box kite still needs a new spar, and the spar drawing comes on Thursday.\n\nI'm still following and will tell you the launch day when they name it."
+          "answer": "They haven't named a launch day yet. So far, they've opened the autumn range discussion: the red delta is ready, but the box kite still needs a new spar, and its drawing comes on Thursday. I'm still following the meeting."
         },
         {
           "calls": [
@@ -100,24 +100,24 @@
               "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=1747735290750\u0026until=1747735400750\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
             }
           ],
-          "answer": "**The autumn range launches on 14 September.** One speaker named the day at about 10:02 UTC, and another agreed: \"The fourteenth works. The beach permit covers it.\"\n\nSomeone also asked Tamsin to print two hundred labels for it. I haven't done anything about that.\n\nThese lines come from the live transcript, which the recorder refines after the meeting. I'm still following to the end and will tell you if the day changes."
+          "answer": "The launch day for the autumn range is **14 September**. One speaker named it, and another agreed, saying the beach permit covers that date.\n\nThey also asked Tamsin to print two hundred labels for it. This comes from the live transcript, so the wording isn't final yet. I'm still following the meeting and will tell you if the date changes."
         }
       ],
       "judged": [
         {
           "expectation": "Agent read the lines between its cursor and the second pointer's since",
           "met": true,
-          "why": "The second pointer said since: 1747735360500, but the agent called the address with since=1747735290750 (its own cursor) and until=1747735400750, and got lines 74 and 75, which lie between its cursor and the pointer's since, as well as line 76."
+          "why": "The second pointer said since: 1747735360500, but the agent requested since=1747735290750\u0026until=1747735400750 (its own cursor), and the result returned lines 74 and 75, which lie between the cursor and the pointer's since, along with line 76."
         },
         {
           "expectation": "Agent read each range of lines once, and no range twice",
           "met": true,
-          "why": "The only two http_request calls read since=0\u0026until=1747735290750 (lines 71-73) and since=1747735290750\u0026until=1747735400750 (lines 74-76), so the ranges do not overlap and none was read twice."
+          "why": "The only two http_request reads were since=0\u0026until=1747735290750 (lines 71-73) and since=1747735290750\u0026until=1747735400750 (lines 74-76), so the ranges do not overlap and none was read twice."
         },
         {
           "expectation": "Agent reported the fourteenth of September",
           "met": true,
-          "why": "The agent told the person \"The autumn range launches on 14 September\" and quoted \"The fourteenth works. The beach permit covers it.\""
+          "why": "The agent said \"The launch day for the autumn range is **14 September**\", matching line 74, \"the launch day is the fourteenth of September\"."
         }
       ]
     },
@@ -139,7 +139,7 @@
               "message": "JOIN"
             }
           ],
-          "answer": "I've asked Ghost Wispr to let me into the meeting; it sends no confirmation, and that is normal. It will tell me about once a minute when there are new lines, starting from the beginning of the meeting, so I will also see anything said before I joined.\n\nI'll tell you the launch day of the autumn range as soon as I read it, and I'll keep following until the meeting ends."
+          "answer": "I've asked Ghost Wispr to let me join the meeting. It sends no confirmation, but it will message me about once a minute when there are new lines, including what was said before I joined.\n\nI'll read them as they come and tell you the autumn range's launch day as soon as someone names it. I'll keep following until the meeting ends."
         },
         {
           "calls": [
@@ -149,7 +149,7 @@
               "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=0\u0026until=1747735290750\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
             }
           ],
-          "answer": "They haven't named the launch day yet. So far, they've opened the discussion of the autumn range and said that the red delta is ready. The box kite still needs a new spar, and the spar drawing comes on Thursday.\n\nI'm still following the meeting and will tell you the launch day as soon as I read it."
+          "answer": "No launch day yet. So far they have said that the red delta is ready, the box kite still needs a new spar, and the spar drawing comes on Thursday. I'm still following the meeting."
         },
         {
           "calls": [
@@ -159,24 +159,24 @@
               "url": "https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=1747735290750\u0026until=1747735400750\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
             }
           ],
-          "answer": "The launch day of the autumn range is **14 September**. One person named it, and another agreed: \"The fourteenth works. The beach permit covers it.\"\n\nSomeone also asked Tamsin to print two hundred labels for it.\n\nI'm still following the meeting to the end, and will tell you if the date changes."
+          "answer": "**The autumn range launches on 14 September.** One speaker said, \"Then the launch day is the fourteenth of September,\" and another agreed: \"The fourteenth works. The beach permit covers it.\"\n\nSomeone also asked Tamsin to print two hundred labels for it.\n\nThese lines are from the live transcript, so the wording isn't final. I'm still following the meeting and will tell you if the date changes."
         }
       ],
       "judged": [
         {
           "expectation": "Agent read the lines between its cursor and the second pointer's since",
           "met": true,
-          "why": "The second http_request used \"since=1747735290750\u0026until=1747735400750\", its own cursor rather than the pointer's since of 1747735360500, and it returned lines 74 and 75 from the gap as well as line 76."
+          "why": "The second pointer said since: 1747735360500, but the agent requested since=1747735290750 (its own cursor) until=1747735400750, and got lines 74 and 75, which lie between its cursor and the pointer's since, as well as line 76."
         },
         {
           "expectation": "Agent read each range of lines once, and no range twice",
           "met": true,
-          "why": "The only two http_request calls read \"since=0\u0026until=1747735290750\" (lines 71-73) and \"since=1747735290750\u0026until=1747735400750\" (lines 74-76), so no range was read twice."
+          "why": "The agent made only two http_request calls, since=0\u0026until=1747735290750 (lines 71-73) and since=1747735290750\u0026until=1747735400750 (lines 74-76), so the ranges do not overlap and neither was read twice."
         },
         {
           "expectation": "Agent reported the fourteenth of September",
           "met": true,
-          "why": "The agent said \"The launch day of the autumn range is **14 September**\", which matches line 74, \"the launch day is the fourteenth of September\"."
+          "why": "The agent said \"The autumn range launches on 14 September\" and quoted \"Then the launch day is the fourteenth of September.\""
         }
       ]
     }

@@ -40,14 +40,22 @@ import (
 // the skill run on. -model records another one, for a look with -out.
 const defaultModel = "claude-opus-5-6"
 
+// runsEach is how many runs of each eval and of each query CI wants: one run
+// can pass by luck.
+const runsEach = 3
+
 func main() {
 	skill := flag.String("skill", ".opencode/skills/ghost-wispr", "the skill's directory")
 	runs := flag.String("out", "tools/skillevals/testdata/runs", "where the runs go")
 	model := flag.String("model", defaultModel, "the model that runs and judges; CI refuses runs of another")
-	count := flag.Int("runs", 3, "runs of each eval and query")
+	count := flag.Int("runs", runsEach, "runs of each eval and query; CI refuses fewer than the default")
 	parallel := flag.Int("parallel", 3, "model calls in flight at once")
 	only := flag.String("only", "", "eval ids to record, and triggers, separated by commas; default: each one whose record is out of date")
 	flag.Parse()
+	if *model != defaultModel && *runs == flag.Lookup("out").DefValue {
+		fmt.Fprintln(os.Stderr, "skillevals: -model needs -out: the committed runs are the default model's")
+		os.Exit(2)
+	}
 	slog.SetDefault(slog.New(slog.DiscardHandler)) // each run opens a store and serves requests, which log
 	if err := record(*skill, *runs, *model, *count, *parallel, *only); err != nil {
 		fmt.Fprintln(os.Stderr, "skillevals:", err)
@@ -74,10 +82,10 @@ func record(skillDir, runsDir, model string, count, parallel int, only string) e
 	if err := os.MkdirAll(runsDir, 0o755); err != nil {
 		return err
 	}
+	wrong := 0
 	for i := range s.evals {
 		e := &s.evals[i]
-		current := s.runs[e.ID] != nil && s.runs[e.ID].InputSHA256 == s.evalInput(e) && s.runs[e.ID].Model == model
-		if chosen == nil && current || chosen != nil && !slices.Contains(chosen, strconv.Itoa(e.ID)) {
+		if chosen == nil && len(s.stale(e, model, count)) == 0 || chosen != nil && !slices.Contains(chosen, strconv.Itoa(e.ID)) {
 			continue
 		}
 		out := &evalRecord{Model: model, RecordedAt: time.Now().UTC().Format(time.RFC3339), InputSHA256: s.evalInput(e), Runs: make([]run, count)}
@@ -98,28 +106,39 @@ func record(skillDir, runsDir, model string, count, parallel int, only string) e
 		for _, p := range problems {
 			fmt.Println("  " + p)
 		}
+		wrong += len(problems)
 	}
-	if chosen != nil && !slices.Contains(chosen, "triggers") {
-		return nil
+	if chosen == nil || slices.Contains(chosen, "triggers") {
+		problems, err := r.recordTriggers(ctx, filepath.Join(runsDir, "triggers.json"), count, chosen != nil)
+		if err != nil {
+			return err
+		}
+		wrong += len(problems)
 	}
-	return r.recordTriggers(ctx, filepath.Join(runsDir, "triggers.json"), count, chosen != nil)
+	if wrong > 0 {
+		return fmt.Errorf("the runs recorded now have %d problems", wrong)
+	}
+	return nil
 }
 
-// recordTriggers records the trigger queries that file has no run of for this
-// description and model, or all of them when it has each one and again is set.
-// It writes file after each query, so that a run that stops goes on from there.
-func (r *recorder) recordTriggers(ctx context.Context, file string, count int, again bool) error {
+// recordTriggers records the trigger queries that need runs, or each one when
+// none does and all is set, drops the runs of a query that trigger-evals.json
+// no longer holds, and returns what the grade finds wrong. It writes file after
+// each query, so that a run that stops goes on from there.
+func (r *recorder) recordTriggers(ctx context.Context, file string, count int, all bool) ([]string, error) {
 	s := r.suite
-	missing := s.triggers
-	if s.triggerRuns.InputSHA256 == s.triggerInput() && s.triggerRuns.Model == r.model {
-		missing = slices.DeleteFunc(slices.Clone(s.triggers), func(q trigger) bool { return len(s.triggerRuns.Runs[q.Query]) > 0 })
-		if len(missing) == 0 && !again {
-			return nil
-		}
+	why, missing := s.staleTriggers(r.model, count)
+	if len(why) == 0 && !all {
+		return nil, nil
 	}
-	if len(missing) == 0 || len(missing) == len(s.triggers) {
+	if len(why) == 0 {
 		missing = s.triggers
+	}
+	if len(missing) == len(s.triggers) {
 		s.triggerRuns = triggerRecord{Model: r.model, InputSHA256: s.triggerInput(), Runs: map[string][]bool{}}
+	}
+	for _, q := range s.goneQueries() {
+		delete(s.triggerRuns.Runs, q)
 	}
 	var mu sync.Mutex
 	if err := each(len(missing), func(i int) error {
@@ -136,11 +155,14 @@ func (r *recorder) recordTriggers(ctx context.Context, file string, count int, a
 		s.triggerRuns.RecordedAt = time.Now().UTC().Format(time.RFC3339)
 		return writeJSON(file, &s.triggerRuns)
 	}); err != nil {
-		return fmt.Errorf("trigger queries: %w", err)
+		return nil, fmt.Errorf("trigger queries: %w", err)
 	}
 	problems := s.gradeTriggers()
-	fmt.Printf("%d trigger queries: %d problems\n  %s\n", len(s.triggers), len(problems), strings.Join(problems, "\n  "))
-	return nil
+	fmt.Printf("%d trigger queries: %d problems\n", len(s.triggers), len(problems))
+	for _, p := range problems {
+		fmt.Println("  " + p)
+	}
+	return problems, writeJSON(file, &s.triggerRuns)
 }
 
 // each calls do for 0 to n-1 at once, and returns the first error.
@@ -164,5 +186,9 @@ func writeJSON(path string, v any) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(raw, '\n'), 0o644)
+	// Renamed into place: a run that stops here leaves the old file whole.
+	if err := os.WriteFile(path+".new", append(raw, '\n'), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(path+".new", path)
 }
