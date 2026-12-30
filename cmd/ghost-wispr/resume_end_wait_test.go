@@ -88,31 +88,53 @@ func (*lifecycleEvents) BroadcastSessionComponentStatus(_, _, _, _ string) {}
 
 // sessionsSeen samples the current meeting, as GET /api/status reads it
 // (active_session_id), every millisecond until stop is called, and returns
-// each change it saw. It stops at the test's end at the latest.
-func sessionsSeen(t *testing.T, manager *session.Manager) (stop func() []string) {
-	done := make(chan struct{})
+// each change it saw. stop reads the current meeting once more as it stops,
+// so the meeting current then is always the last one seen, and saw waits
+// until the sampler has read meeting id: a busy host can run the sampler
+// late, and a test that holds a meeting current until it was read cannot
+// miss it. It stops at the test's end at the latest.
+func sessionsSeen(t *testing.T, manager *session.Manager) (saw func(id string), stop func() []string) {
+	var mu sync.Mutex
 	var seen []string
+	read := func() {
+		id, _ := manager.ActiveSession()
+		mu.Lock()
+		defer mu.Unlock()
+		if len(seen) == 0 || seen[len(seen)-1] != id {
+			seen = append(seen, id)
+		}
+	}
+	done := make(chan struct{})
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
 		for {
-			if id, _ := manager.ActiveSession(); len(seen) == 0 || seen[len(seen)-1] != id {
-				seen = append(seen, id)
-			}
+			read()
 			select {
 			case <-done:
+				read()
 				return
 			case <-time.After(time.Millisecond):
 			}
 		}
 	}()
+	saw = func(id string) {
+		t.Helper()
+		waitUntil(t, "GET /api/status to read meeting "+id, func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return slices.Contains(seen, id)
+		})
+	}
 	stop = sync.OnceValue(func() []string {
 		close(done)
 		<-finished
-		return seen
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(seen)
 	})
 	t.Cleanup(func() { stop() })
-	return stop
+	return saw, stop
 }
 
 // TestAResumeDuringThePausedMeetingsEndLosesNoWord fails if a resume pressed
@@ -187,11 +209,13 @@ func TestAResumeDuringThePausedMeetingsEndLosesNoWord(t *testing.T) {
 			loop.SessionEnded("an-earlier-meeting")
 			awaitClosed(t, record.entered, "the voice's stuck record write")
 
-			sampled := sessionsSeen(t, manager)
+			sawMeeting, sampled := sessionsSeen(t, manager)
 			paused, err := manager.ManualStartSession(context.Background(), "")
 			if err != nil {
 				t.Fatal(err)
 			}
+			// The paused meeting stays current until the pause below ends it.
+			sawMeeting(paused)
 			// An agent's reply, held in the paused meeting, which the voice
 			// said: its clear is the stuck write's.
 			reply, _, err := db.AddVoiceItem(storage.VoiceItem{SessionID: paused, Kind: "reply", Held: true, Target: "agent-1", EventID: "reply-1", Text: "The bridge is ready.", At: time.Now().UTC()})
