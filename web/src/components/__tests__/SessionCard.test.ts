@@ -421,6 +421,37 @@ describe('SessionCard', () => {
       },
       false,
     ],
+    [
+      // What a person's Retry leaves on a unit that refines no recording:
+      // the recording is back and the refinement did not run, so it is
+      // failed (internal/storage, RestoreAudioForRefinement).
+      'a session whose Retry brought its recording back without refining it',
+      {
+        ...baseSession,
+        audio_path: '/audio/a.mp3',
+        audio_removed_at: '',
+        refinement_status: RefinementStatus.Failed,
+        sync_status: SyncStatus.Synced,
+        sync_state: SyncState.Synced,
+        gdrive_folder_id: 'folder-1',
+      } as SessionSummary & { gdrive_folder_id: string },
+      true,
+    ],
+    [
+      // The state the store must never leave such a row in: no_audio with
+      // the recording back offers neither this button nor the player.
+      'no recording, said of a session whose recording is on the unit',
+      {
+        ...baseSession,
+        audio_path: '/audio/a.mp3',
+        audio_removed_at: '',
+        refinement_status: RefinementStatus.NoAudio,
+        sync_status: SyncStatus.Synced,
+        sync_state: SyncState.Synced,
+        gdrive_folder_id: 'folder-1',
+      } as SessionSummary & { gdrive_folder_id: string },
+      false,
+    ],
   ])('offers Retry refinement only for %s', (_, session, wantsRetry) => {
     render({
       session,
