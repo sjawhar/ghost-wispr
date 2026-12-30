@@ -70,7 +70,7 @@ func (l *timingLog) only(t *testing.T) pointerRoundLine {
 
 // ms is the line's value of key, which must be an int64 count of
 // milliseconds or an int count.
-func (p pointerRoundLine) number(t *testing.T, key string) int64 {
+func (p *pointerRoundLine) number(t *testing.T, key string) int64 {
 	t.Helper()
 	switch v := p.kv[key].(type) {
 	case int64:
