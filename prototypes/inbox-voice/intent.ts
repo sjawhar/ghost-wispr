@@ -106,3 +106,36 @@ export function parse(raw: string, ask: Ask | null, confirming: boolean, hinted:
   if (YES[t] || /^(no|nope)$/.test(t)) return { kind: "which" };
   return { kind: "question", text: raw };
 }
+
+// Whether a spoken reply says a decision was made or posted, or that the assistant will make it:
+// "You've approved option 2", "I've sent your answer", "Your answer was posted", "I'll approve it",
+// "Approved.". A fact from the record in the simple past ("You approved version 17 last week") or
+// with a version ("You've approved version 16 before") is not such a claim. `labels` are the ask's
+// option labels as read back.
+const DONE = "(?:approved|sent|posted|answered|declined|chosen|chose|selected|submitted|confirmed|picked|recorded|rejected|accepted|queued|requested changes)";
+const ACT = "(?:approv(?:e|ed|es|ing)|send(?:s|ing)?|sent|post(?:s|ed|ing)?|answer(?:s|ed|ing)?|declin(?:e|ed|es|ing)|choos(?:e|es|ing)|chose|chosen|select(?:s|ed|ing)?|submit(?:s|ted|ting)?|confirm(?:s|ed|ing)?|pick(?:s|ed|ing)?|record(?:s|ed|ing)?|reject(?:s|ed|ing)?|accept(?:s|ed|ing)?|queue(?:s|d)?|queuing)";
+const ADV = "(?:(?:just|now|already|successfully|gone ahead and|go ahead and|went ahead and) )*";
+
+export function claimsPost(text: string, labels: string[] = []): boolean {
+  const t = norm(text);
+  if (!t) return false;
+  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const named = labels.map(cleanLabel).filter((l) => l.length >= 2).map(esc);
+  // The decision itself: an option, his answer, a label. "it"/"that" only after a perfect tense.
+  const decision = ["option \\w+", "(?:your|the|his|samis) (?:answer|choice|decision|reply|approval|vote|review|response|selection)", ...named];
+  const STRONG = `(?:${decision.join("|")})`;
+  const ANY = `(?:${[...decision, "it", "that", "this", "them"].join("|")})`;
+  return [
+    // the assistant acting: "I've approved it", "I'll send that", "I'm sending", "we've posted"
+    new RegExp(`\\b(?:i|ive|i have|ill|i will|im|i am|we|weve|we have|well|we will)\\s+${ADV}${ACT}\\b`),
+    // his decision as done, in the perfect: "you've approved option 2", "you have chosen it", "you've approved."
+    new RegExp(`\\b(?:youve|you have)\\s+${ADV}${DONE}\\b(?:.*\\b${ANY}\\b|\\s*$)`),
+    // the same in the simple past, naming the decision: "you approved option 2"
+    new RegExp(`\\byou\\s+${ADV}${DONE}\\s+(?:\\w+\\s+){0,2}${STRONG}\\b`),
+    // as a passive: "your answer was posted", "option 2 has been selected", "it's been sent"
+    new RegExp(`\\b${STRONG}\\s+(?:has|have|is|are|was|were)\\s+(?:been\\s+)?${ADV}${DONE}\\b`),
+    new RegExp(`\\b(?:it|that|this|its|thats)\\s+(?:has been|have been|is now|been|now)\\s+${ADV}${DONE}\\b`),
+    // a bare verdict: "Approved.", "Done, sent."
+    /^(?:(?:done|okay|ok|got it)\s+)?(?:approved|sent|posted|answered|declined|submitted|done)$/,
+  ].some((r) => r.test(t));
+}

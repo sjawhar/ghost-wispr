@@ -15,13 +15,13 @@
 //                       "at-once": Ghost Wispr's way: say what will be sent and send it after UNDO_MS
 //   ALLOWED_LOGINS      comma-separated Tailscale logins let in; default sami@theorem.dev
 //   ONLY_ASK            answer only this ask id (tests); STATE_DIR for audit and latency logs
-import { mkdirSync, appendFileSync, writeFileSync, readFileSync } from "node:fs";
+import { mkdirSync, appendFileSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import type { ServerWebSocket } from "bun";
 import * as D from "./dispatch.ts";
 import { Stt, type SttEvent, tts, ttsAll, chat, chatAll, speakable, FAST_MODEL, BRIEF_MODEL, type Msg } from "./speech.ts";
-import { parse, recommended, type Intent } from "./intent.ts";
+import { parse, recommended, claimsPost, type Intent } from "./intent.ts";
 
 const PORT = Number(process.env.PORT ?? 8787);
 const TOKEN = process.env.VOICE_PATH_TOKEN ?? "";
@@ -48,7 +48,34 @@ const LATENCY = join(STATE_DIR, "latency.jsonl");
 const page = readFileSync(join(import.meta.dir, "index.html"), "utf8");
 
 const log = (...a: unknown[]) => console.log(new Date().toISOString(), ...a);
-const audit = (rec: Record<string, unknown>) => appendFileSync(AUDIT, JSON.stringify({ at: new Date().toISOString(), ...rec }) + "\n");
+// The latest audited event for each ask ("confirmed", "sent", "undone", "failed"), read back from
+// earlier runs, so a spoken reply can be held to what was really posted.
+const lastEvent = new Map<string, string>();
+if (existsSync(AUDIT)) {
+  for (const line of readFileSync(AUDIT, "utf8").split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const r = JSON.parse(line) as { ask?: unknown; event?: unknown };
+      if (typeof r.ask === "string" && typeof r.event === "string") lastEvent.set(r.ask, r.event);
+    } catch {
+      log("audit: skipped a line that is not JSON");
+    }
+  }
+}
+const audit = (rec: Record<string, unknown>) => {
+  appendFileSync(AUDIT, JSON.stringify({ at: new Date().toISOString(), ...rec }) + "\n");
+  if (typeof rec.ask === "string" && typeof rec.event === "string") lastEvent.set(rec.ask, rec.event);
+};
+
+// What the audit holds for an ask, for the follow-up model and for the check on its words.
+function postState(ask: D.Ask | null): { posted: boolean; text: string; correction: string } {
+  if (!ask) return { posted: false, text: "No ask is open.", correction: "I post nothing myself. What was sent is on the Inbox page." };
+  switch (lastEvent.get(ask.id)) {
+    case "sent": return { posted: true, text: "Sami's spoken decision on this ask was sent.", correction: "" };
+    case "confirmed": return { posted: true, text: "Sami's spoken decision on this ask is queued; it is sent when the undo time ends.", correction: "" };
+    default: return { posted: false, text: "Nothing is posted or queued for this ask: Sami has not decided it.", correction: "Nothing is posted for this ask yet. Say an option to decide it." };
+  }
+}
 
 // ---------- spoken text ----------
 function forSpeech(md: string): string {
@@ -195,7 +222,15 @@ type Turn = { n: number; mode: "ptt" | "hands-free"; speechEnd: number; final?: 
 class Conversation {
   ws: ServerWebSocket<{ conv?: Conversation }>;
   stt: Stt | null = null;
-  idx = 0;
+  // The ask Sami is hearing, bound by its id: a background Inbox refresh replaces the shared list
+  // but never changes which ask his words act on. lastPos is its place in the list when bound.
+  cur: D.Ask | null = null;
+  lastPos = 0;
+  // The ask that was current when this turn's speech began; the turn's words act on it.
+  turnAsk: D.Ask | null = null;
+  // Asks already read to him in this conversation. A refresh can add asks above the current one;
+  // past the end of the list, "next" goes to the first ask not yet read.
+  heardIds = new Set<string>();
   utter: string[] = [];
   lastEndSec = 0;
   ptt = false;
@@ -227,7 +262,34 @@ class Conversation {
   }
 
   get ask(): D.Ask | null {
-    return asks[this.idx] ?? null;
+    return this.cur;
+  }
+
+  pos(): number {
+    const i = this.cur ? asks.findIndex((a) => a.id === this.cur!.id) : -1;
+    if (i >= 0) this.lastPos = i;
+    return this.lastPos;
+  }
+
+  bind(i: number) {
+    this.lastPos = Math.max(0, Math.min(i, asks.length));
+    this.cur = asks[this.lastPos] ?? null;
+  }
+
+  step(d: number) {
+    const listed = !!this.cur && asks.some((a) => a.id === this.cur!.id);
+    // If the bound ask left the list, the ask now at its old place is the next one.
+    this.bind(listed ? this.pos() + d : d > 0 ? this.lastPos : this.lastPos - 1);
+    if (d > 0 && !this.cur) {
+      const i = asks.findIndex((a) => !this.heardIds.has(a.id));
+      if (i >= 0) this.bind(i);
+    }
+  }
+
+  // Asks still ahead: from the current one to the end, and any not yet read above it.
+  left(): number {
+    const p = this.cur ? this.pos() : asks.length;
+    return asks.filter((a, i) => i >= p || !this.heardIds.has(a.id)).length;
   }
 
   async start() {
@@ -235,8 +297,10 @@ class Conversation {
     this.stt = new Stt((e) => this.onStt(e), keyterms);
     await this.stt.ready;
     if (!asks.length) await refresh();
-    else if (Date.now() - lastRefresh > 60_000) void refresh().catch((e) => log("inbox refresh failed", String(e)));
-    void prefetch(this.idx);
+    // In the background: the ask he hears stays bound by its id while the list changes.
+    else if (Date.now() - lastRefresh > 60_000) void refresh().then(() => prefetch(0, 3)).catch((e) => log("inbox refresh failed", String(e)));
+    if (!this.cur) this.bind(0);
+    void prefetch(this.pos());
     this.send({ type: "state", text: `${asks.length} asks` });
     await this.say(`${asks.length} asks.`);
     await this.present();
@@ -278,6 +342,7 @@ class Conversation {
   pttDown() {
     this.ptt = true;
     this.utter = [];
+    this.turnAsk = this.cur;
     this.bargeIn();
   }
 
@@ -315,6 +380,7 @@ class Conversation {
       log(echo ? "echo dropped:" : "heard:", JSON.stringify(e.text), `began ${Math.round(began - last.from)}ms into the last playback of ${Math.round(last.to - last.from)}ms`);
     }
     if (e.text && !echo) {
+      if (!this.utter.length && !this.ptt && !this.pttUpAt) this.turnAsk = this.cur;
       this.utter.push(e.text);
       this.lastEndSec = e.endSec;
       this.send({ type: "transcript", text: this.utter.join(" "), final: true });
@@ -323,7 +389,7 @@ class Conversation {
     if (this.ptt || this.pttUpAt) return;
     if (e.speechFinal && this.utter.length) {
       const text = this.utter.join(" ");
-      const intent = parse(text, this.ask, !!this.pending, null);
+      const intent = parse(text, this.turnAsk ?? this.ask, !!this.pending, null);
       // A fixed verb, or a question that ends like one, is acted on at once; other words wait a
       // moment for more, because a pause inside a sentence also ends Deepgram's speech.
       if (intent.kind !== "question" && intent.kind !== "reply" || /\?\s*$/.test(text)) this.finishUtterance();
@@ -378,7 +444,7 @@ class Conversation {
     if (!wasPtt) {
       this.turn = { n: ++this.turnN, mode: "hands-free", speechEnd: this.wallOf(this.lastEndSec) };
     }
-    if (!text) return;
+    if (!text) { this.turnAsk = null; return; }
     this.turn!.final = performance.now();
     this.turn!.text = text;
     void this.handle(text);
@@ -445,20 +511,25 @@ class Conversation {
 
   // ----- the walk through the queue -----
   async present() {
+    // Re-read the bound ask by its id, so he hears its latest text; never another ask.
+    const fresh = this.cur && asks.find((a) => a.id === this.cur!.id);
+    if (fresh) this.cur = fresh;
     const ask = this.ask;
     if (!ask) {
       await this.say("That's the whole Inbox.");
       return;
     }
-    this.send({ type: "card", n: this.idx + 1, of: asks.length, issue: ask.issue_key, title: ask.issue.title, kind: ask.kind, question: ask.question, options: ask.options.map((o) => o.label), url: `https://dispatch.tail12ec1c.ts.net/issues/${ask.issue_key}/asks/${ask.id}` });
-    void prefetch(this.idx + 1, 2);
+    this.heardIds.add(ask.id);
+    this.send({ type: "card", n: this.pos() + 1, of: asks.length, issue: ask.issue_key, title: ask.issue.title, kind: ask.kind, question: ask.question, options: ask.options.map((o) => o.label), url: `https://dispatch.tail12ec1c.ts.net/issues/${ask.issue_key}/asks/${ask.id}` });
+    void prefetch(this.pos() + 1, 2);
     const b = await brief(ask);
     await this.say(b.audio, b.spoken);
   }
 
   async handle(text: string) {
     this.bargeIn();
-    const ask = this.ask;
+    const ask = this.turnAsk ?? this.ask;
+    this.turnAsk = null;
     const b = ask ? await brief(ask).catch(() => null) : null;
     let intent: Intent = parse(text, ask, !!this.pending, b?.recommended ?? null);
     if (this.awaitingReason && intent.kind === "question") intent = { kind: "changes", reason: text };
@@ -475,12 +546,12 @@ class Conversation {
       case "confirm": return this.confirm(text);
       case "cancel": return void (await this.say("Okay."));
       case "undo": return this.undo();
-      case "next": this.awaitingReason = null; this.idx = Math.min(this.idx + 1, asks.length); return this.present();
-      case "later": this.awaitingReason = null; this.idx = Math.min(this.idx + 1, asks.length); await this.say("Later."); return this.present();
-      case "back": this.idx = Math.max(0, this.idx - 1); return this.present();
+      case "next": this.awaitingReason = null; this.step(1); return this.present();
+      case "later": this.awaitingReason = null; this.step(1); await this.say("Later."); return this.present();
+      case "back": this.step(-1); return this.present();
       case "repeat": return b ? void (await this.say(b.audio, b.spoken)) : this.present();
       case "full": return ask ? void (await this.say(forSpeech(ask.question))) : undefined;
-      case "count": return void (await this.say(`${Math.max(0, asks.length - this.idx)} left, counting this one.`));
+      case "count": return void (await this.say(`${this.left()} left, counting this one.`));
       case "stop": this.bargeIn(); return;
       case "choose": return this.propose(ask!, { type: "answer", selected: [intent.label], text: intent.text }, text, b!.readbacks.get(intent.label));
       case "approve": return this.propose(ask!, { type: "review", state: "approved", reason: null }, text, b!.readbacks.get("Approve"));
@@ -520,7 +591,7 @@ class Conversation {
     audit({ event: "confirmed", ask: p.ask.id, issue: p.ask.issue_key, action: p.action, heard: p.heard, readback: p.readback, confirm_heard: confirmHeard, post_mode: POST_MODE, undo_ms: UNDO_MS, dry_run: DRY });
     this.send({ type: "queued", id: w.id, subject: p.subject, undo_ms: UNDO_MS });
     // Move on at once; the post leaves when the undo window ends.
-    if (this.ask?.id === p.ask.id) this.idx = Math.min(this.idx + 1, asks.length);
+    if (this.cur?.id === p.ask.id) this.step(1);
     if (POST_MODE === "readback") await this.say("Sending.");
     await this.present();
   }
@@ -532,7 +603,8 @@ class Conversation {
     this.writes = this.writes.filter((x) => x !== w);
     audit({ event: "undone", ask: w.ask.id, issue: w.ask.issue_key, action: w.action });
     const i = asks.findIndex((a) => a.id === w.ask.id);
-    if (i >= 0) this.idx = i;
+    this.cur = w.ask;
+    if (i >= 0) this.lastPos = i;
     this.send({ type: "undone", id: w.id });
     await this.say(`Undone. Back to ${w.subject}.`);
     await this.present();
@@ -556,9 +628,9 @@ class Conversation {
       audit({ event: "sent", ask: w.ask.id, issue: w.ask.issue_key, action: w.action, dry_run: DRY, result: JSON.stringify(result).slice(0, 400) });
       this.send({ type: "sent", id: w.id, subject: w.subject });
       const i = asks.findIndex((a) => a.id === w.ask.id);
-      if (i >= 0 && i !== this.idx) {
+      if (i >= 0 && asks[i].id !== this.cur?.id) {
         asks.splice(i, 1);
-        if (i < this.idx) this.idx--;
+        if (i < this.lastPos) this.lastPos--;
       }
     } catch (e) {
       audit({ event: "failed", ask: w.ask.id, issue: w.ask.issue_key, action: w.action, error: String(e).slice(0, 400) });
@@ -571,20 +643,30 @@ class Conversation {
     const ctx = b?.context ?? (ask ? await contextFor(ask) : `Sami has ${asks.length} open asks.`);
     const key = ask?.id ?? "";
     const hist = this.history.get(key) ?? [];
-    const sys = `You are Sami's Inbox voice assistant. Answer his question about this ask in at most 40 spoken words, from the context only: plain words, no links, no IDs, no markdown. If the context does not say, say so and offer to read the full text. You never post anything; he decides by saying an option.\n\nContext:\n${ctx}`;
+    const state = postState(ask);
+    const sys = `You are Sami's Inbox voice assistant. Answer his question about this ask in at most 40 spoken words, from the context only: plain words, no links, no IDs, no markdown. If the context does not say, say so and offer to read the full text.\n\nYou cannot post, approve, answer, choose or decline anything. Never say that anything was approved, sent, posted, answered, chosen or declined in this conversation, and never say that you will do it: he decides only by saying an option out loud, and the app, not you, acts on it.\nWhat is posted for this ask now: ${state.text}\n\nContext:\n${ctx}`;
+    const labels = ask?.options.flatMap((o) => [o.label, shortLabel(o.label)]) ?? [];
     const msgs: Msg[] = [{ role: "system", content: sys }, ...hist.slice(-6), { role: "user", content: question }];
     let answerText = "";
     const ctl = new AbortController();
+    const llm = new AbortController();
     this.speaking = ctl;
     try {
       // Each piece starts its speech as soon as its words exist; pieces play in order.
       const pieces: Promise<Uint8Array[]>[] = [];
       const played = (async () => {
-        for await (const piece of speakable(chat(FAST_MODEL, msgs, 160, ctl.signal))) {
+        let prev = "";
+        for await (let piece of speakable(chat(FAST_MODEL, msgs, 160, AbortSignal.any([ctl.signal, llm.signal])))) {
+          // The model must never say a decision was posted when the audit holds none: say what
+          // is true instead, and stop the rest of its reply.
+          const claim = !state.posted && claimsPost(`${prev} ${piece}`, labels);
+          if (claim) { log("follow-up claimed a post the audit does not hold; replaced:", JSON.stringify(piece)); piece = state.correction; }
+          prev = piece;
           answerText += (answerText ? " " : "") + piece;
           this.noteSpoken(piece);
           this.spokenNow = answerText;
           pieces.push((async () => { const out: Uint8Array[] = []; for await (const c of tts(piece, ctl.signal)) out.push(c); return out; })());
+          if (claim) { llm.abort(); break; }
         }
       })();
       // play pieces as they finish, in order
