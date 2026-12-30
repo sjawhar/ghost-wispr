@@ -146,12 +146,21 @@ function bodyFor(model: string, messages: Msg[], maxTokens: number) {
 
 // Streams text deltas.
 export async function* chat(model: string, messages: Msg[], maxTokens = 300, signal?: AbortSignal): AsyncGenerator<string> {
-  const res = await fetch(`${LLM_BASE}/chat/completions`, {
+  const body = bodyFor(model, messages, maxTokens);
+  const post = () => fetch(`${LLM_BASE}/chat/completions`, {
     method: "POST",
     headers: { authorization: `Bearer ${gatewayToken()}`, "content-type": "application/json" },
-    body: JSON.stringify(bodyFor(model, messages, maxTokens)),
+    body: JSON.stringify(body),
     signal,
   });
+  let res = await post();
+  if (res.status === 400 && "reasoning_effort" in body) {
+    // Some models (gpt-6.1-sol on 2026-12-30) refuse reasoning_effort=none; send once more without it.
+    const err = await res.text();
+    if (!/reasoning_effort/.test(err)) throw new Error(`gateway HTTP 400: ${err.slice(0, 300)}`);
+    delete body.reasoning_effort;
+    res = await post();
+  }
   if (!res.ok || !res.body) throw new Error(`gateway HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
   const dec = new TextDecoder();
   let buf = "";
