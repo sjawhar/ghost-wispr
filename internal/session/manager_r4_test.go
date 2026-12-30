@@ -101,11 +101,7 @@ func TestR4RealIndexerRunsAfterSummaryFailure(t *testing.T) {
 	manager := NewManager(store, nil, &r3GateSummarizer{err: errors.New("summary backend failed")}, nil, nil, 0)
 	manager.SetIndexer(indexer)
 	manager.generateSummary(context.Background(), "s", started)
-	select {
-	case <-client.entered:
-	case <-time.After(owedWait):
-		t.Fatal("failed summary did not start real-indexer fallback")
-	}
+	waitR3(t, client.entered, "failed summary did not start real-indexer fallback")
 	close(client.release)
 	<-indexer.done
 	session, err := store.GetSession("s")

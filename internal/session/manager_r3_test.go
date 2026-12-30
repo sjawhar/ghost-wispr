@@ -88,12 +88,15 @@ func deleteR3Session(t *testing.T, store *storage.SQLiteStore, id int64) {
 	}
 }
 
-// owedWait bounds a wait for something that these tests are owed: a goroutine that
-// starts its work, or a call that returns. Each wait ends as soon as that comes, and
-// no test here checks how soon it comes, so the bound only guards a hang: a loaded
-// machine can hold a goroutine for seconds with nothing wrong. It is under the
-// manager's own limits, 30 s for a refinement and 45 s for an index, so work that
-// ends only at one of those still fails.
+// owedWait bounds one wait for something that a test is owed: a goroutine that starts
+// its work, or a call that returns. The wait ends as soon as that comes, and no test
+// here checks how soon it comes, so the bound only guards a hang: a loaded machine can
+// hold a goroutine for seconds with nothing wrong. It is under two limits of the
+// manager: a summary waits up to 30 s for a refinement, which has no limit of its own,
+// and an index gets 45 s. So a wait fails when what it waits for comes only at one of
+// those. Nothing outside the wait is bounded: not a generateSummary that the test
+// itself calls first, as three of them do, and not the end of the index work in
+// TestR4RealIndexerRunsAfterSummaryFailure.
 const owedWait = 20 * time.Second
 
 func waitR3(t *testing.T, done <-chan struct{}, description string) {
