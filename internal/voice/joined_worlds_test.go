@@ -789,6 +789,11 @@ type world struct {
 	// pending are the senders started beside a held send that wait for
 	// it (sender).
 	pending []pendingCall
+	// held is the sequence of each agent's newest refused LEAVE the running
+	// roster holds (JoinedAgents.leaving, holdLocked): a JOIN sent at or
+	// after it applies that LEAVE first (Join, leaveLocked). The roster
+	// keeps it in memory, so a restart loses it.
+	held map[string]uint64
 
 	problems []string
 	seen     map[string]bool
@@ -926,26 +931,39 @@ func (w *world) deliver(m worldMail) {
 	w.forgetGoneJoins()
 	err := w.roster().deliver(context.Background(), m.command, m.agent, storage.MessageOrder{StreamID: "s", Seq: m.seq})
 	w.say("%s %s seq %d: %v", m.command, m.agent, m.seq, err)
+	held, holds := w.held[m.agent]
 	if err != nil {
 		w.mail = append(w.mail, m)
+		// Every refused LEAVE is held, and the hold keeps the newest one
+		// (Leave, holdLocked).
+		if m.command == leaveText && (!holds || m.seq >= held) {
+			w.held[m.agent] = m.seq
+		}
 		return
+	}
+	// A word sent at or after the held LEAVE ends the hold, whether it
+	// applied or was applied already (releaseLocked, appliesLocked).
+	if holds && m.seq >= held {
+		delete(w.held, m.agent)
 	}
 	if m.seq < w.newest[m.agent] {
 		return
 	}
-	w.newest[m.agent] = m.seq
-	w.e.mu.Lock()
-	w.e.left[m.agent] = m.command == leaveText
-	if m.command == leaveText {
-		w.leaves = append(w.leaves, worldLeave{m.agent, w.clockNow()})
+	// The JOIN applied the held LEAVE first, when that LEAVE was newer
+	// than every word applied before it: the agent left before it joined
+	// again, so the last pointers it was owed are dropped (leaveLocked).
+	if m.command != leaveText && holds && m.seq >= held && held > w.newest[m.agent] {
+		w.leave(m.agent)
 	}
-	w.e.mu.Unlock()
-	w.dropDue(m.agent)
+	w.newest[m.agent] = m.seq
 	if m.command == leaveText {
-		delete(w.joins, m.agent)
-		delete(w.past, m.agent)
+		w.leave(m.agent)
 		return
 	}
+	w.e.mu.Lock()
+	w.e.left[m.agent] = false
+	w.e.mu.Unlock()
+	w.dropDue(m.agent)
 	if old := w.joins[m.agent]; old != nil {
 		if w.now != nil && old.meeting == w.now.id && w.now.endFailed() {
 			// The JOIN came after an end of the meeting old listens to
@@ -966,6 +984,17 @@ func (w *world) deliver(m worldMail) {
 		j.meeting = w.now.id
 	}
 	w.joins[m.agent] = j
+}
+
+// leave applies a LEAVE of agent now: its joins end, and it is owed nothing.
+func (w *world) leave(agent string) {
+	w.e.mu.Lock()
+	w.e.left[agent] = true
+	w.leaves = append(w.leaves, worldLeave{agent, w.clockNow()})
+	w.e.mu.Unlock()
+	w.dropDue(agent)
+	delete(w.joins, agent)
+	delete(w.past, agent)
 }
 
 // start starts a meeting, a test session if test. One in seven starts of a
@@ -1311,6 +1340,7 @@ func (w *world) restart() {
 			w.say("the start's recovery discarded the active row of %s", m.id)
 		}
 	}
+	clear(w.held)
 	w.rig.roster = w.newRoster()
 }
 
@@ -2051,7 +2081,7 @@ func runWorld(t *testing.T, seed int) (problems, record []string, timeline strin
 	e := &worldEnvoy{f: f, rec: rec, now: rig.clock.Now, live: map[string]bool{}, away: map[string][]awaySpan{}, left: map[string]bool{}, goneRead: map[string]uint64{}, byKey: map[string]*storedPointer{}}
 	w := &world{
 		t: t, seed: seed, rig: rig, f: f, rec: rec, e: e, rng: rng, gone: &atomic.Bool{},
-		byID: map[string]*worldMeeting{}, newest: map[string]uint64{}, joins: map[string]*worldJoin{}, past: map[string]*worldJoin{},
+		byID: map[string]*worldMeeting{}, newest: map[string]uint64{}, joins: map[string]*worldJoin{}, past: map[string]*worldJoin{}, held: map[string]uint64{},
 		next: rig.clock.Now().Add(time.Minute), seen: map[string]bool{},
 	}
 	w.cfg = rig.roster.cfg
