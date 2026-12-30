@@ -368,7 +368,7 @@ func TestARestoreForARetryOwesARefinementOnlyWhenTheUnitRefines(t *testing.T) {
 				if removed.RefinementStatus != RefinementNoAudio {
 					t.Fatalf("control: once GC took the recording the refinement is %q; want %q, the state the Retry is pressed on", removed.RefinementStatus, RefinementNoAudio)
 				}
-				if !retryOffered(removed) {
+				if !retryOffered(&removed) {
 					t.Fatalf("control: the page offers no Retry for the row the Retry is pressed on (%q, audio_removed_at %q)", removed.RefinementStatus, removed.AudioRemovedAt)
 				}
 				before = removed.AudioPath
@@ -398,10 +398,10 @@ func TestARestoreForARetryOwesARefinementOnlyWhenTheUnitRefines(t *testing.T) {
 			if session.RefinementStatus != status {
 				t.Errorf("after the recordings restored for a Retry on a unit that refines recordings %t, the refinement is %q, audio_removed_at %q, refinement_resume %q, recording %q; want the refinement %q", tc.refines, session.RefinementStatus, session.AudioRemovedAt, want, session.AudioPath, status)
 			}
-			if !playsTheRecording(session) {
+			if !playsTheRecording(&session) {
 				t.Errorf("after the Retry's restore the page offers no recording to play: the refinement is %q with the recording %q back on the unit", session.RefinementStatus, session.AudioPath)
 			}
-			if !tc.refines && !retryOffered(session) {
+			if !tc.refines && !retryOffered(&session) {
 				t.Errorf("after the Retry's restore on a unit that refines no recording the refinement is %q with audio_removed_at %q, which the page offers no Retry for: the person has lost the button the restore was pressed from", session.RefinementStatus, session.AudioRemovedAt)
 			}
 			recoverRefinements(t, store) // the next start
@@ -410,10 +410,10 @@ func TestARestoreForARetryOwesARefinementOnlyWhenTheUnitRefines(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !playsTheRecording(after) {
+			if !playsTheRecording(&after) {
 				t.Errorf("after the next start the page offers no recording to play: the refinement of %s is %q with the recording %q on the unit", id, after.RefinementStatus, after.AudioPath)
 			}
-			if !tc.refines && !retryOffered(after) {
+			if !tc.refines && !retryOffered(&after) {
 				t.Errorf("after the next start the refinement of %s is %q with audio_removed_at %q on a unit that refines no recording, which the page offers no Retry for", id, after.RefinementStatus, after.AudioRemovedAt)
 			}
 		})
@@ -426,7 +426,7 @@ func TestARestoreForARetryOwesARefinementOnlyWhenTheUnitRefines(t *testing.T) {
 // completed one with no refined revision. It offers none for pending, which
 // reads as a refinement under way, and none for a no_audio row whose
 // recording is already back, which it reads as a session that never had one.
-func retryOffered(session Session) bool {
+func retryOffered(session *Session) bool {
 	switch session.RefinementStatus {
 	case RefinementFailed:
 		return true
@@ -441,7 +441,7 @@ func retryOffered(session Session) bool {
 // canRestoreRefinement is the page's rule for a recording Drive can return
 // (web/src/lib/audio.ts): GC took it from this unit, the session has a
 // folder, it synced, and Drive still holds it.
-func canRestoreRefinement(session Session) bool {
+func canRestoreRefinement(session *Session) bool {
 	return session.AudioRemovedAt != "" && session.GDriveFolderID != "" &&
 		session.SyncStatus == SyncSynced && session.SyncState != SyncStateRemoteDeleted
 }
@@ -450,7 +450,7 @@ func canRestoreRefinement(session Session) bool {
 // to play: the player reads every no_audio refinement as a session that
 // ended with no recording, whatever the row names
 // (web/src/components/AudioPlayer.svelte).
-func playsTheRecording(session Session) bool {
+func playsTheRecording(session *Session) bool {
 	return session.RefinementStatus != RefinementNoAudio
 }
 
