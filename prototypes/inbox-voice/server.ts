@@ -25,6 +25,9 @@ if (!TOKEN) throw new Error("VOICE_PATH_TOKEN is not set");
 const DRY = process.env.DRY_RUN === "1";
 const UNDO_MS = Number(process.env.UNDO_MS ?? 8000);
 const CONFIRM_MS = Number(process.env.CONFIRM_MS ?? 8000);
+// Margin after the phone's playback ends in which its own words are still treated as echo
+// (speaker tail, network and Deepgram's delay).
+const ECHO_TAIL_MS = Number(process.env.ECHO_TAIL_MS ?? 500);
 const STATE_DIR = process.env.STATE_DIR ?? join(import.meta.dir, "state");
 mkdirSync(STATE_DIR, { recursive: true });
 const AUDIT = join(STATE_DIR, "audit.jsonl");
@@ -184,6 +187,9 @@ class Conversation {
   speakChain: Promise<void> = Promise.resolve();
   queued = 0;
   spokenNow = "";
+  // When the phone will finish playing what was sent: 16 kHz 16-bit mono is 32 bytes per ms.
+  // The server sends audio faster than it plays, so "still sending" is not "still audible".
+  playUntil = 0;
   turnN = 0;
   turn: Turn | null = null;
   history = new Map<string, Msg[]>();
@@ -263,7 +269,7 @@ class Conversation {
     if (e.kind === "closed") { log("stt closed", e.reason); return; }
     if (e.kind === "interim") {
       this.send({ type: "transcript", text: e.text, final: false });
-      if (!this.ptt && this.speaking && !this.isEcho(e.text) && e.text.split(/\s+/).length >= 2) this.bargeIn();
+      if (!this.ptt && this.audible() && !this.isEcho(e.text) && e.text.split(/\s+/).length >= 2) this.bargeIn();
       if (this.waitTimer && !this.ptt && !this.pttUpAt) { clearTimeout(this.waitTimer); this.waitTimer = null; }
       return;
     }
@@ -273,7 +279,9 @@ class Conversation {
       return;
     }
     // final
-    if (e.text && !(this.speaking && this.isEcho(e.text))) {
+    // While the button is held, every word is Sami's; hands-free, words that match what the phone
+    // is still playing are its own voice coming back through the microphone.
+    if (e.text && !(!this.ptt && !this.pttUpAt && this.audible() && this.isEcho(e.text))) {
       this.utter.push(e.text);
       this.lastEndSec = e.endSec;
       this.send({ type: "transcript", text: this.utter.join(" "), final: true });
@@ -291,6 +299,19 @@ class Conversation {
         this.waitTimer = setTimeout(() => this.finishUtterance(), 700);
       }
     }
+  }
+
+  audible(): boolean {
+    return performance.now() < this.playUntil + ECHO_TAIL_MS;
+  }
+
+  sendAudio(chunk: Uint8Array) {
+    this.ws.send(chunk);
+    this.playUntil = Math.max(this.playUntil, performance.now()) + chunk.length / 32;
+  }
+
+  noteSpoken(text: string) {
+    this.spokenNow = this.audible() && this.spokenNow ? `${this.spokenNow} ${text}` : text;
   }
 
   isEcho(text: string): boolean {
@@ -323,6 +344,7 @@ class Conversation {
       this.speaking = null;
     }
     this.send({ type: "flush" });
+    this.playUntil = 0;
   }
 
   markFirstAudio() {
@@ -348,19 +370,19 @@ class Conversation {
     this.speaking = ctl;
     const job = this.speakChain.then(async () => {
       if (ctl.signal.aborted) return;
-      this.spokenNow = typeof what === "string" ? what : caption ?? "";
-      this.send({ type: "say", text: this.spokenNow });
+      this.noteSpoken(typeof what === "string" ? what : caption ?? "");
+      this.send({ type: "say", text: typeof what === "string" ? what : caption ?? "" });
       try {
         if (typeof what !== "string") {
           for (let o = 0; o < what.length && !ctl.signal.aborted; o += 3200) {
             if (o === 0) this.markFirstAudio();
-            this.ws.send(what.subarray(o, o + 3200));
+            this.sendAudio(what.subarray(o, o + 3200));
           }
         } else {
           let first = true;
           for await (const chunk of tts(what, ctl.signal)) {
             if (first) { this.markFirstAudio(); first = false; }
-            this.ws.send(chunk);
+            this.sendAudio(chunk);
           }
         }
       } catch (e) {
@@ -517,14 +539,13 @@ class Conversation {
             const chunks = await pieces[i++];
             if (ctl.signal.aborted) return;
             if (chunks.length) this.markFirstAudio();
-            for (const c of chunks) this.ws.send(c);
+            for (const c of chunks) this.sendAudio(c);
             continue;
           }
           const done = await Promise.race([played.then(() => true), new Promise<boolean>((r) => setTimeout(() => r(false), 15))]);
           if (done && i >= pieces.length) return;
         }
       };
-      this.spokenNow = "";
       await playNext();
       await played;
     } catch (e) {
