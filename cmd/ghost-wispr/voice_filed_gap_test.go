@@ -291,6 +291,23 @@ func (r *filingRig) storedText(t *testing.T, sessionID string) []string {
 	return texts
 }
 
+// storedOnceAny is storedText once the store holds a segment for sessionID,
+// or after testWait, whatever it holds then. A flush that opens a session
+// runs the session's start hook, in its own goroutine, before it stores the
+// words that opened it (session.Manager.flushBuffer), so a read soon after
+// the start hook can come before the store on a busy host.
+func (r *filingRig) storedOnceAny(t *testing.T, sessionID string) []string {
+	t.Helper()
+	deadline := time.Now().Add(testWait)
+	for {
+		got := r.storedText(t, sessionID)
+		if len(got) != 0 || time.Now().After(deadline) {
+			return got
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // TestTheNextMeetingsVoiceGetsNoneOfTheWordsTheOldMeetingKeptAsItEnded fails
 // if the next meeting's voice opens with the words of a final the old meeting
 // keeps, when the old meeting's end and the next meeting's start run after
@@ -780,7 +797,10 @@ func TestTheWordsHeardAfterAFailedEndOpenTheNextMeetingsVoiceWhenTheSilenceTimer
 			}
 			recent := r.wakeIn(t, nextID)
 
-			if got := r.storedText(t, nextID); !slices.Equal(got, []string{words}) {
+			// The silence timer's end opens the next meeting from its own
+			// goroutine, and the test waits only for that meeting's start
+			// hook, which runs before the flush stores the words.
+			if got := r.storedOnceAny(t, nextID); !slices.Equal(got, []string{words}) {
 				t.Fatalf("control: the next meeting stored %q, want %q", got, words)
 			}
 			if got := r.storedText(t, old); slices.Contains(got, words) {
@@ -954,16 +974,26 @@ func TestAWordAcrossTheCloseReachesTheVoiceTaggedWithTheMeetingThatStoresIt(t *t
 			}
 			recent := r.wakeIn(t, nextID)
 
-			// A flush joins a speaker's buffered finals into one segment.
+			// A flush joins a speaker's buffered finals into one segment. In
+			// the retry, the silence timer's end opens the next meeting from
+			// its own goroutine, and the test waits only for that meeting's
+			// start hook, which runs before the flush stores the words: each
+			// word is looked for until testWait has passed.
 			storedIn := func(text string) string {
-				for _, id := range []string{old, nextID} {
-					for _, segment := range r.storedText(t, id) {
-						if strings.Contains(segment, text) {
-							return id
+				deadline := time.Now().Add(testWait)
+				for {
+					for _, id := range []string{old, nextID} {
+						for _, segment := range r.storedText(t, id) {
+							if strings.Contains(segment, text) {
+								return id
+							}
 						}
 					}
+					if time.Now().After(deadline) {
+						return ""
+					}
+					time.Sleep(5 * time.Millisecond)
 				}
-				return ""
 			}
 			if got := storedIn(opening); got != old {
 				t.Fatalf("control: %q was stored in %q, want the old meeting %s", opening, got, old)
