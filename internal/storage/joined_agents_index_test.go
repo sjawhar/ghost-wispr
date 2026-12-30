@@ -106,12 +106,21 @@ func TestAnAgentHoldsOneOpenJoinOfEachMeetingAndOneWaiting(t *testing.T) {
 // index of one open join of an agent to the index of one for each meeting
 // does not run on a database that already holds joins, runs differently the
 // second time, or loses a row. It runs on the Pi's own database at the next
-// release, so it is read from the oldest schema the unit still opens and
-// from today's, each opened twice.
+// release, so it is read from the oldest schema the unit still opens, from
+// today's, and from the schema of the roster's earlier builds (97b6fec2,
+// 83d43b58), which made the index of one open join of an agent; each is
+// opened twice.
+//
+// The earlier builds' database is the one case that holds the old index,
+// and so the one case in which dropping it is seen: neither of the other
+// two ever made it. That half guards behaviour that already held when it was
+// written, so it is shown live by a mutation that keeps the old index, not
+// by a red run.
 func TestTheOpenJoinIndexIsMigratedAndLosesNoRow(t *testing.T) {
 	runParallel(t)
 	const old, now = "idx_joined_agents_open", "idx_joined_agents_open_meeting"
-	for _, from := range []string{"the oldest schema", "today's schema"} {
+	const earlier = "the schema of the roster's earlier builds"
+	for _, from := range []string{"the oldest schema", "today's schema", earlier} {
 		t.Run(from, func(t *testing.T) {
 			var path string
 			if from == "the oldest schema" {
@@ -133,6 +142,14 @@ func TestTheOpenJoinIndexIsMigratedAndLosesNoRow(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if from == earlier {
+				// What the earlier builds made: their index of one open
+				// join of an agent, word for word, and not today's.
+				if _, err := db.Exec(`DROP INDEX ` + now + `;
+					CREATE UNIQUE INDEX IF NOT EXISTS ` + old + ` ON joined_agents(agent) WHERE left_at IS NULL`); err != nil {
+					t.Fatalf("make the index of the earlier builds: %v", err)
+				}
+			}
 			for i, row := range rows {
 				left := "NULL"
 				if i == 2 {
@@ -143,6 +160,12 @@ func TestTheOpenJoinIndexIsMigratedAndLosesNoRow(t *testing.T) {
 					t.Fatalf("write the joins of the older unit: %v", err)
 				}
 			}
+			if from == earlier {
+				if _, err := db.Exec(`INSERT INTO joined_agents(agent, title, session_id, joined_at) VALUES ('agent-one', '', '', ?)`,
+					joinStarted.Add(time.Second).Format(time.RFC3339Nano)); err == nil {
+					t.Fatal("control: the earlier builds' index stored a waiting join of agent-one beside its open join of m1, so it does not hold the rule the open must drop")
+				}
+			}
 			if err := db.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -150,9 +173,15 @@ func TestTheOpenJoinIndexIsMigratedAndLosesNoRow(t *testing.T) {
 			if before != len(rows) {
 				t.Fatalf("control: the database holds %d joins before the open, want %d", before, len(rows))
 			}
-			if from == "the oldest schema" {
-				if made := joinedAgentIndexes(t, path); made[old] != "" || made[now] != "" {
+			made := joinedAgentIndexes(t, path)
+			switch from {
+			case "the oldest schema":
+				if made[old] != "" || made[now] != "" {
 					t.Fatalf("control: the oldest schema already has the index %q or %q (%v), so the open migrates nothing", old, now, made)
+				}
+			case earlier:
+				if made[old] == "" || made[now] != "" {
+					t.Fatalf("control: the earlier builds' database has the indexes %v, want %q and not %q", made, old, now)
 				}
 			}
 
