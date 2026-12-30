@@ -387,7 +387,9 @@ func (d *segmentDeleteRunner) restoreRefinementRecording(ctx context.Context, st
 		return errors.New("drive did not restore every recording removed from this unit")
 	}
 	// Only a unit that refines a recording owes the refinement this leaves
-	// pending; on one that refines none the row is left as it was found.
+	// pending; on one that refines none the refinement is left as it was
+	// found, but for a no_audio one, which becomes failed with its recording
+	// back (storage.SQLiteStore.RestoreAudioForRefinement).
 	var owed []storage.EndOption
 	if d.refines != nil && d.refines() {
 		owed = append(owed, storage.OwesRefinement)
