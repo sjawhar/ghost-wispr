@@ -1053,6 +1053,64 @@ func (r *loopRig) count(event string) int {
 	return n
 }
 
+// waitSounds returns once l has played out or stopped each sound it began, and
+// nothing it runs can begin another: its effects queue is empty, also of what
+// one effect queued for another, and its other goroutines have returned. A
+// sound logs its first frame (answer_chime for an answer sound) before its
+// goroutine returns, so a count after this misses none, where a count made at
+// once misses an answer sound queued behind another.
+//
+// A conversation's own goroutines run on, so while one is open this waits only
+// for the sounds and the queue, and with no sound playing it can return before
+// one that a goroutine is about to begin: call it then while a sound plays, and
+// where no cut (a wake, voice-off, a session's end) comes before a sound logs.
+// After l.Close the queue runs nothing, and this fails.
+func waitSounds(t *testing.T, l *Loop) {
+	t.Helper()
+	l.effects.mu.Lock()
+	closed := l.effects.closed
+	l.effects.mu.Unlock()
+	if closed {
+		t.Fatal("waitSounds on a closed loop, whose queue runs nothing")
+	}
+	eventually(t, "the loop's sounds to end, its effects queue to empty and its other goroutines to return", func() bool {
+		idle := make(chan bool, 1)
+		l.effects.push(func() { // the queue runs this, so no other effect
+			// First the goroutines: with none but the queue's own, which
+			// newLoop starts, nothing adds a sound or an effect after this.
+			l.gs.mu.Lock()
+			alone := l.gs.running == 1
+			l.gs.mu.Unlock()
+			l.mu.Lock()
+			talking, playing := len(l.talks) > 0, len(l.sounds) > 0
+			l.mu.Unlock()
+			l.effects.mu.Lock()
+			queued := len(l.effects.fs) > 0
+			l.effects.mu.Unlock()
+			// While talking, a sound that a goroutine has yet to begin is missed.
+			idle <- (alone || talking) && !playing && !queued
+		})
+		select {
+		case ok := <-idle:
+			return ok
+		case <-time.After(testWait):
+			return false
+		}
+	})
+}
+
+// oneAnswerSound fails unless the loop played exactly one answer sound,
+// counted once every sound it began has ended (waitSounds). what names, in the
+// failure, what the sound is for.
+func (r *loopRig) oneAnswerSound(what string) {
+	r.t.Helper()
+	eventually(r.t, "the answer sound of "+what, func() bool { return r.count("answer_chime") > 0 })
+	waitSounds(r.t, r.l)
+	if n := r.count("answer_chime"); n != 1 {
+		r.t.Fatalf("%s played %d answer sounds, want one", what, n)
+	}
+}
+
 func (r *loopRig) waitTiming(events ...string) {
 	r.t.Helper()
 	eventually(r.t, fmt.Sprintf("timing lines %v", events), func() bool {

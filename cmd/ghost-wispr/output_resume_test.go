@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
@@ -145,35 +146,46 @@ func TestAResumeWhileTheOutputIsOpenWaitsForItsClose(t *testing.T) {
 // Output keeps its stream open on the Jabra much past 300 ms with nothing to
 // play, or closes it sooner, or if a resume that waited for it does not
 // proceed once it has closed. The idle time runs from when the stream's last
-// write with sound returned, not from when the caller's Drain returned,
-// which a busy test process can delay: timed from the caller, a correct
-// close read 275 ms (Sol's review of #148 at dd6fe73). The control resumes
-// 25 ms late.
+// write with sound returned. Each case runs in a testing/synctest bubble, so
+// the stream plays in real time on the bubble's clock, which a busy host does
+// not move: on the wall clock, the host ran the Output's mixer late between
+// frames, and a correct close read up to 1.49 s under -race beside other work
+// in the test process (INFRA-9984). The control resumes 25 ms late.
 func TestAnOutputIdle300msClosesAndTheResumeProceeds(t *testing.T) {
 	runParallel(t)
 	for _, late := range []time.Duration{0, 25 * time.Millisecond} {
 		t.Run(fmt.Sprintf("resumed %v after the sound", late), func(t *testing.T) {
-			r := newSpeechResumeRig(t)
-			mic := r.startMicLoop(t)
-			out, stream := outputOnDevice(t, r.device)
-			speakOn(t, out, 40*time.Millisecond)
-			time.Sleep(late)
-			r.capture.Resume()
-			mic.expectEvents(t, "open")
-			opened := time.Now()
-			if stream.open.Load() {
-				t.Fatal("the microphone opened while the output's stream was open")
-			}
-			idle := stream.closed().Sub(stream.lastSound())
-			if idle < 300*time.Millisecond || idle > 400*time.Millisecond {
-				t.Fatalf("the output closed its stream %v after its last sound was written, want 300 ms", idle)
-			}
-			if opened.Before(stream.closed()) {
-				t.Fatal("the microphone opened before the output closed its stream")
-			}
-			if r.ring.Load() {
-				t.Fatal("the microphone opened while the Jabra's ring showed Muted")
-			}
+			synctest.Test(t, func(t *testing.T) {
+				r := newSpeechResumeRig(t)
+				mic := r.startMicLoop(t)
+				// The mic loop writes the Jabra's light just after its close
+				// event: wait until it waits for the resume. The Output's open
+				// sleeps out the light's settle under the light's lock, and a
+				// light write that waited on that lock would stop the bubble's
+				// clock for good.
+				synctest.Wait()
+				out, stream := outputOnDevice(t, r.device)
+				speakOn(t, out, 40*time.Millisecond)
+				time.Sleep(late)
+				r.capture.Resume()
+				mic.expectEvents(t, "open")
+				opened := time.Now()
+				if stream.open.Load() {
+					t.Fatal("the microphone opened while the output's stream was open")
+				}
+				// The Output reads its idle time once for each frame it
+				// mixes, 10 ms now. The bound leaves room for a longer frame.
+				idle := stream.closed().Sub(stream.lastSound())
+				if idle < 300*time.Millisecond || idle > 400*time.Millisecond {
+					t.Fatalf("the output closed its stream %v after its last sound was written, want 300 ms", idle)
+				}
+				if opened.Before(stream.closed()) {
+					t.Fatal("the microphone opened before the output closed its stream")
+				}
+				if r.ring.Load() {
+					t.Fatal("the microphone opened while the Jabra's ring showed Muted")
+				}
+			})
 		})
 	}
 }
