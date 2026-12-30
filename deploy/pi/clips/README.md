@@ -12,4 +12,5 @@ read against that file's own directory.
 `file-title.wav` is synthetic speech, 24 kHz, 4.32 s. It names a project and a title and says
 nothing else, which is the request `--step write-title` checks: Wispr must file on it without
 asking the room for a description. The project in the clip's words is SMOKE, so run the step with
-`--project SMOKE`; a run against another project needs a clip that names that project.
+`--project SMOKE`; a run against another project needs a clip that names that project, and a fixture
+that says so.

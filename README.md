@@ -802,7 +802,8 @@ When undo cannot take back the act named, it is refused with the reason
 (cancelled, refused, failed, sent with an unknown outcome, which names its issue to check, not
 finished, no recorded outcome, already undone, or a kind undo
 does not take back) and the acts of the session it can take back, newest first, each with its
-kind, target and the start of its text, so the voice can name one or ask the room.
+kind, target and the start of its text, so the voice can name one or ask the room. An issue filed on
+a title alone shows that title instead, and notes with no summary show their issue.
 Wispr cannot change an existing issue's status, label, assignee or claim, edit an existing
 document, approve, or answer an ask.
 

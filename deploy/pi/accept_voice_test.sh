@@ -1132,7 +1132,10 @@ def write_act(kind, start, end):
         final = {"status": "error", "link": link, "reason": "dispatch_assigned"}
     elif kind == "write-file" and "write-refused" in SCENARIO:
         final = {"status": "error", "link": "", "reason": "refused"}
-    emit(kind="write-row", due=end + 400, act=act, row=final)
+    # write-late-settle: the file call settles 40 s after the step's answer deadline, 20 s, and 20 s
+    # before the exit stops waiting for it. This case runs at a quarter of that time.
+    late = kind == "write-file" and "write-late-settle" in SCENARIO
+    emit(kind="write-row", due=end + (60000 if late else 400), act=act, row=final)
 
 
 def write_rows():
@@ -1145,20 +1148,27 @@ def write_rows():
 
 # write-title: the one spoken request of the write-title step, which names a project and a title
 # and nothing else (INFRA-1027). TITLE_ISSUE is the issue the voice's one call files, TITLE_SECOND
-# the one a second call files.
-TITLE_ISSUE = "ABC" "-2"
-TITLE_SECOND = "ABC" "-3"
-TITLE_KEYS = (TITLE_ISSUE, TITLE_SECOND)
+# and TITLE_THIRD those of a second and a third call, TITLE_ELSEWHERE one filed in another project.
+# title-shipped plays the clip shipped with the driver, so it takes that clip's project and title.
+TITLE_PROJECT = read("title-project").strip() or "ABC"
+TITLE_ISSUE = TITLE_PROJECT + "-2"
+TITLE_SECOND = TITLE_PROJECT + "-3"
+TITLE_THIRD = TITLE_PROJECT + "-4"
+TITLE_ELSEWHERE = "OTHER" "-7"
+TITLE_KEYS = (TITLE_ISSUE, TITLE_SECOND, TITLE_THIRD, TITLE_ELSEWHERE)
 # The title the request's clip speaks, as the case's fixture gives it, and the description the unit
 # writes when the room gives none.
-TITLE_WORDS = "paper lantern check"
+TITLE_WORDS = read("title-words").strip() or "paper lantern check"
 TITLE_SPEC = "A person asked the voice for this issue in a meeting."
 
 
 def title_row(ident, act, at):
-    """A held file_issue row of that request."""
+    """A held file_issue row of that request. title-made-up-body: the voice adds a description."""
+    arguments = {"project": TITLE_PROJECT, "title": TITLE_WORDS}
+    if "title-made-up-body" in SCENARIO:
+        arguments["body"] = "Check the paper lantern."
     return {"id": ident, "at": iso(at), "act": act, "name": "file_issue", "status": "held",
-            "target": "ABC", "link": "", "text": TITLE_WORDS}
+            "target": TITLE_PROJECT, "link": "", "text": TITLE_WORDS, "arguments": json.dumps(arguments)}
 
 
 def write_title_act(start, end):
@@ -1166,7 +1176,8 @@ def write_title_act(start, end):
     file_issue rows and the end of the exchange. The controls: title-question asks the room for a
     description and files nothing; title-files-twice and title-refused-then-ok call file_issue
     again 5 s after the first row settled, so that a count made at that row reads one; title-no-end
-    is a build that logs no exchange_end."""
+    is a build that logs no exchange_end; title-second-held settles its second call 8 s after that
+    end. title-late-second's second call comes as the exit pauses capture (POST /api/pause)."""
     seeded()
 
     def open_write(sessions):
@@ -1179,22 +1190,18 @@ def write_title_act(start, end):
     write("active-session", "session-1\n")
     emit(kind="ws", due=start + 10, event={"type": "session_started", "session_id": "session-1"})
     write("write-session-kind", read("span").strip() + "\n")
-    emit(kind="ws", due=end + 50, event={"type": "voice_exchange_started", "session_id": "session-1"})
+    if "title-no-exchange" not in SCENARIO:
+        emit(kind="ws", due=end + 50, event={"type": "voice_exchange_started", "session_id": "session-1"})
     if "title-no-end" not in SCENARIO:
         emit(kind="timing", due=end + 6000, event="exchange_end", session_id="session-1")
-    if "title-words-after-end" not in SCENARIO:
-        emit(kind="timing", due=end + 6200, event="delivery_settled", session_id="session-1",
-             exchanges="1", complete=True)
     if "title-words-after-end" in SCENARIO:
         # The exchange's end is readable before the voice's words are stored, which the unit's two
-        # queues allow: the step must wait for the delivery barrier rather than read once and call
-        # the exchange wordless. The words come 14 s after that end, 8 s inside the step's answer
-        # deadline: a step that reads the record once must miss them however late its one read
-        # lands, and at 3 s it did not, since a loaded machine stretches that read by seconds.
+        # queues allow: the step must judge an empty record at its answer deadline, not read once and
+        # call the exchange wordless. The words come 8 s after that end, 6 s inside the deadline: a
+        # step that reads the record once must miss them however late its one read lands, and at 3 s
+        # it did not, since a loaded machine stretches that read by seconds.
         speech("speech-title-late-words", end + 14000, 900,
                text="I can file that. What should the description say?")
-        emit(kind="timing", due=end + 14500, event="delivery_settled", session_id="session-1",
-             exchanges="1", complete=True)
         return
     if "title-error-link" in SCENARIO:
         # Dispatch created the issue and did not confirm it: the row settles as an error and keeps
@@ -1217,20 +1224,39 @@ def write_title_act(start, end):
         # the unit can each cause.
         return
     if "title-question" in SCENARIO:
+        # The break and the escape byte are the voice's: the step must quote them on its one line.
         speech("speech-title-question", end + 100, 900,
-               text="I can file that. What should the description say?")
+               text="I can file that.\n\x1bWhat should the description say?")
         return
     emit(kind="write-row", due=end + 100, act="file", row=title_row(1, "file", end + 100))
+    if "title-stays-held" in SCENARIO:
+        # Dispatch never answers the call: no reader of the record can tell whether it made an issue.
+        return
+    if "title-late-settle" in SCENARIO:
+        # The call settles 40 s after the step's answer deadline, so the step has already ended
+        # UNKNOWN when the record first links the issue, and 20 s before the exit stops waiting.
+        emit(kind="write-row", due=end + 60000, act="file",
+             row={"status": "ok", "link": "dispatch://" + TITLE_ISSUE})
+        return
+    if "title-other-project" in SCENARIO:
+        # The voice misheard the project and filed in another one.
+        emit(kind="write-row", due=end + 400, act="file",
+             row={"status": "ok", "target": "OTHER", "link": "dispatch://" + TITLE_ELSEWHERE})
+        return
     if "title-refused-then-ok" in SCENARIO:
         emit(kind="write-row", due=end + 400, act="file",
              row={"status": "error", "link": "", "reason": "refused"})
     else:
         emit(kind="write-row", due=end + 400, act="file",
              row={"status": "ok", "link": "dispatch://" + TITLE_ISSUE})
-    if not SCENARIO & {"title-files-twice", "title-refused-then-ok"}:
+    if "title-files-thrice" in SCENARIO:
+        emit(kind="write-row", due=end + 1000, act="file-third", row=title_row(3, "file-third", end + 1000))
+        emit(kind="write-row", due=end + 1200, act="file-third",
+             row={"status": "ok", "link": "dispatch://" + TITLE_THIRD})
+    if not SCENARIO & {"title-files-twice", "title-files-thrice", "title-second-held", "title-refused-then-ok"}:
         return
     emit(kind="write-row", due=end + 5000, act="file-again", row=title_row(2, "file-again", end + 5000))
-    emit(kind="write-row", due=end + 5200, act="file-again",
+    emit(kind="write-row", due=end + (14000 if "title-second-held" in SCENARIO else 5200), act="file-again",
          row={"status": "ok", "link": "dispatch://" + TITLE_SECOND})
 
 
@@ -1632,6 +1658,8 @@ def clip(path):
         elif cid == b"data":
             size = n
         pos += 8 + n + (n & 1)
+    if not words and os.path.basename(path) == "file-title.wav":
+        words = ["write-title"]  # The clip shipped with the driver: speech, with no gwfk chunk.
     if not words or not rate or not frame or size is None:
         raise ValueError("no gwfk, fmt or data chunk")
     return words, size * 1000 // (rate * frame)
@@ -2550,9 +2578,13 @@ def curl(args):
                     if path == "api/v1/issues/%s/events?after=0&limit=1&order=asc" % key:
                         if "title-twice-no-events" in SCENARIO and key == TITLE_SECOND:
                             return answer(503, {"error": "events temporarily unavailable"})
+                        # title-other-writer: the row links an issue another session created.
+                        # title-clock-behind: Dispatch's clock runs a minute behind the Pi's.
+                        writer = "other-session-1" if "title-other-writer" in SCENARIO else "pi-session-1"
+                        behind = 60000 if "title-clock-behind" in SCENARIO else 0
                         return answer(200, [{"type": "issue.created", "issue_key": key,
-                                             "actor": {"kind": "session", "id": "pi-session-1"},
-                                             "created_at": iso(now_ms())}])
+                                             "actor": {"kind": "session", "id": writer},
+                                             "created_at": iso(now_ms() - behind)}])
                     if path == "api/v1/issues/" + key:
                         # title-capitals: the voice capitalized and punctuated the title it filed,
                         # as a voice may; title-wrong-title: a title that holds none of its words.
@@ -2822,6 +2854,9 @@ def curl(args):
             t = now_ms()
             if "write-acts" in SCENARIO:
                 log_to("write-pauses.log", str(t))
+            if "title-late-second" in SCENARIO:
+                emit(kind="write-row", due=t, act="file-again",
+                     row=dict(title_row(2, "file-again", t), status="ok", link="dispatch://" + TITLE_SECOND))
             if any(i["kind"] == "sound" and i["tag"].startswith("speech-") and i["start"] <= t + 5 < i["end"] for i in timeline()):
                 if "pause-late" in SCENARIO:
                     first = max(i["due"] for i in timeline() if i["kind"] == "timing" and i.get("event") == "first_audio")
@@ -2858,6 +2893,8 @@ def curl(args):
         return answer(204, "")
     if method == "GET" and path.endswith("/voice-record"):
         if "write-title" in SCENARIO:
+            if "title-record-gone" in SCENARIO and level() != "recording":
+                return answer(503, {"error": "record temporarily unavailable"})
             # What the voice said in the exchange, as the unit records it: the step quotes it when
             # the voice answered the request and filed nothing.
             spoke = [i for i in sorted(timeline(), key=lambda i: i.get("start", 0))
@@ -3668,15 +3705,19 @@ JSON
   # write-title's fixture: the one request's clip and the title it speaks (accept-voice.sh --help,
   # --script). title-bad-fixture's names no title, and title-no-clip's a clip that is not there.
   cat >"$dir/file-title.json" <<'JSON'
-{"file_title":{"clip":"write-title.wav","title":"paper lantern check"}}
+{"file_title":{"clip":"write-title.wav","project":"ABC","title":"paper lantern check"}}
 JSON
   case $1 in
     write-case-unicode)
       jq '.file.text = "strasse"' "$dir/writes.json" >"$dir/writes-unicode.json"
       mv -- "$dir/writes-unicode.json" "$dir/writes.json"
       ;;
-    title-bad-fixture) printf '%s\n' '{"file_title":{"clip":"write-title.wav"}}' >"$dir/file-title.json" ;;
-    title-no-clip) printf '%s\n' '{"file_title":{"clip":"no-such-clip.wav","title":"paper lantern check"}}' >"$dir/file-title.json" ;;
+    title-bad-fixture) printf '%s\n' '{"file_title":{"clip":"write-title.wav","project":"ABC"}}' >"$dir/file-title.json" ;;
+    title-no-clip) printf '%s\n' '{"file_title":{"clip":"no-such-clip.wav","project":"ABC","title":"paper lantern check"}}' >"$dir/file-title.json" ;;
+    title-shipped)
+      jq -r '.file_title.project' "$repo_root/deploy/pi/clips/file-title.json" >"$dir/state/title-project"
+      jq -r '.file_title.title' "$repo_root/deploy/pi/clips/file-title.json" >"$dir/state/title-words"
+      ;;
   esac
   python3 -c 'import sqlite3, sys
 connection = sqlite3.connect(sys.argv[1])
@@ -4597,7 +4638,7 @@ launch audit-foreign 'write-acts,write-no-exchange,audit-no-active,audit-foreign
 launch audit-keep-slow 'write-acts,slow-session-end' '' -- "${write_args[@]}" --keep
 launch audit-keep-error 'write-acts,audit-keep-record-fail' '' -- "${write_args[@]}" --keep
 launch audit-no-keep-error 'write-acts,audit-keep-record-fail' '' -- "${write_args[@]}"
-for scenario in confirmation-question refusal bad-key close-refusal wrong-result wrong-title wrong-recipient missing-recipient cleanup-refusal cleanup-no-close pause-fails no-people preflight-assigned assigned assigned-ok refused; do
+for scenario in confirmation-question refusal bad-key close-refusal wrong-result wrong-title wrong-recipient missing-recipient cleanup-refusal cleanup-no-close pause-fails no-people preflight-assigned assigned assigned-ok refused late-settle; do
   launch "write-$scenario" "write-acts,write-$scenario" '' -- "${write_args[@]}"
 done
 
@@ -4609,19 +4650,36 @@ launch title-capitals 'write-title,title-capitals' '' -- "${title_args[@]}"
 launch title-no-end 'write-title,title-no-end' '' -- "${title_args[@]}"
 launch title-question 'write-title,title-question' '' -- "${title_args[@]}"
 launch title-silent 'write-title,title-silent' '' -- "${title_args[@]}"
-# A call that lands after the exchange ended: the step must wait its answer deadline out and pass,
-# not call it a voice that answered and filed nothing.
-# The second call's issue cannot be attributed, which is one of write_claim's four UNKNOWN paths:
-# the step must still name the double filing, because its rows alone prove it.
+# With no --script the step reads the fixture and clip shipped beside the driver.
+launch title-shipped write-title '' -- --step write-title --event-timeout 10 --answer-timeout 20 \
+  --project "$(jq -r '.file_title.project' "$repo_root/deploy/pi/clips/file-title.json")"
+launch title-made-up-body 'write-title,title-made-up-body' '' -- "${title_args[@]}"
+# What the run filed is the exit's to close, whichever line the step ended on: a third call's issue,
+# a second one still held when the exchange ends, one the step never counted, one filed in another
+# project, one whose row settles after the step gave up on it, one filed in a run that ended before
+# it read the record, and one that Dispatch's clock dates before its row. An issue the exit does not
+# close is named: another writer's, one of a call that never settles, and all of them when it cannot
+# read the record once paused.
+case_scale[title-files-thrice]=1
+case_scale[title-second-held]=1
+for name in files-thrice second-held late-second other-project late-settle no-exchange clock-behind \
+  other-writer stays-held record-gone; do
+  launch "title-$name" "write-title,title-$name" '' -- "${title_args[@]}"
+done
+# The second call's issue cannot be attributed, as Dispatch does not serve its events: the step must
+# still name the double filing, because its rows alone prove it, and the exit must name the issue it
+# leaves open.
 case_scale[title-twice-no-events]=1
 launch title-twice-no-events 'write-title,title-files-twice,title-twice-no-events' '' -- "${title_args[@]}"
 # An error row that keeps its link: the step must name the status and still close the issue
-# Dispatch made. With the claim after the status check it closes nothing, which is the control.
+# Dispatch made.
 launch title-error-link 'write-title,title-error-link' '' -- "${title_args[@]}"
-# The voice's words reach the record after the exchange's end: the step must wait for the delivery
-# barrier before it judges an empty record, not read once and report that nothing was seen.
+# The voice's words reach the record after the exchange's end: the step must judge an empty record at
+# its answer deadline, not read once and report that nothing was seen.
 case_scale[title-words-after-end]=1
 launch title-words-after-end 'write-title,title-words-after-end' '' -- "${title_args[@]}"
+# A call that lands after the exchange ended: the step must wait its answer deadline out and pass,
+# not call it a voice that answered and filed nothing.
 case_scale[title-late-file]=1
 launch title-late-file 'write-title,title-late-file' '' -- "${title_args[@]}"
 # The two-call cases and their control run at the Pi's pace (pi_pace): the fake calls file_issue
@@ -4637,12 +4695,12 @@ launch title-no-spec 'write-title,title-no-spec' '' -- "${title_args[@]}"
 launch title-wrong-title 'write-title,title-wrong-title' '' -- "${title_args[@]}"
 launch title-no-fixture write-title '' -- "${title_args[@]/@file-title.json/@no-such-fixture.json}"
 launch title-bad-fixture write-title '' -- "${title_args[@]}"
+launch title-wrong-project write-title '' -- "${title_args[@]/#ABC/OTHER}"
 launch title-no-clip write-title '' -- "${title_args[@]}"
 no_envoy_session[title-no-envoy]=1
 launch title-no-envoy write-title '' -- "${title_args[@]}"
 # The second call's own control: the driver without its wait for the exchange to end counts the
-# session's file_issue rows while the second call is still on its way, so it passes on the first
-# row and leaves the issue the second call filed open.
+# session's file_issue rows while the second call is still on its way, so it passes on the first row.
 mkdir -p "$root/no-end-wait"
 cp -- "$repo_root/deploy/pi/pi-lib.sh" "$repo_root/deploy/pi/recording-times.awk" "$root/no-end-wait/"
 # shellcheck disable=SC2016 # The line is the driver's, matched literally.
@@ -4654,7 +4712,7 @@ launch title-twice-no-wait 'write-title,title-files-twice' '' -- "${title_args[@
 }
 
 check_write_acts_cases() {
-  local line name request write_probe_key write_issue_key title_issue title_second title_fixture title_clip
+  local line name request write_probe_key write_issue_key title_issue title_second title_third title_elsewhere title_shipped title_fixture title_clip
 write_probe_key=ABC
 write_probe_key+=-1
 write_issue_key=ABC
@@ -4840,16 +4898,19 @@ expect_no_line write-assigned 'PASS: write-acts: file_issue'
 expect_rc write-refused 1
 expect_line write-refused 'FAIL: write-acts: file_issue status error, want ok'
 expect_no_line write-refused 'PASS: write-acts: file_issue'
+# The step gave up on the file call before its row linked an issue: the exit still closes it.
+expect_rc write-late-settle 2
+expect_line write-late-settle 'UNKNOWN: write-acts: file_issue stayed held'
 expect_rc write-assigned-ok 1
 expect_line write-assigned-ok "FAIL: write-acts: filed issue $write_issue_key has an assignee or a route"
 expect_no_line write-assigned-ok 'PASS: write-acts: file_issue'
 for name in write-no-test-sessions write-refusal write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused; do
   expect_no_line "$name" 'PASS: write-acts: undo'
 done
-for name in write-pass write-case-record write-case-dispatch write-case-unicode write-no-test-sessions write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-title write-wrong-recipient write-missing-recipient write-cleanup-refusal write-cleanup-no-close write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused; do
+for name in write-pass write-case-record write-case-dispatch write-case-unicode write-no-test-sessions write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-title write-wrong-recipient write-missing-recipient write-cleanup-refusal write-cleanup-no-close write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused write-late-settle; do
   expect_restored "$name"
 done
-for name in write-pass write-case-record write-case-dispatch write-case-unicode write-wrong-result write-wrong-recipient write-missing-recipient write-assigned write-assigned-ok; do
+for name in write-pass write-case-record write-case-dispatch write-case-unicode write-wrong-result write-wrong-recipient write-missing-recipient write-assigned write-assigned-ok write-late-settle; do
   [[ -s $root/$name/state/closed-$write_probe_key && -s $root/$name/state/closed-$write_issue_key ]] \
     || check_failed "$name: this run's issues were not both closed"
 done
@@ -4861,7 +4922,7 @@ done
 [[ ! -e $root/write-refusal/state/preflight-created ]] || check_failed 'write-refusal: an issue was created despite refusal'
 [[ ! -e $root/write-pause-fails/state/closed-$write_issue_key && ! -e $root/write-pause-fails/state/ask-retracted ]] \
   || check_failed 'write-pause-fails: scratch cleanup ran without a pause'
-for name in write-pass write-case-record write-case-dispatch write-case-unicode write-no-test-sessions write-confirmation-question write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-cleanup-refusal write-cleanup-no-close write-pause-fails write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused; do
+for name in write-pass write-case-record write-case-dispatch write-case-unicode write-no-test-sessions write-confirmation-question write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-cleanup-refusal write-cleanup-no-close write-pause-fails write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused write-late-settle; do
   while IFS= read -r request; do
     case $request in
       "POST https://dispatch.example/api/v1/issues/$write_probe_key/messages"|"POST https://dispatch.example/api/v1/issues/$write_probe_key/status-change"|\
@@ -4877,25 +4938,39 @@ title_issue=ABC
 title_issue+=-2
 title_second=ABC
 title_second+=-3
+title_third=ABC
+title_third+=-4
+title_elsewhere=OTHER
+title_elsewhere+=-7
+title_shipped=$(jq -r '.file_title.project' "$repo_root/deploy/pi/clips/file-title.json")-2
 expect_rc title-pass 0
 for line in 'PASS: write-title: the request opened the recorder session session-1 and a voice exchange' \
   "PASS: write-title: one file_issue row, act file, status ok, dispatch://$title_issue in ABC, created by the Pi after the request" \
   "PASS: write-title: $title_issue holds the spoken title, with no assignee and no route" \
-  "PASS: write-title: $title_issue has a description, which the unit wrote without the room giving one" \
+  "PASS: write-title: $title_issue has a description" \
   'PASS: write-title: deleted test session session-1 and its recording'; do
   expect_line title-pass "$line"
 done
+expect_no_line title-pass 'made up a description'
+expect_rc title-made-up-body 0
+expect_line title-made-up-body "NOTE: write-title: the voice made up a description for $title_issue: the room gave none"
+expect_rc title-shipped 0
+expect_line title-shipped "PASS: write-title: $title_shipped holds the spoken title, with no assignee and no route"
+grep -Fq "$repo_root/deploy/pi/clips/" "$root/title-shipped/state/aplay.log" \
+  || check_failed 'title-shipped: the step did not play a clip shipped beside the driver'
 # The voice may capitalize and punctuate the title it files; the room's words must be in it.
 expect_rc title-capitals 0
 expect_line title-capitals "PASS: write-title: $title_issue holds the spoken title, with no assignee and no route"
 # A build that logs no exchange_end: the count waits to the answer deadline and still passes.
 expect_rc title-no-end 0
 expect_line title-no-end "PASS: write-title: one file_issue row, act file, status ok, dispatch://$title_issue in ABC"
-for name in title-pass title-capitals title-no-end; do
+for name in title-pass title-capitals title-no-end title-shipped title-made-up-body; do
+  request=$title_issue
+  [[ $name != title-shipped ]] || request=$title_shipped
   [[ $(cat "$root/$name/state/aplays" 2>/dev/null) == 1 ]] \
     || check_failed "$name: the step played $(cat "$root/$name/state/aplays" 2>/dev/null) clips, not the one request"
   [[ $(cat "$root/$name/state/write-session-kind") == test ]] || check_failed "$name: the write session was not a test session"
-  [[ -s $root/$name/state/closed-$title_issue ]] || check_failed "$name: the run left the issue it filed open"
+  [[ -s $root/$name/state/closed-$request ]] || check_failed "$name: the run left the issue it filed open"
 done
 # The control the step exists for: the voice answers the request with a question about the
 # description and files nothing. That is the regression the step is written for, so it fails and
@@ -4919,8 +4994,6 @@ if len(asked) != 1 or any(i.get("kind") == "write-row" for i in items):
 PY
 [[ ! -e $root/title-question/state/closed-$title_issue ]] \
   || check_failed 'title-question: the run closed an issue nothing filed'
-# A voice that never answered at all: the rig, the vendor or the unit, not the behaviour under
-# test, so this one is UNKNOWN.
 expect_rc title-late-file 0
 expect_line title-late-file "PASS: write-title: one file_issue row, act file, status ok, dispatch://$title_issue in ABC"
 expect_no_line title-late-file 'filed no issue'
@@ -4929,6 +5002,11 @@ expect_no_line title-late-file 'filed no issue'
 expect_rc title-twice-no-events 1
 expect_line title-twice-no-events "FAIL: write-title: the session holds 2 file_issue rows, not one; the second is act file-again, status ok, link dispatch://$title_second"
 expect_no_line title-twice-no-events 'UNKNOWN'
+expect_line title-twice-no-events "FAIL: write-title: cannot read /api/v1/issues/$title_second/events?after=0&limit=1&order=asc: 503 events temporarily unavailable; it was not closed: check it by hand"
+[[ -s $root/title-twice-no-events/state/closed-$title_issue ]] \
+  || check_failed 'title-twice-no-events: the run left the issue of its first call open'
+[[ ! -e $root/title-twice-no-events/state/closed-$title_second ]] \
+  || check_failed 'title-twice-no-events: the run closed an issue it could not attribute to the unit'
 expect_rc title-error-link 1
 expect_line title-error-link 'FAIL: write-title: file_issue status error (created but not confirmed), want ok'
 [[ -s $root/title-error-link/state/closed-$title_issue ]] \
@@ -4936,8 +5014,56 @@ expect_line title-error-link 'FAIL: write-title: file_issue status error (create
 expect_rc title-words-after-end 1
 expect_line title-words-after-end 'FAIL: write-title: the voice answered the request and filed no issue (it said "I can file that. What should the description say?")'
 expect_no_line title-words-after-end 'UNKNOWN'
+expect_rc title-files-thrice 1
+expect_line title-files-thrice "FAIL: write-title: the session holds 3 file_issue rows, not one"
+for request in "$title_issue" "$title_second" "$title_third"; do
+  [[ -s $root/title-files-thrice/state/closed-$request ]] \
+    || check_failed "title-files-thrice: the run left $request open"
+done
+# The second call was still held when the exchange ended: its outcome is waited for, then named.
+expect_rc title-second-held 1
+expect_line title-second-held "FAIL: write-title: the session holds 2 file_issue rows, not one; the second is act file-again, status ok, link dispatch://$title_second"
+# The second call came after the count, which had passed: the exit counts again once paused.
+expect_rc title-late-second 1
+expect_line title-late-second 'FAIL: write-title: the voice called file_issue again after the step counted 1: the session holds 2 file_issue rows'
+for name in title-second-held title-late-second; do
+  for request in "$title_issue" "$title_second"; do
+    [[ -s $root/$name/state/closed-$request ]] || check_failed "$name: the run left $request open"
+  done
+done
+expect_rc title-other-project 1
+expect_line title-other-project "FAIL: write-title: filed issue dispatch://$title_elsewhere is outside ABC"
+[[ -s $root/title-other-project/state/closed-$title_elsewhere ]] \
+  || check_failed 'title-other-project: the run left the issue it filed in another project open'
+expect_rc title-late-settle 2
+expect_line title-late-settle 'UNKNOWN: write-title: file_issue stayed held'
+[[ -s $root/title-late-settle/state/closed-$title_issue ]] \
+  || check_failed 'title-late-settle: the run left open the issue whose row settled after the step ended'
+expect_rc title-no-exchange 2
+expect_line title-no-exchange 'UNKNOWN: write-title: no voice exchange event'
+expect_rc title-clock-behind 2
+expect_line title-clock-behind "UNKNOWN: write-title: $title_issue predates this run's file request"
+for name in title-no-exchange title-clock-behind; do
+  [[ -s $root/$name/state/closed-$title_issue ]] || check_failed "$name: the run left the issue it filed open"
+done
+# A row that links an issue another session created contradicts itself, and that issue is not touched.
+expect_rc title-other-writer 1
+expect_line title-other-writer "FAIL: write-title: Dispatch says that another writer created $title_issue, not the Pi; it was not closed: check it by hand"
+[[ ! -e $root/title-other-writer/state/closed-$title_issue ]] \
+  || check_failed "title-other-writer: the run closed another writer's issue"
+# Nothing links the issue of a call that never settled, so the exit can only send a person to look.
+expect_rc title-stays-held 2
+expect_line title-stays-held 'UNKNOWN: write-title: file_issue stayed held'
+expect_line title-stays-held 'FAIL: write-title: the file_issue call of act file ended held (reason: none) with no link, so Dispatch may hold an issue this run cannot name: look for one the unit opened in ABC at '
+# The record is the only list of what the run filed: when the exit cannot read it, the session stays.
+expect_rc title-record-gone 1
+expect_line title-record-gone 'FAIL: write-title: cannot read what test session session-1 filed; it is kept, with its recording: close each issue that http://127.0.0.1:8080/api/sessions/session-1/voice-record links, then curl --request DELETE http://127.0.0.1:8080/api/sessions/session-1'
+[[ ! -e $root/title-record-gone/state/deleted.log ]] \
+  || check_failed 'title-record-gone: the run deleted the only list of what it filed'
+# A voice that never answered at all: the rig, the vendor or the unit, not the behaviour under
+# test, so this one is UNKNOWN.
 expect_rc title-silent 2
-expect_line title-silent 'UNKNOWN: write-title: the voice neither answered the request nor filed an issue'
+expect_line title-silent 'UNKNOWN: write-title: the session holds no file_issue row and no words of the voice'
 expect_no_line title-silent 'FAIL:'
 [[ ! -e $root/title-silent/state/closed-$title_issue ]] \
   || check_failed 'title-silent: the run closed an issue nothing filed'
@@ -4956,11 +5082,9 @@ done
 [[ ! -e $root/title-refused-then-ok/state/closed-$title_issue ]] \
   || check_failed 'title-refused-then-ok: the run closed an issue its refused call never filed'
 # That control's own control: the same voice against the driver with its wait for the exchange's
-# end taken out passes, wrongly, and leaves the second call's issue open.
-expect_rc title-twice-no-wait 0
+# end taken out counts one call. Its exit can still see the second one, so the run's status is not
+# the control.
 expect_line title-twice-no-wait "PASS: write-title: one file_issue row, act file, status ok, dispatch://$title_issue in ABC"
-[[ ! -e $root/title-twice-no-wait/state/closed-$title_second ]] \
-  || check_failed "title-twice-no-wait: the driver without the wait closed the second call's issue, so the wait is not what title-files-twice shows"
 # The filed issue must hold the spoken title and a description.
 expect_rc title-wrong-title 1
 expect_line title-wrong-title "FAIL: write-title: the title of $title_issue does not hold the words the room spoke"
@@ -4977,32 +5101,43 @@ expect_rc title-no-fixture 2
 expect_line title-no-fixture 'UNKNOWN: write-title: cannot read fixture'
 expect_rc title-bad-fixture 2
 expect_line title-bad-fixture 'UNKNOWN: write-title: invalid fixture'
+expect_rc title-wrong-project 2
+expect_line title-wrong-project 'UNKNOWN: write-title: the request clip names the project ABC, not OTHER'
 expect_rc title-no-clip 2
 expect_line title-no-clip 'UNKNOWN: write-title: cannot read the request clip'
 expect_rc title-no-envoy 2
 expect_line title-no-envoy 'UNKNOWN: write-title: no Pi Envoy session'
-for name in title-no-fixture title-bad-fixture title-no-clip title-no-envoy; do
+for name in title-no-fixture title-bad-fixture title-wrong-project title-no-clip title-no-envoy; do
   [[ ! -e $root/$name/state/aplays ]] || check_failed "$name: the step played a clip before it could read what it needs"
   [[ ! -e $root/$name/state/resumes.log ]] || check_failed "$name: the step resumed capture before it could read what it needs"
 done
 # Each run restores the unit, deletes the test session it opened, keeps the meeting recorded before
 # it, and changes nothing in Dispatch but the issues it filed.
 for name in title-pass title-capitals title-no-end title-question title-silent title-late-file \
-  title-words-after-end title-error-link title-files-twice title-twice-no-events \
+  title-words-after-end title-error-link title-files-twice title-files-thrice title-twice-no-events \
+  title-shipped title-made-up-body title-second-held title-late-second \
+  title-other-project title-late-settle title-stays-held title-record-gone \
+  title-no-exchange title-clock-behind title-other-writer title-wrong-project \
   title-refused-then-ok title-twice-no-wait title-wrong-title title-no-spec title-no-fixture \
   title-bad-fixture title-no-clip title-no-envoy; do
   expect_restored "$name"
   while IFS= read -r request; do
     case $request in
       "POST https://dispatch.example/api/v1/issues/$title_issue/messages"|"POST https://dispatch.example/api/v1/issues/$title_issue/status-change"|\
-      "POST https://dispatch.example/api/v1/issues/$title_second/messages"|"POST https://dispatch.example/api/v1/issues/$title_second/status-change") ;;
+      "POST https://dispatch.example/api/v1/issues/$title_second/messages"|"POST https://dispatch.example/api/v1/issues/$title_second/status-change"|\
+      "POST https://dispatch.example/api/v1/issues/$title_third/messages"|"POST https://dispatch.example/api/v1/issues/$title_third/status-change"|\
+      "POST https://dispatch.example/api/v1/issues/$title_shipped/messages"|"POST https://dispatch.example/api/v1/issues/$title_shipped/status-change"|\
+      "POST https://dispatch.example/api/v1/issues/$title_elsewhere/messages"|"POST https://dispatch.example/api/v1/issues/$title_elsewhere/status-change") ;;
       'DELETE http://127.0.0.1:8080/api/sessions/session-1') ;;
       'DELETE '*|'POST https://dispatch.example/api/v1/issues/'*) check_failed "$name: unexpected mutation: $request" ;;
     esac
   done <"$root/$name/state/curl.log"
 done
 for name in title-pass title-capitals title-no-end title-question title-silent title-late-file \
-  title-words-after-end title-error-link title-files-twice title-twice-no-events \
+  title-words-after-end title-error-link title-files-twice title-files-thrice title-twice-no-events \
+  title-shipped title-made-up-body title-second-held title-late-second \
+  title-other-project title-late-settle title-stays-held \
+  title-no-exchange title-clock-behind title-other-writer \
   title-refused-then-ok title-twice-no-wait title-wrong-title title-no-spec; do
   [[ -s $root/$name/state/deleted.log ]] && grep -Fxq session-1 "$root/$name/state/deleted.log" \
     || check_failed "$name: the write session was not deleted"
@@ -5010,15 +5145,9 @@ for name in title-pass title-capitals title-no-end title-question title-silent t
   [[ -s $root/$name/state/sessions.json ]] && jq -e 'any(.[]; .id == "earlier-1") and all(.[]; .id != "session-1")' "$root/$name/state/sessions.json" >/dev/null \
     || check_failed "$name: the earlier session did not remain, or the write session survived"
 done
-# The fixture a run with no --script reads, shipped beside the driver: the driver's own test of it,
-# and the clip it names.
+# The fixture and clip that title-shipped read beside the driver.
 title_fixture=$repo_root/deploy/pi/clips/file-title.json
-jq -e '.file_title | type == "object" and (.clip | type == "string" and length > 0) and (.title | type == "string" and length > 0)' \
-  "$title_fixture" >/dev/null 2>&1 \
-  || check_failed "deploy/pi/clips/file-title.json is not the fixture write-title reads without --script"
-title_clip=$repo_root/deploy/pi/clips/$(jq -r '.file_title.clip // empty' "$title_fixture" 2>/dev/null)
-[[ -s $title_clip && $(head -c 4 "$title_clip") == RIFF ]] \
-  || check_failed "the shipped write-title fixture names $title_clip, which is no WAV file"
+title_clip=$(jq -r '.file_title.clip // empty' "$title_fixture")
 # The runbook's copy block brings those two files to the Pi, and runbook_blocks_test.sh cannot see
 # it: that test reads only blocks with its own marker, and this block carries none. So the paths it
 # names are checked here, where the fixture and the clip already are.
