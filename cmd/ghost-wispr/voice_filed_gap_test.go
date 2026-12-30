@@ -978,7 +978,9 @@ func TestAWordAcrossTheCloseReachesTheVoiceTaggedWithTheMeetingThatStoresIt(t *t
 			// the retry, the silence timer's end opens the next meeting from
 			// its own goroutine, and the test waits only for that meeting's
 			// start hook, which runs before the flush stores the words: each
-			// word is looked for until testWait has passed.
+			// word is looked for until testWait has passed. Only the words the
+			// stream said are looked for, since a look for a word it never said
+			// takes all of testWait.
 			storedIn := func(text string) string {
 				deadline := time.Now().Add(testWait)
 				for {
@@ -998,8 +1000,13 @@ func TestAWordAcrossTheCloseReachesTheVoiceTaggedWithTheMeetingThatStoresIt(t *t
 			if got := storedIn(opening); got != old {
 				t.Fatalf("control: %q was stored in %q, want the old meeting %s", opening, got, old)
 			}
-			if got := storedIn(later); splitByFlush && got != nextID {
-				t.Fatalf("control: %q was stored in %q, want the next meeting %s", later, got, nextID)
+			// Only the retry says the later words.
+			said := []string{opening, edge}
+			if splitByFlush {
+				if got := storedIn(later); got != nextID {
+					t.Fatalf("control: %q was stored in %q, want the next meeting %s", later, got, nextID)
+				}
+				said = append(said, later)
 			}
 			edgeIn := storedIn(edge)
 			if edgeIn == "" || !heard.Filed {
@@ -1012,7 +1019,7 @@ func TestAWordAcrossTheCloseReachesTheVoiceTaggedWithTheMeetingThatStoresIt(t *t
 			if tag != edgeIn {
 				t.Errorf("the word across the close reached the voice tagged with meeting %q, but meeting %q stores it (old %s, next %s)", tag, edgeIn, old, nextID)
 			}
-			for _, text := range []string{opening, edge, later} {
+			for _, text := range said {
 				switch in := storedIn(text); {
 				case in == old && slices.Contains(recent, text):
 					t.Errorf("the next meeting's voice opened with the old meeting's words %q in its seed: %q", text, recent)
