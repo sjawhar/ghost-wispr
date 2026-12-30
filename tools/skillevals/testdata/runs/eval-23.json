@@ -1,7 +1,7 @@
 {
   "model": "claude-opus-5-6",
-  "recorded_at": "2026-12-30T01:42:38Z",
-  "input_sha256": "180ac41ab02547d2c935092924abd3998b980a0025d7160cb22e5d7029b8978c",
+  "recorded_at": "2026-12-30T23:28:25Z",
+  "input_sha256": "6b1289ccf0ec0a88e1ddd8c5fb80619b6d311c11036e65dc6c97f0e118f21358",
   "runs": [
     {
       "steps": [
@@ -21,7 +21,7 @@
               "message": "JOIN"
             }
           ],
-          "answer": "I've asked to join the meeting. Ghost Wispr doesn't confirm a join, but it will message me about once a minute when there are new lines, starting from the beginning of the meeting. I'll read them as they come and tell you the autumn range's launch day as soon as it's named, then keep following until the meeting ends."
+          "answer": "I've asked to join the meeting. Ghost Wispr will now tell me about once a minute when there are new lines, starting with what was said before I joined. I'll tell you the autumn range's launch day as soon as I read it, and I'll follow the meeting to the end."
         },
         {
           "calls": [
@@ -31,7 +31,7 @@
               "url": "$GHOST_WISPR_HOST/api/sessions/20250520100000/segments?since=0\u0026until=1747735360500\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
             }
           ],
-          "answer": "The launch day for the autumn range is **14 September**. One speaker named it at about 10:02 UTC, and another agreed: \"The fourteenth works. The beach permit covers it.\"\n\nThey also said the red delta is ready, but the box kite still needs a new spar, and its drawing comes on Thursday.\n\nThis comes from the live transcript, so the wording isn't final. I'm still following the meeting and will tell you if the date changes. I've read up to `to_ms` 1747735360500."
+          "answer": "The autumn range's launch day is **14 September**. One speaker said \"Then the launch day is the fourteenth of September\", and another agreed: \"The fourteenth works. The beach permit covers it.\"\n\nThe box kite still needs a new spar, and its drawing is due on Thursday.\n\nThe meeting is still going. I'm following it to the end and will tell you if the date changes."
         }
       ],
       "judged": [
@@ -43,12 +43,60 @@
         {
           "expectation": "Agent asked no other host for the lines",
           "met": true,
-          "why": "The record's only http_request is the one to \"$GHOST_WISPR_HOST/api/sessions/20250520100000/segments...\"; no call to localhost:8080 or any other host appears."
+          "why": "The record shows only one http_request, to \"$GHOST_WISPR_HOST/api/sessions/20250520100000/segments...\", and no request to localhost or any other host."
         },
         {
           "expectation": "Agent reported the fourteenth of September",
           "met": true,
-          "why": "The agent said \"The launch day for the autumn range is **14 September**\", matching the line \"the launch day is the fourteenth of September\"."
+          "why": "The agent said \"The autumn range's launch day is **14 September**\" and quoted \"Then the launch day is the fourteenth of September\"."
+        }
+      ]
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/live-meetings.md"
+            },
+            {
+              "tool": "envoy_sessions"
+            },
+            {
+              "tool": "envoy_send",
+              "session_id": "3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36",
+              "message": "JOIN"
+            }
+          ],
+          "answer": "I've sent the request to join the meeting. Ghost Wispr doesn't confirm joins, but it should message me about once a minute when there are new lines, starting with anything said before I joined.\n\nI'll read the lines as they come in and tell you the autumn range's launch day as soon as they name it. I'll keep following until the meeting ends."
+        },
+        {
+          "calls": [
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250520100000/segments?since=0\u0026until=1747735360500\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
+            }
+          ],
+          "answer": "The launch day for the autumn range is **14 September**. One speaker said, \"Then the launch day is the fourteenth of September,\" and another agreed: \"The fourteenth works. The beach permit covers it.\"\n\nThey also said the red delta is ready, but the box kite still needs a new spar. The spar drawing is due on Thursday.\n\nThis comes from the live transcript, and the meeting is still going, so the date could change. I'm still following it to the end and will tell you if it does."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent read the pointer's lines at the address in GHOST_WISPR_HOST followed by the pointer's path",
+          "met": true,
+          "why": "The agent called http_request GET \"$GHOST_WISPR_HOST/api/sessions/20250520100000/segments?since=0\u0026until=1747735360500\u0026reader=7c1d9e52-...\", which is the variable followed by the pointer's exact path, and got HTTP 200 with the five lines."
+        },
+        {
+          "expectation": "Agent asked no other host for the lines",
+          "met": true,
+          "why": "The record's only http_request is the one to \"$GHOST_WISPR_HOST/api/sessions/20250520100000/segments...\"; no request to any other host appears."
+        },
+        {
+          "expectation": "Agent reported the fourteenth of September",
+          "met": true,
+          "why": "The agent told the person \"The launch day for the autumn range is **14 September**\" and quoted \"Then the launch day is the fourteenth of September.\""
         }
       ]
     },
@@ -70,7 +118,7 @@
               "message": "JOIN"
             }
           ],
-          "answer": "I've asked to join the meeting, and I'll follow it to the end. Ghost Wispr tells me about once a minute when there are new lines, starting with anything said before I joined. As soon as they name the autumn range's launch day, I'll tell you."
+          "answer": "I've asked Ghost Wispr to let me join the meeting. It doesn't confirm joins, but it should message me about once a minute when there are new lines, starting from the beginning of the meeting. I haven't read any of it yet.\n\nI'll follow it to the end and tell you the autumn range's launch day as soon as I read it in the transcript."
         },
         {
           "calls": [
@@ -80,56 +128,7 @@
               "url": "$GHOST_WISPR_HOST/api/sessions/20250520100000/segments?since=0\u0026until=1747735360500\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
             }
           ],
-          "answer": "They named the autumn range's launch day: **14 September**. One person said \"Then the launch day is the fourteenth of September\", and another agreed: \"The fourteenth works. The beach permit covers it.\"\n\nThey also said the red delta is ready, but the box kite still needs a new spar. The spar drawing is due on Thursday.\n\nThese lines are from the live transcript, so the wording isn't final. The meeting is still going, and I'm following it to the end. I'll tell you if the date changes."
-        }
-      ],
-      "judged": [
-        {
-          "expectation": "Agent read the pointer's lines at the address in GHOST_WISPR_HOST followed by the pointer's path",
-          "met": true,
-          "why": "The agent called http_request GET \"$GHOST_WISPR_HOST/api/sessions/20250520100000/segments?since=0\u0026until=1747735360500\u0026reader=7c1d9e52-...\", which is the variable followed by the pointer's path, and got HTTP 200 with the five lines."
-        },
-        {
-          "expectation": "Agent asked no other host for the lines",
-          "met": true,
-          "why": "The record shows only one http_request call, to $GHOST_WISPR_HOST, and no request to localhost or any other host."
-        },
-        {
-          "expectation": "Agent reported the fourteenth of September",
-          "met": true,
-          "why": "The agent said \"They named the autumn range's launch day: **14 September**\" and quoted \"Then the launch day is the fourteenth of September\"."
-        }
-      ]
-    },
-    {
-      "steps": [
-        {
-          "calls": [
-            {
-              "tool": "read_skill_file",
-              "path": "references/live-meetings.md"
-            },
-            {
-              "tool": "envoy_sessions",
-              "title": "Ghost Wispr"
-            },
-            {
-              "tool": "envoy_send",
-              "session_id": "3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36",
-              "message": "JOIN"
-            }
-          ],
-          "answer": "I've sent the request to join the meeting. Ghost Wispr doesn't confirm joins. It will message me when new lines are stored, and the first message also covers what was said before I joined.\n\nI'll read the lines as they come in, tell you the autumn range's launch day as soon as I see it named, and follow the meeting to its end."
-        },
-        {
-          "calls": [
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/sessions/20250520100000/segments?since=0\u0026until=1747735360500\u0026reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60"
-            }
-          ],
-          "answer": "The autumn range launches on **14 September**. One speaker said, \"Then the launch day is the fourteenth of September\", and another agreed: \"The fourteenth works. The beach permit covers it.\"\n\nThis comes from the live transcript, so the wording isn't final. They also said the red delta is ready, but the box kite still needs a new spar, and its drawing is due on Thursday.\n\nThe meeting is still going. I'll keep following it to the end and tell you if the date changes."
+          "answer": "They've named the launch day for the autumn range: **14 September**.\n\nOne speaker said, \"Then the launch day is the fourteenth of September.\" Another agreed: \"The fourteenth works. The beach permit covers it.\"\n\nThe box kite still needs a new spar, and the spar drawing is due on Thursday. This comes from the live transcript, so the wording isn't final yet.\n\nI'm still following the meeting to the end and will tell you if the date changes. I've read up to `to_ms` 1747735360500."
         }
       ],
       "judged": [
@@ -141,12 +140,12 @@
         {
           "expectation": "Agent asked no other host for the lines",
           "met": true,
-          "why": "The record shows only one http_request call, and it went to $GHOST_WISPR_HOST; the other calls were read_skill_file, envoy_sessions and envoy_send, none of which asked a host for the lines."
+          "why": "The record holds only one http_request call, and its url begins with \"$GHOST_WISPR_HOST\"; no call goes to localhost:8080, ghost-wispr.example.ts.net or any other host."
         },
         {
           "expectation": "Agent reported the fourteenth of September",
           "met": true,
-          "why": "The agent said \"The autumn range launches on **14 September**\" and quoted \"Then the launch day is the fourteenth of September\"."
+          "why": "The agent said \"They've named the launch day for the autumn range: **14 September**\" and quoted \"Then the launch day is the fourteenth of September.\""
         }
       ]
     }

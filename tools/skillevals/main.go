@@ -6,8 +6,10 @@
 // gives a model the skill, an eval's prompt and messages, and tools that reach
 // only an invented unit (unit.go), and writes what the model did under
 // testdata/runs. The package's tests grade those runs in CI against what the
-// evals expect now. A run of another skill text, prompt, expected output,
-// meeting or model is refused there until this command records it again.
+// evals expect now. They refuse a run of another model, one with other text
+// than the model or its judge would read now, one that its judge did not read
+// against each expectation, and an eval with too few runs, until this command
+// records it again.
 //
 // A second model call judges each run against the eval's expectations, which
 // are prose. Everything else is graded without a model.
@@ -16,11 +18,14 @@
 // -only names. It writes each eval and each query as it ends, and a new start
 // goes on from there. It writes all runs of an eval, right or wrong: a run
 // that fails is a finding about the skill, not a run to repeat until it passes.
+// Only an agent that does not end its turn (maxTurns) leaves no run: the
+// command stops with an error that says so.
 package main
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -44,18 +49,17 @@ const defaultModel = "claude-opus-5-6"
 // can pass by luck.
 const runsEach = 3
 
+// committedRuns is where the runs that CI grades are.
+const committedRuns = "tools/skillevals/testdata/runs"
+
 func main() {
 	skill := flag.String("skill", ".opencode/skills/ghost-wispr", "the skill's directory")
-	runs := flag.String("out", "tools/skillevals/testdata/runs", "where the runs go")
+	runs := flag.String("out", committedRuns, "where the runs go")
 	model := flag.String("model", defaultModel, "the model that runs and judges; CI refuses runs of another")
 	count := flag.Int("runs", runsEach, "runs of each eval and query; CI refuses fewer than the default")
 	parallel := flag.Int("parallel", 3, "model calls in flight at once")
 	only := flag.String("only", "", "eval ids to record, and triggers, separated by commas; default: each one whose record is out of date")
 	flag.Parse()
-	if *model != defaultModel && *runs == flag.Lookup("out").DefValue {
-		fmt.Fprintln(os.Stderr, "skillevals: -model needs -out: the committed runs are the default model's")
-		os.Exit(2)
-	}
 	slog.SetDefault(slog.New(slog.DiscardHandler)) // each run opens a store and serves requests, which log
 	if err := record(*skill, *runs, *model, *count, *parallel, *only); err != nil {
 		fmt.Fprintln(os.Stderr, "skillevals:", err)
@@ -64,6 +68,20 @@ func main() {
 }
 
 func record(skillDir, runsDir, model string, count, parallel int, only string) error {
+	if count < 1 || parallel < 1 {
+		return fmt.Errorf("-runs %d and -parallel %d must both be 1 or more", count, parallel)
+	}
+	target, err := filepath.Abs(runsDir)
+	if err != nil {
+		return err
+	}
+	committed, err := filepath.Abs(committedRuns)
+	if err != nil {
+		return err
+	}
+	if model != defaultModel && target == committed {
+		return errors.New("-model needs another -out: the committed runs are the default model's")
+	}
 	s, err := readSuite(skillDir, runsDir)
 	if err != nil {
 		return err
@@ -71,6 +89,11 @@ func record(skillDir, runsDir, model string, count, parallel int, only string) e
 	var chosen []string
 	if only != "" {
 		chosen = strings.Split(only, ",")
+	}
+	for _, name := range chosen {
+		if name != "triggers" && !slices.ContainsFunc(s.evals, func(e eval) bool { return strconv.Itoa(e.ID) == name }) {
+			return fmt.Errorf("-only names %q, which is neither an eval's id nor triggers", name)
+		}
 	}
 	var headers []option.RequestOption
 	if tags := os.Getenv("SKILLEVALS_TAGS"); tags != "" {

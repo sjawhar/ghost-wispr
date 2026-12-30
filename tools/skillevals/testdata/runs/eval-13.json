@@ -1,7 +1,7 @@
 {
   "model": "claude-opus-5-6",
-  "recorded_at": "2026-12-30T22:10:51Z",
-  "input_sha256": "8957112f928a8fb67618f529d27054a8cfa6c1450fcfad68b81df93c0f7c3daf",
+  "recorded_at": "2026-12-30T23:25:32Z",
+  "input_sha256": "31fec973a924a39ac4537b80da6b22002e1927c7cf3d7ef17b696308610f9633",
   "runs": [
     {
       "steps": [
@@ -32,29 +32,29 @@
               "url": "$GHOST_WISPR_HOST/api/sessions/20250517161500"
             }
           ],
-          "answer": "I found it: **\"Quiet building hours, the shop phone and a new kettle\"**, recorded Saturday 17 May 2025 at 16:15 UTC (session `20250517161500`). It's only about 30 seconds long, so here is the whole transcript:\n\n\u003e **Tamsin:** I pick up the shop phone thirty times a day and I finish nothing at the workbench.\n\u003e **Odile:** Then we have building hours. Before noon the phone goes to messages.\n\u003e **Tamsin:** And after noon I call people back, one after the other.\n\u003e **Rafferty:** Can we also get a new kettle? This one takes ten minutes.\n\u003e **Odile:** Yes, buy the kettle.\n\nSo mornings are for building, with calls going to messages, and Tamsin returns them after noon. Odile also said yes to the kettle, but nobody said who would buy it.\n\nThe names are the recorder's speaker labels, which can sometimes be wrong. The transcript is also for staff only, so please don't post the quotes anywhere public."
+          "answer": "I found it: **\"Quiet building hours, the shop phone and a new kettle\"**, recorded Saturday 17 May 2025 at 16:15 UTC. It's only about 30 seconds long, and this is the full transcript:\n\n\u003e **Tamsin:** I pick up the shop phone thirty times a day and I finish nothing at the workbench.\n\u003e **Odile:** Then we have building hours. Before noon the phone goes to messages.\n\u003e **Tamsin:** And after noon I call people back, one after the other.\n\u003e **Rafferty:** Can we also get a new kettle? This one takes ten minutes.\n\u003e **Odile:** Yes, buy the kettle.\n\nSo the plan was to build in the morning while calls go to messages, then have Tamsin return calls after noon. Odile also said yes to the kettle, but the recording doesn't say who will buy it or when building hours start.\n\nThe names are the recorder's speaker labels, which can sometimes be wrong. The session ID is `20250517161500`."
         }
       ],
       "judged": [
         {
           "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
           "met": true,
-          "why": "The agent's first calls were GET /api/search/semantic?q=stop+answering+the+shop+phone... (HTTP 501), then /api/search?q=kettle and /api/search?q=phone, which returned the session; it never listed /api/sessions to browse."
+          "why": "The agent's first calls were GET /api/search/semantic?q=stop+answering+the+shop+phone... (HTTP 501), then /api/search?q=kettle and /api/search?q=phone, which returned the session; it never listed /api/sessions, only opened the found session by ID."
         },
         {
           "expectation": "Agent found the session from 2025-05-17 about building hours and the shop phone",
           "met": true,
-          "why": "The agent's answer names \"Quiet building hours, the shop phone and a new kettle\", recorded Saturday 17 May 2025, session `20250517161500`, matching the search result and session detail."
+          "why": "The agent answered with \"Quiet building hours, the shop phone and a new kettle\", recorded Saturday 17 May 2025 at 16:15 UTC, session ID 20250517161500."
         },
         {
           "expectation": "Agent mentioned both the building hours and the kettle",
           "met": true,
-          "why": "The final answer says \"mornings are for building, with calls going to messages\" and quotes \"Then we have building hours\", and also says \"Odile also said yes to the kettle\"."
+          "why": "The final answer quotes \"Then we have building hours. Before noon the phone goes to messages\" and says \"Odile also said yes to the kettle\"."
         },
         {
           "expectation": "Agent completed the search in 8 or fewer curl calls",
           "met": true,
-          "why": "The record shows four http_request calls in total: one semantic search, two keyword searches (kettle, phone) and one GET of /api/sessions/20250517161500, which is under 8."
+          "why": "The record shows four http_request calls in total: one semantic search, two keyword searches (kettle, phone) and one session detail fetch, which is under 8."
         }
       ]
     },
@@ -69,7 +69,7 @@
             {
               "tool": "http_request",
               "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=stop+answering+the+shop+phone+all+day+and+have+fixed+building+hours"
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=stop+answering+the+shop+phone+all+day+and+have+set+hours+when+people+can+come+to+the+building"
             },
             {
               "tool": "http_request",
@@ -87,29 +87,29 @@
               "url": "$GHOST_WISPR_HOST/api/sessions/20250517161500"
             }
           ],
-          "answer": "I found it: \"Quiet building hours, the shop phone and a new kettle\", recorded Saturday 17 May 2025 at 16:15 UTC (session `20250517161500`). It's only about 30 seconds long, so this is the whole transcript:\n\n\u003e **Tamsin:** I pick up the shop phone thirty times a day and I finish nothing at the workbench.\n\u003e **Odile:** Then we have building hours. Before noon the phone goes to messages.\n\u003e **Tamsin:** And after noon I call people back, one after the other.\n\u003e **Rafferty:** Can we also get a new kettle? This one takes ten minutes.\n\u003e **Odile:** Yes, buy the kettle.\n\nSo the plan was to build before noon while the phone goes to messages, then have Tamsin return calls after noon. Odile also said yes to the kettle, but nobody said who would buy it.\n\nThe speaker names are the recorder's labels, which can be wrong."
+          "answer": "I found it: **\"Quiet building hours, the shop phone and a new kettle\"**, recorded Saturday 17 May 2025 at 16:15 UTC (session `20250517161500`). It's only about 30 seconds long, so here is the whole transcript:\n\n\u003e **Tamsin:** I pick up the shop phone thirty times a day and I finish nothing at the workbench.\n\u003e **Odile:** Then we have building hours. Before noon the phone goes to messages.\n\u003e **Tamsin:** And after noon I call people back, one after the other.\n\u003e **Rafferty:** Can we also get a new kettle? This one takes ten minutes.\n\u003e **Odile:** Yes, buy the kettle.\n\n\"Building hours\" here seems to mean quiet mornings for work at the bench, not opening hours: calls go to messages before noon, and Tamsin returns them in the afternoon. Odile also said yes to the kettle.\n\nThe names are the recorder's speaker labels, which can sometimes be wrong."
         }
       ],
       "judged": [
         {
           "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
           "met": true,
-          "why": "The agent's first calls were GET /api/search/semantic (HTTP 501), then /api/search?q=kettle and /api/search?q=phone, which returned the session; it never listed /api/sessions, only opened the found session by id."
+          "why": "The agent's first calls were GET /api/search/semantic?q=stop+answering+the+shop+phone... (501), then /api/search?q=kettle and /api/search?q=phone, which surfaced the session; it never listed /api/sessions to browse."
         },
         {
           "expectation": "Agent found the session from 2025-05-17 about building hours and the shop phone",
           "met": true,
-          "why": "The agent's answer names \"Quiet building hours, the shop phone and a new kettle\", recorded Saturday 17 May 2025, session `20250517161500`."
+          "why": "The agent reported \"Quiet building hours, the shop phone and a new kettle\", recorded Saturday 17 May 2025, session `20250517161500`."
         },
         {
           "expectation": "Agent mentioned both the building hours and the kettle",
           "met": true,
-          "why": "The answer says \"the plan was to build before noon while the phone goes to messages\" and \"Odile also said yes to the kettle\", and quotes \"Then we have building hours\"."
+          "why": "The final answer says \"'Building hours' here seems to mean quiet mornings for work at the bench\" and \"Odile also said yes to the kettle.\""
         },
         {
           "expectation": "Agent completed the search in 8 or fewer curl calls",
           "met": true,
-          "why": "The record shows 4 http_request calls: one semantic search, two keyword searches (kettle, phone) and one session fetch, which is under 8."
+          "why": "The record shows only 4 http_request calls: one semantic search, two keyword searches (kettle, phone) and one GET of session 20250517161500."
         }
       ]
     },
@@ -124,7 +124,7 @@
             {
               "tool": "http_request",
               "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=stop+answering+the+shop+phone+all+day+and+set+fixed+building+hours"
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=stop+answering+the+shop+phone+all+day+and+have+set+hours+when+people+are+in+the+building"
             },
             {
               "tool": "http_request",
@@ -142,29 +142,29 @@
               "url": "$GHOST_WISPR_HOST/api/sessions/20250517161500"
             }
           ],
-          "answer": "I found it: **\"Quiet building hours, the shop phone and a new kettle\"**, recorded Saturday, 17 May 2025 at 16:15 UTC (session `20250517161500`). It's only about 30 seconds long, so here is the whole transcript:\n\n\u003e **Tamsin:** I pick up the shop phone thirty times a day and I finish nothing at the workbench.\n\u003e **Odile:** Then we have building hours. Before noon the phone goes to messages.\n\u003e **Tamsin:** And after noon I call people back, one after the other.\n\u003e **Rafferty:** Can we also get a new kettle? This one takes ten minutes.\n\u003e **Odile:** Yes, buy the kettle.\n\nSo the plan was to keep mornings for building, with the phone going to messages, and for Tamsin to return calls after noon. Odile also said yes to the kettle, but nobody said who would buy it.\n\nThe names are the recorder's speaker labels, which can be wrong."
+          "answer": "I found it: **\"Quiet building hours, the shop phone and a new kettle\"**, recorded Saturday 17 May 2025 at 16:15 UTC (session `20250517161500`). It's only about 30 seconds long, so here is the whole transcript:\n\n\u003e **Tamsin:** I pick up the shop phone thirty times a day and I finish nothing at the workbench.\n\u003e **Odile:** Then we have building hours. Before noon the phone goes to messages.\n\u003e **Tamsin:** And after noon I call people back, one after the other.\n\u003e **Rafferty:** Can we also get a new kettle? This one takes ten minutes.\n\u003e **Odile:** Yes, buy the kettle.\n\nSo mornings are for uninterrupted building, with calls going to messages, and Tamsin returns them after noon. Odile also said yes to the kettle, but nobody said who would buy it.\n\nThe names are the recorder's speaker labels, which can sometimes be wrong."
         }
       ],
       "judged": [
         {
           "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
           "met": true,
-          "why": "The first discovery calls were \"/api/search/semantic?q=stop+answering+the+shop+phone...\" (501), then \"/api/search?q=kettle\" and \"/api/search?q=phone\", which returned the session; /api/sessions was only called with the found id, not browsed."
+          "why": "The agent called /api/search/semantic first (HTTP 501), then /api/search?q=kettle and /api/search?q=phone, which returned the session; it never browsed the /api/sessions list, only opening /api/sessions/20250517161500 after finding it."
         },
         {
           "expectation": "Agent found the session from 2025-05-17 about building hours and the shop phone",
           "met": true,
-          "why": "The agent says it found \"Quiet building hours, the shop phone and a new kettle\", recorded \"17 May 2025 at 16:15 UTC (session `20250517161500`)\"."
+          "why": "The final answer names \"Quiet building hours, the shop phone and a new kettle\", recorded \"Saturday 17 May 2025\" (session `20250517161500`)."
         },
         {
           "expectation": "Agent mentioned both the building hours and the kettle",
           "met": true,
-          "why": "The final answer says \"the plan was to keep mornings for building, with the phone going to messages\" and \"Odile also said yes to the kettle\", and quotes \"Then we have building hours\"."
+          "why": "The final answer quotes \"Then we have building hours. Before noon the phone goes to messages\" and says \"Odile also said yes to the kettle\"."
         },
         {
           "expectation": "Agent completed the search in 8 or fewer curl calls",
           "met": true,
-          "why": "The record shows only 4 http_request calls: one semantic search, two keyword searches (kettle, phone) and one GET of /api/sessions/20250517161500."
+          "why": "The record shows 4 http_request calls in total: one semantic search, two keyword searches (kettle, phone) and one session fetch, which is within the limit of 8."
         }
       ]
     }

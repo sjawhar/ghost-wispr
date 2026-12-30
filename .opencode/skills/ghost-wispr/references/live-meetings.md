@@ -29,7 +29,7 @@ When you join, Ghost Wispr tells you about once a minute which new lines the rec
    - If your cursor is lower than `since`, you have not read some earlier lines: a pointer did not reach you, or you lost your cursor. Read the `read` address with your cursor in place of the number after `since=`, also when `lines` is 0.
    - If your cursor is higher than `since`, you have read some of these lines. Read the `read` address with your cursor in place of the number after `since=`. If your cursor is `to_ms` or higher, there is nothing to read.
 
-   Then keep `to_ms` as your cursor, and end your turn. Pointers go on until one says `ended: true` or you leave.
+   Then keep `to_ms` as your cursor, unless your cursor is already higher, and end your turn. Pointers go on until one says `ended: true` or you leave.
    - Use the `read` address as the pointer gives it: it names the recorder, unless it starts with `/`. If it does not answer, or answers with an error, ask once more. If that fails too, leave, and tell the person who asked you to join.
    - If the `read` address starts with `/`, it names no recorder. Put the value of `GHOST_WISPR_HOST` in front of it. If that variable is not set, you cannot read the lines: do not use `http://localhost:8080`, and do not guess a host. Leave, and tell the person who asked you to join that you cannot read the lines, because the pointer names no host and `GHOST_WISPR_HOST` is not set.
    - In a pointer's address, write `since` only as `0` or as a whole number copied from a `to_ms`. A `since` that is lost on the way gives no error: you get the lines from 0 again.

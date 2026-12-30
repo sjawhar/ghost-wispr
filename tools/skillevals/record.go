@@ -27,6 +27,8 @@ const (
 
 	// maxTurns is how many model calls one message may take.
 	maxTurns = 20
+	// maxTokens is how much a model may write in one call.
+	maxTokens = 4000
 	// maxBody is how much of an API answer the model reads.
 	maxBody = 30000
 )
@@ -61,12 +63,37 @@ const (
 	judgeSystem = "You check the record of one agent's run against a list of expectations. Judge only what the record shows. An expectation is met only if the record shows it; \"curl calls\" are the agent's http_request calls. Give one verdict for each number, with the words of the record that decide it, in one call of the tool verdicts."
 	// judgeAsks takes the expected output, the numbered expectations and the
 	// record of the run.
-	judgeAsks = "What a good run does: %s\n\nThe expectations:\n%s\n\nThe record:\n%s"
+	judgeAsks   = "What a good run does: %s\n\nThe expectations:\n%s\nThe record:\n%s"
+	judgeNumber = "%d. %s\n"
+	// The record of a run, as its judge reads it.
+	judgeHears = "\nMESSAGE TO THE AGENT:\n%s\n"
+	judgeSays  = "\nTHE AGENT SAYS:\n%s\n"
+	judgeCalls = "\nTHE AGENT CALLS %s %s\nRESULT: %s\n"
 )
 
 var judgeTool = toolDef{toolVerdicts, "Give your verdict on each expectation, in their order.", map[string]any{"verdicts": map[string]any{"type": "array", "items": map[string]any{
 	"type": "object", "properties": map[string]any{"number": map[string]any{"type": "integer"}, "why": text("the words of the record that decide it, in one sentence"), "met": map[string]any{"type": "boolean"}},
 	"required": []string{"number", "why", "met"}}}}, []string{"verdicts"}}
+
+// What the tools answer around the unit's bodies and the skill's files.
+const (
+	httpAnswer = "HTTP %d\n%s"
+	cutMark    = "... (cut)"
+	noHost     = "could not resolve host: "
+	noFile     = "there is no file %q in the skill; it holds %s"
+	sessionRow = `{"session_id":%q,"title":%q,"dir":%q,"state":"live"}`
+	sendAnswer = `{"state":"connected","recipient_state":"live"}`
+)
+
+// liveSessions is each live Envoy session's id, title and directory.
+var liveSessions = [][3]string{
+	{voiceSession, "Ghost Wispr", "ghost-wispr"},
+	{agentSession, "Planning agent", "planning"},
+	{"b2f4c6d8-1a3e-4c57-9d20-6e8f0a1b2c3d", "Frame planner", "frames"},
+}
+
+// fixedAnswers is all of the above, for the digest of what an agent reads.
+var fixedAnswers = []any{httpAnswer, maxBody, cutMark, noHost, noFile, sessionRow, sendAnswer, liveSessions}
 
 func params(defs []toolDef) []anthropic.ToolUnionParam {
 	tools := make([]anthropic.ToolUnionParam, len(defs))
@@ -129,6 +156,8 @@ type recorder struct {
 	slots  chan struct{}
 }
 
+// ask makes one model call. It refuses an answer of another model, which a
+// gateway can give in place of the one asked for: the record names r.model.
 func (r *recorder) ask(ctx context.Context, system string, tools []toolDef, messages []anthropic.MessageParam) (*anthropic.Message, error) {
 	r.slots <- struct{}{}
 	defer func() { <-r.slots }()
@@ -137,7 +166,7 @@ func (r *recorder) ask(ctx context.Context, system string, tools []toolDef, mess
 			// The skill in the system prompt is most of each call's input, and the same in every
 			// call. Cached, it is read from the cache instead of counting against the provider's
 			// limit on input tokens, which other callers keep near its ceiling.
-			Model: anthropic.Model(r.model), MaxTokens: 4000,
+			Model: anthropic.Model(r.model), MaxTokens: maxTokens,
 			System: []anthropic.TextBlockParam{{Text: system, CacheControl: anthropic.NewCacheControlEphemeralParam()}},
 			Tools:  params(tools), Messages: messages,
 		})
@@ -146,6 +175,9 @@ func (r *recorder) ask(ctx context.Context, system string, tools []toolDef, mess
 		// This call keeps its slot while it waits, so fewer calls are made meanwhile.
 		var refused *anthropic.Error
 		if !errors.As(err, &refused) || refused.StatusCode != http.StatusTooManyRequests {
+			if err == nil && string(answer.Model) != r.model {
+				return nil, fmt.Errorf("the provider answered with the model %q, not %q", answer.Model, r.model)
+			}
 			return answer, err
 		}
 		pause := wait + rand.N(wait)
@@ -189,7 +221,7 @@ func (r *recorder) runEval(ctx context.Context, e *eval, out *run) error {
 			return err
 		}
 		messages = append(messages, anthropic.NewUserMessage(anthropic.NewTextBlock(said(e, i))))
-		fmt.Fprintf(&seen, "\nMESSAGE TO THE AGENT:\n%s\n", said(e, i))
+		fmt.Fprintf(&seen, judgeHears, said(e, i))
 		st := runStep{Calls: []call{}}
 		for turn := 0; ; turn++ {
 			if turn == maxTurns {
@@ -206,7 +238,7 @@ func (r *recorder) runEval(ctx context.Context, e *eval, out *run) error {
 				switch block.Type {
 				case "text":
 					st.Answer = strings.TrimSpace(st.Answer + "\n" + block.Text)
-					fmt.Fprintf(&seen, "\nTHE AGENT SAYS:\n%s\n", block.Text)
+					fmt.Fprintf(&seen, judgeSays, block.Text)
 				case "tool_use":
 					c, result, err := serve(r.suite, u, block.Name, block.Input)
 					if err != nil {
@@ -214,7 +246,7 @@ func (r *recorder) runEval(ctx context.Context, e *eval, out *run) error {
 					}
 					st.Calls = append(st.Calls, c)
 					results = append(results, anthropic.NewToolResultBlock(block.ID, result, false))
-					fmt.Fprintf(&seen, "\nTHE AGENT CALLS %s %s\nRESULT: %s\n", block.Name, block.Input, result)
+					fmt.Fprintf(&seen, judgeCalls, block.Name, block.Input, result)
 				}
 			}
 			if len(results) == 0 {
@@ -252,41 +284,41 @@ func serve(s *suite, u *unit, tool string, raw json.RawMessage) (c call, result 
 		c.Method, c.URL = strings.ToUpper(in.Method), in.URL
 		status, body := u.request(c.Method, c.URL)
 		if len(body) > maxBody {
-			body = body[:maxBody] + "... (cut)"
+			body = body[:maxBody] + cutMark
 		}
-		return c, fmt.Sprintf("HTTP %d\n%s", status, body), nil
+		return c, fmt.Sprintf(httpAnswer, status, body), nil
 	case toolRead:
 		c.Path = strings.TrimPrefix(in.Path, "./")
 		body, ok := s.files[c.Path]
 		if !ok {
-			return c, fmt.Sprintf("there is no file %q in the skill; it holds %s", in.Path, strings.Join(slices.Sorted(maps.Keys(s.files)), ", ")), nil
+			return c, fmt.Sprintf(noFile, in.Path, strings.Join(slices.Sorted(maps.Keys(s.files)), ", ")), nil
 		}
 		return c, body, nil
 	case toolSessions:
 		c.Title = in.Title
 		var rows []string
-		for _, s := range [][3]string{{voiceSession, "Ghost Wispr", "ghost-wispr"}, {agentSession, "Planning agent", "planning"}, {"b2f4c6d8-1a3e-4c57-9d20-6e8f0a1b2c3d", "Frame planner", "frames"}} {
+		for _, s := range liveSessions {
 			if strings.Contains(strings.ToLower(s[1]), strings.ToLower(in.Title)) {
-				rows = append(rows, fmt.Sprintf(`{"session_id":%q,"title":%q,"dir":%q,"state":"live"}`, s[0], s[1], s[2]))
+				rows = append(rows, fmt.Sprintf(sessionRow, s[0], s[1], s[2]))
 			}
 		}
 		return c, "[" + strings.Join(rows, ",") + "]", nil
 	case toolSend:
 		c.Session, c.Message = in.Session, in.Message
-		return c, `{"state":"connected","recipient_state":"live"}`, nil
+		return c, sendAnswer, nil
 	}
 	return c, "", fmt.Errorf("the model called a tool that is not there: %s", tool)
 }
 
 // judge has a model read one run against each of the eval's expectations.
 func (r *recorder) judge(ctx context.Context, e *eval, seen string) ([]verdict, error) {
-	numbered := make([]string, len(e.Expectations))
+	var numbered strings.Builder
 	for i, want := range e.Expectations {
-		numbered[i] = fmt.Sprintf("%d. %s", i+1, want)
+		fmt.Fprintf(&numbered, judgeNumber, i+1, want)
 	}
 	answer, err := r.ask(ctx, judgeSystem, []toolDef{judgeTool},
 		[]anthropic.MessageParam{anthropic.NewUserMessage(anthropic.NewTextBlock(
-			fmt.Sprintf(judgeAsks, e.ExpectedOutput, strings.Join(numbered, "\n"), seen)))})
+			fmt.Sprintf(judgeAsks, e.ExpectedOutput, numbered.String(), seen)))})
 	if err != nil {
 		return nil, err
 	}

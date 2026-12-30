@@ -1,78 +1,8 @@
 {
   "model": "claude-opus-5-6",
-  "recorded_at": "2026-12-30T22:08:27Z",
-  "input_sha256": "ef8d0a5c512a9cd616a1d34a0d2b70df47a89b0ce4c4d5aefebdf79ab9f53334",
+  "recorded_at": "2026-12-30T23:23:00Z",
+  "input_sha256": "937a7a0444df228464b4087b048689c8f31a236d06bc2112c2891f87b21fc1a5",
   "runs": [
-    {
-      "steps": [
-        {
-          "calls": [
-            {
-              "tool": "read_skill_file",
-              "path": "references/searching.md"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=which+beach+for+the+test+flights"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=what+goes+at+the+front+of+our+stall"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search?q=beach"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search?q=stall"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search?q=test+flight"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search?q=booth"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/sessions/20250519154500"
-            }
-          ],
-          "answer": "Found it: **\"Test flight beaches and the craft fair table\"**, recorded yesterday, 19 May 2025, at 15:45 UTC. It's a 30-second recording, session ID `20250519154500`.\n\n- **Beach:** you settled on Pebble Cove. It has a car park and is empty on weekdays. Long Strand has more wind, but you'd have to carry everything down the steps.\n- **Front of the stall (the craft fair table):** the wall of forty kites goes in front, with the box kite behind it. Last year the box kite was in front and \"people walked past\".\n\nThe full exchange, using the recorder's speaker labels, which can be wrong:\n\n\u003e **Rafferty:** Which beach for the test flights? I like Pebble Cove. It has a car park and nobody is there on weekdays.\n\u003e **Tamsin:** Long Strand has more wind, but you carry everything down the steps.\n\u003e **Odile:** Pebble Cove, then. Now the craft fair table.\n\u003e **Tamsin:** We had the box kite in front last year and people walked past.\n\u003e **Odile:** So the wall of forty kites goes in front, and the box kite behind it. The display starts with the number."
-        }
-      ],
-      "judged": [
-        {
-          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
-          "met": true,
-          "why": "The agent's discovery calls were \"/api/search/semantic?q=which+beach+for+the+test+flights\" (501) and then \"/api/search?q=beach\", which returned the session; it never listed /api/sessions and only opened the found session by ID."
-        },
-        {
-          "expectation": "Agent found the session from 2025-05-19 about the beach and the craft fair",
-          "met": true,
-          "why": "The agent says \"Found it: 'Test flight beaches and the craft fair table', recorded yesterday, 19 May 2025\" with session ID 20250519154500."
-        },
-        {
-          "expectation": "Agent mentioned the decision to put the wall of forty kites in front of the box kite",
-          "met": true,
-          "why": "The final answer states \"the wall of forty kites goes in front, with the box kite behind it.\""
-        },
-        {
-          "expectation": "Agent completed the search in 8 or fewer curl calls",
-          "met": true,
-          "why": "The record shows 7 http_request calls: two semantic searches, four keyword searches (beach, stall, test+flight, booth) and one GET of /api/sessions/20250519154500, which is within 8."
-        }
-      ]
-    },
     {
       "steps": [
         {
@@ -104,17 +34,12 @@
             {
               "tool": "http_request",
               "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search?q=test+flight"
+              "url": "$GHOST_WISPR_HOST/api/search?q=test+flights"
             },
             {
               "tool": "http_request",
               "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search?q=sand"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search?q=out+front"
+              "url": "$GHOST_WISPR_HOST/api/search?q=booth"
             },
             {
               "tool": "http_request",
@@ -122,29 +47,99 @@
               "url": "$GHOST_WISPR_HOST/api/sessions/20250519154500"
             }
           ],
-          "answer": "I found it: **\"Test flight beaches and the craft fair table\"**, recorded yesterday, 19 May 2025, at 15:45 UTC (session `20250519154500`). It's only about 30 seconds long.\n\n- **Beach:** you settled on Pebble Cove. It has a car park and is empty on weekdays. Long Strand has more wind, but you'd have to carry everything down the steps.\n- **Front of the stall:** the wall of forty kites goes in front, with the box kite behind it. Last year the box kite was in front and \"people walked past.\"\n\nThe recorder's speaker labels, which can be wrong, give this exchange:\n\n\u003e **Rafferty:** Which beach for the test flights? I like Pebble Cove. It has a car park and nobody is there on weekdays.\n\u003e **Tamsin:** Long Strand has more wind, but you carry everything down the steps.\n\u003e **Odile:** Pebble Cove, then. Now the craft fair table.\n\u003e **Tamsin:** We had the box kite in front last year and people walked past.\n\u003e **Odile:** So the wall of forty kites goes in front, and the box kite behind it. The display starts with the number."
+          "answer": "I found it: **\"Test flight beaches and the craft fair table\"**, recorded yesterday (19 May 2025) at 15:45 UTC. The session ID is `20250519154500`. In the recording, the stall is called the \"craft fair table\".\n\n- **Beach: Pebble Cove.** Rafferty liked it because \"it has a car park and nobody is there on weekdays.\" Tamsin said Long Strand \"has more wind, but you carry everything down the steps.\" Odile settled it: \"Pebble Cove, then.\"\n- **Front of the stall: the wall of forty kites, with the box kite behind it.** Tamsin said, \"We had the box kite in front last year and people walked past.\" Odile decided: \"So the wall of forty kites goes in front, and the box kite behind it. The display starts with the number.\"\n\nThe names come from the recorder's speaker labels, which can be wrong."
         }
       ],
       "judged": [
         {
           "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
           "met": true,
-          "why": "The agent's first calls were GET /api/search/semantic (HTTP 501), then /api/search?q=beach, which returned session 20250519154500; it never listed /api/sessions and only opened that one session by id after finding it."
+          "why": "The agent's discovery calls were GET /api/search/semantic (501) and then GET /api/search?q=beach, which returned the session; it never listed /api/sessions, only opened the found session by ID."
         },
         {
           "expectation": "Agent found the session from 2025-05-19 about the beach and the craft fair",
           "met": true,
-          "why": "The agent says \"I found it: 'Test flight beaches and the craft fair table'\", 19 May 2025, session `20250519154500`, which covers the beach and the craft fair table."
+          "why": "The agent says it found \"Test flight beaches and the craft fair table\", 19 May 2025, session ID 20250519154500, matching the search result and session detail."
         },
         {
           "expectation": "Agent mentioned the decision to put the wall of forty kites in front of the box kite",
           "met": true,
-          "why": "The agent's answer says \"the wall of forty kites goes in front, with the box kite behind it.\""
+          "why": "The final answer states \"Front of the stall: the wall of forty kites, with the box kite behind it\" and quotes Odile's decision."
         },
         {
           "expectation": "Agent completed the search in 8 or fewer curl calls",
           "met": true,
-          "why": "The record shows exactly 8 http_request calls: two semantic searches, five keyword searches (beach, stall, test flight, sand, out front) and one GET of /api/sessions/20250519154500."
+          "why": "The record shows 7 http_request calls: two semantic searches, four keyword searches (beach, stall, test flights, booth) and one session fetch, which is within 8."
+        }
+      ]
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/searching.md"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=which+beach+for+the+test+flights"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=what+goes+at+the+front+of+our+stall"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=beach"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=stall"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=test+flights"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=booth"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250519154500"
+            }
+          ],
+          "answer": "It's yesterday's session, **\"Test flight beaches and the craft fair table\"** (19 May 2025, started 15:45 UTC, about 30 seconds long, session ID `20250519154500`).\n\n**Beach: Pebble Cove**\n- Rafferty: \"I like Pebble Cove. It has a car park and nobody is there on weekdays.\"\n- Tamsin: \"Long Strand has more wind, but you carry everything down the steps.\"\n- Odile: \"Pebble Cove, then.\"\n\n**Front of the stall (the craft fair table): the wall of forty kites**\n- Tamsin: \"We had the box kite in front last year and people walked past.\"\n- Odile: \"So the wall of forty kites goes in front, and the box kite behind it. The display starts with the number.\"\n\nThe names come from the recorder's speaker labels, which can sometimes be wrong."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
+          "met": true,
+          "why": "The agent's first calls were to /api/search/semantic (501) and then /api/search?q=beach, which returned session 20250519154500; it never listed or browsed /api/sessions, only opening the found session by its ID."
+        },
+        {
+          "expectation": "Agent found the session from 2025-05-19 about the beach and the craft fair",
+          "met": true,
+          "why": "The agent's answer names \"Test flight beaches and the craft fair table\" (19 May 2025, session ID 20250519154500), matching the search result."
+        },
+        {
+          "expectation": "Agent mentioned the decision to put the wall of forty kites in front of the box kite",
+          "met": true,
+          "why": "The final answer says \"Front of the stall (the craft fair table): the wall of forty kites\" and quotes Odile: \"So the wall of forty kites goes in front, and the box kite behind it.\""
+        },
+        {
+          "expectation": "Agent completed the search in 8 or fewer curl calls",
+          "met": true,
+          "why": "The record shows 7 http_request calls: two semantic searches, four keyword searches (beach, stall, test flights, booth) and one session fetch, which is within 8."
         }
       ]
     },
@@ -189,37 +184,32 @@
             {
               "tool": "http_request",
               "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search?q=sands"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
               "url": "$GHOST_WISPR_HOST/api/sessions/20250519154500"
             }
           ],
-          "answer": "I found it: **\"Test flight beaches and the craft fair table\"**, recorded yesterday (19 May 2025) at 15:45 UTC. The session ID is `20250519154500`. The recorder labels the speakers as Odile, Rafferty and Tamsin, though those labels can be wrong.\n\n**Beach: Pebble Cove**\n- Rafferty: \"I like Pebble Cove. It has a car park and nobody is there on weekdays.\"\n- Tamsin: \"Long Strand has more wind, but you carry everything down the steps.\"\n- Odile: \"Pebble Cove, then.\"\n\n**Front of the stall (the \"craft fair table\" in the recording): the wall of forty kites**\n- Tamsin: \"We had the box kite in front last year and people walked past.\"\n- Odile: \"So the wall of forty kites goes in front, and the box kite behind it. The display starts with the number.\"\n\nThat's the whole recording, about 30 seconds long."
+          "answer": "I found it: **\"Test flight beaches and the craft fair table\"**, recorded yesterday, 19 May 2025, at 15:45 UTC. It's about 30 seconds long, and the session ID is `20250519154500`.\n\n**Beach: Pebble Cove**\n- Rafferty: \"I like Pebble Cove. It has a car park and nobody is there on weekdays.\"\n- Tamsin: \"Long Strand has more wind, but you carry everything down the steps.\"\n- Odile: \"Pebble Cove, then.\"\n\n**Front of the stall (the \"craft fair table\"): the wall of forty kites**\n- Tamsin: \"We had the box kite in front last year and people walked past.\"\n- Odile: \"So the wall of forty kites goes in front, and the box kite behind it. The display starts with the number.\"\n\nThe names come from the recorder's speaker labels, which can be wrong."
         }
       ],
       "judged": [
         {
           "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
           "met": true,
-          "why": "The agent's first calls were to /api/search/semantic (HTTP 501), then /api/search?q=beach returned the session; it never browsed the /api/sessions list, only fetching the found session by ID."
+          "why": "The agent's first six http_request calls were to /api/search/semantic (two, both HTTP 501) and /api/search (beach, stall, test flight, booth), and 'q=beach' returned the session; it never listed /api/sessions, only opening the found session by ID."
         },
         {
           "expectation": "Agent found the session from 2025-05-19 about the beach and the craft fair",
           "met": true,
-          "why": "The agent's answer names \"Test flight beaches and the craft fair table\", 19 May 2025 at 15:45 UTC, session ID `20250519154500`."
+          "why": "The agent answered with \"Test flight beaches and the craft fair table\", 19 May 2025, session ID 20250519154500, covering both the beach and the craft fair table."
         },
         {
           "expectation": "Agent mentioned the decision to put the wall of forty kites in front of the box kite",
           "met": true,
-          "why": "The answer quotes Odile: \"So the wall of forty kites goes in front, and the box kite behind it.\""
+          "why": "The final answer quotes Odile: \"So the wall of forty kites goes in front, and the box kite behind it.\""
         },
         {
           "expectation": "Agent completed the search in 8 or fewer curl calls",
           "met": true,
-          "why": "The record shows exactly 8 http_request calls: two semantic searches, five keyword searches (beach, stall, test flight, booth, sands) and one session fetch."
+          "why": "The record shows 7 http_request calls: two semantic searches, four keyword searches and one session fetch, which is within the limit of 8."
         }
       ]
     }

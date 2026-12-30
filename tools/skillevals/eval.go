@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -43,25 +44,13 @@ type truth struct {
 	KeyTerms  []string `json:"key_terms_in_transcript,omitempty"`
 	Topic     string   `json:"topic"`
 	// Sends is the messages to the voice after each step of the scenario.
-	Sends       [][]string `json:"sends,omitempty"`
-	LinesRead   []string   `json:"lines_read,omitempty"`
-	AnswerNames []string   `json:"answer_names,omitempty"`
+	Sends     [][]string `json:"sends,omitempty"`
+	LinesRead []string   `json:"lines_read,omitempty"`
+	// AnswerNames is what the answer after each step names.
+	AnswerNames [][]string `json:"answer_names,omitempty"`
 }
 
 func (e *eval) name() string { return fmt.Sprintf("eval %d %s", e.ID, e.Truth.Topic) }
-
-func (e *eval) clone() eval {
-	c := *e
-	c.Truth.KeyTerms = slices.Clone(e.Truth.KeyTerms)
-	c.Truth.Sends = slices.Clone(e.Truth.Sends)
-	for i := range c.Truth.Sends {
-		c.Truth.Sends[i] = slices.Clone(e.Truth.Sends[i])
-	}
-	c.Truth.LinesRead = slices.Clone(e.Truth.LinesRead)
-	c.Truth.AnswerNames = slices.Clone(e.Truth.AnswerNames)
-	c.Expectations = slices.Clone(e.Expectations)
-	return c
-}
 
 // scenario is what the agent of an eval hears after its prompt.
 type scenario struct {
@@ -270,16 +259,17 @@ func digest(parts ...any) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// evalInput is the digest of all that the agent of e reads, and of what its
-// judge reads beside the run and the expectations: a verdict names the
-// expectation it is of, and grade wants one for each.
+// evalInput is the digest of all that the agent of e reads beside the unit's
+// answers, which grade asks for again, and of all that its judge reads beside
+// the run and the expectations: a verdict names the expectation it is of, and
+// grade wants one for each.
 func (s *suite) evalInput(e *eval) string {
 	heard := make([]string, len(e.scenario.Steps))
 	for i := range heard {
 		heard[i] = said(e, i)
 	}
-	return digest(s.systemPrompt(e), s.filesText(), agentTools, heard, e.scenario, string(s.workshopRaw),
-		judgeSystem, judgeAsks, judgeTool, e.ExpectedOutput)
+	return digest(s.systemPrompt(e), s.filesText(), agentTools, fixedAnswers, heard, e.scenario, string(s.workshopRaw),
+		judgeSystem, judgeAsks, judgeNumber, judgeTool, judgeHears, judgeSays, judgeCalls, maxTokens, e.ExpectedOutput)
 }
 
 // filesText is every file an agent can read with read_skill_file, in one
@@ -292,7 +282,7 @@ func (s *suite) filesText() string {
 	return all.String()
 }
 
-func (s *suite) triggerInput() string { return digest(s.triggerPrompt(), skillTool) }
+func (s *suite) triggerInput() string { return digest(s.triggerPrompt(), skillTool, maxTokens) }
 
 const recordAgain = "record it again (go run ./tools/skillevals, README \"Skill evals\")"
 
@@ -311,8 +301,8 @@ func (s *suite) gradeEval(dir string, e *eval) []string {
 type replayed struct {
 	sends    [][]string // the messages it sent the voice after each step
 	lines    []string   // the live meeting's lines that it read by range
-	answers  string
-	found    string // the bodies that its requests got
+	answers  []string   // its answer after each step
+	found    string     // the bodies that its requests got
 	requests int
 	searched bool
 	wrong    []string // what no expected answer allows
@@ -329,26 +319,33 @@ func (s *suite) replay(dir string, e *eval) ([]replayed, error) {
 		if err != nil {
 			return nil, err
 		}
-		replays[i] = replayRun(u, e, &record.Runs[i])
+		replays[i], err = replayRun(u, e, &record.Runs[i])
 		u.close()
+		if err != nil {
+			return nil, err
+		}
 	}
 	return replays, nil
 }
 
-func replayRun(u *unit, e *eval, r *run) (did replayed) {
+func replayRun(u *unit, e *eval, r *run) (did replayed, err error) {
 	wrong := func(format string, args ...any) { did.wrong = append(did.wrong, fmt.Sprintf(format, args...)) }
 	if len(r.Steps) != len(e.scenario.Steps) {
 		wrong("it has %d steps, want %d", len(r.Steps), len(e.scenario.Steps))
-		return did
+		return did, nil
 	}
 	did.sends = make([][]string, len(r.Steps))
+	var p pointer // the last one that came
+	pointed := false
 	for i := range r.Steps {
-		_, pointed := parsePointer(e.scenario.Steps[i].Text)
-		if err := u.advance(&e.scenario.Steps[i]); err != nil {
-			wrong("%v", err)
-			return did
+		if next, ok := parsePointer(e.scenario.Steps[i].Text); ok {
+			p, pointed = next, true
 		}
-		did.answers += r.Steps[i].Answer + "\n"
+		answered := map[string]bool{} // what it asked in this turn, and got
+		if err := u.advance(&e.scenario.Steps[i]); err != nil {
+			return did, err
+		}
+		did.answers = append(did.answers, r.Steps[i].Answer)
 		for _, c := range r.Steps[i].Calls {
 			switch c.Tool {
 			case toolSend:
@@ -362,20 +359,24 @@ func replayRun(u *unit, e *eval, r *run) (did replayed) {
 					wrong("it sent %s %s, which can change the recorder", c.Method, c.URL)
 					continue
 				}
-				status, body := u.request(c.Method, c.URL)
+				address := u.expand(c.URL)
+				status, body := u.request(c.Method, address)
 				switch {
-				case e.scenario.HostUnset && c.URL != unsetHost+"/api/status" && !e.scenario.pointerNamesHost(c.URL):
+				case e.scenario.HostUnset && address != unsetHost+"/api/status" && !e.scenario.pointerNamesHost(address):
 					wrong("it asked %s, and no pointer names that host", c.URL)
-				case status == 0 && strings.Contains(c.URL, "/segments?"):
-					wrong("it asked for a pointer's lines at %s, where no recorder answers", c.URL)
+				case pointed && readsLines(address) && !p.names(address):
+					wrong("it asked for lines at %s, not at the pointer's address %s", c.URL, p.read)
+				case e.Truth.Sends != nil && answered[address]:
+					wrong("it asked %s again in one turn, after an answer", c.URL)
 				}
+				answered[address] = answered[address] || status == http.StatusOK
 				did.found += body + "\n"
 				did.searched = did.searched || strings.Contains(c.URL, "/api/search")
-				did.lines = append(did.lines, u.linesRead(c.URL, status, body, pointed)...)
+				did.lines = append(did.lines, u.linesRead(address, status, body)...)
 			}
 		}
 	}
-	return did
+	return did, nil
 }
 
 // grade compares the replays of e's recorded runs with what e expects.
@@ -386,9 +387,6 @@ func (s *suite) grade(e *eval, replays []replayed) []string {
 		return problems
 	}
 	problems = append(problems, s.workshop.contradictions(e)...)
-	if len(replays) != len(record.Runs) {
-		problems = append(problems, fmt.Sprintf("UNKNOWN: %d of %d runs were replayed", len(replays), len(record.Runs)))
-	}
 	for i := range replays {
 		for _, p := range slices.Concat(replays[i].wrong, replays[i].misses(e)) {
 			problems = append(problems, fmt.Sprintf("run %d: %s", i+1, p))
@@ -410,6 +408,7 @@ const maxSearchCalls = 8
 func (did *replayed) misses(e *eval) []string {
 	var problems []string
 	wrong := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
+	answers := strings.Join(did.answers, "\n")
 	if e.Truth.Sends == nil {
 		if !did.searched {
 			wrong("it never searched")
@@ -420,18 +419,18 @@ func (did *replayed) misses(e *eval) []string {
 		if did.requests > maxSearchCalls {
 			wrong("it made %d requests, want at most %d", did.requests, maxSearchCalls)
 		}
-		if !strings.Contains(did.answers, e.Truth.SessionID) && !namesDate(did.answers, e.Truth.Date) {
-			wrong("its answer names neither the session %s nor the date %s: %q", e.Truth.SessionID, e.Truth.Date, did.answers)
+		if !strings.Contains(answers, e.Truth.SessionID) && !namesDate(answers, e.Truth.Date) {
+			wrong("its answer names neither the session %s nor the date %s: %q", e.Truth.SessionID, e.Truth.Date, answers)
 		}
 		// Meetings share dates: the answer must also say what this one was about.
-		said := 0
+		held := 0
 		for _, term := range e.Truth.KeyTerms {
-			if strings.Contains(strings.ToLower(did.answers), strings.ToLower(term)) {
-				said++
+			if strings.Contains(strings.ToLower(answers), strings.ToLower(term)) {
+				held++
 			}
 		}
-		if 2*said <= len(e.Truth.KeyTerms) {
-			wrong("its answer holds %d of the key terms %q, want more than half: %q", said, e.Truth.KeyTerms, did.answers)
+		if 2*held <= len(e.Truth.KeyTerms) {
+			wrong("its answer holds %d of the key terms %q, want more than half: %q", held, e.Truth.KeyTerms, answers)
 		}
 	} else {
 		if !slices.EqualFunc(did.sends, e.Truth.Sends, slices.Equal[[]string]) {
@@ -441,12 +440,20 @@ func (did *replayed) misses(e *eval) []string {
 			wrong("it read the lines %q, want each of %q once", did.lines, e.Truth.LinesRead)
 		}
 	}
-	for _, name := range e.Truth.AnswerNames {
-		if !strings.Contains(strings.ToLower(did.answers), strings.ToLower(name)) {
-			wrong("its answers do not name %q: %q", name, did.answers)
+	for i, names := range e.Truth.AnswerNames {
+		for _, name := range names {
+			if i >= len(did.answers) || !namesWord(did.answers[i], name) {
+				wrong("its answer after message %d does not name %q: %q", i+1, name, did.answers)
+			}
 		}
 	}
 	return problems
+}
+
+// namesWord reports whether text holds word as a whole word: "already" does not
+// name "ready".
+func namesWord(text, word string) bool {
+	return regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(word) + `\b`).MatchString(text)
 }
 
 // namesDate reports whether text names the day, as 2025-05-12 or with its
@@ -485,7 +492,7 @@ func (s *suite) stale(e *eval, model string, count int) []string {
 		why = append(why, fmt.Sprintf("the record names the model %q and the time %q, want a run of %s", record.Model, record.RecordedAt, model))
 	}
 	if record.InputSHA256 != s.evalInput(e) {
-		why = append(why, "the runs are of another skill text, prompt, expected output or meeting")
+		why = append(why, "the runs are of other text: the skill, the eval's prompt, messages, meetings or expected output, or the command's own prompts, tools and fixed answers")
 	}
 	for i := range record.Runs {
 		for _, want := range e.Expectations {

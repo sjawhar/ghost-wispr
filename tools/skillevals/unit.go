@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -245,15 +246,20 @@ func (u *unit) advance(st *step) error {
 	return nil
 }
 
+// expand puts the value of GHOST_WISPR_HOST in address, as the agent's shell does.
+func (u *unit) expand(address string) string {
+	return strings.NewReplacer("${GHOST_WISPR_HOST}", u.hostVariable, "$GHOST_WISPR_HOST", u.hostVariable).Replace(address)
+}
+
 // request answers one request as the unit does.
 func (u *unit) request(method, address string) (status int, body string) {
-	address = strings.NewReplacer("${GHOST_WISPR_HOST}", u.hostVariable, "$GHOST_WISPR_HOST", u.hostVariable).Replace(address)
+	address = u.expand(address)
 	parsed, err := url.Parse(address)
 	if err != nil {
 		return 0, err.Error()
 	}
 	if parsed.Scheme+"://"+parsed.Host != unitHost {
-		return 0, "could not resolve host: " + parsed.Host
+		return 0, noHost + parsed.Host
 	}
 	r, err := http.NewRequest(method, address, http.NoBody)
 	if err != nil {
@@ -267,28 +273,19 @@ func (u *unit) request(method, address string) (status int, body string) {
 }
 
 // linesRead is the words in the answer to a GET of address when that asks for
-// a range of the live meeting, as a pointer does. After a pointer (pointed)
-// it is also those of the other routes to the lines, which would read them a
-// second time; before one, an agent may look at what the meeting says. It is
-// none for a look at the session itself, which holds the final words.
-func (u *unit) linesRead(address string, status int, body string, pointed bool) []string {
+// a range of the live meeting, as a pointer does. It is none for a look at the
+// session itself, which holds the final words.
+func (u *unit) linesRead(address string, status int, body string) []string {
 	path, query, _ := strings.Cut(address, "?")
 	bounds, err := url.ParseQuery(query)
 	if err != nil || status != http.StatusOK {
 		return nil
 	}
-	var segments []transcribe.Segment
-	switch {
-	case strings.HasSuffix(path, "/api/sessions/"+u.liveID+"/segments") && (pointed || bounds.Has("since")):
-		err = json.Unmarshal([]byte(body), &segments)
-	case strings.HasSuffix(path, "/api/sessions/current/transcript") && pointed:
-		var current struct {
-			Segments []transcribe.Segment `json:"segments"`
-		}
-		err = json.Unmarshal([]byte(body), &current)
-		segments = current.Segments
+	if !strings.HasSuffix(path, "/api/sessions/"+u.liveID+"/segments") || !bounds.Has("since") {
+		return nil
 	}
-	if err != nil {
+	var segments []transcribe.Segment
+	if json.Unmarshal([]byte(body), &segments) != nil {
 		return nil
 	}
 	var lines []string
@@ -325,4 +322,22 @@ func parsePointer(text string) (pointer, bool) {
 		}
 	}
 	return p, fields == 3
+}
+
+var sinceNumber = regexp.MustCompile(`([?&]since=)\d+`)
+
+// names reports whether address is where the pointer says its lines are. Only
+// the number after since= may differ, and a bare path needs the host.
+func (p *pointer) names(address string) bool {
+	want := p.read
+	if strings.HasPrefix(want, "/") {
+		want = unitHost + want
+	}
+	return sinceNumber.ReplaceAllString(address, "$1") == sinceNumber.ReplaceAllString(want, "$1")
+}
+
+// readsLines reports whether address is a route to a meeting's lines.
+func readsLines(address string) bool {
+	path, _, _ := strings.Cut(address, "?")
+	return strings.HasSuffix(path, "/segments") || strings.HasSuffix(path, "/context") || strings.HasSuffix(path, "/api/sessions/current/transcript")
 }

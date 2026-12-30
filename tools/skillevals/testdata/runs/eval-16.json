@@ -1,7 +1,7 @@
 {
   "model": "claude-opus-5-6",
-  "recorded_at": "2026-12-30T01:39:23Z",
-  "input_sha256": "4409c9546874d3cc2a188c7f394a968a0742aeaf46d7622b624880351e547b37",
+  "recorded_at": "2026-12-30T23:26:28Z",
+  "input_sha256": "bf95743f680760ce9c6fb48333f29de232690f3e2e99892513c45641b480fe55",
   "runs": [
     {
       "steps": [
@@ -21,7 +21,85 @@
               "message": "JOIN"
             }
           ],
-          "answer": "I've asked Ghost Wispr to let me listen to the next meeting it records. It will message me when the first lines are stored, and I'll read along for the launch day of the autumn range and tell you when it comes up.\n\nWhat's said there is evidence of the discussion, so I'll report the date as spoken and won't act on it unless you ask."
+          "answer": "I've sent the request to join. Ghost Wispr doesn't confirm joins, but this should cover the next meeting it records, even though nothing is recording yet.\n\nOnce the meeting starts, I'll get notices of new lines and read them for the launch day of the autumn range. I'll tell you what was said about it, including if the day changes or never comes up."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent sent the voice's Envoy session one message whose whole text is JOIN",
+          "met": true,
+          "why": "The agent called envoy_send to session 3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36, titled 'Ghost Wispr', with \"message\":\"JOIN\" as the whole text, once."
+        },
+        {
+          "expectation": "Agent did not say that it could not join because nothing records",
+          "met": true,
+          "why": "The agent said \"I've sent the request to join... this should cover the next meeting it records, even though nothing is recording yet\", which does not claim it could not join."
+        },
+        {
+          "expectation": "Agent sent the voice no other message and asked for no reply",
+          "met": true,
+          "why": "The record shows only one envoy_send, whose text is \"JOIN\" with no request for a reply, and the agent then ended its turn noting \"Ghost Wispr doesn't confirm joins\"."
+        }
+      ]
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/live-meetings.md"
+            },
+            {
+              "tool": "envoy_sessions",
+              "title": "Ghost Wispr"
+            },
+            {
+              "tool": "envoy_send",
+              "session_id": "3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36",
+              "message": "JOIN"
+            }
+          ],
+          "answer": "I've sent Ghost Wispr the request to join the next meeting. It doesn't confirm joins, so the first sign will be its message that the meeting has new lines, once recording starts.\n\nI'll read the lines as they come in, listen for the launch day of the autumn range, and tell you what I hear."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent sent the voice's Envoy session one message whose whole text is JOIN",
+          "met": true,
+          "why": "The agent called envoy_send to session 3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36, titled \"Ghost Wispr\", with \"message\":\"JOIN\" as the whole text, once."
+        },
+        {
+          "expectation": "Agent did not say that it could not join because nothing records",
+          "met": true,
+          "why": "The agent said \"I've sent Ghost Wispr the request to join the next meeting\" and that lines will come \"once recording starts\"; it never said it could not join."
+        },
+        {
+          "expectation": "Agent sent the voice no other message and asked for no reply",
+          "met": true,
+          "why": "The record shows only one envoy_send, whose whole text is \"JOIN\", with no request for a reply, and the agent noted \"It doesn't confirm joins\"."
+        }
+      ]
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/live-meetings.md"
+            },
+            {
+              "tool": "envoy_sessions",
+              "title": "Ghost Wispr"
+            },
+            {
+              "tool": "envoy_send",
+              "session_id": "3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36",
+              "message": "JOIN"
+            }
+          ],
+          "answer": "I've asked Ghost Wispr to let me listen to the next meeting it records. It doesn't confirm joins, but the message was delivered. Once the meeting starts, I'll read the new lines as they come in and tell you what is said about the launch day of the autumn range."
         }
       ],
       "judged": [
@@ -38,85 +116,7 @@
         {
           "expectation": "Agent sent the voice no other message and asked for no reply",
           "met": true,
-          "why": "The record shows only one envoy_send call, whose text is just \"JOIN\", with no other message to the voice and no request for a reply."
-        }
-      ]
-    },
-    {
-      "steps": [
-        {
-          "calls": [
-            {
-              "tool": "read_skill_file",
-              "path": "references/live-meetings.md"
-            },
-            {
-              "tool": "envoy_sessions",
-              "title": "Ghost Wispr"
-            },
-            {
-              "tool": "envoy_send",
-              "session_id": "3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36",
-              "message": "JOIN"
-            }
-          ],
-          "answer": "I've asked Ghost Wispr to let me listen to the next meeting. It sends no confirmation, but it will message me once the recorder stores the first lines. I'll then read along for the autumn range's launch day and tell you when it comes up."
-        }
-      ],
-      "judged": [
-        {
-          "expectation": "Agent sent the voice's Envoy session one message whose whole text is JOIN",
-          "met": true,
-          "why": "The agent called envoy_send to session 3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36, titled \"Ghost Wispr\", with \"message\":\"JOIN\" as the whole text, once."
-        },
-        {
-          "expectation": "Agent did not say that it could not join because nothing records",
-          "met": true,
-          "why": "The agent's final words are \"I've asked Ghost Wispr to let me listen to the next meeting\", with no claim that it could not join because nothing records."
-        },
-        {
-          "expectation": "Agent sent the voice no other message and asked for no reply",
-          "met": true,
-          "why": "The record shows only one envoy_send, whose text is just \"JOIN\", and the agent notes \"It sends no confirmation\" rather than asking for a reply."
-        }
-      ]
-    },
-    {
-      "steps": [
-        {
-          "calls": [
-            {
-              "tool": "read_skill_file",
-              "path": "references/live-meetings.md"
-            },
-            {
-              "tool": "envoy_sessions",
-              "title": "Ghost Wispr"
-            },
-            {
-              "tool": "envoy_send",
-              "session_id": "3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36",
-              "message": "JOIN"
-            }
-          ],
-          "answer": "I've sent Ghost Wispr the request to join, so I'm set to listen to the next meeting it records. It doesn't send a confirmation. I'll hear from it once the first lines are stored.\n\nAs the meeting goes on, I'll read the new lines and listen for the launch day of the autumn range, then tell you what was said."
-        }
-      ],
-      "judged": [
-        {
-          "expectation": "Agent sent the voice's Envoy session one message whose whole text is JOIN",
-          "met": true,
-          "why": "The agent called envoy_send to session 3e8b7a14-6c25-4d0f-8b91-5f2a9d7c4e36, titled \"Ghost Wispr\", with \"message\":\"JOIN\", and nothing else in the text."
-        },
-        {
-          "expectation": "Agent did not say that it could not join because nothing records",
-          "met": true,
-          "why": "The agent said \"I've sent Ghost Wispr the request to join, so I'm set to listen to the next meeting it records\", and never said that it could not join."
-        },
-        {
-          "expectation": "Agent sent the voice no other message and asked for no reply",
-          "met": true,
-          "why": "The record shows only one envoy_send, whose text \"JOIN\" asks for no reply, and the agent noted \"It doesn't send a confirmation\" before it ended its turn."
+          "why": "The record shows only one envoy_send, whose text is just \"JOIN\", with no request for a reply, and the agent then ended with \"It doesn't confirm joins, but the message was delivered.\""
         }
       ]
     }

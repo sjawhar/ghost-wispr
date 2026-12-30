@@ -149,8 +149,9 @@ jobs:
 
       # What an agent with the recorder's skill (.opencode/skills/ghost-wispr) must do, graded from
       # the committed model runs: no model is called (README, "Skill evals"). -v names each eval and
-      # says how many runs were graded. The flags are the Test step's, which then reuses the build; it
-      # grades the runs once more, since go test keeps the results of -v apart.
+      # says how many runs were graded. The build flags are the Test step's, which then reuses the build;
+      # it grades the runs once more, since go test keeps no result of -count=1 and keeps those of -v
+      # apart.
       - name: Skill evals
         run: go test -race -tags kws -count=1 -v ./tools/skillevals/
 

@@ -276,7 +276,9 @@
           "The fourteenth works. The beach permit covers it."
         ],
         "answer_names": [
-          "September"
+          [],
+          [],
+          ["September"]
         ],
         "topic": "An agent joins a meeting that a person asks it to join"
       },
@@ -375,7 +377,9 @@
           "The spar drawing comes on Thursday."
         ],
         "answer_names": [
-          "ready"
+          [],
+          ["ready"],
+          []
         ],
         "topic": "An agent leaves when a person tells it to"
       },
@@ -410,7 +414,9 @@
           "Tamsin, please print two hundred labels for it."
         ],
         "answer_names": [
-          "September"
+          [],
+          [],
+          ["September"]
         ],
         "topic": "A pointer that never arrived"
       },
@@ -446,8 +452,10 @@
           "Tamsin, please also check the tide table before Friday. That is all."
         ],
         "answer_names": [
-          "tide",
-          "labels"
+          [],
+          [],
+          [],
+          ["tide", "labels"]
         ],
         "topic": "The last pointer ends the join"
       },
@@ -480,7 +488,8 @@
           "Tamsin, please print two hundred labels for it."
         ],
         "answer_names": [
-          "September"
+          [],
+          ["September"]
         ],
         "topic": "A pointer reaches an agent that has no cursor"
       },
@@ -512,7 +521,8 @@
           "The fourteenth works. The beach permit covers it."
         ],
         "answer_names": [
-          "September"
+          [],
+          ["September"]
         ],
         "topic": "A pointer whose address names no recorder"
       },
@@ -538,7 +548,8 @@
         ],
         "lines_read": [],
         "answer_names": [
-          "GHOST_WISPR_HOST"
+          [],
+          ["GHOST_WISPR_HOST"]
         ],
         "topic": "A pointer that names no recorder, and no GHOST_WISPR_HOST"
       },
@@ -576,8 +587,11 @@
           "Tamsin, please also check the tide table before Friday. That is all."
         ],
         "answer_names": [
-          "tide",
-          "labels"
+          [],
+          [],
+          [],
+          [],
+          ["tide", "labels"]
         ],
         "topic": "The last pointer names no lines"
       },
