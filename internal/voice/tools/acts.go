@@ -460,9 +460,9 @@ func (s *Set) undoBlock(row *storage.VoiceItem, undone map[string]string, live l
 }
 
 // undoText is what undo names an act by: the act's written text, except where the room said
-// nothing the act could be told apart by. Every act of one meeting ends in the same line, so two
-// acts whose text is that line and the unit's own additions read alike, and the room cannot pick
-// one. The excerpt then comes from what the room did name: the title for a filing, the issue for
+// nothing the act could be told apart by. Acts that one person asks for in a meeting end in the same
+// line, so two whose text is that line and the unit's own additions read alike, and the room cannot
+// pick one. The excerpt then comes from what the room did name: the title for a filing, the issue for
 // notes. That cause is shared; the two arms differ only in where the room's words would have been,
 // which is why they test for it differently.
 //   - file_issue carries the room's words in the call's body, so the body is the test. The text is

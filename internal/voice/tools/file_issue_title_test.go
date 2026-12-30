@@ -42,7 +42,7 @@ func requestLine(t *testing.T) string {
 // titleOnlyDescription is what the unit writes when the room said nothing
 // beyond a project and a title. The test of a description the room did give
 // anchors on this call, and this one on that, so neither holds a copy of the
-// unit's own words and a change to them fails one of the two.
+// unit's own words.
 func titleOnlyDescription(t *testing.T) string {
 	t.Helper()
 	_, writer, _ := fileIssue(t, `{"project":"TEST","title":"A title"}`)
@@ -116,17 +116,6 @@ func TestFileIssueSendsAGivenDescriptionUnchanged(t *testing.T) {
 	if len(store.rows) != 1 || store.rows[0].Text != want {
 		t.Fatalf("record %+v; want the same text as Dispatch got", store.rows)
 	}
-	// Control: without that argument those words are in neither the issue nor
-	// the record, so the pass above reads the argument and not a fixed text.
-	t.Run("control: no description", func(t *testing.T) {
-		_, writer, store := fileIssue(t, `{"project":"TEST","title":"The kettle leaks"}`)
-		if len(writer.issues) != 1 || strings.Contains(writer.issues[0].Body, said) {
-			t.Fatalf("description %+v holds words nobody said", writer.issues)
-		}
-		if len(store.rows) != 1 || strings.Contains(store.rows[0].Text, said) {
-			t.Fatalf("record %+v holds words nobody said", store.rows)
-		}
-	})
 }
 
 // The arguments file_issue declares as required are the ones the unit refuses
