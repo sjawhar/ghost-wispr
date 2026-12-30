@@ -1373,8 +1373,9 @@ func (s *SQLiteStore) RecordSessionClose(id string, closedAt time.Time) error {
 
 // EndOption is something more a write that leaves a session's refinement
 // pending says in that write's own statement: the end of a session
-// (EndSession), a merge (MergeSessions) and the recording kept for a
-// session that ended without one (RecordKeptRecording).
+// (EndSession), a merge (MergeSessions), the recording kept for a session
+// that ended without one (RecordKeptRecording) and the recordings restored
+// for a person's Retry (RestoreAudioForRefinement).
 type EndOption int
 
 // OwesRefinement says the write owes the session a refinement it has not
@@ -1388,8 +1389,11 @@ type EndOption int
 // retry: that start's recovery writes the retry in the mark's place
 // (RecoverStaleRefinements). A discard clears it with the session
 // (DiscardSession). It marks nothing for a test session, or with no
-// recording. Without it the refinement stays pending with no retry owed,
-// which is how the refinements of a unit that refines nothing read.
+// recording. Without it the end, the merge and the kept recording leave the
+// refinement pending with no retry owed, which is how the refinements of a
+// unit that refines nothing read; the Retry's restore then leaves a
+// refinement as it found it, but for a no_audio one, which becomes failed
+// since its recording is back (RestoreAudioForRefinement).
 const OwesRefinement EndOption = 1
 
 // EndSession ends a session with its saved recording. A session that ends
@@ -2784,13 +2788,13 @@ const (
 // counts them (session.Manager.SetSessionSealedHook). Every write that
 // leaves a session's refinement pending with a recording writes it in its
 // own statement instead, where the caller owes it (OwesRefinement): the end
-// of a session (EndSession), a merge (MergeSessions) and the recording kept
-// for a session that ended without one (RecordKeptRecording), as well as
-// the recordings restored for a person's Retry (RestoreAudioForRefinement),
-// which are owed on any unit. A process exit or a stop before the
-// refinement's claim leaves the refinement unstarted; the
-// next start owes it one automatic retry, as it owes one a stop cut off while
-// it ran (RecoverStaleRefinements). Only the refinement's claim clears the
+// of a session (EndSession), a merge (MergeSessions), the recording kept
+// for a session that ended without one (RecordKeptRecording) and the
+// recordings restored for a person's Retry (RestoreAudioForRefinement).
+// A process exit or a stop before the refinement's claim leaves the
+// refinement unstarted; the next start owes it one automatic retry, as it
+// owes one a stop cut off while it ran (RecoverStaleRefinements). Only the
+// refinement's claim clears the
 // mark (ClaimRefinement), in the claim's own statement, and a discard
 // (DiscardSession); a claim that fails leaves it, so the refinement stays
 // owed. The mark replaces an owed or exhausted automatic retry, as the claim
