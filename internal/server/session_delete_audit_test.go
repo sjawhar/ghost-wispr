@@ -158,9 +158,14 @@ func TestDeletingASessionFromThePiLeavesItsJournalLines(t *testing.T) {
 }
 
 // TestASessionDeleteNamesTheCallerWhoAsked fails if the route's line names
-// anyone but the caller the authorizer resolved. The table lets a member and
-// a developer's account delete a session as well as the Pi, so a line that
-// always said "pi" would blame the unit for a delete a person asked for.
+// anyone but the caller the authorizer resolved, for each kind it resolves.
+// The table is only observed here (auth.enforce false), so a caller with no
+// identity and one whose token failed a test can delete a session too.
+//
+// The two callers with a token send a member's login beside it, so a line
+// taken from the login header would blame that member for their delete. The
+// two whose name is "-" are not neighbours, so a name kept from the caller
+// before shows.
 func TestASessionDeleteNamesTheCallerWhoAsked(t *testing.T) {
 	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "ghost-wispr.db"))
 	if err != nil {
@@ -169,23 +174,30 @@ func TestASessionDeleteNamesTheCallerWhoAsked(t *testing.T) {
 	t.Cleanup(func() { _ = store.Close() })
 	keys := newKeyServer(t)
 	hooks := &ControlHooks{
-		Authorizer: NewAuthorizer(testTable(true), testAudience, keys.validator(t), discardLogger(), time.Now),
+		Authorizer: NewAuthorizer(testTable(false), testAudience, keys.validator(t), discardLogger(), time.Now),
 	}
-	handler, err := Handler(testStaticFS(t), NewHub(), store, hooks, "", nil, newTestConfigStore(t))
+	cfgStore, audioDir := newTestConfigStore(t), t.TempDir()
+	if err := cfgStore.Update(func(cfg *config.Config) { cfg.AudioDir = audioDir }); err != nil {
+		t.Fatal(err)
+	}
+	handler, err := Handler(testStaticFS(t), NewHub(), store, hooks, "", nil, cfgStore)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, lines := deleteJournal(t)
 
 	at := time.Date(2026, 12, 29, 18, 0, 0, 0, time.UTC)
+	member := viaServe(tailnetAddr).withLogin(memberLogin)
 	for _, tc := range []struct {
 		id            string
 		from          caller
 		by, principal string
 	}{
 		{"20261229180000", thePi(), "pi", "pi"},
-		{"20261229180100", viaServe(tailnetAddr).withLogin(memberLogin), "member", memberLogin},
-		{"20261229180200", viaServe(tailnetAddr).withToken(keys.rs256(t, idClaims(devAccount))), "account", devAccount},
+		{"20261229180100", viaServe(tailnetAddr), "nobody", "-"},
+		{"20261229180200", member, "member", memberLogin},
+		{"20261229180300", member.withToken(keys.rs256(t, idClaims(devAccount).with("aud", "https://other.example.ts.net"))), "invalid", "-"},
+		{"20261229180400", member.withToken(keys.rs256(t, idClaims(devAccount))), "account", devAccount},
 	} {
 		if err := store.CreateSession(tc.id, at); err != nil {
 			t.Fatal(err)
