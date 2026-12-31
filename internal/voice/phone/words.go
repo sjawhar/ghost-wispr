@@ -324,6 +324,48 @@ func undoRequest(heard string) (asked, negated bool) {
 	return asked, negated && !asked
 }
 
+// undoClause splits an undo request into its clauses, at punctuation.
+var undoClause = regexp.MustCompile(`[,.;:!?]+`)
+
+// nameNegations are the words that set aside what their clause names after
+// them: "not the nightly one", "everything but the nightly one", "keep the
+// nightly one".
+var nameNegations = map[string]bool{"not": true, "never": true, "but": true, "except": true, "without": true, "keep": true, "leave": true}
+
+// undoNames are the stems of the words in heard that can name a write
+// (contentWords, and not undoGeneric): named, those an undo request takes,
+// and aside, those that a word of nameNegations sets aside, after it in its
+// clause and before an undo verb that starts again what is taken back
+// (Sol's eighth review, high: "Undo the billing comment, not the nightly
+// one." took the nightly one back). A "not" in an undo verb ("do not
+// send") sets nothing aside.
+func undoNames(heard string) (named, aside map[string]bool) {
+	named, aside = map[string]bool{}, map[string]bool{}
+	for _, clause := range undoClause.Split(heard, -1) {
+		t := norm(clause)
+		verbs := undoVerb.FindAllStringIndex(t, -1)
+		off, at := false, 0
+		// norm parts words with one space, so each word starts at at.
+		for _, word := range strings.Fields(t) {
+			p := at
+			at += len(word) + 1
+			switch {
+			case slices.ContainsFunc(verbs, func(m []int) bool { return m[0] <= p && p < m[1] }):
+				off = false
+			case nameNegations[word]:
+				off = true
+			case contentWords(word)[word] && !undoGeneric[word]:
+				if off {
+					aside[stem(word)] = true
+				} else {
+					named[stem(word)] = true
+				}
+			}
+		}
+	}
+	return named, aside
+}
+
 // undoGeneric are the words an undo request may hold that name no write:
 // "Take that back.", "Undo the last one, please."
 var undoGeneric = map[string]bool{}

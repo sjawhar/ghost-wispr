@@ -1622,10 +1622,14 @@ func (f *Functions) undoableLocked(w *act) bool {
 // that can be taken back (undoableLocked), and w, has its own words: those
 // of its title, its issue, its summary, its text (a comment's body, a
 // message's words) and its agent's title that no other such write holds.
-// The write whose own word Sami said last is the one he asks to take back
-// ("the billing one ... no, the nightly one"), and it must be w (Sol's
-// sixth review). When he said no own word of any, w must be his newest
-// such write, and his words an undo that names no write but by its kind
+// The one write whose own words his undo request names (undoNames) is the
+// one he asks to take back, and it must be w. Words that name two writes
+// ("the billing one, no, the nightly one" may correct or contrast), or set
+// one aside ("not the nightly one") and name none other, or name and set
+// aside one write, take back nothing (Sol's eighth review: the write named
+// last was taken, and its "not" ignored). When he said no own word of any,
+// w must be his newest such write, and his words an undo that names no
+// write but by its kind
 // (unqualifiedUndo): "Undo the comment that says hold staging." names a
 // write whose own words the voice may have misheard, and is refused, never
 // taken as the newest (Sol's seventh review: two comments on one issue
@@ -1652,35 +1656,42 @@ func (f *Functions) undoTargetLocked(w *act, heard string) string {
 			holders[s]++
 		}
 	}
-	// Where Sami said each stem last, of the words that can name a thing
-	// (contentWords) and are not the undo request's own (undoGeneric).
-	said := map[string]int{}
-	for i, word := range strings.Fields(norm(heard)) {
-		if contentWords(word)[word] && !undoGeneric[word] {
-			said[stem(word)] = i
-		}
-	}
-	var named *act
-	namedAt := -1
+	// The writes Sami's words name by words no other such write holds, as
+	// his undo request takes them or sets them aside (undoNames).
+	saidNamed, saidAside := undoNames(heard)
+	var named, aside []*act
 	for i, a := range live {
+		in, out := false, false
 		for s := range stems[i] {
-			if at, ok := said[s]; ok && holders[s] == 1 && at > namedAt {
-				named, namedAt = a, at
+			if holders[s] == 1 {
+				in, out = in || saidNamed[s], out || saidAside[s]
 			}
+		}
+		if in {
+			named = append(named, a)
+		}
+		if out {
+			aside = append(aside, a)
 		}
 	}
 	what := "the " + w.Summary + " on " + w.Title
 	switch {
-	case named == w:
+	case len(named) > 1:
+		return "Nothing was taken back: Sami's words name more than one of his writes (" + quoted(cut(heard, 200)) + "). Ask him which one he wants taken back."
+	case len(named) == 1 && slices.Contains(aside, named[0]):
+		return "Nothing was taken back: Sami's words both name and set aside the " + named[0].Summary + " on " + named[0].Title + ". Ask him which one he wants taken back."
+	case len(named) == 0 && len(aside) > 0:
+		return "Nothing was taken back: Sami's words set aside the " + aside[0].Summary + " on " + aside[0].Title + " and name no write to take back. Ask him which one he wants taken back."
+	case len(named) == 1 && named[0] == w:
 		return ""
-	case named == nil && live[len(live)-1] != w:
+	case len(named) == 1:
+		return "Nothing was taken back: Sami's words name the " + named[0].Summary + " on " + named[0].Title + ", and the call asked to take back " + what + ". Ask him which one he wants taken back."
+	case live[len(live)-1] != w:
 		return "Nothing was taken back: Sami's words name none of his writes, and " + what + " is not his newest write that can be taken back. Ask him which one he wants taken back."
-	case named == nil && !unqualifiedUndo(heard, w.Kind):
+	case !unqualifiedUndo(heard, w.Kind):
 		return "Nothing was taken back: Sami's words do not tell which write he means (" + quoted(cut(heard, 200)) + "), and they are not a plain undo of his newest write, " + what + ". Ask him which one he wants taken back."
-	case named == nil:
-		return ""
 	}
-	return "Nothing was taken back: Sami's words name the " + named.Summary + " on " + named.Title + ", and the call asked to take back " + what + ". Ask him which one he wants taken back."
+	return ""
 }
 
 // newestQueuedLocked reports whether act id is the newest write still in

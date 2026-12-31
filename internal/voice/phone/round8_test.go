@@ -585,15 +585,15 @@ func TestAProposalTheProgramNeverMadeCommitsNothing(t *testing.T) {
 }
 
 // TestAnotherTurnNothingAnswersIsAskedAgain fails if a turn of Sami's that
-// is neither a plain yes nor a plain no, which no speech of the voice's, no
-// call and no line of the program's follows, gets no "Say that again?" 6 s
-// after it. The controls: the voice's speech begins, or a call comes,
-// within the 6 s; or the turn is the echo of the voice's words. Then no
-// line plays.
+// is neither a plain yes nor a plain no, which no speech of the voice's and
+// no line of the program's follows, gets no "Say that again?" 6 s after it.
+// The controls: the voice's speech begins within the 6 s, also after a
+// call (a call alone is TestATurnOnlyASilentCallFollowsIsAskedAgain); or
+// the turn is the echo of the voice's words. Then no line plays.
 func TestAnotherTurnNothingAnswersIsAskedAgain(t *testing.T) {
 	const asked = "What is on the nightly rollout checklist?"
 	const echoed = "The rollback plan waits for your review."
-	for _, tc := range []string{"silent", "control: the voice speaks", "control: a call", "control: an echo"} {
+	for _, tc := range []string{"silent", "control: the voice speaks", "control: a call, then the voice speaks", "control: an echo"} {
 		t.Run(tc, func(t *testing.T) {
 			t.Parallel()
 			c, conv, f, _ := r8Watch(t, newPropStandIn())
@@ -607,11 +607,12 @@ func TestAnotherTurnNothingAnswersIsAskedAgain(t *testing.T) {
 				propUtter(t, c, conv, asked)
 				time.Sleep(2 * time.Second)
 				playStart(t, c, conv, 1)
-			case "control: a call":
+			case "control: a call, then the voice speaks":
 				propUtter(t, c, conv, asked)
 				time.Sleep(2 * time.Second)
 				conv.call("c1", "inbox", `{}`)
 				conv.answer(t, "c1")
+				playStart(t, c, conv, 1)
 			default:
 				propUtter(t, c, conv, asked)
 				if waited := r8PlayedAt(t, f.cfg.Audit, r8Again).Sub(said); waited < r8Other {
