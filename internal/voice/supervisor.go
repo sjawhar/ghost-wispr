@@ -507,7 +507,8 @@ func (l *Loop) MidAnswerGaps() int64 {
 // saved conversation and the room's words said in it, so the next meeting
 // gets none of this one's words. The session manager runs this hook on a
 // goroutine of its own, so it can come once the next meeting has started:
-// it drops nothing of another meeting. Its kept session closes with its
+// it drops no word of another meeting, but for words whose meeting the start
+// record forgot before they were pinned (sessionOfTurnLocked). Its kept session closes with its
 // conversation discarded; a session an exchange of it runs on until its work
 // is done and joins nothing.
 func (l *Loop) SessionEnded(sessionID string) {
@@ -548,8 +549,9 @@ func (l *Loop) SessionEnded(sessionID string) {
 }
 
 // SegmentsDeleted drops every word the loop holds of sessionID's meeting: its
-// saved conversation, the room's words said in it and the heard text of each
-// exchange bound to it. A conversation that holds them closes with its
+// saved conversation, the room's words said in it, and the heard text of each
+// exchange of it, also one still waiting for its start to reach the loop
+// (sessionOfExchangeLocked), with the heard text its waiting calls took. A conversation that holds them closes with its
 // conversation discarded: a kept one at the end of its exchange, any other at
 // once.
 func (l *Loop) SegmentsDeleted(sessionID string) {
@@ -1110,9 +1112,10 @@ func sameSession(tk *talk, ex *loopExchange) bool {
 
 // seedLocked is a new conversation's seed in sessionID: its saved
 // conversation and the last two minutes of the room (NewSeed) said in that
-// meeting, or with no session settled yet. An ended meeting's end can reach
-// the loop after the next meeting started, and a conversation of the next
-// one gets none of its words meanwhile.
+// meeting, or with no session settled yet, and none whose meeting the start
+// record forgot. An ended meeting's end can reach the loop after the next
+// meeting started, and a conversation of the next one gets none of its words
+// meanwhile.
 func (l *Loop) seedLocked(sessionID string) Seed {
 	var saved []SeedTurn
 	if sessionID != "" && sessionID == l.savedFor {
@@ -2608,7 +2611,7 @@ func (l *Loop) settleLocked(ex *loopExchange, sessionID string) {
 }
 
 // sessionOfExchangeLocked is ex's recorder session, or "" while the start it
-// waits for has not settled. The start can settle before SessionStarted
+// waits for has not settled, or once the start record forgot it. The start can settle before SessionStarted
 // reaches the loop, and a delete of that session must reach ex meanwhile.
 func (l *Loop) sessionOfExchangeLocked(ex *loopExchange) string {
 	if ex.bound {

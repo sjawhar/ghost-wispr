@@ -59,9 +59,8 @@ func (h *sessionHookHolder) SetSessionStartedHook(hook func(string, uint64)) { h
 
 func (h *sessionHookHolder) SetSessionEndedHook(hook func(string)) { h.ended = hook }
 
-// erasedNotices is a store as wireVoiceRecordErased wires it, which keeps
-// the notice a segment delete sends, and a hub that records the voice events
-// it broadcasts.
+// erasedNotices stands in for the store and the hub, so the test can send
+// the notice a segment delete's commit sends and see what the pages are told.
 type erasedNotices struct {
 	notify    func(string)
 	broadcast []string

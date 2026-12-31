@@ -15,8 +15,8 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
-// replyWriteGate is SQLite whose write of a delivered reply waits for
-// release, once adding has told the test it began.
+// replyWriteGate holds a delivered reply's write, so that another meeting's
+// end can come while the delivery is under way.
 type replyWriteGate struct {
 	*storage.SQLiteStore
 	adding  chan struct{}
@@ -86,10 +86,11 @@ func TestAnotherSessionsEndDoesNotRefuseADeliveryUnderWay(t *testing.T) {
 	}
 }
 
-// TestANewConversationGetsNoWordsOfAMeetingWhoseEndIsLate fails if a
-// conversation of the current meeting, opened before an old meeting's end
-// reaches the loop, is seeded with the old meeting's words. The control is
-// the current meeting's own words, which it gets.
+// TestANewConversationGetsNoWordsOfAMeetingWhoseEndIsLate fails if the seed
+// a conversation of the current meeting gets, before an old meeting's end
+// reaches the loop, holds the old meeting's words. The control is the current
+// meeting's own words, which it gets. A real open's seed is checked by
+// TestAConversationOpenedBeforeItsStartSettledGetsItsOwnQuestion.
 func TestANewConversationGetsNoWordsOfAMeetingWhoseEndIsLate(t *testing.T) {
 	s := newTwoSessions(t)
 	s.r.l.mu.Lock()
@@ -168,8 +169,8 @@ func TestAnOldMeetingsEndCutsNoSoundOfTheCurrentOne(t *testing.T) {
 	}
 }
 
-// loudDevice is a paced speaker that counts the samples it plays that are
-// not silence.
+// loudDevice tells whether a sound played: a cut sound leaves the speaker
+// only silence.
 type loudDevice struct {
 	pacedDevice
 	mu   sync.Mutex
