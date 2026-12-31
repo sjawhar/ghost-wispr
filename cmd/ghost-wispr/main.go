@@ -871,7 +871,10 @@ type mergedSessionHookStore interface {
 // before that, so a stop during the restore leaves it running, which the next
 // start retries once (storage.SQLiteStore.RecoverStaleRefinements). Left
 // pending, nothing would: no recovery lists a pending refinement, and the
-// page offers no Retry for one.
+// page offers no Retry for one. A refinement that gave way to a newer
+// attempt at it (session.ErrRefinementSuperseded) is no failure: the hook
+// records nothing and makes no fallback summary, and the newer attempt
+// makes the summary.
 func onSessionMerged(ctx context.Context, store mergedSessionHookStore, refine func(context.Context, string, string, time.Time) error, summarize func(context.Context, string, time.Time) error, retryRefinement func(context.Context, string) error, recordRefinementFailure func(context.Context, string, error), sessionID string) {
 	merged, err := store.GetSession(sessionID)
 	if err != nil {
@@ -899,11 +902,17 @@ func onSessionMerged(ctx context.Context, store mergedSessionHookStore, refine f
 		return
 	}
 	if merged.AudioPath != "" {
-		if err := refine(ctx, sessionID, merged.AudioPath, merged.StartedAt); err == nil {
+		err := refine(ctx, sessionID, merged.AudioPath, merged.StartedAt)
+		if err == nil {
 			return
-		} else {
-			slog.Warn("refine merged session", "session_id", sessionID, "error", err)
 		}
+		if errors.Is(err, session.ErrRefinementSuperseded) {
+			// A newer attempt at the refinement began, and this one gave
+			// way to it: its outcome stands, and it makes the summary.
+			slog.Info("merged refinement superseded by a newer attempt, whose outcome stands", "session_id", sessionID, "error", err)
+			return
+		}
+		slog.Warn("refine merged session", "session_id", sessionID, "error", err)
 	}
 	if err := summarize(ctx, sessionID, merged.StartedAt); err != nil {
 		slog.Warn("summarize merged session", "session_id", sessionID, "error", err)

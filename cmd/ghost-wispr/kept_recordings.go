@@ -16,6 +16,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/erase"
 	recordingname "github.com/sjawhar/ghost-wispr/internal/recording"
 	"github.com/sjawhar/ghost-wispr/internal/server"
+	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
@@ -256,13 +257,20 @@ func (k *keptRecordings) owed() []storage.EndOption {
 // refine starts, for a recording saved from a kept raw recording, what a
 // session end starts after saving its recording: the batch refinement, then
 // the summary and the Drive sync. Without batch transcription it starts
-// nothing; the Drive sync sweep uploads the recording.
+// nothing; the Drive sync sweep uploads the recording. A refinement that
+// gave way to a newer attempt at it (session.ErrRefinementSuperseded) is no
+// failure: the newer attempt refines the session.
 func (k *keptRecordings) refine(sess *storage.Session, saved string) {
 	if k.finish == nil {
 		return
 	}
 	go func() {
-		if err := k.finish.RefineSession(context.Background(), sess.ID, saved, sess.StartedAt); err != nil {
+		err := k.finish.RefineSession(context.Background(), sess.ID, saved, sess.StartedAt)
+		switch {
+		case err == nil:
+		case errors.Is(err, session.ErrRefinementSuperseded):
+			slog.Info("the refinement of the recording saved for the session gave way to a newer attempt, whose outcome stands", "session_id", sess.ID, "error", err)
+		default:
 			log.Printf("the recording saved for session %s is not refined: %v", sess.ID, err)
 		}
 	}()
