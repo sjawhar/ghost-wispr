@@ -31,6 +31,18 @@ const speakerPauseAhead = time.Second
 // before it fails the stream: the page is gone.
 const speakerSilent = 5 * time.Second
 
+// speakerStall is how long Write waits on a page that plays nothing before
+// it sends its frame anyway, past the hold. A page paused for Sami reports
+// its playback but plays nothing, and the mixer, held in that Write, takes
+// no cut: an engine's own cut (Deepgram's UserStartedSpeaking, GPT-Live's)
+// cancels the Output, not this Speaker, and the call sees it only through
+// the mixer it waits on. So the mixer answers at least once in this time
+// and takes such a cut (a Drop) within it, whether or not the call took
+// Sami's words as his. Nothing is dropped: the page holds the frame and
+// plays it when it resumes, and Delay counts it unplayed, so no sample the
+// page did not play settles.
+const speakerStall = time.Second
+
 // flushWait bounds Drop's wait for the page's account of what it played
 // before the flush.
 const flushWait = 600 * time.Millisecond
@@ -53,8 +65,12 @@ type Speaker struct {
 	written  int64 // frames sent in this generation
 	played   int64 // frames the page played of this generation, as it reported
 	reportAt time.Time
-	closed   bool
-	paused   bool // the page paused its playback for Sami (Pause)
+	// progressAt is when the page last played a frame, as it reported, or
+	// paused, resumed or flushed, or when Write last sent past the hold for
+	// a stall (speakerStall).
+	progressAt time.Time
+	closed     bool
+	paused     bool // the page paused its playback for Sami (Pause)
 	// cut is set by Cut: a Write that would wait drops its frame instead,
 	// until the page has room again or a Drop comes.
 	cut bool
@@ -74,7 +90,8 @@ var (
 // NewSpeaker returns a speaker that sends with send: a binary message of
 // PCM16 (text false), or a JSON control message (text true).
 func NewSpeaker(send func(text bool, data []byte) error) *Speaker {
-	return &Speaker{send: send, hold: int64(speakerHold) * SpeakerRate / int64(time.Second), wake: make(chan struct{}, 1), now: time.Now, reportAt: time.Now()}
+	now := time.Now()
+	return &Speaker{send: send, hold: int64(speakerHold) * SpeakerRate / int64(time.Second), wake: make(chan struct{}, 1), now: time.Now, reportAt: now, progressAt: now}
 }
 
 func (s *Speaker) signal() {
@@ -91,6 +108,7 @@ func (s *Speaker) Played(gen, frames int64) {
 	s.reportAt = s.now()
 	if gen == s.gen && frames > s.played {
 		s.played = min(frames, s.written)
+		s.progressAt = s.reportAt
 	}
 	s.signal()
 }
@@ -114,16 +132,21 @@ func (s *Speaker) Flushed(gen, frames int64) {
 func (s *Speaker) Pause(on bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.paused != on {
+		s.progressAt = s.now()
+	}
 	s.paused = on
 	s.signal()
 }
 
-// Cut says a cut of the speech is on its way (a barge-in cancelled the
-// Output): a Write that waits for the page returns at once, its frame
-// dropped, and so does each one after it until the page has room or the
-// Drop comes. The Output takes the cut only once the mixer's Write returns,
-// and a page paused for Sami plays nothing, so without Cut the flush would
-// wait for the page to resume.
+// Cut says a cut of the speech is on its way (the call cancelled the
+// Output for a barge-in): a Write that waits for the page returns at once,
+// its frame dropped, and so does each one after it until the page has room
+// or the Drop comes. The Output takes the cut only once the mixer's Write
+// returns, and a page paused for Sami plays nothing, so without Cut the
+// flush would wait for the page to resume, or for speakerStall (Write).
+// Only a cut the Output takes calls it: a frame it drops is counted unplayed
+// only by the Drop that cut brings.
 func (s *Speaker) Cut() {
 	s.mu.Lock()
 	s.cut = true
@@ -133,8 +156,12 @@ func (s *Speaker) Cut() {
 
 // Write sends frame to the page, waiting while the page holds speakerHold
 // unplayed, or speakerPauseAhead more while it pauses; after a Cut it drops
-// the frame instead of waiting.
+// the frame instead of waiting. A page that has played nothing for
+// speakerStall, since this Write began waiting or since its last progress,
+// is sent the frame anyway, past the hold, so the mixer takes a cut that
+// came meanwhile.
 func (s *Speaker) Write(frame []int16) error {
+	var waiting time.Time
 	for {
 		s.mu.Lock()
 		if s.closed {
@@ -154,9 +181,19 @@ func (s *Speaker) Write(frame []int16) error {
 			s.mu.Unlock()
 			return nil
 		}
-		if s.now().Sub(s.reportAt) > speakerSilent {
+		now := s.now()
+		if now.Sub(s.reportAt) > speakerSilent {
 			s.mu.Unlock()
 			return errors.New("the phone page stopped reporting its playback")
+		}
+		if waiting.IsZero() {
+			waiting = now
+		}
+		if now.Sub(s.progressAt) >= speakerStall && now.Sub(waiting) >= speakerStall {
+			// The page plays nothing (paused for Sami, with zero-progress
+			// reports): the frame goes, so the mixer is not held from a cut.
+			s.progressAt = now
+			break
 		}
 		s.mu.Unlock()
 		select {
@@ -204,6 +241,7 @@ func (s *Speaker) Drop() (int, error) {
 	s.written, s.played, s.discarded = 0, 0, 0
 	s.cut = false
 	s.paused = false // a flush ends the page's pause
+	s.progressAt = s.now()
 	s.mu.Unlock()
 	msg, _ := json.Marshal(control{Type: "flush", Gen: gen})
 	if err := s.send(true, msg); err != nil {
@@ -246,6 +284,7 @@ func (s *Speaker) reopen() {
 	s.closed = false
 	s.cut, s.discarded = false, 0
 	s.reportAt = s.now()
+	s.progressAt = s.reportAt
 }
 
 // Gen is the speaker's generation.
