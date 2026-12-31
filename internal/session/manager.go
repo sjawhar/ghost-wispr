@@ -954,7 +954,7 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 		started := m.goUnlessStopped(func(ctx context.Context) {
 			attempt := m.beginRefinement(sessionID)
 			defer m.endRefinement(sessionID, attempt)
-			if sealErr != nil && !m.awaitSessionSealed(ctx, sessionID, "end_session") {
+			if sealErr != nil && !m.awaitSessionSealed(ctx, sessionID, "end_session", attempt) {
 				return
 			}
 			m.runBatchRefinement(ctx, sessionID, end.audioPath, attempt)
@@ -1064,6 +1064,7 @@ func (m *Manager) StopBackground(ctx context.Context) error {
 // recording kept for the session, a merge, the next start's automatic
 // retry). The newest attempt owns the refinement: an older one that has not
 // claimed it when a newer one begins never claims it (runBatchRefinement),
+// and calls the sealed hook no more if it waits for it (awaitSessionSealed),
 // so the session is refined once. Two attempts share the transcript
 // generation, which only a deletion moves, so the store's fence cannot tell
 // them apart; an older attempt that fails after a newer one has begun
@@ -1217,12 +1218,13 @@ func (m *Manager) runBatchRefinement(ctx context.Context, sessionID, audioPath s
 //
 // Each call is an attempt at the session's refinement (beginRefinement),
 // as an end's refinement is, and the newest attempt owns it. An older one
-// that a newer one overtakes before its claim gives way: it refines and
+// that a newer one overtakes before its claim gives way, at its next call of
+// the sealed hook or at its claim: it calls the hook no more, refines and
 // summarizes nothing, and returns nil, so two Retry presses during the wait
-// for the sealed lines refine the session once. An older one that fails
-// once a newer one has begun records and announces nothing, and its error
-// wraps ErrRefinementSuperseded, for which the caller records no failure
-// either.
+// for the sealed lines call the hook as one and refine the session once.
+// An older one that fails once a newer one has begun records and announces
+// nothing, and its error wraps ErrRefinementSuperseded, for which the caller
+// records no failure either.
 func (m *Manager) RefineSession(ctx context.Context, sessionID, audioPath string, startedAt time.Time) error {
 	if strings.TrimSpace(audioPath) == "" {
 		return fmt.Errorf("session %s has no audio to refine", sessionID)
@@ -1241,7 +1243,7 @@ func (m *Manager) RefineSession(ctx context.Context, sessionID, audioPath string
 		if err := m.store.MarkRefinementSealWait(sessionID); err != nil {
 			return m.failUnmarkedRefinement(sessionID, attempt, err)
 		}
-		if !m.sealedForRefinement(ctx, sessionID) {
+		if !m.sealedForRefinement(ctx, sessionID, attempt) {
 			return nil
 		}
 		if m.runBatchRefinement(ctx, sessionID, audioPath, attempt) {
@@ -1300,19 +1302,20 @@ func (m *Manager) failUnmarkedRefinement(sessionID string, attempt uint64, markE
 }
 
 // sealedForRefinement calls the sealed hook for sessionID and, while it reports
-// an error, waits for it as an end's refinement does (awaitSessionSealed). It
-// reports false when the stop came first. The refinement is marked owed
-// before it is called (RefineSession), so the wait leaves no mark to clear:
-// only the refinement's claim clears it while the session is still refined,
-// and the next start's recovery replaces it with the automatic retry it then
-// owes (storage.SQLiteStore.RecoverStaleRefinements).
-func (m *Manager) sealedForRefinement(ctx context.Context, sessionID string) bool {
+// an error, waits for it as an end's refinement does (awaitSessionSealed), as
+// attempt. It reports false when the stop came first, or a newer attempt
+// began. The refinement is marked owed before it is called (RefineSession),
+// so the wait leaves no mark to clear: only the refinement's claim clears it
+// while the session is still refined, and the next start's recovery replaces
+// it with the automatic retry it then owes
+// (storage.SQLiteStore.RecoverStaleRefinements).
+func (m *Manager) sealedForRefinement(ctx context.Context, sessionID string, attempt uint64) bool {
 	err := m.runSessionSealedHook(sessionID)
 	if err == nil {
 		return true
 	}
 	m.logger.Warn("the session's lines are not sealed for everything that counts them; its refinement waits until they are", "operation", "refine_session", "session_id", sessionID, "error", err)
-	return m.awaitSessionSealed(ctx, sessionID, "refine_session")
+	return m.awaitSessionSealed(ctx, sessionID, "refine_session", attempt)
 }
 
 // SummarizeSession makes session sessionID's summary again from its
@@ -1679,8 +1682,12 @@ const (
 // awaitSessionSealed calls the sealed hook again until it reports
 // sessionID's lines sealed, and reports false when ctx ended first: a
 // refinement started before then would replace lines the hook still counts.
+// It reports false, too, once an attempt at the session's refinement newer
+// than attempt, its own, has begun (beginRefinement): the newer one waits
+// for the hook itself and refines the session, so this one gives way before
+// its next call, and two attempts never call the hook side by side.
 // operation names the path that waits, an end or RefineSession, in its log.
-func (m *Manager) awaitSessionSealed(ctx context.Context, sessionID, operation string) bool {
+func (m *Manager) awaitSessionSealed(ctx context.Context, sessionID, operation string, attempt uint64) bool {
 	wait := sealRetryFirst
 	for {
 		select {
@@ -1694,6 +1701,10 @@ func (m *Manager) awaitSessionSealed(ctx context.Context, sessionID, operation s
 			}
 			return false
 		case <-time.After(wait):
+		}
+		if !m.asNewestRefinement(sessionID, attempt, func() {}) {
+			m.batchLogger.Info("batch refinement not started: a newer attempt at the session's refinement began while this one waited for the session's lines to be sealed, and waits in its place", "operation", operation, "session_id", sessionID)
+			return false
 		}
 		err := m.runSessionSealedHook(sessionID)
 		if err == nil {
