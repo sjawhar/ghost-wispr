@@ -1,10 +1,18 @@
 package main
 
 // The seams of the round-12 outcome-ownership probes (outcome_owner_r12_test.go,
-// outcome_harness_test.go): each call of an API that the round-12 plan deletes
-// or changes is here, behind one small helper, and only here. This is the
-// version for the tree before the change. The other files are the same in
-// every tree; this one is the file to replace.
+// outcome_harness_test.go, refinement_warning_text_test.go): each call of an
+// API that the round-12 plan deletes or changes is here, behind one small
+// helper, and only here. This is the version for the tree with the claim API
+// (internal/storage/claims.go). The other files are the same in every tree;
+// this one is the file to replace.
+//
+// A mechanism the plan deletes is not called here: a refinement warning is
+// the session row's (storage.SQLiteStore.RefinementWarnings, plan 2.6-2.7),
+// read by GET /api/status, so no helper sets or wires one in the registry
+// (warnRefinementsToRetry, Manager.SetRefinementWarningHook). The store
+// fault seams wrap the claim API's methods, which the session Store names
+// from step 2 on (StartRefinement, ClaimRefinement).
 
 import (
 	"context"
@@ -27,19 +35,18 @@ func probeStatusWarnings(store *storage.SQLiteStore, registry *warningsRegistry)
 
 // probeStatusWarningsIn is probeStatusWarnings for a unit whose recordings
 // are in audioDir, where the warnings read from the rows check, as Retry
-// does, for a recording on the unit. The tree before the change keeps no
-// warning in a row, so audioDir is not read here.
+// does, for a recording on the unit. apiStatusWarnings does not take the
+// unit's audio directory in this tree, so audioDir is not read here.
 func probeStatusWarningsIn(store *storage.SQLiteStore, registry *warningsRegistry, _ string) []string {
 	return probeStatusWarnings(store, registry)
 }
 
 // probeRecoverAtStart is the start's recovery of the refinements the last
-// stop cut off, with the warnings it gives on registry, as main runs it
-// before anything can start a refinement.
-func probeRecoverAtStart(store stopRecoveryStore, registry *warningsRegistry) *stopRecovery {
-	recovery := recoverAtStart(store)
-	recovery.warnRefinementsToRetry(registry)
-	return recovery
+// stop cut off, as main runs it before anything can start a refinement. Its
+// warnings are the rows' (RecoverStaleRefinements stores each reason in
+// refinement_error), which GET /api/status reads; registry is not written.
+func probeRecoverAtStart(store stopRecoveryStore, _ *warningsRegistry) *stopRecovery {
+	return recoverAtStart(store)
 }
 
 // probeRetryAtStart starts the start's automatic retries in the background
@@ -48,17 +55,22 @@ func probeRetryAtStart(ctx context.Context, recovery *stopRecovery, registry *wa
 	recovery.retry(ctx, registry, retryRefinement)
 }
 
-// probeWireRefinementWarnings gives registry the manager's refinement
-// warnings, as main does.
-func probeWireRefinementWarnings(manager *session.Manager, registry *warningsRegistry) {
-	manager.SetRefinementWarningHook(refinementWarningHook(registry))
-}
+// probeWireRefinementWarnings wires nothing: the manager's refinement
+// warnings are the rows' (a refinement refused for its model stores the
+// reason in refinement_error, plan 2.6), and the plan deletes the hook
+// (Manager.SetRefinementWarningHook) and its call in main.
+func probeWireRefinementWarnings(_ *session.Manager, _ *warningsRegistry) {}
 
 // probeRetryFailed reports whether warnings, the text of GET /api/status,
-// tell that a Retry refinement of session id failed.
+// tell that a refinement of session id failed: the row's warning (decision
+// D3: "Session <id> is not refined: <reason>." or "Session <id> was not
+// refined, ..."), or the registry's warning of a failed Retry while the tree
+// still sets one.
 func probeRetryFailed(warnings []string, id string) bool {
 	for _, warning := range warnings {
-		if strings.Contains(warning, "Retry refinement failed for session "+id) {
+		if strings.HasPrefix(warning, "Session "+id+" is not refined: ") ||
+			strings.HasPrefix(warning, "Session "+id+" was not refined, ") ||
+			strings.Contains(warning, "Retry refinement failed for session "+id) {
 			return true
 		}
 	}
@@ -114,7 +126,7 @@ type probeFault struct {
 func (f *probeFault) fails() bool { return f.calls.Add(1) == f.n }
 
 // probeClaimFails is "the newer claim fails": the n-th claim of a session's
-// refinement for its transcription fails.
+// refinement for its transcription (ClaimRefinement) fails.
 func probeClaimFails(n int32) *probeFault {
 	f := &probeFault{n: n}
 	f.store = func(db *storage.SQLiteStore) session.Store { return &probeClaimFault{SQLiteStore: db, fault: f} }
@@ -126,15 +138,16 @@ type probeClaimFault struct {
 	fault *probeFault
 }
 
-func (s *probeClaimFault) ClaimRefinement(id, audioPath string) (int, bool, error) {
+func (s *probeClaimFault) ClaimRefinement(claim storage.RefinementClaim, audioPath string) (storage.RefinementClaim, bool, error) {
 	if s.fault.fails() {
-		return 0, false, errProbeLocked
+		return claim, false, errProbeLocked
 	}
-	return s.SQLiteStore.ClaimRefinement(id, audioPath)
+	return s.SQLiteStore.ClaimRefinement(claim, audioPath)
 }
 
 // probeStartFails is "the newer start fails": the n-th start of an attempt
-// at a session's refinement fails in the store (its owed mark).
+// at a session's refinement (StartRefinement, the one statement that takes
+// the attempt and marks the session held) fails in the store.
 func probeStartFails(n int32) *probeFault {
 	f := &probeFault{n: n}
 	f.store = func(db *storage.SQLiteStore) session.Store { return &probeStartFault{SQLiteStore: db, fault: f} }
@@ -146,9 +159,9 @@ type probeStartFault struct {
 	fault *probeFault
 }
 
-func (s *probeStartFault) MarkRefinementSealWait(id string) error {
+func (s *probeStartFault) StartRefinement(id string, opts ...storage.EndOption) (storage.RefinementClaim, error) {
 	if s.fault.fails() {
-		return errProbeLocked
+		return storage.RefinementClaim{}, errProbeLocked
 	}
-	return s.SQLiteStore.MarkRefinementSealWait(id)
+	return s.SQLiteStore.StartRefinement(id, opts...)
 }
