@@ -637,9 +637,12 @@ func TestAClaimNamesTheAskItsWriteWasOn(t *testing.T) {
 // either mode's name is not read whatever its case and spaces, or if any
 // other value is taken instead of refused at startup.
 func TestPostModeParsing(t *testing.T) {
-	for in, want := range map[string]PostMode{"": PostConfirm, "confirm": PostConfirm, " At-Once ": PostAtOnce} {
-		if got, err := ParsePostMode(in); err != nil || got != want {
-			t.Errorf("ParsePostMode(%q) = %v, %v; want %v", in, got, err, want)
+	for _, c := range []struct {
+		in   string
+		want PostMode
+	}{{"", PostConfirm}, {"confirm", PostConfirm}, {" At-Once ", PostAtOnce}} {
+		if got, err := ParsePostMode(c.in); err != nil || got != c.want {
+			t.Errorf("ParsePostMode(%q) = %v, %v; want %v", c.in, got, err, c.want)
 		}
 	}
 	if _, err := ParsePostMode("later"); err == nil {
