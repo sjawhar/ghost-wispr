@@ -749,6 +749,35 @@ def samplers_of(path):
     return found
 
 
+def parent_of(pid):
+    """PID's parent, or 0 once it is gone. It is in every /proc/PID/stat, where a kernel built
+    without CONFIG_PROC_CHILDREN has no /proc/PID/task/TID/children to list a parent's children."""
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            return int(f.read().rsplit(")", 1)[1].split()[1])
+    except (OSError, IndexError):
+        return 0
+
+
+def driver_parent(what):
+    """This fake's parent, the driver, which WHAT holds up or whose sampler it holds: os.getppid(),
+    once /proc shows it a bash whose first argument is an accept-voice.sh and still this process's
+    parent. Anything else is a fault this fake raises on, never a process it signals: an orphan's
+    parent is whichever process took it in, and a subreaper that passes the signals it gets on to
+    its session would pass a SIGCONT sent to it on to every process there."""
+    parent = os.getppid()
+    try:
+        with open("/proc/%d/comm" % parent) as c:
+            comm = c.read().strip()
+        with open("/proc/%d/cmdline" % parent, "rb") as c:
+            argv = c.read().split(b"\0")
+    except OSError:
+        comm, argv = "gone", []
+    if comm != "bash" or [os.path.basename(arg) for arg in argv[1:2]] != [b"accept-voice.sh"] or os.getppid() != parent:
+        raise RuntimeError("%s: this fake's parent %d (%s) is not the driver, so it holds up nothing" % (what, parent, comm))
+    return parent
+
+
 def stop():
     """As systemd stops the unit (systemd.kill(5)): SIGTERM and right after it SIGCONT, so that a
     stopped process can end too; SIGKILL once STOP_TIMEOUT has passed; then wait until the process
@@ -1753,6 +1782,22 @@ def render(path):
         f.write(samples.tobytes())
 
 
+def gaps_begun(t):
+    """The timeline's capture gaps that began before T. It is a function of its own for arecord's
+    finally. Where a loop's body ends in an `if`, or a comprehension has a condition, CPython 3.13.5
+    and 3.14.4 compile the jump back of an item the condition refuses outside the exception table of
+    the try around it; 3.13.5 does so in each `while` that has a test, too. Python can run the SIGTERM
+    handler at that jump, and an exit raised there skipped the finally, so render never ran and the
+    recording held only zeros. A call is in the table, wherever the function it calls is stopped."""
+    return [i for i in timeline() if i["kind"] == "capture-gap" and i["start"] < t]
+
+
+def samplers_started_by(parent, path):
+    """The samplers of the recording at PATH that PARENT started. A function of its own as gaps_begun
+    is: its comprehension has a condition."""
+    return [pid for pid in samplers_of(path) if parent_of(pid) == parent]
+
+
 def arecord(args):
     if args[:1] == ["-l"]:
         print("card 2: Loopback [Loopback], device 0: Loopback PCM [Loopback PCM]" if "no-loopback" not in SCENARIO else "")
@@ -1816,12 +1861,10 @@ def arecord(args):
     def overrun(ms):
         """arecord's own line for an overrun (alsa-utils aplay.c, xrun), which -q does not quiet,
         in the language of its locale; the fake also logs it (overruns), so the self-test knows an
-        overrun truly came."""
-        if german():
-            sys.stderr.write("Überlauf!!! (mindestens %.3f ms lang)\n" % ms)
-        else:
-            sys.stderr.write("overrun!!! (at least %.3f ms long)\n" % ms)
-        sys.stderr.flush()
+        overrun truly came. It writes past sys.stderr, whose buffer refuses a second write inside the
+        first: a SIGTERM can come during this write, and its handler (stopped) can report an overrun."""
+        line = "Überlauf!!! (mindestens %.3f ms lang)\n" if german() else "overrun!!! (at least %.3f ms long)\n"
+        os.write(2, (line % ms).encode())
         log_to("overruns", "%d %.3f" % (now_ms(), ms))
 
     # last is the clock read of the loop's last pass (begun before the first), up to which every
@@ -1856,11 +1899,9 @@ def arecord(args):
         """arecord-final-rewrite: as arecord ends, it seeks back to write the data chunk's size into
         the header (alsa-utils aplay.c, end_wave), before it closes its capture (snd_pcm_close): its
         offset in the file is then 44, though the file holds the whole recording."""
-        f.flush()
         data = os.path.getsize(path) - 44
         f.seek(40)
         f.write(max(data, 0).to_bytes(4, "little"))
-        f.flush()
 
     final = {"held": False}
 
@@ -1931,7 +1972,9 @@ def arecord(args):
         while not os.path.exists(path + ".pid") and time.monotonic() < wait_until:
             time.sleep(0.005)
         pid_seen = os.path.exists(path + ".pid")
-    f = None if reopen else open(path, "wb")
+    # Unbuffered: a SIGTERM can come during a write to it, and its handler (stopped) writes to it too,
+    # which a buffered file refuses inside the first write.
+    f = None if reopen else open(path, "wb", buffering=0)
 
     def put(data, mode="ab"):
         if reopen:
@@ -1939,7 +1982,6 @@ def arecord(args):
                 g.write(data)
         else:
             f.write(data)
-            f.flush()
     # sampler-late-N: the sampler's last read before arecord's header comes N ms or more before it,
     # as a machine that holds the sampler back makes it. The fake stops the driver's sampler of this
     # recording, waits until it shows as stopped and N ms more, writes its header, and lets the
@@ -1969,15 +2011,16 @@ def arecord(args):
     # off for 200 ms from the capture's start with no hold, while the fake writes on through the fd
     # it holds open, as arecord does: every read of the size fails there, yet no sample waits, so no
     # overrun, and the recording stays continuous (Sol's review of #156 at d49d0fe7: cancel-locked's
-    # hold always overruns, so no case held the locked reads to the chime path); unlock is the
-    # folder, its mode and when it opens again.
+    # hold always overruns, so no case held the locked reads to the chime path). unlock is the locked
+    # folder, its mode and when it opens again, set before the lock and until it is undone, so that
+    # the finally below opens the folder wherever a stop comes.
     frozen = []
     unlock = None
     try:
         if "arecord-slow-start" in SCENARIO:
             nap(1.5)
         if "arecord-freeze-8s" in SCENARIO:
-            frozen = [os.getppid()] + samplers_of(path)
+            frozen = [driver_parent("arecord-freeze-8s")] + samplers_of(path)
             for pid in frozen:
                 os.kill(pid, signal.SIGSTOP)
             log_to("arecord-froze", " ".join(map(str, frozen)))
@@ -1992,17 +2035,17 @@ def arecord(args):
             os.chmod(folder, unlock[1] & ~0o111)
             log_to("arecord-locked", folder)
         if "arecord-hold-200" in SCENARIO:
-            folder = mode = None
-            if "arecord-locked" in SCENARIO:
+            # Where arecord-lock-start holds the folder locked, that lock and its undoing stand.
+            locks = "arecord-locked" in SCENARIO and unlock is None
+            if locks:
                 folder = os.path.dirname(os.path.abspath(path))
-                mode = os.stat(folder).st_mode & 0o7777
-                os.chmod(folder, mode & ~0o111)
+                unlock = (folder, os.stat(folder).st_mode & 0o7777, begun + 200)
+                os.chmod(folder, unlock[1] & ~0o111)
                 log_to("arecord-locked", folder)
-            try:
-                nap(0.2)
-            finally:
-                if folder is not None:
-                    os.chmod(folder, mode)
+            nap(0.2)
+            if locks:
+                os.chmod(unlock[0], unlock[1])
+                unlock = None
         written = 0
         # From the first clip played after the recording began: arecord-lag makes the file run 1 s
         # behind for 2 s, as an arecord the machine holds back writes late, so that the anchor after
@@ -2085,8 +2128,7 @@ def arecord(args):
             if clipped is None and SCENARIO & {"capture-silent-xrun", "capture-silent-restart", "arecord-suspend", "sampler-crash"} and read("aplays", "0") != aplays:
                 clipped = t
                 if "arecord-suspend" in SCENARIO and "-q" not in args:
-                    sys.stderr.write("Ruhezustand. Versuche fortzusetzen. Fertig.\n" if german() else "Suspended. Trying resume. Done.\n")
-                    sys.stderr.flush()
+                    os.write(2, b"Ruhezustand. Versuche fortzusetzen. Fertig.\n" if german() else b"Suspended. Trying resume. Done.\n")
                 # sampler-crash: a status with a byte that is not utf-8, which the sampler's read of
                 # the substream's state raises on: a sampler that fails partway, whose failure the
                 # driver must name (c28 of #156 hid a traceback behind "after its last anchor").
@@ -2105,18 +2147,8 @@ def arecord(args):
                 if t >= cut["sound_end"]:
                     raise RuntimeError("arecord-terminal-stall: the loop came at %d, after the stopped speech's end at %d" % (t, cut["sound_end"]))
                 # The sampler is the driver's child that names this recording; only it is held.
-                parent = os.getppid()
-                with open("/proc/%d/task/%d/children" % (parent, parent)) as children:
-                    owned = children.read().split()
-                samplers = []
-                for child in owned:
-                    try:
-                        with open("/proc/%s/cmdline" % child, "rb") as cmd:
-                            argv = cmd.read().split(b"\0")
-                    except OSError:
-                        continue
-                    if b"record" in argv and path.encode() in argv:
-                        samplers.append(int(child))
+                parent = driver_parent("arecord-terminal-stall")
+                samplers = samplers_started_by(parent, path)
                 if len(samplers) != 1:
                     raise RuntimeError("arecord-terminal-stall: want the one sampler of %s, found %r" % (path, samplers))
                 stalled["sampler"], stalled["until"] = samplers[0], cut["sound_end"] + 5
@@ -2128,7 +2160,7 @@ def arecord(args):
                     time.sleep(1)
             lag = (1000 if lag_until is not None and t < lag_until else 0) + BEHIND_MS
             if SCENARIO & CAPTURE_GAPS:
-                gaps_now = [i for i in timeline() if i["kind"] == "capture-gap" and i["start"] < t]
+                gaps_now = gaps_begun(t)
                 lost = sum(min(t, i["end"]) - i["start"] for i in gaps_now)
                 if gaps_now and not gap_reported:
                     overrun(gaps_now[0]["end"] - gaps_now[0]["start"])
@@ -7561,11 +7593,13 @@ done
 
 # The time scale is the Pi's own pace, 1, when GHOST_WISPR_TIME_SCALE is unset, as it is on a Pi; set,
 # it is that scale. Each reading runs both ways, so that the unset one is shown able to fail: the
-# driver's clock (mono_py's), the real length of its sleep 1 and its wall clock (wall_s), from the
-# lines between its time-scale markers, and the fake Pi's clock (now_ms).
+# driver's clock (mono_py's), its sleep (of 1 s and of 0.5 s) and its wall clock (wall_s), from the
+# lines between its time-scale markers, and the fake Pi's clock (now_ms). The sleep is judged by the
+# commands it runs, each through the builtin command, and its time only by the least it can be: that
+# time holds bash's own start too, which a loaded machine can stretch past any bound.
 time_scale_lines=$(sed -n '/^# time-scale:start$/,/^# time-scale:end$/p' "$driver")
 driver_clock=$(awk '/^read -r -d .. mono_py <<.EOF.$/ { on = 1; next } on && /^EOF$/ { exit } on' "$driver")
-# time_scale_readings SCALE: "driver-clock BEFORE READ AFTER" (µs), "driver-sleep LENGTH" (µs),
+# time_scale_readings SCALE: "driver-clock BEFORE READ AFTER" (µs), "driver-sleep LENGTH COMMANDS" (µs),
 # "driver-wall BEFORE READ AFTER" (s, between two reads of the wall clock) and "fake-clock BEFORE READ
 # AFTER" (ms), the readings with GHOST_WISPR_TIME_SCALE=SCALE, or unset for -, each clock's between two
 # reads of CLOCK_MONOTONIC but for the wall clock's. wall_s reads the driver's clock through now_ms,
@@ -7583,8 +7617,10 @@ def bracket(command, **kw):
     return before, out[0], time.monotonic_ns() // 1000
 before, read, after = bracket([sys.executable, "-c", clock_code, "clock"], input="\n")
 print("driver-clock", before, read, after)
-before, read, after = bracket(["bash", "-c", "refuse() { printf 'REFUSED: %s\\n' \"$*\"; exit 1; }\n" + lines + "\nsleep 1"])
-print("driver-sleep", after - before)
+before = time.monotonic_ns() // 1000
+ran = subprocess.run(["bash", "-c", "refuse() { printf 'REFUSED: %s\\n' \"$*\"; exit 1; }\n" + lines +
+                      '\ncommand() { printf "%s\\n" "$*"; builtin command "$@"; }\nsleep 1\nsleep 0.5'], env=env, capture_output=True, text=True).stdout.split()
+print("driver-sleep", time.monotonic_ns() // 1000 - before, *ran)
 env["DRIVER_CLOCK"] = clock_code
 before = int(time.time())
 read = bracket(["bash", "-c", "refuse() { printf 'REFUSED: %s\\n' \"$*\"; exit 1; }\n" + lines +
@@ -7604,13 +7640,15 @@ for scale in - 0.25; do
       case $what in
         *-clock | driver-wall) [[ $read =~ ^[0-9]+$ ]] && ((before <= read && read <= after)) \
           || check_failed "time scale unset: the $what read $read, not the real clock, which read $before before it and $after after" ;;
-        driver-sleep) ((before >= 1000000)) || check_failed "time scale unset: the driver's sleep 1 took $before us, not 1 s" ;;
+        driver-sleep) [[ "$read $after" == 'sleep 1 sleep 0.5' ]] && ((before >= 1500000)) \
+          || check_failed "time scale unset: the driver's sleep 1 and sleep 0.5 ran \"$read $after\" and took $before us, not those two commands and 1.5 s or more" ;;
       esac
     else
       case $what in
         *-clock | driver-wall) [[ $read =~ ^[0-9]+$ ]] && ((read > after)) \
           || check_failed "time scale 0.25: the $what read $read, not ahead of the real clock, which read $after just after" ;;
-        driver-sleep) ((before < 1000000)) || check_failed "time scale 0.25: the driver's sleep 1 took $before us, not a quarter of 1 s" ;;
+        driver-sleep) [[ "$read $after" == 'sleep 0.250000 sleep 0.125000' ]] && ((before >= 375000)) \
+          || check_failed "time scale 0.25: the driver's sleep 1 and sleep 0.5 ran \"$read $after\" and took $before us, not \"sleep 0.250000 sleep 0.125000\" and 0.375 s or more" ;;
       esac
     fi
   done < <(time_scale_readings "$scale")
