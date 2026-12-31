@@ -667,15 +667,10 @@ type ringGuard struct {
 	device *captureDevice
 }
 
-func (g ringGuard) Write(p []byte) (int, error) {
-	if g.device.ringMayShowPause() {
-		return 0, errRingShowsPause
-	}
-	return g.dst.Write(p)
-}
+func (g ringGuard) Write(p []byte) (int, error) { return g.WriteCaptured(p, time.Time{}) }
 
-// WriteCaptured is Write for p, whose last frame was captured at captured,
-// which it passes on (audio.CaptureTimedWriter).
+// WriteCaptured is Write for p, whose last frame was captured at captured
+// (zero for unknown), which it passes on (audio.CaptureTimedWriter).
 func (g ringGuard) WriteCaptured(p []byte, captured time.Time) (int, error) {
 	if g.device.ringMayShowPause() {
 		return 0, errRingShowsPause

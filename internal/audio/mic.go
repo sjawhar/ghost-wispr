@@ -39,7 +39,8 @@ var errMicClosed = errors.New("microphone closed")
 // That time is when the audio was captured, not when Stream read it: after a
 // hold of the writer the capture stream holds several buffers, which Stream
 // reads back to back, though each was captured a buffer's length after the
-// one before.
+// one before. A zero time is none, as Write gives: such a writer's Write is
+// WriteCaptured with a zero time.
 type CaptureTimedWriter interface {
 	WriteCaptured(p []byte, captured time.Time) (int, error)
 }
@@ -260,10 +261,16 @@ func (m *Mic) Reopen() error {
 // included once that returns. Each buffer goes with when its last frame was
 // captured to a writer that takes that (CaptureTimedWriter): when the capture
 // stream told how many frames it held, less the frames it held after that
-// buffer's last, which it captured later. So a buffer that waited in the
-// capture stream, as each does while a write of the one before holds Stream
-// up, is timed by its capture, not by its read, and no buffer is timed later
-// than its read.
+// buffer's last, which it captured later, but no later than a buffer's length
+// after the time of the buffer before, since the frames of one Stream run on
+// without a gap (an overflow ends it with an error). The count alone can be
+// late: a stream that counts only whole periods, as ALSA's rate converter
+// does, does not count the frames it captured since its last whole period,
+// so the buffer read after a hold, with no frame counted after it, would seem
+// captured as late as its read. So a buffer that waited in the capture
+// stream, as each does while a write of the one before holds Stream up, is
+// timed by its capture, not by its read, whether the stream counts each frame
+// or only whole periods, and no buffer is timed later than its read.
 func (m *Mic) Stream(w io.Writer) error {
 	if m == nil {
 		return fmt.Errorf("microphone stream unavailable")
@@ -288,8 +295,14 @@ func (m *Mic) Stream(w io.Writer) error {
 		close(reading)
 	}()
 
-	// captured is when the last frame read was captured.
-	var captured time.Time
+	// captured is when the last frame read was captured, by the count.
+	// before is the time of the buffer written before, zero for none yet. A
+	// buffer's last frame was captured no later than most after it: a
+	// buffer's length, and 0.1% more for a capture clock that much slower
+	// than the system's.
+	var captured, before time.Time
+	length := m.framesDuration(len(m.buf))
+	most := length + length/1000
 	// read makes one PortAudio step under pa: it reports how many frames it
 	// read into the buffer from filled on, and false once Close has begun.
 	// It sets captured for the last frame it reads: the frames the stream
@@ -345,6 +358,10 @@ func (m *Mic) Stream(w io.Writer) error {
 		for i, sample := range m.buf {
 			binary.LittleEndian.PutUint16(out[2*i:], uint16(sample))
 		}
+		if !before.IsZero() && captured.After(before.Add(most)) {
+			captured = before.Add(most)
+		}
+		before = captured
 		if _, err := WriteCaptured(w, out, captured); err != nil {
 			return err
 		}

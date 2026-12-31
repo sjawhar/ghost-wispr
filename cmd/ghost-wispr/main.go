@@ -2199,15 +2199,10 @@ type shutdownWriter struct {
 	dst io.Writer
 }
 
-func (w shutdownWriter) Write(p []byte) (int, error) {
-	if err := w.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return w.dst.Write(p)
-}
+func (w shutdownWriter) Write(p []byte) (int, error) { return w.WriteCaptured(p, time.Time{}) }
 
-// WriteCaptured is Write for p, whose last frame was captured at captured,
-// which it passes on (audio.CaptureTimedWriter).
+// WriteCaptured is Write for p, whose last frame was captured at captured
+// (zero for unknown), which it passes on (audio.CaptureTimedWriter).
 func (w shutdownWriter) WriteCaptured(p []byte, captured time.Time) (int, error) {
 	if err := w.ctx.Err(); err != nil {
 		return 0, err
