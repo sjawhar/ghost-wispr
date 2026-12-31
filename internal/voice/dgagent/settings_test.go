@@ -599,7 +599,8 @@ func TestDeepgramsRoutingFollowsItsDeclaredFunctions(t *testing.T) {
 	})
 }
 
-// standing is the part of the prompt every session carries.
+// standing is the meeting voice's standing instructions: what every
+// meeting session's prompt carries when Config.Instructions is unset.
 var standing = []string{
 	"You are Wispr",
 	"Speak only when someone calls Wispr.",
@@ -806,6 +807,71 @@ func formats(s *dgagenttest.SettingsMessage) error {
 		return fmt.Errorf("speak = %v, want Deepgram's v1 provider with Aura-2's %s", speak, DefaultSpeakModel)
 	}
 	return nil
+}
+
+// TestConfiguredInstructionsReplaceTheStandingOnes fails if every think
+// entry's prompt does not start with Config.Instructions in place of the
+// meeting voice's own instructions, then the engine's own
+// (engineInstructions), with the routes to the functions after them; or if,
+// with Instructions unset or blank, the meeting voice's own are not there.
+func TestConfiguredInstructionsReplaceTheStandingOnes(t *testing.T) {
+	const phone = "PHONE-STANDING You are on a call with one person."
+	routes := tools.Routing(s3Set)
+	handOff := tools.HandOff(s3Set)
+	if len(routes) == 0 || handOff == "" {
+		t.Fatal("control: tools.Routing or tools.HandOff gives nothing for S3's set, so the routes cannot be checked")
+	}
+	fixed := strings.Join(append(slices.Clone(routes), "For a question that needs the web, use "+handOff+"."), "\n")
+	for _, tc := range []struct{ name, instructions, want string }{
+		{"configured", phone, phone},
+		{"unset", "", meetingInstructions},
+		{"blank", " \n", meetingInstructions},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := openWith(t, Config{Instructions: tc.instructions}, voice.Start{SessionID: "sess-1", Functions: s3Set})
+			if len(o.settings.Agent.Think) == 0 {
+				t.Fatalf("Settings declare no think provider: %s", o.settings.Raw)
+			}
+			for i := range o.settings.Agent.Think {
+				prompt := o.settings.Agent.Think[i].Prompt
+				// The engine's own rules follow the meeting's or the
+				// configured text: they hold for every voice on it.
+				if want := tc.want + "\n\n" + engineInstructions + "\n\n" + fixed; !strings.HasPrefix(prompt, want) {
+					t.Errorf("think %d's prompt does not start with %q, the engine's instructions, the routes in order and the web hand-off:\n%s", i, tc.want, prompt)
+				}
+				if tc.want == phone && strings.Contains(prompt, "office meeting") {
+					t.Errorf("think %d's prompt keeps the meeting voice's instructions:\n%s", i, prompt)
+				}
+			}
+		})
+	}
+}
+
+// TestInstructionsPastTheStartsShareAreRefused fails if Settings take
+// Config.Instructions that leave the prompt's fixed part longer than the
+// seed's share of maxContext (maxContext-updateRoom), which the seed's cut
+// cannot shorten, or refuse instructions that fit it exactly.
+func TestInstructionsPastTheStartsShareAreRefused(t *testing.T) {
+	overhead := utf8.RuneCountInString(instructions("x", s1Set)) - 1
+	exact := strings.Repeat("a", maxContext-updateRoom-overhead)
+	for _, tc := range []struct {
+		name, instructions string
+		refused            bool
+	}{
+		{"exactly the share", exact, false},
+		{"one character past it", exact + "a", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agent, err := New(&Config{APIKey: "k", Instructions: tc.instructions})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = agent.settings(&voice.Start{SessionID: "sess-1", Functions: s1Set})
+			if (err != nil) != tc.refused {
+				t.Fatalf("settings error = %v, want refused %t", err, tc.refused)
+			}
+		})
+	}
 }
 
 // TestSettingsCarryMIPOptOutAndNoThinkLive fails if the Settings let
