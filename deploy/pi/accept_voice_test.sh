@@ -773,7 +773,7 @@ def driver_parent(what):
             argv = c.read().split(b"\0")
     except OSError:
         comm, argv = "gone", []
-    if comm != "bash" or not any(os.path.basename(arg) == b"accept-voice.sh" for arg in argv) or os.getppid() != parent:
+    if comm != "bash" or [os.path.basename(arg) for arg in argv[1:2]] != [b"accept-voice.sh"] or os.getppid() != parent:
         raise RuntimeError("%s: this fake's parent %d (%s) is not the driver, so it holds up nothing" % (what, parent, comm))
     return parent
 
