@@ -1201,6 +1201,13 @@ type askFull struct {
 	Approval       *approvalOut `json:"approval,omitempty"`
 }
 
+// approvalNext is what an approval's read tells the voice to do next. In
+// recorded live calls on 2026-12-31 the voice read the documents and then
+// stopped, with no review call before Sami spoke again, on 27 of 129 turns
+// in which he asked to approve or answer: the rule in its instructions
+// (call review in the same turn) was not enough at that point of the turn.
+const approvalNext = "Then, if Sami asked to approve it or to request changes, call review in this same reply, right after you tell him: do not stop to wait for him, since its proposal is his confirmation."
+
 func (f *Functions) readAsk(ctx context.Context, call *tools.Call) tools.Result {
 	var args struct {
 		Ask string `json:"ask"`
@@ -1239,7 +1246,7 @@ func (f *Functions) readAsk(ctx context.Context, call *tools.Call) tools.Result 
 	}
 	if ap := a.Approval; ap != nil {
 		out := &approvalOut{Document: Plain(ap.Name), RequestedVersion: ap.RequestedVersion,
-			Say: "Tell Sami every document, its version and what changed in it. For a document with changes_unavailable, say that what changed in it cannot be told, and why; for one with first_version, that it is new."}
+			Say: "Tell Sami every document, its version and what changed in it. For a document with changes_unavailable, say that what changed in it cannot be told, and why; for one with first_version, that it is new. " + approvalNext}
 		if ap.Approved != nil {
 			out.ApprovedVersion = ap.Approved.Version
 		}
