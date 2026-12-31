@@ -295,6 +295,88 @@ func TestTapReplayStartsNoEarlierThanAsked(t *testing.T) {
 	}
 }
 
+// TestTapOpenFromStartsAtATime fails if OpenFrom replays audio captured before
+// the time asked, or less than all since: with the ring's newest audio older
+// than now, with a buffer written long after the microphone read it, and with a
+// time after the newest audio, from which nothing is there to replay.
+func TestTapOpenFromStartsAtATime(t *testing.T) {
+	runParallel(t)
+	for _, tc := range []struct {
+		name       string
+		held, idle time.Duration // from the last buffer's read to its write, and from there to the opening
+		from       time.Duration // before the last buffer's read
+		want       int           // samples replayed
+	}{
+		{"at the write", 0, 0, 1200 * time.Millisecond, 19200},
+		{"200 ms after the write", 0, 200 * time.Millisecond, 1200 * time.Millisecond, 19200},
+		{"a write held 700 ms", 700 * time.Millisecond, 0, 1200 * time.Millisecond, 19200},
+		{"older than the ring", 0, 200 * time.Millisecond, 10 * time.Second, 32000},
+		{"after the newest audio", 0, 200 * time.Millisecond, -100 * time.Millisecond, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := fakeclock.New(t, loopBase)
+			tap := NewTapOn(clock)
+			var read time.Time
+			for i := range 12 { // 3 s
+				clock.Advance(250 * time.Millisecond)
+				read = clock.Now()
+				if i == 11 && tc.held > 0 {
+					tap.MarkRead(read)
+					clock.Advance(tc.held)
+				}
+				if _, err := tap.Write(pcmBytes(4000, int16(i*1000))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			clock.Advance(tc.idle)
+			frames, total := tap.OpenFrom(read.Add(-tc.from)), 0
+			for len(frames) > 0 {
+				total += len((<-frames).PCM)
+			}
+			if total != tc.want {
+				t.Errorf("replayed %d samples (%v), want %d (%v)", total, samplesDuration(total), tc.want, samplesDuration(tc.want))
+			}
+		})
+	}
+	// With nothing written yet, there is nothing to replay.
+	if n := len(NewTapOn(fakeclock.New(t, loopBase)).OpenFrom(loopBase.Add(-time.Second))); n != 0 {
+		t.Errorf("an empty tap replayed %d frames", n)
+	}
+}
+
+// TestTapOpenFromDropsWhatIsWrittenLaterFromBefore fails if a stream opened
+// before the tap got the buffer that holds the time asked gets audio from
+// before that time, or not all since: the microphone loop can hold the tap's
+// copy of a buffer back past the wake.
+func TestTapOpenFromDropsWhatIsWrittenLaterFromBefore(t *testing.T) {
+	runParallel(t)
+	clock := fakeclock.New(t, loopBase)
+	tap := NewTapOn(clock)
+	write := func(read time.Time, base int16) {
+		tap.MarkRead(read)
+		if _, err := tap.Write(pcmBytes(4000, base)); err != nil { // 250 ms
+			t.Fatal(err)
+		}
+	}
+	write(loopBase, 1000)
+	clock.Advance(time.Second)
+	from := loopBase.Add(400 * time.Millisecond) // 150 ms into the third buffer
+	frames := tap.OpenFrom(from)
+	write(loopBase.Add(250*time.Millisecond), 2000)
+	write(loopBase.Add(500*time.Millisecond), 3000)
+	write(loopBase.Add(750*time.Millisecond), 4000)
+	clock.Advance(time.Second)
+	var got []int16
+	for len(frames) > 0 {
+		got = append(got, (<-frames).PCM...)
+	}
+	// The last 100 ms of the third buffer and the fourth, in whole 20 ms frames.
+	want := append(samplesOf(pcmBytes(4000, 3000))[2400:], samplesOf(pcmBytes(4000, 4000))...)[:17*TapFrame]
+	if !slices.Equal(got, want) {
+		t.Errorf("the stream holds %v of audio, not the %v from the time asked", samplesDuration(len(got)), samplesDuration(len(want)))
+	}
+}
+
 // TestTapResetEmptiesTheRing fails if audio from before a gate closing can
 // be replayed after it.
 func TestTapResetEmptiesTheRing(t *testing.T) {

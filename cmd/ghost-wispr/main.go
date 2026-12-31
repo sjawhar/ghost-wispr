@@ -685,7 +685,7 @@ func startMicMonitoring(ctx context.Context, loops *sync.WaitGroup, capture *cap
 		writer = tappedWriter{dst: writer, tap: tap}
 	}
 	if sender != nil {
-		writer = readTimedWriter{dst: writer, sender: sender}
+		writer = readTimedWriter{dst: writer, sender: sender, tap: tap}
 	}
 	loops.Go(func() { streamMicWithRetry(ctx, capture, streamer, writer, wait, logf, hub) })
 	return sender
@@ -700,13 +700,21 @@ type readMarker interface {
 
 // readTimedWriter writes each buffer to dst, and gives the live
 // transcription's send queue the time the microphone read it, by which the
-// voice times each word (transcribe.ResilientClient.CapturedAt).
+// voice times each word (transcribe.ResilientClient.CapturedAt), and the
+// voice's tap the same time, by which it starts at the wake word
+// (voice.Tap.OpenFrom).
 type readTimedWriter struct {
 	dst    io.Writer
 	sender *transcribe.AsyncSender
+	tap    io.Writer // nil for none
 }
 
-func (w readTimedWriter) markRead(at time.Time) { w.sender.MarkRead(at) }
+func (w readTimedWriter) markRead(at time.Time) {
+	w.sender.MarkRead(at)
+	if tap, ok := w.tap.(interface{ MarkRead(at time.Time) }); ok {
+		tap.MarkRead(at)
+	}
+}
 
 func (w readTimedWriter) Write(p []byte) (int, error) { return w.dst.Write(p) }
 

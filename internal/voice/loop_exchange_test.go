@@ -115,6 +115,74 @@ func TestTheFirstWordsAfterTheWakeReachTheSession(t *testing.T) {
 	}
 }
 
+// TestTheVoiceHearsNothingFromBeforeTheWakeWord fails if the voice gets room
+// audio from before the wake word, or not all of the room's audio since, when
+// the tap's newest audio is older than the wake's transcript: by the part of a
+// buffer the microphone still fills, or by more, when the microphone loop was
+// held up between the live transcription's copy of a buffer and the tap's.
+func TestTheVoiceHearsNothingFromBeforeTheWakeWord(t *testing.T) {
+	runParallel(t)
+	for _, age := range []time.Duration{0, 200 * time.Millisecond, 600 * time.Millisecond} {
+		t.Run(age.String(), func(t *testing.T) {
+			r := newLoopRig(t, false, func(cfg *LoopConfig, r *loopRig) {
+				r.tap = NewTapOn(r.clock)
+				cfg.Tap = r.tap
+			})
+			// "Wispr, what is happening?" was captured in the last 0.8 s, of
+			// which the tap has all but the last age.
+			said := int((800*time.Millisecond - age) * TapRate / time.Second)
+			r.writeTap(TapRate, 10000) // before the wake word
+			r.writeTap(said, 20000)
+			r.clock.Advance(age)
+			c := r.wake("what is happening?")
+			eventually(t, "the audio since the wake word at the voice", func() bool { return markerSamples(c.samples(), 20000) == said })
+			if n := markerSamples(c.samples(), 10000); n > 0 {
+				t.Errorf("the voice got %v of room audio from before the wake word", samplesDuration(n))
+			}
+		})
+	}
+}
+
+// TestTheVoiceHearsNothingFromBeforeAWakeWordTheTapGetsLate fails if the
+// voice gets room audio from before the wake word, or not all of the room's
+// audio since, when the buffer that holds the wake word reaches the tap only
+// after the wake: the microphone loop gives each buffer to the live
+// transcription first and to the tap last, so a slow write between them can
+// hold the tap's copy back past the wake's transcript.
+func TestTheVoiceHearsNothingFromBeforeAWakeWordTheTapGetsLate(t *testing.T) {
+	runParallel(t)
+	r := newLoopRig(t, false, func(cfg *LoopConfig, r *loopRig) {
+		r.tap = NewTapOn(r.clock)
+		cfg.Tap = r.tap
+	})
+	read := r.clock.Now()
+	r.writeTap(TapRate, 10000) // before the wake word, the last buffer read at read
+	// "Wispr, what is happening?" was captured in the last 0.8 s: from 150 ms
+	// after the end of the tap's newest audio.
+	r.clock.Advance(950 * time.Millisecond)
+	c := r.wake("what is happening?")
+	// The buffers the microphone read meanwhile reach the tap now: 150 ms
+	// from before the wake word, then 600 ms from it on.
+	late := func(after time.Duration, pcm ...[]byte) {
+		r.tap.MarkRead(read.Add(after))
+		if _, err := r.tap.Write(slices.Concat(pcm...)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	late(250*time.Millisecond, pcmBytes(2400, 10000), pcmBytes(1600, 20000))
+	late(500*time.Millisecond, pcmBytes(4000, 20000))
+	late(750*time.Millisecond, pcmBytes(4000, 20000))
+	r.writeTap(TapRate/4, -20000) // said after the transcript came
+	r.clock.Advance(time.Second)  // the tap paces them out
+	eventually(t, "what was said after the transcript at the voice", func() bool { return hasMarker(c.samples(), -20000) })
+	if n := markerSamples(c.samples(), 10000); n > 0 {
+		t.Errorf("the voice got %v of room audio from before the wake word", samplesDuration(n))
+	}
+	if n := markerSamples(c.samples(), 20000); n != 9600 {
+		t.Errorf("the voice got %v of the room audio since the wake word, want 600ms", samplesDuration(n))
+	}
+}
+
 // TestQuietMutesInput fails if the input stays open 10 s after the voice's
 // last word with no room speech, or closes sooner, or closes while the room
 // still talks after the voice.

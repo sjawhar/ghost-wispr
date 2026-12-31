@@ -1,6 +1,7 @@
 package voice
 
 import (
+	"cmp"
 	"encoding/binary"
 	"sync"
 	"sync/atomic"
@@ -47,10 +48,18 @@ type Tap struct {
 	clock LoopTime // times the frames: the wall clock, a test's
 	rate  int      // the microphone's rate
 	// ring holds the last tapRing of audio at TapRate; n samples of it are
-	// valid, the newest ending at pos.
-	ring []int16
-	pos  int
-	n    int
+	// valid, the newest ending at pos, captured at end: when the microphone
+	// read its buffer (MarkRead), or when it was written. readAt is that mark
+	// for the next Write, zero when it has none.
+	ring   []int16
+	pos    int
+	n      int
+	end    time.Time
+	readAt time.Time
+	// from is when the open stream begins while the ring's audio still ends
+	// before it (OpenFrom): the next buffer written drops its part from
+	// before from. Zero otherwise.
+	from time.Time
 	// phase carries a resampler's position across writes at another rate.
 	phase float64
 	last  int16
@@ -88,6 +97,15 @@ func (t *Tap) SetRate(rate int) {
 	}
 }
 
+// MarkRead marks at as when the microphone read the buffer the next Write
+// takes, which the light's read and the recording's write can hold back
+// (transcribe.AsyncSender.MarkRead marks the same for the live transcription).
+func (t *Tap) MarkRead(at time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.readAt = at
+}
+
 // Write takes one microphone buffer of PCM16 LE mono. It always reports the
 // whole buffer written.
 func (t *Tap) Write(p []byte) (int, error) {
@@ -97,6 +115,7 @@ func (t *Tap) Write(p []byte) (int, error) {
 	if samples == 0 {
 		return len(p), nil
 	}
+	t.end, t.readAt = cmp.Or(t.readAt, t.clock.Now()), time.Time{}
 	open := t.out != nil
 	queued := len(t.pending)
 	if t.rate == TapRate {
@@ -125,6 +144,16 @@ func (t *Tap) Write(p []byte) (int, error) {
 		}
 	}
 	if open {
+		if !t.from.IsZero() {
+			// Nothing went yet (OpenFrom), so pending is this buffer alone:
+			// drop its samples from before from, rounding up.
+			early := t.from.Sub(t.end.Add(-samplesDuration(len(t.pending))))
+			n := min(max(int((early*TapRate+time.Second-1)/time.Second), 0), len(t.pending))
+			t.pending = t.pending[n:]
+			if len(t.pending) > 0 {
+				t.from = time.Time{}
+			}
+		}
 		t.paceLocked(queued)
 	}
 	return len(p), nil
@@ -214,6 +243,27 @@ func (t *Tap) sendLocked(f audio.Frame) {
 func (t *Tap) Open(replay time.Duration) <-chan audio.Frame {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	return t.openLocked(replay)
+}
+
+// OpenFrom is Open with the audio captured since from: no sample of the stream
+// is older. The ring's newest audio is older than now, by the part of a buffer
+// that the microphone still fills, or by more when something held the
+// microphone loop up, so a replay counted back from now began that much before
+// from. When the ring has nothing since from, the stream starts at from in a
+// buffer written later.
+func (t *Tap) OpenFrom(from time.Time) <-chan audio.Frame {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	since := t.end.Sub(from)
+	out := t.openLocked(since)
+	if since < 0 {
+		t.from = from
+	}
+	return out
+}
+
+func (t *Tap) openLocked(replay time.Duration) <-chan audio.Frame {
 	t.closeOutLocked()
 	out := make(chan audio.Frame, tapQueue)
 	t.out = out
@@ -243,6 +293,7 @@ func (t *Tap) CloseOut() {
 
 func (t *Tap) closeOutLocked() {
 	t.stopPacingLocked()
+	t.from = time.Time{}
 	if t.out == nil {
 		return
 	}

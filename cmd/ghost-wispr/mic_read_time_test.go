@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
+	"github.com/sjawhar/ghost-wispr/internal/voice"
 )
 
 // readTimes is a writer behind the capture gate that records when the gate
@@ -69,6 +70,36 @@ func TestTheMicLoopsWriterGivesTheLiveClientTheReadTime(t *testing.T) {
 	earliest, latest := sent.Add(-125*time.Millisecond), lightAt.Add(-125*time.Millisecond)
 	if !ok || at.Before(earliest) || at.After(latest) {
 		t.Fatalf("a word halfway through the buffer captured at %v (%v), want between %v and %v", at.Format(time.StampMicro), ok, earliest.Format(time.StampMicro), latest.Format(time.StampMicro))
+	}
+}
+
+// TestTheMicLoopsWriterGivesTheTapTheReadTime fails if the mic loop
+// startMicMonitoring starts does not take the microphone's read time to the
+// voice's tap, which starts at the wake word by it (voice.Tap.OpenFrom). The
+// gate reads the light back between the read and the write, which takes 200 ms
+// here: a tap that times its audio by the write would replay those 200 ms from
+// before the time asked.
+func TestTheMicLoopsWriterGivesTheTapTheReadTime(t *testing.T) {
+	runParallel(t)
+	rc := transcribe.NewResilientClient(t.Context(), nil, transcribe.ResilientConfig{SampleRate: 16000}, nil, nil)
+	capture := newCaptureGate(nil, nil, nil)
+	var lightAt time.Time
+	capture.checkLight = func() { lightAt = time.Now(); time.Sleep(200 * time.Millisecond) } // a slow read of the light
+	tap := voice.NewTap()
+	mic, _ := startScriptedMicLoop(t, capture, rc, tap)
+	if err := mic.write(t, make([]byte, 16000/4*2)); err != nil { // 250 ms of audio
+		t.Fatal(err)
+	}
+	if lightAt.IsZero() {
+		t.Fatal("control: the gate did not read the light")
+	}
+	// The microphone read the buffer before the light's read began: none of
+	// its audio is from after it, and all of it is from the 250 ms before.
+	if n := len(tap.OpenFrom(lightAt)); n != 0 {
+		t.Errorf("the tap replayed %d frames from after the microphone's read of its only buffer", n)
+	}
+	if n := len(tap.OpenFrom(lightAt.Add(-time.Minute))); n != 1 {
+		t.Errorf("control: the tap replayed %d buffers from the last minute, want its one", n)
 	}
 }
 

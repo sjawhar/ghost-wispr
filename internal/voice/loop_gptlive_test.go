@@ -745,6 +745,7 @@ func (r *liveRig) writeTap(n int, base int16) {
 		for i := range size {
 			binary.LittleEndian.PutUint16(b[2*i:], uint16(base+int16(i%1000)))
 		}
+		r.tap.MarkRead(r.clock.Now()) // the clock that times the words
 		if _, err := r.tap.Write(b); err != nil {
 			r.t.Fatal(err)
 		}

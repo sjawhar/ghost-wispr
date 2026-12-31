@@ -1262,10 +1262,12 @@ func (r *loopRig) noOpen(what string, d time.Duration) {
 }
 
 // writeTap writes n samples of marker base to the tap, as the microphone
-// does, in 250 ms buffers.
+// does, in 250 ms buffers, the last read now on the rig's clock, which times
+// the transcripts' words too.
 func (r *loopRig) writeTap(n int, base int16) {
 	r.t.Helper()
 	for off := 0; off < n; off += TapRate / 4 {
+		r.tap.MarkRead(r.clock.Now())
 		if _, err := r.tap.Write(pcmBytes(min(TapRate/4, n-off), base)); err != nil {
 			r.t.Fatal(err)
 		}
@@ -1276,6 +1278,17 @@ func (r *loopRig) writeTap(n int, base int16) {
 // base+999, as pcmBytes writes them).
 func hasMarker(samples []int16, base int16) bool {
 	return slices.ContainsFunc(samples, func(s int16) bool { return s >= base && int(s) < int(base)+1000 })
+}
+
+// markerSamples counts the samples of marker base in samples (base to
+// base+999, as pcmBytes writes them).
+func markerSamples(samples []int16, base int16) (n int) {
+	for _, s := range samples {
+		if s >= base && int(s) < int(base)+1000 {
+			n++
+		}
+	}
+	return n
 }
 
 // turn is a saved conversation turn.
