@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -239,5 +241,71 @@ func TestTheAppTellsTheDeleteRunnerWhetherThisUnitRefines(t *testing.T) {
 	}))
 	if !deletion.refines() {
 		t.Errorf("with a batch transcriber configured the delete runner says this unit refines no recording: a Retry's restore would owe its refinement nothing")
+	}
+}
+
+// TestTheAppsDeleteRunnerWarnsNoRetryFailureWhileAnotherAttemptTranscribes
+// fails if a person's Retry, made through the app's delete runner
+// (newAppDeleteRunner), leaves "Retry refinement failed" on /api/status when
+// its restore fails while another attempt has claimed the refinement and is
+// transcribing. The row then reads running, and only the session manager
+// knows that attempt is under way (session.Manager.UnlessRefining). The
+// Retry's fence asks it only when the runner's background is the manager
+// (retryFailureFence): a background that hides the manager warns at once,
+// and builds as well. The other tests of the fence set the background
+// themselves; this reads the app's.
+func TestTheAppsDeleteRunnerWarnsNoRetryFailureWhileAnotherAttemptTranscribes(t *testing.T) {
+	runParallel(t)
+	s := newRefinedSession(t, func(db *storage.SQLiteStore) session.Store { return db })
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	s.manager.SetBatchTranscriber(batchFunc(func(ctx context.Context, path string) (transcribe.BatchResult, error) {
+		once.Do(func() { close(entered) })
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return transcribe.BatchResult{}, ctx.Err()
+		}
+		return oneLineTranscriber(supersededLine).Transcribe(ctx, path)
+	}))
+	cfgStore, _, err := config.NewStore("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfgStore.Update(func(c *config.Config) { c.AudioDir, c.GDriveFolderID = s.dir, "" }); err != nil {
+		t.Fatal(err)
+	}
+	warnings := newWarningsRegistry()
+	runner, err := newAppDeleteRunner(s.db, cfgStore, s.manager, newRefusedCuts(s.db), warnings, discardLogger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The recording was removed from this unit, so the Retry restores it
+	// from Drive first, and this unit has no Drive folder: the restore fails
+	// before the Retry's own attempt begins.
+	if _, err := s.db.DB().Exec(`UPDATE sessions SET audio_removed_at = ? WHERE id = ?`, "2026-11-20T09:00:00Z", s.id); err != nil {
+		t.Fatal(err)
+	}
+	other := make(chan error, 1)
+	go func() { other <- s.manager.RefineSession(context.Background(), s.id, s.audio, s.started) }()
+	waitSuperseded(t, entered, "the other attempt did not begin its transcription")
+	if status, _ := s.refinement(t); status != storage.RefinementRunning {
+		t.Fatalf("control: while the other attempt transcribes the refinement is %q; want running", status)
+	}
+
+	err = runner.retryRefinement(context.Background(), s.id)
+	if err == nil || !strings.Contains(err.Error(), "restore recording for refinement") {
+		t.Fatalf("control: the Retry returned %v; want its restore's failure", err)
+	}
+	warned := warnings.KeysWithPrefix(refinementRetryWarningKeyPrefix)
+	close(release)
+	if err := <-other; err != nil {
+		t.Fatalf("the other attempt: %v", err)
+	}
+	if status, transcript := s.refinement(t); status != storage.RefinementCompleted || transcript != supersededLine {
+		t.Errorf("control: the other attempt left the refinement %q with %q; want it completed with %q", status, transcript, supersededLine)
+	}
+	if len(warned) != 0 {
+		t.Errorf("while another attempt was transcribing, the Retry's restore failure put %v on /api/status; want no Retry warning", warnings.List())
 	}
 }
