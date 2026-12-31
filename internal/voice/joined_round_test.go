@@ -1085,7 +1085,10 @@ func (r *joinRig) oweLastPointer(agent, id string) {
 // send already under way when the end came cannot be called back; the one
 // after it must not start, and the last pointer must begin where the live
 // one ended, as every last pointer begins at the to_ms of the pointer before
-// it, and count only the lines after it.
+// it, and count only the lines after it. Each agent's last pointer goes from
+// the end hook itself: a live pointer that landed before the hook's sender
+// reached it holds nothing behind it, so the round after the end sends
+// nothing of the meeting.
 func TestNoLivePointerGoesOutAfterTheMeetingEnded(t *testing.T) {
 	runParallel(t)
 	rig := newJoinRig(t, "")
@@ -1118,40 +1121,55 @@ func TestNoLivePointerGoesOutAfterTheMeetingEnded(t *testing.T) {
 	close(letSecond)
 	<-round
 	<-ended
+	agents := []string{"agent-1", "agent-2"}
+	tried, stored := map[string]int{}, map[string]int{}
+	for _, agent := range agents {
+		tried[agent], stored[agent] = len(rig.envoy.attempts(agent)), len(rig.envoy.to(agent))
+	}
 	rig.clock.Advance(time.Minute)
 	rig.round()
 
-	for _, agent := range []string{"agent-1", "agent-2"} {
-		var stored []sentPointer
-		for _, p := range rig.envoy.to(agent) {
+	for _, agent := range agents {
+		for _, p := range rig.envoy.attempts(agent)[tried[agent]:] {
 			if p.field("session") == "sess-1" {
-				stored = append(stored, p)
+				t.Errorf("the round after the end sent %s a pointer of sess-1; want its last pointer from the end hook and nothing of sess-1 after it:\n%s", agent, p.text)
+			}
+		}
+		sent := rig.envoy.to(agent)
+		var all, byHook []sentPointer
+		for i, p := range sent {
+			if p.field("session") != "sess-1" {
+				continue
+			}
+			all = append(all, p)
+			if i < stored[agent] {
+				byHook = append(byHook, p)
 			}
 		}
 		if agent == "agent-2" {
-			for _, p := range stored {
+			for _, p := range all {
 				if p.field("ended") == "false" {
 					t.Errorf("agent-2's live pointer was sent after the meeting ended:\n%s", p.text)
 				}
 			}
 		}
-		if len(stored) == 0 || stored[len(stored)-1].field("ended") != "true" {
-			t.Errorf("%s got %d pointers of sess-1, the last of them not the meeting's end:\n%s", agent, len(stored), pointersOf(stored))
+		if len(byHook) == 0 || byHook[len(byHook)-1].field("ended") != "true" {
+			t.Errorf("once the end hook returned, %s had %d pointers of sess-1, the last of them not the meeting's end; want its last pointer sent by the end hook:\n%s", agent, len(byHook), pointersOf(all))
 			continue
 		}
 		var before int64
-		if n := len(stored); n > 1 {
-			before = stored[n-2].number(t, "to_ms")
+		if n := len(byHook); n > 1 {
+			before = byHook[n-2].number(t, "to_ms")
 		}
-		if since := stored[len(stored)-1].number(t, "since"); since != before {
-			t.Errorf("%s's last pointer begins at %d, want %d, the to_ms of the pointer before it: it names lines already named:\n%s", agent, since, before, pointersOf(stored))
+		if since := byHook[len(byHook)-1].number(t, "since"); since != before {
+			t.Errorf("%s's last pointer begins at %d, want %d, the to_ms of the pointer before it: it names lines already named:\n%s", agent, since, before, pointersOf(byHook))
 		}
 		var counted int64
-		for _, p := range stored {
+		for _, p := range all {
 			counted += p.number(t, "lines")
 		}
 		if counted != 2 {
-			t.Errorf("%s's pointers of sess-1 count %d lines between them, want 2, the lines the meeting stored: a count names a line twice or misses one:\n%s", agent, counted, pointersOf(stored))
+			t.Errorf("%s's pointers of sess-1 count %d lines between them, want 2, the lines the meeting stored: a count names a line twice or misses one:\n%s", agent, counted, pointersOf(all))
 		}
 	}
 	if live := rig.envoy.to("agent-1"); len(live) == 0 || live[0].field("ended") != "false" {
