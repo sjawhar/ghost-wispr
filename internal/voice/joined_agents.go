@@ -31,11 +31,6 @@ const (
 	leaveText = "LEAVE"
 )
 
-// DefaultJoinPointerInterval is how often a joined agent may get a pointer
-// when the settings name no other span: the settings' own default, so the
-// span is written once (config.DefaultJoinPointerInterval).
-const DefaultJoinPointerInterval = config.DefaultJoinPointerInterval
-
 // joinLookupWait bounds the registry read that names a joining agent. The
 // join is recorded whether or not the read answers, and a round fills the
 // title later. Envoy hands the unit one frame at a time, so the read waits
@@ -254,7 +249,8 @@ type JoinedAgentsConfig struct {
 	// pointer names.
 	PublicURL string
 	// Interval is how often a round runs, measured from a round's own
-	// start; 0 is DefaultJoinPointerInterval. An agent gets at most one live
+	// start; 0 is the settings' own default (config.DefaultJoinPointerInterval),
+	// so the span is written once. An agent gets at most one live
 	// pointer in a round, so two of its pointers can be closer than this by
 	// up to a round's length.
 	Interval time.Duration
@@ -336,7 +332,7 @@ func NewJoinedAgents(cfg *JoinedAgentsConfig) *JoinedAgents {
 		roster.cfg.Clock = WallClock{}
 	}
 	if roster.cfg.Interval <= 0 {
-		roster.cfg.Interval = DefaultJoinPointerInterval
+		roster.cfg.Interval = config.DefaultJoinPointerInterval
 	}
 	return roster
 }
