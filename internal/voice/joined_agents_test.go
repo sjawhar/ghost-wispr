@@ -305,7 +305,10 @@ type joinRig struct {
 	mu      sync.Mutex
 	meeting string
 	phase   MeetingPhase
-	open    bool
+	// endsAt is the time the end under way ends the meeting at, which the
+	// manager names in PhaseEnding alone (claimEnd, beginEnd).
+	endsAt time.Time
+	open   bool
 }
 
 // countingStore counts the writes with which a sender finishes a pointer: it
@@ -378,11 +381,15 @@ func newJoinRig(t *testing.T, path string) *joinRig {
 }
 
 // nowMeeting is the recorder's phase as the rig models it, which is what
-// the unit's wiring reads from the manager (cmd/ghost-wispr.joinedMeeting).
-func (r *joinRig) nowMeeting() (string, MeetingPhase) {
+// the unit's wiring reads from the manager (cmd/ghost-wispr.joinedMeeting):
+// the time an end ends the meeting at is named while that end runs.
+func (r *joinRig) nowMeeting() (string, MeetingPhase, time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.meeting, r.phase
+	if r.phase != PhaseEnding {
+		return r.meeting, r.phase, time.Time{}
+	}
+	return r.meeting, r.phase, r.endsAt
 }
 
 func (r *joinRig) envoyOpen() bool {
@@ -484,20 +491,22 @@ func (r *joinRig) endWrite(id string) {
 // claims the session until it clears it (PhaseEnding).
 func (r *joinRig) beginEnd(id string) {
 	r.t.Helper()
-	if err := r.store.EndSession(id, r.clock.Now(), "", ""); err != nil {
+	at := r.clock.Now()
+	if err := r.store.EndSession(id, at, "", ""); err != nil {
 		r.t.Fatal(err)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.meeting == id {
-		r.phase = PhaseEnding
+		r.phase, r.endsAt = PhaseEnding, at
 	}
 }
 
 // claimEnd names the end of the recorder session as claimed, with no close
 // time stored yet: the moment of session.Manager.endSession between its
 // claim and the write of the close time, in which the store still holds the
-// session as active and open (PhaseEnding).
+// session as active and open (PhaseEnding). The end ends the session at the
+// claim's time, now, which the manager names.
 func (r *joinRig) claimEnd(id string) {
 	r.t.Helper()
 	r.mu.Lock()
@@ -505,7 +514,7 @@ func (r *joinRig) claimEnd(id string) {
 	if r.meeting != id {
 		r.t.Fatalf("claimEnd(%q): the meeting is %q", id, r.meeting)
 	}
-	r.phase = PhaseEnding
+	r.phase, r.endsAt = PhaseEnding, r.clock.Now()
 }
 
 // failEndRecording is an end that failed after it stored when the recording

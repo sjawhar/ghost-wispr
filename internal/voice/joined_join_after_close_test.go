@@ -162,7 +162,7 @@ func TestAJoinAfterAMeetingsEndBeganListensToTheNextMeeting(t *testing.T) {
 //
 // It is the boundary of the binding a JOIN makes through an end under way
 // (bindWaitingThroughEndLocked), which must bind only a join that waited
-// from before the meeting began: for a moment after the claim the store
+// from before the end was claimed: for a moment after the claim the store
 // holds no close time to refuse the join itself.
 func TestAJoinMadeWhileAnEndRunsIsNoneOfThatMeeting(t *testing.T) {
 	runParallel(t)
