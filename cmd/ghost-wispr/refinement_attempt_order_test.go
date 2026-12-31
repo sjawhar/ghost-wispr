@@ -583,8 +583,12 @@ func (s orderState) outcome() orderState {
 // newer attempt starts while the older one is still under way, or after it
 // ended. The session must then be left as one of those orders leaves it,
 // the older attempt alone or the older and then the newer, with no failure
-// warning beside a completed refinement, and no warning neither of them
-// sets. At any other step the newer attempt must end while the older one
+// warning beside a completed refinement unless the older and then the newer
+// leave that same session and warnings, and no warning neither of them
+// sets. The older and then the newer can: a kept recording's refinement
+// completes on a removed recording, and the start's recovery of a segment
+// deletion that comes after it fails while it owns the refinement, and
+// warns. At any other step the newer attempt must end while the older one
 // is held: the manager holds its lock only around a write.
 func TestEveryAttemptOrderLeavesTheOwningAttemptsOutcome(t *testing.T) {
 	runParallel(t)
@@ -615,8 +619,9 @@ func TestEveryAttemptOrderLeavesTheOwningAttemptsOutcome(t *testing.T) {
 				if o := got.state.outcome(); o != alone.outcome() && o != both.outcome() {
 					t.Errorf("the session is\n\t%+v\nthe older attempt alone leaves it\n\t%+v\nand the older and then the newer\n\t%+v", got.state, alone, both)
 				}
-				if got.state.Refinement == storage.RefinementCompleted && got.state.Warnings != "" {
-					t.Errorf("a completed refinement, with the warnings %s", got.state.Warnings)
+				sequential := got.state.outcome() == both.outcome() && got.state.Warnings == both.Warnings
+				if got.state.Refinement == storage.RefinementCompleted && got.state.Warnings != "" && !sequential {
+					t.Errorf("a completed refinement, with the warnings %s, which the older and then the newer attempt do not leave (%q)", got.state.Warnings, both.Warnings)
 				}
 				known := strings.Split(alone.Warnings+", "+both.Warnings, ", ")
 				for _, warning := range strings.Split(got.state.Warnings, ", ") {
