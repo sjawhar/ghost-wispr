@@ -238,8 +238,11 @@ type JoinedAgentsConfig struct {
 	// out live (liveMeeting) — whose answers differ after an end that
 	// failed. nil is PhaseNone. The roster drops a test session itself, by
 	// Session.TestSession, and a session the store no longer holds as
-	// active.
-	Meeting func() (sessionID string, phase MeetingPhase)
+	// active. endsAt is, in PhaseEnding, the time the end under way ends
+	// the session at, and zero in every other phase: a JOIN made during
+	// that end binds the agent's join that waited from before it to the
+	// ending meeting, as the end's seal would (bindWaitingThroughEndLocked).
+	Meeting func() (sessionID string, phase MeetingPhase, endsAt time.Time)
 	// Appends is the recorder's manager, which says how far back a line it
 	// has not written yet may land (rangeCap). nil ends a range below the
 	// millisecond that runs, which holds only where nothing writes lines
@@ -477,19 +480,19 @@ func (r *JoinedAgents) Join(ctx context.Context, agent string, order storage.Mes
 	title := r.lookupTitle(ctx, agent)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	id, phase := r.recorderLocked()
+	id, phase, endsAt := r.recorderLocked()
 	target, live := r.meetingOfLocked(id, phase)
 	// The agent's own waiting row is bound before the ends that are due are
 	// written: bound to a meeting that has ended, it is one of them. While an
-	// end runs, the row that waited from before that meeting began is bound
-	// to it here, as the end's seal would bind it (SessionSealed): the JOIN
-	// then adds its waiting join beside it (pastItsEnd), where two waiting
-	// joins of one agent cannot be held.
+	// end runs, the row that waited from before that end was claimed is
+	// bound to it here, as the end's seal would bind it (SessionSealed): the
+	// JOIN then adds its waiting join beside it (pastItsEnd), where two
+	// waiting joins of one agent cannot be held.
 	if err := r.bindWaitingOfLocked(agent, live, joinText); err != nil {
 		return err
 	}
 	if phase == PhaseEnding {
-		if err := r.bindWaitingThroughEndLocked(agent, id); err != nil {
+		if err := r.bindWaitingThroughEndLocked(agent, id, endsAt); err != nil {
 			return err
 		}
 	}
@@ -1848,20 +1851,28 @@ func (r *JoinedAgents) bindWaitingOfLocked(agent, live, word string) error {
 }
 
 // bindWaitingThroughEndLocked binds agent's waiting join that waited from
-// before the meeting ending began, to that meeting, as the end's seal would
-// bind it (SessionSealed), for a JOIN made while the end runs (Join). The
-// store decides the meeting (bindRowLocked), as it does at the seal.
+// before the end under way was claimed to the meeting ending, as the end's
+// seal would bind it (SessionSealed), for a JOIN made while the end runs
+// (Join). endsAt is the time that end ends the meeting at, its claim's
+// (MeetingPhase). The store decides the meeting (bindRowLocked), as it does
+// at the seal, where it grants a join made before the meeting's ended_at,
+// which is endsAt.
 //
-// A join made at or after the meeting's start is left to the seal. One made
-// once the end was claimed is the next meeting's, and for a moment after the
-// claim the store holds no close time to refuse it (liveMeeting): bound here,
-// it would end at the claim's time, before its join (N2). The start is the
-// one time the roster reads that is surely before the claim.
+// A join made at or after endsAt is the next meeting's and stays waiting:
+// for a moment after the claim the store holds no close time to refuse it
+// (liveMeeting), and bound here it would end at the claim's time, before its
+// join (N2). One made after the meeting's start and before the claim is the
+// ending meeting's, as the start's preroll and a JOIN while the start was
+// under way both make: left waiting, it would take the JOIN in, as the
+// agent's one waiting join, and the seal would bind it to the ending meeting
+// and end it, so the agent's JOIN made after the end began would listen to
+// no later meeting. A read that names no endsAt binds nothing here, and
+// leaves each waiting join to the seal.
 //
 // A failure refuses the JOIN, as bindWaitingOfLocked's does: the row would
 // stay waiting, the JOIN would add no join beside it, and the seal would
 // then bind it to the meeting that is ending.
-func (r *JoinedAgents) bindWaitingThroughEndLocked(agent, ending string) error {
+func (r *JoinedAgents) bindWaitingThroughEndLocked(agent, ending string, endsAt time.Time) error {
 	if ending == "" {
 		return nil
 	}
@@ -1870,14 +1881,7 @@ func (r *JoinedAgents) bindWaitingThroughEndLocked(agent, ending string) error {
 		return fmt.Errorf("voice: read the joins before the %s of %s: %w", joinText, agent, err)
 	}
 	i := slices.IndexFunc(open, func(a storage.JoinedAgent) bool { return a.Agent == agent && a.SessionID == "" })
-	if i < 0 {
-		return nil
-	}
-	meeting, err := r.cfg.Store.GetSession(ending)
-	if err != nil {
-		return fmt.Errorf("voice: read the meeting %q whose end runs, before the %s of %s: %w", ending, joinText, agent, err)
-	}
-	if !open[i].JoinedAt.Before(meeting.StartedAt) {
+	if i < 0 || !open[i].JoinedAt.Before(endsAt) {
 		return nil
 	}
 	if err := r.bindRowLocked(&open[i], ending, nil); err != nil {
@@ -2113,15 +2117,16 @@ func lineCount(n int) string {
 // that manager's own lock for a moment and waits on nothing else (the lock
 // rule at mu).
 func (r *JoinedAgents) meetingNowLocked() (target, live string) {
-	id, phase := r.recorderLocked()
+	id, phase, _ := r.recorderLocked()
 	return r.meetingOfLocked(id, phase)
 }
 
-// recorderLocked is the recorder's session and its phase, in one read
+// recorderLocked is the recorder's session, its phase and, in PhaseEnding,
+// the time the end under way ends it at, in one read
 // (JoinedAgentsConfig.Meeting); none while nothing names one.
-func (r *JoinedAgents) recorderLocked() (string, MeetingPhase) {
+func (r *JoinedAgents) recorderLocked() (string, MeetingPhase, time.Time) {
 	if r.cfg.Meeting == nil {
-		return "", PhaseNone
+		return "", PhaseNone, time.Time{}
 	}
 	return r.cfg.Meeting()
 }

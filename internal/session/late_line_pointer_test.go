@@ -17,26 +17,26 @@ import (
 )
 
 // rosterMeeting wires the roster of joined agents to a manager as the unit
-// does (cmd/ghost-wispr.joinedMeeting): the current meeting and its phase,
-// read under one hold of the manager's lock. The switch names every Phase
-// and has no default, as every reader of a phase must
-// (TestEveryPhaseSwitchNamesEveryPhase).
-func rosterMeeting(manager *Manager) func() (string, voice.MeetingPhase) {
-	return func() (string, voice.MeetingPhase) {
-		id, phase := manager.MeetingPhase()
+// does (cmd/ghost-wispr.joinedMeeting): the current meeting, its phase and
+// the time an end under way ends it at, read under one hold of the
+// manager's lock. The switch names every Phase and has no default, as every
+// reader of a phase must (TestEveryPhaseSwitchNamesEveryPhase).
+func rosterMeeting(manager *Manager) func() (string, voice.MeetingPhase, time.Time) {
+	return func() (string, voice.MeetingPhase, time.Time) {
+		id, phase, endsAt := manager.MeetingPhase()
 		switch phase {
 		case PhaseNone:
-			return id, voice.PhaseNone
+			return id, voice.PhaseNone, endsAt
 		case PhaseStarting:
-			return id, voice.PhaseStarting
+			return id, voice.PhaseStarting, endsAt
 		case PhaseRecording:
-			return id, voice.PhaseRecording
+			return id, voice.PhaseRecording, endsAt
 		case PhaseEnding:
-			return id, voice.PhaseEnding
+			return id, voice.PhaseEnding, endsAt
 		case PhaseEndFailedRecording:
-			return id, voice.PhaseEndFailedRecording
+			return id, voice.PhaseEndFailedRecording, endsAt
 		case PhaseEndFailedSealed:
-			return id, voice.PhaseEndFailedSealed
+			return id, voice.PhaseEndFailedSealed, endsAt
 		}
 		panic("session: the roster has no phase for " + phase.String())
 	}

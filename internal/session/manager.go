@@ -52,6 +52,7 @@ type Manager struct {
 	startIDs                       map[uint64]string // the last startIDsKept settled starts' ids, by sequence number (SessionOfStart)
 	startsDone                     *sync.Cond        // signalled (with mu) when a session start finishes
 	endingSession                  bool              // an end of the current session is under way
+	endingAt                       time.Time         // the time the end under way ends the session at (MeetingPhase); zero while none runs
 	endsDone                       *sync.Cond        // signalled (with mu) when an end of the session finishes, when endsRunning falls, and when a flush ends
 	endsRunning                    int               // session ends under way, from their claim until they return (WaitForLifecyclePublishes)
 	flushesRunning                 int               // flushes storing the words they took from the buffer (flushBuffer); an end waits for them before it writes
@@ -776,7 +777,7 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	// returns, past the point where it clears the session and before it
 	// registers its session_ended send, so a shutdown waits for it
 	// (WaitForLifecyclePublishes).
-	m.endingSession = true
+	m.endingSession, m.endingAt = true, end.endedAt
 	m.endsRunning++
 	m.mu.Unlock()
 	defer func() {
@@ -790,7 +791,7 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 		if !ended {
 			m.mu.Lock()
 			m.failedEnd = end
-			m.endingSession = false
+			m.endingSession, m.endingAt = false, time.Time{}
 			m.sealedSession = ""
 			m.endsDone.Broadcast()
 			m.mu.Unlock()

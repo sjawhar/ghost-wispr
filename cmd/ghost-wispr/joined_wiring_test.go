@@ -40,18 +40,22 @@ type rosterManager struct {
 // SettledSession is the session the voice's own deps read; it names the
 // session in every phase but none and a start, as the manager's does.
 func (m *rosterManager) SettledSession() string {
-	id, _ := m.MeetingPhase()
+	id, _, _ := m.MeetingPhase()
 	return id
 }
 
-func (m *rosterManager) MeetingPhase() (string, session.Phase) {
+// MeetingPhase names no time for an end under way: no JOIN through this
+// manager comes from an agent whose join waits through an end, which is the
+// one reader of that time (TestTheRosterReadsWhenTheEndUnderWayEndsTheMeeting
+// reads the wiring of it).
+func (m *rosterManager) MeetingPhase() (string, session.Phase, time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	switch m.phase {
 	case session.PhaseNone, session.PhaseStarting:
-		return "", m.phase
+		return "", m.phase, time.Time{}
 	case session.PhaseRecording, session.PhaseEnding, session.PhaseEndFailedRecording, session.PhaseEndFailedSealed:
-		return m.session, m.phase
+		return m.session, m.phase, time.Time{}
 	}
 	panic(fmt.Sprintf("rosterManager: no answer for %s", m.phase))
 }

@@ -1,6 +1,9 @@
 package session
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+)
 
 // Phase is where the current meeting is in its life, read under one hold of
 // the manager's lock (MeetingPhase). Every reader of it is a switch that
@@ -64,15 +67,25 @@ func (p Phase) String() string {
 // PhaseEnding or PhaseEndFailedRecording listens to the next recorder
 // session, not to the one that is going, whose join would end at once, at
 // the close time, before it was made.
-func (m *Manager) MeetingPhase() (sessionID string, phase Phase) {
+//
+// endsAt is, in PhaseEnding, the time the end under way ends the session at,
+// which it writes as the session's close time and its ended_at: its claim's
+// own time, or the time of the failed end it finishes. It is zero in every
+// other phase. For a moment after the claim the store holds no close time;
+// a join made before endsAt is the ending meeting's and one made after it
+// the next one's, which the roster of joined agents tells apart by this
+// time alone.
+func (m *Manager) MeetingPhase() (sessionID string, phase Phase, endsAt time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	phase = m.phaseLocked()
 	switch phase {
 	case PhaseNone, PhaseStarting:
-		return "", phase
-	case PhaseRecording, PhaseEnding, PhaseEndFailedRecording, PhaseEndFailedSealed:
-		return m.currentSessionID, phase
+		return "", phase, time.Time{}
+	case PhaseEnding:
+		return m.currentSessionID, phase, m.endingAt
+	case PhaseRecording, PhaseEndFailedRecording, PhaseEndFailedSealed:
+		return m.currentSessionID, phase, time.Time{}
 	}
 	panic(fmt.Sprintf("session: MeetingPhase has no answer for %s", phase))
 }

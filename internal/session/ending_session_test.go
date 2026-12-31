@@ -19,7 +19,7 @@ import (
 // phase phase, so a failure names both answers.
 func expectPhase(t *testing.T, manager *Manager, what, want string, phase Phase) {
 	t.Helper()
-	gotID, gotPhase := manager.MeetingPhase()
+	gotID, gotPhase, _ := manager.MeetingPhase()
 	if gotID != want || gotPhase != phase {
 		t.Errorf("%s the manager reports session %q in phase %s; want %q in %s", what, gotID, gotPhase, want, phase)
 	}
