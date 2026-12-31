@@ -379,13 +379,15 @@ func (f *Functions) Run(ctx context.Context, call *tools.Call) tools.Result {
 	}
 	defer f.finish(call.ID)
 	var r tools.Result
-	if h, ok := f.handlers[call.Name]; ok {
+	h, mine := f.handlers[call.Name]
+	switch {
+	case mine:
 		r = h.run(ctx, call)
-	} else if f.cfg.ReadOnly && (phoneWrites[call.Name] || f.setWrites(call.Name)) {
+	case f.cfg.ReadOnly && (phoneWrites[call.Name] || f.setWrites(call.Name)):
 		r = tools.Result{Status: tools.StatusRefused, Output: readOnlyRefusal}
-	} else if f.cfg.Set != nil {
+	case f.cfg.Set != nil:
 		r = f.cfg.Set.Run(ctx, *call)
-	} else {
+	default:
 		r = jsonOut(tools.StatusError, map[string]string{"error": "no function " + call.Name})
 	}
 	f.cfg.Audit.Write(call.ID, "result", map[string]any{"function": call.Name, "status": string(r.Status), "output": cut(r.Output, 4000)})
