@@ -43,11 +43,7 @@ func TestEndedLoopExchangesAreNotKeptByTheirStoppedTimers(t *testing.T) {
 	if kept < exchanges {
 		t.Fatalf("control: the test clock kept %d stopped timers for %d exchanges", kept, exchanges)
 	}
-	r.voice.mu.Lock()
-	r.voice.talks = nil
-	r.voice.mu.Unlock()
-	alive := func() (n int) {
-		runtime.GC()
+	n := reachable(r, func() (n int) {
 		for i := range exs {
 			if exs[i].Value() != nil {
 				n++
@@ -57,13 +53,63 @@ func TestEndedLoopExchangesAreNotKeptByTheirStoppedTimers(t *testing.T) {
 			}
 		}
 		return n
+	})
+	if n != 0 {
+		t.Errorf("%d of %d ended exchanges and gone talks still reachable %v after, through %d stopped timers", n, 2*exchanges, testWait, kept)
 	}
+}
+
+// reachable drops the fake voice's own list of conversations and counts what
+// alive still finds of r's loop, which the collector has testWait to free.
+func reachable(r *loopRig, alive func() int) int {
+	r.voice.mu.Lock()
+	r.voice.talks = nil
+	r.voice.mu.Unlock()
+	runtime.GC()
 	n := alive()
 	for deadline := time.Now().Add(testWait); n != 0 && time.Now().Before(deadline); n = alive() {
 		time.Sleep(10 * time.Millisecond)
+		runtime.GC()
 	}
 	runtime.KeepAlive(r)
-	if n != 0 {
-		t.Errorf("%d of %d ended exchanges and gone talks still reachable %v after, through %d stopped timers", n, 2*exchanges, testWait, kept)
+	return n
+}
+
+// A gone conversation that the loop keeps for an answer that waits for a start is
+// let go with that answer, and not only when its limit's timer runs.
+func TestAConversationKeptForAStartIsLetGoWithItsAnswer(t *testing.T) {
+	runParallel(t)
+	for _, tc := range []struct {
+		name string
+		do   func(*loopRig)
+	}{
+		{"it is recorded", func(r *loopRig) { r.startSession("sess-1") }},
+		{"a pause drops it", (*loopRig).closeGate},
+		{"its session is deleted", func(r *loopRig) {
+			r.setSession("sess-1")
+			r.setSession("")
+			r.l.SessionsDeleted([]string{"sess-1"})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, _, _ := goneRig(t, true, true, goes[0].do)
+			r.l.mu.Lock()
+			if n := len(r.l.unstarted); n != 1 {
+				r.l.mu.Unlock()
+				t.Fatalf("control: the loop keeps %d gone conversations, want 1", n)
+			}
+			w := weak.Make(r.l.unstarted[0])
+			r.l.mu.Unlock()
+			tc.do(r)
+			drainRecord(t, r)
+			if reachable(r, func() int {
+				if w.Value() != nil {
+					return 1
+				}
+				return 0
+			}) != 0 {
+				t.Errorf("the conversation is still reachable %v after its answer went", testWait)
+			}
+		})
 	}
 }

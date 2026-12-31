@@ -95,6 +95,37 @@ func TestALateAnswerOutlivesAConversationGoneBeforeTheStart(t *testing.T) {
 	}
 }
 
+// The answer waits as well when the voice's events outlast its close, and the
+// loop forgets the conversation before they end.
+func TestALateAnswerOutlivesACloseThatTheEventsOutlast(t *testing.T) {
+	runParallel(t)
+	for _, lc := range lifecycles {
+		t.Run(lc.name, func(t *testing.T) {
+			r, rec, c := goneRig(t, lc.keeps, false, func(r *loopRig, c *fakeTalk) {
+				c.mu.Lock()
+				c.lingers = true
+				c.mu.Unlock()
+				goes[1].do(r, c)
+			})
+			select {
+			case <-c.stop:
+				t.Fatal("control: the voice's events ended with its close")
+			default:
+			}
+			r.startSession("sess-1")
+			openAnother(t, r, lc.keeps).is(t, []string{unboundAnswer}, true)
+			c.endEvents()
+			drainRecord(t, r)
+			if held := heldTexts(rec); !slices.Equal(held, []string{unboundAnswer}) {
+				t.Errorf("the record holds %q, want the answer once", held)
+			}
+			if lost := lostAnswers(r); len(lost) != 0 {
+				t.Errorf("the loop logged %q", lost)
+			}
+		})
+	}
+}
+
 // Two answers that wait for one start are told in the order of their exchanges,
 // also when the conversation of the first is still open and that of the second
 // is gone. Each is told until the room hears it.
@@ -246,20 +277,44 @@ func TestAPauseJustAfterTheStartLeavesTheAnswerInItsRecord(t *testing.T) {
 }
 
 // An answer that waits for a start goes with the session that started, when that
-// is deleted before the loop is told of the start.
+// is deleted before the loop is told of the start. The loop logs nothing of it,
+// as of a held result of a deleted session: the deletion has its own line.
 func TestAnAnswerOfADeletedStartIsDropped(t *testing.T) {
 	runParallel(t)
-	r, rec, _ := goneRig(t, true, true, goes[0].do)
-	r.setSession("sess-1")
-	r.setSession("")
-	r.l.SessionsDeleted([]string{"sess-1"})
-	r.l.SessionStarted("sess-1", 1)
-	drainRecord(t, r)
-	if rows := rec.all(); len(rows) != 0 {
-		t.Errorf("the record holds %+v of the deleted session", rows)
+	for _, closes := range []bool{false, true} {
+		t.Run(fmt.Sprintf("its conversation still closes %v", closes), func(t *testing.T) {
+			r, rec, c := lateAnswerRig(t, true, noSession)
+			decide(t, r, c, OutcomeHeld, sayUndecided(t, c, 3301, unboundAnswer)...)
+			gate := make(chan struct{})
+			if closes {
+				c.mu.Lock()
+				c.closeGate = gate
+				c.mu.Unlock()
+			}
+			tk := r.talkOf(t, c)
+			c.endEvents()
+			eventually(t, "the conversation closing, or gone", func() bool {
+				r.l.mu.Lock()
+				defer r.l.mu.Unlock()
+				return tk.closing && tk.isGone != closes
+			})
+			r.setSession("sess-1")
+			r.setSession("")
+			r.l.SessionsDeleted([]string{"sess-1"})
+			close(gate)
+			eventually(t, "the conversation gone", r.noTalks)
+			r.l.SessionStarted("sess-1", 1)
+			drainRecord(t, r)
+			if rows := rec.all(); len(rows) != 0 {
+				t.Errorf("the record holds %+v of the deleted session", rows)
+			}
+			r.startSession("sess-2")
+			openAnother(t, r, true).is(t, nil, false)
+			if lost := lostAnswers(r); len(lost) != 0 {
+				t.Errorf("the loop logged %q", lost)
+			}
+		})
 	}
-	r.startSession("sess-2")
-	openAnother(t, r, true).is(t, nil, false)
 }
 
 // At a shutdown the log names an answer that waits for a start: no record holds

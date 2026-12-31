@@ -720,7 +720,8 @@ func (l *Loop) SegmentsDeleted(sessionID string) {
 
 // SessionsDeleted forgets deleted sessions: what SegmentsDeleted drops of
 // each, and the exchanges bound to them, whose later calls are refused with
-// no row. An answer that waits for a start that is one of them goes with it.
+// no row. An answer that waits for a start that is one of them goes with it,
+// and the log of the deletion is its trace.
 func (l *Loop) SessionsDeleted(sessionIDs []string) {
 	l.mu.Lock()
 	l.heldEpoch++
@@ -739,7 +740,7 @@ func (l *Loop) SessionsDeleted(sessionIDs []string) {
 			}
 		}
 	}
-	l.dropUnstartedLocked("its session was deleted", func(tk *talk) bool { return slices.Contains(sessionIDs, l.sessionOfTalkLocked(tk)) })
+	l.unstarted = slices.DeleteFunc(l.unstarted, func(tk *talk) bool { return slices.Contains(sessionIDs, l.sessionOfTalkLocked(tk)) })
 	maps.DeleteFunc(l.tellings, func(key exchangeKey, _ *tellings) bool { return slices.Contains(sessionIDs, key.sessionID) })
 	for _, id := range sessionIDs {
 		l.cancelHeldSessionLocked(id)
