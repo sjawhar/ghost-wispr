@@ -593,9 +593,9 @@ func TestASlowRegistryCostsARoundOneReadNotOnePerAgent(t *testing.T) {
 // order they were made rather than the order the meetings ran. The agent
 // hears the end of the meeting it listened to first; a line of the next
 // meeting that waited a round behind it would be named up to two intervals
-// after it was stored, past the 90 s R3 gives it. It breaks if planRound
-// skips an agent that is owed a last pointer, and if owedQueue or sendQueue
-// puts the live pointer first.
+// after it was stored, past the 90 s R3 gives it. It breaks if Round skips
+// an agent that is owed a last pointer (joinedAgentsLocked), and if
+// agentWorkLocked puts the live pointer first.
 func TestAnOwedLastPointerAndTheNextMeetingsPointerGoInOneRound(t *testing.T) {
 	runParallel(t)
 	rig := newJoinRig(t, "")
@@ -648,7 +648,7 @@ func (e *refusingEnded) Send(ctx context.Context, request *envoy.SendRequest) (e
 // another agent's pointer. An agent must not hear the next meeting before
 // the end of the one it listened to; the two go in the next round, in that
 // order. agent-2, which is owed nothing, is the control. It breaks if
-// sendQueue goes on past a failed send.
+// sendAgent goes on past a failed send.
 func TestAnAgentsNextPointerWaitsForTheLastPointerBeforeIt(t *testing.T) {
 	runParallel(t)
 	rig := newJoinRig(t, "")
@@ -694,8 +694,8 @@ func TestAnAgentsNextPointerWaitsForTheLastPointerBeforeIt(t *testing.T) {
 // it. The end hook's send lands between a round's plan and its sends only
 // in the moment Round leaves between them, so the test calls the two apart
 // and lands the send there. The run where nothing is sent meanwhile is the
-// control, where the round sends both pointers. It breaks if sendQueue stops
-// at a last pointer its join is no longer owed.
+// control, where the round sends both pointers. It breaks if sendAgent stops
+// at a last pointer its join is no longer owed (flyPointer's skip).
 func TestALastPointerSentMeanwhileHoldsBackNoPointerBehindIt(t *testing.T) {
 	runParallel(t)
 	for _, tc := range []struct {
@@ -747,14 +747,19 @@ func TestALastPointerSentMeanwhileHoldsBackNoPointerBehindIt(t *testing.T) {
 	}
 }
 
-// meetingEnvoy is Envoy holding each send until every agent of the round has
-// one under way, and counting how many are under way at once, in all and
-// for one agent. A round that sends one agent after another never has two
-// under way, and each send waits out the bound.
+// meetingEnvoy is Envoy holding each send until all the round's sends are
+// under way at once, and counting how many are under way at once, in all
+// and for one agent. sends is the round's true count, an agent owed two
+// pointers counted twice, so a round that sends one agent's pointers
+// together releases the hold only with both of them under way, and the
+// overlap is counted. A round that sends them one after another never gets
+// there: the first send to wait out bound lets every send go, and the ones
+// after it do not wait. A round that sends one agent after another never
+// has two under way.
 type meetingEnvoy struct {
 	*joinEnvoy
-	agents int
-	bound  time.Duration
+	sends int
+	bound time.Duration
 
 	mu       sync.Mutex
 	under    int
@@ -771,15 +776,17 @@ func (e *meetingEnvoy) Send(ctx context.Context, request *envoy.SendRequest) (en
 	e.perAgent[request.Target]++
 	e.most = max(e.most, e.under)
 	e.mostOne = max(e.mostOne, e.perAgent[request.Target])
-	if e.under == e.agents && !e.wasMet {
-		close(e.met)
-		e.wasMet = true
+	if e.under == e.sends {
+		e.letGoLocked()
 	}
 	met := e.met
 	e.mu.Unlock()
 	select {
 	case <-met:
 	case <-time.After(e.bound):
+		e.mu.Lock()
+		e.letGoLocked()
+		e.mu.Unlock()
 	}
 	result, err := e.joinEnvoy.Send(ctx, request)
 	e.mu.Lock()
@@ -789,14 +796,23 @@ func (e *meetingEnvoy) Send(ctx context.Context, request *envoy.SendRequest) (en
 	return result, err
 }
 
+// letGoLocked lets every held send go, once.
+func (e *meetingEnvoy) letGoLocked() {
+	if !e.wasMet {
+		close(e.met)
+		e.wasMet = true
+	}
+}
+
 // TestARoundSendsToItsAgentsTogether fails if a round sends to its agents
 // one after another, or sends one agent two pointers at once. No agent
 // waits for the sends of another (agentRoundWait), and sends made one after
 // another share one agent's wait among every agent of the round: nine sends
 // Envoy takes eleven seconds each to store put the ninth pointer 99 s after
 // its line, past the 90 s R3 gives it. One agent's pointers go one after
-// another, the last pointer it is owed first. It breaks if sendItems sends
-// the agents in turn, and if one agent's queue runs its sends together.
+// another, the last pointer it is owed first. It breaks if Round runs its
+// agents' rounds in turn (roundOf), and if sendAgent runs one agent's sends
+// together.
 func TestARoundSendsToItsAgentsTogether(t *testing.T) {
 	runParallel(t)
 	const agents = 9
@@ -812,7 +828,9 @@ func TestARoundSendsToItsAgentsTogether(t *testing.T) {
 		rig.join(fmt.Sprintf("agent-%d", i))
 	}
 	rig.say("sess-2", "another meeting")
-	together := &meetingEnvoy{joinEnvoy: rig.envoy, agents: agents, bound: time.Second, perAgent: map[string]int{}, met: make(chan struct{})}
+	// agent-0 is owed the last pointer of sess-1 beside its pointer of
+	// sess-2: the round makes one send more than it has agents.
+	together := &meetingEnvoy{joinEnvoy: rig.envoy, sends: agents + 1, bound: 5 * time.Second, perAgent: map[string]int{}, met: make(chan struct{})}
 	rig.roster.cfg.Envoy = together
 
 	rig.round()

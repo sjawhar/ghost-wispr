@@ -2253,8 +2253,16 @@ func TestALivePointerThatLandsLateLeavesTheLastPointerAsItWas(t *testing.T) {
 			}
 			rig.roster.landFlight(live)
 			owed, err := rig.store.JoinedAgentsOwedAPointer()
-			if err != nil || len(owed) != 1 || owed[0].Owed == nil {
-				t.Fatalf("the joins owed a last pointer are %+v (%v), want agent-1's", owed, err)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(owed) != 1 || owed[0].Owed == nil {
+				// The landing forgot the last pointer. That breaks the
+				// rule the range check below states, and leaves no range to
+				// compare, so it is reported in that check's words.
+				t.Errorf("the last pointer of agent-1 is no longer owed (the joins owed one: %+v); the live pointer over (0,50] landed after the end fixed it, so it must stay (%d,%d] %d lines",
+					owed, c.owed.SinceMs, c.owed.ToMs, c.owed.Lines)
+				return
 			}
 			if owed[0].Flight != nil || owed[0].SinceMs != live.to {
 				t.Fatalf("control: the live pointer did not land (flight %+v, cursor %d), so its landing was never tried against the last pointer", owed[0].Flight, owed[0].SinceMs)
