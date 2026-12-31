@@ -1,24 +1,333 @@
 package phone
 
-import "context"
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"sync"
+	"time"
 
-// The API of the program's outcome lines, with no line player yet: the
-// tests of outcome_test.go compile against it and fail.
+	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
+)
 
-// reasonStopped is a failed note's reason when the voice stopped before
-// the write's undo time ended.
-const reasonStopped = "stopped"
+// The program's outcome lines: after a committed write's POST returns, the
+// program itself says a fixed short line of its outcome through the call's
+// speaker, so Sami hears whether it went out without the engine choosing
+// to say so. The lines are made once, at start (MakeOutcomes), and writes
+// run only when every line was made (FunctionsConfig.Outcomes).
+
+// The reasons a failed write was not sent (Note.Reason), each one "Not
+// sent: …" line (notSentWhy). A failed note with no reason was never sent
+// at all, such as a proposal dropped before it was committed: its line is
+// lineNotSent, as an undone write's is.
+const (
+	reasonEdited  = "edited"  // the ask changed since it was read (ASK_EDITED and the other edit codes)
+	reasonClosed  = "closed"  // the ask closed (ASK_CLOSED)
+	reasonRefused = "refused" // Dispatch, or the program's own check before the request, refused it otherwise
+	reasonStopped = "stopped" // the voice stopped before the write's undo time ended
+)
+
+// sentLines is a sent write's line, by its kind; a review's by its kind and
+// verdict.
+var sentLines = map[string]string{
+	"answer_ask":               "Sent.",
+	"review/" + verdictApprove: "Approved.",
+	"review/" + verdictChanges: "Changes requested.",
+	"comment":                  "Comment posted.",
+	"ask_agent":                "Message sent.",
+	"tell_agent":               "Message sent.",
+	kindDelete:                 "Deleted.",
+	kindWithdraw:               "Withdrawn.",
+	"decline_ask":              "Declined.",
+}
+
+// notSentWhy is the one table of the reasons a failed write's line gives,
+// by its reason code. No text from Dispatch is ever spoken.
+var notSentWhy = map[string]string{
+	reasonEdited:  "the ask changed.",
+	reasonClosed:  "the ask is closed.",
+	reasonStopped: "the voice stopped before the undo time ended.",
+	reasonRefused: "it was refused.",
+}
+
+const (
+	lineSent    = "Sent."
+	lineNotSent = "Not sent."
+	lineUnknown = "Maybe not sent. Check it in Dispatch."
+)
+
+// outcomeLine is the line the program says of note n's outcome, and false
+// for a note that is no write's outcome (an agent's reply).
+func outcomeLine(n *Note) (string, bool) {
+	switch n.Kind {
+	case "sent":
+		key := n.Write
+		if key == "review" {
+			key += "/" + n.Verdict
+		}
+		if line, ok := sentLines[key]; ok {
+			return line, true
+		}
+		return lineSent, true
+	case "failed":
+		if why, ok := notSentWhy[n.Reason]; ok {
+			return "Not sent: " + why, true
+		}
+		return lineNotSent, true
+	case "unknown":
+		return lineUnknown, true
+	case "undone":
+		return lineNotSent, true
+	}
+	return "", false
+}
+
+// outcomeLines is every line outcomeLine can give, each once, sorted.
+func outcomeLines() []string {
+	lines := []string{lineSent, lineNotSent, lineUnknown}
+	lines = slices.AppendSeq(lines, maps.Values(sentLines))
+	for why := range maps.Values(notSentWhy) {
+		lines = append(lines, "Not sent: "+why)
+	}
+	slices.Sort(lines)
+	return slices.Compact(lines)
+}
+
+// failReason is the reason code of a write Dispatch refused, or the
+// program's own check refused before the request: the ask edited, the ask
+// closed, or else refused. It sorts Dispatch's codes as speakableError does.
+func failReason(err error) string {
+	var h *HTTPError
+	if errors.As(err, &h) {
+		switch {
+		case h.Code == "ASK_CLOSED":
+			return reasonClosed
+		case h.Code == "STALE_EDIT" || h.Code == "ASK_EDITED" || h.Code == "EDITED_AT_MISMATCH" ||
+			h.Status == 409 && strings.Contains(strings.ToLower(h.Code), "edit"):
+			return reasonEdited
+		}
+	}
+	return reasonRefused
+}
 
 // Synthesize speaks text: PCM16 mono at rate.
 type Synthesize func(ctx context.Context, text string) (pcm []byte, rate int, err error)
 
-// Outcomes is the program's outcome lines as audio.
+// synthWorkers bounds the lines MakeOutcomes makes at once.
+const synthWorkers = 4
+
+// Outcomes is the program's outcome lines as audio: PCM16 mono at
+// SpeakerRate, by line.
 type Outcomes struct {
 	clips map[string][]byte
+	off   string        // why writes are off: a line was not made
+	took  time.Duration // how long making the lines took
 }
 
-// MakeOutcomes makes every outcome line with synth.
-func MakeOutcomes(_ context.Context, _ Synthesize) *Outcomes { return &Outcomes{} }
+// MakeOutcomes makes every outcome line with synth, a few at once. A line
+// that fails, comes at another rate than SpeakerRate or comes silent turns
+// writes off (Off), as no synth does.
+func MakeOutcomes(ctx context.Context, synth Synthesize) *Outcomes {
+	start := time.Now()
+	if synth == nil {
+		return &Outcomes{off: "nothing makes the outcome lines"}
+	}
+	lines := outcomeLines()
+	clips := make([][]byte, len(lines))
+	errs := make([]error, len(lines))
+	slots := make(chan struct{}, synthWorkers)
+	var wg sync.WaitGroup
+	for i, line := range lines {
+		wg.Go(func() {
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			clips[i], errs[i] = makeLine(ctx, synth, line)
+		})
+	}
+	wg.Wait()
+	o := &Outcomes{clips: make(map[string][]byte, len(lines)), took: time.Since(start)}
+	for i, line := range lines {
+		if errs[i] != nil {
+			return &Outcomes{off: fmt.Sprintf("the outcome line %q could not be made: %v", line, errs[i]), took: o.took}
+		}
+		o.clips[line] = clips[i]
+	}
+	return o
+}
 
-// Off is why writes are off, or "".
-func (o *Outcomes) Off() string { return "" }
+// makeLine is line's audio from synth: whole PCM16 at SpeakerRate, not all
+// of it silence.
+func makeLine(ctx context.Context, synth Synthesize, line string) ([]byte, error) {
+	pcm, rate, err := synth(ctx, line)
+	switch {
+	case err != nil:
+		return nil, err
+	case rate != SpeakerRate:
+		return nil, fmt.Errorf("it came at %d Hz, not the speaker's %d Hz", rate, SpeakerRate)
+	case len(pcm) < 2 || len(pcm)%2 != 0:
+		return nil, fmt.Errorf("it came as %d bytes, which is no PCM16 audio", len(pcm))
+	case !slices.ContainsFunc(pcm, func(b byte) bool { return b != 0 }):
+		return nil, errors.New("it came silent")
+	}
+	return pcm, nil
+}
+
+// Off is why writes are off, or "" when every outcome line was made.
+func (o *Outcomes) Off() string {
+	if o == nil {
+		return "no outcome lines were made"
+	}
+	if o.off != "" {
+		return o.off
+	}
+	for _, line := range outcomeLines() {
+		if _, ok := o.clips[line]; !ok {
+			return fmt.Sprintf("the outcome line %q is missing", line)
+		}
+	}
+	return ""
+}
+
+// clip is line's audio, or nil.
+func (o *Outcomes) clip(line string) []byte {
+	if o == nil {
+		return nil
+	}
+	return o.clips[line]
+}
+
+// String says what was made, for the start log: the lines, their audio's
+// length and size, the longest, and how long making them took.
+func (o *Outcomes) String() string {
+	if o == nil {
+		return "no outcome lines"
+	}
+	size, longest := 0, ""
+	for line, pcm := range o.clips {
+		size += len(pcm)
+		if len(pcm) > len(o.clips[longest]) {
+			longest = line
+		}
+	}
+	length := func(bytes int) time.Duration {
+		return (time.Duration(bytes/2) * time.Second / SpeakerRate).Round(10 * time.Millisecond)
+	}
+	return fmt.Sprintf("%d outcome lines, %v of audio in %d KiB at %d Hz (the longest %v: %q), made in %v",
+		len(o.clips), length(size), size/1024, SpeakerRate, length(len(o.clips[longest])), longest, o.took.Round(10*time.Millisecond))
+}
+
+// writesOff is every write's refusal while writes are off.
+func writesOff() tools.Result {
+	return jsonOut(tools.StatusRefused, map[string]string{
+		"error": "Writes are off on this voice: the program could not make the lines it says after each write, so nothing was proposed or sent.",
+		"say":   "Tell Sami that writes are off on this voice, so nothing was proposed or sent; he can do it in Dispatch.",
+	})
+}
+
+// lineLead is the silence played before a line: the page's chime for the
+// note (240 ms) sounds first.
+const lineLead = 250 * time.Millisecond
+
+// outcomeSay is one line to play: the note's act, kind and write kind.
+type outcomeSay struct {
+	act, kind, write, line string
+	pcm                    []byte
+}
+
+// sayOutcome queues line, the outcome of note n, to play after the lines
+// before it, and reports whether it has audio to play. Only a test's
+// silent lines (testOutcomes) have none.
+func (c *Call) sayOutcome(n *Note, line string) bool {
+	pcm := c.cfg.Functions.cfg.Outcomes.clip(line)
+	if len(pcm) == 0 {
+		return false
+	}
+	c.lineMu.Lock()
+	c.lines = append(c.lines, outcomeSay{act: n.Act, kind: n.Kind, write: n.Write, line: line, pcm: pcm})
+	start := !c.linePlaying
+	c.linePlaying = true
+	c.lineMu.Unlock()
+	if start {
+		go c.playLines()
+	}
+	return true
+}
+
+// playLines plays the queued lines, one after the other, until none is
+// left.
+func (c *Call) playLines() {
+	for {
+		c.lineMu.Lock()
+		if len(c.lines) == 0 {
+			c.linePlaying = false
+			c.lineMu.Unlock()
+			return
+		}
+		say := c.lines[0]
+		c.lines = c.lines[1:]
+		c.lineMu.Unlock()
+		c.playLine(&say)
+	}
+}
+
+// playLine plays one line through the call's Output, on the chime input,
+// and audits it: outcome_played when it starts, then outcome_heard, heard
+// once the page reported its last frame played, or not, with why.
+//
+// The chime input is the line's: its sound never waits behind the
+// voice's, and while it plays the Output ducks the voice input 15 dB
+// (audio.duckGain), so the line is never under the voice's words at full
+// level. Neither the call's barge-in (a Cancel of the voice input) nor an
+// engine's cut (CancelPlaybacks of its own playbacks) cuts it, and the
+// Output plays again what a flush took back of it, so it is heard whole.
+// Its owner is no engine's speech id: the engines take no SpeechEvent of
+// it, and the call no TalkEvent. Its words are in the echo record while it
+// plays and for echoWindow after.
+func (c *Call) playLine(say *outcomeSay) {
+	lead := int(lineLead * SpeakerRate / time.Second)
+	pcm := make([]byte, 2*lead+len(say.pcm))
+	copy(pcm[2*lead:], say.pcm)
+	samples := int64(len(pcm) / 2)
+	length := time.Duration(samples) * time.Second / SpeakerRate
+	start := time.Now()
+	c.cfg.Audit.Write("", "outcome_played", map[string]any{"act": say.act, "line": say.line, "kind": say.kind, "write": say.write,
+		"at": start.UTC(), "ms": length.Milliseconds()})
+	c.said(say.line, start.Add(length+speakerHold))
+	pb := c.out.Begin(audio.InputChime, "outcome "+say.act)
+	err := pb.WriteAll(c.ctx, pcm, audio.AudioFormat{SampleRate: SpeakerRate, Channels: 1, Encoding: audio.EncodingPCM16})
+	if err == nil {
+		err = pb.WaitSettled(c.ctx, samples)
+	}
+	end := time.Now()
+	c.said(say.line, end)
+	fields := map[string]any{"act": say.act, "line": say.line, "heard": err == nil, "played_ms": pb.Played().Milliseconds(),
+		"took_ms": end.Sub(start).Milliseconds()}
+	if err != nil {
+		fields["why"] = c.unheard(err)
+	}
+	c.cfg.Audit.Write("", "outcome_heard", fields)
+}
+
+// unheard is why a line ended before the page played it all.
+func (c *Call) unheard(err error) string {
+	switch {
+	case c.ctx.Err() != nil:
+		return "the call ended"
+	case errors.Is(err, audio.ErrCancelled):
+		return "a cancellation of the chime input cut it"
+	default:
+		return "the speaker stream ended: " + err.Error()
+	}
+}
+
+// said puts text, which the program says, in the echo record until until.
+func (c *Call) said(text string, until time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.recentSaid = slices.DeleteFunc(c.recentSaid, func(s saidAt) bool { return time.Since(s.at) > 30*time.Second })
+	c.recentSaid = append(c.recentSaid, saidAt{text: text, at: until})
+}

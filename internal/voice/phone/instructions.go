@@ -38,4 +38,4 @@ const workRules = `How to work:
 - Declines are made in Dispatch: when Sami wants to decline an ask, tell him to decline it in Dispatch.
 - If a write is refused or fails, or its outcome is unknown, say so in one sentence, and why.
 - To reach the agent that asked, use ask_agent for a question and tell_agent to direct its work, with the session from read_ask's asked_by_session. Its reply arrives later as a note: say that a reply came, and read it when he asks.
-- Notes from the program (a write sent or failed, a proposal dropped, an agent's reply) are facts for you. Tell Sami at once, in one sentence, when a write failed.`
+- Notes from the program (a write sent or failed, a proposal dropped, an agent's reply) are facts for you. The program says each write's outcome to Sami itself, in its own short line: do not say it again, and answer what he asks of it.`

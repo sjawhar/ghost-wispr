@@ -535,7 +535,10 @@ func (f *Functions) run(ctx context.Context, conv string, call *tools.Call) tool
 	}
 	defer f.finish(conv, call.ID)
 	var r tools.Result
-	if h, ok := f.handlers[call.Name]; ok {
+	// A write runs only with every outcome line made (FunctionsConfig.Outcomes).
+	if h, ok := f.handlers[call.Name]; ok && h.function.Writes && f.cfg.Outcomes.Off() != "" {
+		r = writesOff()
+	} else if ok {
 		r = h.run(ctx, call)
 	} else if f.cfg.Set != nil {
 		r = f.cfg.Set.Run(ctx, *call)
@@ -692,9 +695,12 @@ func (f *Functions) Close() {
 	f.stop()
 }
 
+// queueDone takes a queued write's outcome: it is audited, and a note of
+// it, with the write's kind and verdict and a failure's reason code
+// (failReason), goes to the call, whose program says its outcome line.
 func (f *Functions) queueDone(p *Pending) {
 	fields := map[string]any{"act": p.Act, "kind": p.Kind, "ask": p.AskID, "title": p.Title, "summary": p.Summary}
-	n := Note{Kind: "sent", Act: p.Act, Ask: p.AskID, Title: p.Title, Text: p.Summary}
+	n := Note{Kind: "sent", Act: p.Act, Ask: p.AskID, Title: p.Title, Text: p.Summary, Write: p.Kind, Verdict: p.Verdict}
 	switch {
 	case p.State == StateUnknown:
 		fields["error"] = p.Err.Error()
@@ -702,7 +708,8 @@ func (f *Functions) queueDone(p *Pending) {
 		f.cfg.Audit.Write(p.Call, "unknown", fields)
 	case p.Err != nil:
 		fields["error"] = p.Err.Error()
-		n.Kind, n.Text = "failed", p.Summary+": "+speakableError(p.Err)
+		n.Kind, n.Text, n.Reason = "failed", p.Summary+": "+speakableError(p.Err), failReason(p.Err)
+		fields["reason"] = n.Reason
 		f.cfg.Audit.Write(p.Call, "failed", fields)
 	default:
 		f.mu.Lock()

@@ -9,7 +9,9 @@
 //	DISPATCH_TOKEN_ENV    the name of the variable that holds the person's Dispatch token
 //	INBOX_ASSIGNEE        the Inbox to read (default "me": the token's person)
 //	VOICE_ENGINE          dgagent (default) or gptlive
-//	DEEPGRAM_API_KEY      dgagent's key (DEEPGRAM_ADMIN_KEY is read when it is unset)
+//	DEEPGRAM_API_KEY      dgagent's key (DEEPGRAM_ADMIN_KEY is read when it is unset), and Aura's,
+//	                      which makes the outcome lines at start with either engine: without
+//	                      them writes are off
 //	DGAGENT_THINK_MODEL   dgagent's think model (default: the engine's)
 //	GPTLIVE_URL           gptlive's socket, such as a gateway's /v1/live/sessions
 //	GPTLIVE_TOKEN_CMD     a shell command that prints gptlive's bearer token
@@ -42,7 +44,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
+	"github.com/sjawhar/ghost-wispr/internal/providers"
+	"github.com/sjawhar/ghost-wispr/internal/tts"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive"
@@ -106,9 +111,15 @@ func run() error {
 		return err
 	}
 	defer func() { _ = audit.Close() }()
-	functions := phone.NewFunctions(phone.FunctionsConfig{Set: set, Dispatch: d, GitHub: gh, Audit: audit, Mode: mode, Logf: logf})
+	// The outcome lines speak in the Deepgram agent's voice, with either
+	// engine.
+	deepgramKey := cmp.Or(os.Getenv("DEEPGRAM_API_KEY"), os.Getenv("DEEPGRAM_ADMIN_KEY"))
+	speakModel := dgagent.DefaultSpeakModel
+	outcomes := outcomeLines(deepgramKey, speakModel, logf)
+	functions := phone.NewFunctions(phone.FunctionsConfig{Set: set, Dispatch: d, GitHub: gh, Audit: audit, Mode: mode,
+		Outcomes: outcomes, Logf: logf})
 
-	v, err := newVoice()
+	v, err := newVoice(deepgramKey, speakModel)
 	if err != nil {
 		return err
 	}
@@ -141,7 +152,11 @@ func run() error {
 	defer stop()
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
-	logf("inbox-voice: revision %s listening on %s with %s; writes post mode %s", revision, addr, v.Engine(), functions.Mode())
+	writes := fmt.Sprintf("writes post mode %s", functions.Mode())
+	if why := outcomes.Off(); why != "" {
+		writes = "writes are off: " + why
+	}
+	logf("inbox-voice: revision %s listening on %s with %s; %s", revision, addr, v.Engine(), writes)
 	select {
 	case err := <-errc:
 		return err
@@ -166,15 +181,69 @@ func run() error {
 	return nil
 }
 
-func newVoice() (voice.Voice, error) {
+// outcomeLines makes the lines the program says of each write's outcome,
+// once, with Deepgram Aura in voice speakModel, signed in with key. Writes
+// run only with every line made: it logs why they are off when one is not,
+// and how long making them took and how large they are when all are.
+func outcomeLines(key, speakModel string, logf func(string, ...any)) *phone.Outcomes {
+	if key == "" {
+		logf("inbox-voice: writes are off: set DEEPGRAM_API_KEY, which makes the outcome lines")
+		return nil
+	}
+	synth, err := aura(key, speakModel)
+	if err != nil {
+		logf("inbox-voice: writes are off: the outcome lines' Aura voice: %v", err)
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	outcomes := phone.MakeOutcomes(ctx, synth)
+	if why := outcomes.Off(); why != "" {
+		logf("inbox-voice: writes are off: %s", why)
+		return outcomes
+	}
+	logf("inbox-voice: %s, in Aura's %s", outcomes, speakModel)
+	return outcomes
+}
+
+// aura is Deepgram Aura speaking in model, one of its voices, signed in
+// with key.
+func aura(key, model string) (phone.Synthesize, error) {
+	const name, env = "deepgram", "DEEPGRAM_API_KEY"
+	cfg := &config.Config{
+		Providers:    map[string]config.Provider{name: {API: config.APIDeepgram, Auth: config.ProviderAuth{Kind: config.AuthAPIKey, Env: env}}},
+		ProviderKeys: map[string]string{env: key},
+	}
+	p, err := providers.New(cfg, providers.Options{}).Get(name)
+	if err != nil {
+		return nil, err
+	}
+	engine, err := tts.NewEngineProvider(p, model, "", 0)
+	if err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context, text string) ([]byte, int, error) {
+		speech, err := engine.Synthesize(ctx, tts.SpeechRequest{Text: text})
+		if err != nil {
+			return nil, 0, err
+		}
+		if speech.Format.Channels != 1 {
+			return nil, 0, fmt.Errorf("aura spoke %d channels, not 1", speech.Format.Channels)
+		}
+		return speech.Audio, speech.Format.SampleRate, nil
+	}, nil
+}
+
+// newVoice is the voice VOICE_ENGINE names; dgagent's signs in with key and
+// speaks in speakModel.
+func newVoice(key, speakModel string) (voice.Voice, error) {
 	switch engine := cmp.Or(os.Getenv("VOICE_ENGINE"), "dgagent"); engine {
 	case "dgagent":
-		key := cmp.Or(os.Getenv("DEEPGRAM_API_KEY"), os.Getenv("DEEPGRAM_ADMIN_KEY"))
 		if key == "" {
 			return nil, errors.New("set DEEPGRAM_API_KEY for the dgagent voice")
 		}
-		return dgagent.New(&dgagent.Config{APIKey: key, ThinkModel: os.Getenv("DGAGENT_THINK_MODEL"), Instructions: phone.AgentInstructions,
-			Keyterms: []string{"Wispr", "Dispatch", "Inbox"}})
+		return dgagent.New(&dgagent.Config{APIKey: key, ThinkModel: os.Getenv("DGAGENT_THINK_MODEL"), SpeakModel: speakModel,
+			Instructions: phone.AgentInstructions, Keyterms: []string{"Wispr", "Dispatch", "Inbox"}})
 	case "gptlive":
 		url, cmd := os.Getenv("GPTLIVE_URL"), os.Getenv("GPTLIVE_TOKEN_CMD")
 		if url == "" || cmd == "" {

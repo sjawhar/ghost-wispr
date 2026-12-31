@@ -13,7 +13,6 @@ let player = null;
 let micNode = null;
 let stream = null; // the microphone
 let pinger = 0;
-let announcing = false; // the page itself speaks a write's failure
 let muted = false;
 let speaking = false; // the voice speaks (server state)
 let localPause = false;
@@ -32,23 +31,6 @@ function setPause(on) {
   if (player) player.port.postMessage({ type: "pause", on });
   send({ type: "pause", on });
 }
-
-// announce says text with the phone's own voice: a write's failure is
-// heard even when the voice says nothing (Deepgram's prompt update speaks
-// nothing). The microphone stays open, so Sami is heard meanwhile: the
-// server is told the text first, so it takes the text's echo for no words
-// of his, and his own voice here stops the announcement (level).
-function announce(text) {
-  if (!("speechSynthesis" in window)) return;
-  send({ type: "announce", text });
-  const u = new SpeechSynthesisUtterance(text);
-  u.onstart = () => (announcing = true);
-  u.onend = u.onerror = () => (announcing = false);
-  speechSynthesis.speak(u);
-}
-
-// announceLoudSince is when a voice here began during an announcement.
-let announceLoudSince = 0;
 
 function line(cls, text) {
   const d = document.createElement("div");
@@ -124,18 +106,7 @@ function showQueue(rows) {
 // 150 ms pauses playback at once; 1.5 s of quiet with no flush resumes it.
 function level(v) {
   const now = performance.now();
-  // Sami talks over the page's own announcement: it stops at once.
-  if (announcing && v > Math.max(0.05, floor * 5)) {
-    if (!announceLoudSince) announceLoudSince = now;
-    if (now - announceLoudSince >= 150) {
-      speechSynthesis.cancel();
-      announcing = false;
-      announceLoudSince = 0;
-    }
-  } else {
-    announceLoudSince = 0;
-  }
-  if (!speaking && !localPause && !announcing) floor = floor * 0.98 + Math.min(v, 0.2) * 0.02;
+  if (!speaking && !localPause) floor = floor * 0.98 + Math.min(v, 0.2) * 0.02;
   if (!$("pause").checked || !speaking) {
     loudSince = 0;
     return;
@@ -189,6 +160,9 @@ function onMessage(m) {
       if (m.status !== "ok") line("call bad", m.name + ": " + m.status);
       break;
     case "note": {
+      // The server says each write's outcome itself, through the call's
+      // audio (its outcome line): the page shows the card and plays the
+      // chime, and speaks nothing.
       const n = m.note;
       if (n.kind === "sent") {
         card("ok", "Sent: " + n.text + " on " + n.title);
@@ -199,11 +173,9 @@ function onMessage(m) {
       } else if (n.kind === "unknown") {
         card("bad", "MAYBE SENT: " + n.title + ": " + n.text);
         chime("error");
-        announce("Maybe not sent, on " + n.title + ". Check it in Dispatch.");
       } else {
         card("bad", "NOT SENT (" + n.kind + "): " + n.title + ": " + n.text);
         chime("error");
-        announce("Not sent, on " + n.title + ".");
       }
       // A failure's note is kept and sent again until the page says it
       // showed it.

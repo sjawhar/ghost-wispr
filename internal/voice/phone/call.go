@@ -54,10 +54,6 @@ const noWrite = "No write without Sami's own words since the last program note: 
 // noWriteSay is what the voice is told to do after noWrite.
 const noWriteSay = "Nothing was written. Ask Sami what he wants, and act when he says so."
 
-// announceWordTime is how long the page takes to speak one word of an
-// announcement: the echo check holds its text that long.
-const announceWordTime = 400 * time.Millisecond
-
 // turnAct is a write proposed in Sami's current turn, or committed by his
 // yes: its act (w1, …), its kind (the function that proposed it), the ask
 // it is on, the asks it is on (for a comment those on its issue, for a
@@ -134,7 +130,8 @@ type Call struct {
 	skipped       map[uint64]bool      // speeches not checked while a write ran
 	fragments     map[string]string    // fragment to text, until delivered
 	fragmentAt    map[string]time.Time // when each fragment's words came, until delivered
-	// recentSaid is what the page itself said (Announced), until when.
+	// recentSaid is each outcome line the program said (playLine), until
+	// when.
 	recentSaid  []saidAt
 	lastHeardAt time.Time
 	// lastNoteAt is when the program last told the engine something (an
@@ -144,6 +141,12 @@ type Call struct {
 	firstAudio bool
 	closed     bool
 	saved      []voice.SeedTurn
+
+	// lines is the outcome lines that wait to play, in their notes' order,
+	// and linePlaying is set while playLines plays them (sayOutcome).
+	lineMu      sync.Mutex
+	lines       []outcomeSay
+	linePlaying bool
 }
 
 type saidAt struct {
@@ -587,10 +590,11 @@ func (c *Call) checkHeard() {
 // That audio runs from where the speech began to played, or to where a
 // later speech began: a flush gives the places of what it took back to
 // what comes after, so a later start can lie before an earlier one. It
-// holds too what the page itself said (Announced). Words of a speech whose
-// audio never began, that came after its cut, or that its played audio
-// cannot hold never played. A speech's fragments join as the engine split
-// them (a word can be two fragments), speeches with a space. c.mu is held.
+// holds too the outcome lines the program said (playLine). Words of a
+// speech whose audio never began, that came after its cut, or that its
+// played audio cannot hold never played. A speech's fragments join as the
+// engine split them (a word can be two fragments), speeches with a space.
+// c.mu is held.
 func (c *Call) playedLocked(now time.Time, played int64) string {
 	starts := slices.Sorted(maps.Keys(c.speechStarted))
 	until := make(map[uint64]int64, len(starts))
@@ -1001,20 +1005,34 @@ func (c *Call) answer(call *tools.Call, r tools.Result) {
 	}
 }
 
+// onNote takes a note of the functions: the page shows it, the program
+// says the outcome line of a write's note itself (sayOutcome), and the
+// engine is told of it, with the line, so that it need not say it again.
 func (c *Call) onNote(n *Note) {
 	c.page(&pageMessage{Type: "note", Note: n})
 	c.sendQueue()
+	said := ""
+	if line, ok := outcomeLine(n); ok && c.sayOutcome(n, line) {
+		said = " The program says this to Sami itself now, in the words \"" + line + "\": do not say it again; answer what he asks of it."
+	}
+	tell := func(otherwise string) string {
+		if said != "" {
+			return said
+		}
+		return otherwise
+	}
 	switch n.Kind {
 	case "sent":
 		line := "Program note: the " + n.Text + " on " + n.Title + " was sent to Dispatch."
 		if n.Detail != "" {
 			line += " Its delivery: " + n.Detail + "."
 		}
-		go c.context(line)
+		go c.context(line + said)
 	case "failed":
-		go c.context("Program note: the write on " + n.Title + " did NOT go through: " + n.Text + ". Tell Sami at once, in one sentence.")
+		go c.context("Program note: the write on " + n.Title + " did NOT go through: " + n.Text + "." + tell(" Tell Sami at once, in one sentence."))
 	case "unknown":
-		go c.context("Program note: the write on " + n.Title + " may or may not have been made: " + n.Text + ". Tell Sami at once, in one sentence, to check it in Dispatch.")
+		go c.context("Program note: the write on " + n.Title + " may or may not have been made: " + n.Text + "." +
+			tell(" Tell Sami at once, in one sentence, to check it in Dispatch."))
 	case "agent_reply":
 		go c.context("Program note: " + n.Title + " replied to Sami's message: " + n.Text + "\nTell Sami a reply came; read it when he asks.")
 	}
@@ -1058,20 +1076,6 @@ func (c *Call) ticks() {
 
 // Ack takes the page's word that it shows note id: it is not sent again.
 func (c *Call) Ack(id string) { c.cfg.Functions.Ack(id) }
-
-// Announced takes the text the page speaks itself (a failure's note) into
-// the echo check, for as long as the page takes to speak it.
-func (c *Call) Announced(text string) {
-	text = strings.TrimSpace(text)
-	if text == "" {
-		return
-	}
-	until := time.Now().Add(time.Duration(len(strings.Fields(text))) * announceWordTime)
-	c.mu.Lock()
-	c.recentSaid = slices.DeleteFunc(c.recentSaid, func(s saidAt) bool { return time.Since(s.at) > 30*time.Second })
-	c.recentSaid = append(c.recentSaid, saidAt{text: text, at: until})
-	c.mu.Unlock()
-}
 
 // Close ends the call.
 func (c *Call) Close() {
