@@ -1655,8 +1655,7 @@ def send_state_probe():
 # ---- the agent-join step's test Envoy sessions, and the unit's pointer rounds ----
 
 # The unit's pointer interval here: a joined agent gets at most one pointer in it, as it gets one in
-# the unit's own 60 s, and the step's window is 75 s of the same clock, or 90 s for a pointer whose
-# round spent more than 15 s in Envoy.
+# the unit's own 60 s, and the step's window is 90 s of the same clock.
 POINTER_INTERVAL_MS = 20000
 # The address a pointer names, the unit's public one. The step reads the same path on the unit.
 POINTER_URL = "http://ghost-wispr.example"
@@ -1667,85 +1666,30 @@ POINTER_URL = "http://ghost-wispr.example"
 # before the unit's next round, and within the 60 s event timeout the case runs the step with.
 SLOW_LEAVE_MS = 40000
 
-# join-late-*: the step's first test Envoy session, A, to which the unit's round sends its first
-# pointer of the meeting late: JOIN_LATE_MS after the step first read a line of the meeting, on the
-# case's clock, which is where the step opens that pointer's window (wait_line). The unit stored
-# that line earlier, before the agents' JOIN, so a hold from the store would reach A that much
-# sooner in the step's window. join-late-fast, join-late-slow and join-late-no-line send it at 85 s,
-# past the step's 75 s and inside its 90 s with room on both sides for the step's own reads;
-# join-late-over at 110 s, past the 90 s by more than any read of the step lags.
+# join-late-inside and join-late-over: the unit's round sends the step's first test Envoy session,
+# A, its first pointer of the meeting JOIN_LATE_MS after the unit stored the meeting's first line,
+# on the case's clock, which is where R3's 90 s and the step's measure of it begin: 85 s, inside
+# the 90 s with room on both sides for the fake's own polling, or 110 s, past it.
 JOIN_LATE_AGENT = "probe-session-1"
-JOIN_LATE_MS = {"join-late-fast": 85000, "join-late-slow": 85000, "join-late-no-line": 85000, "join-late-over": 110000,
-                "join-late-overlap": 85000, "join-late-bad-times": 85000, "join-late-zero": 85000,
-                "join-late-nostamp": 85000}
+JOIN_LATE_MS = {"join-late-inside": 85000, "join-late-over": 110000}
 # slow-first-read: how long after the unit stored the meeting's first line the step's reads of all
-# its lines first give one. With join-late-over, a fake that held A's pointer from the store would
-# send it 110 - 30 = 80 s into the step's window, inside the 90 s, and the case would pass a pointer
-# that came 110 s late: join-late-over-read is the control of that fake's origin.
+# its lines first give one, as on a loaded machine whose step comes late to its first read. With
+# join-late-over, a step that measured from that read, and not from the store, would see A's
+# pointer 110 - 30 = 80 s into its window and pass a pointer that came 110 s late.
 SLOW_FIRST_READ_MS = 30000
-# A round's time in Envoy as its pointer_round line gives it, in ms: its registry read, its sends and
-# its whole length for one agent. A round of the fake answers at once, so it spends little (QUICK);
-# SLOW spends 17 s of a 17.5 s round in Envoy, more than the 15 s R3 gives Envoy, and FAST_LATE 0.7 s.
-QUICK_ROUND = (40, 60, 150)
-SLOW_ROUND = (9000, 8000, 17500)
-FAST_LATE_ROUND = (300, 400, 900)
 
 
 def join_late_ms():
-    """How long join-late-* holds A's first pointer back after the step first read a line, or 0."""
+    """How long join-late-* holds A's first pointer back after the meeting's first line, or 0."""
     return next((ms for name, ms in JOIN_LATE_MS.items() if name in SCENARIO), 0)
 
 
-def first_read_ms(session_id):
-    """When the step first read SESSION_ID's lines and got one, on now_ms's clock, or None before."""
-    text = read("first-read-" + session_id).strip()
-    return int(text) if text else None
-
-
-def round_line(agent, end, times, pointers):
-    """The pointer_round line the unit writes for AGENT's round (internal/voice/joined_agents.go):
-    a "voice timing" line, as cmd/ghost-wispr/voice.go's voiceTiming logs it, stamped at END, when
-    the round ended for AGENT, with the recorder session that records, AGENT's Envoy session id, the
-    round's registry read, sends and length in ms (TIMES) and the POINTERS it sent; no word of the
-    meeting."""
-    registry, sends, length = times
-    emit(kind="timing", due=end, event="pointer_round", session_id=active_meeting(), agent=agent,
-         registry_ms=registry, sends_ms=sends, round_ms=length, pointers=pointers)
-
-
-def round_lines(agent, end, pointers, first):
-    """The pointer_round lines of the fake's round of AGENT that ended at END and sent POINTERS.
-    FIRST is when the step first read a line of the meeting, when this round sent the pointer
-    join-late-* held back, else None. join-late-slow and join-late-over: that round spent SLOW_ROUND,
-    more than the 15 s R3 gives Envoy; join-late-fast: FAST_LATE_ROUND, which the step must fail.
-    join-late-no-line:
-    that round writes no line of its own, and in its place two lines that are not its own, where a
-    step that matched a line by its time alone, or by its agent alone, would take one of them for
-    it: one of B's, of a SLOW_ROUND round that ended with it, and one of A's, of a SLOW_ROUND round
-    begun at FIRST, which ended 67.5 s before A's pointer came. No decoy of A ends with the round:
-    the step matches no line by its count of pointers, which counts the sends Envoy accepted, so a
-    line of A's that ended with the round is that round's, whatever it sent."""
-    if first is None:
-        round_line(agent, end, QUICK_ROUND, pointers)
-    elif "join-late-no-line" in SCENARIO:
-        round_line("probe-session-2", end, SLOW_ROUND, 1)
-        round_line(agent, first + SLOW_ROUND[2], SLOW_ROUND, 1)
-    elif "join-late-overlap" in SCENARIO:
-        # Two lines of A that both match the late pointer: the round's own, and one of a 40 s round
-        # that ended 5 s before it, as a round of A that ran long into the next one's start would.
-        round_line(agent, end - 5000, (9000, 8000, 40000), 1)
-        round_line(agent, end, SLOW_ROUND, pointers)
-    elif "join-late-bad-times" in SCENARIO:
-        # A line whose registry read and sends (17 s) are longer than its whole round (16 s).
-        round_line(agent, end, (9000, 8000, 16000), pointers)
-    elif "join-late-zero" in SCENARIO:
-        # The producer's zero-pointer lines: one of a quiet round of A that ended 40 s before this
-        # one, outside the late pointer's window, and this round's own, whose send Envoy delivered
-        # but did not accept in time, so it counts no pointer, after 17 s in Envoy.
-        round_line(agent, end - 40000, QUICK_ROUND, 0)
-        round_line(agent, end, SLOW_ROUND, 0)
-    else:
-        round_line(agent, end, FAST_LATE_ROUND if "join-late-fast" in SCENARIO else SLOW_ROUND, pointers)
+def first_stored_ms(session_id):
+    """When the unit stored SESSION_ID's first line, on now_ms's clock, or None before it has one."""
+    for session in json.loads(read("sessions.json") or "[]"):
+        if session["id"] == session_id and session["segments"]:
+            return session["segments"][0].get("stored_ms")
+    return None
 
 
 def settle_leaves(rows, t):
@@ -1881,13 +1825,10 @@ def pointer_round(agent):
     unsent. join-left-pointer: the unit goes on naming its lines to an agent that left with a LEAVE
     message. join-round-at-press: a round was already in flight when the press arrived, which a unit
     behaving as R3 asks does whenever a person takes longer than its interval. join-late-*: the
-    round holds A's first pointer of the meeting back until join_late_ms after its first line. Each
-    round that sends writes its pointer_round lines (round_lines)."""
-    state = {"first": None}
-
+    round holds A's first pointer of the meeting back until join_late_ms after the unit stored the
+    meeting's first line."""
     def round(rows):
         t = now_ms()
-        state["t"] = t
         sent = []
         if "join-leave-stops-all" in SCENARIO and any(r["left_at"] and r["leave_reason"] == "leave message" for r in rows):
             return sent
@@ -1904,8 +1845,8 @@ def pointer_round(agent):
                 # join-left-late: the same unit, but it sends A one pointer only, one interval after
                 # the other agent's first pointer after the leave was shown, so A's pointer comes
                 # later in the window than B's. join-left-last: its one pointer to A comes 60 s after
-                # the page showed the leave, long after B's pointer and before the end of the step's
-                # window, so a step that judges A for less than the whole window misses it.
+                # the page showed the leave, 30 s before the end of the step's 90 s window, so a step
+                # that judges A for less than the whole window misses it.
                 if not any(s in SCENARIO for s in ("join-left-pointer", "join-left-late", "join-left-last")):
                     continue
                 if row["agent"] not in read("leave-shown.log").split():
@@ -1975,13 +1916,12 @@ def pointer_round(agent):
                 continue
             hold = join_late_ms()
             if hold and agent == JOIN_LATE_AGENT and row["since"] == 0:
-                first = first_read_ms(row["session_id"])
+                first = first_stored_ms(row["session_id"])
                 if first is None or t < first + hold:
                     continue
-                state["first"] = first
                 log_to("join-late.log", "%s %d" % (agent, t - first))
             # join-rest-quiet: once the page has shown another agent's leave, the unit sends this
-            # agent its pointers of that meeting for 60 s, inside the step's window after that
+            # agent its pointers of that meeting for 60 s, inside the step's 90 s window after that
             # leave, and then none until the meeting ends, while the meeting goes on storing lines,
             # which R3 names in a pointer each interval. The step reads the pointers of that window,
             # so the one it waits for before the press must come after it, and none does. A later
@@ -2005,10 +1945,7 @@ def pointer_round(agent):
             log_to("pointers-" + agent, str(t))
         return sent
 
-    sent = joined_state(round)
-    if sent:
-        round_lines(agent, state["t"], len(sent), state["first"])
-    return sent
+    return joined_state(round)
 
 
 def join_probe(args):
@@ -2025,12 +1962,24 @@ def join_probe(args):
         log_to("probes.log", "probe-session-%d" % number)
         return "probe-session-%d" % number
 
+    def emit(step, **fields):
+        """One step line as ghost-wispr agent-probe prints it (cmd/ghost-wispr/agent_probe.go,
+        emit): its wall time (at) and the CLOCK_MONOTONIC reading taken with it (at_mono_ns), then
+        its fields. join-nostamp: an agent whose clock gives no monotonic reading stamps what it
+        receives with its wall time alone, as the probe does when Mono is 0."""
+        mono = mono_ns()
+        line = {"step": step, "at": iso(mono // 1_000_000)}
+        if not (step == "received" and "join-nostamp" in SCENARIO):
+            line["at_mono_ns"] = mono
+        line.update(fields)
+        print(json.dumps(line), flush=True)
+
     agent = joined_state(claim)
     if "join-probe-dies" in SCENARIO:
         print(json.dumps({"step": "received", "from": "pi-session-1", "event": "message-1",
                           "text": 'Room quote: "reading 1 of the acceptance test text in the room"'}), flush=True)
         return 1
-    print(json.dumps({"step": "registered", "session": agent}), flush=True)
+    emit("registered", session=agent)
     voice = db_row("voice_envoy_session_id")
     wait = int(args[args.index("--wait") + 1]) if "--wait" in args else 120
     deadline = now_ms() + wait * 1000
@@ -2042,15 +1991,10 @@ def join_probe(args):
                 return 0
             if line.strip():
                 join_message(agent, line.strip())
-                print(json.dumps({"step": "told", "to": voice, "text": line.strip()}), flush=True)
+                emit("told", to=voice, text=line.strip())
         for body in pointer_round(agent):
             messages += 1
-            got = {"step": "received", "from": voice, "event": "pointer-%s-%d" % (agent, messages), "text": body}
-            # join-late-nostamp: an agent that stamps no arrival time on what it receives. The step
-            # must not read a time it does not have.
-            if "join-late-nostamp" not in SCENARIO:
-                got["at_mono_ns"] = mono_ns()
-            print(json.dumps(got), flush=True)
+            emit("received", **{"from": voice, "event": "pointer-%s-%d" % (agent, messages), "text": body})
     return 0
 
 
@@ -2649,9 +2593,7 @@ def journalctl(args):
     if "--user" in args:
         sys.stderr.write("No journal files were found.\n")
         return 1
-    # join-no-journal: a Pi whose sudo rule does not reach the journal, which the agent-join step
-    # reads the unit's pointer_round lines from.
-    if os.environ.get("GW_FAKE_ROOT") != "1" or "join-no-journal" in SCENARIO:
+    if os.environ.get("GW_FAKE_ROOT") != "1":
         sys.stderr.write("No journal files were opened due to insufficient permissions.\n")
         return 1
     units = [a.partition("=")[2] for a in args if a.startswith("_SYSTEMD_USER_UNIT=")]
@@ -2694,11 +2636,9 @@ def journalctl(args):
         if item["kind"] == "raw":
             records.append({"raw": item["text"]})
         elif item["kind"] == "timing":
-            # As cmd/ghost-wispr/voice.go's voiceTiming logs it. A pointer_round line's own keys,
-            # agent to pointers, come last, in the order the roster logs them.
+            # As cmd/ghost-wispr/voice.go's voiceTiming logs it.
             fields = {"event": item["event"], "session_id": item["session_id"], "at_unix_ns": wall_ms(due) * 1_000_000, "at_mono_ns": due * 1_000_000}
-            for extra in ("reason", "input", "speech", "on", "audible_mono_ns", "audible_lead_ns", "audible_err_ns", "disruptions", "exchanges", "complete",
-                          "agent", "registry_ms", "sends_ms", "round_ms", "pointers"):
+            for extra in ("reason", "input", "speech", "on", "audible_mono_ns", "audible_lead_ns", "audible_err_ns", "disruptions", "exchanges", "complete"):
                 if extra in item and item[extra] != "":
                     fields[extra] = item[extra]
             records.append(journal_record(due, "INFO", "voice timing", fields))
@@ -3449,6 +3389,11 @@ def hear(words):
         active["segments"].append({"id": len(active["segments"]) + 1, "speaker": 0, "text": " ".join(words),
                                    "start_time": 0, "end_time": 0, "timestamp": iso(stamp), "stored_ms": stamp,
                                    "wall_ms": wall_ms(stamp), "transcript_revision": 1})
+        # join-wall-step (with realtime-step): the Pi's wall clock steps 1 s forward just after the
+        # meeting's first line is stored, as an NTP step does: that line keeps its time, and every
+        # wall time after it, a test agent's stamps among them, is 1 s later (wall_ms).
+        if "join-wall-step" in SCENARIO and not active["test"] and not read("realtime-step-at"):
+            write("realtime-step-at", str(stamp + 1))
     sessions_state(add)
 
 
@@ -3689,21 +3634,17 @@ def join_api(method, path, answer):
     until = int(query.get("until", 2 ** 62))
     log_to("segment-reads.log", "%s %s %s %s" % (session_id, since, until, query.get("reader", "")))
     lines = [line for line in session["segments"] if since < line_wall_ms(line) <= until]
-    # slow-first-read: the step's reads of all the session's lines give none until SLOW_FIRST_READ_MS
-    # after the unit stored its first line, as on a loaded machine whose step comes late to its first
-    # read. The step's window for the first pointers then opens that much after the store, which a
-    # fake that held a pointer from the store, and not from the step's first read, would not follow.
-    first_stored = session["segments"][0].get("stored_ms", 0) if session["segments"] else 0
-    if not query and "slow-first-read" in SCENARIO and t < first_stored + SLOW_FIRST_READ_MS:
+    # slow-first-read: the step's reads of all the session's lines give none until
+    # SLOW_FIRST_READ_MS after the unit stored its first line, as on a loaded machine whose step
+    # comes late to its first read; the lines keep their stored times. How long after the store the
+    # first read that gave a line came is kept (first-read-gap), for join-late-over-read's check.
+    first = session["segments"][0].get("stored_ms", 0) if session["segments"] else 0
+    if not query and "slow-first-read" in SCENARIO and t < first + SLOW_FIRST_READ_MS:
         lines = []
     if not query:
         log_to("line-counts.log", "%s %d" % (session_id, len(lines)))
-        # When the step first read this session's lines and got one (first_read_ms): the step's
-        # window for an agent's first pointer opens there (wait_line), not when the line was stored.
-        # How long after the store that read came is kept too, for join-late-over-read's check.
-        if lines and not read("first-read-" + session_id):
-            write("first-read-" + session_id, "%d\n" % t)
-            write("first-read-gap-" + session_id, "%d\n" % (t - first_stored))
+        if lines and not read("first-read-gap-" + session_id):
+            write("first-read-gap-" + session_id, "%d\n" % (t - first))
     return answer(200, lines)
 
 
@@ -4286,7 +4227,7 @@ driver_env() {
 # fake's against a bound under 4 s virtual: states waits 10 s for each state (2.5 s real) and polls
 # every 0.2 s; write-acts waits its --answer-timeout, 20 s (5 s real), for each write's row, which the
 # fake settles 400 ms after the clip; listener-cpu compares CPU time with the real time of its window;
-# agent-join waits 75 s for each pointer, which its fake sends within 20 s of a line the person
+# agent-join waits 90 s for each pointer, which its fake sends within 20 s of a line the person
 # reads every 30 s (45 s, 11 real), and reads nothing against a tighter bound; measure-echo and
 # reach time nothing against the fake's clock. In measure-echo, a session that ends
 # 1.5 s after the pause (slow-session-end, echo-listening) must be read while it still ends, 375 real
@@ -8196,19 +8137,16 @@ printf 'NOTE: %d cases decided against the answer'"'"'s first_audio\n' "$first_a
 # the unit planned before the leave and sent after it was stored is not reachable from the Pi: no
 # field tells it from one already on the wire at the leave, and the step sends the LEAVE straight
 # after a pointer to A arrives so that none is on the wire then. The unit's own test covers that
-# race (TestALeaveBeforeTheSendStopsThePointer). The join-late-* cases are R3's 75 s and its 90 s:
-# the unit sends A its first pointer 85 s after the meeting's first line, or 110 s after it, and
-# writes the pointer_round line of that round (round_lines). join-late-slow must pass, its round
-# having spent more than 15 s in Envoy; join-late-fast fails, its round having spent less;
-# join-late-over fails whatever its round spent, being past 90 s; and join-late-no-line fails as a
-# line that is missing, the journal holding only lines of other rounds and of B. join-late-overlap
-# is two lines of A that both match the late pointer: the step fails and picks neither.
-# join-late-interval is join-late-fast's unit at a 20 s interval, where R3 states no bound: the
-# step reports UNKNOWN with the interval. join-late-bad-times is a line whose Envoy time is longer
-# than its round (FAIL); join-late-zero a late round whose line counts 0 pointers, the producer's
-# count of sends Envoy accepted, beside a quiet round's 0-pointer line (PASS); join-late-nostamp an
-# agent that stamps no arrival time (UNKNOWN). join-no-journal is a Pi whose sudo rule does not reach
-# the journal: the step refuses before the person is asked.
+# race (TestALeaveBeforeTheSendStopsThePointer). The join-late-* cases are R3's 90 s, which counts
+# from the store: the unit sends A its first pointer 85 s after it stored the meeting's first line
+# (join-late-inside, which must pass) or 110 s after it (join-late-over, which must fail).
+# join-late-over-read is join-late-over on a step that first reads the meeting's lines 30 s after
+# the store: the step measures from the line's stored time, so it still fails the pointer that a
+# window opened at its first read would pass at 80 s. join-late-interval is join-late-over's unit
+# at a 20 s interval, where R3 states no bound: UNKNOWN, naming the interval. join-nostamp is an
+# agent that stamps no CLOCK_MONOTONIC reading on what it receives, and join-wall-step a Pi whose
+# wall clock steps 1 s just after the meeting's first line: the step cannot show that the wall
+# time it measures by is the store's own, so each is UNKNOWN, never a pass.
 readonly join_args='--step agent-join --event-timeout 10 --answer-timeout 60'
 # How long the person of join-round-at-press takes to reach the power button, in real seconds: the
 # fake's pointer interval is 20 s of the case's clock, a quarter of that in real time, so this is
@@ -8217,8 +8155,7 @@ readonly slow_person_s=7
 readonly join_scenarios=(no-pointer silent no-route held-result words wrong-count pointer-after-end
   left-pointer pointer-tail wrong-reader no-title delete-drops-line probe-dies sorted-address drive-late
   late-line late-line-missed clock-to-ms no-session-id refined-early late-title round-at-press leave-stops-all
-  left-late left-last rest-quiet late-fast late-slow late-over late-no-line late-overlap
-  late-bad-times late-zero late-nostamp no-journal)
+  left-late left-last rest-quiet late-inside late-over nostamp)
 run_agent_join_cases() {
   local scenario
   if [[ -z $list_cases && ! -s $root/bin/device.crt ]]; then
@@ -8237,14 +8174,14 @@ run_agent_join_cases() {
   # must still delete the meeting on the unit, and say which folder it left.
   # shellcheck disable=SC2086
   launch_person join-drive-refuses 'agent-join,join-no-route,join-drive-refuses' -- $join_args
-  # join-late-slow on a journal that gives the step no line at the end: a missing pointer_round line
-  # cannot be told from a journal the step does not see, so the late pointer is UNKNOWN, not a FAIL.
-  # shellcheck disable=SC2086
-  launch_person join-late-blind 'agent-join,join-late-slow,journal-blind' -- $join_args
   # join-late-over on a step that first reads the meeting's lines 30 s after the unit stored the
-  # first one: the control of the fake's hold, which must count from the step's first read.
+  # first one: the control that the step measures from the store and not from its own read.
   # shellcheck disable=SC2086
   launch_person join-late-over-read 'agent-join,join-late-over,slow-first-read' -- $join_args
+  # The Pi's wall clock steps 1 s forward just after the meeting's first line (realtime-step at the
+  # store, not at a clip): the time from that line to A's first pointer is 1 s off.
+  # shellcheck disable=SC2086
+  launch_person join-wall-step 'agent-join,join-wall-step,realtime-step' -- $join_args
   # The slow LEAVE needs an event timeout longer than SLOW_LEAVE_MS, or the step would fail waiting
   # for the page to show the leave before it could say what the delay means.
   launch_person join-leave-slow 'agent-join,join-leave-slow' -- --step agent-join --event-timeout 60 --answer-timeout 60
@@ -8252,12 +8189,11 @@ run_agent_join_cases() {
   # the shipped 60 s, so it judges nothing, before it asks the person for anything.
   # shellcheck disable=SC2086
   launch_person join-other-interval agent-join "$original_env"$'\nGHOST_WISPR_VOICE_JOIN_POINTER_INTERVAL=20s' -- $join_args
-  # The same unit and the same late pointer as join-late-fast, on an interval that is not the
-  # shipped one: R3 states its bound at the shipped interval, and the Pi sets none, so a unit at
-  # another one is outside R3 rather than failing it. The step reports UNKNOWN, naming the interval,
-  # and judges that pointer neither way.
+  # join-late-over's unit, whose late pointer fails at the shipped 60 s, on a 20 s interval: R3
+  # states its bound at the shipped interval, so a unit at another one is outside R3 rather than
+  # failing it. The step reports UNKNOWN, naming the interval, and judges that pointer neither way.
   # shellcheck disable=SC2086
-  launch_person join-late-interval 'agent-join,join-late-fast' "$original_env"$'\nGHOST_WISPR_VOICE_JOIN_POINTER_INTERVAL=20s' -- $join_args
+  launch_person join-late-interval 'agent-join,join-late-over' "$original_env"$'\nGHOST_WISPR_VOICE_JOIN_POINTER_INTERVAL=20s' -- $join_args
   # A unit whose config the step reads sets no pointer interval: the shipped config sets 60s, so the
   # step cannot say which interval the unit runs, and judges nothing, before it asks the person.
   alt_config[join-no-interval]=${config_yaml/$'  join_pointer_interval: 60s\n'/}
@@ -8292,8 +8228,15 @@ expect_window_fail() {
   expect_exact_line "$1" "FAIL: agent-join: $2 got no pointer in the 90 s $3, in which the unit stored $((after - before)) lines of recorder session echo-1"
 }
 
+# pointer_ms NAME VERDICT WHAT: the time NAME's step printed from a line's stored time to WHAT, in
+# ms, in its line "VERDICT: agent-join: WHAT N ms after the unit stored ...", or nothing.
+pointer_ms() {
+  grep -oE "$2: agent-join: $3 [0-9]+ ms after the unit stored " "$root/$1/out" 2>/dev/null \
+    | head -n 1 | grep -oE '[0-9]+ ms after' | grep -oE '^[0-9]+'
+}
+
 check_agent_join_cases() {
-  local name late read_gap
+  local name what measured gap
   expect_rc join 0
   expect_line join 'PASS: agent-join: test Envoy session A registered with the hub as probe-session-1'
   expect_line join 'PASS: agent-join: test Envoy session B registered with the hub as probe-session-2'
@@ -8309,9 +8252,20 @@ check_agent_join_cases() {
   expect_line join "PASS: agent-join: B's last pointer:"
   expect_line join 'ended true'
   expect_line join 'reason meeting ended'
-  expect_line join 'PASS: agent-join: in the 75 s of the next meeting'
+  expect_line join 'PASS: agent-join: in the 90 s of the next meeting'
   expect_line join 'got no pointer'
   expect_line join "PASS: agent-join: B's pointer after it joined again:"
+  # R3's 90 s counts from the store: the step prints the time from the stored time of the line each
+  # pointer must name to that pointer, and a correct unit's are within it. B's first pointer after
+  # it joined again names the lines the meeting held already, before the next line, so the step
+  # reads it, leaves it behind, and judges the one that names the next line.
+  for what in "A's first pointer reached A" "B's first pointer reached B" "B's pointer after it joined again reached B"; do
+    measured=$(pointer_ms join PASS "$what")
+    if [[ ! $measured =~ ^[0-9]+$ ]] || ((measured > 90000)); then
+      check_failed "join: the step printed no time within 90 s from the stored line to \"$what\": ${measured:-none}"
+    fi
+  done
+  expect_line join "NOTE: agent-join: B got 1 pointers whose range ends before the next line of recorder session echo-2, which name lines stored before it, before the one that names it"
   expect_line join 'PASS: agent-join: the refinement of recorder session echo-1 completed'
   expect_line join 'PASS: agent-join: after Delete text on line'
   expect_line join 'PASS: agent-join: cleanup: deleted recorder session echo-1 on the unit'
@@ -8372,8 +8326,8 @@ check_agent_join_cases() {
   expect_no_line join-left-late 'PASS: agent-join: in the 90 s after A left'
   [[ -s $root/join-left-late/state/left-late.log ]] \
     || check_failed 'join-left-late: the fake sent A no pointer after its leave'
-  # A unit that sends A one pointer 60 s after the page showed the leave, long after B's pointer and
-  # inside the window: the step judges A to the window's end, so it fails this unit too.
+  # A unit that sends A one pointer 15 s before the end of the window after the leave: the step
+  # judges A to the window's end, so it fails this unit too.
   expect_rc join-left-last 1
   expect_line join-left-last 'FAIL: agent-join: A got a message after it left, which no left agent gets'
   expect_no_line join-left-last 'PASS: agent-join: in the 90 s after A left'
@@ -8397,7 +8351,7 @@ check_agent_join_cases() {
   expect_line join-wrong-reader "FAIL: agent-join: A's first pointer: the address the pointer gives names the reader other-agent, and this agent is probe-session-1"
   # A page that lists an agent with no title names nobody, which is R2's list data.
   expect_rc join-no-title 1
-  expect_line join-no-title 'FAIL: agent-join: the page of recorder session echo-1 lists A (probe-session-1) as "" 75 s after its JOIN, and the title of its Envoy session is "Ghost Wispr test agent"'
+  expect_line join-no-title 'FAIL: agent-join: the page of recorder session echo-1 lists A (probe-session-1) as "" 90 s after its JOIN, and the title of its Envoy session is "Ghost Wispr test agent"'
   expect_no_line join-no-title 'PASS: agent-join: the page of recorder session echo-1 lists A'
   # "Delete text" blanks a line's words and removes no line: a read that lost one read something
   # else, and the words being gone with it is no pass.
@@ -8482,12 +8436,12 @@ check_agent_join_cases() {
   # A unit set to a 20 s interval: UNKNOWN, naming the setting, before the step asks the person.
   expect_rc join-other-interval 2
   expect_line join-other-interval "UNKNOWN: agent-join: the unit's pointer interval (voice.join_pointer_interval) is 20s"
-  expect_line join-other-interval "and that bound is UNKNOWN on this unit"
+  expect_line join-other-interval "R3 states its bound of 90 s at 60s, and that bound is UNKNOWN on this unit"
   expect_no_line join-other-interval 'PERSON: This step records the room'
   # A unit whose config sets no pointer interval: UNKNOWN, naming the setting, before the person.
   expect_rc join-no-interval 2
   expect_line join-no-interval "UNKNOWN: agent-join: the step cannot read the unit's pointer interval (voice.join_pointer_interval)"
-  expect_line join-no-interval "R3's bound of 75 s, or 90 s when Envoy is slow, is UNKNOWN on this unit"
+  expect_line join-no-interval "R3's bound of 90 s is UNKNOWN on this unit"
   expect_no_line join-no-interval 'PERSON: This step records the room'
   # A correct unit whose LEAVE lands straight after A's pointer: the step measured the gap and it
   # was within the bound, so the window it judged is one in which no round had planned A.
@@ -8499,102 +8453,62 @@ check_agent_join_cases() {
   expect_line join-drive-refuses 'FAIL: agent-join: cleanup: the Drive folder of recorder session echo-1 is still there'
   [[ ! -s $root/join-drive-refuses/state/drive-deleted.log ]] \
     || check_failed 'join-drive-refuses: Drive deleted a folder it refused'
-  # R3's 75 s and 90 s. A correct unit sends every pointer within 75 s, so the step reads no
-  # pointer_round line.
-  expect_line join "NOTE: agent-join: every pointer reached its agent within 75 s of its window's start, so the step read no pointer_round line"
-  # A's first pointer 85 s after the meeting's first line, from a round that spent 0.7 s in Envoy:
-  # late, and no Envoy share excuses it.
-  expect_rc join-late-fast 1
-  expect_line join-late-fast "NOTE: agent-join: A's first pointer reached A "
-  expect_line join-late-fast "FAIL: agent-join: A's first pointer reached A "
-  expect_line join-late-fast "spent 700 ms in Envoy (registry read 300 ms, sends 400 ms, of a 900 ms round): no more than the 15 s that would give it 90 s"
-  expect_no_line join-late-fast "PASS: agent-join: A's first pointer reached A "
-  # The same pointer from a round that spent 17 s in Envoy: in time, and the whole step passes.
-  expect_rc join-late-slow 0
-  expect_line join-late-slow "NOTE: agent-join: A's first pointer reached A "
-  expect_line join-late-slow "PASS: agent-join: A's first pointer reached A "
-  expect_line join-late-slow "spent 17000 ms in Envoy (registry read 9000 ms, sends 8000 ms, of a 17500 ms round): more than the 15 s R3 gives Envoy, so it was in time"
-  # 110 s: past 90 s, which no round's time in Envoy widens.
+  # A's first pointer 85 s after the unit stored the meeting's first line: inside R3's 90 s, and
+  # the whole step passes. The fixture's own control: the fake held the pointer 85 s from the
+  # store, and the step measured that, not a time from its own first read.
+  expect_rc join-late-inside 0
+  [[ $(awk '$1 == "probe-session-1" { print $2 }' "$root/join-late-inside/state/join-late.log" 2>/dev/null) == 85??? ]] \
+    || check_failed "join-late-inside: the fake released A's first pointer $(tr '\n' ' ' <"$root/join-late-inside/state/join-late.log" 2>/dev/null)ms after it stored the meeting's first line, want 85 s"
+  measured=$(pointer_ms join-late-inside PASS "A's first pointer reached A")
+  if [[ ! $measured =~ ^[0-9]+$ ]] || ((measured < 85000 || measured > 90000)); then
+    check_failed "join-late-inside: the step measured A's first pointer ${measured:-at no time} ms after the stored line, not the 85 s to 90 s the fake held it"
+  fi
+  # 110 s: past the 90 s. The step fails it whether its wait ended first, or it read the pointer
+  # and measured it, which it does when its own first read of the line came more than 20 s late.
   expect_rc join-late-over 1
-  expect_line join-late-over "FAIL: agent-join: A got no pointer within 90 s after the unit stored the meeting's first line"
-  expect_no_line join-late-over "A's first pointer reached A"
-  # The late round wrote no line of its own: the step fails as a line that is missing, and the
-  # lines of other rounds and of B beside it excuse nothing.
-  expect_rc join-late-no-line 1
-  expect_line join-late-no-line "FAIL: agent-join: A's first pointer reached A "
-  expect_line join-late-no-line "and the unit's journal holds no pointer_round line of the round that sent it: none of the "
-  expect_no_line join-late-no-line "PASS: agent-join: A's first pointer reached A "
-  # A journal that gives no line: UNKNOWN, never the FAIL of a missing line nor a pass.
-  expect_rc join-late-blind 2
-  expect_line join-late-blind "UNKNOWN: agent-join: the journal of ghost-wispr.service (process "
-  expect_line join-late-blind ") gives no line since its start, so a missing pointer_round line cannot be told from a journal the step does not see"
-  expect_no_line join-late-blind "PASS: agent-join: A's first pointer reached A "
-  expect_no_words join-late-blind
-  # A journal sudo -n cannot read: the step refuses before it asks the person for anything.
-  expect_rc join-no-journal 1
-  expect_line join-no-journal "REFUSED: cannot read the journal of ghost-wispr.service (process "
-  expect_line join-no-journal "No journal files were opened due to insufficient permissions."
-  expect_no_line join-no-journal 'PERSON: This step records the room'
-  # The fixture's own control: each late case held A's first pointer back as long as it says, and
-  # the step saw it land in the 75 s to 90 s band that these cases are about.
-  for name in join-late-fast join-late-slow join-late-no-line join-late-blind join-late-overlap \
-    join-late-bad-times join-late-zero; do
-    [[ $(awk '$1 == "probe-session-1" { print $2 }' "$root/$name/state/join-late.log" 2>/dev/null) == 85??? ]] \
-      || check_failed "$name: the fake released A's first pointer $(tr '\n' ' ' <"$root/$name/state/join-late.log" 2>/dev/null)ms after the step first read a line of the meeting, want 85 s"
-    late=$(grep -oE "NOTE: agent-join: A's first pointer reached A [0-9]+ ms" "$root/$name/out" | grep -oE '[0-9]+ ms' | grep -oE '^[0-9]+')
-    if [[ ! $late =~ ^[0-9]+$ ]] || ((late <= 75000 || late > 90000)); then
-      check_failed "$name: the step saw A's first pointer land ${late:-never} ms after its window began, not in (75000, 90000]"
-    fi
-  done
-  # join-late-over's hold outlasts the step, so the fake released no first pointer to A at all.
-  # join-late-over-read is the same unit on a step that first reads the meeting's lines 30 s after
-  # the unit stored the first one: the hold counts from that read, so A's pointer is still 110 s
-  # late and the step fails it. A fake that counted from the store sends it 80 s into the window,
-  # and this case then passes a pointer that came 110 s late.
-  for name in join-late-over join-late-over-read; do
-    [[ ! -s $root/$name/state/join-late.log ]] \
-      || check_failed "$name: the fake released A's first pointer $(tr '\n' ' ' <"$root/$name/state/join-late.log" 2>/dev/null)ms after the step first read a line of the meeting, and the step was to end before it came"
-  done
+  grep -qE "FAIL: agent-join: (A got no pointer within 90 s after the unit stored the meeting's first line|A's first pointer reached A 1[0-9]{5} ms after the unit stored the meeting's first line, later than the 90 s R3 gives it)" \
+    "$root/join-late-over/out" 2>/dev/null \
+    || check_failed "join-late-over: no line fails A's first pointer for coming 110 s after the meeting's first line: $(grep -E '^(FAIL|UNKNOWN|PASS): agent-join: A' "$root/join-late-over/out" 2>/dev/null | head -n 2 | tr '\n' '|')"
+  expect_no_line join-late-over "PASS: agent-join: A's first pointer reached A"
+  # The same unit on a step that first read the meeting's lines 30 s after the store: the step
+  # still waits 90 s past that read, reads the pointer at 110 s and fails it, measured from the
+  # store. Measured from the read it would come at 80 s and pass.
   expect_rc join-late-over-read 1
-  expect_line join-late-over-read "FAIL: agent-join: A got no pointer within 90 s after the unit stored the meeting's first line"
-  expect_no_line join-late-over-read "A's first pointer reached A"
-  # The control's own control: the step read no line of the meeting for those 30 s, so its window
-  # for A's first pointer opened that late (first-read-gap, which the fake writes at that read).
-  read_gap=$(awk 'NR == 1' "$root/join-late-over-read/state/first-read-gap-echo-1" 2>/dev/null)
-  if [[ ! $read_gap =~ ^[0-9]+$ ]] || ((read_gap < 30000)); then
-    check_failed "join-late-over-read: the step first read a line of the meeting ${read_gap:-at no known time} ms after the unit stored it, not 30 s or more, so the case did not widen the gap it controls"
+  measured=$(pointer_ms join-late-over-read FAIL "A's first pointer reached A")
+  if [[ ! $measured =~ ^[0-9]+$ ]] || ((measured < 110000)); then
+    check_failed "join-late-over-read: the step did not fail A's first pointer at 110 s or more after the stored line: ${measured:-no FAIL with a time}"
+  fi
+  expect_line join-late-over-read "ms after the unit stored the meeting's first line, later than the 90 s R3 gives it"
+  expect_no_line join-late-over-read "PASS: agent-join: A's first pointer reached A"
+  # The control's own control: the step read no line of the meeting for those 30 s, so the gap it
+  # controls was there (first-read-gap, which the fake writes at that read).
+  gap=$(awk 'NR == 1' "$root/join-late-over-read/state/first-read-gap-echo-1" 2>/dev/null)
+  if [[ ! $gap =~ ^[0-9]+$ ]] || ((gap < 30000)); then
+    check_failed "join-late-over-read: the step first read a line of the meeting ${gap:-at no known time} ms after the unit stored it, not 30 s or more, so the case did not widen the gap it controls"
   fi
   expect_no_words join-late-over-read
-  # Two lines of A match the late pointer: the step fails and judges neither, though both show
-  # more than 15 s in Envoy, so a step that picked one would pass this unit.
-  expect_rc join-late-overlap 1
-  expect_line join-late-overlap "FAIL: agent-join: A's first pointer: 2 pointer_round lines of A (probe-session-1) are of a round that was running when it came, so which round sent it is not known and the step judges none of them"
-  expect_no_line join-late-overlap "PASS: agent-join: A's first pointer reached A "
-  # join-late-fast's unit at a 20 s interval: the same late pointer that fails at the shipped 60 s
-  # is UNKNOWN here, naming the interval, and neither a FAIL nor a PASS.
+  # join-late-over's unit at a 20 s interval: the late pointer that fails at the shipped 60 s is
+  # UNKNOWN here, naming the interval and the bound, and neither a FAIL nor a PASS.
   expect_rc join-late-interval 2
   expect_line join-late-interval "UNKNOWN: agent-join: the unit's pointer interval (voice.join_pointer_interval) is 20s"
-  expect_line join-late-interval "R3 states its bound of 75 s, or 90 s when Envoy is slow, at 60s, and that bound is UNKNOWN on this unit"
+  expect_line join-late-interval "R3 states its bound of 90 s at 60s, and that bound is UNKNOWN on this unit"
   expect_no_line join-late-interval 'FAIL: '
-  expect_no_line join-late-interval "PASS: agent-join: A's first pointer reached A "
-  expect_no_words join-late-interval
-  # A line whose registry read and sends are longer than its whole round: its times are not one
-  # round's, so the step judges none of them.
-  expect_rc join-late-bad-times 1
-  expect_line join-late-bad-times "FAIL: agent-join: A's first pointer: the pointer_round line of the round that sent it gives a registry read and sends of 17000 ms, longer than its whole round of 16000 ms"
-  expect_no_line join-late-bad-times "PASS: agent-join: A's first pointer reached A "
-  # The round that sent the late pointer counts 0 pointers, Envoy having taken 17 s and not
-  # accepted its send: the pointer still reached A, and the line still shows Envoy slow, so it
-  # stands. A quiet round of A 40 s earlier, also with 0 pointers, is outside its window.
-  expect_rc join-late-zero 0
-  expect_line join-late-zero "PASS: agent-join: A's first pointer reached A "
-  expect_line join-late-zero "spent 17000 ms in Envoy (registry read 9000 ms, sends 8000 ms, of a 17500 ms round): more than the 15 s R3 gives Envoy, so it was in time"
-  # An agent that stamps no arrival time: the step read the pointer after the 75 s R3 gives it and
-  # cannot say when it came, so it judges nothing.
-  expect_rc join-late-nostamp 2
-  expect_line join-late-nostamp "UNKNOWN: agent-join: A's first pointer carries no time of its arrival (at_mono_ns)"
-  expect_no_line join-late-nostamp "PASS: agent-join: A's first pointer reached A "
-  expect_no_line join-late-nostamp 'FAIL: '
+  expect_no_line join-late-interval 'PERSON: This step records the room'
+  # An agent that stamps no CLOCK_MONOTONIC reading on what it receives: the step cannot show that
+  # the wall clock held still between the line and the pointer, so it measures nothing.
+  expect_rc join-nostamp 2
+  expect_line join-nostamp "UNKNOWN: agent-join: A's first pointer, or A's registration, carries no CLOCK_MONOTONIC reading beside its wall time (at_mono_ns)"
+  expect_no_line join-nostamp "PASS: agent-join: A's first pointer reached A"
+  expect_no_line join-nostamp 'FAIL: '
+  # The Pi's wall clock steps 1 s just after the first line: the time from that line to A's first
+  # pointer is 1 s too long, and the step says why it judges nothing.
+  expect_rc join-wall-step 2
+  expect_line join-wall-step "UNKNOWN: agent-join: the Pi's wall clock moved "
+  expect_line join-wall-step " ms against CLOCK_MONOTONIC between A's registration and A's first pointer, more than the 500 ms a slew moves it"
+  expect_no_line join-wall-step "PASS: agent-join: A's first pointer reached A"
+  expect_no_line join-wall-step 'FAIL: '
+  [[ -s $root/join-wall-step/state/realtime-step-at ]] || check_failed 'join-wall-step: the fake never stepped its wall clock'
+  expect_no_words join-wall-step
   # No case prints a word of the meeting, restarts the unit or writes .env, and each leaves the
   # saved capture state as it found it.
   for name in join join-drive-refuses "${join_scenarios[@]/#/join-}"; do
@@ -8626,7 +8540,7 @@ check_agent_join_cases() {
 # one left at 0.25), as the write-acts cases read the same voice record. It runs voice_part_jobs[2]
 # at once: once writes ran at once, the part took 146 s at 5, green, on a 24-CPU machine under a load
 # of about 42 (2026-12-21). It holds the agent-join section too, whose cases wait through the
-# step's 75 s windows and compute almost nothing, and whose part had the most room: this part took
+# step's 90 s windows and compute almost nothing, and whose part had the most room: this part took
 # 146 s against the 40 minutes the job allows.
 # GW_TEST_JOBS overrides either.
 readonly sections=(follow-up early-ack steps cancel write-acts delivery ask-agent send-state agent-join)
