@@ -2064,11 +2064,7 @@ type recordRead struct {
 }
 
 // readRecordLocked reads the rows of recorder session sessionID in the write
-// queue: after each write that the loop queued before, and before each later
-// one. look, if any, gets the rows there too, with l.mu held, since only the
-// queue gives a row its ID, unless the read fails. When sessionID is empty or
-// there is no recorder, the read has no rows and is done at once, with look run
-// now: the voice does not wait for the queue.
+// queue (readQueued), for what tells tk's voice its held results.
 //
 // A decision can split a row, which is two writes with words missing from the
 // record between them. When it moves words to the exchange of a later reply
@@ -2090,6 +2086,16 @@ func (l *Loop) readRecordLocked(tk *talk, sessionID string, look func(items []st
 			}
 		}
 	}
+	return l.readQueued(sessionID, look)
+}
+
+// readQueued reads the rows of recorder session sessionID in the write queue:
+// after each write that the loop queued before, and before each later one.
+// look, if any, gets the rows there too, with l.mu held, since only the queue
+// gives a row its ID, unless the read fails. When sessionID is empty or there
+// is no recorder, the read has no rows and is done at once, with look run now,
+// so that nothing waits for the queue; a caller that gives look holds l.mu then.
+func (l *Loop) readQueued(sessionID string, look func(items []storage.VoiceItem)) *recordRead {
 	read := &recordRead{done: make(chan struct{})}
 	rec := l.cfg.Recorder
 	if rec == nil || sessionID == "" {
@@ -2755,10 +2761,15 @@ func (l *Loop) refusedRowLocked(tk *talk, ex *loopExchange, call *tools.Call, wh
 	l.exTimingLocked(ex, "function_call", monoclock.Now(), "name", call.Name)
 }
 
-// startCallLocked records c and runs it on the function set.
+// startCallLocked records c and runs it on the function set. With a recorder,
+// c reads the record as a wake does (recordOfCall); without one the loop writes
+// no record, and the function set reads its own store.
 func (l *Loop) startCallLocked(c *loopCall) {
 	ex := c.ex
 	c.call.SessionID, c.call.Exchange = ex.sessionID, ex.n
+	if l.cfg.Recorder != nil {
+		c.call.Record = l.recordOfCall(ex.sessionID)
+	}
 	c.row = &loopRow{}
 	status := rowRunning
 	if c.cancelled {
@@ -2782,6 +2793,30 @@ func (l *Loop) startCallLocked(c *loopCall) {
 		defer l.unlock()
 		l.resultLocked(c, r)
 	})
+}
+
+// recordOfCall reads the rows of recorder session sessionID for a function
+// call (tools.Call.Record) where what tells a voice its held results reads
+// them, in the write queue (readQueued), so that wispr_state lists what a wake
+// tells the voice. It writes nothing first: a piece that still waits for its
+// settle (loopSaidSettle) is in no record yet, and a wake writes what waits
+// when it comes, before any later call reads. It waits until the read is done
+// or ctx ends: a queue that a slow store holds still keeps the call no longer
+// than the call runs, and a read that did not run returns ctx's error, not an
+// empty record. It takes no lock, and the queue runs only the store's read for
+// it; it must run where waiting for the queue cannot wait for itself: on the
+// call's own goroutine (startCallLocked), not under l.mu, which effects take,
+// and not on the queue.
+func (l *Loop) recordOfCall(sessionID string) func(context.Context) ([]storage.VoiceItem, error) {
+	return func(ctx context.Context) ([]storage.VoiceItem, error) {
+		read := l.readQueued(sessionID, nil)
+		select {
+		case <-read.done:
+			return read.items, read.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 }
 
 // resultLocked takes c's result: its row reads it, and its voice is
