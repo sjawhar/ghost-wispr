@@ -2,6 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -307,5 +311,67 @@ func TestTheAppsDeleteRunnerWarnsNoRetryFailureWhileAnotherAttemptTranscribes(t 
 	}
 	if len(warned) != 0 {
 		t.Errorf("while another attempt was transcribing, the Retry's restore failure put %v on /api/status; want no Retry warning", warnings.List())
+	}
+}
+
+// refiningFinisher is a kept recordings refiner on a unit that refines its
+// recordings, whose refinement returns err.
+type refiningFinisher struct{ err error }
+
+func (refiningFinisher) RefinesRecordings() bool { return true }
+func (f refiningFinisher) RefineSession(context.Context, string, string, time.Time) error {
+	return f.err
+}
+
+// TestASupersededRefinementOfAKeptRecordingLogsNoFailure fails if the kept
+// recordings pass logs that the recording it saved for a session is not
+// refined when its refinement gave way to a newer attempt at it
+// (session.ErrRefinementSuperseded, wrapped): the newer attempt refines the
+// session, and its outcome stands (keptRecordings.refine). The control: a
+// refinement that failed otherwise is still logged as not refined.
+func TestASupersededRefinementOfAKeptRecordingLogsNoFailure(t *testing.T) {
+	keepDefaultLogger(t)
+	logged := &cliOutput{}
+	log.SetOutput(logged)
+	slog.SetDefault(slog.New(slog.NewTextHandler(logged, nil)))
+	started := time.Date(2026, 11, 20, 8, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name, id   string
+		err        error
+		superseded bool
+	}{
+		{name: "a newer attempt refines the session", id: "20261120080011", err: fmt.Errorf("refine session: %w", session.ErrRefinementSuperseded), superseded: true},
+		{name: "control: the refinement failed", id: "20261120080012", err: errors.New("synthetic failure of the batch transcription")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			notRefined := "the recording saved for session " + tc.id + " is not refined"
+			gaveWay := "gave way to a newer attempt"
+			(&keptRecordings{finish: refiningFinisher{err: tc.err}}).refine(&storage.Session{ID: tc.id, StartedAt: started}, filepath.Join(t.TempDir(), tc.id+".mp3"))
+			// refine logs from its own goroutine: wait for either line.
+			var lines string
+			for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+				lines = ""
+				for _, line := range strings.Split(logged.String(), "\n") {
+					if strings.Contains(line, tc.id) {
+						lines += line + "\n"
+					}
+				}
+				if strings.Contains(lines, notRefined) || strings.Contains(lines, gaveWay) {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("the pass logged nothing of session %s's refinement within 10 s", tc.id)
+				}
+			}
+			if tc.superseded {
+				if strings.Contains(lines, notRefined) || !strings.Contains(lines, gaveWay) {
+					t.Errorf("for a refinement that gave way to a newer attempt the pass logged %q; want that a newer attempt refines the session, and no failure", lines)
+				}
+				return
+			}
+			if !strings.Contains(lines, notRefined) || strings.Contains(lines, gaveWay) {
+				t.Errorf("control: for a refinement that failed the pass logged %q; want %q", lines, notRefined)
+			}
+		})
 	}
 }
