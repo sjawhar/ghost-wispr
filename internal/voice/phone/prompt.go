@@ -425,6 +425,13 @@ func (c *Call) judge(p *heldProposal, u utterance) {
 // decide acts on v, the verdict on Sami's answer to the prompt of proposal
 // p (Functions.answered), and tells the voice what came of it.
 func (c *Call) decide(p *heldProposal, v *yesVerdict) {
+	// Stamped before the proposal can leave, so the voice's transcript of
+	// the same words, however soon it comes, finds it (watchTurn).
+	if v.kind != answerNone {
+		c.mu.Lock()
+		c.tookAnswer = time.Now()
+		c.mu.Unlock()
+	}
 	out := c.cfg.Functions.answered(c.fc.key, p.id, p.prompt, v)
 	if out.committed != "" {
 		if a, ok := c.cfg.Functions.turnActOf(out.committed); ok {

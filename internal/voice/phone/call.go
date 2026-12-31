@@ -210,7 +210,8 @@ type Call struct {
 	// are the turn's, to arm it again. answeredAt is when the voice's speech
 	// last began: a watch line still waiting to play then is skipped.
 	// madeUp is the newest speech that said a proposal the program never
-	// made (checkMadeUp).
+	// made (checkMadeUp). tookAnswer is when the program last took words
+	// of Sami's as his answer to a prompt (Call.decide).
 	watch      *time.Timer
 	watchGen   uint64
 	watchCalls map[string]bool
@@ -219,6 +220,7 @@ type Call struct {
 	watchWait  time.Duration
 	answeredAt time.Time
 	madeUp     uint64
+	tookAnswer time.Time
 	turnAt     time.Time // when the watch last took a turn of Sami's
 	firstAudio bool
 	closed     bool
@@ -739,6 +741,12 @@ const (
 	watchOther   = 6 * time.Second
 )
 
+// answerHeardLag is how long after the program took Sami's answer to a
+// prompt, on its own speech-to-text, the voice's transcript of the same
+// words may come (watchTurn). In the round 9 smoke call it came 290 ms
+// after; the voice ends a turn on its own silence rule.
+const answerHeardLag = 3 * time.Second
+
 // watchTurn arms the watch on text, a turn of Sami's judged no echo: if no
 // speech of the voice's begins and no line of the program's starts before
 // it ends (a call holds it until its result was given: releaseWatch),
@@ -761,6 +769,18 @@ func (c *Call) watchTurn(text string) {
 		kind, wait = turnYes, watchNothing
 	case plainNo(text) && !fns.Queue().Queued():
 		kind, wait = turnNo, watchNothing
+	}
+	// The program took a plain yes or no as Sami's answer itself, and its
+	// line answers it (Call.decide). The voice's transcript of the same
+	// words can come after that line began, with nothing left waiting:
+	// without this, "Nothing is waiting for a yes." followed "Approved."
+	// (the round 9 smoke call).
+	c.mu.Lock()
+	taken := (plainYes(text, anyVerbs) || plainNo(text)) && time.Since(c.tookAnswer) < answerHeardLag
+	c.mu.Unlock()
+	if taken {
+		c.cfg.Audit.Write("", "turn_watch_held", map[string]any{"text": text, "kind": kind, "why": "the program took these words as Sami's answer, and its line answers them"})
+		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
