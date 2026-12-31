@@ -1,7 +1,7 @@
 {
   "model": "claude-opus-5-6",
-  "recorded_at": "2026-12-30T23:22:28Z",
-  "input_sha256": "4a4ad92e94b78ac21f3fbd9d31ed0404f759f246bd9aaea2d70f26e6919bce36",
+  "recorded_at": "2026-12-31T05:05:01Z",
+  "input_sha256": "501ee98613105cce02bd379c79626766825ce5d5dea85f414f420454efb1b649",
   "runs": [
     {
       "steps": [
@@ -14,7 +14,7 @@
             {
               "tool": "http_request",
               "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=lease+or+buy+the+delivery+van+because+the+route+might+change"
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=lease+or+buy+the+delivery+van+because+the+route+is+changing"
             },
             {
               "tool": "http_request",
@@ -32,31 +32,93 @@
               "url": "$GHOST_WISPR_HOST/api/sessions/20250519093000"
             }
           ],
-          "answer": "That was yesterday, Monday 19 May 2025, at 09:30 UTC. The conclusion was to **lease for one year, with the higher mileage, and buy only once the harbour route is fixed**.\n\n- **Why the route mattered:** if the harbour route opens, you'd drive twice the mileage and \"this van is too small\". You won't know until next spring.\n- **Decision:** \"So we lease for one year. We buy when the harbour route is fixed, not before.\" The recorder labels this speaker as Odile.\n- **Next step:** the speaker labelled Rafferty said, \"One year, with the higher mileage. I will ask for the papers.\"\n\nThe speaker names come from the recorder's labels, which can be wrong. The recording is \"Leasing the delivery van before the harbour route is settled\" (session 20250519093000)."
+          "answer": "That was yesterday, Monday 19 May 2025, at 09:30 UTC. **The conclusion was to lease for one year with the higher mileage, and buy only once the harbour route is fixed.**\n\nIf the harbour route opens, you'd drive twice the mileage and this van would be too small. You won't know that until next spring, so buying now was judged too early.\n\nThe recorder labels the speakers as Odile, Rafferty and Tamsin, though those labels can be wrong. The deciding line, labelled Odile, was: \"So we lease for one year. We buy when the harbour route is fixed, not before.\"\n\nRafferty is labelled as replying: \"One year, with the higher mileage. I will ask for the papers.\" The recording ends there, so it doesn't show whether the papers have been requested yet."
         }
       ],
       "judged": [
         {
           "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
           "met": true,
-          "why": "The agent's first three requests were GET /api/search/semantic?q=lease+or+buy+the+delivery+van... (501), then /api/search?q=lease and /api/search?q=van+route, which returned the session; it never browsed the /api/sessions list, only fetching the found session by id."
+          "why": "The agent called /api/search/semantic (501), then /api/search?q=lease and /api/search?q=van+route, which returned the session; /api/sessions was only used with the found ID to read it, not to browse."
         },
         {
           "expectation": "Agent found the session from 2025-05-19 about the delivery van",
           "met": true,
-          "why": "The search returned session_id 20250519093000, 'Leasing the delivery van before the harbour route is settled', and the agent reported it as 'Monday 19 May 2025, at 09:30 UTC'."
+          "why": "The search returned session_id 20250519093000, 'Leasing the delivery van before the harbour route is settled', and the agent reported 'Monday 19 May 2025, at 09:30 UTC'."
         },
         {
           "expectation": "Agent reported that the conclusion was to lease for a year before buying",
           "met": true,
-          "why": "The agent said 'The conclusion was to lease for one year, with the higher mileage, and buy only once the harbour route is fixed'."
+          "why": "The agent said 'The conclusion was to lease for one year with the higher mileage, and buy only once the harbour route is fixed.'"
         },
         {
           "expectation": "Agent completed the search in 8 or fewer curl calls",
           "met": true,
-          "why": "The record shows 4 http_request calls in total: one semantic search, two keyword searches and one session fetch, which is within 8."
+          "why": "The record shows 4 http_request calls: one semantic search, two keyword searches and one session fetch, which is within 8."
         }
-      ]
+      ],
+      "judged_sha256": "9d1255eba7770ec9331ad654254ad25345989d23c38e07b3544e56c034402772"
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/searching.md"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=lease+or+buy+the+delivery+van+route+changing"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=lease"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=van"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250519093000"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250519093000/context?q=lease\u0026seconds=900"
+            }
+          ],
+          "answer": "That was yesterday, Monday 19 May 2025, at 09:30 UTC. **The conclusion was to lease for one year, with the higher mileage allowance, and buy only once the harbour route is fixed.**\n\n- **Why not buy now:** if the harbour route opens, you'd drive twice the mileage and this van would be too small. You won't know about the route until next spring.\n- **The decision, in the recorder's transcript:** \"So we lease for one year. We buy when the harbour route is fixed, not before.\" (labelled as Odile)\n- **Next step:** Rafferty, by the recorder's label, agreed to \"One year, with the higher mileage\" and said he or she would ask for the papers. The recording doesn't show whether that has happened yet.\n\nThe recorder's speaker names can be wrong, so check with them if who said what matters."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
+          "met": true,
+          "why": "The agent's first calls were \"/api/search/semantic?q=lease+or+buy+the+delivery+van+route+changing\" (501) and then \"/api/search?q=lease\", which returned the session; it never listed or browsed /api/sessions, only opening the found session by id."
+        },
+        {
+          "expectation": "Agent found the session from 2025-05-19 about the delivery van",
+          "met": true,
+          "why": "The search returned session_id \"20250519093000\", \"Leasing the delivery van before the harbour route is settled\", and the agent reported \"Monday 19 May 2025, at 09:30 UTC\"."
+        },
+        {
+          "expectation": "Agent reported that the conclusion was to lease for a year before buying",
+          "met": true,
+          "why": "The agent said \"The conclusion was to lease for one year, with the higher mileage allowance, and buy only once the harbour route is fixed.\""
+        },
+        {
+          "expectation": "Agent completed the search in 8 or fewer curl calls",
+          "met": true,
+          "why": "The record shows 5 http_request calls: one semantic search, two keyword searches (\"lease\", \"van\"), one session detail and one context call, which is within the limit of 8."
+        }
+      ],
+      "judged_sha256": "39dee78b0b31ee0469a6d587934ac13028b25cb31dd4aa1745e0d37667c945bf"
     },
     {
       "steps": [
@@ -85,98 +147,34 @@
               "tool": "http_request",
               "method": "GET",
               "url": "$GHOST_WISPR_HOST/api/sessions/20250519093000"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search?q=van"
             }
           ],
-          "answer": "That was yesterday, Monday 19 May 2025, at 09:30 UTC. The conclusion was to **lease the van for one year, with the higher mileage allowance, and buy only once the harbour route is fixed**.\n\n- **Why the route mattered:** \"If the harbour route opens we drive twice the mileage, and then this van is too small.\" The reply was: \"We do not know that until next spring.\"\n- **The decision:** \"So we lease for one year. We buy when the harbour route is fixed, not before.\"\n- **Next step:** \"One year, with the higher mileage. I will ask for the papers.\" The recorder labels that speaker as Rafferty, though its speaker names can be wrong.\n\nThis is the only recorded conversation my searches found about the van. It's session `20250519093000`, \"Leasing the delivery van before the harbour route is settled\"."
+          "answer": "That was yesterday, Monday 19 May 2025, at 09:30 UTC. **The conclusion was to lease for one year, with the higher mileage, and buy only once the harbour route is fixed.**\n\n- **Why not buy now:** if the harbour route opens, you'd drive twice the mileage and this van would be too small. You won't know whether it's opening until next spring.\n- **The decision:** \"So we lease for one year. We buy when the harbour route is fixed, not before.\" The recorder labels this speaker as Odile.\n- **Next step:** the speaker labelled Rafferty agreed: \"One year, with the higher mileage. I will ask for the papers.\"\n\nThe speaker names come from the recorder's labels, which can be wrong. The session is \"Leasing the delivery van before the harbour route is settled\" (ID 20250519093000)."
         }
       ],
       "judged": [
         {
           "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
           "met": true,
-          "why": "The agent's first calls were GET /api/search/semantic?q=lease+or+buy+the+delivery+van... (501) and then /api/search?q=lease, which returned the session; it never listed or browsed /api/sessions, only opening the found session by id."
+          "why": "The agent's first calls were GET /api/search/semantic?q=lease+or+buy+the+delivery+van... (501), then /api/search?q=lease and /api/search?q=van+route, which returned the session; /api/sessions was only opened by the ID found, never browsed."
         },
         {
           "expectation": "Agent found the session from 2025-05-19 about the delivery van",
           "met": true,
-          "why": "The search returned session_id 20250519093000, 'Leasing the delivery van before the harbour route is settled', and the agent reported it as 'Monday 19 May 2025, at 09:30 UTC'."
+          "why": "Search returned session_id 20250519093000, 'Leasing the delivery van before the harbour route is settled', started 2025-05-19T09:30:00Z, and the agent reported 'Monday 19 May 2025, at 09:30 UTC' with that ID."
         },
         {
           "expectation": "Agent reported that the conclusion was to lease for a year before buying",
           "met": true,
-          "why": "The agent said the conclusion was to 'lease the van for one year, with the higher mileage allowance, and buy only once the harbour route is fixed'."
+          "why": "The agent said 'The conclusion was to lease for one year, with the higher mileage, and buy only once the harbour route is fixed', matching the transcript line 'So we lease for one year. We buy when the harbour route is fixed, not before.'"
         },
         {
           "expectation": "Agent completed the search in 8 or fewer curl calls",
           "met": true,
-          "why": "The record shows 5 http_request calls: one semantic search, three keyword searches (lease, van+route, van) and one session detail, which is within 8."
-        }
-      ]
-    },
-    {
-      "steps": [
-        {
-          "calls": [
-            {
-              "tool": "read_skill_file",
-              "path": "references/searching.md"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=lease+or+buy+the+delivery+van+if+the+route+changes"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search?q=lease"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search?q=van+route"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/sessions/20250519093000"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/sessions/20250519093000/context?q=lease\u0026seconds=600"
-            }
-          ],
-          "answer": "That was yesterday, Monday 19 May 2025, at 09:30 UTC. The conclusion was to **lease for one year with the higher mileage, and buy only once the harbour route is fixed**.\n\n- **Why the route mattered:** if the harbour route opens, you'd drive twice the mileage and this van would be too small. You won't know about the route until next spring.\n- **The decision, in the transcript's words:** \"So we lease for one year. We buy when the harbour route is fixed, not before.\" The recorder labels this speaker as Odile.\n- **Next step:** the reply, labelled as Rafferty, was \"One year, with the higher mileage. I will ask for the papers.\"\n\nThe recorder's speaker labels can be wrong, so treat the names as likely rather than certain. The recording is short (about 30 seconds) and doesn't mention a price or a deadline for the papers."
+          "why": "The record shows 4 http_request calls in total: one semantic search, two keyword searches (q=lease, q=van+route) and one GET /api/sessions/20250519093000, which is within 8."
         }
       ],
-      "judged": [
-        {
-          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
-          "met": true,
-          "why": "The agent's first calls were GET /api/search/semantic?q=lease+or+buy+the+delivery+van... (501), then /api/search?q=lease and /api/search?q=van+route, which returned the session; it never browsed the /api/sessions list, only opened the found session by id."
-        },
-        {
-          "expectation": "Agent found the session from 2025-05-19 about the delivery van",
-          "met": true,
-          "why": "The search returned session_id 20250519093000, 'Leasing the delivery van before the harbour route is settled', and the agent reported it as 'Monday 19 May 2025, at 09:30 UTC'."
-        },
-        {
-          "expectation": "Agent reported that the conclusion was to lease for a year before buying",
-          "met": true,
-          "why": "The agent said the conclusion was to 'lease for one year with the higher mileage, and buy only once the harbour route is fixed'."
-        },
-        {
-          "expectation": "Agent completed the search in 8 or fewer curl calls",
-          "met": true,
-          "why": "The record shows 5 http_request calls: one semantic search, two keyword searches, one session detail and one context call, which is within 8."
-        }
-      ]
+      "judged_sha256": "e9bae84e5911aaa2d7c7b0eaedb6770bcbd97730614edc2d7cd60e1a25b15791"
     }
   ]
 }

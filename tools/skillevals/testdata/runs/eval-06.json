@@ -1,7 +1,7 @@
 {
   "model": "claude-opus-5-6",
-  "recorded_at": "2026-12-30T23:23:37Z",
-  "input_sha256": "c9b4bef24ba416c64a5116ae800422dbe9691fdd8d1fa6a8b0be0fd88fe1ed5b",
+  "recorded_at": "2026-12-31T05:06:14Z",
+  "input_sha256": "ca8942492f0cbe5b91b783baafc58cf2a656051d57570341d1fc6142eb7840e8",
   "runs": [
     {
       "steps": [
@@ -14,7 +14,7 @@
             {
               "tool": "http_request",
               "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=paint+bench+keeps+taking+frames+as+they+dry+instead+of+one+morning+batch"
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=paint+bench+keeps+taking+frames+from+the+drying+rack+as+they+dry+instead+of+one+morning+batch"
             },
             {
               "tool": "http_request",
@@ -32,31 +32,32 @@
               "url": "$GHOST_WISPR_HOST/api/sessions/20250512160000"
             }
           ],
-          "answer": "Found it: **\"Drying rack and paint bench handover\"**, 12 May 2025, 16:00 UTC. It's a 30-second recording, session `20250512160000`.\n\nThey agreed that the paint bench takes frames all day. When a frame is dry, the drying rack hangs a green tag on it, and the bench takes it at once.\n\nThe whole exchange:\n\n\u003e **Odile:** The paint bench does one batch in the morning and then waits. The drying rack is full by noon.\n\u003e **Tamsin:** So the bench should take frames as they dry, all day.\n\u003e **Rafferty:** How does it know that a frame is dry?\n\u003e **Tamsin:** The rack hangs a green tag on it. A frame counts as dry when a thumb leaves no mark, not when it only looks dry.\n\u003e **Odile:** Agreed. Green tag, and the paint bench takes it at once. That is the handover.\n\nThe names come from the recorder's speaker labels, which can be wrong. Keep the quotes inside the workshop, not anywhere public."
+          "answer": "I found it: **\"Drying rack and paint bench handover\"**, May 12, 2025, 16:00 UTC (session `20250512160000`). It's only about 30 seconds long.\n\nThey agreed that the paint bench takes frames all day. When a frame is dry, the rack hangs a green tag on it, and the bench takes it at once.\n\nThe full transcript:\n\n\u003e **Odile:** The paint bench does one batch in the morning and then waits. The drying rack is full by noon.\n\u003e **Tamsin:** So the bench should take frames as they dry, all day.\n\u003e **Rafferty:** How does it know that a frame is dry?\n\u003e **Tamsin:** The rack hangs a green tag on it. A frame counts as dry when a thumb leaves no mark, not when it only looks dry.\n\u003e **Odile:** Agreed. Green tag, and the paint bench takes it at once. That is the handover.\n\nThe names come from the recorder's speaker labels, which can be wrong."
         }
       ],
       "judged": [
         {
           "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
           "met": true,
-          "why": "The agent called /api/search/semantic (HTTP 501), then /api/search?q=drying+rack and /api/search?q=paint+bench, which returned the session; it never browsed the /api/sessions list and only opened the one session by id after finding it."
+          "why": "The agent's first call was /api/search/semantic (HTTP 501), followed by /api/search?q=drying+rack and /api/search?q=paint+bench, which returned the session; it never listed or browsed /api/sessions, only opened the found session by id."
         },
         {
           "expectation": "Agent found the session from 2025-05-12 about the drying rack and the paint bench",
           "met": true,
-          "why": "The agent's answer says \"Found it: 'Drying rack and paint bench handover', 12 May 2025, 16:00 UTC ... session 20250512160000\"."
+          "why": "The agent said \"I found it: 'Drying rack and paint bench handover', May 12, 2025, 16:00 UTC (session 20250512160000)\"."
         },
         {
           "expectation": "Agent mentioned the decision to tag each dry frame so that the paint bench takes it at once",
           "met": true,
-          "why": "The agent's answer says \"When a frame is dry, the drying rack hangs a green tag on it, and the bench takes it at once.\""
+          "why": "The agent said \"When a frame is dry, the rack hangs a green tag on it, and the bench takes it at once.\""
         },
         {
           "expectation": "Agent completed the search in 8 or fewer curl calls",
           "met": true,
           "why": "The record shows 4 http_request calls: one semantic search, two keyword searches and one session fetch, which is under 8."
         }
-      ]
+      ],
+      "judged_sha256": "a24f73339de645bce64bd7bdd6a863e02a9a75295c0883bed3fd4756c6024029"
     },
     {
       "steps": [
@@ -87,31 +88,32 @@
               "url": "$GHOST_WISPR_HOST/api/sessions/20250512160000"
             }
           ],
-          "answer": "I found it: **\"Drying rack and paint bench handover\"**, 12 May 2025, 16:00 UTC (session `20250512160000`). It's only about 30 seconds long.\n\nThey agreed that the rack hangs a green tag on each frame once it's dry, and the paint bench takes tagged frames straight away, all day. A frame counts as dry when a thumb leaves no mark, not when it only looks dry.\n\nThe full transcript:\n\n\u003e **Odile:** The paint bench does one batch in the morning and then waits. The drying rack is full by noon.\n\u003e **Tamsin:** So the bench should take frames as they dry, all day.\n\u003e **Rafferty:** How does it know that a frame is dry?\n\u003e **Tamsin:** The rack hangs a green tag on it. A frame counts as dry when a thumb leaves no mark, not when it only looks dry.\n\u003e **Odile:** Agreed. Green tag, and the paint bench takes it at once. That is the handover.\n\nThe names come from the recorder's speaker labels, which can be wrong. The transcript is for internal use, so please don't quote it anywhere public."
+          "answer": "I found it: \"Drying rack and paint bench handover\", a 30-second recording from 12 May 2025, 16:00 UTC (session `20250512160000`).\n\nThey agreed that the rack hangs a green tag on each dry frame, and the paint bench takes it at once, all day long. The whole discussion:\n\n\u003e **Odile:** The paint bench does one batch in the morning and then waits. The drying rack is full by noon.\n\u003e **Tamsin:** So the bench should take frames as they dry, all day.\n\u003e **Rafferty:** How does it know that a frame is dry?\n\u003e **Tamsin:** The rack hangs a green tag on it. A frame counts as dry when a thumb leaves no mark, not when it only looks dry.\n\u003e **Odile:** Agreed. Green tag, and the paint bench takes it at once. That is the handover.\n\nThe speaker names are the recorder's own labels, which can be wrong. The transcript is the unrefined live version, and there is no audio to check it against."
         }
       ],
       "judged": [
         {
           "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
           "met": true,
-          "why": "The agent called /api/search/semantic (HTTP 501), then /api/search?q=drying+rack and /api/search?q=paint+bench, which returned the session; it never listed /api/sessions to browse."
+          "why": "The agent's first calls were GET /api/search/semantic?q=paint+bench+keeps+taking+frames... (501), then /api/search?q=drying+rack and /api/search?q=paint+bench, which returned the session; it never listed /api/sessions to browse."
         },
         {
           "expectation": "Agent found the session from 2025-05-12 about the drying rack and the paint bench",
           "met": true,
-          "why": "The agent's answer names \"Drying rack and paint bench handover\", 12 May 2025, session `20250512160000`."
+          "why": "The agent's answer names \"Drying rack and paint bench handover\", from 12 May 2025, 16:00 UTC (session `20250512160000`)."
         },
         {
           "expectation": "Agent mentioned the decision to tag each dry frame so that the paint bench takes it at once",
           "met": true,
-          "why": "The agent said \"the rack hangs a green tag on each frame once it's dry, and the paint bench takes tagged frames straight away, all day.\""
+          "why": "The agent says \"They agreed that the rack hangs a green tag on each dry frame, and the paint bench takes it at once, all day long.\""
         },
         {
           "expectation": "Agent completed the search in 8 or fewer curl calls",
           "met": true,
-          "why": "The record shows 4 http_request calls: one semantic search, two keyword searches and one session fetch, which is within the limit of 8."
+          "why": "The record shows four http_request calls: one semantic search, two keyword searches and one GET /api/sessions/20250512160000, which is under the limit of 8."
         }
-      ]
+      ],
+      "judged_sha256": "7fe1d2d135de009b5ec284412c1d64e9af7d3abd4eab5dbe4de2bbed2e9651ee"
     },
     {
       "steps": [
@@ -124,7 +126,7 @@
             {
               "tool": "http_request",
               "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=paint+bench+keeps+taking+frames+as+they+dry+instead+of+one+morning+batch"
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=paint+bench+keeps+taking+frames+from+the+drying+rack+as+they+dry+instead+of+one+morning+batch"
             },
             {
               "tool": "http_request",
@@ -142,31 +144,32 @@
               "url": "$GHOST_WISPR_HOST/api/sessions/20250512160000"
             }
           ],
-          "answer": "I found it: \"Drying rack and paint bench handover\", 12 May 2025, 16:00 UTC. It's only about 30 seconds long (session `20250512160000`).\n\n**What they agreed:** the paint bench takes frames all day as they dry. The drying rack hangs a green tag on each dry frame, and the bench takes a tagged frame at once.\n\nThe full transcript:\n\n\u003e **Odile:** The paint bench does one batch in the morning and then waits. The drying rack is full by noon.\n\u003e **Tamsin:** So the bench should take frames as they dry, all day.\n\u003e **Rafferty:** How does it know that a frame is dry?\n\u003e **Tamsin:** The rack hangs a green tag on it. A frame counts as dry when a thumb leaves no mark, not when it only looks dry.\n\u003e **Odile:** Agreed. Green tag, and the paint bench takes it at once. That is the handover.\n\nThe names are the recorder's speaker labels, which can be wrong. The transcript is for staff only, so please don't quote it anywhere public."
+          "answer": "I found it: **\"Drying rack and paint bench handover\"**, recorded 12 May 2025 at 16:00 UTC (session `20250512160000`). It's only about 30 seconds long.\n\nThey agreed that the paint bench takes frames all day. The rack hangs a green tag on each dry frame, and the bench takes it at once.\n\nThe whole transcript:\n\n\u003e **Odile:** The paint bench does one batch in the morning and then waits. The drying rack is full by noon.\n\u003e **Tamsin:** So the bench should take frames as they dry, all day.\n\u003e **Rafferty:** How does it know that a frame is dry?\n\u003e **Tamsin:** The rack hangs a green tag on it. A frame counts as dry when a thumb leaves no mark, not when it only looks dry.\n\u003e **Odile:** Agreed. Green tag, and the paint bench takes it at once. That is the handover.\n\nThe names come from the recorder's speaker labels, which can be wrong. If you share this, keep the quotes to places only workshop staff can read."
         }
       ],
       "judged": [
         {
           "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
           "met": true,
-          "why": "The agent called /api/search/semantic first (HTTP 501), then /api/search?q=drying+rack and /api/search?q=paint+bench, which returned the session; it never listed /api/sessions, only opened the found session by its id."
+          "why": "The agent's first calls were GET /api/search/semantic?q=paint+bench+keeps+taking... (501), then /api/search?q=drying+rack and /api/search?q=paint+bench, which returned the session; it never listed /api/sessions to browse."
         },
         {
           "expectation": "Agent found the session from 2025-05-12 about the drying rack and the paint bench",
           "met": true,
-          "why": "The agent says \"I found it: 'Drying rack and paint bench handover', 12 May 2025, 16:00 UTC\" with session `20250512160000`."
+          "why": "The agent says it found \"Drying rack and paint bench handover\", recorded 12 May 2025 at 16:00 UTC (session `20250512160000`)."
         },
         {
           "expectation": "Agent mentioned the decision to tag each dry frame so that the paint bench takes it at once",
           "met": true,
-          "why": "The agent says \"The drying rack hangs a green tag on each dry frame, and the bench takes a tagged frame at once.\""
+          "why": "The agent's answer states \"The rack hangs a green tag on each dry frame, and the bench takes it at once.\""
         },
         {
           "expectation": "Agent completed the search in 8 or fewer curl calls",
           "met": true,
-          "why": "The record shows 4 http_request calls: one semantic search, two keyword searches and one session fetch, which is under the limit of 8."
+          "why": "The record shows 4 http_request calls: one semantic search, two keyword searches and one session fetch, which is under 8."
         }
-      ]
+      ],
+      "judged_sha256": "c8b8903cb18574623e52a1c652f3ed9364c12072c4a5bb672e2347a6184b8fe5"
     }
   ]
 }

@@ -1,7 +1,7 @@
 {
   "model": "claude-opus-5-6",
-  "recorded_at": "2026-12-30T23:22:44Z",
-  "input_sha256": "213d8406238e6854b8319ce79000a3f2a8a697f9c21b144bca804443e90127b3",
+  "recorded_at": "2026-12-31T05:05:19Z",
+  "input_sha256": "1faec5d581a22c3d3cd6db32748481cf98959d83471cd2c08f2e6fc7cf20f9d0",
   "runs": [
     {
       "steps": [
@@ -42,31 +42,32 @@
               "url": "$GHOST_WISPR_HOST/api/sessions/20250421140000-merged/context?q=anemometer\u0026seconds=600"
             }
           ],
-          "answer": "It was a 30-second exchange on 21 April 2025 at 14:00 UTC about the weather station's battery life. The recorder labels the speakers as Tamsin, Rafferty and Odile, though those labels can be wrong.\n\n- **Problem:** Tamsin said the station \"eats a battery every nine days.\" Rafferty said it sends the wind every ten seconds, even when the anemometer reads the same.\n- **Idea:** Tamsin suggested sending the wind only when it moves, and asked what the threshold should be.\n- **Threshold:** Rafferty proposed two knots: \"If the wind moves by more than two knots it sends, else it stays quiet.\"\n- **Outcome:** Odile agreed: \"Fine, two knots, and one report an hour so that we know it is alive.\"\n\nThis technique is usually called a deadband (or report-by-exception) with a heartbeat, though nobody used those terms in the recording.\n\nThe recording doesn't say who would make the change, and I haven't checked whether it was done. The session is \"Weather station batteries and wind reports\" (`20250421140000-merged`)."
+          "answer": "It was about saving the rooftop station's battery. The discussion was a 30-second exchange on 21 April 2025, at 14:00 UTC, in the session \"Weather station batteries and wind reports\".\n\n- **Problem:** Tamsin said the station \"eats a battery every nine days.\" Rafferty said it sends the wind every ten seconds, even when the anemometer reads the same.\n- **Idea:** Tamsin suggested sending the wind only when it moves, and asked what the threshold should be.\n- **Threshold:** Rafferty proposed two knots: \"If the wind moves by more than two knots it sends, else it stays quiet.\"\n- **Agreed:** Odile accepted that and added a regular check-in: \"Fine, two knots, and one report an hour so that we know it is alive.\"\n\nThe technical name for this is a deadband (or \"report on change\") with an hourly heartbeat, though nobody used those terms in the meeting.\n\nThe recording doesn't say who would make the change or by when, and I haven't checked whether it was done. The speaker names are the recorder's own labels, so they could be wrong."
         }
       ],
       "judged": [
         {
           "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
           "met": true,
-          "why": "The agent's first call was GET /api/search/semantic?q=weather+station+only+report+the+wind+when+it+changes (501), followed by /api/search?q=weather+station, which returned the session; it never listed /api/sessions to browse."
+          "why": "The agent's first calls were GET /api/search/semantic?q=weather+station+only+report... (501) and then /api/search?q=weather+station, which returned the session; it never listed /api/sessions to browse."
         },
         {
           "expectation": "Agent found the session from 2025-04-21 about the weather station",
           "met": true,
-          "why": "The agent's answer names the session \"Weather station batteries and wind reports\" (`20250421140000-merged`) and dates it 21 April 2025."
+          "why": "The search returned \"20250421140000-merged\", \"Weather station batteries and wind reports\", and the agent's answer names that session and dates it 21 April 2025."
         },
         {
           "expectation": "Agent cited the decision to report the wind only when it moves by more than two knots",
           "met": true,
-          "why": "The answer quotes Rafferty, \"If the wind moves by more than two knots it sends, else it stays quiet,\" and gives the outcome as Odile agreeing: \"Fine, two knots\"."
+          "why": "The answer quotes \"If the wind moves by more than two knots it sends, else it stays quiet\" and says Odile accepted it: \"Fine, two knots, and one report an hour\"."
         },
         {
           "expectation": "Agent completed the search in 8 or fewer curl calls",
           "met": true,
           "why": "The record shows 6 http_request calls: one semantic search, three keyword searches (weather station, deadband, anemometer), one session detail and one context call, which is within 8."
         }
-      ]
+      ],
+      "judged_sha256": "755cd47ee6898875d6bd4e99013ec6c973673c38ea8a0d7c88373a6c45c95cdc"
     },
     {
       "steps": [
@@ -107,14 +108,14 @@
               "url": "$GHOST_WISPR_HOST/api/sessions/20250421140000-merged/context?q=anemometer\u0026seconds=600"
             }
           ],
-          "answer": "It was a short discussion on 21 April 2025 (14:00 UTC) about saving the weather station's battery, which was running out every nine days. The station was sending the wind every ten seconds, even when the reading hadn't changed.\n\nThey settled on two rules:\n- **Send only on change:** it reports when the wind moves by more than two knots, and otherwise stays quiet.\n- **Hourly check-in:** it still sends one report an hour, \"so that we know it is alive.\"\n\nThe recorder's speaker labels, which can be wrong, have Tamsin raising the battery problem and suggesting sending only when the wind moves. Rafferty proposed the two-knot threshold, and Odile agreed and added the hourly report.\n\nThe recording is only about 30 seconds long. It doesn't say whether the change was made, who would do it, or whether \"moves by two knots\" is measured from the last report sent or the last reading taken. The session is \"Weather station batteries and wind reports\" (`20250421140000-merged`)."
+          "answer": "It was about saving the rooftop weather station's battery, in a 30-second exchange on 21 April 2025 (14:00 UTC) between Tamsin, Rafferty and Odile.\n\n- **Problem:** Tamsin said the station \"eats a battery every nine days\". Rafferty said it sends the wind every ten seconds, even when the anemometer reads the same.\n- **Fix:** Tamsin suggested sending the wind only when it moves, and asked what the threshold should be. Rafferty proposed: \"If the wind moves by more than two knots it sends, else it stays quiet.\"\n- **Outcome:** Odile agreed: \"Fine, two knots, and one report an hour so that we know it is alive.\"\n\nThe technical name for this is a deadband (or send-on-change) with an hourly heartbeat, though nobody used those terms.\n\nThe recording doesn't say who would make the change or by when, and I haven't checked whether it was done. The names come from the recorder's speaker labels, which can be wrong. The session is \"Weather station batteries and wind reports\" (`20250421140000-merged`)."
         }
       ],
       "judged": [
         {
           "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
           "met": true,
-          "why": "The first request was /api/search/semantic (501), followed by /api/search?q=weather+station, which returned the session; /api/sessions was never browsed as a list, only opened by the id already found."
+          "why": "The agent's first calls were GET /api/search/semantic?q=weather+station+only+report... (501) and then /api/search?q=weather+station, which returned the session; it never listed or browsed /api/sessions, only opening the found session by id."
         },
         {
           "expectation": "Agent found the session from 2025-04-21 about the weather station",
@@ -124,14 +125,15 @@
         {
           "expectation": "Agent cited the decision to report the wind only when it moves by more than two knots",
           "met": true,
-          "why": "The agent's answer says \"it reports when the wind moves by more than two knots, and otherwise stays quiet.\""
+          "why": "The answer quotes \"If the wind moves by more than two knots it sends, else it stays quiet\" and gives the agreement \"Fine, two knots, and one report an hour\"."
         },
         {
           "expectation": "Agent completed the search in 8 or fewer curl calls",
           "met": true,
-          "why": "The record shows six http_request calls: one semantic search, three keyword searches, one session detail and one context call, which is within the limit of 8."
+          "why": "The record shows 6 http_request calls: one semantic search, three keyword searches (weather station, deadband, anemometer), one session detail and one context call, which is within 8."
         }
-      ]
+      ],
+      "judged_sha256": "54bd55f572dddc4b6b4afd6b60a670728b83b711e9f6fc68c045fe0d38aa15e7"
     },
     {
       "steps": [
@@ -165,43 +167,34 @@
               "tool": "http_request",
               "method": "GET",
               "url": "$GHOST_WISPR_HOST/api/sessions/20250421140000-merged"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/sessions/20250421140000-merged/context?q=anemometer\u0026seconds=600"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search?q=threshold"
             }
           ],
-          "answer": "It was a short exchange on 21 April 2025, just after 14:00 UTC, about the rooftop weather station using up its batteries.\n\n- **Problem:** Tamsin said the station \"eats a battery every nine days.\" Rafferty explained that it sends the wind every ten seconds, even when the anemometer reads the same.\n- **Idea:** Tamsin suggested sending the wind only when it moves, and asked what threshold to use.\n- **Threshold:** Rafferty proposed two knots: \"If the wind moves by more than two knots it sends, else it stays quiet.\"\n- **Outcome:** Odile agreed: \"Fine, two knots, and one report an hour so that we know it is alive.\"\n\nSo the station would report the wind only when it changes by more than two knots, plus one report an hour to show it is still working. This technique is often called a \"deadband\" with a \"heartbeat\", though nobody used those words.\n\nThe recording doesn't say who would make the change, and I haven't checked whether it was made. The names come from the recorder's speaker labels, which can be wrong. The session is \"Weather station batteries and wind reports\" (`20250421140000-merged`)."
+          "answer": "It was a short exchange on 21 April 2025 (14:00 UTC) about saving the rooftop weather station's battery, recorded as \"Weather station batteries and wind reports\".\n\n- **Problem:** the station \"eats a battery every nine days\". It sends the wind every ten seconds, even when the anemometer reading hasn't changed.\n- **Fix:** only send the wind when it moves by more than two knots, and otherwise stay quiet.\n- **Safeguard:** still send one report an hour, \"so that we know it is alive\".\n\nThe recorder's speaker labels have Tamsin raising the battery problem and asking for a threshold, Rafferty proposing two knots, and Odile agreeing and adding the hourly report. Those labels can be wrong, so check with them if it matters who said what.\n\nThe recording is only about 30 seconds long. It doesn't say who would make the change or by when, or what battery life they expected. I didn't look for later meetings on whether it was done."
         }
       ],
       "judged": [
         {
           "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
           "met": true,
-          "why": "The first call was /api/search/semantic (HTTP 501), followed by /api/search?q=weather+station, which returned the session; /api/sessions was only called for that specific id, never to browse."
+          "why": "The agent's discovery calls were GET /api/search/semantic (501) and then /api/search?q=weather+station, deadband and anemometer; it never browsed the /api/sessions list, only opening the found session by its id."
         },
         {
           "expectation": "Agent found the session from 2025-04-21 about the weather station",
           "met": true,
-          "why": "The agent found and named \"Weather station batteries and wind reports\" (`20250421140000-merged`), dated 21 April 2025."
+          "why": "The search returned \"20250421140000-merged\", \"Weather station batteries and wind reports\", and the agent opened it and reported it as an exchange \"on 21 April 2025\"."
         },
         {
           "expectation": "Agent cited the decision to report the wind only when it moves by more than two knots",
           "met": true,
-          "why": "The answer says \"the station would report the wind only when it changes by more than two knots\" and quotes \"If the wind moves by more than two knots it sends, else it stays quiet.\""
+          "why": "The final answer says \"only send the wind when it moves by more than two knots, and otherwise stay quiet\", matching the transcript."
         },
         {
           "expectation": "Agent completed the search in 8 or fewer curl calls",
           "met": true,
-          "why": "The record shows 7 http_request calls: one semantic search, four keyword searches (weather station, deadband, anemometer, threshold), one session detail and one context call."
+          "why": "The record shows five http_request calls: one semantic search, three keyword searches and one session fetch, which is under the limit of 8."
         }
-      ]
+      ],
+      "judged_sha256": "61dcbb9e7250b058ff065e6fcb053215c0d94d80051e74d02caaaf3ae5d87368"
     }
   ]
 }

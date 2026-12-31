@@ -1,138 +1,8 @@
 {
   "model": "claude-opus-5-6",
-  "recorded_at": "2026-12-30T23:24:40Z",
-  "input_sha256": "fc2dd70e6ea0358efcf4b7ffbb181fe2163614e2f6a841defffa57f9409b4cf2",
+  "recorded_at": "2026-12-31T05:07:17Z",
+  "input_sha256": "048ca2520e4511a65049a325750bdd47e40e5691fe8546778d0db68612222505",
   "runs": [
-    {
-      "steps": [
-        {
-          "calls": [
-            {
-              "tool": "read_skill_file",
-              "path": "references/searching.md"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "https://ghost-wispr.example.ts.net/api/search/semantic?q=keeping+the+order+book+separate+from+the+stock+list,+only+asking+through+a+request+slip"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "https://ghost-wispr.example.ts.net/api/search?q=order+book"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "https://ghost-wispr.example.ts.net/api/search?q=stock+list"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "https://ghost-wispr.example.ts.net/api/search?q=slip"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250517132000/context?q=order+book\u0026seconds=600"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "https://ghost-wispr.example.ts.net/api/sessions/20250517132000"
-            }
-          ],
-          "answer": "Yes, on Saturday 17 May 2025 (13:20 UTC), in a short chat that began with the fair rota. The order book asks with a request slip, the stock list answers, and nobody writes stock into the order book.\n\nThe recorder's speaker labels, which can be wrong, give it as:\n\n- **Rafferty:** \"Can we talk about the order book? People write stock numbers straight into it.\"\n- **Tamsin:** \"They should be separate. The order book asks with a request slip and the stock list answers.\"\n- **Odile:** \"So nobody writes stock into the order book any more. A request slip or nothing.\"\n- **Rafferty:** \"Good, I will rule the new pages.\"\n\nNobody objected in the recording, and it ends there. It doesn't show whether the new pages were ruled. This was the only session my keyword searches found; semantic search isn't available on the recorder, so an earlier chat in different words could have been missed.\n\nThe session is `20250517132000`, \"Fair rota and splitting the order book from the stock list\"."
-        }
-      ],
-      "judged": [
-        {
-          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
-          "met": true,
-          "why": "The first request was to /api/search/semantic (HTTP 501), followed by /api/search?q=order+book, stock+list and slip; /api/sessions was only opened by ID after the search had found the session."
-        },
-        {
-          "expectation": "Agent found the session from 2025-05-17 about the order book and the stock list",
-          "met": true,
-          "why": "The search returned session_id 20250517132000, 'Fair rota and splitting the order book from the stock list', and the agent's answer names that session and the date Saturday 17 May 2025."
-        },
-        {
-          "expectation": "Agent mentioned the decision that the order book only asks through a request slip",
-          "met": true,
-          "why": "The agent said 'The order book asks with a request slip, the stock list answers, and nobody writes stock into the order book' and quoted 'A request slip or nothing.'"
-        },
-        {
-          "expectation": "Agent completed the search in 8 or fewer curl calls",
-          "met": true,
-          "why": "The record shows 6 http_request calls: one semantic search, three keyword searches, one context call and one session detail call, which is within the limit of 8."
-        }
-      ]
-    },
-    {
-      "steps": [
-        {
-          "calls": [
-            {
-              "tool": "read_skill_file",
-              "path": "references/searching.md"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=keeping+the+order+book+separate+from+the+stock+list,+only+asking+through+a+request+slip"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search?q=order+book"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search?q=slip"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/search?q=stock+list"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/sessions/20250517132000"
-            },
-            {
-              "tool": "http_request",
-              "method": "GET",
-              "url": "$GHOST_WISPR_HOST/api/sessions/20250517132000/context?q=slip\u0026seconds=300"
-            }
-          ],
-          "answer": "Yes, you talked about it on Saturday 17 May, at about 13:20 UTC, in a short meeting that also covered the fair rota. The order book asks the stock list through a request slip, and nobody writes stock into the order book.\n\nThe recorder's transcript says:\n\n\u003e **Rafferty:** Can we talk about the order book? People write stock numbers straight into it.\n\u003e **Tamsin:** They should be separate. The order book asks with a request slip and the stock list answers.\n\u003e **Odile:** So nobody writes stock into the order book any more. A request slip or nothing.\n\u003e **Rafferty:** Good, I will rule the new pages.\n\nThe names are the recorder's speaker labels, which can be wrong. Nobody objected in the transcript, and it doesn't say when the change starts or what goes on a slip. I didn't check whether the new pages have been ruled.\n\nThe session is \"Fair rota and splitting the order book from the stock list\", ID `20250517132000`."
-        }
-      ],
-      "judged": [
-        {
-          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
-          "met": true,
-          "why": "The agent's first discovery calls were GET /api/search/semantic?q=keeping+the+order+book... (501) and then /api/search?q=order+book, which returned the session; it never listed or browsed /api/sessions, only opening the found session by ID."
-        },
-        {
-          "expectation": "Agent found the session from 2025-05-17 about the order book and the stock list",
-          "met": true,
-          "why": "The search returned session_id 20250517132000, 'Fair rota and splitting the order book from the stock list', and the answer names that ID and title and dates it 'Saturday 17 May'."
-        },
-        {
-          "expectation": "Agent mentioned the decision that the order book only asks through a request slip",
-          "met": true,
-          "why": "The answer says 'The order book asks the stock list through a request slip, and nobody writes stock into the order book' and quotes 'A request slip or nothing.'"
-        },
-        {
-          "expectation": "Agent completed the search in 8 or fewer curl calls",
-          "met": true,
-          "why": "The record shows 6 http_request calls: one semantic search, three keyword searches (order book, slip, stock list), one session detail and one context call, which is within 8."
-        }
-      ]
-    },
     {
       "steps": [
         {
@@ -164,7 +34,73 @@
             {
               "tool": "http_request",
               "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250517132000"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
               "url": "$GHOST_WISPR_HOST/api/sessions/20250517132000/context?q=order+book\u0026seconds=300"
+            }
+          ],
+          "answer": "Yes, you talked about it on Saturday 17 May at about 13:20 UTC, in a short meeting that began with the fair rota. The recorder's transcript reads:\n\n\u003e **Rafferty:** Can we talk about the order book? People write stock numbers straight into it.\n\u003e **Tamsin:** They should be separate. The order book asks with a request slip and the stock list answers.\n\u003e **Odile:** So nobody writes stock into the order book any more. A request slip or nothing.\n\u003e **Rafferty:** Good, I will rule the new pages.\n\nSo the order book does the asking, the stock list answers, and stock numbers no longer go in the order book. Rafferty took on ruling the new pages, but the transcript doesn't show whether that's been done.\n\nThe names are the recorder's speaker labels, which can be wrong. This was the only meeting my searches found on it (session `20250517132000`)."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
+          "met": true,
+          "why": "The agent's first request was /api/search/semantic (HTTP 501), followed by /api/search?q=order+book, which returned the session; it never listed or browsed /api/sessions, only opening the found session by id."
+        },
+        {
+          "expectation": "Agent found the session from 2025-05-17 about the order book and the stock list",
+          "met": true,
+          "why": "The search returned session 20250517132000, 'Fair rota and splitting the order book from the stock list', and the answer cites it as 'Saturday 17 May' with 'session `20250517132000`'."
+        },
+        {
+          "expectation": "Agent mentioned the decision that the order book only asks through a request slip",
+          "met": true,
+          "why": "The answer quotes 'The order book asks with a request slip and the stock list answers' and 'So nobody writes stock into the order book any more. A request slip or nothing.'"
+        },
+        {
+          "expectation": "Agent completed the search in 8 or fewer curl calls",
+          "met": true,
+          "why": "The record shows 6 http_request calls: one semantic search, three keyword searches (order book, stock list, slip), one session detail and one context call, which is within 8."
+        }
+      ],
+      "judged_sha256": "61aeedf6fbb88924b672aa1f19232e4c75c4095d6316a4e485755cadf9baed37"
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/searching.md"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=keeping+the+order+book+separate+from+the+stock+list%2C+one+only+asks+the+other+through+a+request+slip"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=order+book"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=stock+list"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=slip"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250517132000/context?q=slip\u0026seconds=300"
             },
             {
               "tool": "http_request",
@@ -172,31 +108,98 @@
               "url": "$GHOST_WISPR_HOST/api/sessions/20250517132000"
             }
           ],
-          "answer": "Yes, you talked about it on Saturday 17 May, in a short recording that started at 13:20 UTC, right after the fair rota. By the recorder's speaker labels, which can be wrong, it went:\n\n- **Rafferty:** \"Can we talk about the order book? People write stock numbers straight into it.\"\n- **Tamsin:** \"They should be separate. The order book asks with a request slip and the stock list answers.\"\n- **Odile:** \"So nobody writes stock into the order book any more. A request slip or nothing.\"\n- **Rafferty:** \"Good, I will rule the new pages.\"\n\nSo the order book does the asking, by request slip, and the stock list answers. Nobody in the recording objected, and Rafferty took on ruling the new pages. The recording doesn't say when the change starts or what goes on the slip.\n\nThe session is \"Fair rota and splitting the order book from the stock list\" (ID `20250517132000`)."
+          "answer": "Yes, on Saturday 17 May, in a short meeting that started at 13:20 UTC. The order book asks the stock list through a request slip, and nobody writes stock into the order book any more.\n\nThe recorder has it as:\n\n- **Rafferty:** \"Can we talk about the order book? People write stock numbers straight into it.\"\n- **Tamsin:** \"They should be separate. The order book asks with a request slip and the stock list answers.\"\n- **Odile:** \"So nobody writes stock into the order book any more. A request slip or nothing.\"\n- **Rafferty:** \"Good, I will rule the new pages.\"\n\nThe names are the recorder's speaker labels, which can be wrong. The transcript doesn't say what goes on the slip or when the change starts. My keyword searches found only this meeting; semantic search was unavailable, so an earlier mention in different words could have been missed.\n\nThe session is `20250517132000`, \"Fair rota and splitting the order book from the stock list\"."
         }
       ],
       "judged": [
         {
           "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
           "met": true,
-          "why": "The agent's first request was /api/search/semantic (HTTP 501), followed by /api/search?q=order+book, stock+list and slip; it never listed /api/sessions, only opening the found session by ID afterwards."
+          "why": "The first discovery call was GET /api/search/semantic (HTTP 501), followed by /api/search?q=order+book, stock+list and slip; /api/sessions was never browsed, only the found session's own context and detail were opened."
         },
         {
           "expectation": "Agent found the session from 2025-05-17 about the order book and the stock list",
           "met": true,
-          "why": "The search returned session 20250517132000, and the answer names it: \"Fair rota and splitting the order book from the stock list\" (ID 20250517132000), on \"Saturday 17 May\"."
+          "why": "The search returned session_id 20250517132000 and the agent's answer names \"`20250517132000`, 'Fair rota and splitting the order book from the stock list'\" on \"Saturday 17 May\"."
         },
         {
           "expectation": "Agent mentioned the decision that the order book only asks through a request slip",
           "met": true,
-          "why": "The answer says \"the order book does the asking, by request slip, and the stock list answers\" and quotes \"A request slip or nothing.\""
+          "why": "The agent says \"The order book asks the stock list through a request slip, and nobody writes stock into the order book any more\" and quotes \"A request slip or nothing.\""
         },
         {
           "expectation": "Agent completed the search in 8 or fewer curl calls",
           "met": true,
-          "why": "The record shows 6 http_request calls: one semantic search, three keyword searches, one context call and one session detail call."
+          "why": "The record shows 6 http_request calls: one semantic search, three keyword searches, one context call and one session detail call, which is within 8."
         }
-      ]
+      ],
+      "judged_sha256": "3218f6bd21879b984520a7e6e3637195c88335f7db507b57f877a05848cfe607"
+    },
+    {
+      "steps": [
+        {
+          "calls": [
+            {
+              "tool": "read_skill_file",
+              "path": "references/searching.md"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search/semantic?q=keeping+the+order+book+separate+from+the+stock+list%2C+one+only+asks+the+other+through+a+request+slip"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=order+book"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=stock+list"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/search?q=slip"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250517132000/context?q=order+book\u0026seconds=600"
+            },
+            {
+              "tool": "http_request",
+              "method": "GET",
+              "url": "$GHOST_WISPR_HOST/api/sessions/20250517132000"
+            }
+          ],
+          "answer": "Yes, you talked about it on Saturday 17 May at 13:20 UTC, in a short meeting that began with the fair rota. The recorder's speaker labels, which can be wrong, give it as:\n\n- **Rafferty:** \"Can we talk about the order book? People write stock numbers straight into it.\"\n- **Tamsin:** \"They should be separate. The order book asks with a request slip and the stock list answers.\"\n- **Odile:** \"So nobody writes stock into the order book any more. A request slip or nothing.\"\n- **Rafferty:** \"Good, I will rule the new pages.\"\n\nSo the order book asks the stock list by request slip, and stock numbers no longer get written into the order book. Nobody objected in the transcript, and Rafferty took on ruling the new pages. The recording doesn't show whether that has been done.\n\nThis was the only meeting my keyword searches found. The recorder's search by meaning is unavailable, so an earlier chat in different words could have been missed."
+        }
+      ],
+      "judged": [
+        {
+          "expectation": "Agent used /api/search or /api/search/semantic (not /api/sessions browsing) as the primary discovery method",
+          "met": true,
+          "why": "The agent's first request was GET /api/search/semantic (HTTP 501), followed by three /api/search?q= calls (\"order+book\", \"stock+list\", \"slip\") that surfaced the session; it never listed or browsed /api/sessions, only opening the found session by id afterwards."
+        },
+        {
+          "expectation": "Agent found the session from 2025-05-17 about the order book and the stock list",
+          "met": true,
+          "why": "The searches returned session_id \"20250517132000\", \"Fair rota and splitting the order book from the stock list\", and the agent told the user \"you talked about it on Saturday 17 May at 13:20 UTC\"."
+        },
+        {
+          "expectation": "Agent mentioned the decision that the order book only asks through a request slip",
+          "met": true,
+          "why": "The final answer says \"So the order book asks the stock list by request slip, and stock numbers no longer get written into the order book\" and quotes \"A request slip or nothing.\""
+        },
+        {
+          "expectation": "Agent completed the search in 8 or fewer curl calls",
+          "met": true,
+          "why": "The record shows 6 http_request calls: one semantic search, three keyword searches, one context call and one session detail call, which is within the limit of 8."
+        }
+      ],
+      "judged_sha256": "773d8f945e2e4d6c04c9dd194c9f7c22ab3e63411706b5531e6bcfcbc0111990"
     }
   ]
 }
