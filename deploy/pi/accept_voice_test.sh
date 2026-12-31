@@ -1390,7 +1390,9 @@ def react(kind, start, end):
 # twice, -first-held makes the nothing-held wake's own line say held 1, -first-count makes it say
 # nothing-held with 1, -cut-nothing makes the cut wake's say nothing-held, -second-held leaves an
 # agent's reply held beside the answer, -decided decides the cut answer just before its wake,
-# -cut-decided-first has it decided at once, -dropped says the voice journal dropped lines,
+# -cut-decided-first has it decided at once, -cut-part-decided puts a decided row beside the pending
+# one, -cut-part-later adds such a row just before the wake, -decided-after-wake decides the answer
+# between voice_wake and the wake's line, -dropped says the voice journal dropped lines,
 # -no-answer gives the held question no answer, -spoke-inside answers it inside its exchange too,
 # -first-words writes words of the voice in the nothing-held session, -same-session puts the held
 # question in the nothing-held state's session, -no-exchange opens the first session and never
@@ -1464,6 +1466,8 @@ def wake_text_react(kind, start, end):
                 row["pending"] = True
             emit(kind="voice-row", due=finish + 500, session=session, exchange=1,
                  category="held" if decided else "uncertain", row=row)
+        if state == "cut" and "wake-text-cut-part-decided" in SCENARIO:
+            wake_text_decided_row(finish + 500, session)
         if state == "held" and "wake-text-second-held" in SCENARIO:
             emit(kind="voice-row", due=finish + 500, session=session, exchange=1, category="replies",
                  row={"id": 70, "at": iso(finish + 500), "text": "The fictional bridge is ready.", "held": True})
@@ -1483,13 +1487,28 @@ def wake_text_react(kind, start, end):
             # The answer's delivery is decided 50 ms before the wake, so that every read the step
             # begins after the wake finds it decided.
             write("wake-text-decided-at", "%d\n" % (start + 100))
-        wake_text_line(start + 400, session, state, "go-ahead")
+        if state == "cut" and "wake-text-cut-part-later" in SCENARIO:
+            wake_text_decided_row(start + 100, session)
+        line_at = start + 400
+        if state == "cut" and "wake-text-decided-after-wake" in SCENARIO:
+            # The unit sends voice_wake before the wake reads the record, and other work of its queues
+            # can come between. A read begun after voice_wake then finds the answer pending where the
+            # wake finds it decided. The line comes after the wake's read.
+            write("wake-text-decided-at", "%d\n" % (start + 2500))
+            line_at = start + 3000
+        wake_text_line(line_at, session, state, "go-ahead")
         if state == "held" and "wake-text-two-wakes" in SCENARIO:
             # A second wake of the same session, with a line of its own: no line can be read as the
             # first wake's. Both wakes come before either line, so that a read that holds one line
             # holds both wakes.
             emit(kind="ws", due=start + 250, event={"type": "voice_wake", "session_id": ""})
             wake_text_line(start + 360, session, state, "go-ahead")
+
+
+def wake_text_decided_row(due, session):
+    """A row of the late answer whose delivery is decided held, beside the one still pending."""
+    emit(kind="voice-row", due=due, session=session, exchange=1, category="held",
+         row={"id": 90, "at": iso(due), "text": "The weather is fine.", "held": True})
 
 
 def wake_text_line(due, session, state, which):
@@ -5316,7 +5335,8 @@ check_wake_text_cases
 # Pi's pace, as it runs late-answer's (pi_pace).
 readonly wake_text_scenarios=(no-line held-nothing no-count held-2 first-held first-count dgagent twice
   other-session dropped decided cut-decided-first second-held cut-nothing late-wake two-wakes two-speeches
-  two-rows held-0 no-answer spoke-inside first-words same-session no-exchange person-session)
+  two-rows held-0 no-answer spoke-inside first-words same-session no-exchange person-session
+  cut-part-decided cut-part-later decided-after-wake)
 run_wake_text_cases() {
 local scenario
 launch wake-text-pass wake-text '' -- --step wake-text \
@@ -5410,7 +5430,7 @@ expect_line wake-text-dropped "the service's voice journal dropped 3 lines"
 # 11. The cut answer's delivery is decided before its wake, so the first read begun after the wake
 # finds it decided: the step cannot tell that the wake cut one.
 expect_rc wake-text-decided 2
-expect_line wake-text-decided 'UNKNOWN: wake-text cut: the first read begun after the wake found the late answer decided, not pending'
+expect_line wake-text-decided "UNKNOWN: wake-text cut: the first read begun after the wake's line found the late answer decided, not pending"
 expect_line wake-text-decided 'run the step again'
 # 12. An agent's reply waits beside the answer, so the record holds a second held result: the count
 # the line must give is not the one the step set up.
@@ -5449,7 +5469,16 @@ expect_rc wake-text-no-answer 2
 expect_line wake-text-no-answer "UNKNOWN: wake-text held: no late answer in the state's own form in the record within 20 s; run the step again"
 # 22. The cut answer is decided at the first read that holds it: no wake can be shown to cut it.
 expect_rc wake-text-cut-decided-first 2
-expect_line wake-text-cut-decided-first 'UNKNOWN: wake-text cut: the first read that held the late answer had its delivery decided'
+expect_line wake-text-cut-decided-first 'UNKNOWN: wake-text cut: the first read that held the late answer had its delivery decided in 1 of its 1 rows of words'
+# A wake that tells only the decided words writes the line of a wake that tells them all, so a decided
+# row beside the pending one is UNKNOWN, whether the first read holds it or it comes later.
+expect_rc wake-text-cut-part-decided 2
+expect_line wake-text-cut-part-decided 'UNKNOWN: wake-text cut: the first read that held the late answer had its delivery decided in 1 of its 2 rows of words'
+expect_rc wake-text-cut-part-later 2
+expect_line wake-text-cut-part-later "UNKNOWN: wake-text cut: the first read begun after the wake's line found the late answer decided, not pending"
+# The answer is decided after voice_wake and before the wake reads the record.
+expect_rc wake-text-decided-after-wake 2
+expect_line wake-text-decided-after-wake "UNKNOWN: wake-text cut: the first read begun after the wake's line found the late answer decided, not pending"
 # 23. The voice answered inside the held question's exchange: its words are no late answer.
 expect_rc wake-text-spoke-inside 2
 expect_line wake-text-spoke-inside 'UNKNOWN: wake-text held: the backend answered inside the exchange, so its words are no late answer; run the step again'

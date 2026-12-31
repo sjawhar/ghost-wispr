@@ -2352,13 +2352,13 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    line at all. The step prints that text and that count, and no word of the room. It reports
    `UNKNOWN`, and says to run it again, where it cannot judge: no late answer came, a state went on
    in the session before it, the answer came inside the exchange, the record held words in the new
-   session or another result beside the answer, the cut answer was decided at the first read that
-   held it or at the first read begun after its wake, a second wake came after the clip, the
-   journal dropped lines, or the line's count is above 1 and not above the rows of words. The voice
-   can give one answer as several speeches, each a held result of its own, and the record does not
-   say which speech a row is of. It resumes capture as test spans, so its sessions never leave the
-   unit, and its exit deletes them; it refuses a build without test sessions before it changes
-   anything.
+   session or another result beside the answer, a part of the cut answer was decided at the first
+   read that held it or at the first read begun after its wake's line, a second wake came after the
+   clip, the journal dropped lines, or the line's count is above 1 and not above the rows of words.
+   The voice can give one answer as several speeches, each a held result of its own, and the record
+   does not say which speech a row is of. It resumes capture as test spans, so its sessions never
+   leave the unit, and its exit deletes them; it refuses a build without test sessions before it
+   changes anything.
 
    `write-acts` needs a scratch Dispatch project and this JSON fixture, with paths relative to the
    fixture. The clips after `file` refer to the issue that clip creates. Use the same scratch issue

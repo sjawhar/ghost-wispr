@@ -3266,7 +3266,8 @@ step_late_answer() {
 # wake gives is from 1 to the rows of words: 1 passes, a larger count the rows allow is UNKNOWN, and
 # 0, more than the rows or no count fails. In the new session of nothing-held the count must be 0. A
 # held result the step did not set up is UNKNOWN, as it is for late-answer. So is a state the step
-# could not set up: no late answer came, or it was decided before the wake that must cut it.
+# could not set up: no late answer came, or a part of it was decided before the wake that must cut it
+# had read the record.
 #
 # The line counts from the start of the clip that woke the voice, not from the voice_wake event: the
 # hub stamps voice_wake as it broadcasts it (internal/server/hub.go), which the loop queues behind
@@ -3307,20 +3308,19 @@ wake_record() {
 }
 
 # wake_pending SESSION IDS: one read of SESSION's record, begun when it is called: "pending" where
-# every row of IDS stands under uncertain and pending still, "decided" where one of them stands
-# under held or under uncertain without pending, and "gone" where one is no longer in the first
-# exchange at all.
+# every row of IDS is in the first exchange still and all of that exchange's words of the voice stand
+# under uncertain and pending, "decided" where one of those words does not, whether IDS names it or it
+# came since, and "gone" where a row of IDS is no longer there at all.
 wake_pending() {
   local data
   data=$(api_get "/api/sessions/$1/voice-record") || return 1
   jq -r --arg session "$1" --argjson ids "$2" '
     [.[] | select(.session_id == $session and .exchange == 1)] as $first
-    | [$ids[] as $id
-       | if any($first[] | .uncertain[]?; .id == $id and .pending == true) then "pending"
-         elif any($first[] | (.said[]?, .held[]?, .uncertain[]?); .id == $id) then "decided"
-         else "gone" end]
-    | if length == 0 or any(.[]; . == "gone") then "gone"
-      elif all(.[]; . == "pending") then "pending"
+    | [$first[] | (.said[]?, .held[]?, .uncertain[]?) | .id] as $there
+    | [$first[] | (.said[]?, .held[]?, (.uncertain[]? | select(.pending != true)))
+       | select((.text // "") | test("\\S"))] as $decided
+    | if $ids == [] or $ids - $there != [] then "gone"
+      elif $decided == [] then "pending"
       else "decided" end' <<<"$data"
 }
 
@@ -3337,16 +3337,19 @@ wake_told_lines() {
         (if (.held | type) == "number" then (.held | tostring) else "none" end)] | join(" ")'
 }
 
-# wake_text_told SESSION FROM_MS: wait, up to the event timeout, for a line of SESSION at FROM_MS or
-# later; set told_lines to every such line, once one is there.
+# wake_text_told STATE SESSION FROM_MS: wait, up to the event timeout, for a line of SESSION at FROM_MS
+# or later; set told_lines to every such line, once one is there. No line fails, never UNKNOWN, also
+# where the journal holds no timing line at all: this build writes one for each wake that told its
+# voice. A journal that dropped lines is UNKNOWN, from wake_told_lines.
 told_lines=
 wake_text_told() {
   local deadline=$(($(now_ms) + event_timeout * 1000))
   while :; do
-    told_lines=$(wake_told_lines "$1" "$2") \
+    told_lines=$(wake_told_lines "$2" "$3") \
       || unknown "voice timing log: cannot read the journal of $unit (process $unit_pid)$(journal_error)"
     [[ -z $told_lines ]] || return 0
-    (($(now_ms) < deadline)) || return 1
+    (($(now_ms) < deadline)) \
+      || fail "$step $1: the wake came and wrote no line of what it told its voice within $event_timeout s"
     sleep 0.2
   done
 }
@@ -3408,9 +3411,11 @@ wake_text_state() {
       record=$(wake_record "$session") || unknown "$step $state: cannot read the voice record"
       read -r words others held pending left ids <<<"$record"
       if [[ $state == cut ]]; then
+        # A wake that tells only the decided words writes the line of a wake that tells them all, so no
+        # row of the answer may be decided.
+        ((pending == words)) \
+          || unknown "$step $state: the first read that held the late answer had its delivery decided in $((words - pending)) of its $words rows of words, so no wake can be shown to cut it; run the step again"
         ((pending == 0)) || break
-        ((words == 0)) \
-          || unknown "$step $state: the first read that held the late answer had its delivery decided, so no wake of it can be shown to cut one; run the step again"
       elif ((held > 0 && pending == 0 && left == 0)); then
         break
       fi
@@ -3425,15 +3430,16 @@ wake_text_state() {
     # The wake of held and cut is the go-ahead's: its line counts from the start of this clip, after
     # the question's own line.
     from=$clip_started
-    # The reads below begin after the event came, so after the wake.
     wait_for_event voice_wake $((wakes + 1)) "$(($(now_ms) + event_timeout * 1000))" \
       || fail "$step $state: no wake for the go-ahead"
     if [[ $state == cut ]]; then
-      # The cut state counts only where the answer was undecided at the wake: the first read begun
-      # after the wake must hold its words under uncertain and pending still.
+      # The cut state counts only where the answer was undecided when the wake read the record. The
+      # unit sends voice_wake before that read and writes the line after it, so this read waits for the
+      # line, and must hold all of the answer under uncertain and pending still.
+      wake_text_told "$state" "$session" "$from"
       still=$(wake_pending "$session" "$ids") || unknown "$step $state: cannot read the voice record"
       [[ $still == pending ]] \
-        || unknown "$step $state: the first read begun after the wake found the late answer $still, not pending, so the wake cannot be shown to have cut it; run the step again"
+        || unknown "$step $state: the first read begun after the wake's line found the late answer $still, not pending, so the wake cannot be shown to have cut it; run the step again"
     fi
   fi
   # What the record must hold for the state: no word of the voice in the new session, and no held
@@ -3448,11 +3454,7 @@ wake_text_state() {
     ((words == 0)) \
       || unknown "$step $state: the record holds words of the voice in a session whose wake must find none; run the step again"
   fi
-  # No line fails, never UNKNOWN, also where the journal holds no timing line at all: this build
-  # writes one for each wake that told its voice. A journal that dropped lines is UNKNOWN, from
-  # wake_told_lines.
-  wake_text_told "$session" "$from" \
-    || fail "$step $state: the wake came and wrote no line of what it told its voice within $event_timeout s"
+  wake_text_told "$state" "$session" "$from"
   # The pause ends the state's recorder session, after which no wake of it can write a line, so the
   # step counts the wakes since the clip and their lines here.
   api_post /api/pause >/dev/null || fail "$step $state: POST /api/pause failed"
