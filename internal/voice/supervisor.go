@@ -49,7 +49,10 @@ type LoopConfig struct {
 	Notify func(kind, sessionID string)
 	Notice func(context.Context, string, string, string) error
 	// Joined keeps the agents that joined the meeting and sends each of
-	// them its pointers; nil takes no join and no leave.
+	// them its pointers. With nil, Deliver gives back an error for each
+	// JOIN and LEAVE that names its sender (JoinedAgents.deliver on a nil
+	// roster), so the Envoy session answers it nak and the listener
+	// delivers it again, for as long as Joined is nil.
 	Joined *JoinedAgents
 	// Clock supplies the time and timers; nil uses the wall clock (WallClock).
 	Clock LoopTime
