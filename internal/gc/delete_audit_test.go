@@ -18,8 +18,8 @@ const deletedByLine = "SESSION-DELETED-BY"
 
 // TestTheAgeDeleteNamesItselfInTheJournal fails if the age delete removes a
 // session without naming who removed it. The store writes what went; a
-// reader joins this line to it on session_id, and a delete with no such line
-// cannot be told from one a person asked for.
+// reader matches this line to it by session_id and time, and a delete with
+// no such line cannot be told from one a person asked for.
 //
 // The journal is read at log_level error, the level that drops an ordinary
 // line, so a pass is the line being unleveled.

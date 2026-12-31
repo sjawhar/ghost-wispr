@@ -47,7 +47,7 @@ func registerSessionDeleteRoute(mux routeMux, store SessionStore, controls *Cont
 
 		err = deleteSessionErasingAudio(store, sessionID, audioDir(), controls.RefreshRawEraseWarnings, controls.HoldSessionAudio, controls.GoStoreWork, func(sessionIDs []string) {
 			caller, ok := PrincipalFrom(r.Context())
-			if !ok { // outside the authorizer, which Serve always wraps the routes in
+			if !ok { // outside the authorizer, which HandlerWithLogger wraps every route in
 				caller = unknownPrincipal
 			}
 			storage.LogSessionDeletedBy(caller.Kind, caller.Name, sessionIDs)

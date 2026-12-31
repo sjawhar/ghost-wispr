@@ -170,9 +170,8 @@ func configuredAudioDir(cfgStore *config.Store) func() string {
 // id is far shorter.
 const maxLoggedReader = 200
 
-// auditLogger writes its record whatever the settings' log_level says, as
-// the authorization table's audit does (NewAuthorizer). A segments read
-// must leave a record at every level.
+// auditLogger is the logger of the segments-read record, which logging.Unleveled
+// writes at every log_level.
 func auditLogger() *slog.Logger {
 	return logging.Audit()
 }

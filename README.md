@@ -1182,8 +1182,9 @@ call bridge, is not affected.
 
 ### The record of a deleted session
 
-Every delete of a session leaves a record in the journal, in two kinds of line. A reader joins
-them on `session_id`:
+Every delete of a session leaves a record in the journal, in two kinds of line. A reader
+matches them by `session_id` and time, not by `session_id` alone: a restore can bring a deleted
+session's id back, and a second delete of it leaves its own lines.
 
 - `SESSION-DELETED`, one for each session row the delete removed, with `session_id`,
   `test_session`, `segments_deleted` and `voice_records_deleted`. The store writes it, so a
@@ -1192,11 +1193,14 @@ them on `session_id`:
 - `SESSION-DELETED-BY`, one for each of the same sessions, with `session_id`, `by` and
   `principal`: who asked. For a delete the API served, `by` is the kind of the caller's
   principal and `principal` its name, as [Who may use the API](#who-may-use-the-api)
-  resolves them: `pi` for the unit itself, `member` with the login, `account` with the
-  token's email, `nobody` for an admitted caller the unit could not identify, or `invalid`
-  for one whose bearer token failed a test, which a unit that does not enforce its table
-  still serves. The age delete that garbage collection makes is `by=gc`. `by=unknown` means
-  the route ran outside the caller check, which a released build never does.
+  resolves them: `pi` for any process on the unit, a person's or an agent's shell there
+  included, `member` with the login, `account` with the token's email, `nobody` for an
+  admitted caller the unit could not identify, or `invalid` for one whose bearer token failed
+  a test, which a unit that does not enforce its table still serves. The age delete that
+  garbage collection makes is `by=gc`. `by=unknown` means the route ran outside the caller
+  check, which a released build never does. `principal` is `-` for `nobody`, `invalid`,
+  `unknown` and `gc`. For `nobody` and `invalid`, the `AUTH-WOULD-REFUSE` line just before the
+  delete holds the source address.
 
 The time is the record's own `timestamp`. No line holds a word of the session: no title,
 transcript, speaker name or voice-record text. Each is written whatever `log_level` says, as
@@ -1207,11 +1211,17 @@ the Pi:
 sudo journalctl _SYSTEMD_USER_UNIT=ghost-wispr.service -o cat | grep SESSION-DELETED
 ```
 
-Two deletes leave no such line. One made outside the app, with the `sqlite3` shell against
-the database file, writes nothing: the app never sees it. And if the unit stops between the
-delete's commit and the line, the rows are gone and no line was written. The line is
-written after the commit on purpose, so that a delete which rolled back leaves no line
-claiming a recording went; the cost is that window.
+Three deletes leave all or part of that record out:
+
+- One made outside the app, with the `sqlite3` shell against the database file, writes
+  nothing: the app never sees it.
+- A delete by a release older than this record, after a rollback, writes nothing.
+- A delete the unit stops in the middle of. If it stops between the delete's commit and the
+  `SESSION-DELETED` line, the rows are gone and no line was written. That line is written
+  after the commit on purpose, so that a delete which rolled back leaves no line claiming a
+  recording went; the cost is that window. `SESSION-DELETED-BY` is written after the erase
+  from the database log and backup, so a stop during that erase leaves `SESSION-DELETED` with
+  no caller line.
 
 ### Envoy events
 

@@ -300,10 +300,7 @@ func TestDeletingAMergedSessionFromThePiNamesEveryRemovedRow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := &lockedBuffer{}
-	previous := slog.Default()
-	slog.SetDefault(logging.New(out, slog.LevelError))
-	t.Cleanup(func() { slog.SetDefault(previous) })
+	text, lines := deleteJournal(t)
 
 	recorder := httptest.NewRecorder()
 	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodDelete, "/api/sessions/"+merged, nil))
@@ -319,35 +316,103 @@ func TestDeletingAMergedSessionFromThePiNamesEveryRemovedRow(t *testing.T) {
 	}
 
 	what, who := map[string]int{}, map[string]int{}
-	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
-		record := map[string]any{}
-		if err := json.Unmarshal([]byte(line), &record); err != nil {
-			t.Fatalf("the journal line %q is no JSON: %v", line, err)
-		}
+	for _, record := range lines(deletedLine) {
 		id, _ := record["session_id"].(string)
-		switch record["message"] {
-		case deletedLine:
-			what[id]++
-			if record["segments_deleted"] != want[id].segments || record["voice_records_deleted"] != want[id].voice {
-				t.Errorf("the %s line of %s says %v segment and %v voice-record rows; the database held %+v",
-					deletedLine, id, record["segments_deleted"], record["voice_records_deleted"], want[id])
-			}
-		case deletedByLine:
-			who[id]++
-			if record["by"] != "pi" || record["principal"] != "pi" {
-				t.Errorf("the %s line of %s says by=%v principal=%v; want pi and pi", deletedByLine, id, record["by"], record["principal"])
-			}
+		what[id]++
+		if record["segments_deleted"] != want[id].segments || record["voice_records_deleted"] != want[id].voice {
+			t.Errorf("the %s line of %s says %v segment and %v voice-record rows; the database held %+v",
+				deletedLine, id, record["segments_deleted"], record["voice_records_deleted"], want[id])
+		}
+	}
+	for _, record := range lines(deletedByLine) {
+		id, _ := record["session_id"].(string)
+		who[id]++
+		if record["by"] != "pi" || record["principal"] != "pi" {
+			t.Errorf("the %s line of %s says by=%v principal=%v; want pi and pi", deletedByLine, id, record["by"], record["principal"])
 		}
 	}
 	for _, id := range removed {
 		if what[id] != 1 || who[id] != 1 {
 			t.Errorf("session %s has %d %s and %d %s lines; want 1 and 1 (journal: %s)",
-				id, what[id], deletedLine, who[id], deletedByLine, out.String())
+				id, what[id], deletedLine, who[id], deletedByLine, text())
 		}
 	}
 	for _, word := range []string{"spokentitle", "spokensegment", "spokenvoice"} {
-		if strings.Contains(out.String(), word) {
-			t.Errorf("the journal holds %q, a word of the deleted meeting: %s", word, out.String())
+		if strings.Contains(text(), word) {
+			t.Errorf("the journal holds %q, a word of the deleted meeting: %s", word, text())
 		}
+	}
+}
+
+// TestARefusedDeleteLeavesNoJournalLine fails if a delete the route refused
+// leaves either line: the journal would then say a meeting went that is
+// still there. A merged session's source is refused (409) while the session
+// it merged into exists, and an id no session has is not found (404).
+//
+// The delete of the merged session at the end is the control: the same
+// handler and journal do show both lines once a delete is not refused.
+func TestARefusedDeleteLeavesNoJournalLine(t *testing.T) {
+	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "ghost-wispr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	at := time.Date(2026, 12, 29, 19, 0, 0, 0, time.UTC)
+	sources := []string{"20261229190000", "20261229190100"}
+	for _, id := range sources {
+		if err := store.CreateSession(id, at); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.EndSession(id, at.Add(time.Minute), "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const merged = "20261229190000-merged"
+	if err := store.MergeSessions(merged, sources, at, at.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgStore, audioDir := newTestConfigStore(t), t.TempDir()
+	if err := cfgStore.Update(func(cfg *config.Config) { cfg.AudioDir = audioDir }); err != nil {
+		t.Fatal(err)
+	}
+	handler, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil, cfgStore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, lines := deleteJournal(t)
+	deleteSession := func(id string, want int) {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodDelete, "/api/sessions/"+id, nil))
+		if recorder.Code != want {
+			t.Fatalf("DELETE /api/sessions/%s = %d; want %d: %s", id, recorder.Code, want, recorder.Body)
+		}
+	}
+
+	for _, refused := range []struct {
+		id     string
+		status int
+	}{
+		{sources[0], http.StatusConflict},
+		{"20261229199999", http.StatusNotFound},
+	} {
+		deleteSession(refused.id, refused.status)
+		if what, who := lines(deletedLine), lines(deletedByLine); len(what) != 0 || len(who) != 0 {
+			t.Errorf("the delete of %s was refused with %d and left %d %s and %d %s lines; want none (journal: %s)",
+				refused.id, refused.status, len(what), deletedLine, len(who), deletedByLine, text())
+		}
+		for _, id := range append([]string{merged}, sources...) {
+			if _, err := store.GetSession(id); err != nil {
+				t.Errorf("session %s after the refused delete of %s: %v; want it still there", id, refused.id, err)
+			}
+		}
+	}
+
+	before, beforeBy := len(lines(deletedLine)), len(lines(deletedByLine))
+	deleteSession(merged, http.StatusNoContent)
+	if what, who := len(lines(deletedLine))-before, len(lines(deletedByLine))-beforeBy; what != 3 || who != 3 {
+		t.Errorf("the delete of the merged session left %d %s and %d %s lines; want 3 and 3, or the check above reads nothing (journal: %s)",
+			what, deletedLine, who, deletedByLine, text())
 	}
 }

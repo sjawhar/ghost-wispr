@@ -94,9 +94,10 @@ func TestTheAgeDeleteNamesEveryRemovedRowInTheJournal(t *testing.T) {
 	slog.SetDefault(logger)
 	t.Cleanup(func() { slog.SetDefault(previous) })
 
-	deleted, err := runGCPass(deletionNoticeGCStore{SQLiteStore: store, hub: server.NewHub()}, &cfg,
-		&recordingMismatchSyncer{matches: true}, &gcHealth{}, newWarningsRegistry(), logger)
-	t.Logf("the pass deleted %v (error %v)", deleted, err)
+	if _, err := runGCPass(deletionNoticeGCStore{SQLiteStore: store, hub: server.NewHub()}, &cfg,
+		&recordingMismatchSyncer{matches: true}, &gcHealth{}, newWarningsRegistry(), logger); err != nil {
+		t.Fatalf("the GC pass: %v", err)
+	}
 	var left int
 	if err := store.DB().QueryRow(`SELECT count(*) FROM sessions`).Scan(&left); err != nil {
 		t.Fatal(err)

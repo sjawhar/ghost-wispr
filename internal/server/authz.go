@@ -34,9 +34,9 @@ const (
 	principalNobody  = "nobody"
 	principalInvalid = "invalid"
 	// principalUnknown is the kind of a caller a route found no principal
-	// for, which happens only outside the authorizer: Serve always wraps
-	// the routes in it (server.go, authz.Wrap). A journal line that names
-	// it says the unit could not tell who asked.
+	// for, which happens only outside the authorizer: HandlerWithLogger
+	// (server.go) wraps the whole mux in it. A journal line that names it
+	// says the unit could not tell who asked.
 	principalUnknown = "unknown"
 )
 
@@ -44,10 +44,7 @@ var (
 	piPrincipal      = Principal{Kind: config.PrincipalPi, Name: "pi"}
 	nobodyPrincipal  = Principal{Kind: principalNobody, Name: "-"}
 	invalidPrincipal = Principal{Kind: principalInvalid, Name: "-"}
-	// unknownPrincipal is not one of principalKinds and must not reach
-	// tally, which indexes its counts by slices.Index of the kind: a kind
-	// that list does not hold would index -1. Only a route outside the
-	// authorizer uses it, to name a caller in a journal line.
+	// Not in principalKinds; never passed to tally.
 	unknownPrincipal = Principal{Kind: principalUnknown, Name: "-"}
 )
 

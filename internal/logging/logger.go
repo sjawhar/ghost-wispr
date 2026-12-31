@@ -73,16 +73,14 @@ func SetDefault(logger *slog.Logger) {
 // decides nothing. Its records still reach that handler's writer, so GET
 // /api/logs and the journal see them as any other line. An audit line uses
 // it, so a log_level cannot drop the record of something that happened: the
-// authorization's AUTH- lines (internal/server) and the line each session
-// delete writes (internal/storage).
+// authorization's AUTH- lines and the segments-read record (internal/server),
+// and the lines each session delete writes (internal/storage).
 func Unleveled(logger *slog.Logger) *slog.Logger {
 	return slog.New(unleveled{logger.Handler()})
 }
 
-// Audit returns the default logger with each record written whatever the
-// settings' log_level says (Unleveled). An audit line uses it: the record
-// of something that happened, which a level must not drop. Unleveled
-// itself stays for a caller that wraps a logger of its own.
+// Audit is Unleveled(slog.Default()), read at each call so a logger set later
+// is honoured.
 func Audit() *slog.Logger {
 	return Unleveled(slog.Default())
 }

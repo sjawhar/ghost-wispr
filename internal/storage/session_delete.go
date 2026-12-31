@@ -162,8 +162,6 @@ func (s *SQLiteStore) DeleteSession(id, audioDir string) (string, error) {
 	}); err != nil {
 		return "", fmt.Errorf("delete session %s: %w", id, err)
 	}
-	// deletedIDs holds id and each session merged into it, so it is never
-	// empty and the IN lists below are never the syntax error IN ().
 	doomedList, doomedArgs := placeholderList(deletedIDs)
 	if _, err := tx.Exec(`DELETE FROM raw_erase_reservations WHERE session_id IN (`+doomedList+`)`, doomedArgs...); err != nil {
 		return "", fmt.Errorf("clear raw erase reservations for session %s: %w", id, err)
@@ -520,8 +518,6 @@ func (s *SQLiteStore) DeleteEndedSessionAndSources(id, audioPath, audioDir strin
 	if err != nil {
 		return nil, false, err
 	}
-	// The walk above starts at id itself, so deletedIDs is never empty and
-	// the IN list below is never the syntax error IN ().
 	doomedList, doomedArgs := placeholderList(deletedIDs)
 	if _, err := tx.Exec(`DELETE FROM sessions WHERE id IN (`+doomedList+`)`, doomedArgs...); err != nil {
 		return nil, false, fmt.Errorf("delete session %s and its sources for GC: %w", id, err)
