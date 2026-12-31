@@ -253,11 +253,13 @@ func TestTheAppTellsTheDeleteRunnerWhetherThisUnitRefines(t *testing.T) {
 // (newAppDeleteRunner), leaves "Retry refinement failed" on /api/status when
 // its restore fails while another attempt has claimed the refinement and is
 // transcribing. The row then reads running, and only the session manager
-// knows that attempt is under way (session.Manager.UnlessRefining). The
-// Retry's fence asks it only when the runner's background is the manager
-// (retryFailureFence): a background that hides the manager warns at once,
-// and builds as well. The other tests of the fence set the background
-// themselves; this reads the app's.
+// knows that attempt is under way. The Retry is an attempt at the
+// refinement the manager starts (startRefinementAttempt) only when the
+// runner's background is the manager: one that started while another was
+// under way does not own the refinement, so warns of no failure of it
+// (retryRefinementWithFailureWarning). A background that hides the manager
+// warns at once, and builds as well. The other tests of the fence set the
+// background themselves; this reads the app's.
 func TestTheAppsDeleteRunnerWarnsNoRetryFailureWhileAnotherAttemptTranscribes(t *testing.T) {
 	runParallel(t)
 	s := newRefinedSession(t, func(db *storage.SQLiteStore) session.Store { return db })
