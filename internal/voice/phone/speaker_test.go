@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -234,7 +235,10 @@ func TestACutDropsAWriteThatWouldWaitAndCountsIt(t *testing.T) {
 	}
 	_ = s.Close()
 	select {
-	case <-again:
+	case err := <-again:
+		if !errors.Is(err, errSpeakerClosed) {
+			t.Errorf("the held Write returned %v on Close, want %v", err, errSpeakerClosed)
+		}
 	case <-time.After(time.Second):
 		t.Fatal("a Write held by the paused page did not return when the Speaker closed")
 	}
