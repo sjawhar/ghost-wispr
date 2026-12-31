@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
@@ -48,6 +49,12 @@ func refinementWarningText(sessionID string, err error) string {
 	return fmt.Sprintf("Refinement after segment deletion failed for session %s: %s", sessionID, text)
 }
 
+// applyPendingSpliceRecoveryWarnings keeps on /api/status what the start's
+// recovery of segment deletions left undone (outcomes). A refinement after a
+// deletion whose attempt gave way to a newer attempt at the session's
+// refinement (session.ErrRefinementSuperseded) failed nothing: the newer
+// attempt's outcome stands, so it sets no warning for it. An audio recovery
+// the outcome reports is still cleared.
 func applyPendingSpliceRecoveryWarnings(registry *warningsRegistry, outcomes []pendingSpliceOutcome) {
 	for i := range outcomes {
 		outcome := outcomes[i]
@@ -55,6 +62,10 @@ func applyPendingSpliceRecoveryWarnings(registry *warningsRegistry, outcomes []p
 			clearPendingSpliceWarning(registry, outcome.Span.SessionID, outcome.Span.AudioPath)
 		}
 		if outcome.Err == nil {
+			continue
+		}
+		if errors.Is(outcome.Err, session.ErrRefinementSuperseded) {
+			slog.Info("refinement after segment deletion superseded by a newer attempt, whose outcome stands", "session_id", outcome.Span.SessionID, "recording", outcome.Span.AudioPath, "error", outcome.Err)
 			continue
 		}
 		var refinementErr refinementAfterSegmentDeletionError
@@ -72,6 +83,11 @@ type refinementRetryStore interface {
 	GetSession(id string) (storage.Session, error)
 }
 
+// retryRefinementWithWarningClear refines session sessionID with refine and
+// clears its "Refinement after segment deletion failed" warning once the
+// refinement reads completed. On any error from refine it returns the error
+// and clears nothing: an attempt that gave way to a newer one
+// (session.ErrRefinementSuperseded) refined nothing, whatever the store reads.
 func retryRefinementWithWarningClear(ctx context.Context, registry *warningsRegistry, store refinementRetryStore, sessionID string, refine func(context.Context, string, string, time.Time) error) error {
 	sess, err := store.GetSession(sessionID)
 	if err != nil {

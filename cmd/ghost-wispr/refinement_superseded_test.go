@@ -258,3 +258,41 @@ func TestAnOlderRetryThatGivesWayKeepsTheNewerPressesFailureWarning(t *testing.T
 		t.Errorf("the refinement is %q after both presses; want it failed, as the newer press recorded it", status)
 	}
 }
+
+// TestASupersededSegmentDeletionRefinementLeavesNoWarning fails if the
+// refinement a segment deletion owes, which the start runs
+// (refineUnfinishedDeletion), leaves "Refinement after segment deletion
+// failed" on /api/status when its attempt failed after a newer attempt (a
+// person's Retry) had begun and completed. The deletion's refinement wraps
+// any error (refinementAfterSegmentDeletionError), and
+// applyPendingSpliceRecoveryWarnings warned of every one: the page would
+// warn of a failure the session's refinement does not have.
+func TestASupersededSegmentDeletionRefinementLeavesNoWarning(t *testing.T) {
+	runParallel(t)
+	s := newSupersededRefinement(t)
+	runner := recoveryRunner(s.db, s.dir, nil, s.manager.RefineSession)
+	outcome := make(chan pendingSpliceOutcome, 1)
+	go func() { outcome <- runner.refineUnfinishedDeletion(context.Background(), nil, s.dir, s.id) }()
+	waitSuperseded(t, s.store.entered, "the deletion's refinement did not try to mark itself owed")
+	if err := s.manager.RefineSession(context.Background(), s.id, s.audio, s.started); err != nil {
+		t.Fatalf("a person's Retry: %v", err)
+	}
+	close(s.store.release)
+	var got pendingSpliceOutcome
+	select {
+	case got = <-outcome:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the deletion's refinement did not return within 30 s")
+	}
+	if !errors.Is(got.Err, session.ErrRefinementSuperseded) {
+		t.Fatalf("control: the deletion's refinement, whose mark failed after a newer attempt began, reported %v; want an error that wraps session.ErrRefinementSuperseded", got.Err)
+	}
+	registry := newWarningsRegistry()
+	applyPendingSpliceRecoveryWarnings(registry, []pendingSpliceOutcome{got})
+	if keys := registry.KeysWithPrefix(pendingSpliceRefinementKeyPrefix); len(keys) != 0 {
+		t.Errorf("after the deletion's refinement was superseded, /api/status warns %v; want no warning: the newer attempt's refinement completed", registry.List())
+	}
+	if status, transcript := s.refinement(t); status != storage.RefinementCompleted || transcript != supersededLine {
+		t.Errorf("the refinement is %q with %q; want it completed with %q", status, transcript, supersededLine)
+	}
+}

@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
@@ -125,5 +127,36 @@ func TestOnSessionMergedRestoresRemovedAudioBeforeRefining(t *testing.T) {
 	)
 	if retried != 1 || failed != 1 || summarized != 1 {
 		t.Fatalf("removed merge retry=%d failed=%d summarized=%d, want one each", retried, failed, summarized)
+	}
+}
+
+// TestOnSessionMergedMakesNoSummaryWhenItsRefinementGaveWay fails if the
+// merge hook makes its fallback summary, or records a failure, when the
+// merged session's refinement, run where its recording is, gave way to a
+// newer attempt at it (session.ErrRefinementSuperseded): the newer
+// attempt's outcome stands, and it makes the summary.
+func TestOnSessionMergedMakesNoSummaryWhenItsRefinementGaveWay(t *testing.T) {
+	started := time.Date(2026, 11, 13, 9, 0, 0, 0, time.UTC)
+	refined, summaries, failures := 0, 0, 0
+	onSessionMerged(
+		context.Background(),
+		&mergedHookStore{session: storage.Session{ID: "merged", AudioPath: "/audio/a.mp3", StartedAt: started}},
+		func(context.Context, string, string, time.Time) error {
+			refined++
+			return fmt.Errorf("refine session merged: %w", session.ErrRefinementSuperseded)
+		},
+		func(context.Context, string, time.Time) error { summaries++; return nil },
+		func(context.Context, string) error {
+			t.Fatal("the merge restored a recording this unit still has")
+			return nil
+		},
+		func(context.Context, string, error) { failures++ },
+		"merged",
+	)
+	if refined != 1 {
+		t.Fatalf("control: the merge refined %d times; want once", refined)
+	}
+	if summaries != 0 || failures != 0 {
+		t.Errorf("the merge, whose refinement gave way to a newer attempt, made %d fallback summary(ies) and recorded %d failure(s); want none of either: the newer attempt summarizes", summaries, failures)
 	}
 }
