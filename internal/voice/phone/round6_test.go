@@ -993,10 +993,11 @@ func TestANumberWithThousandsIsSaidWhole(t *testing.T) {
 }
 
 // TestAHeardProposalDroppedGivesANote fails if a proposal Sami heard to its
-// end is dropped while the call is live with no undone note, so that the
-// program never tells him it was not sent (VoiceAgentFull, round 6: the
-// engine may never speak of it). The control: when the call ends, its
-// drop gives no note, since no call is there to hear it.
+// end is dropped with no undone note, so that the program never tells him
+// it was not sent (VoiceAgentFull, round 6: the engine may never speak of
+// it): while the call is live, or as the call ends, when the note must be
+// kept, with an id, for the next call, its reason the call's end (Sol's
+// sixth review; TestADropOrUndoSamiHeardIsSaidAfterADisconnect says it).
 func TestAHeardProposalDroppedGivesANote(t *testing.T) {
 	for _, ended := range []bool{false, true} {
 		t.Run(fmt.Sprint("call ended ", ended), func(t *testing.T) {
@@ -1025,9 +1026,12 @@ func TestAHeardProposalDroppedGivesANote(t *testing.T) {
 			}
 			c.Close()
 			waitFor(t, "the proposal to be dropped", func() bool { return f.ActState(id) == StateDropped })
-			time.Sleep(propQuiet)
-			if r6Drain(notes, id, &got); len(got) != 0 {
-				t.Errorf("control: the proposal dropped as the call ended gave notes %+v; want none", got)
+			waitFor(t, "the note of the proposal the call ended", func() bool {
+				r6Drain(notes, id, &got)
+				return len(got) > 0
+			})
+			if got[0].Kind != "undone" || got[0].ID == "" || got[0].Reason != "ended" {
+				t.Errorf("the note is %+v; want undone, kept with an id for the next call, its reason the call's end (ended)", got[0])
 			}
 		})
 	}

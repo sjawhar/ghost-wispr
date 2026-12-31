@@ -26,10 +26,10 @@ import (
 func outLines() []string {
 	return []string{
 		"Sent.", "Answer sent.", "Approved.", "Changes requested.", "Comment posted.", "Message sent.", "Comment deleted.",
-		"Message withdrawn.", "Declined.",
+		"Message withdrawn.", "Withdrawal kept, not delivered yet.", "Declined.",
 		"Not sent: the ask changed.", "Not sent: the ask is closed.", "Not sent: the voice stopped before the undo time ended.",
-		"Not sent: it was refused.", "Maybe not sent. Check it in Dispatch.", "Not sent.", "Message kept, not delivered yet.",
-		"While you were away:",
+		"Not sent: it was refused.", "Not sent: the call ended first.", "Maybe not sent. Check it in Dispatch.", "Not sent.",
+		"Message kept, not delivered yet.", "While you were away:",
 	}
 }
 
