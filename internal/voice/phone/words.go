@@ -169,8 +169,10 @@ func echoShare(heard, said string) (share float64, words int) {
 
 // sentWords are the words that say a write went out, or a decision was
 // made: a queued approval is not approved, nor a queued answer answered,
-// until it leaves.
-const sentWords = `(?:sent|posted|submitted|approved|declined|answered|done)`
+// until it leaves. A review's verdict is made by approving or by
+// requesting changes ("I requested changes", "I asked for changes", "I
+// sent it back", "I rejected it").
+const sentWords = `(?:sent|posted|submitted|approved|declined|answered|done|rejected|requested changes|asked for changes|signed off|commented|messaged|left (?:a |the |your |his )?(?:comment|note|message))`
 
 // writeNouns are what a claim names as sent: "your answer was sent". A
 // document is not among them: "the spec was approved last week" is a fact.
@@ -178,13 +180,15 @@ const writeNouns = `(?:answer|choice|decision|reply|approval|review|response|sel
 
 // claimSent matches words that say a write has reached Dispatch: "I've
 // sent it", "your answer was posted", "it's been submitted", "Approved.",
-// "it went through".
+// "Changes requested.", "changes have been requested", "it went through".
 var claimSent = []*regexp.Regexp{
 	regexp.MustCompile(`\b(?:i|ive|i have|we|weve|we have)\s+` + claimAdv + sentWords + `\b`),
 	regexp.MustCompile(`\b(?:it|that|this|(?:your|the|his|samis) ` + writeNouns + `)\s+(?:has|have|was|were)\s+(?:been\s+)?` + claimAdv + sentWords + `\b`),
 	regexp.MustCompile(`\b(?:its|thats)\s+(?:been\s+|all\s+)?` + claimAdv + sentWords + `\b`),
-	regexp.MustCompile(`\b(?:it|that|this|(?:your|the|his|samis) ` + writeNouns + `)\s+` + claimAdv + `(?:went|has gone|have gone|got) through\b`),
-	regexp.MustCompile(`^(?:(?:done|okay|ok|got it|all set)\s+)?` + sentWords + `$`),
+	regexp.MustCompile(`\b(?:it|that|this|(?:your|the|his|samis) ` + writeNouns + `)\s+` + claimAdv + `(?:went|has gone|have gone|got) (?:through|out)\b`),
+	regexp.MustCompile(`\b(?:its|thats)\s+` + claimAdv + `gone (?:through|out)\b`),
+	regexp.MustCompile(`\bchanges\s+(?:have|has)\s+(?:now\s+)?been\s+` + claimAdv + `requested\b`),
+	regexp.MustCompile(`^(?:(?:done|okay|ok|got it|all set)\s+)?(?:` + sentWords + `|changes requested)$`),
 }
 
 // ClaimsSent reports whether spoken text says a write has already gone
@@ -206,9 +210,9 @@ var claimKindWords = []struct {
 	re    *regexp.Regexp
 	kinds []string
 }{
-	{regexp.MustCompile(`\b(?:approv|changes)`), []string{"review"}},
+	{regexp.MustCompile(`\b(?:approv|changes|sign(?:ed)? off|reject|sent it back)`), []string{"review"}},
 	{regexp.MustCompile(`\b(?:answer|option|choice|chose|picked|selected|selection)`), []string{"answer_ask"}},
-	{regexp.MustCompile(`\bdeclin`), []string{"decline_ask"}},
+	{regexp.MustCompile(`\b(?:declin|reject)`), []string{"decline_ask"}},
 	{regexp.MustCompile(`\b(?:comment|posted)`), []string{"comment"}},
 	{regexp.MustCompile(`\b(?:messag|told|asked)`), []string{"ask_agent", "tell_agent"}},
 }
@@ -231,14 +235,33 @@ func claimKinds(text string) []string {
 var echoNegations = map[string]bool{"dont": true, "doesnt": true, "didnt": true, "wont": true, "cant": true, "shouldnt": true,
 	"not": true, "no": true, "never": true, "stop": true, "wait": true}
 
-// newNegation reports whether heard holds a negation that said does not.
+// newNegation reports whether heard holds a negation that said does not
+// hold before the same word: one the voice never said, or said about
+// something else. "Don't approve the rollout option now" holds "don't
+// approve"; "Don't close the tab. Approve the rollout option now" holds
+// "don't" only before "close", so the first is Sami's, not its echo. A
+// negation that ends the heard words is compared with the word before it.
 func newNegation(heard, said string) bool {
-	has := map[string]bool{}
-	for _, w := range strings.Fields(norm(said)) {
-		has[w] = true
+	s := strings.Fields(norm(said))
+	pairs := map[[2]string]bool{}
+	for i := 0; i+1 < len(s); i++ {
+		pairs[[2]string{s[i], s[i+1]}] = true
 	}
-	for _, w := range strings.Fields(norm(heard)) {
-		if echoNegations[w] && !has[w] {
+	h := strings.Fields(norm(heard))
+	for i, w := range h {
+		if !echoNegations[w] {
+			continue
+		}
+		switch {
+		case i+1 < len(h):
+			if !pairs[[2]string{w, h[i+1]}] {
+				return true
+			}
+		case i > 0:
+			if !pairs[[2]string{h[i-1], w}] {
+				return true
+			}
+		case !slices.Contains(s, w):
 			return true
 		}
 	}

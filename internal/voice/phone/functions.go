@@ -1173,13 +1173,18 @@ func matchOption(options []Option, p string) (string, error) {
 	return "", fmt.Errorf("%q matches no option. The options are: %s", p, strings.Join(labels, "; "))
 }
 
+// queued is a queued write's result. It gives the voice the write's receipt
+// to say (receiptText): Sami's undo time starts when he has heard that
+// receipt to its end, and only that receipt starts it (isReceipt).
 func (f *Functions) queued(p *Pending, extra map[string]any) tools.Result {
+	receipt := receiptText(p, f.queue.Wait())
 	out := map[string]any{"queued": true, "act": p.Act, "ask": p.Title, "sends_seconds_after_you_speak": int(f.queue.Wait().Seconds()), "what": p.Summary,
-		"say": "Say in one short sentence what you queued on which ask, and that it leaves a few seconds after you finish unless Sami says undo. It is not sent yet: do not say it was sent."}
+		"receipt": receipt,
+		"say":     "Say this receipt to Sami, in these words: \"" + receipt + "\" His undo time starts when he has heard it to its end. The write is not sent yet: never say that it was sent, answered or approved."}
 	for k, v := range extra {
 		out[k] = v
 	}
-	f.cfg.Audit.Write(p.Call, "queued", map[string]any{"act": p.Act, "kind": p.Kind, "ask": p.AskID, "title": p.Title, "summary": p.Summary})
+	f.cfg.Audit.Write(p.Call, "queued", map[string]any{"act": p.Act, "kind": p.Kind, "ask": p.AskID, "title": p.Title, "summary": p.Summary, "receipt": receipt})
 	return jsonOut(tools.StatusOK, out)
 }
 

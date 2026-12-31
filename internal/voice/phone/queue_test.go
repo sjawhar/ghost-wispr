@@ -251,6 +251,9 @@ func TestTheUndoTimeStartsOnceWhenSamiHasHeardTheReceipt(t *testing.T) {
 	if sends.Load() != 0 || q.Items()[1].State != StateQueued {
 		t.Fatalf("the fallback sent a write while its receipt played: sends %d, state %s", sends.Load(), q.Items()[1].State)
 	}
+	if len(timers.waits) != 4 || timers.waits[3] != 8*time.Second {
+		t.Fatalf("the held write is timed for %v, want one more 8 s after the fallback", timers.waits)
+	}
 	q.Release("q2") // the speech was cut
 	deadline := time.Now().Add(5 * time.Second)
 	for sends.Load() != 1 {
@@ -262,12 +265,12 @@ func TestTheUndoTimeStartsOnceWhenSamiHasHeardTheReceipt(t *testing.T) {
 
 	// A write the voice never tells of: the fallback sends it, once.
 	add(t, q, "answer_ask", "ask-3", "Another ask", "option 1", "call-3", send)
-	timers.fire(3)
+	timers.fire(4)
 	if sends.Load() != 2 || len(*done) != 2 || (*done)[1].State != StateSent {
 		t.Fatalf("the fallback sent %d, done %+v; want two sent", sends.Load(), *done)
 	}
 	q.Arm("q3") // a speech ends after the fallback sent it
-	if len(timers.waits) != 4 {
+	if len(timers.waits) != 5 {
 		t.Fatalf("a sent write was armed again: timers %v", timers.waits)
 	}
 }
