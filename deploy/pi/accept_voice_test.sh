@@ -1937,7 +1937,9 @@ def arecord(args):
         while not os.path.exists(path + ".pid") and time.monotonic() < wait_until:
             time.sleep(0.005)
         pid_seen = os.path.exists(path + ".pid")
-    f = None if reopen else open(path, "wb")
+    # Unbuffered: a SIGTERM can come during a write to it, and its handler (stopped) writes to it too,
+    # which a buffered file refuses inside the first write.
+    f = None if reopen else open(path, "wb", buffering=0)
 
     def put(data, mode="ab"):
         if reopen:
