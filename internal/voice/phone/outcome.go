@@ -426,3 +426,7 @@ func (f *Functions) saveNotesLocked() {
 		f.logf("phone: keep the notes Sami has not heard in %s: %v", path, err)
 	}
 }
+
+// Heard takes the call's word that the line of note id was heard to its
+// end.
+func (f *Functions) Heard(id string) {}

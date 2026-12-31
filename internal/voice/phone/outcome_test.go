@@ -586,9 +586,10 @@ func TestTheNotesSamiHasNotHeardSurviveARestart(t *testing.T) {
 }
 
 // TestTheNotesFileIsBoundedAndAcknowledged fails if the notes file keeps
-// more than maxPending notes, keeps a note the page acknowledged, or if a
-// note after a restart takes the id of one kept from before it (the page's
-// acknowledgement of one would drop the other).
+// more than maxPending notes, drops a note only the page acknowledged
+// (its line was not heard), keeps one the page acknowledged and whose line
+// was heard, or if a note after a restart takes the id of one kept from
+// before it (the page's acknowledgement of one would drop the other).
 func TestTheNotesFileIsBoundedAndAcknowledged(t *testing.T) {
 	notes := t.TempDir() + "/notes.json"
 	first := outFunctionsAt(t, outMade(t), notes)
@@ -600,13 +601,19 @@ func TestTheNotesFileIsBoundedAndAcknowledged(t *testing.T) {
 	if len(kept) != maxPending || kept[0].Title != "ask 3" || kept[len(kept)-1].Title != fmt.Sprintf("ask %d", maxPending+2) {
 		t.Fatalf("after a restart, %d notes are kept (%+v); want the newest %d, ask 3 to ask %d", len(kept), kept, maxPending, maxPending+2)
 	}
-	// The page acknowledges a note from the middle: it is gone from the
-	// file at once, with no other change to write it.
+	// The page acknowledges a note from the middle: it is kept, as its
+	// line was not heard.
 	gone := kept[5].ID
 	second.Ack(gone)
+	if acked := outReplayed(t, outFunctionsAt(t, outMade(t), notes)); len(acked) != maxPending {
+		t.Fatalf("after the page acknowledged %s, whose line was not heard, %d notes are kept; want all %d", gone, len(acked), maxPending)
+	}
+	// Its line is heard to its end: it is gone from the file at once, with
+	// no other change to write it.
+	second.Heard(gone)
 	acked := outReplayed(t, outFunctionsAt(t, outMade(t), notes))
 	if len(acked) != maxPending-1 {
-		t.Fatalf("after the page acknowledged %s, %d notes are kept (%+v); want the other %d", gone, len(acked), acked, maxPending-1)
+		t.Fatalf("after the page acknowledged %s and its line was heard, %d notes are kept (%+v); want the other %d", gone, len(acked), acked, maxPending-1)
 	}
 	ids := map[string]bool{}
 	for i := range acked {
@@ -625,6 +632,78 @@ func TestTheNotesFileIsBoundedAndAcknowledged(t *testing.T) {
 	if newest := third[len(third)-1]; newest.Title != "a new ask" || newest.ID == "" || ids[newest.ID] {
 		t.Errorf("the note after the restart is %+v; want a new ask, with an id none of the kept notes has", newest)
 	}
+}
+
+// outAck has the call's page acknowledge the first note it has with an id,
+// once it has one, as the page does.
+func outAck(t *testing.T, c *Call, pg *outPage) {
+	t.Helper()
+	id := ""
+	outWait(t, "the page to have a note", func() bool {
+		pg.mu.Lock()
+		defer pg.mu.Unlock()
+		for i := range pg.notes {
+			if pg.notes[i].ID != "" {
+				id = pg.notes[i].ID
+				return true
+			}
+		}
+		return false
+	})
+	c.Ack(id)
+}
+
+// outHeardToEnd reports whether the audit has line heard to its end.
+func outHeardToEnd(a *Audit, line string) bool {
+	for _, e := range outEvents(a, "outcome_heard", line) {
+		if e["heard"] == true {
+			return true
+		}
+	}
+	return false
+}
+
+// TestANoteIsKeptUntilItsLineIsHeardToItsEnd fails if a write's outcome
+// note is done once the page has it while its line did not play to its
+// end: a call that ends during the line must leave the note to be said on
+// the next call. The control: a line heard to its end, with the page's
+// acknowledgement, leaves nothing to replay.
+func TestANoteIsKeptUntilItsLineIsHeardToItsEnd(t *testing.T) {
+	// The longest of the test's clips: 1.09 s with its lead.
+	const line = "Maybe not sent. Check it in Dispatch."
+	unknown := func() *Pending { return outPending("answer_ask", "", StateUnknown, errors.New("no answer came")) }
+	t.Run("the call ends during the line", func(t *testing.T) {
+		t.Parallel()
+		f := outFunctions(t, outMade(t))
+		first, _, firstPage := outCall(t, f)
+		f.queueDone(unknown())
+		outWait(t, "the line to start", func() bool { return len(outEvents(f.cfg.Audit, "outcome_played", line)) > 0 })
+		outAck(t, first, firstPage)
+		time.Sleep(400 * time.Millisecond)
+		first.Close()
+		if fields := outHeard(t, f.cfg.Audit, line); fields["heard"] != false {
+			t.Fatalf("the line ended %v; want it cut by the call's end, or the test proves nothing", fields)
+		}
+		next, _, nextPage := outCall(t, f)
+		outWait(t, "the line heard to its end on the next call", func() bool { return outHeardToEnd(f.cfg.Audit, line) })
+		outAck(t, next, nextPage)
+		if again := outReplayed(t, f); len(again) != 0 {
+			t.Errorf("after its line was heard on the next call and the page has it, the note is replayed again: %+v", again)
+		}
+	})
+	t.Run("control: the line ends", func(t *testing.T) {
+		t.Parallel()
+		f := outFunctions(t, outMade(t))
+		c, _, pg := outCall(t, f)
+		f.queueDone(unknown())
+		if fields := outHeard(t, f.cfg.Audit, line); fields["heard"] != true {
+			t.Fatalf("control: the line ended unheard: %v", fields)
+		}
+		outAck(t, c, pg)
+		if again := outReplayed(t, f); len(again) != 0 {
+			t.Errorf("control: a note whose line was heard and which the page has is replayed: %+v", again)
+		}
+	})
 }
 
 // TestTheOutcomeLineIsInTheEchoRecord fails if the line's words, played by

@@ -731,8 +731,10 @@ func TestDeclineIsOffAndSendsNothing(t *testing.T) {
 // TestAFailureNoteIsKeptUntilThePageHasIt fails if a failure's note is
 // dropped once a listener took it but before the page said it showed it
 // (the finding on dabfbb7: a page gone mid-note lost it), or if one the
-// page acknowledged comes again. The control: an agent's reply note is not
-// kept (a write's outcome note is: TestAWriteSettledWithNoCallIsSaidOnTheNextCall).
+// page acknowledged, and whose line was heard, comes again. The control: an
+// agent's reply note is not kept (a write's outcome note is:
+// TestAWriteSettledWithNoCallIsSaidOnTheNextCall, and until its line is
+// heard: TestANoteIsKeptUntilItsLineIsHeardToItsEnd).
 func TestAFailureNoteIsKeptUntilThePageHasIt(t *testing.T) {
 	f := testFunctions(t, newStandIn())
 	got := make(chan Note, 8)
@@ -760,6 +762,7 @@ func TestAFailureNoteIsKeptUntilThePageHasIt(t *testing.T) {
 	}
 	remove()
 	f.Ack(n.ID)
+	f.Heard(n.ID)
 	remove = listen()
 	f.note(&Note{Kind: "agent_reply", Title: "An agent", Text: "Done."})
 	if reply := next("the reply note"); reply.Kind != "agent_reply" || reply.ID != "" {
