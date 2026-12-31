@@ -1396,6 +1396,16 @@ type EndOption int
 // since its recording is back (RestoreAudioForRefinement).
 const OwesRefinement EndOption = 1
 
+// RefinementOwed is the option a write takes when owed says this unit
+// refines the recording the write leaves the session: OwesRefinement, else
+// none.
+func RefinementOwed(owed bool) []EndOption {
+	if !owed {
+		return nil
+	}
+	return []EndOption{OwesRefinement}
+}
+
 // EndSession ends a session with its saved recording. A session that ends
 // without one (it could not be saved, or none was made) can never be refined,
 // so its refinement status becomes the terminal no_audio in the same write.
