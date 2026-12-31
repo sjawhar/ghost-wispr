@@ -485,32 +485,53 @@ func TestAnAnswerHeardBeforeTheSessionStartsWaitsNoMore(t *testing.T) {
 
 // A start that settles while a conversation that ended still closes gives its
 // answer the session too. The conversation's delivery_settled line came before
-// the answer's row, so one more line names the row's exchange.
+// the answer's row, so one more line names the row's exchange. Its control: a
+// start that settles while the conversation is open adds no line, as a reader
+// of the record judges the conversation's words at the first that names them.
 func TestAStartWhileTheConversationClosesRecordsItsAnswer(t *testing.T) {
 	runParallel(t)
-	r, _, c := unboundRig(t)
-	sayUndecided(t, c, 3201, unboundAnswer)
-	gate := make(chan struct{})
-	r.talkOf(t, c).ops.push(func() { <-gate }) // the close waits for the voice's queue
-	settled := func() (lines []string) {
-		for _, line := range r.timingLines() {
-			if line.event == "delivery_settled" {
-				lines = append(lines, fmt.Sprintf("%s %v", line.sessionID, line.kv))
+	for _, tc := range []struct {
+		name string
+		open bool
+		want []string
+	}{
+		{name: "control: it is open", open: true, want: []string{"sess-1 [exchanges 1 complete true]"}},
+		{name: "it closes", want: []string{" [exchanges  complete true]", "sess-1 [exchanges 1 complete true]"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, _, c := unboundRig(t)
+			sayUndecided(t, c, 3201, unboundAnswer)
+			gate := make(chan struct{})
+			r.talkOf(t, c).ops.push(func() { <-gate }) // the close waits for the voice's queue
+			settled := func() (lines []string) {
+				for _, line := range r.timingLines() {
+					if line.event == "delivery_settled" {
+						lines = append(lines, fmt.Sprintf("%s %v", line.sessionID, line.kv))
+					}
+				}
+				return lines
 			}
-		}
-		return lines
-	}
-	c.endEvents()
-	eventually(t, "the delivery_settled line", func() bool { return len(settled()) == 1 })
-	startSettles(r)
-	r.l.SessionStarted("sess-1", 1)
-	close(gate)
-	eventually(t, "the conversation gone", r.noTalks)
-	drainRecord(t, r)
-	if want := []string{" [exchanges  complete true]", "sess-1 [exchanges 1 complete true]"}; !slices.Equal(settled(), want) {
-		t.Errorf("the delivery_settled lines are %q, want %q", settled(), want)
-	}
-	if told := openAnother(t, r, true); !slices.Equal(told.results, []string{unboundAnswer}) {
-		t.Errorf("the next wake told %q, want the answer", told.results)
+			starts := func() {
+				startSettles(r)
+				r.l.SessionStarted("sess-1", 1)
+			}
+			if tc.open {
+				starts()
+			}
+			c.endEvents()
+			eventually(t, "the delivery_settled line", func() bool { return len(settled()) > 0 })
+			if !tc.open {
+				starts()
+			}
+			close(gate)
+			eventually(t, "the conversation gone", r.noTalks)
+			drainRecord(t, r)
+			if !slices.Equal(settled(), tc.want) {
+				t.Errorf("the delivery_settled lines are %q, want %q", settled(), tc.want)
+			}
+			if told := openAnother(t, r, true); !slices.Equal(told.results, []string{unboundAnswer}) {
+				t.Errorf("the next wake told %q, want the answer", told.results)
+			}
+		})
 	}
 }
