@@ -238,10 +238,10 @@ func TestAClaimOfRequestedChangesIsCheckedAndUnknownStaysUnknown(t *testing.T) {
 				t.Errorf("falseClaim(%q) with the review only proposed = %q, queued %t; want the correction that it is not sent yet", claim, why, q)
 			}
 		}
-		if why, _ := c.falseClaim("I requested changes.", []turnAct{{kind: "review", state: StateFailed}}); why == "" {
+		if why, _ := c.falseClaim("I requested changes.", []turnAct{{kind: "review", verdict: verdictChanges, state: StateFailed}}); why == "" {
 			t.Error("\"I requested changes.\" passed for a review that failed")
 		}
-		if why, _ := c.falseClaim("I requested changes.", []turnAct{{kind: "review", state: StateSent}}); why != "" {
+		if why, _ := c.falseClaim("I requested changes.", []turnAct{{kind: "review", verdict: verdictChanges, state: StateSent}}); why != "" {
 			t.Errorf("control: a request for changes that was sent = %q, want no correction", why)
 		}
 		for _, fact := range []string{"The reviewer requested changes on the pull request last week.", "Changes were requested by the reviewer."} {

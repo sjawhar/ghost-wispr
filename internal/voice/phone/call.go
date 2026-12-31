@@ -59,13 +59,14 @@ const noWriteSay = "Nothing was written. Ask Sami what he wants, and act when he
 const announceWordTime = 400 * time.Millisecond
 
 // turnAct is a write proposed in Sami's current turn, or committed by his
-// yes: its act (w1, …), its kind (the function that proposed it), the ask
-// it is on, the asks it is on (for a comment those on its issue, for a
-// message those its session wrote), and a settled outcome, when one is
-// given instead of the act's own state.
+// yes: its act (w1, …), its kind (the function that proposed it), a
+// review's verdict (verdictApprove, verdictChanges), the ask it is on, the
+// asks it is on (for a comment those on its issue, for a message those its
+// session wrote), and a settled outcome, when one is given instead of the
+// act's own state.
 type turnAct struct {
-	act, kind, ask, state string
-	asks                  []string
+	act, kind, verdict, ask, state string
+	asks                           []string
 }
 
 // on reports whether a is a write on ask.

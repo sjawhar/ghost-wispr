@@ -140,7 +140,7 @@ func (w *act) view(state string) Pending {
 
 // turn is w as a write of Sami's turn, for the claim check.
 func (w *act) turn() turnAct {
-	return turnAct{act: w.ID, kind: w.Kind, ask: w.AskID, asks: slices.Clone(w.asks)}
+	return turnAct{act: w.ID, kind: w.Kind, verdict: w.Verdict, ask: w.AskID, asks: slices.Clone(w.asks)}
 }
 
 // signature ends every write: it claims no words of Sami's, only how the

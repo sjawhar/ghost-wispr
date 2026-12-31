@@ -13,12 +13,21 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
-// fakeVoice is a voice whose one conversation the test drives.
-type fakeVoice struct{ conv *fakeConv }
+// fakeVoice is a voice whose one conversation the test drives. pieces makes
+// it an engine that gives Sami's words in pieces with no end of his turn,
+// as GPT-Live does: it does not give whole turns (voice.WholeTurns). start
+// is what the call opened it with.
+type fakeVoice struct {
+	conv   *fakeConv
+	pieces bool
+	start  *voice.Start
+}
 
 func (v *fakeVoice) Engine() string     { return "fake" }
 func (v *fakeVoice) KeepsSession() bool { return false }
-func (v *fakeVoice) Open(context.Context, *voice.Start) (voice.Conversation, error) {
+func (v *fakeVoice) WholeTurns() bool   { return !v.pieces }
+func (v *fakeVoice) Open(_ context.Context, s *voice.Start) (voice.Conversation, error) {
+	v.start = s
 	return v.conv, nil
 }
 
@@ -58,7 +67,12 @@ func (c *fakeConv) call(id, name, args string) {
 	c.events <- voice.TalkEvent{Kind: voice.Call, Call: tools.Call{ID: id, Name: name, Args: json.RawMessage(args)}}
 }
 
-func (c *fakeConv) hear(text string) { c.events <- voice.TalkEvent{Kind: voice.Heard, Text: text} }
+// hear has Sami say text as one whole turn: the engine reports that he
+// began to speak, then his words.
+func (c *fakeConv) hear(text string) {
+	c.events <- voice.TalkEvent{Kind: voice.UserSpeechStarted}
+	c.events <- voice.TalkEvent{Kind: voice.Heard, Text: text}
+}
 
 // say gives the call a speech of the voice in one fragment, and its
 // delivery: Sami heard it to its end (confirmed), or not.
@@ -163,8 +177,10 @@ func TestAWriteNeedsSamisOwnWordsSinceTheLastNote(t *testing.T) {
 // TestAProposedWriteIsNeverSaidToBeSent fails if the voice says a write
 // still only proposed was sent and the call does not correct it (the
 // finding on 61d2dcd: a queued answer counted as written), or if saying
-// the proposal itself draws a correction. The control: the proposal, said
-// word for word, is no claim, and one correction comes for the false one.
+// the proposal itself draws a correction. It fails too if the proposal
+// still waits once the voice spoke again after it (round 6: a later yes
+// could answer the later words). The control: the proposal, said word for
+// word, is no claim, and one correction comes for the false one.
 func TestAProposedWriteIsNeverSaidToBeSent(t *testing.T) {
 	s := newStandIn()
 	conv, f := testCall(t, s, 5*time.Second)
@@ -184,8 +200,8 @@ func TestAProposedWriteIsNeverSaidToBeSent(t *testing.T) {
 	if n := conv.told("Correction from the program"); n != 1 {
 		t.Errorf("%d corrections, want 1: the false claim drew one, the proposal none", n)
 	}
-	if st := f.ActState(actOf(r)); st != StateProposed {
-		t.Errorf("the answer is %q, want still proposed: Sami said no yes", st)
+	if st := f.ActState(actOf(r)); st != StateDropped {
+		t.Errorf("the answer is %q, want dropped: the voice spoke again after it, and Sami said no yes", st)
 	}
 }
 

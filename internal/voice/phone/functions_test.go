@@ -34,6 +34,11 @@ type standIn struct {
 	noReceipt bool
 	// commentStatus, when set, is the status a comment is refused with.
 	commentStatus int
+	// receiptText, when set, is the text a taken answer comes back with,
+	// and commentBody the body a made comment comes back with: a receipt
+	// that holds other text than was sent.
+	receiptText *string
+	commentBody string
 }
 
 type answerPost struct {
@@ -99,7 +104,11 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				_, _ = w.Write([]byte(`{}`))
 				return
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "state": "answered", "answer": map[string]any{"selected": p.Selected, "text": p.Text}})
+			text := p.Text
+			if s.receiptText != nil {
+				text = *s.receiptText
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "state": "answered", "answer": map[string]any{"selected": p.Selected, "text": text}})
 			return
 		}
 		http.NotFound(w, r)
@@ -111,6 +120,10 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		s.comments++
 		w.WriteHeader(http.StatusCreated)
+		if s.commentBody != "" {
+			_, _ = fmt.Fprintf(w, `{"id":"cm-%d","body":%q}`, s.comments, s.commentBody)
+			return
+		}
 		_, _ = fmt.Fprintf(w, `{"id":"cm-%d"}`, s.comments)
 	case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v1/comments/"):
 		s.deleted = append(s.deleted, strings.TrimPrefix(r.URL.Path, "/api/v1/comments/"))
@@ -634,12 +647,18 @@ func TestAReusedIDRunsInANewConversation(t *testing.T) {
 
 // TestShutdownClosesAdmissionThenDrains fails if Close sends the queue
 // before a call worker running ends, if a worker starts once Close has
-// begun, if a proposal is made once Close has begun, or if the write Sami
-// heard in at-once mode is not sent by the flush (the finding on dabfbb7:
-// nothing waited for the workers, and Add took writes after Flush).
+// begun, or if a proposal is made once Close has begun (the finding on
+// dabfbb7: nothing waited for the workers, and Add took writes after
+// Flush). It fails too if the write Sami heard in at-once mode is sent by
+// the flush before its undo time ended, or if Sami is not told that it was
+// not sent (Sol's fifth review: the flush cut the eight seconds short).
+// The controls of a write that is due or already sending are the queue's
+// (TestFlushCancelsOnlyWhatIsNotDueYet, TestFlushWaitsForASendInFlight).
 func TestShutdownClosesAdmissionThenDrains(t *testing.T) {
 	s := newStandIn()
 	f := testFunctionsMode(t, s, PostAtOnce, 5*time.Second)
+	notes := make(chan Note, 8)
+	defer f.Listen(func(n *Note) { notes <- *n })()
 	run(t, f, "c1", "inbox", `{}`)
 	heard := run(t, f, "c2", "answer_ask", `{"ask":"a1","option":"2"}`)
 	if heard.Status != tools.StatusOK {
@@ -686,8 +705,20 @@ func TestShutdownClosesAdmissionThenDrains(t *testing.T) {
 	if r.Status != tools.StatusRefused || !strings.Contains(r.Output, "stopping") {
 		t.Errorf("the worker's proposal during Close = %+v; want it refused as the voice stops", r)
 	}
-	if got := s.taken(); len(got) != 1 || got[0].Ask != "ask-1" {
-		t.Fatalf("Dispatch took %+v; want the heard answer, sent by the flush", got)
+	if got := s.taken(); len(got) != 0 {
+		t.Fatalf("Dispatch took %+v; want nothing: the flush came before the undo time of the heard answer ended", got)
+	}
+	if st := f.ActState(actOf(heard)); st != StateCancelled {
+		t.Errorf("the heard answer is %s after the flush, want cancelled", st)
+	}
+	var told *Note
+	for len(notes) > 0 {
+		if n := <-notes; n.Act == actOf(heard) {
+			told = &n
+		}
+	}
+	if told == nil || told.Kind != StateFailed || told.Reason != "stopped" || !strings.Contains(told.Text, "undo time ended") {
+		t.Errorf("the note of the heard answer is %+v; want a failure, reason stopped, saying it was not sent as the voice stopped before the undo time ended", told)
 	}
 	if r := run(t, f, "c4", "answer_ask", `{"ask":"a2","option":"1"}`); r.Status != tools.StatusRefused || !strings.Contains(r.Output, "stopping") {
 		t.Errorf("a write after the flush = %+v; want it refused as the voice stops", r)
@@ -798,7 +829,7 @@ func TestUndoTakesBackTheNewestWrite(t *testing.T) {
 	propYes(t, f, rc)
 	waitFor(t, "the comment to be posted", func() bool { return f.ActState(actOf(rc)) == StateSent })
 	r := run(t, f, "c4", "undo", `{}`)
-	if r.Status != tools.StatusOK || !strings.Contains(propSentence(r), "Ready to delete your comment") || !strings.Contains(propSentence(r), "Hold this one.") {
+	if r.Status != tools.StatusOK || !strings.Contains(propSentence(r), "Ready to delete the comment") || !strings.Contains(propSentence(r), "Hold this one.") {
 		t.Fatalf("undo = %+v; want the proposal to delete the comment", r)
 	}
 	if got := s.deletedComments(); len(got) != 0 {

@@ -1,0 +1,805 @@
+package phone
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"regexp"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/voice"
+	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
+)
+
+// The tests of Sol's fifth review (round 6 of sjawhar/ghost-wispr #361,
+// INFRA-10431): a yes, a refusal and an undo count only on a whole turn of
+// Sami's, begun after the proposal played to its end; the playback that
+// confirms a proposal is its own; shutdown never shortens the undo time;
+// a spoken undo reaches the write it means at once. Their helpers start
+// with r6.
+
+// r6Call is a call on a fake voice that gives Sami's words in pieces
+// (pieces) or as whole turns, with the functions of Dispatch h in post mode
+// mode, whose queued writes wait wait; and the voice.
+func r6Call(t *testing.T, h http.Handler, mode PostMode, wait time.Duration, pieces bool) (*Call, *fakeConv, *Functions, *fakeVoice) {
+	t.Helper()
+	f := testFunctionsMode(t, h, mode, wait)
+	conv := newFakeConv()
+	v := &fakeVoice{conv: conv, pieces: pieces}
+	c, err := StartCall(context.Background(), &CallConfig{Voice: v, Functions: f, Audit: f.cfg.Audit,
+		Send: func(bool, []byte) error { return nil }, SessionID: "test", Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Close)
+	return c, conv, f, v
+}
+
+// r6Piece gives the call words of Sami's with no report that he began to
+// speak: a piece of a turn, as GPT-Live gives them, or a turn whose start
+// the test reported itself. It returns once the call took them.
+func r6Piece(t *testing.T, c *Call, conv *fakeConv, text string) {
+	t.Helper()
+	heard := func() int {
+		n := 0
+		for _, e := range c.cfg.Audit.Events() {
+			if e.Event == "heard" && e.Fields["text"] == text {
+				n++
+			}
+		}
+		return n
+	}
+	before := heard()
+	conv.events <- voice.TalkEvent{Kind: voice.Heard, Text: text}
+	waitFor(t, "the call to take "+text, func() bool { return heard() > before })
+}
+
+// r6Play has the voice play a speech of one fragment to its end on the
+// speaker: it began, its words came, it was confirmed played, and it ended.
+// Its words are then the voice's, for the echo check, for the echo window.
+func r6Play(conv *fakeConv, speech uint64, text string) {
+	frag := fmt.Sprint("r", speech)
+	conv.events <- voice.TalkEvent{Kind: voice.SpeechStarted, Speech: speech}
+	conv.events <- voice.TalkEvent{Kind: voice.Said, Speech: speech, Fragment: frag, Text: text}
+	conv.events <- voice.TalkEvent{Kind: voice.Delivered, Speech: speech, Fragments: []string{frag}, Outcome: voice.OutcomeConfirmed}
+	conv.events <- voice.TalkEvent{Kind: voice.SpeechEnded, Speech: speech}
+}
+
+// r6Inbox has the voice read the Inbox.
+func r6Inbox(t *testing.T, conv *fakeConv) {
+	t.Helper()
+	conv.call("c1", "inbox", `{}`)
+	if r := conv.answer(t, "c1"); r.Status != tools.StatusOK {
+		t.Fatalf("inbox = %+v", r)
+	}
+}
+
+// r6Asks adds asks to the stand-in's Inbox, after its own four (a5, a6, …).
+func r6Asks(s *propStandIn, asks ...Ask) {
+	s.standIn.mu.Lock()
+	defer s.standIn.mu.Unlock()
+	s.asks = append(s.asks, asks...)
+}
+
+// r6YesNo is a question on the freeze of the payment services whose
+// options are Yes and No.
+func r6YesNo(id, question string) Ask {
+	return Ask{ID: id, IssueKey: "OPS-9", Issue: &IssueRef{Key: "OPS-9", Title: "Freeze of the payment services"}, Kind: "question",
+		Question: question, WaitingOn: "human", State: "open", EditedAt: new("2026-12-30T07:00:00Z"),
+		Options: []Option{{ID: "y", Label: "Yes"}, {ID: "n", Label: "No"}}}
+}
+
+// r6Number is the number a proposal begins with, if any ("Proposal
+// twenty-one. ").
+var r6Number = regexp.MustCompile(`^Proposal [a-z -]+\. `)
+
+// r6Content is the words of a proposal without the number it begins with:
+// what Sami hears of what it does.
+func r6Content(sentence string) []string { return wordsOf(r6Number.ReplaceAllString(sentence, "")) }
+
+// r6Notes collects f's notes until the test ends.
+func r6Notes(t *testing.T, f *Functions) chan Note {
+	t.Helper()
+	notes := make(chan Note, 32)
+	t.Cleanup(f.Listen(func(n *Note) {
+		select {
+		case notes <- *n:
+		default:
+		}
+	}))
+	return notes
+}
+
+// TestAnEngineOfPiecesOffersNoWrite fails if a call on an engine that gives
+// Sami's words in pieces with no end of his turn (GPT-Live's
+// session.input_transcript.delta) is offered a write function, runs a
+// write call, or lets the piece "Yes" of "Yes, but don't send it." send a
+// write (Sol's Blocker at feaff15). The control: on an engine of whole
+// turns (Deepgram's one ConversationText for each turn), the writes are
+// offered, and a whole "Yes." after the proposal sends it.
+func TestAnEngineOfPiecesOffersNoWrite(t *testing.T) {
+	for _, pieces := range []bool{true, false} {
+		t.Run(fmt.Sprint("pieces ", pieces), func(t *testing.T) {
+			t.Parallel()
+			s := newPropStandIn()
+			c, conv, _, v := r6Call(t, s, PostConfirm, propWait, pieces)
+			var writes []string
+			for _, fn := range v.start.Functions {
+				if fn.Writes {
+					writes = append(writes, fn.Name)
+				}
+			}
+			switch {
+			case pieces && len(writes) != 0:
+				t.Errorf("the engine of pieces was offered the writes %v", writes)
+			case !pieces && !slices.Contains(writes, "answer_ask"):
+				t.Errorf("control: the engine of whole turns was offered the writes %v, without answer_ask", writes)
+			}
+			r6Inbox(t, conv)
+			if pieces {
+				r6Piece(t, c, conv, "Answer the nightly rollout checklist with option two.")
+			} else {
+				propUtter(t, c, conv, "Answer the nightly rollout checklist with option two.")
+			}
+			conv.call("c2", "answer_ask", `{"ask":"a2","option":"2"}`)
+			r := conv.answer(t, "c2")
+			sentence := propSentence(r)
+			switch {
+			case pieces && (r.Status == tools.StatusOK || !strings.Contains(r.Output, "only reads")):
+				t.Errorf("a write call on the engine of pieces = %+v; want it refused: the voice only reads", r)
+			case !pieces && sentence == "":
+				t.Fatalf("control: answer_ask = %+v, want a proposal", r)
+			}
+			if sentence != "" {
+				propSay(conv, 1, sentence)
+			}
+			if !pieces {
+				propUtter(t, c, conv, "Yes.")
+				waitFor(t, "the answer to the whole yes", func() bool { return len(s.answers()) == 1 })
+				return
+			}
+			r6Piece(t, c, conv, "Yes")
+			r6Piece(t, c, conv, ", but don't send it.")
+			time.Sleep(propQuiet)
+			if got := s.answers(); len(got) != 0 {
+				t.Fatalf("the piece \"Yes\" of \"Yes, but don't send it.\" sent %+v", got)
+			}
+		})
+	}
+}
+
+// TestARefusalIsNeverIgnored fails if Sami's "No." to a proposal whose own
+// text holds "no", played on the speaker just now, leaves it waiting, so
+// that his "Yes." to the voice's next question sends it (Sol's fifth
+// review: a reply whose words were all played was taken for echo and
+// ignored). The control: a "Yes." after the same proposal sends it.
+func TestARefusalIsNeverIgnored(t *testing.T) {
+	for _, refuse := range []bool{true, false} {
+		t.Run(fmt.Sprint("refuse ", refuse), func(t *testing.T) {
+			t.Parallel()
+			s := newPropStandIn()
+			c, conv, f := propCall(t, s, propWait)
+			r6Inbox(t, conv)
+			propUtter(t, c, conv, "Comment on the billing exporter rollout: no deploys until the audit ends.")
+			conv.call("c2", "comment", `{"issue":"BILL-7","body":"No deploys until the audit ends."}`)
+			r := conv.answer(t, "c2")
+			sentence := propSentence(r)
+			if sentence == "" {
+				t.Fatalf("comment = %+v, want a proposal", r)
+			}
+			r6Play(conv, 1, sentence)
+			if !refuse {
+				propUtter(t, c, conv, "Yes.")
+				waitFor(t, "the comment Sami said yes to", func() bool { return len(s.sentComments()) == 1 })
+				return
+			}
+			propUtter(t, c, conv, "No.")
+			waitFor(t, "Sami's no to drop the proposal", func() bool { return f.ActState(actOf(r)) == StateDropped })
+			r6Play(conv, 2, "Shall I go on to the next ask?")
+			propUtter(t, c, conv, "Yes.")
+			time.Sleep(propQuiet)
+			if got := s.sentComments(); len(got) != 0 {
+				t.Fatalf("Sami's no left the proposal waiting, and his yes to the next question sent %q", got)
+			}
+		})
+	}
+}
+
+// TestAYesToAProposalThatHoldsYesCommitsIt fails if Sami's "Yes.", said
+// after a proposal that holds the word (an ask whose option is Yes) played
+// to its end, commits nothing (Sol's fifth review: it was taken for the
+// proposal's echo, and it is the most common reply).
+func TestAYesToAProposalThatHoldsYesCommitsIt(t *testing.T) {
+	s := newPropStandIn()
+	r6Asks(s, r6YesNo("ask-freeze-api", "Freeze the payments API tonight?"))
+	c, conv, _ := propCall(t, s, propWait)
+	r6Inbox(t, conv)
+	propUtter(t, c, conv, "Answer the payments freeze with yes.")
+	conv.call("c2", "answer_ask", `{"ask":"a5","option":"1"}`)
+	sentence := propSentence(conv.answer(t, "c2"))
+	if !strings.Contains(sentence, `"Yes"`) {
+		t.Fatalf("the proposal %q does not hold the option Yes", sentence)
+	}
+	r6Play(conv, 1, sentence)
+	propUtter(t, c, conv, "Yes.")
+	waitFor(t, "the answer Yes", func() bool { return len(s.answers()) == 1 })
+	if got := s.answers()[0]; got.Ask != "ask-freeze-api" || len(got.Selected) != 1 || got.Selected[0] != "Yes" {
+		t.Errorf("Dispatch was sent %+v; want Yes on the payments API freeze", got)
+	}
+}
+
+// TestAYesBegunBeforeTheEndCommitsNothing fails if a "Yes." whose turn
+// began (UserSpeechStarted) before the proposal's last fragment was
+// confirmed played commits it: the echo of its words, or a yes to part of
+// it (Sol's fifth review). The control: the proposal again, heard to its
+// end, and a turn begun after it send it.
+func TestAYesBegunBeforeTheEndCommitsNothing(t *testing.T) {
+	s := newPropStandIn()
+	c, conv, _ := propCall(t, s, propWait)
+	r6Inbox(t, conv)
+	propUtter(t, c, conv, "Answer the nightly rollout checklist with option two.")
+	conv.call("c2", "answer_ask", `{"ask":"a2","option":"2"}`)
+	sentence := propSentence(conv.answer(t, "c2"))
+	conv.events <- voice.TalkEvent{Kind: voice.SpeechStarted, Speech: 1}
+	conv.events <- voice.TalkEvent{Kind: voice.Said, Speech: 1, Fragment: "t1", Text: sentence}
+	conv.events <- voice.TalkEvent{Kind: voice.UserSpeechStarted}
+	conv.events <- voice.TalkEvent{Kind: voice.Delivered, Speech: 1, Fragments: []string{"t1"}, Outcome: voice.OutcomeConfirmed}
+	conv.events <- voice.TalkEvent{Kind: voice.SpeechEnded, Speech: 1}
+	r6Piece(t, c, conv, "Yes.")
+	time.Sleep(propQuiet)
+	if got := s.answers(); len(got) != 0 {
+		t.Fatalf("a yes whose turn began while the proposal played sent %+v", got)
+	}
+	propUtter(t, c, conv, "Answer the nightly rollout checklist with option two.")
+	conv.call("c3", "answer_ask", `{"ask":"a2","option":"2"}`)
+	r6Play(conv, 2, propSentence(conv.answer(t, "c3")))
+	propUtter(t, c, conv, "Yes.")
+	waitFor(t, "the answer to a yes begun after the end", func() bool { return len(s.answers()) == 1 })
+}
+
+// TestAProposalIsDroppedWhenTheVoiceSpeaksAgain fails if a yes commits a
+// proposal after the voice said more after it: a question in a later
+// speech, or words after the proposal in its own speech (Sol's fifth
+// review: the yes could answer them). The control: the proposal alone, and
+// a yes after it, send it.
+func TestAProposalIsDroppedWhenTheVoiceSpeaksAgain(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		say   func(conv *fakeConv, sentence string)
+		sends bool
+	}{
+		{"a later speech", func(conv *fakeConv, sentence string) {
+			propSay(conv, 1, sentence)
+			propSay(conv, 2, "Do you want the rollback plan read too?")
+		}, false},
+		{"words after it in its speech", func(conv *fakeConv, sentence string) {
+			conv.events <- voice.TalkEvent{Kind: voice.Said, Speech: 1, Fragment: "a1", Text: sentence}
+			conv.events <- voice.TalkEvent{Kind: voice.Said, Speech: 1, Fragment: "a2", Text: " Shall I also read the rollback plan?"}
+			conv.events <- voice.TalkEvent{Kind: voice.Delivered, Speech: 1, Fragments: []string{"a1", "a2"}, Outcome: voice.OutcomeConfirmed}
+		}, false},
+		{"control: nothing after it", func(conv *fakeConv, sentence string) { propSay(conv, 1, sentence) }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := newPropStandIn()
+			c, conv, _ := propCall(t, s, propWait)
+			r6Inbox(t, conv)
+			propUtter(t, c, conv, "Answer the nightly rollout checklist with option two.")
+			conv.call("c2", "answer_ask", `{"ask":"a2","option":"2"}`)
+			tc.say(conv, propSentence(conv.answer(t, "c2")))
+			propUtter(t, c, conv, "Yes.")
+			if tc.sends {
+				waitFor(t, "the answer", func() bool { return len(s.answers()) == 1 })
+				return
+			}
+			time.Sleep(propQuiet)
+			if got := s.answers(); len(got) != 0 {
+				t.Fatalf("a yes after the voice spoke again after the proposal sent %+v", got)
+			}
+		})
+	}
+}
+
+// TestTwoAsksOnOneIssueNeverSoundTheSame fails if the answers Yes to two
+// asks on one issue with the same options sound the same (Sol's fifth
+// review: the sentence named the issue's title only), or if a proposal
+// that would sound the same as another of the last half hour while it does
+// something else is made instead of refused. The control: the same answer
+// on the same ask again is proposed.
+func TestTwoAsksOnOneIssueNeverSoundTheSame(t *testing.T) {
+	s := newPropStandIn()
+	r6Asks(s, r6YesNo("ask-freeze-api", "Freeze the payments API tonight?"), r6YesNo("ask-freeze-ledger", "Freeze the ledger tonight?"),
+		r6YesNo("ask-freeze-again", "Freeze the payments API tonight?"))
+	f := testFunctionsMode(t, s, PostConfirm, propWait)
+	run(t, f, "c1", "inbox", `{}`)
+	api := propSentence(run(t, f, "c2", "answer_ask", `{"ask":"a5","option":"1"}`))
+	ledger := propSentence(run(t, f, "c3", "answer_ask", `{"ask":"a6","option":"1"}`))
+	if api == "" || slices.Equal(r6Content(api), r6Content(ledger)) {
+		t.Errorf("the answers Yes to two asks on one issue sound the same: %q and %q", api, ledger)
+	}
+	again := run(t, f, "c4", "answer_ask", `{"ask":"a7","option":"1"}`)
+	if again.Status == tools.StatusOK || propSentence(again) != "" || !strings.Contains(again.Output, "Dispatch") {
+		t.Errorf("an answer that sounds the same as another ask's = %+v; want it refused, sending Sami to Dispatch", again)
+	}
+	if same := run(t, f, "c5", "answer_ask", `{"ask":"a5","option":"1"}`); same.Status != tools.StatusOK || propSentence(same) == "" {
+		t.Errorf("control: the same answer on the same ask again = %+v, want it proposed", same)
+	}
+}
+
+// TestOnlyTheExactPayloadIsHeard fails if "+5" and "-5" in a title sound
+// the same, or if a speech that says a comment's text with "-5" where it
+// holds "+5" counts as the proposal heard, so that a yes sends it (Sol's
+// fifth review: the match dropped the signs). The control: the proposal
+// said as written, and a yes after it, send the text exactly.
+func TestOnlyTheExactPayloadIsHeard(t *testing.T) {
+	if plus, minus := wordsOf(spokenTitle("Use +5 as the offset")), wordsOf(spokenTitle("Use -5 as the offset")); slices.Equal(plus, minus) {
+		t.Errorf("the titles with +5 and -5 are both said as %q", plus)
+	}
+	s := newPropStandIn()
+	c, conv, _ := propCall(t, s, propWait)
+	r6Inbox(t, conv)
+	propUtter(t, c, conv, "Comment on the billing exporter rollout: use plus five as the offset.")
+	conv.call("c2", "comment", `{"issue":"BILL-7","body":"Use +5 as the offset."}`)
+	sentence := propSentence(conv.answer(t, "c2"))
+	if !strings.Contains(sentence, "Use +5 as the offset.") {
+		t.Fatalf("the proposal %q does not hold the comment as written", sentence)
+	}
+	propSay(conv, 1, strings.Replace(sentence, "+5", "-5", 1))
+	propUtter(t, c, conv, "Yes.")
+	time.Sleep(propQuiet)
+	if got := s.sentComments(); len(got) != 0 {
+		t.Fatalf("a speech that said -5 for +5 counted as the proposal, and a yes sent %q", got)
+	}
+	propSay(conv, 2, sentence)
+	propUtter(t, c, conv, "Yes.")
+	waitFor(t, "the comment", func() bool { return len(s.sentComments()) == 1 })
+	if got := s.sentComments()[0]; got != "Use +5 as the offset.\n\n(Sami, confirmed by voice)" {
+		t.Errorf("control: Dispatch was sent %q", got)
+	}
+}
+
+// TestAReplacedProposalsPlaybackConfirmsNothing fails if the speech of a
+// proposal that a newer one with the same effect replaced, played late,
+// counts as the newer one heard, so that a yes sends it (Sol's fifth
+// review: playback was matched by words alone). The proposal's spoken
+// number binds its playback. The control: the newer proposal's own speech,
+// and a yes after it, send it.
+func TestAReplacedProposalsPlaybackConfirmsNothing(t *testing.T) {
+	s := newPropStandIn()
+	c, conv, _ := propCall(t, s, propWait)
+	r6Inbox(t, conv)
+	propUtter(t, c, conv, "Answer the nightly rollout checklist with option two.")
+	conv.call("c2", "answer_ask", `{"ask":"a2","option":"2"}`)
+	first := propSentence(conv.answer(t, "c2"))
+	conv.call("c3", "answer_ask", `{"ask":"a2","option":"2"}`)
+	second := propSentence(conv.answer(t, "c3"))
+	if !slices.Equal(r6Content(first), r6Content(second)) {
+		t.Fatalf("the two proposals differ in more than their number: %q and %q", first, second)
+	}
+	propSay(conv, 1, first)
+	propUtter(t, c, conv, "Yes.")
+	time.Sleep(propQuiet)
+	if got := s.answers(); len(got) != 0 {
+		t.Fatalf("the late speech of the replaced proposal counted for the newer one, and a yes sent %+v", got)
+	}
+	propSay(conv, 2, second)
+	propUtter(t, c, conv, "Yes.")
+	waitFor(t, "the newer proposal's answer", func() bool { return len(s.answers()) == 1 })
+}
+
+// TestDocumentNamesThatSoundTheSameAreRefused fails if a review is
+// proposed on an approval whose two documents are said the same once their
+// extensions and separators go ("release-notes.md", "release_notes.txt"):
+// Sami could not tell which version he approves (Sol's finding 4, partly
+// closed). The control: the release checklist's two documents are told
+// apart, and its review is proposed.
+func TestDocumentNamesThatSoundTheSameAreRefused(t *testing.T) {
+	s := newPropStandIn()
+	r6Asks(s, Ask{ID: "ask-notes", IssueKey: "APP-7", Issue: &IssueRef{Key: "APP-7", Title: "Release notes for the web app"}, Kind: "approval",
+		Question: "Approve both notes files?", WaitingOn: "human", State: "open", EditedAt: new("2026-12-30T06:00:00Z"),
+		Approval: &Approval{ArtifactID: "doc-n1", Name: "release-notes.md", Version: 1, RequestedVersion: 1, Documents: []ApprovalDoc{
+			{ArtifactID: "doc-n1", Name: "release-notes.md", Version: 1, RequestedVersion: 1},
+			{ArtifactID: "doc-n2", Name: "release_notes.txt", Version: 1, RequestedVersion: 1},
+		}}})
+	f := testFunctionsMode(t, s, PostConfirm, propWait)
+	run(t, f, "c1", "inbox", `{}`)
+	if r := run(t, f, "c2", "read_ask", `{"ask":"a5"}`); r.Status != tools.StatusOK {
+		t.Fatalf("read_ask = %+v", r)
+	}
+	if r := run(t, f, "c3", "review", `{"ask":"a5","decision":"approve"}`); r.Status == tools.StatusOK || propSentence(r) != "" || !strings.Contains(r.Output, "Dispatch") {
+		t.Errorf("a review of two documents said the same = %+v; want it refused, sending Sami to Dispatch", r)
+	}
+	run(t, f, "c4", "read_ask", `{"ask":"a3"}`)
+	if r := run(t, f, "c5", "review", `{"ask":"a3","decision":"approve"}`); r.Status != tools.StatusOK || !strings.Contains(propSentence(r), "release notes version two") {
+		t.Errorf("control: the release checklist's review = %+v, want it proposed", r)
+	}
+}
+
+// TestFlushCancelsOnlyWhatIsNotDueYet fails if Flush, at shutdown, sends a
+// write whose undo time has not ended (Sol's fifth review: it fired every
+// timer at once), or leaves it anything but cancelled. The control: a
+// write already due (Sami's yes, wait 0) is sent by the flush.
+func TestFlushCancelsOnlyWhatIsNotDueYet(t *testing.T) {
+	q, _, _ := testQueue(t)
+	var early, due atomic.Int32
+	add(t, q, "answer_ask", "ask-1", "An ask", "option 1", "call-1", func(context.Context) error {
+		early.Add(1)
+		return nil
+	})
+	if _, err := q.Add("w2", "review", "ask-2", "Another", "approve", "call-2", 0, func(context.Context) error {
+		due.Add(1)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	q.Flush()
+	if n := early.Load(); n != 0 {
+		t.Errorf("the flush sent a write %d times before its undo time of %v ended", n, q.Wait())
+	}
+	if n := due.Load(); n != 1 {
+		t.Errorf("control: the flush sent the write that was due %d times, want once", n)
+	}
+	if items := q.Items(); len(items) != 2 || items[0].State != StateCancelled || items[1].State != StateSent {
+		t.Errorf("after the flush the queue holds %+v; want the first cancelled and the second sent", items)
+	}
+}
+
+// TestASpokenUndoStopsTheWriteBeforeAnyCall fails if, in at-once mode,
+// Sami's whole turn "Undo." inside the undo time lets the write leave when
+// the model's undo call comes only after the timer (Sol's fifth review:
+// the cancel waited on that call), or if no undone note tells of it. The
+// control: with nothing said, the write leaves when its undo time of eight
+// seconds has passed, and not before.
+func TestASpokenUndoStopsTheWriteBeforeAnyCall(t *testing.T) {
+	for _, undo := range []bool{true, false} {
+		t.Run(fmt.Sprint("undo ", undo), func(t *testing.T) {
+			t.Parallel()
+			s := newPropStandIn()
+			c, conv, f := propCallMode(t, s, PostAtOnce, QueueWait)
+			notes := r6Notes(t, f)
+			r6Inbox(t, conv)
+			propUtter(t, c, conv, "Answer the nightly rollout checklist with option two.")
+			conv.call("c2", "answer_ask", `{"ask":"a2","option":"2"}`)
+			r := conv.answer(t, "c2")
+			before := time.Now()
+			propSay(conv, 1, propSentence(r))
+			waitFor(t, "the write to wait in its undo time", func() bool { return f.ActState(actOf(r)) == StateQueued })
+			if !undo {
+				deadline := time.Now().Add(QueueWait + 5*time.Second)
+				for len(s.answers()) == 0 && time.Now().Before(deadline) {
+					time.Sleep(20 * time.Millisecond)
+				}
+				if waited := time.Since(before); len(s.answers()) != 1 || waited < QueueWait {
+					t.Fatalf("control: Dispatch was sent %+v %v after Sami heard the proposal; want one answer, after %v", s.answers(), waited, QueueWait)
+				}
+				return
+			}
+			propUtter(t, c, conv, "Undo.")
+			time.Sleep(QueueWait + time.Second)
+			conv.call("u1", "undo", `{}`)
+			conv.answer(t, "u1")
+			time.Sleep(300 * time.Millisecond)
+			if got := s.answers(); len(got) != 0 {
+				t.Fatalf("a write Sami said undo to inside its undo time left: %+v", got)
+			}
+			undone := false
+			for len(notes) > 0 {
+				if n := <-notes; n.Kind == "undone" && n.Act == actOf(r) {
+					undone = true
+				}
+			}
+			if !undone {
+				t.Error("no undone note tells that the write was cancelled")
+			}
+		})
+	}
+}
+
+// TestAnUndoCancelsOnlyWhatItIsSureOf fails if an undo whose arguments
+// cannot be read takes anything back (Sol's fifth review: the decode error
+// was ignored, so the newest write was dropped), or if an undo that names
+// a queued write other than the newest cancels it on the model's word
+// alone. The controls: read arguments drop the pending proposal, and the
+// newest queued write, named, is cancelled.
+func TestAnUndoCancelsOnlyWhatItIsSureOf(t *testing.T) {
+	t.Run("arguments that cannot be read", func(t *testing.T) {
+		t.Parallel()
+		f := testFunctions(t, newStandIn())
+		run(t, f, "c1", "inbox", `{}`)
+		r := run(t, f, "c2", "answer_ask", `{"ask":"a1","option":"2"}`)
+		if u := run(t, f, "u1", "undo", `{"act":`); u.Status == tools.StatusOK {
+			t.Errorf("an undo whose arguments cannot be read = %+v; want it refused", u)
+		}
+		if st := f.ActState(actOf(r)); st != StateProposed {
+			t.Fatalf("the proposal is %s after an undo whose arguments cannot be read, want still proposed", st)
+		}
+		if u := run(t, f, "u2", "undo", `{}`); u.Status != tools.StatusOK || f.ActState(actOf(r)) != StateDropped {
+			t.Errorf("control: undo = %+v, and the proposal is %s; want it dropped", u, f.ActState(actOf(r)))
+		}
+	})
+	t.Run("a queued write that is not the newest", func(t *testing.T) {
+		t.Parallel()
+		s := newPropStandIn()
+		c, conv, f := propCallMode(t, s, PostAtOnce, QueueWait)
+		r6Inbox(t, conv)
+		propUtter(t, c, conv, "Answer the billing exporter rollout with option two.")
+		conv.call("c2", "answer_ask", `{"ask":"a1","option":"2"}`)
+		r1 := conv.answer(t, "c2")
+		propSay(conv, 1, propSentence(r1))
+		propUtter(t, c, conv, "Answer the nightly rollout checklist with option one.")
+		conv.call("c3", "answer_ask", `{"ask":"a2","option":"1"}`)
+		r2 := conv.answer(t, "c3")
+		propSay(conv, 2, propSentence(r2))
+		w1, w2 := actOf(r1), actOf(r2)
+		waitFor(t, "both writes to wait in their undo time", func() bool { return f.ActState(w1) == StateQueued && f.ActState(w2) == StateQueued })
+		propUtter(t, c, conv, "Take back the billing one.")
+		conv.call("u1", "undo", `{"act":"`+w1+`"}`)
+		if u := conv.answer(t, "u1"); u.Status == tools.StatusOK {
+			t.Errorf("an undo naming %s, which is not the newest queued write = %+v; want it refused", w1, u)
+		}
+		if st := f.ActState(w1); st != StateQueued {
+			t.Errorf("%s is %s: a model's id cancelled a write that is not the newest; want it still queued", w1, st)
+		}
+		propUtter(t, c, conv, "Take back the nightly one.")
+		conv.call("u2", "undo", `{"act":"`+w2+`"}`)
+		if u := conv.answer(t, "u2"); u.Status != tools.StatusOK || f.ActState(w2) != StateCancelled {
+			t.Errorf("control: an undo naming the newest queued write %s = %+v, and it is %s; want it cancelled", w2, u, f.ActState(w2))
+		}
+	})
+}
+
+// TestAClaimMustMatchTheVerdict fails if "I approved the release
+// checklist." passes after a request for changes on it was sent, or if a
+// claim of approval on two asks passes when only one was approved (Sol's
+// fifth review: approval and request changes were one kind of write). The
+// controls: the claims that match what was sent pass.
+func TestAClaimMustMatchTheVerdict(t *testing.T) {
+	s := newPropStandIn()
+	c, _, f := propCall(t, s, propWait)
+	run(t, f, "c1", "inbox", `{}`)
+	run(t, f, "c2", "read_ask", `{"ask":"a3"}`)
+	run(t, f, "c3", "read_ask", `{"ask":"a4"}`)
+	changes := run(t, f, "c4", "review", `{"ask":"a3","decision":"request_changes","reason":"Split the notes in two."}`)
+	propYes(t, f, changes)
+	waitFor(t, "the request for changes to be sent", func() bool { return f.ActState(actOf(changes)) == StateSent })
+	approve := run(t, f, "c5", "review", `{"ask":"a4","decision":"approve"}`)
+	propYes(t, f, approve)
+	waitFor(t, "the approval to be sent", func() bool { return f.ActState(actOf(approve)) == StateSent })
+	a, okA := f.turnActOf(actOf(changes))
+	b, okB := f.turnActOf(actOf(approve))
+	if !okA || !okB {
+		t.Fatal("the reviews are not on record")
+	}
+	acts := []turnAct{a, b}
+	if why, _ := c.falseClaim("I approved the release checklist.", acts); why == "" {
+		t.Error("\"I approved the release checklist.\" passed after a request for changes on it was sent")
+	}
+	if why, _ := c.falseClaim("I approved the release checklist and the rollback plan.", acts); why == "" {
+		t.Error("a claim of approval on two asks passed when only the rollback plan was approved")
+	}
+	for _, claim := range []string{"I requested changes on the release checklist.", "I approved the rollback plan."} {
+		if why, _ := c.falseClaim(claim, acts); why != "" {
+			t.Errorf("control: %q = %q, want no correction", claim, why)
+		}
+	}
+}
+
+// TestOneTakeBackOfASentActAtATime fails if a second withdrawal of a sent
+// message is admitted while the first waits in its undo time, so that two
+// are sent (Sol's fifth review: the original was marked only once a
+// take-back was sent). The control: after the first withdrawal definitely
+// failed, a new one is proposed.
+func TestOneTakeBackOfASentActAtATime(t *testing.T) {
+	const wait = 3 * time.Second
+	// sent has Sami send a message in at-once mode, and returns the call,
+	// its conversation and functions, and the message's act once sent.
+	sent := func(t *testing.T, s *propStandIn) (*Call, *fakeConv, *Functions, string) {
+		t.Helper()
+		c, conv, f := propCallMode(t, s, PostAtOnce, wait)
+		r6Inbox(t, conv)
+		propUtter(t, c, conv, "Tell the agent on the billing exporter rollout to pause the backfill.")
+		conv.call("c2", "tell_agent", `{"target":"`+propSession+`","text":"Pause the backfill."}`)
+		r := conv.answer(t, "c2")
+		propSay(conv, 1, propSentence(r))
+		waitFor(t, "the message to be sent", func() bool { return f.ActState(actOf(r)) == StateSent })
+		waitFor(t, "the voice to be told it was sent", func() bool { return conv.told("was sent to Dispatch") > 0 })
+		return c, conv, f, actOf(r)
+	}
+	withdrawals := func(s *propStandIn) int {
+		n := 0
+		for _, m := range s.sentMessages() {
+			if strings.HasPrefix(m, withdrawText) {
+				n++
+			}
+		}
+		return n
+	}
+	t.Run("overlapping take-backs", func(t *testing.T) {
+		t.Parallel()
+		s := newPropStandIn()
+		c, conv, f, msg := sent(t, s)
+		propUtter(t, c, conv, "Take back that message.")
+		conv.call("u1", "undo", `{"act":"`+msg+`"}`)
+		first := conv.answer(t, "u1")
+		if propSentence(first) == "" {
+			t.Fatalf("undo = %+v, want the withdrawal proposed", first)
+		}
+		propSay(conv, 2, propSentence(first))
+		waitFor(t, "the withdrawal to wait in its undo time", func() bool { return f.ActState(actOf(first)) == StateQueued })
+		propUtter(t, c, conv, "Take back the message to the billing agent.")
+		conv.call("u2", "undo", `{"act":"`+msg+`"}`)
+		second := conv.answer(t, "u2")
+		if second.Status == tools.StatusOK || propSentence(second) != "" {
+			t.Errorf("a second take-back while the first waits = %+v; want it refused", second)
+		}
+		if again := propSentence(second); again != "" {
+			propSay(conv, 3, again)
+		}
+		time.Sleep(wait + time.Second)
+		if n := withdrawals(s); n != 1 {
+			t.Errorf("%d withdrawals of one message were sent, want 1", n)
+		}
+	})
+	t.Run("a retry after a definite failure", func(t *testing.T) {
+		t.Parallel()
+		s := newPropStandIn()
+		c, conv, f, msg := sent(t, s)
+		s.standIn.mu.Lock()
+		s.delivery = "failed"
+		s.standIn.mu.Unlock()
+		propUtter(t, c, conv, "Take back that message.")
+		conv.call("u1", "undo", `{"act":"`+msg+`"}`)
+		first := conv.answer(t, "u1")
+		propSay(conv, 2, propSentence(first))
+		waitFor(t, "the withdrawal to fail", func() bool { return f.ActState(actOf(first)) == StateFailed })
+		waitFor(t, "the voice to be told it failed", func() bool { return conv.told("did NOT go through") > 0 })
+		s.standIn.mu.Lock()
+		s.delivery = ""
+		s.standIn.mu.Unlock()
+		propUtter(t, c, conv, "Try to take it back again.")
+		conv.call("u2", "undo", `{"act":"`+msg+`"}`)
+		if retry := conv.answer(t, "u2"); retry.Status != tools.StatusOK || propSentence(retry) == "" {
+			t.Errorf("control: a take-back after the first definitely failed = %+v, want it proposed", retry)
+		}
+	})
+}
+
+// TestEchoCountsOnlyWholeWordsThatPlayed fails if words of a speech count
+// as the voice's echo when no audio of it played (Sol's finding 15, partly
+// closed: four characters counted with zero frames), or when its audio
+// only began a word (the count reached to that word's end). The controls:
+// once the audio holds the words, they are the voice's echo.
+func TestEchoCountsOnlyWholeWordsThatPlayed(t *testing.T) {
+	for _, tc := range []struct {
+		name, said, heard string
+		played            time.Duration
+		echo              bool
+	}{
+		{"no audio played", "Go on, then.", "Go on.", 0, false},
+		{"control: a second of audio", "Go on, then.", "Go on, then.", time.Second, true},
+		{"a word the audio only began", "Release it today.", "Release it.", 500 * time.Millisecond, false},
+		{"control: all of it played", "Release it today.", "Release it today.", 1500 * time.Millisecond, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c, conv, _ := rcptCall(t, 5*time.Second)
+			playStart(t, c, conv, 1)
+			rcptSaid(conv, 1, "1.0", tc.said)
+			playAudio(t, c, tc.played, true)
+			if got := rcptEchoed(t, c, conv, tc.heard); got != tc.echo {
+				t.Errorf("%q after %v of the audio of %q: echo %t, want %t", tc.heard, tc.played, tc.said, got, tc.echo)
+			}
+		})
+	}
+}
+
+// TestAProposalSaysWhatItsTextIs fails if a proposal or its summary calls
+// text the model wrote Sami's ("your words", "your reason") instead of
+// saying what it is (Sol's fifth review, free text partly closed).
+func TestAProposalSaysWhatItsTextIs(t *testing.T) {
+	s := newPropStandIn()
+	f := testFunctionsMode(t, s, PostConfirm, propWait)
+	run(t, f, "c1", "inbox", `{}`)
+	run(t, f, "c2", "read_ask", `{"ask":"a3"}`)
+	rs := []tools.Result{
+		run(t, f, "c3", "answer_ask", `{"ask":"a1","text":"Wait for the audit report first."}`),
+		run(t, f, "c4", "answer_ask", `{"ask":"a1","option":"2","text":"The audit is due on Friday."}`),
+		run(t, f, "c5", "review", `{"ask":"a3","decision":"request_changes","reason":"Split the notes in two."}`),
+	}
+	comment := run(t, f, "c6", "comment", `{"issue":"BILL-7","body":"Hold the rollout."}`)
+	propYes(t, f, comment)
+	waitFor(t, "the comment to be posted", func() bool { return f.ActState(actOf(comment)) == StateSent })
+	rs = append(rs, comment, run(t, f, "u1", "undo", `{}`))
+	message := run(t, f, "c7", "tell_agent", `{"target":"`+propSession+`","text":"Pause the backfill."}`)
+	propYes(t, f, message)
+	waitFor(t, "the message to be sent", func() bool { return f.ActState(actOf(message)) == StateSent })
+	rs = append(rs, message, run(t, f, "u2", "undo", `{}`))
+	decline := testFunctionsDecline(t, newStandIn())
+	run(t, decline, "c1", "inbox", `{}`)
+	rs = append(rs, run(t, decline, "c2", "decline_ask", `{"ask":"a1","note":"Not this quarter."}`))
+	bad := []string{"your words", "your reason", "your note", "your comment", "your message"}
+	for _, r := range rs {
+		sentence := propSentence(r)
+		if sentence == "" {
+			t.Errorf("no proposal: %s", r.Output)
+			continue
+		}
+		for _, b := range bad {
+			if strings.Contains(strings.ToLower(sentence), b) {
+				t.Errorf("the proposal %q says %q", sentence, b)
+			}
+		}
+	}
+	for _, g := range []*Functions{f, decline} {
+		g.mu.Lock()
+		for _, w := range g.acts {
+			for _, b := range bad {
+				if strings.Contains(strings.ToLower(w.Summary), b) {
+					t.Errorf("the summary %q of %s says %q", w.Summary, w.ID, b)
+				}
+			}
+		}
+		g.mu.Unlock()
+	}
+}
+
+// TestAReceiptMustHoldTheTextSent fails if an answer whose receipt holds
+// other text than was sent, or a comment whose receipt holds another body,
+// settles sent (Sol's fifth review: only the labels were compared). The
+// controls: receipts that hold the text sent settle sent.
+func TestAReceiptMustHoldTheTextSent(t *testing.T) {
+	const answer = `{"ask":"a1","option":"1","text":"Keep it one more quarter."}`
+	const comment = `{"issue":"ISSUE-1","body":"Hold this one."}`
+	for _, tc := range []struct {
+		name, function, args, want string
+		set                        func(*standIn)
+	}{
+		{"an answer's text", "answer_ask", answer, StateUnknown, func(s *standIn) { s.receiptText = new("Keep it.") }},
+		{"control: the answer's own text", "answer_ask", answer, StateSent, func(*standIn) {}},
+		{"a comment's body", "comment", comment, StateUnknown, func(s *standIn) { s.commentBody = "Hold this." }},
+		{"control: the comment's own body", "comment", comment, StateSent, func(s *standIn) {
+			s.commentBody = "Hold this one.\n\n(Sami, confirmed by voice)"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := newStandIn()
+			tc.set(s)
+			f := testFunctions(t, s)
+			run(t, f, "c1", "inbox", `{}`)
+			r := run(t, f, "c2", tc.function, tc.args)
+			if r.Status != tools.StatusOK {
+				t.Fatalf("%s = %+v", tc.function, r)
+			}
+			propYes(t, f, r)
+			if p := waitSettled(t, f); p.State != tc.want {
+				t.Errorf("the write settled %s (%v), want %s", p.State, p.Err, tc.want)
+			}
+		})
+	}
+}
+
+// TestTheReadingVoicesInstructionsOfferNoWrite fails if the instructions
+// of the GPT-Live voice, which only reads, name a write function or a
+// proposal, or do not tell the voice what to say when Sami asks for a
+// write. The control: the Deepgram voice's instructions name them.
+func TestTheReadingVoicesInstructionsOfferNoWrite(t *testing.T) {
+	names := []string{"answer_ask", "ask_agent", "tell_agent", "decline_ask", "undo", "proposal"}
+	for _, name := range names {
+		if strings.Contains(BackendInstructions, name) {
+			t.Errorf("the reading voice's instructions name %q", name)
+		}
+	}
+	if !strings.Contains(BackendInstructions, "This voice only reads. Please do it in Dispatch.") {
+		t.Error("the reading voice's instructions do not tell it what to say when Sami asks for a write")
+	}
+	for _, name := range []string{"answer_ask", "undo", "proposal"} {
+		if !strings.Contains(AgentInstructions, name) {
+			t.Errorf("control: the Deepgram voice's instructions do not name %q", name)
+		}
+	}
+}

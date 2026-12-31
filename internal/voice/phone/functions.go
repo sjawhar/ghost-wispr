@@ -30,6 +30,7 @@ type Note struct {
 	// Detail is what the relay settled of a sent message's delivery.
 	Detail  string    `json:"detail,omitempty"`
 	Session string    `json:"session,omitempty"`
+	Reason  string    `json:"reason,omitempty"`
 	At      time.Time `json:"at"`
 }
 
