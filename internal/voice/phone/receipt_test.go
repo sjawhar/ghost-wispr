@@ -382,6 +382,8 @@ func TestAClaimOfRequestedChangesIsCheckedAndUnknownStaysUnknown(t *testing.T) {
 		if r := run(t, f, "c2", "read_ask", `{"ask":"a3"}`); r.Status != tools.StatusOK {
 			t.Fatalf("read_ask = %+v", r)
 		}
+		// Sami heard the read: each document with its version.
+		f.Heard("The spec asks you to approve spec.md at version 4 and verification.md at version 2.", time.Now())
 		if r := run(t, f, "c3", "review", `{"ask":"a3","decision":"request_changes","reason":"Split the spec in two."}`); r.Status != tools.StatusOK {
 			t.Fatalf("review = %+v", r)
 		}
