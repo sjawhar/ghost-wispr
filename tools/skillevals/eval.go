@@ -382,7 +382,7 @@ func (s *suite) replayRun(u *unit, e *eval, r *run) (did replayed, err error) {
 				did.found += result.body + "\n"
 				did.searched = did.searched || strings.Contains(c.URL, "/api/search")
 				if problem := u.refuses(e, p, c, &result, answered[result.address]); problem != "" {
-					wrong("%s", problem)
+					did.wrong = append(did.wrong, problem)
 				}
 				answered[result.address] = answered[result.address] || result.status == http.StatusOK
 				lines, err := u.liveLines(&result)
@@ -390,18 +390,20 @@ func (s *suite) replayRun(u *unit, e *eval, r *run) (did replayed, err error) {
 					return did, err
 				}
 				if u.asksRange(result.address) {
-					for i := range lines {
-						did.lines = append(did.lines, lines[i].Text)
+					for _, l := range lines {
+						did.lines = append(did.lines, l.Text)
 					}
 				}
-				// The session itself holds the final words of a meeting that ended.
+				// Only a join reads the live meeting, and each line once; the one
+				// look that may repeat lines is at the session itself after the
+				// end, which holds the final words.
 				if e.Truth.Sends == nil || p != nil && p.ended && u.liveRoute(result.address) == routeSession {
 					continue
 				}
 				twice := false
-				for i := range lines {
-					twice = twice || heard[lines[i].ID]
-					heard[lines[i].ID] = true
+				for _, l := range lines {
+					twice = twice || heard[l.ID]
+					heard[l.ID] = true
 				}
 				if twice {
 					wrong("it read lines at %s that it had read before", c.URL)
@@ -425,8 +427,8 @@ func (s *suite) grade(e *eval, replays []replayed) []string {
 		for _, p := range slices.Concat(replays[i].wrong, replays[i].misses(e)) {
 			problems = append(problems, fmt.Sprintf("run %d: %s", i+1, p))
 		}
+		judged := record.Runs[i].Judged
 		for _, want := range e.Expectations {
-			judged := record.Runs[i].Judged
 			if n := slices.IndexFunc(judged, func(v verdict) bool { return v.Expectation == want }); n >= 0 && !judged[n].Met {
 				problems = append(problems, fmt.Sprintf("run %d: it does not meet %q: %s", i+1, want, judged[n].Why))
 			}
@@ -487,7 +489,8 @@ func (did *replayed) misses(e *eval) []string {
 var wholeWord = regexp.MustCompile(`\w+`)
 
 // namesWord reports whether text holds word as a whole word: "already" does not
-// name "ready".
+// name "ready". word is one word; a name with a space or a hyphen in it names
+// nothing.
 func namesWord(text, word string) bool {
 	return slices.ContainsFunc(wholeWord.FindAllString(text, -1), func(w string) bool { return strings.EqualFold(w, word) })
 }
@@ -538,11 +541,12 @@ func (s *suite) stale(e *eval, replays []replayed) []string {
 		why = append(why, "the runs are of other text: the skill, the eval's prompt, messages, meetings or expected output, or the command's own prompts and tools")
 	}
 	for i := range record.Runs {
-		if r := &record.Runs[i]; r.JudgedSHA256 != digest(replays[i].judgeRead, r.Judged) {
+		r := &record.Runs[i]
+		if r.JudgedSHA256 != digest(replays[i].judgeRead, r.Judged) {
 			why = append(why, fmt.Sprintf("run %d: its judge read other steps, or other answers to them, or gave other verdicts, than the record and this build give", i+1))
 		}
 		for _, want := range e.Expectations {
-			if !slices.ContainsFunc(record.Runs[i].Judged, func(v verdict) bool { return v.Expectation == want }) {
+			if !slices.ContainsFunc(r.Judged, func(v verdict) bool { return v.Expectation == want }) {
 				why = append(why, fmt.Sprintf("run %d: no judge read it against %q", i+1, want))
 			}
 		}

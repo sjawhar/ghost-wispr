@@ -327,6 +327,8 @@ func (u *unit) liveLines(got *reply) ([]transcribe.Segment, error) {
 	var answer struct {
 		Segments []transcribe.Segment `json:"segments"`
 	}
+	// A range of segments comes as a bare list; the other routes answer with an
+	// object that holds the lines under segments.
 	var into any = &answer
 	if route == routeSegments {
 		into = &answer.Segments

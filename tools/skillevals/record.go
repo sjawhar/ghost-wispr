@@ -67,7 +67,7 @@ const (
 	judgeNumber = "%d. %s\n"
 	// The record of a run, as its judge reads it (judgeReads).
 	judgeHears = "\nMESSAGE TO THE AGENT:\n%s\n"
-	judgeCalls = "\nTHE AGENT CALLS %sRESULT: %s\n"
+	judgeCalls = "\nTHE AGENT CALLS %s\nRESULT: %s\n"
 	judgeSays  = "\nTHE AGENT SAYS:\n%s\n"
 )
 
@@ -267,17 +267,23 @@ func judgeReads(e *eval, steps []runStep, got [][]string) string {
 	for i := range steps {
 		fmt.Fprintf(&seen, judgeHears, said(e, i))
 		for n := range steps[i].Calls {
-			var c strings.Builder
-			asWritten := json.NewEncoder(&c)
-			asWritten.SetEscapeHTML(false) // an address keeps its &
-			if err := asWritten.Encode(&steps[i].Calls[n]); err != nil {
-				panic(err) // a struct of strings always marshals
-			}
-			fmt.Fprintf(&seen, judgeCalls, c.String(), got[i][n])
+			fmt.Fprintf(&seen, judgeCalls, asWritten(&steps[i].Calls[n]), got[i][n])
 		}
 		fmt.Fprintf(&seen, judgeSays, steps[i].Answer)
 	}
 	return seen.String()
+}
+
+// asWritten is c as one line of JSON, with its & kept: the judge reads an
+// address as the model wrote it.
+func asWritten(c *call) string {
+	var out strings.Builder
+	enc := json.NewEncoder(&out)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(c); err != nil {
+		panic(err) // a struct of strings always marshals
+	}
+	return strings.TrimSuffix(out.String(), "\n")
 }
 
 // called is a tool call of the model, as the record keeps it.
