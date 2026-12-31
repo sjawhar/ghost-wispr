@@ -54,6 +54,11 @@ const WriteGuidance = "When a requested Dispatch write or undo has all required 
 // calls file_issue.
 const IssueGuidance = "To file an issue, a project and a title are enough: file it at once, and do not ask the room for a description."
 
+// ProjectGuidance says what a request that names no project needs: the room's
+// answer, not the voice's guess. It reaches every model IssueGuidance does,
+// the one that calls file_issue through that function's project guidance.
+const ProjectGuidance = "If the room named no project, ask which one, and never choose one yourself."
+
 func registerActHandlers(s *Set, cfg *Config) {
 	if cfg.Writer != nil {
 		definitions := []struct{ name, description, properties, required string }{
@@ -514,6 +519,17 @@ func attribution(a *Act) string {
 	return "written by Ghost Wispr at the request of " + name + ", in the meeting of " + date.Format("2006-01-02")
 }
 
+// paragraphs joins the parts that hold text, a blank line between them.
+func paragraphs(parts ...string) string {
+	kept := parts[:0]
+	for _, part := range parts {
+		if part != "" {
+			kept = append(kept, part)
+		}
+	}
+	return strings.Join(kept, "\n\n")
+}
+
 // actText is what an act writes: what the room said, then the request line
 // under it. With nothing said, as in an issue filed on a title alone, the
 // request line is the whole text.
@@ -521,10 +537,7 @@ func actText(a *Act, body string) string {
 	if a.Kind == "ask_person" {
 		body = a.For + ": " + body
 	}
-	if body == "" {
-		return attribution(a)
-	}
-	return body + "\n\n" + attribution(a)
+	return paragraphs(body, attribution(a))
 }
 
 // executeAct makes admitted write a. Each error a call to another service
@@ -556,11 +569,7 @@ func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) 
 		n := dispatch.NewIssue{Project: a.Project, Title: a.Title, Parent: a.Parent, Body: body}
 		created, err := cfg.Writer.CreateIssue(ctx, n)
 		if errors.Is(err, dispatch.ErrParentRefused) && n.Parent != "" {
-			n.Body = "Requested parent: " + n.Parent
-			if a.Body != "" {
-				n.Body = a.Body + "\n\n" + n.Body
-			}
-			n.Body = actText(a, n.Body)
+			n.Body = actText(a, paragraphs(a.Body, "Requested parent: "+n.Parent))
 			n.Parent = ""
 			if err := cfg.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: n.Body}); err != nil {
 				return dispatch.Created{}, err

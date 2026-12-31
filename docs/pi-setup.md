@@ -2360,18 +2360,27 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
 
    `write-title` plays one request that names a project and a title and says nothing more, and never
    a second clip: the voice must file the issue without asking for a description. The clip,
-   `clips/file-title.wav`, says SMOKE, so run it with `--project SMOKE`. Once the exchange has
+   `clips/file-title.wav`, says SMOKE, so run it with `--project SMOKE`. As `write-acts` does, it
+   first files a scratch issue in that project and closes it: a project that Dispatch refuses ends the
+   step `UNKNOWN` before it plays anything. Once the exchange has
    ended, the session's record must hold one `file_issue` row, `ok`, and no second one. The issue,
    read back from Dispatch, must be the unit's own, hold the spoken title and a description, and
    have no assignee and no route. A voice that answered the request and filed nothing fails the
    step, which quotes what it said: that is the regression this step is for. `UNKNOWN` there means
    the record holds no words of the voice either, which is the rig, the vendor or the unit, not the
-   filing. That `FAIL` line quotes what the voice said in the room, which no other step's output
-   holds: read it before you paste a failed run anywhere outside the Pi, and take the quotation out.
+   filing.
+
+   Whatever the verdict, a `NOTE: write-title: the voice said` line quotes the voice's words, at most
+   500 characters. Read it on every run: **if those words ask the room for a description, the run fails
+   the check, even when the step prints only `PASS`**. No other step's output holds the voice's words, so
+   take the quotations out before you paste a run anywhere outside the Pi.
 
    The exit of `write-acts` and of `write-title` closes each issue that the session's record says
    the voice filed, in whatever project, names each one, then deletes the test session. More than
-   one `file_issue` call is a `FAIL`, whichever line the step ended on. A `FAIL` line names each
+   one `file_issue` call that the unit carried out is a `FAIL`, whichever line the step ended on, and
+   so are a filing that the voice took back and an act that no clip asks for, such as an ask. The exit
+   leaves such an act: its `FAIL` line names it and says how to take it back. A call that the unit
+   refused, or cancelled before it sent anything, is a `NOTE` line and no filing. A `FAIL` line names each
    issue it could not close, and tells you where to look when a call ended without one. If the exit
    cannot read the record, it keeps the session and prints how to finish by hand. It first gives a
    call that is still out about a minute to settle, and ignores Ctrl-C while it does.

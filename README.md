@@ -764,12 +764,14 @@ and Wispr reports success only when Dispatch confirms them as its recipient. A n
 assignee and no route; if Dispatch does not confirm both empty, Wispr reports the write as
 failed and keeps the issue's link in the record, and does not close the issue. Each write
 identifies the requester when the room supplied a name, or says "a person in the meeting".
-For `file_issue`, a project key and a title are enough: Wispr files at once and asks the room for
-no description. What the room said about the issue becomes the description, and with nothing said
-the description is the line that names the requester and the meeting's date. A request that names
-no project still gets the question. Wispr matches the supplied project key case-insensitively
-against the current Dispatch keys; without a key snapshot it sends the supplied value unchanged for
-Dispatch to validate, without guessing a project name.
+For `file_issue`, a project key and a title are enough: Wispr files at once and asks the room for no
+description. What the room said about the issue becomes the description, and with nothing said the
+description is the line that names the requester and the meeting's date. A request that names no
+project gets the question which one: Wispr is told never to choose a project itself. Put to each
+voice's calling model hundreds of times, such requests all got that question and none was filed;
+what GPT-Live's speaking model does with them is not measured. Wispr matches the supplied project
+key case-insensitively against the current Dispatch keys; without a key snapshot it sends the
+supplied value unchanged for Dispatch to validate, without guessing a project name.
 
 When a requested write has the required information, Wispr proceeds without asking for a
 confirmation. It asks for information that is missing or ambiguous, such as the destination

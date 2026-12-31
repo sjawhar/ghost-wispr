@@ -20,7 +20,7 @@ Speak only when someone calls Wispr. Yield immediately when interrupted. Stop wh
 // voice on it, so every session carries it, configured or not.
 const liveEngine = `Delegate every request that needs a function or web search, including questions about the meeting, Wispr, or research.
 
-When a requested Dispatch write or undo has all required information, delegate it without asking for confirmation; do not repeat the content. ` + tools.IssueGuidance + " " + tools.WriteControlGuidance
+When a requested Dispatch write or undo has all required information, delegate it without asking for confirmation; do not repeat the content. ` + tools.IssueGuidance + " " + tools.ProjectGuidance + " " + tools.WriteControlGuidance
 
 const liveInstructions = liveMeeting + "\n\n" + liveEngine
 

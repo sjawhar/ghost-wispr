@@ -125,7 +125,7 @@ func TestAWriteUnderARefusingParentHasNoParentAndNamesIt(t *testing.T) {
 	store := &actStore{}
 	s := New(&Config{Writer: w, Store: store})
 	runAct(t, s, "file_issue", `{"project":"TEST","title":"work","body":"details","parent":"TEST-2","requester":"Ben"}`, 1)
-	if len(w.issues) != 2 || w.issues[0].Parent != "TEST-2" || w.issues[1].Parent != "" || !strings.Contains(w.issues[1].Body, "TEST-2") {
+	if len(w.issues) != 2 || w.issues[0].Parent != "TEST-2" || w.issues[1].Parent != "" || !strings.HasPrefix(w.issues[1].Body, "details\n\nRequested parent: TEST-2\n\n") {
 		t.Fatalf("issues: %+v", w.issues)
 	}
 }

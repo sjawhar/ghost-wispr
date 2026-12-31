@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -143,12 +144,8 @@ func TestFileIssueRequiresInItsSchemaWhatTheUnitRefusesWithout(t *testing.T) {
 		if _, ok := full[name]; !ok {
 			t.Fatalf("the test has no value for the declared argument %q", name)
 		}
-		without := map[string]string{}
-		for key, value := range full {
-			if key != name {
-				without[key] = value
-			}
-		}
+		without := maps.Clone(full)
+		delete(without, name)
 		args, err := json.Marshal(without)
 		if err != nil {
 			t.Fatal(err)
