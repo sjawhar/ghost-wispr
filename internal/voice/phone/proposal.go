@@ -138,9 +138,9 @@ type act struct {
 	// (againLines); againHeard is when that line was heard to its end, and
 	// againEnd when the page played its last loud audio (zero when the
 	// program cannot tell): his next yes must begin the audio window after
-	// againEnd. agains counts the lines that asked him (againMost).
+	// againEnd. againCount counts the lines that asked him (againMost).
 	againAt, againHeard, againEnd time.Time
-	agains                        int
+	againCount                    int
 	// State is StateProposed, StateDropped (with Why) or stateCommitted.
 	State, Why string
 	send       func(context.Context) error
@@ -1025,11 +1025,11 @@ func (f *Functions) replyTo(conv, id, text string, at time.Time, timing yesTimin
 		if !bound {
 			why = "the yes was not timed against this proposal's end"
 		}
-		fields := map[string]any{"act": w.ID, "text": text, "end": "none", "why": why, "agains": w.agains}
+		fields := map[string]any{"act": w.ID, "text": text, "end": "none", "why": why, "again_count": w.againCount}
 		if !timing.end.IsZero() {
 			fields["end"] = timing.end.UTC()
 		}
-		if w.agains >= againMost {
+		if w.againCount >= againMost {
 			drop := "Sami's yes could still not be timed after the end of the line that asked him to say yes again, after " + strconv.Itoa(againMost) + " lines"
 			n := f.dropLocked(w, drop, false)
 			f.mu.Unlock()
@@ -1039,7 +1039,7 @@ func (f *Functions) replyTo(conv, id, text string, at time.Time, timing yesTimin
 				". If Sami still wants it, make the call again and say its proposal as your whole reply, with nothing after it."}
 		}
 		w.againAt, w.againHeard, w.againEnd = at, time.Time{}, time.Time{}
-		w.agains++
+		w.againCount++
 		line := againLine(w.Kind)
 		f.mu.Unlock()
 		fields["again"] = line
