@@ -679,7 +679,11 @@ func (c *Call) onHeard(e *voice.TalkEvent) {
 		return
 	}
 	c.mu.Lock()
-	if c.voiceSince {
+	// The voice's transcript of a plain answer the program took itself is
+	// the same words, not a new turn of Sami's: the write the answer
+	// committed stays his turn's (turnActs), so the voice's true "it was
+	// sent" after it is no false claim.
+	if c.voiceSince && !c.answerCopyLocked(text, now) {
 		c.heard, c.voiceSince = "", false
 		c.turnActs = nil
 	}
@@ -743,9 +747,16 @@ const (
 
 // answerHeardLag is how long after the program took Sami's answer to a
 // prompt, on its own speech-to-text, the voice's transcript of the same
-// words may come (watchTurn). In the round 9 smoke call it came 290 ms
-// after; the voice ends a turn on its own silence rule.
+// words may come (answerCopyLocked). In the round 9 smoke call it came
+// 290 ms after; the voice ends a turn on its own silence rule.
 const answerHeardLag = 3 * time.Second
+
+// answerCopyLocked reports whether text, words of Sami's the voice heard
+// at now, is the voice's transcript of a plain answer the program took
+// itself within answerHeardLag before (Call.decide). c.mu is held.
+func (c *Call) answerCopyLocked(text string, now time.Time) bool {
+	return (plainYes(text, anyVerbs) || plainNo(text)) && now.Sub(c.tookAnswer) < answerHeardLag
+}
 
 // watchTurn arms the watch on text, a turn of Sami's judged no echo: if no
 // speech of the voice's begins and no line of the program's starts before
@@ -776,7 +787,7 @@ func (c *Call) watchTurn(text string) {
 	// without this, "Nothing is waiting for a yes." followed "Approved."
 	// (the round 9 smoke call).
 	c.mu.Lock()
-	taken := (plainYes(text, anyVerbs) || plainNo(text)) && time.Since(c.tookAnswer) < answerHeardLag
+	taken := c.answerCopyLocked(text, time.Now())
 	c.mu.Unlock()
 	if taken {
 		c.cfg.Audit.Write("", "turn_watch_held", map[string]any{"text": text, "kind": kind, "why": "the program took these words as Sami's answer, and its line answers them"})
