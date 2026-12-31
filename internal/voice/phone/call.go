@@ -87,11 +87,11 @@ const (
 	receiptCut            // he did not: cut, held back, or it may not have played
 )
 
-// issueKey is an issue's key in a title ("INFRA-10431"): an id the voice
-// never says, so a receipt leaves it out.
-var issueKey = regexp.MustCompile(`\b[A-Z][A-Z0-9]*-[0-9]+\b`)
+// titleKey is an issue's key in a title ("ABC-12"): an id the voice never
+// says, so a receipt leaves it out.
+var titleKey = regexp.MustCompile(`\b[A-Z][A-Z0-9]*-[0-9]+\b`)
 
-// emptyBrackets are what a title keeps of "(INFRA-10431)" without its key.
+// emptyBrackets are what a title keeps of "(ABC-12)" without its key.
 var emptyBrackets = regexp.MustCompile(`\(\s*\)|\[\s*\]`)
 
 // turnAct is a write made in Sami's current turn: the act it made (q1, c1,
@@ -619,7 +619,7 @@ func receiptText(p *Pending, wait time.Duration) string {
 // speakable is s without the ids it holds (an issue key, Plain's "(an
 // id)"), the brackets they leave, and end marks.
 func speakable(s string) string {
-	s = strings.ReplaceAll(issueKey.ReplaceAllString(s, ""), "(an id)", "")
+	s = strings.ReplaceAll(titleKey.ReplaceAllString(s, ""), "(an id)", "")
 	s = strings.Join(strings.Fields(emptyBrackets.ReplaceAllString(s, "")), " ")
 	return strings.Trim(s, " .?!:;,-")
 }
@@ -963,10 +963,12 @@ func (c *Call) onDelivered(e *voice.TalkEvent) {
 	for s, acts := range held {
 		for _, act := range acts {
 			got := receiptCut
-			if i := slices.IndexFunc(items, func(p Pending) bool { return p.Act == act }); i >= 0 && items[i].State == StateQueued {
-				c.mu.Lock()
-				got = c.receiptHeardLocked(s, &items[i], wait)
-				c.mu.Unlock()
+			for i := range items {
+				if items[i].Act == act && items[i].State == StateQueued {
+					c.mu.Lock()
+					got = c.receiptHeardLocked(s, &items[i], wait)
+					c.mu.Unlock()
+				}
 			}
 			switch got {
 			case receiptWhole:
