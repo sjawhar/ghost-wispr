@@ -361,13 +361,10 @@ const (
 )
 
 // r8Watch is a call on a fake voice whose outcome lines play on a page that
-// plays in real time, with the functions of the stand-in s in confirm mode;
-// a plain yes counts with no timing, as these tests have no microphone
-// audio (yesUntimed).
+// plays in real time, with the functions of the stand-in s in confirm mode.
 func r8Watch(t *testing.T, s *propStandIn) (*Call, *fakeConv, *Functions, *outPage) {
 	t.Helper()
 	f := r7Functions(t, s, PostConfirm, propWait, outMade(t), "")
-	f.audioWait, f.yesUntimed = 0, true
 	c, conv, pg := outCall(t, f)
 	return c, conv, f, pg
 }

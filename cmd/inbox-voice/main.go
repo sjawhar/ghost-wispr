@@ -119,11 +119,14 @@ func run() error {
 	outcomes := outcomeLines(deepgramKey, speakModel, logf)
 	// The program says each proposal itself, in the same voice, and hears
 	// Sami's answer on its own speech-to-text: neither is the engine's.
+	// With no voice of its own the program says no proposal, so writes are
+	// off.
 	var speech func(context.Context) (phone.SpeechConn, error)
 	var listen phone.Listener
 	if deepgramKey != "" {
 		if speech, err = proposalSpeech(deepgramKey, speakModel); err != nil {
-			logf("inbox-voice: no proposal can be said, so none commits: the program's own Aura voice: %v", err)
+			logf("inbox-voice: writes are off: the program's own Aura voice for its proposals: %v", err)
+			outcomes = nil
 		}
 		listen = phone.DeepgramListener(deepgramKey, "")
 	}

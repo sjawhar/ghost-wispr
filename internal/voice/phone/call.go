@@ -91,8 +91,9 @@ type CallConfig struct {
 	// Speech opens the socket the program says its proposals on, in clips
 	// of its own (Call.present); Listen opens the program's own
 	// speech-to-text of the microphone audio, which hears Sami's answer to
-	// them (Call.listen). A call with no Listen hears no answer, so no
-	// proposal of its commits in confirm mode.
+	// them (Call.listen). A call with no Speech says no proposal, and one
+	// with no Listen hears no answer: no proposal of either commits in
+	// confirm mode.
 	Speech func(ctx context.Context) (SpeechConn, error)
 	Listen Listener
 }

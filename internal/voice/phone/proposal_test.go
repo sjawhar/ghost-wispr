@@ -146,10 +146,6 @@ func testFunctionsMode(t *testing.T, h http.Handler, mode PostMode, wait time.Du
 		t.Fatal(err)
 	}
 	f := NewFunctions(FunctionsConfig{Dispatch: NewDispatch(srv.URL, "token", nil), Audit: audit, QueueWait: wait, Mode: mode, Outcomes: testOutcomes(), Logf: t.Logf})
-	// These tests say yes right after a proposal ends, with no microphone
-	// audio: the tests of the yes's timing keep the real window
-	// (outFunctions).
-	f.audioWait, f.yesUntimed = 0, true
 	t.Cleanup(f.Close)
 	return f
 }

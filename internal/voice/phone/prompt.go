@@ -218,9 +218,13 @@ type heldUtterance struct {
 // speech of the engine's comes between the proposal and Sami's answer, and
 // the clip is queued on the program-line path (outcomeSay, streamed). The
 // clip that is cut, fails, or ends unheard drops the proposal (clipLost).
+//
+// A call with no speech of the program's (CallConfig.Speech: only a test's
+// that is not about the clips; the program runs with writes off when it
+// has none) says nothing: the proposal stays unheard.
 func (c *Call) present(id string) {
 	p, ok := c.cfg.Functions.proposalOf(c.fc.key)
-	if !ok || p.id != id {
+	if !ok || p.id != id || c.cfg.Speech == nil {
 		return
 	}
 	c.holdEngine(true)
@@ -383,9 +387,8 @@ func (c *Call) judgeHeld(id string) {
 }
 
 // judge judges utterance u as Sami's answer to the prompt of proposal p
-// (judgeYes), audits it (answer), and acts on it (Functions.answered): a
-// yes commits p, an unsure yes has the program ask again, another answer
-// drops it. The voice is told what came of it.
+// (judgeYes), audits it (answer), and acts on it (decide): a yes commits
+// p, an unsure yes has the program ask again, another answer drops it.
 func (c *Call) judge(p *heldProposal, u utterance) {
 	c.mu.Lock()
 	latency, reported := c.inputLatency, c.latencyReported
@@ -404,7 +407,13 @@ func (c *Call) judge(p *heldProposal, u utterance) {
 		}
 	}
 	c.cfg.Audit.Write("", "answer", fields)
-	out := c.cfg.Functions.answered(c.fc.key, p.id, p.prompt, &v)
+	c.decide(p, &v)
+}
+
+// decide acts on v, the verdict on Sami's answer to the prompt of proposal
+// p (Functions.answered), and tells the voice what came of it.
+func (c *Call) decide(p *heldProposal, v *yesVerdict) {
+	out := c.cfg.Functions.answered(c.fc.key, p.id, p.prompt, v)
 	if out.committed != "" {
 		if a, ok := c.cfg.Functions.turnActOf(out.committed); ok {
 			c.mu.Lock()
