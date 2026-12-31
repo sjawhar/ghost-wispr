@@ -1272,10 +1272,12 @@ func (r *JoinedAgents) flyPointer(ctx context.Context, p pointer, timing *pointe
 	}
 	send, skip := r.beginFlight(p)
 	if !send {
-		// A last pointer its join is owed no more — the end hook's own
-		// sender placed it, or a leave dropped it — holds nothing behind
-		// it; every other refusal holds the pointers behind it, so an
-		// agent hears the end of one meeting before the next one.
+		// A pointer its join is owed no more — a last pointer the end
+		// hook's own sender placed or a leave dropped, or the live pointer
+		// of an ended join that landed meanwhile (owesPointerLocked) —
+		// holds nothing behind it; every other refusal holds the pointers
+		// behind it, so an agent hears the end of one meeting before the
+		// next one.
 		return skip
 	}
 	if err := r.send(ctx, p, timing); err != nil {
@@ -1335,10 +1337,14 @@ func (r *JoinedAgents) beginFlight(p pointer) (send, skip bool) {
 // this: it writes a flight on a row that has ended, which the last pointer
 // of a meeting needs.
 //
-// gone reports a last pointer the join is owed no more, which holds nothing
-// behind it: the end hook's own sender placed it, or a leave dropped it,
-// after this sender planned it. Every other refusal holds the pointers
-// behind it, so an agent hears the end of one meeting before the next one.
+// gone reports a pointer the join is owed no more, which holds nothing
+// behind it: a last pointer the end hook's own sender placed, or a leave
+// dropped, after this sender planned it; or the live pointer of a join that
+// has ended, which landed after this sender planned its resend. The end
+// hook plans that resend when it runs while a round's send of the pointer
+// is still out, and the last pointer behind it then goes from the hook and
+// not a round late. Every other refusal holds the pointers behind it, so an
+// agent hears the end of one meeting before the next one.
 // A read of the rows that fails is such a refusal: a row the read did not
 // return is no row that owes nothing, and taken for one it let the next
 // meeting's pointer go before the resend of a last pointer (spec v17: the
@@ -1367,6 +1373,10 @@ func (r *JoinedAgents) owesPointerLocked(p pointer) (owes, gone bool) {
 		}
 		if a.LeftAt.IsZero() && sinceOf(a) == p.since {
 			return true, false
+		}
+		if !a.LeftAt.IsZero() && a.Flight == nil && a.SinceMs >= p.to {
+			r.cfg.Logf("voice: the pointer of %s to %d landed before this sender reached it, so its pointers behind it go on", p.agent, p.to)
+			return false, true
 		}
 		r.cfg.Logf("voice: the join of %s changed before its pointer was sent, so it is not sent", p.agent)
 		return false, false
