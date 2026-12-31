@@ -200,7 +200,7 @@ func TestARoundWritesEachAgentsPointerRoundLine(t *testing.T) {
 			rig.roster.cfg.Timing = log.write
 
 			before := monoclock.Read()
-			rig.round()
+			inBubble(t, rig.round)
 			after := monoclock.Read()
 
 			if len(rig.envoy.to("a1")) != 1 {
@@ -320,7 +320,7 @@ func TestTheEndHooksSenderWritesALine(t *testing.T) {
 	log := &timingLog{}
 	rig.roster.cfg.Timing = log.write
 
-	rig.roster.SessionEnded(context.Background(), "m1")
+	inBubble(t, func() { rig.roster.SessionEnded(context.Background(), "m1") })
 
 	stored := rig.envoy.to("a1")
 	if len(stored) != 2 || stored[1].field("ended") != "true" {
@@ -412,7 +412,7 @@ func TestARefusedSendCountsNoPointer(t *testing.T) {
 	log := &timingLog{}
 	rig.roster.cfg.Timing = log.write
 
-	rig.round()
+	inBubble(t, rig.round)
 
 	if sends := hub.sendsTo("a1"); len(sends) != 1 {
 		t.Fatalf("control: a1 got %d sends, want the one Envoy refuses", len(sends))
