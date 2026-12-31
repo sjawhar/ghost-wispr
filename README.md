@@ -900,12 +900,16 @@ What the voice hears, and where the room's words go:
   the request, at most 300 characters of what the room said, and the recording session's id and
   time range. Envoy keeps messages for 72 hours. The agent reads the message with its own model, so
   the message also reaches that model's vendor.
+- A person's message to the voice through Dispatch arrives as the words they typed, and becomes a
+  held result as an agent's answer does: it goes where held results go, to the voice's model when
+  a session opens and at each wake, and Wispr says it in the room when someone asks for it. One
+  that arrives while nothing records is taken and dropped: nothing is stored, and nobody is told.
 - A write leaves the unit, and so does a message to an agent: deleting a segment or the session
   recalls neither. An agent that read the transcript through the unit's API keeps what it read.
 - The voice record (`voice_record`), which the session's page shows, holds what the room said to
   Wispr and what Wispr said, with when the words were said, each function call with its status,
-  each write with its outcome, each message with its reply, and each message an agent sent the
-  unit. Deleting a session erases its
+  each write with its outcome, each message with its reply, each message an agent sent the unit,
+  and each message a person sent it through Dispatch. Deleting a session erases its
   record. A segment delete erases each heard and said row of the record whose words were said
   within a second of the segment's span, placed by when the words were said, also after an earlier
   "Delete text and audio" shortened the recording, and such a row the unit writes after that delete
@@ -1108,6 +1112,18 @@ provisioning steps, the update's lines and the acceptance checks.
 | `GET` | `/api/status` | `paused` (the switch: on in listening and in closed), `capturing` (audio is flowing), `listener_ready` (whether a pause would go to listening now: the paused listener is on, its spotter has loaded and the Jabra's button is attached; a pause before then closes the microphone, and it stays closed once the listener is ready), `capture_state` (`paused` in closed, `listening` while only the paused listener holds the microphone, `light_unavailable` while the switch is on but the recording light is missing or does not read back red, `link_lost` while the switch is on but a call's link to the call bridge is lost, also from a start in the middle of a call, until the bridge links again or the call ends 2 min 15 s after the loss, `resuming` from a resume until the microphone has started, or the start failed, for at most 30 s, or for as long as the microphone waits for speech on the Jabra to end before it opens (Deepgram then connects in the background), `stalled`, `mic_unavailable`, `no_audio` once no audio has reached the recording for 2 s: the microphone is closed, and the light off, until it opens again, or `capturing`), `kept_raw_recordings` and `kept_raw_bytes` (every raw `.pcm` recording the app keeps: those of sessions that ended without a recording, which it tries again to save after every Drive sync sweep, those beside a saved recording, which it erases once Drive has it, and those it neither saves nor erases), `kept_raw_by_hand` (the sessions of those last ones, which wait for a person), `gc_hold` (null, or the last GC pass held back because Drive sync is off, has no folder, or cannot verify that Drive still has the session audio), `unverified_sessions` (sessions an earlier version synced that GC keeps until a sync re-checks their Drive documents), `unit_only_sessions` (sessions kept on this unit only, with their audio, because their Drive folder is gone or unreadable; with a warning while there are any), the active session, `voice`: `mid_answer_gaps` (the times since the service started that GPT-Live's audio resumed after a quiet of 2 s or more in the middle of an answer whose text had all come, each of which can record words as heard before they played; see Meeting voice), and `call`: `state` (`none`, `checking` from a bot's join until its chat check, `live` after it, also while paused; kept with the call's event across restarts, in `call-state.json` beside the database, which names the build that kept it: the release does not take up a call the callfault build kept, nor the other way), `event` (the call's event id), `link` (`up`, `down`, or `version_mismatch` after the call pool's bridge named no link version this unit accepts, also after a restart, until a link that shares one), `hears_room`, `build` (`release` or `callfault`), `link_versions` (the list the call pool's bridge named at its last link, kept across restarts; absent until that bridge has linked once), `pi_link_versions` (the list this unit accepts, which `ghost-wispr link-versions` prints as a JSON array), `rate_fault` (null, or the bridge's last report that the call's audio was off its rate, `samples_per_second` and `at`, until the next call starts; the page warns while it is set) and `stats` (the call's readings for the live checks, from its start until the next call's: `delay_ms.call_to_office` with the `p50`, `p99` and `p999` of the call mix's one-way delay change, each frame's receive time less its sender's clock, less the call's smallest, from 1 ms buckets 2 s either side of the first frame's, null before a frame; `delay_out_of_range`, the frames outside those buckets; `ping_rtt_ms` with the `p50`, `p999` and `max` of the pings' round trips, null before one; `late_frames.call_input`; `link_down_count`; and `link_down_gaps_ms`, each ended link-down's length, in order) |
 | `WS` | `/ws` | Real-time events (transcripts, session state) |
 | `WS` | `/call` | The call bridge's link: one bridge at a time. The account the table gives `call_preference` takes `/call` from another holder, whose link closes, and a dial of the holder's own account takes `/call` from its earlier connection once the unit has heard nothing on that connection for as long as counts the link down: 250 ms in a call after the chat check, else 750 ms (before that it is another instance of the pool, and gets `409`); any other second client gets `409`. A request that is not a WebSocket handshake, such as a `HEAD`, gets `400` and takes nothing. While a call goes on, only its own bridge or the preferred one changes it: another bridge's link closes with `1013` `call_held` before the unit's hello. |
+
+The unit answers `400`, and runs no route, when an admitted request reaches it on a path under
+`/api/` with a query string that Go's URL decoder refuses: one with a percent escape that is no byte
+(`?since=%ZZ`), a semicolon anywhere (`?speaker=a;b`), or more than 10,000 parameters. A request
+that is not admitted gets its `401` or `403` instead, whatever its query: one from a caller the unit
+refuses, or a `POST`, `PATCH`, `PUT` or `DELETE` from another site's page. Without the `400`, each
+parameter the decoder cannot read would drop out, and above 10,000 parameters the whole query would,
+the readable ones included. The route would answer as if they had not been sent.
+
+A caller through Tailscale Serve does not get that `400`. Serve drops the same parameters before it
+forwards the request, above 10,000 the whole query, and the route answers as if they had not been
+sent. Send well-formed queries: percent-escape each value, and separate parameters with `&`.
 
 ### Who may use the API
 

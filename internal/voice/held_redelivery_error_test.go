@@ -48,14 +48,14 @@ func TestReplyRedeliveryAfterAnnouncementClaimError(t *testing.T) {
 	if rows := heldRows(rec); len(rows) != 1 || rows[0].AnnouncedAt != nil || !light.lit() {
 		t.Fatalf("failed marker should leave one announced reply without a durable marker: %+v", rows)
 	}
-	eventually(t, "first answer sound", func() bool { return r.count("answer_chime") == 1 })
+	eventually(t, "first answer sound", func() bool { return r.count("answer_chime") > 0 })
 	if err := r.l.Deliver(context.Background(), m); err != nil {
 		t.Fatal(err)
 	}
 	if rows := heldRows(rec); len(rows) != 1 || rows[0].AnnouncedAt == nil {
 		t.Fatalf("retry did not persist the announcement marker: %+v", rows)
 	}
-	eventually(t, "answer sound after claim retry", func() bool { return r.count("answer_chime") == 1 })
+	r.oneAnswerSound("the claim retry")
 	if !light.lit() || len(light.callsCopy()) != 1 {
 		t.Fatalf("claim retry did not announce once: %v", light.callsCopy())
 	}
@@ -65,6 +65,7 @@ func TestReplyRedeliveryAfterRecorderErrorFollowingCommit(t *testing.T) {
 	runParallel(t)
 	r, rec, light := heldRig(t)
 	c := r.wake("check the bridge")
+	c.toldAtOpen(t)
 	r.l.cfg.Recorder = &committedReplyErrorRecorder{heldRecorder: rec}
 	m := message()
 	if err := r.l.Deliver(context.Background(), m); err == nil {
@@ -76,7 +77,7 @@ func TestReplyRedeliveryAfterRecorderErrorFollowingCommit(t *testing.T) {
 	if !light.lit() {
 		t.Fatal("committed reply was not announced before the recorder error")
 	}
-	eventually(t, "first answer sound", func() bool { return r.count("answer_chime") == 1 })
+	eventually(t, "first answer sound", func() bool { return r.count("answer_chime") > 0 })
 	if err := r.l.Deliver(context.Background(), m); err != nil {
 		t.Fatalf("redelivery: %v", err)
 	}
@@ -86,9 +87,7 @@ func TestReplyRedeliveryAfterRecorderErrorFollowingCommit(t *testing.T) {
 	if got := light.callsCopy(); len(got) != 1 {
 		t.Fatalf("reply was announced %d times, want once: %v", len(got), got)
 	}
-	if n := r.count("answer_chime"); n != 1 {
-		t.Fatalf("reply played %d answer sounds, want one", n)
-	}
+	r.oneAnswerSound("the reply and its redelivery")
 	var seen bool
 	for _, text := range c.contextsNow() {
 		if strings.Contains(text, m.Text) {

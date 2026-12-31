@@ -337,7 +337,7 @@ func OpenAPISpec() map[string]any {
 		"openapi": "3.1.0",
 		"info": map[string]any{
 			"title":       "Ghost Wispr API",
-			"description": "REST API for Ghost Wispr meeting transcription and summarization. One authorization admits each request before any route runs (README \"Who may use the API\"): every route but /call admits the unit itself and a member's own device through Tailscale Serve, with no credential, and an agent or a service by a Google ID token for public_url of an account the table names (bearerAuth); /call admits only the call pools' accounts, also by that token. A unit that sets GHOST_WISPR_AUTH_TOKEN also takes Basic auth (basicAuth), before the table. Every POST, PATCH, PUT and DELETE, and the /ws and /call WebSocket handshakes, whose Origin header names another site (or null) gets 403: only the host the request came to and the unit's public_url are accepted. A request with no Origin header, such as curl's, is accepted.",
+			"description": "REST API for Ghost Wispr meeting transcription and summarization. One authorization admits each request before any route runs (README \"Who may use the API\"): every route but /call admits the unit itself and a member's own device through Tailscale Serve, with no credential, and an agent or a service by a Google ID token for public_url of an account the table names (bearerAuth); /call admits only the call pools' accounts, also by that token. A unit that sets GHOST_WISPR_AUTH_TOKEN also takes Basic auth (basicAuth), before the table. Every POST, PATCH, PUT and DELETE, and the /ws and /call WebSocket handshakes, whose Origin header names another site (or null) gets 403: only the host the request came to and the unit's public_url are accepted. A request with no Origin header, such as curl's, is accepted. The unit answers 400, and runs no route, when an admitted request reaches it on a path under /api/ with a query string that Go's URL decoder refuses: one with a percent escape that is no byte (?since=%ZZ), a semicolon anywhere (?speaker=a;b), or more than 10,000 parameters. A request that is not admitted gets its 401 or 403 instead, whatever its query: one from a caller the unit refuses, or a POST, PATCH, PUT or DELETE from another site's page. Without the 400, each parameter the decoder cannot read would drop out, and above 10,000 parameters the whole query would, the readable ones included. The route would answer as if they had not been sent. A caller through Tailscale Serve does not get that 400. Serve drops the same parameters before it forwards the request, above 10,000 the whole query, and the route answers as if they had not been sent. Send well-formed queries: percent-escape each value, and separate parameters with &.",
 			"version":     "1.0.0",
 		},
 		"servers": []map[string]any{
@@ -822,7 +822,7 @@ func OpenAPISpec() map[string]any {
 			"/api/sessions/{id}/segments": map[string]any{
 				"get": map[string]any{
 					"summary":     "Get session segments",
-					"description": "Get transcript segments for a session with optional speaker filter",
+					"description": "Get transcript segments for a session, with an optional speaker filter and an optional time range. since and until are Unix milliseconds: a segment is in the range when its stored time, rounded down to the millisecond, is greater than since and not greater than until, so two ranges that meet give each segment once. reader names the reader of the range for the unit's log; it grants nothing and changes no range.",
 					"tags":        []string{"sessions"},
 					"security":    apiSecurity,
 					"parameters": []map[string]any{
@@ -840,10 +840,34 @@ func OpenAPISpec() map[string]any {
 							"required":    false,
 							"schema":      map[string]any{"type": "string"},
 						},
+						{
+							"name":        "since",
+							"in":          "query",
+							"description": "Exclusive lower bound of the stored time, in Unix milliseconds",
+							"required":    false,
+							"schema":      map[string]any{"type": "integer", "format": "int64"},
+						},
+						{
+							"name":        "until",
+							"in":          "query",
+							"description": "Inclusive upper bound of the stored time, in Unix milliseconds",
+							"required":    false,
+							"schema":      map[string]any{"type": "integer", "format": "int64"},
+						},
+						{
+							"name":        "reader",
+							"in":          "query",
+							"description": "The reader's Envoy session id, for the unit's log; it grants nothing",
+							"required":    false,
+							"schema":      map[string]any{"type": "string"},
+						},
 					},
 					"responses": map[string]any{
 						"200": map[string]any{
 							"description": "Transcript segments",
+						},
+						"400": map[string]any{
+							"description": "since or until is not a Unix millisecond timestamp, or the query string that reached the unit could not be decoded. Tailscale Serve drops a parameter it cannot parse before the unit sees it, so through Serve such a since or until is no bound",
 						},
 					},
 				},

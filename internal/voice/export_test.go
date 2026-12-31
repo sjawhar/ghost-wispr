@@ -18,6 +18,12 @@ func RunParallel(t *testing.T) {
 	runParallel(t)
 }
 
+// WaitSounds is waitSounds, for package voice_test's tests.
+func WaitSounds(t *testing.T, l *Loop) {
+	t.Helper()
+	waitSounds(t, l)
+}
+
 // NewLoopOn is NewLoop on clock: its time and its timers.
 func NewLoopOn(c *LoopConfig, clock *fakeclock.Clock) *Loop {
 	cfg := *c

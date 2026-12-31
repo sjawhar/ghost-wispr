@@ -646,6 +646,126 @@ func (s *Session) flushResume() {
 	}
 }
 
+// dispatchText is what a host is given for a Dispatch delivery, where source,
+// payload and summary are an envelope's. Dispatch carries a person's words
+// inside an event frame, {"event":{"payload":{"body":...}},"delivery":{...}},
+// and a host that says what it is given out loud, as Ghost Wispr's voice does,
+// would otherwise say that JSON in the room.
+//
+// So a payload that names an event is a frame, whatever the types inside it,
+// and a frame is never spoken raw: it gives its body where every step down to
+// it is the type the hub sends, and the summary the hub rendered beside it in
+// every other case, an event that carries no body among them. A host must not
+// fall back to the frame because the hub wrote a field it did not expect, so
+// the raw payload stands only for a payload that is no frame at all. The last
+// resort, a frame with no readable body and no summary, the hub does not send:
+// its envelope schema refuses an empty payload_summary.
+//
+// A body Dispatch cut at its limit says so in the words it gives, because the
+// frame that carried the flag is gone. The listener's own client reads the
+// body the same way, but takes only a frame that names a delivery and falls
+// back to no summary (@sjawhar/pi-envoy, readDispatchPayload); both
+// differences are on purpose, since a frame of Dispatch's that names no
+// delivery still carries a person's words, and a host that speaks what it is
+// given has nothing better to say for an event that carries none. The hub
+// builds the envelope's source from the sender's own request (the listener's
+// api.go, Source: body.Source), so a sender can claim Dispatch's; a forged
+// source gains nothing, since the sender already chooses the text.
+func dispatchText(source, payload, summary string) (string, bool) {
+	if source != "dispatch" {
+		return "", false
+	}
+	if !frameShaped(payload) {
+		return "", false
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(payload), &fields); err != nil {
+		// A frame the reader cannot take apart is still a frame, and takes the
+		// summary rather than going to the room as JSON. encoding/json gives
+		// up past 10,000 levels of nesting, which a frame can reach in a field
+		// this reading never looks at, and a limit of the reader is no reason
+		// to say the words it was there to keep out.
+		return summary, summary != ""
+	}
+	event, isFrame := frameEvent(fields)
+	if !isFrame {
+		return "", false
+	}
+	// A body of white space alone is nothing to say, and takes the summary as
+	// an unreadable one does.
+	if body, cut := frameBody(event); strings.TrimSpace(body) != "" {
+		if cut {
+			return body + " (the message was cut here)", true
+		}
+		return body, true
+	}
+	return summary, summary != ""
+}
+
+// frameShaped reports whether a Dispatch payload is shaped like a frame: a
+// JSON object, by its first byte alone, after the white space JSON allows and
+// a byte order mark some writers put there. The shape is read before the
+// reading, so that whether a payload may be spoken raw never rests on whether
+// the reader could take it apart: a frame too deep for encoding/json is still
+// a frame, and anything else, from plain words to a top-level array, is the
+// sender's own text and stays as it came.
+func frameShaped(payload string) bool {
+	const jsonSpace = " \t\r\n"
+	trimmed := strings.TrimLeft(payload, jsonSpace)
+	trimmed = strings.TrimLeft(strings.TrimPrefix(trimmed, "\ufeff"), jsonSpace)
+	return strings.HasPrefix(trimmed, "{")
+}
+
+// frameEvent is the event a payload's fields name, and whether they name one
+// at all, which is what makes the payload a frame. A key of another case
+// counts, as it does for every field below it: Go's own decoder matches a
+// field name without its case, and a seam that matched one way at the top and
+// the other below it would speak a frame raw for a capital letter alone. The
+// key itself wins over any other case of it, and among those the first by
+// name, so that a payload naming two of them is read the same way every time:
+// a map has no order of its own, and a host that said one message on one run
+// and another on the next could not be told what it had said.
+func frameEvent(fields map[string]json.RawMessage) (json.RawMessage, bool) {
+	if event, named := fields["event"]; named {
+		return event, true
+	}
+	chosen := ""
+	for name := range fields {
+		if strings.EqualFold(name, "event") && (chosen == "" || name < chosen) {
+			chosen = name
+		}
+	}
+	if chosen == "" {
+		return nil, false
+	}
+	return fields[chosen], true
+}
+
+// frameBody is the words a Dispatch event carries, and whether Dispatch cut
+// them. Every step is read as it came, so a field of another type gives no
+// words rather than failing the frame: the caller then has the summary to say.
+// The cut flag marks the words only where it is the JSON true, since the hub
+// alone decides what it writes there. Below the event, Go's own decode settles
+// a field named twice, by the last of them in the document, where frameEvent
+// settles the event key by name: the two rules differ, and neither is reached
+// by a frame of the hub's, whose schema names one payload and one body.
+func frameBody(event json.RawMessage) (string, bool) {
+	var carried struct {
+		Payload *struct {
+			Body json.RawMessage `json:"body"`
+			Cut  json.RawMessage `json:"body_truncated"`
+		} `json:"payload"`
+	}
+	if err := json.Unmarshal(event, &carried); err != nil || carried.Payload == nil {
+		return "", false
+	}
+	var body string
+	if err := json.Unmarshal(carried.Payload.Body, &body); err != nil {
+		return "", false
+	}
+	return body, string(bytes.TrimSpace(carried.Payload.Cut)) == "true"
+}
+
 // handle answers one relay message: a probe done at once, a frame that does
 // not decode done (a redelivery cannot fix it), and a frame received, then
 // progress every progressEvery while Deliver holds it, then done once Deliver
@@ -666,6 +786,7 @@ func (s *Session) handle(header nats.Header, data []byte, respond func(string)) 
 	respond("received")
 	var envelope struct {
 		EventID        string `json:"event_id"`
+		Source         string `json:"source"`
 		SourceSession  string `json:"source_session"`
 		Topic          string `json:"topic"`
 		InReplyTo      string `json:"in_reply_to"`
@@ -689,6 +810,12 @@ func (s *Session) handle(header nats.Header, data []byte, respond func(string)) 
 	}
 	if envelope.Payload != "" {
 		message.Text = envelope.Payload
+	}
+	// This is the one read of the envelope's source, and Message carries none:
+	// nothing downstream can attribute or admit a message by it, which is what
+	// keeps a forged source worth nothing. A field on Message would end that.
+	if text, ok := dispatchText(envelope.Source, envelope.Payload, envelope.PayloadSummary); ok {
+		message.Text = text
 	}
 	if message.SourceSession == "" && envelope.Sender != nil {
 		message.SourceSession = envelope.Sender.SessionID

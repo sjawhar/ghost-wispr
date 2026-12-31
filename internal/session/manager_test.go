@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	api "github.com/deepgram/deepgram-go-sdk/v3/pkg/api/listen/v1/websocket/interfaces"
@@ -1594,52 +1595,73 @@ func TestManager_BatchRefinement_SubmitsAndStoresRefinedTranscript(t *testing.T)
 	}
 }
 
+// endBackgroundWork stops manager's background work and waits for its end, in a
+// testing/synctest bubble. Work that has not ended after a minute of the bubble's
+// clock ends the process, with a message that names it. It panics because, after
+// a t.Fatal, synctest.Test still waits for every goroutine of the bubble. The
+// clock stands still during a system call, a computation, and a wait for a lock or
+// for a channel made outside the bubble. Such work passes, however long it takes,
+// if it ends by itself; if it does not, the test runs until go test's own timeout.
+func endBackgroundWork(manager *Manager) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	if err := manager.StopBackground(ctx); err != nil {
+		panic("the manager's background work did not end: " + err.Error())
+	}
+}
+
+// The clock of a testing/synctest bubble stands still while the machine stops or
+// starves the process, so the refinement has ended when the test reads the store.
 func TestManager_BatchRefinement_TimeoutFallsBackToStreamingTranscript(t *testing.T) {
-	store := newStoreMock()
-	recorder := &recorderMock{recordingPath: filepath.Join(t.TempDir(), "recording.mp3")}
-	transcriptC := make(chan string, 1)
+	synctest.Test(t, func(t *testing.T) {
+		store := newStoreMock()
+		recorder := &recorderMock{recordingPath: filepath.Join(t.TempDir(), "recording.mp3")}
+		transcriptC := make(chan string, 1)
 
-	manager := NewManager(store, recorder, transcriptCapturingSummarizer{transcriptC: transcriptC}, nil, NewDetector(time.Hour), 0)
-	manager.SetBatchTranscriber(batchTranscriberMock{
-		transcript: "late refinement transcript",
-		delay:      250 * time.Millisecond,
+		manager := NewManager(store, recorder, transcriptCapturingSummarizer{transcriptC: transcriptC}, nil, NewDetector(time.Hour), 0)
+		defer endBackgroundWork(manager)
+		manager.SetBatchTranscriber(batchTranscriberMock{
+			transcript: "late refinement transcript",
+			delay:      250 * time.Millisecond,
+		})
+		manager.SetRefinementWaitTimeout(25 * time.Millisecond)
+
+		if err := manager.ensureSessionStarted(time.Now().UTC()); err != nil {
+			t.Fatalf("ensureSessionStarted failed: %v", err)
+		}
+		sessionID := manager.currentSession()
+		if err := store.AppendSegment(sessionID, transcribe.Segment{Text: "streaming transcript only"}); err != nil {
+			t.Fatalf("append segment failed: %v", err)
+		}
+
+		if err := manager.endCurrentSession(context.Background()); err != nil {
+			t.Fatalf("endCurrentSession failed: %v", err)
+		}
+
+		select {
+		case usedTranscript := <-transcriptC:
+			if strings.Contains(usedTranscript, "late refinement transcript") {
+				t.Fatalf("expected streaming fallback transcript on timeout, got %q", usedTranscript)
+			}
+			if !strings.Contains(usedTranscript, "streaming transcript only") {
+				t.Fatalf("expected summary to use streaming transcript, got %q", usedTranscript)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected summarization call")
+		}
+
+		time.Sleep(300 * time.Millisecond)
+		synctest.Wait() // until the manager can do nothing more without more time
+
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		if got := store.refinementStatus[sessionID]; got != "completed" {
+			t.Fatalf("expected refinement status eventually completed, got %q", got)
+		}
+		if got := store.refinedTranscript[sessionID]; got != "late refinement transcript" {
+			t.Fatalf("expected late refined transcript persisted, got %q", got)
+		}
 	})
-	manager.SetRefinementWaitTimeout(25 * time.Millisecond)
-
-	if err := manager.ensureSessionStarted(time.Now().UTC()); err != nil {
-		t.Fatalf("ensureSessionStarted failed: %v", err)
-	}
-	sessionID := manager.currentSession()
-	if err := store.AppendSegment(sessionID, transcribe.Segment{Text: "streaming transcript only"}); err != nil {
-		t.Fatalf("append segment failed: %v", err)
-	}
-
-	if err := manager.endCurrentSession(context.Background()); err != nil {
-		t.Fatalf("endCurrentSession failed: %v", err)
-	}
-
-	select {
-	case usedTranscript := <-transcriptC:
-		if strings.Contains(usedTranscript, "late refinement transcript") {
-			t.Fatalf("expected streaming fallback transcript on timeout, got %q", usedTranscript)
-		}
-		if !strings.Contains(usedTranscript, "streaming transcript only") {
-			t.Fatalf("expected summary to use streaming transcript, got %q", usedTranscript)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected summarization call")
-	}
-
-	time.Sleep(300 * time.Millisecond)
-
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	if got := store.refinementStatus[sessionID]; got != "completed" {
-		t.Fatalf("expected refinement status eventually completed, got %q", got)
-	}
-	if got := store.refinedTranscript[sessionID]; got != "late refinement transcript" {
-		t.Fatalf("expected late refined transcript persisted, got %q", got)
-	}
 }
 
 func TestManager_Canonicalization_UsesCanonicalTranscriptForSummary(t *testing.T) {
@@ -1692,54 +1714,58 @@ func TestManager_Canonicalization_UsesCanonicalTranscriptForSummary(t *testing.T
 }
 
 func TestManager_BatchRefinement_LateCompletionRecanonicalizes(t *testing.T) {
-	store := newStoreMock()
-	recorder := &recorderMock{recordingPath: filepath.Join(t.TempDir(), "recording.mp3")}
-	transcriptC := make(chan string, 1)
+	synctest.Test(t, func(t *testing.T) {
+		store := newStoreMock()
+		recorder := &recorderMock{recordingPath: filepath.Join(t.TempDir(), "recording.mp3")}
+		transcriptC := make(chan string, 1)
 
-	manager := NewManager(store, recorder, transcriptCapturingSummarizer{transcriptC: transcriptC}, nil, NewDetector(time.Hour), 0)
-	manager.SetBatchTranscriber(batchTranscriberMock{
-		transcript: "late refined transcript",
-		delay:      250 * time.Millisecond,
-	})
-	manager.SetRefinementWaitTimeout(25 * time.Millisecond)
+		manager := NewManager(store, recorder, transcriptCapturingSummarizer{transcriptC: transcriptC}, nil, NewDetector(time.Hour), 0)
+		defer endBackgroundWork(manager)
+		manager.SetBatchTranscriber(batchTranscriberMock{
+			transcript: "late refined transcript",
+			delay:      250 * time.Millisecond,
+		})
+		manager.SetRefinementWaitTimeout(25 * time.Millisecond)
 
-	if err := manager.ensureSessionStarted(time.Now().UTC()); err != nil {
-		t.Fatalf("ensureSessionStarted failed: %v", err)
-	}
-	sessionID := manager.currentSession()
-	if err := store.AppendSegment(sessionID, transcribe.Segment{Text: "streaming text"}); err != nil {
-		t.Fatalf("append segment failed: %v", err)
-	}
-
-	if err := manager.endCurrentSession(context.Background()); err != nil {
-		t.Fatalf("endCurrentSession failed: %v", err)
-	}
-
-	// Summary should use streaming fallback since refinement timed out.
-	select {
-	case usedTranscript := <-transcriptC:
-		if strings.Contains(usedTranscript, "late refined transcript") {
-			t.Fatalf("expected streaming fallback transcript on timeout, got %q", usedTranscript)
+		if err := manager.ensureSessionStarted(time.Now().UTC()); err != nil {
+			t.Fatalf("ensureSessionStarted failed: %v", err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected summarization call")
-	}
+		sessionID := manager.currentSession()
+		if err := store.AppendSegment(sessionID, transcribe.Segment{Text: "streaming text"}); err != nil {
+			t.Fatalf("append segment failed: %v", err)
+		}
 
-	// Wait for late refinement to complete and re-canonicalize.
-	time.Sleep(400 * time.Millisecond)
+		if err := manager.endCurrentSession(context.Background()); err != nil {
+			t.Fatalf("endCurrentSession failed: %v", err)
+		}
 
-	store.mu.Lock()
-	source := store.transcriptSource[sessionID]
-	canonical := store.canonicalTranscript[sessionID]
-	store.mu.Unlock()
+		// Summary should use streaming fallback since refinement timed out.
+		select {
+		case usedTranscript := <-transcriptC:
+			if strings.Contains(usedTranscript, "late refined transcript") {
+				t.Fatalf("expected streaming fallback transcript on timeout, got %q", usedTranscript)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected summarization call")
+		}
 
-	// After late refinement, re-canonicalization should have updated to refined.
-	if source != "refined" {
-		t.Fatalf("expected transcript source 'refined' after late re-canonicalization, got %q", source)
-	}
-	if canonical != "late refined transcript" {
-		t.Fatalf("expected re-canonicalized transcript to contain late refined, got %q", canonical)
-	}
+		// Wait for late refinement to complete and re-canonicalize.
+		time.Sleep(400 * time.Millisecond)
+		synctest.Wait()
+
+		store.mu.Lock()
+		source := store.transcriptSource[sessionID]
+		canonical := store.canonicalTranscript[sessionID]
+		store.mu.Unlock()
+
+		// After late refinement, re-canonicalization should have updated to refined.
+		if source != "refined" {
+			t.Fatalf("expected transcript source 'refined' after late re-canonicalization, got %q", source)
+		}
+		if canonical != "late refined transcript" {
+			t.Fatalf("expected re-canonicalized transcript to contain late refined, got %q", canonical)
+		}
+	})
 }
 
 type failingSummarizerMock struct {

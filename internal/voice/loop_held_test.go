@@ -139,6 +139,7 @@ func TestAReplyGoesInAsThinkingWithTheSoundAndLED2(t *testing.T) {
 	runParallel(t)
 	r, rec, light := heldRig(t)
 	c := r.wake("check the bridge")
+	c.toldAtOpen(t)
 	id, _, _ := rec.AddVoiceItem(storage.VoiceItem{SessionID: "sess-1", Kind: "message", Act: "a1", EventID: "ask-1", Exchange: 1, At: loopBase})
 	m := message()
 	m.InReplyTo = "ask-1"
@@ -155,7 +156,7 @@ func TestAReplyGoesInAsThinkingWithTheSoundAndLED2(t *testing.T) {
 	eventually(t, "answer context", func() bool {
 		return slices.ContainsFunc(c.contextsNow(), func(s string) bool { return strings.Contains(s, m.Text) })
 	})
-	eventually(t, "answer sound", func() bool { return r.count("answer_chime") == 1 })
+	r.oneAnswerSound("the reply")
 	r.clock.Advance(60 * time.Second)
 	if light.lit() {
 		t.Fatal("LED 2 still on after 60 seconds")
@@ -165,9 +166,7 @@ func TestTheSameMessageDeliveredTwiceIsHeldOnce(t *testing.T) {
 	runParallel(t)
 	r, rec, light := heldRig(t)
 	c := r.wake("check the bridge")
-	// The held results told at the open come first, so the failure below is
-	// the reply's own context.
-	eventually(t, "the held results told at the open", func() bool { return len(c.contextsNow()) > 0 })
+	c.toldAtOpen(t) // so the failure below is the reply's own context
 	m := message()
 	c.mu.Lock()
 	c.contextError = m.Text
@@ -178,7 +177,7 @@ func TestTheSameMessageDeliveredTwiceIsHeldOnce(t *testing.T) {
 	if rows := heldRows(rec); len(rows) != 1 {
 		t.Fatalf("first insert: %+v", rows)
 	}
-	eventually(t, "first answer sound", func() bool { return r.count("answer_chime") == 1 })
+	eventually(t, "first answer sound", func() bool { return r.count("answer_chime") > 0 })
 	if err := r.l.Deliver(context.Background(), m); err != nil {
 		t.Fatal(err)
 	}
@@ -188,9 +187,7 @@ func TestTheSameMessageDeliveredTwiceIsHeldOnce(t *testing.T) {
 	if got := light.callsCopy(); len(got) != 1 {
 		t.Fatalf("duplicate flashed LED: %v", got)
 	}
-	if got := r.count("answer_chime"); got != 1 {
-		t.Fatalf("answer sound played %d times", got)
-	}
+	r.oneAnswerSound("the reply and its duplicate")
 	var count int
 	for _, text := range c.contextsNow() {
 		if strings.Contains(text, m.Text) {
@@ -276,6 +273,36 @@ func TestAMessageWithNoMeetingIsAnsweredAndNotStored(t *testing.T) {
 	}
 	if len(rec.rows("reply")) != 0 || !strings.Contains(notice, "nobody heard") || !strings.Contains(notice, m.EventID) {
 		t.Fatalf("notice %q, rows %+v", notice, rec.rows("reply"))
+	}
+}
+
+// TestAMessageWithNoSenderIsAcknowledged fails if a message that names no
+// sender session is left unacknowledged, on either path that tells a sender
+// that nobody heard it: no meeting recording, and a reply whose message the
+// unit does not know. A person's Dispatch message carries no sender session,
+// and Envoy delivers a frame the host does not acknowledge again and again,
+// with the session's resume point pinned below it across restarts. There is
+// nobody to tell, so the voice takes the message and says so in its log.
+func TestAMessageWithNoSenderIsAcknowledged(t *testing.T) {
+	runParallel(t)
+	notices := 0
+	r, rec, _ := heldRig(t)
+	r.l.cfg.Notice = func(_ context.Context, to, _, _ string) error {
+		notices++
+		// The unit's own sender refuses a message to nobody, as Envoy does.
+		return envoy.ValidSessionID(to)
+	}
+	r.endSession()
+	for _, replyTo := range []string{"", "a message the unit does not know"} {
+		m := message()
+		m.SourceSession = ""
+		m.InReplyTo = replyTo
+		if err := r.l.Deliver(context.Background(), m); err != nil {
+			t.Fatalf("a message with no sender session, in reply to %q: %v", replyTo, err)
+		}
+	}
+	if notices != 0 || len(rec.rows("reply")) != 0 {
+		t.Fatalf("notices %d, rows %+v, want neither", notices, rec.rows("reply"))
 	}
 }
 func TestFailedNoticeIsNotAcked(t *testing.T) {
@@ -417,7 +444,10 @@ func TestALateAnswerIsHeldAndPlaysOnGoAhead(t *testing.T) {
 	if !light.lit() {
 		t.Fatal("late answer did not light LED 2")
 	}
-	eventually(t, "late answer sound", func() bool { return r.count("answer_chime") == 1 })
+	eventually(t, "late answer sound", func() bool { return r.count("answer_chime") > 0 })
+	if n := r.count("answer_chime"); n != 1 {
+		t.Fatalf("the late answer played %d answer sounds, want one", n)
+	}
 	_, dropped := c.spoken()
 	if !slices.Contains(dropped, "The bridge is ready.") {
 		t.Fatalf("late audio was not dropped: %v", dropped)
@@ -643,6 +673,7 @@ func TestAWakeTellsAHeldAnswerInPiecesAsOneResult(t *testing.T) {
 	runParallel(t)
 	r, _, _ := heldRig(t)
 	c := r.wake("post a note on XYZ-37")
+	c.toldAtOpen(t)
 	c.setPending(1)
 	r.quietPastWork()
 	sayHeldInPieces(t, r, c, "Post", "ed:", " XYZ", "-", "three", " seven.")
@@ -690,17 +721,23 @@ func TestAHeldAnswerOfNoWordsEndsOnceTheRoomHearsTheVoice(t *testing.T) {
 // answer stops waiting once the room heard another late answer of the same
 // exchange: the record holds nothing of "Zed closed.", LED 2 is off, or the
 // next wake does not tell the voice of it, although the room never heard it.
+// It also fails if the go-ahead does not tell the voice both.
 // Its control: once the room hears it too, nothing waits.
 func TestTwoHeldAnswersOfOneExchangeEndOnlyAsTheRoomHearsEach(t *testing.T) {
 	runParallel(t)
 	r, rec, light := heldRig(t)
 	c := r.wake("two things")
+	c.toldAtOpen(t)
 	c.setPending(1)
 	r.quietPastWork()
 	sayHeldInPieces(t, r, c, "The nightly build", " is green on every runner today.")
 	sayHeldInPieces(t, r, c, "Zed", " closed.")
 	r.hear("Wispr, go ahead", true)
 	eventually(t, "audio released for the next exchange", func() bool { return !c.isHeld() })
+	both := HeldResultsContext([]string{"The nightly build is green on every runner today.", "Zed closed."})
+	eventually(t, "the go-ahead tells the voice both answers", func() bool { return slices.Contains(c.contextsNow(), both) })
+	// Only then does the room hear the first answer: told after that, the
+	// go-ahead's held results read as the next wake's do.
 	c.say(t, "The nightly build is green on every runner today.")
 	drainRecord(t, r)
 	if held := heldTexts(rec); !slices.Equal(held, []string{"Zed", " closed."}) || !light.lit() {
@@ -839,6 +876,7 @@ func TestGoAheadIsToldOnlyTheUnheardResult(t *testing.T) {
 		}
 	}
 	c := r.wake("what is happening?")
+	c.toldAtOpen(t)
 	c.say(t, "It is in review.")
 	c.setPending(1)
 	r.quietPastWork()

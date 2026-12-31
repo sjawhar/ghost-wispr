@@ -124,6 +124,10 @@ func (s *apiStoreStub) GetSegmentsInTimeRange(sessionID string, startTime, endTi
 	return result, nil
 }
 
+func (s *apiStoreStub) SegmentsInRange(sessionID string, _, _ int64) ([]transcribe.Segment, error) {
+	return nil, fmt.Errorf("apiStoreStub serves no range of session %s: drive a range read against a real store", sessionID)
+}
+
 func (s *apiStoreStub) GetDates() ([]string, error) {
 	return s.dates, nil
 }
@@ -1540,6 +1544,26 @@ func TestAPIResponsesAreNotKeptByBrowsers(t *testing.T) {
 		if got := rr.Header().Get("Cache-Control"); got != "no-store" {
 			t.Errorf("GET %s Cache-Control = %q, want no-store", path, got)
 		}
+	}
+}
+
+// TestAnAPIPathWithNoRouteIsNotThePage fails if a path under /api/ that no
+// route serves answers with the web page: a client that mistyped a route would
+// read a 200. Control: a path that only starts with the same letters is the
+// web app's, and gives the page.
+func TestAnAPIPathWithNoRouteIsNotThePage(t *testing.T) {
+	h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{}, &ControlHooks{}, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func(target string) *httptest.ResponseRecorder {
+		return serveRequest(h, httptest.NewRequest(http.MethodGet, target, nil))
+	}
+	if rec := get("/apiary"); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "<html>ok</html>") {
+		t.Fatalf("control: GET /apiary = %d %q, want the page", rec.Code, rec.Body.String())
+	}
+	if rec := get("/api/no-such-route"); rec.Code != http.StatusNotFound {
+		t.Errorf("GET /api/no-such-route = %d %q, want 404", rec.Code, rec.Body.String())
 	}
 }
 

@@ -135,7 +135,7 @@ func TestNextSeedWaitsForClosingDelivery(t *testing.T) {
 }
 
 func TestFinalSpeechOwnerControlsHeldAnnouncement(t *testing.T) {
-	r := newLoopRig(t, true, nil)
+	r, _, _ := heldRig(t) // its light is red, so the answer sound plays
 	c := r.wake("what happened?")
 	c.setPending(1)
 	for _, item := range []struct {
@@ -163,6 +163,7 @@ func TestFinalSpeechOwnerControlsHeldAnnouncement(t *testing.T) {
 	if got := r.count("answer_ready"); got != 1 {
 		t.Fatalf("held fragments of final speech 12 announced %d times, want once", got)
 	}
+	r.oneAnswerSound("the held answer")
 }
 
 func TestDeliveryMovesProvisionalRowToFinalSpeechExchange(t *testing.T) {

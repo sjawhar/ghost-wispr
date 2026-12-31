@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 	"weak"
 
@@ -230,33 +231,166 @@ func TestAJournalStalledAtItsCloseDropsWhatItHolds(t *testing.T) {
 	}
 }
 
-// TestLoopsClosedUnderAStalledJournalLeaveNoGoroutine fails if loops made and
-// closed while the journal's write hangs leave goroutines behind, or if a
-// loop's Close waits past loopCloseWait. A journal worker of each loop's own
-// stayed blocked on the write for good after its Close (Sol's review of
-// #290), one more for every loop made.
-func TestLoopsClosedUnderAStalledJournalLeaveNoGoroutine(t *testing.T) {
-	// Not runParallel: it holds the process's journal worker, and counts the
-	// process's goroutines.
+// stallJournal holds the process's journal worker in a write until t ends,
+// and is the config of loops whose stop's timing line hangs the same way. t
+// must not be runParallel.
+func stallJournal(t *testing.T) *LoopConfig {
+	t.Helper()
 	hold := newHeldWrites("stop")
-	defer hold.letGo()
-	timing := func(event, _ string, _ monoclock.Stamp, _ ...any) { hold.write(event) }
-	first := NewLoop(&LoopConfig{Timing: timing})
+	t.Cleanup(hold.letGo)
+	cfg := &LoopConfig{Timing: func(event, _ string, _ monoclock.Stamp, _ ...any) { hold.write(event) }}
+	first := NewLoop(cfg)
 	go first.Close() // its stop's timing line is the write that hangs
 	waitFor(t, hold.began, "control: the held write to begin")
-	before := runtime.NumGoroutine()
-	start := time.Now()
+	return cfg
+}
+
+// TestALoopsCloseKeepsItsBoundUnderAStalledJournal fails if a loop's Close
+// waits longer than loopCloseWait in all while the journal's write hangs, as
+// one that gives its goroutines and then its journal that long each. 20 loops
+// close beside each other in a testing/synctest bubble. Its clock moves only
+// when each of its goroutines waits, so there every Close takes exactly
+// loopCloseWait, on a busy machine too.
+func TestALoopsCloseKeepsItsBoundUnderAStalledJournal(t *testing.T) {
+	cfg := stallJournal(t) // outside the bubble, with the journal's worker
+	// The bubble's clock does not move while a goroutine waits for a mutex, so
+	// closes that take turns behind one would hang the test for good.
+	hung := time.AfterFunc(testWait, func() { panic("20 loops did not close beside each other within testWait: they may take turns") })
+	defer hung.Stop()
+	synctest.Test(t, func(t *testing.T) {
+		took := make([]time.Duration, 20)
+		var wg sync.WaitGroup
+		for i := range took {
+			wg.Go(func() {
+				l := NewLoop(cfg)
+				start := time.Now()
+				l.Close()
+				took[i] = time.Since(start)
+			})
+		}
+		wg.Wait()
+		for i, d := range took {
+			if d != loopCloseWait {
+				t.Errorf("the Close of loop %d waited %v with the journal's write held, want loopCloseWait, %v", i, d, loopCloseWait)
+			}
+		}
+	})
+}
+
+// TestLoopsClosedUnderAStalledJournalLeaveNoGoroutine fails if loops made and
+// closed while the journal's write hangs leave goroutines behind. A journal
+// worker of each loop's own stayed blocked on the write for good after its
+// Close (Sol's review of #290), one more for every loop made. It has no limit
+// on how long the closes take: a busy machine once held right ones up for 30 s.
+// The test above has each Close's bound, and fails for closes that take turns.
+func TestLoopsClosedUnderAStalledJournalLeaveNoGoroutine(t *testing.T) {
+	// Not runParallel: it looks at the process's goroutines, too.
+	cfg := stallJournal(t)
+	before := goroutineStacks()
 	var wg sync.WaitGroup
 	for range 20 {
-		wg.Go(func() { NewLoop(&LoopConfig{Timing: timing}).Close() })
+		wg.Go(func() { NewLoop(cfg).Close() })
 	}
 	wg.Wait()
-	if took := time.Since(start); took > loopCloseWait+time.Second {
-		t.Fatalf("20 loops took %v to close beside each other, past loopCloseWait of %v", took, loopCloseWait)
+	// A goroutine made since before that leftBehind reports is one the loops
+	// left: it fails at once. Any other is on its way out, or computes in
+	// spawn's own function or in the standard library, which looks the same.
+	// Close returns once each goroutine of its loop has counted itself out
+	// (loopGoroutines.exit), and wg.Wait once each of wg's has called Done, a
+	// few instructions before it returns. A busy machine can stop it there: 6 ms
+	// was the longest stay in 1600 runs, 8 at a time on one CPU. So one still
+	// there after wayOut was left too; one that computes and returns in that
+	// time passes. The test looks once more after it, since a stop of the whole
+	// process can use it up before the goroutine runs. One that the held write
+	// holds returns only at letGo, which runs after this.
+	const wayOut = 500 * time.Millisecond
+	deadline := time.Now().Add(wayOut)
+	for late := false; ; time.Sleep(time.Millisecond) {
+		var left, leaving []string
+		for id, stack := range goroutineStacks() {
+			if _, old := before[id]; old {
+				continue
+			}
+			if leftBehind(stack) {
+				left = append(left, stack)
+			} else {
+				leaving = append(leaving, stack)
+			}
+		}
+		if len(left) > 0 {
+			t.Fatalf("20 loops closed under a stalled journal left goroutines behind (%d):\n\n%s", len(left), strings.Join(left, "\n\n"))
+		}
+		if len(leaving) == 0 {
+			return
+		}
+		if late {
+			t.Fatalf("20 loops closed under a stalled journal left goroutines behind, still running after %v (%d):\n\n%s", wayOut, len(leaving), strings.Join(leaving, "\n\n"))
+		}
+		late = time.Now().After(deadline)
 	}
-	if after := runtime.NumGoroutine(); after > before {
-		t.Fatalf("20 loops closed under a stalled journal left %d more goroutines (%d, then %d)", after-before, before, after)
+}
+
+// goroutineStacks is each goroutine's stack, as runtime.Stack writes it, by
+// the goroutine's id.
+func goroutineStacks() map[string]string {
+	buf := make([]byte, 64<<10)
+	n := runtime.Stack(buf, true)
+	for n == len(buf) {
+		buf = make([]byte, 2*len(buf))
+		n = runtime.Stack(buf, true)
 	}
+	stacks := make(map[string]string)
+	for _, s := range strings.Split(string(buf[:n]), "\n\n") {
+		id, _, _ := strings.Cut(strings.TrimPrefix(s, "goroutine "), " ")
+		stacks[id] = s
+	}
+	return stacks
+}
+
+// leftBehind reports whether stack, one goroutine's as runtime.Stack writes
+// it, waits for something, as in a sleep or on a channel or a lock; holds a
+// frame of this module other than a loop goroutine's way out (loopGoroutines'
+// exit and idleIfDoneLocked, and the function that spawn starts, with the call
+// it defers); or was created by a function of this module other than spawn. A
+// goroutine on its way out waits for nothing: it is running or runnable. The
+// package's only other go statement starts the process's journal worker, which
+// runs before the loops. The frames go by the functions' names, and err
+// towards a failure: a renamed way out or spawn is any other function of the
+// module, so a rename makes a right unit fail the test, not a broken one pass.
+func leftBehind(stack string) bool {
+	const module = "github.com/sjawhar/ghost-wispr/"
+	const way = module + "internal/voice.(*loopGoroutines)."
+	wayOut := func(fn string) bool {
+		return fn == way+"exit" || fn == way+"idleIfDoneLocked" ||
+			fn == way+"spawn.func1" || strings.HasPrefix(fn, way+"spawn.func1.")
+	}
+	head, frames, _ := strings.Cut(stack, "\n") // "goroutine 7 [chan receive, 2 minutes]:"
+	_, state, _ := strings.Cut(head, "[")
+	state, _, _ = strings.Cut(state, "]")
+	state, _, _ = strings.Cut(state, ",")
+	if state != "running" && state != "runnable" {
+		return true
+	}
+	for _, line := range strings.Split(frames, "\n") {
+		if line == "" || strings.HasPrefix(line, "\t") {
+			continue
+		}
+		if by, ok := strings.CutPrefix(line, "created by "); ok {
+			by, _, _ = strings.Cut(by, " in goroutine ")
+			if strings.HasPrefix(by, module) && by != way+"spawn" {
+				return true
+			}
+			continue
+		}
+		fn := line
+		if args := strings.LastIndexByte(line, '('); args >= 0 {
+			fn = line[:args]
+		}
+		if strings.HasPrefix(fn, module) && !wayOut(fn) {
+			return true
+		}
+	}
+	return false
 }
 
 // stallFull holds the process's journal worker in a write of a, until

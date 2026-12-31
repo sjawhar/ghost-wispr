@@ -102,6 +102,14 @@ type Config struct {
 	ReasoningEffort string
 	ServiceTier     string
 	Token           func(context.Context) (string, error)
+	// Instructions and BackendInstructions, unless blank, replace the
+	// meeting voice's own part of GPT-Live's instructions (liveMeeting) and
+	// of its backend's (backendMeeting), for a voice that is not in a
+	// meeting, such as a phone call. The engine's parts (liveEngine,
+	// backendEngine) and the backend's routes to the functions follow
+	// either. The unit sets neither.
+	Instructions        string
+	BackendInstructions string
 	// Trace, when set, is given each output audio delta and each output
 	// transcript delta that holds text, and every other server event, as
 	// the reader takes them, in the order they came, and each firing of G-b,
@@ -165,7 +173,8 @@ type GuardFiring struct {
 	Words    int
 }
 
-// Voice opens one K1 GPT-Live conversation for a meeting.
+// Voice opens one K1 GPT-Live conversation: a meeting's, or, with
+// Config.Instructions, another voice's such as a phone call's.
 type Voice struct {
 	cfg    Config
 	dialer websocket.Dialer
@@ -235,11 +244,11 @@ func (v *Voice) Open(ctx context.Context, start *voice.Start) (voice.Conversatio
 		Type: evSessionStart,
 		Session: sessionConfig{
 			Model:        v.cfg.Model,
-			Instructions: liveInstructions,
+			Instructions: liveInstructionsWith(v.cfg.Instructions),
 			Store:        false,
 			Delegation: delegation{Type: "responses", Responses: responses{
 				Model:             v.cfg.BackendModel,
-				Instructions:      backendInstructions(start.Functions),
+				Instructions:      backendInstructionsWith(v.cfg.BackendInstructions, start.Functions),
 				Tools:             delegationTools(start.Functions),
 				ToolChoice:        "auto",
 				ParallelToolCalls: true,
