@@ -205,13 +205,12 @@ func TestTheSessionStartCarriesConfiguredInstructions(t *testing.T) {
 	if len(routes) == 0 {
 		t.Fatal("control: tools.Routing gives no line for comment, so the routes cannot be checked")
 	}
-	for _, tc := range []struct {
-		name, live, backend string
-		configured          bool
-	}{
-		{"configured", live, backend, true},
-		{"unset", "", "", false},
-		{"blank", " \n", "\t", false},
+	for _, tc := range []struct{ name, live, backend string }{
+		{"configured", live, backend},
+		{"live only", live, ""},
+		{"backend only", "", backend},
+		{"unset", "", ""},
+		{"blank", " \n", "\t"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture := newFixture(t)
@@ -220,20 +219,19 @@ func TestTheSessionStartCarriesConfiguredInstructions(t *testing.T) {
 			conversation, _, sent := openWithConfig(t, fixture, context.Background(), cfg, start)
 			defer closeConversation(t, conversation)
 			gotLive, gotBackend := sent.Session.Instructions, sent.Session.Delegation.Responses.Instructions
-			if tc.configured {
+			if tc.live == live {
 				if !strings.HasPrefix(gotLive, live+"\n\n") || strings.Contains(gotLive, "office meeting") {
 					t.Errorf("GPT-Live's instructions do not start with the configured text in place of the meeting's:\n%s", gotLive)
 				}
+			} else if !strings.Contains(gotLive, "in an office meeting") {
+				t.Errorf("GPT-Live's instructions are not the meeting voice's:\n%s", gotLive)
+			}
+			if tc.backend == backend {
 				if !strings.HasPrefix(gotBackend, backend+"\n") || strings.Contains(gotBackend, "office meeting") {
 					t.Errorf("the backend's instructions do not start with the configured lines in place of the meeting's:\n%s", gotBackend)
 				}
-			} else {
-				if !strings.Contains(gotLive, "in an office meeting") {
-					t.Errorf("GPT-Live's instructions are not the meeting voice's:\n%s", gotLive)
-				}
-				if !strings.HasPrefix(gotBackend, "You are Wispr's backend for an office meeting.\n") {
-					t.Errorf("the backend's instructions are not the meeting voice's:\n%s", gotBackend)
-				}
+			} else if !strings.HasPrefix(gotBackend, "You are Wispr's backend for an office meeting.\n") {
+				t.Errorf("the backend's instructions are not the meeting voice's:\n%s", gotBackend)
 			}
 			for _, line := range routes {
 				if !strings.Contains(gotBackend, line) {

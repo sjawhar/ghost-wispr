@@ -173,7 +173,8 @@ type GuardFiring struct {
 	Words    int
 }
 
-// Voice opens one K1 GPT-Live conversation for a meeting.
+// Voice opens one K1 GPT-Live conversation: a meeting's, or, with
+// Config.Instructions, another voice's such as a phone call's.
 type Voice struct {
 	cfg    Config
 	dialer websocket.Dialer

@@ -109,8 +109,13 @@ type contextSettings struct {
 var noParameters = json.RawMessage(`{"type":"object","properties":{}}`)
 
 // settings is s's Settings, or an error when a function's parameters hold
-// what a think entry cannot carry (thinkEntry).
+// what a think entry cannot carry (thinkEntry), or when the prompt's fixed
+// part, with Config.Instructions, leaves no room within the seed's share of
+// maxContext: the seed's cut drops saved items, never the instructions.
 func (a *Agent) settings(s *voice.Start) (settings, error) {
+	if n, most := utf8.RuneCountInString(instructions(a.cfg.Instructions, s.Functions)), maxContext-updateRoom; n > most {
+		return settings{}, fmt.Errorf("dgagent: the instructions and routes hold %d characters, more than the %d a session's start may hold", n, most)
+	}
 	prompt, messages := seeded(s, a.cfg.Instructions)
 	functions := make([]functionEntry, len(s.Functions))
 	for i := range s.Functions {
