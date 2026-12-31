@@ -777,6 +777,14 @@ const sealAttempts = 3
 // times; an error after that holds the refinement, and the manager calls this
 // again until the ranges are fixed. The pointers themselves go later, from
 // SessionEnded and from the rounds.
+//
+// Two attempts at a meeting's refinement can call it at once
+// (session.Manager.SetSessionSealedHook says the hook must be safe for
+// that). Each try holds r.mu for all its reads and writes, and each write is
+// one the store makes only once: BindJoinedAgent binds only a join that is
+// open and bound to no meeting, and EndJoinedAgent ends only a join that is
+// open. So a try repeats nothing a try before it did, and a second call
+// finds the ranges fixed and reports nil.
 func (r *JoinedAgents) SessionSealed(sessionID string) error {
 	if r == nil || sessionID == "" {
 		return nil
