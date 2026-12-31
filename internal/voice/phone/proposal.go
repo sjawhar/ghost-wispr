@@ -934,14 +934,15 @@ func takesBack(kind string) bool {
 // have begun, by the engine's time for its onset (UserSpeechStarted), for
 // his plain yes to commit it. The engine reports an onset some time after
 // he began to speak: from the start of speech to the page's flush took 393
-// to 601 ms over 6 barge-in runs of two live sets on 2026-12-31
-// (/work/.tmp/session/tmp.oisVsulSIh/analysis.txt and
-// /work/.tmp/session/tmp.D72IK1mCrx/analysis.txt), which holds the
-// engine's detection, the server and the page. 800 ms is the worst of those
-// and about 200 ms more, for slower runs than those six: an onset that
-// long after the end began after it. A yes with an earlier onset, or none,
-// asks again (againLines).
-const onsetWindow = 800 * time.Millisecond
+// to 691 ms over 9 barge-in runs of three live sets on 2026-12-31
+// (/work/.tmp/session/tmp.oisVsulSIh/analysis.txt,
+// /work/.tmp/session/tmp.D72IK1mCrx/analysis.txt and
+// /work/.tmp/session/tmp.HBq2zDLPP3/analysis.txt), which holds the
+// engine's detection, the server and the page. 1000 ms is the worst of
+// those and about 300 ms more (over 40 %), for slower runs than those nine:
+// an onset that long after the end began after it. A yes with an earlier
+// onset, or none, asks again (againLines).
+const onsetWindow = 1000 * time.Millisecond
 
 // againLines are the lines the program says itself, through its outcome
 // lines (playLine: the chime input, never the voice's speech), when it

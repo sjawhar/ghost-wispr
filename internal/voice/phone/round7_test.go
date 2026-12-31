@@ -19,11 +19,11 @@ import (
 // claim names is checked with its own verdict. Their helpers start with
 // r7.
 
-// r7Window is the yes window (800 ms: 393 to 601 ms from the start of
-// Sami's speech to the page's flush, over 6 barge-in runs of two live sets
-// on 2026-12-31, and a margin) and 100 ms more: a turn whose onset the
+// r7Window is the yes window (onsetWindow: 393 to 691 ms from the start of
+// Sami's speech to the page's flush, over 9 barge-in runs of three live
+// sets on 2026-12-31, and a margin) and 100 ms more: a turn whose onset the
 // engine reports this long after the end it follows began after it.
-const r7Window = 900 * time.Millisecond
+const r7Window = onsetWindow + 100*time.Millisecond
 
 // r7Again is the line the program says when it cannot tell that a yes
 // began after the proposal's end.
