@@ -2035,13 +2035,15 @@ def arecord(args):
             os.chmod(folder, unlock[1] & ~0o111)
             log_to("arecord-locked", folder)
         if "arecord-hold-200" in SCENARIO:
-            if "arecord-locked" in SCENARIO:
+            # Where arecord-lock-start holds the folder locked, that lock and its undoing stand.
+            locks = "arecord-locked" in SCENARIO and unlock is None
+            if locks:
                 folder = os.path.dirname(os.path.abspath(path))
                 unlock = (folder, os.stat(folder).st_mode & 0o7777, begun + 200)
                 os.chmod(folder, unlock[1] & ~0o111)
                 log_to("arecord-locked", folder)
             nap(0.2)
-            if "arecord-locked" in SCENARIO:
+            if locks:
                 os.chmod(unlock[0], unlock[1])
                 unlock = None
         written = 0
