@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -109,10 +110,9 @@ func TestThePisHelloCarriesTheJitterTargetItsCallInputUses(t *testing.T) {
 			b, hello := r.dial(linkCallAccount)
 			b.hello([]int{1}, "admitted")
 			b.send(chatCheck("passed", linkEventID))
-			r.waitFor("the live call's call input", func() bool { return len(r.speaker.made()) == 1 })
 			// The call input's jitter buffer, as audio.Output.CallInput makes
 			// it for the call mix's 24 kHz.
-			plays := call.NewJitterBuffer(24000, call.FrameSamples(call.StreamCallMix), r.speaker.made()[0].cfg.TargetDepth).Target()
+			plays := call.NewJitterBuffer(24000, call.FrameSamples(call.StreamCallMix), r.waitCallInput(1).cfg.TargetDepth).Target()
 			if sent := time.Duration(hello.JitterTargetMS) * time.Millisecond; sent != tc.want || plays != tc.want {
 				t.Errorf("the hello's jitter target = %v and the call input plays at %v; want both %v", sent, plays, tc.want)
 			}
@@ -238,13 +238,10 @@ func TestInACallTheLinkIsDownAfter250ms(t *testing.T) {
 	t.Run("after the chat check: 250 ms", func(t *testing.T) {
 		r := newLinkRig(t)
 		b := r.liveCall()
-		inputs := r.speaker.made()
-		if len(inputs) != 1 {
-			t.Fatalf("call inputs at the chat check = %d, want 1", len(inputs))
-		}
+		in := r.speaker.made()[0]
 		r.clock.Advance(10 * time.Millisecond)
 		b.frame(call.StreamCallMix, 0, 1, mixPCM(0)) // the bridge's last message, at 10 ms
-		r.waitFor("the frame in the call input", func() bool { return len(inputs[0].frames()) == 1 })
+		r.waitFor("the frame in the call input", func() bool { return len(in.frames()) == 1 })
 		r.clock.Advance(240 * time.Millisecond)
 		b.ping() // the Pi's wake at 250 ms has run: 240 ms of silence
 		if r.gate.isLinkHeld() || r.link.State().Link != call.LinkUp {
@@ -253,11 +250,14 @@ func TestInACallTheLinkIsDownAfter250ms(t *testing.T) {
 		r.clock.Advance(10 * time.Millisecond)
 		r.waitHeld()
 		r.waitLink(call.LinkDown)
-		// The gate's hold and the link's state show before the change that
-		// counted the link down closes the call input; the change is over
-		// once waitKept returns.
-		r.link.state.waitKept()
-		if !inputs[0].isClosed() {
+		// The gate's hold and the link's state show once the change that
+		// counted the link down has begun. That change closes the call input
+		// at once (settle), so the input is closed once the change is over.
+		s := r.link.state
+		s.change.Lock()
+		closed := in.isClosed()
+		s.change.Unlock()
+		if !closed {
 			t.Error("the call input still plays after the link went down")
 		}
 	})
@@ -300,7 +300,7 @@ func TestTheHoldEndsOnlyAfterTheBridgesPauseState(t *testing.T) {
 	if s := r.link.State(); s.Link != call.LinkUp || s.State != call.CallLive {
 		t.Errorf("after the bridge's hello the call is %+v, want the link up and live", s)
 	}
-	r.waitFor("a new call input for the live call", func() bool { return len(r.speaker.made()) == 2 })
+	r.waitCallInput(2) // the new call input for the live call
 }
 
 // TestAPongWithItsPauseStateEndsTheHold fails if, once the Pi counted a
@@ -394,29 +394,25 @@ func TestACallMixFrameOnTheLinkReachesTheCallInput(t *testing.T) {
 	b.frame(call.StreamCallMix, 0, 5, mixPCM(5)) // before the chat check
 	b.send(chatCheck("passed", linkEventID))
 	r.waitState(call.CallLive)
-	r.waitCallInput(1)
-	inputs := r.speaker.made()
-	if len(inputs) != 1 {
-		t.Fatalf("call inputs once live = %d, want 1", len(inputs))
-	}
-	if got := inputs[0].cfg.TargetDepth; got != 80*time.Millisecond {
+	in := r.waitCallInput(1)
+	if got := in.cfg.TargetDepth; got != 80*time.Millisecond {
 		t.Errorf("the call input's target depth = %v, want call.jitter_target_ms's 80 ms", got)
 	}
-	if n := len(inputs[0].frames()); n != 0 {
+	if n := len(in.frames()); n != 0 {
 		t.Fatalf("frames in the call input from before the chat check = %d, want 0", n)
 	}
 	b.frame(call.StreamCallMix, 0, 6, mixPCM(6))
-	r.waitFor("the frame after the chat check", func() bool { return len(inputs[0].frames()) == 1 })
-	if f := inputs[0].frames()[0]; f.Seq != 6 || !slices.Equal(f.PCM, mixPCM(6)) {
+	r.waitFor("the frame after the chat check", func() bool { return len(in.frames()) == 1 })
+	if f := in.frames()[0]; f.Seq != 6 || !slices.Equal(f.PCM, mixPCM(6)) {
 		t.Errorf("the call input got seq %d, want the frame as sent, seq 6", f.Seq)
 	}
 	b.send(callControl("left"))
 	r.waitState(call.CallNone)
-	r.waitFor("the call input closed at the call's end", inputs[0].isClosed)
+	r.waitFor("the call input closed at the call's end", in.isClosed)
 	b.frame(call.StreamCallMix, 0, 7, mixPCM(7))
 	b.send(callControl("joining")) // read after the frame
 	r.waitState(call.CallChecking)
-	if n := len(inputs[0].frames()); n != 1 || len(r.speaker.made()) != 1 {
+	if n := len(in.frames()); n != 1 || len(r.speaker.made()) != 1 {
 		t.Errorf("after the call's end: %d frames, %d call inputs; want the one frame and no new input", n, len(r.speaker.made()))
 	}
 }
@@ -568,29 +564,25 @@ func TestTheLinkCountsEachMessageItDrops(t *testing.T) {
 }
 
 // TestTheLinkPingsWhileAnotherHolderHasTheGate fails if the Pi's pings stop
-// while another holder has the capture gate's control for 1 s, as a slow
-// light confirm or a store write does, and the link has the gate's hold to
-// change meanwhile: the bridge counts the Pi silent after 750 ms and drops
-// the link. In a live call the bridge goes quiet for 250 ms at each step, so
-// the Pi counts the link down and asks the gate for its hold, and the
-// bridge's pong brings the link back; the gate holds and releases once its
-// control is free, and ends open.
+// while another holder has the capture gate's control, as a slow light
+// confirm or a store write does, and the link has the gate's hold to change
+// meanwhile: the bridge counts the Pi silent after 750 ms and drops the link.
+// In a live call the bridge goes quiet for 250 ms at each step, so the Pi
+// counts the link down and asks the gate for its hold, and the bridge's pong
+// brings the link back; the gate holds and releases once its control is
+// free, and ends open. The other holder frees the control only once the
+// bridge has read three pings, so a Pi whose pings wait for the control
+// sends none, however fast the host runs.
 func TestTheLinkPingsWhileAnotherHolderHasTheGate(t *testing.T) {
 	runParallel(t)
 	r := newLinkRig(t)
 	b := r.liveCall()
-	r.gate.control.Lock() // another holder, for 1 s
-	held := time.Now()
-	free := make(chan struct{})
-	go func() {
-		time.Sleep(time.Second)
-		r.gate.control.Unlock()
-		close(free)
-	}()
-	t.Cleanup(func() { <-free })
+	r.gate.control.Lock() // another holder, until the pings came
+	free := sync.OnceFunc(r.gate.control.Unlock)
+	t.Cleanup(free)
 	for k := 1; k <= 3; k++ {
 		r.clock.Advance(250 * time.Millisecond)
-		_ = b.conn.SetReadDeadline(held.Add(900 * time.Millisecond))
+		_ = b.conn.SetReadDeadline(time.Now().Add(testWait))
 		kind, data, err := b.conn.ReadMessage()
 		if err != nil {
 			t.Fatalf("ping %d did not come while another holder had the gate's control: %v; the call is %+v", k, err, r.link.State())
@@ -609,10 +601,7 @@ func TestTheLinkPingsWhileAnotherHolderHasTheGate(t *testing.T) {
 			t.Fatal("control: the frame after the pong never reached Frames")
 		}
 	}
-	if time.Since(held) >= time.Second {
-		t.Fatalf("UNKNOWN: the pings took %v, longer than the gate's control was held", time.Since(held))
-	}
-	<-free
+	free()
 	r.waitLink(call.LinkUp)
 	r.waitFor("the hold released once the gate's control was free", func() bool { return !r.gate.isLinkHeld() })
 	waitOpen(t, r.gate)

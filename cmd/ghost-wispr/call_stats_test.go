@@ -305,6 +305,9 @@ func TestTheStatusGivesTheLongestPingAndEachLinkDownGap(t *testing.T) {
 	r.clock.Advance(1500 * time.Millisecond)
 	b2 := r.linkUp(linkCallAccount, []int{1}, "in_call")
 	r.waitLink(call.LinkUp)
+	// The gate's release at the link's return is carried out, so the
+	// waitHeld after the next loss sees that loss's hold, not this one's.
+	r.link.state.waitKept()
 	stats = r.statusStats()
 	if got := linkDownGaps(t, stats); !equalInts(got, []int{100, 1500}) {
 		t.Errorf("link_down_gaps_ms = %v, want [100 1500]", got)

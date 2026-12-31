@@ -369,17 +369,17 @@ func (r *linkRig) waitHeld() {
 	r.waitFor("the gate held for the lost link", func() bool { return r.gate.isClosed() && r.gate.isLinkHeld() })
 }
 
-// waitCallInput waits until the speaker has made n call inputs and the call
-// state plays the call mix on the last of them, and gives that input; it
-// fails at once if the speaker made more. The state keeps a call input only
-// once the speaker has made it (settle), so a frame sent as soon as the
-// speaker shows the input can come while the state keeps none, and play
-// nowhere: a test that then waits for that frame waits in vain, however long
-// it waits.
+// waitCallInput waits until the speaker has made n call inputs, and gives
+// the last of them; it fails at once if the speaker made more, or if the
+// call state does not play the call mix on it once the change that made it
+// is over. The state keeps a call input only once the speaker has made it,
+// in the same change (settle), so a frame sent as soon as the speaker shows
+// the input can come while the state keeps none, and play nowhere: a test
+// that then waits for that frame waits in vain, however long it waits.
 func (r *linkRig) waitCallInput(n int) *fakeCallInput {
 	r.t.Helper()
 	var in *fakeCallInput
-	r.waitFor(fmt.Sprintf("call input %d to play the call mix", n), func() bool {
+	r.waitFor(fmt.Sprintf("call input %d", n), func() bool {
 		r.t.Helper()
 		made := r.speaker.made()
 		if len(made) > n {
@@ -389,11 +389,17 @@ func (r *linkRig) waitCallInput(n int) *fakeCallInput {
 			return false
 		}
 		in = made[n-1]
-		s := r.link.state
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		return s.input == callInputSink(in)
+		return true
 	})
+	s := r.link.state
+	s.change.Lock()
+	s.mu.Lock()
+	kept := s.input == in
+	s.mu.Unlock()
+	s.change.Unlock()
+	if !kept {
+		r.t.Fatalf("once the change that made call input %d is over, the call state does not play the call mix on it; the call is %+v", n, r.link.State())
+	}
 	return in
 }
 

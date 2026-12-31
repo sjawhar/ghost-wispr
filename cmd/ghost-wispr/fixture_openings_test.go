@@ -18,7 +18,8 @@ import (
 // and a cleanup registered before the fixture's, which runs after it, finds
 // the check still under way. The test then waits for the check to end. A
 // case go test does not run (-run or -skip leaves it out, or -failfast after
-// an earlier failure) starts no opening, so the test waits for none.
+// an earlier failure), or whose setup fails, has no opening in its light
+// check: then the cleanup checks nothing, and the test waits for nothing.
 func TestTheLightFixturesWaitForTheirGateOpenings(t *testing.T) {
 	runParallel(t)
 	for _, tc := range []struct {
@@ -34,17 +35,22 @@ func TestTheLightFixturesWaitForTheirGateOpenings(t *testing.T) {
 		{"startMicStatesRig", func(t *testing.T) *captureGate { return startMicStatesRig(t, statesOptions{}).capture }},
 	} {
 		var finished atomic.Bool
-		checked := make(chan struct{})
-		ran := false
+		entered, checked := make(chan struct{}), make(chan struct{})
+		reached := func() bool {
+			select {
+			case <-entered:
+				return true
+			default:
+				return false
+			}
+		}
 		t.Run(tc.name, func(t *testing.T) {
-			ran = true
 			t.Cleanup(func() {
-				if !finished.Load() {
+				if reached() && !finished.Load() {
 					t.Errorf("%s's cleanup returned while a gate opening was still in its light check, which uses the fixture's light", tc.name)
 				}
 			})
 			capture := tc.start(t)
-			entered := make(chan struct{})
 			var enter, leave sync.Once
 			check := capture.checkLightPattern
 			capture.checkLightPattern = func() error {
@@ -62,7 +68,7 @@ func TestTheLightFixturesWaitForTheirGateOpenings(t *testing.T) {
 				t.Fatal("control: the opening ReleaseLightHold started did not reach its light check")
 			}
 		})
-		if !ran {
+		if !reached() {
 			continue
 		}
 		select {

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -94,14 +93,9 @@ func (owingSweepStore) OwedDriveReplacements() ([]storage.OwedDriveReplacement, 
 func TestTheSyncSweepWarnsAsItStarts(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		registry := newWarningsRegistry()
-		ctx, cancel := context.WithCancel(context.Background())
-		swept := goDone(func() {
-			sweepDriveSync(ctx, directBackground{}, owingSweepStore{}, &driveSync{}, registry, time.Hour, nil)
-		})
-		t.Cleanup(func() {
-			cancel()
-			<-swept
-		})
+		// t.Context ends as the function returns, and synctest.Test waits
+		// for the sweep to end.
+		go sweepDriveSync(t.Context(), directBackground{}, owingSweepStore{}, &driveSync{}, registry, time.Hour, nil)
 		synctest.Wait()
 		if got := strings.Join(registry.List(), "\n"); !strings.Contains(got, "20261106100000") {
 			t.Errorf("warnings as the sweep starts = %q, want the owed replacement", got)
