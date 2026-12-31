@@ -15,18 +15,20 @@ import (
 )
 
 // holdFirstAppend makes the store's first AppendSegment wait until release
-// is closed, and closes entered when it starts. Later appends do not wait: a
+// is called, and closes entered when it starts. Later appends do not wait: a
 // flush must wait for the first only because the first is still storing.
-func holdFirstAppend(store *storeMock) (entered, release chan struct{}) {
-	entered, release = make(chan struct{}), make(chan struct{})
+// release may be called more than once, so a test can defer it and still
+// release the append earlier.
+func holdFirstAppend(store *storeMock) (entered <-chan struct{}, release func()) {
+	started, held := make(chan struct{}), make(chan struct{})
 	var appends atomic.Int32
 	store.appendHook = func() {
 		if appends.Add(1) == 1 {
-			close(entered)
-			<-release
+			close(started)
+			<-held
 		}
 	}
-	return entered, release
+	return started, sync.OnceFunc(func() { close(held) })
 }
 
 // waitForManager polls because no channel tells a test that the manager's
@@ -75,48 +77,50 @@ func TestTwoFlushesAtOnceStoreTheWordsInTheOrderSpoken(t *testing.T) {
 			name = "the second flush while the first stores its words"
 		}
 		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				store := newStoreMock()
-				manager := NewManager(store, &recorderMock{}, nil, nil, NewDetector(time.Hour), 0)
-				defer manager.detector.OnSpeech()
-				id, err := manager.ManualStartSession(context.Background(), "")
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err := manager.MessageKept(liveResult(t, true, false, "Alpha", "Bravo")); err != nil {
-					t.Fatal(err)
-				}
-				entered, release := holdFirstAppend(store)
-				first := make(chan error, 1)
-				go func() { first <- manager.UtteranceEnd(nil) }()
-				waitClosed(t, entered, "the first flush to store its words")
-				charlie := timedResult(t, true, true, 2*time.Second, "Charlie")
-				if atOnce {
-					second := make(chan error, 1)
-					go func() {
-						_, err := manager.MessageKept(charlie)
-						second <- err
-					}()
-					synctest.Wait() // the second flush has stored its word, or waits for the first
-					close(release)
-					if err := <-first; err != nil {
+			within(t, time.Minute, func() {
+				synctest.Test(t, func(t *testing.T) {
+					store := newStoreMock()
+					manager := NewManager(store, &recorderMock{}, nil, nil, NewDetector(time.Hour), 0)
+					defer manager.detector.OnSpeech()
+					id, err := manager.ManualStartSession(context.Background(), "")
+					if err != nil {
 						t.Fatal(err)
 					}
-					if err := <-second; err != nil {
+					if _, err := manager.MessageKept(liveResult(t, true, false, "Alpha", "Bravo")); err != nil {
 						t.Fatal(err)
 					}
-				} else {
-					close(release)
-					if err := <-first; err != nil {
-						t.Fatal(err)
+					entered, release := holdFirstAppend(store)
+					first := make(chan error, 1)
+					go func() { first <- manager.UtteranceEnd(nil) }()
+					waitClosed(t, entered, "the first flush to store its words")
+					charlie := timedResult(t, true, true, 2*time.Second, "Charlie")
+					if atOnce {
+						second := make(chan error, 1)
+						go func() {
+							_, err := manager.MessageKept(charlie)
+							second <- err
+						}()
+						synctest.Wait() // the second flush has stored its word, or waits for the first
+						release()
+						if err := <-first; err != nil {
+							t.Fatal(err)
+						}
+						if err := <-second; err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						release()
+						if err := <-first; err != nil {
+							t.Fatal(err)
+						}
+						if _, err := manager.MessageKept(charlie); err != nil {
+							t.Fatal(err)
+						}
 					}
-					if _, err := manager.MessageKept(charlie); err != nil {
-						t.Fatal(err)
+					if text := segmentText(t, store, id); text != "Alpha Bravo Charlie" {
+						t.Fatalf("the session %s holds %q, want %q, the order the words were spoken", id, text, "Alpha Bravo Charlie")
 					}
-				}
-				if text := segmentText(t, store, id); text != "Alpha Bravo Charlie" {
-					t.Fatalf("the session %s holds %q, want %q, the order the words were spoken", id, text, "Alpha Bravo Charlie")
-				}
+				})
 			})
 		})
 	}
@@ -175,18 +179,12 @@ func TestAnEndKeepsTheWordsOfAFlushThatWaitsForAnother(t *testing.T) {
 				t.Fatal(err)
 			}
 			entered, release := holdFirstAppend(store)
-			defer func() {
-				select {
-				case <-release:
-				default:
-					close(release)
-				}
-			}()
+			defer release()
 			first := make(chan error, 1)
 			go func() { first <- manager.UtteranceEnd(nil) }()
 			waitClosed(t, entered, "the first flush to store its words")
 			if !atOnce {
-				close(release)
+				release()
 				if err := receive(t, first, "the first flush"); err != nil {
 					t.Fatal(err)
 				}
@@ -196,8 +194,8 @@ func TestAnEndKeepsTheWordsOfAFlushThatWaitsForAnother(t *testing.T) {
 			}
 			second := make(chan error, 1)
 			go func() { second <- manager.UtteranceEnd(nil) }()
-			if !waitForManager(manager, func() bool { return len(second) > 0 || manager.flushesRunning == 2 }) {
-				t.Error("the second flush, with words to store, neither stored them nor counted as running (flushesRunning) within 5 s: an end does not wait for it")
+			if !waitForManager(manager, func() bool { return len(second) > 0 || len(manager.flushQueue) == 2 }) {
+				t.Error("the second flush, with words to store, neither stored them nor joined the queue of words to store (flushQueue) within 5 s: an end does not wait for it")
 			}
 			ended := make(chan error, 1)
 			go func() { ended <- manager.endCurrentSession(context.Background()) }()
@@ -208,7 +206,7 @@ func TestAnEndKeepsTheWordsOfAFlushThatWaitsForAnother(t *testing.T) {
 				if !recorder.closed.Load() {
 					t.Fatal("the end sealed the session before it closed the recording")
 				}
-				close(release)
+				release()
 				if err := receive(t, first, "the first flush"); err != nil {
 					t.Fatal(err)
 				}
@@ -243,76 +241,68 @@ func TestAnEndsDeadlineBoundsItsWaitForAnotherFlush(t *testing.T) {
 				name = how + ", words to flush"
 			}
 			t.Run(name, func(t *testing.T) {
-				store := newStoreMock()
-				manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0)
-				defer manager.detector.OnSpeech()
-				id, err := manager.ManualStartSession(context.Background(), "")
-				if err != nil {
-					t.Fatal(err)
-				}
-				end := func(ctx context.Context) error {
-					if how == "StopSession" {
-						return manager.StopSession(ctx, id)
-					}
-					return manager.ForceEndSession(ctx)
-				}
-				if _, err := manager.MessageKept(liveResult(t, true, false, "First")); err != nil {
-					t.Fatal(err)
-				}
-				entered, release := holdFirstAppend(store)
-				defer func() {
-					select {
-					case <-release:
-					default:
-						close(release)
-					}
-				}()
-				flushed := make(chan error, 1)
-				go func() { flushed <- manager.UtteranceEnd(nil) }()
-				waitClosed(t, entered, "the first flush to store its words")
-				if words {
-					if _, err := manager.MessageKept(timedResult(t, true, false, time.Second, "Later")); err != nil {
+				within(t, time.Minute, func() {
+					store := newStoreMock()
+					manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0)
+					defer manager.detector.OnSpeech()
+					id, err := manager.ManualStartSession(context.Background(), "")
+					if err != nil {
 						t.Fatal(err)
 					}
-				}
-				ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-				defer cancel()
-				ended := make(chan error, 1)
-				go func() { ended <- end(ctx) }()
-				<-ctx.Done()
-				select {
-				case err := <-ended:
-					if !errors.Is(err, context.DeadlineExceeded) {
-						t.Errorf("the end = %v, want its deadline", err)
+					end := func(ctx context.Context) error {
+						if how == "StopSession" {
+							return manager.StopSession(ctx, id)
+						}
+						return manager.ForceEndSession(ctx)
 					}
-				case <-time.After(2 * time.Second):
-					t.Error("the end is still blocked 2 s past its deadline, while another flush stores")
-					close(release)
-					t.Logf("once the other flush stored, the end returned %v", receive(t, ended, "the end"))
-				}
-				select {
-				case <-release:
-				default:
-					close(release)
-				}
-				if err := receive(t, flushed, "the first flush"); err != nil {
-					t.Fatal(err)
-				}
-				retry, cancelRetry := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancelRetry()
-				if err := end(retry); err != nil && !errors.Is(err, ErrNoActiveSession) {
-					t.Fatalf("an end with time to wait = %v", err)
-				}
-				if err := manager.StopBackground(context.Background()); err != nil {
-					t.Error(err)
-				}
-				text := segmentText(t, store, id)
-				if words && text != "First Later" && text != "Later First" {
-					t.Fatalf("the session %s holds %q; want both First and Later", id, text)
-				}
-				if !words && text != "First" {
-					t.Fatalf("the session %s holds %q; want %q", id, text, "First")
-				}
+					if _, err := manager.MessageKept(liveResult(t, true, false, "First")); err != nil {
+						t.Fatal(err)
+					}
+					entered, release := holdFirstAppend(store)
+					defer release()
+					flushed := make(chan error, 1)
+					go func() { flushed <- manager.UtteranceEnd(nil) }()
+					waitClosed(t, entered, "the first flush to store its words")
+					if words {
+						if _, err := manager.MessageKept(timedResult(t, true, false, time.Second, "Later")); err != nil {
+							t.Fatal(err)
+						}
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+					defer cancel()
+					ended := make(chan error, 1)
+					go func() { ended <- end(ctx) }()
+					<-ctx.Done()
+					select {
+					case err := <-ended:
+						if !errors.Is(err, context.DeadlineExceeded) {
+							t.Errorf("the end = %v, want its deadline", err)
+						}
+					case <-time.After(2 * time.Second):
+						t.Error("the end is still blocked 2 s past its deadline, while another flush stores")
+						release()
+						t.Logf("once the other flush stored, the end returned %v", receive(t, ended, "the end"))
+					}
+					release()
+					if err := receive(t, flushed, "the first flush"); err != nil {
+						t.Fatal(err)
+					}
+					retry, cancelRetry := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancelRetry()
+					if err := end(retry); err != nil && !errors.Is(err, ErrNoActiveSession) {
+						t.Fatalf("an end with time to wait = %v", err)
+					}
+					if err := manager.StopBackground(context.Background()); err != nil {
+						t.Error(err)
+					}
+					text := segmentText(t, store, id)
+					if words && text != "First Later" && text != "Later First" {
+						t.Fatalf("the session %s holds %q; want both First and Later", id, text)
+					}
+					if !words && text != "First" {
+						t.Fatalf("the session %s holds %q; want %q", id, text, "First")
+					}
+				})
 			})
 		}
 	}
@@ -385,12 +375,12 @@ func warningsTo(w *heldLogWriter) *slog.Logger {
 }
 
 // TestALogWriterThatBlocksHoldsBackNoFlushPauseOrEnd fails if the manager
-// writes a log while it holds its lock: a log written to a full pipe or a
-// stopped terminal blocks, and every flush, capture pause and session end then
-// waits behind it, past an end's deadline. The log here is the warning that
-// the words of a flush whose caller stopped waiting (a stop's, at its
-// deadline) could not be stored. The control is a log writer that does not
-// block.
+// writes a log while it holds its lock, or while a flush with words waits
+// behind it: a log written to a full pipe or a stopped terminal blocks, and
+// every flush, capture pause and session end then waits behind it, past an
+// end's deadline. The log here is the warning that the words of a flush
+// whose caller stopped waiting (a stop's, at its deadline) could not be
+// stored. The control is a log writer that does not block.
 func TestALogWriterThatBlocksHoldsBackNoFlushPauseOrEnd(t *testing.T) {
 	for _, blocks := range []bool{false, true} {
 		name := "control: the log writer does not block"
@@ -398,89 +388,114 @@ func TestALogWriterThatBlocksHoldsBackNoFlushPauseOrEnd(t *testing.T) {
 			name = "the log writer blocks"
 		}
 		t.Run(name, func(t *testing.T) {
-			log := newHeldLogWriter(blocks)
-			defer log.open()
-			store := &failingAppendStore{storeMock: newStoreMock(), fail: 2}
-			manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0, warningsTo(log))
-			defer manager.detector.OnSpeech()
-			id, err := manager.ManualStartSession(context.Background(), "")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := manager.MessageKept(liveResult(t, true, false, "First")); err != nil {
-				t.Fatal(err)
-			}
-			entered, release := holdFirstAppend(store.storeMock)
-			defer func() {
-				select {
-				case <-release:
-				default:
-					close(release)
+			within(t, time.Minute, func() {
+				log := newHeldLogWriter(blocks)
+				defer log.open()
+				store := &failingAppendStore{storeMock: newStoreMock(), fail: 2}
+				manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0, warningsTo(log))
+				defer manager.detector.OnSpeech()
+				id, err := manager.ManualStartSession(context.Background(), "")
+				if err != nil {
+					t.Fatal(err)
 				}
-			}()
-			flushed := make(chan error, 1)
-			go func() { flushed <- manager.UtteranceEnd(nil) }()
-			waitClosed(t, entered, "the first flush to store its words")
-			if _, err := manager.MessageKept(timedResult(t, true, false, time.Second, "Refused")); err != nil {
-				t.Fatal(err)
-			}
-			stopCtx, cancelStop := context.WithTimeout(context.Background(), 50*time.Millisecond)
-			defer cancelStop()
-			if err := manager.StopSession(stopCtx, id); !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("control: the stop behind the first flush = %v, want its deadline", err)
-			}
-			close(release)
-			waitClosed(t, log.entered, "the warning that the stop's words could not be stored")
-			if !strings.Contains(log.text(), errAppendRefused.Error()) {
-				t.Fatalf("control: the first log is %q, want the warning that the stop's words could not be stored", log.text())
-			}
+				if _, err := manager.MessageKept(liveResult(t, true, false, "First")); err != nil {
+					t.Fatal(err)
+				}
+				entered, release := holdFirstAppend(store.storeMock)
+				defer release()
+				flushed := make(chan error, 1)
+				go func() { flushed <- manager.UtteranceEnd(nil) }()
+				waitClosed(t, entered, "the first flush to store its words")
+				if _, err := manager.MessageKept(timedResult(t, true, false, time.Second, "Refused")); err != nil {
+					t.Fatal(err)
+				}
+				stopCtx, cancelStop := context.WithTimeout(context.Background(), 50*time.Millisecond)
+				defer cancelStop()
+				if err := manager.StopSession(stopCtx, id); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("control: the stop behind the first flush = %v, want its deadline", err)
+				}
+				release()
+				waitClosed(t, log.entered, "the warning that the stop's words could not be stored")
+				if !strings.Contains(log.text(), errAppendRefused.Error()) {
+					t.Fatalf("control: the first log is %q, want the warning that the stop's words could not be stored", log.text())
+				}
 
-			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-			defer cancel()
-			waits := []struct {
-				what string
-				done chan error
-			}{
-				{"a flush with no words", make(chan error, 1)},
-				{"a capture pause", make(chan error, 1)},
-				{"a session end", make(chan error, 1)},
-			}
-			go func() { waits[0].done <- manager.UtteranceEnd(nil) }()
-			go func() { manager.PauseCapture(); waits[1].done <- nil }()
-			go func() { waits[2].done <- manager.ForceEndSession(ctx) }()
-			<-ctx.Done()
-			graceOver := make(chan struct{})
-			time.AfterFunc(2*time.Second, func() { close(graceOver) })
-			held := make([]bool, len(waits))
-			for i, wait := range waits {
-				select {
-				case err := <-wait.done:
-					if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+				waits := []struct {
+					what string
+					done chan error
+				}{
+					{"a flush with words", make(chan error, 1)},
+					{"a capture pause", make(chan error, 1)},
+					{"a session end", make(chan error, 1)},
+				}
+				go func() {
+					_, err := manager.MessageKept(timedResult(t, true, true, 2*time.Second, "After"))
+					waits[0].done <- err
+				}()
+				// The end's flush would take the words first and stop waiting
+				// at its deadline, and the pause would drop them: both come
+				// once the flush with words has taken its own.
+				if !waitForManager(manager, func() bool {
+					for _, taken := range manager.flushQueue {
+						for _, segment := range taken.segments {
+							if strings.Contains(segment.Text, "After") {
+								return true
+							}
+						}
+					}
+					return strings.Contains(segmentText(t, store.storeMock, id), "After")
+				}) {
+					t.Fatal("the flush with words did not take them")
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+				defer cancel()
+				go func() { manager.PauseCapture(); waits[1].done <- nil }()
+				go func() { waits[2].done <- manager.ForceEndSession(ctx) }()
+				<-ctx.Done()
+				graceOver := make(chan struct{})
+				time.AfterFunc(2*time.Second, func() { close(graceOver) })
+				held := make([]bool, len(waits))
+				for i, wait := range waits {
+					select {
+					case err := <-wait.done:
+						if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+							t.Errorf("%s = %v", wait.what, err)
+						}
+					case <-graceOver:
+						// The waits are read in turn, so the grace can run out
+						// while an earlier one is read: one that has returned by
+						// then is not held.
+						select {
+						case err := <-wait.done:
+							if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+								t.Errorf("%s = %v", wait.what, err)
+							}
+							continue
+						default:
+						}
+						held[i] = true
+						t.Errorf("%s is still blocked 2 s past the deadline, while the log writer blocks", wait.what)
+					}
+				}
+				log.open()
+				for i, wait := range waits {
+					if !held[i] {
+						continue
+					}
+					if err := receive(t, wait.done, wait.what); err != nil && !errors.Is(err, context.DeadlineExceeded) {
 						t.Errorf("%s = %v", wait.what, err)
 					}
-				case <-graceOver:
-					held[i] = true
-					t.Errorf("%s is still blocked 2 s past the deadline, while the log writer blocks", wait.what)
 				}
-			}
-			log.open()
-			for i, wait := range waits {
-				if !held[i] {
-					continue
+				if err := receive(t, flushed, "the first flush"); err != nil {
+					t.Fatal(err)
 				}
-				if err := receive(t, wait.done, wait.what); err != nil && !errors.Is(err, context.DeadlineExceeded) {
-					t.Errorf("%s = %v", wait.what, err)
+				if err := manager.StopBackground(context.Background()); err != nil {
+					t.Error(err)
 				}
-			}
-			if err := receive(t, flushed, "the first flush"); err != nil {
-				t.Fatal(err)
-			}
-			if err := manager.StopBackground(context.Background()); err != nil {
-				t.Error(err)
-			}
-			if text := segmentText(t, store.storeMock, id); text != "First" {
-				t.Fatalf("the session %s holds %q; want %q, the words the store did not refuse", id, text, "First")
-			}
+				if text := segmentText(t, store.storeMock, id); text != "First After" {
+					t.Fatalf("the session %s holds %q; want %q, the words the store did not refuse", id, text, "First After")
+				}
+			})
 		})
 	}
 }

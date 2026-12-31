@@ -131,11 +131,11 @@ func bufferedFinal(t *testing.T, text string) *api.MessageResponse {
 // it, returns while a pause's settlement still runs: its session's end
 // flushes the buffered words to the store (AppendSegment), which must land
 // before the stop returns (the join). When the flush outlasts the stop's
-// deadline, main closes the store, and the store refuses the late flush
-// itself (stopping.ErrStopped). The stop's own end waits for that flush and
-// so does not end the session before its words are stored: the session stays
-// active, for the next start to end (storage's RecoverStaleSessions). From
-// review 6005005351 of #138.
+// deadline and the manager's stored-words grace, main closes the store, and
+// the store refuses the late flush itself (stopping.ErrStopped). The stop's
+// own end waits for that flush and so does not end the session before its
+// words are stored: the session stays active, for the next start to end
+// (storage's RecoverStaleSessions). From review 6005005351 of #138.
 func TestAPausesSettlementIsWorkTheStopWaitsFor(t *testing.T) {
 	runParallel(t)
 	for _, withinDeadline := range []bool{true, false} {
@@ -149,6 +149,7 @@ func TestAPausesSettlementIsWorkTheStopWaitsFor(t *testing.T) {
 			store := &heldAppendStore{SQLiteStore: db, entered: make(chan struct{}), release: make(chan struct{}), wrote: make(chan error, 1)}
 			recorder := audio.NewRecorder(t.TempDir())
 			manager := session.NewManager(store, recorder, nil, nil, session.NewDetector(time.Hour), 0)
+			manager.SetStoredWordsGrace(time.Second) // the flush outlasts the stop's deadline on purpose
 			// As main's, the gate's context ends with the app (here, the test),
 			// which stops a pause's end that keeps failing on the closed store.
 			capture := newSessionCaptureGate(t.Context(), manager, recorder, func() deepgramFinalizer { return nil }, 10*time.Millisecond, testEndRetry, nopLogf)

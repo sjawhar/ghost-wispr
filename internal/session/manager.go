@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -46,15 +47,15 @@ type Manager struct {
 	prevTimeout                    time.Duration
 	capturePaused                  bool              // no session may start while true
 	sessionStarts                  int               // session starts under way
+	startsBegun                    uint64            // session starts begun so far; a stop that waits for a start reads whether another began meanwhile
+	storedWordsGrace               time.Duration     // how long past the shutdown's deadline StopBackground waits for the words flushes took
 	sessionSeq                     uint64            // settled session starts so far; each start's sequence number (SessionMark)
 	startIDs                       map[uint64]string // the last startIDsKept settled starts' ids, by sequence number (SessionOfStart)
 	startsDone                     *sync.Cond        // signalled (with mu) when a session start finishes
 	endingSession                  bool              // an end of the current session is under way
-	endsDone                       *sync.Cond        // signalled (with mu) when an end of the session finishes, when endsRunning falls, and when a flush's words are stored or it stops storing
+	endsDone                       *sync.Cond        // signalled (with mu) when an end of the session finishes, when endsRunning falls, and when a flush's words are stored
 	endsRunning                    int               // session ends under way, from their claim until they return (WaitForLifecyclePublishes)
-	flushesRunning                 int               // flushes whose words, taken from the buffer, are not yet stored (flushBuffer); an end waits for them before it writes
-	flushQueue                     []*takenWords     // the words flushes took from the buffer, in the order taken, until a flush stores them (flushBuffer)
-	flushStoring                   bool              // a flush is storing the words in flushQueue: the others wait for it, so words are stored in the order spoken
+	flushQueue                     []*takenWords     // the words flushes took from the buffer, in the order taken, until stored (flushBuffer); an end waits for it to empty before it writes
 	sealedSession                  string            // a session whose end is writing it: no flush takes words for it (endSession)
 	failedEnd                      sessionEnd        // how far an end of the current session that failed got
 	finalizeWaiter                 chan struct{}     // closed by Deepgram's next Finalize reply; see AwaitFinalize
@@ -135,6 +136,7 @@ func NewManager(store Store, recorder Recorder, summarizer Summarizer, hub Event
 		logger:             l,
 		batchLogger:        logging.WithModule(l, "transcribe"),
 		refinementWait:     30 * time.Second,
+		storedWordsGrace:   defaultStoredWordsGrace,
 	}
 	m.startsDone = sync.NewCond(&m.mu)
 	m.endsDone = sync.NewCond(&m.mu)
@@ -404,15 +406,16 @@ func (m *Manager) UtteranceEnd(_ *api.UtteranceEndResponse) error {
 }
 
 // takenWords are the words one flush took from the buffer, for the session it
-// picked for them, until a flush stores them. Its fields are under m.mu.
+// picked for them, until they are stored. The fields the flushes share
+// (sessionID and claimErr as set, abandoned, storing) change under m.mu; the
+// flush that stores the words reads them, and reads and stamps segments,
+// without it.
 type takenWords struct {
 	segments  []transcribe.Segment
 	sessionID string
 	claimErr  error // the flush found no session for the words (claimSessionLocked)
-	claimed   bool  // sessionID or claimErr is set
 	abandoned bool  // the flush that took them stopped waiting: the flush that stores the words before them stores these too
-	stored    bool
-	err       error // why they were not stored
+	storing   bool  // a flush is storing them: a waiting flush stores an abandoned head only when no flush does
 }
 
 // flushBuffer stores the words in the buffer in their session, after the
@@ -420,10 +423,11 @@ type takenWords struct {
 // during it into the next session (openWaitingSession) while Deepgram can end
 // another utterance, and neither holds m.mu while it stores. A flush takes
 // its words and its place in that order in one hold of m.mu, and one that
-// takes none returns at once. Once ctx ends, it stops waiting for the earlier
-// flushes and returns nil: the flush storing their words stores its words
-// too, and logs a failure. A session end passes its deadline, which bounds
-// none of the store's own writes; Deepgram's results pass none.
+// takes none returns at once. Once ctx ends, a flush whose words are not
+// first stops waiting and returns nil: the flush that stores the words ahead
+// of them stores them after its own, and logs a failure. A session end passes
+// its deadline, which bounds none of the store's own writes; Deepgram's
+// results pass none.
 func (m *Manager) flushBuffer(ctx context.Context) error {
 	// Take the words and pick their session in one step under m.mu, which
 	// PauseCapture and ResumeCapture also hold: words taken before a pause go
@@ -458,87 +462,124 @@ func (m *Manager) flushBuffer(ctx context.Context) error {
 	// the session never ends, nor its summary starts, without them.
 	taken := &takenWords{segments: segments}
 	m.flushQueue = append(m.flushQueue, taken)
-	m.flushesRunning++
 	sessionID, err := m.claimSessionLocked(time.Now().UTC())
 	m.mu.Lock()
-	taken.sessionID, taken.claimErr, taken.claimed = sessionID, err, true
-	stop := context.AfterFunc(ctx, func() {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		m.endsDone.Broadcast()
-	})
-	defer stop()
-	for !taken.stored {
-		if !m.flushStoring && m.flushQueue[0].claimed {
-			m.storeTakenWordsLocked(taken)
-			continue
-		}
+	taken.sessionID, taken.claimErr = sessionID, err
+	defer m.wakeEndsAtDeadline(ctx)()
+	// The words at the head of the queue are stored next and leave it only
+	// once stored, so one flush stores at a time, in the order taken. A flush
+	// whose words are not at the head returns at its deadline and starts no
+	// store of the words ahead of it, unless their flush stopped waiting and
+	// a store panicked, so that no flush stores them.
+	var notes []func()
+	for m.flushQueue[0] != taken {
 		if ctx.Err() != nil {
 			taken.abandoned = true
 			m.mu.Unlock()
+			m.writeNotes(ctx, notes)
 			return nil
+		}
+		// A store that panicked leaves the words behind it whose flush
+		// stopped waiting at the head, and no flush storing them.
+		if head := m.flushQueue[0]; head.abandoned && !head.storing {
+			note, err := m.storeHeadLocked()
+			notes = append(notes, note, m.abandonedFailure(err))
+			continue
 		}
 		m.endsDone.Wait()
 	}
+	note, err := m.storeHeadLocked()
+	notes = append(notes, note)
+	for len(m.flushQueue) > 0 && m.flushQueue[0].abandoned {
+		note, failed := m.storeHeadLocked()
+		notes = append(notes, note, m.abandonedFailure(failed))
+	}
 	m.mu.Unlock()
-	return taken.err
+	m.writeNotes(ctx, notes)
+	return err
 }
 
-// storeTakenWordsLocked stores the words flushes took, in the order taken,
-// from the first through own, then those whose flush stopped waiting. It
-// stops at words whose session is not yet picked, and leaves the words of a
-// flush still waiting to that flush. It must be called with m.mu held, and
-// releases it while it stores.
-func (m *Manager) storeTakenWordsLocked(own *takenWords) {
-	m.flushStoring = true
-	for len(m.flushQueue) > 0 {
-		next := m.flushQueue[0]
-		if !next.claimed || (own.stored && !next.abandoned) {
-			break
-		}
+// storeHeadLocked stores the words at the head of flushQueue, with m.mu
+// released, then takes them off the queue, also when the store panics, so
+// the flushes behind them go on; a panic leaves m.mu released. It returns a
+// log line to write once no flush waits behind it (writeNotes), and why the
+// words were not stored.
+func (m *Manager) storeHeadLocked() (note func(), err error) {
+	head := m.flushQueue[0]
+	head.storing = true
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
 		m.flushQueue[0] = nil
 		m.flushQueue = m.flushQueue[1:]
-		m.mu.Unlock()
-		err := m.storeWords(next)
-		m.mu.Lock()
-		next.stored, next.err = true, err
-		m.flushesRunning--
 		m.endsDone.Broadcast()
-		if err != nil && next.abandoned {
-			// The log writes to stdout, which can block: no end or flush may
-			// wait for the lock behind it.
+		if p := recover(); p != nil {
 			m.mu.Unlock()
-			m.logger.Warn("could not store the words of a flush whose caller stopped waiting", "operation", "flush_buffer", "error", err)
-			m.mu.Lock()
+			panic(p)
 		}
+	}()
+	return m.storeWords(head)
+}
+
+// abandonedFailure is the log line of words a flush stored for another flush
+// that stopped waiting, which gets no error back: nil when they were stored.
+func (m *Manager) abandonedFailure(err error) func() {
+	if err == nil {
+		return nil
 	}
-	m.flushStoring = false
-	m.endsDone.Broadcast()
+	return func() {
+		m.logger.Warn("could not store the words of a flush whose caller stopped waiting", "operation", "flush_buffer", "error", err)
+	}
+}
+
+// writeNotes writes the log lines a flush's stores left. The log writes to
+// stdout, which can block, so the lines wait until no flush waits behind
+// them, and the flush returns once ctx ends though the writer has not taken
+// them yet.
+func (m *Manager) writeNotes(ctx context.Context, notes []func()) {
+	notes = slices.DeleteFunc(notes, func(note func()) bool { return note == nil })
+	if len(notes) == 0 {
+		return
+	}
+	written := make(chan struct{})
+	go func() {
+		defer close(written)
+		for _, note := range notes {
+			note()
+		}
+	}()
+	select {
+	case <-written:
+	case <-ctx.Done():
+	}
 }
 
 // storeWords runs with the manager's lock released, so a slow database
-// write holds back no end, resume or flush that only needs the lock.
-func (m *Manager) storeWords(taken *takenWords) error {
+// write holds back no end, resume or flush that only needs the lock. It
+// returns a log line to write once no flush waits behind it (writeNotes).
+func (m *Manager) storeWords(taken *takenWords) (func(), error) {
 	if taken.claimErr != nil {
 		if errors.Is(taken.claimErr, ErrCapturePaused) {
 			// Late results for audio sent before the pause: no session may
 			// start while paused, so they are dropped.
-			m.logger.Info("dropped transcript received while capture is paused", "operation", "flush_buffer", "segments", len(taken.segments))
-			return nil
+			segments := len(taken.segments)
+			return func() {
+				m.logger.Info("dropped transcript received while capture is paused", "operation", "flush_buffer", "segments", segments)
+			}, nil
 		}
-		return taken.claimErr
+		return nil, taken.claimErr
 	}
 	for i := range taken.segments {
 		taken.segments[i].Timestamp = time.Now().UTC()
 		if err := m.store.AppendSegment(taken.sessionID, taken.segments[i]); err != nil {
-			return fmt.Errorf("append segment: %w", err)
+			return nil, fmt.Errorf("append segment: %w", err)
 		}
 
 		if m.hub != nil {
 			m.hub.BroadcastLiveTranscript(taken.sessionID, taken.segments[i])
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 // splitAtCloseLocked splits words, in the order Deepgram heard them, into
@@ -623,6 +664,7 @@ func (m *Manager) claimSessionLocked(now time.Time) (string, error) {
 	m.currentTest = test
 	m.currentStartedAt = startedAt
 	m.sessionStarts++
+	m.startsBegun++
 	m.mu.Unlock()
 	defer m.finishSessionStart()
 
@@ -720,12 +762,7 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	// still holds the recorder. Then this end finds the session gone, or
 	// retries one that failed.
 	if m.endingSession {
-		stop := context.AfterFunc(ctx, func() {
-			m.mu.Lock()
-			defer m.mu.Unlock()
-			m.endsDone.Broadcast()
-		})
-		defer stop()
+		defer m.wakeEndsAtDeadline(ctx)()
 		for m.endingSession {
 			if err := ctx.Err(); err != nil {
 				m.mu.Unlock()
@@ -812,14 +849,9 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	// it for the next start's sweep.
 	m.mu.Lock()
 	m.sealedSession = sessionID
-	if m.flushesRunning > 0 {
-		stop := context.AfterFunc(ctx, func() {
-			m.mu.Lock()
-			defer m.mu.Unlock()
-			m.endsDone.Broadcast()
-		})
-		defer stop()
-		for m.flushesRunning > 0 {
+	if len(m.flushQueue) > 0 {
+		defer m.wakeEndsAtDeadline(ctx)()
+		for len(m.flushQueue) > 0 {
 			if err := ctx.Err(); err != nil {
 				m.mu.Unlock()
 				return err
@@ -944,16 +976,48 @@ func (m *Manager) endBackground() {
 	m.backgroundWork.Done()
 }
 
+// defaultStoredWordsGrace is how long past the shutdown's deadline
+// StopBackground still waits for the words flushes took: a forced end's
+// words can wait behind a slow write past that deadline, and the shutdown's
+// 30 s and this grace stay under systemd's stop timeout (90 s).
+const defaultStoredWordsGrace = 30 * time.Second
+
+// SetStoredWordsGrace sets how long past its context's deadline
+// StopBackground waits for the words flushes took (defaultStoredWordsGrace).
+func (m *Manager) SetStoredWordsGrace(d time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.storedWordsGrace = d
+}
+
 // StopBackground cancels the work admitted through Go and Run, with
-// stopping.ErrStopped, and waits until it has ended or ctx is done, so that
-// the store can close under none of it. With none running it returns nil at
-// once, even once ctx is done. No such work starts after it.
+// stopping.ErrStopped, and waits until it has ended, or ctx is done, so that
+// the store can close under none of it. Before that it waits until the words
+// flushes took are stored, up to the stored-words grace past ctx's deadline,
+// or past the call with no deadline; a cancel of ctx does not end that wait.
+// A forced end that passed its deadline left its words to the flush ahead of
+// it. Words still waiting then are lost, and logged. With none running it
+// returns nil at once, even once ctx is done. No such work starts after it.
 func (m *Manager) StopBackground(ctx context.Context) error {
 	m.mu.Lock()
 	m.backgroundStopped = true
 	running := m.backgroundRunning
+	grace := m.storedWordsGrace
 	m.mu.Unlock()
 	m.stopBackground(stopping.ErrStopped)
+	end := time.Now().Add(grace)
+	if deadline, ok := ctx.Deadline(); ok {
+		end = deadline.Add(grace)
+	}
+	words, cancel := context.WithDeadline(context.WithoutCancel(ctx), end)
+	defer cancel()
+	if err := m.waitForFlushes(words); err != nil {
+		m.mu.Lock()
+		waiting := len(m.flushQueue)
+		m.mu.Unlock()
+		m.logger.Error("words a flush took were not stored before the shutdown's limit; they are lost", "operation", "stop_background", "flushes", waiting, "error", err)
+		return err
+	}
 	if running == 0 {
 		return nil
 	}
@@ -968,6 +1032,35 @@ func (m *Manager) StopBackground(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// waitForFlushes waits until the words every flush took are stored, or ctx
+// is done; with none waiting it returns nil at once.
+func (m *Manager) waitForFlushes(ctx context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.flushQueue) == 0 {
+		return nil
+	}
+	defer m.wakeEndsAtDeadline(ctx)()
+	for len(m.flushQueue) > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		m.endsDone.Wait()
+	}
+	return nil
+}
+
+// wakeEndsAtDeadline wakes the waiters on m.endsDone once ctx is done: a
+// wait on that condition with a deadline would otherwise see the deadline
+// only at the next signal. The caller defers the stop it returns.
+func (m *Manager) wakeEndsAtDeadline(ctx context.Context) (stop func() bool) {
+	return context.AfterFunc(ctx, func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.endsDone.Broadcast()
+	})
 }
 
 func (m *Manager) runBatchRefinement(ctx context.Context, sessionID, audioPath string) {
@@ -1539,6 +1632,7 @@ func (m *Manager) ManualStartSession(ctx context.Context, titleHint string) (str
 		m.detector.SetTimeout(5 * time.Minute)
 	}
 	m.sessionStarts++
+	m.startsBegun++
 	m.mu.Unlock()
 	defer m.finishSessionStart()
 
@@ -1604,14 +1698,29 @@ func (m *Manager) openWaitingSession(ctx context.Context) {
 // match the currently active session, returns ErrNoActiveSession. Like
 // ForceEndSession, it first saves the words Deepgram finalized that wait for
 // the end of their speech to the session: their audio is in its recording,
-// and the end drops them from the buffer.
+// and the end drops them from the buffer. A stop that comes while the
+// session's start is under way waits for the start to settle, without a
+// deadline, as the start writes to the store.
 func (m *Manager) StopSession(ctx context.Context, sessionID string) error {
 	m.mu.Lock()
 	if m.currentSessionID != sessionID {
 		m.mu.Unlock()
 		return ErrNoActiveSession
 	}
+	// The start can find sessionID taken and move the session to another id
+	// (nextSessionID): the stop ends it under the id it settles on. If another
+	// start began meanwhile, the session asked for has ended and the current
+	// one is another, which the stop must not end.
+	begun := m.startsBegun
+	for m.sessionStarts > 0 {
+		m.startsDone.Wait()
+	}
+	sessionID = m.currentSessionID
+	again := m.startsBegun != begun
 	m.mu.Unlock()
+	if sessionID == "" || again {
+		return ErrNoActiveSession
+	}
 
 	if err := m.flushBuffer(ctx); err != nil && !errors.Is(err, ErrNoActiveSession) {
 		m.logger.Warn("flush buffer failed", "operation", "stop_session", "session_id", sessionID, "error", err)

@@ -6,7 +6,8 @@ import (
 )
 
 // shutdownWait bounds the part of the shutdown that waits for the store's
-// work, and the store's close (shutdownSteps.run).
+// work, and the store's close (shutdownSteps.run). The words flushes took
+// are waited for up to the manager's stored-words grace (30 s) past it.
 const shutdownWait = 30 * time.Second
 
 // shutdownSteps are main's shutdown. run runs them in this order:
@@ -18,8 +19,9 @@ const shutdownWait = 30 * time.Second
 //  4. No session_started send starts.
 //  5. The mic loops are joined. Only then does the light go off: its stop
 //     refuses any later red confirmation.
-//  6. Within the shutdown's deadline: HTTP stops serving, the store's work
-//     is stopped and joined, the devices and the voice's Envoy session stop, and last the
+//  6. Within the shutdown's deadline, and up to 30 s past it for the words
+//     flushes took: HTTP stops serving, the store's work is stopped and
+//     joined, the devices and the voice's Envoy session stop, and last the
 //     store closes, never under a statement still running (storage).
 type shutdownSteps struct {
 	closeVoice         func()

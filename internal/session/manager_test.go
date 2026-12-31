@@ -1542,6 +1542,71 @@ func TestWaitForLifecyclePublishesHonorsContext(t *testing.T) {
 	}
 }
 
+// TestWaitForLifecyclePublishesHonorsContextWhileAnEndRuns fails if
+// WaitForLifecyclePublishes, waiting for a session end under way, returns no
+// sooner than that end: here the end waits for a flush whose store write is
+// held, and a shutdown must go on at its deadline. The control is the same
+// wait once the end returned.
+func TestWaitForLifecyclePublishesHonorsContextWhileAnEndRuns(t *testing.T) {
+	for _, running := range []bool{false, true} {
+		name := "control: the end returned"
+		if running {
+			name = "the end is under way"
+		}
+		t.Run(name, func(t *testing.T) {
+			store := newStoreMock()
+			manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0)
+			defer manager.detector.OnSpeech()
+			if _, err := manager.ManualStartSession(context.Background(), ""); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := manager.MessageKept(liveResult(t, true, false, "Held")); err != nil {
+				t.Fatal(err)
+			}
+			entered, release := holdFirstAppend(store)
+			defer release()
+			flushed := make(chan error, 1)
+			go func() { flushed <- manager.UtteranceEnd(nil) }()
+			waitClosed(t, entered, "the flush to store its word")
+			ended := make(chan error, 1)
+			go func() { ended <- manager.endCurrentSession(context.Background()) }()
+			if !waitForManager(manager, func() bool { return manager.endsRunning == 1 }) {
+				t.Fatal("control: the end is not under way")
+			}
+			if !running {
+				release()
+				if err := receive(t, ended, "the end"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+			defer cancel()
+			waited := make(chan error, 1)
+			go func() { waited <- manager.WaitForLifecyclePublishes(ctx) }()
+			select {
+			case err := <-waited:
+				if running && !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("WaitForLifecyclePublishes = %v, want its deadline while the end runs", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Error("WaitForLifecyclePublishes is still blocked 2 s past its deadline, while an end runs")
+			}
+			release()
+			if err := receive(t, flushed, "the flush"); err != nil {
+				t.Fatal(err)
+			}
+			if running {
+				if err := receive(t, ended, "the end"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := manager.StopBackground(context.Background()); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
 func TestManager_BatchRefinement_SubmitsAndStoresRefinedTranscript(t *testing.T) {
 	store := newStoreMock()
 	recorder := &recorderMock{recordingPath: filepath.Join(t.TempDir(), "recording.mp3")}
