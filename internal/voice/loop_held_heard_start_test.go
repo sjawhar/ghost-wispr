@@ -408,16 +408,16 @@ func (r *downRecorder) AddVoiceItem(item storage.VoiceItem) (int64, bool, error)
 // TestTheRestOfAnAnswerWaitsUntilItsVoiceGetsIt fails if a read of the record
 // that the voice did not get before it began to speak counts as told. A wake told
 // that voice the start of a late answer. The rest comes, and the unit reads it
-// for the voice, which then says the start. When the read failed, since another
-// answer could not be stored, or the voice did not take the wake's text, or got
-// the call's answer only once it spoke, also with words that the room did not
-// hear, the rest waits and the next wake tells it, decided or not. In the
-// controls the voice got the read, so most of what it was told, the start, ends
-// the rest too; and with no read the rest waits.
+// for the voice, which then says the start. The rest waits, decided or not, and
+// the next wake tells it and nothing of the start, when the read failed, since
+// another answer could not be stored; when the voice did not take the wake's
+// text; and when it got the call's answer only once it spoke, also with words
+// that the room did not hear, or with half of the start in a speech before. In
+// the controls the voice got the read, so most of what it was told, the start,
+// ends the rest too; and with no read the rest waits.
 func TestTheRestOfAnAnswerWaitsUntilItsVoiceGetsIt(t *testing.T) {
 	runParallel(t)
 	const start, rest, other = "Bridge seventeen reopens beside the northern harbor today.", " Ferries resume tomorrow.", "Gate charlie closed."
-	const speech = 978 // the one that says the start aloud
 	waits := []string{strings.TrimSpace(rest)}
 	for _, tc := range []struct {
 		read, trouble string
@@ -432,6 +432,7 @@ func TestTheRestOfAnAnswerWaitsUntilItsVoiceGetsIt(t *testing.T) {
 		{"call", "the read fails", []bool{true, false}, append(waits, other)},
 		{"call", "the voice speaks before it", []bool{true, false}, waits},
 		{"call", "the voice began unheard before it", []bool{true, false}, waits},
+		{"call", "between two speeches that say the start", []bool{true, false}, waits},
 	} {
 		for n := range 2 * len(tc.keeps) {
 			keeps, decided := tc.keeps[n/2], n%2 != 0
@@ -462,7 +463,8 @@ func TestTheRestOfAnAnswerWaitsUntilItsVoiceGetsIt(t *testing.T) {
 						store.down.Store(true)
 						late(977, other)
 					}
-					answer := func() {} // lets the voice get the call's answer
+					answer := func() {}                 // lets the voice get the call's answer
+					speech, aloud := uint64(978), start // what the voice says once the unit read the rest for it
 					switch tc.read {
 					case "wake":
 						if tc.trouble == "the voice does not take it" {
@@ -484,6 +486,13 @@ func TestTheRestOfAnAnswerWaitsUntilItsVoiceGetsIt(t *testing.T) {
 						switch tc.trouble {
 						case "the voice speaks before it":
 							answer = next.by.blockAnswers()
+						case "between two speeches that say the start":
+							half := strings.Index(start, " beside")
+							if !next.by.send(TalkEvent{Kind: Said, Speech: speech, Text: start[:half]}) {
+								t.Fatal("the loop did not take the first half of the start aloud")
+							}
+							speech, aloud = speech+1, start[half:]
+							r.clock.Advance(10 * time.Millisecond)
 						case "the voice began unheard before it":
 							for _, e := range []TalkEvent{
 								{Kind: Said, Speech: speech, Fragment: "unheard", Text: "Well, "},
@@ -502,19 +511,19 @@ func TestTheRestOfAnAnswerWaitsUntilItsVoiceGetsIt(t *testing.T) {
 						}
 					}
 					r.clock.Advance(10 * time.Millisecond)
-					if !next.by.send(TalkEvent{Kind: Said, Speech: speech, Text: start}) {
+					if !next.by.send(TalkEvent{Kind: Said, Speech: speech, Text: aloud}) {
 						t.Fatal("the loop did not take the start aloud")
 					}
 					r.clock.Advance(10 * time.Millisecond)
 					answer()
 					synctest.Wait()
 					store.down.Store(false)
-					if decided {
-						decide(t, r, old, OutcomeHeld, keys...)
-					}
 					next.by.setPending(0)
 					r.quiet()
 					synctest.Wait()
+					if decided { // the start aloud has its row now, so the unit judges it from the record
+						decide(t, r, old, OutcomeHeld, keys...)
+					}
 					if keeps {
 						next = toldByWake(t, r, next.by)
 					} else {
