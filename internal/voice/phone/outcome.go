@@ -2,10 +2,14 @@ package phone
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
+	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,15 +24,16 @@ import (
 // to say so. The lines are made once, at start (MakeOutcomes), and writes
 // run only when every line was made (FunctionsConfig.Outcomes).
 
-// The reasons a failed write was not sent (Note.Reason), each one "Not
-// sent: …" line (notSentWhy). A failed note with no reason was never sent
-// at all, such as a proposal dropped before it was committed: its line is
+// The reasons a failed write was not sent (Note.Reason), each with its own
+// line (failedLines). A failed note with no reason was never sent at all,
+// such as a proposal dropped before it was committed: its line is
 // lineNotSent, as an undone write's is.
 const (
-	reasonEdited  = "edited"  // the ask changed since it was read (ASK_EDITED and the other edit codes)
-	reasonClosed  = "closed"  // the ask closed (ASK_CLOSED)
-	reasonRefused = "refused" // Dispatch, or the program's own check before the request, refused it otherwise
-	reasonStopped = "stopped" // the voice stopped before the write's undo time ended
+	reasonEdited      = "edited"      // the ask changed since it was read (ASK_EDITED and the other edit codes)
+	reasonClosed      = "closed"      // the ask closed (ASK_CLOSED)
+	reasonRefused     = "refused"     // Dispatch, or the program's own check before the request, refused it otherwise
+	reasonStopped     = "stopped"     // the voice stopped before the write's undo time ended
+	reasonUndelivered = "undelivered" // Dispatch made and keeps the message, but could not deliver it (errUndelivered)
 )
 
 // sentLines is a sent write's line, by its kind; a review's by its kind and
@@ -45,19 +50,23 @@ var sentLines = map[string]string{
 	"decline_ask":              "Declined.",
 }
 
-// notSentWhy is the one table of the reasons a failed write's line gives,
-// by its reason code. No text from Dispatch is ever spoken.
-var notSentWhy = map[string]string{
-	reasonEdited:  "the ask changed.",
-	reasonClosed:  "the ask is closed.",
-	reasonStopped: "the voice stopped before the undo time ended.",
-	reasonRefused: "it was refused.",
+// failedLines is the one table of a failed write's line, by its reason
+// code. No text from Dispatch is ever spoken.
+var failedLines = map[string]string{
+	reasonEdited:      "Not sent: the ask changed.",
+	reasonClosed:      "Not sent: the ask is closed.",
+	reasonStopped:     "Not sent: the voice stopped before the undo time ended.",
+	reasonRefused:     "Not sent: it was refused.",
+	reasonUndelivered: "Message kept, not delivered yet.",
 }
 
 const (
 	lineSent    = "Sent."
 	lineNotSent = "Not sent."
 	lineUnknown = "Maybe not sent. Check it in Dispatch."
+	// lineAway leads, once a call, the lines of the notes replayed to it:
+	// outcomes that came while no call was on (Note.Replayed).
+	lineAway = "While you were away:"
 )
 
 // outcomeLine is the line the program says of note n's outcome, and false
@@ -74,8 +83,8 @@ func outcomeLine(n *Note) (string, bool) {
 		}
 		return lineSent, true
 	case "failed":
-		if why, ok := notSentWhy[n.Reason]; ok {
-			return "Not sent: " + why, true
+		if line, ok := failedLines[n.Reason]; ok {
+			return line, true
 		}
 		return lineNotSent, true
 	case "unknown":
@@ -86,32 +95,45 @@ func outcomeLine(n *Note) (string, bool) {
 	return "", false
 }
 
-// outcomeLines is every line outcomeLine can give, each once, sorted.
+// outcomeLines is every line the program says, each once, sorted: each
+// line outcomeLine can give, and lineAway.
 func outcomeLines() []string {
-	lines := []string{lineSent, lineNotSent, lineUnknown}
+	lines := []string{lineSent, lineNotSent, lineUnknown, lineAway}
 	lines = slices.AppendSeq(lines, maps.Values(sentLines))
-	for why := range maps.Values(notSentWhy) {
-		lines = append(lines, "Not sent: "+why)
-	}
+	lines = slices.AppendSeq(lines, maps.Values(failedLines))
 	slices.Sort(lines)
 	return slices.Compact(lines)
 }
 
-// failReason is the reason code of a write Dispatch refused, or the
-// program's own check refused before the request: the ask edited, the ask
-// closed, or else refused. It sorts Dispatch's codes as speakableError does.
+// failReason is the reason code of a write that failed: a message
+// Dispatch keeps but could not deliver, the ask edited or closed (by
+// Dispatch's codes, refusalReason), or else refused, by Dispatch or by the
+// program's own check before the request.
 func failReason(err error) string {
+	if errors.Is(err, errUndelivered) {
+		return reasonUndelivered
+	}
 	var h *HTTPError
 	if errors.As(err, &h) {
-		switch {
-		case h.Code == "ASK_CLOSED":
-			return reasonClosed
-		case h.Code == "STALE_EDIT" || h.Code == "ASK_EDITED" || h.Code == "EDITED_AT_MISMATCH" ||
-			h.Status == 409 && strings.Contains(strings.ToLower(h.Code), "edit"):
-			return reasonEdited
+		if why := refusalReason(h); why != "" {
+			return why
 		}
 	}
 	return reasonRefused
+}
+
+// refusalReason is the one list of Dispatch's refusal codes the program
+// tells apart: reasonClosed for a closed ask, reasonEdited for an ask
+// changed since it was read, or "". failReason and speakableError use it.
+func refusalReason(h *HTTPError) string {
+	switch {
+	case h.Code == "ASK_CLOSED":
+		return reasonClosed
+	case h.Code == "STALE_EDIT" || h.Code == "ASK_EDITED" || h.Code == "EDITED_AT_MISMATCH" ||
+		h.Status == 409 && strings.Contains(strings.ToLower(h.Code), "edit"):
+		return reasonEdited
+	}
+	return ""
 }
 
 // errUndelivered marks a message Dispatch made and keeps but could not
@@ -340,4 +362,67 @@ func (c *Call) said(text string, until time.Time) {
 	defer c.mu.Unlock()
 	c.recentSaid = slices.DeleteFunc(c.recentSaid, func(s saidAt) bool { return time.Since(s.at) > 30*time.Second })
 	c.recentSaid = append(c.recentSaid, saidAt{text: text, at: until})
+}
+
+// sayAway queues lineAway before the line of note n, a note replayed to
+// the call, once a call: what follows came while no call was on.
+func (c *Call) sayAway(n *Note) {
+	c.lineMu.Lock()
+	said := c.awaySaid
+	c.awaySaid = true
+	c.lineMu.Unlock()
+	if !said {
+		c.sayOutcome(n, lineAway)
+	}
+}
+
+// loadNotes takes the notes no page acknowledged from the notes file
+// (FunctionsConfig.NotesPath), the newest maxPending of them, and goes on
+// from their ids. A file that cannot be read is logged, and none are kept.
+func (f *Functions) loadNotes() {
+	path := f.cfg.NotesPath
+	if path == "" {
+		return
+	}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+	var notes []Note
+	if err == nil {
+		err = json.Unmarshal(data, &notes)
+	}
+	if err != nil {
+		f.logf("phone: the notes Sami has not heard, in %s, are lost: %v", path, err)
+		return
+	}
+	if len(notes) > maxPending {
+		notes = notes[len(notes)-maxPending:]
+	}
+	for i := range notes {
+		if k, err := strconv.Atoi(strings.TrimPrefix(notes[i].ID, "n")); err == nil {
+			f.nNotes = max(f.nNotes, k)
+		}
+	}
+	f.pending = notes
+}
+
+// saveNotesLocked writes the notes no page acknowledged to the notes file,
+// whole, at each change: a note kept, or one acknowledged. The caller
+// holds f.mu.
+func (f *Functions) saveNotesLocked() {
+	path := f.cfg.NotesPath
+	if path == "" {
+		return
+	}
+	data, err := json.Marshal(f.pending)
+	if err == nil {
+		tmp := path + ".tmp"
+		if err = os.WriteFile(tmp, data, 0o600); err == nil {
+			err = os.Rename(tmp, path)
+		}
+	}
+	if err != nil {
+		f.logf("phone: keep the notes Sami has not heard in %s: %v", path, err)
+	}
 }

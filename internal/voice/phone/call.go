@@ -143,10 +143,12 @@ type Call struct {
 	saved      []voice.SeedTurn
 
 	// lines is the outcome lines that wait to play, in their notes' order,
-	// and linePlaying is set while playLines plays them (sayOutcome).
+	// and linePlaying is set while playLines plays them (sayOutcome);
+	// awaySaid once lineAway was queued (sayAway).
 	lineMu      sync.Mutex
 	lines       []outcomeSay
 	linePlaying bool
+	awaySaid    bool
 }
 
 type saidAt struct {
@@ -1012,8 +1014,16 @@ func (c *Call) onNote(n *Note) {
 	c.page(&pageMessage{Type: "note", Note: n})
 	c.sendQueue()
 	said := ""
-	if line, ok := outcomeLine(n); ok && c.sayOutcome(n, line) {
-		said = " The program says this to Sami itself now, in the words \"" + line + "\": do not say it again; answer what he asks of it."
+	if line, ok := outcomeLine(n); ok {
+		if n.Replayed {
+			c.sayAway(n)
+		}
+		if c.sayOutcome(n, line) {
+			said = " The program says this to Sami itself now, in the words \"" + line + "\": do not say it again; answer what he asks of it."
+			if n.Replayed {
+				said = " This came while no call was on." + said
+			}
+		}
 	}
 	tell := func(otherwise string) string {
 		if said != "" {

@@ -22,7 +22,8 @@
 //	ALLOWED_LOGINS        comma-separated logins tailscale serve may pass in
 //	VOICE_PATH_TOKEN      the secret first path segment
 //	PORT                  the port on 127.0.0.1 (default 8787)
-//	STATE_DIR             where the audit log goes (default: the working directory)
+//	STATE_DIR             where the audit log and the write outcomes Sami has not heard yet go
+//	                      (default: the working directory)
 //	POST_MODE             how a write leaves: confirm (default), only on Sami's spoken yes after he
 //	                      heard its proposal; or at-once, 8 s after he heard it unless he says undo
 package main
@@ -117,7 +118,7 @@ func run() error {
 	speakModel := dgagent.DefaultSpeakModel
 	outcomes := outcomeLines(deepgramKey, speakModel, logf)
 	functions := phone.NewFunctions(phone.FunctionsConfig{Set: set, Dispatch: d, GitHub: gh, Audit: audit, Mode: mode,
-		Outcomes: outcomes, Logf: logf})
+		Outcomes: outcomes, NotesPath: filepath.Join(stateDir, "inbox-voice-notes.json"), Logf: logf})
 
 	v, err := newVoice(deepgramKey, speakModel)
 	if err != nil {

@@ -18,9 +18,9 @@ import (
 // Note is something the functions learned outside a call: a write sent or
 // failed, a proposal dropped unheard in at-once mode, a write undone, or an
 // agent's reply. The call shows it on the page, says the outcome line of a
-// write's note (outcomeLine) and tells the engine. A failure's note
-// (failed, unknown) has an ID, and is kept until the live page acknowledges
-// it (Ack).
+// write's note (outcomeLine) and tells the engine. A write's outcome note
+// (sent, failed, unknown) has an ID, and is kept, also across a restart
+// (FunctionsConfig.NotesPath), until the live page acknowledges it (Ack).
 type Note struct {
 	ID    string `json:"id,omitempty"`
 	Kind  string `json:"kind"` // sent, failed, unknown, undone, agent_reply
@@ -34,9 +34,13 @@ type Note struct {
 	Write   string `json:"write,omitempty"`
 	Verdict string `json:"verdict,omitempty"`
 	// Reason is why a failed write was not sent, as a code: reasonEdited,
-	// reasonClosed, reasonRefused (queueDone, from Dispatch's answer) or
-	// reasonStopped; "" for a write that was never sent at all.
+	// reasonClosed, reasonRefused, reasonUndelivered (queueDone, from
+	// failReason) or reasonStopped; "" for a write that was never sent at
+	// all.
 	Reason string `json:"reason,omitempty"`
+	// Replayed is set on a kept note as Listen gives it to a new call: it
+	// came while no call was on, or before its page said it had it.
+	Replayed bool `json:"replayed,omitempty"`
 	// Detail is what the relay settled of a sent message's delivery.
 	Detail  string    `json:"detail,omitempty"`
 	Session string    `json:"session,omitempty"`
@@ -195,7 +199,8 @@ type callRef struct{ conv, id string }
 
 type callRefKey struct{}
 
-// maxPending bounds the failures kept until the page acknowledges them.
+// maxPending bounds the write outcome notes kept until the page
+// acknowledges them.
 const maxPending = 20
 
 // workersWait bounds Close's wait for the call workers.
@@ -220,7 +225,8 @@ type Functions struct {
 	// closing is set by Close: no worker starts, and nothing is proposed,
 	// from then on.
 	closing bool
-	// pending is each failure note the live page has not acknowledged yet.
+	// pending is each write outcome note the live page has not
+	// acknowledged yet, as the notes file keeps it (saveNotesLocked).
 	pending []Note
 	nNotes  int
 	refs    map[string]string // ask ref (a1) to ask id
@@ -255,6 +261,7 @@ func NewFunctions(cfg FunctionsConfig) *Functions {
 	if f.logf == nil {
 		f.logf = logf
 	}
+	f.loadNotes()
 	if f.cfg.ReplyPoll == 0 {
 		f.cfg.ReplyPoll = 10 * time.Second
 	}
@@ -604,9 +611,10 @@ func (f *Functions) cancel(conv, id string) (undone Pending, ok bool) {
 	return p, true
 }
 
-// Listen calls fn with each note until remove, first with each failure the
-// live page has not acknowledged (Ack): one no call was there to hear, or
-// whose page went before it said it had it.
+// Listen calls fn with each note until remove, first with each write
+// outcome note the live page has not acknowledged (Ack), marked Replayed:
+// one no call was there to hear, one from before a restart, or one whose
+// page went before it said it had it.
 func (f *Functions) Listen(fn func(*Note)) (remove func()) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -616,6 +624,7 @@ func (f *Functions) Listen(fn func(*Note)) (remove func()) {
 	if pending := slices.Clone(f.pending); len(pending) > 0 {
 		go func() {
 			for i := range pending {
+				pending[i].Replayed = true
 				fn(&pending[i])
 			}
 		}()
@@ -634,6 +643,7 @@ func (f *Functions) Ack(id string) {
 	for i := range f.pending {
 		if f.pending[i].ID == id {
 			f.pending = slices.Delete(f.pending, i, i+1)
+			f.saveNotesLocked()
 			return
 		}
 	}
@@ -644,15 +654,16 @@ func (f *Functions) note(n *Note) {
 		n.At = time.Now()
 	}
 	f.mu.Lock()
-	if n.Kind == "failed" || n.Kind == "unknown" {
+	if n.Kind == "sent" || n.Kind == "failed" || n.Kind == "unknown" {
 		// Kept until the live page says it has it: Sami hears of it on
-		// the next call when no page takes it now.
+		// the next call when no page takes it now, also after a restart.
 		f.nNotes++
 		n.ID = "n" + strconv.Itoa(f.nNotes)
 		f.pending = append(f.pending, *n)
 		if len(f.pending) > maxPending {
 			f.pending = f.pending[len(f.pending)-maxPending:]
 		}
+		f.saveNotesLocked()
 	}
 	listeners := make([]func(*Note), 0, len(f.listeners))
 	for _, fn := range f.listeners {
@@ -734,12 +745,13 @@ func speakableError(err error) string {
 	}
 	var h *HTTPError
 	if errors.As(err, &h) {
-		switch {
-		case h.Code == "ASK_CLOSED":
+		switch refusalReason(h) {
+		case reasonClosed:
 			return "the ask closed since it was read, so Dispatch refused it"
-		case h.Code == "STALE_EDIT" || h.Code == "ASK_EDITED" || h.Code == "EDITED_AT_MISMATCH" || h.Status == 409 && strings.Contains(strings.ToLower(h.Code), "edit"):
+		case reasonEdited:
 			return "the ask or a document it asks about changed since it was read, so Dispatch refused it"
-		case h.Status == 401 || h.Status == 403:
+		}
+		if h.Status == 401 || h.Status == 403 {
 			return "Dispatch refused the token (" + strconv.Itoa(h.Status) + " " + h.Code + ")"
 		}
 		return "Dispatch refused it (" + strconv.Itoa(h.Status) + " " + h.Code + ")"
@@ -1462,7 +1474,7 @@ func (f *Functions) message(ctx context.Context, call *tools.Call, delivery stri
 			f.mu.Lock()
 			w.Made = sent.ID
 			f.mu.Unlock()
-			return fmt.Errorf("%w: Dispatch keeps the message, but it could not reach the session: %s", errNotSent, cut(Plain(sent.Error), 200))
+			return undelivered(cut(Plain(sent.Error), 200))
 		case "queued":
 			settled = "the session is not running now: it gets the message when it runs again"
 		case "sent", "accepted":
