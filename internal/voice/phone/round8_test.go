@@ -362,13 +362,37 @@ const (
 
 // r8Watch is a call on a fake voice whose outcome lines play on a page that
 // plays in real time, with the functions of the stand-in s in confirm mode;
-// a yes counts as soon as Sami heard the proposal.
+// a plain yes counts with no timing, as these tests have no microphone
+// audio (yesUntimed).
 func r8Watch(t *testing.T, s *propStandIn) (*Call, *fakeConv, *Functions, *outPage) {
 	t.Helper()
 	f := r7Functions(t, s, PostConfirm, propWait, outMade(t), "")
-	f.onsetWait = 0
+	f.audioWait, f.yesUntimed = 0, true
 	c, conv, pg := outCall(t, f)
 	return c, conv, f, pg
+}
+
+// r8Proposal has Sami ask, in a call whose outcome lines play (every line
+// made), for an answer on the hosted query service ask, and the voice say
+// its proposal in one fragment, delivered confirmed; it returns once the
+// call took the proposal as heard to its end, with the call, its
+// conversation, the functions and the act.
+func r8Proposal(t *testing.T) (c *Call, conv *fakeConv, f *Functions, id string) {
+	t.Helper()
+	f = outFunctions(t, outMade(t))
+	c, conv, _ = outCall(t, f)
+	r6Inbox(t, conv)
+	propUtter(t, c, conv, "Answer the hosted query service ask with option two.")
+	conv.call("c2", "answer_ask", `{"ask":"a1","option":"2"}`)
+	r := conv.answer(t, "c2")
+	sentence := propSentence(r)
+	if sentence == "" {
+		t.Fatalf("answer_ask = %+v, want a proposal", r)
+	}
+	conv.events <- voice.TalkEvent{Kind: voice.Said, Speech: 1, Fragment: "y1", Text: sentence}
+	conv.events <- voice.TalkEvent{Kind: voice.Delivered, Speech: 1, Fragments: []string{"y1"}, Outcome: voice.OutcomeConfirmed, At: time.Now()}
+	waitFor(t, "Sami to hear the proposal", func() bool { p, ok := f.proposalOf(c.fc.key); return ok && p.heard })
+	return c, conv, f, actOf(r)
 }
 
 // r8PlayedAt is when line began to play, once it did.
@@ -475,7 +499,7 @@ func TestANoWithNothingWaitingIsAnswered(t *testing.T) {
 	})
 	t.Run("control: a proposal heard", func(t *testing.T) {
 		t.Parallel()
-		c, conv, f, id, _ := r7Proposal(t)
+		c, conv, f, id := r8Proposal(t)
 		propUtter(t, c, conv, "No, not yet.")
 		waitFor(t, "control: the no to drop the proposal", func() bool { return f.ActState(id) == StateDropped })
 		if heard := outHeard(t, f.cfg.Audit, lineNotSent); heard["heard"] != true {

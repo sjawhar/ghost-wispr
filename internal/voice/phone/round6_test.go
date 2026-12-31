@@ -233,35 +233,6 @@ func TestAYesToAProposalThatHoldsYesCommitsIt(t *testing.T) {
 	}
 }
 
-// TestAYesBegunBeforeTheEndCommitsNothing fails if a "Yes." whose turn
-// began (UserSpeechStarted) before the proposal's last fragment was
-// confirmed played commits it: the echo of its words, or a yes to part of
-// it (Sol's fifth review). The control: the proposal again, heard to its
-// end, and a turn begun after it send it.
-func TestAYesBegunBeforeTheEndCommitsNothing(t *testing.T) {
-	s := newPropStandIn()
-	c, conv, _ := propCall(t, s, propWait)
-	r6Inbox(t, conv)
-	propUtter(t, c, conv, "Answer the nightly rollout checklist with option two.")
-	conv.call("c2", "answer_ask", `{"ask":"a2","option":"2"}`)
-	sentence := propSentence(conv.answer(t, "c2"))
-	conv.events <- voice.TalkEvent{Kind: voice.SpeechStarted, Speech: 1}
-	conv.events <- voice.TalkEvent{Kind: voice.Said, Speech: 1, Fragment: "t1", Text: sentence}
-	conv.events <- voice.TalkEvent{Kind: voice.UserSpeechStarted}
-	conv.events <- voice.TalkEvent{Kind: voice.Delivered, Speech: 1, Fragments: []string{"t1"}, Outcome: voice.OutcomeConfirmed}
-	conv.events <- voice.TalkEvent{Kind: voice.SpeechEnded, Speech: 1}
-	r6Piece(t, c, conv, "Yes.")
-	time.Sleep(propQuiet)
-	if got := s.answers(); len(got) != 0 {
-		t.Fatalf("a yes whose turn began while the proposal played sent %+v", got)
-	}
-	propUtter(t, c, conv, "Answer the nightly rollout checklist with option two.")
-	conv.call("c3", "answer_ask", `{"ask":"a2","option":"2"}`)
-	r6Play(conv, 2, propSentence(conv.answer(t, "c3")))
-	propUtter(t, c, conv, "Yes.")
-	waitFor(t, "the answer to a yes begun after the end", func() bool { return len(s.answers()) == 1 })
-}
-
 // TestAProposalIsDroppedWhenTheVoiceSpeaksAgain fails if a yes commits a
 // proposal after the voice said more after it: a question in a later
 // speech, or words after the proposal in its own speech (Sol's fifth

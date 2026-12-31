@@ -223,8 +223,12 @@ type Functions struct {
 	handlers map[string]handler
 	queue    *Queue
 	logf     func(string, ...any)
-	// onsetWait is onsetWindow; tests whose yes comes at once set it to 0.
-	onsetWait time.Duration
+	// audioWait is audioWindow, the audio window before the input latency
+	// the page reports (Call.windowLocked). yesUntimed has a plain yes
+	// commit with no timing at all: tests whose yes comes at once, with no
+	// microphone audio, set them to 0 and true.
+	audioWait  time.Duration
+	yesUntimed bool
 	// workers counts the call workers running (Go); Close waits for them.
 	workers sync.WaitGroup
 
@@ -268,7 +272,7 @@ func NewFunctions(cfg FunctionsConfig) *Functions {
 	f := &Functions{
 		cfg: cfg, mode: cfg.Mode, handlers: map[string]handler{}, convs: map[string]*registry{"": newRegistry()},
 		refs: map[string]string{}, ids: map[string]string{}, snaps: map[string]askSnap{}, seen: map[string]bool{}, listeners: map[int]func(*Note){},
-		undos: map[string]undoRecord{}, logf: cfg.Logf, onsetWait: onsetWindow,
+		undos: map[string]undoRecord{}, logf: cfg.Logf, audioWait: audioWindow,
 	}
 	if f.logf == nil {
 		f.logf = logf

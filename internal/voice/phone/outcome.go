@@ -2,6 +2,7 @@ package phone
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -289,14 +290,19 @@ const lineLead = 250 * time.Millisecond
 
 // outcomeSay is one line to play: the note's act, kind and write kind, and
 // its id, which the line heard to its end settles (Heard); "" for lineAway.
-// heard, if set, takes when the line was heard to its end (sayAgain). skip,
-// if set, is asked when the line comes up to play: a reason it gives skips
-// it (a turn the voice answered while the line waited: watchFired).
+// skip, if set, is asked when the line comes up to play: a reason it gives
+// skips it (a turn the voice answered while the line waited: watchFired; a
+// line that asks again whose proposal no longer waits: sayAgain). The line
+// that asks Sami to say yes again (sayAgain) sets the rest: heard takes
+// when the line was heard to its end, and when the page played its last
+// loud audio (lineAudible; zero when it cannot tell); failed takes why it
+// ended before it was heard to its end, while the call is up.
 type outcomeSay struct {
 	act, kind, write, line, id string
 	pcm                        []byte
-	heard                      func(time.Time)
 	skip                       func() string
+	heard                      func(end, audible time.Time)
+	failed                     func(why string)
 }
 
 // sayOutcome queues line, the outcome of note n, to play after the lines
@@ -378,25 +384,76 @@ func (c *Call) playLine(say *outcomeSay) {
 	c.disarmWatch()
 	c.cfg.Audit.Write("", "outcome_played", map[string]any{"act": say.act, "line": say.line, "kind": say.kind, "write": say.write,
 		"at": start.UTC(), "ms": length.Milliseconds()})
-	c.said(say.line, start.Add(length+speakerHold))
+	c.said(say, start.Add(length+speakerHold))
 	pb := c.out.Begin(audio.InputChime, "outcome "+say.act)
 	err := pb.WriteAll(c.ctx, pcm, audio.AudioFormat{SampleRate: SpeakerRate, Channels: 1, Encoding: audio.EncodingPCM16})
 	if err == nil {
 		err = pb.WaitSettled(c.ctx, samples)
 	}
 	end := time.Now()
-	c.said(say.line, end)
+	c.said(say, end)
 	fields := map[string]any{"act": say.act, "line": say.line, "heard": err == nil, "played_ms": pb.Played().Milliseconds(),
 		"took_ms": end.Sub(start).Milliseconds()}
+	why := ""
 	if err != nil {
-		fields["why"] = c.unheard(err)
+		why = c.unheard(err)
+		fields["why"] = why
 	} else if say.id != "" {
 		c.cfg.Functions.Heard(say.id)
 	}
 	c.cfg.Audit.Write("", "outcome_heard", fields)
-	if err == nil && say.heard != nil {
-		say.heard(end)
+	switch {
+	case err == nil && say.heard != nil:
+		say.heard(end, c.lineAudible(pb, say.pcm, lead))
+	case err != nil && say.failed != nil && c.ctx.Err() == nil:
+		say.failed(why)
 	}
+}
+
+// lineAudible is when the page reported it had played the last loud audio
+// of a line, pcm, that pb played after lead frames of silence: the stream
+// took the frame that holds the line's last loud frame (loudEnd) at a time
+// (Playback.SampleTaken), the speaker's play order had queued to a place by
+// then (Speaker.queuedAt), and the page's first report at or past that
+// place came (Speaker.audibleAt). It is zero when a step cannot tell.
+func (c *Call) lineAudible(pb *audio.Playback, pcm []byte, lead int) time.Time {
+	last := loudEnd(pcm)
+	if last == 0 {
+		return time.Time{}
+	}
+	at, _, ok := pb.SampleTaken(int64(lead + last - 1))
+	if !ok {
+		return time.Time{}
+	}
+	pos, ok := c.speaker.queuedAt(at)
+	if !ok {
+		return time.Time{}
+	}
+	heard, ok := c.speaker.audibleAt(pos)
+	if !ok {
+		return time.Time{}
+	}
+	return heard
+}
+
+// loudEnd is where, in frames, the last loud window of pcm (PCM16 at
+// SpeakerRate, in windows of speakerLoudWindow from its start; the last may
+// be shorter) ends: 0 when none is loud (speakerLoudDB).
+func loudEnd(pcm []byte) int {
+	n := len(pcm) / 2
+	end := 0
+	for from := 0; from < n; from += speakerLoudWindow {
+		to := min(from+speakerLoudWindow, n)
+		var sum float64
+		for i := from; i < to; i++ {
+			v := float64(int16(binary.LittleEndian.Uint16(pcm[2*i:])))
+			sum += v * v
+		}
+		if levelDB(sum, to-from) > speakerLoudDB {
+			end = to
+		}
+	}
+	return end
 }
 
 // unheard is why a line ended before the page played it all.
@@ -411,12 +468,13 @@ func (c *Call) unheard(err error) string {
 	}
 }
 
-// said puts text, which the program says, in the echo record until until.
-func (c *Call) said(text string, until time.Time) {
+// said puts say's line, which the program says, in the echo record until
+// until, with the act and the kind it is of.
+func (c *Call) said(say *outcomeSay, until time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.recentSaid = slices.DeleteFunc(c.recentSaid, func(s saidAt) bool { return time.Since(s.at) > 30*time.Second })
-	c.recentSaid = append(c.recentSaid, saidAt{text: text, at: until})
+	c.recentSaid = append(c.recentSaid, saidAt{text: say.line, act: say.act, kind: say.kind, at: until})
 }
 
 // sayAway queues lineAway before the line of note n, a note replayed to

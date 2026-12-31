@@ -19,97 +19,108 @@ import (
 // claim names is checked with its own verdict. Their helpers start with
 // r7.
 
-// r7Window is the yes window (onsetWindow: 393 to 691 ms from the start of
-// Sami's speech to the page's flush, over 9 barge-in runs of three live
-// sets on 2026-12-31, and a margin) and 100 ms more: a turn whose onset the
-// engine reports this long after the end it follows began after it.
-const r7Window = onsetWindow + 100*time.Millisecond
-
 // r7Again is the line the program says when it cannot tell that a yes
 // began after the proposal's end.
 const r7Again = "Say yes again to send it."
 
-// r7Proposal has Sami ask, in a call whose outcome lines play (every line
-// made), for an answer on the hosted query service ask, and the voice say
-// its proposal in one fragment, delivered confirmed at the time it
-// returns; it returns once the call took the proposal as heard to its
-// end, with the call, its conversation, the functions and the act.
-func r7Proposal(t *testing.T) (c *Call, conv *fakeConv, f *Functions, id string, delivered time.Time) {
-	t.Helper()
-	f = outFunctions(t, outMade(t))
-	c, conv, _ = outCall(t, f)
-	r6Inbox(t, conv)
-	propUtter(t, c, conv, "Answer the hosted query service ask with option two.")
-	conv.call("c2", "answer_ask", `{"ask":"a1","option":"2"}`)
-	r := conv.answer(t, "c2")
-	sentence := propSentence(r)
-	if sentence == "" {
-		t.Fatalf("answer_ask = %+v, want a proposal", r)
-	}
-	conv.events <- voice.TalkEvent{Kind: voice.Said, Speech: 1, Fragment: "y1", Text: sentence}
-	delivered = time.Now()
-	conv.events <- voice.TalkEvent{Kind: voice.Delivered, Speech: 1, Fragments: []string{"y1"}, Outcome: voice.OutcomeConfirmed, At: delivered}
-	waitFor(t, "Sami to hear the proposal", func() bool { p, ok := f.proposalOf(c.fc.key); return ok && p.heard })
-	return c, conv, f, actOf(r), delivered
-}
-
-// r7Yes has Sami say "Yes." in a turn whose start the engine reported at
-// onset (no report when onset is zero), and returns once the call took it.
-func r7Yes(t *testing.T, c *Call, conv *fakeConv, onset time.Time) {
-	t.Helper()
-	if !onset.IsZero() {
-		conv.events <- voice.TalkEvent{Kind: voice.UserSpeechStarted, At: onset}
-	}
-	r6Piece(t, c, conv, "Yes.")
-}
-
 // TestAYesThatMayHaveBegunBeforeTheEndAsksAgain fails if a plain yes whose
-// onset, by the engine's time, is not at least the window after the
-// proposal was heard to its end commits it or drops it (Sol's sixth review:
-// the call ordered the onset by when it took the report, so a yes begun in
-// the proposal's tail, reported after the delivery settled, committed it):
-// an onset before the last frame reported after its delivery, an onset
-// inside the window, and a yes with no onset must each leave the proposal
-// waiting while the program says "Say yes again to send it." through its
-// outcome lines. Then a second yes whose onset is the window after that
-// line ended, inside the line's echo window, must commit it: the line holds
-// "yes", and the second yes is Sami's, not its echo. The control: an onset
-// the window after the end commits on the first yes, and no line plays.
+// speech run, in the page's microphone audio, did not begin the audio
+// window (300 ms) after the page reported it played the proposal's last
+// loud audio commits it or drops it (Sol's seventh review: the engine's
+// report that Sami began to speak comes any time after he began, so a yes
+// begun in the proposal's tail, reported late, committed it): a run begun
+// before that end, a run begun inside the window, no run, a run whose
+// frames paused after the end, and a run begun before a loud tail ended
+// must each leave the proposal waiting while the program says "Say yes
+// again to send it." through its outcome lines, though the engine reports
+// each turn began 950 ms after the delivery. Then a second yes whose run
+// began 500 ms after that line's last loud audio, inside the line's echo
+// window, must commit it. The control: a run begun 350 ms after the end
+// commits on the first yes, though the engine reports it 300 ms late,
+// inside the old 900 ms window; no line plays, and the onset audit holds
+// the end, the run and the window.
 func TestAYesThatMayHaveBegunBeforeTheEndAsksAgain(t *testing.T) {
+	const ms = time.Millisecond
 	for _, tc := range []struct {
-		name  string
-		onset func(delivered time.Time) time.Time
-		asks  bool
+		name   string
+		before bool          // the run begins 60 ms before the end
+		at     time.Duration // else it begins this long after the end, for 400 ms (0: no run)
+		hold   bool          // the microphone sends nothing from the end to 600 ms after it
+		loud   bool          // the speech is loud for 500 ms after the end
+		asks   bool
 	}{
-		{"an onset before the last frame, reported after its delivery", func(d time.Time) time.Time { return d.Add(-200 * time.Millisecond) }, true},
-		{"an onset inside the window", func(d time.Time) time.Time { return d.Add(300 * time.Millisecond) }, true},
-		{"no onset", func(time.Time) time.Time { return time.Time{} }, true},
-		{"control: an onset after the end and the window", func(time.Time) time.Time {
-			time.Sleep(r7Window)
-			return time.Now()
-		}, false},
+		{name: "a run begun 60 ms before the end", before: true, asks: true},
+		{name: "a run begun 250 ms after the end, inside the window", at: 250 * ms, asks: true},
+		{name: "no run", asks: true},
+		{name: "a run whose frames paused after the end", at: 350 * ms, hold: true, asks: true},
+		{name: "a run begun before a loud tail ended", at: 350 * ms, loud: true, asks: true},
+		{name: "control: a run begun 350 ms after the end", at: 350 * ms},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			c, conv, f, id, delivered := r7Proposal(t)
-			r7Yes(t, c, conv, tc.onset(delivered))
+			f := outFunctions(t, outMade(t))
+			c, conv, pg := r7cCall(t, f)
+			m := r7cListen(t, c)
+			var run, spoke time.Time
+			play := r7cPlay{loudTail: tc.loud}
+			if tc.before {
+				play.beforeEnd = func() {
+					s0 := time.Now()
+					run, spoke = s0.Add(40*ms), s0.Add(440*ms)
+					m.say(t, run, 400*ms)
+					time.Sleep(time.Until(s0.Add(100 * ms)))
+				}
+			}
+			play.atEnd = func(e1 time.Time) {
+				if tc.hold {
+					m.hold(e1.Add(600 * ms))
+				}
+				if tc.at > 0 {
+					run, spoke = e1.Add(tc.at), e1.Add(tc.at+400*ms)
+					m.say(t, run, 400*ms)
+				}
+			}
+			id, e0, e1, delivered := r7cProposal(t, c, conv, pg, f, play)
+			engine := delivered.Add(950 * ms)
+			if !tc.asks {
+				engine = run.Add(300 * ms)
+			}
+			second := m.when(r7cPlayed(c, r7cQueued(c)+r7cLine), 500*ms, 400*ms)
+			r7cYes(t, c, conv, engine, spoke)
 			if !tc.asks {
 				waitFor(t, "control: the yes to send the answer", func() bool { return f.ActState(id) == StateSent })
 				if n := len(outEvents(f.cfg.Audit, "outcome_played", r7Again)); n != 0 {
 					t.Errorf("control: the line %q played %d times after a yes the window after the end", r7Again, n)
 				}
+				var onset map[string]any
+				for _, e := range f.cfg.Audit.Events() {
+					if e.Event == "onset" && e.Fields["text"] == "Yes." {
+						onset = e.Fields
+					}
+				}
+				end, _ := onset["end"].(time.Time)
+				start, _ := onset["run_start"].(time.Time)
+				at, _ := onset["engine_at"].(time.Time)
+				switch {
+				case end.Before(e0) || end.After(e1):
+					t.Errorf("control: the onset audit's end is %v; want the page's report, between %v and %v (%v)", end, e0, e1, onset)
+				case start.Sub(end) < 300*ms || start.Sub(run).Abs() > 100*ms:
+					t.Errorf("control: the run starts %v after the end, %v from Sami's speech; want 300 ms or more, within 100 ms (%v)", start.Sub(end), start.Sub(run), onset)
+				case onset["runs"] != 1 || onset["window_ms"] != int64(300) || onset["decision"] != "a yes commits" || !at.Equal(engine):
+					t.Errorf("control: the onset audit is %v; want one run, a 300 ms window, the engine's time and a commit", onset)
+				}
 				return
 			}
 			time.Sleep(propQuiet)
 			if st := f.ActState(id); st != StateProposed {
-				t.Fatalf("after a yes whose onset is not the window after the end, the proposal is %s; want it still waiting, neither sent nor dropped", st)
+				t.Fatalf("after a yes whose run did not begin the window after the end, the proposal is %s; want it still waiting, neither sent nor dropped", st)
 			}
 			if heard := outHeard(t, f.cfg.Audit, r7Again); heard["heard"] != true {
 				t.Fatalf("the line %q did not play to its end: %v", r7Again, heard)
 			}
-			time.Sleep(r7Window)
-			r7Yes(t, c, conv, time.Now())
-			waitFor(t, "the second yes, the window after the line, to send the answer", func() bool { return f.ActState(id) == StateSent })
+			at := r7cWait(t, "the line to play its last loud audio", second)
+			r7cYes(t, c, conv, at.Add(800*ms), at.Add(900*ms))
+			waitFor(t, "the second yes, 500 ms after the line, to send the answer", func() bool { return f.ActState(id) == StateSent })
 		})
 	}
 }
