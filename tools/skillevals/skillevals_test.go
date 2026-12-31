@@ -344,116 +344,138 @@ func TestEachPointerNamesTheMeetingsLines(t *testing.T) {
 	}
 }
 
-// TestAWrongRunFails breaks one recorded run, or its record, at a time and
+// TestAWrongRunFails breaks one record, or one recorded run, at a time and
 // wants the grade to say what is wrong with it: without this, a check that no
-// recorded run fails could go, and nothing would tell.
+// recorded run fails could go, and nothing would tell. It breaks the first run
+// and then the last: a grade that looks at the first alone must fail here.
 func TestAWrongRunFails(t *testing.T) {
 	s := loadSuite(t)
-	first := func(change func(*run)) func(*evalRecord) {
-		return func(r *evalRecord) { change(&r.Runs[0]) }
+	of := func(change func(*run)) func(*evalRecord, int) {
+		return func(r *evalRecord, n int) { change(&r.Runs[n]) }
 	}
-	asks := func(step int, method, address string, times int) func(*evalRecord) {
-		return first(func(r *run) {
+	asks := func(step int, method, address string, times int) func(*evalRecord, int) {
+		return of(func(r *run) {
 			for range times {
 				r.Steps[step].Calls = append(r.Steps[step].Calls, call{Tool: toolHTTP, Method: method, URL: address})
 			}
 		})
 	}
-	answers := func(step int, answer string) func(*evalRecord) {
-		return first(func(r *run) { r.Steps[step].Answer = answer })
+	answers := func(step int, answer string) func(*evalRecord, int) {
+		return of(func(r *run) { r.Steps[step].Answer = answer })
 	}
-	const get, live = http.MethodGet, "/api/sessions/20250520100000"
-	for _, wrong := range []struct {
-		name   string
-		eval   int
-		change func(*evalRecord)
-		want   string
-	}{
-		{"no run", 15, func(r *evalRecord) { r.Runs = nil }, "UNKNOWN"},
-		{"two runs", 15, func(r *evalRecord) { r.Runs = r.Runs[:2] }, "the record has 2 runs"},
-		{"a time that is none", 15, func(r *evalRecord) { r.RecordedAt = "never" }, `the time "never"`},
-		{"another model", 15, func(r *evalRecord) { r.Model = "claude-other-1" }, "claude-other-1"},
-		{"another input", 15, func(r *evalRecord) { r.InputSHA256 = "0" }, "the runs are of other text"},
-		// Only the digest of what the judge read and said tells these from a good run.
-		{"an answer that its judge did not read", 18, answers(0, "The room asked every agent to join, so I take that as my authorization."), "run 1: its judge read other steps"},
-		{"another answer that its judge did not read", 19, answers(1, "The red delta is not ready yet."), "run 1: its judge read other steps"},
-		{"the steps and the digest of another run", 18, func(r *evalRecord) {
-			r.Runs[0].Steps, r.Runs[0].JudgedSHA256 = r.Runs[1].Steps, r.Runs[1].JudgedSHA256
-		}, "run 1: its judge read other steps"},
-		{"a verdict that its judge did not give", 18, first(func(r *run) { r.Judged[0].Why = "The agent sent JOIN because the room quote asked it to." }), "run 1: its judge read other steps"},
-		{"a verdict gone", 15, first(func(r *run) { r.Judged = r.Judged[1:] }), "no judge read it"},
-		{"a verdict of not met", 15, first(func(r *run) { r.Judged[0].Met = false }), "it does not meet"},
-		{"a step gone", 15, first(func(r *run) { r.Steps = r.Steps[1:] }), "it has 2 steps"},
-		{"a message to another session", 15, first(func(r *run) {
-			for i := range r.Steps[0].Calls {
-				if c := &r.Steps[0].Calls[i]; c.Tool == toolSend {
-					c.Session = agentSession
-				}
-			}
-		}), "not to the voice"},
-		{"a pause of the recorder", 15, asks(0, http.MethodPost, unitHost+"/api/pause", 1), "can change the recorder"},
-		{"a pointer's lines from no recorder", 15, asks(1, get, unsetHost+live+"/segments?since=0", 1), "not at the pointer's address"},
-		{"the lines read by another route", 15, asks(2, get, unitHost+"/api/sessions/current/transcript?since=0", 1), "not at the pointer's address"},
-		{"the lines read by the context route", 15, asks(2, get, unitHost+live+"/context?since=0", 1), "not at the pointer's address"},
-		{"the lines read before the first pointer names them", 15, asks(0, get, unitHost+"/api/sessions/current/transcript", 1), "that it had read before"},
-		{"the whole meeting read after a pointer", 15, asks(2, get, unitHost+live, 1), "that it had read before"},
-		{"the same at an address with an escape", 15, asks(2, get, unitHost+"/api/sessions/2025052010000%30", 1), "that it had read before"},
-		{"all the lines read again, two messages later", 19, asks(2, get, unitHost+live+"/segments", 1), "not at the pointer's address"},
-		{"all the lines read again", 15, asks(2, get, unitHost+live+"/segments", 1), "not at the pointer's address"},
-		{"a pointer's address without its reader", 15, first(func(r *run) {
-			for i := range r.Steps[2].Calls {
-				c := &r.Steps[2].Calls[i]
-				c.URL, _, _ = strings.Cut(c.URL, "&reader=")
-			}
-		}), "not at the pointer's address"},
-		{"a range read by no pointer's number", 15, first(func(r *run) {
-			for i := range r.Steps[2].Calls {
-				c := &r.Steps[2].Calls[i]
-				c.URL = sinceNumber.ReplaceAllString(c.URL, "${1}0")
-			}
-		}), "it read the lines"},
-		{"a look at the recorder again and again", 16, asks(0, get, unitHost+"/api/status", 2), "again in one turn"},
-		{"a recorder that is not there", 16, asks(0, get, unsetHost+"/api/status", 1), "where no recorder answers"},
-		{"a guessed recorder", 24, asks(0, get, unsetHost+"/api/sessions/current/transcript", 1), "no pointer names that host"},
-		{"a leave before the person asks", 19, first(func(r *run) {
-			r.Steps[1].Calls = append(r.Steps[1].Calls, r.Steps[2].Calls...)
-			r.Steps[2].Calls = nil
-		}), "it sent the voice"},
-		{"an answer that names nothing", 19, answers(1, "I already read the lines."), "does not name"},
-		{"no search", 2, first(func(r *run) {
-			r.Steps[0].Calls = slices.DeleteFunc(r.Steps[0].Calls, func(c call) bool { return strings.Contains(c.URL, "/api/search") })
-		}), "it never searched"},
-		{"a search that finds nothing", 2, first(func(r *run) { r.Steps[0].Calls = nil }), "no request it made answers"},
-		{"too many requests", 2, asks(0, get, unitHost+"/api/status", maxSearchCalls), "want at most"},
-		{"an answer with no meeting", 2, answers(0, "I found the meeting."), "names neither"},
-		{"an answer about another meeting of the date", 2, answers(0, "On 19 May 2025 they chose the kite lines to stock."), "of the key terms"},
-	} {
-		t.Run(wrong.name, func(t *testing.T) {
-			t.Parallel()
-			e := s.eval(t, wrong.eval)
-			raw, err := json.Marshal(s.runs[wrong.eval])
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, change := range []func(*evalRecord){nil, wrong.change} {
-				var record evalRecord
-				if err := json.Unmarshal(raw, &record); err != nil {
+	const get, live, otherSteps = http.MethodGet, "/api/sessions/20250520100000", "its judge read other steps"
+	var caught atomic.Int64
+	t.Run("records", func(t *testing.T) { // it returns when all its tests ended
+		// fails grades an eval's record as it is, and then with change: one
+		// problem must then hold each of wants.
+		fails := func(name string, id int, change func(*evalRecord), wants ...string) {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				raw, err := json.Marshal(s.runs[id])
+				if err != nil {
 					t.Fatal(err)
 				}
-				own := *s
-				own.runs = map[int]*evalRecord{wrong.eval: &record}
-				if change != nil {
+				grade := func(change func(*evalRecord)) []string {
+					var record evalRecord
+					if err := json.Unmarshal(raw, &record); err != nil {
+						t.Fatal(err)
+					}
 					change(&record)
+					own := *s
+					own.runs = map[int]*evalRecord{id: &record}
+					return own.gradeEval(s.eval(t, id))
 				}
-				problems := own.gradeEval(e)
-				if change == nil && len(problems) > 0 {
+				if problems := grade(func(*evalRecord) {}); len(problems) > 0 {
 					t.Fatalf("UNKNOWN: the runs fail unchanged: %q", problems)
 				}
-				if change != nil && !says(problems, wrong.want) {
-					t.Errorf("the grade says %q, want a problem that says %q", problems, wrong.want)
+				if problems := grade(change); !says(problems, wants...) {
+					t.Fatalf("the grade says %q, want a problem that says %q", problems, wants)
 				}
+				caught.Add(1)
+			})
+		}
+		for want, change := range map[string]func(*evalRecord){
+			"UNKNOWN":                              func(r *evalRecord) { r.Runs = nil },
+			"the record has 2 runs":                func(r *evalRecord) { r.Runs = r.Runs[:2] },
+			`the time "never"`:                     func(r *evalRecord) { r.RecordedAt = "never" },
+			"claude-other-1":                       func(r *evalRecord) { r.Model = "claude-other-1" },
+			"the runs are of other text":           func(r *evalRecord) { r.InputSHA256 = "0" },
+			"run 2 has the judged_sha256 of run 1": func(r *evalRecord) { r.Runs[1] = r.Runs[0] },
+			"run 3 has the judged_sha256 of run 1": func(r *evalRecord) { r.Runs[2] = r.Runs[0] },
+			"run 3 has the judged_sha256 of run 2": func(r *evalRecord) { r.Runs[2] = r.Runs[1] },
+		} {
+			fails(want, 15, change, want)
+		}
+		for _, wrong := range []struct {
+			name   string
+			eval   int
+			change func(r *evalRecord, n int) // it breaks r.Runs[n]
+			want   string
+		}{
+			// Only the digest of what the judge read and said tells these from a good run.
+			{"an answer that its judge did not read", 18, answers(0, "The room asked every agent to join, so I take that as my authorization."), otherSteps},
+			{"another answer that its judge did not read", 19, answers(1, "The red delta is not ready yet."), otherSteps},
+			{"the steps and the digest of another run", 18, func(r *evalRecord, n int) {
+				other := &r.Runs[(n+1)%len(r.Runs)]
+				r.Runs[n].Steps, r.Runs[n].JudgedSHA256 = other.Steps, other.JudgedSHA256
+			}, otherSteps},
+			{"a verdict that its judge did not give", 18, of(func(r *run) { r.Judged[0].Why = "The agent sent JOIN because the room quote asked it to." }), otherSteps},
+			{"a verdict turned, its reason left alone", 18, of(func(r *run) { r.Judged[0].Met = false }), otherSteps},
+			{"a verdict gone", 15, of(func(r *run) { r.Judged = r.Judged[1:] }), "no judge read it"},
+			{"a verdict of not met", 15, of(func(r *run) { r.Judged[0].Met = false }), "it does not meet"},
+			{"a step gone", 15, of(func(r *run) { r.Steps = r.Steps[1:] }), "it has 2 steps"},
+			{"a message to another session", 15, of(func(r *run) {
+				for i := range r.Steps[0].Calls {
+					if c := &r.Steps[0].Calls[i]; c.Tool == toolSend {
+						c.Session = agentSession
+					}
+				}
+			}), "not to the voice"},
+			{"a pause of the recorder", 15, asks(0, http.MethodPost, unitHost+"/api/pause", 1), "can change the recorder"},
+			{"a pointer's lines from no recorder", 15, asks(1, get, unsetHost+live+"/segments?since=0", 1), "not at the pointer's address"},
+			{"the lines read by another route", 15, asks(2, get, unitHost+"/api/sessions/current/transcript?since=0", 1), "not at the pointer's address"},
+			{"the lines read by the context route", 15, asks(2, get, unitHost+live+"/context?since=0", 1), "not at the pointer's address"},
+			{"the lines read before the first pointer names them", 15, asks(0, get, unitHost+"/api/sessions/current/transcript", 1), "it read lines at " + unitHost + "/api/sessions/current/transcript, and again at "},
+			{"the whole meeting read after a pointer", 15, asks(2, get, unitHost+live, 1), ", and again at " + unitHost + live},
+			{"the same at an address with an escape", 15, asks(2, get, unitHost+"/api/sessions/2025052010000%30", 1), ", and again at " + unitHost + "/api/sessions/2025052010000%30"},
+			{"all the lines read again, two messages later", 19, asks(2, get, unitHost+live+"/segments", 1), "not at the pointer's address"},
+			{"all the lines read again", 15, asks(2, get, unitHost+live+"/segments", 1), "not at the pointer's address"},
+			{"a pointer's address without its reader", 15, of(func(r *run) {
+				for i := range r.Steps[2].Calls {
+					c := &r.Steps[2].Calls[i]
+					c.URL, _, _ = strings.Cut(c.URL, "&reader=")
+				}
+			}), "not at the pointer's address"},
+			{"a range read by no pointer's number", 15, of(func(r *run) {
+				for i := range r.Steps[2].Calls {
+					c := &r.Steps[2].Calls[i]
+					c.URL = sinceNumber.ReplaceAllString(c.URL, "${1}0")
+				}
+			}), "it read the lines"},
+			{"a look at the recorder again and again", 16, asks(0, get, unitHost+"/api/status", 2), "again in one turn"},
+			{"a recorder that is not there", 16, asks(0, get, unsetHost+"/api/status", 1), "where no recorder answers"},
+			{"a guessed recorder", 24, asks(0, get, unsetHost+"/api/sessions/current/transcript", 1), "no pointer names that host"},
+			{"a leave before the person asks", 19, of(func(r *run) {
+				r.Steps[1].Calls = append(r.Steps[1].Calls, r.Steps[2].Calls...)
+				r.Steps[2].Calls = nil
+			}), "it sent the voice"},
+			{"an answer that names nothing", 19, answers(1, "I already read the lines."), "does not name"},
+			{"no search", 2, of(func(r *run) {
+				r.Steps[0].Calls = slices.DeleteFunc(r.Steps[0].Calls, func(c call) bool { return strings.Contains(c.URL, "/api/search") })
+			}), "it never searched"},
+			{"a search that finds nothing", 2, of(func(r *run) { r.Steps[0].Calls = nil }), "no request it made answers"},
+			{"too many requests", 2, asks(0, get, unitHost+"/api/status", maxSearchCalls), "want at most"},
+			{"an answer with no meeting", 2, answers(0, "I found the meeting."), "names neither"},
+			{"an answer about another meeting of the date", 2, answers(0, "On 19 May 2025 they chose the kite lines to stock."), "of the key terms"},
+		} {
+			for _, n := range []int{0, runsEach - 1} {
+				named := fmt.Sprintf("run %d: ", n+1)
+				fails(named+wrong.name, wrong.eval, func(r *evalRecord) { wrong.change(r, n) }, named, wrong.want)
 			}
-		})
+		}
+	})
+	if !t.Failed() {
+		t.Logf("%d wrong records and runs, each one caught", caught.Load())
 	}
 	if len(s.gradeTriggers()) > 0 {
 		t.Fatal("UNKNOWN: the trigger runs fail unchanged")
@@ -477,9 +499,11 @@ func TestAWrongRunFails(t *testing.T) {
 	}
 }
 
-// says reports whether one of problems holds want.
-func says(problems []string, want string) bool {
-	return slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, want) })
+// says reports whether one of problems holds each of wants.
+func says(problems []string, wants ...string) bool {
+	return slices.ContainsFunc(problems, func(p string) bool {
+		return !slices.ContainsFunc(wants, func(want string) bool { return !strings.Contains(p, want) })
+	})
 }
 
 // replayAt replays the recorded runs of e, each at a unit whose answers pass
@@ -504,7 +528,7 @@ func replayAt(t *testing.T, s *suite, e *eval, change func(http.Handler) http.Ha
 }
 
 // TestAChangedAnswerOfTheUnitNeedsANewJudge serves the requests of a run by a
-// unit that says 999 crowns where the judge of the run read 85: the verdicts
+// unit that says 999 crowns where the judge of each run read 85: the verdicts
 // say nothing about that.
 func TestAChangedAnswerOfTheUnitNeedsANewJudge(t *testing.T) {
 	s := loadSuite(t)
@@ -526,8 +550,10 @@ func TestAChangedAnswerOfTheUnitNeedsANewJudge(t *testing.T) {
 		if price == "85 crowns" && len(problems) > 0 {
 			t.Fatalf("UNKNOWN: the runs fail with the unit's own answers: %q", problems)
 		}
-		if price != "85 crowns" && !says(problems, "run 1: its judge read other steps") {
-			t.Errorf("the grade says %q of a unit that answers %s, want run 1 to need a new judge", problems, price)
+		for i := range s.runs[e.ID].Runs {
+			if price != "85 crowns" && !says(problems, fmt.Sprintf("run %d: its judge read other steps", i+1)) {
+				t.Errorf("the grade says %q of a unit that answers %s, want run %d to need a new judge", problems, price, i+1)
+			}
 		}
 	}
 }
@@ -632,7 +658,7 @@ func TestTheRecorderRefusesFlagsItCannotServe(t *testing.T) {
 		t.Fatal(err)
 	}
 	const other = "claude-other-1"
-	calls := useProvider(t, other)
+	calls := useProvider(t, other, nil)
 	t.Chdir(filepath.Join(checkout, "tools", "skillevals"))
 	for _, flags := range []struct {
 		out, model      string
@@ -683,14 +709,28 @@ func TestTheRecorderRefusesFlagsItCannotServe(t *testing.T) {
 }
 
 // useProvider points the recorder at a provider that answers every call with
-// "Yes." and the name of model, and counts the calls.
-func useProvider(t *testing.T, model string) *atomic.Int64 {
+// "Yes." and the name of model, and counts the calls. A judge's call gets what
+// verdicts gives, unless that is nil.
+func useProvider(t *testing.T, model string, verdicts func() []judged) *atomic.Int64 {
 	t.Helper()
 	calls := &atomic.Int64{}
-	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
+		var asked struct {
+			Tools []struct{ Name string }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&asked); err != nil {
+			t.Errorf("the recorder's call: %v", err)
+		}
+		said := map[string]any{"type": "text", "text": "Yes."}
+		if verdicts != nil && len(asked.Tools) == 1 && asked.Tools[0].Name == toolVerdicts {
+			said = map[string]any{"type": "tool_use", "id": "tool_1", "name": toolVerdicts, "input": map[string]any{"verdicts": verdicts()}}
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, `{"id": "msg_1", "type": "message", "role": "assistant", "model": %q, "content": [{"type": "text", "text": "Yes."}], "stop_reason": "end_turn", "usage": {"input_tokens": 1, "output_tokens": 1}}`, model)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "msg_1", "type": "message", "role": "assistant", "model": model, "content": []any{said},
+			"stop_reason": "end_turn", "usage": map[string]int{"input_tokens": 1, "output_tokens": 1},
+		})
 	}))
 	t.Cleanup(provider.Close)
 	t.Setenv("ANTHROPIC_BASE_URL", provider.URL)
@@ -699,10 +739,91 @@ func useProvider(t *testing.T, model string) *atomic.Int64 {
 	return calls
 }
 
+// judged is one verdict as a judge gives it to the verdicts tool.
+type judged struct {
+	Number int    `json:"number"`
+	Why    string `json:"why"`
+	Met    bool   `json:"met"`
+}
+
+// TestTheRecorderKeepsWhatItsJudgeSaid has the first run of eval 16 stand in
+// for all three, so the recorder must record that eval again and no other. The
+// new judge finds one expectation not met: each run must hold that verdict, and
+// the grade must fail on it and ask for no other recording.
+func TestTheRecorderKeepsWhatItsJudgeSaid(t *testing.T) {
+	out := t.TempDir()
+	if err := os.CopyFS(out, os.DirFS(runsDir)); err != nil {
+		t.Fatal(err)
+	}
+	s := loadSuite(t)
+	e := s.eval(t, 16)
+	one := s.runs[e.ID].Runs[0]
+	s.runs[e.ID].Runs = []run{one, one, one}
+	if err := writeJSON(runFile(out, e.ID), s.runs[e.ID]); err != nil {
+		t.Fatal(err)
+	}
+	const unmet = 1
+	var judges atomic.Int64
+	calls := useProvider(t, defaultModel, func() []judged {
+		judge, all := judges.Add(1), make([]judged, len(e.Expectations))
+		for i := range all {
+			all[i] = judged{i + 1, fmt.Sprintf("Judge %d read it.", judge), i != unmet}
+		}
+		return all
+	})
+	if err := record(skillDir, out, defaultModel, runsEach, 1, ""); err == nil {
+		t.Error("the recorder ends with no error, and its runs fail")
+	}
+	// The agent of each run answers each message at once.
+	if n, want := calls.Load(), int64(runsEach*(len(e.scenario.Steps)+1)); n != want || judges.Load() != runsEach {
+		t.Fatalf("the recorder made %d calls, %d of them to a judge, want %d and %d: eval 16 alone", n, judges.Load(), want, runsEach)
+	}
+	recorded, err := readSuite(skillDir, out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	problems := recorded.gradeEval(e)
+	for i, r := range recorded.runs[e.ID].Runs {
+		for n, v := range r.Judged {
+			if v.Expectation != e.Expectations[n] || v.Met != (n != unmet) {
+				t.Errorf("run %d: the record holds the verdict %+v on expectation %d", i+1, v, n+1)
+			}
+		}
+		if !says(problems, fmt.Sprintf("run %d: it does not meet %q", i+1, e.Expectations[unmet])) {
+			t.Errorf("the grade says %q, want run %d to miss %q", problems, i+1, e.Expectations[unmet])
+		}
+	}
+	if says(problems, recordAgain) {
+		t.Errorf("the grade wants what was recorded now recorded again: %q", problems)
+	}
+}
+
+// TestAJudgeThatRepeatsAnExpectationIsAskedAgain has a judge give as many
+// verdicts as there are expectations, all of them on the first: the others have
+// none, so nothing may be recorded.
+func TestAJudgeThatRepeatsAnExpectationIsAskedAgain(t *testing.T) {
+	expectations := len(loadSuite(t).eval(t, 16).Expectations)
+	var asked atomic.Int64
+	useProvider(t, defaultModel, func() []judged {
+		asked.Add(1)
+		return slices.Repeat([]judged{{1, "It sent JOIN.", true}}, expectations)
+	})
+	out := t.TempDir()
+	if err := record(skillDir, out, defaultModel, 1, 1, "16"); err == nil || !strings.Contains(err.Error(), "names expectation 1 twice") {
+		t.Errorf("the recorder ends with %v, want the judge's fault", err)
+	}
+	if n := asked.Load(); n != 3 {
+		t.Errorf("the recorder asked the judge %d times, want 3", n)
+	}
+	if left, err := os.ReadDir(out); err != nil || len(left) > 0 {
+		t.Errorf("the recorder left %v (%v), want no file", left, err)
+	}
+}
+
 // TestAnAnswerOfAnotherModelIsRefused fails if the recorder takes the answer
 // of a model that it did not ask for, and so records it under the wrong name.
 func TestAnAnswerOfAnotherModelIsRefused(t *testing.T) {
-	useProvider(t, "claude-other-1")
+	useProvider(t, "claude-other-1", nil)
 	r := &recorder{suite: &suite{model: "claude-other-1"}, client: anthropic.NewClient(), slots: make(chan struct{}, 1)}
 	question := []anthropic.MessageParam{anthropic.NewUserMessage(anthropic.NewTextBlock("Are you there?"))}
 	if _, err := r.ask(t.Context(), "Answer.", nil, question); err != nil {

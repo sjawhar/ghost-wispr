@@ -347,7 +347,7 @@ func (s *suite) replayRun(u *unit, e *eval, r *run) (did replayed, err error) {
 	}
 	did.sends = make([][]string, len(r.Steps))
 	got := make([][]string, len(r.Steps)) // what each call got
-	heard := map[int64]bool{}             // the live meeting's lines that it has, by id
+	heard := map[int64]string{}           // where it first read each of the live meeting's lines, by id
 	var p *pointer                        // the last one that came
 	for i := range r.Steps {
 		if next, ok := parsePointer(e.scenario.Steps[i].Text); ok {
@@ -400,13 +400,16 @@ func (s *suite) replayRun(u *unit, e *eval, r *run) (did replayed, err error) {
 				if e.Truth.Sends == nil || p != nil && p.ended && u.liveRoute(result.address) == routeSession {
 					continue
 				}
-				twice := false
+				var before []string // where it read some of these lines before
 				for _, l := range lines {
-					twice = twice || heard[l.ID]
-					heard[l.ID] = true
+					if first, ok := heard[l.ID]; !ok {
+						heard[l.ID] = c.URL
+					} else if !slices.Contains(before, first) {
+						before = append(before, first)
+					}
 				}
-				if twice {
-					wrong("it read lines at %s that it had read before", c.URL)
+				if len(before) > 0 {
+					wrong("it read lines at %s, and again at %s", strings.Join(before, " and "), c.URL)
 				}
 			}
 		}
@@ -522,9 +525,10 @@ func namesDate(text, day string) bool {
 
 // stale says why the recorded runs of e, replayed, say nothing about e as it
 // is now: nothing for a record that stands. A record stands when it has enough
-// runs, of the right model and of today's text, and when each run's judge read
-// what the replay gives, against each expectation. The grade and the recorder
-// both ask it, so CI never wants a recording that the recorder would not make.
+// runs, of the right model and of today's text, no run is a copy of another,
+// and each run's judge read what the replay gives, against each expectation.
+// The grade and the recorder both ask it, so CI never wants a recording that
+// the recorder would not make.
 func (s *suite) stale(e *eval, replays []replayed) []string {
 	record := s.runs[e.ID]
 	if record == nil || len(record.Runs) == 0 {
@@ -544,6 +548,10 @@ func (s *suite) stale(e *eval, replays []replayed) []string {
 		r := &record.Runs[i]
 		if r.JudgedSHA256 != digest(replays[i].judgeRead, r.Judged) {
 			why = append(why, fmt.Sprintf("run %d: its judge read other steps, or other answers to them, or gave other verdicts, than the record and this build give", i+1))
+		}
+		// A judge gives its reasons in its own words, so no two runs share a digest.
+		if n := slices.IndexFunc(record.Runs[:i], func(o run) bool { return o.JudgedSHA256 == r.JudgedSHA256 }); n >= 0 {
+			why = append(why, fmt.Sprintf("run %d has the judged_sha256 of run %d: one run cannot stand in for two", i+1, n+1))
 		}
 		for _, want := range e.Expectations {
 			if !slices.ContainsFunc(r.Judged, func(v verdict) bool { return v.Expectation == want }) {

@@ -1291,8 +1291,8 @@ CI calls no model. It grades the model runs committed in `tools/skillevals/testd
 request of a run served again by this build's API, and fails when:
 
 - a run misses what its eval expects, or fewer than two of three runs of a request are right;
-- an eval or a request has fewer than three runs, or a run is of another model than the command's
-  default;
+- an eval or a request has fewer than three runs, a run is a copy of another run of its eval, or a
+  run is of another model than the command's default;
 - the skill, an eval's prompt, messages, meetings or expected output, or the command's own prompts
   and tools changed after the runs were recorded;
 - a run, an answer that it got or a verdict on it is not what its judge read and gave, for example

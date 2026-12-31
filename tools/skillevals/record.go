@@ -249,7 +249,7 @@ func (r *recorder) runEval(ctx context.Context, e *eval, out *run) error {
 		out.Steps = append(out.Steps, st)
 	}
 	seen := judgeReads(e, out.Steps, got)
-	// A model can answer without the verdicts tool, or leave an expectation out.
+	// A model can answer without the verdicts tool, or not name each expectation once.
 	for range 3 {
 		if out.Judged, err = r.judge(ctx, e, seen); err == nil {
 			out.JudgedSHA256 = digest(seen, out.Judged)
@@ -366,10 +366,15 @@ func (r *recorder) judge(ctx context.Context, e *eval, seen string) ([]verdict, 
 		}
 	}
 	var judged []verdict
+	named := make([]bool, len(e.Expectations))
 	for _, v := range given.Verdicts {
 		if v.Number < 1 || v.Number > len(e.Expectations) {
 			return nil, fmt.Errorf("the judge names expectation %d of %d", v.Number, len(e.Expectations))
 		}
+		if named[v.Number-1] {
+			return nil, fmt.Errorf("the judge names expectation %d twice", v.Number)
+		}
+		named[v.Number-1] = true
 		judged = append(judged, verdict{Expectation: e.Expectations[v.Number-1], Met: v.Met, Why: v.Why})
 	}
 	if len(judged) != len(e.Expectations) {
