@@ -110,17 +110,24 @@ func (q *Queue) startTimer(p *Pending, d time.Duration) {
 // was queued. send runs once, wait after Add (at once for 0), unless Undo
 // cancels it before. After Flush has begun, Add refuses.
 func (q *Queue) Add(act, kind, askID, title, summary, call string, wait time.Duration, send func(context.Context) error) (Pending, error) {
+	return q.add(&Pending{Act: act, Kind: kind, AskID: askID, Title: title, Summary: summary, Call: call}, wait, send)
+}
+
+// add queues send as the write seed describes (its act, kind, verdict,
+// ask, title, summary and call), as Add does.
+func (q *Queue) add(seed *Pending, wait time.Duration, send func(context.Context) error) (Pending, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.closed {
 		return Pending{}, ErrQueueClosed
 	}
 	q.n++
+	act := seed.Act
 	if act == "" {
 		act = "q" + strconv.Itoa(q.n)
 	}
-	p := &Pending{Act: act, Kind: kind, AskID: askID, Title: title, Summary: summary, Call: call, At: q.now(),
-		State: StateQueued, send: send, key: uuid.NewString()}
+	p := &Pending{Act: act, Kind: seed.Kind, Verdict: seed.Verdict, AskID: seed.AskID, Title: seed.Title, Summary: seed.Summary,
+		Call: seed.Call, At: q.now(), State: StateQueued, send: send, key: uuid.NewString()}
 	q.items = append(q.items, p)
 	q.startTimer(p, max(wait, 0))
 	return *p, nil
@@ -247,12 +254,15 @@ func (q *Queue) Items() []Pending {
 // flushWaitAll bounds Flush's wait for the sends in flight.
 const flushWaitAll = queueSendWait + 2*time.Second
 
-// Flush sends every write still queued now, as at shutdown: in at-once
-// mode Sami was told each would be sent, and only his undo cancels one; in
-// confirm mode he said yes to it. It returns when every send has ended,
-// its own and those a timer already started, or after flushWaitAll. Add
-// refuses from its start: admission is closed before the queue drains.
-func (q *Queue) Flush() {
+// Flush drains the queue as the program stops, and returns the writes it
+// cancelled. Admission closes first: Add refuses from its start. A write
+// whose undo time has not ended (its Due is still to come) is cancelled,
+// never sent: Sami was told he could stop it until then, and the stop
+// must not take that time from him. A write already due is sent now, if
+// its timer has not started its send. Flush returns when every send has
+// ended, its own and those a timer already started, or after
+// flushWaitAll.
+func (q *Queue) Flush() []Pending {
 	q.mu.Lock()
 	q.closed = true
 	type due struct {
@@ -260,8 +270,16 @@ func (q *Queue) Flush() {
 		gen int
 	}
 	var all []due
+	var cancelled []Pending
+	now := q.now()
 	for _, item := range q.items {
-		if item.State == StateQueued && item.timer.Stop() {
+		switch {
+		case item.State != StateQueued:
+		case item.Due.After(now):
+			item.timer.Stop()
+			item.State = StateCancelled
+			cancelled = append(cancelled, *item)
+		case item.timer.Stop():
 			all = append(all, due{item, item.gen})
 		}
 	}
@@ -280,6 +298,7 @@ func (q *Queue) Flush() {
 	for q.inFlight() && time.Now().Before(end) {
 		time.Sleep(20 * time.Millisecond)
 	}
+	return cancelled
 }
 
 // inFlight reports whether a write is still queued or being sent.

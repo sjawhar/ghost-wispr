@@ -440,7 +440,7 @@ var errNoReceipt = errors.New("the answer does not show the write made")
 // Sami: Dispatch refuses the answer at once if the ask changed since (409
 // ASK_EDITED; a new version of any document an approval holds moves it) or
 // closed (409 ASK_CLOSED). The answer must come back as the ask, answered
-// with the labels sent; any other answer is errNoReceipt.
+// with the labels and the text sent; any other answer is errNoReceipt.
 func (d *Dispatch) Answer(ctx context.Context, askID string, selected []string, text string, expectedEditedAt *string) error {
 	if !safeID(askID) {
 		return fmt.Errorf("%w: an ask id is letters, digits and dashes", errNotSent)
@@ -458,12 +458,12 @@ func (d *Dispatch) Answer(ctx context.Context, askID string, selected []string, 
 	if err := d.call(ctx, http.MethodPost, "answer", "/api/v1/asks/"+askID+"/answer", body, &got); err != nil {
 		return err
 	}
-	return answered(&got, askID, selected)
+	return answered(&got, askID, selected, text)
 }
 
 // answered checks the answer route's receipt: ask askID, answered, with
-// the labels sent.
-func answered(a *Ask, askID string, selected []string) error {
+// the labels sent and, when it gives the answer's text, the text sent.
+func answered(a *Ask, askID string, selected []string, text string) error {
 	switch {
 	case a.ID != askID:
 		return fmt.Errorf("%w: it names ask %q", errNoReceipt, a.ID)
@@ -477,6 +477,9 @@ func answered(a *Ask, askID string, selected []string) error {
 	slices.Sort(want)
 	if !slices.Equal(got, want) {
 		return fmt.Errorf("%w: it holds the choice %q, not %q", errNoReceipt, a.Answer.Selected, selected)
+	}
+	if a.Answer.Text != nil && *a.Answer.Text != text {
+		return fmt.Errorf("%w: it holds other text than was sent", errNoReceipt)
 	}
 	return nil
 }
@@ -494,20 +497,25 @@ func (d *Dispatch) Decline(ctx context.Context, askID, note string) error {
 }
 
 // Comment comments on an issue as the token's person and returns the
-// comment's id.
+// comment's id. An answer that gives the comment's body must give the body
+// sent; any other is errNoReceipt.
 func (d *Dispatch) Comment(ctx context.Context, key, body string) (string, error) {
 	key = strings.ToUpper(strings.TrimSpace(key))
 	if !issueKey(key) {
 		return "", fmt.Errorf("%w: an issue key is a project key, a dash and a number", errNotSent)
 	}
 	var answer struct {
-		ID string `json:"id"`
+		ID   string `json:"id"`
+		Body string `json:"body"`
 	}
 	if err := d.call(ctx, http.MethodPost, "comment", "/api/v1/issues/"+key+"/comments", map[string]string{"body": body}, &answer); err != nil {
 		return "", err
 	}
-	if answer.ID == "" {
+	switch {
+	case answer.ID == "":
 		return "", fmt.Errorf("%w: POST comment: the answer has no id", errNoReceipt)
+	case answer.Body != "" && answer.Body != body:
+		return "", fmt.Errorf("%w: POST comment: the answer holds another body than was sent", errNoReceipt)
 	}
 	return answer.ID, nil
 }
@@ -522,7 +530,9 @@ func (d *Dispatch) DeleteComment(ctx context.Context, id string) error {
 
 // SendToAgent sends a session a message as the token's person, with the
 // delivery mode btw (a side question), aside or steer, and returns the
-// message's id and its delivery as the relay settled it.
+// message's id and its delivery as the relay settled it. An answer that
+// gives the message's body must give the body sent; any other is
+// errNoReceipt.
 func (d *Dispatch) SendToAgent(ctx context.Context, session, body, delivery, inReplyTo string) (MessageSent, error) {
 	if !safeID(session) {
 		return MessageSent{}, fmt.Errorf("%w: a session id is letters, digits and dashes", errNotSent)
@@ -538,9 +548,11 @@ func (d *Dispatch) SendToAgent(ctx context.Context, session, body, delivery, inR
 	}
 	var answer struct {
 		ID         string        `json:"id"`
+		Body       string        `json:"body"`
 		Deliveries []deliveryOut `json:"deliveries"`
 		Message    struct {
 			ID         string        `json:"id"`
+			Body       string        `json:"body"`
 			Deliveries []deliveryOut `json:"deliveries"`
 		} `json:"message"`
 	}
@@ -548,12 +560,15 @@ func (d *Dispatch) SendToAgent(ctx context.Context, session, body, delivery, inR
 		return MessageSent{}, err
 	}
 	out := MessageSent{ID: answer.ID}
-	deliveries := answer.Deliveries
+	deliveries, sent := answer.Deliveries, answer.Body
 	if out.ID == "" {
-		out.ID, deliveries = answer.Message.ID, answer.Message.Deliveries
+		out.ID, deliveries, sent = answer.Message.ID, answer.Message.Deliveries, answer.Message.Body
 	}
-	if out.ID == "" {
+	switch {
+	case out.ID == "":
 		return MessageSent{}, fmt.Errorf("%w: POST message: the answer has no id", errNoReceipt)
+	case sent != "" && sent != body:
+		return MessageSent{}, fmt.Errorf("%w: POST message: the answer holds another body than was sent", errNoReceipt)
 	}
 	// The latest attempt is the one the relay settled now.
 	latest := -1

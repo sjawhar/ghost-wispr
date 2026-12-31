@@ -231,6 +231,86 @@ func claimKinds(text string) []string {
 	return kinds
 }
 
+// claimVerdictWords are the words that name a review's verdict in a claim.
+var claimVerdictWords = []struct {
+	re      *regexp.Regexp
+	verdict string
+}{
+	{regexp.MustCompile(`\b(?:approv|sign(?:ed)? off)`), verdictApprove},
+	{regexp.MustCompile(`\b(?:changes|reject|sent it back)`), verdictChanges},
+}
+
+// claimVerdicts are the review verdicts a claim speaks of, by its words:
+// "I approved it" claims an approval, "changes requested" a request for
+// changes; none for a claim that names no verdict.
+func claimVerdicts(text string) []string {
+	t := norm(text)
+	var out []string
+	for _, v := range claimVerdictWords {
+		if v.re.MatchString(t) {
+			out = append(out, v.verdict)
+		}
+	}
+	return out
+}
+
+// undoLead and undoTail are the words a plain spoken undo may begin and
+// end with besides its own.
+var (
+	undoLead = map[string]bool{"no": true, "stop": true, "wait": true, "please": true, "oh": true, "oops": true, "hey": true}
+	undoTail = map[string]bool{"please": true, "now": true}
+)
+
+// plainUndos are the whole requests a plain spoken undo is, as norm
+// gives them.
+var plainUndos = map[string]bool{
+	"undo": true, "undo that": true, "undo it": true, "undo this": true,
+	"cancel": true, "cancel that": true, "cancel it": true, "cancel this": true,
+	"dont send": true, "do not send": true,
+	"dont send it": true, "dont send that": true, "dont send this": true,
+	"do not send it": true, "do not send that": true, "do not send this": true,
+	"dont do it": true, "dont do that": true, "do not do it": true, "do not do that": true,
+}
+
+// plainUndo reports whether text is a plain request to take back the
+// newest write, and nothing else: "Undo.", "No, cancel that.", "Don't send
+// it." A question, or words that name a write ("undo the comment"), is
+// not one: the voice's undo call takes those.
+func plainUndo(text string) bool {
+	if strings.Contains(text, "?") {
+		return false
+	}
+	toks := strings.Fields(norm(text))
+	for len(toks) > 0 && undoLead[toks[0]] {
+		toks = toks[1:]
+	}
+	for len(toks) > 0 && undoTail[toks[len(toks)-1]] {
+		toks = toks[:len(toks)-1]
+	}
+	return plainUndos[strings.Join(toks, " ")]
+}
+
+// lineEcho reports whether heard is words of one of lines, the program's
+// own spoken lines, in order and with nothing else: such a transcript is
+// the line come back through the microphone, at any length. The echo check
+// (echoOf) judges two words or more, and a program line can be one word
+// ("Sent.").
+func lineEcho(heard string, lines []string) bool {
+	h := wordsOf(heard)
+	if len(h) == 0 {
+		return false
+	}
+	for _, l := range lines {
+		w := wordsOf(l)
+		for k := 0; k+len(h) <= len(w); k++ {
+			if slices.Equal(w[k:k+len(h)], h) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // echoNegations are words that turn what the voice said around: heard
 // words that hold one the voice did not say are Sami's, never its echo.
 var echoNegations = map[string]bool{"dont": true, "doesnt": true, "didnt": true, "wont": true, "cant": true, "shouldnt": true,
@@ -282,20 +362,20 @@ func echoOf(heard, said string) (echo bool, share float64) {
 // played, so they are not compared for its echo.
 const echoRunesPerSecond = 18
 
-// echoReportLag is how much more than its last report the page may have
-// played: it reports every 50 ms, over the network.
-const echoReportLag = 250 * time.Millisecond
-
 // echoRunes is how many characters of a speech's text frames of its audio,
-// played, can hold.
+// played, can hold: none when none played. Nothing is added for what the
+// page may have played since its last report: a word counts only once the
+// reports show its audio played (Sol's finding 15).
 func echoRunes(frames int64) int {
 	played := time.Duration(max(frames, 0)) * time.Second / SpeakerRate
-	return int((played + echoReportLag).Seconds() * echoRunesPerSecond)
+	return int(played.Seconds() * echoRunesPerSecond)
 }
 
-// echoPrefix is the words of text that begin within its first n
-// characters (all of a word that n cuts), and n less the characters text
-// has: what is left of n for the text that follows it.
+// echoPrefix is the whole words of text (letters, digits and apostrophes)
+// that end within its first n characters, with the marks between them,
+// and n less the characters text has: what is left of n for the text that
+// follows it. A word that n cuts is left out: what played of it is not
+// the word.
 func echoPrefix(text string, n int) (prefix string, left int) {
 	runes := utf8.RuneCountInString(text)
 	left = n - runes
@@ -305,18 +385,19 @@ func echoPrefix(text string, n int) (prefix string, left int) {
 	case n >= runes:
 		return text, left
 	}
-	i := 0
-	for at := range text {
-		if i == n {
-			end := strings.IndexFunc(text[at:], unicode.IsSpace)
-			if end < 0 {
-				return text, left
-			}
-			return text[:at+end], left
+	end, i, inWord := 0, 0, false
+	for at, r := range text {
+		if i > n {
+			break
 		}
+		word := unicode.IsLetter(r) || unicode.IsDigit(r) || r == '\'' || r == '’'
+		if inWord && !word {
+			end = at
+		}
+		inWord = word
 		i++
 	}
-	return text, left
+	return text[:end], left
 }
 
 // stopwords are words too common to name an ask by.

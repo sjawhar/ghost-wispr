@@ -104,8 +104,10 @@ type askSnap struct {
 	Read bool
 	// Title, Question, IssueKey and Session (its author's) are what the ask
 	// is named by: a claim names it by them (NamedAsks), and a comment's or
-	// a message's proposal names its target by the title.
-	Title, Question, IssueKey, Session string
+	// a message's proposal names its target by the title. Agent is the
+	// title of the session that asked it, if a session did: a message's
+	// proposal names the agent by it.
+	Title, Question, IssueKey, Session, Agent string
 }
 
 // names are what Sami's words, and the voice's, name the ask by: its
@@ -238,9 +240,10 @@ type Functions struct {
 	acts     []*act
 	nActs    int
 	proposed *act
-	// undos is each utterance of Sami's that made an undo call, and when:
-	// one utterance makes one undo.
-	undos     map[string]time.Time
+	// undos is each utterance of Sami's that made an undo (his spoken undo,
+	// or the voice's undo call), with when and what it did: one utterance
+	// makes one undo.
+	undos     map[string]undoRecord
 	replies   []Note
 	seen      map[string]bool // reply ids already noted
 	listeners map[int]func(*Note)
@@ -256,7 +259,7 @@ func NewFunctions(cfg FunctionsConfig) *Functions {
 	f := &Functions{
 		cfg: cfg, mode: cfg.Mode, handlers: map[string]handler{}, convs: map[string]*registry{"": newRegistry()},
 		refs: map[string]string{}, ids: map[string]string{}, snaps: map[string]askSnap{}, seen: map[string]bool{}, listeners: map[int]func(*Note){},
-		undos: map[string]time.Time{}, logf: cfg.Logf,
+		undos: map[string]undoRecord{}, logf: cfg.Logf,
 	}
 	if f.logf == nil {
 		f.logf = logf
@@ -377,7 +380,7 @@ func (f *Functions) register() {
 		add("ask_agent", "Propose a question to an agent session as Sami: a side question, whose reply comes later as a note. target is the session id, from read_ask's asked_by_session. text is what he asked to ask: draft it only from his words."+leaves, schema(`"target":{"type":"string","description":"The session id"},"text":{"type":"string"}`, `"target","text"`), true, f.askAgent)
 		add("tell_agent", "Propose a message to an agent session that directs its work, as Sami. target is the session id, from read_ask's asked_by_session. text is what he asked to tell it: draft it only from his words."+leaves, schema(`"target":{"type":"string","description":"The session id"},"text":{"type":"string"}`, `"target","text"`), true, f.tellAgent)
 		add("agent_replies", "Read the replies agents sent to the messages Sami sent from this voice.", json.RawMessage(noArgs), false, f.agentReplies)
-		add("undo", "Take back one write, once per request of Sami's. Leave act empty for his newest write, in any state; give act (w1, w2, … from a write's result) only when he names an older write. A proposal not sent yet is dropped, and a write in its undo time cancelled, at once. A sent comment or message is taken back through a new proposal to delete or withdraw it, which you say word for word like any other. A sent answer or review cannot be taken back. Tell Sami the line its result gives.", schema(`"act":{"type":"string","description":"The act of the write Sami names, from its result (w1, w2, …); empty for his newest write"}`, ``), true, f.undo)
+		add("undo", "Take back one write, once per request of Sami's. When Sami says only \"undo\", \"cancel that\" or \"don't send it\", the program has already taken back his newest write itself and tells you so: call this only for other wording. Leave act empty for his newest write, in any state; give act (w1, w2, … from a write's result) only when he names an older write. A proposal not sent yet is dropped at once, and of the writes in their undo time only the newest can be cancelled by voice: an older one is cancelled with its undo button on the screen. A sent comment or message is taken back through a new proposal to delete or withdraw it, which you say word for word like any other. A sent answer or review cannot be taken back. Tell Sami the line its result gives.", schema(`"act":{"type":"string","description":"The act of the write Sami names, from its result (w1, w2, …); empty for his newest write"}`, ``), true, f.undo)
 	}
 	if f.cfg.GitHub != nil {
 		add("github_pull", "Read a GitHub pull request: title, state, body, each reviewer's latest verdict and words, and its checks with the failing ones. repo is owner/name.", schema(`"repo":{"type":"string"},"number":{"type":"integer","minimum":1}`, `"repo","number"`), false, f.githubPull)
@@ -608,7 +611,14 @@ func (f *Functions) cancel(conv, id string) (undone Pending, ok bool) {
 		return Pending{}, false
 	}
 	f.cfg.Audit.Write(id, "undone", map[string]any{"act": p.Act, "kind": p.Kind, "ask": p.AskID, "title": p.Title, "by": "cancel"})
+	f.note(undoneNote(&p, "its function call was withdrawn"))
 	return p, true
+}
+
+// undoneNote is the note of write p, cancelled in its undo time, for why:
+// the page and the call's outcome line tell Sami it was not sent.
+func undoneNote(p *Pending, why string) *Note {
+	return &Note{Kind: "undone", Act: p.Act, Ask: p.AskID, Title: p.Title, Text: p.Summary + ": not sent: " + why}
 }
 
 // Listen calls fn with each note until remove, first with each write
@@ -680,10 +690,13 @@ func (f *Functions) note(n *Note) {
 
 // Close stops the functions as the program stops: admission of new call
 // workers and proposals closes, the workers running end (main cancelled
-// their calls) or workersWait passes, the proposal still waiting is
+// their calls) or workersWait passes, and the proposal still waiting is
 // dropped (only Sami's yes, or in at-once mode his having heard it, sends
-// one), then the writes the queue holds are sent, as Sami was told they
-// would be, each outcome audited, and the reply watch stops.
+// one). Then the queue drains (Queue.Flush): a write still in its undo time
+// is cancelled, never sent, since the stop must not take from Sami the
+// time he was told he had to stop it, and its failure note says so; a
+// write already due, or being sent, goes out and its outcome is audited.
+// Then the reply watch stops.
 func (f *Functions) Close() {
 	f.mu.Lock()
 	f.closing = true
@@ -696,7 +709,7 @@ func (f *Functions) Close() {
 	select {
 	case <-done:
 	case <-time.After(workersWait):
-		f.logf("phone: call workers still run after %v; the queue is sent without them", workersWait)
+		f.logf("phone: call workers still run after %v; the queue is drained without them", workersWait)
 	}
 	f.mu.Lock()
 	var n *Note
@@ -707,7 +720,13 @@ func (f *Functions) Close() {
 	if n != nil {
 		f.note(n)
 	}
-	f.queue.Flush()
+	cancelled := f.queue.Flush()
+	for i := range cancelled {
+		p := &cancelled[i]
+		f.cfg.Audit.Write(p.Call, "cancelled_shutdown", map[string]any{"act": p.Act, "kind": p.Kind, "ask": p.AskID, "title": p.Title, "summary": p.Summary})
+		f.note(&Note{Kind: "failed", Act: p.Act, Ask: p.AskID, Title: p.Title, Reason: reasonStopped,
+			Text: p.Summary + ": not sent: the voice stopped before the undo time ended"})
+	}
 	f.stop()
 }
 
@@ -890,6 +909,9 @@ func (f *Functions) brief(a *Ask, questionMax int, full bool) askBrief {
 	f.mu.Lock()
 	ref := f.refOfLocked(a.ID)
 	snap := askSnap{EditedAt: a.EditedAt, Title: Plain(a.Title()), Question: Plain(a.Question), IssueKey: strings.ToUpper(a.IssueKey), Session: a.AuthorSession()}
+	if a.Author != nil && a.Author.Origin != nil && snap.Session != "" {
+		snap.Agent = Plain(a.Author.Origin.SessionTitle)
+	}
 	for _, o := range a.Options {
 		snap.Labels = append(snap.Labels, o.Label)
 	}
@@ -1202,21 +1224,30 @@ func (f *Functions) answerAsk(ctx context.Context, call *tools.Call) tools.Resul
 	for _, l := range labels {
 		chosen = append(chosen, "option "+spokenNumber(slices.Index(snap.Labels, l)+1)+", "+quoted(l))
 	}
+	// The proposal names the ask's question as well as its issue: two asks
+	// on one issue with the same options must not sound the same.
 	sentence := "Ready to answer " + spokenTitle(snap.Title)
+	if q := spokenQuestion(snap.Question); q != "" {
+		sentence += ", the question " + quoted(q) + ","
+	}
 	summary := "answer " + strings.Join(labels, " and ")
 	switch {
 	case len(labels) == 0:
-		sentence += " in your words: " + quoted(text)
-		summary = "answer in your words"
+		sentence += " with the text: " + quoted(text)
+		summary = "answer with text"
 	case text != "":
-		sentence += " with " + spokenList(chosen) + ", and your words: " + quoted(text)
-		summary += ", with your words"
+		sentence += " with " + spokenList(chosen) + ", and the text: " + quoted(text)
+		summary += ", with text"
 	default:
 		sentence += " with " + spokenList(chosen)
 	}
+	spans := slices.Clone(labels)
+	if text != "" {
+		spans = append(spans, text)
+	}
 	body, editedAt, askID, d := f.signed(text), snap.EditedAt, a.ID, f.cfg.Dispatch
 	return f.propose(ctx, call, &act{Kind: "answer_ask", AskID: askID, asks: []string{askID}, Title: snap.Title, Summary: summary,
-		Sentence: endSentence(sentence), Text: text, verbs: phrases("answer", "send"),
+		Sentence: endSentence(sentence), Text: text, verbs: phrases("answer", "send"), spans: spans,
 		send: func(ctx context.Context) error { return d.Answer(ctx, askID, labels, body, editedAt) }})
 }
 
@@ -1307,18 +1338,36 @@ func (f *Functions) review(ctx context.Context, call *tools.Call) tools.Result {
 	if why := stillOpen(&snap, &a); why != "" {
 		return refused(why)
 	}
+	// Two documents said the same ("release-notes.md", "release_notes.txt")
+	// would leave Sami unable to tell which version he decides on.
+	spoken := make([]string, len(snap.Docs))
+	for i := range snap.Docs {
+		spoken[i] = strings.ToLower(spokenDoc(snap.Docs[i].Name))
+		if j := slices.Index(spoken[:i], spoken[i]); j >= 0 {
+			f.cfg.Audit.Write(call.ID, "refused_same_words", map[string]any{"function": call.Name, "ask": a.ID, "documents": []string{snap.Docs[j].Name, snap.Docs[i].Name}})
+			return jsonOut(tools.StatusRefused, map[string]string{
+				"error": "Nothing was proposed: two documents of this approval, " + Plain(snap.Docs[j].Name) + " and " + Plain(snap.Docs[i].Name) + ", sound the same by voice, so Sami could not tell which version he decides on.",
+				"say":   "Tell Sami this approval has to be decided in Dispatch: two of its documents sound the same by voice."})
+		}
+	}
 	docs := make([]string, len(snap.Docs))
 	for i := range snap.Docs {
 		docs[i] = spokenDoc(snap.Docs[i].Name) + " version " + spokenNumber(snap.Docs[i].RequestedVersion)
 	}
-	sentence := "Ready to approve " + spokenTitle(snap.Title) + ": " + spokenList(docs)
+	ask := ""
+	if q := spokenQuestion(snap.Question); q != "" {
+		ask = ", the ask " + quoted(q)
+	}
+	sentence := "Ready to approve " + spokenTitle(snap.Title) + ask + ": " + spokenList(docs)
 	summary, verbs := "approval of "+spokenList(docs), phrases("approve", "send")
 	if changes {
-		sentence = "Ready to request changes to " + spokenTitle(snap.Title) + ": " + spokenList(docs)
+		sentence = "Ready to request changes to " + spokenTitle(snap.Title) + ask + ": " + spokenList(docs)
 		summary, verbs = "request for changes to "+spokenList(docs), phrases("request changes", "send")
 	}
+	var spans []string
 	if reason != "" {
-		sentence += ", with your reason: " + quoted(reason)
+		sentence += ", and the reason: " + quoted(reason)
+		spans = []string{reason}
 	}
 	// The verdict is the approval ask's own answer: it names this ask, and
 	// Dispatch takes it only while the ask is open and as Sami heard it. A
@@ -1331,7 +1380,7 @@ func (f *Functions) review(ctx context.Context, call *tools.Call) tools.Result {
 		verdict = verdictChanges
 	}
 	return f.propose(ctx, call, &act{Kind: "review", Verdict: verdict, AskID: askID, asks: []string{askID}, Title: snap.Title, Summary: summary,
-		Sentence: endSentence(sentence), Text: reason, verbs: verbs,
+		Sentence: endSentence(sentence), Text: reason, verbs: verbs, spans: spans,
 		send: func(ctx context.Context) error { return d.Answer(ctx, askID, []string{label}, body, editedAt) }})
 }
 
@@ -1368,12 +1417,17 @@ func (f *Functions) declineAsk(ctx context.Context, call *tools.Call) tools.Resu
 		return refused(err.Error())
 	}
 	sentence := "Ready to decline " + spokenTitle(snap.Title)
+	if q := spokenQuestion(snap.Question); q != "" {
+		sentence += ", the ask " + quoted(q)
+	}
+	var spans []string
 	if text != "" {
-		sentence += ", with your note: " + quoted(text)
+		sentence += ", with the note: " + quoted(text)
+		spans = []string{text}
 	}
 	note, askID, d := f.signed(text), a.ID, f.cfg.Dispatch
 	return f.propose(ctx, call, &act{Kind: "decline_ask", AskID: askID, asks: []string{askID}, Title: snap.Title, Summary: "decline",
-		Sentence: endSentence(sentence), Text: text, verbs: phrases("decline", "send"),
+		Sentence: endSentence(sentence), Text: text, verbs: phrases("decline", "send"), spans: spans,
 		send: func(ctx context.Context) error {
 			// The decline route takes no edit guard: read the ask again just
 			// before it leaves, and send nothing if it closed or changed.
@@ -1404,13 +1458,13 @@ func (f *Functions) comment(ctx context.Context, call *tools.Call) tools.Result 
 	case issue == "" || body == "":
 		return refused("issue and body are required")
 	}
-	title, asks := f.onTarget(issue, "")
+	title, _, asks := f.onTarget(issue, "")
 	if len(asks) == 0 {
 		return refused("No ask read to Sami is on that issue: read it first (inbox or read_ask), so the proposal names the issue the comment goes on.")
 	}
 	signed, d := f.signed(body), f.cfg.Dispatch
 	w := &act{Kind: "comment", asks: asks, Title: title, Summary: "comment", Issue: issue, Text: body, verbs: phrases("post", "comment", "send"),
-		Sentence: endSentence("Ready to post this comment on " + spokenTitle(title) + ": " + quoted(body))}
+		spans: []string{body}, Sentence: endSentence("Ready to post this comment on " + spokenTitle(title) + ": " + quoted(body))}
 	w.send = func(ctx context.Context) error {
 		id, err := d.Comment(ctx, issue, signed)
 		if err != nil {
@@ -1450,7 +1504,7 @@ func (f *Functions) message(ctx context.Context, call *tools.Call, delivery stri
 	case !safeID(session) || len(session) < 20:
 		return refused("target is a session id, from read_ask's asked_by_session")
 	}
-	title, asks := f.onTarget("", session)
+	title, agent, asks := f.onTarget("", session)
 	if len(asks) == 0 {
 		return refused("No ask read to Sami was written by that session: read its ask first (read_ask gives asked_by_session), so the proposal names the agent.")
 	}
@@ -1458,9 +1512,13 @@ func (f *Functions) message(ctx context.Context, call *tools.Call, delivery stri
 	if delivery == "btw" {
 		verb, summary = "ask", "question to the agent"
 	}
+	who := "the agent that asked about " + spokenTitle(title)
+	if agent != "" {
+		who = "the agent working on " + spokenTitle(agent) + ", which asked about " + spokenTitle(title)
+	}
 	body, d := f.signed(text), f.cfg.Dispatch
 	w := &act{Kind: call.Name, asks: asks, Title: title, Summary: summary, Session: session, Text: text, verbs: phrases(verb, "send"),
-		Sentence: endSentence("Ready to " + verb + " the agent on " + spokenTitle(title) + ": " + quoted(text))}
+		spans: []string{text}, Sentence: endSentence("Ready to " + verb + " " + who + ": " + quoted(text))}
 	w.send = func(ctx context.Context) error {
 		sent, err := d.SendToAgent(ctx, session, body, delivery, "")
 		if err != nil {

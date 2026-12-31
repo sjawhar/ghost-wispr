@@ -209,13 +209,16 @@ func propHalves(sentence string) (first, rest string) {
 }
 
 // propYes has Sami hear proposal r to its end and then say a plain yes to
-// it, as a call takes them, for a proposal made with no conversation
-// (run), and fails the test if that commits nothing.
+// it, in a turn he began after it, as a call takes them, for a proposal
+// made with no conversation (run), and fails the test if that commits
+// nothing.
 func propYes(t *testing.T, f *Functions, r tools.Result) {
 	t.Helper()
 	id := actOf(r)
-	f.proposalHeard("", id, time.Now())
-	if _, committed := f.replyTo("", id, "Yes.", time.Now().Add(time.Millisecond), true, false); committed == "" {
+	now := time.Now()
+	later := now.Add(time.Millisecond)
+	f.proposalHeard("", id, now, 0, 0, false)
+	if _, committed := f.replyTo("", id, "Yes.", later, later, true, false); committed == "" {
 		t.Fatalf("a yes to the heard proposal %q committed nothing: %s", id, r.Output)
 	}
 }
@@ -621,14 +624,14 @@ func TestAClaimNamesTheAskItsWriteWasOn(t *testing.T) {
 	s := newPropStandIn()
 	c, _, f := propCall(t, s, propWait)
 	run(t, f, "c1", "inbox", `{}`)
-	sent := []turnAct{{act: "w1", kind: "review", ask: "ask-release", state: StateSent}}
+	sent := []turnAct{{act: "w1", kind: "review", verdict: verdictApprove, ask: "ask-release", state: StateSent}}
 	if why, _ := c.falseClaim("I approved the rollback plan.", sent); why == "" {
 		t.Error("\"I approved the rollback plan.\" passed while only the release checklist was approved")
 	}
 	if why, _ := c.falseClaim("I approved the release checklist.", sent); why != "" {
 		t.Errorf("control: the claim on the release checklist = %q, want none", why)
 	}
-	unknown := []turnAct{{act: "w1", kind: "review", ask: "ask-release", state: StateUnknown}}
+	unknown := []turnAct{{act: "w1", kind: "review", verdict: verdictApprove, ask: "ask-release", state: StateUnknown}}
 	if why, _ := c.falseClaim("I approved the release checklist.", unknown); !strings.Contains(why, "may or may not") {
 		t.Errorf("control: the correction for an unknown outcome = %q; want it to say it may or may not have reached Dispatch", why)
 	}
@@ -700,10 +703,9 @@ func TestAtOnceSendsOnlyWhatSamiHeardUnlessHeSaysUndo(t *testing.T) {
 		c, conv, _, s, sentence := propose(t)
 		propSay(conv, 1, sentence)
 		propUtter(t, c, conv, "Undo.")
-		conv.call("u1", "undo", `{}`)
-		if r := conv.answer(t, "u1"); r.Status != tools.StatusOK || !strings.Contains(r.Output, "nothing was sent") {
-			t.Fatalf("undo inside the undo time = %+v; want the write cancelled", r)
-		}
+		// The program cancels the write on Sami's words alone (round 6):
+		// no undo call of the model's is waited for.
+		waitFor(t, "the voice to be told the write was cancelled", func() bool { return conv.told("Sami said undo") > 0 })
 		time.Sleep(wait + 500*time.Millisecond)
 		if got := s.answers(); len(got) != 0 {
 			t.Fatalf("a write Sami took back inside its undo time was sent: %+v", got)
@@ -742,14 +744,12 @@ func TestAtOnceSendsOnlyWhatSamiHeardUnlessHeSaysUndo(t *testing.T) {
 	})
 }
 
-// TestAYesTheVoiceSaidNeverCommitsAProposal fails if a one-word "yes"
-// transcript, every word of which the voice played in the echo window,
-// commits a proposal (the echo check judges two words or more, so the
-// voice's own "yes" coming back through the microphone counted as Sami's),
-// or if a proposal's ending holds a word a plain yes is made of, so that
-// its own last words could come back as one. The controls: the same "yes"
-// once the echo window has passed commits it, and a prompt "yes" right
-// after a proposal the voice played commits it, as its words hold no yes.
+// TestAYesTheVoiceSaidNeverCommitsAProposal fails if a "yes" commits a
+// proposal after the voice spoke again after it: its own "Yes." coming back
+// through the microphone, or Sami's yes to what it said last (round 6: the
+// proposal is dropped as soon as the voice speaks again, so no later yes is
+// spent on it, also after the echo window). The control: a prompt "yes"
+// right after a proposal the voice played commits it.
 func TestAYesTheVoiceSaidNeverCommitsAProposal(t *testing.T) {
 	propose := func(t *testing.T) (c *Call, conv *fakeConv, s *propStandIn, sentence string) {
 		t.Helper()
@@ -759,13 +759,7 @@ func TestAYesTheVoiceSaidNeverCommitsAProposal(t *testing.T) {
 		conv.answer(t, "c1")
 		propUtter(t, c, conv, "Answer the nightly rollout checklist with option two.")
 		conv.call("c2", "answer_ask", `{"ask":"a2","option":"2"}`)
-		sentence = propSentence(conv.answer(t, "c2"))
-		for _, w := range wordsOf(sentence) {
-			if leading([]string{w}, affirmatives) > 0 {
-				t.Fatalf("the proposal %q holds %q, a word of a plain yes: its echo could answer it", sentence, w)
-			}
-		}
-		return c, conv, s, sentence
+		return c, conv, s, propSentence(conv.answer(t, "c2"))
 	}
 	// played has the voice play speech, heard to its end.
 	played := func(conv *fakeConv, speech uint64, text string) {
@@ -787,7 +781,10 @@ func TestAYesTheVoiceSaidNeverCommitsAProposal(t *testing.T) {
 		}
 		time.Sleep(echoWindow)
 		propUtter(t, c, conv, "Yes.")
-		waitFor(t, "the answer Sami said yes to after the echo window", func() bool { return len(s.answers()) == 1 })
+		time.Sleep(propQuiet)
+		if got := s.answers(); len(got) != 0 {
+			t.Fatalf("a yes after the echo window committed a proposal the voice spoke again after: %+v", got)
+		}
 	})
 	t.Run("right after the proposal", func(t *testing.T) {
 		t.Parallel()
