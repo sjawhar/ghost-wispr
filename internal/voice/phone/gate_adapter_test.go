@@ -54,9 +54,27 @@ func gateMic(c *Call, at float64, pcm []byte) {
 // the engine's speech says its words.
 func gatePresent(t *testing.T, g *gateCall, sentence string) {
 	t.Helper()
-	if g.clip == gateEngine {
-		gateEngineSays(t, g, sentence, true)
+	if g.clip != gateEngine {
+		return
 	}
+	// The program's clip never opens, and the end of its line closes the
+	// page's stream. The engine's audio reaches the page through the
+	// Output, which opens the stream again (StartCall); the engine's speech
+	// here writes to the speaker itself, so it opens it again first.
+	waitFor(t, "the program's clip to fail", func() bool { return r7cCount(g.f.cfg.Audit, "outcome_heard") > 0 })
+	sp := g.c.Speaker()
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline) && !gateClosed(sp); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	sp.reopen()
+	gateEngineSays(t, g, sentence, true)
+}
+
+// gateClosed reports whether the speaker's stream is closed.
+func gateClosed(s *Speaker) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
 }
 
 // gateEnd is the proposal's audible end E on the page clock, as the call

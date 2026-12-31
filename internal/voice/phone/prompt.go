@@ -236,7 +236,7 @@ func (c *Call) present(id string) {
 			}
 			return "the proposal it says no longer waits for it"
 		},
-		begun:  func() { fns.clipBegun(conv, id) },
+		begun:  func() { c.promptBegun(); fns.clipBegun(conv, id) },
 		heard:  func(e pageEnd) { c.clipHeard(id, clipProposal, e) },
 		failed: func(why string) { c.clipLost(id, clipProposal, why) }})
 }
@@ -262,8 +262,20 @@ func (c *Call) sayAgain(id, line string) {
 			}
 			return "the proposal it asks about no longer waits for it"
 		},
+		begun:  c.promptBegun,
 		heard:  func(e pageEnd) { c.clipHeard(id, clipAgain, e) },
 		failed: func(why string) { c.clipLost(id, clipAgain, why) }})
+}
+
+// promptBegun takes a prompt clip of the program's as begun: the program
+// speaks in the voice's turn, so Sami's words after it begin a new turn of
+// his (onHeard), as after the voice's speech. The engine says nothing after
+// a proposal (workRules), so without this his answer, or his next request,
+// would join the words he said before it.
+func (c *Call) promptBegun() {
+	c.mu.Lock()
+	c.voiceSince = true
+	c.mu.Unlock()
 }
 
 // holdEngine holds the engine's audio (on), or releases it, once each way:

@@ -16,11 +16,11 @@ import (
 // with prop and judge.
 
 // propHeard takes the pending proposal of call c as heard to its end, as
-// when the page reported that the program's clip of it played whole
-// (Call.clipHeard), and returns it, or false when none waits for an
-// answer (in at-once mode, hearing it committed it). The tests that are
-// not about the clips build calls with no speech of the program's
-// (CallConfig.Speech), which say no proposal.
+// when the program's clip of it began (Call.promptBegun) and the page
+// reported that it played whole (Call.clipHeard), and returns it, or false
+// when none waits for an answer (in at-once mode, hearing it committed
+// it). The tests that are not about the clips build calls with no speech
+// of the program's (CallConfig.Speech), which say no proposal.
 func propHeard(t *testing.T, c *Call) (heldProposal, bool) {
 	t.Helper()
 	p, ok := c.cfg.Functions.proposalOf(c.fc.key)
@@ -28,6 +28,7 @@ func propHeard(t *testing.T, c *Call) (heldProposal, bool) {
 		t.Fatal("no proposal waits")
 	}
 	if !p.heard {
+		c.promptBegun()
 		c.clipHeard(p.id, clipProposal, pageEnd{lo: pageTime(time.Second - 10*time.Millisecond), hi: pageTime(time.Second), ok: true})
 	}
 	return c.cfg.Functions.proposalOf(c.fc.key)
