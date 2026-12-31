@@ -1139,9 +1139,9 @@ func (e *silentRegistry) Lookup(ctx context.Context, id string) (envoy.SessionIn
 // bound to it; one bound while the registry did not answer is unbound when
 // it does. With no last registration in the answer, the join ends unbound at
 // the clock. agent-2, which is live, is the control: its join binds. It
-// breaks if planRound binds before the answers are read, if the binding
-// ignores them, and if applyGone ends a join bound after its agent went
-// away without unbinding it.
+// breaks if planAgent binds without the answer readAgent read, if the
+// binding ignores that answer, and if applyAnswerLocked ends a join bound
+// after its agent went away where checkBindingsLocked must unbind it.
 func TestAWaitingJoinOfAnAgentGoneBeforeTheMeetingIsNeverBoundToIt(t *testing.T) {
 	runParallel(t)
 	for _, tc := range []struct {
@@ -1276,10 +1276,10 @@ func checkUnbound(t *testing.T, rig *joinRig, seen time.Time) {
 // control: sess-1 lists it. The binding is unchecked in the store from its
 // bind, so a restart before that round does not lose it. It breaks if a bind
 // marks the binding checked, if the round does not read the agent of an
-// unchecked binding, if applyGone checks only the rows it still acts on, and
-// if the store lists only the open joins as unchecked. (RosterTester2's
-// probes, RosterReviewer3, and the architect's ruling for the restart, round
-// 13.)
+// unchecked binding, if checkBindingsLocked checks only the rows it still
+// acts on, and if the store lists only the open joins as unchecked.
+// (RosterTester2's probes, RosterReviewer3, and the architect's ruling for
+// the restart, round 13.)
 func TestAJoinBoundBeforeAnyAnswerIsUnboundAfterItsMeetingEnded(t *testing.T) {
 	runParallel(t)
 	t.Run("the registry did not answer for the agent", func(t *testing.T) {
