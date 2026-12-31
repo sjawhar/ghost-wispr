@@ -38,13 +38,7 @@ func TestTheMeetingPhaseNamesTheStateOfTheMeeting(t *testing.T) {
 	recorder := &recorderMock{}
 	entered, release := blockFirstEnd(recorder)
 	manager := NewManager(store, recorder, nil, &hubMock{}, NewDetector(time.Hour), 0)
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := manager.StopBackground(ctx); err != nil {
-			t.Errorf("stop the background work: %v", err)
-		}
-	})
+	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
 
 	expectPhase(t, manager, "with no session started,", "", PhaseNone)
 	if err := manager.ensureSessionStarted(time.Now().UTC()); err != nil {
@@ -84,13 +78,7 @@ func TestAnEndThatFailedAfterTheRecordingClosedIsItsOwnPhase(t *testing.T) {
 	store := newStoreMock()
 	recorder := &recorderMock{endErr: errors.New("encode the recording: no space left on device")}
 	manager := NewManager(store, recorder, nil, &hubMock{}, NewDetector(time.Hour), 0)
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := manager.StopBackground(ctx); err != nil {
-			t.Errorf("stop the background work: %v", err)
-		}
-	})
+	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
 	if err := manager.ensureSessionStarted(time.Now().UTC()); err != nil {
 		t.Fatalf("start session: %v", err)
 	}

@@ -466,43 +466,46 @@ func TestARefinementThatWaitsForTheSealedHookIsMarkedWhenItsWaitBegins(t *testin
 	}
 }
 
-// operationLog is a log handler that keeps the message and the "operation"
-// field of each record.
-type operationLog struct {
+// recordedLog is a log handler that keeps the message, level and
+// attributes of each record.
+type recordedLog struct {
 	mu      sync.Mutex
-	records [][2]string
+	records []logRecord
 }
 
-func (*operationLog) Enabled(context.Context, slog.Level) bool { return true }
+type logRecord struct {
+	message string
+	level   slog.Level
+	attrs   map[string]string
+}
+
+func (*recordedLog) Enabled(context.Context, slog.Level) bool { return true }
 
 //nolint:gocritic // slog.Handler's Handle takes the record by value.
-func (h *operationLog) Handle(_ context.Context, r slog.Record) error {
-	operation := ""
+func (h *recordedLog) Handle(_ context.Context, r slog.Record) error {
+	record := logRecord{message: r.Message, level: r.Level, attrs: map[string]string{}}
 	r.Attrs(func(a slog.Attr) bool {
-		if a.Key == "operation" {
-			operation = a.Value.String()
-			return false
-		}
+		record.attrs[a.Key] = a.Value.String()
 		return true
 	})
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.records = append(h.records, [2]string{r.Message, operation})
+	h.records = append(h.records, record)
 	return nil
 }
 
-func (h *operationLog) WithAttrs([]slog.Attr) slog.Handler { return h }
-func (h *operationLog) WithGroup(string) slog.Handler      { return h }
+func (h *recordedLog) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *recordedLog) WithGroup(string) slog.Handler      { return h }
 
 // operations are the "operation" fields of the records with message, in the
 // order they were logged.
-func (h *operationLog) operations(message string) []string {
+func (h *recordedLog) operations(message string) []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	var operations []string
 	for _, record := range h.records {
-		if record[0] == message {
-			operations = append(operations, record[1])
+		if record.message == message {
+			operations = append(operations, record.attrs["operation"])
 		}
 	}
 	return operations
@@ -542,7 +545,7 @@ func TestTheSealedWaitLogsThePathThatWaitsAndWhatEndedIt(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newStoreMock()
-			logs := &operationLog{}
+			logs := &recordedLog{}
 			manager := NewManager(store, &recorderMock{}, nil, nil, NewDetector(time.Hour), 0, slog.New(logs))
 			t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
 			refining := make(chan string, 1)
@@ -663,11 +666,7 @@ func TestAnEndOwesTheNextStartARefinementOnlyWhenItHasOne(t *testing.T) {
 		{name: "refused by the stop, lines not sealed", recording: true, batch: true, stopped: true, refinement: storage.RefinementFailed, owed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "ghost-wispr.db"))
-			if err != nil {
-				t.Fatalf("open store: %v", err)
-			}
-			t.Cleanup(func() { _ = store.Close() })
+			store := openStore(t, "ghost-wispr.db")
 			var recorder Recorder
 			if tc.recording {
 				recorder = &recorderMock{recordingPath: filepath.Join(t.TempDir(), "meeting.mp3")}

@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -122,12 +121,7 @@ func (s *writeFaultStore) ClaimRefinement(id, audioPath string) (int, bool, erro
 // test ends.
 func openStore(t *testing.T, name string) *storage.SQLiteStore {
 	t.Helper()
-	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), name))
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	return store
+	return openStoreAt(t, filepath.Join(t.TempDir(), name))
 }
 
 // endedWithRecording stores session id, ended with a saved recording and
@@ -207,13 +201,6 @@ func TestACrashBetweenTheEndsWriteAndTheClaimLeavesTheRefinementOwed(t *testing.
 		return
 	}
 	path := filepath.Join(t.TempDir(), "crash.db")
-	db, err := storage.NewSQLiteStore(path)
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
 	child := exec.Command(os.Args[0], "-test.run=^TestACrashBetweenTheEndsWriteAndTheClaimLeavesTheRefinementOwed$")
 	child.Env = append(os.Environ(), crashChildEnv+"="+path)
 	out, err := child.CombinedOutput()
@@ -221,7 +208,7 @@ func TestACrashBetweenTheEndsWriteAndTheClaimLeavesTheRefinementOwed(t *testing.
 	if !errors.As(err, &exit) || exit.ExitCode() != crashAtClaimExit {
 		t.Fatalf("control: the child ended with %v, want exit %d at the refinement's claim; its output:\n%s", err, crashAtClaimExit, out)
 	}
-	db = openStoreAt(t, path)
+	db := openStoreAt(t, path)
 	var id string
 	if err := db.DB().QueryRow(`SELECT id FROM sessions`).Scan(&id); err != nil {
 		t.Fatalf("read the session the child ended: %v", err)
@@ -403,39 +390,6 @@ func TestARefinementWhoseMarkCannotBeWrittenIsFailed(t *testing.T) {
 	}
 }
 
-// errorLog is a log handler that keeps the message, level and "error" field
-// of each record.
-type errorLog struct {
-	mu      sync.Mutex
-	records []errorRecord
-}
-
-type errorRecord struct {
-	message, err string
-	level        slog.Level
-}
-
-func (*errorLog) Enabled(context.Context, slog.Level) bool { return true }
-
-//nolint:gocritic // slog.Handler's Handle takes the record by value.
-func (h *errorLog) Handle(_ context.Context, r slog.Record) error {
-	record := errorRecord{message: r.Message, level: r.Level}
-	r.Attrs(func(a slog.Attr) bool {
-		if a.Key == "error" {
-			record.err = a.Value.String()
-			return false
-		}
-		return true
-	})
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.records = append(h.records, record)
-	return nil
-}
-
-func (h *errorLog) WithAttrs([]slog.Attr) slog.Handler { return h }
-func (h *errorLog) WithGroup(string) slog.Handler      { return h }
-
 // TestARefinementWhoseMarkAndFailureCannotBeWrittenIsANamedLimit fails if
 // RefineSession, whose store refuses two writes in a row (the mark that the
 // refinement is owed, then the record that it failed), does not return the
@@ -454,7 +408,7 @@ func TestARefinementWhoseMarkAndFailureCannotBeWrittenIsANamedLimit(t *testing.T
 	store := &writeFaultStore{SQLiteStore: db}
 	store.markFailures.Store(1 << 20)
 	store.failedFailures.Store(1 << 20)
-	logs := &errorLog{}
+	logs := &recordedLog{}
 	hub := &hubMock{}
 	manager := NewManager(store, nil, nil, hub, NewDetector(time.Hour), 0, slog.New(logs))
 	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
@@ -471,7 +425,7 @@ func TestARefinementWhoseMarkAndFailureCannotBeWrittenIsANamedLimit(t *testing.T
 	logs.mu.Lock()
 	logged := false
 	for _, record := range logs.records {
-		if record.level == slog.LevelError && strings.Contains(record.err, markErr) && strings.Contains(record.err, failedErr) {
+		if record.level == slog.LevelError && strings.Contains(record.attrs["error"], markErr) && strings.Contains(record.attrs["error"], failedErr) {
 			logged = true
 		}
 	}
