@@ -124,62 +124,68 @@ func (w *buffersWriter) sizes() []int {
 	return append([]int(nil), w.written...)
 }
 
+// unlistenedPort returns a loopback port that refuses every connection, and
+// that no other socket can take, until the test ends: a socket of the test's
+// own is bound to it on 127.0.0.1 and never listens. With no SO_REUSEADDR on
+// that socket, the kernel refuses every other bind to the port, a listener's
+// on every address included. A port found free and closed again can be taken
+// before it is dialled: in CI run 53013681092 a websocket listener took the
+// one TestTheLiveTranscriptionLogsThroughTheRedactor had closed, and the
+// replay's live transcription connected to it.
+func unlistenedPort(t *testing.T) string {
+	t.Helper()
+	syscall.ForkLock.RLock()
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
+	if err == nil {
+		syscall.CloseOnExec(fd)
+	}
+	syscall.ForkLock.RUnlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = syscall.Close(fd) })
+	if err := syscall.Bind(fd, &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}); err != nil {
+		t.Fatal(err)
+	}
+	bound, err := syscall.Getsockname(fd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, ok := bound.(*syscall.SockaddrInet4)
+	if !ok || addr.Port == 0 {
+		t.Fatalf("the held socket is bound to %#v, want a port of 127.0.0.1", bound)
+	}
+	return strconv.Itoa(addr.Port)
+}
+
 // TestTheLiveTranscriptionLogsThroughTheRedactor fails if a line the
 // replay's live transcription logs goes to the process's logger, past the
 // replay's redactor, or reaches the replay's output with a secret of the
-// config's in it. The live transcription dials a port nobody listens on,
-// and the transcription's key is that port's digits, so each reconnect line
-// ("dial tcp 127.0.0.1:<port>") quotes the key. In the same run the
-// control: the replay's output holds those lines, the key taken out. It runs
-// in a process of its own (runInOwnProcess): it sets the environment and the
-// process's logger.
+// config's in it. The live transcription dials a port the test holds and
+// nobody listens on (unlistenedPort), and the transcription's key is that
+// port's digits, so each reconnect line ("dial tcp 127.0.0.1:<port>") quotes
+// the key. The first dial comes as the replay's capture starts, before the
+// room's second of audio plays in real time, and is refused at once, so its
+// reconnect line is logged before the replay ends. In the same run the
+// controls: no listener can take the port, and the replay's output holds
+// those lines, the key taken out. It runs in a process of its own
+// (runInOwnProcess): it sets the environment and the process's logger.
 func TestTheLiveTranscriptionLogsThroughTheRedactor(t *testing.T) {
 	if runInOwnProcess(t) {
 		return
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
-	if err := listener.Close(); err != nil {
-		t.Fatal(err)
-	}
+	port := unlistenedPort(t)
 	// The control that the port stays the test's: a listener on it, the
-	// loopback's or every address's, would answer the replay's dial. One
-	// took it in CI run 53013681092 before the replay dialled, and the
-	// replay logged no reconnect line.
+	// loopback's or every address's, would answer the replay's dial, and the
+	// replay would log no reconnect line.
 	for _, addr := range []string{":" + port, "127.0.0.1:" + port} {
 		other, err := net.Listen("tcp", addr)
-		if !errors.Is(err, syscall.EADDRINUSE) {
-			t.Errorf("a listener on %s got %v, want EADDRINUSE: another socket can take the port the replay dials", addr, err)
-		}
-		if err != nil {
-			continue
-		}
-		if addr == ":"+port {
+		if err == nil {
 			_ = other.Close()
-			continue
 		}
-		// It answers the replay's dial as a websocket listener of another
-		// process did in that run.
-		upgrader := websocket.Upgrader{}
-		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			ws, err := upgrader.Upgrade(w, r, nil)
-			if err != nil {
-				return
-			}
-			defer func() { _ = ws.Close() }()
-			for {
-				if _, _, err := ws.ReadMessage(); err != nil {
-					return
-				}
-			}
-		}))
-		_ = srv.Listener.Close()
-		srv.Listener = other
-		srv.Start()
-		t.Cleanup(srv.Close)
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatalf("a listener on %s got %v, want EADDRINUSE: another socket can take the port the replay dials", addr, err)
+		}
 	}
 	configPath := replayUnitAt(t, fakeURLs{deepgram: "http://127.0.0.1:" + port}, playUnit)
 	t.Setenv("GHOST_WISPR_DEEPGRAM_API_KEY", port)
