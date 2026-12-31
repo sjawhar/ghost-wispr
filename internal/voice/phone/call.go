@@ -941,10 +941,18 @@ func (c *Call) claimFaultOf(text string, acts []turnAct) claimFault {
 	}
 	// A review is the write a claim speaks of only when its verdict is one
 	// the claim's words name, when they name one: "I approved it" is false
-	// of a request for changes.
+	// of a request for changes. A turn act that gives no verdict is read
+	// from its act's record, as its state is.
 	verdicts := claimVerdicts(text)
 	fits := func(a *turnAct) bool {
-		return a.kind != "review" || len(verdicts) == 0 || slices.Contains(verdicts, a.verdict)
+		if a.kind != "review" || len(verdicts) == 0 {
+			return true
+		}
+		v := a.verdict
+		if v == "" && a.act != "" {
+			v = fns.verdictOf(a.act)
+		}
+		return slices.Contains(verdicts, v)
 	}
 	for _, ask := range named {
 		on, fit := false, false

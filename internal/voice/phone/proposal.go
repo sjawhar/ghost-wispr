@@ -824,6 +824,17 @@ func (f *Functions) turnActOf(id string) (turnAct, bool) {
 	return turnAct{}, false
 }
 
+// verdictOf is act id's review verdict (verdictApprove, verdictChanges),
+// or "" for another write or no such act.
+func (f *Functions) verdictOf(id string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if w := f.findLocked(id); w != nil {
+		return w.Verdict
+	}
+	return ""
+}
+
 // findLocked is act id, or nil. f.mu is held.
 func (f *Functions) findLocked(id string) *act {
 	for _, w := range f.acts {
