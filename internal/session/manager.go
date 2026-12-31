@@ -882,11 +882,7 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	// with nothing to run it.
 	owesRefinement := m.batchTranscriber != nil && !test && strings.TrimSpace(end.audioPath) != ""
 	m.mu.Unlock()
-	var endOptions []storage.EndOption
-	if owesRefinement {
-		endOptions = append(endOptions, storage.OwesRefinement)
-	}
-	if err := m.store.EndSession(sessionID, endedAt, end.audioPath, queue, endOptions...); err != nil {
+	if err := m.store.EndSession(sessionID, endedAt, end.audioPath, queue, storage.RefinementOwed(owesRefinement)...); err != nil {
 		return fmt.Errorf("end session: %w", err)
 	}
 

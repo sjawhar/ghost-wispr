@@ -250,10 +250,7 @@ func (k *keptRecordings) census() server.KeptRawRecordings {
 // claims it leaves the next start's automatic retry. With no refiner, or
 // on a unit that refines none, it is owed nothing.
 func (k *keptRecordings) owed() []storage.EndOption {
-	if k.finish == nil || !k.finish.RefinesRecordings() {
-		return nil
-	}
-	return []storage.EndOption{storage.OwesRefinement}
+	return storage.RefinementOwed(k.finish != nil && k.finish.RefinesRecordings())
 }
 
 // refine starts, for a recording saved from a kept raw recording, what a
