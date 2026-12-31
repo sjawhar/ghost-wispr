@@ -2,6 +2,7 @@ package voice
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -277,5 +278,135 @@ func TestAWordKeepsItsMeetingOnceTheStartRecordForgetsTheStart(t *testing.T) {
 	}
 	if kept("BEFORE-START") {
 		t.Error("the end of sess-2, after the start record forgot its start, kept the word said waiting for it")
+	}
+}
+
+// TestACallWaitingForItsStartGetsNoneOfTheDeletedWords fails if a call the
+// voice made before its meeting's start reached the loop runs with the words
+// a delete of that meeting removed meanwhile. A session delete refuses the
+// call, as it refuses one that comes after the delete; a segment delete
+// leaves it no heard text. The control is a delete of another meeting, after
+// which the call runs with the words.
+func TestACallWaitingForItsStartGetsNoneOfTheDeletedWords(t *testing.T) {
+	for _, event := range []string{"its words deleted", "it deleted", "control: another meeting deleted"} {
+		t.Run(event, func(t *testing.T) {
+			r := newLoopRig(t, true, nil)
+			r.setSession("")
+			c := r.wake("words heard before the start")
+			c.toldAtOpen(t)
+			c.call(t, "waiting", r.clock.Now())
+			c.barrier(t)
+			r.l.mu.Lock()
+			waiting := len(r.l.ex.waiting)
+			r.l.mu.Unlock()
+			if waiting != 1 {
+				t.Fatalf("setup: %d calls wait for the session, want 1", waiting)
+			}
+			r.setSession("sess-2")
+			switch event {
+			case "its words deleted":
+				r.l.SegmentsDeleted("sess-2")
+			case "it deleted":
+				r.l.SessionsDeleted([]string{"sess-2"})
+			default:
+				r.l.SessionsDeleted([]string{"sess-3"})
+			}
+			r.l.SessionStarted("sess-2", 2)
+			eventually(t, "the waiting call to run or be refused", func() bool {
+				return len(r.tools.runsNow()) > 0 || len(c.answersNow()) > 0
+			})
+			runs := r.tools.runsNow()
+			heard := ""
+			if len(runs) > 0 {
+				heard = runs[0].Heard
+			}
+			withWords := strings.Contains(heard, "words heard before the start")
+			switch event {
+			case "its words deleted":
+				if len(runs) != 1 || withWords {
+					t.Errorf("after its words were deleted the waiting call ran %d times with heard %q, want once with none of them", len(runs), heard)
+				}
+			case "it deleted":
+				if len(runs) != 0 {
+					t.Errorf("after the meeting's delete the waiting call ran with heard %q, want it refused", heard)
+				}
+			default:
+				if len(runs) != 1 || !withWords {
+					t.Errorf("after another meeting's delete the waiting call ran %d times with heard %q, want once with the words", len(runs), heard)
+				}
+			}
+		})
+	}
+}
+
+// TestAWordWhoseStartTheRecordForgotGoesInNoSeed fails if a word heard
+// before a start settled, never pinned to that start's meeting before the
+// start record forgot it, goes in a later meeting's seed. Its meeting is one
+// no event can name any more. The control is the same word with the start
+// still known, which the meeting's end drops.
+func TestAWordWhoseStartTheRecordForgotGoesInNoSeed(t *testing.T) {
+	for _, forgotten := range []bool{true, false} {
+		t.Run(fmt.Sprintf("forgotten_%v", forgotten), func(t *testing.T) {
+			r := newLoopRig(t, true, nil)
+			r.setSession("")
+			r.hear("BEFORE-START the room talks as the recording starts.", true)
+			r.setSession("sess-2")
+			r.setSession("sess-3")
+			if forgotten {
+				r.mu.Lock()
+				delete(r.starts, 2)
+				r.mu.Unlock()
+			} else {
+				r.l.SessionEnded("sess-2")
+			}
+			r.l.mu.Lock()
+			seed := r.l.seedLocked("sess-3")
+			r.l.mu.Unlock()
+			if seedHas(seed, "BEFORE-START") {
+				t.Errorf("the seed of sess-3 holds a word of an earlier meeting: %+v", seed.Recent)
+			}
+		})
+	}
+}
+
+// TestAConversationOpenedBeforeItsStartSettledGetsItsOwnQuestion fails if a
+// conversation whose wake came before its meeting's start settled, and whose
+// open waited past that start for a closing conversation to save its turns,
+// is seeded without its own question, or with the old meeting's words. The
+// control is the start settling before the wake.
+func TestAConversationOpenedBeforeItsStartSettledGetsItsOwnQuestion(t *testing.T) {
+	for _, before := range []bool{false, true} {
+		name := "start settles after the wake"
+		if before {
+			name = "control: start settles before the wake"
+		}
+		t.Run(name, func(t *testing.T) {
+			r := newLoopRig(t, true, nil)
+			r.hear("OLD-MEETING the budget is due.", true)
+			old := r.wake("what is happening?")
+			old.toldAtOpen(t)
+			release := old.gate(func(g chan struct{}) { old.closeGate = g })
+			t.Cleanup(release)
+			r.quietPastWork()
+			eventually(t, "the old exchange to end", func() bool { return !r.exchangeOpen() })
+			r.setSession("")
+			if before {
+				r.startSession("sess-2")
+			}
+			r.hear("Wispr, NEW-QUESTION when is the launch?", true)
+			if !before {
+				r.startSession("sess-2")
+			}
+			release() // the old conversation saves its turns, and the new one opens
+			current := r.waitOpen()
+			current.toldAtOpen(t)
+			seed := current.start.Seed
+			if !seedHas(seed, "NEW-QUESTION") {
+				t.Errorf("the new conversation's seed lacks its own question: %+v", seed.Recent)
+			}
+			if seedHas(seed, "OLD-MEETING") {
+				t.Errorf("the new conversation's seed holds the old meeting's words: %+v", seed.Recent)
+			}
+		})
 	}
 }

@@ -566,6 +566,11 @@ func (l *Loop) SegmentsDeleted(sessionID string) {
 			}
 			l.abandonSaidLocked(ex)
 			ex.dropHeard()
+			// A call that waits for the session runs with the heard text it
+			// took, which held the deleted words.
+			for _, c := range ex.waiting {
+				c.call.Heard, c.call.HeardFrom, c.call.HeardTo = "", time.Time{}, time.Time{}
+			}
 		}
 	}
 	l.deleteTalksLocked(sessionID, refusedErased)
@@ -590,6 +595,14 @@ func (l *Loop) SessionsDeleted(sessionIDs []string) {
 				ex.deleted = true
 				l.abandonSaidLocked(ex)
 				ex.dropHeard()
+				// A call that waits for the session is refused, as one that
+				// comes after the delete is.
+				waiting := ex.waiting
+				ex.waiting = nil
+				for _, c := range waiting {
+					c.settled = true
+					l.answerRefusedLocked(c, refusedDeleted)
+				}
 			}
 		}
 	}
@@ -1106,8 +1119,9 @@ func (l *Loop) seedLocked(sessionID string) Seed {
 		saved = l.saved
 	}
 	var recent []TurnText
+	_, starts := l.sessionMark()
 	for i := range l.recent {
-		if owner := l.sessionOfTurnLocked(&l.recent[i]); owner == "" || owner == sessionID {
+		if owner, known := l.sessionOfTurnLocked(&l.recent[i], starts); known && (owner == "" || owner == sessionID) {
 			recent = append(recent, l.recent[i].TurnText)
 		}
 	}
@@ -1146,7 +1160,9 @@ wait:
 		l.unlock()
 		return
 	}
-	start.Seed = l.seedLocked(start.SessionID)
+	// A conversation opened before its meeting's start settled takes the
+	// words of the meeting that start has settled on since.
+	start.Seed = l.seedLocked(l.sessionOfTalkLocked(tk))
 	l.mu.Unlock()
 	var seedErr error
 	if l.cfg.Recorder != nil && start.SessionID != "" {
@@ -2884,9 +2900,14 @@ func (l *Loop) keepRecentLocked(t *Transcript, now time.Time) {
 	l.recent = append(l.recent, recentTurn{TurnText: TurnText{Speaker: speaker, Text: strings.TrimSpace(t.Text), At: now}, session: session, starts: starts})
 }
 
-// dropRecentLocked drops the room's finals said in sessionID's meeting.
+// dropRecentLocked drops the room's finals said in sessionID's meeting, and
+// those whose meeting no event can name any more.
 func (l *Loop) dropRecentLocked(sessionID string) {
-	l.recent = slices.DeleteFunc(l.recent, func(r recentTurn) bool { return l.sessionOfTurnLocked(&r) == sessionID })
+	_, starts := l.sessionMark()
+	l.recent = slices.DeleteFunc(l.recent, func(r recentTurn) bool {
+		owner, known := l.sessionOfTurnLocked(&r, starts)
+		return !known || owner == sessionID
+	})
 }
 
 // pinRecentLocked fixes the session of each kept turn whose start has
@@ -2902,13 +2923,18 @@ func (l *Loop) pinRecentLocked() {
 }
 
 // sessionOfTurnLocked is r's recorder session, or "" while the start it
-// waits for has not settled, or once the start record forgot a start that
-// settled after the turn was last pinned (pinRecentLocked).
-func (l *Loop) sessionOfTurnLocked(r *recentTurn) string {
+// waits for has not settled; starts is the count of settled starts now. known
+// is false once that start settled and the start record forgot it before
+// the turn was pinned (pinRecentLocked): the turn's meeting is one no event
+// can name, and it goes in no seed.
+func (l *Loop) sessionOfTurnLocked(r *recentTurn, starts uint64) (owner string, known bool) {
 	if r.session != "" {
-		return r.session
+		return r.session, true
 	}
-	return l.sessionOfStart(r.starts + 1)
+	if owner := l.sessionOfStart(r.starts + 1); owner != "" {
+		return owner, true
+	}
+	return "", r.starts+1 > starts
 }
 
 // recentWithin is the finals of recent that came within recentKept before now.
