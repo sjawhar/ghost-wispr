@@ -40,7 +40,7 @@ func TestAnEndsUnsealedWarningSaysWhatFollows(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newStoreMock()
-			logs := &operationLog{}
+			logs := &recordedLog{}
 			var recorder Recorder
 			if tc.recording {
 				recorder = &recorderMock{}
