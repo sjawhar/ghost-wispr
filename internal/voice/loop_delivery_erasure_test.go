@@ -635,13 +635,13 @@ func TestADecisionWhoseWriteFailsStaysAHeldResult(t *testing.T) {
 		failures   int32 // the delivery writes that fail
 		erased     bool  // they fail as for an erased span
 		afterWake  bool  // the decision comes after the wake, as the telling waits
-		joins      bool  // " XYZ" comes late after a wake that cut "Posted", and joins its row
+		joins      bool  // "Z" comes late after a wake that cut "Posted XY", and joins its row
 		results    []string
 		unfinished bool
 	}{
 		{name: "decided held before the wake", outcome: OutcomeHeld, failures: 2, results: []string{"Posted XYZ"}},
 		{name: "decided held after the wake", outcome: OutcomeHeld, failures: 2, afterWake: true, results: []string{"Posted XYZ"}, unfinished: true},
-		{name: "decided held once a word joined the answer after a wake", outcome: OutcomeHeld, failures: 2, joins: true, results: []string{"Posted XYZ"}},
+		{name: "decided held once the end of a word joined the answer after a wake", outcome: OutcomeHeld, failures: 2, joins: true, results: []string{"Posted XYZ"}},
 		{name: "control: the decision is stored", outcome: OutcomeHeld, results: []string{"Posted XYZ"}},
 		{name: "control: the room heard it", outcome: OutcomeConfirmed, failures: 2},
 		{name: "control: its span was erased", outcome: OutcomeHeld, failures: 1, erased: true},
@@ -656,18 +656,18 @@ func TestADecisionWhoseWriteFailsStaysAHeldResult(t *testing.T) {
 				light := r.l.cfg.Waiting.(*fakeWaitingLight)
 				var keys []string
 				if tc.joins {
-					keys = sayUndecided(t, c, 732, "Posted")
+					keys = sayUndecided(t, c, 732, "Posted XY")
 					r.clock.Advance(loopSaidSettle)
 					synctest.Wait()
-					goAhead(t, r, c, true).is(t, []string{"Posted"}, true)
+					goAhead(t, r, c, true).is(t, []string{"Posted XY"}, true)
 					c.setPending(0)
 					r.quiet()
 					synctest.Wait()
 					if !c.isHeld() {
 						t.Fatal("control: the exchange of the wake did not end")
 					}
-					if !c.send(TalkEvent{Kind: Said, Speech: 732, Fragment: "more", Text: " XYZ"}) {
-						t.Fatal("control: the loop did not take the late word")
+					if !c.send(TalkEvent{Kind: Said, Speech: 732, Fragment: "more", Text: "Z"}) {
+						t.Fatal("control: the loop did not take the end of the word")
 					}
 					keys = append(keys, "more")
 				} else {

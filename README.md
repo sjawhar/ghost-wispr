@@ -751,10 +751,13 @@ recording session ends, or until the room hears one: once the words of Wispr tha
 after a result was held hold most of the result's words, on "Wispr, go ahead" or in another answer,
 the result waits no more. The room can hear the start of a late answer from another session of the
 voice while the first one still says it: then the start waits no more, and what comes after it does.
-The words of one answer that the room did not hear are one result,
-however many pieces the voice said them in, also within a word; two late answers of one question
-are two results, unless GPT-Live said them with less than 2 s of quiet between, which makes them
-one. A result of only such words as "so, it is" waits no more once the room hears Wispr say other
+The unit judges what the room heard by what that session was told: when the unit told it some of the
+answer, what it says can end only the words that it was told before it began to speak. So when it reads
+the end with `wispr_state` in the middle of its speech, or says the end from what it knows, the next
+"Wispr, go ahead" says the end once more. The words of one answer that the room did not hear are one
+result, however many pieces the voice said them in, also within a word; two late answers of one
+question are two results, unless GPT-Live said them with less than 2 s of quiet between, which makes
+them one. A result of only such words as "so, it is" waits no more once the room hears Wispr say other
 words after it, and a reply counts from when it reached the unit. `wispr_state` no longer lists
 it, the voice is no longer told of it, and LED 2 stops flashing once no result waits. An answer that
 the unit has not decided yet (below) does not keep it flashing. Every gate closing, a pause or a light
