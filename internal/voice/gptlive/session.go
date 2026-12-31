@@ -103,10 +103,11 @@ type Config struct {
 	ServiceTier     string
 	Token           func(context.Context) (string, error)
 	// Instructions and BackendInstructions, unless blank, replace the
-	// meeting voice's standing instructions to GPT-Live (liveInstructions)
-	// and the fixed lines of its backend's (backendInstructions), for a
-	// voice that is not in a meeting, such as a phone call. The backend's
-	// routes to the functions follow either. The unit sets neither.
+	// meeting voice's own part of GPT-Live's instructions (liveMeeting) and
+	// of its backend's (backendMeeting), for a voice that is not in a
+	// meeting, such as a phone call. The engine's parts (liveEngine,
+	// backendEngine) and the backend's routes to the functions follow
+	// either. The unit sets neither.
 	Instructions        string
 	BackendInstructions string
 	// Trace, when set, is given each output audio delta and each output
@@ -242,7 +243,7 @@ func (v *Voice) Open(ctx context.Context, start *voice.Start) (voice.Conversatio
 		Type: evSessionStart,
 		Session: sessionConfig{
 			Model:        v.cfg.Model,
-			Instructions: liveInstructionsOr(v.cfg.Instructions),
+			Instructions: liveInstructionsWith(v.cfg.Instructions),
 			Store:        false,
 			Delegation: delegation{Type: "responses", Responses: responses{
 				Model:             v.cfg.BackendModel,

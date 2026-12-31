@@ -810,9 +810,9 @@ func formats(s *dgagenttest.SettingsMessage) error {
 
 // TestConfiguredInstructionsReplaceTheStandingOnes fails if every think
 // entry's prompt does not start with Config.Instructions in place of the
-// meeting voice's standing instructions, with the routes to the functions
-// after them; or if, with Instructions unset or blank, the standing ones are
-// not there.
+// meeting voice's own instructions, then the engine's own
+// (engineInstructions), with the routes to the functions after them; or if,
+// with Instructions unset or blank, the meeting voice's own are not there.
 func TestConfiguredInstructionsReplaceTheStandingOnes(t *testing.T) {
 	const phone = "PHONE-STANDING You are on a call with one person."
 	routes := tools.Routing(s3Set)
@@ -821,8 +821,8 @@ func TestConfiguredInstructionsReplaceTheStandingOnes(t *testing.T) {
 	}
 	for _, tc := range []struct{ name, instructions, want string }{
 		{"configured", phone, phone},
-		{"unset", "", standingInstructions},
-		{"blank", " \n", standingInstructions},
+		{"unset", "", meetingInstructions},
+		{"blank", " \n", meetingInstructions},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			o := openWith(t, Config{Instructions: tc.instructions}, voice.Start{SessionID: "sess-1", Functions: s3Set})
@@ -831,8 +831,10 @@ func TestConfiguredInstructionsReplaceTheStandingOnes(t *testing.T) {
 			}
 			for i := range o.settings.Agent.Think {
 				prompt := o.settings.Agent.Think[i].Prompt
-				if !strings.HasPrefix(prompt, tc.want+"\n\n") {
-					t.Errorf("think %d's prompt does not start with %q:\n%s", i, tc.want, prompt)
+				// The engine's own rules follow the meeting's or the
+				// configured text: they hold for every voice on it.
+				if !strings.HasPrefix(prompt, tc.want+"\n\n"+engineInstructions+"\n\n") {
+					t.Errorf("think %d's prompt does not start with %q and the engine's instructions:\n%s", i, tc.want, prompt)
 				}
 				if tc.want == phone && strings.Contains(prompt, "office meeting") {
 					t.Errorf("think %d's prompt keeps the meeting voice's instructions:\n%s", i, prompt)

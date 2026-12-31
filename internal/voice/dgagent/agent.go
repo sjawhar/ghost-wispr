@@ -98,10 +98,11 @@ type Config struct {
 	SpeakModel string // DefaultSpeakModel when empty
 	Keyterms   []string
 	Logger     *slog.Logger
-	// Instructions, unless blank, replace the meeting voice's standing
-	// instructions (standingInstructions) at the head of the prompt, for a
-	// voice that is not in a meeting, such as a phone call. The routes to
-	// the functions follow either. The unit sets none.
+	// Instructions, unless blank, replace the meeting voice's own
+	// instructions (meetingInstructions) at the head of the prompt, for a
+	// voice that is not in a meeting, such as a phone call. The engine's
+	// instructions (engineInstructions) and the routes to the functions
+	// follow either. The unit sets none.
 	Instructions string
 	// OpenBound gives Open its handshake's context, which ends
 	// handshakeTimeout after Open began; nil is context.WithTimeout, on the
