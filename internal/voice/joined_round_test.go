@@ -551,22 +551,22 @@ func (e *slowRegistry) ranTogether() bool {
 }
 
 // TestASlowRegistryCostsARoundOneReadNotOnePerAgent fails if a round
-// reads the registry one agent at a time. R3 gives a stored line 75 s to
-// reach an agent; nine agents and a registry that answers in nine seconds
-// spend 81 s of that before the first pointer leaves, so a round that reads
+// reads the registry one agent at a time. R3 gives a stored line 90 s to
+// reach an agent; ten agents and a registry that answers in ten seconds
+// spend 100 s before the last agent's pointer leaves, so a round that reads
 // them one after another misses the window on its own.
 func TestASlowRegistryCostsARoundOneReadNotOnePerAgent(t *testing.T) {
 	runParallel(t)
 	rig := newJoinRig(t, "")
 	rig.record("sess-1")
-	agents := make([]string, 9)
+	agents := make([]string, 10)
 	for i := range agents {
 		agents[i] = fmt.Sprintf("agent-%d", i)
 		rig.join(agents[i])
 	}
 	rig.say("sess-1", "the bridge holds")
 	began := rig.clock.Now()
-	registry := &slowRegistry{joinEnvoy: rig.envoy, clock: rig.clock, reads: len(agents), took: 9 * time.Second, alone: 2 * time.Second}
+	registry := &slowRegistry{joinEnvoy: rig.envoy, clock: rig.clock, reads: len(agents), took: 10 * time.Second, alone: 2 * time.Second}
 	rig.roster.cfg.Envoy = registry
 
 	rig.round()
@@ -577,13 +577,13 @@ func TestASlowRegistryCostsARoundOneReadNotOnePerAgent(t *testing.T) {
 			longest = waited
 		}
 	}
-	t.Logf("nine joined agents and a registry that answers in %s: the reads ran together %t, and the longest wait for a pointer was %s",
-		registry.took, registry.ranTogether(), longest)
+	t.Logf("%d joined agents and a registry that answers in %s: the reads ran together %t, and the longest wait for a pointer was %s",
+		len(agents), registry.took, registry.ranTogether(), longest)
 	if !registry.ranTogether() {
 		t.Errorf("the round read the registry one agent at a time")
 	}
-	if longest > 75*time.Second {
-		t.Errorf("an agent waited %s for its pointer, want at most the 75 s R3 gives a stored line", longest)
+	if longest > 90*time.Second {
+		t.Errorf("an agent waited %s for its pointer, want at most the 90 s R3 gives a stored line", longest)
 	}
 }
 
@@ -593,7 +593,7 @@ func TestASlowRegistryCostsARoundOneReadNotOnePerAgent(t *testing.T) {
 // order they were made rather than the order the meetings ran. The agent
 // hears the end of the meeting it listened to first; a line of the next
 // meeting that waited a round behind it would be named up to two intervals
-// after it was stored, past the 75 s R3 gives it. It breaks if planRound
+// after it was stored, past the 90 s R3 gives it. It breaks if planRound
 // skips an agent that is owed a last pointer, and if owedQueue or sendQueue
 // puts the live pointer first.
 func TestAnOwedLastPointerAndTheNextMeetingsPointerGoInOneRound(t *testing.T) {
@@ -690,7 +690,7 @@ func TestAnAgentsNextPointerWaitsForTheLastPointerBeforeIt(t *testing.T) {
 // TestALastPointerSentMeanwhileHoldsBackNoPointerBehindIt fails if an
 // agent's queue in a round stops at a last pointer the end hook's own send
 // placed after the round planned it: the agent's live pointer of the next
-// meeting then waits a whole round, and its line can pass the 75 s R3 gives
+// meeting then waits a whole round, and its line can pass the 90 s R3 gives
 // it. The end hook's send lands between a round's plan and its sends only
 // in the moment Round leaves between them, so the test calls the two apart
 // and lands the send there. The run where nothing is sent meanwhile is the
@@ -790,13 +790,13 @@ func (e *meetingEnvoy) Send(ctx context.Context, request *envoy.SendRequest) (en
 }
 
 // TestARoundSendsToItsAgentsTogether fails if a round sends to its agents
-// one after another, or sends one agent two pointers at once. R3 gives
-// Envoy 15 s to store a pointer, and sends made one after another share
-// that among every agent of the round: nine sends Envoy takes nine seconds
-// each to store put the ninth pointer 81 s after its line. One agent's
-// pointers go one after another, the last pointer it is owed first. It
-// breaks if sendItems sends the agents in turn, and if one agent's queue
-// runs its sends together.
+// one after another, or sends one agent two pointers at once. No agent
+// waits for the sends of another (agentRoundWait), and sends made one after
+// another share one agent's wait among every agent of the round: nine sends
+// Envoy takes eleven seconds each to store put the ninth pointer 99 s after
+// its line, past the 90 s R3 gives it. One agent's pointers go one after
+// another, the last pointer it is owed first. It breaks if sendItems sends
+// the agents in turn, and if one agent's queue runs its sends together.
 func TestARoundSendsToItsAgentsTogether(t *testing.T) {
 	runParallel(t)
 	const agents = 9

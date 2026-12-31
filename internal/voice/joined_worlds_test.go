@@ -41,7 +41,7 @@ import (
 // agent went away while it listened (R5); no pointer of a join follows its
 // last pointer; no pointer names a session whose recording never started;
 // every line stored while everything answered is named to each join that
-// listens within 75 s (R3); and no join of a meeting is open once its
+// listens within 90 s (R3); and no join of a meeting is open once its
 // refinement has started. After the last step every fault stops, everything
 // answers for four rounds, and the world checks what must have arrived by
 // then (checkEnd).
@@ -62,7 +62,7 @@ import (
 // once, or leaves it active when that end's own write fails too
 // (session.Manager.startSession). What the world expects is the spec's, not
 // the roster's: a meeting whose end failed still records, so its joined
-// agents are owed its new lines within 75 s; a session whose recording
+// agents are owed its new lines within 90 s; a session whose recording
 // never started is no meeting.
 //
 // GW_RANDOM_WORLDS sets how many worlds run (50 by default, the gates run
@@ -734,7 +734,7 @@ type worldJoin struct {
 	rounds int // the rounds started when start gave it meeting
 }
 
-// dueLine is a line a joined agent must be told of within 75 s: join is the
+// dueLine is a line a joined agent must be told of within 90 s: join is the
 // world's join that listens to it, and round the first round due after it.
 type dueLine struct {
 	join      worldJoin
@@ -883,7 +883,7 @@ func (w *world) forgetGoneJoins() {
 	}
 }
 
-// checkDue checks R3's 75 s for each line stored while everything answered.
+// checkDue checks R3's 90 s for each line stored while everything answered.
 func (w *world) checkDue() {
 	now := w.clockNow()
 	keep := w.due[:0]
@@ -893,21 +893,21 @@ func (w *world) checkDue() {
 		if !w.unhealthy.Before(l.at.Add(-61 * time.Second)) {
 			continue
 		}
-		if now.Sub(l.at) < 75*time.Second {
+		if now.Sub(l.at) < 90*time.Second {
 			keep = append(keep, *l)
 			continue
 		}
 		named := false
 		for i := range stored {
 			p := &stored[i]
-			if p.agent == l.join.agent && p.session == l.meeting && p.since < l.ms && l.ms <= p.to && p.at.Sub(l.at) <= 75*time.Second {
+			if p.agent == l.join.agent && p.session == l.meeting && p.since < l.ms && l.ms <= p.to && p.at.Sub(l.at) <= 90*time.Second {
 				named = true
 			}
 		}
 		if named {
 			continue
 		}
-		w.problem("R3 75s%s: the line %d of %s was not named to %s within 75 s while everything answered",
+		w.problem("R3 90s%s: the line %d of %s was not named to %s within 90 s while everything answered",
 			w.joinCause(&l.join, w.byID[l.meeting], l.round), l.ms, l.meeting, l.join.agent)
 	}
 	w.due = keep
@@ -1627,7 +1627,7 @@ func (w *world) holdASend(agents []string, agent string) {
 	to := w.rec.next()
 	if outcome.err != nil || len(hold.refuse) > 0 {
 		// A refused send, a lost answer and a refused landing are faults
-		// like any other: no line is due within 75 s across them.
+		// like any other: no line is due within 90 s across them.
 		w.unhealthy = w.clockNow()
 	}
 	w.f.refuseLanding(nil)
