@@ -760,11 +760,11 @@ def parent_of(pid):
 
 
 def driver_parent(what):
-    """This fake's parent, the driver that WHAT holds up or reads: os.getppid(), once /proc shows it
-    a bash that runs an accept-voice.sh and still this process's parent. Anything else is a fault
-    this fake raises on, never a process it signals: an orphan's parent is whichever process took
-    it in, and a subreaper that passes the signals it gets on to its session would pass a SIGCONT
-    sent to it on to every process there."""
+    """This fake's parent, the driver, which WHAT holds up or whose sampler it holds: os.getppid(),
+    once /proc shows it a bash whose first argument is an accept-voice.sh and still this process's
+    parent. Anything else is a fault this fake raises on, never a process it signals: an orphan's
+    parent is whichever process took it in, and a subreaper that passes the signals it gets on to
+    its session would pass a SIGCONT sent to it on to every process there."""
     parent = os.getppid()
     try:
         with open("/proc/%d/comm" % parent) as c:
