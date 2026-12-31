@@ -3367,9 +3367,9 @@ func (l *Loop) startWaitingLocked(ex *loopExchange) {
 }
 
 // sessionOfTalkLocked is tk's recorder session, or the one its open waits
-// for.
+// for. One that a pause closed waits for none (consentLocked).
 func (l *Loop) sessionOfTalkLocked(tk *talk) string {
-	if tk.sessionID != "" {
+	if tk.sessionID != "" || tk.paused {
 		return tk.sessionID
 	}
 	return l.sessionOfStart(tk.openSeq + 1)

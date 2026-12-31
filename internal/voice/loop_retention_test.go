@@ -76,31 +76,40 @@ func reachable(r *loopRig, alive func() int) int {
 }
 
 // A gone conversation that the loop keeps for an answer that waits for a start is
-// let go with that answer, and not only when its limit's timer runs.
+// let go with that answer, and not only when its limit's timer runs. One that a
+// pause closes is not kept at all.
 func TestAConversationKeptForAStartIsLetGoWithItsAnswer(t *testing.T) {
 	runParallel(t)
 	for _, tc := range []struct {
 		name string
+		open bool // the conversation is still open then
 		do   func(*loopRig)
 	}{
-		{"it is recorded", func(r *loopRig) { r.startSession("sess-1") }},
-		{"a pause drops it", (*loopRig).closeGate},
-		{"its session is deleted", func(r *loopRig) {
+		{"it is recorded", false, func(r *loopRig) { r.startSession("sess-1") }},
+		{"a pause drops it", false, (*loopRig).closeGate},
+		{"a pause drops it as it closes the conversation", true, (*loopRig).closeGate},
+		{"its session is deleted", false, func(r *loopRig) {
 			r.setSession("sess-1")
 			r.setSession("")
 			r.l.SessionsDeleted([]string{"sess-1"})
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r, _, _ := goneRig(t, true, true, goes[0].do)
-			r.l.mu.Lock()
-			if n := len(r.l.unstarted); n != 1 {
+			r, _, c := lateAnswerRig(t, true, noSession)
+			decide(t, r, c, OutcomeHeld, sayUndecided(t, c, 3301, unboundAnswer)...)
+			w := weak.Make(r.talkOf(t, c))
+			if !tc.open {
+				c.endEvents()
+				eventually(t, "the conversation gone", r.noTalks)
+				r.l.mu.Lock()
+				kept := len(r.l.unstarted)
 				r.l.mu.Unlock()
-				t.Fatalf("control: the loop keeps %d gone conversations, want 1", n)
+				if kept != 1 {
+					t.Fatalf("control: the loop keeps %d gone conversations, want 1", kept)
+				}
 			}
-			w := weak.Make(r.l.unstarted[0])
-			r.l.mu.Unlock()
 			tc.do(r)
+			eventually(t, "the conversation gone", r.noTalks)
 			drainRecord(t, r)
 			if reachable(r, func() int {
 				if w.Value() != nil {

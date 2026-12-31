@@ -193,8 +193,9 @@ func TestAnAnswerWaitsForAStartAsLongAsAnIdleVoice(t *testing.T) {
 // A closing gate or the mute button ends an answer that waits for a start, as it
 // ends the held results of a session: what was said before a pause reaches no
 // later session. It does so whether the answer's conversation is gone, goes with
-// it, or still closes when the next session starts. The control: the voice turned
-// off and on, which ends no held result.
+// it, or still closes when the next session starts, also when a line of that
+// session is deleted then. The control: the voice turned off and on, which ends no
+// held result.
 func TestAnAnswerFromBeforeAPauseReachesNoLaterSession(t *testing.T) {
 	runParallel(t)
 	for _, tc := range []struct {
@@ -206,7 +207,7 @@ func TestAnAnswerFromBeforeAPauseReachesNoLaterSession(t *testing.T) {
 		{"the mute button", func(r *loopRig) { r.l.Stop("Jabra button") }, false},
 		{"control: the voice off and on", func(r *loopRig) { r.setEnabled(false); r.setEnabled(true) }, true},
 	} {
-		for _, conversation := range []string{"is gone", "goes", "still closes at the start"} {
+		for _, conversation := range []string{"is gone", "goes", "still closes at the start", "still closes at a deletion after it"} {
 			for _, lc := range lifecycles {
 				t.Run(fmt.Sprintf("%s/the conversation %s/%s", tc.name, conversation, lc.name), func(t *testing.T) {
 					r, rec, c := lateAnswerRig(t, lc.keeps, noSession)
@@ -215,13 +216,16 @@ func TestAnAnswerFromBeforeAPauseReachesNoLaterSession(t *testing.T) {
 						c.endEvents()
 						eventually(t, "the conversation gone", r.noTalks)
 					}
-					if conversation == "still closes at the start" {
+					if strings.HasPrefix(conversation, "still closes") {
 						closes := make(chan struct{})
 						c.mu.Lock()
 						c.closeGate = closes
 						c.mu.Unlock()
 						tc.do(r)
 						r.startSession("sess-1")
+						if conversation == "still closes at a deletion after it" {
+							r.l.SegmentsDeleted("sess-1")
+						}
 						close(closes)
 						eventually(t, "the conversation gone", r.noTalks)
 					} else {
