@@ -42,9 +42,10 @@ func (l oneLineTranscriber) Transcribe(context.Context, string) (transcribe.Batc
 }
 
 // supersededRefinement is an ended session with its recording on this unit,
-// and a manager that refines it through a store whose first mark of the
-// refinement stalls and then fails (heldFirstMarkStore): the first attempt
-// at the refinement fails once a second attempt has begun.
+// and a manager that refines it. Made by newSupersededRefinement, the
+// manager's store is store, whose first mark of the refinement stalls and
+// then fails (heldFirstMarkStore): the first attempt at the refinement fails
+// once a second attempt has begun. Made by newRefinedSession, store is nil.
 type supersededRefinement struct {
 	db      *storage.SQLiteStore
 	store   *heldFirstMarkStore
@@ -57,7 +58,9 @@ type supersededRefinement struct {
 
 const supersededLine = "the newer attempt's line"
 
-func newSupersededRefinement(t *testing.T) *supersededRefinement {
+// newRefinedSession is an ended session with its recording in s.dir, and a
+// manager that refines it through store(s.db).
+func newRefinedSession(t *testing.T, store func(*storage.SQLiteStore) session.Store) *supersededRefinement {
 	t.Helper()
 	s := &supersededRefinement{dir: t.TempDir(), id: "20261120080131", started: time.Date(2026, 11, 20, 8, 1, 31, 0, time.UTC)}
 	s.db = openTestStore(t, filepath.Join(t.TempDir(), "superseded.db"))
@@ -71,10 +74,20 @@ func newSupersededRefinement(t *testing.T) *supersededRefinement {
 	if err := s.db.EndSession(s.id, s.started.Add(time.Minute), s.audio, ""); err != nil {
 		t.Fatal(err)
 	}
-	s.store = &heldFirstMarkStore{SQLiteStore: s.db, entered: make(chan struct{}), release: make(chan struct{})}
-	s.manager = session.NewManager(s.store, nil, nil, nil, session.NewDetector(time.Hour), 0)
+	s.manager = session.NewManager(store(s.db), nil, nil, nil, session.NewDetector(time.Hour), 0)
 	s.manager.SetBatchTranscriber(oneLineTranscriber(supersededLine))
 	t.Cleanup(func() { _ = s.manager.StopBackground(context.Background()) })
+	return s
+}
+
+func newSupersededRefinement(t *testing.T) *supersededRefinement {
+	t.Helper()
+	var held *heldFirstMarkStore
+	s := newRefinedSession(t, func(db *storage.SQLiteStore) session.Store {
+		held = &heldFirstMarkStore{SQLiteStore: db, entered: make(chan struct{}), release: make(chan struct{})}
+		return held
+	})
+	s.store = held
 	return s
 }
 
@@ -175,5 +188,73 @@ func TestARetryWhoseRefinementWasSupersededLeavesNoFailureWarning(t *testing.T) 
 	}
 	if status, transcript := s.refinement(t); status != storage.RefinementCompleted || transcript != supersededLine {
 		t.Errorf("the refinement is %q with %q after both presses; want it completed with %q", status, transcript, supersededLine)
+	}
+}
+
+// secondMarkFailsStore is a SQLite store whose second mark of an owed
+// refinement (MarkRefinementSealWait) fails, as a write that errors does.
+// Every other mark is the store's own.
+type secondMarkFailsStore struct {
+	*storage.SQLiteStore
+	calls atomic.Int32
+}
+
+func (s *secondMarkFailsStore) MarkRefinementSealWait(id string) error {
+	if s.calls.Add(1) == 2 {
+		return errors.New("synthetic failure of the newer press's mark")
+	}
+	return s.SQLiteStore.MarkRefinementSealWait(id)
+}
+
+// TestAnOlderRetryThatGivesWayKeepsTheNewerPressesFailureWarning fails if a
+// Retry press that gives way to a newer press clears the newer press's
+// "Retry refinement failed" warning from /api/status. The older press waits
+// for the session's lines to be sealed; the newer press cannot mark the
+// refinement owed, so it records the refinement failed and warns of it;
+// the older press then sees the newer one and gives way, refining nothing.
+// Its give-way returned nil, which the Retry wrapper
+// (retryRefinementWithFailureWarning) read as a refinement that succeeded:
+// it cleared the newer press's warning while the refinement stayed failed.
+func TestAnOlderRetryThatGivesWayKeepsTheNewerPressesFailureWarning(t *testing.T) {
+	runParallel(t)
+	s := newRefinedSession(t, func(db *storage.SQLiteStore) session.Store { return &secondMarkFailsStore{SQLiteStore: db} })
+	manager, id := s.manager, s.id
+	var sealed atomic.Bool
+	asked := make(chan struct{}, 1)
+	manager.SetSessionSealedHook(func(string) error {
+		select {
+		case asked <- struct{}{}:
+		default:
+		}
+		if sealed.Load() {
+			return nil
+		}
+		return errors.New("the session's lines are not sealed yet")
+	})
+	warnings := newWarningsRegistry()
+	retry := retryRunner(s.db, func() string { return s.dir }, nil, manager.RefineSession, warnings).retryRefinement
+	older := make(chan error, 1)
+	go func() { older <- retry(context.Background(), id) }()
+	waitSuperseded(t, asked, "the older press did not call the sealed hook")
+	if err := retry(context.Background(), id); err == nil {
+		t.Fatal("control: the newer press, whose mark failed, returned no error")
+	}
+	if keys := warnings.KeysWithPrefix(refinementRetryWarningKeyPrefix); len(keys) != 1 {
+		t.Fatalf("control: after the newer press's mark failed, /api/status warns %v; want its Retry warning", warnings.List())
+	}
+	sealed.Store(true)
+	select {
+	case err := <-older:
+		if !errors.Is(err, session.ErrRefinementSuperseded) {
+			t.Errorf("the older press, which gave way to the newer one, returned %v; want an error that wraps session.ErrRefinementSuperseded", err)
+		}
+	case <-time.After(60 * time.Second):
+		t.Fatal("the older press did not return within 60 s")
+	}
+	if keys := warnings.KeysWithPrefix(refinementRetryWarningKeyPrefix); len(keys) != 1 {
+		t.Errorf("after the older press gave way, /api/status warns %v; want the newer press's Retry warning, for a refinement that is still failed", warnings.List())
+	}
+	if status, _ := s.refinement(t); status != storage.RefinementFailed {
+		t.Errorf("the refinement is %q after both presses; want it failed, as the newer press recorded it", status)
 	}
 }

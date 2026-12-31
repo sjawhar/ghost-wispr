@@ -18,8 +18,12 @@ var ErrCapturePaused = errors.New("capture is paused")
 var ErrCaptureNotPaused = errors.New("capture is not paused")
 
 // ErrRefinementSuperseded is in the error RefineSession returns when its
-// attempt at a session's refinement failed after a newer attempt at it had
-// begun: the newer attempt owns the refinement, and its outcome stands. The
-// manager records and announces nothing for the older attempt, and a caller
-// must not either.
+// attempt at a session's refinement gave way to a newer attempt at it: in
+// the wait for the sealed lines or at its claim, once the newer one had
+// begun, or by failing after the newer one began (its owed mark or its
+// transcription). The newer attempt owns the refinement, its outcome
+// stands, and it makes the summary. The manager records, announces and
+// summarizes nothing for the older attempt, and a caller must record no
+// failure for it, and clear no warning, either: nothing failed, and nothing
+// was refined.
 var ErrRefinementSuperseded = errors.New("a newer attempt at the session's refinement began, and its outcome stands")

@@ -170,8 +170,8 @@ func TestAnOlderRefinementWhoseTranscriptionFailsLeavesANewerOnesTranscript(t *t
 		t.Fatalf("control: the newer attempt left the refinement %q with %q; want it completed with its lines", before.RefinementStatus, before.RefinedTranscript)
 	}
 	close(transcriber.release)
-	if err := <-returned; err != nil {
-		t.Fatalf("the older attempt: %v", err)
+	if err := <-returned; !errors.Is(err, ErrRefinementSuperseded) {
+		t.Fatalf("the older attempt, whose transcription failed after the newer one began, returned %v; want an error that wraps ErrRefinementSuperseded", err)
 	}
 	after, err := db.GetSession(id)
 	if err != nil {
@@ -182,5 +182,39 @@ func TestAnOlderRefinementWhoseTranscriptionFailsLeavesANewerOnesTranscript(t *t
 	}
 	if got := refinementStatuses(hub, id); len(got) != 1 || got[0] != storage.ComponentStatusConnected {
 		t.Errorf("the refinement announcements are %v; want the newer attempt's completion alone, [%s]", got, storage.ComponentStatusConnected)
+	}
+}
+
+// TestAnOlderRefinementWhoseTranscriptionFailsMakesNoSummary fails if a
+// refinement attempt whose transcription fails after a newer attempt of the
+// same session began makes a summary, or returns an error that does not
+// wrap ErrRefinementSuperseded. The newer attempt summarizes the session
+// with its own transcript; the older one's summary was a second one of the
+// same transcript, and its nil told its caller that it had refined the
+// session.
+func TestAnOlderRefinementWhoseTranscriptionFailsMakesNoSummary(t *testing.T) {
+	db := openStore(t, "superseded-summary.db")
+	const id = "20261120080131"
+	audio := endedWithRecording(t, db, id)
+	summarizer := &countingSummarizer{}
+	manager := NewManager(db, nil, summarizer, nil, NewDetector(time.Hour), 0)
+	transcriber := &heldFirstTranscriber{entered: make(chan struct{}), release: make(chan struct{}), transcript: "the newer attempt's lines"}
+	manager.SetBatchTranscriber(transcriber)
+	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
+	returned := make(chan error, 1)
+	go func() { returned <- manager.RefineSession(context.Background(), id, audio, time.Time{}) }()
+	<-transcriber.entered
+	if err := manager.RefineSession(context.Background(), id, audio, time.Time{}); err != nil {
+		t.Fatalf("the newer attempt: %v", err)
+	}
+	if got := summarizer.calls.Load(); got != 1 {
+		t.Fatalf("control: the newer attempt made %d summaries; want 1", got)
+	}
+	close(transcriber.release)
+	if err := <-returned; !errors.Is(err, ErrRefinementSuperseded) {
+		t.Errorf("the older attempt, whose transcription failed after the newer one began, returned %v; want an error that wraps ErrRefinementSuperseded", err)
+	}
+	if got := summarizer.calls.Load(); got != 1 {
+		t.Errorf("summaries after both attempts = %d; want 1, the newer attempt's: the older, superseded attempt summarized the session again", got)
 	}
 }
