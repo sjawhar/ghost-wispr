@@ -168,6 +168,9 @@ func TestASendStatesItsOutcome(t *testing.T) {
 		{"sent", nil, StateSent},
 		{"lost answer", context.DeadlineExceeded, StateUnknown},
 		{"refused before sending", fmt.Errorf("%w: the ask changed", errNotSent), StateFailed},
+		{"refused by Dispatch", &HTTPError{Method: "POST", Route: "answer", Status: 409}, StateFailed},
+		{"a redirect, not followed", &HTTPError{Method: "POST", Route: "answer", Status: 302}, StateFailed},
+		{"a server error, maybe after the write", &HTTPError{Method: "POST", Route: "answer", Status: 502}, StateUnknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			q, timers, done := testQueue(t)
@@ -194,9 +197,10 @@ func TestASendStatesItsOutcome(t *testing.T) {
 // 8 s start before the voice has finished the words that tell Sami of it
 // (the first full run: an approval sent 1.2 s before "undo that" ended, the
 // voice still speaking for most of the 8 s), if words from before the write
-// start them, if a second speech restarts them, or if a write the voice
-// never tells of is never sent. The control for the last: the fallback
-// timer, 20 s, sends it.
+// start them, if a later speech (the receipt after a "let me check") does
+// not start them again, if that pushes the send past 20 s after it was
+// queued, or if a write the voice never tells of is never sent. The control
+// for the last: the fallback timer, 20 s, sends it.
 func TestTheUndoTimeStartsWhenTheVoiceStopsSpeaking(t *testing.T) {
 	q, timers, done := testQueue(t)
 	clock := time.Now()
@@ -221,28 +225,76 @@ func TestTheUndoTimeStartsWhenTheVoiceStopsSpeaking(t *testing.T) {
 		t.Fatalf("due %v after the speech ended, want 8 s", due.Sub(clock))
 	}
 	clock = queuedAt.Add(9 * time.Second)
-	q.Arm(queuedAt.Add(8 * time.Second)) // a second speech ends
-	if len(timers.waits) != 2 {
-		t.Fatalf("a second speech restarted the wait: timers %v", timers.waits)
+	q.Arm(queuedAt.Add(8 * time.Second)) // the receipt, a second speech, ends
+	if len(timers.waits) != 3 || timers.waits[2] != 8*time.Second || !timers.stopped(1) {
+		t.Fatalf("the receipt did not start the 8 s again: timers %v", timers.waits)
 	}
-	// "Undo that", 3 s after the speech ended: the first run refused it.
+	clock = queuedAt.Add(15 * time.Second)
+	q.Arm(queuedAt.Add(14 * time.Second)) // a third speech ends
+	if len(timers.waits) != 4 || timers.waits[3] != 5*time.Second {
+		t.Fatalf("a speech 15 s in timed the write for %v; want 5 s, the rest of the 20 s", timers.waits)
+	}
+	if due := q.Items()[0].Due; !due.Equal(queuedAt.Add(20 * time.Second)) {
+		t.Fatalf("due %v after the write was queued, want 20 s at most", due.Sub(queuedAt))
+	}
+	// "Undo that", soon after the speech ended: the first run refused it.
 	if u, err := q.Undo(""); err != nil || u.Act != "q1" || u.State != StateCancelled {
-		t.Fatalf("undo 3 s after the voice stopped = %+v, %v; want q1 cancelled", u, err)
+		t.Fatalf("undo after the voice stopped = %+v, %v; want q1 cancelled", u, err)
 	}
-	timers.fire(1)
+	timers.fire(3)
 	if sends.Load() != 0 {
 		t.Fatal("an undone write was sent")
 	}
 
 	// A write the voice never tells of: the fallback sends it, once.
 	q.Add("answer_ask", "ask-1", "An ask", "option 2", "call-2", send)
-	timers.fire(2)
+	timers.fire(4)
 	if sends.Load() != 1 || len(*done) != 1 || (*done)[0].State != StateSent {
 		t.Fatalf("the fallback sent %d, done %+v; want one sent", sends.Load(), *done)
 	}
 	clock = clock.Add(time.Minute)
 	q.Arm(clock) // a speech ends after the fallback sent it
-	if len(timers.waits) != 3 {
+	if len(timers.waits) != 5 {
 		t.Fatalf("a sent write was armed again: timers %v", timers.waits)
+	}
+}
+
+// TestFlushWaitsForASendInFlight fails if Flush, at shutdown, returns while
+// a send whose timer already fired has not ended: the process would exit
+// before the write reached Dispatch. The control: Flush returns once the
+// send ends.
+func TestFlushWaitsForASendInFlight(t *testing.T) {
+	q, timers, _ := testQueue(t)
+	release := make(chan struct{})
+	q.Add("review", "ask-2", "A checklist", "approve version 3", "call-1", func(context.Context) error {
+		<-release
+		return nil
+	})
+	go timers.fire(0)
+	deadline := time.Now().Add(5 * time.Second)
+	for q.Items()[0].State != StateSending {
+		if time.Now().After(deadline) {
+			t.Fatal("the send did not start")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	flushed := make(chan struct{})
+	go func() {
+		q.Flush()
+		close(flushed)
+	}()
+	select {
+	case <-flushed:
+		t.Fatal("Flush returned while the send was still in flight")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-flushed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("control: Flush did not return after the send ended")
+	}
+	if got := q.Items()[0].State; got != StateSent {
+		t.Fatalf("state after Flush = %s, want sent", got)
 	}
 }

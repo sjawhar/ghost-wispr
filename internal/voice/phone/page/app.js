@@ -10,6 +10,9 @@ const $ = (id) => document.getElementById(id);
 let ws = null;
 let ctx = null;
 let player = null;
+let stream = null; // the microphone
+let pinger = 0;
+let announcing = false; // the page itself speaks a write's failure
 let muted = false;
 let speaking = false; // the voice speaks (server state)
 let localPause = false;
@@ -19,6 +22,27 @@ let floor = 0.01; // the room's level while the voice is quiet
 let lastFlushAt = 0;
 
 const send = (o) => ws && ws.readyState === 1 && ws.send(JSON.stringify(o));
+
+// setPause pauses or resumes playback here, and tells the server, so it
+// does not wait on a paused page to take the voice's next words.
+function setPause(on) {
+  if (localPause === on) return;
+  localPause = on;
+  if (player) player.port.postMessage({ type: "pause", on });
+  send({ type: "pause", on });
+}
+
+// announce says text with the phone's own voice: a write's failure is
+// heard even when the voice says nothing (Deepgram's prompt update speaks
+// nothing). The microphone sends silence meanwhile, so the voice does not
+// take it for Sami.
+function announce(text) {
+  if (!("speechSynthesis" in window)) return;
+  const u = new SpeechSynthesisUtterance(text);
+  u.onstart = () => (announcing = true);
+  u.onend = u.onerror = () => (announcing = false);
+  speechSynthesis.speak(u);
+}
 
 function line(cls, text) {
   const d = document.createElement("div");
@@ -99,8 +123,7 @@ function level(v) {
     quietSince = 0;
     if (!loudSince) loudSince = now;
     if (!localPause && now - loudSince >= 150) {
-      localPause = true;
-      player.port.postMessage({ type: "pause", on: true });
+      setPause(true);
       $("state").textContent = "Paused for you";
     }
   } else {
@@ -108,8 +131,7 @@ function level(v) {
     if (localPause) {
       if (!quietSince) quietSince = now;
       if (now - quietSince >= 1500 && lastFlushAt < quietSince) {
-        localPause = false;
-        player.port.postMessage({ type: "pause", on: false });
+        setPause(false);
         $("state").textContent = "Speaking";
       }
     }
@@ -120,6 +142,7 @@ function onMessage(m) {
   switch (m.type) {
     case "flush":
       lastFlushAt = performance.now();
+      // The flush ends the worklet's pause; the server ended its own.
       localPause = false;
       player.port.postMessage({ type: "flush", gen: m.gen });
       break;
@@ -134,10 +157,7 @@ function onMessage(m) {
       break;
     case "state":
       speaking = !!m.speaking;
-      if (!speaking && localPause) {
-        localPause = false;
-        player.port.postMessage({ type: "pause", on: false });
-      }
+      if (!speaking) setPause(false);
       $("state").textContent = speaking ? "Speaking" : muted ? "Muted" : "Listening";
       break;
     case "call":
@@ -154,9 +174,14 @@ function onMessage(m) {
       } else if (n.kind === "agent_reply") {
         card("reply", n.title + " replied: " + n.text);
         chime("ok");
+      } else if (n.kind === "unknown") {
+        card("bad", "MAYBE SENT: " + n.title + ": " + n.text);
+        chime("error");
+        announce("Maybe not sent, on " + n.title + ". Check it in Dispatch.");
       } else {
         card("bad", "NOT SENT (" + n.kind + "): " + n.title + ": " + n.text);
         chime("error");
+        announce("Not sent, on " + n.title + ".");
       }
       break;
     }
@@ -176,10 +201,13 @@ function onMessage(m) {
   }
 }
 
+// start opens the microphone, the audio and the socket. A reconnect starts
+// all three again: the new call's speaker counts from generation 0, and the
+// microphone is off while no call is.
 async function start() {
   $("go").disabled = true;
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({
+    stream = await navigator.mediaDevices.getUserMedia({
       audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
     });
     ctx = new AudioContext({ latencyHint: "interactive" });
@@ -197,41 +225,54 @@ async function start() {
     };
     mic.port.onmessage = (e) => {
       level(e.data.level);
-      if (ws && ws.readyState === 1 && !muted) ws.send(e.data.pcm);
+      if (!ws || ws.readyState !== 1 || muted) return;
+      ws.send(announcing ? new ArrayBuffer(e.data.pcm.byteLength) : e.data.pcm);
     };
     connect();
     try {
       await navigator.wakeLock.request("screen");
     } catch {}
-    document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "visible") ctx.resume();
-    });
   } catch (err) {
     card("bad", "Could not start: " + err.message);
+    stop();
     $("go").disabled = false;
   }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && ctx) ctx.resume();
+});
+
+// stop ends the microphone and the audio.
+function stop() {
+  if (stream) stream.getTracks().forEach((t) => t.stop());
+  if (ctx) ctx.close();
+  stream = ctx = player = null;
+  localPause = speaking = false;
 }
 
 function connect() {
   ws = new WebSocket(wsUrl);
   ws.binaryType = "arraybuffer";
   ws.onopen = () => {
+    // A new call: the player starts from generation 0, as its speaker does.
+    player.port.postMessage({ type: "reset" });
     $("state").textContent = "Connecting the voice";
     $("mute").disabled = false;
+    pinger = setInterval(() => send({ type: "ping" }), 15000);
   };
   ws.onclose = () => {
+    clearInterval(pinger);
+    stop();
     $("state").textContent = "Disconnected";
     $("mute").disabled = true;
     $("go").disabled = false;
     $("go").textContent = "Reconnect";
-    $("go").onclick = () => {
-      $("go").disabled = true;
-      connect();
-    };
+    $("go").onclick = start;
   };
   ws.onmessage = (e) => {
     if (typeof e.data !== "string") {
-      player.port.postMessage({ type: "pcm", data: e.data }, [e.data]);
+      if (player) player.port.postMessage({ type: "pcm", data: e.data }, [e.data]);
       return;
     }
     onMessage(JSON.parse(e.data));

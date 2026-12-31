@@ -54,13 +54,34 @@ type ApprovedVersion struct {
 	Version int `json:"version"`
 }
 
-// Approval is what an approval ask asks to approve.
+// Approval is what an approval ask asks to approve: its primary document,
+// and every document the ask holds (a spec and its verification document,
+// each at its own version). Dispatch's review route sets the verdict on all
+// of them at once.
 type Approval struct {
 	ArtifactID       string           `json:"artifact_id"`
 	Name             string           `json:"name"`
 	Version          int              `json:"version"`
 	RequestedVersion int              `json:"requested_version"`
 	Approved         *ApprovedVersion `json:"approved,omitempty"`
+	Documents        []ApprovalDoc    `json:"documents,omitempty"`
+}
+
+// ApprovalDoc is one document an approval ask asks to approve.
+type ApprovalDoc struct {
+	ArtifactID       string `json:"artifact_id"`
+	Name             string `json:"name"`
+	Version          int    `json:"version"`
+	RequestedVersion int    `json:"requested_version"`
+}
+
+// Docs is every document the approval asks to approve: Documents, or the
+// primary document alone when Dispatch lists none.
+func (a *Approval) Docs() []ApprovalDoc {
+	if len(a.Documents) > 0 {
+		return a.Documents
+	}
+	return []ApprovalDoc{{ArtifactID: a.ArtifactID, Name: a.Name, Version: a.Version, RequestedVersion: a.RequestedVersion}}
 }
 
 // Reply is one reply in an ask's thread.
@@ -132,12 +153,42 @@ type Dispatch struct {
 
 // NewDispatch returns a client for the server at base with token. A nil
 // client sends through http.ProxyFromEnvironment with a 20 s timeout, so a
-// broker's airlock proxy (HTTPS_PROXY) can put the real token on.
+// broker's airlock proxy (HTTPS_PROXY) can put the real token on. The
+// client follows no redirect: a proxy's redirect to a sign-in page would
+// turn a write into a read that succeeds, and a write is never made on a
+// redirect's word.
 func NewDispatch(base, token string, client *http.Client) *Dispatch {
 	if client == nil {
 		client = &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{Proxy: http.ProxyFromEnvironment}}
 	}
-	return &Dispatch{base: strings.TrimRight(base, "/"), token: strings.TrimSpace(token), client: client, Assignee: "me"}
+	own := *client
+	own.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &Dispatch{base: strings.TrimRight(base, "/"), token: strings.TrimSpace(token), client: &own, Assignee: "me"}
+}
+
+// redacted is what stands for a token an answer echoes.
+const redacted = "[redacted]"
+
+// minRedact is the shortest token redact looks for: no credential is
+// shorter, and a short word would be cut from ordinary text.
+const minRedact = 8
+
+// redact replaces each copy of token in data, so a service that echoes the
+// credential in an answer or an error never passes it to the model, the
+// page or the audit log.
+func redact(data []byte, token string) []byte {
+	if len(token) < minRedact || !bytes.Contains(data, []byte(token)) {
+		return data
+	}
+	return bytes.ReplaceAll(data, []byte(token), []byte(redacted))
+}
+
+// redactErr is err with each copy of token replaced.
+func redactErr(err error, token string) error {
+	if err == nil || len(token) < minRedact || !strings.Contains(err.Error(), token) {
+		return err
+	}
+	return errors.New(strings.ReplaceAll(err.Error(), token, redacted))
 }
 
 // HTTPError is an answer from Dispatch or GitHub that is no success. Code is
@@ -197,14 +248,16 @@ func (d *Dispatch) call(ctx context.Context, method, route, path string, in, out
 	}
 	resp, err := d.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("%s %s: %w", method, route, err)
+		return redactErr(fmt.Errorf("%s %s: %w", method, route, err), d.token)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxAnswer))
 	if err != nil {
-		return fmt.Errorf("%s %s: read: %w", method, route, err)
+		return redactErr(fmt.Errorf("%s %s: read: %w", method, route, err), d.token)
 	}
+	data = redact(data, d.token)
 	if resp.StatusCode >= 300 {
+		// A redirect is refused too: what it points at was not written.
 		return answerError(method, route, resp.StatusCode, data)
 	}
 	if out != nil && len(bytes.TrimSpace(data)) > 0 {
@@ -393,32 +446,60 @@ func (d *Dispatch) DeleteComment(ctx context.Context, id string) error {
 
 // SendToAgent sends a session a message as the token's person, with the
 // delivery mode btw (a side question), aside or steer, and returns the
-// message's id.
-func (d *Dispatch) SendToAgent(ctx context.Context, session, body, delivery, inReplyTo string) (string, error) {
+// message's id and its delivery as the relay settled it.
+func (d *Dispatch) SendToAgent(ctx context.Context, session, body, delivery, inReplyTo string) (MessageSent, error) {
 	if !safeID(session) {
-		return "", errors.New("a session id is letters, digits and dashes")
+		return MessageSent{}, errors.New("a session id is letters, digits and dashes")
 	}
 	in := map[string]string{"body": body, "delivery": delivery}
 	if inReplyTo != "" {
 		in["in_reply_to"] = inReplyTo
 	}
+	type deliveryOut struct {
+		Attempt int     `json:"attempt"`
+		State   string  `json:"state"`
+		Error   *string `json:"error"`
+	}
 	var answer struct {
-		ID      string `json:"id"`
-		Message struct {
-			ID string `json:"id"`
+		ID         string        `json:"id"`
+		Deliveries []deliveryOut `json:"deliveries"`
+		Message    struct {
+			ID         string        `json:"id"`
+			Deliveries []deliveryOut `json:"deliveries"`
 		} `json:"message"`
 	}
 	if err := d.call(ctx, http.MethodPost, "send_to_agent", "/api/v1/agents/"+session+"/messages", in, &answer); err != nil {
-		return "", err
+		return MessageSent{}, err
 	}
-	id := answer.ID
-	if id == "" {
-		id = answer.Message.ID
+	out := MessageSent{ID: answer.ID}
+	deliveries := answer.Deliveries
+	if out.ID == "" {
+		out.ID, deliveries = answer.Message.ID, answer.Message.Deliveries
 	}
-	if id == "" {
-		return "", errors.New("POST message: the answer has no id")
+	if out.ID == "" {
+		return MessageSent{}, errors.New("POST message: the answer has no id")
 	}
-	return id, nil
+	// The latest attempt is the one the relay settled now.
+	latest := -1
+	for i := range deliveries {
+		if latest < 0 || deliveries[i].Attempt >= deliveries[latest].Attempt {
+			latest = i
+		}
+	}
+	if latest >= 0 {
+		out.State = deliveries[latest].State
+		if e := deliveries[latest].Error; e != nil {
+			out.Error = *e
+		}
+	}
+	return out, nil
+}
+
+// MessageSent is a message Dispatch took: its id, and its latest delivery
+// attempt's state ("sent", "queued" for a session not running now,
+// "pending", "failed") and error, as the relay settled it within a second.
+type MessageSent struct {
+	ID, State, Error string
 }
 
 // DeleteMessage deletes a message the token's person wrote.

@@ -21,6 +21,12 @@ const SpeakerRate = 24000
 // page has played all but this much (BufferFrames).
 const speakerHold = 300 * time.Millisecond
 
+// speakerPauseAhead is how much more than speakerHold the page may hold
+// while it pauses for Sami (he talks over the voice): Write goes on without
+// waiting for it, so the mixer is not held in a Write and the cut that
+// follows (a Drop) flushes the page at once, not when it resumes.
+const speakerPauseAhead = time.Second
+
 // speakerSilent is how long Write waits with no play report from the page
 // before it fails the stream: the page is gone.
 const speakerSilent = 5 * time.Second
@@ -48,6 +54,7 @@ type Speaker struct {
 	played   int64 // frames the page played of this generation, as it reported
 	reportAt time.Time
 	closed   bool
+	paused   bool // the page paused its playback for Sami (Pause)
 	flushAck chan int64
 	now      func() time.Time
 }
@@ -97,8 +104,16 @@ func (s *Speaker) Flushed(gen, frames int64) {
 	s.signal()
 }
 
+// Pause takes the page's word that it paused (on) or resumed its playback.
+func (s *Speaker) Pause(on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.paused = on
+	s.signal()
+}
+
 // Write sends frame to the page, waiting while the page holds speakerHold
-// unplayed.
+// unplayed, or speakerPauseAhead more while it pauses.
 func (s *Speaker) Write(frame []int16) error {
 	for {
 		s.mu.Lock()
@@ -106,7 +121,11 @@ func (s *Speaker) Write(frame []int16) error {
 			s.mu.Unlock()
 			return errSpeakerClosed
 		}
-		if s.written-s.played < s.hold {
+		limit := s.hold
+		if s.paused {
+			limit += int64(speakerPauseAhead) * SpeakerRate / int64(time.Second)
+		}
+		if s.written-s.played < limit {
 			break
 		}
 		if s.now().Sub(s.reportAt) > speakerSilent {
@@ -157,6 +176,7 @@ func (s *Speaker) Drop() (int, error) {
 	s.flushAck = ack
 	written, played := s.written, s.played
 	s.written, s.played = 0, 0
+	s.paused = false // a flush ends the page's pause
 	s.mu.Unlock()
 	msg, _ := json.Marshal(control{Type: "flush", Gen: gen})
 	if err := s.send(true, msg); err != nil {
@@ -184,6 +204,7 @@ func (s *Speaker) Close() error {
 	s.gen++
 	gen := s.gen
 	s.written, s.played = 0, 0
+	s.paused = false
 	s.mu.Unlock()
 	s.signal()
 	msg, _ := json.Marshal(control{Type: "flush", Gen: gen})

@@ -76,13 +76,14 @@ func (g *GitHub) get(ctx context.Context, route, path, accept string) ([]byte, e
 	}
 	resp, err := g.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("GitHub %s: %w", route, err)
+		return nil, redactErr(fmt.Errorf("GitHub %s: %w", route, err), g.token)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxAnswer))
 	if err != nil {
-		return nil, fmt.Errorf("GitHub %s: read: %w", route, err)
+		return nil, redactErr(fmt.Errorf("GitHub %s: read: %w", route, err), g.token)
 	}
+	data = redact(data, g.token)
 	if resp.StatusCode >= 300 {
 		return nil, answerError(http.MethodGet, "GitHub "+route, resp.StatusCode, data)
 	}
@@ -99,18 +100,23 @@ type PullReview struct {
 
 // PullSummary is what the voice reads of a pull request.
 type PullSummary struct {
-	Repo      string       `json:"repo"`
-	Number    int          `json:"number"`
-	Title     string       `json:"title"`
-	State     string       `json:"state"`
-	Author    string       `json:"author"`
-	Body      string       `json:"body,omitempty"`
-	Reviews   []PullReview `json:"reviews"`
-	Checks    CheckSummary `json:"checks"`
-	Changed   int          `json:"changed_files"`
-	Added     int          `json:"lines_added"`
-	Removed   int          `json:"lines_removed"`
-	Mergeable string       `json:"mergeable_state,omitempty"`
+	Repo    string       `json:"repo"`
+	Number  int          `json:"number"`
+	Title   string       `json:"title"`
+	State   string       `json:"state"`
+	Author  string       `json:"author"`
+	Body    string       `json:"body,omitempty"`
+	Reviews []PullReview `json:"reviews"`
+	// ReviewsUnavailable says why the reviews could not be read: then
+	// Reviews says nothing of them. ReviewsPartial is a list cut at its
+	// first page.
+	ReviewsUnavailable string       `json:"reviews_unavailable,omitempty"`
+	ReviewsPartial     bool         `json:"reviews_partial,omitempty"`
+	Checks             CheckSummary `json:"checks"`
+	Changed            int          `json:"changed_files"`
+	Added              int          `json:"lines_added"`
+	Removed            int          `json:"lines_removed"`
+	Mergeable          string       `json:"mergeable_state,omitempty"`
 }
 
 // CheckSummary counts a commit's check runs by outcome and names the ones
@@ -121,6 +127,11 @@ type CheckSummary struct {
 	Running int           `json:"running"`
 	Other   int           `json:"other"`
 	Failing []FailedCheck `json:"failing,omitempty"`
+	// Unavailable says why the checks could not be read: then the counts
+	// say nothing of them. Partial is a count of the first page of Total.
+	Unavailable string `json:"unavailable,omitempty"`
+	Partial     bool   `json:"partial,omitempty"`
+	Total       int    `json:"total,omitempty"`
 }
 
 // FailedCheck is a failed check run; Job is its id for github_job_log.
@@ -164,14 +175,20 @@ func (g *GitHub) Pull(ctx context.Context, repo string, number int) (PullSummary
 	} else if pr.Draft && pr.State == "open" {
 		s.State = "draft"
 	}
-	if data, err := g.get(ctx, "reviews", "/repos/"+repo+"/pulls/"+n+"/reviews?per_page=100", ""); err == nil {
+	data, err = g.get(ctx, "reviews", "/repos/"+repo+"/pulls/"+n+"/reviews?per_page=100", "")
+	if err != nil {
+		s.ReviewsUnavailable = unavailable(err)
+	} else {
 		var reviews []struct {
 			User        struct{ Login string } `json:"user"`
 			State       string                 `json:"state"`
 			Body        string                 `json:"body"`
 			SubmittedAt string                 `json:"submitted_at"`
 		}
-		if json.Unmarshal(data, &reviews) == nil {
+		if err := json.Unmarshal(data, &reviews); err != nil {
+			s.ReviewsUnavailable = "the answer could not be read"
+		} else {
+			s.ReviewsPartial = len(reviews) >= 100
 			latest := map[string]int{}
 			for _, r := range reviews {
 				if r.State == "PENDING" {
@@ -197,34 +214,53 @@ func (g *GitHub) Pull(ctx context.Context, repo string, number int) (PullSummary
 	if s.Reviews == nil {
 		s.Reviews = []PullReview{}
 	}
-	if pr.Head.SHA != "" && safeName(pr.Head.SHA) {
-		if data, err := g.get(ctx, "checks", "/repos/"+repo+"/commits/"+pr.Head.SHA+"/check-runs?per_page=100", ""); err == nil {
-			var runs struct {
-				CheckRuns []struct {
-					ID         int64  `json:"id"`
-					Name       string `json:"name"`
-					Status     string `json:"status"`
-					Conclusion string `json:"conclusion"`
-				} `json:"check_runs"`
-			}
-			if json.Unmarshal(data, &runs) == nil {
-				for _, r := range runs.CheckRuns {
-					switch {
-					case r.Status != "completed":
-						s.Checks.Running++
-					case r.Conclusion == "success" || r.Conclusion == "neutral" || r.Conclusion == "skipped":
-						s.Checks.Passed++
-					case r.Conclusion == "failure" || r.Conclusion == "timed_out" || r.Conclusion == "cancelled" || r.Conclusion == "action_required":
-						s.Checks.Failed++
-						s.Checks.Failing = append(s.Checks.Failing, FailedCheck{Name: r.Name, Job: r.ID})
-					default:
-						s.Checks.Other++
-					}
-				}
-			}
+	if pr.Head.SHA == "" || !safeName(pr.Head.SHA) {
+		s.Checks.Unavailable = "the pull request names no head commit"
+		return s, nil
+	}
+	data, err = g.get(ctx, "checks", "/repos/"+repo+"/commits/"+pr.Head.SHA+"/check-runs?per_page=100", "")
+	if err != nil {
+		s.Checks.Unavailable = unavailable(err)
+		return s, nil
+	}
+	var runs struct {
+		Total     int `json:"total_count"`
+		CheckRuns []struct {
+			ID         int64  `json:"id"`
+			Name       string `json:"name"`
+			Status     string `json:"status"`
+			Conclusion string `json:"conclusion"`
+		} `json:"check_runs"`
+	}
+	if err := json.Unmarshal(data, &runs); err != nil {
+		s.Checks.Unavailable = "the answer could not be read"
+		return s, nil
+	}
+	s.Checks.Total = runs.Total
+	s.Checks.Partial = runs.Total > len(runs.CheckRuns)
+	for _, r := range runs.CheckRuns {
+		switch {
+		case r.Status != "completed":
+			s.Checks.Running++
+		case r.Conclusion == "success" || r.Conclusion == "neutral" || r.Conclusion == "skipped":
+			s.Checks.Passed++
+		case r.Conclusion == "failure" || r.Conclusion == "timed_out" || r.Conclusion == "cancelled" || r.Conclusion == "action_required":
+			s.Checks.Failed++
+			s.Checks.Failing = append(s.Checks.Failing, FailedCheck{Name: r.Name, Job: r.ID})
+		default:
+			s.Checks.Other++
 		}
 	}
 	return s, nil
+}
+
+// unavailable is what the voice can say of a read GitHub refused.
+func unavailable(err error) string {
+	var h *HTTPError
+	if errors.As(err, &h) {
+		return fmt.Sprintf("GitHub refused the read (%d)", h.Status)
+	}
+	return "GitHub did not answer"
 }
 
 // File reads a file at ref ("" is the default branch), cut to max runes.

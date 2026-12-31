@@ -31,6 +31,11 @@ const resumeWithin = 15 * time.Minute
 // sendWait bounds one message's wait for the page's writer.
 const sendWait = 5 * time.Second
 
+// readIdle is how long the socket waits for any message from the page
+// before it counts the page as gone: the page's player reports about every
+// 43 ms, and the page pings every 15 s.
+const readIdle = 60 * time.Second
+
 // ServerConfig is what the phone's server uses.
 type ServerConfig struct {
 	// PathToken is the secret first path segment every request must carry.
@@ -51,6 +56,9 @@ type Server struct {
 	logins []string
 	up     websocket.Upgrader
 
+	// start is held by a socket from ending the call before it until its
+	// own call is published: two sockets never both start one.
+	start     sync.Mutex
 	mu        sync.Mutex
 	call      *Call
 	conn      *websocket.Conn
@@ -87,14 +95,26 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 }
 
 // sameOrigin holds when the page that opens the socket came from the host
-// the socket is on.
+// the socket is on, over HTTPS: an HTTP page on the same name is another
+// origin. Plain HTTP is taken only on this machine (127.0.0.1, ::1,
+// localhost), where tests and the runbook's checks run.
 func sameOrigin(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" {
 		return false
 	}
 	u, err := url.Parse(origin)
-	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && strings.EqualFold(u.Host, r.Host)
+	if err != nil || !strings.EqualFold(u.Host, r.Host) {
+		return false
+	}
+	switch u.Scheme {
+	case "https":
+		return true
+	case "http":
+		host := u.Hostname()
+		return host == "127.0.0.1" || host == "::1" || strings.EqualFold(host, "localhost")
+	}
+	return false
 }
 
 // allowed says whether r carries an allowed login. tailscale serve sets the
@@ -192,6 +212,12 @@ func (s *Server) socket(w http.ResponseWriter, r *http.Request) {
 	conn.SetReadLimit(1 << 20)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	// However the socket's work ends (the writer fails, the call ends, the
+	// page goes), the connection closes, and the read below returns.
+	go func() {
+		<-ctx.Done()
+		_ = conn.Close()
+	}()
 
 	out := make(chan outbound, 512)
 	writerDone := make(chan struct{})
@@ -225,6 +251,7 @@ func (s *Server) socket(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	s.start.Lock()
 	s.mu.Lock()
 	old, oldConn := s.call, s.conn
 	s.mu.Unlock()
@@ -242,22 +269,25 @@ func (s *Server) socket(w http.ResponseWriter, r *http.Request) {
 
 	call, err := s.cfg.NewCall(ctx, send, seed)
 	if err != nil {
+		s.start.Unlock()
 		s.cfg.Logf("phone: start a call: %v", err)
 		msg, _ := json.Marshal(pageMessage{Type: "error", Text: "The voice did not start: " + err.Error()})
 		_ = send(true, msg)
 		time.Sleep(200 * time.Millisecond)
-		_ = conn.Close()
+		cancel()
+		<-writerDone
 		return
 	}
 	s.mu.Lock()
 	s.call, s.conn, s.startedAt = call, conn, time.Now()
 	s.calls++
 	s.mu.Unlock()
+	s.start.Unlock()
 
 	go func() {
 		select {
 		case <-call.Done():
-			_ = conn.Close()
+			cancel()
 		case <-ctx.Done():
 		}
 	}()
@@ -271,6 +301,7 @@ func (s *Server) socket(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) read(conn *websocket.Conn, call *Call) {
 	for {
+		_ = conn.SetReadDeadline(time.Now().Add(readIdle))
 		kind, data, err := conn.ReadMessage()
 		if err != nil {
 			return
@@ -288,6 +319,8 @@ func (s *Server) read(conn *websocket.Conn, call *Call) {
 			call.Speaker().Played(m.Gen, m.Frames)
 		case "flushed":
 			call.Speaker().Flushed(m.Gen, m.Frames)
+		case "pause":
+			call.Speaker().Pause(m.On)
 		case "mute":
 			call.Mute(m.On)
 		case "undo":

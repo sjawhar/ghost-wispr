@@ -19,8 +19,9 @@ import (
 // sent or failed, or an agent's reply. The call shows it on the page and
 // tells the engine.
 type Note struct {
-	Kind    string    `json:"kind"` // sent, failed, agent_reply
+	Kind    string    `json:"kind"` // sent, failed, unknown, agent_reply
 	Act     string    `json:"act,omitempty"`
+	Ask     string    `json:"ask,omitempty"` // the ask id of a queued write
 	Title   string    `json:"title,omitempty"`
 	Text    string    `json:"text"`
 	Session string    `json:"session,omitempty"`
@@ -59,6 +60,28 @@ type askSnap struct {
 	EditedAt         *string
 	Labels           []string
 	RequestedVersion int
+	// Docs is each document an approval asks to approve, at the version
+	// asked when it was read.
+	Docs []ApprovalDoc
+	// Full is set by read_ask: Sami was told the whole ask, an approval's
+	// documents and what changed.
+	Full bool
+}
+
+// sameDocs holds when a and b ask to approve the same documents at the
+// same versions, in any order.
+func sameDocs(a, b []ApprovalDoc) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for _, x := range a {
+		if !slices.ContainsFunc(b, func(y ApprovalDoc) bool {
+			return y.ArtifactID == x.ArtifactID && y.RequestedVersion == x.RequestedVersion
+		}) {
+			return false
+		}
+	}
+	return true
 }
 
 func sameEdit(a, b *string) bool {
@@ -76,7 +99,19 @@ func changedSince(snap askSnap, a *Ask) string {
 	if snap.RequestedVersion > 0 && a.Approval != nil && a.Approval.RequestedVersion != snap.RequestedVersion {
 		return "A newer version was posted for approval since it was read to Sami. Call read_ask and tell him what changed before he decides."
 	}
+	if len(snap.Docs) > 0 && a.Approval != nil && !sameDocs(snap.Docs, a.Approval.Docs()) {
+		return "The documents this approval asks for changed since it was read to Sami. Call read_ask and tell him what it asks now before he decides."
+	}
 	return ""
+}
+
+// stillOpen says why a queued write on ask a must not leave now, or "": the
+// ask closed, or changed since snap.
+func stillOpen(snap askSnap, a *Ask) string {
+	if a.State != "" && a.State != "open" {
+		return "the ask is " + a.State + " now"
+	}
+	return changedSince(snap, a)
 }
 
 // snapshot is the ask as last read to the model.
@@ -92,7 +127,16 @@ type act struct {
 	ID, Kind, Target, Title, Text string
 	CommentID, MessageID          string
 	Session                       string
+	At                            time.Time
 	Undone                        bool
+	undoing                       bool // an undo of it is on its way
+}
+
+// runningCall is a function call begun and not ended.
+type runningCall struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	taken  bool // Run took it
 }
 
 // Functions is what the phone voice can call: the function set's Dispatch
@@ -103,8 +147,12 @@ type Functions struct {
 	queue    *Queue
 	logf     func(string, ...any)
 
-	mu        sync.Mutex
-	running   map[string]context.CancelFunc
+	mu      sync.Mutex
+	running map[string]*runningCall
+	// done is each call id that ran, was refused or was cancelled: the
+	// same id is not run again.
+	done      map[string]bool
+	missed    []Note            // failures no call was there to hear
 	refs      map[string]string // ask ref (a1) to ask id
 	ids       map[string]string // ask id to ref
 	snaps     map[string]askSnap
@@ -122,7 +170,7 @@ type Functions struct {
 // NewFunctions returns the phone's functions.
 func NewFunctions(cfg FunctionsConfig) *Functions {
 	f := &Functions{
-		cfg: cfg, handlers: map[string]handler{}, running: map[string]context.CancelFunc{},
+		cfg: cfg, handlers: map[string]handler{}, running: map[string]*runningCall{}, done: map[string]bool{},
 		refs: map[string]string{}, ids: map[string]string{}, snaps: map[string]askSnap{}, seen: map[string]bool{}, listeners: map[int]func(*Note){},
 		logf: cfg.Logf,
 	}
@@ -158,10 +206,10 @@ func (f *Functions) register() {
 		f.handlers[name] = handler{function: tools.Function{Name: name, Description: description, Parameters: params, Writes: writes}, run: run}
 	}
 	if f.cfg.Dispatch != nil {
-		add("inbox", "List the asks that wait on Sami in his Dispatch Inbox, most urgent first. Each ask has a ref (a1, a2, …) for the other functions; never say a ref, an id or a link aloud.", json.RawMessage(noArgs), false, f.inbox)
-		add("read_ask", "Read one ask in full: its question, its options with what each does, who asks and their session, its thread, the pull requests it names, and for an approval the versions and what changed since the version Sami approved.", schema(`"ask":{"type":"string","description":"The ask's ref from inbox, such as a2"}`, `"ask"`), false, f.readAsk)
+		add("inbox", "List the asks that wait on Sami in his Dispatch Inbox, most urgent first. Each ask has a ref (a1, a2, …) for the other functions; never say a ref, an id or a link aloud. An ask marked changed_since_read changed since it was read to Sami: call read_ask and tell him what it says now before he decides on it.", json.RawMessage(noArgs), false, f.inbox)
+		add("read_ask", "Read one ask in full: its question, its options with what each does, who asks and their session, its thread, the pull requests it names, and for an approval every document it asks to approve with its version, and what changed since the version Sami approved.", schema(`"ask":{"type":"string","description":"The ask's ref from inbox, such as a2"}`, `"ask"`), false, f.readAsk)
 		add("answer_ask", "Answer a question ask with Sami's choice. option is the exact label of the option he chose, or its number; text is his own words when he gave any; one of the two is needed. The answer is queued and sent "+f.queue.Wait().String()+" after you finish saying what you did; undo until then cancels it. After the call, say in one short sentence which ask you answered and how.", schema(`"ask":{"type":"string","description":"The ask's ref from inbox"},"option":{"type":"string","description":"The chosen option's exact label or number; separate several with |"},"text":{"type":"string","description":"Sami's own words for the answer, if he gave any"}`, `"ask"`), true, f.answerAsk)
-		add("review", "Approve an approval ask (decision approve), or request changes to it (decision request_changes, with reason: what Sami wants changed, in his words). The review is queued and sent "+f.queue.Wait().String()+" after you finish saying what you did; undo until then cancels it.", schema(`"ask":{"type":"string","description":"The ask's ref from inbox"},"decision":{"type":"string","description":"approve or request_changes"},"reason":{"type":"string","description":"Sami's words; required to request changes"}`, `"ask","decision"`), true, f.review)
+		add("review", "Approve an approval ask (decision approve), or request changes to it (decision request_changes, with reason: what Sami wants changed, in his words). The verdict is on every document the ask holds: name them all to Sami first (read_ask). The review is queued and sent "+f.queue.Wait().String()+" after you finish saying what you did; undo until then cancels it.", schema(`"ask":{"type":"string","description":"The ask's ref from inbox"},"decision":{"type":"string","description":"approve or request_changes"},"reason":{"type":"string","description":"Sami's words; required to request changes"}`, `"ask","decision"`), true, f.review)
 		add("decline_ask", "Decline an ask: it closes with no answer, and the asking agent decides without one. Queued and sent "+f.queue.Wait().String()+" after you finish saying what you did; undo until then cancels it.", schema(`"ask":{"type":"string","description":"The ask's ref from inbox"},"note":{"type":"string","description":"Sami's words, if any"}`, `"ask"`), true, f.declineAsk)
 		add("comment", "Write a comment on an issue as Sami, at once. body is what he asked to say, in plain words. Say after the call that it is posted; undo deletes it.", schema(`"issue":{"type":"string","description":"The issue key, from read_ask's issue_key"},"body":{"type":"string"}`, `"issue","body"`), true, f.comment)
 		add("ask_agent", "Ask an agent session a question as Sami, at once: a side question; its reply comes later as a note. target is the session id, from read_ask's asked_by_session. Undo deletes the message.", schema(`"target":{"type":"string","description":"The session id"},"text":{"type":"string"}`, `"target","text"`), true, f.askAgent)
@@ -230,26 +278,80 @@ func (f *Functions) AskOf(call *tools.Call, _ tools.Result) string {
 	return id
 }
 
+// Begin registers call id as the engine gives it, before anything runs it:
+// a cancel that comes before Run starts still stops it. It refuses an id
+// that was begun, run, refused or cancelled before, so one call is never
+// made twice.
+func (f *Functions) Begin(ctx context.Context, id string) bool {
+	if id == "" {
+		return true
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.done[id] || f.running[id] != nil {
+		return false
+	}
+	c, cancel := context.WithCancel(ctx)
+	f.running[id] = &runningCall{ctx: c, cancel: cancel}
+	return true
+}
+
+// take is the context a run of call id runs under, registering the call
+// when no Begin did, or why it must not run.
+func (f *Functions) take(ctx context.Context, id string) (context.Context, string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if id == "" {
+		return ctx, "" // a call with no id cannot be cancelled or repeated
+	}
+	r := f.running[id]
+	switch {
+	case r != nil && !r.taken:
+		r.taken = true
+	case r != nil || f.done[id]:
+		return nil, "A function call with this id was already run or cancelled."
+	default:
+		c, cancel := context.WithCancel(ctx)
+		r = &runningCall{ctx: c, cancel: cancel, taken: true}
+		f.running[id] = r
+	}
+	return r.ctx, ""
+}
+
+// finish ends call id: it is done, and never runs again.
+func (f *Functions) finish(id string) {
+	f.mu.Lock()
+	r := f.running[id]
+	delete(f.running, id)
+	if id != "" {
+		f.done[id] = true
+	}
+	f.mu.Unlock()
+	if r != nil {
+		r.cancel()
+	}
+}
+
+// Refuse ends a begun call without running it, and records why.
+func (f *Functions) Refuse(call *tools.Call, why string) tools.Result {
+	f.cfg.Audit.Write(call.ID, "call", map[string]any{"function": call.Name, "args": string(call.Args), "heard": call.Heard})
+	f.cfg.Audit.Write(call.ID, "write_refused", map[string]any{"function": call.Name, "why": why})
+	f.finish(call.ID)
+	r := refused(why)
+	f.cfg.Audit.Write(call.ID, "result", map[string]any{"function": call.Name, "status": string(r.Status), "output": r.Output})
+	return r
+}
+
 // Run runs a call and records it and its result in the audit log.
 func (f *Functions) Run(ctx context.Context, call *tools.Call) tools.Result {
 	f.cfg.Audit.Write(call.ID, "call", map[string]any{"function": call.Name, "args": string(call.Args), "heard": call.Heard})
-	ctx, cancel := context.WithCancel(ctx)
-	f.mu.Lock()
-	if _, dup := f.running[call.ID]; dup && call.ID != "" {
-		f.mu.Unlock()
-		cancel()
-		r := refused("A function call with this id is already running.")
+	ctx, why := f.take(ctx, call.ID)
+	if why != "" {
+		r := refused(why)
 		f.cfg.Audit.Write(call.ID, "result", map[string]any{"function": call.Name, "status": string(r.Status), "output": r.Output})
 		return r
 	}
-	f.running[call.ID] = cancel
-	f.mu.Unlock()
-	defer func() {
-		cancel()
-		f.mu.Lock()
-		delete(f.running, call.ID)
-		f.mu.Unlock()
-	}()
+	defer f.finish(call.ID)
 	var r tools.Result
 	if h, ok := f.handlers[call.Name]; ok {
 		r = h.run(ctx, call)
@@ -262,27 +364,40 @@ func (f *Functions) Run(ctx context.Context, call *tools.Call) tools.Result {
 	return r
 }
 
-// Cancel withdraws a running call: a write at once not yet sent is not made.
-// A queued write stays queued: only undo cancels it.
+// Cancel withdraws a call: a write at once not yet sent is not made, and a
+// write not yet queued is not queued. A queued write stays queued: only
+// undo cancels it. A call cancelled before it was begun never runs.
 func (f *Functions) Cancel(id string) {
 	f.mu.Lock()
-	cancel := f.running[id]
+	r := f.running[id]
+	if r == nil && id != "" {
+		f.done[id] = true
+	}
 	f.mu.Unlock()
-	if cancel != nil {
-		cancel()
+	if r != nil {
+		r.cancel()
 	}
 	if f.cfg.Set != nil {
 		f.cfg.Set.Cancel(id)
 	}
 }
 
-// Listen calls fn with each note until remove.
+// Listen calls fn with each note until remove, first with each failure no
+// call was there to hear.
 func (f *Functions) Listen(fn func(*Note)) (remove func()) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.nListen++
 	id := f.nListen
 	f.listeners[id] = fn
+	if missed := f.missed; len(missed) > 0 {
+		f.missed = nil
+		go func() {
+			for i := range missed {
+				fn(&missed[i])
+			}
+		}()
+	}
 	return func() {
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -302,6 +417,13 @@ func (f *Functions) note(n *Note) {
 	if n.Kind == "agent_reply" {
 		f.replies = append(f.replies, *n)
 	}
+	if len(listeners) == 0 && (n.Kind == "failed" || n.Kind == "unknown") {
+		// Sami hears of it when a call starts again.
+		f.missed = append(f.missed, *n)
+		if len(f.missed) > 20 {
+			f.missed = f.missed[len(f.missed)-20:]
+		}
+	}
 	f.mu.Unlock()
 	for _, fn := range listeners {
 		fn(n)
@@ -317,11 +439,11 @@ func (f *Functions) Close() {
 
 func (f *Functions) queueDone(p *Pending) {
 	fields := map[string]any{"act": p.Act, "kind": p.Kind, "ask": p.AskID, "title": p.Title, "summary": p.Summary}
-	n := Note{Kind: "sent", Act: p.Act, Title: p.Title, Text: p.Summary}
+	n := Note{Kind: "sent", Act: p.Act, Ask: p.AskID, Title: p.Title, Text: p.Summary}
 	switch {
 	case p.State == StateUnknown:
 		fields["error"] = p.Err.Error()
-		n.Kind, n.Text = "unknown", p.Summary+": Dispatch's answer never came, so it may or may not have been made"
+		n.Kind, n.Text = "unknown", p.Summary+": Dispatch gave no clear answer (none came, or a server error), so it may or may not have been made"
 		f.cfg.Audit.Write(p.Call, "unknown", fields)
 	case p.Err != nil:
 		fields["error"] = p.Err.Error()
@@ -475,6 +597,9 @@ type askBrief struct {
 	Options  []string  `json:"options,omitempty"`
 	Pulls    []PullRef `json:"pull_requests,omitempty"`
 	Replies  int       `json:"replies,omitempty"`
+	// ChangedSinceRead marks an ask that changed since it was read to
+	// Sami: a write on it is refused until read_ask reads it again.
+	ChangedSinceRead bool `json:"changed_since_read,omitempty"`
 }
 
 func askedBy(a *Ask) string {
@@ -490,22 +615,37 @@ func askedBy(a *Ask) string {
 	return "an agent"
 }
 
-func (f *Functions) brief(a *Ask, questionMax int) askBrief {
+// brief is ask a as the model reads it, and keeps a's snapshot: what Sami
+// is told. full (read_ask) always takes the ask as it reads now. An Inbox
+// read never replaces a snapshot the ask changed from: a write stays bound
+// to what Sami heard, and is refused until read_ask reads the ask again.
+func (f *Functions) brief(a *Ask, questionMax int, full bool) askBrief {
 	f.mu.Lock()
 	ref := f.refOfLocked(a.ID)
-	snap := askSnap{EditedAt: a.EditedAt}
+	snap := askSnap{EditedAt: a.EditedAt, Full: full}
 	for _, o := range a.Options {
 		snap.Labels = append(snap.Labels, o.Label)
 	}
+	old, had := f.snaps[a.ID]
 	if a.Approval != nil {
 		snap.RequestedVersion = a.Approval.RequestedVersion
-	} else if old, ok := f.snaps[a.ID]; ok && sameEdit(old.EditedAt, a.EditedAt) {
-		// An Inbox row carries no version: keep the one read_ask read.
-		snap.RequestedVersion = old.RequestedVersion
+		snap.Docs = slices.Clone(a.Approval.Docs())
+	} else if had && sameEdit(old.EditedAt, a.EditedAt) {
+		// An Inbox row with no approval: keep what read_ask read.
+		snap.RequestedVersion, snap.Docs = old.RequestedVersion, old.Docs
 	}
-	f.snaps[a.ID] = snap
+	changed := false
+	switch {
+	case full || !had:
+		f.snaps[a.ID] = snap
+	case changedSince(old, a) != "":
+		changed = true
+	default:
+		snap.Full = old.Full
+		f.snaps[a.ID] = snap
+	}
 	f.mu.Unlock()
-	b := askBrief{Ref: ref, Kind: a.Kind, Issue: Plain(a.Title()), AskedBy: Plain(askedBy(a)), Urgency: a.Urgency, Question: cut(Plain(a.Question), questionMax), Pulls: pullsIn(a.Question)}
+	b := askBrief{Ref: ref, Kind: a.Kind, Issue: Plain(a.Title()), AskedBy: Plain(askedBy(a)), Urgency: a.Urgency, Question: cut(Plain(a.Question), questionMax), Pulls: pullsIn(a.Question), ChangedSinceRead: changed}
 	if project, _, ok := strings.Cut(a.IssueKey, "-"); ok {
 		b.Project = project
 	}
@@ -528,7 +668,7 @@ func (f *Functions) inbox(ctx context.Context, _ *tools.Call) tools.Result {
 		Asks  []askBrief `json:"asks"`
 	}{Count: len(asks), Asks: []askBrief{}}
 	for i := range asks {
-		out.Asks = append(out.Asks, f.brief(&asks[i], 600))
+		out.Asks = append(out.Asks, f.brief(&asks[i], 600, false))
 	}
 	return jsonOut(tools.StatusOK, out)
 }
@@ -550,6 +690,13 @@ type approvalOut struct {
 	RequestedVersion int    `json:"requested_version"`
 	ApprovedVersion  int    `json:"approved_version,omitempty"`
 	Changes          string `json:"changes_since_approved,omitempty"`
+	// Documents is every document the verdict is on, the first above too.
+	Documents []docOut `json:"documents"`
+}
+
+type docOut struct {
+	Name    string `json:"name"`
+	Version int    `json:"version"`
 }
 
 type askFull struct {
@@ -576,7 +723,7 @@ func (f *Functions) readAsk(ctx context.Context, call *tools.Call) tools.Result 
 	if err != nil {
 		return failed(err)
 	}
-	full := askFull{askBrief: f.brief(&a, 5000), IssueKey: a.IssueKey, AskedBySession: a.AuthorSession()}
+	full := askFull{askBrief: f.brief(&a, 5000, true), IssueKey: a.IssueKey, AskedBySession: a.AuthorSession()}
 	full.askBrief.Options = nil
 	for i, o := range a.Options {
 		full.Options = append(full.Options, optionOut{Number: i + 1, Label: Plain(o.Label), Description: cut(Plain(o.Description), 400)})
@@ -598,7 +745,10 @@ func (f *Functions) readAsk(ctx context.Context, call *tools.Call) tools.Result 
 		}
 	}
 	if ap := a.Approval; ap != nil {
-		out := &approvalOut{Document: ap.Name, RequestedVersion: ap.RequestedVersion}
+		out := &approvalOut{Document: Plain(ap.Name), RequestedVersion: ap.RequestedVersion}
+		for _, doc := range ap.Docs() {
+			out.Documents = append(out.Documents, docOut{Name: Plain(doc.Name), Version: doc.RequestedVersion})
+		}
 		if ap.Approved != nil {
 			out.ApprovedVersion = ap.Approved.Version
 		}
@@ -615,7 +765,8 @@ func (f *Functions) readAsk(ctx context.Context, call *tools.Call) tools.Result 
 }
 
 // matchOptions maps Sami's choice to the ask's option labels: a number, an
-// exact label, or the one label it is part of.
+// exact label, or the one label it begins (three letters or more). Words
+// around a label do not match it: "do not ship it" is not "Ship it".
 func matchOptions(options []Option, said string) ([]string, error) {
 	said = strings.TrimSpace(said)
 	if said == "" {
@@ -654,7 +805,7 @@ func matchOption(options []Option, p string) (string, error) {
 		if l == p {
 			return o.Label, nil
 		}
-		if strings.HasPrefix(l, p) || strings.Contains(l, p) || len(l) >= 2 && strings.Contains(p, l) {
+		if len(p) >= 3 && strings.HasPrefix(l, p) {
 			partial = append(partial, o.Label)
 		}
 	}
@@ -673,7 +824,7 @@ func matchOption(options []Option, p string) (string, error) {
 
 func (f *Functions) queued(p *Pending, extra map[string]any) tools.Result {
 	out := map[string]any{"queued": true, "act": p.Act, "ask": p.Title, "sends_seconds_after_you_speak": int(f.queue.Wait().Seconds()), "what": p.Summary,
-		"say": "Say in one short sentence what was answered on which ask, and that undo takes it back for a few seconds."}
+		"say": "Say in one short sentence what you queued on which ask, and that it leaves a few seconds after you finish unless Sami says undo. It is not sent yet: do not say it was sent."}
 	for k, v := range extra {
 		out[k] = v
 	}
@@ -717,6 +868,9 @@ func (f *Functions) answerAsk(ctx context.Context, call *tools.Call) tools.Resul
 	text := strings.TrimSpace(args.Text)
 	if len(labels) == 0 && text == "" {
 		return refused("Say which option Sami chose, or his words for the answer.")
+	}
+	if err := ctx.Err(); err != nil {
+		return failed(err) // cancelled before it was queued: nothing is
 	}
 	summary := "answer " + strings.Join(labels, " and ")
 	if len(labels) == 0 {
@@ -762,8 +916,8 @@ func (f *Functions) review(ctx context.Context, call *tools.Call) tools.Result {
 		return refused("Ask Sami what he wants changed: request_changes needs his reason.")
 	}
 	snap, ok := f.snapshot(id)
-	if !ok || snap.RequestedVersion <= 0 {
-		return refused("Call read_ask first and tell Sami which version he approves and what changed: a review is bound to the version he heard.")
+	if !ok || !snap.Full || snap.RequestedVersion <= 0 {
+		return refused("Call read_ask first and tell Sami each document and version he approves and what changed: a review is bound to what he heard.")
 	}
 	a, err := f.cfg.Dispatch.ReadAsk(ctx, id)
 	if err != nil {
@@ -779,18 +933,38 @@ func (f *Functions) review(ctx context.Context, call *tools.Call) tools.Result {
 		reason = "Approved by voice."
 	}
 	body := withMark(reason, call.Heard)
-	// Dispatch refuses the review if the version moves before it leaves
-	// (409 REVIEW_VERSION_MOVED).
+	// Dispatch sets the verdict on every document of the open approval ask
+	// for the artifact, and refuses it if the version moved (409
+	// REVIEW_VERSION_MOVED).
 	artifact, version := a.Approval.ArtifactID, snap.RequestedVersion
-	summary := "approve " + Plain(a.Approval.Name) + " version " + strconv.Itoa(version)
+	var docs []string
+	for _, doc := range snap.Docs {
+		docs = append(docs, Plain(doc.Name)+" version "+strconv.Itoa(doc.RequestedVersion))
+	}
+	if len(docs) == 0 {
+		docs = []string{Plain(a.Approval.Name) + " version " + strconv.Itoa(version)}
+	}
+	summary := "approve " + strings.Join(docs, " and ")
 	if state == "changes_requested" {
-		summary = "request changes to " + Plain(a.Approval.Name) + " version " + strconv.Itoa(version)
+		summary = "request changes to " + strings.Join(docs, " and ")
+	}
+	if err := ctx.Err(); err != nil {
+		return failed(err) // cancelled before it was queued: nothing is
 	}
 	d := f.cfg.Dispatch
 	p := f.queue.Add("review", a.ID, Plain(a.Title()), summary, call.ID, func(ctx context.Context) error {
+		// The review route names no ask: read the ask again just before it
+		// leaves, and send nothing if it closed or changed.
+		now, err := d.ReadAsk(ctx, a.ID)
+		if err != nil {
+			return fmt.Errorf("%w: read the ask before the review: %w", errNotSent, err)
+		}
+		if why := stillOpen(snap, &now); why != "" {
+			return fmt.Errorf("%w: %s, so the review did not leave", errNotSent, why)
+		}
 		return d.Review(ctx, artifact, version, state, body)
 	})
-	return f.queued(&p, map[string]any{"version": version})
+	return f.queued(&p, map[string]any{"version": version, "documents": docs})
 }
 
 func (f *Functions) declineAsk(ctx context.Context, call *tools.Call) tools.Result {
@@ -817,16 +991,19 @@ func (f *Functions) declineAsk(ctx context.Context, call *tools.Call) tools.Resu
 		return refused(why)
 	}
 	note := withMark(args.Note, call.Heard)
+	if err := ctx.Err(); err != nil {
+		return failed(err) // cancelled before it was queued: nothing is
+	}
 	d := f.cfg.Dispatch
 	p := f.queue.Add("decline_ask", a.ID, Plain(a.Title()), "decline", call.ID, func(ctx context.Context) error {
 		// The decline route takes no edit guard: read the ask again just
-		// before it leaves, and send nothing if it changed.
+		// before it leaves, and send nothing if it closed or changed.
 		now, err := d.ReadAsk(ctx, a.ID)
 		if err != nil {
 			return fmt.Errorf("%w: read the ask before declining: %w", errNotSent, err)
 		}
-		if why := changedSince(snap, &now); why != "" {
-			return fmt.Errorf("%w: the ask changed before the decline left", errNotSent)
+		if why := stillOpen(snap, &now); why != "" {
+			return fmt.Errorf("%w: %s, so the decline did not leave", errNotSent, why)
 		}
 		return d.Decline(ctx, a.ID, note)
 	})
@@ -852,7 +1029,7 @@ func (f *Functions) comment(ctx context.Context, call *tools.Call) tools.Result 
 	}
 	f.mu.Lock()
 	f.nComments++
-	a := &act{ID: "c" + strconv.Itoa(f.nComments), Kind: "comment", Target: strings.ToUpper(args.Issue), Text: body, CommentID: id}
+	a := &act{ID: "c" + strconv.Itoa(f.nComments), Kind: "comment", Target: strings.ToUpper(args.Issue), Text: body, CommentID: id, At: time.Now()}
 	f.acts = append(f.acts, a)
 	f.mu.Unlock()
 	f.cfg.Audit.Write(call.ID, "written", map[string]any{"act": a.ID, "kind": "comment", "issue": a.Target, "comment": id, "text": body})
@@ -883,19 +1060,33 @@ func (f *Functions) message(ctx context.Context, call *tools.Call, delivery stri
 		return failed(err)
 	}
 	body := withMark(args.Text, call.Heard)
-	id, err := f.cfg.Dispatch.SendToAgent(ctx, session, body, delivery, "")
+	sent, err := f.cfg.Dispatch.SendToAgent(ctx, session, body, delivery, "")
 	if err != nil {
 		f.cfg.Audit.Write(call.ID, "failed", map[string]any{"kind": call.Name, "session": session, "error": err.Error()})
 		return failed(errors.New(speakableError(err)))
 	}
 	f.mu.Lock()
 	f.nMessages++
-	a := &act{ID: "m" + strconv.Itoa(f.nMessages), Kind: "message", Target: session, Text: body, MessageID: id, Session: session}
+	a := &act{ID: "m" + strconv.Itoa(f.nMessages), Kind: "message", Target: session, Text: body, MessageID: sent.ID, Session: session, At: time.Now()}
 	f.acts = append(f.acts, a)
 	f.mu.Unlock()
-	f.cfg.Audit.Write(call.ID, "message_sent", map[string]any{"act": a.ID, "kind": call.Name, "session": session, "message": id, "delivery": delivery, "text": body})
-	go f.watchReplies(id, session)
-	return jsonOut(tools.StatusOK, map[string]any{"sent": true, "act": a.ID, "reply": "comes later as a note"})
+	f.cfg.Audit.Write(call.ID, "message_sent", map[string]any{"act": a.ID, "kind": call.Name, "session": session, "message": sent.ID, "delivery": delivery,
+		"delivery_state": sent.State, "delivery_error": sent.Error, "text": body})
+	// What the relay settled within a second is all that is known of the
+	// delivery: say no more than it.
+	switch sent.State {
+	case "failed":
+		return jsonOut(tools.StatusError, map[string]any{"sent": false, "act": a.ID,
+			"error": "Dispatch keeps the message, but it could not reach the session: " + cut(Plain(sent.Error), 200)})
+	case "queued":
+		go f.watchReplies(sent.ID, session)
+		return jsonOut(tools.StatusOK, map[string]any{"sent": true, "act": a.ID, "delivery": "the session is not running now: it gets the message when it runs again", "reply": "comes later as a note"})
+	case "sent", "accepted":
+		go f.watchReplies(sent.ID, session)
+		return jsonOut(tools.StatusOK, map[string]any{"sent": true, "act": a.ID, "delivery": "delivered to the session", "reply": "comes later as a note"})
+	}
+	go f.watchReplies(sent.ID, session)
+	return jsonOut(tools.StatusOK, map[string]any{"sent": true, "act": a.ID, "delivery": "Dispatch took it; its delivery is not settled yet", "reply": "comes later as a note"})
 }
 
 // watchReplies notes each reply the session writes in message id's
@@ -966,6 +1157,8 @@ func (f *Functions) undo(ctx context.Context, call *tools.Call) tools.Result {
 		f.cfg.Audit.Write(call.ID, "undone", map[string]any{"act": p.Act, "kind": p.Kind, "ask": p.AskID, "title": p.Title})
 		return jsonOut(tools.StatusOK, map[string]any{"undone": true, "act": p.Act, "ask": p.Title, "sent": false, "what": p.Summary})
 	}
+	// The act is claimed under the lock before its undo goes out, so two
+	// undos of it send one.
 	f.mu.Lock()
 	var a *act
 	for _, x := range f.acts {
@@ -973,12 +1166,18 @@ func (f *Functions) undo(ctx context.Context, call *tools.Call) tools.Result {
 			a = x
 		}
 	}
-	f.mu.Unlock()
-	if a == nil {
-		return refused("No write has act " + target + ".")
+	undone, busy := a != nil && a.Undone, a != nil && a.undoing
+	if a != nil && !undone && !busy {
+		a.undoing = true
 	}
-	if a.Undone {
+	f.mu.Unlock()
+	switch {
+	case a == nil:
+		return refused("No write has act " + target + ".")
+	case undone:
 		return refused(target + " was already taken back.")
+	case busy:
+		return refused(target + " is being taken back now.")
 	}
 	var err error
 	switch a.Kind {
@@ -987,45 +1186,44 @@ func (f *Functions) undo(ctx context.Context, call *tools.Call) tools.Result {
 	case "message":
 		// Dispatch deletes only issue messages; a direct message is taken
 		// back with a reply in its conversation.
-		_, err = f.cfg.Dispatch.SendToAgent(ctx, a.Session, "Please ignore my last message: I took it back. "+mark(call.Heard), "aside", a.MessageID)
+		var sent MessageSent
+		sent, err = f.cfg.Dispatch.SendToAgent(ctx, a.Session, "Please ignore my last message: I took it back. "+mark(call.Heard), "aside", a.MessageID)
+		if err == nil && sent.State == "failed" {
+			err = fmt.Errorf("%w: the withdrawal could not reach the session: %s", errNotSent, cut(Plain(sent.Error), 200))
+		}
 	}
+	f.mu.Lock()
+	a.undoing = false
+	if err == nil {
+		a.Undone = true
+	}
+	f.mu.Unlock()
 	if err != nil {
 		f.cfg.Audit.Write(call.ID, "failed", map[string]any{"kind": "undo", "act": a.ID, "error": err.Error()})
 		return failed(errors.New(speakableError(err)))
 	}
-	f.mu.Lock()
-	a.Undone = true
-	f.mu.Unlock()
 	f.cfg.Audit.Write(call.ID, "undone", map[string]any{"act": a.ID, "kind": a.Kind, "target": a.Target})
 	return jsonOut(tools.StatusOK, map[string]any{"undone": true, "act": a.ID})
 }
 
-// lastAct is the newest write that undo could take back: a queued write
-// still queued, else the newest comment or message not undone.
+// lastAct is the newest write that undo could take back, by when it was
+// made: a queued write still queued, or a comment or message not undone.
 func (f *Functions) lastAct() string {
 	items := f.queue.Items()
-	var newestQueued Pending
+	newest, at := "", time.Time{}
 	for i := range items {
-		p := items[i]
-		if p.State == StateQueued {
-			newestQueued = p
+		if p := &items[i]; p.State == StateQueued && !p.At.Before(at) {
+			newest, at = p.Act, p.At
 		}
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	var newestAct *act
 	for _, a := range f.acts {
-		if !a.Undone {
-			newestAct = a
+		if !a.Undone && !a.undoing && !a.At.Before(at) {
+			newest, at = a.ID, a.At
 		}
 	}
-	if newestQueued.Act != "" {
-		return newestQueued.Act
-	}
-	if newestAct != nil {
-		return newestAct.ID
-	}
-	return ""
+	return newest
 }
 
 func (f *Functions) githubPull(ctx context.Context, call *tools.Call) tools.Result {

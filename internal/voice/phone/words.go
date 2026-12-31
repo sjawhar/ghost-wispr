@@ -135,23 +135,53 @@ func cut(s string, n int) string {
 	return c + "…"
 }
 
-// echoShare is how many of heard's words are among said's, as a share of
-// heard's words, and how many words heard has: version 2's echo test
-// (prototypes/inbox-voice/server.ts, isEcho, 0.6 of the words).
+// echoShare is the share of heard's words that said holds in the same
+// order (their longest common subsequence), and how many words heard has.
+// Order and every word count: "don't approve option two" is three quarters
+// of "approve option two", not all of it, so a negation is never taken for
+// the voice's echo.
 func echoShare(heard, said string) (share float64, words int) {
 	h := strings.Fields(norm(heard))
 	if len(h) == 0 {
 		return 0, 0
 	}
-	s := make(map[string]bool)
-	for _, w := range strings.Fields(norm(said)) {
-		s[w] = true
-	}
-	n := 0
+	s := strings.Fields(norm(said))
+	// One row of the table at a time: row[j] is the common subsequence of
+	// the heard words so far and said's first j words.
+	row := make([]int, len(s)+1)
 	for _, w := range h {
-		if s[w] {
-			n++
+		diag := 0
+		for j := 1; j <= len(s); j++ {
+			up := row[j]
+			if s[j-1] == w {
+				row[j] = diag + 1
+			} else if row[j-1] > row[j] {
+				row[j] = row[j-1]
+			}
+			diag = up
 		}
 	}
-	return float64(n) / float64(len(h)), len(h)
+	return float64(row[len(s)]) / float64(len(h)), len(h)
+}
+
+// claimSent matches words that say a write has reached Dispatch: "I've
+// sent it", "your answer was posted", "it's been submitted", "Sent."
+var claimSent = []*regexp.Regexp{
+	regexp.MustCompile(`\b(?:i|ive|i have|we|weve|we have)\s+` + claimAdv + `(?:sent|posted|submitted)\b`),
+	regexp.MustCompile(`\b(?:it|that|this|its|thats|(?:your|the|his|samis) \w+)\s+(?:has|have|was|were)\s+(?:been\s+)?` + claimAdv + `(?:sent|posted|submitted)\b`),
+	regexp.MustCompile(`\b(?:its|thats)\s+(?:been\s+)?` + claimAdv + `(?:sent|posted|submitted)\b`),
+	regexp.MustCompile(`^(?:(?:done|okay|ok|got it)\s+)?(?:sent|posted|submitted)$`),
+}
+
+// ClaimsSent reports whether spoken text says a write has already gone
+// out, not that it is queued or will go: a queued write is not sent until
+// its undo time has passed.
+func ClaimsSent(text string) bool {
+	t := norm(text)
+	for _, r := range claimSent {
+		if r.MatchString(t) {
+			return true
+		}
+	}
+	return false
 }

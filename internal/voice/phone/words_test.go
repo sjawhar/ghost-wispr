@@ -88,3 +88,51 @@ func TestPlainLeavesNothingAVoiceShouldNotRead(t *testing.T) {
 		t.Error("control: Plain changed plain words")
 	}
 }
+
+// TestASentClaimIsOnlyAClaimOfSending fails if ClaimsSent misses a reply
+// that says a write went out, or takes a reply that says it is queued or
+// will go for one: the voice may say the second of a queued write, never
+// the first (the finding on 61d2dcd: "I sent your answer" passed while the
+// answer waited its undo time).
+func TestASentClaimIsOnlyAClaimOfSending(t *testing.T) {
+	for _, s := range []string{
+		"I've sent your answer.",
+		"It's been sent.",
+		"Your answer was posted.",
+		"Done, sent.",
+		"I sent it.",
+		"That has been submitted.",
+	} {
+		if !ClaimsSent(s) {
+			t.Errorf("ClaimsSent(%q) = false, want true", s)
+		}
+	}
+	for _, s := range []string{
+		"I've answered option two; it leaves in a few seconds unless you say undo.",
+		"It will be sent in eight seconds.",
+		"Your answer is queued and not sent yet.",
+		"Nothing was sent.",
+		"I queued the approval.",
+	} {
+		if ClaimsSent(s) {
+			t.Errorf("ClaimsSent(%q) = true, want false", s)
+		}
+	}
+}
+
+// TestANegationIsNotTheVoicesEcho fails if a heard text that negates what
+// the voice said scores as its echo, or if a true echo does not. The first
+// is the finding on 61d2dcd: "don't approve option two" scored 0.75 of
+// "approve option two" counting words as a set, past the 0.6 it took.
+func TestANegationIsNotTheVoicesEcho(t *testing.T) {
+	said := "You can approve option two, or keep it one more quarter."
+	if share, words := echoShare("don't approve option two", said); words < 2 || share >= echoAt {
+		t.Errorf("echoShare(negation) = %.2f of %d words, want under %.2f", share, words, echoAt)
+	}
+	if share, _ := echoShare("approve option two or keep it", said); share < echoAt {
+		t.Errorf("control: echoShare(echo) = %.2f, want %.2f or more", share, echoAt)
+	}
+	if share, _ := echoShare("two option approve", said); share >= echoAt {
+		t.Errorf("echoShare(words out of order) = %.2f, want under %.2f", share, echoAt)
+	}
+}

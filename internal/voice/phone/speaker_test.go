@@ -143,3 +143,53 @@ func TestDropCountsWhatThePageDidNotPlay(t *testing.T) {
 		}
 	})
 }
+
+// TestAPausedPageDoesNotHoldTheMixer fails if Write waits on a page that
+// paused for Sami while it holds less than speakerPauseAhead past the hold:
+// the mixer would sit in that Write, and the cut that follows would flush
+// the page only when it resumed (the finding on 61d2dcd: three reports of
+// 1024 frames, the cut held). It fails too if a paused page is sent more
+// than the hold and the pause ahead, or if a flush leaves the pause on.
+// The control: the same Write on a page that did not pause waits.
+func TestAPausedPageDoesNotHoldTheMixer(t *testing.T) {
+	page := &pageSink{}
+	s := NewSpeaker(page.send)
+	fill(t, s, 7200)
+	blocked := make(chan error, 1)
+	go func() { blocked <- s.Write(make([]int16, frame20ms)) }()
+	select {
+	case err := <-blocked:
+		t.Fatalf("control: Write returned (%v) past the hold on a page that did not pause", err)
+	case <-time.After(250 * time.Millisecond):
+	}
+	s.Pause(true)
+	select {
+	case err := <-blocked:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Write still waits after the page paused")
+	}
+	ahead := int(speakerPauseAhead * SpeakerRate / time.Second)
+	fill(t, s, ahead-frame20ms) // up to the hold and the pause ahead, with no report
+	more := make(chan error, 1)
+	go func() { more <- s.Write(make([]int16, frame20ms)) }()
+	select {
+	case err := <-more:
+		t.Fatalf("Write returned (%v) past the pause ahead", err)
+	case <-time.After(250 * time.Millisecond):
+	}
+	if _, err := s.Drop(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-more; err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	paused := s.paused
+	s.mu.Unlock()
+	if paused {
+		t.Fatal("the pause outlived the flush")
+	}
+}

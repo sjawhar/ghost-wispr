@@ -67,6 +67,13 @@ class Player extends AudioWorkletProcessor {
         this.gen = m.gen;
         this.played = 0;
         this.paused = false;
+      } else if (m.type === "reset") {
+        // A new call's speaker counts from generation 0.
+        this.q = [];
+        this.off = 0;
+        this.gen = 0;
+        this.played = 0;
+        this.paused = false;
       } else if (m.type === "pause") this.paused = m.on;
     };
   }

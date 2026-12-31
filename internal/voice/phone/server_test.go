@@ -127,3 +127,32 @@ func TestNewServerRefusesAWeakGate(t *testing.T) {
 		t.Errorf("control: a sound gate was refused: %v", err)
 	}
 }
+
+// TestTheOriginMustBeTheSocketsOwnOverHTTPS fails if a page on the socket's
+// host name but served over plain HTTP may open the socket, from anywhere
+// but this machine (the finding on 61d2dcd: http and https were both
+// taken). The controls: the HTTPS page on the same host, and plain HTTP on
+// 127.0.0.1, where the tests and the runbook's checks run.
+func TestTheOriginMustBeTheSocketsOwnOverHTTPS(t *testing.T) {
+	for _, tc := range []struct {
+		host, origin string
+		want         bool
+	}{
+		{"voice.example:8443", "https://voice.example:8443", true},
+		{"voice.example:8443", "http://voice.example:8443", false},
+		{"voice.example:8443", "https://voice.example", false},
+		{"voice.example:8443", "https://other.example:8443", false},
+		{"127.0.0.1:18603", "http://127.0.0.1:18603", true},
+		{"localhost:18603", "http://localhost:18603", true},
+		{"voice.example:8443", "", false},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/x/ws", nil)
+		r.Host = tc.host
+		if tc.origin != "" {
+			r.Header.Set("Origin", tc.origin)
+		}
+		if got := sameOrigin(r); got != tc.want {
+			t.Errorf("sameOrigin(host %s, origin %q) = %t, want %t", tc.host, tc.origin, got, tc.want)
+		}
+	}
+}
