@@ -57,6 +57,7 @@ type Manager struct {
 	flushesRunning                 int               // flushes storing the words they took from the buffer (flushBuffer); an end waits for them before it writes
 	sealedSession                  string            // a session whose end is writing it: no flush takes words for it (endSession)
 	failedEnd                      sessionEnd        // how far an end of the current session that failed got
+	phaseOverride                  *Phase            // set only by tests: the phase phaseLocked reports in place of the meeting's own, to reach a phase no state gives
 	finalizeWaiter                 chan struct{}     // closed by Deepgram's next Finalize reply; see AwaitFinalize
 	lastIDTime                     time.Time         // the start second the latest session ID names
 	stream                         LiveStream        // the live transcription's audio stream (SetLiveStream); nil until set
