@@ -48,6 +48,17 @@ func (f *fakeTimers) fire(i int) {
 	fn()
 }
 
+// add queues send with no admission check, and fails the test if the
+// queue refuses it.
+func add(t *testing.T, q *Queue, kind, askID, title, summary, call string, send func(context.Context) error) Pending {
+	t.Helper()
+	p, err := q.Add(kind, askID, title, summary, call, nil, send)
+	if err != nil {
+		t.Fatalf("Add(%s) = %v", kind, err)
+	}
+	return p
+}
+
 func testQueue(t *testing.T) (*Queue, *fakeTimers, *[]Pending) {
 	t.Helper()
 	var mu sync.Mutex
@@ -70,14 +81,14 @@ func TestAQueuedWriteWaitsTheQueueWaitAndSendsOnce(t *testing.T) {
 	at := time.Now()
 	q.now = func() time.Time { return at }
 	var sends atomic.Int32
-	p := q.Add("answer_ask", "ask-1", "An ask", "option 2", "call-1", func(context.Context) error {
+	p := add(t, q, "answer_ask", "ask-1", "An ask", "option 2", "call-1", func(context.Context) error {
 		sends.Add(1)
 		return nil
 	})
 	if p.Act != "q1" || p.State != StateQueued {
 		t.Fatalf("Add = %+v, want act q1 queued", p)
 	}
-	q.Arm(at.Add(time.Second))
+	q.Arm("q1")
 	if len(timers.waits) != 2 || timers.waits[1] != 8*time.Second {
 		t.Fatalf("the write is timed for %v, want 8 s after the voice told of it", timers.waits)
 	}
@@ -104,8 +115,8 @@ func TestUndoBeforeTheTimerSendsNothing(t *testing.T) {
 	q, timers, done := testQueue(t)
 	var sends atomic.Int32
 	send := func(context.Context) error { sends.Add(1); return nil }
-	q.Add("answer_ask", "ask-1", "First", "option 1", "call-1", send)
-	q.Add("review", "ask-2", "Second", "approve", "call-2", send)
+	add(t, q, "answer_ask", "ask-1", "First", "option 1", "call-1", send)
+	add(t, q, "review", "ask-2", "Second", "approve", "call-2", send)
 	p, err := q.Undo("") // the newest still queued: q2
 	if err != nil || p.Act != "q2" || p.State != StateCancelled {
 		t.Fatalf("Undo(\"\") = %+v, %v; want q2 cancelled", p, err)
@@ -135,7 +146,7 @@ func TestUndoAndTheTimerRaceToExactlyOneOutcome(t *testing.T) {
 	for i := range 300 {
 		q, timers, _ := testQueue(t)
 		var sends atomic.Int32
-		q.Add("decline_ask", "ask-1", "An ask", "decline", fmt.Sprint("call-", i), func(context.Context) error {
+		add(t, q, "decline_ask", "ask-1", "An ask", "decline", fmt.Sprint("call-", i), func(context.Context) error {
 			sends.Add(1)
 			return nil
 		})
@@ -175,7 +186,7 @@ func TestASendStatesItsOutcome(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			q, timers, done := testQueue(t)
 			var key string
-			q.Add("answer_ask", "ask-1", "An ask", "option 1", "call-1", func(ctx context.Context) error {
+			add(t, q, "answer_ask", "ask-1", "An ask", "option 1", "call-1", func(ctx context.Context) error {
 				key, _ = ctx.Value(idempotencyKey{}).(string)
 				return tc.err
 			})
@@ -193,69 +204,95 @@ func TestASendStatesItsOutcome(t *testing.T) {
 	}
 }
 
-// TestTheUndoTimeStartsWhenTheVoiceStopsSpeaking fails if a queued write's
-// 8 s start before the voice has finished the words that tell Sami of it
-// (the first full run: an approval sent 1.2 s before "undo that" ended, the
-// voice still speaking for most of the 8 s), if words from before the write
-// start them, if a later speech (the receipt after a "let me check") does
-// not start them again, if that pushes the send past 20 s after it was
-// queued, or if a write the voice never tells of is never sent. The control
-// for the last: the fallback timer, 20 s, sends it.
-func TestTheUndoTimeStartsWhenTheVoiceStopsSpeaking(t *testing.T) {
+// TestTheUndoTimeStartsOnceWhenSamiHasHeardTheReceipt fails if a queued
+// write's 8 s do not start when Sami has heard the speech that tells him of
+// it (Arm), if they are cut short by the 20 s fallback (a receipt heard 18
+// s in must still give him 8 s), if a later speech starts them again, if
+// the fallback sends a write while its receipt still plays (Hold) instead
+// of when the speech is cut (Release), or if a write the voice never tells
+// of is never sent. The control for the last: the fallback, 20 s, sends it,
+// and an Arm after that does nothing.
+func TestTheUndoTimeStartsOnceWhenSamiHasHeardTheReceipt(t *testing.T) {
 	q, timers, done := testQueue(t)
 	clock := time.Now()
 	q.now = func() time.Time { return clock }
 	var sends atomic.Int32
 	send := func(context.Context) error { sends.Add(1); return nil }
 	queuedAt := clock
-	p := q.Add("review", "ask-2", "A checklist", "approve version 3", "call-1", send)
+	p := add(t, q, "review", "ask-2", "A checklist", "approve version 3", "call-1", send)
 	if len(timers.waits) != 1 || timers.waits[0] != 20*time.Second || !p.Due.Equal(queuedAt.Add(20*time.Second)) {
 		t.Fatalf("Add timed the write for %v, due %v; want the 20 s fallback only", timers.waits, p.Due.Sub(queuedAt))
 	}
-	q.Arm(queuedAt.Add(-time.Second)) // "let me check", said before the write
-	if len(timers.waits) != 1 || timers.stopped(0) {
-		t.Fatalf("words from before the write started its wait: timers %v", timers.waits)
-	}
-	clock = queuedAt.Add(6 * time.Second) // the confirmation took 6 s to say
-	q.Arm(queuedAt.Add(time.Second))
+	clock = queuedAt.Add(18 * time.Second) // the receipt ends 18 s in
+	q.Arm("q1")
 	if len(timers.waits) != 2 || timers.waits[1] != 8*time.Second || !timers.stopped(0) {
-		t.Fatalf("after the voice told of it: timers %v, fallback stopped %t; want a new 8 s and the fallback stopped", timers.waits, timers.stopped(0))
+		t.Fatalf("after Sami heard the receipt: timers %v, fallback stopped %t; want a new 8 s and the fallback stopped", timers.waits, timers.stopped(0))
 	}
-	if due := q.Items()[0].Due; !due.Equal(clock.Add(8 * time.Second)) {
-		t.Fatalf("due %v after the speech ended, want 8 s", due.Sub(clock))
+	if due := q.Items()[0].Due; !due.Equal(queuedAt.Add(26 * time.Second)) {
+		t.Fatalf("due %v after the write was queued, want 26 s: the whole 8 s after the receipt", due.Sub(queuedAt))
 	}
-	clock = queuedAt.Add(9 * time.Second)
-	q.Arm(queuedAt.Add(8 * time.Second)) // the receipt, a second speech, ends
-	if len(timers.waits) != 3 || timers.waits[2] != 8*time.Second || !timers.stopped(1) {
-		t.Fatalf("the receipt did not start the 8 s again: timers %v", timers.waits)
+	clock = queuedAt.Add(22 * time.Second)
+	q.Arm("q1") // a later speech names it again
+	if len(timers.waits) != 2 {
+		t.Fatalf("a second speech started the 8 s again: timers %v", timers.waits)
 	}
-	clock = queuedAt.Add(15 * time.Second)
-	q.Arm(queuedAt.Add(14 * time.Second)) // a third speech ends
-	if len(timers.waits) != 4 || timers.waits[3] != 5*time.Second {
-		t.Fatalf("a speech 15 s in timed the write for %v; want 5 s, the rest of the 20 s", timers.waits)
-	}
-	if due := q.Items()[0].Due; !due.Equal(queuedAt.Add(20 * time.Second)) {
-		t.Fatalf("due %v after the write was queued, want 20 s at most", due.Sub(queuedAt))
-	}
-	// "Undo that", soon after the speech ended: the first run refused it.
 	if u, err := q.Undo(""); err != nil || u.Act != "q1" || u.State != StateCancelled {
-		t.Fatalf("undo after the voice stopped = %+v, %v; want q1 cancelled", u, err)
+		t.Fatalf("undo within the 8 s = %+v, %v; want q1 cancelled", u, err)
 	}
-	timers.fire(3)
+	timers.fire(1)
 	if sends.Load() != 0 {
 		t.Fatal("an undone write was sent")
 	}
 
-	// A write the voice never tells of: the fallback sends it, once.
-	q.Add("answer_ask", "ask-1", "An ask", "option 2", "call-2", send)
-	timers.fire(4)
-	if sends.Load() != 1 || len(*done) != 1 || (*done)[0].State != StateSent {
-		t.Fatalf("the fallback sent %d, done %+v; want one sent", sends.Load(), *done)
+	// The fallback comes while the receipt plays: it waits for the speech.
+	add(t, q, "answer_ask", "ask-1", "An ask", "option 2", "call-2", send)
+	q.Hold("q2")
+	timers.fire(2)
+	if sends.Load() != 0 || q.Items()[1].State != StateQueued {
+		t.Fatalf("the fallback sent a write while its receipt played: sends %d, state %s", sends.Load(), q.Items()[1].State)
 	}
-	clock = clock.Add(time.Minute)
-	q.Arm(clock) // a speech ends after the fallback sent it
-	if len(timers.waits) != 5 {
+	q.Release("q2") // the speech was cut
+	deadline := time.Now().Add(5 * time.Second)
+	for sends.Load() != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("the write held by a cut speech was not sent on its release")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// A write the voice never tells of: the fallback sends it, once.
+	add(t, q, "answer_ask", "ask-3", "Another ask", "option 1", "call-3", send)
+	timers.fire(3)
+	if sends.Load() != 2 || len(*done) != 2 || (*done)[1].State != StateSent {
+		t.Fatalf("the fallback sent %d, done %+v; want two sent", sends.Load(), *done)
+	}
+	q.Arm("q3") // a speech ends after the fallback sent it
+	if len(timers.waits) != 4 {
 		t.Fatalf("a sent write was armed again: timers %v", timers.waits)
+	}
+}
+
+// TestAddRefusesACancelledCallAndAfterFlush fails if a write is queued for
+// a call its admit check refuses (the engine cancelled it), if that refusal
+// uses up an act name, or if a write is queued once Flush has begun. The
+// control: an admitted write is queued under the act admit was given.
+func TestAddRefusesACancelledCallAndAfterFlush(t *testing.T) {
+	q, _, _ := testQueue(t)
+	send := func(context.Context) error { return nil }
+	if _, err := q.Add("answer_ask", "ask-1", "An ask", "option 1", "call-1", func(string) bool { return false }, send); !errors.Is(err, ErrCallCancelled) {
+		t.Fatalf("Add for a cancelled call = %v, want ErrCallCancelled", err)
+	}
+	var given string
+	p, err := q.Add("answer_ask", "ask-1", "An ask", "option 1", "call-2", func(act string) bool { given = act; return true }, send)
+	if err != nil || p.Act != "q1" || given != "q1" {
+		t.Fatalf("control: Add = %+v, %v, admit given %q; want q1 queued", p, err, given)
+	}
+	q.Flush()
+	if _, err := q.Add("answer_ask", "ask-1", "An ask", "option 1", "call-3", nil, send); !errors.Is(err, ErrQueueClosed) {
+		t.Fatalf("Add after Flush = %v, want ErrQueueClosed", err)
+	}
+	if n := len(q.Items()); n != 1 {
+		t.Fatalf("the queue holds %d writes, want the one admitted", n)
 	}
 }
 
@@ -266,7 +303,7 @@ func TestTheUndoTimeStartsWhenTheVoiceStopsSpeaking(t *testing.T) {
 func TestFlushWaitsForASendInFlight(t *testing.T) {
 	q, timers, _ := testQueue(t)
 	release := make(chan struct{})
-	q.Add("review", "ask-2", "A checklist", "approve version 3", "call-1", func(context.Context) error {
+	add(t, q, "review", "ask-2", "A checklist", "approve version 3", "call-1", func(context.Context) error {
 		<-release
 		return nil
 	})

@@ -145,6 +145,10 @@ func run() error {
 	shutdown, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdown)
+	// The order matters: the call ends first, which cancels its function
+	// calls; functions.Close then admits no new call worker, waits for
+	// those running, and only then sends the queue (a write queued after
+	// that is refused, refused_shutdown) and audits each outcome.
 	mu.Lock()
 	c := current
 	mu.Unlock()

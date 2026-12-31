@@ -10,6 +10,7 @@ const $ = (id) => document.getElementById(id);
 let ws = null;
 let ctx = null;
 let player = null;
+let micNode = null;
 let stream = null; // the microphone
 let pinger = 0;
 let announcing = false; // the page itself speaks a write's failure
@@ -34,15 +35,20 @@ function setPause(on) {
 
 // announce says text with the phone's own voice: a write's failure is
 // heard even when the voice says nothing (Deepgram's prompt update speaks
-// nothing). The microphone sends silence meanwhile, so the voice does not
-// take it for Sami.
+// nothing). The microphone stays open, so Sami is heard meanwhile: the
+// server is told the text first, so it takes the text's echo for no words
+// of his, and his own voice here stops the announcement (level).
 function announce(text) {
   if (!("speechSynthesis" in window)) return;
+  send({ type: "announce", text });
   const u = new SpeechSynthesisUtterance(text);
   u.onstart = () => (announcing = true);
   u.onend = u.onerror = () => (announcing = false);
   speechSynthesis.speak(u);
 }
+
+// announceLoudSince is when a voice here began during an announcement.
+let announceLoudSince = 0;
 
 function line(cls, text) {
   const d = document.createElement("div");
@@ -113,7 +119,18 @@ function showQueue(rows) {
 // 150 ms pauses playback at once; 1.5 s of quiet with no flush resumes it.
 function level(v) {
   const now = performance.now();
-  if (!speaking && !localPause) floor = floor * 0.98 + Math.min(v, 0.2) * 0.02;
+  // Sami talks over the page's own announcement: it stops at once.
+  if (announcing && v > Math.max(0.05, floor * 5)) {
+    if (!announceLoudSince) announceLoudSince = now;
+    if (now - announceLoudSince >= 150) {
+      speechSynthesis.cancel();
+      announcing = false;
+      announceLoudSince = 0;
+    }
+  } else {
+    announceLoudSince = 0;
+  }
+  if (!speaking && !localPause && !announcing) floor = floor * 0.98 + Math.min(v, 0.2) * 0.02;
   if (!$("pause").checked || !speaking) {
     loudSince = 0;
     return;
@@ -183,6 +200,9 @@ function onMessage(m) {
         chime("error");
         announce("Not sent, on " + n.title + ".");
       }
+      // A failure's note is kept and sent again until the page says it
+      // showed it.
+      if (n.id) send({ type: "ack", id: n.id });
       break;
     }
     case "queue":
@@ -210,25 +230,37 @@ async function start() {
     stream = await navigator.mediaDevices.getUserMedia({
       audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
     });
-    ctx = new AudioContext({ latencyHint: "interactive" });
-    await ctx.audioWorklet.addModule(base + "worklet.js");
-    const mic = new AudioWorkletNode(ctx, "mic");
-    ctx.createMediaStreamSource(stream).connect(mic);
-    player = new AudioWorkletNode(ctx, "player", { outputChannelCount: [1] });
-    player.connect(ctx.destination);
-    player.port.onmessage = (e) => {
+    // Each handler keeps its own audio context and socket, and does
+    // nothing once they are not the current ones: a stopped call's worklet
+    // never reports into the next call's socket.
+    const audio = new AudioContext({ latencyHint: "interactive" });
+    ctx = audio;
+    await audio.audioWorklet.addModule(base + "worklet.js");
+    if (ctx !== audio) {
+      $("go").disabled = false; // stopped meanwhile
+      return;
+    }
+    const mic = new AudioWorkletNode(audio, "mic");
+    audio.createMediaStreamSource(stream).connect(mic);
+    const node = new AudioWorkletNode(audio, "player", { outputChannelCount: [1] });
+    node.connect(audio.destination);
+    player = node;
+    micNode = mic;
+    const sock = connect(node);
+    node.port.onmessage = (e) => {
+      if (ctx !== audio || ws !== sock) return;
       const m = e.data;
       // What the speaker holds past the worklet is not played yet.
-      const behind = Math.round((ctx.outputLatency || 0) * SPEAKER_RATE);
+      const behind = Math.round((audio.outputLatency || 0) * SPEAKER_RATE);
       if (m.type === "played") send({ type: "played", gen: m.gen, frames: Math.max(0, m.frames - behind) });
       else if (m.type === "flushed") send({ type: "flushed", gen: m.gen, frames: Math.max(0, m.frames - behind) });
     };
     mic.port.onmessage = (e) => {
+      if (ctx !== audio || ws !== sock) return;
       level(e.data.level);
-      if (!ws || ws.readyState !== 1 || muted) return;
-      ws.send(announcing ? new ArrayBuffer(e.data.pcm.byteLength) : e.data.pcm);
+      if (sock.readyState !== 1 || muted) return;
+      sock.send(e.data.pcm);
     };
-    connect();
     try {
       await navigator.wakeLock.request("screen");
     } catch {}
@@ -243,25 +275,34 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && ctx) ctx.resume();
 });
 
-// stop ends the microphone and the audio.
+// stop ends the microphone and the audio. The worklets' handlers are let
+// go, so no message of theirs comes after.
 function stop() {
+  if (player) player.port.onmessage = null;
+  if (micNode) micNode.port.onmessage = null;
   if (stream) stream.getTracks().forEach((t) => t.stop());
   if (ctx) ctx.close();
-  stream = ctx = player = null;
+  stream = ctx = player = micNode = null;
   localPause = speaking = false;
 }
 
-function connect() {
-  ws = new WebSocket(wsUrl);
-  ws.binaryType = "arraybuffer";
-  ws.onopen = () => {
+// connect opens the call's socket for player, the call's own worklet, and
+// returns it. Its handlers do nothing once it is not the current socket.
+function connect(node) {
+  const sock = new WebSocket(wsUrl);
+  ws = sock;
+  sock.binaryType = "arraybuffer";
+  sock.onopen = () => {
+    if (ws !== sock) return;
     // A new call: the player starts from generation 0, as its speaker does.
-    player.port.postMessage({ type: "reset" });
+    node.port.postMessage({ type: "reset" });
     $("state").textContent = "Connecting the voice";
     $("mute").disabled = false;
+    clearInterval(pinger);
     pinger = setInterval(() => send({ type: "ping" }), 15000);
   };
-  ws.onclose = () => {
+  sock.onclose = () => {
+    if (ws !== sock) return;
     clearInterval(pinger);
     stop();
     $("state").textContent = "Disconnected";
@@ -270,13 +311,15 @@ function connect() {
     $("go").textContent = "Reconnect";
     $("go").onclick = start;
   };
-  ws.onmessage = (e) => {
+  sock.onmessage = (e) => {
+    if (ws !== sock) return;
     if (typeof e.data !== "string") {
-      if (player) player.port.postMessage({ type: "pcm", data: e.data }, [e.data]);
+      if (player === node) node.port.postMessage({ type: "pcm", data: e.data }, [e.data]);
       return;
     }
     onMessage(JSON.parse(e.data));
   };
+  return sock;
 }
 
 $("go").onclick = start;

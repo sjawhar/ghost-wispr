@@ -1,7 +1,10 @@
 package phone
 
 import (
+	"maps"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -164,13 +167,24 @@ func echoShare(heard, said string) (share float64, words int) {
 	return float64(row[len(s)]) / float64(len(h)), len(h)
 }
 
+// sentWords are the words that say a write went out, or a decision was
+// made: a queued approval is not approved, nor a queued answer answered,
+// until it leaves.
+const sentWords = `(?:sent|posted|submitted|approved|declined|answered|done)`
+
+// writeNouns are what a claim names as sent: "your answer was sent". A
+// document is not among them: "the spec was approved last week" is a fact.
+const writeNouns = `(?:answer|choice|decision|reply|approval|review|response|selection|comment|message|vote|request|verdict)`
+
 // claimSent matches words that say a write has reached Dispatch: "I've
-// sent it", "your answer was posted", "it's been submitted", "Sent."
+// sent it", "your answer was posted", "it's been submitted", "Approved.",
+// "it went through".
 var claimSent = []*regexp.Regexp{
-	regexp.MustCompile(`\b(?:i|ive|i have|we|weve|we have)\s+` + claimAdv + `(?:sent|posted|submitted)\b`),
-	regexp.MustCompile(`\b(?:it|that|this|its|thats|(?:your|the|his|samis) \w+)\s+(?:has|have|was|were)\s+(?:been\s+)?` + claimAdv + `(?:sent|posted|submitted)\b`),
-	regexp.MustCompile(`\b(?:its|thats)\s+(?:been\s+)?` + claimAdv + `(?:sent|posted|submitted)\b`),
-	regexp.MustCompile(`^(?:(?:done|okay|ok|got it)\s+)?(?:sent|posted|submitted)$`),
+	regexp.MustCompile(`\b(?:i|ive|i have|we|weve|we have)\s+` + claimAdv + sentWords + `\b`),
+	regexp.MustCompile(`\b(?:it|that|this|(?:your|the|his|samis) ` + writeNouns + `)\s+(?:has|have|was|were)\s+(?:been\s+)?` + claimAdv + sentWords + `\b`),
+	regexp.MustCompile(`\b(?:its|thats)\s+(?:been\s+|all\s+)?` + claimAdv + sentWords + `\b`),
+	regexp.MustCompile(`\b(?:it|that|this|(?:your|the|his|samis) ` + writeNouns + `)\s+` + claimAdv + `(?:went|has gone|have gone|got) through\b`),
+	regexp.MustCompile(`^(?:(?:done|okay|ok|got it|all set)\s+)?` + sentWords + `$`),
 }
 
 // ClaimsSent reports whether spoken text says a write has already gone
@@ -184,4 +198,317 @@ func ClaimsSent(text string) bool {
 		}
 	}
 	return false
+}
+
+// claimKindWords are, for the functions whose writes a claim can speak
+// of, the words that name them.
+var claimKindWords = []struct {
+	re    *regexp.Regexp
+	kinds []string
+}{
+	{regexp.MustCompile(`\b(?:approv|changes)`), []string{"review"}},
+	{regexp.MustCompile(`\b(?:answer|option|choice|chose|picked|selected|selection)`), []string{"answer_ask"}},
+	{regexp.MustCompile(`\bdeclin`), []string{"decline_ask"}},
+	{regexp.MustCompile(`\b(?:comment|posted)`), []string{"comment"}},
+	{regexp.MustCompile(`\b(?:messag|told|asked)`), []string{"ask_agent", "tell_agent"}},
+}
+
+// claimKinds are the functions whose writes a claim speaks of, by its
+// words; none for a claim that names no kind ("it was sent").
+func claimKinds(text string) []string {
+	t := norm(text)
+	var kinds []string
+	for _, k := range claimKindWords {
+		if k.re.MatchString(t) {
+			kinds = append(kinds, k.kinds...)
+		}
+	}
+	return kinds
+}
+
+// echoNegations are words that turn what the voice said around: heard
+// words that hold one the voice did not say are Sami's, never its echo.
+var echoNegations = map[string]bool{"dont": true, "doesnt": true, "didnt": true, "wont": true, "cant": true, "shouldnt": true,
+	"not": true, "no": true, "never": true, "stop": true, "wait": true}
+
+// newNegation reports whether heard holds a negation that said does not.
+func newNegation(heard, said string) bool {
+	has := map[string]bool{}
+	for _, w := range strings.Fields(norm(said)) {
+		has[w] = true
+	}
+	for _, w := range strings.Fields(norm(heard)) {
+		if echoNegations[w] && !has[w] {
+			return true
+		}
+	}
+	return false
+}
+
+// echoOf reports whether heard is the echo of said: two words or more, at
+// least echoAt of them in said in order, and no negation said lacks.
+func echoOf(heard, said string) (echo bool, share float64) {
+	share, words := echoShare(heard, said)
+	return words >= 2 && share >= echoAt && !newNegation(heard, said), share
+}
+
+// targetInfo is what a write acts on, as intent holds it against Sami's
+// words.
+type targetInfo struct {
+	// Presented is set when the voice last presented this ask (read_ask,
+	// or a speech about it) before Sami's words began.
+	Presented bool
+	// Names are the ask's issue title and question; for a comment or a
+	// message, those of the asks on its issue or by its session.
+	Names []string
+	// Options are the options an answer chooses.
+	Options []chosenOption
+	// Proposal is the voice's last speech before Sami's words that he heard
+	// to its end: what a "yes" agrees to.
+	Proposal string
+	// Any skips the target check: undo takes back Sami's own last write.
+	Any bool
+}
+
+// chosenOption is an option an answer chooses: its number, from 1, and
+// label.
+type chosenOption struct {
+	Number int
+	Label  string
+}
+
+// actionWords are, for each kind of write, the words that ask for it.
+var actionWords = map[string]*regexp.Regexp{
+	"approve":         regexp.MustCompile(`\b(?:approv(?:e|es|ed|ing)|accept(?:s|ed|ing)?|sign(?:ed)?(?: it)? off|lgtm|ship it)\b`),
+	"request_changes": regexp.MustCompile(`\b(?:request(?:s|ed|ing)? changes?|changes?|reject(?:s|ed|ing)?|send(?: it)? back)\b`),
+	"answer":          regexp.MustCompile(`\b(?:answer(?:s|ed|ing)?|option|choose|chose|pick|go with|goes with|select|reply)\b`),
+	"decline":         regexp.MustCompile(`\b(?:declin(?:e|es|ed|ing)|turn(?: it| that| this)? down|say no to|reject(?:s|ed|ing)?)\b`),
+	"comment":         regexp.MustCompile(`\b(?:comment|note|add|write|post)\b`),
+	"message":         regexp.MustCompile(`\b(?:tell|ask|message|let(?: \w+){1,4} know|send)\b`),
+	"undo":            regexp.MustCompile(`\b(?:undo|take(?: it| that| this)? back|cancel|never ?mind|scratch that|stop)\b`),
+}
+
+// actNegations are the words that, before an action word in its clause,
+// say not to do it: "don't approve".
+var actNegations = map[string]bool{"dont": true, "doesnt": true, "didnt": true, "wont": true, "cant": true, "shouldnt": true,
+	"not": true, "no": true, "never": true, "stop": true}
+
+// determiners before an action word make it a noun: "the ask", "a note".
+var determiners = map[string]bool{"the": true, "a": true, "an": true, "this": true, "that": true, "these": true, "those": true,
+	"its": true, "his": true, "her": true, "their": true, "my": true, "your": true, "which": true, "what": true, "each": true,
+	"every": true, "any": true, "some": true, "no": true, "of": true}
+
+// questionStarts begin a question that asks for information, not a write:
+// "what does option two do?", "is it approved?".
+var questionStarts = map[string]bool{"what": true, "whats": true, "which": true, "why": true, "how": true, "hows": true, "who": true,
+	"whos": true, "whom": true, "whose": true, "when": true, "where": true, "wheres": true}
+
+var auxiliaries = map[string]bool{"is": true, "are": true, "was": true, "were": true, "does": true, "do": true, "did": true,
+	"has": true, "have": true, "had": true}
+
+var confirmation = regexp.MustCompile(`\b(?:yes|yeah|yep|yup|do it|go ahead|sure|please)\b`)
+
+// numberNames are the words that name an option's number.
+var numberNames = map[int][]string{1: {"1", "one", "first", "1st"}, 2: {"2", "two", "second", "2nd"}, 3: {"3", "three", "third", "3rd"},
+	4: {"4", "four", "fourth", "4th"}, 5: {"5", "five", "fifth", "5th"}}
+
+// stopwords are words too common to name an ask by.
+var stopwords = func() map[string]bool {
+	m := map[string]bool{}
+	for _, w := range strings.Fields(`the and but for with from its this that these those are was were been does did have has had
+		will would should could can shall may might must not yes please okay one two three four five first second third fourth fifth
+		last next ask asks option options version versions document documents doc docs issue issues agent agents session about what which
+		who why how when where there here then than them they their him his her she you your yours mine our all any some just now also too
+		very really want wants think say says said tell told going get got make made let lets know like need needs new old more most
+		sami wispr voice dispatch inbox thing things one ones that thats yeah yep sure right okay into onto out over under again only same
+		approve approved approves approving accept accepted answer answered answers choose chose chosen pick picked select selected
+		reply decline declined reject rejected comment comments note notes add write post posted message messages send sent undo
+		cancel stop request requested requests change changes back down mind scratch`) {
+		m[w] = true
+	}
+	return m
+}()
+
+// contentWords are text's words that can name a thing: no stopword, no
+// number, three letters or more.
+func contentWords(text string) map[string]bool {
+	out := map[string]bool{}
+	for _, w := range strings.Fields(norm(text)) {
+		if len(w) >= 3 && !stopwords[w] && strings.Trim(w, "0123456789") != "" {
+			out[w] = true
+		}
+	}
+	return out
+}
+
+// clause is one clause of Sami's words, normalized, and whether it asks
+// for information.
+type clause struct {
+	text     string
+	question bool
+}
+
+// clauses cuts text at its marks and at "but".
+func clauses(text string) []clause {
+	var out []clause
+	add := func(raw string, mark rune) {
+		for _, part := range strings.Split(" "+strings.ToLower(raw)+" ", " but ") {
+			t := norm(part)
+			if t == "" {
+				continue
+			}
+			first, _, _ := strings.Cut(t, " ")
+			out = append(out, clause{text: t, question: questionStarts[first] || mark == '?' && auxiliaries[first]})
+		}
+	}
+	start := 0
+	for i, r := range text {
+		if strings.ContainsRune(".,;:!?", r) {
+			add(text[start:i], r)
+			start = i + 1
+		}
+	}
+	add(text[start:], 0)
+	return out
+}
+
+// findAction reports whether the clauses hold an action word of kind that
+// no negation before it in its clause turns around (found), and whether
+// they hold one that one does (negated). A question for information holds
+// none, unless questions count (a proposal: "Shall I approve it?").
+func findAction(cs []clause, re *regexp.Regexp, extra []string, questions bool) (found, negated bool) {
+	for _, c := range cs {
+		if c.question && !questions {
+			continue
+		}
+		var spans [][]int
+		spans = append(spans, re.FindAllStringIndex(c.text, -1)...)
+		padded := " " + c.text + " "
+		for _, e := range extra {
+			if i := strings.Index(padded, " "+e+" "); e != "" && i >= 0 {
+				spans = append(spans, []int{i, i + len(e)})
+			}
+		}
+		for _, s := range spans {
+			before := strings.Fields(c.text[:s[0]])
+			if n := len(before); n > 0 && determiners[before[n-1]] {
+				continue // a noun: "the ask", "a note"
+			}
+			neg := false
+			for _, w := range before {
+				neg = neg || actNegations[w]
+			}
+			if neg {
+				negated = true
+			} else {
+				found = true
+			}
+		}
+	}
+	return found, negated
+}
+
+// actionKind is the kind of action word a write needs: the function, and
+// for a review its decision.
+func actionKind(kind, decision string) string {
+	switch kind {
+	case "answer_ask":
+		return "answer"
+	case "review":
+		if strings.HasPrefix(norm(decision), "approve") {
+			return "approve"
+		}
+		return "request_changes"
+	case "decline_ask":
+		return "decline"
+	case "ask_agent", "tell_agent":
+		return "message"
+	}
+	return kind
+}
+
+// intent says whether Sami's own words of this turn ask for this write:
+// kind is the function, decision a review's decision. The words must hold
+// an action word for it with no negation before it in its clause, or be a
+// short confirmation ("yes") of the voice's last proposal he heard to its
+// end, which holds one. They must name the target, or it must be the ask
+// the voice last presented before them; an answer's options must be named
+// by number or by a word of their label.
+func intent(kind, decision, words string, target *targetInfo) (ok bool, why string) {
+	ak := actionKind(kind, decision)
+	re := actionWords[ak]
+	if re == nil {
+		return false, "no write of this kind is known"
+	}
+	var labels []string
+	if ak == "answer" {
+		for _, o := range target.Options {
+			labels = append(labels, optionNames(o, target.Names)...)
+		}
+	}
+	said := clauses(words)
+	found, negated := findAction(said, re, labels, false)
+	named := words
+	switch {
+	case found:
+	case negated:
+		return false, "Sami's words say not to do it"
+	default:
+		t := " " + norm(words) + " "
+		for w := range actNegations {
+			if strings.Contains(t, " "+w+" ") {
+				return false, "Sami's words hold a no, not a yes"
+			}
+		}
+		if strings.Contains(t, " wait ") || !confirmation.MatchString(t) {
+			return false, "Sami's words do not ask for this write"
+		}
+		if proposed, _ := findAction(clauses(target.Proposal), re, nil, true); !proposed {
+			return false, "Sami said yes, but the voice's last words he heard did not propose this write"
+		}
+		named = words + " " + target.Proposal
+	}
+	mine := contentWords(named)
+	if !target.Any && !target.Presented {
+		shared := false
+		for _, n := range target.Names {
+			for w := range contentWords(n) {
+				shared = shared || mine[w]
+			}
+		}
+		if !shared {
+			return false, "Sami's words do not name what it acts on, and it is not the ask the voice last presented to him"
+		}
+	}
+	padded := " " + norm(named) + " "
+	for _, o := range target.Options {
+		hit := false
+		for _, n := range optionNames(o, target.Names) {
+			hit = hit || strings.Contains(padded, " "+n+" ")
+		}
+		if !hit {
+			return false, "Sami's words do not name the option " + strconv.Itoa(o.Number) + ", " + o.Label
+		}
+	}
+	return true, ""
+}
+
+// optionNames are the words that name option o: its number, its whole
+// label, and each word of its label that the ask's own names (its title
+// and question) do not hold, so naming the ask does not name the option.
+func optionNames(o chosenOption, names []string) []string {
+	out := slices.Clone(numberNames[o.Number])
+	if l := norm(strings.ReplaceAll(strings.ToLower(o.Label), "(recommended)", "")); l != "" {
+		out = append(out, l)
+	}
+	ask := map[string]bool{}
+	for _, n := range names {
+		maps.Copy(ask, contentWords(n))
+	}
+	for w := range contentWords(o.Label) {
+		if !ask[w] {
+			out = append(out, w)
+		}
+	}
+	return out
 }

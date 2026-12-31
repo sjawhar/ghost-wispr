@@ -9,7 +9,8 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
-	"maps"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -49,12 +50,27 @@ const writeGateWait = 1500 * time.Millisecond
 // program note: such a write was not his.
 const noWrite = "No write without Sami's own words since the last program note: ask him, and act when he says so."
 
-// The states of a write in turnWrites.
-const (
-	writeQueued = "queued" // an answer, review or decline waiting its undo time
-	writeDone   = "done"   // a write made at once: a comment, a message, an undo
-	writeSent   = "sent"   // a queued write Dispatch took
-)
+// noWriteSay is what the voice is told to do after noWrite.
+const noWriteSay = "Nothing was written. Ask Sami what he wants, and act when he says so."
+
+// keepConfirmed is how many speeches Sami heard to their end are kept, for
+// the proposal a "yes" agrees to.
+const keepConfirmed = 10
+
+// announceWordTime is how long the page takes to speak one word of an
+// announcement: the echo check holds its text that long.
+const announceWordTime = 400 * time.Millisecond
+
+// receiptMark is what a speech that tells Sami of a queued write says: that
+// it is queued, waits, or can be undone.
+var receiptMark = regexp.MustCompile(`\b(?:queued|will wait|seconds|undo)\b`)
+
+// turnAct is a write made in Sami's current turn: the act it made (q1, c1,
+// m1), the function, the ask it acted on, and for a write whose outcome is
+// settled in its result (one that failed, an undo), that outcome.
+type turnAct struct {
+	act, kind, ask, state string
+}
 
 // CallConfig is what one call uses.
 type CallConfig struct {
@@ -72,6 +88,7 @@ type CallConfig struct {
 // Call is one phone call.
 type Call struct {
 	cfg     CallConfig
+	fc      *Conversation
 	speaker *Speaker
 	out     *audio.Output
 	mic     chan audio.Frame
@@ -91,11 +108,22 @@ type Call struct {
 	speech     uint64
 	cutSpeech  uint64
 	inFlight   int // write calls running
-	// turnWrites is each ask written since Sami's last words ("" for a
-	// write on no ask), by its state: writeQueued, writeDone or writeSent.
-	turnWrites  map[string]string
+	// turnActs is each write made since Sami's last words.
+	turnActs    []turnAct
 	speechText  map[uint64]string    // what each speech said so far
+	speechFirst map[uint64]time.Time // when each speech's first words came
 	speechLast  map[uint64]time.Time // when each speech's latest words came
+	// receipts is, for each speech, the queued writes it tells Sami of,
+	// held (Queue.Hold) until he has heard it (Arm) or it is cut (Release).
+	receipts map[uint64][]string
+	// confirmed is each recent speech Sami heard to its end, with when its
+	// last words came: the last one before his words is what a "yes" says
+	// yes to.
+	confirmed []saidAt
+	// presented is the ask the voice last presented to Sami (read_ask, or a
+	// speech that names it), and when.
+	presented   string
+	presentedAt time.Time
 	flagged     map[uint64]bool      // speeches the claim check flagged
 	skipped     map[uint64]bool      // speeches not checked while a write ran
 	fragments   map[string]string    // fragment to text, until delivered
@@ -112,8 +140,9 @@ type Call struct {
 }
 
 type saidAt struct {
-	text string
-	at   time.Time
+	text   string
+	at     time.Time
+	speech uint64
 }
 
 // pageMessage is one JSON message to the page.
@@ -146,8 +175,8 @@ type queueRow struct {
 // StartCall opens the voice's conversation for a call.
 func StartCall(ctx context.Context, cfg *CallConfig) (*Call, error) {
 	c := &Call{cfg: *cfg, mic: make(chan audio.Frame, micQueue), done: make(chan struct{}),
-		turnWrites: map[string]string{}, speechText: map[uint64]string{}, speechLast: map[uint64]time.Time{}, flagged: map[uint64]bool{},
-		skipped: map[uint64]bool{}, fragments: map[string]string{}, fragmentAt: map[string]time.Time{}, logf: cfg.Logf}
+		speechText: map[uint64]string{}, speechFirst: map[uint64]time.Time{}, speechLast: map[uint64]time.Time{}, receipts: map[uint64][]string{},
+		flagged: map[uint64]bool{}, skipped: map[uint64]bool{}, fragments: map[string]string{}, fragmentAt: map[string]time.Time{}, logf: cfg.Logf}
 	if c.logf == nil {
 		c.logf = logf
 	}
@@ -167,6 +196,9 @@ func StartCall(ctx context.Context, cfg *CallConfig) (*Call, error) {
 		return nil, err
 	}
 	c.conv = conv
+	// The call's function calls are its own: an id the engine used in an
+	// earlier conversation runs here.
+	c.fc = cfg.Functions.Conversation()
 	// A new conversation holds its playback until its owner releases it
 	// (voice.Voice).
 	conv.HoldAudio(false)
@@ -299,6 +331,7 @@ func (c *Call) events() {
 			for s := range c.speechLast {
 				if s+20 < e.Speech {
 					delete(c.speechLast, s)
+					delete(c.speechFirst, s)
 				}
 			}
 			c.mu.Unlock()
@@ -307,15 +340,25 @@ func (c *Call) events() {
 		case voice.Call:
 			call := e.Call
 			// Registered before it runs: a cancel that comes next stops it,
-			// and an id seen before is not run again.
-			if !c.cfg.Functions.Begin(c.ctx, call.ID) {
+			// and an id seen before in this conversation is not run again.
+			if !c.fc.Begin(c.ctx, call.ID) {
 				c.cfg.Audit.Write(call.ID, "call_repeated", map[string]any{"function": call.Name})
 				go c.answer(&call, refused("A function call with this id was already run or cancelled."))
 				continue
 			}
-			go c.runCall(&call)
+			// A worker the functions count: shutdown waits for it before it
+			// sends the queue.
+			if !c.cfg.Functions.Go(func() { c.runCall(&call) }) {
+				r := c.fc.Refuse(&call, "The voice is stopping: nothing was run.", "Tell Sami the voice is stopping and nothing was done.")
+				go c.answer(&call, r)
+			}
 		case voice.Cancelled:
-			c.cfg.Functions.Cancel(e.CallID)
+			// A write the call queued before the cancel came is undone: the
+			// engine takes no answer of a call it withdrew.
+			if p, ok := c.fc.Cancel(e.CallID); ok {
+				c.sendQueue()
+				go c.context("Program note: a function call was withdrawn, so the queued " + p.Summary + " on " + p.Title + " was cancelled and nothing was sent.")
+			}
 			c.page(&pageMessage{Type: "cancelled", ID: e.CallID})
 		case voice.Err:
 			msg := ""
@@ -358,8 +401,8 @@ func (c *Call) onHeard(e *voice.TalkEvent) {
 	}
 	speaking, speech, cut := c.speaking, c.speech, c.cutSpeech
 	c.mu.Unlock()
-	share, words := echoShare(text, strings.Join(said, " "))
-	echo := words >= 2 && share >= echoAt
+	// A negation the voice did not say ("don't approve it") is Sami's.
+	echo, share := echoOf(text, strings.Join(said, " "))
 	c.page(&pageMessage{Type: "heard", Text: text})
 	c.cfg.Audit.Write("", "heard", map[string]any{"text": text, "while_speaking": speaking, "echo_share": share})
 	if echo {
@@ -369,7 +412,7 @@ func (c *Call) onHeard(e *voice.TalkEvent) {
 	c.mu.Lock()
 	if c.voiceSince {
 		c.heard, c.voiceSince = "", false
-		clear(c.turnWrites)
+		c.turnActs = nil
 	}
 	if c.heard == "" {
 		c.heardAt = now
@@ -385,6 +428,9 @@ func (c *Call) onHeard(e *voice.TalkEvent) {
 		c.cutSpeech = speech
 		c.mu.Unlock()
 		c.out.Cancel(audio.InputVoice)
+		// A Write the paused page holds would keep the mixer from the cancel:
+		// the speaker drops what it is given until the page flushes.
+		c.speaker.Cut()
 		c.cfg.Audit.Write("", "barge_in", map[string]any{"speech": speech, "text": text})
 	}
 }
@@ -399,13 +445,54 @@ func (c *Call) onSaid(e *voice.TalkEvent) {
 	}
 	c.speechText[e.Speech] += e.Text
 	c.speechLast[e.Speech] = now
-	c.recentSaid = append(c.recentSaid, saidAt{text: e.Text, at: now})
+	if _, ok := c.speechFirst[e.Speech]; !ok {
+		c.speechFirst[e.Speech] = now
+	}
+	first, text := c.speechFirst[e.Speech], c.speechText[e.Speech]
+	held := slices.Clone(c.receipts[e.Speech])
+	c.recentSaid = append(c.recentSaid, saidAt{text: e.Text, at: now, speech: e.Speech})
 	for len(c.recentSaid) > 0 && now.Sub(c.recentSaid[0].at) > 30*time.Second {
 		c.recentSaid = c.recentSaid[1:]
 	}
 	c.mu.Unlock()
+	// A speech that tells Sami of a queued write holds its fallback until he
+	// has heard it (onDelivered), so its undo time is never over before.
+	items := c.cfg.Functions.Queue().Items()
+	var hold []string
+	for i := range items {
+		p := &items[i]
+		if p.State == StateQueued && !p.armed && !slices.Contains(held, p.Act) && isReceipt(p, first, text) {
+			c.cfg.Functions.Queue().Hold(p.Act)
+			hold = append(hold, p.Act)
+		}
+	}
+	if len(hold) > 0 {
+		c.mu.Lock()
+		c.receipts[e.Speech] = append(c.receipts[e.Speech], hold...)
+		c.mu.Unlock()
+	}
 	c.page(&pageMessage{Type: "said", Text: e.Text, Speech: e.Speech, Fragment: e.Fragment})
 	c.checkClaim(e.Speech)
+}
+
+// isReceipt reports whether a speech whose first words came at first and
+// that says text tells Sami of queued write p: it began after p was queued,
+// and says that it is queued, waits or can be undone, or names what p acts
+// on.
+func isReceipt(p *Pending, first time.Time, text string) bool {
+	if !first.After(p.At) {
+		return false
+	}
+	if receiptMark.MatchString(norm(text)) {
+		return true
+	}
+	said := contentWords(text)
+	for w := range contentWords(p.Title + " " + p.Summary) {
+		if said[w] {
+			return true
+		}
+	}
+	return false
 }
 
 // checkClaim checks what a speech said so far against the record. While a
@@ -423,9 +510,9 @@ func (c *Call) checkClaim(speech uint64) {
 		return
 	}
 	text := c.speechText[speech]
-	written := maps.Clone(c.turnWrites)
+	acts := slices.Clone(c.turnActs)
 	c.mu.Unlock()
-	why, queued := c.falseClaim(text, written)
+	why, queued := c.falseClaim(text, acts)
 	if why == "" {
 		return
 	}
@@ -447,9 +534,11 @@ func (c *Call) checkClaim(speech uint64) {
 }
 
 // falseClaim says why text claims a write that the record does not hold,
-// or "". written holds the asks written since Sami's last words, by state.
-// queued is set when the claim is that a write still queued was sent.
-func (c *Call) falseClaim(text string, written map[string]string) (why string, queued bool) {
+// or "". acts are the writes made since Sami's last words. A claim that a
+// write was sent holds only when every write it can speak of (by its words'
+// kind, and by the ask whose option it names) settled sent; queued is set
+// when one of them is still queued.
+func (c *Call) falseClaim(text string, acts []turnAct) (why string, queued bool) {
 	labels := c.cfg.Functions.Labels()
 	var all []string
 	for _, l := range labels {
@@ -459,28 +548,58 @@ func (c *Call) falseClaim(text string, written map[string]string) (why string, q
 	if !sent && !ClaimsWrite(text, all) {
 		return "", false
 	}
-	if len(written) == 0 {
+	if len(acts) == 0 {
 		return "no write was made since Sami last spoke.", false
 	}
-	// A claim that names another ask's option is about that ask.
+	written := map[string]bool{}
+	for _, a := range acts {
+		written[a.ask] = true
+	}
+	// A claim that names an ask's option is about that ask.
 	t := " " + norm(text) + " "
+	named := map[string]bool{}
 	for ask, ls := range labels {
-		if _, ok := written[ask]; ok {
-			continue
-		}
 		for _, l := range ls {
 			if n := norm(strings.ReplaceAll(strings.ToLower(l), "(recommended)", "")); len(n) >= 4 && strings.Contains(t, " "+n+" ") {
-				return "nothing was written on the ask whose option it named.", false
+				if !written[ask] {
+					return "nothing was written on the ask whose option it named.", false
+				}
+				named[ask] = true
 			}
 		}
 	}
-	if sent {
-		for _, state := range written {
-			if state != writeQueued {
-				return "", false
-			}
+	if !sent {
+		return "", false
+	}
+	kinds := claimKinds(text)
+	var states []string
+	for _, a := range acts {
+		if len(kinds) > 0 && !slices.Contains(kinds, a.kind) || len(named) > 0 && !named[a.ask] {
+			continue
 		}
-		return "it is queued, not sent yet: it leaves a few seconds after you finish speaking, unless Sami says undo.", true
+		state := a.state
+		if state == "" {
+			state = c.cfg.Functions.ActState(a.act)
+		}
+		states = append(states, state)
+	}
+	if len(states) == 0 {
+		return "no write of what it named was made since Sami last spoke.", false
+	}
+	for _, state := range states {
+		switch state {
+		case StateFailed:
+			return "the write failed: nothing was made.", false
+		case StateCancelled:
+			return "the write was cancelled: nothing was sent.", false
+		case StateUnknown:
+			return "Dispatch gave no clear answer, so it may or may not have been made: Sami must check it in Dispatch.", false
+		}
+	}
+	for _, state := range states {
+		if state != StateSent {
+			return "it is queued, not sent yet: it leaves a few seconds after you finish speaking, unless Sami says undo.", true
+		}
 	}
 	return "", false
 }
@@ -493,6 +612,7 @@ func (c *Call) onDelivered(e *voice.TalkEvent) {
 	case voice.OutcomeHeld:
 		outcome = "held"
 	}
+	confirmed := e.Outcome == voice.OutcomeConfirmed
 	frags := e.Fragments
 	if len(frags) == 0 && e.Fragment != "" {
 		frags = []string{e.Fragment}
@@ -511,19 +631,102 @@ func (c *Call) onDelivered(e *voice.TalkEvent) {
 	if toldAt.IsZero() {
 		toldAt = c.speechLast[e.Speech]
 	}
-	c.mu.Unlock()
 	text := strings.Join(texts, "")
+	heard := ""
+	if confirmed && strings.TrimSpace(text) != "" {
+		// What Sami heard of this speech so far.
+		if n := len(c.confirmed); n > 0 && c.confirmed[n-1].speech == e.Speech {
+			c.confirmed[n-1].text += text
+			c.confirmed[n-1].at = toldAt
+		} else {
+			c.confirmed = append(c.confirmed, saidAt{text: text, at: toldAt, speech: e.Speech})
+			if len(c.confirmed) > keepConfirmed {
+				c.confirmed = c.confirmed[len(c.confirmed)-keepConfirmed:]
+			}
+		}
+		heard = c.confirmed[len(c.confirmed)-1].text
+	}
+	// The writes this speech holds, and those older speeches still hold:
+	// a speech that never comes to an end does not hold a write for long.
+	held := map[uint64][]string{}
+	for s, acts := range c.receipts {
+		if s <= e.Speech {
+			held[s] = acts
+		}
+	}
+	first := c.speechFirst[e.Speech]
+	c.mu.Unlock()
 	c.page(&pageMessage{Type: "delivered", Fragments: frags, Outcome: outcome, Speech: e.Speech})
 	if strings.TrimSpace(text) != "" {
 		c.cfg.Audit.Write("", "said_"+outcome, map[string]any{"speech": e.Speech, "text": text})
 	}
-	if e.Outcome == voice.OutcomeConfirmed && !toldAt.IsZero() {
-		// Sami heard these words to their end: they can tell him of each
-		// write queued before them, so his time to undo starts now (again,
-		// for a receipt after a "let me check").
-		c.cfg.Functions.Queue().Arm(toldAt)
+	q := c.cfg.Functions.Queue()
+	items := q.Items()
+	var armed, released []string
+	for s, acts := range held {
+		for _, act := range acts {
+			switch {
+			case s == e.Speech && confirmed:
+				// Sami heard the receipt's words to their end: his time to
+				// undo starts now, once.
+				for i := range items {
+					if items[i].Act == act && isReceipt(&items[i], first, heard) {
+						q.Arm(act)
+						armed = append(armed, act)
+					}
+				}
+			default:
+				// Cut, held back, or a speech that ended unheard: the
+				// fallback may send it.
+				q.Release(act)
+				released = append(released, act)
+			}
+		}
+	}
+	if len(armed) > 0 || len(released) > 0 {
+		c.mu.Lock()
+		for s := range held {
+			c.receipts[s] = slices.DeleteFunc(c.receipts[s], func(act string) bool {
+				return slices.Contains(armed, act) || slices.Contains(released, act)
+			})
+			if len(c.receipts[s]) == 0 {
+				delete(c.receipts, s)
+			}
+		}
+		c.mu.Unlock()
 		c.sendQueue()
 	}
+	if heard != "" {
+		c.presentedBy(heard, toldAt)
+	}
+}
+
+// presentedBy takes a speech Sami heard as the voice presenting the one ask
+// it names best: two content words or more of its title and question, more
+// than any other ask's.
+func (c *Call) presentedBy(text string, at time.Time) {
+	said := contentWords(text)
+	best, bestN, tie := "", 0, false
+	for id, names := range c.cfg.Functions.AskNames() {
+		n := 0
+		for w := range contentWords(names) {
+			if said[w] {
+				n++
+			}
+		}
+		switch {
+		case n > bestN:
+			best, bestN, tie = id, n, false
+		case n == bestN:
+			tie = true
+		}
+	}
+	if bestN < 2 || tie {
+		return
+	}
+	c.mu.Lock()
+	c.presented, c.presentedAt = best, at
+	c.mu.Unlock()
 }
 
 // samiSpokeLast reports whether Sami's own words came after the last
@@ -553,6 +756,22 @@ func (c *Call) writeAllowed() bool {
 	return true
 }
 
+// turnLocked is the turn a write in Sami's current words is bound to. c.mu
+// is held.
+func (c *Call) turnLocked() Turn {
+	t := Turn{Words: c.heard}
+	for i := len(c.confirmed) - 1; i >= 0; i-- {
+		if c.confirmed[i].at.Before(c.heardAt) {
+			t.Proposal = c.confirmed[i].text
+			break
+		}
+	}
+	if c.presented != "" && c.presentedAt.Before(c.heardAt) {
+		t.Presented = c.presented
+	}
+	return t
+}
+
 func (c *Call) runCall(call *tools.Call) {
 	writes := c.cfg.Functions.Writes(call.Name)
 	allowed := !writes || c.writeAllowed()
@@ -560,30 +779,52 @@ func (c *Call) runCall(call *tools.Call) {
 	call.Heard, call.HeardFrom = c.heard, c.heardAt
 	call.SessionID = c.cfg.SessionID
 	call.At = time.Now()
-	if writes && allowed {
-		c.inFlight++
-	}
+	turn := c.turnLocked()
 	c.mu.Unlock()
 	c.page(&pageMessage{Type: "call", ID: call.ID, Name: call.Name, Args: cut(string(call.Args), 300)})
-	if !allowed {
-		r := c.cfg.Functions.Refuse(call, noWrite)
+	why, say := "", ""
+	switch {
+	case !allowed:
+		why, say = noWrite, noWriteSay
+	case writes:
+		// The write must be what Sami's own words ask for, on what they
+		// name or the ask the voice presented to him.
+		why, say = c.cfg.Functions.Authorize(call, turn)
+	}
+	if why != "" {
+		r := c.fc.Refuse(call, why, say)
 		c.page(&pageMessage{Type: "result", ID: call.ID, Name: call.Name, Status: string(r.Status), Output: cut(r.Output, 400)})
 		c.answer(call, r)
 		return
 	}
-	r := c.cfg.Functions.Run(c.ctx, call)
+	if writes {
+		c.mu.Lock()
+		c.inFlight++
+		c.mu.Unlock()
+	}
+	r := c.fc.Run(c.ctx, call)
+	if call.Name == "read_ask" && r.Status == tools.StatusOK {
+		if ask := c.cfg.Functions.AskOf(call, r); ask != "" {
+			c.mu.Lock()
+			c.presented, c.presentedAt = ask, time.Now()
+			c.mu.Unlock()
+		}
+	}
 	var recheck []uint64
 	if writes {
-		ask := c.cfg.Functions.AskOf(call, r)
-		state := writeDone
-		switch call.Name {
-		case "answer_ask", "review", "decline_ask":
-			state = writeQueued
+		a := turnAct{act: actOf(r), kind: call.Name, ask: c.cfg.Functions.AskOf(call, r)}
+		switch {
+		case r.Status == tools.StatusUnknown:
+			a.state = StateUnknown
+		case r.Status == tools.StatusError:
+			a.state = StateFailed
+		case r.Status == tools.StatusOK && call.Name == "undo":
+			a.act, a.state = "", StateSent // the undo is made; its act is the write undone
 		}
 		c.mu.Lock()
 		c.inFlight--
-		if r.Status == tools.StatusOK {
-			c.turnWrites[ask] = state
+		if a.act != "" || a.state != "" {
+			c.turnActs = append(c.turnActs, a)
 		}
 		if c.inFlight == 0 {
 			for s := range c.skipped {
@@ -604,6 +845,17 @@ func (c *Call) runCall(call *tools.Call) {
 	c.answer(call, r)
 }
 
+// actOf is the act a write's result names, or "".
+func actOf(r tools.Result) string {
+	var out struct {
+		Act string `json:"act"`
+	}
+	if json.Unmarshal([]byte(r.Output), &out) != nil {
+		return ""
+	}
+	return out.Act
+}
+
 // answer gives the engine a call's result.
 func (c *Call) answer(call *tools.Call, r tools.Result) {
 	ctx, cancel := context.WithTimeout(c.ctx, answerWait)
@@ -618,11 +870,6 @@ func (c *Call) onNote(n *Note) {
 	c.sendQueue()
 	switch n.Kind {
 	case "sent":
-		c.mu.Lock()
-		if _, ok := c.turnWrites[n.Ask]; ok && n.Ask != "" {
-			c.turnWrites[n.Ask] = writeSent
-		}
-		c.mu.Unlock()
 		go c.context("Program note: the queued " + n.Text + " on " + n.Title + " was sent to Dispatch.")
 	case "failed":
 		go c.context("Program note: the queued write on " + n.Title + " did NOT go through: " + n.Text + ". Tell Sami at once, in one sentence.")
@@ -666,6 +913,22 @@ func (c *Call) ticks() {
 	}
 }
 
+// Ack takes the page's word that it shows note id: it is not sent again.
+func (c *Call) Ack(id string) { c.cfg.Functions.Ack(id) }
+
+// Announced takes the text the page speaks itself (a failure's note) into
+// the echo check, for as long as the page takes to speak it.
+func (c *Call) Announced(text string) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return
+	}
+	until := time.Now().Add(time.Duration(len(strings.Fields(text))) * announceWordTime)
+	c.mu.Lock()
+	c.recentSaid = append(c.recentSaid, saidAt{text: text, at: until})
+	c.mu.Unlock()
+}
+
 // Close ends the call.
 func (c *Call) Close() {
 	c.cancel()
@@ -679,8 +942,20 @@ func (c *Call) end() {
 		return
 	}
 	c.closed = true
+	var held []string
+	for _, acts := range c.receipts {
+		held = append(held, acts...)
+	}
+	clear(c.receipts)
 	c.mu.Unlock()
 	c.cancel()
+	// No speech plays now: the fallback may send what one held.
+	for _, act := range held {
+		c.cfg.Functions.Queue().Release(act)
+	}
+	if c.fc != nil {
+		c.fc.End()
+	}
 	if c.remove != nil {
 		c.remove()
 	}

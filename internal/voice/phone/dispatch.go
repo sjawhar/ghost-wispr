@@ -56,8 +56,8 @@ type ApprovedVersion struct {
 
 // Approval is what an approval ask asks to approve: its primary document,
 // and every document the ask holds (a spec and its verification document,
-// each at its own version). Dispatch's review route sets the verdict on all
-// of them at once.
+// each at its own version). An answer to the approval ask sets the verdict
+// on all of them at once.
 type Approval struct {
 	ArtifactID       string           `json:"artifact_id"`
 	Name             string           `json:"name"`
@@ -96,22 +96,29 @@ type Thread struct {
 	Replies []Reply `json:"replies"`
 }
 
+// AskAnswer is the answer an ask holds.
+type AskAnswer struct {
+	Selected []string `json:"selected"`
+	Text     *string  `json:"text"`
+}
+
 // Ask is an ask as the Inbox and the ask read give it.
 type Ask struct {
-	ID        string    `json:"id"`
-	IssueKey  string    `json:"issue_key"`
-	Kind      string    `json:"kind"`
-	Question  string    `json:"question"`
-	Options   []Option  `json:"options"`
-	EditedAt  *string   `json:"edited_at"`
-	WaitingOn string    `json:"waiting_on"`
-	Urgency   string    `json:"urgency,omitempty"`
-	State     string    `json:"state,omitempty"`
-	CreatedAt string    `json:"created_at,omitempty"`
-	Issue     *IssueRef `json:"issue,omitempty"`
-	Author    *Author   `json:"author,omitempty"`
-	Approval  *Approval `json:"approval,omitempty"`
-	Thread    *Thread   `json:"thread,omitempty"`
+	ID        string     `json:"id"`
+	IssueKey  string     `json:"issue_key"`
+	Kind      string     `json:"kind"`
+	Question  string     `json:"question"`
+	Options   []Option   `json:"options"`
+	EditedAt  *string    `json:"edited_at"`
+	WaitingOn string     `json:"waiting_on"`
+	Urgency   string     `json:"urgency,omitempty"`
+	State     string     `json:"state,omitempty"`
+	CreatedAt string     `json:"created_at,omitempty"`
+	Issue     *IssueRef  `json:"issue,omitempty"`
+	Author    *Author    `json:"author,omitempty"`
+	Approval  *Approval  `json:"approval,omitempty"`
+	Thread    *Thread    `json:"thread,omitempty"`
+	Answer    *AskAnswer `json:"answer,omitempty"`
 }
 
 // Title is the title of the ask's issue, else its key.
@@ -173,14 +180,65 @@ const redacted = "[redacted]"
 // shorter, and a short word would be cut from ordinary text.
 const minRedact = 8
 
-// redact replaces each copy of token in data, so a service that echoes the
-// credential in an answer or an error never passes it to the model, the
-// page or the audit log.
+// redact replaces each copy of token in data: its bytes as they stand, and
+// in a JSON answer each string that holds it once decoded (an escape such
+// as \u0074 spells the token in other bytes), so a service that echoes the
+// credential never passes it to the model, the page or the audit log.
 func redact(data []byte, token string) []byte {
-	if len(token) < minRedact || !bytes.Contains(data, []byte(token)) {
+	if len(token) < minRedact {
 		return data
 	}
-	return bytes.ReplaceAll(data, []byte(token), []byte(redacted))
+	data = bytes.ReplaceAll(data, []byte(token), []byte(redacted))
+	if !bytes.Contains(data, []byte(`\`)) {
+		return data // no escape: what decodes is what stands
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var v any
+	if dec.Decode(&v) != nil {
+		return data
+	}
+	v, changed := redactValue(v, token)
+	if !changed {
+		return data
+	}
+	out, err := json.Marshal(v)
+	if err != nil {
+		return []byte(strconv.Quote(redacted))
+	}
+	return out
+}
+
+// redactValue replaces token in each string of a decoded JSON value, keys
+// too, and reports whether it replaced any.
+func redactValue(v any, token string) (any, bool) {
+	switch x := v.(type) {
+	case string:
+		if strings.Contains(x, token) {
+			return strings.ReplaceAll(x, token, redacted), true
+		}
+	case []any:
+		changed := false
+		for i := range x {
+			var c bool
+			x[i], c = redactValue(x[i], token)
+			changed = changed || c
+		}
+		return x, changed
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		changed := false
+		for k, e := range x {
+			e, c := redactValue(e, token)
+			if strings.Contains(k, token) {
+				k, c = strings.ReplaceAll(k, token, redacted), true
+			}
+			out[k] = e
+			changed = changed || c
+		}
+		return out, changed
+	}
+	return v, false
 }
 
 // redactErr is err with each copy of token replaced.
@@ -262,7 +320,7 @@ func (d *Dispatch) call(ctx context.Context, method, route, path string, in, out
 	}
 	if out != nil && len(bytes.TrimSpace(data)) > 0 {
 		if err := json.Unmarshal(data, out); err != nil {
-			return fmt.Errorf("%s %s: decode: %w", method, route, err)
+			return redactErr(fmt.Errorf("%s %s: decode: %w", method, route, err), d.token)
 		}
 	}
 	return nil
@@ -372,12 +430,20 @@ func (d *Dispatch) VersionText(ctx context.Context, artifactID string, version i
 	return v.Content, nil
 }
 
-// Answer answers a question ask with option labels and text. expectedEditedAt
-// is the ask's edited_at when it was read, so an ask that changed since is
-// refused.
+// errNoReceipt marks an answer to a write that does not show the write
+// made: Dispatch may or may not have made it.
+var errNoReceipt = errors.New("the answer does not show the write made")
+
+// Answer answers an ask with option labels and text: a question's choice,
+// or an approval's verdict ("Approve", or "Request changes" with the reason
+// as text). expectedEditedAt is the ask's edited_at when it was read to
+// Sami: Dispatch refuses the answer at once if the ask changed since (409
+// ASK_EDITED; a new version of any document an approval holds moves it) or
+// closed (409 ASK_CLOSED). The answer must come back as the ask, answered
+// with the labels sent; any other answer is errNoReceipt.
 func (d *Dispatch) Answer(ctx context.Context, askID string, selected []string, text string, expectedEditedAt *string) error {
 	if !safeID(askID) {
-		return errors.New("an ask id is letters, digits and dashes")
+		return fmt.Errorf("%w: an ask id is letters, digits and dashes", errNotSent)
 	}
 	if selected == nil {
 		selected = []string{}
@@ -388,21 +454,31 @@ func (d *Dispatch) Answer(ctx context.Context, askID string, selected []string, 
 	} else {
 		body["text"] = nil
 	}
-	return d.call(ctx, http.MethodPost, "answer", "/api/v1/asks/"+askID+"/answer", body, nil)
+	var got Ask
+	if err := d.call(ctx, http.MethodPost, "answer", "/api/v1/asks/"+askID+"/answer", body, &got); err != nil {
+		return err
+	}
+	return answered(&got, askID, selected)
 }
 
-// Review approves (state "approved") or requests changes to (state
-// "changes_requested") one version of a document: Dispatch answers the
-// approval ask, and refuses a version that moved.
-func (d *Dispatch) Review(ctx context.Context, artifactID string, version int, state, reason string) error {
-	if !safeID(artifactID) || version <= 0 {
-		return errors.New("a document id and a version are required")
+// answered checks the answer route's receipt: ask askID, answered, with
+// the labels sent.
+func answered(a *Ask, askID string, selected []string) error {
+	switch {
+	case a.ID != askID:
+		return fmt.Errorf("%w: it names ask %q", errNoReceipt, a.ID)
+	case a.State != "answered":
+		return fmt.Errorf("%w: the ask is %q, not answered", errNoReceipt, a.State)
+	case a.Answer == nil:
+		return fmt.Errorf("%w: it holds no answer", errNoReceipt)
 	}
-	body := map[string]any{"state": state}
-	if reason != "" {
-		body["reason"] = reason
+	got, want := slices.Clone(a.Answer.Selected), slices.Clone(selected)
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		return fmt.Errorf("%w: it holds the choice %q, not %q", errNoReceipt, a.Answer.Selected, selected)
 	}
-	return d.call(ctx, http.MethodPost, "review", "/api/v1/artifacts/"+artifactID+"/versions/"+strconv.Itoa(version)+"/reviews", body, nil)
+	return nil
 }
 
 // Decline closes an ask with no answer, with an optional note.
@@ -422,7 +498,7 @@ func (d *Dispatch) Decline(ctx context.Context, askID, note string) error {
 func (d *Dispatch) Comment(ctx context.Context, key, body string) (string, error) {
 	key = strings.ToUpper(strings.TrimSpace(key))
 	if !issueKey(key) {
-		return "", errors.New("an issue key is a project key, a dash and a number")
+		return "", fmt.Errorf("%w: an issue key is a project key, a dash and a number", errNotSent)
 	}
 	var answer struct {
 		ID string `json:"id"`
@@ -431,7 +507,7 @@ func (d *Dispatch) Comment(ctx context.Context, key, body string) (string, error
 		return "", err
 	}
 	if answer.ID == "" {
-		return "", errors.New("POST comment: the answer has no id")
+		return "", fmt.Errorf("%w: POST comment: the answer has no id", errNoReceipt)
 	}
 	return answer.ID, nil
 }
@@ -439,7 +515,7 @@ func (d *Dispatch) Comment(ctx context.Context, key, body string) (string, error
 // DeleteComment deletes a comment the token's person wrote.
 func (d *Dispatch) DeleteComment(ctx context.Context, id string) error {
 	if !safeID(id) {
-		return errors.New("a comment id is letters, digits and dashes")
+		return fmt.Errorf("%w: a comment id is letters, digits and dashes", errNotSent)
 	}
 	return d.call(ctx, http.MethodDelete, "delete_comment", "/api/v1/comments/"+id, nil, nil)
 }
@@ -449,7 +525,7 @@ func (d *Dispatch) DeleteComment(ctx context.Context, id string) error {
 // message's id and its delivery as the relay settled it.
 func (d *Dispatch) SendToAgent(ctx context.Context, session, body, delivery, inReplyTo string) (MessageSent, error) {
 	if !safeID(session) {
-		return MessageSent{}, errors.New("a session id is letters, digits and dashes")
+		return MessageSent{}, fmt.Errorf("%w: a session id is letters, digits and dashes", errNotSent)
 	}
 	in := map[string]string{"body": body, "delivery": delivery}
 	if inReplyTo != "" {
@@ -477,7 +553,7 @@ func (d *Dispatch) SendToAgent(ctx context.Context, session, body, delivery, inR
 		out.ID, deliveries = answer.Message.ID, answer.Message.Deliveries
 	}
 	if out.ID == "" {
-		return MessageSent{}, errors.New("POST message: the answer has no id")
+		return MessageSent{}, fmt.Errorf("%w: POST message: the answer has no id", errNoReceipt)
 	}
 	// The latest attempt is the one the relay settled now.
 	latest := -1
@@ -505,7 +581,7 @@ type MessageSent struct {
 // DeleteMessage deletes a message the token's person wrote.
 func (d *Dispatch) DeleteMessage(ctx context.Context, id string) error {
 	if !safeID(id) {
-		return errors.New("a message id is letters, digits and dashes")
+		return fmt.Errorf("%w: a message id is letters, digits and dashes", errNotSent)
 	}
 	return d.call(ctx, http.MethodDelete, "delete_message", "/api/v1/messages/"+id, nil, nil)
 }

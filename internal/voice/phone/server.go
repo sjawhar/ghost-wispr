@@ -195,6 +195,9 @@ type inbound struct {
 	Frames int64  `json:"frames"`
 	On     bool   `json:"on"`
 	Act    string `json:"act"`
+	// ID is the note an ack is for; Text is what an announce speaks.
+	ID   string `json:"id"`
+	Text string `json:"text"`
 }
 
 type outbound struct {
@@ -325,6 +328,10 @@ func (s *Server) read(conn *websocket.Conn, call *Call) {
 			call.Mute(m.On)
 		case "undo":
 			call.Undo(m.Act)
+		case "ack":
+			call.Ack(m.ID)
+		case "announce":
+			call.Announced(m.Text)
 		}
 	}
 }

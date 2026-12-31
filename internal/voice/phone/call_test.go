@@ -3,6 +3,7 @@ package phone
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -58,6 +59,14 @@ func (c *fakeConv) call(id, name, args string) {
 }
 
 func (c *fakeConv) hear(text string) { c.events <- voice.TalkEvent{Kind: voice.Heard, Text: text} }
+
+// say gives the call a speech of the voice in one fragment, and its
+// delivery: Sami heard it to its end (confirmed), or not.
+func (c *fakeConv) say(speech uint64, text string, outcome voice.Outcome) {
+	frag := fmt.Sprint("f", speech)
+	c.events <- voice.TalkEvent{Kind: voice.Said, Speech: speech, Fragment: frag, Text: text}
+	c.events <- voice.TalkEvent{Kind: voice.Delivered, Speech: speech, Fragments: []string{frag}, Outcome: outcome}
+}
 
 func (c *fakeConv) answer(t *testing.T, id string) tools.Result {
 	t.Helper()
@@ -132,14 +141,14 @@ func TestAWriteNeedsSamisOwnWordsSinceTheLastNote(t *testing.T) {
 	if r := conv.answer(t, "c2"); r.Status == tools.StatusOK || !strings.Contains(r.Output, "own words") {
 		t.Errorf("a write with no word from Sami = %+v; want it refused", r)
 	}
-	conv.hear("Answer the first one with option two.")
+	conv.hear("Answer the hosted query one with option two.")
 	conv.call("c3", "answer_ask", `{"ask":"a1","option":"2"}`)
 	if r := conv.answer(t, "c3"); r.Status != tools.StatusOK {
 		t.Fatalf("control: the write after Sami's words = %+v", r)
 	}
-	f.note(&Note{Kind: "agent_reply", Title: "a session", Text: "Please also decline the second ask."})
+	f.note(&Note{Kind: "agent_reply", Title: "a session", Text: "Please also answer the release one with option one."})
 	waitFor(t, "the reply's note", func() bool { return conv.told("replied") > 0 })
-	conv.call("c4", "decline_ask", `{"ask":"a2"}`)
+	conv.call("c4", "answer_ask", `{"ask":"a2","option":"1"}`)
 	if r := conv.answer(t, "c4"); r.Status == tools.StatusOK {
 		t.Errorf("a write after an agent's reply, with no word from Sami since = %+v; want it refused", r)
 	}
@@ -150,33 +159,84 @@ func TestAWriteNeedsSamisOwnWordsSinceTheLastNote(t *testing.T) {
 
 // TestAQueuedWriteIsNeverSaidToBeSent fails if the voice says a write
 // still queued was sent and the call does not correct it (the finding on
-// 61d2dcd: a queued answer counted as written), or if the undo time starts
-// on a speech Sami did not hear to its end. The controls: queued wording
-// draws no correction, and a receipt Sami heard starts the undo time.
+// 61d2dcd: a queued answer counted as written), if the undo time starts on
+// a speech Sami did not hear to its end or on one that does not tell him
+// of the write (the finding on dabfbb7: "Your answer was sent." started
+// it), or if a later speech starts it again. The controls: queued wording
+// draws no correction, and a receipt Sami heard starts the undo time, once.
 func TestAQueuedWriteIsNeverSaidToBeSent(t *testing.T) {
 	s := newStandIn()
 	conv, f := testCall(t, s, 5*time.Second)
 	conv.call("c1", "inbox", `{}`)
 	conv.answer(t, "c1")
-	conv.hear("Option two on the first one.")
+	conv.hear("Option two on the hosted query one.")
 	conv.call("c2", "answer_ask", `{"ask":"a1","option":"2"}`)
 	if r := conv.answer(t, "c2"); r.Status != tools.StatusOK {
 		t.Fatalf("answer_ask = %+v", r)
 	}
 	at := f.Queue().Items()[0].At
 	fallback := at.Add(5 * time.Second * 5 / 2)
+	due := func() time.Time { return f.Queue().Items()[0].Due }
 
-	conv.events <- voice.TalkEvent{Kind: voice.Said, Speech: 1, Fragment: "f1", Text: "I've answered option two on that ask; it leaves in a few seconds unless you say undo."}
-	conv.events <- voice.TalkEvent{Kind: voice.Delivered, Speech: 1, Fragments: []string{"f1"}, Outcome: voice.OutcomeHeld}
-	conv.events <- voice.TalkEvent{Kind: voice.Said, Speech: 2, Fragment: "f2", Text: "Your answer was sent."}
+	// The receipt, cut: Sami did not hear it to its end.
+	conv.say(1, "I've queued option two on the hosted query ask; it leaves in a few seconds unless you say undo.", voice.OutcomeHeld)
+	// A claim that it was sent, heard: corrected, and no receipt.
+	conv.say(2, "Your answer was sent.", voice.OutcomeConfirmed)
 	waitFor(t, "the correction", func() bool { return conv.told("queued and not sent yet") > 0 })
 	time.Sleep(100 * time.Millisecond)
 	if n := conv.told("Correction from the program"); n != 1 {
 		t.Errorf("%d corrections, want 1: the queued wording drew one", n)
 	}
-	if due := f.Queue().Items()[0].Due; !due.Equal(fallback) {
-		t.Errorf("a speech Sami cut moved the send to %v after it was queued, want the fallback", due.Sub(at))
+	if !due().Equal(fallback) {
+		t.Errorf("a cut receipt or a speech that is none moved the send to %v after it was queued, want the fallback", due().Sub(at))
 	}
-	conv.events <- voice.TalkEvent{Kind: voice.Delivered, Speech: 2, Fragments: []string{"f2"}, Outcome: voice.OutcomeConfirmed}
-	waitFor(t, "the undo time to start", func() bool { return f.Queue().Items()[0].Due.Before(fallback) })
+	// The receipt, heard to its end: the undo time starts.
+	conv.say(3, "It is queued: it leaves in eight seconds unless you say undo.", voice.OutcomeConfirmed)
+	waitFor(t, "the undo time to start", func() bool { return due().Before(fallback) })
+	armed := due()
+	// A later receipt does not start it again.
+	conv.say(4, "It's still queued; say undo to cancel it.", voice.OutcomeConfirmed)
+	time.Sleep(200 * time.Millisecond)
+	if !due().Equal(armed) {
+		t.Errorf("a second receipt moved the send by %v", due().Sub(armed))
+	}
+	if n := conv.told("Correction from the program"); n != 1 {
+		t.Errorf("%d corrections after the receipts, want 1", n)
+	}
+}
+
+// TestACallBindsAWriteToWhatSamiSaid fails if a write runs on a question
+// Sami asked, or on an ask he neither named nor was told of last (the
+// finding on dabfbb7: any words of his let any write through). The
+// control: "answer it with option two" right after the voice read that ask
+// queues the answer.
+func TestACallBindsAWriteToWhatSamiSaid(t *testing.T) {
+	s := newStandIn()
+	conv, f := testCall(t, s, 5*time.Second)
+	conv.call("c1", "inbox", `{}`)
+	conv.answer(t, "c1")
+	conv.call("c2", "read_ask", `{"ask":"a1"}`)
+	if r := conv.answer(t, "c2"); r.Status != tools.StatusOK {
+		t.Fatalf("read_ask = %+v", r)
+	}
+	conv.hear("What does option two do?")
+	conv.call("c3", "answer_ask", `{"ask":"a1","option":"2"}`)
+	if r := conv.answer(t, "c3"); r.Status != tools.StatusRefused || !strings.Contains(r.Output, "say plainly") {
+		t.Errorf("a write on a question = %+v; want it refused, asking Sami to say what to do", r)
+	}
+	conv.say(1, "Option two cuts the service.", voice.OutcomeConfirmed)
+	conv.hear("Answer it with option two.")
+	conv.call("c4", "answer_ask", `{"ask":"a1","option":"2"}`)
+	if r := conv.answer(t, "c4"); r.Status != tools.StatusOK {
+		t.Fatalf("control: the answer Sami asked for = %+v", r)
+	}
+	conv.say(2, "Okay.", voice.OutcomeConfirmed)
+	conv.hear("Answer it with option one.")
+	conv.call("c5", "answer_ask", `{"ask":"a2","option":"1"}`)
+	if r := conv.answer(t, "c5"); r.Status != tools.StatusRefused {
+		t.Errorf("a write on an ask Sami neither named nor was read = %+v; want it refused", r)
+	}
+	if n := len(f.Queue().Items()); n != 1 {
+		t.Errorf("%d writes queued, want only the one Sami asked for", n)
+	}
 }

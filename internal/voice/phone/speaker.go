@@ -55,8 +55,14 @@ type Speaker struct {
 	reportAt time.Time
 	closed   bool
 	paused   bool // the page paused its playback for Sami (Pause)
-	flushAck chan int64
-	now      func() time.Time
+	// cut is set by Cut: a Write that would wait drops its frame instead,
+	// until the page has room again or a Drop comes.
+	cut bool
+	// discarded is the frames Write dropped for a cut since the last Drop:
+	// the page never played them.
+	discarded int64
+	flushAck  chan int64
+	now       func() time.Time
 }
 
 var (
@@ -112,8 +118,22 @@ func (s *Speaker) Pause(on bool) {
 	s.signal()
 }
 
+// Cut says a cut of the speech is on its way (a barge-in cancelled the
+// Output): a Write that waits for the page returns at once, its frame
+// dropped, and so does each one after it until the page has room or the
+// Drop comes. The Output takes the cut only once the mixer's Write returns,
+// and a page paused for Sami plays nothing, so without Cut the flush would
+// wait for the page to resume.
+func (s *Speaker) Cut() {
+	s.mu.Lock()
+	s.cut = true
+	s.mu.Unlock()
+	s.signal()
+}
+
 // Write sends frame to the page, waiting while the page holds speakerHold
-// unplayed, or speakerPauseAhead more while it pauses.
+// unplayed, or speakerPauseAhead more while it pauses; after a Cut it drops
+// the frame instead of waiting.
 func (s *Speaker) Write(frame []int16) error {
 	for {
 		s.mu.Lock()
@@ -126,7 +146,13 @@ func (s *Speaker) Write(frame []int16) error {
 			limit += int64(speakerPauseAhead) * SpeakerRate / int64(time.Second)
 		}
 		if s.written-s.played < limit {
+			s.cut = false
 			break
+		}
+		if s.cut {
+			s.discarded += int64(len(frame))
+			s.mu.Unlock()
+			return nil
 		}
 		if s.now().Sub(s.reportAt) > speakerSilent {
 			s.mu.Unlock()
@@ -167,15 +193,16 @@ type control struct {
 
 // Drop tells the page to flush what it holds, and reports how many of the
 // last frames sent it did not play, by the page's answer (or, when that does
-// not come within flushWait, by its last report).
+// not come within flushWait, by its last report), with those a cut dropped.
 func (s *Speaker) Drop() (int, error) {
 	s.mu.Lock()
 	s.gen++
 	gen := s.gen
 	ack := make(chan int64, 1)
 	s.flushAck = ack
-	written, played := s.written, s.played
-	s.written, s.played = 0, 0
+	written, played, discarded := s.written, s.played, s.discarded
+	s.written, s.played, s.discarded = 0, 0, 0
+	s.cut = false
 	s.paused = false // a flush ends the page's pause
 	s.mu.Unlock()
 	msg, _ := json.Marshal(control{Type: "flush", Gen: gen})
@@ -190,7 +217,7 @@ func (s *Speaker) Drop() (int, error) {
 	s.mu.Lock()
 	s.flushAck = nil
 	s.mu.Unlock()
-	return int(max(0, written-played)), nil
+	return int(max(0, written-played) + discarded), nil
 }
 
 // Close flushes the page and stops the stream.
@@ -203,8 +230,8 @@ func (s *Speaker) Close() error {
 	s.closed = true
 	s.gen++
 	gen := s.gen
-	s.written, s.played = 0, 0
-	s.paused = false
+	s.written, s.played, s.discarded = 0, 0, 0
+	s.paused, s.cut = false, false
 	s.mu.Unlock()
 	s.signal()
 	msg, _ := json.Marshal(control{Type: "flush", Gen: gen})
@@ -217,6 +244,7 @@ func (s *Speaker) reopen() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closed = false
+	s.cut, s.discarded = false, 0
 	s.reportAt = s.now()
 }
 

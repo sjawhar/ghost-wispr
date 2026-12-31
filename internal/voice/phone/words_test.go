@@ -90,10 +90,12 @@ func TestPlainLeavesNothingAVoiceShouldNotRead(t *testing.T) {
 }
 
 // TestASentClaimIsOnlyAClaimOfSending fails if ClaimsSent misses a reply
-// that says a write went out, or takes a reply that says it is queued or
-// will go for one: the voice may say the second of a queued write, never
-// the first (the finding on 61d2dcd: "I sent your answer" passed while the
-// answer waited its undo time).
+// that says a write went out or a decision was made, or takes a reply that
+// says it is queued or will go for one: the voice may say the second of a
+// queued write, never the first (the finding on 61d2dcd: "I sent your
+// answer" passed while the answer waited its undo time; the finding on
+// dabfbb7: "Approved.", "I've answered" and "it went through" passed as no
+// claim at all), nor a fact about a document.
 func TestASentClaimIsOnlyAClaimOfSending(t *testing.T) {
 	for _, s := range []string{
 		"I've sent your answer.",
@@ -102,13 +104,20 @@ func TestASentClaimIsOnlyAClaimOfSending(t *testing.T) {
 		"Done, sent.",
 		"I sent it.",
 		"That has been submitted.",
+		"I've answered option two; it leaves in a few seconds unless you say undo.",
+		"Approved.",
+		"It went through.",
+		"It's done.",
+		"I've declined it.",
+		"Your approval went through.",
 	} {
 		if !ClaimsSent(s) {
 			t.Errorf("ClaimsSent(%q) = false, want true", s)
 		}
 	}
 	for _, s := range []string{
-		"I've answered option two; it leaves in a few seconds unless you say undo.",
+		"I've queued option two; it leaves in a few seconds unless you say undo.",
+		"The spec was approved last week.",
 		"It will be sent in eight seconds.",
 		"Your answer is queued and not sent yet.",
 		"Nothing was sent.",
@@ -134,5 +143,71 @@ func TestANegationIsNotTheVoicesEcho(t *testing.T) {
 	}
 	if share, _ := echoShare("two option approve", said); share >= echoAt {
 		t.Errorf("echoShare(words out of order) = %.2f, want under %.2f", share, echoAt)
+	}
+}
+
+// TestANegationIsNeverTheVoicesEcho fails if heard words that hold a
+// negation the voice did not say count as its echo, however many of its
+// words they repeat (the finding on dabfbb7: "Don't approve the rollout
+// option now" is five sixths of "approve the rollout option now"). The
+// control: the same words without the negation are its echo.
+func TestANegationIsNeverTheVoicesEcho(t *testing.T) {
+	said := "approve the rollout option now"
+	for _, heard := range []string{"Don't approve the rollout option now", "Not the rollout option now", "Wait, approve the rollout option now"} {
+		if echo, share := echoOf(heard, said); echo {
+			t.Errorf("echoOf(%q) = echo at %.2f, want Sami's words", heard, share)
+		}
+	}
+	if echo, share := echoOf("approve the rollout option now", said); !echo {
+		t.Errorf("control: echoOf(the voice's own words) = not echo at %.2f", share)
+	}
+	if echo, _ := echoOf("don't approve it", "Don't approve it yet."); !echo {
+		t.Error("control: a negation the voice said itself is its echo")
+	}
+}
+
+// TestIntentBindsAWriteToSamisWords fails if a write runs that Sami's own
+// words do not ask for, on what they name or the ask the voice presented
+// (the finding on dabfbb7: any words at all let any write through), or if
+// a plain request does not run. A "yes" counts only after the voice's own
+// proposal of that write.
+func TestIntentBindsAWriteToSamisWords(t *testing.T) {
+	checklist := []string{"Release checklist", "Approve the release checklist for version 3?"}
+	hosted := []string{"Hosted query service", "Cut the hosted query service, or keep it one more quarter?"}
+	keep := []chosenOption{{Number: 2, Label: "Keep it one more quarter"}}
+	cases := []struct {
+		name, kind, decision, words, proposal string
+		names                                 []string
+		options                               []chosenOption
+		presented, want                       bool
+	}{
+		{"a read-only question, then a write", "review", "approve", "What does the release checklist say?", "", checklist, nil, true, false},
+		{"a negation", "review", "approve", "Don't approve the release checklist.", "", checklist, nil, true, false},
+		{"a negation after a but", "review", "approve", "Read it again, but do not approve the release checklist.", "", checklist, nil, true, false},
+		{"approve it, right after the voice read the ask", "review", "approve", "Approve it.", "", checklist, nil, true, true},
+		{"approve it, on an ask neither presented nor named", "review", "approve", "Approve it.", "", checklist, nil, false, false},
+		{"approve the ask he names", "review", "approve", "Approve the release checklist.", "", checklist, nil, false, true},
+		{"a write on another ask than the one he named", "review", "approve", "Approve the release checklist.", "", hosted, nil, false, false},
+		{"yes to the voice's proposal", "review", "approve", "Yes.", "Shall I approve the release checklist?", checklist, nil, false, true},
+		{"yes after an unrelated speech", "review", "approve", "Yes.", "The release checklist has three documents.", checklist, nil, true, false},
+		{"no to the proposal", "review", "approve", "No, wait.", "Shall I approve the release checklist?", checklist, nil, true, false},
+		{"request changes is no approval", "review", "approve", "Request changes to the release checklist: add the rollback step.", "", checklist, nil, true, false},
+		{"request changes", "review", "request_changes", "Request changes to the release checklist: add the rollback step.", "", checklist, nil, true, true},
+		{"a question about an option", "answer_ask", "", "What does option two do?", "", hosted, keep, true, false},
+		{"answer with the option named", "answer_ask", "", "Answer the hosted query one with option two.", "", hosted, keep, false, true},
+		{"answer with the option named by its words", "answer_ask", "", "Keep it one more quarter.", "", hosted, keep, true, true},
+		{"answer with another option than the one called", "answer_ask", "", "Answer the hosted query one with option one.", "", hosted, keep, false, false},
+		{"undo", "undo", "", "Undo that.", "", nil, nil, false, true},
+		{"a comment on the ask he names", "comment", "", "Comment on the release checklist that the rollback step is missing.", "", checklist, nil, false, true},
+		{"a message he did not ask for", "tell_agent", "", "What did the agent say about the release checklist?", "", checklist, nil, true, false},
+	}
+	for i := range cases {
+		tc := &cases[i]
+		t.Run(tc.name, func(t *testing.T) {
+			target := &targetInfo{Presented: tc.presented, Names: tc.names, Options: tc.options, Proposal: tc.proposal, Any: tc.kind == "undo"}
+			if ok, why := intent(tc.kind, tc.decision, tc.words, target); ok != tc.want {
+				t.Errorf("intent(%s %s, %q) = %t (%s), want %t", tc.kind, tc.decision, tc.words, ok, why, tc.want)
+			}
+		})
 	}
 }

@@ -19,16 +19,21 @@ import (
 
 // standIn is a stand-in Dispatch: an Inbox of asks it can reorder and edit,
 // and a record of the answers it took. An answer whose expected_edited_at is
-// not the ask's edited_at is refused with 409, as Dispatch refuses it.
+// not the ask's edited_at is refused with 409 ASK_EDITED, and one on an ask
+// not open with 409 ASK_CLOSED, as Dispatch refuses them; a taken answer
+// comes back as the ask, answered.
 type standIn struct {
 	mu       sync.Mutex
 	asks     []Ask
 	answers  []answerPost
-	reviews  []string // "artifact v<version> <state>"
 	comments int
 	deleted  []string // comment ids deleted
 	messages int
 	delivery string // the state a message's delivery settles as; "" is sent
+	// noReceipt answers a taken answer with {} instead of the ask.
+	noReceipt bool
+	// commentStatus, when set, is the status a comment is refused with.
+	commentStatus int
 }
 
 type answerPost struct {
@@ -75,25 +80,35 @@ func (s *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.Unmarshal(body, &p)
 		p.Ask = id
 		for i := range s.asks {
-			if a := &s.asks[i]; a.ID == id && (p.Expected == nil || a.EditedAt == nil || *p.Expected != *a.EditedAt) {
+			a := &s.asks[i]
+			if a.ID != id {
+				continue
+			}
+			switch {
+			case a.State != "" && a.State != "open":
 				w.WriteHeader(http.StatusConflict)
-				_, _ = w.Write([]byte(`{"error":"the ask was edited"}`))
+				_, _ = w.Write([]byte(`{"code":"ASK_CLOSED","error":"the ask is closed"}`))
+				return
+			case p.Expected == nil || a.EditedAt == nil || *p.Expected != *a.EditedAt:
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"code":"ASK_EDITED","error":"the ask was edited"}`))
 				return
 			}
+			s.answers = append(s.answers, p)
+			if s.noReceipt {
+				_, _ = w.Write([]byte(`{}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "state": "answered", "answer": map[string]any{"selected": p.Selected, "text": p.Text}})
+			return
 		}
-		s.answers = append(s.answers, p)
-		_, _ = w.Write([]byte(`{}`))
-	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/v1/artifacts/") && strings.HasSuffix(r.URL.Path, "/reviews"):
-		parts := strings.Split(r.URL.Path, "/") // "", api, v1, artifacts, id, versions, n, reviews
-		var in struct {
-			State string `json:"state"`
-		}
-		body, _ := io.ReadAll(r.Body)
-		_ = json.Unmarshal(body, &in)
-		s.reviews = append(s.reviews, parts[4]+" v"+parts[6]+" "+in.State)
-		w.WriteHeader(http.StatusCreated)
-		_, _ = w.Write([]byte(`{}`))
+		http.NotFound(w, r)
 	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/v1/issues/") && strings.HasSuffix(r.URL.Path, "/comments"):
+		if s.commentStatus != 0 {
+			w.WriteHeader(s.commentStatus)
+			_, _ = w.Write([]byte(`{"code":"COMMENT_REFUSED","error":"no"}`))
+			return
+		}
 		s.comments++
 		w.WriteHeader(http.StatusCreated)
 		_, _ = fmt.Fprintf(w, `{"id":"cm-%d"}`, s.comments)
@@ -124,10 +139,19 @@ func (s *standIn) setState(id, state string) {
 	}
 }
 
-func (s *standIn) reviewsTaken() []string {
+// moveVersion posts a new version of an approval ask's second document:
+// Dispatch moves the open ask to it, and its edited_at with it
+// (docs.moveApprovalAsk).
+func (s *standIn) moveVersion(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]string(nil), s.reviews...)
+	for i := range s.asks {
+		if a := &s.asks[i]; a.ID == id && a.Approval != nil {
+			a.Approval.Documents[1].Version++
+			a.Approval.Documents[1].RequestedVersion++
+			a.EditedAt = new("2026-12-30T13:00:00Z")
+		}
+	}
 }
 
 func (s *standIn) deletedComments() []string {
@@ -174,6 +198,20 @@ func testFunctionsWait(t *testing.T, s *standIn, wait time.Duration) *Functions 
 		t.Fatal(err)
 	}
 	f := NewFunctions(FunctionsConfig{Dispatch: NewDispatch(srv.URL, "token", nil), Audit: audit, QueueWait: wait, Logf: t.Logf})
+	t.Cleanup(f.Close)
+	return f
+}
+
+// testFunctionsDecline is testFunctions with decline_ask turned on.
+func testFunctionsDecline(t *testing.T, s *standIn) *Functions {
+	t.Helper()
+	srv := httptest.NewServer(s)
+	t.Cleanup(srv.Close)
+	audit, err := OpenAudit("", t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := NewFunctions(FunctionsConfig{Dispatch: NewDispatch(srv.URL, "token", nil), Audit: audit, QueueWait: 5 * time.Second, Decline: true, Logf: t.Logf})
 	t.Cleanup(f.Close)
 	return f
 }
@@ -360,10 +398,14 @@ func TestACallRunsOnceAndAnEarlyCancelStopsIt(t *testing.T) {
 // TestAReviewNamesEveryDocumentAndLeavesOnlyWhileTheAskIsOpen fails if a
 // review is queued before read_ask told Sami what it approves, if read_ask
 // or the review leaves out a document of the ask (the live Inbox held asks
-// with a spec and a verification document), or if a review queued on an
-// ask that closed before it left is sent (the finding on 61d2dcd: the
-// review route names no ask). The control: the same review on an open ask
-// leaves once.
+// with a spec and a verification document), if a review queued on an ask
+// that closed before it left is taken, or if one queued before a new
+// version of a document is taken (the finding on dabfbb7: the review route
+// named no ask, and a re-read before it left could not stop a move between
+// the read and the write). The verdict is the ask's own answer, bound to
+// its edit time: Dispatch refuses it at once (409 ASK_CLOSED, ASK_EDITED).
+// The control: the same review on the open, unmoved ask is taken once, as
+// the answer "Approve" bound to the edit time read.
 func TestAReviewNamesEveryDocumentAndLeavesOnlyWhileTheAskIsOpen(t *testing.T) {
 	s := newStandIn()
 	f := testFunctions(t, s)
@@ -382,11 +424,11 @@ func TestAReviewNamesEveryDocumentAndLeavesOnlyWhileTheAskIsOpen(t *testing.T) {
 		t.Fatalf("review = %+v; want it queued, naming both documents", r)
 	}
 	s.setState("ask-3", "answered")
-	if p := waitSettled(t, f); p.State != StateFailed {
-		t.Errorf("a review on a closed ask settled %s, want failed", p.State)
+	if p := waitSettled(t, f); p.State != StateFailed || !strings.Contains(speakableError(p.Err), "closed") {
+		t.Errorf("a review on a closed ask settled %s (%v), want failed as closed", p.State, p.Err)
 	}
-	if got := s.reviewsTaken(); len(got) != 0 {
-		t.Fatalf("Dispatch took %v for a closed ask", got)
+	if got := s.taken(); len(got) != 0 {
+		t.Fatalf("Dispatch took %+v for a closed ask", got)
 	}
 	s.setState("ask-3", "open")
 	if r := run(t, f, "c5", "review", `{"ask":"a3","decision":"approve"}`); r.Status != tools.StatusOK {
@@ -395,8 +437,296 @@ func TestAReviewNamesEveryDocumentAndLeavesOnlyWhileTheAskIsOpen(t *testing.T) {
 	if p := waitSettled(t, f); p.State != StateSent {
 		t.Fatalf("control: the review settled %s: %v", p.State, p.Err)
 	}
-	if got := s.reviewsTaken(); len(got) != 1 || got[0] != "doc-1 v4 approved" {
-		t.Fatalf("Dispatch took %v; want one approval of doc-1 version 4", got)
+	got := s.taken()
+	if len(got) != 1 || got[0].Ask != "ask-3" || len(got[0].Selected) != 1 || got[0].Selected[0] != "Approve" ||
+		got[0].Expected == nil || *got[0].Expected != "2026-12-30T09:00:00Z" {
+		t.Fatalf("Dispatch took %+v; want one answer Approve on ask-3 bound to the edit time read", got)
+	}
+	if r := run(t, f, "c6", "review", `{"ask":"a3","decision":"approve"}`); r.Status != tools.StatusOK {
+		t.Fatalf("review = %+v", r)
+	}
+	s.moveVersion("ask-3") // verification.md version 3 is posted before it leaves
+	if p := waitSettled(t, f); p.State != StateFailed {
+		t.Errorf("a review queued before a new version settled %s (%v), want failed", p.State, p.Err)
+	}
+	if got := s.taken(); len(got) != 1 {
+		t.Fatalf("Dispatch took %+v; want only the control's answer", got)
+	}
+}
+
+// TestAnAnswerWithNoReceiptIsUnknown fails if an answer Dispatch took with
+// 2xx but whose body is not the ask answered with the labels sent settles
+// sent (the finding on dabfbb7: any 2xx was a receipt). The control: the
+// same answer with the receipt settles sent.
+func TestAnAnswerWithNoReceiptIsUnknown(t *testing.T) {
+	for _, receipt := range []bool{false, true} {
+		s := newStandIn()
+		s.noReceipt = !receipt
+		f := testFunctions(t, s)
+		run(t, f, "c1", "inbox", `{}`)
+		if r := run(t, f, "c2", "answer_ask", `{"ask":"a1","option":"2"}`); r.Status != tools.StatusOK {
+			t.Fatalf("answer_ask = %+v", r)
+		}
+		want := StateUnknown
+		if receipt {
+			want = StateSent
+		}
+		if p := waitSettled(t, f); p.State != want {
+			t.Errorf("receipt %t: the answer settled %s (%v), want %s", receipt, p.State, p.Err, want)
+		}
+	}
+}
+
+// TestAWriteMadeAtOnceWithNoClearAnswerIsUnknown fails if a comment whose
+// answer was a server error is said to have failed: Dispatch may have made
+// it (the finding on dabfbb7: "it did not reach Dispatch"). The control: a
+// refusal (4xx) is a failure, nothing made.
+func TestAWriteMadeAtOnceWithNoClearAnswerIsUnknown(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		want   tools.Status
+		says   string
+	}{
+		{http.StatusBadGateway, tools.StatusUnknown, "may or may not"},
+		{http.StatusBadRequest, tools.StatusError, "Dispatch refused it"},
+	} {
+		s := newStandIn()
+		s.commentStatus = tc.status
+		f := testFunctions(t, s)
+		r := run(t, f, "c1", "comment", `{"issue":"ISSUE-1","body":"Hold this one."}`)
+		if r.Status != tc.want || !strings.Contains(r.Output, tc.says) {
+			t.Errorf("comment answered %d = %+v; want %s saying %q", tc.status, r, tc.want, tc.says)
+		}
+	}
+}
+
+// TestACancelAfterAdmissionUndoesTheWrite fails if a cancel that comes
+// before a write is queued lets it be queued, or one that comes after
+// leaves it queued (the finding on dabfbb7: the check and the queueing were
+// apart, and a cancel after it left the write to send). Both orders, then
+// the two raced.
+func TestACancelAfterAdmissionUndoesTheWrite(t *testing.T) {
+	ctx := context.Background()
+	send := func(context.Context) error { return nil }
+	t.Run("cancel first", func(t *testing.T) {
+		f := testFunctionsWait(t, newStandIn(), 5*time.Second)
+		if !f.Begin(ctx, "c1") {
+			t.Fatal("a new call id was refused")
+		}
+		callCtx, why := f.take(ctx, "", "c1")
+		if why != "" {
+			t.Fatal(why)
+		}
+		if _, ok := f.Cancel("c1"); ok {
+			t.Error("a cancel before the write undid something")
+		}
+		if _, err := f.queue.Add("answer_ask", "ask-1", "An ask", "option 2", "c1", f.admit(callCtx), send); err == nil {
+			t.Error("a write was queued for a call cancelled before it")
+		}
+		if n := len(f.Queue().Items()); n != 0 {
+			t.Fatalf("%d writes queued", n)
+		}
+	})
+	t.Run("cancel after", func(t *testing.T) {
+		s := newStandIn()
+		f := testFunctionsWait(t, s, 5*time.Second)
+		run(t, f, "c1", "inbox", `{}`)
+		if !f.Begin(ctx, "c2") {
+			t.Fatal("a new call id was refused")
+		}
+		if r := run(t, f, "c2", "answer_ask", `{"ask":"a1","option":"2"}`); r.Status != tools.StatusOK {
+			t.Fatalf("answer_ask = %+v", r)
+		}
+		p, ok := f.Cancel("c2")
+		if !ok || p.Act != "q1" || p.State != StateCancelled {
+			t.Fatalf("Cancel after the write was queued = %+v, %t; want q1 cancelled", p, ok)
+		}
+		if got := f.Queue().Items()[0].State; got != StateCancelled {
+			t.Fatalf("the write is %s after the cancel, want cancelled", got)
+		}
+	})
+	t.Run("raced", func(t *testing.T) {
+		f := testFunctionsWait(t, newStandIn(), 5*time.Second)
+		for i := range 200 {
+			id := fmt.Sprint("r", i)
+			if !f.Begin(ctx, id) {
+				t.Fatal("a new call id was refused")
+			}
+			callCtx, _ := f.take(ctx, "", id)
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				_, _ = f.queue.Add("answer_ask", "ask-1", "An ask", "option 2", id, f.admit(callCtx), send)
+			}()
+			go func() {
+				defer wg.Done()
+				f.Cancel(id)
+			}()
+			wg.Wait()
+			items := f.Queue().Items()
+			for j := range items {
+				if items[j].State == StateQueued {
+					t.Fatalf("run %d: %s stays queued after its call was cancelled", i, items[j].Act)
+				}
+			}
+		}
+	})
+}
+
+// TestAReusedIDRunsInANewConversation fails if a call id that one
+// conversation ran is refused in the next (the finding on dabfbb7: one
+// registry for every conversation refused an engine's reused ids), or if
+// one conversation runs an id twice. The control: an ended conversation
+// begins nothing.
+func TestAReusedIDRunsInANewConversation(t *testing.T) {
+	f := testFunctions(t, newStandIn())
+	ctx := context.Background()
+	call := func() *tools.Call { return &tools.Call{ID: "call-1", Name: "inbox", Args: json.RawMessage(`{}`)} }
+	first := f.Conversation()
+	if r := first.Run(ctx, call()); r.Status != tools.StatusOK {
+		t.Fatalf("the first run = %+v", r)
+	}
+	if r := first.Run(ctx, call()); r.Status == tools.StatusOK {
+		t.Error("one conversation ran an id twice")
+	}
+	first.End()
+	if first.Begin(ctx, "call-2") {
+		t.Error("control: an ended conversation began a call")
+	}
+	second := f.Conversation()
+	if r := second.Run(ctx, call()); r.Status != tools.StatusOK {
+		t.Fatalf("the id in a new conversation = %+v; want it run", r)
+	}
+}
+
+// TestShutdownClosesAdmissionThenDrains fails if Close sends the queue
+// before a call worker running ends (its write would be left out), if a
+// worker starts once Close has begun, or if a write is queued after the
+// queue was sent (the finding on dabfbb7: nothing waited for the workers,
+// and Add took writes after Flush).
+func TestShutdownClosesAdmissionThenDrains(t *testing.T) {
+	s := newStandIn()
+	f := testFunctionsWait(t, s, 5*time.Second)
+	run(t, f, "c1", "inbox", `{}`)
+	release := make(chan struct{})
+	var mu sync.Mutex
+	var queued tools.Result
+	if !f.Go(func() {
+		<-release
+		r := f.Run(context.Background(), &tools.Call{ID: "c2", Name: "answer_ask", Args: json.RawMessage(`{"ask":"a1","option":"2"}`), Heard: "option two"})
+		mu.Lock()
+		queued = r
+		mu.Unlock()
+	}) {
+		t.Fatal("a worker was refused before Close")
+	}
+	closed := make(chan struct{})
+	go func() {
+		f.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+		t.Fatal("Close returned while a worker ran")
+	case <-time.After(200 * time.Millisecond):
+	}
+	if f.Go(func() {}) {
+		t.Error("a worker started after Close began")
+	}
+	close(release)
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close did not return after the worker ended")
+	}
+	mu.Lock()
+	r := queued
+	mu.Unlock()
+	if r.Status != tools.StatusOK {
+		t.Fatalf("the worker's answer_ask = %+v", r)
+	}
+	if got := s.taken(); len(got) != 1 {
+		t.Fatalf("Dispatch took %+v; want the worker's answer, sent by the flush", got)
+	}
+	if r := run(t, f, "c3", "answer_ask", `{"ask":"a2","option":"1"}`); r.Status != tools.StatusRefused || !strings.Contains(r.Output, "stopping") {
+		t.Errorf("a write after the flush = %+v; want it refused as the voice stops", r)
+	}
+	if n := len(f.Queue().Items()); n != 1 {
+		t.Errorf("%d writes queued, want the worker's alone", n)
+	}
+}
+
+// TestDeclineIsOffAndSendsNothing fails if decline_ask, off as it is by
+// default, queues or sends anything, or does not tell the voice to send
+// Sami to Dispatch. The control: turned on, the same call queues a decline.
+func TestDeclineIsOffAndSendsNothing(t *testing.T) {
+	s := newStandIn()
+	f := testFunctions(t, s)
+	run(t, f, "c1", "inbox", `{}`)
+	if f.Writes("decline_ask") {
+		t.Error("decline_ask, off, is declared as a write")
+	}
+	r := run(t, f, "c2", "decline_ask", `{"ask":"a1"}`)
+	if r.Status != tools.StatusRefused || !strings.Contains(r.Output, "decline it in Dispatch") {
+		t.Errorf("decline_ask, off = %+v; want it refused, sending Sami to Dispatch", r)
+	}
+	if n := len(f.Queue().Items()); n != 0 {
+		t.Errorf("%d writes queued by decline_ask, off", n)
+	}
+	on := testFunctionsDecline(t, newStandIn())
+	run(t, on, "c1", "inbox", `{}`)
+	if r := run(t, on, "c2", "decline_ask", `{"ask":"a1"}`); r.Status != tools.StatusOK || !on.Writes("decline_ask") {
+		t.Fatalf("control: decline_ask, on = %+v; want it queued", r)
+	}
+	if items := on.Queue().Items(); len(items) != 1 || items[0].Kind != "decline_ask" {
+		t.Fatalf("control: queued %+v; want one decline", items)
+	}
+}
+
+// TestAFailureNoteIsKeptUntilThePageHasIt fails if a failure's note is
+// dropped once a listener took it but before the page said it showed it
+// (the finding on dabfbb7: a page gone mid-note lost it), or if one the
+// page acknowledged comes again. The control: a sent note is not kept.
+func TestAFailureNoteIsKeptUntilThePageHasIt(t *testing.T) {
+	f := testFunctions(t, newStandIn())
+	got := make(chan Note, 8)
+	listen := func() func() { return f.Listen(func(n *Note) { got <- *n }) }
+	next := func(what string) Note {
+		t.Helper()
+		select {
+		case n := <-got:
+			return n
+		case <-time.After(2 * time.Second):
+			t.Fatalf("no note: %s", what)
+			return Note{}
+		}
+	}
+	remove := listen()
+	f.note(&Note{Kind: "failed", Title: "An ask", Text: "Dispatch refused it"})
+	n := next("the failure")
+	if n.ID == "" {
+		t.Fatal("a failure's note has no id to acknowledge")
+	}
+	remove()
+	remove = listen()
+	if again := next("the failure again, not acknowledged"); again.ID != n.ID {
+		t.Fatalf("the next page got %+v; want note %s again", again, n.ID)
+	}
+	remove()
+	f.Ack(n.ID)
+	remove = listen()
+	f.note(&Note{Kind: "sent", Title: "An ask", Text: "answer option 2"})
+	if sent := next("the sent note"); sent.Kind != "sent" || sent.ID != "" {
+		t.Fatalf("got %+v; want the sent note, with no id (the failure was acknowledged)", sent)
+	}
+	remove()
+	remove = listen()
+	defer remove()
+	select {
+	case extra := <-got:
+		t.Fatalf("got %+v again; want nothing kept", extra)
+	case <-time.After(200 * time.Millisecond):
 	}
 }
 
@@ -459,9 +789,19 @@ func TestAMessageSaysNoMoreThanTheRelaySettled(t *testing.T) {
 // server did send it.
 func TestATokenAnAnswerEchoesNeverLeaves(t *testing.T) {
 	const token = "tok-0123456789-synthetic"
+	// The token as JSON can spell it: its first letter escaped.
+	const escaped = `\u0074ok-0123456789-synthetic`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/inbox" {
+		switch r.URL.Path {
+		case "/api/v1/inbox":
 			_, _ = w.Write([]byte(`[{"id":"ask-1","kind":"question","waiting_on":"human","question":"Is ` + token + ` yours?"}]`))
+			return
+		case "/api/v1/asks/ask-2":
+			_, _ = w.Write([]byte(`{"ask":{"id":"ask-2","kind":"question","question":"Is ` + escaped + ` yours?"},"replies":[]}`))
+			return
+		case "/api/v1/asks/ask-3":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"code":"BAD_TOKEN","message":"the token ` + escaped + ` is not valid"}`))
 			return
 		}
 		w.WriteHeader(http.StatusBadRequest)
@@ -484,6 +824,27 @@ func TestATokenAnAnswerEchoesNeverLeaves(t *testing.T) {
 	}
 	if _, err := d.ReadAsk(context.Background(), "ask-1"); err == nil || strings.Contains(err.Error(), token) {
 		t.Errorf("ReadAsk's error = %v; want one without the token", err)
+	}
+	// The escaped token: the bytes do not hold it, the decoded text does.
+	resp, err = http.Get(srv.URL + "/api/v1/asks/ask-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	var decoded struct {
+		Ask struct {
+			Question string `json:"question"`
+		} `json:"ask"`
+	}
+	if strings.Contains(string(raw), token) || json.Unmarshal(raw, &decoded) != nil || !strings.Contains(decoded.Ask.Question, token) {
+		t.Fatal("control: the server does not send the token escaped")
+	}
+	if a, err := d.ReadAsk(context.Background(), "ask-2"); err != nil || strings.Contains(a.Question, token) || !strings.Contains(a.Question, redacted) {
+		t.Errorf("ReadAsk of an escaped token = %+v, %v; want it redacted", a, err)
+	}
+	if _, err := d.ReadAsk(context.Background(), "ask-3"); err == nil || strings.Contains(err.Error(), token) {
+		t.Errorf("ReadAsk's error with an escaped token = %v; want one without the token", err)
 	}
 	g := NewGitHub(srv.URL, token, nil, nil)
 	if _, err := g.File(context.Background(), "o/r", "README.md", "", 100); err == nil || strings.Contains(err.Error(), token) {
