@@ -2806,21 +2806,24 @@ write_take_back() {
 # links of the session's own file_issue rows, in whatever project the voice filed them, and each must be
 # the Pi's own (write_ours); the one the step has confirmed, write_issue, is the exit's already. One
 # outside the run's project is a FAIL, also when the step ended before it read the row (write_outside is
-# the one it did name). A person is told of each issue not closed.
+# the one it did name) or Dispatch cannot say who created it. A person is told of each issue not closed.
 write_find_filed() {
-  local row says result=0
+  local row says ours result=0
   while IFS= read -r row; do
     says="the file_issue call of act $(write_says "$row" act) ended $(write_says "$row" status) (reason: $(write_says "$row" reason))"
     if jq -e '(.link // "") != ""' >/dev/null <<<"$row"; then
       [[ -z $write_issue || $(jq -r '.link' <<<"$row") != "dispatch://$write_issue" ]] || continue
       write_ours "$row"
-      case $? in
+      ours=$?
+      if ((ours != 2)) && [[ $write_ours_key =~ ^[[:upper:]][[:upper:][:digit:]]*-[0-9]+$ &&
+        $write_ours_key != "$project"-* && $write_ours_key != "$write_outside" ]]; then
+        printf 'FAIL: %s: filed issue dispatch://%s is outside %s\n' "$step" "$write_ours_key" "$project"
+        write_proven=true
+        result=1
+      fi
+      case $ours in
         0)
           [[ " ${write_filed[*]} " == *" $write_ours_key "* ]] || write_filed+=("$write_ours_key")
-          [[ $write_ours_key != "$project"-* && $write_ours_key != "$write_outside" ]] || continue
-          printf 'FAIL: %s: filed issue dispatch://%s is outside %s\n' "$step" "$write_ours_key" "$project"
-          write_proven=true
-          result=1
           continue
           ;;
         2) write_proven=true ;;

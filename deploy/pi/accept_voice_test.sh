@@ -4897,6 +4897,8 @@ launch title-scratch-timeout 'write-title,scratch-timeout' '' -- "${title_args[@
 launch title-scratch-stopped 'write-title,scratch-stopped' '' -- "${title_args[@]}"
 # The unit shows no exchange, so the step ends UNKNOWN before it reads the row of another project.
 launch title-other-unread 'write-title,title-no-exchange,title-other-project' '' -- "${title_args[@]}"
+# The same, and Dispatch does not serve the issue's events, so nothing says who created it.
+launch title-other-unsaid 'write-title,title-no-exchange,title-other-project,title-no-events' '' -- "${title_args[@]}"
 # The record shows that row once and cannot be read again.
 launch title-other-breaks 'write-title,title-other-project,record-breaks' '' -- "${title_args[@]}"
 # The second call's issue cannot be attributed, as Dispatch does not serve its events: the step must
@@ -5379,6 +5381,12 @@ for name in title-other-unread title-other-breaks; do
   [[ -s $root/$name/state/closed-$title_elsewhere ]] \
     || check_failed "$name: the run left the issue it filed in another project open"
 done
+expect_line title-other-unsaid 'UNKNOWN: write-title: no voice exchange event'
+expect_rc title-other-unsaid 1
+expect_line title-other-unsaid "FAIL: write-title: filed issue dispatch://$title_elsewhere is outside ABC"
+expect_line title-other-unsaid "cannot read /api/v1/issues/$title_elsewhere/events?after=0&limit=1&order=asc: 503 events temporarily unavailable; it was not closed: check it by hand"
+[[ ! -e $root/title-other-unsaid/state/closed-$title_elsewhere ]] \
+  || check_failed 'title-other-unsaid: the run closed an issue it could not attribute to the unit'
 expect_rc title-late-settle 2
 expect_line title-late-settle 'UNKNOWN: write-title: file_issue stayed held'
 [[ -s $root/title-late-settle/state/closed-$title_issue ]] \
@@ -5528,7 +5536,7 @@ for name in title-pass title-capitals title-no-end title-question title-silent t
   title-asks title-colon title-hyphen title-spaces title-partial title-assigned title-routed title-undone title-other-act \
   title-refused-duplicate title-refused-only title-late-cancelled title-foreign-no-exchange title-unread-no-exchange title-no-project \
   title-reordered title-foreign-breaks title-ask-undone title-scratch-lost title-scratch-no-key \
-  title-scratch-timeout title-scratch-stopped title-other-unread title-other-breaks \
+  title-scratch-timeout title-scratch-stopped title-other-unread title-other-unsaid title-other-breaks \
   title-bad-fixture title-no-clip title-no-envoy; do
   expect_restored "$name"
   while IFS= read -r request; do
@@ -5552,7 +5560,7 @@ for name in title-pass title-capitals title-no-end title-question title-silent t
   title-no-exchange title-clock-behind title-other-writer \
   title-asks title-colon title-hyphen title-spaces title-partial title-assigned title-routed title-undone title-other-act \
   title-refused-duplicate title-refused-only title-late-cancelled title-foreign-no-exchange title-unread-no-exchange \
-  title-reordered title-ask-undone title-other-unread \
+  title-reordered title-ask-undone title-other-unread title-other-unsaid \
   title-refused-then-ok title-twice-no-wait title-wrong-title title-no-spec; do
   [[ -s $root/$name/state/deleted.log ]] && grep -Fxq session-1 "$root/$name/state/deleted.log" \
     || check_failed "$name: the write session was not deleted"
