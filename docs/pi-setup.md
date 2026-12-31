@@ -1987,15 +1987,16 @@ provider with its key.
    first exchange. The burst way sends it as the unit's tap does: the question plays into the
    unit's own `voice.Tap` in 250 ms microphone buffers; 1.29 s after its first word starts (the
    median delay from that word to the wake on the Pi's acceptance runs) the tap opens with the
-   replay from that word, at most 2 s, and the session opens. GPT-Live gets the replay and what
-   queued while it connected at once, then the room live. The real-time way opens the session
-   first and plays the question into it in real time, through the tap as well. A back question
-   plays live in its exchange's session, and its answer counts under that exchange's way. Each
-   session's seed holds the room's words before its question. Add `-product -burst` to step 2's
-   command, with `-once` or `-minutes`. A session that ends with its exchange is not a short end.
-   The report gives each answer's way (`pacing NN-<kind>.wav (<kind>, burst)`), and each way's
-   pacing over all sessions, in all and by kind (`all sessions: pacing burst`, `all sessions:
-   pacing real time list`).
+   last 1.29 s of it, at most 2 s, and the session opens. That replay starts at the first word or
+   up to one 250 ms buffer before it, where the unit's own starts at the wake word's capture time.
+   GPT-Live gets the replay and what queued while it connected at once, then the room live. The
+   real-time way opens the session first and plays the question into it in real time, through the
+   tap as well. A back question plays live in its exchange's session, and its answer counts under
+   that exchange's way. Each session's seed holds the room's words before its question. Add
+   `-product -burst` to step 2's command, with `-once` or `-minutes`. A session that ends with its
+   exchange is not a short end. The report gives each answer's way
+   (`pacing NN-<kind>.wav (<kind>, burst)`), and each way's pacing over all sessions, in all and by
+   kind (`all sessions: pacing burst`, `all sessions: pacing real time list`).
 
    With `-product -input-buffer 250ms` the run keeps one session, as `-product` does, with
    `-product`'s seed, and each exchange's room audio reaches GPT-Live in one of two ways, by

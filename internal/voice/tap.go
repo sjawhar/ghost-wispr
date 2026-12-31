@@ -59,9 +59,9 @@ type Tap struct {
 	written int64
 	spans   []tapSpan
 	readAt  time.Time
-	// from is when the open stream begins while the ring's audio still ends
-	// before it (OpenFrom): the next buffer written drops its part from
-	// before from. Zero otherwise.
+	// from is when the open stream begins while the ring has no audio since
+	// it (OpenFrom): each buffer written drops its part from before from,
+	// until one holds audio since it. Zero otherwise.
 	from time.Time
 	// phase carries a resampler's position across writes at another rate.
 	phase float64
@@ -159,7 +159,7 @@ func (t *Tap) Write(p []byte) (int, error) {
 			// Nothing went yet (OpenFrom), so pending is this buffer alone:
 			// drop its samples from before from.
 			early := t.from.Sub(at.Add(-samplesDuration(len(t.pending))))
-			t.pending = t.pending[min(max(samplesIn(early), 0), len(t.pending)):]
+			t.pending = t.pending[min(max(samplesIn(early), 0)+t.cutGuardLocked(), len(t.pending)):]
 			if len(t.pending) > 0 {
 				t.from = time.Time{}
 			}
@@ -289,19 +289,35 @@ func (t *Tap) OpenFrom(from time.Time) <-chan audio.Frame {
 // in. Reads that came so close together that their buffers' times overlap
 // can make it stop later, and leave out audio from after from.
 func (t *Tap) sinceLocked(from time.Time) int {
-	start := t.written
+	start, cut := t.written, false
 	for i := len(t.spans) - 1; i >= 0; i-- {
 		s := t.spans[i]
-		if !from.Before(s.at) {
+		if cut = !from.Before(s.at); cut {
 			break // s ends at from or before it
 		}
 		start = s.begin
 		if begin := s.at.Add(-samplesDuration(int(s.end - s.begin))); !from.Before(begin) {
 			start += int64(min(samplesIn(from.Sub(begin)), int(s.end-s.begin)))
+			cut = true
 			break
 		}
 	}
+	if cut {
+		start = min(start+int64(t.cutGuardLocked()), t.written)
+	}
 	return int(t.written - max(start, t.written-int64(t.n)))
+}
+
+// cutGuardLocked is how many more samples a cut at a time drops when the
+// microphone's rate is not TapRate. Each sample the resampler makes blends
+// two of the microphone's samples and lags them by up to one, so the samples
+// within two of the microphone's after the time can carry audio from before
+// it; one more covers the resampler's rounding.
+func (t *Tap) cutGuardLocked() int {
+	if t.rate == TapRate {
+		return 0
+	}
+	return samplesIn(2*time.Second/time.Duration(t.rate)) + 1
 }
 
 // openLocked opens a new stream with the ring's newest want samples (at most

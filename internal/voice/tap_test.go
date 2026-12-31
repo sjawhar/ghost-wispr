@@ -2,6 +2,7 @@ package voice
 
 import (
 	"encoding/binary"
+	"fmt"
 	"runtime"
 	"slices"
 	"sync/atomic"
@@ -360,7 +361,8 @@ func TestTapOpenFromDropsWhatIsWrittenLaterFromBefore(t *testing.T) {
 	}
 	write(loopBase, 1000)
 	clock.Advance(time.Second)
-	from := loopBase.Add(400 * time.Millisecond) // 150 ms into the third buffer
+	// 150 ms into the third buffer, between two of its samples.
+	from := loopBase.Add(400*time.Millisecond + 30*time.Microsecond)
 	frames := tap.OpenFrom(from)
 	write(loopBase.Add(250*time.Millisecond), 2000)
 	write(loopBase.Add(500*time.Millisecond), 3000)
@@ -370,8 +372,9 @@ func TestTapOpenFromDropsWhatIsWrittenLaterFromBefore(t *testing.T) {
 	for len(frames) > 0 {
 		got = append(got, (<-frames).PCM...)
 	}
-	// The last 100 ms of the third buffer and the fourth, in whole 20 ms frames.
-	want := append(samplesOf(pcmBytes(4000, 3000))[2400:], samplesOf(pcmBytes(4000, 4000))...)[:17*TapFrame]
+	// The third buffer from its first sample at or after the time asked, and
+	// the fourth, in whole 20 ms frames.
+	want := append(samplesOf(pcmBytes(4000, 3000))[2401:], samplesOf(pcmBytes(4000, 4000))...)[:17*TapFrame]
 	if !slices.Equal(got, want) {
 		t.Errorf("the stream holds %v of audio, not the %v from the time asked", samplesDuration(len(got)), samplesDuration(len(want)))
 	}
@@ -406,16 +409,121 @@ func TestTapOpenFromTimesEachBufferByItsOwnRead(t *testing.T) {
 			}
 			write(2*time.Second+tc.late, 7000)
 			clock.Advance(3 * time.Second)
-			// 200 ms into the seventh buffer: its last 50 ms, and all of the last.
-			frames, got := tap.OpenFrom(loopBase.Add(1700*time.Millisecond)), []int16(nil)
+			// 200 ms into the seventh buffer, between two of its samples: its
+			// last 50 ms but a sample, and all of the last.
+			frames, got := tap.OpenFrom(loopBase.Add(1700*time.Millisecond+30*time.Microsecond)), []int16(nil)
 			for len(frames) > 0 {
 				got = append(got, (<-frames).PCM...)
 			}
-			want := append(samplesOf(pcmBytes(4000, 6000))[3200:], samplesOf(pcmBytes(4000, 7000))...)
+			want := append(samplesOf(pcmBytes(4000, 6000))[3201:], samplesOf(pcmBytes(4000, 7000))...)
 			if !slices.Equal(got, want) {
 				t.Errorf("the replay holds %v of audio, not the %v from the time asked", samplesDuration(len(got)), samplesDuration(len(want)))
 			}
 		})
+	}
+}
+
+// TestTapCutsResampledAudioAtTheTime fails if, with a microphone at another
+// rate than TapRate, a stream from a time gets a sample made from audio
+// captured before that time: the resampler makes each sample from two of the
+// microphone's samples, one of them behind it. The audio before the time is 0
+// here, and from it on 1000.
+func TestTapCutsResampledAudioAtTheTime(t *testing.T) {
+	runParallel(t)
+	for _, rate := range []int{8000, 22050, 44100, 48000} {
+		for _, tc := range []struct {
+			name  string
+			zeros []time.Duration // in each 250 ms buffer, read 250 ms apart, the audio before 1000 starts
+			from  time.Duration   // after loopBase
+			open  int             // the buffers written before the stream opens
+			want  int             // the samples of 1000 the stream holds, to a millisecond and a frame
+		}{
+			{"inside a buffer in the ring", []time.Duration{250 * time.Millisecond, 125 * time.Millisecond, 0}, 375 * time.Millisecond, 3, 6000},
+			{"at a buffer's start in the ring", []time.Duration{250 * time.Millisecond, 250 * time.Millisecond, 0}, 500 * time.Millisecond, 3, 4000},
+			{"inside a buffer written later", []time.Duration{250 * time.Millisecond, 125 * time.Millisecond, 0}, 375 * time.Millisecond, 1, 6000},
+		} {
+			t.Run(fmt.Sprintf("%d Hz, %s", rate, tc.name), func(t *testing.T) {
+				clock := fakeclock.New(t, loopBase)
+				tap := NewTapOn(clock)
+				tap.SetRate(rate)
+				var frames <-chan audio.Frame
+				for i, zeros := range tc.zeros {
+					if i == tc.open {
+						frames = tap.OpenFrom(loopBase.Add(tc.from))
+					}
+					b := make([]byte, 2*(rate/4))
+					for j := int(zeros.Seconds() * float64(rate)); j < rate/4; j++ {
+						binary.LittleEndian.PutUint16(b[2*j:], 1000)
+					}
+					tap.MarkRead(loopBase.Add(time.Duration(i+1) * 250 * time.Millisecond))
+					if _, err := tap.Write(b); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if frames == nil {
+					frames = tap.OpenFrom(loopBase.Add(tc.from))
+				}
+				clock.Advance(time.Second)
+				var got []int16
+				for len(frames) > 0 {
+					got = append(got, (<-frames).PCM...)
+				}
+				if i := slices.IndexFunc(got, func(s int16) bool { return s != 1000 }); i >= 0 {
+					t.Errorf("sample %d of the stream is %d: made from audio before the time asked", i, got[i])
+				}
+				if n, ms := len(got), TapRate/1000; n < tc.want-ms-TapFrame || n > tc.want+ms {
+					t.Errorf("the stream holds %v of audio, want %v", samplesDuration(n), samplesDuration(tc.want))
+				}
+			})
+		}
+	}
+}
+
+// TestTapOpenAfterOpenFromDropsNothing fails if a stream opened with Open
+// after one opened with OpenFrom still drops audio from before OpenFrom's
+// time.
+func TestTapOpenAfterOpenFromDropsNothing(t *testing.T) {
+	runParallel(t)
+	clock := fakeclock.New(t, loopBase)
+	tap := NewTapOn(clock)
+	tap.OpenFrom(loopBase.Add(time.Hour)) // the ring has nothing since then
+	frames := tap.Open(0)
+	tap.MarkRead(loopBase.Add(250 * time.Millisecond))
+	if _, err := tap.Write(pcmBytes(4000, 0)); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(time.Second)
+	n := 0
+	for len(frames) > 0 {
+		n += len((<-frames).PCM)
+	}
+	if want := 12 * TapFrame; n != want { // 250 ms in whole 20 ms frames
+		t.Errorf("the stream holds %v of the buffer written after it opened, want %v", samplesDuration(n), samplesDuration(want))
+	}
+}
+
+// TestTapTimesABufferWithNoReadMarkByItsWrite fails if a buffer written with
+// no read mark (MarkRead) takes the mark of the buffer before it, and not
+// the time it was written.
+func TestTapTimesABufferWithNoReadMarkByItsWrite(t *testing.T) {
+	runParallel(t)
+	clock := fakeclock.New(t, loopBase)
+	tap := NewTapOn(clock)
+	tap.MarkRead(loopBase)
+	if _, err := tap.Write(pcmBytes(4000, 0)); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(time.Second)
+	if _, err := tap.Write(pcmBytes(4000, 1000)); err != nil { // no mark: written at 1 s
+		t.Fatal(err)
+	}
+	// 150 ms into the second buffer: its last 100 ms.
+	frames, got := tap.OpenFrom(loopBase.Add(900*time.Millisecond)), []int16(nil)
+	for len(frames) > 0 {
+		got = append(got, (<-frames).PCM...)
+	}
+	if want := samplesOf(pcmBytes(4000, 1000))[2400:]; !slices.Equal(got, want) {
+		t.Errorf("the replay holds %v of audio, not the %v of the second buffer since the time asked", samplesDuration(len(got)), samplesDuration(len(want)))
 	}
 }
 

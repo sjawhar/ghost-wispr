@@ -218,6 +218,31 @@ func TestTheVoiceHearsNothingFromBeforeTheWakeWordAcrossAGapInCapture(t *testing
 	}
 }
 
+// TestTheVoiceHearsNothingFromBeforeAnUntimedWakeWord fails if the voice gets
+// room audio from before the wake word when the wake's result carries no
+// capture times for its words: the replay then starts the words' length
+// before the result came (hearsFrom), and the result comes after its words.
+func TestTheVoiceHearsNothingFromBeforeAnUntimedWakeWord(t *testing.T) {
+	runParallel(t)
+	r := newLoopRig(t, false, func(cfg *LoopConfig, r *loopRig) {
+		r.tap = NewTapOn(r.clock)
+		cfg.Tap = r.tap
+	})
+	r.writeTap(TapRate, 10000)     // before the wake word
+	r.writeTap(TapRate*4/5, 20000) // the last 0.8 s: "Wispr, what is happening?"
+	tr := r.result("Wispr, what is happening?", true)
+	for i := range tr.Words {
+		tr.Words[i].At = time.Time{}
+	}
+	tr.From, tr.FromExact = time.Time{}, false
+	r.l.OnTranscript(tr)
+	c := r.waitOpen()
+	eventually(t, "the audio since the wake word at the voice", func() bool { return hasMarker(c.samples(), 20000) })
+	if n := markerSamples(c.samples(), 10000); n > 0 {
+		t.Errorf("the voice got %v of room audio from before the wake word", samplesDuration(n))
+	}
+}
+
 // TestQuietMutesInput fails if the input stays open 10 s after the voice's
 // last word with no room speech, or closes sooner, or closes while the room
 // still talks after the voice.
