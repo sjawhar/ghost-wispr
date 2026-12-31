@@ -149,6 +149,11 @@ Steps:
                       and --second-question (a question with an answer longer than 5 s).
   late-answer         a web question whose answer arrives after the exchange ends, then --go-ahead.
                       Checks the held record before and after the recording session ends.
+  wake-text           what the unit told the voice at a wake, in each of the three states: a new
+                      session, where nothing is held; a web question whose late answer is held and
+                      decided, then --go-ahead; and the same answer still undecided, cut by
+                      --go-ahead. One recorder session for each, read from the journal's wake_told
+                      line. Needs --question and --go-ahead.
   wake-sound          --calls N calls; wake_heard to the wake sound at the Jabra. Needs --question,
                       --rig-mic.
   reach               the Pi reaches Dispatch, the Envoy hub and its NATS port, and its own Envoy
@@ -409,7 +414,7 @@ restarts_unit=true
 case $step in
   ask-agent | write-acts) changes_unit=true ;;
   measure-echo) changes_unit=true restarts_unit=false ;;
-  exchange | late-answer | follow-up | wake-sound | playback-cancel | pause-closes-vendors | states | listener-cpu) changes_unit=true ;;
+  exchange | late-answer | wake-text | follow-up | wake-sound | playback-cancel | pause-closes-vendors | states | listener-cpu) changes_unit=true ;;
   reach | agent-send-state) changes_unit=false ;;
   *) usage_error "unknown step: $step" ;;
 esac
@@ -441,6 +446,10 @@ case $step in
     ;;
   late-answer)
     need --question "$question" 'a web question likely to take longer than the exchange'
+    need --go-ahead "$go_ahead" '"Wispr, go ahead"'
+    ;;
+  wake-text)
+    need --question "$question" 'a web question whose answer comes after the exchange ends and runs long'
     need --go-ahead "$go_ahead" '"Wispr, go ahead"'
     ;;
   write-acts)
@@ -3210,6 +3219,257 @@ step_late_answer() {
     sleep 0.5
   done
   pass 'late-answer: the answer was held, spoken after go-ahead, and remains held after session end'
+}
+
+# ---- wake-text: what each wake told the voice (c-wake-pi) ----
+
+# At each wake that told its voice, the unit writes one wake_told line to its timing log: which
+# voice it told (gptlive or dgagent), which text it sent (held, or nothing-held when none is held)
+# and how many results were held. It holds no word of the room, and a wake that could not tell its
+# voice writes none (internal/voice/supervisor.go, wakeToldLocked; README, "wake_told"). The step
+# runs one recorder session for each of the three states c-wake names, and reads in each the line of
+# the wake it set up.
+#
+# It reads the record through the session's page (GET /api/sessions/ID/voice-record,
+# internal/server/voice_record.go, voiceExchanges), which puts a word of the voice under held, with
+# held true, once its delivery is decided held; under uncertain, with pending true and held false,
+# while that delivery is undecided, whatever the record's own held column holds; and under uncertain
+# without pending once it was left unknown. So the words of a late answer still undecided are read
+# under uncertain and pending, never under held. GPT-Live decides a word only once its stream has had
+# 2 s with no audio and no text (internal/voice/loop_held_undecided_gptlive_test.go), so a long
+# answer still arriving is undecided.
+#
+# The rows of one speech of one exchange are one held result (internal/storage, HeldResults), and the
+# page's view says of no row which speech it is of (voiceWordsView); no line of the timing log gives
+# the speeches of a held answer either, since speech is logged only for audio the speaker played. The
+# step asks one question in each session, and in held and cut goes on only where the voice said
+# nothing inside the exchange, so every word of the session's first exchange is the one late
+# answer's, decided or not. The voice can give that answer as several speeches, each a result of its
+# own, so the count a right wake gives is from 1 to the rows of words: 1 passes, a larger count the
+# rows allow is UNKNOWN, and 0, more than the rows or no count fails. In the new session of
+# nothing-held the count must be 0. A held result the step did not set up is UNKNOWN, as it is for
+# late-answer.
+#
+# The line counts from the start of the clip that woke the voice, not from the voice_wake event: the
+# hub stamps voice_wake as it broadcasts it (internal/server/hub.go), which the loop queues behind
+# whatever its effects queue runs then (internal/voice/supervisor.go, notifyLocked), while the unit
+# stamps wake_told as the telling ends, on another goroutine (tellHeldLocked, wakeToldLocked).
+# Nothing orders the two, so a right unit can stamp the line first. The wake comes after its clip
+# began, and in held and cut the question's own line is older than the go-ahead's clip, since its
+# answer had come before it. A second wake since the clip began would leave no line that can be read
+# as this wake's, so it is UNKNOWN.
+
+# wake_record SESSION: one read of SESSION's voice record, begun when it is called:
+# "WORDS OTHERS HELD PENDING LEFT IDS". Of the session's first exchange, WORDS is how many rows hold
+# words of the voice (said, held or uncertain), HELD how many stand under held and are held still,
+# PENDING how many stand under uncertain and are pending still, LEFT how many stand under uncertain
+# and were left unknown, and IDS the pending rows' ids as a JSON list, or "none" where one of them
+# has no id to read it again by. OTHERS is how many held results the step did not set up: another
+# exchange's held words, an agent's reply, or a reply to a message, as step_late_answer's others
+# counts them. What another exchange heard is left out: the wake of the held and cut states opens an
+# exchange of its own, in which the voice says the answer it was holding.
+wake_record() {
+  local data
+  data=$(api_get "/api/sessions/$1/voice-record") || return 1
+  jq -r --arg session "$1" '
+    [.[] | select(.session_id == $session)] as $mine
+    | [$mine[] | select(.exchange == 1)] as $first
+    | [$first[] | (.said[]?, .held[]?, .uncertain[]?) | select((.text // "") | test("\\S"))] as $words
+    | [$first[] | .held[]? | select(.held == true and ((.text // "") | test("\\S")))] as $held
+    | [$first[] | .uncertain[]? | select(((.text // "") | test("\\S")) and .pending == true)] as $pending
+    | [$first[] | .uncertain[]? | select(((.text // "") | test("\\S")) and .pending != true)] as $left
+    | [$mine[] | (select(.exchange != 1) | .held[]?), .replies[]?, (.messages[]? | .replies[]?)] as $others
+    | [$pending[] | .id | numbers] as $ids
+    | [($words | length), ($others | length), ($held | length), ($pending | length), ($left | length),
+       (if ($ids | length) == ($pending | length) then ($ids | tojson) else "none" end)]
+    | join(" ")' <<<"$data"
+}
+
+# wake_pending SESSION IDS: one read of SESSION's record, begun when it is called: "pending" where
+# every row of IDS stands under uncertain and pending still, "decided" where one of them stands
+# under held or under uncertain without pending, and "gone" where one is no longer in the first
+# exchange at all.
+wake_pending() {
+  local data
+  data=$(api_get "/api/sessions/$1/voice-record") || return 1
+  jq -r --arg session "$1" --argjson ids "$2" '
+    [.[] | select(.session_id == $session and .exchange == 1)] as $first
+    | [$ids[] as $id
+       | if any($first[] | .uncertain[]?; .id == $id and .pending == true) then "pending"
+         elif any($first[] | (.said[]?, .held[]?, .uncertain[]?); .id == $id) then "decided"
+         else "gone" end]
+    | if length == 0 or any(.[]; . == "gone") then "gone"
+      elif all(.[]; . == "pending") then "pending"
+      else "decided" end' <<<"$data"
+}
+
+# wake_told_lines SESSION FROM_MS: each wake_told line of SESSION whose time on the driver's clock is
+# FROM or later, one a line, as "VOICE TEXT HELD": "none" stands for a field the line does not hold,
+# and HELD is "none" where its count is missing or is no number, so that no line reads as a count of
+# 0 it never gave. A line with no time of its own belongs to no wake the driver can name and is left
+# out; where the step then finds none, timing_fail says whether this build gives any.
+wake_told_lines() {
+  timing_records 'voice timing' | jq -r --arg session "$1" --argjson from "$2" \
+    'select(.event == "wake_told" and (.session_id // "") == $session
+       and ((((.at_mono_ns | tonumber?) // -1000000) / 1000000) | floor) >= $from)
+     | [((.voice // "none") | tostring), ((.text // "none") | tostring),
+        (if (.held | type) == "number" then (.held | tostring) else "none" end)] | join(" ")'
+}
+
+# wake_text_told SESSION FROM_MS: wait, up to the event timeout, for a line of SESSION at FROM_MS or
+# later; set told_lines to every such line, once one is there.
+told_lines=
+wake_text_told() {
+  local deadline=$(($(now_ms) + event_timeout * 1000))
+  while :; do
+    told_lines=$(wake_told_lines "$1" "$2") \
+      || unknown "voice timing log: cannot read the journal of $unit (process $unit_pid)$(journal_error)"
+    [[ -z $told_lines ]] || return 0
+    (($(now_ms) < deadline)) || return 1
+    sleep 0.2
+  done
+}
+
+# wake_text_ended: wait, up to the event timeout, until the unit holds no recording session. The
+# pause ends the state's session and the unit may still be saving its recording; that the next
+# state's question opened a session of its own is the state's own check (wake_text_session).
+wake_text_ended() {
+  local deadline=$(($(now_ms) + event_timeout * 1000)) status_json
+  while :; do
+    if status_json=$(api_status 2>/dev/null) \
+      && jq -e '(.active_session_id // "") == ""' >/dev/null <<<"$status_json"; then
+      return 0
+    fi
+    (($(now_ms) < deadline)) || return 1
+    sleep 0.2
+  done
+}
+
+# The recorder session of the state before this one: each state needs a session of its own.
+wake_text_session=
+
+# wake_text_state STATE TEXT HELD: one recorder session in STATE, whose wake must have told the
+# voice TEXT with HELD results: 0, or 1 for the one late answer the step sets up. It leaves the unit
+# paused with that session ended.
+wake_text_state() {
+  local state=$1 want_text=$2 want_held=$3
+  local start session end deadline by began wakes exchanges from record still
+  local words others held pending left ids lines told_count voice text told_held
+  wakes=$(ws_count voice_wake)
+  exchanges=$(ws_count voice_exchange_started)
+  start=$(now_ms)
+  play_clip "$step $state question" "$question"
+  # The wake of nothing-held is the question's: its line counts from the start of this clip.
+  from=$clip_started
+  deadline=$(($(now_ms) + answer_timeout * 1000))
+  wait_for_event voice_exchange_started $((exchanges + 1)) "$(($(now_ms) + event_timeout * 1000))" \
+    || fail "$step $state: no voice exchange for the question"
+  session=$(jq -r '.session_id // empty' <<<"$event_json")
+  [[ -n $session ]] || unknown "$step $state: the exchange has no session"
+  [[ $session != "$wake_text_session" ]] \
+    || unknown "$step $state: the question went on in the recorder session of the state before it, which the pause ended; each state needs a session of its own"
+  wake_text_session=$session
+  wait_for_event voice_wake $((wakes + 1)) "$(($(now_ms) + event_timeout * 1000))" \
+    || fail "$step $state: no wake for the question"
+  if [[ $state != nothing-held ]]; then
+    wait_for_timing exchange_end "$start" "$deadline" || unknown "$step $state: no exchange_end within $answer_timeout s"
+    end=$timing_at
+    # As step_late_answer: what the room heard inside the exchange is no held result, and its words
+    # would stand in the first exchange beside the late answer's.
+    [[ -z $(ws_after voice_spoken "$start" "$end") ]] \
+      || unknown "$step $state: the backend answered inside the exchange, so its words are no late answer; run the step again"
+    by=$deadline
+    while :; do
+      began=$(now_ms)
+      record=$(wake_record "$session") || unknown "$step $state: cannot read the voice record"
+      read -r words others held pending left ids <<<"$record"
+      if [[ $state == cut ]]; then
+        ((pending == 0)) || break
+        ((words == 0)) \
+          || unknown "$step $state: the first read that held the late answer had its delivery decided, so no wake of it can be shown to cut one; run the step again"
+      elif ((held > 0 && pending == 0 && left == 0)); then
+        break
+      fi
+      ((began < by)) \
+        || unknown "$step $state: no late answer in the state's own form in the record within $answer_timeout s; run the step again"
+      sleep 0.25
+    done
+    [[ $state != cut || $ids != none ]] \
+      || unknown "$step $state: a pending row of the record holds no id, so the step cannot read it again after the wake"
+    wakes=$(ws_count voice_wake)
+    play_clip "$step $state go-ahead" "$go_ahead"
+    # The wake of held and cut is the go-ahead's: its line counts from the start of this clip, after
+    # the question's own line.
+    from=$clip_started
+    # The reads below begin after the event came, so after the wake.
+    wait_for_event voice_wake $((wakes + 1)) "$(($(now_ms) + event_timeout * 1000))" \
+      || fail "$step $state: no wake for the go-ahead"
+    if [[ $state == cut ]]; then
+      # The cut state counts only where the answer was undecided at the wake: the first read begun
+      # after the wake must hold its words under uncertain and pending still.
+      still=$(wake_pending "$session" "$ids") || unknown "$step $state: cannot read the voice record"
+      [[ $still == pending ]] \
+        || unknown "$step $state: the first read begun after the wake found the late answer $still, not pending, so the wake cannot be shown to have cut it; run the step again"
+    fi
+  fi
+  # What the record must hold for the state: no word of the voice in the new session, the one late
+  # answer in the first exchange in held and cut, and no held result the step did not set up. The
+  # record only gains rows, so a read begun after the wake that holds no word of the voice shows that
+  # the wake found none.
+  record=$(wake_record "$session") || unknown "$step $state: cannot read the voice record"
+  read -r words others held pending left ids <<<"$record"
+  ((others == 0)) \
+    || unknown "$step $state: the session holds $others held results the step did not set up (another exchange's held words, or an agent's reply); run the step again"
+  if ((want_held == 0)); then
+    ((words == 0)) \
+      || unknown "$step $state: the record holds words of the voice in a session whose wake must find none; run the step again"
+  else
+    ((words > 0)) \
+      || unknown "$step $state: the record holds no word of the late answer this state sets up; run the step again"
+  fi
+  wake_text_told "$session" "$from" \
+    || timing_fail "$step $state: the wake came and wrote no line of what it told its voice within $event_timeout s"
+  # The pause ends the state's recorder session, after which no wake of it can write a line, so the
+  # step counts the wakes since the clip and their lines here.
+  api_post /api/pause >/dev/null || fail "$step $state: POST /api/pause failed"
+  wake_text_ended || note "$step $state: the unit still holds a recording session $event_timeout s after the pause"
+  wakes=$(($(ws_count voice_wake) - wakes))
+  ((wakes == 1)) \
+    || unknown "$step $state: $wakes wakes came since the clip began, so no line can be read as this wake's; run the step again"
+  lines=$(wake_told_lines "$session" "$from") \
+    || unknown "voice timing log: cannot read the journal of $unit (process $unit_pid)$(journal_error)"
+  told_count=$(awk 'NF' <<<"$lines" | wc -l)
+  ((told_count == 1)) || fail "$step $state: the wake wrote $told_count lines of what it told its voice, not one"
+  read -r voice text told_held <<<"$lines"
+  [[ $voice == gptlive ]] || fail "$step $state: the wake's line names the voice $voice, not gptlive"
+  [[ $text == "$want_text" ]] || fail "$step $state: the wake's line says $text, not $want_text"
+  whole_number "$told_held" || fail "$step $state: the wake's line gives no count of held results"
+  if ((want_held == 0)); then
+    ((told_held == 0)) || fail "$step $state: the wake's line says $told_held held results, not 0"
+    pass "$step $state: the wake told $voice $text with the count 0, and the record holds no word of the voice"
+    return
+  fi
+  ((told_held > 0)) || fail "$step $state: the wake's line says 0 held results, where the one late answer waits"
+  ((told_held <= words)) \
+    || fail "$step $state: the wake's line says $told_held held results, more than the record's rows of words ($words)"
+  # The voice may have given the late answer as that many speeches, each a held result, and the
+  # record does not say which speech a row is of.
+  ((told_held == 1)) \
+    || unknown "$step $state: the wake's line says $told_held held results, which the $words rows of words in the record allow: the late answer may have been that many speeches, and the record does not show it; run the step again"
+  pass "$step $state: the wake told $voice $text with the count 1, the one late answer the step set up"
+}
+
+# step_wake_text: the three states of c-wake, each in a recorder session of its own: a wake that
+# finds nothing held, one that finds an answer held and decided, and one that cuts an answer still
+# undecided.
+step_wake_text() {
+  start_voice_run "$loopback_mic" "$loopback_speaker" "$voice_on" "$voice_gptlive"
+  check_timing_log
+  wake_text_state nothing-held nothing-held 0
+  resume_capture "$step held: "
+  wake_text_state held held 1
+  resume_capture "$step cut: "
+  wake_text_state cut held 1
 }
 
 # ---- follow-up: the voice's first audio and its exchange's 10 s window ----
@@ -6019,6 +6279,7 @@ fi
 case $step in
   exchange) step_exchange ;;
   late-answer) step_late_answer ;;
+  wake-text) step_wake_text ;;
   follow-up) step_follow_up ;;
   ask-agent) step_ask_agent ;;
   write-acts) step_write_acts ;;
