@@ -96,14 +96,25 @@ var unheldMarkWrites = map[string]string{
 }
 
 // retireWrites are the statements that take an owner number with no
-// RETURNING (plan 2.9 class 3: W9, W11, W12's source update, S7): each
+// RETURNING (plan 2.9 class 3: W9, W11, W12's source update): each
 // retires every attempt that holds the row, so only these may.
 var retireWrites = map[string]string{
-	"RecoverStaleRefinements":     "the start retires the attempts a stop cut off (W9)",
-	"DiscardSession":              "a discard retires the row's attempts (W11)",
-	"MergeSessions":               "a merge retires its sources' and the new row's attempts (W12)",
-	"RecoverInterruptedSummaries": "the start retires the summaries a stop cut off (S7)",
+	"RecoverStaleRefinements": "the start retires the attempts a stop cut off (W9)",
+	"DiscardSession":          "a discard retires the row's attempts (W11)",
+	"MergeSessions":           "a merge retires its sources' and the new row's attempts (W12)",
 }
+
+// startupHandBacks hand a summary a stop cut off back to pending at
+// start-up, with no new number (plan 2.9 class 3c, S7): no attempt lives
+// across a restart, and the next start of the summary takes a number. The
+// statement sets only summary_status = 'pending', has a top-level
+// summary_status = 'running' conjunct, and its function is on startupCallees,
+// so only start-up runs it.
+var startupHandBacks = map[string]string{
+	"RecoverInterruptedSummaries": "the start hands back the summaries a stop cut off (S7)",
+}
+
+var runningSummaryConjunct = regexp.MustCompile(`(?i)^\s*(?:sessions\.)?summary_status\s*=\s*'running'\s*$`)
 
 var unheldMarkCols = []string{"refinement_resume", "refinement_error"}
 
@@ -131,10 +142,11 @@ var allowListed = map[string]struct {
 var ownerToken = regexp.MustCompile(`\b(refinement_attempt|summary_attempt)\b`)
 
 type sqlStmt struct {
-	pos   token.Position
-	fn    string
-	text  string // the SQL, with "\x00" for each part that is not a constant
-	start int    // offset of "UPDATE sessions" / "INSERT INTO sessions"
+	pos       token.Position
+	fn        string
+	text      string // the SQL, with "\x00" for each part that is not a constant
+	start     int    // offset of "UPDATE sessions" / "INSERT INTO sessions"
+	constName string // the package-level constant this is the value of, if any
 }
 
 var dynMark = "\x00"
@@ -520,6 +532,30 @@ func classify(st sqlStmt) *verdict {
 			v.missing = append(v.missing, number+" > 0 beside "+number+" = ? (a zero claim matches a row no start claimed)")
 		case deletionWrites[st.fn] != "":
 			classes["deletion"] = true
+		case startupHandBacks[st.fn] != "":
+			var why []string
+			if !hasConjunct(runningSummaryConjunct) {
+				why = append(why, "the start-up hand-back "+st.fn+" has no top-level summary_status = 'running' conjunct")
+			}
+			cols := make([]string, 0, len(assigned))
+			for c := range assigned {
+				cols = append(cols, c)
+			}
+			sort.Strings(cols)
+			for _, c := range cols {
+				if c != "summary_status" || assigned[c] != "'pending'" {
+					why = append(why, "the start-up hand-back "+st.fn+" sets "+c+" = "+assigned[c]+", not only summary_status = 'pending'")
+				}
+			}
+			if !slices.Contains(startupCallees, st.fn) {
+				why = append(why, "the start-up hand-back "+st.fn+" is not on the start-up-only list")
+			}
+			if len(why) > 0 {
+				classes["VIOLATION"] = true
+				v.missing = append(v.missing, why...)
+			} else {
+				classes["hand-back"] = true
+			}
 		case unheldMarkWrites[st.fn] != "":
 			var why []string
 			if !hasConjunct(pendingConjunct) {
@@ -575,7 +611,7 @@ func classify(st sqlStmt) *verdict {
 	if !any {
 		return nil
 	}
-	for _, c := range []string{"VIOLATION", "not-live", "derived", "deletion", "unheld-mark", "active-row", "allowed", "start", "retire", "names"} {
+	for _, c := range []string{"VIOLATION", "not-live", "derived", "deletion", "hand-back", "unheld-mark", "active-row", "allowed", "start", "retire", "names"} {
 		if classes[c] {
 			v.class = c
 			break
@@ -720,6 +756,16 @@ func TestEveryOutcomeStatementNamesItsAttempt(t *testing.T) {
 			violation(t, "stale deletion exemption %s: it writes no outcome statement", fn)
 		}
 	}
+	for fn := range startupHandBacks {
+		if !seenFn[fn] {
+			violation(t, "stale start-up hand-back entry %s: it writes no outcome statement", fn)
+		}
+	}
+	for fn := range retireWrites {
+		if !seenFn[fn] {
+			violation(t, "stale retire entry %s: it writes no outcome statement", fn)
+		}
+	}
 	sort.Slice(verdicts, func(i, j int) bool {
 		a, b := verdicts[i].stmt.pos, verdicts[j].stmt.pos
 		return a.Filename < b.Filename || a.Filename == b.Filename && a.Line < b.Line
@@ -783,19 +829,26 @@ func inStorageDir(root string) func(string) bool {
 // named in SQL only by a start that takes it (SET n = n + 1 ... RETURNING n),
 // by a WHERE conjunct n = ?, or by its column definition. Any other read of
 // it (a SELECT, a RETURNING of a statement that did not take it) lets a
-// writer bind the row's current number, a fence that does nothing.
+// writer bind the row's current number, a fence that does nothing. A
+// package-level constant that names a number (a start's RETURNING list) is
+// read wherever it is used: it passes only when it is unexported and every
+// use of it is part of a start that takes the number.
 func TestOwnerNumbersAreReadOnlyByStarts(t *testing.T) {
 	root := guardRoot()
-	stmtsAll, n := stringsIn(t, filepath.Join(root, "internal", "storage"))
+	storageDir := filepath.Join(root, "internal", "storage")
+	stmtsAll, n := stringsIn(t, storageDir)
 	if n == 0 {
 		t.Fatalf("UNKNOWN: no storage file read")
 	}
 	seen := 0
+	viaConst := map[[2]string]token.Position{} // {constant, number}: where the constant names it
+	takes := map[string]*regexp.Regexp{}
 	for number := range outcomeFamilies {
 		occ := regexp.MustCompile(`\b` + number + `\b`)
 		fence := regexp.MustCompile(`(?i)\b(AND|WHERE)\s+(?:sessions\.)?` + number + `\s*(=\s*\?|>\s*0\b)`)
 		def := regexp.MustCompile(`^\s*` + number + `\s+INTEGER\b`)
 		take := regexp.MustCompile(number + `\s*=\s*` + number + `\s*\+\s*1`)
+		takes[number] = take
 		for _, s := range stmtsAll {
 			locs := occ.FindAllStringIndex(s.text, -1)
 			if len(locs) == 0 {
@@ -814,10 +867,17 @@ func TestOwnerNumbersAreReadOnlyByStarts(t *testing.T) {
 			}
 			for _, l := range locs {
 				seen++
-				if !ok[l[0]] {
-					rel, _ := filepath.Rel(root, s.pos.Filename)
-					violation(t, "%s:%d %s reads %s outside a start that takes it or a WHERE %s = ?", rel, s.pos.Line, s.fn, number, number)
+				if ok[l[0]] {
+					continue
 				}
+				if s.constName != "" {
+					if _, dup := viaConst[[2]string{s.constName, number}]; !dup {
+						viaConst[[2]string{s.constName, number}] = s.pos
+					}
+					continue
+				}
+				rel, _ := filepath.Rel(root, s.pos.Filename)
+				violation(t, "%s:%d %s reads %s outside a start that takes it or a WHERE %s = ?", rel, s.pos.Line, s.fn, number, number)
 			}
 		}
 	}
@@ -825,9 +885,118 @@ func TestOwnerNumbersAreReadOnlyByStarts(t *testing.T) {
 		t.Fatalf("UNKNOWN: no owner number found in storage SQL; summary_attempt is there at least in its column definition")
 	}
 	t.Logf("%d owner-number occurrences read", seen)
+	if len(viaConst) == 0 {
+		return
+	}
+	names := map[string]bool{}
+	var keys [][2]string
+	for k := range viaConst {
+		names[k[0]] = true
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i][0]+" "+keys[i][1] < keys[j][0]+" "+keys[j][1] })
+	uses := constUses(t, root, storageDir, names)
+	for _, k := range keys {
+		name, number, pos := k[0], k[1], viaConst[k]
+		rel, _ := filepath.Rel(root, pos.Filename)
+		bad := 0
+		if ast.IsExported(name) {
+			bad++
+			violation(t, "%s:%d the exported constant %s names %s: code outside storage can read it", rel, pos.Line, name, number)
+		}
+		if len(uses[name]) == 0 {
+			bad++
+			violation(t, "%s:%d the constant %s names %s and no storage code uses it, so no use shows it is a start's", rel, pos.Line, name, number)
+		}
+		for _, u := range uses[name] {
+			if !takes[number].MatchString(u.text) || !stmtStart.MatchString(u.text) {
+				bad++
+				urel, _ := filepath.Rel(root, u.pos.Filename)
+				violation(t, "%s:%d %s reads %s through the constant %s outside a start that takes it", urel, u.pos.Line, u.fn, number, name)
+			}
+		}
+		if bad == 0 {
+			var fns []string
+			for _, u := range uses[name] {
+				fns = append(fns, u.fn)
+			}
+			sort.Strings(fns)
+			t.Logf("%s:%d the constant %s names %s; each of its %d uses is a start that takes it: %v", rel, pos.Line, name, number, len(fns), fns)
+		}
+	}
 }
 
-// stringsIn returns every constant string expression in the Go files of dir.
+// constUse is one use of a constant: the function it is in and the string
+// expression it is part of, with the package's constants resolved.
+type constUse struct {
+	pos  token.Position
+	fn   string
+	text string
+}
+
+// constUses finds, in the Go files of dir, every use of a constant named in
+// names, and the string expression around it: the chain of + and
+// parentheses it is part of. A use passed to a function or kept in a
+// variable is an expression of its own, which names no start.
+func constUses(t *testing.T, root, dir string, names map[string]bool) map[string][]constUse {
+	t.Helper()
+	table := constTable(t, root)
+	fset, parsed := goFiles(t, dir, func(p string) bool { return filepath.Dir(p) == filepath.Clean(dir) })
+	out := map[string][]constUse{}
+	for path, f := range parsed {
+		env := table.envFor(filepath.Dir(path), importAliases(f))
+		for _, decl := range f.Decls {
+			where := "<package level>"
+			if fn, ok := decl.(*ast.FuncDecl); ok {
+				where = fn.Name.Name
+			}
+			var stack []ast.Node
+			ast.Inspect(decl, func(n ast.Node) bool {
+				if n == nil {
+					stack = stack[:len(stack)-1]
+					return true
+				}
+				stack = append(stack, n)
+				id, ok := n.(*ast.Ident)
+				if !ok || !names[id.Name] || len(stack) < 2 {
+					return true
+				}
+				switch p := stack[len(stack)-2].(type) {
+				case *ast.SelectorExpr:
+					if p.Sel == id {
+						return true // a field or method of that name
+					}
+				case *ast.ValueSpec:
+					if slices.Contains(p.Names, id) {
+						return true // the constant's own declaration
+					}
+				}
+				top := ast.Expr(id)
+			climb:
+				for i := len(stack) - 2; i >= 0; i-- {
+					switch p := stack[i].(type) {
+					case *ast.BinaryExpr:
+						if p.Op != token.ADD {
+							break climb
+						}
+						top = p
+					case *ast.ParenExpr:
+						top = p
+					default:
+						break climb
+					}
+				}
+				text, _ := flatten(top, env)
+				out[id.Name] = append(out[id.Name], constUse{pos: fset.Position(id.Pos()), fn: where, text: text})
+				return true
+			})
+		}
+	}
+	return out
+}
+
+// stringsIn returns every constant string expression in the Go files of dir;
+// the value of a package-level constant carries the constant's name.
 func stringsIn(t *testing.T, dir string) (out []sqlStmt, files int) {
 	t.Helper()
 	fset, parsed := goFiles(t, dir, func(p string) bool { return filepath.Dir(p) == filepath.Clean(dir) })
@@ -836,14 +1005,27 @@ func stringsIn(t *testing.T, dir string) (out []sqlStmt, files int) {
 		for _, decl := range f.Decls {
 			name := "<package level>"
 			var node ast.Node = decl
-			if fn, ok := decl.(*ast.FuncDecl); ok {
-				name = fn.Name.Name
+			constOf := map[ast.Expr]string{}
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				name = d.Name.Name
+			case *ast.GenDecl:
+				if d.Tok == token.CONST {
+					for _, spec := range d.Specs {
+						vs := spec.(*ast.ValueSpec)
+						for i, v := range vs.Values {
+							if i < len(vs.Names) {
+								constOf[v] = vs.Names[i].Name
+							}
+						}
+					}
+				}
 			}
 			ast.Inspect(node, func(n ast.Node) bool {
 				switch e := n.(type) {
 				case *ast.BasicLit, *ast.BinaryExpr:
 					if s, ok := flatten(e.(ast.Expr), constEnv{}); ok {
-						out = append(out, sqlStmt{pos: fset.Position(e.Pos()), fn: name, text: s})
+						out = append(out, sqlStmt{pos: fset.Position(e.Pos()), fn: name, text: s, constName: constOf[e.(ast.Expr)]})
 						return false
 					}
 				}
@@ -857,24 +1039,54 @@ func stringsIn(t *testing.T, dir string) (out []sqlStmt, files int) {
 // claimTypes are the storage types that carry an owner number.
 var claimTypes = []string{"SummaryClaim", "RefinementClaim"}
 
-// claimMakers are the storage functions allowed to make a claim: the starts
-// (from their RETURNING), the helpers the starts share, and the read of a
-// batch job's stored claim.
-var claimMakers = []string{"StartRefinement", "ClaimRefinementResume", "RecordKeptRecording", "StartSummary", "StartBackfillSummary", "StartBatchSummary", "StartEmptySummary",
-	"PublishRefinement", "FailRefinement", "SummaryBatchSessions", "startSummaryIn", "scanRefinementStart"}
+// claimMakers are the storage functions whose SQL may take an owner number
+// and return it (classify), as plan v5.4 names them: the five summary
+// starts, the three refinement starts, the two helpers that hold their
+// statements, and the read of a batch job's stored claim.
+var claimMakers = []string{"StartSummary", "StartBackfillSummary", "StartBatchSummary", "PublishRefinement", "FailRefinement",
+	"StartRefinement", "ClaimRefinementResume", "RecordKeptRecording", "startSummaryIn", "scanRefinementStart", "SummaryBatchSessions"}
 
-// TestClaimsAreMadeOnlyByStarts: a claim type has only
-// unexported fields, no code outside storage makes one, and inside storage
-// only a start (or the stored-claim read) does.
+// claimBuilders are, for each claim type, the only functions that fill one
+// (plan v5.4): the helper that reads a start's RETURNING row, and for a
+// summary claim the read of a batch job's stored claim (G1). A literal of
+// the type with fields is only there. A zero literal, which holds nothing,
+// may stand in any storage function's error return.
+var claimBuilders = map[string][]string{
+	"SummaryClaim":    {"startSummaryIn", "SummaryBatchSessions"},
+	"RefinementClaim": {"scanRefinementStart"},
+}
+
+// builderCallers are the only functions that may use each builder: the
+// starts whose statement it reads (plan v5.4).
+var builderCallers = map[string][]string{
+	"startSummaryIn":      {"StartSummary", "StartBackfillSummary", "StartBatchSummary", "PublishRefinement", "FailRefinement"},
+	"scanRefinementStart": {"StartRefinement", "ClaimRefinementResume", "RecordKeptRecording"},
+}
+
+// TestClaimsAreMadeOnlyByStarts: a claim type has only unexported fields
+// and holds no other claim (a refinement claim keeps its summary number as
+// an int, so no claim gives out another); no code outside storage makes a
+// claim; inside storage a claim is filled only by its builder (a literal
+// with fields, or a write of a field that holds an owner number: a Scan into
+// it or an assignment), and each builder is used only by its starts.
 func TestClaimsAreMadeOnlyByStarts(t *testing.T) {
 	root := guardRoot()
 	fset, files := goFiles(t, root, func(string) bool { return true })
 	storage := inStorageDir(root)
 	declared := 0
+	ownerFields := map[string]bool{}  // fields of a claim type that hold an owner number
+	storageFuncs := map[string]bool{} // every function and method declared in storage
 	for path, f := range files {
+		if !storage(path) {
+			continue
+		}
 		for _, decl := range f.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok {
+				storageFuncs[fn.Name.Name] = true
+				continue
+			}
 			g, ok := decl.(*ast.GenDecl)
-			if !ok || g.Tok != token.TYPE || !storage(path) {
+			if !ok || g.Tok != token.TYPE {
 				continue
 			}
 			for _, spec := range g.Specs {
@@ -885,52 +1097,162 @@ func TestClaimsAreMadeOnlyByStarts(t *testing.T) {
 				}
 				declared++
 				for _, field := range st.Fields.List {
+					var names []string
 					for _, name := range field.Names {
+						names = append(names, name.Name)
 						if name.IsExported() {
 							violation(t, "%s: %s.%s is exported: a caller can make a claim up", fset.Position(name.Pos()), ts.Name.Name, name.Name)
+						}
+						if strings.Contains(strings.ToLower(name.Name), "attempt") {
+							ownerFields[name.Name] = true
 						}
 					}
 					if len(field.Names) == 0 {
 						violation(t, "%s: %s embeds a field, whose fields a caller can set", fset.Position(field.Pos()), ts.Name.Name)
 					}
+					ast.Inspect(field.Type, func(n ast.Node) bool {
+						if id, ok := n.(*ast.Ident); ok && slices.Contains(claimTypes, id.Name) {
+							violation(t, "%s: %s.%s holds a %s: a claim gives out no other claim; it keeps the other's number as an int", fset.Position(field.Pos()), ts.Name.Name, strings.Join(names, ","), id.Name)
+						}
+						return true
+					})
 				}
 			}
-		}
-		for _, decl := range f.Decls {
-			fn, _ := decl.(*ast.FuncDecl)
-			ast.Inspect(decl, func(n ast.Node) bool {
-				lit, ok := n.(*ast.CompositeLit)
-				if !ok {
-					return true
-				}
-				var typeName string
-				switch x := lit.Type.(type) {
-				case *ast.Ident:
-					if storage(path) {
-						typeName = x.Name
-					}
-				case *ast.SelectorExpr:
-					if id, ok := x.X.(*ast.Ident); ok && id.Name == "storage" {
-						typeName = x.Sel.Name
-					}
-				}
-				if !slices.Contains(claimTypes, typeName) {
-					return true
-				}
-				where := "<package level>"
-				if fn != nil {
-					where = fn.Name.Name
-				}
-				if !storage(path) || !slices.Contains(claimMakers, where) {
-					violation(t, "%s: %s makes a %s; only a start makes one", fset.Position(lit.Pos()), where, typeName)
-				}
-				return true
-			})
 		}
 	}
 	if declared == 0 {
 		t.Fatalf("UNKNOWN: no claim type declared in internal/storage")
 	}
+	if len(ownerFields) == 0 {
+		t.Fatalf("UNKNOWN: no field of a claim type holds an owner number (a field named *attempt*); the guard cannot see a claim being filled")
+	}
+	// Every name on the claim lists is a storage function, so an entry for
+	// a function that is gone, or renamed, fails.
+	listed := slices.Clone(claimMakers)
+	for builder, callers := range builderCallers {
+		listed = append(append(listed, builder), callers...)
+	}
+	for _, builders := range claimBuilders {
+		listed = append(listed, builders...)
+	}
+	slices.Sort(listed)
+	for _, name := range slices.Compact(listed) {
+		if !storageFuncs[name] {
+			violation(t, "stale claim-list entry %s: no storage function has that name", name)
+		}
+	}
+	isBuilder := func(fn string) bool {
+		for _, b := range claimBuilders {
+			if slices.Contains(b, fn) {
+				return true
+			}
+		}
+		return false
+	}
+	literals, ownerWrites, builderUses := 0, 0, 0
+	for path, f := range files {
+		inStorage := storage(path)
+		claimType := func(e ast.Expr) string {
+			switch x := e.(type) {
+			case *ast.Ident:
+				if inStorage && slices.Contains(claimTypes, x.Name) {
+					return x.Name
+				}
+			case *ast.SelectorExpr:
+				if id, ok := x.X.(*ast.Ident); ok && id.Name == "storage" && slices.Contains(claimTypes, x.Sel.Name) {
+					return x.Sel.Name
+				}
+			case *ast.StarExpr:
+				if inStorage {
+					if id, ok := x.X.(*ast.Ident); ok && slices.Contains(claimTypes, id.Name) {
+						return id.Name
+					}
+				}
+			}
+			return ""
+		}
+		for _, decl := range f.Decls {
+			fn, _ := decl.(*ast.FuncDecl)
+			where := "<package level>"
+			if fn != nil {
+				where = fn.Name.Name
+			}
+			literal := func(lit *ast.CompositeLit, typeName string) {
+				literals++
+				switch {
+				case !inStorage:
+					violation(t, "%s: %s makes a %s outside storage; only a start makes one", fset.Position(lit.Pos()), where, typeName)
+				case len(lit.Elts) > 0 && !slices.Contains(claimBuilders[typeName], where):
+					violation(t, "%s: %s fills a %s; only %v fill one", fset.Position(lit.Pos()), where, typeName, claimBuilders[typeName])
+				}
+			}
+			ownerWrite := func(e ast.Expr, how string) {
+				sel, ok := e.(*ast.SelectorExpr)
+				if !ok || !inStorage || !ownerFields[sel.Sel.Name] {
+					return
+				}
+				ownerWrites++
+				if !isBuilder(where) {
+					violation(t, "%s: %s %s a claim's %s; only %v fill a claim", fset.Position(sel.Pos()), where, how, sel.Sel.Name, claimBuilders)
+				}
+			}
+			ast.Inspect(decl, func(n ast.Node) bool {
+				switch x := n.(type) {
+				case *ast.CompositeLit:
+					if typeName := claimType(x.Type); typeName != "" {
+						literal(x, typeName)
+						return true
+					}
+					// Elements of a slice, array or map of claims, whose type is left out.
+					var elem ast.Expr
+					switch tt := x.Type.(type) {
+					case *ast.ArrayType:
+						elem = tt.Elt
+					case *ast.MapType:
+						elem = tt.Value
+					}
+					if typeName := claimType(elem); typeName != "" {
+						for _, el := range x.Elts {
+							if kv, ok := el.(*ast.KeyValueExpr); ok {
+								el = kv.Value
+							}
+							if lit, ok := el.(*ast.CompositeLit); ok && lit.Type == nil {
+								literal(lit, typeName)
+							}
+						}
+					}
+				case *ast.CallExpr:
+					if typeName := claimType(x.Fun); typeName != "" && len(x.Args) == 1 {
+						violation(t, "%s: %s converts a value to a %s; only %v fill one", fset.Position(x.Pos()), where, typeName, claimBuilders[typeName])
+					}
+				case *ast.UnaryExpr:
+					if x.Op == token.AND {
+						ownerWrite(x.X, "takes the address of")
+					}
+				case *ast.AssignStmt:
+					for _, l := range x.Lhs {
+						ownerWrite(l, "sets")
+					}
+				case *ast.IncDecStmt:
+					ownerWrite(x.X, "moves")
+				case *ast.Ident:
+					callers, ok := builderCallers[x.Name]
+					if !ok || !inStorage || fn != nil && fn.Name == x {
+						return true
+					}
+					builderUses++
+					if !slices.Contains(callers, where) {
+						violation(t, "%s: %s uses %s; only %v start through it", fset.Position(x.Pos()), where, x.Name, callers)
+					}
+				}
+				return true
+			})
+		}
+	}
+	if literals == 0 || ownerWrites == 0 || builderUses == 0 {
+		t.Fatalf("UNKNOWN: read %d claim literals, %d owner-number field writes and %d builder uses; each start has some", literals, ownerWrites, builderUses)
+	}
+	t.Logf("read %d claim literals, %d owner-number field writes, %d builder uses; owner fields %v", literals, ownerWrites, builderUses, ownerFields)
 }
 
 // TestStartUpRecoveryRunsOnlyAtStartUp: every call of a
