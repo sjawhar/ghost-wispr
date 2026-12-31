@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -368,6 +369,33 @@ func (r *linkRig) waitHeld() {
 	r.waitFor("the gate held for the lost link", func() bool { return r.gate.isClosed() && r.gate.isLinkHeld() })
 }
 
+// waitCallInput waits until the speaker has made n call inputs and the call
+// state plays the call mix on the last of them, and gives that input; it
+// fails at once if the speaker made more. The state keeps a call input only
+// once the speaker has made it (settle), so a frame sent as soon as the
+// speaker shows the input can come while the state keeps none, and play
+// nowhere: a test that then waits for that frame waits in vain, however long
+// it waits.
+func (r *linkRig) waitCallInput(n int) *fakeCallInput {
+	r.t.Helper()
+	var in *fakeCallInput
+	r.waitFor(fmt.Sprintf("call input %d to play the call mix", n), func() bool {
+		made := r.speaker.made()
+		if len(made) > n {
+			r.t.Fatalf("call inputs = %d, want %d", len(made), n)
+		}
+		if len(made) < n {
+			return false
+		}
+		in = made[n-1]
+		s := r.link.state
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.input == callInputSink(in)
+	})
+	return in
+}
+
 // statusCall is GET /api/status's call object, as the Pi's own process reads
 // it (update.sh): from the loopback, with no X-Forwarded-For.
 func (r *linkRig) statusCall() map[string]any {
@@ -473,8 +501,9 @@ func (r *linkRig) liveCall() *linkBridge {
 	b := r.linkUp(linkCallAccount, []int{1}, "admitted")
 	b.send(chatCheck("passed", linkEventID))
 	r.waitState(call.CallLive)
-	// The call input is made just after the state reads live.
-	r.waitFor("the live call's call input", func() bool { return len(r.speaker.made()) == 1 })
+	// The call state makes the call input just after it reads live, and
+	// keeps it just after that.
+	r.waitCallInput(1)
 	return b
 }
 

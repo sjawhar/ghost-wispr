@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/storage"
@@ -85,22 +86,25 @@ func (owingSweepStore) OwedDriveReplacements() ([]storage.OwedDriveReplacement, 
 
 // TestTheSyncSweepWarnsAsItStarts fails if the app, starting again, waits for
 // a sweep pass (five minutes) or for Drive sync to be on before it reports a
-// deletion still owed to Drive.
+// deletion still owed to Drive. The sweep runs in a testing/synctest bubble,
+// and the test reads the warnings once the sweep waits for its next pass, an
+// hour away, with no time gone on the bubble's clock. On the wall clock, a
+// busy host that ran the sweep's goroutine more than 5 s late failed a sweep
+// that warns at once (INFRA-9984).
 func TestTheSyncSweepWarnsAsItStarts(t *testing.T) {
-	registry := newWarningsRegistry()
-	ctx, cancel := context.WithCancel(context.Background())
-	swept := goDone(func() {
-		sweepDriveSync(ctx, directBackground{}, owingSweepStore{}, &driveSync{}, registry, time.Hour, nil)
+	synctest.Test(t, func(t *testing.T) {
+		registry := newWarningsRegistry()
+		ctx, cancel := context.WithCancel(context.Background())
+		swept := goDone(func() {
+			sweepDriveSync(ctx, directBackground{}, owingSweepStore{}, &driveSync{}, registry, time.Hour, nil)
+		})
+		t.Cleanup(func() {
+			cancel()
+			<-swept
+		})
+		synctest.Wait()
+		if got := strings.Join(registry.List(), "\n"); !strings.Contains(got, "20261106100000") {
+			t.Errorf("warnings as the sweep starts = %q, want the owed replacement", got)
+		}
 	})
-	t.Cleanup(func() {
-		cancel()
-		<-swept
-	})
-	deadline := time.Now().Add(5 * time.Second)
-	for len(registry.List()) == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if got := strings.Join(registry.List(), "\n"); !strings.Contains(got, "20261106100000") {
-		t.Errorf("warnings as the sweep starts = %q, want the owed replacement", got)
-	}
 }

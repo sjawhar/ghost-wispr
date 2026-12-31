@@ -143,8 +143,7 @@ func TestTheStatusGivesTheCallToOfficeDelayLateFramesAndLinkDowns(t *testing.T) 
 		t.Errorf("link_down_count = %d after the call's link was lost, want 1", got)
 	}
 	b2 := r.linkUp(linkCallAccount, []int{1}, "in_call")
-	r.waitFor("the call input after the link came back", func() bool { return len(r.speaker.made()) == 2 })
-	r.speaker.made()[1].setLate(2)
+	r.waitCallInput(2).setLate(2)
 	stats = r.statusStats()
 	if got := statsInt(t, stats, "late_frames", "call_input"); got != 5 {
 		t.Errorf("late_frames.call_input = %d with 3 late in the closed input and 2 in the open one, want 5", got)

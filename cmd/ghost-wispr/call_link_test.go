@@ -325,9 +325,8 @@ func TestAPongWithItsPauseStateEndsTheHold(t *testing.T) {
 	r.waitFor("the hold released at the pong", func() bool { return !r.gate.isLinkHeld() })
 	waitOpen(t, r.gate)
 	r.waitLink(call.LinkUp)
-	r.waitFor("a new call input for the live call", func() bool { return len(r.speaker.made()) == 2 })
+	in := r.waitCallInput(2)
 	b.frame(call.StreamCallMix, 0, 10, mixPCM(10))
-	in := r.speaker.made()[1]
 	r.waitFor("the frame after the pong in the new call input", func() bool { return len(in.frames()) == 1 })
 }
 
@@ -364,8 +363,7 @@ func TestACallWhoseBridgeNeverComesBackEndsAfterItsLeave(t *testing.T) {
 		r.clock.Advance(119 * time.Second)
 		b2 := r.linkUp(linkCallAccount, []int{1}, "in_call")
 		r.waitLink(call.LinkUp)
-		r.waitFor("a new call input for the live call", func() bool { return len(r.speaker.made()) == 2 })
-		in := r.speaker.made()[1]
+		in := r.waitCallInput(2)
 		// Past the loss's end, the call mix keeps the link up: each frame
 		// is read before the clock moves on.
 		for seq := uint32(1); r.clock.Now().Before(linkT0.Add(callLostAfter + time.Second)); seq++ {
@@ -392,7 +390,7 @@ func TestACallMixFrameOnTheLinkReachesTheCallInput(t *testing.T) {
 	b.frame(call.StreamCallMix, 0, 5, mixPCM(5)) // before the chat check
 	b.send(chatCheck("passed", linkEventID))
 	r.waitState(call.CallLive)
-	r.waitFor("the live call's call input", func() bool { return len(r.speaker.made()) >= 1 })
+	r.waitCallInput(1)
 	inputs := r.speaker.made()
 	if len(inputs) != 1 {
 		t.Fatalf("call inputs once live = %d, want 1", len(inputs))
