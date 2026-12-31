@@ -3,6 +3,8 @@ package gptlive
 import (
 	"strings"
 	"testing"
+
+	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
 // TestTheVoiceIsNotToldToKeepAnswersShort fails if GPT-Live's instructions
@@ -11,7 +13,9 @@ import (
 // instructions still keep answers fit for speech.
 func TestTheVoiceIsNotToldToKeepAnswersShort(t *testing.T) {
 	runParallel(t)
-	if strings.Contains(liveInstructions, "short") {
+	// The text about filing an issue says "a longer, shorter or plural word for
+	// a key", which asks nothing of the answers.
+	if strings.Contains(strings.ReplaceAll(liveInstructions, tools.IssueGuidance, ""), "short") {
 		t.Errorf("the instructions ask for short answers:\n%s", liveInstructions)
 	}
 	if !strings.Contains(liveInstructions, "fit for speech") {

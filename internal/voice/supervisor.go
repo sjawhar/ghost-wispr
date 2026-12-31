@@ -2304,6 +2304,12 @@ func (l *Loop) callLocked(tk *talk, e *TalkEvent, now time.Time) {
 		return
 	}
 	c.call.Heard, c.call.HeardFrom, c.call.HeardTo = ex.heardText()
+	c.call.HeardNow = func() string {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		text, _, _ := ex.heardText()
+		return text
+	}
 	l.bindLocked(ex)
 	tk.calls[c.call.ID] = c
 	switch {
@@ -2329,13 +2335,17 @@ func (l *Loop) lateCallLocked(tk *talk, e *TalkEvent) {
 	}
 }
 
+// acts says whether name is a function that does something outside the unit: a
+// write to Dispatch, an undo or a message to an agent.
+func (tk *talk) acts(name string) bool {
+	return slices.ContainsFunc(tk.functions, func(f tools.Function) bool { return f.Name == name && f.Writes })
+}
+
 // refusedRowLocked records call of ex, which the loop refused, why: a call
 // row that reads refused, with a write's arguments, and its timing line.
 func (l *Loop) refusedRowLocked(tk *talk, ex *loopExchange, call *tools.Call, why string) {
 	item := &storage.VoiceItem{Kind: "call", At: l.now(), Name: call.Name, Status: string(tools.StatusRefused), Text: why}
-	if slices.ContainsFunc(tk.functions, func(f tools.Function) bool {
-		return f.Name == call.Name && f.Writes
-	}) {
+	if tk.acts(call.Name) {
 		arguments := string(call.Args)
 		item.Arguments = &arguments
 	}
@@ -2386,6 +2396,10 @@ func (l *Loop) resultLocked(c *loopCall, r tools.Result) {
 	}
 	l.setRowLocked(c, status)
 	tk := c.talk
+	// A failed act is not left to the voice's words alone, which may not come.
+	if (r.Status == tools.StatusError || r.Status == tools.StatusUnreachable) && !c.ex.ended && tk.acts(c.call.Name) {
+		l.exErrorLocked(c.ex)
+	}
 	if tk.keeps && c.ex.ended && l.ex != nil && l.ex != c.ex && l.ex.talk == tk {
 		tk.keptBack = append(tk.keptBack, c)
 		return

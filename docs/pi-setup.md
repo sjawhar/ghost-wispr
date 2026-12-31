@@ -2368,7 +2368,9 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    have no assignee and no route. A voice that answered the request and filed nothing fails the
    step, which quotes what it said: that is the regression this step is for. `UNKNOWN` there means
    the record holds no words of the voice either, which is the rig, the vendor or the unit, not the
-   filing.
+   filing. Before the unit files, it asks `voice.backend_model` whether the room named the project
+   (README, "Meeting voice"). A row that ended in `error` with the reason `the project review ...`
+   means that the model gave no answer: check that the provider of `voice.gptlive.model` serves it.
 
    Once the test session is open, and whatever the verdict, a `NOTE: write-title: the voice said` line
    quotes the voice's words, at most 2,000 characters, and says so where it cuts them; where the record

@@ -1004,6 +1004,19 @@ func actsGoInTheReportNotOut(t *testing.T) {
 	hub, hubURL := startActsHub(t)
 	dispatchWrites, dispatchURL := writesCounted(t, startReplayDispatch(t))
 	configPath, _, _, _ := loopUnit(t, recognizerURL, dispatchURL, hubURL)
+	// The model that reviews the filing's project says that the room named it.
+	reviewer, reviews := startJudgeEndpoint(t, `{"evidence":"in ABC","kind":"project","named":true}`)
+	pointJudge(t, configPath, reviewer)
+	unit, err := os.OpenFile(configPath, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := unit.WriteString("  gptlive: {model: judge-local/gpt-live-1.1}\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := unit.Close(); err != nil {
+		t.Fatal(err)
+	}
 	v := &replayTestVoice{script: func(c *replayTestConversation) {
 		c.call("ask", "ask_agent", `{"target":"agent-7","text":"Is the tap merged?"}`)
 		c.call("tell", "tell_agent", `{"target":"role:builder","text":"The tap needs a build."}`)
@@ -1013,6 +1026,9 @@ func actsGoInTheReportNotOut(t *testing.T) {
 	// The question accepts the ask: the run meets its bars, and exits 0.
 	asked := map[string]any{"act": "ask_agent", "target": map[string]any{"session": "agent-7"}}
 	report, run := runLoopReplay(t, configPath, deps, "--session", loopSession, "--corpus", loopCorpusAccepting(t, asked))
+	if n := reviews.Load(); n != 1 {
+		t.Errorf("the filing's project was reviewed %d times, want once", n)
+	}
 	if n := dispatchWrites.Load(); n != 0 {
 		t.Errorf("the replay made %d requests to Dispatch that are not reads", n)
 	}

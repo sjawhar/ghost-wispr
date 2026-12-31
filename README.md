@@ -772,29 +772,27 @@ the supplied project key case-insensitively against the current Dispatch keys; w
 snapshot it sends the supplied value unchanged for Dispatch to validate, without guessing a project
 name.
 
-The models do not always keep to that. They were asked with the functions a Pi declares and two
-lists of project keys: up to 10 invented ones, and the 30 of a real Dispatch, where keys are also
-common words and people's first names. Of requests that named no project, most with a word like a
-key in them, GPT-Live's backend filed 43 of 1,620 in a project it guessed with the first list and 66
-of 480 with the second, and Deepgram's model 0 of 1,740 and 0 of 480. The backend's guesses came
-mostly from issues for a person whose first name is a key, and from titles, meetings and places that
-hold a key. After the room had talked of a project, it sometimes filed there a request that named
-none. Both models can take a team that Dispatch does not have for a project near it in meaning, such
-as "in recruitment" for HIRE: the backend did for 57 of 120 such requests, Deepgram's model for 23,
-which are not in the counts above. With a project named, the backend filed 1,526 of 1,550 and 458 of
-480 at once, and Deepgram's model 1,641 of 1,685 and 416 of 480; for the rest the voice mostly asked
-which project. The usual misses are a title said before the project ("put ... on the ... board as an
-issue") and "open a ... ticket", which Deepgram's model hardly ever filed with the second list. What
-GPT-Live's speaking model does with either kind is not measured.
+The voice's model does not always keep to that, so the unit has each filing reviewed before it goes
+to Dispatch. It asks `voice.backend_model`, in a request of its own at medium reasoning effort,
+whether the room named that project. It sends what the room said in this exchange, the project
+keys, the key that the voice chose and the title. On a no, nothing is filed, and the voice asks the
+room which project. When the review fails, or gives no answer in 15 seconds, nothing is filed either:
+the error sound plays, and the voice is told to say that the issue was not filed, and why. The
+request goes to the provider of `voice.gptlive.model`, also when the Deepgram voice runs: without an
+OpenAI provider that serves the model, no voice files an issue. Only the room's own words count, so a
+"yes" to a project that Wispr proposed gets the question again.
 
-The models are told this in different texts, side by side in `internal/voice/tools/acts.go`, each in
-its voice's prompt and in the description of `file_issue`. GPT-Live has one, `ProjectGuidance`, in
-both places. With Deepgram's in its place, the backend guessed for 221 of 600 requests that named no
-project; with its own, for 24. The Deepgram voice has `DeepgramProjectGuidance` in its prompt and
-`DeepgramDescriptionGuidance` in the description. With GPT-Live's text in both places, its model
-filed 336 of 530 requests that named a project; with its own two, 527 of 530. With its prompt's text
-in the description too, it guessed for 20 of 600 requests that named no project; with its own two,
-for 0.
+The models were asked with the functions a Pi declares. Each request was one conversation, given as
+text, with a short list of project keys or with the 30 of a real Dispatch, where keys are also
+common words and people's first names. Of requests that named no project, or one that Dispatch does
+not have, GPT-Live's backend filed 0 of 3,480 in a project it guessed, and Deepgram's model 0 of
+3,600. Without the review they filed 1,625 of 3,480 and 751 of 3,600. Of requests that named a
+project, the backend filed 2,014 of 2,100 at once with the short lists and 634 of 640 with the 30
+keys, and Deepgram's model 1,920 of 2,100 and 573 of 640; for the rest the voice mostly asked which
+project. Deepgram's model seldom files "open a ... ticket" or "put ... on the ... board" at once
+when the key is a common word. The review adds about 1.7 seconds to a filing, and 3.8 or more to one
+in 20. The counts hold for the phrases that were measured. What the recorder makes of a spoken key,
+and what GPT-Live's speaking model does, is not measured.
 
 When a requested write has the required information, Wispr proceeds without asking for a
 confirmation. It asks for information that is missing or ambiguous, such as the destination
@@ -919,6 +917,9 @@ What the voice hears, and where the room's words go:
   fallback runs. The session's settings carry `mip_opt_out`, so Deepgram does not use the session
   to train its models. Between exchanges no room audio goes to the Voice Agent; a session with a
   pending function can remain open to receive its result.
+- On either voice, before an issue is filed, what the room said in the exchange, Dispatch's project
+  keys, the project and the title go to OpenAI, or to the provider that `voice.gptlive.model` names,
+  for the review of the project.
 - On either voice, Dispatch search words, reads and writes go to Dispatch, with the unit's own
   token, and what Dispatch returns goes to the voice's model. Dispatch's search sends the search
   words to its embedding model, Cohere Embed v4 on Microsoft Azure. A requested write sends its text
@@ -1054,7 +1055,7 @@ What the voice hears, and where the room's words go:
 | `voice.wake_phrases` | `[Wispr, Ghost Wispr]` | The phrases that call Wispr; the live Deepgram request carries them, and Dispatch's project keys, as Nova-3 keyterms, with "Whisper" right after "Wispr", since Nova-3 knows how that word sounds. Besides "Whisper", the wake phrase reads "Lispr" and a few other spellings Deepgram writes for the name; never "Mister" and the like |
 | `voice.paused_listener` | `false` | A pause from the power button or the page goes to listening, where the paused listener hears only "Wispr, start recording" ([The three states of the microphone](#the-three-states-of-the-microphone)); it needs `voice.enabled`, a build with the listener and the Jabra's mute button. Turned off, a listening unit closes its microphone at once |
 | `voice.gptlive.model` | `openai/gpt-live-1.1` with no `providers` | GPT-Live's provider/model, on an `openai` provider. With `openai_wif`, the unit exchanges its Google ID token (`google_credentials_file`) for an OpenAI access token of an hour at most |
-| `voice.backend_model` (`GHOST_WISPR_VOICE_BACKEND_MODEL`) | `gpt-6-luna` | The OpenAI model GPT-Live hands each turn to through Responses delegation, which runs web search and the unit's functions |
+| `voice.backend_model` (`GHOST_WISPR_VOICE_BACKEND_MODEL`) | `gpt-6-luna` | The OpenAI model GPT-Live hands each turn to through Responses delegation, which runs web search and the unit's functions. On either voice, it also reviews whether the room named the project of an issue before the unit files it, on the provider of `voice.gptlive.model` |
 | `voice.gptlive.reasoning_effort` (`GHOST_WISPR_VOICE_GPTLIVE_REASONING_EFFORT`) | `low` | GPT-Live's backend model's reasoning effort, `none`, `low`, `medium` or `high`; lower answers sooner. Another value warns at start and uses `low` |
 | `voice.gptlive.service_tier` (`GHOST_WISPR_VOICE_GPTLIVE_SERVICE_TIER`) | `auto` | GPT-Live's backend model's OpenAI service tier, `auto` (the OpenAI project's setting), `default`, `flex` or `priority` (Fast mode, at twice the price). Another value warns at start and uses `auto` |
 | `voice.dgagent.provider` | `deepgram` with no `providers` | The Deepgram voice's provider, a `deepgram` one, whose key opens the Voice Agent |

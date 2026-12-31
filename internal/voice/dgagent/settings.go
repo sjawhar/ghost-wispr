@@ -124,7 +124,7 @@ func (a *Agent) settings(s *voice.Start) (settings, error) {
 		if len(params) == 0 {
 			params = noParameters
 		}
-		functions[i] = functionEntry{Name: f.Name, Description: f.DescriptionFor(tools.DeepgramDescriptionGuidance), Parameters: params, DeferUntilEOT: f.Writes}
+		functions[i] = functionEntry{Name: f.Name, Description: f.Description, Parameters: params, DeferUntilEOT: f.Writes}
 	}
 	think := make([]thinkSettings, len(a.think))
 	for i, m := range a.think {
@@ -321,7 +321,7 @@ const noteRole = "system"
 // (tools.Routing, as GPT-Live's prompt has them); and where a question that
 // needs the web goes, since this voice has no web search (R16).
 func instructions(meeting string, functions []tools.Function) string {
-	lines := tools.Routing(functions, tools.DeepgramProjectGuidance)
+	lines := tools.Routing(functions)
 	if handOff := tools.HandOff(functions); handOff != "" {
 		lines = append(lines, "For a question that needs the web, use "+handOff+".")
 	}

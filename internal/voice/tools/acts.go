@@ -51,50 +51,18 @@ const WriteGuidance = "When a requested Dispatch write or undo has all required 
 
 // IssueGuidance says what a request to file an issue needs. Every model that
 // can ask the room for more is told it: the one that speaks, and the one that
-// calls file_issue.
-const IssueGuidance = "To file an issue, a project and a title are enough: file it at once, and do not ask the room for a description."
-
-// These say what a request that names no project needs: the room's answer, not
-// the voice's guess. Their examples show a word that resembles a key where it
-// names the project and where it does not. Each voice's models are told it in
-// their prompt (Routing) and in file_issue's description
-// (Function.DescriptionFor), and they read the words differently:
-//
-//   - ProjectGuidance is GPT-Live's, in both places: for the model that speaks
-//     and for the backend that calls the function. With Deepgram's texts that
-//     backend files far more of the requests that name no project.
-//   - DeepgramProjectGuidance is in the Deepgram voice's prompt. With GPT-Live's
-//     text alone its model also asks for the project after "file a garden bug
-//     called ...", which names one.
-//   - DeepgramDescriptionGuidance is in that voice's description of file_issue.
-//     With the prompt's text there, or none, its model takes "in the garden
-//     library" for the project.
-const (
-	ProjectGuidance = "If the room named no project, do not file the issue: ask which one, and never choose one yourself. 'File a bug in gardening: the " +
-		"gate sticks' and 'make a garden issue called gate sticks' name the project GARDEN; 'file an issue: the garden gate sticks', 'file " +
-		"a bug: gardening takes too long', 'open a ticket: garden lamps flicker', 'add an issue: garden lamps flicker', 'file an issue in " +
-		"the garden room: the door sticks', 'file an issue in the garden center: the lamp is out' and 'file an issue about the garden: the " +
-		"gate sticks' name none. A person, a place, a channel, a meeting, a team or a thing with the word in its name is not the project: " +
-		"the garden room, desk, channel, meeting, team, server or page, or a person called Garden, is not GARDEN."
-
-	DeepgramProjectGuidance = "The words that say where the issue goes, or whose issue it is, name the project, wherever they stand, and a longer, shorter or " +
-		"plural word for a key is that key, so gardening, gardens and gard are all GARDEN: 'file an issue in the gardens project: the gate " +
-		"sticks', 'file a bug in gardening: the gate sticks', 'add a garden issue called mend the gate', 'file a garden bug called gate " +
-		"sticks', 'I need a garden ticket: the gate sticks', 'open a garden ticket, the title is gate sticks', 'put gate sticks on the " +
-		"garden board' and 'the gate sticks, put it in gardening' name the project GARDEN. A title, a room, a person or a subject names " +
-		"none: after 'file an issue: the garden gate sticks', 'file a bug: gardening takes too long', 'file an issue in the garden room: " +
-		"the door sticks', 'file an issue in the garden center: the lamp is out' or 'file an issue about the garden: the gate sticks', do " +
-		"not file the issue, ask which project, and never choose one yourself. When a key is also a person's name, an issue for that person " +
-		"names no project; that person's project does."
-
-	DeepgramDescriptionGuidance = "If the room named no project, do not file the issue: ask which one, and never choose one yourself. 'File a bug in gardening: the " +
-		"gate sticks', 'make a garden issue called gate sticks' and 'put gate sticks on the garden board as an issue' name the project " +
-		"GARDEN; 'file an issue: the garden gate sticks', 'file a bug: gardening takes too long', 'open a ticket: garden lamps flicker', " +
-		"'add an issue: garden lamps flicker', 'file an issue in the garden room: the door sticks', 'file an issue in the garden center: " +
-		"the lamp is out' and 'file an issue about the garden: the gate sticks' name none. A place, a channel, a meeting, a team or a thing " +
-		"with the word in its name is not the project: the garden room, desk, channel, meeting, team, server or page is not GARDEN. When a " +
-		"key is also a person's name, an issue for that person names no project; that person's project does."
-)
+// calls file_issue, in its prompt and in the function's description. Its
+// examples show a word like a project's key where it names the project and
+// where it does not. A model still guesses at times, so the unit also has each
+// filing's project reviewed (Config.NamesProject).
+const IssueGuidance = "To file an issue, a project and a title are enough: file it at once, and do not ask the room for a description. " +
+	"If the room named a project, file the issue at once. The words that say where the issue goes name the project, wherever they " +
+	"stand, and a longer, shorter or plural word for a key is that key, so gardening, gardens and gard are all GARDEN: 'file an issue " +
+	"in the gardens project: the gate sticks', 'file a bug in gardening: the gate sticks', 'add a garden issue called mend the gate', " +
+	"'I need a garden ticket: the gate sticks', 'garden bug, title gate sticks', 'put gate sticks on the garden board' and 'the gate " +
+	"sticks, put it in gardening' name the project GARDEN. A title, a room, a person or a subject names none: after 'file an issue: the" +
+	" garden gate sticks', 'file an issue in the garden room: the door sticks' or 'file an issue about the garden: the gate sticks', " +
+	"ask which project, and never choose one yourself."
 
 func registerActHandlers(s *Set, cfg *Config) {
 	if cfg.Writer != nil {
@@ -114,28 +82,29 @@ func registerActHandlers(s *Set, cfg *Config) {
 	}
 }
 
-// resolveAskPerson reads the directory before a write is admitted.
-func (s *Set) resolveAskPerson(ctx context.Context, c *Call) (string, Result) {
+// resolveAskPerson reads the directory before a write is admitted, and sets the
+// person c asks.
+func (s *Set) resolveAskPerson(ctx context.Context, c *Call) Result {
 	var args actArgs
 	if decodeArgs(c, &args) != nil || c.SessionID == "" {
-		return "", refusedResult("A recorder session and valid arguments are required.")
+		return refusedResult("A recorder session and valid arguments are required.")
 	}
 	person := strings.TrimSpace(args.Person)
 	if strings.TrimSpace(args.Issue) == "" || strings.TrimSpace(args.Question) == "" || person == "" {
-		return "", refusedResult("An issue, person and question are required.")
+		return refusedResult("An issue, person and question are required.")
 	}
 	if strings.Contains(person, "@") {
 		address, err := mail.ParseAddress(person)
 		if err != nil || address.Address != person {
-			return "", refusedResult("Give the person's name or email.")
+			return refusedResult("Give the person's name or email.")
 		}
 	}
 	if s.actConfig.Records == nil {
-		return "", errorResult(errors.New("the people directory is unavailable"))
+		return errorResult(errors.New("the people directory is unavailable"))
 	}
 	matches, err := s.actConfig.Records.People(ctx, person)
 	if err != nil {
-		return "", resultFromError("the Dispatch people request", err)
+		return resultFromError("the Dispatch people request", err)
 	}
 	if strings.Contains(person, "@") {
 		exact := matches[:0]
@@ -160,13 +129,14 @@ func (s *Set) resolveAskPerson(ctx context.Context, c *Call) (string, Result) {
 		}{message, matches})
 		result.Status = StatusRefused
 		result.reason = message
-		return "", result
+		return result
 	}
 	address, err := mail.ParseAddress(matches[0].Email)
 	if err != nil || address.Address != matches[0].Email || !strings.Contains(matches[0].Email, "@") {
-		return "", errorResult(errors.New("the matched person has no valid email"))
+		return errorResult(errors.New("the matched person has no valid email"))
 	}
-	return matches[0].Email, Result{Status: StatusOK}
+	c.resolvedPerson = matches[0].Email
+	return Result{Status: StatusOK}
 }
 
 // admitAct checks the write or undo c asks for and records it, held while
@@ -186,15 +156,7 @@ func (s *Set) admitAct(ctx context.Context, c *Call) (a Act, refusal Result, ok 
 		if a.Project == "" || a.Title == "" {
 			return Act{}, refusedResult("A project key and a title are required."), false
 		}
-		var keys []string
-		if s.actConfig.ProjectKeys != nil {
-			keys = s.actConfig.ProjectKeys()
-		}
-		project := a.Project
-		if len(keys) == 0 {
-			project = args.Project
-		}
-		key, found := projectKey(project, keys)
+		key, _, found := s.projectOf(args.Project)
 		if !found {
 			return Act{}, refusedResult("The project does not match exactly one current project key. Ask the room which project key they mean."), false
 		}

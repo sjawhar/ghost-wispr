@@ -362,6 +362,19 @@ func TestACallCarriesItsExchangesHeardText(t *testing.T) {
 			t.Errorf("Heard is %q, want the whole request at once", call.Heard)
 		}
 	})
+	t.Run("words that come after the call", func(t *testing.T) {
+		r := newLoopRig(t, true, nil)
+		c := r.wake("file an issue:")
+		c.call(t, "c1", r.clock.Now())
+		call := r.tools.waitRun(t)
+		if now := call.HeardNow(); now != call.Heard {
+			t.Errorf("HeardNow is %q, want the call's %q while nothing more came", now, call.Heard)
+		}
+		r.hear("the tap leaks.", true)
+		if now := call.HeardNow(); now != "Wispr, file an issue: the tap leaks." || call.Heard != "Wispr, file an issue:" {
+			t.Errorf("HeardNow is %q and Heard %q, want the later words in the first alone", now, call.Heard)
+		}
+	})
 	t.Run("results with no word timings", func(t *testing.T) {
 		r := newLoopRig(t, true, nil)
 		from := r.clock.Now().Add(-2 * time.Second)

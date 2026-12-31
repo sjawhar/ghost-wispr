@@ -143,7 +143,7 @@ func TestTheSessionDeclaresResponsesDelegationWithTheTools(t *testing.T) {
 				t.Fatalf("delegation tools = %+v, want web search and each declared function", responses.Tools)
 			}
 			for _, want := range tc.functions {
-				if !hasTool(responses.Tools, &want) {
+				if !hasTool(responses.Tools, want) {
 					t.Errorf("delegation does not declare the complete function %+v", want)
 				}
 			}
@@ -195,16 +195,15 @@ func TestTheSessionStartCarriesTheBackendReasoningEffortAndServiceTier(t *testin
 // does not carry Config.Instructions and Config.BackendInstructions in place
 // of the meeting voice's own part of GPT-Live's and the backend's
 // instructions, with the engine's own rules (and the backend's routes to the
-// functions) after them either way; if, with either unset or blank, the
-// meeting voice's own are not there; or if file_issue is declared without
-// this voice's text for a request that names no project.
+// functions) after them either way; or if, with either unset or blank, the
+// meeting voice's own are not there.
 func TestTheSessionStartCarriesConfiguredInstructions(t *testing.T) {
 	gptlive.RunParallel(t)
 	const live, backend = "PHONE-LIVE You are on a call with one person.", "PHONE-BACKEND You are the call's backend."
-	functions := tools.New(&tools.Config{Writer: struct{ tools.Writer }{}}).Functions()
-	routes := tools.Routing(functions, tools.ProjectGuidance)
-	if !strings.Contains(strings.Join(routes, "\n"), tools.ProjectGuidance) {
-		t.Fatal("control: tools.Routing does not give this voice's text for file_issue, so the routes cannot be checked")
+	functions := []tools.Function{function("comment")}
+	routes := tools.Routing(functions)
+	if len(routes) == 0 {
+		t.Fatal("control: tools.Routing gives no line for comment, so the routes cannot be checked")
 	}
 	for _, tc := range []struct{ name, live, backend string }{
 		{"configured", live, backend},
@@ -238,10 +237,6 @@ func TestTheSessionStartCarriesConfiguredInstructions(t *testing.T) {
 				if !strings.Contains(gotBackend, line) {
 					t.Errorf("the backend's instructions lack the route %q:\n%s", line, gotBackend)
 				}
-			}
-			declared := sent.Session.Delegation.Responses.Tools
-			if i := slices.IndexFunc(declared, func(d gptlivetest.Tool) bool { return d.Name == "file_issue" }); i < 0 || !strings.Contains(declared[i].Description, tools.ProjectGuidance) {
-				t.Errorf("file_issue is not declared with this voice's text for a request that names no project: %+v", declared)
 			}
 			// The engine's own rules hold for every voice on it, configured
 			// or not.
@@ -625,7 +620,7 @@ func function(name string) tools.Function {
 	}
 }
 
-func hasTool(wireTools []gptlivetest.Tool, want *tools.Function) bool {
+func hasTool(wireTools []gptlivetest.Tool, want tools.Function) bool {
 	for _, tool := range wireTools {
 		if tool.Name != want.Name {
 			continue
@@ -643,7 +638,7 @@ func TestFunctionDeclarationChecksRejectIncompleteContracts(t *testing.T) {
 	gptlive.RunParallel(t)
 	want := function("dispatch_search")
 	valid := gptlivetest.Tool{Type: "function", Name: want.Name, Description: want.Description, Parameters: want.Parameters}
-	if !hasTool([]gptlivetest.Tool{valid}, &want) {
+	if !hasTool([]gptlivetest.Tool{valid}, want) {
 		t.Fatal("complete declaration was rejected")
 	}
 	for _, tc := range []struct {
@@ -663,7 +658,7 @@ func TestFunctionDeclarationChecksRejectIncompleteContracts(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			bad := valid
 			tc.change(&bad)
-			if hasTool([]gptlivetest.Tool{bad}, &want) {
+			if hasTool([]gptlivetest.Tool{bad}, want) {
 				t.Fatal("incomplete declaration passed the wire assertion")
 			}
 		})

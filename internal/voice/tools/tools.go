@@ -22,21 +22,6 @@ type Function struct {
 	Name, Description string
 	Parameters        json.RawMessage
 	Writes            bool
-	// projectRule is the end of file_issue's description, which comes after
-	// the calling voice's own text for a request that names no project
-	// (DescriptionFor). It is empty for every other function.
-	projectRule string
-}
-
-// DescriptionFor is the function's description for the model of one voice.
-// file_issue's holds projectGuidance, that voice's text for a request that
-// names no project (ProjectGuidance or DeepgramDescriptionGuidance); any other
-// function's is its Description.
-func (f *Function) DescriptionFor(projectGuidance string) string {
-	if f.projectRule == "" {
-		return f.Description
-	}
-	return f.Description + " " + projectGuidance + " " + f.projectRule
 }
 
 // Call is one request from a voice to run a Function.
@@ -49,6 +34,7 @@ type Call struct {
 	Heard          string
 	HeardFrom      time.Time
 	HeardTo        time.Time
+	HeardNow       func() string // Heard with the room's words that came since the call; nil: none came
 	act            string
 	resolvedPerson string
 	admitted       *Act // the Dispatch write or undo admitAct admitted, for runAct
@@ -93,9 +79,13 @@ type Config struct {
 	Summarize func(ctx context.Context, sessionID, transcript string) (string, error)
 	// ProjectKeys returns the latest snapshot of Dispatch project keys.
 	ProjectKeys func() []string
-	GitHub      GitHub
-	Clock       func() time.Time
-	Logf        func(format string, args ...any)
+	// NamesProject is asked before file_issue files: whether the room named
+	// the project the voice chose. The voice's own instructions do not keep it
+	// from choosing one. With nil no issue is filed.
+	NamesProject func(context.Context, *ProjectQuestion) (bool, error)
+	GitHub       GitHub
+	Clock        func() time.Time
+	Logf         func(format string, args ...any)
 }
 
 // Records reads the Dispatch record.
@@ -214,8 +204,7 @@ func (s *Set) Functions() []Function {
 			if s.actConfig.ProjectKeys != nil {
 				keys = s.actConfig.ProjectKeys()
 			}
-			function.Description += " Supply the project's key, not its name."
-			function.projectRule = projectKeyInstructions(keys)
+			function.Description += " " + projectKeyInstructions(keys)
 		}
 		if function.Name != "" {
 			functions[function.Name] = function
@@ -246,8 +235,16 @@ func (s *Set) Run(ctx context.Context, call Call) Result {
 		return Result{Status: StatusCancelled}
 	}
 
+	// What a call must wait for before it is admitted, off the lock.
+	var prepare func(context.Context, *Call) Result
+	switch call.Name {
+	case "ask_person":
+		prepare = s.resolveAskPerson
+	case "file_issue":
+		prepare = s.reviewProject
+	}
 	var preparation *Result
-	if call.Name == "ask_person" {
+	if prepare != nil {
 		s.mu.Lock()
 		handler, ok := s.handlers[call.Name]
 		if !ok || handler.run == nil {
@@ -265,7 +262,7 @@ func (s *Set) Run(ctx context.Context, call Call) Result {
 		s.calls[call.ID] = running
 		s.mu.Unlock()
 
-		person, result := s.resolveAskPerson(callCtx, &call)
+		result := prepare(callCtx, &call)
 		s.mu.Lock()
 		owned := s.calls[call.ID] == running
 		if owned {
@@ -276,8 +273,6 @@ func (s *Set) Run(ctx context.Context, call Call) Result {
 		}
 		if result.Status != StatusOK {
 			preparation = &result
-		} else {
-			call.resolvedPerson = person
 		}
 	} else {
 		s.mu.Lock()

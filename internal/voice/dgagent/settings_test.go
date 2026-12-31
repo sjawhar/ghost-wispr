@@ -813,16 +813,14 @@ func formats(s *dgagenttest.SettingsMessage) error {
 // entry's prompt does not start with Config.Instructions in place of the
 // meeting voice's own instructions, then the engine's own
 // (engineInstructions), with the routes to the functions after them; or if,
-// with Instructions unset or blank, the meeting voice's own are not there; or
-// if file_issue is declared without this voice's text for a request that
-// names no project.
+// with Instructions unset or blank, the meeting voice's own are not there.
 func TestConfiguredInstructionsReplaceTheStandingOnes(t *testing.T) {
 	const phone = "PHONE-STANDING You are on a call with one person."
 	set := slices.Concat(s3Set, tools.New(&tools.Config{Writer: struct{ tools.Writer }{}}).Functions())
-	routes := tools.Routing(set, tools.DeepgramProjectGuidance)
+	routes := tools.Routing(set)
 	handOff := tools.HandOff(set)
-	if !strings.Contains(strings.Join(routes, "\n"), tools.DeepgramProjectGuidance) || handOff == "" {
-		t.Fatal("control: tools.Routing does not give this voice's text for file_issue, or tools.HandOff gives nothing, so the routes cannot be checked")
+	if !slices.Contains(routes, tools.IssueGuidance) || handOff == "" {
+		t.Fatal("control: tools.Routing does not say what filing an issue needs, or tools.HandOff gives nothing, so the routes cannot be checked")
 	}
 	fixed := strings.Join(append(slices.Clone(routes), "For a question that needs the web, use "+handOff+"."), "\n")
 	for _, tc := range []struct{ name, instructions, want string }{
@@ -844,13 +842,6 @@ func TestConfiguredInstructionsReplaceTheStandingOnes(t *testing.T) {
 				}
 				if tc.want == phone && strings.Contains(prompt, "office meeting") {
 					t.Errorf("think %d's prompt keeps the meeting voice's instructions:\n%s", i, prompt)
-				}
-				described := false
-				for _, f := range o.settings.Agent.Think[i].Functions {
-					described = described || f.Name == "file_issue" && strings.Contains(f.Description, tools.DeepgramDescriptionGuidance)
-				}
-				if !described {
-					t.Errorf("think %d does not declare file_issue with this voice's text for a request that names no project", i)
 				}
 			}
 		})
