@@ -44,7 +44,7 @@ func TestTheRoomCanAskForFiftyActsInOneExchange(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	client, err := dispatch.NewClient(server.URL, "test-token", server.Client())
+	client, err := dispatch.NewClient(server.URL, "test-token", "", server.Client())
 	if err != nil {
 		t.Fatal(err)
 	}

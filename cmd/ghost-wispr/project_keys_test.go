@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/logtest"
 )
 
@@ -20,6 +23,36 @@ func TestLiveOptionsCarryTheProjectKeys(t *testing.T) {
 	cfg.SpeakerEnabled, cfg.Voice.WakePhrases = true, []string{"Wispr", "Ghost Wispr"}
 	if got, want := liveTranscriptionOptions(&cfg, 16000, []string{"INFRA", "ABC"}).Keyterm, []string{"Wispr", "Whisper", "Ghost Wispr", "INFRA", "ABC"}; !slices.Equal(got, want) {
 		t.Fatalf("keyterms %q, want %q", got, want)
+	}
+}
+
+func TestTheStartupProjectKeysReadNamesTheBuild(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/projects" {
+			t.Errorf("startup request = %s %s, want GET /api/v1/projects", r.Method, r.URL.Path)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer test-token" {
+			t.Errorf("Authorization = %q, want Bearer test-token", got)
+		}
+		if got, want := r.UserAgent(), "ghost-wispr/"+Commit; got != want {
+			t.Errorf("User-Agent = %q, want %q", got, want)
+		}
+		_, _ = w.Write([]byte(`[{"key":"EXAMPLE"}]`))
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := config.Config{SpeakerEnabled: true, DispatchToken: "test-token"}
+	cfg.Voice.DispatchURL = server.URL
+	var keys projectKeys
+	unitProjectKeys(ctx, &cfg, slog.Default(), &keys)
+	want := []string{"EXAMPLE"}
+	deadline := time.Now().Add(2 * time.Second)
+	for !slices.Equal(keys.Get(), want) && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := keys.Get(); !slices.Equal(got, want) {
+		t.Fatalf("startup project keys = %q, want %q", got, want)
 	}
 }
 

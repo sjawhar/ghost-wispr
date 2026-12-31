@@ -53,6 +53,11 @@ var (
 	BuildTime = "unknown"
 )
 
+// The release linker sets Commit even when Version is "dev".
+func dispatchUserAgent() string {
+	return "ghost-wispr/" + Commit
+}
+
 const defaultListenAddress = "127.0.0.1:8080"
 
 // captureStateWarningKey keys the /api/status warning that capture's saved

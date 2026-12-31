@@ -48,7 +48,7 @@ func TestDuplicateAskCallCannotWriteAfterCancellation(t *testing.T) {
 	var releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
 	defer unblock()
-	client, err := dispatch.NewClient(server.URL, "token", server.Client())
+	client, err := dispatch.NewClient(server.URL, "token", "", server.Client())
 	if err != nil {
 		t.Fatal(err)
 	}

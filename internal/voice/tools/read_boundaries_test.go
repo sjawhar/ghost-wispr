@@ -25,7 +25,7 @@ func TestDispatchReadPreservesAnAnsweredAsksDecision(t *testing.T) {
 		_, _ = w.Write([]byte(`{"ask":{"id":"approval","question":"Ship the release?","kind":"approval","options":[{"id":"approve","label":"Approve"},{"id":"reject","label":"Request changes"}],"state":"answered","answer":{"user":"reviewer@example.test","selected":["Approve"],"text":"Ship after the repair.","at":"2026-12-02T06:53:41Z"}}}`))
 	}))
 	t.Cleanup(server.Close)
-	client, err := dispatch.NewClient(server.URL, "test-token", server.Client())
+	client, err := dispatch.NewClient(server.URL, "test-token", "", server.Client())
 	if err != nil {
 		t.Fatal(err)
 	}

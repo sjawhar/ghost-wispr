@@ -42,7 +42,7 @@ func unitProjectKeys(ctx context.Context, cfg *config.Config, logger *slog.Logge
 	if !cfg.SpeakerEnabled || cfg.DispatchToken == "" || cfg.Voice.DispatchURL == "" {
 		return
 	}
-	client, err := dispatch.NewClient(cfg.Voice.DispatchURL, cfg.DispatchToken, newDispatchHTTP(logger))
+	client, err := dispatch.NewClient(cfg.Voice.DispatchURL, cfg.DispatchToken, dispatchUserAgent(), newDispatchHTTP(logger))
 	if err != nil {
 		slog.Warn("Dispatch's project keys", "error", err)
 		return

@@ -196,7 +196,7 @@ func TestUndoTakesBackEachKind(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	client, err := dispatch.NewClient(server.URL, "test-token", server.Client())
+	client, err := dispatch.NewClient(server.URL, "test-token", "", server.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -298,7 +298,7 @@ func TestAskPersonUsesTheRequestedEmailWithoutHandOn(t *testing.T) {
 		}
 	}
 	paths = nil
-	client, err := dispatch.NewClient(server.URL, "test-token", server.Client())
+	client, err := dispatch.NewClient(server.URL, "test-token", "", server.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -331,7 +331,7 @@ func TestNoFunctionWritesStatusLabelAssigneeClaimDocumentApprovalOrAnswer(t *tes
 		}
 	}))
 	defer server.Close()
-	client, err := dispatch.NewClient(server.URL, "test-token", server.Client())
+	client, err := dispatch.NewClient(server.URL, "test-token", "", server.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
