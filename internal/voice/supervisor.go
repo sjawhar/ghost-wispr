@@ -325,7 +325,8 @@ type loopExchange struct {
 	n         int    // its number in its recorder session, once bound
 	sessionID string // its recorder session, "" until bound
 	openSeq   uint64
-	bound     bool // its session is settled: sessionID, or none for good
+	bound     bool // its session is settled: sessionID, or none (but see takeStartsLocked)
+	noCalls   bool // it ended before its session started, so its calls are refused
 	ended     bool
 	deleted   bool // its session was deleted
 	openedAt  time.Time
@@ -615,19 +616,23 @@ func (l *Loop) now() time.Time { return l.cfg.Clock.Now() }
 // --- the session hooks ---
 
 // SessionStarted is the session manager's word that the start with sequence
-// seq settled: the exchange that waits for it takes it at once, by the rule
-// every binding follows (bindLocked), and writes what it held.
+// seq settled: each exchange that waits for it takes it at once, by the rule
+// every binding follows (takeStartsLocked), and writes what it held.
 func (l *Loop) SessionStarted(sessionID string, seq uint64) {
 	l.mu.Lock()
 	defer l.unlock()
-	if ex := l.ex; ex != nil && !ex.bound && seq == ex.openSeq+1 {
-		if id := l.sessionOfStart(seq); id != "" {
-			sessionID = id
-		}
-		if sessionID != "" {
-			l.settleLocked(ex, sessionID)
-		}
+	ex := l.ex
+	if ex != nil && !ex.bound && seq != ex.openSeq+1 {
+		return // the exchanges wait for another start
 	}
+	l.takeStartsLocked()
+	if ex == nil {
+		return
+	}
+	if !ex.bound && sessionID != "" {
+		l.takeSessionLocked(ex, sessionID)
+	}
+	l.bindLocked(ex)
 }
 
 // MidAnswerGaps is how many times the voice reported, since the loop
@@ -693,6 +698,7 @@ func (l *Loop) SegmentsDeleted(sessionID string) {
 	if l.savedFor == sessionID {
 		l.saved, l.savedFor = nil, ""
 	}
+	l.takeStartsLocked() // an answer that waits needs its session to be written below
 	for _, tk := range l.talks {
 		if l.sessionOfTalkLocked(tk) != sessionID {
 			continue
@@ -1098,6 +1104,7 @@ func (l *Loop) wakeLocked(t *Transcript, m transcript.Match, now time.Time) {
 		out.Cancel(audio.InputVoice) // other speech on the voice input gives way
 	}
 	if sessionID != "" {
+		l.takeStartsLocked() // the wake tells what waits in the exchanges before ex
 		l.settleLocked(ex, sessionID)
 	}
 	l.exTimingLocked(ex, "wake_heard", monoclock.Stamp{Wall: t.At, Mono: t.Mono})
@@ -1702,6 +1709,7 @@ func (l *Loop) splitDeliveryLocked(ex *loopExchange, said *loopSaid) []*loopExch
 
 func (l *Loop) finishDeliveryLocked(tk *talk) {
 	l.leaveUndecidedLocked(tk, func(*loopFragment) bool { return true })
+	l.takeStartsLocked() // what waits in tk's exchanges takes a session now or never
 	for _, ex := range tk.exchanges {
 		l.flushSaidLocked(ex)
 	}
@@ -1726,7 +1734,7 @@ func (l *Loop) flushSaidLocked(ex *loopExchange) {
 		l.abandonSaidLocked(ex)
 		return
 	}
-	if !ex.bound {
+	if ex.sessionID == "" { // its words wait here for it (takeStartsLocked)
 		return
 	}
 	// A row keeps its run's text as the voice sent it, spaces included:
@@ -1954,6 +1962,7 @@ func (l *Loop) saidSettled(ex *loopExchange) {
 		ex.saidTimer = l.after(d, func() { l.saidSettled(ex) })
 		return
 	}
+	l.takeStartsLocked()
 	l.flushSaidLocked(ex)
 }
 
@@ -2593,6 +2602,7 @@ func (l *Loop) endExchangeLocked(ex *loopExchange, reason string) {
 		if len(ex.unsent) > 0 {
 			l.logf("voice: the exchange ended before its recording session (start %d) settled; its %d held timing lines name no session, as its session is unknown", ex.openSeq+1, len(ex.unsent))
 		}
+		ex.noCalls = true
 		l.settleLocked(ex, "")
 	}
 	ex.ended, ex.endedAt = true, l.now()
@@ -2934,7 +2944,7 @@ func (l *Loop) callLocked(tk *talk, e *TalkEvent, now time.Time) {
 	switch {
 	case !ex.bound:
 		ex.waiting = append(ex.waiting, c) // it waits for the exchange's session
-	case ex.sessionID == "":
+	case ex.noCalls:
 		l.refuseUnboundLocked(ex, c)
 	default:
 		l.startCallLocked(c)
@@ -3172,25 +3182,64 @@ func Refusal(why string) tools.Result {
 // up by that sequence, never the session current now, which may be a later
 // one.
 func (l *Loop) bindLocked(ex *loopExchange) {
-	if ex.bound {
-		return
+	if !ex.bound {
+		l.takeStartsLocked()
 	}
-	if id := l.sessionOfStart(ex.openSeq + 1); id != "" {
-		l.settleLocked(ex, id)
+	if ex.bound {
+		l.startWaitingLocked(ex)
 	}
 }
 
-// settleLocked settles ex's session, sessionID, or none for good when it is
-// "", and writes what ex held for it: its timing lines, /ws events and
-// rows, and the calls that waited for it.
+// takeStartsLocked gives each exchange whose start has settled that start's
+// session, the oldest first: the open exchange, and each one that ended before
+// its start settled if words said in it still wait. Those are then recorded, and
+// wait, as the words of any other exchange do. The calls that wait for the open
+// exchange's session wait on until the next bindLocked.
+func (l *Loop) takeStartsLocked() {
+	for _, tk := range l.talks {
+		for _, ex := range tk.exchanges {
+			if ex.sessionID != "" || ex.bound && !ex.waits() {
+				continue
+			}
+			if id := l.sessionOfStart(ex.openSeq + 1); id != "" {
+				l.takeSessionLocked(ex, id)
+			}
+		}
+	}
+}
+
+// waits says whether words said in ex wait (loopFragment.waits).
+func (ex *loopExchange) waits() bool {
+	return slices.ContainsFunc(ex.said, func(said *loopSaid) bool {
+		return slices.ContainsFunc(said.fragments, (*loopFragment).waits)
+	})
+}
+
+// settleLocked settles ex's session, sessionID, or none when it is "", writes
+// what ex held for it, its timing lines, /ws events and rows, and starts the
+// calls that waited for it.
 func (l *Loop) settleLocked(ex *loopExchange, sessionID string) {
+	l.takeSessionLocked(ex, sessionID)
+	l.startWaitingLocked(ex)
+}
+
+// takeSessionLocked is settleLocked without the calls. Of the words of an
+// exchange that ended before its session started, it records those that wait or
+// are not decided yet: no session recorded what the room heard then.
+func (l *Loop) takeSessionLocked(ex *loopExchange, sessionID string) {
 	ex.bound, ex.sessionID = true, sessionID
 	if sessionID != "" {
 		l.numbers[sessionID]++
 		ex.n = l.numbers[sessionID]
 	}
-	if tk := ex.talk; tk != nil && tk.sessionID == "" && tk.openSeq == ex.openSeq {
+	if tk := ex.talk; tk != nil && sessionID != "" && tk.sessionID == "" && tk.openSeq == ex.openSeq {
+		waited := tk.session()
 		tk.sessionID = sessionID
+		if cut := l.cutNotes[waited]; cut != nil {
+			delete(l.cutNotes, waited)
+			maps.Copy(cut, l.cutNotes[tk.session()])
+			l.cutNotes[tk.session()] = cut
+		}
 	}
 	for _, e := range ex.unsent {
 		l.timingLocked(e.event, sessionID, e.at, e.kv...)
@@ -3205,13 +3254,24 @@ func (l *Loop) settleLocked(ex *loopExchange, sessionID string) {
 	for i := range rows {
 		l.rowLocked(ex, &rows[i].item, rows[i].row)
 	}
+	if ex.ended {
+		ex.said = slices.DeleteFunc(ex.said, func(said *loopSaid) bool {
+			waits, _ := said.waits()
+			return !waits && said.status != storage.VoiceDeliveryPending
+		})
+	}
 	if ex.ended || ex.talk != nil && ex.talk.closing {
 		l.flushSaidLocked(ex)
 	}
+}
+
+// startWaitingLocked starts the calls that wait for ex's session, or refuses
+// them when it has none.
+func (l *Loop) startWaitingLocked(ex *loopExchange) {
 	waiting := ex.waiting
 	ex.waiting = nil
 	for _, c := range waiting {
-		if sessionID != "" {
+		if ex.sessionID != "" {
 			l.startCallLocked(c)
 		} else if !c.cancelled {
 			l.refuseUnboundLocked(ex, c)

@@ -790,6 +790,10 @@ recording session as well. A line deleted from the meeting's transcript ends the
 The words that had come of an answer stay a held result then as well, unless they were deleted with
 that line.
 
+An answer can also come while no recording session has started. It becomes a held result when one
+starts, if the voice's own session is still open then. A wake before the start tells the voice
+nothing of that answer, and an answer whose voice session ended before the start is lost.
+
 Each wake that tells the voice about held results writes a `wake_told` "voice timing" line to the
 journal, with `voice` (`gptlive` or `dgagent`), `text` (`held`, or `nothing-held` when none is held)
 and `held`, how many are held. It gives none of their words. A wake that could not tell the voice
