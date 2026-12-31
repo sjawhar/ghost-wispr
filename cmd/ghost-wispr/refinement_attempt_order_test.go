@@ -101,14 +101,14 @@ func (c orderCase) String() string {
 
 // olderRestored reports whether the older attempt restored the removed
 // recording before it was held.
-func (c orderCase) olderRestored() bool {
+func (c *orderCase) olderRestored() bool {
 	return c.removed && c.older.restores() && c.at != orderAtRestore
 }
 
 // newerBegins reports whether the newer attempt begins its refinement and so
 // owns it from then: it does unless it must first restore the recording
 // while the older attempt's refinement is under way, and so gives way to it.
-func (c orderCase) newerBegins() bool {
+func (c *orderCase) newerBegins() bool {
 	needsRestore := c.removed && !c.olderRestored() && c.newer != orderKept
 	return !needsRestore
 }
@@ -125,7 +125,7 @@ func orderCases() []orderCase {
 		}
 		for _, older := range olders {
 			for _, at := range []orderStep{orderAtRestore, orderAtMark, orderAtSealed, orderAtTranscriber, orderAtSummarizer} {
-				if at == orderAtRestore && !(removed && older.restores()) {
+				if at == orderAtRestore && (!removed || !older.restores()) {
 					continue
 				}
 				newers := []orderKind{orderKept, orderRetry, orderMerge, orderRecovery}
@@ -328,7 +328,7 @@ func (s orderSweepStore) RefinementResumes() (pending, exhausted []string, err e
 }
 
 // restore is the runner's restore of a removed recording from Drive.
-func (h *orderHarness) restore(ctx context.Context, _ storage.Session) (deletionRecordingSet, error) {
+func (h *orderHarness) restore(ctx context.Context, _ storage.Session) (deletionRecordingSet, error) { //nolint:gocritic // the signature of segmentDeleteRunner.ensureRecordings
 	if h.gate.hold(orderAtRestore) {
 		switch h.gate.outcome {
 		case orderFails:
@@ -453,7 +453,7 @@ const (
 // recording is removed from this unit when removed. Together, the older
 // attempt is held at its step, the newer one runs until it ends or waits on
 // the manager, and then the older one goes on.
-func runOrder(t *testing.T, db *storage.SQLiteStore, n int, c orderCase, removed bool, mode orderMode, winner, loser string) orderRun {
+func runOrder(t *testing.T, db *storage.SQLiteStore, n int, c *orderCase, removed bool, mode orderMode, winner, loser string) orderRun {
 	t.Helper()
 	withOlder, withNewer := mode != orderNewerAlone, mode != orderOlderAlone
 	gate := &orderGate{entered: make(chan struct{}), release: make(chan struct{})}
@@ -559,9 +559,10 @@ func runOrder(t *testing.T, db *storage.SQLiteStore, n int, c orderCase, removed
 }
 
 // outcome is the state without its warnings and its count of summaries.
-func (s orderState) outcome() orderState {
-	s.Warnings, s.WinnerSummaries = "", 0
-	return s
+func (s *orderState) outcome() orderState {
+	o := *s
+	o.Warnings, o.WinnerSummaries = "", 0
+	return o
 }
 
 // TestEveryAttemptOrderLeavesTheOwningAttemptsOutcome fails if any pair of
@@ -600,7 +601,7 @@ func TestEveryAttemptOrderLeavesTheOwningAttemptsOutcome(t *testing.T) {
 		t.Helper()
 		want, ok := references[key]
 		if !ok {
-			want = runOrder(t, db, next(), c, removed, mode, winner, loser).state
+			want = runOrder(t, db, next(), &c, removed, mode, winner, loser).state
 			references[key] = want
 		}
 		return want
@@ -612,7 +613,7 @@ func TestEveryAttemptOrderLeavesTheOwningAttemptsOutcome(t *testing.T) {
 			if !c.newerBegins() {
 				winner, loser = "older", "newer"
 			}
-			got := runOrder(t, db, next(), c, c.removed, orderTogether, winner, loser)
+			got := runOrder(t, db, next(), &c, c.removed, orderTogether, winner, loser)
 			if got.newerWaited {
 				alone := reference(t, fmt.Sprintf("older/%s/%s/%s/%t", c.older, c.at, c.outcome, c.removed), c, c.removed, orderOlderAlone, "older", "newer")
 				both := reference(t, "both/"+c.String(), c, c.removed, orderOlderThenNewer, "newer", "older")
