@@ -83,8 +83,9 @@ func (p *pointerRoundLine) number(t *testing.T, key string) int64 {
 }
 
 // pointerRoundKeys are the pairs the line carries after the three
-// voiceTiming writes itself (event, session_id, at), in this order: the
-// acceptance step parses them by these names.
+// voiceTiming writes itself (event, session_id, at), in this order. The line
+// is plain logging, which no acceptance step reads (spec v17): these are the
+// names a reader of the journal finds.
 var pointerRoundKeys = []string{"agent", "registry_ms", "sends_ms", "round_ms", "pointers"}
 
 // slowFlightStore is the roster's store with the write that records a
@@ -120,7 +121,7 @@ func (e *sleepyEnvoy) Send(ctx context.Context, request *envoy.SendRequest) (env
 
 // TestTheLinesSpanIsRealTimeUnderTheWallClock fails if, under the wall clock
 // the unit gives its roster, the line's round does not lie inside the real
-// round: the acceptance step takes the round's start as at_mono_ns less
+// round: a reader of the journal takes the round's start as at_mono_ns less
 // round_ms, two readings of two clocks, so both must be real time there. Each
 // rig test reads round_ms from its fake clock instead, where it is the fake
 // time the test moved and no real span, and such a line never reaches the
@@ -160,16 +161,18 @@ func TestTheLinesSpanIsRealTimeUnderTheWallClock(t *testing.T) {
 
 // TestARoundWritesEachAgentsPointerRoundLine fails if one agent's round does
 // not write its pointer_round line where that round ends, with the time it
-// waited on Envoy split as the acceptance step reads it: registry_ms the
-// registry read, sends_ms the sends, and nothing else in either, since the
-// step adds the two and applies R3's 15 s exception to the sum. round_ms is
-// the agent's whole round, the store's writes in it.
+// waited on Envoy split by what it waited for: registry_ms the registry
+// read, sends_ms the sends, and nothing else in either. round_ms is the
+// agent's whole round, the store's writes in it. The line is plain logging
+// (spec v17). R3 has one bound, 90 s, with no exception, and the 15 s cap
+// bounds the registry read alone (registryReadWait), so nothing weighs these
+// spans against a bound; they must still say truly where the round's time
+// went.
 //
-// The controls are the ones R3's exception turns on. A registry read that
-// stalls 12 s shows as 12000 in registry_ms; a fast round shows under 15 s
-// in all three. A 5 s flight write in the store shows in round_ms and in
-// neither Envoy span: counted as a send, it would grant an exception Envoy
-// never earned.
+// The controls: a registry read that stalls 12 s shows as 12000 in
+// registry_ms; a fast round shows 0 in all three. A 5 s flight write in the
+// store shows in round_ms and in neither Envoy span: counted as a send, it
+// would put on Envoy a wait that was the store's.
 func TestARoundWritesEachAgentsPointerRoundLine(t *testing.T) {
 	runParallel(t)
 	for _, tc := range []struct {
@@ -214,14 +217,16 @@ func TestARoundWritesEachAgentsPointerRoundLine(t *testing.T) {
 			if want := [3]int64{tc.registry, tc.sends, tc.round}; got != want {
 				t.Errorf("registry_ms, sends_ms and round_ms are %v, want %v", got, want)
 			}
+			// No case here waits on Envoy for 15 s or more, so a sum over
+			// 15 s counts a wait that was not Envoy's.
 			if got[0]+got[1] > 15000 {
-				t.Errorf("registry_ms plus sends_ms is %d, over R3's 15 s exception, in a round whose Envoy waits were %s", got[0]+got[1], tc.read+tc.store)
+				t.Errorf("registry_ms plus sends_ms is %d, over 15 s, in a round whose Envoy waits were %s", got[0]+got[1], tc.read+tc.store)
 			}
-			// The step fails a line whose Envoy waits are longer than its
-			// whole round: the read and the sends run one after the other
-			// inside the round, never beside it (roundOf).
+			// A line whose Envoy waits are longer than its whole round is
+			// false: the read and the sends run one after the other inside
+			// the round, never beside it (roundOf).
 			if got[0]+got[1] > got[2] {
-				t.Errorf("registry_ms plus sends_ms is %d, over round_ms %d: the acceptance step fails such a line", got[0]+got[1], got[2])
+				t.Errorf("registry_ms plus sends_ms is %d, over round_ms %d: the Envoy waits of a round cannot be longer than the round", got[0]+got[1], got[2])
 			}
 			if line.at.Mono < before || line.at.Mono > after {
 				t.Errorf("the line's at_mono_ns %d is outside the round's own %d..%d", line.at.Mono, before, after)
@@ -231,8 +236,8 @@ func TestARoundWritesEachAgentsPointerRoundLine(t *testing.T) {
 }
 
 // TestTheLineIsStampedWhereTheAgentsRoundEnds fails if the pointer_round
-// line's stamp is taken where the agent's round begins: the acceptance step
-// places the line in the window it judges by that stamp. The send is held
+// line's stamp is taken where the agent's round begins: a reader of the
+// journal places the line in time by that stamp. The send is held
 // open, and the CLOCK_MONOTONIC read while it is held must come before the
 // line's at_mono_ns.
 func TestTheLineIsStampedWhereTheAgentsRoundEnds(t *testing.T) {
@@ -296,8 +301,8 @@ func TestEveryAgentsRoundWritesALine(t *testing.T) {
 
 // TestTheEndHooksSenderWritesALine fails if the end hook's sender, which can
 // be what sends a meeting's last pointer, writes no pointer_round line for
-// the agent it sends to: the acceptance step judges that last pointer by
-// such a line, and with none it would fail a pointer that arrived in time.
+// the agent it sends to: with none, the journal would not show the sender
+// of that last pointer or what it waited on.
 // The hook reads no registry, so registry_ms is 0, and the line names the
 // meeting whose end ran it.
 func TestTheEndHooksSenderWritesALine(t *testing.T) {
@@ -392,7 +397,7 @@ func TestASendLockWaitShowsInRoundMsAlone(t *testing.T) {
 }
 
 // TestARefusedSendCountsNoPointer fails if a send Envoy refused counts in
-// pointers: the acceptance step reads pointers as the pointers Envoy holds.
+// pointers: pointers counts the pointers Envoy took.
 // The time the refused send waited counts in sends_ms all the same.
 func TestARefusedSendCountsNoPointer(t *testing.T) {
 	runParallel(t)
