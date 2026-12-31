@@ -54,7 +54,7 @@ const joinLookupWait = 5 * time.Second
 // One deadline for the agent's round, not one for each call, is what a check
 // can read: a bound of 15 s for each call lets an agent owed two pointers
 // take 45 s, so a line can reach it 105 s after it was stored and R3's 90 s
-// carve-out does not hold. A bound of 15 s for the sends alone fails the
+// does not hold. A bound of 15 s for the sends alone fails the
 // same way for a reason of its own: a read that answers in 14 s would leave
 // two sends a second between them, and a slow but working Envoy would lose
 // the pointer to the next round. A send the deadline cuts keeps its flight,
@@ -1125,7 +1125,7 @@ func (r *JoinedAgents) settle() {
 // whose lines are stored now (liveMeeting). An agent hears the end of the
 // meeting it listened to before the first pointer of the next one, and in
 // the same round: a last pointer that was owed must not push a stored line
-// of the next meeting past the 75 s R3 gives it.
+// of the next meeting past the 90 s R3 gives it.
 //
 // A live range begins where the flight ends (sinceOf), so the pointers of a
 // join tile its meeting's lines whatever an answer did: a line is named
