@@ -278,6 +278,7 @@ type worldStore struct {
 	JoinedStore
 	f    *worldFaults
 	rec  *worldRecord
+	e    *worldEnvoy // told of each flight the roster writes (flightWritten)
 	gone *atomic.Bool
 }
 
@@ -356,7 +357,11 @@ func (s *worldStore) StoreJoinedAgentFlight(id int64, m string, flight storage.P
 	if err := s.refuse("StoreJoinedAgentFlight", id, m, flight); err != nil {
 		return false, err
 	}
-	return s.JoinedStore.StoreJoinedAgentFlight(id, m, flight)
+	stored, err := s.JoinedStore.StoreJoinedAgentFlight(id, m, flight)
+	if stored && err == nil {
+		s.e.flightWritten(worldFlight{id, m, flight.SinceMs, flight.ToMs, flight.Ended})
+	}
+	return stored, err
 }
 
 func (s *worldStore) LandJoinedAgentPointer(id int64, m string, since, to int64) (bool, error) {
@@ -469,14 +474,21 @@ type worldEnvoy struct {
 	rec *worldRecord
 	now func() time.Time
 
-	mu     sync.Mutex
-	live   map[string]bool
-	away   map[string][]awaySpan
-	left   map[string]bool // the agent's newest applied word is LEAVE
-	stored []*storedPointer
-	byKey  map[string]*storedPointer
-	hold   *heldSend
-	bad    []string // what the roster did that no roster may do, seen at a send
+	mu   sync.Mutex
+	live map[string]bool
+	away map[string][]awaySpan
+	left map[string]bool // the agent's newest applied word is LEAVE
+	// beats numbers the flight writes and the leaves in the order they
+	// happen. leftAt is the beat of each agent's leave while left holds it,
+	// and flights the beats of the flight writes of each pointer since its
+	// last send (send).
+	beats   uint64
+	leftAt  map[string]uint64
+	flights map[worldFlight][]uint64
+	stored  []*storedPointer
+	byKey   map[string]*storedPointer
+	hold    *heldSend
+	bad     []string // what the roster did that no roster may do, seen at a send
 	// goneRead is, for each agent, the number of the read (answers) that
 	// last answered it gone and last seen an hour or more before: the
 	// answer by which a round ends that agent's join (goneAt,
@@ -555,11 +567,40 @@ func (e *worldEnvoy) goneAnswers() uint64 {
 	return e.answers
 }
 
+// worldFlight is one pointer as the roster writes its flight: the row, the
+// meeting, the range and whether the join is over.
+type worldFlight struct {
+	join      int64
+	session   string
+	since, to int64
+	ended     bool
+}
+
+// flightWritten notes a flight the roster wrote, under its lock: the moment
+// the send of that pointer began.
+func (e *worldEnvoy) flightWritten(f worldFlight) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.beats++
+	e.flights[f] = append(e.flights[f], e.beats)
+}
+
 func (e *worldEnvoy) send(r *envoy.SendRequest) (envoy.SendResult, error) {
+	text := sentPointer{text: r.Message}
+	num := func(f string) int64 { n, _ := strconv.ParseInt(text.field(f), 10, 64); return n }
+	sent := storedPointer{key: r.IdempotencyKey, agent: r.Target, session: text.field("session"), since: num("since"), to: num("to_ms"), ended: text.field("ended") == "true"}
+	flight := worldFlight{joinOfKey(&sent), sent.session, sent.since, sent.to, sent.ended}
 	e.mu.Lock()
 	// R5 is judged by the agent's word when the send began: a pointer on its
-	// way when a LEAVE applies cannot be called back.
-	left := e.left[r.Target]
+	// way when a LEAVE applies cannot be called back. The send begins when
+	// the roster writes its flight under the roster's lock (beginFlight),
+	// not when this call takes Envoy's lock: the sender can wait between the
+	// two while a whole LEAVE applies (seed 435). So the send breaks R5 when
+	// its agent has left and no flight of this pointer was written since its
+	// last send, or the newest one came after the leave.
+	beats := e.flights[flight]
+	delete(e.flights, flight)
+	left := e.left[r.Target] && (len(beats) == 0 || beats[len(beats)-1] > e.leftAt[r.Target])
 	h := e.hold
 	held := h != nil && !h.taken && h.agent == r.Target
 	if held {
@@ -826,7 +867,7 @@ func (w *world) roster() *JoinedAgents { return w.rig.roster }
 // newRoster is a roster of a unit that has just started.
 func (w *world) newRoster() *JoinedAgents {
 	cfg := w.cfg
-	cfg.Store = &worldStore{JoinedStore: w.rig.store, f: w.f, rec: w.rec, gone: w.gone}
+	cfg.Store = &worldStore{JoinedStore: w.rig.store, f: w.f, rec: w.rec, e: w.e, gone: w.gone}
 	cfg.Envoy = &envoyLink{e: w.e, gone: w.gone}
 	return NewJoinedAgents(&cfg)
 }
@@ -962,6 +1003,7 @@ func (w *world) deliver(m worldMail) {
 	}
 	w.e.mu.Lock()
 	w.e.left[m.agent] = false
+	delete(w.e.leftAt, m.agent)
 	w.e.mu.Unlock()
 	w.dropDue(m.agent)
 	if old := w.joins[m.agent]; old != nil {
@@ -989,6 +1031,10 @@ func (w *world) deliver(m worldMail) {
 // leave applies a LEAVE of agent now: its joins end, and it is owed nothing.
 func (w *world) leave(agent string) {
 	w.e.mu.Lock()
+	if !w.e.left[agent] {
+		w.e.beats++
+		w.e.leftAt[agent] = w.e.beats
+	}
 	w.e.left[agent] = true
 	w.leaves = append(w.leaves, worldLeave{agent, w.clockNow()})
 	w.e.mu.Unlock()
@@ -2078,7 +2124,7 @@ func runWorld(t *testing.T, seed int) (problems, record []string, timeline strin
 	rig.clock.Advance(3 * time.Hour)
 	f := &worldFaults{seed: uint64(seed), made: map[string]uint64{}}
 	rec := &worldRecord{now: rig.clock.Now}
-	e := &worldEnvoy{f: f, rec: rec, now: rig.clock.Now, live: map[string]bool{}, away: map[string][]awaySpan{}, left: map[string]bool{}, goneRead: map[string]uint64{}, byKey: map[string]*storedPointer{}}
+	e := &worldEnvoy{f: f, rec: rec, now: rig.clock.Now, live: map[string]bool{}, away: map[string][]awaySpan{}, left: map[string]bool{}, leftAt: map[string]uint64{}, flights: map[worldFlight][]uint64{}, goneRead: map[string]uint64{}, byKey: map[string]*storedPointer{}}
 	w := &world{
 		t: t, seed: seed, rig: rig, f: f, rec: rec, e: e, rng: rng, gone: &atomic.Bool{},
 		byID: map[string]*worldMeeting{}, newest: map[string]uint64{}, joins: map[string]*worldJoin{}, past: map[string]*worldJoin{}, held: map[string]uint64{},
