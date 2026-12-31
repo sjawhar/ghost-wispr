@@ -749,6 +749,25 @@ def samplers_of(path):
     return found
 
 
+def driver_parent(what):
+    """This fake's parent, the driver that WHAT holds up or reads: os.getppid(), once /proc shows it
+    a bash that runs an accept-voice.sh and still this process's parent. Anything else is a fault
+    this fake raises on, never a process it signals: an orphan's parent is whichever process took
+    it in, and a subreaper that passes the signals it gets on to its session would pass a SIGCONT
+    sent to it on to every process there."""
+    parent = os.getppid()
+    try:
+        with open("/proc/%d/comm" % parent) as c:
+            comm = c.read().strip()
+        with open("/proc/%d/cmdline" % parent, "rb") as c:
+            argv = c.read().split(b"\0")
+    except OSError:
+        comm, argv = "gone", []
+    if comm != "bash" or not any(os.path.basename(arg) == b"accept-voice.sh" for arg in argv) or os.getppid() != parent:
+        raise RuntimeError("%s: this fake's parent %d (%s) is not the driver, so it holds up nothing" % (what, parent, comm))
+    return parent
+
+
 def stop():
     """As systemd stops the unit (systemd.kill(5)): SIGTERM and right after it SIGCONT, so that a
     stopped process can end too; SIGKILL once STOP_TIMEOUT has passed; then wait until the process
@@ -2328,7 +2347,7 @@ def arecord(args):
         if "arecord-slow-start" in SCENARIO:
             nap(1.5)
         if "arecord-freeze-8s" in SCENARIO:
-            frozen = [os.getppid()] + samplers_of(path)
+            frozen = [driver_parent("arecord-freeze-8s")] + samplers_of(path)
             for pid in frozen:
                 os.kill(pid, signal.SIGSTOP)
             log_to("arecord-froze", " ".join(map(str, frozen)))
@@ -2456,7 +2475,7 @@ def arecord(args):
                 if t >= cut["sound_end"]:
                     raise RuntimeError("arecord-terminal-stall: the loop came at %d, after the stopped speech's end at %d" % (t, cut["sound_end"]))
                 # The sampler is the driver's child that names this recording; only it is held.
-                parent = os.getppid()
+                parent = driver_parent("arecord-terminal-stall")
                 with open("/proc/%d/task/%d/children" % (parent, parent)) as children:
                     owned = children.read().split()
                 samplers = []
