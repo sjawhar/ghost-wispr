@@ -194,7 +194,7 @@ func TestNoRequestWritesTheStoreAfterTheStop(t *testing.T) {
 	}))
 	warnings := newWarningsRegistry()
 	refused := newRefusedCuts(store)
-	deletion, err := newAppDeleteRunner(store, cfgStore, manager, manager.RefineSession, manager.RefinesRecordings, manager.SummarizeSession, refused, warnings, discardLogger)
+	deletion, err := newAppDeleteRunner(store, cfgStore, manager, refused, warnings, discardLogger)
 	if err != nil {
 		t.Fatal(err)
 	}

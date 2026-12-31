@@ -13,6 +13,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/config"
+	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
@@ -93,11 +94,14 @@ func newSegmentDeleteRunner(r *segmentDeleteRunner) (*segmentDeleteRunner, error
 // newAppDeleteRunner makes the app's runner. Each action reads the
 // configuration as it is then: its audio directory, its Drive folder and the
 // batch transcription that checks a cut. Batch transcription has already
-// persisted the exact word spans, so deleting never creates a locator.
-func newAppDeleteRunner(store *storage.SQLiteStore, cfgStore *config.Store, background backgroundWork, refine func(context.Context, string, string, time.Time) error, refines func() bool, summarize func(context.Context, string, time.Time) error, refused *refusedCuts, warnings *warningsRegistry, logger *slog.Logger) (*segmentDeleteRunner, error) {
+// persisted the exact word spans, so deleting never creates a locator. The
+// session manager admits the runner's background work, refines and
+// summarizes, and says whether this unit refines a recording at all
+// (session.Manager.RefinesRecordings), which the runner reads at each Retry.
+func newAppDeleteRunner(store *storage.SQLiteStore, cfgStore *config.Store, manager *session.Manager, refused *refusedCuts, warnings *warningsRegistry, logger *slog.Logger) (*segmentDeleteRunner, error) {
 	return newSegmentDeleteRunner(&segmentDeleteRunner{
 		store:      store,
-		background: background,
+		background: manager,
 		audioDir:   func() string { return cfgStore.Get().AudioDir },
 		ensureRecordings: func(ctx context.Context, session storage.Session) (deletionRecordingSet, error) {
 			cfg := cfgStore.Get()
@@ -114,9 +118,9 @@ func newAppDeleteRunner(store *storage.SQLiteStore, cfgStore *config.Store, back
 		},
 		duration:  audio.Duration,
 		splice:    audio.Splice,
-		refine:    refine,
-		refines:   refines,
-		summarize: summarize,
+		refine:    manager.RefineSession,
+		refines:   manager.RefinesRecordings,
+		summarize: manager.SummarizeSession,
 		transcribeCut: func(ctx context.Context, model, path string) ([]transcribe.TimestampedWord, error) {
 			cfg := cfgStore.Get()
 			transcriber, err := makeBatchTranscriber(&cfg)
