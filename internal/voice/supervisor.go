@@ -1654,7 +1654,12 @@ func (l *Loop) flushSaidLocked(ex *loopExchange) {
 						}
 						l.mu.Lock()
 						for _, fragment := range fragments {
-							fragment.outcome = OutcomeUnknown
+							// Held words never played, whatever status the
+							// record could take: the said marks still count
+							// them unsaid.
+							if fragment.outcome != OutcomeHeld {
+								fragment.outcome = OutcomeUnknown
+							}
 							l.own = slices.DeleteFunc(l.own, func(words ownWords) bool { return words.speech == fragment.ownID })
 						}
 						l.unlock()
