@@ -155,10 +155,11 @@ type Call struct {
 	// each came; fragOutcome is each fragment's delivery, once decided.
 	speechFrags map[uint64][]saidFrag
 	fragOutcome map[string]voice.Outcome
-	// speechStarted is the speeches whose audio began on the speaker
-	// (SpeechStarted), speechEnd when each ended, and cutAt when the call
-	// cut each for Sami's words: what each played, for the echo check.
-	speechStarted map[uint64]bool
+	// speechStarted is where the audio of each speech that began on the
+	// speaker (SpeechStarted) began in its play order (Speaker.Position),
+	// speechEnd when each ended, and cutAt when the call cut each for Sami's
+	// words: what each played, for the echo check.
+	speechStarted map[uint64]int64
 	speechEnd     map[uint64]time.Time
 	cutAt         map[uint64]time.Time
 	// receipts is, for each speech, the queued writes whose receipt it says
@@ -234,7 +235,7 @@ func StartCall(ctx context.Context, cfg *CallConfig) (*Call, error) {
 		engineCuts: cfg.Voice.Engine() == config.VoiceEngineDGAgent,
 		speechText: map[uint64]string{}, speechFirst: map[uint64]time.Time{}, speechLast: map[uint64]time.Time{}, receipts: map[uint64][]string{},
 		speechFrags: map[uint64][]saidFrag{}, fragOutcome: map[string]voice.Outcome{},
-		speechStarted: map[uint64]bool{}, speechEnd: map[uint64]time.Time{}, cutAt: map[uint64]time.Time{},
+		speechStarted: map[uint64]int64{}, speechEnd: map[uint64]time.Time{}, cutAt: map[uint64]time.Time{},
 		flagged: map[uint64]bool{}, skipped: map[uint64]bool{}, fragments: map[string]string{}, fragmentAt: map[string]time.Time{}, logf: cfg.Logf}
 	if c.logf == nil {
 		c.logf = logf
@@ -367,9 +368,14 @@ func (c *Call) events() {
 		case voice.Delivered:
 			c.onDelivered(&e)
 		case voice.SpeechStarted:
+			// The stream took the speech's first frame before this came, so
+			// the place read here is that frame's or later: what the stream
+			// took since counts as before the speech, and fewer of its words
+			// count as played, never more.
+			began := c.speaker.Position().Queued
 			c.mu.Lock()
 			c.speaking, c.speech, c.voiceSince = true, e.Speech, true
-			c.speechStarted[e.Speech] = true
+			c.speechStarted[e.Speech] = began
 			first := !c.firstAudio
 			c.firstAudio = true
 			since := time.Since(c.lastHeardAt)
@@ -452,8 +458,9 @@ func (c *Call) onHeard(e *voice.TalkEvent) {
 	// judged echo is not Sami's, so it is not taken as his words for a
 	// write. Words whose audio never played are not compared: Sami saying
 	// them is no echo.
+	played := c.speaker.Position().Played
 	c.mu.Lock()
-	said := c.playedLocked(now)
+	said := c.playedLocked(now, played)
 	speaking, speech, cut := c.speaking, c.speech, c.cutSpeech
 	c.mu.Unlock()
 	// A negation the voice did not say before the same word ("don't
@@ -479,48 +486,72 @@ func (c *Call) onHeard(e *voice.TalkEvent) {
 	// Sami talks over the voice: the engine yields by itself (GPT-Live) or
 	// cuts its reply (Deepgram's UserStartedSpeaking); what the Output still
 	// holds of the speech is taken back too, at once, and the page flushes.
+	// A Write the paused page holds does not keep the mixer from it: the
+	// cancel frees that Write (Speaker.Interrupt).
 	if speaking && speech != cut {
 		c.mu.Lock()
 		c.cutSpeech = speech
 		c.cutAt[speech] = now
 		c.mu.Unlock()
 		c.out.Cancel(audio.InputVoice)
-		// A Write the paused page holds would keep the mixer from the cancel:
-		// the speaker drops what it is given until the page flushes.
-		c.speaker.Cut()
 		c.cfg.Audit.Write("", "barge_in", map[string]any{"speech": speech, "text": text})
 	}
 }
 
 // playedLocked is what the voice played that heard words can be the echo
-// of now: each speech whose audio began on the speaker (SpeechStarted),
-// while it plays and for echoWindow after it ended or after its words came,
-// whichever is later; of each, only the words that came before the call
-// cut it for Sami (barge-in) and that were not held back; and what the
-// page itself said (Announced). Words of a speech whose audio never began,
-// or that came after its cut, never played. A speech's fragments join as
-// the engine split them (a word can be two fragments), speeches with a
-// space. c.mu is held.
-func (c *Call) playedLocked(now time.Time) string {
+// of now, with the page at played in the speaker's play order
+// (Speaker.Position). Of each speech whose audio began on the speaker
+// (SpeechStarted), while it plays and for echoWindow after it ended or
+// after its words came, whichever is later, it holds the words that came
+// before the call cut it for Sami (barge-in) and that were not held back:
+// each fragment the engine confirmed played, whole, and of the others,
+// undecided or unknown, only the words that the speech's audio played so
+// far can hold (echoRunes), counted from the start of the speech's text.
+// That audio runs from where the speech began to played, or to where a
+// later speech began: a flush gives the places of what it took back to
+// what comes after, so a later start can lie before an earlier one. It
+// holds too what the page itself said (Announced). Words of a speech whose
+// audio never began, that came after its cut, or that its played audio
+// cannot hold never played. A speech's fragments join as the engine split
+// them (a word can be two fragments), speeches with a space. c.mu is held.
+func (c *Call) playedLocked(now time.Time, played int64) string {
+	starts := slices.Sorted(maps.Keys(c.speechStarted))
+	until := make(map[uint64]int64, len(starts))
+	bound := played
+	for i := len(starts) - 1; i >= 0; i-- {
+		until[starts[i]] = bound
+		bound = min(bound, c.speechStarted[starts[i]])
+	}
 	var parts []string
 	for _, s := range slices.Sorted(maps.Keys(c.speechFrags)) {
-		if !c.speechStarted[s] {
+		start, started := c.speechStarted[s]
+		if !started {
 			continue
 		}
+		room := echoRunes(until[s] - start)
 		playing := c.speaking && s == c.speech
 		end, ended := c.speechEnd[s]
 		cutAt, cut := c.cutAt[s]
 		var b strings.Builder
 		for _, f := range c.speechFrags[s] {
+			heard, left := echoPrefix(f.text, room)
+			room = left
 			at := f.at
 			if ended && end.After(at) {
 				at = end
 			}
-			if cut && f.at.After(cutAt) || c.fragOutcome[f.key] == voice.OutcomeHeld || !playing && now.Sub(at) > echoWindow {
+			outcome := c.fragOutcome[f.key]
+			switch {
+			case cut && f.at.After(cutAt) || outcome == voice.OutcomeHeld || !playing && now.Sub(at) > echoWindow:
 				b.WriteByte(' ')
-				continue
+			case outcome == voice.OutcomeConfirmed:
+				b.WriteString(f.text)
+			default:
+				b.WriteString(heard)
+				if len(heard) < len(f.text) {
+					b.WriteByte(' ')
+				}
 			}
-			b.WriteString(f.text)
 		}
 		parts = append(parts, b.String())
 	}
@@ -550,7 +581,7 @@ func (c *Call) pruneLocked(s uint64) {
 			delete(c.speechFrags, x)
 		}
 	}
-	maps.DeleteFunc(c.speechStarted, func(x uint64, _ bool) bool { return old(x) })
+	maps.DeleteFunc(c.speechStarted, func(x uint64, _ int64) bool { return old(x) })
 	maps.DeleteFunc(c.speechEnd, func(x uint64, _ time.Time) bool { return old(x) })
 	maps.DeleteFunc(c.cutAt, func(x uint64, _ time.Time) bool { return old(x) })
 }

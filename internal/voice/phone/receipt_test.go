@@ -274,7 +274,7 @@ func TestAnEngineCutReachesAPausedPage(t *testing.T) {
 			go func() {
 				_ = out.Begin(audio.InputVoice, nil).WriteAll(ctx, pcm, audio.AudioFormat{SampleRate: SpeakerRate, Channels: 1, Encoding: audio.EncodingPCM16})
 			}()
-			limit := s.hold + int64(speakerPauseAhead)*SpeakerRate/int64(time.Second)
+			limit := s.hold
 			waitFor(t, "the mixer to fill the paused page", func() bool {
 				s.mu.Lock()
 				defer s.mu.Unlock()
@@ -334,7 +334,8 @@ func TestAnEngineCutReachesAPausedPage(t *testing.T) {
 // "Don't close the tab. Approve the rollout option now." was dropped), or
 // if words the voice never played (text of a speech whose audio never
 // began) are compared at all. The controls: the voice's own words, played,
-// are still its echo, the negation included.
+// are still its echo, the negation included, with the page playing its
+// audio (playAudio): words its played audio cannot hold are not compared.
 func TestEchoIsOnlyOfWhatTheVoicePlayedAsItSaidIt(t *testing.T) {
 	said := "Don't close the tab. Approve the rollout option now."
 	if echo, share := echoOf("Don't approve the rollout option now.", said); echo {
@@ -344,8 +345,9 @@ func TestEchoIsOnlyOfWhatTheVoicePlayedAsItSaidIt(t *testing.T) {
 		t.Errorf("control: echoOf(the voice's own words) = not echo at %.2f", share)
 	}
 	c, conv, _ := rcptCall(t, 5*time.Second)
-	conv.events <- voice.TalkEvent{Kind: voice.SpeechStarted, Speech: 1}
+	playStart(t, c, conv, 1)
 	rcptSaid(conv, 1, "e1", said)
+	playAudio(t, c, 3*time.Second, true)
 	if !rcptEchoed(t, c, conv, "Don't close the tab, approve the rollout option now.") {
 		t.Error("control: the voice's own words, as it plays them, were taken as Sami's")
 	}
@@ -360,8 +362,9 @@ func TestEchoIsOnlyOfWhatTheVoicePlayedAsItSaidIt(t *testing.T) {
 		t.Error("Sami's words were taken for the echo of text the voice never played")
 	}
 	// The control: a speech that played and ended just now.
-	conv.events <- voice.TalkEvent{Kind: voice.SpeechStarted, Speech: 3}
+	playStart(t, c, conv, 3)
 	rcptSaid(conv, 3, "e3", "Keep it one more quarter.")
+	playAudio(t, c, 1500*time.Millisecond, true)
 	conv.events <- voice.TalkEvent{Kind: voice.SpeechEnded, Speech: 3}
 	if !rcptEchoed(t, c, conv, "keep it one more quarter") {
 		t.Error("control: the echo of a speech that played just now was taken as Sami's")
@@ -510,7 +513,7 @@ func TestAnEngineCutOfThePlayingSpeechFlushesAPausedPage(t *testing.T) {
 			go func() {
 				_ = pb.WriteAll(ctx, pcm, audio.AudioFormat{SampleRate: SpeakerRate, Channels: 1, Encoding: audio.EncodingPCM16})
 			}()
-			limit := s.hold + int64(speakerPauseAhead)*SpeakerRate/int64(time.Second)
+			limit := s.hold
 			waitFor(t, "the mixer to fill the paused page", func() bool {
 				s.mu.Lock()
 				defer s.mu.Unlock()

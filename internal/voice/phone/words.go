@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -274,6 +276,49 @@ func newNegation(heard, said string) bool {
 func echoOf(heard, said string) (echo bool, share float64) {
 	share, words := echoShare(heard, said)
 	return words >= 2 && share >= echoAt && !newNegation(heard, said), share
+}
+
+// echoRunesPerSecond is how fast the voices speak, in characters of their
+// text a second, at the quick end (about 180 words a minute): the words of
+// a speech past what its audio played so far holds at this rate have not
+// played, so they are not compared for its echo.
+const echoRunesPerSecond = 18
+
+// echoReportLag is how much more than its last report the page may have
+// played: it reports every 50 ms, over the network.
+const echoReportLag = 250 * time.Millisecond
+
+// echoRunes is how many characters of a speech's text frames of its audio,
+// played, can hold.
+func echoRunes(frames int64) int {
+	played := time.Duration(max(frames, 0)) * time.Second / SpeakerRate
+	return int((played + echoReportLag).Seconds() * echoRunesPerSecond)
+}
+
+// echoPrefix is the words of text that begin within its first n
+// characters (all of a word that n cuts), and n less the characters text
+// has: what is left of n for the text that follows it.
+func echoPrefix(text string, n int) (prefix string, left int) {
+	runes := utf8.RuneCountInString(text)
+	left = n - runes
+	switch {
+	case n <= 0:
+		return "", left
+	case n >= runes:
+		return text, left
+	}
+	i := 0
+	for at := range text {
+		if i == n {
+			end := strings.IndexFunc(text[at:], unicode.IsSpace)
+			if end < 0 {
+				return text, left
+			}
+			return text[:at+end], left
+		}
+		i++
+	}
+	return text, left
 }
 
 // targetInfo is what a write acts on, as intent holds it against Sami's
