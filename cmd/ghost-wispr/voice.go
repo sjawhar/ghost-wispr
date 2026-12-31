@@ -574,22 +574,27 @@ func meetingPhaseOf(phase session.Phase) voice.MeetingPhase {
 }
 
 // joinedMeeting is the one read of the recorder's meeting the roster makes:
-// the current session and its phase, under one hold of the manager's lock.
-// The roster asks that phase its own two questions (voice.joinTarget,
-// voice.liveMeeting): which meeting a JOIN made now binds to, and which
-// meeting's lines are stored now. Neither is the plain "a session is
-// current": an end under way holds its session until it is cleared, and an
-// end that failed after it stored the close time goes on recording.
-func joinedMeeting(manager joinedManager) func() (string, voice.MeetingPhase) {
-	return func() (string, voice.MeetingPhase) {
-		id, phase := manager.MeetingPhase()
-		return id, meetingPhaseOf(phase)
+// the current session, its phase and, while an end runs, the time that end
+// ends the session at, under one hold of the manager's lock. The roster asks
+// that phase its own two questions (voice.joinTarget, voice.liveMeeting):
+// which meeting a JOIN made now binds to, and which meeting's lines are
+// stored now. Neither is the plain "a session is current": an end under way
+// holds its session until it is cleared, and an end that failed after it
+// stored the close time goes on recording. The end's time tells a waiting
+// join made before the end from one made after it, which the store cannot
+// for a moment after the claim (voice, bindWaitingThroughEndLocked).
+func joinedMeeting(manager interface {
+	MeetingPhase() (sessionID string, phase session.Phase, endsAt time.Time)
+}) func() (string, voice.MeetingPhase, time.Time) {
+	return func() (string, voice.MeetingPhase, time.Time) {
+		id, phase, endsAt := manager.MeetingPhase()
+		return id, meetingPhaseOf(phase), endsAt
 	}
 }
 
 // joinedManager is the recorder's manager as the roster is wired to it.
 type joinedManager interface {
-	MeetingPhase() (sessionID string, phase session.Phase)
+	MeetingPhase() (sessionID string, phase session.Phase, endsAt time.Time)
 	EarliestPendingAppend() time.Time
 	SetSessionSealedHook(hook func(sessionID string) error)
 	Go(f func(ctx context.Context))
