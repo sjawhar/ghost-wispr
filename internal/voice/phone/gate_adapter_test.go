@@ -13,7 +13,7 @@ import (
 // page's report of the last loud audio of that speech.
 
 // gateState is nothing on this call.
-type gateState struct{}
+type gateState struct{} //nolint:unused // the class tests' call embeds it; this call keeps no state in it
 
 // gateOpen builds a case's call.
 func gateOpen(t *testing.T, g *gateCall) {

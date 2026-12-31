@@ -69,7 +69,7 @@ type gateCall struct {
 	// how many were sent; frame n is captured at n × 20 ms on the page
 	// clock.
 	sending, sent atomic.Int64
-	gateState
+	gateState     //nolint:unused // the adapter's state of its call: none on the code before round 9
 
 	mu      sync.Mutex
 	spans   []gateSpan
