@@ -18,9 +18,11 @@ import (
 
 // registerSessionDeleteRoute registers DELETE /api/sessions/{id}: it deletes
 // the session and the sessions merged into it, with their audio
-// (deleteSessionErasingAudio), then tells every connected web client which
-// sessions are gone (Hub.BroadcastSessionDeleted) and runs
-// controls.OnSessionDeleted. It refuses an active session.
+// (deleteSessionErasingAudio), writes the journal line that says who asked
+// for each row the delete removed (storage.LogSessionDeletedBy), then tells
+// every connected web client which sessions are gone
+// (Hub.BroadcastSessionDeleted) and runs controls.OnSessionDeleted. It
+// refuses an active session.
 func registerSessionDeleteRoute(mux routeMux, store SessionStore, controls *ControlHooks, hub *Hub, audioDir func() string) {
 	mux.HandleFunc("DELETE /api/sessions/{id}", func(w http.ResponseWriter, r *http.Request) {
 		sessionID := r.PathValue("id")
@@ -44,6 +46,11 @@ func registerSessionDeleteRoute(mux routeMux, store SessionStore, controls *Cont
 		}
 
 		err = deleteSessionErasingAudio(store, sessionID, audioDir(), controls.RefreshRawEraseWarnings, controls.HoldSessionAudio, controls.GoStoreWork, func(sessionIDs []string) {
+			caller, ok := PrincipalFrom(r.Context())
+			if !ok { // outside the authorizer, which HandlerWithLogger wraps every route in
+				caller = unknownPrincipal
+			}
+			storage.LogSessionDeletedBy(caller.Kind, caller.Name, sessionIDs)
 			if hub != nil {
 				hub.BroadcastSessionDeleted(sessionIDs[0], sessionIDs[1:])
 			}
