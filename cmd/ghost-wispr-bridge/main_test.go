@@ -322,7 +322,7 @@ func TestTheWebhookServerStopsWithTheService(t *testing.T) {
 		}, "the webhook waiting on its delivery")
 		began := momentNow()
 		stop()
-		if d := momentNow().after(t, began); d > 2*time.Second {
+		if d := momentNow().after(t, began, 2*time.Second); d > 2*time.Second {
 			t.Fatalf("the webhook server took %v to stop with a webhook waiting", d)
 		}
 		if code := clockRecv(t, answered, 5*time.Second, "the waiting webhook's answer after the service stopped"); code != http.StatusServiceUnavailable {

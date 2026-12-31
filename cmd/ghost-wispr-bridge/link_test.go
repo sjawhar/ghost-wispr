@@ -825,7 +825,7 @@ func TestTheLinkReadsAtMost64KiB(t *testing.T) {
 			t.Fatalf("after a message of 64 KiB and 1 byte the Pi read %q, %v; want the close 1009", data, err)
 		}
 		clockWaitFor(t, func() bool { return !l.Up() }, "the link down after a message over 64 KiB")
-		if took := momentNow().after(t, began); took >= 700*time.Millisecond {
+		if took := momentNow().after(t, began, 700*time.Millisecond); took >= 700*time.Millisecond {
 			t.Fatalf("the link was down %v after a message over 64 KiB; want it at once, before the 750 ms of the Pi's silence", took)
 		}
 	})
@@ -874,7 +874,7 @@ func TestADeadLinkCountsDownWithin750ms(t *testing.T) {
 		}
 		last := momentNow()
 		clockWaitFor(t, func() bool { return !l.Up() }, "the link down after the Pi's silence")
-		silence := momentNow().after(t, last)
+		silence := momentNow().after(t, last, 1500*time.Millisecond)
 		if silence < 700*time.Millisecond || silence > 1500*time.Millisecond {
 			t.Fatalf("the link went down %v after the Pi's last message, want 750 ms", silence)
 		}
@@ -922,7 +922,7 @@ func TestADeadLinkCountsDownWithin750ms(t *testing.T) {
 		clockWaitFor(t, func() bool { return !l.Up() }, "the link down after the Pi's connection died")
 		// The Pi's last message reached the bridge at most one ping, 100 ms,
 		// before the freeze.
-		if gone := momentNow().after(t, frozen); gone < 600*time.Millisecond || gone > 1500*time.Millisecond {
+		if gone := momentNow().after(t, frozen, 1500*time.Millisecond); gone < 600*time.Millisecond || gone > 1500*time.Millisecond {
 			t.Fatalf("the link went down %v after the Pi's connection died, want within 750 ms of its last message", gone)
 		}
 		linkWaitDownLine(t, logs)
@@ -1345,9 +1345,9 @@ func TestAControlAfterAFullFrameQueueStopsNoPong(t *testing.T) {
 		}
 		linkNoMessage(t, l)
 		// The frames wait on their own channel, the oldest first; those past its
-		// room were dropped.
-		if n := len(l.Frames()); n != linkFrameQueue {
-			t.Fatalf("frames waiting = %d, want the %d the channel holds", n, linkFrameQueue)
+		// room, 1.28 s of a stream, were dropped.
+		if n := len(l.Frames()); n != 64 {
+			t.Fatalf("frames waiting = %d, want the 64 the channel holds", n)
 		}
 		if f := <-l.Frames(); f.Stream != call.StreamOffice || f.Seq != 0 {
 			t.Fatalf("the first frame waiting = stream %d seq %d, want the office stream's frame 0", f.Stream, f.Seq)
@@ -1437,8 +1437,8 @@ func TestEachLinkUpRaisesGenerationBeforeItsHello(t *testing.T) {
 		c1.send(t, call.Control{Type: call.TypeHello, Hello: linkPiHello(call.BuildRelease, 1)})
 		stop1 := c1.keepAlive()
 		defer stop1()
-		h.b.onLink(h.ctx, linkRecv(t, l))
-		h.settle()
+		up := linkRecv(t, l)
+		h.turn(func() { h.b.onLink(h.ctx, up) })
 		if got := linkNextNotPong(t, c1); got.Type != call.TypeHello {
 			t.Fatalf("link-up 1's first message = %+v, want the bridge's hello", got)
 		}
@@ -1464,8 +1464,8 @@ func TestEachLinkUpRaisesGenerationBeforeItsHello(t *testing.T) {
 				n, owes())
 		}
 
-		h.b.onLink(h.ctx, linkRecv(t, l))
-		h.settle()
+		up = linkRecv(t, l)
+		h.turn(func() { h.b.onLink(h.ctx, up) })
 		if got := linkNextNotPong(t, c2); got.Type != call.TypeHello {
 			t.Fatalf("link-up 2's first message = %+v, want the bridge's hello", got)
 		}

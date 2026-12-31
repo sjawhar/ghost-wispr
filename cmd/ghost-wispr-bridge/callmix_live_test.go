@@ -136,7 +136,7 @@ func (p *livePi) longestSilence(t *testing.T, from time.Time) (time.Duration, ti
 	longest, at := time.Duration(0), from
 	for i, e := range got[1:] {
 		last := got[i]
-		if d := e.after(t, last.moment); d > longest {
+		if d := e.after(t, last.moment, livePiSilence); d > longest {
 			longest, at = d, last.at
 		}
 	}
@@ -411,7 +411,7 @@ func TestTheCallMixKeepsItsCadenceThroughAGapInAttendeesAudio(t *testing.T) {
 		if n, silent := r.side.mixFrames(gapTo.at.Add(200*time.Millisecond), end); n == 0 || silent == n {
 			t.Fatalf("frames after Attendee's audio came back = %d, %d of them silence; want its audio", n, silent)
 		}
-		if d := r.side.lastAudio(gapFrom.at, gapTo.at).after(t, gapFrom); d >= 200*time.Millisecond {
+		if d := r.side.lastAudio(gapFrom.at, gapTo.at).after(t, gapFrom, 200*time.Millisecond); d >= 200*time.Millisecond {
 			t.Fatalf("the last of Attendee's audio came %v after it stopped, want less than 200ms", d)
 		}
 	})
@@ -455,7 +455,7 @@ func TestALinkUpWhileTheLoopIsHeldKeepsTheCallMixCadence(t *testing.T) {
 				t.Fatalf("the hold ended before %s: the test cannot show the link-up during it", what)
 			default:
 			}
-			if d := momentNow().after(t, heldAt); d >= 5*time.Second {
+			if d := momentNow().after(t, heldAt, 5*time.Second); d >= 5*time.Second {
 				t.Fatalf("%s came %v into the hold of 5s: the test cannot show the link-up during it", what, d)
 			}
 		}

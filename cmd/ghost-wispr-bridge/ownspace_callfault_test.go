@@ -810,7 +810,7 @@ func TestTheTestBridgeMakesKeepsAndEndsItsOwnSpace(t *testing.T) {
 		meet := newOwnSpaceMeet(t, -1)
 		began := momentNow()
 		_, reads := endsUnknown(t, meet)
-		if took := momentNow().after(t, began); took >= 5*time.Second {
+		if took := momentNow().after(t, began, 5*time.Second); took >= 5*time.Second {
 			t.Fatalf("the reads took %v in all; the last one has the 5 s that are left of the 60", took)
 		}
 		if got, want := meet.readTimes(end), secs(0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55); !slices.Equal(got, want) {

@@ -255,7 +255,8 @@ func TestEachRefusedWebhookNamesItsReasonInTheMessage(t *testing.T) {
 	for _, c := range []struct {
 		reason, body, signature string
 	}{
-		{"body", sentinel + strings.Repeat("x", webhookBodyLimit), "x"},
+		{"body", sentinel + strings.Repeat("x", 1<<20+1-len(sentinel)), "x"}, // 1 MiB and a byte
+		{"signature", sentinel + strings.Repeat("x", 1<<20-len(sentinel)), "x"},
 		{"signature", `{"message":"` + sentinel + `"}`, sign("another body")},
 		{"envelope", noKey, sign(noKey)},
 	} {

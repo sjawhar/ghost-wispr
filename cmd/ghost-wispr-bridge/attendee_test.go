@@ -290,7 +290,7 @@ func TestDeleteDataRetriesUntilAttendeeAccepts(t *testing.T) {
 			if want := []time.Duration{0, 5 * time.Second, 10 * time.Second}; !slices.Equal(tries, want) {
 				t.Fatalf("Attendee got delete_data at %v, want it at %v", tries, want)
 			}
-			if own := momentNow().after(t, from) - 12*time.Second; own >= 200*time.Millisecond {
+			if own := momentNow().after(t, from, 12*time.Second+200*time.Millisecond) - 12*time.Second; own >= 200*time.Millisecond {
 				t.Fatalf("DeleteData's three tries computed or were in system calls for %v; want less than 200ms", own)
 			}
 		})

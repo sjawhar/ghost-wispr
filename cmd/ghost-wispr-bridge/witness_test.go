@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -214,13 +215,31 @@ func momentNow() moment { return moment{at: time.Now(), host: hostClock()} }
 // limit that a test in a bubble holds the bridge to, and that a wait alone does
 // not reach exactly, is on this time: on the bubble's clock a bridge that waits
 // 600 ms and is then 160 ms in a system call would keep a limit of 750 ms.
-func (m moment) after(t testing.TB, from moment) time.Duration {
+//
+// limit is what the test holds that time to. The host can take a CPU from one
+// thread while the bridge is in a system call on another, which goes on all the
+// same, and the witness cannot tell that from outside. So a time that is within
+// the limit only by what the host took says nothing, and the bubble goes again
+// (bubbleTries).
+func (m moment) after(t testing.TB, from moment, limit time.Duration) time.Duration {
 	t.Helper()
-	return m.at.Sub(from.at) + busyFor(t, from.host, m.host)
+	took := m.at.Sub(from.at) + busyFor(t, from.host, m.host)
+	if took <= limit && m.at.Sub(from.at)+m.host-from.host > limit {
+		unsure(t)
+	}
+	return took
 }
 
-// bubbles holds the tests that run in a bubble now.
+// bubbles holds the tests that run in a bubble now, each with its *atomic.Bool:
+// the run says nothing of a limit (unsure).
 var bubbles sync.Map
+
+// unsure marks the run of t's bubble as one that says nothing of a limit.
+func unsure(t testing.TB) {
+	if b, ok := bubbles.Load(t); ok {
+		b.(*atomic.Bool).Store(true)
+	}
+}
 
 // tookOver tells whether more than limit went by since from (after), and how
 // much. It is false outside a bubble, where the clock itself counts all. It asks
@@ -231,7 +250,7 @@ func tookOver(t testing.TB, from moment, limit time.Duration) (time.Duration, bo
 	if _, ok := bubbles.Load(t); !ok || now.at.Sub(from.at)+now.host-from.host <= limit {
 		return 0, false
 	}
-	took := now.after(t, from)
+	took := now.after(t, from, limit)
 	return took, took > limit
 }
 
@@ -651,6 +670,8 @@ const (
 	// clock moving, so a test whose goroutines all wait for ever is found out
 	// only once the watch has ended.
 	bubbleWatched = time.Hour
+	// bubbleTries is how often a bubble runs while each run is unsure.
+	bubbleTries = 5
 )
 
 // bubbleMark is one reading of a bubble's clock, from its start, and of the
@@ -716,11 +737,25 @@ func bubble(t *testing.T, f func(t *testing.T)) {
 	bubbleWithin(t, bubbleLate, f)
 }
 
-// bubbleWithin is bubble with a limit of its own in place of bubbleLate.
+// bubbleWithin is bubble with a limit of its own in place of bubbleLate. It runs
+// f again, bubbleTries times at most, while f passes and only what the host took
+// kept a time in it within its limit.
 func bubbleWithin(t *testing.T, limit time.Duration, f func(t *testing.T)) {
 	t.Helper()
+	for try := 1; bubbleOnce(t, limit, f) && !t.Failed(); try++ {
+		if try == bubbleTries {
+			t.Logf("in each of %d runs the host took so much time that a bridge just over a limit could have passed", try)
+			return
+		}
+	}
+}
+
+// bubbleOnce is one run of a bubble. It tells whether the run is unsure.
+func bubbleOnce(t *testing.T, limit time.Duration, f func(t *testing.T)) bool {
+	t.Helper()
+	var again atomic.Bool
 	synctest.Test(t, func(t *testing.T) {
-		bubbles.Store(t, true)
+		bubbles.Store(t, &again)
 		time.Sleep(time.Until(bubbleStart))
 		quit, done := make(chan struct{}), make(chan struct{})
 		began := time.Now()
@@ -739,11 +774,14 @@ func bubbleWithin(t *testing.T, limit time.Duration, f func(t *testing.T)) {
 		}()
 		// This cleanup is the first, so it runs after all of f's.
 		t.Cleanup(func() {
-			bubbles.Delete(t)
 			close(quit)
 			<-done
 			look()
 			late, at := fellBehind(marks, limit, func(from, to time.Duration) time.Duration { return busyFor(t, from, to) })
+			if all, _ := fellBehind(marks, limit, func(from, to time.Duration) time.Duration { return to - from }); late < limit && all >= limit {
+				unsure(t)
+			}
+			bubbles.Delete(t)
 			if late >= limit {
 				t.Errorf("%v into the test, its goroutines were %v behind the bubble's clock, as they computed or were in system calls for longer than it went on; want less than %v",
 					at, late, limit)
@@ -760,6 +798,7 @@ func bubbleWithin(t *testing.T, limit time.Duration, f func(t *testing.T)) {
 		})
 		f(t)
 	})
+	return again.Load()
 }
 
 // runInBubble runs f as a subtest in a testing/synctest bubble. f runs no
@@ -783,7 +822,7 @@ func TestALimitInABubbleCountsSystemCalls(t *testing.T) {
 			time.Sleep(wait)
 			sleepThread(call)
 			_, over := tookOver(t, from, limit)
-			took = append(took, momentNow().after(t, from))
+			took = append(took, momentNow().after(t, from, limit))
 			if over && took[len(took)-1] >= limit {
 				return
 			}
@@ -791,6 +830,44 @@ func TestALimitInABubbleCountsSystemCalls(t *testing.T) {
 		}
 		t.Fatalf("a wait of %v and a system call of %v took %v, each time; want more than %v", wait, call, took, limit)
 	})
+}
+
+// TestABubbleGoesAgainWhileOnlyTheHostsShareKeepsALimit holds that a run in
+// which a time was within its limit only by what the host took does not count
+// for the bridge, and that a time far from its limit asks for no other run. The
+// test's own wait for the witness counts for the host, so the test can make one.
+func TestABubbleGoesAgainWhileOnlyTheHostsShareKeepsALimit(t *testing.T) {
+	const wait, asking = 80 * time.Millisecond, 60 * time.Millisecond
+	for _, tc := range []struct {
+		name  string
+		limit time.Duration
+		again bool
+	}{
+		{"the time passes the limit but for the host's share", wait + asking - 5*time.Millisecond, true},
+		{"the limit is far", time.Hour, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runs := 0
+			bubble(t, func(t *testing.T) {
+				runs++
+				from := momentNow()
+				time.Sleep(wait)
+				for hostClock()-from.host < asking {
+					hostTook(t, from.host, hostClock())
+				}
+				if took := momentNow().after(t, from, tc.limit); took > tc.limit {
+					t.Fatalf("a wait of %v, and %v of asking the witness, took %v; want less than %v, as the asking counts for the host", wait, asking, took, tc.limit)
+				}
+				b, _ := bubbles.Load(t)
+				if again := b.(*atomic.Bool).Load(); again != tc.again {
+					t.Fatalf("the run asks for another: %v, want %v", again, tc.again)
+				}
+			})
+			if tc.again && runs != bubbleTries {
+				t.Fatalf("the bubble ran %d times, want %d", runs, bubbleTries)
+			}
+		})
+	}
 }
 
 // TestTheWitnessKnowsWhatARunnableThreadLacks holds what the witness makes of a

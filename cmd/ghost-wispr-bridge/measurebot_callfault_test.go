@@ -834,7 +834,7 @@ func TestTheMeasuringBotKeepsTimeWhileEachStepBlocks(t *testing.T) {
 		t.Helper()
 		began := momentNow()
 		clockWaitFor(t, func() bool { return len(api.callsOf("Leave")) > 0 }, "the leave at the end time, with the clock held there")
-		if took := momentNow().after(t, began); took > time.Second {
+		if took := momentNow().after(t, began, time.Second); took > time.Second {
 			t.Fatalf("the leave came %v after the clock reached the end time: a step of the call is not bounded by the end time", took)
 		}
 		if left := api.callsOf("Leave"); len(left) != 1 || left[0].ID != id || !left[0].At.Equal(end) {

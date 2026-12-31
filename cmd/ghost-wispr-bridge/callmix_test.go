@@ -194,8 +194,9 @@ func TestTheCallMixGoesToThePiOnlyAfterTheChatCheckInEveryState(t *testing.T) {
 		{State: "closed", PauseSource: "office_close"},
 		{State: "recording", PauseSource: "none", HearsRoom: true},
 	} {
-		h.b.onLink(h.ctx, call.Message{Control: &call.Control{Type: call.TypeState, State: &st}})
-		h.settle()
+		h.turn(func() {
+			h.b.onLink(h.ctx, call.Message{Control: &call.Control{Type: call.TypeState, State: &st}})
+		})
 		mixFeed(h, mixChunk(nonce, 8, 480, t0.Add(time.Second)))
 		frames = h.link.sentFrames()
 		if f := frames[len(frames)-1]; len(frames) != 3+i || f.Seq != uint32(2+i) || !mixSamples(&f, 8) {
@@ -363,7 +364,7 @@ func TestTheCallMixDoesNotWaitOnALoopHeld5sByAChatPost(t *testing.T) {
 		times = append(times, releasedAt)
 		var gap time.Duration
 		for i := 1; i < len(times); i++ {
-			gap = max(gap, times[i].after(t, times[i-1]))
+			gap = max(gap, times[i].after(t, times[i-1], 250*time.Millisecond))
 		}
 		if n := len(times) - 2; gap >= 250*time.Millisecond || n < 200 {
 			t.Fatalf("while the loop waited %v on a chat post, the Pi got %d frames of the call mix, the longest gap %v; want one every 20 ms, no gap of 250 ms",

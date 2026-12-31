@@ -265,7 +265,7 @@ func TestTheBridgeLogsItsInstanceAtStart(t *testing.T) {
 		clockWaitFor(t, func() bool {
 			return len(api.callsOf("Bots")) == 1 || strings.Contains(logs.String(), "RUN-SPEC-REFUSED")
 		}, "the bridge's read of Attendee's bots, or its refusal of the run spec")
-		if d := momentNow().after(t, began); d >= 5*time.Second {
+		if d := momentNow().after(t, began, 5*time.Second); d >= 5*time.Second {
 			t.Fatalf("the bridge's start took %v; the read of its instance's id has 5s of the machine's clock", d)
 		}
 		cancel()
@@ -549,6 +549,26 @@ func botLifeNoSentinel(t *testing.T, stdout, stderr *botLogs, want ...string) {
 	}
 	if s := stderr.String(); strings.Contains(s, botLifeSentinel) {
 		t.Errorf("stderr holds the error's text: %s", s)
+	}
+}
+
+// The spec, "Deletion": the bridge reads the bot every 30 s during a call, so
+// it sees within 30 s that the bot ended when Attendee's webhook is lost.
+func TestTheBridgeReadsTheBotEach30sInACall(t *testing.T) {
+	h := newBotHarness(t, botCalEvent("ev1", botT0.Add(2*time.Minute), botT0.Add(32*time.Minute)))
+	h.start()
+	h.linkUp(botPiHello(botTexts()))
+	h.inCall()
+	before := len(h.api.callsOf("Bot"))
+	h.advance(2*time.Minute + time.Second)
+	reads := h.api.callsOf("Bot")[before:]
+	if len(reads) != 4 {
+		t.Fatalf("reads of the bot in 2 min of a call: %+v, want 4", reads)
+	}
+	for i, r := range reads[1:] {
+		if d := r.At.Sub(reads[i].At); d != 30*time.Second {
+			t.Fatalf("read %d of the bot came %v after the last, want 30 s", i+2, d)
+		}
 	}
 }
 

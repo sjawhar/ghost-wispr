@@ -850,8 +850,7 @@ func TestAnOwedBusyIsNotConfirmedOnALinkUpWhoseHelloWaits(t *testing.T) {
 					t.Errorf("B's record after a tick before the new link's hello = %+v, want the busy still owed", got)
 				}
 			}
-			h.b.onLink(h.ctx, *m)
-			h.settle()
+			h.turn(func() { h.b.onLink(h.ctx, *m) })
 			if n := len(h.link.sentOf(call.TypeBusy)); n != 2 {
 				t.Fatalf("busy sent %d times after the new link's hello, want twice: the dropped link may have lost it; B's record %+v", n, h.cal.event("evB").Pending)
 			}
