@@ -2795,18 +2795,19 @@ func (l *Loop) startCallLocked(c *loopCall) {
 	})
 }
 
-// recordOfCall reads the rows of recorder session sessionID for a function
-// call (tools.Call.Record) where what tells a voice its held results reads
-// them, in the write queue (readQueued), so that wispr_state lists what a wake
-// tells the voice. It writes nothing first: a piece that still waits for its
-// settle (loopSaidSettle) is in no record yet, and a wake writes what waits
-// when it comes, before any later call reads. It waits until the read is done
-// or ctx ends: a queue that a slow store holds still keeps the call no longer
-// than the call runs, and a read that did not run returns ctx's error, not an
-// empty record. It takes no lock, and the queue runs only the store's read for
-// it; it must run where waiting for the queue cannot wait for itself: on the
-// call's own goroutine (startCallLocked), not under l.mu, which effects take,
-// and not on the queue.
+// recordOfCall is a function call's read of the rows of recorder session
+// sessionID (tools.Call.Record). It reads them where a wake reads what it tells
+// the voice: in the write queue, after each write queued before (readQueued).
+// So wispr_state lists what a wake tells the voice. It writes nothing first: a
+// piece that still waits for loopSaidSettle is in no record yet, and a wake
+// queues the writes of what waits as it comes, before any later call.
+//
+// It waits until the read is done or ctx ends. So a queue that a slow store
+// holds still keeps the call only while the call runs, and a read that did not
+// run gives ctx's error, not an empty record. Neither it nor the read in the
+// queue takes a lock. It runs on the call's own goroutine (startCallLocked):
+// under l.mu, which effects take, or on the queue, it would wait for itself
+// until ctx ends.
 func (l *Loop) recordOfCall(sessionID string) func(context.Context) ([]storage.VoiceItem, error) {
 	return func(ctx context.Context) ([]storage.VoiceItem, error) {
 		read := l.readQueued(sessionID, nil)

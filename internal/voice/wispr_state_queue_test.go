@@ -210,12 +210,13 @@ func TestWisprStateReadsTheRecordAfterTheWakesWrites(t *testing.T) {
 
 // TestWisprStateWaitsForTheQueueOnlyWhileItsCallRuns fails if wispr_state, which
 // waits for its read behind a queue that a slow store holds still, does not
-// return once its call ends: the voice withdraws the call, or its session ends.
-// It also fails if the call is answered then, which would say what it could not
-// read. Its control is the queue moving on: the call is answered.
+// return once its call ends: the voice withdraws the call, its session ends, or
+// the unit stops. It also fails if the call is answered then, which would say
+// what it could not read. Its control is the queue moving on: the call is
+// answered.
 func TestWisprStateWaitsForTheQueueOnlyWhileItsCallRuns(t *testing.T) {
 	runParallel(t)
-	for _, end := range []string{"the voice withdraws the call", "the voice's session ends", "control: the queue moves on"} {
+	for _, end := range []string{"the voice withdraws the call", "the voice's session ends", "the unit stops", "control: the queue moves on"} {
 		t.Run(end, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				r, c, functions := stateRig(t)
@@ -236,6 +237,8 @@ func TestWisprStateWaitsForTheQueueOnlyWhileItsCallRuns(t *testing.T) {
 					c.send(TalkEvent{Kind: Cancelled, CallID: "state"})
 				case "the voice's session ends":
 					c.send(TalkEvent{Kind: Closed})
+				case "the unit stops":
+					r.l.Close() // it waits loopCloseWait of the bubble's clock for the held queue
 				default:
 					release()
 				}

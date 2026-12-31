@@ -39,10 +39,10 @@ type Call struct {
 	admitted       *Act // the Dispatch write or undo admitAct admitted, for runAct
 
 	// Record, when set, reads the rows of recorder session SessionID in the
-	// order of the writes of what runs the call: the voice loop reads them in
-	// its queue of writes, after each write it queued before, as a wake reads
-	// what it tells the voice. It returns an error, not an empty record, when
-	// ctx ends before it could read. Unset, wispr_state reads Config.Store.
+	// order of the caller's own writes: the voice loop reads them in its queue
+	// of writes, where a wake reads what it tells the voice. It gives an error,
+	// not an empty record, when ctx ends before the read. Unset, wispr_state
+	// reads Config.Store.
 	Record func(context.Context) ([]storage.VoiceItem, error)
 }
 
