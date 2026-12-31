@@ -377,6 +377,48 @@ func TestTapOpenFromDropsWhatIsWrittenLaterFromBefore(t *testing.T) {
 	}
 }
 
+// TestTapOpenFromTimesEachBufferByItsOwnRead fails if OpenFrom replays audio
+// captured before the time asked, or less than all since, when the ring's
+// buffers are not back to back in time: the microphone lost audio after the
+// buffer of the time asked and was opened again, or its next read came late.
+// The live transcription times the words of each buffer by that buffer's own
+// read (transcribe.ResilientClient.CapturedAt).
+func TestTapOpenFromTimesEachBufferByItsOwnRead(t *testing.T) {
+	runParallel(t)
+	for _, tc := range []struct {
+		name string
+		late time.Duration // how much later than back to back the last buffer was read
+	}{
+		{"the microphone lost 700 ms and was opened again", 700 * time.Millisecond},
+		{"the last read came 100 ms late", 100 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := fakeclock.New(t, loopBase)
+			tap := NewTapOn(clock)
+			write := func(read time.Duration, base int16) {
+				tap.MarkRead(loopBase.Add(read))
+				if _, err := tap.Write(pcmBytes(4000, base)); err != nil { // 250 ms
+					t.Fatal(err)
+				}
+			}
+			for i := range 7 { // 0 to 1.75 s, back to back
+				write(time.Duration(i+1)*250*time.Millisecond, int16(i*1000))
+			}
+			write(2*time.Second+tc.late, 7000)
+			clock.Advance(3 * time.Second)
+			// 200 ms into the seventh buffer: its last 50 ms, and all of the last.
+			frames, got := tap.OpenFrom(loopBase.Add(1700*time.Millisecond)), []int16(nil)
+			for len(frames) > 0 {
+				got = append(got, (<-frames).PCM...)
+			}
+			want := append(samplesOf(pcmBytes(4000, 6000))[3200:], samplesOf(pcmBytes(4000, 7000))...)
+			if !slices.Equal(got, want) {
+				t.Errorf("the replay holds %v of audio, not the %v from the time asked", samplesDuration(len(got)), samplesDuration(len(want)))
+			}
+		})
+	}
+}
+
 // TestTapResetEmptiesTheRing fails if audio from before a gate closing can
 // be replayed after it.
 func TestTapResetEmptiesTheRing(t *testing.T) {

@@ -183,6 +183,41 @@ func TestTheVoiceHearsNothingFromBeforeAWakeWordTheTapGetsLate(t *testing.T) {
 	}
 }
 
+// TestTheVoiceHearsNothingFromBeforeTheWakeWordAcrossAGapInCapture fails if
+// the voice gets room audio from before the wake word, or not all of the
+// room's audio since, when the tap's buffers since the wake word are not back
+// to back in time: the microphone loop was held up so long that the
+// microphone lost audio and was opened again, or its next read came late.
+func TestTheVoiceHearsNothingFromBeforeTheWakeWordAcrossAGapInCapture(t *testing.T) {
+	runParallel(t)
+	for _, late := range []time.Duration{100 * time.Millisecond, 700 * time.Millisecond} {
+		t.Run(late.String(), func(t *testing.T) {
+			r := newLoopRig(t, false, func(cfg *LoopConfig, r *loopRig) {
+				r.tap = NewTapOn(r.clock)
+				cfg.Tap = r.tap
+			})
+			said := r.clock.Now()
+			r.writeTap(TapRate, 10000) // before the wake word, which starts at said
+			write := func(read time.Duration) {
+				r.tap.MarkRead(said.Add(read))
+				if _, err := r.tap.Write(pcmBytes(TapRate/4, 20000)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write(250 * time.Millisecond)      // the wake word's buffer
+			write(500*time.Millisecond + late) // the next, read late or after a loss
+			// Nine words, 0.2 s apart, the last ending captured just before
+			// their result came: the wake word starts at said.
+			r.clock.Advance(1800 * time.Millisecond)
+			c := r.wake("what is the state of the release today?")
+			eventually(t, "the audio since the wake word at the voice", func() bool { return markerSamples(c.samples(), 20000) == TapRate/2 })
+			if n := markerSamples(c.samples(), 10000); n > 0 {
+				t.Errorf("the voice got %v of room audio from before the wake word", samplesDuration(n))
+			}
+		})
+	}
+}
+
 // TestQuietMutesInput fails if the input stays open 10 s after the voice's
 // last word with no room speech, or closes sooner, or closes while the room
 // still talks after the voice.
