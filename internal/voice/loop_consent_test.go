@@ -412,7 +412,16 @@ func TestTheTapsDropsAreLogged(t *testing.T) {
 	release := c.gate(func(g chan struct{}) { c.unmuteGate = g })
 	t.Cleanup(release)
 	r.hear("Wispr, and when does it ship?", true)
-	r.writeTap(2*tapQueue*TapRate/4, 2000) // twice what the tap holds for a stream nobody reads
+	// Room audio said after the wake word, more than the tap holds for a
+	// stream nobody reads: each 250 ms buffer read now. (writeTap would time
+	// most of it before the wake word, and the stream would drop that part
+	// instead of queueing it.)
+	for range 2 * tapQueue {
+		r.tap.MarkRead(r.clock.Now())
+		if _, err := r.tap.Write(pcmBytes(TapRate/4, 2000)); err != nil {
+			t.Fatal(err)
+		}
+	}
 	r.quiet()
 	eventually(t, "a log line of the tap's drops", func() bool { return dropLogged(r) })
 }
