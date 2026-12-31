@@ -1,6 +1,8 @@
 package storage
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -114,6 +116,76 @@ func TestAStaleSessionWithNothingOfAMeetingIsDiscarded(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			ids, err := store.RecoverStaleSessions(audioDir, "")
+			if err != nil {
+				t.Fatalf("RecoverStaleSessions: %v", err)
+			}
+			session, err := store.GetSession(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if session.Status != tc.want || len(ids) != 1 || ids[0] != id {
+				t.Errorf("the start retired the session as %q, and reported %v; want %q, and the session", session.Status, ids, tc.want)
+			}
+		})
+	}
+}
+
+// TestAStaleSessionIsDiscardedOnlyOnceItsRecordingIsSeenAbsent fails if the
+// start (RecoverStaleSessions) discards a session the app stopped inside,
+// with no close time and no line, because it could not read the audio
+// directory: a directory it may not read, or one that is not there (a
+// recording drive that is not mounted), can hold the session's saved
+// recording, and the kept recordings pass never gives a recording to a
+// discarded session. Such a session is ended, as one whose recording is
+// seen. A readable directory with no file of the session discards it still:
+// the control.
+func TestAStaleSessionIsDiscardedOnlyOnceItsRecordingIsSeenAbsent(t *testing.T) {
+	const id = "20261229090000"
+	for _, tc := range []struct {
+		name string
+		// audioDir makes the audio directory as the start finds it, under
+		// root, and returns it.
+		audioDir func(t *testing.T, root string) string
+		want     string
+	}{
+		{name: "a directory the start may not read, which holds the saved recording", audioDir: func(t *testing.T, root string) string {
+			t.Helper()
+			saved := filepath.Join(root, id+".mp3")
+			if err := os.WriteFile(saved, []byte("saved"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(root, 0); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := os.Chmod(root, 0o700); err != nil {
+					t.Error(err)
+					return
+				}
+				if _, err := os.Stat(saved); err != nil {
+					t.Errorf("control: the saved recording is gone: %v", err)
+				}
+			})
+			if _, err := os.ReadDir(root); err == nil {
+				t.Skip("control: a directory with no permissions is still readable here, as it is to root, so this case cannot be made")
+			} else if !errors.Is(err, fs.ErrPermission) {
+				t.Fatalf("control: reading the directory failed with %v, want permission denied", err)
+			}
+			return root
+		}, want: SessionEnded},
+		{name: "a directory that is not there", audioDir: func(_ *testing.T, root string) string {
+			return filepath.Join(root, "not-mounted")
+		}, want: SessionEnded},
+		{name: "a readable directory with no file of the session", audioDir: func(_ *testing.T, root string) string {
+			return root
+		}, want: SessionDiscarded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runParallel(t)
+			store := newTestSQLiteStore(t)
+			startMeeting(t, store, id, time.Now().UTC().Add(-time.Hour))
+			audioDir := tc.audioDir(t, t.TempDir())
 			ids, err := store.RecoverStaleSessions(audioDir, "")
 			if err != nil {
 				t.Fatalf("RecoverStaleSessions: %v", err)
