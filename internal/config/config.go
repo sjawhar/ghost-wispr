@@ -647,7 +647,7 @@ func (c *Config) ParsedSilenceTimeout() time.Duration {
 // when the settings name no other span, and the one place the span is
 // written: the defaults write it as text (joinPointerIntervalText), a value
 // that is no duration falls back to it, and the roster of joined agents
-// takes it for its own fallback (voice.DefaultJoinPointerInterval).
+// takes it for its own fallback (voice.NewJoinedAgents).
 const DefaultJoinPointerInterval = 60 * time.Second
 
 // joinPointerIntervalText is DefaultJoinPointerInterval as the settings
