@@ -3,7 +3,10 @@ package voice
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -69,27 +72,89 @@ func askState(t *testing.T, c *fakeTalk, id string) {
 	}
 }
 
+// answerTo is what c was answered to call id, and whether it was answered.
+func answerTo(c *fakeTalk, id string) (tools.Result, bool) {
+	for _, a := range c.answersNow() {
+		if a.callID == id {
+			return a.result, true
+		}
+	}
+	return tools.Result{}, false
+}
+
 // stateAnswer is what c was answered to wispr_state call id: whether it was
 // answered, and the held results it lists. It fails the test on an answer that
 // is not ok.
 func stateAnswer(t *testing.T, c *fakeTalk, id string) (answered bool, held []string) {
 	t.Helper()
-	for _, a := range c.answersNow() {
-		if a.callID != id {
-			continue
-		}
-		if a.result.Status != tools.StatusOK {
-			t.Fatalf("wispr_state answered %q: %s", a.result.Status, a.result.Output)
-		}
-		var out struct {
-			HeldResults []string `json:"held_results"`
-		}
-		if err := json.Unmarshal([]byte(a.result.Output), &out); err != nil {
-			t.Fatalf("wispr_state's answer %q: %v", a.result.Output, err)
-		}
-		return true, out.HeldResults
+	a, answered := answerTo(c, id)
+	if !answered {
+		return false, nil
 	}
-	return false, nil
+	if a.Status != tools.StatusOK {
+		t.Fatalf("wispr_state answered %q: %s", a.Status, a.Output)
+	}
+	var out struct {
+		HeldResults []string `json:"held_results"`
+	}
+	if err := json.Unmarshal([]byte(a.Output), &out); err != nil {
+		t.Fatalf("wispr_state's answer %q: %v", a.Output, err)
+	}
+	return true, out.HeldResults
+}
+
+// failingReads is heldRecorder whose reads of the record fail while fail is set.
+type failingReads struct {
+	*heldRecorder
+	fail atomic.Bool
+}
+
+func (f *failingReads) VoiceItems(sessionID string) ([]storage.VoiceItem, error) {
+	if f.fail.Load() {
+		return nil, errors.New("store unavailable")
+	}
+	return f.heldRecorder.VoiceItems(sessionID)
+}
+
+// TestWisprStateSaysWhenTheQueuedReadFails fails if wispr_state answers when its
+// read of the record in the loop's queue fails as if it had read: it says that
+// it could not read, not that nothing is held. Its control is the same read that
+// does not fail.
+func TestWisprStateSaysWhenTheQueuedReadFails(t *testing.T) {
+	runParallel(t)
+	const answer = "Posted: XYZ-three seven."
+	for _, fail := range []bool{true, false} {
+		t.Run(fmt.Sprintf("the read fails: %v", fail), func(t *testing.T) {
+			var rec *failingReads
+			r, _, c := lateAnswerRigWith(t, true, func(cfg *LoopConfig, _ *loopRig, held *heldRecorder) {
+				rec = &failingReads{heldRecorder: held}
+				cfg.Recorder = rec
+				cfg.Tools = newWatchedTools(rec)
+			})
+			sayUndecided(t, c, 733, answer)
+			goAhead(t, r, c, true).is(t, []string{answer}, true) // control: the record holds it
+			rec.fail.Store(fail)
+			askState(t, c, "state")
+			var result tools.Result
+			eventually(t, "the answer to wispr_state", func() bool {
+				var answered bool
+				result, answered = answerTo(c, "state")
+				return answered
+			})
+			want := tools.StatusOK
+			if fail {
+				want = tools.StatusError
+			}
+			if result.Status != want {
+				t.Fatalf("wispr_state answered %q: %s; want %q", result.Status, result.Output, want)
+			}
+			if !fail {
+				if _, held := stateAnswer(t, c, "state"); !slices.Equal(held, []string{answer}) {
+					t.Fatalf("control: wispr_state lists the held results %q, want %q", held, answer)
+				}
+			}
+		})
+	}
 }
 
 // TestWisprStateReadsTheRecordAfterTheWakesWrites fails if wispr_state reads the

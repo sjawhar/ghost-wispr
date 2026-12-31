@@ -2,6 +2,8 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -109,5 +111,49 @@ func TestWisprStateListsEachHeldAnswerOnce(t *testing.T) {
 	held, _ := voiceRecordState(items)
 	if want := []string{"Posted: XYZ-three seven.", "Zed closed.", "The build is green.", "It ships on Friday."}; !slices.Equal(held, want) {
 		t.Fatalf("held results = %q, want %q", held, want)
+	}
+}
+
+// TestWisprStateReadsTheRecordItsCallGives fails if wispr_state reads its own
+// store when its call gives a read of the record (Call.Record), which the voice
+// loop gives so that the read comes in the order of its writes, or if it says
+// that nothing is held when that read fails: it says that it could not read.
+// Its control is a call with no such read, which reads the store.
+func TestWisprStateReadsTheRecordItsCallGives(t *testing.T) {
+	const held = "The bridge is ready."
+	for _, tc := range []struct {
+		name   string
+		record func(context.Context) ([]storage.VoiceItem, error)
+		status Status
+		want   []string
+	}{
+		{"the call gives a read", func(context.Context) ([]storage.VoiceItem, error) {
+			return []storage.VoiceItem{{Kind: "reply", Text: held, Held: true}}, nil
+		}, StatusOK, []string{held}},
+		{"the call's read fails", func(context.Context) ([]storage.VoiceItem, error) {
+			return nil, errors.New("store unavailable")
+		}, StatusError, nil},
+		{"control: the call gives none", nil, StatusOK, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &fakeStore{}
+			set := New(&Config{Store: store, State: fakeState{}})
+			result := set.Run(context.Background(), Call{ID: "state", Name: "wispr_state", Args: json.RawMessage(`{}`), SessionID: "meeting", Record: tc.record})
+			if result.Status != tc.status {
+				t.Fatalf("wispr_state = %q, %s; want %q", result.Status, result.Output, tc.status)
+			}
+			if read := store.voiceItemsSessionID != ""; read != (tc.record == nil) {
+				t.Errorf("wispr_state read its store: %v, want %v", read, tc.record == nil)
+			}
+			if tc.status != StatusOK {
+				return
+			}
+			output := decodeToolOutput[struct {
+				Held []string `json:"held_results"`
+			}](t, result)
+			if !slices.Equal(output.Held, tc.want) {
+				t.Fatalf("held results = %q, want %q", output.Held, tc.want)
+			}
+		})
 	}
 }
