@@ -735,3 +735,41 @@ func isPhaseValue(values []ast.Expr) bool {
 	}
 	return phase
 }
+
+// TestAMeetingWhoseStartIsUnderWayNamesNoSession fails if MeetingPhase,
+// while a session start is under way, names the id the start claimed: the
+// start may find that id taken and move to the next (startSession), so the
+// roster of joined agents (pull request #348), which reads this answer to
+// bind a join, would bind it to a session that never exists. It must
+// answer PhaseStarting with no session, as SettledSession does. The start
+// is held in the recorder, which it calls once it has claimed the id; the
+// id ActiveSession names meanwhile is the control that one is claimed, and
+// the settled start, which MeetingPhase then names, is the control after.
+func TestAMeetingWhoseStartIsUnderWayNamesNoSession(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	held := false
+	recorder := &recorderMock{startHook: func() {
+		if !held {
+			held = true
+			close(entered)
+			<-release
+		}
+	}}
+	manager := NewManager(newStoreMock(), recorder, nil, &hubMock{}, NewDetector(time.Hour), 0)
+	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
+
+	started := make(chan error, 1)
+	go func() { started <- manager.ensureSessionStarted(time.Now().UTC()) }()
+	waitClosed(t, entered, "the start to reach the recorder")
+	claimed, _ := manager.ActiveSession()
+	if claimed == "" {
+		t.Fatal("control: no id is claimed while the start is held in the recorder")
+	}
+	expectPhase(t, manager, "while the start of "+claimed+" is under way,", "", PhaseStarting)
+
+	close(release)
+	if err := <-started; err != nil {
+		t.Fatalf("start session: %v", err)
+	}
+	expectPhase(t, manager, "control: once the start has settled,", manager.currentSession(), PhaseRecording)
+}
