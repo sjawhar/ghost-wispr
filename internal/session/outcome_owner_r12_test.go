@@ -110,16 +110,19 @@ func (s *rtTextSummaries) Summarize(_ context.Context, _ string, text string) (s
 // within the wait: one summarizer call, at the refined revision.
 func TestRTEndSummaryWhenTheSealOutlastsItsWait(t *testing.T) {
 	for _, late := range []bool{false, true} {
-		name, calls := "control-sealed-at-once", int32(1)
+		// The control's refinement must commit within the wait, also under
+		// -race or load, so it waits long; the late case is held through the
+		// sealed hook, so its short wait always runs out.
+		name, calls, wait := "control-sealed-at-once", int32(1), 10*time.Second
 		if late {
-			name, calls = "sealed-after-the-summary-wait", 2
+			name, calls, wait = "sealed-after-the-summary-wait", 2, 300*time.Millisecond
 		}
 		t.Run(name, func(t *testing.T) {
 			db := openStore(t, "rt-end.db")
 			t.Chdir(t.TempDir()) // recorderMock names data/audio/<id>.mp3
 			summaries := &rtTextSummaries{}
 			manager := NewManager(db, &recorderMock{}, summaries, nil, NewDetector(time.Hour), 0)
-			manager.SetRefinementWaitTimeout(300 * time.Millisecond)
+			manager.SetRefinementWaitTimeout(wait)
 			manager.SetBatchTranscriber(batchTranscriberMock{transcript: "the refined line"})
 			var sealed atomic.Bool
 			sealed.Store(!late)

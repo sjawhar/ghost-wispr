@@ -132,7 +132,11 @@ func rtStart(t *testing.T, dbPath, dir string, o *rtOptions) *rtUnit {
 		u.runner.ensureRecordings = o.ensure
 	}
 	hooks := &server.ControlHooks{Warnings: u.warnings.List}
-	probeWireStoreWork(hooks, u.manager, db, u.runner, o.sum, u.hub, cfgStore)
+	var sum unitSummarizer // nil: summaries are off
+	if o.sum != nil {
+		sum = o.sum
+	}
+	probeWireStoreWork(hooks, u.manager, db, u.runner, sum, u.hub, cfgStore)
 	wireSegmentDeletion(hooks, u.warnings, refused, u.runner)
 	u.handler, err = piHandler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), db, hooks, "", nil, cfgStore)
 	if err != nil {

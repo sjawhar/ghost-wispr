@@ -18,9 +18,9 @@ import (
 // test session, or that ended without a recording. The texts are this test's
 // own table (tests file I3): the production text builder is not its oracle.
 //
-// Each row's reason is the refinement_error the row stores; a row from before
-// that column has none, and reads "its refinement failed", or "its automatic
-// retry was cut off" when its automatic retry was cut off. Whether the
+// Each row's reason is the first of: the refinement_error the row stores;
+// "its automatic retry was cut off" when its automatic retry was cut off;
+// "its refinement failed" (plan v5.1 D3). Whether the
 // person can press Retry is the check Retry runs
 // (refinementRecordingAvailable): a recording on this unit, or one removed
 // from it whose synced Drive folder still exists.
@@ -66,6 +66,8 @@ func TestEachRefinementWarningHasThePlansText(t *testing.T) {
 			want: "Session failed-no-reason is not refined: its refinement failed" + pressRetry},
 		{id: "retry-cut-off", refine: storage.RefinementFailed, resume: "exhausted", at: onUnit,
 			want: "Session retry-cut-off is not refined: its automatic retry was cut off" + pressRetry},
+		{id: "cut-off-other-error", refine: storage.RefinementFailed, resume: "exhausted", reason: timedOut, at: onUnit,
+			want: "Session cut-off-other-error is not refined: " + timedOut + pressRetry},
 		{id: "failed-on-drive", refine: storage.RefinementFailed, reason: timedOut, at: onDrive,
 			want: "Session failed-on-drive is not refined: " + timedOut + pressRetry},
 		{id: "removed-no-folder", refine: storage.RefinementFailed, reason: timedOut, at: removedNoFolder,
@@ -181,4 +183,45 @@ func hasRefinementErrorColumn(t *testing.T, store *storage.SQLiteStore) bool {
 		t.Log("the sessions table has no refinement_error column: no row stores its reason")
 	}
 	return n == 1
+}
+
+// TestARetryCutOffByAStopWarnsOnce: an automatic retry that a stop cut off
+// is made exhausted by the next start (RecoverStaleRefinements, plan W9), and
+// GET /api/status then says so exactly once, with the plan's text.
+func TestARetryCutOffByAStopWarnsOnce(t *testing.T) {
+	runParallel(t)
+	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "cut-off.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	audioDir := t.TempDir()
+	const id = "retry-cut-off-by-a-stop"
+	recording := filepath.Join(audioDir, id+".mp3")
+	if err := os.WriteFile(recording, []byte(id), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Date(2026, 12, 31, 9, 0, 0, 0, time.UTC)
+	if err := store.CreateSession(id, started); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EndSession(id, started.Add(time.Minute), recording, ""); err != nil {
+		t.Fatal(err)
+	}
+	// The start's automatic retry was transcribing when the stop came.
+	if _, err := store.DB().Exec(`UPDATE sessions SET refinement_status = ?, refinement_resume = 'attempted' WHERE id = ?`, storage.RefinementRunning, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecoverStaleRefinements(); err != nil {
+		t.Fatal(err)
+	}
+	var status, resume string
+	if err := store.DB().QueryRow(`SELECT refinement_status, refinement_resume FROM sessions WHERE id = ?`, id).Scan(&status, &resume); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("after the start's recovery: refinement %s, resume %q", status, resume)
+	want := []string{"Session " + id + " is not refined: its automatic retry was cut off. Press Retry refinement."}
+	if got := probeStatusWarningsIn(store, newWarningsRegistry(), audioDir); !slices.Equal(got, want) {
+		t.Errorf("GET /api/status warns %q; want %q", got, want)
+	}
 }

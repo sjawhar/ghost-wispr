@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"log"
 	"log/slog"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -103,7 +105,13 @@ func TestAFailedSummaryStartWritesNothing(t *testing.T) {
 // the backfill's too.
 func summaryStartFixture(t *testing.T) (*storage.SQLiteStore, string, time.Time) {
 	t.Helper()
-	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "summary-start.db"))
+	return summaryStartFixtureAt(t, filepath.Join(t.TempDir(), "summary-start.db"))
+}
+
+// summaryStartFixtureAt is summaryStartFixture in the database file dbPath.
+func summaryStartFixtureAt(t *testing.T, dbPath string) (*storage.SQLiteStore, string, time.Time) {
+	t.Helper()
+	store, err := storage.NewSQLiteStore(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,4 +231,103 @@ func captureDefaultLog(t *testing.T) *defaultLog {
 		log.SetFlags(flags)
 	})
 	return logs
+}
+
+// TestTheSummaryRoutesAnswerTheirStart: POST /api/sessions/{id}/resummarize
+// and /retry-summary start the summary before they answer (plan v5.1 D5). A
+// start the store fails answers 500 with the start's error; a start the row
+// refuses (a merged session) answers 404; with summaries off they answer 503.
+// None of these calls a summarizer or changes the row. A summary that starts
+// answers as today (202 and 200) and is stored, which is each route's
+// control. At the parent commit the routes answer 202 and 200 before the
+// start, whatever it does.
+func TestTheSummaryRoutesAnswerTheirStart(t *testing.T) {
+	// Not parallel: the unit's config store sets the environment (rtStart).
+	routes := []struct {
+		action, body string
+		started      int
+	}{
+		{"resummarize", `{"preset":""}`, http.StatusAccepted},
+		{"retry-summary", "", http.StatusOK},
+	}
+	cases := []struct {
+		name   string
+		setup  func(t *testing.T, store *storage.SQLiteStore, id string)
+		off    bool
+		status int    // 0: the summary starts
+		text   string // what the answer's error must hold
+	}{
+		{name: "store-fault", setup: func(t *testing.T, store *storage.SQLiteStore, _ string) { failSummaryStarts(t, store) },
+			status: http.StatusInternalServerError, text: startFailure},
+		{name: "merged", setup: func(t *testing.T, store *storage.SQLiteStore, id string) {
+			if _, err := store.DB().Exec(`UPDATE sessions SET status = ? WHERE id = ?`, storage.SessionMerged, id); err != nil {
+				t.Fatal(err)
+			}
+		}, status: http.StatusNotFound},
+		{name: "summaries-off", off: true, status: http.StatusServiceUnavailable},
+		{name: "control-started"},
+	}
+	for _, route := range routes {
+		for _, c := range cases {
+			t.Run(route.action+"/"+c.name, func(t *testing.T) {
+				dir := t.TempDir()
+				dbPath := filepath.Join(dir, "routes.db")
+				store, id, _ := summaryStartFixtureAt(t, dbPath)
+				if c.setup != nil {
+					c.setup(t, store, id)
+				}
+				before := summaryRow(t, store, id)
+				if err := store.Close(); err != nil {
+					t.Fatal(err)
+				}
+				var calls atomic.Int32
+				var sum rtSummarizer
+				if !c.off {
+					sum = func(context.Context, string, string) (string, error) {
+						calls.Add(1)
+						return "new title", nil
+					}
+				}
+				u := rtStart(t, dbPath, dir, &rtOptions{sum: sum})
+				code, body := u.request(http.MethodPost, rtPath(id, route.action), route.body)
+				if c.status == 0 {
+					// Today's handler starts its work after it answers: wait for the
+					// stored summary, or the stop below could come first.
+					within(10*time.Second, func() bool { return u.state(id).SummaryStatus == storage.SummaryCompleted })
+				}
+				u.stop() // the summary's work ends with the unit's background work
+				reopened, err := storage.NewSQLiteStore(dbPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = reopened.Close() })
+				after := summaryRow(t, reopened, id)
+				t.Logf("POST %s = %d %s; row %q -> %q; summarizer calls %d", route.action, code, strings.TrimSpace(body), before, after, calls.Load())
+				if c.status == 0 {
+					if code != route.started || calls.Load() == 0 || after == before {
+						t.Fatalf("control: a summary that starts answered %d (want %d), called the summarizer %d times and left the row %q -> %q; want a call and a stored summary",
+							code, route.started, calls.Load(), before, after)
+					}
+					return
+				}
+				if code != c.status {
+					t.Errorf("answered %d; want %d", code, c.status)
+				}
+				var answer struct {
+					Error string `json:"error"`
+				}
+				if err := json.Unmarshal([]byte(body), &answer); err != nil || answer.Error == "" {
+					t.Errorf("the answer %q holds no error text (%v)", body, err)
+				} else if c.text != "" && !strings.Contains(answer.Error, c.text) {
+					t.Errorf("the answer's error %q does not hold the start's error %q", answer.Error, c.text)
+				}
+				if calls.Load() != 0 {
+					t.Errorf("the summarizer was called %d times", calls.Load())
+				}
+				if after != before {
+					t.Errorf("the row changed: %q -> %q", before, after)
+				}
+			})
+		}
+	}
 }

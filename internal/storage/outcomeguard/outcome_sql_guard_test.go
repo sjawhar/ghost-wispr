@@ -95,6 +95,16 @@ var unheldMarkWrites = map[string]string{
 	"DropRefinementResume":  "drops a pending mark",
 }
 
+// retireWrites are the statements that take an owner number with no
+// RETURNING (plan 2.9 class 3: W9, W11, W12's source update, S7): each
+// retires every attempt that holds the row, so only these may.
+var retireWrites = map[string]string{
+	"RecoverStaleRefinements":     "the start retires the attempts a stop cut off (W9)",
+	"DiscardSession":              "a discard retires the row's attempts (W11)",
+	"MergeSessions":               "a merge retires its sources' and the new row's attempts (W12)",
+	"RecoverInterruptedSummaries": "the start retires the summaries a stop cut off (S7)",
+}
+
 var unheldMarkCols = []string{"refinement_resume", "refinement_error"}
 
 var pendingConjunct = regexp.MustCompile(`(?i)^\s*(?:sessions\.)?refinement_resume\s*=\s*'pending'\s*$`)
@@ -490,9 +500,19 @@ func classify(st sqlStmt) *verdict {
 				classes["derived"] = true
 			}
 		case takes(number) && returning:
-			classes["start"] = true
+			if slices.Contains(claimMakers, st.fn) {
+				classes["start"] = true
+			} else {
+				classes["VIOLATION"] = true
+				v.missing = append(v.missing, "a start that takes "+number+" outside the claim makers ("+st.fn+" is not one)")
+			}
 		case takes(number):
-			classes["retire"] = true
+			if retireWrites[st.fn] != "" {
+				classes["retire"] = true
+			} else {
+				classes["VIOLATION"] = true
+				v.missing = append(v.missing, "a retire of "+number+" outside the named retires ("+st.fn+" is not one): it supersedes a running attempt")
+			}
 		case names(number) && positive(number):
 			classes["names"] = true
 		case names(number):

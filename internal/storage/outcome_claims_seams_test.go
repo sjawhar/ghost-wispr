@@ -7,6 +7,8 @@ package storage
 // refinement number exists yet.
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -37,7 +39,11 @@ func seamEndedSession(t *testing.T, s *SQLiteStore, id string) {
 	if err := s.CreateSession(id, start); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.EndSession(id, start.Add(time.Minute), "", ""); err != nil {
+	recording := filepath.Join(t.TempDir(), id+".mp3")
+	if err := os.WriteFile(recording, []byte("synthetic fixture; no room audio"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EndSession(id, start.Add(time.Minute), recording, ""); err != nil {
 		t.Fatal(err)
 	}
 }
