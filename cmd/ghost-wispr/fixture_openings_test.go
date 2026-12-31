@@ -16,7 +16,9 @@ import (
 // cleanup had restored, a data race. Here the opening's light check takes
 // 200 ms and then runs the fixture's check; the subtest ends while it waits,
 // and a cleanup registered before the fixture's, which runs after it, finds
-// the check still under way. The test then waits for the check to end.
+// the check still under way. The test then waits for the check to end. A
+// case go test does not run (-run or -skip leaves it out, or -failfast after
+// an earlier failure) starts no opening, so the test waits for none.
 func TestTheLightFixturesWaitForTheirGateOpenings(t *testing.T) {
 	runParallel(t)
 	for _, tc := range []struct {
@@ -33,7 +35,9 @@ func TestTheLightFixturesWaitForTheirGateOpenings(t *testing.T) {
 	} {
 		var finished atomic.Bool
 		checked := make(chan struct{})
+		ran := false
 		t.Run(tc.name, func(t *testing.T) {
+			ran = true
 			t.Cleanup(func() {
 				if !finished.Load() {
 					t.Errorf("%s's cleanup returned while a gate opening was still in its light check, which uses the fixture's light", tc.name)
@@ -58,6 +62,9 @@ func TestTheLightFixturesWaitForTheirGateOpenings(t *testing.T) {
 				t.Fatal("control: the opening ReleaseLightHold started did not reach its light check")
 			}
 		})
+		if !ran {
+			continue
+		}
 		select {
 		case <-checked:
 		case <-time.After(testWait):
