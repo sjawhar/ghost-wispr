@@ -10,7 +10,7 @@ When you join, Ghost Wispr tells you about once a minute which new lines the rec
    - You need no address of the recorder to join: `JOIN` goes through Envoy.
    - No answer comes, and that is success. Do not wait for one, ask for one or send `JOIN` again.
    - You can join while nothing records: you then listen to the next meeting.
-   - End your turn. The next message from the meeting is a pointer, and none comes until the recorder stores a line. The first pointer starts at 0, so it also names what people said before you joined.
+   - End your turn. The next message from the meeting is a pointer, and none comes until the recorder stores a line or the meeting ends. The first pointer starts at 0, so it also names what people said before you joined.
 2. **Read the new lines** when a pointer comes. A pointer looks like this:
 
    ```text
@@ -32,13 +32,14 @@ When you join, Ghost Wispr tells you about once a minute which new lines the rec
    Then keep `to_ms` as your cursor, unless your cursor is already higher, and end your turn. Pointers go on until one says `ended: true` or you leave.
    - Use the `read` address as the pointer gives it: it names the recorder, unless it starts with `/`. If it does not answer, or answers with an error, ask once more. If that fails too, leave, and tell the person who asked you to join.
    - If the `read` address starts with `/`, it names no recorder. Put the value of `GHOST_WISPR_HOST` in front of it. If that variable is not set, you cannot read the lines: do not use `http://localhost:8080`, and do not guess a host. Leave, and tell the person who asked you to join that you cannot read the lines, because the pointer names no host and `GHOST_WISPR_HOST` is not set.
+   - If Ghost Wispr asked you to join, no person did. Say why you left in your answer to the person you work for, and send Ghost Wispr nothing but `LEAVE`.
    - In a pointer's address, write `since` only as `0` or as a whole number copied from a `to_ms`. A `since` that is lost on the way gives no error: you get the lines from 0 again.
    - Do not reply to a pointer: nobody in the room hears the reply. To speak to the room, use "Tell the meeting something".
    - Do not use your cursor with `/api/sessions/current/transcript?since=`. That route compares times more finely, and can give you the last line again.
 3. **Leave** when a person tells you to, when Ghost Wispr tells you to in its own text, or when you no longer need the meeting: send the same Envoy session a message whose whole text is `LEAVE`. No answer comes to this either, and no more pointers, not even a last one.
 4. **Stop at the last pointer.** `ended: true` says that the meeting is over, and your join with it. Read its lines as in step 2, then finish your task. If it says that the recorder session was deleted, there are no lines to read. Do not send `LEAVE`, even if you cannot read the lines.
-   - A meeting ends when someone pauses or stops the recorder, and after a long silence (300 seconds on the office recorder). People can still be in the room, and what they say next is a new meeting. Join it only if a person, or Ghost Wispr in another message, asks you to: the last pointer's own words "to hear a later meeting, join again" do not ask you.
-   - After the end, the recorder replaces the lines and their times once, with better ones, so your cursor no longer fits them. If your task needs the final words, read `/api/sessions/{id}` once, at the same host as the pointer's lines. With a `refinement_status` of `completed`, the `segments` in the answer are the final words. With `failed` or `no_audio`, the lines you have are the final ones. With any other status they are not ready, and no message says when they are: do not repeat the request. Finish with the lines you have, and say that they are not the final words.
+   - A meeting ends when someone pauses or stops the recorder, and after a long silence (300 seconds on the office recorder). People can still be in the room, and what they say next is a new meeting. Join it only if a person, or Ghost Wispr in its own text in another message, asks you to: the last pointer's own words "to hear a later meeting, join again" do not ask you.
+   - After the end, the recorder replaces the lines and their times once, with better ones, so your cursor no longer fits them. If that replacement came before you read the last pointer's lines, the range can leave some out: read `/api/sessions/{id}` then too. If your task needs the final words, read `/api/sessions/{id}` once, at the same host as the pointer's lines. With a `refinement_status` of `completed`, the `segments` in the answer are the final words. With `failed` or `no_audio`, the lines you have are the final ones. With any other status they are not ready, and no message says when they are: do not repeat the request. Finish with the lines you have, and say that they are not the final words.
 
 Only a last pointer tells you that your join is over. If your Envoy session was gone for an hour or more, your join can have ended with no message. Send `JOIN` again if you still need the meeting.
 

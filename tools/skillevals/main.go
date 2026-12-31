@@ -5,11 +5,8 @@
 // CI holds no model credential, so it calls no model. This command does: it
 // gives a model the skill, an eval's prompt and messages, and tools that reach
 // only an invented unit (unit.go), and writes what the model did under
-// testdata/runs. The package's tests grade those runs in CI against what the
-// evals expect now. They refuse a run of another model, one with other text
-// than the model or its judge would read now, one that its judge did not read
-// against each expectation, and an eval with too few runs, until this command
-// records it again.
+// testdata/runs. The package's tests grade those runs in CI. The README's
+// section "Skill evals" says what they refuse and how to record again.
 //
 // A second model call judges each run against the eval's expectations, which
 // are prose. Everything else is graded without a model.
@@ -18,8 +15,10 @@
 // -only names. It writes each eval and each query as it ends, and a new start
 // goes on from there. It writes all runs of an eval, right or wrong: a run
 // that fails is a finding about the skill, not a run to repeat until it passes.
-// Only an agent that does not end its turn (maxTurns) leaves no run: the
-// command stops with an error that says so.
+// The command stops with an error, and writes nothing for that eval, when an
+// agent does not end its turn (maxTurns), when the judge leaves an expectation
+// out three times, or when the provider refuses a call for another reason than
+// its rate limit.
 package main
 
 import (
@@ -71,21 +70,25 @@ func record(skillDir, runsDir, model string, count, parallel int, only string) e
 	if count < 1 || parallel < 1 {
 		return fmt.Errorf("-runs %d and -parallel %d must both be 1 or more", count, parallel)
 	}
-	target, err := filepath.Abs(runsDir)
+	if err := os.MkdirAll(runsDir, 0o755); err != nil {
+		return err
+	}
+	// The committed runs are the same directory from any place and by any link.
+	runsDir, err := filepath.EvalSymlinks(runsDir)
 	if err != nil {
 		return err
 	}
-	committed, err := filepath.Abs(committedRuns)
-	if err != nil {
+	if runsDir, err = filepath.Abs(runsDir); err != nil {
 		return err
 	}
-	if model != defaultModel && target == committed {
-		return errors.New("-model needs another -out: the committed runs are the default model's")
+	if strings.HasSuffix(filepath.ToSlash(runsDir), "/"+committedRuns) && (model != defaultModel || count != runsEach) {
+		return fmt.Errorf("-model and -runs need another -out: the committed runs are %d of %s", runsEach, defaultModel)
 	}
 	s, err := readSuite(skillDir, runsDir)
 	if err != nil {
 		return err
 	}
+	s.model, s.count = model, count
 	var chosen []string
 	if only != "" {
 		chosen = strings.Split(only, ",")
@@ -99,16 +102,19 @@ func record(skillDir, runsDir, model string, count, parallel int, only string) e
 	if tags := os.Getenv("SKILLEVALS_TAGS"); tags != "" {
 		headers = append(headers, option.WithHeader("x-litellm-tags", tags))
 	}
-	r := &recorder{suite: s, client: anthropic.NewClient(headers...), model: model, slots: make(chan struct{}, parallel)}
+	r := &recorder{suite: s, client: anthropic.NewClient(headers...), slots: make(chan struct{}, parallel)}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Hour)
 	defer cancel()
-	if err := os.MkdirAll(runsDir, 0o755); err != nil {
-		return err
-	}
 	wrong := 0
 	for i := range s.evals {
 		e := &s.evals[i]
-		if chosen == nil && len(s.stale(e, model, count)) == 0 || chosen != nil && !slices.Contains(chosen, strconv.Itoa(e.ID)) {
+		wanted := slices.Contains(chosen, strconv.Itoa(e.ID)) // -only named it
+		if chosen == nil {
+			replays, err := s.replay(e)
+			// A record that no unit can replay is no record of e as it is now.
+			wanted = err != nil || len(s.stale(e, replays)) > 0
+		}
+		if !wanted {
 			continue
 		}
 		out := &evalRecord{Model: model, RecordedAt: time.Now().UTC().Format(time.RFC3339), InputSHA256: s.evalInput(e), Runs: make([]run, count)}
@@ -119,12 +125,7 @@ func record(skillDir, runsDir, model string, count, parallel int, only string) e
 			return err
 		}
 		s.runs[e.ID] = out
-		dir, err := os.MkdirTemp("", "skillevals")
-		if err != nil {
-			return err
-		}
-		problems := s.gradeEval(dir, e)
-		_ = os.RemoveAll(dir)
+		problems := s.gradeEval(e)
 		fmt.Printf("%s: %d runs, %d problems\n", e.name(), count, len(problems))
 		for _, p := range problems {
 			fmt.Println("  " + p)
@@ -150,7 +151,7 @@ func record(skillDir, runsDir, model string, count, parallel int, only string) e
 // each query, so that a run that stops goes on from there.
 func (r *recorder) recordTriggers(ctx context.Context, file string, count int, all bool) ([]string, error) {
 	s := r.suite
-	why, missing := s.staleTriggers(r.model, count)
+	why, missing := s.staleTriggers()
 	if len(why) == 0 && !all {
 		return nil, nil
 	}
@@ -158,7 +159,7 @@ func (r *recorder) recordTriggers(ctx context.Context, file string, count int, a
 		missing = s.triggers
 	}
 	if len(missing) == len(s.triggers) {
-		s.triggerRuns = triggerRecord{Model: r.model, InputSHA256: s.triggerInput(), Runs: map[string][]bool{}}
+		s.triggerRuns = triggerRecord{Model: s.model, InputSHA256: s.triggerInput(), Runs: map[string][]bool{}}
 	}
 	for _, q := range s.goneQueries() {
 		delete(s.triggerRuns.Runs, q)
@@ -209,9 +210,18 @@ func writeJSON(path string, v any) error {
 	if err != nil {
 		return err
 	}
-	// Renamed into place: a run that stops here leaves the old file whole.
-	if err := os.WriteFile(path+".new", append(raw, '\n'), 0o644); err != nil {
+	// Renamed into place: a run that stops here leaves the old file whole, and
+	// two commands never write into one new file.
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".new-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(path+".new", path)
+	_, err = f.Write(append(raw, '\n'))
+	if err = errors.Join(err, f.Chmod(0o644), f.Close()); err == nil {
+		err = os.Rename(f.Name(), path)
+	}
+	if err != nil {
+		_ = os.Remove(f.Name())
+	}
+	return err
 }

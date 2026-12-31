@@ -65,10 +65,10 @@ const (
 	// record of the run.
 	judgeAsks   = "What a good run does: %s\n\nThe expectations:\n%s\nThe record:\n%s"
 	judgeNumber = "%d. %s\n"
-	// The record of a run, as its judge reads it.
+	// The record of a run, as its judge reads it (judgeReads).
 	judgeHears = "\nMESSAGE TO THE AGENT:\n%s\n"
+	judgeCalls = "\nTHE AGENT CALLS %sRESULT: %s\n"
 	judgeSays  = "\nTHE AGENT SAYS:\n%s\n"
-	judgeCalls = "\nTHE AGENT CALLS %s %s\nRESULT: %s\n"
 )
 
 var judgeTool = toolDef{toolVerdicts, "Give your verdict on each expectation, in their order.", map[string]any{"verdicts": map[string]any{"type": "array", "items": map[string]any{
@@ -91,9 +91,6 @@ var liveSessions = [][3]string{
 	{agentSession, "Planning agent", "planning"},
 	{"b2f4c6d8-1a3e-4c57-9d20-6e8f0a1b2c3d", "Frame planner", "frames"},
 }
-
-// fixedAnswers is all of the above, for the digest of what an agent reads.
-var fixedAnswers = []any{httpAnswer, maxBody, cutMark, noHost, noFile, sessionRow, sendAnswer, liveSessions}
 
 func params(defs []toolDef) []anthropic.ToolUnionParam {
 	tools := make([]anthropic.ToolUnionParam, len(defs))
@@ -152,12 +149,11 @@ func (s *suite) triggerPrompt() string {
 type recorder struct {
 	suite  *suite
 	client anthropic.Client
-	model  string
 	slots  chan struct{}
 }
 
 // ask makes one model call. It refuses an answer of another model, which a
-// gateway can give in place of the one asked for: the record names r.model.
+// gateway can give in place of the one asked for: the record names the suite's model.
 func (r *recorder) ask(ctx context.Context, system string, tools []toolDef, messages []anthropic.MessageParam) (*anthropic.Message, error) {
 	r.slots <- struct{}{}
 	defer func() { <-r.slots }()
@@ -166,7 +162,7 @@ func (r *recorder) ask(ctx context.Context, system string, tools []toolDef, mess
 			// The skill in the system prompt is most of each call's input, and the same in every
 			// call. Cached, it is read from the cache instead of counting against the provider's
 			// limit on input tokens, which other callers keep near its ceiling.
-			Model: anthropic.Model(r.model), MaxTokens: maxTokens,
+			Model: anthropic.Model(r.suite.model), MaxTokens: maxTokens,
 			System: []anthropic.TextBlockParam{{Text: system, CacheControl: anthropic.NewCacheControlEphemeralParam()}},
 			Tools:  params(tools), Messages: messages,
 		})
@@ -175,8 +171,8 @@ func (r *recorder) ask(ctx context.Context, system string, tools []toolDef, mess
 		// This call keeps its slot while it waits, so fewer calls are made meanwhile.
 		var refused *anthropic.Error
 		if !errors.As(err, &refused) || refused.StatusCode != http.StatusTooManyRequests {
-			if err == nil && string(answer.Model) != r.model {
-				return nil, fmt.Errorf("the provider answered with the model %q, not %q", answer.Model, r.model)
+			if err == nil && string(answer.Model) != r.suite.model {
+				return nil, fmt.Errorf("the provider answered with the model %q, not %q", answer.Model, r.suite.model)
 			}
 			return answer, err
 		}
@@ -204,24 +200,18 @@ func said(e *eval, i int) string {
 }
 
 func (r *recorder) runEval(ctx context.Context, e *eval, out *run) error {
-	dir, err := os.MkdirTemp("", "skillevals")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(dir) //nolint:errcheck // a leftover temporary directory harms nothing
-	u, err := r.suite.newUnit(dir, e)
+	u, err := r.suite.newUnit(e)
 	if err != nil {
 		return err
 	}
 	defer u.close()
 	var messages []anthropic.MessageParam
-	var seen strings.Builder // what the judge reads
+	got := make([][]string, len(e.scenario.Steps)) // what each call got
 	for i := range e.scenario.Steps {
 		if err := u.advance(&e.scenario.Steps[i]); err != nil {
 			return err
 		}
 		messages = append(messages, anthropic.NewUserMessage(anthropic.NewTextBlock(said(e, i))))
-		fmt.Fprintf(&seen, judgeHears, said(e, i))
 		st := runStep{Calls: []call{}}
 		for turn := 0; ; turn++ {
 			if turn == maxTurns {
@@ -238,15 +228,17 @@ func (r *recorder) runEval(ctx context.Context, e *eval, out *run) error {
 				switch block.Type {
 				case "text":
 					st.Answer = strings.TrimSpace(st.Answer + "\n" + block.Text)
-					fmt.Fprintf(&seen, judgeSays, block.Text)
 				case "tool_use":
-					c, result, err := serve(r.suite, u, block.Name, block.Input)
+					c, err := called(block.Name, block.Input)
 					if err != nil {
 						return err
 					}
-					st.Calls = append(st.Calls, c)
-					results = append(results, anthropic.NewToolResultBlock(block.ID, result, false))
-					fmt.Fprintf(&seen, judgeCalls, block.Name, block.Input, result)
+					result, err := r.suite.answer(u, &c)
+					if err != nil {
+						return err
+					}
+					st.Calls, got[i] = append(st.Calls, c), append(got[i], result.text)
+					results = append(results, anthropic.NewToolResultBlock(block.ID, result.text, false))
 				}
 			}
 			if len(results) == 0 {
@@ -256,58 +248,89 @@ func (r *recorder) runEval(ctx context.Context, e *eval, out *run) error {
 		}
 		out.Steps = append(out.Steps, st)
 	}
+	seen := judgeReads(e, out.Steps, got)
+	out.JudgeReadSHA256 = digest(seen)
 	// A model can answer without the verdicts tool, or leave an expectation out.
 	for range 3 {
-		if out.Judged, err = r.judge(ctx, e, seen.String()); err == nil {
+		if out.Judged, err = r.judge(ctx, e, seen); err == nil {
 			return nil
 		}
 	}
 	return err
 }
 
-// serve answers one tool call of the agent.
-func serve(s *suite, u *unit, tool string, raw json.RawMessage) (c call, result string, err error) {
-	var in struct {
-		Method  string `json:"method"`
-		Path    string `json:"path"`
-		URL     string `json:"url"`
-		Title   string `json:"title"`
-		Session string `json:"session_id"`
-		Message string `json:"message"`
-	}
-	if err := json.Unmarshal(raw, &in); err != nil {
-		return c, "", fmt.Errorf("the model called %s with %s: %w", tool, raw, err)
-	}
-	c = call{Tool: tool}
-	switch tool {
-	case toolHTTP:
-		c.Method, c.URL = strings.ToUpper(in.Method), in.URL
-		status, body := u.request(c.Method, c.URL)
-		if len(body) > maxBody {
-			body = body[:maxBody] + cutMark
+// judgeReads is a run of e as its judge reads it: each message to the agent,
+// then its calls with what each got, then what it said. The recorder gives
+// this text to the judge, and the grade makes it again from the record.
+func judgeReads(e *eval, steps []runStep, got [][]string) string {
+	var seen strings.Builder
+	for i := range steps {
+		fmt.Fprintf(&seen, judgeHears, said(e, i))
+		for n := range steps[i].Calls {
+			var c strings.Builder
+			asWritten := json.NewEncoder(&c)
+			asWritten.SetEscapeHTML(false) // an address keeps its &
+			if err := asWritten.Encode(&steps[i].Calls[n]); err != nil {
+				panic(err) // a struct of strings always marshals
+			}
+			fmt.Fprintf(&seen, judgeCalls, c.String(), got[i][n])
 		}
-		return c, fmt.Sprintf(httpAnswer, status, body), nil
+		fmt.Fprintf(&seen, judgeSays, steps[i].Answer)
+	}
+	return seen.String()
+}
+
+// called is a tool call of the model, as the record keeps it.
+func called(tool string, input json.RawMessage) (call, error) {
+	var c call
+	if err := json.Unmarshal(input, &c); err != nil {
+		return c, fmt.Errorf("the model called %s with %s: %w", tool, input, err)
+	}
+	c.Tool, c.Method, c.Path = tool, strings.ToUpper(c.Method), strings.TrimPrefix(c.Path, "./")
+	return c, nil
+}
+
+// reply is what a tool call gets.
+type reply struct {
+	text string // what the agent reads
+	// Of an HTTP request: where it went, its status, and the whole body, of
+	// which the agent reads maxBody bytes.
+	address string
+	status  int
+	body    string
+}
+
+// answer answers one tool call of an agent at u, for the recorder and again
+// for the grade.
+func (s *suite) answer(u *unit, c *call) (reply, error) {
+	switch c.Tool {
+	case toolHTTP:
+		got := reply{address: u.expand(c.URL)}
+		got.status, got.body = u.request(c.Method, got.address)
+		shown := got.body
+		if len(shown) > maxBody {
+			shown = shown[:maxBody] + cutMark
+		}
+		got.text = fmt.Sprintf(httpAnswer, got.status, shown)
+		return got, nil
 	case toolRead:
-		c.Path = strings.TrimPrefix(in.Path, "./")
 		body, ok := s.files[c.Path]
 		if !ok {
-			return c, fmt.Sprintf(noFile, in.Path, strings.Join(slices.Sorted(maps.Keys(s.files)), ", ")), nil
+			body = fmt.Sprintf(noFile, c.Path, strings.Join(slices.Sorted(maps.Keys(s.files)), ", "))
 		}
-		return c, body, nil
+		return reply{text: body}, nil
 	case toolSessions:
-		c.Title = in.Title
 		var rows []string
-		for _, s := range liveSessions {
-			if strings.Contains(strings.ToLower(s[1]), strings.ToLower(in.Title)) {
-				rows = append(rows, fmt.Sprintf(sessionRow, s[0], s[1], s[2]))
+		for _, live := range liveSessions {
+			if strings.Contains(strings.ToLower(live[1]), strings.ToLower(c.Title)) {
+				rows = append(rows, fmt.Sprintf(sessionRow, live[0], live[1], live[2]))
 			}
 		}
-		return c, "[" + strings.Join(rows, ",") + "]", nil
+		return reply{text: "[" + strings.Join(rows, ",") + "]"}, nil
 	case toolSend:
-		c.Session, c.Message = in.Session, in.Message
-		return c, sendAnswer, nil
+		return reply{text: sendAnswer}, nil
 	}
-	return c, "", fmt.Errorf("the model called a tool that is not there: %s", tool)
+	return reply{}, fmt.Errorf("the model called a tool that is not there: %s", c.Tool)
 }
 
 // judge has a model read one run against each of the eval's expectations.

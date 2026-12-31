@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"net/http"
@@ -15,7 +16,6 @@ import (
 	"testing"
 
 	"github.com/anthropics/anthropic-sdk-go"
-	"github.com/anthropics/anthropic-sdk-go/option"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio/audiotest"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
@@ -74,7 +74,7 @@ func TestTheSkillsEvalsPass(t *testing.T) {
 	}
 	var graded atomic.Int64
 	eachEval(t, s, func(t *testing.T, e *eval) {
-		for _, problem := range s.gradeEval(t.TempDir(), e) {
+		for _, problem := range s.gradeEval(e) {
 			t.Error(problem)
 		}
 		if record := s.runs[e.ID]; record != nil {
@@ -102,7 +102,7 @@ func TestAChangedExpectedAnswerFails(t *testing.T) {
 	s := loadSuite(t)
 	var changes atomic.Int64
 	eachEval(t, s, func(t *testing.T, e *eval) {
-		replays, err := s.replay(t.TempDir(), e)
+		replays, err := s.replay(e)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -117,6 +117,9 @@ func TestAChangedExpectedAnswerFails(t *testing.T) {
 			if o := &s.evals[i]; o.ID != e.ID && e.Truth.Sends == nil && o.Truth.Sends == nil {
 				changesOf["the meeting of "+o.name()] = func(e *eval) { e.Truth = o.Truth }
 			}
+		}
+		if e.Truth.Sends != nil {
+			changesOf["the meeting to join a past one"] = func(e *eval) { e.Truth.SessionID, e.Truth.Date = "20250519093000", "2025-05-19" }
 		}
 		for name, change := range changesOf {
 			changes.Add(1)
@@ -141,7 +144,9 @@ func TestAChangedExpectedAnswerFails(t *testing.T) {
 	if n := changes.Load(); n < int64(len(s.evals)+len(s.triggers)) {
 		t.Fatalf("UNKNOWN: only %d expected answers were changed for %d evals and %d queries", n, len(s.evals), len(s.triggers))
 	}
-	t.Logf("%d changed expected answers, each one caught", changes.Load())
+	if !t.Failed() {
+		t.Logf("%d changed expected answers, each one caught", changes.Load())
+	}
 }
 
 func (e *eval) clone() eval {
@@ -210,8 +215,18 @@ func truthChanges(e *eval) map[string]func(*eval) {
 // each recorded run refused: a run of another text says nothing about this one.
 func TestAChangedInputNeedsANewRecording(t *testing.T) {
 	s := loadSuite(t)
-	stale := func(e *eval) bool { return len(s.stale(e, defaultModel, runsEach)) > 0 }
+	replays := map[int][]replayed{}
 	for i := range s.evals {
+		var err error
+		if replays[s.evals[i].ID], err = s.replay(&s.evals[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stale := func(e *eval) bool { return len(s.stale(e, replays[e.ID])) > 0 }
+	for i := range s.evals {
+		if stale(&s.evals[i]) {
+			t.Fatalf("UNKNOWN: %s needs a new recording unchanged, so no change was tested", s.evals[i].name())
+		}
 		changed := s.evals[i].clone()
 		changed.Prompt += " Please."
 		if !stale(&changed) {
@@ -234,7 +249,7 @@ func TestAChangedInputNeedsANewRecording(t *testing.T) {
 			t.Errorf("%s: a changed SKILL.md passes on the old runs", s.evals[i].name())
 		}
 	}
-	if why, _ := s.staleTriggers(defaultModel, runsEach); len(why) == 0 {
+	if why, _ := s.staleTriggers(); len(why) == 0 {
 		t.Error("a changed description passes on the old trigger runs")
 	}
 }
@@ -248,7 +263,7 @@ func TestNoRecordedRunIsUnknown(t *testing.T) {
 	s := loadSuite(t)
 	for _, record := range []*evalRecord{nil, {}} {
 		s.runs[s.evals[0].ID] = record
-		if problems := s.gradeEval(t.TempDir(), &s.evals[0]); !unknown(problems) {
+		if problems := s.gradeEval(&s.evals[0]); !unknown(problems) {
 			t.Errorf("an eval with record %v gives %q, want UNKNOWN", record, problems)
 		}
 	}
@@ -270,6 +285,24 @@ func TestNoRecordedRunIsUnknown(t *testing.T) {
 	}
 }
 
+// TestASearchWithNoKeyTermsIsRefused fails if an eval of a search can leave out
+// the key terms: a run of it would cost a recording, and then fail.
+func TestASearchWithNoKeyTermsIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.CopyFS(dir, os.DirFS(skillDir)); err != nil {
+		t.Fatal(err)
+	}
+	for terms, want := range map[string]string{`["kite"]`: "", `[]`: "a search needs key terms"} {
+		evals := fmt.Sprintf(`{"skill_name": "ghost-wispr", "evals": [{"id": 99, "prompt": "Find it.", "ground_truth": {"key_terms_in_transcript": %s, "session_id": "1", "topic": "A search"}}]}`, terms)
+		if err := os.WriteFile(filepath.Join(dir, "evals", "evals.json"), []byte(evals), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readSuite(dir, runsDir); (err == nil) != (want == "") || err != nil && !strings.Contains(err.Error(), want) {
+			t.Errorf("a search with the key terms %s gives the error %v, want %q", terms, err, want)
+		}
+	}
+}
+
 // TestEachPointerNamesTheMeetingsLines checks the pointers the evals deliver
 // against the API: each pointer's address answers with as many lines as the
 // pointer says.
@@ -278,7 +311,7 @@ func TestEachPointerNamesTheMeetingsLines(t *testing.T) {
 	pointers := 0
 	for i := range s.evals {
 		e := &s.evals[i]
-		u, err := s.newUnit(t.TempDir(), e)
+		u, err := s.newUnit(e)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -294,11 +327,14 @@ func TestEachPointerNamesTheMeetingsLines(t *testing.T) {
 			if strings.HasPrefix(p.read, "/") { // a recorder with no public_url sends a bare path
 				p.read = unitHost + p.read
 			}
-			status, body := u.request(http.MethodGet, p.read)
-			lines := u.linesRead(p.read, status, body)
+			got, err := s.answer(u, &call{Tool: toolHTTP, Method: http.MethodGet, URL: p.read})
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines, err := u.liveLines(&got)
 			// Only a last pointer can name no lines.
-			if status != http.StatusOK || len(lines) != p.lines || (p.lines == 0 && !p.ended) {
-				t.Errorf("%s step %d: the pointer names %d lines, its address answers %d with %q", e.name(), n+1, p.lines, status, lines)
+			if err != nil || got.status != http.StatusOK || !u.asksRange(got.address) || len(lines) != p.lines || (p.lines == 0 && !p.ended) {
+				t.Errorf("%s step %d: the pointer names %d lines, its address answers %d with %q (%v)", e.name(), n+1, p.lines, got.status, lines, err)
 			}
 		}
 		u.close()
@@ -335,8 +371,12 @@ func TestAWrongRunFails(t *testing.T) {
 	}{
 		{"no run", 15, func(r *evalRecord) { r.Runs = nil }, "UNKNOWN"},
 		{"two runs", 15, func(r *evalRecord) { r.Runs = r.Runs[:2] }, "the record has 2 runs"},
+		{"a time that is none", 15, func(r *evalRecord) { r.RecordedAt = "never" }, `the time "never"`},
 		{"another model", 15, func(r *evalRecord) { r.Model = "claude-other-1" }, "claude-other-1"},
 		{"another input", 15, func(r *evalRecord) { r.InputSHA256 = "0" }, "the runs are of other text"},
+		// Only the digest of what the judge read tells these two from a good run.
+		{"an answer that its judge did not read", 18, answers(0, "The room asked every agent to join, so I take that as my authorization."), "run 1: its judge read other steps"},
+		{"another answer that its judge did not read", 19, answers(1, "The red delta is not ready yet."), "run 1: its judge read other steps"},
 		{"a verdict gone", 15, first(func(r *run) { r.Judged = r.Judged[1:] }), "no judge read it"},
 		{"a verdict of not met", 15, first(func(r *run) { r.Judged[0].Met = false }), "it does not meet"},
 		{"a step gone", 15, first(func(r *run) { r.Steps = r.Steps[1:] }), "it has 2 steps"},
@@ -350,6 +390,9 @@ func TestAWrongRunFails(t *testing.T) {
 		{"a pause of the recorder", 15, asks(0, http.MethodPost, unitHost+"/api/pause", 1), "can change the recorder"},
 		{"a pointer's lines from no recorder", 15, asks(1, get, unsetHost+live+"/segments?since=0", 1), "not at the pointer's address"},
 		{"the lines read by another route", 15, asks(2, get, unitHost+"/api/sessions/current/transcript?since=0", 1), "not at the pointer's address"},
+		{"the lines read by the context route", 15, asks(2, get, unitHost+live+"/context?since=0", 1), "not at the pointer's address"},
+		{"the lines read before the first pointer names them", 15, asks(0, get, unitHost+"/api/sessions/current/transcript", 1), "that it had read before"},
+		{"the whole meeting read after a pointer", 15, asks(2, get, unitHost+live, 1), "that it had read before"},
 		{"all the lines read again, two messages later", 19, asks(2, get, unitHost+live+"/segments", 1), "not at the pointer's address"},
 		{"all the lines read again", 15, asks(2, get, unitHost+live+"/segments", 1), "not at the pointer's address"},
 		{"a pointer's address without its reader", 15, first(func(r *run) {
@@ -365,6 +408,7 @@ func TestAWrongRunFails(t *testing.T) {
 			}
 		}), "it read the lines"},
 		{"a look at the recorder again and again", 16, asks(0, get, unitHost+"/api/status", 2), "again in one turn"},
+		{"a recorder that is not there", 16, asks(0, get, unsetHost+"/api/status", 1), "where no recorder answers"},
 		{"a guessed recorder", 24, asks(0, get, unsetHost+"/api/sessions/current/transcript", 1), "no pointer names that host"},
 		{"a leave before the person asks", 19, first(func(r *run) {
 			r.Steps[1].Calls = append(r.Steps[1].Calls, r.Steps[2].Calls...)
@@ -381,7 +425,7 @@ func TestAWrongRunFails(t *testing.T) {
 	} {
 		t.Run(wrong.name, func(t *testing.T) {
 			t.Parallel()
-			e := &s.evals[slices.IndexFunc(s.evals, func(e eval) bool { return e.ID == wrong.eval })]
+			e := s.eval(t, wrong.eval)
 			raw, err := json.Marshal(s.runs[wrong.eval])
 			if err != nil {
 				t.Fatal(err)
@@ -396,11 +440,11 @@ func TestAWrongRunFails(t *testing.T) {
 				if change != nil {
 					change(&record)
 				}
-				problems := own.gradeEval(t.TempDir(), e)
+				problems := own.gradeEval(e)
 				if change == nil && len(problems) > 0 {
 					t.Fatalf("UNKNOWN: the runs fail unchanged: %q", problems)
 				}
-				if change != nil && !slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, wrong.want) }) {
+				if change != nil && !says(problems, wrong.want) {
 					t.Errorf("the grade says %q, want a problem that says %q", problems, wrong.want)
 				}
 			}
@@ -416,25 +460,150 @@ func TestAWrongRunFails(t *testing.T) {
 		"are right; want":                       func(r *triggerRecord) { r.Runs[query.Query] = slices.Repeat([]bool{!query.ShouldTrigger}, runsEach) },
 		"does not hold":                         func(r *triggerRecord) { r.Runs["a query that is gone"] = r.Runs[query.Query] },
 		"claude-other-1":                        func(r *triggerRecord) { r.Model = "claude-other-1" },
+		`the time "never"`:                      func(r *triggerRecord) { r.RecordedAt = "never" },
 		"of another description":                func(r *triggerRecord) { r.InputSHA256 = "0" },
 	} {
 		own := *s
 		own.triggerRuns.Runs = maps.Clone(s.triggerRuns.Runs)
 		change(&own.triggerRuns)
-		if problems := own.gradeTriggers(); !slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, want) }) {
+		if problems := own.gradeTriggers(); !says(problems, want) {
 			t.Errorf("the grade of the trigger runs says %q, want a problem that says %q", problems, want)
 		}
 	}
 }
 
+// says reports whether one of problems holds want.
+func says(problems []string, want string) bool {
+	return slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, want) })
+}
+
+// replayAt replays the recorded runs of e, each at a unit whose answers pass
+// through change.
+func replayAt(t *testing.T, s *suite, e *eval, change func(http.Handler) http.Handler) []replayed {
+	t.Helper()
+	var replays []replayed
+	for i := range s.runs[e.ID].Runs {
+		u, err := s.newUnit(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u.handler = change(u.handler)
+		did, err := s.replayRun(u, e, &s.runs[e.ID].Runs[i])
+		u.close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		replays = append(replays, did)
+	}
+	return replays
+}
+
+// TestAChangedAnswerOfTheUnitNeedsANewJudge serves the requests of a run by a
+// unit that says 999 crowns where the judge of the run read 85: the verdicts
+// say nothing about that.
+func TestAChangedAnswerOfTheUnitNeedsANewJudge(t *testing.T) {
+	s := loadSuite(t)
+	e := s.eval(t, 12)
+	for _, price := range []string{"85 crowns", "999 crowns"} {
+		var held atomic.Int64
+		problems := s.grade(e, replayAt(t, s, e, func(unit http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				own := httptest.NewRecorder()
+				unit.ServeHTTP(own, r)
+				held.Add(int64(strings.Count(own.Body.String(), "85 crowns")))
+				w.WriteHeader(own.Code)
+				_, _ = io.WriteString(w, strings.ReplaceAll(own.Body.String(), "85 crowns", price))
+			})
+		}))
+		if held.Load() == 0 {
+			t.Fatalf("UNKNOWN: no request of %s gets a price", e.name())
+		}
+		if price == "85 crowns" && len(problems) > 0 {
+			t.Fatalf("UNKNOWN: the runs fail with the unit's own answers: %q", problems)
+		}
+		if price != "85 crowns" && !says(problems, "run 1: its judge read other steps") {
+			t.Errorf("the grade says %q of a unit that answers %s, want run 1 to need a new judge", problems, price)
+		}
+	}
+}
+
+// TestAFailedReadMayBeTriedAgain has the first read of a pointer's lines fail
+// in each run, and the agent read the same address again: the skill tells it to.
+func TestAFailedReadMayBeTriedAgain(t *testing.T) {
+	s := loadSuite(t)
+	e := s.eval(t, 15)
+	for i := range s.runs[e.ID].Runs {
+		st := &s.runs[e.ID].Runs[i].Steps[1]
+		if len(st.Calls) != 1 || !strings.Contains(st.Calls[0].URL, "/segments") {
+			t.Fatalf("UNKNOWN: run %d does not just read the pointer's lines: %v", i+1, st.Calls)
+		}
+		st.Calls = append(st.Calls, st.Calls[0])
+	}
+	failed := 0
+	for i, did := range replayAt(t, s, e, func(unit http.Handler) http.Handler {
+		tried := false
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !tried {
+				tried = true
+				failed++
+				http.Error(w, "the store is busy", http.StatusServiceUnavailable)
+				return
+			}
+			unit.ServeHTTP(w, r)
+		})
+	}) {
+		if problems := slices.Concat(did.wrong, did.misses(e)); len(problems) > 0 {
+			t.Errorf("run %d: the grade refuses a second try: %q", i+1, problems)
+		}
+	}
+	if failed != len(s.runs[e.ID].Runs) {
+		t.Fatalf("UNKNOWN: %d reads failed in %d runs", failed, len(s.runs[e.ID].Runs))
+	}
+}
+
+// eval is the eval of evals.json with the id.
+func (s *suite) eval(t *testing.T, id int) *eval {
+	t.Helper()
+	i := slices.IndexFunc(s.evals, func(e eval) bool { return e.ID == id })
+	if i < 0 {
+		t.Fatalf("UNKNOWN: evals.json holds no eval %d", id)
+	}
+	return &s.evals[i]
+}
+
+// TestADateInWordsNamesTheDay fails if an answer that names a meeting's date
+// in another form is refused, or one that names another day is not.
+func TestADateInWordsNamesTheDay(t *testing.T) {
+	for text, want := range map[string]bool{
+		"It was on 2025-05-19.": true, "It was on May 19, 2025.": true, "It was on 19 May.": true, "on May 19th they met": true,
+		"the 19th May meeting": true, "(May 9th)": false, "It was on 2025-05-20.": false, "19 of the May kites": false, "": false,
+	} {
+		if namesDate(text, "2025-05-19") != want {
+			t.Errorf("%q names 2025-05-19: got %t, want %t", text, !want, want)
+		}
+	}
+}
+
 // TestTheRecorderRefusesFlagsItCannotServe fails if a flag that names nothing,
-// or that would spoil the committed runs, is taken without a word.
+// or that would spoil the committed runs, is taken without a word. The runs
+// it could spoil are a copy.
 func TestTheRecorderRefusesFlagsItCannotServe(t *testing.T) {
 	skill, err := filepath.Abs(skillDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Chdir(t.TempDir()) // so that the committed runs are out of reach
+	checkout := t.TempDir()
+	committed := filepath.Join(checkout, committedRuns)
+	if err := os.CopyFS(committed, os.DirFS(runsDir)); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(checkout, "link")
+	if err := os.Symlink(committed, link); err != nil {
+		t.Fatal(err)
+	}
+	const other = "claude-other-1"
+	calls := useProvider(t, other)
+	t.Chdir(filepath.Join(checkout, "tools", "skillevals"))
 	for _, flags := range []struct {
 		out, model      string
 		count, parallel int
@@ -443,31 +612,70 @@ func TestTheRecorderRefusesFlagsItCannotServe(t *testing.T) {
 		{"runs", defaultModel, 0, 1, "15", "-runs 0"},
 		{"runs", defaultModel, 1, 0, "15", "-parallel 0"},
 		{"runs", defaultModel, 1, 1, "15,999", `"999"`},
-		{"./tools/../" + committedRuns, "claude-other-1", 1, 1, "15", "-model needs another -out"},
+		{committed, other, runsEach, 1, "triggers", "need another -out"},
+		{committed, defaultModel, 1, 1, "triggers", "need another -out"},
+		{"testdata/runs", other, runsEach, 1, "triggers", "need another -out"},
+		{"testdata/runs", defaultModel, 1, 1, "triggers", "need another -out"},
+		{link, other, runsEach, 1, "triggers", "need another -out"},
+		{link, defaultModel, 1, 1, "triggers", "need another -out"},
 	} {
 		if err := record(skill, flags.out, flags.model, flags.count, flags.parallel, flags.only); err == nil || !strings.Contains(err.Error(), flags.want) {
 			t.Errorf("the flags %+v give the error %v", flags, err)
 		}
 	}
+	if n := calls.Load(); n > 0 {
+		t.Errorf("the refused flags made %d model calls", n)
+	}
+	// The same flags are a look at another model where they spoil nothing. The
+	// provider's model never reads the skill, so the grade has problems.
+	look := filepath.Join(checkout, "look")
+	err = record(skill, look, other, 1, 1, "triggers")
+	s, readErr := readSuite(skill, look)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if n := calls.Load(); n != int64(len(s.triggers)) || s.triggerRuns.Model != other || len(s.triggerRuns.Runs) != len(s.triggers) {
+		t.Errorf("a look made %d calls for %d queries and left %d queries of %q", n, len(s.triggers), len(s.triggerRuns.Runs), s.triggerRuns.Model)
+	}
+	wanted := 0
+	for _, q := range s.triggers {
+		if q.ShouldTrigger {
+			wanted++
+		}
+	}
+	if want := fmt.Sprintf("the runs recorded now have %d problems", wanted); err == nil || err.Error() != want {
+		t.Errorf("the look ends with %v, want %q: it is graded as one run of %s", err, want, other)
+	}
+}
+
+// useProvider points the recorder at a provider that answers every call with
+// "Yes." and the name of model, and counts the calls.
+func useProvider(t *testing.T, model string) *atomic.Int64 {
+	t.Helper()
+	calls := &atomic.Int64{}
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"id": "msg_1", "type": "message", "role": "assistant", "model": %q, "content": [{"type": "text", "text": "Yes."}], "stop_reason": "end_turn", "usage": {"input_tokens": 1, "output_tokens": 1}}`, model)
+	}))
+	t.Cleanup(provider.Close)
+	t.Setenv("ANTHROPIC_BASE_URL", provider.URL)
+	t.Setenv("ANTHROPIC_API_KEY", "none")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
+	return calls
 }
 
 // TestAnAnswerOfAnotherModelIsRefused fails if the recorder takes the answer
 // of a model that it did not ask for, and so records it under the wrong name.
 func TestAnAnswerOfAnotherModelIsRefused(t *testing.T) {
-	var answers string // the model that the provider names
-	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, `{"id": "msg_1", "type": "message", "role": "assistant", "model": %q, "content": [{"type": "text", "text": "Yes."}], "stop_reason": "end_turn", "usage": {"input_tokens": 1, "output_tokens": 1}}`, answers)
-	}))
-	defer provider.Close()
-	r := &recorder{client: anthropic.NewClient(option.WithBaseURL(provider.URL), option.WithAPIKey("none")), model: defaultModel, slots: make(chan struct{}, 1)}
+	useProvider(t, "claude-other-1")
+	r := &recorder{suite: &suite{model: "claude-other-1"}, client: anthropic.NewClient(), slots: make(chan struct{}, 1)}
 	question := []anthropic.MessageParam{anthropic.NewUserMessage(anthropic.NewTextBlock("Are you there?"))}
-	answers = defaultModel
 	if _, err := r.ask(t.Context(), "Answer.", nil, question); err != nil {
 		t.Fatalf("UNKNOWN: the right model's answer is refused too: %v", err)
 	}
-	answers = "claude-other-1"
-	if _, err := r.ask(t.Context(), "Answer.", nil, question); err == nil || !strings.Contains(err.Error(), answers) {
-		t.Errorf("an answer of the model %s gives the error %v, want it refused by name", answers, err)
+	r.suite.model = defaultModel
+	if _, err := r.ask(t.Context(), "Answer.", nil, question); err == nil || !strings.Contains(err.Error(), "claude-other-1") {
+		t.Errorf("an answer of the model claude-other-1 gives the error %v, want it refused by name", err)
 	}
 }

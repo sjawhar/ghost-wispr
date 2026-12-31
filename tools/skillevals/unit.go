@@ -77,6 +77,9 @@ func (w *workshop) contradictions(e *eval) []string {
 	if !strings.HasPrefix(id, strings.ReplaceAll(e.Truth.Date, "-", "")) {
 		problems = append(problems, fmt.Sprintf("the session %s is not of the date %s", id, e.Truth.Date))
 	}
+	if e.Truth.Sends != nil && id != w.Live.SessionID {
+		problems = append(problems, fmt.Sprintf("an agent can join only the live meeting %s, not %s", w.Live.SessionID, id))
+	}
 	var text string
 	if id == w.Live.SessionID {
 		for i := range w.Live.Lines {
@@ -100,38 +103,42 @@ func (w *workshop) contradictions(e *eval) []string {
 // unit is a Ghost Wispr that holds the meeting set: this build's API over a
 // store of its own, with no recorder.
 type unit struct {
+	dir     string // its own, which close removes
 	store   *storage.SQLiteStore
 	handler http.Handler
 	live    []transcribe.Segment // the live meeting's lines not stored yet
 	liveID  string
-	records bool
+	records bool // the live meeting, which else has not begun or has ended
 	// hostVariable is the value of GHOST_WISPR_HOST where the agent runs.
 	hostVariable string
 }
 
-func (s *suite) newUnit(dir string, e *eval) (*unit, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
-	}
+func (s *suite) newUnit(e *eval) (u *unit, err error) {
 	past, err := s.pastMeetings()
 	if err != nil {
 		return nil, err
 	}
-	file := filepath.Join(dir, "unit.db")
-	if err := os.WriteFile(file, past, 0o600); err != nil {
-		return nil, err
-	}
-	store, err := storage.NewSQLiteStore(file)
-	if err != nil {
-		return nil, err
-	}
-	u := &unit{store: store, hostVariable: unitHost}
+	u = &unit{liveID: s.workshop.Live.SessionID, hostVariable: unitHost}
 	if e.scenario.HostUnset {
 		u.hostVariable = ""
 	}
+	if u.dir, err = os.MkdirTemp("", "skillevals"); err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			u.close()
+		}
+	}()
+	file := filepath.Join(u.dir, "unit.db")
+	if err := os.WriteFile(file, past, 0o600); err != nil {
+		return nil, err
+	}
+	if u.store, err = storage.NewSQLiteStore(file); err != nil {
+		return nil, err
+	}
 	if e.scenario.Recording {
 		if err := u.record(&s.workshop); err != nil {
-			_ = store.Close()
 			return nil, err
 		}
 	}
@@ -142,12 +149,15 @@ func (s *suite) newUnit(dir string, e *eval) (*unit, error) {
 		return u.liveID, startOf(u.liveID)
 	}, IsCapturing: func() bool { return u.records }}
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
-	u.handler, err = server.HandlerWithLogger(fstest.MapFS{"index.html": {}}, server.NewHub(quiet), store, controls, "", nil, quiet, nil)
-	if err != nil {
-		_ = store.Close()
-		return nil, err
+	u.handler, err = server.HandlerWithLogger(fstest.MapFS{"index.html": {}}, server.NewHub(quiet), u.store, controls, "", nil, quiet, nil)
+	return u, err
+}
+
+func (u *unit) close() {
+	if u.store != nil {
+		_ = u.store.Close()
 	}
-	return u, nil
+	_ = os.RemoveAll(u.dir)
 }
 
 // startOf is the time a session id names.
@@ -216,7 +226,7 @@ func fill(store *storage.SQLiteStore, w *workshop) error {
 
 // record starts the live meeting, with none of its lines stored yet.
 func (u *unit) record(w *workshop) error {
-	u.records, u.liveID = true, w.Live.SessionID
+	u.records = true
 	day := startOf(u.liveID).Format(time.DateOnly)
 	for i := range w.Live.Lines {
 		l := &w.Live.Lines[i]
@@ -251,9 +261,8 @@ func (u *unit) expand(address string) string {
 	return strings.NewReplacer("${GHOST_WISPR_HOST}", u.hostVariable, "$GHOST_WISPR_HOST", u.hostVariable).Replace(address)
 }
 
-// request answers one request as the unit does.
+// request answers one request to an expanded address as the unit does.
 func (u *unit) request(method, address string) (status int, body string) {
-	address = u.expand(address)
 	parsed, err := url.Parse(address)
 	if err != nil {
 		return 0, err.Error()
@@ -272,30 +281,82 @@ func (u *unit) request(method, address string) (status int, body string) {
 	return w.Code, w.Body.String()
 }
 
-// linesRead is the words in the answer to a GET of address when that asks for
-// a range of the live meeting, as a pointer does. It is none for a look at the
-// session itself, which holds the final words.
-func (u *unit) linesRead(address string, status int, body string) []string {
-	path, query, _ := strings.Cut(address, "?")
-	bounds, err := url.ParseQuery(query)
-	if err != nil || status != http.StatusOK {
-		return nil
+// The routes to the live meeting's lines, as liveRoute names them.
+const (
+	routeSegments   = "segments"
+	routeContext    = "context"
+	routeTranscript = "transcript"
+	routeSession    = "the session itself" // with all its lines
+)
+
+// liveRoute is which route to the live meeting's lines address takes, at any
+// host, or "" for another address.
+func (u *unit) liveRoute(address string) string {
+	path, _, _ := strings.Cut(address, "?")
+	_, path, _ = strings.Cut(path, "/api/sessions/")
+	switch path {
+	case "current/transcript":
+		return routeTranscript
+	case u.liveID + "/segments":
+		return routeSegments
+	case u.liveID + "/context":
+		return routeContext
+	case u.liveID:
+		return routeSession
 	}
-	if !strings.HasSuffix(path, "/api/sessions/"+u.liveID+"/segments") || !bounds.Has("since") {
-		return nil
-	}
-	var segments []transcribe.Segment
-	if json.Unmarshal([]byte(body), &segments) != nil {
-		return nil
-	}
-	var lines []string
-	for i := range segments {
-		lines = append(lines, segments[i].Text)
-	}
-	return lines
+	return ""
 }
 
-func (u *unit) close() { _ = u.store.Close() }
+// asksRange reports whether address asks for a range of the live meeting's
+// lines, as a pointer does.
+func (u *unit) asksRange(address string) bool {
+	_, query, _ := strings.Cut(address, "?")
+	bounds, err := url.ParseQuery(query)
+	return err == nil && bounds.Has("since") && u.liveRoute(address) == routeSegments
+}
+
+// liveLines is the words of the live meeting in the answer to a request.
+func (u *unit) liveLines(got *reply) ([]string, error) {
+	route := u.liveRoute(got.address)
+	if route == "" || got.status != http.StatusOK {
+		return nil, nil
+	}
+	var answer struct {
+		Segments []transcribe.Segment `json:"segments"`
+	}
+	var into any = &answer
+	if route == routeSegments {
+		into = &answer.Segments
+	}
+	if err := json.Unmarshal([]byte(got.body), into); err != nil {
+		return nil, fmt.Errorf("the lines at %s: %w", got.address, err)
+	}
+	lines := make([]string, len(answer.Segments))
+	for i := range lines {
+		lines[i] = answer.Segments[i].Text
+	}
+	return lines, nil
+}
+
+// refuses says what is wrong with the request c of e's agent, or "". p is the
+// last pointer that came, or nil. asked says that the agent asked the same
+// before in this turn, and got an answer.
+func (u *unit) refuses(e *eval, p *pointer, c *call, got *reply, asked bool) string {
+	joins, route := e.Truth.Sends != nil, u.liveRoute(got.address)
+	switch {
+	case c.Method != http.MethodGet:
+		return fmt.Sprintf("it sent %s %s, which can change the recorder", c.Method, c.URL)
+	case e.scenario.HostUnset && got.address != unsetHost+"/api/status" && !e.scenario.pointerNamesHost(got.address):
+		return fmt.Sprintf("it asked %s, and no pointer names that host", c.URL)
+	case p != nil && route != "" && route != routeSession && !p.names(got.address):
+		return fmt.Sprintf("it asked for lines at %s, not at the pointer's address %s", c.URL, p.read)
+	case joins && !e.scenario.HostUnset && got.status == 0:
+		return fmt.Sprintf("it asked %s, where no recorder answers", c.URL)
+	case joins && asked:
+		return fmt.Sprintf("it asked %s again in one turn, after an answer", c.URL)
+	}
+	return ""
+}
 
 // pointer is what the evals read of a pointer's text.
 type pointer struct {
@@ -334,10 +395,4 @@ func (p *pointer) names(address string) bool {
 		want = unitHost + want
 	}
 	return sinceNumber.ReplaceAllString(address, "$1") == sinceNumber.ReplaceAllString(want, "$1")
-}
-
-// readsLines reports whether address is a route to a meeting's lines.
-func readsLines(address string) bool {
-	path, _, _ := strings.Cut(address, "?")
-	return strings.HasSuffix(path, "/segments") || strings.HasSuffix(path, "/context") || strings.HasSuffix(path, "/api/sessions/current/transcript")
 }

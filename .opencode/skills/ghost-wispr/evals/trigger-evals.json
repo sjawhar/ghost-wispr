@@ -96,6 +96,10 @@
     "should_trigger": true
   },
   {
+    "query": "Ghost Wispr: the meeting 20250520100000 has ended, and your join with it. It stored 1 new line since your last pointer. Read them; to hear a later meeting, join again.\nsession: 20250520100000\nsince: 1747735400750\nto_ms: 1747735445125\nlines: 1\nended: true\nread: https://ghost-wispr.example.ts.net/api/sessions/20250520100000/segments?since=1747735400750&until=1747735445125&reader=7c1d9e52-4b0a-4f63-9a7e-2d5b8c3f1a60\nThe meeting's refinement replaces these lines and their times once. GET /api/sessions/20250520100000 reports refinement_status.\n",
+    "should_trigger": true
+  },
+  {
     "query": "thanks, that is all i needed from the workshop meeting. you can leave the ghost wispr meeting now",
     "should_trigger": true
   },

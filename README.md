@@ -1285,19 +1285,31 @@ cd web && npm run dev
 Agents use the recorder through the skill in `.opencode/skills/ghost-wispr`. Its `evals/` directory
 holds what an agent with the skill must do: `evals.json` has prompts and the expected results,
 `evals/files` has the messages that follow the prompts and the invented meetings, and
-`trigger-evals.json` has the requests that must load the skill, or must not. CI calls no model. It
-grades the model runs committed in `tools/skillevals/testdata/runs` against the evals, and fails
-when a run misses what an eval expects, when an eval or a request has fewer than three runs, when a
-run is of another model than the command's default, when runs belong to no eval or request, or when
-something that the model or its judge read changed after the runs were recorded: the skill
-(`SKILL.md` or a file in `references/`), an eval's prompt, messages, meetings or expected output, or
-the command's own prompts, tools and fixed answers. A new or changed expectation fails too, since no
-judge read it. Delete the file of runs that belong to no eval. Record all others again with a model:
+`trigger-evals.json` has the requests that must load the skill, or must not.
+
+CI calls no model. It grades the model runs committed in `tools/skillevals/testdata/runs`, with each
+request of a run served again by this build's API, and fails when:
+
+- a run misses what its eval expects, or fewer than two of three runs of a request are right;
+- an eval or a request has fewer than three runs, or a run is of another model than the command's
+  default;
+- the skill, an eval's prompt, messages, meetings or expected output, or the command's own prompts
+  and tools changed after the runs were recorded;
+- a run or an answer that it got is not what its judge read, for example because the API now answers
+  a request of the run in another form;
+- an expectation is new or changed, since no judge read it;
+- a file of runs belongs to no eval, or runs belong to no request. Delete that file; the command
+  itself drops the runs of a request that is gone.
+
+CI cannot tell a recorded run from one written by hand, so review a changed run file.
+
+Record the runs that CI refuses again, with a model:
 
 ```bash
 # ANTHROPIC_BASE_URL and ANTHROPIC_AUTH_TOKEN, or ANTHROPIC_API_KEY, name the model provider.
 # It records only what is out of date; -only 15,20,triggers names evals. When the provider refuses
 # calls for its rate limit, the command waits and tries again; -parallel 1 makes fewer at once.
+# SKILLEVALS_TAGS, if set, goes to the provider as the header x-litellm-tags of each call.
 go run ./tools/skillevals
 
 # Grade the recorded runs, as CI does

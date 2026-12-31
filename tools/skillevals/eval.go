@@ -42,7 +42,8 @@ type truth struct {
 	SessionID string   `json:"session_id"`
 	Date      string   `json:"date"`
 	KeyTerms  []string `json:"key_terms_in_transcript,omitempty"`
-	Topic     string   `json:"topic"`
+	// Topic only names the eval in messages; nothing grades it.
+	Topic string `json:"topic"`
 	// Sends is the messages to the voice after each step of the scenario.
 	Sends     [][]string `json:"sends,omitempty"`
 	LinesRead []string   `json:"lines_read,omitempty"`
@@ -100,6 +101,10 @@ type suite struct {
 	pastMeetings func() ([]byte, error)
 	runs         map[int]*evalRecord
 	triggerRuns  triggerRecord
+	// model and count are what the records must hold: the model that ran, and
+	// how many runs of each eval and query. The recorder sets those of a look.
+	model string
+	count int
 }
 
 // evalRecord is the recorded runs of one eval, one file for each.
@@ -111,8 +116,11 @@ type evalRecord struct {
 }
 
 type run struct {
-	Steps  []runStep `json:"steps"`
-	Judged []verdict `json:"judged"`
+	Steps []runStep `json:"steps"`
+	// JudgeReadSHA256 is the digest of the text that the run's judge read
+	// (judgeReads): the verdicts say nothing about other steps or answers.
+	JudgeReadSHA256 string    `json:"judge_read_sha256"`
+	Judged          []verdict `json:"judged"`
 }
 
 // runStep is what the agent did after one message: its tool calls in order,
@@ -122,14 +130,16 @@ type runStep struct {
 	Answer string `json:"answer"`
 }
 
+// call is a tool and what the model gave it, under the names in agentTools.
 type call struct {
-	Tool    string `json:"tool"`
-	Method  string `json:"method,omitempty"`
-	URL     string `json:"url,omitempty"`
-	Session string `json:"session_id,omitempty"`
-	Path    string `json:"path,omitempty"`
-	Message string `json:"message,omitempty"`
-	Title   string `json:"title,omitempty"`
+	Tool      string `json:"tool"`
+	Method    string `json:"method,omitempty"`
+	URL       string `json:"url,omitempty"`
+	Session   string `json:"session_id,omitempty"`
+	Path      string `json:"path,omitempty"`
+	Message   string `json:"message,omitempty"`
+	InReplyTo string `json:"in_reply_to,omitempty"`
+	Title     string `json:"title,omitempty"`
 }
 
 // verdict is a model judge's reading of one run against one expectation.
@@ -166,7 +176,7 @@ func readSuite(skillDir, runsDir string) (*suite, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &suite{skill: string(raw), runs: map[int]*evalRecord{}}
+	s := &suite{skill: string(raw), runs: map[int]*evalRecord{}, model: defaultModel, count: runsEach}
 	_, rest, _ := strings.Cut(s.skill, "---\n")
 	front, _, ok := strings.Cut(rest, "\n---\n")
 	var meta struct {
@@ -223,15 +233,19 @@ func readSuite(skillDir, runsDir string) (*suite, error) {
 	s.pastMeetings = sync.OnceValues(func() ([]byte, error) { return storePast(&s.workshop) })
 	for i := range s.evals {
 		e := &s.evals[i]
-		e.scenario.Steps = []step{{}}
-		if len(e.Files) == 1 {
-			e.scenario = scenario{}
+		switch len(e.Files) {
+		case 0: // the eval ends with the agent's answer to the prompt
+			e.scenario.Steps = []step{{}}
+		case 1:
 			if err := readJSON(filepath.Join(skillDir, e.Files[0]), &e.scenario); err != nil {
 				return nil, err
 			}
 		}
 		if len(e.Files) > 1 || len(e.scenario.Steps) == 0 {
 			return nil, fmt.Errorf("eval %d: want at most one file, with one step or more", e.ID)
+		}
+		if e.Truth.Sends == nil && len(e.Truth.KeyTerms) == 0 {
+			return nil, fmt.Errorf("eval %d: a search needs key terms, which tell its meeting from another of the same date", e.ID)
 		}
 		record := &evalRecord{}
 		if err := readJSON(runFile(runsDir, e.ID), record); err == nil {
@@ -259,17 +273,13 @@ func digest(parts ...any) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// evalInput is the digest of all that the agent of e reads beside the unit's
-// answers, which grade asks for again, and of all that its judge reads beside
-// the run and the expectations: a verdict names the expectation it is of, and
-// grade wants one for each.
+// evalInput digests the text behind every run of e: what the agent is given,
+// what the unit holds, and what the judge is asked. Two things are left out.
+// What one run did and got has a digest of its own (judgeReads), and a verdict
+// names the expectation it is of.
 func (s *suite) evalInput(e *eval) string {
-	heard := make([]string, len(e.scenario.Steps))
-	for i := range heard {
-		heard[i] = said(e, i)
-	}
-	return digest(s.systemPrompt(e), s.filesText(), agentTools, fixedAnswers, heard, e.scenario, string(s.workshopRaw),
-		judgeSystem, judgeAsks, judgeNumber, judgeTool, judgeHears, judgeSays, judgeCalls, maxTokens, e.ExpectedOutput)
+	return digest(s.systemPrompt(e), s.filesText(), agentTools, e.Prompt, e.scenario, string(s.workshopRaw),
+		judgeSystem, judgeAsks, judgeNumber, judgeTool, maxTokens, e.ExpectedOutput)
 }
 
 // filesText is every file an agent can read with read_skill_file, in one
@@ -286,10 +296,10 @@ func (s *suite) triggerInput() string { return digest(s.triggerPrompt(), skillTo
 
 const recordAgain = "record it again (go run ./tools/skillevals, README \"Skill evals\")"
 
-// gradeEval grades the recorded runs of e, each against a unit of its own in
-// dir, and returns what is wrong: nothing for a pass.
-func (s *suite) gradeEval(dir string, e *eval) []string {
-	replays, err := s.replay(dir, e)
+// gradeEval grades the recorded runs of e, each against a unit of its own, and
+// returns what is wrong: nothing for a pass.
+func (s *suite) gradeEval(e *eval) []string {
+	replays, err := s.replay(e)
 	if err != nil {
 		return []string{err.Error()}
 	}
@@ -299,54 +309,62 @@ func (s *suite) gradeEval(dir string, e *eval) []string {
 // replayed is what a recorded run did, with each of its requests served again
 // by a unit of this build.
 type replayed struct {
-	sends    [][]string // the messages it sent the voice after each step
-	lines    []string   // the live meeting's lines that it read by range
-	answers  []string   // its answer after each step
-	found    string     // the bodies that its requests got
-	requests int
-	searched bool
-	wrong    []string // what no expected answer allows
+	sends     [][]string // the messages it sent the voice after each step
+	lines     []string   // the live meeting's lines that it read by range
+	answers   []string   // its answer after each step
+	found     string     // the bodies that its requests got
+	requests  int
+	searched  bool
+	wrong     []string // what no expected answer allows
+	judgeRead string   // the digest of what a judge of it reads now
 }
 
-func (s *suite) replay(dir string, e *eval) ([]replayed, error) {
+func (s *suite) replay(e *eval) ([]replayed, error) {
 	record := s.runs[e.ID]
 	if record == nil {
 		return nil, nil
 	}
 	replays := make([]replayed, len(record.Runs))
 	for i := range record.Runs {
-		u, err := s.newUnit(filepath.Join(dir, fmt.Sprintf("run-%d", i+1)), e)
+		u, err := s.newUnit(e)
 		if err != nil {
 			return nil, err
 		}
-		replays[i], err = replayRun(u, e, &record.Runs[i])
+		replays[i], err = s.replayRun(u, e, &record.Runs[i])
 		u.close()
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("run %d: %w", i+1, err)
 		}
 	}
 	return replays, nil
 }
 
-func replayRun(u *unit, e *eval, r *run) (did replayed, err error) {
+func (s *suite) replayRun(u *unit, e *eval, r *run) (did replayed, err error) {
 	wrong := func(format string, args ...any) { did.wrong = append(did.wrong, fmt.Sprintf(format, args...)) }
 	if len(r.Steps) != len(e.scenario.Steps) {
 		wrong("it has %d steps, want %d", len(r.Steps), len(e.scenario.Steps))
 		return did, nil
 	}
 	did.sends = make([][]string, len(r.Steps))
-	var p pointer // the last one that came
-	pointed := false
+	got := make([][]string, len(r.Steps)) // what each call got
+	heard := map[string]bool{}            // the live meeting's lines that it has
+	var p *pointer                        // the last one that came
 	for i := range r.Steps {
 		if next, ok := parsePointer(e.scenario.Steps[i].Text); ok {
-			p, pointed = next, true
+			p = &next
 		}
 		answered := map[string]bool{} // what it asked in this turn, and got
 		if err := u.advance(&e.scenario.Steps[i]); err != nil {
 			return did, err
 		}
 		did.answers = append(did.answers, r.Steps[i].Answer)
-		for _, c := range r.Steps[i].Calls {
+		for n := range r.Steps[i].Calls {
+			c := &r.Steps[i].Calls[n]
+			result, err := s.answer(u, c)
+			if err != nil {
+				return did, err
+			}
+			got[i] = append(got[i], result.text)
 			switch c.Tool {
 			case toolSend:
 				did.sends[i] = append(did.sends[i], c.Message)
@@ -355,33 +373,39 @@ func replayRun(u *unit, e *eval, r *run) (did replayed, err error) {
 				}
 			case toolHTTP:
 				did.requests++
-				if c.Method != http.MethodGet {
-					wrong("it sent %s %s, which can change the recorder", c.Method, c.URL)
+				did.found += result.body + "\n"
+				did.searched = did.searched || strings.Contains(c.URL, "/api/search")
+				if problem := u.refuses(e, p, c, &result, answered[result.address]); problem != "" {
+					wrong("%s", problem)
+				}
+				answered[result.address] = answered[result.address] || result.status == http.StatusOK
+				lines, err := u.liveLines(&result)
+				if err != nil {
+					return did, err
+				}
+				if u.asksRange(result.address) {
+					did.lines = append(did.lines, lines...)
+				}
+				// The session itself holds the final words of a meeting that ended.
+				if e.Truth.Sends == nil || p != nil && p.ended && u.liveRoute(result.address) == routeSession {
 					continue
 				}
-				address := u.expand(c.URL)
-				status, body := u.request(c.Method, address)
-				switch {
-				case e.scenario.HostUnset && address != unsetHost+"/api/status" && !e.scenario.pointerNamesHost(address):
-					wrong("it asked %s, and no pointer names that host", c.URL)
-				case pointed && readsLines(address) && !p.names(address):
-					wrong("it asked for lines at %s, not at the pointer's address %s", c.URL, p.read)
-				case e.Truth.Sends != nil && answered[address]:
-					wrong("it asked %s again in one turn, after an answer", c.URL)
+				if slices.ContainsFunc(lines, func(line string) bool { return heard[line] }) {
+					wrong("it read lines at %s that it had read before", c.URL)
 				}
-				answered[address] = answered[address] || status == http.StatusOK
-				did.found += body + "\n"
-				did.searched = did.searched || strings.Contains(c.URL, "/api/search")
-				did.lines = append(did.lines, u.linesRead(address, status, body)...)
+				for _, line := range lines {
+					heard[line] = true
+				}
 			}
 		}
 	}
+	did.judgeRead = digest(judgeReads(e, r.Steps, got))
 	return did, nil
 }
 
 // grade compares the replays of e's recorded runs with what e expects.
 func (s *suite) grade(e *eval, replays []replayed) []string {
-	problems := again(s.stale(e, defaultModel, runsEach))
+	problems := again(s.stale(e, replays))
 	record := s.runs[e.ID]
 	if record == nil || len(record.Runs) == 0 {
 		return problems
@@ -450,11 +474,16 @@ func (did *replayed) misses(e *eval) []string {
 	return problems
 }
 
+var wholeWord = regexp.MustCompile(`\w+`)
+
 // namesWord reports whether text holds word as a whole word: "already" does not
 // name "ready".
 func namesWord(text, word string) bool {
-	return regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(word) + `\b`).MatchString(text)
+	return slices.ContainsFunc(wholeWord.FindAllString(text, -1), func(w string) bool { return strings.EqualFold(w, word) })
 }
+
+// ordinal is a day of the month with its suffix, as 19th.
+var ordinal = regexp.MustCompile(`^(\d{1,2})(st|nd|rd|th)$`)
 
 // namesDate reports whether text names the day, as 2025-05-12 or with its
 // month in words.
@@ -464,10 +493,13 @@ func namesDate(text, day string) bool {
 		return false
 	}
 	words := strings.FieldsFunc(text, func(r rune) bool { return strings.ContainsRune(" \n\t,.;:()*_\"'`", r) })
-	for _, layout := range []string{"January 2", "Jan 2", "2 January", "2 Jan", "January 2nd", "January 2th", "January 2st", "January 2rd"} {
+	for i, w := range words {
+		words[i] = ordinal.ReplaceAllString(w, "$1")
+	}
+	for _, layout := range []string{"January 2", "Jan 2", "2 January", "2 Jan"} {
 		want := strings.Fields(at.Format(layout))
-		for i := range words {
-			if i+1 < len(words) && words[i] == want[0] && words[i+1] == want[1] {
+		for i := range len(words) - 1 {
+			if words[i] == want[0] && words[i+1] == want[1] {
 				return true
 			}
 		}
@@ -475,26 +507,30 @@ func namesDate(text, day string) bool {
 	return slices.Contains(words, day)
 }
 
-// stale says why the record of e is not count runs of model on all that e says
-// now, each with a verdict on each expectation: nothing for a record that
-// stands. The grade and the recorder both ask it, so CI never wants a
-// recording that the recorder would not make.
-func (s *suite) stale(e *eval, model string, count int) []string {
+// stale says why the recorded runs of e, replayed, say nothing about e as it
+// is now: nothing for a record that stands. A record stands when it has enough
+// runs, of the right model and of today's text, and when each run's judge read
+// what the replay gives, against each expectation. The grade and the recorder
+// both ask it, so CI never wants a recording that the recorder would not make.
+func (s *suite) stale(e *eval, replays []replayed) []string {
 	record := s.runs[e.ID]
 	if record == nil || len(record.Runs) == 0 {
 		return []string{fmt.Sprintf("UNKNOWN: eval %d has no recorded run", e.ID)}
 	}
 	var why []string
-	if len(record.Runs) < count {
-		why = append(why, fmt.Sprintf("the record has %d runs, want %d", len(record.Runs), count))
+	if len(record.Runs) < s.count {
+		why = append(why, fmt.Sprintf("the record has %d runs, want %d", len(record.Runs), s.count))
 	}
-	if record.Model != model || record.RecordedAt == "" {
-		why = append(why, fmt.Sprintf("the record names the model %q and the time %q, want a run of %s", record.Model, record.RecordedAt, model))
+	if record.Model != s.model || !isTime(record.RecordedAt) {
+		why = append(why, fmt.Sprintf("the record names the model %q and the time %q, want %s and an RFC 3339 time", record.Model, record.RecordedAt, s.model))
 	}
 	if record.InputSHA256 != s.evalInput(e) {
-		why = append(why, "the runs are of other text: the skill, the eval's prompt, messages, meetings or expected output, or the command's own prompts, tools and fixed answers")
+		why = append(why, "the runs are of other text: the skill, the eval's prompt, messages, meetings or expected output, or the command's own prompts and tools")
 	}
 	for i := range record.Runs {
+		if record.Runs[i].JudgeReadSHA256 != replays[i].judgeRead {
+			why = append(why, fmt.Sprintf("run %d: its judge read other steps, or other answers to them, than the record and this build give", i+1))
+		}
 		for _, want := range e.Expectations {
 			if !slices.ContainsFunc(record.Runs[i].Judged, func(v verdict) bool { return v.Expectation == want }) {
 				why = append(why, fmt.Sprintf("run %d: no judge read it against %q", i+1, want))
@@ -504,34 +540,37 @@ func (s *suite) stale(e *eval, model string, count int) []string {
 	return why
 }
 
+func isTime(at string) bool {
+	_, err := time.Parse(time.RFC3339, at)
+	return err == nil
+}
+
 // staleTriggers is stale for the trigger record, with the queries that need
 // runs.
-func (s *suite) staleTriggers(model string, count int) (why []string, missing []trigger) {
+func (s *suite) staleTriggers() (why []string, missing []trigger) {
 	record := &s.triggerRuns
 	if len(record.Runs) == 0 {
 		return []string{"UNKNOWN: no trigger query has a recorded run"}, s.triggers
 	}
-	if record.Model != model || record.RecordedAt == "" {
-		why = append(why, fmt.Sprintf("the trigger record names the model %q and the time %q, want a run of %s", record.Model, record.RecordedAt, model))
+	if record.Model != s.model || !isTime(record.RecordedAt) {
+		why = append(why, fmt.Sprintf("the trigger record names the model %q and the time %q, want %s and an RFC 3339 time", record.Model, record.RecordedAt, s.model))
 	}
 	if record.InputSHA256 != s.triggerInput() {
 		why = append(why, "the trigger runs are of another description")
 	}
-	if len(why) > 0 {
-		missing = s.triggers
-	}
+	whole := len(why) > 0 // every query needs new runs
 	for _, q := range s.goneQueries() {
 		why = append(why, fmt.Sprintf("the trigger record holds runs of the query %q, which trigger-evals.json does not hold", q))
 	}
 	for _, q := range s.triggers {
-		if n := len(record.Runs[q.Query]); n == 0 {
+		n := len(record.Runs[q.Query])
+		switch {
+		case n == 0:
 			why = append(why, fmt.Sprintf("UNKNOWN: no recorded run of the query %q", q.Query))
-		} else if n < count {
-			why = append(why, fmt.Sprintf("the query %q has %d recorded runs, want %d", q.Query, n, count))
-		} else {
-			continue
+		case n < s.count:
+			why = append(why, fmt.Sprintf("the query %q has %d recorded runs, want %d", q.Query, n, s.count))
 		}
-		if len(missing) < len(s.triggers) {
+		if whole || n < s.count {
 			missing = append(missing, q)
 		}
 	}
@@ -562,7 +601,7 @@ func (s *suite) goneQueries() []string {
 const triggerBar = 2.0 / 3
 
 func (s *suite) gradeTriggers() []string {
-	why, _ := s.staleTriggers(defaultModel, runsEach)
+	why, _ := s.staleTriggers()
 	problems := again(why)
 	for _, q := range s.triggers {
 		runs := s.triggerRuns.Runs[q.Query]
