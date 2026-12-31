@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/voice"
 )
 
 // The head's own tests of the consent gate (round 9 of #361, lane AB,
@@ -345,6 +347,44 @@ func TestTheVoicesTranscriptOfATakenAnswerGetsNoLine(t *testing.T) {
 			}
 			r8PlayedAt(t, f.cfg.Audit, r8NoYes)
 			r8Unanswered(t, f.cfg.Audit, "yes")
+		})
+	}
+}
+
+// TestTheVoicesTranscriptOfATakenYesKeepsItsWrite fails if the voice's
+// transcript of Sami's plain yes, which comes after the program committed
+// the proposal on its own judgment, starts a new turn of his that holds no
+// write: the voice's true "Your answer was sent." is then flagged a false
+// claim, and the voice is told to say it was not done. The control: a
+// plain yes of his once answerHeardLag has passed is a new turn, and the
+// same claim is flagged.
+func TestTheVoicesTranscriptOfATakenYesKeepsItsWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		lag     time.Duration
+		flagged bool
+	}{
+		{"its transcript at once", 0, false},
+		{"control: a yes once the lag passed", answerHeardLag + 200*time.Millisecond, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c, conv, f, id := r8Proposal(t)
+			p, ok := propHeard(t, c)
+			if !ok {
+				t.Fatal("no proposal waits for an answer")
+			}
+			v := propVerdict(&p, "Yes.", 2*time.Second)
+			c.decide(&p, &v)
+			waitFor(t, "the answer to be sent", func() bool { return f.ActState(id) == StateSent })
+			time.Sleep(tc.lag)
+			propUtter(t, c, conv, "Yes.")
+			conv.events <- voice.TalkEvent{Kind: voice.Said, Speech: 100, Fragment: "u100", Text: "Your answer was sent."}
+			rcptSync(t, c, conv)
+			claims := r8Events(f.cfg.Audit, "false_claim")
+			if got := len(claims) > 0; got != tc.flagged {
+				t.Errorf("the voice's \"Your answer was sent.\" flagged = %t, want %t (false_claim %v)", got, tc.flagged, claims)
+			}
 		})
 	}
 }
