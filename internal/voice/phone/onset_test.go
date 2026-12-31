@@ -305,7 +305,7 @@ func TestAYesIsTimedByItsOneRunAfterTheEnd(t *testing.T) {
 		window = 300 * time.Millisecond
 		ms     = time.Millisecond
 	)
-	at := func(d time.Duration) time.Time { return onT0.Add(d) }
+	at := onT0.Add
 	for _, tc := range []struct {
 		name   string
 		spans  [][2]time.Duration
