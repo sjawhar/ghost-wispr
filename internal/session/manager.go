@@ -1107,6 +1107,27 @@ func (m *Manager) asNewestRefinement(sessionID string, attempt uint64, write fun
 	return true
 }
 
+// UnlessRefining runs write, which records something about session
+// sessionID's refinement from outside any attempt at it, only while no
+// attempt at that refinement is under way as its newest (beginRefinement to
+// endRefinement), and reports whether it ran. refineMu is held across
+// write, so no attempt begins between the check and the write; write must
+// not begin one, nor call this manager's refinement methods. An attempt
+// under way owns the refinement and records its own outcome, and an older
+// one it overtook records no failure (asNewestRefinement): the merge's hook
+// writes through this the failure of a restore that failed before its own
+// attempt began (cmd/ghost-wispr, mergedSessionHook), which must not replace
+// that outcome.
+func (m *Manager) UnlessRefining(sessionID string, write func()) bool {
+	m.refineMu.Lock()
+	defer m.refineMu.Unlock()
+	if _, refining := m.refineNewest[sessionID]; refining {
+		return false
+	}
+	write()
+	return true
+}
+
 // runBatchRefinement claims session sessionID's refinement, transcribes
 // audioPath and publishes the result, as attempt (beginRefinement), and
 // reports whether it gave way to a newer attempt. It claims the refinement

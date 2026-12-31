@@ -76,7 +76,10 @@ func importRestoredDriveSession(store *storage.SQLiteStore, restoredAt func() ti
 // recorder: a merged session whose refinement could not run reads failed, so
 // the page offers Retry refinement rather than waiting forever. A refinement
 // the stop cut off did not fail: it is left as it is, for the next start
-// (stopping.ErrStopped).
+// (stopping.ErrStopped). The failure is seen outside any attempt at the
+// refinement, so it replaces no refinement an attempt completed
+// (storage.SQLiteStore.FailRefinementUnlessCompleted); the merge hook also
+// writes it only while no attempt is under way (mergedSessionHook).
 func newMergedRefinementFailureRecorder(store *storage.SQLiteStore) func(context.Context, string, error) {
 	return func(ctx context.Context, sessionID string, cause error) {
 		if stopping.CutOff(ctx) {
@@ -84,11 +87,15 @@ func newMergedRefinementFailureRecorder(store *storage.SQLiteStore) func(context
 			return
 		}
 		generation, err := store.DeletionGeneration(sessionID)
+		wrote := false
 		if err == nil {
-			err = store.UpdateRefinementAtGeneration(sessionID, "", storage.RefinementFailed, "", generation)
+			wrote, err = store.FailRefinementUnlessCompleted(sessionID, generation)
 		}
-		if err != nil {
+		switch {
+		case err != nil:
 			slog.Warn("record failed merged refinement", "session_id", sessionID, "cause", cause, "error", err)
+		case !wrote:
+			slog.Info("merged refinement failure not recorded: an attempt completed the refinement meanwhile, or a deletion moved it on", "session_id", sessionID, "cause", cause)
 		}
 	}
 }
