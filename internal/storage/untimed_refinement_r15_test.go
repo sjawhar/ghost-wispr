@@ -32,7 +32,7 @@ func TestUntimedDeleteDoesNotLeaveFencedRefinementRunning(t *testing.T) {
 	if err := store.MergeSessions("merged", []string{"a", "b"}, started, started.Add(2*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	generation, claimed, err := store.ClaimRefinement("merged", "/audio/b.mp3")
+	generation, claimed, err := store.ClaimRefinementLegacy("merged", "/audio/b.mp3")
 	if err != nil || !claimed {
 		t.Fatalf("claim refinement = claimed:%t err:%v", claimed, err)
 	}

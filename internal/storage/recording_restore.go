@@ -174,7 +174,7 @@ func refinementRecordingPaths(q querier, query string, args ...any) ([]string, e
 	return paths, nil
 }
 
-// RestoreAudioForRefinement records recordings restored from Drive so the
+// RestoreAudioForRefinementLegacy records recordings restored from Drive so the
 // normal generation-fenced refinement path can claim and process them. It
 // writes only when audioPath remains the path read before the restoration.
 // With OwesRefinement the refinement becomes pending, unless it is running:
@@ -210,7 +210,7 @@ func refinementRecordingPaths(q querier, query string, args ...any) ([]string, e
 // (canRestoreRefinement, web/src/lib/audio.ts, and this write clears
 // audio_removed_at), and the player, which reads every no_audio row as a
 // session that ended with no recording.
-func (s *SQLiteStore) RestoreAudioForRefinement(id, beforeAudioPath, restoredAudioPath string, opts ...EndOption) (bool, error) {
+func (s *SQLiteStore) RestoreAudioForRefinementLegacy(id, beforeAudioPath, restoredAudioPath string, opts ...EndOption) (bool, error) {
 	owesRefinement := slices.Contains(opts, OwesRefinement)
 	if strings.TrimSpace(restoredAudioPath) == "" {
 		return false, errors.New("restored audio path is required")

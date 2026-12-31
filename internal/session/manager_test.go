@@ -193,9 +193,9 @@ func (s *storeMock) UpdateSummaryAtRead(sessionID, title, summary, status, prese
 	return s.UpdateSummaryAtGeneration(sessionID, title, summary, status, preset, speakerNames, model, read.Generation)
 }
 
-// StartSummary keeps the title and summary, as the store does, and returns
+// StartSummaryLegacy keeps the title and summary, as the store does, and returns
 // the summary attempt it started.
-func (s *storeMock) StartSummary(sessionID string) (int, error) {
+func (s *storeMock) StartSummaryLegacy(sessionID string) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.summaryStatus[sessionID] = storage.SummaryRunning
@@ -208,7 +208,7 @@ func (s *storeMock) StartSummary(sessionID string) (int, error) {
 
 // StartEmptySummary marks the summary running, as the store does.
 func (s *storeMock) StartEmptySummary(sessionID string) (int, error) {
-	return s.StartSummary(sessionID)
+	return s.StartSummaryLegacy(sessionID)
 }
 
 // CompleteWithoutSummarizerAtGeneration completes the summary empty, as the
@@ -217,9 +217,9 @@ func (s *storeMock) CompleteWithoutSummarizerAtGeneration(sessionID string, gene
 	return s.UpdateSummaryAtGeneration(sessionID, "", "", storage.SummaryCompleted, "", "{}", "", generation)
 }
 
-// ReleaseSummary puts the summary back to pending while attempt is still its
+// ReleaseSummaryLegacy puts the summary back to pending while attempt is still its
 // own and running, as the store does.
-func (s *storeMock) ReleaseSummary(sessionID string, attempt int) (bool, error) {
+func (s *storeMock) ReleaseSummaryLegacy(sessionID string, attempt int) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.summaryStatus[sessionID] != storage.SummaryRunning || s.summaryAttempts[sessionID] != attempt {
@@ -305,9 +305,9 @@ func (s *storeMock) PublishRefinementAtGeneration(sessionID, transcript, model s
 	return 1, nil
 }
 
-// ClaimRefinement claims the refinement only while the session still names
+// ClaimRefinementLegacy claims the refinement only while the session still names
 // audioPath, as the real store does.
-func (s *storeMock) ClaimRefinement(sessionID, audioPath string) (int, bool, error) {
+func (s *storeMock) ClaimRefinementLegacy(sessionID, audioPath string) (int, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sealWaitLog = append(s.sealWaitLog, "claim "+sessionID)

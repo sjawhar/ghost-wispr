@@ -36,13 +36,13 @@ func TestARefinementAStopFoundWaitingForSealedLinesIsOwedOneRetry(t *testing.T) 
 	if !claimResume(t, store, "20261120080131") {
 		t.Fatal("the automatic retry of a refinement a stop found waiting for its sealed lines was not claimed")
 	}
-	if _, claimed, err := store.ClaimRefinement("20261120080131", "/audio/a.mp3"); err != nil || !claimed {
-		t.Fatalf("the retry's ClaimRefinement: claimed=%t, %v", claimed, err)
+	if _, claimed, err := store.ClaimRefinementLegacy("20261120080131", "/audio/a.mp3"); err != nil || !claimed {
+		t.Fatalf("the retry's ClaimRefinementLegacy: claimed=%t, %v", claimed, err)
 	}
 	if err := store.UpdateRefinementAtGeneration("20261120080131", "", RefinementCompleted, "", 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.FinishRefinementResume("20261120080131"); err != nil {
+	if err := store.FinishRefinementResumeLegacy("20261120080131"); err != nil {
 		t.Fatal(err)
 	}
 	recoverRefinements(t, store) // the start after that
@@ -70,7 +70,7 @@ func TestAPendingRefinementWithNoSealWaitIsNotRetried(t *testing.T) {
 
 // TestTheRefinementsClaimClearsItsSealWait fails if a refinement that waited
 // for its sealed lines, then started and completed, is retried by the next
-// start: the refinement's claim (ClaimRefinement) clears the mark, in its own
+// start: the refinement's claim (ClaimRefinementLegacy) clears the mark, in its own
 // statement. It also fails if the mark replaces the start's own automatic
 // retry, whose wait a stop cut off: that refinement is exhausted, as when a
 // stop cuts the retry off while it runs, and only a person's Retry runs it.
@@ -80,8 +80,8 @@ func TestTheRefinementsClaimClearsItsSealWait(t *testing.T) {
 	endedWith(t, store, "20261120080131", "/audio/a.mp3", RefinementPending)
 	markSealWait(t, store, "20261120080131")
 	// The lines are sealed: the refinement starts and completes.
-	if _, claimed, err := store.ClaimRefinement("20261120080131", "/audio/a.mp3"); err != nil || !claimed {
-		t.Fatalf("ClaimRefinement: claimed=%t, %v", claimed, err)
+	if _, claimed, err := store.ClaimRefinementLegacy("20261120080131", "/audio/a.mp3"); err != nil || !claimed {
+		t.Fatalf("ClaimRefinementLegacy: claimed=%t, %v", claimed, err)
 	}
 	if err := store.UpdateRefinementAtGeneration("20261120080131", "", RefinementCompleted, "", 0); err != nil {
 		t.Fatal(err)
@@ -107,7 +107,7 @@ func TestTheRefinementsClaimClearsItsSealWait(t *testing.T) {
 // it waited for the sealed lines), is left with nothing owed and no warning:
 // no start lists a pending refinement, and the page offers no Retry for one.
 // The restore makes the refinement pending on a unit that refines its
-// recordings (RestoreAudioForRefinement with OwesRefinement), and GC may
+// recordings (RestoreAudioForRefinementLegacy with OwesRefinement), and GC may
 // take the restored recording again while the retry waits (no_audio).
 // The next start must find the cut-off retry as it finds one cut off while it
 // ran: exhausted, for a person's Retry, with Retry's warning.
@@ -135,15 +135,13 @@ func TestAnAutomaticRetryCutOffAfterItsRestoreIsExhausted(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if restored, err := store.RestoreAudioForRefinement("20261120080131", removed.AudioPath, "/audio/a.mp3", OwesRefinement); err != nil || !restored {
+			if restored, err := store.RestoreAudioForRefinementLegacy("20261120080131", removed.AudioPath, "/audio/a.mp3", OwesRefinement); err != nil || !restored {
 				t.Fatalf("the retry's restore: restored=%t, %v", restored, err)
 			}
 			expectAudio(t, store, "20261120080131", "/audio/a.mp3", "", RefinementPending)
 			markSealWait(t, store, "20261120080131") // the retry's wait; a stop cuts it off
 			if tc.takenAgain {
-				if _, changed, err := store.MarkAudioRemoved("20261120080131", "/audio/a.mp3", "", false, time.Now()); err != nil || !changed {
-					t.Fatalf("GC's second mark: changed=%t, %v", changed, err)
-				}
+				gcRemovedHeldForTest(t, store, "20261120080131", "/audio/a.mp3", "", false)
 			}
 
 			recoverRefinements(t, store)
@@ -160,7 +158,7 @@ func TestAnAutomaticRetryCutOffAfterItsRestoreIsExhausted(t *testing.T) {
 // retry a stop cut off, is left pending with nothing owed when a stop comes
 // while it waits for the sealed lines. The Retry restored the recording GC
 // took, which makes the refinement pending on a unit that refines its
-// recordings (RestoreAudioForRefinement with OwesRefinement); the page
+// recordings (RestoreAudioForRefinementLegacy with OwesRefinement); the page
 // offers no Retry for a pending refinement, and no start retries one.
 // The wait's mark replaces the owed or exhausted retry, as the Retry's claim
 // would a moment later: while it waits the start cannot claim the owed retry
@@ -196,7 +194,7 @@ func TestAPersonsRetryThatAStopFoundWaitingIsOwedOneRetry(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if restored, err := store.RestoreAudioForRefinement(id, removed.AudioPath, path, OwesRefinement); err != nil || !restored {
+		if restored, err := store.RestoreAudioForRefinementLegacy(id, removed.AudioPath, path, OwesRefinement); err != nil || !restored {
 			t.Fatalf("the Retry's restore of %s: restored=%t, %v", id, restored, err)
 		}
 		markSealWait(t, store, id) // the Retry's wait; a stop cuts it off

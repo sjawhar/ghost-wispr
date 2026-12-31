@@ -25,7 +25,7 @@ import (
 // sessions whose audio is left to erase (storage.SQLiteStore).
 type keptRecordingStore interface {
 	GetSession(id string) (storage.Session, error)
-	RecordKeptRecording(id, audioPath string, place func() error, opts ...storage.EndOption) (bool, error)
+	RecordKeptRecordingLegacy(id, audioPath string, place func() error, opts ...storage.EndOption) (bool, error)
 	// NamedAudio lists every audio file a session names, the recordings a
 	// restored session's Drive folder holds included, so a file a session
 	// names is never erased with a deleted session's nor given to another.
@@ -90,7 +90,7 @@ type keptRecordingRefiner interface {
 //
 // A save writes under a temporary name (recording.KeptTempPaths) and renames
 // the file into place only in the transaction that gives it to the session,
-// once the session is found to take it (storage.RecordKeptRecording). A
+// once the session is found to take it (storage.RecordKeptRecordingLegacy). A
 // session delete holds the session (Hold), which stops a save of it under
 // way. A temporary file found as a pass starts is a save a stop cut off, and
 // is erased.
@@ -546,7 +546,7 @@ func (k *keptRecordings) adopt(sess *storage.Session, saved string) {
 	if named, err := k.namedFiles(); err != nil || k.claimedElsewhere(sess.ID, named) {
 		return
 	}
-	recorded, err := k.store.RecordKeptRecording(sess.ID, saved, nil, k.owed()...)
+	recorded, err := k.store.RecordKeptRecordingLegacy(sess.ID, saved, nil, k.owed()...)
 	if err != nil {
 		slog.Warn("a session ended without naming its saved recording, and it could not be given it; the next pass tries again", "session_id", sess.ID, "recording", saved, "error", err)
 		return
@@ -597,7 +597,7 @@ func (k *keptRecordings) save(parent context.Context, sess *storage.Session) boo
 	}
 	saved := filepath.Join(k.audioDir, sess.ID+filepath.Ext(temp))
 	placed := false
-	recorded, err := k.store.RecordKeptRecording(sess.ID, saved, func() error {
+	recorded, err := k.store.RecordKeptRecordingLegacy(sess.ID, saved, func() error {
 		if err := erase.Replace(temp, saved); err != nil && !errors.Is(err, erase.ErrLeftover) {
 			return err
 		}

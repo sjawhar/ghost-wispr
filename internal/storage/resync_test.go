@@ -50,12 +50,12 @@ func TestADocumentChangeSendsASyncedSessionBackToSync(t *testing.T) {
 			return store.UpdateSummaryAtGeneration(id, "Standup", "The summary, made again.", SummaryCompleted, "default", "{}", "", 0)
 		}, true},
 		{"summary started again", func(_ *testing.T, store *SQLiteStore, id string) error {
-			_, err := store.StartSummary(id)
+			_, err := store.StartSummaryLegacy(id)
 			return err
 		}, false},
 		{"summary made again failed", func(t *testing.T, store *SQLiteStore, id string) error {
-			if _, err := store.StartSummary(id); err != nil {
-				t.Fatalf("StartSummary: %v", err)
+			if _, err := store.StartSummaryLegacy(id); err != nil {
+				t.Fatalf("StartSummaryLegacy: %v", err)
 			}
 			_, err := store.FailSummaryAtGeneration(id, "summarization failed", 0)
 			return err

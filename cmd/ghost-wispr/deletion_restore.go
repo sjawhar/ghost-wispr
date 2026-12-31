@@ -256,7 +256,7 @@ func retryRefinementAfterRestoringRecording(ctx context.Context, sessionID strin
 // refinement reads and writes.
 type refinementAudioRestoreStore interface {
 	GetSession(id string) (storage.Session, error)
-	RestoreAudioForRefinement(id, beforeAudioPath, restoredAudioPath string, opts ...storage.EndOption) (bool, error)
+	RestoreAudioForRefinementLegacy(id, beforeAudioPath, restoredAudioPath string, opts ...storage.EndOption) (bool, error)
 	DriveRestoreAllowed(sessionID string) (bool, error)
 	RefinementRecordingPaths(sessionID string) ([]string, error)
 }
@@ -390,7 +390,7 @@ func (d *segmentDeleteRunner) restoreRefinementRecording(ctx context.Context, st
 	// Only a unit that refines a recording owes the refinement this leaves
 	// pending; on one that refines none the refinement is left as it was
 	// found, but for a no_audio one, which becomes failed with its recording
-	// back (storage.SQLiteStore.RestoreAudioForRefinement). The write leaves
+	// back (storage.SQLiteStore.RestoreAudioForRefinementLegacy). The write leaves
 	// the refinement pending and owed, so it is an outcome of the caller's
 	// attempt at it (refinementAttemptOf), made only while that attempt owns
 	// the refinement: once another attempt has begun, or one was under way
@@ -399,7 +399,7 @@ func (d *segmentDeleteRunner) restoreRefinementRecording(ctx context.Context, st
 	owed := storage.RefinementOwed(d.refines != nil && d.refines())
 	var restored bool
 	if !refinementAttemptOf(ctx, session.ID).Owns(func() {
-		restored, err = store.RestoreAudioForRefinement(session.ID, session.AudioPath, restoredAudioPath, owed...)
+		restored, err = store.RestoreAudioForRefinementLegacy(session.ID, session.AudioPath, restoredAudioPath, owed...)
 	}) {
 		return fmt.Errorf("record restored audio for refinement: %w", errRestoreSuperseded)
 	}

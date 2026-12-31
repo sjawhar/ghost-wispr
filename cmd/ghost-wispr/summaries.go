@@ -63,7 +63,7 @@ func resummarize(ctx context.Context, store *storage.SQLiteStore, summarizer pre
 	}
 
 	stored := false // endSummaryAttempt has nothing to release once the summary is stored
-	if attempt, err := store.StartSummary(sessionID); err == nil {
+	if attempt, err := store.StartSummaryLegacy(sessionID); err == nil {
 		defer func() {
 			if !stored {
 				endSummaryAttempt(ctx, store, sessionID, attempt)
@@ -147,7 +147,7 @@ func summarizeMergedSession(ctx context.Context, store *storage.SQLiteStore, sum
 		startErr error
 	)
 	if !owns(func() {
-		attempt, startErr = store.StartSummary(sessionID)
+		attempt, startErr = store.StartSummaryLegacy(sessionID)
 		hub.BroadcastSummaryReady(sessionID, "", "", storage.SummaryRunning, "")
 	}) {
 		superseded()
@@ -200,7 +200,7 @@ func summarizeMergedSession(ctx context.Context, store *storage.SQLiteStore, sum
 // Each is stored only at the transcript generation read with the text, as the
 // summary of the transcript revision read with it. A session whose summary is
 // being made now, or was made since its backlog listed it (storage's
-// StartBackfillSummary refuses it), is left to that summary: two backlogs
+// StartBackfillSummaryLegacy refuses it), is left to that summary: two backlogs
 // that list one session summarize it once.
 func summarizeBackfillSession(ctx context.Context, store *storage.SQLiteStore, summarizer session.ReportedSummarizer, hub summaryBroadcaster, publish func(sessionID string), id string) {
 	log.Printf("summarizing session %s online", id)
@@ -215,7 +215,7 @@ func summarizeBackfillSession(ctx context.Context, store *storage.SQLiteStore, s
 		}
 		return
 	}
-	attempt, err := store.StartBackfillSummary(id)
+	attempt, err := store.StartBackfillSummaryLegacy(id)
 	if errors.Is(err, sql.ErrNoRows) {
 		log.Printf("session %s: its summary is being made now, or was made since the backlog listed it; skipping", id)
 		return
@@ -287,14 +287,14 @@ func completeEmptySummary(ctx context.Context, store *storage.SQLiteStore, id st
 // worker makes now, which no backfill takes, so a worker that stored neither
 // its summary nor its failure (the store refused the write, or it panicked,
 // or its text changed and no newer attempt started) puts it back to pending
-// (storage's ReleaseSummary), and a backlog of this run makes it. One the
+// (storage's ReleaseSummaryLegacy), and a backlog of this run makes it. One the
 // stop cut off stays running, for the next start (cutOffByTheStop). A summary
 // or failure stored, or a newer attempt, is left as it is.
 func endSummaryAttempt(ctx context.Context, store *storage.SQLiteStore, id string, attempt int) {
 	if stopping.CutOff(ctx) {
 		return
 	}
-	released, err := store.ReleaseSummary(id, attempt)
+	released, err := store.ReleaseSummaryLegacy(id, attempt)
 	switch {
 	case err != nil:
 		slog.Warn("a summary ended with nothing stored, and could not be put back to pending; the next start takes it", "session_id", id, "error", err)

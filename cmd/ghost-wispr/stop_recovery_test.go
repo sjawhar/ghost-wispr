@@ -83,7 +83,7 @@ func endedResumeSession(t *testing.T, store *storage.SQLiteStore, dir, id string
 // it does.
 func cutOffRefinement(t *testing.T, store *storage.SQLiteStore, id, path string) int {
 	t.Helper()
-	generation, claimed, err := store.ClaimRefinement(id, path)
+	generation, claimed, err := store.ClaimRefinementLegacy(id, path)
 	if err != nil || !claimed {
 		t.Fatalf("claim the refinement of %s: claimed=%t, %v", id, claimed, err)
 	}

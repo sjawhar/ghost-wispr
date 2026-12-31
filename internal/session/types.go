@@ -43,10 +43,10 @@ type Store interface {
 	// transcript generation, and records read's revision as the one
 	// summarized (storage.SQLiteStore.UpdateSummaryAtRead).
 	UpdateSummaryAtRead(sessionID, title, summary, status, preset, speakerNames, model string, read storage.SummaryRead) error
-	// StartSummary marks the summary running; the session keeps its title
+	// StartSummaryLegacy marks the summary running; the session keeps its title
 	// and its last good summary until a new one is stored. It returns the
 	// summary attempt it started.
-	StartSummary(sessionID string) (attempt int, err error)
+	StartSummaryLegacy(sessionID string) (attempt int, err error)
 	// StartEmptySummary marks the summary running, with no summarizer to make
 	// one: the summary version and Envoy delivery state stay as they are. It
 	// returns the summary attempt it started.
@@ -56,10 +56,10 @@ type Store interface {
 	// the session keeps its summary, and still owes one, which the first
 	// backlog with a summarizer makes.
 	CompleteWithoutSummarizerAtGeneration(sessionID string, generation int) error
-	// ReleaseSummary puts the summary back to pending while attempt is still
+	// ReleaseSummaryLegacy puts the summary back to pending while attempt is still
 	// its own and running, for a run that ended with nothing stored, and
 	// reports whether it did.
-	ReleaseSummary(sessionID string, attempt int) (bool, error)
+	ReleaseSummaryLegacy(sessionID string, attempt int) (bool, error)
 	// FailSummaryAtGeneration records that the summary failed, and why,
 	// keeping the session's title and last good summary, and returns the
 	// session, only while generation is still the session's transcript
@@ -73,10 +73,10 @@ type Store interface {
 	// PublishRefinementAtGeneration atomically publishes the completed
 	// refinement's words, rebuilt segments and both transcript views.
 	PublishRefinementAtGeneration(sessionID, transcript, model string, words []storage.RefinedWord, segments []storage.RefinedSegment, generation int) (int, error)
-	// ClaimRefinement marks the refinement running while the session still
+	// ClaimRefinementLegacy marks the refinement running while the session still
 	// names audioPath, the recording it will read, reports whether it did,
 	// and returns the transcript generation it claimed at.
-	ClaimRefinement(sessionID, audioPath string) (generation int, claimed bool, err error)
+	ClaimRefinementLegacy(sessionID, audioPath string) (generation int, claimed bool, err error)
 	// MarkRefinementSealWait records that the session's refinement is owed
 	// and not yet claimed, before anything that can fail: a stop or a process
 	// exit before the claim leaves it owed one automatic retry at the next

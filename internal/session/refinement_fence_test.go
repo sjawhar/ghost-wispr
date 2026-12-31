@@ -53,7 +53,7 @@ func TestARefinementFromBeforeADeletionLeavesTheNewerRefinement(t *testing.T) {
 			}()
 			waitR3(t, transcriber.entered, "the refinement did not read the recording")
 			deleteR3Session(t, store, segmentID)
-			if _, claimed, err := store.ClaimRefinement("r3", "recording.mp3"); err != nil || !claimed {
+			if _, claimed, err := store.ClaimRefinementLegacy("r3", "recording.mp3"); err != nil || !claimed {
 				t.Fatalf("the deletion's refinement did not claim the session: %v, %v", claimed, err)
 			}
 			close(transcriber.release)

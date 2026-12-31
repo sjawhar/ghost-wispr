@@ -21,7 +21,7 @@ func (s *mergedHookStore) GetSession(string) (storage.Session, error) {
 	return s.session, s.err
 }
 
-func (s *mergedHookStore) ClaimRefinement(_, audioPath string) (int, bool, error) {
+func (s *mergedHookStore) ClaimRefinementLegacy(_, audioPath string) (int, bool, error) {
 	s.claimed = append(s.claimed, audioPath)
 	return 0, true, nil
 }

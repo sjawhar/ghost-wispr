@@ -32,9 +32,9 @@ func claimTestSession(t *testing.T, store *SQLiteStore, id string) int {
 }
 
 // TestABatchClaimAppliesOnlyWhileItIsTheSummaryAttempt fails if a batch
-// job's claim of a session's summary (StartBatchSummary, kept with the job)
+// job's claim of a session's summary (StartBatchSummaryLegacy, kept with the job)
 // stores its result or its failure after a newer summary attempt started on
-// the session: an online summary (StartBackfillSummary, StartSummary) or an
+// the session: an online summary (StartBackfillSummaryLegacy, StartSummaryLegacy) or an
 // empty one (StartEmptySummary, StartEmptySummaryAtGeneration). It also fails
 // if a claim still the session's attempt, including after a restart's
 // recovery (RecoverInterruptedSummaries) made the summary pending, does not
@@ -47,10 +47,10 @@ func TestABatchClaimAppliesOnlyWhileItIsTheSummaryAttempt(t *testing.T) {
 			if _, err := s.RecoverInterruptedSummaries(); err != nil {
 				return err
 			}
-			_, err := s.StartBackfillSummary(id)
+			_, err := s.StartBackfillSummaryLegacy(id)
 			return err
 		},
-		"a summary made again": func(s *SQLiteStore, id string, _ int) error { _, err := s.StartSummary(id); return err },
+		"a summary made again": func(s *SQLiteStore, id string, _ int) error { _, err := s.StartSummaryLegacy(id); return err },
 		"an empty summary":     func(s *SQLiteStore, id string, _ int) error { _, err := s.StartEmptySummary(id); return err },
 		"an empty summary at its generation": func(s *SQLiteStore, id string, generation int) error {
 			_, err := s.StartEmptySummaryAtGeneration(id, generation)
@@ -61,11 +61,11 @@ func TestABatchClaimAppliesOnlyWhileItIsTheSummaryAttempt(t *testing.T) {
 		t.Run("after "+name, func(t *testing.T) {
 			store := newTestSQLiteStore(t)
 			generation := claimTestSession(t, store, "s")
-			attempt, err := store.StartBatchSummary("s")
+			attempt, err := store.StartBatchSummaryLegacy("s")
 			if err != nil {
 				t.Fatal(err)
 			}
-			claim := SummaryClaim{Generation: generation, Attempt: attempt}
+			claim := LegacySummaryClaim{Generation: generation, Attempt: attempt}
 			if err := start(store, "s", generation); err != nil {
 				t.Fatalf("the newer attempt: %v", err)
 			}
@@ -88,21 +88,31 @@ func TestABatchClaimAppliesOnlyWhileItIsTheSummaryAttempt(t *testing.T) {
 		})
 	}
 
-	t.Run("control: still the attempt after a restart", func(t *testing.T) {
+	t.Run("control: still the attempt until a restart", func(t *testing.T) {
 		store := newTestSQLiteStore(t)
 		generation := claimTestSession(t, store, "s")
-		first, err := store.StartBatchSummary("s")
+		first, err := store.StartBatchSummaryLegacy("s")
 		if err != nil {
 			t.Fatal(err)
 		}
-		claim := SummaryClaim{Generation: generation, Attempt: first}
-		if _, err := store.RecoverInterruptedSummaries(); err != nil {
-			t.Fatal(err)
-		}
+		claim := LegacySummaryClaim{Generation: generation, Attempt: first}
 		if _, err := store.FailSummaryAtClaim("s", "summarization failed: the batch job expired", claim); err != nil {
 			t.Fatalf("the claim's failure, still the attempt: %v", err)
 		}
-		second, err := store.StartBatchSummary("s")
+		// A restart takes the summary from every claim of the last run
+		// (RecoverInterruptedSummaries moves the attempt): this run polls
+		// only the batch jobs it submits.
+		restarted, err := store.StartBatchSummaryLegacy("s")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.RecoverInterruptedSummaries(); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpdateSummaryAtClaim("s", "Batch", "The batch summary.", SummaryCompleted, "default", "{}", "model-b", LegacySummaryClaim{Generation: generation, Attempt: restarted}); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("a claim of the last run stored its result after a restart: %v", err)
+		}
+		second, err := store.StartBatchSummaryLegacy("s")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -127,11 +137,11 @@ func TestABatchKeepsTheAttemptItClaimed(t *testing.T) {
 	runParallel(t)
 	store := newTestSQLiteStore(t)
 	generation := claimTestSession(t, store, "s")
-	attempt, err := store.StartBatchSummary("s")
+	attempt, err := store.StartBatchSummaryLegacy("s")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RecordSummaryBatch("batches/one", "gemini", map[string]SummaryClaim{"s": {Generation: generation, Attempt: attempt}}); err != nil {
+	if err := store.RecordSummaryBatch("batches/one", "gemini", map[string]LegacySummaryClaim{"s": {Generation: generation, Attempt: attempt}}); err != nil {
 		t.Fatal(err)
 	}
 	sessions, err := store.SummaryBatchSessions("batches/one")
@@ -161,7 +171,7 @@ func TestAClaimRecordedBeforeAttemptsWereKeptAppliesUntilTheNextStart(t *testing
 	var generations [2]int
 	for i, id := range []string{"kept", "started"} {
 		generations[i] = claimTestSession(t, store, id)
-		if _, err := store.StartSummary(id); err != nil {
+		if _, err := store.StartSummaryLegacy(id); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -186,15 +196,15 @@ func TestAClaimRecordedBeforeAttemptsWereKeptAppliesUntilTheNextStart(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.StartSummary("started"); err != nil {
+	if _, err := store.StartSummaryLegacy("started"); err != nil {
 		t.Fatal(err)
 	}
-	claim := sessions["kept"].SummaryClaim
+	claim := sessions["kept"].LegacySummaryClaim
 	claim.Generation = generations[0]
 	if err := store.UpdateSummaryAtClaim("kept", "Batch", "The batch summary.", SummaryCompleted, "default", "{}", "model-b", claim); err != nil {
 		t.Errorf("a claim recorded before attempts were kept, with no summary started since: %v; want it stored", err)
 	}
-	claim = sessions["started"].SummaryClaim
+	claim = sessions["started"].LegacySummaryClaim
 	claim.Generation = generations[1]
 	if err := store.UpdateSummaryAtClaim("started", "Batch", "The batch summary.", SummaryCompleted, "default", "{}", "model-b", claim); !errors.Is(err, sql.ErrNoRows) {
 		t.Errorf("a claim recorded before attempts were kept, after a summary started: %v; want %v", err, sql.ErrNoRows)

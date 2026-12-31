@@ -109,12 +109,12 @@ func (s *writeFaultStore) MarkRefinementSealWait(id string) error {
 	return s.SQLiteStore.MarkRefinementSealWait(id)
 }
 
-func (s *writeFaultStore) ClaimRefinement(id, audioPath string) (int, bool, error) {
+func (s *writeFaultStore) ClaimRefinementLegacy(id, audioPath string) (int, bool, error) {
 	s.claims.Add(1)
 	if s.claimFailures.Add(-1) >= 0 {
 		return 0, false, errors.New("synthetic failure of the claim's write")
 	}
-	return s.SQLiteStore.ClaimRefinement(id, audioPath)
+	return s.SQLiteStore.ClaimRefinementLegacy(id, audioPath)
 }
 
 // openStore opens a new SQLite store in a test directory, closed when the
@@ -233,7 +233,7 @@ func openStoreAt(t *testing.T, path string) *storage.SQLiteStore {
 // exitAtClaim exits the process where the refinement claims its recording.
 type exitAtClaim struct{ *storage.SQLiteStore }
 
-func (*exitAtClaim) ClaimRefinement(string, string) (int, bool, error) {
+func (*exitAtClaim) ClaimRefinementLegacy(string, string) (int, bool, error) {
 	os.Exit(crashAtClaimExit)
 	return 0, false, nil
 }
@@ -262,7 +262,7 @@ func endThenExitAtTheClaim(t *testing.T, path string) {
 // claim fails, with the store open, is left pending, not running and not
 // marked, at a meeting's end or in RefineSession, whether it waited for the
 // sealed hook first or not. Only the claim's own write clears the mark while
-// the session is still refined (storage.SQLiteStore.ClaimRefinement): a mark
+// the session is still refined (storage.SQLiteStore.ClaimRefinementLegacy): a mark
 // cleared when the wait ends, or never written for a refinement sealed at
 // once, is lost with the claim.
 func TestAClaimThatFailsLeavesTheRefinementOwed(t *testing.T) {
@@ -493,7 +493,7 @@ func TestAMergeLeavesTheRefinementItMakesPendingOwed(t *testing.T) {
 
 // TestAKeptRecordingLeavesTheRefinementItMakesPendingOwed fails if the write
 // that gives a session which ended with no recording the one saved from its
-// kept raw recording (storage.SQLiteStore.RecordKeptRecording) leaves its
+// kept raw recording (storage.SQLiteStore.RecordKeptRecordingLegacy) leaves its
 // refinement pending, not running and not marked. The refinement was
 // no_audio, which keeps its own Retry; pending and unmarked it has none, and
 // no start runs it. The app starts what an end starts after it saves a
@@ -517,9 +517,9 @@ func TestAKeptRecordingLeavesTheRefinementItMakesPendingOwed(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	recorded, err := store.RecordKeptRecording(id, audio, nil, storage.OwesRefinement)
+	recorded, err := store.RecordKeptRecordingLegacy(id, audio, nil, storage.OwesRefinement)
 	if err != nil || !recorded {
-		t.Fatalf("RecordKeptRecording = %t, %v; want the recording recorded", recorded, err)
+		t.Fatalf("RecordKeptRecordingLegacy = %t, %v; want the recording recorded", recorded, err)
 	}
 
 	expectNonePendingUnmarked(t, store, "the recording kept for a session that ended without one")
@@ -580,8 +580,8 @@ func TestAWriteOwesARefinementOnlyWhenTheUnitRefinesRecordings(t *testing.T) {
 			if err := os.WriteFile(audio, []byte("recorded audio"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if recorded, err := store.RecordKeptRecording(kept, audio, nil, opts...); err != nil || !recorded {
-				t.Fatalf("RecordKeptRecording = %t, %v; want the recording recorded", recorded, err)
+			if recorded, err := store.RecordKeptRecordingLegacy(kept, audio, nil, opts...); err != nil || !recorded {
+				t.Fatalf("RecordKeptRecordingLegacy = %t, %v; want the recording recorded", recorded, err)
 			}
 
 			var unmarked []string
@@ -606,7 +606,7 @@ func TestAWriteOwesARefinementOnlyWhenTheUnitRefinesRecordings(t *testing.T) {
 
 // TestARestoreForARetryLeavesTheRefinementItMakesPendingOwed fails if the
 // write that gives a session the recordings restored for a retry of its
-// refinement (storage.SQLiteStore.RestoreAudioForRefinement) leaves that
+// refinement (storage.SQLiteStore.RestoreAudioForRefinementLegacy) leaves that
 // refinement pending, not running and not marked. A Retry restores the
 // recordings this unit lacks, then refines (cmd/ghost-wispr,
 // retryRefinementAfterRestoringRecording), and the refinement marks itself
@@ -620,8 +620,8 @@ func TestARestoreForARetryLeavesTheRefinementItMakesPendingOwed(t *testing.T) {
 	store := openStore(t, "restored.db")
 	const id = "20261120080131"
 	recording := endedWithRecording(t, store, id, storage.OwesRefinement)
-	if _, claimed, err := store.ClaimRefinement(id, recording); err != nil || !claimed {
-		t.Fatalf("ClaimRefinement = %t, %v; want claimed", claimed, err)
+	if _, claimed, err := store.ClaimRefinementLegacy(id, recording); err != nil || !claimed {
+		t.Fatalf("ClaimRefinementLegacy = %t, %v; want claimed", claimed, err)
 	}
 	if err := store.UpdateRefinementAtGeneration(id, "", storage.RefinementFailed, "", 0); err != nil {
 		t.Fatalf("record the refinement failed: %v", err)
@@ -632,9 +632,9 @@ func TestARestoreForARetryLeavesTheRefinementItMakesPendingOwed(t *testing.T) {
 	}
 
 	// The Retry's restore: Drive's copies come back under their own names.
-	ok, err := store.RestoreAudioForRefinement(id, recording, restored, storage.OwesRefinement)
+	ok, err := store.RestoreAudioForRefinementLegacy(id, recording, restored, storage.OwesRefinement)
 	if err != nil || !ok {
-		t.Fatalf("RestoreAudioForRefinement = %t, %v; want the recordings recorded", ok, err)
+		t.Fatalf("RestoreAudioForRefinementLegacy = %t, %v; want the recordings recorded", ok, err)
 	}
 
 	expectNonePendingUnmarked(t, store, "the recordings restored for a Retry")
@@ -649,10 +649,10 @@ func TestARestoreForARetryLeavesTheRefinementItMakesPendingOwed(t *testing.T) {
 // machinery this branch adds: an end owes the refinement
 // (storage.OwesRefinement); a stop leaves it owed one automatic retry
 // (RecoverStaleRefinements, refinement_resume pending); the person's Retry
-// restores the recording (RestoreAudioForRefinement), which makes the
+// restores the recording (RestoreAudioForRefinementLegacy), which makes the
 // refinement pending again; the process ends before the Retry's own mark
 // (Manager.RefineSession). The next start must run that retry. The claim of
-// the owed retry (ClaimRefinementResume) takes only a failed or no_audio
+// the owed retry (ClaimRefinementResumeLegacy) takes only a failed or no_audio
 // refinement, and the record it refuses to take is the only sign the
 // refinement is owed: dropped, the refinement is pending, not running and
 // not marked, which no start runs and the page offers no Retry for.
@@ -667,7 +667,7 @@ func TestTheStartTakesTheRetryItOwesAfterARetrysRestore(t *testing.T) {
 	if err := os.WriteFile(restored, []byte("recorded audio"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	ok, err := store.RestoreAudioForRefinement(id, recording, restored, storage.OwesRefinement)
+	ok, err := store.RestoreAudioForRefinementLegacy(id, recording, restored, storage.OwesRefinement)
 	if err != nil || !ok {
 		t.Fatalf("the Retry's restore: restored=%t, %v", ok, err)
 	}
@@ -681,9 +681,9 @@ func TestTheStartTakesTheRetryItOwesAfterARetrysRestore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RefinementResumes: %v", err)
 	}
-	claimed, err := store.ClaimRefinementResume(id)
+	claimed, err := store.ClaimRefinementResumeLegacy(id)
 	if err != nil {
-		t.Fatalf("ClaimRefinementResume: %v", err)
+		t.Fatalf("ClaimRefinementResumeLegacy: %v", err)
 	}
 	session, err := store.GetSession(id)
 	if err != nil {
@@ -698,12 +698,12 @@ func TestTheStartTakesTheRetryItOwesAfterARetrysRestore(t *testing.T) {
 
 // TestTheEndOfARetryKeepsTheRefinementARestoreMadePendingOwed fails if the
 // record that the start's automatic retry ended
-// (storage.SQLiteStore.FinishRefinementResume) throws away the record of a
+// (storage.SQLiteStore.FinishRefinementResumeLegacy) throws away the record of a
 // refinement that is pending again. The sequence is the app's own: an end
 // owes the refinement (storage.OwesRefinement); a stop leaves the next
 // start owing one automatic retry; the start claims it (refinement_resume
 // attempted); a person's Retry restores the recording
-// (RestoreAudioForRefinement), which makes the refinement pending and keeps
+// (RestoreAudioForRefinementLegacy), which makes the refinement pending and keeps
 // the retry under way; the refinement never claims the restored recording;
 // and the start then records the retry finished (cmd/ghost-wispr,
 // resumeStoppedRefinements). That last write means "this attempt is over",
@@ -719,7 +719,7 @@ func TestTheEndOfARetryKeepsTheRefinementARestoreMadePendingOwed(t *testing.T) {
 	if status, owed := owedAtNextStart(t, store, id); !owed || status != storage.RefinementFailed {
 		t.Fatalf("control: after the stop the refinement is %q, owed a retry %t; want %q and owed", status, owed, storage.RefinementFailed)
 	}
-	claimed, err := store.ClaimRefinementResume(id)
+	claimed, err := store.ClaimRefinementResumeLegacy(id)
 	if err != nil || !claimed {
 		t.Fatalf("the start's claim of the retry it owed = %t, %v; want claimed", claimed, err)
 	}
@@ -729,14 +729,14 @@ func TestTheEndOfARetryKeepsTheRefinementARestoreMadePendingOwed(t *testing.T) {
 	}
 	// The person's Retry restores the recording, and the refinement does
 	// not claim it: a stop, or a failure before the claim.
-	ok, err := store.RestoreAudioForRefinement(id, recording, restored, storage.OwesRefinement)
+	ok, err := store.RestoreAudioForRefinementLegacy(id, recording, restored, storage.OwesRefinement)
 	if err != nil || !ok {
 		t.Fatalf("the Retry's restore: restored=%t, %v", ok, err)
 	}
 	expectNonePendingUnmarked(t, store, "the restore made during the retry")
 
-	if err := store.FinishRefinementResume(id); err != nil {
-		t.Fatalf("FinishRefinementResume: %v", err)
+	if err := store.FinishRefinementResumeLegacy(id); err != nil {
+		t.Fatalf("FinishRefinementResumeLegacy: %v", err)
 	}
 
 	expectNonePendingUnmarked(t, store, "the end of the start's automatic retry")
@@ -749,7 +749,7 @@ func TestTheEndOfARetryKeepsTheRefinementARestoreMadePendingOwed(t *testing.T) {
 // TestTheEndOfARetryClearsTheRecordOfARefinementThatRan fails if the record
 // of the start's automatic retry outlives a retry whose refinement ran: the
 // control in the other direction for
-// storage.SQLiteStore.FinishRefinementResume, which keeps the record only
+// storage.SQLiteStore.FinishRefinementResumeLegacy, which keeps the record only
 // while the refinement is pending or running. A record left on a refinement
 // that completed makes the next start read the retry as one a stop cut off,
 // and tell a person it was lost (RecoverStaleRefinements, exhausted), for a
@@ -761,21 +761,21 @@ func TestTheEndOfARetryClearsTheRecordOfARefinementThatRan(t *testing.T) {
 	if status, owed := owedAtNextStart(t, store, id); !owed || status != storage.RefinementFailed {
 		t.Fatalf("control: after the stop the refinement is %q, owed a retry %t; want %q and owed", status, owed, storage.RefinementFailed)
 	}
-	claimed, err := store.ClaimRefinementResume(id)
+	claimed, err := store.ClaimRefinementResumeLegacy(id)
 	if err != nil || !claimed {
 		t.Fatalf("the start's claim of the retry it owed = %t, %v; want claimed", claimed, err)
 	}
 
 	// The retry runs the refinement, which completes.
-	generation, taken, err := store.ClaimRefinement(id, recording)
+	generation, taken, err := store.ClaimRefinementLegacy(id, recording)
 	if err != nil || !taken {
-		t.Fatalf("ClaimRefinement = %t, %v; want claimed", taken, err)
+		t.Fatalf("ClaimRefinementLegacy = %t, %v; want claimed", taken, err)
 	}
 	if err := store.UpdateRefinementAtGeneration(id, "the refined line", storage.RefinementCompleted, "model", generation); err != nil {
 		t.Fatalf("record the refinement completed: %v", err)
 	}
-	if err := store.FinishRefinementResume(id); err != nil {
-		t.Fatalf("FinishRefinementResume: %v", err)
+	if err := store.FinishRefinementResumeLegacy(id); err != nil {
+		t.Fatalf("FinishRefinementResumeLegacy: %v", err)
 	}
 
 	var resume string

@@ -394,7 +394,7 @@ func republishWithout(drop func(ordinal, first, last int) bool) func(*storage.SQ
 		if err != nil {
 			return err
 		}
-		generation, claimed, err := store.ClaimRefinement(sessionID, session.AudioPath)
+		generation, claimed, err := store.ClaimRefinementLegacy(sessionID, session.AudioPath)
 		if err != nil || !claimed {
 			return errors.Join(errors.New("planted deletion: claim refinement"), err)
 		}

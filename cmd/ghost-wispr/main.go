@@ -869,7 +869,7 @@ func makeDeepgramClientFactory(_ context.Context, key liveKey, cOptions *interfa
 
 type mergedSessionHookStore interface {
 	GetSession(string) (storage.Session, error)
-	ClaimRefinement(id, audioPath string) (generation int, claimed bool, err error)
+	ClaimRefinementLegacy(id, audioPath string) (generation int, claimed bool, err error)
 }
 
 // onSessionMerged refines the session a merge made, then summarizes it. A
@@ -899,7 +899,7 @@ func onSessionMerged(ctx context.Context, store mergedSessionHookStore, refine f
 	if merged.AudioRemovedAt != "" {
 		if merged.AudioPath != "" {
 			var claimErr error
-			if !attempt.Owns(func() { _, _, claimErr = store.ClaimRefinement(sessionID, merged.AudioPath) }) {
+			if !attempt.Owns(func() { _, _, claimErr = store.ClaimRefinementLegacy(sessionID, merged.AudioPath) }) {
 				slog.Info("merged refinement not claimed: another attempt at it is under way or began since the merge, and its outcome stands", "session_id", sessionID)
 				return
 			}

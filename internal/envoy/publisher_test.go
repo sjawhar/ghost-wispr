@@ -694,8 +694,8 @@ func TestASummaryVersionEnvoyHasIsNotSentAgain(t *testing.T) {
 		t.Fatalf("summary_ready publishes of one unchanged summary = %d, want 1", len(got))
 	}
 
-	if _, err := store.StartSummary("session-1"); err != nil {
-		t.Fatalf("StartSummary: %v", err)
+	if _, err := store.StartSummaryLegacy("session-1"); err != nil {
+		t.Fatalf("StartSummaryLegacy: %v", err)
 	}
 	if err := store.UpdateSummaryAtGeneration("session-1", "Title", "A newer summary.", storage.SummaryCompleted, "default", "{}", "", 0); err != nil {
 		t.Fatalf("store a newer summary: %v", err)
@@ -727,8 +727,8 @@ func TestEmptySummaryIsNotPublished(t *testing.T) {
 	if err := store.EndSession("session-1", startedAt.Add(time.Minute), "", ""); err != nil {
 		t.Fatalf("EndSession: %v", err)
 	}
-	if _, err := store.StartSummary("session-1"); err != nil {
-		t.Fatalf("StartSummary: %v", err)
+	if _, err := store.StartSummaryLegacy("session-1"); err != nil {
+		t.Fatalf("StartSummaryLegacy: %v", err)
 	}
 	_, generation, err := store.Canonicalize("session-1")
 	if err != nil {
@@ -759,8 +759,8 @@ func TestEmptySummaryIsNotPublished(t *testing.T) {
 		t.Fatalf("envoy_publish_status after the skip = %q, %v; want %q", sess.EnvoyPublishStatus, err, storage.EnvoyPublishSkipped)
 	}
 
-	if _, err := store.StartSummary("session-1"); err != nil {
-		t.Fatalf("StartSummary: %v", err)
+	if _, err := store.StartSummaryLegacy("session-1"); err != nil {
+		t.Fatalf("StartSummaryLegacy: %v", err)
 	}
 	if err := store.UpdateSummaryAtGeneration("session-1", "Title", "A real summary.", storage.SummaryCompleted, "default", "{}", "", generation); err != nil {
 		t.Fatalf("store a real summary: %v", err)

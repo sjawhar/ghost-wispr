@@ -38,9 +38,9 @@ func recoverRefinements(t *testing.T, store *SQLiteStore) {
 
 func claimResume(t *testing.T, store *SQLiteStore, id string) bool {
 	t.Helper()
-	claimed, err := store.ClaimRefinementResume(id)
+	claimed, err := store.ClaimRefinementResumeLegacy(id)
 	if err != nil {
-		t.Fatalf("ClaimRefinementResume(%s): %v", id, err)
+		t.Fatalf("ClaimRefinementResumeLegacy(%s): %v", id, err)
 	}
 	return claimed
 }
@@ -67,8 +67,8 @@ func TestAnAutomaticRefinementRetryIsClaimedOnceAcrossRestarts(t *testing.T) {
 		t.Fatal("the automatic retry was claimed twice")
 	}
 	// The retry claims the refinement, and the process dies inside it.
-	if _, claimed, err := store.ClaimRefinement("20261120080131", "/audio/a.mp3"); err != nil || !claimed {
-		t.Fatalf("the retry's ClaimRefinement: claimed=%t, %v", claimed, err)
+	if _, claimed, err := store.ClaimRefinementLegacy("20261120080131", "/audio/a.mp3"); err != nil || !claimed {
+		t.Fatalf("the retry's ClaimRefinementLegacy: claimed=%t, %v", claimed, err)
 	}
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
@@ -85,8 +85,8 @@ func TestAnAutomaticRefinementRetryIsClaimedOnceAcrossRestarts(t *testing.T) {
 	expectResumes(t, store, "at a third start", nil, []string{"20261120080131"})
 
 	// A person presses Retry: its claim ends the exhaustion.
-	if _, claimed, err := store.ClaimRefinement("20261120080131", "/audio/a.mp3"); err != nil || !claimed {
-		t.Fatalf("the pressed Retry's ClaimRefinement: claimed=%t, %v", claimed, err)
+	if _, claimed, err := store.ClaimRefinementLegacy("20261120080131", "/audio/a.mp3"); err != nil || !claimed {
+		t.Fatalf("the pressed Retry's ClaimRefinementLegacy: claimed=%t, %v", claimed, err)
 	}
 	expectResumes(t, store, "after a pressed Retry", nil, nil)
 }
@@ -132,7 +132,7 @@ func TestAFinishedAutomaticRetryOwesNothing(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := store.FinishRefinementResume("20261120080131"); err != nil {
+	if err := store.FinishRefinementResumeLegacy("20261120080131"); err != nil {
 		t.Fatal(err)
 	}
 	// The second completed, and the process stopped before its end was
@@ -144,7 +144,7 @@ func TestAFinishedAutomaticRetryOwesNothing(t *testing.T) {
 
 // TestACompletedRetryWhoseEndAStopMissedLetsALaterWaitBeMarked fails if an
 // automatic retry that completed, with the stop coming before its end was
-// recorded (FinishRefinementResume), still reads as a retry under way after
+// recorded (FinishRefinementResumeLegacy), still reads as a retry under way after
 // the next start's recovery. A later wait of the same session for its sealed
 // lines, as a person's Retry of it has, is then not marked
 // (MarkRefinementSealWait never replaces a retry under way), and a stop
@@ -159,8 +159,8 @@ func TestACompletedRetryWhoseEndAStopMissedLetsALaterWaitBeMarked(t *testing.T) 
 	if !claimResume(t, store, id) {
 		t.Fatal("control: the automatic retry was not claimed")
 	}
-	if _, claimed, err := store.ClaimRefinement(id, "/audio/a.mp3"); err != nil || !claimed {
-		t.Fatalf("the retry's ClaimRefinement: claimed=%t, %v", claimed, err)
+	if _, claimed, err := store.ClaimRefinementLegacy(id, "/audio/a.mp3"); err != nil || !claimed {
+		t.Fatalf("the retry's ClaimRefinementLegacy: claimed=%t, %v", claimed, err)
 	}
 	if err := store.UpdateRefinementAtGeneration(id, "", RefinementCompleted, "", 0); err != nil {
 		t.Fatal(err)
@@ -185,8 +185,8 @@ func TestAnAutomaticRetryIsNotClaimedOverAPersonsRetry(t *testing.T) {
 	endedWith(t, store, "20261120080131", "/audio/a.mp3", RefinementRunning)
 	recoverRefinements(t, store)
 	// The person's Retry runs and completes before the start reaches it.
-	if _, claimed, err := store.ClaimRefinement("20261120080131", "/audio/a.mp3"); err != nil || !claimed {
-		t.Fatalf("the pressed Retry's ClaimRefinement: claimed=%t, %v", claimed, err)
+	if _, claimed, err := store.ClaimRefinementLegacy("20261120080131", "/audio/a.mp3"); err != nil || !claimed {
+		t.Fatalf("the pressed Retry's ClaimRefinementLegacy: claimed=%t, %v", claimed, err)
 	}
 	expectResumes(t, store, "once a pressed Retry claimed the refinement", nil, nil)
 	if claimResume(t, store, "20261120080131") {

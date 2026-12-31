@@ -12,11 +12,11 @@ import (
 // a session's refinement: the store's writes of the refinement and the
 // summary, the warning hook, and their announcements.
 var outcomeWrites = []string{
-	"ClaimRefinement",
+	"ClaimRefinementLegacy",
 	"MarkRefinementSealWait",
 	"PublishRefinementAtGeneration",
 	"UpdateRefinementAtGeneration",
-	"StartSummary",
+	"StartSummaryLegacy",
 	"StartEmptySummary",
 	"CompleteWithoutSummarizerAtGeneration",
 	"UpdateSummaryAtRead",
@@ -95,11 +95,11 @@ func unfencedOutcomeWrites(t *testing.T, file string) (unfenced, found []string)
 // a fence of the attempt's ownership: every write is made only while the
 // attempt owns the refinement. A review found the fence at the writes it
 // named and not at others, round after round; this finds a write that has
-// none, wherever it is in the manager. ReleaseSummary is not one: it puts
+// none, wherever it is in the manager. ReleaseSummaryLegacy is not one: it puts
 // back only the summary attempt it names, never a newer one's.
 func TestEveryOutcomeWriteOfTheManagerRunsUnderTheFence(t *testing.T) {
 	unfenced, found := unfencedOutcomeWrites(t, "manager.go")
-	for _, name := range []string{"MarkRefinementSealWait", "ClaimRefinement", "PublishRefinementAtGeneration", "UpdateRefinementAtGeneration", "StartSummary", "UpdateSummaryAtRead", "failSummary", "warn"} {
+	for _, name := range []string{"MarkRefinementSealWait", "ClaimRefinementLegacy", "PublishRefinementAtGeneration", "UpdateRefinementAtGeneration", "StartSummaryLegacy", "UpdateSummaryAtRead", "failSummary", "warn"} {
 		if !slices.Contains(found, name) {
 			t.Fatalf("control: no call of %s found in manager.go, where the manager makes it; found %v", name, found)
 		}

@@ -288,7 +288,7 @@ type ControlHooks struct {
 	BatchBackfill     func(ctx context.Context) (batchName string, sessionCount int, err error)
 	// SummarizeBacklog summarizes each of sessionIDs online, in the
 	// background, as the start's backlog does: each only once it claims the
-	// summary (storage's StartBackfillSummary), so a session another backlog
+	// summary (storage's StartBackfillSummaryLegacy), so a session another backlog
 	// claimed is summarized once.
 	SummarizeBacklog func(sessionIDs []string)
 	BatchPoll        func(ctx context.Context, batchName string) (map[string]any, error)

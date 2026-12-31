@@ -7,7 +7,7 @@ func TestRestoreAudioForRefinementFencesTheAudioPath(t *testing.T) {
 	store := newTestSQLiteStore(t)
 	endedWith(t, store, "session", "before.mp3", RefinementNoAudio)
 
-	restored, err := store.RestoreAudioForRefinement("session", "after-gc.mp3", "restored.mp3")
+	restored, err := store.RestoreAudioForRefinementLegacy("session", "after-gc.mp3", "restored.mp3")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -22,7 +22,7 @@ func TestRestoreAudioForRefinementFencesTheAudioPath(t *testing.T) {
 		t.Fatalf("audio path = %q, want the path GC had not changed", session.AudioPath)
 	}
 
-	restored, err = store.RestoreAudioForRefinement("session", "before.mp3", "restored.mp3")
+	restored, err = store.RestoreAudioForRefinementLegacy("session", "before.mp3", "restored.mp3")
 	if err != nil {
 		t.Fatal(err)
 	}

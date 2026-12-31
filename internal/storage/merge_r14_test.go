@@ -136,10 +136,10 @@ func TestMergeFencesSourcesAndKeepsTheirSegmentsHidden(t *testing.T) {
 	if _, err := store.DB().Exec(`UPDATE sessions SET audio_path = '/audio/a.mp3', refinement_generation = deletion_generation, summary_generation = deletion_generation WHERE id = 'a'`); err != nil {
 		t.Fatal(err)
 	}
-	if _, claimed, err := store.ClaimRefinement("a", "/audio/a.mp3"); err != nil || claimed {
+	if _, claimed, err := store.ClaimRefinementLegacy("a", "/audio/a.mp3"); err != nil || claimed {
 		t.Fatalf("claim refinement for merged source = claimed:%t err:%v, want refused", claimed, err)
 	}
-	if _, err := store.StartSummary("a"); !errors.Is(err, sql.ErrNoRows) {
+	if _, err := store.StartSummaryLegacy("a"); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("start summary for merged source = %v, want refusal", err)
 	}
 	if err := store.UpdateSummaryAtGeneration("a", "stale", "stale", SummaryCompleted, "default", "{}", "test", generation); !errors.Is(err, sql.ErrNoRows) {
@@ -223,7 +223,7 @@ func TestLateRefinementPublicationAfterRemergeIsRefused(t *testing.T) {
 	if err := store.MergeSessions("middle", []string{"b", "c"}, started.Add(time.Hour), started.Add(3*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	generation, claimed, err := store.ClaimRefinement("middle", "/audio/b.mp3,/audio/c.mp3")
+	generation, claimed, err := store.ClaimRefinementLegacy("middle", "/audio/b.mp3,/audio/c.mp3")
 	if err != nil || !claimed {
 		t.Fatalf("claim middle refinement = claimed:%t err:%v", claimed, err)
 	}

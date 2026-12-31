@@ -37,7 +37,7 @@ func backfillStates(t *testing.T) *SQLiteStore {
 		}
 	}
 	for _, id := range []string{"b-running", "c-failed", "d-completed", "f-short"} {
-		if _, err := store.StartSummary(id); err != nil {
+		if _, err := store.StartSummaryLegacy(id); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -103,7 +103,7 @@ func TestASummaryTheLastRunLeftRunningIsTakenAtTheStart(t *testing.T) {
 	}
 }
 
-// TestABackfillStartsOnlyASummaryItCanTake fails if StartBackfillSummary
+// TestABackfillStartsOnlyASummaryItCanTake fails if StartBackfillSummaryLegacy
 // starts a summary that is running (another run makes it now), completed
 // with text (made since the backlog listed it) or completed empty by a
 // summarizer, or refuses a pending, failed or completed empty one no
@@ -113,19 +113,19 @@ func TestABackfillStartsOnlyASummaryItCanTake(t *testing.T) {
 	runParallel(t)
 	store := backfillStates(t)
 	for id, takes := range map[string]bool{"a-pending": true, "b-running": false, "c-failed": true, "d-completed": false, "e-empty": true, "f-short": false} {
-		_, err := store.StartBackfillSummary(id)
+		_, err := store.StartBackfillSummaryLegacy(id)
 		switch {
 		case takes && err != nil:
-			t.Errorf("StartBackfillSummary(%s) = %v; want the summary started", id, err)
+			t.Errorf("StartBackfillSummaryLegacy(%s) = %v; want the summary started", id, err)
 		case !takes && !errors.Is(err, sql.ErrNoRows):
-			t.Errorf("StartBackfillSummary(%s) = %v; want %v, the summary left as it is", id, err, sql.ErrNoRows)
+			t.Errorf("StartBackfillSummaryLegacy(%s) = %v; want %v, the summary left as it is", id, err, sql.ErrNoRows)
 		}
 		if takes {
 			if sess, _ := store.GetSession(id); sess.SummaryStatus != SummaryRunning {
 				t.Errorf("session %s: summary status %q after the start; want %q", id, sess.SummaryStatus, SummaryRunning)
 			}
-			if _, err := store.StartBackfillSummary(id); !errors.Is(err, sql.ErrNoRows) {
-				t.Errorf("a second StartBackfillSummary(%s) = %v; want %v: the first one makes it now", id, err, sql.ErrNoRows)
+			if _, err := store.StartBackfillSummaryLegacy(id); !errors.Is(err, sql.ErrNoRows) {
+				t.Errorf("a second StartBackfillSummaryLegacy(%s) = %v; want %v: the first one makes it now", id, err, sql.ErrNoRows)
 			}
 		}
 	}
@@ -158,7 +158,7 @@ func TestAnEmptySummaryFromBeforeSummarizedRevisionsWereKeptIsTakenOnce(t *testi
 	}
 	summarizeEmpty := func() {
 		t.Helper()
-		if _, err := store.StartBackfillSummary("short"); err != nil {
+		if _, err := store.StartBackfillSummaryLegacy("short"); err != nil {
 			t.Fatal(err)
 		}
 		_, _, read, err := store.CanonicalizeForSummaryAt("short")

@@ -1170,7 +1170,7 @@ func (m *Manager) runBatchRefinement(ctx context.Context, sessionID, audioPath s
 		err        error
 	)
 	if !m.asNewestRefinement(sessionID, attempt, func() {
-		generation, claimed, err = m.store.ClaimRefinement(sessionID, audioPath)
+		generation, claimed, err = m.store.ClaimRefinementLegacy(sessionID, audioPath)
 	}) {
 		m.batchLogger.Info("batch refinement not started: a newer attempt at the session's refinement began while this one waited, and runs it", "operation", "batch_refinement", "session_id", sessionID, "audio_path", audioPath)
 		return true
@@ -1509,7 +1509,7 @@ func (m *Manager) generateSummaryAs(ctx context.Context, sessionID string, start
 		attempt  int
 		startErr error
 	)
-	if !owns(func() { attempt, startErr = m.store.StartSummary(sessionID) }) {
+	if !owns(func() { attempt, startErr = m.store.StartSummaryLegacy(sessionID) }) {
 		return false
 	}
 	if startErr == nil {
@@ -1639,7 +1639,7 @@ func (m *Manager) generateSummaryAs(ctx context.Context, sessionID string, start
 // started on session sessionID, when it returns or panics. A running summary
 // is one a worker makes now, which no backfill takes, so a run that stored
 // neither its summary nor its failure (the store refused the write, or it
-// panicked) puts it back to pending (SessionStore.ReleaseSummary), and a
+// panicked) puts it back to pending (SessionStore.ReleaseSummaryLegacy), and a
 // backlog of this run makes it. One the stop cut off stays running, for the
 // next start. A summary or failure stored, or a newer attempt, is left as it
 // is.
@@ -1647,7 +1647,7 @@ func (m *Manager) endSummaryAttempt(ctx context.Context, sessionID string, attem
 	if stopping.CutOff(ctx) {
 		return
 	}
-	released, err := m.store.ReleaseSummary(sessionID, attempt)
+	released, err := m.store.ReleaseSummaryLegacy(sessionID, attempt)
 	switch {
 	case err != nil:
 		m.logger.Error("a summary ended with nothing stored, and could not be put back to pending; the next start takes it", "operation", "generate_summary", "session_id", sessionID, "error", err)

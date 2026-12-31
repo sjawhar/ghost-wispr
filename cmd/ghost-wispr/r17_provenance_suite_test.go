@@ -16,7 +16,7 @@ import (
 
 func suiteTwoWordRefine(store *storage.SQLiteStore) func(context.Context, string, string, time.Time) error {
 	return func(_ context.Context, sessionID, audioPath string, _ time.Time) error {
-		gen, claimed, err := store.ClaimRefinement(sessionID, audioPath)
+		gen, claimed, err := store.ClaimRefinementLegacy(sessionID, audioPath)
 		if err != nil || !claimed {
 			return err
 		}

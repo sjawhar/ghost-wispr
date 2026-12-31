@@ -69,11 +69,11 @@ func TestABatchJobThatEndsUnsuccessfullyFailsItsSessions(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			attempt, err := store.StartBatchSummary("session")
+			attempt, err := store.StartBatchSummaryLegacy("session")
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := store.RecordSummaryBatch(batchName, "gemini", map[string]storage.SummaryClaim{"session": {Generation: generation, Attempt: attempt}}); err != nil {
+			if err := store.RecordSummaryBatch(batchName, "gemini", map[string]storage.LegacySummaryClaim{"session": {Generation: generation, Attempt: attempt}}); err != nil {
 				t.Fatal(err)
 			}
 			hub := &recordingBroadcaster{}

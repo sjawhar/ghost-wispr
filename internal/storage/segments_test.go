@@ -467,6 +467,15 @@ func TestDeleteRefinedSegmentRejectsStaleRefinementAndSummaryWrites(t *testing.T
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "generation-fence")
 	revision, segments := publishRefinedSegmentTestSession(t, store, "generation-fence", "recording.mp3", "before")
+	// Started before the deletion; a running refinement would refuse it.
+	staleRefinement, err := store.StartRefinement("generation-fence", OwesRefinement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleSummary, err := store.StartSummary("generation-fence", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, summaryReadAt, err := store.Canonicalize("generation-fence")
 	if err != nil {
 		t.Fatalf("canonicalize: %v", err)
@@ -475,10 +484,11 @@ func TestDeleteRefinedSegmentRejectsStaleRefinementAndSummaryWrites(t *testing.T
 	if err := store.DeleteRefinedSegmentAudio("generation-fence", segments[1].ID, revision, &span); err != nil {
 		t.Fatalf("DeleteRefinedSegmentAudio: %v", err)
 	}
-	if err := store.UpdateRefinementAtGeneration("generation-fence", "stale private deletion token", RefinementCompleted, "", 0); err == nil {
+	staleWords := []RefinedWord{{RecordingPath: "recording.mp3", RecordingSHA256: "before", Text: "stale private deletion token", End: 1}}
+	if _, _, err := store.PublishRefinement(staleRefinement, "stale private deletion token", "", staleWords, nil); err == nil {
 		t.Fatal("stale refinement write succeeded after deletion")
 	}
-	if err := store.UpdateSummaryAtGeneration("generation-fence", "stale private deletion token", "stale private deletion token", SummaryCompleted, "default", "{}", "", summaryReadAt); err == nil {
+	if err := store.UpdateSummary(staleSummary, SummaryReadAt(summaryReadAt), SummaryFields{Title: "stale private deletion token", Summary: "stale private deletion token", Preset: "default", SpeakerNames: "{}"}); err == nil {
 		t.Fatal("stale summary write succeeded after deletion")
 	}
 	session := storeSession(t, store, "generation-fence")

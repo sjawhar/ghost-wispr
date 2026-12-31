@@ -378,8 +378,8 @@ func TestSummaryVersionIncrements(t *testing.T) {
 	}
 
 	// The first summary keeps version 1.
-	if _, err := store.StartSummary(sessionID); err != nil {
-		t.Fatalf("StartSummary first: %v", err)
+	if _, err := store.StartSummaryLegacy(sessionID); err != nil {
+		t.Fatalf("StartSummaryLegacy first: %v", err)
 	}
 	if err := store.UpdateSummaryAtGeneration(sessionID, "First", "First summary", SummaryCompleted, "default", "{}", "", 0); err != nil {
 		t.Fatalf("UpdateSummaryAtGeneration first: %v", err)
@@ -388,9 +388,9 @@ func TestSummaryVersionIncrements(t *testing.T) {
 		t.Fatalf("first summary version = %d, want 1", got)
 	}
 
-	// A regeneration through StartSummary bumps it once.
-	if _, err := store.StartSummary(sessionID); err != nil {
-		t.Fatalf("StartSummary regenerated: %v", err)
+	// A regeneration through StartSummaryLegacy bumps it once.
+	if _, err := store.StartSummaryLegacy(sessionID); err != nil {
+		t.Fatalf("StartSummaryLegacy regenerated: %v", err)
 	}
 	if err := store.UpdateSummaryAtGeneration(sessionID, "Corrected", "Corrected summary", SummaryCompleted, "default", "{}", "", 0); err != nil {
 		t.Fatalf("UpdateSummaryAtGeneration regenerated: %v", err)
@@ -402,7 +402,7 @@ func TestSummaryVersionIncrements(t *testing.T) {
 		t.Fatalf("mark regenerated summary published: %v", err)
 	}
 
-	// A completed summary rewritten without StartSummary (the batch path) bumps it too.
+	// A completed summary rewritten without StartSummaryLegacy (the batch path) bumps it too.
 	if err := store.UpdateSummaryAtGeneration(sessionID, "Batched", "Batched summary", SummaryCompleted, "default", "{}", "", 0); err != nil {
 		t.Fatalf("UpdateSummaryAtGeneration batched: %v", err)
 	}
@@ -1095,7 +1095,7 @@ func TestRestoreAudio(t *testing.T) {
 	expectAudio(t, store, "20261106140300", "/audio/g.mp3", marker, RefinementNoAudio)
 }
 
-// ClaimRefinement marks a refinement running only while the session still
+// ClaimRefinementLegacy marks a refinement running only while the session still
 // names the recording it will read; once GC has taken that recording, the
 // refinement does not start. And GC takes nothing from a session whose
 // refinement is running.
@@ -1109,8 +1109,8 @@ func TestClaimRefinement(t *testing.T) {
 	if _, err := store.DB().Exec(`UPDATE sessions SET refined_transcript = 'stale' WHERE id = ?`, "20261106140000"); err != nil {
 		t.Fatal(err)
 	}
-	if _, claimed, err := store.ClaimRefinement("20261106140000", "/audio/a.mp3"); err != nil || !claimed {
-		t.Fatalf("ClaimRefinement = %v, %v; want claimed", claimed, err)
+	if _, claimed, err := store.ClaimRefinementLegacy("20261106140000", "/audio/a.mp3"); err != nil || !claimed {
+		t.Fatalf("ClaimRefinementLegacy = %v, %v; want claimed", claimed, err)
 	}
 	if transcript, status, err := store.GetRefinement("20261106140000"); err != nil || transcript != "" || status != RefinementRunning {
 		t.Errorf("claimed refinement: %q, %q, %v; want no transcript and running", transcript, status, err)
@@ -1124,13 +1124,13 @@ func TestClaimRefinement(t *testing.T) {
 		t.Fatalf("MarkAudioRemoved = %v, %v", ok, err)
 	}
 	for _, audioPath := range []string{"/audio/b.mp3", ""} {
-		if _, claimed, err := store.ClaimRefinement("20261106140100", audioPath); err != nil || claimed {
-			t.Errorf("ClaimRefinement(%q) after GC removed the audio = %v, %v; want not claimed", audioPath, claimed, err)
+		if _, claimed, err := store.ClaimRefinementLegacy("20261106140100", audioPath); err != nil || claimed {
+			t.Errorf("ClaimRefinementLegacy(%q) after GC removed the audio = %v, %v; want not claimed", audioPath, claimed, err)
 		}
 	}
 	expectAudio(t, store, "20261106140100", "", removedAt.Format(time.RFC3339Nano), RefinementNoAudio)
-	if _, claimed, err := store.ClaimRefinement("20261106990000", "/audio/z.mp3"); err != nil || claimed {
-		t.Errorf("ClaimRefinement of a missing session = %v, %v; want not claimed", claimed, err)
+	if _, claimed, err := store.ClaimRefinementLegacy("20261106990000", "/audio/z.mp3"); err != nil || claimed {
+		t.Errorf("ClaimRefinementLegacy of a missing session = %v, %v; want not claimed", claimed, err)
 	}
 }
 
@@ -1145,8 +1145,8 @@ func TestClaimRefinementClearsTheRefinementModel(t *testing.T) {
 	if err := store.UpdateRefinementAtGeneration(id, "The refined transcript.", RefinementCompleted, "nova-3", 0); err != nil {
 		t.Fatalf("store a refinement: %v", err)
 	}
-	if _, claimed, err := store.ClaimRefinement(id, "/audio/a.mp3"); err != nil || !claimed {
-		t.Fatalf("ClaimRefinement = %v, %v; want claimed", claimed, err)
+	if _, claimed, err := store.ClaimRefinementLegacy(id, "/audio/a.mp3"); err != nil || !claimed {
+		t.Fatalf("ClaimRefinementLegacy = %v, %v; want claimed", claimed, err)
 	}
 	sess, err := store.GetSession(id)
 	if err != nil {
@@ -1562,7 +1562,7 @@ func TestStartSummaryResetsEnvoyPublishStatus(t *testing.T) {
 		t.Fatalf("update envoy publish status: %v", err)
 	}
 
-	if _, err := store.StartSummary(sessionID); err != nil {
+	if _, err := store.StartSummaryLegacy(sessionID); err != nil {
 		t.Fatalf("start summary: %v", err)
 	}
 

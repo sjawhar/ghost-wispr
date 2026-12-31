@@ -25,7 +25,7 @@ const batchResultDiscarded = "discarded"
 // one batch job of the summarization provider of the settings saved last,
 // and returns the job's name and the sessions it holds. A session whose
 // summary is being made now, or was made since it was listed, is left out
-// (storage's StartBackfillSummary); with none left it sends no job. A
+// (storage's StartBackfillSummaryLegacy); with none left it sends no job. A
 // provider that takes no batch job returns errNoBatchProvider before any
 // session starts. A batch job that is not taken after the sessions started
 // (the provider refused it), or not recorded (no poll could store its
@@ -54,7 +54,7 @@ func newSummaryBatchSubmitter(store *storage.SQLiteStore, hub summaryBroadcaster
 			return "", 0, fmt.Errorf("no sessions with transcripts found for backfill")
 		}
 		started := make([]string, 0, len(sessions))
-		claims := make(map[string]storage.SummaryClaim, len(sessions))
+		claims := make(map[string]storage.LegacySummaryClaim, len(sessions))
 		recorded := false
 		defer func() {
 			if recorded {
@@ -72,7 +72,7 @@ func newSummaryBatchSubmitter(store *storage.SQLiteStore, hub summaryBroadcaster
 		}
 		taken := sessions[:0]
 		for _, session := range sessions {
-			attempt, err := store.StartBatchSummary(session.ID)
+			attempt, err := store.StartBatchSummaryLegacy(session.ID)
 			if errors.Is(err, sql.ErrNoRows) {
 				// Being made now, or made since the backlog listed it: it
 				// is not this job's (summarizeBackfillSession).
@@ -81,7 +81,7 @@ func newSummaryBatchSubmitter(store *storage.SQLiteStore, hub summaryBroadcaster
 			if err != nil {
 				return fail(fmt.Errorf("start batch summary for %s: %w", session.ID, err))
 			}
-			claims[session.ID] = storage.SummaryClaim{Generation: generations[session.ID], Attempt: attempt}
+			claims[session.ID] = storage.LegacySummaryClaim{Generation: generations[session.ID], Attempt: attempt}
 			started = append(started, session.ID)
 			taken = append(taken, session)
 		}
@@ -245,7 +245,7 @@ func failPendingBatchSessions(store *storage.SQLiteStore, hub summaryBroadcaster
 		if batchSession.State != "pending" {
 			continue
 		}
-		if err := failBatchSummary(store, hub, batchName, sessionID, batchSession.SummaryClaim, cause); err != nil {
+		if err := failBatchSummary(store, hub, batchName, sessionID, batchSession.LegacySummaryClaim, cause); err != nil {
 			return failed, err
 		}
 		failed++
@@ -347,13 +347,13 @@ func applySummaryBatchResults(store *storage.SQLiteStore, hub summaryBroadcaster
 		}
 		handled[result.SessionID] = struct{}{}
 		if result.Error != nil {
-			if err := failBatchSummary(store, hub, batchName, result.SessionID, batchSession.SummaryClaim, result.Error); err != nil {
+			if err := failBatchSummary(store, hub, batchName, result.SessionID, batchSession.LegacySummaryClaim, result.Error); err != nil {
 				return succeeded, failed, err
 			}
 			failed++
 			continue
 		}
-		if err := store.UpdateSummaryAtClaim(result.SessionID, result.Title, result.Summary, storage.SummaryCompleted, result.PresetName, result.SpeakerNames, result.Model, batchSession.SummaryClaim); err != nil {
+		if err := store.UpdateSummaryAtClaim(result.SessionID, result.Title, result.Summary, storage.SummaryCompleted, result.PresetName, result.SpeakerNames, result.Model, batchSession.LegacySummaryClaim); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				if err := dropStaleBatchResult(store, batchName, result.SessionID); err != nil {
 					return succeeded, failed, err
@@ -381,7 +381,7 @@ func applySummaryBatchResults(store *storage.SQLiteStore, hub summaryBroadcaster
 		if _, ok := handled[sessionID]; ok {
 			continue
 		}
-		if err := failBatchSummary(store, hub, batchName, sessionID, batchSession.SummaryClaim, errors.New("batch job returned no result for session")); err != nil {
+		if err := failBatchSummary(store, hub, batchName, sessionID, batchSession.LegacySummaryClaim, errors.New("batch job returned no result for session")); err != nil {
 			return succeeded, failed, err
 		}
 		failed++
@@ -394,7 +394,7 @@ func applySummaryBatchResults(store *storage.SQLiteStore, hub summaryBroadcaster
 // session's summary attempt (storage's FailSummaryAtClaim), and marks the
 // claim done. A stale claim is dropped with a log line
 // (dropStaleBatchResult): the summary started since stays as it is.
-func failBatchSummary(store *storage.SQLiteStore, hub summaryBroadcaster, batchName, sessionID string, claim storage.SummaryClaim, cause error) error {
+func failBatchSummary(store *storage.SQLiteStore, hub summaryBroadcaster, batchName, sessionID string, claim storage.LegacySummaryClaim, cause error) error {
 	kept, err := store.FailSummaryAtClaim(sessionID, fmt.Sprintf("summarization failed: %v", cause), claim)
 	if errors.Is(err, sql.ErrNoRows) {
 		return dropStaleBatchResult(store, batchName, sessionID)
@@ -426,7 +426,7 @@ func dropStaleBatchResult(store *storage.SQLiteStore, batchName, sessionID strin
 // the session's summary attempt, and announces on hub (when not nil) the
 // title and summary the session keeps with the reason. The job holds no
 // record yet: a stale claim is only logged.
-func failBatchClaim(store *storage.SQLiteStore, hub summaryBroadcaster, sessionID string, claim storage.SummaryClaim, cause error) {
+func failBatchClaim(store *storage.SQLiteStore, hub summaryBroadcaster, sessionID string, claim storage.LegacySummaryClaim, cause error) {
 	kept, err := store.FailSummaryAtClaim(sessionID, fmt.Sprintf("summarization failed: %v", cause), claim)
 	if errors.Is(err, sql.ErrNoRows) {
 		slog.Warn("discarded a stale failed batch summary: the session's summary was started again, or its transcript changed, since the job claimed it", "session_id", sessionID, "cause", cause)

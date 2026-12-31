@@ -10,12 +10,12 @@ import (
 // of: this unit never submitted it.
 var ErrUnknownSummaryBatch = errors.New("this unit submitted no summary batch job of that name")
 
-// SummaryClaim is a summary batch job's claim of a session's summary: the
+// LegacySummaryClaim is a summary batch job's claim of a session's summary: the
 // transcript generation its request read, and the summary attempt it
-// started (StartBatchSummary). The job's result or failure applies only
+// started (StartBatchSummaryLegacy). The job's result or failure applies only
 // while both are still the session's (UpdateSummaryAtClaim,
 // FailSummaryAtClaim).
-type SummaryClaim struct {
+type LegacySummaryClaim struct {
 	Generation int
 	Attempt    int
 }
@@ -23,14 +23,14 @@ type SummaryClaim struct {
 // SummaryBatchSession is a batch job's claim of a session, and whether a
 // terminal poll of the job has handled it.
 type SummaryBatchSession struct {
-	SummaryClaim
+	LegacySummaryClaim
 	State string
 }
 
 // RecordSummaryBatch persists each claim of batch job batchName, and
 // provider, the provider that took the job, as the config names it: the job
 // is polled there whatever summarization.model names later.
-func (s *SQLiteStore) RecordSummaryBatch(batchName, provider string, claims map[string]SummaryClaim) error {
+func (s *SQLiteStore) RecordSummaryBatch(batchName, provider string, claims map[string]LegacySummaryClaim) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("begin record summary batch %s: %w", batchName, err)

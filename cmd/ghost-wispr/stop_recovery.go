@@ -137,8 +137,8 @@ type stopRecoveryStore interface {
 	RecoverStaleRefinements() error
 	RefinementResumes() (pending, exhausted []string, err error)
 	RefinementsToRetry() ([]string, error)
-	ClaimRefinementResume(id string) (bool, error)
-	FinishRefinementResume(id string) error
+	ClaimRefinementResumeLegacy(id string) (bool, error)
+	FinishRefinementResumeLegacy(id string) error
 }
 
 // shutdownSessionEnder is the part of the session manager the stop drives.
@@ -266,7 +266,7 @@ func resumeStoppedRefinements(ctx context.Context, store stopRecoveryStore, warn
 		if ctx.Err() != nil {
 			return
 		}
-		claimed, err := store.ClaimRefinementResume(id)
+		claimed, err := store.ClaimRefinementResumeLegacy(id)
 		if err != nil {
 			slog.Warn("the refinement a stop cut off is not retried", "session_id", id, "error", err)
 			continue
@@ -281,7 +281,7 @@ func resumeStoppedRefinements(ctx context.Context, store stopRecoveryStore, warn
 			// leaves the refinement failed, with Retry's warning.
 			return
 		}
-		if err := store.FinishRefinementResume(id); err != nil {
+		if err := store.FinishRefinementResumeLegacy(id); err != nil {
 			slog.Warn("the end of an automatic refinement retry is not recorded", "session_id", id, "error", err)
 		}
 	}

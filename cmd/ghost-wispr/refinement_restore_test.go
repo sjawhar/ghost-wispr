@@ -26,7 +26,7 @@ func (s *refinementRestoreStoreFake) GetSession(string) (storage.Session, error)
 	return s.session, nil
 }
 
-func (s *refinementRestoreStoreFake) RestoreAudioForRefinement(id, before, restored string, _ ...storage.EndOption) (bool, error) {
+func (s *refinementRestoreStoreFake) RestoreAudioForRefinementLegacy(id, before, restored string, _ ...storage.EndOption) (bool, error) {
 	s.called = true
 	s.id = id
 	s.before = before

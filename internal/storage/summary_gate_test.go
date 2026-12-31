@@ -19,29 +19,29 @@ func TestAClosedStoreRefusesEverySummaryWriteOfTheProviders(t *testing.T) {
 	runParallel(t)
 	store, path := gatedStore(t)
 	generation := claimTestSession(t, store, "s")
-	attempt, err := store.StartBatchSummary("s")
+	attempt, err := store.StartBatchSummaryLegacy("s")
 	if err != nil {
 		t.Fatal(err)
 	}
-	claim := SummaryClaim{Generation: generation, Attempt: attempt}
-	if err := store.RecordSummaryBatch("batches/one", "gemini", map[string]SummaryClaim{"s": claim}); err != nil {
+	claim := LegacySummaryClaim{Generation: generation, Attempt: attempt}
+	if err := store.RecordSummaryBatch("batches/one", "gemini", map[string]LegacySummaryClaim{"s": claim}); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
 	for name, write := range map[string]func() error{
-		"StartBatchSummary": func() error { _, err := store.StartBatchSummary("s"); return err },
+		"StartBatchSummaryLegacy": func() error { _, err := store.StartBatchSummaryLegacy("s"); return err },
 		"RecordSummaryBatch": func() error {
-			return store.RecordSummaryBatch("batches/two", "gemini", map[string]SummaryClaim{"s": claim})
+			return store.RecordSummaryBatch("batches/two", "gemini", map[string]LegacySummaryClaim{"s": claim})
 		},
 		"MarkSummaryBatchSessionDone": func() error { return store.MarkSummaryBatchSessionDone("batches/one", "s", "succeeded") },
 		"UpdateSummaryAtClaim": func() error {
 			return store.UpdateSummaryAtClaim("s", "After", "Written after the close.", SummaryCompleted, "default", "{}", "model-a", claim)
 		},
 		"FailSummaryAtClaim":          func() error { _, err := store.FailSummaryAtClaim("s", "failed after the close", claim); return err },
-		"StartBackfillSummary":        func() error { _, err := store.StartBackfillSummary("s"); return err },
-		"ReleaseSummary":              func() error { _, err := store.ReleaseSummary("s", attempt); return err },
+		"StartBackfillSummaryLegacy":  func() error { _, err := store.StartBackfillSummaryLegacy("s"); return err },
+		"ReleaseSummaryLegacy":        func() error { _, err := store.ReleaseSummaryLegacy("s", attempt); return err },
 		"RecoverInterruptedSummaries": func() error { _, err := store.RecoverInterruptedSummaries(); return err },
 		"CanonicalizeForSummaryAt":    func() error { _, _, _, err := store.CanonicalizeForSummaryAt("s"); return err },
 	} {

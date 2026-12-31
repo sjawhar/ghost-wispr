@@ -15,7 +15,7 @@ func TestAnEmptySummaryKeepsTheModelOfTheKeptSummary(t *testing.T) {
 		name  string
 		start bool
 	}{
-		{"after StartSummary", true},
+		{"after StartSummaryLegacy", true},
 		{"with no summary running", false},
 	} {
 		t.Run(run.name, func(t *testing.T) {
@@ -31,8 +31,8 @@ func TestAnEmptySummaryKeepsTheModelOfTheKeptSummary(t *testing.T) {
 				t.Fatalf("publish to Envoy: %v", err)
 			}
 			if run.start {
-				if _, err := store.StartSummary(id); err != nil {
-					t.Fatalf("StartSummary: %v", err)
+				if _, err := store.StartSummaryLegacy(id); err != nil {
+					t.Fatalf("StartSummaryLegacy: %v", err)
 				}
 			}
 			before := storeSession(t, store, id)

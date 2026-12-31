@@ -342,16 +342,24 @@ func TestDeleteRefinedSegmentTextFencesStaleRefinementAndSummary(t *testing.T) {
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "text-fence")
 	revision, segments := publishRefinedSegmentTestSession(t, store, "text-fence", "recording.mp3", "recording-sha")
-	if _, err := store.StartSummary("text-fence"); err != nil {
+	// Started before the deletion; a running refinement would refuse it.
+	staleRefinement, err := store.StartRefinement("text-fence", OwesRefinement)
+	if err != nil {
 		t.Fatal(err)
 	}
+	staleSummary, err := store.StartSummary("text-fence", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleRead := readForTest(t, store, "text-fence")
 	if err := store.DeleteRefinedSegmentText("text-fence", segments[1].ID, revision); err != nil {
 		t.Fatalf("DeleteRefinedSegmentText: %v", err)
 	}
-	if err := store.UpdateRefinementAtGeneration("text-fence", "stale private deletion token", RefinementCompleted, "", 0); err == nil {
+	staleWords := []RefinedWord{{RecordingPath: "recording.mp3", RecordingSHA256: "recording-sha", Text: "stale private deletion token", End: 1}}
+	if _, _, err := store.PublishRefinement(staleRefinement, "stale private deletion token", "", staleWords, nil); err == nil {
 		t.Error("a refinement started before Delete text stored its transcript")
 	}
-	if err := store.UpdateSummaryAtGeneration("text-fence", "stale", "stale private deletion token", SummaryCompleted, "default", "{}", "", 0); err == nil {
+	if err := store.UpdateSummary(staleSummary, staleRead, SummaryFields{Title: "stale", Summary: "stale private deletion token", Preset: "default", SpeakerNames: "{}"}); err == nil {
 		t.Error("a summary started before Delete text stored its summary")
 	}
 	session := storeSession(t, store, "text-fence")
@@ -433,7 +441,7 @@ func TestDeleteTextFencesMergedSourcesToo(t *testing.T) {
 	store := newTestSQLiteStore(t)
 	claimedAt, claimed, err := 0, false, error(nil)
 	target := mergedSessionWithSecretAfter(t, store, func() {
-		claimedAt, claimed, err = store.ClaimRefinement("source-a", "recording-source-a.mp3")
+		claimedAt, claimed, err = store.ClaimRefinementLegacy("source-a", "recording-source-a.mp3")
 	})
 	if err != nil || !claimed {
 		t.Fatalf("claim the source's refinement before the merge = %v, %v", claimed, err)

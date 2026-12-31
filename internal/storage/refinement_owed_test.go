@@ -61,7 +61,7 @@ func TestAnEndThatOwesARefinementMarksItInItsOwnWrite(t *testing.T) {
 	expectAudio(t, store, noAudio, "", "", RefinementNoAudio)
 }
 
-// TestAClaimThatDoesNotClaimKeepsTheMark fails if ClaimRefinement clears the
+// TestAClaimThatDoesNotClaimKeepsTheMark fails if ClaimRefinementLegacy clears the
 // mark of a refinement owed (MarkRefinementSealWait, OwesRefinement) when it
 // does not claim it: GC took part of the recording first, so the session
 // names another audio path, and its refinement is still pending with a
@@ -74,16 +74,14 @@ func TestAClaimThatDoesNotClaimKeepsTheMark(t *testing.T) {
 	const id = "20261120080131"
 	endedAndSynced(t, store, id, "/audio/a.mp3", RefinementPending)
 	markSealWait(t, store, id)
-	if _, changed, err := store.MarkAudioRemoved(id, "/audio/a.mp3", "/audio/a-part.mp3", true, time.Now()); err != nil || !changed {
-		t.Fatalf("GC's mark: changed=%t, %v", changed, err)
-	}
-	if _, claimed, err := store.ClaimRefinement(id, "/audio/a.mp3"); err != nil || claimed {
+	gcRemovedHeldForTest(t, store, id, "/audio/a.mp3", "/audio/a-part.mp3", true)
+	if _, claimed, err := store.ClaimRefinementLegacy(id, "/audio/a.mp3"); err != nil || claimed {
 		t.Fatalf("control: the claim of the recording GC took part of: claimed=%t, %v; want not claimed", claimed, err)
 	}
 	if got := refinementResume(t, store, id); got != refinementResumeSealWait {
 		t.Fatalf("after a claim that did not claim, the refinement's mark is %q, want %q", got, refinementResumeSealWait)
 	}
-	if _, claimed, err := store.ClaimRefinement(id, "/audio/a-part.mp3"); err != nil || !claimed {
+	if _, claimed, err := store.ClaimRefinementLegacy(id, "/audio/a-part.mp3"); err != nil || !claimed {
 		t.Fatalf("control: the claim of what is left: claimed=%t, %v", claimed, err)
 	}
 	if got := refinementResume(t, store, id); got != "" {
@@ -110,9 +108,7 @@ func TestAMarkTheRowNoLongerBearsOutOwesNothing(t *testing.T) {
 			if audioLeft {
 				left = "/audio/a-part.mp3"
 			}
-			if _, changed, err := store.MarkAudioRemoved(id, "/audio/a.mp3", left, audioLeft, time.Now()); err != nil || !changed {
-				t.Fatalf("GC's mark: changed=%t, %v", changed, err)
-			}
+			gcRemovedHeldForTest(t, store, id, "/audio/a.mp3", left, audioLeft)
 		}
 	}
 	for _, tc := range []struct {
@@ -189,7 +185,7 @@ func TestAMarkTheRowNoLongerBearsOutOwesNothing(t *testing.T) {
 
 // TestAKeptRecordingMarksOnlyTheRefinementItMakesPending fails if the write
 // that gives a session which ended with no recording the one saved from its
-// kept raw recording (RecordKeptRecording with OwesRefinement, as the
+// kept raw recording (RecordKeptRecordingLegacy with OwesRefinement, as the
 // caller gives on a unit that refines a recording) does not mark the
 // refinement it makes pending, or marks a row it must not: a test session,
 // which nothing refines, or one whose automatic retry is under way, whose
@@ -220,9 +216,9 @@ func TestAKeptRecordingMarksOnlyTheRefinementItMakesPending(t *testing.T) {
 	}
 
 	for _, id := range []string{ordinary, test, retried} {
-		recorded, err := store.RecordKeptRecording(id, "/audio/"+id+".mp3", nil, OwesRefinement)
+		recorded, err := store.RecordKeptRecordingLegacy(id, "/audio/"+id+".mp3", nil, OwesRefinement)
 		if err != nil || !recorded {
-			t.Fatalf("RecordKeptRecording(%s) = %t, %v; want the recording recorded", id, recorded, err)
+			t.Fatalf("RecordKeptRecordingLegacy(%s) = %t, %v; want the recording recorded", id, recorded, err)
 		}
 	}
 
@@ -277,7 +273,7 @@ func TestAMergeMarksTheRefinementItMakesPending(t *testing.T) {
 
 // TestARestoreForARetryMarksOnlyARefinementItMakesPending fails if the write
 // that records the recordings restored for a retry
-// (RestoreAudioForRefinement) does not mark the refinement it makes pending,
+// (RestoreAudioForRefinementLegacy) does not mark the refinement it makes pending,
 // or marks a row it must not: a refinement a merge claimed before the
 // restore, which is running and which the next start's recovery retries on
 // its own; a session whose automatic retry is under way, whose record it
@@ -300,14 +296,14 @@ func TestARestoreForARetryMarksOnlyARefinementItMakesPending(t *testing.T) {
 	if !claimResume(t, store, retried) {
 		t.Fatal("control: the automatic retry was not claimed")
 	}
-	if _, claimed, err := store.ClaimRefinement(running, "/audio/b.mp3"); err != nil || !claimed {
+	if _, claimed, err := store.ClaimRefinementLegacy(running, "/audio/b.mp3"); err != nil || !claimed {
 		t.Fatalf("control: the merge's claim before its restore: claimed=%t, %v", claimed, err)
 	}
 
 	for id, path := range map[string]string{failed: "/audio/a.mp3", running: "/audio/b.mp3", retried: "/audio/c.mp3", test: "/audio/d.wav"} {
-		restored, err := store.RestoreAudioForRefinement(id, path, path+".restored", OwesRefinement)
+		restored, err := store.RestoreAudioForRefinementLegacy(id, path, path+".restored", OwesRefinement)
 		if err != nil || !restored {
-			t.Fatalf("RestoreAudioForRefinement(%s) = %t, %v; want the recordings recorded", id, restored, err)
+			t.Fatalf("RestoreAudioForRefinementLegacy(%s) = %t, %v; want the recordings recorded", id, restored, err)
 		}
 	}
 
@@ -395,9 +391,9 @@ func TestARestoreForARetryOwesARefinementOnlyWhenTheUnitRefines(t *testing.T) {
 				opts = append(opts, OwesRefinement)
 			}
 
-			restored, err := store.RestoreAudioForRefinement(id, before, "/audio/a-restored.mp3", opts...)
+			restored, err := store.RestoreAudioForRefinementLegacy(id, before, "/audio/a-restored.mp3", opts...)
 			if err != nil || !restored {
-				t.Fatalf("RestoreAudioForRefinement = %t, %v; want the recordings recorded", restored, err)
+				t.Fatalf("RestoreAudioForRefinementLegacy = %t, %v; want the recordings recorded", restored, err)
 			}
 
 			// Where nothing refines, the status is left as found, but for
@@ -477,7 +473,7 @@ func playsTheRecording(session *Session) bool {
 }
 
 // TestARefusedClaimKeepsARetryTheSessionMayStillTake fails if the start's
-// claim of an owed automatic retry (ClaimRefinementResume), which it refuses
+// claim of an owed automatic retry (ClaimRefinementResumeLegacy), which it refuses
 // while the refinement is pending or running, also drops the record of that
 // retry: pending, the refinement would be left not running and not marked,
 // which no start runs and the page offers no Retry for, and the record is

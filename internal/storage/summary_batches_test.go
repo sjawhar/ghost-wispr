@@ -17,7 +17,7 @@ func TestSummaryBatchGenerationsSurviveRestart(t *testing.T) {
 	if err := store.CreateSession("s", time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RecordSummaryBatch("batches/one", "gemini", map[string]SummaryClaim{"s": {Generation: 7, Attempt: 3}}); err != nil {
+	if err := store.RecordSummaryBatch("batches/one", "gemini", map[string]LegacySummaryClaim{"s": {Generation: 7, Attempt: 3}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Close(); err != nil {

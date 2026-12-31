@@ -102,8 +102,8 @@ func TestATestSessionIsLeftOutOfEveryPassThatSendsItsWordsOffTheUnit(t *testing.
 		t.Fatalf("GetSessionsForBackfill: %v", err)
 	}
 	expectOrdinaryOnly(t, "GetSessionsForBackfill", ids, ordinary, test)
-	if _, err := store.StartBackfillSummary(test); !errors.Is(err, sql.ErrNoRows) {
-		t.Errorf("StartBackfillSummary of the test session = %v, want sql.ErrNoRows", err)
+	if _, err := store.StartBackfillSummaryLegacy(test); !errors.Is(err, sql.ErrNoRows) {
+		t.Errorf("StartBackfillSummaryLegacy of the test session = %v, want sql.ErrNoRows", err)
 	}
 	if _, _, _, err := store.CanonicalizeForSummaryAt(test); !errors.Is(err, ErrTestSession) {
 		t.Errorf("CanonicalizeForSummaryAt of the test session = %v, want ErrTestSession", err)
@@ -114,11 +114,11 @@ func TestATestSessionIsLeftOutOfEveryPassThatSendsItsWordsOffTheUnit(t *testing.
 
 	// A refinement's claim, which every refinement makes before it sends the
 	// recording to the batch transcriber.
-	if _, claimed, err := store.ClaimRefinement(test, "/audio/"+test+".mp3"); err != nil || claimed {
-		t.Errorf("ClaimRefinement of the test session = %t, %v; want refused", claimed, err)
+	if _, claimed, err := store.ClaimRefinementLegacy(test, "/audio/"+test+".mp3"); err != nil || claimed {
+		t.Errorf("ClaimRefinementLegacy of the test session = %t, %v; want refused", claimed, err)
 	}
-	if _, claimed, err := store.ClaimRefinement(ordinary, "/audio/"+ordinary+".mp3"); err != nil || !claimed {
-		t.Errorf("ClaimRefinement of the ordinary session = %t, %v; want claimed", claimed, err)
+	if _, claimed, err := store.ClaimRefinementLegacy(ordinary, "/audio/"+ordinary+".mp3"); err != nil || !claimed {
+		t.Errorf("ClaimRefinementLegacy of the ordinary session = %t, %v; want claimed", claimed, err)
 	}
 
 	// Drive: the sweep, the scheduled retries, the claim every sync makes.

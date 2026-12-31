@@ -316,7 +316,7 @@ func TestAKeptRecordingIsErasedOnceSavedWhenDriveCannotTakeIt(t *testing.T) {
 // for a session deleted, or given a recording, while it was being saved.
 type refusingKeptStore struct{ *storage.SQLiteStore }
 
-func (refusingKeptStore) RecordKeptRecording(string, string, func() error, ...storage.EndOption) (bool, error) {
+func (refusingKeptStore) RecordKeptRecordingLegacy(string, string, func() error, ...storage.EndOption) (bool, error) {
 	return false, nil
 }
 
@@ -827,9 +827,9 @@ type orderStore struct {
 	flushed bool
 }
 
-func (s *orderStore) RecordKeptRecording(id, audioPath string, place func() error, opts ...storage.EndOption) (bool, error) {
+func (s *orderStore) RecordKeptRecordingLegacy(id, audioPath string, place func() error, opts ...storage.EndOption) (bool, error) {
 	s.flushed = len(*s.synced) > 0
-	return s.SQLiteStore.RecordKeptRecording(id, audioPath, place, opts...)
+	return s.SQLiteStore.RecordKeptRecordingLegacy(id, audioPath, place, opts...)
 }
 
 // refinerFunc is a unit that refines the recording given to a session which

@@ -176,7 +176,7 @@ func (m *measurement) measureOnScratch(index int) string {
 type scratchStore interface {
 	CreateSession(id string, startedAt time.Time, opts ...storage.CreateOption) error
 	EndSession(id string, endedAt time.Time, audioPath, queueEvent string, opts ...storage.EndOption) error
-	ClaimRefinement(id, audioPath string) (generation int, claimed bool, err error)
+	ClaimRefinementLegacy(id, audioPath string) (generation int, claimed bool, err error)
 	PublishRefinementAtGeneration(sessionID, transcript, model string, words []storage.RefinedWord, segments []storage.RefinedSegment, generation int) (int, error)
 	StoredSegments(sessionID string) ([]storage.StoredSegment, error)
 	RefinedWords(sessionID string, revision int) ([]storage.RefinedWord, error)
@@ -196,7 +196,7 @@ func (m *measurement) measureOne(store scratchStore, index int) string {
 	if err := store.EndSession("measurement", started.Add(time.Hour), m.recording, ""); err != nil {
 		return "end session"
 	}
-	generation, claimed, err := store.ClaimRefinement("measurement", m.recording)
+	generation, claimed, err := store.ClaimRefinementLegacy("measurement", m.recording)
 	if err != nil || !claimed {
 		return "claim refinement"
 	}

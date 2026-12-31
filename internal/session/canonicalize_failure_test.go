@@ -43,7 +43,7 @@ func TestACanonicalizeFailureAfterADeletionLeavesTheNewerRunRunning(t *testing.T
 			real, segmentID := r3SessionStore(t)
 			store := &canonicalizeFailingStore{SQLiteStore: real, before: func() {
 				deleteR3Session(t, real, segmentID)
-				if _, err := real.StartSummary("r3"); err != nil {
+				if _, err := real.StartSummaryLegacy("r3"); err != nil {
 					t.Fatalf("start the deletion's summary run: %v", err)
 				}
 			}}
