@@ -300,13 +300,17 @@ type JoinedAgents struct {
 	// for sends, never for a registry read; a bind and a gone check take
 	// this lock alone; and nobody takes a send lock while holding this one.
 	mu sync.Mutex
-	// senders are the send locks, one for each agent, each taken around the
-	// sends of that agent alone (sendAgent). A round and a meeting's end
-	// hook can run for one agent at once, and the row's flight is the one
-	// record of the pointer whose send is out, so two senders of one agent
-	// would write one flight over the other and lose a pointer. The map is
-	// read and written under mu; the locks in it are never taken under mu.
-	senders map[string]*sync.Mutex
+	// senders are the send locks, one for each agent that has a sender,
+	// each taken around the sends of that agent alone (sendAgent). A round
+	// and a meeting's end hook can run for one agent at once, and the row's
+	// flight is the one record of the pointer whose send is out, so two
+	// senders of one agent would write one flight over the other and lose a
+	// pointer. A lock lives while a sender holds it or waits for it, and goes
+	// with the last of them (releaseSender), so the map keeps no lock of an
+	// agent that has no sender: one with no open join, no owed pointer and
+	// no flight has none. The map and the counts are read and written under
+	// mu; the locks in it are never taken under mu.
+	senders map[string]*agentSender
 	// leaving are the agents whose LEAVE was refused, each with the place of
 	// its newest refused LEAVE. A failed write of the leave, or a failed read
 	// of the agent's order or of what it was owed, or a failed write of the
@@ -325,7 +329,7 @@ type JoinedAgents struct {
 func NewJoinedAgents(cfg *JoinedAgentsConfig) *JoinedAgents {
 	roster := &JoinedAgents{
 		cfg:     *cfg,
-		senders: map[string]*sync.Mutex{},
+		senders: map[string]*agentSender{},
 		leaving: map[string]storage.MessageOrder{},
 	}
 	if roster.cfg.Logf == nil {
@@ -1198,6 +1202,7 @@ func (r *JoinedAgents) sendAgent(ctx context.Context, agent string, items []poin
 		return
 	}
 	lock := r.senderOf(agent)
+	defer r.releaseSender(agent, lock)
 	lock.Lock()
 	defer lock.Unlock()
 	for _, p := range items {
@@ -1207,18 +1212,40 @@ func (r *JoinedAgents) sendAgent(ctx context.Context, agent string, items []poin
 	}
 }
 
-// senderOf is the send lock of agent, made at its first send. It takes r.mu
-// to read the map and gives the lock back unheld, since a send lock is never
-// taken while r.mu is held.
-func (r *JoinedAgents) senderOf(agent string) *sync.Mutex {
+// agentSender is the send lock of one agent and the count of its senders
+// that hold it or wait for it, which is read and written under r.mu.
+type agentSender struct {
+	sync.Mutex
+	senders int
+}
+
+// senderOf is the send lock of agent, made when it has none, with this
+// sender counted on it. It takes r.mu to read the map and gives the lock
+// back unheld, since a send lock is never taken while r.mu is held. The
+// sender gives its count back with releaseSender once it has unlocked.
+func (r *JoinedAgents) senderOf(agent string) *agentSender {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	lock, made := r.senders[agent]
 	if !made {
-		lock = &sync.Mutex{}
+		lock = &agentSender{}
 		r.senders[agent] = lock
 	}
+	lock.senders++
 	return lock
+}
+
+// releaseSender uncounts one sender of agent from lock, and drops the lock
+// from the map once no sender holds it or waits for it. A lock dropped
+// while a second sender still waited for it would let a third make a lock
+// of its own and send beside the second, which the count rules out.
+func (r *JoinedAgents) releaseSender(agent string, lock *agentSender) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	lock.senders--
+	if lock.senders == 0 && r.senders[agent] == lock {
+		delete(r.senders, agent)
+	}
 }
 
 // flyPointer sends one pointer: it writes the flight on the join's row, it
