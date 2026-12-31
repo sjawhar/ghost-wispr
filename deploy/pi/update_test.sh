@@ -597,6 +597,9 @@ cat >"$bin/mv" <<'EOF'
 # $TEST_STATE/fail-rename holding NAME makes that rename fail, once. $TEST_STATE/kill-at-rename
 # holding "NAME N" makes the Nth rename onto NAME of a run kill the script that runs mv with
 # SIGKILL instead, as the launcher's limit or a power cut ends a run: that rename does not happen.
+# It kills only a run of the deploy directory's update.sh that is still its parent. Under any other
+# parent it says so on stderr, kills nothing and exits 1: $PPID stays the PID mv began under, which
+# may have ended, and an orphan's parent is whichever process took it in.
 # Each call is first a step of a power cut ($TEST_FAKES/power-cut, while one is armed), and each
 # rename it makes is a line in $TEST_STATE/fs.log (see the fake sync).
 set -euo pipefail
@@ -617,6 +620,14 @@ if [[ -n $state && -n $deploy && $target == "$deploy"/* ]]; then
       echo "$count" >"$state/renames-onto-$name"
       if ((count == kill_at)); then
         /bin/rm -f -- "$state/kill-at-rename"
+        parent_command=$(tr '\0' ' ' 2>/dev/null <"/proc/$PPID/cmdline" || true)
+        stat=$(</proc/$$/stat)
+        read -r _ parent _ <<<"${stat##*) }"
+        if [[ $parent != "$PPID" || $parent_command != "bash $deploy/update.sh "* ]]; then
+          printf 'fake mv: kill-at-rename kills nothing: mv began under PID %s (%s) and is now under PID %s; it kills only a run of %s that is its parent\n' \
+            "$PPID" "${parent_command:-gone}" "$parent" "$deploy/update.sh" >&2
+          exit 1
+        fi
         kill -KILL "$PPID"
         exit 1
       fi
