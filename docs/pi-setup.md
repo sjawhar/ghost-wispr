@@ -2371,6 +2371,9 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    filing. Before the unit files, it asks `voice.backend_model` whether the room named the project
    (README, "Meeting voice"). A row that ended in `error` with the reason `the project review ...`
    means that the model gave no answer: check that the provider of `voice.gptlive.model` serves it.
+   A step that fails and quotes "Do you mean the SMOKE project?" is another case: the recorder wrote no
+   pause after SMOKE, so the words can read as one longer name, and the review was unsure. The step plays
+   no answer. Run it once more; if the question comes again, the check has failed.
 
    Once the test session is open, and whatever the verdict, a `NOTE: write-title: the voice said` line
    quotes the voice's words, at most 2,000 characters, and says so where it cuts them; where the record

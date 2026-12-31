@@ -112,7 +112,9 @@ func TestVoiceDispatchWritesFollowCurrentEnvoySession(t *testing.T) {
 }
 
 // roomNamedIt is the review of a filing whose project the room named.
-func roomNamedIt(context.Context, *tools.ProjectQuestion) (bool, error) { return true, nil }
+func roomNamedIt(context.Context, *tools.ProjectQuestion) (tools.ProjectVerdict, error) {
+	return tools.ProjectNamed, nil
+}
 
 func TestVoiceWriteKeepsSuppliedProjectWhenTargetIsCanonicalized(t *testing.T) {
 	runParallel(t)
@@ -170,7 +172,7 @@ func TestAFilingIsReviewedByTheBackendModel(t *testing.T) {
 		}
 		asked <- got
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"{\"evidence\":\"\",\"kind\":\"none\",\"named\":false}"}}]}`))
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"{\"evidence\":\"\",\"kind\":\"none\",\"verdict\":\"no\"}"}}]}`))
 	}))
 	defer srv.Close()
 	held := fixedConfig(config.Config{

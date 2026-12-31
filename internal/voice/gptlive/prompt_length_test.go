@@ -13,8 +13,8 @@ import (
 // instructions still keep answers fit for speech.
 func TestTheVoiceIsNotToldToKeepAnswersShort(t *testing.T) {
 	runParallel(t)
-	// The text about filing an issue says "a longer, shorter or plural word for
-	// a key", which asks nothing of the answers.
+	// The text about filing an issue says "a longer, shorter or plural form" of
+	// a key, which asks nothing of the answers.
 	if strings.Contains(strings.ReplaceAll(liveInstructions, tools.IssueGuidance, ""), "short") {
 		t.Errorf("the instructions ask for short answers:\n%s", liveInstructions)
 	}

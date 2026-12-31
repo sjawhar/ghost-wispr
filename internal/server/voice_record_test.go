@@ -709,8 +709,10 @@ func TestWriteArgumentsReachTheRecordPage(t *testing.T) {
 	}
 	set := tools.New(&tools.Config{
 		Store: store, Writer: recordArgumentWriter{}, Records: records,
-		Summarize:    func(context.Context, string, string) (string, error) { return "notes", nil },
-		NamesProject: func(context.Context, *tools.ProjectQuestion) (bool, error) { return true, nil },
+		Summarize: func(context.Context, string, string) (string, error) { return "notes", nil },
+		NamesProject: func(context.Context, *tools.ProjectQuestion) (tools.ProjectVerdict, error) {
+			return tools.ProjectNamed, nil
+		},
 	})
 	if _, inserted, err := store.AddVoiceItem(storage.VoiceItem{
 		SessionID: recordSession, Exchange: 9, At: recordStart, Kind: "write",

@@ -1005,7 +1005,7 @@ func actsGoInTheReportNotOut(t *testing.T) {
 	dispatchWrites, dispatchURL := writesCounted(t, startReplayDispatch(t))
 	configPath, _, _, _ := loopUnit(t, recognizerURL, dispatchURL, hubURL)
 	// The model that reviews the filing's project says that the room named it.
-	reviewer, reviews := startJudgeEndpoint(t, `{"evidence":"in ABC","kind":"project","named":true}`)
+	reviewer, reviews := startJudgeEndpoint(t, `{"evidence":"in ABC","kind":"project","verdict":"yes"}`)
 	pointJudge(t, configPath, reviewer)
 	unit, err := os.OpenFile(configPath, os.O_APPEND|os.O_WRONLY, 0)
 	if err != nil {

@@ -51,18 +51,17 @@ const WriteGuidance = "When a requested Dispatch write or undo has all required 
 
 // IssueGuidance says what a request to file an issue needs. Every model that
 // can ask the room for more is told it: the one that speaks, and the one that
-// calls file_issue, in its prompt and in the function's description. Its
-// examples show a word like a project's key where it names the project and
-// where it does not. A model still guesses at times, so the unit also has each
-// filing's project reviewed (Config.NamesProject).
-const IssueGuidance = "To file an issue, a project and a title are enough: file it at once, and do not ask the room for a description. " +
-	"If the room named a project, file the issue at once. The words that say where the issue goes name the project, wherever they " +
-	"stand, and a longer, shorter or plural word for a key is that key, so gardening, gardens and gard are all GARDEN: 'file an issue " +
-	"in the gardens project: the gate sticks', 'file a bug in gardening: the gate sticks', 'add a garden issue called mend the gate', " +
-	"'I need a garden ticket: the gate sticks', 'garden bug, title gate sticks', 'put gate sticks on the garden board' and 'the gate " +
-	"sticks, put it in gardening' name the project GARDEN. A title, a room, a person or a subject names none: after 'file an issue: the" +
-	" garden gate sticks', 'file an issue in the garden room: the door sticks' or 'file an issue about the garden: the gate sticks', " +
-	"ask which project, and never choose one yourself."
+// calls file_issue, in its prompt and in the function's description. It has the
+// model call file_issue for every word that is like a project's key, and leaves
+// to the unit's review of the project (Config.NamesProject) whether that word
+// says where the issue goes: a model that has to judge both guesses at times,
+// and sometimes ends its turn without a word.
+const IssueGuidance = "To file an issue, a project and a title are enough: file it at once, and do not ask the room for a description. A word " +
+	"of the room's that is like a project's key, or a longer, shorter or plural form of it, gives the project: 'file an " +
+	"issue in gardening: the gate sticks', 'open a garden ticket, the title is gate sticks', 'garden bug, the gate sticks' " +
+	"and 'put gate sticks on the garden board' are all for GARDEN. Call file_issue with that key also when the word may " +
+	"mean something else: file_issue checks it, files nothing while it is unclear, and says what to ask the room. When no " +
+	"word is like a key, ask which project, and never choose one yourself."
 
 func registerActHandlers(s *Set, cfg *Config) {
 	if cfg.Writer != nil {

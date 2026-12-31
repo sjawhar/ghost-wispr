@@ -81,8 +81,8 @@ type Config struct {
 	ProjectKeys func() []string
 	// NamesProject is asked before file_issue files: whether the room named
 	// the project the voice chose. The voice's own instructions do not keep it
-	// from choosing one. With nil no issue is filed.
-	NamesProject func(context.Context, *ProjectQuestion) (bool, error)
+	// from choosing one. Only ProjectNamed files. With nil no issue is filed.
+	NamesProject func(context.Context, *ProjectQuestion) (ProjectVerdict, error)
 	GitHub       GitHub
 	Clock        func() time.Time
 	Logf         func(format string, args ...any)
@@ -170,6 +170,9 @@ type Set struct {
 	// undone holds, by session and then act, the undo whose destructive call
 	// took the act back, whatever its record says.
 	undone map[string]map[string]string
+	// asked holds, by session, the question whether the room means a project
+	// (reviewProject), until a yes.
+	asked map[string]*projectAsk
 }
 
 // New returns the S1 read functions configured with their dependencies.
@@ -180,6 +183,7 @@ func New(cfg *Config) *Set {
 	set := &Set{
 		handlers: make(map[string]handler), calls: make(map[string]*runningCall),
 		actNumbers: make(map[string]int), undone: make(map[string]map[string]string),
+		asked:     make(map[string]*projectAsk),
 		clock:     cfg.Clock,
 		actConfig: cfg,
 	}

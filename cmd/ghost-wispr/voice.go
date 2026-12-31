@@ -306,7 +306,7 @@ func unitDispatch(cfg *config.Config, logger *slog.Logger) *dispatch.Client {
 
 type voiceFunctionOptions struct {
 	projectKeys  func() []string
-	namesProject func(context.Context, *tools.ProjectQuestion) (bool, error)
+	namesProject func(context.Context, *tools.ProjectQuestion) (tools.ProjectVerdict, error)
 }
 
 // projectReviewEffort is the reasoning effort of the model that reviews a
@@ -317,20 +317,20 @@ const projectReviewEffort = "medium"
 // projectReview reviews the project of each issue a voice files, whichever
 // voice runs, by the settings saved last: it asks voice.backend_model on
 // GPT-Live's provider.
-func projectReview(store interface{ Get() config.Config }) func(context.Context, *tools.ProjectQuestion) (bool, error) {
-	return func(ctx context.Context, q *tools.ProjectQuestion) (bool, error) {
+func projectReview(store interface{ Get() config.Config }) func(context.Context, *tools.ProjectQuestion) (tools.ProjectVerdict, error) {
+	return func(ctx context.Context, q *tools.ProjectQuestion) (tools.ProjectVerdict, error) {
 		cfg := store.Get()
 		model := strings.TrimSpace(cfg.Voice.BackendModel)
 		if model == "" {
-			return false, errors.New("set voice.backend_model to the model that reviews a filing's project")
+			return "", errors.New("set voice.backend_model to the model that reviews a filing's project")
 		}
 		p, _, err := unitProviders.of(&cfg).Model(&cfg, config.RoleGPTLive, cfg.Voice.GPTLive.Model)
 		if err != nil {
-			return false, err
+			return "", err
 		}
 		client, err := llm.NewClient(p, model, llm.WithReasoningEffort(projectReviewEffort))
 		if err != nil {
-			return false, err
+			return "", err
 		}
 		return tools.ReviewProject(ctx, client, q)
 	}

@@ -766,33 +766,66 @@ failed and keeps the issue's link in the record, and does not close the issue. E
 identifies the requester when the room supplied a name, or says "a person in the meeting".
 For `file_issue`, a project key and a title are enough: Wispr files at once and asks the room for no
 description. What the room said about the issue becomes the description, and with nothing said the
-description is the line that names the requester and the meeting's date. A request that names no
-project gets the question which one: Wispr is told never to choose a project itself. Wispr matches
-the supplied project key case-insensitively against the current Dispatch keys; without a key
+description is the line that names the requester and the meeting's date. When no word of the request
+is like a project's key, Wispr asks which project, and is told never to choose one itself. Wispr
+matches the supplied project key case-insensitively against the current Dispatch keys; without a key
 snapshot it sends the supplied value unchanged for Dispatch to validate, without guessing a project
 name.
 
-The voice's model does not always keep to that, so the unit has each filing reviewed before it goes
-to Dispatch. It asks `voice.backend_model`, in a request of its own at medium reasoning effort,
-whether the room named that project. It sends what the room said in this exchange, the project
-keys, the key that the voice chose and the title. On a no, nothing is filed, and the voice asks the
-room which project. When the review fails, or gives no answer in 15 seconds, nothing is filed either:
-the error sound plays, and the voice is told to say that the issue was not filed, and why. The
-request goes to the provider of `voice.gptlive.model`, also when the Deepgram voice runs: without an
-OpenAI provider that serves the model, no voice files an issue. Only the room's own words count, so a
-"yes" to a project that Wispr proposed gets the question again.
+A word like a key does not always say where the issue goes, and the voice's model guesses at times. So
+the unit has each filing reviewed before it goes to Dispatch. It asks `voice.backend_model`, in a
+request of its own at medium reasoning effort, whether the room said that the issue goes in that
+project. The review answers yes, no or unsure, and only a yes files:
 
-The models were asked with the functions a Pi declares. Each request was one conversation, given as
-text, with a short list of project keys or with the 30 of a real Dispatch, where keys are also
-common words and people's first names. Of requests that named no project, or one that Dispatch does
-not have, GPT-Live's backend filed 0 of 3,480 in a project it guessed, and Deepgram's model 0 of
-3,600. Without the review they filed 1,625 of 3,480 and 751 of 3,600. Of requests that named a
-project, the backend filed 2,014 of 2,100 at once with the short lists and 634 of 640 with the 30
-keys, and Deepgram's model 1,920 of 2,100 and 573 of 640; for the rest the voice mostly asked which
-project. Deepgram's model seldom files "open a ... ticket" or "put ... on the ... board" at once
-when the key is a common word. The review adds about 1.7 seconds to a filing, and 3.8 or more to one
-in 20. The counts hold for the phrases that were measured. What the recorder makes of a spoken key,
-and what GPT-Live's speaking model does, is not measured.
+- On a no, the voice asks the room which project.
+- It is unsure when the room used a word like the project's key, but perhaps not to say where to
+  file: to describe the problem ("we ran into a web issue"), in the title, or inside a longer name
+  ("in open data"). Then the voice asks one question, "Do you mean the WEB project?". When the room
+  says yes, in that exchange or the next one, the issue is filed once. When it names another project,
+  the issue goes there. Any other answer, a question back included, is meant to file nothing. With two
+  unclear issues in one request, the voice is told to ask about one, and then about the other.
+- When the review fails, or gives no answer in 15 seconds, the error sound plays, and the voice is
+  told to say that the issue was not filed, and why.
+
+The unit checks one thing itself. When the review says yes, but the room's words have the key only as the
+start of a longer word, the voice asks as well: "the Smokehouse project" can be one that Dispatch does not
+have, and is no reason to file in SMOKE. The same check asks about a longer form that does mean the
+project, such as "infrastructure" for INFRA. It is not made when the room also said the key as a word.
+It reads the room's answer too, so "Yes, planning." gets the question again. The question about one project
+comes at most twice. After that the voice does not ask it again: it says that nothing was filed, and has the
+room say the project's key.
+
+The recorder's last words can come after the voice's call. When some do, the review is made once more,
+with them, and has 15 seconds again. When still more come during that second review, its yes counts as
+unsure, since no review has read them: in a room that goes on talking, Wispr asks more often. An answer
+that repeats the project's name within 1.5 seconds of the question ("Yes, the WEB project.") can be dropped
+as Wispr's own voice; the voice then asks again.
+
+The review gets what the room said in this exchange, the project keys, the key that the voice chose
+and the title. After a question it also gets that question, what the room had said before it (also when
+that was in the previous exchange), and what the room said since. The request goes
+to the provider of `voice.gptlive.model`, also when the Deepgram voice runs: without an OpenAI
+provider that serves the model, no voice files an issue.
+
+The models were asked with the functions a Pi declares, on requests written by someone who had not
+seen the review's instructions. Each was one conversation, given as text, with a test list of ten
+project keys or with the 30 of a real Dispatch, where keys are also common words and people's first names.
+
+| | GPT-Live's backend | Deepgram's model |
+| --- | --- | --- |
+| no project named, filed at once | 0 of 1,980 | 2 of 1,980 |
+| filed after the question though the room said no yes | 0 of 1,123 | 0 of 566 |
+| project named, filed at once | 626 of 744 | 617 of 744 |
+| project named, "Do you mean ...?" asked first | 118 of 744 | 110 of 744 |
+| filed once after a yes to the question | 407 of 407 | 193 of 197 |
+
+The 2 are one request for a project that Dispatch does not have, whose name has the same first letters as a
+key. "Do you mean ...?" mostly comes first when the room uses a longer form of the key ("the planning
+project"), when the recorder writes no pause between the project and the title, or when the room corrects
+itself. Deepgram's model ended 36 of those 2,724 conversations without a word before it filed or asked. The
+review adds about 1.5 seconds to a filing, and 3.2 or more to one in 20. The counts hold for the phrases
+that were measured. What the recorder makes of a spoken key, and what GPT-Live's speaking model does, is
+not measured.
 
 When a requested write has the required information, Wispr proceeds without asking for a
 confirmation. It asks for information that is missing or ambiguous, such as the destination
@@ -919,7 +952,9 @@ What the voice hears, and where the room's words go:
   pending function can remain open to receive its result.
 - On either voice, before an issue is filed, what the room said in the exchange, Dispatch's project
   keys, the project and the title go to OpenAI, or to the provider that `voice.gptlive.model` names,
-  for the review of the project.
+  for the review of the project. When the voice has asked whether the room means that project, the
+  question, the room's answer and what the room had said before the question go too, also when the
+  answer comes in the next exchange.
 - On either voice, Dispatch search words, reads and writes go to Dispatch, with the unit's own
   token, and what Dispatch returns goes to the voice's model. Dispatch's search sends the search
   words to its embedding model, Cohere Embed v4 on Microsoft Azure. A requested write sends its text

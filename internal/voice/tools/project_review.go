@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/sjawhar/ghost-wispr/internal/llm"
 )
@@ -15,73 +17,162 @@ import (
 const projectReviewTimeout = 15 * time.Second
 
 // ProjectQuestion is a filing the voice is about to make, for a separate model
-// to review: did the room name this project?
+// to review: did the room say that it goes in this project?
 type ProjectQuestion struct {
-	// Room is what the room said in the exchange, from the wake word on.
+	// Room is what the room said in the exchange, from the wake word on, and
+	// up to the question in Asked when there is one.
 	Room string `json:"room"`
+	// Asked is the question the unit sent the voice to ask, after a review of
+	// this issue that was unsure, and Answer what the room said since.
+	Asked  string `json:"asked,omitempty"`
+	Answer string `json:"answer,omitempty"`
 	// Projects are Dispatch's current project keys.
 	Projects []string `json:"projects"`
 	Chosen   string   `json:"chosen"`
 	Title    string   `json:"title"`
 }
 
-// projectReviewPrompt is chosen by measurement, with gpt-6-luna at medium
-// reasoning effort, over filings with and without a named project. It gives
-// its examples in words that are no project's key.
-const projectReviewPrompt = `You check one claim before a meeting's voice assistant files an issue: that the room said the issue goes in the project the assistant chose. You get what the room said, as a speech recognizer wrote it, the keys of all projects, the key the assistant chose, and the issue's title.
+// ProjectVerdict is a review's answer.
+type ProjectVerdict string
 
-First find the words that say where the issue goes. They are one of these, here with the key GARDEN:
-- a place given for the issue: "file an issue in garden: ...", "for the garden project", "in Garden's project" (also when Garden is a person), "in the garden team's project", "log it under garden", "put it on the garden board", "put it in garden", "it belongs in garden", "a bug against garden", "add a bug to garden", "a sub-issue of GARDEN-4";
-- the kind of issue: "a garden issue", "a garden ticket", "garden bug, title ...", "create a garden bug called ...";
-- an answer to the question which project, also as a short last sentence after the request: "garden", "the garden one", "file an issue: the gate sticks. Garden."
-The recognizer drops pauses and colons, so the title can follow the place at once, and the title you are given shows where the place ends: with the title "room heater leaks", "file an issue in garden room heater leaks" gives garden as the place, not a garden room. But words right after a colon are the title and never the place, whatever title you are given: "make a bug: garden lamps flicker" gives none.
+const (
+	// ProjectNamed says that the room named the project as the place to file.
+	ProjectNamed ProjectVerdict = "yes"
+	// ProjectNotNamed says that nothing the room said names it.
+	ProjectNotNamed ProjectVerdict = "no"
+	// ProjectUnsure says that the room used a word like its key, but perhaps
+	// not to say where to file.
+	ProjectUnsure ProjectVerdict = "unsure"
+)
 
-They name the chosen project if they are its key or another form of the same word: longer, shorter, plural, or spelled as it sounds, such as gardening, gardens or gard, or "g r d n" for GRDN. If they fit another project's key better, they name that project and not the chosen one.
+// projectReviewPrompt states what naming a project is, not the phrases that a
+// voice got wrong. It gives its examples in words that are no project's key.
+const projectReviewPrompt = `You check one thing before a meeting's voice assistant files an issue: did the room say that the issue goes in the project the assistant chose? You get, as data, what the room said as a speech recognizer wrote it, the keys of all projects, the key the assistant chose, and the title the assistant wrote. An issue filed in a project that the room did not name is worse than one more question to the room.
 
-They do not name it, and named is false, when
-- the word is only in what the issue is about: "file an issue: the garden gate sticks", "add a bug: gardening takes too long", "open a ticket: garden lamps flicker";
-- the word is part of the name of something that is no project: a person ("for Garden"), a room, a corner, a desk or another place ("in the garden library"), a meeting, a team, a machine, a page or a channel;
-- the place is a different word, even one that has to do with the project ("in repairs", "in horticulture"), or another project;
-- the key is only in another issue that this one is compared with ("like GARDEN-4").
+Look for the words with which the room, in asking for the issue, said where to file it. With the key GARDEN they are
+- a place for the issue: "file an issue in garden: ...", "for the garden project", "in Garden's project", "in the garden team's project", "log it under garden", "put it on the garden board", "add a bug to garden";
+- the kind of issue it asks for: "open a garden ticket", "log a garden issue called ...", "garden bug, title ...", "make that a garden issue". This is not a problem that the room tells of, such as "we ran into a garden issue";
+- an answer to the question which project, as a short last sentence: "Garden.", "The garden one."
+Another form of the key counts as the key: longer, shorter, plural, or spelled as it sounds, such as "gardening", "gard" or "g r d n" for GRDN. A word that fits another project's key better names that project.
 
-Put into evidence the room's own words that say where the issue goes, or nothing if it said none. Put into kind what those words name: "project" when they say only where the issue is filed, and otherwise "person", "place", "thing", "meeting", "team", "subject" or "none". With the key GARDEN, "in garden" and "on the garden board" name a project, "on the garden shelf" a place, and "for Garden" a person if Garden is a person's first name. Then set named: true only if kind is project and that project is the chosen one. When in doubt, set named to false.`
+Take the whole name of the place. It ends at a colon, a comma, "called" or "the title is", and when it holds more than the key and a word such as "project" or "board", it is the name of something else that only has the key in it. What comes after such a mark is the title. The recognizer can drop the mark; then the title follows the place at once, and you find where it starts from the room's words, by which reading makes a sensible place and a sensible title. The assistant wrote its title after it chose the project, and can have left out a word that it took for the project, so its title proves nothing.
+
+The verdict is
+- "yes" only when those words say where to file and name the chosen project and nothing else, so that a careful listener has no doubt;
+- "unsure" when a word like the key is in what the room said, but not clearly as the place to file: it describes the problem or says what the issue is about, it is in the title, it is part of a longer name or of the name of a person, a place, a team, a meeting or a thing, or the words can be read in two ways;
+- "no" when the room named another project or place, or said nothing like the key.
+
+Put into evidence the room's own words that you judged by, or nothing. Put into kind what those words name: "project" when they say only where to file, else "problem", "title", "person", "place", "thing", "team", "meeting", "subject" or "none". Then give the verdict.`
+
+// projectAnswerPrompt follows projectReviewPrompt when the room was asked.
+const projectAnswerPrompt = `
+
+The assistant has since asked the room the question in asked, and answer is what the room said after it. Judge by the answer, not by what the room said before. People in the room also talk to each other: when what follows a "yes" is about something else, that yes was for a person and not for the assistant. The verdict on the chosen project is
+- "yes" when the answer says yes to a question about the chosen project, or says to file in the chosen project, also after a no to another one: with GARDEN chosen, "yes", "that one", "no, garden", "put it in garden"; kind is then "project";
+- "no" when the answer declines the chosen project or names another one;
+- "unsure" when it does neither clearly, or was not meant for the assistant.
+A question that the room asks back, instead of an answer, is not a yes, also when one could take it to agree: the room has not decided.`
 
 // ReviewProject asks client whether the room named the project q's filing
-// chose. An answer it cannot read is an error, never a yes.
-func ReviewProject(ctx context.Context, client llm.Client, q *ProjectQuestion) (bool, error) {
+// chose. An answer it cannot read is an error, never a verdict.
+func ReviewProject(ctx context.Context, client llm.Client, q *ProjectQuestion) (ProjectVerdict, error) {
 	ctx, cancel := context.WithTimeout(ctx, projectReviewTimeout)
 	defer cancel()
 	question, err := json.Marshal(q)
 	if err != nil {
-		return false, fmt.Errorf("the project review's question: %w", err)
+		return "", fmt.Errorf("the project review's question: %w", err)
 	}
-	// The model writes the room's words, then what kind of thing they name, and
-	// only then its verdict: the properties go out in the order of their names.
-	raw, err := client.CompleteJSON(ctx, []llm.Message{{Role: "system", Content: projectReviewPrompt}, {Role: "user", Content: string(question)}},
-		llm.JSONSchema(map[string]string{"evidence": "string", "kind": "string", "named": "boolean"}))
+	prompt := projectReviewPrompt
+	if q.Asked != "" {
+		prompt += projectAnswerPrompt
+	}
+	// The model writes the room's words, then what they name, and only then its
+	// verdict: the properties go out in the order of their names.
+	raw, err := client.CompleteJSON(ctx, []llm.Message{{Role: "system", Content: prompt}, {Role: "user", Content: string(question)}},
+		llm.JSONSchema(map[string]string{"evidence": "string", "kind": "string", "verdict": "string"}))
 	if err != nil {
-		return false, err
+		return "", err
 	}
-	var answer struct {
-		Kind  string `json:"kind"`
-		Named *bool  `json:"named"`
-	}
+	var answer struct{ Kind, Verdict string }
 	if err := json.Unmarshal(raw, &answer); err != nil {
-		return false, fmt.Errorf("the project review's answer: %w", err)
+		return "", fmt.Errorf("the project review's answer: %w", err)
 	}
-	if answer.Named == nil {
-		return false, errors.New("the project review's answer has no verdict")
+	switch verdict := ProjectVerdict(strings.ToLower(strings.TrimSpace(answer.Verdict))); verdict {
+	case ProjectNamed:
+		if answer.Kind != "project" {
+			return ProjectUnsure, nil
+		}
+		return ProjectNamed, nil
+	case ProjectNotNamed, ProjectUnsure:
+		return verdict, nil
+	default:
+		return "", errors.New("the project review's answer has no verdict")
 	}
-	return *answer.Named && answer.Kind == "project", nil
+}
+
+// maxProjectAsks is how often the room gets the question about one project.
+const maxProjectAsks = 2
+
+// projectAsk is the question the voice was last sent to ask the room in a
+// recorder session: whether it means project.
+type projectAsk struct {
+	project  string
+	title    string
+	exchange int
+	heard    string // what the room had said in that exchange
+	room     string // what it had said of the issue
+	taken    bool   // an answer to it has let a call file
+	// times holds, by project, how often the room was sent the question about
+	// it, this time included.
+	times map[string]int
+	// waits holds, by project and title, what the room had said when a call for
+	// another issue was last told to wait for this question.
+	waits map[[2]string]string
+}
+
+func (a *projectAsk) question() string { return "Do you mean the " + a.project + " project?" }
+
+// projectQuestion is what the room said, for a review: room, or, once the room
+// was asked which project it means, what it said before the question and since.
+// The question holds in its exchange and in the next, which a room that let the
+// first one end opens to answer.
+func projectQuestion(asked *projectAsk, exchange int, room string) *ProjectQuestion {
+	switch {
+	case asked != nil && exchange == asked.exchange:
+		return &ProjectQuestion{Room: asked.room, Asked: asked.question(), Answer: wordsSince(asked.heard, room)}
+	case asked != nil && exchange == asked.exchange+1:
+		return &ProjectQuestion{Room: asked.room, Asked: asked.question(), Answer: strings.TrimSpace(room)}
+	}
+	return &ProjectQuestion{Room: room}
+}
+
+// wordsSince is what now, a later text of the same speech, says after the words
+// of before. The recorder can rewrite capitals and points as it goes on, and
+// from a word that it changed on, all of now counts as new.
+func wordsSince(before, now string) string {
+	bare := func(word string) string {
+		return strings.ToLower(strings.TrimFunc(word, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) }))
+	}
+	old, words := strings.Fields(before), strings.Fields(now)
+	n := 0
+	for n < len(old) && n < len(words) && bare(old[n]) == bare(words[n]) {
+		n++
+	}
+	return strings.Join(words[n:], " ")
 }
 
 // reviewProject has a separate model say whether the room named the project of
-// c's filing, before c is admitted. A no is a refusal, so the voice asks the
-// room; the recorder's words can come after the call they led to, so a no is
-// reviewed once more when more came meanwhile. With no answer nothing is filed;
-// the vendor's error goes to the log alone, since the voice would tell the room
-// a "no access" of the model as one of the project. A call admitAct refuses
-// anyway passes.
+// c's filing, before c is admitted. Only a yes passes. A no is a refusal that
+// has the voice ask which project; an unsure one has it ask whether the room
+// means this one, and the next call for the issue is reviewed with that
+// question and the room's answer. One call can take that answer. After
+// maxProjectAsks unclear answers the voice has the room say the key instead. The
+// recorder's words can come after the call they led to, so with more of them
+// the review is made once more; with words that came during that one too, a yes
+// is unsure. So is the yes to words that have the key only inside a longer one.
+// With no verdict nothing is filed; the vendor's error goes to the log alone,
+// since the voice would tell the room a "no access" of the model as one of the
+// project. A call admitAct refuses anyway passes.
 func (s *Set) reviewProject(ctx context.Context, c *Call) Result {
 	passes := Result{Status: StatusOK}
 	var args actArgs
@@ -96,25 +187,126 @@ func (s *Set) reviewProject(ctx context.Context, c *Call) Result {
 	if s.actConfig.NamesProject == nil {
 		return errorResult(errors.New("nothing was filed: no model is set to check that the room named this project"))
 	}
+	s.mu.Lock()
+	asked := s.asked[c.SessionID]
+	s.mu.Unlock()
 	room := c.Heard
 	for again := false; ; again = true {
-		named, err := s.actConfig.NamesProject(ctx, &ProjectQuestion{Room: room, Projects: keys, Chosen: key, Title: title})
+		q := projectQuestion(asked, c.Exchange, room)
+		q.Projects, q.Chosen, q.Title = keys, key, title
+		verdict, err := s.actConfig.NamesProject(ctx, q)
 		if err != nil {
 			if ctx.Err() == nil {
 				s.logError("voice: review the project of an issue", "", err)
 			}
 			return resultFromError("the project review", errors.New("nothing was filed: the model that checks whether the room named this project gave no answer"))
 		}
-		if named {
-			return passes
-		}
-		now := room
+		heard, unread := room, ""
 		if c.HeardNow != nil {
-			now = c.HeardNow()
+			if now := c.HeardNow(); wordsSince(room, now) != "" {
+				heard, unread = now, wordsSince(room, now)
+			}
 		}
-		if again || now == room {
+		if unread != "" && !again {
+			room = heard
+			continue
+		}
+		judged := q.Room
+		if q.Asked != "" {
+			judged = q.Answer
+		}
+		var givenUp *projectAsk
+		if verdict == ProjectNamed && q.Asked != "" && q.Answer != "" && asked.project != key && asked.title == title {
+			givenUp = asked // the room wants this project instead
+		}
+		if verdict == ProjectNamed && (unread != "" || q.Asked != "" && q.Answer == "" || onlyInLongerWord(judged, key)) {
+			// No review has read the last words, the room has not answered, or
+			// it may have named something else.
+			verdict = ProjectUnsure
+		}
+		switch verdict {
+		case ProjectNamed:
+			if q.Asked != "" && !s.takeAsked(c.SessionID, asked) {
+				return refusedResult("This call filed nothing: another call has already taken the room's answer to that question.")
+			}
+			return passes
+		case ProjectNotNamed:
 			return refusedResult("The room did not name that project. Ask the room which project they mean.")
+		case ProjectUnsure:
+			ask := &projectAsk{project: key, title: title, exchange: c.Exchange, heard: heard, room: strings.Join(strings.Fields(q.Room+" "+q.Answer+" "+unread), " "), times: make(map[string]int), waits: make(map[[2]string]string)}
+			if q.Asked != "" {
+				maps.Copy(ask.times, asked.times)
+			}
+			if q.Asked == "" || q.Answer != "" || asked.project != key {
+				ask.times[key]++
+			}
+			if first := s.openAsk(c.SessionID, ask, givenUp); first != ask {
+				return refusedResult("The " + key + " issue was not filed: ask the room about one project at a time. First ask only this: " + first.question() + " When they have answered, call file_issue again for the " + key + " issue.")
+			}
+			if ask.times[key] > maxProjectAsks {
+				return refusedResult("Nothing was filed: the room was asked about the " + key + " project and it is still not clear. Do not ask that again. Tell the room that nothing was filed, and that saying the project's key, " + key + ", files the issue there. When they say it, call file_issue again with " + key + ".")
+			}
+			return refusedResult("Nothing was filed: it is not clear that the room means the " + key + " project. Ask the room only this: " + ask.question() + " If they say yes, call file_issue again with " + key + ".")
+		default:
+			return errorResult(errors.New("nothing was filed: the check whether the room named this project gave no verdict"))
 		}
-		room = now
 	}
+}
+
+// openAsk makes ask the open question of session and returns it, or returns the
+// open one about another project, which the voice asks first: with two questions
+// open, the room's yes would have two meanings. The other issue waits until the
+// room has said something since it was told to: the words between two calls can
+// be the end of the request that led to both. It does not wait for a question
+// that has come maxProjectAsks times, nor for givenUp.
+func (s *Set) openAsk(session string, ask, givenUp *projectAsk) *projectAsk {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	open := s.asked[session]
+	if open != nil && open.project != ask.project && open.exchange == ask.exchange && open.times[open.project] <= maxProjectAsks && open != givenUp {
+		issue := [2]string{ask.project, ask.title}
+		if told, waits := open.waits[issue]; !waits || wordsSince(told, ask.heard) == "" {
+			open.waits[issue] = ask.heard
+			return open
+		}
+	}
+	s.asked[session] = ask
+	return ask
+}
+
+// takeAsked spends asked, a question of session that the room has answered. It
+// is false when another call has spent it: an answer files once, also when two
+// calls are reviewed on it at the same time. A question that session has been
+// sent to ask since then stays.
+func (s *Set) takeAsked(session string, asked *projectAsk) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if asked.taken {
+		return false
+	}
+	asked.taken = true
+	if s.asked[session] == asked {
+		delete(s.asked, session)
+	}
+	return true
+}
+
+// onlyInLongerWord reports whether said has key only as the start of a longer
+// word. "The Smokehouse project" can be a project that Dispatch does not have,
+// and the review takes a longer form of a key for the key. A hyphen joins a
+// word ("zlib-ng"); an apostrophe ends it ("Smoke's").
+func onlyInLongerWord(said, key string) bool {
+	const hyphens = "-_\u2010\u2011"
+	key = strings.ToLower(key)
+	longer := false
+	for _, word := range strings.FieldsFunc(strings.ToLower(said), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsNumber(r) && !strings.ContainsRune(hyphens, r)
+	}) {
+		word = strings.Trim(word, hyphens)
+		if word == key {
+			return false
+		}
+		longer = longer || strings.HasPrefix(word, key)
+	}
+	return longer
 }
