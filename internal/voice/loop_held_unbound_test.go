@@ -331,14 +331,15 @@ func sayBeforeTheSession(t *testing.T, words ...string) (*loopRig, *heldRecorder
 
 // A wake that cuts a late answer before its session starts has no record to tell
 // it from. The next wake tells it, and that the voice may have been in the middle
-// of it.
+// of it, though the answer is decided by then.
 func TestAWakeBeforeTheSessionLeavesTheMiddleToTheNext(t *testing.T) {
 	runParallel(t)
 	r, _, c := unboundRig(t)
-	sayUndecided(t, c, 2901, unboundAnswer)
+	keys := sayUndecided(t, c, 2901, unboundAnswer)
 	goAhead(t, r, c, true).is(t, nil, false)
 	startSettles(r)
 	r.l.SessionStarted("sess-1", 1)
+	decide(t, r, c, OutcomeHeld, keys...)
 	c.setPending(0)
 	r.quietPastWork()
 	goAhead(t, r, c, true).is(t, []string{unboundAnswer}, true)
@@ -398,5 +399,23 @@ func TestACallOfAnExchangeThatEndedWithNoSessionStaysRefused(t *testing.T) {
 	drainRecord(t, r)
 	if runs, rows := r.tools.runsNow(), rec.rows("said"); len(runs) != 0 || len(rows) != 1 {
 		t.Errorf("the calls %+v ran and the record holds the answer in %+v; want none, and one row", runs, rows)
+	}
+}
+
+// An ended exchange that has no words that wait takes no session: the next wake
+// opens a new conversation, whose exchange is the first of the session.
+func TestAnEndedExchangeWithNothingThatWaitsTakesNoSession(t *testing.T) {
+	runParallel(t)
+	r, rec, c := unboundRig(t)
+	c.setPending(0)
+	startSettles(r)
+	r.l.SessionStarted("sess-1", 1)
+	next := r.wake("what is happening?")
+	next.say(t, "It is in review.")
+	r.quiet()
+	drainRecord(t, r)
+	eventually(t, "the first conversation closed", c.isClosed)
+	if rows := rec.rows("said"); len(rows) != 1 || rows[0].SessionID != "sess-1" || rows[0].Exchange != 1 {
+		t.Errorf("the record holds %+v, want the answer in exchange 1 of sess-1", rows)
 	}
 }
