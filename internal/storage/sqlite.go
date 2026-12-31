@@ -3158,9 +3158,16 @@ func (s *SQLiteStore) endStaleSession(id string, endedAt time.Time, queueEvent s
 // saved recording no session names yet is given to its session by the kept
 // recordings pass, so its session is a meeting. It reports false only once it
 // has read the whole directory and found none: a directory it cannot read
-// (no permission, an I/O error) or that is not there (a recording drive that
-// is not mounted) can hold one, and a session discarded for a recording it
-// could not see is one the kept recordings pass never gives it to.
+// (no permission, an I/O error) or that is not there can hold one, and a
+// session discarded for a recording it could not see is one the kept
+// recordings pass never gives it to.
+//
+// The limit: a recording drive that is not mounted reads as a directory that
+// is not there only when audioDir is below the drive's mount point. When
+// audioDir is the mount point itself, the unmounted drive leaves the empty
+// directory under it, which reads whole and holds no file: a stale session
+// with no close time then reads as having left no recording, and
+// RecoverStaleSessions retires it as discarded when it has no line either.
 func hasRecordingFiles(audioDir, sessionID string) bool {
 	if strings.TrimSpace(audioDir) == "" {
 		return false
