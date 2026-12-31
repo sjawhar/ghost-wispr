@@ -13,6 +13,7 @@ import (
 	"google.golang.org/api/drive/v3"
 
 	recordingname "github.com/sjawhar/ghost-wispr/internal/recording"
+	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
@@ -426,11 +427,19 @@ func downloadsNotNamedBy(audioPath string, downloads []string) []string {
 
 const refinementRetryWarningKeyPrefix = "retry-refinement-"
 
+// retryRefinementWithFailureWarning runs retry and keeps on /api/status why
+// it failed, until a retry succeeds. A retry whose attempt was superseded
+// (session.ErrRefinementSuperseded) failed after a newer attempt at the
+// session's refinement began, whose outcome stands: it warns of nothing.
 func retryRefinementWithFailureWarning(ctx context.Context, registry *warningsRegistry, sessionID string, retry func(context.Context, string) error) error {
 	err := retry(ctx, sessionID)
 	if err == nil {
 		registry.Clear(refinementRetryWarningKeyPrefix + sessionID)
 		return nil
+	}
+	if errors.Is(err, session.ErrRefinementSuperseded) {
+		slog.Info("retry refinement superseded by a newer attempt, whose outcome stands", "session_id", sessionID, "error", err)
+		return err
 	}
 	recordRefinementRetryFailure(registry, sessionID, err)
 	return err

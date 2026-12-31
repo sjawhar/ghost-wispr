@@ -1194,7 +1194,9 @@ func (m *Manager) runBatchRefinement(ctx context.Context, sessionID, audioPath s
 //
 // Each call is an attempt at the session's refinement (beginRefinement),
 // as an end's refinement is, and the newest attempt owns it: an older one
-// that fails once a newer one has begun records and announces nothing.
+// that fails once a newer one has begun records and announces nothing, and
+// its error wraps ErrRefinementSuperseded, for which the caller records no
+// failure either.
 func (m *Manager) RefineSession(ctx context.Context, sessionID, audioPath string, startedAt time.Time) error {
 	if strings.TrimSpace(audioPath) == "" {
 		return fmt.Errorf("session %s has no audio to refine", sessionID)
@@ -1260,7 +1262,7 @@ func (m *Manager) failUnmarkedRefinement(sessionID string, attempt uint64, markE
 	})
 	if !newest {
 		m.batchLogger.Warn("batch refinement not started: it could not be recorded as owed, and a newer attempt at the session's refinement began meanwhile, which owns it; nothing is recorded or announced over that attempt", "operation", "refine_session", "session_id", sessionID, "error", markErr)
-		return err
+		return fmt.Errorf("%w: %w", err, ErrRefinementSuperseded)
 	}
 	if failErr != nil {
 		err = errors.Join(err, fmt.Errorf("record its refinement failed: %w", failErr))
