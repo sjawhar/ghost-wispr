@@ -1824,12 +1824,10 @@ def arecord(args):
     def overrun(ms):
         """arecord's own line for an overrun (alsa-utils aplay.c, xrun), which -q does not quiet,
         in the language of its locale; the fake also logs it (overruns), so the self-test knows an
-        overrun truly came."""
-        if german():
-            sys.stderr.write("Überlauf!!! (mindestens %.3f ms lang)\n" % ms)
-        else:
-            sys.stderr.write("overrun!!! (at least %.3f ms long)\n" % ms)
-        sys.stderr.flush()
+        overrun truly came. It writes past sys.stderr, whose buffer refuses a second write inside the
+        first: a SIGTERM can come during this write, and its handler (stopped) can report an overrun."""
+        line = "Überlauf!!! (mindestens %.3f ms lang)\n" if german() else "overrun!!! (at least %.3f ms long)\n"
+        os.write(2, (line % ms).encode())
         log_to("overruns", "%d %.3f" % (now_ms(), ms))
 
     # last is the clock read of the loop's last pass (begun before the first), up to which every
