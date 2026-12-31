@@ -44,9 +44,14 @@ func mixerTrace(t *testing.T, stall time.Duration) string {
 // its start and end on the wall clock, in UTC, within the time the capture was
 // made, and what held the mixer; or if it exits 0 on a capture with no slow
 // cycle, which shows nothing. The second capture is read with a bound no
-// cycle reaches, since a loaded machine can make a 5 ms turn slow.
+// cycle reaches, since a loaded machine can make a 5 ms turn slow. It runs in a
+// process of its own (runInOwnProcess): a trace is of the whole process, and
+// where another test stops the world for most of the 300 ms, the command
+// rightly names that stop and not the sleep.
 func TestSpeakerTraceCommandPrintsTheSlowCycles(t *testing.T) {
-	runParallel(t)
+	if runInOwnProcess(t) {
+		return
+	}
 	var out, errs bytes.Buffer
 	before := time.Now()
 	path := mixerTrace(t, 300*time.Millisecond)
