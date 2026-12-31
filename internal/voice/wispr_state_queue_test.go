@@ -429,14 +429,14 @@ func decisionsOf(t *testing.T, r *loopRig, c *fakeTalk, light *fakeWaitingLight)
 // the unit decides of the voice's words or does with them (unitDecisions), from
 // the same words with no call: a call while a late answer's pieces still come,
 // before each way that answer is decided (it waits, the room heard it, unknown,
-// or not at all, so that the next wake finds it undecided), and a call between
-// the two writes of a row that a decision split. In each case the call lists a
-// held result, which its write put in the record or found there, and the run
-// with no call ends with a result held, an answer sound and LED 2, or neither,
-// as the case says (its controls). Each case logs the voice_record_updated
-// notices of both runs. The test's own controls are breaks of the call's read
-// that settle the voice's words or announce a held result
-// (controls/make_overlays.py, M10 and M11).
+// or not at all, so that the next wake finds it undecided), a call while an
+// answer already waits with its answer sound and LED 2, and a call between the
+// two writes of a row that a decision split. In each case the call lists a held
+// result, which its write put in the record or found there, and the run with no
+// call ends with a result held, an answer sound and LED 2, or neither, as the
+// case says (its controls). Each case logs the voice_record_updated notices of
+// both runs. It fails when the call's read is changed to settle the voice's
+// words as a close does, to announce a held result, or to put out LED 2.
 func TestAWisprStateCallChangesNothingTheUnitDecides(t *testing.T) {
 	runParallel(t)
 	type scene func(t *testing.T, r *loopRig, c *fakeTalk, call func())
@@ -460,6 +460,20 @@ func TestAWisprStateCallChangesNothingTheUnitDecides(t *testing.T) {
 			}
 		}
 	}
+	alreadyWaits := func(t *testing.T, r *loopRig, c *fakeTalk, call func()) {
+		keys := sayUndecided(t, c, 734, "Posted:", " XYZ-three", " seven.")
+		for _, key := range keys {
+			if !c.send(TalkEvent{Kind: Delivered, Fragments: []string{key}, Outcome: OutcomeHeld}) {
+				t.Fatalf("the loop did not take the decision on %q", key)
+			}
+		}
+		r.clock.Advance(loopSaidSettle)
+		synctest.Wait()
+		if light, _ := r.l.cfg.Waiting.(*fakeWaitingLight); light == nil || !light.lit() || r.count("answer_ready") != 1 {
+			t.Fatal("control: the answer does not wait with its answer sound and LED 2 before the call")
+		}
+		call()
+	}
 	inTheGapOfAMove := func(moves bool) scene {
 		return func(t *testing.T, r *loopRig, c *fakeTalk, call func()) {
 			toTheGapOfAMove(t, r, c, moves)
@@ -482,6 +496,7 @@ func TestAWisprStateCallChangesNothingTheUnitDecides(t *testing.T) {
 		{"the pieces still come; then the room heard them", piecesThen(OutcomeConfirmed), nil, 0, false, false},
 		{"the pieces still come; then unknown", piecesThen(OutcomeUnknown), nil, 0, false, false},
 		{"the pieces still come; undecided at the next wake", piecesThen(0), []string{answer}, 0, false, true},
+		{"the answer already waits with its sound and LED 2", alreadyWaits, []string{answer}, 1, true, false},
 		{"between the two writes of a split row", inTheGapOfAMove(true), []string{"XYZ"}, 1, true, false},
 		{"a decision that moves no word", inTheGapOfAMove(false), []string{"XYZ"}, 1, true, false},
 	} {

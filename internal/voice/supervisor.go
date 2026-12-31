@@ -2794,9 +2794,12 @@ func (l *Loop) startCallLocked(c *loopCall) {
 // what it tells the voice (readRecordLocked): it first queues the writes of what
 // the exchanges of tk's recorder session hold and have not written, the pieces
 // that wait for loopSaidSettle and both parts of a row that a decision split,
-// and then reads in the write queue, after them. So wispr_state lists what a
-// wake would tell the voice then, and not a record between the two writes of a
-// split.
+// and then reads in the write queue, after them. So wispr_state lists what the
+// record holds once those writes are in, and not a record between the two
+// writes of a split. It does not split a run as a wake does (talkForLocked): a
+// run of words from before and after its exchange ended is written as one that
+// does not wait until a wake or a decision splits it, so wispr_state does not
+// list its late words before then.
 //
 // It waits until the read is done or ctx ends. So a queue that a slow store
 // holds still keeps the call only while the call runs, and a read that did not
