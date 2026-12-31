@@ -82,6 +82,9 @@ type askSnap struct {
 	Told []bool
 	// ReadAt is when read_ask read the ask, until Sami has heard it (Full).
 	ReadAt time.Time
+	// ToldAt is when Sami had heard the read whole (Full): his words for a
+	// review must come after it.
+	ToldAt time.Time
 	// Title, Question, IssueKey and Session (its author's) are what Sami's
 	// words can name the ask by (intent).
 	Title, Question, IssueKey, Session string
@@ -435,7 +438,7 @@ func (f *Functions) Heard(text string, began time.Time) string {
 		}
 		s.Told = toldDocs(toks, s.Docs, s.Told)
 		if !slices.Contains(s.Told, false) {
-			s.Full, s.ReadAt, s.Told = true, time.Time{}, nil
+			s.Full, s.ReadAt, s.Told, s.ToldAt = true, time.Time{}, nil, time.Now()
 		}
 		f.snaps[id] = s
 	}
@@ -846,6 +849,10 @@ func (f *Functions) Authorize(call *tools.Call, t Turn) (why, say string) {
 			return "Read the ask to Sami first (inbox or read_ask): a write is bound to what he heard.", ""
 		}
 		key, title = id, snap.Title
+		if call.Name == "review" && snap.Full && !t.Since.IsZero() && t.Since.Before(snap.ToldAt) {
+			return "Not done: Sami's words came before he had heard each document of the approval with its version.",
+				"Nothing was written. Ask Sami now whether he approves, after what you told him of each document, and act on what he says."
+		}
 		target.Presented = id == t.Presented
 		target.Names, target.Others = f.targetNames(id, func(id string, _ *askSnap) string { return id })
 		if call.Name == "answer_ask" {
@@ -1323,9 +1330,12 @@ func (f *Functions) brief(a *Ask, questionMax int, full bool) askBrief {
 	}
 	changed := false
 	switch {
+	case full && had && old.Full && changedSince(&old, a) == "":
+		// Read again as Sami heard it: he has heard it.
+		snap.Full, snap.ToldAt = true, old.ToldAt
+		f.snaps[a.ID] = snap
 	case full:
 		snap.ReadAt = time.Now()
-		snap.Full = had && old.Full && changedSince(&old, a) == ""
 		f.snaps[a.ID] = snap
 	case !had:
 		f.snaps[a.ID] = snap
@@ -1337,7 +1347,7 @@ func (f *Functions) brief(a *Ask, questionMax int, full bool) askBrief {
 		if len(old.Docs) > 0 {
 			snap.Docs = old.Docs
 		}
-		snap.Full, snap.ReadAt, snap.Told = old.Full, old.ReadAt, old.Told
+		snap.Full, snap.ReadAt, snap.Told, snap.ToldAt = old.Full, old.ReadAt, old.Told, old.ToldAt
 		f.snaps[a.ID] = snap
 	}
 	f.mu.Unlock()
