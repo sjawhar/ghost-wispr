@@ -749,6 +749,16 @@ def samplers_of(path):
     return found
 
 
+def parent_of(pid):
+    """PID's parent, or 0 once it is gone. It is in every /proc/PID/stat, where a kernel built
+    without CONFIG_PROC_CHILDREN has no /proc/PID/task/TID/children to list a parent's children."""
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            return int(f.read().rsplit(")", 1)[1].split()[1])
+    except (OSError, IndexError):
+        return 0
+
+
 def driver_parent(what):
     """This fake's parent, the driver that WHAT holds up or reads: os.getppid(), once /proc shows it
     a bash that runs an accept-voice.sh and still this process's parent. Anything else is a fault
@@ -2125,17 +2135,7 @@ def arecord(args):
                     raise RuntimeError("arecord-terminal-stall: the loop came at %d, after the stopped speech's end at %d" % (t, cut["sound_end"]))
                 # The sampler is the driver's child that names this recording; only it is held.
                 parent = driver_parent("arecord-terminal-stall")
-                with open("/proc/%d/task/%d/children" % (parent, parent)) as children:
-                    owned = children.read().split()
-                samplers = []
-                for child in owned:
-                    try:
-                        with open("/proc/%s/cmdline" % child, "rb") as cmd:
-                            argv = cmd.read().split(b"\0")
-                    except OSError:
-                        continue
-                    if b"record" in argv and path.encode() in argv:
-                        samplers.append(int(child))
+                samplers = [pid for pid in samplers_of(path) if parent_of(pid) == parent]
                 if len(samplers) != 1:
                     raise RuntimeError("arecord-terminal-stall: want the one sampler of %s, found %r" % (path, samplers))
                 stalled["sampler"], stalled["until"] = samplers[0], cut["sound_end"] + 5
