@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
@@ -22,19 +23,21 @@ type budgetCall struct {
 	cut    bool
 }
 
-// budgetEnvoy is Envoy as a slow hub, measured against the deadline the
-// roster's own context carries (ctx.Deadline): a call the hub needs longer
-// for than that deadline leaves is cut where it ends, as the unit's own
-// client cuts it, and one inside it answers. The roster's clock moves by the
-// span the call spent, and no wall-clock time goes with it, so a 14 s store
-// is measured in milliseconds.
+// budgetEnvoy is Envoy as a slow hub. Each call takes the span the test
+// gives it, or ends where the context the roster gave that call ends, as the
+// unit's own client gives up there; a cut call stores nothing. It runs in a
+// testing/synctest bubble (inBubble): the roster's own deadlines
+// (context.WithTimeout in roundOf, readAgent and the end hook) and the hub's
+// spans then run on the bubble's clock, so the hub meets whichever deadline
+// the code gives each call, shared or fresh, and a 14 s store takes no
+// wall-clock time. The roster's clock (the rig's fake clock) moves by what
+// each call spent, so the roster's own spans (pointer_round) read as the
+// hub's.
 //
-// It measures what B2 says: ONE deadline for one agent's round, which its
-// registry read and then its sends spend in turn. A call's own context says
-// when that deadline falls, and the spans of the calls before it in the same
-// round are counted here, since no real time passes for them. One hub
-// therefore measures one round of an agent; a test that runs a second round
-// makes a second hub, as the round gives the agent a second deadline.
+// B2 says ONE deadline covers one agent's round: the registry read takes at
+// most 15 s of it, and that agent's sends share the rest. The hub counts
+// nothing of that itself; it only waits, so a roster that gave the sends a
+// deadline of their own would be measured as giving it.
 type budgetEnvoy struct {
 	*joinEnvoy
 	clock *fakeclock.Clock
@@ -42,7 +45,6 @@ type budgetEnvoy struct {
 	mu    sync.Mutex
 	store map[string]time.Duration
 	read  map[string]time.Duration
-	spent map[string]time.Duration
 	calls []budgetCall
 }
 
@@ -52,8 +54,16 @@ func newBudgetEnvoy(rig *joinRig) *budgetEnvoy {
 		clock:     rig.clock,
 		store:     map[string]time.Duration{},
 		read:      map[string]time.Duration{},
-		spent:     map[string]time.Duration{},
 	}
+}
+
+// inBubble runs f, which drives the roster over a budgetEnvoy, in a
+// testing/synctest bubble. The rig is made outside it: a goroutine of its
+// store's connection pool outlives the store's Close, and a bubble must end
+// with every goroutine it started (as internal/session's R3 tests do).
+func inBubble(t *testing.T, f func()) {
+	t.Helper()
+	synctest.Test(t, func(*testing.T) { f() })
 }
 
 // storeTakes makes the hub need took to store each pointer sent to agent.
@@ -71,27 +81,30 @@ func (e *budgetEnvoy) readTakes(agent string, took time.Duration) {
 	e.read[agent] = took
 }
 
-// spend is one call: it records what the agent's deadline left the call and
-// reports the error the client gives back when that deadline cut it.
+// spend is one call: it waits what the hub needs, or until the call's own
+// context ends, records what that context's deadline left the call, and
+// reports the error the client gives back when the deadline cut it.
 func (e *budgetEnvoy) spend(ctx context.Context, made budgetCall) error {
-	e.mu.Lock()
+	began := time.Now()
 	made.budget = made.took
 	if deadline, bounded := ctx.Deadline(); bounded {
-		made.budget = time.Until(deadline) - e.spent[made.agent]
+		made.budget = deadline.Sub(began)
 	}
-	made.cut = made.took > made.budget
-	spent := made.took
-	if made.cut {
-		spent = made.budget
+	needed := time.NewTimer(made.took)
+	defer needed.Stop()
+	select {
+	case <-needed.C:
+	case <-ctx.Done():
+		made.cut = true
 	}
-	e.spent[made.agent] += spent
-	e.calls = append(e.calls, made)
-	e.mu.Unlock()
-	if spent > 0 {
+	if spent := time.Since(began); spent > 0 {
 		e.clock.Advance(spent)
 	}
+	e.mu.Lock()
+	e.calls = append(e.calls, made)
+	e.mu.Unlock()
 	if made.cut {
-		return context.DeadlineExceeded
+		return ctx.Err()
 	}
 	return nil
 }
@@ -150,7 +163,7 @@ func TestAFourteenSecondStoreIsStoredAndCostsAnotherAgentNothing(t *testing.T) {
 	hub.storeTakes("a1", 14*time.Second)
 	rig.roster.cfg.Envoy = hub
 
-	rig.round()
+	inBubble(t, rig.round)
 
 	if sends := hub.sendsTo("a1"); len(sends) != 1 || sends[0].took != 14*time.Second {
 		t.Fatalf("control: a1's sends were %+v, want the one store of 14 s this test makes", sends)
@@ -185,7 +198,7 @@ func TestAnAgentWhoseRegistryReadNeverAnswersStillGetsItsPointer(t *testing.T) {
 	hub.readTakes("a1", time.Hour)
 	rig.roster.cfg.Envoy = hub
 
-	rig.round()
+	inBubble(t, rig.round)
 
 	reads := hub.readsOf("a1")
 	if len(reads) != 1 || !reads[0].cut {
@@ -200,6 +213,12 @@ func TestAnAgentWhoseRegistryReadNeverAnswersStillGetsItsPointer(t *testing.T) {
 	sends := hub.sendsTo("a1")
 	if len(sends) != 1 || sends[0].budget < 14*time.Second {
 		t.Errorf("a1's sends were %+v after its registry read spent all it may; want one send of what the round's deadline left, which a 14 s store fits in", sends)
+	}
+	// The read was cut, so it spent its whole budget. Spec v17's 30 s for one
+	// agent's round is written here rather than read from agentRoundWait,
+	// so the test holds the code to the spec's number.
+	if left := 30*time.Second - reads[0].budget; len(sends) == 1 && sends[0].budget > left {
+		t.Errorf("a1's send had %s, more than the %s the round's 30 s deadline left after its registry read: the read and the sends share one deadline", sends[0].budget, left)
 	}
 }
 
@@ -241,7 +260,7 @@ func TestAnAgentOwedTwoPointersGetsBoth(t *testing.T) {
 			hub.storeTakes("a1", 14*time.Second)
 			rig.roster.cfg.Envoy = hub
 
-			rig.round()
+			inBubble(t, rig.round)
 
 			sends := hub.sendsTo("a1")
 			if len(sends) != 2 {
@@ -268,12 +287,12 @@ func TestAnAgentOwedTwoPointersGetsBoth(t *testing.T) {
 				t.Fatalf("Envoy stored %d pointers for a1 in that round:\n%s\nwant the last pointer of m1 alone, the one the deadline covered", len(stored), pointersOf(stored))
 			}
 
-			// The next round gives the agent a deadline of its own, which
-			// this hub measures, and the hub Envoy holds is the same one.
+			// The next round reads and stores at once: a hub with no spans,
+			// over the same Envoy, which holds what the cut round stored.
 			next := newBudgetEnvoy(rig)
 			rig.roster.cfg.Envoy = next
 			rig.clock.Advance(time.Minute)
-			rig.round()
+			inBubble(t, rig.round)
 
 			stored = rig.envoy.to("a1")
 			if len(stored) != 2 || stored[1].field("session") != "m2" || stored[1].number(t, "to_ms") != live {
