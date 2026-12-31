@@ -1549,6 +1549,15 @@ func (m *Manager) generateSummaryAs(ctx context.Context, sessionID string, start
 		m.logger.Warn("failed to get segments for title fallback", "operation", "generate_summary", "session_id", sessionID, "error", err)
 	}
 
+	// An attempt that lost the refinement while it waited for the refined
+	// transcript calls no summarizer: the attempt that owns the refinement
+	// now (a person's Retry, pressed while the end waited for the sealed
+	// lines) makes its own summary, and this one's would be a second model
+	// call whose result is never stored. A call already under way when the
+	// attempt loses the refinement runs on; its result is not written.
+	if !owns(func() {}) {
+		return false
+	}
 	var title, summaryText, preset, speakerNames, summaryModel string
 	if reporter, ok := summarizer.(ReportedSummarizer); ok {
 		title, summaryText, preset, speakerNames, summaryModel, err = reporter.SummarizeReported(ctx, sessionID, labeled)

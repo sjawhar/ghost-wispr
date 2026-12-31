@@ -2951,6 +2951,36 @@ func (s *SQLiteStore) RecoverStaleRefinements() error {
 	return nil
 }
 
+// RefinementsToRetry lists, oldest first, the sessions whose refinement
+// failed and is owed no automatic retry: only a person's Retry refines them
+// now. A refinement the start retries on its own (refinement_resume
+// 'pending'), or whose automatic retry a stop cut off ('exhausted', which the
+// start warns of with its own words), is not listed, and neither is a test
+// session, nor one merged into another or discarded. The start reads it
+// before anything can start a refinement, so that a warning that tells the
+// person to press Retry outlives a restart: the warning is in memory, the
+// failed refinement is in the store.
+func (s *SQLiteStore) RefinementsToRetry() ([]string, error) {
+	rows, err := s.db.Query(`SELECT id FROM sessions WHERE refinement_status = ? AND refinement_resume NOT IN (?, ?) AND test_session = 0 AND status NOT IN (?, ?) ORDER BY id`,
+		RefinementFailed, refinementResumePending, refinementResumeExhausted, SessionMerged, SessionDiscarded)
+	if err != nil {
+		return nil, fmt.Errorf("list failed refinements to retry: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("list failed refinements to retry: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list failed refinements to retry: %w", err)
+	}
+	return ids, nil
+}
+
 // RefinementResumes returns, oldest first, the sessions whose refinement a
 // stop cut off and the start owes one automatic retry (pending), and those
 // whose automatic retry a stop cut off too (exhausted), which a person's Retry

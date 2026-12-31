@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"sync"
@@ -135,6 +136,7 @@ func runPasses(ctx context.Context, background backgroundWork, interval time.Dur
 type stopRecoveryStore interface {
 	RecoverStaleRefinements() error
 	RefinementResumes() (pending, exhausted []string, err error)
+	RefinementsToRetry() ([]string, error)
 	ClaimRefinementResume(id string) (bool, error)
 	FinishRefinementResume(id string) error
 }
@@ -153,17 +155,44 @@ type shutdownSessionEnder interface {
 type stopRecovery struct {
 	store   stopRecoveryStore
 	retries sync.WaitGroup
+	// toRetry are the sessions whose refinement had failed by this start,
+	// and that only a person's Retry refines (warnRefinementsToRetry).
+	toRetry []string
 }
 
 // recoverAtStart marks failed every refinement the last stop cut off and
 // records, in the store, the one automatic retry the start owes each
 // (storage.RecoverStaleRefinements). It must run before anything can start a
 // refinement: one this run started would be taken for one a stop cut off.
+//
+// It also reads the refinements that failed before this start and that only
+// a person's Retry runs now (storage.SQLiteStore.RefinementsToRetry), for
+// warnRefinementsToRetry: read before anything can start a refinement, the
+// list holds none that a refinement of this run has since refined.
 func recoverAtStart(store stopRecoveryStore) *stopRecovery {
 	if err := store.RecoverStaleRefinements(); err != nil {
 		slog.Warn("failed to recover stale refinements", "error", err)
 	}
-	return &stopRecovery{store: store}
+	toRetry, err := store.RefinementsToRetry()
+	if err != nil {
+		slog.Warn("the failed refinements are not warned of after this start", "error", err)
+	}
+	return &stopRecovery{store: store, toRetry: toRetry}
+}
+
+// warnRefinementsToRetry tells, on /api/status, of each refinement that had
+// failed by this start and that only a person's Retry refines: the warning
+// that told the person to press Retry was in memory, and a restart drops it,
+// while the failed refinement is in the store. It is the Retry's warning
+// (refinementRetryWarningKeyPrefix), so a Retry that succeeds, or any
+// refinement of the session that publishes (refinementWarningHook), clears
+// it. Its reason is not kept: the store keeps that the refinement failed,
+// not why. main calls it once the registry exists, before the manager that
+// starts refinements does.
+func (r *stopRecovery) warnRefinementsToRetry(warnings *warningsRegistry) {
+	for _, id := range r.toRetry {
+		warnings.Set(refinementRetryWarningKeyPrefix+id, fmt.Sprintf("Session %s is not refined: its refinement failed before this start. Press Retry refinement.", id))
+	}
 }
 
 // retry runs in the background, one at a time and oldest first, the
