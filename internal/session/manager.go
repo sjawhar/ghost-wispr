@@ -53,6 +53,7 @@ type Manager struct {
 	endsDone                       *sync.Cond        // signalled (with mu) when an end of the session finishes, when endsRunning falls, and when a flush ends
 	endsRunning                    int               // session ends under way, from their claim until they return (WaitForLifecyclePublishes)
 	flushesRunning                 int               // flushes storing the words they took from the buffer (flushBuffer); an end waits for them before it writes
+	flushing                       sync.Mutex        // held by a flush from taking its words to storing them (flushBuffer), so words are stored in the order spoken
 	sealedSession                  string            // a session whose end is writing it: no flush takes words for it (endSession)
 	failedEnd                      sessionEnd        // how far an end of the current session that failed got
 	finalizeWaiter                 chan struct{}     // closed by Deepgram's next Finalize reply; see AwaitFinalize
@@ -402,6 +403,21 @@ func (m *Manager) UtteranceEnd(_ *api.UtteranceEndResponse) error {
 }
 
 func (m *Manager) flushBuffer() error {
+	// One flush at a time: words taken from the buffer later are stored after
+	// those taken earlier. The end of a session flushes the words spoken
+	// during it into the next session (openWaitingSession) while Deepgram can
+	// end another utterance; neither holds m.mu while it stores. A flush with
+	// no words to take does not wait for the flush under way: a session end
+	// flushes first, and must not wait past its deadline for another end's
+	// flush (TestASessionEndsOnlyAfterTheWordsAnotherEndIsFlushing).
+	m.mu.Lock()
+	empty := m.buffer.Len() == 0
+	m.mu.Unlock()
+	if empty {
+		return nil
+	}
+	m.flushing.Lock()
+	defer m.flushing.Unlock()
 	// Take the words and pick their session in one step under m.mu, which
 	// PauseCapture and ResumeCapture also hold: words taken before a pause go
 	// to the session they were spoken in, or are dropped while paused, and can
