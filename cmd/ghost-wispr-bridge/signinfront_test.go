@@ -69,7 +69,7 @@ func TestTheSignInFrontForwardsOnlyBotSSO(t *testing.T) {
 		t.Cleanup(func() { stop() })
 		client := &http.Client{
 			Transport: &http.Transport{
-				DialContext:     ln.Dial,
+				DialContext:     peerDial(t, ln),
 				TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: "localhost", MinVersion: tls.VersionTLS12},
 			},
 			CheckRedirect: func(*http.Request, []*http.Request) error {

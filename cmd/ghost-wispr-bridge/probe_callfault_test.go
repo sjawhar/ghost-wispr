@@ -412,7 +412,7 @@ func TestTheForwardersReplyIsWaitedForUntilTheStepEnds(t *testing.T) {
 		near, far := net.Pipe()
 		go func() { _, _ = io.Copy(io.Discard, far) }() // ends when the probe closes near
 		p := probeTargets{dnsAddr: "192.0.2.1:53"}
-		ctx, cancel := context.WithTimeout(t.Context(), probeStepTimeout)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
 		began := time.Now()
 		_, _, err := p.forwarderQuery(ctx, func(context.Context, string, string) (net.Conn, error) { return near, nil })
@@ -437,8 +437,8 @@ func TestThePublicDNSProbeWaits2sForReplies(t *testing.T) {
 			}
 			return near, nil
 		})
-		if took := time.Since(began); err != nil || sent != probeUDPPackets || replies != 0 || took != 2*time.Second {
-			t.Fatalf("the probe sent %d packets and got %d replies in %v, %v; want %d, 0 in 2s, nil", sent, replies, took, err, probeUDPPackets)
+		if took := time.Since(began); err != nil || sent != 100 || replies != 0 || took != 2*time.Second {
+			t.Fatalf("the probe sent %d packets and got %d replies in %v, %v; want 100, 0 in 2s, nil", sent, replies, took, err)
 		}
 	})
 }

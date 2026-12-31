@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"cmp"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -101,7 +102,7 @@ type witness struct {
 	mu     sync.Mutex
 	ask    io.WriteCloser
 	answer *bufio.Reader
-	asking [][2]time.Duration // when the test waited for an answer
+	asked  span // when the test last waited for an answer
 }
 
 var theWitness witness
@@ -153,20 +154,16 @@ func (w *witness) start() (stop func(), err error) {
 func (w *witness) took(from, to time.Duration, inBubble bool) (time.Duration, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	asked := hostClock()
-	if _, err := fmt.Fprintln(w.ask, int64(from), int64(to), inBubble); err != nil {
+	began := hostClock()
+	if _, err := fmt.Fprintln(w.ask, int64(from), int64(to), inBubble, int64(w.asked.from), int64(w.asked.to)); err != nil {
 		return 0, err
 	}
 	var took int64
 	if _, err := fmt.Fscanln(w.answer, &took); err != nil {
 		return 0, err
 	}
-	d := time.Duration(took)
-	for _, a := range w.asking {
-		d += max(0, min(a[1], to)-max(a[0], from))
-	}
-	w.asking = append(w.asking, [2]time.Duration{asked, hostClock()})
-	return min(d, to-from), nil
+	w.asked = span{began, hostClock()}
+	return time.Duration(took), nil
 }
 
 // hostTook gives how much of the time between two readings of hostClock the
@@ -200,6 +197,42 @@ func askWitness(t testing.TB, from, to time.Duration, inBubble bool) time.Durati
 		t.Fatalf("ask the witness what the host did: %v", err)
 	}
 	return d
+}
+
+// moment is a time on the clock that the test reads, a bubble's in a bubble, and
+// on the host's.
+type moment struct {
+	at   time.Time
+	host time.Duration
+}
+
+func momentNow() moment { return moment{at: time.Now(), host: hostClock()} }
+
+// after gives how long after from the moment m came, in a bubble, as a clock of
+// the machine would. The bubble's clock stands still while a goroutine computes
+// or is in a system call, so that time is added, less what the host took. Every
+// limit that a test in a bubble holds the bridge to, and that a wait alone does
+// not reach exactly, is on this time: on the bubble's clock a bridge that waits
+// 600 ms and is then 160 ms in a system call would keep a limit of 750 ms.
+func (m moment) after(t testing.TB, from moment) time.Duration {
+	t.Helper()
+	return m.at.Sub(from.at) + busyFor(t, from.host, m.host)
+}
+
+// bubbles holds the tests that run in a bubble now.
+var bubbles sync.Map
+
+// tookOver tells whether more than limit went by since from (after), and how
+// much. It is false outside a bubble, where the clock itself counts all. It asks
+// the witness only when the host's clock leaves room for that.
+func tookOver(t testing.TB, from moment, limit time.Duration) (time.Duration, bool) {
+	t.Helper()
+	now := momentNow()
+	if _, ok := bubbles.Load(t); !ok || now.at.Sub(from.at)+now.host-from.host <= limit {
+		return 0, false
+	}
+	took := now.after(t, from)
+	return took, took > limit
 }
 
 // span is a time between two readings of hostClock.
@@ -252,6 +285,7 @@ type hostSeen struct {
 	cpus    map[int]*cpuSeen
 	stops   []span // a signal held the process, or a thread waited for memory
 	waits   []span // a thread waited for a CPU
+	asked   []span // the test waited for an answer of the witness
 	looks   []witnessLooked
 }
 
@@ -275,7 +309,7 @@ type witnessLooked struct{ at, ran time.Duration }
 func (h *hostSeen) took(from, to time.Duration, inBubble bool) time.Duration {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	lost := append(clipped(h.stops, from, to), clipped(h.waits, from, to)...)
+	lost := slices.Concat(clipped(h.stops, from, to), clipped(h.waits, from, to), clipped(h.asked, from, to))
 	for _, c := range h.cpus {
 		// A heartbeat knows of a stop once it is over.
 		for c.woke < to {
@@ -303,17 +337,25 @@ func witnessRun(pid string, in io.Reader, out io.Writer) error {
 	if _, err := os.ReadFile("/proc/" + pid + "/syscall"); err != nil {
 		go fmt.Fprintln(os.Stderr, "the witness takes some waits for memory for the bridge's own:", err) // its reader may be slow
 	}
-	seen.it.since(seen.it.read(), seen.last, seen.last)
+	threads, err := seen.it.read()
+	if err != nil {
+		return err
+	}
+	seen.it.since(threads, seen.last, seen.last)
 	if err := seen.startHeartbeats(); err != nil {
 		return err
 	}
 	for r := bufio.NewReader(in); ; {
 		var from, to time.Duration
 		var inBubble bool
-		if _, err := fmt.Fscanln(r, (*int64)(&from), (*int64)(&to), &inBubble); err != nil {
+		var asked span
+		if _, err := fmt.Fscanln(r, (*int64)(&from), (*int64)(&to), &inBubble, (*int64)(&asked.from), (*int64)(&asked.to)); err != nil {
 			return nil
 		}
-		seen.look()
+		if err := seen.look(); err != nil {
+			return err
+		}
+		seen.asked = append(seen.asked, asked)
 		if _, err := fmt.Fprintln(out, int64(seen.took(from, to, inBubble))); err != nil {
 			return nil // the process ended before it had its answer
 		}
@@ -323,15 +365,21 @@ func witnessRun(pid string, in io.Reader, out io.Writer) error {
 // look looks at the process, and notes what the host did to it since the last
 // look. Each heartbeat looks when it is time, also while another is at it: a
 // CPU can stand still in the middle of a look, and then what that look saw
-// counts for nothing once a later one is done.
-func (h *hostSeen) look() {
+// counts for nothing once a later one is done. Nor does a look that could not
+// read the process: the next one sees all since the last that counts, and an
+// answer that must rest on this one is none.
+func (h *hostSeen) look() error {
 	at := hostClock()
-	stopped, threads := stoppedNow(h.pid), h.it.read()
+	stopped := stoppedNow(h.pid)
+	threads, err := h.it.read()
+	if err != nil {
+		return err
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	last := h.last
 	if at <= last {
-		return
+		return nil
 	}
 	pageIns, queued := h.it.since(threads, last, at)
 	if h.stopped || stopped {
@@ -354,6 +402,7 @@ func (h *hostSeen) look() {
 	}
 	h.looks = append(h.looks, witnessLooked{at, h.it.ran})
 	h.last, h.stopped = at, stopped
+	return nil
 }
 
 // startHeartbeats starts a thread on each CPU that the process may use.
@@ -414,7 +463,7 @@ func (h *hostSeen) beat(c *cpuSeen) {
 		h.mu.Unlock()
 		at, waited = now, waitedNow
 		if look {
-			h.look()
+			_ = h.look() // the next one sees what this one could not
 		}
 	}
 }
@@ -480,10 +529,12 @@ func waitsOf(pid string) *hostWaits {
 	return &hostWaits{tasks: "/proc/" + pid + "/task", of: map[string]threadWaits{}}
 }
 
-// read gives what /proc shows of the threads now.
-func (h *hostWaits) read() map[string]threadWaits {
+// read gives what /proc shows of the threads now. A process has one at least,
+// so to read none is an error: the witness would take the process for one that
+// never ran. Only Linux has these counts; elsewhere it has its heartbeat alone.
+func (h *hostWaits) read() (map[string]threadWaits, error) {
 	out := map[string]threadWaits{}
-	threads, _ := os.ReadDir(h.tasks)
+	threads, err := os.ReadDir(h.tasks)
 	for _, thread := range threads {
 		dir := filepath.Join(h.tasks, thread.Name())
 		ran, queued, ok := schedOf(dir)
@@ -502,7 +553,20 @@ func (h *hostWaits) read() map[string]threadWaits {
 		}
 		out[thread.Name()] = now
 	}
-	return out
+	if len(out) == 0 && runtime.GOOS == "linux" {
+		return nil, fmt.Errorf("the witness read no thread in %s: %w", h.tasks, cmp.Or(err, errors.New("none has its counts there")))
+	}
+	return out, nil
+}
+
+// mustRead is read for a test, whose threads are files.
+func (h *hostWaits) mustRead(t *testing.T) map[string]threadWaits {
+	t.Helper()
+	threads, err := h.read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return threads
 }
 
 // since gives what the threads, read at at, waited for memory since the look at
@@ -572,9 +636,16 @@ func inNoCall(dir string) bool {
 
 const (
 	// bubbleLate is how far the goroutines of a bubble may fall behind its
-	// clock, which bubble reads every bubbleSlice. The least time that a test in
-	// a bubble allows the bridge is the Pi's 250 ms with no message.
-	bubbleLate  = 180 * time.Millisecond
+	// clock, which bubble reads every bubbleSlice. What a test does itself counts
+	// too, as its TLS handshakes, which with -race alone take tens of milliseconds.
+	// A limit that a test holds the bridge to counts this time as well
+	// (moment.after).
+	bubbleLate = 180 * time.Millisecond
+	// beatLate is bubbleLate for a test in which the call mix keeps its beat by
+	// the bubble's clock. The bridge makes up what a beat 100 ms late owes, and
+	// drops frames for a later one: the bubble's clock shows none of them missing,
+	// so a bridge that late must fail here.
+	beatLate    = 90 * time.Millisecond
 	bubbleSlice = 20 * time.Millisecond
 	// bubbleWatched is how far the bubble's clock may go. The watch keeps the
 	// clock moving, so a test whose goroutines all wait for ever is found out
@@ -591,8 +662,8 @@ type bubbleMark struct{ at, host time.Duration }
 // interval of the host's clock) than the bubble's clock went on, since the
 // moment at which that was the least. On the machine's own clock the bridge
 // would be that late, also when each of its beats is late by a little. It gives
-// 0 for less than bubbleLate, and then does not ask own.
-func fellBehind(marks []bubbleMark, own func(from, to time.Duration) time.Duration) (most, at time.Duration) {
+// 0 for less than limit, and then does not ask own.
+func fellBehind(marks []bubbleMark, limit time.Duration, own func(from, to time.Duration) time.Duration) (most, at time.Duration) {
 	for i := 0; i < len(marks)-1; {
 		// They can be behind only while the host's clock is ahead.
 		first, end, ahead, top := marks[i], i+1, time.Duration(0), time.Duration(0)
@@ -604,7 +675,7 @@ func fellBehind(marks []bubbleMark, own func(from, to time.Duration) time.Durati
 			top = max(top, ahead)
 		}
 		end = min(end, len(marks)-1)
-		if top >= bubbleLate {
+		if top >= limit {
 			var least time.Duration
 			asked := first
 			for j := i + 1; j <= end; j++ {
@@ -642,7 +713,14 @@ var bubbleStart = time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
 // output waits for no disk (takeOutput).
 func bubble(t *testing.T, f func(t *testing.T)) {
 	t.Helper()
+	bubbleWithin(t, bubbleLate, f)
+}
+
+// bubbleWithin is bubble with a limit of its own in place of bubbleLate.
+func bubbleWithin(t *testing.T, limit time.Duration, f func(t *testing.T)) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
+		bubbles.Store(t, true)
 		time.Sleep(time.Until(bubbleStart))
 		quit, done := make(chan struct{}), make(chan struct{})
 		began := time.Now()
@@ -661,16 +739,23 @@ func bubble(t *testing.T, f func(t *testing.T)) {
 		}()
 		// This cleanup is the first, so it runs after all of f's.
 		t.Cleanup(func() {
+			bubbles.Delete(t)
 			close(quit)
 			<-done
 			look()
-			late, at := fellBehind(marks, func(from, to time.Duration) time.Duration { return busyFor(t, from, to) })
-			if late >= bubbleLate {
+			late, at := fellBehind(marks, limit, func(from, to time.Duration) time.Duration { return busyFor(t, from, to) })
+			if late >= limit {
 				t.Errorf("%v into the test, its goroutines were %v behind the bubble's clock, as they computed or were in system calls for longer than it went on; want less than %v",
-					at, late, bubbleLate)
+					at, late, limit)
 			}
 			if d := time.Since(began); d >= bubbleWatched {
 				t.Errorf("the bubble's clock went %v; bubble watches %v of it", d, bubbleWatched)
+			}
+			if t.Failed() {
+				// What the bridge still waits for comes to its end: synctest ends the
+				// whole process, and every other test with it, for a goroutine that is
+				// left over.
+				time.Sleep(time.Minute)
 			}
 		})
 		f(t)
@@ -682,6 +767,30 @@ func bubble(t *testing.T, f func(t *testing.T)) {
 func runInBubble(t *testing.T, name string, f func(t *testing.T)) {
 	t.Helper()
 	t.Run(name, func(t *testing.T) { bubble(t, f) })
+}
+
+// TestALimitInABubbleCountsSystemCalls holds that the time after a moment, by
+// which the tests in a bubble hold the bridge to its limits, has in it a system
+// call, in which the bubble's clock stands still, as well as a wait. A stop of
+// the host under the call takes the call's time from the test, which then tries
+// again.
+func TestALimitInABubbleCountsSystemCalls(t *testing.T) {
+	const wait, call, limit = 50 * time.Millisecond, 60 * time.Millisecond, 90 * time.Millisecond
+	bubble(t, func(t *testing.T) {
+		var took []time.Duration
+		for range 5 {
+			from := momentNow()
+			time.Sleep(wait)
+			sleepThread(call)
+			_, over := tookOver(t, from, limit)
+			took = append(took, momentNow().after(t, from))
+			if over && took[len(took)-1] >= limit {
+				return
+			}
+			time.Sleep(time.Second) // the bubble's clock makes up for the call
+		}
+		t.Fatalf("a wait of %v and a system call of %v took %v, each time; want more than %v", wait, call, took, limit)
+	})
 }
 
 // TestTheWitnessKnowsWhatARunnableThreadLacks holds what the witness makes of a
@@ -708,7 +817,7 @@ func TestTheWitnessKnowsWhatARunnableThreadLacks(t *testing.T) {
 			at := time.Second
 			look := func(last time.Duration, slept int) time.Duration {
 				h.showThread(t, 0, "R", "running", ran, 0, slept)
-				_, lacked := h.since(h.read(), last, at)
+				_, lacked := h.since(h.mustRead(t), last, at)
 				return lacked
 			}
 			look(at, 0)
@@ -740,7 +849,7 @@ func TestALookThatIsStuckHoldsUpNoOther(t *testing.T) {
 	stuck := make(chan struct{})
 	go func() {
 		defer close(stuck)
-		h.look() // it waits for what the pipe gives
+		_ = h.look() // it waits for what the pipe gives
 	}()
 	var pipe *os.File
 	for pipe == nil { // the pipe has no reader until the look is at it
@@ -751,7 +860,9 @@ func TestALookThatIsStuckHoldsUpNoOther(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.it.showThread(t, 0, "S", "202", 3*time.Second, 0, 0)
-	h.look()
+	if err := h.look(); err != nil {
+		t.Fatal(err)
+	}
 	want := []witnessLooked{{h.last, 3 * time.Second}}
 	if !slices.Equal(h.looks, want) {
 		t.Fatalf("with one look stuck, the looks that count are %v, want the later one, %v", h.looks, want)
@@ -833,13 +944,13 @@ func TestTheWitnessTakesAPageInForTheHosts(t *testing.T) {
 				show(i, sleeps)
 			}
 			at := time.Second
-			h.since(h.read(), at, at)
+			h.since(h.mustRead(t), at, at)
 			var pageIns []span
 			for k := range tc.threads[0] {
 				for i, sights := range tc.threads {
 					show(i, sights[k])
 				}
-				more, _ := h.since(h.read(), at, at+witnessLook)
+				more, _ := h.since(h.mustRead(t), at, at+witnessLook)
 				at += witnessLook
 				pageIns = append(pageIns, more...)
 			}
@@ -851,10 +962,10 @@ func TestTheWitnessTakesAPageInForTheHosts(t *testing.T) {
 }
 
 // TestTheHostsShareCountsATimeOnce holds how the witness adds up what it saw
-// in 400 ms: stops of several CPUs, and a wait for one that stands still, count
-// once; a thread that waits while the process runs on all of its CPUs waits for
-// the process; and in a bubble a CPU's stop counts only while the process uses
-// that CPU.
+// in 400 ms: stops of several CPUs, a wait for one that stands still, and the
+// test's own wait for the witness, count once; a thread that waits while the
+// process runs on all of its CPUs waits for the process; and in a bubble a CPU's
+// stop counts only while the process uses that CPU.
 func TestTheHostsShareCountsATimeOnce(t *testing.T) {
 	ms := func(from, to int) span {
 		return span{time.Duration(from) * time.Millisecond, time.Duration(to) * time.Millisecond}
@@ -865,6 +976,7 @@ func TestTheHostsShareCountsATimeOnce(t *testing.T) {
 		name          string
 		one, other    cpuSeen
 		stops, waits  []span
+		asked         []span
 		ran           time.Duration // of the process, on each of its CPUs
 		want, bubbled time.Duration
 	}{
@@ -878,12 +990,14 @@ func TestTheHostsShareCountsATimeOnce(t *testing.T) {
 		{name: "a thread waits while the process has the CPUs", waits: []span{ms(0, 400)}, ran: 390 * time.Millisecond, want: 10 * time.Millisecond, bubbled: 10 * time.Millisecond},
 		{name: "a heartbeat is late while the process has the CPUs", one: cpuSeen{stops: []span{ms(0, 400)}, used: always}, ran: 390 * time.Millisecond, want: 10 * time.Millisecond, bubbled: 10 * time.Millisecond},
 		{name: "a CPU stands still while the process has the other three of four", one: cpuSeen{stops: []span{ms(0, 400)}, used: always}, ran: 300 * time.Millisecond, want: 100 * time.Millisecond, bubbled: 100 * time.Millisecond},
+		{name: "the test waits for the witness, and a thread for a CPU in a part of that", asked: []span{ms(100, 200)}, waits: []span{ms(50, 150)}, want: 150 * time.Millisecond, bubbled: 150 * time.Millisecond},
+		{name: "the test waits for the witness while the process has the CPUs", asked: []span{ms(0, 400)}, ran: 390 * time.Millisecond, want: 10 * time.Millisecond, bubbled: 10 * time.Millisecond},
 		{name: "a thread waits for a page while the process has the CPUs", stops: []span{ms(0, 400)}, ran: 390 * time.Millisecond, want: 10 * time.Millisecond, bubbled: 10 * time.Millisecond},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.one.woke, tc.other.woke = end, end
 			h := &hostSeen{
-				cpus: map[int]*cpuSeen{0: &tc.one, 1: &tc.other}, stops: tc.stops, waits: tc.waits,
+				cpus: map[int]*cpuSeen{0: &tc.one, 1: &tc.other}, stops: tc.stops, waits: tc.waits, asked: tc.asked,
 				looks: []witnessLooked{{}, {end, tc.ran * time.Duration(runtime.NumCPU())}},
 			}
 			if got, bubbled := h.took(0, end, false), h.took(0, end, true); got != tc.want || bubbled != tc.bubbled {
@@ -915,7 +1029,8 @@ func TestFellBehindAddsUpWhatEachBeatIsLate(t *testing.T) {
 		{"150 ms in each beat, ten times", every(1, 10, 150*ms), 1300 * ms},
 		{"25 ms in each beat, for 2 s", every(1, 100, 25*ms), 500 * ms},
 		{"200 ms in one beat", every(50, 50, 200*ms), 180 * ms},
-		{"100 ms in every 50th beat, for a minute: less than bubbleLate", every(50, 3000, 100*ms), 0},
+		{"120 ms in one beat, which the call mix can still make up", every(50, 50, 120*ms), 100 * ms},
+		{"100 ms in every 50th beat, for a minute: less than beatLate", every(50, 3000, 100*ms), 0},
 		{"a stop of the host for 45 s", []beat{{}, {host: 45 * time.Second}, {}}, 0},
 		{"25 ms in each beat for 2 s, right after such a stop", append([]beat{{host: 45 * time.Second}}, every(1, 100, 25*ms)...), 500 * ms},
 		{"25 ms in each beat for 2 s, a second after such a stop", append(append([]beat{{host: 45 * time.Second}}, every(51, 50, 0)...), every(1, 100, 25*ms)...), 500 * ms},
@@ -927,7 +1042,7 @@ func TestFellBehindAddsUpWhatEachBeatIsLate(t *testing.T) {
 			stops = append(stops, [2]time.Duration{from, from + b.host})
 			marks = append(marks, bubbleMark{at: time.Duration(i+1) * bubbleSlice, host: from + b.host + b.own})
 		}
-		got, _ := fellBehind(marks, func(from, to time.Duration) time.Duration {
+		got, _ := fellBehind(marks, beatLate, func(from, to time.Duration) time.Duration {
 			own := to - from
 			for _, s := range stops {
 				own -= max(0, min(s[1], to)-max(s[0], from))

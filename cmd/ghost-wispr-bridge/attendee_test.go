@@ -270,7 +270,7 @@ func TestDeleteDataRetriesUntilAttendeeAccepts(t *testing.T) {
 		runInBubble(t, end.name, func(t *testing.T) {
 			ln := memnet.Listen()
 			f := newFakeAttendeeServerOn(t, memServer(ln))
-			began := time.Now()
+			began, from := time.Now(), momentNow()
 			var tries []time.Duration // the handler's, read once DeleteData returned
 			f.on(http.MethodPost, "/bots/bot_1/delete_data", func(w http.ResponseWriter, r *http.Request) {
 				tries = append(tries, time.Since(began))
@@ -289,6 +289,9 @@ func TestDeleteDataRetriesUntilAttendeeAccepts(t *testing.T) {
 			}
 			if want := []time.Duration{0, 5 * time.Second, 10 * time.Second}; !slices.Equal(tries, want) {
 				t.Fatalf("Attendee got delete_data at %v, want it at %v", tries, want)
+			}
+			if own := momentNow().after(t, from) - 12*time.Second; own >= 200*time.Millisecond {
+				t.Fatalf("DeleteData's three tries computed or were in system calls for %v; want less than 200ms", own)
 			}
 		})
 	}
@@ -452,17 +455,41 @@ func TestTheAttendeeClientPostsChatAndLeave(t *testing.T) {
 }
 
 // TestTheAttendeeClientReachesAttendeeOnASocket holds that the client as the
-// bridge makes it, with its own transport, reads a bot from a server on a
-// socket. Every other test of the client gives it another transport.
+// bridge makes it, with its own transport, gets each kind of request to a server
+// on a socket, whole, and its answer back. Every other test of the client gives
+// it another transport.
 func TestTheAttendeeClientReachesAttendeeOnASocket(t *testing.T) {
 	f := newFakeAttendeeServer(t)
 	f.on(http.MethodGet, "/bots/bot_1", attendeeTestReply(http.StatusOK, attendeeTestBotJSON("bot_1", "joining")))
+	f.on(http.MethodPost, "/bots/bot_1/send_chat_message", attendeeTestReply(http.StatusOK, "{}"))
+	f.on(http.MethodPost, "/bots/bot_1/delete_data", attendeeTestReply(http.StatusOK, "{}"))
+	f.on(http.MethodDelete, "/bots/bot_1", attendeeTestReply(http.StatusOK, "{}"))
 	c := newAttendeeClient(f.srv.URL, attendeeTestKey)
 	var got bot
-	var err error
-	clockUnstopped(t, func() { got, err = c.Bot(t.Context(), "bot_1") })
-	if err != nil || got.ID != "bot_1" || got.State != "joining" {
-		t.Fatalf("Bot = %+v, %v; want bot_1, joining", got, err)
+	for _, tc := range []struct {
+		name, method, path, body string
+		call                     func(ctx context.Context) error
+	}{
+		{"Bot", http.MethodGet, "/bots/bot_1", "", func(ctx context.Context) (err error) { got, err = c.Bot(ctx, "bot_1"); return err }},
+		{"Chat", http.MethodPost, "/bots/bot_1/send_chat_message", `{"message":"hello"}`, func(ctx context.Context) error { return c.Chat(ctx, "bot_1", "hello") }},
+		{"DeleteData", http.MethodPost, "/bots/bot_1/delete_data", "", func(ctx context.Context) error { return c.DeleteData(ctx, "bot_1") }},
+		{"Remove", http.MethodDelete, "/bots/bot_1", "", func(ctx context.Context) error { return c.Remove(ctx, "bot_1") }},
+	} {
+		// DeleteData tries again until its context ends.
+		clockUnstopped(t, func() {
+			ctx, cancel := context.WithTimeout(t.Context(), clockWaitLimit)
+			defer cancel()
+			if err := tc.call(ctx); err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+		})
+		calls := f.calls(tc.method, tc.path)
+		if len(calls) == 0 || string(calls[0].Body) != tc.body {
+			t.Fatalf("%s: Attendee got %+v, want a %s of %s with the body %q", tc.name, calls, tc.method, tc.path, tc.body)
+		}
+	}
+	if got.ID != "bot_1" || got.State != "joining" {
+		t.Fatalf("Bot = %+v; want bot_1, joining", got)
 	}
 }
 

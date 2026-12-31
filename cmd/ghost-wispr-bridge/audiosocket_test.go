@@ -15,7 +15,6 @@ import (
 	"io"
 	"log/slog"
 	"math/big"
-	"net"
 	"net/http"
 	"slices"
 	"testing"
@@ -38,10 +37,6 @@ const (
 )
 
 var audiosocketNow = time.Date(2026, 12, 1, 17, 0, 0, 0, time.UTC)
-
-// audiosocketInTime is the end of a slot that a send at audiosocketNow meets:
-// far enough that no stop of the host brings it on.
-var audiosocketInTime = audiosocketNow.Add(time.Minute)
 
 // audiosocketPEM makes a certificate for localhost, as the program's CA gives
 // the bridge, with its key, and the pool that trusts it, as Attendee's worker
@@ -120,18 +115,11 @@ func audiosocketServe(t *testing.T, sock *audioSocket, more ...*audioSocket) aud
 }
 
 // audiosocketDial opens the socket as Attendee's bot does: wss to localhost,
-// checking the certificate, with no Origin. The test's end closes the
-// in-memory connection under it, whatever still waits on it.
+// checking the certificate, with no Origin.
 func audiosocketDial(t *testing.T, s audiosocketServer, path string) (*websocket.Conn, *http.Response, error) {
 	t.Helper()
 	d := websocket.Dialer{
-		NetDialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			conn, err := s.ln.Dial(ctx, network, addr)
-			if err == nil {
-				t.Cleanup(func() { _ = conn.Close() })
-			}
-			return conn, err
-		},
+		NetDialContext:  peerDial(t, s.ln),
 		TLSClientConfig: &tls.Config{RootCAs: s.pool, ServerName: "localhost", MinVersion: tls.VersionTLS12},
 	}
 	var conn *websocket.Conn
@@ -190,13 +178,21 @@ func audiosocketReads(conn *websocket.Conn) <-chan audiosocketMessage {
 	return reads
 }
 
-// audiosocketWrite writes a message as the bot, and fails the test when the
-// bridge does not read it.
+// audiosocketSend sends pcm to the bot as the bridge does, in a slot that ends
+// 2 s from now, and fails the test when that takes longer.
+func audiosocketSend(t *testing.T, sock *audioSocket, pcm []int16) (err error) {
+	t.Helper()
+	const slot = 2 * time.Second
+	clockDo(t, slot, func() { err = sock.SendBotOutput(pcm, audiosocketNow.Add(slot)) }, "a send to the bot")
+	return err
+}
+
+// audiosocketWrite writes a message as the bot, which does not wait until the
+// bridge reads it (sendBuffer).
 func audiosocketWrite(t *testing.T, conn *websocket.Conn, kind int, data string) {
 	t.Helper()
-	_ = conn.SetWriteDeadline(time.Now().Add(clockWaitLimit))
 	if err := conn.WriteMessage(kind, []byte(data)); err != nil {
-		t.Fatalf("the bridge did not read the bot's message %.60q: %v", data, err)
+		t.Fatalf("write the bot's message %.60q: %v", data, err)
 	}
 }
 
@@ -233,7 +229,7 @@ func TestTheBridgeSendsOnlyAudioOnTheSocket(t *testing.T) {
 
 		frames := [][]int16{audiosocketRamp(480, 1), audiosocketRamp(480, -9000), make([]int16, 480)}
 		for i, f := range frames {
-			if err := sock.SendBotOutput(f, audiosocketInTime); err != nil {
+			if err := audiosocketSend(t, sock, f); err != nil {
 				t.Fatalf("SendBotOutput %d: %v", i, err)
 			}
 		}
@@ -242,17 +238,13 @@ func TestTheBridgeSendsOnlyAudioOnTheSocket(t *testing.T) {
 		// quiet for 300 ms.
 		var got []audiosocketMessage
 		for quiet := false; !quiet; {
-			wait := clockWaitLimit
-			if len(got) >= len(frames) {
-				wait = 300 * time.Millisecond
-			}
 			select {
 			case m := <-reads:
 				if m.err != nil {
 					t.Fatalf("read from the bridge: %v", m.err)
 				}
 				got = append(got, m)
-			case <-time.After(wait):
+			case <-time.After(300 * time.Millisecond):
 				quiet = true
 			}
 		}
@@ -344,7 +336,7 @@ func TestTheAudioSocketTakesOnlyARegisteredBotsSecret(t *testing.T) {
 		}
 		clockWaitFor(t, sock.Connected, "Connected after the connection")
 		audiosocketReads(conn)
-		if err := sock.SendBotOutput(make([]int16, 480), audiosocketInTime); err != nil {
+		if err := audiosocketSend(t, sock, make([]int16, 480)); err != nil {
 			t.Errorf("SendBotOutput on the connection: %v", err)
 		}
 		_ = conn.Close()
@@ -375,7 +367,7 @@ func TestASendWhoseDeadlineHasPassedLeavesTheSocketOpen(t *testing.T) {
 			}
 		}
 		inTime := audiosocketRamp(480, -9000)
-		if err := sock.SendBotOutput(inTime, audiosocketInTime); err != nil {
+		if err := audiosocketSend(t, sock, inTime); err != nil {
 			t.Fatalf("the send in time after the late ones: %v; want the connection still open", err)
 		}
 
@@ -423,7 +415,7 @@ func TestASendToABotThatReadsNothingEndsAtItsDeadline(t *testing.T) {
 		srv := memServer(ln)(sock)
 		srv.Start()
 		t.Cleanup(srv.Close)
-		d := websocket.Dialer{NetDialContext: ln.Dial}
+		d := websocket.Dialer{NetDialContext: peerDial(t, ln)}
 		conn, _, err := d.Dial("ws://localhost"+audioSocketPath+audiosocketSecret1, nil)
 		if err != nil {
 			t.Fatalf("dial the registered bot's socket: %v", err)

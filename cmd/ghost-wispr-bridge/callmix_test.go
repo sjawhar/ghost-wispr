@@ -330,54 +330,44 @@ func TestTheCallMixDoesNotWaitOnALoopHeld5sByAChatPost(t *testing.T) {
 		// consent notice, a join posts the next one at once.
 		r.stepTo(r.clk.Now().Add(noticeWindow + time.Second))
 		start := r.clk.Now()
-		held, released := make(chan time.Time, 1), make(chan time.Time, 1)
+		held, released := make(chan moment, 1), make(chan moment, 1)
 		r.api.fail(func(a *fakeAttendee) {
 			a.chatHold = func(ctx context.Context) {
-				held <- time.Now()
+				held <- momentNow()
 				<-ctx.Done()
-				released <- time.Now()
+				released <- momentNow()
 			}
 		})
 		r.participant("spaces/s/devices/p1", "Person One")
-		var heldAt time.Time
-		select {
-		case heldAt = <-held:
-		case <-time.After(clockWaitLimit):
-			t.Fatal("the join's consent notice was not posted")
-		}
+		heldAt := clockRecv(t, held, clockWaitLimit, "the join's consent notice")
 
 		// 10 s and one message of the call mix, timed on the bridge's clock from
 		// start; the first 5 s of it while the loop waits, a message every 10 ms.
 		const messages = 1001
 		for i := range messages {
 			if i < 500 {
-				time.Sleep(time.Until(heldAt.Add(time.Duration(i) * 10 * time.Millisecond)))
+				time.Sleep(time.Until(heldAt.at.Add(time.Duration(i) * 10 * time.Millisecond)))
 			}
 			r.audio <- *mixChunk(r.nonce, 1, callMixSamples/2, start.Add(time.Duration(i)*10*time.Millisecond))
 		}
-		var releasedAt time.Time
-		select {
-		case releasedAt = <-released:
-		case <-time.After(clockWaitLimit):
-			t.Fatal("the held consent post did not end with its 5 s")
-		}
+		releasedAt := clockRecv(t, released, clockWaitLimit, "the held consent post to end with its 5 s")
 		r.sync()
 
 		// Each frame that came while the loop waited, between the hold's two ends.
-		times := []time.Time{heldAt}
+		times := []moment{heldAt}
 		for _, at := range r.side.mixTimes() {
-			if at.After(heldAt) && at.Before(releasedAt) {
+			if at.at.After(heldAt.at) && at.at.Before(releasedAt.at) {
 				times = append(times, at)
 			}
 		}
 		times = append(times, releasedAt)
 		var gap time.Duration
 		for i := 1; i < len(times); i++ {
-			gap = max(gap, times[i].Sub(times[i-1]))
+			gap = max(gap, times[i].after(t, times[i-1]))
 		}
 		if n := len(times) - 2; gap >= 250*time.Millisecond || n < 200 {
 			t.Fatalf("while the loop waited %v on a chat post, the Pi got %d frames of the call mix, the longest gap %v; want one every 20 ms, no gap of 250 ms",
-				releasedAt.Sub(heldAt), n, gap)
+				releasedAt.at.Sub(heldAt.at), n, gap)
 		}
 
 		// The send of the last message returns once it is in the audio queue;
@@ -457,7 +447,7 @@ func TestSilenceFramesAreNotAttendeesAudioToTheRateCount(t *testing.T) {
 	feed(t0, time.Second)
 	h.clk.Advance(time.Second)
 	for range 475 { // 9.5 s of beats
-		h.clk.Advance(callMixBeat)
+		h.clk.Advance(20 * time.Millisecond)
 		h.b.mix.beat()
 	}
 	silent := 0
@@ -500,11 +490,12 @@ func TestTheBeatMakesUpTheBeatsItMissed(t *testing.T) {
 		after time.Duration
 		sent  int
 	}{
-		{time.Second, 1},      // Attendee's audio stopped long ago: quiet from now
-		{callMixBeat, 1},      // the next beat on time
-		{5 * callMixBeat, 5},  // four beats missed: this one makes them up
-		{15 * callMixBeat, 1}, // a 300 ms stall: no burst, the beat starts again
-		{callMixBeat, 1},      // on time again
+		{time.Second, 1},            // Attendee's audio stopped long ago: quiet from now
+		{20 * time.Millisecond, 1},  // the next beat on time
+		{100 * time.Millisecond, 5}, // four beats missed: this one makes them up
+		{140 * time.Millisecond, 1}, // six missed, more than it makes up: no burst, the beat starts again
+		{300 * time.Millisecond, 1}, // the same for a longer stall
+		{20 * time.Millisecond, 1},  // on time again
 	} {
 		before := silent()
 		h.clk.Advance(step.after)

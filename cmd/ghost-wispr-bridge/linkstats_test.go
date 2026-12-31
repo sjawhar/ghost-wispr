@@ -26,24 +26,24 @@ import (
 type statsPi struct {
 	c      *linkConn
 	stop   func()
-	sentAt time.Time
+	sentAt moment
 
 	mu       sync.Mutex
 	frames   [call.StreamWisprChime + 1]int
-	mixAt    []time.Time
+	mixAt    []moment
 	controls map[string]int
 	pongs    map[uint64]bool
 	hellos   []call.Hello
-	helloAt  time.Time
-	pongAt   time.Time
+	helloAt  moment
+	pongAt   moment
 	states   []string
 }
 
 func serveStatsPi(t *testing.T, c *linkConn) *statsPi {
 	t.Helper()
 	p := &statsPi{c: c, controls: map[string]int{}, pongs: map[uint64]bool{}}
+	p.sentAt = momentNow() // before the send, which can wait until the bridge reads it
 	c.send(t, call.Control{Type: call.TypeHello, Hello: linkPiHello(call.BuildRelease, 1)})
-	p.sentAt = time.Now()
 	p.stop = c.keepAlive()
 	t.Cleanup(p.stop)
 	go func() {
@@ -52,7 +52,7 @@ func serveStatsPi(t *testing.T, c *linkConn) *statsPi {
 			if err != nil {
 				return
 			}
-			at := time.Now()
+			at := momentNow()
 			p.mu.Lock()
 			if kind == websocket.BinaryMessage {
 				var f call.Frame
@@ -67,12 +67,12 @@ func serveStatsPi(t *testing.T, c *linkConn) *statsPi {
 				switch ctrl.Type {
 				case call.TypePong:
 					p.pongs[ctrl.Pong.Seq] = true
-					if p.pongAt.IsZero() {
+					if p.pongAt.at.IsZero() {
 						p.pongAt = at
 					}
 				case call.TypeHello:
 					p.hellos = append(p.hellos, *ctrl.Hello)
-					if p.helloAt.IsZero() {
+					if p.helloAt.at.IsZero() {
 						p.helloAt = at
 					}
 				case call.TypeCall:
@@ -87,7 +87,7 @@ func serveStatsPi(t *testing.T, c *linkConn) *statsPi {
 
 // bridgeHellos gives the bridge's hellos on this connection, and when the
 // first one and the first pong came; zero for none.
-func (p *statsPi) bridgeHellos() (hellos []call.Hello, helloAt, pongAt time.Time) {
+func (p *statsPi) bridgeHellos() (hellos []call.Hello, helloAt, pongAt moment) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return slices.Clone(p.hellos), p.helloAt, p.pongAt
@@ -107,7 +107,7 @@ func (p *statsPi) framesOf(stream uint8) int {
 }
 
 // mixTimes gives the time each call-mix frame came.
-func (p *statsPi) mixTimes() []time.Time {
+func (p *statsPi) mixTimes() []moment {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return slices.Clone(p.mixAt)
@@ -252,6 +252,7 @@ func (r *statsRig) send(stream uint8, shift time.Duration, delays ...time.Durati
 		if err := r.side.c.write(websocket.BinaryMessage, call.AppendFrame(nil, f)); err != nil {
 			r.t.Fatalf("the Pi's write of a frame of stream %d: %v", stream, err)
 		}
+		time.Sleep(time.Millisecond) // the work for thousands of frames is not one moment of the bubble's clock
 	}
 	r.sync()
 }

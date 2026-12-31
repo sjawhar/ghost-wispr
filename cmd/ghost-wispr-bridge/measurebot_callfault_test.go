@@ -648,7 +648,7 @@ func measurePipeBot(t *testing.T, sock *audioSocket, path string) {
 	ln := memnet.Listen()
 	srv := &http.Server{Handler: sock, ReadHeaderTimeout: clockWaitLimit}
 	go func() { _ = srv.Serve(ln) }()
-	d := websocket.Dialer{NetDialContext: ln.Dial, HandshakeTimeout: clockWaitLimit}
+	d := websocket.Dialer{NetDialContext: peerDial(t, ln), HandshakeTimeout: clockWaitLimit}
 	conn, resp, err := d.Dial("ws://measure.test"+path, nil)
 	if err != nil {
 		t.Fatalf("connect the bot that reads nothing: %v", err)
@@ -695,11 +695,7 @@ func TestTheMeasuringBotsWaitsHoldTheirTimeWhenTheClockMoves(t *testing.T) {
 		ctx, stop := m.untilEnd(t.Context())
 		defer stop()
 		clk.Advance(end.Sub(clk.Now()))
-		select {
-		case <-ctx.Done():
-		case <-time.After(clockWaitLimit):
-			t.Fatalf("the end-time context did not end at the end time %v, with the clock there", end)
-		}
+		clockRecv(t, ctx.Done(), clockWaitLimit, "the end-time context to end at %v, with the clock there", end)
 	})
 
 	t.Run("a sleep ends at its time", func(t *testing.T) {
@@ -708,13 +704,8 @@ func TestTheMeasuringBotsWaitsHoldTheirTimeWhenTheClockMoves(t *testing.T) {
 		go func() { woke <- sleepUntil(t.Context(), &steppingClock{fakeClock: clk, step: time.Second}, end) }()
 		clockWaitFor(t, func() bool { _, ok := clk.Next(); return ok }, "the sleep's wait")
 		clk.Advance(end.Sub(clk.Now()))
-		select {
-		case ok := <-woke:
-			if !ok {
-				t.Fatal("the sleep ended without its time")
-			}
-		case <-time.After(clockWaitLimit):
-			t.Fatalf("the sleep for %v did not end with the clock there", end)
+		if !clockRecv(t, woke, clockWaitLimit, "the sleep to end at %v, with the clock there", end) {
+			t.Fatal("the sleep ended without its time")
 		}
 	})
 }
@@ -841,9 +832,9 @@ func TestTheMeasuringBotKeepsTimeWhileEachStepBlocks(t *testing.T) {
 	// own call timeout, seconds later, is not bounded by the end time.
 	leaveAt := func(t *testing.T, api *fakeAttendee, end time.Time) {
 		t.Helper()
-		began := time.Now()
+		began := momentNow()
 		clockWaitFor(t, func() bool { return len(api.callsOf("Leave")) > 0 }, "the leave at the end time, with the clock held there")
-		if took := time.Since(began); took > time.Second {
+		if took := momentNow().after(t, began); took > time.Second {
 			t.Fatalf("the leave came %v after the clock reached the end time: a step of the call is not bounded by the end time", took)
 		}
 		if left := api.callsOf("Leave"); len(left) != 1 || left[0].ID != id || !left[0].At.Equal(end) {
@@ -895,11 +886,7 @@ func TestTheMeasuringBotKeepsTimeWhileEachStepBlocks(t *testing.T) {
 					}, "the join read's return")
 				}
 			}
-			select {
-			case <-entered:
-			case <-time.After(clockWaitLimit):
-				t.Fatalf("the step did not begin at %v", from)
-			}
+			clockRecv(t, entered, clockWaitLimit, "the step to begin at %v", from)
 			clk.Advance(250 * time.Millisecond)
 			for clk.Now().Before(end) {
 				clk.Advance(50 * time.Millisecond)
@@ -927,11 +914,7 @@ func TestTheMeasuringBotKeepsTimeWhileEachStepBlocks(t *testing.T) {
 		for clk.Now().Before(seen) {
 			clk.Advance(time.Second)
 		}
-		select {
-		case <-spy.entered:
-		case <-time.After(clockWaitLimit):
-			t.Fatal("no write began at the join read's return")
-		}
+		clockRecv(t, spy.entered, clockWaitLimit, "a write to begin at the join read's return")
 		clk.Advance(end.Sub(clk.Now()))
 		leaveAt(t, api, end)
 		// The end time falls in the first slot, so that slot's write is

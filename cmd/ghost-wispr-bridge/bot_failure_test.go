@@ -97,15 +97,11 @@ func TestChatCheckLeaveIsNotDelayedByAStalledPoll(t *testing.T) {
 			b.botTick(ctx, b.bot, now)
 		}()
 		defer func() { cancel(); <-done }()
-		select {
-		case at := <-api.left:
-			// The poll stalls until its own limit, callLimit, ends it, and the
-			// bubble's clock shows that wait in full.
-			if d := at.Sub(now); d > 100*time.Millisecond {
-				t.Fatalf("leave came %v after the chat check deadline: the stalled poll held the loop", d)
-			}
-		case <-time.After(clockWaitLimit):
-			t.Fatal("the bot did not leave after its check failed")
+		// The poll stalls until its own limit, callLimit, ends it, and the
+		// bubble's clock shows that wait in full.
+		at := clockRecv(t, api.left, clockWaitLimit, "the bot to leave after its check failed")
+		if d := at.Sub(now); d > 100*time.Millisecond {
+			t.Fatalf("leave came %v after the chat check deadline: the stalled poll held the loop", d)
 		}
 	})
 }

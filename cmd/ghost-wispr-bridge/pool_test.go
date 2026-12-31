@@ -95,7 +95,23 @@ func newMemPoolServer(t *testing.T, count int64, setup ...func(*fakePoolServer))
 	})
 	pool := realPool(t, opts...)
 	pool.wait, pool.poll = fakePoolWait, time.Millisecond
-	return f, pool
+	return f, timedPool{pool, t}
+}
+
+// timedPool fails the test when a count change that the bound did not end took
+// longer than it on the machine's own clock.
+type timedPool struct {
+	poolAPI
+	t *testing.T
+}
+
+func (p timedPool) SetCount(ctx context.Context, n int64) error {
+	began := momentNow()
+	err := p.poolAPI.SetCount(ctx, n)
+	if took, over := tookOver(p.t, began, fakePoolWait); over && !errors.Is(err, errPoolChangePending) {
+		p.t.Errorf("SetCount gave %v after %v; its bound is %v", err, took, fakePoolWait)
+	}
+	return err
 }
 
 // fakePoolWait is the bound of a count change whose operation the fake

@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	stdlog "log"
@@ -24,6 +25,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -360,10 +362,14 @@ func (c *linkConn) pingEvery(d time.Duration, quit <-chan struct{}) {
 // next reads the bridge's next message.
 func (c *linkConn) next(t *testing.T) (int, []byte) {
 	t.Helper()
+	began := momentNow()
 	_ = c.ws.SetReadDeadline(time.Now().Add(clockWaitLimit))
 	kind, data, err := c.ws.ReadMessage()
 	if err != nil {
 		t.Fatalf("the Pi's read of the bridge's next message: %v", err)
+	}
+	if took, over := tookOver(t, began, clockWaitLimit); over {
+		t.Fatalf("the bridge's next message came after %v, want it within %v", took, clockWaitLimit)
 	}
 	return kind, data
 }
@@ -552,7 +558,8 @@ func TestTheBridgeDialsWithATokenForThePublicURL(t *testing.T) {
 	bubble(t, func(t *testing.T) {
 		m := startMemLink(t)
 		env := mainTestEnv()
-		env["BRIDGE_PI_ADDRESS"] = m.pi.addr()
+		const address = "memnet:8443" // not the port that the bridge takes when it is given none
+		env["BRIDGE_PI_ADDRESS"] = address
 		s, err := settingsFromEnv(mainGetenv(env))
 		if err != nil {
 			t.Fatalf("settingsFromEnv: %v", err)
@@ -561,6 +568,7 @@ func TestTheBridgeDialsWithATokenForThePublicURL(t *testing.T) {
 		clk := newFakeClock(botT0)
 		l := newLinkClient(&s, m.pi.ca.roots, clk, newLogger(io.Discard, "bridge", slog.LevelDebug))
 		m.join(l)
+		l.pi.netDial = dialOnly(m.relay.ln, address)
 		runLink(t, l)
 
 		first := m.pi.next(t)
@@ -617,7 +625,7 @@ func TestTheLinkDialsThePiOnASocketWithTheNetworksDialAndTheSharedClient(t *test
 			return true
 		}
 		if _, waiting := clk.Next(); waiting {
-			clk.Advance(linkRetry) // the dial before it failed, perhaps in a stop of the host
+			clk.Advance(time.Second) // the dial before it failed, perhaps in a stop of the host
 		}
 		return false
 	}, "a link-up on a socket")
@@ -808,14 +816,18 @@ func TestTheLinkReadsAtMost64KiB(t *testing.T) {
 
 		// The bridge reads the frame's length first, and closes with the rest of
 		// the message unread: the Pi writes it from a goroutine, whose error is
-		// the case, not a failure. The close itself says that the message ended
-		// the link.
+		// the case, not a failure. The link ends sooner than the Pi's silence would
+		// end it, so the message did.
+		began := momentNow()
 		go func() { _ = c.write(websocket.TextMessage, bytes.Repeat([]byte{' '}, 64<<10+1)) }()
 		_ = c.ws.SetReadDeadline(time.Now().Add(clockWaitLimit))
 		if _, data, err := c.ws.ReadMessage(); !websocket.IsCloseError(err, websocket.CloseMessageTooBig) {
 			t.Fatalf("after a message of 64 KiB and 1 byte the Pi read %q, %v; want the close 1009", data, err)
 		}
 		clockWaitFor(t, func() bool { return !l.Up() }, "the link down after a message over 64 KiB")
+		if took := momentNow().after(t, began); took >= 700*time.Millisecond {
+			t.Fatalf("the link was down %v after a message over 64 KiB; want it at once, before the 750 ms of the Pi's silence", took)
+		}
 	})
 }
 
@@ -860,9 +872,9 @@ func TestADeadLinkCountsDownWithin750ms(t *testing.T) {
 		if !l.Up() {
 			t.Fatal("the link went down while the Pi pinged every 100 ms")
 		}
-		last := time.Now()
+		last := momentNow()
 		clockWaitFor(t, func() bool { return !l.Up() }, "the link down after the Pi's silence")
-		silence := time.Since(last)
+		silence := momentNow().after(t, last)
 		if silence < 700*time.Millisecond || silence > 1500*time.Millisecond {
 			t.Fatalf("the link went down %v after the Pi's last message, want 750 ms", silence)
 		}
@@ -906,11 +918,11 @@ func TestADeadLinkCountsDownWithin750ms(t *testing.T) {
 		}
 
 		m.relay.freeze()
-		frozen := time.Now()
+		frozen := momentNow()
 		clockWaitFor(t, func() bool { return !l.Up() }, "the link down after the Pi's connection died")
 		// The Pi's last message reached the bridge at most one ping, 100 ms,
 		// before the freeze.
-		if gone := time.Since(frozen); gone < 600*time.Millisecond || gone > 1500*time.Millisecond {
+		if gone := momentNow().after(t, frozen); gone < 600*time.Millisecond || gone > 1500*time.Millisecond {
 			t.Fatalf("the link went down %v after the Pi's connection died, want within 750 ms of its last message", gone)
 		}
 		linkWaitDownLine(t, logs)
@@ -924,6 +936,45 @@ func linkWaitDownLine(t *testing.T, logs *botLogs) {
 	clockWaitFor(t, func() bool {
 		return slices.ContainsFunc(logs.messages(t), func(m string) bool { return strings.HasPrefix(m, "LINK down close=none") })
 	}, "the LINK down line")
+}
+
+// The bridge keeps at most 15 frames for a Pi that is slow to read, the newest
+// ones: 300 ms of the call mix, which is all that the Pi's jitter buffer holds.
+// The write that is under way holds one more.
+func TestTheSendQueueKeepsTheNewest15Frames(t *testing.T) {
+	bubble(t, func(t *testing.T) {
+		m := startMemLink(t)
+		l, _ := newTestLink(m.pi, m.md, newFakeClock(botT0))
+		m.joinDirect(l)
+		runLink(t, l)
+		c := m.pi.next(t)
+		c.send(t, call.Control{Type: call.TypeHello, Hello: linkPiHello(call.BuildRelease, 1)})
+		linkRecvHello(t, l)
+		if err := l.Send(linkBridgeHello()); err != nil {
+			t.Fatalf("Send(the bridge's hello): %v", err)
+		}
+		c.nextControl(t)
+
+		const last = 39
+		for seq := range uint32(last + 1) {
+			if err := l.SendAudio(l.Generation(), call.Frame{Stream: call.StreamCallMix, Seq: seq, PCM: make([]int16, callMixSamples)}); err != nil {
+				t.Fatalf("SendAudio of frame %d: %v", seq, err)
+			}
+			synctest.Wait() // the writer has the first by now
+		}
+		var got []uint32
+		for len(got) == 0 || got[len(got)-1] != last {
+			_, data := c.next(t)
+			var f call.Frame
+			if err := call.ParseFrame(data, &f); err != nil {
+				t.Fatalf("the bridge's message is no frame: %v", err)
+			}
+			got = append(got, f.Seq)
+		}
+		if want := []uint32{0, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39}; !slices.Equal(got, want) {
+			t.Fatalf("of frames 0 to %d the Pi, which read late, got %v; want %v", last, got, want)
+		}
+	})
 }
 
 // A write the link cannot finish ends the link, and the bridge logs why, by
@@ -990,7 +1041,7 @@ func TestALinkWriteFailureIsLoggedByItsClass(t *testing.T) {
 		if got["error"] != "status=none reason=timeout" || got["severity"] != "WARNING" {
 			t.Fatalf("the LINK-WRITE-FAILED line = %s, want severity WARNING and error status=none reason=timeout", line)
 		}
-		for _, w := range []string{"pipe", "i/o timeout", "write"} {
+		for _, w := range append(memNames(), "i/o timeout", "write") {
 			if strings.Contains(strings.ReplaceAll(line, "LINK-WRITE-FAILED", ""), w) {
 				t.Fatalf("the LINK-WRITE-FAILED line holds the error's text %q: %s", w, line)
 			}
@@ -1101,7 +1152,7 @@ func TestTheBridgeDialsAtOnceAfterAWriteThePiNeverTakes(t *testing.T) {
 		linkRecvHello(t, l)
 		stop := c.keepAlive() // the Pi still pings, and reads nothing
 		defer stop()
-		clk.Advance(linkRetry) // the next dial is due as soon as this link ends
+		clk.Advance(time.Second) // the next dial is due as soon as this link ends
 		if err := l.Send(linkBridgeHello()); err != nil {
 			t.Fatalf("Send(the bridge's hello): %v", err)
 		}
@@ -1158,6 +1209,55 @@ func TestAPiThatTakesNothingHoldsTheBridgesStopFor1s(t *testing.T) {
 			return err
 		})
 	})
+}
+
+// TestTheEndOfASocketIsAPlainClose holds what the bridge's end of a connection
+// (closeSocket) does to a socket, on loopback TCP: the in-memory network has
+// neither half of a connection nor a reset. The connection is closed both ways,
+// and a peer that has read everything reads its end, not a reset.
+func TestTheEndOfASocketIsAPlainClose(t *testing.T) {
+	cert, pool := audiosocketCert(t)
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{*cert}, MinVersion: tls.VersionTLS12})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	peers := make(chan net.Conn, 1)
+	go func() {
+		defer close(peers)
+		peer, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		_, _ = io.WriteString(peer, "x") // it does the handshake
+		peers <- peer
+	}()
+	conn, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{RootCAs: pool, ServerName: "localhost", MinVersion: tls.VersionTLS12})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	peer := clockRecv(t, peers, clockWaitLimit, "the peer's end of the connection")
+	if peer == nil {
+		t.Fatal("the peer took no connection")
+	}
+	defer func() { _ = peer.Close() }()
+	// Data that the bridge had not read would make the system reset the
+	// connection, whatever the bridge does.
+	if _, err := io.ReadFull(conn, make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+
+	closeSocket(conn)
+
+	if err := conn.NetConn().SetDeadline(time.Time{}); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("the bridge's end of the socket is open after its close (%v): a peer that sends on keeps it", err)
+	}
+	var end error
+	clockDo(t, clockWaitLimit, func() { _, end = peer.Read(make([]byte, 1)) }, "the end of the connection at the peer")
+	if !errors.Is(end, io.EOF) && !errors.Is(end, io.ErrUnexpectedEOF) {
+		t.Fatalf("the peer, which had read everything, read %v; want the connection's end", end)
+	}
 }
 
 // C2: the bridge answers each ping with a pong that echoes its seq and
@@ -1458,13 +1558,8 @@ func (r *linkBridge) run(t *testing.T) {
 	go func() { done <- runBridge(ctx, r.s, deps) }()
 	t.Cleanup(func() {
 		cancel()
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Errorf("runBridge: %v", err)
-			}
-		case <-time.After(clockWaitLimit):
-			t.Error("runBridge did not return after its context ended")
+		if err := clockRecv(t, done, clockWaitLimit, "runBridge to return after its context ended"); err != nil {
+			t.Errorf("runBridge: %v", err)
 		}
 	})
 }

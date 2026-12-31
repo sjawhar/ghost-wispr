@@ -288,7 +288,7 @@ func TestAFailedChatCheckLeavesWithin10sWhileACallStalls(t *testing.T) {
 			}()
 			held := 100 * time.Millisecond // the test looks every millisecond
 			if cal.writes != nil {
-				held += recordLimit
+				held += 2 * time.Second // the write's own limit
 			}
 			// step moves the clock one tick once the loop waits for it.
 			step := func() {

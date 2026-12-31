@@ -161,12 +161,15 @@ func (c *fakeClock) WaitCalls(t testing.TB, n int) {
 
 func clockWaitFor(t testing.TB, cond func() bool, format string, args ...any) {
 	t.Helper()
-	ran := clockRunning{last: time.Now()}
+	began, ran := momentNow(), clockRunning{last: time.Now()}
 	for !cond() {
 		if ran.time() > clockWaitLimit {
 			t.Fatalf("waited %v for "+format, append([]any{clockWaitLimit}, args...)...)
 		}
 		time.Sleep(time.Millisecond)
+	}
+	if took, over := tookOver(t, began, clockWaitLimit); over {
+		t.Fatalf("waited %v, more than %v, for "+format, append([]any{took, clockWaitLimit}, args...)...)
 	}
 }
 
@@ -190,13 +193,17 @@ func (c *clockRunning) time() time.Duration {
 
 // clockRecv gives what comes on ch, and the zero value once ch is closed. It
 // fails the test when nothing came while the process ran for limit
-// (clockRunning).
+// (clockRunning), and in a bubble also when what came took the bridge longer than
+// that (tookOver).
 func clockRecv[T any](t testing.TB, ch <-chan T, limit time.Duration, format string, args ...any) T {
 	t.Helper()
-	ran := clockRunning{last: time.Now()}
+	began, ran := momentNow(), clockRunning{last: time.Now()}
 	for {
 		select {
 		case v := <-ch:
+			if took, over := tookOver(t, began, limit); over {
+				t.Fatalf("waited %v, more than %v, for "+format, append([]any{took, limit}, args...)...)
+			}
 			return v
 		case <-time.After(5 * time.Millisecond):
 		}

@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"reflect"
 	"strings"
@@ -185,6 +186,24 @@ type mainAheadConn struct {
 
 func (c mainAheadConn) Read(p []byte) (int, error) { return c.r.Read(p) }
 
+// mainClientAddr is the client's address on the connections that a
+// mainAddrListener gives: the in-memory network's own is a word, and what must
+// not reach a log line is an address and a port.
+const mainClientAddr = "192.0.2.7:4431"
+
+type mainAddrListener struct{ net.Listener }
+
+func (l mainAddrListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	return mainAddrConn{conn}, err
+}
+
+type mainAddrConn struct{ net.Conn }
+
+func (mainAddrConn) RemoteAddr() net.Addr {
+	return net.TCPAddrFromAddrPort(netip.MustParseAddrPort(mainClientAddr))
+}
+
 // C9: net/http's own report of a failed TLS handshake, as Attendee's socket
 // client makes when it does not trust the certificate, is one marked line
 // that names the server and the failure's kind; nothing goes to the standard
@@ -199,7 +218,9 @@ func TestAServerFailureIsOneMarkedLine(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan error, 1)
 		sock := newAudioSocket([]byte(audiosocketKey), make(chan audioIn), time.Now)
-		go func() { done <- serveAudioSocket(ctx, ln, cert, sock, newLogger(logs, "bridge", slog.LevelDebug)) }()
+		go func() {
+			done <- serveAudioSocket(ctx, mainAddrListener{ln}, cert, sock, newLogger(logs, "bridge", slog.LevelDebug))
+		}()
 		defer func() {
 			cancel()
 			if err := <-done; err != nil {
@@ -207,7 +228,7 @@ func TestAServerFailureIsOneMarkedLine(t *testing.T) {
 			}
 		}()
 
-		conn, err := ln.Dial(t.Context(), "", "")
+		conn, err := peerDial(t, ln)(t.Context(), "", "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -233,7 +254,7 @@ func TestAServerFailureIsOneMarkedLine(t *testing.T) {
 		if line["message"] != "SERVER-ERROR server=audio_socket kind=tls_handshake" || loglineMark(line, "bridge") != nil {
 			t.Fatalf("the line = %s, want the bridge's marked SERVER-ERROR of the audio socket's TLS handshake (%v)", lines[0], loglineMark(line, "bridge"))
 		}
-		for _, word := range []string{conn.LocalAddr().String(), "tls:", "handshake error"} {
+		for _, word := range append(memNames(), "192.0.2.7", "4431", "tls:", "handshake error") {
 			if strings.Contains(lines[0], word) {
 				t.Fatalf("the line holds %q: %s", word, lines[0])
 			}
@@ -242,28 +263,19 @@ func TestAServerFailureIsOneMarkedLine(t *testing.T) {
 }
 
 // mainServeOn runs serve on ln and gives its address and a stop that ends
-// serve's context, waits for its return and gives how long the return took.
-// Inside a testing/synctest bubble, on an in-memory listener (memnet), that
-// time is the bubble's: a host that stops the process does not lengthen it.
-func mainServeOn(t *testing.T, ln net.Listener, serve func(ctx context.Context, ln net.Listener) error) (string, func() time.Duration) {
+// serve's context and waits for its return.
+func mainServeOn(t *testing.T, ln net.Listener, serve func(ctx context.Context, ln net.Listener) error) (string, func()) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 	done := make(chan error, 1)
 	go func() { done <- serve(ctx, ln) }()
-	return ln.Addr().String(), func() time.Duration {
+	return ln.Addr().String(), func() {
 		t.Helper()
-		begin := time.Now()
 		cancel()
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Errorf("serve: %v", err)
-			}
-		case <-time.After(clockWaitLimit):
-			t.Fatal("the server did not return after its context ended")
+		if err := clockRecv(t, done, clockWaitLimit, "the server to return after its context ended"); err != nil {
+			t.Errorf("serve: %v", err)
 		}
-		return time.Since(begin)
 	}
 }
 
@@ -285,7 +297,7 @@ func TestTheWebhookServerStopsWithTheService(t *testing.T) {
 		}
 		ln := memnet.Listen()
 		addr, stop := mainServeOn(t, ln, func(ctx context.Context, ln net.Listener) error { return serveWebhooks(ctx, ln, r, log) })
-		client := &http.Client{Transport: &http.Transport{DialContext: ln.Dial}}
+		client := &http.Client{Transport: &http.Transport{DialContext: peerDial(t, ln)}}
 		t.Cleanup(client.CloseIdleConnections)
 		answered := make(chan int, 1)
 		go func() {
@@ -308,16 +320,13 @@ func TestTheWebhookServerStopsWithTheService(t *testing.T) {
 			defer r.mu.Unlock()
 			return len(r.pending) == 1
 		}, "the webhook waiting on its delivery")
-		if d := stop(); d > 2*time.Second {
+		began := momentNow()
+		stop()
+		if d := momentNow().after(t, began); d > 2*time.Second {
 			t.Fatalf("the webhook server took %v to stop with a webhook waiting", d)
 		}
-		select {
-		case code := <-answered:
-			if code != http.StatusServiceUnavailable {
-				t.Fatalf("the waiting webhook got %d, want 503", code)
-			}
-		case <-time.After(clockWaitLimit):
-			t.Fatal("the waiting webhook got no answer after the service stopped")
+		if code := clockRecv(t, answered, 5*time.Second, "the waiting webhook's answer after the service stopped"); code != http.StatusServiceUnavailable {
+			t.Fatalf("the waiting webhook got %d, want 503", code)
 		}
 		if strings.Contains(logs.String(), "SERVER-SHUTDOWN-FAILED") {
 			t.Fatalf("the stop failed: %s", logs.String())
@@ -340,7 +349,7 @@ func TestAServerWhoseRequestNeverEndsIsGivenUpAfter5s(t *testing.T) {
 		})
 		ln := memnet.Listen()
 		_, stop := mainServeOn(t, ln, func(ctx context.Context, ln net.Listener) error { return serveWebhooks(ctx, ln, endless, log) })
-		conn, err := ln.Dial(t.Context(), "", "")
+		conn, err := peerDial(t, ln)(t.Context(), "", "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -354,7 +363,9 @@ func TestAServerWhoseRequestNeverEndsIsGivenUpAfter5s(t *testing.T) {
 		}
 		clockRecv(t, began, clockWaitLimit, "the request that never ends")
 		defer time.AfterFunc(clockWaitLimit-time.Second, end).Stop() // the end of a stop with no limit, before mainServeOn's
-		if took := stop(); took != 5*time.Second {
+		stopped := time.Now()
+		stop()
+		if took := time.Since(stopped); took != 5*time.Second {
 			t.Fatalf("the server with a request that never ends took %v to stop, want 5s", took)
 		}
 		if got := logs.String(); !strings.Contains(got, `"message":"SERVER-SHUTDOWN-FAILED"`) || !strings.Contains(got, `"server":"webhook"`) {
@@ -377,7 +388,7 @@ func TestEachServerWritesOnlyMarkedLines(t *testing.T) {
 		panics := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(sentinel) })
 		ln := memnet.Listen()
 		addr, stop := mainServeOn(t, ln, func(ctx context.Context, ln net.Listener) error { return serveWebhooks(ctx, ln, panics, log) })
-		client := &http.Client{Transport: &http.Transport{DialContext: ln.Dial}}
+		client := &http.Client{Transport: &http.Transport{DialContext: peerDial(t, ln)}}
 		t.Cleanup(client.CloseIdleConnections)
 		if resp, err := client.Post("http://"+addr+webhookPath, "application/json", strings.NewReader("{}")); err == nil {
 			_ = resp.Body.Close()
@@ -442,7 +453,7 @@ func TestEachServerGivesAClient10sForAHeader(t *testing.T) {
 				ln := memnet.Listen()
 				_, stop := mainServeOn(t, ln, func(ctx context.Context, ln net.Listener) error { return tc.serve(ctx, ln, cert) })
 				defer stop()
-				conn, err := ln.Dial(t.Context(), "", "")
+				conn, err := peerDial(t, ln)(t.Context(), "", "")
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -30,8 +30,7 @@ const (
 // test's clock and on the host's, its control type or "frame", and for a frame
 // its stream, its sequence and whether every sample is 0.
 type liveEntry struct {
-	at     time.Time
-	host   time.Duration
+	moment
 	typ    string
 	stream uint8
 	seq    uint32
@@ -75,7 +74,7 @@ func (p *livePi) serve() error {
 			if err != nil {
 				return
 			}
-			e := liveEntry{at: time.Now(), host: hostClock()}
+			e := liveEntry{moment: momentNow()}
 			if kind == websocket.BinaryMessage {
 				var f call.Frame
 				if call.ParseFrame(data, &f) != nil {
@@ -128,17 +127,16 @@ func (p *livePi) mix() []liveEntry {
 }
 
 // longestSilence gives the longest time with no message of the bridge from
-// its message at from until now, as the Pi would measure it, and when it
-// began. In a bubble the clock stands still while a goroutine computes or is
-// in a system call, so that time is added, less what the host took.
+// its message at from until now, as the Pi would measure it (moment.after), and
+// when it began.
 func (p *livePi) longestSilence(t *testing.T, from time.Time) (time.Duration, time.Time) {
 	t.Helper()
-	got := append(p.entries(), liveEntry{at: time.Now(), host: hostClock()})
+	got := append(p.entries(), liveEntry{moment: momentNow()})
 	got = got[slices.IndexFunc(got, func(e liveEntry) bool { return !e.at.Before(from) }):]
 	longest, at := time.Duration(0), from
 	for i, e := range got[1:] {
 		last := got[i]
-		if d := e.at.Sub(last.at) + busyFor(t, last.host, e.host); d > longest {
+		if d := e.after(t, last.moment); d > longest {
 			longest, at = d, last.at
 		}
 	}
@@ -157,6 +155,18 @@ func (p *livePi) mixFrames(from, to time.Time) (n, silent int) {
 		}
 	}
 	return n, silent
+}
+
+// lastAudio gives when the last frame of the call mix that is not silence came
+// within [from, to]; from's own moment for none.
+func (p *livePi) lastAudio(from, to time.Time) moment {
+	last := moment{}
+	for _, e := range p.mix() {
+		if !e.silent && !e.at.Before(from) && !e.at.After(to) {
+			last = e.moment
+		}
+	}
+	return last
 }
 
 // lagRelay is a relay between the bridge and the Pi, on the in-memory
@@ -377,12 +387,12 @@ func (r *liveRig) feed(d time.Duration) {
 // at 20 ms with silence frames, so the Pi never sees 250 ms with no message.
 // Here Attendee sends 1 s of audio, nothing for 2 s, then 1 s again.
 func TestTheCallMixKeepsItsCadenceThroughAGapInAttendeesAudio(t *testing.T) {
-	bubble(t, func(t *testing.T) {
+	bubbleWithin(t, beatLate, func(t *testing.T) {
 		r := startLiveRig(t)
 		r.feed(time.Second)
-		gapFrom := time.Now()
+		gapFrom := momentNow()
 		time.Sleep(2 * time.Second)
-		gapTo := time.Now()
+		gapTo := momentNow()
 		r.feed(time.Second)
 		end := time.Now()
 
@@ -391,15 +401,18 @@ func TestTheCallMixKeepsItsCadenceThroughAGapInAttendeesAudio(t *testing.T) {
 				d, at.Sub(r.checkAt))
 		}
 		// The gap less a margin each side for the audio and the frames in flight.
-		from, to := gapFrom.Add(200*time.Millisecond), gapTo.Add(-100*time.Millisecond)
+		from, to := gapFrom.at.Add(200*time.Millisecond), gapTo.at.Add(-100*time.Millisecond)
 		n, silent := r.side.mixFrames(from, to)
 		t.Logf("frames of the call mix during %v of Attendee's silence: %d, %d of them silence", to.Sub(from), n, silent)
 		if want := int(to.Sub(from)/(20*time.Millisecond)) * 9 / 10; n < want || silent != n {
 			t.Fatalf("frames of the call mix during %v of Attendee's silence = %d, %d of them silence; want at least %d, all silence",
 				to.Sub(from), n, silent, want)
 		}
-		if n, silent := r.side.mixFrames(gapTo.Add(200*time.Millisecond), end); n == 0 || silent == n {
+		if n, silent := r.side.mixFrames(gapTo.at.Add(200*time.Millisecond), end); n == 0 || silent == n {
 			t.Fatalf("frames after Attendee's audio came back = %d, %d of them silence; want its audio", n, silent)
+		}
+		if d := r.side.lastAudio(gapFrom.at, gapTo.at).after(t, gapFrom); d >= 200*time.Millisecond {
+			t.Fatalf("the last of Attendee's audio came %v after it stopped, want less than 200ms", d)
 		}
 	})
 }
@@ -415,7 +428,7 @@ func TestTheCallMixKeepsItsCadenceThroughAGapInAttendeesAudio(t *testing.T) {
 // link-up's time: a message received before it, which waited in the audio
 // queue, does not go on it, and one received after it does.
 func TestALinkUpWhileTheLoopIsHeldKeepsTheCallMixCadence(t *testing.T) {
-	bubble(t, func(t *testing.T) {
+	bubbleWithin(t, beatLate, func(t *testing.T) {
 		r := startLiveRig(t)
 		held, released := make(chan struct{}, 1), make(chan struct{})
 		r.api.fail(func(a *fakeAttendee) {
@@ -431,10 +444,20 @@ func TestALinkUpWhileTheLoopIsHeldKeepsTheCallMixCadence(t *testing.T) {
 		time.Sleep(time.Millisecond)
 		p := participantEvent{ID: "spaces/s/devices/p1", Name: "Person One", Join: true, At: time.Now()}
 		r.webhooks <- webhookEvent{Trigger: "participant_events.join_leave", BotID: r.id, Participant: &p}
-		select {
-		case <-held:
-		case <-time.After(noticeWindow + clockWaitLimit):
-			t.Fatal("the join's consent notice was not posted")
+		clockRecv(t, held, noticeWindow+clockWaitLimit, "the join's consent notice")
+		heldAt := momentNow()
+		// holds fails the test when the hold has ended, or when its 5 s would have
+		// passed on the machine's own clock.
+		holds := func(what string) {
+			t.Helper()
+			select {
+			case <-released:
+				t.Fatalf("the hold ended before %s: the test cannot show the link-up during it", what)
+			default:
+			}
+			if d := momentNow().after(t, heldAt); d >= 5*time.Second {
+				t.Fatalf("%s came %v into the hold of 5s: the test cannot show the link-up during it", what, d)
+			}
 		}
 
 		downAt := time.Now()
@@ -443,17 +466,9 @@ func TestALinkUpWhileTheLoopIsHeldKeepsTheCallMixCadence(t *testing.T) {
 		r.side = serveLivePi(t, r.pi.next(t))
 		clockWaitFor(t, func() bool { return !r.side.firstOf(call.TypeHello).IsZero() }, "the bridge's hello on the next link-up")
 		helloAt := r.side.firstOf(call.TypeHello)
-		select {
-		case <-released:
-			t.Fatal("the hold ended before the next link-up: the test cannot show the link-up during it")
-		case <-time.After(2 * time.Second):
-		}
+		time.Sleep(2 * time.Second)
 		until := time.Now()
-		select {
-		case <-released:
-			t.Fatal("the hold ended during the measure")
-		default:
-		}
+		holds("the end of the 2 s measure")
 
 		if d, at := r.side.longestSilence(t, helloAt); d >= livePiSilence {
 			t.Fatalf("on the link-up during the loop's hold the Pi went %v with no message of the bridge, from %v after its hello; want less than 250 ms",
@@ -485,10 +500,6 @@ func TestALinkUpWhileTheLoopIsHeldKeepsTheCallMixCadence(t *testing.T) {
 		if n, _ := loud(); n != 1 {
 			t.Fatalf("frames of Attendee's audio on the link-up = %d, want 1: the message received before the link-up does not go on it", n)
 		}
-		select {
-		case <-released:
-			t.Fatal("the hold ended before the audio reached the Pi: the test cannot show the link-up during it")
-		default:
-		}
+		holds("the audio at the Pi")
 	})
 }

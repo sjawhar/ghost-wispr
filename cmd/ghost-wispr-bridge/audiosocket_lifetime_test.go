@@ -46,7 +46,7 @@ func TestReplacingAnAudioSocketReleasesItsBlockedReader(t *testing.T) {
 			defer srv.Close()
 			defer sock.closeConn()
 			url := "ws" + strings.TrimPrefix(srv.URL, "http") + audioSocketPath + audiosocketSecret1
-			dialer := websocket.Dialer{NetDialContext: ln.Dial}
+			dialer := websocket.Dialer{NetDialContext: peerDial(t, ln)}
 			first, _, err := dialer.Dial(url, nil)
 			if err != nil {
 				t.Fatal(err)

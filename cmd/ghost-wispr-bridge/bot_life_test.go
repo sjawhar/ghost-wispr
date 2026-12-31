@@ -260,10 +260,14 @@ func TestTheBridgeLogsItsInstanceAtStart(t *testing.T) {
 		deps := bridgeDeps{API: api, Calendar: newFakeCalendar(clk), Clock: clk, Log: newLogger(logs, "bridge", slog.LevelDebug), Sockets: &botSockets{}}
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan error, 1)
+		began := momentNow()
 		go func() { done <- startBridge(ctx, &s, &deps) }()
 		clockWaitFor(t, func() bool {
 			return len(api.callsOf("Bots")) == 1 || strings.Contains(logs.String(), "RUN-SPEC-REFUSED")
 		}, "the bridge's read of Attendee's bots, or its refusal of the run spec")
+		if d := momentNow().after(t, began); d >= 5*time.Second {
+			t.Fatalf("the bridge's start took %v; the read of its instance's id has 5s of the machine's clock", d)
+		}
 		cancel()
 		if err := <-done; err != nil {
 			t.Fatalf("startBridge: %v", err)

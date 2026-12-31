@@ -43,39 +43,31 @@ func TestALinkUpWhileTheLoopIsHeldGetsTheBridgesHelloAtOnce(t *testing.T) {
 			}
 		})
 		r.participant("spaces/s/devices/p1", "Person One")
-		select {
-		case <-held:
-		case <-time.After(clockWaitLimit):
-			t.Fatal("the join's consent notice was not posted")
-		}
+		clockRecv(t, held, clockWaitLimit, "the join's consent notice")
 
 		r.dropSide()
 		r.side = serveStatsPi(t, r.pi.next(t))
 		clockWaitFor(t, func() bool {
 			_, helloAt, pongAt := r.side.bridgeHellos()
-			return !helloAt.IsZero() && !pongAt.IsZero()
+			return !helloAt.at.IsZero() && !pongAt.at.IsZero()
 		}, "the bridge's hello and a pong")
 		hellos, helloAt, pongAt := r.side.bridgeHellos()
 		select {
 		case <-released:
-			t.Fatalf("the bridge's hello came %v after the Pi's, after the loop's 5 s wait ended; want within 750 ms, during it", helloAt.Sub(r.side.sentAt))
+			t.Fatalf("the bridge's hello came %v after the Pi's, after the loop's 5 s wait ended; want within 750 ms, during it", helloAt.at.Sub(r.side.sentAt.at))
 		default:
 		}
-		if d := helloAt.Sub(r.side.sentAt); d > linkSilence {
+		if d := helloAt.after(t, r.side.sentAt); d > 750*time.Millisecond {
 			t.Fatalf("the bridge's hello came %v after the Pi's, want within 750 ms", d)
 		}
-		if d := pongAt.Sub(r.side.sentAt); d > linkSilence {
+		if d := pongAt.after(t, r.side.sentAt); d > 750*time.Millisecond {
 			t.Fatalf("the first pong came %v after the Pi's hello, want within 750 ms", d)
 		}
 		if h := hellos[0]; h.BotState != botInCall || h.Event == nil || h.Event.ID != "ev1" || h.Build != bridgeBuild {
 			t.Fatalf("the bridge's hello = %+v, want build %s, bot state in_call, event ev1", h, bridgeBuild)
 		}
 
-		select {
-		case <-released:
-		case <-time.After(clockWaitLimit):
-			t.Fatal("the held consent post did not end with its 5 s")
-		}
+		clockRecv(t, released, clockWaitLimit, "the held consent post to end with its 5 s")
 		// The loop takes the link-up's hello from Recv once it is free, and ends
 		// that turn before it takes the next webhook; one for a bot it does not
 		// know changes nothing. Then all the loop sent has reached the Pi.
@@ -112,11 +104,7 @@ func TestALinkUpDuringATurnThatChangesTheCallGetsTheCallAfterIt(t *testing.T) {
 		})
 		r.api.setBot(r.id, "joined_recording", botEvent{Type: "joined_meeting", At: r.clk.Now()})
 		r.webhooks <- webhookEvent{Trigger: "bot.state_change", BotID: r.id, State: &stateChange{New: "joined_recording", Old: "joining", EventType: "joined_meeting"}}
-		select {
-		case <-held:
-		case <-time.After(clockWaitLimit):
-			t.Fatal("the admission's consent notice was not posted")
-		}
+		clockRecv(t, held, clockWaitLimit, "the admission's consent notice")
 
 		r.clk.BlockUntil(t, 2) // the loop's next tick and the link's next dial
 		r.clk.Advance(time.Second)

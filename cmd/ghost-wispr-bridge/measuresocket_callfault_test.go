@@ -53,7 +53,7 @@ func TestTheMeasuringSocketTakesOnlyItsBotAndDropsTheMix(t *testing.T) {
 		audiosocketWrite(t, conn, websocket.TextMessage, mix)
 		synctest.Wait() // an answer to it has come by now, and does not overlap the bot output
 		frame := audiosocketRamp(2400, 3)
-		if err := measure.SendBotOutput(frame, audiosocketInTime); err != nil {
+		if err := audiosocketSend(t, measure, frame); err != nil {
 			t.Fatalf("SendBotOutput: %v", err)
 		}
 		output := clockRecv(t, reads, 5*time.Second, "the bot output at the measuring bot")
