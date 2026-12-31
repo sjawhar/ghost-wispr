@@ -25,7 +25,8 @@ import (
 // outLines is the fixed set of outcome lines.
 func outLines() []string {
 	return []string{
-		"Sent.", "Approved.", "Changes requested.", "Comment posted.", "Message sent.", "Deleted.", "Withdrawn.", "Declined.",
+		"Sent.", "Answer sent.", "Approved.", "Changes requested.", "Comment posted.", "Message sent.", "Comment deleted.",
+		"Message withdrawn.", "Declined.",
 		"Not sent: the ask changed.", "Not sent: the ask is closed.", "Not sent: the voice stopped before the undo time ended.",
 		"Not sent: it was refused.", "Maybe not sent. Check it in Dispatch.", "Not sent.", "Message kept, not delivered yet.",
 		"While you were away:",
@@ -34,10 +35,13 @@ func outLines() []string {
 
 // testOutcomes is every outcome line with no audio, for the tests of the
 // functions and calls that do not listen for the lines: their writes stay
-// on, and a note plays nothing.
+// on, and a note plays nothing. It takes the program's own set of lines, so
+// that a line renamed turns writes off in no unrelated test; the control
+// of TestAFailingSynthesizerTurnsWritesOff checks that set against
+// outLines.
 func testOutcomes() *Outcomes {
 	clips := map[string][]byte{}
-	for _, line := range outLines() {
+	for _, line := range outcomeLines() {
 		clips[line] = nil
 	}
 	return &Outcomes{clips: clips}
@@ -294,14 +298,14 @@ func TestEachOutcomePlaysItsLineThroughTheCallsSpeaker(t *testing.T) {
 		line   string
 		told   bool // the engine is told the line was said
 	}{
-		{"an answer sent", queued(outPending("answer_ask", "", StateSent, nil)), "Sent.", true},
+		{"an answer sent", queued(outPending("answer_ask", "", StateSent, nil)), "Answer sent.", true},
 		{"an approval sent", queued(outPending("review", verdictApprove, StateSent, nil)), "Approved.", true},
 		{"a request for changes sent", queued(outPending("review", verdictChanges, StateSent, nil)), "Changes requested.", true},
 		{"a comment sent", queued(outPending("comment", "", StateSent, nil)), "Comment posted.", true},
 		{"a question to an agent sent", queued(outPending("ask_agent", "", StateSent, nil)), "Message sent.", true},
 		{"a message to an agent sent", queued(outPending("tell_agent", "", StateSent, nil)), "Message sent.", true},
-		{"a deletion sent", queued(outPending(kindDelete, "", StateSent, nil)), "Deleted.", true},
-		{"a withdrawal sent", queued(outPending(kindWithdraw, "", StateSent, nil)), "Withdrawn.", true},
+		{"a deletion sent", queued(outPending(kindDelete, "", StateSent, nil)), "Comment deleted.", true},
+		{"a withdrawal sent", queued(outPending(kindWithdraw, "", StateSent, nil)), "Message withdrawn.", true},
 		{"a decline sent", queued(outPending("decline_ask", "", StateSent, nil)), "Declined.", true},
 		{"the ask edited", queued(outPending("answer_ask", "", StateFailed,
 			&HTTPError{Method: "POST", Route: "/answer", Status: 409, Code: "ASK_EDITED"})), "Not sent: the ask changed.", true},
@@ -373,7 +377,7 @@ func TestAFailingSynthesizerTurnsWritesOff(t *testing.T) {
 		return run(t, f, "c2", "answer_ask", `{"ask":"a1","option":"2"}`)
 	}
 	off := map[string]*Outcomes{
-		"a line failed":       MakeOutcomes(context.Background(), (&outSynth{fail: "Withdrawn."}).synth),
+		"a line failed":       MakeOutcomes(context.Background(), (&outSynth{fail: "Message withdrawn."}).synth),
 		"a line at 16 kHz":    MakeOutcomes(context.Background(), (&outSynth{rate: 16000}).synth),
 		"no lines were given": nil,
 	}
