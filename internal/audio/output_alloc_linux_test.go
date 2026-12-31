@@ -18,7 +18,9 @@ import (
 
 // TestTheMixerAndWriteAllocateNothing fails if the Output's code allocates
 // while speech at 24 kHz and a chime at 48 kHz are written and mixed in steady
-// state, through the ALSA stream, with a trace off and with one running. A
+// state, on an open stream, with no Cancel: through the ALSA stream, with a
+// trace off and with one running. A Cancel (retake) and a stream that opens
+// after an idle close still allocate, and the test makes neither. A
 // goroutine that allocates during a collection's mark phase is made to help
 // mark and to wait for the phase to end, so a mixer that allocates can stall
 // for as long as the collector takes. It counts, by stack, what the non-test
@@ -211,7 +213,11 @@ func TestCallInputMixesWithoutAllocating(t *testing.T) {
 // from this code back into test code, as in a listener that deliver calls,
 // is the test's: it is not counted, even where the test code calls this
 // code again. It leaves out, too, the runtime's own cache of records for
-// waiting goroutines (sudogs), which a select fills now and then.
+// waiting goroutines (sudogs), which a select fills now and then. Without
+// -race it can miss an object under 16 bytes that holds no pointers: the
+// runtime packs such an object into a 16-byte block it already has and does
+// not profile it (mallocgcTiny, runtime/malloc.go). A race build, as CI runs,
+// gives each such object a block of its own and profiles it.
 func allocationsHere() map[string]int64 {
 	runtime.GC()
 	runtime.GC() // the profile can be two collections old

@@ -274,7 +274,8 @@ type Output struct {
 	// CancelPlaybacks ended.
 	dropNow bool
 	// waiting holds the wake channel of each Write and Drain that waits for
-	// the stream to take audio or a playback to end.
+	// the stream to take audio or a playback to end. It keeps its room
+	// (changed, waitRoom), so a Write that waits allocates nothing.
 	waiting []chan struct{}
 	// mixed counts the frames mixed, and written the last of them the
 	// stream has taken: a Drain waits for its playback's last frame.
@@ -806,8 +807,9 @@ func NewOutput(cfg OutputConfig) *Output {
 		hear:      map[int]func(AudibleEvent){},
 		joining:   map[int]func(JoinEvent){},
 		eventWake: make(chan struct{}, 1),
-		// the event queues, their spares (deliver) and the audible events
-		// that wait for their time (timed)
+		// the event queues, their spares (deliver), the audible events that
+		// wait for their time (timed) and the Writes that wait for room
+		// (waiting)
 		events:        make([]SpeechEvent, 0, queuedEvents),
 		eventsSpare:   make([]SpeechEvent, 0, queuedEvents),
 		audibles:      make([]AudibleEvent, 0, queuedEvents),
@@ -815,6 +817,7 @@ func NewOutput(cfg OutputConfig) *Output {
 		joins:         make([]JoinEvent, 0, queuedEvents),
 		joinsSpare:    make([]JoinEvent, 0, queuedEvents),
 		timed:         make([]timedAudible, 0, queuedEvents),
+		waiting:       make([]chan struct{}, 0, queuedEvents),
 	}
 	go o.run()
 	go o.dispatch()
@@ -2935,14 +2938,15 @@ func clip(s float32) int16 {
 
 // queuedEvents is the room that each of the Output's event lists starts
 // with: its event queues, each one's spare and its timed audible events
-// (NewOutput), and each input's joins (Begin). A speech's start, end and
-// audible event come once a speech, a join once for each playback that joins
-// it, and a delivery or a settle soon follows each, so a list seldom holds
-// more than a few. A list grows only when it must hold more than it ever has,
-// and it keeps the room it grows to (deliver, settleAudibles, endSpeech).
-// timed, for one, holds an event for each input whose speech waits to be
-// timed: it grows only when more than 16 inputs wait together, and not again
-// when as many wait later.
+// (NewOutput), and each input's joins (Begin). Its list of Writes and Drains
+// that wait for room (waiting) starts with the same room. A speech's start,
+// end and audible event come once a speech, a join once for each playback
+// that joins it, and a delivery or a settle soon follows each, so a list
+// seldom holds more than a few. A list grows only when it must hold more than
+// it ever has, and it keeps the room it grows to (deliver, settleAudibles,
+// endSpeech, changed). timed, for one, holds an event for each input whose
+// speech waits to be timed: it grows only when more than 16 inputs wait
+// together, and not again when as many wait later.
 const queuedEvents = 16
 
 // emit queues a copy of e for the listeners. The caller holds mu.
