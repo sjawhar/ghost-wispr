@@ -227,11 +227,12 @@ type Loop struct {
 	markQueued map[string]bool
 	markMu     sync.Mutex
 
-	// spoken holds the exchanges bound to each recorder session until that
-	// session ends or is deleted: a meeting's end decides from their
-	// fragments which held messages the voice said (BeforeSessionEnd),
-	// also those it said in a conversation that has closed since.
-	spoken   map[string][]*loopExchange
+	// spoken holds, for each recorder session until it ends or is deleted,
+	// the counted runs of the voice's words (spokenRunsLocked) in each
+	// exchange of a conversation that is gone (talkGoneLocked), so a
+	// meeting's end can decide from them which held messages the voice said
+	// without keeping the conversation.
+	spoken   map[string][][][]heardFragment
 	later    []func() // run once mu is released (unlock)
 	closed   bool
 	off      bool
@@ -621,10 +622,6 @@ func (l *Loop) SegmentsDeleted(sessionID string) {
 			l.abandonSaidLocked(ex)
 			ex.dropHeard()
 		}
-	}
-	for _, ex := range l.spoken[sessionID] {
-		l.abandonSaidLocked(ex)
-		ex.dropHeard()
 	}
 	l.deleteTalksLocked(sessionID, refusedErased)
 }
@@ -2367,6 +2364,14 @@ func (l *Loop) talkGoneLocked(tk *talk) {
 		tk.timer.Stop()
 	}
 	l.talks = slices.DeleteFunc(l.talks, func(t *talk) bool { return t == tk })
+	for _, ex := range tk.exchanges {
+		if _, kept := l.spoken[ex.sessionID]; !kept || !ex.bound {
+			continue
+		}
+		if runs := voiceRuns(slices.Concat(ex.gone, ex.said), saidStatus); len(runs) > 0 {
+			l.spoken[ex.sessionID] = append(l.spoken[ex.sessionID], runs)
+		}
+	}
 	if !tk.isGone {
 		tk.isGone = true
 		close(tk.gone)
@@ -2639,11 +2644,11 @@ func (l *Loop) settleLocked(ex *loopExchange, sessionID string) {
 		ex.n = l.numbers[sessionID]
 		// A session that is no longer the current one has had its end
 		// written, which decided its held messages (BeforeSessionEnd).
-		if l.cfg.Session == nil || sessionID == l.sessionNow() {
+		if _, kept := l.spoken[sessionID]; !kept && (l.cfg.Session == nil || sessionID == l.sessionNow()) {
 			if l.spoken == nil {
-				l.spoken = make(map[string][]*loopExchange)
+				l.spoken = make(map[string][][][]heardFragment)
 			}
-			l.spoken[sessionID] = append(l.spoken[sessionID], ex)
+			l.spoken[sessionID] = nil
 		}
 	}
 	if tk := ex.talk; tk != nil && tk.sessionID == "" && tk.openSeq == ex.openSeq {

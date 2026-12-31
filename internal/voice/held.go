@@ -550,14 +550,20 @@ func (l *Loop) endHeardResults(rec Recorder, sessionID string, heard [][]heardFr
 }
 
 // spokenRunsLocked are the runs of the voice's words that say a held message
-// of sessionID (saidStatus), one list for each exchange of the meeting
-// (spoken). Runs a deletion took out of their exchange (gone) count too: the
-// voice said their words.
+// of sessionID (saidStatus), one list for each exchange of the meeting: those
+// of conversations gone (spoken), and those of each exchange bound to it of a
+// conversation the loop still holds. Runs a deletion took out of their
+// exchange (gone) count too: the voice said their words.
 func (l *Loop) spokenRunsLocked(sessionID string) [][][]heardFragment {
-	var exchanges [][][]heardFragment
-	for _, ex := range l.spoken[sessionID] {
-		if runs := voiceRuns(slices.Concat(ex.gone, ex.said), saidStatus); len(runs) > 0 {
-			exchanges = append(exchanges, runs)
+	exchanges := slices.Clone(l.spoken[sessionID])
+	for _, tk := range l.talks {
+		for _, ex := range tk.exchanges {
+			if !ex.bound || ex.sessionID != sessionID {
+				continue
+			}
+			if runs := voiceRuns(slices.Concat(ex.gone, ex.said), saidStatus); len(runs) > 0 {
+				exchanges = append(exchanges, runs)
+			}
 		}
 	}
 	return exchanges
@@ -570,7 +576,7 @@ func (l *Loop) spokenRunsLocked(sessionID string) [][][]heardFragment {
 // second one.
 func (l *Loop) markSaidLaterLocked(sessionID string) {
 	rec := l.cfg.Recorder
-	if rec == nil || sessionID == "" || len(l.spoken[sessionID]) == 0 || l.markQueued[sessionID] {
+	if _, kept := l.spoken[sessionID]; rec == nil || !kept || l.markQueued[sessionID] {
 		return
 	}
 	if l.markQueued == nil {
