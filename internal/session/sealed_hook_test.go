@@ -432,8 +432,8 @@ func TestARefinementThatWaitsForTheSealedHookIsMarkedWhenItsWaitBegins(t *testin
 				if tc.later {
 					select {
 					case err := <-refined:
-						if err != nil {
-							t.Fatalf("RefineSession, stopped during its wait: %v, want nil", err)
+						if !errors.Is(err, ErrRefinementWaitEnded) {
+							t.Fatalf("RefineSession, stopped during its wait: %v, want an error that wraps ErrRefinementWaitEnded: it refined nothing, and the refinement stays owed", err)
 						}
 					case <-time.After(30 * time.Second):
 						t.Fatal("RefineSession did not return once the stop came during its wait")
@@ -592,8 +592,11 @@ func TestTheSealedWaitLogsThePathThatWaitsAndWhatEndedIt(t *testing.T) {
 			if tc.later {
 				select {
 				case err := <-refined:
-					if err != nil {
+					if tc.end == "" && err != nil {
 						t.Fatalf("RefineSession: %v", err)
+					}
+					if tc.end != "" && !errors.Is(err, ErrRefinementWaitEnded) {
+						t.Fatalf("RefineSession, whose wait ended (%q): %v, want an error that wraps ErrRefinementWaitEnded: it refined nothing, and the refinement stays owed", tc.end, err)
 					}
 				case <-time.After(30 * time.Second):
 					t.Fatal("RefineSession did not return")

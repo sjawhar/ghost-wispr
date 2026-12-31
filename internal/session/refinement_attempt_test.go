@@ -39,7 +39,13 @@ func (s *reviewBlockedMark) MarkRefinementSealWait(id string) error {
 // write is fenced only by the transcript generation, which two attempts at
 // the same generation share. Two Retry presses each start an attempt
 // (internal/server, the Retry route runs each in its own goroutine). Sol's
-// probe of the review of 4e6c5d47, kept as written apart from its format.
+// probe of the review of 4e6c5d47, kept as written apart from its format and
+// one change, the one TestASupersededAttemptLeavesNoOwedMarkAfterANewerCompletion
+// makes: the mark is made under the manager's lock on refinements, so the
+// newer attempt cannot begin while the older one's mark is held. The test
+// lets the older mark go once the newer attempt has completed or waits to
+// begin (newerAttemptRanOrWaits), and holds both orders to the newer
+// attempt's completed refinement.
 func TestReviewFailedMarkCannotOverwriteACompletedRetry(t *testing.T) {
 	db := openStore(t, "concurrent.db")
 	const id = "20261120080131"
@@ -52,26 +58,34 @@ func TestReviewFailedMarkCannotOverwriteACompletedRetry(t *testing.T) {
 	go func() { returned <- first.RefineSession(context.Background(), id, audio, time.Time{}) }()
 	<-broken.entered
 	second := first
-	if err := second.RefineSession(context.Background(), id, audio, time.Time{}); err != nil {
-		t.Fatal(err)
-	}
-	before, err := db.GetSession(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if before.RefinementStatus != storage.RefinementCompleted || !strings.Contains(before.RefinedTranscript, "successful concurrent retry") {
-		t.Fatalf("control: concurrent retry not complete: %+v", before)
+	newer := make(chan error, 1)
+	go func() { newer <- second.RefineSession(context.Background(), id, audio, time.Time{}) }()
+	newerFirst := newerAttemptRanOrWaits(t, newer)
+	var before storage.Session
+	if newerFirst {
+		var err error
+		if before, err = db.GetSession(id); err != nil {
+			t.Fatal(err)
+		}
+		if before.RefinementStatus != storage.RefinementCompleted || !strings.Contains(before.RefinedTranscript, "successful concurrent retry") {
+			t.Fatalf("control: concurrent retry not complete: %+v", before)
+		}
 	}
 	close(broken.release)
 	if err := <-returned; err == nil {
 		t.Fatal("control: failing mark returned no error")
 	}
+	if !newerFirst {
+		if err := <-newer; err != nil {
+			t.Fatalf("the newer attempt: %v", err)
+		}
+	}
 	after, err := db.GetSession(id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("before failed attempt returned: status=%s transcript=%q; after: status=%s transcript=%q", before.RefinementStatus, before.RefinedTranscript, after.RefinementStatus, after.RefinedTranscript)
-	if after.RefinementStatus != storage.RefinementCompleted || after.RefinedTranscript != before.RefinedTranscript {
+	t.Logf("the newer attempt ran first=%t; before failed attempt returned: status=%s transcript=%q; after: status=%s transcript=%q", newerFirst, before.RefinementStatus, before.RefinedTranscript, after.RefinementStatus, after.RefinedTranscript)
+	if after.RefinementStatus != storage.RefinementCompleted || !strings.Contains(after.RefinedTranscript, "successful concurrent retry") || (newerFirst && after.RefinedTranscript != before.RefinedTranscript) {
 		t.Fatal("failed unclaimed attempt overwrote a concurrent successful refinement")
 	}
 }
@@ -94,7 +108,11 @@ func refinementStatuses(hub *hubMock, id string) []string {
 // refinement attempt whose mark failed announces the refinement failed to
 // the page after a newer attempt of the same session completed: the page
 // would show a failure for a refinement that is complete. The older attempt
-// still returns its error to its caller.
+// still returns its error to its caller. The newer attempt cannot begin
+// while the older one's mark is held (the change
+// TestReviewFailedMarkCannotOverwriteACompletedRetry names); when it waited,
+// the older attempt's failure may come first, made while it still owned the
+// refinement, and the newer attempt's completion must then follow it.
 func TestAnOlderRefinementAttemptWhoseMarkFailedAnnouncesNoFailure(t *testing.T) {
 	db := openStore(t, "announced.db")
 	const id = "20261120080131"
@@ -107,18 +125,29 @@ func TestAnOlderRefinementAttemptWhoseMarkFailedAnnouncesNoFailure(t *testing.T)
 	returned := make(chan error, 1)
 	go func() { returned <- manager.RefineSession(context.Background(), id, audio, time.Time{}) }()
 	<-broken.entered
-	if err := manager.RefineSession(context.Background(), id, audio, time.Time{}); err != nil {
-		t.Fatalf("the newer attempt: %v", err)
-	}
-	if got := refinementStatuses(hub, id); len(got) != 1 || got[0] != storage.ComponentStatusConnected {
-		t.Fatalf("control: the newer attempt announced %v; want its completion alone, [%s]", got, storage.ComponentStatusConnected)
+	newer := make(chan error, 1)
+	go func() { newer <- manager.RefineSession(context.Background(), id, audio, time.Time{}) }()
+	newerFirst := newerAttemptRanOrWaits(t, newer)
+	if newerFirst {
+		if got := refinementStatuses(hub, id); len(got) != 1 || got[0] != storage.ComponentStatusConnected {
+			t.Fatalf("control: the newer attempt announced %v; want its completion alone, [%s]", got, storage.ComponentStatusConnected)
+		}
 	}
 	close(broken.release)
 	if err := <-returned; err == nil {
 		t.Fatal("control: the older attempt, whose mark failed, returned no error")
 	}
-	if got := refinementStatuses(hub, id); len(got) != 1 {
-		t.Fatalf("the refinement announcements are %v; the older attempt, whose mark failed after the newer one completed, announced %v over the newer one's completion", got, got[1:])
+	if !newerFirst {
+		if err := <-newer; err != nil {
+			t.Fatalf("the newer attempt: %v", err)
+		}
+	}
+	got := refinementStatuses(hub, id)
+	t.Logf("the newer attempt ran first=%t; the refinement announcements: %v", newerFirst, got)
+	completionAlone := len(got) == 1 && got[0] == storage.ComponentStatusConnected
+	failureThenCompletion := !newerFirst && len(got) == 2 && got[0] == storage.ComponentStatusError && got[1] == storage.ComponentStatusConnected
+	if !completionAlone && !failureThenCompletion {
+		t.Fatalf("the refinement announcements are %v; want the newer attempt's completion last, after at most the older attempt's failure from before the newer attempt began: the older attempt, whose mark failed, announced its failure over the newer one's completion", got)
 	}
 }
 
@@ -394,21 +423,7 @@ func TestASupersededAttemptLeavesNoOwedMarkAfterANewerCompletion(t *testing.T) {
 	go func() { older <- manager.RefineSession(context.Background(), id, audio, time.Time{}) }()
 	<-store.entered
 	go func() { newer <- manager.RefineSession(context.Background(), id, audio, time.Time{}) }()
-	newerDone := false
-	deadline := time.Now().Add(10 * time.Second)
-	for !newerDone && !waitingToBeginARefinement() {
-		select {
-		case err := <-newer:
-			if err != nil {
-				t.Fatalf("the newer attempt: %v", err)
-			}
-			newerDone = true
-		case <-time.After(time.Millisecond):
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the newer attempt neither completed nor waited to begin")
-		}
-	}
+	newerDone := newerAttemptRanOrWaits(t, newer)
 	close(store.release)
 	olderErr := <-older
 	if !newerDone {
@@ -448,6 +463,32 @@ func TestASupersededAttemptLeavesNoOwedMarkAfterANewerCompletion(t *testing.T) {
 	if after.RefinementStatus != storage.RefinementCompleted || len(pending) != 0 {
 		t.Errorf("the next start made the completed refinement %s and owes it %v; want it completed and owed nothing", after.RefinementStatus, pending)
 	}
+}
+
+// newerAttemptRanOrWaits waits until the newer attempt at a session's
+// refinement, whose result newer delivers, has returned without an error,
+// or waits for the lock an attempt begins under (waitingToBeginARefinement),
+// and reports whether it returned. An older attempt held inside its owed
+// mark holds that lock (the mark is made under Manager.asNewestRefinement),
+// so the newer attempt cannot begin until the mark is made: the caller then
+// lets the older attempt go on, and either may take the lock first.
+func newerAttemptRanOrWaits(t *testing.T, newer <-chan error) bool {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !waitingToBeginARefinement() {
+		select {
+		case err := <-newer:
+			if err != nil {
+				t.Fatalf("the newer attempt: %v", err)
+			}
+			return true
+		case <-time.After(time.Millisecond):
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the newer attempt neither completed nor waited to begin")
+		}
+	}
+	return false
 }
 
 // waitingToBeginARefinement reports whether a goroutine waits for the lock
