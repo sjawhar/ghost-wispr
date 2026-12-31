@@ -8,14 +8,14 @@ import (
 	"time"
 )
 
-// TestAWordAcrossTheCloseIsStoredWherePlaceKeptPlacesIt fails if a word of a
-// final heard while a session's end saves its recording, after the recording
-// closed, is stored in another session than PlaceKept places it in: the voice
-// keeps the word with the session PlaceKept names, so the next session's
-// conversations lack a word it stores, or hold one it does not. The final
-// waits in the buffer until the end has sealed the session, whose end sorts
-// the words; the control is the same final flushed before the seal.
-func TestAWordAcrossTheCloseIsStoredWherePlaceKeptPlacesIt(t *testing.T) {
+// TestAWordAcrossTheCloseIsStoredWhereItIsPlaced fails if a word of a final
+// heard while a session's end saves its recording, after the recording
+// closed, is stored in another session than MessagePlacedOn places it in: the
+// voice keeps the word with the session the placement names, so the next
+// session's conversations lack a word it stores, or hold one it does not.
+// The final waits in the buffer until the end has sealed the session, whose
+// end sorts the words; the control is the same final flushed before the seal.
+func TestAWordAcrossTheCloseIsStoredWhereItIsPlaced(t *testing.T) {
 	for _, buffered := range []bool{true, false} {
 		name := "buffered through the seal"
 		if !buffered {
@@ -35,14 +35,13 @@ func TestAWordAcrossTheCloseIsStoredWherePlaceKeptPlacesIt(t *testing.T) {
 			// BEFORE is before the close; ACROSS starts before it, and its
 			// middle is after it; AFTER is after it.
 			heard := []string{"BEFORE", "ACROSS", "AFTER"}
-			kept, err := c.manager.MessageKeptOn(nil, timedResult(t, true, !buffered, 2800*time.Millisecond, heard...))
+			kept, p, err := c.manager.MessagePlacedOn(nil, timedResult(t, true, !buffered, 2800*time.Millisecond, heard...))
 			if err != nil {
 				t.Fatal(err)
 			}
 			if kept == nil {
 				t.Fatal("the manager kept nothing of a final heard after the recording closed")
 			}
-			p := c.manager.PlaceKept(nil, kept)
 			close(slow.release)
 			if err := <-ended; err != nil {
 				t.Fatal(err)
@@ -57,14 +56,14 @@ func TestAWordAcrossTheCloseIsStoredWherePlaceKeptPlacesIt(t *testing.T) {
 				placed[placedIn(c.manager, p, i)] = append(placed[placedIn(c.manager, p, i)], word)
 			}
 			if len(placed[first]) == 0 || len(placed[next]) == 0 {
-				t.Fatalf("control: PlaceKept placed %v in %s and %v in %s (%+v); want some words in each", placed[first], first, placed[next], next, p)
+				t.Fatalf("control: the placement puts %v in %s and %v in %s (%+v); want some words in each", placed[first], first, placed[next], next, p)
 			}
 			if got := storedWords(c, next); !slices.Equal(got, placed[next]) {
-				t.Errorf("%s stores %v of the final; PlaceKept placed %v in it (%+v)", next, got, placed[next], p)
+				t.Errorf("%s stores %v of the final; the placement puts %v in it (%+v)", next, got, placed[next], p)
 			}
 			for _, word := range storedWords(c, first) {
 				if word != "Bye." && !slices.Contains(placed[first], word) {
-					t.Errorf("%s stores %s, which PlaceKept placed in %q (%+v)", first, word, placedIn(c.manager, p, slices.Index(heard, word)), p)
+					t.Errorf("%s stores %s, which the placement puts in %q (%+v)", first, word, placedIn(c.manager, p, slices.Index(heard, word)), p)
 				}
 			}
 		})

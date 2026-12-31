@@ -1,0 +1,238 @@
+package main
+
+import (
+	"context"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	api "github.com/deepgram/deepgram-go-sdk/v3/pkg/api/listen/v1/websocket/interfaces"
+
+	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/session"
+	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/voice"
+)
+
+// hookSignals is the session manager, whose start and end hooks also send
+// each session they told of to started and ended.
+type hookSignals struct {
+	*session.Manager
+	started, ended chan<- string
+}
+
+func (m hookSignals) SetSessionStartedHook(hook func(string, uint64)) {
+	m.Manager.SetSessionStartedHook(func(id string, seq uint64) {
+		hook(id, seq)
+		m.started <- id
+	})
+}
+
+func (m hookSignals) SetSessionEndedHook(hook func(string)) {
+	m.Manager.SetSessionEndedHook(func(id string) {
+		hook(id)
+		m.ended <- id
+	})
+}
+
+// stopAfterTake is the session manager, which runs stop, when set, as soon as
+// MessageKeptOn has taken a result holding word.
+type stopAfterTake struct {
+	*session.Manager
+	word string
+	stop func()
+}
+
+func (m *stopAfterTake) MessageKeptOn(stream session.LiveStream, mr *api.MessageResponse) (*api.MessageResponse, error) {
+	kept, err := m.Manager.MessageKeptOn(stream, mr)
+	if m.stop != nil && kept != nil && strings.Contains(kept.Channel.Alternatives[0].Transcript, m.word) {
+		m.stop()
+	}
+	return kept, err
+}
+
+// stopBeforeVoice is the voice, which runs stop, when set, before it reads a
+// result holding word: the session manager has taken the result, and the
+// voice reads it once stop has returned.
+type stopBeforeVoice struct {
+	*voiceLink
+	word string
+	stop func()
+}
+
+func (v *stopBeforeVoice) OnTranscript(t *voice.Transcript) {
+	if v.stop != nil && strings.Contains(t.Text, v.word) {
+		v.stop()
+	}
+	v.voiceLink.OnTranscript(t)
+}
+
+// meetingFinal is a final Deepgram result that ends its speech, of words 0.4 s
+// apart.
+func meetingFinal(words ...string) *api.MessageResponse {
+	speaker := 0
+	alt := api.Alternative{Transcript: strings.Join(words, " ")}
+	for i, w := range words {
+		at := 0.4 * float64(i)
+		alt.Words = append(alt.Words, api.Word{Word: w, PunctuatedWord: w, Start: at, End: at + 0.3, Speaker: &speaker})
+	}
+	return &api.MessageResponse{Type: "Results", IsFinal: true, SpeechFinal: true, Channel: api.Channel{Alternatives: []api.Alternative{alt}}}
+}
+
+// TestAFinalOfAStoppedMeetingIsNotInTheNextMeetingsSeed fails if, with the
+// voice as startVoice builds it, the session hooks as main wires them and the
+// transcript callback handing on each result, a final the session manager
+// stored in meeting A, which reaches the voice after A has stopped and its
+// end has reached the voice, and before meeting B starts, is in the seed of
+// B's first conversation: B does not store it, and A's end has already
+// dropped A's words. A stops just before the voice reads the final, or as
+// soon as the call that takes the final returns; where that call does not
+// say where the manager stores the words, a later call reads it after the
+// stop. The control is the same final read before A stops: A's conversation
+// is seeded with it, and B's is not.
+func TestAFinalOfAStoppedMeetingIsNotInTheNextMeetingsSeed(t *testing.T) {
+	for _, when := range []string{"stopped before the voice reads it", "stopped once the manager took it", "control: read before the meeting stopped"} {
+		t.Run(when, func(t *testing.T) {
+			runParallel(t)
+			dir := t.TempDir()
+			db, err := storage.NewSQLiteStore(filepath.Join(dir, "record.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			manager := session.NewManager(db, audio.NewRecorder(dir), nil, nil, session.NewDetector(time.Hour), 0)
+			t.Cleanup(func() {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
+				_ = manager.ForceEndSession(ctx)
+				_ = manager.StopBackground(ctx)
+				_ = db.Close()
+			})
+			output := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return nil, 0, context.Canceled }})
+			t.Cleanup(func() { _ = output.Close() })
+			opened := make(chan *voice.Start, 4)
+			started := make(chan string, 8)
+			ended := make(chan string, 8)
+			var link voiceLink
+			wireVoiceSessionHooks(hookSignals{Manager: manager, started: started, ended: ended}, &link)
+			if err := startVoice(&voiceDeps{
+				output: output, tap: voice.NewTap(), link: &link,
+				live:    func() (voice.Voice, error) { return loopVoice{opened: opened}, nil },
+				enabled: func() bool { return true }, wakePhrases: []string{"Wispr"},
+				session: manager.SettledSession, mark: manager.SessionMark, ofStart: manager.SessionOfStart,
+				red: func() bool { return true }, notify: func(string, string) {},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(link.Close)
+			taker := &stopAfterTake{Manager: manager, word: "A-LATE"}
+			listener := &stopBeforeVoice{voiceLink: &link, word: "A-LATE"}
+			callback := transcriptCallback{manager: manager, voice: listener}
+			if when == "stopped once the manager took it" {
+				callback.manager = taker
+			}
+			hear := func(words ...string) {
+				t.Helper()
+				if err := callback.Message(meetingFinal(words...)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			told := func(hook <-chan string, id, what string) {
+				t.Helper()
+				select {
+				case got := <-hook:
+					if got != id {
+						t.Fatalf("the %s hook told the voice of %s, want %s", what, got, id)
+					}
+				case <-time.After(time.Minute):
+					t.Fatalf("the %s hook did not tell the voice of %s", what, id)
+				}
+			}
+			stop := func(id string) {
+				t.Helper()
+				if err := manager.StopSession(context.Background(), id); err != nil {
+					t.Fatal(err)
+				}
+				told(ended, id, "ended")
+			}
+			conversation := func(what string) *voice.Start {
+				t.Helper()
+				select {
+				case s := <-opened:
+					return s
+				case <-time.After(time.Minute):
+					t.Fatalf("%s opened no conversation of the voice", what)
+					return nil
+				}
+			}
+
+			a, err := manager.ManualStartSession(context.Background(), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			told(started, a, "started")
+			var stopped sync.Once
+			stopA := func() { stopped.Do(func() { stop(a) }) }
+			if !strings.HasPrefix(when, "control") {
+				taker.stop, listener.stop = stopA, stopA
+			}
+			hear("A-LATE", "words.")
+			segments, err := db.GetSegments(a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(segments) != 1 || !strings.Contains(segments[0].Text, "A-LATE") {
+				t.Fatalf("meeting %s stores %+v; want the final it took before it stopped", a, segments)
+			}
+			if strings.HasPrefix(when, "control") {
+				hear("Wispr,", "what", "was", "said?")
+				in := conversation("a wake in " + a)
+				if in.SessionID != a || !seedHolds(in.Seed, "A-LATE") {
+					t.Fatalf("control: a conversation of %q was seeded with %q; want one of %s seeded with its own final", in.SessionID, seedTexts(in.Seed), a)
+				}
+				stopA()
+			}
+
+			b, err := manager.ManualStartSession(context.Background(), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if b == a {
+				t.Fatalf("the next meeting reuses %s", a)
+			}
+			told(started, b, "started")
+			hear("Wispr,", "B-OPEN", "question?")
+			next := conversation("a wake in " + b)
+			if next.SessionID != b || !seedHolds(next.Seed, "B-OPEN") {
+				t.Fatalf("control: the first conversation after %s opened in %q seeded with %q; want one of %s seeded with its wake", a, next.SessionID, seedTexts(next.Seed), b)
+			}
+			if seedHolds(next.Seed, "A-LATE") {
+				t.Errorf("the first conversation of %s was seeded with %q, which holds a final %s stored", b, seedTexts(next.Seed), a)
+			}
+			if err := manager.StopSession(context.Background(), b); err != nil {
+				t.Fatal(err)
+			}
+			told(ended, b, "ended")
+		})
+	}
+}
+
+// seedTexts is the text of each recent turn of seed.
+func seedTexts(seed voice.Seed) []string {
+	var texts []string
+	for _, turn := range seed.Recent {
+		texts = append(texts, turn.Text)
+	}
+	return texts
+}
+
+// seedHolds reports whether a recent turn of seed holds text.
+func seedHolds(seed voice.Seed, text string) bool {
+	for _, turn := range seed.Recent {
+		if strings.Contains(turn.Text, text) {
+			return true
+		}
+	}
+	return false
+}

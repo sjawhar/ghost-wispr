@@ -2649,14 +2649,15 @@ func (l *Loop) sessionOfExchangeLocked(ex *loopExchange) string {
 // ex's meeting: ex's meeting has stopped, though its end may not have reached
 // the loop. Between meetings (no session) it reports false, as a result then
 // can still be of ex's meeting's audio, and so it does for a result the
-// manager placed in part in ex's meeting (placedLocked).
+// manager placed in part in ex's meeting (runsLocked), though that meeting
+// has stopped since.
 func (l *Loop) anotherMeetingLocked(ex *loopExchange, t *Transcript) bool {
 	session, starts := l.sessionMark()
 	owner := l.sessionOfExchangeLocked(ex)
 	if session == "" || !startsAfter(starts, ex.openSeq) || owner == session {
 		return false
 	}
-	for _, run := range l.placedLocked(t) {
+	for _, run := range l.runsLocked(t) {
 		if cmp.Or(run.session, l.sessionOfStart(run.starts+1)) == owner {
 			return false
 		}
@@ -2965,19 +2966,26 @@ type wordRun struct {
 }
 
 // placedLocked is t's words in runs, each stored in one recorder session, as
-// t's Placement says, without the words no meeting stores, and without those
-// of a session that SessionMark no longer names: its end came after the
-// session manager placed them, and its end's hook may have run already. With
-// no Placement, every word is in the session SessionMark names now.
+// the session manager placed them (runsLocked), without those of a session
+// that SessionMark no longer names: its end came after the session manager
+// placed them, and its end's hook may have run already.
 func (l *Loop) placedLocked(t *Transcript) []wordRun {
+	session, _ := l.sessionMark()
+	return slices.DeleteFunc(l.runsLocked(t), func(run wordRun) bool { return run.session != "" && run.session != session })
+}
+
+// runsLocked is t's words in runs, each stored in one recorder session, as
+// t's Placement says, without the words no meeting stores. With no
+// Placement, every word is in the session SessionMark names now.
+func (l *Loop) runsLocked(t *Transcript) []wordRun {
 	n := max(len(t.Words), 1)
-	session, starts := l.sessionMark()
 	p := t.Placement
 	if p == nil {
+		session, starts := l.sessionMark()
 		return []wordRun{{0, n, session, starts}}
 	}
 	var runs []wordRun
-	if p.Gone < p.Split && (p.Session == "" || p.Session == session) {
+	if p.Gone < p.Split {
 		runs = append(runs, wordRun{p.Gone, p.Split, p.Session, p.Starts})
 	}
 	if from := max(p.Gone, p.Split); from < n {

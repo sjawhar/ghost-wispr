@@ -186,7 +186,7 @@ func (w *windowRig) hearFinal(speechFinal bool, words ...heardWord) {
 	}
 	alt.Transcript = strings.Join(text, " ")
 	mr := &api.MessageResponse{Type: "Results", IsFinal: true, SpeechFinal: speechFinal, Start: words[0].start, Channel: api.Channel{Alternatives: []api.Alternative{alt}}}
-	kept, err := w.manager.MessageKeptOn(nil, mr)
+	kept, placed, err := w.manager.MessagePlacedOn(nil, mr)
 	if err != nil {
 		w.t.Fatal(err)
 	}
@@ -198,7 +198,7 @@ func (w *windowRig) hearFinal(speechFinal bool, words ...heardWord) {
 	for _, word := range got.Words {
 		tr.Words = append(tr.Words, Word{Text: word.PunctuatedWord, Speaker: *word.Speaker, Start: word.Start, End: word.End})
 	}
-	placement := Placement(w.manager.PlaceKept(nil, kept))
+	placement := Placement(placed)
 	tr.Placement = &placement
 	w.l.OnTranscript(tr)
 }
@@ -451,5 +451,55 @@ func TestAWordPlacedInAMeetingThatEndedSinceIsNotKept(t *testing.T) {
 	}
 	if ex.sessionID != "sess-2" {
 		t.Errorf("the exchange of a wake placed in sess-1, read after sess-1's end, is bound to %q; want sess-2, the next meeting", ex.sessionID)
+	}
+}
+
+// TestAResultPlacedInAnExchangesMeetingDoesNotEndIt fails if a result the
+// session manager placed in the meeting of the open exchange, read once the
+// manager has settled the next meeting but before either meeting's hook
+// reached the loop, ends that exchange: the words are its meeting's, which
+// stores them, and that meeting's end ends the exchange. The control is a
+// result placed in the next meeting, which ends it.
+func TestAResultPlacedInAnExchangesMeetingDoesNotEndIt(t *testing.T) {
+	for _, placedIn := range []string{"sess-1", "sess-2"} {
+		name := "placed in the exchange's meeting"
+		if placedIn == "sess-2" {
+			name = "control: placed in the next meeting"
+		}
+		t.Run(name, func(t *testing.T) {
+			runParallel(t)
+			r := newLoopRig(t, false, nil)
+			r.startSession("sess-1")
+			r.wake("Wispr, OLD-MEETING question")
+			eventually(t, "the conversation to open", func() bool {
+				r.l.mu.Lock()
+				defer r.l.mu.Unlock()
+				return r.l.ex != nil && r.l.ex.talk != nil && r.l.ex.talk.conv != nil
+			})
+			r.l.mu.Lock()
+			ex := r.l.ex
+			r.l.mu.Unlock()
+			r.mu.Lock()
+			starts := r.seq
+			r.mu.Unlock()
+			if placedIn == "sess-2" {
+				starts++
+			}
+			r.setSession("sess-2")
+			tr := r.result("LATE-WORDS the room says", true)
+			tr.Placement = &Placement{Split: len(tr.Words), Session: placedIn, Starts: starts}
+			r.l.OnTranscript(tr)
+			r.l.mu.Lock()
+			defer r.l.mu.Unlock()
+			if ex.sessionID != "sess-1" {
+				t.Fatalf("setup: the exchange is bound to %q, want sess-1", ex.sessionID)
+			}
+			if placedIn == "sess-1" && ex.ended {
+				t.Error("a result placed in sess-1, read while sess-2 is current, ended sess-1's exchange")
+			}
+			if placedIn == "sess-2" && !ex.ended {
+				t.Error("control: a result placed in sess-2 left sess-1's exchange open")
+			}
+		})
 	}
 }

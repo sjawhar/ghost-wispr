@@ -165,8 +165,14 @@ func (m *Manager) MessageKept(mr *api.MessageResponse) (*api.MessageResponse, er
 	return m.MessageKeptOn(nil, mr)
 }
 
-// MessageKeptOn takes a Deepgram live result, timed in stream, the stream of
-// the socket that heard it, into the live transcript; a nil stream is the
+// MessageKeptOn is MessagePlacedOn without the placement.
+func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (*api.MessageResponse, error) {
+	kept, _, err := m.MessagePlacedOn(stream, mr)
+	return kept, err
+}
+
+// MessagePlacedOn takes a Deepgram live result, timed in stream, the stream
+// of the socket that heard it, into the live transcript; a nil stream is the
 // live stream's (SetLiveStream). It returns the part of the result the
 // transcript keeps: mr itself; a copy without its leading words from before
 // the floor (afterFloorLocked), whose Transcript is rebuilt from the words
@@ -176,8 +182,11 @@ func (m *Manager) MessageKept(mr *api.MessageResponse) (*api.MessageResponse, er
 // mr: such words are from before the pause, and go at most to the session
 // the pause ends, never to a later one. The voice reads the result it
 // returns, so no word from before a pause, or from an ended recording, can
-// wake it.
-func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (*api.MessageResponse, error) {
+// wake it. With the result it returns where the session stores its words
+// (placeLocked), read as it takes them: a session can end, and the next
+// start, between this return and the voice reading the result, and the words
+// stay where they were placed.
+func (m *Manager) MessagePlacedOn(stream LiveStream, mr *api.MessageResponse) (*api.MessageResponse, Placement, error) {
 	if mr.FromFinalize {
 		// After the words below are buffered or saved, so a waiter ending the
 		// session on this signal saves them too.
@@ -187,7 +196,7 @@ func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (*ap
 		if mr.IsFinal {
 			m.releasePreroll()
 		}
-		return nil, nil
+		return nil, Placement{}, nil
 	}
 	m.mu.Lock()
 	if stream == nil {
@@ -199,7 +208,7 @@ func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (*ap
 		if mr.IsFinal {
 			m.releasePreroll()
 		}
-		return nil, nil
+		return nil, Placement{}, nil
 	}
 	m.holdPreroll(stream, heardFrom(kept, liveWords(kept)))
 
@@ -209,21 +218,25 @@ func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (*ap
 	m.mu.Lock()
 	kept = m.afterFloorLocked(stream, kept)
 	resumes := m.resumes
-	if kept != nil && mr.IsFinal {
+	var placement Placement
+	if kept != nil {
 		words := liveWords(kept)
 		if len(words) == 0 {
 			// No word timings: one word for the whole sentence (Fix #7).
 			words = []transcribe.Word{{PunctuatedWord: strings.TrimSpace(kept.Channel.Alternatives[0].Transcript)}}
 		}
 		m.timeCapturedLocked(stream, words)
-		m.buffer.AddWords(words)
+		placement = m.placeLocked(words)
+		if mr.IsFinal {
+			m.buffer.AddWords(words)
+		}
 	}
 	m.mu.Unlock()
 	if kept == nil {
 		if mr.IsFinal {
 			m.releasePreroll()
 		}
-		return nil, nil
+		return nil, Placement{}, nil
 	}
 	if mr.IsFinal {
 		m.detector.OnSpeech()
@@ -266,9 +279,9 @@ func (m *Manager) MessageKeptOn(stream LiveStream, mr *api.MessageResponse) (*ap
 		err = m.flushBuffer()
 	}
 	if _, capturing := m.capturingSince(resumes); !capturing {
-		return nil, err
+		return nil, Placement{}, err
 	}
-	return kept, err
+	return kept, placement, err
 }
 
 // capturingSince returns the current session, and whether capture is not
@@ -1351,44 +1364,29 @@ func (m *Manager) SessionOfStart(seq uint64) string {
 	return m.startIDs[seq]
 }
 
-// Placement is where the session stores the words of a result (PlaceKept),
-// in the order Deepgram heard them: the first Gone in no session; the next,
-// up to Split, in session Session, or in none when its end seals it before a
-// flush takes them (raiseFloorToCloseLocked drops what its recording holds);
-// and the rest in the session the start after Starts settles on
-// (SessionOfStart(Starts+1)), as with SessionMark. With Session "", that
-// start takes every word past Gone.
+// Placement is where the session stores the words of a result
+// (MessagePlacedOn), in the order Deepgram heard them: the first Gone in no
+// session; the next, up to Split, in session Session, or in none when its end
+// seals it before a flush takes them (raiseFloorToCloseLocked drops what its
+// recording holds); and the rest in the session the start after Starts
+// settles on (SessionOfStart(Starts+1)), as with SessionMark. With Session
+// "", that start takes every word past Gone.
 type Placement struct {
 	Gone, Split int
 	Session     string
 	Starts      uint64
 }
 
-// PlaceKept is where the session stores the words of kept, a result
-// MessageKeptOn returned for stream (nil: the live stream), read now: one
-// word for each of kept's, or one for a result without word times, as
-// MessageKeptOn buffers them. They are placed as a flush now places them
-// (flushBuffer): words from before the floor in no session; while the end of
-// the current session writes it, they wait for the end, which keeps for the
-// next session only the words its recording did not hold
-// (raiseFloorToCloseLocked); else the current session, or the start a flush
-// would begin, takes them, but for the words an ending session leaves to the
-// next (takeLocked). kept must have an alternative.
-func (m *Manager) PlaceKept(stream LiveStream, kept *api.MessageResponse) Placement {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if stream == nil {
-		stream = m.stream
-	}
-	words := liveWords(kept)
-	if len(words) == 0 {
-		words = []transcribe.Word{{}}
-	}
-	m.timeCapturedLocked(stream, words)
-	p := Placement{Gone: len(words), Starts: m.sessionSeq}
-	if after := m.afterFloorLocked(stream, kept); after != nil {
-		p.Gone = len(kept.Channel.Alternatives[0].Words) - len(after.Channel.Alternatives[0].Words)
-	}
+// placeLocked is where the session stores words, those of a result it keeps
+// as it buffers them, in the hold of m.mu that takes them. They are placed as
+// a flush now places them (flushBuffer): while the end of the current session
+// writes it, they wait for the end, which keeps for the next session only the
+// words its recording did not hold (raiseFloorToCloseLocked); else the
+// current session, or the start a flush would begin, takes them, but for the
+// words an ending session leaves to the next (takeLocked). words must be
+// timed (timeCapturedLocked).
+func (m *Manager) placeLocked(words []transcribe.Word) Placement {
+	p := Placement{Starts: m.sessionSeq}
 	switch {
 	case m.sealedLocked():
 		if floor, ok := m.floorAtCloseLocked(); ok {
@@ -1398,10 +1396,9 @@ func (m *Manager) PlaceKept(stream LiveStream, kept *api.MessageResponse) Placem
 		}
 		p.Split = p.Gone
 	case m.sessionStarts > 0 || m.currentSessionID == "":
-		p.Split = p.Gone
 	default:
-		now, _ := m.takeLocked(words[p.Gone:])
-		p.Session, p.Split = m.currentSessionID, p.Gone+len(now)
+		now, _ := m.takeLocked(words)
+		p.Session, p.Split = m.currentSessionID, len(now)
 	}
 	return p
 }

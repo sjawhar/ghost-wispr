@@ -479,16 +479,19 @@ type keptMessager interface {
 // a pause included (contract 4, R4).
 var _ keptMessager = (*session.Manager)(nil)
 
-// wordPlacer is a session manager that says where it stores the words of a
-// result its transcript kept (session.Manager.PlaceKept): the voice keeps
-// them, and binds a wake, with the meeting that stores them, which for words
-// heard while a meeting's end is written, after its recording closed, is the
-// next meeting.
-type wordPlacer interface {
-	PlaceKept(stream session.LiveStream, kept *api.MessageResponse) session.Placement
+// placedMessager is a session manager that takes each result as a
+// keptMessager does, and also says where it stores the words of the result
+// its transcript kept, as it placed them when it took them
+// (session.Manager.MessagePlacedOn): the voice keeps them, and binds a wake,
+// with the meeting that stores them, which for words heard while a meeting's
+// end is written, after its recording closed, is the next meeting, and for
+// words of a meeting that stops before the voice reads them, still that
+// meeting.
+type placedMessager interface {
+	MessagePlacedOn(stream session.LiveStream, mr *api.MessageResponse) (*api.MessageResponse, session.Placement, error)
 }
 
-var _ wordPlacer = (*session.Manager)(nil)
+var _ placedMessager = (*session.Manager)(nil)
 
 // Message hands a Deepgram result to the session manager, with the stream of
 // the socket that heard it, then what the manager's transcript kept of it to
@@ -512,13 +515,16 @@ func (c transcriptCallback) Message(mr *api.MessageResponse) error {
 		stream = c.stream
 	}
 	kept := mr
-	var placer wordPlacer
+	var placement *voice.Placement
 	var err error
 	switch manager := c.manager.(type) {
 	case nil:
+	case placedMessager:
+		var placed session.Placement
+		kept, placed, err = manager.MessagePlacedOn(stream, mr)
+		placement = (*voice.Placement)(&placed)
 	case keptMessager:
 		kept, err = manager.MessageKeptOn(stream, mr)
-		placer, _ = manager.(wordPlacer)
 	default:
 		err = manager.Message(mr)
 	}
@@ -528,10 +534,7 @@ func (c transcriptCallback) Message(mr *api.MessageResponse) error {
 			heardAt = c.stream.CapturedAt
 		}
 		if t := voiceTranscript(kept, entered, func() (int, bool) { return closings, open }, heardAt); t != nil {
-			if placer != nil {
-				placement := voice.Placement(placer.PlaceKept(stream, kept))
-				t.Placement = &placement
-			}
+			t.Placement = placement
 			c.voice.OnTranscript(t)
 		}
 	}
