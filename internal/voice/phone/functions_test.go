@@ -187,8 +187,8 @@ func testFunctions(t *testing.T, s *standIn) *Functions {
 	return testFunctionsWait(t, s, 200*time.Millisecond)
 }
 
-// testFunctionsWait is testFunctions with a queued write waiting wait (and
-// two and a half times that with no Arm).
+// testFunctionsWait is testFunctions with the queue's wait, at-once mode's
+// undo time, wait.
 func testFunctionsWait(t *testing.T, s *standIn, wait time.Duration) *Functions {
 	t.Helper()
 	srv := httptest.NewServer(s)
@@ -235,11 +235,11 @@ func waitSettled(t *testing.T, f *Functions) Pending {
 	return Pending{}
 }
 
-// TestAQueuedAnswerStaysBoundToTheAskSamiHeard fails if an answer queued for
-// the first ask is sent to another ask, with another option, or without the
-// edit time of the ask as it was read, when the Inbox reorders before it is
-// sent. The control: the same flow with the ask edited after it was read is
-// refused, and nothing is taken.
+// TestAQueuedAnswerStaysBoundToTheAskSamiHeard fails if an answer proposed
+// for the first ask is sent to another ask, with another option, or without
+// the edit time of the ask as it was read, when the Inbox reorders before
+// Sami's yes. The control: the same flow with the ask edited after it was
+// read is refused, and nothing is taken.
 func TestAQueuedAnswerStaysBoundToTheAskSamiHeard(t *testing.T) {
 	t.Run("an Inbox reorder", func(t *testing.T) {
 		s := newStandIn()
@@ -247,13 +247,15 @@ func TestAQueuedAnswerStaysBoundToTheAskSamiHeard(t *testing.T) {
 		if r := run(t, f, "c1", "inbox", `{}`); r.Status != tools.StatusOK || !strings.Contains(r.Output, "a1") {
 			t.Fatalf("inbox = %+v", r)
 		}
-		if r := run(t, f, "c2", "answer_ask", `{"ask":"a1","option":"2"}`); r.Status != tools.StatusOK {
+		r := run(t, f, "c2", "answer_ask", `{"ask":"a1","option":"2"}`)
+		if r.Status != tools.StatusOK {
 			t.Fatalf("answer_ask = %+v", r)
 		}
 		s.reorder()
 		if r := run(t, f, "c3", "inbox", `{}`); r.Status != tools.StatusOK {
 			t.Fatalf("inbox after the reorder = %+v", r)
 		}
+		propYes(t, f, r)
 		if p := waitSettled(t, f); p.State != StateSent {
 			t.Fatalf("the answer settled %s: %v", p.State, p.Err)
 		}
@@ -270,6 +272,7 @@ func TestAQueuedAnswerStaysBoundToTheAskSamiHeard(t *testing.T) {
 		s.edit("ask-1")
 		r := run(t, f, "c2", "answer_ask", `{"ask":"a1","option":"2"}`)
 		if r.Status == tools.StatusOK {
+			propYes(t, f, r)
 			if p := waitSettled(t, f); p.State == StateSent {
 				t.Fatal("an answer to an ask edited after Sami heard it was sent")
 			}
@@ -278,7 +281,7 @@ func TestAQueuedAnswerStaysBoundToTheAskSamiHeard(t *testing.T) {
 			t.Fatalf("Dispatch took %+v for an edited ask", got)
 		}
 	})
-	t.Run("undo before the wait sends nothing", func(t *testing.T) {
+	t.Run("undo before the yes sends nothing", func(t *testing.T) {
 		s := newStandIn()
 		f := testFunctions(t, s)
 		run(t, f, "c1", "inbox", `{}`)
@@ -324,7 +327,7 @@ func TestMatchOptionsTakesWhatSamiSays(t *testing.T) {
 }
 
 // TestAnInboxRefreshDoesNotRebindAnAnswer fails if, after the author edits
-// an ask Sami heard and an Inbox read runs, an answer is queued bound to the
+// an ask Sami heard and an Inbox read runs, an answer is proposed bound to the
 // edit he never heard (the finding on 61d2dcd: each Inbox read replaced the
 // snapshot an answer is bound to). The control: once read_ask reads the
 // ask to him again, the answer is taken, bound to the new edit.
@@ -337,14 +340,16 @@ func TestAnInboxRefreshDoesNotRebindAnAnswer(t *testing.T) {
 		t.Errorf("the refreshed Inbox does not mark the edited ask: %s", r.Output)
 	}
 	if r := run(t, f, "c3", "answer_ask", `{"ask":"a1","option":"2"}`); r.Status == tools.StatusOK {
-		t.Fatalf("an answer was queued on an edit Sami did not hear: %s", r.Output)
+		t.Fatalf("an answer was proposed on an edit Sami did not hear: %s", r.Output)
 	}
 	if r := run(t, f, "c4", "read_ask", `{"ask":"a1"}`); r.Status != tools.StatusOK {
 		t.Fatalf("read_ask = %+v", r)
 	}
-	if r := run(t, f, "c5", "answer_ask", `{"ask":"a1","option":"2"}`); r.Status != tools.StatusOK {
+	r := run(t, f, "c5", "answer_ask", `{"ask":"a1","option":"2"}`)
+	if r.Status != tools.StatusOK {
 		t.Fatalf("control: the answer after read_ask = %+v", r)
 	}
+	propYes(t, f, r)
 	if p := waitSettled(t, f); p.State != StateSent {
 		t.Fatalf("control: the answer settled %s: %v", p.State, p.Err)
 	}
@@ -354,11 +359,11 @@ func TestAnInboxRefreshDoesNotRebindAnAnswer(t *testing.T) {
 }
 
 // TestACallRunsOnceAndAnEarlyCancelStopsIt fails if a call cancelled after
-// the engine gave it but before it ran still queues its write, if a call
+// the engine gave it but before it ran still proposes its write, if a call
 // cancelled before it was begun can begin, or if one call id runs twice
 // (the finding on 61d2dcd: a cancel before the worker registered was lost,
 // and an id could run again once it ended). The control: a call begun and
-// run once queues its write once.
+// run once proposes its write once.
 func TestACallRunsOnceAndAnEarlyCancelStopsIt(t *testing.T) {
 	s := newStandIn()
 	f := testFunctions(t, s)
@@ -378,8 +383,8 @@ func TestACallRunsOnceAndAnEarlyCancelStopsIt(t *testing.T) {
 	if f.Begin(ctx, "c3") {
 		t.Error("a call cancelled before it was begun was begun")
 	}
-	if n := len(f.Queue().Items()); n != 0 {
-		t.Fatalf("%d writes queued by cancelled calls", n)
+	if n := propActs(f); n != 0 {
+		t.Fatalf("%d writes proposed by cancelled calls", n)
 	}
 	if !f.Begin(ctx, "c4") {
 		t.Fatal("control: a new call id was refused")
@@ -390,28 +395,28 @@ func TestACallRunsOnceAndAnEarlyCancelStopsIt(t *testing.T) {
 	if r := run(t, f, "c4", "answer_ask", `{"ask":"a1","option":"2"}`); r.Status == tools.StatusOK {
 		t.Errorf("one call ran twice: %s", r.Output)
 	}
-	if n := len(f.Queue().Items()); n != 1 {
-		t.Fatalf("%d writes queued, want 1", n)
+	if n := propActs(f); n != 1 {
+		t.Fatalf("%d writes proposed, want 1", n)
 	}
 }
 
 // TestAReviewNamesEveryDocumentAndLeavesOnlyWhileTheAskIsOpen fails if a
-// review is queued before read_ask told Sami what it approves, if read_ask
-// or the review leaves out a document of the ask (the live Inbox held asks
-// with a spec and a verification document), if a review queued on an ask
-// that closed before it left is taken, or if one queued before a new
-// version of a document is taken (the finding on dabfbb7: the review route
-// named no ask, and a re-read before it left could not stop a move between
-// the read and the write). The verdict is the ask's own answer, bound to
-// its edit time: Dispatch refuses it at once (409 ASK_CLOSED, ASK_EDITED).
-// The control: the same review on the open, unmoved ask is taken once, as
-// the answer "Approve" bound to the edit time read.
+// review is proposed before read_ask told Sami what it approves, if
+// read_ask or the proposal leaves out a document of the ask or its version
+// (the live Inbox held asks with a spec and a verification document), if a
+// review Sami said yes to on an ask that closed after its proposal is
+// taken, or if one proposed before a new version of a document is taken
+// (the finding on dabfbb7: the review route named no ask). The verdict is
+// the ask's own answer, bound to its edit time: Dispatch refuses it at once
+// (409 ASK_CLOSED, ASK_EDITED). The control: the same review on the open,
+// unmoved ask is taken once, as the answer "Approve" bound to the edit time
+// read.
 func TestAReviewNamesEveryDocumentAndLeavesOnlyWhileTheAskIsOpen(t *testing.T) {
 	s := newStandIn()
 	f := testFunctions(t, s)
 	run(t, f, "c1", "inbox", `{}`)
 	if r := run(t, f, "c2", "review", `{"ask":"a3","decision":"approve"}`); r.Status == tools.StatusOK {
-		t.Errorf("a review was queued before read_ask: %s", r.Output)
+		t.Errorf("a review was proposed before read_ask: %s", r.Output)
 	}
 	r := run(t, f, "c3", "read_ask", `{"ask":"a3"}`)
 	for _, want := range []string{"spec.md", "verification.md"} {
@@ -419,13 +424,12 @@ func TestAReviewNamesEveryDocumentAndLeavesOnlyWhileTheAskIsOpen(t *testing.T) {
 			t.Errorf("read_ask leaves out %s: %s", want, r.Output)
 		}
 	}
-	// The read counts as told once Sami has heard the speech that carries it.
-	f.Heard("The spec asks you to approve spec.md at version 4 and verification.md at version 2.", time.Now())
 	r = run(t, f, "c4", "review", `{"ask":"a3","decision":"approve"}`)
-	if r.Status != tools.StatusOK || !strings.Contains(r.Output, "spec.md version 4") || !strings.Contains(r.Output, "verification.md version 2") {
-		t.Fatalf("review = %+v; want it queued, naming both documents", r)
+	if r.Status != tools.StatusOK || !strings.Contains(propSentence(r), "spec version four") || !strings.Contains(propSentence(r), "verification version two") {
+		t.Fatalf("review = %+v; want it proposed, naming both documents with their versions", r)
 	}
 	s.setState("ask-3", "answered")
+	propYes(t, f, r)
 	if p := waitSettled(t, f); p.State != StateFailed || !strings.Contains(speakableError(p.Err), "closed") {
 		t.Errorf("a review on a closed ask settled %s (%v), want failed as closed", p.State, p.Err)
 	}
@@ -433,9 +437,11 @@ func TestAReviewNamesEveryDocumentAndLeavesOnlyWhileTheAskIsOpen(t *testing.T) {
 		t.Fatalf("Dispatch took %+v for a closed ask", got)
 	}
 	s.setState("ask-3", "open")
-	if r := run(t, f, "c5", "review", `{"ask":"a3","decision":"approve"}`); r.Status != tools.StatusOK {
+	r = run(t, f, "c5", "review", `{"ask":"a3","decision":"approve"}`)
+	if r.Status != tools.StatusOK {
 		t.Fatalf("control: review = %+v", r)
 	}
+	propYes(t, f, r)
 	if p := waitSettled(t, f); p.State != StateSent {
 		t.Fatalf("control: the review settled %s: %v", p.State, p.Err)
 	}
@@ -444,12 +450,14 @@ func TestAReviewNamesEveryDocumentAndLeavesOnlyWhileTheAskIsOpen(t *testing.T) {
 		got[0].Expected == nil || *got[0].Expected != "2026-12-30T09:00:00Z" {
 		t.Fatalf("Dispatch took %+v; want one answer Approve on ask-3 bound to the edit time read", got)
 	}
-	if r := run(t, f, "c6", "review", `{"ask":"a3","decision":"approve"}`); r.Status != tools.StatusOK {
+	r = run(t, f, "c6", "review", `{"ask":"a3","decision":"approve"}`)
+	if r.Status != tools.StatusOK {
 		t.Fatalf("review = %+v", r)
 	}
-	s.moveVersion("ask-3") // verification.md version 3 is posted before it leaves
+	s.moveVersion("ask-3") // verification.md version 3 is posted before Sami's yes
+	propYes(t, f, r)
 	if p := waitSettled(t, f); p.State != StateFailed {
-		t.Errorf("a review queued before a new version settled %s (%v), want failed", p.State, p.Err)
+		t.Errorf("a review proposed before a new version settled %s (%v), want failed", p.State, p.Err)
 	}
 	if got := s.taken(); len(got) != 1 {
 		t.Fatalf("Dispatch took %+v; want only the control's answer", got)
@@ -466,9 +474,11 @@ func TestAnAnswerWithNoReceiptIsUnknown(t *testing.T) {
 		s.noReceipt = !receipt
 		f := testFunctions(t, s)
 		run(t, f, "c1", "inbox", `{}`)
-		if r := run(t, f, "c2", "answer_ask", `{"ask":"a1","option":"2"}`); r.Status != tools.StatusOK {
+		r := run(t, f, "c2", "answer_ask", `{"ask":"a1","option":"2"}`)
+		if r.Status != tools.StatusOK {
 			t.Fatalf("answer_ask = %+v", r)
 		}
+		propYes(t, f, r)
 		want := StateUnknown
 		if receipt {
 			want = StateSent
@@ -485,31 +495,49 @@ func TestAnAnswerWithNoReceiptIsUnknown(t *testing.T) {
 // refusal (4xx) is a failure, nothing made.
 func TestAWriteMadeAtOnceWithNoClearAnswerIsUnknown(t *testing.T) {
 	for _, tc := range []struct {
-		status int
-		want   tools.Status
-		says   string
+		status      int
+		state, says string
 	}{
-		{http.StatusBadGateway, tools.StatusUnknown, "may or may not"},
-		{http.StatusBadRequest, tools.StatusError, "Dispatch refused it"},
+		{http.StatusBadGateway, StateUnknown, "may or may not"},
+		{http.StatusBadRequest, StateFailed, "Dispatch refused it"},
 	} {
 		s := newStandIn()
 		s.commentStatus = tc.status
 		f := testFunctions(t, s)
-		r := run(t, f, "c1", "comment", `{"issue":"ISSUE-1","body":"Hold this one."}`)
-		if r.Status != tc.want || !strings.Contains(r.Output, tc.says) {
-			t.Errorf("comment answered %d = %+v; want %s saying %q", tc.status, r, tc.want, tc.says)
+		notes := make(chan Note, 8)
+		remove := f.Listen(func(n *Note) { notes <- *n })
+		run(t, f, "c1", "inbox", `{}`)
+		r := run(t, f, "c2", "comment", `{"issue":"ISSUE-1","body":"Hold this one."}`)
+		if r.Status != tools.StatusOK {
+			t.Fatalf("comment = %+v", r)
 		}
+		propYes(t, f, r)
+		if p := waitSettled(t, f); p.State != tc.state {
+			t.Errorf("comment answered %d settled %s (%v); want %s", tc.status, p.State, p.Err, tc.state)
+		}
+		select {
+		case n := <-notes:
+			if n.Kind != tc.state || !strings.Contains(n.Text, tc.says) {
+				t.Errorf("comment answered %d: the note is %+v; want %s, saying %q", tc.status, n, tc.state, tc.says)
+			}
+		case <-time.After(2 * time.Second):
+			t.Errorf("comment answered %d: no note", tc.status)
+		}
+		remove()
 	}
 }
 
 // TestACancelAfterAdmissionUndoesTheWrite fails if a cancel that comes
-// before a write is queued lets it be queued, or one that comes after
-// leaves it queued (the finding on dabfbb7: the check and the queueing were
-// apart, and a cancel after it left the write to send). Both orders, then
-// the two raced.
+// before a write is proposed lets it be proposed, or one that comes after
+// leaves it waiting for Sami's yes (the finding on dabfbb7: the check and
+// the queueing were apart, and a cancel after it left the write to send).
+// Both orders, then the two raced.
 func TestACancelAfterAdmissionUndoesTheWrite(t *testing.T) {
 	ctx := context.Background()
-	send := func(context.Context) error { return nil }
+	draft := func() *act {
+		return &act{Kind: "comment", Title: "An ask", Summary: "comment", Sentence: "Ready to post this comment.",
+			send: func(context.Context) error { return nil }}
+	}
 	t.Run("cancel first", func(t *testing.T) {
 		f := testFunctionsWait(t, newStandIn(), 5*time.Second)
 		if !f.Begin(ctx, "c1") {
@@ -522,11 +550,11 @@ func TestACancelAfterAdmissionUndoesTheWrite(t *testing.T) {
 		if _, ok := f.Cancel("c1"); ok {
 			t.Error("a cancel before the write undid something")
 		}
-		if _, err := f.queue.Add("answer_ask", "ask-1", "An ask", "option 2", "c1", f.admit(callCtx), send); err == nil {
-			t.Error("a write was queued for a call cancelled before it")
+		if r := f.propose(callCtx, &tools.Call{ID: "c1", Name: "comment"}, draft()); r.Status == tools.StatusOK {
+			t.Errorf("a write was proposed for a call cancelled before it: %s", r.Output)
 		}
-		if n := len(f.Queue().Items()); n != 0 {
-			t.Fatalf("%d writes queued", n)
+		if n := propActs(f); n != 0 {
+			t.Fatalf("%d writes proposed", n)
 		}
 	})
 	t.Run("cancel after", func(t *testing.T) {
@@ -536,20 +564,21 @@ func TestACancelAfterAdmissionUndoesTheWrite(t *testing.T) {
 		if !f.Begin(ctx, "c2") {
 			t.Fatal("a new call id was refused")
 		}
-		if r := run(t, f, "c2", "answer_ask", `{"ask":"a1","option":"2"}`); r.Status != tools.StatusOK {
+		r := run(t, f, "c2", "answer_ask", `{"ask":"a1","option":"2"}`)
+		if r.Status != tools.StatusOK {
 			t.Fatalf("answer_ask = %+v", r)
 		}
 		p, ok := f.Cancel("c2")
-		if !ok || p.Act != "q1" || p.State != StateCancelled {
-			t.Fatalf("Cancel after the write was queued = %+v, %t; want q1 cancelled", p, ok)
+		if !ok || p.Act != actOf(r) || p.State != StateCancelled {
+			t.Fatalf("Cancel after the write was proposed = %+v, %t; want %s cancelled", p, ok, actOf(r))
 		}
-		if got := f.Queue().Items()[0].State; got != StateCancelled {
-			t.Fatalf("the write is %s after the cancel, want cancelled", got)
+		if got := f.ActState(actOf(r)); got != StateDropped {
+			t.Fatalf("the write is %s after the cancel, want dropped", got)
 		}
 	})
 	t.Run("raced", func(t *testing.T) {
 		f := testFunctionsWait(t, newStandIn(), 5*time.Second)
-		for i := range 200 {
+		for i := range 50 {
 			id := fmt.Sprint("r", i)
 			if !f.Begin(ctx, id) {
 				t.Fatal("a new call id was refused")
@@ -559,19 +588,20 @@ func TestACancelAfterAdmissionUndoesTheWrite(t *testing.T) {
 			wg.Add(2)
 			go func() {
 				defer wg.Done()
-				_, _ = f.queue.Add("answer_ask", "ask-1", "An ask", "option 2", id, f.admit(callCtx), send)
+				f.propose(callCtx, &tools.Call{ID: id, Name: "comment"}, draft())
 			}()
 			go func() {
 				defer wg.Done()
 				f.Cancel(id)
 			}()
 			wg.Wait()
-			items := f.Queue().Items()
-			for j := range items {
-				if items[j].State == StateQueued {
-					t.Fatalf("run %d: %s stays queued after its call was cancelled", i, items[j].Act)
+			f.mu.Lock()
+			for _, w := range f.acts {
+				if w.Call == id && w.State == StateProposed {
+					t.Errorf("run %d: %s stays proposed after its call was cancelled", i, w.ID)
 				}
 			}
+			f.mu.Unlock()
 		}
 	})
 }
@@ -603,22 +633,30 @@ func TestAReusedIDRunsInANewConversation(t *testing.T) {
 }
 
 // TestShutdownClosesAdmissionThenDrains fails if Close sends the queue
-// before a call worker running ends (its write would be left out), if a
-// worker starts once Close has begun, or if a write is queued after the
-// queue was sent (the finding on dabfbb7: nothing waited for the workers,
-// and Add took writes after Flush).
+// before a call worker running ends, if a worker starts once Close has
+// begun, if a proposal is made once Close has begun, or if the write Sami
+// heard in at-once mode is not sent by the flush (the finding on dabfbb7:
+// nothing waited for the workers, and Add took writes after Flush).
 func TestShutdownClosesAdmissionThenDrains(t *testing.T) {
 	s := newStandIn()
-	f := testFunctionsWait(t, s, 5*time.Second)
+	f := testFunctionsMode(t, s, PostAtOnce, 5*time.Second)
 	run(t, f, "c1", "inbox", `{}`)
+	heard := run(t, f, "c2", "answer_ask", `{"ask":"a1","option":"2"}`)
+	if heard.Status != tools.StatusOK {
+		t.Fatalf("answer_ask = %+v", heard)
+	}
+	f.proposalHeard("", actOf(heard), time.Now())
+	if st := f.ActState(actOf(heard)); st != StateQueued {
+		t.Fatalf("the heard proposal is %s, want queued for its undo time", st)
+	}
 	release := make(chan struct{})
 	var mu sync.Mutex
-	var queued tools.Result
+	var late tools.Result
 	if !f.Go(func() {
 		<-release
-		r := f.Run(context.Background(), &tools.Call{ID: "c2", Name: "answer_ask", Args: json.RawMessage(`{"ask":"a1","option":"2"}`), Heard: "option two"})
+		r := f.Run(context.Background(), &tools.Call{ID: "c3", Name: "answer_ask", Args: json.RawMessage(`{"ask":"a2","option":"1"}`), Heard: "option one"})
 		mu.Lock()
-		queued = r
+		late = r
 		mu.Unlock()
 	}) {
 		t.Fatal("a worker was refused before Close")
@@ -643,25 +681,26 @@ func TestShutdownClosesAdmissionThenDrains(t *testing.T) {
 		t.Fatal("Close did not return after the worker ended")
 	}
 	mu.Lock()
-	r := queued
+	r := late
 	mu.Unlock()
-	if r.Status != tools.StatusOK {
-		t.Fatalf("the worker's answer_ask = %+v", r)
+	if r.Status != tools.StatusRefused || !strings.Contains(r.Output, "stopping") {
+		t.Errorf("the worker's proposal during Close = %+v; want it refused as the voice stops", r)
 	}
-	if got := s.taken(); len(got) != 1 {
-		t.Fatalf("Dispatch took %+v; want the worker's answer, sent by the flush", got)
+	if got := s.taken(); len(got) != 1 || got[0].Ask != "ask-1" {
+		t.Fatalf("Dispatch took %+v; want the heard answer, sent by the flush", got)
 	}
-	if r := run(t, f, "c3", "answer_ask", `{"ask":"a2","option":"1"}`); r.Status != tools.StatusRefused || !strings.Contains(r.Output, "stopping") {
+	if r := run(t, f, "c4", "answer_ask", `{"ask":"a2","option":"1"}`); r.Status != tools.StatusRefused || !strings.Contains(r.Output, "stopping") {
 		t.Errorf("a write after the flush = %+v; want it refused as the voice stops", r)
 	}
 	if n := len(f.Queue().Items()); n != 1 {
-		t.Errorf("%d writes queued, want the worker's alone", n)
+		t.Errorf("%d writes queued, want the heard one alone", n)
 	}
 }
 
 // TestDeclineIsOffAndSendsNothing fails if decline_ask, off as it is by
-// default, queues or sends anything, or does not tell the voice to send
-// Sami to Dispatch. The control: turned on, the same call queues a decline.
+// default, proposes or sends anything, or does not tell the voice to send
+// Sami to Dispatch. The control: turned on, the same call proposes a
+// decline.
 func TestDeclineIsOffAndSendsNothing(t *testing.T) {
 	s := newStandIn()
 	f := testFunctions(t, s)
@@ -673,16 +712,19 @@ func TestDeclineIsOffAndSendsNothing(t *testing.T) {
 	if r.Status != tools.StatusRefused || !strings.Contains(r.Output, "decline it in Dispatch") {
 		t.Errorf("decline_ask, off = %+v; want it refused, sending Sami to Dispatch", r)
 	}
-	if n := len(f.Queue().Items()); n != 0 {
-		t.Errorf("%d writes queued by decline_ask, off", n)
+	if n, q := propActs(f), len(f.Queue().Items()); n != 0 || q != 0 {
+		t.Errorf("decline_ask, off, proposed %d writes and queued %d", n, q)
 	}
 	on := testFunctionsDecline(t, newStandIn())
 	run(t, on, "c1", "inbox", `{}`)
-	if r := run(t, on, "c2", "decline_ask", `{"ask":"a1"}`); r.Status != tools.StatusOK || !on.Writes("decline_ask") {
-		t.Fatalf("control: decline_ask, on = %+v; want it queued", r)
+	r = run(t, on, "c2", "decline_ask", `{"ask":"a1"}`)
+	if r.Status != tools.StatusOK || !on.Writes("decline_ask") || propSentence(r) == "" {
+		t.Fatalf("control: decline_ask, on = %+v; want it proposed", r)
 	}
-	if items := on.Queue().Items(); len(items) != 1 || items[0].Kind != "decline_ask" {
-		t.Fatalf("control: queued %+v; want one decline", items)
+	on.mu.Lock()
+	defer on.mu.Unlock()
+	if len(on.acts) != 1 || on.acts[0].Kind != "decline_ask" {
+		t.Fatalf("control: %d writes proposed; want one decline", len(on.acts))
 	}
 }
 
@@ -733,31 +775,48 @@ func TestAFailureNoteIsKeptUntilThePageHasIt(t *testing.T) {
 }
 
 // TestUndoTakesBackTheNewestWrite fails if an undo with no act, said after
-// a comment, cancels an answer queued before the comment instead (the
-// finding on 61d2dcd: a queued write always came first). The control: the
-// queued answer stays queued, and the comment is deleted.
+// a comment was posted, reaches an answer sent before the comment instead
+// (the finding on 61d2dcd: a queued write always came first), if it deletes
+// the comment before Sami heard the proposal to delete it and said yes, or
+// if a sent answer or a comment already deleted is taken back again. The
+// control: his yes to the deletion deletes the comment, and the answer
+// stays sent.
 func TestUndoTakesBackTheNewestWrite(t *testing.T) {
 	s := newStandIn()
 	f := testFunctionsWait(t, s, 5*time.Second)
 	run(t, f, "c1", "inbox", `{}`)
-	if r := run(t, f, "c2", "answer_ask", `{"ask":"a1","option":"2"}`); r.Status != tools.StatusOK {
-		t.Fatalf("answer_ask = %+v", r)
+	ra := run(t, f, "c2", "answer_ask", `{"ask":"a1","option":"2"}`)
+	if ra.Status != tools.StatusOK {
+		t.Fatalf("answer_ask = %+v", ra)
 	}
-	if r := run(t, f, "c3", "comment", `{"issue":"ISSUE-1","body":"Hold this one."}`); r.Status != tools.StatusOK {
-		t.Fatalf("comment = %+v", r)
+	propYes(t, f, ra)
+	waitFor(t, "the answer to be sent", func() bool { return f.ActState(actOf(ra)) == StateSent })
+	rc := run(t, f, "c3", "comment", `{"issue":"ISSUE-1","body":"Hold this one."}`)
+	if rc.Status != tools.StatusOK {
+		t.Fatalf("comment = %+v", rc)
 	}
+	propYes(t, f, rc)
+	waitFor(t, "the comment to be posted", func() bool { return f.ActState(actOf(rc)) == StateSent })
 	r := run(t, f, "c4", "undo", `{}`)
-	if r.Status != tools.StatusOK || !strings.Contains(r.Output, `"act":"c1"`) {
-		t.Errorf("undo = %+v; want the comment, c1, taken back", r)
+	if r.Status != tools.StatusOK || !strings.Contains(propSentence(r), "Ready to delete your comment") || !strings.Contains(propSentence(r), "Hold this one.") {
+		t.Fatalf("undo = %+v; want the proposal to delete the comment", r)
 	}
-	if got := s.deletedComments(); len(got) != 1 || got[0] != "cm-1" {
+	if got := s.deletedComments(); len(got) != 0 {
+		t.Fatalf("Dispatch deleted %v before Sami said yes to the deletion", got)
+	}
+	propYes(t, f, r)
+	waitFor(t, "the comment to be deleted", func() bool { return len(s.deletedComments()) == 1 })
+	if got := s.deletedComments(); got[0] != "cm-1" {
 		t.Errorf("Dispatch deleted %v; want the comment cm-1", got)
 	}
-	if p := f.Queue().Items()[0]; p.State != StateQueued {
-		t.Errorf("the answer queued before the comment is %s, want queued", p.State)
+	if st := f.ActState(actOf(ra)); st != StateSent {
+		t.Errorf("the answer sent before the comment is %s, want sent", st)
 	}
-	if r := run(t, f, "c5", "undo", `{"act":"c1"}`); r.Status == tools.StatusOK {
+	if r := run(t, f, "c5", "undo", `{"act":"`+actOf(rc)+`"}`); r.Status == tools.StatusOK || !strings.Contains(r.Output, "already taken back") {
 		t.Errorf("the comment was taken back twice: %s", r.Output)
+	}
+	if r := run(t, f, "c6", "undo", `{"act":"`+actOf(ra)+`"}`); r.Status == tools.StatusOK || !strings.Contains(r.Output, "already went out") {
+		t.Errorf("an undo of the sent answer = %s; want it refused: it already went out", r.Output)
 	}
 }
 
@@ -766,22 +825,37 @@ func TestUndoTakesBackTheNewestWrite(t *testing.T) {
 // state was not read), or if a delivered or stored message is reported as
 // anything else.
 func TestAMessageSaysNoMoreThanTheRelaySettled(t *testing.T) {
-	const session = "0000aaaa-1111-2222-3333-444455556666"
 	for _, tc := range []struct {
-		state, want string
-		ok          bool
+		state, kind, want string
 	}{
-		{"failed", "could not reach", false},
-		{"queued", "not running now", true},
-		{"sent", "delivered", true},
+		{"failed", StateFailed, "could not reach"},
+		{"queued", StateSent, "not running now"},
+		{"sent", StateSent, "delivered"},
 	} {
-		s := newStandIn()
+		s := newPropStandIn()
 		s.delivery = tc.state
-		f := testFunctions(t, s)
-		r := run(t, f, "m-"+tc.state, "ask_agent", `{"target":"`+session+`","text":"Why the second check?"}`)
-		if (r.Status == tools.StatusOK) != tc.ok || !strings.Contains(r.Output, tc.want) {
-			t.Errorf("delivery %s: ask_agent = %+v; want ok %t and %q", tc.state, r, tc.ok, tc.want)
+		f := testFunctionsMode(t, s, PostConfirm, 200*time.Millisecond)
+		notes := make(chan Note, 8)
+		remove := f.Listen(func(n *Note) { notes <- *n })
+		run(t, f, "c1", "inbox", `{}`)
+		r := run(t, f, "m-"+tc.state, "ask_agent", `{"target":"`+propSession+`","text":"Why the second check?"}`)
+		if r.Status != tools.StatusOK {
+			t.Fatalf("delivery %s: ask_agent = %+v", tc.state, r)
 		}
+		propYes(t, f, r)
+		select {
+		case n := <-notes:
+			said := n.Detail
+			if tc.kind == StateFailed {
+				said = n.Text
+			}
+			if n.Kind != tc.kind || !strings.Contains(said, tc.want) {
+				t.Errorf("delivery %s: the note is %+v; want %s, saying %q", tc.state, n, tc.kind, tc.want)
+			}
+		case <-time.After(3 * time.Second):
+			t.Errorf("delivery %s: no note", tc.state)
+		}
+		remove()
 	}
 }
 

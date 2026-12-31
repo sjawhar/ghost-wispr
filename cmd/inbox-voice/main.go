@@ -21,6 +21,8 @@
 //	VOICE_PATH_TOKEN      the secret first path segment
 //	PORT                  the port on 127.0.0.1 (default 8787)
 //	STATE_DIR             where the audit log goes (default: the working directory)
+//	POST_MODE             how a write leaves: confirm (default), only on Sami's spoken yes after he
+//	                      heard its proposal; or at-once, 8 s after he heard it unless he says undo
 package main
 
 import (
@@ -76,6 +78,10 @@ func run() error {
 		return errors.New("set DISPATCH_URL, and DISPATCH_TOKEN_ENV to the name of a set variable that holds the Dispatch token")
 	}
 	token := os.Getenv(tokenEnv)
+	mode, err := phone.ParsePostMode(os.Getenv("POST_MODE"))
+	if err != nil {
+		return err
+	}
 	d := phone.NewDispatch(dispatchURL, token, nil)
 	d.Assignee = cmp.Or(strings.TrimSpace(os.Getenv("INBOX_ASSIGNEE")), "me")
 	records, err := dispatch.NewClient(dispatchURL, token, nil)
@@ -100,7 +106,7 @@ func run() error {
 		return err
 	}
 	defer func() { _ = audit.Close() }()
-	functions := phone.NewFunctions(phone.FunctionsConfig{Set: set, Dispatch: d, GitHub: gh, Audit: audit, Logf: logf})
+	functions := phone.NewFunctions(phone.FunctionsConfig{Set: set, Dispatch: d, GitHub: gh, Audit: audit, Mode: mode, Logf: logf})
 
 	v, err := newVoice()
 	if err != nil {
@@ -135,20 +141,21 @@ func run() error {
 	defer stop()
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
-	logf("inbox-voice: revision %s listening on %s with %s", revision, addr, v.Engine())
+	logf("inbox-voice: revision %s listening on %s with %s; writes post mode %s", revision, addr, v.Engine(), functions.Mode())
 	select {
 	case err := <-errc:
 		return err
 	case <-ctx.Done():
 	}
-	logf("inbox-voice: stopping: queued writes are sent first")
+	logf("inbox-voice: stopping: writes Sami committed are sent first; proposals still waiting are dropped")
 	shutdown, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdown)
 	// The order matters: the call ends first, which cancels its function
-	// calls; functions.Close then admits no new call worker, waits for
-	// those running, and only then sends the queue (a write queued after
-	// that is refused, refused_shutdown) and audits each outcome.
+	// calls and drops its proposal still waiting; functions.Close then
+	// admits no new call worker or proposal (refused_shutdown), waits for
+	// the workers running, and only then sends the queue and audits each
+	// outcome.
 	mu.Lock()
 	c := current
 	mu.Unlock()
