@@ -78,7 +78,15 @@ func newRefinedSession(t *testing.T, store func(*storage.SQLiteStore) session.St
 	}
 	s.manager = session.NewManager(store(s.db), nil, nil, nil, session.NewDetector(time.Hour), 0)
 	s.manager.SetBatchTranscriber(oneLineTranscriber(supersededLine))
-	t.Cleanup(func() { _ = s.manager.StopBackground(context.Background()) })
+	t.Cleanup(func() {
+		// Bounded: background work that outlives its stop fails the test
+		// here instead of hanging the package.
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := s.manager.StopBackground(ctx); err != nil {
+			t.Errorf("the manager's background work did not end within 30 s of its stop: %v", err)
+		}
+	})
 	return s
 }
 
@@ -298,7 +306,11 @@ func TestAnOlderRetryThatGivesWayKeepsTheNewerPressesFailureWarning(t *testing.T
 	older := make(chan error, 1)
 	go func() { older <- retry(context.Background(), id) }()
 	waitSuperseded(t, asked, "the older press did not call the sealed hook")
-	if err := retry(context.Background(), id); err == nil {
+	// Bounded: a newer press that waits for the sealed lines, which the hook
+	// never reports here, ends with this context.
+	newerCtx, cancelNewer := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelNewer()
+	if err := retry(newerCtx, id); err == nil {
 		t.Fatal("control: the newer press, whose mark failed, returned no error")
 	}
 	if keys := warnings.KeysWithPrefix(refinementRetryWarningKeyPrefix); len(keys) != 1 {
@@ -424,9 +436,12 @@ func TestAMergeWhoseRestoreFailsRecordsNoFailureOverARetry(t *testing.T) {
 				return errors.New("the session's lines are not sealed yet")
 			})
 			restoring, fail := make(chan struct{}), make(chan struct{})
-			runner := retryRunner(s.db, func() string { return s.dir }, func(context.Context, storage.Session) (deletionRecordingSet, error) {
+			runner := retryRunner(s.db, func() string { return s.dir }, func(ctx context.Context, _ storage.Session) (deletionRecordingSet, error) {
 				close(restoring)
-				<-fail
+				select { // bounded: the stop ends a restore the test never failed
+				case <-fail:
+				case <-ctx.Done():
+				}
 				return deletionRecordingSet{}, errors.New("synthetic failure of the merge's restore")
 			}, s.manager.RefineSession, newWarningsRegistry())
 			hook := mergedSessionHook(s.manager, s.db, fixedSummarizerOf(fixedSummarizer{}), &recordingBroadcaster{}, func(string) {}, runner.retryRefinement, newMergedRefinementFailureRecorder(s.db))
@@ -634,9 +649,12 @@ func TestAMergeWhoseRestoreFailsAfterAnotherAttemptCompletedMakesNoSummary(t *te
 	summaries := &countingUnitSummarizer{}
 	s.manager.SetSummarizer(summaries)
 	restoring, fail := make(chan struct{}), make(chan struct{})
-	runner := retryRunner(s.db, func() string { return s.dir }, func(context.Context, storage.Session) (deletionRecordingSet, error) {
+	runner := retryRunner(s.db, func() string { return s.dir }, func(ctx context.Context, _ storage.Session) (deletionRecordingSet, error) {
 		close(restoring)
-		<-fail
+		select { // bounded: the stop ends a restore the test never failed
+		case <-fail:
+		case <-ctx.Done():
+		}
 		return deletionRecordingSet{}, errors.New("the merge's restore is refused")
 	}, s.manager.RefineSession, newWarningsRegistry())
 	runner.background = s.manager
@@ -689,7 +707,11 @@ func TestACancelledOlderRetryKeepsTheNewerFailureWarning(t *testing.T) {
 	older := make(chan error, 1)
 	go func() { older <- runner.retryRefinement(ctx, s.id) }()
 	waitSuperseded(t, asked, "the older Retry did not wait")
-	if err := runner.retryRefinement(context.Background(), s.id); err == nil {
+	// Bounded: a newer Retry that waits for the sealed lines, which the hook
+	// never reports here, ends with this context.
+	newerCtx, cancelNewer := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelNewer()
+	if err := runner.retryRefinement(newerCtx, s.id); err == nil {
 		t.Fatal("control: the newer Retry's mark did not fail")
 	}
 	if len(warnings.KeysWithPrefix(refinementRetryWarningKeyPrefix)) != 1 {

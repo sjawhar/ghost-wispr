@@ -1427,10 +1427,11 @@ func (m *Manager) summarizeUnder(ctx context.Context, sessionID string, startedA
 	if summarizer == nil {
 		// Without a summarizer the summary completes empty, which keeps the
 		// session's summary as it is and leaves it owed, so the first backlog
-		// with a summarizer makes it. An empty write leaves the summary
-		// version and Envoy delivery state alone, so a summary Envoy already
-		// has is not sent again.
-		if err := m.store.UpdateSummary(claim, read, storage.SummaryFields{SpeakerNames: "{}"}); err != nil {
+		// with a summarizer makes it: it is stored as a read of no transcript
+		// revision (storage.SummaryReadAt), which owedEmptySummary takes. An
+		// empty write leaves the summary version and Envoy delivery state
+		// alone, so a summary Envoy already has is not sent again.
+		if err := m.store.UpdateSummary(claim, storage.SummaryReadAt(read.Generation), storage.SummaryFields{SpeakerNames: "{}"}); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				// A newer start took the summary, or the text changed: that
 				// run completes and syncs it.
