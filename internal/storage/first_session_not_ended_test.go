@@ -136,10 +136,11 @@ func TestAJoinListensToNoTestDiscardedOrMergedMeeting(t *testing.T) {
 // trailing zeros out, so a time on the second itself ("...:05Z") follows one
 // a fraction later ("...:05.9Z") as text while it came first. A meeting that
 // ended on the second, before the join, would then be one that had not
-// ended, and a start on the second would lose to a later one. It breaks if
-// the query compares ended_at's text with the join's time, if it picks the
-// first row of ORDER BY started_at, and if it stops at the first row it
-// keeps.
+// ended; a join made on the second itself would lose the meeting that ended
+// a fraction after it; and a start on the second would lose to a later one.
+// It breaks if the query compares ended_at's text with the join's time, if
+// it picks the first row of ORDER BY started_at, and if it stops at the
+// first row it keeps.
 func TestAJoinsMeetingIsReadByTimesNotTheirText(t *testing.T) {
 	runParallel(t)
 	store := newTestSQLiteStore(t)
@@ -152,6 +153,10 @@ func TestAJoinsMeetingIsReadByTimesNotTheirText(t *testing.T) {
 	if session, ok := listensTo(t, store, second.Add(500*time.Millisecond), ""); !ok || session.ID != "ended-a-fraction-later" {
 		t.Errorf("a join made half a second after %s listens to %q (found %t); want \"ended-a-fraction-later\", the one meeting that had not ended",
 			second.Format(time.RFC3339), session.ID, ok)
+	}
+	if session, ok := listensTo(t, store, second, ""); !ok || session.ID != "ended-a-fraction-later" {
+		t.Errorf("a join made on the second %s listens to %q (found %t); want \"ended-a-fraction-later\", which ended 0.9 s after it",
+			second.Format(time.RFC3339Nano), session.ID, ok)
 	}
 
 	later := second.Add(time.Hour)
