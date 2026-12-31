@@ -712,7 +712,14 @@ func TestASpokenUndoKeepsTheWriteItSpeaksOf(t *testing.T) {
 	if !flagged("Undo that.", "I requested changes.") {
 		t.Error("control: a claim of changes requested, after a spoken undo could not take back the approval, passed")
 	}
+	// The program's notes for the refused undo and the correction go out
+	// on their own; a write needs Sami's words after the last of them, as
+	// in a call: he asks for the comment once they are out.
+	waitFor(t, "the program's notes to the voice", func() bool {
+		return conv.told("Sami said undo, but nothing was taken back") >= 2 && conv.told("Correction from the program") >= 1
+	})
 	r6Inbox(t, conv)
+	propUtter(t, c, conv, "Comment on the release notes issue: hold the notes.")
 	conv.call("c4", "comment", `{"issue":"APP-3","body":"Hold the notes."}`)
 	rc := conv.answer(t, "c4")
 	if actOf(rc) == "" {
