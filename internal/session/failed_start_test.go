@@ -2,7 +2,6 @@ package session
 
 import (
 	"errors"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -14,11 +13,7 @@ import (
 // session whose recording never started is no meeting, so it is discarded,
 // and no meeting list, join or Drive sync counts it.
 func TestAFailedStartDiscardsTheSession(t *testing.T) {
-	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "start.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
+	store := openStore(t, "start.db")
 	manager := NewManager(store, &recorderMock{startErr: errors.New("synthetic recorder start failure")}, nil, nil, NewDetector(time.Hour), 0)
 	if err := manager.ensureSessionStarted(time.Now().UTC()); err == nil {
 		t.Fatal("control: the start whose recorder failed reported no error")
