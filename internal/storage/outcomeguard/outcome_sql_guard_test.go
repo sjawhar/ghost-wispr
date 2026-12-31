@@ -721,7 +721,7 @@ func TestEveryOutcomeStatementNamesItsAttempt(t *testing.T) {
 		}
 	}
 	// Anchors: writers the guard must find, or it reads the wrong files.
-	for _, fn := range []string{"ReleaseSummary", "ClaimRefinement", "startSummary", "RecoverInterruptedSummaries", "RecoverStaleRefinements", "EndSession", "MergeSessions"} {
+	for _, fn := range []string{"releaseSummary", "ClaimRefinement", "startSummary", "RecoverInterruptedSummaries", "RecoverStaleRefinements", "EndSession", "MergeSessions"} {
 		if !seenFn[fn] {
 			t.Errorf("control: no outcome statement found in %s, which writes one; the guard reads the wrong files", fn)
 		}
@@ -1180,9 +1180,13 @@ func TestClaimsAreMadeOnlyByStarts(t *testing.T) {
 			literal := func(lit *ast.CompositeLit, typeName string) {
 				literals++
 				switch {
+				case len(lit.Elts) == 0:
+					// The zero claim, the value `var c storage.RefinementClaim`
+					// also gives: it holds no session, and every claim write
+					// refuses it (x_attempt > 0; the seams' "zero" cases).
 				case !inStorage:
 					violation(t, "%s: %s makes a %s outside storage; only a start makes one", fset.Position(lit.Pos()), where, typeName)
-				case len(lit.Elts) > 0 && !slices.Contains(claimBuilders[typeName], where):
+				case !slices.Contains(claimBuilders[typeName], where):
 					violation(t, "%s: %s fills a %s; only %v fill one", fset.Position(lit.Pos()), where, typeName, claimBuilders[typeName])
 				}
 			}

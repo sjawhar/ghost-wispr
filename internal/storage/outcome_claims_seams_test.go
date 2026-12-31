@@ -257,13 +257,13 @@ func seamClaimWrites() map[string]seamClaimWrite {
 			},
 		},
 		// FailRefinement: the commit of an attempt that claimed the
-		// transcription.
+		// transcription. Its once-condition (running, or a start's mark)
+		// refuses a second failure under one claim (R12Reviewer S1-2).
 		"FailRefinement": {
 			start: func(t *testing.T, s *SQLiteStore, id string) reflect.Value {
 				return reflect.ValueOf(seamRunningRefinement(t, s, id))
 			},
-			args:    seamClaimAndWord,
-			notOnce: "plan review log W2: FailRefinement has no once-condition; the single commit per attempt (step 2) is the guarantee",
+			args: seamClaimAndWord,
 		},
 		// RestoreAudioForRefinement: before is the row's path, read before
 		// the restore, on an attempt that restores the recording first.
@@ -286,6 +286,17 @@ func seamClaimWrites() map[string]seamClaimWrite {
 		"FinishRefinementResume": {
 			start: func(t *testing.T, s *SQLiteStore, id string) reflect.Value {
 				return reflect.ValueOf(seamResumedRefinement(t, s, id))
+			},
+			args: seamClaimArgs,
+		},
+		// ReleaseRefinementSummary: an attempt that ends with no commit puts
+		// back the summary its start took, while that summary is still
+		// running at the start's number (plan v5.3): a summary was running
+		// when the refinement started.
+		"ReleaseRefinementSummary": {
+			start: func(t *testing.T, s *SQLiteStore, id string) reflect.Value {
+				seamStartSummary(t, s, id)
+				return reflect.ValueOf(seamStartRefinement(t, s, id))
 			},
 			args: seamClaimArgs,
 		},
@@ -347,10 +358,10 @@ func seamUnheldClaims(typ reflect.Type, id string) map[string]reflect.Value {
 		return map[string]reflect.Value{"zero": reflect.ValueOf(SummaryClaim{}), "unstarted": reflect.ValueOf(SummaryClaim{sessionID: id})}
 	case reflect.TypeOf(RefinementClaim{}):
 		return map[string]reflect.Value{"zero": reflect.ValueOf(RefinementClaim{}),
-			"unstarted": reflect.ValueOf(RefinementClaim{sessionID: id, summary: SummaryClaim{sessionID: id}})}
+			"unstarted": reflect.ValueOf(RefinementClaim{sessionID: id})}
 	case reflect.TypeOf(&RefinementClaim{}):
 		return map[string]reflect.Value{"zero": reflect.ValueOf(&RefinementClaim{}),
-			"unstarted": reflect.ValueOf(&RefinementClaim{sessionID: id, summary: SummaryClaim{sessionID: id}})}
+			"unstarted": reflect.ValueOf(&RefinementClaim{sessionID: id})}
 	}
 	return nil
 }

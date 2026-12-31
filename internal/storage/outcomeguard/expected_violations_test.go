@@ -35,8 +35,6 @@ var expectedViolations = []string{
 	"cmd/ghost-wispr/session_warnings.go: Clear of a refinement warning in the registry (key part \"segment-deletion-refinement:\"); it is read from the session row now",
 	"cmd/ghost-wispr/session_warnings.go: the key \"refinement-model-\" of a refinement warning the registry no longer holds",
 	"cmd/ghost-wispr/stop_recovery.go: Set of a refinement warning in the registry (key part \"retry-refinement-\"); it is read from the session row now",
-	"internal/storage/claims.go: RefinementClaim.summary holds a SummaryClaim: a claim gives out no other claim; it keeps the other's number as an int",
-	"internal/storage/claims.go: scanRefinementStart fills a SummaryClaim; only [startSummaryIn SummaryBatchSessions] fill one",
 	"internal/storage/kept_recording.go RecordKeptRecordingLegacy sets refinement_status,refinement_resume: VIOLATION; missing: refinement_attempt",
 	"internal/storage/recording_restore.go RestoreAudioForRefinementLegacy sets refinement_status,refinement_resume: VIOLATION; missing: refinement_attempt",
 	"internal/storage/refined_segments.go PublishRefinementAtGeneration sets refinement_status,refined_transcript,refinement_model,refined_revision: VIOLATION; missing: refinement_attempt",

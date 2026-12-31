@@ -300,7 +300,7 @@ func newOrderHarness(t *testing.T, db *storage.SQLiteStore, n int, removed, swee
 		return nil
 	})
 	h.warnings = newWarningsRegistry()
-	h.manager.SetRefinementWarningHook(refinementWarningHook(h.warnings))
+	probeWireRefinementWarnings(h.manager, h.warnings)
 	t.Cleanup(func() { _ = h.manager.StopBackground(context.Background()) })
 	h.runner = retryRunner(h.db, func() string { return dir }, h.restore, h.manager.RefineSession, h.warnings)
 	h.runner.background = h.manager
