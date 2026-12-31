@@ -772,21 +772,29 @@ the supplied project key case-insensitively against the current Dispatch keys; w
 snapshot it sends the supplied value unchanged for Dispatch to validate, without guessing a project
 name.
 
-The models do not always keep to that. Asked with the functions a Pi declares, GPT-Live's backend
-filed 73 of 1,300 requests that named no project in one it guessed, and Deepgram's model 35 of
-1,420. Nearly every guess was for a title or a place with a word like a key: "file an issue in the
-legal library: the lamp is broken" was often filed in the project LEGAL, and, in the backend, "open
-a ticket: ops phones ring twice" in OPS. With a project named, the backend filed 1,305 of 1,310 at
-once, and Deepgram's model 1,346 of 1,445; for the rest the voice mostly asked which project.
-Deepgram's model asks most often when the word for the project is not its key ("the plans project"
-for PLAN, "in doc" for DOCS), and always did after "add a data issue called clean the old tables".
-What GPT-Live's speaking model does with either kind is not measured.
+The models do not always keep to that. They were asked with the functions a Pi declares and two
+lists of project keys: up to 10 invented ones, and the 30 of a real Dispatch, where keys are also
+common words and people's first names. Of requests that named no project, most with a word like a
+key in them, GPT-Live's backend filed 43 of 1,620 in a project it guessed with the first list and 66
+of 480 with the second, and Deepgram's model 0 of 1,740 and 0 of 480. The backend's guesses came
+mostly from issues for a person whose first name is a key, and from titles, meetings and places that
+hold a key. After the room had talked of a project, it sometimes filed there a request that named
+none. Both models can take a team that Dispatch does not have for a project near it in meaning, such
+as "in recruitment" for HIRE: the backend did for 57 of 120 such requests, Deepgram's model for 23,
+which are not in the counts above. With a project named, the backend filed 1,526 of 1,550 and 458 of
+480 at once, and Deepgram's model 1,641 of 1,685 and 416 of 480; for the rest the voice mostly asked
+which project. The usual misses are a title said before the project ("put ... on the ... board as an
+issue") and "open a ... ticket", which Deepgram's model hardly ever filed with the second list. What
+GPT-Live's speaking model does with either kind is not measured.
 
-The two models are told this in different texts, side by side in `internal/voice/tools/acts.go`.
-With the backend's (`ProjectGuidance`) alone, Deepgram's model filed 266 of 360 requests that named
-a project; with its own (`DeepgramProjectGuidance`) in its prompt, 357 of 360. With Deepgram's text
-in place of its own, the backend guessed for 39 of 360 requests that named no project; with its own,
-for 1.
+The models are told this in different texts, side by side in `internal/voice/tools/acts.go`, each in
+its voice's prompt and in the description of `file_issue`. GPT-Live has one, `ProjectGuidance`, in
+both places. With Deepgram's in its place, the backend guessed for 221 of 600 requests that named no
+project; with its own, for 24. The Deepgram voice has `DeepgramProjectGuidance` in its prompt and
+`DeepgramDescriptionGuidance` in the description. With GPT-Live's text in both places, its model
+filed 336 of 530 requests that named a project; with its own two, 527 of 530. With its prompt's text
+in the description too, it guessed for 20 of 600 requests that named no project; with its own two,
+for 0.
 
 When a requested write has the required information, Wispr proceeds without asking for a
 confirmation. It asks for information that is missing or ambiguous, such as the destination

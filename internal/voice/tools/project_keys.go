@@ -24,7 +24,7 @@ func projectKey(input string, keys []string) (string, bool) {
 // projectKeyInstructions describes the snapshot at session open. Admission
 // resolves the call against the latest snapshot, which can since have changed.
 func projectKeyInstructions(keys []string) string {
-	instructions := "Supply the project's key, not its name. " + ProjectGuidance + " If the project is unclear, ask the room."
+	instructions := "If the project is unclear, ask the room."
 	if len(keys) != 0 {
 		instructions += " Current project keys: " + strings.Join(keys, ", ") + "."
 	}

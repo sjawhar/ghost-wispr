@@ -69,13 +69,13 @@ func TestFileIssueDescriptionUsesCurrentProjectKeys(t *testing.T) {
 	find := func() string {
 		for _, fn := range set.Functions() {
 			if fn.Name == "file_issue" {
-				return fn.Description
+				return fn.DescriptionFor("VOICE-TEXT")
 			}
 		}
 		return ""
 	}
-	if desc := find(); !strings.Contains(desc, "SMOKE") || !strings.Contains(desc, "INFRA") {
-		t.Fatalf("description %q does not list current keys", desc)
+	if desc := find(); !strings.Contains(desc, "SMOKE") || !strings.Contains(desc, "INFRA") || !strings.Contains(desc, "VOICE-TEXT") {
+		t.Fatalf("description %q does not list current keys, or lacks the voice's own text", desc)
 	}
 	keys = []string{"NEXT"}
 	if desc := find(); !strings.Contains(desc, "NEXT") || strings.Contains(desc, "SMOKE") {

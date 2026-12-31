@@ -54,27 +54,46 @@ const WriteGuidance = "When a requested Dispatch write or undo has all required 
 // calls file_issue.
 const IssueGuidance = "To file an issue, a project and a title are enough: file it at once, and do not ask the room for a description."
 
-// ProjectGuidance and DeepgramProjectGuidance say what a request that names no
-// project needs: the room's answer, not the voice's guess. Their examples show
-// a word that resembles a key where it names the project and where it does not.
+// These say what a request that names no project needs: the room's answer, not
+// the voice's guess. Their examples show a word that resembles a key where it
+// names the project and where it does not. Each voice's models are told it in
+// their prompt (Routing) and in file_issue's description
+// (Function.DescriptionFor), and they read the words differently:
 //
-// The models read them differently, so there are two. ProjectGuidance is in
-// file_issue's description, which every model that calls it reads, and in
-// GPT-Live's prompts. With it alone Deepgram's model also asks for the project
-// after "open a garden issue, the title is ...", which names one, so that
-// voice's prompt has the longer text; in GPT-Live's backend the longer text
-// files more of the requests that name none.
+//   - ProjectGuidance is GPT-Live's, in both places: for the model that speaks
+//     and for the backend that calls the function. With Deepgram's texts that
+//     backend files far more of the requests that name no project.
+//   - DeepgramProjectGuidance is in the Deepgram voice's prompt. With GPT-Live's
+//     text alone its model also asks for the project after "file a garden bug
+//     called ...", which names one.
+//   - DeepgramDescriptionGuidance is in that voice's description of file_issue.
+//     With the prompt's text there, or none, its model takes "in the garden
+//     library" for the project.
 const (
-	ProjectGuidance = "If the room named no project, do not file the issue: ask which one, and never choose one yourself. " +
-		"'File a bug in gardening: the gate sticks' and 'make a garden issue called gate sticks' name the project GARDEN; " +
-		"'file an issue: the garden gate sticks', 'file a bug: gardening takes too long', 'file an issue in the garden room: the door sticks', " +
-		"'file an issue in the garden center: the lamp is out' and 'file an issue about the garden: the gate sticks' name none."
+	ProjectGuidance = "If the room named no project, do not file the issue: ask which one, and never choose one yourself. 'File a bug in gardening: the " +
+		"gate sticks' and 'make a garden issue called gate sticks' name the project GARDEN; 'file an issue: the garden gate sticks', 'file " +
+		"a bug: gardening takes too long', 'open a ticket: garden lamps flicker', 'add an issue: garden lamps flicker', 'file an issue in " +
+		"the garden room: the door sticks', 'file an issue in the garden center: the lamp is out' and 'file an issue about the garden: the " +
+		"gate sticks' name none. A person, a place, a channel, a meeting, a team or a thing with the word in its name is not the project: " +
+		"the garden room, desk, channel, meeting, team, server or page, or a person called Garden, is not GARDEN."
 
-	DeepgramProjectGuidance = "The words that say where the issue goes, or whose issue it is, name the project, wherever they stand, and a longer or shorter word for a key is that key: " +
-		"'file a bug in gardening: the gate sticks', 'make a garden issue called gate sticks', 'open a garden ticket, the title is gate sticks' and " +
-		"'gate sticks, it belongs on the garden board' name the project GARDEN. A title, a room or a subject names none: " +
-		"after 'file an issue: the garden gate sticks', 'file an issue in the garden room: the door sticks' or 'file an issue about the garden: the gate sticks', " +
-		"do not file the issue, ask which project, and never choose one yourself."
+	DeepgramProjectGuidance = "The words that say where the issue goes, or whose issue it is, name the project, wherever they stand, and a longer, shorter or " +
+		"plural word for a key is that key, so gardening, gardens and gard are all GARDEN: 'file an issue in the gardens project: the gate " +
+		"sticks', 'file a bug in gardening: the gate sticks', 'add a garden issue called mend the gate', 'file a garden bug called gate " +
+		"sticks', 'I need a garden ticket: the gate sticks', 'open a garden ticket, the title is gate sticks', 'put gate sticks on the " +
+		"garden board' and 'the gate sticks, put it in gardening' name the project GARDEN. A title, a room, a person or a subject names " +
+		"none: after 'file an issue: the garden gate sticks', 'file a bug: gardening takes too long', 'file an issue in the garden room: " +
+		"the door sticks', 'file an issue in the garden center: the lamp is out' or 'file an issue about the garden: the gate sticks', do " +
+		"not file the issue, ask which project, and never choose one yourself. When a key is also a person's name, an issue for that person " +
+		"names no project; that person's project does."
+
+	DeepgramDescriptionGuidance = "If the room named no project, do not file the issue: ask which one, and never choose one yourself. 'File a bug in gardening: the " +
+		"gate sticks', 'make a garden issue called gate sticks' and 'put gate sticks on the garden board as an issue' name the project " +
+		"GARDEN; 'file an issue: the garden gate sticks', 'file a bug: gardening takes too long', 'open a ticket: garden lamps flicker', " +
+		"'add an issue: garden lamps flicker', 'file an issue in the garden room: the door sticks', 'file an issue in the garden center: " +
+		"the lamp is out' and 'file an issue about the garden: the gate sticks' name none. A place, a channel, a meeting, a team or a thing " +
+		"with the word in its name is not the project: the garden room, desk, channel, meeting, team, server or page is not GARDEN. When a " +
+		"key is also a person's name, an issue for that person names no project; that person's project does."
 )
 
 func registerActHandlers(s *Set, cfg *Config) {

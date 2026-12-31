@@ -291,7 +291,7 @@ func delegationTools(functions []tools.Function) []tool {
 	out = append(out, tool{Type: "web_search"})
 	for i := range functions {
 		function := &functions[i]
-		out = append(out, tool{Type: "function", Name: function.Name, Description: function.Description, Parameters: function.Parameters})
+		out = append(out, tool{Type: "function", Name: function.Name, Description: function.DescriptionFor(tools.ProjectGuidance), Parameters: function.Parameters})
 	}
 	return out
 }

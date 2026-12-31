@@ -124,7 +124,7 @@ func (a *Agent) settings(s *voice.Start) (settings, error) {
 		if len(params) == 0 {
 			params = noParameters
 		}
-		functions[i] = functionEntry{Name: f.Name, Description: f.Description, Parameters: params, DeferUntilEOT: f.Writes}
+		functions[i] = functionEntry{Name: f.Name, Description: f.DescriptionFor(tools.DeepgramDescriptionGuidance), Parameters: params, DeferUntilEOT: f.Writes}
 	}
 	think := make([]thinkSettings, len(a.think))
 	for i, m := range a.think {

@@ -22,6 +22,21 @@ type Function struct {
 	Name, Description string
 	Parameters        json.RawMessage
 	Writes            bool
+	// projectRule is the end of file_issue's description, which comes after
+	// the calling voice's own text for a request that names no project
+	// (DescriptionFor). It is empty for every other function.
+	projectRule string
+}
+
+// DescriptionFor is the function's description for the model of one voice.
+// file_issue's holds projectGuidance, that voice's text for a request that
+// names no project (ProjectGuidance or DeepgramDescriptionGuidance); any other
+// function's is its Description.
+func (f *Function) DescriptionFor(projectGuidance string) string {
+	if f.projectRule == "" {
+		return f.Description
+	}
+	return f.Description + " " + projectGuidance + " " + f.projectRule
 }
 
 // Call is one request from a voice to run a Function.
@@ -199,7 +214,8 @@ func (s *Set) Functions() []Function {
 			if s.actConfig.ProjectKeys != nil {
 				keys = s.actConfig.ProjectKeys()
 			}
-			function.Description += " " + projectKeyInstructions(keys)
+			function.Description += " Supply the project's key, not its name."
+			function.projectRule = projectKeyInstructions(keys)
 		}
 		if function.Name != "" {
 			functions[function.Name] = function
