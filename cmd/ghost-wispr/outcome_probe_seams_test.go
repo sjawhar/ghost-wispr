@@ -25,6 +25,14 @@ func probeStatusWarnings(store *storage.SQLiteStore, registry *warningsRegistry)
 	return apiStatusWarnings(registry, newRefusedCuts(store))()
 }
 
+// probeStatusWarningsIn is probeStatusWarnings for a unit whose recordings
+// are in audioDir, where the warnings read from the rows check, as Retry
+// does, for a recording on the unit. The tree before the change keeps no
+// warning in a row, so audioDir is not read here.
+func probeStatusWarningsIn(store *storage.SQLiteStore, registry *warningsRegistry, _ string) []string {
+	return probeStatusWarnings(store, registry)
+}
+
 // probeRecoverAtStart is the start's recovery of the refinements the last
 // stop cut off, with the warnings it gives on registry, as main runs it
 // before anything can start a refinement.
