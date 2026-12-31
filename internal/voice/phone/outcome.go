@@ -114,6 +114,16 @@ func failReason(err error) string {
 	return reasonRefused
 }
 
+// errUndelivered marks a message Dispatch made and keeps but could not
+// deliver to its session: no refusal, and the message is there.
+var errUndelivered = errors.New("the message is kept in Dispatch, but it could not reach the session")
+
+// undelivered is the error of a message Dispatch keeps but could not
+// deliver, for why.
+func undelivered(why string) error {
+	return fmt.Errorf("%w: %w: %s", errNotSent, errUndelivered, why)
+}
+
 // Synthesize speaks text: PCM16 mono at rate.
 type Synthesize func(ctx context.Context, text string) (pcm []byte, rate int, err error)
 

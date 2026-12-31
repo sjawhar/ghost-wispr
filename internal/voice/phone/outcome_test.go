@@ -27,7 +27,8 @@ func outLines() []string {
 	return []string{
 		"Sent.", "Approved.", "Changes requested.", "Comment posted.", "Message sent.", "Deleted.", "Withdrawn.", "Declined.",
 		"Not sent: the ask changed.", "Not sent: the ask is closed.", "Not sent: the voice stopped before the undo time ended.",
-		"Not sent: it was refused.", "Maybe not sent. Check it in Dispatch.", "Not sent.",
+		"Not sent: it was refused.", "Maybe not sent. Check it in Dispatch.", "Not sent.", "Message kept, not delivered yet.",
+		"While you were away:",
 	}
 }
 
@@ -107,6 +108,13 @@ func outMade(t *testing.T) *Outcomes {
 // outFunctions is the functions on a stand-in Dispatch, with outcomes.
 func outFunctions(t *testing.T, outcomes *Outcomes) *Functions {
 	t.Helper()
+	return outFunctionsAt(t, outcomes, "")
+}
+
+// outFunctionsAt is outFunctions keeping the notes Sami has not heard in
+// the file notes ("" keeps them in memory only).
+func outFunctionsAt(t *testing.T, outcomes *Outcomes, notes string) *Functions {
+	t.Helper()
 	srv := httptest.NewServer(newStandIn())
 	t.Cleanup(srv.Close)
 	audit, err := OpenAudit("", t.Logf)
@@ -114,7 +122,7 @@ func outFunctions(t *testing.T, outcomes *Outcomes) *Functions {
 		t.Fatal(err)
 	}
 	f := NewFunctions(FunctionsConfig{Dispatch: NewDispatch(srv.URL, "token", nil), Audit: audit, QueueWait: 5 * time.Second,
-		Outcomes: outcomes, Logf: t.Logf})
+		Outcomes: outcomes, NotesPath: notes, Logf: t.Logf})
 	t.Cleanup(f.Close)
 	return f
 }
@@ -305,6 +313,10 @@ func TestEachOutcomePlaysItsLineThroughTheCallsSpeaker(t *testing.T) {
 			&HTTPError{Method: "POST", Route: "/comments", Status: 403, Code: "FORBIDDEN"})), "Not sent: it was refused.", true},
 		{"refused before it left", queued(outPending("tell_agent", "", StateFailed,
 			fmt.Errorf("%w: a session id is letters, digits and dashes", errNotSent))), "Not sent: it was refused.", true},
+		// Dispatch made the message but could not deliver it: it is no
+		// refusal, and the message is there.
+		{"a message kept, not delivered", queued(outPending("tell_agent", "", StateFailed, undelivered("the session is gone"))),
+			"Message kept, not delivered yet.", true},
 		{"cancelled as the voice stopped", note(&Note{Kind: "failed", Reason: reasonStopped, Act: "w9", Ask: "ask-1",
 			Title: "the hosted query service", Text: "the write was cancelled: the voice stopped"}), "Not sent: the voice stopped before the undo time ended.", true},
 		// A failed note with no reason is no refusal: a proposal dropped
@@ -459,35 +471,159 @@ func TestABargeInDoesNotCutTheOutcomeLine(t *testing.T) {
 	}
 }
 
-// TestAFailureNoteIsPlayedOnTheNextCall fails if a write that failed while
-// no call was on is not said on the next call, once its speaker is open:
-// its note is replayed to the call, and its line must play, once. The
-// control: nothing plays while no call is on.
-func TestAFailureNoteIsPlayedOnTheNextCall(t *testing.T) {
-	f := outFunctions(t, outMade(t))
-	f.queueDone(outPending("answer_ask", "", StateFailed, &HTTPError{Method: "POST", Route: "/answer", Status: 409, Code: "ASK_CLOSED"}))
-	const line = "Not sent: the ask is closed."
-	time.Sleep(100 * time.Millisecond)
-	if n := len(outEvents(f.cfg.Audit, "outcome_played", line)); n != 0 {
-		t.Fatalf("control: the line played %d times with no call on", n)
+// TestAWriteSettledWithNoCallIsSaidOnTheNextCall fails if a write that
+// went out, or failed, while no call was on is not said on the next call,
+// once its speaker is open: its note is replayed to the call, and the
+// program says "While you were away:" and then its line, each once. Once
+// the page acknowledges the note it is not replayed again. The controls:
+// nothing plays while no call is on, and no line but these plays.
+func TestAWriteSettledWithNoCallIsSaidOnTheNextCall(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		p    *Pending
+		line string
+	}{
+		{"a failure", outPending("answer_ask", "", StateFailed, &HTTPError{Method: "POST", Route: "/answer", Status: 409, Code: "ASK_CLOSED"}),
+			"Not sent: the ask is closed."},
+		{"a sent comment", outPending("comment", "", StateSent, nil), "Comment posted."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := outFunctions(t, outMade(t))
+			f.queueDone(tc.p)
+			time.Sleep(100 * time.Millisecond)
+			if n := len(outEvents(f.cfg.Audit, "outcome_played", tc.line)); n != 0 {
+				t.Fatalf("control: the line played %d times with no call on", n)
+			}
+			c, _, pg := outCall(t, f)
+			for _, line := range []string{"While you were away:", tc.line} {
+				if fields := outHeard(t, c.cfg.Audit, line); fields["heard"] != true {
+					t.Errorf("the replayed line %q ended unheard: %v", line, fields)
+				}
+			}
+			want := outSamples(slices.Concat(outClip("While you were away:"), outClip(tc.line)))
+			if got := pg.voiced(); !slices.Equal(got, want) {
+				t.Errorf("the page was sent %d samples of audio; want the %d of \"While you were away:\" and then %q", len(got), len(want), tc.line)
+			}
+			time.Sleep(200 * time.Millisecond)
+			for _, line := range outLines() {
+				n, times := len(outEvents(c.cfg.Audit, "outcome_played", line)), 0
+				if line == tc.line || line == "While you were away:" {
+					times = 1
+				}
+				if n != times {
+					t.Errorf("the line %q played %d times; want %d", line, n, times)
+				}
+			}
+			pg.mu.Lock()
+			notes := slices.Clone(pg.notes)
+			pg.mu.Unlock()
+			if len(notes) != 1 || notes[0].ID == "" {
+				t.Fatalf("the page was shown %+v; want the replayed note, with an id to acknowledge", notes)
+			}
+			c.Ack(notes[0].ID)
+			if again := outReplayed(t, f); len(again) != 0 {
+				t.Errorf("after the page acknowledged it, the next call gets %+v again", again)
+			}
+		})
 	}
-	c, _, pg := outCall(t, f)
-	fields := outHeard(t, c.cfg.Audit, line)
-	if fields["heard"] != true {
-		t.Errorf("the replayed failure's line ended unheard: %v", fields)
+}
+
+// outReplayed is the notes f replays to a new listener.
+func outReplayed(t *testing.T, f *Functions) []Note {
+	t.Helper()
+	got := make(chan Note, 2*maxPending)
+	remove := f.Listen(func(n *Note) { got <- *n })
+	defer remove()
+	var notes []Note
+	for {
+		select {
+		case n := <-got:
+			notes = append(notes, n)
+		case <-time.After(300 * time.Millisecond):
+			return notes
+		}
 	}
-	if got, want := pg.voiced(), outSamples(outClip(line)); !slices.Equal(got, want) {
-		t.Errorf("the page was sent %d samples of audio; want the %d of the line %q", len(got), len(want), line)
+}
+
+// TestTheNotesSamiHasNotHeardSurviveARestart fails if a write's outcome
+// note that no page acknowledged is lost when the program stops: such as
+// the note of a write the voice cancelled as it stopped. The next program
+// on the same notes file must say them on its first call, in order. The
+// control: a program on another notes file says nothing.
+func TestTheNotesSamiHasNotHeardSurviveARestart(t *testing.T) {
+	dir := t.TempDir()
+	notes := dir + "/notes.json"
+	before := outFunctionsAt(t, outMade(t), notes)
+	before.queueDone(outPending("comment", "", StateSent, nil))
+	before.note(&Note{Kind: "failed", Reason: reasonStopped, Act: "w8", Ask: "ask-1", Title: "the hosted query service",
+		Text: "the write was cancelled: the voice stopped"})
+	lines := []string{"While you were away:", "Comment posted.", "Not sent: the voice stopped before the undo time ended."}
+
+	after := outFunctionsAt(t, outMade(t), notes)
+	c, _, pg := outCall(t, after)
+	for _, line := range lines {
+		if fields := outHeard(t, c.cfg.Audit, line); fields["heard"] != true {
+			t.Errorf("the line %q ended unheard: %v", line, fields)
+		}
 	}
-	time.Sleep(200 * time.Millisecond)
-	if n := len(outEvents(c.cfg.Audit, "outcome_played", line)); n != 1 {
-		t.Errorf("the replayed failure's line played %d times; want once", n)
+	var want []int16
+	for _, line := range lines {
+		want = append(want, outSamples(outClip(line))...)
 	}
-	pg.mu.Lock()
-	notes := len(pg.notes)
-	pg.mu.Unlock()
-	if notes != 1 {
-		t.Errorf("the page was shown %d notes; want the replayed failure's", notes)
+	if got := pg.voiced(); !slices.Equal(got, want) {
+		t.Errorf("the page was sent %d samples of audio; want the %d of %q, in order", len(got), len(want), lines)
+	}
+
+	other := outFunctionsAt(t, outMade(t), dir+"/other.json")
+	oc, _, _ := outCall(t, other)
+	time.Sleep(300 * time.Millisecond)
+	for _, e := range oc.cfg.Audit.Events() {
+		if e.Event == "outcome_played" {
+			t.Errorf("control: a program on another notes file played %v", e.Fields)
+		}
+	}
+}
+
+// TestTheNotesFileIsBoundedAndAcknowledged fails if the notes file keeps
+// more than maxPending notes, keeps a note the page acknowledged, or if a
+// note after a restart takes the id of one kept from before it (the page's
+// acknowledgement of one would drop the other).
+func TestTheNotesFileIsBoundedAndAcknowledged(t *testing.T) {
+	notes := t.TempDir() + "/notes.json"
+	first := outFunctionsAt(t, outMade(t), notes)
+	for i := range maxPending + 3 {
+		first.note(&Note{Kind: "failed", Title: fmt.Sprintf("ask %d", i), Text: "Dispatch refused it"})
+	}
+	second := outFunctionsAt(t, outMade(t), notes)
+	kept := outReplayed(t, second)
+	if len(kept) != maxPending || kept[0].Title != "ask 3" || kept[len(kept)-1].Title != fmt.Sprintf("ask %d", maxPending+2) {
+		t.Fatalf("after a restart, %d notes are kept (%+v); want the newest %d, ask 3 to ask %d", len(kept), kept, maxPending, maxPending+2)
+	}
+	// The page acknowledges a note from the middle: it is gone from the
+	// file at once, with no other change to write it.
+	gone := kept[5].ID
+	second.Ack(gone)
+	acked := outReplayed(t, outFunctionsAt(t, outMade(t), notes))
+	if len(acked) != maxPending-1 {
+		t.Fatalf("after the page acknowledged %s, %d notes are kept (%+v); want the other %d", gone, len(acked), acked, maxPending-1)
+	}
+	ids := map[string]bool{}
+	for i := range acked {
+		if acked[i].ID == gone {
+			t.Errorf("the acknowledged note %s is kept: %+v", gone, acked[i])
+		}
+	}
+	for i := range kept {
+		ids[kept[i].ID] = true
+	}
+	second.note(&Note{Kind: "failed", Title: "a new ask", Text: "Dispatch refused it"})
+	third := outReplayed(t, outFunctionsAt(t, outMade(t), notes))
+	if len(third) != maxPending {
+		t.Fatalf("after an acknowledgement and a new note, %d notes are kept; want %d", len(third), maxPending)
+	}
+	if newest := third[len(third)-1]; newest.Title != "a new ask" || newest.ID == "" || ids[newest.ID] {
+		t.Errorf("the note after the restart is %+v; want a new ask, with an id none of the kept notes has", newest)
 	}
 }
 

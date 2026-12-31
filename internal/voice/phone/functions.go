@@ -73,7 +73,10 @@ type FunctionsConfig struct {
 	// audio (MakeOutcomes). Writes run only when it holds every line: nil,
 	// or a line missing, turns every write off.
 	Outcomes *Outcomes
-	Logf     func(string, ...any)
+	// NotesPath is the file that keeps the write outcome notes no page has
+	// acknowledged across a restart; "" keeps them in memory only.
+	NotesPath string
+	Logf      func(string, ...any)
 }
 
 // handler is one phone function.
