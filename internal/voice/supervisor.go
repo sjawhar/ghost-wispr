@@ -1039,7 +1039,7 @@ func (l *Loop) wakeLocked(t *Transcript, m transcript.Match, now time.Time) {
 		ex.heardFrom = t.At
 	}
 	// A wake said as its meeting's recording closes can carry words the next
-	// meeting stores, whose delete must not find them in ex.
+	// meeting stores; a delete of that meeting would not find them in ex.
 	if heard, text := l.heardOfLocked(ex, t, m, true); heard != nil {
 		ex.hear(heard, text)
 	}

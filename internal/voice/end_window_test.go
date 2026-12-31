@@ -425,20 +425,22 @@ func TestAWakeAfterAClosedRecordingBindsTheMeetingThatStoresIt(t *testing.T) {
 
 // TestAWakeAcrossTheCloseHearsOnlyItsMeetingsWords fails if the exchange of a
 // wake said as a meeting's recording closes, heard while that meeting's end
-// is under way, hears the words of the wake's result captured after the
-// close, or its conversation is seeded with them: the next meeting stores
-// them, and its delete would leave them in the ending meeting's voice record
-// and conversation. The wake's result is a final, or an interim that the
-// meeting's end overtakes before its final comes. The control is the same
-// words after the close in a final of their own.
+// is under way, hears the words captured after the close, or its
+// conversation is seeded with them: the next meeting stores them, and its
+// delete would leave them in the ending meeting's voice record and
+// conversation. The words come in the wake's final, in an interim of it that
+// the meeting's end overtakes before its final comes, or in a final of their
+// own. The control is a word captured before the close in the wake's final,
+// which the ending meeting's exchange hears.
 func TestAWakeAcrossTheCloseHearsOnlyItsMeetingsWords(t *testing.T) {
 	const (
 		inFinal   = "in the wake's final"
 		inInterim = "in the wake's interim, then the end"
-		control   = "control: in a final of their own"
+		ownFinal  = "in a final of their own"
+		control   = "control: a word before the close in the wake's final"
 	)
 	for _, window := range []endWindow{whileSaved, whileWritten} {
-		for _, shape := range []string{inFinal, inInterim, control} {
+		for _, shape := range []string{inFinal, inInterim, ownFinal, control} {
 			t.Run(string(window)+"/"+shape, func(t *testing.T) {
 				runParallel(t)
 				w := newWindowRig(t, window)
@@ -452,8 +454,12 @@ func TestAWakeAcrossTheCloseHearsOnlyItsMeetingsWords(t *testing.T) {
 					w.hear(append(wake, tail)...)
 				case inInterim:
 					w.hearInterim(append(wake, tail)...)
-				default:
+				case ownFinal:
 					w.hear(wake...)
+					w.hear(tail)
+				default:
+					w.hear(append(wake, heardWord{"OLD-TAIL", 3.75, 3.95})...)
+					tail = heardWord{"LATER", 5.3, 5.7}
 					w.hear(tail)
 				}
 				c := w.waitOpen()
@@ -486,7 +492,7 @@ func TestAWakeAcrossTheCloseHearsOnlyItsMeetingsWords(t *testing.T) {
 					next = w.finishEnd(done, ended)
 				}
 				drainRecord(t, w.loopRig)
-				if !strings.Contains(w.storedText(next), "NEXT-TAIL") || strings.Contains(w.storedText(ended), "NEXT-TAIL") {
+				if !strings.Contains(w.storedText(next), tail.text) || strings.Contains(w.storedText(ended), tail.text) {
 					t.Fatalf("control: %s stores %q and %s stores %q; want the word after the close in %s only", ended, w.storedText(ended), next, w.storedText(next), next)
 				}
 				var rows []string
@@ -498,10 +504,19 @@ func TestAWakeAcrossTheCloseHearsOnlyItsMeetingsWords(t *testing.T) {
 				if !slices.ContainsFunc(rows, func(row string) bool { return strings.Contains(row, "OLD-ASK") }) {
 					t.Fatalf("control: %s's heard rows %q lack its wake", ended, rows)
 				}
-				if strings.Contains(heard, "NEXT-TAIL") || slices.ContainsFunc(rows, func(row string) bool { return strings.Contains(row, "NEXT-TAIL") }) {
+				holds := func(word string) bool {
+					return strings.Contains(heard, word) || slices.ContainsFunc(rows, func(row string) bool { return strings.Contains(row, word) })
+				}
+				if shape == control {
+					if !strings.Contains(heard, "OLD-TAIL") || !slices.ContainsFunc(rows, func(row string) bool { return strings.Contains(row, "OLD-TAIL") }) {
+						t.Errorf("control: the exchange of %s lacks its own word: heard %q, heard rows %q", ended, heard, rows)
+					}
+					return
+				}
+				if holds(tail.text) {
 					t.Errorf("the exchange of %s holds a word %s stores: heard %q, heard rows %q", ended, next, heard, rows)
 				}
-				if seedHas(c.start.Seed, "NEXT-TAIL") {
+				if seedHas(c.start.Seed, tail.text) {
 					t.Errorf("the conversation of %s is seeded with a word %s stores: %+v", ended, next, c.start.Seed.Recent)
 				}
 			})
@@ -514,17 +529,17 @@ func TestAWakeAcrossTheCloseHearsOnlyItsMeetingsWords(t *testing.T) {
 // come while the manager names no session, join the old meeting's exchange,
 // whose end reaches the loop after them: its heard row would hold them, and
 // end after its own words. The rows hand the loop the manager's placement,
-// as the unit does, or none. The control is a final of the old meeting
-// before its end, which its heard row holds.
+// as the unit does, or none, with or without a final of the old meeting
+// before its end, which the heard row must hold.
 func TestTheNextMeetingsInterimIsInNoVoiceRecordOfTheOldOne(t *testing.T) {
 	for _, placed := range []bool{true, false} {
-		for _, control := range []bool{false, true} {
+		for _, oldFinal := range []bool{false, true} {
 			name := "placed"
 			if !placed {
 				name = "no placement"
 			}
-			if control {
-				name += "/control: a final of the old meeting first"
+			if oldFinal {
+				name += "/after a final of the old meeting"
 			}
 			t.Run(name, func(t *testing.T) {
 				runParallel(t)
@@ -561,7 +576,7 @@ func TestTheNextMeetingsInterimIsInNoVoiceRecordOfTheOldOne(t *testing.T) {
 					}
 					r.l.OnTranscript(tr)
 				}
-				if control {
+				if oldFinal {
 					forward("OLD-MEETING more words", true)
 				}
 				r.l.mu.Lock()
@@ -577,6 +592,9 @@ func TestTheNextMeetingsInterimIsInNoVoiceRecordOfTheOldOne(t *testing.T) {
 				if err := manager.ForceEndSession(context.Background()); err != nil {
 					t.Fatal(err)
 				}
+				// The next meeting's words come later, so a heard row that held
+				// them would end after the old meeting's words.
+				r.clock.Advance(500 * time.Millisecond)
 				forward("NEXT-MEETING words", false)
 				forward("NEXT-MEETING words", true)
 				r.l.SessionEnded(old)
@@ -585,8 +603,8 @@ func TestTheNextMeetingsInterimIsInNoVoiceRecordOfTheOldOne(t *testing.T) {
 				if len(rows) != 1 || rows[0].SessionID != old || !strings.Contains(rows[0].Text, "OLD-MEETING") || strings.Contains(rows[0].Text, "NEXT-MEETING") {
 					t.Fatalf("the old meeting's exchange stored heard rows %+v, want one of %s with its own words and none of the next meeting's", rows, old)
 				}
-				if control && !strings.Contains(rows[0].Text, "more words") {
-					t.Errorf("control: the old meeting's heard row %q lacks its own final", rows[0].Text)
+				if oldFinal && !strings.Contains(rows[0].Text, "more words") {
+					t.Errorf("the old meeting's heard row %q lacks its own final", rows[0].Text)
 				}
 				if rows[0].HeardTo == nil || !rows[0].HeardTo.Equal(oldTo) {
 					t.Errorf("the old meeting's heard row ends at %v, want %v, where its own words end", rows[0].HeardTo, oldTo)

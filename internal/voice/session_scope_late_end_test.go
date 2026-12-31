@@ -505,6 +505,9 @@ func lateEndExchange(t *testing.T, keeps bool, order string) {
 		r.l.SessionEnded("sess-1")
 		r.startSession("sess-2")
 	}
+	// The next meeting's final comes later, so a heard row that held it
+	// would end after the old meeting's words.
+	r.clock.Advance(time.Second)
 	r.hear("NEXT-MEETING words", true)
 	r.l.SessionEnded("sess-1")
 	r.l.mu.Lock()
