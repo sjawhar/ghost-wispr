@@ -477,14 +477,14 @@ func (l *Loop) now() time.Time { return l.cfg.Clock.Now() }
 func (l *Loop) SessionStarted(sessionID string, seq uint64) {
 	l.mu.Lock()
 	defer l.unlock()
-	// A turn kept while no session was settled is this start's; it keeps the
-	// session from now on, so the start record forgetting the start later
-	// does not leave the turn with none.
+	// A turn kept while no session was settled waiting for this start is
+	// this session's, even once the start record has forgotten the start.
 	for i := range l.recent {
 		if r := &l.recent[i]; r.session == "" && r.starts+1 == seq {
 			r.session = cmp.Or(l.sessionOfStart(seq), sessionID)
 		}
 	}
+	l.pinRecentLocked()
 	if ex := l.ex; ex != nil && !ex.bound && seq == ex.openSeq+1 {
 		if id := l.sessionOfStart(seq); id != "" {
 			sessionID = id
@@ -561,7 +561,7 @@ func (l *Loop) SegmentsDeleted(sessionID string) {
 	}
 	for _, tk := range l.talks {
 		for _, ex := range tk.exchanges {
-			if !ex.bound || ex.sessionID != sessionID {
+			if owner := l.sessionOfExchangeLocked(ex); owner == "" || owner != sessionID {
 				continue
 			}
 			l.abandonSaidLocked(ex)
@@ -586,7 +586,7 @@ func (l *Loop) SessionsDeleted(sessionIDs []string) {
 	}
 	for _, tk := range l.talks {
 		for _, ex := range tk.exchanges {
-			if ex.bound && slices.Contains(sessionIDs, ex.sessionID) {
+			if owner := l.sessionOfExchangeLocked(ex); owner != "" && slices.Contains(sessionIDs, owner) {
 				ex.deleted = true
 				l.abandonSaidLocked(ex)
 				ex.dropHeard()
@@ -2591,6 +2591,16 @@ func (l *Loop) settleLocked(ex *loopExchange, sessionID string) {
 	}
 }
 
+// sessionOfExchangeLocked is ex's recorder session, or "" while the start it
+// waits for has not settled. The start can settle before SessionStarted
+// reaches the loop, and a delete of that session must reach ex meanwhile.
+func (l *Loop) sessionOfExchangeLocked(ex *loopExchange) string {
+	if ex.bound {
+		return ex.sessionID
+	}
+	return l.sessionOfStart(ex.openSeq + 1)
+}
+
 // sessionOfTalkLocked is tk's recorder session, or the one its open waits
 // for.
 func (l *Loop) sessionOfTalkLocked(tk *talk) string {
@@ -2869,6 +2879,7 @@ func (l *Loop) keepRecentLocked(t *Transcript, now time.Time) {
 		speaker = t.Words[0].Speaker
 	}
 	l.recent = slices.DeleteFunc(l.recent, func(r recentTurn) bool { return now.Sub(r.At) >= recentKept })
+	l.pinRecentLocked()
 	session, starts := l.sessionMark()
 	l.recent = append(l.recent, recentTurn{TurnText: TurnText{Speaker: speaker, Text: strings.TrimSpace(t.Text), At: now}, session: session, starts: starts})
 }
@@ -2878,9 +2889,21 @@ func (l *Loop) dropRecentLocked(sessionID string) {
 	l.recent = slices.DeleteFunc(l.recent, func(r recentTurn) bool { return l.sessionOfTurnLocked(&r) == sessionID })
 }
 
+// pinRecentLocked fixes the session of each kept turn whose start has
+// settled. The start record keeps only the latest starts, and a meeting's
+// end or delete can reach the loop after it forgot the start a turn waited
+// for; a turn pinned before then still goes with its meeting.
+func (l *Loop) pinRecentLocked() {
+	for i := range l.recent {
+		if r := &l.recent[i]; r.session == "" {
+			r.session = l.sessionOfStart(r.starts + 1)
+		}
+	}
+}
+
 // sessionOfTurnLocked is r's recorder session, or "" while the start it
-// waits for has not settled, or once the start record forgot a start whose
-// hook never reached the loop (SessionStarted fixes a turn's session).
+// waits for has not settled, or once the start record forgot a start that
+// settled after the turn was last pinned (pinRecentLocked).
 func (l *Loop) sessionOfTurnLocked(r *recentTurn) string {
 	if r.session != "" {
 		return r.session

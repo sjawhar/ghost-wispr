@@ -852,8 +852,9 @@ the words it holds. Audio with no transcript has no recorded words. GPT-Live's o
 barge-in drops no audio, so words up to the stop confirm. A timeline reset makes the rest of that
 session's words unknown. A word still undecided 10 minutes after its audio could start is
 unknown, and the session's close makes every undecided word unknown. A deletion of meeting words
-makes every pending row of that meeting written so far "not confirmed heard", and so does a
-restart of the service for every pending row; each row keeps the words it already had. An old
+makes every pending row of that meeting written so far "not confirmed heard" (in a merged
+session, of the meeting the words were recorded in), and so does a restart of the service for
+every pending row; each row keeps the words it already had. An old
 held row whose recording session ended before delivery status was recorded cannot be
 distinguished from a heard row and still reads as said.
 
