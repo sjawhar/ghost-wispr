@@ -316,6 +316,13 @@ type Output struct {
 	// fns is its listeners' list, kept between deliveries.
 	deliverMu sync.Mutex
 	fns       []func(SpeechEvent)
+	// eventsSpare, audiblesSpare and joinsSpare are the queues the last
+	// delivery gave its listeners, emptied: the next delivery puts each in
+	// its queue's place, so that the Output queues events in steady state
+	// without allocating (queuedEvents). Only deliver uses them (deliverMu).
+	eventsSpare   []SpeechEvent
+	audiblesSpare []AudibleEvent
+	joinsSpare    []JoinEvent
 	// nowMono is CLOCK_MONOTONIC, read right after the time.Now of the step
 	// under way (next, endAll, retake, closeIdle), for the SpeechEvents it
 	// reports with that time.
@@ -797,6 +804,13 @@ func NewOutput(cfg OutputConfig) *Output {
 		hear:      map[int]func(AudibleEvent){},
 		joining:   map[int]func(JoinEvent){},
 		eventWake: make(chan struct{}, 1),
+		// each event queue and its spare (deliver)
+		events:        make([]SpeechEvent, 0, queuedEvents),
+		eventsSpare:   make([]SpeechEvent, 0, queuedEvents),
+		audibles:      make([]AudibleEvent, 0, queuedEvents),
+		audiblesSpare: make([]AudibleEvent, 0, queuedEvents),
+		joins:         make([]JoinEvent, 0, queuedEvents),
+		joinsSpare:    make([]JoinEvent, 0, queuedEvents),
 	}
 	go o.run()
 	go o.dispatch()
@@ -2902,6 +2916,12 @@ func clip(s float32) int16 {
 	}
 }
 
+// queuedEvents is the room each of the Output's event queues, and each one's
+// spare, starts with (NewOutput). A speech's start, end, audible event and
+// joins come once a speech, and a delivery soon follows each, so a queue
+// seldom holds more than a few; one that grows keeps its room (deliver).
+const queuedEvents = 16
+
 // emit queues a copy of e for the listeners. The caller holds mu.
 func (o *Output) emit(e *SpeechEvent) {
 	o.events = append(o.events, *e)
@@ -2933,21 +2953,21 @@ func (o *Output) deliver() (closed bool) {
 	defer o.deliverMu.Unlock()
 	o.mu.Lock()
 	events := o.events
-	o.events = nil
+	o.events, o.eventsSpare = o.eventsSpare, nil
 	o.fns = o.fns[:0]
 	for _, fn := range o.listeners {
 		o.fns = append(o.fns, fn)
 	}
 	fns := o.fns
 	audibles := o.audibles
-	o.audibles = nil
+	o.audibles, o.audiblesSpare = o.audiblesSpare, nil
 	o.hearFns = o.hearFns[:0]
 	for _, fn := range o.hear {
 		o.hearFns = append(o.hearFns, fn)
 	}
 	hearFns := o.hearFns
 	joins := o.joins
-	o.joins = nil
+	o.joins, o.joinsSpare = o.joinsSpare, nil
 	o.joinFns = o.joinFns[:0]
 	for _, fn := range o.joining {
 		o.joinFns = append(o.joinFns, fn)
@@ -2970,6 +2990,12 @@ func (o *Output) deliver() (closed bool) {
 			fn(e)
 		}
 	}
+	// The queues delivered are the next delivery's spares, emptied, with the
+	// room they grew to; they hold no listener's event once cleared.
+	clear(events)
+	clear(joins)
+	clear(audibles)
+	o.eventsSpare, o.joinsSpare, o.audiblesSpare = events[:0], joins[:0], audibles[:0]
 	return closed
 }
 

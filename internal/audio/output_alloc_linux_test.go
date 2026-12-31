@@ -22,8 +22,11 @@ import (
 // goroutine that allocates during a collection's mark phase is made to help
 // mark and to wait for the phase to end, so a mixer that allocates can stall
 // for as long as the collector takes. It counts, by stack, what the non-test
-// code of this package allocated in 100 turns of 20 ms with no speech event
-// (steadyAllocations), so another test's goroutine cannot pass or fail it.
+// code of this package allocated in 100 turns of 20 ms (the memory profile at
+// rate 1, allocated), so another test's goroutine cannot pass or fail it. The
+// count holds the end of each input's speech and its next start: at the 50th
+// turn the writer stops until the speech of each has ended, as a writer that a
+// busy host holds up does, and the next turn starts each again.
 func TestTheMixerAndWriteAllocateNothing(t *testing.T) {
 	defer func(rate int) { runtime.MemProfileRate = rate }(runtime.MemProfileRate)
 	runtime.MemProfileRate = 1
@@ -31,6 +34,18 @@ func TestTheMixerAndWriteAllocateNothing(t *testing.T) {
 		out := NewOutput(OutputConfig{IdleClose: time.Hour, Open: func(string) (PlaybackStream, int, error) {
 			return newALSAStream(&sinkPCM{buffer: 3840}, "sink", alsaParams{rate: 48000, channels: 1, period: 480, buffer: 3840}), 48000, nil
 		}})
+		ended := make(chan string, 4)
+		var started atomic.Int64
+		removeListener := out.OnSpeech(func(e SpeechEvent) {
+			if e.Started {
+				started.Add(1)
+				return
+			}
+			select {
+			case ended <- e.Input:
+			default:
+			}
+		})
 		ctx := context.Background()
 		voice, chime := out.Begin(InputVoice, nil), out.Begin(InputChime, nil)
 		speech := sine(24000, 20*time.Millisecond, 440, 8000)
@@ -43,6 +58,23 @@ func TestTheMixerAndWriteAllocateNothing(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		stop := func() { // the writer stops until the speech of each input ends
+			out.FlushSpeech() // an event that came before the stop is not waited for
+			for len(ended) > 0 {
+				<-ended
+			}
+			left := map[string]bool{InputVoice: true, InputChime: true}
+			deadline := time.After(10 * time.Second)
+			for len(left) > 0 {
+				select {
+				case in := <-ended:
+					delete(left, in)
+				case <-deadline:
+					t.Fatalf("fixture: the writer stopped, and in 10 s the speech did not end on %v", left)
+				}
+			}
+			started.Store(0)
+		}
 		if traced {
 			if err := trace.Start(io.Discard); err != nil {
 				t.Fatal(err)
@@ -51,13 +83,25 @@ func TestTheMixerAndWriteAllocateNothing(t *testing.T) {
 		for range 50 { // the buffers grow to their size
 			turn()
 		}
-		sites := steadyAllocations(t, out, turn)
+		before := allocationsHere()
+		for i := range 100 {
+			if i == 50 {
+				stop()
+			}
+			turn()
+		}
+		after := allocationsHere()
 		if traced {
 			trace.Stop()
 		}
+		out.FlushSpeech()
+		removeListener()
 		_ = out.Close()
-		if len(sites) > 0 {
-			t.Errorf("with a trace running %t, the Output allocated in 100 turns of 20 ms of speech and chime: %q", traced, sites)
+		if n := started.Load(); n < 2 {
+			t.Fatalf("fixture: %d speeches started after the writer stopped, want the voice's and the chime's", n)
+		}
+		if sites := allocated(before, after); len(sites) > 0 {
+			t.Errorf("with a trace running %t, the Output allocated in 100 turns of 20 ms of speech and chime, each of which ended and started again: %q", traced, sites)
 		}
 	}
 }
@@ -68,10 +112,9 @@ func TestTheMixerAndWriteAllocateNothing(t *testing.T) {
 // and then under speech at 24 kHz and a chime at 48 kHz that duck it. Like
 // TestTheMixerAndWriteAllocateNothing, it counts by stack what the non-test
 // code of this package allocated, the call's jitter buffer, drift control
-// and resampler below it included, in 100 turns of each with no speech
-// event (steadyAllocations). Each is counted on its own, after its warm-up,
-// so that no speech of the voice or the chime starts or ends while it
-// counts.
+// and resampler below it included, in 100 turns of each (allocated). Each is
+// counted on its own, after a warm-up in which its buffers grow to their
+// size.
 func TestCallInputMixesWithoutAllocating(t *testing.T) {
 	defer func(rate int) { runtime.MemProfileRate = rate }(runtime.MemProfileRate)
 	runtime.MemProfileRate = 1
@@ -119,7 +162,12 @@ func TestCallInputMixesWithoutAllocating(t *testing.T) {
 		for range 50 { // the buffers grow to their size
 			phase.turn()
 		}
-		for _, site := range steadyAllocations(t, out, phase.turn) {
+		before := allocationsHere()
+		for range 100 {
+			phase.turn()
+		}
+		after := allocationsHere()
+		for _, site := range allocated(before, after) {
 			sites = append(sites, phase.name+": "+site)
 		}
 	}
@@ -131,55 +179,11 @@ func TestCallInputMixesWithoutAllocating(t *testing.T) {
 	}
 }
 
-// steadyTries is how many counts of 100 turns steadyAllocations makes, at
-// most, to find one with no speech event.
-const steadyTries = 5
-
-// steadyAllocations gives, as allocationsHere counts them, the stacks of the
-// non-test code of this package that allocated in 100 turns, and how many
-// objects each allocated. The Output's speech and audible events come once a
-// speech, not once a frame, and their queue is new for each delivery: in
-// steady state no speech starts or ends. One does only if the test's writer
-// fell behind the stream and an input ran dry, as on a busy host; such a count
-// is not of the steady state, so steadyAllocations counts 100 turns again. It
-// fails the test if each of steadyTries counts had an event.
-func steadyAllocations(t *testing.T, out *Output, turn func()) (sites []string) {
-	t.Helper()
-	var events atomic.Int64
-	defer out.OnSpeech(func(SpeechEvent) { events.Add(1) })()
-	defer out.OnAudible(func(AudibleEvent) { events.Add(1) })()
-	for try := 1; ; try++ {
-		out.FlushSpeech()
-		events.Store(0)
-		before := allocationsHere()
-		for range 100 {
-			turn()
-		}
-		after := allocationsHere()
-		out.FlushSpeech() // an event queued in the turns is now counted
-		if n := events.Load(); n > 0 {
-			if try < steadyTries {
-				continue
-			}
-			t.Errorf("each of %d counts of 100 turns had a speech or audible event, %d in the last: the writer fell behind the stream each time, or the Output makes events in steady state", steadyTries, n)
-			return nil
-		}
-		for stack, n := range after {
-			if d := n - before[stack]; d > 0 {
-				sites = append(sites, fmt.Sprintf("%d at %s", d, stack))
-			}
-		}
-		return sites
-	}
-}
-
 // allocationsHere counts, by stack, the objects allocated so far from the
-// non-test code of this package (the memory profile). It leaves out two
-// caches of the runtime's own: the records for waiting goroutines (sudogs),
-// which a select fills now and then, and the timer a goroutine gets at its
-// first time.Sleep. The mixer's pacer sleeps only once the mixer is ahead of
-// the stream, so a mixer that a busy host keeps behind through the warm-up
-// gets its timer while the test counts.
+// non-test code of this package (the memory profile). It leaves out the
+// runtime's own cache of records for waiting goroutines (sudogs), which a
+// select fills now and then, and marks a stack inside time.Sleep
+// (sleepTimer).
 func allocationsHere() map[string]int64 {
 	runtime.GC()
 	runtime.GC() // the profile can be two collections old
@@ -190,11 +194,12 @@ func allocationsHere() map[string]int64 {
 	for i := range recs[:n] {
 		r := &recs[i]
 		var stack []string
-		ours, runtimeCache := false, false
+		ours, sudog, sleep := false, false, false
 		frames := runtime.CallersFrames(r.Stack())
 		for {
 			f, more := frames.Next()
-			runtimeCache = runtimeCache || f.Function == "runtime.acquireSudog" || f.Function == "time.Sleep"
+			sudog = sudog || f.Function == "runtime.acquireSudog"
+			sleep = sleep || f.Function == "time.Sleep"
 			if filepath.Base(filepath.Dir(f.File)) == "audio" && !strings.HasSuffix(f.File, "_test.go") {
 				ours = true
 				stack = append(stack, fmt.Sprintf("%s:%d", filepath.Base(f.File), f.Line))
@@ -203,11 +208,50 @@ func allocationsHere() map[string]int64 {
 				break
 			}
 		}
-		if ours && !runtimeCache {
-			counts[strings.Join(stack, " < ")] += r.AllocObjects
+		if ours && !sudog {
+			key := strings.Join(stack, " < ")
+			if sleep {
+				key = sleepTimer + key
+			}
+			counts[key] += r.AllocObjects
 		}
 	}
 	return counts
+}
+
+// sleepTimer starts the key of a stack that allocationsHere found inside
+// time.Sleep.
+const sleepTimer = "time.Sleep < "
+
+// allocated gives the stacks that allocated between two counts of
+// allocationsHere, each with how many objects it allocated. It allows one
+// object inside time.Sleep: the runtime gives a goroutine a timer at its
+// first sleep and keeps it until the goroutine exits (runtime.timeSleep).
+// The mixer is one goroutine, and its pacer sleeps only while the mixer is
+// more than outputAhead ahead of the clock, so a host that keeps the mixer
+// from getting that far ahead through the warm-up moves that one timer into
+// the count. A second object there is another goroutine's first sleep, which
+// the steady state does not have.
+func allocated(before, after map[string]int64) (sites []string) {
+	var timers []string
+	var inSleep int64
+	for stack, n := range after {
+		d := n - before[stack]
+		if d <= 0 {
+			continue
+		}
+		site := fmt.Sprintf("%d at %s", d, stack)
+		if strings.HasPrefix(stack, sleepTimer) {
+			inSleep += d
+			timers = append(timers, site)
+		} else {
+			sites = append(sites, site)
+		}
+	}
+	if inSleep > 1 {
+		sites = append(sites, timers...)
+	}
+	return sites
 }
 
 // sinkPCM is a PCM that takes every frame at once and holds nothing: the
