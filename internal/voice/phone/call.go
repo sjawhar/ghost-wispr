@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
@@ -129,6 +130,12 @@ type Call struct {
 	logf    func(string, ...any)
 	// grace is receiptGrace: tests shorten it.
 	grace time.Duration
+	// engineCuts is set for an engine that cuts its own speech when Sami
+	// talks over it, and then reports the speech playing unknown:
+	// Deepgram's UserStartedSpeaking. GPT-Live cuts only for the call
+	// (onHeard), and a word of its speech can be unknown with no cut at
+	// all (one it could not time).
+	engineCuts bool
 
 	mu         sync.Mutex
 	pcm        []int16 // microphone samples short of a frame
@@ -224,6 +231,7 @@ type queueRow struct {
 // StartCall opens the voice's conversation for a call.
 func StartCall(ctx context.Context, cfg *CallConfig) (*Call, error) {
 	c := &Call{cfg: *cfg, mic: make(chan audio.Frame, micQueue), done: make(chan struct{}), grace: receiptGrace,
+		engineCuts: cfg.Voice.Engine() == config.VoiceEngineDGAgent,
 		speechText: map[uint64]string{}, speechFirst: map[uint64]time.Time{}, speechLast: map[uint64]time.Time{}, receipts: map[uint64][]string{},
 		speechFrags: map[uint64][]saidFrag{}, fragOutcome: map[string]voice.Outcome{},
 		speechStarted: map[uint64]bool{}, speechEnd: map[uint64]time.Time{}, cutAt: map[uint64]time.Time{},
@@ -906,7 +914,19 @@ func (c *Call) onDelivered(e *voice.TalkEvent) {
 	if len(frags) == 0 && e.Fragment != "" {
 		frags = []string{e.Fragment}
 	}
+	paused := c.speaker.Paused()
 	c.mu.Lock()
+	// The engine cut the speech playing (engineCuts), and the page paused
+	// for Sami holds the mixer in a Write, away from the engine's cancel,
+	// unless the Speaker knows of the cut: a Cut lets that Write go now,
+	// and the Drop the engine's cancel brings follows (the end-to-end run
+	// int-3: with the stall alone, old audio played 600 ms past the cut).
+	engineCut := c.engineCuts && e.Outcome == voice.OutcomeUnknown && paused &&
+		e.Speech != 0 && c.speaking && e.Speech == c.speech && c.cutSpeech != e.Speech
+	if engineCut {
+		c.cutSpeech = e.Speech
+		c.cutAt[e.Speech] = time.Now()
+	}
 	var texts []string
 	var toldAt time.Time
 	for _, f := range frags {
@@ -944,6 +964,10 @@ func (c *Call) onDelivered(e *voice.TalkEvent) {
 	}
 	first := c.speechFirst[e.Speech]
 	c.mu.Unlock()
+	if engineCut {
+		c.speaker.Cut()
+		c.cfg.Audit.Write("", "engine_cut", map[string]any{"speech": e.Speech, "why": "the engine reported the speech playing unknown while the page paused for Sami"})
+	}
 	c.page(&pageMessage{Type: "delivered", Fragments: frags, Outcome: outcome, Speech: e.Speech})
 	if strings.TrimSpace(text) != "" {
 		c.cfg.Audit.Write("", "said_"+outcome, map[string]any{"speech": e.Speech, "text": text})
