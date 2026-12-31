@@ -16,18 +16,20 @@ import (
 // on a unit that refines no recording, or owes nothing on one that does. The
 // runner asks its own unit (segmentDeleteRunner.refines, which the app gives
 // it from session.Manager.RefinesRecordings) and passes the answer to the
-// write (storage.OwesRefinement). Without it the refinement ends failed,
-// which the page offers a Retry and the recording for: a failed one is left
-// as the restore found it, and a no_audio one, which GC left when it took
-// the last recording, becomes failed with its recording back. With it the
-// row is marked, and a stop before the refinement claims the recording
-// leaves the next start owing one automatic retry.
+// write (storage.OwesRefinement). Without it a no_audio refinement, which
+// GC left when it took the last recording, becomes failed with its
+// recording back, and every other refinement is left as the restore found
+// it (failed, completed, pending), so the page offers the recording, and
+// the same Retry or none as before the restore. With it the row is marked,
+// and a stop before the refinement claims the recording leaves the next
+// start owing one automatic retry.
 func TestARetrysRestoreOwesARefinementOnlyWhenTheUnitRefines(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		refines bool
-		// start is the refinement the Retry was pressed on: failed, or
-		// no_audio once GC took the last recording Drive still holds.
+		// start is the refinement before the restore: failed, no_audio once
+		// GC took the last recording Drive still holds, or another status a
+		// unit that refines nothing leaves as it found it.
 		start  string
 		resume string
 		status string
@@ -36,6 +38,8 @@ func TestARetrysRestoreOwesARefinementOnlyWhenTheUnitRefines(t *testing.T) {
 		{name: "no batch transcription", start: storage.RefinementFailed, resume: "", status: storage.RefinementFailed},
 		{name: "the unit refines recordings, GC took the recording", refines: true, start: storage.RefinementNoAudio, resume: "seal_wait", status: storage.RefinementPending},
 		{name: "no batch transcription, GC took the recording", start: storage.RefinementNoAudio, resume: "", status: storage.RefinementFailed},
+		{name: "no batch transcription, completed with no refined revision", start: storage.RefinementCompleted, resume: "", status: storage.RefinementCompleted},
+		{name: "no batch transcription, pending", start: storage.RefinementPending, resume: "", status: storage.RefinementPending},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			runParallel(t)
@@ -51,8 +55,8 @@ func TestARetrysRestoreOwesARefinementOnlyWhenTheUnitRefines(t *testing.T) {
 				t.Fatal(err)
 			}
 			// The refinement failed, or GC took the last recording and
-			// left it no_audio: the page offers the Retry this restore
-			// comes from for either.
+			// left it no_audio, or it is completed or pending; GC took the
+			// recording, which Drive still holds.
 			if _, err := store.DB().Exec(`UPDATE sessions SET refinement_status = ?, audio_path = '', audio_removed_at = ?, sync_status = ?, sync_state = ?, gdrive_folder_id = 'folder-1' WHERE id = ?`,
 				tc.start, started.Format(time.RFC3339Nano), storage.SyncSynced, storage.SyncStateSynced, id); err != nil {
 				t.Fatal(err)
@@ -61,8 +65,9 @@ func TestARetrysRestoreOwesARefinementOnlyWhenTheUnitRefines(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !retryOfferedByThePage(&session) {
-				t.Fatalf("control: the page offers no Retry for the row the Retry is pressed on (%q, audio_removed_at %q)", session.RefinementStatus, session.AudioRemovedAt)
+			offered := retryOfferedByThePage(&session)
+			if (tc.start == storage.RefinementFailed || tc.start == storage.RefinementNoAudio || tc.start == storage.RefinementCompleted) && !offered {
+				t.Fatalf("control: the page offers no Retry for the row the Retry is pressed on (%q, audio_removed_at %q, refined revision %d)", session.RefinementStatus, session.AudioRemovedAt, session.RefinedRevision)
 			}
 
 			runner := &segmentDeleteRunner{refines: func() bool { return tc.refines }}
@@ -96,8 +101,8 @@ func TestARetrysRestoreOwesARefinementOnlyWhenTheUnitRefines(t *testing.T) {
 			if !recordingOfferedByThePage(&after) {
 				t.Errorf("after the Retry's restore the page offers no recording to play, with the recording %q on the unit: the refinement is %q with audio_removed_at %q", after.AudioPath, after.RefinementStatus, after.AudioRemovedAt)
 			}
-			if !tc.refines && !retryOfferedByThePage(&after) {
-				t.Errorf("after the Retry's restore on a unit that refines no recording the refinement of %s is %q with audio_removed_at %q, which the page offers no Retry for", id, after.RefinementStatus, after.AudioRemovedAt)
+			if !tc.refines && retryOfferedByThePage(&after) != offered {
+				t.Errorf("after the Retry's restore on a unit that refines no recording the refinement of %s is %q with audio_removed_at %q, offered a Retry %t; before the restore it was %q, offered a Retry %t", id, after.RefinementStatus, after.AudioRemovedAt, retryOfferedByThePage(&after), tc.start, offered)
 			}
 		})
 	}
