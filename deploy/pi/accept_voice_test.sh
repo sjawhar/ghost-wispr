@@ -1175,9 +1175,10 @@ def write_title_act(start, end):
     """The voice's answer to that request: the recorder session it opens, its exchange, its
     file_issue rows and the end of the exchange. The controls: title-question asks the room for a
     description and files nothing; title-files-twice and title-refused-then-ok call file_issue
-    again 5 s after the first row settled, so that a count made at that row reads one; title-no-end
-    is a build that logs no exchange_end; title-second-held settles its second call 8 s after that
-    end. title-late-second's second call comes as the exit pauses capture (POST /api/pause)."""
+    again once the first row settled, 13.6 s and 4.6 s after it, so that a count made at that row
+    reads one; title-no-end is a build that logs no exchange_end; title-second-held settles its
+    second call 8 s after that end. title-late-second's second call comes as the exit pauses capture
+    (POST /api/pause)."""
     seeded()
 
     def open_write(sessions):
@@ -1193,8 +1194,11 @@ def write_title_act(start, end):
     write("write-session-kind", read("span").strip() + "\n")
     if "title-no-exchange" not in SCENARIO:
         emit(kind="ws", due=end + 50, event={"type": "voice_exchange_started", "session_id": "session-1"})
+    # title-twice-no-wait hears title-files-twice's voice and must count before the second call: a
+    # loaded machine took more than 4.6 s to get there, so that voice files again later than the others.
+    again = end + (14000 if "title-files-twice" in SCENARIO else 5000)
     if "title-no-end" not in SCENARIO:
-        emit(kind="timing", due=end + 6000, event="exchange_end", session_id="session-1")
+        emit(kind="timing", due=again + 1000, event="exchange_end", session_id="session-1")
     if "title-words-after-end" in SCENARIO:
         # The exchange's end is readable before the voice's words are stored, which the unit's two
         # queues allow: the step must judge an empty record at its answer deadline, not read once and
@@ -1256,8 +1260,8 @@ def write_title_act(start, end):
              row={"status": "ok", "link": "dispatch://" + TITLE_THIRD})
     if not SCENARIO & {"title-files-twice", "title-files-thrice", "title-second-held", "title-refused-then-ok"}:
         return
-    emit(kind="write-row", due=end + 5000, act="file-again", row=title_row(2, "file-again", end + 5000))
-    emit(kind="write-row", due=end + (14000 if "title-second-held" in SCENARIO else 5200), act="file-again",
+    emit(kind="write-row", due=again, act="file-again", row=title_row(2, "file-again", again))
+    emit(kind="write-row", due=end + 14000 if "title-second-held" in SCENARIO else again + 200, act="file-again",
          row={"status": "ok", "link": "dispatch://" + TITLE_SECOND})
 
 
@@ -4696,9 +4700,9 @@ launch title-words-after-end 'write-title,title-words-after-end' '' -- "${title_
 case_scale[title-late-file]=1
 launch title-late-file 'write-title,title-late-file' '' -- "${title_args[@]}"
 # The two-call cases and their control run at the Pi's pace (pi_pace): the fake calls file_issue
-# again 5 s after the first row settled, and only a driver that waits for the exchange to end sees
-# it. At 0.25 a loaded machine can stretch one read of the record past those 5 virtual s, and then
-# the control sees the second call too and shows nothing.
+# again some seconds after the first row settled (write_title_act), and only a driver that waits for
+# the exchange to end sees it. At 0.25 a loaded machine can stretch the reads before the count past
+# those seconds, and then the control sees the second call too and shows nothing.
 case_scale[title-files-twice]=1
 case_scale[title-refused-then-ok]=1
 case_scale[title-twice-no-wait]=1
