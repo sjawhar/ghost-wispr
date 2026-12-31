@@ -48,13 +48,19 @@ type answerPost struct {
 	Expected *string  `json:"expected_edited_at"`
 }
 
+// newStandIn is a stand-in Dispatch with three asks. Each issue has a title
+// of words its question holds: titles of keys alone are all spoken "this
+// ask", and sound alike (askName, alikeTarget).
 func newStandIn() *standIn {
 	return &standIn{asks: []Ask{
-		{ID: "ask-1", IssueKey: "ISSUE-1", Kind: "question", Question: "Cut the hosted query service?", WaitingOn: "human", EditedAt: new("2026-12-30T10:00:00Z"),
+		{ID: "ask-1", IssueKey: "ISSUE-1", Issue: &IssueRef{Key: "ISSUE-1", Title: "Hosted query service"}, Kind: "question",
+			Question: "Cut the hosted query service?", WaitingOn: "human", EditedAt: new("2026-12-30T10:00:00Z"),
 			Options: []Option{{ID: "o1", Label: "Keep it one more quarter"}, {ID: "o2", Label: "Cut the hosted query service"}}},
-		{ID: "ask-2", IssueKey: "ISSUE-2", Kind: "question", Question: "Ship the release?", WaitingOn: "human", EditedAt: new("2026-12-30T11:00:00Z"),
+		{ID: "ask-2", IssueKey: "ISSUE-2", Issue: &IssueRef{Key: "ISSUE-2", Title: "Release"}, Kind: "question",
+			Question: "Ship the release?", WaitingOn: "human", EditedAt: new("2026-12-30T11:00:00Z"),
 			Options: []Option{{ID: "o3", Label: "Ship it"}, {ID: "o4", Label: "Wait a week"}}},
-		{ID: "ask-3", IssueKey: "ISSUE-3", Kind: "approval", Question: "Approve the spec?", WaitingOn: "human", State: "open", EditedAt: new("2026-12-30T09:00:00Z"),
+		{ID: "ask-3", IssueKey: "ISSUE-3", Issue: &IssueRef{Key: "ISSUE-3", Title: "Spec"}, Kind: "approval",
+			Question: "Approve the spec?", WaitingOn: "human", State: "open", EditedAt: new("2026-12-30T09:00:00Z"),
 			Approval: &Approval{ArtifactID: "doc-1", Name: "spec.md", Version: 4, RequestedVersion: 4, Documents: []ApprovalDoc{
 				{ArtifactID: "doc-1", Name: "spec.md", Version: 4, RequestedVersion: 4},
 				{ArtifactID: "doc-2", Name: "verification.md", Version: 2, RequestedVersion: 2},
