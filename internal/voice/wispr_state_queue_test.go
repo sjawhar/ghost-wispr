@@ -430,9 +430,12 @@ func decisionsOf(t *testing.T, r *loopRig, c *fakeTalk, light *fakeWaitingLight)
 // the same words with no call: a call while a late answer's pieces still come,
 // before each way that answer is decided (it waits, the room heard it, unknown,
 // or not at all, so that the next wake finds it undecided), and a call between
-// the two writes of a row that a decision split. Each case logs how many more
-// voice_record_updated notices the call made. Its controls are breaks of the
-// call's read that settle the voice's words or announce a held result
+// the two writes of a row that a decision split. In each case the call lists a
+// held result, which its write put in the record or found there, and the run
+// with no call ends with a result held, an answer sound and LED 2, or neither,
+// as the case says (its controls). Each case logs the voice_record_updated
+// notices of both runs. The test's own controls are breaks of the call's read
+// that settle the voice's words or announce a held result
 // (controls/make_overlays.py, M10 and M11).
 func TestAWisprStateCallChangesNothingTheUnitDecides(t *testing.T) {
 	runParallel(t)
@@ -463,16 +466,24 @@ func TestAWisprStateCallChangesNothingTheUnitDecides(t *testing.T) {
 			call()
 		}
 	}
+	const answer = "Posted: XYZ-three seven."
 	for _, tc := range []struct {
 		name string
 		do   scene
+		// The run with no call ends with these held results, answer sounds,
+		// LED 2 lit or not, and a wake that says the voice may have been in the
+		// middle of its last answer or not.
+		held   []string
+		ready  int
+		lit    bool
+		middle bool
 	}{
-		{"the pieces still come; then the answer waits", piecesThen(OutcomeHeld)},
-		{"the pieces still come; then the room heard them", piecesThen(OutcomeConfirmed)},
-		{"the pieces still come; then unknown", piecesThen(OutcomeUnknown)},
-		{"the pieces still come; undecided at the next wake", piecesThen(0)},
-		{"between the two writes of a split row", inTheGapOfAMove(true)},
-		{"a decision that moves no word", inTheGapOfAMove(false)},
+		{"the pieces still come; then the answer waits", piecesThen(OutcomeHeld), []string{answer}, 1, true, false},
+		{"the pieces still come; then the room heard them", piecesThen(OutcomeConfirmed), nil, 0, false, false},
+		{"the pieces still come; then unknown", piecesThen(OutcomeUnknown), nil, 0, false, false},
+		{"the pieces still come; undecided at the next wake", piecesThen(0), []string{answer}, 0, false, true},
+		{"between the two writes of a split row", inTheGapOfAMove(true), []string{"XYZ"}, 1, true, false},
+		{"a decision that moves no word", inTheGapOfAMove(false), []string{"XYZ"}, 1, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var decided [2]unitDecisions
@@ -498,6 +509,9 @@ func TestAWisprStateCallChangesNothingTheUnitDecides(t *testing.T) {
 						default:
 							t.Fatal("control: the wispr_state call has not returned")
 						}
+						if _, listed := stateAnswer(t, c, "state"); len(listed) == 0 {
+							t.Fatal("control: the wispr_state call lists no held result, so its write had nothing at stake")
+						}
 					})
 					decided[i] = decisionsOf(t, r, c, light)
 					for _, note := range r.notesNow() {
@@ -506,6 +520,10 @@ func TestAWisprStateCallChangesNothingTheUnitDecides(t *testing.T) {
 						}
 					}
 				})
+			}
+			d := decided[0]
+			if lit := len(d.light) > 0 && d.light[len(d.light)-1] == "on"; !slices.Equal(d.held, tc.held) || d.ready != tc.ready || lit != tc.lit || d.middle != tc.middle {
+				t.Fatalf("control: with no call the unit ends with %+v, want the held results %q, %d answer sounds, LED 2 lit %v, in the middle %v", d, tc.held, tc.ready, tc.lit, tc.middle)
 			}
 			if !reflect.DeepEqual(decided[0], decided[1]) {
 				t.Fatalf("a wispr_state call changed what the unit decided:\nwith no call %+v\nwith a call  %+v", decided[0], decided[1])
