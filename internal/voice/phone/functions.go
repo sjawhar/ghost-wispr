@@ -16,11 +16,12 @@ import (
 )
 
 // Note is something the functions learned outside a call: a write sent or
-// failed, a proposal dropped unheard in at-once mode, a write undone, or an
-// agent's reply. The call shows it on the page, says the outcome line of a
-// write's note (outcomeLine) and tells the engine. A write's outcome note
-// (sent, failed, unknown) has an ID, and is kept, also across a restart
-// (FunctionsConfig.NotesPath), until the live page acknowledges it (Ack).
+// failed, a proposal dropped unheard in at-once mode, a write undone or a
+// proposal Sami heard dropped, or an agent's reply. The call shows it on the
+// page, says the outcome line of a write's note (outcomeLine) and tells the
+// engine. A write's outcome note (sent, failed, unknown, undone) has an ID,
+// and is kept, also across a restart (FunctionsConfig.NotesPath), until the
+// live page acknowledges it (Ack) and its line was heard to its end (Heard).
 type Note struct {
 	ID    string `json:"id,omitempty"`
 	Kind  string `json:"kind"` // sent, failed, unknown, undone, agent_reply
@@ -33,10 +34,12 @@ type Note struct {
 	// (verdictApprove or verdictChanges).
 	Write   string `json:"write,omitempty"`
 	Verdict string `json:"verdict,omitempty"`
-	// Reason is why a failed write was not sent, as a code: reasonEdited,
-	// reasonClosed, reasonRefused, reasonUndelivered (queueDone, from
-	// failReason) or reasonStopped; "" for a write that was never sent at
-	// all.
+	// Reason is why a failed or undone write was not sent, as a code:
+	// reasonEdited, reasonClosed, reasonRefused, reasonUndelivered
+	// (queueDone, from failReason), reasonStopped, or reasonEnded (the call
+	// ended before Sami's answer); "" for a failed write that was never
+	// sent at all, or an undone one. On a sent withdrawal,
+	// reasonUndelivered is one Dispatch keeps but has not delivered yet.
 	Reason string `json:"reason,omitempty"`
 	// Replayed is set on a kept note as Listen gives it to a new call: it
 	// came while no call was on, or before its page said it had it.
@@ -319,19 +322,37 @@ func (c *Conversation) Refuse(call *tools.Call, why, say string) tools.Result {
 
 // End drops the conversation's registry, so its ids are free again, and
 // its proposal still waiting, which never leaves: the call that would say
-// it, or hear Sami's answer, ended.
+// it, or hear Sami's answer, ended (callEndedLocked).
 func (c *Conversation) End() {
 	f := c.f
 	f.mu.Lock()
 	delete(f.convs, c.key)
 	var n *Note
 	if w := f.proposed; w != nil && w.Conv == c.key {
-		n = f.endedLocked(w, "the call ended before it was sent", false)
+		n = f.callEndedLocked(w, "the call ended before it was sent")
 	}
 	f.mu.Unlock()
 	if n != nil {
 		f.note(n)
 	}
+}
+
+// callEndedLocked ends proposal w unsent, for why, as its call ends or the
+// voice stops (endedLocked), and is the note the caller sends, or nil. One
+// Sami heard to its end, or was hearing (the voice had begun it), gives an
+// undone note, as dropLocked's do: no answer of his is coming, and he must
+// hear that it was not sent, on the next call if no call is left to say it
+// (Functions.note keeps it). Its reason, and that of endedLocked's failure
+// note in at-once mode, is the call's end (reasonEnded). f.mu is held.
+func (f *Functions) callEndedLocked(w *act, why string) *Note {
+	n := f.endedLocked(w, why, false)
+	if n == nil && (!w.HeardAt.IsZero() || w.begun) {
+		n = &Note{Kind: "undone", Act: w.ID, Ask: w.AskID, Title: w.Title, Text: "the proposed " + w.Summary + " was not sent: " + why}
+	}
+	if n != nil {
+		n.Reason = reasonEnded
+	}
+	return n
 }
 
 // Go runs fn, a call's worker, and reports true; once Close has begun it
@@ -680,8 +701,9 @@ func (f *Functions) Listen(fn func(*Note)) (remove func()) {
 // heard too (Heard), it is not sent again.
 func (f *Functions) Ack(id string) { f.doneWith(id, func(n *Note) { n.acked = true }) }
 
-// note sends n to each listener, and keeps a failure or unknown outcome
-// for the next page; nil is no note.
+// note sends n to each listener, and keeps a write's outcome note (one
+// with an outcome line: sent, failed, unknown, undone) for the next page;
+// nil is no note.
 func (f *Functions) note(n *Note) {
 	if n == nil {
 		return
@@ -690,9 +712,11 @@ func (f *Functions) note(n *Note) {
 		n.At = time.Now()
 	}
 	f.mu.Lock()
-	if n.Kind == "sent" || n.Kind == "failed" || n.Kind == "unknown" {
-		// Kept until the live page says it has it: Sami hears of it on
-		// the next call when no page takes it now, also after a restart.
+	if _, ok := outcomeLine(n); ok {
+		// Kept until the live page says it has it and its line was heard
+		// to its end: Sami hears of it on the next call when no page takes
+		// it now, or the call ends before its line did, also after a
+		// restart.
 		f.nNotes++
 		n.ID = "n" + strconv.Itoa(f.nNotes)
 		f.pending = append(f.pending, *n)
@@ -740,7 +764,7 @@ func (f *Functions) Close() {
 	f.mu.Lock()
 	var n *Note
 	if w := f.proposed; w != nil {
-		n = f.endedLocked(w, "the voice stopped before it was sent", false)
+		n = f.callEndedLocked(w, "the voice stopped before it was sent")
 	}
 	f.mu.Unlock()
 	if n != nil {
@@ -776,6 +800,12 @@ func (f *Functions) queueDone(p *Pending) {
 		f.mu.Lock()
 		if w := f.findLocked(p.Act); w != nil {
 			n.Detail = w.Delivery
+			if w.undelivered {
+				// Dispatch keeps it, and has not delivered it yet: it is not
+				// done (outcomeLine says so).
+				n.Reason = reasonUndelivered
+				fields["reason"] = n.Reason
+			}
 		}
 		f.mu.Unlock()
 		f.cfg.Audit.Write(p.Call, "sent", fields)

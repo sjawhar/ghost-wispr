@@ -127,9 +127,11 @@ type Call struct {
 	speechFirst map[uint64]time.Time // when each speech's first words came
 	speechLast  map[uint64]time.Time // when each speech's latest words came
 	// speechFrags is each speech's fragments, in the order said, with when
-	// each came; fragOutcome is each fragment's delivery, once decided.
+	// each came; fragOutcome is each fragment's delivery, once decided, and
+	// fragDecided when it was decided.
 	speechFrags map[uint64][]saidFrag
 	fragOutcome map[string]voice.Outcome
+	fragDecided map[string]time.Time
 	// speechStarted is where the audio of each speech that began on the
 	// speaker (SpeechStarted) began in its play order (Speaker.Position),
 	// speechEnd when each ended, and cutAt when the call cut each for Sami's
@@ -226,7 +228,7 @@ func StartCall(ctx context.Context, cfg *CallConfig) (*Call, error) {
 	c := &Call{cfg: *cfg, mic: make(chan audio.Frame, micQueue), done: make(chan struct{}),
 		engineCuts: cfg.Voice.Engine() == config.VoiceEngineDGAgent, writes: TakesWrites(cfg.Voice),
 		speechText: map[uint64]string{}, speechFirst: map[uint64]time.Time{}, speechLast: map[uint64]time.Time{},
-		speechFrags: map[uint64][]saidFrag{}, fragOutcome: map[string]voice.Outcome{},
+		speechFrags: map[uint64][]saidFrag{}, fragOutcome: map[string]voice.Outcome{}, fragDecided: map[string]time.Time{},
 		speechStarted: map[uint64]int64{}, speechEndPos: map[uint64]int64{}, speechEnd: map[uint64]time.Time{}, cutAt: map[uint64]time.Time{},
 		flagged: map[uint64]bool{}, skipped: map[uint64]bool{}, fragments: map[string]string{}, fragmentAt: map[string]time.Time{}, logf: cfg.Logf}
 	if c.logf == nil {
@@ -806,11 +808,17 @@ func (c *Call) tickLocked() time.Time {
 // ended (SpeechEnded: what the speaker took after, such as a program line,
 // is not its audio), or to where a later speech began, whichever comes
 // first: a flush gives the places of what it took back to what comes
-// after, so a later start can lie before an earlier one. It holds too the
-// outcome lines the program said (playLine). Words of a speech whose
-// audio never began, that came after its cut, or that its played audio
-// cannot hold never played. A speech's fragments join as the engine split
-// them (a word can be two fragments), speeches with a space. c.mu is held.
+// after, so a later start can lie before an earlier one. Of a speech whose
+// audio has no start of its own, such as a reply that continues another
+// (the Output joins its audio to the speech playing), it holds each
+// fragment the engine confirmed played, for echoWindow after it was
+// confirmed or after its speech ended, whichever is later; no start places
+// what of its other words played, so they are not held. It holds too the
+// outcome lines the program said (playLine). Words of a speech that never
+// began and was not confirmed, that came after its cut, or that its played
+// audio cannot hold never played. A speech's fragments join as the engine
+// split them (a word can be two fragments), speeches with a space. c.mu is
+// held.
 func (c *Call) playedLocked(now time.Time, played int64) string {
 	starts := slices.Sorted(maps.Keys(c.speechStarted))
 	until := make(map[uint64]int64, len(starts))
@@ -825,11 +833,11 @@ func (c *Call) playedLocked(now time.Time, played int64) string {
 	}
 	var parts []string
 	for _, s := range slices.Sorted(maps.Keys(c.speechFrags)) {
+		room := 0
 		start, started := c.speechStarted[s]
-		if !started {
-			continue
+		if started {
+			room = echoRunes(until[s] - start)
 		}
-		room := echoRunes(until[s] - start)
 		playing := c.speaking && s == c.speech
 		end, ended := c.speechEnd[s]
 		cutAt, cut := c.cutAt[s]
@@ -840,6 +848,9 @@ func (c *Call) playedLocked(now time.Time, played int64) string {
 			at := f.at
 			if ended && end.After(at) {
 				at = end
+			}
+			if decided := c.fragDecided[f.key]; !started && decided.After(at) {
+				at = decided
 			}
 			outcome := c.fragOutcome[f.key]
 			switch {
@@ -878,6 +889,7 @@ func (c *Call) pruneLocked(s uint64) {
 		if old(x) {
 			for _, f := range frags {
 				delete(c.fragOutcome, f.key)
+				delete(c.fragDecided, f.key)
 			}
 			delete(c.speechFrags, x)
 		}
@@ -1133,6 +1145,7 @@ func (c *Call) onDelivered(e *voice.TalkEvent) {
 		// recorded: it cannot tell what Sami heard (Sol's finding 8).
 		if _, ok := c.fragments[f]; ok {
 			c.fragOutcome[f] = e.Outcome
+			c.fragDecided[f] = time.Now()
 		}
 		texts = append(texts, c.fragments[f])
 		delete(c.fragments, f)
@@ -1300,6 +1313,12 @@ func (c *Call) onNote(n *Note) {
 	case "unknown":
 		go c.context("Program note: the write on " + n.Title + " may or may not have been made: " + n.Text + "." +
 			tell(" Tell Sami at once, in one sentence, to check it in Dispatch."))
+	case "undone":
+		// A live undo or drop is told by the path that made it; one that
+		// came while no call was on is told here.
+		if n.Replayed {
+			go c.context("Program note: on " + n.Title + ", " + n.Text + "." + tell(" Tell Sami at once, in one sentence, that it was not sent."))
+		}
 	case "agent_reply":
 		go c.context("Program note: " + n.Title + " replied to Sami's message: " + n.Text + "\nTell Sami a reply came; read it when he asks.")
 	}

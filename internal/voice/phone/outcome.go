@@ -24,16 +24,17 @@ import (
 // to say so. The lines are made once, at start (MakeOutcomes), and writes
 // run only when every line was made (FunctionsConfig.Outcomes).
 
-// The reasons a failed write was not sent (Note.Reason), each with its own
-// line (failedLines). A failed note with no reason was never sent at all,
-// such as a proposal dropped before it was committed: its line is
-// lineNotSent, as an undone write's is.
+// The reasons a failed or undone write was not sent (Note.Reason), each
+// with its own line (failedLines). A failed note with no reason was never
+// sent at all, such as a proposal dropped before it was committed: its line
+// is lineNotSent, as an undone write's with no reason is.
 const (
 	reasonEdited      = "edited"      // the ask changed since it was read (ASK_EDITED and the other edit codes)
 	reasonClosed      = "closed"      // the ask closed (ASK_CLOSED)
 	reasonRefused     = "refused"     // Dispatch, or the program's own check before the request, refused it otherwise
 	reasonStopped     = "stopped"     // the voice stopped before the write's undo time ended
 	reasonUndelivered = "undelivered" // Dispatch made and keeps the message, but could not deliver it (errUndelivered)
+	reasonEnded       = "ended"       // the call ended, or the voice stopped, before Sami answered a proposal (callEndedLocked)
 )
 
 // sentLines is a sent write's line, by its kind; a review's by its kind and
@@ -52,20 +53,28 @@ var sentLines = map[string]string{
 	"decline_ask":              "Declined.",
 }
 
-// failedLines is the one table of a failed write's line, by its reason
-// code. No text from Dispatch is ever spoken.
+// failedLines is the one table of a failed or undone write's line, by its
+// reason code; a withdrawal Dispatch keeps undelivered has its own
+// (lineWithdrawKept). No text from Dispatch is ever spoken.
 var failedLines = map[string]string{
 	reasonEdited:      "Not sent: the ask changed.",
 	reasonClosed:      "Not sent: the ask is closed.",
 	reasonStopped:     "Not sent: the voice stopped before the undo time ended.",
 	reasonRefused:     "Not sent: it was refused.",
 	reasonUndelivered: "Message kept, not delivered yet.",
+	reasonEnded:       "Not sent: the call ended first.",
 }
 
 const (
 	lineSent    = "Sent."
 	lineNotSent = "Not sent."
 	lineUnknown = "Maybe not sent. Check it in Dispatch."
+	// lineWithdrawKept is a withdrawal's line when Dispatch keeps it but
+	// has not delivered it (reasonUndelivered): sent, but its session is
+	// not running now or its delivery is not settled, or failed, as the
+	// relay could not deliver it. Either way the agent has not got it, so
+	// the message is not withdrawn yet.
+	lineWithdrawKept = "Withdrawal kept, not delivered yet."
 	// lineAway leads, once a call, the lines of the notes replayed to it:
 	// outcomes that came while no call was on (Note.Replayed).
 	lineAway = "While you were away:"
@@ -74,6 +83,9 @@ const (
 // outcomeLine is the line the program says of note n's outcome, and false
 // for a note that is no write's outcome (an agent's reply).
 func outcomeLine(n *Note) (string, bool) {
+	if n.Write == kindWithdraw && n.Reason == reasonUndelivered && (n.Kind == "sent" || n.Kind == "failed") {
+		return lineWithdrawKept, true
+	}
 	switch n.Kind {
 	case "sent":
 		key := n.Write
@@ -84,15 +96,13 @@ func outcomeLine(n *Note) (string, bool) {
 			return line, true
 		}
 		return lineSent, true
-	case "failed":
+	case "failed", "undone":
 		if line, ok := failedLines[n.Reason]; ok {
 			return line, true
 		}
 		return lineNotSent, true
 	case "unknown":
 		return lineUnknown, true
-	case "undone":
-		return lineNotSent, true
 	}
 	return "", false
 }
@@ -100,7 +110,7 @@ func outcomeLine(n *Note) (string, bool) {
 // outcomeLines is every line the program says, each once, sorted: each
 // line outcomeLine can give, and lineAway.
 func outcomeLines() []string {
-	lines := []string{lineSent, lineNotSent, lineUnknown, lineAway}
+	lines := []string{lineSent, lineNotSent, lineUnknown, lineWithdrawKept, lineAway}
 	lines = slices.AppendSeq(lines, maps.Values(sentLines))
 	lines = slices.AppendSeq(lines, maps.Values(failedLines))
 	slices.Sort(lines)

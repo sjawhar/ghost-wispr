@@ -139,9 +139,12 @@ type act struct {
 	// Text is the free text it sends, without its signature.
 	Issue, Session, Text string
 	// Made is the comment's or the message's id, once sent; Delivery is
-	// what the relay settled of a message; TakenBack is set once a
-	// deletion or a withdrawal of it was sent.
+	// what the relay settled of a message or a withdrawal; undelivered is
+	// set on a withdrawal Dispatch keeps but has not delivered yet; TakenBack
+	// is set once a deletion of it was sent, or a withdrawal of it was
+	// delivered.
 	Made, Delivery string
+	undelivered    bool
 	TakenBack      bool
 	// Target is the act a deletion or a withdrawal takes back; backing is,
 	// on the act taken back, the deletion or withdrawal of it proposed
@@ -631,8 +634,8 @@ func (f *Functions) dropLocked(w *act, why string, byHim bool) *Note {
 	return n
 }
 
-// endedLocked ends proposal w unsent, for why: its call ended, or the
-// voice stops, and no note tells of one Sami heard. In at-once mode, where
+// endedLocked ends proposal w unsent, for why; the note of one Sami heard
+// is its callers' (dropLocked, callEndedLocked). In at-once mode, where
 // no yes of Sami's is awaited that would tell him, a drop he did not ask
 // for (byHim) gives a failure note for the page and the voice, which the
 // caller sends. f.mu is held.
@@ -1229,7 +1232,12 @@ func (f *Functions) deletionLocked(w *act) *act {
 
 // withdrawalLocked is the proposal to withdraw sent message w: Dispatch
 // deletes only issue messages, so a direct message is taken back with a
-// reply in its conversation. f.mu is held.
+// reply in its conversation. It is done only once the relay delivered it,
+// as a message is: one Dispatch keeps for a session not running now, or
+// whose delivery is not settled, has not reached the agent, so w is not
+// taken back yet and its line says so (undelivered); one the relay could
+// not deliver failed (errUndelivered), and frees w for another take-back.
+// f.mu is held.
 func (f *Functions) withdrawalLocked(w *act) *act {
 	d, made, session, body := f.cfg.Dispatch, w.Made, w.Session, f.signed(withdrawText)
 	wd := &act{Kind: kindWithdraw, Target: w.ID, asks: slices.Clone(w.asks), Title: w.Title, Summary: "withdrawal of the message",
@@ -1240,11 +1248,18 @@ func (f *Functions) withdrawalLocked(w *act) *act {
 		if err != nil {
 			return err
 		}
-		if sent.State == "failed" {
-			return fmt.Errorf("%w: the withdrawal could not reach the session: %s", errNotSent, cut(Plain(sent.Error), 200))
+		settled, delivered := "Dispatch took it; its delivery is not settled yet", false
+		switch sent.State {
+		case "failed":
+			return undelivered("the withdrawal could not reach the session: " + cut(Plain(sent.Error), 200))
+		case "queued":
+			settled = "the session is not running now: it gets the withdrawal when it runs again"
+		case "sent", "accepted":
+			settled, delivered = "delivered to the session", true
 		}
 		f.mu.Lock()
-		w.TakenBack = true
+		wd.Delivery, wd.undelivered = settled, !delivered
+		w.TakenBack = delivered
 		f.mu.Unlock()
 		return nil
 	}

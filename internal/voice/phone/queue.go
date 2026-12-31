@@ -77,8 +77,11 @@ type Queue struct {
 	n     int
 	// closed is set by Flush: Add refuses from then on.
 	closed bool
-	// done is told each send's end (sent or failed), outside the lock.
-	done func(*Pending)
+	// done is told each send's end (sent or failed), outside the lock;
+	// ending counts the sends begun whose done has not returned yet: their
+	// outcome is not published (Flush waits for them).
+	done   func(*Pending)
+	ending int
 }
 
 // NewQueue returns a queue that waits wait (QueueWait when 0) and tells done
@@ -141,6 +144,7 @@ func (q *Queue) fire(p *Pending, gen int) {
 		return
 	}
 	p.State = StateSending
+	q.ending++
 	q.mu.Unlock()
 	// One key for the act: a send Dispatch took but whose answer was lost
 	// is made once if it is ever sent again.
@@ -165,6 +169,9 @@ func (q *Queue) fire(p *Pending, gen int) {
 	if q.done != nil {
 		q.done(&done)
 	}
+	q.mu.Lock()
+	q.ending--
+	q.mu.Unlock()
 }
 
 // ErrNotQueued is Undo's answer for an act the queue does not hold.
@@ -260,7 +267,8 @@ const flushWaitAll = queueSendWait + 2*time.Second
 // never sent: Sami was told he could stop it until then, and the stop
 // must not take that time from him. A write already due is sent now, if
 // its timer has not started its send. Flush returns when every send has
-// ended, its own and those a timer already started, or after
+// ended and published its outcome (done returned: the audit, the note and
+// the notes file), its own and those a timer started, or after
 // flushWaitAll.
 func (q *Queue) Flush() []Pending {
 	q.mu.Lock()
@@ -301,10 +309,14 @@ func (q *Queue) Flush() []Pending {
 	return cancelled
 }
 
-// inFlight reports whether a write is still queued or being sent.
+// inFlight reports whether a write is still queued or being sent, or a
+// send that ended has not published its outcome yet (ending).
 func (q *Queue) inFlight() bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if q.ending > 0 {
+		return true
+	}
 	for _, item := range q.items {
 		if item.State == StateQueued || item.State == StateSending {
 			return true
