@@ -768,10 +768,11 @@ For `file_issue`, a project key and a title are enough: Wispr files at once and 
 description. What the room said about the issue becomes the description, and with nothing said the
 description is the line that names the requester and the meeting's date. A request that names no
 project gets the question which one: Wispr is told never to choose a project itself. Put to each
-voice's calling model hundreds of times, such requests all got that question and none was filed;
-what GPT-Live's speaking model does with them is not measured. Wispr matches the supplied project
-key case-insensitively against the current Dispatch keys; without a key snapshot it sends the
-supplied value unchanged for Dispatch to validate, without guessing a project name.
+voice's calling model hundreds of times, nearly all such requests got that question; a few in which
+a word resembles a project's key were filed in that project. What GPT-Live's speaking model does
+with them is not measured. Wispr matches the supplied project key case-insensitively against the
+current Dispatch keys; without a key snapshot it sends the supplied value unchanged for Dispatch to
+validate, without guessing a project name.
 
 When a requested write has the required information, Wispr proceeds without asking for a
 confirmation. It asks for information that is missing or ambiguous, such as the destination

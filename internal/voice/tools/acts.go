@@ -57,7 +57,7 @@ const IssueGuidance = "To file an issue, a project and a title are enough: file 
 // ProjectGuidance says what a request that names no project needs: the room's
 // answer, not the voice's guess. It reaches every model IssueGuidance does,
 // the one that calls file_issue through that function's project guidance.
-const ProjectGuidance = "If the room named no project, ask which one, and never choose one yourself."
+const ProjectGuidance = "If the room named no project, do not file the issue: ask which one, and never choose one yourself. 'File an issue in gardening: the gate sticks' names the project GARDEN; 'file an issue: the garden gate sticks' names none."
 
 func registerActHandlers(s *Set, cfg *Config) {
 	if cfg.Writer != nil {
