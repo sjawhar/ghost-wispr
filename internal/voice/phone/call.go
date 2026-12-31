@@ -660,9 +660,17 @@ func (c *Call) onHeard(e *voice.TalkEvent) {
 	// A plain spoken undo ("Undo.", "Don't send it.") takes back the
 	// proposal waiting, or the newest write in its undo time, at once: the
 	// model's undo call for the same words can come after the undo time
-	// ended, and takes nothing more (Functions.spokenUndo).
+	// ended, and takes nothing more (Functions.spokenUndo). The write it
+	// dropped, cancelled or could not take back is one this turn speaks of,
+	// as for the undo call (run): the voice's "it already went out" is then
+	// no false claim.
 	if c.writes && plainUndo(text) {
-		if line, done := c.cfg.Functions.spokenUndo(c.fc.key, text, now); done {
+		if line, act, done := c.cfg.Functions.spokenUndo(c.fc.key, text, now); done {
+			if a, ok := c.cfg.Functions.turnActOf(act); ok {
+				c.mu.Lock()
+				c.turnActs = append(c.turnActs, a)
+				c.mu.Unlock()
+			}
 			c.sendQueue()
 			go c.tell(line)
 			return

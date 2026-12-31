@@ -943,15 +943,17 @@ type undoRecord struct {
 // a proposal is dropped, and a write in its undo time cancelled, at once;
 // a sent comment or message is left to the voice's undo call, which
 // proposes to take it back; any other newest write is not taken back, and
-// the voice is told why. It returns the line the voice must be told, and
-// whether it answered the undo; the voice's undo call for the same words
-// then takes nothing more (undos).
-func (f *Functions) spokenUndo(conv, text string, at time.Time) (line string, done bool) {
+// the voice is told why. It returns the line the voice must be told, the
+// write it dropped, cancelled or could not take back (act: one Sami's turn
+// speaks of, so that "it already went out" is no false claim), and whether
+// it answered the undo; the voice's undo call for the same words then
+// takes nothing more (undos).
+func (f *Functions) spokenUndo(conv, text string, at time.Time) (line, act string, done bool) {
 	key := "heard " + at.Format(time.RFC3339Nano)
 	f.mu.Lock()
 	if len(f.acts) == 0 {
 		f.mu.Unlock()
-		return "", false
+		return "", "", false
 	}
 	w := f.acts[len(f.acts)-1]
 	what := w.Summary + " on " + w.Title
@@ -960,7 +962,7 @@ func (f *Functions) spokenUndo(conv, text string, at time.Time) (line string, do
 	case StateProposed:
 		if w.Conv != conv {
 			f.mu.Unlock()
-			return "", false
+			return "", "", false
 		}
 		n := f.dropLocked(w, "Sami said undo: "+quoted(cut(text, 200)), true)
 		line = "Program note: Sami said undo, so the proposed " + what + " was dropped and nothing was sent. Tell him so in one sentence."
@@ -968,7 +970,7 @@ func (f *Functions) spokenUndo(conv, text string, at time.Time) (line string, do
 		f.mu.Unlock()
 		f.cfg.Audit.Write(w.Call, "undone", map[string]any{"act": w.ID, "kind": w.Kind, "ask": w.AskID, "title": w.Title, "by": "voice", "heard": text})
 		f.note(n)
-		return line, true
+		return line, w.ID, true
 	case StateQueued:
 		p, err := f.queue.Undo(w.ID)
 		if err != nil {
@@ -980,7 +982,7 @@ func (f *Functions) spokenUndo(conv, text string, at time.Time) (line string, do
 		f.mu.Unlock()
 		f.cfg.Audit.Write(p.Call, "undone", map[string]any{"act": p.Act, "kind": p.Kind, "ask": p.AskID, "title": p.Title, "by": "voice", "heard": text})
 		f.note(undoneNote(&p, "Sami said undo"))
-		return line, true
+		return line, w.ID, true
 	case StateSent:
 		if !takesBack(w.Kind) {
 			why = "his newest write, the " + what + ", already went out, and Dispatch cannot take it back."
@@ -988,7 +990,7 @@ func (f *Functions) spokenUndo(conv, text string, at time.Time) (line string, do
 		}
 		if why = f.backingLocked(w); why == "" {
 			f.mu.Unlock()
-			return "", false
+			return "", "", false
 		}
 	case StateSending:
 		why = "his newest write, the " + what + ", is being sent now, and cannot be taken back."
@@ -1007,7 +1009,7 @@ func (f *Functions) spokenUndo(conv, text string, at time.Time) (line string, do
 	f.undos[key] = undoRecord{at: at, line: line}
 	f.mu.Unlock()
 	f.cfg.Audit.Write(w.Call, "undo_refused", map[string]any{"act": w.ID, "kind": w.Kind, "ask": w.AskID, "title": w.Title, "by": "voice", "heard": text, "why": why})
-	return line, true
+	return line, w.ID, true
 }
 
 // takesBack reports whether a sent write of kind can be taken back: a
