@@ -2432,6 +2432,47 @@ func TestTheWorldsJudgeOfR5OrdersEachSendByItsFlightWrite(t *testing.T) {
 	}
 }
 
+// TestTheWorldForgetsAJoinOnlyWhenARegistryReadAnsweredItGone fails if the
+// random worlds forget an agent's join (forgetGoneJoins) on the clock alone,
+// an hour after the agent stopped, with no registry read that answered it
+// gone; or keep a join made before such an answer; or forget one made at the
+// very instant of the answer. The roster ends a join only by a round's
+// registry read (applyAnswerLocked), and no round reads the registry while
+// the unit's own Envoy session is closed, so a world that forgets by the
+// clock makes a join of its own on the agent's next JOIN that the roster
+// rightly never made. Seed 463 failed so once (69887bc9); since e97f2929 a
+// JOIN past a meeting's end adds a join beside the old one, as that world's
+// new join did, and the clock-only world fails no seed of 1 to 1200. So this
+// test is what catches that world (the cut clockgone).
+func TestTheWorldForgetsAJoinOnlyWhenARegistryReadAnsweredItGone(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	e := newWorldEnvoy(&worldFaults{made: map[string]uint64{}}, &worldRecord{now: rig.clock.Now}, rig.clock.Now)
+	w := &world{t: t, rig: rig, e: e, joins: map[string]*worldJoin{}, past: map[string]*worldJoin{}}
+	old := &worldJoin{agent: "a1", at: rig.clock.Now(), answers: e.goneAnswers()}
+	w.joins["a1"] = old
+	e.away["a1"] = []awaySpan{{stopped: rig.clock.Now()}}
+	rig.clock.Advance(2 * time.Hour)
+	w.forgetGoneJoins()
+	if w.joins["a1"] != old {
+		t.Errorf("the world forgot the join of a1 two hours after a1 stopped, with no registry read that answered it gone; the roster keeps that join until a round reads it gone")
+	}
+	if _, err := e.lookup("a1"); err != nil || e.goneReadOf("a1") == 0 {
+		t.Fatalf("control: the registry read did not answer a1 gone two hours after it stopped (%v)", err)
+	}
+	// a1 joins again at the instant of the read: its old join is the one the
+	// answer ends, and the new one is not.
+	again := &worldJoin{agent: "a1", at: rig.clock.Now(), answers: e.goneAnswers()}
+	w.past["a1"], w.joins["a1"] = old, again
+	w.forgetGoneJoins()
+	if w.past["a1"] != nil {
+		t.Errorf("the world kept the join of a1 that a registry read answered gone, an hour after a1 was last seen")
+	}
+	if w.joins["a1"] != again {
+		t.Errorf("the world forgot the join of a1 made at the instant of the read that answered a1 gone; only a later answer ends it")
+	}
+}
+
 // unansweredRegistry is the rig's Envoy with a registry that does not
 // answer while refusing is set; sends go through.
 type unansweredRegistry struct {
