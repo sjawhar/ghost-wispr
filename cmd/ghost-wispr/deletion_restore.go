@@ -391,10 +391,7 @@ func (d *segmentDeleteRunner) restoreRefinementRecording(ctx context.Context, st
 	// pending; on one that refines none the refinement is left as it was
 	// found, but for a no_audio one, which becomes failed with its recording
 	// back (storage.SQLiteStore.RestoreAudioForRefinement).
-	var owed []storage.EndOption
-	if d.refines != nil && d.refines() {
-		owed = append(owed, storage.OwesRefinement)
-	}
+	owed := storage.RefinementOwed(d.refines != nil && d.refines())
 	restored, err := store.RestoreAudioForRefinement(session.ID, session.AudioPath, restoredAudioPath, owed...)
 	if err != nil {
 		return fmt.Errorf("record restored audio for refinement: %w", err)

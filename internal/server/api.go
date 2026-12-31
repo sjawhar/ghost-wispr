@@ -1750,10 +1750,7 @@ func cosineSimilarity(a, b []float32) float32 {
 // no recording, or says nothing, owes none: the refinement stays pending
 // with no retry, as every refinement does on such a unit.
 func refinementOwed(controls *ControlHooks) []storage.EndOption {
-	if controls == nil || controls.RefinesRecordings == nil || !controls.RefinesRecordings() {
-		return nil
-	}
-	return []storage.EndOption{storage.OwesRefinement}
+	return storage.RefinementOwed(controls.RefinesRecordings != nil && controls.RefinesRecordings())
 }
 
 func nextMergedSessionID(store SessionStore, earliest time.Time) (string, error) {
