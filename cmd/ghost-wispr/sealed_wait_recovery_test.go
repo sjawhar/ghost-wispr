@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
@@ -86,19 +85,7 @@ func (s *sealedLines) waitCalls(t *testing.T, n int) {
 // with a recorder that saves recordings in dir.
 func startSealed(ctx context.Context, t *testing.T, store *storage.SQLiteStore, dir string, transcriber transcribe.BatchTranscriber, sealed func(string) error) *app {
 	t.Helper()
-	recovery := recoverAtStart(store)
-	manager := session.NewManager(store, &recordingAt{dir: dir}, nil, nil, session.NewDetector(time.Hour), 0)
-	manager.SetBatchTranscriber(transcriber)
-	manager.SetSessionSealedHook(sealed)
-	warnings := newWarningsRegistry()
-	retry := retryRunner(store, func() string { return dir }, func(context.Context, storage.Session) (deletionRecordingSet, error) {
-		return deletionRecordingSet{}, errors.New("the recording is on this unit: nothing to restore")
-	}, manager.RefineSession, warnings).retryRefinement
-	ctx, cancel := context.WithCancel(ctx)
-	recovery.retry(ctx, warnings, retry)
-	a := &app{t: t, recovery: recovery, manager: manager, warnings: warnings, cancel: cancel}
-	t.Cleanup(cancel)
-	return a
+	return startWith(ctx, t, store, dir, transcriber, &recordingAt{dir: dir}, nothingToRestore, sealed)
 }
 
 // meeting starts a session on a's manager and ends it, and returns its id
