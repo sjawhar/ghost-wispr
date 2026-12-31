@@ -1,7 +1,10 @@
 // Audio worklets of the phone page. Mic: the microphone at the context's rate
-// to 16 kHz PCM16 frames of 20 ms, plus a level for the local pause. Player:
-// 24 kHz PCM16 from the server to the context's rate, counting the frames it
-// has played of each generation (a flush starts a new one).
+// to 16 kHz PCM16 frames of 20 ms, each with the context time of its first
+// sample, plus a level for the local pause. Player: 24 kHz PCM16 from the
+// server to the context's rate, counting the frames it has played of each
+// generation (a flush starts a new one), with the context time each count
+// was reached by. Both times are on the one context clock (currentTime), so
+// the server can place Sami's words against the end of what he heard.
 const MIC_RATE = 16000;
 const SPEAKER_RATE = 24000;
 
@@ -13,6 +16,7 @@ class Mic extends AudioWorkletProcessor {
     this.prev = 0;
     this.buf = new Int16Array(320);
     this.n = 0;
+    this.at = 0; // the context time of this.buf's first sample
     this.sum = 0;
     this.count = 0;
   }
@@ -30,9 +34,14 @@ class Mic extends AudioWorkletProcessor {
       const a = k === 0 ? this.prev : ch[k - 1];
       const b = ch[k];
       const v = k === 0 && f === 0 ? this.prev : a + (b - a) * f;
+      // currentTime is the context time of this block's first sample.
+      if (this.n === 0) this.at = currentTime + this.pos / sampleRate;
       this.buf[this.n++] = Math.max(-1, Math.min(1, v)) * 32767;
       if (this.n === 320) {
-        this.port.postMessage({ pcm: this.buf.buffer, level: Math.sqrt(this.sum / Math.max(1, this.count)) }, [this.buf.buffer]);
+        this.port.postMessage(
+          { pcm: this.buf.buffer, at: this.at, level: Math.sqrt(this.sum / Math.max(1, this.count)) },
+          [this.buf.buffer],
+        );
         this.buf = new Int16Array(320);
         this.n = 0;
         this.sum = 0;
@@ -110,9 +119,12 @@ class Player extends AudioWorkletProcessor {
       this.played += Math.floor(this.off) - before;
     }
     // Every 16 blocks (about 43 ms at 48 kHz), played or not: the server
-    // counts a page that stops reporting as gone.
+    // counts a page that stops reporting as gone. at is the context time
+    // of this block's end, by which the worklet has given out the frames
+    // counted.
     if (++this.blocks % 16 === 0) {
-      this.port.postMessage({ type: "played", gen: this.gen, frames: this.played, queued: this.q.length });
+      const at = currentTime + o.length / sampleRate;
+      this.port.postMessage({ type: "played", gen: this.gen, frames: this.played, queued: this.q.length, at });
     }
     return true;
   }

@@ -36,14 +36,20 @@ const flushWait = 600 * time.Millisecond
 // errSpeakerClosed is Write's error after Close.
 var errSpeakerClosed = errors.New("phone speaker closed")
 
-// speakerLoudDB is the level, in dBFS, above which a window of the page's
-// audio is loud (speakerLoudWindow): a word's sound, not the silence or the
-// breath around it. It is the microphone's speech floor (micRule.minDB).
+// speakerLoudDB is the level, in dBFS, above which a window of a clip the
+// program plays is loud (speakerLoudWindow, loudEnd): a word's sound, not
+// the silence or the breath around it. It is the microphone's speech floor
+// (micRule.minDB).
 const speakerLoudDB = -50.0
 
-// speakerLoudWindow is the window, in frames, that the speaker judges loud
-// or not: 20 ms.
+// speakerLoudWindow is the window, in frames, that loudEnd judges loud or
+// not: 20 ms.
 const speakerLoudWindow = SpeakerRate / 50
+
+// speakerFrame is the Output's stream frame (outputFrame, 10 ms) in frames
+// at SpeakerRate: where a stream frame that ends at a place in the play
+// order began, at the latest.
+const speakerFrame = SpeakerRate / 100
 
 // speakerMarks bounds each record the speaker keeps of its play order (its
 // reports, its writes, its loud windows): once one passes it, its older
@@ -51,19 +57,13 @@ const speakerLoudWindow = SpeakerRate / 50
 const speakerMarks = 4096
 
 // speakerMark is a place in the play order (SpeakerPosition), and when the
-// speaker reached it.
+// speaker reached it; a play report's also has the page's stamp of when the
+// audio there is audible, on its AudioContext clock (paged when it has one).
 type speakerMark struct {
-	at  time.Time
-	pos int64
-}
-
-// loudWindow is the window of voiced frames being judged loud: where it
-// starts in the play order, the sum of its samples' squares, and how many
-// it holds.
-type loudWindow struct {
-	start int64
-	sum   float64
-	n     int
+	at    time.Time
+	pos   int64
+	page  pageTime
+	paged bool
 }
 
 // Speaker is a browser page's speaker as an audio.PlaybackStream: each
@@ -101,14 +101,10 @@ type Speaker struct {
 	// the one before; reportsCut is the place of the newest one forgotten
 	// (-1 for none). writes is when each write was sent, and where the
 	// play order's queued end was then (Position's Queued), each past the
-	// one before. loud is where each loud window of the voiced frames ends
-	// in the play order (speakerLoudDB), and win the window still filling.
-	// They time what Sami heard (Call.audibleEnd, Call.lineAudible).
+	// one before. They time what Sami heard (Call.lineAudible).
 	reports    []speakerMark
 	reportsCut int64
 	writes     []speakerMark
-	loud       []int64
-	win        loudWindow
 }
 
 var (
@@ -178,7 +174,18 @@ func (s *Speaker) signal() {
 }
 
 // Played takes the page's report: it has played frames of generation gen.
-func (s *Speaker) Played(gen, frames int64) {
+func (s *Speaker) Played(gen, frames int64) { s.PlayedAt(gen, frames, nil) }
+
+// PlayedAt takes the page's report: it has played frames of generation gen,
+// audible at t, in seconds on its AudioContext clock (nil when it could not
+// tell). The stamp times what Sami heard (Call.lineAudible), on the clock
+// that stamps his microphone audio; when the report came times nothing.
+func (s *Speaker) PlayedAt(gen, frames int64, t *float64) {
+	var page pageTime
+	paged := false
+	if t != nil {
+		page, paged = pageAt(*t)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reportAt = s.now()
@@ -186,7 +193,7 @@ func (s *Speaker) Played(gen, frames int64) {
 		s.played = min(frames, s.written)
 		s.order.through(s.played)
 	}
-	s.markReportLocked(s.reportAt, s.voicedBase+s.order.through(s.played))
+	s.markReportLocked(speakerMark{at: s.reportAt, pos: s.voicedBase + s.order.through(s.played), page: page, paged: paged})
 	s.signal()
 }
 
@@ -272,9 +279,6 @@ func (s *Speaker) Write(frame []int16) error {
 	}
 	s.written += n
 	s.order.add(s.written, n, voiced)
-	if voiced {
-		s.loudLocked(frame)
-	}
 	pos := s.voicedBase + s.order.voicedWritten
 	s.mu.Unlock()
 	data := make([]byte, 2*len(frame))
@@ -360,7 +364,9 @@ func (s *Speaker) Drop() (int, error) {
 	s.mu.Lock()
 	s.flushAck = nil
 	s.voicedBase += more
-	s.markReportLocked(s.now(), s.voicedBase)
+	// The flush's answer has no stamp: it places nothing on the page's
+	// clock.
+	s.markReportLocked(speakerMark{at: s.now(), pos: s.voicedBase})
 	s.dropMarksLocked()
 	s.mu.Unlock()
 	return int(max(0, written-played) + discarded), nil
@@ -415,19 +421,18 @@ func trimMarks(marks []speakerMark) ([]speakerMark, int64) {
 	return append(marks[:0], marks[cut:]...), last
 }
 
-// markReportLocked records that a play report came at at, with the page
-// played to pos in the play order: only a report past the one before
-// counts. s.mu is held.
-func (s *Speaker) markReportLocked(at time.Time, pos int64) {
+// markReportLocked records m, a play report: the page played to m.pos in
+// the play order. Only a report past the one before counts. s.mu is held.
+func (s *Speaker) markReportLocked(m speakerMark) {
 	last := int64(0)
 	if n := len(s.reports); n > 0 {
 		last = s.reports[n-1].pos
 	}
-	if pos <= last {
+	if m.pos <= last {
 		return
 	}
 	var cut int64
-	s.reports, cut = trimMarks(append(s.reports, speakerMark{at: at, pos: pos}))
+	s.reports, cut = trimMarks(append(s.reports, m))
 	if cut >= 0 {
 		s.reportsCut = cut
 	}
@@ -447,82 +452,42 @@ func (s *Speaker) markWriteLocked(at time.Time, pos int64) {
 	s.writes, _ = trimMarks(append(s.writes, speakerMark{at: at, pos: pos}))
 }
 
-// loudLocked judges frame, a voiced write, whose frames follow the voiced
-// frames before it in the play order, in windows of speakerLoudWindow, and
-// records the end of each loud one. s.mu is held.
-func (s *Speaker) loudLocked(frame []int16) {
-	for _, v := range frame {
-		s.win.sum += float64(v) * float64(v)
-		s.win.n++
-		if s.win.n < speakerLoudWindow {
-			continue
-		}
-		end := s.win.start + speakerLoudWindow
-		if levelDB(s.win.sum, s.win.n) > speakerLoudDB {
-			s.loud = append(s.loud, end)
-			if len(s.loud) > speakerMarks {
-				s.loud = append(s.loud[:0], s.loud[len(s.loud)-speakerMarks/2:]...)
-			}
-		}
-		s.win = loudWindow{start: end}
-	}
-}
-
-// dropMarksLocked forgets the writes and the loud windows a flush took
-// back, whose places in the play order the frames after it take. A loud
-// window the flush cut in two counts as loud to the place the page played
-// to, as does the window still filling when it is loud: later than its
-// loud audio, never earlier. s.mu is held.
+// dropMarksLocked forgets the writes a flush took back, whose places in
+// the play order the frames after it take. s.mu is held.
 func (s *Speaker) dropMarksLocked() {
 	base := s.voicedBase
 	for n := len(s.writes); n > 0 && s.writes[n-1].pos > base; n-- {
 		s.writes = s.writes[:n-1]
 	}
-	cut := false
-	for n := len(s.loud); n > 0 && s.loud[n-1] > base; n-- {
-		cut = cut || s.loud[n-1]-speakerLoudWindow < base
-		s.loud = s.loud[:n-1]
-	}
-	if w := s.win; w.n > 0 && w.start < base && levelDB(w.sum, w.n) > speakerLoudDB {
-		cut = true
-	}
-	if cut {
-		s.loud = append(s.loud, base)
-	}
-	s.win = loudWindow{start: base}
 }
 
-// lastLoud is where, in the play order, the last loud audio at or before
-// end ends: the end of the last loud window that begins before end, or end
-// itself when that window holds it; false when there is none. The window
-// still filling counts by the frames it holds.
-func (s *Speaker) lastLoud(end int64) (int64, bool) {
+// audibleAt bounds, on the page's clock, when the audio at pos in the play
+// order was audible, where pos is the end of a stream frame (outputFrame,
+// 10 ms) that holds it: hi is the stamp of the page's first play report at
+// or past pos, and lo that of its last report at or before the frame's
+// start, so the audio was audible in (lo, hi]. It is not ok when no report
+// reached pos yet, the record of either report is forgotten, or either
+// report has no stamp.
+func (s *Speaker) audibleAt(pos int64) pageEnd {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if w := s.win; w.n > 0 && w.start < end && levelDB(w.sum, w.n) > speakerLoudDB {
-		return min(w.start+int64(w.n), end), true
-	}
-	i, _ := slices.BinarySearch(s.loud, end+speakerLoudWindow)
-	if i == 0 {
-		return 0, false
-	}
-	return min(s.loud[i-1], end), true
-}
-
-// audibleAt is when the page's first play report at or past pos in the play
-// order came: when Sami could hear the audio there; false when no report
-// reached it yet, or the record of it is forgotten.
-func (s *Speaker) audibleAt(pos int64) (time.Time, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if pos <= s.reportsCut {
-		return time.Time{}, false
+	start := pos - speakerFrame
+	if start <= s.reportsCut {
+		return pageEnd{}
 	}
 	i, _ := slices.BinarySearchFunc(s.reports, pos, func(m speakerMark, p int64) int { return cmp.Compare(m.pos, p) })
-	if i == len(s.reports) {
-		return time.Time{}, false
+	if i == len(s.reports) || !s.reports[i].paged {
+		return pageEnd{}
 	}
-	return s.reports[i].at, true
+	j, found := slices.BinarySearchFunc(s.reports, start, func(m speakerMark, p int64) int { return cmp.Compare(m.pos, p) })
+	if found {
+		j++
+	}
+	// reports[j-1] is the last at or before start.
+	if j == 0 || !s.reports[j-1].paged {
+		return pageEnd{}
+	}
+	return pageEnd{lo: s.reports[j-1].page, hi: s.reports[i].page, ok: true}
 }
 
 // queuedAt is where the play order's queued end was at at: that of the last

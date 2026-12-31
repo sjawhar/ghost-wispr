@@ -203,6 +203,12 @@ type inbound struct {
 	Input  *float64 `json:"input"`
 	Output *float64 `json:"output"`
 	Base   *float64 `json:"base"`
+	// At is a play report's stamp: the page's AudioContext time at which
+	// the frames it reports played are audible (nil from a page that
+	// sends none). Stamped is a mic_format message's word that each
+	// microphone message begins with its stamp (Call.Mic).
+	At      *float64 `json:"at"`
+	Stamped bool     `json:"stamped"`
 }
 
 type outbound struct {
@@ -324,7 +330,9 @@ func (s *Server) read(conn *websocket.Conn, call *Call) {
 		}
 		switch m.Type {
 		case "played":
-			call.Speaker().Played(m.Gen, m.Frames)
+			call.Speaker().PlayedAt(m.Gen, m.Frames, m.At)
+		case "mic_format":
+			call.StampMic(m.Stamped)
 		case "flushed":
 			call.Speaker().Flushed(m.Gen, m.Frames)
 		case "pause":

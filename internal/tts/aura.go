@@ -102,6 +102,34 @@ func (a *Aura) Stream(ctx context.Context, text string, emit func(pcm []byte) er
 	return s.stream(ctx, text, emit)
 }
 
+// AuraConn is one /v1/speak socket kept open for many texts: a caller that
+// speaks now and then (the phone's proposals) keeps one warm, so a text's
+// first audio comes without a dial (about 130 ms over a warm socket, 300 ms
+// over REST, measured with aura-2-thalia-en).
+type AuraConn struct {
+	s *auraSocket
+}
+
+// Open dials one socket, which Speak uses until Close.
+func (a *Aura) Open(ctx context.Context) (*AuraConn, error) {
+	s, err := a.dial(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &AuraConn{s: s}, nil
+}
+
+// Speak sends text and a Flush on the socket, and emits the audio Deepgram
+// sends back as it comes, until its Flushed. After an error (ctx ended,
+// emit failed, the socket failed or stalled) the socket may still hold the
+// rest of the text's audio: the caller closes it, and opens another.
+func (c *AuraConn) Speak(ctx context.Context, text string, emit func(pcm []byte) error) error {
+	return c.s.stream(ctx, text, emit)
+}
+
+// Close tells Deepgram the socket ends, and closes it.
+func (c *AuraConn) Close() error { return c.s.Close() }
+
 // auraSocket is one /v1/speak WebSocket. It owns the TCP connection, as
 // cmd/ghost-wispr's live-transcription socket does: every write has a
 // deadline, the connection has TCP_USER_TIMEOUT so the kernel gives up on

@@ -292,17 +292,35 @@ const lineLead = 250 * time.Millisecond
 // its id, which the line heard to its end settles (Heard); "" for lineAway.
 // skip, if set, is asked when the line comes up to play: a reason it gives
 // skips it (a turn the voice answered while the line waited: watchFired; a
-// line that asks again whose proposal no longer waits: sayAgain). The line
-// that asks Sami to say yes again (sayAgain) sets the rest: heard takes
-// when the line was heard to its end, and when the page played its last
-// loud audio (lineAudible; zero when it cannot tell); failed takes why it
-// ended before it was heard to its end, while the call is up.
+// prompt whose proposal no longer waits: present, sayAgain). A prompt clip
+// (present, sayAgain) sets the rest: stream has the line's audio made as it
+// plays, from its text on the call's warm speech socket (Call.streamLine);
+// begun is called once its audio starts to queue; heard takes its audible
+// end on the page's clock (lineAudible) once the page reported it played
+// to its end; failed takes why it ended before that, while the call is up.
 type outcomeSay struct {
 	act, kind, write, line, id string
 	pcm                        []byte
+	stream                     bool
 	skip                       func() string
-	heard                      func(end, audible time.Time)
+	begun                      func()
+	heard                      func(e pageEnd)
 	failed                     func(why string)
+}
+
+// linePlay is the line playing now (Call.playing): cut cuts it, for why.
+type linePlay struct {
+	say    *outcomeSay
+	pb     *audio.Playback
+	cancel context.CancelCauseFunc
+	out    *audio.Output
+}
+
+// cut ends the line before its end, for why: its writes and its wait stop,
+// and the Output drops what it holds of it.
+func (p *linePlay) cut(why string) {
+	p.cancel(errors.New(why))
+	p.out.CancelPlaybacks(p.pb)
 }
 
 // sayOutcome queues line, the outcome of note n, to play after the lines
@@ -369,71 +387,191 @@ func (c *Call) playLines() {
 // level. Neither the call's barge-in (a Cancel of the voice input) nor an
 // engine's cut (CancelPlaybacks of its own playbacks) cuts it, and the
 // Output plays again what a flush took back of it, so it is heard whole.
-// Its owner is no engine's speech id: the engines take no SpeechEvent of
-// it, and the call no TalkEvent. Its words are in the echo record while it
-// plays and for echoWindow after.
+// Only the call cuts a line, and only a prompt clip whose proposal no
+// longer waits for it (cutStalePrompt). Its owner is no engine's speech id: the engines take no
+// SpeechEvent of it, and the call no TalkEvent. Its words are in the echo
+// record while it plays and for echoWindow after.
 func (c *Call) playLine(say *outcomeSay) {
+	ctx, cancel := context.WithCancelCause(c.ctx)
+	defer cancel(nil)
+	pb := c.out.Begin(audio.InputChime, "outcome "+say.act)
+	play := &linePlay{say: say, pb: pb, cancel: cancel, out: c.out}
+	c.lineMu.Lock()
+	c.playing = play
+	c.lineMu.Unlock()
+	unplay := func() {
+		c.lineMu.Lock()
+		if c.playing == play {
+			c.playing = nil
+		}
+		c.lineMu.Unlock()
+	}
+	// Asked again once the line is the one playing, so a change of the
+	// proposal in between cuts it (cutStalePrompt) or skips it here.
+	if say.skip != nil {
+		if why := say.skip(); why != "" {
+			unplay()
+			c.cfg.Audit.Write("", "outcome_skipped", map[string]any{"act": say.act, "line": say.line, "kind": say.kind, "why": why})
+			return
+		}
+	}
 	lead := int(lineLead * SpeakerRate / time.Second)
-	pcm := make([]byte, 2*lead+len(say.pcm))
-	copy(pcm[2*lead:], say.pcm)
-	samples := int64(len(pcm) / 2)
-	length := time.Duration(samples) * time.Second / SpeakerRate
 	start := time.Now()
 	// A line of the program's answers Sami's last turn: the watch on it
 	// ends (watchTurn).
 	c.disarmWatch()
-	c.cfg.Audit.Write("", "outcome_played", map[string]any{"act": say.act, "line": say.line, "kind": say.kind, "write": say.write,
-		"at": start.UTC(), "ms": length.Milliseconds()})
-	c.said(say, start.Add(length+speakerHold))
-	pb := c.out.Begin(audio.InputChime, "outcome "+say.act)
-	err := pb.WriteAll(c.ctx, pcm, audio.AudioFormat{SampleRate: SpeakerRate, Channels: 1, Encoding: audio.EncodingPCM16})
-	if err == nil {
-		err = pb.WaitSettled(c.ctx, samples)
+	length := any("streamed")
+	until := start.Add(lineMost)
+	if !say.stream {
+		d := time.Duration(lead+len(say.pcm)/2) * time.Second / SpeakerRate
+		length, until = d.Milliseconds(), start.Add(d+speakerHold)
 	}
+	c.cfg.Audit.Write("", "outcome_played", map[string]any{"act": say.act, "line": say.line, "kind": say.kind, "write": say.write,
+		"at": start.UTC(), "ms": length})
+	seq := c.said(say, until)
+	format := audio.AudioFormat{SampleRate: SpeakerRate, Channels: 1, Encoding: audio.EncodingPCM16}
+	err := pb.WriteAll(ctx, make([]byte, 2*lead), format)
+	if err == nil && say.begun != nil {
+		say.begun()
+	}
+	pcm := say.pcm
+	if err == nil {
+		if say.stream {
+			pcm, err = c.streamLine(ctx, pb, say.line, format)
+		} else {
+			err = pb.WriteAll(ctx, pcm, format)
+		}
+	}
+	if err == nil {
+		err = pb.WaitSettled(ctx, int64(lead+len(pcm)/2))
+	}
+	unplay()
 	end := time.Now()
-	c.said(say, end)
-	fields := map[string]any{"act": say.act, "line": say.line, "heard": err == nil, "played_ms": pb.Played().Milliseconds(),
+	c.saidUntil(seq, end)
+	fields := map[string]any{"act": say.act, "line": say.line, "kind": say.kind, "heard": err == nil, "played_ms": pb.Played().Milliseconds(),
 		"took_ms": end.Sub(start).Milliseconds()}
 	why := ""
 	if err != nil {
-		why = c.unheard(err)
+		why = c.unheard(ctx, err)
 		fields["why"] = why
 	} else if say.id != "" {
 		c.cfg.Functions.Heard(say.id)
 	}
+	var e pageEnd
+	if err == nil && say.heard != nil {
+		e = c.lineAudible(pb, pcm, lead)
+		fields["end_ok"], fields["end_lo"], fields["end_hi"] = e.ok, e.lo.sec(), e.hi.sec()
+	}
 	c.cfg.Audit.Write("", "outcome_heard", fields)
 	switch {
 	case err == nil && say.heard != nil:
-		say.heard(end, c.lineAudible(pb, say.pcm, lead))
+		say.heard(e)
 	case err != nil && say.failed != nil && c.ctx.Err() == nil:
 		say.failed(why)
 	}
 }
 
-// lineAudible is when the page reported it had played the last loud audio
-// of a line, pcm, that pb played after lead frames of silence: the stream
+// lineMost bounds how long a streamed line is taken to last in the echo
+// record before it ends (said): its length is not known until then.
+const lineMost = time.Minute
+
+// streamLine speaks text on the call's warm speech socket (talkConn), and
+// queues its audio on pb as it comes, whole frames at a time: no wait for
+// the whole clip (Aura's first audio comes about 130 ms after the text on a
+// warm socket, and a proposal's 6 to 8 s of audio in about 3 s). It returns
+// the audio queued. A socket that fails before any audio came is opened
+// again, once: a warm socket may have been closed while idle.
+func (c *Call) streamLine(ctx context.Context, pb *audio.Playback, text string, format audio.AudioFormat) ([]byte, error) {
+	var pcm []byte
+	var odd []byte
+	emit := func(chunk []byte) error {
+		chunk = append(odd, chunk...)
+		odd = nil
+		if len(chunk)%2 != 0 {
+			odd = []byte{chunk[len(chunk)-1]}
+			chunk = chunk[:len(chunk)-1]
+		}
+		if len(chunk) == 0 {
+			return nil
+		}
+		if err := pb.WriteAll(ctx, chunk, format); err != nil {
+			return err
+		}
+		pcm = append(pcm, chunk...)
+		return nil
+	}
+	for try := 0; ; try++ {
+		conn, err := c.talkConn(ctx)
+		if err != nil {
+			return pcm, err
+		}
+		err = conn.Speak(ctx, text, emit)
+		if err == nil {
+			if len(pcm) == 0 {
+				return pcm, errors.New("the speech came silent")
+			}
+			return pcm, nil
+		}
+		// The socket may still hold the rest of the text's audio: it is
+		// closed, and the next text opens another.
+		c.dropSpeech(conn)
+		if ctx.Err() != nil || len(pcm) > 0 || try > 0 {
+			return pcm, err
+		}
+	}
+}
+
+// talkConn is the call's warm speech socket (CallConfig.Speech), opened
+// when there is none.
+func (c *Call) talkConn(ctx context.Context) (SpeechConn, error) {
+	c.talkMu.Lock()
+	defer c.talkMu.Unlock()
+	if c.talk != nil {
+		return c.talk, nil
+	}
+	if c.cfg.Speech == nil {
+		return nil, errors.New("the program has no speech of its own")
+	}
+	conn, err := c.cfg.Speech(ctx)
+	if err != nil {
+		return nil, err
+	}
+	c.talk = conn
+	return conn, nil
+}
+
+// dropSpeech closes conn, the call's speech socket, which failed: the next
+// line opens another.
+func (c *Call) dropSpeech(conn SpeechConn) {
+	c.talkMu.Lock()
+	if c.talk == conn {
+		c.talk = nil
+	}
+	c.talkMu.Unlock()
+	_ = conn.Close()
+}
+
+// lineAudible is when, on the page's clock, the last loud audio of a line,
+// pcm, that pb played after lead frames of silence was audible: the stream
 // took the frame that holds the line's last loud frame (loudEnd) at a time
 // (Playback.SampleTaken), the speaker's play order had queued to a place by
-// then (Speaker.queuedAt), and the page's first report at or past that
-// place came (Speaker.audibleAt). It is zero when a step cannot tell.
-func (c *Call) lineAudible(pb *audio.Playback, pcm []byte, lead int) time.Time {
+// then (Speaker.queuedAt), and the page's stamped play reports around that
+// place bound when it was audible (Speaker.audibleAt). It is not ok when a
+// step cannot tell.
+func (c *Call) lineAudible(pb *audio.Playback, pcm []byte, lead int) pageEnd {
 	last := loudEnd(pcm)
 	if last == 0 {
-		return time.Time{}
+		return pageEnd{}
 	}
 	at, _, ok := pb.SampleTaken(int64(lead + last - 1))
 	if !ok {
-		return time.Time{}
+		return pageEnd{}
 	}
 	pos, ok := c.speaker.queuedAt(at)
 	if !ok {
-		return time.Time{}
+		return pageEnd{}
 	}
-	heard, ok := c.speaker.audibleAt(pos)
-	if !ok {
-		return time.Time{}
-	}
-	return heard
+	return c.speaker.audibleAt(pos)
 }
 
 // loudEnd is where, in frames, the last loud window of pcm (PCM16 at
@@ -456,25 +594,43 @@ func loudEnd(pcm []byte) int {
 	return end
 }
 
-// unheard is why a line ended before the page played it all.
-func (c *Call) unheard(err error) string {
+// unheard is why a line played under ctx ended before the page played it
+// all.
+func (c *Call) unheard(ctx context.Context, err error) string {
 	switch {
 	case c.ctx.Err() != nil:
 		return "the call ended"
+	case ctx.Err() != nil:
+		return "the call cut it: " + context.Cause(ctx).Error()
 	case errors.Is(err, audio.ErrCancelled):
 		return "a cancellation of the chime input cut it"
 	default:
-		return "the speaker stream ended: " + err.Error()
+		return "it ended: " + err.Error()
 	}
 }
 
 // said puts say's line, which the program says, in the echo record until
-// until, with the act and the kind it is of.
-func (c *Call) said(say *outcomeSay, until time.Time) {
+// until, with the act and the kind it is of, and returns its entry's
+// number, which saidUntil moves.
+func (c *Call) said(say *outcomeSay, until time.Time) uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.recentSaid = slices.DeleteFunc(c.recentSaid, func(s saidAt) bool { return time.Since(s.at) > 30*time.Second })
-	c.recentSaid = append(c.recentSaid, saidAt{text: say.line, act: say.act, kind: say.kind, at: until})
+	c.saidSeq++
+	c.recentSaid = append(c.recentSaid, saidAt{text: say.line, act: say.act, kind: say.kind, at: until, seq: c.saidSeq})
+	return c.saidSeq
+}
+
+// saidUntil moves the echo record's entry seq (said) to end at until: the
+// line ended then.
+func (c *Call) saidUntil(seq uint64, until time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i := range c.recentSaid {
+		if c.recentSaid[i].seq == seq {
+			c.recentSaid[i].at = until
+		}
+	}
 }
 
 // sayAway queues lineAway before the line of note n, a note replayed to

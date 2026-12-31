@@ -223,12 +223,6 @@ type Functions struct {
 	handlers map[string]handler
 	queue    *Queue
 	logf     func(string, ...any)
-	// audioWait is audioWindow, the audio window before the input latency
-	// the page reports (Call.windowLocked). yesUntimed has a plain yes
-	// commit with no timing at all: tests whose yes comes at once, with no
-	// microphone audio, set them to 0 and true.
-	audioWait  time.Duration
-	yesUntimed bool
 	// workers counts the call workers running (Go); Close waits for them.
 	workers sync.WaitGroup
 
@@ -272,7 +266,7 @@ func NewFunctions(cfg FunctionsConfig) *Functions {
 	f := &Functions{
 		cfg: cfg, mode: cfg.Mode, handlers: map[string]handler{}, convs: map[string]*registry{"": newRegistry()},
 		refs: map[string]string{}, ids: map[string]string{}, snaps: map[string]askSnap{}, seen: map[string]bool{}, listeners: map[int]func(*Note){},
-		undos: map[string]undoRecord{}, logf: cfg.Logf, audioWait: audioWindow,
+		undos: map[string]undoRecord{}, logf: cfg.Logf,
 	}
 	if f.logf == nil {
 		f.logf = logf
@@ -345,10 +339,10 @@ func (c *Conversation) End() {
 
 // callEndedLocked ends proposal w unsent, for why, as its call ends or the
 // voice stops (endedLocked), and is the note the caller sends, or nil. One
-// Sami heard to its end, or was hearing (the voice had begun it), gives an
-// undone note, as dropLocked's do: no answer of his is coming, and he must
-// hear that it was not sent, on the next call if no call is left to say it
-// (Functions.note keeps it). Its reason, and that of endedLocked's failure
+// Sami heard to its end, or was hearing (the program's clip of it had
+// begun), gives an undone note, as dropLocked's do: no answer of his is
+// coming, and he must hear that it was not sent, on the next call if no
+// call is left to say it (Functions.note keeps it). Its reason, and that of endedLocked's failure
 // note in at-once mode, is the call's end (reasonEnded). f.mu is held.
 func (f *Functions) callEndedLocked(w *act, why string) *Note {
 	n := f.endedLocked(w, why, false)
@@ -735,18 +729,6 @@ func (f *Functions) sameTarget(call *tools.Call, title, why string) tools.Result
 		"error": "Nothing was proposed: " + why + ", so Sami could not tell by ear where it goes.",
 		"say":   "Tell Sami this one has to be done in Dispatch: by voice it would sound the same as a write to another target.",
 	})
-}
-
-// askSpans are the texts a proposal on an ask, of the issue titled title,
-// named by name (askName), must say exactly besides its quoted ones: the
-// title and the name, since the word match drops marks
-// ("rollout-checklist" for "rollout checklist").
-func askSpans(title, name string) []string {
-	spans := []string{spokenTitle(title)}
-	if n := strings.Trim(name, " …"); n != "" {
-		spans = append(spans, n)
-	}
-	return spans
 }
 
 // Listen calls fn with each note until remove, first with each write
@@ -1392,13 +1374,9 @@ func (f *Functions) answerAsk(ctx context.Context, call *tools.Call) tools.Resul
 	default:
 		sentence += " with " + spokenList(chosen)
 	}
-	spans := append(askSpans(snap.Title, q), labels...)
-	if text != "" {
-		spans = append(spans, text)
-	}
 	body, editedAt, askID, d := f.signed(text), snap.EditedAt, a.ID, f.cfg.Dispatch
 	return f.propose(ctx, call, &act{Kind: "answer_ask", AskID: askID, asks: []string{askID}, Title: snap.Title, Summary: summary,
-		Sentence: endSentence(sentence), Text: text, verbs: phrases("answer", "send"), spans: spans,
+		Sentence: endSentence(sentence), Text: text, verbs: phrases("answer", "send"),
 		send: func(ctx context.Context) error { return d.Answer(ctx, askID, labels, body, editedAt) }})
 }
 
@@ -1531,12 +1509,8 @@ func (f *Functions) review(ctx context.Context, call *tools.Call) tools.Result {
 		sentence = "Request changes to " + spokenTitle(snap.Title) + ask + ": " + spokenList(docs)
 		summary, verbs = "request for changes to "+spokenList(docs), phrases("request changes", "send")
 	}
-	// Each document's name and version must be said as written, as the
-	// title and the ask's name (askSpans).
-	spans := append(askSpans(snap.Title, q), docs...)
 	if reason != "" {
 		sentence += ", and the reason: " + quoted(reason)
-		spans = append(spans, reason)
 	}
 	// The verdict is the approval ask's own answer: it names this ask, and
 	// Dispatch takes it only while the ask is open and as Sami heard it. A
@@ -1549,7 +1523,7 @@ func (f *Functions) review(ctx context.Context, call *tools.Call) tools.Result {
 		verdict = verdictChanges
 	}
 	return f.propose(ctx, call, &act{Kind: "review", Verdict: verdict, AskID: askID, asks: []string{askID}, Title: snap.Title, Summary: summary,
-		Sentence: endSentence(sentence), Text: reason, verbs: verbs, spans: spans,
+		Sentence: endSentence(sentence), Text: reason, verbs: verbs,
 		send: func(ctx context.Context) error { return d.Answer(ctx, askID, []string{label}, body, editedAt) }})
 }
 
@@ -1593,14 +1567,12 @@ func (f *Functions) declineAsk(ctx context.Context, call *tools.Call) tools.Resu
 	if q != "" {
 		sentence += ", the ask " + quoted(q)
 	}
-	spans := askSpans(snap.Title, q)
 	if text != "" {
 		sentence += ", with the note: " + quoted(text)
-		spans = append(spans, text)
 	}
 	note, askID, d := f.signed(text), a.ID, f.cfg.Dispatch
 	return f.propose(ctx, call, &act{Kind: "decline_ask", AskID: askID, asks: []string{askID}, Title: snap.Title, Summary: "decline",
-		Sentence: endSentence(sentence), Text: text, verbs: phrases("decline", "send"), spans: spans,
+		Sentence: endSentence(sentence), Text: text, verbs: phrases("decline", "send"),
 		send: func(ctx context.Context) error {
 			// The decline route takes no edit guard: read the ask again just
 			// before it leaves, and send nothing if it closed or changed.
@@ -1640,7 +1612,7 @@ func (f *Functions) comment(ctx context.Context, call *tools.Call) tools.Result 
 	}
 	signed, d := f.signed(body), f.cfg.Dispatch
 	w := &act{Kind: "comment", asks: asks, Title: title, Summary: "comment", Issue: issue, Text: body, verbs: phrases("post", "comment", "send"),
-		spans: []string{spokenTitle(title), body}, Sentence: endSentence("Post this comment on " + spokenTitle(title) + ": " + quoted(body))}
+		Sentence: endSentence("Post this comment on " + spokenTitle(title) + ": " + quoted(body))}
 	w.send = func(ctx context.Context) error {
 		id, err := d.Comment(ctx, issue, signed)
 		if err != nil {
@@ -1691,14 +1663,13 @@ func (f *Functions) message(ctx context.Context, call *tools.Call, delivery stri
 	if delivery == "btw" {
 		verb, summary = "ask", "question to the agent"
 	}
-	who, spans := "the agent that asked about "+spokenTitle(title), []string{spokenTitle(title), text}
+	who := "the agent that asked about " + spokenTitle(title)
 	if agent != "" {
 		who = "the agent working on " + spokenTitle(agent) + ", which asked about " + spokenTitle(title)
-		spans = append(spans, spokenTitle(agent))
 	}
 	body, d := f.signed(text), f.cfg.Dispatch
 	w := &act{Kind: call.Name, asks: asks, Title: title, Summary: summary, Session: session, Text: text, agent: agent, verbs: phrases(verb, "send"),
-		spans: spans, Sentence: endSentence(strings.ToUpper(verb[:1]) + verb[1:] + " " + who + ": " + quoted(text))}
+		Sentence: endSentence(strings.ToUpper(verb[:1]) + verb[1:] + " " + who + ": " + quoted(text))}
 	w.send = func(ctx context.Context) error {
 		sent, err := d.SendToAgent(ctx, session, body, delivery, "")
 		if err != nil {

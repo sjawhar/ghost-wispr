@@ -88,6 +88,21 @@ type CallConfig struct {
 	SessionID string
 	Seed      voice.Seed
 	Logf      func(string, ...any)
+	// Speech opens the socket the program says its proposals on, in clips
+	// of its own (Call.present); Listen opens the program's own
+	// speech-to-text of the microphone audio, which hears Sami's answer to
+	// them (Call.listen). A call with no Listen hears no answer, so no
+	// proposal of its commits in confirm mode.
+	Speech func(ctx context.Context) (SpeechConn, error)
+	Listen Listener
+}
+
+// SpeechConn is one open text-to-speech socket of the program's own
+// (tts.AuraConn): Speak streams text's audio, PCM16 at SpeakerRate, to emit
+// as it comes, and returns once all of it came.
+type SpeechConn interface {
+	Speak(ctx context.Context, text string, emit func([]byte) error) error
+	Close() error
 }
 
 // Call is one phone call.
@@ -113,9 +128,16 @@ type Call struct {
 	// (TakesWrites): only such a call is offered writes.
 	writes bool
 
-	mu         sync.Mutex
-	pcm        []int16 // microphone samples short of a frame
-	heard      string  // Sami's words since the voice last spoke
+	mu sync.Mutex
+	// pcm is the microphone samples short of a frame; pcmAt is the page's
+	// stamp of its first sample, pcmOK whether it has one. micStamped is
+	// set once the page said each microphone message begins with its stamp
+	// (StampMic).
+	pcm        []int16
+	pcmAt      pageTime
+	pcmOK      bool
+	micStamped bool
+	heard      string // Sami's words since the voice last spoke
 	heardAt    time.Time
 	voiceSince bool // the voice spoke since Sami's last words
 	speaking   bool
@@ -124,10 +146,9 @@ type Call struct {
 	inFlight   int // write calls running
 	// turnActs is each write proposed since Sami's last words, or committed
 	// by them.
-	turnActs    []turnAct
-	speechText  map[uint64]string    // what each speech said so far
-	speechFirst map[uint64]time.Time // when each speech's first words came
-	speechLast  map[uint64]time.Time // when each speech's latest words came
+	turnActs   []turnAct
+	speechText map[uint64]string    // what each speech said so far
+	speechLast map[uint64]time.Time // when each speech's latest words came
 	// speechFrags is each speech's fragments, in the order said, with when
 	// each came; fragOutcome is each fragment's delivery, once decided (when:
 	// fragDone).
@@ -153,26 +174,27 @@ type Call struct {
 	fragments    map[string]string    // fragment to text, until delivered
 	fragmentAt   map[string]time.Time // when each fragment's words came, until delivered
 	// recentSaid is each outcome line the program said (playLine), until
-	// when.
+	// when; saidSeq numbers them (said).
 	recentSaid  []saidAt
+	saidSeq     uint64
 	lastHeardAt time.Time
-	// onset is the earliest time the engine reported Sami began to speak
-	// (UserSpeechStarted.At) since his last words (onHeard), which take it;
-	// onsetUntimed is set when a report since came with no time. They are
-	// audited beside his speech run in the microphone audio (timeTurn), and
-	// decide nothing. lastTick is the last reading of the call's clock
-	// (tickLocked).
-	onset, lastTick time.Time
-	onsetUntimed    bool
-	// micRuns is the speech runs of the page's microphone audio, on the
-	// server's clock (micOnset): they time Sami's plain yes (timeTurn).
-	// inputLatency is the microphone's input latency the page reported
-	// (Latency), which widens the audio window (windowLocked).
-	micRuns      *micOnset
-	inputLatency time.Duration
+	// lastTick is the last reading of the call's clock (tickLocked).
+	lastTick time.Time
+	// micRuns is the frames of the page's microphone audio and their speech
+	// runs, on the page's clock (micSpeech): they place Sami's answer
+	// (judgeYes). inputLatency is the microphone's input latency the page
+	// reported (Latency), if latencyReported, which widens the margin
+	// (yesMargin). held is set while the engine's audio is held
+	// (holdEngine); utters is the utterances that wait for their prompt to
+	// be heard (onUtterance).
+	micRuns         *micSpeech
+	inputLatency    time.Duration
+	latencyReported bool
+	held            bool
+	utters          []heldUtterance
 	// fragDone is when each fragment's delivery was decided, by the
-	// engine's time (Delivered.At), as fragOutcome holds it: a proposal was
-	// heard to its end when its last fragment was delivered confirmed.
+	// engine's time (Delivered.At), as fragOutcome holds it: the echo check
+	// holds a confirmed fragment for echoWindow after it (playedLocked).
 	fragDone map[string]time.Time
 	// lastNoteAt is when the program last told the engine something (an
 	// agent's reply, a write's outcome, a correction): words Sami did not
@@ -204,18 +226,28 @@ type Call struct {
 	// lines is the outcome lines that wait to play, in their notes' order,
 	// and linePlaying is set while playLines plays them (sayOutcome);
 	// awaySaid once lineAway was queued (sayAway).
+	// playing is the line playing now, which a cut stops (linePlay).
 	lineMu      sync.Mutex
 	lines       []outcomeSay
 	linePlaying bool
 	awaySaid    bool
+	playing     *linePlay
+
+	// listening is the program's speech-to-text stream open now (listen).
+	listenMu  sync.Mutex
+	listening *listenOn
+	// talk is the open socket the program says its proposals on (speech).
+	talkMu sync.Mutex
+	talk   SpeechConn
 }
 
 // saidAt is a line the program said (playLine), in the echo record until
-// at, with the act it is of and its kind: "again" for the line that asks
-// Sami to say yes again (sayAgain).
+// at, with the act it is of, its kind (clipProposal, clipAgain, or an
+// outcome's) and its number (Call.saidSeq).
 type saidAt struct {
 	text, act, kind string
 	at              time.Time
+	seq             uint64
 }
 
 // saidFrag is one fragment of a speech: its key, its text, and when it came.
@@ -269,11 +301,11 @@ func TakesWrites(v voice.Voice) bool {
 func StartCall(ctx context.Context, cfg *CallConfig) (*Call, error) {
 	c := &Call{cfg: *cfg, mic: make(chan audio.Frame, micQueue), done: make(chan struct{}),
 		engineCuts: cfg.Voice.Engine() == config.VoiceEngineDGAgent, writes: TakesWrites(cfg.Voice),
-		speechText: map[uint64]string{}, speechFirst: map[uint64]time.Time{}, speechLast: map[uint64]time.Time{},
+		speechText: map[uint64]string{}, speechLast: map[uint64]time.Time{},
 		speechFrags: map[uint64][]saidFrag{}, fragOutcome: map[string]voice.Outcome{}, fragDone: map[string]time.Time{}, joined: map[uint64]uint64{},
 		speechStarted: map[uint64]int64{}, speechEndPos: map[uint64]int64{}, speechEnd: map[uint64]time.Time{}, cutAt: map[uint64]time.Time{},
 		flagged: map[uint64]bool{}, skipped: map[uint64]bool{}, fragments: map[string]string{}, fragmentAt: map[string]time.Time{}, logf: cfg.Logf,
-		micRuns: newMicOnset(micRule)}
+		micRuns: newMicSpeech(micRule)}
 	if c.logf == nil {
 		c.logf = logf
 	}
@@ -309,6 +341,9 @@ func StartCall(ctx context.Context, cfg *CallConfig) (*Call, error) {
 	c.page(&pageMessage{Type: "ready", Engine: cfg.Voice.Engine()})
 	go c.events()
 	go c.ticks()
+	if cfg.Listen != nil {
+		go c.listen()
+	}
 	return c, nil
 }
 
@@ -326,27 +361,55 @@ func (c *Call) page(m *pageMessage) {
 	_ = c.cfg.Send(true, data)
 }
 
-// Mic takes PCM16 at MicRate from the page and gives the voice 20 ms frames.
-// When the voice falls 10 s behind, the oldest frame is dropped. Each frame
-// goes to the speech runs (micOnset) before the voice has it, stamped by
-// when its message came: the voice can hear no words the runs have not.
+// Mic takes one microphone message of the page's, PCM16 at MicRate, and
+// gives the voice 20 ms frames. Once the page said its messages are stamped
+// (StampMic), each begins with the page's AudioContext time of its first
+// sample, a little-endian float64 in seconds: each frame is placed on the
+// page's clock by it (micSpeech.take), the clock the page's play reports
+// and the program's speech-to-text share (judgeYes). A frame with no stamp
+// is tied to no time, so no yes in it commits. Each frame goes to the
+// speech runs and to the program's speech-to-text (sendListen) before the
+// voice has it. When the voice falls 10 s behind, the oldest frame is
+// dropped.
 func (c *Call) Mic(data []byte) {
-	at := time.Now()
 	c.mu.Lock()
+	at, ok := pageTime(0), false
+	if c.micStamped {
+		if len(data) < 8 {
+			c.mu.Unlock()
+			return
+		}
+		at, ok = pageAt(math.Float64frombits(binary.LittleEndian.Uint64(data)))
+		data = data[8:]
+	}
+	// Sample i of the samples short of a frame and this message's after
+	// them is placed by the stamp of the message it came in.
+	left, leftAt, leftOK := len(c.pcm), c.pcmAt, c.pcmOK
+	stamp := func(i int) (pageTime, bool) {
+		if i < left {
+			return leftAt.add(time.Duration(i) * time.Second / MicRate), leftOK
+		}
+		return at.add(time.Duration(i-left) * time.Second / MicRate), ok
+	}
 	for i := 0; i+1 < len(data); i += 2 {
 		c.pcm = append(c.pcm, int16(binary.LittleEndian.Uint16(data[i:])))
 	}
-	var frames [][]int16
-	for len(c.pcm) >= micFrame {
+	var frames []micFrameAt
+	i := 0
+	for len(c.pcm)-i >= micFrame {
 		frame := make([]int16, micFrame)
-		copy(frame, c.pcm[:micFrame])
-		c.pcm = c.pcm[micFrame:]
-		frames = append(frames, frame)
+		copy(frame, c.pcm[i:i+micFrame])
+		fa, fok := stamp(i)
+		frames = append(frames, micFrameAt{pcm: frame, at: fa, ok: fok})
+		i += micFrame
 	}
+	c.pcmAt, c.pcmOK = stamp(i)
+	c.pcm = slices.Clone(c.pcm[i:])
 	c.mu.Unlock()
-	c.micRuns.take(at, frames)
-	for _, pcm := range frames {
-		frame := audio.Frame{PCM: pcm, Rate: MicRate, Channels: 1}
+	for _, f := range frames {
+		k := c.micRuns.take(f.at, f.ok, f.pcm)
+		c.sendListen(k, f.pcm)
+		frame := audio.Frame{PCM: f.pcm, Rate: MicRate, Channels: 1}
 		select {
 		case c.mic <- frame:
 		default:
@@ -362,12 +425,29 @@ func (c *Call) Mic(data []byte) {
 	}
 }
 
+// micFrameAt is one microphone frame and the page's stamp of its first
+// sample, if it has one (Mic).
+type micFrameAt struct {
+	pcm []int16
+	at  pageTime
+	ok  bool
+}
+
+// StampMic takes the page's word that each microphone message from now on
+// begins with its stamp (Mic). A page that never says so sends audio tied
+// to no time: no yes in it commits.
+func (c *Call) StampMic(on bool) {
+	c.mu.Lock()
+	c.micStamped = on
+	c.pcm, c.pcmOK = nil, false
+	c.mu.Unlock()
+	c.cfg.Audit.Write("", "mic_format", map[string]any{"stamped": on})
+}
+
 // Mute stops or restarts the voice's input. The page sends no microphone
-// audio while muted, so its stream starts again on unmute (micOnset.restart).
+// audio while muted: the pause in its stamps breaks the speech runs
+// (micSpeech.take).
 func (c *Call) Mute(on bool) {
-	if !on {
-		c.micRuns.restart()
-	}
 	if err := c.conv.Mute(on); err != nil {
 		c.logf("phone: mute: %v", err)
 	}
@@ -375,13 +455,13 @@ func (c *Call) Mute(on bool) {
 
 // Latency takes the latencies the page reported, in seconds (nil for one
 // the browser did not give): the microphone's input latency widens the
-// audio window (windowLocked); the output latency, which the page takes off
-// its play reports, and the base latency are only audited. A negative, NaN
-// or infinite value is ignored.
+// margin a yes must begin after the prompt's end (yesMargin); the output
+// latency, which the page takes off its play reports, and the base latency
+// are only audited. A negative, NaN or infinite value is ignored.
 func (c *Call) Latency(input, output, base *float64) {
 	if d, ok := latencyOf(input); ok {
 		c.mu.Lock()
-		c.inputLatency = d
+		c.inputLatency, c.latencyReported = d, true
 		c.mu.Unlock()
 	}
 	ms := func(v *float64) any {
@@ -400,14 +480,6 @@ func latencyOf(v *float64) (time.Duration, bool) {
 		return 0, false
 	}
 	return time.Duration(min(*v, pageLatencyMax.Seconds()) * float64(time.Second)), true
-}
-
-// windowLocked is how long after the audible end Sami's speech run must
-// begin for his plain yes to commit (micOnset.judge): the audio window
-// (Functions.audioWait) and the microphone's input latency the page
-// reported, up to inputLatencyCap. c.mu is held.
-func (c *Call) windowLocked() time.Duration {
-	return c.cfg.Functions.audioWait + min(c.inputLatency, inputLatencyCap)
 }
 
 // Undo drops the pending proposal, or cancels a write in its undo time,
@@ -487,29 +559,15 @@ func (c *Call) events() {
 				fields["after_heard_ms"] = since.Milliseconds()
 			}
 			c.cfg.Audit.Write("", "speech_started", fields)
-			// Its audio is the voice speaking again: a proposal Sami heard
-			// in an earlier speech is dropped (voiceSpoke).
-			c.voiceSpoke(e.Speech, -1)
-		case voice.UserSpeechStarted:
-			// Sami began a turn: the engine's time for it is audited beside
-			// his speech run in the microphone audio, which times his yes
-			// (timeTurn). It decides nothing: the report comes any time
-			// after he began (Sol's seventh review).
-			c.mu.Lock()
-			switch {
-			case e.At.IsZero():
-				c.onsetUntimed = true
-			case c.onset.IsZero() || e.At.Before(c.onset):
-				c.onset = e.At
+			// The engine's audio is held while a proposal waits
+			// (holdEngine): audio of it now played past the hold, and a yes
+			// could answer its words, so the proposal is dropped
+			// (Functions.voiceAfter).
+			if line := c.cfg.Functions.voiceAfter(c.fc.key); line != "" {
+				c.sendQueue()
+				go c.tell(line)
 			}
-			c.mu.Unlock()
 		case voice.SpeechEnded:
-			// A proposal counts as heard when the engine confirms the
-			// fragment holding its last words (onDelivered), not here: a
-			// speech can end cut, or end before the proposal is said. One
-			// whose speech ended short of it, with each fragment delivered,
-			// can never be heard, and is dropped (checkHeard).
-			//
 			// Where its audio ended in the play order bounds what of it
 			// played (playedLocked): the Output gives the speaker each frame
 			// of a speech before its end is reported, and what the speaker
@@ -523,7 +581,6 @@ func (c *Call) events() {
 			c.mu.Unlock()
 			off := false
 			c.page(&pageMessage{Type: "state", Speaking: &off, Speech: e.Speech})
-			c.checkHeard()
 		case voice.Call:
 			call := e.Call
 			// Registered before it runs: a cancel that comes next stops it,
@@ -570,6 +627,14 @@ func (c *Call) events() {
 	}
 }
 
+// onHeard takes a turn of Sami's as the engine transcribed it. The
+// engine's transcript decides no consent: his answer to a proposal is
+// judged on the program's own speech-to-text (onUtterance), and words of
+// his over the program's clip of it are early words there (judgeYes). It
+// is his words for a write (writeAllowed), his spoken undo, the watch on
+// his turn, and a barge-in. The engine's transcript of a turn has no time,
+// and can come after a line the program began since, so it cuts no clip of
+// the program's.
 func (c *Call) onHeard(e *voice.TalkEvent) {
 	text := strings.TrimSpace(e.Text)
 	if text == "" {
@@ -577,32 +642,19 @@ func (c *Call) onHeard(e *voice.TalkEvent) {
 	}
 	c.mu.Lock()
 	now := c.tickLocked()
-	engine, untimed := c.onset, c.onsetUntimed
-	c.onset, c.onsetUntimed = time.Time{}, false
 	c.mu.Unlock()
-	timing := c.timeTurn(text, now, engine, untimed)
-	// Echo is judged next, against the words the voice played (the speech
+	// Echo is judged first, against the words the voice played (the speech
 	// playing now, and those that ended in the last echoWindow) and the
 	// program's own lines of that window: a text judged echo is not Sami's,
-	// so it is not taken as his words for a write, nor as his answer to a
-	// proposal, nor as an undo. Words whose audio never played are not
-	// compared: Sami saying them is no echo. The line that asked him to say
-	// yes again to the pending proposal is judged on its own (own).
+	// so it is not taken as his words for a write, nor as an undo. Words
+	// whose audio never played are not compared: Sami saying them is no
+	// echo.
 	played := c.speaker.Position().Played
-	own := func(s saidAt) bool { return timing.retry && s.kind == "again" && s.act == timing.id }
 	c.mu.Lock()
-	recent := c.recentSaid
-	saidAll := c.playedLocked(now, played)
-	c.recentSaid = slices.DeleteFunc(slices.Clone(recent), own)
 	said := c.playedLocked(now, played)
-	c.recentSaid = recent
-	var lines, again []string
-	for _, s := range recent {
-		switch {
-		case now.Sub(s.at) > echoWindow:
-		case own(s):
-			again = append(again, s.text)
-		default:
+	var lines []string
+	for _, s := range c.recentSaid {
+		if now.Sub(s.at) <= echoWindow {
 			lines = append(lines, s.text)
 		}
 	}
@@ -621,16 +673,6 @@ func (c *Call) onHeard(e *voice.TalkEvent) {
 	// heard words that are a run of one line's words are that line's echo.
 	if lineEcho(text, lines) {
 		c.cfg.Audit.Write("", "echo_suspect", map[string]any{"text": text, "why": "a program line's words"})
-		return
-	}
-	// The line that asked Sami to say yes again holds "yes". Words it holds
-	// are his when his one speech run began the audio window after the
-	// line's audible end (timing.ok), or at or after that end but inside
-	// the window: then they are his yes begun too early, which the program
-	// asks again for (timing.early; VoiceAgentFull's change 5). A run begun
-	// before that end, or none it can place, leaves them the line's echo.
-	if againEcho, _ := echoOf(text, saidAll); (againEcho || lineEcho(text, again)) && !timing.ok && !timing.early {
-		c.cfg.Audit.Write("", "echo_suspect", map[string]any{"text": text, "why": "the words of the line that asked Sami to say yes again", "timing": timing.why})
 		return
 	}
 	c.mu.Lock()
@@ -658,9 +700,7 @@ func (c *Call) onHeard(e *voice.TalkEvent) {
 		c.cfg.Audit.Write("", "barge_in", map[string]any{"speech": speech, "text": text})
 	}
 	// A turn of Sami's that nothing answers gets a line of the program's
-	// (watchTurn). It is judged before the turn is taken, as the taking
-	// can drop the proposal it answers; a line the taking plays ends the
-	// watch.
+	// (watchTurn); a line the taking plays ends the watch.
 	if c.writes {
 		c.watchTurn(text)
 	}
@@ -680,237 +720,7 @@ func (c *Call) onHeard(e *voice.TalkEvent) {
 			}
 			c.sendQueue()
 			go c.tell(line)
-			return
 		}
-	}
-	c.reply(text, now, timing)
-}
-
-// yesTiming is how a turn of Sami's was timed against the pending
-// proposal's audible end (Call.timeTurn): ok when his plain yes may commit
-// it, early when its one speech run began at or after that end but inside
-// the audio window (micVerdict.early), retry when that end is the line's
-// that asked him to say yes again; id is the proposal, end the audible end
-// (zero when unknown), and why what keeps it from committing.
-type yesTiming struct {
-	ok, early, retry bool
-	id, why          string
-	end              time.Time
-}
-
-// timeTurn times the turn whose words came at now against the pending
-// proposal's audible end (audibleEnd), by the speech runs of the
-// microphone audio (micOnset.judge), spends those runs, and audits the
-// onset event: for each turn, the end, the runs, the window, and the
-// engine's time for the turn's start (engine; untimed when a report came
-// with no time), which decides nothing.
-func (c *Call) timeTurn(text string, now, engine time.Time, untimed bool) yesTiming {
-	var t yesTiming
-	why := ""
-	p, pending := c.cfg.Functions.proposalOf(c.fc.key)
-	if pending {
-		t.id, t.retry = p.id, p.asked
-		t.end, why = c.audibleEnd(&p)
-	}
-	c.mu.Lock()
-	window := c.windowLocked()
-	latency := c.inputLatency
-	c.mu.Unlock()
-	v := c.micRuns.judge(t.end, now, window)
-	c.micRuns.spend()
-	decision := "no proposal waits"
-	switch {
-	case !pending:
-	case t.end.IsZero():
-		t.why = "its audible end is not known: " + why
-	case v.ok:
-		t.ok = true
-	default:
-		t.why, t.early = v.why, v.early
-	}
-	if pending {
-		decision = "a yes commits"
-		if !t.ok {
-			decision = "a yes asks again: " + t.why
-		}
-	}
-	at := func(x time.Time) any {
-		if x.IsZero() {
-			return "none"
-		}
-		return x.UTC()
-	}
-	fields := map[string]any{"text": text, "proposal": "none", "retry": t.retry, "end": at(t.end), "end_why": why, "runs": v.runs,
-		"run_start": at(v.start), "window_ms": window.Milliseconds(), "input_latency_ms": "none", "engine_at": at(engine), "decision": decision}
-	if pending {
-		fields["proposal"] = p.id
-	}
-	if latency > 0 {
-		fields["input_latency_ms"] = latency.Milliseconds()
-	}
-	if untimed {
-		fields["engine_at"] = "untimed"
-	}
-	c.cfg.Audit.Write("", "onset", fields)
-	return t
-}
-
-// audibleEnd is the audible end of proposal p, which Sami's plain yes must
-// begin the audio window after, or zero and why it is not known. Once he
-// was asked to say yes again, it is the line's that asked him: when the
-// page played its last loud audio (againEnd), once it was heard to its
-// end. Else it is when the page reported it played the last loud audio of
-// the speech that holds the proposal's last words (Speaker.lastLoud), by
-// its place in the play order: from where the speech began to where it
-// ended (SpeechStarted and SpeechEnded; a speech whose audio joined another
-// takes that one's).
-func (c *Call) audibleEnd(p *heldProposal) (time.Time, string) {
-	if p.asked {
-		switch {
-		case !p.againDone:
-			return time.Time{}, "the line that asks again is still to be heard to its end"
-		case p.againEnd.IsZero():
-			return time.Time{}, "the page's reports did not reach the last loud audio of the line that asked again"
-		}
-		return p.againEnd, ""
-	}
-	if !p.heard {
-		return time.Time{}, "the proposal was not heard to its end"
-	}
-	c.mu.Lock()
-	s := p.speech
-	if _, ok := c.speechStarted[s]; !ok {
-		if host, ok := c.joined[s]; ok {
-			s = host
-		}
-	}
-	start, started := c.speechStarted[s]
-	end, ended := c.speechEndPos[s]
-	c.mu.Unlock()
-	switch {
-	case !started:
-		return time.Time{}, "the speech that holds it never began on the speaker"
-	case !ended:
-		return time.Time{}, "the speech that holds it has not ended"
-	}
-	loud, ok := c.speaker.lastLoud(end)
-	if !ok || loud <= start {
-		return time.Time{}, "the speech that holds it had no loud audio"
-	}
-	at, ok := c.speaker.audibleAt(loud)
-	if !ok {
-		return time.Time{}, "the page's reports did not reach its last loud audio"
-	}
-	return at, ""
-}
-
-// reply takes Sami's words, judged no echo, timed by timing (timeTurn), as
-// his answer to the pending proposal (Functions.replyTo): a plain yes whose
-// speech run began the audio window after its audible end commits it; one
-// that cannot be timed so has the program ask him to say yes again
-// (sayAgain), at most againMost times; other words drop it. The voice is
-// told what came of it.
-func (c *Call) reply(text string, at time.Time, timing yesTiming) {
-	p, ok := c.cfg.Functions.proposalOf(c.fc.key)
-	if !ok {
-		return
-	}
-	c.mu.Lock()
-	play := c.proposalSaidLocked(p.words, p.lead, p.places, p.unplaced, p.at)
-	done := c.voiceDoneLocked(p.at)
-	newest := c.speech
-	for s := range c.speechFrags {
-		newest = max(newest, s)
-	}
-	for s := range c.speechStarted {
-		newest = max(newest, s)
-	}
-	c.mu.Unlock()
-	out := c.cfg.Functions.replyTo(c.fc.key, p.id, text, at, timing, play.said, done)
-	if out.committed != "" {
-		if a, ok := c.cfg.Functions.turnActOf(out.committed); ok {
-			c.mu.Lock()
-			c.turnActs = append(c.turnActs, a)
-			c.mu.Unlock()
-		}
-	}
-	if out.tell != "" {
-		c.sendQueue()
-		go c.tell(out.tell)
-	}
-	if out.again != "" {
-		c.sayAgain(p.id, out.again, newest)
-	}
-}
-
-// sayAgain has the program itself ask Sami to say yes again to proposal
-// id, in line (againLines), after the lines queued before it, on the
-// chime input like an outcome line (playLine): no speech of the voice's
-// can say it in other words, or be cut short of it. from is the newest
-// speech of the voice's when it was asked. The line plays only while the
-// proposal still waits for it (Functions.againWaits); one that ends before
-// it was heard to its end drops the proposal (againFailed). Its timing
-// stays the proposal's (Functions.againHeard). A test's silent line counts
-// as heard at once, and audible then.
-func (c *Call) sayAgain(id, line string, from uint64) {
-	pcm := c.cfg.Functions.cfg.Outcomes.clip(line)
-	if len(pcm) == 0 {
-		now := time.Now()
-		c.againHeard(id, now, now, from)
-		return
-	}
-	c.lineMu.Lock()
-	c.lines = append(c.lines, outcomeSay{act: id, kind: "again", line: line, pcm: pcm,
-		skip: func() string {
-			// A line that asks Sami about a proposal replaced, dropped or
-			// answered while it waited asks about no proposal (Sol's
-			// seventh review).
-			if c.cfg.Functions.againWaits(c.fc.key, id) {
-				return ""
-			}
-			return "the proposal it asks about no longer waits for it"
-		},
-		heard:  func(end, audible time.Time) { c.againHeard(id, end, audible, from) },
-		failed: func(why string) { c.againFailed(id, why) }})
-	start := !c.linePlaying
-	c.linePlaying = true
-	c.lineMu.Unlock()
-	if start {
-		go c.playLines()
-	}
-}
-
-// againHeard takes the line that asked Sami to say yes again to proposal
-// id as heard to its end, at end, with its last loud audio audible at
-// audible (Functions.againHeard). A speech of the voice's begun after he
-// was asked (after from) that has not ended may say words after the line,
-// which his yes could answer: the proposal is dropped, and the voice told.
-func (c *Call) againHeard(id string, end, audible time.Time, from uint64) {
-	c.mu.Lock()
-	open := false
-	for s := range c.speechFrags {
-		_, ended := c.speechEnd[s]
-		open = open || s > from && !ended
-	}
-	for s := range c.speechStarted {
-		_, ended := c.speechEnd[s]
-		open = open || s > from && !ended
-	}
-	c.mu.Unlock()
-	if line := c.cfg.Functions.againHeard(c.fc.key, id, end, audible, open); line != "" {
-		c.sendQueue()
-		go c.tell(line)
-	}
-}
-
-// againFailed takes the line that asked Sami to say yes again to proposal
-// id as ended, for why, before he heard it to its end, while the call is up
-// (Sol's seventh review: the proposal waited for it for ever): the proposal
-// is dropped (Functions.againFailed), and the voice told.
-func (c *Call) againFailed(id, why string) {
-	if line := c.cfg.Functions.againFailed(c.fc.key, id, why); line != "" {
-		c.sendQueue()
-		go c.tell(line)
 	}
 }
 
@@ -1168,239 +978,6 @@ func saysMadeUp(text string, sentences [][]string) bool {
 	return false
 }
 
-// proposalPlay is what the voice's speeches did with a proposal's words:
-// began them (a speech after the proposal held its number: begun), said
-// them whole, with its quoted texts exact (said), and Sami heard them to
-// their end (heard), in speech speech, whose fragment last (its index)
-// held their last word; more is set when that speech said words after
-// them. at is when Sami heard them to their end: the latest delivery of
-// their fragments, by the engine's time (fragDone). lost is why Sami can
-// never hear them to their end, or "": each speech that began them was
-// cut, or ended before it said them whole, and none may still give them.
-type proposalPlay struct {
-	said, heard, begun bool
-	speech             uint64
-	last               int
-	more               bool
-	at                 time.Time
-	lost               string
-}
-
-// Why a proposal Sami can never hear to its end is dropped
-// (proposalPlay.lost).
-const (
-	lostCut   = "the voice's speech of it was cut or not confirmed played, so Sami could not hear it to its end"
-	lostEnded = "the voice's speech ended before it said the whole proposal"
-)
-
-// proposalSaidLocked is what a speech that began after at did with words,
-// a proposal's, the first lead of which are its number, which must come
-// whole and in order, with each of its quoted texts said exactly at each of
-// places, its places in the proposal (holdsPlaces); unplaced says a quoted
-// text is nowhere in the proposal, so its words are never said whole.
-// Sami heard them when every fragment from the one that holds their first
-// word to the one that holds their last was delivered confirmed. A
-// confirmation that came before its fragment's words were known never
-// counts (onDelivered records none), and words split across fragments map
-// to the fragment that holds their last byte. A fragment delivered held or
-// unknown is never played whole, and a speech that ended with each of its
-// fragments delivered gives no more (speechDoneLocked): when every speech
-// that began the words is one of those, they are lost. c.mu is held.
-func (c *Call) proposalSaidLocked(words []string, lead int, places []spanPlace, unplaced bool, at time.Time) proposalPlay {
-	var play proposalPlay
-	if len(words) == 0 {
-		return play
-	}
-	lead = min(max(lead, 1), len(words))
-	open, cut := false, false
-	for _, s := range slices.Sorted(maps.Keys(c.speechFrags)) {
-		frags := c.speechFrags[s]
-		var text strings.Builder
-		ends := make([]int, len(frags)) // where each fragment ends in text
-		for i := range frags {
-			text.WriteString(frags[i].text)
-			ends[i] = text.Len()
-		}
-		full := text.String()
-		ws := normWords(full)
-		done := c.speechDoneLocked(s)
-		for k := 0; k+lead <= len(ws); k++ {
-			if !runAt(ws, k, words[:lead]) {
-				continue
-			}
-			first, _ := slices.BinarySearch(ends, ws[k].start+1)
-			if frags[first].at.Before(at) {
-				continue
-			}
-			play.begun = true
-			end := k + len(words) - 1
-			if !runAt(ws, k, words) || unplaced || !holdsPlaces(full, ws, k, places) {
-				// Its number alone so far: the rest may still come, unless
-				// the speech is done, or a fragment from its number on was
-				// delivered held or unknown, which it can never be heard
-				// past (Sol's sixth review: a cut prefix waited for an end
-				// of its speech that a joined reply never reports).
-				held := false
-				for i := first; i < len(frags); i++ {
-					if o := c.fragOutcome[frags[i].key]; o != 0 && o != voice.OutcomeConfirmed {
-						held = true
-					}
-				}
-				cut = cut || held
-				open = open || !done && !held
-				continue
-			}
-			play.said = true
-			last, _ := slices.BinarySearch(ends, ws[end].end)
-			last = min(last, len(frags)-1)
-			whole, lost := true, false
-			for i := first; i <= last; i++ {
-				switch c.fragOutcome[frags[i].key] {
-				case voice.OutcomeConfirmed:
-				case 0:
-					whole = false
-				default:
-					whole, lost = false, true
-				}
-			}
-			switch {
-			case whole:
-				var heardAt time.Time
-				for i := first; i <= last; i++ {
-					if d := c.fragDone[frags[i].key]; d.After(heardAt) {
-						heardAt = d
-					}
-				}
-				return proposalPlay{said: true, heard: true, begun: true, speech: s, last: last, more: end+1 < len(ws), at: heardAt}
-			case lost:
-				cut = true
-			default:
-				open = open || !done
-			}
-		}
-	}
-	switch {
-	case !play.begun || open:
-	case cut:
-		play.lost = lostCut
-	default:
-		play.lost = lostEnded
-	}
-	return play
-}
-
-// runAt reports whether ws holds want from its k-th word on.
-func runAt(ws []wordAt, k int, want []string) bool {
-	if k+len(want) > len(ws) {
-		return false
-	}
-	for j := range want {
-		if ws[k+j].text != want[j] {
-			return false
-		}
-	}
-	return true
-}
-
-// speechDoneLocked reports whether speech s ended and each of its
-// fragments was delivered: none of its words can still be confirmed
-// played, and no more of them come. c.mu is held.
-func (c *Call) speechDoneLocked(s uint64) bool {
-	if _, ended := c.speechEnd[s]; !ended {
-		return false
-	}
-	for _, f := range c.speechFrags[s] {
-		if _, waiting := c.fragments[f.key]; waiting {
-			return false
-		}
-	}
-	return true
-}
-
-// voiceDoneLocked reports whether a speech the voice began at or after at
-// has ended: the voice had its turn after a proposal made then. c.mu is
-// held.
-func (c *Call) voiceDoneLocked(at time.Time) bool {
-	for s, first := range c.speechFirst {
-		if _, ended := c.speechEnd[s]; ended && !first.Before(at) {
-			return true
-		}
-	}
-	return false
-}
-
-// checkHeard takes the pending proposal as heard once Sami heard its
-// words whole (proposalSaidLocked): in confirm mode his next turn answers
-// it, in at-once mode its undo time starts. In confirm mode, when the
-// voice already said more after it (words after it in its speech, or a
-// later speech), it is dropped instead: a yes could answer those words.
-// Once the voice began it, a drop tells Sami (proposalBegun); a proposal
-// he can never hear to its end is dropped at once, in both modes
-// (proposalLost), and the voice is told. It runs on each of the voice's
-// words, each delivery and each end of a speech.
-func (c *Call) checkHeard() {
-	p, ok := c.cfg.Functions.proposalOf(c.fc.key)
-	if !ok || p.heard {
-		return
-	}
-	c.mu.Lock()
-	play := c.proposalSaidLocked(p.words, p.lead, p.places, p.unplaced, p.at)
-	after := play.heard && (play.more || c.laterSpeechLocked(play.speech))
-	var now time.Time
-	if play.heard {
-		// Heard to its end when its last fragment was delivered, by the
-		// engine's time. Sami's yes is timed from when the page played its
-		// last loud audio instead (audibleEnd).
-		if now = play.at; now.IsZero() {
-			now = c.tickLocked()
-		}
-	}
-	c.mu.Unlock()
-	if play.begun && !p.begun {
-		c.cfg.Functions.proposalBegun(c.fc.key, p.id)
-	}
-	var line string
-	switch {
-	case play.heard:
-		line = c.cfg.Functions.proposalHeard(c.fc.key, p.id, now, play.speech, play.last, after)
-	case play.lost != "":
-		line = c.cfg.Functions.proposalLost(c.fc.key, p.id, play.lost)
-	default:
-		return
-	}
-	c.sendQueue()
-	if line != "" {
-		go c.tell(line)
-	}
-}
-
-// laterSpeechLocked reports whether the voice began a speech after speech
-// s: words of it came, or its audio began. c.mu is held.
-func (c *Call) laterSpeechLocked(s uint64) bool {
-	for x := range c.speechFrags {
-		if x > s {
-			return true
-		}
-	}
-	for x := range c.speechStarted {
-		if x > s {
-			return true
-		}
-	}
-	return false
-}
-
-// voiceSpoke takes words of the voice's in fragment frag (its index; -1
-// for the start of the speech's audio) of speech speech: in confirm mode
-// they drop a proposal Sami heard before them (Functions.voiceAfter), and
-// the voice is told.
-func (c *Call) voiceSpoke(speech uint64, frag int) {
-	if line := c.cfg.Functions.voiceAfter(c.fc.key, speech, frag); line != "" {
-		c.sendQueue()
-		go c.tell(line)
-	}
-}
-
 // tickLocked is the call's clock: now, but always after the time it gave
 // last, so that two events the call takes in order never share a time (a
 // proposal heard, and the start of Sami's next turn). c.mu is held.
@@ -1501,7 +1078,6 @@ func (c *Call) pruneLocked(s uint64) {
 	for x := range c.speechLast {
 		if old(x) {
 			delete(c.speechLast, x)
-			delete(c.speechFirst, x)
 		}
 	}
 	for x, frags := range c.speechFrags {
@@ -1529,12 +1105,8 @@ func (c *Call) onSaid(e *voice.TalkEvent) {
 		c.fragmentAt[e.Fragment] = now
 	}
 	c.speechFrags[e.Speech] = append(c.speechFrags[e.Speech], saidFrag{key: e.Fragment, text: e.Text, at: now})
-	idx := len(c.speechFrags[e.Speech]) - 1
 	c.speechText[e.Speech] += e.Text
 	c.speechLast[e.Speech] = now
-	if _, ok := c.speechFirst[e.Speech]; !ok {
-		c.speechFirst[e.Speech] = now
-	}
 	// Words of a speech with no start of its own are of a reply that
 	// continues another: the Output joins its audio to that reply's
 	// (playedLocked). The engine names that reply where it knows it
@@ -1555,12 +1127,6 @@ func (c *Call) onSaid(e *voice.TalkEvent) {
 	c.page(&pageMessage{Type: "said", Text: e.Text, Speech: e.Speech, Fragment: e.Fragment})
 	c.checkClaim(e.Speech)
 	c.checkMadeUp(e.Speech)
-	// The voice may have begun the pending proposal (checkHeard). Words
-	// after one Sami heard drop it (voiceSpoke); marks alone are no words.
-	c.checkHeard()
-	if len(normWords(e.Text)) > 0 {
-		c.voiceSpoke(e.Speech, idx)
-	}
 }
 
 // checkClaim checks what a speech said so far against the record. While a
@@ -1889,9 +1455,6 @@ func (c *Call) onDelivered(e *voice.TalkEvent) {
 	if strings.TrimSpace(text) != "" {
 		c.cfg.Audit.Write("", "said_"+outcome, map[string]any{"speech": e.Speech, "text": text})
 	}
-	// Each delivery is checked against the pending proposal: a confirmed
-	// one may complete it, a held or unknown one make it lost.
-	c.checkHeard()
 }
 
 // samiSpokeLast reports whether Sami's own words came after the last
@@ -1973,6 +1536,13 @@ func (c *Call) runCall(call *tools.Call) {
 	}
 	c.page(&pageMessage{Type: "result", ID: call.ID, Name: call.Name, Status: string(r.Status), Output: cut(r.Output, 400)})
 	if writes {
+		// A proposal the call made is said by the program itself: its clip
+		// is queued, and the engine's audio held, before the engine has
+		// the result, so no speech of the engine's comes between the
+		// proposal and Sami's answer (present).
+		if id := actOf(r); id != "" {
+			c.present(id)
+		}
 		c.sendQueue()
 	}
 	// What was said while the write ran is checked now its outcome is known.
@@ -2054,7 +1624,16 @@ func (c *Call) onNote(n *Note) {
 }
 
 // sendQueue shows the page the pending proposal and the queue's writes.
+// Each change of the pending proposal (made, heard, answered, asked again,
+// dropped, replaced, undone, cancelled, ended) is followed by it, so it
+// also releases the engine's audio once no proposal of the call waits
+// (holdEngine), and cuts a prompt clip whose proposal no longer waits for
+// it (cutStalePrompt).
 func (c *Call) sendQueue() {
+	if _, waiting := c.cfg.Functions.proposalOf(c.fc.key); !waiting {
+		c.holdEngine(false)
+	}
+	c.cutStalePrompt()
 	items := c.cfg.Functions.Queue().Items()
 	rows := make([]queueRow, 0, len(items)+1)
 	if row, ok := c.cfg.Functions.pendingRow(); ok {
@@ -2118,6 +1697,20 @@ func (c *Call) end() {
 	saved := c.conv.Saved()
 	_ = c.conv.Close()
 	_ = c.out.Close()
+	c.talkMu.Lock()
+	talk := c.talk
+	c.talk = nil
+	c.talkMu.Unlock()
+	if talk != nil {
+		_ = talk.Close()
+	}
+	c.listenMu.Lock()
+	on := c.listening
+	c.listening = nil
+	c.listenMu.Unlock()
+	if on != nil {
+		_ = on.s.Close()
+	}
 	c.mu.Lock()
 	c.saved = saved
 	c.mu.Unlock()

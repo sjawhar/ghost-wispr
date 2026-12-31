@@ -227,16 +227,26 @@ async function start() {
     node.port.onmessage = (e) => {
       if (ctx !== audio || ws !== sock) return;
       const m = e.data;
-      // What the speaker holds past the worklet is not played yet.
+      // What the speaker holds past the worklet is not played yet: the
+      // frames the worklet gave out up to outputLatency before m.at are
+      // those audible at m.at, so a report's frames, less those, are
+      // audible by its stamp, on the context clock the microphone's
+      // stamps share.
       const behind = Math.round((audio.outputLatency || 0) * SPEAKER_RATE);
-      if (m.type === "played") send({ type: "played", gen: m.gen, frames: Math.max(0, m.frames - behind) });
+      if (m.type === "played") send({ type: "played", gen: m.gen, frames: Math.max(0, m.frames - behind), at: m.at });
       else if (m.type === "flushed") send({ type: "flushed", gen: m.gen, frames: Math.max(0, m.frames - behind) });
     };
     mic.port.onmessage = (e) => {
       if (ctx !== audio || ws !== sock) return;
       level(e.data.level);
-      if (sock.readyState !== 1 || muted) return;
-      sock.send(e.data.pcm);
+      if (sock.readyState !== 1 || !sock.stamped || muted) return;
+      // Each message is the context time of its first sample, a
+      // little-endian float64, then its PCM16 (mic_format).
+      const pcm = new Uint8Array(e.data.pcm);
+      const msg = new Uint8Array(8 + pcm.length);
+      new DataView(msg.buffer).setFloat64(0, e.data.at, true);
+      msg.set(pcm, 8);
+      sock.send(msg.buffer);
     };
     try {
       await navigator.wakeLock.request("screen");
@@ -264,7 +274,7 @@ function stop() {
 }
 
 // latency tells the server, in seconds, the microphone's input latency
-// (track's), which widens the window Sami's yes must begin after a
+// (track's), which widens the margin Sami's yes must begin after a
 // proposal's end, and the audio context's output and base latencies; null
 // for one the browser does not give.
 function latency(sock, audio, track) {
@@ -286,6 +296,9 @@ function connect(node, audio, track) {
     if (ws !== sock) return;
     // A new call: the player starts from generation 0, as its speaker does.
     node.port.postMessage({ type: "reset" });
+    // Each microphone message from now on begins with its stamp.
+    sock.send(JSON.stringify({ type: "mic_format", stamped: true }));
+    sock.stamped = true;
     latency(sock, audio, track);
     $("state").textContent = "Connecting the voice";
     $("mute").disabled = false;

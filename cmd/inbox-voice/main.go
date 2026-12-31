@@ -117,6 +117,16 @@ func run() error {
 	deepgramKey := cmp.Or(os.Getenv("DEEPGRAM_API_KEY"), os.Getenv("DEEPGRAM_ADMIN_KEY"))
 	speakModel := dgagent.DefaultSpeakModel
 	outcomes := outcomeLines(deepgramKey, speakModel, logf)
+	// The program says each proposal itself, in the same voice, and hears
+	// Sami's answer on its own speech-to-text: neither is the engine's.
+	var speech func(context.Context) (phone.SpeechConn, error)
+	var listen phone.Listener
+	if deepgramKey != "" {
+		if speech, err = proposalSpeech(deepgramKey, speakModel); err != nil {
+			logf("inbox-voice: no proposal can be said, so none commits: the program's own Aura voice: %v", err)
+		}
+		listen = phone.DeepgramListener(deepgramKey, "")
+	}
 	functions := phone.NewFunctions(phone.FunctionsConfig{Set: set, Dispatch: d, GitHub: gh, Audit: audit, Mode: mode,
 		Outcomes: outcomes, NotesPath: filepath.Join(stateDir, "inbox-voice-notes.json"), Logf: logf})
 
@@ -137,7 +147,7 @@ func run() error {
 		Logf:      logf,
 		NewCall: func(ctx context.Context, send func(bool, []byte) error, seed voice.Seed) (*phone.Call, error) {
 			c, err := phone.StartCall(ctx, &phone.CallConfig{Voice: v, Functions: functions, Audit: audit, Send: send, Seed: seed,
-				SessionID: "phone-" + time.Now().UTC().Format("20060102T150405Z"), Logf: logf})
+				SessionID: "phone-" + time.Now().UTC().Format("20060102T150405Z"), Logf: logf, Speech: speech, Listen: listen})
 			if err == nil {
 				mu.Lock()
 				current = c
@@ -210,15 +220,46 @@ func outcomeLines(key, speakModel string, logf func(string, ...any)) *phone.Outc
 	return outcomes
 }
 
-// aura is Deepgram Aura speaking in model, one of its voices, signed in
-// with key.
-func aura(key, model string) (phone.Synthesize, error) {
+// deepgram is the Deepgram provider, signed in with key.
+func deepgram(key string) (*providers.Provider, error) {
 	const name, env = "deepgram", "DEEPGRAM_API_KEY"
 	cfg := &config.Config{
 		Providers:    map[string]config.Provider{name: {API: config.APIDeepgram, Auth: config.ProviderAuth{Kind: config.AuthAPIKey, Env: env}}},
 		ProviderKeys: map[string]string{env: key},
 	}
-	p, err := providers.New(cfg, providers.Options{}).Get(name)
+	return providers.New(cfg, providers.Options{}).Get(name)
+}
+
+// proposalSpeech opens the socket the program says each proposal on
+// (phone.CallConfig.Speech): Deepgram Aura speaking in model, signed in
+// with key, one socket a call, kept warm between proposals.
+func proposalSpeech(key, model string) (func(context.Context) (phone.SpeechConn, error), error) {
+	p, err := deepgram(key)
+	if err != nil {
+		return nil, err
+	}
+	engine, err := tts.NewEngine(p, model, "")
+	if err != nil {
+		return nil, err
+	}
+	a, ok := engine.(*tts.Aura)
+	if !ok {
+		return nil, fmt.Errorf("the %s engine keeps no socket open", model)
+	}
+	return func(ctx context.Context) (phone.SpeechConn, error) {
+		conn, err := a.Open(ctx)
+		if err != nil {
+			// A nil *tts.AuraConn would be a SpeechConn that is not nil.
+			return nil, err
+		}
+		return conn, nil
+	}, nil
+}
+
+// aura is Deepgram Aura speaking in model, one of its voices, signed in
+// with key.
+func aura(key, model string) (phone.Synthesize, error) {
+	p, err := deepgram(key)
 	if err != nil {
 		return nil, err
 	}

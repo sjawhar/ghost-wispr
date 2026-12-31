@@ -377,3 +377,45 @@ func TestAuraWithoutItsKeyDoesNotDial(t *testing.T) {
 		t.Fatalf("Deepgram had %d connections, want none without a key", n)
 	}
 }
+
+// TestAnOpenAuraSocketSpeaksEachTextOverOneConnection fails if an AuraConn
+// dials more than once for two texts, or does not emit each text's audio,
+// whole and in order, before Speak returns: the phone keeps one socket warm
+// for a call, and plays a proposal as its audio comes (INFRA-10431). The
+// control is Stream, which dials a socket for each text.
+func TestAnOpenAuraSocketSpeaksEachTextOverOneConnection(t *testing.T) {
+	audioOf := map[string][]byte{"Proposal one.": ramp(0, 2001), "Proposal two.": ramp(90, 1501)}
+	f := startSpeak(t, speakBack(audioOf))
+	a, ok := newTestAura(t, f).(*Aura)
+	if !ok {
+		t.Fatal("the Deepgram engine is not an *Aura")
+	}
+	conn, err := a.Open(context.Background())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	for _, text := range []string{"Proposal one.", "Proposal two."} {
+		var got []byte
+		if err := conn.Speak(context.Background(), text, func(pcm []byte) error { got = append(got, pcm...); return nil }); err != nil {
+			t.Fatalf("Speak(%q): %v", text, err)
+		}
+		if !bytes.Equal(got, audioOf[text]) {
+			t.Fatalf("Speak(%q) emitted %d bytes, want its %d", text, len(got), len(audioOf[text]))
+		}
+	}
+	if n := f.connections(); n != 1 {
+		t.Fatalf("two texts took %d connections, want one", n)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	f.waitEnded(t, 1)
+	for _, text := range []string{"Proposal one.", "Proposal two."} {
+		if _, err := streamed(context.Background(), a, text); err != nil {
+			t.Fatalf("control: Stream(%q): %v", text, err)
+		}
+	}
+	if n := f.connections(); n != 3 {
+		t.Fatalf("control: two Streams after the socket took %d connections in all, want 3", n)
+	}
+}

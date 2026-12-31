@@ -7,16 +7,54 @@ import (
 	"time"
 )
 
-// The microphone onset (round 7 of sjawhar/ghost-wispr #361, lane C,
-// INFRA-10431): a plain yes commits a proposal only when Sami began it
-// after he heard the proposal's last loud audio. The engine's word that he
-// began to speak (UserSpeechStarted) came 178 to 476 ms after the start of
-// his voice over 9 recorded barge-in runs of three live sets, with no bound
-// when the network or the engine stalls (Sol's seventh review), so it
-// decides nothing: the program times his speech from the page's microphone
-// audio itself (micOnset), and compares it with the page's own report of
-// when it played that audio (Speaker.audibleAt), both on the server's
-// clock.
+// The page clock (round 9 of sjawhar/ghost-wispr #361, lane AB,
+// INFRA-10431): a plain yes commits a proposal only when Sami began it after
+// he heard the end of the program's own clip of it. Both sides of that are
+// stamped by the page, on its AudioContext clock: each chunk of microphone
+// audio with the time of its first sample, and each play report with the
+// time its last frame is audible. No network delay, socket queue or reading
+// of the server's clock moves either one, so a steady delay in the capture
+// cannot make a yes that overlapped the end look late (Sol's eighth review,
+// finding 1). The speech runs of the microphone audio (micSpeech) and the
+// words of the program's own speech-to-text (Call.listen) are placed by the
+// same stamps.
+
+// pageTime is a time on the page's AudioContext clock: how long after the
+// call's audio context began.
+type pageTime time.Duration
+
+// pageClockMax bounds a stamp the page sends: a day.
+const pageClockMax = 24 * time.Hour
+
+// pageAt is a stamp the page sent, in seconds, and whether it is one: a
+// stamp that is no number, negative or past pageClockMax is none.
+func pageAt(sec float64) (pageTime, bool) {
+	if math.IsNaN(sec) || math.IsInf(sec, 0) || sec < 0 || sec > pageClockMax.Seconds() {
+		return 0, false
+	}
+	return pageTime(sec * float64(time.Second)), true
+}
+
+// add is p moved by d.
+func (p pageTime) add(d time.Duration) pageTime { return p + pageTime(d) }
+
+// sub is how long after q p is.
+func (p pageTime) sub(q pageTime) time.Duration { return time.Duration(p - q) }
+
+// sec is p in seconds, to the microsecond, as the audit writes it.
+func (p pageTime) sec() float64 { return math.Round(time.Duration(p).Seconds()*1e6) / 1e6 }
+
+// pageEnd is the audible end E of a clip of the program's, on the page
+// clock: the end of its last loud window (speakerLoudDB). The page's play
+// reports bound it: lo is the last report before the place of that window's
+// end, hi the first at or past it, so E is in (lo, hi]. A yes is timed from
+// hi, and speech before the end is looked for from lo (judgeYes): each
+// bound errs on the side that sends nothing. ok is false when the reports
+// cannot place it.
+type pageEnd struct {
+	lo, hi pageTime
+	ok     bool
+}
 
 // micFrameTime is one microphone frame's length: micFrame samples at
 // MicRate.
@@ -28,28 +66,20 @@ const micFrameTime = time.Second * micFrame / MicRate
 // starts too early: the safe direction.
 const micHang = 300 * time.Millisecond
 
-// micLookback is how long before the audible end a speech run still counts
-// against a yes (micOnset.judge): a short yes that ended just before the
-// end counts, so a later run (a cough) cannot stand in for it. Deepgram's
-// report of a start came at most 476 ms after it over 9 barge-in runs: a
-// yes that ended more than 1 s before the end would have cut the proposal,
-// which Sami then never heard, unless the report was more than about 1.2 s
-// late. An echo run that ends inside it makes the program ask again: the
-// safe direction.
+// micLookback is how long before the audible end a speech frame keeps a
+// plain yes from committing (judgeYes): a short yes that ended just before
+// the end may answer a proposal Sami did not hear to its end, and a later
+// sound (a cough) must not stand in for it.
 const micLookback = time.Second
 
-// micBaseWindow is how long the microphone's clock keeps the arrivals it
-// takes its base from (micOnset).
-const micBaseWindow = 30 * time.Second
-
-// micKeep is how long the microphone keeps its speech runs and the pauses
-// in its arrivals: a yes is timed only against an end within half of it.
+// micKeep is how long the microphone keeps its frames' stamps and its
+// speech runs: an answer is timed only against an end within half of it.
 const micKeep = 60 * time.Second
 
-// micGap is the longest the page's microphone audio may pause between two
-// messages (the page sends one each 20 ms): a longer pause means audio was
-// lost or held up (a muted or silent page, a stalled network), so a yes
-// timed over it asks again.
+// micGap is the longest the frames that cover a yes's lookback and its
+// start may pause (the page sends one each 20 ms): a longer pause means
+// audio was lost or held up (a muted page, a stalled network), so the
+// program cannot say no speech was in it.
 const micGap = 250 * time.Millisecond
 
 // micWalk is how many frames, 1.28 s, a run's start may be walked back.
@@ -62,16 +92,15 @@ const micFloorDB = -90.0
 // device's is near it, and a larger number would overflow a duration.
 const pageLatencyMax = 10 * time.Second
 
-// audioWindow is how long after the audible end of a proposal, or of the
-// line that asked again, the microphone's speech run must begin for a plain
-// yes to commit it, before the input latency the page reports
-// (Call.audioWindow): it covers the frames' quantization (20 ms), the
-// worklet's 20 ms block, a Bluetooth headset microphone's input latency (up
-// to about 200 ms), and margin.
+// audioWindow is how long after the audible end of what Sami heard the
+// first word of his plain yes must start, before the input latency
+// (yesMargin): it covers the frames' quantization (20 ms), the
+// worklet's 20 ms block, the speech-to-text's word times, and margin.
 const audioWindow = 300 * time.Millisecond
 
-// inputLatencyCap bounds the input latency the page reports that the audio
-// window adds.
+// inputLatencyCap bounds the microphone's input latency that the margin
+// adds, and is the latency taken when the page reports none: a Bluetooth
+// headset's microphone is about 200 ms behind.
 const inputLatencyCap = 300 * time.Millisecond
 
 // onsetRule is the speech detector's rule. A frame's level is its RMS in
@@ -80,11 +109,11 @@ const inputLatencyCap = 300 * time.Millisecond
 // Speech begins when startFrames frames in a row are above max(floor +
 // startDB, minDB), and its start is walked back over the frames before them
 // above floor + walkDB. A run is open to its last speech frame and hang
-// after. The clock takes its base over baseWindow (micOnset).
+// after.
 type onsetRule struct {
 	floorStart, floorRise, startDB, walkDB, minDB float64
 	startFrames                                   int
-	hang, baseWindow                              time.Duration
+	hang                                          time.Duration
 }
 
 // micRule is the rule measured on 9 recorded barge-in runs of three live
@@ -92,55 +121,25 @@ type onsetRule struct {
 // clean input, 235 to 15 ms early with -60 dBFS noise and the run's own
 // played audio as residual echo 30 dB down, and 715 to 35 ms early with
 // that echo 20 dB down; never late in 27 cases.
-var micRule = onsetRule{floorStart: -70, floorRise: 0.5, startDB: 12, walkDB: 6, minDB: -50, startFrames: 2,
-	hang: micHang, baseWindow: micBaseWindow}
+var micRule = onsetRule{floorStart: -70, floorRise: 0.5, startDB: 12, walkDB: 6, minDB: -50, startFrames: 2, hang: micHang}
 
 // micRun is one speech run: its first frame, walked back, and its last
 // speech frame, by their index in the call's microphone stream.
 type micRun struct {
-	id          int64
 	start, last int64
 }
 
 // micSpan is a run's first and last speech frame, stamped.
 type micSpan struct {
-	start, last time.Time
+	start, last pageTime
 }
 
-// micOffset is one message's arrival, and that arrival less the length of
-// the stream up to its end: when the stream would have begun, had each
-// frame come as soon as it was whole.
-type micOffset struct {
-	at, off time.Time
-}
-
-// micVerdict is what the microphone says of a yes timed against an audible
-// end (micOnset.judge): ok when it may commit, else why not; the runs it
-// counted, and the first one's start. early is set when it may not commit
-// only because its one run began inside the window, at or after the end:
-// a yes begun too early, not the echo of what ended there.
-type micVerdict struct {
-	ok, early bool
-	why       string
-	runs      int
-	start     time.Time
-}
-
-// micOnset is the call's microphone: its speech runs (onsetRule), and the
-// clock that stamps them. Frame k of the stream is stamped base + k × 20 ms,
-// the start of its 20 ms, where base is the least of each message's
-// arrival less the length of the stream up to its end, over the messages of
-// the last baseWindow: a frame comes once it is whole, so a stamp is its
-// frame's start plus the least delay of those messages (the audio window
-// holds that, Call.windowLocked). A network stall that
-// brings frames late, in a burst, leaves their stamps at their place in the
-// stream, so it never makes an onset look later, and samples the page
-// dropped make the stamps after them earlier, the safe direction. Runs keep
-// their frames' indexes, and are stamped when read. Its clock is the
-// server's (time.Now), as are the page's play reports (Speaker.audibleAt)
-// and the engine's events. When the page stopped sending for a while
-// (restart), the stream starts again, on a clock of its own.
-type micOnset struct {
+// micSpeech is the call's microphone on the page clock: the stamp of each
+// frame (the page's stamp of its chunk, and the frame's place in it), and
+// its speech runs (onsetRule). A frame with no stamp, or one more than
+// micGap after the frame before, breaks the stream: a run never spans it,
+// nor is walked back over it.
+type micSpeech struct {
 	rule onsetRule
 
 	mu     sync.Mutex
@@ -149,61 +148,54 @@ type micOnset struct {
 	loud   int   // the frames in a row above the speech threshold
 	levels [micWalk]float64
 	runs   []micRun
-	open   bool  // the newest run is open (rule.hang)
-	ids    int64 // the newest run's id
-	spent  int64 // the newest run a transcript spent (spend)
-	// offsets is the arrivals the base is taken from, their offsets
-	// rising; arrived is the newest message's arrival, and gaps each
-	// arrival more than micGap after the one before. k0 is the first frame
-	// of the stream since it last started, and fresh is set once it is to
-	// start again (restart).
-	offsets []micOffset
-	arrived time.Time
-	gaps    []time.Time
-	k0      int64
-	fresh   bool
+	open   bool // the newest run is open (rule.hang)
+	// stamps is the stamp of each frame kept, from frame first on (ok
+	// false for a frame the page did not stamp); k0 is the first frame
+	// since the stream last broke.
+	stamps []micStamp
+	first  int64
+	k0     int64
 }
 
-// newMicOnset is a call's microphone, with rule.
-func newMicOnset(rule onsetRule) *micOnset {
-	return &micOnset{rule: rule, floor: rule.floorStart}
+// micStamp is one frame's stamp, if it has one.
+type micStamp struct {
+	at pageTime
+	ok bool
 }
 
-// take takes the frames of one message of the page's microphone audio,
-// which came at at: a message too short for a frame has none.
-func (m *micOnset) take(at time.Time, frames [][]int16) {
+// newMicSpeech is a call's microphone, with rule.
+func newMicSpeech(rule onsetRule) *micSpeech {
+	return &micSpeech{rule: rule, floor: rule.floorStart}
+}
+
+// take takes the stream's next frame, pcm, stamped at (none when ok is
+// false), and returns its index.
+func (m *micSpeech) take(at pageTime, ok bool, pcm []int16) int64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.arrived.IsZero() && at.Sub(m.arrived) > micGap {
-		m.gaps = append(m.gaps, at)
-	}
-	m.arrived = at
-	if m.fresh && len(frames) > 0 {
-		m.fresh = false
-		m.k0, m.offsets, m.runs, m.open, m.loud = m.n, nil, nil, false, 0
-		m.floor, m.spent = m.rule.floorStart, m.ids
-	}
-	for _, pcm := range frames {
-		m.frameLocked(micLevel(pcm))
-	}
-	if len(frames) > 0 {
-		off := at.Add(-time.Duration(m.n) * micFrameTime)
-		for len(m.offsets) > 0 && !m.offsets[len(m.offsets)-1].off.Before(off) {
-			m.offsets = m.offsets[:len(m.offsets)-1]
-		}
-		m.offsets = append(m.offsets, micOffset{at: at, off: off})
-	}
-	for len(m.offsets) > 1 && at.Sub(m.offsets[0].at) > m.rule.baseWindow {
-		m.offsets = m.offsets[1:]
-	}
-	m.pruneLocked(at)
-}
-
-// frameLocked takes the stream's next frame, at level db. m.mu is held.
-func (m *micOnset) frameLocked(db float64) {
-	r := &m.rule
 	k := m.n
 	m.n++
+	prev, had := m.stampLocked(k - 1)
+	m.stamps = append(m.stamps, micStamp{at: at, ok: ok})
+	if !ok || !had || at.sub(prev.add(micFrameTime)) > micGap || at < prev {
+		m.breakLocked(k)
+	}
+	if ok {
+		m.frameLocked(k, micLevel(pcm))
+	}
+	m.pruneLocked(at)
+	return k
+}
+
+// breakLocked starts the stream again at frame k: no run spans the break.
+// m.mu is held.
+func (m *micSpeech) breakLocked(k int64) {
+	m.k0, m.open, m.loud = k, false, 0
+}
+
+// frameLocked takes frame k, at level db. m.mu is held.
+func (m *micSpeech) frameLocked(k int64, db float64) {
+	r := &m.rule
 	m.levels[k%micWalk] = db
 	above := db > max(m.floor+r.startDB, r.minDB)
 	if above {
@@ -234,131 +226,113 @@ func (m *micOnset) frameLocked(db float64) {
 	for on > low && m.levels[(on-1)%micWalk] > m.floor+r.walkDB {
 		on--
 	}
-	if n := len(m.runs); n > 0 && on <= m.runs[n-1].last+hang {
+	if n := len(m.runs); n > 0 && on >= m.k0 && on <= m.runs[n-1].last+hang && m.runs[n-1].last >= m.k0 {
 		// It began while the run before was still open: it continues it.
 		m.runs[n-1].last = k
 	} else {
-		m.ids++
-		m.runs = append(m.runs, micRun{id: m.ids, start: on, last: k})
+		m.runs = append(m.runs, micRun{start: on, last: k})
 	}
 	m.open = true
 }
 
-// stampLocked is frame k's stamp, the start of its 20 ms, k0 or later.
-// m.mu is held, and a frame was taken (offsets).
-func (m *micOnset) stampLocked(k int64) time.Time {
-	return m.offsets[0].off.Add(time.Duration(k) * micFrameTime)
+// stampLocked is frame k's stamp, the start of its 20 ms; false for a
+// frame not kept or not stamped. m.mu is held.
+func (m *micSpeech) stampLocked(k int64) (pageTime, bool) {
+	if k < m.first || k >= m.first+int64(len(m.stamps)) {
+		return 0, false
+	}
+	s := m.stamps[k-m.first]
+	return s.at, s.ok
 }
 
-// pruneLocked forgets the runs and the pauses older than micKeep. m.mu is
-// held.
-func (m *micOnset) pruneLocked(at time.Time) {
-	old := at.Add(-micKeep)
-	for len(m.gaps) > 0 && m.gaps[0].Before(old) {
-		m.gaps = m.gaps[1:]
+// pruneLocked forgets the frames' stamps and the runs older than micKeep
+// before at. m.mu is held.
+func (m *micSpeech) pruneLocked(at pageTime) {
+	old := at.add(-micKeep)
+	n := 0
+	for n < len(m.stamps)-1 && (!m.stamps[n].ok || m.stamps[n].at < old) {
+		n++
 	}
-	if len(m.offsets) == 0 {
-		return
+	if n > 0 {
+		// Slicing leaves the dropped stamps to the next growth of the
+		// slice, which copies only those kept.
+		m.stamps = m.stamps[n:]
+		m.first += int64(n)
 	}
-	for len(m.runs) > 0 && (!m.open || len(m.runs) > 1) && m.stampLocked(m.runs[0].last).Before(old) {
+	for len(m.runs) > 0 && m.runs[0].last < m.first && (!m.open || len(m.runs) > 1) {
 		m.runs = m.runs[1:]
 	}
 }
 
-// restart has the stream start again with its next frames, on a clock of
-// its own: the page sent no audio while Sami muted it, so the frames after
-// came later than their place in the stream says (Call.Mute). The runs so
-// far are forgotten.
-func (m *micOnset) restart() {
+// at is the page time of sample off of frame k: its stamp, and off samples
+// at MicRate; false when the frame is not kept or has no stamp.
+func (m *micSpeech) at(k int64, off float64) (pageTime, bool) {
 	m.mu.Lock()
-	m.fresh = true
-	m.mu.Unlock()
-}
-
-// spend spends every run so far, open or not: one transcript uses them,
-// and the next looks only at later runs.
-func (m *micOnset) spend() {
-	m.mu.Lock()
-	m.spent = m.ids
-	m.mu.Unlock()
+	defer m.mu.Unlock()
+	s, ok := m.stampLocked(k)
+	if !ok {
+		return 0, false
+	}
+	return s.add(time.Duration(off * float64(time.Second) / MicRate)), true
 }
 
 // spans is the runs kept, stamped, oldest first.
-func (m *micOnset) spans() []micSpan {
+func (m *micSpeech) spans() []micSpan {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := make([]micSpan, 0, len(m.runs))
-	if len(m.offsets) == 0 {
-		return out
-	}
 	for _, r := range m.runs {
-		out = append(out, micSpan{start: m.stampLocked(r.start), last: m.stampLocked(r.last)})
+		start, ok1 := m.stampLocked(r.start)
+		last, ok2 := m.stampLocked(r.last)
+		if ok1 && ok2 {
+			out = append(out, micSpan{start: start, last: last})
+		}
 	}
 	return out
 }
 
-// judge times a transcript that came at now against end, the audible end
-// of what it answers, with window, the audio window. Of the runs no
-// transcript spent, it counts those with a speech frame at or after
-// micLookback before end. A plain yes may commit only when there is exactly
-// one, it begins window after end, and the stream has frames over all of
-// [end, now]: it began by end, its messages kept coming with no pause
-// longer than micGap after end, and the last came within micGap before now.
-// A zero end counts every run not spent, and decides nothing.
-func (m *micOnset) judge(end, now time.Time, window time.Duration) micVerdict {
+// speechIn is how many runs have a speech frame in [from, to): a frame is
+// its 20 ms from its stamp. A run whose frames are no longer kept counts,
+// as the program cannot tell where it was.
+func (m *micSpeech) speechIn(from, to pageTime) int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	var v micVerdict
-	if len(m.offsets) > 0 {
-		from := end.Add(-micLookback)
-		for _, r := range m.runs {
-			if r.id <= m.spent || (!end.IsZero() && !m.stampLocked(r.last).Add(micFrameTime).After(from)) {
-				continue
-			}
-			if v.runs == 0 {
-				v.start = m.stampLocked(r.start)
-			}
-			v.runs++
+	n := 0
+	for _, r := range m.runs {
+		start, ok1 := m.stampLocked(r.start)
+		last, ok2 := m.stampLocked(r.last)
+		if !ok1 || !ok2 || start < to && last.add(micFrameTime) > from {
+			n++
 		}
 	}
-	switch {
-	case end.IsZero():
-	case len(m.offsets) == 0:
-		v.why = "no microphone audio came"
-	case m.fresh:
-		v.why = "no microphone audio came since Sami unmuted"
-	case m.stampLocked(m.k0).After(end):
-		v.why = "the microphone audio began after the end"
-	case end.Before(now.Add(-micKeep / 2)):
-		v.why = "the end is older than the microphone's history"
-	case now.Sub(m.arrived) > micGap:
-		v.why = fmt.Sprintf("no microphone audio came in the %d ms before the words", now.Sub(m.arrived).Milliseconds())
-	case m.gapAfterLocked(end):
-		v.why = fmt.Sprintf("the microphone audio paused for more than %d ms after the end", micGap.Milliseconds())
-	case v.runs == 0:
-		v.why = "no speech in the microphone audio near the end"
-	case v.runs > 1:
-		v.why = fmt.Sprintf("%d speech runs in the microphone audio near the end", v.runs)
-	case v.start.Before(end):
-		v.why = fmt.Sprintf("the speech began %d ms before the end", end.Sub(v.start).Milliseconds())
-	case v.start.Before(end.Add(window)):
-		v.early = true
-		v.why = fmt.Sprintf("the speech began %d ms after the end, inside the %d ms window", v.start.Sub(end).Milliseconds(), window.Milliseconds())
-	default:
-		v.ok = true
-	}
-	return v
+	return n
 }
 
-// gapAfterLocked reports whether the messages paused for more than micGap
-// in a pause that ended after end. m.mu is held.
-func (m *micOnset) gapAfterLocked(end time.Time) bool {
-	for _, g := range m.gaps {
-		if g.After(end) {
-			return true
+// gapIn is why the frames do not cover [from, to] with no pause longer
+// than micGap, or "": from from, to each stamped frame's 20 ms in turn,
+// to to. A frame with no stamp covers nothing.
+func (m *micSpeech) gapIn(from, to pageTime) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	at := from
+	for i := range m.stamps {
+		s := m.stamps[i]
+		if !s.ok {
+			continue
+		}
+		end := s.at.add(micFrameTime)
+		if end <= at {
+			continue
+		}
+		if d := s.at.sub(at); d > micGap {
+			return fmt.Sprintf("the microphone audio paused for %d ms after %.3f s", d.Milliseconds(), at.sec())
+		}
+		at = max(at, end)
+		if at >= to {
+			return ""
 		}
 	}
-	return false
+	return fmt.Sprintf("the microphone audio has no frame from %.3f s to %.3f s", at.sec(), to.sec())
 }
 
 // micLevel is pcm's RMS in dBFS, at least micFloorDB.
