@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 )
@@ -42,6 +43,27 @@ func TestTheMicrophonesReadTimeIsMarkedBeforeTheLightCheck(t *testing.T) {
 	}
 	if dst.marked.IsZero() || dst.marked.After(lightAt) {
 		t.Fatalf("the buffer was marked read at %v, after the light's read began at %v", dst.marked.Format(time.StampMicro), lightAt.Format(time.StampMicro))
+	}
+}
+
+// TestTheGateTimesNoBufferLaterThanItsRead fails if the capture gate passes
+// on a capture time later than now: a microphone that gave a buffer a time in
+// the future would time its words, and its audio for the voice, after they
+// were heard. The gate takes the time it read the buffer instead.
+func TestTheGateTimesNoBufferLaterThanItsRead(t *testing.T) {
+	runParallel(t)
+	capture := newCaptureGate(nil, nil, nil)
+	capture.checkLight = func() {}
+	dst := &readTimes{}
+	read := time.Now()
+	if _, err := audio.WriteCaptured(capture.Writer(dst), make([]byte, 320), read.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if dst.wrote.IsZero() {
+		t.Fatal("control: the gate did not pass the buffer on")
+	}
+	if dst.marked.Before(read) || dst.marked.After(dst.wrote) {
+		t.Fatalf("a buffer timed an hour from now was marked captured at %v, want its read, between %v and %v", dst.marked.Format(time.StampMicro), read.Format(time.StampMicro), dst.wrote.Format(time.StampMicro))
 	}
 }
 

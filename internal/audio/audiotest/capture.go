@@ -21,6 +21,7 @@ import (
 // buffers after it.
 type Capture struct {
 	rate, step, frames int
+	slow               int // millionths its clock runs slower than the system's (RunSlow)
 
 	mu      sync.Mutex
 	window  *[]int16
@@ -33,6 +34,13 @@ type Capture struct {
 // counts them step at a time.
 func NewCapture(rate, step, frames int) *Capture {
 	return &Capture{rate: rate, step: step, frames: frames}
+}
+
+// RunSlow makes c's clock run ppm millionths slower than the system's, as a
+// sound card's clock can: c then captures rate×(1−ppm/10⁶) frames each
+// second of the system's clock. Call it before Use.
+func (c *Capture) RunSlow(ppm int) {
+	c.slow = ppm
 }
 
 // Use makes each Mic that t opens from now on, until t ends, read from c
@@ -55,12 +63,23 @@ func (c *Capture) Captured(n int) time.Time {
 }
 
 func (c *Capture) duration(n int) time.Duration {
-	return time.Duration(n) * time.Second / time.Duration(c.rate)
+	if c.slow == 0 {
+		return time.Duration(n) * time.Second / time.Duration(c.rate)
+	}
+	return time.Duration(float64(n) * float64(time.Second) / c.slowRate())
+}
+
+// slowRate is how many frames c captures each second of the system's clock.
+func (c *Capture) slowRate() float64 {
+	return float64(c.rate) * (1 - float64(c.slow)/1e6)
 }
 
 // capturedLocked is how many frames c captured by now.
 func (c *Capture) capturedLocked(now time.Time) int {
-	return min(int(now.Sub(c.start)*time.Duration(c.rate)/time.Second), c.frames)
+	if c.slow == 0 {
+		return min(int(now.Sub(c.start)*time.Duration(c.rate)/time.Second), c.frames)
+	}
+	return min(int(float64(now.Sub(c.start))*c.slowRate()/float64(time.Second)), c.frames)
 }
 
 func (c *Capture) Start() error {

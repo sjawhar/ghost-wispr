@@ -206,3 +206,45 @@ func TestMicStreamTimesTheBuffersAfterAReopenByTheirCapture(t *testing.T) {
 		})
 	}
 }
+
+// TestMicStreamTimesTheBuffersOfASlowCaptureClockByTheirCapture fails if
+// Stream times a buffer earlier than its capture when the capture clock runs
+// slower than the system's, by less than 0.1%. Stream holds each buffer's
+// time to the buffer before plus a buffer's length and 0.1% more. Without
+// that 0.1%, each buffer of a clock 0.05% slow is timed at least 0.125 ms
+// earlier, against its capture, than the buffer before, and the times drift
+// earlier than the capture for as long as the Stream runs.
+func TestMicStreamTimesTheBuffersOfASlowCaptureClockByTheirCapture(t *testing.T) {
+	const (
+		frames  = 4000 // 250 ms at 16 kHz, as the unit's microphone reads
+		buffers = 16   // 4 s: 1.9 ms of drift without the 0.1%
+		near    = 5 * time.Millisecond
+	)
+	// One buffer more than the Stream reads: a stream that counts each frame
+	// shows, by the frames after a buffer, when its last was captured.
+	capture := audiotest.NewCapture(16000, 1, (buffers+1)*frames)
+	capture.RunSlow(500) // 0.05%
+	capture.Use(t)
+	mic, err := audio.NewMic("", 16000, frames)
+	if err != nil {
+		t.Fatalf("NewMic: %v", err)
+	}
+	t.Cleanup(func() { _ = mic.Close() })
+	if err := mic.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	times := streamBuffers(t, mic, buffers)
+	if took, want := capture.Captured(buffers*frames).Sub(capture.Captured(frames)), time.Duration(buffers-1)*(250*time.Millisecond+100*time.Microsecond); took < want {
+		t.Fatalf("control: the capture clock took %v for %d buffers, want at least %v (0.04%% slow)", took, buffers-1, want)
+	}
+	var offs []time.Duration
+	for i, at := range times {
+		captured := capture.Captured((i + 1) * frames)
+		off := at.Sub(captured)
+		offs = append(offs, off.Round(10*time.Microsecond))
+		if at.IsZero() || off < 0 || off > near {
+			t.Errorf("buffer %d timed %v after its last frame was captured, want 0 to %v", i, off, near)
+		}
+	}
+	t.Logf("each buffer timed after its last frame was captured by %v", offs)
+}

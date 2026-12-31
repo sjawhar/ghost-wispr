@@ -270,7 +270,10 @@ func (m *Mic) Reopen() error {
 // captured as late as its read. So a buffer that waited in the capture
 // stream, as each does while a write of the one before holds Stream up, is
 // timed by its capture, not by its read, whether the stream counts each frame
-// or only whole periods, and no buffer is timed later than its read.
+// or only whole periods: on a stream that counts only whole periods, to
+// within a look (micReadPoll), since it shows a period only at the look after
+// the period ends, and the first buffer of a Stream, with no buffer before
+// it, by the count alone. No buffer is timed later than its read.
 func (m *Mic) Stream(w io.Writer) error {
 	if m == nil {
 		return fmt.Errorf("microphone stream unavailable")
