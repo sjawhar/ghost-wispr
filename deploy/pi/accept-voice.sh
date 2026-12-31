@@ -6058,18 +6058,27 @@ clock_offset() {
 # hub. Its standard input is a pipe: a line the step writes there is one message to the voice, and
 # closing the pipe ends the agent.
 start_agent() {
-  local name=$1 fd deadline line session
+  local name=$1 fd held deadline line session
   local fifo="$work_dir/agent-$name.in" log="$work_dir/agent-$name.out"
   mkfifo "$fifo" || unknown "$step: cannot make $fifo, the pipe that carries $name's messages"
   : >"$log"
   # Opened for reading and writing, so neither end waits for the other: the agent's own open of it
-  # returns at once, and the step's close at the end of the step gives the agent the end of its input.
+  # returns at once. Its input ends only once no process holds a writer of the pipe, and a process
+  # that holds a copy of this descriptor holds one, as every process started after this does unless
+  # it closes it. So the agent's command closes each agent's input the step holds, its own and each
+  # one opened before it, and the step's close in stop_agents then ends the agent's input, in
+  # whichever order it stops the agents.
   exec {fd}<>"$fifo"
   agent_in[$name]=$fd
   agent_log[$name]=$log
   agent_read[$name]=0
-  unit_command agent-probe --envoy "$envoy_url" --listen --tell-to "$voice_session" --print \
-    --wait "$agent_wait_s" <"$fifo" >"$log" 2>"$work_dir/agent-$name.err" &
+  (
+    for held in "${agent_in[@]}"; do
+      exec {held}>&-
+    done
+    unit_command agent-probe --envoy "$envoy_url" --listen --tell-to "$voice_session" --print \
+      --wait "$agent_wait_s"
+  ) <"$fifo" >"$log" 2>"$work_dir/agent-$name.err" &
   agent_pid[$name]=$!
   deadline=$(($(now_ms) + event_timeout * 1000))
   while :; do
@@ -6725,8 +6734,8 @@ drive_delete() {
 }
 
 # stop_agents: end each test Envoy session, by closing its input, which its agent reads to its end,
-# and then by signal if it is still there: the step backgrounds unit_command, a function, so the
-# process it knows is a shell whose child is the agent.
+# and then by signal if it is still there after 5 s: the step backgrounds a subshell that runs
+# unit_command, so the process it knows is a shell whose child is the agent.
 # shellcheck disable=SC2329 # join_cleanup calls it, from the EXIT trap.
 stop_agents() {
   local name fd deadline

@@ -1922,7 +1922,9 @@ def pointer_round(agent):
 def join_probe(args):
     """The test Envoy session of the agent-join step (ghost-wispr agent-probe --listen): it
     registers, sends each line of its standard input to the voice, and prints every message it
-    receives, which are the pointers the unit's rounds send it. It ends at the end of its input.
+    receives, which are the pointers the unit's rounds send it. It ends at the end of its input, and
+    logs how it ended in probe-ends.log, with the time on now_ms's clock: "input" at the end of its
+    input, "signal N" when signal N ended it, "wait" when its --wait or the test ran out first.
     join-probe-dies: it prints a message it received, holding a line of the meeting as a body the
     step is there to catch would, and ends before it registers; the step then says why it ended,
     and what it says must hold no word of the meeting."""
@@ -1951,6 +1953,11 @@ def join_probe(args):
                           "text": 'Room quote: "reading 1 of the acceptance test text in the room"'}), flush=True)
         return 1
     emit("registered", session=agent)
+
+    def signalled(number, _frame):
+        log_to("probe-ends.log", "%s signal %d %d" % (agent, number, now_ms()))
+        os._exit(128 + number)
+    signal.signal(signal.SIGTERM, signalled)
     voice = db_row("voice_envoy_session_id")
     wait = int(args[args.index("--wait") + 1]) if "--wait" in args else 120
     deadline = now_ms() + wait * 1000
@@ -1959,6 +1966,7 @@ def join_probe(args):
         if select.select([sys.stdin], [], [], 0.05)[0]:
             line = sys.stdin.readline()
             if line == "":
+                log_to("probe-ends.log", "%s input %d" % (agent, now_ms()))
                 return 0
             if line.strip():
                 join_message(agent, line.strip())
@@ -1966,6 +1974,7 @@ def join_probe(args):
         for body in pointer_round(agent):
             messages += 1
             emit("received", **{"from": voice, "event": "pointer-%s-%d" % (agent, messages), "text": body})
+    log_to("probe-ends.log", "%s wait %d" % (agent, now_ms()))
     return 0
 
 
@@ -8204,7 +8213,7 @@ pointer_ms() {
 }
 
 check_agent_join_cases() {
-  local name what measured gap
+  local name what measured gap ends signalled stop_gap
   expect_rc join 0
   expect_line join 'PASS: agent-join: test Envoy session A registered with the hub as probe-session-1'
   expect_line join 'PASS: agent-join: test Envoy session B registered with the hub as probe-session-2'
@@ -8254,6 +8263,25 @@ check_agent_join_cases() {
       || check_failed "join: no range was read with $name as its reader: $(tr '\n' '|' <"$root/join/state/segment-reads.log" 2>/dev/null)"
   done
   [[ -s $root/join/state/deleted-text.log ]] || check_failed 'join: the step deleted no line'"'"'s words'
+  # stop_agents ends each test Envoy session by closing its input, and signals one only if it is
+  # still there 5 s later. The fake probe logs how each ended (probe-ends.log): each must end by the
+  # end of its input, which comes once no process but the step holds a writer of its pipe, so an
+  # agent whose input another process holds open is signalled after 5 s instead. The step stops
+  # them one after the other, so the later end comes within the step's 5 s for it after the other.
+  ends=$(awk '{ print $1, $2 }' "$root/join/state/probe-ends.log" 2>/dev/null | sort | paste -sd ' ' -)
+  [[ $ends == 'probe-session-1 input probe-session-2 input' ]] \
+    || check_failed "join: stop_agents ended the test Envoy sessions so: ${ends:-nothing logged}; want each by the end of its input, with no signal"
+  stop_gap=$(awk '$2 == "input" { t[++n] = $3 } END { if (n == 2) print (t[2] > t[1] ? t[2] - t[1] : t[1] - t[2]) }' "$root/join/state/probe-ends.log" 2>/dev/null)
+  [[ -z $stop_gap ]] || ((stop_gap < 5000)) \
+    || check_failed "join: the second test Envoy session ended $stop_gap ms after the first, not within the 5 s stop_agents waits for it"
+  # No case ends a test Envoy session by a signal, the cases that end early, through join_cleanup,
+  # too.
+  for ends in "$root"/join/state/probe-ends.log "$root"/join-*/state/probe-ends.log; do
+    [[ -f $ends ]] || continue
+    name=${ends#"$root"/}
+    signalled=$(awk '$2 == "signal" { print $1, "signal", $3 }' "$ends" | paste -sd ',' -)
+    [[ -z $signalled ]] || check_failed "${name%%/*}: stop_agents ended a test Envoy session by a signal: $signalled"
+  done
   # The negative control of c-join-pi: a unit that sends no pointer in a window the person read in
   # fails, and names the window, the lines the unit stored in it and the meeting. join-no-pointer
   # stops after each agent's first pointer, so the step's wait for A's pointer before its LEAVE
