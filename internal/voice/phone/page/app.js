@@ -102,10 +102,15 @@ function showQueue(rows) {
     const d = document.createElement("div");
     d.className = "row " + r.state;
     const s = document.createElement("span");
-    const left = r.state === "queued" ? " (sends in " + Math.ceil(r.left_ms / 1000) + " s)" : "";
-    s.textContent = r.state + left + ": " + r.summary + " on " + r.title;
-    d.append(s);
+    let what = r.state;
     if (r.state === "queued") {
+      what = "queued (sends in " + Math.ceil(r.left_ms / 1000) + " s)";
+    } else if (r.state === "proposed") {
+      what = r.waits === "yes" ? "waiting for your yes" : "waiting until you hear it";
+    }
+    s.textContent = what + ": " + r.summary + " on " + r.title;
+    d.append(s);
+    if (r.state === "queued" || r.state === "proposed") {
       const b = document.createElement("button");
       b.textContent = "Undo";
       b.onclick = () => send({ type: "undo", act: r.act });

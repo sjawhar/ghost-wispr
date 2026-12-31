@@ -131,14 +131,29 @@ func (s *propStandIn) sentMessages() []string {
 // functions share one audit log.
 func propCall(t *testing.T, h http.Handler, wait time.Duration) (*Call, *fakeConv, *Functions) {
 	t.Helper()
+	return propCallMode(t, h, PostConfirm, wait)
+}
+
+// testFunctionsMode is the functions of Dispatch h in post mode mode, with
+// the queue's wait wait.
+func testFunctionsMode(t *testing.T, h http.Handler, mode PostMode, wait time.Duration) *Functions {
+	t.Helper()
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 	audit, err := OpenAudit("", t.Logf)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := NewFunctions(FunctionsConfig{Dispatch: NewDispatch(srv.URL, "token", nil), Audit: audit, QueueWait: wait, Logf: t.Logf})
+	f := NewFunctions(FunctionsConfig{Dispatch: NewDispatch(srv.URL, "token", nil), Audit: audit, QueueWait: wait, Mode: mode, Logf: t.Logf})
 	t.Cleanup(f.Close)
+	return f
+}
+
+// propCallMode is propCall in post mode mode.
+func propCallMode(t *testing.T, h http.Handler, mode PostMode, wait time.Duration) (*Call, *fakeConv, *Functions) {
+	t.Helper()
+	f := testFunctionsMode(t, h, mode, wait)
+	audit := f.cfg.Audit
 	conv := newFakeConv()
 	c, err := StartCall(context.Background(), &CallConfig{Voice: &fakeVoice{conv: conv}, Functions: f, Audit: audit,
 		Send: func(bool, []byte) error { return nil }, SessionID: "test", Logf: t.Logf})
@@ -190,6 +205,25 @@ func propHalves(sentence string) (first, rest string) {
 		return sentence, ""
 	}
 	return sentence[:i], sentence[i:]
+}
+
+// propYes has Sami hear proposal r to its end and then say a plain yes to
+// it, as a call takes them, for a proposal made with no conversation
+// (run), and fails the test if that commits nothing.
+func propYes(t *testing.T, f *Functions, r tools.Result) {
+	t.Helper()
+	id := actOf(r)
+	f.proposalHeard("", id, time.Now())
+	if _, committed := f.replyTo("", id, "Yes.", time.Now().Add(time.Millisecond), true, false); committed == "" {
+		t.Fatalf("a yes to the heard proposal %q committed nothing: %s", id, r.Output)
+	}
+}
+
+// propActs is how many writes f holds, from their proposals on.
+func propActs(f *Functions) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.acts)
 }
 
 // propStr is an edit time posted, or "none".
@@ -528,7 +562,7 @@ func TestUndoOfTheLastOneNeverReachesAnOlderWrite(t *testing.T) {
 	propSay(conv, 1, propSentence(rc))
 	propUtter(t, c, conv, "Yes.")
 	waitFor(t, "the comment", func() bool { return len(s.sentComments()) == 1 })
-	waitFor(t, "the comment's outcome", func() bool { return propSentence(rc) == "" || conv.told("was sent") > 0 })
+	waitFor(t, "the comment's outcome", func() bool { return propSentence(rc) == "" || conv.told("was sent to Dispatch") > 0 })
 	propUtter(t, c, conv, "Answer the billing exporter rollout with option one.")
 	conv.call("c3", "answer_ask", `{"ask":"a1","option":"1"}`)
 	ra := conv.answer(t, "c3")
@@ -536,7 +570,7 @@ func TestUndoOfTheLastOneNeverReachesAnOlderWrite(t *testing.T) {
 	propSay(conv, 2, propSentence(ra))
 	propUtter(t, c, conv, "Yes.")
 	waitFor(t, "the answer to go out", func() bool { return f.ActState(answer) == StateSent })
-	waitFor(t, "the answer's outcome", func() bool { return propSentence(ra) == "" || conv.told("was sent") > 1 })
+	waitFor(t, "the answer's outcome", func() bool { return propSentence(ra) == "" || conv.told("was sent to Dispatch") > 1 })
 
 	propUtter(t, c, conv, "Undo the last one.")
 	conv.call("u1", "undo", `{}`)
@@ -597,4 +631,109 @@ func TestAClaimNamesTheAskItsWriteWasOn(t *testing.T) {
 	if why, _ := c.falseClaim("I approved the release checklist.", unknown); !strings.Contains(why, "may or may not") {
 		t.Errorf("control: the correction for an unknown outcome = %q; want it to say it may or may not have reached Dispatch", why)
 	}
+}
+
+// TestPostModeParsing fails if POST_MODE unset is not confirm mode, if
+// either mode's name is not read whatever its case and spaces, or if any
+// other value is taken instead of refused at startup.
+func TestPostModeParsing(t *testing.T) {
+	for in, want := range map[string]PostMode{"": PostConfirm, "confirm": PostConfirm, " At-Once ": PostAtOnce} {
+		if got, err := ParsePostMode(in); err != nil || got != want {
+			t.Errorf("ParsePostMode(%q) = %v, %v; want %v", in, got, err, want)
+		}
+	}
+	if _, err := ParsePostMode("later"); err == nil {
+		t.Error("ParsePostMode(\"later\") was taken; want an error")
+	}
+	if PostAtOnce.String() != "at-once" || PostConfirm.String() != "confirm" {
+		t.Errorf("the modes print as %q and %q; want their POST_MODE names", PostConfirm, PostAtOnce)
+	}
+	if f := testFunctions(t, newStandIn()); f.Mode() != PostConfirm {
+		t.Errorf("the functions with no mode set are in %s mode; want confirm", f.Mode())
+	}
+}
+
+// TestAtOnceSendsOnlyWhatSamiHeardUnlessHeSaysUndo fails if, in at-once
+// mode, a write leaves before the undo time after Sami heard its proposal
+// to its end has passed, leaves twice, leaves after he said undo inside
+// that time, or leaves when he never heard its proposal; or if its mark
+// says he confirmed it. The control: the proposal heard, and nothing
+// said, sends it once, marked as not confirmed.
+func TestAtOnceSendsOnlyWhatSamiHeardUnlessHeSaysUndo(t *testing.T) {
+	const wait = time.Second
+	propose := func(t *testing.T) (c *Call, conv *fakeConv, f *Functions, s *propStandIn, sentence string) {
+		t.Helper()
+		s = newPropStandIn()
+		c, conv, f = propCallMode(t, s, PostAtOnce, wait)
+		conv.call("c1", "inbox", `{}`)
+		conv.answer(t, "c1")
+		propUtter(t, c, conv, "Answer the nightly rollout checklist with option two.")
+		conv.call("c2", "answer_ask", `{"ask":"a2","option":"2"}`)
+		sentence = propSentence(conv.answer(t, "c2"))
+		if !strings.Contains(sentence, "Say undo within one second") {
+			t.Fatalf("the proposal %q does not tell Sami how long he has to say undo", sentence)
+		}
+		return c, conv, f, s, sentence
+	}
+	t.Run("heard, then nothing said", func(t *testing.T) {
+		t.Parallel()
+		_, conv, _, s, sentence := propose(t)
+		propSay(conv, 1, sentence)
+		time.Sleep(wait / 2)
+		if got := s.answers(); len(got) != 0 {
+			t.Fatalf("the write left %v after Sami heard it, before its undo time of %v passed: %+v", wait/2, wait, got)
+		}
+		waitFor(t, "the write to leave once its undo time passed", func() bool { return len(s.answers()) > 0 })
+		time.Sleep(300 * time.Millisecond)
+		got := s.answers()
+		if len(got) != 1 || got[0].Ask != "ask-nightly" || len(got[0].Selected) != 1 || got[0].Selected[0] != "Deploy production" ||
+			got[0].Text != "(Sami, by voice, not confirmed)" {
+			t.Errorf("control: Dispatch was sent %+v; want Deploy production once, marked as not confirmed", got)
+		}
+	})
+	t.Run("undo inside the undo time", func(t *testing.T) {
+		t.Parallel()
+		c, conv, _, s, sentence := propose(t)
+		propSay(conv, 1, sentence)
+		propUtter(t, c, conv, "Undo.")
+		conv.call("u1", "undo", `{}`)
+		if r := conv.answer(t, "u1"); r.Status != tools.StatusOK || !strings.Contains(r.Output, "nothing was sent") {
+			t.Fatalf("undo inside the undo time = %+v; want the write cancelled", r)
+		}
+		time.Sleep(wait + 500*time.Millisecond)
+		if got := s.answers(); len(got) != 0 {
+			t.Fatalf("a write Sami took back inside its undo time was sent: %+v", got)
+		}
+	})
+	t.Run("never heard", func(t *testing.T) {
+		t.Parallel()
+		_, _, _, s, _ := propose(t)
+		time.Sleep(2 * wait)
+		if got := s.answers(); len(got) != 0 {
+			t.Fatalf("a write whose proposal Sami never heard was sent: %+v", got)
+		}
+	})
+	t.Run("the voice's turn ended unheard", func(t *testing.T) {
+		t.Parallel()
+		c, conv, f, s, sentence := propose(t)
+		notes := make(chan Note, 8)
+		defer f.Listen(func(n *Note) { notes <- *n })()
+		conv.events <- voice.TalkEvent{Kind: voice.SpeechStarted, Speech: 1}
+		conv.events <- voice.TalkEvent{Kind: voice.Said, Speech: 1, Fragment: "u1", Text: sentence}
+		conv.events <- voice.TalkEvent{Kind: voice.Delivered, Speech: 1, Fragments: []string{"u1"}, Outcome: voice.OutcomeHeld}
+		conv.events <- voice.TalkEvent{Kind: voice.SpeechEnded, Speech: 1}
+		propUtter(t, c, conv, "What?")
+		select {
+		case n := <-notes:
+			if n.Kind != StateFailed || !strings.Contains(n.Text, "not sent") {
+				t.Errorf("the note is %+v; want a failure: the proposal was not sent", n)
+			}
+		case <-time.After(3 * time.Second):
+			t.Error("no failure note: Sami was never told the proposal he did not hear was dropped")
+		}
+		time.Sleep(2 * wait)
+		if got := s.answers(); len(got) != 0 {
+			t.Fatalf("a write whose proposal Sami heard only in part was sent: %+v", got)
+		}
+	})
 }

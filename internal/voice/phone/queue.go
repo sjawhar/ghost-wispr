@@ -11,11 +11,13 @@ import (
 	"github.com/google/uuid"
 )
 
-// QueueWait is how long an answer, an approval or a decline waits before it
-// leaves. Dispatch cannot take any of the three back (an answer can only be
-// replaced, a replaced approval is 409 ASK_APPROVAL_REVIEW, and no route
-// reopens a declined ask), so "undo" in this time cancels it before anything
-// is sent (design v3, "Departures from INFRA-4592", 2).
+// QueueWait is how long a write waits in at-once mode (PostAtOnce) after
+// Sami heard its proposal to its end. Dispatch cannot take an answer, an
+// approval or a decline back (an answer can only be replaced, a replaced
+// approval is 409 ASK_APPROVAL_REVIEW, and no route reopens a declined
+// ask), so "undo" in this time cancels it before anything is sent (design
+// v3, "Departures from INFRA-4592", 2). In confirm mode Sami's yes sends
+// a write at once: the yes is his consent.
 const QueueWait = 8 * time.Second
 
 // queueSendWait bounds one send.
@@ -33,28 +35,23 @@ const (
 	StateUnknown = "unknown"
 )
 
-// Pending is one queued write: an answer, an approval or a decline, bound
-// when it was queued to its ask and to what it sends.
+// Pending is one write the queue holds, bound when it was proposed to its
+// target and to what it sends.
 type Pending struct {
-	Act     string // q1, q2, … in the order queued
-	Kind    string // the function that queued it
+	Act     string // its act (w1, …), or q1, q2, … in the order queued
+	Kind    string // the function that proposed it
 	AskID   string
-	Title   string // the ask's issue title
+	Title   string // the target's issue title
 	Summary string // what it sends, in words
-	Call    string // the function call that queued it
+	Call    string // the function call that proposed it
 	At      time.Time
-	// Due is when it is sent: QueueWait after the voice finished the speech
-	// that told Sami of it (Arm), or the fallback after At, or, while that
-	// speech still holds it then, one QueueWait after the fallback.
+	// Due is when it is sent: the wait Add was given after it was added.
 	Due   time.Time
 	State string
 	Err   error
 	send  func(context.Context) error
 	timer stopper
-	gen   int  // the timer's generation: a timer of an older one does nothing
-	armed bool // Arm started its wait: it is never started again
-	held  bool // a speech that tells of it plays (Hold): the fallback waits
-	late  bool // the fallback came while held: it fires on Release, or one QueueWait later
+	gen   int // the timer's generation: a timer of an older one does nothing
 	key   string
 }
 
@@ -65,14 +62,11 @@ var errNotSent = errors.New("not sent")
 // ErrQueueClosed is Add's refusal once Flush has begun: the program stops.
 var ErrQueueClosed = errors.New("the voice is stopping, so no write is queued now")
 
-// ErrCallCancelled is Add's refusal for a call the engine cancelled.
-var ErrCallCancelled = errors.New("the call was cancelled before its write was queued")
-
 // stopper stops a timer: time.Timer, or a test's.
 type stopper interface{ Stop() bool }
 
-// Queue holds answers, approvals and declines for QueueWait before it sends
-// each one, once.
+// Queue holds each write committed for the wait it was given, then sends
+// it, once.
 type Queue struct {
 	mu    sync.Mutex
 	wait  time.Duration
@@ -103,114 +97,38 @@ func NewQueue(wait time.Duration, done func(*Pending)) *Queue {
 // Wait is how long a queued write waits.
 func (q *Queue) Wait() time.Duration { return q.wait }
 
-// fallback is how long a queued write waits for the speech that tells Sami
-// of it: two and a half times the wait (20 s for 8 s) after it was queued,
-// for a voice that never says it.
-func (q *Queue) fallback() time.Duration { return q.wait * 5 / 2 }
-
 // startTimer times p to fire after d, in a new generation. q.mu is held.
-func (q *Queue) startTimer(p *Pending, d time.Duration, fallback bool) {
+func (q *Queue) startTimer(p *Pending, d time.Duration) {
 	p.gen++
 	gen := p.gen
 	p.Due = q.now().Add(d)
-	p.timer = q.after(d, func() { q.fire(p, gen, fallback) })
+	p.timer = q.after(d, func() { q.fire(p, gen) })
 }
 
-// Add queues send and returns what was queued. admit, when set, runs under
-// the queue's lock with the new act's name and refuses it by returning
-// false (the call was cancelled), so a cancel is never lost between its
-// check and the queueing. send runs once: QueueWait after the speech that
-// tells Sami of it ends (Arm), or the fallback after Add, unless Undo
+// Add queues send as write act (q1, q2, … when act is "") and returns what
+// was queued. send runs once, wait after Add (at once for 0), unless Undo
 // cancels it before. After Flush has begun, Add refuses.
-func (q *Queue) Add(kind, askID, title, summary, call string, admit func(act string) bool, send func(context.Context) error) (Pending, error) {
+func (q *Queue) Add(act, kind, askID, title, summary, call string, wait time.Duration, send func(context.Context) error) (Pending, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.closed {
 		return Pending{}, ErrQueueClosed
 	}
-	act := "q" + strconv.Itoa(q.n+1)
-	if admit != nil && !admit(act) {
-		return Pending{}, ErrCallCancelled
-	}
 	q.n++
+	if act == "" {
+		act = "q" + strconv.Itoa(q.n)
+	}
 	p := &Pending{Act: act, Kind: kind, AskID: askID, Title: title, Summary: summary, Call: call, At: q.now(),
 		State: StateQueued, send: send, key: uuid.NewString()}
 	q.items = append(q.items, p)
-	q.startTimer(p, q.fallback(), true)
+	q.startTimer(p, max(wait, 0))
 	return *p, nil
 }
 
-// find is the item act. q.mu is held.
-func (q *Queue) find(act string) *Pending {
-	for _, item := range q.items {
-		if item.Act == act {
-			return item
-		}
-	}
-	return nil
-}
-
-// Arm starts act's QueueWait now, when Sami has heard to its end the
-// speech that tells him of it (its receipt), once: a later speech never
-// starts it again. The wait is the whole QueueWait even past the fallback,
-// as long as the fallback has not sent it. A write sent, being sent or
-// cancelled is left as it is.
-func (q *Queue) Arm(act string) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	p := q.find(act)
-	if p == nil || p.State != StateQueued || p.armed {
-		return
-	}
-	if !p.timer.Stop() && !p.late {
-		return // the fallback fired: the send is on its way
-	}
-	p.armed, p.held, p.late = true, false, false
-	q.startTimer(p, q.wait, false)
-}
-
-// Hold keeps act's fallback from sending it while a speech that tells Sami
-// of it plays: a fallback that comes meanwhile waits for Release, Arm, or
-// one more QueueWait (fire), whichever comes first.
-func (q *Queue) Hold(act string) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if p := q.find(act); p != nil && p.State == StateQueued && !p.armed {
-		p.held = true
-	}
-}
-
-// Release ends Hold: the speech was cut, ended with no word of its
-// delivery, or the call ended. A fallback that came meanwhile sends it now.
-func (q *Queue) Release(act string) {
-	q.mu.Lock()
-	p := q.find(act)
-	if p == nil || !p.held {
-		q.mu.Unlock()
-		return
-	}
-	p.held = false
-	late, gen := p.late, p.gen
-	q.mu.Unlock()
-	if late {
-		go q.fire(p, gen, false)
-	}
-}
-
-// fire sends p, once, if its timer of generation gen is still its own. A
-// fallback that comes while a speech that tells of it plays (Hold) waits
-// for Release or Arm, but for one QueueWait at most: an engine that says
-// the receipt and then never says whether it was heard holds no write past
-// the fallback and one wait (28 s for 8 s) after it was queued.
-func (q *Queue) fire(p *Pending, gen int, fallback bool) {
+// fire sends p, once, if its timer of generation gen is still its own.
+func (q *Queue) fire(p *Pending, gen int) {
 	q.mu.Lock()
 	if p.State != StateQueued || gen != p.gen {
-		q.mu.Unlock()
-		return
-	}
-	if fallback && p.held {
-		p.late = true
-		q.startTimer(p, q.wait, false)
 		q.mu.Unlock()
 		return
 	}
@@ -328,11 +246,11 @@ func (q *Queue) Items() []Pending {
 // flushWaitAll bounds Flush's wait for the sends in flight.
 const flushWaitAll = queueSendWait + 2*time.Second
 
-// Flush sends every write still queued now, as at shutdown: Sami was told
-// each would be sent, and only his undo cancels one. It returns when every
-// send has ended, its own and those a timer already started, or after
-// flushWaitAll. Add refuses from its start: admission is closed before the
-// queue drains.
+// Flush sends every write still queued now, as at shutdown: in at-once
+// mode Sami was told each would be sent, and only his undo cancels one; in
+// confirm mode he said yes to it. It returns when every send has ended,
+// its own and those a timer already started, or after flushWaitAll. Add
+// refuses from its start: admission is closed before the queue drains.
 func (q *Queue) Flush() {
 	q.mu.Lock()
 	q.closed = true
@@ -342,12 +260,7 @@ func (q *Queue) Flush() {
 	}
 	var all []due
 	for _, item := range q.items {
-		if item.State != StateQueued {
-			continue
-		}
-		// A speech that tells of it no longer holds it: the program stops.
-		item.held = false
-		if item.timer.Stop() || item.late {
+		if item.State == StateQueued && item.timer.Stop() {
 			all = append(all, due{item, item.gen})
 		}
 	}
@@ -357,7 +270,7 @@ func (q *Queue) Flush() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			q.fire(d.p, d.gen, false)
+			q.fire(d.p, d.gen)
 		}()
 	}
 	wg.Wait()

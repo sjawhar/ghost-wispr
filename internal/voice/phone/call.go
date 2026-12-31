@@ -10,9 +10,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"maps"
-	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -56,51 +54,22 @@ const noWrite = "No write without Sami's own words since the last program note: 
 // noWriteSay is what the voice is told to do after noWrite.
 const noWriteSay = "Nothing was written. Ask Sami what he wants, and act when he says so."
 
-// keepConfirmed is how many speeches Sami heard to their end are kept, for
-// the proposal a "yes" agrees to.
-const keepConfirmed = 10
-
 // announceWordTime is how long the page takes to speak one word of an
 // announcement: the echo check holds its text that long.
 const announceWordTime = 400 * time.Millisecond
 
-// receiptMark is what a receipt says besides what it names: that the write
-// is queued, waits, or can be undone. Such a word never makes a receipt by
-// itself ("the CI job took twelve seconds").
-var receiptMark = regexp.MustCompile(`\b(?:queued|will wait|seconds|undo)\b`)
-
-// receiptGeneric are words every receipt says (receiptText): they name no
-// write, so they never count among its distinctive words.
-var receiptGeneric = map[string]bool{"queued": true, "queue": true, "leaves": true, "leave": true, "seconds": true,
-	"unless": true, "undo": true, "few": true, "six": true, "seven": true, "eight": true, "nine": true, "ten": true}
-
-// receiptGrace is how long a receipt still holds its write after the speech
-// that says it ended, for the engine's word whether Sami heard it to its
-// end: an engine decides a speech's last words once their samples have
-// played, within a second or two of its end. A speech that ended with no
-// such word holds it no longer (Release).
-const receiptGrace = 3 * time.Second
-
-// What receiptHeard found of a receipt.
-const (
-	receiptPending = iota // a word of it is still to be decided
-	receiptWhole          // Sami heard it to its end
-	receiptCut            // he did not: cut, held back, or it may not have played
-)
-
-// titleKey is an issue's key in a title ("ABC-12"): an id the voice never
-// says, so a receipt leaves it out.
-var titleKey = regexp.MustCompile(`\b[A-Z][A-Z0-9]*-[0-9]+\b`)
-
-// emptyBrackets are what a title keeps of "(ABC-12)" without its key.
-var emptyBrackets = regexp.MustCompile(`\(\s*\)|\[\s*\]`)
-
-// turnAct is a write made in Sami's current turn: the act it made (q1, c1,
-// m1), the function, the ask it acted on, and for a write whose outcome is
-// settled in its result (one that failed, an undo), that outcome.
+// turnAct is a write proposed in Sami's current turn, or committed by his
+// yes: its act (w1, …), its kind (the function that proposed it), the ask
+// it is on, the asks it is on (for a comment those on its issue, for a
+// message those its session wrote), and a settled outcome, when one is
+// given instead of the act's own state.
 type turnAct struct {
 	act, kind, ask, state string
+	asks                  []string
 }
+
+// on reports whether a is a write on ask.
+func (a *turnAct) on(ask string) bool { return a.ask == ask || slices.Contains(a.asks, ask) }
 
 // CallConfig is what one call uses.
 type CallConfig struct {
@@ -128,8 +97,6 @@ type Call struct {
 	done    chan struct{}
 	remove  func()
 	logf    func(string, ...any)
-	// grace is receiptGrace: tests shorten it.
-	grace time.Duration
 	// engineCuts is set for an engine that cuts its own speech when Sami
 	// talks over it, and then reports the speech playing unknown:
 	// Deepgram's UserStartedSpeaking. GPT-Live cuts only for the call
@@ -146,7 +113,8 @@ type Call struct {
 	speech     uint64
 	cutSpeech  uint64
 	inFlight   int // write calls running
-	// turnActs is each write made since Sami's last words.
+	// turnActs is each write proposed since Sami's last words, or committed
+	// by them.
 	turnActs    []turnAct
 	speechText  map[uint64]string    // what each speech said so far
 	speechFirst map[uint64]time.Time // when each speech's first words came
@@ -161,22 +129,10 @@ type Call struct {
 	speechStarted map[uint64]bool
 	speechEnd     map[uint64]time.Time
 	cutAt         map[uint64]time.Time
-	// receipts is, for each speech, the queued writes whose receipt it says
-	// (receiptText), held (Queue.Hold) until Sami has heard the receipt to
-	// its end (Arm), or it is cut or ends unheard (Release).
-	receipts map[uint64][]string
-	// confirmed is each recent speech Sami heard to its end, with when its
-	// last words came: the last one before his words is what a "yes" says
-	// yes to.
-	confirmed []saidAt
-	// presented is the ask the voice last presented to Sami (read_ask, or a
-	// speech that names it), and when.
-	presented   string
-	presentedAt time.Time
-	flagged     map[uint64]bool      // speeches the claim check flagged
-	skipped     map[uint64]bool      // speeches not checked while a write ran
-	fragments   map[string]string    // fragment to text, until delivered
-	fragmentAt  map[string]time.Time // when each fragment's words came, until delivered
+	flagged       map[uint64]bool      // speeches the claim check flagged
+	skipped       map[uint64]bool      // speeches not checked while a write ran
+	fragments     map[string]string    // fragment to text, until delivered
+	fragmentAt    map[string]time.Time // when each fragment's words came, until delivered
 	// recentSaid is what the page itself said (Announced), until when.
 	recentSaid  []saidAt
 	lastHeardAt time.Time
@@ -190,9 +146,8 @@ type Call struct {
 }
 
 type saidAt struct {
-	text   string
-	at     time.Time
-	speech uint64
+	text string
+	at   time.Time
 }
 
 // saidFrag is one fragment of a speech: its key, its text, and when it came.
@@ -226,13 +181,16 @@ type queueRow struct {
 	Summary string `json:"summary"`
 	State   string `json:"state"`
 	LeftMS  int64  `json:"left_ms"`
+	// Waits is what a proposal waits for: "heard", Sami hearing it to its
+	// end, or "yes", his yes (confirm mode).
+	Waits string `json:"waits,omitempty"`
 }
 
 // StartCall opens the voice's conversation for a call.
 func StartCall(ctx context.Context, cfg *CallConfig) (*Call, error) {
-	c := &Call{cfg: *cfg, mic: make(chan audio.Frame, micQueue), done: make(chan struct{}), grace: receiptGrace,
+	c := &Call{cfg: *cfg, mic: make(chan audio.Frame, micQueue), done: make(chan struct{}),
 		engineCuts: cfg.Voice.Engine() == config.VoiceEngineDGAgent,
-		speechText: map[uint64]string{}, speechFirst: map[uint64]time.Time{}, speechLast: map[uint64]time.Time{}, receipts: map[uint64][]string{},
+		speechText: map[uint64]string{}, speechFirst: map[uint64]time.Time{}, speechLast: map[uint64]time.Time{},
 		speechFrags: map[uint64][]saidFrag{}, fragOutcome: map[string]voice.Outcome{},
 		speechStarted: map[uint64]bool{}, speechEnd: map[uint64]time.Time{}, cutAt: map[uint64]time.Time{},
 		flagged: map[uint64]bool{}, skipped: map[uint64]bool{}, fragments: map[string]string{}, fragmentAt: map[string]time.Time{}, logf: cfg.Logf}
@@ -322,22 +280,32 @@ func (c *Call) Mute(on bool) {
 	}
 }
 
-// Undo cancels a queued write from the page's button, and tells the voice.
+// Undo drops the pending proposal, or cancels a write in its undo time,
+// from the page's button, and tells the voice.
 func (c *Call) Undo(act string) {
-	p, err := c.cfg.Functions.Queue().Undo(act)
+	p, err := c.cfg.Functions.PageUndo(act)
 	if err != nil {
 		c.page(&pageMessage{Type: "warning", Text: err.Error()})
 		return
 	}
 	c.cfg.Audit.Write("", "undone", map[string]any{"act": p.Act, "kind": p.Kind, "ask": p.AskID, "title": p.Title, "by": "page"})
-	c.context("Sami pressed undo on the screen: the queued " + p.Summary + " on " + p.Title + " was cancelled and nothing was sent.")
+	c.context("Sami pressed undo on the screen: the " + p.Summary + " on " + p.Title + " was dropped and nothing was sent.")
 	c.sendQueue()
 }
 
+// context gives the engine a note from the program: words Sami did not
+// say, which a write must not follow without his (writeAllowed).
 func (c *Call) context(text string) {
 	c.mu.Lock()
 	c.lastNoteAt = time.Now()
 	c.mu.Unlock()
+	c.tell(text)
+}
+
+// tell gives the engine words from the program about Sami's answer to a
+// proposal: they follow his words, and do not count as a note that his
+// next request must come after (context).
+func (c *Call) tell(text string) {
 	ctx, cancel := context.WithTimeout(c.ctx, answerWait)
 	defer cancel()
 	if err := c.conv.Context(ctx, text); err != nil {
@@ -383,19 +351,14 @@ func (c *Call) events() {
 			}
 			c.cfg.Audit.Write("", "speech_started", fields)
 		case voice.SpeechEnded:
-			// A queued write's undo time starts when Sami has heard the
-			// words that tell him of it (onDelivered), not here: a speech
-			// can end cut, or end before the receipt is said. A receipt
-			// it said holds its write receiptGrace more at most, for the
-			// engine's word on its delivery (endReceipts).
+			// A proposal counts as heard when the engine confirms the
+			// fragment holding its last words (onDelivered), not here: a
+			// speech can end cut, or end before the proposal is said.
 			c.mu.Lock()
 			c.speaking = false
 			c.speechEnd[e.Speech] = time.Now()
 			c.pruneLocked(e.Speech)
-			grace := c.grace
 			c.mu.Unlock()
-			ended := e.Speech
-			time.AfterFunc(grace, func() { c.endReceipts(ended) })
 			off := false
 			c.page(&pageMessage{Type: "state", Speaking: &off, Speech: e.Speech})
 		case voice.Call:
@@ -408,17 +371,17 @@ func (c *Call) events() {
 				continue
 			}
 			// A worker the functions count: shutdown waits for it before it
-			// sends the queue.
+			// drops the proposal and sends the queue.
 			if !c.cfg.Functions.Go(func() { c.runCall(&call) }) {
 				r := c.fc.Refuse(&call, "The voice is stopping: nothing was run.", "Tell Sami the voice is stopping and nothing was done.")
 				go c.answer(&call, r)
 			}
 		case voice.Cancelled:
-			// A write the call queued before the cancel came is undone: the
-			// engine takes no answer of a call it withdrew.
+			// A write the call proposed before the cancel came is taken
+			// back: the engine takes no answer of a call it withdrew.
 			if p, ok := c.fc.Cancel(e.CallID); ok {
 				c.sendQueue()
-				go c.context("Program note: a function call was withdrawn, so the queued " + p.Summary + " on " + p.Title + " was cancelled and nothing was sent.")
+				go c.context("Program note: a function call was withdrawn, so the " + p.Summary + " on " + p.Title + " was dropped and nothing was sent.")
 			}
 			c.page(&pageMessage{Type: "cancelled", ID: e.CallID})
 		case voice.Err:
@@ -489,6 +452,113 @@ func (c *Call) onHeard(e *voice.TalkEvent) {
 		// the speaker drops what it is given until the page flushes.
 		c.speaker.Cut()
 		c.cfg.Audit.Write("", "barge_in", map[string]any{"speech": speech, "text": text})
+	}
+	c.reply(text, now)
+}
+
+// reply takes Sami's words, judged no echo, as his answer to the pending
+// proposal (Functions.replyTo): a plain yes after he heard it whole
+// commits it, other words drop it. The voice is told what came of it.
+func (c *Call) reply(text string, at time.Time) {
+	p, ok := c.cfg.Functions.proposalOf(c.fc.key)
+	if !ok {
+		return
+	}
+	c.mu.Lock()
+	said, _ := c.proposalSaidLocked(p.words, p.at)
+	done := c.voiceDoneLocked(p.at)
+	c.mu.Unlock()
+	line, committed := c.cfg.Functions.replyTo(c.fc.key, p.id, text, at, said, done)
+	if committed != "" {
+		if a, ok := c.cfg.Functions.turnActOf(committed); ok {
+			c.mu.Lock()
+			c.turnActs = append(c.turnActs, a)
+			c.mu.Unlock()
+		}
+	}
+	if line != "" {
+		c.sendQueue()
+		go c.tell(line)
+	}
+}
+
+// proposalSaidLocked reports whether a speech that began after at holds
+// words, a proposal's, whole and in order (said), and whether Sami heard
+// them to their end (heard): every fragment from the one that holds their
+// first word to the one that holds their last was delivered confirmed. A
+// confirmation that came before its fragment's words were known never
+// counts (onDelivered records none), and words split across fragments map
+// to the fragment that holds their last byte. c.mu is held.
+func (c *Call) proposalSaidLocked(words []string, at time.Time) (said, heard bool) {
+	if len(words) == 0 {
+		return false, false
+	}
+	for _, s := range slices.Sorted(maps.Keys(c.speechFrags)) {
+		frags := c.speechFrags[s]
+		var text strings.Builder
+		ends := make([]int, len(frags)) // where each fragment ends in text
+		for i := range frags {
+			text.WriteString(frags[i].text)
+			ends[i] = text.Len()
+		}
+		ws := normWords(text.String())
+		for k := 0; k+len(words) <= len(ws); k++ {
+			match := true
+			for j := range words {
+				if ws[k+j].text != words[j] {
+					match = false
+					break
+				}
+			}
+			if !match {
+				continue
+			}
+			first, _ := slices.BinarySearch(ends, ws[k].start+1)
+			last, _ := slices.BinarySearch(ends, ws[k+len(words)-1].end)
+			if frags[first].at.Before(at) {
+				continue
+			}
+			said = true
+			whole := true
+			for i := first; i <= last && i < len(frags); i++ {
+				if c.fragOutcome[frags[i].key] != voice.OutcomeConfirmed {
+					whole = false
+				}
+			}
+			if whole {
+				return true, true
+			}
+		}
+	}
+	return said, false
+}
+
+// voiceDoneLocked reports whether a speech the voice began at or after at
+// has ended: the voice had its turn after a proposal made then. c.mu is
+// held.
+func (c *Call) voiceDoneLocked(at time.Time) bool {
+	for s, first := range c.speechFirst {
+		if _, ended := c.speechEnd[s]; ended && !first.Before(at) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkHeard takes the pending proposal as heard once Sami heard its
+// words whole (proposalSaidLocked): in confirm mode his next words answer
+// it, in at-once mode its undo time starts.
+func (c *Call) checkHeard() {
+	p, ok := c.cfg.Functions.proposalOf(c.fc.key)
+	if !ok || p.heard {
+		return
+	}
+	c.mu.Lock()
+	_, heard := c.proposalSaidLocked(p.words, p.at)
+	c.mu.Unlock()
+	if heard {
+		c.cfg.Functions.proposalHeard(c.fc.key, p.id, time.Now())
+		c.sendQueue()
 	}
 }
 
@@ -569,205 +639,9 @@ func (c *Call) onSaid(e *voice.TalkEvent) {
 	if _, ok := c.speechFirst[e.Speech]; !ok {
 		c.speechFirst[e.Speech] = now
 	}
-	first, text := c.speechFirst[e.Speech], c.speechText[e.Speech]
-	held := slices.Clone(c.receipts[e.Speech])
 	c.mu.Unlock()
-	// A speech that says a queued write's receipt holds its fallback until
-	// Sami has heard the receipt to its end (onDelivered), or the speech
-	// ends unheard (endReceipts), so its undo time is never over before.
-	q := c.cfg.Functions.Queue()
-	items, wait := q.Items(), q.Wait()
-	var hold []string
-	for i := range items {
-		p := &items[i]
-		if p.State == StateQueued && !p.armed && !slices.Contains(held, p.Act) && isReceipt(p, wait, first, text) {
-			q.Hold(p.Act)
-			hold = append(hold, p.Act)
-		}
-	}
-	if len(hold) > 0 {
-		c.mu.Lock()
-		c.receipts[e.Speech] = append(c.receipts[e.Speech], hold...)
-		c.mu.Unlock()
-	}
 	c.page(&pageMessage{Type: "said", Text: e.Text, Speech: e.Speech, Fragment: e.Fragment})
 	c.checkClaim(e.Speech)
-}
-
-// isReceipt reports whether a speech whose first words came at first and
-// that says text says the receipt of queued write p (receiptText, for a
-// queue that waits wait): it began after p was queued, and holds most of
-// the receipt's distinctive words in its order, with a word that it is
-// queued or can be undone (receiptEnd). A word every receipt says
-// ("queued", "seconds", "undo") never makes one by itself.
-func isReceipt(p *Pending, wait time.Duration, first time.Time, text string) bool {
-	if !first.After(p.At) {
-		return false
-	}
-	_, ok := receiptEnd(receiptText(p, wait), text)
-	return ok
-}
-
-// receiptText is the receipt of queued write p, which the voice is given to
-// say (Functions.queued): what the write sends, on which ask, and that it
-// leaves wait after Sami heard this unless he says undo. It names no id:
-// an issue key or "(an id)" is left out.
-func receiptText(p *Pending, wait time.Duration) string {
-	text := "Queued: " + speakable(strings.ReplaceAll(p.Summary, "his words", "your words"))
-	if title := speakable(p.Title); title != "" {
-		text += " on " + title
-	}
-	when := "in a few seconds"
-	if n := int(wait.Round(time.Second) / time.Second); n >= 2 {
-		when = "in " + strconv.Itoa(n) + " seconds"
-	}
-	return text + ". It leaves " + when + " unless you say undo."
-}
-
-// speakable is s without the ids it holds (an issue key, Plain's "(an
-// id)"), the brackets they leave, and end marks.
-func speakable(s string) string {
-	s = strings.ReplaceAll(titleKey.ReplaceAllString(s, ""), "(an id)", "")
-	s = strings.Join(strings.Fields(emptyBrackets.ReplaceAllString(s, "")), " ")
-	return strings.Trim(s, " .?!:;,-")
-}
-
-// receiptKeys are receipt's words (norm), and its distinctive ones among
-// them, in order, each once: three letters or more, and no stopword, no
-// number and no word every receipt says (receiptGeneric).
-func receiptKeys(receipt string) (keys, words []string) {
-	words = strings.Fields(norm(receipt))
-	seen := map[string]bool{}
-	for _, w := range words {
-		if len(w) < 3 || stopwords[w] || receiptGeneric[w] || strings.Trim(w, "0123456789") == "" || seen[w] {
-			continue
-		}
-		seen[w] = true
-		keys = append(keys, w)
-	}
-	return keys, words
-}
-
-// receiptEnd reports whether said says receipt, and the index of the
-// receipt's last word among said's words (norm): it holds two in three of
-// the receipt's distinctive words or more (receiptKeys; with none, four in
-// five of all its words), in their order, and by its end a word that it
-// is queued or can be undone (receiptMark). Its end is its last
-// distinctive word said, or, when the rest of the receipt follows it ("It
-// leaves in 8 seconds unless you say undo."), the last word of that rest.
-func receiptEnd(receipt, said string) (end int, ok bool) {
-	keys, words := receiptKeys(receipt)
-	s := strings.Fields(norm(said))
-	need := (2*len(keys) + 2) / 3
-	var rest []string
-	if len(keys) == 0 {
-		keys, need = words, (4*len(words)+4)/5
-	} else {
-		i := len(words) - 1
-		for words[i] != keys[len(keys)-1] {
-			i--
-		}
-		rest = words[i+1:]
-	}
-	n, end := matchEnd(keys, s)
-	if n == 0 || n < need {
-		return 0, false
-	}
-	if next := s[end+1:]; len(rest) > 0 {
-		next = next[:min(len(next), len(rest)+3)]
-		if m, last := matchEnd(rest, next); m > 0 {
-			end += 1 + last
-		}
-	}
-	return end, receiptMark.MatchString(strings.Join(s[:end+1], " "))
-}
-
-// matchEnd is how many of a's words s holds in a's order (their longest
-// common subsequence), and the index in s at which the earliest such match
-// ends, or -1 for none.
-func matchEnd(a, s []string) (n, end int) {
-	row := make([]int, len(a)+1) // row[i]: the match of a[:i] in s so far
-	end = -1
-	for j, w := range s {
-		diag := 0
-		for i := 1; i <= len(a); i++ {
-			up := row[i]
-			if a[i-1] == w {
-				row[i] = diag + 1
-			} else if row[i-1] > row[i] {
-				row[i] = row[i-1]
-			}
-			diag = up
-		}
-		if row[len(a)] > n {
-			n, end = row[len(a)], j
-		}
-	}
-	return n, end
-}
-
-// receiptHeardLocked says whether Sami heard to its end the receipt of
-// queued write p (for a queue that waits wait) that speech s says: each
-// fragment of s up to the receipt's last word delivered confirmed
-// (receiptWhole); one of them held back, cut or maybe not played
-// (receiptCut); or one of them still undecided (receiptPending). GPT-Live
-// confirms a speech a fragment at a time: a confirmation that does not
-// reach the receipt's end arms nothing. c.mu is held.
-func (c *Call) receiptHeardLocked(s uint64, p *Pending, wait time.Duration) int {
-	end, ok := receiptEnd(receiptText(p, wait), c.speechText[s])
-	if !ok {
-		return receiptCut
-	}
-	var text strings.Builder
-	for _, f := range c.speechFrags[s] {
-		switch c.fragOutcome[f.key] {
-		case 0:
-			return receiptPending
-		case voice.OutcomeConfirmed:
-		default:
-			return receiptCut
-		}
-		text.WriteString(f.text)
-		if len(strings.Fields(norm(text.String()))) > end {
-			return receiptWhole
-		}
-	}
-	return receiptPending
-}
-
-// holdsLocked reports whether a speech still holds act's receipt. c.mu is
-// held.
-func (c *Call) holdsLocked(act string) bool {
-	for _, acts := range c.receipts {
-		if slices.Contains(acts, act) {
-			return true
-		}
-	}
-	return false
-}
-
-// endReceipts lets go of the writes whose receipts speeches up to s still
-// hold, receiptGrace after s ended: the engine never said whether Sami
-// heard them to their end, so the fallback may send them (Release).
-func (c *Call) endReceipts(s uint64) {
-	c.mu.Lock()
-	var acts []string
-	for x, held := range c.receipts {
-		if x <= s {
-			acts = append(acts, held...)
-			delete(c.receipts, x)
-		}
-	}
-	acts = slices.DeleteFunc(slices.Compact(slices.Sorted(slices.Values(acts))), c.holdsLocked)
-	c.mu.Unlock()
-	if len(acts) == 0 {
-		return
-	}
-	for _, act := range acts {
-		c.cfg.Functions.Queue().Release(act)
-	}
-	c.cfg.Audit.Write("", "receipt_released", map[string]any{"acts": acts, "speech": s, "why": "the speech ended with no word that Sami heard the receipt to its end"})
-	c.sendQueue()
 }
 
 // checkClaim checks what a speech said so far against the record. While a
@@ -787,6 +661,8 @@ func (c *Call) checkClaim(speech uint64) {
 	text := c.speechText[speech]
 	acts := slices.Clone(c.turnActs)
 	c.mu.Unlock()
+	// A proposal the voice says is no claim: its words are the server's.
+	text = stripSentences(text, c.cfg.Functions.sentences())
 	f := c.claimFaultOf(text, acts)
 	if f.why == "" {
 		return
@@ -809,7 +685,8 @@ func (c *Call) checkClaim(speech uint64) {
 
 // claimFault is why a claim of a write does not hold, what the page shows
 // before it (warn), what the voice must tell Sami instead (tell), and
-// whether the write it speaks of is still queued.
+// whether the write it speaks of is still on its way: proposed, queued or
+// being sent.
 type claimFault struct {
 	why, warn, tell string
 	queued          bool
@@ -821,21 +698,46 @@ func notDone(why string) claimFault {
 }
 
 // falseClaim says why text claims a write that the record does not hold,
-// or "". acts are the writes made since Sami's last words. A claim that a
-// write was sent holds only when every write it can speak of (by its words'
-// kind, and by the ask whose option it names) settled sent; queued is set
-// when one of them is still queued.
+// or "". acts are the writes proposed since Sami's last words, or committed
+// by them. A claim that names an ask (by its names, or an option only it
+// has) holds only when a write on that ask was made. A claim that a write
+// was sent holds only when every write it can speak of (by its words'
+// kind, and by the asks it names) settled sent; queued is set when one of
+// them is still on its way.
 func (c *Call) falseClaim(text string, acts []turnAct) (why string, queued bool) {
 	f := c.claimFaultOf(text, acts)
 	return f.why, f.queued
 }
 
+// optionAsks are the asks whose option text names, of the options only
+// one ask has: "Approve", which every approval lists, names none.
+func optionAsks(text string, labels map[string][]string) []string {
+	t := " " + norm(text) + " "
+	holders := map[string]int{}
+	clean := func(l string) string { return norm(strings.ReplaceAll(strings.ToLower(l), "(recommended)", "")) }
+	for _, ls := range labels {
+		for _, l := range ls {
+			holders[clean(l)]++
+		}
+	}
+	var out []string
+	for ask, ls := range labels {
+		for _, l := range ls {
+			if n := clean(l); len(n) >= 4 && holders[n] == 1 && strings.Contains(t, " "+n+" ") && !slices.Contains(out, ask) {
+				out = append(out, ask)
+			}
+		}
+	}
+	return out
+}
+
 // claimFaultOf is falseClaim with what the voice must tell Sami: that the
-// write was not done, that it is queued, or, when Dispatch gave no clear
-// answer for one of the writes the claim speaks of, that it may or may not
-// have reached Dispatch, never that it was not done.
+// write was not done, that it is still on its way, or, when Dispatch gave
+// no clear answer for one of the writes the claim speaks of, that it may
+// or may not have reached Dispatch, never that it was not done.
 func (c *Call) claimFaultOf(text string, acts []turnAct) claimFault {
-	labels := c.cfg.Functions.Labels()
+	fns := c.cfg.Functions
+	labels := fns.Labels()
 	var all []string
 	for _, l := range labels {
 		all = append(all, l...)
@@ -847,21 +749,19 @@ func (c *Call) claimFaultOf(text string, acts []turnAct) claimFault {
 	if len(acts) == 0 {
 		return notDone("no write was made since Sami last spoke.")
 	}
-	written := map[string]bool{}
-	for _, a := range acts {
-		written[a.ask] = true
+	named := fns.NamedAsks(text)
+	for _, ask := range optionAsks(text, labels) {
+		if !slices.Contains(named, ask) {
+			named = append(named, ask)
+		}
 	}
-	// A claim that names an ask's option is about that ask.
-	t := " " + norm(text) + " "
-	named := map[string]bool{}
-	for ask, ls := range labels {
-		for _, l := range ls {
-			if n := norm(strings.ReplaceAll(strings.ToLower(l), "(recommended)", "")); len(n) >= 4 && strings.Contains(t, " "+n+" ") {
-				if !written[ask] {
-					return notDone("nothing was written on the ask whose option it named.")
-				}
-				named[ask] = true
-			}
+	for _, ask := range named {
+		made := false
+		for i := range acts {
+			made = made || acts[i].on(ask)
+		}
+		if !made {
+			return notDone("nothing was written on " + fns.titleOf(ask) + " since Sami last spoke.")
 		}
 	}
 	if !sent {
@@ -869,13 +769,14 @@ func (c *Call) claimFaultOf(text string, acts []turnAct) claimFault {
 	}
 	kinds := claimKinds(text)
 	var states []string
-	for _, a := range acts {
-		if len(kinds) > 0 && !slices.Contains(kinds, a.kind) || len(named) > 0 && !named[a.ask] {
+	for i := range acts {
+		a := &acts[i]
+		if len(kinds) > 0 && !slices.Contains(kinds, a.kind) || len(named) > 0 && !slices.ContainsFunc(named, a.on) {
 			continue
 		}
 		state := a.state
 		if state == "" {
-			state = c.cfg.Functions.ActState(a.act)
+			state = fns.ActState(a.act)
 		}
 		states = append(states, state)
 	}
@@ -891,10 +792,20 @@ func (c *Call) claimFaultOf(text string, acts []turnAct) claimFault {
 		return notDone("the write failed: nothing was made.")
 	case slices.Contains(states, StateCancelled):
 		return notDone("the write was cancelled: nothing was sent.")
+	case slices.Contains(states, StateDropped):
+		return notDone("the proposal was dropped: nothing was sent.")
 	}
 	for _, state := range states {
-		if state != StateSent {
-			return claimFault{why: "it is queued, not sent yet: it leaves a few seconds after you finish speaking, unless Sami says undo.",
+		switch state {
+		case StateSent:
+		case StateProposed:
+			return claimFault{why: "it is only proposed, not sent: nothing leaves before Sami has heard the whole proposal, and the program's outcome line says when it was sent.",
+				warn: "The voice said it was sent; ", tell: "Tell Sami plainly in one sentence that it is not sent yet.", queued: true}
+		case StateSending:
+			return claimFault{why: "it is being sent now, and Dispatch has not answered yet.",
+				warn: "The voice said it was sent; ", tell: "Tell Sami plainly in one sentence that it is being sent, and that you will tell him when Dispatch answers.", queued: true}
+		default:
+			return claimFault{why: "it is queued, not sent yet: it leaves when its undo time ends, unless Sami says undo.",
 				warn: "The voice said it was sent; ", tell: "Tell Sami plainly in one sentence that it is queued and not sent yet.", queued: true}
 		}
 	}
@@ -928,41 +839,17 @@ func (c *Call) onDelivered(e *voice.TalkEvent) {
 		c.cutAt[e.Speech] = time.Now()
 	}
 	var texts []string
-	var toldAt time.Time
 	for _, f := range frags {
+		// A delivery of a fragment whose words are not known yet is not
+		// recorded: it cannot tell what Sami heard (Sol's finding 8).
 		if _, ok := c.fragments[f]; ok {
 			c.fragOutcome[f] = e.Outcome
 		}
 		texts = append(texts, c.fragments[f])
-		if at := c.fragmentAt[f]; at.After(toldAt) {
-			toldAt = at
-		}
 		delete(c.fragments, f)
 		delete(c.fragmentAt, f)
 	}
-	if toldAt.IsZero() {
-		toldAt = c.speechLast[e.Speech]
-	}
 	text := strings.Join(texts, "")
-	heard := ""
-	if confirmed && strings.TrimSpace(text) != "" {
-		// What Sami heard of this speech so far.
-		if n := len(c.confirmed); n > 0 && c.confirmed[n-1].speech == e.Speech {
-			c.confirmed[n-1].text += text
-			c.confirmed[n-1].at = toldAt
-		} else {
-			c.confirmed = append(c.confirmed, saidAt{text: text, at: toldAt, speech: e.Speech})
-			if len(c.confirmed) > keepConfirmed {
-				c.confirmed = c.confirmed[len(c.confirmed)-keepConfirmed:]
-			}
-		}
-		heard = c.confirmed[len(c.confirmed)-1].text
-	}
-	held := map[uint64][]string{}
-	for s, acts := range c.receipts {
-		held[s] = slices.Clone(acts)
-	}
-	first := c.speechFirst[e.Speech]
 	c.mu.Unlock()
 	if engineCut {
 		c.speaker.Cut()
@@ -972,84 +859,9 @@ func (c *Call) onDelivered(e *voice.TalkEvent) {
 	if strings.TrimSpace(text) != "" {
 		c.cfg.Audit.Write("", "said_"+outcome, map[string]any{"speech": e.Speech, "text": text})
 	}
-	// A receipt Sami heard to its end starts its write's undo time, once
-	// (Arm). One cut, held back or maybe not played lets the fallback send
-	// the write (Release), unless another speech still says its receipt.
-	// One with a word still undecided holds it on, until the engine
-	// decides it, its speech ends (endReceipts), or the queue's bound.
-	q := c.cfg.Functions.Queue()
-	items, wait := q.Items(), q.Wait()
-	type heldAct struct {
-		speech uint64
-		act    string
+	if confirmed {
+		c.checkHeard()
 	}
-	var armed []string
-	var cut []heldAct
-	for s, acts := range held {
-		for _, act := range acts {
-			got := receiptCut
-			for i := range items {
-				if items[i].Act == act && items[i].State == StateQueued {
-					c.mu.Lock()
-					got = c.receiptHeardLocked(s, &items[i], wait)
-					c.mu.Unlock()
-				}
-			}
-			switch got {
-			case receiptWhole:
-				armed = append(armed, act)
-			case receiptCut:
-				cut = append(cut, heldAct{s, act})
-			}
-		}
-	}
-	if len(armed) > 0 || len(cut) > 0 {
-		c.mu.Lock()
-		for _, h := range cut {
-			c.receipts[h.speech] = slices.DeleteFunc(c.receipts[h.speech], func(act string) bool { return act == h.act })
-		}
-		for s := range c.receipts {
-			c.receipts[s] = slices.DeleteFunc(c.receipts[s], func(act string) bool { return slices.Contains(armed, act) })
-			if len(c.receipts[s]) == 0 {
-				delete(c.receipts, s)
-			}
-		}
-		var release []string
-		for _, h := range cut {
-			if !slices.Contains(armed, h.act) && !slices.Contains(release, h.act) && !c.holdsLocked(h.act) {
-				release = append(release, h.act)
-			}
-		}
-		c.mu.Unlock()
-		for _, act := range slices.Compact(slices.Sorted(slices.Values(armed))) {
-			q.Arm(act)
-		}
-		for _, act := range release {
-			q.Release(act)
-		}
-		if len(armed) > 0 {
-			c.cfg.Audit.Write("", "receipt_heard", map[string]any{"acts": armed, "speech": e.Speech})
-		}
-		c.sendQueue()
-	}
-	if heard != "" {
-		c.presentedBy(heard, first, toldAt)
-	}
-}
-
-// presentedBy takes words of a speech Sami heard, whose first words came
-// at began and last at at, as the voice presenting the ask they carry
-// (Functions.Heard): the ask they name best, or the one a read_ask read
-// before the speech began. A read counts as told to Sami from then on, not
-// when it returned, and "approve it" acts on that ask.
-func (c *Call) presentedBy(text string, began, at time.Time) {
-	id := c.cfg.Functions.Heard(text, began)
-	if id == "" {
-		return
-	}
-	c.mu.Lock()
-	c.presented, c.presentedAt = id, at
-	c.mu.Unlock()
 }
 
 // samiSpokeLast reports whether Sami's own words came after the last
@@ -1079,43 +891,17 @@ func (c *Call) writeAllowed() bool {
 	return true
 }
 
-// turnLocked is the turn a write in Sami's current words is bound to. c.mu
-// is held.
-func (c *Call) turnLocked() Turn {
-	t := Turn{Words: c.heard, Since: c.heardAt}
-	for i := len(c.confirmed) - 1; i >= 0; i-- {
-		if c.confirmed[i].at.Before(c.heardAt) {
-			t.Proposal = c.confirmed[i].text
-			break
-		}
-	}
-	if c.presented != "" && c.presentedAt.Before(c.heardAt) {
-		t.Presented = c.presented
-	}
-	return t
-}
-
 func (c *Call) runCall(call *tools.Call) {
 	writes := c.cfg.Functions.Writes(call.Name)
 	allowed := !writes || c.writeAllowed()
 	c.mu.Lock()
-	call.Heard, call.HeardFrom = c.heard, c.heardAt
+	call.Heard, call.HeardFrom, call.HeardTo = c.heard, c.heardAt, c.lastHeardAt
 	call.SessionID = c.cfg.SessionID
 	call.At = time.Now()
-	turn := c.turnLocked()
 	c.mu.Unlock()
 	c.page(&pageMessage{Type: "call", ID: call.ID, Name: call.Name, Args: cut(string(call.Args), 300)})
-	why, say := "", ""
-	switch {
-	case !allowed:
-		why, say = noWrite, noWriteSay
-	case writes:
-		// The write must be what Sami's own words ask for, on what they
-		// name or the ask the voice presented to him.
-		why, say = c.cfg.Functions.Authorize(call, turn)
-	}
-	if why != "" {
-		r := c.fc.Refuse(call, why, say)
+	if !allowed {
+		r := c.fc.Refuse(call, noWrite, noWriteSay)
 		c.page(&pageMessage{Type: "result", ID: call.ID, Name: call.Name, Status: string(r.Status), Output: cut(r.Output, 400)})
 		c.answer(call, r)
 		return
@@ -1126,22 +912,18 @@ func (c *Call) runCall(call *tools.Call) {
 		c.mu.Unlock()
 	}
 	r := c.fc.Run(c.ctx, call)
-	// A read_ask read presents its ask only once Sami has heard the speech
-	// that carries it (presentedBy), not when it returns.
 	var recheck []uint64
 	if writes {
-		a := turnAct{act: actOf(r), kind: call.Name, ask: c.cfg.Functions.AskOf(call, r)}
-		switch {
-		case r.Status == tools.StatusUnknown:
-			a.state = StateUnknown
-		case r.Status == tools.StatusError:
-			a.state = StateFailed
-		case r.Status == tools.StatusOK && call.Name == "undo":
-			a.act, a.state = "", StateSent // the undo is made; its act is the write undone
+		// The write the result names is one Sami's turn speaks of: the one
+		// it proposed, or the one an undo dropped, cancelled or could not
+		// take back ("the answer already went out" is then no false claim).
+		a, made := turnAct{}, false
+		if id := actOf(r); id != "" {
+			a, made = c.cfg.Functions.turnActOf(id)
 		}
 		c.mu.Lock()
 		c.inFlight--
-		if a.act != "" || a.state != "" {
+		if made {
 			c.turnActs = append(c.turnActs, a)
 		}
 		if c.inFlight == 0 {
@@ -1188,20 +970,27 @@ func (c *Call) onNote(n *Note) {
 	c.sendQueue()
 	switch n.Kind {
 	case "sent":
-		go c.context("Program note: the queued " + n.Text + " on " + n.Title + " was sent to Dispatch.")
+		line := "Program note: the " + n.Text + " on " + n.Title + " was sent to Dispatch."
+		if n.Detail != "" {
+			line += " Its delivery: " + n.Detail + "."
+		}
+		go c.context(line)
 	case "failed":
-		go c.context("Program note: the queued write on " + n.Title + " did NOT go through: " + n.Text + ". Tell Sami at once, in one sentence.")
+		go c.context("Program note: the write on " + n.Title + " did NOT go through: " + n.Text + ". Tell Sami at once, in one sentence.")
 	case "unknown":
-		go c.context("Program note: the queued write on " + n.Title + " may or may not have been made: " + n.Text + ". Tell Sami at once, in one sentence, to check it in Dispatch.")
+		go c.context("Program note: the write on " + n.Title + " may or may not have been made: " + n.Text + ". Tell Sami at once, in one sentence, to check it in Dispatch.")
 	case "agent_reply":
 		go c.context("Program note: " + n.Title + " replied to Sami's message: " + n.Text + "\nTell Sami a reply came; read it when he asks.")
 	}
 }
 
-// sendQueue shows the page the queued writes.
+// sendQueue shows the page the pending proposal and the queue's writes.
 func (c *Call) sendQueue() {
 	items := c.cfg.Functions.Queue().Items()
-	rows := make([]queueRow, 0, len(items))
+	rows := make([]queueRow, 0, len(items)+1)
+	if row, ok := c.cfg.Functions.pendingRow(); ok {
+		rows = append(rows, row)
+	}
 	for i := range items {
 		p := &items[i]
 		if time.Since(p.At) > 10*time.Minute {
@@ -1261,17 +1050,9 @@ func (c *Call) end() {
 		return
 	}
 	c.closed = true
-	var held []string
-	for _, acts := range c.receipts {
-		held = append(held, acts...)
-	}
-	clear(c.receipts)
 	c.mu.Unlock()
 	c.cancel()
-	// No speech plays now: the fallback may send what one held.
-	for _, act := range held {
-		c.cfg.Functions.Queue().Release(act)
-	}
+	// The conversation's proposal still waiting is dropped with it.
 	if c.fc != nil {
 		c.fc.End()
 	}

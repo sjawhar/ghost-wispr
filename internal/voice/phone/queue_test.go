@@ -33,14 +33,6 @@ func (f *fakeTimers) after(d time.Duration, fn func()) stopper {
 	return t
 }
 
-// stopped reports whether timer i was stopped; fire runs it all the same,
-// as a timer that fired before its stop.
-func (f *fakeTimers) stopped(i int) bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.timers[i].stopped.Load()
-}
-
 func (f *fakeTimers) fire(i int) {
 	f.mu.Lock()
 	fn := f.fires[i]
@@ -48,11 +40,11 @@ func (f *fakeTimers) fire(i int) {
 	fn()
 }
 
-// add queues send with no admission check, and fails the test if the
-// queue refuses it.
+// add queues send for the queue's wait, under an act the queue names, and
+// fails the test if the queue refuses it.
 func add(t *testing.T, q *Queue, kind, askID, title, summary, call string, send func(context.Context) error) Pending {
 	t.Helper()
-	p, err := q.Add(kind, askID, title, summary, call, nil, send)
+	p, err := q.Add("", kind, askID, title, summary, call, q.Wait(), send)
 	if err != nil {
 		t.Fatalf("Add(%s) = %v", kind, err)
 	}
@@ -73,9 +65,9 @@ func testQueue(t *testing.T) (*Queue, *fakeTimers, *[]Pending) {
 	return q, timers, &done
 }
 
-// TestAQueuedWriteWaitsTheQueueWaitAndSendsOnce fails if a queued write is
-// not timed for QueueWait (8 s) once the voice has told Sami of it, is sent
-// more than once when its timer fires twice, or is not reported sent.
+// TestAQueuedWriteWaitsTheQueueWaitAndSendsOnce fails if a write queued
+// for QueueWait (8 s, at-once mode's undo time) is not timed for it, is
+// sent more than once when its timer fires twice, or is not reported sent.
 func TestAQueuedWriteWaitsTheQueueWaitAndSendsOnce(t *testing.T) {
 	q, timers, done := testQueue(t)
 	at := time.Now()
@@ -85,18 +77,17 @@ func TestAQueuedWriteWaitsTheQueueWaitAndSendsOnce(t *testing.T) {
 		sends.Add(1)
 		return nil
 	})
-	if p.Act != "q1" || p.State != StateQueued {
-		t.Fatalf("Add = %+v, want act q1 queued", p)
+	if p.Act != "q1" || p.State != StateQueued || !p.Due.Equal(at.Add(8*time.Second)) {
+		t.Fatalf("Add = %+v, want act q1 queued, due in 8 s", p)
 	}
-	q.Arm("q1")
-	if len(timers.waits) != 2 || timers.waits[1] != 8*time.Second {
-		t.Fatalf("the write is timed for %v, want 8 s after the voice told of it", timers.waits)
+	if len(timers.waits) != 1 || timers.waits[0] != 8*time.Second {
+		t.Fatalf("the write is timed for %v, want 8 s", timers.waits)
 	}
 	if sends.Load() != 0 {
 		t.Fatal("the write was sent before its timer fired")
 	}
-	timers.fire(1)
-	timers.fire(1)
+	timers.fire(0)
+	timers.fire(0)
 	if n := sends.Load(); n != 1 {
 		t.Fatalf("the write was sent %d times, want once", n)
 	}
@@ -204,98 +195,26 @@ func TestASendStatesItsOutcome(t *testing.T) {
 	}
 }
 
-// TestTheUndoTimeStartsOnceWhenSamiHasHeardTheReceipt fails if a queued
-// write's 8 s do not start when Sami has heard the speech that tells him of
-// it (Arm), if they are cut short by the 20 s fallback (a receipt heard 18
-// s in must still give him 8 s), if a later speech starts them again, if
-// the fallback sends a write while its receipt still plays (Hold) instead
-// of when the speech is cut (Release), or if a write the voice never tells
-// of is never sent. The control for the last: the fallback, 20 s, sends it,
-// and an Arm after that does nothing.
-func TestTheUndoTimeStartsOnceWhenSamiHasHeardTheReceipt(t *testing.T) {
-	q, timers, done := testQueue(t)
-	clock := time.Now()
-	q.now = func() time.Time { return clock }
-	var sends atomic.Int32
-	send := func(context.Context) error { sends.Add(1); return nil }
-	queuedAt := clock
-	p := add(t, q, "review", "ask-2", "A checklist", "approve version 3", "call-1", send)
-	if len(timers.waits) != 1 || timers.waits[0] != 20*time.Second || !p.Due.Equal(queuedAt.Add(20*time.Second)) {
-		t.Fatalf("Add timed the write for %v, due %v; want the 20 s fallback only", timers.waits, p.Due.Sub(queuedAt))
-	}
-	clock = queuedAt.Add(18 * time.Second) // the receipt ends 18 s in
-	q.Arm("q1")
-	if len(timers.waits) != 2 || timers.waits[1] != 8*time.Second || !timers.stopped(0) {
-		t.Fatalf("after Sami heard the receipt: timers %v, fallback stopped %t; want a new 8 s and the fallback stopped", timers.waits, timers.stopped(0))
-	}
-	if due := q.Items()[0].Due; !due.Equal(queuedAt.Add(26 * time.Second)) {
-		t.Fatalf("due %v after the write was queued, want 26 s: the whole 8 s after the receipt", due.Sub(queuedAt))
-	}
-	clock = queuedAt.Add(22 * time.Second)
-	q.Arm("q1") // a later speech names it again
-	if len(timers.waits) != 2 {
-		t.Fatalf("a second speech started the 8 s again: timers %v", timers.waits)
-	}
-	if u, err := q.Undo(""); err != nil || u.Act != "q1" || u.State != StateCancelled {
-		t.Fatalf("undo within the 8 s = %+v, %v; want q1 cancelled", u, err)
-	}
-	timers.fire(1)
-	if sends.Load() != 0 {
-		t.Fatal("an undone write was sent")
-	}
-
-	// The fallback comes while the receipt plays: it waits for the speech.
-	add(t, q, "answer_ask", "ask-1", "An ask", "option 2", "call-2", send)
-	q.Hold("q2")
-	timers.fire(2)
-	if sends.Load() != 0 || q.Items()[1].State != StateQueued {
-		t.Fatalf("the fallback sent a write while its receipt played: sends %d, state %s", sends.Load(), q.Items()[1].State)
-	}
-	if len(timers.waits) != 4 || timers.waits[3] != 8*time.Second {
-		t.Fatalf("the held write is timed for %v, want one more 8 s after the fallback", timers.waits)
-	}
-	q.Release("q2") // the speech was cut
-	deadline := time.Now().Add(5 * time.Second)
-	for sends.Load() != 1 {
-		if time.Now().After(deadline) {
-			t.Fatal("the write held by a cut speech was not sent on its release")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-
-	// A write the voice never tells of: the fallback sends it, once.
-	add(t, q, "answer_ask", "ask-3", "Another ask", "option 1", "call-3", send)
-	timers.fire(4)
-	if sends.Load() != 2 || len(*done) != 2 || (*done)[1].State != StateSent {
-		t.Fatalf("the fallback sent %d, done %+v; want two sent", sends.Load(), *done)
-	}
-	q.Arm("q3") // a speech ends after the fallback sent it
-	if len(timers.waits) != 5 {
-		t.Fatalf("a sent write was armed again: timers %v", timers.waits)
-	}
-}
-
-// TestAddRefusesACancelledCallAndAfterFlush fails if a write is queued for
-// a call its admit check refuses (the engine cancelled it), if that refusal
-// uses up an act name, or if a write is queued once Flush has begun. The
-// control: an admitted write is queued under the act admit was given.
-func TestAddRefusesACancelledCallAndAfterFlush(t *testing.T) {
-	q, _, _ := testQueue(t)
+// TestAddRefusesAfterFlush fails if a write is queued once Flush has
+// begun, if a write Sami said yes to (wait 0) is not timed to leave at
+// once, or if the act it is given is not its name. The control: before the
+// flush, both are queued.
+func TestAddRefusesAfterFlush(t *testing.T) {
+	q, timers, _ := testQueue(t)
 	send := func(context.Context) error { return nil }
-	if _, err := q.Add("answer_ask", "ask-1", "An ask", "option 1", "call-1", func(string) bool { return false }, send); !errors.Is(err, ErrCallCancelled) {
-		t.Fatalf("Add for a cancelled call = %v, want ErrCallCancelled", err)
+	p, err := q.Add("w7", "answer_ask", "ask-1", "An ask", "option 1", "call-1", 0, send)
+	if err != nil || p.Act != "w7" || len(timers.waits) != 1 || timers.waits[0] != 0 {
+		t.Fatalf("control: Add with wait 0 = %+v, %v, timers %v; want w7 timed to leave at once", p, err, timers.waits)
 	}
-	var given string
-	p, err := q.Add("answer_ask", "ask-1", "An ask", "option 1", "call-2", func(act string) bool { given = act; return true }, send)
-	if err != nil || p.Act != "q1" || given != "q1" {
-		t.Fatalf("control: Add = %+v, %v, admit given %q; want q1 queued", p, err, given)
+	if p := add(t, q, "review", "ask-2", "Another", "approve", "call-2", send); p.Act != "q2" {
+		t.Fatalf("control: the second write is %s, want q2", p.Act)
 	}
 	q.Flush()
-	if _, err := q.Add("answer_ask", "ask-1", "An ask", "option 1", "call-3", nil, send); !errors.Is(err, ErrQueueClosed) {
+	if _, err := q.Add("", "answer_ask", "ask-1", "An ask", "option 1", "call-3", q.Wait(), send); !errors.Is(err, ErrQueueClosed) {
 		t.Fatalf("Add after Flush = %v, want ErrQueueClosed", err)
 	}
-	if n := len(q.Items()); n != 1 {
-		t.Fatalf("the queue holds %d writes, want the one admitted", n)
+	if n := len(q.Items()); n != 2 {
+		t.Fatalf("the queue holds %d writes, want the two added before the flush", n)
 	}
 }
 
