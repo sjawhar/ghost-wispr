@@ -92,9 +92,11 @@ func TestAJoinListensToTheOldestMeetingNotEndedWhenItWasMade(t *testing.T) {
 // session, whose words never leave the unit, a meeting that ended too short
 // to keep, or one merged into another is named: a join would listen to a
 // meeting it can never be told about, or read a range of lines that now
-// belong to the meeting its own was merged into. The first read is the
-// control: with those three alone the store must name none. It breaks if the
-// query loses its test_session condition, and if its status condition loses
+// belong to the meeting its own was merged into. The test session is read
+// where it meets every other condition: while it records, as the session
+// recording now (live), and once it has ended after the join. An ordinary
+// meeting after the three is named: the control. It breaks if the query
+// loses its test_session condition, and if its status condition loses
 // either state.
 func TestAJoinListensToNoTestDiscardedOrMergedMeeting(t *testing.T) {
 	runParallel(t)
@@ -113,12 +115,18 @@ func TestAJoinListensToNoTestDiscardedOrMergedMeeting(t *testing.T) {
 		SessionMerged, "the-meeting-it-joined", "merged"); err != nil {
 		t.Fatalf("merge the meeting into another: %v", err)
 	}
+	if session, ok := listensTo(t, store, joinMade, "test"); ok {
+		t.Errorf("while the test session records, the test, discarded and merged meetings left %q to listen to; want none", session.ID)
+	}
+	if err := store.EndSession("test", joinMade.Add(90*time.Second), "", ""); err != nil {
+		t.Fatalf("end the test session: %v", err)
+	}
 	if session, ok := listensTo(t, store, joinMade, ""); ok {
-		t.Errorf("control: the test, discarded and merged meetings left %q to listen to; want none", session.ID)
+		t.Errorf("once the test session ended after the join, the test, discarded and merged meetings left %q to listen to; want none", session.ID)
 	}
 	startMeeting(t, store, "kept", joinMade.Add(4*time.Minute))
 	if session, ok := listensTo(t, store, joinMade, "kept"); !ok || session.ID != "kept" {
-		t.Errorf("a join made at %s listens to %q (found %t); want \"kept\"",
+		t.Errorf("control: a join made at %s listens to %q (found %t); want \"kept\"",
 			joinMade.Format(time.RFC3339), session.ID, ok)
 	}
 }
