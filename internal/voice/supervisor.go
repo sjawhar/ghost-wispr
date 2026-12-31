@@ -311,6 +311,7 @@ type loopExchange struct {
 	finals             []string
 	interim            string
 	heardFrom, heardTo time.Time
+	finalTo            time.Time
 	said               []*loopSaid // transcript fragments, grouped by speech owner
 	// Once it ended: when its late transcript will have had no fragment for
 	// loopSaidSettle, and the timer that writes it then.
@@ -501,6 +502,7 @@ func (l *Loop) SessionStarted(sessionID string, seq uint64) {
 	// words. A start the exchange opened after reaches the loop late and
 	// changes nothing.
 	if ex := l.ex; ex != nil && startsAfter(seq, ex.openSeq) && l.sessionOfExchangeLocked(ex) != cmp.Or(l.sessionOfStart(seq), sessionID) {
+		ex.dropInterimOfNextMeeting()
 		l.endExchangeLocked(ex, "its recording session ended")
 	}
 }
@@ -916,6 +918,7 @@ func (l *Loop) OnTranscript(t *Transcript) {
 		// meeting's, though neither its start nor the old meeting's end has
 		// reached the loop yet.
 		if ex := l.ex; ex != nil && l.anotherMeetingLocked(ex, t) {
+			ex.dropInterimOfNextMeeting()
 			l.endExchangeLocked(ex, "its recording session ended")
 		}
 		switch ex := l.ex; {
@@ -2909,6 +2912,7 @@ func (ex *loopExchange) hear(t *Transcript, text string) {
 			ex.finals = append(ex.finals, text)
 		}
 		ex.interim = ""
+		ex.finalTo = t.endsAt()
 	} else {
 		ex.interim = text
 	}
@@ -2928,6 +2932,22 @@ func (ex *loopExchange) heardText() (string, time.Time, time.Time) {
 }
 
 // dropHeard forgets what the room said in ex.
+// dropInterimOfNextMeeting drops ex's interim when a start or a result of
+// another meeting ends ex: the session manager settles a meeting's start on
+// its first final, so an interim still open then is that final's earlier
+// version, the next meeting's words. The heard span goes back to ex's last
+// final.
+func (ex *loopExchange) dropInterimOfNextMeeting() {
+	if ex.interim == "" {
+		return
+	}
+	ex.interim = ""
+	ex.heardTo = ex.finalTo
+	if len(ex.finals) == 0 {
+		ex.heardFrom = time.Time{}
+	}
+}
+
 func (ex *loopExchange) dropHeard() {
 	ex.finals, ex.interim, ex.heardFrom, ex.heardTo = nil, "", time.Time{}, time.Time{}
 	ex.said = nil

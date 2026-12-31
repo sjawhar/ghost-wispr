@@ -254,10 +254,11 @@ func TestADeleteBeforeItsStartReachesTheLoopDropsTheWordsHeardInIt(t *testing.T)
 }
 
 // TestAWordKeepsItsMeetingOnceTheStartRecordForgetsTheStart fails if a word
-// heard before its meeting's start settled survives that meeting's end when
-// the end reaches the loop after the start record forgot the start. Words
-// keep coming while meetings start, and the next meeting's word pins the
-// earlier one. The control is the next meeting's word, which the end keeps.
+// heard before its meeting's start settled loses that meeting once the start
+// record forgot the start: another meeting's end drops it, its own meeting's
+// seed lacks it, or its own meeting's end keeps it. Words keep coming while
+// meetings start, and the next meeting's word pins the earlier one. The
+// control is the next meeting's word, which sess-2's end keeps.
 func TestAWordKeepsItsMeetingOnceTheStartRecordForgetsTheStart(t *testing.T) {
 	runParallel(t)
 	r := newLoopRig(t, true, nil)
@@ -274,6 +275,16 @@ func TestAWordKeepsItsMeetingOnceTheStartRecordForgetsTheStart(t *testing.T) {
 	r.mu.Lock()
 	delete(r.starts, 2)
 	r.mu.Unlock()
+	r.l.SessionEnded("sess-1")
+	if !kept("BEFORE-START") {
+		t.Fatal("another meeting's end dropped the word said waiting for sess-2, after the start record forgot sess-2's start")
+	}
+	r.l.mu.Lock()
+	seed := r.l.seedLocked("sess-2")
+	r.l.mu.Unlock()
+	if !seedHas(seed, "BEFORE-START") {
+		t.Errorf("the seed of sess-2 lacks the word said waiting for its start: %+v", seed.Recent)
+	}
 	r.l.SessionEnded("sess-2")
 	if !kept("NEXT-MEETING") {
 		t.Fatal("control: the end of sess-2 dropped the next meeting's word")
@@ -453,11 +464,13 @@ func TestAWaitingCallTheVoiceWithdrewGetsNoAnswerWhenItsMeetingIsDeleted(t *test
 // does, and the next start never does; in "opened in its meeting" the
 // exchange opened once the old meeting had settled; in "the words came before
 // both hooks" the session manager settled the next meeting on its first words,
-// which reach the loop before either hook does. The control is the end in
-// order.
+// which reach the loop before either hook does; in the two interim orders
+// the next meeting's interim came while no meeting was current, before the
+// final that settled it, and either that final or the start hook ends the old
+// exchange. The control is the end in order.
 func TestAnExchangeOfAMeetingWhoseEndIsLateHearsNoneOfTheNextMeeting(t *testing.T) {
 	for _, keeps := range []bool{true, false} {
-		for _, order := range []string{"the next start came first", "the end came before its own start", "opened in its meeting", "the words came before both hooks", "control: the end in order"} {
+		for _, order := range []string{"the next start came first", "the end came before its own start", "opened in its meeting", "the words came before both hooks", "an interim of the next meeting came before its first final", "an interim of the next meeting came before its start hook", "control: the end in order"} {
 			t.Run(fmt.Sprintf("kept=%v/%s", keeps, order), func(t *testing.T) {
 				lateEndExchange(t, keeps, order)
 			})
@@ -487,6 +500,7 @@ func lateEndExchange(t *testing.T, keeps bool, order string) {
 	})
 	r.l.mu.Lock()
 	ex := r.l.ex
+	oldTo := ex.heardTo
 	r.l.mu.Unlock()
 	switch order {
 	case "the next start came first":
@@ -501,6 +515,18 @@ func lateEndExchange(t *testing.T, keeps bool, order string) {
 	case "the words came before both hooks":
 		r.startSession("sess-1")
 		r.setSession("sess-2")
+	case "an interim of the next meeting came before its first final":
+		r.startSession("sess-1")
+		r.setSession("")
+		r.clock.Advance(time.Second)
+		r.hear("NEXT-MEETING words", false)
+		r.setSession("sess-2")
+	case "an interim of the next meeting came before its start hook":
+		r.startSession("sess-1")
+		r.setSession("")
+		r.clock.Advance(time.Second)
+		r.hear("NEXT-MEETING words", false)
+		r.startSession("sess-2")
 	default:
 		r.startSession("sess-1")
 		r.l.SessionEnded("sess-1")
@@ -521,6 +547,9 @@ func lateEndExchange(t *testing.T, keeps bool, order string) {
 	})
 	if len(heard) != 1 || heard[0].SessionID != "sess-1" || !strings.Contains(heard[0].Text, "OLD-MEETING") || strings.Contains(heard[0].Text, "NEXT-MEETING") {
 		t.Errorf("the old meeting's exchange stored heard rows %+v, want one of sess-1 with its own question and none of the next meeting's words", heard)
+	}
+	if len(heard) == 1 && (heard[0].HeardTo == nil || !heard[0].HeardTo.Equal(oldTo)) {
+		t.Errorf("the old meeting's heard row ends at %v, want %v, where its own words end", heard[0].HeardTo, oldTo)
 	}
 }
 
