@@ -45,6 +45,10 @@ type Note struct {
 	Detail  string    `json:"detail,omitempty"`
 	Session string    `json:"session,omitempty"`
 	At      time.Time `json:"at"`
+	// acked and heard are set on a kept note once the live page has it
+	// (Ack) and once its line was heard to its end (Heard): with both, it
+	// is done (doneWith).
+	acked, heard bool
 }
 
 // FunctionsConfig is what the phone's functions use.
@@ -621,6 +625,11 @@ func (f *Functions) Listen(fn func(*Note)) (remove func()) {
 	f.nListen++
 	id := f.nListen
 	f.listeners[id] = fn
+	// A note replayed to the new call is done once that call's page has it
+	// and its line was heard there.
+	for i := range f.pending {
+		f.pending[i].acked, f.pending[i].heard = false, false
+	}
 	if pending := slices.Clone(f.pending); len(pending) > 0 {
 		go func() {
 			for i := range pending {
@@ -636,18 +645,9 @@ func (f *Functions) Listen(fn func(*Note)) (remove func()) {
 	}
 }
 
-// Ack takes the live page's word that it has note id: it is not sent again.
-func (f *Functions) Ack(id string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for i := range f.pending {
-		if f.pending[i].ID == id {
-			f.pending = slices.Delete(f.pending, i, i+1)
-			f.saveNotesLocked()
-			return
-		}
-	}
-}
+// Ack takes the live page's word that it has note id: once its line was
+// heard too (Heard), it is not sent again.
+func (f *Functions) Ack(id string) { f.doneWith(id, func(n *Note) { n.acked = true }) }
 
 func (f *Functions) note(n *Note) {
 	if n.At.IsZero() {

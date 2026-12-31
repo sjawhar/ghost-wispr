@@ -1023,6 +1023,10 @@ func (c *Call) onNote(n *Note) {
 			if n.Replayed {
 				said = " This came while no call was on." + said
 			}
+		} else {
+			// No audio to hear (a test's silent lines): the page alone
+			// settles the note.
+			c.cfg.Functions.Heard(n.ID)
 		}
 	}
 	tell := func(otherwise string) string {
