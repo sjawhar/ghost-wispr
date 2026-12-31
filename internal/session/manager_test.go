@@ -2531,7 +2531,7 @@ func TestManagerStoresProviderReportedRefinementModel(t *testing.T) {
 	}
 	manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0)
 	manager.SetBatchTranscriber(batchTranscriberMock{transcript: "refined transcript", model: providerModel})
-	manager.runBatchRefinement(context.Background(), sessionID, audioPath)
+	manager.runBatchRefinement(context.Background(), sessionID, audioPath, manager.beginRefinement(sessionID))
 
 	if got := store.refinementModel[sessionID]; got != providerModel {
 		t.Fatalf("stored refinement model = %q, want provider value %q, not configured %q", got, providerModel, configuredModel)

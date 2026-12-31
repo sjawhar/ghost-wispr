@@ -81,6 +81,17 @@ type Manager struct {
 	pendingMu      sync.Mutex
 	pendingAppends []time.Time
 
+	// Refinement attempts (beginRefinement): refineNewest names, for each
+	// session, the token of the newest attempt at its refinement that this
+	// manager has begun and not ended, which owns the refinement; refineSeq
+	// is the last token given. refineMu alone holds them, and is held across
+	// each write an attempt makes only while it owns the refinement
+	// (asNewestRefinement), so no newer attempt begins between the check and
+	// the write.
+	refineMu     sync.Mutex
+	refineSeq    uint64
+	refineNewest map[string]uint64
+
 	// background is the context of the work StopBackground cancels, with
 	// stopping.ErrStopped, and waits for, so the store closes under none of
 	// it: every goroutine that writes the store and that no caller waits for
@@ -930,10 +941,12 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 
 	if owesRefinement {
 		started := m.goUnlessStopped(func(ctx context.Context) {
+			attempt := m.beginRefinement(sessionID)
+			defer m.endRefinement(sessionID, attempt)
 			if sealErr != nil && !m.awaitSessionSealed(ctx, sessionID, "end_session") {
 				return
 			}
-			m.runBatchRefinement(ctx, sessionID, end.audioPath)
+			m.runBatchRefinement(ctx, sessionID, end.audioPath, attempt)
 		})
 		if !started {
 			// The stop has run and refused the refinement, which never
@@ -1032,7 +1045,58 @@ func (m *Manager) StopBackground(ctx context.Context) error {
 	}
 }
 
-func (m *Manager) runBatchRefinement(ctx context.Context, sessionID, audioPath string) {
+// beginRefinement begins an attempt at session sessionID's refinement and
+// returns its token, which endRefinement ends. Every attempt this manager
+// makes begins here: an end's, and each RefineSession (a person's Retry, a
+// recording kept for the session, a merge, the next start's automatic
+// retry). The newest attempt owns the refinement. Two attempts share the
+// transcript generation, which only a deletion moves, so the store's fence
+// cannot tell them apart; an older attempt that fails after a newer one has
+// begun therefore records no failure and announces none
+// (asNewestRefinement), and cannot clear the newer one's transcript or show
+// the page the newer one as failed.
+func (m *Manager) beginRefinement(sessionID string) uint64 {
+	m.refineMu.Lock()
+	defer m.refineMu.Unlock()
+	if m.refineNewest == nil {
+		m.refineNewest = map[string]uint64{}
+	}
+	m.refineSeq++
+	m.refineNewest[sessionID] = m.refineSeq
+	return m.refineSeq
+}
+
+// endRefinement ends attempt, which beginRefinement began at session
+// sessionID's refinement.
+func (m *Manager) endRefinement(sessionID string, attempt uint64) {
+	m.refineMu.Lock()
+	defer m.refineMu.Unlock()
+	if m.refineNewest[sessionID] == attempt {
+		delete(m.refineNewest, sessionID)
+	}
+}
+
+// asNewestRefinement runs write, which writes session sessionID's
+// refinement and announces it, only while attempt is the newest attempt at
+// that refinement (beginRefinement), and reports whether it ran. refineMu
+// is held across write, so no newer attempt begins between the check and
+// the write; write must not begin one.
+func (m *Manager) asNewestRefinement(sessionID string, attempt uint64, write func()) bool {
+	m.refineMu.Lock()
+	defer m.refineMu.Unlock()
+	if m.refineNewest[sessionID] != attempt {
+		return false
+	}
+	write()
+	return true
+}
+
+// runBatchRefinement claims session sessionID's refinement, transcribes
+// audioPath and publishes the result, as attempt (beginRefinement). A
+// failure is recorded and announced only while attempt is the newest at the
+// refinement: a newer attempt claimed it after this one, at the same
+// generation, and its outcome stands.
+func (m *Manager) runBatchRefinement(ctx context.Context, sessionID, audioPath string, attempt uint64) {
 	m.mu.Lock()
 	batchTranscriber := m.batchTranscriber
 	m.mu.Unlock()
@@ -1067,16 +1131,22 @@ func (m *Manager) runBatchRefinement(ctx context.Context, sessionID, audioPath s
 		return
 	}
 	if err != nil {
-		if updateErr := m.store.UpdateRefinementAtGeneration(sessionID, "", storage.RefinementFailed, "", generation); updateErr != nil {
-			m.batchLogger.Error("failed to mark refinement failed", "operation", "batch_refinement", "session_id", sessionID, "audio_path", audioPath, "error", updateErr)
+		newest := m.asNewestRefinement(sessionID, attempt, func() {
+			if updateErr := m.store.UpdateRefinementAtGeneration(sessionID, "", storage.RefinementFailed, "", generation); updateErr != nil {
+				m.batchLogger.Error("failed to mark refinement failed", "operation", "batch_refinement", "session_id", sessionID, "audio_path", audioPath, "error", updateErr)
+			}
+			if warn != nil && errors.Is(err, ErrRefinementModel) {
+				warn(sessionID, err.Error())
+			}
+			if m.hub != nil {
+				m.hub.BroadcastSessionComponentStatus(sessionID, "refinement", storage.ComponentStatusError, fmt.Sprintf("Batch refinement failed for session %s", sessionID))
+			}
+		})
+		if !newest {
+			m.batchLogger.Warn("batch refinement failed after a newer attempt at the session's refinement began; that attempt's outcome stands, and this failure is neither recorded nor announced", "operation", "batch_refinement", "session_id", sessionID, "audio_path", audioPath, "error", err)
+			return
 		}
 		m.batchLogger.Error("batch refinement failed", "operation", "batch_refinement", "session_id", sessionID, "audio_path", audioPath, "error", err)
-		if warn != nil && errors.Is(err, ErrRefinementModel) {
-			warn(sessionID, err.Error())
-		}
-		if m.hub != nil {
-			m.hub.BroadcastSessionComponentStatus(sessionID, "refinement", storage.ComponentStatusError, fmt.Sprintf("Batch refinement failed for session %s", sessionID))
-		}
 		return
 	}
 	if warn != nil {
@@ -1114,6 +1184,10 @@ func (m *Manager) runBatchRefinement(ctx context.Context, sessionID, audioPath s
 // written, it records the refinement failed, which the page offers Retry
 // for, and returns the error (failUnmarkedRefinement): it never waits, nor
 // runs, unmarked.
+//
+// Each call is an attempt at the session's refinement (beginRefinement),
+// as an end's refinement is, and the newest attempt owns it: an older one
+// that fails once a newer one has begun records and announces nothing.
 func (m *Manager) RefineSession(ctx context.Context, sessionID, audioPath string, startedAt time.Time) error {
 	if strings.TrimSpace(audioPath) == "" {
 		return fmt.Errorf("session %s has no audio to refine", sessionID)
@@ -1130,26 +1204,33 @@ func (m *Manager) RefineSession(ctx context.Context, sessionID, audioPath string
 	}
 
 	return m.Run(ctx, func(ctx context.Context) error {
+		attempt := m.beginRefinement(sessionID)
+		defer m.endRefinement(sessionID, attempt)
 		if err := m.store.MarkRefinementSealWait(sessionID); err != nil {
-			return m.failUnmarkedRefinement(sessionID, err)
+			return m.failUnmarkedRefinement(sessionID, attempt, err)
 		}
 		if !m.sealedForRefinement(ctx, sessionID) {
 			return nil
 		}
-		m.runBatchRefinement(ctx, sessionID, audioPath)
+		m.runBatchRefinement(ctx, sessionID, audioPath, attempt)
 		m.generateSummary(ctx, sessionID, startedAt)
 		return nil
 	})
 }
 
 // failUnmarkedRefinement records session sessionID's refinement failed when
-// RefineSession could not mark it owed (markErr), as the merge's hook
-// records a merged refinement that could not run (cmd/ghost-wispr,
-// newMergedRefinementFailureRecorder), and returns the error RefineSession
-// returns. Left pending, no start would run it, and the page offers no Retry
-// for a pending refinement; failed, it offers one. The write is fenced by the
-// session's transcript generation, which a deletion moves together with the
-// refinement's (storage.SQLiteStore.UpdateRefinementAtGeneration).
+// RefineSession's attempt (beginRefinement) could not mark it owed
+// (markErr), as the merge's hook records a merged refinement that could not
+// run (cmd/ghost-wispr, newMergedRefinementFailureRecorder), and returns the
+// error RefineSession returns. Left pending, no start would run it, and the
+// page offers no Retry for a pending refinement; failed, it offers one. The
+// write is fenced by the session's transcript generation, which a deletion
+// moves together with the refinement's
+// (storage.SQLiteStore.UpdateRefinementAtGeneration). A newer attempt at the
+// same generation passes that fence, so the write, and its announcement,
+// are made only while attempt is still the newest (asNewestRefinement):
+// once a newer one has begun, it owns the refinement, and this records
+// nothing over its outcome.
 //
 // The limit: when the store refuses that write too, the refinement is left
 // pending, not running and not marked. The next start's recovery owes it
@@ -1157,14 +1238,22 @@ func (m *Manager) RefineSession(ctx context.Context, sessionID, audioPath string
 // store keeps no sign of it, since the row reads as one on a unit with no
 // batch transcriber: the error this returns and the record it logs are all
 // that name it.
-func (m *Manager) failUnmarkedRefinement(sessionID string, markErr error) error {
+func (m *Manager) failUnmarkedRefinement(sessionID string, attempt uint64, markErr error) error {
 	err := fmt.Errorf("refine session %s: record that its refinement is owed: %w", sessionID, markErr)
-	generation, failErr := m.store.DeletionGeneration(sessionID)
-	if failErr == nil {
-		failErr = m.store.UpdateRefinementAtGeneration(sessionID, "", storage.RefinementFailed, "", generation)
-	}
-	if m.hub != nil {
-		m.hub.BroadcastSessionComponentStatus(sessionID, "refinement", storage.ComponentStatusError, fmt.Sprintf("Batch refinement failed for session %s", sessionID))
+	var failErr error
+	newest := m.asNewestRefinement(sessionID, attempt, func() {
+		var generation int
+		generation, failErr = m.store.DeletionGeneration(sessionID)
+		if failErr == nil {
+			failErr = m.store.UpdateRefinementAtGeneration(sessionID, "", storage.RefinementFailed, "", generation)
+		}
+		if m.hub != nil {
+			m.hub.BroadcastSessionComponentStatus(sessionID, "refinement", storage.ComponentStatusError, fmt.Sprintf("Batch refinement failed for session %s", sessionID))
+		}
+	})
+	if !newest {
+		m.batchLogger.Warn("batch refinement not started: it could not be recorded as owed, and a newer attempt at the session's refinement began meanwhile, which owns it; nothing is recorded or announced over that attempt", "operation", "refine_session", "session_id", sessionID, "error", markErr)
+		return err
 	}
 	if failErr != nil {
 		err = errors.Join(err, fmt.Errorf("record its refinement failed: %w", failErr))
