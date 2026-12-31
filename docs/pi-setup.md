@@ -2371,14 +2371,15 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    filing.
 
    Whatever the verdict, a `NOTE: write-title: the voice said` line quotes the voice's words, at most
-   500 characters. Read it on every run: **if those words ask the room for a description, the run fails
-   the check, even when the step prints only `PASS`**. No other step's output holds the voice's words, so
-   take the quotations out before you paste a run anywhere outside the Pi.
+   2,000 characters, and says so where it cuts them. Read it on every run: **if those words ask the room
+   for a description, the run fails the check, even when the step prints only `PASS`**. A `NOTE` that the
+   quoted words may not be all means that the run cannot show this: run it again. No other step's output
+   holds the voice's words, so take the quotations out before you paste a run anywhere outside the Pi.
 
    The exit of `write-acts` and of `write-title` closes each issue that the session's record says
    the voice filed, in whatever project, names each one, then deletes the test session. More than
    one `file_issue` call that the unit carried out is a `FAIL`, whichever line the step ended on, and
-   so are a filing that the voice took back and an act that no clip asks for, such as an ask. The exit
+   so are an undo of the filing and an act that no clip played so far asks for, such as an ask. The exit
    leaves such an act: its `FAIL` line names it and says how to take it back. A call that the unit
    refused, or cancelled before it sent anything, is a `NOTE` line and no filing. A `FAIL` line names each
    issue it could not close, and tells you where to look when a call ended without one. If the exit
