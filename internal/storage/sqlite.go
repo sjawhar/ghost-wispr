@@ -2505,6 +2505,35 @@ func (s *SQLiteStore) UpdateRefinementAtGeneration(sessionID, transcript, status
 	return nil
 }
 
+// FailRefinementUnlessCompleted records session sessionID's refinement
+// failed, fenced by generation as UpdateRefinementAtGeneration is, unless the
+// refinement is completed, and reports whether it wrote. It is the write of a
+// failure seen outside any attempt at the refinement (cmd/ghost-wispr's
+// merge hook, whose restore of a recording failed before its own attempt
+// began): an attempt that completed the refinement at that generation
+// meanwhile keeps its transcript. The condition is in the UPDATE, so no
+// completed result can land between a read of the status and the write.
+func (s *SQLiteStore) FailRefinementUnlessCompleted(sessionID string, generation int) (bool, error) {
+	res, err := s.db.Exec(
+		`UPDATE sessions
+		 SET refined_transcript = '', refinement_status = ?
+		 WHERE id = ? AND refinement_generation = deletion_generation AND deletion_generation = ? AND status != ? AND refinement_status != ?`,
+		RefinementFailed,
+		sessionID,
+		generation,
+		SessionMerged,
+		RefinementCompleted,
+	)
+	if err != nil {
+		return false, fmt.Errorf("record the refinement of session %s failed: %w", sessionID, err)
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("record the refinement of session %s failed: rows affected: %w", sessionID, err)
+	}
+	return rows > 0, nil
+}
+
 // ClaimRefinement marks session id's refinement running, dropping any earlier
 // refined transcript and its model, only while the session still names
 // audioPath, the recording the refinement will read. Disk pressure changes

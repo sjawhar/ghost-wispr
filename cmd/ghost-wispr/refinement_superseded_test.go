@@ -296,3 +296,97 @@ func TestASupersededSegmentDeletionRefinementLeavesNoWarning(t *testing.T) {
 		t.Errorf("the refinement is %q with %q; want it completed with %q", status, transcript, supersededLine)
 	}
 }
+
+// TestAMergeWhoseRestoreFailsRecordsNoFailureOverARetry fails if the merge
+// hook records a merged session's refinement failed over a person's Retry
+// when the merge's restore of the session's recording fails after that
+// Retry began. The restore fails before the merge's own RefineSession
+// begins an attempt, so its error carries no sign of the Retry's attempt,
+// and the failure recorder (newMergedRefinementFailureRecorder) wrote failed
+// over the Retry's completed transcript, or under the Retry while it still
+// waited for the session's lines to be sealed. With no Retry, the restore's
+// failure is the merge's own, and still leaves the refinement failed.
+func TestAMergeWhoseRestoreFailsRecordsNoFailureOverARetry(t *testing.T) {
+	runParallel(t)
+	for _, test := range []struct {
+		name string
+		// retry is when a person's Retry runs: "" for none, "completed"
+		// for one that completes during the merge's restore, "waiting"
+		// for one that waits for the sealed lines when the restore fails.
+		retry string
+		want  string
+	}{
+		{name: "a Retry completed during the restore", retry: "completed", want: storage.RefinementCompleted},
+		{name: "a Retry waits when the restore fails", retry: "waiting", want: storage.RefinementCompleted},
+		{name: "control: no Retry", want: storage.RefinementFailed},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := newRefinedSession(t, func(db *storage.SQLiteStore) session.Store { return db })
+			// The merge took a recording removed from this unit, so it
+			// restores it first (onSessionMerged).
+			if _, err := s.db.DB().Exec(`UPDATE sessions SET audio_removed_at = ? WHERE id = ?`, "2026-11-20T09:00:00Z", s.id); err != nil {
+				t.Fatal(err)
+			}
+			var sealed atomic.Bool
+			sealed.Store(test.retry != "waiting")
+			asked := make(chan struct{}, 1)
+			s.manager.SetSessionSealedHook(func(string) error {
+				if sealed.Load() {
+					return nil
+				}
+				select {
+				case asked <- struct{}{}:
+				default:
+				}
+				return errors.New("the session's lines are not sealed yet")
+			})
+			restoring, fail := make(chan struct{}), make(chan struct{})
+			runner := retryRunner(s.db, func() string { return s.dir }, func(context.Context, storage.Session) (deletionRecordingSet, error) {
+				close(restoring)
+				<-fail
+				return deletionRecordingSet{}, errors.New("synthetic failure of the merge's restore")
+			}, s.manager.RefineSession, newWarningsRegistry())
+			hook := mergedSessionHook(s.manager, s.db, fixedSummarizerOf(fixedSummarizer{}), &recordingBroadcaster{}, func(string) {}, runner.retryRefinement, newMergedRefinementFailureRecorder(s.db))
+			merged := make(chan struct{})
+			go func() {
+				defer close(merged)
+				hook(context.Background(), s.id)
+			}()
+			waitSuperseded(t, restoring, "the merge hook did not restore the removed recording")
+			pressed := make(chan error, 1)
+			switch test.retry {
+			case "completed":
+				pressed <- s.manager.RefineSession(context.Background(), s.id, s.audio, s.started)
+				if status, transcript := s.refinement(t); status != storage.RefinementCompleted || transcript != supersededLine {
+					t.Fatalf("control: the person's Retry left the refinement %q with %q; want it completed with its line", status, transcript)
+				}
+			case "waiting":
+				go func() { pressed <- s.manager.RefineSession(context.Background(), s.id, s.audio, s.started) }()
+				waitSuperseded(t, asked, "the person's Retry did not wait for the sealed lines")
+			}
+			close(fail)
+			waitSuperseded(t, merged, "the merge hook did not return")
+			if status, _ := s.refinement(t); test.retry != "" && status == storage.RefinementFailed {
+				t.Errorf("the merge's restore, which failed after a person's Retry began, left the refinement %q: the merge's failure recorder wrote over the Retry's attempt", status)
+			}
+			if test.retry != "" {
+				sealed.Store(true)
+				select {
+				case err := <-pressed:
+					if err != nil {
+						t.Fatalf("the person's Retry: %v", err)
+					}
+				case <-time.After(60 * time.Second):
+					t.Fatal("the person's Retry did not return within 60 s")
+				}
+			}
+			status, transcript := s.refinement(t)
+			if status != test.want {
+				t.Errorf("the refinement is %q after the merge and the Retry; want %q", status, test.want)
+			}
+			if test.want == storage.RefinementCompleted && transcript != supersededLine {
+				t.Errorf("the refined transcript is %q; want the Retry's %q", transcript, supersededLine)
+			}
+		})
+	}
+}

@@ -288,13 +288,22 @@ func startSummaryBackfill(ctx context.Context, manager *session.Manager, backfil
 // off and waits for (session.Manager.Run). The summary is made with the
 // summarizer current returns then, or, while it returns none (summaries
 // off), with the manager's own (session.Manager.SummarizeSession), which
-// completes it empty.
+// completes it empty. recordRefinementFailure runs only while no attempt at
+// the session's refinement is under way (session.Manager.UnlessRefining): a
+// restore that fails does so before the merge's own attempt begins, and a
+// person's Retry that began meanwhile owns the refinement and records its
+// own outcome.
 func mergedSessionHook(manager *session.Manager, store *storage.SQLiteStore, current func() unitSummarizer, hub summaryBroadcaster, publish func(sessionID string), retryRefinement func(context.Context, string) error, recordRefinementFailure func(context.Context, string, error)) func(context.Context, string) {
+	recordUnlessRefining := func(ctx context.Context, sessionID string, cause error) {
+		if !manager.UnlessRefining(sessionID, func() { recordRefinementFailure(ctx, sessionID, cause) }) {
+			slog.Info("merged refinement failure not recorded: an attempt at the refinement is under way, and its outcome stands", "session_id", sessionID, "cause", cause)
+		}
+	}
 	return func(ctx context.Context, sessionID string) {
 		_ = manager.Run(ctx, func(ctx context.Context) error {
 			onSessionMerged(ctx, store, manager.RefineSession, func(ctx context.Context, sessionID string, startedAt time.Time) error {
 				return summarizeMerged(ctx, store, current, hub, publish, sessionID, startedAt, manager.SummarizeSession)
-			}, retryRefinement, recordRefinementFailure, sessionID)
+			}, retryRefinement, recordUnlessRefining, sessionID)
 			return nil
 		})
 	}
