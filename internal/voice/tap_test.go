@@ -380,6 +380,53 @@ func TestTapOpenFromDropsWhatIsWrittenLaterFromBefore(t *testing.T) {
 	}
 }
 
+// TestTapOpenFromStartsInABufferOnItsWay fails if a stream opened while the
+// buffer that holds the time asked is on its way to the tap (read and marked,
+// not written yet) gets audio from before that time, or not all since. The
+// buffer before it was read late, so by their read times the two overlap,
+// and the ring's newest buffer seems to hold the time asked.
+func TestTapOpenFromStartsInABufferOnItsWay(t *testing.T) {
+	runParallel(t)
+	for _, late := range []time.Duration{50 * time.Millisecond, 200 * time.Millisecond} {
+		t.Run(late.String(), func(t *testing.T) {
+			clock := fakeclock.New(t, loopBase)
+			tap := NewTapOn(clock)
+			write := func(read time.Duration, base int16) {
+				tap.MarkRead(loopBase.Add(read))
+				if _, err := tap.Write(pcmBytes(4000, base)); err != nil { // 250 ms
+					t.Fatal(err)
+				}
+			}
+			write(250*time.Millisecond, 1000)
+			write(500*time.Millisecond+late, 2000)             // read late
+			tap.MarkRead(loopBase.Add(750 * time.Millisecond)) // the next, read on time, on its way
+			clock.Advance(time.Second)
+			// In the next buffer, before the late read: half of late into it,
+			// between two of its samples.
+			into := late/2 + 30*time.Microsecond
+			frames := tap.OpenFrom(loopBase.Add(500*time.Millisecond + into))
+			if _, err := tap.Write(pcmBytes(4000, 3000)); err != nil {
+				t.Fatal(err)
+			}
+			clock.Advance(time.Second)
+			var got []int16
+			for len(frames) > 0 {
+				got = append(got, (<-frames).PCM...)
+			}
+			if n := markerSamples(got, 2000); n > 0 {
+				t.Errorf("the stream holds %v of the buffer before the time asked", samplesDuration(n))
+			}
+			// The next buffer from its first sample at or after the time
+			// asked, in whole 20 ms frames.
+			want := samplesOf(pcmBytes(4000, 3000))[samplesIn(into):]
+			want = want[:len(want)/TapFrame*TapFrame]
+			if !slices.Equal(got, want) {
+				t.Errorf("the stream holds %d samples, from %v, not the %d from the time asked, from %v", len(got), got[:min(3, len(got))], len(want), want[:3])
+			}
+		})
+	}
+}
+
 // TestTapOpenFromTimesEachBufferByItsOwnRead fails if OpenFrom replays audio
 // captured before the time asked, or less than all since, when the ring's
 // buffers are not back to back in time: the microphone lost audio after the
@@ -415,7 +462,7 @@ func TestTapOpenFromTimesEachBufferByItsOwnRead(t *testing.T) {
 			for len(frames) > 0 {
 				got = append(got, (<-frames).PCM...)
 			}
-			want := append(samplesOf(pcmBytes(4000, 6000))[3201:], samplesOf(pcmBytes(4000, 7000))...)
+			want := slices.Concat(samplesOf(pcmBytes(4000, 6000))[3201:], samplesOf(pcmBytes(4000, 7000)))
 			if !slices.Equal(got, want) {
 				t.Errorf("the replay holds %v of audio, not the %v from the time asked", samplesDuration(len(got)), samplesDuration(len(want)))
 			}

@@ -267,12 +267,16 @@ func (t *Tap) Open(replay time.Duration) <-chan audio.Frame {
 // CapturedAt), not by counting back from now: the ring's newest audio is older
 // than now, by the part of a buffer that the microphone still fills or by more
 // when something held the microphone loop up, and the microphone can lose
-// audio or read a buffer late. When the ring has nothing since from, the
-// stream starts at from in a buffer written later.
+// audio or read a buffer late. When the ring has nothing since from, or from
+// may be in a buffer the microphone read and the tap does not have yet
+// (onItsWayLocked), the stream starts at from in a buffer written later.
 func (t *Tap) OpenFrom(from time.Time) <-chan audio.Frame {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	n := t.sinceLocked(from)
+	n := 0
+	if !t.onItsWayLocked(from) {
+		n = t.sinceLocked(from)
+	}
 	out := t.openLocked(n)
 	if n == 0 {
 		t.from = from
@@ -280,14 +284,30 @@ func (t *Tap) OpenFrom(from time.Time) <-chan audio.Frame {
 	return out
 }
 
+// onItsWayLocked reports whether from may be in the buffer the microphone
+// read last, when that buffer has its read mark (MarkRead) and is not in the
+// ring yet: the microphone loop gives it to the live transcription before
+// the tap, so its words can wake the voice first. It takes that buffer to be
+// as long as the ring's newest. When the buffer before it was read late, the
+// two overlap by their read times, and from can be in both; the newer is the
+// one to start in, as in sinceLocked.
+func (t *Tap) onItsWayLocked(from time.Time) bool {
+	if t.readAt.IsZero() || len(t.spans) == 0 {
+		return false
+	}
+	last := t.spans[len(t.spans)-1]
+	return !from.Before(t.readAt.Add(-samplesDuration(int(last.end - last.begin))))
+}
+
 // sinceLocked is how many of the ring's newest samples were captured at from
 // or later. It walks back from the newest buffer and stops in the first that
 // begins at from or before it, by the buffer's own read time. The live
-// transcription times a word in the same buffer by the same read, so the
-// buffer that holds the word at from begins at from or before it, and the
-// walk stops there or in a later buffer: no sample from before from comes
-// in. Reads that came so close together that their buffers' times overlap
-// can make it stop later, and leave out audio from after from.
+// transcription times a word in the same buffer by the same read, so when the
+// ring holds the buffer with the word at from (OpenFrom checks the buffer on
+// its way first), that buffer begins at from or before it, and the walk stops
+// there or in a later buffer: no sample from before from comes in. Reads that
+// came so close together that their buffers' times overlap can make it stop
+// later, and leave out audio from after from.
 func (t *Tap) sinceLocked(from time.Time) int {
 	start, cut := t.written, false
 	for i := len(t.spans) - 1; i >= 0; i-- {

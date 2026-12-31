@@ -422,6 +422,9 @@ func TestTheTapsDropsAreLogged(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// The tap's pacer runs on the wall clock: the exchange's end throws away
+	// frames it has not sent yet, uncounted.
+	eventually(t, "the tap to drop the frames nobody read", func() bool { return r.tap.Dropped() > 0 })
 	r.quiet()
 	eventually(t, "a log line of the tap's drops", func() bool { return dropLogged(r) })
 }
