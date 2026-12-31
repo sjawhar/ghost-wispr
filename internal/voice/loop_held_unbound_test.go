@@ -4,10 +4,12 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
@@ -487,9 +489,10 @@ func TestAnAnswerHeardBeforeTheSessionStartsWaitsNoMore(t *testing.T) {
 
 // A start that settles while a conversation that ended still closes gives its
 // answer the session too. The conversation's delivery_settled line came before
-// the answer's row, so one more line names the row's exchange. Its control: a
-// start that settles while the conversation is open adds no line, as a reader
-// of the record judges the conversation's words at the first that names them.
+// the answer's row, so one more line, after the row, names its exchange. Its
+// control: a start that settles while the conversation is open adds no line, as
+// a reader of the record judges the conversation's words at the first that names
+// them.
 func TestAStartWhileTheConversationClosesRecordsItsAnswer(t *testing.T) {
 	runParallel(t)
 	for _, tc := range []struct {
@@ -497,22 +500,33 @@ func TestAStartWhileTheConversationClosesRecordsItsAnswer(t *testing.T) {
 		open bool
 		want []string
 	}{
-		{name: "control: it is open", open: true, want: []string{"sess-1 [exchanges 1 complete true]"}},
-		{name: "it closes", want: []string{" [exchanges  complete true]", "sess-1 [exchanges 1 complete true]"}},
+		{name: "control: it is open", open: true, want: []string{"sess-1 [exchanges 1 complete true] rows 1"}},
+		{name: "it closes", want: []string{" [exchanges  complete true] rows 0", "sess-1 [exchanges 1 complete true] rows 1"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r, _, c := unboundRig(t)
+			var mu sync.Mutex
+			var lines []string // each delivery_settled line, and how many rows of words were stored then
+			r, _, c := lateAnswerRigWith(t, true, func(cfg *LoopConfig, r *loopRig, rec *heldRecorder) {
+				noSession(r)
+				r.syncJournal = true // each line is written in the turn of the queue that it is about
+				timing := cfg.Timing
+				cfg.Timing = func(event, sessionID string, at monoclock.Stamp, kv ...any) {
+					timing(event, sessionID, at, kv...)
+					if event == "delivery_settled" {
+						mu.Lock()
+						defer mu.Unlock()
+						lines = append(lines, fmt.Sprintf("%s %v rows %d", sessionID, kv, len(rec.rows("said"))))
+					}
+				}
+			})
+			settled := func() []string {
+				mu.Lock()
+				defer mu.Unlock()
+				return slices.Clone(lines)
+			}
 			sayUndecided(t, c, 3201, unboundAnswer)
 			gate := make(chan struct{})
 			r.talkOf(t, c).ops.push(func() { <-gate }) // the close waits for the voice's queue
-			settled := func() (lines []string) {
-				for _, line := range r.timingLines() {
-					if line.event == "delivery_settled" {
-						lines = append(lines, fmt.Sprintf("%s %v", line.sessionID, line.kv))
-					}
-				}
-				return lines
-			}
 			starts := func() {
 				startSettles(r)
 				r.l.SessionStarted("sess-1", 1)
