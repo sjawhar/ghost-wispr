@@ -380,6 +380,7 @@ func (r *linkRig) waitCallInput(n int) *fakeCallInput {
 	r.t.Helper()
 	var in *fakeCallInput
 	r.waitFor(fmt.Sprintf("call input %d to play the call mix", n), func() bool {
+		r.t.Helper()
 		made := r.speaker.made()
 		if len(made) > n {
 			r.t.Fatalf("call inputs = %d, want %d", len(made), n)

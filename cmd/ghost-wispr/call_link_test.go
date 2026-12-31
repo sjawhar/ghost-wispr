@@ -253,6 +253,10 @@ func TestInACallTheLinkIsDownAfter250ms(t *testing.T) {
 		r.clock.Advance(10 * time.Millisecond)
 		r.waitHeld()
 		r.waitLink(call.LinkDown)
+		// The gate's hold and the link's state show before the change that
+		// counted the link down closes the call input; the change is over
+		// once waitKept returns.
+		r.link.state.waitKept()
 		if !inputs[0].isClosed() {
 			t.Error("the call input still plays after the link went down")
 		}
