@@ -2917,11 +2917,11 @@ func (l *Loop) awaitStartLocked(tk *talk) {
 	if !slices.ContainsFunc(tk.exchanges, func(ex *loopExchange) bool { return ex.sessionID == "" && ex.waits() }) {
 		return
 	}
-	l.unstarted = append(l.unstarted, tk)
 	if tk.paused {
-		l.dropUnstartedLocked("the voice was stopped", func(t *talk) bool { return t == tk })
+		l.logf(answerDropped, "the voice was stopped")
 		return
 	}
+	l.unstarted = append(l.unstarted, tk)
 	l.after(loopIdleClose, weakly(tk, func(tk *talk) {
 		l.mu.Lock()
 		defer l.unlock()
@@ -2930,13 +2930,16 @@ func (l *Loop) awaitStartLocked(tk *talk) {
 	}))
 }
 
-// dropUnstartedLocked drops the answers in those of l.unstarted that drop
-// names, and logs why, without their words.
+// answerDropped logs why an answer that waited for a start was dropped, without
+// its words.
+const answerDropped = "voice: dropped an answer that waited for a recording session: %s"
+
+// dropUnstartedLocked drops the answers in those of l.unstarted that drop names.
 func (l *Loop) dropUnstartedLocked(why string, drop func(*talk) bool) {
 	l.unstarted = slices.DeleteFunc(l.unstarted, func(tk *talk) bool {
 		dropped := drop(tk)
 		if dropped {
-			l.logf("voice: dropped an answer that waited for a recording session: %s", why)
+			l.logf(answerDropped, why)
 		}
 		return dropped
 	})
