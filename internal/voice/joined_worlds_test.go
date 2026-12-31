@@ -278,7 +278,7 @@ type worldStore struct {
 	JoinedStore
 	f    *worldFaults
 	rec  *worldRecord
-	e    *worldEnvoy // told of each flight the roster writes (flightWritten)
+	e    *worldEnvoy // told of each flight, LEAVE and JOIN the roster writes (send)
 	gone *atomic.Bool
 }
 
@@ -294,11 +294,17 @@ func (s *worldStore) refuse(name string, args ...any) error {
 	return nil
 }
 
+// AddJoinedAgent tells Envoy of a join it added (joinWritten): an agent that
+// had left has joined again from this write on.
 func (s *worldStore) AddJoinedAgent(agent, title, id string, at time.Time, o storage.MessageOrder) (bool, error) {
 	if err := s.refuse("AddJoinedAgent", agent, id); err != nil {
 		return false, err
 	}
-	return s.JoinedStore.AddJoinedAgent(agent, title, id, at, o)
+	added, err := s.JoinedStore.AddJoinedAgent(agent, title, id, at, o)
+	if added && err == nil {
+		s.e.joinWritten(agent)
+	}
+	return added, err
 }
 
 // AddJoinedAgentBeside is refused as AddJoinedAgent is. Without its own
@@ -308,14 +314,27 @@ func (s *worldStore) AddJoinedAgentBeside(agent, title, beside string, at time.T
 	if err := s.refuse("AddJoinedAgentBeside", agent, beside); err != nil {
 		return false, err
 	}
-	return s.JoinedStore.AddJoinedAgentBeside(agent, title, beside, at, o)
+	added, err := s.JoinedStore.AddJoinedAgentBeside(agent, title, beside, at, o)
+	if added && err == nil {
+		s.e.joinWritten(agent)
+	}
+	return added, err
 }
 
+// LeaveJoinedAgent tells Envoy of each LEAVE the roster writes
+// (leaveWritten), whether or not it found an open join to end: a LEAVE of an
+// agent whose join had already ended still dropped the last pointer that
+// join was owed (leaveLocked, dropOwedOfLocked), and from this write on no
+// pointer may go to it. A refused write is no LEAVE: the roster holds it.
 func (s *worldStore) LeaveJoinedAgent(agent string, at time.Time, o storage.MessageOrder) (bool, error) {
 	if err := s.refuse("LeaveJoinedAgent", agent); err != nil {
 		return false, err
 	}
-	return s.JoinedStore.LeaveJoinedAgent(agent, at, o)
+	left, err := s.JoinedStore.LeaveJoinedAgent(agent, at, o)
+	if err == nil {
+		s.e.leaveWritten(agent)
+	}
+	return left, err
 }
 
 func (s *worldStore) JoinOrderOf(agent string) (storage.MessageOrder, error) {
@@ -477,14 +496,16 @@ type worldEnvoy struct {
 	mu   sync.Mutex
 	live map[string]bool
 	away map[string][]awaySpan
-	left map[string]bool // the agent's newest applied word is LEAVE
-	// beats numbers the flight writes and the leaves in the order they
-	// happen. leftAt is the beat of each agent's leave while left holds it,
-	// and flights the beats of the flight writes of each pointer since its
-	// last send (send).
+	// beats numbers, in the roster's own order, the flights the roster
+	// writes and the LEAVE and JOIN writes that end and begin an agent's
+	// joins. The roster makes all three under its lock (beginFlight,
+	// leaveLocked, Join), so no write can come between one and its beat.
+	// flights holds the beats of each pointer's flight writes since that
+	// pointer's last send, and words each agent's LEAVE and JOIN writes
+	// (send).
 	beats   uint64
-	leftAt  map[string]uint64
 	flights map[worldFlight][]uint64
+	words   map[string][]worldWord
 	stored  []*storedPointer
 	byKey   map[string]*storedPointer
 	hold    *heldSend
@@ -585,6 +606,56 @@ func (e *worldEnvoy) flightWritten(f worldFlight) {
 	e.flights[f] = append(e.flights[f], e.beats)
 }
 
+// worldWord is a LEAVE or a JOIN of an agent as the roster wrote it, at its
+// beat: the write that ended the agent's joins (left), or the first join it
+// added after that.
+type worldWord struct {
+	beat uint64
+	left bool
+}
+
+// leaveWritten notes a LEAVE the roster wrote, under its lock: from this
+// beat no pointer may go to agent. A LEAVE of an agent that has left already
+// keeps the first one's beat.
+func (e *worldEnvoy) leaveWritten(agent string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.leftNowLocked(agent) {
+		e.beats++
+		e.words[agent] = append(e.words[agent], worldWord{beat: e.beats, left: true})
+	}
+}
+
+// joinWritten notes a join the roster added, under its lock: from this beat
+// an agent that had left has joined again.
+func (e *worldEnvoy) joinWritten(agent string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.leftNowLocked(agent) {
+		e.beats++
+		e.words[agent] = append(e.words[agent], worldWord{beat: e.beats})
+	}
+}
+
+// leftNowLocked reports whether agent's newest LEAVE or JOIN write is a
+// LEAVE.
+func (e *worldEnvoy) leftNowLocked(agent string) bool {
+	words := e.words[agent]
+	return len(words) > 0 && words[len(words)-1].left
+}
+
+// leftAtLocked reports whether agent had left at beat: its newest LEAVE or
+// JOIN write before that beat is a LEAVE.
+func (e *worldEnvoy) leftAtLocked(agent string, beat uint64) bool {
+	words := e.words[agent]
+	for i := len(words) - 1; i >= 0; i-- {
+		if words[i].beat < beat {
+			return words[i].left
+		}
+	}
+	return false
+}
+
 func (e *worldEnvoy) send(r *envoy.SendRequest) (envoy.SendResult, error) {
 	text := sentPointer{text: r.Message}
 	num := func(f string) int64 { n, _ := strconv.ParseInt(text.field(f), 10, 64); return n }
@@ -595,12 +666,29 @@ func (e *worldEnvoy) send(r *envoy.SendRequest) (envoy.SendResult, error) {
 	// way when a LEAVE applies cannot be called back. The send begins when
 	// the roster writes its flight under the roster's lock (beginFlight),
 	// not when this call takes Envoy's lock: the sender can wait between the
-	// two while a whole LEAVE applies (seed 435). So the send breaks R5 when
-	// its agent has left and no flight of this pointer was written since its
-	// last send, or the newest one came after the leave.
+	// two while a whole LEAVE applies (seed 435). The LEAVE is the roster's
+	// own write too (leaveWritten), made under the same lock, so a flight
+	// written before it and one written after it are told apart with no
+	// window between them. So the send breaks R5 when its agent had left at
+	// the newest flight write of this pointer since its last send, or, with
+	// none, has left now. Each send takes every such beat, so a flight write
+	// excuses one send: a later send of the same pointer with no flight
+	// written again is judged by the agent's word as it is sent. A send that
+	// Envoy stored already under its key reaches no one again (store), so it
+	// breaks nothing whatever its beat.
+	//
+	// One leniency stays. A flight written before a LEAVE whose own send
+	// never came, because its unit stopped between the write and the send
+	// (envoyLink), excuses one later send of that same pointer after the
+	// LEAVE with no flight written for it. The LEAVE cannot take such beats
+	// back: the beat of a send still on its way looks the same, and seed
+	// 435's send is one.
 	beats := e.flights[flight]
 	delete(e.flights, flight)
-	left := e.left[r.Target] && (len(beats) == 0 || beats[len(beats)-1] > e.leftAt[r.Target])
+	left := e.leftNowLocked(r.Target)
+	if len(beats) > 0 {
+		left = e.leftAtLocked(r.Target, beats[len(beats)-1])
+	}
 	h := e.hold
 	held := h != nil && !h.taken && h.agent == r.Target
 	if held {
@@ -1001,10 +1089,6 @@ func (w *world) deliver(m worldMail) {
 		w.leave(m.agent)
 		return
 	}
-	w.e.mu.Lock()
-	w.e.left[m.agent] = false
-	delete(w.e.leftAt, m.agent)
-	w.e.mu.Unlock()
 	w.dropDue(m.agent)
 	if old := w.joins[m.agent]; old != nil {
 		if w.now != nil && old.meeting == w.now.id && w.now.endFailed() {
@@ -1029,15 +1113,10 @@ func (w *world) deliver(m worldMail) {
 }
 
 // leave applies a LEAVE of agent now: its joins end, and it is owed nothing.
+// Envoy judges R5 from the roster's own LEAVE write (leaveWritten), not from
+// here: the roster has applied the LEAVE before this runs.
 func (w *world) leave(agent string) {
-	w.e.mu.Lock()
-	if !w.e.left[agent] {
-		w.e.beats++
-		w.e.leftAt[agent] = w.e.beats
-	}
-	w.e.left[agent] = true
 	w.leaves = append(w.leaves, worldLeave{agent, w.clockNow()})
-	w.e.mu.Unlock()
 	w.dropDue(agent)
 	delete(w.joins, agent)
 	delete(w.past, agent)
@@ -2115,6 +2194,15 @@ func worldsToRun(t *testing.T) (count, from int) {
 	return count, from
 }
 
+// newWorldEnvoy is the Envoy of a world whose faults are f, with nothing in
+// it yet.
+func newWorldEnvoy(f *worldFaults, rec *worldRecord, now func() time.Time) *worldEnvoy {
+	return &worldEnvoy{
+		f: f, rec: rec, now: now, live: map[string]bool{}, away: map[string][]awaySpan{},
+		flights: map[worldFlight][]uint64{}, words: map[string][]worldWord{}, goneRead: map[string]uint64{}, byKey: map[string]*storedPointer{},
+	}
+}
+
 // runWorld runs the world of seed and gives back its problems, its record,
 // its timeline, and how many meetings it held, how many it refined and how
 // many pointers Envoy stored.
@@ -2124,7 +2212,7 @@ func runWorld(t *testing.T, seed int) (problems, record []string, timeline strin
 	rig.clock.Advance(3 * time.Hour)
 	f := &worldFaults{seed: uint64(seed), made: map[string]uint64{}}
 	rec := &worldRecord{now: rig.clock.Now}
-	e := &worldEnvoy{f: f, rec: rec, now: rig.clock.Now, live: map[string]bool{}, away: map[string][]awaySpan{}, left: map[string]bool{}, leftAt: map[string]uint64{}, flights: map[worldFlight][]uint64{}, goneRead: map[string]uint64{}, byKey: map[string]*storedPointer{}}
+	e := newWorldEnvoy(f, rec, rig.clock.Now)
 	w := &world{
 		t: t, seed: seed, rig: rig, f: f, rec: rec, e: e, rng: rng, gone: &atomic.Bool{},
 		byID: map[string]*worldMeeting{}, newest: map[string]uint64{}, joins: map[string]*worldJoin{}, past: map[string]*worldJoin{}, held: map[string]uint64{},
@@ -2270,6 +2358,75 @@ func TestALivePointerThatLandsLateLeavesTheLastPointerAsItWas(t *testing.T) {
 			if *owed[0].Owed != c.owed {
 				t.Errorf("the last pointer of agent-1 is (%d,%d] %d lines; the live pointer over (0,50] landed after the end fixed it, so it must stay (%d,%d] %d lines",
 					owed[0].Owed.SinceMs, owed[0].Owed.ToMs, owed[0].Owed.Lines, c.owed.SinceMs, c.owed.ToMs, c.owed.Lines)
+			}
+		})
+	}
+}
+
+// TestTheWorldsJudgeOfR5OrdersEachSendByItsFlightWrite fails if the random
+// worlds' judge of R5 (worldEnvoy.send) passes a send it must fail, or fails
+// one it must pass, on orders of the roster's writes built by hand. The
+// worlds rarely put a LEAVE between a round's plan and its flight write, so
+// a roster cut to send after a LEAVE can run hundreds of worlds without the
+// order arising; this shows the judge live on each order, whatever the
+// worlds reach. The steps are the roster's writes as the world's store
+// reports them, a flight (f), a LEAVE (l) and a JOIN that adds a join (j),
+// and the sends of the one pointer, one Envoy stores (s) and one it refuses
+// (r).
+func TestTheWorldsJudgeOfR5OrdersEachSendByItsFlightWrite(t *testing.T) {
+	runParallel(t)
+	rig := newJoinRig(t, "")
+	p := pointer{join: 7, agent: "a1", sessionID: "m1", since: 100, to: 200, lines: 2, ended: true}
+	req := &envoy.SendRequest{Target: p.agent, Message: rig.roster.pointerText(p), Reply: envoy.ReplyNone, IdempotencyKey: pointerKey(p)}
+	flight := worldFlight{p.join, p.sessionID, p.since, p.to, p.ended}
+	for _, c := range []struct {
+		steps string
+		r5    bool
+		why   string
+	}{
+		{"fs", false, "control: the agent never left"},
+		{"fls", false, "the flight was written before the LEAVE, so the pointer was on its way (seed 435)"},
+		{"lfs", true, "the flight was written after the LEAVE"},
+		{"ls", true, "no flight was written for this send, and the agent has left"},
+		{"frls", true, "the refused send took the flight's beat, so the send after the LEAVE has none"},
+		{"ffrls", true, "one send takes every beat of its pointer: the older flight write does not excuse a later send"},
+		{"fsls", false, "Envoy stored this send under its key already, so it reaches no one again"},
+		{"lfjs", true, "the flight was written while the agent had left; its JOIN after that does not excuse it"},
+		{"ljfs", false, "the agent joined again before the flight was written"},
+		{"lfls", true, "a second LEAVE keeps the first one's beat, so the flight between them is after a LEAVE"},
+	} {
+		t.Run(c.steps, func(t *testing.T) {
+			e := newWorldEnvoy(&worldFaults{made: map[string]uint64{}}, &worldRecord{now: rig.clock.Now}, rig.clock.Now)
+			for _, step := range c.steps {
+				switch step {
+				case 'f':
+					e.flightWritten(flight)
+				case 'l':
+					e.leaveWritten(p.agent)
+				case 'j':
+					e.joinWritten(p.agent)
+				case 's':
+					if _, err := e.send(req); err != nil {
+						t.Fatalf("control: Envoy refused a send it should store: %v", err)
+					}
+				case 'r':
+					h := e.holdNext(p.agent, false)
+					h.release <- heldOutcome{err: errors.New("the send was refused")}
+					if _, err := e.send(req); err == nil {
+						t.Fatal("control: Envoy stored a send it should refuse")
+					}
+				default:
+					t.Fatalf("no step %q", step)
+				}
+			}
+			var r5 []string
+			for _, bad := range e.bad {
+				if strings.HasPrefix(bad, "R5:") {
+					r5 = append(r5, bad)
+				}
+			}
+			if got := len(r5) > 0; got != c.r5 || len(r5) > 1 {
+				t.Errorf("after %s the judge found %q; want R5 %t: %s", c.steps, r5, c.r5, c.why)
 			}
 		})
 	}
