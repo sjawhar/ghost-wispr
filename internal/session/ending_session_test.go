@@ -457,34 +457,42 @@ func switchesOnAPhase(files []*ast.File, name string, want []string) bool {
 // phaseScope is what one file calls the phases it reads: the name that file
 // gives this package in its own imports, which a renamed import changes
 // (import meeting ".../internal/session"), whether a bare PhaseX names this
-// package's phase there, and the constants of its package declared from a
-// phase.
+// package's phase there, and the constants declared from a phase that it
+// can see.
 type phaseScope struct {
 	pkg string
 	// bare is a file of this package, or one that imports it with a dot:
 	// only there is a bare PhaseX the phase of that name. Anywhere else it
 	// is that package's own name, a phase only when declared from one.
-	bare    bool
+	bare bool
+	// own is each constant this file declares from a phase. A file is
+	// compiled with its own declarations, whichever build alternative it
+	// is, so it reads its own constants before the package's.
+	own map[string]string
+	// aliases is each constant of the package declared from a phase, shared
+	// by the files of its directory. Build alternatives (phase_linux.go,
+	// phase_windows.go) may declare one name from different phases: that
+	// name is "", which names no phase, because no file but the one that
+	// declares it can know which alternative it is compiled with. In own,
+	// "" is a constant this file declares from such a name.
 	aliases map[string]string
 }
 
 // phaseName is the name of the phase expr names, as a reader writes it:
 // PhaseX in this package (or through a dot import), meeting.PhaseX in a
 // package that imports this one under the name meeting, or the name of a
-// constant declared from one of those (scope.aliases), which names the
-// phase without writing its name, whatever that name is. A nil scope is
-// this package's own.
+// constant declared from one of those (scope.own, then scope.aliases),
+// which names the phase without writing its name, whatever that name is. A
+// constant that build alternatives declare from different phases names
+// none. A nil scope is this package's own.
 func phaseName(expr ast.Expr, scope *phaseScope) (string, bool) {
 	switch named := expr.(type) {
 	case *ast.Ident:
 		if strings.HasPrefix(named.Name, "Phase") && (scope == nil || scope.bare) {
 			return named.Name, true
 		}
-		if scope == nil {
-			return "", false
-		}
-		phase, ok := scope.aliases[named.Name]
-		return phase, ok
+		phase, declared := phaseConstant(named, scope)
+		return phase, declared && phase != ""
 	case *ast.SelectorExpr:
 		if scope == nil || scope.pkg == "" {
 			return "", false
@@ -495,16 +503,44 @@ func phaseName(expr ast.Expr, scope *phaseScope) (string, bool) {
 	return "", false
 }
 
+// phaseConstant is the phase of the constant expr names in scope, and
+// whether expr is one declared from a phase: "" when build alternatives
+// declare it from different phases.
+func phaseConstant(expr ast.Expr, scope *phaseScope) (phase string, declared bool) {
+	ident, ok := expr.(*ast.Ident)
+	if !ok || scope == nil {
+		return "", false
+	}
+	if phase, declared = scope.own[ident.Name]; declared {
+		return phase, true
+	}
+	phase, declared = scope.aliases[ident.Name]
+	return phase, declared
+}
+
+// joinPhase is what a constant names once a declaration of it from phase
+// is read, where it named old if had: one phase while every declaration
+// read gives that phase, and "" once two give different ones, or one gives
+// "". A name never leaves "", so phaseScopes ends.
+func joinPhase(old string, had bool, phase string) string {
+	if had && old != phase {
+		return ""
+	}
+	return phase
+}
+
 // phaseScopes reads what each file calls the phases: the name that file
-// gives this package in its own imports, and each constant of its package
-// declared from a phase (const startingPhase = meeting.PhaseStarting, or
-// from another such constant), which decides a phase without writing the
-// phase's name. The import name is each file's own, because Go lets two
-// files of one package name the same import differently, and one file's
-// renamed import must not silence the readers of the others. Constants are
-// the directory's, as the package shares them, so two packages that give
-// the same name to constants of different phases are read as the last one
-// found. The scopes are keyed by file name.
+// gives this package in its own imports, and each constant declared from a
+// phase (const startingPhase = meeting.PhaseStarting, or from another such
+// constant), which decides a phase without writing the phase's name. The
+// import name is each file's own, because Go lets two files of one package
+// name the same import differently, and one file's renamed import must not
+// silence the readers of the others. Constants are each file's own first,
+// then the directory's, as the package shares them. A name that two files
+// of one directory declare from different phases, as build alternatives
+// can, names no phase but in the file that declares it: a reader elsewhere
+// that relies on it is a finding, never a pass. The scopes are keyed by
+// file name.
 func phaseScopes(fset *token.FileSet, files []*ast.File) map[string]*phaseScope {
 	const path = `"github.com/sjawhar/ghost-wispr/internal/session"`
 	aliases := map[string]map[string]string{}
@@ -514,7 +550,7 @@ func phaseScopes(fset *token.FileSet, files []*ast.File) map[string]*phaseScope 
 		if aliases[dir] == nil {
 			aliases[dir] = map[string]string{}
 		}
-		scope := &phaseScope{bare: phaseInThisPackage(dir), aliases: aliases[dir]}
+		scope := &phaseScope{bare: phaseInThisPackage(dir), own: map[string]string{}, aliases: aliases[dir]}
 		for _, imported := range file.Imports {
 			if imported.Path == nil || imported.Path.Value != path {
 				continue
@@ -528,6 +564,9 @@ func phaseScopes(fset *token.FileSet, files []*ast.File) map[string]*phaseScope 
 		}
 		scopes[phaseFile(fset, file)] = scope
 	}
+	// Each pass reads every declaration again until none changes what a
+	// name names. A name only moves from unknown to one phase to "", so the
+	// passes end.
 	for grew := true; grew; {
 		grew = false
 		for _, file := range files {
@@ -547,11 +586,16 @@ func phaseScopes(fset *token.FileSet, files []*ast.File) map[string]*phaseScope 
 							continue
 						}
 						phase, ok := phaseName(value.Values[i], scope)
-						if !ok || scope.aliases[name.Name] == phase {
+						if _, declared := phaseConstant(value.Values[i], scope); !ok && !declared {
 							continue
 						}
-						scope.aliases[name.Name] = phase
-						grew = true
+						for _, names := range []map[string]string{scope.own, scope.aliases} {
+							old, had := names[name.Name]
+							if next := joinPhase(old, had, phase); !had || next != old {
+								names[name.Name] = next
+								grew = true
+							}
+						}
 					}
 				}
 			}
