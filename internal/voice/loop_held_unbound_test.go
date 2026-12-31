@@ -73,7 +73,9 @@ func tellsOnce(t *testing.T, r *loopRig, rec *heldRecorder, answers ...string) (
 		exchanges = nil
 		for _, answer := range answers {
 			var rows []string
-			for _, row := range rec.rows("said") {
+			said := rec.rows("said")
+			for i := range said {
+				row := &said[i]
 				if strings.TrimSpace(row.Text) == answer && row.Exchange < told.exchange(r, t) {
 					rows = append(rows, fmt.Sprintf("held %v", row.Held))
 					exchanges = append(exchanges, row.Exchange)
