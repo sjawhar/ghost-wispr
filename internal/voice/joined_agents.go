@@ -1267,9 +1267,9 @@ func (r *JoinedAgents) flyPointer(ctx context.Context, p pointer, timing *pointe
 // go, and reports whether it may go at all, and whether the pointers behind
 // it in this sender may go on. Nothing is sent when the write fails — the
 // unit could then tell neither that the pointer went nor that it did not —
-// and nothing when the row has moved on from the pointer
-// (owesPointerLocked) or no longer listens to that meeting, which is what
-// the store reports false for.
+// and nothing when the rows cannot be read, or the row has moved on from
+// the pointer (owesPointerLocked), or no longer listens to that meeting,
+// which is what the store reports false for.
 func (r *JoinedAgents) beginFlight(p pointer) (send, skip bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1312,8 +1312,17 @@ func (r *JoinedAgents) beginFlight(p pointer) (send, skip bool) {
 // behind it: the end hook's own sender placed it, or a leave dropped it,
 // after this sender planned it. Every other refusal holds the pointers
 // behind it, so an agent hears the end of one meeting before the next one.
+// A read of the rows that fails is such a refusal: a row the read did not
+// return is no row that owes nothing, and taken for one it let the next
+// meeting's pointer go before the resend of a last pointer (spec v17: the
+// resend goes before any newer pointer to that agent). The next sender
+// reads the rows again and sends them in order.
 func (r *JoinedAgents) owesPointerLocked(p pointer) (owes, gone bool) {
-	rows := r.joinedRowsLocked()
+	rows, err := r.joinedRowsLocked()
+	if err != nil {
+		r.cfg.Logf("voice: the joins could not be read before the pointer of %s for the meeting %q, so it and the pointers behind it wait for the next sender", p.agent, p.sessionID)
+		return false, false
+	}
 	for i := range rows {
 		a := &rows[i]
 		if a.ID != p.join || a.SessionID != p.sessionID {
@@ -1579,7 +1588,9 @@ func (r *JoinedAgents) applyAnswerLocked(agent string, answered map[string]envoy
 		return false
 	}
 	gone := false
-	rows := r.joinedRowsLocked()
+	// A failed read is logged (open, owedLocked); the rows it returned are
+	// still answered, and the next round reads them all again.
+	rows, _ := r.joinedRowsLocked()
 	for i := range rows {
 		a := &rows[i]
 		if a.Agent != agent {
@@ -1703,24 +1714,28 @@ func (r *JoinedAgents) unbindLocked(a *storage.JoinedAgent, at time.Time) {
 
 // joinedRowsLocked are the joins the roster still acts on: those open and
 // those owed a last pointer. A join owed one has ended, so no row is in both
-// sets.
-func (r *JoinedAgents) joinedRowsLocked() []storage.JoinedAgent {
+// sets. A read that fails, which open and owedLocked log, is reported with
+// the rows read before it: a caller that decides by a row's absence, as
+// owesPointerLocked does, must not decide on rows a failed read left out.
+func (r *JoinedAgents) joinedRowsLocked() ([]storage.JoinedAgent, error) {
 	rows, err := r.open()
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	owed, err := r.owedLocked()
 	if err != nil {
-		return rows
+		return rows, err
 	}
-	return append(rows, owed...)
+	return append(rows, owed...), nil
 }
 
 // joinedAgentsLocked are the agents of those rows, and of each binding no
 // answer has checked (checkBindingsLocked), each once: an agent owed the end
 // of one meeting and joined to the next is one Envoy read, not two.
 func (r *JoinedAgents) joinedAgentsLocked() []string {
-	rows := r.joinedRowsLocked()
+	// A failed read is logged (open, owedLocked); the agents of the rows it
+	// returned are still read this round.
+	rows, _ := r.joinedRowsLocked()
 	var agents []string
 	seen := map[string]bool{}
 	add := func(agent string) {
