@@ -2310,6 +2310,15 @@ func (l *Loop) callLocked(tk *talk, e *TalkEvent, now time.Time) {
 		text, _, _ := ex.heardText()
 		return text
 	}
+	c.call.HeardLater = func() (string, bool) {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if l.ex == nil || l.ex == ex {
+			return "", false
+		}
+		text, _, _ := l.ex.heardText()
+		return text, true
+	}
 	l.bindLocked(ex)
 	tk.calls[c.call.ID] = c
 	switch {

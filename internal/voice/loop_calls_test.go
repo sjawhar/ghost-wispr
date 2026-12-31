@@ -374,6 +374,17 @@ func TestACallCarriesItsExchangesHeardText(t *testing.T) {
 		if now := call.HeardNow(); now != "Wispr, file an issue: the tap leaks." || call.Heard != "Wispr, file an issue:" {
 			t.Errorf("HeardNow is %q and Heard %q, want the later words in the first alone", now, call.Heard)
 		}
+		r.quietPastWork()
+		if said, open := call.HeardLater(); said != "" || open || r.exchangeOpen() {
+			t.Errorf("after the exchange, HeardLater is %q, open %v; want no later one", said, open)
+		}
+		r.hear("Wispr, no, docs.", true)
+		if said, open := call.HeardLater(); said != "Wispr, no, docs." || !open {
+			t.Errorf("HeardLater is %q, open %v; want the words of the exchange that is open now", said, open)
+		}
+		if now := call.HeardNow(); now != "Wispr, file an issue: the tap leaks." {
+			t.Errorf("HeardNow is %q; want the words of the call's own exchange", now)
+		}
 	})
 	t.Run("results with no word timings", func(t *testing.T) {
 		r := newLoopRig(t, true, nil)

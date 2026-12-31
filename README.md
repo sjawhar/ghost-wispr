@@ -781,21 +781,36 @@ project. The review answers yes, no or unsure, and only a yes files:
 - It is unsure when the room used a word like the project's key, but perhaps not to say where to
   file: to describe the problem ("we ran into a web issue"), in the title, or inside a longer name
   ("in open data"). Then the voice asks one question, "Do you mean the WEB project?". When the room
-  says yes, in that exchange or the next one, the issue is filed once. When it names another project,
-  the issue goes there. Any other answer, a question back included, is meant to file nothing. With two
-  unclear issues in one request, the voice is sent to ask about one, and the other waits for the answer.
+  says yes, in that exchange or the next one, the issue is filed once. When it says the key of another
+  project, the issue goes there; "no, the other one" gets a question. Any other answer, a question back
+  included, is meant to file nothing. With two unclear issues in one request, the voice is sent to ask
+  about one, and the other waits for the answer. While that question is open, a yes could be to either, so
+  the other issue gets no question of its own: once the room has spoken, the voice has it say the other
+  project's key, and only the key files that issue. A yes after that could be to either, so it files
+  neither, and the review is asked which project the room named, not whether it said yes. The answer to
+  the first question does not count for the other issue. All this holds in the next exchange too.
 - When the review fails, or gives no answer in 15 seconds, the error sound plays, and the voice is
   told to say that the issue was not filed, and why.
 
-The unit checks one thing itself. When the review says yes, but the room's words have the key only as the
+An issue is filed once in a meeting. When the voice calls again for a project and title that it has filed
+there, nothing more is filed, and the voice gets the first issue's key to tell the room. For a second issue,
+the room gives another title, or has the first one undone.
+
+After a "no", only a key that the room says since then counts: "Garden. No, docs." files nothing in GARDEN,
+also when a call for GARDEN is still being reviewed as the room says it. An issue that is already written
+stays, and the room can have it undone. When the same title then goes to another project, the voice gets both
+keys to tell the room.
+
+The unit checks the words itself too. When the review says yes, but the room's words have the key only as the
 start of a longer word, the voice asks as well: "the Smokehouse project" can be one that Dispatch does not
 have, and is no reason to file in SMOKE. The same check asks about a longer form that does mean the
 project, such as "infrastructure" for INFRA, and about an issue's key, such as WEB-12. It is not made when
-the room also said the key as a word.
+the room also said the key as a word, unless the longer form is, or starts, another project's key: then the
+room can mean either, and neither gets the issue.
 It reads the room's answer too, so "Yes, planning." gets the question again. The unit sends the voice to ask
 about one project at most twice in an exchange, also when other issues are called for or filed in between.
 Then it tells the voice not to ask that again, to say that nothing was filed, and to have the room say the
-project's key; the voice's model can still ask once more by itself.
+project's key. Only the key files the issue then, not a yes. The voice's model can still ask once more by itself.
 
 The recorder's last words can come after the voice's call. When some do, the review is made once more,
 with them, and has 15 seconds again. When still more come during that second review, its yes counts as

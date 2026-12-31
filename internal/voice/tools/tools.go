@@ -26,18 +26,24 @@ type Function struct {
 
 // Call is one request from a voice to run a Function.
 type Call struct {
-	ID, Name       string
-	Args           json.RawMessage
-	SessionID      string
-	Exchange       int
-	At             time.Time
-	Heard          string
-	HeardFrom      time.Time
-	HeardTo        time.Time
-	HeardNow       func() string // Heard with the room's words that came since the call; nil: none came
+	ID, Name  string
+	Args      json.RawMessage
+	SessionID string
+	Exchange  int
+	At        time.Time
+	Heard     string
+	HeardFrom time.Time
+	HeardTo   time.Time
+	// HeardNow is Heard with the room's words that came since the call; nil:
+	// none came. HeardLater is what the room has said in a later exchange, and
+	// whether one is open; nil: none is.
+	HeardNow       func() string
+	HeardLater     func() (said string, open bool)
 	act            string
 	resolvedPerson string
-	admitted       *Act // the Dispatch write or undo admitAct admitted, for runAct
+	admitted       *Act             // the Dispatch write or undo admitAct admitted, for runAct
+	created        dispatch.Created // what runAct made, also when Dispatch did not confirm it
+	filing         *filing          // the issue that this call files (filedAlready)
 }
 
 // Status is a function call's outcome.
@@ -171,8 +177,11 @@ type Set struct {
 	// took the act back, whatever its record says.
 	undone map[string]map[string]string
 	// asked holds, by session, the question whether the room means a project
-	// (reviewProject), until a yes, and then how often each was sent.
+	// (reviewProject), until a yes or, by its key, a filing of the same
+	// issue, and then how often each question was sent.
 	asked map[string]*projectAsk
+	// filings holds, by issue, the call that files or has filed it.
+	filings map[issueKey]*filing
 }
 
 // New returns the S1 read functions configured with their dependencies.
@@ -184,6 +193,7 @@ func New(cfg *Config) *Set {
 		handlers: make(map[string]handler), calls: make(map[string]*runningCall),
 		actNumbers: make(map[string]int), undone: make(map[string]map[string]string),
 		asked:     make(map[string]*projectAsk),
+		filings:   make(map[issueKey]*filing),
 		clock:     cfg.Clock,
 		actConfig: cfg,
 	}
@@ -225,7 +235,8 @@ func (s *Set) Functions() []Function {
 // Run invokes the named function, or reports an unknown function to the voice.
 //
 //nolint:gocritic // hugeParam: K2 passes Call by value
-func (s *Set) Run(ctx context.Context, call Call) Result {
+func (s *Set) Run(ctx context.Context, call Call) (told Result) {
+	defer func() { told = s.endFiling(&call, told) }()
 	if err := ctx.Err(); err != nil {
 		s.mu.Lock()
 		handler, ok := s.handlers[call.Name]
