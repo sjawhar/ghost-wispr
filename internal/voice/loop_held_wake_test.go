@@ -28,15 +28,25 @@ func lateAnswerRig(t *testing.T, keeps bool, changes ...func(*loopRig)) (*loopRi
 // lateAnswerRigOver is lateAnswerRig with over's recorder in front of the record.
 func lateAnswerRigOver(t *testing.T, keeps bool, over func(*heldRecorder) Recorder, changes ...func(*loopRig)) (*loopRig, *heldRecorder, *fakeTalk) {
 	t.Helper()
-	var rec *heldRecorder
-	r := newLoopRig(t, keeps, func(cfg *LoopConfig, r *loopRig) {
-		rec = &heldRecorder{fakeLoopRecorder: r.rec}
+	return lateAnswerRigWith(t, keeps, func(cfg *LoopConfig, r *loopRig, rec *heldRecorder) {
 		cfg.Recorder = over(rec)
-		cfg.Red = func() bool { return true } // the answer sound needs it
-		cfg.Waiting = &fakeWaitingLight{}
 		for _, change := range changes {
 			change(r)
 		}
+	})
+}
+
+// lateAnswerRigWith is lateAnswerRig with change made to the loop's config,
+// whose recorder is the record.
+func lateAnswerRigWith(t *testing.T, keeps bool, change func(*LoopConfig, *loopRig, *heldRecorder)) (*loopRig, *heldRecorder, *fakeTalk) {
+	t.Helper()
+	var rec *heldRecorder
+	r := newLoopRig(t, keeps, func(cfg *LoopConfig, r *loopRig) {
+		rec = &heldRecorder{fakeLoopRecorder: r.rec}
+		cfg.Recorder = rec
+		cfg.Red = func() bool { return true } // the answer sound needs it
+		cfg.Waiting = &fakeWaitingLight{}
+		change(cfg, r, rec)
 	})
 	c := r.wake("post a note on XYZ-37")
 	c.barrier(t) // wake returns before the loop has the conversation
