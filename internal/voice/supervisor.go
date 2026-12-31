@@ -3246,8 +3246,8 @@ func (l *Loop) settleLocked(ex *loopExchange, sessionID string) {
 
 // takeSessionLocked is settleLocked without the calls. Of the words of an
 // exchange that ended before its session started, it records those that wait or
-// are not decided yet. What the room heard then is in no record, and can still
-// end an answer that waits (endHeardLocked).
+// are not decided yet. What the room heard then is in no record, and can end an
+// answer that waits only while ex's conversation lasts (endHeardLocked).
 func (l *Loop) takeSessionLocked(ex *loopExchange, sessionID string) {
 	ex.bound, ex.sessionID = true, sessionID
 	if sessionID != "" {
