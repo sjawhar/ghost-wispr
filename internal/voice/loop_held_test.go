@@ -644,6 +644,7 @@ func TestAPendingAnswerIsJoinedWhateverOrderItsPiecesAreDecidedIn(t *testing.T) 
 		t.Run(fmt.Sprint(order), func(t *testing.T) {
 			r, rec, _ := heldRig(t)
 			c := r.wake("check the bridge")
+			c.toldAtOpen(t) // its read of the record ends the run of words that wait then
 			c.setPending(1)
 			r.quietPastWork()
 			const speech = 601

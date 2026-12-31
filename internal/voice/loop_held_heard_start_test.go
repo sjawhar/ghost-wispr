@@ -411,7 +411,7 @@ func (r *downRecorder) AddVoiceItem(item storage.VoiceItem) (int64, bool, error)
 // for the voice, which then says the start. The rest waits, decided or not, and
 // the next wake tells it and nothing of the start, when the read failed, since
 // another answer could not be stored; when the voice did not take the wake's
-// text; and when it got the call's answer only once it spoke, also with words
+// text or the call's answer; and when it got that only once it spoke, also with words
 // that the room did not hear, or with half of the start in a speech before. In
 // the controls the voice got the read, so most of what it was told, the start,
 // ends the rest too; and with no read the rest waits.
@@ -430,6 +430,7 @@ func TestTheRestOfAnAnswerWaitsUntilItsVoiceGetsIt(t *testing.T) {
 		{"wake", "the voice does not take it", []bool{true}, waits},
 		{"call", "", []bool{true, false}, nil},
 		{"call", "the read fails", []bool{true, false}, append(waits, other)},
+		{"call", "the voice does not take it", []bool{true, false}, waits},
 		{"call", "the voice speaks before it", []bool{true, false}, waits},
 		{"call", "the voice began unheard before it", []bool{true, false}, waits},
 		{"call", "between two speeches that say the start", []bool{true, false}, waits},
@@ -484,7 +485,7 @@ func TestTheRestOfAnAnswerWaitsUntilItsVoiceGetsIt(t *testing.T) {
 						}
 					case "call":
 						switch tc.trouble {
-						case "the voice speaks before it":
+						case "the voice speaks before it", "the voice does not take it":
 							answer = next.by.blockAnswers()
 						case "between two speeches that say the start":
 							half := strings.Index(start, " beside")
@@ -508,6 +509,14 @@ func TestTheRestOfAnAnswerWaitsUntilItsVoiceGetsIt(t *testing.T) {
 						synctest.Wait()
 						if a, _ := answerTo(next.by, "state"); strings.Contains(a.Output, waits[0]) != (tc.trouble != "the read fails") {
 							t.Fatalf("control: wispr_state said %q", a.Output)
+						}
+						if tc.trouble == "the voice does not take it" {
+							time.Sleep(loopVoiceWait + time.Second)
+							synctest.Wait()
+						}
+						failed := slices.ContainsFunc(r.logsNow(), func(s string) bool { return strings.Contains(s, "answer a function call") })
+						if failed != (tc.trouble == "the voice does not take it") {
+							t.Fatalf("control: the voice did not take the call's answer: %v; the logs are %q", failed, r.logsNow())
 						}
 					}
 					r.clock.Advance(10 * time.Millisecond)
