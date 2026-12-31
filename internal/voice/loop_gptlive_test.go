@@ -563,7 +563,7 @@ func newLiveRig(t *testing.T, change func(*liveRig)) *liveRig {
 			defer r.mu.Unlock()
 			return r.session, r.seq
 		},
-		SessionOfStart: func(seq uint64) (string, bool) { r.mu.Lock(); defer r.mu.Unlock(); return r.starts[seq], false },
+		SessionOfStart: func(seq uint64) string { r.mu.Lock(); defer r.mu.Unlock(); return r.starts[seq] },
 		Timing: func(event, _ string, _ monoclock.Stamp, _ ...any) {
 			r.mu.Lock()
 			defer r.mu.Unlock()

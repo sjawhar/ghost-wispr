@@ -100,19 +100,15 @@ type Recorder struct {
 	// session's (StartTestSession).
 	sessionRate int
 	sessionTest bool
-	// unsavedID and unsavedPath name a recording that was closed but could
-	// not be saved, captured at unsavedRate, a test session's if
-	// unsavedTest; EndSession for that session saves it, unless
-	// DiscardUnsaved gave up on it first.
+	// unsavedID and unsavedPath name a recording EndSession closed but could
+	// not save, captured at unsavedRate, a test session's if unsavedTest;
+	// EndSession for that session saves it, unless DiscardUnsaved gave up on
+	// it first.
 	unsavedID   string
 	unsavedPath string
 	unsavedRate int
 	unsavedTest bool
-	// closed is the recording CloseSession closed, which EndSession for its
-	// session saves.
-	closed closedRecording
-	// savingPath is the raw recording CloseSession closed or EndSession is
-	// saving now.
+	// savingPath is the raw recording EndSession is saving now.
 	savingPath string
 	// rates keeps the rate of each session's raw recording, which the raw
 	// file does not (UseSessionRates); nil keeps none.
@@ -346,71 +342,38 @@ func (r *Recorder) takeLeadLocked() (before, held []byte) {
 	return before, held
 }
 
-// closedRecording is a session's recording that CloseSession closed and
-// EndSession has not taken to save yet: its session, its raw file, the rate
-// it was captured at, and whether it is a test session's.
-type closedRecording struct {
-	id, path string
-	rate     int
-	test     bool
-}
-
-// CloseSession closes session sessionID's recording: the audio taken from
-// now on is no longer that session's (SinceClose counts it), and
-// EndSession(sessionID) saves the recording. It saves nothing and runs no
-// encoder, so a caller can hold its own lock across it and read where the
-// recording closed before anything that takes that lock sees the recording
-// closed (session.Manager). It never takes another lock. For any session but
-// the one recording it closes nothing. A raw file that does not close is
-// kept for that session's EndSession to save again, as a recording that
-// could not be saved is, and its error is returned.
-func (r *Recorder) CloseSession(sessionID string) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.closeLocked(sessionID)
-}
-
-// closeLocked is CloseSession. It must be called with r.mu held.
-func (r *Recorder) closeLocked(sessionID string) error {
-	if sessionID == "" || sessionID != r.sessionID || r.rawFile == nil {
-		return nil
-	}
-	rawPath, rawFile, rate, test := r.rawPath, r.rawFile, r.sessionRate, r.sessionTest
-	r.sessionID, r.rawPath, r.rawFile = "", "", nil
-	r.sinceClose = 0
-	if err := rawFile.Close(); err != nil {
-		r.unsavedID, r.unsavedPath, r.unsavedRate, r.unsavedTest = sessionID, rawPath, rate, test
-		return fmt.Errorf("close raw pcm file: %w", err)
-	}
-	r.closed = closedRecording{id: sessionID, path: rawPath, rate: rate, test: test}
-	r.savingPath = rawPath
-	return nil
-}
-
-// EndSession closes session sessionID's recording (CloseSession), unless
-// CloseSession closed it already, and saves it, returning the saved file: a
-// test session's as WAV (StartTestSession), any other's as MP3, else WAV. If
-// that session's recording was closed earlier but could not be saved, it
-// tries to save it again, the same way, so a session end that is retried
-// keeps its recording. For any other session it returns nothing: it never
-// saves or returns another session's recording.
+// EndSession closes session sessionID's recording and saves it, returning the
+// saved file: a test session's as WAV (StartTestSession), any other's as MP3,
+// else WAV. If that session's recording was closed earlier but could not be
+// saved, it tries to save it again, the same way, so a session end that is
+// retried keeps its recording. For any other session it returns nothing: it
+// never saves or returns another session's recording.
 func (r *Recorder) EndSession(sessionID string) (string, error) {
 	r.mu.Lock()
-	if err := r.closeLocked(sessionID); err != nil {
+	if sessionID == "" || sessionID != r.sessionID || r.rawFile == nil {
+		retry := sessionID != "" && sessionID == r.unsavedID
+		rawPath, rate, test := r.unsavedPath, r.unsavedRate, r.unsavedTest
 		r.mu.Unlock()
-		return "", err
+		if !retry {
+			return "", nil
+		}
+		return r.save(sessionID, rawPath, rate, test)
 	}
-	if sessionID != "" && r.closed.id == sessionID {
-		closed := r.closed
-		r.closed = closedRecording{}
-		r.mu.Unlock()
-		return r.save(sessionID, closed.path, closed.rate, closed.test)
-	}
-	retry := sessionID != "" && sessionID == r.unsavedID
-	rawPath, rate, test := r.unsavedPath, r.unsavedRate, r.unsavedTest
+
+	rawPath, rawFile, rate, test := r.rawPath, r.rawFile, r.sessionRate, r.sessionTest
+	r.sessionID = ""
+	r.rawPath = ""
+	r.rawFile = nil
+	r.savingPath = rawPath
+	r.sinceClose = 0
 	r.mu.Unlock()
-	if !retry {
-		return "", nil
+
+	if err := rawFile.Close(); err != nil {
+		r.mu.Lock()
+		r.unsavedID, r.unsavedPath, r.unsavedRate, r.unsavedTest = sessionID, rawPath, rate, test
+		r.savingPath = ""
+		r.mu.Unlock()
+		return "", fmt.Errorf("close raw pcm file: %w", err)
 	}
 	return r.save(sessionID, rawPath, rate, test)
 }

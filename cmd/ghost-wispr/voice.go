@@ -54,10 +54,6 @@ type voiceControl interface {
 type voiceLink struct {
 	mu sync.RWMutex
 	v  voiceControl
-	// endWaiting tells capture that a session's end waits for the voice
-	// before its clearing write, and returns the call that ends that wait
-	// (captureGate.endWaiting); nil without capture.
-	endWaiting func() (done func())
 }
 
 func (l *voiceLink) set(v voiceControl) {
@@ -169,22 +165,13 @@ func (l *voiceLink) SessionEnded(sessionID string) {
 	}
 }
 
-// BeforeSessionEnd waits, a bounded time, for the voice's queued record
-// writes, before the end's clearing write decides which held messages get a
-// notice; with the voice off, it does nothing. Capture knows of the wait
-// (endWaiting): a resume of the paused session's capture need not wait for
-// it (captureGate.openAfter).
+// BeforeSessionEnd has the voice write the said marks of the ending
+// session's held messages, before the end's clearing write decides which of
+// them get a notice; with the voice off, it does nothing.
 func (l *voiceLink) BeforeSessionEnd(sessionID string) {
-	l.mu.RLock()
-	v, endWaiting := l.v, l.endWaiting
-	l.mu.RUnlock()
-	if v == nil {
-		return
+	if v := l.get(); v != nil {
+		v.BeforeSessionEnd(sessionID)
 	}
-	if endWaiting != nil {
-		defer endWaiting()()
-	}
-	v.BeforeSessionEnd(sessionID)
 }
 
 // SessionsDeleted forgets deleted sessions.
@@ -218,16 +205,12 @@ func (l *voiceLink) RedCheckFailed() {
 // wireVoiceToCapture stops the voice on every capture gate closing, and plays
 // the start sound at the first audio each opening into recording records, so
 // it never holds the Jabra's light before the microphone opens, and the error
-// sound on every failed red check (R10). It tells capture while a session's
-// end waits for the voice (endWaiting). It must run before anything can close
-// the gate.
+// sound on every failed red check (R10). It must run before anything can
+// close the gate.
 func wireVoiceToCapture(capture *captureGate, link *voiceLink) {
 	capture.onClosed = link.GateClosed
 	capture.onRecording = link.Started
 	capture.onRedCheckFailed = link.RedCheckFailed
-	link.mu.Lock()
-	link.endWaiting = capture.endWaiting
-	link.mu.Unlock()
 }
 
 // voiceKeyterms are the keyterms the live Deepgram request carries while a
@@ -271,11 +254,10 @@ type voiceDeps struct {
 	enabled     func() bool                 // voice.enabled, live
 	wakePhrases []string
 	timing      func(event, sessionID string, at monoclock.Stamp, kv ...any)
-	session     func() string               // the recording session now, once its start is done ("" before)
-	mark        func() (string, uint64)     // the settled session and the count of settled starts, together (SessionMark)
-	ofStart     func(uint64) (string, bool) // the id of the settled start with that sequence, and whether the record has forgotten it (SessionOfStart)
-	ofFiling    func(uint64) (string, bool) // the session that takes words filed for the next session, by the filing count then, and whether the record has forgotten it (SessionOfFiling)
-	red         func() bool                 // the light reads red and audio passes the gate
+	session     func() string           // the recording session now, once its start is done ("" before)
+	mark        func() (string, uint64) // the settled session and the count of settled starts, together (SessionMark)
+	ofStart     func(uint64) string     // the id of the settled start with that sequence (SessionOfStart)
+	red         func() bool             // the light reads red and audio passes the gate
 	notify      func(kind, sessionID string)
 	notice      func(context.Context, string, string, string) error
 	notices     *voice.Outbox      // sends the queued notices of the messages the room never heard
@@ -322,23 +304,22 @@ func startVoice(deps *voiceDeps) error {
 		return errors.New("the voice needs the speaker: set speaker_enabled")
 	}
 	deps.link.set(voice.NewLoop(&voice.LoopConfig{
-		Voice:           deps.live,
-		Enabled:         deps.enabled,
-		Tools:           deps.functions,
-		Recorder:        deps.recorder,
-		Tap:             deps.tap,
-		Output:          deps.output,
-		Detector:        transcript.New(deps.wakePhrases),
-		Session:         deps.session,
-		SessionMark:     deps.mark,
-		SessionOfStart:  deps.ofStart,
-		SessionOfFiling: deps.ofFiling,
-		Waiting:         deps.waiting,
-		Red:             deps.red,
-		Timing:          deps.timing,
-		Notify:          deps.notify,
-		Notice:          deps.notice,
-		Unheard:         deps.notices,
+		Voice:          deps.live,
+		Enabled:        deps.enabled,
+		Tools:          deps.functions,
+		Recorder:       deps.recorder,
+		Tap:            deps.tap,
+		Output:         deps.output,
+		Detector:       transcript.New(deps.wakePhrases),
+		Session:        deps.session,
+		SessionMark:    deps.mark,
+		SessionOfStart: deps.ofStart,
+		Waiting:        deps.waiting,
+		Red:            deps.red,
+		Timing:         deps.timing,
+		Notify:         deps.notify,
+		Notice:         deps.notice,
+		Unheard:        deps.notices,
 	}))
 	log.Printf("voice: ready (wake phrases %q; voice.enabled and voice.engine are read at each wake)", deps.wakePhrases)
 	return nil
@@ -589,9 +570,8 @@ func voiceCConfig(cfg *config.Config) (*dgagent.Config, error) {
 }
 
 // wireVoiceSessionHooks makes every session start and end reach the voice,
-// with the end's wait for the voice's queued record writes before its
-// clearing write, and returns what a session delete (the API's and the GC's)
-// calls to make it forget them.
+// each end also before its clearing write, and returns what a session delete
+// (the API's and the GC's) calls to make it forget them.
 func wireVoiceSessionHooks(manager interface {
 	SetSessionStartedHook(func(string, uint64))
 	SetSessionEndedHook(func(string))

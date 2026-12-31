@@ -53,7 +53,7 @@ func TestWordsSpokenBeforeThePauseReachThePausedSessionAfterItsEndFails(t *testi
 				c.store.mu.Lock()
 				c.store.endSessionErr = errors.New("disk I/O error")
 				c.store.mu.Unlock()
-				if err := c.manager.ForceEndSessionOf(ctx, paused); err == nil {
+				if err := c.manager.ForceEndSession(ctx); err == nil {
 					t.Fatal("control: the end whose write the store refused succeeded")
 				}
 				c.store.mu.Lock()
@@ -66,7 +66,7 @@ func TestWordsSpokenBeforeThePauseReachThePausedSessionAfterItsEndFails(t *testi
 					}
 				}
 			}
-			if err := c.manager.ForceEndSessionOf(ctx, paused); err != nil {
+			if err := c.manager.ForceEndSession(ctx); err != nil {
 				t.Fatalf("the end's retry: %v", err)
 			}
 			want := []string{"Good morning.", "Late words."}
