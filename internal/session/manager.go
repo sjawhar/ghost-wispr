@@ -1056,12 +1056,14 @@ func (m *Manager) StopBackground(ctx context.Context) error {
 // returns its token, which endRefinement ends. Every attempt this manager
 // makes begins here: an end's, and each RefineSession (a person's Retry, a
 // recording kept for the session, a merge, the next start's automatic
-// retry). The newest attempt owns the refinement. Two attempts share the
-// transcript generation, which only a deletion moves, so the store's fence
-// cannot tell them apart; an older attempt that fails after a newer one has
-// begun therefore records no failure and announces none
-// (asNewestRefinement), and cannot clear the newer one's transcript or show
-// the page the newer one as failed.
+// retry). The newest attempt owns the refinement: an older one that has not
+// claimed it when a newer one begins never claims it (runBatchRefinement),
+// so the session is refined once. Two attempts share the transcript
+// generation, which only a deletion moves, so the store's fence cannot tell
+// them apart; an older attempt that fails after a newer one has begun
+// therefore records no failure and announces none (asNewestRefinement), and
+// cannot clear the newer one's transcript or show the page the newer one as
+// failed.
 func (m *Manager) beginRefinement(sessionID string) uint64 {
 	m.refineMu.Lock()
 	defer m.refineMu.Unlock()
@@ -1099,16 +1101,20 @@ func (m *Manager) asNewestRefinement(sessionID string, attempt uint64, write fun
 }
 
 // runBatchRefinement claims session sessionID's refinement, transcribes
-// audioPath and publishes the result, as attempt (beginRefinement). A
-// failure is recorded and announced only while attempt is the newest at the
-// refinement: a newer attempt claimed it after this one, at the same
-// generation, and its outcome stands.
-func (m *Manager) runBatchRefinement(ctx context.Context, sessionID, audioPath string, attempt uint64) {
+// audioPath and publishes the result, as attempt (beginRefinement), and
+// reports whether it gave way to a newer attempt. It claims the refinement
+// only while attempt is the newest at it: an attempt that a newer one
+// overtook while it waited (two Retry presses during the wait for the
+// sealed lines) claims nothing and runs nothing, and the newer one refines
+// the session once. A failure is recorded and announced only while attempt
+// is still the newest: a newer attempt claimed the refinement after this
+// one, at the same generation, and its outcome stands.
+func (m *Manager) runBatchRefinement(ctx context.Context, sessionID, audioPath string, attempt uint64) (gaveWay bool) {
 	m.mu.Lock()
 	batchTranscriber := m.batchTranscriber
 	m.mu.Unlock()
 	if batchTranscriber == nil {
-		return
+		return false
 	}
 
 	// Claim the refinement only while the session still names the recording:
@@ -1116,14 +1122,24 @@ func (m *Manager) runBatchRefinement(ctx context.Context, sessionID, audioPath s
 	// removes nothing while the refinement runs. The result is stored only at
 	// the transcript generation claimed here, so a refinement of the
 	// recording from before a segment deletion cannot be stored.
-	generation, claimed, err := m.store.ClaimRefinement(sessionID, audioPath)
+	var (
+		generation int
+		claimed    bool
+		err        error
+	)
+	if !m.asNewestRefinement(sessionID, attempt, func() {
+		generation, claimed, err = m.store.ClaimRefinement(sessionID, audioPath)
+	}) {
+		m.batchLogger.Info("batch refinement not started: a newer attempt at the session's refinement began while this one waited, and runs it", "operation", "batch_refinement", "session_id", sessionID, "audio_path", audioPath)
+		return true
+	}
 	if err != nil {
 		m.batchLogger.Error("failed to mark refinement running", "operation", "batch_refinement", "session_id", sessionID, "audio_path", audioPath, "error", err)
-		return
+		return false
 	}
 	if !claimed {
 		m.batchLogger.Info("batch refinement not started: the session no longer has this recording (removed to free space)", "operation", "batch_refinement", "session_id", sessionID, "audio_path", audioPath)
-		return
+		return false
 	}
 
 	m.batchLogger.Info("starting batch refinement", "operation", "batch_refinement", "session_id", sessionID, "audio_path", audioPath)
@@ -1135,7 +1151,7 @@ func (m *Manager) runBatchRefinement(ctx context.Context, sessionID, audioPath s
 		// The stop cut it off: it stays running, as a process that exits
 		// inside it leaves it, and the next start runs it again once.
 		m.batchLogger.Info("batch refinement cut off by the stop; the next start runs it again", "operation", "batch_refinement", "session_id", sessionID, "audio_path", audioPath)
-		return
+		return false
 	}
 	if err != nil {
 		newest := m.asNewestRefinement(sessionID, attempt, func() {
@@ -1151,10 +1167,10 @@ func (m *Manager) runBatchRefinement(ctx context.Context, sessionID, audioPath s
 		})
 		if !newest {
 			m.batchLogger.Warn("batch refinement failed after a newer attempt at the session's refinement began; that attempt's outcome stands, and this failure is neither recorded nor announced", "operation", "batch_refinement", "session_id", sessionID, "audio_path", audioPath, "error", err)
-			return
+			return false
 		}
 		m.batchLogger.Error("batch refinement failed", "operation", "batch_refinement", "session_id", sessionID, "audio_path", audioPath, "error", err)
-		return
+		return false
 	}
 	if warn != nil {
 		warn(sessionID, "")
@@ -1162,13 +1178,14 @@ func (m *Manager) runBatchRefinement(ctx context.Context, sessionID, audioPath s
 
 	if _, err := m.store.PublishRefinementAtGeneration(sessionID, result.Transcript, result.Model, result.Words, result.Segments, generation); err != nil {
 		m.batchLogger.Error("failed to publish refined words and segments", "operation", "batch_refinement", "session_id", sessionID, "audio_path", audioPath, "error", err)
-		return
+		return false
 	}
 
 	m.batchLogger.Info("batch refinement completed", "operation", "batch_refinement", "session_id", sessionID, "model", result.Model)
 	if m.hub != nil {
 		m.hub.BroadcastSessionComponentStatus(sessionID, "refinement", storage.ComponentStatusConnected, fmt.Sprintf("Batch refinement completed for session %s", sessionID))
 	}
+	return false
 }
 
 // RefineSession re-runs batch refinement for an already-ended session using its
@@ -1193,10 +1210,13 @@ func (m *Manager) runBatchRefinement(ctx context.Context, sessionID, audioPath s
 // runs, unmarked.
 //
 // Each call is an attempt at the session's refinement (beginRefinement),
-// as an end's refinement is, and the newest attempt owns it: an older one
-// that fails once a newer one has begun records and announces nothing, and
-// its error wraps ErrRefinementSuperseded, for which the caller records no
-// failure either.
+// as an end's refinement is, and the newest attempt owns it. An older one
+// that a newer one overtakes before its claim gives way: it refines and
+// summarizes nothing, and returns nil, so two Retry presses during the wait
+// for the sealed lines refine the session once. An older one that fails
+// once a newer one has begun records and announces nothing, and its error
+// wraps ErrRefinementSuperseded, for which the caller records no failure
+// either.
 func (m *Manager) RefineSession(ctx context.Context, sessionID, audioPath string, startedAt time.Time) error {
 	if strings.TrimSpace(audioPath) == "" {
 		return fmt.Errorf("session %s has no audio to refine", sessionID)
@@ -1221,7 +1241,10 @@ func (m *Manager) RefineSession(ctx context.Context, sessionID, audioPath string
 		if !m.sealedForRefinement(ctx, sessionID) {
 			return nil
 		}
-		m.runBatchRefinement(ctx, sessionID, audioPath, attempt)
+		if m.runBatchRefinement(ctx, sessionID, audioPath, attempt) {
+			// The newer attempt refines the session, then summarizes it.
+			return nil
+		}
 		m.generateSummary(ctx, sessionID, startedAt)
 		return nil
 	})
