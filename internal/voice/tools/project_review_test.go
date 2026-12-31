@@ -21,6 +21,12 @@ func roomNamedIt(context.Context, *ProjectQuestion) (ProjectVerdict, error) {
 	return ProjectNamed, nil
 }
 
+// waitsForGarden reports whether out has another issue wait for the answer about
+// GARDEN, and sends no question itself.
+func waitsForGarden(out string) bool {
+	return strings.Contains(out, "at a time, and first about GARDEN") && !strings.Contains(out, "Do you mean")
+}
+
 // always is a review that gives every filing the same verdict.
 func always(v ProjectVerdict) func(context.Context, *ProjectQuestion) (ProjectVerdict, error) {
 	return func(context.Context, *ProjectQuestion) (ProjectVerdict, error) { return v, nil }
@@ -222,10 +228,11 @@ func TestTheRoomIsAskedAboutOneProjectAtATime(t *testing.T) {
 	}
 	garden := call("call-1", "GARDEN", "The gate sticks", request)
 	kitchen := call("call-2", "KITCHEN", "The tap drips", request)
-	for name, r := range map[string]Result{"GARDEN": garden, "KITCHEN": kitchen} {
-		if out := string(r.Output); r.Status != StatusRefused || !strings.Contains(out, "Do you mean the GARDEN project?") || strings.Contains(out, "Do you mean the KITCHEN project?") {
-			t.Errorf("the %s call: %+v; want the question about GARDEN alone", name, r)
-		}
+	if out := string(garden.Output); garden.Status != StatusRefused || !strings.Contains(out, "Do you mean the GARDEN project?") {
+		t.Errorf("the GARDEN call: %+v; want its question", garden)
+	}
+	if out := string(kitchen.Output); kitchen.Status != StatusRefused || !waitsForGarden(out) {
+		t.Errorf("the KITCHEN call: %+v; want it to wait for GARDEN, with no question", kitchen)
 	}
 	// The room says yes, and the voice calls for the other issue first.
 	if r := call("call-3", "KITCHEN", "The tap drips", request+" Yes."); r.Status != StatusRefused || len(writer.issues) != 0 {
@@ -264,10 +271,11 @@ func TestACallMadeBeforeTheQuestionDoesNotReplaceIt(t *testing.T) {
 		garden := call("call-1", "GARDEN", "The gate sticks")
 		heard = request + " Thanks."
 		close(review)
-		for name, r := range map[string]Result{"GARDEN": garden, "KITCHEN": <-kitchen} {
-			if out := string(r.Output); !strings.Contains(out, "Do you mean the GARDEN project?") || strings.Contains(out, "Do you mean the KITCHEN project?") {
-				t.Errorf("the %s call: %+v; want the question about GARDEN alone", name, r)
-			}
+		if out := string(garden.Output); !strings.Contains(out, "Do you mean the GARDEN project?") {
+			t.Errorf("the GARDEN call: %s; want its question", out)
+		}
+		if out := string((<-kitchen).Output); !waitsForGarden(out) {
+			t.Errorf("the KITCHEN call: %s; want it to wait for GARDEN, with no question", out)
 		}
 	})
 }
@@ -297,8 +305,8 @@ func TestALateWordBetweenTwoCallsDoesNotReplaceTheQuestion(t *testing.T) {
 			call("call-1", "GARDEN", "The gate sticks", request)
 			heard := request + " Thanks."
 			for _, id := range []string{"call-2", "call-3"} {
-				if out := call(id, "KITCHEN", "The tap drips", heard); !strings.Contains(out, "Do you mean the GARDEN project?") || strings.Contains(out, "Do you mean the KITCHEN project?") {
-					t.Fatalf("%s, for KITCHEN with no answer yet: %s; want the question about GARDEN alone", id, out)
+				if out := call(id, "KITCHEN", "The tap drips", heard); !waitsForGarden(out) {
+					t.Fatalf("%s, for KITCHEN with no answer yet: %s; want it to wait for GARDEN, with no question", id, out)
 				}
 			}
 			if tc.filed != nil {
@@ -421,6 +429,7 @@ func TestTheRoomIsAskedAboutAProjectAtMostTwice(t *testing.T) {
 // its own project, and of another project that the answer names.
 func TestTheNextQuestionWithSeveralUnclearProjects(t *testing.T) {
 	const request, garden, kitchen, key = "Wispr, the gate sticks, the tap drips and the light is out. Please file them.", "Do you mean the GARDEN project?", "Do you mean the KITCHEN project?", "saying the project's key, GARDEN"
+	const waits, waitsForKitchen = "at a time, and first about GARDEN", "at a time, and first about KITCHEN"
 	type step struct{ project, title, said, want string }
 	for name, tc := range map[string]struct {
 		steps []step
@@ -428,20 +437,35 @@ func TestTheNextQuestionWithSeveralUnclearProjects(t *testing.T) {
 	}{
 		"a second issue in the waiting project waits too": {[]step{
 			{"GARDEN", "The gate sticks", "", garden},
-			{"KITCHEN", "The tap drips", "", garden},
-			{"KITCHEN", "The light is out", " Thanks.", garden},
+			{"KITCHEN", "The tap drips", "", waits},
+			{"KITCHEN", "The light is out", " Thanks.", waits},
 			{"GARDEN", "The gate sticks", " Yes.", ""},
 		}, []string{"GARDEN"}},
 		"a question asked twice does not come for another issue, nor again after its question": {[]step{
 			{"GARDEN", "The gate sticks", "", garden},
-			{"KITCHEN", "The tap drips", "", garden},
+			{"KITCHEN", "The tap drips", "", waits},
 			{"GARDEN", "The gate sticks", " Hmm.", garden},
 			{"GARDEN", "The gate sticks", " Well.", key},
 			{"KITCHEN", "The tap drips", "", kitchen},
-			{"GARDEN", "The gate sticks", " So.", kitchen},
+			{"GARDEN", "The gate sticks", " So.", waitsForKitchen},
 			{"GARDEN", "The gate sticks", " Hmm.", key},
 			{"GARDEN", "The gate sticks", " Yes.", ""},
 		}, []string{"GARDEN"}},
+		"after two questions another issue's call does not send a third": {[]step{
+			{"GARDEN", "The gate sticks", "", garden},
+			{"GARDEN", "The gate sticks", " Hmm.", garden},
+			{"KITCHEN", "The tap drips", " Well.", waits},
+			{"KITCHEN", "The light is out", "", waits},
+			{"GARDEN", "The gate sticks", "", key},
+			{"KITCHEN", "The tap drips", "", kitchen},
+		}, nil},
+		"a filing in another project does not start the count again": {[]step{
+			{"GARDEN", "The gate sticks", "", garden},
+			{"GARDEN", "The gate sticks", " Hmm.", garden},
+			{"DOCS", "The guide is old", " The guide in docs.", ""},
+			{"GARDEN", "The gate sticks", "", key},
+			{"GARDEN", "The gate sticks", " Garden.", ""},
+		}, []string{"DOCS", "GARDEN"}},
 		"a project the room gave up for another is not asked about again": {[]step{
 			{"GARDEN", "The tap drips", "", garden},
 			{"KITCHEN", "The tap drips", " No, kitchens.", kitchen},
@@ -449,7 +473,7 @@ func TestTheNextQuestionWithSeveralUnclearProjects(t *testing.T) {
 		}, []string{"KITCHEN"}},
 		"the late end of the request does not give up the first issue": {[]step{
 			{"GARDEN", "The gate sticks", "", garden},
-			{"KITCHEN", "The tap drips", " The tap in kitchens.", garden},
+			{"KITCHEN", "The tap drips", " The tap in kitchens.", waits},
 			{"GARDEN", "The gate sticks", " Yes.", ""},
 		}, []string{"GARDEN"}},
 	} {
@@ -465,7 +489,7 @@ func TestTheNextQuestionWithSeveralUnclearProjects(t *testing.T) {
 				heard += st.said
 				r := set.Run(context.Background(), Call{ID: "call-" + strconv.Itoa(i), Name: "file_issue", Args: json.RawMessage(`{"project":"` + st.project + `","title":"` + st.title + `"}`), SessionID: "meeting-1", Exchange: 1, Heard: heard})
 				out := string(r.Output)
-				if (st.want == "") != (r.Status == StatusOK) || !strings.Contains(out, st.want) || strings.Contains(out, garden) && st.want != garden {
+				if (st.want == "") != (r.Status == StatusOK) || !strings.Contains(out, st.want) || strings.Contains(out, garden) && st.want != garden || strings.Contains(out, kitchen) && st.want != kitchen {
 					t.Errorf("call %d, %s %q after %q: %s; want %q", i+1, st.project, st.title, st.said, out, st.want)
 				}
 			}
@@ -477,6 +501,65 @@ func TestTheNextQuestionWithSeveralUnclearProjects(t *testing.T) {
 				t.Errorf("filed in %q; want %q", filed, tc.filed)
 			}
 		})
+	}
+}
+
+// The unit sends the question about a project at most twice in an exchange,
+// whatever is called and filed: here in every order of six calls and answers.
+// Calls for other issues send it never, and the voice can still get it twice.
+func TestNoOrderOfCallsSendsAQuestionAThirdTime(t *testing.T) {
+	const question, orders, steps = "Do you mean the GARDEN project?", 5 * 5 * 5 * 5 * 5 * 5, 6
+	most := 0
+	for order := range orders {
+		set := New(&Config{Writer: &actWriter{}, Store: &actStore{}, NamesProject: func(_ context.Context, q *ProjectQuestion) (ProjectVerdict, error) {
+			if q.Chosen == "DOCS" && q.Answer != "" || strings.Contains(q.Asked, q.Chosen) && strings.HasSuffix(q.Answer, "Yes.") {
+				return ProjectNamed, nil
+			}
+			return ProjectUnsure, nil
+		}})
+		heard, last, sent := "Wispr, please file these.", "", 0
+		var script []string
+		for i, rest := 0, order; i < steps; i, rest = i+1, rest/5 {
+			step := []string{"GARDEN", "KITCHEN", "DOCS", " Hmm.", " Yes."}[rest%5]
+			script = append(script, step)
+			if strings.HasPrefix(step, " ") {
+				heard += step
+				continue
+			}
+			out := string(set.Run(context.Background(), Call{ID: strconv.Itoa(i), Name: "file_issue", Args: json.RawMessage(`{"project":"` + step + `","title":"About ` + step + `"}`), SessionID: "meeting-1", Exchange: 1, Heard: heard}).Output)
+			if !strings.Contains(out, question) {
+				continue
+			}
+			if step != "GARDEN" {
+				t.Fatalf("%q: the %s call sends the question about GARDEN: %s", script, step, out)
+			}
+			// A second call before the room has spoken is the same question.
+			if heard != last {
+				sent, last = sent+1, heard
+			}
+		}
+		if most = max(most, sent); sent > 2 {
+			t.Fatalf("%q: the question about GARDEN was sent %d times; want at most 2", script, sent)
+		}
+	}
+	if most != 2 {
+		t.Errorf("the question was sent %d times at most; want 2 in some order", most)
+	}
+}
+
+// The question holds in the next exchange, and so does its count.
+func TestTheCountOfAQuestionHoldsInTheNextExchange(t *testing.T) {
+	set := New(&Config{Writer: &actWriter{}, Store: &actStore{}, NamesProject: always(ProjectUnsure)})
+	const request = "Wispr, the garden gate sticks. Please file an issue."
+	for i, tc := range []struct {
+		exchange int
+		heard    string
+		asks     bool
+	}{{1, request, true}, {1, request + " Hmm.", true}, {2, "Wispr, well.", false}, {4, request, true}} {
+		out := string(set.Run(context.Background(), Call{ID: strconv.Itoa(i), Name: "file_issue", Args: json.RawMessage(`{"project":"GARDEN","title":"The gate sticks"}`), SessionID: "meeting-1", Exchange: tc.exchange, Heard: tc.heard}).Output)
+		if strings.Contains(out, "Do you mean the GARDEN project?") != tc.asks {
+			t.Errorf("call %d, in exchange %d: %s; want the question %v", i+1, tc.exchange, out, tc.asks)
+		}
 	}
 }
 
@@ -505,8 +588,8 @@ func TestAProjectNamedInsteadDoesNotReplaceANewerQuestion(t *testing.T) {
 			t.Fatalf("the DOCS call: %s; want its question", out)
 		}
 		close(review)
-		if out := <-kitchen; !strings.Contains(out, docs) || strings.Contains(out, "Do you mean the KITCHEN project?") {
-			t.Errorf("the KITCHEN call: %s; want the open question about DOCS alone", out)
+		if out := <-kitchen; !strings.Contains(out, "first about DOCS") || strings.Contains(out, "Do you mean") {
+			t.Errorf("the KITCHEN call: %s; want it to wait for DOCS, with no question", out)
 		}
 	})
 }

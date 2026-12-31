@@ -110,7 +110,8 @@ func ReviewProject(ctx context.Context, client llm.Client, q *ProjectQuestion) (
 	}
 }
 
-// maxProjectAsks is how often the room gets the question about one project.
+// maxProjectAsks is how often the room gets the question about one project in
+// an exchange.
 const maxProjectAsks = 2
 
 // projectAsk is the question the voice was last sent to ask the room in a
@@ -121,7 +122,7 @@ type projectAsk struct {
 	exchange int
 	heard    string // what the room had said in that exchange
 	room     string // what it had said of the issue
-	taken    bool   // an answer to it has let a call file
+	taken    bool   // an answer to it has let a call file: it is not open
 	// times holds, by project, how often the room was sent the question about
 	// it, this time included.
 	times map[string]int
@@ -166,7 +167,7 @@ func wordsSince(before, now string) string {
 // has the voice ask which project; an unsure one has it ask whether the room
 // means this one, and the next call for the issue is reviewed with that
 // question and the room's answer. One call can take that answer. After
-// maxProjectAsks unclear answers the voice has the room say the key instead. The
+// maxProjectAsks questions the voice has the room say the key instead. The
 // recorder's words can come after the call they led to, so with more of them
 // the review is made once more; with words that came during that one too, a yes
 // is unsure. So is the yes to words that have the key only inside a longer one.
@@ -189,6 +190,9 @@ func (s *Set) reviewProject(ctx context.Context, c *Call) Result {
 	}
 	s.mu.Lock()
 	asked := s.asked[c.SessionID]
+	if asked != nil && asked.taken {
+		asked = nil
+	}
 	s.mu.Unlock()
 	room := c.Heard
 	for again := false; ; again = true {
@@ -226,22 +230,16 @@ func (s *Set) reviewProject(ctx context.Context, c *Call) Result {
 		}
 		switch verdict {
 		case ProjectNamed:
-			if q.Asked != "" && !s.takeAsked(c.SessionID, asked) {
+			if q.Asked != "" && !s.takeAsked(c.SessionID, asked, c.Exchange) {
 				return refusedResult("This call filed nothing: another call has already taken the room's answer to that question.")
 			}
 			return passes
 		case ProjectNotNamed:
 			return refusedResult("The room did not name that project. Ask the room which project they mean.")
 		case ProjectUnsure:
-			ask := &projectAsk{project: key, title: title, exchange: c.Exchange, heard: heard, room: strings.Join(strings.Fields(q.Room+" "+q.Answer+" "+unread), " "), times: make(map[string]int), waits: make(map[[2]string]string)}
-			if q.Asked != "" {
-				maps.Copy(ask.times, asked.times)
-			}
-			if q.Asked == "" || q.Answer != "" || asked.project != key {
-				ask.times[key]++
-			}
+			ask := &projectAsk{project: key, title: title, exchange: c.Exchange, heard: heard, room: strings.Join(strings.Fields(q.Room+" "+q.Answer+" "+unread), " "), waits: make(map[[2]string]string)}
 			if first := s.openAsk(c.SessionID, ask, givenUp); first != ask {
-				return refusedResult("The " + key + " issue was not filed: ask the room about one project at a time. First ask only this: " + first.question() + " When they have answered, call file_issue again for the " + key + " issue.")
+				return refusedResult("The " + key + " issue was not filed: the room is asked about one project at a time, and first about " + first.project + ". This call adds no question. When they have answered, call file_issue again for the " + first.project + " issue, and then for the " + key + " issue.")
 			}
 			if ask.times[key] > maxProjectAsks {
 				return refusedResult("Nothing was filed: the room was asked about the " + key + " project and it is still not clear. Do not ask that again. Tell the room that nothing was filed, and that saying the project's key, " + key + ", files the issue there. When they say it, call file_issue again with " + key + ".")
@@ -254,21 +252,35 @@ func (s *Set) reviewProject(ctx context.Context, c *Call) Result {
 }
 
 // openAsk makes ask the open question of session and returns it, or returns the
-// open one about another project, which the voice asks first: with two questions
-// open, the room's yes would have two meanings. The other issue waits until the
-// room has said something since it was told to: the words between two calls can
-// be the end of the request that led to both. It does not wait for a question
-// that has come maxProjectAsks times, nor for givenUp.
+// open one about another project, which the room answers first: with two
+// questions open, its yes would have two meanings. The other issue waits until
+// the room has said something since it was told to: the words between two calls
+// can be the end of the request that led to both. It does not wait for a
+// question that has come maxProjectAsks times, nor for givenUp.
+//
+// Only a call for a project sends the question about it, and openAsk counts
+// each here, whatever was asked or filed in between. A second call before the
+// room has spoken is the same question. The counts hold for the exchange, and
+// go on in the next one with a question that is still open.
 func (s *Set) openAsk(session string, ask, givenUp *projectAsk) *projectAsk {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	open := s.asked[session]
-	if open != nil && open.project != ask.project && open.exchange == ask.exchange && open.times[open.project] <= maxProjectAsks && open != givenUp {
+	last := s.asked[session]
+	open := last != nil && !last.taken
+	if last != nil && (ask.exchange <= last.exchange || open && ask.exchange == last.exchange+1) {
+		ask.times = maps.Clone(last.times)
+	} else {
+		ask.times = make(map[string]int)
+	}
+	if open && last.project != ask.project && last.exchange == ask.exchange && last.times[last.project] <= maxProjectAsks && last != givenUp {
 		issue := [2]string{ask.project, ask.title}
-		if told, waits := open.waits[issue]; !waits || wordsSince(told, ask.heard) == "" {
-			open.waits[issue] = ask.heard
-			return open
+		if told, waits := last.waits[issue]; !waits || wordsSince(told, ask.heard) == "" {
+			last.waits[issue] = ask.heard
+			return last
 		}
+	}
+	if !open || last.project != ask.project || last.exchange != ask.exchange || wordsSince(last.heard, ask.heard) != "" {
+		ask.times[ask.project]++
 	}
 	s.asked[session] = ask
 	return ask
@@ -276,9 +288,10 @@ func (s *Set) openAsk(session string, ask, givenUp *projectAsk) *projectAsk {
 
 // takeAsked spends asked, a question of session that the room has answered. It
 // is false when another call has spent it: an answer files once, also when two
-// calls are reviewed on it at the same time. A question that session has been
-// sent to ask since then stays.
-func (s *Set) takeAsked(session string, asked *projectAsk) bool {
+// calls are reviewed on it at the same time. Of asked only the counts stay, for
+// the rest of exchange. A question that session has been sent to ask since then
+// stays whole.
+func (s *Set) takeAsked(session string, asked *projectAsk, exchange int) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if asked.taken {
@@ -286,7 +299,7 @@ func (s *Set) takeAsked(session string, asked *projectAsk) bool {
 	}
 	asked.taken = true
 	if s.asked[session] == asked {
-		delete(s.asked, session)
+		s.asked[session] = &projectAsk{exchange: exchange, taken: true, times: asked.times}
 	}
 	return true
 }

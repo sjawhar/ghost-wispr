@@ -171,7 +171,7 @@ type Set struct {
 	// took the act back, whatever its record says.
 	undone map[string]map[string]string
 	// asked holds, by session, the question whether the room means a project
-	// (reviewProject), until a yes.
+	// (reviewProject), until a yes, and then how often each was sent.
 	asked map[string]*projectAsk
 }
 

@@ -783,7 +783,7 @@ project. The review answers yes, no or unsure, and only a yes files:
   ("in open data"). Then the voice asks one question, "Do you mean the WEB project?". When the room
   says yes, in that exchange or the next one, the issue is filed once. When it names another project,
   the issue goes there. Any other answer, a question back included, is meant to file nothing. With two
-  unclear issues in one request, the voice is told to ask about one, and then about the other.
+  unclear issues in one request, the voice is sent to ask about one, and the other waits for the answer.
 - When the review fails, or gives no answer in 15 seconds, the error sound plays, and the voice is
   told to say that the issue was not filed, and why.
 
@@ -793,9 +793,9 @@ have, and is no reason to file in SMOKE. The same check asks about a longer form
 project, such as "infrastructure" for INFRA, and about an issue's key, such as WEB-12. It is not made when
 the room also said the key as a word.
 It reads the room's answer too, so "Yes, planning." gets the question again. The unit sends the voice to ask
-about one project at most twice. Then it tells the voice not to ask that again, to say that nothing was
-filed, and to have the room say the project's key; the voice's model can still ask once more by itself. A
-filing starts the count again.
+about one project at most twice in an exchange, also when other issues are called for or filed in between.
+Then it tells the voice not to ask that again, to say that nothing was filed, and to have the room say the
+project's key; the voice's model can still ask once more by itself.
 
 The recorder's last words can come after the voice's call. When some do, the review is made once more,
 with them, and has 15 seconds again. When still more come during that second review, its yes counts as
