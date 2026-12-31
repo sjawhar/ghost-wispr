@@ -868,7 +868,7 @@ func (f *Functions) spokenUndo(conv, text string, at time.Time) (line string, do
 	}
 	w := f.acts[len(f.acts)-1]
 	what := w.Summary + " on " + w.Title
-	why := ""
+	var why string
 	switch f.stateLocked(w) {
 	case StateProposed:
 		if w.Conv != conv {
@@ -968,11 +968,11 @@ func isAgainLine(text string) bool {
 	return false
 }
 
-// replyOut is what Sami's words did to a proposal (Functions.replyTo): the
+// answerOut is what Sami's words did to a proposal (Functions.replyTo): the
 // line the voice must be told, the act they committed, and the line the
 // program must say itself to ask him to say yes again (againLines); each
 // "" for none.
-type replyOut struct {
+type answerOut struct {
 	tell, committed, again string
 }
 
@@ -991,12 +991,12 @@ type replyOut struct {
 // while it was said but not heard yet drops it, but for a plain yes, which
 // asks for it again; one before it was said drops it once the voice has
 // had its turn (voiceDone): it was never heard.
-func (f *Functions) replyTo(conv, id, text string, at, onset time.Time, said, voiceDone bool) replyOut {
+func (f *Functions) replyTo(conv, id, text string, at, onset time.Time, said, voiceDone bool) answerOut {
 	f.mu.Lock()
 	w := f.proposed
 	if w == nil || w.ID != id || w.Conv != conv || !at.After(w.At) {
 		f.mu.Unlock()
-		return replyOut{}
+		return answerOut{}
 	}
 	what := w.Summary + " on " + w.Title
 	heard := !w.HeardAt.IsZero() && at.After(w.HeardAt)
@@ -1013,9 +1013,9 @@ func (f *Functions) replyTo(conv, id, text string, at, onset time.Time, said, vo
 			err := f.commitLocked(w, 0, "Sami's yes: "+text)
 			f.mu.Unlock()
 			if err != nil {
-				return replyOut{tell: "Program note: Sami said yes, but the voice is stopping, so the " + what + " was not sent. Tell him he can do it in Dispatch."}
+				return answerOut{tell: "Program note: Sami said yes, but the voice is stopping, so the " + what + " was not sent. Tell him he can do it in Dispatch."}
 			}
-			return replyOut{tell: "Program note: Sami said yes, so the program is sending the " + what + " now. Say only that it is being sent; another program note tells when Dispatch has it.", committed: w.ID}
+			return answerOut{tell: "Program note: Sami said yes, so the program is sending the " + what + " now. Say only that it is being sent; another program note tells when Dispatch has it.", committed: w.ID}
 		}
 		fields := map[string]any{"act": w.ID, "text": text, "end": end.UTC(), "window_ms": f.onsetWait.Milliseconds(), "onset": "none"}
 		if !onset.IsZero() {
@@ -1027,37 +1027,37 @@ func (f *Functions) replyTo(conv, id, text string, at, onset time.Time, said, vo
 			f.mu.Unlock()
 			fields["why"] = "the line that asks again was not heard to its end yet"
 			f.cfg.Audit.Write(w.Call, "proposal_yes_unsure", fields)
-			return replyOut{}
+			return answerOut{}
 		}
 		w.againAt, w.againHeard = at, time.Time{}
 		line := againLine(w.Kind)
 		f.mu.Unlock()
 		fields["again"] = line
 		f.cfg.Audit.Write(w.Call, "proposal_yes_unsure", fields)
-		return replyOut{again: line, tell: "Program note: Sami said yes, but the program could not tell that he began it after the proposal had played to its end, so nothing was sent yet. The program itself asks him now, in the words \"" + line +
+		return answerOut{again: line, tell: "Program note: Sami said yes, but the program could not tell that he began it after the proposal had played to its end, so nothing was sent yet. The program itself asks him now, in the words \"" + line +
 			"\", to say yes again. Say nothing until he answers: words of yours after that line drop the proposal."}
 	case confirm && heard:
 		n := f.dropLocked(w, "Sami's answer was not a plain yes: "+quoted(cut(text, 200)), true)
 		f.mu.Unlock()
 		f.note(n)
-		return replyOut{tell: "Program note: the proposed " + what + " was dropped and nothing was sent: Sami's answer was not a plain yes. Act on what he said; any write needs a new proposal."}
+		return answerOut{tell: "Program note: the proposed " + what + " was dropped and nothing was sent: Sami's answer was not a plain yes. Act on what he said; any write needs a new proposal."}
 	case confirm && said && yes:
 		f.mu.Unlock()
 		f.cfg.Audit.Write(w.Call, "proposal_yes_early", map[string]any{"act": w.ID, "text": text})
-		return replyOut{tell: "Program note: Sami said yes before he had heard the whole proposal, so nothing was sent. Say the proposal again, word for word, and wait for his answer."}
+		return answerOut{tell: "Program note: Sami said yes before he had heard the whole proposal, so nothing was sent. Say the proposal again, word for word, and wait for his answer."}
 	case confirm && said:
 		n := f.dropLocked(w, "Sami spoke before he had heard the whole proposal: "+quoted(cut(text, 200)), true)
 		f.mu.Unlock()
 		f.note(n)
-		return replyOut{tell: "Program note: the proposed " + what + " was dropped and nothing was sent: Sami spoke before he had heard the whole proposal. Act on what he said; any write needs a new proposal."}
+		return answerOut{tell: "Program note: the proposed " + what + " was dropped and nothing was sent: Sami spoke before he had heard the whole proposal. Act on what he said; any write needs a new proposal."}
 	case voiceDone:
 		n := f.dropLocked(w, "Sami never heard the proposal to its end", false)
 		f.mu.Unlock()
 		f.note(n)
-		return replyOut{tell: "Program note: the proposed " + what + " was dropped and nothing was sent: Sami never heard the whole proposal. Make the call again if he still wants it."}
+		return answerOut{tell: "Program note: the proposed " + what + " was dropped and nothing was sent: Sami never heard the whole proposal. Make the call again if he still wants it."}
 	}
 	f.mu.Unlock()
-	return replyOut{}
+	return answerOut{}
 }
 
 // againHeard takes the line that asked Sami to say yes again to proposal
