@@ -1843,13 +1843,13 @@ func (l *Loop) flushSaidLocked(ex *loopExchange) {
 	}
 }
 
-// writeDecidedLocked writes the words of ex that were decided to wait and whose
-// decision no settle wrote yet: they wait as those written before.
+// writeDecidedLocked writes the words of ex whose decision no settle wrote yet,
+// as if it had: those that wait, wait on, and those the room heard stay in the
+// record. What is undecided stays as it is.
 func (l *Loop) writeDecidedLocked(ex *loopExchange) {
 	all := ex.said
 	ex.said = slices.DeleteFunc(slices.Clone(all), func(said *loopSaid) bool {
-		waits, _ := said.waits()
-		return !waits || said.status == storage.VoiceDeliveryPending
+		return said.status == storage.VoiceDeliveryPending
 	})
 	l.flushSaidLocked(ex)
 	ex.said = all

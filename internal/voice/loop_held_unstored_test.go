@@ -50,7 +50,7 @@ func (s *downStore) saidRows(t *testing.T) (rows []string) {
 // unstored is a late answer that its voice has not decided, and whose insert
 // failed twice: at its settle, or, when call, at a wispr_state call, which it
 // makes fail. The store is still down when it returns.
-func unstored(t *testing.T, keeps, call bool, answer string) (r *loopRig, store *downStore, c *fakeTalk, keys []string) {
+func unstored(t *testing.T, keeps, call bool, answer ...string) (r *loopRig, store *downStore, c *fakeTalk, keys []string) {
 	t.Helper()
 	db, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "voice.db"))
 	if err != nil {
@@ -65,7 +65,7 @@ func unstored(t *testing.T, keeps, call bool, answer string) (r *loopRig, store 
 		cfg.Recorder, cfg.Tools = store, newWatchedTools(store)
 	})
 	store.down.Store(true)
-	keys = sayUndecided(t, c, 970, answer)
+	keys = sayUndecided(t, c, 970, answer...)
 	c.barrier(t)
 	if call {
 		askState(t, c, "state")
@@ -289,6 +289,48 @@ func TestADeletedLateAnswerWhoseInsertFailedStaysAbsent(t *testing.T) {
 	}
 }
 
+// storeNow brings store back and has the loop store what it is owed.
+func storeNow(t *testing.T, r *loopRig, store *downStore) {
+	t.Helper()
+	store.down.Store(false)
+	r.l.mu.Lock()
+	r.l.effects.push(r.l.storeOwed)
+	r.l.mu.Unlock()
+	drainRecord(t, r)
+}
+
+// TestADeletedLineKeepsBothPartsOfAnAnswer fails if a line deleted elsewhere in
+// the meeting takes a part of an answer that was decided just before, so that no
+// settle wrote it: the start that the room heard stays in the record, and the end
+// that it did not hear waits.
+func TestADeletedLineKeepsBothPartsOfAnAnswer(t *testing.T) {
+	runParallel(t)
+	const heard, waits = "The bridge is up.", " It ships on Friday."
+	for _, stored := range []bool{true, false} {
+		t.Run(fmt.Sprintf("the answer has its row %v", stored), func(t *testing.T) {
+			r, store, c, keys := unstored(t, false, false, heard, waits)
+			if stored {
+				storeNow(t, r, store)
+			}
+			for i, outcome := range []Outcome{OutcomeConfirmed, OutcomeHeld} {
+				if !c.send(TalkEvent{Kind: Delivered, Fragments: keys[i : i+1], Outcome: outcome}) {
+					t.Fatalf("the loop did not take the decision on %q", keys[i])
+				}
+			}
+			eraseHeardIn(t, store.SQLiteStore, loopBase.Add(-50*time.Minute), loopBase.Add(-49*time.Minute))
+			r.l.SegmentsDeleted("sess-1")
+			drainRecord(t, r)
+			store.down.Store(false)
+			openAnother(t, r, true).is(t, []string{strings.TrimSpace(waits)}, false)
+			drainRecord(t, r)
+			want := []string{fmt.Sprintf("%q  waits false", heard), fmt.Sprintf("%q %s waits true", waits, storage.VoiceDeliveryHeld)}
+			if rows := store.saidRows(t); !slices.Equal(rows, want) {
+				t.Fatalf("the record's said rows are %q, want %q", rows, want)
+			}
+		})
+	}
+}
+
 // TestADeletedLineTakesAnUnstoredAnswerAsAStoredOne fails if a line deleted from
 // the meeting of a late answer whose row could not be stored does to it what it
 // does not do to one that has its row, which is each case's control: an answer
@@ -329,11 +371,7 @@ func TestADeletedLineTakesAnUnstoredAnswerAsAStoredOne(t *testing.T) {
 				t.Run(fmt.Sprintf("%s/it has its row %v/the line was heard with it %v", tc.name, stored, heardWith), func(t *testing.T) {
 					r, store, c, keys := unstored(t, false, false, answer)
 					if stored {
-						store.down.Store(false)
-						r.l.mu.Lock()
-						r.l.effects.push(r.l.storeOwed)
-						r.l.mu.Unlock()
-						drainRecord(t, r)
+						storeNow(t, r, store)
 					}
 					tc.before(t, r, c, keys)
 					if rows := store.saidRows(t); len(rows) != 0 != stored {
