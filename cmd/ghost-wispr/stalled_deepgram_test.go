@@ -324,9 +324,13 @@ func (r *micRig) keepsRecording(t *testing.T) {
 // TestStalledDeepgramKeepsRecording fails if a Deepgram peer that stops
 // reading stops the recording, while the control, a peer that reads, keeps it
 // going; or if the client begins too late to replace the stalled socket, or
-// never does replace it.
+// never does replace it. It runs in a process of its own (runInOwnProcess):
+// loopWaits stops every goroutine of the process, 100 times a second, which
+// would hold the tests beside it.
 func TestStalledDeepgramKeepsRecording(t *testing.T) {
-	runParallel(t)
+	if runInOwnProcess(t) {
+		return
+	}
 	// The test sleeps 10 ms at a time until the client begins to replace the
 	// stalled socket. A right client began after 86 sleeps at most, with 16
 	// busy processes on 2 CPUs, and one that begins 5 s late after 185 or more
@@ -367,9 +371,12 @@ func TestStalledDeepgramKeepsRecording(t *testing.T) {
 // TestSendQueueKeepsRecordingUnderALongWriteLimit fails if the microphone
 // loop writes to Deepgram directly rather than through the send queue: with
 // the write limit longer than the window watched, a stalled socket then holds
-// the loop, and the recording, for the whole limit.
+// the loop, and the recording, for the whole limit. It runs in a process of its
+// own, as TestStalledDeepgramKeepsRecording does.
 func TestSendQueueKeepsRecordingUnderALongWriteLimit(t *testing.T) {
-	runParallel(t)
+	if runInOwnProcess(t) {
+		return
+	}
 	rig := startMicRig(t, false, 30*time.Second)
 	time.Sleep(time.Second) // fill the socket buffers
 	rig.keepsRecording(t)
