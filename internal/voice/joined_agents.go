@@ -1021,11 +1021,12 @@ func (r *JoinedAgents) roundOf(ctx context.Context, agent string, upTo int64) {
 // pointer_round line that sender writes where it ends: a round of that
 // agent (roundOf) or the end hook's sender for it (SessionEnded). registry
 // and sends are each only a wait on Envoy, the registry read and the sends'
-// calls, so their sum is all the time Envoy held that sender, which the
-// acceptance step weighs against R3's 15 s exception; the store's writes
-// and the wait for the agent's send lock count in the whole round alone.
-// pointers counts the sends Envoy took. nil while the roster has no Timing
-// hook, which reads no clock for it.
+// calls, so their sum is all the time Envoy held that sender; the store's
+// writes and the wait for the agent's send lock count in the whole round
+// alone. pointers counts the sends Envoy took. The line is plain logging
+// (spec v17): R3's one bound, 90 s, has no exception, and the 15 s cap
+// bounds the registry read alone (registryReadWait). nil while the roster
+// has no Timing hook, which reads no clock for it.
 type pointerRound struct {
 	started  time.Time
 	registry time.Duration
