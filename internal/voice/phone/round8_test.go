@@ -668,3 +668,60 @@ func TestALineForAnUnansweredTurnIsSkippedOnceAnswered(t *testing.T) {
 		})
 	}
 }
+
+// TestASpokenUndoKeepsTheWriteItSpeaksOf fails if, after Sami's plain
+// spoken "Undo that." is refused for a sent approval (Functions.spokenUndo:
+// Dispatch cannot take it back), the voice's true reply "The approval was
+// already sent and cannot be taken back." is flagged as a false claim
+// (WRANGL's live set on 6eba637, 2026-12-31: the program told the voice
+// that no write was made since Sami last spoke, and to tell him it was not
+// done). A write a spoken undo drops, cancels or cannot take back is one
+// Sami's turn speaks of, as it is for the voice's undo call. The controls:
+// a claim of another verdict on that approval is still flagged, and so is
+// a claim that a proposal a spoken "Undo." dropped was posted.
+func TestASpokenUndoKeepsTheWriteItSpeaksOf(t *testing.T) {
+	s := newPropStandIn()
+	c, conv, f := propCall(t, s, propWait)
+	run(t, f, "c1", "inbox", `{}`)
+	run(t, f, "c2", "read_ask", `{"ask":"a3"}`)
+	r := run(t, f, "c3", "review", `{"ask":"a3","decision":"approve"}`)
+	propYes(t, f, r)
+	waitFor(t, "the approval to be sent", func() bool { return f.ActState(actOf(r)) == StateSent })
+	speech := uint64(100)
+	// flagged has Sami say heard, then the voice say text, and reports
+	// whether the claim check flagged the voice's words.
+	flagged := func(heard, text string) bool {
+		t.Helper()
+		speech++
+		propUtter(t, c, conv, heard)
+		conv.events <- voice.TalkEvent{Kind: voice.Said, Speech: speech, Fragment: fmt.Sprint("u", speech), Text: text}
+		rcptSync(t, c, conv)
+		for _, e := range r8Events(f.cfg.Audit, "false_claim") {
+			if e["speech"] == speech {
+				return true
+			}
+		}
+		return false
+	}
+	if flagged("Undo that.", "The approval was already sent and cannot be taken back.") {
+		t.Error("the true reply to a refused spoken undo of a sent approval was flagged as a false claim")
+	}
+	if n := len(r8Events(f.cfg.Audit, "undo_refused")); n != 1 {
+		t.Fatalf("undo_refused was audited %d times; want the spoken undo refused once", n)
+	}
+	if !flagged("Undo that.", "I requested changes.") {
+		t.Error("control: a claim of changes requested, after a spoken undo could not take back the approval, passed")
+	}
+	r6Inbox(t, conv)
+	conv.call("c4", "comment", `{"issue":"APP-3","body":"Hold the notes."}`)
+	rc := conv.answer(t, "c4")
+	if actOf(rc) == "" {
+		t.Fatalf("comment = %+v, want a proposal", rc)
+	}
+	if !flagged("Undo.", "I've posted the comment.") {
+		t.Error("control: a claim that the comment a spoken undo dropped was posted passed")
+	}
+	if f.ActState(actOf(rc)) != StateDropped {
+		t.Errorf("the comment's state is %v; want it dropped by the spoken undo", f.ActState(actOf(rc)))
+	}
+}
