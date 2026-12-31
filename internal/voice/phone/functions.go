@@ -1286,7 +1286,11 @@ func (f *Functions) review(ctx context.Context, call *tools.Call) tools.Result {
 	// so expected_edited_at refuses a verdict on a version he never heard
 	// (409 ASK_EDITED), and a closed ask refuses it (409 ASK_CLOSED).
 	label, body, editedAt, askID, d := verdictLabel(snap.Labels, changes), f.signed(reason), snap.EditedAt, a.ID, f.cfg.Dispatch
-	return f.propose(ctx, call, &act{Kind: "review", AskID: askID, asks: []string{askID}, Title: snap.Title, Summary: summary,
+	verdict := verdictApprove
+	if changes {
+		verdict = verdictChanges
+	}
+	return f.propose(ctx, call, &act{Kind: "review", Verdict: verdict, AskID: askID, asks: []string{askID}, Title: snap.Title, Summary: summary,
 		Sentence: endSentence(sentence), Text: reason, verbs: verbs,
 		send: func(ctx context.Context) error { return d.Answer(ctx, askID, []string{label}, body, editedAt) }})
 }

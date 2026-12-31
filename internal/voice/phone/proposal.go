@@ -85,10 +85,19 @@ const maxFreeText = 600
 // maxActs bounds the writes kept (Functions.acts).
 const maxActs = 200
 
+// A review's verdict (act.Verdict, Pending.Verdict).
+const (
+	verdictApprove = "approve"
+	verdictChanges = "request_changes"
+)
+
 // act is one write, from its proposal to its outcome.
 type act struct {
 	ID   string // w1, w2, … in the order proposed; the queue item has the same
 	Kind string // the function that proposed it, or kindDelete, kindWithdraw
+	// Verdict is a review's: verdictApprove or verdictChanges; "" for
+	// every other write.
+	Verdict string
 	// Conv and Call are the conversation and the function call that
 	// proposed it.
 	Conv, Call string
@@ -126,7 +135,7 @@ type act struct {
 
 // view is w as the queue's Pending, in state.
 func (w *act) view(state string) Pending {
-	return Pending{Act: w.ID, Kind: w.Kind, AskID: w.AskID, Title: w.Title, Summary: w.Summary, Call: w.Call, At: w.At, State: state}
+	return Pending{Act: w.ID, Kind: w.Kind, Verdict: w.Verdict, AskID: w.AskID, Title: w.Title, Summary: w.Summary, Call: w.Call, At: w.At, State: state}
 }
 
 // turn is w as a write of Sami's turn, for the claim check.

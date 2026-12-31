@@ -40,6 +40,7 @@ const (
 type Pending struct {
 	Act     string // its act (w1, …), or q1, q2, … in the order queued
 	Kind    string // the function that proposed it
+	Verdict string // a review's: verdictApprove or verdictChanges
 	AskID   string
 	Title   string // the target's issue title
 	Summary string // what it sends, in words
