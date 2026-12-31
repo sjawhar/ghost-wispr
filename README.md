@@ -1180,6 +1180,53 @@ login, a WebSocket handshake (`/ws`, `/call`) and every `POST`, `PATCH`, `PUT` a
 request came to and `public_url`. A client that sends no `Origin`, such as `curl`, an agent or the
 call bridge, is not affected.
 
+### The record of a deleted session
+
+Every delete of a session leaves a record in the journal, in two kinds of line. A reader
+matches them by `session_id` and time, not by `session_id` alone: a restore can bring a deleted
+session's id back, and a second delete of it leaves its own lines.
+
+- `SESSION-DELETED`, one for each session row the delete removed, with `session_id`,
+  `test_session`, `segments_deleted` and `voice_records_deleted`. The store writes it, so a
+  delete through `DELETE /api/sessions/{id}` and the age delete that garbage collection makes
+  both leave it. The counts are read in the delete's own transaction.
+- `SESSION-DELETED-BY`, one for each of the same sessions, with `session_id`, `by` and
+  `principal`: who asked. For a delete the API served, `by` is the kind of the caller's
+  principal and `principal` its name, as [Who may use the API](#who-may-use-the-api)
+  resolves them: `pi` for any process on the unit, a person's or an agent's shell there
+  included, `member` with the login, `account` with the token's email, `nobody` for an
+  admitted caller the unit could not identify, or `invalid` for one whose bearer token failed
+  a test, which a unit that does not enforce its table still serves. The age delete that
+  garbage collection makes is `by=gc`. `by=unknown` means the route ran outside the caller
+  check, which a released build never does. `principal` is `-` for `nobody`, `invalid`,
+  `unknown` and `gc`. On a unit that has an `auth` table and does not enforce it, the
+  `AUTH-WOULD-REFUSE` line just before a delete by `nobody` or `invalid` holds the source
+  address. A unit with no table logs no source for them.
+
+The time is the record's own `timestamp`. No line holds a word of the session: no title,
+transcript, speaker name or voice-record text. Each is written whatever `log_level` says, as
+each `AUTH-` line is, so a unit set to `warn` still accounts for every session it removed. On
+the Pi:
+
+```bash
+sudo journalctl _SYSTEMD_USER_UNIT=ghost-wispr.service -o cat | grep SESSION-DELETED
+```
+
+Four deletes leave all or part of that record out:
+
+- One made outside the app, with the `sqlite3` shell against the database file, writes
+  nothing: the app never sees it.
+- A delete by a release older than this record, after a rollback, writes nothing.
+- A delete the unit stops in the middle of. If it stops between the delete's commit and the
+  `SESSION-DELETED` line, the rows are gone and no line was written. That line is written
+  after the commit on purpose, so that a delete which rolled back leaves no line claiming a
+  recording went; the cost is that window. `SESSION-DELETED-BY` is written after the erase
+  from the database log and backup, so a stop during that erase leaves `SESSION-DELETED` with
+  no caller line.
+- A delete shortly before a power cut. journald writes the journal to the card every 5 minutes
+  (`deploy/pi/files/journald-ghost-wispr.conf`), so a cut in that time can lose both lines of
+  a delete that finished.
+
 ### Envoy events
 
 With `envoy_enabled`, Ghost Wispr publishes `session_started`, `session_ended` and `summary_ready`
