@@ -1753,6 +1753,14 @@ def render(path):
         f.write(samples.tobytes())
 
 
+def gaps_begun(t):
+    """The timeline's capture gaps that began before T. arecord's loop calls it, and does not hold the
+    comprehension itself: Python can run the SIGTERM handler as a comprehension goes to its next
+    item, and an exit raised there skipped the loop's finally (CPython 3.13.5 and 3.14.4 compile that
+    jump outside the try), so render never ran and the recording held only zeros."""
+    return [i for i in timeline() if i["kind"] == "capture-gap" and i["start"] < t]
+
+
 def arecord(args):
     if args[:1] == ["-l"]:
         print("card 2: Loopback [Loopback], device 0: Loopback PCM [Loopback PCM]" if "no-loopback" not in SCENARIO else "")
@@ -2128,7 +2136,7 @@ def arecord(args):
                     time.sleep(1)
             lag = (1000 if lag_until is not None and t < lag_until else 0) + BEHIND_MS
             if SCENARIO & CAPTURE_GAPS:
-                gaps_now = [i for i in timeline() if i["kind"] == "capture-gap" and i["start"] < t]
+                gaps_now = gaps_begun(t)
                 lost = sum(min(t, i["end"]) - i["start"] for i in gaps_now)
                 if gaps_now and not gap_reported:
                     overrun(gaps_now[0]["end"] - gaps_now[0]["start"])
