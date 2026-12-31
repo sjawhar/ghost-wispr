@@ -86,7 +86,6 @@ func TestAFailedRefinementStillAsksForARetryAfterARestart(t *testing.T) {
 	// A refinement of that session that publishes clears it.
 	manager := session.NewManager(db, nil, nil, nil, session.NewDetector(time.Hour), 0)
 	manager.SetBatchTranscriber(oneLineTranscriber(supersededLine))
-	manager.SetRefinementWarningHook(refinementWarningHook(warnings))
 	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
 	sess, err := db.GetSession(ids[0])
 	if err != nil {

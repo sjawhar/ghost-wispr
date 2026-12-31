@@ -68,13 +68,17 @@ func (c SummaryClaim) Held() bool { return c.attempt > 0 }
 
 // RefinementClaim is a refinement attempt's claim of a session's
 // refinement, made by its start (StartRefinement, ClaimRefinementResume,
-// RecordKeptRecording). The start also took the session's summary, which
-// the attempt's commit makes (PublishRefinement, FailRefinement).
+// RecordKeptRecording). The start also took the session's summary number,
+// so a summary running then stores nothing; the attempt's commit starts the
+// summary (PublishRefinement, FailRefinement). The claim keeps only that
+// number, which puts back a summary the start overtook
+// (ReleaseRefinementSummary): it holds no summary claim, so nothing writes
+// a summary under the start's number.
 type RefinementClaim struct {
-	sessionID  string
-	attempt    int
-	generation int // the transcript generation of the start, or of the claim once ClaimRefinement claimed the transcription
-	summary    SummaryClaim
+	sessionID      string
+	attempt        int
+	generation     int // the transcript generation of the start, or of the claim once ClaimRefinement claimed the transcription
+	summaryAttempt int // the summary number the start took
 }
 
 // SessionID returns the session the claim is of.
@@ -82,11 +86,6 @@ func (c RefinementClaim) SessionID() string { return c.sessionID }
 
 // Held reports whether c is a claim a start made, not the zero claim.
 func (c RefinementClaim) Held() bool { return c.attempt > 0 }
-
-// Summary returns the summary claim the refinement's start took: its
-// release (ReleaseSummary) puts back a summary the attempt held running and
-// never made.
-func (c RefinementClaim) Summary() SummaryClaim { return c.summary }
 
 // summaryStartReturning is what each start returns of the summary it takes:
 // its attempt, the transcript generation, the title, and whether Envoy may
@@ -301,11 +300,28 @@ func (s *SQLiteStore) FailSummary(claim SummaryClaim, errMsg string) (Session, e
 // without it the summary would wait for the next start. A summary or
 // failure stored, or a newer start, is left as it is.
 func (s *SQLiteStore) ReleaseSummary(claim SummaryClaim) (bool, error) {
+	return s.releaseSummary(claim.sessionID, claim.attempt)
+}
+
+// ReleaseRefinementSummary puts back to pending a summary that was running
+// when claim's refinement start took the summary's number, while no start has
+// taken it since: a run of the summary from before the start can no longer
+// store it, and an attempt that ends with no commit (superseded, or its wait
+// for the sealed lines ended) leaves it for a backlog. It reports whether it
+// did. The claim gives no summary claim of its own: the start set no summary
+// running, so nothing may write a summary under its number.
+func (s *SQLiteStore) ReleaseRefinementSummary(claim RefinementClaim) (bool, error) {
+	return s.releaseSummary(claim.sessionID, claim.summaryAttempt)
+}
+
+// releaseSummary puts session id's summary back to pending while attempt is
+// still its summary attempt and the summary runs.
+func (s *SQLiteStore) releaseSummary(id string, attempt int) (bool, error) {
 	res, err := s.db.Exec(`UPDATE sessions SET summary_status = 'pending'
 		WHERE id = ? AND summary_attempt = ? AND summary_attempt > 0 AND summary_status = 'running'`,
-		claim.sessionID, claim.attempt)
+		id, attempt)
 	if err != nil {
-		return false, fmt.Errorf("release summary of session %s: %w", claim.sessionID, err)
+		return false, fmt.Errorf("release summary of session %s: %w", id, err)
 	}
 	rows, err := res.RowsAffected()
 	if err != nil {
@@ -360,17 +376,17 @@ func (s *SQLiteStore) FillEmptyTitle(id, title string, generation int) (bool, er
 }
 
 // refinementStartReturning is what each refinement start returns: its
-// refinement attempt, then the summary it takes with it (summaryStartReturning).
-const refinementStartReturning = ` RETURNING refinement_attempt, summary_attempt, deletion_generation, title, (summary != '' OR envoy_publish_status != 'pending')`
+// refinement attempt, the summary number it took, and the transcript
+// generation.
+const refinementStartReturning = ` RETURNING refinement_attempt, summary_attempt, deletion_generation`
 
 // scanRefinementStart reads a refinement start's RETURNING row into the
 // claim of session id.
 func scanRefinementStart(row *sql.Row, id string) (RefinementClaim, error) {
-	claim := RefinementClaim{sessionID: id, summary: SummaryClaim{sessionID: id}}
-	if err := row.Scan(&claim.attempt, &claim.summary.attempt, &claim.generation, &claim.summary.title, &claim.summary.delivered); err != nil {
+	claim := RefinementClaim{sessionID: id}
+	if err := row.Scan(&claim.attempt, &claim.summaryAttempt, &claim.generation); err != nil {
 		return RefinementClaim{}, err
 	}
-	claim.summary.generation = claim.generation
 	return claim, nil
 }
 
@@ -497,7 +513,7 @@ func (s *SQLiteStore) PublishRefinement(claim RefinementClaim, transcript, model
 		return 0, SummaryClaim{}, err
 	}
 	res, err := tx.Exec(`UPDATE sessions
-		SET refined_transcript = ?, refinement_status = 'completed', refinement_model = ?, refinement_error = '',
+		SET refined_transcript = ?, refinement_status = 'completed', refinement_model = ?, refinement_error = '', refinement_resume = '',
 			canonical_transcript = ?, transcript_source = ?, refined_revision = ?
 		WHERE id = ? AND refinement_attempt = ? AND refinement_attempt > 0 AND refinement_status = 'running'
 		  AND deletion_generation = ? AND refinement_generation = ? AND status != 'merged'`,
@@ -560,8 +576,9 @@ func (s *SQLiteStore) FailRefinement(claim RefinementClaim, reason string) (Summ
 	res, err := tx.Exec(`UPDATE sessions
 		SET refinement_status = CASE WHEN refinement_status IN ('running', 'pending') THEN 'failed' ELSE refinement_status END,
 		    refinement_error = ?,
-		    refinement_resume = CASE WHEN refinement_resume IN ('seal_wait', 'restoring') THEN '' ELSE refinement_resume END
-		WHERE id = ? AND refinement_attempt = ? AND refinement_attempt > 0 AND deletion_generation = ? AND status != 'merged'`,
+		    refinement_resume = ''
+		WHERE id = ? AND refinement_attempt = ? AND refinement_attempt > 0 AND deletion_generation = ? AND status != 'merged'
+		  AND (refinement_status = 'running' OR refinement_resume IN ('seal_wait', 'restoring', 'attempted'))`,
 		reason, claim.sessionID, claim.attempt, claim.generation)
 	if err != nil {
 		return SummaryClaim{}, false, fmt.Errorf("record the failed refinement of session %s: %w", claim.sessionID, err)

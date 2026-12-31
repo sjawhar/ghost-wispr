@@ -10,18 +10,19 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
-// signalledMarks is a SQLite store that signals marked once each mark of an
-// owed refinement (MarkRefinementSealWait) is written: the RefineSession
-// that wrote it has begun its attempt by then.
+// signalledMarks is a SQLite store that signals marked once each start of a
+// refinement attempt (StartRefinement, which takes the attempt's number and
+// writes its mark) is written: the RefineSession that wrote it has begun its
+// attempt by then.
 type signalledMarks struct {
 	*storage.SQLiteStore
 	marked chan struct{}
 }
 
-func (s *signalledMarks) MarkRefinementSealWait(id string) error {
-	err := s.SQLiteStore.MarkRefinementSealWait(id)
+func (s *signalledMarks) StartRefinement(id string, opts ...storage.EndOption) (storage.RefinementClaim, error) {
+	claim, err := s.SQLiteStore.StartRefinement(id, opts...)
 	s.marked <- struct{}{}
-	return err
+	return claim, err
 }
 
 // TestTwoRetriesDuringTheSealedWaitRunOneRefinement fails if two Retry

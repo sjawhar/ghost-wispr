@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -246,8 +247,8 @@ func TestRefinementRefusesARecordingChangedSinceATextDeletion(t *testing.T) {
 	transcriber := &recordingTranscriber{results: map[string]transcribe.BatchResult{recording: deletedTextWords()}}
 	manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0)
 	manager.SetBatchTranscriber(transcriber)
-	if err := manager.RefineSession(context.Background(), "20261112110000", recording, started); err != nil {
-		t.Fatalf("RefineSession: %v", err)
+	if err := manager.RefineSession(context.Background(), "20261112110000", recording, started); !errors.Is(err, ErrRefinementFailed) {
+		t.Fatalf("RefineSession = %v; want ErrRefinementFailed, the refusal it recorded", err)
 	}
 	sess, err := store.GetSession("20261112110000")
 	if err != nil {
@@ -276,8 +277,8 @@ func TestRefinementWithoutWordTimesFailsAfterATextDeletion(t *testing.T) {
 	store, recording, started := deletedTextSession(t, "20261112120000", "audio")
 	manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0)
 	manager.SetBatchTranscriber(wordlessTranscriber{transcript: "So we met. Orange tractor ninety. And then left."})
-	if err := manager.RefineSession(context.Background(), "20261112120000", recording, started); err != nil {
-		t.Fatalf("RefineSession: %v", err)
+	if err := manager.RefineSession(context.Background(), "20261112120000", recording, started); !errors.Is(err, ErrRefinementFailed) {
+		t.Fatalf("RefineSession = %v; want ErrRefinementFailed, the failure it recorded", err)
 	}
 	sess, err := store.GetSession("20261112120000")
 	if err != nil {

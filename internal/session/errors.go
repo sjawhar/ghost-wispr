@@ -36,3 +36,11 @@ var ErrRefinementSuperseded = errors.New("a newer attempt at the session's refin
 // retry runs. A caller records no failure for it, and sets or clears no
 // warning.
 var ErrRefinementWaitEnded = errors.New("the wait for the session's sealed lines ended before its refinement began; the refinement stays owed")
+
+// ErrRefinementFailed is in the error RefineSession returns when its attempt
+// at a session's refinement held the refinement and could not refine it, and
+// recorded the failure and its reason on the session's row
+// (storage.SQLiteStore.FailRefinement). That write started the summary when
+// one is owed, and the attempt made it: a caller records nothing more and
+// makes no second summary.
+var ErrRefinementFailed = errors.New("the session's refinement failed, and its failure is recorded")

@@ -1535,9 +1535,6 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 	wireSegmentDeletion(controlHooks, warningRegistry, refusedCuts, deletion)
 	wireVoiceSegmentDeletion(controlHooks, &voiceHooks)
 
-	// A refinement that cannot use the model a "Delete text" was recorded
-	// under publishes nothing and says so here, until the session refines.
-	manager.SetRefinementWarningHook(refinementWarningHook(warningRegistry))
 	// The light has a context of its own, which shutdown ends only once the
 	// mic loops have closed every microphone: the light is never off while
 	// one is open.

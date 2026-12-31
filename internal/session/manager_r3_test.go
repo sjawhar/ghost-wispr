@@ -142,7 +142,7 @@ func TestR3EmbeddingAfterSuccessfulSummaryRacesTheDelete(t *testing.T) {
 	indexer := &r3RecordingIndexer{store: store, entered: make(chan struct{}), release: make(chan struct{}), done: make(chan struct{})}
 	manager := NewManager(store, nil, &r3GateSummarizer{}, nil, nil, 0)
 	manager.SetIndexer(indexer)
-	manager.generateSummary(context.Background(), "r3", time.Now())
+	_ = manager.generateSummary(context.Background(), "r3", time.Now())
 	waitR3(t, indexer.entered, "indexer did not start before delete")
 	deleteR3Session(t, store, id)
 	close(indexer.release)

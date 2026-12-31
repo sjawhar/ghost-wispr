@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -39,8 +40,8 @@ func TestEmptyBatchRefinementKeepsLiveSegments(t *testing.T) {
 	}
 	manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0)
 	manager.SetBatchTranscriber(emptyBatchTranscriber{})
-	if err := manager.RefineSession(context.Background(), "s", recording, started); err != nil {
-		t.Fatal(err)
+	if err := manager.RefineSession(context.Background(), "s", recording, started); !errors.Is(err, ErrRefinementFailed) {
+		t.Fatalf("RefineSession = %v; want ErrRefinementFailed, the failure it recorded", err)
 	}
 	session, err := store.GetSession("s")
 	if err != nil {

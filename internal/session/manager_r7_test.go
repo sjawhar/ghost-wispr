@@ -35,7 +35,7 @@ func TestR7GenerateSummaryReturnsAfterCanonicalizeError(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		manager.generateSummary(context.Background(), "session", time.Time{})
+		_ = manager.generateSummary(context.Background(), "session", time.Time{})
 		close(done)
 	}()
 	waitR3(t, done, "generateSummary did not return after Canonicalize failed")
@@ -60,7 +60,7 @@ func TestR7NoSummarizerSyncsAfterCanonicalizeError(t *testing.T) {
 	manager.SetSyncer(syncerMock{called: synced})
 	manager.SetIndexer(indexer)
 
-	manager.generateSummary(context.Background(), "session", time.Time{})
+	_ = manager.generateSummary(context.Background(), "session", time.Time{})
 	select {
 	case sessionID := <-synced:
 		if sessionID != "session" {
@@ -87,7 +87,7 @@ func TestR7SummaryCarriesCanonicalizeGenerationToItsWrite(t *testing.T) {
 	store.canonicalizeGeneration["session"] = 7
 	manager := NewManager(store, nil, r7GenerationBumpingSummarizer{store: store}, nil, NewDetector(time.Hour), 0)
 
-	manager.generateSummary(context.Background(), "session", time.Time{})
+	_ = manager.generateSummary(context.Background(), "session", time.Time{})
 
 	store.mu.Lock()
 	defer store.mu.Unlock()

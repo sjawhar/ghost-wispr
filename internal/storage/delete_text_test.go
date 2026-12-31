@@ -343,6 +343,9 @@ func TestDeleteRefinedSegmentTextFencesStaleRefinementAndSummary(t *testing.T) {
 	_, _ = segmentTestSession(t, store, "text-fence")
 	revision, segments := publishRefinedSegmentTestSession(t, store, "text-fence", "recording.mp3", "recording-sha")
 	// Started before the deletion; a running refinement would refuse it.
+	// Never claimed, so its publish is refused by refinement_status =
+	// 'running', not by the deletion's generation: the generation fence of a
+	// claimed attempt is TestAnAttemptRunningAtAnUntimedDeletionWritesNothing's.
 	staleRefinement, err := store.StartRefinement("text-fence", OwesRefinement)
 	if err != nil {
 		t.Fatal(err)

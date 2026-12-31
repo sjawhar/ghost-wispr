@@ -579,9 +579,8 @@ func TestARetryWhoseRestoreFailsWarnsNoFailureOverAnotherAttempt(t *testing.T) {
 // refinement of the session that did not come through the Retry wrapper
 // (here a direct RefineSession, as a kept recording's or a merge's)
 // published: the page would tell of a failure the session no longer has.
-// The manager's warning hook is wired as the app wires it
-// (refinementWarningHook). Sol's probe N1 of the review of 31aeec8e, kept
-// as written apart from its format and that wiring.
+// Sol's probe N1 of the review of 31aeec8e, kept as written apart from its
+// format.
 func TestARetryFailureWarningClearsWhenALaterRefinementPublishes(t *testing.T) {
 	runParallel(t)
 	s := newRefinedSession(t, func(db *storage.SQLiteStore) session.Store { return db })
@@ -589,7 +588,6 @@ func TestARetryFailureWarningClearsWhenALaterRefinementPublishes(t *testing.T) {
 		t.Fatal(err)
 	}
 	warnings := newWarningsRegistry()
-	s.manager.SetRefinementWarningHook(refinementWarningHook(warnings))
 	runner := retryRunner(s.db, func() string { return s.dir }, func(context.Context, storage.Session) (deletionRecordingSet, error) {
 		return deletionRecordingSet{}, errors.New("the restore is refused")
 	}, s.manager.RefineSession, warnings)

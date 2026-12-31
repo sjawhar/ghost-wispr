@@ -85,7 +85,7 @@ func TestAZeroClaimWritesNothing(t *testing.T) {
 	// A claim no start made: the zero attempt, naming the session (only
 	// this package can write one; outside it, a claim names no session).
 	summary := SummaryClaim{sessionID: "s"}
-	refinement := RefinementClaim{sessionID: "s", summary: summary}
+	refinement := RefinementClaim{sessionID: "s"}
 	if err := store.UpdateSummary(summary, readForTest(t, store, "s"), SummaryFields{Summary: "x"}); !errors.Is(err, ErrSuperseded) {
 		t.Errorf("UpdateSummary with the zero claim = %v", err)
 	}
@@ -94,6 +94,9 @@ func TestAZeroClaimWritesNothing(t *testing.T) {
 	}
 	if released, _ := store.ReleaseSummary(summary); released {
 		t.Error("ReleaseSummary with the zero claim released")
+	}
+	if released, _ := store.ReleaseRefinementSummary(refinement); released {
+		t.Error("ReleaseRefinementSummary with the zero claim released")
 	}
 	if _, _, err := store.FailRefinement(refinement, "x"); !errors.Is(err, ErrSuperseded) {
 		t.Errorf("FailRefinement with the zero claim = %v", err)
@@ -709,5 +712,149 @@ func TestAnAttemptRunningAtAnUntimedDeletionWritesNothing(t *testing.T) {
 	}
 	if after := outcomeForTest(t, store, "merged"); after != before {
 		t.Errorf("a write from before the deletion changed the outcome: %q -> %q", before, after)
+	}
+}
+
+// TestARefinementStartsSummaryNumberOnlyReleases fails if the summary number a
+// refinement start takes can do more than put back a summary that was running
+// before it (ReleaseRefinementSummary): on a row whose summary is pending, the
+// release changes nothing; on a row with an older running summary, it makes
+// the summary pending, and the older summary's write and release are refused.
+func TestARefinementStartsSummaryNumberOnlyReleases(t *testing.T) {
+	runParallel(t)
+	t.Run("pending summary", func(t *testing.T) {
+		store := newTestSQLiteStore(t)
+		endedSessionForTest(t, store, "s", "s.mp3")
+		claim, err := store.StartRefinement("s", OwesRefinement)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := outcomeForTest(t, store, "s")
+		if released, err := store.ReleaseRefinementSummary(claim); err != nil || released {
+			t.Errorf("the release on a pending summary: released %v, %v", released, err)
+		}
+		if after := outcomeForTest(t, store, "s"); after != before {
+			t.Errorf("the release changed a pending summary's row: %q -> %q", before, after)
+		}
+	})
+	t.Run("older running summary", func(t *testing.T) {
+		store := newTestSQLiteStore(t)
+		endedSessionForTest(t, store, "s", "s.mp3")
+		older, err := store.StartSummary("s", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		claim, err := store.StartRefinement("s", OwesRefinement)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if released, err := store.ReleaseRefinementSummary(claim); err != nil || !released {
+			t.Fatalf("the release of the summary the start took: released %v, %v", released, err)
+		}
+		if got := rowForTest(t, store, "s", "summary_status"); got != SummaryPending {
+			t.Errorf("after the release the summary is %q, want pending", got)
+		}
+		before := outcomeForTest(t, store, "s")
+		if err := store.UpdateSummary(older, readForTest(t, store, "s"), SummaryFields{Title: "older", Summary: "older text"}); !errors.Is(err, ErrSuperseded) {
+			t.Errorf("the older summary's write = %v, want ErrSuperseded", err)
+		}
+		if released, err := store.ReleaseSummary(older); err != nil || released {
+			t.Errorf("the older summary's release: released %v, %v", released, err)
+		}
+		if after := outcomeForTest(t, store, "s"); after != before {
+			t.Errorf("the older summary changed the outcome: %q -> %q", before, after)
+		}
+	})
+}
+
+// TestARefinementCommitsOnce fails if a second commit under one claim
+// (FailRefinement after a PublishRefinement or after a first FailRefinement)
+// changes the row: it would write a failure reason on a refined row, or start
+// a second summary over the one the first commit started (R4's shape). The
+// commit also ends the automatic retry's mark, so a stop after it leaves no
+// "cut off" reason over the real one. The controls: the first failure under a
+// held claim, before and after the claim, is written.
+func TestARefinementCommitsOnce(t *testing.T) {
+	runParallel(t)
+	words := []RefinedWord{{RecordingPath: "s.mp3", RecordingSHA256: "x", Text: "refined", End: 1}}
+	for name, first := range map[string]func(*testing.T, *SQLiteStore, RefinementClaim){
+		"after a publish": func(t *testing.T, store *SQLiteStore, claim RefinementClaim) {
+			if _, _, err := store.PublishRefinement(claim, "refined", "m", words, BuildRefinedSegments(words)); err != nil {
+				t.Fatalf("control: the publish: %v", err)
+			}
+		},
+		"after a failure": func(t *testing.T, store *SQLiteStore, claim RefinementClaim) {
+			if _, started, err := store.FailRefinement(claim, "the first failure"); err != nil || !started {
+				t.Fatalf("control: the first failure: summary started %v, %v", started, err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := newTestSQLiteStore(t)
+			endedSessionForTest(t, store, "s", "s.mp3")
+			claim := claimedRefinementForTest(t, store, "s")
+			first(t, store, claim)
+			before := outcomeForTest(t, store, "s")
+			if _, _, err := store.FailRefinement(claim, "a second commit"); !errors.Is(err, ErrSuperseded) {
+				t.Errorf("a second commit under one claim = %v, want ErrSuperseded", err)
+			}
+			if after := outcomeForTest(t, store, "s"); after != before {
+				t.Errorf("a second commit changed the row: %q -> %q", before, after)
+			}
+		})
+	}
+	t.Run("control: a failure before the claim", func(t *testing.T) {
+		store := newTestSQLiteStore(t)
+		endedSessionForTest(t, store, "s", "s.mp3")
+		claim, err := store.StartRefinement("s", OwesRefinement)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := store.FailRefinement(claim, "the restore failed"); err != nil {
+			t.Fatalf("the failure of a held, unclaimed attempt: %v", err)
+		}
+		if got := rowForTest(t, store, "s", "refinement_status || '|' || refinement_resume || '|' || refinement_error"); got != "failed||the restore failed" {
+			t.Errorf("after the failure: %q", got)
+		}
+	})
+	for name, commit := range map[string]struct {
+		run  func(*testing.T, *SQLiteStore, RefinementClaim)
+		want string
+	}{
+		"publish": {func(t *testing.T, store *SQLiteStore, claim RefinementClaim) {
+			if _, _, err := store.PublishRefinement(claim, "refined", "m", words, BuildRefinedSegments(words)); err != nil {
+				t.Fatal(err)
+			}
+		}, "completed||"},
+		"failure": {func(t *testing.T, store *SQLiteStore, claim RefinementClaim) {
+			if _, _, err := store.FailRefinement(claim, "the retry's real failure"); err != nil {
+				t.Fatal(err)
+			}
+		}, "failed||the retry's real failure"},
+	} {
+		t.Run("the automatic retry's "+name+" ends its mark", func(t *testing.T) {
+			store := newTestSQLiteStore(t)
+			endedSessionForTest(t, store, "s", "s.mp3")
+			setRowForTest(t, store, "s", "refinement_status = 'failed', refinement_resume = 'pending', refinement_resume_generation = deletion_generation")
+			claim, ok, err := store.ClaimRefinementResume("s")
+			if err != nil || !ok {
+				t.Fatalf("control: the automatic retry's start: %v, %v", ok, err)
+			}
+			running, claimed, err := store.ClaimRefinement(claim, "s.mp3")
+			if err != nil || !claimed {
+				t.Fatalf("control: the retry's claim: %v, %v", claimed, err)
+			}
+			commit.run(t, store, running)
+			const outcome = "refinement_status || '|' || refinement_resume || '|' || refinement_error"
+			if got := rowForTest(t, store, "s", outcome); got != commit.want {
+				t.Errorf("after the retry's %s: %q, want %q, the mark ended", name, got, commit.want)
+			}
+			if err := store.RecoverStaleRefinements(); err != nil {
+				t.Fatal(err)
+			}
+			if got := rowForTest(t, store, "s", outcome); got != commit.want {
+				t.Errorf("after a stop that followed the retry's %s: %q, want %q: no \"cut off\" over its own outcome", name, got, commit.want)
+			}
+		})
 	}
 }

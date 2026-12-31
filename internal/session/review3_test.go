@@ -32,7 +32,7 @@ func TestReview3NoSummarizerCompletesSummaryAfterDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	manager := NewManager(store, nil, nil, nil, nil, 0)
-	manager.generateSummary(context.Background(), "s", started)
+	_ = manager.generateSummary(context.Background(), "s", started)
 
 	segments, err := store.GetSegments("s")
 	if err != nil {
@@ -41,7 +41,7 @@ func TestReview3NoSummarizerCompletesSummaryAfterDelete(t *testing.T) {
 	if err := deleteRefinedAudioForTest(t, store, "s", segments[1].ID, &storage.DeletedSpan{AudioPath: "recording.mp3", Start: 1, End: 2, SHA256Before: "b", SHA256After: "a"}); err != nil {
 		t.Fatal(err)
 	}
-	manager.generateSummary(context.Background(), "s", started)
+	_ = manager.generateSummary(context.Background(), "s", started)
 
 	after, err := store.GetSession("s")
 	if err != nil {
@@ -94,7 +94,7 @@ func TestNoSummarizerDoesNotRepublishAnOldSummary(t *testing.T) {
 	}
 	manager := NewManager(store, nil, nil, nil, nil, 0)
 
-	manager.generateSummary(context.Background(), "s", time.Now().UTC())
+	_ = manager.generateSummary(context.Background(), "s", time.Now().UTC())
 
 	after, err := store.GetSession("s")
 	if err != nil {
@@ -125,7 +125,7 @@ func TestNoSummarizerCanonicalizeFailureEndsTheSummary(t *testing.T) {
 	}
 	manager := NewManager(store, nil, nil, nil, nil, 0)
 
-	manager.generateSummary(context.Background(), "s", time.Now().UTC())
+	_ = manager.generateSummary(context.Background(), "s", time.Now().UTC())
 
 	session, err := store.GetSession("s")
 	if err != nil {
@@ -149,7 +149,7 @@ func TestNoSummarizerRefusedCompletionStillSyncs(t *testing.T) {
 	manager := NewManager(store, nil, nil, nil, nil, 0)
 	manager.SetSyncer(syncerMock{called: synced})
 
-	manager.generateSummary(context.Background(), "s", time.Now().UTC())
+	_ = manager.generateSummary(context.Background(), "s", time.Now().UTC())
 
 	select {
 	case sessionID := <-synced:

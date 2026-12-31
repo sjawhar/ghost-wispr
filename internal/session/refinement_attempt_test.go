@@ -3,8 +3,8 @@ package session
 import (
 	"context"
 	"errors"
-	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,80 +13,67 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
-// reviewBlockedMark is a SQLite store whose first mark of an owed
-// refinement (MarkRefinementSealWait) waits until release is closed and
-// then fails, as a write that stalls on the database and errors does. It
-// closes entered when that first mark begins. Every later mark is the
-// store's own.
+// reviewBlockedMark is a SQLite store whose first start of a refinement
+// attempt (StartRefinement, the one statement that takes the attempt's
+// number and writes its mark) waits until release is closed and then fails,
+// as a write that stalls on the database and errors does. It closes entered
+// when that first start begins. Every later start is the store's own.
 type reviewBlockedMark struct {
 	*storage.SQLiteStore
 	entered, release chan struct{}
 	calls            atomic.Int32
 }
 
-func (s *reviewBlockedMark) MarkRefinementSealWait(id string) error {
+func (s *reviewBlockedMark) StartRefinement(id string, opts ...storage.EndOption) (storage.RefinementClaim, error) {
 	if s.calls.Add(1) == 1 {
 		close(s.entered)
 		<-s.release
-		return errors.New("planted mark failure")
+		return storage.RefinementClaim{}, errors.New("planted start failure")
 	}
-	return s.SQLiteStore.MarkRefinementSealWait(id)
+	return s.SQLiteStore.StartRefinement(id, opts...)
 }
 
 // TestReviewFailedMarkCannotOverwriteACompletedRetry fails if a refinement
-// attempt whose mark failed records the refinement failed over a newer
-// attempt of the same session that completed meanwhile: the older attempt's
-// write is fenced only by the transcript generation, which two attempts at
-// the same generation share. Two Retry presses each start an attempt
-// (internal/server, the Retry route runs each in its own goroutine). Sol's
-// probe of the review of 4e6c5d47, kept as written apart from its format and
-// one change, the one TestASupersededAttemptLeavesNoOwedMarkAfterANewerCompletion
-// makes: the mark is made under the manager's lock on refinements, so the
-// newer attempt cannot begin while the older one's mark is held. The test
-// lets the older mark go once the newer attempt has completed or waits to
-// begin (newerAttemptRanOrWaits), and holds both orders to the newer
-// attempt's completed refinement.
+// attempt whose start failed records the refinement failed over a newer
+// attempt of the same session that completed meanwhile. Two Retry presses
+// each start an attempt (internal/server, the Retry route runs each in its
+// own goroutine). Sol's probe of the review of 4e6c5d47, in its row-level
+// form: the mark was a write of its own, made under a lock of the manager's,
+// and is now part of the start, one statement on the session's row that
+// takes the attempt's number (storage's StartRefinement). A start that fails
+// writes nothing and holds nothing, so the newer attempt, which nothing makes
+// wait for it, completes, and the older attempt returns its start's error
+// with no outcome written.
 func TestReviewFailedMarkCannotOverwriteACompletedRetry(t *testing.T) {
 	db := openStore(t, "concurrent.db")
 	const id = "20261120080131"
 	audio := endedWithRecording(t, db, id)
 	broken := &reviewBlockedMark{SQLiteStore: db, entered: make(chan struct{}), release: make(chan struct{})}
-	first := NewManager(broken, nil, nil, nil, NewDetector(time.Hour), 0)
-	first.SetBatchTranscriber(batchTranscriberMock{transcript: "successful concurrent retry"})
-	t.Cleanup(func() { _ = first.StopBackground(context.Background()) })
+	manager := NewManager(broken, nil, nil, nil, NewDetector(time.Hour), 0)
+	manager.SetBatchTranscriber(batchTranscriberMock{transcript: "successful concurrent retry"})
+	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
 	returned := make(chan error, 1)
-	go func() { returned <- first.RefineSession(context.Background(), id, audio, time.Time{}) }()
+	go func() { returned <- manager.RefineSession(context.Background(), id, audio, time.Time{}) }()
 	<-broken.entered
-	second := first
-	newer := make(chan error, 1)
-	go func() { newer <- second.RefineSession(context.Background(), id, audio, time.Time{}) }()
-	newerFirst := newerAttemptRanOrWaits(t, newer)
-	var before storage.Session
-	if newerFirst {
-		var err error
-		if before, err = db.GetSession(id); err != nil {
-			t.Fatal(err)
-		}
-		if before.RefinementStatus != storage.RefinementCompleted || !strings.Contains(before.RefinedTranscript, "successful concurrent retry") {
-			t.Fatalf("control: concurrent retry not complete: %+v", before)
-		}
+	newerAttemptRan(t, manager, id, audio)
+	before, err := db.GetSession(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.RefinementStatus != storage.RefinementCompleted || !strings.Contains(before.RefinedTranscript, "successful concurrent retry") {
+		t.Fatalf("control: concurrent retry not complete: %+v", before)
 	}
 	close(broken.release)
 	if err := <-returned; err == nil {
-		t.Fatal("control: failing mark returned no error")
-	}
-	if !newerFirst {
-		if err := <-newer; err != nil {
-			t.Fatalf("the newer attempt: %v", err)
-		}
+		t.Fatal("control: the attempt whose start failed returned no error")
 	}
 	after, err := db.GetSession(id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("the newer attempt ran first=%t; before failed attempt returned: status=%s transcript=%q; after: status=%s transcript=%q", newerFirst, before.RefinementStatus, before.RefinedTranscript, after.RefinementStatus, after.RefinedTranscript)
-	if after.RefinementStatus != storage.RefinementCompleted || !strings.Contains(after.RefinedTranscript, "successful concurrent retry") || (newerFirst && after.RefinedTranscript != before.RefinedTranscript) {
-		t.Fatal("failed unclaimed attempt overwrote a concurrent successful refinement")
+	t.Logf("before the failed start returned: status=%s transcript=%q; after: status=%s transcript=%q error=%q", before.RefinementStatus, before.RefinedTranscript, after.RefinementStatus, after.RefinedTranscript, after.RefinementError)
+	if after.RefinementStatus != storage.RefinementCompleted || after.RefinedTranscript != before.RefinedTranscript || after.RefinementError != "" {
+		t.Fatal("the attempt whose start failed overwrote a concurrent successful refinement")
 	}
 }
 
@@ -105,14 +92,13 @@ func refinementStatuses(hub *hubMock, id string) []string {
 }
 
 // TestAnOlderRefinementAttemptWhoseMarkFailedAnnouncesNoFailure fails if a
-// refinement attempt whose mark failed announces the refinement failed to
+// refinement attempt whose start failed announces the refinement failed to
 // the page after a newer attempt of the same session completed: the page
 // would show a failure for a refinement that is complete. The older attempt
-// still returns its error to its caller. The newer attempt cannot begin
-// while the older one's mark is held (the change
-// TestReviewFailedMarkCannotOverwriteACompletedRetry names); when it waited,
-// the older attempt's failure may come first, made while it still owned the
-// refinement, and the newer attempt's completion must then follow it.
+// still returns its error to its caller. Its row-level form: the mark is part
+// of the start (TestReviewFailedMarkCannotOverwriteACompletedRetry), and a
+// start that fails writes and announces nothing, so the newer attempt's
+// completion is the one announcement.
 func TestAnOlderRefinementAttemptWhoseMarkFailedAnnouncesNoFailure(t *testing.T) {
 	db := openStore(t, "announced.db")
 	const id = "20261120080131"
@@ -125,29 +111,18 @@ func TestAnOlderRefinementAttemptWhoseMarkFailedAnnouncesNoFailure(t *testing.T)
 	returned := make(chan error, 1)
 	go func() { returned <- manager.RefineSession(context.Background(), id, audio, time.Time{}) }()
 	<-broken.entered
-	newer := make(chan error, 1)
-	go func() { newer <- manager.RefineSession(context.Background(), id, audio, time.Time{}) }()
-	newerFirst := newerAttemptRanOrWaits(t, newer)
-	if newerFirst {
-		if got := refinementStatuses(hub, id); len(got) != 1 || got[0] != storage.ComponentStatusConnected {
-			t.Fatalf("control: the newer attempt announced %v; want its completion alone, [%s]", got, storage.ComponentStatusConnected)
-		}
+	newerAttemptRan(t, manager, id, audio)
+	if got := refinementStatuses(hub, id); len(got) != 1 || got[0] != storage.ComponentStatusConnected {
+		t.Fatalf("control: the newer attempt announced %v; want its completion alone, [%s]", got, storage.ComponentStatusConnected)
 	}
 	close(broken.release)
 	if err := <-returned; err == nil {
-		t.Fatal("control: the older attempt, whose mark failed, returned no error")
-	}
-	if !newerFirst {
-		if err := <-newer; err != nil {
-			t.Fatalf("the newer attempt: %v", err)
-		}
+		t.Fatal("control: the older attempt, whose start failed, returned no error")
 	}
 	got := refinementStatuses(hub, id)
-	t.Logf("the newer attempt ran first=%t; the refinement announcements: %v", newerFirst, got)
-	completionAlone := len(got) == 1 && got[0] == storage.ComponentStatusConnected
-	failureThenCompletion := !newerFirst && len(got) == 2 && got[0] == storage.ComponentStatusError && got[1] == storage.ComponentStatusConnected
-	if !completionAlone && !failureThenCompletion {
-		t.Fatalf("the refinement announcements are %v; want the newer attempt's completion last, after at most the older attempt's failure from before the newer attempt began: the older attempt, whose mark failed, announced its failure over the newer one's completion", got)
+	t.Logf("the refinement announcements: %v", got)
+	if len(got) != 1 || got[0] != storage.ComponentStatusConnected {
+		t.Fatalf("the refinement announcements are %v; want the newer attempt's completion alone: the older attempt, whose start failed, announced a failure", got)
 	}
 }
 
@@ -171,12 +146,12 @@ func (h *heldFirstTranscriber) Transcribe(ctx context.Context, audioPath string)
 }
 
 // TestAnOlderRefinementWhoseTranscriptionFailsLeavesANewerOnesTranscript
-// fails if a refinement attempt that had claimed the session, and whose
-// transcription then fails, records the refinement failed, or announces it
-// failed, over a newer attempt of the same session that claimed it after
-// and completed. The claim moves no generation, so the older attempt's
-// write of its failure, fenced only by the generation it claimed at, is
-// still accepted.
+// fails if a Retry pressed while an attempt that had claimed the session
+// transcribes starts a second attempt, or if the running attempt's failure is
+// then not the outcome recorded and announced. Its row-level form: the probe's
+// newer attempt claimed and completed while the older one transcribed; a
+// start is now refused while the refinement runs (decision D2), so the
+// running attempt's outcome stands, recorded and announced once.
 func TestAnOlderRefinementWhoseTranscriptionFailsLeavesANewerOnesTranscript(t *testing.T) {
 	db := openStore(t, "transcription.db")
 	const id = "20261120080131"
@@ -186,44 +161,38 @@ func TestAnOlderRefinementWhoseTranscriptionFailsLeavesANewerOnesTranscript(t *t
 	transcriber := &heldFirstTranscriber{entered: make(chan struct{}), release: make(chan struct{}), transcript: "the newer attempt's lines"}
 	manager.SetBatchTranscriber(transcriber)
 	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
+	release := releaseOnCleanup(t, transcriber.release)
 	returned := make(chan error, 1)
 	go func() { returned <- manager.RefineSession(context.Background(), id, audio, time.Time{}) }()
 	<-transcriber.entered
-	if err := manager.RefineSession(context.Background(), id, audio, time.Time{}); err != nil {
-		t.Fatalf("the newer attempt: %v", err)
-	}
-	before, err := db.GetSession(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if before.RefinementStatus != storage.RefinementCompleted || before.RefinedTranscript != "the newer attempt's lines" {
-		t.Fatalf("control: the newer attempt left the refinement %q with %q; want it completed with its lines", before.RefinementStatus, before.RefinedTranscript)
-	}
-	close(transcriber.release)
-	if err := <-returned; !errors.Is(err, ErrRefinementSuperseded) {
-		t.Fatalf("the older attempt, whose transcription failed after the newer one began, returned %v; want an error that wraps ErrRefinementSuperseded", err)
+	pressRefusedWhileRunning(t, manager, db, id, audio)
+	release()
+	if err := <-returned; !errors.Is(err, ErrRefinementFailed) {
+		t.Fatalf("the running attempt, whose transcription failed, returned %v; want an error that wraps ErrRefinementFailed", err)
 	}
 	after, err := db.GetSession(id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if after.RefinementStatus != storage.RefinementCompleted || after.RefinedTranscript != before.RefinedTranscript {
-		t.Errorf("the older attempt, whose transcription failed after the newer one completed, left the refinement %q with %q; want it completed with %q", after.RefinementStatus, after.RefinedTranscript, before.RefinedTranscript)
+	if after.RefinementStatus != storage.RefinementFailed || !strings.Contains(after.RefinementError, "the provider refused the older attempt's recording") {
+		t.Errorf("the refinement is %q (%q); want failed with the running attempt's reason", after.RefinementStatus, after.RefinementError)
 	}
-	if got := refinementStatuses(hub, id); len(got) != 1 || got[0] != storage.ComponentStatusConnected {
-		t.Errorf("the refinement announcements are %v; want the newer attempt's completion alone, [%s]", got, storage.ComponentStatusConnected)
+	if got := refinementStatuses(hub, id); len(got) != 1 || got[0] != storage.ComponentStatusError {
+		t.Errorf("the refinement announcements are %v; want the running attempt's failure alone, [%s]", got, storage.ComponentStatusError)
 	}
 }
 
 // TestAnOlderRefinementWhoseTranscriptionFailsMakesNoSummary fails if a
-// refinement attempt whose transcription fails after a newer attempt of the
-// same session began makes a summary, or returns an error that does not
-// wrap ErrRefinementSuperseded. The newer attempt summarizes the session
-// with its own transcript; the older one's summary was a second one of the
-// same transcript, and its nil told its caller that it had refined the
-// session.
+// Retry pressed while an attempt at the session's refinement transcribes
+// starts a second attempt, or if the running attempt's failure then makes
+// other than the one summary its commit starts. Its row-level form: a start
+// is refused while the refinement runs (decision D2, storage's
+// ErrRefinementRunning), so there is no newer attempt for the older one to
+// race, and the running attempt's outcome stands. The supersession of a
+// running attempt by a segment deletion is
+// TestARefinementFromBeforeADeletionLeavesTheNewerRefinement's.
 func TestAnOlderRefinementWhoseTranscriptionFailsMakesNoSummary(t *testing.T) {
-	db := openStore(t, "superseded-summary.db")
+	db := openStore(t, "older-failure.db")
 	const id = "20261120080131"
 	audio := endedWithRecording(t, db, id)
 	summarizer := &countingSummarizer{}
@@ -231,21 +200,20 @@ func TestAnOlderRefinementWhoseTranscriptionFailsMakesNoSummary(t *testing.T) {
 	transcriber := &heldFirstTranscriber{entered: make(chan struct{}), release: make(chan struct{}), transcript: "the newer attempt's lines"}
 	manager.SetBatchTranscriber(transcriber)
 	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
+	release := releaseOnCleanup(t, transcriber.release)
 	returned := make(chan error, 1)
 	go func() { returned <- manager.RefineSession(context.Background(), id, audio, time.Time{}) }()
 	<-transcriber.entered
-	if err := manager.RefineSession(context.Background(), id, audio, time.Time{}); err != nil {
-		t.Fatalf("the newer attempt: %v", err)
+	pressRefusedWhileRunning(t, manager, db, id, audio)
+	if got := summarizer.calls.Load(); got != 0 {
+		t.Fatalf("the refused press made %d summaries; want none", got)
+	}
+	release()
+	if err := <-returned; !errors.Is(err, ErrRefinementFailed) {
+		t.Errorf("the running attempt, whose transcription failed, returned %v; want an error that wraps ErrRefinementFailed", err)
 	}
 	if got := summarizer.calls.Load(); got != 1 {
-		t.Fatalf("control: the newer attempt made %d summaries; want 1", got)
-	}
-	close(transcriber.release)
-	if err := <-returned; !errors.Is(err, ErrRefinementSuperseded) {
-		t.Errorf("the older attempt, whose transcription failed after the newer one began, returned %v; want an error that wraps ErrRefinementSuperseded", err)
-	}
-	if got := summarizer.calls.Load(); got != 1 {
-		t.Errorf("summaries after both attempts = %d; want 1, the newer attempt's: the older, superseded attempt summarized the session again", got)
+		t.Errorf("summaries = %d; want 1, the one the running attempt's failure started", got)
 	}
 }
 
@@ -268,12 +236,13 @@ func (h *heldFirstSuccess) Transcribe(ctx context.Context, audioPath string) (tr
 }
 
 // TestAnOlderSuccessfulRefinementCannotReplaceANewerCompletion fails if a
-// refinement attempt whose transcription succeeds after a newer attempt of
-// the same session completed publishes its transcript, moves the refined
-// revision, makes a second summary, or returns anything but an error that
-// wraps ErrRefinementSuperseded. The two share the transcript generation,
-// so only the attempt's ownership tells them apart. Sol's probe B1 of the
-// review of 31aeec8e, kept as written apart from its format.
+// Retry pressed while an attempt at the session's refinement transcribes
+// starts a second attempt, or if the running attempt's transcript is not the
+// one published, with one summary. Sol's probe B1 of the review of
+// 31aeec8e, in its row-level form: the probe's newer attempt completed while
+// the older one transcribed; a start is now refused while the refinement
+// runs (decision D2), so the running attempt's outcome stands
+// (TestAnOlderRefinementWhoseTranscriptionFailsMakesNoSummary).
 func TestAnOlderSuccessfulRefinementCannotReplaceANewerCompletion(t *testing.T) {
 	db := openStore(t, "older-success.db")
 	const id = "20261120080131"
@@ -283,34 +252,26 @@ func TestAnOlderSuccessfulRefinementCannotReplaceANewerCompletion(t *testing.T) 
 	transcriber := &heldFirstSuccess{entered: make(chan struct{}), release: make(chan struct{}), first: "older attempt transcript", later: "newer attempt transcript"}
 	manager.SetBatchTranscriber(transcriber)
 	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
+	release := releaseOnCleanup(t, transcriber.release)
 	older := make(chan error, 1)
 	go func() { older <- manager.RefineSession(context.Background(), id, audio, time.Time{}) }()
 	<-transcriber.entered
-	if err := manager.RefineSession(context.Background(), id, audio, time.Time{}); err != nil {
-		t.Fatalf("the newer attempt: %v", err)
-	}
-	before, err := db.GetSession(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if before.RefinementStatus != storage.RefinementCompleted || before.RefinedTranscript != "newer attempt transcript" || summarizer.calls.Load() != 1 {
-		t.Fatalf("control: the newer attempt left %s %q with %d summaries; want completed, its transcript, 1", before.RefinementStatus, before.RefinedTranscript, summarizer.calls.Load())
-	}
-	close(transcriber.release)
+	pressRefusedWhileRunning(t, manager, db, id, audio)
+	release()
 	olderErr := <-older
 	after, err := db.GetSession(id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("before=%q revision=%d; after=%q revision=%d; older error=%v; summaries=%d", before.RefinedTranscript, before.RefinedRevision, after.RefinedTranscript, after.RefinedRevision, olderErr, summarizer.calls.Load())
-	if !errors.Is(olderErr, ErrRefinementSuperseded) {
-		t.Errorf("the superseded attempt, whose transcription succeeded, returned %v; want an error that wraps ErrRefinementSuperseded", olderErr)
+	t.Logf("after=%q revision=%d; running attempt's error=%v; summaries=%d", after.RefinedTranscript, after.RefinedRevision, olderErr, summarizer.calls.Load())
+	if olderErr != nil {
+		t.Errorf("the running attempt, whose transcription succeeded, returned %v; want nil", olderErr)
 	}
-	if after.RefinedTranscript != before.RefinedTranscript || after.RefinedRevision != before.RefinedRevision {
-		t.Error("the older attempt's transcript replaced the newer attempt's completed one")
+	if after.RefinementStatus != storage.RefinementCompleted || after.RefinedTranscript != "older attempt transcript" {
+		t.Errorf("the refinement is %s %q; want the running attempt's transcript completed", after.RefinementStatus, after.RefinedTranscript)
 	}
 	if got := summarizer.calls.Load(); got != 1 {
-		t.Errorf("summaries = %d; want 1, the newer attempt's", got)
+		t.Errorf("summaries = %d; want 1, the running attempt's", got)
 	}
 }
 
@@ -337,80 +298,86 @@ func (h *heldTwoTranscriptions) Transcribe(ctx context.Context, audioPath string
 
 // TestANewerFailureSurvivesAnOlderSuccessfulRefinement fails if a
 // refinement attempt whose transcription succeeds after a newer attempt of
-// the same session failed replaces that failure with its transcript: the
-// newest attempt's outcome stands, a failure as well as a completion. Sol's
-// reverse of the named limit F3 in the review of 31aeec8e, kept as written
-// apart from its format.
+// the same session failed replaces that failure with its transcript, or
+// makes a summary: the newest attempt's outcome stands, a failure as well as
+// a completion. Sol's reverse of the named limit F3 in the review of
+// 31aeec8e, in its row-level form: a start is refused while the refinement
+// runs (decision D2), so the newer attempt begins after a segment deletion
+// ended the running one's hold on the text (the deletion moves the
+// transcript generation the older attempt claimed at, and owes the session a
+// refinement), and the older attempt's commit is refused.
 func TestANewerFailureSurvivesAnOlderSuccessfulRefinement(t *testing.T) {
-	db := openStore(t, "newer-failure.db")
-	const id = "20261120080131"
-	audio := endedWithRecording(t, db, id)
+	store, segmentID := r3SessionStore(t)
 	summarizer := &countingSummarizer{}
-	manager := NewManager(db, nil, summarizer, nil, NewDetector(time.Hour), 0)
+	manager := NewManager(store, nil, summarizer, nil, NewDetector(time.Hour), 0)
 	manager.SetRefinementWaitTimeout(time.Millisecond)
-	transcriber := &heldTwoTranscriptions{firstEntered: make(chan struct{}), secondEntered: make(chan struct{}), releaseFirst: make(chan struct{}), releaseSecond: make(chan struct{}), first: "older completed refinement text"}
+	transcriber := &heldTwoTranscriptions{firstEntered: make(chan struct{}), secondEntered: make(chan struct{}), releaseFirst: make(chan struct{}), releaseSecond: make(chan struct{}), first: "before bridge private deletion token after bridge"}
 	manager.SetBatchTranscriber(transcriber)
 	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
 	older, newer := make(chan error, 1), make(chan error, 1)
-	go func() { older <- manager.RefineSession(context.Background(), id, audio, time.Time{}) }()
+	go func() { older <- manager.RefineSession(context.Background(), "r3", "recording.mp3", time.Time{}) }()
 	<-transcriber.firstEntered
-	go func() { newer <- manager.RefineSession(context.Background(), id, audio, time.Time{}) }()
+	deleteR3Session(t, store, segmentID)
+	go func() { newer <- manager.RefineSession(context.Background(), "r3", "recording.mp3", time.Time{}) }()
 	<-transcriber.secondEntered
 	close(transcriber.releaseSecond)
-	if err := <-newer; err != nil {
-		t.Fatalf("the newer attempt: %v", err)
+	if err := <-newer; !errors.Is(err, ErrRefinementFailed) {
+		t.Fatalf("control: the newer attempt returned %v; want ErrRefinementFailed", err)
 	}
-	before, err := db.GetSession(id)
+	before, err := store.GetSession("r3")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if before.RefinementStatus != storage.RefinementFailed {
-		t.Fatalf("control: the newer attempt left the refinement %s; want failed", before.RefinementStatus)
+	if before.RefinementStatus != storage.RefinementFailed || !strings.Contains(before.RefinementError, "the newest transcription fails") {
+		t.Fatalf("control: the newer attempt left the refinement %s (%q); want failed with its reason", before.RefinementStatus, before.RefinementError)
 	}
+	summaries := summarizer.calls.Load()
 	close(transcriber.releaseFirst)
 	olderErr := <-older
-	after, err := db.GetSession(id)
+	after, err := store.GetSession("r3")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("after the newer failure=%s; after the older success=%s %q; older error=%v; summaries=%d", before.RefinementStatus, after.RefinementStatus, after.RefinedTranscript, olderErr, summarizer.calls.Load())
-	if after.RefinementStatus != storage.RefinementFailed {
+	t.Logf("after the newer failure=%s; after the older success=%s %q (%q); older error=%v; summaries=%d", before.RefinementStatus, after.RefinementStatus, after.RefinedTranscript, after.RefinementError, olderErr, summarizer.calls.Load())
+	if after.RefinementStatus != storage.RefinementFailed || after.RefinementError != before.RefinementError || strings.Contains(after.CanonicalTranscript, "private") {
 		t.Error("the older attempt's success replaced the newer attempt's failure")
 	}
 	if !errors.Is(olderErr, ErrRefinementSuperseded) {
 		t.Errorf("the superseded attempt returned %v; want an error that wraps ErrRefinementSuperseded", olderErr)
 	}
+	if got := summarizer.calls.Load(); got != summaries {
+		t.Errorf("the superseded attempt made %d summaries", got-summaries)
+	}
 }
 
-// heldFirstMarkStore is a SQLite store whose first mark of an owed
-// refinement (MarkRefinementSealWait) waits until release is closed and
-// then makes the store's own mark; it closes entered when that first mark
-// begins.
+// heldFirstMarkStore is a SQLite store whose first start of a refinement
+// attempt (StartRefinement, which writes the attempt's mark) waits until
+// release is closed and then makes the store's own start; it closes entered
+// when that first start begins.
 type heldFirstMarkStore struct {
 	*storage.SQLiteStore
 	entered, release chan struct{}
 	calls            atomic.Int32
 }
 
-func (s *heldFirstMarkStore) MarkRefinementSealWait(id string) error {
+func (s *heldFirstMarkStore) StartRefinement(id string, opts ...storage.EndOption) (storage.RefinementClaim, error) {
 	if s.calls.Add(1) == 1 {
 		close(s.entered)
 		<-s.release
 	}
-	return s.SQLiteStore.MarkRefinementSealWait(id)
+	return s.SQLiteStore.StartRefinement(id, opts...)
 }
 
 // TestASupersededAttemptLeavesNoOwedMarkAfterANewerCompletion fails if a
 // refinement attempt's mark that its refinement is owed lands after a newer
-// attempt of the same session completed: the next start's recovery then
-// makes the completed refinement failed and owes it an automatic retry.
-// Sol's probe B3 of the review of 31aeec8e, with one change: Sol's probe
-// ran the newer attempt to its end while the older one's mark was held, an
-// order this test still takes when the mark is not made under the
-// attempt's ownership. When it is, the newer attempt cannot begin until
-// the mark is made, so the test lets the older mark go once the newer
-// attempt has either completed or is waiting to begin, and holds both
-// orders to the same outcome.
+// attempt of the same session completed and stays: the next start's
+// recovery then makes the completed refinement failed and owes it an
+// automatic retry. Sol's probe B3 of the review of 31aeec8e, in its
+// row-level form: the mark is part of the start (storage's StartRefinement),
+// and the attempts are ordered by when their starts land on the row, not by
+// when they were pressed. The older press's start lands after the newer
+// attempt completed, so it is the session's newest attempt: it refines the
+// session again, and its own commit ends its mark.
 func TestASupersededAttemptLeavesNoOwedMarkAfterANewerCompletion(t *testing.T) {
 	db := openStore(t, "late-mark.db")
 	const id = "20261120080131"
@@ -419,18 +386,12 @@ func TestASupersededAttemptLeavesNoOwedMarkAfterANewerCompletion(t *testing.T) {
 	manager := NewManager(store, nil, nil, nil, NewDetector(time.Hour), 0)
 	manager.SetBatchTranscriber(batchTranscriberMock{transcript: "newer completed transcript"})
 	t.Cleanup(func() { _ = manager.StopBackground(context.Background()) })
-	older, newer := make(chan error, 1), make(chan error, 1)
+	older := make(chan error, 1)
 	go func() { older <- manager.RefineSession(context.Background(), id, audio, time.Time{}) }()
 	<-store.entered
-	go func() { newer <- manager.RefineSession(context.Background(), id, audio, time.Time{}) }()
-	newerDone := newerAttemptRanOrWaits(t, newer)
+	newerAttemptRan(t, manager, id, audio)
 	close(store.release)
 	olderErr := <-older
-	if !newerDone {
-		if err := <-newer; err != nil {
-			t.Fatalf("the newer attempt: %v", err)
-		}
-	}
 	var mark string
 	if err := db.DB().QueryRow("SELECT refinement_resume FROM sessions WHERE id = ?", id).Scan(&mark); err != nil {
 		t.Fatal(err)
@@ -453,62 +414,67 @@ func TestASupersededAttemptLeavesNoOwedMarkAfterANewerCompletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("the newer attempt ran first=%t; older error=%v; mark left=%q; before the restart=%s; after=%s; automatic retries=%v", newerDone, olderErr, mark, before.RefinementStatus, after.RefinementStatus, pending)
-	if !errors.Is(olderErr, ErrRefinementSuperseded) {
-		t.Errorf("the older attempt returned %v; want an error that wraps ErrRefinementSuperseded", olderErr)
+	t.Logf("late start's error=%v; mark left=%q; before the restart=%s; after=%s; automatic retries=%v", olderErr, mark, before.RefinementStatus, after.RefinementStatus, pending)
+	if olderErr != nil {
+		t.Errorf("the attempt whose start landed last returned %v; want nil, its own completion", olderErr)
 	}
 	if mark != "" {
-		t.Errorf("the superseded attempt left the completed refinement marked owed (%q)", mark)
+		t.Errorf("the late start left the completed refinement marked owed (%q)", mark)
 	}
 	if after.RefinementStatus != storage.RefinementCompleted || len(pending) != 0 {
 		t.Errorf("the next start made the completed refinement %s and owes it %v; want it completed and owed nothing", after.RefinementStatus, pending)
 	}
 }
 
-// newerAttemptRanOrWaits waits until the newer attempt at a session's
-// refinement, whose result newer delivers, has returned without an error,
-// or waits for the lock an attempt begins under (waitingToBeginARefinement),
-// and reports whether it returned. An older attempt held inside its owed
-// mark holds that lock (the mark is made under Manager.asNewestRefinement),
-// so the newer attempt cannot begin until the mark is made: the caller then
-// lets the older attempt go on, and either may take the lock first.
-func newerAttemptRanOrWaits(t *testing.T, newer <-chan error) bool {
+// newerAttemptRan runs a newer attempt at session id's refinement
+// (RefineSession) while an older one is held inside its start, and fails the
+// test unless it completes within owedWait: nothing makes an attempt wait
+// for another's start.
+func newerAttemptRan(t *testing.T, manager *Manager, id, audio string) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for !waitingToBeginARefinement() {
-		select {
-		case err := <-newer:
-			if err != nil {
-				t.Fatalf("the newer attempt: %v", err)
-			}
-			return true
-		case <-time.After(time.Millisecond):
+	newer := make(chan error, 1)
+	go func() { newer <- manager.RefineSession(context.Background(), id, audio, time.Time{}) }()
+	select {
+	case err := <-newer:
+		if err != nil {
+			t.Fatalf("the newer attempt: %v", err)
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("the newer attempt neither completed nor waited to begin")
-		}
+	case <-time.After(owedWait):
+		t.Fatal("the newer attempt waited for the older attempt's start")
 	}
-	return false
 }
 
-// waitingToBeginARefinement reports whether a goroutine waits for the lock
-// an attempt at a refinement begins under (Manager.beginRefinement).
-func waitingToBeginARefinement() bool {
-	buf := make([]byte, 1<<20)
-	for {
-		n := runtime.Stack(buf, true)
-		if n < len(buf) {
-			buf = buf[:n]
-			break
+// releaseOnCleanup returns a function that closes release once, and closes
+// it when the test ends if the test has not: a test that fails while a fake
+// holds an attempt inside its transcription must let it go before the
+// manager's stop (registered before) waits for it.
+func releaseOnCleanup(t *testing.T, release chan struct{}) func() {
+	var once sync.Once
+	closeIt := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(closeIt)
+	return closeIt
+}
+
+// pressRefusedWhileRunning presses Retry (RefineSession) on session id while
+// an attempt at its refinement runs, and fails the test unless the start is
+// refused (decision D2, storage.ErrRefinementRunning) and the session's row
+// is unchanged.
+func pressRefusedWhileRunning(t *testing.T, manager *Manager, db *storage.SQLiteStore, id, audio string) {
+	t.Helper()
+	row := func() string {
+		var got string
+		if err := db.DB().QueryRow(`SELECT refinement_status || '|' || refinement_attempt || '|' || refinement_resume || '|' || summary_status || '|' || summary_attempt FROM sessions WHERE id = ?`, id).Scan(&got); err != nil {
+			t.Fatal(err)
 		}
-		buf = make([]byte, 2*len(buf))
+		return got
 	}
-	for _, g := range strings.Split(string(buf), "\n\n") {
-		if strings.Contains(g, "sync.(*Mutex).Lock") && strings.Contains(g, "session.(*Manager).beginRefinement") {
-			return true
-		}
+	before := row()
+	if err := manager.RefineSession(context.Background(), id, audio, time.Time{}); !errors.Is(err, storage.ErrRefinementRunning) {
+		t.Fatalf("a Retry while the refinement runs returned %v; want it refused with storage.ErrRefinementRunning", err)
 	}
-	return false
+	if after := row(); after != before {
+		t.Fatalf("the refused Retry changed the row: %q -> %q", before, after)
+	}
 }
 
 // heldFirstSummary is a summarizer whose first summary waits until release
@@ -546,7 +512,10 @@ func (s *sequentialTranscripts) Transcribe(ctx context.Context, audioPath string
 // session overtook while its summarizer ran replaces the newer attempt's
 // summary: the page would show a summary of words the transcript no longer
 // has. Sol's probe P4 of the review of 31aeec8e, kept as written apart from
-// its format.
+// its format and its older attempt's return: the newer attempt's start takes
+// the session's summary number (storage's StartRefinement), so the older
+// summary's write is refused, while the older attempt's refinement commit,
+// made before, was its own and returns nil (RefineSession's published exit).
 func TestAnOlderAttemptsSummaryCannotReplaceANewerAttemptsSummary(t *testing.T) {
 	db := openStore(t, "older-summary.db")
 	const id = "20261120080131"
@@ -578,7 +547,7 @@ func TestAnOlderAttemptsSummaryCannotReplaceANewerAttemptsSummary(t *testing.T) 
 	if after.Summary != before.Summary {
 		t.Error("the older attempt's summary, of the older words, replaced the newer attempt's summary")
 	}
-	if !errors.Is(olderErr, ErrRefinementSuperseded) {
-		t.Errorf("the overtaken attempt returned %v; want an error that wraps ErrRefinementSuperseded", olderErr)
+	if olderErr != nil {
+		t.Errorf("the overtaken attempt returned %v; want nil: its refinement's commit was its own, and only its summary was overtaken", olderErr)
 	}
 }
