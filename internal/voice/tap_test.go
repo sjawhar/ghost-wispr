@@ -376,7 +376,7 @@ func TestTapOpenFromDropsWhatIsWrittenLaterFromBefore(t *testing.T) {
 	// the fourth, in whole 20 ms frames.
 	want := append(samplesOf(pcmBytes(4000, 3000))[2401:], samplesOf(pcmBytes(4000, 4000))...)[:17*TapFrame]
 	if !slices.Equal(got, want) {
-		t.Errorf("the stream holds %v of audio, not the %v from the time asked", samplesDuration(len(got)), samplesDuration(len(want)))
+		t.Errorf("the stream holds %d samples, from %v, not the %d from the time asked, from %v", len(got), got[:min(3, len(got))], len(want), want[:3])
 	}
 }
 
