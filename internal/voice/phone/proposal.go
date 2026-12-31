@@ -113,7 +113,8 @@ type act struct {
 	// (normWords), which Sami must hear in order, and the first lead of
 	// them its number ("Proposal two."); spans are the texts it quotes
 	// (option labels, free text, the comment or message a take-back
-	// names), each of which the voice must say exactly (holdsSpans);
+	// names), each of which the voice must say exactly, at its place in
+	// the sentence (spanPlaces);
 	// content is its words without its number: what Sami hears of what it
 	// does. verbs are the action words a plain yes may hold besides its
 	// affirmatives.
@@ -141,8 +142,10 @@ type act struct {
 	State, Why string
 	send       func(context.Context) error
 	// Issue and Session are a comment's issue and a message's session;
-	// Text is the free text it sends, without its signature.
+	// Text is the free text it sends, without its signature; agent is the
+	// title of what a message's agent works on, if known.
 	Issue, Session, Text string
+	agent                string
 	// Made is the comment's or the message's id, once sent; Delivery is
 	// what the relay settled of a message or a withdrawal; undelivered is
 	// set on a withdrawal Dispatch keeps but has not delivered yet; TakenBack
@@ -470,13 +473,78 @@ func spanNorm(text string) string {
 	return strings.Join(strings.Fields(strings.ReplaceAll(plainQuotes.Replace(text), "…", "...")), " ")
 }
 
-// holdsSpans reports whether text, the voice's words of a proposal, holds
-// each of spans exactly (spanNorm): a word match drops marks such as signs,
-// so "Use -5" said for "Use +5" matches every word and holds no span.
-func holdsSpans(text string, spans []string) bool {
-	t := spanNorm(text)
+// spanPlace is a place where a proposal's sentence says one of its spans
+// (spanNorm): the span's text covers the sentence's words [a, b), on word
+// bounds.
+type spanPlace struct {
+	span string
+	a, b int
+}
+
+// spanPlaces are all the places where sentence says each of spans; ok is
+// false when the sentence says a span nowhere on word bounds, so that no
+// playback can be told to say it.
+func spanPlaces(sentence string, spans []string) (places []spanPlace, ok bool) {
+	t := spanNorm(sentence)
+	ws := normWords(t)
+	inWord := func(p int) bool {
+		for _, w := range ws {
+			if w.start < p && p < w.end {
+				return true
+			}
+		}
+		return false
+	}
+	firstFrom := func(p int) int {
+		i := 0
+		for i < len(ws) && ws[i].start < p {
+			i++
+		}
+		return i
+	}
 	for _, s := range spans {
-		if !strings.Contains(t, spanNorm(s)) {
+		n := spanNorm(s)
+		if n == "" {
+			continue
+		}
+		found := false
+		for from := 0; from < len(t); {
+			i := strings.Index(t[from:], n)
+			if i < 0 {
+				break
+			}
+			p, q := from+i, from+i+len(n)
+			from = p + 1
+			if inWord(p) || inWord(q) {
+				continue
+			}
+			places = append(places, spanPlace{span: n, a: firstFrom(p), b: firstFrom(q)})
+			found = true
+		}
+		if !found {
+			return nil, false
+		}
+	}
+	return places, true
+}
+
+// holdsPlaces reports whether full, the voice's words ws, of which the
+// proposal's words begin at ws[k], says each span at its place: between
+// the words next to that place, its exact text (spanNorm). A word match
+// drops marks such as signs, so "Use -5" said for "Use +5" matches every
+// word and holds no span; and a span is held only where the proposal says
+// it, so a body said as "Use C#" is not held by the same words in the
+// title (Sol's seventh review).
+func holdsPlaces(full string, ws []wordAt, k int, places []spanPlace) bool {
+	for _, p := range places {
+		from, to := ws[k].start, len(full)
+		if p.a > 0 {
+			from = ws[k+p.a-1].end
+		}
+		if k+p.b < len(ws) {
+			to = ws[k+p.b].start
+		}
+		if !strings.Contains(spanNorm(full[from:to]), p.span) {
 			return false
 		}
 	}
@@ -722,15 +790,18 @@ func (f *Functions) commitLocked(w *act, wait time.Duration, by string) error {
 }
 
 // heldProposal is the pending proposal as the call matches speech to it:
-// lead of its words are its number.
+// lead of its words are its number; places are where its sentence says
+// each of its spans (spanPlaces), and unplaced says a span is nowhere in
+// it, so no playback holds it.
 type heldProposal struct {
-	id    string
-	words []string
-	lead  int
-	spans []string
-	at    time.Time
-	heard bool
-	begun bool
+	id       string
+	words    []string
+	lead     int
+	places   []spanPlace
+	unplaced bool
+	at       time.Time
+	heard    bool
+	begun    bool
 }
 
 // proposalOf is the pending proposal of conversation conv, if any.
@@ -741,7 +812,8 @@ func (f *Functions) proposalOf(conv string) (heldProposal, bool) {
 	if w == nil || w.Conv != conv {
 		return heldProposal{}, false
 	}
-	return heldProposal{id: w.ID, words: w.words, lead: w.lead, spans: w.spans, at: w.At, heard: !w.HeardAt.IsZero(), begun: w.begun}, true
+	places, ok := spanPlaces(w.Sentence, w.spans)
+	return heldProposal{id: w.ID, words: w.words, lead: w.lead, places: places, unplaced: !ok, at: w.At, heard: !w.HeardAt.IsZero(), begun: w.begun}, true
 }
 
 // proposalBegun takes the voice's having begun proposal id of
@@ -1162,30 +1234,70 @@ func (f *Functions) sentences() [][]string {
 	return out
 }
 
-// stripSentences is text's words (normWords) without each run of them that
-// is a proposal's sentence, and without a start of one that ends them (a
-// speech still saying it).
+// stripSentences is text without each run of its words (normWords) that
+// is a proposal's sentence, nor a start of one that ends them (a speech
+// still saying it). A run is cut from its first word to its last, and
+// each place cut is left as " . ", so the rest keeps its own marks and its
+// clauses stay apart (Sol's seventh review: the claim check took the words
+// alone, and lost the marks its clauses are split at).
 func stripSentences(text string, sentences [][]string) string {
-	words := wordsOf(text)
+	ws := normWords(text)
+	gone := make([]bool, len(ws))
 	for _, s := range sentences {
 		if len(s) == 0 {
 			continue
 		}
-		for i := 0; i+len(s) <= len(words); {
-			if slices.Equal(words[i:i+len(s)], s) {
-				words = slices.Delete(words, i, i+len(s))
+		// The words not cut yet, in order: a run may span a place cut.
+		var left []int
+		for i := range ws {
+			if !gone[i] {
+				left = append(left, i)
+			}
+		}
+		runAtLeft := func(k int, run []string) bool {
+			for j, w := range run {
+				if ws[left[k+j]].text != w {
+					return false
+				}
+			}
+			return true
+		}
+		for k := 0; k+len(s) <= len(left); {
+			if runAtLeft(k, s) {
+				for j := range s {
+					gone[left[k+j]] = true
+				}
+				k += len(s)
 				continue
 			}
-			i++
+			k++
 		}
-		for k := min(len(s)-1, len(words)); k >= 2; k-- {
-			if slices.Equal(words[len(words)-k:], s[:k]) {
-				words = words[:len(words)-k]
+		left = slices.DeleteFunc(left, func(i int) bool { return gone[i] })
+		for k := min(len(s)-1, len(left)); k >= 2; k-- {
+			if runAtLeft(len(left)-k, s[:k]) {
+				for _, i := range left[len(left)-k:] {
+					gone[i] = true
+				}
 				break
 			}
 		}
 	}
-	return strings.Join(words, " ")
+	var b strings.Builder
+	at := 0
+	for i := 0; i < len(ws); i++ {
+		if !gone[i] {
+			continue
+		}
+		j := i
+		for j+1 < len(ws) && gone[j+1] {
+			j++
+		}
+		b.WriteString(text[at:ws[i].start])
+		b.WriteString(" . ")
+		at, i = ws[j].end, j
+	}
+	b.WriteString(text[at:])
+	return b.String()
 }
 
 // PageUndo takes back, from the page's button, the pending proposal act
@@ -1279,6 +1391,36 @@ func (f *Functions) onTarget(key, session string) (title, agent string, asks []s
 	return title, agent, asks
 }
 
+// alikeTarget reports whether a proposal to a target named by title would
+// sound the same as one to another target read to the model: for a comment
+// on issue key, an ask on another issue whose title sounds the same; for a
+// message to session, whose agent works on agent, an ask that another
+// session wrote whose title and agent sound the same. Such a proposal
+// names its target by those words alone, so Sami could not tell by ear
+// where it goes (found beside Sol's seventh review).
+func (f *Functions) alikeTarget(key, session, title, agent string) bool {
+	spoken := func(s string) []string {
+		if s == "" {
+			return nil
+		}
+		return wordsOf(spokenTitle(s))
+	}
+	t, a := spoken(title), spoken(agent)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for id := range f.snaps {
+		s := f.snaps[id]
+		if !slices.Equal(spoken(s.Title), t) {
+			continue
+		}
+		if key != "" && !strings.EqualFold(s.IssueKey, key) ||
+			key == "" && s.Session != "" && s.Session != session && slices.Equal(spoken(s.Agent), a) {
+			return true
+		}
+	}
+	return false
+}
+
 // undoLine is an undo's result: line, the server's, names the act it
 // touched.
 func undoLine(status tools.Status, id, line string) tools.Result {
@@ -1301,9 +1443,10 @@ func undoLine(status tools.Status, id, line string) tools.Result {
 // a sent comment or message is taken back through a new proposal to delete
 // or withdraw it, one at a time; anything else is refused, and an act that
 // does not exist is never replaced by another. Before it acts, Sami's own
-// words must name that write, or name none and it be his newest write that
-// can be taken back (undoTargetLocked): the call's act alone is not
-// trusted. Arguments that cannot be read take nothing back.
+// words must ask for an undo, and name that write, or name none and it be
+// his newest write that can be taken back (undoTargetLocked): the call's
+// act alone is not trusted. Arguments that cannot be read take nothing
+// back.
 func (f *Functions) undo(ctx context.Context, call *tools.Call) tools.Result {
 	var args struct {
 		Act string `json:"act"`
@@ -1426,15 +1569,27 @@ func (f *Functions) undoableLocked(w *act) bool {
 }
 
 // undoTargetLocked is why the voice's undo call may not take back act w,
-// given heard, Sami's words, or "" if it may. Each write that can be taken
-// back (undoableLocked), and w, has its own words: those of its title, its
-// issue and its summary that no other such write holds. The write whose
-// own word Sami said last is the one he asks to take back ("the billing
-// one ... no, the nightly one"), and it must be w; when he said no own
-// word of any, w must be his newest such write (Sol's sixth review: "take
-// back the billing one" took back the newest write, on another title,
-// since the call named it). f.mu is held.
+// given heard, Sami's words, or "" if it may. His words must ask for an
+// undo, and not ask for none ("Don't undo that.": undoRequest). Each write
+// that can be taken back (undoableLocked), and w, has its own words: those
+// of its title, its issue, its summary, its text (a comment's body, a
+// message's words) and its agent's title that no other such write holds.
+// The write whose own word Sami said last is the one he asks to take back
+// ("the billing one ... no, the nightly one"), and it must be w (Sol's
+// sixth review). When he said no own word of any, w must be his newest
+// such write, and his words an undo that names no write but by its kind
+// (unqualifiedUndo): "Undo the comment that says hold staging." names a
+// write whose own words the voice may have misheard, and is refused, never
+// taken as the newest (Sol's seventh review: two comments on one issue
+// share title, issue and summary, and such words took back the newer).
+// f.mu is held.
 func (f *Functions) undoTargetLocked(w *act, heard string) string {
+	switch asked, negated := undoRequest(heard); {
+	case negated:
+		return "Nothing was taken back: Sami's words ask for no undo (" + quoted(cut(heard, 200)) + "). Ask him what he wants."
+	case !asked:
+		return "Nothing was taken back: Sami's words do not ask to take a write back (" + quoted(cut(heard, 200)) + "). Ask him what he wants."
+	}
 	var live []*act
 	for _, a := range f.acts {
 		if a == w || f.undoableLocked(a) {
@@ -1444,16 +1599,16 @@ func (f *Functions) undoTargetLocked(w *act, heard string) string {
 	stems := make([]map[string]bool, len(live))
 	holders := map[string]int{}
 	for i, a := range live {
-		stems[i] = nameStems(spokenTitle(a.Title) + " " + a.Issue + " " + a.Summary)
+		stems[i] = nameStems(spokenTitle(a.Title) + " " + a.Issue + " " + a.Summary + " " + a.Text + " " + a.agent)
 		for s := range stems[i] {
 			holders[s]++
 		}
 	}
 	// Where Sami said each stem last, of the words that can name a thing
-	// (contentWords).
+	// (contentWords) and are not the undo request's own (undoGeneric).
 	said := map[string]int{}
 	for i, word := range strings.Fields(norm(heard)) {
-		if contentWords(word)[word] {
+		if contentWords(word)[word] && !undoGeneric[word] {
 			said[stem(word)] = i
 		}
 	}
@@ -1468,10 +1623,14 @@ func (f *Functions) undoTargetLocked(w *act, heard string) string {
 	}
 	what := "the " + w.Summary + " on " + w.Title
 	switch {
-	case named == w, named == nil && live[len(live)-1] == w:
+	case named == w:
 		return ""
-	case named == nil:
+	case named == nil && live[len(live)-1] != w:
 		return "Nothing was taken back: Sami's words name none of his writes, and " + what + " is not his newest write that can be taken back. Ask him which one he wants taken back."
+	case named == nil && !unqualifiedUndo(heard, w.Kind):
+		return "Nothing was taken back: Sami's words do not tell which write he means (" + quoted(cut(heard, 200)) + "), and they are not a plain undo of his newest write, " + what + ". Ask him which one he wants taken back."
+	case named == nil:
+		return ""
 	}
 	return "Nothing was taken back: Sami's words name the " + named.Summary + " on " + named.Title + ", and the call asked to take back " + what + ". Ask him which one he wants taken back."
 }
@@ -1517,7 +1676,7 @@ func (f *Functions) deletionLocked(w *act) *act {
 func (f *Functions) withdrawalLocked(w *act) *act {
 	d, made, session, body := f.cfg.Dispatch, w.Made, w.Session, f.signed(withdrawText)
 	wd := &act{Kind: kindWithdraw, Target: w.ID, asks: slices.Clone(w.asks), Title: w.Title, Summary: "withdrawal of the message",
-		Session: w.Session, Text: withdrawText, verbs: phrases("withdraw"), spans: []string{spokenTitle(w.Title), w.Text, withdrawText},
+		Session: w.Session, Text: withdrawText, agent: w.agent, verbs: phrases("withdraw"), spans: []string{spokenTitle(w.Title), w.Text, withdrawText},
 		Sentence: endSentence("Withdraw the message to the agent on " + spokenTitle(w.Title) + " that said: " + quoted(w.Text) + ", by telling it: " + quoted(withdrawText))}
 	wd.send = func(ctx context.Context) error {
 		sent, err := d.SendToAgent(ctx, session, body, "aside", made)

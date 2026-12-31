@@ -652,23 +652,23 @@ func undoneNote(p *Pending, why string) *Note {
 
 // askName is how a proposal names ask id, on issue key, whose question is
 // q, besides the issue's title, or why it cannot. With no other ask read to
-// Sami on the issue it says nothing more: the title tells the ask apart,
-// and every word of a proposal costs Sami time before his yes counts. Else
-// it is the question's first maxQuestionWords words (spokenQuestion), if no
-// other ask's question on the issue sounds the same by them; else at most
-// maxQuestionWords words of it from the first word where it differs from
-// every other such question, marked "…" where cut, if no other question
-// holds those words; else why says it cannot be told apart by ear (Sol's
-// sixth review: two questions alike in their first twelve words made first
-// proposals that sounded the same).
+// Sami on the issue, or on an issue whose title sounds the same (Sol's
+// seventh review: two issues both titled "Release checklist" made first
+// proposals that sounded the same), it says nothing more: the title tells
+// the ask apart, and every word of a proposal costs Sami time before his
+// yes counts. Else it is the question's first maxQuestionWords words
+// (spokenQuestion), if no other such ask's question sounds the same by
+// them; else at most maxQuestionWords words of it from the first word
+// where it differs from every other such question, marked "…" where cut,
+// if no other question holds those words; else why says it cannot be told
+// apart by ear (Sol's sixth review: two questions alike in their first
+// twelve words made first proposals that sounded the same).
 func (f *Functions) askName(id, key, q string) (name, why string) {
-	if key == "" {
-		return "", ""
-	}
 	f.mu.Lock()
+	title := wordsOf(spokenTitle(f.snaps[id].Title))
 	var others [][]string
 	for other := range f.snaps {
-		if s := f.snaps[other]; other != id && strings.EqualFold(s.IssueKey, key) {
+		if s := f.snaps[other]; other != id && (key != "" && strings.EqualFold(s.IssueKey, key) || slices.Equal(wordsOf(spokenTitle(s.Title)), title)) {
 			others = append(others, questionWords(s.Question))
 		}
 	}
@@ -678,7 +678,7 @@ func (f *Functions) askName(id, key, q string) (name, why string) {
 	}
 	words := questionWords(q)
 	if len(words) == 0 {
-		return "", "it has no question to tell it apart from another ask on the same issue"
+		return "", "it has no question to tell it apart from another ask on the same issue or with the same title"
 	}
 	head, cut := words, len(words) > maxQuestionWords
 	if cut {
@@ -708,7 +708,7 @@ func (f *Functions) askName(id, key, q string) (name, why string) {
 			return strings.ReplaceAll(name, `"`, "'"), ""
 		}
 	}
-	return "", "its question cannot be told apart from another ask's on the same issue within twelve words"
+	return "", "its question cannot be told apart from another ask's, on the same issue or with the same title, within twelve words"
 }
 
 // sameAsk refuses call, on ask id, for why: a proposal of it would sound
@@ -718,7 +718,18 @@ func (f *Functions) sameAsk(call *tools.Call, id, why string) tools.Result {
 	f.cfg.Audit.Write(call.ID, "refused_same_words", map[string]any{"function": call.Name, "ask": id, "why": why})
 	return jsonOut(tools.StatusRefused, map[string]string{
 		"error": "Nothing was proposed: " + why + ", so Sami could not tell by ear which ask the proposal is on.",
-		"say":   "Tell Sami this one has to be done in Dispatch: by voice it would sound the same as another ask on the same issue.",
+		"say":   "Tell Sami this one has to be done in Dispatch: by voice it would sound the same as another ask on the same issue or with the same title.",
+	})
+}
+
+// sameTarget refuses call, a comment or a message, for why: its proposal
+// would sound the same as one to another target (alikeTarget), so Sami
+// could not tell by ear where it goes.
+func (f *Functions) sameTarget(call *tools.Call, title, why string) tools.Result {
+	f.cfg.Audit.Write(call.ID, "refused_same_words", map[string]any{"function": call.Name, "title": title, "why": why})
+	return jsonOut(tools.StatusRefused, map[string]string{
+		"error": "Nothing was proposed: " + why + ", so Sami could not tell by ear where it goes.",
+		"say":   "Tell Sami this one has to be done in Dispatch: by voice it would sound the same as a write to another target.",
 	})
 }
 
@@ -1613,6 +1624,9 @@ func (f *Functions) comment(ctx context.Context, call *tools.Call) tools.Result 
 	if len(asks) == 0 {
 		return refused("No ask read to Sami is on that issue: read it first (inbox or read_ask), so the proposal names the issue the comment goes on.")
 	}
+	if f.alikeTarget(issue, "", title, "") {
+		return f.sameTarget(call, title, "another issue read to Sami has a title that sounds the same as this one's")
+	}
 	signed, d := f.signed(body), f.cfg.Dispatch
 	w := &act{Kind: "comment", asks: asks, Title: title, Summary: "comment", Issue: issue, Text: body, verbs: phrases("post", "comment", "send"),
 		spans: []string{spokenTitle(title), body}, Sentence: endSentence("Post this comment on " + spokenTitle(title) + ": " + quoted(body))}
@@ -1659,6 +1673,9 @@ func (f *Functions) message(ctx context.Context, call *tools.Call, delivery stri
 	if len(asks) == 0 {
 		return refused("No ask read to Sami was written by that session: read its ask first (read_ask gives asked_by_session), so the proposal names the agent.")
 	}
+	if f.alikeTarget("", session, title, agent) {
+		return f.sameTarget(call, title, "an ask another agent wrote has a title and an agent that sound the same as this one's")
+	}
 	verb, summary := "tell", "message to the agent"
 	if delivery == "btw" {
 		verb, summary = "ask", "question to the agent"
@@ -1669,7 +1686,7 @@ func (f *Functions) message(ctx context.Context, call *tools.Call, delivery stri
 		spans = append(spans, spokenTitle(agent))
 	}
 	body, d := f.signed(text), f.cfg.Dispatch
-	w := &act{Kind: call.Name, asks: asks, Title: title, Summary: summary, Session: session, Text: text, verbs: phrases(verb, "send"),
+	w := &act{Kind: call.Name, asks: asks, Title: title, Summary: summary, Session: session, Text: text, agent: agent, verbs: phrases(verb, "send"),
 		spans: spans, Sentence: endSentence(strings.ToUpper(verb[:1]) + verb[1:] + " " + who + ": " + quoted(text))}
 	w.send = func(ctx context.Context) error {
 		sent, err := d.SendToAgent(ctx, session, body, delivery, "")

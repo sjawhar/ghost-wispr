@@ -78,7 +78,15 @@ const (
 	// lineAway leads, once a call, the lines of the notes replayed to it:
 	// outcomes that came while no call was on (Note.Replayed).
 	lineAway = "While you were away:"
+	// The lines of a turn of Sami's that nothing answered (watchTurn): a
+	// plain yes or a plain no with nothing waiting, and any other turn.
+	lineNoYes    = "Nothing is waiting for a yes."
+	lineNoAnswer = "Nothing is waiting for an answer."
+	lineAgain    = "Say that again?"
 )
+
+// watchLines are the lines of an unanswered turn, by its kind.
+var watchLines = map[string]string{turnYes: lineNoYes, turnNo: lineNoAnswer, turnOther: lineAgain}
 
 // outcomeLine is the line the program says of note n's outcome, and false
 // for a note that is no write's outcome (an agent's reply).
@@ -108,13 +116,14 @@ func outcomeLine(n *Note) (string, bool) {
 }
 
 // outcomeLines is every line the program says, each once, sorted: each
-// line outcomeLine can give, lineAway, and the lines that ask Sami to say
-// yes again (againLines).
+// line outcomeLine can give, lineAway, the lines that ask Sami to say yes
+// again (againLines), and those of a turn nothing answered (watchLines).
 func outcomeLines() []string {
 	lines := []string{lineSent, lineNotSent, lineUnknown, lineWithdrawKept, lineAway}
 	lines = slices.AppendSeq(lines, maps.Values(sentLines))
 	lines = slices.AppendSeq(lines, maps.Values(failedLines))
 	lines = slices.AppendSeq(lines, maps.Values(againLines))
+	lines = slices.AppendSeq(lines, maps.Values(watchLines))
 	slices.Sort(lines)
 	return slices.Compact(lines)
 }
@@ -280,11 +289,14 @@ const lineLead = 250 * time.Millisecond
 
 // outcomeSay is one line to play: the note's act, kind and write kind, and
 // its id, which the line heard to its end settles (Heard); "" for lineAway.
-// heard, if set, takes when the line was heard to its end (sayAgain).
+// heard, if set, takes when the line was heard to its end (sayAgain). skip,
+// if set, is asked when the line comes up to play: a reason it gives skips
+// it (a turn the voice answered while the line waited: watchFired).
 type outcomeSay struct {
 	act, kind, write, line, id string
 	pcm                        []byte
 	heard                      func(time.Time)
+	skip                       func() string
 }
 
 // sayOutcome queues line, the outcome of note n, to play after the lines
@@ -299,15 +311,20 @@ func (c *Call) sayOutcome(n *Note, line string) bool {
 	if line == lineAway {
 		id = ""
 	}
+	c.queueLine(&outcomeSay{act: n.Act, kind: n.Kind, write: n.Write, line: line, id: id, pcm: pcm})
+	return true
+}
+
+// queueLine queues say to play after the lines before it.
+func (c *Call) queueLine(say *outcomeSay) {
 	c.lineMu.Lock()
-	c.lines = append(c.lines, outcomeSay{act: n.Act, kind: n.Kind, write: n.Write, line: line, id: id, pcm: pcm})
+	c.lines = append(c.lines, *say)
 	start := !c.linePlaying
 	c.linePlaying = true
 	c.lineMu.Unlock()
 	if start {
 		go c.playLines()
 	}
-	return true
 }
 
 // playLines plays the queued lines, one after the other, until none is
@@ -323,6 +340,12 @@ func (c *Call) playLines() {
 		say := c.lines[0]
 		c.lines = c.lines[1:]
 		c.lineMu.Unlock()
+		if say.skip != nil {
+			if why := say.skip(); why != "" {
+				c.cfg.Audit.Write("", "outcome_skipped", map[string]any{"act": say.act, "line": say.line, "kind": say.kind, "why": why})
+				continue
+			}
+		}
 		c.playLine(&say)
 	}
 }
@@ -350,6 +373,9 @@ func (c *Call) playLine(say *outcomeSay) {
 	samples := int64(len(pcm) / 2)
 	length := time.Duration(samples) * time.Second / SpeakerRate
 	start := time.Now()
+	// A line of the program's answers Sami's last turn: the watch on it
+	// ends (watchTurn).
+	c.disarmWatch()
 	c.cfg.Audit.Write("", "outcome_played", map[string]any{"act": say.act, "line": say.line, "kind": say.kind, "write": say.write,
 		"at": start.UTC(), "ms": length.Milliseconds()})
 	c.said(say.line, start.Add(length+speakerHold))

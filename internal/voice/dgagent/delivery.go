@@ -198,7 +198,10 @@ func (s *session) deliverLocked() {
 
 // addFragmentLocked records words of the agent's under owner, the reply
 // that takes words now, and reports them (Said) with their key: owner's id
-// and the fragment's place in it. s.mu is held.
+// and the fragment's place in it. The Said names the reply owner continues
+// (speech.prev), if any: the Output joins owner's audio to that reply's, so
+// the phone takes owner's words as played with it (Sol's seventh review:
+// the phone guessed that join from when the words came). s.mu is held.
 func (s *session) addFragmentLocked(owner *speech, words string, at time.Time) {
 	f := &fragment{
 		key: fmt.Sprintf("%d.%d", owner.id, owner.frags), words: words, at: at,
@@ -213,7 +216,11 @@ func (s *session) addFragmentLocked(owner *speech, words string, at time.Time) {
 	owner.frags++
 	s.undecided = append(s.undecided, f)
 	s.saved = append(s.saved, savedTurn{frag: f})
-	s.emit(&voice.TalkEvent{Kind: voice.Said, Text: said, Speech: owner.id, Fragment: f.key, At: at})
+	var continues uint64
+	if owner.prev != nil {
+		continues = owner.prev.id
+	}
+	s.emit(&voice.TalkEvent{Kind: voice.Said, Text: said, Speech: owner.id, Fragment: f.key, At: at, Continues: continues})
 	s.decideAllLocked()
 }
 

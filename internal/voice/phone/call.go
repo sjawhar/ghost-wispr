@@ -176,6 +176,17 @@ type Call struct {
 	// agent's reply, a write's outcome, a correction): words Sami did not
 	// say, which a write must not follow without his.
 	lastNoteAt time.Time
+	// watch is the timer of the watch on Sami's last turn (watchTurn), or
+	// nil; watchGen counts the watches armed and ended, so the fire of one
+	// that ended does nothing. answeredAt is when the voice's speech last
+	// began or its call last came: a watch line still waiting to play then
+	// is skipped. madeUp is the newest speech that said a proposal the
+	// program never made (checkMadeUp).
+	watch      *time.Timer
+	watchGen   uint64
+	answeredAt time.Time
+	madeUp     uint64
+	turnAt     time.Time // when the watch last took a turn of Sami's
 	firstAudio bool
 	closed     bool
 	saved      []voice.SeedTurn
@@ -402,6 +413,8 @@ func (c *Call) events() {
 			began := c.speaker.Position().Queued
 			c.mu.Lock()
 			c.speaking, c.speech, c.voiceSince = true, e.Speech, true
+			c.answeredAt = time.Now()
+			c.disarmWatchLocked()
 			c.speechStarted[e.Speech] = began
 			first := !c.firstAudio
 			c.firstAudio = true
@@ -453,6 +466,10 @@ func (c *Call) events() {
 			c.checkHeard()
 		case voice.Call:
 			call := e.Call
+			c.mu.Lock()
+			c.answeredAt = time.Now()
+			c.disarmWatchLocked()
+			c.mu.Unlock()
 			// Registered before it runs: a cancel that comes next stops it,
 			// and an id seen before in this conversation is not run again.
 			if !c.fc.Begin(c.ctx, call.ID) {
@@ -570,6 +587,13 @@ func (c *Call) onHeard(e *voice.TalkEvent) {
 		c.out.Cancel(audio.InputVoice)
 		c.cfg.Audit.Write("", "barge_in", map[string]any{"speech": speech, "text": text})
 	}
+	// A turn of Sami's that nothing answers gets a line of the program's
+	// (watchTurn). It is judged before the turn is taken, as the taking
+	// can drop the proposal it answers; a line the taking plays ends the
+	// watch.
+	if c.writes {
+		c.watchTurn(text)
+	}
 	// A plain spoken undo ("Undo.", "Don't send it.") takes back the
 	// proposal waiting, or the newest write in its undo time, at once: the
 	// model's undo call for the same words can come after the undo time
@@ -596,7 +620,7 @@ func (c *Call) reply(text string, at, onset time.Time) {
 		return
 	}
 	c.mu.Lock()
-	play := c.proposalSaidLocked(p.words, p.lead, p.spans, p.at)
+	play := c.proposalSaidLocked(p.words, p.lead, p.places, p.unplaced, p.at)
 	done := c.voiceDoneLocked(p.at)
 	newest := c.speech
 	for s := range c.speechFrags {
@@ -672,6 +696,214 @@ func (c *Call) againHeard(id string, end time.Time) {
 	}
 }
 
+// The kinds of a turn of Sami's that the watch takes (watchTurn).
+const (
+	turnYes   = "yes"
+	turnNo    = "no"
+	turnOther = "other"
+)
+
+// How long the watch on a turn of Sami's waits: for a plain yes or a plain
+// no with nothing waiting, and for any other turn.
+const (
+	watchNothing = 3 * time.Second
+	watchOther   = 6 * time.Second
+)
+
+// watchTurn arms the watch on text, a turn of Sami's judged no echo: if no
+// speech of the voice's begins, no call comes and no line of the program's
+// starts before it ends, the program says one line of its own
+// (watchFired). A plain yes with no proposal waiting in the conversation,
+// or a plain no with none waiting and no write in its undo time, waits
+// watchNothing: a yes or a no that answers the voice's own question is
+// answered by the voice first. After a speech that said a proposal the
+// program never made (checkMadeUp), either gets its line at once. Any
+// other turn waits watchOther. In the recorded calls, 10 of 423 turns got
+// no answer within 5 s, and 6 of those waited about a minute in silence
+// (WRANGL's count, INFRA-10431).
+func (c *Call) watchTurn(text string) {
+	fns := c.cfg.Functions
+	_, waiting := fns.proposalOf(c.fc.key)
+	kind, wait := turnOther, watchOther
+	switch {
+	case waiting:
+	case plainYes(text, anyVerbs):
+		kind, wait = turnYes, watchNothing
+	case plainNo(text) && !fns.Queue().Queued():
+		kind, wait = turnNo, watchNothing
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if kind != turnOther && c.madeUp != 0 && c.madeUp == c.newestSpeechLocked() {
+		wait = 0
+	}
+	c.disarmWatchLocked()
+	gen, armed := c.watchGen, time.Now()
+	c.turnAt = armed
+	c.watch = time.AfterFunc(wait, func() { c.watchFired(gen, text, kind, armed) })
+}
+
+// disarmWatch ends the watch on Sami's last turn, if one is armed: the
+// turn was answered, or the call ended.
+func (c *Call) disarmWatch() {
+	c.mu.Lock()
+	c.disarmWatchLocked()
+	c.mu.Unlock()
+}
+
+// disarmWatchLocked is disarmWatch with c.mu held.
+func (c *Call) disarmWatchLocked() {
+	if c.watch != nil {
+		c.watch.Stop()
+		c.watch = nil
+	}
+	c.watchGen++
+}
+
+// newestSpeechLocked is the newest speech of the voice's the call knows.
+// c.mu is held.
+func (c *Call) newestSpeechLocked() uint64 {
+	newest := c.speech
+	for s := range c.speechFrags {
+		newest = max(newest, s)
+	}
+	return newest
+}
+
+// watchFired ends watch gen on text, a turn of kind armed at armed, which
+// nothing answered: it is audited (turn_unanswered), and its line
+// (watchLines) queued on the outcome path, never given to the voice, whose
+// words could come back as a turn of Sami's. The line is skipped if the
+// voice's speech begins, its call comes or Sami speaks again before it
+// plays. It is no proposal, and makes no write. While a write waits in its
+// undo time or is being sent, its own outcome line answers the turn, and
+// the watch says nothing.
+func (c *Call) watchFired(gen uint64, text, kind string, armed time.Time) {
+	c.mu.Lock()
+	if gen != c.watchGen || c.ctx.Err() != nil {
+		c.mu.Unlock()
+		return
+	}
+	c.watch = nil
+	fired := time.Now()
+	c.mu.Unlock()
+	if c.cfg.Functions.Queue().inFlight() {
+		c.cfg.Audit.Write("", "turn_watch_held", map[string]any{"text": text, "kind": kind, "why": "a write is on its way, and its outcome line answers the turn"})
+		return
+	}
+	line := watchLines[kind]
+	c.cfg.Audit.Write("", "turn_unanswered", map[string]any{"text": text, "kind": kind, "line": line, "waited_ms": fired.Sub(armed).Milliseconds()})
+	pcm := c.cfg.Functions.cfg.Outcomes.clip(line)
+	if len(pcm) == 0 {
+		return
+	}
+	c.queueLine(&outcomeSay{kind: "unanswered", line: line, pcm: pcm, skip: func() string {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		switch {
+		case c.answeredAt.After(fired):
+			return "the voice answered the turn while the line waited"
+		case c.turnAt.After(fired):
+			return "Sami spoke again while the line waited"
+		}
+		return ""
+	}})
+}
+
+// numberWord is a word of a number as the program says one (spokenNumber).
+const numberWord = `(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|` +
+	`seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)`
+
+// proposalMarkers are words only a proposal in the program's form says:
+// its number ("Proposal ten."), and the question or the undo time that
+// ends it (Functions.ending).
+var proposalMarkers = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)\bproposal\s+(?:\d+|` + numberWord + `(?:[\s-]+` + numberWord + `)*)\s*[.:]`),
+	regexp.MustCompile(`(?i)\bdo you want it (?:sent|deleted|withdrawn)\?`),
+	regexp.MustCompile(`(?i)\bsay undo within\b`),
+}
+
+// checkMadeUp checks what speech said so far, with no proposal waiting in
+// the conversation, for a proposal the program never made: words of a
+// proposal's form (proposalMarkers) that no sentence of a proposal made in
+// the last half hour (Functions.sentences) holds there, as the words
+// around them show. One is audited (proposal_unregistered), the voice is
+// told, and a plain yes or no after it gets its line at once (watchTurn).
+// Nothing it said can be committed: only a proposal the program made can.
+// A live call had this: the voice said "Proposal ten. … Do you want it
+// sent?" and never called review (WRANGL, INFRA-10431).
+func (c *Call) checkMadeUp(speech uint64) {
+	if !c.writes {
+		return
+	}
+	c.mu.Lock()
+	text, flagged := c.speechText[speech], c.madeUp >= speech
+	c.mu.Unlock()
+	if flagged {
+		return
+	}
+	if _, waiting := c.cfg.Functions.proposalOf(c.fc.key); waiting {
+		return
+	}
+	if !saysMadeUp(text, c.cfg.Functions.sentences()) {
+		return
+	}
+	c.mu.Lock()
+	if c.madeUp >= speech {
+		c.mu.Unlock()
+		return
+	}
+	c.madeUp = speech
+	c.mu.Unlock()
+	c.cfg.Audit.Write("", "proposal_unregistered", map[string]any{"speech": speech, "text": text})
+	go c.context("Program note: You said a proposal the program never made: nothing is waiting, and nothing will be sent. To propose, call the function.")
+}
+
+// saysMadeUp reports whether text holds words of a proposal's form
+// (proposalMarkers) that none of sentences, the words of the proposals
+// made, holds there: a run of text's words that covers the marker's words
+// and is a sentence's words from its first, whole or, at the end of text,
+// cut short (a speech still saying it).
+func saysMadeUp(text string, sentences [][]string) bool {
+	ws := normWords(text)
+	firstFrom := func(p int) int {
+		i := 0
+		for i < len(ws) && ws[i].start < p {
+			i++
+		}
+		return i
+	}
+	covered := func(a, b int) bool {
+		for _, s := range sentences {
+			for i := 0; i <= a && i < len(ws); i++ {
+				k := min(len(s), len(ws)-i)
+				if i+k < b {
+					continue
+				}
+				match := true
+				for j := range k {
+					if ws[i+j].text != s[j] {
+						match = false
+						break
+					}
+				}
+				if match {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, re := range proposalMarkers {
+		for _, m := range re.FindAllStringIndex(text, -1) {
+			if a, b := firstFrom(m[0]), firstFrom(m[1]); b > a && !covered(a, b) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // proposalPlay is what the voice's speeches did with a proposal's words:
 // began them (a speech after the proposal held its number: begun), said
 // them whole, with its quoted texts exact (said), and Sami heard them to
@@ -699,17 +931,18 @@ const (
 
 // proposalSaidLocked is what a speech that began after at did with words,
 // a proposal's, the first lead of which are its number, which must come
-// whole and in order, with each of spans (its quoted texts) said exactly in
-// them (holdsSpans): Sami heard them when every fragment from the one that
-// holds their first word to the one that holds their last was delivered
-// confirmed. A confirmation that came before its fragment's words were
-// known never counts (onDelivered records none), and words split across
-// fragments map to the fragment that holds their last byte. A fragment
-// delivered held or unknown is never played whole, and a speech that ended
-// with each of its fragments delivered gives no more (speechDoneLocked):
-// when every speech that began the words is one of those, they are lost.
-// c.mu is held.
-func (c *Call) proposalSaidLocked(words []string, lead int, spans []string, at time.Time) proposalPlay {
+// whole and in order, with each of its quoted texts said exactly at each of
+// places, its places in the proposal (holdsPlaces); unplaced says a quoted
+// text is nowhere in the proposal, so its words are never said whole.
+// Sami heard them when every fragment from the one that holds their first
+// word to the one that holds their last was delivered confirmed. A
+// confirmation that came before its fragment's words were known never
+// counts (onDelivered records none), and words split across fragments map
+// to the fragment that holds their last byte. A fragment delivered held or
+// unknown is never played whole, and a speech that ended with each of its
+// fragments delivered gives no more (speechDoneLocked): when every speech
+// that began the words is one of those, they are lost. c.mu is held.
+func (c *Call) proposalSaidLocked(words []string, lead int, places []spanPlace, unplaced bool, at time.Time) proposalPlay {
 	var play proposalPlay
 	if len(words) == 0 {
 		return play
@@ -737,7 +970,7 @@ func (c *Call) proposalSaidLocked(words []string, lead int, spans []string, at t
 			}
 			play.begun = true
 			end := k + len(words) - 1
-			if !runAt(ws, k, words) || !holdsSpans(full[ws[k].start:ws[end].end], spans) {
+			if !runAt(ws, k, words) || unplaced || !holdsPlaces(full, ws, k, places) {
 				// Its number alone so far: the rest may still come, unless
 				// the speech is done, or a fragment from its number on was
 				// delivered held or unknown, which it can never be heard
@@ -847,7 +1080,7 @@ func (c *Call) checkHeard() {
 		return
 	}
 	c.mu.Lock()
-	play := c.proposalSaidLocked(p.words, p.lead, p.spans, p.at)
+	play := c.proposalSaidLocked(p.words, p.lead, p.places, p.unplaced, p.at)
 	after := play.heard && (play.more || c.laterSpeechLocked(play.speech))
 	var now time.Time
 	if play.heard {
@@ -1037,17 +1270,26 @@ func (c *Call) onSaid(e *voice.TalkEvent) {
 	if _, ok := c.speechFirst[e.Speech]; !ok {
 		c.speechFirst[e.Speech] = now
 	}
-	// Words of a speech with no start of its own that come while another
-	// speech plays are of a reply that continues it: the Output joins its
-	// audio to the speech playing (playedLocked).
-	if _, started := c.speechStarted[e.Speech]; !started && c.speaking && c.speech != e.Speech {
+	// Words of a speech with no start of its own are of a reply that
+	// continues another: the Output joins its audio to that reply's
+	// (playedLocked). The engine names that reply where it knows it
+	// (Continues: dgagent's speech.cont), as words can come before any
+	// audio began (Sol's seventh review); else words that come while
+	// another speech plays are taken as its continuation (GPT-Live).
+	if _, started := c.speechStarted[e.Speech]; !started {
 		if _, ok := c.joined[e.Speech]; !ok {
-			c.joined[e.Speech] = c.speech
+			switch {
+			case e.Continues != 0 && e.Continues != e.Speech:
+				c.joined[e.Speech] = e.Continues
+			case c.speaking && c.speech != e.Speech:
+				c.joined[e.Speech] = c.speech
+			}
 		}
 	}
 	c.mu.Unlock()
 	c.page(&pageMessage{Type: "said", Text: e.Text, Speech: e.Speech, Fragment: e.Fragment})
 	c.checkClaim(e.Speech)
+	c.checkMadeUp(e.Speech)
 	// The voice may have begun the pending proposal (checkHeard). Words
 	// after one Sami heard drop it (voiceSpoke); marks alone are no words.
 	c.checkHeard()
@@ -1147,16 +1389,25 @@ func optionAsks(text string, labels map[string][]string) []string {
 // words that join two.
 var claimClause = regexp.MustCompile(`(?i)[.;!?,]+|\s+(?:and|but|while|then)\s+`)
 
-// askVerdicts are the verdicts text's claim pairs with each ask it names
-// (named): those of the clause that names it, or, when that clause names
-// none, of the clause before it, else the clause after it. An ask no one
-// clause names, or whose clauses name no verdict, takes every verdict of
-// the claim (Sol's sixth review: a claim's verdicts were pooled across the
-// asks it names, so swapped verdicts passed).
-func (c *Call) askVerdicts(text string, named []string, labels map[string][]string) map[string][]string {
+// askClaim is what a claim says of one ask it names: the kinds of write
+// (claimKinds) and the verdicts (claimVerdicts) it pairs with that ask.
+type askClaim struct {
+	kinds, verdicts []string
+}
+
+// askClaims are the kinds and the verdicts text's claim pairs with each ask
+// it names (named): those of the clause that names it, or, when that
+// clause names none, of the clause before it, else the clause after it. An
+// ask no one clause names, or whose clauses name none, takes every kind or
+// verdict of the claim (Sol's sixth review: a claim's verdicts were pooled
+// across the asks it names, so swapped verdicts passed; Sol's seventh: a
+// comment fitted any verdict, so "I approved the release checklist" held
+// of a comment on it).
+func (c *Call) askClaims(text string, named []string, labels map[string][]string) map[string]askClaim {
 	fns := c.cfg.Functions
 	parts := claimClause.Split(text, -1)
-	asks, verdicts := make([][]string, len(parts)), make([][]string, len(parts))
+	asks := make([][]string, len(parts))
+	kinds, verdicts := make([][]string, len(parts)), make([][]string, len(parts))
 	for i, part := range parts {
 		asks[i] = fns.NamedAsks(part)
 		for _, ask := range optionAsks(part, labels) {
@@ -1164,26 +1415,37 @@ func (c *Call) askVerdicts(text string, named []string, labels map[string][]stri
 				asks[i] = append(asks[i], ask)
 			}
 		}
-		verdicts[i] = claimVerdicts(part)
+		kinds[i], verdicts[i] = claimKinds(part), claimVerdicts(part)
 	}
-	out := map[string][]string{}
-	for i := range parts {
-		v := verdicts[i]
+	near := func(of [][]string, i int) []string {
+		v := of[i]
 		if len(v) == 0 && i > 0 {
-			v = verdicts[i-1]
+			v = of[i-1]
 		}
 		if len(v) == 0 && i+1 < len(parts) {
-			v = verdicts[i+1]
+			v = of[i+1]
 		}
+		return v
+	}
+	out := map[string]askClaim{}
+	for i := range parts {
+		k, v := near(kinds, i), near(verdicts, i)
 		for _, ask := range asks[i] {
-			out[ask] = append(out[ask], v...)
+			a := out[ask]
+			a.kinds, a.verdicts = append(a.kinds, k...), append(a.verdicts, v...)
+			out[ask] = a
 		}
 	}
-	all := claimVerdicts(text)
+	allKinds, allVerdicts := claimKinds(text), claimVerdicts(text)
 	for _, ask := range named {
-		if len(out[ask]) == 0 {
-			out[ask] = all
+		a := out[ask]
+		if len(a.kinds) == 0 {
+			a.kinds = allKinds
 		}
+		if len(a.verdicts) == 0 {
+			a.verdicts = allVerdicts
+		}
+		out[ask] = a
 	}
 	return out
 }
@@ -1212,14 +1474,19 @@ func (c *Call) claimFaultOf(text string, acts []turnAct) claimFault {
 			named = append(named, ask)
 		}
 	}
-	// A review is the write a claim speaks of only when its verdict is one
-	// the claim's words name for it, when they name one: "I approved it"
-	// is false of a request for changes, and each ask a claim names is
-	// checked with the verdict of its own clause (askVerdicts). A turn act
-	// that gives no verdict is read from its act's record, as its state is.
+	// A write is the one a claim speaks of on an ask only when its kind is
+	// one the claim's words name for that ask, when they name one, and,
+	// for a review, its verdict is one they name for it: "I approved it"
+	// is false of a request for changes, and of a comment. Each ask a claim
+	// names is checked with its own clause's kinds and verdicts
+	// (askClaims), the kind and the verdict together. A turn act that gives
+	// no verdict is read from its act's record, as its state is.
 	verdicts := claimVerdicts(text)
-	perAsk := c.askVerdicts(text, named, labels)
-	fits := func(a *turnAct, verdicts []string) bool {
+	perAsk := c.askClaims(text, named, labels)
+	fits := func(a *turnAct, kinds, verdicts []string) bool {
+		if len(kinds) > 0 && !slices.Contains(kinds, a.kind) {
+			return false
+		}
 		if a.kind != "review" || len(verdicts) == 0 {
 			return true
 		}
@@ -1229,12 +1496,15 @@ func (c *Call) claimFaultOf(text string, acts []turnAct) claimFault {
 		}
 		return slices.Contains(verdicts, v)
 	}
+	fitsAsk := func(a *turnAct, ask string) bool {
+		return a.on(ask) && fits(a, perAsk[ask].kinds, perAsk[ask].verdicts)
+	}
 	for _, ask := range named {
 		on, fit := false, false
 		for i := range acts {
 			if acts[i].on(ask) {
 				on = true
-				fit = fit || fits(&acts[i], perAsk[ask])
+				fit = fit || fitsAsk(&acts[i], ask)
 			}
 		}
 		switch {
@@ -1251,13 +1521,11 @@ func (c *Call) claimFaultOf(text string, acts []turnAct) claimFault {
 	var states []string
 	for i := range acts {
 		a := &acts[i]
-		if len(kinds) > 0 && !slices.Contains(kinds, a.kind) {
-			continue
-		}
 		// With asks named, an act counts when it is on one of them and
-		// fits that ask's verdicts; with none, when it fits the claim's.
-		if len(named) > 0 && !slices.ContainsFunc(named, func(ask string) bool { return a.on(ask) && fits(a, perAsk[ask]) }) ||
-			len(named) == 0 && !fits(a, verdicts) {
+		// fits that ask's kinds and verdicts; with none, when it fits the
+		// claim's.
+		if len(named) > 0 && !slices.ContainsFunc(named, func(ask string) bool { return fitsAsk(a, ask) }) ||
+			len(named) == 0 && !fits(a, kinds, verdicts) {
 			continue
 		}
 		state := a.state
@@ -1563,6 +1831,7 @@ func (c *Call) end() {
 		return
 	}
 	c.closed = true
+	c.disarmWatchLocked()
 	c.mu.Unlock()
 	c.cancel()
 	// The conversation's proposal still waiting is dropped with it.

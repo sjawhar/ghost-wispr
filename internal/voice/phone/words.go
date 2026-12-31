@@ -216,6 +216,8 @@ var claimKindWords = []struct {
 	{regexp.MustCompile(`\b(?:declin|reject)`), []string{"decline_ask"}},
 	{regexp.MustCompile(`\b(?:comment|posted)`), []string{"comment"}},
 	{regexp.MustCompile(`\b(?:messag|told|asked)`), []string{"ask_agent", "tell_agent"}},
+	{regexp.MustCompile(`\b(?:delet|remov)`), []string{kindDelete}},
+	{regexp.MustCompile(`\b(?:withdr|took (?:it |that )?back|taken back)`), []string{kindWithdraw}},
 }
 
 // claimKinds are the functions whose writes a claim speaks of, by its
@@ -289,6 +291,108 @@ func plainUndo(text string) bool {
 	}
 	return plainUndos[strings.Join(toks, " ")]
 }
+
+// undoVerb is a request to take a write back, in norm's words. "dont send"
+// is one: Sami asks that a write not go out.
+var undoVerb = regexp.MustCompile(`\b(?:undo|cancel|take (?:it |that |this |them )?back|pull (?:it |that |this )?back|delete|remove|withdraw|retract|revert|unsend|scratch|(?:dont|do not) (?:send|post))\b`)
+
+// undoNegations are the words that, in the three words before an undo
+// verb, ask for no undo: "don't undo that", "I don't want to cancel it".
+// "no need" is one too ("No need to undo it.").
+var undoNegations = map[string]bool{"dont": true, "not": true, "never": true, "wont": true, "shouldnt": true, "cant": true,
+	"didnt": true, "doesnt": true}
+
+// undoRequest reads Sami's words for an undo: asked when they hold an undo
+// verb that no negation comes before, negated when each undo verb they
+// hold has one ("Don't undo that."). Words with no undo verb are neither
+// (Sol's seventh review: the voice's undo call after such words took back
+// his newest write).
+func undoRequest(heard string) (asked, negated bool) {
+	t := norm(heard)
+	for _, m := range undoVerb.FindAllStringIndex(t, -1) {
+		before := strings.Fields(t[:m[0]])
+		neg := false
+		for i := len(before) - 1; i >= 0 && i >= len(before)-3; i-- {
+			neg = neg || undoNegations[before[i]] || before[i] == "need" && i > 0 && before[i-1] == "no"
+		}
+		if neg {
+			negated = true
+		} else {
+			asked = true
+		}
+	}
+	return asked, negated && !asked
+}
+
+// undoGeneric are the words an undo request may hold that name no write:
+// "Take that back.", "Undo the last one, please."
+var undoGeneric = map[string]bool{}
+
+// undoKindWords are the words that name a kind of write, and the kinds
+// each names: "Undo the comment." names a comment.
+var undoKindWords = map[string][]string{
+	"comment": {"comment", kindDelete}, "comments": {"comment", kindDelete},
+	"message": {"ask_agent", "tell_agent", kindWithdraw}, "messages": {"ask_agent", "tell_agent", kindWithdraw},
+	"answer": {"answer_ask"}, "reply": {"answer_ask"}, "option": {"answer_ask"}, "choice": {"answer_ask"},
+	"approval": {"review"}, "review": {"review"}, "approve": {"review"}, "changes": {"review"},
+	"decline": {"decline_ask"}, "deletion": {kindDelete}, "withdrawal": {kindWithdraw},
+}
+
+func init() {
+	for _, w := range strings.Fields(`undo cancel take taking back it that this those these them the my last latest newest
+		recent most one write please now no wait stop oh oops hey just can you could would will i want wanted to a dont do
+		not send post delete withdraw remove retract revert unsend scratch pull actually sorry try again go ahead and okay ok
+		then instead thing so yes yeah`) {
+		undoGeneric[w] = true
+	}
+}
+
+// unqualifiedUndo reports whether heard is an undo request that names no
+// write but by words that fit kind, the kind of the write it would take:
+// a plain undo (plainUndo), "Undo the last one.", "Take that comment
+// back." Only such words let the voice's undo call take Sami's newest
+// write when his words name no write by its own words (Sol's seventh
+// review); "Undo the comment that says hold staging." is not one.
+func unqualifiedUndo(heard, kind string) bool {
+	if plainUndo(heard) {
+		return true
+	}
+	if asked, _ := undoRequest(heard); !asked {
+		return false
+	}
+	for _, w := range strings.Fields(norm(heard)) {
+		if kinds, ok := undoKindWords[w]; ok {
+			if !slices.Contains(kinds, kind) {
+				return false
+			}
+			continue
+		}
+		if !undoGeneric[w] {
+			return false
+		}
+	}
+	return true
+}
+
+// plainNos are the whole answers a plain no is, as norm gives them.
+var plainNos = map[string]bool{
+	"no": true, "nope": true, "nah": true, "no no": true, "not yet": true, "no not yet": true, "not now": true,
+	"no not now": true, "no thanks": true, "no thank you": true, "no dont": true, "dont": true, "no wait": true,
+}
+
+// plainNo reports whether text is a plain no, and nothing else: "No.",
+// "Nope.", "No, not yet.", or a plain undo ("Don't send it."). A question
+// is not one.
+func plainNo(text string) bool {
+	if strings.Contains(text, "?") {
+		return false
+	}
+	return plainNos[strings.Join(strings.Fields(norm(text)), " ")] || plainUndo(text)
+}
+
+// anyVerbs are the action words of every proposal: a plain yes with no
+// proposal waiting may hold any of them ("Yes, approve it.").
+var anyVerbs = phrases("answer", "send", "approve", "request changes", "decline", "post", "comment", "delete", "withdraw", "ask", "tell")
 
 // lineEcho reports whether heard is words of one of lines, the program's
 // own spoken lines, in order and with nothing else: such a transcript is
