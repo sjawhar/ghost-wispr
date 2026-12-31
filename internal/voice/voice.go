@@ -72,8 +72,9 @@ type Transcript struct {
 
 // Placement is where the session manager stores a result's words, in the
 // order of Words, or one word for a result with none: the first Gone in no
-// meeting; the next, up to Split, in recorder session Session; and the rest
-// in the session the start after Starts settles on, as SessionMark and
+// meeting; the next, up to Split, in recorder session Session, or in none
+// when its end comes before the manager stores them; and the rest in the
+// session the start after Starts settles on, as SessionMark and
 // SessionOfStart name it. With Session "", that start takes every word past
 // Gone.
 type Placement struct {

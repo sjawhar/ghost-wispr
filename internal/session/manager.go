@@ -293,8 +293,8 @@ func liveWords(mr *api.MessageResponse) []transcribe.Word {
 	return words
 }
 
-// timeCapturedLocked sets when each word was captured (Word.CapturedStart,
-// Word.CapturedMid) from its times into stream, the stream of the socket
+// timeCapturedLocked sets when the middle of each word was captured
+// (Word.CapturedMid) from its times into stream, the stream of the socket
 // that heard it, while the session takes its result, so a reconnect before
 // the word is placed (splitAtCloseLocked, raiseFloorToCloseLocked) cannot
 // read it against another socket's stream. It must be called with m.mu held;
@@ -305,7 +305,6 @@ func (m *Manager) timeCapturedLocked(stream LiveStream, words []transcribe.Word)
 	}
 	for i := range words {
 		word := &words[i]
-		word.CapturedStart = stream.CapturedBefore(time.Duration(word.Start * float64(time.Second)))
 		word.CapturedMid = stream.CapturedBefore(time.Duration((word.Start + word.End) / 2 * float64(time.Second)))
 	}
 }
@@ -477,13 +476,16 @@ func (m *Manager) takeLocked(words []transcribe.Word) (now, later []transcribe.W
 // splitAtCloseLocked splits words, in the order Deepgram heard them, into
 // those captured before the current recording closed, which its session
 // keeps (its recording holds their audio), and those captured after. A word
-// was captured before the close when it was captured longer ago than the
-// audio the recorder has taken since the close: the live stream's count of
-// all the audio captured, less the word's own place on it, read when its
-// result came (timeCapturedLocked). Without a live stream, words are taken as
-// captured now. While the recording is still open, every word is before the
-// close. It must be called with m.mu held; it reads the recorder and the live
-// stream, which never take m.mu.
+// was captured before the close when its middle was captured longer ago than
+// the audio the recorder has taken since the close: the live stream's count
+// of all the audio captured, less the word's own place on it, read when its
+// result came (timeCapturedLocked). A word is placed by its middle, as the
+// end places the words it finds in the buffer (raiseFloorToCloseLocked), so
+// a word across the close goes to one session whether a flush takes it
+// before the end seals the session or after. Without a live stream, words
+// are taken as captured now. While the recording is still open, every word
+// is before the close. It must be called with m.mu held; it reads the
+// recorder and the live stream, which never take m.mu.
 func (m *Manager) splitAtCloseLocked(words []transcribe.Word) (before, after []transcribe.Word) {
 	if m.recorder == nil {
 		return words, nil
@@ -499,7 +501,7 @@ func (m *Manager) splitAtCloseLocked(words []transcribe.Word) (before, after []t
 	for i, word := range words {
 		var ago time.Duration
 		if m.stream != nil {
-			ago = max(captured-word.CapturedStart, 0)
+			ago = max(captured-word.CapturedMid, 0)
 		}
 		if ago <= since {
 			return words[:i], words[i:]
@@ -1351,9 +1353,11 @@ func (m *Manager) SessionOfStart(seq uint64) string {
 
 // Placement is where the session stores the words of a result (PlaceKept),
 // in the order Deepgram heard them: the first Gone in no session; the next,
-// up to Split, in session Session; and the rest in the session the start
-// after Starts settles on (SessionOfStart(Starts+1)), as with SessionMark.
-// With Session "", that start takes every word past Gone.
+// up to Split, in session Session, or in none when its end seals it before a
+// flush takes them (raiseFloorToCloseLocked drops what its recording holds);
+// and the rest in the session the start after Starts settles on
+// (SessionOfStart(Starts+1)), as with SessionMark. With Session "", that
+// start takes every word past Gone.
 type Placement struct {
 	Gone, Split int
 	Session     string

@@ -15,12 +15,12 @@ type Word struct {
 	// word, which a reconnect replaces with another.
 	Start float64
 	End   float64
-	// CapturedStart and CapturedMid are when the word's start and middle
-	// were captured, on the live stream's count of all the audio captured,
-	// which no reconnect moves: the session reads them while it takes the
-	// word's result, through that socket's stream (session.Manager). Zero
+	// CapturedMid is when the word's middle was captured, on the live
+	// stream's count of all the audio captured, which no reconnect moves:
+	// the session reads it while it takes the word's result, through that
+	// socket's stream, and places the word by it (session.Manager). Zero
 	// without a live stream.
-	CapturedStart, CapturedMid time.Duration
+	CapturedMid time.Duration
 }
 
 // Segment is one speaker's run of transcribed words, as live transcription,

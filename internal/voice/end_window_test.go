@@ -169,6 +169,14 @@ type heardWord struct {
 // the manager stores its words, as the unit's transcript callback does.
 func (w *windowRig) hear(words ...heardWord) {
 	w.t.Helper()
+	w.hearFinal(true, words...)
+}
+
+// hearFinal is hear of a final that ends its speech, or with speechFinal
+// false, one whose words wait in the manager's buffer for the end of their
+// speech.
+func (w *windowRig) hearFinal(speechFinal bool, words ...heardWord) {
+	w.t.Helper()
 	speaker := 0
 	alt := api.Alternative{}
 	var text []string
@@ -177,7 +185,7 @@ func (w *windowRig) hear(words ...heardWord) {
 		text = append(text, word.text)
 	}
 	alt.Transcript = strings.Join(text, " ")
-	mr := &api.MessageResponse{Type: "Results", IsFinal: true, SpeechFinal: true, Start: words[0].start, Channel: api.Channel{Alternatives: []api.Alternative{alt}}}
+	mr := &api.MessageResponse{Type: "Results", IsFinal: true, SpeechFinal: speechFinal, Start: words[0].start, Channel: api.Channel{Alternatives: []api.Alternative{alt}}}
 	kept, err := w.manager.MessageKeptOn(nil, mr)
 	if err != nil {
 		w.t.Fatal(err)
@@ -186,7 +194,7 @@ func (w *windowRig) hear(words ...heardWord) {
 		return
 	}
 	got := kept.Channel.Alternatives[0]
-	tr := &Transcript{Text: got.Transcript, IsFinal: true, SpeechFinal: true, GateOpen: true, At: w.clock.Now()}
+	tr := &Transcript{Text: got.Transcript, IsFinal: true, SpeechFinal: speechFinal, GateOpen: true, At: w.clock.Now()}
 	for _, word := range got.Words {
 		tr.Words = append(tr.Words, Word{Text: word.PunctuatedWord, Speaker: *word.Speaker, Start: word.Start, End: word.End})
 	}
@@ -313,18 +321,26 @@ func TestAWordHeardAfterAClosedRecordingGoesWithTheMeetingThatStoresIt(t *testin
 // voice keeps the words of one final, captured across the close of a
 // meeting's recording, with other meetings than the session manager stores
 // them in: the next meeting's seed must hold exactly the words that meeting
-// stores. The manager places a word across the close by its start while it
-// saves the recording, and by its middle once the end writes the session.
+// stores. A final heard while the recording is saved is stored when it is
+// heard, or, while its speech goes on, waits in the buffer until the end
+// sorts it.
 func TestAFinalAcrossTheCloseGoesWhereTheManagerStoresEachWord(t *testing.T) {
-	for _, window := range []endWindow{whileSaved, whileWritten} {
-		t.Run(string(window), func(t *testing.T) {
+	for _, tc := range []struct {
+		window   endWindow
+		buffered bool
+	}{{whileSaved, false}, {whileSaved, true}, {whileWritten, false}} {
+		name := string(tc.window)
+		if tc.buffered {
+			name += ", buffered through the end"
+		}
+		t.Run(name, func(t *testing.T) {
 			runParallel(t)
-			w := newWindowRig(t, window)
+			w := newWindowRig(t, tc.window)
 			ended := w.startMeeting()
 			done := w.endInWindow()
 			// The close is at 4 s: ACROSS-TWO starts before it and its
 			// middle is after it.
-			w.hear(heardWord{"ACROSS-ONE", 3.0, 3.5}, heardWord{"ACROSS-TWO", 3.9, 4.5}, heardWord{"ACROSS-THREE", 4.6, 5.0})
+			w.hearFinal(!tc.buffered, heardWord{"ACROSS-ONE", 3.0, 3.5}, heardWord{"ACROSS-TWO", 3.9, 4.5}, heardWord{"ACROSS-THREE", 4.6, 5.0})
 			next := w.finishEnd(done, ended)
 			stored := acrossWords(w.storedText(next))
 			if len(stored) == 0 || len(stored) == 3 {
@@ -397,9 +413,10 @@ func TestAWakeAfterAClosedRecordingBindsTheMeetingThatStoresIt(t *testing.T) {
 }
 
 // TestAWordPlacedInAMeetingThatEndedSinceIsNotKept fails if the loop keeps a
-// final the session manager placed in a meeting whose end came after the
-// placement, and whose end's hook ran before the loop read the final: no
-// later end drops it, and it reaches the next meeting's seed. The control is
+// final, or binds the exchange a wake opens, with a meeting the session
+// manager placed the words in but whose end came after the placement, and
+// whose end's hook ran before the loop read the final: no later end drops the
+// words, and the exchange lives on in a meeting that has ended. The control is
 // the same placement read while the meeting is current.
 func TestAWordPlacedInAMeetingThatEndedSinceIsNotKept(t *testing.T) {
 	runParallel(t)
@@ -409,19 +426,30 @@ func TestAWordPlacedInAMeetingThatEndedSinceIsNotKept(t *testing.T) {
 		tr.Placement = &Placement{Split: len(tr.Words), Session: "sess-1", Starts: 1}
 		return tr
 	}
-	inSeed := func(text string) bool {
+	kept := func(prefix string) bool {
 		r.l.mu.Lock()
 		defer r.l.mu.Unlock()
-		return seedHas(r.l.seedLocked("sess-2"), text)
+		return slices.ContainsFunc(r.l.recent, func(turn recentTurn) bool { return strings.HasPrefix(turn.Text, prefix) })
 	}
 	r.l.OnTranscript(placed("CONTROL-WORD the room says while sess-1 records."))
-	if !inSeed("CONTROL-WORD") {
-		t.Fatal("control: a word placed in the current meeting is in no new conversation's seed")
+	if !kept("CONTROL-WORD") {
+		t.Fatal("control: the loop did not keep a word placed in the current meeting")
 	}
 	r.endSession()
 	r.l.OnTranscript(placed("LATE-WORD the manager placed in sess-1 before its end."))
+	if kept("LATE-WORD") {
+		t.Error("the loop kept a word placed in sess-1, read after sess-1's end")
+	}
+	r.l.OnTranscript(placed("Wispr, what was said?"))
+	r.waitOpen()
 	r.startSession("sess-2")
-	if inSeed("LATE-WORD") {
-		t.Error("a word placed in sess-1, read after sess-1's end, is in the seed of sess-2")
+	r.l.mu.Lock()
+	defer r.l.mu.Unlock()
+	ex := r.l.ex
+	if ex == nil {
+		t.Fatal("the wake opened no exchange")
+	}
+	if ex.sessionID != "sess-2" {
+		t.Errorf("the exchange of a wake placed in sess-1, read after sess-1's end, is bound to %q; want sess-2, the next meeting", ex.sessionID)
 	}
 }
