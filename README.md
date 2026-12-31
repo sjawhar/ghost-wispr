@@ -1199,8 +1199,9 @@ session's id back, and a second delete of it leaves its own lines.
   a test, which a unit that does not enforce its table still serves. The age delete that
   garbage collection makes is `by=gc`. `by=unknown` means the route ran outside the caller
   check, which a released build never does. `principal` is `-` for `nobody`, `invalid`,
-  `unknown` and `gc`. For `nobody` and `invalid`, the `AUTH-WOULD-REFUSE` line just before the
-  delete holds the source address.
+  `unknown` and `gc`. On a unit that has an `auth` table and does not enforce it, the
+  `AUTH-WOULD-REFUSE` line just before a delete by `nobody` or `invalid` holds the source
+  address. A unit with no table logs no source for them.
 
 The time is the record's own `timestamp`. No line holds a word of the session: no title,
 transcript, speaker name or voice-record text. Each is written whatever `log_level` says, as
@@ -1211,7 +1212,7 @@ the Pi:
 sudo journalctl _SYSTEMD_USER_UNIT=ghost-wispr.service -o cat | grep SESSION-DELETED
 ```
 
-Three deletes leave all or part of that record out:
+Four deletes leave all or part of that record out:
 
 - One made outside the app, with the `sqlite3` shell against the database file, writes
   nothing: the app never sees it.
@@ -1222,6 +1223,9 @@ Three deletes leave all or part of that record out:
   recording went; the cost is that window. `SESSION-DELETED-BY` is written after the erase
   from the database log and backup, so a stop during that erase leaves `SESSION-DELETED` with
   no caller line.
+- A delete shortly before a power cut. journald writes the journal to the card every 5 minutes
+  (`deploy/pi/files/journald-ghost-wispr.conf`), so a cut in that time can lose both lines of
+  a delete that finished.
 
 ### Envoy events
 
