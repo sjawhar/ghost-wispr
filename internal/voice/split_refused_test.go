@@ -62,7 +62,7 @@ func (s *refusingSplitStore) SplitSaidRow(change storage.SaidRowChange, rest []s
 
 // rowText is the text of row id of sess-1, or "" for none.
 func (s *refusingSplitStore) rowText(id int64) string {
-	items, err := s.SQLiteStore.VoiceItems("sess-1")
+	items, err := s.VoiceItems("sess-1")
 	if err != nil {
 		return ""
 	}
@@ -331,13 +331,14 @@ func runErasedRestSplit(t *testing.T, recovery bool, point, second string, want 
 	r.clock.Advance(time.Second)
 	c.send(TalkEvent{Kind: SpeechStarted, Speech: arrival, At: at2})
 	whole := ""
-	for _, e := range []TalkEvent{
+	spoken := []TalkEvent{
 		{Kind: Said, Speech: arrival, Fragment: "a", Text: "One moment. "},
 		{Kind: Said, Speech: arrival, Fragment: "b", Text: second},
 		{Kind: Said, Speech: arrival, Fragment: "c", Text: " Anything else?"},
-	} {
-		c.send(e)
-		whole += e.Text
+	}
+	for i := range spoken {
+		c.send(spoken[i])
+		whole += spoken[i].Text
 	}
 	c.send(TalkEvent{Kind: SpeechEnded, Speech: arrival})
 	c.barrier(t)
@@ -368,12 +369,13 @@ func runErasedRestSplit(t *testing.T, recovery bool, point, second string, want 
 	cut.mu.Lock()
 	cut.armed = true
 	cut.mu.Unlock()
-	for _, e := range []TalkEvent{
+	decided := []TalkEvent{
 		{Kind: Delivered, Speech: arrival, Fragments: []string{"a"}, Outcome: OutcomeUnknown},
 		{Kind: Delivered, Speech: first, Fragments: []string{"b"}, Outcome: OutcomeUnknown},
 		{Kind: Delivered, Speech: third, Fragments: []string{"c"}, Outcome: OutcomeUnknown},
-	} {
-		c.send(e)
+	}
+	for i := range decided {
+		c.send(decided[i])
 	}
 	release()
 	if point == afterEveryWrite {

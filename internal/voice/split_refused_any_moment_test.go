@@ -152,6 +152,7 @@ func (s *momentStore) SetVoiceItemText(id int64, text string) error {
 	return s.run("REWRITE", func() error { return s.SQLiteStore.SetVoiceItemText(id, text) })
 }
 
+//nolint:gocritic // hugeParam: voice.Recorder passes the item by value
 func (s *momentStore) AddVoiceItem(item storage.VoiceItem) (id int64, inserted bool, err error) {
 	if item.Kind != "said" {
 		return s.SQLiteStore.AddVoiceItem(item)
