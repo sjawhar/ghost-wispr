@@ -749,6 +749,35 @@ def samplers_of(path):
     return found
 
 
+def parent_of(pid):
+    """PID's parent, or 0 once it is gone. It is in every /proc/PID/stat, where a kernel built
+    without CONFIG_PROC_CHILDREN has no /proc/PID/task/TID/children to list a parent's children."""
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            return int(f.read().rsplit(")", 1)[1].split()[1])
+    except (OSError, IndexError):
+        return 0
+
+
+def driver_parent(what):
+    """This fake's parent, the driver, which WHAT holds up or whose sampler it holds: os.getppid(),
+    once /proc shows it a bash whose first argument is an accept-voice.sh and still this process's
+    parent. Anything else is a fault this fake raises on, never a process it signals: an orphan's
+    parent is whichever process took it in, and a subreaper that passes the signals it gets on to
+    its session would pass a SIGCONT sent to it on to every process there."""
+    parent = os.getppid()
+    try:
+        with open("/proc/%d/comm" % parent) as c:
+            comm = c.read().strip()
+        with open("/proc/%d/cmdline" % parent, "rb") as c:
+            argv = c.read().split(b"\0")
+    except OSError:
+        comm, argv = "gone", []
+    if comm != "bash" or [os.path.basename(arg) for arg in argv[1:2]] != [b"accept-voice.sh"] or os.getppid() != parent:
+        raise RuntimeError("%s: this fake's parent %d (%s) is not the driver, so it holds up nothing" % (what, parent, comm))
+    return parent
+
+
 def stop():
     """As systemd stops the unit (systemd.kill(5)): SIGTERM and right after it SIGCONT, so that a
     stopped process can end too; SIGKILL once STOP_TIMEOUT has passed; then wait until the process
@@ -1763,20 +1792,10 @@ def gaps_begun(t):
     return [i for i in timeline() if i["kind"] == "capture-gap" and i["start"] < t]
 
 
-def samplers_named(owned, path):
-    """The processes among OWNED, the driver's children, whose command line names record and PATH: the
-    driver's sampler of this recording. A function of its own as gaps_begun is: its loop ends in an
-    `if`."""
-    samplers = []
-    for child in owned:
-        try:
-            with open("/proc/%s/cmdline" % child, "rb") as cmd:
-                argv = cmd.read().split(b"\0")
-        except OSError:
-            continue
-        if b"record" in argv and path.encode() in argv:
-            samplers.append(int(child))
-    return samplers
+def samplers_started_by(parent, path):
+    """The samplers of the recording at PATH that PARENT started. A function of its own as gaps_begun
+    is: its comprehension has a condition."""
+    return [pid for pid in samplers_of(path) if parent_of(pid) == parent]
 
 
 def arecord(args):
@@ -2001,7 +2020,7 @@ def arecord(args):
         if "arecord-slow-start" in SCENARIO:
             nap(1.5)
         if "arecord-freeze-8s" in SCENARIO:
-            frozen = [os.getppid()] + samplers_of(path)
+            frozen = [driver_parent("arecord-freeze-8s")] + samplers_of(path)
             for pid in frozen:
                 os.kill(pid, signal.SIGSTOP)
             log_to("arecord-froze", " ".join(map(str, frozen)))
@@ -2126,10 +2145,8 @@ def arecord(args):
                 if t >= cut["sound_end"]:
                     raise RuntimeError("arecord-terminal-stall: the loop came at %d, after the stopped speech's end at %d" % (t, cut["sound_end"]))
                 # The sampler is the driver's child that names this recording; only it is held.
-                parent = os.getppid()
-                with open("/proc/%d/task/%d/children" % (parent, parent)) as children:
-                    owned = children.read().split()
-                samplers = samplers_named(owned, path)
+                parent = driver_parent("arecord-terminal-stall")
+                samplers = samplers_started_by(parent, path)
                 if len(samplers) != 1:
                     raise RuntimeError("arecord-terminal-stall: want the one sampler of %s, found %r" % (path, samplers))
                 stalled["sampler"], stalled["until"] = samplers[0], cut["sound_end"] + 5
