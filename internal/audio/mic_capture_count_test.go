@@ -1,6 +1,7 @@
 package audio_test
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -105,5 +106,103 @@ func TestMicStreamTimesTheBuffersAfterAHoldByTheirCapture(t *testing.T) {
 				t.Logf("each buffer timed after its last frame was captured by %v", offs)
 			})
 		}
+	}
+}
+
+// errEnough is what a stampingWriter returns to end a Stream.
+var errEnough = errors.New("enough buffers")
+
+// stampingWriter is a writer behind a Mic that keeps the capture time Stream
+// gives each buffer and ends the Stream with errEnough at its nth buffer.
+type stampingWriter struct {
+	n   int
+	got []time.Time
+}
+
+func (w *stampingWriter) Write(p []byte) (int, error) { return w.WriteCaptured(p, time.Time{}) }
+
+func (w *stampingWriter) WriteCaptured(p []byte, captured time.Time) (int, error) {
+	w.got = append(w.got, captured)
+	if len(w.got) == w.n {
+		return 0, errEnough
+	}
+	return len(p), nil
+}
+
+// streamBuffers runs one Stream of mic until it has written n buffers, and
+// returns the capture time it gave each.
+func streamBuffers(t *testing.T, mic *audio.Mic, n int) []time.Time {
+	t.Helper()
+	w := &stampingWriter{n: n}
+	done := make(chan error, 1)
+	go func() { done <- mic.Stream(w) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, errEnough) {
+			t.Fatalf("Stream: %v, want the writer's %v", err, errEnough)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("Stream did not write %d buffers in 10s", n)
+	}
+	return w.got
+}
+
+// TestMicStreamTimesTheBuffersAfterAReopenByTheirCapture fails if a Stream
+// holds the times of its buffers to those of an earlier Stream. Stream times
+// a buffer no later than a buffer's length after the buffer before, since
+// the frames of one Stream run on without a gap. Between two Streams they do
+// not: an overflow ends a Stream, and the frames captured until the mic
+// loop opens the microphone again are lost. Held to the last buffer of the
+// Stream before, the buffers after a reopen would be timed early by that
+// gap, and the live transcription's word times with them.
+func TestMicStreamTimesTheBuffersAfterAReopenByTheirCapture(t *testing.T) {
+	const (
+		frames = 4000 // 250 ms at 16 kHz, as the unit's microphone reads
+		gap    = 300 * time.Millisecond
+		near   = 5 * time.Millisecond
+	)
+	for _, count := range []struct {
+		name string
+		step int
+	}{{"each frame", 1}, {"whole periods", frames}} {
+		t.Run("a stream that counts "+count.name, func(t *testing.T) {
+			// One buffer more than each Stream reads: a stream that counts
+			// each frame shows, by the frames after a buffer, when its last
+			// was captured.
+			capture := audiotest.NewCapture(16000, count.step, 3*frames)
+			capture.Use(t)
+			mic, err := audio.NewMic("", 16000, frames)
+			if err != nil {
+				t.Fatalf("NewMic: %v", err)
+			}
+			t.Cleanup(func() { _ = mic.Close() })
+			if err := mic.Start(); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			first := streamBuffers(t, mic, 2)
+			time.Sleep(gap)
+			// Open starts the capture stream again: its frames start again
+			// from the open, and those of the gap are lost.
+			if err := mic.Open(); err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			second := streamBuffers(t, mic, 2)
+			last := first[len(first)-1]
+			// The control: held to the last buffer before the reopen, the
+			// first after it would be timed more than near early.
+			if after := capture.Captured(frames).Sub(last); after < 250*time.Millisecond+gap/2 {
+				t.Fatalf("control: the first buffer after the reopen was captured %v after the time of the last before it, want more than a buffer's length and half the gap of %v", after, gap)
+			}
+			var offs []time.Duration
+			for i, at := range second {
+				captured := capture.Captured((i + 1) * frames)
+				off := at.Sub(captured)
+				offs = append(offs, off.Round(10*time.Microsecond))
+				if at.IsZero() || off < 0 || off > near {
+					t.Errorf("buffer %d after the reopen timed %v after its last frame was captured, want 0 to %v (the last buffer before the reopen was timed %v before that capture)", i, off, near, captured.Sub(last))
+				}
+			}
+			t.Logf("each buffer after the reopen timed after its last frame was captured by %v", offs)
+		})
 	}
 }
