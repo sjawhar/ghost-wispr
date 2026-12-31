@@ -80,8 +80,12 @@ func (m *Manager) MeetingPhase() (sessionID string, phase Phase) {
 // phaseLocked is the current meeting's phase. m.mu is held. An end under way
 // comes first: it holds the session whether or not it has sealed it, and a
 // start cannot be under way while an end is (claimSessionLocked waits for
-// one, and an end claims only a current session).
+// one, and an end claims only a current session). A test may set the phase
+// it reports (phaseOverride), to reach a phase no state of the manager gives.
 func (m *Manager) phaseLocked() Phase {
+	if m.phaseOverride != nil {
+		return *m.phaseOverride
+	}
 	switch {
 	case m.currentSessionID == "":
 		return PhaseNone
