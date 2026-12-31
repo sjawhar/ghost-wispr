@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"runtime/trace"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -21,8 +22,8 @@ import (
 // goroutine that allocates during a collection's mark phase is made to help
 // mark and to wait for the phase to end, so a mixer that allocates can stall
 // for as long as the collector takes. It counts, by stack, what the non-test
-// code of this package allocated in 100 turns of 20 ms (the memory profile at
-// rate 1), so another test's goroutine cannot pass or fail it.
+// code of this package allocated in 100 turns of 20 ms with no speech event
+// (steadyAllocations), so another test's goroutine cannot pass or fail it.
 func TestTheMixerAndWriteAllocateNothing(t *testing.T) {
 	defer func(rate int) { runtime.MemProfileRate = rate }(runtime.MemProfileRate)
 	runtime.MemProfileRate = 1
@@ -50,21 +51,11 @@ func TestTheMixerAndWriteAllocateNothing(t *testing.T) {
 		for range 50 { // the buffers grow to their size
 			turn()
 		}
-		before := allocationsHere()
-		for range 100 {
-			turn()
-		}
-		after := allocationsHere()
+		sites := steadyAllocations(t, out, turn)
 		if traced {
 			trace.Stop()
 		}
 		_ = out.Close()
-		var sites []string
-		for stack, n := range after {
-			if d := n - before[stack]; d > 0 {
-				sites = append(sites, fmt.Sprintf("%d at %s", d, stack))
-			}
-		}
 		if len(sites) > 0 {
 			t.Errorf("with a trace running %t, the Output allocated in 100 turns of 20 ms of speech and chime: %q", traced, sites)
 		}
@@ -77,10 +68,10 @@ func TestTheMixerAndWriteAllocateNothing(t *testing.T) {
 // and then under speech at 24 kHz and a chime at 48 kHz that duck it. Like
 // TestTheMixerAndWriteAllocateNothing, it counts by stack what the non-test
 // code of this package allocated, the call's jitter buffer, drift control
-// and resampler below it included, in 100 turns of each. Each is counted on
-// its own, after its warm-up, so that no speech of the voice or the chime
-// starts or ends while it counts: the Output's events come once a speech,
-// not once a frame, and that test counts none either.
+// and resampler below it included, in 100 turns of each with no speech
+// event (steadyAllocations). Each is counted on its own, after its warm-up,
+// so that no speech of the voice or the chime starts or ends while it
+// counts.
 func TestCallInputMixesWithoutAllocating(t *testing.T) {
 	defer func(rate int) { runtime.MemProfileRate = rate }(runtime.MemProfileRate)
 	runtime.MemProfileRate = 1
@@ -128,15 +119,8 @@ func TestCallInputMixesWithoutAllocating(t *testing.T) {
 		for range 50 { // the buffers grow to their size
 			phase.turn()
 		}
-		before := allocationsHere()
-		for range 100 {
-			phase.turn()
-		}
-		after := allocationsHere()
-		for stack, n := range after {
-			if d := n - before[stack]; d > 0 {
-				sites = append(sites, fmt.Sprintf("%s: %d at %s", phase.name, d, stack))
-			}
+		for _, site := range steadyAllocations(t, out, phase.turn) {
+			sites = append(sites, phase.name+": "+site)
 		}
 	}
 	if st := c.Stats(); st.Played == 0 {
@@ -147,10 +131,55 @@ func TestCallInputMixesWithoutAllocating(t *testing.T) {
 	}
 }
 
+// steadyTries is how many counts of 100 turns steadyAllocations makes, at
+// most, to find one with no speech event.
+const steadyTries = 5
+
+// steadyAllocations gives, as allocationsHere counts them, the stacks of the
+// non-test code of this package that allocated in 100 turns, and how many
+// objects each allocated. The Output's speech and audible events come once a
+// speech, not once a frame, and their queue is new for each delivery: in
+// steady state no speech starts or ends. One does only if the test's writer
+// fell behind the stream and an input ran dry, as on a busy host; such a count
+// is not of the steady state, so steadyAllocations counts 100 turns again. It
+// fails the test if each of steadyTries counts had an event.
+func steadyAllocations(t *testing.T, out *Output, turn func()) (sites []string) {
+	t.Helper()
+	var events atomic.Int64
+	defer out.OnSpeech(func(SpeechEvent) { events.Add(1) })()
+	defer out.OnAudible(func(AudibleEvent) { events.Add(1) })()
+	for try := 1; ; try++ {
+		out.FlushSpeech()
+		events.Store(0)
+		before := allocationsHere()
+		for range 100 {
+			turn()
+		}
+		after := allocationsHere()
+		out.FlushSpeech() // an event queued in the turns is now counted
+		if n := events.Load(); n > 0 {
+			if try < steadyTries {
+				continue
+			}
+			t.Errorf("each of %d counts of 100 turns had a speech or audible event, %d in the last: the writer fell behind the stream each time, or the Output makes events in steady state", steadyTries, n)
+			return nil
+		}
+		for stack, n := range after {
+			if d := n - before[stack]; d > 0 {
+				sites = append(sites, fmt.Sprintf("%d at %s", d, stack))
+			}
+		}
+		return sites
+	}
+}
+
 // allocationsHere counts, by stack, the objects allocated so far from the
-// non-test code of this package (the memory profile). It leaves out the
-// runtime's own cache of records for waiting goroutines (sudogs), which a
-// select fills now and then.
+// non-test code of this package (the memory profile). It leaves out two
+// caches of the runtime's own: the records for waiting goroutines (sudogs),
+// which a select fills now and then, and the timer a goroutine gets at its
+// first time.Sleep. The mixer's pacer sleeps only once the mixer is ahead of
+// the stream, so a mixer that a busy host keeps behind through the warm-up
+// gets its timer while the test counts.
 func allocationsHere() map[string]int64 {
 	runtime.GC()
 	runtime.GC() // the profile can be two collections old
@@ -161,11 +190,11 @@ func allocationsHere() map[string]int64 {
 	for i := range recs[:n] {
 		r := &recs[i]
 		var stack []string
-		ours, sudog := false, false
+		ours, runtimeCache := false, false
 		frames := runtime.CallersFrames(r.Stack())
 		for {
 			f, more := frames.Next()
-			sudog = sudog || f.Function == "runtime.acquireSudog"
+			runtimeCache = runtimeCache || f.Function == "runtime.acquireSudog" || f.Function == "time.Sleep"
 			if filepath.Base(filepath.Dir(f.File)) == "audio" && !strings.HasSuffix(f.File, "_test.go") {
 				ours = true
 				stack = append(stack, fmt.Sprintf("%s:%d", filepath.Base(f.File), f.Line))
@@ -174,7 +203,7 @@ func allocationsHere() map[string]int64 {
 				break
 			}
 		}
-		if ours && !sudog {
+		if ours && !runtimeCache {
 			counts[strings.Join(stack, " < ")] += r.AllocObjects
 		}
 	}
