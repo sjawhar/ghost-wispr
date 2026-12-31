@@ -125,8 +125,12 @@ func TestAWriteUnderARefusingParentHasNoParentAndNamesIt(t *testing.T) {
 	store := &actStore{}
 	s := New(&Config{Writer: w, Store: store})
 	runAct(t, s, "file_issue", `{"project":"TEST","title":"work","body":"details","parent":"TEST-2","requester":"Ben"}`, 1)
-	if len(w.issues) != 2 || w.issues[0].Parent != "TEST-2" || w.issues[1].Parent != "" || !strings.HasPrefix(w.issues[1].Body, "details\n\nRequested parent: TEST-2\n\n") {
+	if len(w.issues) != 2 || w.issues[0].Parent != "TEST-2" || w.issues[1].Parent != "" {
 		t.Fatalf("issues: %+v", w.issues)
+	}
+	// The room's words come first, and the paragraph after them names the parent.
+	if paragraphs := strings.Split(w.issues[1].Body, "\n\n"); len(paragraphs) != 3 || paragraphs[0] != "details" || !strings.Contains(paragraphs[1], "TEST-2") {
+		t.Fatalf("description: %q", w.issues[1].Body)
 	}
 }
 

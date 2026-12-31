@@ -2383,8 +2383,9 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    leaves such an act: its `FAIL` line names it and says how to take it back. A call that the unit
    refused, or cancelled before it sent anything, is a `NOTE` line and no filing. A `FAIL` line names each
    issue it could not close, and tells you where to look when a call ended without one. If the exit
-   cannot read the record, it keeps the session and prints how to finish by hand. It first gives a
-   call that is still out about a minute to settle, and ignores Ctrl-C while it does.
+   cannot read the record at the end, it goes by the last one it read, keeps the session and prints how
+   to finish by hand. It first gives a call that is still out about a minute to settle, and ignores
+   Ctrl-C while it does.
 4. Whatever the result, and on Ctrl-C, it pauses capture, stops the service, writes `.env` back
    byte for byte and the saved capture state it read, starts the service and checks it reads paused.
    With `--unit` ("Run a pull request's build") it does none of that: it puts capture back through
