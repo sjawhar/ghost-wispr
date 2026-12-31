@@ -68,18 +68,19 @@ func (c *fakeConv) call(id, name, args string) {
 }
 
 // hear has Sami say text as one whole turn: the engine reports that he
-// began to speak, then his words.
+// began to speak, at the time it stamps, then his words.
 func (c *fakeConv) hear(text string) {
-	c.events <- voice.TalkEvent{Kind: voice.UserSpeechStarted}
+	c.events <- voice.TalkEvent{Kind: voice.UserSpeechStarted, At: time.Now()}
 	c.events <- voice.TalkEvent{Kind: voice.Heard, Text: text}
 }
 
 // say gives the call a speech of the voice in one fragment, and its
-// delivery: Sami heard it to its end (confirmed), or not.
+// delivery, at the time the engine stamps: Sami heard it to its end
+// (confirmed), or not.
 func (c *fakeConv) say(speech uint64, text string, outcome voice.Outcome) {
 	frag := fmt.Sprint("f", speech)
 	c.events <- voice.TalkEvent{Kind: voice.Said, Speech: speech, Fragment: frag, Text: text}
-	c.events <- voice.TalkEvent{Kind: voice.Delivered, Speech: speech, Fragments: []string{frag}, Outcome: outcome}
+	c.events <- voice.TalkEvent{Kind: voice.Delivered, Speech: speech, Fragments: []string{frag}, Outcome: outcome, At: time.Now()}
 }
 
 func (c *fakeConv) answer(t *testing.T, id string) tools.Result {

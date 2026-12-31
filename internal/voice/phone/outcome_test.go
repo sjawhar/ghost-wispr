@@ -30,6 +30,7 @@ func outLines() []string {
 		"Not sent: the ask changed.", "Not sent: the ask is closed.", "Not sent: the voice stopped before the undo time ended.",
 		"Not sent: it was refused.", "Not sent: the call ended first.", "Maybe not sent. Check it in Dispatch.", "Not sent.",
 		"Message kept, not delivered yet.", "While you were away:",
+		"Say yes again to send it.", "Say yes again to delete it.", "Say yes again to withdraw it.",
 	}
 }
 

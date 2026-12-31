@@ -146,6 +146,9 @@ func testFunctionsMode(t *testing.T, h http.Handler, mode PostMode, wait time.Du
 		t.Fatal(err)
 	}
 	f := NewFunctions(FunctionsConfig{Dispatch: NewDispatch(srv.URL, "token", nil), Audit: audit, QueueWait: wait, Mode: mode, Outcomes: testOutcomes(), Logf: t.Logf})
+	// These tests say yes right after a proposal ends: the round 7 tests
+	// keep the real onsetWindow (outFunctions).
+	f.onsetWait = 0
 	t.Cleanup(f.Close)
 	return f
 }
@@ -216,9 +219,9 @@ func propYes(t *testing.T, f *Functions, r tools.Result) {
 	t.Helper()
 	id := actOf(r)
 	now := time.Now()
-	later := now.Add(time.Millisecond)
+	later := now.Add(f.onsetWait + time.Millisecond)
 	f.proposalHeard("", id, now, 0, 0, false)
-	if _, committed := f.replyTo("", id, "Yes.", later, later, true, false); committed == "" {
+	if out := f.replyTo("", id, "Yes.", later, later, true, false); out.committed == "" {
 		t.Fatalf("a yes to the heard proposal %q committed nothing: %s", id, r.Output)
 	}
 }
@@ -331,7 +334,7 @@ func TestAYesBeforeTheProposalsEndIsHeardCommitsNothing(t *testing.T) {
 		conv.events <- voice.TalkEvent{Kind: voice.Said, Speech: 1, Fragment: frag, Text: text}
 	}
 	confirmed := func(conv *fakeConv, frag string) {
-		conv.events <- voice.TalkEvent{Kind: voice.Delivered, Speech: 1, Fragments: []string{frag}, Outcome: voice.OutcomeConfirmed}
+		conv.events <- voice.TalkEvent{Kind: voice.Delivered, Speech: 1, Fragments: []string{frag}, Outcome: voice.OutcomeConfirmed, At: time.Now()}
 	}
 	committed := func(t *testing.T, s *propStandIn) {
 		t.Helper()
@@ -766,7 +769,7 @@ func TestAYesTheVoiceSaidNeverCommitsAProposal(t *testing.T) {
 		frag := fmt.Sprint("p", speech)
 		conv.events <- voice.TalkEvent{Kind: voice.SpeechStarted, Speech: speech}
 		conv.events <- voice.TalkEvent{Kind: voice.Said, Speech: speech, Fragment: frag, Text: text}
-		conv.events <- voice.TalkEvent{Kind: voice.Delivered, Speech: speech, Fragments: []string{frag}, Outcome: voice.OutcomeConfirmed}
+		conv.events <- voice.TalkEvent{Kind: voice.Delivered, Speech: speech, Fragments: []string{frag}, Outcome: voice.OutcomeConfirmed, At: time.Now()}
 		conv.events <- voice.TalkEvent{Kind: voice.SpeechEnded, Speech: speech}
 	}
 	t.Run("the voice said yes", func(t *testing.T) {
