@@ -19,6 +19,12 @@ type envoyLifetime struct {
 	deliver func(context.Context, *envoy.Message) error
 	// opener opens the session; its zero value opens it on Envoy.
 	opener envoyOpener
+	// openedHooks run each time the unit's Envoy session opens, once the
+	// session can be reached (current). Each hook is told the run's
+	// generation. No hook may block. Every hook is added before the
+	// lifetime first follows voice.enabled (startJoinedAgents, then
+	// followVoiceEnabled in main), so the runs only read the list.
+	openedHooks []func(generation uint64)
 
 	// State operations serialize across runs, without holding mu while a store
 	// operation is blocked. A canceled run cannot write after a newer run.
@@ -26,15 +32,32 @@ type envoyLifetime struct {
 
 	mu       sync.Mutex
 	run      *envoyRun
+	runs     uint64 // the generation the last run got
 	enabled  bool
 	closed   bool
 	stopping sync.WaitGroup
 }
 
 type envoyRun struct {
-	cancel  context.CancelFunc
-	ready   chan func(context.Context)
-	session envoySession // guarded by envoyLifetime.mu
+	cancel context.CancelFunc
+	ready  chan func(context.Context)
+	// generation names this run among the lifetime's, so a hook tells its
+	// own run's open from a run it has left behind.
+	generation uint64
+	session    envoySession // guarded by envoyLifetime.mu
+}
+
+// whenOpened adds a hook that the open of each later run runs. It is called
+// before the lifetime first follows voice.enabled.
+func (l *envoyLifetime) whenOpened(hook func(generation uint64)) {
+	l.openedHooks = append(l.openedHooks, hook)
+}
+
+// runHooks runs the open hooks for run generation.
+func (l *envoyLifetime) runHooks(generation uint64) {
+	for _, hook := range l.openedHooks {
+		hook(generation)
+	}
 }
 
 type lifetimeState struct {
@@ -100,7 +123,8 @@ func (l *envoyLifetime) followEnabled(on bool) {
 	l.enabled = on
 	if on {
 		ctx, cancel := context.WithCancel(l.ctx)
-		run := &envoyRun{cancel: cancel, ready: make(chan func(context.Context), 1)}
+		l.runs++
+		run := &envoyRun{cancel: cancel, ready: make(chan func(context.Context), 1), generation: l.runs}
 		l.run = run
 		go l.start(ctx, run)
 		l.mu.Unlock()
@@ -158,6 +182,7 @@ func (l *envoyLifetime) start(ctx context.Context, run *envoyRun) {
 		}
 		run.session = session
 		l.mu.Unlock()
+		l.runHooks(run.generation)
 	})
 	if err != nil {
 		l.logger.Warn("envoy: cannot start session", "error", err)

@@ -1,7 +1,6 @@
 package voice
 
 import (
-	"context"
 	"slices"
 	"testing"
 	"time"
@@ -20,9 +19,10 @@ import (
 // it to the meeting that ends. Two ways make one at or after the meeting's
 // start: the start's preroll dates the meeting back before the JOIN (5 s,
 // and more while a hold keeps the first words), and a JOIN that comes while
-// the start is under way. No round binds it before the end, since the
-// meeting is shorter than an interval. The second JOIN comes in the moment
-// after the claim, before the close time is stored.
+// the start is under way. No round binds it before the end: no event checks
+// a1 while m1 records, as when no flush stores m1's lines before the end, or
+// the unit's Envoy session is closed until it. The second JOIN comes in the
+// moment after the claim, before the close time is stored.
 //
 // The control is a waiting join made before the meeting's start, which the
 // JOIN bound to the ending meeting before this test was written.
@@ -148,7 +148,8 @@ func TestAJoinWhileAnEndIsUnderWayListensToTheNextMeeting(t *testing.T) {
 			}
 			rig.seal("sess-1")
 			rig.pause()
-			rig.roster.SessionEnded(context.Background(), "sess-1")
+			rig.roster.SessionEnded("sess-1")
+			rig.settled()
 
 			stored1 := rig.envoy.to("agent-1")
 			if len(stored1) != 2 || stored1[1].field("ended") != "true" || stored1[1].number(t, "to_ms") != last {

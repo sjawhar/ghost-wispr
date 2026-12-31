@@ -3544,8 +3544,11 @@ def echo_api(method, path, body, answer):
     return answer(405, {"error": "method not allowed"})
 
 
-# How many reads of the page give an agent an empty title in join-late-title before the round that
-# fills it: the registry read at its JOIN did not answer in its 5 s. It is counted in reads, not in
+# How many reads of the page give an agent an empty title in join-late-title. The JOIN reads the
+# agent's title from Envoy's registry (lookupTitle), and here that read did not answer in its 5 s.
+# Each page read reads the registry state of each open join too, and here the first
+# TITLE_LATE_READS of them do not answer either, so the page lists the join as the table holds it;
+# the next page read whose registry read answers fills the title. It is counted in reads, not in
 # milliseconds, so the step meets the same page on a fast machine and a loaded one.
 TITLE_LATE_READS = 3
 
@@ -3576,8 +3579,8 @@ def join_api(method, path, answer):
     until and reader, as a pointer names them), the agents the page lists, and "Delete text" on one
     line. join-no-route: a build with no joined-agents route, which answers 404. join-no-title: the
     page lists each agent with an empty title, which names nobody. join-late-title: the page lists
-    it with an empty title until a round fills it, as a unit whose registry read did not answer at
-    the JOIN does. join-delete-drops-line: "Delete text" removes the line instead of blanking its
+    it with an empty title until a page read's registry read answers and fills it, as a unit whose
+    registry read did not answer at the JOIN does. join-delete-drops-line: "Delete text" removes the line instead of blanking its
     words. A read of all of a session's lines, with no range, logs how many it gave in
     line-counts.log, from which the checks take how many lines the unit stored between two such
     reads of the step."""
@@ -8136,9 +8139,10 @@ printf 'NOTE: %d cases decided against the answer'"'"'s first_audio\n' "$first_a
 # join-refined-early is the one case the step cannot answer: the replacement of the meeting's lines
 # and their times lands before it reads them, so the times the last pointer named are gone and the
 # step reports UNKNOWN rather than judging a unit on times that moved. join-late-title must pass: a
-# unit whose registry read did not answer at the JOIN fills the title in a later round, and the
-# step waits for it as it waits for the row. join-round-at-press must pass too: the unit's round
-# runs on its own interval, so one fires while a person walks to the power button. The person of
+# unit whose registry read did not answer at the JOIN fills the title at a later page read, whose own
+# registry read answers, and the step waits for it as it waits for the row. join-round-at-press must
+# pass too: the unit's round runs whenever the meeting stores a line and the agent's interval has
+# ended, so one fires while a person walks to the power button. The person of
 # join-round-at-press takes slow_person_s to reach the button, longer than the fake's interval, so
 # the step is run once with a gap of a person's own length. join-leave-slow is UNKNOWN: the unit
 # records A's LEAVE more than half an interval after A's pointer arrived, so a round may have
@@ -8441,8 +8445,8 @@ check_agent_join_cases() {
   expect_line join-refined-early 'have already been replaced (refinement_status completed)'
   expect_no_line join-refined-early "PASS: agent-join: B's last pointer ends at "
   expect_no_line join-refined-early 'FAIL: agent-join:'
-  # A unit that fills an agent's title a round after its JOIN, which the registry read at the JOIN
-  # did not answer in time for: the step waits for the title, and the whole run passes.
+  # A unit that fills an agent's title at a page read after its JOIN, whose registry read at the JOIN
+  # did not answer in time: the step waits for the title, and the whole run passes.
   expect_rc join-late-title 0
   expect_line join-late-title 'PASS: agent-join: the page of recorder session echo-1 lists A (probe-session-1) as "Ghost Wispr test agent"'
   expect_line join-late-title 'PASS: agent-join: the page of recorder session echo-1 lists B (probe-session-2) as "Ghost Wispr test agent"'

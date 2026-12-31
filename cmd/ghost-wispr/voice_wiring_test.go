@@ -487,7 +487,7 @@ func (s failingJoinedStore) JoinedAgentsOf(string) ([]storage.JoinedAgent, error
 func TestTheMeetingsAgentsReportAReadTheUnitCouldNotMake(t *testing.T) {
 	broken := errors.New("the database is locked")
 
-	agents, err := joinedAgentsOf(failingJoinedStore{err: broken})("sess-1")
+	agents, err := joinedAgentsOf(failingJoinedStore{err: broken}, nil)(context.Background(), "sess-1")
 
 	if !errors.Is(err, broken) {
 		t.Fatalf("a failed read gave the error %v, want the store's own", err)

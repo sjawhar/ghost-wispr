@@ -422,9 +422,14 @@ func startJoinedUnit(t *testing.T, cfg joinedUnitConfig) *joinedUnit {
 			return envoy.OpenSession(ctx, l, &local)
 		}}}
 	t.Cleanup(func() { u.envoy.Stop(context.Background()) })
-	followVoiceEnabled(u.link, u.envoy)(&unit)
 	agents := newUnitAgents(&unit, u.envoy, discardLogger)
+	// main builds the roster before the lifetime first follows
+	// voice.enabled, which is when the lifetime's open hooks must all be
+	// added, and makes the voice's link carry each session end and delete
+	// to it.
 	joined := startJoinedAgents(u.manager, store, agents, &unit, u.envoy, nil, nil)
+	u.link.setRoster(joined)
+	followVoiceEnabled(u.link, u.envoy)(&unit)
 	t.Cleanup(func() {
 		stop, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -681,6 +686,9 @@ func TestTheUnitRigInjectsEveryFaultItOffers(t *testing.T) {
 		u.say(t, "the keep is quiet")
 		u.waitSends(t, "agent-1", 1)
 		hub.gone("agent-1", time.Now().Add(-3*time.Hour))
+		// No timer runs rounds: the next line's store is the event of the
+		// round whose registry read finds the agent gone.
+		u.say(t, "the keep is still quiet")
 		waitForRig(t, "the join of the agent that is gone ended", func() bool { return u.row(t, "agent-1").Agent == "" })
 		if r := u.listed(t, id, "agent-1"); r.LeaveReason != storage.LeaveSessionGone {
 			t.Errorf("the join ended with %q, want %q", r.LeaveReason, storage.LeaveSessionGone)
@@ -752,9 +760,24 @@ func TestTheUnitRigInjectsEveryFaultItOffers(t *testing.T) {
 			s, err := u.store.GetSession(id)
 			return err == nil && s.RefinementStatus == storage.RefinementCompleted
 		})
-		last := u.waitSends(t, "agent-1", 1)[0]
-		if last.field("session") != id || last.field("ended") != "true" || last.num("lines") != 1 {
-			t.Errorf("the last pointer names session %s, ended %s, %s lines; want %s, true, 1", last.field("session"), last.field("ended"), last.field("lines"), id)
+		// The line's store is an event of its own, so a live pointer may go
+		// before the end, and the last pointer then names what is left: the
+		// meeting's pointers name its 1 line once between them, the last
+		// one ending it, whatever the refinement did to the line after.
+		waitForRig(t, "the last pointer of the meeting", func() bool {
+			sends := u.hub.to("agent-1")
+			return len(sends) > 0 && sends[len(sends)-1].done && sends[len(sends)-1].field("ended") == "true"
+		})
+		named := 0
+		var ofMeeting []string
+		for _, s := range u.hub.to("agent-1") {
+			if s.field("session") == id {
+				named += int(s.num("lines"))
+				ofMeeting = append(ofMeeting, s.text)
+			}
+		}
+		if last := u.hub.to("agent-1"); last[len(last)-1].field("session") != id || named != 1 {
+			t.Errorf("the pointers of %s name %d lines between them, and the last ends %s; want 1 line, and the last to end %s:\n%s", id, named, last[len(last)-1].field("session"), id, strings.Join(ofMeeting, "\n---\n"))
 		}
 		for _, s := range u.hub.to("agent-1") {
 			if s.field("session") == test {

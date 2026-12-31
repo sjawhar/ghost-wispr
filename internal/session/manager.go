@@ -40,6 +40,7 @@ type Manager struct {
 	sessionSealed      func(sessionID string) error // SetSessionSealedHook; called concurrently, also for one session
 	sessionEnded       func(sessionID string)
 	sessionStarted     func(sessionID string, seq uint64)
+	linesStored        func(sessionID string) // SetLinesStoredHook; read under mu
 
 	mu                             sync.Mutex
 	currentSessionID               string
@@ -513,6 +514,7 @@ func (m *Manager) flushBuffer() error {
 		m.endsDone.Broadcast()
 		m.mu.Unlock()
 	}()
+	linesStored := m.linesStored
 	sessionID, err := m.claimSessionLocked(time.Now().UTC())
 	if err != nil {
 		if errors.Is(err, ErrCapturePaused) {
@@ -524,6 +526,14 @@ func (m *Manager) flushBuffer() error {
 		return err
 	}
 
+	// Each flush that stored a line, also one whose later line the store
+	// refused, tells the lines-stored hook once, after its last store.
+	stored := 0
+	defer func() {
+		if stored > 0 && linesStored != nil {
+			linesStored(sessionID)
+		}
+	}()
 	for i := range segments {
 		// The stamp counts as pending from the moment it is taken until the
 		// store has it: a reader that caps its range below the oldest pending
@@ -535,6 +545,7 @@ func (m *Manager) flushBuffer() error {
 		if err != nil {
 			return fmt.Errorf("append segment: %w", err)
 		}
+		stored++
 
 		if m.hub != nil {
 			m.hub.BroadcastLiveTranscript(sessionID, segments[i])
@@ -1895,6 +1906,18 @@ func (m *Manager) SetSessionEndedHook(hook func(sessionID string)) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.sessionEnded = hook
+}
+
+// SetLinesStoredHook sets what runs each time a flush has stored lines of a
+// session, with that session's id, once for the flush and after its last
+// store: the roster of joined agents sends each agent of that meeting its
+// pointer (voice.JoinedAgents.LinesStored). It runs on the flush's own
+// goroutine, as work a session's end waits for, so it must return at once
+// and take no lock of the manager's.
+func (m *Manager) SetLinesStoredHook(hook func(sessionID string)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.linesStored = hook
 }
 
 // SetSessionStartedHook sets what runs, in its own goroutine, each time a

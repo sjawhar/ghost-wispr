@@ -32,10 +32,9 @@ func TestAnAgentsSendsShareItsRoundDeadlineWithItsRegistryRead(t *testing.T) {
 	u.record(t)
 	u.tell(t, "agent-1", "JOIN")
 	hub.delays(readWait, storeWait)
-	// The line is said once a round has read the registry slowly, so no
-	// round whose read was quick before the delay began sends it: every
-	// round from then on reads for 10 s first.
-	waitForRig(t, "a registry read the listener held 10 s", func() bool { return hub.longestRead() >= readWait })
+	// The JOIN's own check found nothing owed and read no registry; the
+	// line's store is the event of the agent's first round, so that round
+	// reads for 10 s first.
 	u.say(t, "the moat is dry")
 
 	first := u.waitSends(t, "agent-1", 1)[0]

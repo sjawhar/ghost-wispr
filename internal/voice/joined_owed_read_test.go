@@ -9,7 +9,7 @@ import (
 )
 
 // owedReadFails fails the one read of the joins owed a last pointer that
-// follows a read of the meeting it names: a sender reads the meeting of a
+// follows a read of the meeting it names: a round reads the meeting of a
 // last pointer (meetingDeleted) just before it writes that pointer's
 // flight, and the write first reads the joins owed a last pointer
 // (beginFlight, owesPointerLocked).
@@ -41,7 +41,8 @@ func (s *owedReadFails) JoinedAgentsOwedAPointer() ([]storage.JoinedAgent, error
 // before that resend. Spec v17: after an answer that is not 200, the unit
 // sends the pointer again under the same key, before any newer pointer to
 // that agent. A failed read says nothing of the row, so the resend and the
-// pointers behind it wait for the next sender, which sends them in order.
+// pointers behind it wait for the agent's next round, which sends them in
+// order.
 //
 // The meeting's last pointer went out and its answer was lost, so its flight
 // stays on the row; the agent then joins the next meeting, whose line makes

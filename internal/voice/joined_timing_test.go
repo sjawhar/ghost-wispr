@@ -200,7 +200,7 @@ func TestARoundWritesEachAgentsPointerRoundLine(t *testing.T) {
 			rig.roster.cfg.Timing = log.write
 
 			before := monoclock.Read()
-			inBubble(t, rig.round)
+			inBubble(t, rig.roster, rig.round)
 			after := monoclock.Read()
 
 			if len(rig.envoy.to("a1")) != 1 {
@@ -263,49 +263,76 @@ func TestTheLineIsStampedWhereTheAgentsRoundEnds(t *testing.T) {
 }
 
 // TestEveryAgentsRoundWritesALine fails if an agent's round that sent
-// nothing writes no line: one line per agent per round, pointers 0 when
-// none went. The agents here are one with nothing new to hear, one Envoy
-// reports gone, and one that gets its pointer, which is the control.
+// nothing writes no line, or if an agent that gets no round writes one: one
+// line per round, written where the round ends, pointers 0 when none went.
+// The agents here are one with nothing new to hear, which is owed nothing
+// and so gets no round, no registry read and no line; one that joins while
+// Envoy reports it gone, whose JOIN starts a round that sends nothing; and
+// one whose JOIN starts the round that sends it the meeting so far, which
+// is the control. A check of every agent after them (round) runs no round
+// and writes no line, since none is owed a pointer.
 func TestEveryAgentsRoundWritesALine(t *testing.T) {
 	runParallel(t)
 	rig := newJoinRig(t, "")
 	rig.record("m1")
 	rig.join("quiet")
-	rig.join("gone")
 	rig.say("m1", "one")
 	rig.round()
-	rig.join("heard")
 	stopped := rig.clock.Now()
 	rig.clock.Advance(2 * time.Hour)
-	rig.envoy.gone("gone", stopped)
 	log := &timingLog{}
 	rig.roster.cfg.Timing = log.write
+	readsOf := func(agent string) (n int) {
+		rig.envoy.mu.Lock()
+		defer rig.envoy.mu.Unlock()
+		for _, read := range rig.envoy.reads {
+			if read == agent {
+				n++
+			}
+		}
+		return n
+	}
+	quiet := readsOf("quiet")
 
+	rig.join("heard")
+	rig.envoy.gone("gone", stopped)
+	if err := rig.roster.deliver(context.Background(), joinText, "gone", storage.MessageOrder{}); err != nil {
+		t.Fatalf("JOIN from gone: %v", err)
+	}
+	rig.settled()
 	rig.round()
 
 	pointers := map[string]int64{}
 	for _, line := range log.all(t) {
 		agent := fmt.Sprint(line.kv["agent"])
 		if _, twice := pointers[agent]; twice {
-			t.Errorf("the round wrote two lines for %s", agent)
+			t.Errorf("the rounds wrote two lines for %s", agent)
 		}
 		pointers[agent] = line.number(t, "pointers")
 		if line.sessionID != "m1" {
 			t.Errorf("the line of %s names the meeting %q, want m1, which the round read as recording", agent, line.sessionID)
 		}
 	}
-	if want := map[string]int64{"quiet": 0, "gone": 0, "heard": 1}; fmt.Sprint(pointers) != fmt.Sprint(want) {
-		t.Errorf("the round's lines count the pointers %v, want %v", pointers, want)
+	if want := map[string]int64{"gone": 0, "heard": 1}; fmt.Sprint(pointers) != fmt.Sprint(want) {
+		t.Errorf("the rounds' lines count the pointers %v, want %v: quiet is owed nothing, so it gets no round and no line", pointers, want)
+	}
+	if read := readsOf("quiet") - quiet; read != 0 {
+		t.Errorf("the registry was read %d times for quiet, which is owed nothing, want none", read)
+	}
+	if stored := rig.envoy.to("gone"); len(stored) != 0 {
+		t.Errorf("control: Envoy stored %d pointers for gone, which Envoy reports gone, want none:\n%s", len(stored), pointersOf(stored))
 	}
 }
 
-// TestTheEndHooksSenderWritesALine fails if the end hook's sender, which can
-// be what sends a meeting's last pointer, writes no pointer_round line for
-// the agent it sends to: with none, the journal would not show the sender
-// of that last pointer or what it waited on.
-// The hook reads no registry, so registry_ms is 0, and the line names the
-// meeting whose end ran it.
-func TestTheEndHooksSenderWritesALine(t *testing.T) {
+// TestTheRoundAnEndStartsWritesALine fails if the round a meeting's end
+// starts (SessionEnded), which is what sends that meeting's last pointer,
+// writes no pointer_round line for the agent it sends to, or a line that
+// says falsely where its time went: with none, the journal would not show
+// the round that sent the last pointer or what it waited on. The round reads
+// the registry, 1 s here, and Envoy takes 2 s to store the last pointer. The
+// line names the meeting the round read as recording, and none records once
+// the meeting has ended.
+func TestTheRoundAnEndStartsWritesALine(t *testing.T) {
 	runParallel(t)
 	rig := newJoinRig(t, "")
 	rig.record("m1")
@@ -315,84 +342,28 @@ func TestTheEndHooksSenderWritesALine(t *testing.T) {
 	rig.say("m1", "two")
 	rig.endWrite("m1")
 	hub := newBudgetEnvoy(rig)
+	hub.readTakes("a1", time.Second)
 	hub.storeTakes("a1", 2*time.Second)
 	rig.roster.cfg.Envoy = hub
 	log := &timingLog{}
 	rig.roster.cfg.Timing = log.write
 
-	inBubble(t, func() { rig.roster.SessionEnded(context.Background(), "m1") })
+	inBubble(t, rig.roster, func() {
+		rig.roster.SessionEnded("m1")
+		rig.settled()
+	})
 
 	stored := rig.envoy.to("a1")
 	if len(stored) != 2 || stored[1].field("ended") != "true" {
-		t.Fatalf("control: Envoy stored %d pointers for a1, want the live one and the hook's last pointer:\n%s", len(stored), pointersOf(stored))
+		t.Fatalf("control: Envoy stored %d pointers for a1, want the live one and the last pointer the end's round sent:\n%s", len(stored), pointersOf(stored))
 	}
 	line := log.only(t)
-	if line.sessionID != "m1" || line.kv["agent"] != "a1" || line.number(t, "pointers") != 1 {
-		t.Errorf("the hook's line is %+v, want m1's last pointer to a1", line)
+	if line.sessionID != "" || line.kv["agent"] != "a1" || line.number(t, "pointers") != 1 {
+		t.Errorf("the end's round wrote %+v, want a1's round with its 1 pointer, naming no meeting, since none records", line)
 	}
 	got := [3]int64{line.number(t, "registry_ms"), line.number(t, "sends_ms"), line.number(t, "round_ms")}
-	if want := [3]int64{0, 2000, 2000}; got != want {
-		t.Errorf("the hook's registry_ms, sends_ms and round_ms are %v, want %v", got, want)
-	}
-}
-
-// TestASendLockWaitShowsInRoundMsAlone fails if the wait for the agent's
-// send lock counts as a wait on Envoy. The end hook's sender holds the lock
-// while Envoy holds its last pointer for 20 s; the round for the same agent
-// waits on that lock, and when it gets it the pointer has landed, so the
-// round sends nothing. Its line shows the 20 s in round_ms and none of it in
-// sends_ms, and the hook's line shows the 20 s in its own sends_ms, where
-// Envoy spent it.
-func TestASendLockWaitShowsInRoundMsAlone(t *testing.T) {
-	runParallel(t)
-	rig := newJoinRig(t, "")
-	rig.record("m1")
-	rig.join("a1")
-	rig.say("m1", "one")
-	rig.round()
-	rig.say("m1", "two")
-	rig.endWrite("m1")
-	log := &timingLog{}
-	rig.roster.cfg.Timing = log.write
-
-	hookSend, hookRelease := rig.envoy.holdNextSendTo("a1")
-	hookDone := make(chan struct{})
-	go func() { defer close(hookDone); rig.roster.SessionEnded(context.Background(), "m1") }()
-	<-hookSend
-	read, readRelease := rig.envoy.holdNextLookupOf("a1")
-	roundDone := make(chan struct{})
-	go func() { defer close(roundDone); rig.round() }()
-	<-read
-	close(readRelease)
-	// The round goes on to the send lock the hook holds; nothing it does
-	// before it waits on the network. The hook's send cannot return before
-	// it is let go, so the round cannot get the lock before then either.
-	time.Sleep(100 * time.Millisecond)
-	rig.clock.Advance(20 * time.Second)
-	close(hookRelease)
-	<-hookDone
-	<-roundDone
-
-	lines := map[string]pointerRoundLine{}
-	for _, line := range log.all(t) {
-		if line.sessionID == "m1" && line.kv["agent"] == "a1" && line.number(t, "pointers") == 1 {
-			lines["hook"] = line
-		} else {
-			lines["round"] = line
-		}
-	}
-	if len(lines) != 2 || len(log.all(t)) != 2 {
-		t.Fatalf("control: the roster wrote %+v, want the hook's line with its last pointer and the round's line", log.all(t))
-	}
-	if hook := lines["hook"]; hook.number(t, "sends_ms") != 20000 {
-		t.Errorf("the hook's sends_ms is %d, want 20000: Envoy held its send 20 s", hook.number(t, "sends_ms"))
-	}
-	round := lines["round"]
-	if round.number(t, "pointers") != 0 || round.number(t, "round_ms") < 20000 {
-		t.Fatalf("control: the round's line is %+v, want no pointer and the 20 s it waited for the lock in round_ms", round)
-	}
-	if got := round.number(t, "sends_ms"); got != 0 {
-		t.Errorf("the round's sends_ms is %d, want 0: it waited on the hook's send lock, not on Envoy, and sent nothing", got)
+	if want := [3]int64{1000, 2000, 3000}; got != want {
+		t.Errorf("the end's round's registry_ms, sends_ms and round_ms are %v, want %v", got, want)
 	}
 }
 
@@ -412,7 +383,7 @@ func TestARefusedSendCountsNoPointer(t *testing.T) {
 	log := &timingLog{}
 	rig.roster.cfg.Timing = log.write
 
-	inBubble(t, rig.round)
+	inBubble(t, rig.roster, rig.round)
 
 	if sends := hub.sendsTo("a1"); len(sends) != 1 {
 		t.Fatalf("control: a1 got %d sends, want the one Envoy refuses", len(sends))

@@ -59,8 +59,8 @@ type joinEnvoy struct {
 	state     string
 	// answer, unless nil, is the hub's answer to the next sends: whether
 	// the hub stores the copy, what it answers and what the unit's client
-	// gives back. It is how a test plays one row of the answer map
-	// (/work/i3416/joinroster-private/r14-envoy-answer-map.md): a store
+	// gives back. It is how a test plays one row of the answer map, which
+	// the doc of JoinedAgents.send states: a store
 	// with an answer the unit cannot read is a 503 after the store, and a
 	// refusal stores nothing.
 	answer *hubAnswer
@@ -74,6 +74,9 @@ type joinEnvoy struct {
 	// lookups holds the registry read of one agent where it is, so a test
 	// can see what the rest of a round does while one read is out.
 	lookups map[string]sendHold
+	// reads are the agents whose registry state was read, one entry for
+	// each read, in order.
+	reads []string
 }
 
 // hubAnswer is one row of the answer map as the fake hub plays it: whether
@@ -154,6 +157,7 @@ func (e *joinEnvoy) fails(err error) {
 
 func (e *joinEnvoy) Lookup(ctx context.Context, id string) (envoy.SessionInfo, error) {
 	e.mu.Lock()
+	e.reads = append(e.reads, id)
 	held, holding := e.lookups[id]
 	if holding {
 		delete(e.lookups, id)
@@ -233,6 +237,21 @@ func (e *joinEnvoy) Send(_ context.Context, request *envoy.SendRequest) (envoy.S
 	return result, e.answer.err
 }
 
+// readCount is how many registry reads Envoy has answered or held, of any
+// agent.
+func (e *joinEnvoy) readCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.reads)
+}
+
+// allSends is how many sends Envoy has seen, to any agent, stored or not.
+func (e *joinEnvoy) allSends() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.sends)
+}
+
 // attempts are the sends made to agent, in order, stored or not.
 func (e *joinEnvoy) attempts(agent string) []sentPointer {
 	e.mu.Lock()
@@ -302,9 +321,6 @@ type joinRig struct {
 	clock  *fakeclock.Clock
 	holds  *joinAppends
 	roster *JoinedAgents
-	// loop is the id of the goroutine that runs the roster's loop (run),
-	// 0 before it starts.
-	loop atomic.Int64
 
 	mu      sync.Mutex
 	meeting string
@@ -381,6 +397,11 @@ func newJoinRig(t *testing.T, path string) *joinRig {
 		Clock:     rig.clock,
 		Logf:      t.Logf,
 	})
+	// The roster's rounds read the store: each must be over before the
+	// store closes, and none may start after (shutdown). A round still in
+	// flight then would read a closed store and log that through t.Logf,
+	// which panics the whole package once the test has returned.
+	t.Cleanup(rig.roster.shutdown)
 	return rig
 }
 
@@ -413,15 +434,18 @@ func (r *joinRig) closeEnvoy() {
 
 func (r *joinRig) openEnvoy() {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.open = true
 	r.envoy.fails(nil)
+	r.mu.Unlock()
+	r.roster.EnvoyOpened()
+	r.settled()
 }
 
 // restart is the unit coming up again on the same store, with a roster and
 // an Envoy that remember nothing.
 func (r *joinRig) restart() *joinRig {
 	r.t.Helper()
+	r.roster.shutdown()
 	if err := r.store.Close(); err != nil {
 		r.t.Fatal(err)
 	}
@@ -469,11 +493,12 @@ func (r *joinRig) pause() {
 }
 
 // end ends recorder session id as the manager's end does: the write, then
-// the hook.
+// the hook, and waits for each round the end started.
 func (r *joinRig) end(id string) {
 	r.t.Helper()
 	r.endWrite(id)
-	r.roster.SessionEnded(context.Background(), id)
+	r.roster.SessionEnded(id)
+	r.settled()
 }
 
 // endWrite writes the end of recorder session id and leaves the hook unrun,
@@ -537,7 +562,10 @@ func (r *joinRig) failEndRecording(id string, closedAt time.Time) {
 // say stores one line in recorder session id, at the clock's time, and
 // returns its stored time in Unix milliseconds. The clock then leaves that
 // millisecond, as it does on the unit: a round counts no line of the
-// millisecond that runs now, since a flush can still write into it.
+// millisecond that runs now, since a flush can still write into it. It
+// tells the roster nothing, as a flush with no lines-stored hook does: a
+// test whose subject is the event of new lines calls stored, and every
+// other test runs its rounds itself (round).
 func (r *joinRig) say(id, text string) int64 {
 	r.t.Helper()
 	at := r.clock.Now().UTC()
@@ -562,6 +590,8 @@ func (r *joinRig) joinAt(agent string, order storage.MessageOrder) {
 	if err := r.roster.deliver(context.Background(), joinText, agent, order); err != nil {
 		r.t.Fatalf("JOIN from %s at %+v: %v", agent, order, err)
 	}
+	// A JOIN checks the agent, whose round runs when it is owed a pointer.
+	r.settled()
 }
 
 // leave is a LEAVE from agent with no place in the stream.
@@ -576,50 +606,98 @@ func (r *joinRig) leaveAt(agent string, order storage.MessageOrder) {
 	if err := r.roster.deliver(context.Background(), leaveText, agent, order); err != nil {
 		r.t.Fatalf("LEAVE from %s at %+v: %v", agent, order, err)
 	}
+	// The end of a LEAVE's hold checks the agent.
+	r.settled()
 }
 
-// round runs one pointer round.
+// stored is the event of new lines in recorder session id, as the
+// manager's flush gives it (LinesStored), and waits for each round it
+// started.
+func (r *joinRig) stored(id string) {
+	r.t.Helper()
+	r.roster.LinesStored(id)
+	r.settled()
+}
+
+// deleted is the event of a delete of recorder session id: the store's
+// delete, then the hook, and waits for each round it started.
+func (r *joinRig) deleted(id string) {
+	r.t.Helper()
+	if _, err := r.store.DeleteSession(id, ""); err != nil {
+		r.t.Fatal(err)
+	}
+	r.roster.SessionsDeleted([]string{id})
+	r.settled()
+}
+
+// round runs a round of every agent owed a pointer, as if each agent's
+// interval had just ended and no failed send waited for its retry: what each
+// is owed goes now. It is how a test whose subject is not the timing of the
+// rounds moves them on; a test of that timing moves the clock instead.
 func (r *joinRig) round() {
 	r.t.Helper()
-	r.roster.Round(context.Background())
+	r.roster.endIntervals()
+	r.roster.wakeJoined()
+	r.settled()
 }
 
-// run starts the roster's loop and waits for it at the end of the test. A
-// round still in flight then would read a store the rig's cleanup has
-// closed and log that through t.Logf, which panics the whole package once
-// the test has returned; the clock's own cleanup runs each pending timer,
-// so a round can start exactly there.
+// roundNow runs a round of every agent owed a pointer, as if each agent's
+// interval had just ended and no failed send waited for its retry, and
+// returns once no round runs. It is the rig's round for a caller with no rig.
+func (r *JoinedAgents) roundNow() {
+	r.endIntervals()
+	r.wakeJoined()
+	for !r.idle() {
+		time.Sleep(100 * time.Microsecond)
+	}
+}
+
+// endIntervals ends every agent's interval and retry wait, and stops their
+// timers, as if each had run out.
+func (r *JoinedAgents) endIntervals() {
+	r.wmu.Lock()
+	defer r.wmu.Unlock()
+	for _, w := range r.wakes {
+		if w.timer != nil {
+			w.timer.Stop()
+			w.timer, w.due = nil, time.Time{}
+		}
+		w.lastLive, w.retryAt = time.Time{}, time.Time{}
+	}
+}
+
+// run starts the roster as the unit does (Serve) and waits for the start's
+// sweep and each round it started. The rig's cleanup stops it.
 func (r *joinRig) run() {
 	r.t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { defer close(done); r.loop.Store(goroutineID()); r.roster.Run(ctx) }()
+	var serving atomic.Int64
+	go func() { defer close(done); serving.Store(goroutineID()); r.roster.Serve(ctx) }()
 	r.t.Cleanup(func() {
 		cancel()
 		select {
 		case <-done:
 		case <-time.After(10 * time.Second):
-			r.t.Error("the roster's loop did not return within 10 s of the test's end")
+			r.t.Error("the roster did not stop within 10 s of the test's end")
 		}
 	})
+	// Serve sweeps, checks each agent, and then waits for ctx: once it
+	// waits, the start's sweep is over and each round it started counts in
+	// settled.
+	eventually(r.t, "the start's sweep", func() bool {
+		id := serving.Load()
+		return id != 0 && goroutineBlockedIn(id, "[chan receive", "(*JoinedAgents).Serve(")
+	})
+	r.settled()
 }
 
-// awaitLoopWaits waits until the roster's loop (run) waits for its next
-// round: the round has returned and the loop has checked whether it took
-// longer than its interval. Run's first select has a default case, so the
-// loop's goroutine blocked in a select is in its second, the wait for the
-// round it armed. A test that steps the clock to that round's due instant
-// before then can fire the timer while the loop still checks the round
-// before, which it reads as a round that outlasted its interval, and the
-// next round then comes a whole interval late. The pointer's store write
-// (countingStore) is not that signal: the round's last goroutines and the
-// loop's check come after it.
-func (r *joinRig) awaitLoopWaits() {
+// settled waits until no round of the roster runs or is about to: each
+// event the test made has been handled, and each round it started is over.
+// A timer still armed is no round: it runs when the test moves the clock.
+func (r *joinRig) settled() {
 	r.t.Helper()
-	eventually(r.t, "the roster's loop to wait for its next round", func() bool {
-		id := r.loop.Load()
-		return id != 0 && goroutineBlockedIn(id, "[select", "(*JoinedAgents).Run(")
-	})
+	eventually(r.t, "the roster's rounds to end", r.roster.idle)
 }
 
 // goroutineID is the id the runtime prints for the calling goroutine.

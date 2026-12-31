@@ -26,9 +26,11 @@ func (s *failingMark) CheckJoinedAgent(id int64, sessionID string) error {
 // check is done, but whose mark the store did not write, is not checked
 // again and marked by the next answer, or is read for good. agent-1's join
 // is bound while the registry does not answer for it, and sess-1 ends with
-// its last pointer stored; agent-1 heard sess-1 and went away after it, so
-// the check keeps its meeting. The first mark fails. It breaks if the rounds
-// read every bound join's agent, marked or not.
+// its last pointer stored; agent-1 is then owed nothing, so no round of its
+// own reads it, and the answers come from page reads of sess-1 (Listed).
+// agent-1 heard sess-1 and went away after it, so the check keeps its
+// meeting. The first mark fails. It breaks if a page read reads the agent of
+// every bound join on that page, marked or not.
 func TestAFailedMarkIsCheckedAgainAtTheNextAnswer(t *testing.T) {
 	runParallel(t)
 	rig := newJoinRig(t, "")
@@ -53,23 +55,23 @@ func TestAFailedMarkIsCheckedAgainAtTheNextAnswer(t *testing.T) {
 	registry.silent.Store(false)
 	store.marks.Store(1)
 	rig.clock.Advance(time.Minute)
-	rig.round() // the check keeps agent-1's meeting, and its mark fails
+	readThePage(t, rig, "sess-1") // the check keeps agent-1's meeting, and its mark fails
 	if store.marks.Load() != 0 {
-		t.Fatal("control: the round that answered for agent-1 wrote no mark")
+		t.Fatal("control: the page read that answered for agent-1 wrote no mark")
 	}
 	before := registry.reads.Load()
 	rig.clock.Advance(time.Minute)
-	rig.round()
+	readThePage(t, rig, "sess-1")
 	checked := registry.reads.Load()
 	if checked == before {
-		t.Error("the round after the failed mark did not read agent-1 to check its binding again")
+		t.Error("the page read after the failed mark did not read agent-1 to check its binding again")
 	}
 	for range 3 {
 		rig.clock.Advance(time.Minute)
-		rig.round()
+		readThePage(t, rig, "sess-1")
 	}
 	if later := registry.reads.Load(); later != checked {
-		t.Errorf("the three rounds after the mark read agent-1 %d more times; a checked binding is kept for good", later-checked)
+		t.Errorf("the three page reads after the mark read agent-1 %d more times; a checked binding is kept for good", later-checked)
 	}
 	found := false
 	listed = rig.listed("sess-1")

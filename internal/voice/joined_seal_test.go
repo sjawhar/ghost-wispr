@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
@@ -117,7 +118,7 @@ func TestTheSealedHookFixesTheLastRangeOfAJoinThatWaitedForTheMeeting(t *testing
 			}
 			rig.seal("sess-1")
 			rig.refine("sess-1")
-			rig.roster.SessionEnded(context.Background(), "sess-1")
+			rig.roster.SessionEnded("sess-1")
 			rig.round()
 
 			rig.lastOfThree("agent-1", last)
@@ -189,7 +190,7 @@ func TestAJoinThatReadTheMeetingBeforeItsEndHasItsLastRangeFixed(t *testing.T) {
 	}
 	rig.roster.cfg.Store = rig.rounds
 	rig.refine("sess-1")
-	rig.roster.SessionEnded(context.Background(), "sess-1")
+	rig.roster.SessionEnded("sess-1")
 	rig.round()
 
 	rig.lastOfThree("agent-1", last)
@@ -238,7 +239,7 @@ func TestASealedHookThatCannotCountTheLinesSaysSoUntilItCan(t *testing.T) {
 				rig.seal("sess-1")
 			}
 			rig.refine("sess-1")
-			rig.roster.SessionEnded(context.Background(), "sess-1")
+			rig.roster.SessionEnded("sess-1")
 			rig.round()
 
 			rig.lastOfThree("agent-1", last)
@@ -336,6 +337,36 @@ func lastAfterLive(t *testing.T, stored []sentPointer, tail int64) {
 	}
 }
 
+// envoyDownAfterOneStore is Envoy going down once it has taken one send:
+// each send after it is refused, and the hub stores nothing of it.
+type envoyDownAfterOneStore struct {
+	*joinEnvoy
+	sends atomic.Int32
+}
+
+func (e *envoyDownAfterOneStore) Send(ctx context.Context, request *envoy.SendRequest) (envoy.SendResult, error) {
+	if e.sends.Add(1) > 1 {
+		return envoy.SendResult{}, errEnvoyDown
+	}
+	return e.joinEnvoy.Send(ctx, request)
+}
+
+// owesTheLastPointer fails the test unless agent's ended join is still owed
+// its last pointer.
+func (r *joinRig) owesTheLastPointer(agent string) {
+	r.t.Helper()
+	owed, err := r.store.JoinedAgentsOwedAPointer()
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	for i := range owed {
+		if owed[i].Agent == agent && owed[i].Owed != nil {
+			return
+		}
+	}
+	r.t.Fatalf("control: %s is owed no last pointer before the restart, so the unit that comes up has none to send: %+v", agent, owed)
+}
+
 // TestAFailedRaiseOfALastPointerNamesNoLineTwice fails if a live pointer
 // Envoy stored while the meeting ended has its lines named again by the last
 // pointer. The last range is fixed from the flight's to_ms, and the landing
@@ -351,7 +382,8 @@ func TestAFailedRaiseOfALastPointerNamesNoLineTwice(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			rig := newJoinRig(t, "")
 			tail := rig.landAtTheEnd(call)
-			rig.roster.SessionEnded(context.Background(), "sess-1")
+			rig.roster.SessionEnded("sess-1")
+			rig.settled()
 			rig.clock.Advance(time.Minute)
 			rig.round()
 
@@ -364,18 +396,21 @@ func TestAFailedRaiseOfALastPointerNamesNoLineTwice(t *testing.T) {
 // pointer begins at is held in memory alone, which a restart loses: the row
 // holds the flight and the range the end fixed from it, so the unit that
 // comes up after that round still sends the last pointer from the live
-// pointer's to_ms. Envoy refuses the last pointer in that round, so it is
-// still owed at the restart. The run where the landing write goes through is
-// the control. It breaks if any part of a flight is kept in memory.
+// pointer's to_ms. Envoy goes down once it has stored the live pointer, so
+// each send the agent's rounds make after it is refused, and the last
+// pointer is still owed at the restart. The run where the landing write goes
+// through is the control. It breaks if any part of a flight is kept in
+// memory.
 func TestTheRowCarriesTheFlightAndTheLastRangeAcrossARestart(t *testing.T) {
 	runParallel(t)
 	for name, call := range map[string]string{"control: the pointer lands": "", "the landing write fails": "cursor"} {
 		t.Run(name, func(t *testing.T) {
 			rig := newJoinRig(t, "")
+			rig.roster.cfg.Envoy = &envoyDownAfterOneStore{joinEnvoy: rig.envoy}
 			tail := rig.landAtTheEnd(call)
-			rig.envoy.fails(errEnvoyDown)
 			rig.clock.Advance(time.Minute)
 			rig.round()
+			rig.owesTheLastPointer("agent-1")
 
 			after := rig.restart()
 			after.envoy.lives("agent-1", "agent agent-1")
@@ -399,7 +434,8 @@ func TestAFailedReadOfTheOwedJoinsCostsTheLastPointerNothing(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			rig := newJoinRig(t, "")
 			tail := rig.landAtTheEnd(call)
-			rig.roster.SessionEnded(context.Background(), "sess-1")
+			rig.roster.SessionEnded("sess-1")
+			rig.settled()
 			rig.clock.Advance(time.Minute)
 			rig.round()
 
@@ -412,18 +448,19 @@ func TestAFailedReadOfTheOwedJoinsCostsTheLastPointerNothing(t *testing.T) {
 // last pointer begins at, after a round whose read of the owed joins failed,
 // stays in memory alone, which a restart loses: the row holds it, so the unit
 // that comes up after that round still sends the last pointer from the live
-// pointer's to_ms. Envoy refuses the last pointer in that round, so it is
-// still owed at the restart. The run where the read goes through is the
-// control.
+// pointer's to_ms. Envoy goes down once it has stored the live pointer, so
+// the last pointer is refused and still owed at the restart. The run where
+// the read goes through is the control.
 func TestAFailedReadOfTheOwedJoinsCostsThePointerNothingAcrossARestart(t *testing.T) {
 	runParallel(t)
 	for name, call := range map[string]string{"control: the read goes through": "", "the read of what the joins are owed fails": "read"} {
 		t.Run(name, func(t *testing.T) {
 			rig := newJoinRig(t, "")
+			rig.roster.cfg.Envoy = &envoyDownAfterOneStore{joinEnvoy: rig.envoy}
 			tail := rig.landAtTheEnd(call)
-			rig.envoy.fails(errEnvoyDown)
 			rig.clock.Advance(time.Minute)
 			rig.round()
+			rig.owesTheLastPointer("agent-1")
 
 			after := rig.restart()
 			after.envoy.lives("agent-1", "agent agent-1")

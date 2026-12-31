@@ -505,14 +505,6 @@ func (l *Loop) MidAnswerGaps() int64 {
 // discarded; a session an exchange of it runs on until its work is done and
 // joins nothing.
 func (l *Loop) SessionEnded(sessionID string) {
-	l.dropEndedSession(sessionID)
-	// The join of each agent that listened to the meeting ends with it, and
-	// each gets its last pointer. It runs as work the stop waits for
-	// (session.Manager.SetSessionEndedHook), so a send may hold it.
-	l.cfg.Joined.SessionEnded(l.ctx, sessionID)
-}
-
-func (l *Loop) dropEndedSession(sessionID string) {
 	l.mu.Lock()
 	defer l.unlock()
 	l.heldEpoch++

@@ -21,7 +21,8 @@ func (r *joinRig) openJoinsOf(agent string) []storage.JoinedAgent {
 
 // retryEnd is the retry of an end that failed after it stored when the
 // recording closed: it ends the session at that close time, and the end
-// path's hooks run, the sealed hook and then the end hook that sends.
+// path's hooks run, the sealed hook and then the end's event
+// (SessionEnded), and it waits for each round that event started.
 func (r *joinRig) retryEnd(id string, closedAt time.Time) {
 	r.t.Helper()
 	if err := r.store.EndSession(id, closedAt, "", ""); err != nil {
@@ -35,7 +36,8 @@ func (r *joinRig) retryEnd(id string, closedAt time.Time) {
 	if err := r.roster.SessionSealed(id); err != nil {
 		r.t.Fatal(err)
 	}
-	r.roster.SessionEnded(context.Background(), id)
+	r.roster.SessionEnded(id)
+	r.settled()
 }
 
 // TestAJoinAfterAMeetingsEndBeganListensToTheNextMeeting fails if a JOIN
@@ -250,7 +252,7 @@ func TestALeaveEndsBothOpenJoinsOfAnAgent(t *testing.T) {
 			rig.say("m1", "two")
 			rig.clock.Advance(time.Second)
 			if afterRetry {
-				// The end hook cannot send: the unit's Envoy session is
+				// The end's round cannot run: the unit's Envoy session is
 				// closed, so the last pointer is still owed at the LEAVE.
 				rig.closeEnvoy()
 				rig.retryEnd("m1", closedAt)

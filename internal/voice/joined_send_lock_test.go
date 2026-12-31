@@ -2,8 +2,6 @@ package voice
 
 import (
 	"context"
-	"runtime"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -44,30 +42,22 @@ func TestASendLockStaysWhileAnotherSenderHoldsIt(t *testing.T) {
 }
 
 // overlapEnvoy counts, for each agent, the sends to it under way at once.
-// second is closed as a second send to watch starts while one is out.
 type overlapEnvoy struct {
 	*joinEnvoy
-	watch string
 
-	mu     sync.Mutex
-	under  map[string]int
-	most   map[string]int
-	second chan struct{}
-	closed bool
+	mu    sync.Mutex
+	under map[string]int
+	most  map[string]int
 }
 
-func newOverlapEnvoy(inner *joinEnvoy, watch string) *overlapEnvoy {
-	return &overlapEnvoy{joinEnvoy: inner, watch: watch, under: map[string]int{}, most: map[string]int{}, second: make(chan struct{})}
+func newOverlapEnvoy(inner *joinEnvoy) *overlapEnvoy {
+	return &overlapEnvoy{joinEnvoy: inner, under: map[string]int{}, most: map[string]int{}}
 }
 
 func (e *overlapEnvoy) Send(ctx context.Context, request *envoy.SendRequest) (envoy.SendResult, error) {
 	e.mu.Lock()
 	e.under[request.Target]++
 	e.most[request.Target] = max(e.most[request.Target], e.under[request.Target])
-	if request.Target == e.watch && e.under[request.Target] > 1 && !e.closed {
-		close(e.second)
-		e.closed = true
-	}
 	e.mu.Unlock()
 	defer func() {
 		e.mu.Lock()
@@ -83,50 +73,36 @@ func (e *overlapEnvoy) mostTo(agent string) int {
 	return e.most[agent]
 }
 
-// anEndHookSenderWaitsOnASendLock reports whether a sender the end hook
-// started (SessionEnded) is parked on an agent's send lock (sendAgent). It
-// reads every goroutine's stack, so the test that calls it runs alone.
-func anEndHookSenderWaitsOnASendLock() bool {
-	buf := make([]byte, 1<<20)
-	for {
-		n := runtime.Stack(buf, true)
-		if n < len(buf) {
-			buf = buf[:n]
-			break
-		}
-		buf = make([]byte, 2*len(buf))
+// wakeOf reports whether a round of agent runs, whether the agent is to be
+// checked again once that round is over, and how many goroutines of the
+// roster run or are about to.
+func wakeOf(r *JoinedAgents, agent string) (running, again bool, pending int) {
+	r.wmu.Lock()
+	defer r.wmu.Unlock()
+	if w, ok := r.wakes[agent]; ok {
+		running, again = w.running, w.again
 	}
-	for g := range strings.SplitSeq(string(buf), "\n\n") {
-		header, _, _ := strings.Cut(g, "\n")
-		if strings.Contains(header, "[sync.Mutex.Lock") &&
-			strings.Contains(g, "(*JoinedAgents).sendAgent") &&
-			strings.Contains(g, "(*JoinedAgents).SessionEnded") {
-			return true
-		}
-	}
-	return false
+	return running, again, r.pending
 }
 
-// TestAnAgentHasOneSendUnderWayWhileARoundAndTheEndHookBothSendToIt is the
-// send lock's rule (senders, sendAgent): a round and a meeting's end hook
-// both send for one agent, and the row's flight is the one record of the
-// pointer whose send is out, so one agent's sends go one at a time. A round's
-// live send to a1 is held while the meeting's end is written and sealed, which
-// leaves a1's ended join with that flight and its last range; the end hook
-// then runs, and its sender for a1 must wait for the round's. Envoy counts
-// the sends to a1 under way at once. It breaks if sendAgent takes no send
-// lock: the hook sends the flight again while the round's send is out, two
-// sends at once.
-//
-// The test does not run in parallel: it reads every goroutine's stack to see
-// the hook's sender parked on a1's send lock, which is how it knows the hook
-// got there while the round's send was out.
-func TestAnAgentHasOneSendUnderWayWhileARoundAndTheEndHookBothSendToIt(t *testing.T) {
+// TestAnEndDuringAnAgentsRoundStartsNoSecondRoundForIt is the rule of one
+// round per agent at a time (wake, runRounds): the row's flight is the one
+// record of the pointer whose send is out, so one agent's sends go one at a
+// time. A round's live send to a1 is held while the meeting's end is
+// written and sealed, which leaves a1's ended join with that flight and its
+// last range; the end's event (SessionEnded) then comes, and must start no
+// round of a1 beside the one that runs: it marks a1 to be checked again,
+// and the round that runs sends the last pointer once its live send is
+// over. Envoy counts the sends to a1 under way at once. It breaks if
+// wakeLocked starts a round for an agent whose round runs: that round sends
+// the flight again while the first send is out, two sends at once.
+func TestAnEndDuringAnAgentsRoundStartsNoSecondRoundForIt(t *testing.T) {
+	runParallel(t)
 	rig := newJoinRig(t, "")
 	rig.record("m1")
 	rig.join("a1")
 	first := rig.say("m1", "one")
-	count := newOverlapEnvoy(rig.envoy, "a1")
+	count := newOverlapEnvoy(rig.envoy)
 	rig.roster.cfg.Envoy = count
 
 	started, release := rig.envoy.holdNextSendTo("a1")
@@ -135,6 +111,9 @@ func TestAnAgentHasOneSendUnderWayWhileARoundAndTheEndHookBothSendToIt(t *testin
 	round := make(chan struct{})
 	go func() { defer close(round); rig.round() }()
 	rig.awaitSend(started, "a1's live pointer")
+	if running, again, pending := wakeOf(rig.roster, "a1"); !running || again || pending != 1 {
+		t.Fatalf("control: while a1's live send is held, a1's round runs %t, a1 is to be checked again %t, and the roster runs %d goroutines; want true, false, 1", running, again, pending)
+	}
 	rig.clock.Advance(time.Second)
 	rig.say("m1", "two")
 	rig.endWrite("m1")
@@ -143,37 +122,23 @@ func TestAnAgentHasOneSendUnderWayWhileARoundAndTheEndHookBothSendToIt(t *testin
 		t.Fatalf("control: after the seal the joins owed a pointer are %+v (%v), want a1's ended join with its flight and its last range", owed, err)
 	}
 
-	hook := make(chan struct{})
-	go func() { defer close(hook); rig.roster.SessionEnded(context.Background(), "m1") }()
-	how := ""
-	for until := time.Now().Add(30 * time.Second); how == ""; {
-		select {
-		case <-count.second:
-			how = "a second send to a1 began"
-		default:
-			switch {
-			case anEndHookSenderWaitsOnASendLock():
-				how = "the end hook's sender waits on a1's send lock"
-			case time.Now().After(until):
-				t.Fatal("control: within 30 s the end hook neither sent to a1 nor waited on its send lock, while the round's live send to a1 was held")
-			default:
-				time.Sleep(time.Millisecond)
-			}
-		}
+	// The end's event sweeps and checks each agent before it returns.
+	rig.roster.SessionEnded("m1")
+	running, again, pending := wakeOf(rig.roster, "a1")
+	if !running || !again {
+		t.Errorf("after the end a1's round runs %t and a1 is to be checked again %t; want both: the end checks a1 once its round is over", running, again)
 	}
-	t.Logf("while a1's live send was held: %s", how)
+	if pending != 1 {
+		t.Errorf("after the end the roster runs %d goroutines while a1's live send is held, want 1: the end started a second round beside a1's", pending)
+	}
 
 	letGo()
 	rig.awaitSend(round, "the end of the round")
-	rig.awaitSend(hook, "the end of the end hook")
 	if most := count.mostTo("a1"); most != 1 {
-		t.Errorf("a1 had %d sends under way at once, want 1: the end hook sent to a1 while the round's live send to it was out, and two senders write the one flight of a1's join", most)
+		t.Errorf("a1 had %d sends under way at once, want 1: two rounds of a1 ran at once, and two senders write the one flight of a1's join", most)
 	}
-
-	rig.clock.Advance(time.Minute)
-	rig.round()
 	stored := rig.envoy.to("a1")
 	if len(stored) != 2 || stored[0].field("ended") != "false" || stored[0].number(t, "to_ms") != first || stored[1].field("ended") != "true" {
-		t.Errorf("after the next round Envoy stored for a1:\n%s\nwant the live pointer to %d, then the last pointer", pointersOf(stored), first)
+		t.Errorf("once a1's round was over Envoy stored for a1:\n%s\nwant the live pointer to %d, then the last pointer", pointersOf(stored), first)
 	}
 }

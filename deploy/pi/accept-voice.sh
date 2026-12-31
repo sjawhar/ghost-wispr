@@ -5953,7 +5953,8 @@ echo_cleanup() {
 # ---- agent-join ----
 
 # The unit's pointer interval (voice.join_pointer_interval, 60 s as shipped): a joined agent gets at
-# most one pointer in a round, and the next round starts one interval after this one started.
+# most one pointer in a round, and a round that names new lines starts no sooner than one interval
+# after the start of the agent's previous round that sent it a pointer.
 readonly pointer_interval_s=60
 # The bound R3 gives a pointer: 90 s after the unit stores the line it names. It is the unit's
 # pointer interval and one deadline of 30 s that covers each agent in each round (the spec's

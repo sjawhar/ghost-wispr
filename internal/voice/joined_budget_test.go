@@ -27,7 +27,7 @@ type budgetCall struct {
 // gives it, or ends where the context the roster gave that call ends, as the
 // unit's own client gives up there; a cut call stores nothing. It runs in a
 // testing/synctest bubble (inBubble): the roster's own deadlines
-// (context.WithTimeout in roundOf, readAgent and the end hook) and the hub's
+// (context.WithTimeout in roundOf and readAgent) and the hub's
 // spans then run on the bubble's clock, so the hub meets whichever deadline
 // the code gives each call, shared or fresh, and a 14 s store takes no
 // wall-clock time. The roster's clock (the rig's fake clock) moves by what
@@ -57,13 +57,24 @@ func newBudgetEnvoy(rig *joinRig) *budgetEnvoy {
 	}
 }
 
-// inBubble runs f, which drives the roster over a budgetEnvoy, in a
+// inBubble runs f, which drives roster over a budgetEnvoy, in a
 // testing/synctest bubble. The rig is made outside it: a goroutine of its
 // store's connection pool outlives the store's Close, and a bubble must end
 // with every goroutine it started (as internal/session's R3 tests do).
-func inBubble(t *testing.T, f func()) {
+//
+// The roster's lifetime is read outside it too: its done channel is made at
+// its first read, which a round's deadline makes, and the rig's cleanup
+// closes it outside the bubble (shutdown), which a channel made in a bubble
+// does not allow. And the bubble waits for the roster's goroutines before
+// it ends (work): a WaitGroup a bubble added to stays tied to it until a
+// Wait in it, and shutdown's Wait outside it would fault.
+func inBubble(t *testing.T, roster *JoinedAgents, f func()) {
 	t.Helper()
-	synctest.Test(t, func(*testing.T) { f() })
+	_ = roster.life.Done()
+	synctest.Test(t, func(*testing.T) {
+		f()
+		roster.work.Wait()
+	})
 }
 
 // storeTakes makes the hub need took to store each pointer sent to agent.
@@ -163,7 +174,7 @@ func TestAFourteenSecondStoreIsStoredAndCostsAnotherAgentNothing(t *testing.T) {
 	hub.storeTakes("a1", 14*time.Second)
 	rig.roster.cfg.Envoy = hub
 
-	inBubble(t, rig.round)
+	inBubble(t, rig.roster, rig.round)
 
 	if sends := hub.sendsTo("a1"); len(sends) != 1 || sends[0].took != 14*time.Second {
 		t.Fatalf("control: a1's sends were %+v, want the one store of 14 s this test makes", sends)
@@ -198,7 +209,7 @@ func TestAnAgentWhoseRegistryReadNeverAnswersStillGetsItsPointer(t *testing.T) {
 	hub.readTakes("a1", time.Hour)
 	rig.roster.cfg.Envoy = hub
 
-	inBubble(t, rig.round)
+	inBubble(t, rig.roster, rig.round)
 
 	reads := hub.readsOf("a1")
 	if len(reads) != 1 || !reads[0].cut {
@@ -252,7 +263,15 @@ func TestAnAgentOwedTwoPointersGetsBoth(t *testing.T) {
 			rig.seal("m1")
 			rig.clock.Advance(time.Second)
 			rig.record("m2")
+			// The JOIN checks a1, whose round sends it the last pointer of
+			// m1 it is owed: Envoy refuses that send, so the pointer stays
+			// owed, as its flight, for the round this test measures.
+			rig.envoy.fails(errEnvoyDown)
 			rig.join("a1")
+			rig.envoy.fails(nil)
+			if owed, err := rig.store.JoinedAgentsOwedAPointer(); err != nil || len(owed) != 1 || owed[0].Flight == nil {
+				t.Fatalf("setup: the joins owed a pointer are %+v (%v), want a1's join of m1 with the flight of its refused last pointer", owed, err)
+			}
 			live := rig.say("m2", "two")
 			rig.clock.Advance(time.Second)
 			hub := newBudgetEnvoy(rig)
@@ -260,7 +279,9 @@ func TestAnAgentOwedTwoPointersGetsBoth(t *testing.T) {
 			hub.storeTakes("a1", 14*time.Second)
 			rig.roster.cfg.Envoy = hub
 
-			inBubble(t, rig.round)
+			// The round starts at once, so its start is the clock now.
+			began := rig.clock.Now()
+			inBubble(t, rig.roster, rig.round)
 
 			sends := hub.sendsTo("a1")
 			if len(sends) != 2 {
@@ -287,12 +308,21 @@ func TestAnAgentOwedTwoPointersGetsBoth(t *testing.T) {
 				t.Fatalf("Envoy stored %d pointers for a1 in that round:\n%s\nwant the last pointer of m1 alone, the one the deadline covered", len(stored), pointersOf(stored))
 			}
 
-			// The next round reads and stores at once: a hub with no spans,
-			// over the same Envoy, which holds what the cut round stored.
+			// The cut send goes again in a1's next round, which its retry
+			// timer starts one interval after the start of the round that
+			// sent it, and not before. That round reads and stores at once:
+			// a hub with no spans, over the same Envoy, which holds what the
+			// cut round stored.
 			next := newBudgetEnvoy(rig)
 			rig.roster.cfg.Envoy = next
-			rig.clock.Advance(time.Minute)
-			inBubble(t, rig.round)
+			retry := began.Add(time.Minute)
+			rig.clock.Advance(retry.Add(-time.Millisecond).Sub(rig.clock.Now()))
+			rig.settled()
+			if early := next.sendsTo("a1"); len(early) != 0 {
+				t.Fatalf("a1 got %d sends a millisecond before one interval from the start of the cut round, want none: %+v", len(early), early)
+			}
+			rig.clock.Advance(time.Millisecond)
+			rig.settled()
 
 			stored = rig.envoy.to("a1")
 			if len(stored) != 2 || stored[1].field("session") != "m2" || stored[1].number(t, "to_ms") != live {

@@ -108,6 +108,7 @@ func TestTheManagersRefinementWaitsForEveryLastRange(t *testing.T) {
 				Logf:      t.Logf,
 			})
 			manager.SetSessionSealedHook(roster.SessionSealed)
+			stop := serveRoster(t, roster)
 			manager.SetBatchTranscriber(batchTranscriberMock{transcript: "the refined line", model: "refinement-model"})
 			endHook := make(chan struct{})
 			manager.SetSessionEndedHook(func(sessionID string) {
@@ -117,7 +118,7 @@ func TestTheManagersRefinementWaitsForEveryLastRange(t *testing.T) {
 				case <-time.After(30 * time.Second):
 					t.Error("the meeting's refinement never ran")
 				}
-				roster.SessionEnded(context.Background(), sessionID)
+				roster.SessionEnded(sessionID)
 			})
 
 			if tc.waiting {
@@ -156,7 +157,12 @@ func TestTheManagersRefinementWaitsForEveryLastRange(t *testing.T) {
 			case <-time.After(60 * time.Second):
 				t.Fatal("the end hook never returned")
 			}
-			roster.Round(context.Background())
+			// The end hook's event starts the agent's round, which sends the
+			// last pointer on a goroutine of the roster's own; the stop waits
+			// for every round in flight, so no second send can come after
+			// the count.
+			waitRoster(t, "the last pointer of the meeting", func() bool { return len(sent.all()) > 0 })
+			stop()
 
 			refined, err := db.GetSegments(id)
 			if err != nil {

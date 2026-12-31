@@ -65,9 +65,9 @@ func TestTheRoundDeadlineAndNotTheClientBoundCutsASlowEnvoy(t *testing.T) {
 		u.record(t)
 		u.tell(t, "agent-1", "JOIN")
 		hub.delays(20*time.Second, 14*time.Second)
-		// The line is said once a round's read has been cut, so no round
-		// whose read was quick before the delay began sends it.
-		waitForRig(t, "a registry read the round cut", func() bool { return hub.longestRead() >= 14*time.Second })
+		// The JOIN's own check found nothing owed and read no registry; the
+		// line's store is the event of the agent's first round, whose read
+		// the delay holds.
 		u.say(t, "the moat is dry")
 		s := u.waitSends(t, "agent-1", 1)[0]
 		read := hub.longestRead()

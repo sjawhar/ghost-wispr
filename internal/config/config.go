@@ -114,10 +114,14 @@ type Voice struct {
 	DispatchURL string `yaml:"dispatch_url"`
 	// EnvoyURL is the Envoy listener the unit's Envoy session opens on.
 	EnvoyURL string `yaml:"envoy_url"`
-	// JoinPointerInterval is how often each joined agent is sent a pointer to
-	// the meeting's new lines. At a minute an agent takes at most 60 turns in
-	// an hour of talk, and what it answers reaches the room only when someone
-	// asks for it, so a shorter interval costs turns and gains little.
+	// JoinPointerInterval limits each joined agent's pointer rounds for new
+	// lines: an agent gets at most one such round in each interval. Events
+	// start the rounds, and no timer runs them at intervals: a stored line
+	// starts one, and a line stored inside the interval waits until it ends,
+	// when one round names all such lines. At a minute an agent takes at most
+	// 60 turns in an hour of talk, and what it answers reaches the room only
+	// when someone asks for it, so a shorter interval costs turns and gains
+	// little.
 	JoinPointerInterval string `yaml:"join_pointer_interval"`
 }
 
@@ -643,11 +647,12 @@ func (c *Config) ParsedSilenceTimeout() time.Duration {
 	return d
 }
 
-// DefaultJoinPointerInterval is how often a joined agent may get a pointer
-// when the settings name no other span, and the one place the span is
-// written: the defaults write it as text (joinPointerIntervalText), a value
-// that is no duration or is not a positive span falls back to it, and the
-// roster of joined agents takes it for its own fallback (voice.NewJoinedAgents).
+// DefaultJoinPointerInterval is the interval that limits a joined agent's
+// rounds for new lines when the settings name no other span, and the one
+// place the span is written: the defaults write it as text
+// (joinPointerIntervalText), a value that is no duration or is not a
+// positive span falls back to it, and the roster of joined agents takes it
+// for its own fallback (voice.NewJoinedAgents).
 const DefaultJoinPointerInterval = 60 * time.Second
 
 // joinPointerIntervalText is DefaultJoinPointerInterval as the settings

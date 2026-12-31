@@ -50,19 +50,25 @@ func (s *noFlightStore) StoreJoinedAgentFlight(int64, string, storage.PointerFli
 // restart: the unit stops between the send Envoy stored and the write that
 // lands it, and the unit that comes up sends that pointer again, under its
 // own key, before anything newer. Envoy holds one copy, so the agent is told
-// of the line once, and the join's cursor ends past it.
+// of the line once, and the join's cursor ends past it. Every landing write
+// of the first unit fails, so the row holds the flight as such a stop leaves
+// it: a landing write that failed once would be made good by the agent's
+// check at once after its round, which sends the flight again under its key.
 func TestARestartResendsThePointerEnvoyStoredBeforeTheLandingWrite(t *testing.T) {
 	t.Parallel()
 	rig := newJoinRig(t, "")
 	rig.record("m1")
 	rig.join("a1")
 	first := rig.say("m1", "one")
-	rig.roster.cfg.Store = &failingStep{JoinedStore: rig.rounds, call: "cursor"}
+	rig.roster.cfg.Store = &failingStep{JoinedStore: rig.rounds, call: "cursor", times: 1 << 20}
 	rig.round()
 	rig.roster.cfg.Store = rig.rounds
 	stored := rig.envoy.to("a1")
 	if len(stored) != 1 {
 		t.Fatalf("the hub holds %d pointers for a1, want the one the unit could not record:\n%s", len(stored), pointersOf(stored))
+	}
+	if open := rig.openJoin("a1"); open.Flight == nil {
+		t.Fatalf("control: before the restart a1's join is %+v; want it to hold the flight no landing write recorded", open)
 	}
 
 	after := rig.restart()
@@ -122,8 +128,8 @@ func TestALostAnswerResendsThePointerUnderItsOwnKey(t *testing.T) {
 	}
 }
 
-// TestTheHubsAnswerDecidesWhetherTheFlightLands walks the answer map
-// (/work/i3416/joinroster-private/r14-envoy-answer-map.md, table A and B):
+// TestTheHubsAnswerDecidesWhetherTheFlightLands walks the answer map, which
+// the doc of JoinedAgents.send states:
 // every answer that proves the hub holds the message under its key lands the
 // flight, and no other does. A row mapped the other way fails this test: a
 // row that proves the store would then be resent, and one that does not
@@ -205,9 +211,12 @@ func TestAStoredPointerWhoseRecipientIsGoneEndsNoJoin(t *testing.T) {
 }
 
 // TestAnEndedJoinWithAKeptFlightGetsTheResendThenTheLastPointer is the kept
-// flight at a meeting's end: the end keeps the flight, fixes the last range
-// from its to_ms, and the sender resends the flight first and then the last
-// pointer.
+// flight at a meeting's end: the end keeps the flight and fixes the last
+// range from its to_ms, and the agent's next round resends the flight first
+// and then the last pointer. That round is the lost send's retry, which the
+// end's own check of the agent waits for
+// (TestALastPointerBehindARetryGoesInThatRetrysRound); here the test ends
+// the wait.
 func TestAnEndedJoinWithAKeptFlightGetsTheResendThenTheLastPointer(t *testing.T) {
 	t.Parallel()
 	rig := newJoinRig(t, "")
@@ -223,12 +232,13 @@ func TestAnEndedJoinWithAKeptFlightGetsTheResendThenTheLastPointer(t *testing.T)
 	rig.envoy.answers(nil)
 	second := rig.say("m1", "two")
 	rig.end("m1")
+	rig.round()
 	sends := rig.envoy.attempts("a1")
 	if len(sends) != 3 {
 		t.Fatalf("a1 got %d sends, want the lost one, its resend and the last pointer:\n%s", len(sends), pointersOf(sends))
 	}
 	if sends[1].key != kept[0].key {
-		t.Fatalf("the end's sender sent %s first, want the kept flight's own key %s", sends[1].key, kept[0].key)
+		t.Fatalf("the round after the end sent %s first, want the kept flight's own key %s", sends[1].key, kept[0].key)
 	}
 	last := sends[2]
 	if last.field("ended") != "true" {
@@ -247,13 +257,14 @@ func TestAnEndedJoinWithAKeptFlightGetsTheResendThenTheLastPointer(t *testing.T)
 
 // TestALiveSendHeldAcrossTheEndAndTheSealLandsAndTheLastPointerGoesOnce is
 // note 9's order (V1): a live pointer's send is out while the meeting's end
-// is written and the sealed hook fixes its last range, and Envoy stores the
-// pointer once it is let go. The landing write matches the flight and not an
-// open join, so the pointer lands on the join the seal ended; the end hook,
-// run once the send is let go, then sends the last pointer from the live
-// pointer's to_ms once, and the next round sends nothing. A landing that
-// needs the join open (`left_at IS NULL`) leaves the flight on the row, and
-// every sender after it sends again what Envoy already holds.
+// is written, the sealed hook fixes its last range and the end's event
+// (SessionEnded) checks the agent, and Envoy stores the pointer once it is
+// let go. The landing write matches the flight and not an open join, so the
+// pointer lands on the join the seal ended; the agent's round, which the end
+// found running, checks it again at once and sends the last pointer from the
+// live pointer's to_ms once, and the next round sends nothing. A landing
+// that needs the join open (`left_at IS NULL`) leaves the flight on the row,
+// and every round after it sends again what Envoy already holds.
 func TestALiveSendHeldAcrossTheEndAndTheSealLandsAndTheLastPointerGoesOnce(t *testing.T) {
 	t.Parallel()
 	rig := newJoinRig(t, "")
@@ -271,17 +282,18 @@ func TestALiveSendHeldAcrossTheEndAndTheSealLandsAndTheLastPointerGoesOnce(t *te
 	if owed, err := rig.store.JoinedAgentsOwedAPointer(); err != nil || len(owed) != 1 || owed[0].Flight == nil || owed[0].Owed == nil {
 		t.Fatalf("control: after the seal the joins owed a pointer are %+v (%v), want a1's ended join with its flight and its last range", owed, err)
 	}
+	rig.roster.SessionEnded("m1")
 
 	close(release)
 	<-round
-	rig.roster.SessionEnded(context.Background(), "m1")
+	rig.settled()
 
 	sent := rig.envoy.attempts("a1")
 	if len(sent) == 0 || sent[0].field("ended") != "false" || sent[0].number(t, "to_ms") != first {
 		t.Fatalf("control: a1's first send is not the live pointer to %d that was held:\n%s", first, pointersOf(sent))
 	}
 	if len(sent) != 2 || sent[1].field("ended") != "true" || sent[1].number(t, "since") != first || sent[1].number(t, "to_ms") != tail || sent[1].number(t, "lines") != 1 {
-		t.Fatalf("once the live send was let go and the end hook ran, a1 got %d sends:\n%s\nwant the live pointer to %d and then the last pointer once, since %d, to %d, 1 line",
+		t.Fatalf("once the live send was let go, a1 got %d sends:\n%s\nwant the live pointer to %d and then the last pointer once, since %d, to %d, 1 line",
 			len(sent), pointersOf(sent), first, first, tail)
 	}
 	if join := rig.listed("m1"); len(join) != 1 || join[0].Flight != nil || join[0].Owed != nil {
@@ -368,7 +380,7 @@ func TestASlowRegistryReadOfOneAgentHoldsNoOther(t *testing.T) {
 
 // TestALeaveDuringAFlightNamesItsLinesToNobody is B3's third red test: an
 // agent that leaves while a send is out gets that pointer from nobody. The
-// leave clears the flight in its own write, so no later sender finds it and
+// leave clears the flight in its own write, so no later round finds it and
 // resends it, and the row keeps none (R5: an agent that left gets no
 // pointer, live or last).
 func TestALeaveDuringAFlightNamesItsLinesToNobody(t *testing.T) {
@@ -393,7 +405,7 @@ func TestALeaveDuringAFlightNamesItsLinesToNobody(t *testing.T) {
 	}
 	for _, row := range rig.listed("m1") {
 		if row.Agent == "a1" && row.Flight != nil {
-			t.Fatalf("the join of a1 keeps the flight %+v after its LEAVE, so a later sender names its lines to an agent that left", row.Flight)
+			t.Fatalf("the join of a1 keeps the flight %+v after its LEAVE, so a later round names its lines to an agent that left", row.Flight)
 		}
 	}
 }

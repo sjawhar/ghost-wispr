@@ -1383,7 +1383,7 @@ func main() {
 		UnverifiedSessions: gcHealthState.Unverified,
 		UnitOnlySessions:   unitOnlyCounter(store),
 		MidAnswerGaps:      voiceHooks.MidAnswerGaps,
-		JoinedAgents:       joinedAgentsOf(store),
+		JoinedAgents:       joinedAgentsOf(store, &voiceHooks),
 		KeptRawRecordings: func() server.KeptRawRecordings {
 			if kept := keptRaw.Load(); kept != nil {
 				return *kept
@@ -1984,6 +1984,21 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			ctx: ctx, url: cfg.Voice.EnvoyURL, store: store, logger: appLogger, deliver: voiceHooks.Deliver,
 			opener: envoyOpener{hub: envoyCredential},
 		}
+		// The exchange loop's functions: Dispatch's reads, the meeting record's
+		// and wispr_state.
+		agents := newUnitAgents(&cfg, voiceEnvoy, appLogger)
+		// The agents that joined the meeting, and the pointers that tell
+		// each of them when the unit stored new lines. Events start each
+		// send, and no timer runs while no line arrives: a join made while
+		// nothing records waits for the next meeting, and a join whose
+		// meeting ended while the unit was down ends at the start's own
+		// sweep. The start's recovery of the meetings a crash left open has
+		// returned by here (recoverStaleSessions), so that sweep reads them
+		// ended. It is built before the lifetime first follows
+		// voice.enabled, which is when the lifetime's open hooks must all be
+		// added (envoyLifetime.whenOpened).
+		joined := startJoinedAgents(manager, store, agents, &cfg, voiceEnvoy, nil, voiceTiming(appLogger))
+		voiceHooks.setRoster(joined)
 		followVoiceEnabled(&voiceHooks, voiceEnvoy)(&cfg)
 		onConfigChange(cfgStore, followVoiceEnabled(&voiceHooks, voiceEnvoy))
 		// The live transcription asks for no_delay only while the meeting voice
@@ -2001,17 +2016,6 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 				rc.OptionsChanged()
 			}
 		})
-		// The exchange loop's functions: Dispatch's reads, the meeting record's
-		// and wispr_state.
-		agents := newUnitAgents(&cfg, voiceEnvoy, appLogger)
-		// The agents that joined the meeting, and the pointers that tell
-		// each of them when it stored new lines. The loop runs whether or
-		// not the unit records, so a join made while nothing records waits
-		// for the next meeting, and a join whose meeting ended while the
-		// unit was down ends at the first round. The start's recovery of
-		// the meetings a crash left open has returned by here
-		// (recoverStaleSessions), so that round reads them ended.
-		joined := startJoinedAgents(manager, store, agents, &cfg, voiceEnvoy, nil, voiceTiming(appLogger))
 		functions := voiceFunctions(issues, store, summarizeWith(summaries), unitState{
 			capture:  func() string { return capture.captureState(micStatus) },
 			hardware: hardware,

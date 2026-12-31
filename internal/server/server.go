@@ -321,14 +321,17 @@ type ControlHooks struct {
 	ProviderStatuses func(ctx context.Context, maxAge time.Duration) []providers.Status
 	// JoinedAgents are the agents that listen or listened to a recorder
 	// session, as its page lists them. An error is a list the unit could
-	// not read, which a page must say rather than show as empty.
+	// not read, which a page must say rather than show as empty. The read
+	// asks Envoy whether each agent still listening is there (Envoy sends
+	// no event when an agent's session ends), each ask for at most 15 s,
+	// and ends with ctx: the route passes its request's context.
 	//
 	// The unit must set it: a nil hook is a fault, not an empty list, and
 	// the route that reads it must answer 500 when it is nil. A page that
 	// shows "no agents" because nobody wired the reader tells its reader
 	// the opposite of the truth, and no check can see the difference; an
 	// answer of 500 makes the omission loud wherever it happens.
-	JoinedAgents func(sessionID string) ([]JoinedAgent, error)
+	JoinedAgents func(ctx context.Context, sessionID string) ([]JoinedAgent, error)
 }
 
 func Handler(staticFS fs.FS, hub *Hub, store SessionStore, controls *ControlHooks, authToken string, healthChecker HealthChecker, cfgStore ...*config.Store) (http.Handler, error) {

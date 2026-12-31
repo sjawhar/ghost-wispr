@@ -30,20 +30,34 @@ import (
 // ends that fail; agents that join, leave, stop and come back; JOINs and
 // LEAVEs that Envoy brings again when they are refused; restarts; an Envoy
 // session that closes; a registry that does not answer; sends that fail or
-// whose answer is lost; store calls that fail; and a send that Envoy holds
-// open while the world ends the meeting, seals and refines it, refuses the
-// store calls of the send's landing, or restarts the unit. The world keeps
-// its own record of what the room said and who was there.
+// whose answer is lost; store calls that fail; page reads; and a send that
+// Envoy holds open while the world stores lines, ends the meeting, seals and
+// refines it, refuses the store calls of the send's landing, moves the clock
+// or restarts the unit. The world keeps its own record of what the room said
+// and who was there.
+//
+// The world gives the roster the unit's events and nothing else: each line it
+// stores is followed by LinesStored, as the manager's flush hook does; each
+// meeting's end by SessionEnded; each open of the unit's Envoy session by
+// EnvoyOpened; each start of the unit by the start's sweep (Serve); and a
+// page read calls Listed. Time passes on the test clock alone, and the
+// roster's own timers, at the end of an agent's interval or of its retry
+// wait, run the rounds that fall due in it. Every round runs on a goroutine
+// of the roster's own; the world waits until none runs (quiet) before its
+// next action, except for the one whose send Envoy holds.
 //
 // After every step it checks the pointers Envoy has stored against that
 // record: no line is named twice to one join; once a join's last pointer is
 // stored, every line of the meeting is named to it, unless it left or its
 // agent went away while it listened (R5); no pointer of a join follows its
 // last pointer; no pointer names a session whose recording never started;
-// every line stored while everything answered is named to each join that
-// listens within 90 s (R3); and no join of a meeting is open once its
+// no pointer carries the room's words; every line stored while everything
+// answered is named to each join that listens within one interval and the
+// round's 30 s deadline, R3's 90 s (checkNamed); no round reads an agent's
+// Envoy session or sends to it while time passes and the store owes that
+// agent no pointer (checkIdle); and no join of a meeting is open once its
 // refinement has started. After the last step every fault stops, everything
-// answers for four rounds, and the world checks what must have arrived by
+// answers for four intervals, and the world checks what must have arrived by
 // then (checkEnd).
 //
 // Each problem's kind names the rule, and in brackets the injected fault
@@ -120,8 +134,8 @@ type worldFaults struct {
 	// that Envoy stores a send whose answer is then lost.
 	store, lookup, send, lost float64
 	// landing are the store calls refused while a held send lands: from its
-	// release until the round or end hook that made it returns. "" refuses
-	// every call.
+	// release until no round of the roster that made it runs any more. ""
+	// refuses every call.
 	landing map[string]bool
 }
 
@@ -519,6 +533,12 @@ type worldEnvoy struct {
 	// instant of the read.
 	answers  uint64
 	goneRead map[string]uint64
+	// calls counts, for each agent, the registry reads of it and the sends
+	// to it that reached Envoy, failed or not (checkIdle).
+	calls map[string]int
+	// joinAnswers is answers when the roster last added a join of each
+	// agent (joinWritten).
+	joinAnswers map[string]uint64
 }
 
 // heldSend is the next send to agent, which Envoy holds open: started is
@@ -556,6 +576,9 @@ func (e *worldEnvoy) dropHold() {
 }
 
 func (e *worldEnvoy) lookup(id string) (envoy.SessionInfo, error) {
+	e.mu.Lock()
+	e.calls[id]++
+	e.mu.Unlock()
 	if e.f.lookupFails(id) {
 		return envoy.SessionInfo{}, errors.New("the registry did not answer")
 	}
@@ -579,6 +602,14 @@ func (e *worldEnvoy) goneReadOf(id string) uint64 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.goneRead[id]
+}
+
+// callsOf is a copy of the count of each agent's registry reads and sends
+// (calls).
+func (e *worldEnvoy) callsOf() map[string]int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return maps.Clone(e.calls)
 }
 
 // goneAnswers is the number of the last read that answered an agent gone.
@@ -627,14 +658,28 @@ func (e *worldEnvoy) leaveWritten(agent string) {
 }
 
 // joinWritten notes a join the roster added, under its lock: from this beat
-// an agent that had left has joined again.
+// an agent that had left has joined again. It keeps the number of gone
+// answers read by then (answersAtJoin).
 func (e *worldEnvoy) joinWritten(agent string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.joinAnswers[agent] = e.answers
 	if e.leftNowLocked(agent) {
 		e.beats++
 		e.words[agent] = append(e.words[agent], worldWord{beat: e.beats})
 	}
+}
+
+// answersAtJoin is the number of gone answers read when the roster last
+// added a join of agent: only a later answer ends that join. With no join
+// written yet it is the number read so far.
+func (e *worldEnvoy) answersAtJoin(agent string) uint64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if n, ok := e.joinAnswers[agent]; ok {
+		return n
+	}
+	return e.answers
 }
 
 // leftNowLocked reports whether agent's newest LEAVE or JOIN write is a
@@ -685,6 +730,10 @@ func (e *worldEnvoy) send(r *envoy.SendRequest) (envoy.SendResult, error) {
 	// 435's send is one.
 	beats := e.flights[flight]
 	delete(e.flights, flight)
+	e.calls[r.Target]++
+	if strings.Contains(r.Message, worldWords) {
+		e.bad = append(e.bad, fmt.Sprintf("WORDS: a pointer of %s to %s carries the room's words", sent.session, r.Target))
+	}
 	left := e.leftNowLocked(r.Target)
 	if len(beats) > 0 {
 		left = e.leftAtLocked(r.Target, beats[len(beats)-1])
@@ -857,27 +906,53 @@ type worldJoin struct {
 	// that made it applied (worldEnvoy.answers): only a later one ends it.
 	answers uint64
 	// waited is true while nothing could yet have bound the row that waited
-	// for meeting: start gave it meeting, and no round started (rounds) and
-	// no JOIN of the agent came since.
+	// for meeting: start gave it meeting, and no line of that meeting was
+	// stored and no JOIN of the agent came since. Only the agent's round
+	// binds such a row to the meeting that records (planAgent), and its
+	// check owes the agent no round while that meeting holds no line
+	// (dueOf); each line moves the clock past the join's time (joinRig.say).
 	waited bool
-	rounds int // the rounds started when start gave it meeting
 }
 
-// dueLine is a line a joined agent must be told of within 90 s: join is the
-// world's join that listens to it, and round the first round due after it.
+// worldInterval is the span the world's rosters run at: the setting's
+// default, written here as the spec gives it and set on each roster, not
+// read from the code under test. worldRoundWait is the spec's deadline of
+// one agent's round. A line stored while everything answers is named
+// within the two (worldDueBound): an agent gets a round for new lines no
+// later than one interval after its last one began, and that round ends
+// within its deadline. The sum is R3's 90 s.
+const (
+	worldInterval  = time.Minute
+	worldRoundWait = 30 * time.Second
+	worldDueBound  = worldInterval + worldRoundWait
+)
+
+// worldWords is what the room says in every line of a world. No pointer may
+// carry it: a pointer names a range, and the agent reads the words from the
+// unit.
+const worldWords = "the words the room spoke"
+
+// dueLine is a line a joined agent must be told of within worldDueBound of
+// at, when it was stored: join is the world's join that listens to it.
 type dueLine struct {
-	join      worldJoin
-	meeting   string
-	ms        int64
-	at, round time.Time
+	join    worldJoin
+	meeting string
+	ms      int64
+	at      time.Time
 }
 
 // worldHold is what the world does while Envoy holds a send open.
 type worldHold struct {
-	what      string // where the send came from: a round or an end hook
+	what      string // the event or timer that started the round of the send
 	events    []string
 	restarted bool
 	refuse    map[string]bool // the store calls refused as the send lands
+	// send is the held send, and roster the roster whose round makes it.
+	// stopped is closed once that roster's shutdown returns, when a
+	// restart stopped it while its send was held.
+	send    *heldSend
+	roster  *JoinedAgents
+	stopped chan struct{}
 }
 
 // world is one random world.
@@ -893,10 +968,6 @@ type world struct {
 	// gone stops the unit the current roster runs in (restart).
 	gone  *atomic.Bool
 	steps int
-	next  time.Time // when the next round is due
-	// rounds counts the rounds started, each counted on this goroutine as
-	// it starts: a round binds the waiting joins (worldJoin.waited).
-	rounds int
 
 	meetings []*worldMeeting
 	byID     map[string]*worldMeeting
@@ -914,10 +985,10 @@ type world struct {
 	due       []dueLine
 	unhealthy time.Time
 	sealsOwed []*worldMeeting
-	holding   *worldHold
-	// pending are the senders started beside a held send that wait for
-	// it (sender).
-	pending []pendingCall
+	// holding is the send Envoy holds, from the event or timer that started
+	// its round until it is let go: while its round waits for it, the world
+	// waits for every other round alone (quiet).
+	holding *worldHold
 	// held is the sequence of each agent's newest refused LEAVE the running
 	// roster holds (JoinedAgents.leaving, holdLocked): a JOIN sent at or
 	// after it applies that LEAVE first (Join, leaveLocked). The roster
@@ -952,41 +1023,214 @@ func (w *world) clockNow() time.Time { return w.rig.clock.Now() }
 
 func (w *world) roster() *JoinedAgents { return w.rig.roster }
 
-// newRoster is a roster of a unit that has just started.
+// newRoster is the roster of a unit that has just started. Its rounds read
+// the store, so each must be over before the store closes and none may
+// start after: the test's cleanup shuts it down, as newJoinRig does its own.
 func (w *world) newRoster() *JoinedAgents {
 	cfg := w.cfg
 	cfg.Store = &worldStore{JoinedStore: w.rig.store, f: w.f, rec: w.rec, e: w.e, gone: w.gone}
 	cfg.Envoy = &envoyLink{e: w.e, gone: w.gone}
-	return NewJoinedAgents(&cfg)
+	roster := NewJoinedAgents(&cfg)
+	w.t.Cleanup(roster.shutdown)
+	return roster
+}
+
+// startUnit starts the current roster as the unit does: Serve's start sweep,
+// which ends the joins of each meeting that is over and checks every agent,
+// and the open of the unit's Envoy session (EnvoyOpened) when it is open,
+// since a unit that starts opens its session anew. The world runs the sweep
+// itself rather than Serve on a goroutine, so that it is over when the step
+// ends and each round it started counts in quiet; what Serve does after it,
+// wait for its context and shut the roster down, retire does.
+func (w *world) startUnit() {
+	roster := w.roster()
+	roster.wakeJoined()
+	if w.rig.envoyOpen() {
+		roster.EnvoyOpened()
+	}
+	w.quiet()
+}
+
+// retire shuts down the roster of a unit the world stops: its timers stop
+// and it starts no round again. A roster whose round waits for the send
+// Envoy holds cannot finish shutting down before that send is let go, so its
+// shutdown runs on a goroutine of its own, which holdASend waits for once it
+// lets the send go.
+func (w *world) retire(roster *JoinedAgents) {
+	if h := w.holding; h != nil && h.roster == roster && h.stopped == nil {
+		h.stopped = make(chan struct{})
+		go func() { defer close(h.stopped); roster.shutdown() }()
+		return
+	}
+	roster.shutdown()
 }
 
 func (w *world) healthy() bool { return !w.f.any() && w.rig.envoyOpen() }
 
-// moveClock moves the clock by d with no round.
-func (w *world) moveClock(d time.Duration) {
-	w.rig.clock.Advance(d)
-	if !w.healthy() {
-		w.unhealthy = w.clockNow()
+// quiet waits until no goroutine of the current roster runs or is about to,
+// but the round whose send Envoy holds: each event the world gave it has
+// been handled and each round that started is over, as joinRig.settled
+// waits, save the one round that waits for the world itself. A timer still
+// armed is no round: it runs when the world moves the clock.
+func (w *world) quiet() {
+	r := w.roster()
+	for spin := 0; ; spin++ {
+		busy := 0
+		if h := w.holding; h != nil && h.roster == r && sendTaken(h.send) {
+			busy = 1
+		}
+		r.wmu.Lock()
+		running := r.pending
+		r.wmu.Unlock()
+		if running <= busy {
+			return
+		}
+		if spin < 64 {
+			runtime.Gosched()
+		} else {
+			time.Sleep(50 * time.Microsecond)
+		}
 	}
-	w.forgetGoneJoins()
 }
 
-// advance moves the clock by d, with each round due in that time.
+// sendTaken reports whether the send h holds has come to Envoy.
+func sendTaken(h *heldSend) bool {
+	select {
+	case <-h.started:
+		return true
+	default:
+		return false
+	}
+}
+
+// checkOf is when the current roster's armed check of agent falls due, the
+// end of its interval or of its retry wait; false when none is armed.
+// nextCheck is the earliest of every agent's.
+func (w *world) checkOf(agent string) (time.Time, bool) {
+	r := w.roster()
+	r.wmu.Lock()
+	defer r.wmu.Unlock()
+	if wake := r.wakes[agent]; wake != nil && wake.timer != nil {
+		return wake.due, true
+	}
+	return time.Time{}, false
+}
+
+func (w *world) nextCheck() (time.Time, bool) {
+	r := w.roster()
+	r.wmu.Lock()
+	defer r.wmu.Unlock()
+	var next time.Time
+	for _, wake := range r.wakes {
+		if wake.timer != nil && (next.IsZero() || wake.due.Before(next)) {
+			next = wake.due
+		}
+	}
+	return next, !next.IsZero()
+}
+
+// advance moves the clock by d, and the roster's own timers run the rounds
+// that fall due in that time, each at its time: the clock stops at each
+// armed check of an agent, and at least once a second for any other timer
+// (a sweep tried again), and the world waits for the rounds each one
+// starts before it moves on. No event comes meanwhile, so no round may read
+// the Envoy session of an agent the store owes no pointer, or send to it
+// (checkIdle).
 func (w *world) advance(d time.Duration) {
 	target := w.clockNow().Add(d)
-	for !w.next.After(target) {
-		w.moveClock(w.next.Sub(w.clockNow()))
-		w.rounds++
-		w.roster().Round(context.Background())
-		w.roundDone()
+	var owed map[string]bool
+	for now := w.clockNow(); now.Before(target); now = w.clockNow() {
+		step := min(target.Sub(now), time.Second)
+		if due, ok := w.nextCheck(); ok && due.Before(now.Add(step)) {
+			step = max(due.Sub(now), min(time.Millisecond, target.Sub(now)))
+		}
+		if owed == nil {
+			owed = w.owedAgents()
+		}
+		calls := w.e.callsOf()
+		w.rig.clock.Advance(step)
+		if !w.healthy() {
+			w.unhealthy = w.clockNow()
+		}
+		w.quiet()
+		if w.checkIdle(owed, calls) {
+			// A round ran: what the store owes is read again.
+			owed = nil
+		}
+		w.forgetGoneJoins()
 	}
-	w.moveClock(target.Sub(w.clockNow()))
 }
 
-// roundDone is the end of the round that was due.
-func (w *world) roundDone() {
-	w.next = w.next.Add(time.Minute)
-	w.checkDue()
+// checkIdle reports whether any agent was read or sent to since calls, and
+// fails the world for each such agent outside owed, the agents the store
+// owed a pointer before the clock moved: with no event, only an agent owed
+// a pointer may get a round (spec, #pointer-on-event).
+func (w *world) checkIdle(owed map[string]bool, calls map[string]int) bool {
+	now := w.e.callsOf()
+	if maps.Equal(calls, now) {
+		return false
+	}
+	for _, agent := range slices.Sorted(maps.Keys(now)) {
+		if n := now[agent] - calls[agent]; n > 0 && !owed[agent] {
+			w.problem("IDLE ROUND: as the clock moved to %s with no event, a round read the Envoy session of %s or sent to it %d times while the store owed it no pointer",
+				w.clockNow().Format("15:04:05.000"), agent, n)
+		}
+	}
+	return true
+}
+
+// owedAgents are the agents the store owes a pointer, or may owe one: a
+// last pointer, a pointer whose send is out (its flight), lines of the
+// join's meeting past its cursor, a meeting that has ended, and for a join
+// that waits, any meeting it may bind to that holds a line or has ended
+// (mayBind). It takes more as owed than the roster's check does (dueOf),
+// never less, so an agent outside it is owed nothing.
+func (w *world) owedAgents() map[string]bool {
+	owed := map[string]bool{}
+	last, err := w.rig.store.JoinedAgentsOwedAPointer()
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	for i := range last {
+		owed[last[i].Agent] = true
+	}
+	open, err := w.rig.store.OpenJoinedAgents()
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	for i := range open {
+		a := &open[i]
+		mayBeOwed := a.Flight != nil
+		switch {
+		case mayBeOwed:
+		case a.SessionID == "":
+			mayBeOwed = w.mayBind(a.JoinedAt)
+		default:
+			s, err := w.rig.store.GetSession(a.SessionID)
+			lines, linesErr := w.rig.store.SegmentsInRange(a.SessionID, a.SinceMs, math.MaxInt64)
+			mayBeOwed = err != nil || s.EndedAt != nil || linesErr != nil || len(lines) > 0
+		}
+		if mayBeOwed {
+			owed[a.Agent] = true
+		}
+	}
+	return owed
+}
+
+// mayBind reports whether a join made at at that waits for a meeting may
+// bind to one that holds a line or has ended: a meeting of the room that had
+// not ended a second before at (the store's bind, FirstSessionNotEndedBy,
+// which cuts at that second).
+func (w *world) mayBind(at time.Time) bool {
+	for _, m := range w.meetings {
+		if m.test || m.failedStart || (!m.end.IsZero() && !m.end.After(at.Add(-time.Second))) {
+			continue
+		}
+		if len(m.lines) > 0 || !m.end.IsZero() {
+			return true
+		}
+	}
+	return false
 }
 
 // forgetGoneJoins forgets the join of each agent a registry read answered
@@ -1012,32 +1256,37 @@ func (w *world) forgetGoneJoins() {
 	}
 }
 
-// checkDue checks R3's 90 s for each line stored while everything answered.
-func (w *world) checkDue() {
+// checkNamed checks each line stored while everything answered: once
+// worldDueBound has passed since its store, a pointer Envoy stored within
+// that bound names it to each join that listens. A line is due only while
+// everything has answered since one interval before its store (unhealthy):
+// a fault before that leaves no retry wait to end after the line, and one
+// after it may hold the line up.
+func (w *world) checkNamed() {
 	now := w.clockNow()
 	keep := w.due[:0]
 	stored := w.e.pointers()
 	for i := range w.due {
 		l := &w.due[i]
-		if !w.unhealthy.Before(l.at.Add(-61 * time.Second)) {
+		if !w.unhealthy.Before(l.at.Add(-(worldInterval + time.Second))) {
 			continue
 		}
-		if now.Sub(l.at) < 90*time.Second {
+		if now.Sub(l.at) < worldDueBound {
 			keep = append(keep, *l)
 			continue
 		}
 		named := false
 		for i := range stored {
 			p := &stored[i]
-			if p.agent == l.join.agent && p.session == l.meeting && p.since < l.ms && l.ms <= p.to && p.at.Sub(l.at) <= 90*time.Second {
+			if p.agent == l.join.agent && p.session == l.meeting && p.since < l.ms && l.ms <= p.to && p.at.Sub(l.at) <= worldDueBound {
 				named = true
 			}
 		}
 		if named {
 			continue
 		}
-		w.problem("R3 90s%s: the line %d of %s was not named to %s within 90 s while everything answered",
-			w.joinCause(&l.join, w.byID[l.meeting], l.round), l.ms, l.meeting, l.join.agent)
+		w.problem("R3 90s%s: the line %d of %s, stored at %s, was not named to %s within one interval and the round's deadline (%s) while everything answered",
+			w.joinCause(&l.join, w.byID[l.meeting], l.at.Add(worldDueBound)), l.ms, l.meeting, l.at.Format("15:04:05.000"), l.join.agent, worldDueBound)
 	}
 	w.due = keep
 }
@@ -1059,6 +1308,10 @@ func (w *world) deliver(m worldMail) {
 	// the agent gone ended its join, so the JOIN below makes one of its own.
 	w.forgetGoneJoins()
 	err := w.roster().deliver(context.Background(), m.command, m.agent, storage.MessageOrder{StreamID: "s", Seq: m.seq})
+	// A JOIN, and the end of a LEAVE's hold, check the agent (wake): its
+	// round runs on the roster's goroutine, and is over before the world
+	// goes on.
+	w.quiet()
 	w.say("%s %s seq %d: %v", m.command, m.agent, m.seq, err)
 	held, holds := w.held[m.agent]
 	if err != nil {
@@ -1103,7 +1356,11 @@ func (w *world) deliver(m worldMail) {
 			return             // it has a join that has not ended
 		}
 	}
-	j := &worldJoin{agent: m.agent, at: w.clockNow(), answers: w.e.goneAnswers()}
+	// The gone answers that end it are those read after the roster wrote it
+	// (answersAtJoin): the JOIN's own read of the agent's title comes
+	// before that write and ends nothing, and the agent's round after it
+	// may end it.
+	j := &worldJoin{agent: m.agent, at: w.clockNow(), answers: w.e.answersAtJoin(m.agent)}
 	// A JOIN made while an end of the meeting runs, or after one failed,
 	// listens to the next meeting (N2).
 	if w.now != nil && !w.now.test && !w.now.endFailed() {
@@ -1161,23 +1418,34 @@ func (w *world) start(test bool) {
 	if !test {
 		for _, j := range w.joins {
 			if j.meeting == "" {
-				j.meeting, j.waited, j.rounds = m.id, true, w.rounds
+				j.meeting, j.waited = m.id, true
 			}
 		}
 	}
 }
 
+// line stores a line of the meeting that records, and gives the roster the
+// event of it (LinesStored), as the manager's flush does once it has stored
+// lines; the rounds it starts are over before the world goes on.
 func (w *world) line() {
 	at := w.clockNow()
-	ms := w.rig.say(w.now.id, "a line")
+	ms := w.rig.say(w.now.id, worldWords)
+	w.roster().LinesStored(w.now.id)
+	w.quiet()
 	w.now.lines = append(w.now.lines, ms)
 	if w.now.test {
 		return
 	}
 	for _, joins := range []map[string]*worldJoin{w.joins, w.past} {
 		for a, j := range joins {
-			if j.meeting == w.now.id && w.e.live[a] && !w.goneFor(a, w.now.start) {
-				w.due = append(w.due, dueLine{join: *j, meeting: w.now.id, ms: ms, at: at, round: w.next})
+			if j.meeting != w.now.id {
+				continue
+			}
+			// The meeting holds a line now, so the agent's round may have
+			// bound the join that waited for it.
+			j.waited = false
+			if w.e.live[a] && !w.goneFor(a, w.now.start) {
+				w.due = append(w.due, dueLine{join: *j, meeting: w.now.id, ms: ms, at: at})
 			}
 		}
 	}
@@ -1215,7 +1483,7 @@ func (w *world) failEnd() {
 // have bound the row, and this is what proves it right).
 func (w *world) waitOnPastTheClose(m *worldMeeting) {
 	for a, j := range w.joins {
-		if j.meeting != m.id || !j.waited || j.rounds != w.rounds || m.closedAt.After(j.at) {
+		if j.meeting != m.id || !j.waited || m.closedAt.After(j.at) {
 			continue
 		}
 		open, err := w.rig.store.OpenJoinedAgents()
@@ -1314,7 +1582,10 @@ func (w *world) endJoinsOf(m *worldMeeting) {
 
 // end ends the meeting that records: one in seven first ends of a meeting
 // fail, and one in ten ends that do not runs no hook, as when the stop came
-// first, and the unit restarts.
+// first, and the unit restarts. Else the sealed hook runs, and the end hook
+// gives the roster the event of the end (SessionEnded), which returns at
+// once: each agent owed a last pointer gets a round of its own, which the
+// world waits for (quiet).
 func (w *world) end() {
 	if m := w.now; !m.test && m.closedAt.IsZero() && w.rng.IntN(7) == 0 {
 		w.failEnd()
@@ -1327,102 +1598,8 @@ func (w *world) end() {
 		return
 	}
 	w.seal(m)
-	roster := w.roster()
-	w.sender("the end hook of "+m.id, func() { roster.SessionEnded(context.Background(), m.id) }, nil)
-}
-
-// pendingCall is a call of the roster the world started on a goroutine of
-// its own, with what the world owes once it returns.
-type pendingCall struct {
-	what  string
-	done  chan struct{}
-	after func()
-}
-
-// sender runs a call of the roster that sends to agents — a round, or a
-// meeting's end hook — and then after. While Envoy holds a send open it runs
-// the call on a goroutine of its own, and a call that has not returned within
-// senderGrace is waited for once that send is let go (awaitSenders), with
-// after run then.
-//
-// It must, and this is R3's rule seen from the world: one sender for one
-// agent at a time (sendAgent). A second sender of an agent whose send Envoy
-// holds waits for that send, and the unit's own two senders are each
-// background work of the manager (session.Manager.Go for the end hook, the
-// Run loop for the rounds), so on the unit that wait costs nothing but the
-// agent's round deadline. A world that called the second one in the
-// goroutine that must later let the held send go would wait for itself, and
-// its step would hang rather than fail.
-func (w *world) sender(what string, call, after func()) {
-	if w.holding == nil {
-		call()
-		if after != nil {
-			after()
-		}
-		return
-	}
-	done := make(chan struct{})
-	go func() { defer close(done); call() }()
-	// Most such calls never reach the held agent's send lock and return at
-	// once; the world then goes on in the order a call made here would have
-	// kept. One that does not return in the grace waits on that lock, with
-	// every store write before its sends already done.
-	select {
-	case <-done:
-		if after != nil {
-			after()
-		}
-		return
-	case <-time.After(senderGrace):
-	}
-	w.pending = append(w.pending, pendingCall{what: what, done: done, after: after})
-	w.say("%s waits for the held send", what)
-}
-
-// senderGrace is how long the world gives a sender started beside a held send
-// to return before it takes it for one that waits on that send's lock.
-//
-// It cannot park a blocked sender too early: one that waits on the lock
-// cannot return before the hold is let go, whatever the grace. It can park
-// one that was merely slow (a loaded machine, -race). That sender then goes
-// on beside the world's next steps instead of before them, an order the
-// unit also sees, since its rounds run beside the recorder and Envoy's
-// deliveries; and what it owes the world (after: the round's due check)
-// runs once the hold is let go, over a record that only grew, so a line
-// overdue then was overdue before. What it costs is the seed's replay: such
-// a world need not repeat step for step. noteParkedSenders writes it in the
-// record when it happened, so no world hides it.
-const senderGrace = 200 * time.Millisecond
-
-// noteParkedSenders writes in the record each sender the grace parked that
-// returned while the send was still held: it waited on no lock, so the
-// grace, not R3's rule, put it beside the world's next steps. It is called
-// just before the held send is let go, as only then does a return prove it.
-func (w *world) noteParkedSenders() {
-	for _, p := range w.pending {
-		select {
-		case <-p.done:
-			w.say("%s returned while the send was held: it waited on no lock, and only the grace parked it", p.what)
-		default:
-		}
-	}
-}
-
-// awaitSenders waits for each call sender started beside a held send, each
-// under the step's own bound, and then runs what it owes the world.
-func (w *world) awaitSenders() {
-	pending := w.pending
-	w.pending = nil
-	for _, p := range pending {
-		func() {
-			stop := watchStep(fmt.Sprintf("random world seed %d, step %d: %s, after the held send was let go", w.seed, w.steps, p.what), worldStepBound)
-			defer stop()
-			<-p.done
-		}()
-		if p.after != nil {
-			p.after()
-		}
-	}
+	w.roster().SessionEnded(m.id)
+	w.quiet()
 }
 
 // restart stops the unit and starts it again on the same store. A meeting
@@ -1434,6 +1611,7 @@ func (w *world) restart() {
 	w.say("restart")
 	w.gone.Store(true)
 	w.gone = &atomic.Bool{}
+	w.retire(w.roster())
 	w.rec.restarted()
 	if w.holding != nil {
 		w.holding.restarted = true
@@ -1467,6 +1645,7 @@ func (w *world) restart() {
 	}
 	clear(w.held)
 	w.rig.roster = w.newRoster()
+	w.startUnit()
 }
 
 // joinRow is the row the JOIN that made j added, if the store has one: an
@@ -1604,13 +1783,38 @@ func (w *world) toggleFaults() {
 	w.unhealthy = w.clockNow()
 }
 
-// toggleEnvoy closes the unit's Envoy session, or opens it.
+// toggleEnvoy closes the unit's Envoy session, or opens it; an open gives
+// the roster its event (EnvoyOpened), which starts the rounds it held.
 func (w *world) toggleEnvoy() {
 	w.rig.mu.Lock()
 	w.rig.open = !w.rig.open
+	open := w.rig.open
 	w.rig.mu.Unlock()
 	w.unhealthy = w.clockNow()
-	w.say("envoy open %v", w.rig.envoyOpen())
+	w.say("envoy open %v", open)
+	if open {
+		w.roster().EnvoyOpened()
+		w.quiet()
+	}
+}
+
+// readPage reads the page of a meeting of the world as the server does
+// (Listed): it reads the Envoy session of each agent on it, applies the
+// answers, and checks every agent, and the world waits for the rounds that
+// starts.
+func (w *world) readPage() {
+	if len(w.meetings) == 0 {
+		return
+	}
+	m := w.meetings[len(w.meetings)-1-w.rng.IntN(min(len(w.meetings), 3))]
+	rows, err := w.roster().Listed(context.Background(), m.id)
+	w.quiet()
+	w.forgetGoneJoins()
+	agents := make([]string, 0, len(rows))
+	for i := range rows {
+		agents = append(agents, rows[i].Agent)
+	}
+	w.say("the page of %s lists %v (%v)", m.id, agents, err)
 }
 
 // act runs one step of the world under the wall-clock bound, and checks the
@@ -1627,7 +1831,7 @@ func (w *world) act(name string, bound time.Duration, step func()) {
 func (w *world) step(agents []string) {
 	a := agents[w.rng.IntN(len(agents))]
 	switch p := w.rng.IntN(100); {
-	case p < 24:
+	case p < 23:
 		d := time.Duration(1+w.rng.IntN(40000)) * time.Millisecond
 		w.act("advance "+d.String(), worldStepBound, func() { w.advance(d) })
 	case p < 28:
@@ -1674,6 +1878,8 @@ func (w *world) step(agents []string) {
 		}
 	case p < 96:
 		w.act("run the owed sealed hooks again", worldStepBound, w.sealOwed)
+	case p < 97:
+		w.act("read a page", worldStepBound, w.readPage)
 	default:
 		// The hold's own bound covers every event it runs, each under a
 		// bound of its own, so a hang inside one names that event first.
@@ -1681,48 +1887,41 @@ func (w *world) step(agents []string) {
 	}
 }
 
-// holdASend holds a send open: the first send to agent in the round now due,
-// or, one time in four while a meeting records, in the end hook of that
-// meeting, which ends now. While Envoy holds it the world does one to four
-// other things; then Envoy stores it or not and answers.
+// holdASend holds the next send to agent open, in whatever round makes it,
+// one an event started or one a timer of the roster's started
+// (startARound). While Envoy holds it the world does one to four other
+// things, each of which waits for every round but the held one (quiet);
+// then Envoy stores the send or not and answers, and the world waits for
+// that round's end and for every round after it.
 func (w *world) holdASend(agents []string, agent string) {
-	fromEnd := w.now != nil && !w.now.endFailed() && w.rng.IntN(4) == 0
 	h := w.e.holdNext(agent, w.rng.IntN(2) == 0)
-	done := make(chan struct{})
-	roster := w.roster()
-	hold := &worldHold{}
-	if fromEnd {
-		m := w.endMeeting()
-		hold.what = "the end hook of " + m.id
-		w.seal(m)
-		go func() { defer close(done); roster.SessionEnded(context.Background(), m.id) }()
-	} else {
-		hold.what = "the round"
-		w.moveClock(w.next.Sub(w.clockNow()))
-		w.rounds++
-		go func() { defer close(done); roster.Round(context.Background()) }()
-	}
-	stop := watchStep(fmt.Sprintf("random world seed %d, step %d: %s, until its send to %s is held or it returns", w.seed, w.steps, hold.what, agent), worldStepBound)
-	select {
-	case <-h.started:
-		stop()
-	case <-done:
-		stop()
+	hold := &worldHold{send: h, roster: w.roster()}
+	w.holding = hold
+	func() {
+		stop := watchStep(fmt.Sprintf("random world seed %d, step %d: a round, until its send to %s is held or no round runs", w.seed, w.steps, agent), worldStepBound)
+		defer stop()
+		hold.what = w.startARound(agent)
+	}()
+	if !sendTaken(h) {
+		// No round runs, so none can take the hold now.
+		w.holding = nil
 		w.e.dropHold()
 		w.say("%s sent nothing to %s, so no send was held", hold.what, agent)
-		if !fromEnd {
-			w.roundDone()
-		}
 		return
 	}
-	w.holding = hold
+	hold.events = nil
+	heldAt := w.clockNow()
 	w.say("Envoy holds the send to %s in %s", agent, hold.what)
 	for i := range 1 + w.rng.IntN(4) {
 		name := fmt.Sprintf("random world seed %d, step %d, event %d while the send to %s in %s is held", w.seed, w.steps, i+1, agent, hold.what)
 		func() {
 			stop := watchStep(name, worldStepBound)
 			defer stop()
-			w.whileHeld(agents, fromEnd)
+			w.whileHeld(agents)
+			if w.clockNow().Sub(heldAt) > worldRoundWait {
+				// Held past the round's deadline (below).
+				w.unhealthy = w.clockNow()
+			}
 			w.check()
 		}()
 	}
@@ -1739,39 +1938,89 @@ func (w *world) holdASend(agents []string, agent string) {
 	default:
 		outcome = heldOutcome{err: errors.New("the send was refused")}
 	}
-	w.noteParkedSenders()
 	w.f.refuseLanding(hold.refuse)
 	from := w.rec.next()
 	w.say("Envoy lets the send to %s go: stored %v, answer %v", agent, outcome.store || h.storeFirst, outcome.err)
+	w.holding = nil
 	h.release <- outcome
 	func() {
 		stop := watchStep(fmt.Sprintf("random world seed %d, step %d: %s, after its held send to %s was let go", w.seed, w.steps, hold.what, agent), worldStepBound)
 		defer stop()
-		<-done
+		// A roster a restart stopped while it held the send finishes
+		// shutting down once that send's round is over.
+		if hold.stopped != nil {
+			<-hold.stopped
+		}
+		w.quiet()
 	}()
 	to := w.rec.next()
-	if outcome.err != nil || len(hold.refuse) > 0 {
-		// A refused send, a lost answer and a refused landing are faults
-		// like any other: no line is due within 90 s across them.
+	// A refused send, a lost answer and a refused landing are faults like
+	// any other: no line is due within 90 s across them. So is a hold
+	// longer than the round's deadline: the unit cuts such a send on its
+	// own clock (agentRoundWait), which the world's Envoy does not see.
+	if outcome.err != nil || len(hold.refuse) > 0 || w.clockNow().Sub(heldAt) > worldRoundWait {
 		w.unhealthy = w.clockNow()
 	}
 	w.f.refuseLanding(nil)
 	w.e.dropHold()
-	w.holding = nil
-	w.awaitSenders()
 	refused, _ := w.rec.between(from, to)
 	w.e.mu.Lock()
 	if p := w.e.byKey[h.key]; p != nil {
 		p.held, p.whileHeld, p.refusedLanding = true, hold.events, refused
 	}
 	w.e.mu.Unlock()
-	if !fromEnd {
-		w.roundDone()
+}
+
+// startARound gives the roster an event or a timer that may start a round
+// of agent, and says which. One time in four while a meeting records, it is
+// that meeting's end (SessionEnded); else one of what can be done now: the
+// clock moves to agent's armed check, a line is stored (LinesStored), the
+// unit's Envoy session opens (EnvoyOpened), or agent sends a JOIN.
+func (w *world) startARound(agent string) string {
+	if w.now != nil && !w.now.endFailed() && w.rng.IntN(4) == 0 {
+		m := w.endMeeting()
+		w.seal(m)
+		w.roster().SessionEnded(m.id)
+		w.quiet()
+		return "the round the end of " + m.id + " started"
+	}
+	var ways []string
+	if _, armed := w.checkOf(agent); armed {
+		ways = append(ways, "timer", "timer")
+	}
+	if w.now != nil {
+		ways = append(ways, "line", "line")
+	}
+	if !w.rig.envoyOpen() {
+		ways = append(ways, "open")
+	}
+	if w.e.live[agent] {
+		ways = append(ways, "join")
+	}
+	if len(ways) == 0 {
+		return "no event and no timer"
+	}
+	switch ways[w.rng.IntN(len(ways))] {
+	case "timer":
+		due, _ := w.checkOf(agent)
+		w.advance(due.Sub(w.clockNow()))
+		return "the round its check armed for " + due.Format("15:04:05.000") + " started"
+	case "line":
+		id := w.now.id
+		w.line()
+		return "the round a line of " + id + " started"
+	case "open":
+		w.toggleEnvoy()
+		return "the round the open of the unit's Envoy session started"
+	default:
+		w.seq++
+		w.deliver(worldMail{joinText, agent, w.seq})
+		return "the round a JOIN from " + agent + " started"
 	}
 }
 
 // whileHeld is one thing the world does while Envoy holds a send open.
-func (w *world) whileHeld(agents []string, fromEnd bool) {
+func (w *world) whileHeld(agents []string) {
 	a := agents[w.rng.IntN(len(agents))]
 	switch p := w.rng.IntN(100); {
 	case p < 18:
@@ -1802,14 +2051,18 @@ func (w *world) whileHeld(agents []string, fromEnd bool) {
 			w.deliver(worldMail{command, a, w.seq})
 		}
 	case p < 88:
-		w.moveClock(time.Duration(1+w.rng.IntN(5000)) * time.Millisecond)
-	case p < 94 && fromEnd:
-		// The round that is due runs beside the end hook's held send.
-		w.moveClock(w.next.Sub(w.clockNow()))
-		w.next = w.next.Add(time.Minute)
-		roster := w.roster()
-		w.rounds++
-		w.sender("the round", func() { roster.Round(context.Background()) }, w.checkDue)
+		w.advance(time.Duration(1+w.rng.IntN(5000)) * time.Millisecond)
+	case p < 92:
+		// The clock moves to the next armed check: a round of another
+		// agent, which its timer starts, runs beside the held send, and one
+		// of the held agent waits for the round that holds it.
+		if due, armed := w.nextCheck(); armed {
+			w.advance(due.Sub(w.clockNow()))
+		} else {
+			w.stopOrReturn(a)
+		}
+	case p < 94:
+		w.readPage()
 	default:
 		w.stopOrReturn(a)
 	}
@@ -1833,14 +2086,21 @@ func (w *world) refuseLanding() {
 	w.say("the store will refuse %q as the held send lands", list)
 }
 
-// settle stops every fault, delivers each refused message, ends the meeting,
-// seals each meeting whose seal is owed, and lets four rounds run.
+// settle stops every fault, opens the unit's Envoy session, delivers each
+// refused message, ends the meeting, seals each meeting whose seal is owed,
+// and lets four intervals pass.
 func (w *world) settle() {
 	w.f.set(0, 0, 0, 0)
 	w.rig.mu.Lock()
+	opened := !w.rig.open
 	w.rig.open = true
 	w.rig.mu.Unlock()
 	w.unhealthy = w.clockNow()
+	if opened {
+		w.say("envoy open true")
+		w.roster().EnvoyOpened()
+		w.quiet()
+	}
 	for range 3 {
 		mail := w.mail
 		w.mail = nil
@@ -1852,17 +2112,19 @@ func (w *world) settle() {
 	if w.now != nil {
 		m := w.endMeeting()
 		w.seal(m)
-		w.roster().SessionEnded(context.Background(), m.id)
+		w.roster().SessionEnded(m.id)
+		w.quiet()
 	}
 	for range 3 {
 		w.sealOwed()
 	}
 	w.say("settled")
-	w.advance(4 * time.Minute)
+	w.advance(4 * worldInterval)
 }
 
 // check checks the world after a step.
 func (w *world) check() {
+	w.checkNamed()
 	byJoin := map[int64][]storedPointer{}
 	stored := w.e.pointers()
 	for i := range stored {
@@ -1891,6 +2153,7 @@ func (w *world) check() {
 	for join, ps := range byJoin {
 		w.checkJoin(join, ps)
 	}
+	w.checkMeetingOrder(stored)
 	open, err := w.rig.store.OpenJoinedAgents()
 	if err != nil {
 		w.t.Fatal(err)
@@ -1899,6 +2162,36 @@ func (w *world) check() {
 		r := &open[i]
 		if m := w.byID[r.SessionID]; m != nil && m.refined {
 			w.problem("OPEN AFTER REFINEMENT: the join %d of %s is open and bound to %s, whose refinement has started", r.ID, r.Agent, m.id)
+		}
+	}
+}
+
+// checkMeetingOrder checks each agent's pointers in the order Envoy stored
+// them: an agent hears every pointer of a meeting before the first pointer
+// of a meeting that began after it, since a round plans the oldest
+// obligation first and stops at the first pointer that does not go
+// (agentWorkLocked, sendAgent), and a failed one goes again before any
+// newer. The one exception is a held send whose unit restarted while Envoy
+// held it: a request still on its way from a unit that has stopped lands
+// when it lands, and no roster orders it.
+func (w *world) checkMeetingOrder(stored []storedPointer) {
+	index := map[string]int{}
+	for i, m := range w.meetings {
+		index[m.id] = i
+	}
+	newest := map[string]*storedPointer{}
+	for i := range stored {
+		p := &stored[i]
+		at, known := index[p.session]
+		if !known || (p.held && slices.Contains(p.whileHeld, "restart")) {
+			continue
+		}
+		q := newest[p.agent]
+		if q != nil && index[q.session] > at {
+			w.problem("ORDER OF MEETINGS: %s got %s of %s after %s of %s, which began later", p.agent, describe(p), p.session, describe(q), q.session)
+		}
+		if q == nil || at > index[q.session] {
+			newest[p.agent] = p
 		}
 	}
 }
@@ -2016,14 +2309,14 @@ func countIn(lines []int64, since, to int64) int64 {
 }
 
 // checkEnd checks what must have arrived once everything has answered for
-// four rounds.
+// four intervals.
 func (w *world) checkEnd() {
 	if len(w.mail) > 0 || len(w.sealsOwed) > 0 {
 		w.problem("SETTLE: after everything answers, %d messages are still refused and %d meetings are not sealed", len(w.mail), len(w.sealsOwed))
 	}
 	owed, err := w.rig.store.JoinedAgentsOwedAPointer()
 	if err != nil || len(owed) > 0 {
-		w.problem("R3 OWED: %d last pointers are still owed after four good rounds (%v)", len(owed), err)
+		w.problem("R3 OWED: %d last pointers are still owed after four good intervals (%v)", len(owed), err)
 	}
 	open, err := w.rig.store.OpenJoinedAgents()
 	if err != nil {
@@ -2200,6 +2493,7 @@ func newWorldEnvoy(f *worldFaults, rec *worldRecord, now func() time.Time) *worl
 	return &worldEnvoy{
 		f: f, rec: rec, now: now, live: map[string]bool{}, away: map[string][]awaySpan{},
 		flights: map[worldFlight][]uint64{}, words: map[string][]worldWord{}, goneRead: map[string]uint64{}, byKey: map[string]*storedPointer{},
+		calls: map[string]int{}, joinAnswers: map[string]uint64{},
 	}
 }
 
@@ -2216,20 +2510,22 @@ func runWorld(t *testing.T, seed int) (problems, record []string, timeline strin
 	w := &world{
 		t: t, seed: seed, rig: rig, f: f, rec: rec, e: e, rng: rng, gone: &atomic.Bool{},
 		byID: map[string]*worldMeeting{}, newest: map[string]uint64{}, joins: map[string]*worldJoin{}, past: map[string]*worldJoin{}, held: map[string]uint64{},
-		next: rig.clock.Now().Add(time.Minute), seen: map[string]bool{},
+		seen: map[string]bool{},
 	}
 	w.cfg = rig.roster.cfg
 	w.cfg.Logf = rec.logf
+	w.cfg.Interval = worldInterval
 	rig.roster = w.newRoster()
 	agents := []string{"a1", "a2", "a3"}
 	for _, a := range agents {
 		e.live[a] = true
 	}
+	w.startUnit()
 	for range 160 {
 		w.step(agents)
 	}
 	w.act("settle", 2*worldStepBound, w.settle)
-	w.act("the checks after four good rounds", worldStepBound, w.checkEnd)
+	w.act("the checks after four good intervals", worldStepBound, w.checkEnd)
 	for _, m := range w.meetings {
 		if !m.failedStart {
 			meetings++
@@ -2492,14 +2788,15 @@ func (u *unansweredRegistry) Lookup(ctx context.Context, id string) (envoy.Sessi
 // for its agent until the meeting has ended and been refined, is never told
 // the lines the room spoke. It is the order seed 304 of the random worlds
 // reached, written out so that it does not depend on that world's draws.
-// The agent was read as gone once, an hour after it was last seen, which
-// ended its first join; it comes back and joins again while nothing
-// records, and from then on the registry does not answer for it, so the
-// roster still holds the answer that it is gone. The meeting records five
-// lines and ends, its sealed hook runs and its refinement replaces the
-// lines, and only then does the registry answer. Each line the room spoke
-// must be in some pointer to the agent; a last pointer that names only the
-// refined line leaves the agent no pointer to the meeting's own lines.
+// The agent was read as gone once, an hour after it was last seen, by the
+// round a stored line of an earlier meeting gave it, which ended its first
+// join; it comes back and joins again while nothing records, and from then
+// on the registry does not answer for it. The meeting records five lines,
+// each stored line an event, and ends; its sealed hook runs and its
+// refinement replaces the lines, and only then does the registry answer.
+// Each line the room spoke must be in some pointer to the agent; a last
+// pointer that names only the refined line leaves the agent no pointer to
+// the meeting's own lines.
 func TestAJoinThatWaitsPastARefinementIsToldTheMeetingsLines(t *testing.T) {
 	runParallel(t)
 	rig := newJoinRig(t, "")
@@ -2507,12 +2804,19 @@ func TestAJoinThatWaitsPastARefinementIsToldTheMeetingsLines(t *testing.T) {
 	cfg := rig.roster.cfg
 	cfg.Envoy = registry
 	rig.roster = NewJoinedAgents(&cfg)
+	t.Cleanup(rig.roster.shutdown)
+	// An agent owed nothing gets no round, so no registry read: the line
+	// of m0 makes agent-1 owed a pointer, and the round that line starts
+	// reads it gone.
+	rig.record("m0")
 	rig.join("agent-1")
 	rig.envoy.gone("agent-1", rig.clock.Now().Add(-2*time.Hour))
-	rig.round()
+	rig.say("m0", "a line")
+	rig.stored("m0")
 	if open, err := rig.store.OpenJoinedAgents(); err != nil || len(open) != 0 {
 		t.Fatalf("control: after a round read agent-1 gone the open joins are %+v (%v), want none", open, err)
 	}
+	rig.end("m0")
 	registry.refusing.Store(true)
 	rig.clock.Advance(time.Minute)
 	rig.join("agent-1")
@@ -2520,19 +2824,24 @@ func TestAJoinThatWaitsPastARefinementIsToldTheMeetingsLines(t *testing.T) {
 	var spoken []int64
 	for range 5 {
 		spoken = append(spoken, rig.say("m1", "a line"))
+		rig.stored("m1")
 		rig.clock.Advance(20 * time.Second)
-		rig.round()
+		rig.settled()
 	}
 	rig.endWrite("m1")
 	if err := rig.roster.SessionSealed("m1"); err != nil {
 		t.Logf("the sealed hook of m1: %v", err)
 	}
-	rig.roster.SessionEnded(context.Background(), "m1")
+	// The end's rounds are over before the refinement starts.
+	rig.roster.SessionEnded("m1")
+	rig.settled()
 	rig.refine("m1")
 	registry.refusing.Store(false)
+	// The agent's own timers run its rounds from here: the retry of what
+	// it could not be sent, one interval after the round that tried.
 	for range 4 {
 		rig.clock.Advance(time.Minute)
-		rig.round()
+		rig.settled()
 	}
 	sent := rig.envoy.to("agent-1")
 	var ranges []string
