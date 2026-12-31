@@ -37,6 +37,13 @@ type Call struct {
 	act            string
 	resolvedPerson string
 	admitted       *Act // the Dispatch write or undo admitAct admitted, for runAct
+
+	// Record, when set, reads the rows of recorder session SessionID as the
+	// caller would tell them: the voice loop first writes what its exchanges
+	// hold and have not written, then reads in its queue of writes, as a wake
+	// does before it tells the voice. It gives an error, not an empty record,
+	// when ctx ends before the read. Unset, wispr_state reads Config.Store.
+	Record func(context.Context) ([]storage.VoiceItem, error)
 }
 
 // Status is a function call's outcome.

@@ -378,7 +378,9 @@ func TestASaidRowCarriesItsExchangesHeardSpan(t *testing.T) {
 	t.Run("an exchange with no heard span", func(t *testing.T) {
 		r := newLoopRig(t, true, nil)
 		c := r.wake("what is happening?")
-		r.l.SegmentsDeleted("sess-0") // drops the open exchange's heard text
+		r.l.mu.Lock()
+		r.l.ex.dropHeard()
+		r.l.mu.Unlock()
 		c.say(t, "It is in review.")
 		if played, _ := c.spoken(); !slices.Equal(played, []string{"It is in review."}) {
 			t.Errorf("played %q, want the voice's speech to play", played)
@@ -582,6 +584,9 @@ func TestHeldAndLateSaidKeepsOneRowPerOwner(t *testing.T) {
 		t.Run(lc.name, func(t *testing.T) {
 			r := newLoopRig(t, lc.keeps, nil)
 			c := r.wake("what is happening?")
+			if lc.keeps {
+				c.toldAtOpen(t) // its read of the record ends the run of words that wait then
+			}
 			c.setPending(1)
 			c.send(TalkEvent{Kind: SpeechStarted, Speech: 11})
 			c.send(TalkEvent{Kind: Said, Speech: 11, Fragment: "a", Text: "  It ships Fri"})
@@ -640,7 +645,9 @@ func TestHeldAndLateSaidKeepsOneRowPerOwner(t *testing.T) {
 
 // Late words wait loopSaidSettle for their next fragment. Fails if a stop or a
 // shutdown inside that wait loses them, or if a session deleted inside it
-// still has them written.
+// still has them written. The end of a sentence whose words came before its
+// exchange ended was held back from the room and those were not, so once the
+// close decides them it has its own row.
 func TestLateSaidStillSettlingIsWrittenOrDropped(t *testing.T) {
 	runParallel(t)
 	for _, tc := range []struct {
@@ -648,8 +655,12 @@ func TestLateSaidStillSettlingIsWrittenOrDropped(t *testing.T) {
 		end  func(*testing.T, *loopRig)
 		want []string
 	}{
-		{"stopped", func(t *testing.T, r *loopRig) { r.l.Stop("button"); drainRecord(t, r) }, []string{"It ships Friday.", "Late answer."}},
-		{"shut down", func(_ *testing.T, r *loopRig) { r.l.Close() }, []string{"It ships Friday.", "Late answer."}},
+		{"stopped", func(t *testing.T, r *loopRig) {
+			r.l.Stop("button")
+			eventually(t, "the conversation gone", r.noTalks)
+			drainRecord(t, r)
+		}, []string{"It ships Friday", "Late answer.", "."}},
+		{"shut down", func(_ *testing.T, r *loopRig) { r.l.Close() }, []string{"It ships Friday", "Late answer.", "."}},
 		{"session deleted", func(t *testing.T, r *loopRig) {
 			r.l.SessionsDeleted([]string{"sess-1"})
 			r.clock.Advance(loopSaidSettle)
@@ -660,6 +671,9 @@ func TestLateSaidStillSettlingIsWrittenOrDropped(t *testing.T) {
 			t.Run(tc.name+", "+lc.name, func(t *testing.T) {
 				r := newLoopRig(t, lc.keeps, nil)
 				c := r.wake("when does it ship?")
+				if lc.keeps {
+					c.toldAtOpen(t) // its read of the record writes the words that wait then
+				}
 				c.setPending(1)
 				c.send(TalkEvent{Kind: Said, Speech: 11, Fragment: "a", Text: "It ships Friday"})
 				c.send(TalkEvent{Kind: SpeechEnded, Speech: 11})

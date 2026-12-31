@@ -277,6 +277,7 @@ type dgRig struct {
 	closings   int
 	start      float64
 	lines      []string
+	told       []string // each wake_told line: its session and its fields
 	speeches   []audio.SpeechEvent
 }
 
@@ -319,10 +320,13 @@ func newDGRig(t *testing.T, change func(*dgRig)) *dgRig {
 		Session:        func() string { return "sess-1" },
 		SessionMark:    func() (string, uint64) { return "sess-1", 1 },
 		SessionOfStart: func(uint64) string { return "sess-1" },
-		Timing: func(event, _ string, _ monoclock.Stamp, _ ...any) {
+		Timing: func(event, session string, _ monoclock.Stamp, kv ...any) {
 			r.mu.Lock()
 			defer r.mu.Unlock()
 			r.lines = append(r.lines, event)
+			if event == "wake_told" {
+				r.told = append(r.told, fmt.Sprintf("%s: %v", session, kv))
+			}
 		},
 	}, r.clock)
 	t.Cleanup(r.l.Close)
@@ -437,6 +441,14 @@ func (r *dgRig) timing() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return slices.Clone(r.lines)
+}
+
+// wakeTold is every wake_told line so far.
+func (r *dgRig) wakeTold() []string {
+	r.timing()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.told)
 }
 
 // refusedTools is heldTools with one function whose schema a google think

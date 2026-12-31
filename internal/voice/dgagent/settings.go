@@ -304,9 +304,13 @@ const maxContext = 25000
 const updateRoom = 6000
 
 const (
-	heldNote   = "The History ends with results the room has not heard yet."
-	recentHead = "What the room said in the last two minutes, for context (it was not said to you):"
-	notesHead  = "What Ghost Wispr told you earlier in this meeting, which the session it was meant for could not hold:"
+	heldNote = "The History ends with results the room has not heard yet."
+	// unfinishedNote follows heldNote when the wake, or the close of the session
+	// that said it, came before the unit had decided all of a reply among them
+	// (Start.Unfinished).
+	unfinishedNote = " You may have been in the middle of the last of your own when the room spoke."
+	recentHead     = "What the room said in the last two minutes, for context (it was not said to you):"
+	notesHead      = "What Ghost Wispr told you earlier in this meeting, which the session it was meant for could not hold:"
 )
 
 // noteRole is the role of a note in a saved conversation: an update a full
@@ -359,20 +363,24 @@ func (it *seedItem) joins() int {
 // once, and not at all when its last line is a held result's text, which
 // the History carries: that note told the result. Over the seed's share of
 // maxContext (maxContext-updateRoom) in all, the oldest words go first: the
-// instructions and the held results stay, and an item cut to fit keeps its
-// newest words.
+// instructions stay, the held results go last, and an item cut to fit keeps
+// its newest words. The prompt says that held results end the History only when
+// one does: the instructions can leave room for none.
 func seeded(s *voice.Start, standing string) (string, []history) {
 	prompt := instructions(standing, s.Functions)
 	room := maxContext - updateRoom - utf8.RuneCountInString(prompt)
 	var held []seedItem
+	heading := heldNote
+	if s.Unfinished {
+		heading += unfinishedNote
+	}
 	for i := range s.Seed.Held {
 		if text := strings.TrimSpace(s.Seed.Held[i].Text); text != "" {
 			held = append(held, seedItem{role: "assistant", text: text, at: s.Seed.Held[i].At, order: i})
 		}
 	}
 	if len(held) > 0 {
-		prompt += "\n\n" + heldNote
-		room -= utf8.RuneCountInString(heldNote) + 2
+		room -= utf8.RuneCountInString(heading) + 2
 	}
 	told := func(note string) bool {
 		return slices.ContainsFunc(held, func(h seedItem) bool { return strings.HasSuffix(note, "\n"+h.text) })
@@ -424,6 +432,9 @@ func seeded(s *voice.Start, standing string) (string, []history) {
 	}
 	held = keepNewest(held, &room)
 	items = keepNewest(items, &room)
+	if len(held) > 0 {
+		prompt += "\n\n" + heading
+	}
 
 	var messages []history
 	var noteTexts, lines []string
