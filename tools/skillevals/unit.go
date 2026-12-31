@@ -292,8 +292,11 @@ const (
 // liveRoute is which route to the live meeting's lines address takes, at any
 // host, or "" for another address.
 func (u *unit) liveRoute(address string) string {
-	path, _, _ := strings.Cut(address, "?")
-	_, path, _ = strings.Cut(path, "/api/sessions/")
+	asked, err := url.Parse(address)
+	if err != nil {
+		return ""
+	}
+	_, path, _ := strings.Cut(asked.Path, "/api/sessions/")
 	switch path {
 	case "current/transcript":
 		return routeTranscript
@@ -315,8 +318,8 @@ func (u *unit) asksRange(address string) bool {
 	return err == nil && bounds.Has("since") && u.liveRoute(address) == routeSegments
 }
 
-// liveLines is the words of the live meeting in the answer to a request.
-func (u *unit) liveLines(got *reply) ([]string, error) {
+// liveLines is the lines of the live meeting in the answer to a request.
+func (u *unit) liveLines(got *reply) ([]transcribe.Segment, error) {
 	route := u.liveRoute(got.address)
 	if route == "" || got.status != http.StatusOK {
 		return nil, nil
@@ -331,11 +334,7 @@ func (u *unit) liveLines(got *reply) ([]string, error) {
 	if err := json.Unmarshal([]byte(got.body), into); err != nil {
 		return nil, fmt.Errorf("the lines at %s: %w", got.address, err)
 	}
-	lines := make([]string, len(answer.Segments))
-	for i := range lines {
-		lines[i] = answer.Segments[i].Text
-	}
-	return lines, nil
+	return answer.Segments, nil
 }
 
 // refuses says what is wrong with the request c of e's agent, or "". p is the

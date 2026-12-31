@@ -1295,15 +1295,15 @@ request of a run served again by this build's API, and fails when:
   default;
 - the skill, an eval's prompt, messages, meetings or expected output, or the command's own prompts
   and tools changed after the runs were recorded;
-- a run or an answer that it got is not what its judge read, for example because the API now answers
-  a request of the run in another form;
+- a run, an answer that it got or a verdict on it is not what its judge read and gave, for example
+  because the API now answers a request of the run in another form;
 - an expectation is new or changed, since no judge read it;
 - a file of runs belongs to no eval, or runs belong to no request. Delete that file; the command
   itself drops the runs of a request that is gone.
 
 CI cannot tell a recorded run from one written by hand, so review a changed run file.
 
-Record the runs that CI refuses again, with a model:
+When CI refuses a run, record it again with a model:
 
 ```bash
 # ANTHROPIC_BASE_URL and ANTHROPIC_AUTH_TOKEN, or ANTHROPIC_API_KEY, name the model provider.

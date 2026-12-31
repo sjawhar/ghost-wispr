@@ -249,10 +249,10 @@ func (r *recorder) runEval(ctx context.Context, e *eval, out *run) error {
 		out.Steps = append(out.Steps, st)
 	}
 	seen := judgeReads(e, out.Steps, got)
-	out.JudgeReadSHA256 = digest(seen)
 	// A model can answer without the verdicts tool, or leave an expectation out.
 	for range 3 {
 		if out.Judged, err = r.judge(ctx, e, seen); err == nil {
+			out.JudgedSHA256 = digest(seen, out.Judged)
 			return nil
 		}
 	}

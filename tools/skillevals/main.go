@@ -11,14 +11,15 @@
 // A second model call judges each run against the eval's expectations, which
 // are prose. Everything else is graded without a model.
 //
-// It records every eval whose recorded input or model is out of date, or those
-// -only names. It writes each eval and each query as it ends, and a new start
-// goes on from there. It writes all runs of an eval, right or wrong: a run
-// that fails is a finding about the skill, not a run to repeat until it passes.
+// It records every eval and query whose record CI refuses as out of date, or
+// those -only names. It writes each eval and each query as it ends, and a new
+// start goes on from there. It writes all runs of an eval, right or wrong: a
+// run that fails is a finding about the skill, not a run to repeat until it
+// passes.
 // The command stops with an error, and writes nothing for that eval, when an
 // agent does not end its turn (maxTurns), when the judge leaves an expectation
-// out three times, or when the provider refuses a call for another reason than
-// its rate limit.
+// out three times, when another model than the one it asked for answers, or
+// when the provider refuses a call for another reason than its rate limit.
 package main
 
 import (
@@ -73,12 +74,13 @@ func record(skillDir, runsDir, model string, count, parallel int, only string) e
 	if err := os.MkdirAll(runsDir, 0o755); err != nil {
 		return err
 	}
-	// The committed runs are the same directory from any place and by any link.
-	runsDir, err := filepath.EvalSymlinks(runsDir)
+	// The committed runs are the same directory from any place and by any link:
+	// a link in the working directory's own path counts too, so Abs is first.
+	runsDir, err := filepath.Abs(runsDir)
 	if err != nil {
 		return err
 	}
-	if runsDir, err = filepath.Abs(runsDir); err != nil {
+	if runsDir, err = filepath.EvalSymlinks(runsDir); err != nil {
 		return err
 	}
 	if strings.HasSuffix(filepath.ToSlash(runsDir), "/"+committedRuns) && (model != defaultModel || count != runsEach) {

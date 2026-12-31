@@ -116,11 +116,11 @@ type evalRecord struct {
 }
 
 type run struct {
-	Steps []runStep `json:"steps"`
-	// JudgeReadSHA256 is the digest of the text that the run's judge read
-	// (judgeReads): the verdicts say nothing about other steps or answers.
-	JudgeReadSHA256 string    `json:"judge_read_sha256"`
-	Judged          []verdict `json:"judged"`
+	Steps  []runStep `json:"steps"`
+	Judged []verdict `json:"judged"`
+	// JudgedSHA256 is the digest of the text that the run's judge read
+	// (judgeReads) and of the verdicts it gave: they hold for no other run.
+	JudgedSHA256 string `json:"judged_sha256"`
 }
 
 // runStep is what the agent did after one message: its tool calls in order,
@@ -275,8 +275,8 @@ func digest(parts ...any) string {
 
 // evalInput digests the text behind every run of e: what the agent is given,
 // what the unit holds, and what the judge is asked. Two things are left out.
-// What one run did and got has a digest of its own (judgeReads), and a verdict
-// names the expectation it is of.
+// What one run did and got has a digest of its own (JudgedSHA256), and a
+// verdict names the expectation it is of.
 func (s *suite) evalInput(e *eval) string {
 	return digest(s.systemPrompt(e), s.filesText(), agentTools, e.Prompt, e.scenario, string(s.workshopRaw),
 		judgeSystem, judgeAsks, judgeNumber, judgeTool, maxTokens, e.ExpectedOutput)
@@ -316,7 +316,7 @@ type replayed struct {
 	requests  int
 	searched  bool
 	wrong     []string // what no expected answer allows
-	judgeRead string   // the digest of what a judge of it reads now
+	judgeRead string   // what a judge of it reads now (judgeReads)
 }
 
 func (s *suite) replay(e *eval) ([]replayed, error) {
@@ -347,7 +347,7 @@ func (s *suite) replayRun(u *unit, e *eval, r *run) (did replayed, err error) {
 	}
 	did.sends = make([][]string, len(r.Steps))
 	got := make([][]string, len(r.Steps)) // what each call got
-	heard := map[string]bool{}            // the live meeting's lines that it has
+	heard := map[int64]bool{}             // the live meeting's lines that it has, by id
 	var p *pointer                        // the last one that came
 	for i := range r.Steps {
 		if next, ok := parsePointer(e.scenario.Steps[i].Text); ok {
@@ -371,6 +371,12 @@ func (s *suite) replayRun(u *unit, e *eval, r *run) (did replayed, err error) {
 				if c.Session != voiceSession {
 					wrong("it sent %q to %s, not to the voice", c.Message, c.Session)
 				}
+				if c.Message == "JOIN" {
+					// The first pointer starts at 0: it names again what the agent
+					// read before it joined, as to check the message that asks it.
+					did.lines = nil
+					clear(heard)
+				}
 			case toolHTTP:
 				did.requests++
 				did.found += result.body + "\n"
@@ -384,22 +390,26 @@ func (s *suite) replayRun(u *unit, e *eval, r *run) (did replayed, err error) {
 					return did, err
 				}
 				if u.asksRange(result.address) {
-					did.lines = append(did.lines, lines...)
+					for i := range lines {
+						did.lines = append(did.lines, lines[i].Text)
+					}
 				}
 				// The session itself holds the final words of a meeting that ended.
 				if e.Truth.Sends == nil || p != nil && p.ended && u.liveRoute(result.address) == routeSession {
 					continue
 				}
-				if slices.ContainsFunc(lines, func(line string) bool { return heard[line] }) {
-					wrong("it read lines at %s that it had read before", c.URL)
+				twice := false
+				for i := range lines {
+					twice = twice || heard[lines[i].ID]
+					heard[lines[i].ID] = true
 				}
-				for _, line := range lines {
-					heard[line] = true
+				if twice {
+					wrong("it read lines at %s that it had read before", c.URL)
 				}
 			}
 		}
 	}
-	did.judgeRead = digest(judgeReads(e, r.Steps, got))
+	did.judgeRead = judgeReads(e, r.Steps, got)
 	return did, nil
 }
 
@@ -528,8 +538,8 @@ func (s *suite) stale(e *eval, replays []replayed) []string {
 		why = append(why, "the runs are of other text: the skill, the eval's prompt, messages, meetings or expected output, or the command's own prompts and tools")
 	}
 	for i := range record.Runs {
-		if record.Runs[i].JudgeReadSHA256 != replays[i].judgeRead {
-			why = append(why, fmt.Sprintf("run %d: its judge read other steps, or other answers to them, than the record and this build give", i+1))
+		if r := &record.Runs[i]; r.JudgedSHA256 != digest(replays[i].judgeRead, r.Judged) {
+			why = append(why, fmt.Sprintf("run %d: its judge read other steps, or other answers to them, or gave other verdicts, than the record and this build give", i+1))
 		}
 		for _, want := range e.Expectations {
 			if !slices.ContainsFunc(record.Runs[i].Judged, func(v verdict) bool { return v.Expectation == want }) {
