@@ -415,12 +415,14 @@ func (r *troubledRecorder) AddVoiceItem(item storage.VoiceItem) (int64, bool, er
 // that voice the start of a late answer. The rest comes, and the unit reads it
 // for the voice, which then says the start. When the read failed, since another
 // answer could not be stored, or the voice did not take the wake's text, or got
-// the call's answer only once it spoke, the rest waits and the next wake tells
-// it. In the controls the voice got the read, so most of what it was told, the
-// start, ends the rest too; and with no read the rest waits.
+// the call's answer only once it spoke, also with words that the room did not
+// hear, the rest waits and the next wake tells it, decided or not. In the
+// controls the voice got the read, so most of what it was told, the start, ends
+// the rest too; and with no read the rest waits.
 func TestTheRestOfAnAnswerWaitsUntilItsVoiceGetsIt(t *testing.T) {
 	runParallel(t)
 	const start, rest, other = "Bridge seventeen reopens beside the northern harbor today.", " Ferries resume tomorrow.", "Gate charlie closed."
+	const speech = 978 // the one that says the start aloud
 	waits := []string{strings.TrimSpace(rest)}
 	for _, tc := range []struct {
 		read, trouble string
@@ -434,9 +436,11 @@ func TestTheRestOfAnAnswerWaitsUntilItsVoiceGetsIt(t *testing.T) {
 		{"call", "", []bool{true, false}, nil},
 		{"call", "the read fails", []bool{true, false}, append(waits, other)},
 		{"call", "the voice speaks before it", []bool{true, false}, waits},
+		{"call", "the voice began unheard before it", []bool{true, false}, waits},
 	} {
-		for _, keeps := range tc.keeps {
-			t.Run(fmt.Sprintf("%s/%s/keeps its session %v", tc.read, tc.trouble, keeps), func(t *testing.T) {
+		for n := range 2 * len(tc.keeps) {
+			keeps, decided := tc.keeps[n/2], n%2 != 0
+			t.Run(fmt.Sprintf("%s/%s/keeps its session %v/decided %v", tc.read, tc.trouble, keeps, decided), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					store := &troubledRecorder{}
 					r, _, old := lateAnswerRigWith(t, false, func(cfg *LoopConfig, r *loopRig, rec *heldRecorder) {
@@ -444,11 +448,13 @@ func TestTheRestOfAnAnswerWaitsUntilItsVoiceGetsIt(t *testing.T) {
 						store.heldRecorder = rec
 						cfg.Recorder, cfg.Tools = store, newWatchedTools(store)
 					})
+					var keys []string
 					late := func(speech uint64, text string) {
 						t.Helper()
 						if !old.send(TalkEvent{Kind: Said, Speech: speech, Fragment: text, Text: text}) {
 							t.Fatalf("the loop did not take %q", text)
 						}
+						keys = append(keys, text)
 						r.clock.Advance(loopSaidSettle)
 						synctest.Wait()
 					}
@@ -479,17 +485,30 @@ func TestTheRestOfAnAnswerWaitsUntilItsVoiceGetsIt(t *testing.T) {
 							t.Fatalf("control: the wake gave the voice %q, and is still to fail one with %q", next.text, toFail)
 						}
 					case "call":
-						if tc.trouble == "the voice speaks before it" {
+						switch tc.trouble {
+						case "the voice speaks before it":
 							store.gate = make(chan struct{})
+						case "the voice began unheard before it":
+							for _, e := range []TalkEvent{
+								{Kind: Said, Speech: speech, Fragment: "unheard", Text: "Well, "},
+								{Kind: Delivered, Fragments: []string{"unheard"}, Outcome: OutcomeUnknown},
+							} {
+								if !next.by.send(e) {
+									t.Fatalf("the loop did not take %+v", e)
+								}
+							}
+							r.clock.Advance(10 * time.Millisecond)
 						}
 						askState(t, next.by, "state")
 						synctest.Wait()
-						if a, _ := answerTo(next.by, "state"); strings.Contains(a.Output, waits[0]) != (tc.trouble == "") {
+						if a, _ := answerTo(next.by, "state"); strings.Contains(a.Output, waits[0]) != (tc.trouble == "" || tc.trouble == "the voice began unheard before it") {
 							t.Fatalf("control: wispr_state said %q", a.Output)
 						}
 					}
 					r.clock.Advance(10 * time.Millisecond)
-					next.by.say(t, start)
+					if !next.by.send(TalkEvent{Kind: Said, Speech: speech, Text: start}) {
+						t.Fatal("the loop did not take the start aloud")
+					}
 					r.clock.Advance(10 * time.Millisecond)
 					if store.gate != nil {
 						close(store.gate)
@@ -499,6 +518,9 @@ func TestTheRestOfAnAnswerWaitsUntilItsVoiceGetsIt(t *testing.T) {
 						}
 					}
 					store.down.Store(false)
+					if decided {
+						decide(t, r, old, OutcomeHeld, keys...)
+					}
 					next.by.setPending(0)
 					r.quiet()
 					synctest.Wait()
