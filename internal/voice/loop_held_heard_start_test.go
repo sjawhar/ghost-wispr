@@ -390,22 +390,17 @@ func TestWordsThatNoReadToldWaitThoughTheirRowGrows(t *testing.T) {
 	}
 }
 
-// troubledRecorder is the record of a store in trouble: the inserts of a said row
-// fail while down is set, and the next insert of a call row waits until gate
-// closes, and with it all that the loop queued after it.
-type troubledRecorder struct {
+// downRecorder is the record of a store whose inserts of a said row fail while
+// down is set.
+type downRecorder struct {
 	*heldRecorder
 	down atomic.Bool
-	gate chan struct{} // set before the loop writes the call's row
 }
 
 //nolint:gocritic // hugeParam: voice.Recorder passes the item by value
-func (r *troubledRecorder) AddVoiceItem(item storage.VoiceItem) (int64, bool, error) {
-	switch {
-	case item.Kind == "said" && r.down.Load():
+func (r *downRecorder) AddVoiceItem(item storage.VoiceItem) (int64, bool, error) {
+	if item.Kind == "said" && r.down.Load() {
 		return 0, false, errors.New("store unavailable")
-	case item.Kind == "call" && r.gate != nil:
-		<-r.gate
 	}
 	return r.heldRecorder.AddVoiceItem(item)
 }
@@ -442,7 +437,7 @@ func TestTheRestOfAnAnswerWaitsUntilItsVoiceGetsIt(t *testing.T) {
 			keeps, decided := tc.keeps[n/2], n%2 != 0
 			t.Run(fmt.Sprintf("%s/%s/keeps its session %v/decided %v", tc.read, tc.trouble, keeps, decided), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
-					store := &troubledRecorder{}
+					store := &downRecorder{}
 					r, _, old := lateAnswerRigWith(t, false, func(cfg *LoopConfig, r *loopRig, rec *heldRecorder) {
 						r.syncJournal = true
 						store.heldRecorder = rec
@@ -467,6 +462,7 @@ func TestTheRestOfAnAnswerWaitsUntilItsVoiceGetsIt(t *testing.T) {
 						store.down.Store(true)
 						late(977, other)
 					}
+					answer := func() {} // lets the voice get the call's answer
 					switch tc.read {
 					case "wake":
 						if tc.trouble == "the voice does not take it" {
@@ -487,7 +483,7 @@ func TestTheRestOfAnAnswerWaitsUntilItsVoiceGetsIt(t *testing.T) {
 					case "call":
 						switch tc.trouble {
 						case "the voice speaks before it":
-							store.gate = make(chan struct{})
+							answer = next.by.blockAnswers()
 						case "the voice began unheard before it":
 							for _, e := range []TalkEvent{
 								{Kind: Said, Speech: speech, Fragment: "unheard", Text: "Well, "},
@@ -501,7 +497,7 @@ func TestTheRestOfAnAnswerWaitsUntilItsVoiceGetsIt(t *testing.T) {
 						}
 						askState(t, next.by, "state")
 						synctest.Wait()
-						if a, _ := answerTo(next.by, "state"); strings.Contains(a.Output, waits[0]) != (tc.trouble == "" || tc.trouble == "the voice began unheard before it") {
+						if a, _ := answerTo(next.by, "state"); strings.Contains(a.Output, waits[0]) != (tc.trouble != "the read fails") {
 							t.Fatalf("control: wispr_state said %q", a.Output)
 						}
 					}
@@ -510,13 +506,8 @@ func TestTheRestOfAnAnswerWaitsUntilItsVoiceGetsIt(t *testing.T) {
 						t.Fatal("the loop did not take the start aloud")
 					}
 					r.clock.Advance(10 * time.Millisecond)
-					if store.gate != nil {
-						close(store.gate)
-						synctest.Wait()
-						if a, _ := answerTo(next.by, "state"); !strings.Contains(a.Output, waits[0]) {
-							t.Fatalf("control: wispr_state said %q, without the rest", a.Output)
-						}
-					}
+					answer()
+					synctest.Wait()
 					store.down.Store(false)
 					if decided {
 						decide(t, r, old, OutcomeHeld, keys...)
