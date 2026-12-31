@@ -912,8 +912,13 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	// agents fixes each join's last range in it, over the lines the unit
 	// stored.
 	sealErr := m.runSessionSealedHook(sessionID)
-	if sealErr != nil {
-		m.logger.Warn("the session's lines are not sealed for everything that counts them; its refinement waits until they are", "operation", "end_session", "session_id", sessionID, "error", sealErr)
+	// warnUnsealed logs, when the hook reported the lines unsealed, what
+	// follows on this end's path: only a refinement that waits calls the
+	// hook again (awaitSessionSealed).
+	warnUnsealed := func(follows string) {
+		if sealErr != nil {
+			m.logger.Warn("the session's lines are not sealed for everything that counts them; "+follows, "operation", "end_session", "session_id", sessionID, "error", sealErr)
+		}
 	}
 	// Words spoken after the recording closed waited in the buffer
 	// (flushBuffer): they open the next session once this one has ended.
@@ -923,6 +928,7 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	if minSegs > 0 {
 		count, err := m.store.CountSegments(sessionID)
 		if err == nil && count < minSegs {
+			warnUnsealed("the session is too short to keep, so the end starts no refinement and does not call the hook again")
 			if m.hub != nil {
 				m.hub.BroadcastSessionEnded(sessionID, endedAt.Sub(startedAt))
 			}
@@ -944,10 +950,12 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 		// A test session's words never leave the unit (ArmTestSessions): no
 		// refinement, and no summary, which would also sync it to Drive and
 		// announce it.
+		warnUnsealed("a test session is not refined, and the end does not call the hook again")
 		return nil
 	}
 
 	if owesRefinement {
+		warnUnsealed("its refinement waits until they are")
 		started := m.goUnlessStopped(func(ctx context.Context) {
 			attempt := m.beginRefinement(sessionID)
 			defer m.endRefinement(sessionID, attempt)
@@ -963,6 +971,8 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 			// lines leaves it.
 			m.batchLogger.Info("batch refinement not started: the stop came before the end started it; the next start runs it", "operation", "end_session", "session_id", sessionID)
 		}
+	} else {
+		warnUnsealed("the end starts no refinement (no batch transcription, or no recording) and does not call the hook again; a later refinement calls it first")
 	}
 
 	m.Go(func(ctx context.Context) { m.generateSummary(ctx, sessionID, startedAt) })
@@ -1634,10 +1644,13 @@ func (m *Manager) SetRefinementWarningHook(hook func(sessionID, warning string))
 // buffer, so what f learns is sent by the work that follows it.
 //
 // f reports whether what it must do with the session's lines before they
-// are replaced is done. While it reports an error, the session's refinement
-// does not start: it waits, and calls f again until f reports nil or the
-// stop comes (awaitSessionSealed). A refinement the stop finds waiting does
-// not start; it was marked owed before the wait began (the end's own write,
+// are replaced is done. The end calls f once. While f reports an error, a
+// refinement the end owes does not start: it waits, and calls f again until
+// f reports nil or the stop comes (awaitSessionSealed). An end that owes
+// none (no batch transcription, no recording, a test session, or a short
+// session it discards) calls f once and not again, whatever f reports, and
+// its warning says so. A refinement the stop finds waiting does not start;
+// it was marked owed before the wait began (the end's own write,
 // storage.OwesRefinement, or RefineSession's mark), and only its claim
 // clears that mark while the session is still refined, so the next start
 // owes that refinement one automatic retry, which calls f first again. A
