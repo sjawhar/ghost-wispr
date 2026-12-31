@@ -1,6 +1,7 @@
 package voice
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -209,7 +210,7 @@ type Loop struct {
 	heldMu         sync.Mutex // serializes delivery with clearing a finished meeting
 	heldTimer      loopTimer
 	heldGeneration uint64
-	heldEpoch      uint64
+	heldChanged    map[string]bool // the sessions ended or deleted since the delivery under way began (Deliver)
 	heldLit        bool
 	heldFor        string
 	later          []func() // run once mu is released (unlock)
@@ -402,7 +403,8 @@ type loopFragment struct {
 type loopSound struct {
 	cancel    context.CancelFunc
 	sessionID string
-	answer    bool // a held result's answer sound, which a wake cuts
+	answer    bool            // a held result's answer sound, which a wake cuts
+	pb        *audio.Playback // its playback once begun; mu
 }
 
 // NewLoop starts a loop; Close stops it.
@@ -475,6 +477,14 @@ func (l *Loop) now() time.Time { return l.cfg.Clock.Now() }
 func (l *Loop) SessionStarted(sessionID string, seq uint64) {
 	l.mu.Lock()
 	defer l.unlock()
+	// A turn kept while no session was settled is this start's; it keeps the
+	// session from now on, so the start record forgetting the start later
+	// does not leave the turn with none.
+	for i := range l.recent {
+		if r := &l.recent[i]; r.session == "" && r.starts+1 == seq {
+			r.session = cmp.Or(l.sessionOfStart(seq), sessionID)
+		}
+	}
 	if ex := l.ex; ex != nil && !ex.bound && seq == ex.openSeq+1 {
 		if id := l.sessionOfStart(seq); id != "" {
 			sessionID = id
@@ -503,7 +513,7 @@ func (l *Loop) MidAnswerGaps() int64 {
 func (l *Loop) SessionEnded(sessionID string) {
 	l.mu.Lock()
 	defer l.unlock()
-	l.heldEpoch++
+	l.heldChangedLocked(sessionID)
 	l.cancelHeldSessionLocked(sessionID)
 	l.clearPendingAnnouncementsLocked(sessionID)
 	if rec := l.cfg.Recorder; rec != nil && sessionID != "" {
@@ -566,7 +576,7 @@ func (l *Loop) SegmentsDeleted(sessionID string) {
 // no row.
 func (l *Loop) SessionsDeleted(sessionIDs []string) {
 	l.mu.Lock()
-	l.heldEpoch++
+	l.heldChangedLocked(sessionIDs...)
 	defer l.unlock()
 	for _, id := range sessionIDs {
 		l.dropRecentLocked(id)
@@ -799,6 +809,9 @@ func (l *Loop) playWhenLocked(pcm []byte, first func(at monoclock.Stamp), allowe
 	l.gs.spawn(func() {
 		defer cancel()
 		pb := out.Begin(audio.InputChime, new(byte))
+		l.mu.Lock()
+		s.pb = pb
+		l.mu.Unlock()
 		const frame = 960 // 20 ms at 24 kHz mono PCM16
 		for off := 0; off < len(pcm); off += frame {
 			if allowed != nil && !allowed() {
@@ -822,16 +835,26 @@ func (l *Loop) playWhenLocked(pcm []byte, first func(at monoclock.Stamp), allowe
 // cutAnswerSoundsLocked cuts every answer sound playing, with the audio of
 // it still queued for the speaker.
 func (l *Loop) cutAnswerSoundsLocked() {
-	cut := false
+	l.cutSoundsLocked(func(s *loopSound) bool { return s.answer })
+}
+
+// cutSoundsLocked cuts each sound playing that cut picks, with the audio of
+// it the Output still holds, and no other sound (audio.Output.CancelPlaybacks).
+// A sound whose playback has not begun writes nothing once its context ends.
+func (l *Loop) cutSoundsLocked(cut func(*loopSound) bool) {
+	var playbacks []*audio.Playback
 	for s := range l.sounds {
-		if s.answer {
-			s.cancel()
-			delete(l.sounds, s)
-			cut = true
+		if !cut(s) {
+			continue
+		}
+		s.cancel()
+		delete(l.sounds, s)
+		if s.pb != nil {
+			playbacks = append(playbacks, s.pb)
 		}
 	}
-	if cut && l.cfg.Output != nil {
-		l.cfg.Output.Cancel(audio.InputChime)
+	if len(playbacks) > 0 && l.cfg.Output != nil {
+		l.cfg.Output.CancelPlaybacks(playbacks...)
 	}
 }
 
@@ -1073,15 +1096,20 @@ func sameSession(tk *talk, ex *loopExchange) bool {
 }
 
 // seedLocked is a new conversation's seed in sessionID: its saved
-// conversation and the last two minutes of the room (NewSeed).
+// conversation and the last two minutes of the room (NewSeed) said in that
+// meeting, or with no session settled yet. An ended meeting's end can reach
+// the loop after the next meeting started, and a conversation of the next
+// one gets none of its words meanwhile.
 func (l *Loop) seedLocked(sessionID string) Seed {
 	var saved []SeedTurn
 	if sessionID != "" && sessionID == l.savedFor {
 		saved = l.saved
 	}
-	recent := make([]TurnText, len(l.recent))
+	var recent []TurnText
 	for i := range l.recent {
-		recent[i] = l.recent[i].TurnText
+		if owner := l.sessionOfTurnLocked(&l.recent[i]); owner == "" || owner == sessionID {
+			recent = append(recent, l.recent[i].TurnText)
+		}
 	}
 	return NewSeed(saved, recent, l.now())
 }
@@ -2851,7 +2879,8 @@ func (l *Loop) dropRecentLocked(sessionID string) {
 }
 
 // sessionOfTurnLocked is r's recorder session, or "" while the start it
-// waits for has not settled.
+// waits for has not settled, or once the start record forgot a start whose
+// hook never reached the loop (SessionStarted fixes a turn's session).
 func (l *Loop) sessionOfTurnLocked(r *recentTurn) string {
 	if r.session != "" {
 		return r.session
