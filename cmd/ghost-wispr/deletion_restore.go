@@ -428,7 +428,11 @@ const refinementRetryWarningKeyPrefix = "retry-refinement-"
 // it failed, until a retry succeeds. A retry whose attempt was superseded
 // (session.ErrRefinementSuperseded) failed after a newer attempt at the
 // session's refinement began, whose outcome stands: it warns of nothing.
-func retryRefinementWithFailureWarning(ctx context.Context, registry *warningsRegistry, sessionID string, retry func(context.Context, string) error) error {
+// Another failure is warned through unlessRefined, which warns only when no
+// other attempt is refining the session or has refined it since the retry
+// began (segmentDeleteRunner.retryFailureFence), and reports whether it
+// warned; nil warns every failure.
+func retryRefinementWithFailureWarning(ctx context.Context, registry *warningsRegistry, sessionID string, unlessRefined func(warn func()) bool, retry func(context.Context, string) error) error {
 	err := retry(ctx, sessionID)
 	if err == nil {
 		registry.Clear(refinementRetryWarningKeyPrefix + sessionID)
@@ -438,8 +442,55 @@ func retryRefinementWithFailureWarning(ctx context.Context, registry *warningsRe
 		slog.Info("retry refinement superseded by a newer attempt, whose outcome stands", "session_id", sessionID, "error", err)
 		return err
 	}
-	recordRefinementRetryFailure(registry, sessionID, err)
+	warn := func() { recordRefinementRetryFailure(registry, sessionID, err) }
+	if unlessRefined == nil {
+		warn()
+	} else if !unlessRefined(warn) {
+		slog.Info("retry refinement failed, but another attempt is refining the session or refined it since the retry began; its outcome stands, and no failure is warned", "session_id", sessionID, "error", err)
+	}
 	return err
+}
+
+// refinementAttempts says whether an attempt at a session's refinement is
+// under way (session.Manager.UnlessRefining).
+type refinementAttempts interface {
+	UnlessRefining(sessionID string, write func()) bool
+}
+
+// retryFailureFence returns, as a Retry of session sessionID's refinement
+// begins, what warns of its failure (retryRefinementWithFailureWarning). A
+// failure such as a restore that fails comes before the Retry's own attempt
+// begins, so its error carries no sign of another attempt. It warns only
+// while no attempt at the refinement is under way: the runner's background
+// is the session manager, whose UnlessRefining runs the warning under the
+// lock an attempt begins under (a background that tracks no attempts warns
+// at once). And it warns only while no attempt has completed the refinement
+// since the Retry began: one that did moved the refined revision past the
+// one read here (storage.SQLiteStore.PublishRefinementAtGeneration). A
+// refinement completed before the Retry began is still warned of, since the
+// Retry route refuses none. A session it cannot read is warned of.
+func (d *segmentDeleteRunner) retryFailureFence(sessionID string) func(warn func()) bool {
+	began := -1
+	if current, err := d.store.GetSession(sessionID); err == nil {
+		began = current.RefinedRevision
+	}
+	return func(warn func()) bool {
+		warned := false
+		check := func() {
+			current, err := d.store.GetSession(sessionID)
+			if err == nil && began >= 0 && current.RefinementStatus == storage.RefinementCompleted && current.RefinedRevision > began {
+				return
+			}
+			warn()
+			warned = true
+		}
+		if attempts, ok := d.background.(refinementAttempts); ok {
+			attempts.UnlessRefining(sessionID, check)
+		} else {
+			check()
+		}
+		return warned
+	}
 }
 
 // recordRefinementRetryFailure keeps on /api/status, until a Retry of session
@@ -464,7 +515,7 @@ func (d *segmentDeleteRunner) retryRefinement(ctx context.Context, sessionID str
 		return d.restoreRefinementRecording(ctx, d.store, &session, d.audioDir(), d.ensureRecordings)
 	}
 	return d.background.Run(ctx, func(ctx context.Context) error {
-		return retryRefinementWithFailureWarning(ctx, d.warnings, sessionID, func(ctx context.Context, sessionID string) error {
+		return retryRefinementWithFailureWarning(ctx, d.warnings, sessionID, d.retryFailureFence(sessionID), func(ctx context.Context, sessionID string) error {
 			return retryRefinementAfterRestoringRecording(ctx, sessionID, ensure, func(ctx context.Context, sessionID string) error {
 				return retryRefinementWithWarningClear(ctx, d.warnings, d.store, sessionID, d.refine)
 			})

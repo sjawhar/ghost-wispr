@@ -39,7 +39,7 @@ func setEverySessionWarning(t *testing.T, registry *warningsRegistry, id string)
 		registry.Set(recordingMismatchWarningPrefix+id, fmt.Sprintf("Recording for session %s does not match its Google Drive copy; local audio is retained.", id))
 	})
 	failed := errors.New("batch transcription not configured")
-	if err := retryRefinementWithFailureWarning(context.Background(), registry, id, func(context.Context, string) error { return failed }); !errors.Is(err, failed) {
+	if err := retryRefinementWithFailureWarning(context.Background(), registry, id, nil, func(context.Context, string) error { return failed }); !errors.Is(err, failed) {
 		t.Fatalf("retry refinement of %s = %v, want %v", id, err, failed)
 	}
 	refinementModelWarningHook(registry)(id, "the model the deleted text was recorded under cannot be used")

@@ -390,3 +390,103 @@ func TestAMergeWhoseRestoreFailsRecordsNoFailureOverARetry(t *testing.T) {
 		})
 	}
 }
+
+// TestARetryWhoseRestoreFailsWarnsNoFailureOverAnotherAttempt fails if a
+// person's Retry whose restore of the session's recording fails, before its
+// own RefineSession begins an attempt, leaves "Retry refinement failed" on
+// /api/status while another attempt at the refinement completed it after the
+// Retry began, or is refining it. The restore's error carries no sign of the
+// other attempt, and the Retry wrapper (retryRefinementWithFailureWarning)
+// warned of it. A failure with no other attempt is still warned, also when
+// the refinement was completed before the Retry began.
+func TestARetryWhoseRestoreFailsWarnsNoFailureOverAnotherAttempt(t *testing.T) {
+	runParallel(t)
+	for _, test := range []struct {
+		name string
+		// other is the other attempt at the refinement: "" for none,
+		// "before" for one that completed before the Retry began,
+		// "completed" for one that completes during the Retry's restore,
+		// "waiting" for one that waits for the sealed lines when the
+		// restore fails.
+		other  string
+		warned bool
+	}{
+		{name: "another attempt completed during the restore", other: "completed"},
+		{name: "another attempt waits when the restore fails", other: "waiting"},
+		{name: "control: no other attempt", warned: true},
+		{name: "control: the refinement completed before the Retry began", other: "before", warned: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := newRefinedSession(t, func(db *storage.SQLiteStore) session.Store { return db })
+			// The recording was removed from this unit, so the Retry
+			// restores it first (retryRefinement).
+			if _, err := s.db.DB().Exec(`UPDATE sessions SET audio_removed_at = ? WHERE id = ?`, "2026-11-20T09:00:00Z", s.id); err != nil {
+				t.Fatal(err)
+			}
+			var sealed atomic.Bool
+			sealed.Store(test.other != "waiting")
+			asked := make(chan struct{}, 1)
+			s.manager.SetSessionSealedHook(func(string) error {
+				if sealed.Load() {
+					return nil
+				}
+				select {
+				case asked <- struct{}{}:
+				default:
+				}
+				return errors.New("the session's lines are not sealed yet")
+			})
+			if test.other == "before" {
+				if err := s.manager.RefineSession(context.Background(), s.id, s.audio, s.started); err != nil {
+					t.Fatalf("control: the earlier refinement: %v", err)
+				}
+			}
+			restoring, fail := make(chan struct{}), make(chan struct{})
+			warnings := newWarningsRegistry()
+			runner := retryRunner(s.db, func() string { return s.dir }, func(context.Context, storage.Session) (deletionRecordingSet, error) {
+				close(restoring)
+				<-fail
+				return deletionRecordingSet{}, errors.New("synthetic failure of the Retry's restore")
+			}, s.manager.RefineSession, warnings)
+			runner.background = s.manager // as the app's runner has it
+			pressed := make(chan error, 1)
+			go func() { pressed <- runner.retryRefinement(context.Background(), s.id) }()
+			waitSuperseded(t, restoring, "the Retry did not restore the removed recording")
+			other := make(chan error, 1)
+			switch test.other {
+			case "completed":
+				other <- s.manager.RefineSession(context.Background(), s.id, s.audio, s.started)
+			case "waiting":
+				go func() { other <- s.manager.RefineSession(context.Background(), s.id, s.audio, s.started) }()
+				waitSuperseded(t, asked, "the other attempt did not wait for the sealed lines")
+			}
+			close(fail)
+			select {
+			case err := <-pressed:
+				if err == nil {
+					t.Fatal("control: the Retry whose restore failed returned no error")
+				}
+			case <-time.After(60 * time.Second):
+				t.Fatal("the Retry did not return within 60 s")
+			}
+			if warned := len(warnings.KeysWithPrefix(refinementRetryWarningKeyPrefix)) == 1; warned != test.warned {
+				t.Errorf("after the Retry's restore failed, /api/status warns %v; want a Retry warning: %t", warnings.List(), test.warned)
+			}
+			if test.other != "completed" && test.other != "waiting" {
+				return
+			}
+			sealed.Store(true)
+			select {
+			case err := <-other:
+				if err != nil {
+					t.Fatalf("the other attempt: %v", err)
+				}
+			case <-time.After(60 * time.Second):
+				t.Fatal("the other attempt did not return within 60 s")
+			}
+			if status, transcript := s.refinement(t); status != storage.RefinementCompleted || transcript != supersededLine {
+				t.Errorf("control: the other attempt left the refinement %q with %q; want it completed with %q", status, transcript, supersededLine)
+			}
+		})
+	}
+}
