@@ -2265,13 +2265,13 @@ must show `"voice":{"enabled":true,"engine":"gptlive"}`.
 
 `deploy/pi/accept-voice.sh` checks the meeting voice, GPT-Live and Deepgram's Voice Agent, on the
 Pi. Most of its steps run on the loopback, so nothing plays in the room and nothing of the room is
-recorded; measurement 1 (point 8) is the one step of the driver that records the room, and the
-takes of point 9 record it through the unit. For both, tell the people in the room that a test
-recording is running; nobody has to agree to it. The Pi's release does not hold the driver, so copy it
-to the Pi from a tailnet member device, in a checkout of the commit the Pi runs (its
-`/api/version`), with `recording-times.awk` and `pi-lib.sh`, which the driver reads beside itself
-(each `.env` it writes, and the restore's, goes in place with `pi-lib.sh`'s `durable_rename`, in the
-mode the `.env` has: "The release and its deploy set"):
+recorded; measurement 1 (point 8) and `unheard-notice` (point 5) are the steps of the driver that
+record the room, and the takes of point 9 record it through the unit. For each, tell the people in
+the room that a test recording is running; nobody has to agree to it. The Pi's release does not
+hold the driver, so copy it to the Pi from a tailnet member device, in a checkout of the commit the
+Pi runs (its `/api/version`), with `recording-times.awk` and `pi-lib.sh`, which the driver reads
+beside itself (each `.env` it writes, and the restore's, goes in place with `pi-lib.sh`'s
+`durable_rename`, in the mode the `.env` has: "The release and its deploy set"):
 
 ```bash
 d=$(ssh ghost-wispr@ghost-wispr 'mktemp -d') &&
@@ -2387,6 +2387,19 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    session id that it does not hold. Each must report the failure, in a `PASS` line. A probe that
    reports success there reports success whatever it reads, so it is blind: the step prints
    `UNKNOWN` naming it, makes none of its real reads, and exits 2.
+
+   `unheard-notice` records the room, on the unit as it runs: it writes no `.env` and restarts
+   nothing. It needs a person at the Pi, who tells the people in the room that a test recording is
+   running, presses the power button when the step asks, reads a short test text aloud and asks
+   Wispr nothing. While the person reads, a test Envoy session (`ghost-wispr agent-probe --listen`)
+   sends the voice one message that nobody asks for; the person then pauses with the power button,
+   which ends the meeting. Within 2 minutes after the pause, the test session must get exactly one
+   reply to that message, from the voice's own Envoy session, with the notice that nobody heard
+   it. The step prints counts and times, never a word, and its exit deletes the meeting on the unit
+   and its folder on Drive, with the Pi's own Google identity. On a release whose `agent-probe` has
+   no `--listen`, the step says so in a `NOTE` and sends the message itself: there, no message is a
+   `FAIL`, as is a first message that is not the notice, and the notice itself is `UNKNOWN`, never
+   a `PASS`.
 
    `playback-cancel` starts with `ghost-wispr play-sound wake` and `ghost-wispr play-sound start`,
    which each play that sound once on the speaker as the unit plays it and return once the
@@ -2616,11 +2629,12 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    most 15 % and every speaker keeping one label across both; a word with no speaker keeps none.
    `UNKNOWN` means a control stretch got no label or more than one, so Deepgram's score is not
    trusted, or a speaker's labels could not be compared.
-8. Measurement 1, `--step measure-echo --played-text speech.txt --read-text reading.txt`, is the one
-   step of the driver that records the room. It needs a person at the Pi, a second reader and a
-   laptop with a loudspeaker, and the person tells the people in the room that a test recording is
-   running; it does not need the loopback. It runs on the unit as it is: it neither writes `.env`
-   nor restarts the unit, so the microphone and the speaker stay the Jabra. `--played-text` is the
+8. Measurement 1, `--step measure-echo --played-text speech.txt --read-text reading.txt`, is one of
+   the two steps of the driver that record the room (`unheard-notice`, point 5, is the other). It
+   needs a person at the Pi, a second reader and a laptop with a loudspeaker, and the person tells
+   the people in the room that a test recording is running; it does not need the loopback. It runs
+   on the unit as it is: it neither writes `.env` nor restarts the unit, so the microphone and the
+   speaker stay the Jabra. `--played-text` is the
    known speech, one
    paragraph a line, each short enough for the unit to synthesize within its 30 s limit, and none
    saying "Wispr"; make a recording of it for the laptop with any speech synthesizer.
