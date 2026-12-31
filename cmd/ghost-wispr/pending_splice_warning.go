@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
@@ -51,10 +50,13 @@ func refinementWarningText(sessionID string, err error) string {
 
 // applyPendingSpliceRecoveryWarnings keeps on /api/status what the start's
 // recovery of segment deletions left undone (outcomes). A refinement after a
-// deletion whose attempt gave way to a newer attempt at the session's
-// refinement (session.ErrRefinementSuperseded) failed nothing: the newer
-// attempt's outcome stands, so it sets no warning for it. An audio recovery
-// the outcome reports is still cleared.
+// deletion that gave way (refinementGaveWay) failed nothing. One that failed
+// is warned of only while its attempt at the session's refinement, which
+// its error carries, still owns that refinement
+// (session.RefinementAttempt.Owns): the outcomes are applied once every
+// recovery has run, and a newer attempt that began meanwhile (a person's
+// Retry) owns the refinement, and its outcome stands. An audio recovery the
+// outcome reports is still cleared.
 func applyPendingSpliceRecoveryWarnings(registry *warningsRegistry, outcomes []pendingSpliceOutcome) {
 	for i := range outcomes {
 		outcome := outcomes[i]
@@ -64,14 +66,19 @@ func applyPendingSpliceRecoveryWarnings(registry *warningsRegistry, outcomes []p
 		if outcome.Err == nil {
 			continue
 		}
-		if errors.Is(outcome.Err, session.ErrRefinementSuperseded) {
-			slog.Info("refinement after segment deletion superseded by a newer attempt, whose outcome stands", "session_id", outcome.Span.SessionID, "recording", outcome.Span.AudioPath, "error", outcome.Err)
+		if refinementGaveWay(outcome.Err) {
+			slog.Info("refinement after segment deletion gave way: a newer attempt's outcome stands, or the wait for the sealed lines ended and the refinement stays owed", "session_id", outcome.Span.SessionID, "recording", outcome.Span.AudioPath, "error", outcome.Err)
 			continue
 		}
 		var refinementErr refinementAfterSegmentDeletionError
 		if errors.As(outcome.Err, &refinementErr) {
+			if !refinementErr.attempt.Owns(func() {
+				registry.Set(segmentDeletionWarningKey(pendingSpliceRefinementKeyPrefix, refinementErr.sessionID, ""), refinementWarningText(refinementErr.sessionID, refinementErr.err))
+			}) {
+				slog.Info("refinement after segment deletion failed, but a newer attempt at the session's refinement began since; its outcome stands, and no failure is warned", "session_id", refinementErr.sessionID, "recording", outcome.Span.AudioPath, "error", refinementErr.err)
+				continue
+			}
 			slog.Warn("refinement after segment deletion failed", "session_id", refinementErr.sessionID, "recording", outcome.Span.AudioPath, "error", refinementErr.err)
-			registry.Set(segmentDeletionWarningKey(pendingSpliceRefinementKeyPrefix, refinementErr.sessionID, ""), refinementWarningText(refinementErr.sessionID, refinementErr.err))
 			continue
 		}
 		slog.Warn("pending segment splice failed", "session_id", outcome.Span.SessionID, "recording", outcome.Span.AudioPath, "error", outcome.Err)
@@ -85,9 +92,12 @@ type refinementRetryStore interface {
 
 // retryRefinementWithWarningClear refines session sessionID with refine and
 // clears its "Refinement after segment deletion failed" warning once the
-// refinement reads completed. On any error from refine it returns the error
-// and clears nothing: an attempt that gave way to a newer one
-// (session.ErrRefinementSuperseded) refined nothing, whatever the store reads.
+// refinement reads completed, only while the caller's attempt at the
+// refinement that ctx carries still owns it (refinementAttemptOf): a newer
+// attempt that began and failed meanwhile keeps its warning. On any error
+// from refine it returns the error and clears nothing. The session manager
+// also clears the warning whenever a refinement of the session publishes
+// (refinementWarningHook).
 func retryRefinementWithWarningClear(ctx context.Context, registry *warningsRegistry, store refinementRetryStore, sessionID string, refine func(context.Context, string, string, time.Time) error) error {
 	sess, err := store.GetSession(sessionID)
 	if err != nil {
@@ -101,7 +111,9 @@ func retryRefinementWithWarningClear(ctx context.Context, registry *warningsRegi
 		return fmt.Errorf("get session %s after retry refinement: %w", sessionID, err)
 	}
 	if sess.RefinementStatus == storage.RefinementCompleted {
-		registry.Clear(segmentDeletionWarningKey(pendingSpliceRefinementKeyPrefix, sessionID, ""))
+		refinementAttemptOf(ctx, sessionID).Owns(func() {
+			registry.Clear(segmentDeletionWarningKey(pendingSpliceRefinementKeyPrefix, sessionID, ""))
+		})
 	}
 	return nil
 }

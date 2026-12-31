@@ -42,7 +42,7 @@ func setEverySessionWarning(t *testing.T, registry *warningsRegistry, id string)
 	if err := retryRefinementWithFailureWarning(context.Background(), registry, id, nil, func(context.Context, string) error { return failed }); !errors.Is(err, failed) {
 		t.Fatalf("retry refinement of %s = %v, want %v", id, err, failed)
 	}
-	refinementModelWarningHook(registry)(id, "the model the deleted text was recorded under cannot be used")
+	refinementWarningHook(registry)(id, "the model the deleted text was recorded under cannot be used")
 	registry.Set(driveReplacementWarningKeyPrefix+id, fmt.Sprintf("Google Drive still holds the words of a deleted segment of session %s (owed for 2h0m0s). The sync sweep keeps retrying.", id))
 	setPendingSpliceWarning(registry, id, id+".mp3", errors.New("ffmpeg failed"))
 	registry.Set(segmentDeletionWarningKey(pendingSpliceRefinementKeyPrefix, id, ""), refinementWarningText(id, errors.New("refinement failed")))

@@ -878,30 +878,44 @@ type mergedSessionHookStore interface {
 // before that, so a stop during the restore leaves it running, which the next
 // start retries once (storage.SQLiteStore.RecoverStaleRefinements). Left
 // pending, nothing would: no recovery lists a pending refinement, and the
-// page offers no Retry for one. A refinement that gave way to a newer
-// attempt at it (session.ErrRefinementSuperseded) is no failure: the hook
-// records nothing and makes no fallback summary, and the newer attempt
-// makes the summary.
+// page offers no Retry for one. A refinement that gave way
+// (refinementGaveWay) is no failure: the hook records nothing and makes no
+// fallback summary, and a newer attempt makes the summary, or the
+// refinement stays owed.
+//
+// When ctx carries the merge's attempt at the session's refinement
+// (session.RefinementAttemptOf, mergedSessionHook), the claim, the failure
+// and the fallback summary are its outcomes: each is made only while it
+// owns the refinement (session.RefinementAttempt.Owns), so a person's
+// Retry that began since, or was under way when the merge started, keeps
+// its outcome and makes its own summary.
 func onSessionMerged(ctx context.Context, store mergedSessionHookStore, refine func(context.Context, string, string, time.Time) error, summarize func(context.Context, string, time.Time) error, retryRefinement func(context.Context, string) error, recordRefinementFailure func(context.Context, string, error), sessionID string) {
 	merged, err := store.GetSession(sessionID)
 	if err != nil {
 		slog.Warn("read merged session before refinement", "session_id", sessionID, "error", err)
 		return
 	}
+	attempt := session.RefinementAttemptOf(ctx, sessionID)
 	if merged.AudioRemovedAt != "" {
 		if merged.AudioPath != "" {
-			if _, _, err := store.ClaimRefinement(sessionID, merged.AudioPath); err != nil {
-				slog.Warn("claim merged session's refinement before restoring its recordings", "session_id", sessionID, "error", err)
+			var claimErr error
+			if !attempt.Owns(func() { _, _, claimErr = store.ClaimRefinement(sessionID, merged.AudioPath) }) {
+				slog.Info("merged refinement not claimed: another attempt at it is under way or began since the merge, and its outcome stands", "session_id", sessionID)
+				return
+			}
+			if claimErr != nil {
+				slog.Warn("claim merged session's refinement before restoring its recordings", "session_id", sessionID, "error", claimErr)
 			}
 		}
 		if err := retryRefinement(ctx, sessionID); err != nil {
-			if errors.Is(err, session.ErrRefinementSuperseded) {
-				// A newer attempt at the refinement began while this one
-				// failed: its outcome stands, and it makes the summary.
-				slog.Info("merged refinement superseded by a newer attempt, whose outcome stands", "session_id", sessionID, "error", err)
+			if refinementGaveWay(err) {
+				slog.Info("merged refinement gave way: a newer attempt's outcome stands, or the refinement stays owed", "session_id", sessionID, "error", err)
 				return
 			}
-			recordRefinementFailure(ctx, sessionID, err)
+			if !attempt.Owns(func() { recordRefinementFailure(ctx, sessionID, err) }) {
+				slog.Info("merged refinement failure not recorded: another attempt at the refinement began since the merge, and its outcome stands", "session_id", sessionID, "error", err)
+				return
+			}
 			if err := summarize(ctx, sessionID, merged.StartedAt); err != nil {
 				slog.Warn("summarize failed merged session", "session_id", sessionID, "error", err)
 			}
@@ -913,10 +927,8 @@ func onSessionMerged(ctx context.Context, store mergedSessionHookStore, refine f
 		if err == nil {
 			return
 		}
-		if errors.Is(err, session.ErrRefinementSuperseded) {
-			// A newer attempt at the refinement began, and this one gave
-			// way to it: its outcome stands, and it makes the summary.
-			slog.Info("merged refinement superseded by a newer attempt, whose outcome stands", "session_id", sessionID, "error", err)
+		if refinementGaveWay(err) {
+			slog.Info("merged refinement gave way: a newer attempt's outcome stands, or the refinement stays owed", "session_id", sessionID, "error", err)
 			return
 		}
 		slog.Warn("refine merged session", "session_id", sessionID, "error", err)
@@ -1524,7 +1536,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 
 	// A refinement that cannot use the model a "Delete text" was recorded
 	// under publishes nothing and says so here, until the session refines.
-	manager.SetRefinementWarningHook(refinementModelWarningHook(warningRegistry))
+	manager.SetRefinementWarningHook(refinementWarningHook(warningRegistry))
 	// The light has a context of its own, which shutdown ends only once the
 	// mic loops have closed every microphone: the light is never off while
 	// one is open.

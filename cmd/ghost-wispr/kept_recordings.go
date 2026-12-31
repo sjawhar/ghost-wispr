@@ -259,7 +259,9 @@ func (k *keptRecordings) owed() []storage.EndOption {
 // the summary and the Drive sync. Without batch transcription it starts
 // nothing; the Drive sync sweep uploads the recording. A refinement that
 // gave way to a newer attempt at it (session.ErrRefinementSuperseded) is no
-// failure: the newer attempt refines the session.
+// failure: the newer attempt refines the session; nor is one whose wait for
+// the session's sealed lines the stop ended (session.ErrRefinementWaitEnded),
+// which stays owed.
 func (k *keptRecordings) refine(sess *storage.Session, saved string) {
 	if k.finish == nil {
 		return
@@ -270,6 +272,8 @@ func (k *keptRecordings) refine(sess *storage.Session, saved string) {
 		case err == nil:
 		case errors.Is(err, session.ErrRefinementSuperseded):
 			slog.Info("the refinement of the recording saved for the session gave way to a newer attempt, whose outcome stands", "session_id", sess.ID, "error", err)
+		case errors.Is(err, session.ErrRefinementWaitEnded):
+			slog.Info("the refinement of the recording saved for the session did not start: the stop ended its wait for the session's sealed lines, and it stays owed", "session_id", sess.ID, "error", err)
 		default:
 			log.Printf("the recording saved for session %s is not refined: %v", sess.ID, err)
 		}

@@ -11,15 +11,22 @@ import (
 // cannot be used, followed by the session's id.
 const refinementModelWarningKeyPrefix = "refinement-model-"
 
-// refinementModelWarningHook is the session manager's refinement warning
-// hook: a refinement that cannot use the model a "Delete text" was recorded
-// under publishes nothing and says so on GET /api/status, until the session
-// refines (an empty warning).
-func refinementModelWarningHook(registry *warningsRegistry) func(sessionID, warning string) {
+// refinementWarningHook is the session manager's refinement warning hook
+// (session.Manager.SetRefinementWarningHook). A refinement that cannot use
+// the model a "Delete text" was recorded under publishes nothing and says
+// so on GET /api/status. A refinement that publishes (an empty warning)
+// clears every warning of a failed refinement of the session: the model's,
+// a failed "Retry refinement"'s and a failed refinement after a segment
+// deletion's, whichever path refined it, since the session is refined now.
+// The manager calls it only while the attempt that publishes owns the
+// refinement, so it never clears the warning of a newer attempt's failure.
+func refinementWarningHook(registry *warningsRegistry) func(sessionID, warning string) {
 	return func(sessionID, warning string) {
 		key := refinementModelWarningKeyPrefix + sessionID
 		if warning == "" {
 			registry.Clear(key)
+			registry.Clear(refinementRetryWarningKeyPrefix + sessionID)
+			registry.Clear(segmentDeletionWarningKey(pendingSpliceRefinementKeyPrefix, sessionID, ""))
 			return
 		}
 		registry.Set(key, fmt.Sprintf("Session %s was not refined, and keeps its deleted text out: %s", sessionID, warning))

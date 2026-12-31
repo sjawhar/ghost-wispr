@@ -55,9 +55,11 @@ type segmentDeleteRunner struct {
 	warnings *warningsRegistry
 	// background admits the runner's own background work, and Retry
 	// refinement and the start's recovery whoever calls them, as work the
-	// stop cuts off and waits for (the session manager). A failed Retry is
-	// warned of only while no attempt at the refinement is under way, which
-	// its UnlessRefining tells (retryFailureFence).
+	// stop cuts off and waits for (the session manager). A Retry, and each
+	// refinement the start's recovery runs, is a caller's attempt at the
+	// session's refinement that the manager starts
+	// (startRefinementAttempt), and its failure is warned of only while
+	// that attempt owns the refinement.
 	background backgroundWork
 
 	locks sessionDeletionLocks

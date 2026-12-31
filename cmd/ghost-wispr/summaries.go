@@ -115,8 +115,16 @@ func resummarize(ctx context.Context, store *storage.SQLiteStore, summarizer pre
 // just made, and publishes it once stored (publish). A merged session with no
 // words gets an empty completed summary. Each is stored only at the
 // transcript generation read with the text, as the summary of the transcript
-// revision read with it.
+// revision read with it. When ctx carries the merge's attempt at the
+// session's refinement (session.RefinementAttemptOf), the summary is its
+// outcome: each of its writes, and their announcements, is made only while
+// that attempt owns the refinement (session.RefinementAttempt.Owns), so a
+// person's Retry that began since makes the summary instead.
 func summarizeMergedSession(ctx context.Context, store *storage.SQLiteStore, summarizer session.ReportedSummarizer, hub summaryBroadcaster, publish func(sessionID string), sessionID string) {
+	owns := session.RefinementAttemptOf(ctx, sessionID).Owns
+	superseded := func() {
+		slog.Info("the merged session's summary was not stored: another attempt at its refinement began since the merge, and makes the summary", "session_id", sessionID)
+	}
 	transcript, labeled, read, err := store.CanonicalizeForSummaryAt(sessionID)
 	if err != nil {
 		slog.Warn("failed to read the transcript of merged session", "session_id", sessionID, "error", err)
@@ -124,20 +132,34 @@ func summarizeMergedSession(ctx context.Context, store *storage.SQLiteStore, sum
 	}
 	stored := false // endSummaryAttempt has nothing to release once the summary is stored
 	if strings.TrimSpace(transcript) == "" {
-		if err := completeEmptySummary(ctx, store, sessionID, read); err != nil {
+		if !owns(func() { err = completeEmptySummary(ctx, store, sessionID, read) }) {
+			superseded()
+			return
+		}
+		if err != nil {
 			slog.Warn("failed to start empty summary for merged session", "session_id", sessionID, "error", err)
 		}
 		return
 	}
 
-	if attempt, err := store.StartSummary(sessionID); err == nil {
+	var (
+		attempt  int
+		startErr error
+	)
+	if !owns(func() {
+		attempt, startErr = store.StartSummary(sessionID)
+		hub.BroadcastSummaryReady(sessionID, "", "", storage.SummaryRunning, "")
+	}) {
+		superseded()
+		return
+	}
+	if startErr == nil {
 		defer func() {
 			if !stored {
 				endSummaryAttempt(ctx, store, sessionID, attempt)
 			}
 		}()
 	}
-	hub.BroadcastSummaryReady(sessionID, "", "", storage.SummaryRunning, "")
 
 	title, summaryText, preset, speakerNames, model, err := summarizer.SummarizeReported(ctx, sessionID, labeled)
 	if err != nil {
@@ -145,16 +167,26 @@ func summarizeMergedSession(ctx context.Context, store *storage.SQLiteStore, sum
 			return
 		}
 		slog.Warn("summarization failed for merged session", "session_id", sessionID, "error", err)
-		failSummary(store, hub, sessionID, read.Generation, err)
+		if !owns(func() { failSummary(store, hub, sessionID, read.Generation, err) }) {
+			superseded()
+		}
 		return
 	}
 
-	if err := store.UpdateSummaryAtRead(sessionID, title, summaryText, storage.SummaryCompleted, preset, speakerNames, model, read); err != nil {
-		slog.Warn("the merged session's summary was not stored", "session_id", sessionID, "error", err)
+	var storeErr error
+	if !owns(func() {
+		if storeErr = store.UpdateSummaryAtRead(sessionID, title, summaryText, storage.SummaryCompleted, preset, speakerNames, model, read); storeErr == nil {
+			hub.BroadcastSummaryReady(sessionID, title, summaryText, storage.SummaryCompleted, preset)
+		}
+	}) {
+		superseded()
+		return
+	}
+	if storeErr != nil {
+		slog.Warn("the merged session's summary was not stored", "session_id", sessionID, "error", storeErr)
 		return
 	}
 	stored = true
-	hub.BroadcastSummaryReady(sessionID, title, summaryText, storage.SummaryCompleted, preset)
 	publish(sessionID)
 }
 
@@ -288,22 +320,19 @@ func startSummaryBackfill(ctx context.Context, manager *session.Manager, backfil
 // off and waits for (session.Manager.Run). The summary is made with the
 // summarizer current returns then, or, while it returns none (summaries
 // off), with the manager's own (session.Manager.SummarizeSession), which
-// completes it empty. recordRefinementFailure runs only while no attempt at
-// the session's refinement is under way (session.Manager.UnlessRefining): a
-// restore that fails does so before the merge's own attempt begins, and a
-// person's Retry that began meanwhile owns the refinement and records its
-// own outcome.
+// completes it empty. The merge is one attempt at the session's refinement
+// (session.Manager.StartRefinementAttempt), from before its claim: its
+// claim, its restore, its failure and its summary are each made only while
+// that attempt owns the refinement (onSessionMerged), so a person's Retry
+// that began since, or was under way when the merge started, records its
+// own outcome and makes its own summary.
 func mergedSessionHook(manager *session.Manager, store *storage.SQLiteStore, current func() unitSummarizer, hub summaryBroadcaster, publish func(sessionID string), retryRefinement func(context.Context, string) error, recordRefinementFailure func(context.Context, string, error)) func(context.Context, string) {
-	recordUnlessRefining := func(ctx context.Context, sessionID string, cause error) {
-		if !manager.UnlessRefining(sessionID, func() { recordRefinementFailure(ctx, sessionID, cause) }) {
-			slog.Info("merged refinement failure not recorded: an attempt at the refinement is under way, and its outcome stands", "session_id", sessionID, "cause", cause)
-		}
-	}
 	return func(ctx context.Context, sessionID string) {
 		_ = manager.Run(ctx, func(ctx context.Context) error {
+			ctx, _ = manager.StartRefinementAttempt(ctx, sessionID)
 			onSessionMerged(ctx, store, manager.RefineSession, func(ctx context.Context, sessionID string, startedAt time.Time) error {
 				return summarizeMerged(ctx, store, current, hub, publish, sessionID, startedAt, manager.SummarizeSession)
-			}, retryRefinement, recordUnlessRefining, sessionID)
+			}, retryRefinement, recordRefinementFailure, sessionID)
 			return nil
 		})
 	}

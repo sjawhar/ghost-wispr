@@ -2193,8 +2193,14 @@ func (s *SQLiteStore) UpdateSummaryAtGeneration(sessionID, title, summary, statu
 // replaces the text (owedEmptySummary). The revision is the one read with
 // the text, not the session's at the write: a refinement published while the
 // summarizer ran has text it never read.
+//
+// It never replaces a summary of a newer revision: when the session's
+// summary is of a revision past read.Revision (a refinement published
+// while this summarizer ran, and that refinement's own summary stored
+// first), it stores nothing and returns sql.ErrNoRows, as for a changed
+// generation.
 func (s *SQLiteStore) UpdateSummaryAtRead(sessionID, title, summary, status, preset, speakerNames, model string, read SummaryRead) error {
-	return s.updateSummary(sessionID, title, summary, status, preset, speakerNames, model, read, "")
+	return s.updateSummary(sessionID, title, summary, status, preset, speakerNames, model, read, ` AND summarized_revision <= ?`, read.Revision)
 }
 
 // CompleteWithoutSummarizerAtGeneration completes session id's summary with

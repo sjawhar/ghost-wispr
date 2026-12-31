@@ -12,6 +12,7 @@ import (
 	"google.golang.org/api/drive/v3"
 
 	recordingname "github.com/sjawhar/ghost-wispr/internal/recording"
+	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
@@ -21,9 +22,14 @@ type pendingSpliceOutcome struct {
 	Err       error
 }
 
+// refinementAfterSegmentDeletionError is why the refinement that the
+// start's recovery of a segment deletion ran failed (err), with the attempt
+// at the session's refinement that ran it, whose ownership the warning of
+// it is made under (applyPendingSpliceRecoveryWarnings).
 type refinementAfterSegmentDeletionError struct {
 	sessionID string
 	err       error
+	attempt   *session.RefinementAttempt
 }
 
 func (e refinementAfterSegmentDeletionError) Error() string {
@@ -187,8 +193,9 @@ func (d *segmentDeleteRunner) recoverLostSplicedRecording(ctx context.Context, s
 	}
 	keepDownloaded = true
 	unlock()
-	if err := d.refine(ctx, first.SessionID, session.AudioPath, session.StartedAt); err != nil {
-		return true, refinementAfterSegmentDeletionError{sessionID: first.SessionID, err: err}
+	refineCtx, attempt := d.startRefinementAttempt(ctx, first.SessionID)
+	if err := d.refine(refineCtx, first.SessionID, session.AudioPath, session.StartedAt); err != nil {
+		return true, refinementAfterSegmentDeletionError{sessionID: first.SessionID, err: err, attempt: attempt}
 	}
 	return true, nil
 }
@@ -200,6 +207,9 @@ func (d *segmentDeleteRunner) recoverLostSplicedRecording(ctx context.Context, s
 // during a splice recovery; one already under way finishes first, and the
 // session is read as it left it.
 func (d *segmentDeleteRunner) refineUnfinishedDeletion(ctx context.Context, source deletionRecordingSource, audioDir, sessionID string) pendingSpliceOutcome {
+	// One attempt at the refinement, its restore included
+	// (startRefinementAttempt).
+	ctx, attempt := d.startRefinementAttempt(ctx, sessionID)
 	unlock, done := d.locks.lockForRecovery(sessionID)
 	defer done()
 	session, err := d.store.GetSession(sessionID)
@@ -219,7 +229,7 @@ func (d *segmentDeleteRunner) refineUnfinishedDeletion(ctx context.Context, sour
 		err = fmt.Errorf("get or restore session %s to refine it: %w", sessionID, err)
 	}
 	if err != nil {
-		outcome.Err = refinementAfterSegmentDeletionError{sessionID: sessionID, err: err}
+		outcome.Err = refinementAfterSegmentDeletionError{sessionID: sessionID, err: err, attempt: attempt}
 	}
 	return outcome
 }
@@ -270,8 +280,9 @@ func (d *segmentDeleteRunner) recoverPendingSplice(ctx context.Context, source d
 		return false, err
 	}
 	unlock()
-	if err := d.refine(ctx, span.SessionID, session.AudioPath, session.StartedAt); err != nil {
-		return true, refinementAfterSegmentDeletionError{sessionID: span.SessionID, err: err}
+	refineCtx, attempt := d.startRefinementAttempt(ctx, span.SessionID)
+	if err := d.refine(refineCtx, span.SessionID, session.AudioPath, session.StartedAt); err != nil {
+		return true, refinementAfterSegmentDeletionError{sessionID: span.SessionID, err: err, attempt: attempt}
 	}
 	return true, nil
 }

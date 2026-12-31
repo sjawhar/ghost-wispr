@@ -18,12 +18,21 @@ var ErrCapturePaused = errors.New("capture is paused")
 var ErrCaptureNotPaused = errors.New("capture is not paused")
 
 // ErrRefinementSuperseded is in the error RefineSession returns when its
-// attempt at a session's refinement gave way to a newer attempt at it: in
-// the wait for the sealed lines or at its claim, once the newer one had
-// begun, or by failing after the newer one began (its owed mark or its
-// transcription). The newer attempt owns the refinement, its outcome
-// stands, and it makes the summary. The manager records, announces and
-// summarizes nothing for the older attempt, and a caller must record no
-// failure for it, and clear no warning, either: nothing failed, and nothing
-// was refined.
+// attempt at a session's refinement lost the refinement to a newer attempt
+// at it before it wrote its outcome: in the wait for the sealed lines, at
+// its owed mark or its claim, or at the write of its failure, its
+// transcript or its summary, once the newer one had begun. The newer
+// attempt owns the refinement, its outcome stands, and it makes the
+// summary. The manager records, announces and summarizes nothing for the
+// older attempt, and a caller must record no failure for it, and set or
+// clear no warning, either (RefinementAttempt.Owns): what the older one
+// did is not the session's outcome.
 var ErrRefinementSuperseded = errors.New("a newer attempt at the session's refinement began, and its outcome stands")
+
+// ErrRefinementWaitEnded is in the error RefineSession returns when the
+// stop, or its caller's context, ended its wait for the session's sealed
+// lines while it still owned the refinement: it refined nothing and failed
+// nothing, and the refinement stays owed, which the next start's automatic
+// retry runs. A caller records no failure for it, and sets or clears no
+// warning.
+var ErrRefinementWaitEnded = errors.New("the wait for the session's sealed lines ended before its refinement began; the refinement stays owed")
