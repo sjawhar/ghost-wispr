@@ -215,9 +215,11 @@ func decideOldRow(t *testing.T, r *loopRig, store *storage.SQLiteStore, erase bo
 		eraseSpan(t, store, "sess-old", targetFrom, targetTo)
 	}
 	old := &loopExchange{talk: &talk{sessionID: "sess-old"}, n: 2, sessionID: "sess-old", bound: true, ended: true, heardFrom: targetFrom, heardTo: targetTo}
+	row := &loopRow{originExchange: 1, originSpeech: 907, originFrom: from, originTo: to}
+	row.id.Store(id)
 	old.said = []*loopSaid{{
 		speech: 908, status: storage.VoiceDeliveryUnknown, dirty: true,
-		row:             &loopRow{id: id, originExchange: 1, originSpeech: 907, originFrom: from, originTo: to},
+		row:             row,
 		publishedStatus: storage.VoiceDeliveryPending, publishedText: "Old prefix. Old rest.",
 		fragments: []*loopFragment{{key: "old", text: "Old prefix. Old rest.", outcome: OutcomeUnknown}},
 	}}

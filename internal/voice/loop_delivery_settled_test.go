@@ -280,9 +280,10 @@ func saidTexts(rows []storage.VoiceItem) []string {
 // delivery_settled, which says a closed conversation's delivery rows are
 // decided and stored, comes only once they are, and says when one could not
 // be (Sol's sixth review of #274): an insert that fails once is tried again
-// and the line says complete with both runs stored; one that fails twice is
-// not stored, and the line says incomplete. Control: with no failure the line
-// says complete with both runs stored.
+// at once, one that fails twice is tried again before the line, and the line
+// says complete with both runs stored; one that fails then too is not stored,
+// and the line says incomplete. Control: with no failure the line says complete
+// with both runs stored.
 func TestDeliverySettledMeansEveryDeliveryRowIsStored(t *testing.T) {
 	both := []string{unknownRun + "/" + storage.VoiceDeliveryUnknown, confirmedRun + "/"}
 	for _, tc := range []struct {
@@ -293,7 +294,8 @@ func TestDeliverySettledMeansEveryDeliveryRowIsStored(t *testing.T) {
 	}{
 		{name: "control: no failure", complete: true, said: both},
 		{name: "one failed insert", failures: 1, complete: true, said: both},
-		{name: "two failed inserts", failures: 2, complete: false, said: []string{unknownRun + "/" + storage.VoiceDeliveryUnknown}},
+		{name: "two failed inserts", failures: 2, complete: true, said: both},
+		{name: "four failed inserts", failures: 4, complete: false, said: []string{unknownRun + "/" + storage.VoiceDeliveryUnknown}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, rec, lines := newSettledRig(t)
@@ -310,8 +312,8 @@ func TestDeliverySettledMeansEveryDeliveryRowIsStored(t *testing.T) {
 			if line.complete != tc.complete {
 				t.Fatalf("delivery_settled complete = %v, want %v", line.complete, tc.complete)
 			}
-			if attempts, failed := rec.tries(); failed != tc.failures || attempts != min(tc.failures+1, 2) {
-				t.Fatalf("inserts of the confirmed run: %d attempts, %d failed; want %d attempts", attempts, failed, min(tc.failures+1, 2))
+			if attempts, failed := rec.tries(); failed != tc.failures || attempts != min(tc.failures+1, 4) {
+				t.Fatalf("inserts of the confirmed run: %d attempts, %d failed; want %d attempts", attempts, failed, min(tc.failures+1, 4))
 			}
 			if tc.failures > 0 && !slices.ContainsFunc(r.logsNow(), func(line string) bool { return strings.Contains(line, errRowInsert.Error()) }) {
 				t.Fatalf("the failed insert was not logged: %q", r.logsNow())
@@ -389,11 +391,12 @@ func TestDeliverySettledNamesTheExchangesItCovers(t *testing.T) {
 
 // TestAnAbandonedDeliveryThatCannotBeStoredMakesTheRecordIncomplete fails
 // unless the write that decides an abandoned pending row unknown counts
-// toward delivery_settled's complete. A segment delete of sess-1 drops the
-// heard words of its exchanges, which abandons the pending answer of its
-// conversation. One failed write is tried again and the row is unknown, the
-// record complete; two leave it pending, and the record incomplete. Control:
-// with no failure the row is unknown and the record complete.
+// toward delivery_settled's complete (Sol's seventh review of #274). A segment
+// delete of sess-1, its recording session, drops the heard words of its
+// exchanges, which abandons the pending answer of its conversation. One failed
+// write is tried again and the row is unknown, the record complete; two leave
+// it pending, and the record incomplete. Control: with no failure the row is
+// unknown and the record complete.
 func TestAnAbandonedDeliveryThatCannotBeStoredMakesTheRecordIncomplete(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

@@ -216,9 +216,13 @@ type Voice interface {
 type Start struct {
 	SessionID string
 	Seed      Seed
-	Functions []tools.Function
-	Audio     <-chan audio.Frame
-	Out       *audio.Output
+	// Unfinished says that the voice may have been in the middle of the last of
+	// its own answers in Seed.Held: the wake that opens this session, or the
+	// close of the session that said it, came first.
+	Unfinished bool
+	Functions  []tools.Function
+	Audio      <-chan audio.Frame
+	Out        *audio.Output
 }
 
 // Seed is the saved context of a conversation.
@@ -288,6 +292,7 @@ type TalkEvent struct {
 	Fragment  string
 	Fragments []string
 	Outcome   Outcome
+	AtClose   bool // a Delivered is unknown because the session's close came before its decision
 	Call      tools.Call
 	HandedAt  time.Time
 	CallID    string
