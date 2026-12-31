@@ -1895,7 +1895,7 @@ write_issue=
 write_ask=
 write_session=
 write_filed=()
-write_rows_counted=
+write_filed_again=false
 write_record_json='[]'
 write_ours_key=
 write_ours_created=
@@ -1925,7 +1925,8 @@ on_exit() {
     stop_background
   fi
   if write_step && ! write_cleanup; then
-    [[ $status == 2 ]] || status=1
+    # A step that could not see stays UNKNOWN, unless the exit then saw the voice file twice.
+    [[ $status == 2 && $write_filed_again != true ]] || status=1
   fi
   stop_ws
   if [[ $changed == true ]] && ! restore; then
@@ -2683,11 +2684,12 @@ write_rows_final() {
   [[ -n $json ]]
 }
 
-# write_find_filed: the issues the session filed, into write_filed for the exit to close, whichever
-# line the step ended on. They are the links of the session's own file_issue rows, in whatever project
-# the voice filed them, and each must be the Pi's own (write_ours). A person is told of each issue not
-# closed, and of a call the step did not count: an exchange can end while its voice still works. It
-# returns 2 when the record, the only list of them, cannot be read.
+# write_find_filed: the issues the session filed, into write_filed for the exit to close. It judges by
+# its own read of the record alone, never by how far the step came: the step can end at any line, and an
+# exchange can end while its voice still works. The issues are the links of the session's own file_issue
+# rows, in whatever project the voice filed them, and each must be the Pi's own (write_ours); the one
+# the step has confirmed, write_issue, is the exit's already. A person is told of each issue not closed
+# and of a second filing. It returns 2 when the record, the only list of them, cannot be read.
 write_find_filed() {
   local row result=0
   local -a rows
@@ -2697,15 +2699,17 @@ write_find_filed() {
     return 2
   fi
   mapfile -t rows < <(write_file_rows)
-  if [[ -n $write_rows_counted ]] && ((${#rows[@]} > write_rows_counted)); then
-    printf 'FAIL: %s: the voice called file_issue again after the step counted %s: the session holds %s file_issue rows\n' \
-      "$step" "$write_rows_counted" "${#rows[@]}"
+  if ((${#rows[@]} > 1)); then
+    printf 'FAIL: %s: one request files one issue, and at the end of the run the session holds %s file_issue rows\n' \
+      "$step" "${#rows[@]}"
+    write_filed_again=true
     result=1
   fi
   for row in "${rows[@]}"; do
     if jq -e '(.link // "") != ""' >/dev/null <<<"$row"; then
+      [[ -z $write_issue || $(jq -r '.link' <<<"$row") != "dispatch://$write_issue" ]] || continue
       if write_ours "$row"; then
-        write_filed+=("$write_ours_key")
+        [[ " ${write_filed[*]} " == *" $write_ours_key "* ]] || write_filed+=("$write_ours_key")
       else
         printf 'FAIL: %s: %s; it was not closed: check it by hand\n' "$step" "$write_ours_says"
         result=1
@@ -2724,10 +2728,9 @@ write_find_filed() {
 
 # Only keys obtained from this run's create response or its validated file_issue rows are closed.
 write_cleanup() {
-  local result=0 body key id started owned=false unread=false
-  if [[ -z $write_issue && $write_event_scope == true ]]; then
-    # The step confirmed no issue of its own: write-title never does, and write-acts can end first. It
-    # can also end before it took the session's id, or on an id it refused.
+  local result=0 body key id row started owned=false unread=false
+  if [[ $write_event_scope == true ]]; then
+    # The step can end before it took the session's id, or on an id it refused.
     id=${write_session:-$(jq -r '.session_id // empty' <<<"$(ws_event session_started 1)")}
     if [[ $id =~ ^[A-Za-z0-9_-]+$ && -z ${known_session[$id]+x} ]]; then
       write_session=$id
@@ -2739,7 +2742,7 @@ write_cleanup() {
   fi
   if [[ $changed == true ]]; then
     if ! api_post /api/pause >/dev/null 2>&1; then
-      [[ -n $write_issue ]] || write_issue=$(write_file_rows | jq -r '.link // empty' | paste -sd ' ')
+      [[ -n $write_issue ]] || write_issue=$(write_file_rows | while IFS= read -r row; do write_says "$row" link; done | paste -sd ' ')
       printf 'FAIL: %s: could not pause before scratch cleanup\n' "$step"
       printf 'NOTE: %s: scratch cleanup was not attempted while the unit might still write; issues: %s %s; ask: %s\n' \
         "$step" "${write_probe:-none}" "${write_issue:-none}" "${write_ask:-none}"
@@ -2767,6 +2770,8 @@ write_cleanup() {
       if [[ $http_code != 200 ]] || ! jq -e --arg key "$key" '.key == $key and .status == "done"' "$http_body" >/dev/null; then
         printf 'FAIL: %s: cannot confirm this run'"'"'s issue %s is closed\n' "$step" "$key"
         result=1
+      else
+        note "$step: closed $key, which this run filed"
       fi
     fi
   done
@@ -2784,14 +2789,15 @@ write_cleanup() {
       :
     elif [[ -z $id ]]; then
       if ! new_sessions || ((${#new_ids[@]} > 0)); then
-        printf 'FAIL: %s: cannot identify the test session from its session_started event\n' "$step"
+        printf 'FAIL: %s: cannot identify the test session from its session_started event; each new one is kept (%s): close each issue that %s/api/sessions/ID/voice-record links, then curl --request DELETE %s/api/sessions/ID\n' \
+          "$step" "${new_ids[*]:-the session list cannot be read}" "$api" "$api"
         result=1
       fi
     elif [[ -n $write_session && $write_session != "$id" ]]; then
       printf 'FAIL: %s: session_started names %s but the voice exchange names %s; neither was deleted\n' "$step" "$id" "$write_session"
       result=1
     elif [[ ! $id =~ ^[A-Za-z0-9_-]+$ || -n ${known_session[$id]+x} ]]; then
-      printf 'FAIL: %s: session_started named an invalid or earlier session; it was not deleted\n' "$step"
+      printf 'FAIL: %s: session_started named an invalid or earlier session, %s; it was not deleted\n' "$step" "$(write_says "$started" session_id)"
       result=1
     elif [[ $unread == true ]]; then
       : # write_find_filed said that the session is kept, and why.
@@ -3005,7 +3011,7 @@ step_write_acts() {
     [[ -n $link ]] || fail "write-acts: $kind has no record link"
     if [[ $name == file ]]; then
       key=${link#dispatch://}
-      [[ $key =~ ^${project}-[0-9]+$ ]] || fail "write-acts: filed issue $link is outside the scratch project; it was not changed by cleanup"
+      [[ $key =~ ^${project}-[0-9]+$ ]] || fail "write-acts: filed issue $link is outside the scratch project"
       write_check_ours "$write_row_json"
       write_issue=$key
       [[ $status == ok ]] \
@@ -3165,7 +3171,6 @@ step_write_title() {
     (($(now_ms) < deadline)) || break
     sleep 0.2
   done
-  write_rows_counted=$rows
   if ((rows == 0)); then
     # This step decides the empty case itself, rather than leaving it to write_row's deadline. A
     # voice that answered the request and filed nothing is the regression the step is written for,

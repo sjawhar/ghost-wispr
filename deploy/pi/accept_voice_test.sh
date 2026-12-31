@@ -1188,7 +1188,8 @@ def write_title_act(start, end):
     sessions_state(open_write)
     write("session-1.wav", "synthetic audio")
     write("active-session", "session-1\n")
-    emit(kind="ws", due=start + 10, event={"type": "session_started", "session_id": "session-1"})
+    if "title-no-session" not in SCENARIO:
+        emit(kind="ws", due=start + 10, event={"type": "session_started", "session_id": "session-1"})
     write("write-session-kind", read("span").strip() + "\n")
     if "title-no-exchange" not in SCENARIO:
         emit(kind="ws", due=end + 50, event={"type": "voice_exchange_started", "session_id": "session-1"})
@@ -2570,21 +2571,25 @@ def curl(args):
         if "dispatch.example" in url or ("envoy.example" not in url and path.startswith("api/")):
             if authorization != "Bearer good-token":
                 return served(401, {"code": "unauthorized", "error": "invalid token"})
-            if "write-title" in SCENARIO:
+            # write-late-second: write-acts' voice files a second issue, served as write-title's are.
+            title_keys = TITLE_KEYS if "write-title" in SCENARIO else (TITLE_SECOND,) if "write-late-second" in SCENARIO else ()
+            if title_keys:
                 # The write-title step makes no scratch issue: it reads back the issue its one
                 # request filed, and its exit closes what it filed.
                 key = path.split("/")[3] if path.startswith("api/v1/issues/") else ""
-                if key in TITLE_KEYS and method == "GET":
+                if key in title_keys and method == "GET":
                     if path == "api/v1/issues/%s/events?after=0&limit=1&order=asc" % key:
                         if "title-twice-no-events" in SCENARIO and key == TITLE_SECOND:
                             return answer(503, {"error": "events temporarily unavailable"})
                         # title-other-writer: the row links an issue another session created.
-                        # title-clock-behind: Dispatch's clock runs a minute behind the Pi's.
+                        # title-clock-behind: Dispatch's clock runs a minute behind the Pi's, so the issue
+                        # reads a minute older than the first row, however late the step asks.
                         writer = "other-session-1" if "title-other-writer" in SCENARIO else "pi-session-1"
-                        behind = 60000 if "title-clock-behind" in SCENARIO else 0
+                        created = (min(i["due"] for i in timeline() if i["kind"] == "write-row") - 60000
+                                   if "title-clock-behind" in SCENARIO else now_ms())
                         return answer(200, [{"type": "issue.created", "issue_key": key,
                                              "actor": {"kind": "session", "id": writer},
-                                             "created_at": iso(now_ms() - behind)}])
+                                             "created_at": iso(created)}])
                     if path == "api/v1/issues/" + key:
                         # title-capitals: the voice capitalized and punctuated the title it filed,
                         # as a voice may; title-wrong-title: a title that holds none of its words.
@@ -2595,7 +2600,7 @@ def curl(args):
                                             "status": "done" if read("closed-" + key) else "backlog"})
                     if path == "api/v1/issues/%s/artifacts/spec/text" % key:
                         return answer(200, {"markdown": "" if "title-no-spec" in SCENARIO else TITLE_SPEC})
-                if key in TITLE_KEYS and method == "POST" and path.endswith(("/messages", "/status-change")):
+                if key in title_keys and method == "POST" and path.endswith(("/messages", "/status-change")):
                     if data.get("actor") != {"kind": "session", "id": "pi-session-1"}:
                         return answer(400, {"code": "INVALID_ACTOR", "error": "wrong actor"})
                     if path.endswith("/messages"):
@@ -2854,7 +2859,7 @@ def curl(args):
             t = now_ms()
             if "write-acts" in SCENARIO:
                 log_to("write-pauses.log", str(t))
-            if "title-late-second" in SCENARIO:
+            if SCENARIO & {"title-late-second", "write-late-second"}:
                 emit(kind="write-row", due=t, act="file-again",
                      row=dict(title_row(2, "file-again", t), status="ok", link="dispatch://" + TITLE_SECOND))
             if any(i["kind"] == "sound" and i["tag"].startswith("speech-") and i["start"] <= t + 5 < i["end"] for i in timeline()):
@@ -4638,7 +4643,7 @@ launch audit-foreign 'write-acts,write-no-exchange,audit-no-active,audit-foreign
 launch audit-keep-slow 'write-acts,slow-session-end' '' -- "${write_args[@]}" --keep
 launch audit-keep-error 'write-acts,audit-keep-record-fail' '' -- "${write_args[@]}" --keep
 launch audit-no-keep-error 'write-acts,audit-keep-record-fail' '' -- "${write_args[@]}"
-for scenario in confirmation-question refusal bad-key close-refusal wrong-result wrong-title wrong-recipient missing-recipient cleanup-refusal cleanup-no-close pause-fails no-people preflight-assigned assigned assigned-ok refused late-settle; do
+for scenario in confirmation-question refusal bad-key close-refusal wrong-result wrong-title wrong-recipient missing-recipient cleanup-refusal cleanup-no-close pause-fails no-people preflight-assigned assigned assigned-ok refused late-settle late-second; do
   launch "write-$scenario" "write-acts,write-$scenario" '' -- "${write_args[@]}"
 done
 
@@ -4666,6 +4671,14 @@ for name in files-thrice second-held late-second other-project late-settle no-ex
   other-writer stays-held record-gone; do
   launch "title-$name" "write-title,title-$name" '' -- "${title_args[@]}"
 done
+# The exit judges by its own read of the record, whichever line the step ended on: a second filing is a
+# FAIL also when the step ended UNKNOWN, after its count or before it, and one filing that comes after a
+# silent exchange is only closed. Without a session_started event no session is known to be this run's,
+# so the exit names the new one and keeps it.
+launch title-unknown-late-second 'write-title,title-clock-behind,title-late-second' '' -- "${title_args[@]}"
+launch title-twice-no-exchange 'write-title,title-no-exchange,title-files-twice' '' -- "${title_args[@]}"
+launch title-silent-late-file 'write-title,title-silent,title-late-second' '' -- "${title_args[@]}"
+launch title-no-session 'write-title,title-no-session' '' -- "${title_args[@]}"
 # The second call's issue cannot be attributed, as Dispatch does not serve its events: the step must
 # still name the double filing, because its rows alone prove it, and the exit must name the issue it
 # leaves open.
@@ -4772,14 +4785,14 @@ expect_restored write-foreign-before-accept
   grep -Fxq session-1 "$root/write-foreign-before-accept/state/deleted.log" &&
   ! grep -Fxq foreign-2 "$root/write-foreign-before-accept/state/deleted.log" \
   || check_failed 'write-foreign-before-accept: cleanup did not distinguish the foreign pre-response session from its own'
-for name in audit-omit audit-null audit-no-keep-error; do
+for name in audit-omit audit-null; do
   expect_rc "$name" 0
 done
 for name in audit-ended audit-foreign; do
   expect_rc "$name" 2
 done
 expect_rc audit-keep-slow 0
-for name in audit-omit audit-null audit-ended audit-foreign audit-keep-slow audit-no-keep-error; do
+for name in audit-omit audit-null audit-ended audit-foreign audit-keep-slow; do
   [[ -s $root/$name/state/deleted.log ]] && grep -Fxq session-1 "$root/$name/state/deleted.log" \
     || check_failed "$name: the known test session was not deleted"
   [[ ! -e $root/$name/state/session-1.wav ]] || check_failed "$name: the known test session's WAV remains"
@@ -4794,12 +4807,15 @@ files=("$root/audit-keep-slow/tmp/"*/write-session-session-1.json)
 [[ -f ${files[0]} ]] &&
   jq -e '.session.status == "ended" and any(.segments[]; .text == "final delayed transcript")' "${files[0]}" >/dev/null \
   || check_failed 'audit-keep-slow: the saved session lacks finalized state or final transcript'
-expect_rc audit-keep-error 1
-[[ -s $root/audit-keep-error/state/session-1.wav ]] &&
-  jq -e 'any(.[]; .id == "session-1")' "$root/audit-keep-error/state/sessions.json" >/dev/null &&
-  [[ ! -s $root/audit-keep-error/state/deleted.log ]] \
-  || check_failed 'audit-keep-error: failed retained evidence did not leave the session and WAV for recovery'
-expect_line audit-keep-error 'curl --request DELETE http://127.0.0.1:8080/api/sessions/session-1'
+# The record cannot be read once capture is paused, and it is the only list of what the run filed.
+for name in audit-keep-error audit-no-keep-error; do
+  expect_rc "$name" 1
+  [[ -s $root/$name/state/session-1.wav ]] &&
+    jq -e 'any(.[]; .id == "session-1")' "$root/$name/state/sessions.json" >/dev/null &&
+    [[ ! -s $root/$name/state/deleted.log ]] \
+    || check_failed "$name: failed retained evidence did not leave the session and WAV for recovery"
+  expect_line "$name" 'curl --request DELETE http://127.0.0.1:8080/api/sessions/session-1'
+done
 for name in audit-omit audit-null audit-ended audit-foreign audit-keep-slow audit-keep-error audit-no-keep-error; do
   expect_restored "$name"
 done
@@ -4901,16 +4917,21 @@ expect_no_line write-refused 'PASS: write-acts: file_issue'
 # The step gave up on the file call before its row linked an issue: the exit still closes it.
 expect_rc write-late-settle 2
 expect_line write-late-settle 'UNKNOWN: write-acts: file_issue stayed held'
+# Every check of the step passed before its voice filed again.
+expect_rc write-late-second 1
+expect_line write-late-second 'PASS: write-acts: undo'
+expect_line write-late-second 'FAIL: write-acts: one request files one issue, and at the end of the run the session holds 2 file_issue rows'
+expect_line write-late-second "NOTE: write-acts: closed ${write_issue_key%-2}-3, which this run filed"
 expect_rc write-assigned-ok 1
 expect_line write-assigned-ok "FAIL: write-acts: filed issue $write_issue_key has an assignee or a route"
 expect_no_line write-assigned-ok 'PASS: write-acts: file_issue'
 for name in write-no-test-sessions write-refusal write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused; do
   expect_no_line "$name" 'PASS: write-acts: undo'
 done
-for name in write-pass write-case-record write-case-dispatch write-case-unicode write-no-test-sessions write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-title write-wrong-recipient write-missing-recipient write-cleanup-refusal write-cleanup-no-close write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused write-late-settle; do
+for name in write-pass write-case-record write-case-dispatch write-case-unicode write-no-test-sessions write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-title write-wrong-recipient write-missing-recipient write-cleanup-refusal write-cleanup-no-close write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused write-late-settle write-late-second; do
   expect_restored "$name"
 done
-for name in write-pass write-case-record write-case-dispatch write-case-unicode write-wrong-result write-wrong-recipient write-missing-recipient write-assigned write-assigned-ok write-late-settle; do
+for name in write-pass write-case-record write-case-dispatch write-case-unicode write-wrong-result write-wrong-recipient write-missing-recipient write-assigned write-assigned-ok write-late-settle write-late-second; do
   [[ -s $root/$name/state/closed-$write_probe_key && -s $root/$name/state/closed-$write_issue_key ]] \
     || check_failed "$name: this run's issues were not both closed"
 done
@@ -5025,12 +5046,28 @@ expect_rc title-second-held 1
 expect_line title-second-held "FAIL: write-title: the session holds 2 file_issue rows, not one; the second is act file-again, status ok, link dispatch://$title_second"
 # The second call came after the count, which had passed: the exit counts again once paused.
 expect_rc title-late-second 1
-expect_line title-late-second 'FAIL: write-title: the voice called file_issue again after the step counted 1: the session holds 2 file_issue rows'
-for name in title-second-held title-late-second; do
+expect_line title-late-second 'FAIL: write-title: one request files one issue, and at the end of the run the session holds 2 file_issue rows'
+expect_line title-late-second "NOTE: write-title: closed $title_second, which this run filed"
+# The step had ended UNKNOWN before that second call came, or before it counted any.
+for name in title-unknown-late-second title-twice-no-exchange; do
+  expect_rc "$name" 1
+  expect_line "$name" 'UNKNOWN: write-title: '
+  expect_line "$name" 'FAIL: write-title: one request files one issue, and at the end of the run the session holds 2 file_issue rows'
+done
+for name in title-second-held title-late-second title-unknown-late-second title-twice-no-exchange; do
   for request in "$title_issue" "$title_second"; do
     [[ -s $root/$name/state/closed-$request ]] || check_failed "$name: the run left $request open"
   done
 done
+expect_rc title-silent-late-file 2
+expect_line title-silent-late-file 'UNKNOWN: write-title: the session holds no file_issue row and no words of the voice'
+expect_line title-silent-late-file "NOTE: write-title: closed $title_second, which this run filed"
+expect_no_line title-silent-late-file 'FAIL:'
+expect_rc title-no-session 2
+expect_line title-no-session 'UNKNOWN: write-title: no recorder session start event'
+expect_line title-no-session 'FAIL: write-title: cannot identify the test session from its session_started event; each new one is kept (session-1): close each issue that '
+[[ ! -e $root/title-no-session/state/deleted.log && ! -e $root/title-no-session/state/closed-$title_issue ]] \
+  || check_failed 'title-no-session: the run deleted a session, or closed an issue, that nothing showed to be its own'
 expect_rc title-other-project 1
 expect_line title-other-project "FAIL: write-title: filed issue dispatch://$title_elsewhere is outside ABC"
 [[ -s $root/title-other-project/state/closed-$title_elsewhere ]] \
@@ -5115,8 +5152,8 @@ done
 # it, and changes nothing in Dispatch but the issues it filed.
 for name in title-pass title-capitals title-no-end title-question title-silent title-late-file \
   title-words-after-end title-error-link title-files-twice title-files-thrice title-twice-no-events \
-  title-shipped title-made-up-body title-second-held title-late-second \
-  title-other-project title-late-settle title-stays-held title-record-gone \
+  title-shipped title-made-up-body title-second-held title-late-second title-unknown-late-second title-twice-no-exchange title-silent-late-file \
+  title-other-project title-late-settle title-stays-held title-record-gone title-no-session \
   title-no-exchange title-clock-behind title-other-writer title-wrong-project \
   title-refused-then-ok title-twice-no-wait title-wrong-title title-no-spec title-no-fixture \
   title-bad-fixture title-no-clip title-no-envoy; do
@@ -5135,7 +5172,7 @@ for name in title-pass title-capitals title-no-end title-question title-silent t
 done
 for name in title-pass title-capitals title-no-end title-question title-silent title-late-file \
   title-words-after-end title-error-link title-files-twice title-files-thrice title-twice-no-events \
-  title-shipped title-made-up-body title-second-held title-late-second \
+  title-shipped title-made-up-body title-second-held title-late-second title-unknown-late-second title-twice-no-exchange title-silent-late-file \
   title-other-project title-late-settle title-stays-held \
   title-no-exchange title-clock-behind title-other-writer \
   title-refused-then-ok title-twice-no-wait title-wrong-title title-no-spec; do
