@@ -49,6 +49,6 @@ const workRules = inboxRules + `- To act on an ask, read it first (inbox or read
 - Draft free text (an answer's words, a review's reason, a comment, a message) only from what Sami asked for, in his words where he gave them.
 - undo takes back one write. Leave act empty for his newest write, and give act only when he names an older one. Tell him the line its result gives: a sent answer or review cannot be taken back.
 - Declines are made in Dispatch: when Sami wants to decline an ask, tell him to decline it in Dispatch.
-- If a write is refused or fails, or its outcome is unknown, say so in one sentence, and why.
+- If a function refuses a write (no proposal is made), say so in one sentence, and why. Once a write was sent or tried, its outcome is the program's line, not yours.
 - To reach the agent that asked, use ask_agent for a question and tell_agent to direct its work, with the session from read_ask's asked_by_session. Its reply arrives later as a note: say that a reply came, and read it when he asks.
 - Notes from the program (a write sent or failed, a proposal dropped, an agent's reply) are facts for you. The program says each write's outcome to Sami itself, in its own short line: do not say it again, and answer what he asks of it.`
