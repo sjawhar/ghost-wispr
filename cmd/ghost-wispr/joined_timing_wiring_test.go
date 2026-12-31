@@ -44,14 +44,16 @@ func rosterTimingArgs(t *testing.T, name string, src any, fromEnd int) []string 
 
 // TestTheUnitGivesItsRosterTheVoiceTimingLog fails if the unit builds its
 // roster with no Timing hook, or with one other than voiceTiming: the
-// acceptance driver judges R3 by the roster's pointer_round lines, which
-// reach the journal only through that writer, as every voice timing line
-// does. The wiring test reads the lines through a hook of its own, so it
-// passes whatever main.go hands over; this reads what main.go hands over.
+// roster's pointer_round lines reach the journal only through that writer,
+// as every voice timing line does. The line is plain logging, which no
+// acceptance step reads (spec v17), but a line that never reaches the
+// journal shows no one where a round's time went. The wiring test reads the
+// lines through a hook of its own, so it passes whatever main.go hands over;
+// this reads what main.go hands over.
 //
 // It fails too if the unit gives its roster a clock of its own: nil is the
 // wall clock, and a line's round_ms is read from the roster's clock while
-// its at_mono_ns is CLOCK_MONOTONIC, which the driver subtracts one from the
+// its at_mono_ns is CLOCK_MONOTONIC, which a reader subtracts one from the
 // other, so both must be real time. The controls are a unit that passes nil
 // for the hook and one that passes a clock, which the same reading must name.
 func TestTheUnitGivesItsRosterTheVoiceTimingLog(t *testing.T) {
