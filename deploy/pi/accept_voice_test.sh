@@ -1541,6 +1541,8 @@ def wake_text_line(due, session, state, which):
         text, held = "held", 1
     elif state == "nothing-held" and "wake-text-first-count" in SCENARIO:
         held = 1
+    elif state == "nothing-held" and "wake-text-first-no-count" in SCENARIO:
+        held = None
     item = {"kind": "timing", "due": due, "event": "wake_told", "session_id": session,
             "voice": voice, "text": text}
     if held is not None:
@@ -5346,10 +5348,10 @@ check_wake_text_cases
 # the record holds. Each case runs the whole step, its three recorder sessions one after another, so
 # a case whose held state fails never reaches the cut state. The delivery section runs them, at the
 # Pi's pace, as it runs late-answer's (pi_pace).
-readonly wake_text_scenarios=(no-line held-nothing no-count held-2 first-held first-count dgagent twice
-  other-session dropped decided cut-decided-first second-held cut-nothing late-wake two-wakes two-speeches
-  two-rows held-0 no-answer spoke-inside first-words same-session no-exchange person-session
-  cut-part-decided cut-part-later decided-after-wake)
+readonly wake_text_scenarios=(no-line held-nothing no-count held-2 first-held first-count first-no-count
+  dgagent twice other-session dropped decided cut-decided-first second-held cut-nothing late-wake
+  two-wakes two-speeches two-rows held-0 no-answer spoke-inside first-words same-session no-exchange
+  person-session cut-part-decided cut-part-later decided-after-wake)
 run_wake_text_cases() {
 local scenario
 launch wake-text-pass wake-text '' -- --step wake-text \
@@ -5477,6 +5479,9 @@ expect_line wake-text-no-timing 'FAIL: wake-text nothing-held: the wake came and
 # 20. The nothing-held wake's line says nothing-held and counts 1.
 expect_rc wake-text-first-count 1
 expect_line wake-text-first-count "FAIL: wake-text nothing-held: the wake's line says 1 held results, not 0"
+#     It gives no count there: a missing count is no 0.
+expect_rc wake-text-first-no-count 1
+expect_line wake-text-first-no-count "FAIL: wake-text nothing-held: the wake's line gives no count of held results"
 # 21. The held question gets no answer: the step set no state up, UNKNOWN.
 expect_rc wake-text-no-answer 2
 expect_line wake-text-no-answer "UNKNOWN: wake-text held: no late answer in the state's own form in the record within 20 s; run the step again"

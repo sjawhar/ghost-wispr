@@ -363,8 +363,9 @@ func (it *seedItem) joins() int {
 // once, and not at all when its last line is a held result's text, which
 // the History carries: that note told the result. Over the seed's share of
 // maxContext (maxContext-updateRoom) in all, the oldest words go first: the
-// instructions and the held results stay, and an item cut to fit keeps its
-// newest words.
+// instructions stay, the held results go last, and an item cut to fit keeps
+// its newest words. The prompt says that held results end the History only when
+// one does: the instructions can leave room for none.
 func seeded(s *voice.Start, standing string) (string, []history) {
 	prompt := instructions(standing, s.Functions)
 	room := maxContext - updateRoom - utf8.RuneCountInString(prompt)
@@ -379,7 +380,6 @@ func seeded(s *voice.Start, standing string) (string, []history) {
 		}
 	}
 	if len(held) > 0 {
-		prompt += "\n\n" + heading
 		room -= utf8.RuneCountInString(heading) + 2
 	}
 	told := func(note string) bool {
@@ -432,6 +432,9 @@ func seeded(s *voice.Start, standing string) (string, []history) {
 	}
 	held = keepNewest(held, &room)
 	items = keepNewest(items, &room)
+	if len(held) > 0 {
+		prompt += "\n\n" + heading
+	}
 
 	var messages []history
 	var noteTexts, lines []string

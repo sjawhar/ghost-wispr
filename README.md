@@ -749,7 +749,9 @@ LED 2 flashes green for 60 seconds (see "Recording light"). The voice says a hel
 someone asks for it: ask "Wispr, go ahead" to hear one. Held results stay available until the
 recording session ends, or until the room hears one: once the words of Wispr that the room heard
 after a result was held hold most of the result's words, on "Wispr, go ahead" or in another answer,
-the result waits no more. The words of one answer that the room did not hear are one result,
+the result waits no more. The room can hear the start of a late answer from another session of the
+voice while the first one still says it: then the start waits no more, and what comes after it does.
+The words of one answer that the room did not hear are one result,
 however many pieces the voice said them in, also within a word; two late answers of one question
 are two results, unless GPT-Live said them with less than 2 s of quiet between, which makes them
 one. A result of only such words as "so, it is" waits no more once the room hears Wispr say other
@@ -762,7 +764,11 @@ writing on that session's page.
 The unit decides whether the room heard a late answer only after its last word: with GPT-Live some
 seconds after it, with Deepgram once all of the reply's audio has come (below). A wake before then
 tells the voice every word that came before it and that the unit's record holds (a write can fail),
-and that it may have been in the middle of its last answer. With GPT-Live, that wake also lets the
+and that it may have been in the middle of its last answer. The unit tries an answer that it could
+not add to the record again each time before it reads the record. Until that works, GPT-Live is told
+nothing at a wake, and `wispr_state` gives an error: neither is told that no result is held. A
+session that opens then, with either voice, is not told that answer; a wake after it is stored is.
+With GPT-Live, that wake also lets the
 rest of the answer play, so the unit cannot tell which words around it the room heard. The words that
 came before the wake stay a held result, so "Wispr, go ahead" can say a word or two twice. A word
 whose text comes after the wake, and that the unit cannot place either, does not wait: it plays

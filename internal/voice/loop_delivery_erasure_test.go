@@ -2,6 +2,7 @@ package voice
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -114,9 +115,8 @@ func TestDeletionDoesNotRecreateAnUnwrittenRun(t *testing.T) {
 	}
 }
 
-// A held decision tells the voice its answer was not heard even when the
-// fragment has no record run: a deletion in another recording session cleared
-// this conversation's heard span without closing it.
+// A held decision tells the voice its answer was not heard, also after a line
+// of another recording session was deleted: that leaves this conversation open.
 func TestHeldContextAfterOtherSessionDeletion(t *testing.T) {
 	for _, deleted := range []bool{false, true} {
 		name := "held_control"
@@ -174,9 +174,9 @@ func pendingSaidRow(t *testing.T, store *storage.SQLiteStore, sessionID string) 
 // TestALateAnswerWithNoRowIsToldUnheard fails if the voice is not told, at its
 // decision, that the room has not heard a late answer that the record lacks: a
 // wake names only what it reads in the record. The record lacks the answer when
-// another session was deleted, and when the unit has no recorder session. Its
-// control is an answer with a row: the wake names it, and the decision tells the
-// voice nothing more.
+// the unit has no recorder session. Its controls are an answer with a row, also
+// after a line of another session was deleted: the wake names it, and the
+// decision tells the voice nothing more.
 func TestALateAnswerWithNoRowIsToldUnheard(t *testing.T) {
 	runParallel(t)
 	const late = "A late answer."
@@ -186,9 +186,9 @@ func TestALateAnswerWithNoRowIsToldUnheard(t *testing.T) {
 		deleted bool
 		row     bool
 	}{
-		{"another session deleted", true, true, false},
 		{"no recorder session", false, false, false},
 		{"control: it has a row", true, false, true},
+		{"control: another session's line was deleted before it", true, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, _, c := lateAnswerRig(t, true, func(r *loopRig) {
@@ -214,6 +214,37 @@ func TestALateAnswerWithNoRowIsToldUnheard(t *testing.T) {
 				t.Fatalf("the decision told the voice %q: %v, want %v; it was told %q", heldAnswerContext, told, !tc.row, c.contextsNow()[from:])
 			}
 		})
+	}
+}
+
+// TestALateAnswerWaitsAfterADeletionInAnotherSession fails if a deleted line of
+// another recording session loses a late answer that the voice has not decided:
+// once it decides that the answer waits, the next wake tells it. Its controls
+// delete nothing, and a line of the answer's own session, which drops it.
+func TestALateAnswerWaitsAfterADeletionInAnotherSession(t *testing.T) {
+	runParallel(t)
+	const late = "Kestrel lands Friday."
+	for _, keeps := range []bool{true, false} {
+		for _, deleted := range []string{"", "sess-0", "sess-1"} {
+			t.Run(fmt.Sprintf("keeps its session %v, deleted %q", keeps, deleted), func(t *testing.T) {
+				r, _, c := lateAnswerRig(t, keeps)
+				keys := sayUndecided(t, c, 713, late)
+				if deleted != "" {
+					r.l.SegmentsDeleted(deleted)
+				}
+				if deleted == "sess-1" {
+					openAnother(t, r, keeps).is(t, nil, false)
+					return
+				}
+				decide(t, r, c, OutcomeHeld, keys...)
+				c.setPending(0)
+				r.quiet()
+				if !keeps {
+					c = nil
+				}
+				goAhead(t, r, c, keeps).is(t, []string{late}, false)
+			})
+		}
 	}
 }
 

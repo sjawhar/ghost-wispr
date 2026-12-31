@@ -109,8 +109,11 @@ func HeldResults(items []VoiceItem) []HeldResultRows {
 
 // HeldResultTexts are the texts of the results still held among items
 // (HeldResults), in their order, without a result of no text.
-func HeldResultTexts(items []VoiceItem) []string {
-	results := HeldResults(items)
+func HeldResultTexts(items []VoiceItem) []string { return HeldTexts(HeldResults(items)) }
+
+// HeldTexts are the texts of results (HeldResults), in their order, without a
+// result of no text: what a voice is told of them, and how many it is told.
+func HeldTexts(results []HeldResultRows) []string {
 	texts := make([]string, 0, len(results))
 	for _, result := range results {
 		if result.Text != "" {

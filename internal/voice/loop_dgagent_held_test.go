@@ -13,6 +13,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent/dgagenttest"
+	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
 func TestAReplyGoesInWithUpdatePrompt(t *testing.T) {
@@ -234,6 +235,125 @@ func TestADeepgramReplyTheNextSessionSaidWaitsNoMore(t *testing.T) {
 			time.Sleep(100 * time.Millisecond) // nothing changes it after
 			if late := row(); late.Held != tc.waits {
 				t.Fatalf("the late reply waits: %v, want %v", late.Held, tc.waits)
+			}
+		})
+	}
+}
+
+// stateTools is heldTools with the unit's own wispr_state.
+type stateTools struct {
+	*heldTools
+	state *tools.Set
+}
+
+func (f stateTools) Functions() []tools.Function {
+	return append(f.heldTools.Functions(), f.state.Functions()...)
+}
+
+//nolint:gocritic // hugeParam: Tools.Run's contract passes the call by value.
+func (f stateTools) Run(ctx context.Context, c tools.Call) tools.Result {
+	if c.Name == "wispr_state" {
+		return f.state.Run(ctx, c)
+	}
+	return f.heldTools.Run(ctx, c)
+}
+
+// TestTheEndOfADeepgramReplyWaitsAfterTheRoomHeardItsStart fails if what
+// Deepgram goes on to say of a late reply, once the room heard its start from
+// the next session, does not wait: the Settings of the session after that hold
+// it, and so does the record once the reply is decided. The start gets its row
+// at the wake that opens the next session, or at that session's wispr_state
+// call. The start is most of the reply, so that a judgement of the whole reply
+// would end it. Its control is a next session that says something else: the
+// whole reply waits.
+func TestTheEndOfADeepgramReplyWaitsAfterTheRoomHeardItsStart(t *testing.T) {
+	const start, end = "Apple banana cherry dragon eagle falcon.", "Grape hammer island."
+	for _, tc := range []struct {
+		name string
+		call bool
+		says string
+	}{
+		{"a wake writes the start", false, start},
+		{"a wispr_state call writes the start", true, start},
+		{"the next session says something else", false, "Nothing else happened today."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec, r, old := dgLateRig(t, func(r *dgRig) {
+				r.functions = stateTools{heldTools: r.tools, state: voice.WisprState(r.rec)}
+			})
+			say := func(text string) (fragment string) {
+				n := old.obs.count(voice.Said)
+				old.ConversationText("assistant", text)
+				old.Samples(tone(100 * time.Millisecond))
+				waitUntil(t, "the late reply's "+text, func() bool { return old.obs.count(voice.Said) > n })
+				return old.obs.saidAfter(n)
+			}
+			var next *dgConn
+			var first string
+			if tc.call {
+				next = r.wake("go ahead")
+				first = say(start)
+				next.FunctionCallRequest(dgagenttest.Call{ID: "state", Name: "wispr_state", Arguments: "{}", ClientSide: true})
+				waitUntil(t, "wispr_state answered", func() bool { return slices.Contains(next.responses(), "state") })
+				if answer := string(next.got(dgagenttest.FunctionCallResponse)[0].Raw); !strings.Contains(answer, start) {
+					t.Fatalf("control: wispr_state answered %s, want the start of the reply as a held result", answer)
+				}
+			} else {
+				first = say(start)
+				next = r.wake("go ahead")
+			}
+			if !rec.has(start) {
+				t.Fatal("control: the start of the reply does not wait before the room hears anything")
+			}
+			r.clock.Advance(time.Second) // what the next session says comes after the start
+			next.answer(t, tc.says)
+			if got := next.obs.delivered(t, next.obs.saidAfter(0)); got != voice.OutcomeConfirmed {
+				t.Fatalf("control: the next session's reply was decided %d, want heard", got)
+			}
+			waits := start + " " + end // Deepgram's session puts a space between its sentences
+			if tc.says == start {
+				waits = end
+				waitUntil(t, "the start of the reply to wait no more", func() bool { return !rec.has(start) })
+			}
+			r.clock.Advance(time.Second)
+			last := say(end)
+			if old.obs.outcomeOf(first) != 0 || old.obs.outcomeOf(last) != 0 {
+				t.Fatal("control: the late reply was decided before all of it came")
+			}
+			r.quietPastWork() // the next session's exchange ends, also while the session still counts its call as work
+			waitUntil(t, "the end of the next session's exchange", func() bool { return next.closed() || next.obs.held() })
+			waitUntil(t, "the end of the reply in the record", func() bool {
+				rows, _ := rec.VoiceItems("sess-1")
+				return slices.ContainsFunc(rows, func(row storage.VoiceItem) bool { return strings.Contains(row.Text, end) })
+			})
+			told := ""
+			for _, message := range r.wake("anything else").settings.Agent.Context.Messages {
+				told = message.Content
+			}
+			if told != waits {
+				t.Errorf("the History that the session after received ends with %q, want %q", told, waits)
+			}
+			old.AgentAudioDone()
+			for _, fragment := range []string{first, last} {
+				if got := old.obs.delivered(t, fragment); got != voice.OutcomeHeld {
+					t.Fatalf("control: the late reply was decided %d, want held", got)
+				}
+			}
+			r.clock.Advance(time.Second)
+			waitUntil(t, "the late reply decided in the record", func() bool {
+				text := ""
+				items, _ := rec.VoiceItems("sess-1")
+				for i := range items {
+					if items[i].Kind == "said" && items[i].Status == storage.VoiceDeliveryHeld {
+						text += items[i].Text
+					}
+				}
+				return text == start+" "+end
+			})
+			waitUntil(t, "what waits of the decided reply", func() bool { return rec.has(waits) })
+			time.Sleep(100 * time.Millisecond) // nothing changes it after
+			if !rec.has(waits) {
+				t.Errorf("once the reply is decided, %q does not wait", waits)
 			}
 		})
 	}

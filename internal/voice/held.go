@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -439,13 +440,18 @@ func (l *Loop) heardHeldLocked(ex *loopExchange) {
 		return
 	}
 	sessionID := ex.sessionID
-	l.effects.push(func() { l.endHeardResults(rec, sessionID, heard) })
+	l.effects.push(func() {
+		l.storeOwed()
+		l.endHeardResults(rec, sessionID, heard)
+	})
 }
 
 // endHeardResults ends each held result of sessionID (storage.HeldResults)
 // whose content the fragments of the runs in heard that came after it hold,
 // joined within each run, and stops LED 2 when no announced result of the
-// session waits any more and none was announced meanwhile.
+// session waits any more and none was announced meanwhile. The room can hear a
+// result before its voice has said all of it: then only the rows said before
+// end, and the rest waits (heardRows).
 func (l *Loop) endHeardResults(rec Recorder, sessionID string, heard [][]heardFragment) {
 	l.mu.Lock()
 	generation := l.heldGeneration
@@ -457,25 +463,23 @@ func (l *Loop) endHeardResults(rec Recorder, sessionID string, heard [][]heardFr
 	}
 	ended, waiting := false, false
 	for _, result := range storage.HeldResults(items) {
-		said := make(map[string]bool)
-		for _, run := range heard {
-			var text strings.Builder
-			for _, f := range run {
-				if f.at.After(result.At) {
-					text.WriteString(f.text)
-				}
-			}
-			for w := range contentWords(text.String()) {
-				said[w] = true
+		var rows []*storage.VoiceItem // result's
+		for i := range items {
+			if slices.Contains(result.IDs, items[i].ID) {
+				rows = append(rows, &items[i])
 			}
 		}
-		if !holdsContent(said, contentWords(result.Text)) {
-			// LED 2 is not lit for an answer with nothing decided: it lights
-			// when the answer is decided to wait.
-			waiting = waiting || result.Decided
+		n := heardRows(rows, heard) // how many of rows end
+		for more := n; more > 0; n += more {
+			more = heardRows(rows[n:], heard)
+		}
+		// LED 2 is not lit for an answer with nothing decided: it lights when
+		// the answer is decided to wait.
+		waiting = waiting || slices.ContainsFunc(rows[n:], func(row *storage.VoiceItem) bool { return row.Status != storage.VoiceDeliveryPending })
+		if n == 0 {
 			continue
 		}
-		if err := rec.ClearHeldResult(result.IDs); err != nil {
+		if err := rec.ClearHeldResult(result.IDs[:n]); err != nil {
 			l.logf("voice: end a held result the room heard: %v", err)
 			waiting = true
 			continue
@@ -496,6 +500,45 @@ func (l *Loop) endHeardResults(rec Recorder, sessionID string, heard [][]heardFr
 	if l.heldGeneration == generation && l.heldFor == sessionID {
 		l.clearHeldLightLocked()
 	}
+}
+
+// heardRows is how many of rows, a held result's in their order, the room heard
+// as the result: all of them, or those that its voice said before some of the
+// words in heard, whose content the words in heard that came after the last of
+// them hold. A row that came after the words that end the rows before it was no
+// part of what the room heard.
+func heardRows(rows []*storage.VoiceItem, heard [][]heardFragment) int {
+	between := func(from, to time.Time) bool { // whether heard has words from then
+		return slices.ContainsFunc(heard, func(run []heardFragment) bool {
+			return slices.ContainsFunc(run, func(f heardFragment) bool { return f.at.After(from) && !f.at.After(to) })
+		})
+	}
+	for n := len(rows); n > 0; n-- {
+		last := rows[n-1].At
+		if n < len(rows) && !between(last, rows[n].At) {
+			continue
+		}
+		said := make(map[string]bool)
+		for _, run := range heard {
+			var text strings.Builder
+			for _, f := range run {
+				if f.at.After(last) {
+					text.WriteString(f.text)
+				}
+			}
+			for w := range contentWords(text.String()) {
+				said[w] = true
+			}
+		}
+		var result strings.Builder
+		for _, row := range rows[:n] {
+			result.WriteString(row.Text)
+		}
+		if holdsContent(said, contentWords(result.String())) {
+			return n
+		}
+	}
+	return 0
 }
 
 // holdsContent reports whether said holds more than half of held's words,

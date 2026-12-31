@@ -2341,24 +2341,28 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    writes for every wake it told (README, "wake_told"). It runs one recording session for each of
    the three states, on GPT-Live: a new session, whose wake finds nothing held; the web question
    again, whose late answer it waits for until the record holds it under `held` and decided, and
-   then `--go-ahead`; and the same question again, with `--go-ahead` as soon as the record holds
-   the answer under `uncertain` and pending, which cuts it. In each state it reads the lines of that
+   then `--go-ahead`; and the same question again, with `--go-ahead` as soon as the record holds the
+   answer under `uncertain` and pending, which cuts it. In each state it reads the lines of that
    state's session from the start of the clip that woke the voice: `voice_wake` is stamped as the
    unit broadcasts it and the line as the telling ends, so neither is reliably the older. The line
    must name `gptlive` and the text the state calls for (`nothing-held`, `held`, `held`: the cut
    answer is still a held result to the unit, though the page shows it under `uncertain`). Its count
    must be 0 in the new session and 1 where the answer waits; 0, more than the rows of words in the
    record, or no count fails there. A wake with no line fails, also when the journal holds no timing
-   line at all. The step prints that text and that count, and no word of the room. It reports
-   `UNKNOWN`, with the reason, where it cannot judge: no late answer came, a state went on in the
-   session before it, the answer came inside the exchange, the record held words in the new session
-   or another result beside the answer, a part of the cut answer was decided at the first read that
-   held it or at the first read begun after its wake's line, a second wake came after the clip, the
-   journal dropped lines, or the line's count is above 1 and not above the rows of words. The voice
-   can give one answer as several speeches, each a held result of its own, and the record does not
-   say which speech a row is of. It resumes capture as test spans, so its sessions never leave the
-   unit, and its exit deletes them; it refuses a build without test sessions before it changes
-   anything.
+   line at all. A right unit can fail so: before you call it a fault of the unit, look in its log
+   for `voice: tell the voice:` and `voice: read the held results to tell the voice:`, which say why
+   the telling failed. Then look in the whole journal, with no `-u`, for `Suppressed N messages
+   from`: journald dropped lines, which the step does not see, so it says `FAIL` and not `UNKNOWN`.
+   For a user unit journald can name `user@UID.service` there. The step prints that text and that
+   count, and no word of the room. It reports `UNKNOWN`, with the reason, where it cannot judge: no
+   late answer came, a state went on in the session before it, the answer came inside the exchange,
+   the record held words in the new session or another result beside the answer, a part of the cut
+   answer was decided at the first read that held it or at the first read begun after its wake's
+   line, a second wake came after the clip, the journal dropped lines, or the line's count is above
+   1 and not above the rows of words. The voice can give one answer as several speeches, each a held
+   result of its own, and the record does not say which speech a row is of. It resumes capture as
+   test spans, so its sessions never leave the unit, and its exit deletes them; it refuses a build
+   without test sessions before it changes anything.
 
    `write-acts` needs a scratch Dispatch project and this JSON fixture, with paths relative to the
    fixture. The clips after `file` refer to the issue that clip creates. Use the same scratch issue
