@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -738,5 +739,61 @@ func TestAtOnceSendsOnlyWhatSamiHeardUnlessHeSaysUndo(t *testing.T) {
 		if got := s.answers(); len(got) != 0 {
 			t.Fatalf("a write whose proposal Sami heard only in part was sent: %+v", got)
 		}
+	})
+}
+
+// TestAYesTheVoiceSaidNeverCommitsAProposal fails if a one-word "yes"
+// transcript, every word of which the voice played in the echo window,
+// commits a proposal (the echo check judges two words or more, so the
+// voice's own "yes" coming back through the microphone counted as Sami's),
+// or if a proposal's ending holds a word a plain yes is made of, so that
+// its own last words could come back as one. The controls: the same "yes"
+// once the echo window has passed commits it, and a prompt "yes" right
+// after a proposal the voice played commits it, as its words hold no yes.
+func TestAYesTheVoiceSaidNeverCommitsAProposal(t *testing.T) {
+	propose := func(t *testing.T) (c *Call, conv *fakeConv, s *propStandIn, sentence string) {
+		t.Helper()
+		s = newPropStandIn()
+		c, conv, _ = propCall(t, s, propWait)
+		conv.call("c1", "inbox", `{}`)
+		conv.answer(t, "c1")
+		propUtter(t, c, conv, "Answer the nightly rollout checklist with option two.")
+		conv.call("c2", "answer_ask", `{"ask":"a2","option":"2"}`)
+		sentence = propSentence(conv.answer(t, "c2"))
+		for _, w := range wordsOf(sentence) {
+			if leading([]string{w}, affirmatives) > 0 {
+				t.Fatalf("the proposal %q holds %q, a word of a plain yes: its echo could answer it", sentence, w)
+			}
+		}
+		return c, conv, s, sentence
+	}
+	// played has the voice play speech, heard to its end.
+	played := func(conv *fakeConv, speech uint64, text string) {
+		frag := fmt.Sprint("p", speech)
+		conv.events <- voice.TalkEvent{Kind: voice.SpeechStarted, Speech: speech}
+		conv.events <- voice.TalkEvent{Kind: voice.Said, Speech: speech, Fragment: frag, Text: text}
+		conv.events <- voice.TalkEvent{Kind: voice.Delivered, Speech: speech, Fragments: []string{frag}, Outcome: voice.OutcomeConfirmed}
+		conv.events <- voice.TalkEvent{Kind: voice.SpeechEnded, Speech: speech}
+	}
+	t.Run("the voice said yes", func(t *testing.T) {
+		t.Parallel()
+		c, conv, s, sentence := propose(t)
+		played(conv, 1, sentence)
+		played(conv, 2, "Yes.")
+		propUtter(t, c, conv, "Yes.")
+		time.Sleep(propQuiet)
+		if got := s.answers(); len(got) != 0 {
+			t.Fatalf("a \"yes\" the voice had just played committed the proposal: %+v", got)
+		}
+		time.Sleep(echoWindow)
+		propUtter(t, c, conv, "Yes.")
+		waitFor(t, "the answer Sami said yes to after the echo window", func() bool { return len(s.answers()) == 1 })
+	})
+	t.Run("right after the proposal", func(t *testing.T) {
+		t.Parallel()
+		c, conv, s, sentence := propose(t)
+		played(conv, 1, sentence)
+		propUtter(t, c, conv, "Yes.")
+		waitFor(t, "the answer Sami said yes to at once", func() bool { return len(s.answers()) == 1 })
 	})
 }
