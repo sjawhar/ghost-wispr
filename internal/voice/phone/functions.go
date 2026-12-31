@@ -297,7 +297,7 @@ func (c *Conversation) End() {
 	delete(f.convs, c.key)
 	var n *Note
 	if w := f.proposed; w != nil && w.Conv == c.key {
-		n = f.endedLocked(w, "the call ended before it was sent", false)
+		n = f.dropLocked(w, "the call ended before it was sent", false)
 	}
 	f.mu.Unlock()
 	if n != nil {
@@ -558,14 +558,12 @@ func (f *Functions) cancel(conv, id string) (undone Pending, ok bool) {
 		}
 	}
 	var dropped *Pending
-	var n *Note
 	if w := f.findLocked(act); w != nil && w.State == StateProposed {
-		n = f.dropLocked(w, "its function call was withdrawn", true)
+		f.dropLocked(w, "its function call was withdrawn", true)
 		p := w.view(StateCancelled)
 		dropped = &p
 	}
 	f.mu.Unlock()
-	f.note(n)
 	if r != nil {
 		r.cancel()
 	}
@@ -591,25 +589,6 @@ func (f *Functions) cancel(conv, id string) (undone Pending, ok bool) {
 // the page and the call's outcome line tell Sami it was not sent.
 func undoneNote(p *Pending, why string) *Note {
 	return &Note{Kind: "undone", Act: p.Act, Ask: p.AskID, Title: p.Title, Text: p.Summary + ": not sent: " + why}
-}
-
-// sharesIssue reports whether an ask read to Sami other than id is on
-// issue key. Only then does a proposal name its ask by the ask's question
-// (spokenQuestion) besides the issue's title, which then does not tell the
-// asks apart: every word of a proposal costs Sami time before his yes
-// counts.
-func (f *Functions) sharesIssue(id, key string) bool {
-	if key == "" {
-		return false
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for other := range f.snaps {
-		if other != id && strings.EqualFold(f.snaps[other].IssueKey, key) {
-			return true
-		}
-	}
-	return false
 }
 
 // Listen calls fn with each note until remove, first with each failure the
@@ -647,12 +626,7 @@ func (f *Functions) Ack(id string) {
 	}
 }
 
-// note sends n to each listener, and keeps a failure or unknown outcome
-// for the next page; nil is no note.
 func (f *Functions) note(n *Note) {
-	if n == nil {
-		return
-	}
 	if n.At.IsZero() {
 		n.At = time.Now()
 	}
@@ -706,7 +680,7 @@ func (f *Functions) Close() {
 	f.mu.Lock()
 	var n *Note
 	if w := f.proposed; w != nil {
-		n = f.endedLocked(w, "the voice stopped before it was sent", false)
+		n = f.dropLocked(w, "the voice stopped before it was sent", false)
 	}
 	f.mu.Unlock()
 	if n != nil {
@@ -1211,11 +1185,10 @@ func (f *Functions) answerAsk(ctx context.Context, call *tools.Call) tools.Resul
 	for _, l := range labels {
 		chosen = append(chosen, "option "+spokenNumber(slices.Index(snap.Labels, l)+1)+", "+quoted(l))
 	}
-	// The proposal names the ask's question besides its issue only when
-	// another ask is on that issue: two asks on one issue with the same
-	// options must not sound the same.
-	sentence := "Answer " + spokenTitle(snap.Title)
-	if q := spokenQuestion(snap.Question); q != "" && f.sharesIssue(a.ID, snap.IssueKey) {
+	// The proposal names the ask's question as well as its issue: two asks
+	// on one issue with the same options must not sound the same.
+	sentence := "Ready to answer " + spokenTitle(snap.Title)
+	if q := spokenQuestion(snap.Question); q != "" {
 		sentence += ", the question " + quoted(q) + ","
 	}
 	summary := "answer " + strings.Join(labels, " and ")
@@ -1343,13 +1316,13 @@ func (f *Functions) review(ctx context.Context, call *tools.Call) tools.Result {
 		docs[i] = spokenDoc(snap.Docs[i].Name) + " version " + spokenNumber(snap.Docs[i].RequestedVersion)
 	}
 	ask := ""
-	if q := spokenQuestion(snap.Question); q != "" && f.sharesIssue(a.ID, snap.IssueKey) {
+	if q := spokenQuestion(snap.Question); q != "" {
 		ask = ", the ask " + quoted(q)
 	}
-	sentence := "Approve " + spokenTitle(snap.Title) + ask + ": " + spokenList(docs)
+	sentence := "Ready to approve " + spokenTitle(snap.Title) + ask + ": " + spokenList(docs)
 	summary, verbs := "approval of "+spokenList(docs), phrases("approve", "send")
 	if changes {
-		sentence = "Request changes to " + spokenTitle(snap.Title) + ask + ": " + spokenList(docs)
+		sentence = "Ready to request changes to " + spokenTitle(snap.Title) + ask + ": " + spokenList(docs)
 		summary, verbs = "request for changes to "+spokenList(docs), phrases("request changes", "send")
 	}
 	var spans []string
@@ -1404,8 +1377,8 @@ func (f *Functions) declineAsk(ctx context.Context, call *tools.Call) tools.Resu
 	if err != nil {
 		return refused(err.Error())
 	}
-	sentence := "Decline " + spokenTitle(snap.Title)
-	if q := spokenQuestion(snap.Question); q != "" && f.sharesIssue(a.ID, snap.IssueKey) {
+	sentence := "Ready to decline " + spokenTitle(snap.Title)
+	if q := spokenQuestion(snap.Question); q != "" {
 		sentence += ", the ask " + quoted(q)
 	}
 	var spans []string
@@ -1452,7 +1425,7 @@ func (f *Functions) comment(ctx context.Context, call *tools.Call) tools.Result 
 	}
 	signed, d := f.signed(body), f.cfg.Dispatch
 	w := &act{Kind: "comment", asks: asks, Title: title, Summary: "comment", Issue: issue, Text: body, verbs: phrases("post", "comment", "send"),
-		spans: []string{body}, Sentence: endSentence("Post this comment on " + spokenTitle(title) + ": " + quoted(body))}
+		spans: []string{body}, Sentence: endSentence("Ready to post this comment on " + spokenTitle(title) + ": " + quoted(body))}
 	w.send = func(ctx context.Context) error {
 		id, err := d.Comment(ctx, issue, signed)
 		if err != nil {
@@ -1506,7 +1479,7 @@ func (f *Functions) message(ctx context.Context, call *tools.Call, delivery stri
 	}
 	body, d := f.signed(text), f.cfg.Dispatch
 	w := &act{Kind: call.Name, asks: asks, Title: title, Summary: summary, Session: session, Text: text, verbs: phrases(verb, "send"),
-		spans: []string{text}, Sentence: endSentence(strings.ToUpper(verb[:1]) + verb[1:] + " " + who + ": " + quoted(text))}
+		spans: []string{text}, Sentence: endSentence("Ready to " + verb + " " + who + ": " + quoted(text))}
 	w.send = func(ctx context.Context) error {
 		sent, err := d.SendToAgent(ctx, session, body, delivery, "")
 		if err != nil {

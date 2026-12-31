@@ -110,28 +110,24 @@ type act struct {
 	// words (the page and the notes show them).
 	Title, Summary string
 	// Sentence is what the voice says word for word; words are its words
-	// (normWords), which Sami must hear in order, and the first lead of
-	// them its number ("Proposal two."); spans are the texts it quotes
-	// (option labels, free text, the comment or message a take-back
+	// (normWords), which Sami must hear in order; spans are the texts it
+	// quotes (option labels, free text, the comment or message a take-back
 	// names), each of which the voice must say exactly (holdsSpans);
 	// content is its words without its number: what Sami hears of what it
 	// does. verbs are the action words a plain yes may hold besides its
 	// affirmatives.
 	Sentence string
 	words    []string
-	lead     int
 	spans    []string
 	content  []string
 	verbs    [][]string
 	// At is when it was proposed, HeardAt when Sami heard its sentence to
 	// its end: in speech heardSpeech, whose fragment heardLast (its index)
 	// held its last words. The voice's words past them drop it before a
-	// yes (voiceAfter). begun is set once a speech of the voice's after it
-	// held its number: Sami may be hearing it.
+	// yes (voiceAfter).
 	At, HeardAt time.Time
 	heardSpeech uint64
 	heardLast   int
-	begun       bool
 	// State is StateProposed, StateDropped (with Why) or stateCommitted.
 	State, Why string
 	send       func(context.Context) error
@@ -219,15 +215,12 @@ func spokenNumber(n int) string {
 	return s
 }
 
-// digitRun is a number on its own: a run of digits, or one written with
-// thousands separators ("4,108"), which is one number.
-var digitRun = regexp.MustCompile(`\b[0-9]{1,3}(?:,[0-9]{3})+\b|\b[0-9]+\b`)
+var digitRun = regexp.MustCompile(`\b[0-9]+\b`)
 
-// spokenDigits is s with each number on its own in words: "4,108" is
-// "four thousand one hundred eight", never "four,one hundred eight".
+// spokenDigits is s with each number on its own in words.
 func spokenDigits(s string) string {
 	return digitRun.ReplaceAllStringFunc(s, func(d string) string {
-		n, err := strconv.Atoi(strings.ReplaceAll(d, ",", ""))
+		n, err := strconv.Atoi(d)
 		if err != nil {
 			return d
 		}
@@ -275,16 +268,13 @@ func spokenSigns(s string) string {
 	return signWords.Replace(s)
 }
 
-// maxQuestionWords bounds an ask's question as a proposal names it: Sami
-// must hear the whole proposal before his yes counts, so every word of it
-// costs him time.
-const maxQuestionWords = 12
+// maxQuestionWords bounds an ask's question as a proposal names it.
+const maxQuestionWords = 16
 
-// spokenQuestion is an ask's question as a proposal names it, when another
-// ask read to Sami is on the same issue (Functions.sharesIssue): said as a
-// title is (spokenTitle), cut at a word to at most maxQuestionWords words,
-// its double quotes made single, since the proposal quotes it; "" for none.
-// Two asks on one issue with the same options then sound different.
+// spokenQuestion is an ask's question as a proposal names it: said as a
+// title is (spokenTitle), at most maxQuestionWords words, its double quotes
+// made single, since the proposal quotes it; "" for none. Two asks on one
+// issue with the same options then sound different.
 func spokenQuestion(q string) string {
 	words := strings.Fields(spokenDigits(speakable(spokenSigns(Plain(q)))))
 	if len(words) > maxQuestionWords {
@@ -456,9 +446,7 @@ func plainYes(text string, verbs [][]string) bool {
 // ending is what a proposal of kind asks Sami to do. In confirm mode it
 // asks a question that holds no word a plain yes is made of (affirmatives,
 // a proposal's verbs): the proposal's own last words, echoed back from the
-// speaker, can never be taken for Sami's yes. It is short: Sami must hear
-// it to its end before his yes counts, and any other answer drops the
-// proposal, as the instructions tell the voice.
+// speaker, can never be taken for Sami's yes.
 func (f *Functions) ending(kind string) string {
 	if f.mode == PostAtOnce {
 		secs := max(1, int(f.queue.Wait().Round(time.Second)/time.Second))
@@ -470,11 +458,11 @@ func (f *Functions) ending(kind string) string {
 	}
 	switch kind {
 	case kindDelete:
-		return "Do you want it deleted?"
+		return "Do you want it deleted? Anything else drops it."
 	case kindWithdraw:
-		return "Do you want it withdrawn?"
+		return "Do you want it withdrawn? Anything else drops it."
 	}
-	return "Do you want it sent?"
+	return "Do you want it sent? Anything else drops it."
 }
 
 // leaves is how the function descriptions tell the voice a proposal
@@ -587,7 +575,6 @@ func (f *Functions) propose(ctx context.Context, call *tools.Call, w *act) tools
 	w.Conv, w.Call, w.At, w.State = ref.conv, call.ID, time.Now(), StateProposed
 	w.Sentence = "Proposal " + spokenNumber(f.nActs) + ". " + sentence
 	w.words = wordsOf(w.Sentence)
-	w.lead = len(wordsOf("Proposal " + spokenNumber(f.nActs) + "."))
 	if target != nil {
 		target.backing = w.ID
 	}
@@ -618,25 +605,11 @@ func (f *Functions) propose(ctx context.Context, call *tools.Call, w *act) tools
 		"say": "Say this proposal to Sami word for word, exactly as written, as your whole reply, with nothing after it. Nothing is sent yet: never say that it was sent, answered or approved until the program's outcome line says so."})
 }
 
-// dropLocked ends proposal w unsent, for why, while its call is live, and
-// is the note the caller sends, or nil. A proposal Sami heard to its end,
-// or was hearing (the voice had begun it), gives an undone note, so that
-// the program tells him it was not sent, whether or not the engine speaks
-// of it; others are as endedLocked has them. f.mu is held.
+// dropLocked ends proposal w unsent, for why. In at-once mode, where no
+// yes of Sami's is awaited that would tell him, a drop he did not ask for
+// (byHim) gives a failure note for the page and the voice, which the caller
+// sends. f.mu is held.
 func (f *Functions) dropLocked(w *act, why string, byHim bool) *Note {
-	n := f.endedLocked(w, why, byHim)
-	if n == nil && (!w.HeardAt.IsZero() || w.begun) {
-		n = &Note{Kind: "undone", Act: w.ID, Ask: w.AskID, Title: w.Title, Text: "the proposed " + w.Summary + " was not sent: " + why}
-	}
-	return n
-}
-
-// endedLocked ends proposal w unsent, for why: its call ended, or the
-// voice stops, and no note tells of one Sami heard. In at-once mode, where
-// no yes of Sami's is awaited that would tell him, a drop he did not ask
-// for (byHim) gives a failure note for the page and the voice, which the
-// caller sends. f.mu is held.
-func (f *Functions) endedLocked(w *act, why string, byHim bool) *Note {
 	if f.proposed == w {
 		f.proposed = nil
 	}
@@ -663,16 +636,13 @@ func (f *Functions) commitLocked(w *act, wait time.Duration, by string) error {
 	return nil
 }
 
-// heldProposal is the pending proposal as the call matches speech to it:
-// lead of its words are its number.
+// heldProposal is the pending proposal as the call matches speech to it.
 type heldProposal struct {
 	id    string
 	words []string
-	lead  int
 	spans []string
 	at    time.Time
 	heard bool
-	begun bool
 }
 
 // proposalOf is the pending proposal of conversation conv, if any.
@@ -683,39 +653,7 @@ func (f *Functions) proposalOf(conv string) (heldProposal, bool) {
 	if w == nil || w.Conv != conv {
 		return heldProposal{}, false
 	}
-	return heldProposal{id: w.ID, words: w.words, lead: w.lead, spans: w.spans, at: w.At, heard: !w.HeardAt.IsZero(), begun: w.begun}, true
-}
-
-// proposalBegun takes the voice's having begun proposal id of
-// conversation conv: a speech after it held its number, so Sami may be
-// hearing it, and a drop from now on tells him it was not sent
-// (dropLocked).
-func (f *Functions) proposalBegun(conv, id string) {
-	f.mu.Lock()
-	if w := f.proposed; w != nil && w.ID == id && w.Conv == conv {
-		w.begun = true
-	}
-	f.mu.Unlock()
-}
-
-// proposalLost drops proposal id of conversation conv, which Sami can
-// never hear to its end, for why: its speech was cut or not confirmed
-// played, or ended before it said the proposal whole. Nothing else ends
-// such a proposal before Sami speaks again, and a yes to it then would get
-// nothing. It returns the line the voice must be told.
-func (f *Functions) proposalLost(conv, id, why string) string {
-	f.mu.Lock()
-	w := f.proposed
-	if w == nil || w.ID != id || w.Conv != conv || !w.HeardAt.IsZero() {
-		f.mu.Unlock()
-		return ""
-	}
-	n := f.dropLocked(w, why, false)
-	line := "Program note: the proposed " + w.Summary + " on " + w.Title + " was dropped and nothing was sent: " + why +
-		". If Sami still wants it, make the call again and say its proposal as your whole reply, with nothing after it."
-	f.mu.Unlock()
-	f.note(n)
-	return line
+	return heldProposal{id: w.ID, words: w.words, spans: w.spans, at: w.At, heard: !w.HeardAt.IsZero()}, true
 }
 
 // voiceAgain is why a proposal is dropped when the voice speaks after it
@@ -735,13 +673,12 @@ func (f *Functions) proposalHeard(conv, id string, at time.Time, speech uint64, 
 		f.mu.Unlock()
 		return ""
 	}
-	w.HeardAt, w.heardSpeech, w.heardLast = at, speech, last
 	if f.mode != PostAtOnce && after {
-		line, n := f.voiceAgainLocked(w)
+		line := f.voiceAgainLocked(w)
 		f.mu.Unlock()
-		f.note(n)
 		return line
 	}
+	w.HeardAt, w.heardSpeech, w.heardLast = at, speech, last
 	f.cfg.Audit.Write(w.Call, "proposal_heard", map[string]any{"act": w.ID, "kind": w.Kind, "ask": w.AskID, "speech": speech, "fragment": last})
 	var n *Note
 	if f.mode == PostAtOnce {
@@ -757,13 +694,12 @@ func (f *Functions) proposalHeard(conv, id string, at time.Time, speech uint64, 
 	return ""
 }
 
-// voiceAgainLocked drops proposal w, which Sami heard and the voice spoke
-// past before he answered, and is the line the voice must be told and the
-// undone note the caller sends. f.mu is held.
-func (f *Functions) voiceAgainLocked(w *act) (string, *Note) {
-	n := f.dropLocked(w, voiceAgain, false)
+// voiceAgainLocked drops proposal w, which the voice spoke past before Sami
+// answered, and is the line the voice must be told. f.mu is held.
+func (f *Functions) voiceAgainLocked(w *act) string {
+	f.dropLocked(w, voiceAgain, false)
 	return "Program note: the proposed " + w.Summary + " on " + w.Title + " was dropped and nothing was sent: " + voiceAgain +
-		". If Sami still wants it, make the call again and say its proposal as your whole reply, with nothing after it.", n
+		". If Sami still wants it, make the call again and say its proposal as your whole reply, with nothing after it."
 }
 
 // voiceAfter takes words of the voice's in fragment frag (its index; -1 for
@@ -772,15 +708,12 @@ func (f *Functions) voiceAgainLocked(w *act) (string, *Note) {
 // and the line the voice must be told is returned.
 func (f *Functions) voiceAfter(conv string, speech uint64, frag int) string {
 	f.mu.Lock()
+	defer f.mu.Unlock()
 	w := f.proposed
 	if f.mode == PostAtOnce || w == nil || w.Conv != conv || w.HeardAt.IsZero() || speech == w.heardSpeech && frag <= w.heardLast {
-		f.mu.Unlock()
 		return ""
 	}
-	line, n := f.voiceAgainLocked(w)
-	f.mu.Unlock()
-	f.note(n)
-	return line
+	return f.voiceAgainLocked(w)
 }
 
 // undoRecord is what one utterance's undo did: when, and the line the
@@ -800,14 +733,11 @@ func (f *Functions) spokenUndo(conv, text string, at time.Time) (line string, do
 	key := "heard " + at.Format(time.RFC3339Nano)
 	f.mu.Lock()
 	if w := f.proposed; w != nil && w.Conv == conv {
-		n := f.dropLocked(w, "Sami said undo: "+quoted(cut(text, 200)), true)
+		f.dropLocked(w, "Sami said undo: "+quoted(cut(text, 200)), true)
 		line = "Program note: Sami said undo, so the proposed " + w.Summary + " on " + w.Title + " was dropped and nothing was sent. Tell him so in one sentence."
 		f.undos[key] = undoRecord{at: at, line: line}
 		f.mu.Unlock()
 		f.cfg.Audit.Write(w.Call, "undone", map[string]any{"act": w.ID, "kind": w.Kind, "ask": w.AskID, "title": w.Title, "by": "voice", "heard": text})
-		if n != nil {
-			f.note(n)
-		}
 		return line, true
 	}
 	p, err := f.queue.Undo("")
@@ -857,28 +787,27 @@ func (f *Functions) replyTo(conv, id, text string, at, turn time.Time, said, voi
 		}
 		return "Program note: Sami said yes, so the program is sending the " + what + " now. Say only that it is being sent; another program note tells when Dispatch has it.", w.ID
 	case confirm && heard && yes:
-		n := f.dropLocked(w, "Sami's yes began before the proposal had played to its end", true)
+		f.dropLocked(w, "Sami's yes began before the proposal had played to its end", true)
 		f.mu.Unlock()
-		f.note(n)
 		return "Program note: the proposed " + what + " was dropped and nothing was sent: Sami began his yes before the proposal had played to its end, so it may answer only part of it. If he still wants it, make the call again and wait for his answer after the whole proposal.", ""
 	case confirm && heard:
-		n := f.dropLocked(w, "Sami's answer was not a plain yes: "+quoted(cut(text, 200)), true)
+		f.dropLocked(w, "Sami's answer was not a plain yes: "+quoted(cut(text, 200)), true)
 		f.mu.Unlock()
-		f.note(n)
 		return "Program note: the proposed " + what + " was dropped and nothing was sent: Sami's answer was not a plain yes. Act on what he said; any write needs a new proposal.", ""
 	case confirm && said && yes:
 		f.mu.Unlock()
 		f.cfg.Audit.Write(w.Call, "proposal_yes_early", map[string]any{"act": w.ID, "text": text})
 		return "Program note: Sami said yes before he had heard the whole proposal, so nothing was sent. Say the proposal again, word for word, and wait for his answer.", ""
 	case confirm && said:
-		n := f.dropLocked(w, "Sami spoke before he had heard the whole proposal: "+quoted(cut(text, 200)), true)
+		f.dropLocked(w, "Sami spoke before he had heard the whole proposal: "+quoted(cut(text, 200)), true)
 		f.mu.Unlock()
-		f.note(n)
 		return "Program note: the proposed " + what + " was dropped and nothing was sent: Sami spoke before he had heard the whole proposal. Act on what he said; any write needs a new proposal.", ""
 	case voiceDone:
 		n := f.dropLocked(w, "Sami never heard the proposal to its end", false)
 		f.mu.Unlock()
-		f.note(n)
+		if n != nil {
+			f.note(n)
+		}
 		return "Program note: the proposed " + what + " was dropped and nothing was sent: Sami never heard the whole proposal. Make the call again if he still wants it.", ""
 	}
 	f.mu.Unlock()
@@ -993,10 +922,9 @@ func stripSentences(text string, sentences [][]string) string {
 func (f *Functions) PageUndo(id string) (Pending, error) {
 	f.mu.Lock()
 	if w := f.proposed; w != nil && w.ID == id {
-		n := f.dropLocked(w, "Sami pressed undo on the screen", true)
+		f.dropLocked(w, "Sami pressed undo on the screen", true)
 		p := w.view(StateCancelled)
 		f.mu.Unlock()
-		f.note(n)
 		return p, nil
 	}
 	f.mu.Unlock()
@@ -1146,9 +1074,8 @@ func (f *Functions) undo(ctx context.Context, call *tools.Call) tools.Result {
 	what := w.Summary + " on " + w.Title
 	switch f.stateLocked(w) {
 	case StateProposed:
-		n := f.dropLocked(w, "Sami took it back", true)
+		f.dropLocked(w, "Sami took it back", true)
 		f.mu.Unlock()
-		f.note(n)
 		return undoLine(tools.StatusOK, w.ID, "Dropped the proposed "+what+": nothing was sent.")
 	case StateDropped:
 		f.mu.Unlock()
@@ -1214,7 +1141,7 @@ func (f *Functions) deletionLocked(w *act) *act {
 	d, made := f.cfg.Dispatch, w.Made
 	del := &act{Kind: kindDelete, Target: w.ID, AskID: w.AskID, asks: slices.Clone(w.asks), Title: w.Title, Summary: "deletion of the comment",
 		Issue: w.Issue, Text: w.Text, verbs: phrases("delete"), spans: []string{w.Text},
-		Sentence: endSentence("Delete the comment on " + spokenTitle(w.Title) + " that says: " + quoted(w.Text))}
+		Sentence: endSentence("Ready to delete the comment on " + spokenTitle(w.Title) + " that says: " + quoted(w.Text))}
 	del.send = func(ctx context.Context) error {
 		if err := d.DeleteComment(ctx, made); err != nil {
 			return err
@@ -1234,7 +1161,7 @@ func (f *Functions) withdrawalLocked(w *act) *act {
 	d, made, session, body := f.cfg.Dispatch, w.Made, w.Session, f.signed(withdrawText)
 	wd := &act{Kind: kindWithdraw, Target: w.ID, asks: slices.Clone(w.asks), Title: w.Title, Summary: "withdrawal of the message",
 		Session: w.Session, Text: withdrawText, verbs: phrases("withdraw"), spans: []string{w.Text, withdrawText},
-		Sentence: endSentence("Withdraw the message to the agent on " + spokenTitle(w.Title) + " that said: " + quoted(w.Text) + ", by telling it: " + quoted(withdrawText))}
+		Sentence: endSentence("Ready to withdraw the message to the agent on " + spokenTitle(w.Title) + " that said: " + quoted(w.Text) + ", by telling it: " + quoted(withdrawText))}
 	wd.send = func(ctx context.Context) error {
 		sent, err := d.SendToAgent(ctx, session, body, "aside", made)
 		if err != nil {
