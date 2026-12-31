@@ -1165,8 +1165,11 @@ func (s *SQLiteStore) init(dbPath string) error {
 	`); err != nil {
 		return fmt.Errorf("create joined agents table: %w", err)
 	}
-	// A join written before a flight was kept on its row has none out.
+	// A join written before a flight was kept on its row has none out, and
+	// one written before the check mark (87a4b09f's table) has had no
+	// binding checked, which the rounds then check as for a new row.
 	if err := addColumns(s.db, "joined_agents",
+		`checked INTEGER NOT NULL DEFAULT 0`,
 		`flight INTEGER NOT NULL DEFAULT 0`,
 		`flight_since_ms INTEGER NOT NULL DEFAULT 0`,
 		`flight_to_ms INTEGER NOT NULL DEFAULT 0`,
