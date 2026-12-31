@@ -759,6 +759,19 @@ def record(path, anchors, pidfile, root):
             print(broken, flush=True)
             reported = True
 
+    def follow():
+        """Read every 0.5 s until arecord has ended. It is a function of its own so that a SIGTERM at any
+        point of it reaches the except below: CPython can compile a loop's jump back outside the try
+        around it, and it runs a signal's handler there."""
+        while alive(pid):
+            nap(0.5)
+            before = us()
+            size = read(pid)
+            seen = us()
+            if size is not None and size > HEADER:
+                anchored(seen, size, before)
+                report()
+
     try:
         while True:
             if pid is None:
@@ -804,14 +817,7 @@ def record(path, anchors, pidfile, root):
             return
         print("started %d" % started, flush=True)
         report()
-        while alive(pid):
-            nap(0.5)
-            before = us()
-            size = read(pid)
-            seen = us()
-            if size is not None and size > HEADER:
-                anchored(seen, size, before)
-                report()
+        follow()
         # arecord ended before the SIGTERM came: the SIGTERM, still on its way, must not stop the
         # last anchor, which is what bounds a sound that runs to the file's end.
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
