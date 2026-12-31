@@ -455,3 +455,23 @@ func TestAReadIsToldOnlyWithEachDocumentsVersion(t *testing.T) {
 		t.Errorf("control: the review after Sami heard each document's version = %+v", r)
 	}
 }
+
+// TestOneUtteranceMayTellAndAskTheSameAgent fails if Sami's words that both
+// tell an agent something and ask it something authorize only the first:
+// telling and asking are two actions, each used once. The fault it guards:
+// a second message of the same action on those words is still refused.
+func TestOneUtteranceMayTellAndAskTheSameAgent(t *testing.T) {
+	f := consentFunctions(t, consentStandIn())
+	run(t, f, "c1", "inbox", `{}`)
+	both := Turn{Words: "Tell the agent on the billing exporter rollout to wait for the audit, and ask it when the audit ends."}
+	tell := `{"target":"` + exporterSession + `","text":"Wait for the audit."}`
+	if _, why, _ := authorize(f, "m1", "tell_agent", tell, both); why != "" {
+		t.Fatalf("the message telling the agent was refused: %s", why)
+	}
+	if _, why, _ := authorize(f, "m2", "ask_agent", `{"target":"`+exporterSession+`","text":"When does the audit end?"}`, both); why != "" {
+		t.Errorf("the question Sami asked the agent in the same words was refused: %s", why)
+	}
+	if _, why, _ := authorize(f, "m3", "tell_agent", tell, both); why == "" {
+		t.Error("control: a second message telling the agent on the same words was authorized")
+	}
+}
