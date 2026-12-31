@@ -133,10 +133,14 @@ type act struct {
 	heardLast   int
 	begun       bool
 	// againAt is when Sami's plain yes to it, after he heard it, could not
-	// be told to have begun after its end (onsetWindow), so the program
-	// asked him to say yes again (againLines); againHeard is when that line
-	// was heard to its end: his next yes must begin onsetWindow after it.
-	againAt, againHeard time.Time
+	// be told to have begun the audio window after its audible end
+	// (Call.timeTurn), so the program asked him to say yes again
+	// (againLines); againHeard is when that line was heard to its end, and
+	// againEnd when the page played its last loud audio (zero when the
+	// program cannot tell): his next yes must begin the audio window after
+	// againEnd. agains counts the lines that asked him (againMost).
+	againAt, againHeard, againEnd time.Time
+	agains                        int
 	// State is StateProposed, StateDropped (with Why) or stateCommitted.
 	State, Why string
 	send       func(context.Context) error
@@ -722,15 +726,22 @@ func (f *Functions) commitLocked(w *act, wait time.Duration, by string) error {
 }
 
 // heldProposal is the pending proposal as the call matches speech to it:
-// lead of its words are its number.
+// lead of its words are its number. speech is the speech that held its last
+// words, once heard; asked is set once the program asked Sami to say yes
+// again, againDone once that line was heard to its end, and againEnd is
+// when the page played the line's last loud audio (Call.audibleEnd).
 type heldProposal struct {
-	id    string
-	words []string
-	lead  int
-	spans []string
-	at    time.Time
-	heard bool
-	begun bool
+	id        string
+	words     []string
+	lead      int
+	spans     []string
+	at        time.Time
+	heard     bool
+	begun     bool
+	speech    uint64
+	asked     bool
+	againDone bool
+	againEnd  time.Time
 }
 
 // proposalOf is the pending proposal of conversation conv, if any.
@@ -741,7 +752,8 @@ func (f *Functions) proposalOf(conv string) (heldProposal, bool) {
 	if w == nil || w.Conv != conv {
 		return heldProposal{}, false
 	}
-	return heldProposal{id: w.ID, words: w.words, lead: w.lead, spans: w.spans, at: w.At, heard: !w.HeardAt.IsZero(), begun: w.begun}, true
+	return heldProposal{id: w.ID, words: w.words, lead: w.lead, spans: w.spans, at: w.At, heard: !w.HeardAt.IsZero(), begun: w.begun,
+		speech: w.heardSpeech, asked: !w.againAt.IsZero(), againDone: !w.againHeard.IsZero(), againEnd: w.againEnd}, true
 }
 
 // proposalBegun takes the voice's having begun proposal id of
@@ -932,17 +944,10 @@ func takesBack(kind string) bool {
 	return kind == "comment" || kind == "ask_agent" || kind == "tell_agent"
 }
 
-// onsetWindow is how long after a proposal was heard to its end (the
-// delivery of its last fragment, by the engine's time) Sami's turn must
-// have begun, by the engine's time for its onset (UserSpeechStarted), for
-// his plain yes to commit it. The engine reports an onset some time after
-// he began to speak: from the start of speech to the page's flush took 393
-// to 691 ms over 9 barge-in runs of three live sets on 2026-12-31, which
-// holds the engine's detection, the server and the page. 900 ms is the
-// worst of those and about 200 ms more, for slower runs than those nine:
-// an onset that long after the end began after it. A yes with an earlier
-// onset, or none, asks again (againLines).
-const onsetWindow = 900 * time.Millisecond
+// againMost is the most lines that ask Sami to say yes again to one
+// proposal (VoiceAgentFull's change 5): a yes that still cannot be timed
+// after the second drops it, and "Not sent." plays.
+const againMost = 2
 
 // againLines are the lines the program says itself, through its outcome
 // lines (playLine: the chime input, never the voice's speech), when it
@@ -959,16 +964,6 @@ func againLine(kind string) string {
 	return againLines[""]
 }
 
-// isAgainLine reports whether text is one of againLines.
-func isAgainLine(text string) bool {
-	for _, line := range againLines {
-		if line == text {
-			return true
-		}
-	}
-	return false
-}
-
 // answerOut is what Sami's words did to a proposal (Functions.replyTo): the
 // line the voice must be told, the act they committed, and the line the
 // program must say itself to ask him to say yes again (againLines); each
@@ -978,21 +973,21 @@ type answerOut struct {
 }
 
 // replyTo takes an utterance of Sami's (text, whose transcript came at at,
-// judged no echo, in a turn whose onset the engine reported at onset; zero
-// for none) as his answer to proposal id of conversation conv, and returns
-// what came of it. said is whether the voice has said the proposal's words
-// whole, with its quoted texts exact, heard or not; voiceDone whether a
-// speech the voice began after the proposal has ended. In confirm mode the
-// first utterance after Sami heard the whole proposal decides it: a plain
-// yes whose onset came onsetWindow after he heard it to its end, or after
-// the line that asked him again was heard to its end, commits it, to leave
-// at once. A plain yes with an earlier onset, or none, may answer part of
-// it or be its echo: it neither commits nor drops it, and the program asks
-// him to say yes again, once a line. Any other words drop it. An utterance
+// judged no echo, timed by timing: Call.timeTurn) as his answer to proposal
+// id of conversation conv, and returns what came of it. said is whether the
+// voice has said the proposal's words whole, with its quoted texts exact,
+// heard or not; voiceDone whether a speech the voice began after the
+// proposal has ended. In confirm mode the first utterance after Sami heard
+// the whole proposal decides it: a plain yes timed as begun the audio
+// window after its audible end, or after that of the line that asked him
+// again, commits it, to leave at once. A plain yes timed otherwise may
+// answer part of it or be its echo: it neither commits nor drops it, and
+// the program asks him to say yes again, once a line, at most againMost
+// times; the next such yes drops it. Any other words drop it. An utterance
 // while it was said but not heard yet drops it, but for a plain yes, which
 // asks for it again; one before it was said drops it once the voice has
 // had its turn (voiceDone): it was never heard.
-func (f *Functions) replyTo(conv, id, text string, at, onset time.Time, said, voiceDone bool) answerOut {
+func (f *Functions) replyTo(conv, id, text string, at time.Time, timing yesTiming, said, voiceDone bool) answerOut {
 	f.mu.Lock()
 	w := f.proposed
 	if w == nil || w.ID != id || w.Conv != conv || !at.After(w.At) {
@@ -1005,11 +1000,19 @@ func (f *Functions) replyTo(conv, id, text string, at, onset time.Time, said, vo
 	yes := plainYes(text, w.verbs)
 	switch {
 	case confirm && heard && yes:
-		end, asked := w.HeardAt, !w.againAt.IsZero()
-		if asked {
-			end = w.againHeard
+		asked := !w.againAt.IsZero()
+		if asked && w.againHeard.IsZero() {
+			// The line that asks again is still to be heard to its end:
+			// it asks him, and nothing else is said.
+			f.mu.Unlock()
+			f.cfg.Audit.Write(w.Call, "proposal_yes_unsure", map[string]any{"act": w.ID, "text": text,
+				"why": "the line that asks again was not heard to its end yet"})
+			return answerOut{}
 		}
-		if !onset.IsZero() && !end.IsZero() && !onset.Before(end.Add(f.onsetWait)) {
+		// The timing must be of this proposal's own end: of the line that
+		// asked again once it asked (Sol's seventh review).
+		bound := timing.id == w.ID && timing.retry == asked && (!asked || timing.end.Equal(w.againEnd))
+		if f.yesUntimed || timing.ok && bound {
 			f.proposed = nil
 			err := f.commitLocked(w, 0, "Sami's yes: "+text)
 			f.mu.Unlock()
@@ -1018,19 +1021,25 @@ func (f *Functions) replyTo(conv, id, text string, at, onset time.Time, said, vo
 			}
 			return answerOut{tell: "Program note: Sami said yes, so the program is sending the " + what + " now. Say only that it is being sent; another program note tells when Dispatch has it.", committed: w.ID}
 		}
-		fields := map[string]any{"act": w.ID, "text": text, "end": end.UTC(), "window_ms": f.onsetWait.Milliseconds(), "onset": "none"}
-		if !onset.IsZero() {
-			fields["onset"] = onset.UTC()
+		why := timing.why
+		if !bound {
+			why = "the yes was not timed against this proposal's end"
 		}
-		if asked && end.IsZero() {
-			// The line that asks again is still to be heard to its end:
-			// it asks him, and nothing else is said.
+		fields := map[string]any{"act": w.ID, "text": text, "end": "none", "why": why, "agains": w.agains}
+		if !timing.end.IsZero() {
+			fields["end"] = timing.end.UTC()
+		}
+		if w.agains >= againMost {
+			drop := "Sami's yes could still not be timed after the end of the line that asked him to say yes again, after " + strconv.Itoa(againMost) + " lines"
+			n := f.dropLocked(w, drop, false)
 			f.mu.Unlock()
-			fields["why"] = "the line that asks again was not heard to its end yet"
 			f.cfg.Audit.Write(w.Call, "proposal_yes_unsure", fields)
-			return answerOut{}
+			f.note(n)
+			return answerOut{tell: "Program note: the proposed " + what + " was dropped and nothing was sent: " + drop +
+				". If Sami still wants it, make the call again and say its proposal as your whole reply, with nothing after it."}
 		}
-		w.againAt, w.againHeard = at, time.Time{}
+		w.againAt, w.againHeard, w.againEnd = at, time.Time{}, time.Time{}
+		w.agains++
 		line := againLine(w.Kind)
 		f.mu.Unlock()
 		fields["again"] = line
@@ -1062,12 +1071,14 @@ func (f *Functions) replyTo(conv, id, text string, at, onset time.Time, said, vo
 }
 
 // againHeard takes the line that asked Sami to say yes again to proposal
-// id of conversation conv as heard to its end, at end: his next plain yes
-// must begin onsetWindow after it. When a speech of the voice's begun after
-// his yes is still open then (open), its words may come after the line,
-// and a yes could answer them: the proposal is dropped, and the line the
-// voice must be told is returned.
-func (f *Functions) againHeard(conv, id string, end time.Time, open bool) string {
+// id of conversation conv as heard to its end, at end, with its last loud
+// audio audible at audible (zero when the program cannot tell): his next
+// plain yes must begin the audio window after audible. When a speech of the
+// voice's begun after his yes is still open then (open), its words may come
+// after the line, and a yes could answer them: the proposal is dropped, and
+// the line the voice must be told is returned. A line for a proposal that
+// is not the pending one, or that does not wait for it, changes nothing.
+func (f *Functions) againHeard(conv, id string, end, audible time.Time, open bool) string {
 	f.mu.Lock()
 	w := f.proposed
 	if w == nil || w.ID != id || w.Conv != conv || w.againAt.IsZero() || !w.againHeard.IsZero() {
@@ -1080,10 +1091,45 @@ func (f *Functions) againHeard(conv, id string, end time.Time, open bool) string
 		f.note(n)
 		return line
 	}
-	w.againHeard = end
+	w.againHeard, w.againEnd = end, audible
 	f.mu.Unlock()
-	f.cfg.Audit.Write(w.Call, "proposal_again_heard", map[string]any{"act": w.ID, "at": end.UTC()})
+	fields := map[string]any{"act": w.ID, "at": end.UTC(), "audible": "none"}
+	if !audible.IsZero() {
+		fields["audible"] = audible.UTC()
+	}
+	f.cfg.Audit.Write(w.Call, "proposal_again_heard", fields)
 	return ""
+}
+
+// againWaits reports whether proposal id of conversation conv still waits
+// for the line that asks Sami to say yes again to it: it is the pending
+// proposal, the program asked him, and the line was not heard yet. A line
+// queued for a proposal that was replaced or dropped since would ask him
+// about another (Sol's seventh review).
+func (f *Functions) againWaits(conv, id string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	w := f.proposed
+	return w != nil && w.ID == id && w.Conv == conv && !w.againAt.IsZero() && w.againHeard.IsZero()
+}
+
+// againFailed drops proposal id of conversation conv when the line that
+// asked Sami to say yes again to it ended, for why, before he heard it to
+// its end, and returns the line the voice must be told: no yes of his could
+// ever be timed after it (Sol's seventh review).
+func (f *Functions) againFailed(conv, id, why string) string {
+	f.mu.Lock()
+	w := f.proposed
+	if w == nil || w.ID != id || w.Conv != conv || w.againAt.IsZero() || !w.againHeard.IsZero() {
+		f.mu.Unlock()
+		return ""
+	}
+	n := f.dropLocked(w, "the line that asked Sami to say yes again did not play to its end: "+why, false)
+	line := "Program note: the proposed " + w.Summary + " on " + w.Title + " was dropped and nothing was sent: the program could not ask Sami to say yes again." +
+		" If Sami still wants it, make the call again and say its proposal as your whole reply, with nothing after it."
+	f.mu.Unlock()
+	f.note(n)
+	return line
 }
 
 // turnActOf is act id as a write of Sami's turn.

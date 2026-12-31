@@ -223,7 +223,7 @@ async function start() {
     node.connect(audio.destination);
     player = node;
     micNode = mic;
-    const sock = connect(node);
+    const sock = connect(node, audio, stream.getAudioTracks()[0]);
     node.port.onmessage = (e) => {
       if (ctx !== audio || ws !== sock) return;
       const m = e.data;
@@ -263,9 +263,22 @@ function stop() {
   localPause = speaking = false;
 }
 
-// connect opens the call's socket for player, the call's own worklet, and
-// returns it. Its handlers do nothing once it is not the current socket.
-function connect(node) {
+// latency tells the server, in seconds, the microphone's input latency
+// (track's), which widens the window Sami's yes must begin after a
+// proposal's end, and the audio context's output and base latencies; null
+// for one the browser does not give.
+function latency(sock, audio, track) {
+  const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+  const settings = track && track.getSettings ? track.getSettings() : {};
+  sock.send(
+    JSON.stringify({ type: "latency", input: num(settings.latency), output: num(audio.outputLatency), base: num(audio.baseLatency) }),
+  );
+}
+
+// connect opens the call's socket for player, the call's own worklet, with
+// the microphone's track running into audio, and returns it. Its handlers
+// do nothing once it is not the current socket.
+function connect(node, audio, track) {
   const sock = new WebSocket(wsUrl);
   ws = sock;
   sock.binaryType = "arraybuffer";
@@ -273,6 +286,7 @@ function connect(node) {
     if (ws !== sock) return;
     // A new call: the player starts from generation 0, as its speaker does.
     node.port.postMessage({ type: "reset" });
+    latency(sock, audio, track);
     $("state").textContent = "Connecting the voice";
     $("mute").disabled = false;
     clearInterval(pinger);

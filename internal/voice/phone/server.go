@@ -197,6 +197,12 @@ type inbound struct {
 	Act    string `json:"act"`
 	// ID is the note an ack is for.
 	ID string `json:"id"`
+	// Input, Output and Base are a latency message's latencies, in
+	// seconds: the microphone's input latency, and the audio context's
+	// output and base latencies (nil for one the browser did not give).
+	Input  *float64 `json:"input"`
+	Output *float64 `json:"output"`
+	Base   *float64 `json:"base"`
 }
 
 type outbound struct {
@@ -325,6 +331,8 @@ func (s *Server) read(conn *websocket.Conn, call *Call) {
 			call.Speaker().Pause(m.On)
 		case "mute":
 			call.Mute(m.On)
+		case "latency":
+			call.Latency(m.Input, m.Output, m.Base)
 		case "undo":
 			call.Undo(m.Act)
 		case "ack":
