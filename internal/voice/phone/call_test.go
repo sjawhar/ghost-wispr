@@ -240,3 +240,41 @@ func TestACallBindsAWriteToWhatSamiSaid(t *testing.T) {
 		t.Errorf("%d writes queued, want only the one Sami asked for", n)
 	}
 }
+
+// TestASentClaimHoldsOnlyForWritesThatSettledSent fails if a claim that a
+// write was sent passes while the write it speaks of is still queued
+// because an unrelated write made at once settled sent (the finding on
+// dabfbb7), or passes for a write cancelled or failed. The control: a
+// claim about the comment alone, which was posted, holds.
+func TestASentClaimHoldsOnlyForWritesThatSettledSent(t *testing.T) {
+	s := newStandIn()
+	f := testFunctionsWait(t, s, 5*time.Second)
+	run(t, f, "c1", "inbox", `{}`)
+	if r := run(t, f, "c2", "answer_ask", `{"ask":"a1","option":"2"}`); r.Status != tools.StatusOK {
+		t.Fatalf("answer_ask = %+v", r)
+	}
+	if r := run(t, f, "c3", "comment", `{"issue":"ISSUE-1","body":"Hold this one."}`); r.Status != tools.StatusOK {
+		t.Fatalf("comment = %+v", r)
+	}
+	c := &Call{cfg: CallConfig{Functions: f}}
+	answer := turnAct{act: "q1", kind: "answer_ask", ask: "ask-1"}
+	comment := turnAct{act: "c1", kind: "comment"}
+	if why, queued := c.falseClaim("Your answer was sent.", []turnAct{answer, comment}); why == "" || !queued {
+		t.Errorf("a sent claim on the queued answer, with a comment posted = %q, queued %t; want the queued correction", why, queued)
+	}
+	if why, _ := c.falseClaim("It's been sent.", []turnAct{answer, comment}); why == "" {
+		t.Error("a sent claim that names no kind passed while the answer is queued")
+	}
+	if why, _ := c.falseClaim("I've posted the comment.", []turnAct{answer, comment}); why != "" {
+		t.Errorf("control: a claim on the posted comment = %q, want none", why)
+	}
+	if _, err := f.Queue().Undo("q1"); err != nil {
+		t.Fatal(err)
+	}
+	if why, queued := c.falseClaim("Your answer was sent.", []turnAct{answer}); why == "" || queued {
+		t.Errorf("a sent claim on a cancelled answer = %q, queued %t; want it false, not queued", why, queued)
+	}
+	if why, _ := c.falseClaim("Approved.", []turnAct{{kind: "review", state: StateFailed}}); why == "" {
+		t.Error("\"Approved.\" passed for a review that failed")
+	}
+}
