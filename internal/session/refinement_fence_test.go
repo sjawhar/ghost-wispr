@@ -47,7 +47,10 @@ func TestARefinementFromBeforeADeletionLeavesTheNewerRefinement(t *testing.T) {
 			manager.SetBatchTranscriber(transcriber)
 
 			done := make(chan struct{})
-			go func() { manager.runBatchRefinement(context.Background(), "r3", "recording.mp3"); close(done) }()
+			go func() {
+				manager.runBatchRefinement(context.Background(), "r3", "recording.mp3", manager.beginRefinement("r3"))
+				close(done)
+			}()
 			waitR3(t, transcriber.entered, "the refinement did not read the recording")
 			deleteR3Session(t, store, segmentID)
 			if _, claimed, err := store.ClaimRefinement("r3", "recording.mp3"); err != nil || !claimed {
