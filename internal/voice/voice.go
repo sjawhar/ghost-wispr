@@ -62,6 +62,24 @@ type Transcript struct {
 	// the clock's history is timed by the oldest audio it holds, the latest
 	// it can be, and is not exact (Sol's twenty-ninth review of #191).
 	FromExact bool
+	// Placement, when set, is where the session manager stores the words:
+	// the loop keeps a final's words, and binds the exchange a wake opens,
+	// with the meeting that stores them, rather than with the one
+	// SessionMark names, which still names a meeting whose end is being
+	// written after its recording closed.
+	Placement *Placement
+}
+
+// Placement is where the session manager stores a result's words, in the
+// order of Words, or one word for a result with none: the first Gone in no
+// meeting; the next, up to Split, in recorder session Session; and the rest
+// in the session the start after Starts settles on, as SessionMark and
+// SessionOfStart name it. With Session "", that start takes every word past
+// Gone.
+type Placement struct {
+	Gone, Split int
+	Session     string
+	Starts      uint64
 }
 
 // Word is one word of a Transcript, with Deepgram's speaker label and its
@@ -142,13 +160,19 @@ func wakeWord(t *Transcript, m transcript.Match) *Word {
 	if len(t.Words) == 0 {
 		return nil
 	}
+	return &t.Words[wakeIndex(t, m)]
+}
+
+// wakeIndex is the index in t.Words of its wake word (wakeWord), or 0 when t
+// has no words.
+func wakeIndex(t *Transcript, m transcript.Match) int {
 	rest := len(strings.Fields(m.Rest))
 	phrase := len(strings.Fields(m.Phrase))
 	i := len(t.Words) - rest - phrase
 	if i < 0 || i >= len(t.Words) {
 		i = 0
 	}
-	return &t.Words[i]
+	return i
 }
 
 // wakeLag is how far back from the end of t's audio the wake word started:

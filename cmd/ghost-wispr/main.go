@@ -479,13 +479,24 @@ type keptMessager interface {
 // a pause included (contract 4, R4).
 var _ keptMessager = (*session.Manager)(nil)
 
+// wordPlacer is a session manager that says where it stores the words of a
+// result its transcript kept (session.Manager.PlaceKept): the voice keeps
+// them, and binds a wake, with the meeting that stores them, which for words
+// heard while a meeting's end is written, after its recording closed, is the
+// next meeting.
+type wordPlacer interface {
+	PlaceKept(stream session.LiveStream, kept *api.MessageResponse) session.Placement
+}
+
+var _ wordPlacer = (*session.Manager)(nil)
+
 // Message hands a Deepgram result to the session manager, with the stream of
 // the socket that heard it, then what the manager's transcript kept of it to
-// the voice, with the capture gate's stamp and the time this callback began
-// handing it on, before the manager's work: the SDK runs the callbacks in
-// turn off the socket's one receive loop, so this is callback time, not
-// Deepgram's transport time. On the first words of a recording session the
-// manager's work starts the session.
+// the voice, with where the manager stores its words, the capture gate's
+// stamp and the time this callback began handing it on, before the manager's
+// work: the SDK runs the callbacks in turn off the socket's one receive loop,
+// so this is callback time, not Deepgram's transport time. On the first words
+// of a recording session the manager's work starts the session.
 func (c transcriptCallback) Message(mr *api.MessageResponse) error {
 	if !c.admit("result", mr.Start) {
 		return nil
@@ -496,16 +507,18 @@ func (c transcriptCallback) Message(mr *api.MessageResponse) error {
 	if c.stamp != nil {
 		closings, open = c.stamp()
 	}
+	var stream session.LiveStream // nil: the live stream's current socket
+	if c.stream != nil {
+		stream = c.stream
+	}
 	kept := mr
+	var placer wordPlacer
 	var err error
 	switch manager := c.manager.(type) {
 	case nil:
 	case keptMessager:
-		var stream session.LiveStream // nil: the live stream's current socket
-		if c.stream != nil {
-			stream = c.stream
-		}
 		kept, err = manager.MessageKeptOn(stream, mr)
+		placer, _ = manager.(wordPlacer)
 	default:
 		err = manager.Message(mr)
 	}
@@ -515,6 +528,10 @@ func (c transcriptCallback) Message(mr *api.MessageResponse) error {
 			heardAt = c.stream.CapturedAt
 		}
 		if t := voiceTranscript(kept, entered, func() (int, bool) { return closings, open }, heardAt); t != nil {
+			if placer != nil {
+				placement := voice.Placement(placer.PlaceKept(stream, kept))
+				t.Placement = &placement
+			}
 			c.voice.OnTranscript(t)
 		}
 	}

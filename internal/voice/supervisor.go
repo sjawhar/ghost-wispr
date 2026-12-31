@@ -36,7 +36,9 @@ type LoopConfig struct {
 	// Session is the recorder session now ("" while a start is under way).
 	Session func() string
 	// SessionMark and SessionOfStart bind an exchange that opened with no
-	// settled session: the session a start's sequence settles on.
+	// settled session: the session a start's sequence settles on. A result
+	// whose words the session manager placed (Transcript.Placement) is kept,
+	// and binds a wake, where it placed them.
 	SessionMark    func() (string, uint64)
 	SessionOfStart func(uint64) string
 	Waiting        WaitingLight
@@ -946,7 +948,7 @@ func (l *Loop) wakeLocked(t *Transcript, m transcript.Match, now time.Time) {
 		})
 		return
 	}
-	sessionID, starts := l.sessionMark()
+	sessionID, starts := l.placeOfLocked(t, wakeIndex(t, m))
 	ex := &loopExchange{openSeq: starts, openedAt: now, lastRoom: now, notified: map[string]bool{}}
 	l.ex = ex
 	l.floor = make(chan struct{})
@@ -2825,27 +2827,84 @@ func (ex *loopExchange) dropHeard() {
 	ex.said = nil
 }
 
-// recentTurn is a final of the room that the loop keeps, and the recorder
-// session it was said in: session, the one settled then, or with none the
-// start after starts, the count of settled starts then, as an exchange takes
-// its session (bindLocked).
+// recentTurn is a final of the room that the loop keeps, or the part of one
+// that one recorder session stores, and that session: session, or with none
+// the start after starts, as an exchange takes its session (bindLocked).
 type recentTurn struct {
 	TurnText
 	session string
 	starts  uint64
 }
 
+// keepRecentLocked keeps final t: a turn of its words for each recorder
+// session that stores some of them (placedLocked).
 func (l *Loop) keepRecentLocked(t *Transcript, now time.Time) {
-	speaker := -1
-	if len(t.Words) > 0 {
-		speaker = t.Words[0].Speaker
-	}
 	l.recent = slices.DeleteFunc(l.recent, func(r recentTurn) bool { return now.Sub(r.At) >= recentKept })
-	session, starts := l.sessionMark()
-	l.recent = append(l.recent, recentTurn{TurnText: TurnText{Speaker: speaker, Text: strings.TrimSpace(t.Text), At: now}, session: session, starts: starts})
+	for _, run := range l.placedLocked(t) {
+		speaker := -1
+		if run.from < len(t.Words) {
+			speaker = t.Words[run.from].Speaker
+		}
+		l.recent = append(l.recent, recentTurn{TurnText: TurnText{Speaker: speaker, Text: runText(t, run.from, run.to), At: now}, session: run.session, starts: run.starts})
+	}
 }
 
-// dropRecentLocked drops the room's finals said in sessionID's meeting.
+// wordRun is the words from up to to of a transcript (one word for a result
+// with none) that one recorder session stores: session, or with none the one
+// the start after starts settles on.
+type wordRun struct {
+	from, to int
+	session  string
+	starts   uint64
+}
+
+// placedLocked is t's words in runs, each stored in one recorder session, as
+// t's Placement says, without the words no meeting stores, and without those
+// of a session that SessionMark no longer names: its end came after the
+// session manager placed them, and its end's hook may have run already. With
+// no Placement, every word is in the session SessionMark names now.
+func (l *Loop) placedLocked(t *Transcript) []wordRun {
+	n := max(len(t.Words), 1)
+	session, starts := l.sessionMark()
+	p := t.Placement
+	if p == nil {
+		return []wordRun{{0, n, session, starts}}
+	}
+	var runs []wordRun
+	if p.Gone < p.Split && (p.Session == "" || p.Session == session) {
+		runs = append(runs, wordRun{p.Gone, p.Split, p.Session, p.Starts})
+	}
+	if from := max(p.Gone, p.Split); from < n {
+		runs = append(runs, wordRun{from, n, "", p.Starts})
+	}
+	return runs
+}
+
+// placeOfLocked is the recorder session of t's word i (placedLocked), or for
+// a word placedLocked leaves out, the one SessionMark names now.
+func (l *Loop) placeOfLocked(t *Transcript, i int) (string, uint64) {
+	for _, run := range l.placedLocked(t) {
+		if run.from <= i && i < run.to {
+			return run.session, run.starts
+		}
+	}
+	return l.sessionMark()
+}
+
+// runText is the text of t's words from up to to: t's text when they are all
+// of them.
+func runText(t *Transcript, from, to int) string {
+	if from == 0 && to >= len(t.Words) {
+		return strings.TrimSpace(t.Text)
+	}
+	texts := make([]string, 0, to-from)
+	for _, w := range t.Words[from:to] {
+		texts = append(texts, w.Text)
+	}
+	return strings.Join(texts, " ")
+}
+
+// dropRecentLocked drops the room's words that sessionID's meeting stores.
 func (l *Loop) dropRecentLocked(sessionID string) {
 	l.recent = slices.DeleteFunc(l.recent, func(r recentTurn) bool { return l.sessionOfTurnLocked(&r) == sessionID })
 }
