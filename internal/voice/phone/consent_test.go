@@ -387,8 +387,9 @@ func TestReadAskTellsWhatChangedInEachDocument(t *testing.T) {
 // after read_ask but before Sami heard the speech that carried the read
 // (the finding on 08400d3: a read counted as told before any playback), or
 // on document versions read again but never told to him. The controls:
-// once he has heard the read, and then the new version, each review is
-// queued.
+// once he has heard the read, and then the new version, each review he
+// asks for is queued. His words after a speech are not its words, so they
+// are not taken for its echo.
 func TestAReviewIsBoundToTheVersionsSamiHeard(t *testing.T) {
 	s := consentStandIn()
 	f := consentFunctions(t, s)
@@ -407,7 +408,7 @@ func TestAReviewIsBoundToTheVersionsSamiHeard(t *testing.T) {
 		t.Errorf("a review was queued before Sami heard the read: %s", r.Output)
 	}
 	conv.say(1, "The release checklist for the mobile app asks you to approve the checklist at version 4, which now pages the on-call lead, and the rollback plan at version 2.", voice.OutcomeConfirmed)
-	conv.hear(asked)
+	conv.hear("Yes, go ahead and approve it.")
 	conv.call("c4", "review", approve)
 	if r := conv.answer(t, "c4"); r.Status != tools.StatusOK {
 		t.Fatalf("control: the review after Sami heard the read = %+v", r)
@@ -416,13 +417,13 @@ func TestAReviewIsBoundToTheVersionsSamiHeard(t *testing.T) {
 	conv.call("c5", "read_ask", `{"ask":"a3"}`)
 	conv.answer(t, "c5")
 	conv.say(2, "The rollback plan has a new version.", voice.OutcomeHeld)
-	conv.hear(asked)
+	conv.hear("Okay, sign off on it.")
 	conv.call("c6", "review", approve)
 	if r := conv.answer(t, "c6"); r.Status == tools.StatusOK {
 		t.Errorf("a review was queued on a version Sami never heard: %s", r.Output)
 	}
 	conv.say(3, "The rollback plan of the release checklist is at version 3 now; the checklist is still at version 4.", voice.OutcomeConfirmed)
-	conv.hear(asked)
+	conv.hear("Fine, approve it.")
 	conv.call("c7", "review", approve)
 	if r := conv.answer(t, "c7"); r.Status != tools.StatusOK {
 		t.Errorf("control: the review after Sami heard the new version = %+v", r)
@@ -432,8 +433,10 @@ func TestAReviewIsBoundToTheVersionsSamiHeard(t *testing.T) {
 // TestAReadIsToldOnlyWithEachDocumentsVersion fails if a review is queued
 // when the speech Sami heard after read_ask named the ask but not each
 // document with its version, or gave the documents each other's versions:
-// he received no version, or the wrong ones. The control: a speech that
-// gives each document its own version lets the review be queued.
+// he received no version, or the wrong ones; or if words Sami said before
+// he heard the documents authorize it. The controls: a speech that gives
+// each document its own version lets the review be queued, and his words
+// after it authorize it.
 func TestAReadIsToldOnlyWithEachDocumentsVersion(t *testing.T) {
 	f := consentFunctions(t, consentStandIn())
 	const approve = `{"ask":"a3","decision":"approve"}`
@@ -450,9 +453,17 @@ func TestAReadIsToldOnlyWithEachDocumentsVersion(t *testing.T) {
 			t.Errorf("after Sami heard %q a review was queued: %s", heard, r.Output)
 		}
 	}
+	before := time.Now()
 	f.Heard("The checklist is at version four and the rollback plan at version 2.", time.Now())
 	if r := run(t, f, "ok", "review", approve); r.Status != tools.StatusOK {
 		t.Errorf("control: the review after Sami heard each document's version = %+v", r)
+	}
+	const asked = "Approve the release checklist for the mobile app."
+	if _, why, _ := authorize(f, "early", "review", approve, Turn{Words: asked, Since: before}); why == "" {
+		t.Error("words Sami said before he heard each document's version authorized the review")
+	}
+	if _, why, _ := authorize(f, "after", "review", approve, Turn{Words: asked, Since: time.Now()}); why != "" {
+		t.Errorf("control: his words after he heard them were refused: %s", why)
 	}
 }
 
