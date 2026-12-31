@@ -107,17 +107,25 @@ type app struct {
 // The recordings are on this unit, so the Retry action restores none.
 func start(ctx context.Context, t *testing.T, store *storage.SQLiteStore, dir string, transcriber transcribe.BatchTranscriber, recorder session.Recorder) *app {
 	t.Helper()
-	return startWith(ctx, t, store, dir, transcriber, recorder, func(context.Context, storage.Session) (deletionRecordingSet, error) {
-		return deletionRecordingSet{}, errors.New("the recording is on this unit: nothing to restore")
-	})
+	return startWith(ctx, t, store, dir, transcriber, recorder, nothingToRestore, nil)
 }
 
-// startWith is start with the Retry action restoring recordings with restore.
-func startWith(ctx context.Context, t *testing.T, store *storage.SQLiteStore, dir string, transcriber transcribe.BatchTranscriber, recorder session.Recorder, restore func(context.Context, storage.Session) (deletionRecordingSet, error)) *app {
+// nothingToRestore is the Retry action's restore on a unit that holds its
+// recordings: it restores none.
+func nothingToRestore(context.Context, storage.Session) (deletionRecordingSet, error) {
+	return deletionRecordingSet{}, errors.New("the recording is on this unit: nothing to restore")
+}
+
+// startWith is start with the Retry action restoring recordings with
+// restore, and with sealed, unless nil, set as the manager's sealed hook
+// before the start's retries begin, as main sets the roster's
+// (startJoinedAgents).
+func startWith(ctx context.Context, t *testing.T, store *storage.SQLiteStore, dir string, transcriber transcribe.BatchTranscriber, recorder session.Recorder, restore func(context.Context, storage.Session) (deletionRecordingSet, error), sealed func(string) error) *app {
 	t.Helper()
 	recovery := recoverAtStart(store)
 	manager := session.NewManager(store, recorder, nil, nil, session.NewDetector(time.Hour), 0)
 	manager.SetBatchTranscriber(transcriber)
+	manager.SetSessionSealedHook(sealed)
 	warnings := newWarningsRegistry()
 	retry := retryRunner(store, func() string { return dir }, restore, manager.RefineSession, warnings).retryRefinement
 	ctx, cancel := context.WithCancel(ctx)
@@ -1140,7 +1148,7 @@ func TestAnOwedRetryRunsAfterGCTookTheRecording(t *testing.T) {
 					return deletionRecordingSet{}, err
 				}
 				return deletionRecordingSet{Paths: []string{copied}, Downloaded: []string{copied}}, nil
-			}).settle()
+			}, nil).settle()
 			wantRestored := 0
 			if collected {
 				wantRestored = 1
