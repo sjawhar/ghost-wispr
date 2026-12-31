@@ -16,20 +16,15 @@ import (
 
 // recordingAt is a recorder that saves each session's recording as a
 // synthetic file in dir, named after the session, and returns its path.
-type recordingAt struct{ dir string }
+type recordingAt struct {
+	idleRecorder
+	dir string
+}
 
-func (*recordingAt) StartSession(string) error     { return nil }
-func (*recordingAt) StartTestSession(string) error { return nil }
 func (r *recordingAt) EndSession(id string) (string, error) {
 	path := filepath.Join(r.dir, id+".mp3")
 	return path, os.WriteFile(path, []byte("synthetic fixture; no room audio"), 0o600)
 }
-func (*recordingAt) DiscardUnsaved() string            { return "" }
-func (*recordingAt) HoldPreroll(time.Duration)         {}
-func (*recordingAt) ReleasePreroll()                   {}
-func (*recordingAt) SetLookback(time.Duration)         {}
-func (*recordingAt) Pending() time.Duration            { return 0 }
-func (*recordingAt) SinceClose() (time.Duration, bool) { return 0, true }
 
 // sealedLines is a sealed hook (session.Manager.SetSessionSealedHook) that
 // reports an error for its first `failures` calls, as the roster of joined

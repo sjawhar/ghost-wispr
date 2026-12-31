@@ -761,25 +761,33 @@ func TestTheStopWaitsForARequestedSummary(t *testing.T) {
 	}
 }
 
+// idleRecorder is the part of a recorder a test does not watch: a start and
+// a test start that record nothing, nothing unsaved, no preroll or lookback,
+// nothing pending, and a recording closed long ago. A test recorder embeds
+// it and defines EndSession.
+type idleRecorder struct{}
+
+func (idleRecorder) StartSession(string) error         { return nil }
+func (idleRecorder) StartTestSession(string) error     { return nil }
+func (idleRecorder) DiscardUnsaved() string            { return "" }
+func (idleRecorder) HoldPreroll(time.Duration)         {}
+func (idleRecorder) ReleasePreroll()                   {}
+func (idleRecorder) SetLookback(time.Duration)         {}
+func (idleRecorder) Pending() time.Duration            { return 0 }
+func (idleRecorder) SinceClose() (time.Duration, bool) { return 0, true }
+
 // heldEndRecorder is a recorder whose first EndSession waits until release
 // closes, as a recorder saving a long recording does.
 type heldEndRecorder struct {
+	idleRecorder
 	held, release chan struct{}
 	once          sync.Once
 }
 
-func (*heldEndRecorder) StartSession(string) error     { return nil }
-func (*heldEndRecorder) StartTestSession(string) error { return nil }
 func (r *heldEndRecorder) EndSession(string) (string, error) {
 	r.once.Do(func() { close(r.held); <-r.release })
 	return "", nil
 }
-func (*heldEndRecorder) DiscardUnsaved() string            { return "" }
-func (*heldEndRecorder) HoldPreroll(time.Duration)         {}
-func (*heldEndRecorder) ReleasePreroll()                   {}
-func (*heldEndRecorder) SetLookback(time.Duration)         {}
-func (*heldEndRecorder) Pending() time.Duration            { return 0 }
-func (*heldEndRecorder) SinceClose() (time.Duration, bool) { return 0, true }
 
 // crashChildDB names the database TestAutomaticRefinementRetryCrashChild
 // starts on.
