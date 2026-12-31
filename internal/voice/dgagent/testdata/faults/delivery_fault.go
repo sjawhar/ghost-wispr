@@ -33,6 +33,7 @@ import (
 //	any_cancel_held        a plain hold holds written samples whatever Cancel ended their Playback, an outside one too (Sol's round 5 at 62633786)
 //	defer_delivered        each Delivered is sent at the next decision, one step late
 //	stale_write_count      a decision reads the written count while a write is under way (Sol's review at 814f939c)
+//	no_continuation        words take their owners' outcomes alone, not those of the replies that continued them after a call's answer (INFRA-10431)
 var deliveryFault = os.Getenv("DGAGENT_DELIVERY_FAULT")
 
 // Delivery (K1): what the room heard of the agent's words. Every word of a
@@ -43,7 +44,8 @@ var deliveryFault = os.Getenv("DGAGENT_DELIVERY_FAULT")
 // fragment is one ConversationText of the agent's, as Said reported it. Its
 // owner is the reply the session named it under; owners is every reply its
 // words may belong to, owner last, since Deepgram's messages name no reply
-// (possibleOwnersLocked). It takes the worst outcome of its owners.
+// (possibleOwnersLocked). It takes the worst outcome of its owners and of
+// the replies that continued them after a call's answer (chainOutcome).
 type fragment struct {
 	key     string
 	words   string
@@ -103,14 +105,17 @@ func (s *session) decideAllLocked() {
 // outcomeLocked is the one rule that decides a reply, or 0 while it cannot
 // yet be: unknown at once when something unknown touched it (unknown); else
 // it waits until it is sealed and each received sample is taken by its
-// Playback and settled, or has a disposition: unknown with no sample; held
-// when samples the room did not hear were lost to a plain hold alone (the
+// Playback and settled, or has a disposition: unknown with no sample, but
+// for a reply a call's answer continued (cont), whose words' audio is all
+// in the replies after it, and which lost none of its own; held when
+// samples the room did not hear were lost to a plain hold alone (the
 // written ones to its own Cancel, heldCut; the unwritten ones to its drop,
 // heldOnly); unknown when any was lost otherwise (a failure, another
 // Cancel, the backlog, Close); else confirmed. A written sample neither
 // settled nor cut is watched (watchLocked). Nothing decides from a count a
 // write under way may leave behind (writing): the write's own end decides
-// again. s.mu is held.
+// again. Its words take the worst of this and its continuations'
+// (chainOutcome). s.mu is held.
 func (s *session) outcomeLocked(sp *speech) voice.Outcome {
 	if sp.unknown {
 		return voice.OutcomeUnknown
@@ -120,6 +125,9 @@ func (s *session) outcomeLocked(sp *speech) voice.Outcome {
 	}
 	total := int64(sp.received / 2)
 	if total == 0 {
+		if sp.cont != nil {
+			return voice.OutcomeConfirmed
+		}
 		return voice.OutcomeUnknown
 	}
 	k := sp.written.Load()
@@ -173,12 +181,34 @@ func (s *session) watchLocked(sp *speech, k int64) {
 	}()
 }
 
+// chainOutcome is the outcome of the words of sp: the worst of sp's and of
+// each reply that continued it after a call's answer (speech.cont), whose
+// samples may carry its words' audio; unknown as soon as any is, else 0
+// while any is undecided. s.mu is held.
+func chainOutcome(sp *speech) voice.Outcome {
+	if deliveryFault == "no_continuation" {
+		return sp.outcome
+	}
+	outcome, waiting := voice.Outcome(0), false
+	for ; sp != nil; sp = sp.cont {
+		if sp.outcome == voice.OutcomeUnknown {
+			return voice.OutcomeUnknown
+		}
+		waiting = waiting || sp.outcome == 0
+		outcome = max(outcome, sp.outcome)
+	}
+	if waiting {
+		return 0
+	}
+	return outcome
+}
+
 // deliverLocked gives each fragment the worst outcome of its possible
-// owners: unknown as soon as any is unknown, whatever the others will be;
-// else, once all are decided, held if any is held, else confirmed. One
-// Delivered decides the fragments that come out the same and share one
-// owner; a fragment of several possible owners is decided under none
-// (Speech 0). s.mu is held.
+// owners, each with the replies that continued it (chainOutcome): unknown
+// as soon as any is unknown, whatever the others will be; else, once all
+// are decided, held if any is held, else confirmed. One Delivered decides
+// the fragments that come out the same and share one owner; a fragment of
+// several possible owners is decided under none (Speech 0). s.mu is held.
 func (s *session) deliverLocked() {
 	type decision struct {
 		speech  uint64
@@ -190,8 +220,9 @@ func (s *session) deliverLocked() {
 	for _, f := range s.undecided {
 		outcome, waiting := voice.Outcome(0), false
 		for _, sp := range f.owners {
-			waiting = waiting || sp.outcome == 0
-			outcome = max(outcome, sp.outcome)
+			o := chainOutcome(sp)
+			waiting = waiting || o == 0
+			outcome = max(outcome, o)
 		}
 		if outcome != voice.OutcomeUnknown && waiting {
 			kept = append(kept, f)
