@@ -285,6 +285,11 @@ type TalkEvent struct {
 	Err       error
 	Gap       time.Duration // a MidAnswerGap's quiet, on the voice's stream
 	At        time.Time
+	// Continues is, on a Said, the speech whose reply this one continues,
+	// or 0 for none: a call's answer began it while that reply was under
+	// way (dgagent's speech.cont), and the Output joins its audio to the
+	// speech playing, so it may have no SpeechStarted of its own.
+	Continues uint64
 }
 
 // Recorder persists the meeting voice record.

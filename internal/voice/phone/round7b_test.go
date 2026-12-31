@@ -326,7 +326,7 @@ func TestAWithdrawalIsDoneOnlyOnceDelivered(t *testing.T) {
 			s.standIn.mu.Lock()
 			s.delivery = tc.state
 			s.standIn.mu.Unlock()
-			u := run(t, f, "u1", "undo", `{"act":"`+msg+`"}`)
+			u := runUndo(t, f, "u1", `{"act":"`+msg+`"}`)
 			if propSentence(u) == "" {
 				t.Fatalf("undo = %+v; want the withdrawal proposed", u)
 			}

@@ -522,13 +522,13 @@ func TestAnUndoCancelsOnlyWhatItIsSureOf(t *testing.T) {
 		f := testFunctions(t, newStandIn())
 		run(t, f, "c1", "inbox", `{}`)
 		r := run(t, f, "c2", "answer_ask", `{"ask":"a1","option":"2"}`)
-		if u := run(t, f, "u1", "undo", `{"act":`); u.Status == tools.StatusOK {
+		if u := runUndo(t, f, "u1", `{"act":`); u.Status == tools.StatusOK {
 			t.Errorf("an undo whose arguments cannot be read = %+v; want it refused", u)
 		}
 		if st := f.ActState(actOf(r)); st != StateProposed {
 			t.Fatalf("the proposal is %s after an undo whose arguments cannot be read, want still proposed", st)
 		}
-		if u := run(t, f, "u2", "undo", `{}`); u.Status != tools.StatusOK || f.ActState(actOf(r)) != StateDropped {
+		if u := runUndo(t, f, "u2", `{}`); u.Status != tools.StatusOK || f.ActState(actOf(r)) != StateDropped {
 			t.Errorf("control: undo = %+v, and the proposal is %s; want it dropped", u, f.ActState(actOf(r)))
 		}
 	})
@@ -724,11 +724,11 @@ func TestAProposalSaysWhatItsTextIs(t *testing.T) {
 	comment := run(t, f, "c6", "comment", `{"issue":"BILL-7","body":"Hold the rollout."}`)
 	propYes(t, f, comment)
 	waitFor(t, "the comment to be posted", func() bool { return f.ActState(actOf(comment)) == StateSent })
-	rs = append(rs, comment, run(t, f, "u1", "undo", `{}`))
+	rs = append(rs, comment, runUndo(t, f, "u1", `{}`))
 	message := run(t, f, "c7", "tell_agent", `{"target":"`+propSession+`","text":"Pause the backfill."}`)
 	propYes(t, f, message)
 	waitFor(t, "the message to be sent", func() bool { return f.ActState(actOf(message)) == StateSent })
-	rs = append(rs, message, run(t, f, "u2", "undo", `{}`))
+	rs = append(rs, message, runUndo(t, f, "u2", `{}`))
 	decline := testFunctionsDecline(t, newStandIn())
 	run(t, decline, "c1", "inbox", `{}`)
 	rs = append(rs, run(t, decline, "c2", "decline_ask", `{"ask":"a1","note":"Not this quarter."}`))

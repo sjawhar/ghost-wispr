@@ -31,6 +31,7 @@ func outLines() []string {
 		"Not sent: it was refused.", "Not sent: the call ended first.", "Maybe not sent. Check it in Dispatch.", "Not sent.",
 		"Message kept, not delivered yet.", "While you were away:",
 		"Say yes again to send it.", "Say yes again to delete it.", "Say yes again to withdraw it.",
+		"Nothing is waiting for a yes.", "Nothing is waiting for an answer.", "Say that again?",
 	}
 }
 
@@ -134,7 +135,8 @@ func outFunctionsAt(t *testing.T, outcomes *Outcomes, notes string) *Functions {
 
 // outPage is a call's page that plays what it is sent in real time, 10 ms
 // of it every 10 ms, reports what it played as the page does, and answers a
-// flush at once. It keeps every sample it was sent, and the notes.
+// flush at once. It keeps every sample it was sent, and the notes. While
+// held (hold), it plays nothing more.
 type outPage struct {
 	mu      sync.Mutex
 	sp      *Speaker
@@ -142,6 +144,14 @@ type outPage struct {
 	notes   []Note
 	gen     int64 // the generation it plays, as the flushes set it
 	played  int64 // the frames it played of gen
+	held    bool
+}
+
+// hold stops the page's play (on), or lets it go on.
+func (p *outPage) hold(on bool) {
+	p.mu.Lock()
+	p.held = on
+	p.mu.Unlock()
 }
 
 func (p *outPage) send(text bool, data []byte) error {
@@ -203,7 +213,7 @@ func (p *outPage) play(t *testing.T, s *Speaker) {
 			gen, written := s.gen, s.written
 			s.mu.Unlock()
 			p.mu.Lock()
-			if p.gen == gen {
+			if p.gen == gen && !p.held {
 				p.played = min(p.played+SpeakerRate/100, written)
 			}
 			gen, played := p.gen, p.played

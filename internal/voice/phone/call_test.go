@@ -237,7 +237,7 @@ func TestASentClaimHoldsOnlyForWritesThatSettledSent(t *testing.T) {
 	if why, _ := c.falseClaim("I've posted the comment.", []turnAct{answer, comment}); why != "" {
 		t.Errorf("control: a claim on the posted comment = %q, want none", why)
 	}
-	if r := run(t, f, "c4", "undo", `{}`); r.Status != tools.StatusOK || actOf(r) != answer.act {
+	if r := runUndo(t, f, "c4", `{}`); r.Status != tools.StatusOK || actOf(r) != answer.act {
 		t.Fatalf("undo = %+v, want the proposed answer dropped", r)
 	}
 	if why, queued := c.falseClaim("Your answer was sent.", []turnAct{answer}); why == "" || queued {

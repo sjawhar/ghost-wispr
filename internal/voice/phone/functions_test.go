@@ -238,6 +238,14 @@ func run(t *testing.T, f *Functions, id, name, args string) tools.Result {
 	return f.Run(context.Background(), &tools.Call{ID: id, Name: name, Args: json.RawMessage(args), Heard: "the words Sami said"})
 }
 
+// runUndo runs the undo function with args after Sami said "Undo that.":
+// an undo that names no write takes his newest one only after words that
+// ask for an undo and name none (undoTargetLocked).
+func runUndo(t *testing.T, f *Functions, id, args string) tools.Result {
+	t.Helper()
+	return f.Run(context.Background(), &tools.Call{ID: id, Name: "undo", Args: json.RawMessage(args), Heard: "Undo that."})
+}
+
 func waitSettled(t *testing.T, f *Functions) Pending {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -303,7 +311,7 @@ func TestAQueuedAnswerStaysBoundToTheAskSamiHeard(t *testing.T) {
 		f := testFunctions(t, s)
 		run(t, f, "c1", "inbox", `{}`)
 		run(t, f, "c2", "answer_ask", `{"ask":"a2","option":"ship it"}`)
-		if r := run(t, f, "c3", "undo", `{}`); r.Status != tools.StatusOK {
+		if r := runUndo(t, f, "c3", `{}`); r.Status != tools.StatusOK {
 			t.Fatalf("undo = %+v", r)
 		}
 		time.Sleep(400 * time.Millisecond)
@@ -836,7 +844,7 @@ func TestUndoTakesBackTheNewestWrite(t *testing.T) {
 	}
 	propYes(t, f, rc)
 	waitFor(t, "the comment to be posted", func() bool { return f.ActState(actOf(rc)) == StateSent })
-	r := run(t, f, "c4", "undo", `{}`)
+	r := runUndo(t, f, "c4", `{}`)
 	if r.Status != tools.StatusOK || !strings.Contains(propSentence(r), "Delete the comment") || !strings.Contains(propSentence(r), "Hold this one.") {
 		t.Fatalf("undo = %+v; want the proposal to delete the comment", r)
 	}
@@ -851,10 +859,10 @@ func TestUndoTakesBackTheNewestWrite(t *testing.T) {
 	if st := f.ActState(actOf(ra)); st != StateSent {
 		t.Errorf("the answer sent before the comment is %s, want sent", st)
 	}
-	if r := run(t, f, "c5", "undo", `{"act":"`+actOf(rc)+`"}`); r.Status == tools.StatusOK || !strings.Contains(r.Output, "already taken back") {
+	if r := runUndo(t, f, "c5", `{"act":"`+actOf(rc)+`"}`); r.Status == tools.StatusOK || !strings.Contains(r.Output, "already taken back") {
 		t.Errorf("the comment was taken back twice: %s", r.Output)
 	}
-	if r := run(t, f, "c6", "undo", `{"act":"`+actOf(ra)+`"}`); r.Status == tools.StatusOK || !strings.Contains(r.Output, "already went out") {
+	if r := runUndo(t, f, "c6", `{"act":"`+actOf(ra)+`"}`); r.Status == tools.StatusOK || !strings.Contains(r.Output, "already went out") {
 		t.Errorf("an undo of the sent answer = %s; want it refused: it already went out", r.Output)
 	}
 }
