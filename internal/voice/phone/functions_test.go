@@ -530,3 +530,55 @@ func TestAPullSaysWhenReviewsOrChecksCouldNotBeRead(t *testing.T) {
 		t.Errorf("control: Pull = %+v, %v; want one review, one check passed of a partial list", s, err)
 	}
 }
+
+func TestAReadOnlyVoiceDeclaresAndRunsNoWrite(t *testing.T) {
+	declared := func(f *Functions) map[string]bool {
+		out := map[string]bool{}
+		for _, fn := range f.Functions() {
+			out[fn.Name] = true
+		}
+		return out
+	}
+	// Control: with writes on, every write is declared.
+	on := declared(testFunctions(t, newStandIn()))
+	for name := range phoneWrites {
+		if !on[name] {
+			t.Fatalf("control: %s is not declared with writes on", name)
+		}
+	}
+
+	s := newStandIn()
+	srv := httptest.NewServer(s)
+	t.Cleanup(srv.Close)
+	audit, err := OpenAudit("", t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := NewFunctions(FunctionsConfig{Dispatch: NewDispatch(srv.URL, "token", nil), Audit: audit, QueueWait: 50 * time.Millisecond, ReadOnly: true, Logf: t.Logf})
+	t.Cleanup(f.Close)
+	got := declared(f)
+	for name := range phoneWrites {
+		if got[name] {
+			t.Errorf("%s is declared on a voice that only reads", name)
+		}
+	}
+	for _, name := range []string{"inbox", "read_ask", "agent_replies"} {
+		if !got[name] {
+			t.Errorf("%s is not declared on a voice that only reads", name)
+		}
+	}
+	if r := run(t, f, "c1", "inbox", `{}`); r.Status != tools.StatusOK {
+		t.Fatalf("inbox = %+v", r)
+	}
+	r := run(t, f, "c2", "answer_ask", `{"ask":"a1","option":"2"}`)
+	if r.Status == tools.StatusOK || !strings.Contains(r.Output, "only reads") {
+		t.Errorf("answer_ask on a voice that only reads = %+v; want it refused", r)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if n := len(f.Queue().Items()); n != 0 {
+		t.Errorf("%d writes queued on a voice that only reads", n)
+	}
+	if n := len(s.taken()); n != 0 {
+		t.Errorf("%d answers reached Dispatch from a voice that only reads", n)
+	}
+}

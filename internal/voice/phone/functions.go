@@ -44,7 +44,10 @@ type FunctionsConfig struct {
 	// ReplyPoll is how often an agent's reply is looked for, ReplyWatch for
 	// how long after the message; 0 is 10 s and 30 minutes.
 	ReplyPoll, ReplyWatch time.Duration
-	Logf                  func(string, ...any)
+	// ReadOnly declares no function that writes or sends: no answer,
+	// review, decline, comment, message or undo, from the phone or the set.
+	ReadOnly bool
+	Logf     func(string, ...any)
 }
 
 // handler is one phone function.
@@ -203,6 +206,9 @@ func schema(properties, required string) json.RawMessage {
 
 func (f *Functions) register() {
 	add := func(name, description string, params json.RawMessage, writes bool, run func(context.Context, *tools.Call) tools.Result) {
+		if writes && f.cfg.ReadOnly {
+			return
+		}
 		f.handlers[name] = handler{function: tools.Function{Name: name, Description: description, Parameters: params, Writes: writes}, run: run}
 	}
 	if f.cfg.Dispatch != nil {
@@ -229,7 +235,7 @@ func (f *Functions) Functions() []tools.Function {
 	var out []tools.Function
 	if f.cfg.Set != nil {
 		for _, fn := range f.cfg.Set.Functions() {
-			if _, mine := f.handlers[fn.Name]; !mine {
+			if _, mine := f.handlers[fn.Name]; !mine && (!fn.Writes || !f.cfg.ReadOnly) {
 				out = append(out, fn)
 			}
 		}
@@ -239,6 +245,26 @@ func (f *Functions) Functions() []tools.Function {
 	}
 	slices.SortFunc(out, func(a, b tools.Function) int { return strings.Compare(a.Name, b.Name) })
 	return out
+}
+
+// readOnlyRefusal is the result of a write call when the voice only reads.
+const readOnlyRefusal = "This voice only reads for now. Say in one short sentence that it cannot do that yet, and that Sami can do it in Dispatch."
+
+// phoneWrites are the phone's functions that write or send, which a voice
+// that only reads does not declare.
+var phoneWrites = map[string]bool{"answer_ask": true, "review": true, "decline_ask": true, "comment": true, "ask_agent": true, "tell_agent": true, "undo": true}
+
+// setWrites reports whether the set declares name as a function that writes.
+func (f *Functions) setWrites(name string) bool {
+	if f.cfg.Set == nil {
+		return false
+	}
+	for _, fn := range f.cfg.Set.Functions() {
+		if fn.Name == name {
+			return fn.Writes
+		}
+	}
+	return false
 }
 
 // Writes reports whether the function name writes or sends.
@@ -355,6 +381,8 @@ func (f *Functions) Run(ctx context.Context, call *tools.Call) tools.Result {
 	var r tools.Result
 	if h, ok := f.handlers[call.Name]; ok {
 		r = h.run(ctx, call)
+	} else if f.cfg.ReadOnly && (phoneWrites[call.Name] || f.setWrites(call.Name)) {
+		r = tools.Result{Status: tools.StatusRefused, Output: readOnlyRefusal}
 	} else if f.cfg.Set != nil {
 		r = f.cfg.Set.Run(ctx, *call)
 	} else {

@@ -21,6 +21,7 @@
 //	VOICE_PATH_TOKEN      the secret first path segment
 //	PORT                  the port on 127.0.0.1 (default 8787)
 //	STATE_DIR             where the audit log goes (default: the working directory)
+//	VOICE_WRITES          "on" lets the voice answer, approve, decline, comment and message; anything else: reads only
 package main
 
 import (
@@ -100,9 +101,11 @@ func run() error {
 		return err
 	}
 	defer func() { _ = audit.Close() }()
-	functions := phone.NewFunctions(phone.FunctionsConfig{Set: set, Dispatch: d, GitHub: gh, Audit: audit, Logf: logf})
+	// Writes stay off unless VOICE_WRITES=on: the voice then only reads.
+	readOnly := strings.TrimSpace(os.Getenv("VOICE_WRITES")) != "on"
+	functions := phone.NewFunctions(phone.FunctionsConfig{Set: set, Dispatch: d, GitHub: gh, Audit: audit, ReadOnly: readOnly, Logf: logf})
 
-	v, err := newVoice()
+	v, err := newVoice(readOnly)
 	if err != nil {
 		return err
 	}
@@ -135,7 +138,11 @@ func run() error {
 	defer stop()
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
-	logf("inbox-voice: revision %s listening on %s with %s", revision, addr, v.Engine())
+	writes := "writes on"
+	if readOnly {
+		writes = "writes off (reads only; VOICE_WRITES=on allows writes)"
+	}
+	logf("inbox-voice: revision %s listening on %s with %s, %s", revision, addr, v.Engine(), writes)
 	select {
 	case err := <-errc:
 		return err
@@ -155,14 +162,18 @@ func run() error {
 	return nil
 }
 
-func newVoice() (voice.Voice, error) {
+func newVoice(readOnly bool) (voice.Voice, error) {
+	agentInstructions, liveBackend := phone.AgentInstructions, phone.BackendInstructions
+	if readOnly {
+		agentInstructions, liveBackend = phone.AgentInstructionsReadOnly, phone.BackendInstructionsReadOnly
+	}
 	switch engine := cmp.Or(os.Getenv("VOICE_ENGINE"), "dgagent"); engine {
 	case "dgagent":
 		key := cmp.Or(os.Getenv("DEEPGRAM_API_KEY"), os.Getenv("DEEPGRAM_ADMIN_KEY"))
 		if key == "" {
 			return nil, errors.New("set DEEPGRAM_API_KEY for the dgagent voice")
 		}
-		return dgagent.New(&dgagent.Config{APIKey: key, ThinkModel: os.Getenv("DGAGENT_THINK_MODEL"), Instructions: phone.AgentInstructions,
+		return dgagent.New(&dgagent.Config{APIKey: key, ThinkModel: os.Getenv("DGAGENT_THINK_MODEL"), Instructions: agentInstructions,
 			Keyterms: []string{"Wispr", "Dispatch", "Inbox"}})
 	case "gptlive":
 		url, cmd := os.Getenv("GPTLIVE_URL"), os.Getenv("GPTLIVE_TOKEN_CMD")
@@ -171,7 +182,7 @@ func newVoice() (voice.Voice, error) {
 		}
 		return gptlive.New(&gptlive.Config{URL: url, Model: cmp.Or(os.Getenv("GPTLIVE_MODEL"), gptlive.DefaultModel),
 			BackendModel: cmp.Or(os.Getenv("GPTLIVE_BACKEND_MODEL"), "gpt-6-luna"), Token: commandToken(cmd),
-			Instructions: phone.LiveInstructions, BackendInstructions: phone.BackendInstructions})
+			Instructions: phone.LiveInstructions, BackendInstructions: liveBackend})
 	default:
 		return nil, fmt.Errorf("VOICE_ENGINE %q is neither dgagent nor gptlive", engine)
 	}
