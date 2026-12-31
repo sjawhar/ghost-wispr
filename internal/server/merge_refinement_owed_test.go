@@ -25,10 +25,9 @@ import (
 // breaks if the route stops reading the hook, or the app stops setting it.
 func TestTheMergeRouteOwesTheRefinementOnlyWhenTheUnitRefines(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		hooks   *ControlHooks
-		marked  bool
-		started time.Time
+		name   string
+		hooks  *ControlHooks
+		marked bool
 	}{
 		{name: "the unit refines recordings", hooks: &ControlHooks{RefinesRecordings: func() bool { return true }}, marked: true},
 		{name: "no batch transcription", hooks: &ControlHooks{RefinesRecordings: func() bool { return false }}},
