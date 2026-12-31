@@ -72,13 +72,15 @@ type askSnap struct {
 	// Docs is each document an approval asks to approve, at the version
 	// asked when it was read.
 	Docs []ApprovalDoc
-	// Full is set once Sami has heard the speech that carried read_ask's
-	// read of the whole ask, an approval's documents and what changed in
-	// each (Heard): a review is bound to the document versions of that
-	// read. A read he has not heard yet leaves it unset.
+	// Full is set once Sami has heard read_ask's read of the whole ask: for
+	// an approval, each document with the version read (Told), in speeches
+	// that began after the read (Heard). A review is bound to the document
+	// versions of that read. A read he has not heard yet leaves it unset.
 	Full bool
-	// ReadAt is when read_ask read the ask, until a speech Sami heard
-	// carried that read (Heard).
+	// Told is, for each of Docs, whether Sami has heard it named with the
+	// version read since the read.
+	Told []bool
+	// ReadAt is when read_ask read the ask, until Sami has heard it (Full).
 	ReadAt time.Time
 	// Title, Question, IssueKey and Session (its author's) are what Sami's
 	// words can name the ask by (intent).
@@ -330,7 +332,7 @@ func (f *Functions) register() {
 	}
 	if f.cfg.Dispatch != nil {
 		add("inbox", "List the asks that wait on Sami in his Dispatch Inbox, most urgent first. Each ask has a ref (a1, a2, …) for the other functions; never say a ref, an id or a link aloud. An ask marked changed_since_read changed since it was read to Sami: call read_ask and tell him what it says now before he decides on it.", json.RawMessage(noArgs), false, f.inbox)
-		add("read_ask", "Read one ask in full: its question, its options with what each does, who asks and their session, its thread, the pull requests it names, and for an approval every document it asks to approve, each with its version and what changed in it since the version Sami approved, or else since the version before, or that what changed cannot be told. Tell Sami all of it: an approval counts as told only once he has heard you say it.", schema(`"ask":{"type":"string","description":"The ask's ref from inbox, such as a2"}`, `"ask"`), false, f.readAsk)
+		add("read_ask", "Read one ask in full: its question, its options with what each does, who asks and their session, its thread, the pull requests it names, and for an approval every document it asks to approve, each with its version and what changed in it since the version Sami approved, or else since the version before, or that what changed cannot be told. Tell Sami all of it: an approval counts as told only once he has heard you name each document with its version.", schema(`"ask":{"type":"string","description":"The ask's ref from inbox, such as a2"}`, `"ask"`), false, f.readAsk)
 		add("answer_ask", "Answer a question ask with Sami's choice. option is the exact label of the option he chose, or its number; text is his own words when he gave any; one of the two is needed. The answer is queued and sent "+f.queue.Wait().String()+" after you finish saying what you queued; undo until then cancels it. After the call, say in one short sentence what you queued on which ask, and that it leaves in a few seconds unless he says undo: never that it is answered or sent.", schema(`"ask":{"type":"string","description":"The ask's ref from inbox"},"option":{"type":"string","description":"The chosen option's exact label or number; separate several with |"},"text":{"type":"string","description":"Sami's own words for the answer, if he gave any"}`, `"ask"`), true, f.answerAsk)
 		add("review", "Approve an approval ask (decision approve), or request changes to it (decision request_changes, with reason: what Sami wants changed, in his words). The verdict is on every document the ask holds: name them all to Sami first (read_ask). The review is queued and sent "+f.queue.Wait().String()+" after you finish saying what you queued; undo until then cancels it. Say that it is queued, never that it is approved or sent.", schema(`"ask":{"type":"string","description":"The ask's ref from inbox"},"decision":{"type":"string","description":"approve or request_changes"},"reason":{"type":"string","description":"Sami's words; required to request changes"}`, `"ask","decision"`), true, f.review)
 		if f.cfg.Decline {
@@ -395,12 +397,14 @@ func (f *Functions) Labels() map[string][]string {
 // whose first words came at began, as the voice presenting an ask, and
 // returns that ask's id, or "". The ask they name best, by two words or
 // more of its title, question and documents and more than any other, is
-// the one presented. A read_ask read counts as told to Sami only now: when
-// a speech that began after the read, and that he heard, speaks of that
-// ask (a word of its names) and names no other better. From then on a
-// review is bound to the document versions of that read (askSnap.Full).
+// the one presented. A read_ask read is told to Sami only by speeches he
+// heard that began after the read, speak of that ask (a word of its names)
+// and name no other better, and for an approval only once they have named
+// each document with the version read (toldDocs). From then on a review is
+// bound to the document versions of that read (askSnap.Full).
 func (f *Functions) Heard(text string, began time.Time) string {
 	said := nameStems(text)
+	toks := strings.Fields(norm(text))
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	scores := make(map[string]int, len(f.snaps))
@@ -429,13 +433,60 @@ func (f *Functions) Heard(text string, began time.Time) string {
 		if read == "" || s.ReadAt.After(readAt) {
 			read, readAt = id, s.ReadAt
 		}
-		s.Full, s.ReadAt = true, time.Time{}
+		s.Told = toldDocs(toks, s.Docs, s.Told)
+		if !slices.Contains(s.Told, false) {
+			s.Full, s.ReadAt, s.Told = true, time.Time{}, nil
+		}
 		f.snaps[id] = s
 	}
 	if named != "" {
 		return named
 	}
 	return read
+}
+
+// toldDocs is told, which of docs Sami has heard named with the version
+// read, with those words toks names so: a word of a document's name whose
+// nearest number after it, or before it when none follows, is the
+// version ("the checklist at version 4", "version four of the checklist").
+// A document whose name holds no word that can name it is told by its
+// version alone.
+func toldDocs(toks []string, docs []ApprovalDoc, told []bool) []bool {
+	out := make([]bool, len(docs))
+	copy(out, told)
+	nums := make([]string, len(toks))
+	for i, t := range toks {
+		if c := canon(t); strings.Trim(c, "0123456789") == "" {
+			nums[i] = c
+		}
+	}
+	nearest := func(k int) string {
+		for j := k + 1; j < len(nums); j++ {
+			if nums[j] != "" {
+				return nums[j]
+			}
+		}
+		for j := k - 1; j >= 0; j-- {
+			if nums[j] != "" {
+				return nums[j]
+			}
+		}
+		return ""
+	}
+	for i := range docs {
+		version := strconv.Itoa(docs[i].RequestedVersion)
+		stems := nameStems(docs[i].Name)
+		if len(stems) == 0 {
+			out[i] = out[i] || slices.Contains(nums, version)
+			continue
+		}
+		for k, t := range toks {
+			if !out[i] && stems[stem(t)] && nearest(k) == version {
+				out[i] = true
+			}
+		}
+	}
+	return out
 }
 
 // AskOf is the id of the ask a write call acted on, or "" for a write on no
@@ -1279,7 +1330,12 @@ func (f *Functions) brief(a *Ask, questionMax int, full bool) askBrief {
 	case changedSince(&old, a) != "":
 		changed = true
 	default:
-		snap.Full, snap.ReadAt = old.Full, old.ReadAt
+		// The same documents at the same versions: what Sami heard of them
+		// stays, in the order Told follows.
+		if len(old.Docs) > 0 {
+			snap.Docs = old.Docs
+		}
+		snap.Full, snap.ReadAt, snap.Told = old.Full, old.ReadAt, old.Told
 		f.snaps[a.ID] = snap
 	}
 	f.mu.Unlock()
