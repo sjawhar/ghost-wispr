@@ -315,18 +315,20 @@ func TestAProposalNoAnswerCameToIsDropped(t *testing.T) {
 // transcript of Sami's plain answer, which comes after the program took
 // the same words itself and its line began, gets a line that says nothing
 // waits: in the round 9 smoke call, "Nothing is waiting for a yes."
-// followed "Approved.". The control: the voice's transcript of a plain yes
-// that comes once answerHeardLag has passed, with nothing waiting, still
-// gets the line.
+// followed "Approved.". The copy comes once the answer's own line began,
+// as there: a watch armed before that line's start is ended by it
+// (playLine), and would test nothing. The control: the voice's transcript
+// of a plain yes that comes once answerHeardLag has passed, with nothing
+// waiting, still gets the line.
 func TestTheVoicesTranscriptOfATakenAnswerGetsNoLine(t *testing.T) {
 	for _, tc := range []struct {
-		name, answer string
-		lag          time.Duration
-		quiet        bool
+		name, answer, line string
+		lag                time.Duration
+		quiet              bool
 	}{
-		{"a yes the program committed", "Yes.", 0, true},
-		{"a no the program took", "No.", 0, true},
-		{"control: a yes once the lag passed", "Yes.", answerHeardLag + 200*time.Millisecond, false},
+		{"a yes the program committed", "Yes.", "Answer sent.", 0, true},
+		{"a no the program took", "No.", lineNotSent, 0, true},
+		{"control: a yes once the lag passed", "Yes.", "Answer sent.", answerHeardLag + 200*time.Millisecond, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -336,9 +338,11 @@ func TestTheVoicesTranscriptOfATakenAnswerGetsNoLine(t *testing.T) {
 				t.Fatal("no proposal waits for an answer")
 			}
 			v := propVerdict(&p, tc.answer, 2*time.Second)
+			took := time.Now()
 			c.decide(&p, &v)
 			waitFor(t, "the answer to end the proposal", func() bool { return f.ActState(id) != StateProposed })
-			time.Sleep(tc.lag)
+			r8PlayedAt(t, f.cfg.Audit, tc.line)
+			time.Sleep(time.Until(took.Add(tc.lag)))
 			propUtter(t, c, conv, tc.answer)
 			if tc.quiet {
 				time.Sleep(r8Nothing + time.Second)
