@@ -135,30 +135,11 @@ func TestARefinementAStopFoundWaitingForTheSealedLinesRunsAtTheNextStart(t *test
 		t.Fatalf("control: after the stop the meeting's refinement is %q, want pending: it never started", got)
 	}
 
-	// The next start: the hook reports the lines sealed.
-	sealed := newSealedLines(0, transcriber)
-	next := startSealed(t.Context(), t, store, dir, transcriber, sealed.seal)
-	next.settle()
-	next.stop(2*time.Second, lifecyclePublishWait)
-	if got := transcriber.list(); !slices.Equal(got, []string{recording}) {
-		t.Fatalf("after the next start the app transcribed %v, want the meeting's recording %s once", got, recording)
-	}
-	if calls := sealed.transcribedAtEachCall(); len(calls) == 0 || calls[0] != 0 {
-		t.Fatalf("the next start's retry called the sealed hook at %v transcriptions, want its first call before the refinement", calls)
-	}
-	if got := refinementOf(t, store, id).RefinementStatus; got != storage.RefinementCompleted {
-		t.Fatalf("after the next start the meeting's refinement is %q, want completed", got)
-	}
+	// The next start: the hook reports the lines sealed; a third retries
+	// nothing.
+	refinedOnceAtTheNextStart(t, store, dir, transcriber, id, recording)
 	if got := refinementOf(t, store, bystander).RefinementStatus; got != storage.RefinementPending {
 		t.Fatalf("the session no stop cut off has refinement %q, want it left pending", got)
-	}
-
-	// A third start retries nothing.
-	third := startSealed(t.Context(), t, store, dir, transcriber, sealed.seal)
-	third.settle()
-	third.stop(2*time.Second, lifecyclePublishWait)
-	if got := transcriber.list(); !slices.Equal(got, []string{recording}) {
-		t.Fatalf("after a third start the app transcribed %v, want the meeting's recording %s once", got, recording)
 	}
 }
 
