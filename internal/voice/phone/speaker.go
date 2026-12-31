@@ -34,13 +34,13 @@ const speakerSilent = 5 * time.Second
 // speakerStall is how long Write waits on a page that plays nothing before
 // it sends its frame anyway, past the hold. A page paused for Sami reports
 // its playback but plays nothing, and the mixer, held in that Write, takes
-// no cut: an engine's own cut (Deepgram's UserStartedSpeaking, GPT-Live's)
-// cancels the Output, not this Speaker, and the call sees it only through
-// the mixer it waits on. So the mixer answers at least once in this time
-// and takes such a cut (a Drop) within it, whether or not the call took
-// Sami's words as his. Nothing is dropped: the page holds the frame and
-// plays it when it resumes, and Delay counts it unplayed, so no sample the
-// page did not play settles.
+// no cut: an engine's own cut cancels the Output, not this Speaker, and
+// the call sees it only through the engine's events. The call cuts at once
+// on the one it can tell (Deepgram's report that the speech playing is
+// unknown, Call.onDelivered); for any other, the mixer answers at least
+// once in this time and takes the cut (a Drop) within it. Nothing is
+// dropped: the page holds the frame and plays it when it resumes, and Delay
+// counts it unplayed, so no sample the page did not play settles.
 const speakerStall = time.Second
 
 // flushWait bounds Drop's wait for the page's account of what it played
@@ -139,14 +139,21 @@ func (s *Speaker) Pause(on bool) {
 	s.signal()
 }
 
+// Paused reports whether the page paused its playback for Sami (Pause).
+func (s *Speaker) Paused() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.paused
+}
+
 // Cut says a cut of the speech is on its way (the call cancelled the
-// Output for a barge-in): a Write that waits for the page returns at once,
-// its frame dropped, and so does each one after it until the page has room
-// or the Drop comes. The Output takes the cut only once the mixer's Write
-// returns, and a page paused for Sami plays nothing, so without Cut the
-// flush would wait for the page to resume, or for speakerStall (Write).
-// Only a cut the Output takes calls it: a frame it drops is counted unplayed
-// only by the Drop that cut brings.
+// Output for a barge-in, or the engine did and said so): a Write that waits
+// for the page returns at once, its frame dropped, and so does each one
+// after it until the page has room or the Drop comes. The Output takes the
+// cut only once the mixer's Write returns, and a page paused for Sami plays
+// nothing, so without Cut the flush would wait for the page to resume, or
+// for speakerStall (Write). Only a cut the Output takes calls it: a frame
+// it drops is counted unplayed only by the Drop that cut brings.
 func (s *Speaker) Cut() {
 	s.mu.Lock()
 	s.cut = true

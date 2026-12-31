@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
@@ -424,4 +425,142 @@ func TestAClaimOfRequestedChangesIsCheckedAndUnknownStaysUnknown(t *testing.T) {
 		rcptSaid(conv, 2, "k2", "I've posted the comment.")
 		waitFor(t, "the failed write's correction", func() bool { return conv.told("it was not done") > 0 })
 	})
+}
+
+// rcptEngine is a fake voice of a named engine that gives the test the
+// Output the call opened for it, as an engine that cuts its own speech
+// uses it.
+type rcptEngine struct {
+	conv   *fakeConv
+	engine string
+	out    chan *audio.Output
+}
+
+func (v *rcptEngine) Engine() string     { return v.engine }
+func (v *rcptEngine) KeepsSession() bool { return false }
+func (v *rcptEngine) Open(_ context.Context, s *voice.Start) (voice.Conversation, error) {
+	v.out <- s.Out
+	return v.conv, nil
+}
+
+// TestAnEngineCutOfThePlayingSpeechFlushesAPausedPage fails if Deepgram's
+// own barge-in reaches a page paused for Sami only at the Speaker's stall
+// bound, when the call took no words of his (the end-to-end run int-3 on
+// 033fb1b: the engine cut at 410 ms, the flush came at 1024 ms, and old
+// audio played until then). Deepgram's UserStartedSpeaking cancels the
+// speech's playback on the Output (CancelPlaybacks) and reports the speech
+// playing unknown; the flush must follow within 200 ms. The controls: a
+// confirmed delivery on a paused page cuts and drops nothing, and neither
+// does GPT-Live's unknown, which can be a word it could not time while
+// nothing cut it: a Cut no Drop follows would lose audio that the Output
+// then counts as played.
+func TestAnEngineCutOfThePlayingSpeechFlushesAPausedPage(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		engine  string
+		outcome voice.Outcome
+		cut     bool
+	}{
+		{"deepgram cut", config.VoiceEngineDGAgent, voice.OutcomeUnknown, true},
+		{"control deepgram confirmed", config.VoiceEngineDGAgent, voice.OutcomeConfirmed, false},
+		{"control gptlive unknown", "gptlive", voice.OutcomeUnknown, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			page := &pageSink{}
+			conv := newFakeConv()
+			v := &rcptEngine{conv: conv, engine: tc.engine, out: make(chan *audio.Output, 1)}
+			audit, err := OpenAudit("", t.Logf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c, err := StartCall(context.Background(), &CallConfig{Voice: v, Functions: testFunctionsWait(t, newStandIn(), 5*time.Second),
+				Audit: audit, Send: page.send, SessionID: "test", Logf: t.Logf})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(c.Close)
+			out := <-v.out
+			s := c.Speaker()
+			page.mu.Lock()
+			page.onFlush = func(gen int64) { s.Flushed(gen-1, 0) }
+			page.mu.Unlock()
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			s.Pause(true) // Sami talks: the page plays nothing more
+			stop := make(chan struct{})
+			t.Cleanup(func() { close(stop) })
+			go func() {
+				for {
+					select {
+					case <-stop:
+						return
+					case <-time.After(50 * time.Millisecond):
+						s.Played(s.Gen(), 0) // the paused page still reports: nothing played
+					}
+				}
+			}()
+			conv.events <- voice.TalkEvent{Kind: voice.SpeechStarted, Speech: 1}
+			rcptSaid(conv, 1, "1.0", "Here is the hosted query ask and what it proposes.")
+			pcm := make([]byte, 2*6*SpeakerRate) // 6 s of speech
+			for i := 0; i < len(pcm); i += 2 {
+				binary.LittleEndian.PutUint16(pcm[i:], 1000)
+			}
+			pb := out.Begin(audio.InputVoice, nil)
+			go func() {
+				_ = pb.WriteAll(ctx, pcm, audio.AudioFormat{SampleRate: SpeakerRate, Channels: 1, Encoding: audio.EncodingPCM16})
+			}()
+			limit := s.hold + int64(speakerPauseAhead)*SpeakerRate/int64(time.Second)
+			waitFor(t, "the mixer to fill the paused page", func() bool {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				return s.written-s.played >= limit-frame20ms
+			})
+			time.Sleep(100 * time.Millisecond) // the mixer's next Write waits on the page
+			flushes := func() int {
+				page.mu.Lock()
+				defer page.mu.Unlock()
+				n := 0
+				for _, m := range page.texts {
+					if m.Type == "flush" {
+						n++
+					}
+				}
+				return n
+			}
+			delivered := func() bool {
+				for _, e := range c.cfg.Audit.Events() {
+					if strings.HasPrefix(e.Event, "said_") {
+						return true
+					}
+				}
+				return false
+			}
+			if tc.cut {
+				// Deepgram's UserStartedSpeaking: the engine cancels the
+				// speech's playback, then reports the speech unknown.
+				out.CancelPlaybacks(pb)
+			}
+			at := time.Now()
+			rcptDelivered(conv, 1, tc.outcome, "1.0")
+			if tc.cut {
+				for flushes() == 0 && time.Since(at) < 200*time.Millisecond {
+					time.Sleep(5 * time.Millisecond)
+				}
+				if flushes() == 0 {
+					waitFor(t, "the flush", func() bool { return flushes() > 0 })
+					t.Fatalf("the engine's cut flushed the paused page %v after its unknown delivery, want within 200 ms", time.Since(at).Round(10*time.Millisecond))
+				}
+				return
+			}
+			waitFor(t, "the call to take the delivery", delivered)
+			time.Sleep(300 * time.Millisecond)
+			s.mu.Lock()
+			discarded := s.discarded
+			s.mu.Unlock()
+			if n := flushes(); n != 0 || discarded != 0 {
+				t.Fatalf("delivery %d from %s with no cut: %d flushes of the paused page and %d frames dropped, want none", tc.outcome, tc.engine, n, discarded)
+			}
+		})
+	}
 }
