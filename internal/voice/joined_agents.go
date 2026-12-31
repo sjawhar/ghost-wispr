@@ -1231,6 +1231,16 @@ func (r *JoinedAgents) senderOf(agent string) *sync.Mutex {
 // one copy and the agent is told of each line once. A write that fails, or
 // that reports the row no longer listening to that meeting, sends nothing.
 func (r *JoinedAgents) flyPointer(ctx context.Context, p pointer, timing *pointerRound) bool {
+	if p.ended {
+		// A last pointer whose meeting the unit no longer has says so, in
+		// place of where to see the meeting's refinement. It changes the
+		// text and not the key, so it is no part of the flight. It is read
+		// before the flight is written, so that only the making of the text
+		// stands between that write and the send: a LEAVE that landed during
+		// a read there dropped the pointer, and the pointer went all the
+		// same (seed 435 of the random worlds).
+		p.deleted = r.meetingDeleted(p.sessionID)
+	}
 	send, skip := r.beginFlight(p)
 	if !send {
 		// A last pointer its join is owed no more — the end hook's own
@@ -1238,13 +1248,6 @@ func (r *JoinedAgents) flyPointer(ctx context.Context, p pointer, timing *pointe
 		// it; every other refusal holds the pointers behind it, so an
 		// agent hears the end of one meeting before the next one.
 		return skip
-	}
-	if p.ended {
-		// A last pointer whose meeting the unit no longer has says so, in
-		// place of where to see the meeting's refinement. It changes the
-		// text and not the key, so it is read here and is no part of the
-		// flight.
-		p.deleted = r.meetingDeleted(p.sessionID)
 	}
 	if err := r.send(ctx, p, timing); err != nil {
 		if p.ended {

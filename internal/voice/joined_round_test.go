@@ -1238,6 +1238,89 @@ func TestARefusedLeaveBeforeTheSendStopsThePointer(t *testing.T) {
 	}
 }
 
+// leaveAtMeetingRead is the store that, once armed, lands agent's LEAVE at
+// the first read of meeting the roster makes with its lock free. A sender
+// reads the meeting for a last pointer's text (meetingDeleted). The store
+// also tells whether the pointer's flight was written before the LEAVE.
+type leaveAtMeetingRead struct {
+	JoinedStore
+	roster         *JoinedAgents
+	meeting, agent string
+	armed          atomic.Bool
+	flight         atomic.Bool // the last pointer's flight is written
+	landed         atomic.Bool // the LEAVE landed
+	afterFlight    atomic.Bool // it landed after that flight was written
+	err            error
+}
+
+func (s *leaveAtMeetingRead) StoreJoinedAgentFlight(id int64, sessionID string, f storage.PointerFlight) (bool, error) {
+	stored, err := s.JoinedStore.StoreJoinedAgentFlight(id, sessionID, f)
+	if stored && err == nil && f.Ended && sessionID == s.meeting {
+		s.flight.Store(true)
+	}
+	return stored, err
+}
+
+func (s *leaveAtMeetingRead) GetSession(id string) (storage.Session, error) {
+	if id == s.meeting && s.armed.Load() && s.roster.mu.TryLock() {
+		s.roster.mu.Unlock()
+		if s.armed.CompareAndSwap(true, false) {
+			s.err = s.roster.Leave(s.agent, storage.MessageOrder{})
+			s.landed.Store(true)
+			s.afterFlight.Store(s.flight.Load())
+		}
+	}
+	return s.JoinedStore.GetSession(id)
+}
+
+// TestALeaveWhileALastPointerIsReadiedStopsIt fails if a LEAVE that lands
+// after a last pointer's flight is written and before its send lets the
+// pointer go. A sender reads the meeting for the pointer's text with no
+// lock held; a LEAVE that lands then ends the row and drops the pointer,
+// and an agent that left gets no pointer (R5). Only a send already on its
+// way cannot be called back, and this one has not begun. The run with no
+// LEAVE is the control: the agent gets its last pointer. (Seed 435 of the
+// random worlds: the end hook of m03 sent a1 its last pointer after a1's
+// LEAVE had dropped it.)
+func TestALeaveWhileALastPointerIsReadiedStopsIt(t *testing.T) {
+	runParallel(t)
+	for _, leave := range []bool{true, false} {
+		name := "the LEAVE lands at the read"
+		if !leave {
+			name = "control: no LEAVE"
+		}
+		t.Run(name, func(t *testing.T) {
+			rig := newJoinRig(t, "")
+			rig.record("sess-1")
+			rig.join("agent-1")
+			rig.say("sess-1", "the bridge holds")
+			store := &leaveAtMeetingRead{JoinedStore: rig.rounds, roster: rig.roster, meeting: "sess-1", agent: "agent-1"}
+			rig.roster.cfg.Store = store
+			store.armed.Store(leave)
+
+			rig.end("sess-1")
+
+			if store.err != nil {
+				t.Fatalf("the LEAVE was refused: %v", store.err)
+			}
+			stored := rig.envoy.to("agent-1")
+			if !leave {
+				if len(stored) != 1 || stored[0].field("ended") != "true" {
+					t.Fatalf("agent-1 got:\n%s\nwant its last pointer of sess-1", pointersOf(stored))
+				}
+				return
+			}
+			if !store.landed.Load() {
+				t.Fatal("the end read sess-1 with its lock free at no point, so the LEAVE never landed and the test proves nothing")
+			}
+			t.Logf("the LEAVE landed after the last pointer's flight was written: %t", store.afterFlight.Load())
+			if len(stored) != 0 {
+				t.Errorf("agent-1 left before its last pointer of sess-1 was sent, and got:\n%s\nwant nothing (R5)", pointersOf(stored))
+			}
+		})
+	}
+}
+
 // unreadableMeeting is the store with one meeting whose row cannot be read.
 type unreadableMeeting struct {
 	JoinedStore
