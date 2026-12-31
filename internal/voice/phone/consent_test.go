@@ -70,7 +70,7 @@ func consentFunctions(t *testing.T, h http.Handler) *Functions {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := NewFunctions(FunctionsConfig{Dispatch: NewDispatch(srv.URL, "token", nil), Audit: audit, QueueWait: 5 * time.Second, Logf: t.Logf})
+	f := NewFunctions(FunctionsConfig{Dispatch: NewDispatch(srv.URL, "token", nil), Audit: audit, QueueWait: 5 * time.Second, Outcomes: testOutcomes(), Logf: t.Logf})
 	t.Cleanup(f.Close)
 	return f
 }

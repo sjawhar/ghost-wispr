@@ -145,7 +145,7 @@ func testFunctionsMode(t *testing.T, h http.Handler, mode PostMode, wait time.Du
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := NewFunctions(FunctionsConfig{Dispatch: NewDispatch(srv.URL, "token", nil), Audit: audit, QueueWait: wait, Mode: mode, Logf: t.Logf})
+	f := NewFunctions(FunctionsConfig{Dispatch: NewDispatch(srv.URL, "token", nil), Audit: audit, QueueWait: wait, Mode: mode, Outcomes: testOutcomes(), Logf: t.Logf})
 	t.Cleanup(f.Close)
 	return f
 }

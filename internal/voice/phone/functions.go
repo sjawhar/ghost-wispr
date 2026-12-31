@@ -16,17 +16,27 @@ import (
 )
 
 // Note is something the functions learned outside a call: a write sent or
-// failed, a proposal dropped unheard in at-once mode, or an agent's reply.
-// The call shows it on the page and tells the engine. A failure's note
+// failed, a proposal dropped unheard in at-once mode, a write undone, or an
+// agent's reply. The call shows it on the page, says the outcome line of a
+// write's note (outcomeLine) and tells the engine. A failure's note
 // (failed, unknown) has an ID, and is kept until the live page acknowledges
 // it (Ack).
 type Note struct {
 	ID    string `json:"id,omitempty"`
-	Kind  string `json:"kind"` // sent, failed, unknown, agent_reply
+	Kind  string `json:"kind"` // sent, failed, unknown, undone, agent_reply
 	Act   string `json:"act,omitempty"`
 	Ask   string `json:"ask,omitempty"` // the ask id of a write on an ask
 	Title string `json:"title,omitempty"`
 	Text  string `json:"text"`
+	// Write is the kind of the write the note is of (the function that
+	// proposed it, kindDelete or kindWithdraw), and Verdict a review's
+	// (verdictApprove or verdictChanges).
+	Write   string `json:"write,omitempty"`
+	Verdict string `json:"verdict,omitempty"`
+	// Reason is why a failed write was not sent, as a code: reasonEdited,
+	// reasonClosed, reasonRefused (queueDone, from Dispatch's answer) or
+	// reasonStopped; "" for a write that was never sent at all.
+	Reason string `json:"reason,omitempty"`
 	// Detail is what the relay settled of a sent message's delivery.
 	Detail  string    `json:"detail,omitempty"`
 	Session string    `json:"session,omitempty"`
@@ -59,7 +69,11 @@ type FunctionsConfig struct {
 	Decline bool
 	// Mode is how a proposal leaves; the zero value is PostConfirm.
 	Mode PostMode
-	Logf func(string, ...any)
+	// Outcomes is the line the program says of each write's outcome, as
+	// audio (MakeOutcomes). Writes run only when it holds every line: nil,
+	// or a line missing, turns every write off.
+	Outcomes *Outcomes
+	Logf     func(string, ...any)
 }
 
 // handler is one phone function.
@@ -227,6 +241,8 @@ type Functions struct {
 }
 
 // NewFunctions returns the phone's functions.
+//
+//nolint:gocritic // The config is read once, as the program starts; its callers build it in place.
 func NewFunctions(cfg FunctionsConfig) *Functions {
 	f := &Functions{
 		cfg: cfg, mode: cfg.Mode, handlers: map[string]handler{}, convs: map[string]*registry{"": newRegistry()},

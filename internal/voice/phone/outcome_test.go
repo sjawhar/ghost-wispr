@@ -1,0 +1,514 @@
+package phone
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
+)
+
+// The tests of the outcome-line lane (round 6): the program says each
+// write's outcome itself, through the call's own speaker. Their helpers
+// start with out.
+
+// outLines is the fixed set of outcome lines.
+func outLines() []string {
+	return []string{
+		"Sent.", "Approved.", "Changes requested.", "Comment posted.", "Message sent.", "Deleted.", "Withdrawn.", "Declined.",
+		"Not sent: the ask changed.", "Not sent: the ask is closed.", "Not sent: the voice stopped before the undo time ended.",
+		"Not sent: it was refused.", "Maybe not sent. Check it in Dispatch.", "Not sent.",
+	}
+}
+
+// testOutcomes is every outcome line with no audio, for the tests of the
+// functions and calls that do not listen for the lines: their writes stay
+// on, and a note plays nothing.
+func testOutcomes() *Outcomes {
+	clips := map[string][]byte{}
+	for _, line := range outLines() {
+		clips[line] = nil
+	}
+	return &Outcomes{clips: clips}
+}
+
+// outClip is the fake synthesizer's audio of text: PCM16 at SpeakerRate,
+// 100 ms and 20 ms a character long, with no sample zero, and other for
+// each text.
+func outClip(text string) []byte {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(text))
+	seed := int(h.Sum32() % 1000)
+	n := SpeakerRate/10 + len(text)*SpeakerRate/50
+	pcm := make([]byte, 2*n)
+	for i := range n {
+		binary.LittleEndian.PutUint16(pcm[2*i:], uint16(int16(1000+(seed+7*i)%2000)))
+	}
+	return pcm
+}
+
+// outSamples is pcm's samples.
+func outSamples(pcm []byte) []int16 {
+	out := make([]int16, len(pcm)/2)
+	for i := range out {
+		out[i] = int16(binary.LittleEndian.Uint16(pcm[2*i:]))
+	}
+	return out
+}
+
+// outSynth is a fake synthesizer: each line's audio is outClip's, at
+// rate (SpeakerRate when 0), and it keeps the lines it was asked for. It
+// fails on the line fail.
+type outSynth struct {
+	fail string
+	rate int
+
+	mu    sync.Mutex
+	asked []string
+}
+
+func (s *outSynth) synth(_ context.Context, text string) ([]byte, int, error) {
+	s.mu.Lock()
+	s.asked = append(s.asked, text)
+	s.mu.Unlock()
+	if text == s.fail {
+		return nil, 0, errors.New("the synthesizer refused the text")
+	}
+	return outClip(text), cmpRate(s.rate), nil
+}
+
+func cmpRate(rate int) int {
+	if rate == 0 {
+		return SpeakerRate
+	}
+	return rate
+}
+
+// outMade is the outcome lines the fake synthesizer makes.
+func outMade(t *testing.T) *Outcomes {
+	t.Helper()
+	o := MakeOutcomes(context.Background(), (&outSynth{}).synth)
+	if why := o.Off(); why != "" {
+		t.Fatalf("the outcome lines were not made: %s", why)
+	}
+	return o
+}
+
+// outFunctions is the functions on a stand-in Dispatch, with outcomes.
+func outFunctions(t *testing.T, outcomes *Outcomes) *Functions {
+	t.Helper()
+	srv := httptest.NewServer(newStandIn())
+	t.Cleanup(srv.Close)
+	audit, err := OpenAudit("", t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := NewFunctions(FunctionsConfig{Dispatch: NewDispatch(srv.URL, "token", nil), Audit: audit, QueueWait: 5 * time.Second,
+		Outcomes: outcomes, Logf: t.Logf})
+	t.Cleanup(f.Close)
+	return f
+}
+
+// outPage is a call's page that plays what it is sent in real time, 10 ms
+// of it every 10 ms, reports what it played as the page does, and answers a
+// flush at once. It keeps every sample it was sent, and the notes.
+type outPage struct {
+	mu      sync.Mutex
+	sp      *Speaker
+	samples []int16
+	notes   []Note
+	gen     int64 // the generation it plays, as the flushes set it
+	played  int64 // the frames it played of gen
+}
+
+func (p *outPage) send(text bool, data []byte) error {
+	if !text {
+		p.mu.Lock()
+		p.samples = append(p.samples, outSamples(data)...)
+		p.mu.Unlock()
+		return nil
+	}
+	var m struct {
+		Type string `json:"type"`
+		Gen  int64  `json:"gen"`
+		Note *Note  `json:"note"`
+	}
+	if err := json.Unmarshal(data, &m); err != nil {
+		return err
+	}
+	switch m.Type {
+	case "flush":
+		p.mu.Lock()
+		old, played, sp := p.gen, p.played, p.sp
+		p.gen, p.played = m.Gen, 0
+		p.mu.Unlock()
+		if sp != nil {
+			go sp.Flushed(old, played)
+		}
+	case "note":
+		if m.Note != nil {
+			p.mu.Lock()
+			p.notes = append(p.notes, *m.Note)
+			p.mu.Unlock()
+		}
+	}
+	return nil
+}
+
+// play has the page play the speaker's audio until the test ends.
+func (p *outPage) play(t *testing.T, s *Speaker) {
+	t.Helper()
+	p.mu.Lock()
+	p.sp = s
+	p.mu.Unlock()
+	stop, done := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() {
+		close(stop)
+		<-done
+	})
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(10 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+			}
+			s.mu.Lock()
+			gen, written := s.gen, s.written
+			s.mu.Unlock()
+			p.mu.Lock()
+			if p.gen == gen {
+				p.played = min(p.played+SpeakerRate/100, written)
+			}
+			gen, played := p.gen, p.played
+			p.mu.Unlock()
+			s.Played(gen, played)
+		}
+	}()
+}
+
+// voiced is the samples the page was sent that are not silence, in order.
+func (p *outPage) voiced() []int16 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.DeleteFunc(slices.Clone(p.samples), func(v int16) bool { return v == 0 })
+}
+
+// outCall is a call on a fake voice, with f's audit, whose page plays in
+// real time.
+func outCall(t *testing.T, f *Functions) (*Call, *fakeConv, *outPage) {
+	t.Helper()
+	conv := newFakeConv()
+	pg := &outPage{}
+	c, err := StartCall(context.Background(), &CallConfig{Voice: &fakeVoice{conv: conv}, Functions: f, Audit: f.cfg.Audit,
+		Send: pg.send, SessionID: "test", Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pg.play(t, c.Speaker())
+	t.Cleanup(c.Close)
+	return c, conv, pg
+}
+
+// outWait is waitFor with a longer bound: a line plays in real time, and
+// the race detector slows the mixer.
+func outWait(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for !ok() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// outEvents is the audit events named event about line.
+func outEvents(a *Audit, event, line string) []map[string]any {
+	var out []map[string]any
+	for _, e := range a.Events() {
+		if e.Event == event && e.Fields["line"] == line {
+			out = append(out, e.Fields)
+		}
+	}
+	return out
+}
+
+// outHeard waits for the audit's word that line ended, heard or not, and
+// returns its fields.
+func outHeard(t *testing.T, a *Audit, line string) map[string]any {
+	t.Helper()
+	var fields map[string]any
+	outWait(t, fmt.Sprintf("the outcome line %q to end", line), func() bool {
+		events := outEvents(a, "outcome_heard", line)
+		if len(events) == 0 {
+			return false
+		}
+		fields = events[0]
+		return true
+	})
+	return fields
+}
+
+// outPending is a write the queue settled, for queueDone.
+func outPending(kind, verdict, state string, err error) *Pending {
+	return &Pending{Act: "w9", Kind: kind, Verdict: verdict, AskID: "ask-1", Title: "the hosted query service",
+		Summary: "the write", Call: "c9", State: state, Err: err}
+}
+
+// TestEachOutcomePlaysItsLineThroughTheCallsSpeaker fails if a write's
+// outcome is not said by the program itself: for each note of a write sent
+// (per write kind and verdict), failed (per reason), of unknown outcome, or
+// undone, the audio the call's page is sent must be that outcome's line, the
+// audit must record the line played and heard, and the engine must be told
+// that the program said it (all but undone, whose notes Lane A's undo paths
+// tell the engine). The control is the red run: at e9b2dfc no line plays.
+func TestEachOutcomePlaysItsLineThroughTheCallsSpeaker(t *testing.T) {
+	made := outMade(t)
+	queued := func(p *Pending) func(*Functions) { return func(f *Functions) { f.queueDone(p) } }
+	note := func(n *Note) func(*Functions) { return func(f *Functions) { f.note(n) } }
+	cases := []struct {
+		name   string
+		settle func(*Functions)
+		line   string
+		told   bool // the engine is told the line was said
+	}{
+		{"an answer sent", queued(outPending("answer_ask", "", StateSent, nil)), "Sent.", true},
+		{"an approval sent", queued(outPending("review", verdictApprove, StateSent, nil)), "Approved.", true},
+		{"a request for changes sent", queued(outPending("review", verdictChanges, StateSent, nil)), "Changes requested.", true},
+		{"a comment sent", queued(outPending("comment", "", StateSent, nil)), "Comment posted.", true},
+		{"a question to an agent sent", queued(outPending("ask_agent", "", StateSent, nil)), "Message sent.", true},
+		{"a message to an agent sent", queued(outPending("tell_agent", "", StateSent, nil)), "Message sent.", true},
+		{"a deletion sent", queued(outPending(kindDelete, "", StateSent, nil)), "Deleted.", true},
+		{"a withdrawal sent", queued(outPending(kindWithdraw, "", StateSent, nil)), "Withdrawn.", true},
+		{"a decline sent", queued(outPending("decline_ask", "", StateSent, nil)), "Declined.", true},
+		{"the ask edited", queued(outPending("answer_ask", "", StateFailed,
+			&HTTPError{Method: "POST", Route: "/answer", Status: 409, Code: "ASK_EDITED"})), "Not sent: the ask changed.", true},
+		{"a stale edit", queued(outPending("review", verdictApprove, StateFailed,
+			&HTTPError{Method: "POST", Route: "/review", Status: 409, Code: "STALE_EDIT"})), "Not sent: the ask changed.", true},
+		{"the ask closed", queued(outPending("answer_ask", "", StateFailed,
+			&HTTPError{Method: "POST", Route: "/answer", Status: 409, Code: "ASK_CLOSED"})), "Not sent: the ask is closed.", true},
+		{"the token refused", queued(outPending("comment", "", StateFailed,
+			&HTTPError{Method: "POST", Route: "/comments", Status: 403, Code: "FORBIDDEN"})), "Not sent: it was refused.", true},
+		{"refused before it left", queued(outPending("tell_agent", "", StateFailed,
+			fmt.Errorf("%w: a session id is letters, digits and dashes", errNotSent))), "Not sent: it was refused.", true},
+		{"cancelled as the voice stopped", note(&Note{Kind: "failed", Reason: reasonStopped, Act: "w9", Ask: "ask-1",
+			Title: "the hosted query service", Text: "the write was cancelled: the voice stopped"}), "Not sent: the voice stopped before the undo time ended.", true},
+		// A failed note with no reason is no refusal: a proposal dropped
+		// before it was committed (at-once mode) was never sent at all.
+		{"a proposal dropped", note(&Note{Kind: "failed", Act: "w9", Ask: "ask-1", Title: "the hosted query service",
+			Text: "the proposed write was not sent: the call ended before it was sent"}), "Not sent.", true},
+		{"an unknown outcome", queued(outPending("answer_ask", "", StateUnknown, errors.New("no answer came"))),
+			"Maybe not sent. Check it in Dispatch.", true},
+		{"undone", note(&Note{Kind: "undone", Act: "w9", Ask: "ask-1", Title: "the hosted query service", Text: "the write"}), "Not sent.", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := outFunctions(t, made)
+			c, conv, pg := outCall(t, f)
+			tc.settle(f)
+			fields := outHeard(t, c.cfg.Audit, tc.line)
+			if fields["heard"] != true {
+				t.Errorf("the line %q ended unheard: %v", tc.line, fields)
+			}
+			played := outEvents(c.cfg.Audit, "outcome_played", tc.line)
+			if len(played) != 1 || played[0]["act"] != "w9" || played[0]["at"] == nil {
+				t.Errorf("outcome_played of %q = %v; want one, of act w9, with the time it started", tc.line, played)
+			}
+			if got, want := pg.voiced(), outSamples(outClip(tc.line)); !slices.Equal(got, want) {
+				t.Errorf("the page was sent %d samples of audio; want the %d of the line %q, alone", len(got), len(want), tc.line)
+			}
+			for _, other := range outLines() {
+				if other != tc.line && len(outEvents(c.cfg.Audit, "outcome_played", other)) != 0 {
+					t.Errorf("the line %q played as well", other)
+				}
+			}
+			if tc.told && conv.told(`"`+tc.line+`"`) == 0 {
+				conv.mu.Lock()
+				t.Errorf("the engine was not told that the program said %q: %q", tc.line, conv.contexts)
+				conv.mu.Unlock()
+			}
+		})
+	}
+}
+
+// TestAFailingSynthesizerTurnsWritesOff fails if the program runs writes
+// without every outcome line: a line the synthesizer could not make, a
+// line at another rate than the speaker's, or no lines at all must refuse
+// every write, with nothing proposed. The control: with every line made,
+// each asked for once, the same write is proposed.
+func TestAFailingSynthesizerTurnsWritesOff(t *testing.T) {
+	proposes := func(t *testing.T, o *Outcomes) tools.Result {
+		t.Helper()
+		f := outFunctions(t, o)
+		if r := run(t, f, "c1", "inbox", `{}`); r.Status != tools.StatusOK {
+			t.Fatalf("inbox = %+v", r)
+		}
+		return run(t, f, "c2", "answer_ask", `{"ask":"a1","option":"2"}`)
+	}
+	off := map[string]*Outcomes{
+		"a line failed":       MakeOutcomes(context.Background(), (&outSynth{fail: "Withdrawn."}).synth),
+		"a line at 16 kHz":    MakeOutcomes(context.Background(), (&outSynth{rate: 16000}).synth),
+		"no lines were given": nil,
+	}
+	for name, o := range off {
+		t.Run(name, func(t *testing.T) {
+			if o != nil && o.Off() == "" {
+				t.Error("the outcome lines report writes on")
+			}
+			r := proposes(t, o)
+			if r.Status != tools.StatusRefused || propSentence(r) != "" || !strings.Contains(r.Output, "off") {
+				t.Errorf("answer_ask with writes off = %+v; want it refused, as writes are off, and nothing proposed", r)
+			}
+		})
+	}
+	t.Run("control: every line made", func(t *testing.T) {
+		s := &outSynth{}
+		o := MakeOutcomes(context.Background(), s.synth)
+		if why := o.Off(); why != "" {
+			t.Fatalf("writes off with every line made: %s", why)
+		}
+		s.mu.Lock()
+		asked := slices.Sorted(slices.Values(s.asked))
+		s.mu.Unlock()
+		if want := slices.Sorted(slices.Values(outLines())); !slices.Equal(asked, want) {
+			t.Errorf("the synthesizer was asked for %q; want each outcome line once: %q", asked, want)
+		}
+		if r := proposes(t, o); r.Status != tools.StatusOK || propSentence(r) == "" {
+			t.Errorf("answer_ask with every line made = %+v; want it proposed", r)
+		}
+	})
+}
+
+// TestABargeInDoesNotCutTheOutcomeLine fails if Sami talking over the
+// voice while the program says an outcome cuts the line, or ducks it under
+// the voice: the line is on the chime input, which the call's barge-in
+// (a Cancel of the voice input) does not cut, and the Output plays again
+// what the flush took back, so the line is still heard whole. The
+// control: the same barge-in cuts the voice's own speech.
+func TestABargeInDoesNotCutTheOutcomeLine(t *testing.T) {
+	f := outFunctions(t, outMade(t))
+	c, conv, _ := outCall(t, f)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// The voice speaks for 3 s.
+	speech := make([]byte, 2*3*SpeakerRate)
+	for i := 0; i < len(speech); i += 2 {
+		binary.LittleEndian.PutUint16(speech[i:], 500)
+	}
+	pb := c.out.Begin(audio.InputVoice, uint64(1))
+	wrote := make(chan error, 1)
+	go func() {
+		wrote <- pb.WriteAll(ctx, speech, audio.AudioFormat{SampleRate: SpeakerRate, Channels: 1, Encoding: audio.EncodingPCM16})
+	}()
+	playStart(t, c, conv, 1)
+	outWait(t, "the voice's speech to play", func() bool { return pb.Played() > 200*time.Millisecond })
+	// A comment is sent while the voice speaks: its line plays over it.
+	f.queueDone(outPending("comment", "", StateSent, nil))
+	outWait(t, "the line to start", func() bool { return len(outEvents(c.cfg.Audit, "outcome_played", "Comment posted.")) > 0 })
+	// The line's 250 ms of lead and 400 ms of words are played in real
+	// time: 450 ms in, its words play, and it has not ended.
+	time.Sleep(450 * time.Millisecond)
+	if events := outEvents(c.cfg.Audit, "outcome_heard", "Comment posted."); len(events) != 0 {
+		t.Fatalf("the line ended %v before the barge-in, so the test proves nothing", events)
+	}
+	// Sami talks over both: the call's barge-in.
+	conv.hear("hold on a second please")
+	outWait(t, "the call's barge-in", func() bool {
+		for _, e := range c.cfg.Audit.Events() {
+			if e.Event == "barge_in" {
+				return true
+			}
+		}
+		return false
+	})
+	fields := outHeard(t, c.cfg.Audit, "Comment posted.")
+	if fields["heard"] != true {
+		t.Errorf("the barge-in cut the outcome line: %v", fields)
+	}
+	// The control: the barge-in cut the voice's speech.
+	if err := <-wrote; !errors.Is(err, audio.ErrCancelled) {
+		t.Errorf("control: the voice's speech after the barge-in = %v; want it cut (%v)", err, audio.ErrCancelled)
+	}
+}
+
+// TestAFailureNoteIsPlayedOnTheNextCall fails if a write that failed while
+// no call was on is not said on the next call, once its speaker is open:
+// its note is replayed to the call, and its line must play, once. The
+// control: nothing plays while no call is on.
+func TestAFailureNoteIsPlayedOnTheNextCall(t *testing.T) {
+	f := outFunctions(t, outMade(t))
+	f.queueDone(outPending("answer_ask", "", StateFailed, &HTTPError{Method: "POST", Route: "/answer", Status: 409, Code: "ASK_CLOSED"}))
+	const line = "Not sent: the ask is closed."
+	time.Sleep(100 * time.Millisecond)
+	if n := len(outEvents(f.cfg.Audit, "outcome_played", line)); n != 0 {
+		t.Fatalf("control: the line played %d times with no call on", n)
+	}
+	c, _, pg := outCall(t, f)
+	fields := outHeard(t, c.cfg.Audit, line)
+	if fields["heard"] != true {
+		t.Errorf("the replayed failure's line ended unheard: %v", fields)
+	}
+	if got, want := pg.voiced(), outSamples(outClip(line)); !slices.Equal(got, want) {
+		t.Errorf("the page was sent %d samples of audio; want the %d of the line %q", len(got), len(want), line)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if n := len(outEvents(c.cfg.Audit, "outcome_played", line)); n != 1 {
+		t.Errorf("the replayed failure's line played %d times; want once", n)
+	}
+	pg.mu.Lock()
+	notes := len(pg.notes)
+	pg.mu.Unlock()
+	if notes != 1 {
+		t.Errorf("the page was shown %d notes; want the replayed failure's", notes)
+	}
+}
+
+// TestTheOutcomeLineIsInTheEchoRecord fails if the line's words, played by
+// the program, come back through the microphone and are taken as Sami's
+// words. The control: other words are still his.
+func TestTheOutcomeLineIsInTheEchoRecord(t *testing.T) {
+	f := outFunctions(t, outMade(t))
+	c, conv, _ := outCall(t, f)
+	f.queueDone(outPending("comment", "", StateSent, nil))
+	outHeard(t, c.cfg.Audit, "Comment posted.")
+	if !rcptEchoed(t, c, conv, "Comment posted.") {
+		t.Error("the line's echo was taken as Sami's words")
+	}
+	if rcptEchoed(t, c, conv, "Post another comment on the release.") {
+		t.Error("control: Sami's own words were taken as the line's echo")
+	}
+}
+
+// TestThePageLeavesOutcomesToTheServersLine fails if the page still speaks
+// a write's outcome with the browser's own voice (speechSynthesis), now that
+// the program says it through the call's speaker. The control: the page
+// still shows each note's card and plays its chime.
+func TestThePageLeavesOutcomesToTheServersLine(t *testing.T) {
+	js, err := page.ReadFile("page/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(js), "speechSynthesis") {
+		t.Error("the page still speaks with the browser's own voice (speechSynthesis)")
+	}
+	for _, want := range []string{`card("ok"`, `card("bad"`, `chime("ok")`, `chime("error")`} {
+		if !strings.Contains(string(js), want) {
+			t.Errorf("control: the page no longer has %s", want)
+		}
+	}
+}

@@ -197,7 +197,7 @@ func testFunctionsWait(t *testing.T, s *standIn, wait time.Duration) *Functions 
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := NewFunctions(FunctionsConfig{Dispatch: NewDispatch(srv.URL, "token", nil), Audit: audit, QueueWait: wait, Logf: t.Logf})
+	f := NewFunctions(FunctionsConfig{Dispatch: NewDispatch(srv.URL, "token", nil), Audit: audit, QueueWait: wait, Outcomes: testOutcomes(), Logf: t.Logf})
 	t.Cleanup(f.Close)
 	return f
 }
@@ -211,7 +211,7 @@ func testFunctionsDecline(t *testing.T, s *standIn) *Functions {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := NewFunctions(FunctionsConfig{Dispatch: NewDispatch(srv.URL, "token", nil), Audit: audit, QueueWait: 5 * time.Second, Decline: true, Logf: t.Logf})
+	f := NewFunctions(FunctionsConfig{Dispatch: NewDispatch(srv.URL, "token", nil), Audit: audit, QueueWait: 5 * time.Second, Decline: true, Outcomes: testOutcomes(), Logf: t.Logf})
 	t.Cleanup(f.Close)
 	return f
 }
