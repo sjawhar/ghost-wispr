@@ -1754,11 +1754,29 @@ def render(path):
 
 
 def gaps_begun(t):
-    """The timeline's capture gaps that began before T. arecord's loop calls it, and does not hold the
-    comprehension itself: Python can run the SIGTERM handler as a comprehension goes to its next
-    item, and an exit raised there skipped the loop's finally (CPython 3.13.5 and 3.14.4 compile that
-    jump outside the try), so render never ran and the recording held only zeros."""
+    """The timeline's capture gaps that began before T. It is a function of its own for arecord's
+    finally. Where a loop's body ends in an `if`, or a comprehension has a condition, CPython 3.13.5
+    and 3.14.4 compile the jump back of an item the condition refuses outside the exception table of
+    the try around it. Python can run the SIGTERM handler at that jump, and an exit raised there
+    skipped the finally, so render never ran and the recording held only zeros. A call is in the
+    table, wherever the function it calls is stopped."""
     return [i for i in timeline() if i["kind"] == "capture-gap" and i["start"] < t]
+
+
+def samplers_named(owned, path):
+    """The processes among OWNED, the driver's children, whose command line names record and PATH: the
+    driver's sampler of this recording. A function of its own as gaps_begun is: its loop ends in an
+    `if`."""
+    samplers = []
+    for child in owned:
+        try:
+            with open("/proc/%s/cmdline" % child, "rb") as cmd:
+                argv = cmd.read().split(b"\0")
+        except OSError:
+            continue
+        if b"record" in argv and path.encode() in argv:
+            samplers.append(int(child))
+    return samplers
 
 
 def arecord(args):
@@ -1862,11 +1880,9 @@ def arecord(args):
         """arecord-final-rewrite: as arecord ends, it seeks back to write the data chunk's size into
         the header (alsa-utils aplay.c, end_wave), before it closes its capture (snd_pcm_close): its
         offset in the file is then 44, though the file holds the whole recording."""
-        f.flush()
         data = os.path.getsize(path) - 44
         f.seek(40)
         f.write(max(data, 0).to_bytes(4, "little"))
-        f.flush()
 
     final = {"held": False}
 
@@ -1947,7 +1963,6 @@ def arecord(args):
                 g.write(data)
         else:
             f.write(data)
-            f.flush()
     # sampler-late-N: the sampler's last read before arecord's header comes N ms or more before it,
     # as a machine that holds the sampler back makes it. The fake stops the driver's sampler of this
     # recording, waits until it shows as stopped and N ms more, writes its header, and lets the
@@ -1977,8 +1992,9 @@ def arecord(args):
     # off for 200 ms from the capture's start with no hold, while the fake writes on through the fd
     # it holds open, as arecord does: every read of the size fails there, yet no sample waits, so no
     # overrun, and the recording stays continuous (Sol's review of #156 at d49d0fe7: cancel-locked's
-    # hold always overruns, so no case held the locked reads to the chime path); unlock is the
-    # folder, its mode and when it opens again.
+    # hold always overruns, so no case held the locked reads to the chime path). unlock is the locked
+    # folder, its mode and when it opens again, set before the lock and until it is undone, so that
+    # the finally below opens the folder wherever a stop comes.
     frozen = []
     unlock = None
     try:
@@ -2000,17 +2016,15 @@ def arecord(args):
             os.chmod(folder, unlock[1] & ~0o111)
             log_to("arecord-locked", folder)
         if "arecord-hold-200" in SCENARIO:
-            folder = mode = None
             if "arecord-locked" in SCENARIO:
                 folder = os.path.dirname(os.path.abspath(path))
-                mode = os.stat(folder).st_mode & 0o7777
-                os.chmod(folder, mode & ~0o111)
+                unlock = (folder, os.stat(folder).st_mode & 0o7777, begun + 200)
+                os.chmod(folder, unlock[1] & ~0o111)
                 log_to("arecord-locked", folder)
-            try:
-                nap(0.2)
-            finally:
-                if folder is not None:
-                    os.chmod(folder, mode)
+            nap(0.2)
+            if "arecord-locked" in SCENARIO:
+                os.chmod(unlock[0], unlock[1])
+                unlock = None
         written = 0
         # From the first clip played after the recording began: arecord-lag makes the file run 1 s
         # behind for 2 s, as an arecord the machine holds back writes late, so that the anchor after
@@ -2093,8 +2107,7 @@ def arecord(args):
             if clipped is None and SCENARIO & {"capture-silent-xrun", "capture-silent-restart", "arecord-suspend", "sampler-crash"} and read("aplays", "0") != aplays:
                 clipped = t
                 if "arecord-suspend" in SCENARIO and "-q" not in args:
-                    sys.stderr.write("Ruhezustand. Versuche fortzusetzen. Fertig.\n" if german() else "Suspended. Trying resume. Done.\n")
-                    sys.stderr.flush()
+                    os.write(2, b"Ruhezustand. Versuche fortzusetzen. Fertig.\n" if german() else b"Suspended. Trying resume. Done.\n")
                 # sampler-crash: a status with a byte that is not utf-8, which the sampler's read of
                 # the substream's state raises on: a sampler that fails partway, whose failure the
                 # driver must name (c28 of #156 hid a traceback behind "after its last anchor").
@@ -2116,15 +2129,7 @@ def arecord(args):
                 parent = os.getppid()
                 with open("/proc/%d/task/%d/children" % (parent, parent)) as children:
                     owned = children.read().split()
-                samplers = []
-                for child in owned:
-                    try:
-                        with open("/proc/%s/cmdline" % child, "rb") as cmd:
-                            argv = cmd.read().split(b"\0")
-                    except OSError:
-                        continue
-                    if b"record" in argv and path.encode() in argv:
-                        samplers.append(int(child))
+                samplers = samplers_named(owned, path)
                 if len(samplers) != 1:
                     raise RuntimeError("arecord-terminal-stall: want the one sampler of %s, found %r" % (path, samplers))
                 stalled["sampler"], stalled["until"] = samplers[0], cut["sound_end"] + 5
