@@ -2357,8 +2357,8 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    journal dropped lines, or the line's count is above 1 and not above the rows of words. The voice
    can give one answer as several speeches, each a held result of its own, and the record does not
    say which speech a row is of. It resumes capture as test spans, so its sessions never leave the
-   unit, and its exit deletes them; on a build without test sessions it reports `UNKNOWN` before it
-   changes anything.
+   unit, and its exit deletes them; it refuses a build without test sessions before it changes
+   anything.
 
    `write-acts` needs a scratch Dispatch project and this JSON fixture, with paths relative to the
    fixture. The clips after `file` refer to the issue that clip creates. Use the same scratch issue
