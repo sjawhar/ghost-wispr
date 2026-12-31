@@ -11,12 +11,13 @@ import (
 )
 
 // readTimes is a writer behind the capture gate that records when the gate
-// marked a buffer read and when it wrote it.
+// marked a buffer captured, which for a microphone that does not say is its
+// read, and when it wrote it.
 type readTimes struct {
 	marked, wrote time.Time
 }
 
-func (r *readTimes) markRead(at time.Time) { r.marked = at }
+func (r *readTimes) markCaptured(at time.Time) { r.marked = at }
 
 func (r *readTimes) Write(p []byte) (int, error) {
 	r.wrote = time.Now()
@@ -120,9 +121,10 @@ func (c *countingTap) Write(p []byte) (int, error) {
 // loop startMicMonitoring starts does not pass the capture gate's closing
 // count of each write on to the voice's tap: a write the gate let in before a
 // pause and a resume, still under way when they came, reached the tap after
-// its reset (Sol's review of #133 at 0dfeaad found that the read-time wrapper
-// could drop the count and still pass the other tests). The control's write
-// sees no closing, and reaches the tap.
+// its reset (Sol's review of #133 at 0dfeaad found that the wrapper that
+// marks each buffer's time, captureTimedWriter, could drop the count and
+// still pass the other tests). The control's write sees no closing, and
+// reaches the tap.
 func TestTheMicLoopsWriterDropsTheTapCopyOfAWriteAPauseMadeOld(t *testing.T) {
 	for _, paused := range []bool{false, true} {
 		t.Run(fmt.Sprintf("a pause and resume during the write %v", paused), func(t *testing.T) {

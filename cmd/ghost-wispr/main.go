@@ -685,40 +685,42 @@ func startMicMonitoring(ctx context.Context, loops *sync.WaitGroup, capture *cap
 		writer = tappedWriter{dst: writer, tap: tap}
 	}
 	if sender != nil {
-		writer = readTimedWriter{dst: writer, sender: sender, tap: tap}
+		writer = captureTimedWriter{dst: writer, sender: sender, tap: tap}
 	}
 	loops.Go(func() { streamMicWithRetry(ctx, capture, streamer, writer, wait, logf, hub) })
 	return sender
 }
 
-// readMarker is a writer behind the capture gate that takes the time the
-// microphone read each buffer: the gate marks it as the buffer comes, before
-// it reads the light back, which can hold the buffer for a while.
-type readMarker interface {
-	markRead(at time.Time)
+// captureMarker is a writer behind the capture gate that takes when each
+// buffer was captured: the gate marks it as the buffer comes, before it reads
+// the light back, which can hold the buffer for a while
+// (gatedWriter.WriteCaptured).
+type captureMarker interface {
+	markCaptured(at time.Time)
 }
 
-// readTimedWriter writes each buffer to dst, and gives the live
-// transcription's send queue the time the microphone read it, by which the
-// voice times each word (transcribe.ResilientClient.CapturedAt), and the
-// voice's tap the same time, by which it starts at the wake word
-// (voice.Tap.OpenFrom).
-type readTimedWriter struct {
+// captureTimedWriter writes each buffer to dst, and gives the live
+// transcription's send queue when the buffer was captured, by which the voice
+// times each word (transcribe.ResilientClient.CapturedAt), and the voice's
+// tap the same time, by which it starts at the wake word (voice.Tap.OpenFrom).
+// That time is when the buffer's last frame was captured, as the microphone
+// gives it (audio.Mic.Stream), else when the microphone read the buffer.
+type captureTimedWriter struct {
 	dst    io.Writer
 	sender *transcribe.AsyncSender
 	tap    io.Writer // nil for none
 }
 
-func (w readTimedWriter) markRead(at time.Time) {
-	w.sender.MarkRead(at)
-	if tap, ok := w.tap.(interface{ MarkRead(at time.Time) }); ok {
-		tap.MarkRead(at)
+func (w captureTimedWriter) markCaptured(at time.Time) {
+	w.sender.MarkCaptured(at)
+	if tap, ok := w.tap.(interface{ MarkCaptured(at time.Time) }); ok {
+		tap.MarkCaptured(at)
 	}
 }
 
-func (w readTimedWriter) Write(p []byte) (int, error) { return w.dst.Write(p) }
+func (w captureTimedWriter) Write(p []byte) (int, error) { return w.dst.Write(p) }
 
-func (w readTimedWriter) WriteWithGateStamp(p []byte, gate *captureGate, closings int) (int, error) {
+func (w captureTimedWriter) WriteWithGateStamp(p []byte, gate *captureGate, closings int) (int, error) {
 	if stamped, ok := w.dst.(gateStampedWriter); ok {
 		return stamped.WriteWithGateStamp(p, gate, closings)
 	}
@@ -2203,6 +2205,25 @@ func (w shutdownWriter) Write(p []byte) (int, error) {
 	}
 	return w.dst.Write(p)
 }
+
+// WriteCaptured is Write for p, whose last frame was captured at captured,
+// which it passes on (audio.CaptureTimedWriter).
+func (w shutdownWriter) WriteCaptured(p []byte, captured time.Time) (int, error) {
+	if err := w.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return audio.WriteCaptured(w.dst, p, captured)
+}
+
+// The build fails if a writer between the microphone and the capture gate
+// stops passing each buffer's capture time on (audio.Mic.Stream): the gate
+// would then time each buffer by its read, and after a hold of the mic loop,
+// the buffers read back to back would seem captured together.
+var (
+	_ audio.CaptureTimedWriter = ringGuard{}
+	_ audio.CaptureTimedWriter = shutdownWriter{}
+	_ audio.CaptureTimedWriter = (*gatedWriter)(nil)
+)
 
 func streamMicWithRetry(
 	ctx context.Context,

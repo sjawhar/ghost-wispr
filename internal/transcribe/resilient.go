@@ -808,19 +808,20 @@ func (rc *ResilientClient) capturedBeforeLocked(origin int64, holes []streamDrop
 // socket's stream was captured, on the system clock: the time of the buffer
 // that holds it, less the audio of that buffer after the point. Each Write,
 // and each chunk the send queue in front of the client takes or drops, is
-// stamped with when the microphone read it (AsyncSender.MarkRead), else when
-// it came, on the count Captured gives. So a capture pause, which leaves a
-// gap in time but none in the count, moves no word, nor does a check that
-// held a buffer back after the microphone read it, nor when the time is
-// asked, as when Deepgram's result for the point comes late. A point before
-// the oldest stamp kept (captureStamps) was captured before the oldest audio
-// the stamps hold, so it returns when that audio was captured: the latest
-// the point can have been, never the arrival of its result, and exact is
-// false, since every point that old has that same time (Sol's twenty-ninth
-// review of #191). It reports ok false before any audio was stamped, for a
-// point between two stamps, and for a point after the latest. A socket's
-// results come with its own stream, whose CapturedAt times points of it
-// (Stream).
+// stamped with when its last frame was captured (AsyncSender.MarkCaptured),
+// else when it came, on the count Captured gives. So a capture pause, which
+// leaves a gap in time but none in the count, moves no word, nor does a hold
+// of the microphone loop, after which it reads the buffers held up back to
+// back, nor a check that held a buffer back after the microphone read it,
+// nor when the time is asked, as when Deepgram's result for the point comes
+// late. A point before the oldest stamp kept (captureStamps) was captured
+// before the oldest audio the stamps hold, so it returns when that audio was
+// captured: the latest the point can have been, never the arrival of its
+// result, and exact is false, since every point that old has that same time
+// (Sol's twenty-ninth review of #191). It reports ok false before any audio
+// was stamped, for a point between two stamps, and for a point after the
+// latest. A socket's results come with its own stream, whose CapturedAt
+// times points of it (Stream).
 func (rc *ResilientClient) CapturedAt(at time.Duration) (captured time.Time, exact, ok bool) {
 	rc.Mu.Lock()
 	defer rc.Mu.Unlock()

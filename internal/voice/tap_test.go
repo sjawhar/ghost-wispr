@@ -322,7 +322,7 @@ func TestTapOpenFromStartsAtATime(t *testing.T) {
 				clock.Advance(250 * time.Millisecond)
 				read = clock.Now()
 				if i == 11 && tc.held > 0 {
-					tap.MarkRead(read)
+					tap.MarkCaptured(read)
 					clock.Advance(tc.held)
 				}
 				if _, err := tap.Write(pcmBytes(4000, int16(i*1000))); err != nil {
@@ -354,7 +354,7 @@ func TestTapOpenFromDropsWhatIsWrittenLaterFromBefore(t *testing.T) {
 	clock := fakeclock.New(t, loopBase)
 	tap := NewTapOn(clock)
 	write := func(read time.Time, base int16) {
-		tap.MarkRead(read)
+		tap.MarkCaptured(read)
 		if _, err := tap.Write(pcmBytes(4000, base)); err != nil { // 250 ms
 			t.Fatal(err)
 		}
@@ -383,7 +383,8 @@ func TestTapOpenFromDropsWhatIsWrittenLaterFromBefore(t *testing.T) {
 // TestTapOpenFromStartsInABufferOnItsWay fails if a stream opened while the
 // buffer that holds the time asked is on its way to the tap (read and marked,
 // not written yet) gets audio from before that time, or not all since. The
-// buffer before it was read late, so by their read times the two overlap,
+// buffers are marked by their reads, as from a microphone that does not give
+// capture times, and the one before it was read late, so the two overlap,
 // and the ring's newest buffer seems to hold the time asked.
 func TestTapOpenFromStartsInABufferOnItsWay(t *testing.T) {
 	runParallel(t)
@@ -392,14 +393,14 @@ func TestTapOpenFromStartsInABufferOnItsWay(t *testing.T) {
 			clock := fakeclock.New(t, loopBase)
 			tap := NewTapOn(clock)
 			write := func(read time.Duration, base int16) {
-				tap.MarkRead(loopBase.Add(read))
+				tap.MarkCaptured(loopBase.Add(read))
 				if _, err := tap.Write(pcmBytes(4000, base)); err != nil { // 250 ms
 					t.Fatal(err)
 				}
 			}
 			write(250*time.Millisecond, 1000)
-			write(500*time.Millisecond+late, 2000)             // read late
-			tap.MarkRead(loopBase.Add(750 * time.Millisecond)) // the next, read on time, on its way
+			write(500*time.Millisecond+late, 2000)                 // read late
+			tap.MarkCaptured(loopBase.Add(750 * time.Millisecond)) // the next, read on time, on its way
 			clock.Advance(time.Second)
 			// In the next buffer, before the late read: half of late into it,
 			// between two of its samples.
@@ -427,12 +428,50 @@ func TestTapOpenFromStartsInABufferOnItsWay(t *testing.T) {
 	}
 }
 
+// TestTapOpenFromStartsInTheRingBeforeABufferOnItsWay fails if a stream
+// opened at a time in the ring's newest buffer, while the next buffer is on
+// its way to the tap (marked, not written yet), does not get the newest
+// buffer from that time on, then the next: the buffers were captured back to
+// back, so the one on its way holds only audio from after the time asked,
+// and the stream must not start in it (onItsWayLocked).
+func TestTapOpenFromStartsInTheRingBeforeABufferOnItsWay(t *testing.T) {
+	runParallel(t)
+	clock := fakeclock.New(t, loopBase)
+	tap := NewTapOn(clock)
+	write := func(captured time.Duration, base int16) {
+		tap.MarkCaptured(loopBase.Add(captured))
+		if _, err := tap.Write(pcmBytes(4000, base)); err != nil { // 250 ms
+			t.Fatal(err)
+		}
+	}
+	write(250*time.Millisecond, 1000)
+	write(500*time.Millisecond, 2000)
+	tap.MarkCaptured(loopBase.Add(750 * time.Millisecond)) // the next, on time, on its way
+	clock.Advance(time.Second)
+	// 150 ms into the second buffer, between two of its samples.
+	frames := tap.OpenFrom(loopBase.Add(400*time.Millisecond + 30*time.Microsecond))
+	if _, err := tap.Write(pcmBytes(4000, 3000)); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(time.Second)
+	var got []int16
+	for len(frames) > 0 {
+		got = append(got, (<-frames).PCM...)
+	}
+	// The second buffer from its first sample at or after the time asked,
+	// then the third, in whole 20 ms frames.
+	want := slices.Concat(samplesOf(pcmBytes(4000, 2000))[2401:], samplesOf(pcmBytes(4000, 3000))[:12*TapFrame])
+	if !slices.Equal(got, want) {
+		t.Errorf("the stream holds %v of the second buffer and %v of the third, want %v and %v", samplesDuration(markerSamples(got, 2000)), samplesDuration(markerSamples(got, 3000)), samplesDuration(4000-2401), samplesDuration(12*TapFrame))
+	}
+}
+
 // TestTapOpenFromTimesEachBufferByItsOwnRead fails if OpenFrom replays audio
 // captured before the time asked, or less than all since, when the ring's
 // buffers are not back to back in time: the microphone lost audio after the
 // buffer of the time asked and was opened again, or its next read came late.
 // The live transcription times the words of each buffer by that buffer's own
-// read (transcribe.ResilientClient.CapturedAt).
+// mark (transcribe.ResilientClient.CapturedAt), here its read.
 func TestTapOpenFromTimesEachBufferByItsOwnRead(t *testing.T) {
 	runParallel(t)
 	for _, tc := range []struct {
@@ -446,7 +485,7 @@ func TestTapOpenFromTimesEachBufferByItsOwnRead(t *testing.T) {
 			clock := fakeclock.New(t, loopBase)
 			tap := NewTapOn(clock)
 			write := func(read time.Duration, base int16) {
-				tap.MarkRead(loopBase.Add(read))
+				tap.MarkCaptured(loopBase.Add(read))
 				if _, err := tap.Write(pcmBytes(4000, base)); err != nil { // 250 ms
 					t.Fatal(err)
 				}
@@ -502,7 +541,7 @@ func TestTapCutsResampledAudioAtTheTime(t *testing.T) {
 					for j := int(zeros.Seconds() * float64(rate)); j < rate/4; j++ {
 						binary.LittleEndian.PutUint16(b[2*j:], 1000)
 					}
-					tap.MarkRead(loopBase.Add(time.Duration(i+1) * 250 * time.Millisecond))
+					tap.MarkCaptured(loopBase.Add(time.Duration(i+1) * 250 * time.Millisecond))
 					if _, err := tap.Write(b); err != nil {
 						t.Fatal(err)
 					}
@@ -535,7 +574,7 @@ func TestTapOpenAfterOpenFromDropsNothing(t *testing.T) {
 	tap := NewTapOn(clock)
 	tap.OpenFrom(loopBase.Add(time.Hour)) // the ring has nothing since then
 	frames := tap.Open(0)
-	tap.MarkRead(loopBase.Add(250 * time.Millisecond))
+	tap.MarkCaptured(loopBase.Add(250 * time.Millisecond))
 	if _, err := tap.Write(pcmBytes(4000, 0)); err != nil {
 		t.Fatal(err)
 	}
@@ -549,14 +588,14 @@ func TestTapOpenAfterOpenFromDropsNothing(t *testing.T) {
 	}
 }
 
-// TestTapTimesABufferWithNoReadMarkByItsWrite fails if a buffer written with
-// no read mark (MarkRead) takes the mark of the buffer before it, and not
-// the time it was written.
-func TestTapTimesABufferWithNoReadMarkByItsWrite(t *testing.T) {
+// TestTapTimesABufferWithNoMarkByItsWrite fails if a buffer written with no
+// mark (MarkCaptured) takes the mark of the buffer before it, and not the
+// time it was written.
+func TestTapTimesABufferWithNoMarkByItsWrite(t *testing.T) {
 	runParallel(t)
 	clock := fakeclock.New(t, loopBase)
 	tap := NewTapOn(clock)
-	tap.MarkRead(loopBase)
+	tap.MarkCaptured(loopBase)
 	if _, err := tap.Write(pcmBytes(4000, 0)); err != nil {
 		t.Fatal(err)
 	}

@@ -413,11 +413,11 @@ func TestTheTapsDropsAreLogged(t *testing.T) {
 	t.Cleanup(release)
 	r.hear("Wispr, and when does it ship?", true)
 	// Room audio said after the wake word, more than the tap holds for a
-	// stream nobody reads: each 250 ms buffer read now. (writeTap would time
+	// stream nobody reads: each 250 ms buffer captured now. (writeTap would time
 	// most of it before the wake word, and the stream would drop that part
 	// instead of queueing it.)
 	for range 2 * tapQueue {
-		r.tap.MarkRead(r.clock.Now())
+		r.tap.MarkCaptured(r.clock.Now())
 		if _, err := r.tap.Write(pcmBytes(TapRate/4, 2000)); err != nil {
 			t.Fatal(err)
 		}

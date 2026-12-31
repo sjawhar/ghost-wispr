@@ -33,6 +33,26 @@ var ErrMicStillReading = errors.New("microphone still reading: its capture strea
 // errMicClosed is what Stream returns when Close ends it.
 var errMicClosed = errors.New("microphone closed")
 
+// CaptureTimedWriter is a writer that takes, with each buffer, when the
+// buffer's last frame was captured: Mic.Stream gives each buffer so, and a
+// writer that passes buffers on passes the time on with them (WriteCaptured).
+// That time is when the audio was captured, not when Stream read it: after a
+// hold of the writer the capture stream holds several buffers, which Stream
+// reads back to back, though each was captured a buffer's length after the
+// one before.
+type CaptureTimedWriter interface {
+	WriteCaptured(p []byte, captured time.Time) (int, error)
+}
+
+// WriteCaptured writes p, whose last frame was captured at captured, to w:
+// with that time when w takes it (CaptureTimedWriter), else plainly.
+func WriteCaptured(w io.Writer, p []byte, captured time.Time) (int, error) {
+	if timed, ok := w.(CaptureTimedWriter); ok {
+		return timed.WriteCaptured(p, captured)
+	}
+	return w.Write(p)
+}
+
 // inputStream is the part of a PortAudio capture stream a Mic uses.
 type inputStream interface {
 	Start() error
@@ -226,7 +246,13 @@ func (m *Mic) Reopen() error {
 // PortAudio call waiting. Each PortAudio call holds pa and runs only while
 // Close has not begun, so once Close has closed the stream, Stream makes no
 // call on it: it returns errMicClosed at its next step, a write of its audio
-// included once that returns.
+// included once that returns. Each buffer goes with when its last frame was
+// captured to a writer that takes that (CaptureTimedWriter): when the capture
+// stream told how many frames it held, less the frames it held after that
+// buffer's last, which it captured later. So a buffer that waited in the
+// capture stream, as each does while a write of the one before holds Stream
+// up, is timed by its capture, not by its read, and no buffer is timed later
+// than its read.
 func (m *Mic) Stream(w io.Writer) error {
 	if m == nil {
 		return fmt.Errorf("microphone stream unavailable")
@@ -251,8 +277,12 @@ func (m *Mic) Stream(w io.Writer) error {
 		close(reading)
 	}()
 
+	// captured is when the last frame read was captured.
+	var captured time.Time
 	// read makes one PortAudio step under pa: it reports how many frames it
 	// read into the buffer from filled on, and false once Close has begun.
+	// It sets captured for the last frame it reads: the frames the stream
+	// still holds after it were captured after it, one each 1/sampleRate s.
 	read := func(filled int) (int, bool, error) {
 		select {
 		case pa <- struct{}{}:
@@ -269,8 +299,10 @@ func (m *Mic) Stream(w io.Writer) error {
 		if err != nil || available == 0 {
 			return 0, true, err
 		}
+		asked := time.Now()
 		n := min(available, len(m.buf)-filled)
 		m.window = m.buf[filled : filled+n]
+		captured = asked.Add(-m.framesDuration(available - n))
 		return n, true, stream.Read()
 	}
 
@@ -302,10 +334,18 @@ func (m *Mic) Stream(w io.Writer) error {
 		for i, sample := range m.buf {
 			binary.LittleEndian.PutUint16(out[2*i:], uint16(sample))
 		}
-		if _, err := w.Write(out); err != nil {
+		if _, err := WriteCaptured(w, out, captured); err != nil {
 			return err
 		}
 	}
+}
+
+// framesDuration is how long n frames at the mic's sample rate last.
+func (m *Mic) framesDuration(n int) time.Duration {
+	if m.sampleRate <= 0 {
+		return 0
+	}
+	return time.Duration(n) * time.Second / time.Duration(m.sampleRate)
 }
 
 // IsOpen reports whether the mic holds an open capture stream, and with it the

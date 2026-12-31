@@ -33,11 +33,11 @@ type AsyncSender struct {
 	queued atomic.Int64
 	// watcher is dst when it counts this queue (ResilientClient), else nil.
 	watcher sendQueueWatcher
-	// readAt is when the microphone read the buffer the next Write takes
-	// (MarkRead); hasRead says it is set. Guarded by readMu.
-	readMu  sync.Mutex
-	readAt  time.Time
-	hasRead bool
+	// capturedAt is when the buffer the next Write takes was captured
+	// (MarkCaptured); marked says it is set. Guarded by markMu.
+	markMu     sync.Mutex
+	capturedAt time.Time
+	marked     bool
 }
 
 // sendQueueWatcher is a destination that counts, in its stream's clock, the
@@ -88,27 +88,28 @@ func NewAsyncSender(ctx context.Context, dst interface {
 	return s
 }
 
-// MarkRead marks at as when the microphone read the buffer the next Write
-// takes. The mic loop marks each buffer as it reads it, before checks that
-// can hold it back, such as the read of the light; a Write with no mark
-// takes its own time.
-func (s *AsyncSender) MarkRead(at time.Time) {
-	s.readMu.Lock()
-	defer s.readMu.Unlock()
-	s.readAt, s.hasRead = at, true
+// MarkCaptured marks at as when the buffer the next Write takes was
+// captured. The mic loop marks each buffer as it comes, before checks that
+// can hold it back, such as the read of the light, with when its last frame
+// was captured, or, from a microphone that does not say, when it was read; a
+// Write with no mark takes its own time.
+func (s *AsyncSender) MarkCaptured(at time.Time) {
+	s.markMu.Lock()
+	defer s.markMu.Unlock()
+	s.capturedAt, s.marked = at, true
 }
 
 // Write queues a copy of p and never blocks. It stamps p for the destination
-// as captured when the microphone read it (MarkRead), before it hands p on,
-// so no result for p's words is timed from an earlier stamp
+// as captured when its mark says (MarkCaptured), before it hands p on, so no
+// result for p's words is timed from an earlier stamp
 // (ResilientClient.CapturedAt).
 func (s *AsyncSender) Write(p []byte) (int, error) {
 	at := time.Now()
-	s.readMu.Lock()
-	if s.hasRead {
-		at, s.hasRead = s.readAt, false
+	s.markMu.Lock()
+	if s.marked {
+		at, s.marked = s.capturedAt, false
 	}
-	s.readMu.Unlock()
+	s.markMu.Unlock()
 	n := int64(len(p))
 	select {
 	case i := <-s.free:

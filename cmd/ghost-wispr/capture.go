@@ -1284,12 +1284,21 @@ type gateStampedWriter interface {
 // errClosedSinceMicOpen. Some of that audio, and whatever the microphone still
 // holds, may have been captured with the light off or during the pause, so
 // the mic loop closes the microphone and opens it again under a new red
-// confirmation.
-func (w *gatedWriter) Write(p []byte) (int, error) {
-	// The microphone read p just now: its time, before the light's read can
-	// hold p back, times p's words for the voice.
-	if m, ok := w.dst.(readMarker); ok {
-		m.markRead(time.Now())
+// confirmation. p is timed as captured when the microphone read it: Write is
+// WriteCaptured for a microphone that does not say when it captured p.
+func (w *gatedWriter) Write(p []byte) (int, error) { return w.WriteCaptured(p, time.Time{}) }
+
+// WriteCaptured is Write for p, whose last frame the microphone captured at
+// captured (audio.Mic.Stream), or zero when it does not say. That time, marked
+// before the light's read can hold p back, times p's words and p's audio for
+// the voice (captureMarker). A zero time, and a time later than now, take
+// now, when the microphone read p: no buffer is timed after its read.
+func (w *gatedWriter) WriteCaptured(p []byte, captured time.Time) (int, error) {
+	if m, ok := w.dst.(captureMarker); ok {
+		if now := time.Now(); captured.IsZero() || captured.After(now) {
+			captured = now
+		}
+		m.markCaptured(captured)
 	}
 	g := w.gate
 	g.mu.Lock()

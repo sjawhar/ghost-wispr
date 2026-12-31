@@ -164,7 +164,7 @@ func TestTheVoiceHearsNothingFromBeforeAWakeWordTheTapGetsLate(t *testing.T) {
 	// The buffers the microphone read meanwhile reach the tap now: 150 ms
 	// from before the wake word, then 600 ms from it on.
 	late := func(after time.Duration, pcm ...[]byte) {
-		r.tap.MarkRead(read.Add(after))
+		r.tap.MarkCaptured(read.Add(after))
 		if _, err := r.tap.Write(slices.Concat(pcm...)); err != nil {
 			t.Fatal(err)
 		}
@@ -199,7 +199,7 @@ func TestTheVoiceHearsNothingFromBeforeTheWakeWordAcrossAGapInCapture(t *testing
 			said := r.clock.Now()
 			r.writeTap(TapRate, 10000) // before the wake word, which starts at said
 			write := func(read time.Duration) {
-				r.tap.MarkRead(said.Add(read))
+				r.tap.MarkCaptured(said.Add(read))
 				if _, err := r.tap.Write(pcmBytes(TapRate/4, 20000)); err != nil {
 					t.Fatal(err)
 				}

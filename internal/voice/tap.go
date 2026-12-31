@@ -50,15 +50,15 @@ type Tap struct {
 	// ring holds the last tapRing of audio at TapRate; n samples of it are
 	// valid, the newest ending at pos. written counts the samples written
 	// since the ring was last emptied; spans times each buffer that still
-	// has samples in the ring, oldest first, by when the microphone read it
-	// (MarkRead), or else when it was written. readAt is that mark for the
-	// next Write, zero when it has none.
-	ring    []int16
-	pos     int
-	n       int
-	written int64
-	spans   []tapSpan
-	readAt  time.Time
+	// has samples in the ring, oldest first, by when its last frame was
+	// captured (MarkCaptured), or else when it was written. capturedAt is
+	// that mark for the next Write, zero when it has none.
+	ring       []int16
+	pos        int
+	n          int
+	written    int64
+	spans      []tapSpan
+	capturedAt time.Time
 	// from is when the open stream begins while the ring has no audio since
 	// it (OpenFrom): each buffer written drops its part from before from,
 	// until one holds audio since it. Zero otherwise.
@@ -100,13 +100,15 @@ func (t *Tap) SetRate(rate int) {
 	}
 }
 
-// MarkRead marks at as when the microphone read the buffer the next Write
-// takes, which the light's read and the recording's write can hold back
-// (transcribe.AsyncSender.MarkRead marks the same for the live transcription).
-func (t *Tap) MarkRead(at time.Time) {
+// MarkCaptured marks at as when the last frame of the buffer the next Write
+// takes was captured, or, from a microphone that does not say, when the
+// microphone read it. The light's read and the recording's write can hold
+// that Write back (transcribe.AsyncSender.MarkCaptured marks the same for
+// the live transcription).
+func (t *Tap) MarkCaptured(at time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.readAt = at
+	t.capturedAt = at
 }
 
 // Write takes one microphone buffer of PCM16 LE mono. It always reports the
@@ -118,8 +120,8 @@ func (t *Tap) Write(p []byte) (int, error) {
 	if samples == 0 {
 		return len(p), nil
 	}
-	at := cmp.Or(t.readAt, t.clock.Now())
-	t.readAt = time.Time{}
+	at := cmp.Or(t.capturedAt, t.clock.Now())
+	t.capturedAt = time.Time{}
 	begin := t.written
 	open := t.out != nil
 	queued := len(t.pending)
@@ -262,7 +264,7 @@ func (t *Tap) Open(replay time.Duration) <-chan audio.Frame {
 }
 
 // OpenFrom is Open with the audio captured since from: no sample of the stream
-// is older. It times each buffer by the microphone's read of it, as the live
+// is older. It times each buffer by its mark (MarkCaptured), as the live
 // transcription times the words of the buffer (transcribe.ResilientClient.
 // CapturedAt), not by counting back from now: the ring's newest audio is older
 // than now, by the part of a buffer that the microphone still fills or by more
@@ -285,29 +287,31 @@ func (t *Tap) OpenFrom(from time.Time) <-chan audio.Frame {
 }
 
 // onItsWayLocked reports whether from may be in the buffer the microphone
-// read last, when that buffer has its read mark (MarkRead) and is not in the
+// read last, when that buffer has its mark (MarkCaptured) and is not in the
 // ring yet: the microphone loop gives it to the live transcription before
 // the tap, so its words can wake the voice first. It takes that buffer to be
-// as long as the ring's newest. When the buffer before it was read late, the
-// two overlap by their read times, and from can be in both; the newer is the
+// as long as the ring's newest. When the two overlap in time, as buffers
+// marked by their reads do when the one before was read late (a microphone
+// that does not give capture times), from can be in both; the newer is the
 // one to start in, as in sinceLocked.
 func (t *Tap) onItsWayLocked(from time.Time) bool {
-	if t.readAt.IsZero() || len(t.spans) == 0 {
+	if t.capturedAt.IsZero() || len(t.spans) == 0 {
 		return false
 	}
 	last := t.spans[len(t.spans)-1]
-	return !from.Before(t.readAt.Add(-samplesDuration(int(last.end - last.begin))))
+	return !from.Before(t.capturedAt.Add(-samplesDuration(int(last.end - last.begin))))
 }
 
 // sinceLocked is how many of the ring's newest samples were captured at from
 // or later. It walks back from the newest buffer and stops in the first that
-// begins at from or before it, by the buffer's own read time. The live
-// transcription times a word in the same buffer by the same read, so when the
-// ring holds the buffer with the word at from (OpenFrom checks the buffer on
-// its way first), that buffer begins at from or before it, and the walk stops
-// there or in a later buffer: no sample from before from comes in. Reads that
-// came so close together that their buffers' times overlap can make it stop
-// later, and leave out audio from after from.
+// begins at from or before it, by the buffer's own mark (MarkCaptured). The
+// live transcription times a word in the same buffer by the same mark, so
+// when the ring holds the buffer with the word at from (OpenFrom checks the
+// buffer on its way first), that buffer begins at from or before it, and the
+// walk stops there or in a later buffer: no sample from before from comes in.
+// Buffers whose times overlap, as those marked by reads that came close
+// together do (a microphone that does not give capture times, after a hold),
+// can make it stop later, and leave out audio from after from.
 func (t *Tap) sinceLocked(from time.Time) int {
 	start, cut := t.written, false
 	for i := len(t.spans) - 1; i >= 0; i-- {
@@ -414,7 +418,8 @@ func (t *Tap) clearLocked() {
 }
 
 // tapSpan is one buffer written to the ring: its samples are begin to end of
-// the ring's count written (Tap.written), and the microphone read it at at.
+// the ring's count written (Tap.written), and its last frame was captured at
+// at (MarkCaptured).
 type tapSpan struct {
 	begin, end int64
 	at         time.Time
