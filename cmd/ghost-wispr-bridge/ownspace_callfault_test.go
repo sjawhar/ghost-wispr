@@ -18,10 +18,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"cloud.google.com/go/compute/metadata"
+	"golang.org/x/oauth2"
 	"google.golang.org/api/option"
 
 	"github.com/sjawhar/ghost-wispr/internal/memnet"
@@ -139,7 +139,7 @@ func (g *ownSpaceGoogle) reach(meet *ownSpaceMeet, redis *ownSpaceRedis) googleR
 		r.meetBase = meet.url
 	}
 	if redis != nil {
-		r.redis, r.redisDial = "redis", redis.ln.Dial
+		r.redis, r.redisDial = "redis:6379", dialOnly(redis.ln, "redis:6379")
 	}
 	return r
 }
@@ -328,8 +328,14 @@ type ownSpaceRedis struct {
 
 func newOwnSpaceRedis(t *testing.T) *ownSpaceRedis {
 	t.Helper()
-	ln := memnet.Listen()
-	r := &ownSpaceRedis{ln: ln, data: map[string]string{}}
+	r := &ownSpaceRedis{ln: memnet.Listen(), data: map[string]string{}}
+	r.serveOn(t, r.ln)
+	return r
+}
+
+// serveOn answers on ln until the test ends.
+func (r *ownSpaceRedis) serveOn(t *testing.T, ln net.Listener) {
+	t.Helper()
 	t.Cleanup(func() { _ = ln.Close() })
 	go func() {
 		for {
@@ -340,7 +346,6 @@ func newOwnSpaceRedis(t *testing.T) *ownSpaceRedis {
 			go r.serve(conn)
 		}
 	}()
-	return r
 }
 
 // TestAReadOfTheTestBridgesMetadataEndsAfter10s holds that metadataAt's client
@@ -348,15 +353,13 @@ func newOwnSpaceRedis(t *testing.T) *ownSpaceRedis {
 // The library then tries again, so the test times the first request.
 func TestAReadOfTheTestBridgesMetadataEndsAfter10s(t *testing.T) {
 	var took []time.Duration
-	old := http.DefaultTransport
-	http.DefaultTransport = watchRoundTrip(func(r *http.Request) (*http.Response, error) {
+	useDefaultTransport(t, watchRoundTrip(func(r *http.Request) (*http.Response, error) {
 		began := time.Now()
 		resp, err := noAnswer(r)
 		took = append(took, time.Since(began))
 		return resp, err
-	})
-	t.Cleanup(func() { http.DefaultTransport = old })
-	synctest.Test(t, func(t *testing.T) {
+	}))
+	bubble(t, func(t *testing.T) {
 		// The test's own end, for a client with no limit.
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
@@ -366,6 +369,19 @@ func TestAReadOfTheTestBridgesMetadataEndsAfter10s(t *testing.T) {
 		if len(took) == 0 || took[0] != 10*time.Second {
 			t.Fatalf("the requests ended after %v, want 10s for the first", took)
 		}
+	})
+}
+
+// TestARequestToMeetEndsAfter15s holds that the test bridge gives a request
+// that Meet never answers 15 s, no more and no less.
+func TestARequestToMeetEndsAfter15s(t *testing.T) {
+	bubble(t, func(t *testing.T) {
+		c := newMeetClient("http://meet.invalid", oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "token"}))
+		c.http.Transport.(*oauth2.Transport).Base = watchRoundTrip(noAnswer)
+		clockLimit(t, 15*time.Second, func(ctx context.Context) error {
+			_, err := c.space(ctx, ownSpaceName)
+			return err
+		})
 	})
 }
 
@@ -394,6 +410,23 @@ func TestACommandToRedisEndsAfter5s(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestTheTestBridgeReachesRedisOnASocketWithTheNetworksDial holds the shipped
+// wiring (googleReach): with no dial of its own, a command goes to Redis's
+// address through the network. A stop of the host cannot fail this test: it
+// measures no time, and it sends the command again until an answer comes.
+func TestTheTestBridgeReachesRedisOnASocketWithTheNetworksDial(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Redis's listener: %v", err)
+	}
+	r := &ownSpaceRedis{data: map[string]string{"key": "value"}}
+	r.serveOn(t, ln)
+	clockWaitFor(t, func() bool {
+		v, found, err := redisStore{addr: ln.Addr().String()}.get(t.Context(), "key")
+		return err == nil && found && v == "value"
+	}, "Redis's answer on a socket")
 }
 
 func (r *ownSpaceRedis) serve(conn net.Conn) {

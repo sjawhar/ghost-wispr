@@ -37,7 +37,7 @@ func newFakeClock(now time.Time) *fakeClock { return &fakeClock{now: now} }
 func clockLimit(t *testing.T, limit time.Duration, call func(ctx context.Context) error) {
 	t.Helper()
 	// The test's own end, for a call with no limit.
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), limit+time.Minute)
 	defer cancel()
 	began := time.Now()
 	err := call(ctx)
@@ -213,7 +213,7 @@ func clockDo(t testing.TB, limit time.Duration, do func(), format string, args .
 func clockStops(t testing.TB) (longest func() time.Duration) {
 	quit, most := make(chan struct{}), make(chan time.Duration, 1)
 	go func() {
-		last, longest := time.Now(), time.Duration(0)
+		last, top := time.Now(), time.Duration(0)
 		for running := true; running; {
 			select {
 			case <-quit:
@@ -223,9 +223,9 @@ func clockStops(t testing.TB) (longest func() time.Duration) {
 			case <-time.After(5 * time.Millisecond):
 			}
 			now := time.Now()
-			last, longest = now, max(longest, now.Sub(last))
+			last, top = now, max(top, now.Sub(last))
 		}
-		most <- longest
+		most <- top
 	}()
 	return func() time.Duration {
 		close(quit)

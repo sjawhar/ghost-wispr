@@ -14,8 +14,8 @@ import (
 	"net/url"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/memnet"
@@ -191,7 +191,7 @@ func (c mainAheadConn) Read(p []byte) (int, error) { return c.r.Read(p) }
 // logger, the process's stderr, and the line holds no client address or
 // error text.
 func TestAServerFailureIsOneMarkedLine(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		stderr := botLifeStderr(t)
 		logs := &botLogs{}
 		certPEM, keyFile, _ := audiosocketCert(t)
@@ -279,7 +279,7 @@ func mainServeOn(t *testing.T, ln net.Listener, serve func(ctx context.Context, 
 // internal/memnet with a client of its own: the stop's time is the bubble's
 // clock, which no stop of the host moves.
 func TestTheWebhookServerStopsWithTheService(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		logs := &botLogs{}
 		log := newLogger(logs, "bridge", slog.LevelDebug)
 		r, err := newWebhookReceiver(webhookTestSecret, make(chan webhookEvent), log) // nobody takes a webhook
@@ -329,13 +329,51 @@ func TestTheWebhookServerStopsWithTheService(t *testing.T) {
 	})
 }
 
+// TestAServerWhoseRequestNeverEndsIsGivenUpAfter5s holds that a request that
+// goes on after the service's context ended holds up the server's stop for 5 s,
+// no more and no less, and that a marked line names the server that was given
+// up.
+func TestAServerWhoseRequestNeverEndsIsGivenUpAfter5s(t *testing.T) {
+	bubble(t, func(t *testing.T) {
+		logs := &botLogs{}
+		log := newLogger(logs, "bridge", slog.LevelDebug)
+		began, over := make(chan struct{}), make(chan struct{})
+		endless := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			close(began)
+			<-over
+		})
+		ln := memnet.Listen()
+		_, stop := mainServeOn(t, ln, func(ctx context.Context, ln net.Listener) error { return serveWebhooks(ctx, ln, endless, log) })
+		conn, err := ln.Dial(t.Context(), "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		end := sync.OnceFunc(func() {
+			_ = conn.Close()
+			close(over)
+		})
+		defer end()
+		if _, err := io.WriteString(conn, "POST "+webhookPath+" HTTP/1.1\r\nHost: bridge\r\nContent-Length: 0\r\n\r\n"); err != nil {
+			t.Fatalf("send the request that never ends: %v", err)
+		}
+		clockRecv(t, began, clockWaitLimit, "the request that never ends")
+		defer time.AfterFunc(clockWaitLimit-time.Second, end).Stop() // the end of a stop with no limit, before mainServeOn's
+		if took := stop(); took != 5*time.Second {
+			t.Fatalf("the server with a request that never ends took %v to stop, want 5s", took)
+		}
+		if got := logs.String(); !strings.Contains(got, `"message":"SERVER-SHUTDOWN-FAILED"`) || !strings.Contains(got, `"server":"webhook"`) {
+			t.Fatalf("log = %q, want the webhook server's SERVER-SHUTDOWN-FAILED line", got)
+		}
+	})
+}
+
 // C9: each of the bridge's HTTP servers is made by newServer, so net/http's
 // own reports are marked lines that name the server and the report's kind
 // alone. A handler's panic on the webhook server is one such line and
 // nothing on stderr; the health server's report of a handshake holds no
 // client address.
 func TestEachServerWritesOnlyMarkedLines(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		const sentinel = "zebra-sentinel-3301"
 		stderr := botLifeStderr(t)
 		logs := &botLogs{}
@@ -435,7 +473,7 @@ func TestEachServerGivesAClient10sForAHeader(t *testing.T) {
 }
 
 func TestHealthzAnswers200(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		server := memHTTP(t, healthHandler().ServeHTTP)
 		resp, err := http.Get(server + "/healthz")
 		if err != nil {

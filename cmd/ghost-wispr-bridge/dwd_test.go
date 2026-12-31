@@ -15,7 +15,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"cloud.google.com/go/compute/metadata"
@@ -100,7 +99,7 @@ func (g *dwdGoogle) RoundTrip(r *http.Request) (*http.Response, error) {
 
 func TestTheCalendarSignsInAsTheBotUserThroughTheInstancesOwnAccount(t *testing.T) {
 	t.Setenv("GCE_METADATA_HOST", "")
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		google := &dwdGoogle{}
 		var authorization []string
 		cal := memHTTP(t, func(w http.ResponseWriter, r *http.Request) {
@@ -224,7 +223,7 @@ func TestGoogleSDKLoggingChild(t *testing.T) {
 		}
 	}
 	t.Setenv("GCE_METADATA_HOST", "")
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		google := &dwdGoogle{}
 		cal := memHTTP(t, func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")

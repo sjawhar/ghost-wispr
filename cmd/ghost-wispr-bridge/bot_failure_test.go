@@ -5,7 +5,6 @@ import (
 	"errors"
 	"strings"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/calendar"
@@ -82,7 +81,7 @@ func (a *stalledPollAttendee) Leave(context.Context, string) error {
 // every goroutine waits: the ten seconds are measured on it, so a host that
 // stops the process cannot reach them.
 func TestChatCheckLeaveIsNotDelayedByAStalledPoll(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		h, _ := joinOneBot(t)
 		b := h.b
 		now := time.Now()
@@ -240,5 +239,24 @@ func TestDeleteDataComesBy60sWhenTheDoneWriteFails(t *testing.T) {
 		if deletes := h.api.callsOf("DeleteData"); len(deletes) != 1 || deletes[0].ID != "bot_1" {
 			t.Fatalf("DeleteData calls %+v by 60 s after the start, want bot_1's", deletes)
 		}
+	})
+}
+
+// TestDeleteDataIsTriedFor10Minutes holds that the bridge tries delete_data for
+// 10 minutes, no more and no less, when Attendee answers none of its tries.
+func TestDeleteDataIsTriedFor10Minutes(t *testing.T) {
+	bubble(t, func(t *testing.T) {
+		h, id := joinOneBot(t)
+		c := newAttendeeClient("http://attendee.invalid", attendeeTestKey)
+		c.http.Transport = watchRoundTrip(noAnswer)
+		h.b.api = c
+		clockLimit(t, 10*time.Minute, func(ctx context.Context) error {
+			h.b.deleteData(ctx, id)
+			h.b.bg.Wait()
+			if n := botFailureLines(t, h, "DELETE-DATA-FAILED bot="+id); n != 1 {
+				t.Errorf("DELETE-DATA-FAILED lines = %d, want 1", n)
+			}
+			return errors.New("the data is not deleted")
+		})
 	})
 }

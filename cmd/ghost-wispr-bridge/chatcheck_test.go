@@ -2,13 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
-	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -261,81 +261,100 @@ func (a *chatcheckAttendee) Bot(ctx context.Context, id string) (bot, error) {
 // loop is back at its tick at once, or within recordLimit of a write.
 func TestAFailedChatCheckLeavesWithin10sWhileACallStalls(t *testing.T) {
 	for _, stalled := range []string{"a calendar read", "a poll of the bot", "a write of the leave's reason"} {
-		t.Run(stalled, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				clk := newFakeClock(botT0)
-				stall := &chatcheckStall{clock: clk}
-				api := &chatcheckAttendee{fakeAttendee: newFakeAttendee(clk)}
-				cal := &chatcheckCalendar{fakeCalendar: newFakeCalendar(clk, botCalEvent("ev1", botT0.Add(2*time.Minute), botT0.Add(32*time.Minute)))}
-				switch stalled {
-				case "a calendar read":
-					cal.stall = stall
-				case "a poll of the bot":
-					api.stall = stall
-				default:
-					cal.writes = stall
+		runInBubble(t, stalled, func(t *testing.T) {
+			clk := newFakeClock(botT0)
+			stall := &chatcheckStall{clock: clk}
+			api := &chatcheckAttendee{fakeAttendee: newFakeAttendee(clk)}
+			cal := &chatcheckCalendar{fakeCalendar: newFakeCalendar(clk, botCalEvent("ev1", botT0.Add(2*time.Minute), botT0.Add(32*time.Minute)))}
+			switch stalled {
+			case "a calendar read":
+				cal.stall = stall
+			case "a poll of the bot":
+				api.stall = stall
+			default:
+				cal.writes = stall
+			}
+			link := newFakeLink()
+			webhooks := make(chan webhookEvent)
+			deps := bridgeDeps{API: api, Link: link, Calendar: cal, Clock: clk, Log: newLogger(io.Discard, "bridge", slog.LevelDebug),
+				Webhooks: webhooks, Sockets: &botSockets{}}
+			ctx, cancel := context.WithCancel(t.Context())
+			ran := make(chan error, 1)
+			go func() { ran <- runBridge(ctx, botSettingsForTest(), deps) }()
+			defer func() {
+				cancel()
+				if err := <-ran; err != nil {
+					t.Errorf("runBridge: %v", err)
 				}
-				link := newFakeLink()
-				webhooks := make(chan webhookEvent)
-				deps := bridgeDeps{API: api, Link: link, Calendar: cal, Clock: clk, Log: newLogger(io.Discard, "bridge", slog.LevelDebug),
-					Webhooks: webhooks, Sockets: &botSockets{}}
-				ctx, cancel := context.WithCancel(t.Context())
-				ran := make(chan error, 1)
-				go func() { ran <- runBridge(ctx, botSettingsForTest(), deps) }()
-				defer func() {
-					cancel()
-					if err := <-ran; err != nil {
-						t.Errorf("runBridge: %v", err)
-					}
-				}()
-				held := 100 * time.Millisecond // the test looks every millisecond
-				if cal.writes != nil {
-					held += recordLimit
-				}
-				// step moves the clock one tick once the loop waits for it.
-				step := func() {
-					from := time.Now()
-					clk.BlockUntil(t, 1)
-					if d := time.Since(from); d > held {
-						t.Fatalf("%s held the loop %v, want at most %v", stalled, d, held)
-					}
-					clk.Advance(tickEvery)
-				}
-
-				link.recv <- *link.set(true, botPiHello(botTexts()))
-				clockWaitFor(t, func() bool { return len(api.callsOf("CreateBot")) == 1 }, "the bot's creation")
-				id := api.callsOf("CreateBot")[0].ID
-				for range 5 {
-					step()
-				}
-				admitted := clk.Now()
-				api.setBot(id, "joined_recording", botEvent{Type: "joined_meeting", At: admitted})
-				webhooks <- webhookEvent{Trigger: "bot.state_change", BotID: id,
-					State: &stateChange{New: "joined_recording", Old: "joining", EventType: "joined_meeting"}}
-				clockWaitFor(t, func() bool { return len(api.callsOf("Chat")) == 1 }, "the consent notice")
-				stall.set(true)
-				for clk.Now().Before(admitted.Add(41 * time.Second)) {
-					step()
-				}
+			}()
+			held := 100 * time.Millisecond // the test looks every millisecond
+			if cal.writes != nil {
+				held += recordLimit
+			}
+			// step moves the clock one tick once the loop waits for it.
+			step := func() {
+				from := time.Now()
 				clk.BlockUntil(t, 1)
+				if d := time.Since(from); d > held {
+					t.Fatalf("%s held the loop %v, want at most %v", stalled, d, held)
+				}
+				clk.Advance(tickEvery)
+			}
 
-				at, ok := stall.first()
-				switch {
-				case cal.writes != nil && (!ok || at.After(admitted.Add(chatCheckWindow))):
-					t.Fatalf("the stalled write began at %v (made %v), want one at the check's deadline %v", at, ok, admitted.Add(chatCheckWindow))
-				case cal.writes == nil && (!ok || !at.Before(admitted.Add(chatCheckWindow))):
-					t.Fatalf("the stalled call began at %v (made %v), want one before the check's deadline %v", at, ok, admitted.Add(chatCheckWindow))
-				}
-				leaves := api.callsOf("Leave")
-				if len(leaves) != 1 {
-					t.Fatalf("Leave calls by 41 s after the admission = %d, want 1", len(leaves))
-				}
-				if d := leaves[0].At.Sub(admitted); d < 30*time.Second || d > 40*time.Second {
-					t.Fatalf("the bot left %v after the admission, want 30 to 40 s", d)
-				}
-			})
+			link.recv <- *link.set(true, botPiHello(botTexts()))
+			clockWaitFor(t, func() bool { return len(api.callsOf("CreateBot")) == 1 }, "the bot's creation")
+			id := api.callsOf("CreateBot")[0].ID
+			for range 5 {
+				step()
+			}
+			admitted := clk.Now()
+			api.setBot(id, "joined_recording", botEvent{Type: "joined_meeting", At: admitted})
+			webhooks <- webhookEvent{Trigger: "bot.state_change", BotID: id,
+				State: &stateChange{New: "joined_recording", Old: "joining", EventType: "joined_meeting"}}
+			clockWaitFor(t, func() bool { return len(api.callsOf("Chat")) == 1 }, "the consent notice")
+			stall.set(true)
+			for clk.Now().Before(admitted.Add(41 * time.Second)) {
+				step()
+			}
+			clk.BlockUntil(t, 1)
+
+			at, ok := stall.first()
+			switch {
+			case cal.writes != nil && (!ok || at.After(admitted.Add(chatCheckWindow))):
+				t.Fatalf("the stalled write began at %v (made %v), want one at the check's deadline %v", at, ok, admitted.Add(chatCheckWindow))
+			case cal.writes == nil && (!ok || !at.Before(admitted.Add(chatCheckWindow))):
+				t.Fatalf("the stalled call began at %v (made %v), want one before the check's deadline %v", at, ok, admitted.Add(chatCheckWindow))
+			}
+			leaves := api.callsOf("Leave")
+			if len(leaves) != 1 {
+				t.Fatalf("Leave calls by 41 s after the admission = %d, want 1", len(leaves))
+			}
+			if d := leaves[0].At.Sub(admitted); d < 30*time.Second || d > 40*time.Second {
+				t.Fatalf("the bot left %v after the admission, want 30 to 40 s", d)
+			}
 		})
 	}
+}
+
+// TestTheWriteOfALeavesReasonHoldsTheLoopFor2s holds that a calendar that
+// never answers the write of a leave's reason holds the bridge's loop for 2 s,
+// no more and no less. The leave itself may wait 10 s for its record
+// (leaveRecordWait), so it is the write's own limit that ends it here.
+func TestTheWriteOfALeavesReasonHoldsTheLoopFor2s(t *testing.T) {
+	bubble(t, func(t *testing.T) {
+		h, _ := joinOneBot(t)
+		h.b.cal = &chatcheckCalendar{fakeCalendar: h.cal, writes: &chatcheckStall{on: true, clock: h.clk}}
+		clockLimit(t, 2*time.Second, func(ctx context.Context) error {
+			h.b.leave(ctx, calendar.EndLeaveRule)
+			if n := botFailureLines(t, h, "PENDING-WRITE-FAILED event=ev1"); n != 1 {
+				t.Errorf("PENDING-WRITE-FAILED lines = %d, want 1", n)
+			}
+			return errors.New("the reason is not on record")
+		})
+		if n := len(h.api.callsOf("Leave")); n != 0 {
+			t.Fatalf("Leave calls = %d before the reason is on record, want 0", n)
+		}
+	})
 }
 
 // R2: the echo counts only from the consent notice's post to 30 s after the

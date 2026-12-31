@@ -27,7 +27,7 @@ import (
 // to that bot. The call's socket still takes its own bot, and neither path
 // takes the other's secret.
 func TestTheMeasuringSocketTakesOnlyItsBotAndDropsTheMix(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		now := func() time.Time { return audiosocketNow }
 		in := make(chan audioIn, 16)
 		callSock := newAudioSocket([]byte(audiosocketKey), in, now)

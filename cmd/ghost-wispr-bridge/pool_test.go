@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"google.golang.org/api/option"
@@ -126,7 +125,7 @@ func startMemPoolServer(t *testing.T, count int64) (*fakePoolServer, []option.Cl
 	ln := memnet.Listen()
 	srv := &http.Server{Handler: http.HandlerFunc(f.serve), ReadHeaderTimeout: clockWaitLimit}
 	go func() { _ = srv.Serve(ln) }()
-	transport := &http.Transport{DialContext: ln.Dial}
+	transport := &http.Transport{DialContext: dialOnly(ln, "pool.test:80")}
 	t.Cleanup(func() {
 		transport.CloseIdleConnections()
 		_ = srv.Close()
@@ -285,7 +284,7 @@ func TestThePoolReadsTheDeniedPermissionFromGooglesError(t *testing.T) {
 }
 
 func TestThePoolCountIsReadFromTheWorkerPool(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		for _, want := range []int64{0, 1} {
 			_, pool := newMemPoolServer(t, want)
 			got, err := pool.Count(context.Background())

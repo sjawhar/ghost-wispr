@@ -21,7 +21,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -714,6 +713,38 @@ func TestTheMeasuringBotsWaitsHoldTheirTimeWhenTheClockMoves(t *testing.T) {
 	})
 }
 
+// TestTheMeasuringBotsDeletionGetsTwice10Minutes holds that the bridge reads the
+// measuring bot for 10 minutes for its end, and once it ended tries its
+// delete_data for 10 minutes, no more and no less each time. The reads are 5 s
+// apart, so the last one is at the 10 minutes.
+func TestTheMeasuringBotsDeletionGetsTwice10Minutes(t *testing.T) {
+	const id = "bot_9"
+	silent := newAttendeeClient("http://attendee.invalid", attendeeTestKey)
+	silent.http.Transport = watchRoundTrip(noAnswer)
+	inCall := newFakeAttendee(realClock{})
+	inCall.bots = append(inCall.bots, &bot{ID: id, State: "joined_recording"})
+	for _, tc := range []struct {
+		name, line string
+		api        attendeeAPI
+		ended      bool
+	}{
+		{"a bot that never ends", "DELETE-DATA-FAILED bot=" + id + " reason=not_ended", inCall, false},
+		{"a delete_data that gets no answer", "DELETE-DATA-FAILED bot=" + id, silent, true},
+	} {
+		runInBubble(t, tc.name, func(t *testing.T) {
+			logs := &botLogs{}
+			m := &measureBot{api: tc.api, clock: realClock{}, log: newLogger(logs, "bridge", slog.LevelDebug), done: tc.ended}
+			clockLimit(t, 10*time.Minute, func(ctx context.Context) error {
+				m.deleteWhenEnded(ctx, id)
+				if got, want := logs.messages(t), []string{tc.line}; !slices.Equal(got, want) {
+					t.Errorf("the measuring bot's deletion logged %q, want %q", got, want)
+				}
+				return errors.New("the data is not deleted")
+			})
+		})
+	}
+}
+
 // TestTheMeasuringBotKeepsTimeWhileEachStepBlocks holds measure_bot's timing
 // while one step of its call blocks (GPT-6.1 Sol's three readings of #229):
 // the join read, a bot read, a chat call, a send of its output, and a write
@@ -781,74 +812,70 @@ func TestTheMeasuringBotKeepsTimeWhileEachStepBlocks(t *testing.T) {
 			return api, out.entered
 		}, true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				clk := newFakeClock(t0)
-				api := newAPI(clk)
-				out := newMeasureOutput(clk)
-				from := t0.Add(tc.block)
-				end := from.Add(350 * time.Millisecond)
-				a, entered := tc.hold(t, api, out, from)
-				logs := &botLogs{}
-				m := measureUnit(a, out, clk, end, logs)
-				measureRun(t, func(ctx context.Context) { m.call(ctx, id, nonce, t0) })
+		runInBubble(t, tc.name, func(t *testing.T) {
+			clk := newFakeClock(t0)
+			api := newAPI(clk)
+			out := newMeasureOutput(clk)
+			from := t0.Add(tc.block)
+			end := from.Add(350 * time.Millisecond)
+			a, entered := tc.hold(t, api, out, from)
+			logs := &botLogs{}
+			m := measureUnit(a, out, clk, end, logs)
+			measureRun(t, func(ctx context.Context) { m.call(ctx, id, nonce, t0) })
 
-				for clk.Now().Before(from) {
-					clk.Advance(time.Second)
-					if clk.Now().Equal(seen) && from.After(seen) {
-						// The audio runs from the join read's return: hold the
-						// clock until then, so the slots start at seen.
-						clockWaitFor(t, func() bool {
-							return slices.ContainsFunc(logs.messages(t), func(m string) bool { return strings.HasPrefix(m, "MEASURE-BOT-JOINED bot="+id+" ") })
-						}, "the join read's return")
-					}
+			for clk.Now().Before(from) {
+				clk.Advance(time.Second)
+				if clk.Now().Equal(seen) && from.After(seen) {
+					// The audio runs from the join read's return: hold the
+					// clock until then, so the slots start at seen.
+					clockWaitFor(t, func() bool {
+						return slices.ContainsFunc(logs.messages(t), func(m string) bool { return strings.HasPrefix(m, "MEASURE-BOT-JOINED bot="+id+" ") })
+					}, "the join read's return")
 				}
-				select {
-				case <-entered:
-				case <-time.After(clockWaitLimit):
-					t.Fatalf("the step did not begin at %v", from)
-				}
-				clk.Advance(250 * time.Millisecond)
-				for clk.Now().Before(end) {
-					clk.Advance(50 * time.Millisecond)
-				}
-				leaveAt(t, api, end)
-				measureCheckSends(t, out.got(), seen, end, nil, nil, nil)
-				if _, _, dropped := measureOutputLine(t, logs, id); tc.drops && dropped == 0 {
-					t.Fatal("the output line counts no dropped chunk: the slot the blocked send overran was not dropped")
-				}
-			})
+			}
+			select {
+			case <-entered:
+			case <-time.After(clockWaitLimit):
+				t.Fatalf("the step did not begin at %v", from)
+			}
+			clk.Advance(250 * time.Millisecond)
+			for clk.Now().Before(end) {
+				clk.Advance(50 * time.Millisecond)
+			}
+			leaveAt(t, api, end)
+			measureCheckSends(t, out.got(), seen, end, nil, nil, nil)
+			if _, _, dropped := measureOutputLine(t, logs, id); tc.drops && dropped == 0 {
+				t.Fatal("the output line counts no dropped chunk: the slot the blocked send overran was not dropped")
+			}
 		})
 	}
 
-	t.Run("a write on its socket", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			clk := newFakeClock(t0)
-			api := newAPI(clk)
-			sock := newMeasureSocket([]byte(audiosocketKey), clk.Now)
-			sock.Register(nonce)
-			measurePipeBot(t, sock, measureSocketPath+audiosocketSecret2)
-			clockWaitFor(t, sock.Connected, "the connection of the bot that reads nothing")
-			spy := &measureSpy{botOutput: sock, entered: make(chan struct{})}
-			end := seen.Add(50 * time.Millisecond)
-			m := measureUnit(api, spy, clk, end, &botLogs{})
-			measureRun(t, func(ctx context.Context) { m.call(ctx, id, nonce, t0) })
+	runInBubble(t, "a write on its socket", func(t *testing.T) {
+		clk := newFakeClock(t0)
+		api := newAPI(clk)
+		sock := newMeasureSocket([]byte(audiosocketKey), clk.Now)
+		sock.Register(nonce)
+		measurePipeBot(t, sock, measureSocketPath+audiosocketSecret2)
+		clockWaitFor(t, sock.Connected, "the connection of the bot that reads nothing")
+		spy := &measureSpy{botOutput: sock, entered: make(chan struct{})}
+		end := seen.Add(50 * time.Millisecond)
+		m := measureUnit(api, spy, clk, end, &botLogs{})
+		measureRun(t, func(ctx context.Context) { m.call(ctx, id, nonce, t0) })
 
-			for clk.Now().Before(seen) {
-				clk.Advance(time.Second)
-			}
-			select {
-			case <-spy.entered:
-			case <-time.After(clockWaitLimit):
-				t.Fatal("no write began at the join read's return")
-			}
-			clk.Advance(end.Sub(clk.Now()))
-			leaveAt(t, api, end)
-			// The end time falls in the first slot, so that slot's write is
-			// bounded by the end time, not by the slot's end 50 ms later.
-			if by := spy.deadlines(); len(by) == 0 || !by[0].Equal(end) {
-				t.Fatalf("the writes' deadlines are %v, want the first at the end time %v", by, end)
-			}
-		})
+		for clk.Now().Before(seen) {
+			clk.Advance(time.Second)
+		}
+		select {
+		case <-spy.entered:
+		case <-time.After(clockWaitLimit):
+			t.Fatal("no write began at the join read's return")
+		}
+		clk.Advance(end.Sub(clk.Now()))
+		leaveAt(t, api, end)
+		// The end time falls in the first slot, so that slot's write is
+		// bounded by the end time, not by the slot's end 50 ms later.
+		if by := spy.deadlines(); len(by) == 0 || !by[0].Equal(end) {
+			t.Fatalf("the writes' deadlines are %v, want the first at the end time %v", by, end)
+		}
 	})
 }

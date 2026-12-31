@@ -189,7 +189,7 @@ func (p *probeTargets) call(ctx context.Context, token string) (int, error) {
 	if err == nil {
 		_ = conn.WriteControl(websocket.CloseMessage,
 			websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
-		_ = conn.Close()
+		closeSocket(conn)
 		return http.StatusSwitchingProtocols, nil
 	}
 	if resp != nil {

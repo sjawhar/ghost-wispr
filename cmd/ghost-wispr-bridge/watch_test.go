@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"cloud.google.com/go/compute/metadata"
@@ -258,7 +257,7 @@ func TestAFailedReadChangesNoCountAndLogsNoPass(t *testing.T) {
 }
 
 func TestThePassLogsTheCountTheNextStartAndEachEvent(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		cal := &watchCalendar{events: []calendar.Event{
 			watchEvent("early", "2026-12-01T13:00:00Z", "2026-12-01T14:00:00Z", true, 1),
 			watchEvent("b", "2026-12-01T17:00:00Z", "2026-12-01T17:30:00Z", false, 0),
@@ -305,7 +304,7 @@ func TestThePassLogsTheCountTheNextStartAndEachEvent(t *testing.T) {
 // with every event done. It fails if owed counts every done event, or misses
 // the one that owes.
 func TestThePassLogsTheDoneEventsThatOweAMessage(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		served := watchEvent("served", "2026-12-01T15:00:00Z", "2026-12-01T15:30:00Z", true, 1)
 		busy := watchEvent("busy", "2026-12-01T16:00:00Z", "2026-12-01T16:30:00Z", true, 0)
 		busy.Pending = calendar.Pending{Busy: true}
@@ -329,7 +328,7 @@ func TestThePassLogsTheDoneEventsThatOweAMessage(t *testing.T) {
 }
 
 func TestAnUnservedEventIsLogged(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		cal := &watchCalendar{events: []calendar.Event{
 			watchEvent("unserved", "2026-12-01T17:00:00Z", "2026-12-01T17:30:00Z", false, 0),
 			watchEvent("served", "2026-12-01T17:00:00Z", "2026-12-01T17:30:00Z", false, 1),
@@ -348,7 +347,7 @@ func TestAnUnservedEventIsLogged(t *testing.T) {
 }
 
 func TestARefusedCountChangeIsLoggedAndNotPassedAsDone(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		cal := &watchCalendar{events: []calendar.Event{watchEvent("b", "2026-12-01T17:00:00Z", "2026-12-01T17:30:00Z", false, 0)}}
 		r := startWatchWith(t, watchStart, cal, 0, func(f *fakePoolServer) { f.refuse = fakePoolActAs })
 		r.wantMessages("POOL-PATCH-FAILED", "POOL-PATCH-FAILED count=1 status=403 permission=iam.serviceAccounts.actAs")
@@ -457,7 +456,7 @@ func TestAPassEndsAfter25s(t *testing.T) {
 // after a pass that runs past a mark the next waits for the mark after. It
 // fails if the watcher waits 30 s from the end of each pass.
 func TestThePassesKeepTo30sWhenAPassTakes20s(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		cal := &watchCalendar{}
 		r := startWatch(t, watchStart, cal, 0)
 		for _, tc := range []struct{ at, takes, next time.Duration }{
@@ -490,7 +489,7 @@ func TestThePassesKeepTo30sWhenAPassTakes20s(t *testing.T) {
 // wait, the pass after the first one still waits until +30 s, not +31 s.
 // Control: the wait made as a span from the reading again fails it.
 func TestTheWatchersMarksHoldWhenTheClockMoves(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		clk := newFakeClock(watchStart)
 		cal := &watchCalendar{t: t}
 		_, api := newMemPoolServer(t, 0)
@@ -573,7 +572,7 @@ func TestTheWatcherLogsNoErrorText(t *testing.T) {
 }
 
 func TestOnlyWatcherPassIsNotice(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		cal := &watchCalendar{events: []calendar.Event{
 			watchEvent("unserved", "2026-12-01T16:00:00Z", "2026-12-01T16:30:00Z", false, 0),
 			watchEvent("b", "2026-12-01T17:00:00Z", "2026-12-01T17:30:00Z", false, 0),
@@ -609,7 +608,7 @@ func TestOnlyWatcherPassIsNotice(t *testing.T) {
 }
 
 func TestTheWatcherSendsZeroAsACount(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		r := startWatch(t, watchStart, &watchCalendar{}, 1)
 		patches := r.pool.patchList()
 		if len(patches) != 1 {
@@ -748,7 +747,7 @@ func watchModeEvent(id, organizer string, start time.Time) map[string]any {
 // metadata server, signJwt, token endpoint, Calendar API and Cloud Run API.
 func TestTheWatchModeReadsTheCalendarReadOnlyAsTheBotUser(t *testing.T) {
 	t.Setenv("GCE_METADATA_HOST", "")
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		google := &dwdGoogle{}
 		start := time.Now().UTC().Truncate(time.Second).Add(5 * time.Minute)
 		var calMu sync.Mutex

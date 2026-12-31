@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -29,7 +28,7 @@ func (r *statsRig) dropSide() {
 // the loop takes the link-up, it sends no second hello and, the call
 // unchanged, no call message.
 func TestALinkUpWhileTheLoopIsHeldGetsTheBridgesHelloAtOnce(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		r := newStatsRig(t)
 		r.admit(nil)
 		// 11 s after the admission's consent notice, a join posts the next one at
@@ -98,7 +97,7 @@ func TestALinkUpWhileTheLoopIsHeldGetsTheBridgesHelloAtOnce(t *testing.T) {
 // before; once the loop takes the link-up, it tells the Pi the call as it is
 // now with a call message, which the Pi's call state follows.
 func TestALinkUpDuringATurnThatChangesTheCallGetsTheCallAfterIt(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		r := newStatsRig(t)
 		r.dropSide()
 		release, held := make(chan struct{}), make(chan struct{}, 1)

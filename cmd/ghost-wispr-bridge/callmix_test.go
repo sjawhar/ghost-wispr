@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -38,7 +37,7 @@ func (r *relinkOnHello) Hello() call.Hello {
 // out on the new link-up. The frame of the next link-up's audio, sent after
 // the bridge's answer, must.
 func TestTheCallMixQueuesAFrameOnlyOnTheLinkUpItChecked(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		m := startMemLink(t)
 		clk := newFakeClock(botT0)
 		l, _ := startTestLink(t, m, clk)
@@ -270,7 +269,7 @@ func TestBridgeSendsNothingWhileTheLinkIsDown(t *testing.T) {
 // fake Pi over TLS carries the call mix of its bot to the Pi after the chat
 // check, as 20 ms frames of stream 1, and counts it for the rate count.
 func TestTheBridgeCarriesTheCallMixToThePi(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		r := startLinkBridge(t, linkPiHello(call.BuildRelease, 1), botCalEvent("ev1", botT0.Add(2*time.Minute), botT0.Add(32*time.Minute)))
 		clockWaitFor(t, func() bool { return len(r.api.createdSettings()) == 1 }, "the event's bot")
 		nonce := r.api.createdSettings()[0].Nonce
@@ -324,7 +323,7 @@ func TestTheBridgeCarriesTheCallMixToThePi(t *testing.T) {
 // every 20 ms, and the rate count (R10) still counts every sample: 10 s at
 // 24,000 a second reports 24,000, and no fault.
 func TestTheCallMixDoesNotWaitOnALoopHeld5sByAChatPost(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		r := newStatsRig(t)
 		r.admit(nil)
 		// No audio yet, so no rate window runs. 11 s after the admission's

@@ -23,7 +23,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -142,21 +141,48 @@ func memServer(ln net.Listener) func(http.Handler) *httptest.Server {
 	}
 }
 
+// dialOnly gives the Dial of ln, a memnet listener, which serves at address
+// alone: memnet's own takes every address, and would hide that the bridge dials
+// another one than it was given.
+func dialOnly(ln *memnet.Listener, address string) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if network != "tcp" || addr != address {
+			return nil, fmt.Errorf("dial %s %s: only tcp %s is served", network, addr, address)
+		}
+		return ln.Dial(ctx, network, addr)
+	}
+}
+
+// The addresses that a client dials for the URL of a server on a memnet
+// listener.
+const (
+	memHTTPAddr = "memnet:80"
+	memTLSAddr  = "memnet:443"
+)
+
+// useDefaultTransport makes rt http.DefaultTransport until the test ends. No
+// test of the package runs in parallel with another.
+func useDefaultTransport(t testing.TB, rt http.RoundTripper) {
+	t.Helper()
+	old := http.DefaultTransport
+	http.DefaultTransport = rt
+	t.Cleanup(func() { http.DefaultTransport = old })
+}
+
 // memHTTP serves h on an in-memory listener and gives its URL. Until the test
 // ends http.DefaultTransport, by which the bridge reads its instance's id and
-// account and calls the Meet API, dials that listener for every address. Call
+// account and calls the Meet API, reaches that listener and nothing else. Call
 // it inside a testing/synctest bubble: there a limit of the bridge's own, as
 // the 5 s of the id's read, does not count a time in which the host stops the
-// process. No test of the package runs in parallel with another.
+// process.
 func memHTTP(t *testing.T, h http.HandlerFunc) string {
 	t.Helper()
 	ln := memnet.Listen()
-	tr, old := &http.Transport{DialContext: ln.Dial}, http.DefaultTransport
-	http.DefaultTransport = tr
+	tr := &http.Transport{DialContext: dialOnly(ln, memHTTPAddr)}
+	useDefaultTransport(t, tr)
 	srv := memServer(ln)(h)
 	srv.Start()
 	t.Cleanup(func() {
-		http.DefaultTransport = old
 		tr.CloseIdleConnections()
 		srv.Close()
 	})
@@ -167,7 +193,7 @@ func memHTTP(t *testing.T, h http.HandlerFunc) string {
 // subtest of its own.
 func runInBubble(t *testing.T, name string, f func(t *testing.T)) {
 	t.Helper()
-	t.Run(name, func(t *testing.T) { synctest.Test(t, f) })
+	t.Run(name, func(t *testing.T) { bubble(t, f) })
 }
 
 // startLinkPiOn starts the fake Pi on the server newServer makes.
@@ -373,19 +399,25 @@ func (c *linkConn) ping(t *testing.T, seq uint64, piClockUS int64) {
 func (c *linkConn) keepAlive() (stop func()) {
 	done := make(chan struct{})
 	var once sync.Once
-	go func() {
-		for seq := uint64(1); ; seq++ {
-			select {
-			case <-done:
-				return
-			case <-time.After(100 * time.Millisecond):
-			}
-			if c.sendControl(call.Control{Type: call.TypePing, Ping: &call.Ping{Seq: seq, PiClockUS: time.Now().UnixMicro()}}) != nil {
-				return
-			}
-		}
-	}()
+	go c.pingEvery(100*time.Millisecond, done)
 	return func() { once.Do(func() { close(done) }) }
+}
+
+// pingEvery pings every d, as the Pi does, until quit is closed or a ping
+// fails.
+func (c *linkConn) pingEvery(d time.Duration, quit <-chan struct{}) {
+	tick := time.NewTicker(d)
+	defer tick.Stop()
+	for seq := uint64(1); ; seq++ {
+		select {
+		case <-quit:
+			return
+		case <-tick.C:
+		}
+		if c.sendControl(call.Control{Type: call.TypePing, Ping: &call.Ping{Seq: seq, PiClockUS: time.Now().UnixMicro()}}) != nil {
+			return
+		}
+	}
 }
 
 // next reads the bridge's next message.
@@ -577,7 +609,7 @@ func linkUpgradesAfter(t *testing.T, pi *linkPi, n int) {
 // audience and format=full, and sends it as a bearer token. Each dial mints
 // its own: a token is checked once, when the link opens.
 func TestTheBridgeDialsWithATokenForThePublicURL(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		m := startMemLink(t)
 		env := mainTestEnv()
 		env["BRIDGE_PI_ADDRESS"] = m.pi.addr()
@@ -657,7 +689,7 @@ func TestTheLinkDialsThePiOnASocketWithTheNetworksDialAndTheSharedClient(t *test
 // CA the bridge trusts, gets no request and no link; the control, the same
 // server with a certificate for BRIDGE_PI_NAME, links.
 func TestTheBridgeRefusesACertificateForAnotherName(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		m := startMemLinkAs(t, "other.example.com", nil)
 		clk := newFakeClock(botT0)
 		l, _ := startTestLink(t, m, clk)
@@ -691,7 +723,7 @@ func TestTheBridgeRefusesACertificateForAnotherName(t *testing.T) {
 // C2: the bridge dials at once when the link drops, and then every 1 s while
 // it is down, on its own clock.
 func TestTheLinkDialsAtOnceThenEvery1sWhileDown(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		m := startMemLink(t)
 		clk := newFakeClock(botT0)
 		l, _ := startTestLink(t, m, clk)
@@ -743,7 +775,7 @@ func TestTheLinkDialsAtOnceThenEvery1sWhileDown(t *testing.T) {
 // not +1.25 s (GPT-6.1 Sol's reading of #229 at d287614f). Control: the
 // retry made as a span from the reading again fails it.
 func TestTheLinkRetryHoldsItsTimeWhenTheClockMoves(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		m := startMemLink(t)
 		m.pi.setRefuse(http.StatusServiceUnavailable)
 		clk := newFakeClock(botT0)
@@ -764,7 +796,7 @@ func TestTheLinkRetryHoldsItsTimeWhenTheClockMoves(t *testing.T) {
 // bridge's, and closes with 4001 and the reason link_version; the bridge
 // then dials again after 60 s, not 1 s.
 func TestTheLinkRedialsEvery60sAfterALinkVersionClose(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		m := startMemLink(t)
 		clk := newFakeClock(botT0)
 		l, logs := startTestLink(t, m, clk)
@@ -802,7 +834,7 @@ func TestTheLinkRedialsEvery60sAfterALinkVersionClose(t *testing.T) {
 // C2: the bridge reads a message of up to 64 KiB, and a longer one ends the
 // link with 1009, the close for a message too big.
 func TestTheLinkReadsAtMost64KiB(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		m := startMemLink(t)
 		clk := newFakeClock(botT0)
 		l, _ := newTestLink(m.pi, m.md, clk)
@@ -842,7 +874,7 @@ func TestTheLinkReadsAtMost64KiB(t *testing.T) {
 
 // C2: the bridge asks for no compression, also from a Pi that would take it.
 func TestTheLinkAsksForNoCompression(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		m := startMemLink(t)
 		l, _ := startTestLink(t, m, newFakeClock(botT0))
 
@@ -868,77 +900,73 @@ func TestTheLinkAsksForNoCompression(t *testing.T) {
 // message, while each write of the bridge's call mix still succeeds, as a
 // socket's buffer takes it for a while (lagRelay.freeze).
 func TestADeadLinkCountsDownWithin750ms(t *testing.T) {
-	t.Run("a silent Pi", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			m := startMemLink(t)
-			l, logs := startTestLink(t, m, newFakeClock(botT0))
-			c := m.pi.next(t)
-			c.send(t, call.Control{Type: call.TypeHello, Hello: linkPiHello(call.BuildRelease, 1)})
-			linkRecvHello(t, l)
-			for i := range 15 {
-				time.Sleep(100 * time.Millisecond)
-				c.ping(t, uint64(i+1), time.Now().UnixMicro())
-			}
-			if !l.Up() {
-				t.Fatal("the link went down while the Pi pinged every 100 ms")
-			}
-			last := time.Now()
-			clockWaitFor(t, func() bool { return !l.Up() }, "the link down after the Pi's silence")
-			silence := time.Since(last)
-			if silence < 700*time.Millisecond || silence > 1500*time.Millisecond {
-				t.Fatalf("the link went down %v after the Pi's last message, want 750 ms", silence)
-			}
-			linkWaitDownLine(t, logs)
-		})
+	runInBubble(t, "a silent Pi", func(t *testing.T) {
+		m := startMemLink(t)
+		l, logs := startTestLink(t, m, newFakeClock(botT0))
+		c := m.pi.next(t)
+		c.send(t, call.Control{Type: call.TypeHello, Hello: linkPiHello(call.BuildRelease, 1)})
+		linkRecvHello(t, l)
+		for i := range 15 {
+			time.Sleep(100 * time.Millisecond)
+			c.ping(t, uint64(i+1), time.Now().UnixMicro())
+		}
+		if !l.Up() {
+			t.Fatal("the link went down while the Pi pinged every 100 ms")
+		}
+		last := time.Now()
+		clockWaitFor(t, func() bool { return !l.Up() }, "the link down after the Pi's silence")
+		silence := time.Since(last)
+		if silence < 700*time.Millisecond || silence > 1500*time.Millisecond {
+			t.Fatalf("the link went down %v after the Pi's last message, want 750 ms", silence)
+		}
+		linkWaitDownLine(t, logs)
 	})
 
-	t.Run("a dead Pi, while the bridge sends the call mix", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			m := startMemLink(t)
-			l, logs := startTestLink(t, m, newFakeClock(botT0))
-			c := m.pi.next(t)
-			c.send(t, call.Control{Type: call.TypeHello, Hello: linkPiHello(call.BuildRelease, 1)})
-			linkRecvHello(t, l)
-			stop := c.keepAlive()
-			defer stop()
-			if err := l.Send(linkBridgeHello()); err != nil {
-				t.Fatalf("Send(the bridge's hello): %v", err)
-			}
-			// The call mix: one frame every 20 ms until the test ends.
-			quit := make(chan struct{})
-			mixed := make(chan struct{})
-			go func() {
-				defer close(mixed)
-				f := call.Frame{Stream: call.StreamCallMix, PCM: make([]int16, callMixSamples)}
-				for {
-					select {
-					case <-quit:
-						return
-					case <-time.After(20 * time.Millisecond):
-					}
-					_ = l.SendAudio(1, f)
-					f.Seq++
+	runInBubble(t, "a dead Pi, while the bridge sends the call mix", func(t *testing.T) {
+		m := startMemLink(t)
+		l, logs := startTestLink(t, m, newFakeClock(botT0))
+		c := m.pi.next(t)
+		c.send(t, call.Control{Type: call.TypeHello, Hello: linkPiHello(call.BuildRelease, 1)})
+		linkRecvHello(t, l)
+		stop := c.keepAlive()
+		defer stop()
+		if err := l.Send(linkBridgeHello()); err != nil {
+			t.Fatalf("Send(the bridge's hello): %v", err)
+		}
+		// The call mix: one frame every 20 ms until the test ends.
+		quit := make(chan struct{})
+		mixed := make(chan struct{})
+		go func() {
+			defer close(mixed)
+			f := call.Frame{Stream: call.StreamCallMix, PCM: make([]int16, callMixSamples)}
+			for {
+				select {
+				case <-quit:
+					return
+				case <-time.After(20 * time.Millisecond):
 				}
-			}()
-			defer func() {
-				close(quit)
-				<-mixed
-			}()
-			time.Sleep(500 * time.Millisecond)
-			if !l.Up() {
-				t.Fatal("the link went down while the Pi pinged every 100 ms and the bridge sent the call mix")
+				_ = l.SendAudio(1, f)
+				f.Seq++
 			}
+		}()
+		defer func() {
+			close(quit)
+			<-mixed
+		}()
+		time.Sleep(500 * time.Millisecond)
+		if !l.Up() {
+			t.Fatal("the link went down while the Pi pinged every 100 ms and the bridge sent the call mix")
+		}
 
-			m.relay.freeze()
-			frozen := time.Now()
-			clockWaitFor(t, func() bool { return !l.Up() }, "the link down after the Pi's connection died")
-			// The Pi's last message reached the bridge at most one ping, 100 ms,
-			// before the freeze.
-			if gone := time.Since(frozen); gone < 600*time.Millisecond || gone > 1500*time.Millisecond {
-				t.Fatalf("the link went down %v after the Pi's connection died, want within 750 ms of its last message", gone)
-			}
-			linkWaitDownLine(t, logs)
-		})
+		m.relay.freeze()
+		frozen := time.Now()
+		clockWaitFor(t, func() bool { return !l.Up() }, "the link down after the Pi's connection died")
+		// The Pi's last message reached the bridge at most one ping, 100 ms,
+		// before the freeze.
+		if gone := time.Since(frozen); gone < 600*time.Millisecond || gone > 1500*time.Millisecond {
+			t.Fatalf("the link went down %v after the Pi's connection died, want within 750 ms of its last message", gone)
+		}
+		linkWaitDownLine(t, logs)
 	})
 }
 
@@ -958,7 +986,7 @@ func linkWaitDownLine(t *testing.T, logs *botLogs) {
 // write waits out linkSilence. On sockets the frames had to fill the buffers
 // first, which took more than 10 s on one CPU.
 func TestALinkWriteFailureIsLoggedByItsClass(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		m := startMemLink(t)
 		l, logs := newTestLink(m.pi, m.md, newFakeClock(botT0))
 		m.joinDirect(l)
@@ -1074,7 +1102,7 @@ func TestADialThatGetsNoAnswerEndsAtItsLimit(t *testing.T) {
 // did, and would give it 5 s: for those the link still counted as up, and no
 // dial began. The bubble's clock shows the wait exactly.
 func TestTheBridgeDialsAtOnceAfterAWriteThePiNeverTakes(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		m := startMemLink(t)
 		clk := newFakeClock(botT0)
 		l, logs := newTestLink(m.pi, m.md, clk)
@@ -1106,7 +1134,7 @@ func TestTheBridgeDialsAtOnceAfterAWriteThePiNeverTakes(t *testing.T) {
 // and not a link that dropped. The bridge writes that close before it closes
 // the socket.
 func TestTheBridgeThatStopsClosesItsLinkAsGoingAway(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		m := startMemLink(t)
 		l, _ := newTestLink(m.pi, m.md, newFakeClock(botT0))
 		m.join(l)
@@ -1130,13 +1158,42 @@ func TestTheBridgeThatStopsClosesItsLinkAsGoingAway(t *testing.T) {
 	})
 }
 
+// TestAPiThatTakesNothingHoldsTheBridgesStopFor1s holds that the bridge that
+// stops gives its close message 1 s, no more and no less, when the Pi reads
+// nothing. The Pi then reads a connection that broke off.
+func TestAPiThatTakesNothingHoldsTheBridgesStopFor1s(t *testing.T) {
+	bubble(t, func(t *testing.T) {
+		m := startMemLink(t)
+		l, _ := newTestLink(m.pi, m.md, newFakeClock(botT0))
+		m.joinDirect(l)
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			l.run(ctx)
+		}()
+
+		c := m.pi.next(t)
+		c.send(t, call.Control{Type: call.TypeHello, Hello: linkPiHello(call.BuildRelease, 1)})
+		linkRecvHello(t, l)
+		clockLimit(t, time.Second, func(ctx context.Context) error {
+			defer context.AfterFunc(ctx, func() { closeSocket(c.ws) })() // the end of a close message with no limit
+			stop()
+			<-stopped
+			_, _, err := c.ws.ReadMessage()
+			return err
+		})
+	})
+}
+
 // C2: the bridge answers each ping with a pong that echoes its seq and
 // pi_clock_us and gives the bridge's clock and its pause state, from the
 // one hook of the chat's pause work. A pong waits for the bridge's hello,
 // the link's first message. Pings are the link's own: none is on Recv; the
 // Pi's other messages are.
 func TestEachPingGetsAPongWithThePauseState(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		m := startMemLink(t)
 		clk := newFakeClock(botT0)
 		l, _ := startTestLink(t, m, clk)
@@ -1184,7 +1241,7 @@ func TestEachPingGetsAPongWithThePauseState(t *testing.T) {
 // office stream, more than any queue of the link holds, then a state, then
 // pings: each ping still gets its pong, and the state waits on Recv.
 func TestAControlAfterAFullFrameQueueStopsNoPong(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		m := startMemLink(t)
 		l, _ := startTestLink(t, m, newFakeClock(botT0))
 
@@ -1231,60 +1288,58 @@ func TestAControlAfterAFullFrameQueueStopsNoPong(t *testing.T) {
 // counts a control received only on the link-up that took it (pending.go,
 // confirmSent), and it tells the link-ups apart by Generation.
 func TestEachLinkUpRaisesGenerationBeforeItsHello(t *testing.T) {
-	t.Run("the generation and the hello of each link-up", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			m := startMemLink(t)
-			clk := newFakeClock(botT0)
-			l, logs := startTestLink(t, m, clk)
+	runInBubble(t, "the generation and the hello of each link-up", func(t *testing.T) {
+		m := startMemLink(t)
+		clk := newFakeClock(botT0)
+		l, logs := startTestLink(t, m, clk)
 
-			if l.Generation() != 0 || l.Up() {
-				t.Fatalf("before the first link-up: generation %d, up %v; want 0, down", l.Generation(), l.Up())
+		if l.Generation() != 0 || l.Up() {
+			t.Fatalf("before the first link-up: generation %d, up %v; want 0, down", l.Generation(), l.Up())
+		}
+		for gen := uint64(1); gen <= 2; gen++ {
+			c := m.pi.next(t)
+			hello := linkPiHello(call.BuildRelease, 1)
+			hello.JitterTargetMS = 40 + int(gen)
+			c.send(t, call.Control{Type: call.TypeHello, Hello: hello})
+			h := linkRecvHello(t, l)
+			if g := l.Generation(); g != gen || !l.Up() || h.JitterTargetMS != hello.JitterTargetMS || l.Hello().JitterTargetMS != hello.JitterTargetMS {
+				t.Fatalf("at link-up %d's hello: generation %d, up %v, hello %+v, Hello() %+v; want %d, up, the hello sent",
+					gen, g, l.Up(), h, l.Hello(), gen)
 			}
-			for gen := uint64(1); gen <= 2; gen++ {
-				c := m.pi.next(t)
-				hello := linkPiHello(call.BuildRelease, 1)
-				hello.JitterTargetMS = 40 + int(gen)
-				c.send(t, call.Control{Type: call.TypeHello, Hello: hello})
-				h := linkRecvHello(t, l)
-				if g := l.Generation(); g != gen || !l.Up() || h.JitterTargetMS != hello.JitterTargetMS || l.Hello().JitterTargetMS != hello.JitterTargetMS {
-					t.Fatalf("at link-up %d's hello: generation %d, up %v, hello %+v, Hello() %+v; want %d, up, the hello sent",
-						gen, g, l.Up(), h, l.Hello(), gen)
-				}
-				for range 2 {
-					if err := l.Send(linkBridgeHello()); err != nil {
-						t.Fatalf("Send(the bridge's hello) on link-up %d: %v", gen, err)
-					}
-				}
-				if err := l.Send(call.Control{Type: call.TypeRateFault, RateFault: &call.RateFault{SamplesPerSecond: 22050}}); err != nil {
-					t.Fatalf("Send(rate_fault): %v", err)
-				}
-				if got := c.nextControl(t); got.Type != call.TypeHello {
-					t.Fatalf("link-up %d's first message = %+v, want the bridge's hello", gen, got)
-				}
-				if got := c.nextControl(t); got.Type != call.TypeRateFault {
-					t.Fatalf("link-up %d's second message = %+v, want the rate_fault: one hello only", gen, got)
-				}
-				c.close(websocket.CloseNormalClosure, "")
-				clockWaitFor(t, func() bool { return !l.Up() }, "link-up %d down", gen)
-				if err := l.Send(call.Control{Type: call.TypeRateFault, RateFault: &call.RateFault{SamplesPerSecond: 22050}}); err == nil {
-					t.Fatal("Send while the link is down: no error")
-				}
-				if err := l.SendAudio(gen, call.Frame{Stream: call.StreamCallMix, PCM: make([]int16, 480)}); err == nil {
-					t.Fatal("SendAudio while the link is down: no error")
-				}
-				clk.BlockUntil(t, 1)
-				clk.Advance(time.Second)
-			}
-			var ups int
-			for _, msg := range logs.messages(t) {
-				if msg == "LINK up version=1" {
-					ups++
+			for range 2 {
+				if err := l.Send(linkBridgeHello()); err != nil {
+					t.Fatalf("Send(the bridge's hello) on link-up %d: %v", gen, err)
 				}
 			}
-			if ups != 2 {
-				t.Fatalf("LINK up version=1 lines = %d, want one for each link-up, in %q", ups, logs.messages(t))
+			if err := l.Send(call.Control{Type: call.TypeRateFault, RateFault: &call.RateFault{SamplesPerSecond: 22050}}); err != nil {
+				t.Fatalf("Send(rate_fault): %v", err)
 			}
-		})
+			if got := c.nextControl(t); got.Type != call.TypeHello {
+				t.Fatalf("link-up %d's first message = %+v, want the bridge's hello", gen, got)
+			}
+			if got := c.nextControl(t); got.Type != call.TypeRateFault {
+				t.Fatalf("link-up %d's second message = %+v, want the rate_fault: one hello only", gen, got)
+			}
+			c.close(websocket.CloseNormalClosure, "")
+			clockWaitFor(t, func() bool { return !l.Up() }, "link-up %d down", gen)
+			if err := l.Send(call.Control{Type: call.TypeRateFault, RateFault: &call.RateFault{SamplesPerSecond: 22050}}); err == nil {
+				t.Fatal("Send while the link is down: no error")
+			}
+			if err := l.SendAudio(gen, call.Frame{Stream: call.StreamCallMix, PCM: make([]int16, 480)}); err == nil {
+				t.Fatal("SendAudio while the link is down: no error")
+			}
+			clk.BlockUntil(t, 1)
+			clk.Advance(time.Second)
+		}
+		var ups int
+		for _, msg := range logs.messages(t) {
+			if msg == "LINK up version=1" {
+				ups++
+			}
+		}
+		if ups != 2 {
+			t.Fatalf("LINK up version=1 lines = %d, want one for each link-up, in %q", ups, logs.messages(t))
+		}
 	})
 
 	// An owed busy that link-up 1 took, and that drops 1 s later, before the
@@ -1292,70 +1347,68 @@ func TestEachLinkUpRaisesGenerationBeforeItsHello(t *testing.T) {
 	// received only 2 s after that send. The tick at 2 s after the first send
 	// comes while link-up 2 is up and its hello still waits on Recv: only the
 	// generation tells the bridge that this is not the link-up that took it.
-	t.Run("an owed control counts as received only on the link-up that took it", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			ev := botCalEvent("ev1", botT0.Add(-10*time.Minute), botT0.Add(20*time.Minute))
-			ev.Done, ev.Pending = true, calendar.Pending{Busy: true}
-			h := newBotHarness(t, ev)
-			m := startMemLink(t)
-			l, _ := startTestLink(t, m, h.clk)
-			d := h.deps()
-			d.Link = l
-			h.b = newBridge(&h.s, &d)
-			h.b.start(h.ctx)
-			h.settle()
-			owes := func() bool { return h.cal.event("ev1").Pending.Busy }
+	runInBubble(t, "an owed control counts as received only on the link-up that took it", func(t *testing.T) {
+		ev := botCalEvent("ev1", botT0.Add(-10*time.Minute), botT0.Add(20*time.Minute))
+		ev.Done, ev.Pending = true, calendar.Pending{Busy: true}
+		h := newBotHarness(t, ev)
+		m := startMemLink(t)
+		l, _ := startTestLink(t, m, h.clk)
+		d := h.deps()
+		d.Link = l
+		h.b = newBridge(&h.s, &d)
+		h.b.start(h.ctx)
+		h.settle()
+		owes := func() bool { return h.cal.event("ev1").Pending.Busy }
 
-			c1 := m.pi.next(t)
-			c1.send(t, call.Control{Type: call.TypeHello, Hello: linkPiHello(call.BuildRelease, 1)})
-			stop1 := c1.keepAlive()
-			defer stop1()
-			h.b.onLink(h.ctx, linkRecv(t, l))
-			h.settle()
-			if got := linkNextNotPong(t, c1); got.Type != call.TypeHello {
-				t.Fatalf("link-up 1's first message = %+v, want the bridge's hello", got)
-			}
-			if got := linkNextNotPong(t, c1); got.Type != call.TypeBusy || got.Busy.Event.ID != "ev1" {
-				t.Fatalf("link-up 1's next message = %+v, want the owed busy of ev1", got)
-			}
-			sentAt := h.clk.Now()
-			h.advance(time.Second)
+		c1 := m.pi.next(t)
+		c1.send(t, call.Control{Type: call.TypeHello, Hello: linkPiHello(call.BuildRelease, 1)})
+		stop1 := c1.keepAlive()
+		defer stop1()
+		h.b.onLink(h.ctx, linkRecv(t, l))
+		h.settle()
+		if got := linkNextNotPong(t, c1); got.Type != call.TypeHello {
+			t.Fatalf("link-up 1's first message = %+v, want the bridge's hello", got)
+		}
+		if got := linkNextNotPong(t, c1); got.Type != call.TypeBusy || got.Busy.Event.ID != "ev1" {
+			t.Fatalf("link-up 1's next message = %+v, want the owed busy of ev1", got)
+		}
+		sentAt := h.clk.Now()
+		h.advance(time.Second)
 
-			stop1()
-			c1.close(websocket.CloseNormalClosure, "")
-			clockWaitFor(t, func() bool { return !l.Up() }, "link-up 1 down")
-			// Link-up 1 lasted 1 s on the bridge's clock: the next dial is at once.
-			c2 := m.pi.next(t)
-			c2.send(t, call.Control{Type: call.TypeHello, Hello: linkPiHello(call.BuildRelease, 1)})
-			stop2 := c2.keepAlive()
-			defer stop2()
-			clockWaitFor(t, func() bool { return l.Up() && l.Generation() == 2 }, "link-up 2, its hello not yet taken")
+		stop1()
+		c1.close(websocket.CloseNormalClosure, "")
+		clockWaitFor(t, func() bool { return !l.Up() }, "link-up 1 down")
+		// Link-up 1 lasted 1 s on the bridge's clock: the next dial is at once.
+		c2 := m.pi.next(t)
+		c2.send(t, call.Control{Type: call.TypeHello, Hello: linkPiHello(call.BuildRelease, 1)})
+		stop2 := c2.keepAlive()
+		defer stop2()
+		clockWaitFor(t, func() bool { return l.Up() && l.Generation() == 2 }, "link-up 2, its hello not yet taken")
 
-			h.advance(time.Second)
-			if n := len(h.cal.callsOf("SetPending")); n != 0 || !owes() {
-				t.Fatalf("2 s after link-up 1 took the busy, with link-up 2 up: %d record writes, busy owed %v; want none, still owed: link-up 1 dropped before 2 s",
-					n, owes())
-			}
+		h.advance(time.Second)
+		if n := len(h.cal.callsOf("SetPending")); n != 0 || !owes() {
+			t.Fatalf("2 s after link-up 1 took the busy, with link-up 2 up: %d record writes, busy owed %v; want none, still owed: link-up 1 dropped before 2 s",
+				n, owes())
+		}
 
-			h.b.onLink(h.ctx, linkRecv(t, l))
-			h.settle()
-			if got := linkNextNotPong(t, c2); got.Type != call.TypeHello {
-				t.Fatalf("link-up 2's first message = %+v, want the bridge's hello", got)
-			}
-			if got := linkNextNotPong(t, c2); got.Type != call.TypeBusy || got.Busy.Event.ID != "ev1" {
-				t.Fatalf("link-up 2's next message = %+v, want the busy of ev1 again", got)
-			}
-			h.advance(time.Second)
-			if n := len(h.cal.callsOf("SetPending")); n != 0 || !owes() {
-				t.Fatalf("1 s after link-up 2 took the busy: %d record writes, busy owed %v; want none, still owed", n, owes())
-			}
-			h.advance(time.Second)
-			writes := h.cal.callsOf("SetPending")
-			if len(writes) != 1 || owes() || !writes[0].At.Equal(sentAt.Add(4*time.Second)) {
-				t.Fatalf("record writes %+v, busy owed %v; want one write at %v, 2 s after link-up 2 took the busy, that owes it no more",
-					writes, owes(), sentAt.Add(4*time.Second))
-			}
-		})
+		h.b.onLink(h.ctx, linkRecv(t, l))
+		h.settle()
+		if got := linkNextNotPong(t, c2); got.Type != call.TypeHello {
+			t.Fatalf("link-up 2's first message = %+v, want the bridge's hello", got)
+		}
+		if got := linkNextNotPong(t, c2); got.Type != call.TypeBusy || got.Busy.Event.ID != "ev1" {
+			t.Fatalf("link-up 2's next message = %+v, want the busy of ev1 again", got)
+		}
+		h.advance(time.Second)
+		if n := len(h.cal.callsOf("SetPending")); n != 0 || !owes() {
+			t.Fatalf("1 s after link-up 2 took the busy: %d record writes, busy owed %v; want none, still owed", n, owes())
+		}
+		h.advance(time.Second)
+		writes := h.cal.callsOf("SetPending")
+		if len(writes) != 1 || owes() || !writes[0].At.Equal(sentAt.Add(4*time.Second)) {
+			t.Fatalf("record writes %+v, busy owed %v; want one write at %v, 2 s after link-up 2 took the busy, that owes it no more",
+				writes, owes(), sentAt.Add(4*time.Second))
+		}
 	})
 }
 

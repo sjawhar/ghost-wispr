@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/x509"
 	"encoding/json"
 	"net"
@@ -370,4 +371,58 @@ func TestProbeNetworkLogsNoErrorText(t *testing.T) {
 			t.Errorf("a PROBE line holds the error's text: %s", line.Raw)
 		}
 	}
+}
+
+// TestAProbeStepEndsAfter10s holds that a step of probe_network that gets no
+// answer, here the first ID token's request, ends after 10 s, no more and no
+// less. Every other step fails at once, so the whole list takes that long.
+func TestAProbeStepEndsAfter10s(t *testing.T) {
+	bubble(t, func(t *testing.T) {
+		var ended error // of the request that gets no answer
+		p := probeTargets{pi: piTarget{
+			addr: "127.0.0.1:0", name: linkPiName, audience: faultAudience, metadataURL: "http://metadata.invalid", // nothing listens on port 0
+			netDial: func(context.Context, string, string) (net.Conn, error) { return nil, net.ErrClosed },
+			metadata: &http.Client{Transport: watchRoundTrip(func(r *http.Request) (*http.Response, error) {
+				if ended == nil {
+					_, ended = noAnswer(r)
+				}
+				return nil, ended
+			})},
+		}}
+		log := &faultLog{}
+		clockLimit(t, 10*time.Second, func(ctx context.Context) error {
+			probeNetwork(ctx, &p, log.logger())
+			return ended
+		})
+		if lines := log.lines(t); len(lines) != 10 {
+			t.Fatalf("probe lines = %v, want one for each of the 10 probes", lines)
+		}
+	})
+}
+
+// TestTheCallProbesCloseEndsAfter1s holds that the call probe gives its close
+// message 1 s, no more and no less, when the Pi opens the call and then reads
+// nothing, and that no TLS goodbye follows it: that one would have 5 s.
+func TestTheCallProbesCloseEndsAfter1s(t *testing.T) {
+	bubble(t, func(t *testing.T) {
+		m := startMemLink(t)
+		// The test's own end, for a close message with no limit.
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		p := probeTargets{pi: piTarget{addr: m.pi.addr(), name: linkPiName, roots: m.pi.ca.roots,
+			netDial: func(dctx context.Context, network, address string) (net.Conn, error) {
+				conn, err := dialOnly(m.relay.pi, memTLSAddr)(dctx, network, address)
+				if err == nil {
+					context.AfterFunc(ctx, func() { _ = conn.Close() })
+				}
+				return conn, err
+			}}}
+		began := time.Now()
+		if status, err := p.call(ctx, ""); err != nil || status != http.StatusSwitchingProtocols {
+			t.Fatalf("the call probe = %d, %v; want 101", status, err)
+		}
+		if took := time.Since(began); took != time.Second {
+			t.Fatalf("the call probe took %v, want 1s, all of it for the close message", took)
+		}
+	})
 }

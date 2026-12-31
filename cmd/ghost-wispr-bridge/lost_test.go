@@ -5,7 +5,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/calendar"
@@ -276,47 +275,43 @@ func TestARestartedBridgeCountsNoLinkDownBeforeItsFirstDialEnds(t *testing.T) {
 	cancelled := func(r *linkBridge) bool {
 		return slices.ContainsFunc(r.logs.messages(t), func(m string) bool { return strings.HasPrefix(m, "BOT-CANCEL") })
 	}
-	t.Run("the first dial waits on a slow metadata server", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			r := restarted(t)
-			release := r.md.hold(t)
-			r.run(t)
-			clockWaitFor(t, func() bool { return len(r.md.requests()) == 1 }, "the first dial's token request")
-			for range 3 {
-				r.clk.BlockUntil(t, 1)
-				r.clk.Advance(time.Second)
-			}
-			r.clk.BlockUntil(t, 1) // the third tick ran
-			if removed := r.api.callsOf("Remove"); len(removed) != 0 || cancelled(r) {
-				t.Fatalf("3 ticks after the restart, its first dial not ended: Remove calls %+v, BOT-CANCEL %v; want none: the link is not known down",
-					removed, cancelled(r))
-			}
-			release()
-			clockWaitFor(t, r.link.Up, "the link up")
-			for range 3 {
-				r.clk.BlockUntil(t, 1)
-				r.clk.Advance(time.Second)
-			}
+	runInBubble(t, "the first dial waits on a slow metadata server", func(t *testing.T) {
+		r := restarted(t)
+		release := r.md.hold(t)
+		r.run(t)
+		clockWaitFor(t, func() bool { return len(r.md.requests()) == 1 }, "the first dial's token request")
+		for range 3 {
 			r.clk.BlockUntil(t, 1)
-			if removed := r.api.callsOf("Remove"); len(removed) != 0 || cancelled(r) {
-				t.Fatalf("with the link up: Remove calls %+v, BOT-CANCEL %v; want none", removed, cancelled(r))
-			}
-		})
-	})
-	t.Run("the first dial refused (control)", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			r := restarted(t)
-			r.pi.setRefuse(http.StatusServiceUnavailable)
-			r.run(t)
-			clockWaitFor(t, func() bool {
-				return slices.ContainsFunc(r.logs.messages(t), func(m string) bool { return strings.HasPrefix(m, "LINK-DIAL-FAILED") })
-			}, "the first dial's failure")
-			r.clk.BlockUntil(t, 2) // the loop's tick and the next dial
 			r.clk.Advance(time.Second)
-			clockWaitFor(t, func() bool { return len(r.api.callsOf("Remove")) == 1 }, "the bot's removal")
-			if !cancelled(r) {
-				t.Fatal("no BOT-CANCEL line for the removal")
-			}
-		})
+		}
+		r.clk.BlockUntil(t, 1) // the third tick ran
+		if removed := r.api.callsOf("Remove"); len(removed) != 0 || cancelled(r) {
+			t.Fatalf("3 ticks after the restart, its first dial not ended: Remove calls %+v, BOT-CANCEL %v; want none: the link is not known down",
+				removed, cancelled(r))
+		}
+		release()
+		clockWaitFor(t, r.link.Up, "the link up")
+		for range 3 {
+			r.clk.BlockUntil(t, 1)
+			r.clk.Advance(time.Second)
+		}
+		r.clk.BlockUntil(t, 1)
+		if removed := r.api.callsOf("Remove"); len(removed) != 0 || cancelled(r) {
+			t.Fatalf("with the link up: Remove calls %+v, BOT-CANCEL %v; want none", removed, cancelled(r))
+		}
+	})
+	runInBubble(t, "the first dial refused (control)", func(t *testing.T) {
+		r := restarted(t)
+		r.pi.setRefuse(http.StatusServiceUnavailable)
+		r.run(t)
+		clockWaitFor(t, func() bool {
+			return slices.ContainsFunc(r.logs.messages(t), func(m string) bool { return strings.HasPrefix(m, "LINK-DIAL-FAILED") })
+		}, "the first dial's failure")
+		r.clk.BlockUntil(t, 2) // the loop's tick and the next dial
+		r.clk.Advance(time.Second)
+		clockWaitFor(t, func() bool { return len(r.api.callsOf("Remove")) == 1 }, "the bot's removal")
+		if !cancelled(r) {
+			t.Fatal("no BOT-CANCEL line for the removal")
+		}
 	})
 }

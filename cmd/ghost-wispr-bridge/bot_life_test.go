@@ -16,7 +16,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"google.golang.org/api/googleapi"
@@ -225,10 +224,8 @@ func botLifeMetadata(t *testing.T, instance string) string {
 // TestTheReadOfTheInstancesIDEndsAfter5s holds that a metadata server that never
 // answers holds up the bridge's start for 5 s, no more and no less.
 func TestTheReadOfTheInstancesIDEndsAfter5s(t *testing.T) {
-	old := http.DefaultTransport
-	http.DefaultTransport = watchRoundTrip(noAnswer)
-	t.Cleanup(func() { http.DefaultTransport = old })
-	synctest.Test(t, func(t *testing.T) {
+	useDefaultTransport(t, watchRoundTrip(noAnswer))
+	bubble(t, func(t *testing.T) {
 		clockLimit(t, 5*time.Second, func(ctx context.Context) error {
 			if id := instanceID(ctx, "http://metadata.invalid", slog.New(slog.DiscardHandler)); id != "unknown" {
 				t.Errorf("the instance's id is %q, want unknown", id)
@@ -254,7 +251,7 @@ func botLifeStartLines(msgs []string) int {
 // bridge reads Attendee's bots, and in the callfault build also when it
 // refuses its run spec (here none is set), which c-cloudrun-first reads.
 func TestTheBridgeLogsItsInstanceAtStart(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		const instance = "0069c7a988e1d4fe5e2f00a1"
 		clk := newFakeClock(botT0)
 		api := newFakeAttendee(clk)

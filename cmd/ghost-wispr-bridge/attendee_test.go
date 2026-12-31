@@ -11,7 +11,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/calendar"
@@ -423,7 +422,7 @@ func TestTheAttendeeClientPostsChatAndLeave(t *testing.T) {
 // TestARequestToAttendeeEndsAfter15s holds that the client gives a request that
 // Attendee never answers 15 s, no more and no less.
 func TestARequestToAttendeeEndsAfter15s(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		c := newAttendeeClient("http://attendee.invalid", attendeeTestKey)
 		c.http.Transport = watchRoundTrip(noAnswer)
 		clockLimit(t, 15*time.Second, func(ctx context.Context) error {

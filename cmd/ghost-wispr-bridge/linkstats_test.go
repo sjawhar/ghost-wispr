@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -318,7 +317,7 @@ func TestLinkStatsLogsEachMinuteInACallAndHoldsNoWord(t *testing.T) {
 		line1   = "please wispr pause, says quokka-4471"
 		line2   = "a line after the check from wombat-8812"
 	)
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		r := newStatsRig(t)
 		r.stepTo(botT0.Add(61 * time.Second))
 		r.wantLines("61 s after the bot was made, before its admission")
@@ -387,7 +386,7 @@ func TestLinkStatsLogsEachMinuteInACallAndHoldsNoWord(t *testing.T) {
 // Wispr streams' frames, are not in the delay. The call's end gives the last
 // line, with final=true.
 func TestLinkStatsIsCumulativeWithP999AndAFinalLine(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		r := newStatsRig(t)
 		// Before the admission: not the call's.
 		r.send(call.StreamOffice, 0, repeat(1900*time.Millisecond, 5)...)
@@ -441,22 +440,20 @@ func TestTheDelayChangeIsLessTheMinimumWithAnyClockOffset(t *testing.T) {
 	got := map[string]string{}
 	for _, shift := range []time.Duration{5 * time.Second, -5 * time.Second} {
 		name := "the Pi's clock " + shift.String() + " ahead"
-		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				r := newStatsRig(t)
-				r.admit(nil)
-				r.send(call.StreamOffice, shift, delays...)
-				r.end()
-				lines := r.lines()
-				if len(lines) != 1 || !strings.HasSuffix(lines[0], " final=true") {
-					t.Fatalf("LINK-STATS lines = %q, want the call's final line alone", lines)
-				}
-				field, _, _ := strings.Cut(strings.TrimPrefix(lines[0], "LINK-STATS "), " ")
-				got[name] = field
-				if want := "delay_ms_office_to_call=49,98,99"; field != want {
-					t.Fatalf("with %s: %s, want %s", name, field, want)
-				}
-			})
+		runInBubble(t, name, func(t *testing.T) {
+			r := newStatsRig(t)
+			r.admit(nil)
+			r.send(call.StreamOffice, shift, delays...)
+			r.end()
+			lines := r.lines()
+			if len(lines) != 1 || !strings.HasSuffix(lines[0], " final=true") {
+				t.Fatalf("LINK-STATS lines = %q, want the call's final line alone", lines)
+			}
+			field, _, _ := strings.Cut(strings.TrimPrefix(lines[0], "LINK-STATS "), " ")
+			got[name] = field
+			if want := "delay_ms_office_to_call=49,98,99"; field != want {
+				t.Fatalf("with %s: %s, want %s", name, field, want)
+			}
 		})
 	}
 	if len(got) != 2 {

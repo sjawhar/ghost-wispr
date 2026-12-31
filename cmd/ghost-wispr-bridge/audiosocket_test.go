@@ -205,7 +205,7 @@ func audiosocketWrite(t *testing.T, conn *websocket.Conn, kind int, data string)
 // bot_controller.py:1946-1967). Attendee's own messages to the bridge, audio
 // and otherwise, get no answer.
 func TestTheBridgeSendsOnlyAudioOnTheSocket(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		in := make(chan audioIn, 16)
 		sock := newAudioSocket([]byte(audiosocketKey), in, func() time.Time { return audiosocketNow })
 		sock.Register("nonce-1")
@@ -301,7 +301,7 @@ func TestTheBridgeSendsOnlyAudioOnTheSocket(t *testing.T) {
 // nonce>, also one registered after the server started, as after a restart,
 // and that Connected tells whether such a connection is open.
 func TestTheAudioSocketTakesOnlyARegisteredBotsSecret(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		in := make(chan audioIn, 16)
 		sock := newAudioSocket([]byte(audiosocketKey), in, func() time.Time { return audiosocketNow })
 		sock.Register("nonce-1")
@@ -355,7 +355,7 @@ func TestTheAudioSocketTakesOnlyARegisteredBotsSecret(t *testing.T) {
 // measuring bot's pacer checks the clock before it sends, and can be held up
 // past the slot's end between that check and the send.
 func TestASendWhoseDeadlineHasPassedLeavesTheSocketOpen(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		sock := newAudioSocket([]byte(audiosocketKey), nil, func() time.Time { return audiosocketNow })
 		sock.Register("nonce-1")
 		srv := audiosocketServe(t, sock)
@@ -391,7 +391,7 @@ func TestASendWhoseDeadlineHasPassedLeavesTheSocketOpen(t *testing.T) {
 // unusable: here the bot reads nothing, and the in-memory network buffers
 // nothing, so the first write cannot end by its deadline.
 func TestAWriteThatFailsClosesTheSocket(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		sock := newAudioSocket([]byte(audiosocketKey), nil, func() time.Time { return audiosocketNow })
 		sock.Register("nonce-1")
 		srv := audiosocketServe(t, sock)
@@ -413,7 +413,7 @@ func TestAWriteThatFailsClosesTheSocket(t *testing.T) {
 // begun may take until its deadline, by the bridge's clock, no more and no
 // less. This connection has no TLS, so the write alone takes time here.
 func TestASendToABotThatReadsNothingEndsAtItsDeadline(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		sock := newAudioSocket([]byte(audiosocketKey), nil, func() time.Time { return audiosocketNow })
 		sock.Register("nonce-1")
 		ln := memnet.Listen()
@@ -440,7 +440,7 @@ func TestASendToABotThatReadsNothingEndsAtItsDeadline(t *testing.T) {
 // close after a write that failed adds nothing to the send, over TLS as the
 // bridge serves the socket: a TLS goodbye would wait 5 s for the bot to read it.
 func TestASendOverTLSToABotThatReadsNothingEndsAtItsDeadline(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		sock := newAudioSocket([]byte(audiosocketKey), nil, func() time.Time { return audiosocketNow })
 		sock.Register("nonce-1")
 		srv := audiosocketServe(t, sock)
@@ -462,7 +462,7 @@ func TestASendOverTLSToABotThatReadsNothingEndsAtItsDeadline(t *testing.T) {
 // bot retires the older bot's secret and closes its connection, so the older
 // bot's reconnect is refused and cannot stand in for the newer bot's socket.
 func TestOnlyTheCurrentBotsSocketIsTaken(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		in := make(chan audioIn, 16)
 		sock := newAudioSocket([]byte(audiosocketKey), in, func() time.Time { return audiosocketNow })
 		sock.Register("nonce-1")
@@ -515,7 +515,7 @@ func TestOnlyTheCurrentBotsSocketIsTaken(t *testing.T) {
 // time of receipt, and that a chunk of an odd byte count and a message of
 // another trigger give nothing.
 func TestTheAudioSocketDecodesMixedAndPerParticipantAudio(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		in := make(chan audioIn, 16)
 		sock := newAudioSocket([]byte(audiosocketKey), in, func() time.Time { return audiosocketNow })
 		sock.Register("nonce-1")

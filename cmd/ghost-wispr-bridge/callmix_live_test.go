@@ -11,7 +11,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -28,11 +27,12 @@ const (
 	livePiPing    = 250 * time.Millisecond
 )
 
-// liveEntry is one message of the bridge at the live Pi: when it came, its
-// control type or "frame", and for a frame its stream and whether every
-// sample is 0.
+// liveEntry is one message of the bridge at the live Pi: when it came, on the
+// test's clock and on the host's, its control type or "frame", and for a frame
+// its stream and whether every sample is 0.
 type liveEntry struct {
 	at     time.Time
+	host   time.Duration
 	typ    string
 	stream uint8
 	silent bool
@@ -62,7 +62,7 @@ func serveLivePi(t *testing.T, c *linkConn) *livePi {
 			if err != nil {
 				return
 			}
-			e := liveEntry{at: time.Now()}
+			e := liveEntry{at: time.Now(), host: hostClock()}
 			if kind == websocket.BinaryMessage {
 				var f call.Frame
 				if call.ParseFrame(data, &f) != nil {
@@ -85,28 +85,11 @@ func serveLivePi(t *testing.T, c *linkConn) *livePi {
 			}
 			p.mu.Unlock()
 			if first {
-				go p.ping()
+				go p.c.pingEvery(livePiPing, p.quit)
 			}
 		}
 	}()
 	return p
-}
-
-// ping pings every 250 ms from the bridge's hello, until stop or a failed
-// write.
-func (p *livePi) ping() {
-	tick := time.NewTicker(livePiPing)
-	defer tick.Stop()
-	for seq := uint64(1); ; seq++ {
-		select {
-		case <-p.quit:
-			return
-		case <-tick.C:
-		}
-		if p.c.sendControl(call.Control{Type: call.TypePing, Ping: &call.Ping{Seq: seq, PiClockUS: time.Now().UnixMicro()}}) != nil {
-			return
-		}
-	}
 }
 
 func (p *livePi) stop() { p.once.Do(func() { close(p.quit) }) }
@@ -128,21 +111,20 @@ func (p *livePi) firstOf(typ string) time.Time {
 	return time.Time{}
 }
 
-// longestSilence gives the longest time with no message of the bridge
-// within [from, to], as the Pi measures it, and when it began.
-func (p *livePi) longestSilence(from, to time.Time) (time.Duration, time.Time) {
-	last, longest, at := from, time.Duration(0), from
-	for _, e := range p.entries() {
-		if e.at.Before(from) || e.at.After(to) {
-			continue
+// longestSilence gives the longest time with no message of the bridge from
+// its message at from until now, as the Pi would measure it, and when it
+// began. In a bubble the clock stands still while a goroutine computes or is
+// in a system call, so that time is added, less what the host took.
+func (p *livePi) longestSilence(t *testing.T, from time.Time) (time.Duration, time.Time) {
+	t.Helper()
+	got := append(p.entries(), liveEntry{at: time.Now(), host: hostClock()})
+	got = got[slices.IndexFunc(got, func(e liveEntry) bool { return !e.at.Before(from) }):]
+	longest, at := time.Duration(0), from
+	for i, e := range got[1:] {
+		last := got[i]
+		if d := e.at.Sub(last.at) + busyFor(t, last.host, e.host); d > longest {
+			longest, at = d, last.at
 		}
-		if d := e.at.Sub(last); d > longest {
-			longest, at = d, last
-		}
-		last = e.at
-	}
-	if d := to.Sub(last); d > longest {
-		longest, at = d, last
 	}
 	return longest, at
 }
@@ -176,8 +158,8 @@ type memLink struct {
 // and the time in which the host runs none of the process's goroutines does
 // not count. On the wall clock it did: a loaded host that stopped the bridge,
 // the relay and the Pi together for 250 ms read as the bridge's silence. The
-// time a goroutine computes or is in a system call does not count either, so
-// no test here sees a bridge that stalls that way.
+// time a goroutine computes or is in a system call does not count either:
+// bubble and longestSilence judge it apart.
 func startMemLink(t *testing.T) *memLink {
 	t.Helper()
 	return startMemLinkAs(t, linkPiName, nil)
@@ -188,7 +170,7 @@ func startMemLink(t *testing.T) *memLink {
 func startMemLinkAs(t *testing.T, certName string, auto *call.Hello) *memLink {
 	t.Helper()
 	piNet, mdNet := memnet.Listen(), memnet.Listen()
-	transport := &http.Transport{DialContext: mdNet.Dial}
+	transport := &http.Transport{DialContext: dialOnly(mdNet, memHTTPAddr)}
 	m := &memLink{
 		pi:       startLinkPiOn(t, memServer(piNet), newLinkCA(t), certName, auto),
 		md:       startLinkMetadataOn(t, memServer(mdNet)),
@@ -201,12 +183,12 @@ func startMemLinkAs(t *testing.T, certName string, auto *call.Hello) *memLink {
 
 // join makes l dial the Pi, through the relay, and the metadata server.
 func (m *memLink) join(l *linkClient) {
-	l.pi.netDial, l.pi.metadata = m.relay.ln.Dial, m.metadata
+	l.pi.netDial, l.pi.metadata = dialOnly(m.relay.ln, memTLSAddr), m.metadata
 }
 
 // joinDirect is join with no relay, which reads what the Pi does not.
 func (m *memLink) joinDirect(l *linkClient) {
-	l.pi.netDial, l.pi.metadata = m.relay.pi.Dial, m.metadata
+	l.pi.netDial, l.pi.metadata = dialOnly(m.relay.pi, memTLSAddr), m.metadata
 }
 
 // lagRelay is a relay between the bridge and the Pi, on the in-memory
@@ -421,7 +403,7 @@ func (r *liveRig) feed(d time.Duration) {
 // at 20 ms with silence frames, so the Pi never sees 250 ms with no message.
 // Here Attendee sends 1 s of audio, nothing for 2 s, then 1 s again.
 func TestTheCallMixKeepsItsCadenceThroughAGapInAttendeesAudio(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		r := startLiveRig(t)
 		r.feed(time.Second)
 		gapFrom := time.Now()
@@ -430,7 +412,7 @@ func TestTheCallMixKeepsItsCadenceThroughAGapInAttendeesAudio(t *testing.T) {
 		r.feed(time.Second)
 		end := time.Now()
 
-		if d, at := r.side.longestSilence(r.checkAt, end); d >= livePiSilence {
+		if d, at := r.side.longestSilence(t, r.checkAt); d >= livePiSilence {
 			t.Fatalf("after the chat check the Pi went %v with no message of the bridge, from %v after the check; want less than 250 ms",
 				d, at.Sub(r.checkAt))
 		}
@@ -459,7 +441,7 @@ func TestTheCallMixKeepsItsCadenceThroughAGapInAttendeesAudio(t *testing.T) {
 // link-up's time: a message received before it, which waited in the audio
 // queue, does not go on it, and one received after it does.
 func TestALinkUpWhileTheLoopIsHeldKeepsTheCallMixCadence(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		r := startLiveRig(t)
 		held, released := make(chan struct{}, 1), make(chan struct{})
 		r.api.fail(func(a *fakeAttendee) {
@@ -499,7 +481,7 @@ func TestALinkUpWhileTheLoopIsHeldKeepsTheCallMixCadence(t *testing.T) {
 		default:
 		}
 
-		if d, at := r.side.longestSilence(helloAt, until); d >= livePiSilence {
+		if d, at := r.side.longestSilence(t, helloAt); d >= livePiSilence {
 			t.Fatalf("on the link-up during the loop's hold the Pi went %v with no message of the bridge, from %v after its hello; want less than 250 ms",
 				d, at.Sub(helloAt))
 		}

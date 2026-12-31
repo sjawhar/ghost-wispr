@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -20,7 +19,7 @@ import (
 // event's bot, where the release bridge makes none
 // (TestNoBotWhileThePiRunsAFaultBuild).
 func TestTheTestBridgeMakesABotWithAFaultBuildPi(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		r := startLinkBridge(t, linkPiHello(call.BuildCallfault, 1), botCalEvent("ev1", botT0.Add(2*time.Minute), botT0.Add(32*time.Minute)))
 		clockWaitFor(t, func() bool { return len(r.pi.controlsOf(t, call.TypeHello)) == 1 }, "the bridge's hello at the Pi")
 		if h := r.pi.controlsOf(t, call.TypeHello)[0].Hello; h.Build != call.BuildCallfault {
@@ -42,32 +41,30 @@ func TestAnExpiredRunSpecDialsNoPi(t *testing.T) {
 		{"an end time ahead (control)", faultStart.Add(time.Hour), true},
 		{"an end time that passed", faultStart.Add(-time.Minute), false},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				m := startMemLinkAs(t, linkPiName, linkPiHello(call.BuildCallfault, 1))
-				clk := newFakeClock(faultStart)
-				log := &faultLog{}
-				ls := linkSettings(m.pi, m.md)
-				link := newLinkClient(&ls, m.pi.ca.roots, clk, log.logger())
-				m.join(link)
-				s := settings{RunSpecFile: faultWriteSpec(t, faultSpec(tc.end)), BridgeKey: []byte("bridge-key")}
-				deps := bridgeDeps{API: newFakeAttendee(clk), Link: link, Clock: clk, Log: log.logger(), Sockets: &botSockets{}}
+		runInBubble(t, tc.name, func(t *testing.T) {
+			m := startMemLinkAs(t, linkPiName, linkPiHello(call.BuildCallfault, 1))
+			clk := newFakeClock(faultStart)
+			log := &faultLog{}
+			ls := linkSettings(m.pi, m.md)
+			link := newLinkClient(&ls, m.pi.ca.roots, clk, log.logger())
+			m.join(link)
+			s := settings{RunSpecFile: faultWriteSpec(t, faultSpec(tc.end)), BridgeKey: []byte("bridge-key")}
+			deps := bridgeDeps{API: newFakeAttendee(clk), Link: link, Clock: clk, Log: log.logger(), Sockets: &botSockets{}}
 
-				b := faultStartBridge(t, &s, &deps)
-				if tc.dials {
-					clockWaitFor(t, link.Up, "the link to the Pi")
-				} else {
-					log.waitLines(t, "RUN-SPEC-REFUSED", 1)
-					time.Sleep(200 * time.Millisecond) // a dial would have begun by now
-				}
-				b.stillRunning(t)
-				if err := b.stop(t); err != nil {
-					t.Fatalf("startBridge: %v", err)
-				}
-				if n := m.pi.handshakeCount(); !tc.dials && n != 0 {
-					t.Fatalf("TLS handshakes with the Pi = %d after an expired run spec, want none", n)
-				}
-			})
+			b := faultStartBridge(t, &s, &deps)
+			if tc.dials {
+				clockWaitFor(t, link.Up, "the link to the Pi")
+			} else {
+				log.waitLines(t, "RUN-SPEC-REFUSED", 1)
+				time.Sleep(200 * time.Millisecond) // a dial would have begun by now
+			}
+			b.stillRunning(t)
+			if err := b.stop(t); err != nil {
+				t.Fatalf("startBridge: %v", err)
+			}
+			if n := m.pi.handshakeCount(); !tc.dials && n != 0 {
+				t.Fatalf("TLS handshakes with the Pi = %d after an expired run spec, want none", n)
+			}
 		})
 	}
 }
@@ -78,7 +75,7 @@ func TestAnExpiredRunSpecDialsNoPi(t *testing.T) {
 // while the bot is in the call, its hello naming the event pass the Pi's
 // ParseControl and reach the Pi, and no send fails.
 func TestTheTestBridgesCallMessagesAndHelloForARunSpecBotReachThePi(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		m := startMemLinkAs(t, linkPiName, linkPiHello(call.BuildCallfault, 1))
 		clk := newFakeClock(faultStart)
 		log := &faultLog{}

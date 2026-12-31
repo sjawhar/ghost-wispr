@@ -90,7 +90,8 @@ func mainServeBridge(t *testing.T, s *settings) (stop func()) {
 			}
 		}
 		cancel()
-		if !errors.Is(early, syscall.EADDRINUSE) && longest < time.Second || try == 5 {
+		explained := errors.Is(early, syscall.EADDRINUSE) || longest >= time.Second
+		if !explained || try == 5 {
 			t.Fatalf("serveBridge returned %v before its servers were up (try %d; the longest stop of the host %v)", early, try, longest)
 		}
 		t.Logf("try %d: %v; choosing the ports again", try, early)

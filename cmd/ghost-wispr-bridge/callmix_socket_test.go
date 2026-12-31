@@ -39,13 +39,12 @@ const (
 	// them at once and the next can come early. One hold of 190 ms does it, and
 	// so do shorter ones in a row.
 	writerHeld = (linkQueueFrames - mixCatchUp - 2) * callMixBeat
-	// socketGaps is on how many link-ups in a row the call mix must miss a
-	// frame just after the writer stood still for writerHeld, for the test to
-	// fail. A gap with no such hold fails it at once, and so does one of more
-	// frames than the hold can drop. A host can hold a thread, so one such gap
-	// does not show a fault of the bridge. A bridge that holds its own writer
-	// on some link-ups passes, unless three in a row show it.
-	socketGaps = 3
+	// socketJudged is how many link-ups in a row the test judges, each after a
+	// write that the Pi blocked: a fault can show on every other link-up alone.
+	socketJudged = 2
+	// socketSpoiled is how many link-ups the host may spoil before the test
+	// gives up: it kept the writer from running so long that a frame was lost.
+	socketSpoiled = 10
 )
 
 // piSocket is the Pi's end of one connection. After stopReading it takes
@@ -178,25 +177,30 @@ func (c *bridgeSocket) writeLimit() time.Duration {
 }
 
 // heldBefore gives how long the bridge's writer stood still just before at, in
-// all: the time between the ends of two writes, less a beat, for each such time
-// that ended in the last linkQueueFrames beats, which is what the queue holds.
-// Of a time that ends after at, only the part before it counts: a later hold
-// drops no earlier frame.
-func (c *bridgeSocket) heldBefore(at time.Time) time.Duration {
+// all, and how much of that the host took: the time between the ends of two
+// writes, less a beat, for each such time that ended in the last
+// linkQueueFrames beats, which is what the queue holds. Of a time that ends
+// after at, only the part before it counts: a later hold drops no earlier
+// frame.
+func (c *bridgeSocket) heldBefore(t *testing.T, at time.Time) (held, byHost time.Duration) {
+	t.Helper()
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	ends := slices.Clone(c.ends)
+	c.mu.Unlock()
 	from := at.Add(-linkQueueFrames * callMixBeat)
-	var held time.Duration
-	for i := 1; i < len(c.ends) && c.ends[i-1].Before(at); i++ {
-		end := c.ends[i]
+	for i := 1; i < len(ends) && ends[i-1].Before(at); i++ {
+		end := ends[i]
 		if end.After(at) {
 			end = at
 		}
-		if end.After(from) {
-			held += max(0, end.Sub(c.ends[i-1])-callMixBeat)
+		still := end.Sub(ends[i-1]) - callMixBeat
+		if still <= 0 || !end.After(from) {
+			continue
 		}
+		held += still
+		byHost += min(still, hostTook(t, hostClockAt(ends[i-1]), hostClockAt(end)))
 	}
-	return held
+	return held, byHost
 }
 
 func (c *bridgeSocket) failure() *failedWrite {
@@ -292,27 +296,11 @@ func (l *socketLink) serve() {
 			first := e.typ == call.TypeHello && len(l.got) == 1
 			l.mu.Unlock()
 			if first {
-				go l.ping()
+				go l.c.pingEvery(livePiPing, l.quit)
 			}
 		}
 	}()
 	_ = l.c.sendControl(call.Control{Type: call.TypeHello, Hello: linkPiHello(call.BuildRelease, 1)})
-}
-
-// ping pings every 250 ms, as the Pi does, until stop or a failed write.
-func (l *socketLink) ping() {
-	tick := time.NewTicker(livePiPing)
-	defer tick.Stop()
-	for seq := uint64(1); ; seq++ {
-		select {
-		case <-l.quit:
-			return
-		case <-tick.C:
-		}
-		if l.c.sendControl(call.Control{Type: call.TypePing, Ping: &call.Ping{Seq: seq, PiClockUS: time.Now().UnixMicro()}}) != nil {
-			return
-		}
-	}
 }
 
 func (l *socketLink) stop() { l.once.Do(func() { close(l.quit) }) }
@@ -563,7 +551,8 @@ func blockAWrite(t *testing.T, s *socketPi, last *socketLink, logs *linkLog) (*s
 // the Pi never blocked: the test takes the next link and stops the Pi of that
 // one. The two ends of the socket say which happened, from the write before
 // the one that failed and from the deadline it was given. Nor does a gap in the
-// sequence count at once when the writer stood still before it (socketGaps).
+// sequence count when the host kept the bridge's writer from running before it,
+// as the witness saw (heldBefore).
 func TestTheBridgeRecoversFromAPiThatStopsReadingItsSocket(t *testing.T) {
 	ln := listenForPi(t)
 	pi := startLinkPiOn(t, memServer(ln), newLinkCA(t), linkPiName, nil)
@@ -578,10 +567,10 @@ func TestTheBridgeRecoversFromAPiThatStopsReadingItsSocket(t *testing.T) {
 		l.pi.netDial, l.pi.metadata = sockets.dial, &http.Client{Transport: transport}
 	}, logs, s)
 
-	var stopped, next, back *socketLink
-	var w *failedWrite
-	var frames []mixEntry
-	for gaps := 0; frames == nil; {
+	var stopped *socketLink
+	for judged, spoiled := 0, 0; judged < socketJudged; {
+		var next, back *socketLink
+		var w *failedWrite
 		stopped, w = blockAWrite(t, s, stopped, logs)
 		clockWaitFor(t, func() bool { next = ready(s.since(stopped), 0); return next != nil }, "the bridge to dial again after the failed write")
 		clockWaitFor(t, func() bool { back = ready(s.since(stopped), socketMixFrames); return back != nil },
@@ -589,40 +578,54 @@ func TestTheBridgeRecoversFromAPiThatStopsReadingItsSocket(t *testing.T) {
 		if first := back.entries()[0]; first.typ != call.TypeHello {
 			t.Fatalf("the bridge's first message on the link-up after the failed write is a %s, want its hello", first.typ)
 		}
-		frames = back.mix()[:socketMixFrames]
+		frames := back.mix()[:socketMixFrames]
 		before := stopped.mix()
 		if last := before[len(before)-1].seq; frames[0].seq <= last {
 			t.Fatalf("the call mix starts the link-up after the failed write at sequence %d, and the link before it ended at %d; a link-up starts no new sequence",
 				frames[0].seq, last)
 		}
-		for i, f := range frames[1:] {
-			if f.seq == frames[i].seq+1 {
-				continue
-			}
-			held := back.bridge.heldBefore(f.at)
-			gap := fmt.Sprintf("frames %d and %d of the call mix on the new link-up have sequences %d and %d; want each one more than the last; the bridge's writer stood still for %v before it",
-				i, i+1, frames[i].seq, f.seq, held)
-			// The queue keeps what comes in the first writerHeld of a hold, and
-			// only the rest is dropped. A bridge that loses frames in a row writes
-			// none meanwhile, which alone reads as a hold, but as one too short
-			// for them. Half of writerHeld is room for a beat that comes early.
-			lost := time.Duration(f.seq-frames[i].seq-1) * callMixBeat
-			if gaps++; gaps == socketGaps || held < writerHeld || lost > held-writerHeld/2 || f.seq <= frames[i].seq {
-				t.Fatalf("%s; link-ups in a row with a gap: %d", gap, gaps)
+		if gap := gapByHost(t, back.bridge, frames); gap != "" {
+			if spoiled++; spoiled > socketSpoiled {
+				t.Fatalf("the host spoiled %d link-ups; the last: %s", spoiled, gap)
 			}
 			t.Logf("link %d: %s; the test stops the Pi of this link-up", len(s.all()), gap)
-			frames = nil
-			break
+			judged = 0
+			continue
 		}
+		judged++
+		// The socket opened before the link-up, and the beat starts on the
+		// link-up, so no frame of it was due before. One beat may make up at
+		// most mixCatchUp frames, and the rest are 20 ms apart.
+		took := frames[socketMixFrames-1].at.Sub(back.pi.opened)
+		if want := (socketMixFrames - 1 - mixCatchUp) * callMixBeat; took < want {
+			t.Fatalf("%d frames of the call mix came within %v of the new link; the 20 ms beat takes at least %v, with at most %d of them made up",
+				socketMixFrames, took, want, mixCatchUp)
+		}
+		t.Logf("the socket filled in %v, the write failed %v later, the bridge dialed again %v after that, and %d frames of the call mix came in %v",
+			w.began.Sub(stopped.pi.stoppedAt()), w.ended.Sub(w.began), next.pi.opened.Sub(w.ended), socketMixFrames, took)
 	}
-	// The socket opened before the link-up, and the beat starts on the
-	// link-up, so no frame of it was due before. One beat may make up at most
-	// mixCatchUp frames, and the rest are 20 ms apart.
-	took := frames[socketMixFrames-1].at.Sub(back.pi.opened)
-	if want := (socketMixFrames - 1 - mixCatchUp) * callMixBeat; took < want {
-		t.Fatalf("%d frames of the call mix came within %v of the new link; the 20 ms beat takes at least %v, with at most %d of them made up",
-			socketMixFrames, took, want, mixCatchUp)
+}
+
+// gapByHost fails the test at a gap in the sequence of frames, unless the host
+// kept the bridge's writer from running long enough before it to drop as many
+// frames as were lost: then it says so.
+func gapByHost(t *testing.T, bridge *bridgeSocket, frames []mixEntry) string {
+	t.Helper()
+	for i, f := range frames[1:] {
+		if f.seq == frames[i].seq+1 {
+			continue
+		}
+		held, byHost := bridge.heldBefore(t, f.at)
+		gap := fmt.Sprintf("frames %d and %d of the call mix on the new link-up have sequences %d and %d; want each one more than the last; the bridge's writer stood still for %v before it, %v of that by the host",
+			i, i+1, frames[i].seq, f.seq, held, byHost)
+		// The queue keeps what comes in the first writerHeld of a hold, and
+		// only the rest is dropped. Half of writerHeld is room for a beat that
+		// comes early.
+		lost := time.Duration(f.seq-frames[i].seq-1) * callMixBeat
+		if byHost < writerHeld || lost > byHost-writerHeld/2 || f.seq <= frames[i].seq {
+			t.Fatal(gap)
+		}
+		return gap
 	}
-	t.Logf("the socket filled in %v, the write failed %v later, the bridge dialed again %v after that, and %d frames of the call mix came in %v",
-		w.began.Sub(stopped.pi.stoppedAt()), w.ended.Sub(w.began), next.pi.opened.Sub(w.ended), socketMixFrames, took)
+	return ""
 }

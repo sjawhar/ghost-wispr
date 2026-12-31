@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/calendar"
@@ -79,7 +78,7 @@ func restartRun(t *testing.T, s *settings, api *fakeAttendee, cal *fakeCalendar,
 // A restarted bridge makes each bot's socket secret again from the nonce in
 // its metadata, so Attendee's reconnect on the bot's old URL is taken.
 func TestABotsSocketSecretSurvivesABridgeRestart(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		clk := newFakeClock(botT0)
 		api := newFakeAttendee(clk)
 		cal := newFakeCalendar(clk, botCalEvent("ev1", botT0.Add(2*time.Minute), botT0.Add(32*time.Minute)))
