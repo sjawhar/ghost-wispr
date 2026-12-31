@@ -739,6 +739,10 @@ const (
 	watchOther   = 6 * time.Second
 )
 
+// answerHeardLag is the lag the head's watch fix allows (red control: no
+// fix here, the constant alone).
+const answerHeardLag = 3 * time.Second
+
 // watchTurn arms the watch on text, a turn of Sami's judged no echo: if no
 // speech of the voice's begins and no line of the program's starts before
 // it ends (a call holds it until its result was given: releaseWatch),

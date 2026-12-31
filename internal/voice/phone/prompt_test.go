@@ -308,3 +308,43 @@ func TestAProposalNoAnswerCameToIsDropped(t *testing.T) {
 	}
 	waitFor(t, "the voice to be told", func() bool { return g.conv.told("was dropped and nothing was sent") > 0 })
 }
+
+// TestTheVoicesTranscriptOfATakenAnswerGetsNoLine fails if the voice's
+// transcript of Sami's plain answer, which comes after the program took
+// the same words itself and its line began, gets a line that says nothing
+// waits: in the round 9 smoke call, "Nothing is waiting for a yes."
+// followed "Approved.". The control: the voice's transcript of a plain yes
+// that comes once answerHeardLag has passed, with nothing waiting, still
+// gets the line.
+func TestTheVoicesTranscriptOfATakenAnswerGetsNoLine(t *testing.T) {
+	for _, tc := range []struct {
+		name, answer string
+		lag          time.Duration
+		quiet        bool
+	}{
+		{"a yes the program committed", "Yes.", 0, true},
+		{"a no the program took", "No.", 0, true},
+		{"control: a yes once the lag passed", "Yes.", answerHeardLag + 200*time.Millisecond, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c, conv, f, id := r8Proposal(t)
+			p, ok := propHeard(t, c)
+			if !ok {
+				t.Fatal("no proposal waits for an answer")
+			}
+			v := propVerdict(&p, tc.answer, 2*time.Second)
+			c.decide(&p, &v)
+			waitFor(t, "the answer to end the proposal", func() bool { return f.ActState(id) != StateProposed })
+			time.Sleep(tc.lag)
+			propUtter(t, c, conv, tc.answer)
+			if tc.quiet {
+				time.Sleep(r8Nothing + time.Second)
+				r8Quiet(t, f.cfg.Audit, r8NoYes, r8NoAnswer, r8Again)
+				return
+			}
+			r8PlayedAt(t, f.cfg.Audit, r8NoYes)
+			r8Unanswered(t, f.cfg.Audit, "yes")
+		})
+	}
+}
