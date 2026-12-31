@@ -417,13 +417,16 @@ func TestABargeInDoesNotCutTheOutcomeLine(t *testing.T) {
 	}()
 	playStart(t, c, conv, 1)
 	outWait(t, "the voice's speech to play", func() bool { return pb.Played() > 200*time.Millisecond })
-	// A comment is sent while the voice speaks: its line plays over it.
-	f.queueDone(outPending("comment", "", StateSent, nil))
-	outWait(t, "the line to start", func() bool { return len(outEvents(c.cfg.Audit, "outcome_played", "Comment posted.")) > 0 })
-	// The line's 250 ms of lead and 400 ms of words are played in real
+	// A write's outcome comes while the voice speaks: its line plays over
+	// it. The longest of the test's clips, so the barge-in comes well
+	// inside it.
+	const line = "Maybe not sent. Check it in Dispatch."
+	f.queueDone(outPending("answer_ask", "", StateUnknown, errors.New("no answer came")))
+	outWait(t, "the line to start", func() bool { return len(outEvents(c.cfg.Audit, "outcome_played", line)) > 0 })
+	// The line's 250 ms of lead and 840 ms of words are played in real
 	// time: 450 ms in, its words play, and it has not ended.
 	time.Sleep(450 * time.Millisecond)
-	if events := outEvents(c.cfg.Audit, "outcome_heard", "Comment posted."); len(events) != 0 {
+	if events := outEvents(c.cfg.Audit, "outcome_heard", line); len(events) != 0 {
 		t.Fatalf("the line ended %v before the barge-in, so the test proves nothing", events)
 	}
 	// Sami talks over both: the call's barge-in.
@@ -436,9 +439,19 @@ func TestABargeInDoesNotCutTheOutcomeLine(t *testing.T) {
 		}
 		return false
 	})
-	fields := outHeard(t, c.cfg.Audit, "Comment posted.")
+	fields := outHeard(t, c.cfg.Audit, line)
 	if fields["heard"] != true {
 		t.Errorf("the barge-in cut the outcome line: %v", fields)
+	}
+	// The barge-in came while the line played, or the test proves nothing.
+	order := []string{}
+	for _, e := range c.cfg.Audit.Events() {
+		if e.Event == "barge_in" || e.Event == "outcome_heard" && e.Fields["line"] == line {
+			order = append(order, e.Event)
+		}
+	}
+	if len(order) == 0 || order[0] != "barge_in" {
+		t.Fatalf("the audit's order is %q: the line ended before the barge-in, so the test proves nothing", order)
 	}
 	// The control: the barge-in cut the voice's speech.
 	if err := <-wrote; !errors.Is(err, audio.ErrCancelled) {
