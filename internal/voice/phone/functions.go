@@ -889,7 +889,9 @@ func (f *Functions) Authorize(call *tools.Call, t Turn) (why, say string) {
 		}
 		return "Not done: " + refusal + ".", plainly(kind, title)
 	}
-	if !f.use(t, kind, key) {
+	// The action is the function and its kind: telling an agent and asking
+	// it are two, an approval and a request for changes two.
+	if !f.use(t, call.Name+" "+kind, key) {
 		return "Not done: Sami's words already made this write once; one request makes one write.",
 			"Nothing more was written. Ask Sami whether he wants it done again, and act when he says so."
 	}
