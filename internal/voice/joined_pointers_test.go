@@ -412,6 +412,7 @@ func TestARoundsIntervalRunsFromItsStart(t *testing.T) {
 	close(release)
 	eventually(t, "the first pointer", func() bool { return len(rig.envoy.to("agent-1")) == 1 })
 	eventually(t, "the first round to write the pointer down", func() bool { return rig.rounds.recorded(1) })
+	rig.awaitLoopWaits()
 	rig.say("sess-1", "the hinge is cut")
 	next, let := rig.envoy.holdNextSend()
 
@@ -434,10 +435,12 @@ func TestALineJustAfterAPointerIsNamedWithinTheInterval(t *testing.T) {
 	rig.run()
 	eventually(t, "the first pointer", func() bool { return len(rig.envoy.to("agent-1")) == 1 })
 	first := rig.envoy.to("agent-1")[0]
-	// The round that sent it must be over before the clock moves: a step
-	// that lands inside a round makes that round outlast its own interval,
-	// and the loop then waits a whole one more.
+	// The round that sent it must be over, and the loop waiting for the
+	// next, before the clock moves: a step that lands inside a round, or
+	// before the loop has checked how long that round took, makes that round
+	// outlast its own interval, and the loop then waits a whole one more.
 	eventually(t, "the first round to write the pointer down", func() bool { return rig.rounds.recorded(1) })
+	rig.awaitLoopWaits()
 	started, release := rig.envoy.holdNextSend()
 	rig.clock.Advance(time.Second)
 	rig.say("sess-1", "the hinge is cut")

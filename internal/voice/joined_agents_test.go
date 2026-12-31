@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -301,6 +302,9 @@ type joinRig struct {
 	clock  *fakeclock.Clock
 	holds  *joinAppends
 	roster *JoinedAgents
+	// loop is the id of the goroutine that runs the roster's loop (run),
+	// 0 before it starts.
+	loop atomic.Int64
 
 	mu      sync.Mutex
 	meeting string
@@ -589,7 +593,7 @@ func (r *joinRig) run() {
 	r.t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { defer close(done); r.roster.Run(ctx) }()
+	go func() { defer close(done); r.loop.Store(goroutineID()); r.roster.Run(ctx) }()
 	r.t.Cleanup(func() {
 		cancel()
 		select {
@@ -598,6 +602,57 @@ func (r *joinRig) run() {
 			r.t.Error("the roster's loop did not return within 10 s of the test's end")
 		}
 	})
+}
+
+// awaitLoopWaits waits until the roster's loop (run) waits for its next
+// round: the round has returned and the loop has checked whether it took
+// longer than its interval. Run's first select has a default case, so the
+// loop's goroutine blocked in a select is in its second, the wait for the
+// round it armed. A test that steps the clock to that round's due instant
+// before then can fire the timer while the loop still checks the round
+// before, which it reads as a round that outlasted its interval, and the
+// next round then comes a whole interval late. The pointer's store write
+// (countingStore) is not that signal: the round's last goroutines and the
+// loop's check come after it.
+func (r *joinRig) awaitLoopWaits() {
+	r.t.Helper()
+	eventually(r.t, "the roster's loop to wait for its next round", func() bool {
+		id := r.loop.Load()
+		return id != 0 && goroutineBlockedIn(id, "[select", "(*JoinedAgents).Run(")
+	})
+}
+
+// goroutineID is the id the runtime prints for the calling goroutine.
+func goroutineID() int64 {
+	buf := make([]byte, 64)
+	buf = buf[:runtime.Stack(buf, false)]
+	field, _, _ := strings.Cut(strings.TrimPrefix(string(buf), "goroutine "), " ")
+	id, err := strconv.ParseInt(field, 10, 64)
+	if err != nil {
+		panic(fmt.Sprintf("read the goroutine id from %q: %v", buf, err))
+	}
+	return id
+}
+
+// goroutineBlockedIn reports whether goroutine id is in the state state
+// with frame in its stack.
+func goroutineBlockedIn(id int64, state, frame string) bool {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	prefix := fmt.Sprintf("goroutine %d %s", id, state)
+	for g := range strings.SplitSeq(string(buf), "\n\n") {
+		if strings.HasPrefix(g, prefix) {
+			return strings.Contains(g, frame)
+		}
+	}
+	return false
 }
 
 // listed are the agents the page of recorder session id lists.
