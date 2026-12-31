@@ -26,16 +26,19 @@ import (
 // for as long as the collector takes. It counts, by stack, what the non-test
 // code of this package allocated in 100 turns of 20 ms (the memory profile at
 // rate 1, allocated), so another test's goroutine cannot pass or fail it. The
-// count holds the end of each input's speech and its next start, and a join:
-// after 50 counted turns the writer stops until the speech of each has ended,
-// as a writer that a busy host holds up does, the next turn starts each
-// again, and a second playback's audio then joins the voice's speech.
+// count holds four ends of each input's speech, each followed by a new start
+// that a second playback's audio joins: after 60 counted turns, four times,
+// the writer stops until the speech of each input has ended, as a writer that
+// a busy host holds up does, the next turn starts each again, and the second
+// playback's audio then joins the voice's speech. So the input's two lists of
+// a speech's joins, which trade arrays at each end (joins, endJoins), are each
+// used and then used again in the count.
 func TestTheMixerAndWriteAllocateNothing(t *testing.T) {
 	defer func(rate int) { runtime.MemProfileRate = rate }(runtime.MemProfileRate)
 	runtime.MemProfileRate = 1
 	for _, traced := range []bool{false, true} {
 		if sites := speechAndChimeAllocations(t, traced); len(sites) > 0 {
-			t.Errorf("with a trace running %t, the Output allocated in 100 turns of 20 ms of speech and chime, in which the speech and the chime each ended and started again once and a playback joined the speech: %q", traced, sites)
+			t.Errorf("with a trace running %t, the Output allocated in 100 turns of 20 ms of speech and chime, in which the speech and the chime each ended and started again four times and a playback joined each new speech: %q", traced, sites)
 		}
 	}
 }
@@ -107,29 +110,34 @@ func speechAndChimeAllocations(t *testing.T, traced bool) []string {
 		turn()
 	}
 	before := allocationsHere()
-	for range 50 {
+	for range 60 {
 		turn()
 	}
-	stop()
-	for _, n := range starts {
-		n.Store(0)
-	}
-	joins.Store(0)
-	for i := range 50 {
-		if i == 5 {
-			join()
+	const restarts = 4
+	for r := range restarts {
+		stop()
+		if r == 0 { // count from the first stop, which reports the warm-up's join
+			for _, n := range starts {
+				n.Store(0)
+			}
+			joins.Store(0)
 		}
-		turn()
+		for i := range 10 {
+			if i == 5 {
+				join()
+			}
+			turn()
+		}
 	}
 	after := allocationsHere()
-	stop() // the speech under way ends, and with it the join's report
+	stop() // the speech under way ends, and with it the last join's report
 	for in, n := range starts {
-		if n.Load() == 0 {
-			t.Fatalf("fixture: the speech on %s did not start again after the writer stopped", in)
+		if got := n.Load(); got < restarts {
+			t.Fatalf("fixture: the speech on %s started %d times after the writer first stopped, want %d", in, got, restarts)
 		}
 	}
-	if joins.Load() == 0 {
-		t.Fatal("fixture: no playback's audio joined the voice's speech after the writer stopped")
+	if got := joins.Load(); got < restarts {
+		t.Fatalf("fixture: %d playbacks' audio joined a speech after the writer first stopped, want %d", got, restarts)
 	}
 	return allocated(before, after)
 }
