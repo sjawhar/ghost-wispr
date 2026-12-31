@@ -804,13 +804,15 @@ func NewOutput(cfg OutputConfig) *Output {
 		hear:      map[int]func(AudibleEvent){},
 		joining:   map[int]func(JoinEvent){},
 		eventWake: make(chan struct{}, 1),
-		// each event queue and its spare (deliver)
+		// the event queues, their spares (deliver) and the audible events
+		// that wait for their time (timed)
 		events:        make([]SpeechEvent, 0, queuedEvents),
 		eventsSpare:   make([]SpeechEvent, 0, queuedEvents),
 		audibles:      make([]AudibleEvent, 0, queuedEvents),
 		audiblesSpare: make([]AudibleEvent, 0, queuedEvents),
 		joins:         make([]JoinEvent, 0, queuedEvents),
 		joinsSpare:    make([]JoinEvent, 0, queuedEvents),
+		timed:         make([]timedAudible, 0, queuedEvents),
 	}
 	go o.run()
 	go o.dispatch()
@@ -2916,10 +2918,12 @@ func clip(s float32) int16 {
 	}
 }
 
-// queuedEvents is the room each of the Output's event queues, and each one's
-// spare, starts with (NewOutput). A speech's start, end, audible event and
-// joins come once a speech, and a delivery soon follows each, so a queue
-// seldom holds more than a few; one that grows keeps its room (deliver).
+// queuedEvents is the room that each of the Output's event queues, each
+// one's spare and its list of timed audible events start with (NewOutput). A
+// speech's start, end, audible event and joins come once a speech, and a
+// delivery or a settle soon follows each, so a list seldom holds more than a
+// few; one that grows keeps its room (deliver, settleAudibles). Two inputs
+// that start in one frame time two audible events at once.
 const queuedEvents = 16
 
 // emit queues a copy of e for the listeners. The caller holds mu.
