@@ -428,3 +428,30 @@ func TestAReviewIsBoundToTheVersionsSamiHeard(t *testing.T) {
 		t.Errorf("control: the review after Sami heard the new version = %+v", r)
 	}
 }
+
+// TestAReadIsToldOnlyWithEachDocumentsVersion fails if a review is queued
+// when the speech Sami heard after read_ask named the ask but not each
+// document with its version, or gave the documents each other's versions:
+// he received no version, or the wrong ones. The control: a speech that
+// gives each document its own version lets the review be queued.
+func TestAReadIsToldOnlyWithEachDocumentsVersion(t *testing.T) {
+	f := consentFunctions(t, consentStandIn())
+	const approve = `{"ask":"a3","decision":"approve"}`
+	run(t, f, "c1", "inbox", `{}`)
+	if r := run(t, f, "c2", "read_ask", `{"ask":"a3"}`); r.Status != tools.StatusOK {
+		t.Fatalf("read_ask = %+v", r)
+	}
+	for i, heard := range []string{
+		"Here is the release checklist for the mobile app.",
+		"The checklist is at version 2 and the rollback plan at version 4.",
+	} {
+		f.Heard(heard, time.Now())
+		if r := run(t, f, fmt.Sprint("r", i), "review", approve); r.Status == tools.StatusOK {
+			t.Errorf("after Sami heard %q a review was queued: %s", heard, r.Output)
+		}
+	}
+	f.Heard("The checklist is at version four and the rollback plan at version 2.", time.Now())
+	if r := run(t, f, "ok", "review", approve); r.Status != tools.StatusOK {
+		t.Errorf("control: the review after Sami heard each document's version = %+v", r)
+	}
+}
