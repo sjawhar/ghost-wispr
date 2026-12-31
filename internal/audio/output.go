@@ -432,7 +432,9 @@ type outputInput struct {
 	// did not start it, in the order it first took each (JoinEvent). The
 	// playback that started it is marked as in it from its start (mixFrame),
 	// and so joins nothing; no pointer to it is kept, so that the Output
-	// holds no playback that played all its audio.
+	// holds no playback that played all its audio. joins and endJoins trade
+	// arrays at each speech's end and are emptied, not dropped, so that a
+	// join allocates nothing (Begin gives each room for queuedEvents).
 	joins []pendingJoin
 
 	// takenFrame is the newest frame with its speech's audio that the
@@ -837,7 +839,8 @@ func (o *Output) Begin(input string, owner any) *Playback {
 	defer o.mu.Unlock()
 	in := o.inputs[input]
 	if in == nil {
-		in = &outputInput{name: input, gen: &playGen{}, tails: make([]tail, 0, 4)}
+		in = &outputInput{name: input, gen: &playGen{}, tails: make([]tail, 0, 4),
+			joins: make([]pendingJoin, 0, queuedEvents), endJoins: make([]pendingJoin, 0, queuedEvents)}
 		o.inputs[input] = in
 		o.order = append(o.order, in)
 	}
@@ -1922,6 +1925,12 @@ func (in *outputInput) land(j int, pb *Playback) {
 // would otherwise open the device again at once, again and again.
 func (o *Output) run() {
 	defer close(o.done)
+	// The runtime gives a goroutine a timer at its first sleep and keeps it
+	// until the goroutine exits (runtime.timeSleep). The mixer sleeps in its
+	// pacer only once it is ahead of the stream, which a busy host can put
+	// off until after the first speeches: it takes its timer now, so that no
+	// speech's pacing allocates it.
+	time.Sleep(time.Nanosecond)
 	failing := false
 	for {
 		o.mu.Lock()
@@ -2593,7 +2602,8 @@ func (o *Output) emitEndLocked(in *outputInput, at time.Time, atMono int64) {
 			o.joins = append(o.joins, JoinEvent{Input: e.Input, Speech: e.Speech, Owner: j.owner})
 		}
 	}
-	in.endJoins = nil
+	clear(in.endJoins)
+	in.endJoins = in.endJoins[:0]
 }
 
 // mixFrame mixes the inputs' next frame into frame, the call inputs' with
@@ -2648,7 +2658,8 @@ func (o *Output) mixFrame(frame []int16, sum []float32, rate, hist int, now time
 				pb := in.segments[0].pb
 				started = pb.owner
 				o.speeches++
-				in.speech, in.joins = o.speeches, nil
+				clear(in.joins)
+				in.speech, in.joins = o.speeches, in.joins[:0]
 				pb.speech = in.speech
 			}
 			in.seq = o.mixed
@@ -2878,7 +2889,10 @@ func (o *Output) endSpeech(in *outputInput, now time.Time, cancelled bool) {
 	// end either.
 	if !in.startPending {
 		in.endEvent = SpeechEvent{Input: in.name, Speech: in.speech, Played: in.spoken.total(), Cancelled: cancelled, Owner: in.owner}
-		in.endJoins = in.joins
+		// The joins become the end's, and the end's emptied array, which
+		// emitEndLocked has reported or a newer end drops, the next speech's.
+		clear(in.endJoins)
+		in.endJoins, in.joins = in.joins, in.endJoins[:0]
 		if !cancelled && in.endClock.position == in.audioTo && in.endClock.confirmed {
 			in.endEvent.AudibleEnd = in.endClock.at
 			in.endEvent.AudibleEndMono = in.endClock.mono
@@ -2895,7 +2909,8 @@ func (o *Output) endSpeech(in *outputInput, now time.Time, cancelled bool) {
 	}
 	in.speaking, in.startPending, in.cancelled, in.cancelAt, in.cut, in.spoken, in.quietAt, in.owner = false, false, false, time.Time{}, false, playedTime{}, time.Time{}, nil
 	in.cutSpeech = false
-	in.joins = nil
+	clear(in.joins)
+	in.joins = in.joins[:0]
 	in.endClock = speechEndClock{}
 	in.audiblePending = false
 	if in.unsettled != nil {
@@ -2918,12 +2933,16 @@ func clip(s float32) int16 {
 	}
 }
 
-// queuedEvents is the room that each of the Output's event queues, each
-// one's spare and its list of timed audible events start with (NewOutput). A
-// speech's start, end, audible event and joins come once a speech, and a
-// delivery or a settle soon follows each, so a list seldom holds more than a
-// few; one that grows keeps its room (deliver, settleAudibles). Two inputs
-// that start in one frame time two audible events at once.
+// queuedEvents is the room that each of the Output's event lists starts
+// with: its event queues, each one's spare and its timed audible events
+// (NewOutput), and each input's joins (Begin). A speech's start, end and
+// audible event come once a speech, a join once for each playback that joins
+// it, and a delivery or a settle soon follows each, so a list seldom holds
+// more than a few. A list grows only when it must hold more than it ever has,
+// and it keeps the room it grows to (deliver, settleAudibles, endSpeech).
+// timed, for one, holds an event for each input whose speech waits to be
+// timed: it grows only when more than 16 inputs wait together, and not again
+// when as many wait later.
 const queuedEvents = 16
 
 // emit queues a copy of e for the listeners. The caller holds mu.
