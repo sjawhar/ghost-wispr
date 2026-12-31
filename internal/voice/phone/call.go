@@ -459,15 +459,22 @@ func (c *Call) onHeard(e *voice.TalkEvent) {
 		c.out.Cancel(audio.InputVoice)
 		c.cfg.Audit.Write("", "barge_in", map[string]any{"speech": speech, "text": text})
 	}
-	c.reply(text, now)
+	c.reply(text, said, now)
 }
 
 // reply takes Sami's words, judged no echo, as his answer to the pending
 // proposal (Functions.replyTo): a plain yes after he heard it whole
 // commits it, other words drop it. The voice is told what came of it.
-func (c *Call) reply(text string, at time.Time) {
+// Words that are all words the voice played in the echo window (played)
+// answer nothing: a one-word "yes" the voice said can come back through
+// the microphone, and the echo check judges two words or more.
+func (c *Call) reply(text, played string, at time.Time) {
 	p, ok := c.cfg.Functions.proposalOf(c.fc.key)
 	if !ok {
+		return
+	}
+	if allPlayed(text, played) {
+		c.cfg.Audit.Write("", "echo_suspect", map[string]any{"text": text, "act": p.id, "why": "every word was played in the echo window: it answers no proposal"})
 		return
 	}
 	c.mu.Lock()

@@ -340,6 +340,25 @@ func leading(toks []string, ps [][]string) int {
 	return 0
 }
 
+// allPlayed reports whether every word of text is one the voice played in
+// the echo window (played, as the echo check reads it): such a transcript
+// can be the voice's own words come back through the microphone, and a
+// one-word "yes", which the echo check (two words or more) cannot judge,
+// must never answer a proposal.
+func allPlayed(text, played string) bool {
+	words := strings.Fields(norm(text))
+	if len(words) == 0 {
+		return false
+	}
+	said := strings.Fields(norm(played))
+	for _, w := range words {
+		if !slices.Contains(said, w) {
+			return false
+		}
+	}
+	return true
+}
+
 // plainYes reports whether text is a plain yes to a proposal whose action
 // words are verbs: affirmatives ("yes", "go ahead", "send it"), and maybe
 // the proposal's own verb ("yes, approve it"), and nothing else. A
@@ -368,7 +387,10 @@ func plainYes(text string, verbs [][]string) bool {
 	return yes
 }
 
-// ending is what a proposal of kind asks Sami to do.
+// ending is what a proposal of kind asks Sami to do. In confirm mode it
+// asks a question that holds no word a plain yes is made of (affirmatives,
+// a proposal's verbs): the proposal's own last words, echoed back from the
+// speaker, can never be taken for Sami's yes (allPlayed).
 func (f *Functions) ending(kind string) string {
 	if f.mode == PostAtOnce {
 		secs := max(1, int(f.queue.Wait().Round(time.Second)/time.Second))
@@ -380,11 +402,11 @@ func (f *Functions) ending(kind string) string {
 	}
 	switch kind {
 	case kindDelete:
-		return "Say yes to delete it; anything else drops it."
+		return "Do you want it deleted? Anything else drops it."
 	case kindWithdraw:
-		return "Say yes to withdraw it; anything else drops it."
+		return "Do you want it withdrawn? Anything else drops it."
 	}
-	return "Say yes to send it; anything else drops it."
+	return "Do you want it sent? Anything else drops it."
 }
 
 // leaves is how the function descriptions tell the voice a proposal
