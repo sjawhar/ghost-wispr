@@ -417,6 +417,23 @@ func r7cLineFor(a *Audit, event, id string) bool {
 	return slices.ContainsFunc(outEvents(a, event, r7Again), func(e map[string]any) bool { return e["act"] == id })
 }
 
+// r7cHeardAt is when the audit took the word that the line r7Again asking
+// about proposal id ended.
+func r7cHeardAt(t *testing.T, a *Audit, id string) time.Time {
+	t.Helper()
+	var at time.Time
+	outWait(t, "the line about "+id+" to end", func() bool {
+		for _, e := range a.Events() {
+			if e.Event == "outcome_heard" && e.Fields["line"] == r7Again && e.Fields["act"] == id {
+				at = e.At
+				return true
+			}
+		}
+		return false
+	})
+	return at
+}
+
 // TestAYesBegunTooEarlyAfterTheLineAsksAgainAtMostTwice fails if a plain
 // yes whose one speech run began after the last loud audio of "Say yes
 // again to send it." but inside the audio window is taken for that line's
@@ -425,8 +442,8 @@ func r7cLineFor(a *Audit, event, id string) bool {
 // play again, and a second must drop the proposal, with "Not sent." played
 // and the voice told. The controls: a yes whose run began 500 ms after the
 // line commits it; and one whose run began 400 ms before the line's last
-// loud audio is its echo, though the engine reports the turn began 1.1 s
-// after it: nothing is sent, and no line plays again.
+// loud audio is its echo, though the engine reports the turn began 1 s
+// after the line ended: nothing is sent, and no line plays again.
 func TestAYesBegunTooEarlyAfterTheLineAsksAgainAtMostTwice(t *testing.T) {
 	const ms = time.Millisecond
 	// asked has Sami say "Yes." with no speech run in the microphone audio
@@ -472,7 +489,7 @@ func TestAYesBegunTooEarlyAfterTheLineAsksAgainAtMostTwice(t *testing.T) {
 	t.Run("control: a run begun 400 ms before the line's end", func(t *testing.T) {
 		t.Parallel()
 		c, conv, f, _, id, at := asked(t, 2*SpeakerRate/5, 0, 600*ms)
-		r7cYes(t, c, conv, at.Add(1500*ms), at.Add(600*ms))
+		r7cYes(t, c, conv, r7cHeardAt(t, f.cfg.Audit, id).Add(time.Second), at.Add(600*ms))
 		time.Sleep(propQuiet)
 		if st := f.ActState(id); st != StateProposed {
 			t.Fatalf("control: after a yes begun before the line's end, the proposal is %s; want it waiting", st)
@@ -493,9 +510,10 @@ func TestAYesBegunTooEarlyAfterTheLineAsksAgainAtMostTwice(t *testing.T) {
 // line (Sol's seventh review; VoiceAgentFull's change 5). Queued behind a
 // held line, it must be skipped (outcome_skipped); heard after its proposal
 // was replaced, a "Yes." 500 ms after it, inside its echo window, must
-// commit nothing, though the engine reports the turn began 1.1 s after it,
-// and no line plays for the new proposal. The control: the new proposal,
-// asked again on its own line, commits on a yes 500 ms after that line.
+// commit nothing, though the engine reports the turn began 1 s after the
+// line ended, and no line plays for the new proposal. The control: the new
+// proposal, asked again on its own line, commits on a yes 500 ms after
+// that line.
 func TestALineThatAsksAgainAsksOnlyAboutItsOwnProposal(t *testing.T) {
 	const ms = time.Millisecond
 	// replace drops proposal a by Sami's words on the release ask, and has
@@ -558,7 +576,7 @@ func TestALineThatAsksAgainAsksOnlyAboutItsOwnProposal(t *testing.T) {
 		b := replace(t, c, conv, f, a)
 		pg.hold(false)
 		at := r7cWait(t, "the line about the first proposal to play", line)
-		r7cYes(t, c, conv, at.Add(1100*ms), at.Add(900*ms))
+		r7cYes(t, c, conv, r7cHeardAt(t, f.cfg.Audit, a).Add(time.Second), at.Add(900*ms))
 		time.Sleep(propQuiet)
 		if st := f.ActState(b); st != StateProposed {
 			t.Fatalf("a yes inside the echo window of the line about %s left the proposal %s %s; want it waiting", a, b, st)
