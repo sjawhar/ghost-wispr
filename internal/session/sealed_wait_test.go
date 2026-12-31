@@ -59,7 +59,7 @@ func TestTheSealedWaitCallsTheHookAtTheWaitsThePlanNames(t *testing.T) {
 			manager := NewManager(newStoreMock(), nil, nil, nil, NewDetector(time.Hour), 0)
 			hook := &sealedHookIntervals{previous: time.Now(), sealedOn: len(want)}
 			manager.SetSessionSealedHook(hook.hook)
-			if !manager.awaitSessionSealed(context.Background(), "sess-sealed-late", "end_session") {
+			if !manager.awaitSessionSealed(context.Background(), "sess-sealed-late", "end_session", manager.beginRefinement("sess-sealed-late")) {
 				t.Fatal("the wait ended before the hook reported the lines sealed, with no stop")
 			}
 			if got := hook.calls(); !slices.Equal(got, want) {
@@ -74,7 +74,9 @@ func TestTheSealedWaitCallsTheHookAtTheWaitsThePlanNames(t *testing.T) {
 			manager.SetSessionSealedHook(hook.hook)
 			ctx, stop := context.WithCancelCause(context.Background())
 			waited := make(chan bool, 1)
-			go func() { waited <- manager.awaitSessionSealed(ctx, "sess-never-sealed", "end_session") }()
+			go func() {
+				waited <- manager.awaitSessionSealed(ctx, "sess-never-sealed", "end_session", manager.beginRefinement("sess-never-sealed"))
+			}()
 			// Eight calls in, the wait is the 30 s one.
 			for len(hook.calls()) < 8 {
 				time.Sleep(time.Second)
@@ -95,5 +97,88 @@ func TestTheSealedWaitCallsTheHookAtTheWaitsThePlanNames(t *testing.T) {
 				t.Errorf("the hook was called after waits of %v by the end of an hour after the stop; want the eight calls before it, %v", got, want[:8])
 			}
 		})
+	})
+}
+
+// TestAnOvertakenAttemptCallsTheSealedHookNoMore fails if an attempt at a
+// session's refinement that waits for the sealed hook goes on calling it
+// once a newer attempt has begun. The newer one waits for the hook itself,
+// so the hook, which does real work, would be called by both. The waits run
+// on the virtual clock of a synctest bubble: the older attempt waits from
+// the start, the newer one from 5 s in, and the hook never reports the lines
+// sealed. From then on every call is on the newer attempt's schedule, and
+// the older attempt's wait has ended. The newer attempt's calls, and the
+// stop that ends its wait, are the control that the hook still runs.
+func TestAnOvertakenAttemptCallsTheSealedHookNoMore(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const id = "sess-overtaken"
+		manager := NewManager(newStoreMock(), nil, nil, nil, NewDetector(time.Hour), 0)
+		start := time.Now()
+		var mu sync.Mutex
+		var calls []time.Duration
+		manager.SetSessionSealedHook(func(string) error {
+			mu.Lock()
+			defer mu.Unlock()
+			calls = append(calls, time.Since(start))
+			return errors.New("the last ranges could not be fixed")
+		})
+		// callsAfter are the hook's calls after from, each as its time
+		// after from.
+		callsAfter := func(from time.Duration) []time.Duration {
+			mu.Lock()
+			defer mu.Unlock()
+			var after []time.Duration
+			for _, at := range calls {
+				if at > from {
+					after = append(after, at-from)
+				}
+			}
+			return after
+		}
+		ctx, stop := context.WithCancelCause(context.Background())
+		defer stop(stopping.ErrStopped)
+
+		older := manager.beginRefinement(id)
+		olderWaited := make(chan bool, 1)
+		go func() { olderWaited <- manager.awaitSessionSealed(ctx, id, "refine_session", older) }()
+		const overtaken = 5 * time.Second
+		time.Sleep(overtaken)
+		synctest.Wait()
+		if got := callsAfter(0); len(got) != 4 {
+			t.Fatalf("control: before the newer attempt began the hook was called at %v; want the older attempt's 4 calls", got)
+		}
+
+		newer := manager.beginRefinement(id)
+		newerWaited := make(chan bool, 1)
+		go func() { newerWaited <- manager.awaitSessionSealed(ctx, id, "refine_session", newer) }()
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		// The newer attempt's own calls after 250 ms, 500 ms, 1 s, 2 s and
+		// 4 s of waiting. The older attempt's next call was due 2.75 s in.
+		want := []time.Duration{250 * time.Millisecond, 750 * time.Millisecond, 1750 * time.Millisecond, 3750 * time.Millisecond, 7750 * time.Millisecond}
+		if got := callsAfter(overtaken); !slices.Equal(got, want) {
+			t.Errorf("after the newer attempt began, the hook was called at %v after it; want only the newer attempt's calls, %v", got, want)
+		}
+		select {
+		case sealed := <-olderWaited:
+			if sealed {
+				t.Error("the overtaken attempt's wait reported the lines sealed, which the hook never did")
+			}
+		default:
+			t.Error("the overtaken attempt still waits for the sealed hook 10 s after a newer attempt began")
+		}
+
+		stop(stopping.ErrStopped)
+		synctest.Wait()
+		select {
+		case sealed := <-newerWaited:
+			if sealed {
+				t.Error("control: the newer attempt's wait reported the lines sealed, which the hook never did")
+			}
+		default:
+			t.Error("control: the stop did not end the newer attempt's wait")
+		}
+		manager.endRefinement(id, newer)
+		manager.endRefinement(id, older)
 	})
 }
