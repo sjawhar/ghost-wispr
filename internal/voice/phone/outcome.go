@@ -264,10 +264,11 @@ func writesOff() tools.Result {
 // note (240 ms) sounds first.
 const lineLead = 250 * time.Millisecond
 
-// outcomeSay is one line to play: the note's act, kind and write kind.
+// outcomeSay is one line to play: the note's act, kind and write kind, and
+// its id, which the line heard to its end settles (Heard); "" for lineAway.
 type outcomeSay struct {
-	act, kind, write, line string
-	pcm                    []byte
+	act, kind, write, line, id string
+	pcm                        []byte
 }
 
 // sayOutcome queues line, the outcome of note n, to play after the lines
@@ -278,8 +279,12 @@ func (c *Call) sayOutcome(n *Note, line string) bool {
 	if len(pcm) == 0 {
 		return false
 	}
+	id := n.ID
+	if line == lineAway {
+		id = ""
+	}
 	c.lineMu.Lock()
-	c.lines = append(c.lines, outcomeSay{act: n.Act, kind: n.Kind, write: n.Write, line: line, pcm: pcm})
+	c.lines = append(c.lines, outcomeSay{act: n.Act, kind: n.Kind, write: n.Write, line: line, id: id, pcm: pcm})
 	start := !c.linePlaying
 	c.linePlaying = true
 	c.lineMu.Unlock()
@@ -308,7 +313,10 @@ func (c *Call) playLines() {
 
 // playLine plays one line through the call's Output, on the chime input,
 // and audits it: outcome_played when it starts, then outcome_heard, heard
-// once the page reported its last frame played, or not, with why.
+// once the page reported its last frame played, or not, with why. A line
+// heard to its end settles its note (Heard) before outcome_heard is written;
+// a line cut, by the call's end or the stream's, leaves it for the next
+// call.
 //
 // The chime input is the line's: its sound never waits behind the
 // voice's, and while it plays the Output ducks the voice input 15 dB
@@ -340,6 +348,8 @@ func (c *Call) playLine(say *outcomeSay) {
 		"took_ms": end.Sub(start).Milliseconds()}
 	if err != nil {
 		fields["why"] = c.unheard(err)
+	} else if say.id != "" {
+		c.cfg.Functions.Heard(say.id)
 	}
 	c.cfg.Audit.Write("", "outcome_heard", fields)
 }
@@ -424,5 +434,26 @@ func (f *Functions) saveNotesLocked() {
 	}
 	if err != nil {
 		f.logf("phone: keep the notes Sami has not heard in %s: %v", path, err)
+	}
+}
+
+// Heard takes the call's word that the line of note id was heard to its
+// end: once the page has it too (Ack), it is done.
+func (f *Functions) Heard(id string) { f.doneWith(id, func(n *Note) { n.heard = true }) }
+
+// doneWith marks kept note id with mark, and drops it once the page has
+// it and its line was heard, and writes the notes file.
+func (f *Functions) doneWith(id string, mark func(*Note)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.pending {
+		if n := &f.pending[i]; n.ID == id {
+			mark(n)
+			if n.acked && n.heard {
+				f.pending = slices.Delete(f.pending, i, i+1)
+				f.saveNotesLocked()
+			}
+			return
+		}
 	}
 }
